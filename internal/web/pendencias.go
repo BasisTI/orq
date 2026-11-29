@@ -146,6 +146,9 @@ type corpoPend struct {
 	TextoAtual  string
 	Resposta    RespostaAtual
 	ResolvidaEm string
+	// Spec é o painel da spec na versão da validação; só nas pendências de validação.
+	Spec    SpecPainel
+	TemSpec bool
 }
 
 func (s *Servidor) dadosCorpo(p central.Pendencia, ref refs.Pend, trocar bool) corpoPend {
@@ -197,6 +200,7 @@ func (s *Servidor) corpo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := s.dadosCorpo(p, ref, r.URL.Query().Get("trocar") == "1")
+	d.Spec, d.TemSpec = s.specDaValidacao(r, ref, p)
 	d.ComComp = abaDe(r.Header.Get("HX-Current-URL")).Tipo == abaDePend
 	s.pagina(w, http.StatusOK, "pend-corpo", d)
 }

@@ -120,11 +120,16 @@ func TestPaginaDaSpecErros(t *testing.T) {
 	}
 }
 
-// O card da US leva à página da spec.
+// O card da US leva à página da spec como link principal e traz a MR como link secundário.
 func TestCardDaUSTemOLinkDaSpec(t *testing.T) {
 	c, _, _ := comSpecLida(t)
 	_, html := c.get("/")
-	contem(t, html, `<a class="spec-abrir" href="/p/proj/7/spec">Abrir a spec</a>`)
+	linkSpec := `<a class="spec-abrir" href="/p/proj/7/spec">` + pastaDaSpec + `</a>`
+	linkMR := `<a href="` + mrDaSpec + `" target="_blank" rel="noopener noreferrer">MR da spec<svg class="ic ic-p" aria-hidden="true"><use href="#i-externo"/></svg></a>`
+	contem(t, html, linkSpec, linkMR)
+	if strings.Index(html, linkSpec) >= strings.Index(html, linkMR) {
+		t.Error("o link da spec deve vir antes do link secundário da MR")
+	}
 }
 
 // A pendência de validação mostra a spec no SHA dela, não na cabeça, ao lado das opções.
@@ -168,6 +173,50 @@ func TestPendenciaQueNaoEValidacaoNaoTemPainelDeSpec(t *testing.T) {
 	c.ok(c.st.GravarVersaoSpec(c.ctx, u, pastaDaSpec, mrDaSpec, shaCab, true, arqsDaSpec("x")))
 	_, html := c.get(refs.RotaPendencia("proj", 7, p.Numero))
 	naoContem(t, html, "valid-duas", `id="spec"`)
+}
+
+// O /corpo de uma pendência de validação na aba Pendências mostra o painel da spec (mesmo SHA da
+// validação) e link para /spec; pendência de outro tipo não ganha o painel.
+func TestCorpoDaPendenciaDeValidacaoMostraPainelDaSpec(t *testing.T) {
+	c, co, u := comSpecLida(t)
+	pVal, err := c.st.AbrirValidacao(c.ctx, &co, u, shaVal, "")
+	c.ok(err)
+	pDuv, err := c.st.AbrirPendencia(c.ctx, &co, u, "duvida", "uma dúvida", "")
+	c.ok(err)
+	c.ok(c.st.GravarVersaoSpec(c.ctx, u, pastaDaSpec, mrDaSpec, shaCab, true, arqsDaSpec("# Spec\n\nda CABEÇA")))
+	c.ok(c.st.GravarVersaoSpec(c.ctx, u, pastaDaSpec, mrDaSpec, shaVal, false, arqsDaSpec("# Spec\n\nda VALIDAÇÃO")))
+
+	rotaVal := refs.RotaPendencia("proj", 7, pVal.Numero)
+	w := c.f.hx("GET", rotaVal+"/corpo", "/pendencias", "")
+	if w.Code != 200 {
+		t.Fatalf("status %d\n%s", w.Code, corpo(w))
+	}
+	html := corpo(w)
+	contem(t, html, `class="valid-spec"`, `id="spec"`, "da VALIDAÇÃO", "SHA <code>12345678</code>", "(da validação)",
+		`href="/p/proj/7/spec"`, "Ver spec", "Aprovar", "Pedir ajustes")
+	naoContem(t, html, "da CABEÇA")
+
+	// Depois de respondida, o corpo compacto oferece o link da spec e ?trocar=1 reexibe o painel.
+	opcao := central.OpcaoAprovar
+	_, err = c.st.ResponderPendencia(c.ctx, &co, refs.Pend{US: u, Numero: pVal.Numero}, central.Resposta{Opcao: &opcao, Por: "ana"})
+	c.ok(err)
+	w = c.f.hx("GET", rotaVal+"/corpo", "/pendencias", "")
+	if w.Code != 200 {
+		t.Fatalf("respondida status %d", w.Code)
+	}
+	contem(t, corpo(w), `href="/p/proj/7/spec"`, "Ver spec", "Trocar a resposta")
+	w = c.f.hx("GET", rotaVal+"/corpo?trocar=1", "/pendencias", "")
+	if w.Code != 200 {
+		t.Fatalf("trocar status %d", w.Code)
+	}
+	contem(t, corpo(w), `class="valid-spec"`, "da VALIDAÇÃO", `href="/p/proj/7/spec"`)
+
+	// Pendência de outro tipo não ganha o painel nem o link da spec.
+	w = c.f.hx("GET", refs.RotaPendencia("proj", 7, pDuv.Numero)+"/corpo", "/pendencias", "")
+	if w.Code != 200 {
+		t.Fatalf("duvida status %d", w.Code)
+	}
+	naoContem(t, corpo(w), "valid-spec", `id="spec"`, `href="/p/proj/7/spec"`)
 }
 
 func TestRenderizarSpecLinksRelativos(t *testing.T) {

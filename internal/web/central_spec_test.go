@@ -72,5 +72,10 @@ func TestVivoTrocaOEstadoDaSpec(t *testing.T) {
 	_, err = c.st.AbrirValidacao(c.ctx, &co, u, "abcdef0123456789", "")
 	c.ok(err)
 	_, html, _ := c.vivo(q, "/")
-	contem(t, html, `id="us-proj-7-spec"`, "spec em validação abcdef01")
+	linkSpec := `<a class="spec-abrir" href="/p/proj/7/spec">docs/x</a>`
+	linkMR := `<a href="` + mrDaSpec + `" target="_blank" rel="noopener noreferrer">MR da spec<svg class="ic ic-p" aria-hidden="true"><use href="#i-externo"/></svg></a>`
+	contem(t, html, `id="us-proj-7-spec" hx-swap-oob="true"`, "spec em validação abcdef01", linkSpec, linkMR)
+	if strings.Index(html, linkSpec) >= strings.Index(html, linkMR) {
+		t.Error("no OOB, o link da spec deve vir antes do link secundário da MR")
+	}
 }
