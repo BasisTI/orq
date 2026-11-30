@@ -18,16 +18,16 @@
 <label class="campo"><span class="campo-rot">{{if .P.Opcoes}}Comentário (opcional){{else}}Resposta{{end}}</span>
 <textarea name="texto" class="textarea textarea-bordered w-full" rows="4" maxlength="{{.LimiteTexto}}"{{if not .P.Opcoes}} required{{end}} placeholder="{{if .P.Opcoes}}Algo que o coordenador deva saber{{else}}Sua resposta ao coordenador{{end}}">{{.TextoAtual}}</textarea></label>
 <div class="erro" role="alert"></div>
-<div class="acoes"><button type="submit" class="btn btn-primary">Enviar resposta</button>{{if .HX}}<a class="link-direto" href="{{.Href}}">{{template "ic" "ligacao"}}Link direto</a>{{end}}</div>
+<div class="acoes"><button type="submit" class="btn btn-primary">Enviar resposta</button>{{if and .HX .TemSpec .Spec.LinkAtual}}<a class="link-direto" href="{{.Spec.LinkAtual}}">{{template "ic" "arquivo"}}Ver spec</a>{{end}}{{if .HX}}<a class="link-direto" href="{{.Href}}">{{template "ic" "ligacao"}}Link direto</a>{{end}}</div>
 </form>{{end}}
 
 {{define "pend-corpo"}}{{if eq .P.Estado "resolvida"}}<p class="resp-linha">{{template "ic" "check"}}<span>Resolvida {{.ResolvidaEm}}{{if .P.Resposta}} · {{.P.Resposta}}{{end}}</span></p>
-<p><a class="link-direto" href="{{.Href}}">{{template "ic" "ligacao"}}Link direto</a></p>
+<div class="acoes">{{if and .TemSpec .Spec.LinkAtual}}<a class="link-direto" href="{{.Spec.LinkAtual}}">{{template "ic" "arquivo"}}Ver spec</a>{{end}}<a class="link-direto" href="{{.Href}}">{{template "ic" "ligacao"}}Link direto</a></div>
 {{else if and (eq .P.Estado "respondida") (not .Trocar)}}<p class="resp-linha">{{template "ic" "check"}}<span>{{if .Resposta.Opcao}}Opção {{.Resposta.Opcao}}{{if .Resposta.Titulo}} · <b>{{.Resposta.Titulo}}</b>{{end}} · {{end}}respondida por {{.Resposta.Por}} · {{.Resposta.Idade}}</span></p>
 {{if .Resposta.Comentario}}<blockquote class="resp-coment">{{.Resposta.Comentario}}</blockquote>{{end}}
-<div class="acoes"><button type="button" class="btn btn-sm" hx-get="{{.CorpoHref}}?trocar=1" hx-target="closest .pend-corpo" hx-swap="innerHTML">Trocar a resposta</button><a class="link-direto" href="{{.Href}}">{{template "ic" "ligacao"}}Link direto</a></div>
-{{else}}{{if .SemDetalhe}}<p class="aviso-sem-detalhe">{{template "ic" "alerta"}}<span>Pendência antiga: só tem o título, sem contexto, opções ou evidências. Responda pelo comentário.</span></p>
-{{else}}<div class="detalhe">{{.Detalhe}}</div>{{end}}
+<div class="acoes"><button type="button" class="btn btn-sm" hx-get="{{.CorpoHref}}?trocar=1" hx-target="closest .pend-corpo" hx-swap="innerHTML">Trocar a resposta</button>{{if and .TemSpec .Spec.LinkAtual}}<a class="link-direto" href="{{.Spec.LinkAtual}}">{{template "ic" "arquivo"}}Ver spec</a>{{end}}<a class="link-direto" href="{{.Href}}">{{template "ic" "ligacao"}}Link direto</a></div>
+{{else}}{{if .TemSpec}}<div class="valid-spec">{{template "spec-painel" .Spec}}</div>{{end}}{{if .SemDetalhe}}<p class="aviso-sem-detalhe">{{template "ic" "alerta"}}<span>Pendência antiga: só tem o título, sem contexto, opções ou evidências. Responda pelo comentário.</span></p>
+{{else if .Detalhe}}<div class="detalhe">{{.Detalhe}}</div>{{end}}
 {{if .ArquivoAlterado}}<p class="aviso">O arquivo de origem mudou depois do registro. O que aparece é o que foi registrado.</p>{{end}}
 {{if .Trocar}}<p class="resp-anterior">Trocando a resposta de {{.Resposta.Por}} ({{.Resposta.Idade}}). A anterior fica no histórico.</p>{{end}}
 {{template "form-resp" .}}{{end}}{{end}}

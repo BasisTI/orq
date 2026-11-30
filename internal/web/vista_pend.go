@@ -49,7 +49,7 @@ func pendItemDe(p central.Pendencia, agora time.Time) PendItem {
 		ID:     p.ID, Href: href, CorpoHref: href + "/corpo",
 		Tipo: p.Tipo, Icone: iconesTipo[p.Tipo], Titulo: p.Texto, Idade: central.Idade(p.AbertaEm, agora),
 		Estado: p.Estado, Respondida: p.Estado == central.EstadoRespondida,
-		SemDetalhe: !p.TemDetalhe, SemCoordenador: p.SemCoordenador,
+		SemDetalhe: !p.TemDetalhe && p.Tipo != "validacao", SemCoordenador: p.SemCoordenador,
 	}
 }
 
