@@ -181,3 +181,30 @@ func TestPaginasNaoTemScriptNemEstiloInline(t *testing.T) {
 		}
 	}
 }
+
+// A tabela da spec (orq #122): .detalhe e .pend-corpo têm overflow-wrap: anywhere, que zera a
+// largura mínima da célula e quebra "envio" letra a letra. As células precisam de break-word com
+// word-break normal, e a tabela segue rolando na horizontal.
+func TestAppCSSCelulasDaTabelaNaoQuebramPalavraCurta(t *testing.T) {
+	b, err := estaticoFS.ReadFile("estatico/app.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	css := strings.ReplaceAll(string(b), " ", "")
+	regra := regexp.MustCompile(`\.detalhe(?:td|th),\.detalhe(?:td|th)\{[^}]*\}`)
+	var achou bool
+	for _, r := range regra.FindAllString(css, -1) {
+		if strings.Contains(r, "overflow-wrap:break-word") && strings.Contains(r, "word-break:normal") {
+			achou = true
+		}
+		if strings.Contains(r, "overflow-wrap:anywhere") {
+			t.Errorf("célula da tabela com overflow-wrap: anywhere: %s", r)
+		}
+	}
+	if !achou {
+		t.Error("app.css sem `.detalhe th, .detalhe td { overflow-wrap: break-word; word-break: normal }`")
+	}
+	if !strings.Contains(css, ".detalhetable{border-collapse:collapse;display:block;overflow-x:auto}") {
+		t.Error("tabela do .detalhe sem display: block e overflow-x: auto (rolagem horizontal)")
+	}
+}

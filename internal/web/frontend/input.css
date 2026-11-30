@@ -383,6 +383,8 @@ details[open] > summary .chev { rotate: 90deg; }
 .detalhe pre code { background: none; padding: 0; }
 .detalhe table { border-collapse: collapse; display: block; overflow-x: auto; }
 .detalhe th, .detalhe td { border: 1px solid var(--linha); padding: .25rem .5rem; }
+/* overflow-wrap: anywhere (herdado do .detalhe e do .pend-corpo) zera a largura mínima da célula e o layout automático da tabela dá tudo à coluna longa: a palavra curta quebra letra a letra. break-word só quebra o que não cabe; a tabela larga rola pelo display: block acima. */
+.detalhe th, .detalhe td { overflow-wrap: break-word; word-break: normal; }
 .t-sec { font-size: 1.05rem; font-weight: 700; margin: 1.5rem 0 .4rem; }
 .resposta { margin-top: 1rem; display: grid; gap: .9rem; max-width: 70ch; }
 .opcoes { border: 0; padding: 0; display: grid; gap: .5rem; }
