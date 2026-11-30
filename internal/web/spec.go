@@ -32,6 +32,9 @@ type SpecAba struct {
 // SpecPainel é o que o modelo "spec-painel" desenha: as abas, o arquivo da aba atual renderizado e
 // os avisos da leitura. Tem é falso quando não há versão para mostrar (só o Aviso).
 type SpecPainel struct {
+	// ID é o id do <section class="spec">: "spec" nas páginas dedicadas (âncora #spec) e único
+	// por pendência no /corpo, evitando colisão com duas validações abertas na mesma página.
+	ID  string
 	Tem bool
 	// Abas vazio com Tem verdadeiro não acontece: a leitura sem arquivo é falha, não versão.
 	Abas     []SpecAba
@@ -86,7 +89,7 @@ func rotuloAba(a central.ArquivoSpec) string {
 // painelSpec monta o painel da versão pedida. href dá o endereço de cada aba (a página da spec e a
 // da pendência têm o seu); sha é o que foi pedido ("" é a atual) e serve ao aviso de versão ausente.
 func (s *Servidor) painelSpec(sc central.SpecCache, sha, aba string, href func(chave string) string) SpecPainel {
-	p := SpecPainel{MRURL: sc.Spec.MRURL, Caminho: sc.Spec.Caminho}
+	p := SpecPainel{ID: "spec", MRURL: sc.Spec.MRURL, Caminho: sc.Spec.Caminho}
 	if e, ok := selosSpec[sc.Spec.Estado]; ok {
 		p.Estado = e
 	} else {
@@ -206,7 +209,7 @@ func (s *Servidor) specDaValidacao(r *http.Request, ref refs.Pend, p central.Pen
 	}
 	sc, err := s.fonte().LerSpecCache(r.Context(), ref.US, *p.SHAValidacao)
 	if err != nil {
-		return SpecPainel{Aviso: "Não foi possível ler a spec desta US: " + output.AsError(err).Cause}, true
+		return SpecPainel{ID: "spec", Aviso: "Não foi possível ler a spec desta US: " + output.AsError(err).Cause}, true
 	}
 	base := refs.RotaPendencia(ref.US.Projeto, ref.US.Ref, ref.Numero)
 	href := func(chave string) string { return base + "?" + paramAba + "=" + url.QueryEscape(chave) + "#spec" }

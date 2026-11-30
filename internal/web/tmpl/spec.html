@@ -1,6 +1,6 @@
 {{/* A spec da US (US #60): a faixa de estado, uma aba por arquivo e o arquivo da aba renderizado. As abas são
 links comuns (?aba=…): sem script, e o botão Voltar funciona. O painel é o mesmo da pendência de validação. */}}
-{{define "spec-painel"}}<section class="spec" id="spec" aria-label="Spec da {{.Ref}}">
+{{define "spec-painel"}}<section class="spec"{{if .ID}} id="{{.ID}}"{{end}} aria-label="Spec da {{.Ref}}">
 <div class="spec-faixa">
 <span class="selo selo-{{.Estado.Cls}}"{{if .Estado.Title}} title="{{.Estado.Title}}"{{end}}>{{.Estado.Texto}}</span>
 <span class="spec-ref"><strong>{{.Ref}}</strong></span>

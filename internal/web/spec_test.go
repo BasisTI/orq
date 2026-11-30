@@ -144,10 +144,10 @@ func TestPendenciaDeValidacaoMostraASpecNoSHADela(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("status %d\n%s", code, html)
 	}
-	contem(t, html, `class="valid-duas"`, `class="valid-spec"`, `class="valid-resp"`,
+	contem(t, html, `class="valid-duas"`, `class="valid-spec"`, `class="valid-resp"`, `id="spec"`,
 		"da VALIDAÇÃO", "SHA <code>12345678</code>", "(da validação)",
 		`href="`+rota+`?aba=plano.md#spec"`, "Aprovar", "Pedir ajustes", `href="`+mrDaSpec+`"`)
-	naoContem(t, html, "da CABEÇA")
+	naoContem(t, html, "da CABEÇA", "Pendência antiga")
 	// A aba escolhida vale na pendência e os links entre arquivos apontam para a própria pendência.
 	c.ok(c.st.GravarVersaoSpec(c.ctx, u, pastaDaSpec, mrDaSpec, shaVal, false, arqsDaSpec(specComLinks)))
 	_, html = c.get(rota + "?aba=decisoes.md")
@@ -172,11 +172,13 @@ func TestPendenciaQueNaoEValidacaoNaoTemPainelDeSpec(t *testing.T) {
 	c.ok(err)
 	c.ok(c.st.GravarVersaoSpec(c.ctx, u, pastaDaSpec, mrDaSpec, shaCab, true, arqsDaSpec("x")))
 	_, html := c.get(refs.RotaPendencia("proj", 7, p.Numero))
+	contem(t, html, "Pendência antiga")
 	naoContem(t, html, "valid-duas", `id="spec"`)
 }
 
 // O /corpo de uma pendência de validação na aba Pendências mostra o painel da spec (mesmo SHA da
-// validação) e link para /spec; pendência de outro tipo não ganha o painel.
+// validação) com id próprio, sem o aviso de "Pendência antiga" nem o selo [sem detalhe]; pendência
+// de outro tipo sem detalhe segue sem painel e com o aviso e o selo.
 func TestCorpoDaPendenciaDeValidacaoMostraPainelDaSpec(t *testing.T) {
 	c, co, u := comSpecLida(t)
 	pVal, err := c.st.AbrirValidacao(c.ctx, &co, u, shaVal, "")
@@ -186,15 +188,24 @@ func TestCorpoDaPendenciaDeValidacaoMostraPainelDaSpec(t *testing.T) {
 	c.ok(c.st.GravarVersaoSpec(c.ctx, u, pastaDaSpec, mrDaSpec, shaCab, true, arqsDaSpec("# Spec\n\nda CABEÇA")))
 	c.ok(c.st.GravarVersaoSpec(c.ctx, u, pastaDaSpec, mrDaSpec, shaVal, false, arqsDaSpec("# Spec\n\nda VALIDAÇÃO")))
 
+	// Na lista /pendencias, a validação não leva o selo [sem detalhe]; a dúvida sem detalhe leva.
+	_, lista := c.get("/pendencias")
+	itemVal := lista[strings.Index(lista, `id="pend-proj-7-1"`):]
+	itemVal = itemVal[:strings.Index(itemVal, "</details>")]
+	naoContem(t, itemVal, "[sem detalhe]")
+	itemDuv := lista[strings.Index(lista, `id="pend-proj-7-2"`):]
+	itemDuv = itemDuv[:strings.Index(itemDuv, "</details>")]
+	contem(t, itemDuv, "[sem detalhe]")
+
 	rotaVal := refs.RotaPendencia("proj", 7, pVal.Numero)
 	w := c.f.hx("GET", rotaVal+"/corpo", "/pendencias", "")
 	if w.Code != 200 {
 		t.Fatalf("status %d\n%s", w.Code, corpo(w))
 	}
 	html := corpo(w)
-	contem(t, html, `class="valid-spec"`, `id="spec"`, "da VALIDAÇÃO", "SHA <code>12345678</code>", "(da validação)",
+	contem(t, html, `class="valid-spec"`, `id="spec-proj-7-1"`, "da VALIDAÇÃO", "SHA <code>12345678</code>", "(da validação)",
 		`href="/p/proj/7/spec"`, "Ver spec", "Aprovar", "Pedir ajustes")
-	naoContem(t, html, "da CABEÇA")
+	naoContem(t, html, "da CABEÇA", `id="spec"`, "Pendência antiga", `<div class="detalhe"></div>`)
 
 	// Depois de respondida, o corpo compacto oferece o link da spec e ?trocar=1 reexibe o painel.
 	opcao := central.OpcaoAprovar
@@ -209,14 +220,46 @@ func TestCorpoDaPendenciaDeValidacaoMostraPainelDaSpec(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("trocar status %d", w.Code)
 	}
-	contem(t, corpo(w), `class="valid-spec"`, "da VALIDAÇÃO", `href="/p/proj/7/spec"`)
+	contem(t, corpo(w), `class="valid-spec"`, `id="spec-proj-7-1"`, "da VALIDAÇÃO", `href="/p/proj/7/spec"`)
+	naoContem(t, corpo(w), "Pendência antiga")
 
-	// Pendência de outro tipo não ganha o painel nem o link da spec.
+	// Pendência de outro tipo sem detalhe não ganha o painel nem o link da spec e mantém o aviso.
 	w = c.f.hx("GET", refs.RotaPendencia("proj", 7, pDuv.Numero)+"/corpo", "/pendencias", "")
 	if w.Code != 200 {
 		t.Fatalf("duvida status %d", w.Code)
 	}
+	contem(t, corpo(w), "Pendência antiga")
 	naoContem(t, corpo(w), "valid-spec", `id="spec"`, `href="/p/proj/7/spec"`)
+}
+
+// Duas validações abertas na mesma página recebem ids de painel distintos, sem repetir id="spec".
+func TestCorpoDuasValidacoesTemIDsDistintos(t *testing.T) {
+	c, co, u1 := comSpecLida(t)
+	co2, _ := c.coord("beta", "wA:p2", "proj", 8, "")
+	u2 := refs.US{Projeto: "proj", Ref: 8}
+	const mr2 = "https://github.com/Exemplo/repo/pull/45"
+	_, err := c.st.RegistrarSpec(c.ctx, &co2, u2, "docs/specs/e/tg-8-y", mr2, false)
+	c.ok(err)
+	p1, err := c.st.AbrirValidacao(c.ctx, &co, u1, shaVal, "")
+	c.ok(err)
+	p2, err := c.st.AbrirValidacao(c.ctx, &co2, u2, shaCab, "")
+	c.ok(err)
+	c.ok(c.st.GravarVersaoSpec(c.ctx, u1, pastaDaSpec, mrDaSpec, shaVal, false, arqsDaSpec("# Spec 7")))
+	c.ok(c.st.GravarVersaoSpec(c.ctx, u2, "docs/specs/e/tg-8-y", mr2, shaCab, false, arqsDaSpec("# Spec 8")))
+
+	w1 := c.f.hx("GET", refs.RotaPendencia("proj", 7, p1.Numero)+"/corpo", "/pendencias", "")
+	w2 := c.f.hx("GET", refs.RotaPendencia("proj", 8, p2.Numero)+"/corpo", "/pendencias", "")
+	if w1.Code != 200 || w2.Code != 200 {
+		t.Fatalf("status %d / %d", w1.Code, w2.Code)
+	}
+	contem(t, corpo(w1), `id="spec-proj-7-1"`, "Spec 7")
+	contem(t, corpo(w2), `id="spec-proj-8-1"`, "Spec 8")
+	naoContem(t, corpo(w1), `id="spec"`)
+	naoContem(t, corpo(w2), `id="spec"`)
+	// A página dedicada da spec continua usando id="spec".
+	c.ok(c.st.GravarVersaoSpec(c.ctx, u1, pastaDaSpec, mrDaSpec, shaCab, true, arqsDaSpec("# Spec 7")))
+	_, pagSpec := c.get("/p/proj/7/spec")
+	contem(t, pagSpec, `id="spec"`)
 }
 
 func TestRenderizarSpecLinksRelativos(t *testing.T) {

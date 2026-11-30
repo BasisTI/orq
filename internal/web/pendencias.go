@@ -153,7 +153,7 @@ type corpoPend struct {
 
 func (s *Servidor) dadosCorpo(p central.Pendencia, ref refs.Pend, trocar bool) corpoPend {
 	href := refs.RotaPendencia(ref.US.Projeto, ref.US.Ref, ref.Numero)
-	d := corpoPend{P: p, SemDetalhe: !p.TemDetalhe, ArquivoAlterado: p.ArquivoAlterado, Href: href, CorpoHref: href + "/corpo", Acao: href + "/responder", LimiteTexto: LimiteTexto, HX: true,
+	d := corpoPend{P: p, SemDetalhe: !p.TemDetalhe && p.Tipo != "validacao", ArquivoAlterado: p.ArquivoAlterado, Href: href, CorpoHref: href + "/corpo", Acao: href + "/responder", LimiteTexto: LimiteTexto, HX: true,
 		Trocar: trocar && p.Estado == central.EstadoRespondida}
 	if p.Detalhe != nil {
 		d.Detalhe = RenderizarMarkdown(*p.Detalhe)
@@ -201,6 +201,9 @@ func (s *Servidor) corpo(w http.ResponseWriter, r *http.Request) {
 	}
 	d := s.dadosCorpo(p, ref, r.URL.Query().Get("trocar") == "1")
 	d.Spec, d.TemSpec = s.specDaValidacao(r, ref, p)
+	if d.TemSpec {
+		d.Spec.ID = "spec-" + ref.US.Projeto + "-" + strconv.Itoa(ref.US.Ref) + "-" + strconv.Itoa(ref.Numero)
+	}
 	d.ComComp = abaDe(r.Header.Get("HX-Current-URL")).Tipo == abaDePend
 	s.pagina(w, http.StatusOK, "pend-corpo", d)
 }

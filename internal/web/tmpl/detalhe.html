@@ -21,7 +21,7 @@
 
 {{define "detalhe-corpo"}}
 {{if .P.TemDetalhe}}<article class="detalhe">{{.Detalhe}}</article>
-{{else}}<p class="aviso">Pendência antiga, aberta só com o título (sem detalhe). Pergunte ao coordenador o contexto.</p>{{end}}
+{{else if ne .P.Tipo "validacao"}}<p class="aviso">Pendência antiga, aberta só com o título (sem detalhe). Pergunte ao coordenador o contexto.</p>{{end}}
 
 {{if eq .P.Estado "resolvida"}}
 <h2 class="t-sec">Resolvida</h2>
