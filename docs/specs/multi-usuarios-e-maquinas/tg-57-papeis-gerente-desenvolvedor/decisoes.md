@@ -31,3 +31,10 @@ As falas respondem às perguntas da conversa de planejamento; a decisão de cada
 - **Origem:** conversa de planejamento (r1)
 - **Decisão:** os sete critérios de aceite da [spec](spec.md#critérios-de-aceite), incluindo o 404 (e não 403) para a onda alheia do Desenvolvedor e o 403 com código próprio para o Gerente.
 - **Fala:** "Aprovado"
+
+## D6 — Aprovação da spec
+- **Data:** 2026-12-02
+- **Origem:** TG-57#P1, respondida em 2026-12-02
+- **Decisão:** spec aprovada para merge.
+- **Fala:** "Aprovar"
+- **SHA aprovado:** 05920fa4c591caf6a9037a197913b0bef298635d

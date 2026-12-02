@@ -31,3 +31,10 @@ As falas respondem às perguntas da conversa de planejamento; a decisão de cada
 - **Origem:** conversa de planejamento (r1)
 - **Decisão:** os oito critérios de aceite da [spec](spec.md#critérios-de-aceite).
 - **Fala:** "Aprovado"
+
+## D6 — Aprovação da spec
+- **Data:** 2026-12-02
+- **Origem:** TG-58#P1, respondida em 2026-12-02
+- **Decisão:** spec aprovada para merge.
+- **Fala:** "Aprovar"
+- **SHA aprovado:** 05920fa4c591caf6a9037a197913b0bef298635d

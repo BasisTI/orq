@@ -37,3 +37,10 @@ As falas respondem às perguntas da conversa de planejamento; a decisão de cada
 - **Origem:** conversa de planejamento (r1)
 - **Decisão:** client do Keycloak, DNS, certificado e segredo ficam com quem opera; a biblioteca OIDC é escolhida no plano.
 - **Fala:** "Aprovado"
+
+## D7 — Aprovação da spec
+- **Data:** 2026-12-02
+- **Origem:** TG-56#P1, respondida em 2026-12-02
+- **Decisão:** spec aprovada para merge.
+- **Fala:** "Aprovar"
+- **SHA aprovado:** 05920fa4c591caf6a9037a197913b0bef298635d
