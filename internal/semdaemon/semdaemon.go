@@ -66,7 +66,7 @@ const maxTmpdir = 30
 // isolarAmbiente põe o processo de teste, e com ele todo subprocesso que herda os.Environ(), fora
 // da máquina: TMPDIR na raiz privada, HOME e XDG_* dentro dela e nenhuma ORQ_*/HERDR_* herdada.
 // Sem isso o teste lê o orq.env real (HOME/.config/herdr/plugins/config/orq), e o daemon de
-// teste tenta escutar no socket web do daemon real. As caches do Go são fixadas antes de trocar
+// teste tenta escutar no socket do orq servidor real. As caches do Go são fixadas antes de trocar
 // o HOME, para o `go build` dos testes não recomeçar do zero.
 func isolarAmbiente(raiz string) error {
 	if os.Getenv("GOCACHE") == "" {

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/BasisTI/orq/internal/refs"
@@ -158,6 +159,25 @@ type ChaveSlug struct {
 	Projeto string
 	Ref     int
 	Slug    string
+}
+
+// MarshalText e UnmarshalText deixam a chave de um mapa atravessar a API em JSON: o projeto não
+// tem barra, e o slug, que vem do nome do arquivo, fica no fim.
+func (c ChaveSlug) MarshalText() ([]byte, error) {
+	return []byte(c.Projeto + "/" + strconv.Itoa(c.Ref) + "/" + c.Slug), nil
+}
+
+func (c *ChaveSlug) UnmarshalText(b []byte) error {
+	partes := strings.SplitN(string(b), "/", 3)
+	if len(partes) != 3 {
+		return fmt.Errorf("chave de pendência importada %q inválida", b)
+	}
+	ref, err := strconv.Atoi(partes[1])
+	if err != nil {
+		return fmt.Errorf("chave de pendência importada %q inválida", b)
+	}
+	c.Projeto, c.Ref, c.Slug = partes[0], ref, partes[2]
+	return nil
 }
 
 // PendenciasImportadas lê, de uma vez, as pendências com slug. A varredura do daemon usa para

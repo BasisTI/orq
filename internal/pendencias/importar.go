@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/BasisTI/orq/internal/api"
 	"io"
 	"os"
 	"path/filepath"
@@ -59,7 +60,7 @@ type LeitorForja interface {
 // Importador transforma os arquivos de pendência da pasta de trabalho em pendências da Central.
 // O daemon (Varrer) e orq pend importar (Importar) usam o mesmo caminho.
 type Importador struct {
-	St *central.Store
+	St api.Central
 	// Raiz é o ORQ_TRABALHO_DIR; nada fora dela é lido ou escrito.
 	Raiz string
 	// BaseURL é a URL pública da web (ORQ_WEB_URL); vazia, o registro traz só o caminho.

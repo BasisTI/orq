@@ -4,12 +4,20 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"github.com/BasisTI/orq/internal/api"
+	"github.com/BasisTI/orq/internal/apiteste"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -72,11 +80,11 @@ func (e errString) Error() string { return string(e) }
 // casa é um ambiente inteiro de mentira: um go install, um plugin, um herdr e um go falsos, tudo
 // debaixo de um diretório temporário.
 type casa struct {
-	t                   *testing.T
-	raiz, estado, banco string
-	goBin, plugin, path string // arquivos orq
-	antigo, novo        string
-	env                 map[string]string
+	t                             *testing.T
+	raiz, estado, banco, servidor string
+	goBin, plugin, path           string // arquivos orq
+	antigo, novo                  string
+	env                           map[string]string
 }
 
 func escrever(t *testing.T, caminho, conteudo string, modo os.FileMode) {
@@ -105,11 +113,13 @@ func novaCasa(t *testing.T) *casa {
 	antigo, novo := binarios(t)
 	// O banco vem antes do cleanup que para o daemon: o esquema só some depois dele.
 	banco := pgteste.Novo(t)
-	// Como na vida real, o processo do upgrade também tem a URL no ambiente: é o que um daemon
-	// subido sem antecessor herda.
-	t.Setenv("ORQ_DATABASE_URL", banco)
+	// O orq servidor da casa, no ar antes do cleanup que para o daemon. Como na vida real, o
+	// processo do upgrade também tem o endereço no ambiente: é o que um daemon subido sem
+	// antecessor herda.
+	servidor := apiteste.Servidor(t, banco)
+	t.Setenv("ORQ_SERVIDOR_URL", servidor)
 	raiz := t.TempDir()
-	c := &casa{t: t, raiz: raiz, banco: banco, estado: filepath.Join(raiz, "estado"), antigo: antigo, novo: novo}
+	c := &casa{t: t, raiz: raiz, banco: banco, servidor: servidor, estado: filepath.Join(raiz, "estado"), antigo: antigo, novo: novo}
 	// O upgrade sobe um daemon novo por conta própria; este cleanup o para em qualquer teste,
 	// também quando o teste falha no meio. Roda antes do t.TempDir() apagar o estado.
 	t.Cleanup(c.pararDaemon)
@@ -146,7 +156,7 @@ esac
 `, 0o755)
 	c.env = map[string]string{
 		"HOME":             raiz,
-		"ORQ_DATABASE_URL": banco,
+		"ORQ_SERVIDOR_URL": servidor,
 		"PATH":             filepath.Join(raiz, ".local", "bin"),
 		"ORQ_GO_BIN":       filepath.Join(raiz, "bin", "go"),
 		"ORQ_HERDR_BIN":    filepath.Join(raiz, "bin", "herdr"),
@@ -180,7 +190,7 @@ func (c *casa) falha(nome string) { escrever(c.t, filepath.Join(c.raiz, "falha-"
 func (c *casa) subirDaemon(bin string) string {
 	c.t.Helper()
 	cmd := exec.Command(bin, "daemon", "--detach", "--output", "json", "--tick", "1h", "--intervalo-remoto", "2h")
-	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+c.estado, "ORQ_DATABASE_URL="+c.banco, "ORQ_TEST_MARCA=preservada",
+	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+c.estado, "ORQ_SERVIDOR_URL="+c.servidor, "ORQ_TEST_MARCA=preservada",
 		"ORQ_HERDR_BIN=/nao/existe/herdr", "ORQ_GLAB_BIN=/nao/existe/glab", "ORQ_GH_BIN=/nao/existe/gh", "ORQ_TAIGA_BIN=/nao/existe/taiga",
 		"HERDR_SOCKET_PATH="+filepath.Join(c.raiz, "sem.sock"))
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -286,6 +296,9 @@ func TestUpgradeAtualizaOsDoisBinariosEODaemon(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(c.estado, "upgrade")); !os.IsNotExist(err) {
 		t.Errorf("sobrou a cópia do daemon antigo: %v", err)
+	}
+	if r.Servidor == nil || r.Servidor.API != api.Versao || r.Servidor.Schema == 0 || len(r.Avisos) != 0 {
+		t.Errorf("servidor = %+v, avisos %q", r.Servidor, r.Avisos)
 	}
 	// Segunda rodada: nada a reiniciar.
 	r2, err := c.executar(Opcoes{})
@@ -612,9 +625,9 @@ func TestPararRecusaDaemonDeOutroEstado(t *testing.T) {
 	}
 }
 
-// A3: o upgrade só anuncia sucesso com o banco aberto. Um daemon novo que sai ao abrir o banco
-// (aqui, de uma versão que nenhum binário conhece) faz o upgrade falhar com o erro do filho e
-// dizer que o daemon ficou parado.
+// A3: o upgrade só anuncia sucesso com o daemon pronto. Um daemon novo que sai porque o servidor
+// não escreve (aqui, o banco numa versão que ele não conhece) faz o upgrade falhar com o erro do
+// filho e dizer que o daemon ficou parado.
 func TestUpgradeNaoConfirmaDaemonQueNaoAbriuOBanco(t *testing.T) {
 	c := novaCasa(t)
 	c.instalarNovo()
@@ -653,51 +666,109 @@ func TestUpgradeNaoConfirmaDaemonQueNaoAbriuOBanco(t *testing.T) {
 	}
 }
 
-// Um daemon já no ar, com o banco migrado por outro processo para além do que ele escreve,
-// registra o erro, solta a trava e sai com 4, em vez de ficar vivo sem escrever.
-func TestDaemonSaiQuandoOBancoPassaAExigirMais(t *testing.T) {
-	for _, tc := range []struct{ nome, leitor, escritor, codigo string }{
-		{"escritor", "14", "99", "banco_somente_leitura"},
-		{"leitor", "99", "99", "versao_do_banco"},
+// Um daemon já no ar atravessa o servidor que deixa de escrever (o banco migrado para além dele:
+// atualizar o servidor resolve) e volta sozinho; o servidor que passa a exigir um cliente mais novo
+// faz o daemon registrar o erro, soltar a trava e sair com 4.
+func TestDaemonEsperaOServidorESaiQuandoFicaParaTras(t *testing.T) {
+	c := novaCasa(t)
+	destino, err := url.Parse(c.servidor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var velho atomic.Bool
+	proxy := httputil.NewSingleHostReverseProxy(destino)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if velho.Load() {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error":{"code":"cliente_desatualizado","cause":"API 2","exit":4}}`)
+			return
+		}
+		r.Host = destino.Host
+		proxy.ServeHTTP(w, r)
+	}))
+	// Registrado depois do cleanup do daemon da casa; o daemon deste teste é morto no defer.
+	t.Cleanup(ts.Close)
+	var stderr saidaSegura
+	cmd := exec.Command(c.plugin, "daemon", "--tick", "200ms", "--intervalo-remoto", "1h")
+	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+c.estado, "ORQ_SERVIDOR_URL="+ts.URL, "ORQ_HERDR_BIN=/nao/existe/herdr",
+		"HERDR_SOCKET_PATH="+filepath.Join(c.raiz, "sem.sock"))
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	saiu := make(chan error, 1)
+	go func() { saiu <- cmd.Wait() }()
+	defer func() { _ = cmd.Process.Kill() }()
+	esperar := func(o string, cond func() bool) {
+		t.Helper()
+		for i := 0; i < 400; i++ {
+			if cond() {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("tempo esgotado esperando %s:\n%s", o, stderr.String())
+	}
+	esperar("a trava do daemon", func() bool { ativo, _, _ := enriquecer.DaemonAtivo(c.estado); return ativo })
+	time.Sleep(500 * time.Millisecond)
+	alterarBanco(t, c.banco, "UPDATE banco_meta SET valor = '99' WHERE chave = 'escritor_minimo'", "UPDATE banco_meta SET valor = '99' WHERE chave = 'versao'")
+	esperar("o erro do servidor no log", func() bool { return strings.Contains(stderr.String(), "banco_somente_leitura") })
+	select {
+	case err := <-saiu:
+		t.Fatalf("o daemon saiu com o servidor sem escrever: %v\n%s", err, stderr.String())
+	case <-time.After(time.Second):
+	}
+	velho.Store(true)
+	select {
+	case err := <-saiu:
+		ee, ok := err.(*exec.ExitError)
+		if !ok || ee.ExitCode() != 4 {
+			t.Fatalf("saída = %v, quero código 4", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("o daemon continuou vivo com o servidor exigindo um cliente mais novo")
+	}
+	if !strings.Contains(stderr.String(), "cliente_desatualizado") || !strings.Contains(stderr.String(), "orq daemon sai por erro") {
+		t.Fatalf("log do daemon: %s", stderr.String())
+	}
+	if ativo, _, _ := enriquecer.DaemonAtivo(c.estado); ativo {
+		t.Fatal("a trava não soltou")
+	}
+}
+
+// saidaSegura é o stderr do daemon, lido pelo teste enquanto o processo escreve.
+type saidaSegura struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *saidaSegura) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *saidaSegura) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// O daemon anterior à API não tem o endereço do servidor no ambiente: o que sobe no lugar herda o do
+// upgrade, sem passar por cima de um que já exista.
+func TestAmbienteDoDaemonNovoTemOServidor(t *testing.T) {
+	for _, c := range []struct {
+		env  []string
+		url  string
+		quer string
+	}{
+		{[]string{"A=1"}, "http://127.0.0.1:1", "A=1 ORQ_SERVIDOR_URL=http://127.0.0.1:1"},
+		{[]string{"ORQ_SERVIDOR_URL=http://127.0.0.1:2"}, "http://127.0.0.1:1", "ORQ_SERVIDOR_URL=http://127.0.0.1:2"},
+		{[]string{"A=1"}, "", "A=1"},
 	} {
-		t.Run(tc.nome, func(t *testing.T) {
-			c := novaCasa(t)
-			var stderr strings.Builder
-			cmd := exec.Command(c.plugin, "daemon", "--tick", "200ms", "--intervalo-remoto", "1h")
-			cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+c.estado, "ORQ_DATABASE_URL="+c.banco, "ORQ_HERDR_BIN=/nao/existe/herdr",
-				"HERDR_SOCKET_PATH="+filepath.Join(c.raiz, "sem.sock"))
-			cmd.Stderr = &stderr
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			saiu := make(chan error, 1)
-			go func() { saiu <- cmd.Wait() }()
-			defer func() { _ = cmd.Process.Kill() }()
-			for i := 0; i < 200; i++ {
-				if ativo, _, _ := enriquecer.DaemonAtivo(c.estado); ativo {
-					break
-				}
-				time.Sleep(25 * time.Millisecond)
-			}
-			esperarBanco(t, c.banco)
-			alterarBanco(t, c.banco, "UPDATE banco_meta SET valor = '"+tc.leitor+"' WHERE chave = 'leitor_minimo'",
-				"UPDATE banco_meta SET valor = '"+tc.escritor+"' WHERE chave = 'escritor_minimo'", "UPDATE banco_meta SET valor = '99' WHERE chave = 'versao'")
-			select {
-			case err := <-saiu:
-				ee, ok := err.(*exec.ExitError)
-				if !ok || ee.ExitCode() != 4 {
-					t.Fatalf("saída = %v, quero código 4", err)
-				}
-			case <-time.After(10 * time.Second):
-				t.Fatal("o daemon continuou vivo com o banco incompatível")
-			}
-			if !strings.Contains(stderr.String(), tc.codigo) || !strings.Contains(stderr.String(), "orq daemon sai por erro") {
-				t.Fatalf("log do daemon: %s", stderr.String())
-			}
-			if ativo, _, _ := enriquecer.DaemonAtivo(c.estado); ativo {
-				t.Fatal("a trava não soltou")
-			}
-		})
+		if got := strings.Join(comServidor(c.env, c.url), " "); got != c.quer {
+			t.Errorf("comServidor(%q, %q) = %q", c.env, c.url, got)
+		}
 	}
 }
 
@@ -713,7 +784,7 @@ func TestDetachFalhaQuandoODaemonNaoPodeEscrever(t *testing.T) {
 	alterarBanco(t, c.banco, "UPDATE banco_meta SET valor = '99' WHERE chave = 'escritor_minimo'", "UPDATE banco_meta SET valor = '99' WHERE chave = 'versao'")
 
 	cmd := exec.Command(c.plugin, "daemon", "--detach", "--output", "json")
-	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+c.estado, "ORQ_DATABASE_URL="+c.banco, "ORQ_HERDR_BIN=/nao/existe/herdr", "HERDR_SOCKET_PATH="+filepath.Join(c.raiz, "sem.sock"))
+	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+c.estado, "ORQ_SERVIDOR_URL="+c.servidor, "ORQ_HERDR_BIN=/nao/existe/herdr", "HERDR_SOCKET_PATH="+filepath.Join(c.raiz, "sem.sock"))
 	out, err := cmd.CombinedOutput()
 	ee, ok := err.(*exec.ExitError)
 	if !ok || ee.ExitCode() != 4 {
@@ -733,7 +804,7 @@ func TestDaemonNaoPassaOPipeDeProntidaoAosSubprocessos(t *testing.T) {
 	saida := filepath.Join(c.raiz, "fd3.txt")
 	escrever(t, filepath.Join(c.raiz, "herdr-fd"), "#!/bin/sh\nif [ -L /proc/$$/fd/3 ]; then echo aberto > '"+saida+"'; else echo fechado > '"+saida+"'; fi\nexit 1\n", 0o755)
 	cmd := exec.Command(c.plugin, "daemon", "--detach", "--output", "json", "--tick", "100ms", "--intervalo-remoto", "1h")
-	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+c.estado, "ORQ_DATABASE_URL="+c.banco, "ORQ_HERDR_BIN="+filepath.Join(c.raiz, "herdr-fd"),
+	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+c.estado, "ORQ_SERVIDOR_URL="+c.servidor, "ORQ_HERDR_BIN="+filepath.Join(c.raiz, "herdr-fd"),
 		"ORQ_GLAB_BIN=/nao/existe/glab", "ORQ_GH_BIN=/nao/existe/gh", "ORQ_TAIGA_BIN=/nao/existe/taiga",
 		"HERDR_SOCKET_PATH="+filepath.Join(c.raiz, "sem.sock"))
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -769,19 +840,6 @@ func TestTravaNaLinhaConfereODispositivo(t *testing.T) {
 			t.Errorf("aceitou: %s", nome)
 		}
 	}
-}
-
-// esperarBanco espera o daemon migrar o banco: ele pega a trava de daemon antes de abri-lo,
-// então a trava ativa não basta para alterar o banco.
-func esperarBanco(t *testing.T, url string) {
-	t.Helper()
-	for i := 0; i < 400; i++ {
-		if _, existe, err := central.LerEstado(context.Background(), url); err == nil && existe {
-			return
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	t.Fatal("o daemon não migrou o banco")
 }
 
 // abrirCru abre o banco por fora da Store.

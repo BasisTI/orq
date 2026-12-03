@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/BasisTI/orq/internal/api"
 	"strings"
 
 	"github.com/BasisTI/orq/internal/central"
@@ -103,7 +104,7 @@ func traduzirCodigo(code, quem string) error {
 
 // Servico é o ciclo do daemon para as pendências: importa os arquivos novos e avisa o que falta.
 type Servico struct {
-	St  *central.Store
+	St  api.Central
 	Imp *Importador
 	Av  Avisador
 	Log func(format string, args ...any)

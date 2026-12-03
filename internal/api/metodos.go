@@ -1,0 +1,331 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/refs"
+)
+
+// Os métodos do Cliente: cada um manda os argumentos na ordem da assinatura.
+
+func um[T any](ctx context.Context, c *Cliente, metodo string, args ...any) (T, error) {
+	var v T
+	if err := c.chamar(ctx, metodo, []any{&v}, args...); err != nil {
+		var zero T
+		return zero, err
+	}
+	return v, nil
+}
+
+func dois[T, U any](ctx context.Context, c *Cliente, metodo string, args ...any) (T, U, error) {
+	var v T
+	var u U
+	if err := c.chamar(ctx, metodo, []any{&v, &u}, args...); err != nil {
+		var zt T
+		var zu U
+		return zt, zu, err
+	}
+	return v, u, nil
+}
+
+func (c *Cliente) nenhum(ctx context.Context, metodo string, args ...any) error {
+	return c.chamar(ctx, metodo, nil, args...)
+}
+
+func (c *Cliente) RegistrarCoord(ctx context.Context, r central.Registro) (central.Coordenador, error) {
+	return um[central.Coordenador](ctx, c, "RegistrarCoord", r)
+}
+
+func (c *Cliente) ResolverCoord(ctx context.Context, r central.Resolucao) (central.Coordenador, error) {
+	return um[central.Coordenador](ctx, c, "ResolverCoord", r)
+}
+
+func (c *Cliente) ListarCoords(ctx context.Context) ([]central.Coordenador, error) {
+	return um[[]central.Coordenador](ctx, c, "ListarCoords")
+}
+
+func (c *Cliente) CriarOnda(ctx context.Context, coord central.Coordenador, n central.NovaOnda) (central.Onda, error) {
+	return um[central.Onda](ctx, c, "CriarOnda", coord, n)
+}
+
+func (c *Cliente) AdicionarUS(ctx context.Context, coord *central.Coordenador, id int64, n central.NovaAdicao) (central.Onda, error) {
+	return um[central.Onda](ctx, c, "AdicionarUS", coord, id, n)
+}
+
+func (c *Cliente) VerOnda(ctx context.Context, id int64) (central.Onda, error) {
+	return um[central.Onda](ctx, c, "VerOnda", id)
+}
+
+func (c *Cliente) OndaAberta(ctx context.Context, coord string) (central.Onda, error) {
+	return um[central.Onda](ctx, c, "OndaAberta", coord)
+}
+
+func (c *Cliente) ListarOndas(ctx context.Context, f central.FiltroOndas) ([]central.Onda, error) {
+	return um[[]central.Onda](ctx, c, "ListarOndas", f)
+}
+
+func (c *Cliente) EncerrarOnda(ctx context.Context, coord string, id int64) (central.Onda, error) {
+	return um[central.Onda](ctx, c, "EncerrarOnda", coord, id)
+}
+
+func (c *Cliente) EncerrarOndaSePronta(ctx context.Context, coord string, id int64) (bool, error) {
+	return um[bool](ctx, c, "EncerrarOndaSePronta", coord, id)
+}
+
+func (c *Cliente) ProximaUS(ctx context.Context, id int64) (central.Proxima, error) {
+	return um[central.Proxima](ctx, c, "ProximaUS", id)
+}
+
+func (c *Cliente) PanesEsperados(ctx context.Context) ([]central.PaneEsperado, error) {
+	return um[[]central.PaneEsperado](ctx, c, "PanesEsperados")
+}
+
+func (c *Cliente) PaneEsperadoDe(ctx context.Context, coord string) (*central.PaneEsperado, error) {
+	return um[*central.PaneEsperado](ctx, c, "PaneEsperadoDe", coord)
+}
+
+func (c *Cliente) AtualizarStatus(ctx context.Context, coord *central.Coordenador, ref refs.US, m central.MudancaStatus) (central.US, bool, error) {
+	return dois[central.US, bool](ctx, c, "AtualizarStatus", coord, ref, m)
+}
+
+func (c *Cliente) DefinirEspera(ctx context.Context, coord *central.Coordenador, ref refs.US, motivo *string) (central.US, bool, error) {
+	return dois[central.US, bool](ctx, c, "DefinirEspera", coord, ref, motivo)
+}
+
+func (c *Cliente) AdicionarMR(ctx context.Context, coord *central.Coordenador, ref refs.US, rawURL string) (central.MR, bool, error) {
+	return dois[central.MR, bool](ctx, c, "AdicionarMR", coord, ref, rawURL)
+}
+
+func (c *Cliente) RemoverMR(ctx context.Context, coord *central.Coordenador, ref refs.US, rawURL string) (central.MR, error) {
+	return um[central.MR](ctx, c, "RemoverMR", coord, ref, rawURL)
+}
+
+func (c *Cliente) DefinirPrecondicaoMR(ctx context.Context, coord *central.Coordenador, ref refs.US, rawURL, texto string) (central.MR, error) {
+	return um[central.MR](ctx, c, "DefinirPrecondicaoMR", coord, ref, rawURL, texto)
+}
+
+func (c *Cliente) LocalizarUS(ctx context.Context, coord *central.Coordenador, ref refs.US) (central.Localizacao, central.US, error) {
+	return dois[central.Localizacao, central.US](ctx, c, "LocalizarUS", coord, ref)
+}
+
+func (c *Cliente) AbrirPendencia(ctx context.Context, coord *central.Coordenador, ref refs.US, tipo, texto, pane string) (central.Pendencia, error) {
+	return um[central.Pendencia](ctx, c, "AbrirPendencia", coord, ref, tipo, texto, pane)
+}
+
+func (c *Cliente) AbrirValidacao(ctx context.Context, coord *central.Coordenador, ref refs.US, sha, pane string) (central.Pendencia, error) {
+	return um[central.Pendencia](ctx, c, "AbrirValidacao", coord, ref, sha, pane)
+}
+
+func (c *Cliente) ResponderPendencia(ctx context.Context, coord *central.Coordenador, p refs.Pend, r central.Resposta) (central.Pendencia, error) {
+	return um[central.Pendencia](ctx, c, "ResponderPendencia", coord, p, r)
+}
+
+func (c *Cliente) ResolverPendencia(ctx context.Context, coord *central.Coordenador, p refs.Pend, resposta string) (central.Pendencia, error) {
+	return um[central.Pendencia](ctx, c, "ResolverPendencia", coord, p, resposta)
+}
+
+func (c *Cliente) ListarPendencias(ctx context.Context, f central.FiltroPendencias) ([]central.Pendencia, error) {
+	return um[[]central.Pendencia](ctx, c, "ListarPendencias", f)
+}
+
+func (c *Cliente) VerPendencia(ctx context.Context, coord *central.Coordenador, p refs.Pend) (central.Pendencia, error) {
+	return um[central.Pendencia](ctx, c, "VerPendencia", coord, p)
+}
+
+func (c *Cliente) HistoricoRespostas(ctx context.Context, p refs.Pend) ([]central.RespostaRegistrada, error) {
+	return um[[]central.RespostaRegistrada](ctx, c, "HistoricoRespostas", p)
+}
+
+func (c *Cliente) RegistrarPendencia(ctx context.Context, n central.NovaPendencia) (central.ResultadoRegistro, error) {
+	return um[central.ResultadoRegistro](ctx, c, "RegistrarPendencia", n)
+}
+
+func (c *Cliente) PendenciasImportadas(ctx context.Context) (map[central.ChaveSlug]central.Importada, error) {
+	return um[map[central.ChaveSlug]central.Importada](ctx, c, "PendenciasImportadas")
+}
+
+func (c *Cliente) ConferirArquivoPendencia(ctx context.Context, u refs.US, slug, arquivo, hash string) (bool, error) {
+	return um[bool](ctx, c, "ConferirArquivoPendencia", u, slug, arquivo, hash)
+}
+
+func (c *Cliente) AvisosPendentes(ctx context.Context) ([]central.Aviso, error) {
+	return um[[]central.Aviso](ctx, c, "AvisosPendentes")
+}
+
+func (c *Cliente) MarcarAvisada(ctx context.Context, a central.Aviso) error {
+	return c.nenhum(ctx, "MarcarAvisada", a)
+}
+
+func (c *Cliente) RegistrarFalhaAviso(ctx context.Context, a central.Aviso, motivo string) error {
+	return c.nenhum(ctx, "RegistrarFalhaAviso", a, motivo)
+}
+
+func (c *Cliente) VerMensagem(ctx context.Context, id int64) (central.Mensagem, error) {
+	return um[central.Mensagem](ctx, c, "VerMensagem", id)
+}
+
+func (c *Cliente) ListarMensagens(ctx context.Context, f central.FiltroMensagens) ([]central.Mensagem, error) {
+	return um[[]central.Mensagem](ctx, c, "ListarMensagens", f)
+}
+
+func (c *Cliente) ResponderMensagem(ctx context.Context, coord *central.Coordenador, id int64, texto string) (central.Mensagem, error) {
+	return um[central.Mensagem](ctx, c, "ResponderMensagem", coord, id, texto)
+}
+
+func (c *Cliente) MensagensParaAvisar(ctx context.Context) ([]central.AvisoMensagem, error) {
+	return um[[]central.AvisoMensagem](ctx, c, "MensagensParaAvisar")
+}
+
+func (c *Cliente) MarcarMensagemAvisada(ctx context.Context, id int64) error {
+	return c.nenhum(ctx, "MarcarMensagemAvisada", id)
+}
+
+func (c *Cliente) RegistrarFalhaAvisoMensagem(ctx context.Context, id int64, motivo string) error {
+	return c.nenhum(ctx, "RegistrarFalhaAvisoMensagem", id, motivo)
+}
+
+func (c *Cliente) RegistrarSpec(ctx context.Context, coord *central.Coordenador, ref refs.US, caminho, rawMR string, substituir bool) (central.ResultadoSpec, error) {
+	return um[central.ResultadoSpec](ctx, c, "RegistrarSpec", coord, ref, caminho, rawMR, substituir)
+}
+
+func (c *Cliente) LerSpec(ctx context.Context, coord *central.Coordenador, ref refs.US) (*central.SpecUS, error) {
+	return um[*central.SpecUS](ctx, c, "LerSpec", coord, ref)
+}
+
+func (c *Cliente) SpecDaUS(ctx context.Context, u refs.US) (*central.SpecUS, error) {
+	return um[*central.SpecUS](ctx, c, "SpecDaUS", u)
+}
+
+func (c *Cliente) SpecsParaConferir(ctx context.Context) ([]central.SpecParaConferir, error) {
+	return um[[]central.SpecParaConferir](ctx, c, "SpecsParaConferir")
+}
+
+func (c *Cliente) GravarConferenciaSpec(ctx context.Context, u refs.US, valor *central.ConferenciaSpec, erro *central.Erro) error {
+	return c.nenhum(ctx, "GravarConferenciaSpec", u, valor, erro)
+}
+
+func (c *Cliente) SpecsParaLer(ctx context.Context) ([]central.SpecParaLer, error) {
+	return um[[]central.SpecParaLer](ctx, c, "SpecsParaLer")
+}
+
+func (c *Cliente) GravarVersaoSpec(ctx context.Context, u refs.US, caminho, mrURL, sha string, atual bool, arquivos []central.ArquivoSpec) error {
+	return c.nenhum(ctx, "GravarVersaoSpec", u, caminho, mrURL, sha, atual, arquivos)
+}
+
+func (c *Cliente) MarcarLeituraSpec(ctx context.Context, u refs.US, sha string) error {
+	return c.nenhum(ctx, "MarcarLeituraSpec", u, sha)
+}
+
+func (c *Cliente) GravarErroLeituraSpec(ctx context.Context, u refs.US, erro central.Erro) error {
+	return c.nenhum(ctx, "GravarErroLeituraSpec", u, erro)
+}
+
+func (c *Cliente) GerarLink(ctx context.Context, coord *central.Coordenador, ref refs.US, rotulo string, validade time.Duration) (central.LinkGerado, error) {
+	return um[central.LinkGerado](ctx, c, "GerarLink", coord, ref, rotulo, validade)
+}
+
+func (c *Cliente) ListarLinks(ctx context.Context, coord *central.Coordenador, ref refs.US) ([]central.LinkSpec, error) {
+	return um[[]central.LinkSpec](ctx, c, "ListarLinks", coord, ref)
+}
+
+func (c *Cliente) RevogarLink(ctx context.Context, coord *central.Coordenador, ref refs.US, id int64) (central.LinkSpec, error) {
+	return um[central.LinkSpec](ctx, c, "RevogarLink", coord, ref, id)
+}
+
+func (c *Cliente) LerCache(ctx context.Context, fonte string) (map[string]central.Cache, error) {
+	m, err := um[map[string]central.Cache](ctx, c, "LerCache", fonte)
+	for k, v := range m {
+		// "sem valor" é nil na store, e o JSON o traz como o literal null.
+		if string(v.Valor) == "null" {
+			v.Valor = nil
+			m[k] = v
+		}
+	}
+	return m, err
+}
+
+func (c *Cliente) GravarCache(ctx context.Context, fonte, chave string, valor any, erro *central.Erro) error {
+	return c.nenhum(ctx, "GravarCache", fonte, chave, valor, erro)
+}
+
+func (c *Cliente) GravarMR(ctx context.Context, url string, valor central.ValorMR, erro *central.Erro) error {
+	return c.nenhum(ctx, "GravarMR", url, valor, erro)
+}
+
+func (c *Cliente) Suspender(ctx context.Context, ferramenta string, e central.Erro) error {
+	return c.nenhum(ctx, "Suspender", ferramenta, e)
+}
+
+func (c *Cliente) Retomar(ctx context.Context, ferramenta string) error {
+	return c.nenhum(ctx, "Retomar", ferramenta)
+}
+
+func (c *Cliente) Suspensoes(ctx context.Context) (map[string]central.Erro, error) {
+	return um[map[string]central.Erro](ctx, c, "Suspensoes")
+}
+
+func (c *Cliente) TokensPublicados(ctx context.Context) ([]central.Token, error) {
+	return um[[]central.Token](ctx, c, "TokensPublicados")
+}
+
+func (c *Cliente) MarcarToken(ctx context.Context, t central.Token) error {
+	return c.nenhum(ctx, "MarcarToken", t)
+}
+
+func (c *Cliente) DesmarcarToken(ctx context.Context, t central.Token) error {
+	return c.nenhum(ctx, "DesmarcarToken", t)
+}
+
+func (c *Cliente) LerSessaoHerdr(ctx context.Context) (*central.SessaoHerdr, *central.Erro, error) {
+	return dois[*central.SessaoHerdr, *central.Erro](ctx, c, "LerSessaoHerdr")
+}
+
+// ReferenciaPane devolve o próprio id quando o servidor não responde, como a store quando não
+// conhece o pane.
+func (c *Cliente) ReferenciaPane(ctx context.Context, id string) string {
+	r, err := um[string](ctx, c, "ReferenciaPane", id)
+	if err != nil || r == "" {
+		return id
+	}
+	return r
+}
+
+func (c *Cliente) Snapshot(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error) {
+	return um[central.Snapshot](ctx, c, "Snapshot", incluirEncerradas)
+}
+
+func (c *Cliente) Diario(ctx context.Context, coord *central.Coordenador, f central.FiltroDiario) ([]central.Evento, error) {
+	return um[[]central.Evento](ctx, c, "Diario", coord, f)
+}
+
+func (c *Cliente) RegistrarExternos(ctx context.Context, coord *central.Coordenador, u refs.US, es []central.EventoExterno) error {
+	return c.nenhum(ctx, "RegistrarExternos", coord, u, es)
+}
+
+func (c *Cliente) RegistrarExternosOnda(ctx context.Context, ondaID int64, es []central.EventoExterno) error {
+	return c.nenhum(ctx, "RegistrarExternosOnda", ondaID, es)
+}
+
+func (c *Cliente) ConferirEscrita(ctx context.Context) error {
+	return c.nenhum(ctx, "ConferirEscrita")
+}
+
+// EsperarAcoes é o canal do daemon: pede o que apareceu no diário depois de desde e, sem nada,
+// o servidor segura o pedido por até espera. Com desde zero (ou à frente do banco) volta na hora
+// pedindo tudo, que é como a máquina recebe o que ficou guardado enquanto estava fora.
+func (c *Cliente) EsperarAcoes(ctx context.Context, desde int64, espera time.Duration) (central.Acoes, error) {
+	var a central.Acoes
+	espera = min(max(espera, 0), EsperaMaxima)
+	dados, err := c.enviar(ctx, RotaAcoes, map[string]int64{"desde": desde, "espera_ms": espera.Milliseconds()}, false, espera+c.prazo)
+	if err != nil {
+		return a, err
+	}
+	if err := json.Unmarshal(dados, &a); err != nil {
+		return central.Acoes{}, c.semResposta(fmt.Errorf("ações que não se entendem: %v", err), false)
+	}
+	return a, nil
+}

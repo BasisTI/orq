@@ -26,17 +26,20 @@ func (a *App) servidorCmd() *cobra.Command {
 		Long: `Roda em primeiro plano até SIGTERM ou SIGINT, sobre o PostgreSQL de ORQ_DATABASE_URL (aplica as
 migrations pendentes ao abrir). Num endereço só atende:
 
-  - a Central (pendências, ondas, specs), como o orq daemon --web;
+  - a Central pela web (pendências, ondas, specs);
   - a página pública das specs, GET /s/<código>, sem usuário;
-  - a base da API, só de leitura: GET /api/v1/saude (sem usuário), /api/v1/versao e
-    /api/v1/snapshot.
+  - a API que a CLI, o daemon e o TUI usam (ORQ_SERVIDOR_URL): POST /api/v1/rpc/<Método>, a espera
+    longa do daemon em /api/v1/daemon/acoes, e GET /api/v1/saude (sem usuário), /api/v1/versao e
+    /api/v1/snapshot. Enquanto não há token, ela não autentica ninguém: um proxy na frente do
+    socket não deve repassar /api/.
 
 Enquanto não há login próprio, só escuta no loopback: --escuta 127.0.0.1:<porta> (também
 ORQ_SERVIDOR_ESCUTA), para uso local, em que quem responde é "local"; ou --escuta unix:<caminho>
 (unix: usa $XDG_RUNTIME_DIR/orq/web.sock), atrás de um proxy que autentica e manda o usuário no
 cabeçalho --cabecalho. Fora do loopback ele recusa subir.
 
-Não consulta Herdr, forjas nem Taiga, e não avisa coordenadores: isso segue no orq daemon.`,
+Não consulta Herdr, forjas nem Taiga, e não avisa coordenadores: isso é do orq daemon, na máquina
+de quem usa, que mantém com este servidor uma conexão de saída.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, parar := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
@@ -48,10 +51,11 @@ Não consulta Herdr, forjas nem Taiga, e não avisa coordenadores: isso segue no
 				return err
 			}
 			defer func() { _ = esc.Close() }()
-			st, err := a.store(ctx)
+			st, err := a.banco(ctx)
 			if err != nil {
 				return err
 			}
+			defer func() { _ = st.Close() }()
 			if err := st.ConferirEscrita(ctx); err != nil {
 				return err
 			}

@@ -6,11 +6,12 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/output"
 )
 
-// InfoAPI liga a API no Servidor e diz a versão do orq que a atende. A web do daemon não a tem.
+// InfoAPI liga a API no Servidor e diz a versão do orq que a atende.
 type InfoAPI struct {
 	Versao string
 	Commit string
@@ -22,9 +23,11 @@ const (
 	saudeAPI   = "/api/v1/saude"
 )
 
-// rotasAPI registra a base da API (orq servidor): só leitura. A identificação do usuário e a
-// conferência do Host são as da Central.
+// rotasAPI registra a API (orq servidor): a que a CLI, o daemon e o TUI usam (pacote api) e três
+// leituras por GET. A identificação do usuário, a conferência do Host e a recusa de POST de outra
+// origem são as da Central.
 func (s *Servidor) rotasAPI(mux *http.ServeMux) {
+	(&api.Servidor{St: s.St, Parando: s.Parando, Log: s.Log}).Rotas(mux)
 	mux.HandleFunc("GET "+saudeAPI, func(w http.ResponseWriter, r *http.Request) {
 		status := http.StatusOK
 		if err := s.St.ConferirEscrita(r.Context()); err != nil {
@@ -32,18 +35,13 @@ func (s *Servidor) rotasAPI(mux *http.ServeMux) {
 		}
 		responderJSON(w, status, map[string]bool{"ok": status == http.StatusOK})
 	})
-	mux.HandleFunc("GET /api/v1/versao", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET "+api.RotaVersao, func(w http.ResponseWriter, r *http.Request) {
 		banco, err := s.St.Versoes(r.Context())
 		if err != nil {
 			s.falhaAPI(w, err)
 			return
 		}
-		responderJSON(w, http.StatusOK, struct {
-			Versao string               `json:"versao"`
-			Commit string               `json:"commit,omitempty"`
-			Schema int                  `json:"schema"`
-			Banco  central.EstadoVersao `json:"banco"`
-		}{s.API.Versao, s.API.Commit, central.Schema(), banco})
+		responderJSON(w, http.StatusOK, api.InfoServidor{Versao: s.API.Versao, Commit: s.API.Commit, API: api.Versao, Schema: central.Schema(), Banco: banco})
 	})
 	mux.HandleFunc("GET /api/v1/snapshot", func(w http.ResponseWriter, r *http.Request) {
 		snap, err := s.fonte().Snapshot(r.Context(), false)
@@ -107,5 +105,6 @@ func (u *Unificado) Handler() http.Handler {
 
 // Servir atende l até ctx acabar e então encerra com prazo.
 func (u *Unificado) Servir(ctx context.Context, l net.Listener) error {
+	u.Central.Parando = ctx.Done()
 	return servirHandler(ctx, u.Handler(), l)
 }

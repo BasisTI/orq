@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/BasisTI/orq/internal/api"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/upgrade"
+	"github.com/BasisTI/orq/internal/web"
 	"github.com/spf13/cobra"
 )
 
@@ -45,7 +47,7 @@ type App struct {
 	ran       bool
 	output    string
 	flagCoord string
-	st        *central.Store
+	st        *api.Cliente
 }
 
 var errUsage = errors.New("uso incorreto")
@@ -74,7 +76,7 @@ func (a *App) root() *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			v := currentVersion()
-			info := versaoInfo{Versao: v, Commit: currentCommit(v), Schema: central.Schema()}
+			info := versaoInfo{Versao: v, Commit: currentCommit(v), Schema: central.Schema(), API: api.Versao}
 			return a.emit(info, func(w io.Writer) error {
 				_, err := fmt.Fprintln(w, "orq "+v)
 				return err
@@ -142,29 +144,39 @@ func (a *App) emit(v any, text func(w io.Writer) error) error {
 	return text(a.Out)
 }
 
-// store abre o banco uma vez por execução.
-func (a *App) store(ctx context.Context) (*central.Store, error) {
+// store monta o cliente do orq servidor uma vez por execução. Nada vai à rede aqui: a primeira
+// chamada é a que descobre se o servidor responde.
+func (a *App) store(context.Context) (*api.Cliente, error) {
 	if a.st != nil {
 		return a.st, nil
 	}
-	url, err := central.URLBanco(a.Env)
-	if err != nil {
-		return nil, a.lembrarDoSQLite(err)
+	endereco := strings.TrimSpace(a.Env(api.VarServidor))
+	// unix: sem caminho é o socket padrão do orq servidor.
+	if endereco == "unix:" {
+		p, err := web.SocketPadrao(a.Env)
+		if err != nil {
+			return nil, err
+		}
+		endereco = "unix:" + p
 	}
-	st, err := central.OpenCom(ctx, url, central.Opcoes{AntesDeMigrar: a.avisarLeitores})
+	c, err := api.Novo(endereco, api.Opcoes{Cabecalho: a.Env("ORQ_WEB_CABECALHO")})
 	if err != nil {
+		if endereco == "" {
+			err = a.lembrarDoSQLite(err)
+		}
 		return nil, err
 	}
-	a.st = st
-	return st, nil
+	a.st = c
+	return c, nil
 }
 
 // ultimoComSQLite é o último commit do main em que o orq guardava o estado no central.db.
 // Vai inteiro: o `herdr plugin install` busca o ref com git fetch, que recusa o SHA curto.
 const ultimoComSQLite = "87ed6245d86223fc2e5b243a76fec280bd6e3e98"
 
-// lembrarDoSQLite completa o erro de banco não configurado de quem tem um central.db: sem isso,
-// quem atualiza e segue o recovery vê uma Central vazia e acha que perdeu os dados.
+// lembrarDoSQLite completa o erro de banco ou de servidor não configurado de quem tem um
+// central.db: sem isso, quem atualiza e segue o recovery vê uma Central vazia e acha que perdeu os
+// dados.
 func (a *App) lembrarDoSQLite(err error) error {
 	dir, derr := central.DirPadrao(a.Env)
 	if derr != nil {
@@ -177,8 +189,17 @@ func (a *App) lembrarDoSQLite(err error) error {
 	e := *output.AsError(err)
 	voltar := "orq upgrade --ref " + ultimoComSQLite
 	e.Cause += "; o " + antigo + " do orq anterior segue intacto, mas este orq não o lê (a importação é a US #125): para voltar, rode " + voltar
-	e.Recovery = "para manter a Central que está no central.db, volte com " + voltar + " e fique nesse ref até a importação (#125); definir ORQ_DATABASE_URL começa uma Central vazia"
+	e.Recovery = "para manter a Central que está no central.db, volte com " + voltar + " e fique nesse ref até a importação (#125); um orq servidor sobre um ORQ_DATABASE_URL novo começa uma Central vazia"
 	return &e
+}
+
+// banco abre o PostgreSQL da Central. Só o orq servidor o usa.
+func (a *App) banco(ctx context.Context) (*central.Store, error) {
+	url, err := central.URLBanco(a.Env)
+	if err != nil {
+		return nil, a.lembrarDoSQLite(err)
+	}
+	return central.Open(ctx, url)
 }
 
 func (a *App) resolucao() central.Resolucao {
@@ -186,13 +207,13 @@ func (a *App) resolucao() central.Resolucao {
 }
 
 // coordAtual exige o coordenador corrente.
-func (a *App) coordAtual(ctx context.Context, st *central.Store) (central.Coordenador, error) {
+func (a *App) coordAtual(ctx context.Context, st api.Central) (central.Coordenador, error) {
 	return st.ResolverCoord(ctx, a.resolucao())
 }
 
 // coordOpcional resolve o coordenador quando dá. Nome pedido (--coord ou $ORQ_COORD) que não
 // existe é erro; pane sem coordenador registrado só quer dizer que não há coordenador corrente.
-func (a *App) coordOpcional(ctx context.Context, st *central.Store) (*central.Coordenador, error) {
+func (a *App) coordOpcional(ctx context.Context, st api.Central) (*central.Coordenador, error) {
 	r := a.resolucao()
 	c, err := st.ResolverCoord(ctx, r)
 	if err == nil {
@@ -213,11 +234,13 @@ func usoDe(err error) error {
 }
 
 // versaoInfo é a saída de orq version. O orq upgrade lê o commit para conferir se os binários
-// estão na mesma versão e o schema para saber se cada um abre o banco.
+// estão na mesma versão e a API para saber se cada um fala com o orq servidor; o schema é o do
+// banco que o orq servidor deste binário atende.
 type versaoInfo struct {
 	Versao string `json:"versao"`
 	Commit string `json:"commit,omitempty"`
 	Schema int    `json:"schema"`
+	API    int    `json:"api"`
 }
 
 // currentCommit prefere o ldflags, depois o vcs.revision do go build e, por fim, o commit que

@@ -22,7 +22,7 @@ go install github.com/BasisTI/orq/cmd/orq@latest
 orq version
 ```
 
-Precisa de um PostgreSQL (veja [Banco](#banco)) e de Go 1.27 ou mais novo, também para o build do plugin. Não usa cgo. O build do plugin não recebe o PATH do plugin: `scripts/build-plugin.sh` procura o `go` no PATH e, depois, em `/usr/local/go/bin`, `~/go/bin`, `~/.local/go/bin`, `~/sdk/go/bin`, `/home/linuxbrew/.linuxbrew/bin`, `/opt/homebrew/bin`, `/usr/lib/go/bin` e `/usr/bin`; `ORQ_GO` aponta outro.
+Precisa de um [`orq servidor`](#servidor-central) no ar, com um PostgreSQL (veja [Banco](#banco)), e de Go 1.27 ou mais novo, também para o build do plugin. Não usa cgo. O build do plugin não recebe o PATH do plugin: `scripts/build-plugin.sh` procura o `go` no PATH e, depois, em `/usr/local/go/bin`, `~/go/bin`, `~/.local/go/bin`, `~/sdk/go/bin`, `/home/linuxbrew/.linuxbrew/bin`, `/opt/homebrew/bin`, `/usr/lib/go/bin` e `/usr/bin`; `ORQ_GO` aponta outro.
 
 ### Atualização
 
@@ -32,7 +32,7 @@ Precisa de um PostgreSQL (veja [Banco](#banco)) e de Go 1.27 ou mais novo, tamb�
 > orq upgrade --ref 87ed6245d86223fc2e5b243a76fec280bd6e3e98
 > ```
 
-O `orq` do `PATH` (o do `go install`) e o do plugin do Herdr compartilham o mesmo banco, e uma migration é de mão única: quem abre o banco migra. Um comando atualiza tudo:
+O `orq` do `PATH` (o do `go install`) e o do plugin do Herdr falam com o mesmo `orq servidor`, e só ele abre o banco; uma migration é de mão única e quem a aplica é o servidor, ao subir. Um comando atualiza os binários e o daemon:
 
 ```bash
 orq upgrade [--ref main]
@@ -40,16 +40,16 @@ orq upgrade [--ref main]
 
 Ele roda `go install github.com/BasisTI/orq/cmd/orq@<ref>` (só quando existe um `orq` do `go install` que não é o mesmo arquivo que o do plugin) e `herdr plugin install BasisTI/orq --ref <ref> --yes`, e então reinicia o daemon: confere que o pid da trava é o `orq daemon` deste diretório de estado (mesmo usuário, executável `orq`, ambiente e dono da `flock`; senão recusa com `daemon_alheio` e não sinaliza nada), manda `SIGTERM` ao antigo, espera a trava `daemon.lock` soltar e sobe o novo com o mesmo ambiente e os mesmos `--tick` e `--intervalo-remoto`. No fim, confere que cada binário encontrado (`PATH`, `go install`, plugin) e o daemon em execução estão no mesmo commit; o que ficou para trás sai nomeado, com o motivo e se ainda abre o banco, e o comando termina com `upgrade_incompleto` (exit 4).
 
-- Uma falha no `go install` ou no plugin não impede a outra etapa. Se nenhum binário atualizou, o daemon nem é tocado; se algum atualizou, o daemon sobe a partir dele. O daemon novo só conta como no ar depois de abrir o banco e achá-lo compatível (o `--detach` espera esse aviso, e não só a trava `daemon.lock`); se ele sai antes, o upgrade mostra o erro dele e o estado final. Se o daemon novo não sobe, o comando volta ao daemon anterior (guarda uma cópia do binário dele durante a troca). O daemon que não solta a trava em 30 s fica como está: o upgrade não usa `SIGKILL`. Nada disso deixa o daemon parado, a não ser que nem o anterior volte, e então a etapa `daemon` diz `daemon PARADO`.
+- Uma falha no `go install` ou no plugin não impede a outra etapa. Se nenhum binário atualizou, o daemon nem é tocado; se algum atualizou, o daemon sobe a partir dele. O daemon novo só conta como no ar depois que o `orq servidor` o atende e aceita escrita (o `--detach` espera esse aviso, e não só a trava `daemon.lock`); se ele sai antes, o upgrade mostra o erro dele e o estado final. Se o daemon novo não sobe, o comando volta ao daemon anterior (guarda uma cópia do binário dele durante a troca). O daemon que não solta a trava em 30 s fica como está: o upgrade não usa `SIGKILL`. Nada disso deixa o daemon parado, a não ser que nem o anterior volte, e então a etapa `daemon` diz `daemon PARADO`.
 - Rodar de novo só repete o que falta: o daemon que já roda a versão nova não é reiniciado.
 - Um `orq` do `PATH` que não é o do `go install` nem o do plugin não é atualizado, mas entra na conferência.
 - Os panes `orq tui` já abertos seguem com o binário antigo. O Herdr 0.9.3 não tem como reabrir um pane com outro comando, então o upgrade lista os pids e pede para fechá-los e abri-los de novo (`orq central abrir`).
-- O comando não abre o banco, então funciona mesmo quando o `orq` instalado recusa o banco com `versao_do_banco`. Não reinicia nem para o servidor do Herdr.
-- `orq version --output json` traz `versao`, `commit` e `schema`; é o que o upgrade lê de cada binário. O build do plugin (`scripts/build-plugin.sh`) grava o commit; o `go install` o traz na pseudo-versão.
+- O comando não abre o banco nem reinicia o `orq servidor` ou o servidor do Herdr. Ele pergunta a versão ao servidor de `ORQ_SERVIDOR_URL` (campo `servidor` da saída) e avisa quando não respondeu ou está noutro commit: reinicie-o depois do upgrade. Se a versão da API mudou, o daemon novo não sobe contra o servidor antigo (o upgrade volta ao anterior): reinicie o servidor e rode `orq upgrade` de novo.
+- `orq version --output json` traz `versao`, `commit`, `schema` e `api` (a versão da API que o binário fala); é o que o upgrade lê de cada binário. O build do plugin (`scripts/build-plugin.sh`) grava o commit; o `go install` o traz na pseudo-versão.
 
 #### Versão mínima de leitor
 
-A versão de um `orq`, para ler o banco, é a última migration que ele embute (`schema`). Cada migration declara, em comentários do próprio `.sql`, a menor versão que ainda usa o banco migrado por ela:
+A versão de um `orq servidor`, para ler o banco, é a última migration que ele embute (`schema`). Cada migration declara, em comentários do próprio `.sql`, a menor versão que ainda usa o banco migrado por ela:
 
 ```sql
 -- orq:leitor-minimo 4
@@ -62,13 +62,11 @@ Sem diretiva, vale o número da própria migration (só abre quem a tem); `escri
 
 O esquema do PostgreSQL começa na migration `0014` (as `0001` a `0013` eram do SQLite e saíram com ele): um `orq` anterior não conhece este banco.
 
-**Daemon.** O daemon fica aberto o tempo todo e confere o banco a cada ciclo. Se outro processo migrar o banco para além do que ele escreve (`banco_somente_leitura`) ou lê (`versao_do_banco`), ele registra `orq daemon sai por erro (<código>)` no log, solta a trava e sai com exit 4, em vez de ficar vivo sem escrever; `orq upgrade` sobe o daemon da versão nova.
-
-Antes de aplicar uma migration, o `orq` consulta `version` dos outros binários conhecidos (`PATH`, `go install`, plugin e o daemon em execução) e avisa no stderr os que deixam de abrir o banco, ou passam a abri-lo só para leitura, depois dela.
+**Clientes.** CLI, daemon e TUI não abrem o banco: o que precisa ser compatível entre eles e o servidor é a versão da API. Um cliente e um servidor de versões diferentes se recusam (`cliente_desatualizado` ou `servidor_desatualizado`, exit 4). Dois `orq servidor` sobre o mesmo banco seguem as regras acima.
 
 ## Banco
 
-O estado da Central fica num PostgreSQL, indicado em `ORQ_DATABASE_URL` (no ambiente ou no `orq.env` do plugin):
+O estado da Central fica num PostgreSQL que só o [`orq servidor`](#servidor-central) abre, indicado em `ORQ_DATABASE_URL` (no ambiente dele ou no `orq.env` do plugin):
 
 ```bash
 ORQ_DATABASE_URL=postgres://usuario:senha@host:5432/banco
@@ -83,18 +81,18 @@ docker run -d --name orq-postgres --restart unless-stopped \
 echo 'ORQ_DATABASE_URL=postgres://orq:orq@127.0.0.1:5432/orq?sslmode=disable' >> "$(herdr plugin config-dir orq)/orq.env"
 ```
 
-O usuário precisa poder criar tabelas no esquema corrente (o `search_path` da URL, se houver; o `public` sem ele). O primeiro `orq` que abre o banco cria o esquema; as migrations seguintes são aplicadas por quem abrir primeiro. Vários coordenadores, em processos e máquinas diferentes, escrevem ao mesmo tempo: toda escrita é uma transação curta que grava o evento no diário junto, toma a trava de escrita do esquema (um advisory lock) e espera a vez por até 15 s; toda leitura vê um único instante.
+O usuário precisa poder criar tabelas no esquema corrente (o `search_path` da URL, se houver; o `public` sem ele). O servidor cria o esquema na primeira subida e aplica as migrations seguintes ao subir. Vários coordenadores, em processos diferentes, escrevem ao mesmo tempo: toda escrita é uma transação curta que grava o evento no diário junto, toma a trava de escrita do esquema (um advisory lock) e espera a vez por até 15 s; toda leitura vê um único instante.
 
 `$ORQ_STATE_DIR` (sem a variável, `$XDG_STATE_HOME/orq` e, sem ela, `~/.local/state/orq`) guarda só o que é da máquina: a trava `daemon.lock` e o `daemon.log`.
 
-**Daemon antes do banco.** Na partida, Postgres fora do alcance é falha (`banco_indisponivel`), a não ser com `orq daemon --espera-banco <prazo>`; o startup do plugin usa `10m`, porque no boot o container pode subir depois do Herdr. Credencial recusada ou banco inexistente falham na hora.
+**Daemon antes do servidor.** Na partida, `orq servidor` fora do alcance é falha (`servidor_indisponivel`), a não ser com `orq daemon --espera-servidor <prazo>`; o startup do plugin usa `10m`, porque no boot o servidor (ou o container do Postgres) pode subir depois do Herdr. Configuração errada falha na hora.
 
 #### Quem vem do SQLite
 
 O `orq` não lê mais o `central.db` antigo, e a importação dele para o servidor ainda não existe (US #125). **Antes de qualquer `orq upgrade` num ambiente com Central SQLite em uso (por exemplo, o `cedagente`):**
 
 1. Não atualize para o `main`, que é o destino padrão. Fique em `orq upgrade --ref 87ed6245d86223fc2e5b243a76fec280bd6e3e98` até a virada com o importador.
-2. Definir `ORQ_DATABASE_URL` não migra nada: o `orq` novo abre uma Central vazia, sem coordenadores, ondas nem pendências.
+2. Subir o `orq servidor` sobre um `ORQ_DATABASE_URL` novo não migra nada: ele abre uma Central vazia, sem coordenadores, ondas nem pendências.
 3. Se o ambiente já foi atualizado, o `central.db` segue intacto: o mesmo comando volta ao SQLite. O que tiver sido gravado no Postgres nesse meio-tempo não volta junto.
 
 ## Servidor central
@@ -103,12 +101,41 @@ O `orq` não lê mais o `central.db` antigo, e a importação dele para o servid
 orq servidor [--escuta 127.0.0.1:8377] [--cabecalho X-Orq-User]
 ```
 
-Um processo só, sobre o `ORQ_DATABASE_URL`, com a Central (a mesma web do `orq daemon --web`), a página pública das specs (`GET /s/<código>`, sem usuário) e a base da API, só de leitura: `GET /api/v1/saude` (sem usuário), `/api/v1/versao` e `/api/v1/snapshot`. Enquanto não há login próprio (US #56), ele **só escuta no loopback**: `--escuta 127.0.0.1:<porta>` (também `ORQ_SERVIDOR_ESCUTA`), em que quem responde é `local`, ou `--escuta unix:<caminho>`, atrás de um proxy que autentica e manda o usuário em `--cabecalho` (`ORQ_WEB_CABECALHO`). O proxy não deve exigir login em `/s/` nem nos estáticos dessa página, e os cuidados de [Link público da spec](#link-público-da-spec) (limite de taxa e log sem o código) valem aqui também. O `orq servidor` não consulta Herdr, forjas nem Taiga e não avisa coordenadores: isso segue no `orq daemon`. 
+Um processo só, sobre o `ORQ_DATABASE_URL`, com a Central pela web, a página pública das specs (`GET /s/<código>`, sem usuário) e a API que a CLI, o daemon e o TUI usam. Enquanto não há login próprio (US #56), ele **só escuta no loopback**: `--escuta 127.0.0.1:<porta>` (também `ORQ_SERVIDOR_ESCUTA`), em que quem responde pela web é `local`, ou `--escuta unix:<caminho>`, atrás de um proxy que autentica e manda o usuário em `--cabecalho` (`ORQ_WEB_CABECALHO`). O proxy não deve exigir login em `/s/` nem nos estáticos dessa página, e os cuidados de [Link público da spec](#link-público-da-spec) (limite de taxa e log sem o código) valem aqui também. O `orq servidor` não consulta Herdr, forjas nem Taiga e não avisa coordenadores: isso é do `orq daemon`, na máquina de quem usa.
+
+**Os clientes.** Todo comando que lê ou grava a Central, o daemon e o TUI falam com o servidor, no endereço de `ORQ_SERVIDOR_URL` (no ambiente ou no `orq.env` do plugin); não há valor padrão nem fila local. `http://` só vale no loopback; para fora dele, `https://`; `unix:/caminho/web.sock` (ou só `unix:`, o socket padrão `$XDG_RUNTIME_DIR/orq/web.sock`) fala pelo socket, com o usuário do sistema no cabeçalho de `ORQ_WEB_CABECALHO`.
+
+```bash
+cat >> "$(herdr plugin config-dir orq)/orq.env" <<'X'
+ORQ_SERVIDOR_URL=http://127.0.0.1:8377
+X
+```
+
+O servidor precisa ficar no ar; o plugin não o sobe. Como o `orq servidor` lê o mesmo `orq.env`, uma unidade de usuário do systemd basta (depois do `orq upgrade`, `systemctl --user restart orq-servidor`):
+
+```ini
+# ~/.config/systemd/user/orq-servidor.service
+[Unit]
+Description=orq servidor
+
+[Service]
+ExecStart=%h/go/bin/orq servidor
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+**A API.** `POST /api/v1/rpc/<Método>` (as operações da Central; os argumentos vão em JSON) e `POST /api/v1/daemon/acoes` (a espera longa do daemon), com o cabeçalho `X-Orq-Api`; `GET /api/v1/saude` (sem usuário), `/api/v1/versao` e `/api/v1/snapshot`. As regras continuam na store, no servidor, que não guarda credencial de Herdr, forja nem Taiga e nunca conecta nas máquinas. **Enquanto não há token (US #56), a API não autentica ninguém**: no loopback, qualquer processo local lê e grava a Central; por isso o proxy do socket Unix não deve repassar `/api/`.
+
 **Proxy no socket Unix.** A Central e a página pública saem pelo mesmo socket, e **toda requisição que chega a ele com o cabeçalho de usuário é tratada como autenticada**. A rota sem login tem de encaminhar só a página pública e **apagar o cabeçalho que o cliente mandar**; a rota com login o sobrescreve. Em Caddy:
 
 ```caddyfile
 orq.exemplo.com {
 	@publico path /s/* /estatico/app.css /estatico/orq-icon-64.png /estatico/fontes/*
+	handle /api/* {
+		respond 404
+	}
 	handle @publico {
 		reverse_proxy unix//run/user/1000/orq/web.sock {
 			header_up -X-Orq-User
@@ -125,16 +152,15 @@ orq.exemplo.com {
 }
 ```
 
-Um host só para a página pública leva o primeiro `handle` e um `respond 404` no resto. Quem tinha um vhost apontado para o socket do `--web-publico` não pode só trocar o caminho pelo do `orq servidor`.
-
-A CLI ainda fala direto com o banco; passar a usar a API é a US #124.
+Um host só para a página pública leva o `handle @publico` e um `respond 404` no resto. Quem tinha um vhost apontado para o socket do antigo `orq daemon --web-publico` não pode só trocar o caminho pelo do `orq servidor`.
 
 ## Saída e erros
 
 - `--output json|text`. Sem a flag, texto num terminal e JSON fora dele. `orq snapshot` sai sempre em JSON.
 - Erro vai para o stderr como `{"error":{"code","cause","recovery"}}` (ou `erro [code]: cause` em texto).
 - `banco_ocupado` (exit 4) separa os dois casos no `recovery`: outro processo segurou o banco por mais de 15 s, ou o Postgres desfez a transação por disputa.
-- Sem `ORQ_DATABASE_URL` (ou com uma URL inválida), `banco_nao_configurado` (exit 2); Postgres fora do alcance ou recusando a conexão, `banco_indisponivel` (exit 1). Nenhum dos dois repete a senha. O daemon, já no ar, trata `banco_ocupado` e `banco_indisponivel` como passageiros e tenta no ciclo seguinte.
+- Cliente: sem `ORQ_SERVIDOR_URL` (ou com um endereço inválido), `servidor_nao_configurado` (exit 2). Sem conexão com o servidor, `servidor_indisponivel` (exit 1): numa escrita, o `recovery` diz que aquela escrita não foi gravada. Pedido de escrita que saiu e ficou sem resposta é `servidor_sem_resposta` (exit 1): pode ter sido gravado, confira com `orq diario` antes de repetir. Versões de API diferentes: `cliente_desatualizado` ou `servidor_desatualizado` (exit 4). O daemon, já no ar, trata os passageiros (inclusive os do banco do servidor) e tenta no ciclo seguinte.
+- Servidor: sem `ORQ_DATABASE_URL` (ou com uma URL inválida), `banco_nao_configurado` (exit 2); Postgres fora do alcance ou recusando a conexão, `banco_indisponivel` (exit 1). Nenhum dos dois repete a senha, e a resposta da API não leva a causa do banco (ela fica no log do servidor).
 - Códigos de saída: `0` ok, `1` inesperado, `2` uso (inclui `ref_ambigua` e `coord_nao_resolvido`), `4` conflito (`transicao_invalida`, `us_em_outra_onda`, `us_ja_na_onda`, `onda_encerrada`, `pendencia_resolvida`, `banco_ocupado`), `5` não encontrado.
 
 ## Coordenador corrente
@@ -182,14 +208,14 @@ Em `onda list` e `pend list`, `--coord` filtra pelo coordenador dono da onda; em
 | `orq diario [--us <ref>] [--onda N] [--coord X] [--limite 50]` | Eventos gravados, do mais antigo ao mais novo (toda escrita gera um). |
 | `orq snapshot [--incluir-encerradas] [--json]` | Estado consolidado em JSON versionado (`--json` é aceito, mas a saída já é sempre JSON); contrato em [`docs/snapshot.md`](docs/snapshot.md). |
 | `orq atualizar [--fonte herdr\|mr\|taiga] [--forcar]` | Consulta as fontes uma vez (todas, sem `--fonte`; repetível ou `mr,taiga`), grava o cache e, com o Herdr entre elas, confere os tokens de sidebar. Cada chave respeita o TTL; `--forcar` ignora o TTL e a suspensão por autenticação. |
-| `orq servidor [--escuta 127.0.0.1:8377\|unix:<caminho>] [--cabecalho H]` | A Central, a página pública das specs e a API num servidor só (veja [Servidor central](#servidor-central)). |
-| `orq daemon [--tick 5s] [--intervalo-remoto 15s] [--detach] [--espera-banco 10m] [--web unix:<caminho>\|127.0.0.1:<porta>] [--web-url URL] [--web-cabecalho H]` | Mantém o cache e os tokens vivos, em primeiro plano, até SIGTERM/SIGINT. Um por máquina. Importa as pendências e avisa o coordenador; com `--web`, serve a página das pendências. `--detach` sobe o daemon noutro processo (sessão própria, log em `daemon.log` no diretório de estado), espera ele abrir o banco e sai (se o filho sai antes, falha com o erro dele); com um daemon já no ar, só diz o pid dele. |
+| `orq servidor [--escuta 127.0.0.1:8377\|unix:<caminho>] [--cabecalho H]` | A Central pela web, a página pública das specs e a API num servidor só, sobre o PostgreSQL (veja [Servidor central](#servidor-central)). |
+| `orq daemon [--tick 5s] [--intervalo-remoto 15s] [--detach] [--espera-servidor 10m] [--web-url URL]` | Mantém o cache e os tokens vivos, em primeiro plano, até SIGTERM/SIGINT. Um por máquina. Consulta as fontes com as credenciais locais e envia ao servidor; importa as pendências e avisa o coordenador. `--detach` sobe o daemon noutro processo (sessão própria, log em `daemon.log` no diretório de estado), espera ele ficar pronto e sai (se o filho sai antes, falha com o erro dele); com um daemon já no ar, só diz o pid dele. |
 | `orq tui [--coord X \| --todos] [--intervalo 2s]` | A Central no terminal (veja "TUI"). |
 | `orq central abrir [--nome Central] [--sem-foco]` | Cria ou reaproveita o workspace Central com um pane `orq tui --coord X` por coordenador com onda aberta. |
 | `orq focar [<pane>\|<url>]` | `herdr agent focus` no pane, dado pelo id ou por `https://orq.local/pane/<id>`; sem argumento, lê `$HERDR_PLUGIN_CLICKED_URL` (a ação `focar-pane`). |
 | `orq plugin configurar [--tecla prefix+u] [--tecla-central prefix+shift+u] [--config <arquivo>]` | Acrescenta ao `config.toml` do Herdr as linhas da sidebar e as teclas do plugin. |
 | `orq plugin desconfigurar [--config <arquivo>]` | Tira do `config.toml` só o que `configurar` acrescentou. |
-| `orq plugin doctor [--config <arquivo>]` | Binários, daemon, plugin registrado, sidebar, teclas e banco. |
+| `orq plugin doctor [--config <arquivo>]` | Binários, daemon, plugin registrado, sidebar, teclas e o `orq servidor`. |
 | `orq recursos gravar <ref> [--repo R --worktree W --branch B] [--pane NOME]… [--aprovado URL=SHA]…` | Grava (ou completa) o `recursos.json` da US na pasta de trabalho e imprime o `TMPDIR` do worker e os rótulos Docker (veja [Limpeza depois do merge](#limpeza-depois-do-merge)). |
 | `orq recursos ver <ref>` | Mostra o `recursos.json` da US. |
 | `orq recursos reabrir <ref>` | Abre a rodada de correção depois do teste: sobe a geração do `recursos.json` e guarda as MRs de agora como encerradas. Rode **antes** de recriar o worktree. |
@@ -199,6 +225,8 @@ Em `onda list` e `pend list`, `--coord` filtra pelo coordenador dono da onda; em
 | `orq version` | Versão, commit e `schema` (a última migration que o binário embute). |
 
 ### Daemon e enriquecedores
+
+**A conexão com o servidor.** O daemon mantém aberta uma conexão de saída (uma espera longa de até 20 s, renovada em seguida) pela qual o servidor diz o que há para fazer: avisar um coordenador (`herdr agent prompt`), conferir a limpeza depois do merge e dar ao pane do coordenador o nome da onda. As ações ficam guardadas no banco: o daemon que volta de uma queda recebe o que apareceu no intervalo, e os ciclos por tempo continuam como rede de segurança. O servidor nunca conecta na máquina. Há um daemon por usuário e máquina; dirigir cada ação à sua máquina é a US #58.
 
 `orq daemon` roda em primeiro plano (o log vai para o stderr; o plugin do Herdr o inicia com `--detach`, e o log vai para `daemon.log` no diretório de estado) e só existe um por diretório de estado: ele segura um `flock` em `daemon.lock`, e o segundo sai com `daemon_ativo` (exit 4) dizendo o pid do primeiro. A cada tick ele lê o Herdr (`herdr api snapshot`) e confere os tokens; MR e Taiga são olhados a cada `--intervalo-remoto`, cada chave com o seu TTL (MR 60 s, Taiga 5 min). Ele também assina `pane.agent_status_changed` dos panes das ondas abertas no socket do Herdr (`$HERDR_SOCKET_PATH`, a sessão de `$HERDR_SESSION` ou `~/.config/herdr/herdr.sock`) e republica na hora; em `events_lost`, reassina e reconcilia com uma leitura completa. Ao sair, limpa os tokens que publicou e que ainda têm o valor dele.
 
@@ -212,7 +240,7 @@ As ferramentas (`herdr`, `glab`, `gh`, `taiga`, `git`, `docker` e `go`) são cha
 2. `$XDG_CONFIG_HOME/herdr/plugins/config/orq`, quando `XDG_CONFIG_HOME` é um caminho absoluto;
 3. `$HOME/.config/herdr/plugins/config/orq`.
 
-`HERDR_CONFIG_PATH` só move o `config.toml` e não conta. (O Herdr aceita `XDG_CONFIG_HOME` vazio ou relativo e devolve então um caminho relativo ao diretório corrente; o orq ignora os dois e usa o `HOME`.) A precedência não muda: o ambiente do processo vence o arquivo, e o arquivo só fornece chaves `ORQ_`. `orq plugin doctor` mostra, para as sete ferramentas, de onde veio o caminho (`variavel`, `orq.env`, `HERDR_BIN_PATH` ou `diretorio`) e compara o que o daemon e o shell atual resolvem, nas ferramentas e em cinco opções: `ORQ_DATABASE_URL` (mostrada sem a senha), `ORQ_STATE_DIR`, `ORQ_TRABALHO_DIR`, `ORQ_TMP_DIR` e `ORQ_LIMPEZA_AUTOMATICA` (valor efetivo e origem — processo, `orq.env` ou padrão — dos dois lados; diferença é aviso, porque o daemon e o coordenador precisam das mesmas raízes). Com um daemon ativo do mesmo usuário (pid da `daemon.lock`, confirmado como o `orq upgrade` confirma: executável `orq daemon`, dono da flock), o doctor lê de `/proc/<pid>/environ` só `ORQ_*`, `HOME`, `USER`, `HERDR_BIN_PATH`, `HERDR_PLUGIN_CONFIG_DIR`, `XDG_CONFIG_HOME` e `XDG_STATE_HOME` e resolve com elas, mais o `orq.env`, o que o daemon usa. Sem daemon ou sem ambiente legível, o item `daemon e shell` diz que é uma simulação (só o `orq.env` fornece `ORQ_*` ao daemon) e que o daemon em execução não foi conferido; ele nunca vira `ok` assim. Se o `orq.env` é mais novo que o daemon, o item `orq.env e daemon` avisa que é preciso reiniciá-lo, porque ele só lê o arquivo ao subir. Ferramenta que nenhum dos lados resolve também é aviso, com o nome dela.
+`HERDR_CONFIG_PATH` só move o `config.toml` e não conta. (O Herdr aceita `XDG_CONFIG_HOME` vazio ou relativo e devolve então um caminho relativo ao diretório corrente; o orq ignora os dois e usa o `HOME`.) A precedência não muda: o ambiente do processo vence o arquivo, e o arquivo só fornece chaves `ORQ_`. `orq plugin doctor` mostra, para as sete ferramentas, de onde veio o caminho (`variavel`, `orq.env`, `HERDR_BIN_PATH` ou `diretorio`) e compara o que o daemon e o shell atual resolvem, nas ferramentas e em cinco opções: `ORQ_SERVIDOR_URL`, `ORQ_STATE_DIR`, `ORQ_TRABALHO_DIR`, `ORQ_TMP_DIR` e `ORQ_LIMPEZA_AUTOMATICA` (valor efetivo e origem — processo, `orq.env` ou padrão — dos dois lados; diferença é aviso, porque o daemon e o coordenador precisam das mesmas raízes). Com um daemon ativo do mesmo usuário (pid da `daemon.lock`, confirmado como o `orq upgrade` confirma: executável `orq daemon`, dono da flock), o doctor lê de `/proc/<pid>/environ` só `ORQ_*`, `HOME`, `USER`, `HERDR_BIN_PATH`, `HERDR_PLUGIN_CONFIG_DIR`, `XDG_CONFIG_HOME` e `XDG_STATE_HOME` e resolve com elas, mais o `orq.env`, o que o daemon usa. Sem daemon ou sem ambiente legível, o item `daemon e shell` diz que é uma simulação (só o `orq.env` fornece `ORQ_*` ao daemon) e que o daemon em execução não foi conferido; ele nunca vira `ok` assim. Se o `orq.env` é mais novo que o daemon, o item `orq.env e daemon` avisa que é preciso reiniciá-lo, porque ele só lê o arquivo ao subir. Ferramenta que nenhum dos lados resolve também é aviso, com o nome dela.
 
 Tokens de sidebar (`herdr pane|workspace report-metadata --source orq`), conferidos a cada tick contra o que o Herdr mostra — os tokens somem quando o servidor do Herdr reinicia, e o daemon republica:
 
@@ -261,13 +289,13 @@ orq spec link revogar TG-61 2
 - **Código.** 32 bytes de `crypto/rand` em base64url (256 bits). O banco guarda só o SHA-256 dele; a consulta é pelo hash. O código não vai para o diário, para a listagem nem para o log, e o orq não consegue mostrar a URL de novo: se a perder, revogue e gere outro.
 - **Vários links por spec**, cada um com rótulo (`--para`, até 80 caracteres), validade opcional (`--expira 30d`, `12h` ou `90m`; até 3650d) e revogação própria. A **revogação é definitiva**: `gerar` depois dela cria código novo e nunca devolve um revogado. `listar` mostra id, rótulo, criação, validade, estado (ativo, revogado, expirado), último acesso e contador.
 - **Base da URL.** `--url-publica` ou, sem a flag, `ORQ_WEB_PUBLICO_URL` (ambiente ou `orq.env`). Sem nenhuma das duas, o `gerar` recusa com `url_publica_ausente` (exit 2) e não cria o link; nunca usa `ORQ_WEB_URL`, que é o da Central, atrás do login.
-- **Socket próprio.** `orq daemon --web-publico unix:<caminho>` (ou só o caminho absoluto; ou `127.0.0.1:<porta>` para uso local; `ORQ_WEB_PUBLICO` é o padrão da flag, e o `--detach` a repassa). Tem de ser outro socket que o de `--web`. Só responde a `GET /s/<código>` e aos estáticos que a página usa (`app.css`, `orq-icon-64.png` e as fontes `.woff2`; o resto de `/estatico/` dá o 404); código inexistente, revogado, expirado ou malformado e qualquer outra rota dão o **mesmo 404**, com o mesmo corpo e os mesmos cabeçalhos. O handler só recebe a interface `web.FontePublica` (spec por hash e registro de acesso), sem `Snapshot` nem `Store`. Toda resposta leva `Referrer-Policy: no-referrer`, `Cache-Control: no-store` e `X-Robots-Tag: noindex`. O log do daemon só traz a rota (`/s/{codigo} 200`), nunca o caminho.
+- **Servidor.** A página pública sai do `orq servidor`, no mesmo endereço da Central, e é a única rota sem usuário (veja o exemplo de proxy em [Servidor central](#servidor-central)). Só responde a `GET /s/<código>` e aos estáticos que a página usa (`app.css`, `orq-icon-64.png` e as fontes `.woff2`; o resto de `/estatico/` dá o 404); código inexistente, revogado, expirado ou malformado dá o **mesmo 404**, com o mesmo corpo e os mesmos cabeçalhos. O handler só recebe a interface `web.FontePublica` (spec por hash e registro de acesso), sem `Snapshot` nem `Store`. Toda resposta leva `Referrer-Policy: no-referrer`, `Cache-Control: no-store` e `X-Robots-Tag: noindex`. O log só traz a rota (`/s/{codigo} 200`), nunca o caminho.
 - **A página** é uma só, `GET /s/<código>`: a faixa do topo (título da US, hora da leitura e o estado), um índice de âncoras e uma seção por arquivo, nesta ordem: **Spec, Plano, Decisões, os outros `.md` da pasta da US, o README do épico e as specs compartilhadas**. As âncoras não saem do nome do arquivo: `us-spec`, `us-plano`, `us-decisoes`, `us-extra-N` (os outros `.md` da pasta da US, numerados na ordem da página), `epico-readme` e `epico-compartilhada-N`; um `README.md` extra da pasta da US (`us-extra-1`) não colide com o do épico. Link relativo para um arquivo do conjunto vira âncora da seção; qualquer outro link relativo vira texto; imagem vira o texto alternativo; HTML cru fica escapado e `javascript:`/`data:` são neutralizados (a mesma blindagem da página da Central). Link `http`, `https` e `mailto` do conteúdo fica como está. Nenhum `href` da página é de rota da Central (`/p/`, `/onda/`, `/projeto/`…) nem cita projeto ou ref, e ela não tem ref, SHA, link da MR, pane, onda nem pendência.
 - **Estado na faixa:** *em validação* (spec registrada, em validação, ou com mudança além do `decisoes.md` depois da aprovação), *aprovada* (aprovada, ou com a MR da spec mesclada) e *entregue*, que só vale com **uma MR do código ligada à US e mesclada (qualquer MR da US que nunca foi MR de spec dela: a atual e as anteriores a um `--substituir` ficam de fora)**: o `done` da US e a onda encerrada não bastam, e a onda "até plano" encerrada com a spec aprovada mostra *aprovada*.
 - **Versão.** O registro da spec tem um número de versão: 1 no registro inicial, +1 a cada `orq spec registrar --substituir`. O `--substituir` **não mexe nos links**: eles seguem e passam a mostrar a spec nova, e a saída avisa "N links ativos passam a mostrar a spec nova". Da versão 2 em, a faixa pública e a da página da spec na Central mostram "Versão N — substituída em DD/MM/AAAA HH:MM"; na versão 1 não há aviso.
 - **Acessos.** Cada `GET` válido (`HEAD` não conta) atualiza último acesso e contador (`MarcarAcesso`), fora do diário, como o cache dos enriquecedores.
 
-**Proxy reverso (passo do coordenador, fora do repositório).** O proxy reverso da máquina da Central precisa: (1) apontar um host público para o socket do `--web-publico`, **sem login** (a Central continua atrás do login, no socket do `--web`); (2) aplicar **limite de taxa por origem** nesse host, com o módulo de limite de taxa do proxy (o orq não limita); (3) gravar o log de acesso desse host **sem o caminho** (ou com o código mascarado) e **sem o cabeçalho `Location` das respostas**: o `//s/<código>` (barra dupla) recebe um redirecionamento 307 do `ServeMux` cujo `Location` traz o código. Depois, ponha `ORQ_WEB_PUBLICO` (o socket) e `ORQ_WEB_PUBLICO_URL` (a base pública, sem o `/s/…`) **no `orq.env` do plugin**, e reinicie o daemon **sem flag** (o `orq upgrade` faz isso, e traz a migration 0013). Não dependa só da flag `--web-publico` na linha de comando: o `orq upgrade` repassa ao daemon novo o ambiente e só `--tick`/`--intervalo-remoto`, então um daemon subido com a flag perde o socket público no próximo upgrade e o proxy passa a dar 502. Validar: o link abre sem login, o revogado dá 404, a Central pede login, o limite de taxa está ativo e o log não tem o código (nem no `Location`).
+**Proxy reverso (passo do coordenador, fora do repositório).** O proxy reverso da máquina do servidor precisa: (1) apontar um host público para o socket do `orq servidor`, **sem login**, encaminhando só a página pública e apagando o cabeçalho de usuário (a Central continua atrás do login); (2) aplicar **limite de taxa por origem** nesse host, com o módulo de limite de taxa do proxy (o orq não limita); (3) gravar o log de acesso desse host **sem o caminho** (ou com o código mascarado) e **sem o cabeçalho `Location` das respostas**: o `//s/<código>` (barra dupla) recebe um redirecionamento 307 do `ServeMux` cujo `Location` traz o código. Depois, ponha `ORQ_WEB_PUBLICO_URL` (a base pública, sem o `/s/…`) no `orq.env`. Validar: o link abre sem login, o revogado dá 404, a Central pede login, a API não responde pelo host público, o limite de taxa está ativo e o log não tem o código (nem no `Location`).
 
 **Migration 0013** (US #61): coluna `spec.versao`, tabela `spec_link` e as colunas `caminho` e `mr_url` de `spec_versao` (cada versão do cache sabe de que registro veio; o daemon não grava, e a leitura não mostra, conteúdo de outra pasta ou MR depois de um `--substituir`). Só aditiva: `leitor-minimo 4`; `escritor-minimo 13`, a própria migration, porque um `orq` anterior faria `--substituir` sem incrementar a versão e gravaria cache sem as colunas novas. Rode `orq upgrade` depois do merge.
 
@@ -313,14 +341,14 @@ opcoes:
 
 **Estados.** Derivados das colunas: *aberta* (`aberta = 1`, sem resposta), *respondida* (`aberta = 1`, com `respondida_em`) e *resolvida* (`aberta = 0`). A respondida continua contando como aberta para encerrar a onda. A resposta pode ser trocada até a pendência ser resolvida: cada troca é um `pend.responder` no diário e zera o aviso ao coordenador. As pendências antigas (abertas por `pend add`) aparecem só com o título e a marca `sem detalhe`.
 
-**Avisos.** O daemon avisa o coordenador da US pelo `herdr agent prompt` (a única escrita dele no Herdr além dos tokens), por uma interface (`Avisador`, com a implementação do Herdr e uma nula):
+**Avisos.** O daemon, chamado pela conexão com o servidor (e a cada ciclo), avisa o coordenador da US pelo `herdr agent prompt` (a única escrita dele no Herdr além dos tokens), por uma interface (`Avisador`, com a implementação do Herdr e uma nula):
 
 - ao importar: `[orq] <projeto> TG-<ref> pendência P<n> aberta: <título> — <url>`;
 - quando a pessoa responde: `[orq] <projeto> TG-<ref> pendência P<n> respondida: opção <id> (<título da opção>) — leia com orq pend ver <chave>`. O texto livre da pessoa **não** vai no prompt: o coordenador o lê com `orq pend ver`.
 
 Só com o coordenador `idle` ou `done` (`herdr agent get`); senão, tenta no ciclo seguinte. No máximo um aviso por coordenador por ciclo, e `avisada_em` (ou `abertura_avisada_em`) evita o duplicado, e o aviso confirma a **versão** da resposta (`resposta_versao`, que sobe a cada troca), não um horário; a troca de resposta gera um aviso novo, mesmo no mesmo segundo. Se o pane do coordenador não tem mais agente (`agent_not_found`), o daemon grava `pend.aviso_falhou` (uma vez), o TUI mostra `[respondida, sem coordenador]` e o aviso sai quando um coordenador reaparecer no pane. A resposta pelo chat (`orq pend responder`) já nasce avisada: quem a grava é o coordenador. Sem o `herdr` (ou com o Avisador nulo), o aviso fica devido e nada é marcado.
 
-**Servidor web.** `orq daemon --web unix:<caminho>` (`--web unix:` usa `$XDG_RUNTIME_DIR/orq/web.sock`, modo 0600, pasta 0700) ou `--web 127.0.0.1:<porta>` para uso local; qualquer outro endereço é recusado. Sem `--web`, o daemon não abre servidor. A web abre antes da prontidão do `--detach`, depois do banco e do limpador; socket que não abre (`web_nao_abriu`, exit 4) é falha de partida. `ORQ_WEB`, `ORQ_WEB_URL` e `ORQ_WEB_CABECALHO` (no ambiente ou no `orq.env` do plugin) são o padrão de `--web`, `--web-url` e `--web-cabecalho`; `--detach` repassa as três ao filho. `ORQ_WEB_URL` também vale para `orq pend importar`, `orq pend ver` e para o link do TUI: use o mesmo valor em todos.
+**Servidor web.** A web é a do [`orq servidor`](#servidor-central); o daemon não serve nada (as flags `--web`, `--web-publico` e `--web-cabecalho` saíram dele, e `ORQ_WEB` e `ORQ_WEB_PUBLICO` no ambiente só geram um aviso no log). `ORQ_WEB_URL` (no ambiente ou no `orq.env`; no daemon, também `--web-url`) é o endereço dessa web que entra nos avisos, no `registrada.json`, no `orq pend ver` e no link do TUI: use o mesmo valor em todos.
 
 | Rota | Conteúdo |
 |---|---|
@@ -336,7 +364,7 @@ Só com o coordenador `idle` ou `done` (`herdr agent get`); senão, tenta no cic
 | `GET /vivo?v=<hash>` | fragmento da atualização de 30 s, por aba (só `hx-swap-oob`: situação, abas, idade dos dados, o `<summary>` de cada onda e US; na Central, também o status do Taiga, as MRs e a lista de pendências de cada US, por diferença contra o `pi` que a página manda; na aba Pendências, os contadores dos grupos); nunca devolve o corpo nem o formulário de uma pendência e não troca nem remove a que está aberta ou com texto digitado (o `app.js` a retém e a marca como desatualizada); lista de ondas ou US diferente da da página vira o aviso "A lista mudou" |
 | `GET /onda/<id>?pagina=N` | o diário da onda (`orq diario --onda`), do mais recente ao mais antigo, 25 por página; recarrega a cada 30 s |
 | `POST /onda/<id>/mensagens` | envia uma mensagem ao coordenador da onda aberta (campo `texto`, até 8 KiB, `application/x-www-form-urlencoded`, mesma proteção de origem e usuário); sem `HX-Request` faz 303 para `/#onda-<id>`, com `HX-Request` devolve a lista `#onda-<id>-msgs` e atualiza `(N)` e `#aviso` via `hx-swap-oob`. O daemon avisa o coordenador via `herdr agent prompt` com `orq msg ver <id>` / `orq msg responder <id>` (sem texto livre no prompt) |
-| `GET /saude` | `ok` se o banco responde e aceita escrita deste `orq` |
+| `GET /saude` | `ok` se o banco responde e aceita escrita do servidor |
 | `GET /estatico/<arquivo>` | o CSS (`app.css`), o `htmx.min.js`, o `app.js`, as fontes e as imagens embutidos no binário; `/estilo.css` deixou de existir. Só `GET`; diretório e o que não está no embed dão 404 |
 
 As páginas são renderizadas no servidor (`html/template`), tema claro, pensadas para a largura de um celular; os formulários são POST e não pedem JS. O CSS (Tailwind + daisyUI, tema `basis-interno`), o htmx, as fontes e os modelos vão embutidos no binário; a web não serve arquivo do disco nem o JSON do `snapshot`. O CSS é gerado por `scripts/build-frontend.sh` (Node 24, só para quem edita o frontend; `go install` e o plugin seguem sem Node) e commitado em `internal/web/estatico/`; o job `frontend` do CI falha se o commitado não bate com o gerado. Spec: [docs/central-web-v2.md](docs/central-web-v2.md).
@@ -358,7 +386,7 @@ A forma é a das páginas de pendências: o mesmo CSS, a mesma CSP e os mesmos c
 
 **Segurança.**
 
-- *Quem responde.* Atrás do Caddy, no socket Unix, o usuário autenticado chega no cabeçalho `X-Orq-User` (`--web-cabecalho` troca o nome) e vira `respondida_por`. No socket Unix, **requisição sem o cabeçalho é recusada** (401; só `/saude` passa), porque quer dizer que não passou pela autenticação. Em TCP o cabeçalho é ignorado (qualquer processo local o forjaria) e `respondida_por = local`; o `Host` precisa ser `127.0.0.1`, `localhost` ou `[::1]` com a porta certa (421 senão). O chat grava `chat`.
+- *Quem responde.* Atrás do Caddy, no socket Unix, o usuário autenticado chega no cabeçalho `X-Orq-User` (`--cabecalho` do `orq servidor` troca o nome) e vira `respondida_por`. No socket Unix, **requisição sem o cabeçalho é recusada** (401; só `/saude` passa), porque quer dizer que não passou pela autenticação. Em TCP o cabeçalho é ignorado (qualquer processo local o forjaria) e `respondida_por = local`; o `Host` precisa ser `127.0.0.1`, `localhost` ou `[::1]` com a porta certa (421 senão). O chat grava `chat`.
 - *Origem.* `http.CrossOriginProtection`: POST de outra origem é recusado (403). O formulário só aceita `application/x-www-form-urlencoded`.
 - *Conteúdo.* O markdown vai pelo goldmark sem `WithUnsafe`: HTML bruto sai escapado (visível, nunca ativo), e só links `http`, `https`, `mailto`, âncora e caminho relativo sobrevivem (`javascript:`, `data:` e `//host` viram `#`); imagem perde o endereço. Título, opções e respostas são escapados pelo `html/template`.
 - *Cabeçalhos.* `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'` (sem `unsafe-inline`: nenhum `<script>` nem `style=` nas páginas), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`.
@@ -372,7 +400,7 @@ A forma é a das páginas de pendências: o mesmo CSS, a mesma CSP e os mesmos c
 
 ### TUI
 
-`orq tui` desenha a Central a partir do mesmo snapshot de `orq snapshot`, relido a cada `--intervalo` (2 s); quem consulta as fontes é o daemon, o TUI só lê o cache. Com `--coord X`, as ondas abertas de um coordenador (é o que roda nos panes do workspace Central); com `--todos`, um bloco por coordenador com o total de pendências abertas (o popup do plugin); sem nenhum dos dois, o coordenador corrente ou, sem ele, todos.
+`orq tui` desenha a Central a partir do mesmo snapshot de `orq snapshot`, relido a cada `--intervalo` (2 s); quem consulta as fontes é o daemon, o TUI só lê o cache, pela API do `orq servidor`. Com `--coord X`, as ondas abertas de um coordenador (é o que roda nos panes do workspace Central); com `--todos`, um bloco por coordenador com o total de pendências abertas (o popup do plugin); sem nenhum dos dois, o coordenador corrente ou, sem ele, todos.
 
 ```
  convey · sgo-cli                               até MR pronta  1/4 ▰▱▱▱  1 pend
@@ -405,11 +433,11 @@ A forma é a das páginas de pendências: o mesmo CSS, a mesma CSP e os mesmos c
 - Pendências abertas numa tabela menor: id, tipo com cor, texto em até 2 linhas (cortado com `…` depois), idade e o `↗`, que foca o pane que perguntou.
 - Os tons de fundo seguem a cor de fundo que o terminal informa ao bubbletea (claro ou escuro), sem esperar a resposta: até ela chegar, e num terminal que não responde, valem os do escuro.
 - Erro de fonte não esconde o valor: a tela mostra o último valor bom, um `*` apagado marca o título ou a MR cuja consulta mais recente falhou, e o rodapé dá a idade de cada fonte e o código do erro.
-- Nada que a leitura do banco ou o foco façam derruba a tela: o erro vai para a linha de status (ex. `foco em wB:p3 falhou: binario_ausente: …`) e o TUI segue.
+- Nada que a leitura do servidor ou o foco façam derruba a tela: o erro vai para a linha de status (ex. `foco em wB:p3 falhou: binario_ausente: …`) e o TUI segue.
 
 ### Workspace Central
 
-`orq central abrir` acha o workspace pelo rótulo (`--nome`, padrão `$ORQ_CENTRAL_NOME` ou `Central`), cria se não existe e deixa nele um pane rodando `orq tui --coord X` (pelo caminho absoluto do `orq` que rodou o comando, com `ORQ_STATE_DIR`, os binários dele e o `ORQ_DATABASE_URL`, quando a URL não tem senha; com senha, ela não vai para a linha de comando, o comando avisa, e o pane precisa achá-la no `orq.env`) para cada coordenador com onda aberta. É idempotente: os panes são reconhecidos pelo rótulo `orq · <coordenador>` e conferidos com `herdr pane process-info`. Com o `orq tui --coord X` rodando, o pane fica (`mantido`); de volta ao shell, porque o TUI saiu com `q`, caiu ou nunca subiu, o TUI é lançado de novo no mesmo pane (`relancado`); com outro processo em primeiro plano, o orq não manda nada para ele (`ocupado`, com o processo no `detalhe`). O que falta é criado na grade (abaixo), e depois de cada lançamento o comando espera até 5 s o TUI aparecer; se não aparece, o `detalhe` da ação diz. O pane de um coordenador sem onda aberta é fechado, se estiver no TUI ou no shell, porque não teria o que mostrar (a próxima chamada o recria quando houver onda), e a grade se refaz sem buraco. Panes sem esse rótulo não são tocados. Sem coordenador com onda aberta, o workspace não é criado. Sem `--sem-foco`, foca o workspace no fim.
+`orq central abrir` acha o workspace pelo rótulo (`--nome`, padrão `$ORQ_CENTRAL_NOME` ou `Central`), cria se não existe e deixa nele um pane rodando `orq tui --coord X` (pelo caminho absoluto do `orq` que rodou o comando, com `ORQ_STATE_DIR`, os binários dele e o `ORQ_SERVIDOR_URL`, quando ele não vem do `orq.env`) para cada coordenador com onda aberta. É idempotente: os panes são reconhecidos pelo rótulo `orq · <coordenador>` e conferidos com `herdr pane process-info`. Com o `orq tui --coord X` rodando, o pane fica (`mantido`); de volta ao shell, porque o TUI saiu com `q`, caiu ou nunca subiu, o TUI é lançado de novo no mesmo pane (`relancado`); com outro processo em primeiro plano, o orq não manda nada para ele (`ocupado`, com o processo no `detalhe`). O que falta é criado na grade (abaixo), e depois de cada lançamento o comando espera até 5 s o TUI aparecer; se não aparece, o `detalhe` da ação diz. O pane de um coordenador sem onda aberta é fechado, se estiver no TUI ou no shell, porque não teria o que mostrar (a próxima chamada o recria quando houver onda), e a grade se refaz sem buraco. Panes sem esse rótulo não são tocados. Sem coordenador com onda aberta, o workspace não é criado. Sem `--sem-foco`, foca o workspace no fim.
 
 A Central é uma grade de duas colunas, preenchida por linha, na ordem de criação:
 
@@ -430,7 +458,7 @@ O manifesto é o `herdr-plugin.toml` da raiz (id `orq`, Linux, Herdr 0.9.3+):
 | Entrada | O que faz |
 |---|---|
 | `[[build]]` | `scripts/build-plugin.sh`: `go build` para `bin/orq`, com a versão do `git describe`. |
-| `[[startup]]` | `orq daemon --detach` no início do servidor do Herdr (não no `plugin link` nem no `enable`). O `flock` de `daemon.lock` impede um segundo daemon. |
+| `[[startup]]` | `orq daemon --detach --espera-servidor 10m` no início do servidor do Herdr (não no `plugin link` nem no `enable`). O `flock` de `daemon.lock` impede um segundo daemon. |
 | ação `abrir-central` | `orq central abrir`. |
 | ação `popup-todos` | abre o pane `todos` (popup de 85% × 80% com `orq tui --todos`). |
 | ação `focar-pane` | `orq focar`, que lê `$HERDR_PLUGIN_CLICKED_URL`. |
@@ -442,13 +470,12 @@ As ações, o startup e os panes do plugin rodam com o ambiente do servidor do H
 
 ```bash
 cat > "$(herdr plugin config-dir orq)/orq.env" <<'X'
-ORQ_DATABASE_URL=postgres://orq:orq@127.0.0.1:5432/orq?sslmode=disable
+ORQ_SERVIDOR_URL=http://127.0.0.1:8377
+ORQ_DATABASE_URL=postgres://orq:orq@127.0.0.1:5432/orq?sslmode=disable   # só o orq servidor usa
 ORQ_STATE_DIR=/caminho/do/estado
 ORQ_CENTRAL_NOME=Central
 # ORQ_LIMPEZA_AUTOMATICA=0   # desliga a limpeza do daemon no merge
-# ORQ_WEB=unix:              # liga a web de pendências no socket padrão (veja "Pendências com contexto")
 # ORQ_WEB_URL=https://pend.exemplo.com.br
-# ORQ_WEB_PUBLICO=/run/user/1000/orq/publico.sock   # liga a página pública das specs (veja "Link público da spec")
 # ORQ_WEB_PUBLICO_URL=https://specs.exemplo.com.br
 X
 ```

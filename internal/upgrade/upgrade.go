@@ -7,10 +7,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/output"
 )
 
@@ -60,13 +61,13 @@ type Resultado struct {
 	Ref    string  `json:"ref"`
 	Etapas []Etapa `json:"etapas"`
 	// Referencia é o commit em que todos os binários têm de estar: o do que o upgrade instalou.
-	Referencia string                `json:"referencia,omitempty"`
-	Antes      []*Binario            `json:"antes"`
-	Depois     []*Binario            `json:"depois"`
-	Atrasados  []Atraso              `json:"atrasados"`
-	TUIs       []TUI                 `json:"tuis_para_reabrir"`
-	Banco      *central.EstadoVersao `json:"banco,omitempty"`
-	Avisos     []string              `json:"avisos,omitempty"`
+	Referencia string            `json:"referencia,omitempty"`
+	Antes      []*Binario        `json:"antes"`
+	Depois     []*Binario        `json:"depois"`
+	Atrasados  []Atraso          `json:"atrasados"`
+	TUIs       []TUI             `json:"tuis_para_reabrir"`
+	Servidor   *api.InfoServidor `json:"servidor,omitempty"`
+	Avisos     []string          `json:"avisos,omitempty"`
 }
 
 func (r *Resultado) etapa(nome, estado, detalhe string) {
@@ -187,11 +188,7 @@ func Executar(ctx context.Context, a Ambiente, o Opcoes) (*Resultado, error) {
 
 	// Conferência final, com tudo o que existe agora.
 	r.Depois = a.Conhecidos(ctx)
-	if url := a.Env(central.VarBanco); url != "" {
-		if e, existe, err := central.LerEstado(ctx, url); err == nil && existe {
-			r.Banco = &e
-		}
-	}
+	a.conferirServidor(ctx, r)
 	for _, b := range r.Depois {
 		if motivo := a.atraso(b, r); motivo != "" {
 			r.Atrasados = append(r.Atrasados, Atraso{Quem: nome(b), Motivo: motivo})
@@ -222,6 +219,31 @@ func nome(b *Binario) string {
 	return n + " (" + b.Caminho + ")"
 }
 
+// conferirServidor pergunta a versão ao orq servidor do ambiente. O upgrade não o reinicia: diz
+// quando ele ficou para trás ou não respondeu.
+func (a Ambiente) conferirServidor(ctx context.Context, r *Resultado) {
+	url := strings.TrimSpace(a.Env(api.VarServidor))
+	if url == "" {
+		r.Avisos = append(r.Avisos, api.VarServidor+" não está definida: os comandos e o daemon precisam de um orq servidor")
+		return
+	}
+	c, err := api.Novo(url, api.Opcoes{Cabecalho: a.Env("ORQ_WEB_CABECALHO"), Prazo: 10 * time.Second})
+	if err != nil {
+		r.Avisos = append(r.Avisos, output.AsError(err).Cause)
+		return
+	}
+	defer func() { _ = c.Close() }()
+	i, err := c.Info(ctx)
+	if err != nil {
+		r.Avisos = append(r.Avisos, "não conferi o orq servidor: "+output.AsError(err).Cause)
+		return
+	}
+	r.Servidor = &i
+	if i.Commit != "" && !MesmoCommit(i.Commit, r.Referencia) {
+		r.Avisos = append(r.Avisos, fmt.Sprintf("o orq servidor em %s está em %s (versão %s) e a referência é %s: o upgrade não o reinicia; atualize-o e reinicie-o", i.URL, abrev(i.Commit), i.Versao, abrev(r.Referencia)))
+	}
+}
+
 // atraso diz por que b não está na versão de referência; "" quando está.
 func (a Ambiente) atraso(b *Binario, r *Resultado) string {
 	switch {
@@ -233,16 +255,12 @@ func (a Ambiente) atraso(b *Binario, r *Resultado) string {
 		return ""
 	}
 	m := fmt.Sprintf("está em %s (versão %s) e a referência é %s", abrev(b.Commit), b.Versao, abrev(r.Referencia))
-	if r.Banco != nil {
-		schema := b.Schema
-		if schema == 0 && r.Banco.Banco > 3 {
-			m += fmt.Sprintf("; é anterior ao leitor mínimo: NÃO abre o banco (versão %d)", r.Banco.Banco)
-		} else if schema == 0 {
-			m += fmt.Sprintf("; é anterior ao leitor mínimo: ainda abre o banco (versão %d), mas não abrirá o da próxima migration", r.Banco.Banco)
-		} else if !r.Banco.PodeLer(schema) {
-			m += fmt.Sprintf("; NÃO abre o banco (versão %d, exige orq com a migration %d ou mais nova, este chega à %d)", r.Banco.Banco, r.Banco.LeitorMinimo, schema)
-		} else if !r.Banco.PodeEscrever(schema) {
-			m += "; abre o banco só para leitura"
+	if r.Servidor != nil && r.Servidor.API > 0 {
+		switch {
+		case b.API == 0:
+			m += "; é anterior à API: abre o banco direto e não fala com o orq servidor"
+		case b.API != r.Servidor.API:
+			m += fmt.Sprintf("; fala a API %d e o orq servidor, a %d", b.API, r.Servidor.API)
 		}
 	}
 	if !b.tem(RotuloDaemon) && !b.tem(RotuloGoInstall) && !b.tem(RotuloPlugin) {
@@ -317,6 +335,8 @@ func (a Ambiente) reiniciarDaemon(ctx context.Context, r *Resultado, o Opcoes, b
 	}
 	if env == nil {
 		env = os.Environ()
+	} else {
+		env = comServidor(env, a.Env(api.VarServidor))
 	}
 	// Candidatos: os binários que ficaram na versão nova, o do plugin primeiro (é o que o
 	// startup do Herdr usa), e por último o que rodava antes.
@@ -350,6 +370,15 @@ func (a Ambiente) reiniciarDaemon(ctx context.Context, r *Resultado, o Opcoes, b
 		}
 	}
 	r.etapa(nomeEtapa, estadoFalha, "daemon PARADO: nenhum candidato subiu ("+strings.Join(falhas, "; ")+"); suba com `orq daemon --detach`")
+}
+
+// comServidor acrescenta o endereço do servidor ao ambiente repetido do daemon antigo quando ele
+// não o tem (o daemon anterior à API).
+func comServidor(env []string, url string) []string {
+	if url == "" || slices.ContainsFunc(env, func(v string) bool { return strings.HasPrefix(v, api.VarServidor+"=") }) {
+		return env
+	}
+	return append(env, api.VarServidor+"="+url)
 }
 
 func (a Ambiente) erroSemReferencia(r *Resultado, instalou bool) error {

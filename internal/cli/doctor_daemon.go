@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/enriquecer"
 	"github.com/BasisTI/orq/internal/hora"
@@ -20,7 +21,7 @@ import (
 var ferramentasDoctor = []string{"herdr", "glab", "gh", "taiga", "git", "docker", "go"}
 
 // raizesDoctor são as opções que o daemon e o coordenador precisam ver iguais.
-var raizesDoctor = []string{central.VarBanco, "ORQ_STATE_DIR", "ORQ_TRABALHO_DIR", "ORQ_TMP_DIR", "ORQ_LIMPEZA_AUTOMATICA"}
+var raizesDoctor = []string{api.VarServidor, "ORQ_STATE_DIR", "ORQ_TRABALHO_DIR", "ORQ_TMP_DIR", "ORQ_LIMPEZA_AUTOMATICA"}
 
 // Origens de um valor, no doctor.
 const (
@@ -63,8 +64,8 @@ func (v visao) valor(chave string) (valor, origem string) {
 		}
 	}
 	switch chave {
-	case central.VarBanco:
-		return central.Descrever(v.env(chave)), origem
+	case api.VarServidor:
+		return descreverServidor(v.env(chave)), origem
 	case "ORQ_STATE_DIR":
 		d, err := central.DirPadrao(v.env)
 		if err != nil {
@@ -85,6 +86,20 @@ func (v visao) valor(chave string) (valor, origem string) {
 		return "ligada", origem
 	}
 	return "desligada", origem
+}
+
+// descreverServidor é o ORQ_SERVIDOR_URL para mostrar: o que o cliente recusaria pode trazer
+// senha e não é repetido.
+func descreverServidor(url string) string {
+	if strings.TrimSpace(url) == "" {
+		return "não definida"
+	}
+	if url != "unix:" {
+		if _, err := api.Novo(url, api.Opcoes{}); err != nil {
+			return "inválida"
+		}
+	}
+	return url
 }
 
 // daemonVivo é o daemon do orq que segura a trava do diretório de estado, conferido como o

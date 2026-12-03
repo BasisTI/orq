@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/pgteste"
 )
 
 // orq servidor sobe a web, a página pública e a API sobre o Postgres de ORQ_DATABASE_URL, escuta
@@ -113,6 +114,7 @@ func TestServidorRecusaSubir(t *testing.T) {
 // Escuta recusada é erro de configuração: nada pode ser migrado no banco antes dela.
 func TestServidorRecusaAEscutaAntesDeMigrar(t *testing.T) {
 	env := ambiente(t)
+	env[central.VarBanco] = pgteste.Novo(t) // um banco que ninguém abriu
 	db, err := sql.Open("pgx", env[central.VarBanco])
 	if err != nil {
 		t.Fatal(err)

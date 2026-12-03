@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"github.com/BasisTI/orq/internal/api"
 	"io"
 	"path/filepath"
 	"strings"
@@ -257,7 +258,7 @@ erro. É idempotente por slug + US. Usa o mesmo código do daemon.`,
 }
 
 // importador monta o Importador com a raiz de trabalho e a URL pública do ambiente.
-func (a *App) importador(st *central.Store) (*pendencias.Importador, error) {
+func (a *App) importador(st api.Central) (*pendencias.Importador, error) {
 	raizes, err := limpeza.RaizesDe(a.Env)
 	if err != nil {
 		return nil, err
@@ -267,7 +268,7 @@ func (a *App) importador(st *central.Store) (*pendencias.Importador, error) {
 
 // abrirValidacao lê o SHA da cabeça da MR da spec na forja e abre a pendência de validação. Sem
 // spec, erro de uso (antes de qualquer chamada à forja); com a forja falhando, erro na hora.
-func (a *App) abrirValidacao(cmd *cobra.Command, st *central.Store, coord *central.Coordenador, ref refs.US, pane string) (central.Pendencia, error) {
+func (a *App) abrirValidacao(cmd *cobra.Command, st api.Central, coord *central.Coordenador, ref refs.US, pane string) (central.Pendencia, error) {
 	ctx := cmd.Context()
 	sp, err := st.LerSpec(ctx, coord, ref)
 	if err != nil {

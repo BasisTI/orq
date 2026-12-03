@@ -311,7 +311,7 @@ func TestCentralAbrirIdempotente(t *testing.T) {
 	log := strings.Join(h.log(), "\n")
 	exe, _ := os.Executable()
 	for _, quer := range []string{
-		"workspace|create|--label|Central teste|--no-focus|--env|ORQ_STATE_DIR=" + env["ORQ_STATE_DIR"] + "|--env|ORQ_HERDR_BIN=" + env["ORQ_HERDR_BIN"] + "|--cwd|" + h.dir + "|",
+		"workspace|create|--label|Central teste|--no-focus|--env|ORQ_STATE_DIR=" + env["ORQ_STATE_DIR"] + "|--env|ORQ_HERDR_BIN=" + env["ORQ_HERDR_BIN"] + "|--env|ORQ_SERVIDOR_URL=" + env["ORQ_SERVIDOR_URL"] + "|--cwd|" + h.dir + "|",
 		"pane|rename|wT:p1|orq · a|",
 		"pane|run|wT:p1|'" + exe + "' 'tui' '--coord' 'a'|",
 		"pane|split|wT:p1|--direction|right|--no-focus|--env|ORQ_STATE_DIR=",
@@ -547,36 +547,16 @@ func TestCentralGradeIgualaSemTocarPaneDeFora(t *testing.T) {
 	}
 }
 
-// Os panes leem o mesmo banco. Uma URL sem senha vai por --env; com senha, ela não vai para a
-// linha de comando, e o resultado avisa que o pane a lê do orq.env.
-func TestCentralAbrirRepassaOBancoSemExporASenha(t *testing.T) {
+// Os panes falam com o mesmo servidor: o endereço, que não leva senha, vai por --env; o do orq.env
+// o orq do pane já lê sozinho. O banco nunca vai para o pane.
+func TestCentralAbrirRepassaOServidor(t *testing.T) {
 	h := novoHerdrGrade(t)
 	env := h.env
 	ok(t, env, "coord", "registrar", "a", "--pane", "wB:pa", "--projeto", "orq")
 	ok(t, env, "--coord", "a", "onda", "criar", "oa", "--nome", "teste", "--us", "1")
-	// A URL dos testes tem senha.
 	r := abrir(t, env)
 	log := strings.Join(h.log(), "\n")
-	if strings.Contains(log, "ORQ_DATABASE_URL") || len(r.Avisos) != 1 || !strings.Contains(r.Avisos[0], "orq.env") {
+	if !strings.Contains(log, "ORQ_SERVIDOR_URL="+env["ORQ_SERVIDOR_URL"]) || strings.Contains(log, "ORQ_DATABASE_URL") || len(r.Avisos) != 0 {
 		t.Fatalf("avisos = %q, log:\n%s", r.Avisos, log)
-	}
-}
-
-func TestEnvDoBancoParaOPane(t *testing.T) {
-	for _, c := range []struct {
-		url       string
-		doArquivo bool
-		repassa   bool
-		comAviso  bool
-	}{
-		{url: "postgres://orq@127.0.0.1:5432/orq", repassa: true},
-		{url: "postgres://orq:segredo@127.0.0.1:5432/orq", comAviso: true},
-		{url: "postgres://127.0.0.1/orq?user=orq&password=segredo", comAviso: true},
-		{url: "postgres://orq:segredo@127.0.0.1:5432/orq", doArquivo: true},
-	} {
-		env, aviso := envDoBanco(c.url, c.doArquivo)
-		if (env != "") != c.repassa || (aviso != "") != c.comAviso || strings.Contains(env+aviso, "segredo") {
-			t.Errorf("%q (arquivo %v): env %q, aviso %q", c.url, c.doArquivo, env, aviso)
-		}
 	}
 }

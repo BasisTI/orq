@@ -3,6 +3,7 @@ package enriquecer
 import (
 	"context"
 	"fmt"
+	"github.com/BasisTI/orq/internal/api"
 	"strings"
 	"time"
 
@@ -22,7 +23,7 @@ const SuspensaoPadrao = 30 * time.Minute
 
 // Enriquecedor consulta as fontes e grava o cache.
 type Enriquecedor struct {
-	St *central.Store
+	St api.Central
 	F  Ferramentas
 	// Now é o relógio do TTL; nil usa time.Now.
 	Now func() time.Time

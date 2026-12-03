@@ -193,7 +193,7 @@ func TestDoctorRaizesNoShellENoDaemon(t *testing.T) {
 	c.shell["ORQ_TRABALHO_DIR"] = trab
 	escreverMkdir(t, c.orqEnv(), "ORQ_TMP_DIR="+tmp+"\nORQ_LIMPEZA_AUTOMATICA=0\n")
 	outro := t.TempDir()
-	c.daemon(map[string]string{"HOME": c.home, "ORQ_STATE_DIR": c.estado, "ORQ_TRABALHO_DIR": outro, "ORQ_DATABASE_URL": "postgres://outro:segredo@db.exemplo:5432/central"}, time.Now().Add(2*time.Hour))
+	c.daemon(map[string]string{"HOME": c.home, "ORQ_STATE_DIR": c.estado, "ORQ_TRABALHO_DIR": outro, "ORQ_SERVIDOR_URL": "https://outro:segredo@orq.exemplo"}, time.Now().Add(2*time.Hour))
 	m := c.doctor()
 	for chave, quer := range map[string][]string{
 		"raiz ORQ_STATE_DIR":          {"shell " + c.estado + " (processo)", "daemon " + c.estado + " (processo)"},
@@ -207,9 +207,9 @@ func TestDoctorRaizesNoShellENoDaemon(t *testing.T) {
 			}
 		}
 	}
-	// O banco entra na comparação, sem a senha.
-	if it := m["raiz ORQ_DATABASE_URL"]; it.Estado != "aviso" || !strings.Contains(it.Detalhe, "daemon postgres://outro@db.exemplo:5432/central") || strings.Contains(it.Detalhe, "segredo") || strings.Contains(it.Detalhe, "orq:orq") {
-		t.Errorf("raiz do banco = %+v", it)
+	// O servidor entra na comparação; um endereço com senha não é repetido.
+	if it := m["raiz ORQ_SERVIDOR_URL"]; it.Estado != "aviso" || !strings.Contains(it.Detalhe, "daemon inválida") || strings.Contains(it.Detalhe, "segredo") {
+		t.Errorf("raiz do servidor = %+v", it)
 	}
 	if m["raiz ORQ_TRABALHO_DIR"].Estado != "aviso" || m["raiz ORQ_STATE_DIR"].Estado != "ok" {
 		t.Errorf("estados: %+v %+v", m["raiz ORQ_TRABALHO_DIR"], m["raiz ORQ_STATE_DIR"])

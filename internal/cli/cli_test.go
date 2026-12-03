@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"github.com/BasisTI/orq/internal/apiteste"
 	"os"
 	"os/exec"
 	"strconv"
@@ -83,7 +84,10 @@ func ambiente(t *testing.T) map[string]string {
 	// ORQ_TRABALHO_DIR temporário: o daemon de um teste nunca olha a pasta de trabalho real.
 	// O banco vem primeiro: o esquema só some depois dos Cleanup que param o daemon do teste.
 	banco := pgteste.Novo(t)
-	return map[string]string{"ORQ_DATABASE_URL": banco, "ORQ_STATE_DIR": t.TempDir(), "HERDR_PANE_ID": "wB:p1", "ORQ_TRABALHO_DIR": t.TempDir()}
+	servidor := apiteste.Servidor(t, banco)
+	// ORQ_DATABASE_URL é do orq servidor e dos testes que abrem a store; os comandos falam com o
+	// servidor.
+	return map[string]string{"ORQ_DATABASE_URL": banco, "ORQ_SERVIDOR_URL": servidor, "ORQ_STATE_DIR": t.TempDir(), "HERDR_PANE_ID": "wB:p1", "ORQ_TRABALHO_DIR": t.TempDir()}
 }
 
 func TestErroJSONTipado(t *testing.T) {
@@ -137,7 +141,7 @@ func TestCoordenadorPeloPane(t *testing.T) {
 		t.Fatalf("onda = %s", out)
 	}
 	// Outro pane, sem coordenador registrado: criar onda falha, mas ler e mudar status não.
-	outro := map[string]string{"ORQ_DATABASE_URL": env["ORQ_DATABASE_URL"], "HERDR_PANE_ID": "wB:p9"}
+	outro := map[string]string{"ORQ_SERVIDOR_URL": env["ORQ_SERVIDOR_URL"], "HERDR_PANE_ID": "wB:p9"}
 	if r := rodar(t, outro, "onda", "criar", "x", "--nome", "teste", "--us", "3"); r.code != 2 || !strings.Contains(r.err, "coord_nao_resolvido") {
 		t.Fatalf("criar sem coordenador = %+v", r)
 	}
@@ -145,7 +149,7 @@ func TestCoordenadorPeloPane(t *testing.T) {
 	if r := rodar(t, outro, "--coord", "zz", "us", "status", "p/1", "rev"); r.code != 5 {
 		t.Fatalf("--coord inexistente = %+v", r)
 	}
-	ok(t, map[string]string{"ORQ_DATABASE_URL": env["ORQ_DATABASE_URL"], "ORQ_COORD": "a"}, "onda", "ver")
+	ok(t, map[string]string{"ORQ_SERVIDOR_URL": env["ORQ_SERVIDOR_URL"], "ORQ_COORD": "a"}, "onda", "ver")
 	prox := ok(t, env, "--output", "text", "onda", "proxima", fmt.Sprint(o.ID))
 	if !strings.HasPrefix(prox, "nada elegível: ordem estrita: TG-1 ainda em exec") {
 		t.Fatalf("proxima = %q", prox)
@@ -305,7 +309,7 @@ func TestConcorrenciaDoisProcessos(t *testing.T) {
 			args, _ := json.Marshal(p.args)
 			cmd := exec.Command(os.Args[0], "-test.run=^$")
 			cmd.Env = append(os.Environ(), "ORQ_TEST_HELPER=1", "ORQ_TEST_REPETIR="+strconv.Itoa(n), "ORQ_TEST_ARGS="+string(args),
-				"ORQ_DATABASE_URL="+env["ORQ_DATABASE_URL"], "HERDR_PANE_ID=wB:p1")
+				"ORQ_SERVIDOR_URL="+env["ORQ_SERVIDOR_URL"], "HERDR_PANE_ID=wB:p1")
 			saidas[i], erros[i] = cmd.CombinedOutput()
 		}()
 	}
@@ -345,41 +349,6 @@ func TestConcorrenciaDoisProcessos(t *testing.T) {
 	}
 }
 
-// Vários processos abrem ao mesmo tempo um banco que ainda não tem o orq: a migration, sob a
-// trava de escrita, não pode derrubar nenhum deles.
-func TestConcorrenciaBancoNovo(t *testing.T) {
-	if testing.Short() {
-		t.Skip("sobe processos")
-	}
-	const rodadas, procs = 8, 4
-	for r := 0; r < rodadas; r++ {
-		banco := pgteste.Novo(t)
-		var wg sync.WaitGroup
-		saidas := make([][]byte, procs)
-		erros := make([]error, procs)
-		for i := 0; i < procs; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				args, _ := json.Marshal([]string{"coord", "registrar", fmt.Sprintf("c%d", i), "--pane", ""})
-				cmd := exec.Command(os.Args[0], "-test.run=^$")
-				cmd.Env = append(os.Environ(), "ORQ_TEST_HELPER=1", "ORQ_TEST_REPETIR=1", "ORQ_TEST_ARGS="+string(args), "ORQ_DATABASE_URL="+banco, "ORQ_COORD=", "HERDR_PANE_ID=")
-				saidas[i], erros[i] = cmd.CombinedOutput()
-			}()
-		}
-		wg.Wait()
-		for i, err := range erros {
-			if err != nil {
-				t.Fatalf("rodada %d, processo %d: %v\n%s", r, i, err, saidas[i])
-			}
-		}
-		var cs []struct{ Nome string }
-		if err := json.Unmarshal([]byte(ok(t, map[string]string{"ORQ_DATABASE_URL": banco}, "coord", "list")), &cs); err != nil || len(cs) != procs {
-			t.Fatalf("rodada %d: %d coordenadores, %v", r, len(cs), err)
-		}
-	}
-}
-
 // Três processos introduzem projetos ao mesmo tempo, dois deles os mesmos: cada projeto fica com
 // um índice só, os índices são 0..n-1 sem repetir nem pular, e cada atribuição deixou o seu evento.
 func TestConcorrenciaTomDoProjeto(t *testing.T) {
@@ -404,7 +373,7 @@ func TestConcorrenciaTomDoProjeto(t *testing.T) {
 			args, _ := json.Marshal(p)
 			cmd := exec.Command(os.Args[0], "-test.run=^$")
 			cmd.Env = append(os.Environ(), "ORQ_TEST_HELPER=1", "ORQ_TEST_REPETIR="+strconv.Itoa(n), "ORQ_TEST_ARGS="+string(args),
-				"ORQ_DATABASE_URL="+env["ORQ_DATABASE_URL"], "ORQ_COORD=", "HERDR_PANE_ID=")
+				"ORQ_SERVIDOR_URL="+env["ORQ_SERVIDOR_URL"], "ORQ_COORD=", "HERDR_PANE_ID=")
 			saidas[i], erros[i] = cmd.CombinedOutput()
 		}()
 	}
@@ -480,8 +449,9 @@ func TestDiarioTomIdentificaOProjeto(t *testing.T) {
 	}
 }
 
-// O orq que encontra um banco mais novo que ele manda rodar o orq upgrade.
-func TestBancoMaisNovoApontaOUpgrade(t *testing.T) {
+// O orq servidor mais velho que o banco dele: o comando diz que é o servidor que precisa de
+// atualização.
+func TestBancoMaisNovoApontaOServidor(t *testing.T) {
 	env := ambiente(t)
 	ok(t, env, "coord", "registrar", "a")
 	alterarBanco(t, env["ORQ_DATABASE_URL"], "UPDATE banco_meta SET valor = '99'")
@@ -489,10 +459,8 @@ func TestBancoMaisNovoApontaOUpgrade(t *testing.T) {
 	if r.code != 4 || !strings.Contains(r.err, "versao_do_banco") {
 		t.Fatalf("exit %d: %s", r.code, r.err)
 	}
-	for _, want := range []string{"orq upgrade", "daemon"} {
-		if !strings.Contains(r.err, want) {
-			t.Errorf("recovery sem %q: %s", want, r.err)
-		}
+	if !strings.Contains(r.err, "orq servidor") {
+		t.Errorf("recovery sem o orq servidor: %s", r.err)
 	}
 }
 
@@ -511,16 +479,24 @@ func alterarBanco(t *testing.T, url string, comandos ...string) {
 	}
 }
 
-// Sem ORQ_DATABASE_URL o comando diz o que falta, sem criar banco em lugar nenhum.
-func TestSemURLDoBancoDizOQueFalta(t *testing.T) {
+// Sem ORQ_SERVIDOR_URL o comando diz o que falta; com o servidor fora do ar, a escrita falha com
+// código próprio e diz que ela não foi gravada.
+func TestSemServidorDizOQueFalta(t *testing.T) {
 	env := ambiente(t)
-	delete(env, "ORQ_DATABASE_URL")
+	delete(env, "ORQ_SERVIDOR_URL")
 	r := rodar(t, env, "snapshot")
-	if r.code != 2 || !strings.Contains(r.err, "banco_nao_configurado") || !strings.Contains(r.err, "ORQ_DATABASE_URL") {
-		t.Fatalf("exit %d: %s", r.code, r.err)
+	if r.code != 2 || !strings.Contains(r.err, "servidor_nao_configurado") || !strings.Contains(r.err, "ORQ_SERVIDOR_URL") {
+		t.Fatalf("sem URL: exit %d: %s", r.code, r.err)
 	}
-	if es, _ := os.ReadDir(env["ORQ_STATE_DIR"]); len(es) != 0 {
-		t.Fatalf("o comando escreveu no estado: %v", es)
+	env["ORQ_SERVIDOR_URL"] = "http://" + portaLivre(t)
+	for _, args := range [][]string{{"coord", "registrar", "a"}, {"snapshot"}} {
+		r = rodar(t, env, args...)
+		if r.code != 1 || !strings.Contains(r.err, "servidor_indisponivel") || !strings.Contains(r.err, "orq servidor") {
+			t.Fatalf("%v com o servidor fora: exit %d: %s", args, r.code, r.err)
+		}
+	}
+	if r = rodar(t, env, "coord", "registrar", "a"); !strings.Contains(r.err, "esta escrita não foi gravada") {
+		t.Errorf("a escrita não diz que não foi gravada: %s", r.err)
 	}
 }
 

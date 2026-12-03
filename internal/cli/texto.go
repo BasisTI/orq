@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/BasisTI/orq/internal/api"
 	"io"
 	"strings"
 
@@ -247,7 +248,7 @@ func detalheLegivel(raw json.RawMessage) string {
 }
 
 // refPane é o pane do coordenador como a pessoa o acha; vazio quando ele não tem pane.
-func refPane(ctx context.Context, st *central.Store, c central.Coordenador) string {
+func refPane(ctx context.Context, st api.Central, c central.Coordenador) string {
 	if c.PaneID == nil {
 		return ""
 	}

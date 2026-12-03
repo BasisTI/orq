@@ -17,9 +17,11 @@ import (
 type Info struct {
 	Versao string `json:"versao"`
 	Commit string `json:"commit"`
-	// Schema é a última migration que o binário embute; zero nos binários anteriores a este
-	// campo, que só abrem um banco da mesma versão que a deles.
+	// Schema é a última migration que o binário embute: o banco que o orq servidor dele atende.
 	Schema int `json:"schema"`
+	// API é a versão da API que o binário fala com o orq servidor; zero nos anteriores a ela, que
+	// abrem o banco direto.
+	API int `json:"api"`
 }
 
 // semCommit casa o fim de uma versão que carrega o commit: o pseudo-versão do go install

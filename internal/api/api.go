@@ -1,0 +1,160 @@
+// Package api é a API do orq servidor: o contrato que a CLI, o daemon e o TUI usam, o cliente
+// HTTP dele e o lado do servidor. É um RPC em JSON sobre a Central: cada método da interface vira
+// POST /api/v1/rpc/<Método>, com os argumentos na ordem, e as regras continuam na store, no
+// servidor. O canal do daemon (POST /api/v1/daemon/acoes) é uma espera longa, aberta pela máquina.
+package api
+
+import (
+	"context"
+	"time"
+
+	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/refs"
+)
+
+// VarServidor é a variável de ambiente com o endereço do orq servidor.
+const VarServidor = "ORQ_SERVIDOR_URL"
+
+// Versao é a versão da API. Suba quando um método mudar de assinatura ou de sentido: cliente e
+// servidor de versões diferentes se recusam, em vez de perder campo em silêncio.
+const Versao = 1
+
+// Rotas e cabeçalho da API.
+const (
+	RotaRPC         = "/api/v1/rpc/"
+	RotaAcoes       = "/api/v1/daemon/acoes"
+	RotaVersao      = "/api/v1/versao"
+	CabecalhoVersao = "X-Orq-Api"
+)
+
+// LimiteCorpo é o maior pedido aceito: uma spec inteira (central.LimiteSpec) escapada em JSON.
+const LimiteCorpo = 64 << 20
+
+// EsperaMaxima é a espera mais longa de um pedido de ações; fica abaixo do prazo de escrita do
+// servidor.
+const EsperaMaxima = 20 * time.Second
+
+// Central é o que a CLI, o daemon e o TUI pedem à Central. O *central.Store a implementa (o
+// servidor e os testes das regras) e o *Cliente a implementa pela rede.
+type Central interface {
+	// Coordenadores.
+	RegistrarCoord(ctx context.Context, r central.Registro) (central.Coordenador, error)
+	ResolverCoord(ctx context.Context, r central.Resolucao) (central.Coordenador, error)
+	ListarCoords(ctx context.Context) ([]central.Coordenador, error)
+
+	// Ondas, US e MRs.
+	CriarOnda(ctx context.Context, coord central.Coordenador, n central.NovaOnda) (central.Onda, error)
+	AdicionarUS(ctx context.Context, coord *central.Coordenador, id int64, n central.NovaAdicao) (central.Onda, error)
+	VerOnda(ctx context.Context, id int64) (central.Onda, error)
+	OndaAberta(ctx context.Context, coord string) (central.Onda, error)
+	ListarOndas(ctx context.Context, f central.FiltroOndas) ([]central.Onda, error)
+	EncerrarOnda(ctx context.Context, coord string, id int64) (central.Onda, error)
+	EncerrarOndaSePronta(ctx context.Context, coord string, id int64) (bool, error)
+	ProximaUS(ctx context.Context, id int64) (central.Proxima, error)
+	PanesEsperados(ctx context.Context) ([]central.PaneEsperado, error)
+	PaneEsperadoDe(ctx context.Context, coord string) (*central.PaneEsperado, error)
+	AtualizarStatus(ctx context.Context, coord *central.Coordenador, ref refs.US, m central.MudancaStatus) (central.US, bool, error)
+	DefinirEspera(ctx context.Context, coord *central.Coordenador, ref refs.US, motivo *string) (central.US, bool, error)
+	AdicionarMR(ctx context.Context, coord *central.Coordenador, ref refs.US, rawURL string) (central.MR, bool, error)
+	RemoverMR(ctx context.Context, coord *central.Coordenador, ref refs.US, rawURL string) (central.MR, error)
+	DefinirPrecondicaoMR(ctx context.Context, coord *central.Coordenador, ref refs.US, rawURL, texto string) (central.MR, error)
+	LocalizarUS(ctx context.Context, coord *central.Coordenador, ref refs.US) (central.Localizacao, central.US, error)
+
+	// Pendências.
+	AbrirPendencia(ctx context.Context, coord *central.Coordenador, ref refs.US, tipo, texto, pane string) (central.Pendencia, error)
+	AbrirValidacao(ctx context.Context, coord *central.Coordenador, ref refs.US, sha, pane string) (central.Pendencia, error)
+	ResponderPendencia(ctx context.Context, coord *central.Coordenador, p refs.Pend, r central.Resposta) (central.Pendencia, error)
+	ResolverPendencia(ctx context.Context, coord *central.Coordenador, p refs.Pend, resposta string) (central.Pendencia, error)
+	ListarPendencias(ctx context.Context, f central.FiltroPendencias) ([]central.Pendencia, error)
+	VerPendencia(ctx context.Context, coord *central.Coordenador, p refs.Pend) (central.Pendencia, error)
+	HistoricoRespostas(ctx context.Context, p refs.Pend) ([]central.RespostaRegistrada, error)
+	RegistrarPendencia(ctx context.Context, n central.NovaPendencia) (central.ResultadoRegistro, error)
+	PendenciasImportadas(ctx context.Context) (map[central.ChaveSlug]central.Importada, error)
+	ConferirArquivoPendencia(ctx context.Context, u refs.US, slug, arquivo, hash string) (bool, error)
+	AvisosPendentes(ctx context.Context) ([]central.Aviso, error)
+	MarcarAvisada(ctx context.Context, a central.Aviso) error
+	RegistrarFalhaAviso(ctx context.Context, a central.Aviso, motivo string) error
+
+	// Mensagens ao coordenador.
+	VerMensagem(ctx context.Context, id int64) (central.Mensagem, error)
+	ListarMensagens(ctx context.Context, f central.FiltroMensagens) ([]central.Mensagem, error)
+	ResponderMensagem(ctx context.Context, coord *central.Coordenador, id int64, texto string) (central.Mensagem, error)
+	MensagensParaAvisar(ctx context.Context) ([]central.AvisoMensagem, error)
+	MarcarMensagemAvisada(ctx context.Context, id int64) error
+	RegistrarFalhaAvisoMensagem(ctx context.Context, id int64, motivo string) error
+
+	// Specs e links públicos.
+	RegistrarSpec(ctx context.Context, coord *central.Coordenador, ref refs.US, caminho, rawMR string, substituir bool) (central.ResultadoSpec, error)
+	LerSpec(ctx context.Context, coord *central.Coordenador, ref refs.US) (*central.SpecUS, error)
+	SpecDaUS(ctx context.Context, u refs.US) (*central.SpecUS, error)
+	SpecsParaConferir(ctx context.Context) ([]central.SpecParaConferir, error)
+	GravarConferenciaSpec(ctx context.Context, u refs.US, valor *central.ConferenciaSpec, erro *central.Erro) error
+	SpecsParaLer(ctx context.Context) ([]central.SpecParaLer, error)
+	GravarVersaoSpec(ctx context.Context, u refs.US, caminho, mrURL, sha string, atual bool, arquivos []central.ArquivoSpec) error
+	MarcarLeituraSpec(ctx context.Context, u refs.US, sha string) error
+	GravarErroLeituraSpec(ctx context.Context, u refs.US, erro central.Erro) error
+	GerarLink(ctx context.Context, coord *central.Coordenador, ref refs.US, rotulo string, validade time.Duration) (central.LinkGerado, error)
+	ListarLinks(ctx context.Context, coord *central.Coordenador, ref refs.US) ([]central.LinkSpec, error)
+	RevogarLink(ctx context.Context, coord *central.Coordenador, ref refs.US, id int64) (central.LinkSpec, error)
+
+	// Cache dos enriquecedores e tokens.
+	LerCache(ctx context.Context, fonte string) (map[string]central.Cache, error)
+	GravarCache(ctx context.Context, fonte, chave string, valor any, erro *central.Erro) error
+	GravarMR(ctx context.Context, url string, valor central.ValorMR, erro *central.Erro) error
+	Suspender(ctx context.Context, ferramenta string, e central.Erro) error
+	Retomar(ctx context.Context, ferramenta string) error
+	Suspensoes(ctx context.Context) (map[string]central.Erro, error)
+	TokensPublicados(ctx context.Context) ([]central.Token, error)
+	MarcarToken(ctx context.Context, t central.Token) error
+	DesmarcarToken(ctx context.Context, t central.Token) error
+	LerSessaoHerdr(ctx context.Context) (*central.SessaoHerdr, *central.Erro, error)
+	ReferenciaPane(ctx context.Context, id string) string
+
+	// Estado geral.
+	Snapshot(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
+	Diario(ctx context.Context, coord *central.Coordenador, f central.FiltroDiario) ([]central.Evento, error)
+	RegistrarExternos(ctx context.Context, coord *central.Coordenador, u refs.US, es []central.EventoExterno) error
+	RegistrarExternosOnda(ctx context.Context, ondaID int64, es []central.EventoExterno) error
+	ConferirEscrita(ctx context.Context) error
+}
+
+var _ Central = (*central.Store)(nil)
+
+// metodos são os que o servidor atende; o valor diz se o método escreve (e então uma resposta
+// perdida não prova que nada foi gravado). Fora desta tabela nada da store sai pela rede.
+var metodos = map[string]bool{
+	"RegistrarCoord": true, "ResolverCoord": false, "ListarCoords": false,
+	"CriarOnda": true, "AdicionarUS": true, "VerOnda": false, "OndaAberta": false, "ListarOndas": false,
+	"EncerrarOnda": true, "EncerrarOndaSePronta": true, "ProximaUS": false, "PanesEsperados": false, "PaneEsperadoDe": false,
+	"AtualizarStatus": true, "DefinirEspera": true, "AdicionarMR": true, "RemoverMR": true, "DefinirPrecondicaoMR": true, "LocalizarUS": false,
+	"AbrirPendencia": true, "AbrirValidacao": true, "ResponderPendencia": true, "ResolverPendencia": true,
+	"ListarPendencias": false, "VerPendencia": false, "HistoricoRespostas": false, "RegistrarPendencia": true,
+	"PendenciasImportadas": false, "ConferirArquivoPendencia": true, "AvisosPendentes": false, "MarcarAvisada": true, "RegistrarFalhaAviso": true,
+	"VerMensagem": false, "ListarMensagens": false, "ResponderMensagem": true, "MensagensParaAvisar": false,
+	"MarcarMensagemAvisada": true, "RegistrarFalhaAvisoMensagem": true,
+	"RegistrarSpec": true, "LerSpec": false, "SpecDaUS": false, "SpecsParaConferir": false, "GravarConferenciaSpec": true,
+	"SpecsParaLer": false, "GravarVersaoSpec": true, "MarcarLeituraSpec": true, "GravarErroLeituraSpec": true,
+	"GerarLink": true, "ListarLinks": false, "RevogarLink": true,
+	"LerCache": false, "GravarCache": true, "GravarMR": true, "Suspender": true, "Retomar": true, "Suspensoes": false,
+	"TokensPublicados": false, "MarcarToken": true, "DesmarcarToken": true, "LerSessaoHerdr": false, "ReferenciaPane": false,
+	"Snapshot": false, "Diario": false, "RegistrarExternos": true, "RegistrarExternosOnda": true, "ConferirEscrita": false,
+}
+
+// Atende diz se o servidor atende o método.
+func Atende(metodo string) bool {
+	_, ok := metodos[metodo]
+	return ok
+}
+
+// pedido é o corpo de uma chamada: os argumentos do método, sem o contexto.
+type pedido[T any] struct {
+	Args []T `json:"args"`
+}
+
+// erroFio é o output.Error na rede, com o código de saída.
+type erroFio struct {
+	Code     string `json:"code"`
+	Cause    string `json:"cause,omitempty"`
+	Recovery string `json:"recovery,omitempty"`
+	Exit     int    `json:"exit,omitempty"`
+}

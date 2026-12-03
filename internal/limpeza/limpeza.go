@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/BasisTI/orq/internal/api"
 	"os"
 	"path/filepath"
 	"sort"
@@ -56,7 +57,7 @@ type Resultado struct {
 
 // Limpador remove os recursos de uma US.
 type Limpador struct {
-	St     *central.Store
+	St     api.Central
 	F      enriquecer.Ferramentas
 	Raizes Raizes
 	// PaneProprio é o pane onde o comando roda ($HERDR_PANE_ID): nunca é fechado.

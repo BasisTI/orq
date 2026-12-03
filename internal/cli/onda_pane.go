@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"github.com/BasisTI/orq/internal/api"
 	"io"
 	"time"
 
@@ -19,7 +20,7 @@ type ondaSaida struct {
 
 // emitOnda escreve a onda depois de pôr no pane do coordenador dela o nome da onda aberta mais
 // recente. A falha ao renomear não falha o comando: sai na resposta e no diário.
-func (a *App) emitOnda(ctx context.Context, st *central.Store, o central.Onda, texto func(io.Writer, central.Onda) error) error {
+func (a *App) emitOnda(ctx context.Context, st api.Central, o central.Onda, texto func(io.Writer, central.Onda) error) error {
 	f := enriquecer.Ferramentas{Env: a.Env, Timeout: 15 * time.Second}
 	r, err := f.SincronizarNomePane(ctx, st, o.Coordenador)
 	saida := ondaSaida{Onda: o, PaneNome: r}

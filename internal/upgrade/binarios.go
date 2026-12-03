@@ -30,6 +30,7 @@ type Binario struct {
 	Versao  string   `json:"versao,omitempty"`
 	Commit  string   `json:"commit,omitempty"`
 	Schema  int      `json:"schema,omitempty"`
+	API     int      `json:"api,omitempty"`
 	// PID só no daemon.
 	PID  string `json:"pid,omitempty"`
 	Erro string `json:"erro,omitempty"`
@@ -61,7 +62,7 @@ func (b *Binario) tem(r string) bool {
 // Ambiente reúne o que o upgrade precisa para achar as ferramentas e os binários.
 type Ambiente struct {
 	Env func(string) string
-	// Dir é o diretório de estado (onde ficam o banco e a trava do daemon).
+	// Dir é o diretório de estado (onde ficam a trava e o log do daemon).
 	Dir string
 }
 
@@ -205,7 +206,7 @@ func Versoes(ctx context.Context, bs []*Binario) {
 
 func (b *Binario) consultar(ctx context.Context) {
 	i, err := Consultar(ctx, b.Caminho)
-	b.Versao, b.Commit, b.Schema, b.Erro = i.Versao, i.Commit, i.Schema, ""
+	b.Versao, b.Commit, b.Schema, b.API, b.Erro = i.Versao, i.Commit, i.Schema, i.API, ""
 	if err != nil {
 		b.Erro = err.Error()
 	}
