@@ -15,6 +15,7 @@ import (
 
 	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/credencial"
 	"github.com/BasisTI/orq/internal/enriquecer"
 	"github.com/BasisTI/orq/internal/limpeza"
 	"github.com/BasisTI/orq/internal/output"
@@ -299,7 +300,7 @@ func (a *App) desacoplarDaemon(ctx context.Context, dir string, tick, remoto, es
 	// O filho recebe o ambiente do processo e, por cima, o ORQ_* que esta execução resolveu
 	// (inclusive o do orq.env do plugin), com o diretório de estado fixado.
 	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+dir)
-	for _, k := range []string{api.VarServidor, "ORQ_HERDR_BIN", "ORQ_GLAB_BIN", "ORQ_GH_BIN", "ORQ_TAIGA_BIN", "ORQ_GIT_BIN", "ORQ_DOCKER_BIN", "ORQ_TRABALHO_DIR", "ORQ_TMP_DIR", "ORQ_LIMPEZA_AUTOMATICA", "ORQ_WEB_URL", "ORQ_WEB_CABECALHO"} {
+	for _, k := range []string{api.VarServidor, "ORQ_HERDR_BIN", "ORQ_GLAB_BIN", "ORQ_GH_BIN", "ORQ_TAIGA_BIN", "ORQ_GIT_BIN", "ORQ_DOCKER_BIN", "ORQ_TRABALHO_DIR", "ORQ_TMP_DIR", "ORQ_LIMPEZA_AUTOMATICA", "ORQ_WEB_URL", credencial.VarTokenMaquina} {
 		if v := a.Env(k); v != "" {
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}

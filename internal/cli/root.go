@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/credencial"
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/upgrade"
 	"github.com/BasisTI/orq/internal/web"
@@ -83,7 +84,7 @@ func (a *App) root() *cobra.Command {
 			})
 		},
 	})
-	root.AddCommand(a.coordCmd(), a.ondaCmd(), a.usCmd(), a.mrCmd(), a.specCmd(), a.pendCmd(), a.msgCmd(), a.snapshotCmd(), a.diarioCmd(), a.atualizarCmd(), a.daemonCmd(), a.tuiCmd(), a.focarCmd(), a.centralCmd(), a.pluginCmd(), a.limparCmd(), a.recursosCmd(), a.upgradeCmd(), a.servidorCmd())
+	root.AddCommand(a.coordCmd(), a.ondaCmd(), a.usCmd(), a.mrCmd(), a.specCmd(), a.pendCmd(), a.msgCmd(), a.snapshotCmd(), a.diarioCmd(), a.atualizarCmd(), a.daemonCmd(), a.tuiCmd(), a.focarCmd(), a.centralCmd(), a.pluginCmd(), a.limparCmd(), a.recursosCmd(), a.upgradeCmd(), a.servidorCmd(), a.loginCmd(), a.logoutCmd())
 	return root
 }
 
@@ -150,16 +151,11 @@ func (a *App) store(context.Context) (*api.Cliente, error) {
 	if a.st != nil {
 		return a.st, nil
 	}
-	endereco := strings.TrimSpace(a.Env(api.VarServidor))
-	// unix: sem caminho é o socket padrão do orq servidor.
-	if endereco == "unix:" {
-		p, err := web.SocketPadrao(a.Env)
-		if err != nil {
-			return nil, err
-		}
-		endereco = "unix:" + p
+	endereco, err := a.enderecoServidor()
+	if err != nil {
+		return nil, err
 	}
-	c, err := api.Novo(endereco, api.Opcoes{})
+	c, err := credencial.Cliente(a.Env, endereco, api.Opcoes{})
 	if err != nil {
 		if endereco == "" {
 			err = a.lembrarDoSQLite(err)
@@ -168,6 +164,20 @@ func (a *App) store(context.Context) (*api.Cliente, error) {
 	}
 	a.st = c
 	return c, nil
+}
+
+// enderecoServidor é o ORQ_SERVIDOR_URL desta execução, com o unix: sem caminho resolvido para
+// o socket padrão do orq servidor.
+func (a *App) enderecoServidor() (string, error) {
+	endereco := strings.TrimSpace(a.Env(api.VarServidor))
+	if endereco != "unix:" {
+		return endereco, nil
+	}
+	p, err := web.SocketPadrao(a.Env)
+	if err != nil {
+		return "", err
+	}
+	return "unix:" + p, nil
 }
 
 // ultimoComSQLite é o último commit do main em que o orq guardava o estado no central.db.
