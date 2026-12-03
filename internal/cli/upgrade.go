@@ -1,13 +1,9 @@
 package cli
 
 import (
-	"context"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/output"
@@ -20,7 +16,7 @@ func (a *App) upgradeCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "upgrade [--ref main]",
 		Short: "Atualiza o orq do go install e o do plugin do Herdr, reinicia o daemon e confere as versões",
-		Long: `Atualiza de uma vez os binários do orq que compartilham o banco da Central:
+		Long: `Atualiza de uma vez os binários do orq desta máquina e o daemon:
 
 ATENÇÃO, Central ainda em SQLite (central.db): o main passou a usar PostgreSQL, não lê o
 central.db, e a importação ainda não existe (US #125). Até a virada, não atualize para o main:
@@ -33,14 +29,17 @@ fique em orq upgrade --ref ` + ultimoComSQLite + `.
      mesmos --tick e --intervalo-remoto e o mesmo ambiente. Se nenhum binário novo sobe, volta ao
      daemon anterior; um daemon parado é dito como falha;
   4. confere que todos os binários encontrados (PATH, go install, plugin) e o daemon em
-     execução estão no mesmo commit, e diz qual ficou para trás e se ele ainda abre o banco;
+     execução estão no mesmo commit, e diz qual ficou para trás e se ainda fala a API do orq
+     servidor;
   5. lista os panes ` + "`orq tui`" + ` abertos com o binário antigo, que precisam ser fechados e abertos
      de novo (orq central abrir).
 
 Uma falha no go install ou no plugin não interrompe a outra etapa nem deixa o daemon parado: o
 comando sai com upgrade_incompleto (exit 4) dizendo o que ficou para trás. Rodar de novo só
-repete o que falta. Não abre o banco, então funciona mesmo quando este orq recusa o banco com
-versao_do_banco. Não mexe no servidor do Herdr.`,
+repete o que falta. Não abre o banco nem reinicia o orq servidor (ORQ_SERVIDOR_URL): avisa quando
+ele não respondeu ou está noutro commit; reinicie-o depois. Se a versão da API mudou, o daemon
+novo não sobe contra o servidor antigo: reinicie o servidor e rode orq upgrade de novo. Não mexe no
+servidor do Herdr.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			dir, err := central.DirPadrao(a.Env)
@@ -98,44 +97,4 @@ func textoUpgrade(w io.Writer, r *upgrade.Resultado) error {
 		p("tudo na mesma versão")
 	}
 	return nil
-}
-
-// avisarLeitores roda antes de uma migration: diz, no stderr, quais outros orq conhecidos (o do
-// PATH, do go install, do plugin e o daemon em execução) deixam de abrir o banco depois dela.
-func (a *App) avisarLeitores(m central.Migracao) {
-	if m.De == 0 {
-		return // banco novo: nenhum outro binário o usa ainda
-	}
-	dir, err := central.DirPadrao(a.Env)
-	if err != nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-	defer cancel()
-	eu, _ := os.Executable()
-	if r, err := filepath.EvalSymlinks(eu); err == nil {
-		eu = r
-	}
-	meuCommit := currentCommit(currentVersion())
-	for _, b := range (upgrade.Ambiente{Env: a.Env, Dir: dir}).Conhecidos(ctx) {
-		if b.Erro != "" {
-			continue
-		}
-		if r, err := filepath.EvalSymlinks(b.Caminho); err == nil && r == eu {
-			continue
-		}
-		if b.Commit != "" && upgrade.MesmoCommit(b.Commit, meuCommit) {
-			continue
-		}
-		quem := strings.Join(b.Rotulos, " + ") + " (" + b.Caminho + ", versão " + b.Versao + ")"
-		if b.PID != "" {
-			quem = "daemon em execução (pid " + b.PID + ", versão " + b.Versao + ")"
-		}
-		switch {
-		case b.Schema == 0 || b.Schema < m.LeitorMinimo:
-			fmt.Fprintf(a.Err, "aviso: ao migrar o banco da versão %d para a %d, o orq %s deixa de abrir o banco (versao_do_banco); rode `orq upgrade`\n", m.De, m.Para, quem)
-		case b.Schema < m.EscritorMinimo:
-			fmt.Fprintf(a.Err, "aviso: ao migrar o banco da versão %d para a %d, o orq %s passa a abrir o banco só para leitura; rode `orq upgrade`\n", m.De, m.Para, quem)
-		}
-	}
 }

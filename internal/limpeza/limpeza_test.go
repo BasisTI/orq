@@ -41,6 +41,7 @@ type cen struct {
 	t      *testing.T
 	dir    string
 	st     *central.Store
+	banco  string
 	l      *Limpador
 	u      refs.US
 	url    string
@@ -109,7 +110,8 @@ func novo(t *testing.T) *cen {
 	git(t, c.wt, "push", "-q", "-u", "origin", "TG-13")
 	c.tip = git(t, c.wt, "rev-parse", "HEAD")
 
-	st, err := central.Open(context.Background(), pgteste.Novo(t))
+	c.banco = pgteste.Novo(t)
+	st, err := central.Open(context.Background(), c.banco)
 	if err != nil {
 		t.Fatal(err)
 	}

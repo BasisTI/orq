@@ -197,3 +197,42 @@ func TestPodeEsperarOBanco(t *testing.T) {
 		}
 	}
 }
+
+// Vários Stores abrem ao mesmo tempo um banco que ainda não tem o orq: a migration, sob a trava de
+// escrita, não pode derrubar nenhum deles.
+func TestConcorrenciaBancoNovo(t *testing.T) {
+	const rodadas, abertos = 8, 4
+	for r := 0; r < rodadas; r++ {
+		banco := pgteste.Novo(t)
+		var wg sync.WaitGroup
+		erros := make([]error, abertos)
+		for i := 0; i < abertos; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				st, err := Open(context.Background(), banco)
+				if err != nil {
+					erros[i] = err
+					return
+				}
+				defer st.Close()
+				_, erros[i] = st.RegistrarCoord(context.Background(), Registro{Nome: fmt.Sprintf("c%d", i)})
+			}()
+		}
+		wg.Wait()
+		for i, err := range erros {
+			if err != nil {
+				t.Fatalf("rodada %d, abertura %d: %v", r, i, err)
+			}
+		}
+		st, err := Open(context.Background(), banco)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cs, err := st.ListarCoords(context.Background())
+		st.Close()
+		if err != nil || len(cs) != abertos {
+			t.Fatalf("rodada %d: %d coordenadores, %v", r, len(cs), err)
+		}
+	}
+}

@@ -1,9 +1,10 @@
 # Plugin do Herdr da Central de US (orq). Instalação: herdr plugin install BasisTI/orq.
 # Precisa de Go 1.27+ para o build (scripts/build-plugin.sh procura o go fora do PATH também).
-# As ações, o startup e os panes leem ORQ_* de orq.env em `herdr plugin config-dir orq`.
+# As ações, o startup e os panes leem ORQ_* de orq.env em `herdr plugin config-dir orq`; todos
+# falam com o orq servidor de ORQ_SERVIDOR_URL (o plugin não sobe o servidor).
 id = "orq"
 name = "orq — Central de US"
-version = "0.3.0"
+version = "0.4.0"
 min_herdr_version = "0.9.3"
 description = "Central de US do orquestrador: ondas, US, MRs e pendências por coordenador, com o daemon que publica o resumo na sidebar"
 platforms = ["linux"]
@@ -12,9 +13,9 @@ platforms = ["linux"]
 command = ["/bin/sh", "scripts/build-plugin.sh"]
 
 # Sobe o orq daemon desacoplado; se ele já roda (daemon.lock), sai sem subir outro. No boot, o
-# Postgres pode subir depois do Herdr: o daemon espera por ele.
+# orq servidor pode subir depois do Herdr: o daemon espera por ele.
 [[startup]]
-command = ["/bin/sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/bin/orq\" daemon --detach --espera-banco 10m --output json"]
+command = ["/bin/sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/bin/orq\" daemon --detach --espera-servidor 10m --output json"]
 
 [[actions]]
 id = "abrir-central"

@@ -112,6 +112,11 @@ func (l *Limpador) removerDocker(ctx context.Context, rd recursoDocker, id, chav
 // LimparOnda remove os recursos Docker com o rótulo orq.onda=<id>. Só o Docker: panes, git e
 // pastas são das US.
 func (l *Limpador) LimparOnda(ctx context.Context, ondaID int64, dry bool, registrar func(Resultado) bool) (Resultado, error) {
+	if !dry {
+		if err := l.entregarAntes(ctx); err != nil {
+			return Resultado{}, err
+		}
+	}
 	valor := fmt.Sprint(ondaID)
 	res := Resultado{US: "onda " + valor, DryRun: dry, Itens: l.planejarDocker(ctx, RotuloChaveOnda, valor)}
 	if !dry {
@@ -119,7 +124,7 @@ func (l *Limpador) LimparOnda(ctx context.Context, ondaID int64, dry bool, regis
 	}
 	res.Agiu, res.Completa = resumo(res.Itens)
 	if !dry && (registrar == nil || registrar(res)) {
-		if err := l.St.RegistrarExternosOnda(ctx, ondaID, eventos(res)); err != nil {
+		if err := l.registrar(ctx, lote{Onda: ondaID, Eventos: eventos(res)}); err != nil {
 			return res, err
 		}
 	}

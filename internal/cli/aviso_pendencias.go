@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"github.com/BasisTI/orq/internal/api"
 
 	"github.com/BasisTI/orq/internal/central"
 )
@@ -12,7 +13,7 @@ import (
 // leitura: não responde, não resolve e não muda o exit. Traz a chave e o estado, nunca o
 // texto da pendência, que pode ser de outro projeto. Falha ao ler não derruba o comando que
 // já escreveu.
-func (a *App) avisarPendenciasAbertas(ctx context.Context, st *central.Store, ondaID int64, chave string) {
+func (a *App) avisarPendenciasAbertas(ctx context.Context, st api.Central, ondaID int64, chave string) {
 	ps, err := st.ListarPendencias(ctx, central.FiltroPendencias{Abertas: true, OndaID: ondaID})
 	if err != nil {
 		return

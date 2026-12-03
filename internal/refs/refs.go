@@ -145,12 +145,12 @@ func ParseMR(raw string) (MR, error) {
 	}, nil
 }
 
-// RotaPendencia é o caminho da página de uma pendência no servidor web do daemon.
+// RotaPendencia é o caminho da página de uma pendência na web do orq servidor.
 func RotaPendencia(projeto string, ref, numero int) string {
 	return "/p/" + url.PathEscape(projeto) + "/" + strconv.Itoa(ref) + "/" + strconv.Itoa(numero)
 }
 
-// RotaSpec é o caminho da página da spec da US no servidor web do daemon.
+// RotaSpec é o caminho da página da spec da US na web do orq servidor.
 func RotaSpec(projeto string, ref int) string {
 	return "/p/" + url.PathEscape(projeto) + "/" + strconv.Itoa(ref) + "/spec"
 }

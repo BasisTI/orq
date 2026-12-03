@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/hora"
@@ -66,6 +67,11 @@ uma única resposta.`,
 				texto = args[1]
 			default:
 				return usoErr("informe o texto da resposta ou --arquivo <caminho> (- para stdin)")
+			}
+			// Aqui, e não só na store: o JSON do pedido trocaria o byte inválido por U+FFFD, e a
+			// resposta, que é única, seria gravada adulterada.
+			if !utf8.ValidString(texto) {
+				return usoErr("a resposta não é UTF-8 válido: converta o arquivo (por exemplo, com iconv) e envie de novo")
 			}
 			ctx := cmd.Context()
 			st, err := a.store(ctx)

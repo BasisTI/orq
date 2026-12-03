@@ -230,8 +230,8 @@ func gravarVersoes(ctx context.Context, q querier, ms []migracao, de int) error 
 // compativel confere, na transação q, o banco contra o Schema deste Store (ultima). Banco até a
 // ultima migration é compatível. Um mais novo só abre se ultima >= leitor mínimo gravado nele
 // (versao_do_banco) e só aceita escrita se ultima >= escritor mínimo (banco_somente_leitura).
-// Roda em toda transação, e não só na abertura: o daemon fica aberto enquanto outro processo
-// migra o banco.
+// Roda em toda transação, e não só na abertura: o orq servidor fica aberto enquanto outro
+// processo migra o banco.
 func (s *Store) compativel(ctx context.Context, q querier, escrita bool) error {
 	e, err := lerMeta(ctx, q)
 	if err != nil {
@@ -251,9 +251,9 @@ func (s *Store) compativel(ctx context.Context, q querier, escrita bool) error {
 }
 
 // ConferirEscrita falha com banco_somente_leitura ou versao_do_banco se o banco já não aceita
-// escrita deste orq. O daemon chama a cada ciclo: ele pode ficar muito tempo sem escrever (o
-// cache só grava o que mudou) e, sem a conferência, seguiria vivo depois de outro processo
-// migrar o banco.
+// escrita deste orq. O daemon a chama pela API a cada ciclo: ele pode ficar muito tempo sem
+// escrever (o cache só grava o que mudou) e, sem a conferência, não diria que o servidor parou de
+// aceitar escrita.
 func (s *Store) ConferirEscrita(ctx context.Context) error {
 	return s.lendo(ctx, func(t *tx) error { return s.compativel(ctx, t, true) })
 }

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/hora"
 	"github.com/BasisTI/orq/internal/output"
@@ -38,7 +39,7 @@ const (
 )
 
 // Servidor atende as páginas. Não serve arquivo do disco: desenha, em HTML escapado, as
-// pendências e a Central. Sem API (a web do daemon), a única saída JSON é /avisos, com chave,
+// pendências e a Central. Sem API (só nos testes da web), a única saída JSON é /avisos, com chave,
 // título, projeto e link do que o navegador pode notificar; o snapshot em JSON só sai com a API.
 type Servidor struct {
 	St *central.Store
@@ -57,6 +58,8 @@ type Servidor struct {
 
 	// API, se definida, liga a base da API (orq servidor). Veja unificado.go.
 	API *InfoAPI
+	// Parando, quando fechado, solta as esperas longas do canal do daemon.
+	Parando <-chan struct{}
 
 	modelos  *template.Template
 	estatico *estaticos
@@ -152,6 +155,10 @@ func (s *Servidor) comLog(next http.Handler) http.Handler {
 			}
 			if rota == "" {
 				rota = "-"
+			}
+			// O daemon chama a API várias vezes a cada tick: do que deu certo, nada vai ao log.
+			if rs.status < http.StatusBadRequest && (strings.HasPrefix(rota, api.RotaRPC) || rota == api.RotaAcoes) {
+				return
 			}
 			s.Log("web %s %d", rota, rs.status)
 		}

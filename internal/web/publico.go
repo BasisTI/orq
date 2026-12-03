@@ -15,10 +15,10 @@ import (
 	"github.com/BasisTI/orq/internal/output"
 )
 
-// A página pública da spec (US #61): o que o usuário final vê pelo link. Roda num socket próprio
-// (orq daemon --web-publico), que só responde a GET /s/{codigo} e aos estáticos da página; qualquer
-// outra rota dá o mesmo 404. O handler só recebe a FontePublica: sem Snapshot, sem Store, sem
-// escrita além do contador de acessos.
+// A página pública da spec (US #61): o que o usuário final vê pelo link. Tem handler próprio, que só
+// responde a GET /s/{codigo} e aos estáticos da página; qualquer outra rota dá o mesmo 404. O orq
+// servidor o atende junto com a Central. O handler só recebe a FontePublica: sem Snapshot, sem
+// Store, sem escrita além do contador de acessos.
 
 // FontePublica é tudo o que o handler público pode pedir à Central: a spec do link pelo hash do
 // código e o registro de um acesso.

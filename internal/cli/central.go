@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/enriquecer"
 	"github.com/BasisTI/orq/internal/output"
@@ -37,19 +38,6 @@ type ResultadoCentral struct {
 	Focado      bool          `json:"focado"`
 	Panes       []PaneCentral `json:"panes"`
 	Avisos      []string      `json:"avisos,omitempty"`
-}
-
-// envDoBanco decide como o pane da Central recebe o banco: uma URL sem senha vai por --env; com
-// senha, não vai para a linha de comando (outros usuários da máquina a veriam), e o pane só a
-// acha se ela estiver no orq.env, que o orq de lá também lê.
-func envDoBanco(url string, doArquivo bool) (env, aviso string) {
-	switch {
-	case url == "" || doArquivo:
-		return "", ""
-	case central.TemSenha(url):
-		return "", central.VarBanco + " tem senha e não foi passada aos panes pela linha de comando: ponha-a no orq.env do plugin, ou tire a senha da URL e use o ~/.pgpass"
-	}
-	return central.VarBanco + "=" + url, ""
 }
 
 func (a *App) centralCmd() *cobra.Command {
@@ -204,19 +192,19 @@ func (a *App) abrirCentral(ctx context.Context, nome string, focar bool) (Result
 	if err != nil {
 		return r, herdrErro([]string{}, err)
 	}
-	// O pane herda o estado e as ferramentas desta execução: o TUI tem de ler o mesmo banco.
+	// O pane herda o estado e as ferramentas desta execução: o TUI tem de ler o mesmo servidor.
 	envs := []string{"ORQ_STATE_DIR=" + dir, "ORQ_HERDR_BIN=" + herdr}
 	for _, k := range []string{"ORQ_GLAB_BIN", "ORQ_GH_BIN", "ORQ_TAIGA_BIN"} {
 		if v := a.Env(k); v != "" {
 			envs = append(envs, k+"="+v)
 		}
 	}
-	banco, aviso := envDoBanco(a.Env(central.VarBanco), a.origemVar(central.VarBanco) != "")
-	if banco != "" {
-		envs = append(envs, banco)
-	}
-	if aviso != "" {
-		r.Avisos = append(r.Avisos, aviso)
+	// O endereço do servidor não leva usuário nem senha (o cliente recusa), então pode ir na linha
+	// de comando. Do orq.env, o orq do pane já o lê sozinho.
+	for _, k := range []string{api.VarServidor, "ORQ_WEB_CABECALHO"} {
+		if v := a.Env(k); v != "" && a.origemVar(k) == "" {
+			envs = append(envs, k+"="+v)
+		}
 	}
 	var flagsEnv []string
 	for _, e := range envs {

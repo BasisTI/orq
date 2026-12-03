@@ -26,6 +26,13 @@ func (s *Servico) avisarMensagens(ctx context.Context, atendidos map[string]bool
 		if ctx.Err() != nil {
 			break
 		}
+		chave := fmt.Sprintf("mensagem %d", a.Mensagem.ID)
+		if s.semMarca[chave] {
+			if err := s.marcar(chave, s.St.MarcarMensagemAvisada(ctx, a.Mensagem.ID)); err != nil && primeiro == nil {
+				primeiro = err
+			}
+			continue
+		}
 		if atendidos[a.Coordenador] {
 			continue
 		}
@@ -38,7 +45,7 @@ func (s *Servico) avisarMensagens(ctx context.Context, atendidos map[string]bool
 		case err == nil:
 			s.ultimoErro = ""
 			atendidos[a.Coordenador] = true
-			if err := s.St.MarcarMensagemAvisada(ctx, a.Mensagem.ID); err != nil && primeiro == nil {
+			if err := s.marcar(chave, s.St.MarcarMensagemAvisada(ctx, a.Mensagem.ID)); err != nil && primeiro == nil {
 				primeiro = err
 			}
 			s.logf("aviso de mensagem #%d (onda #%d) enviado a %s", a.Mensagem.ID, a.Mensagem.OndaID, a.Coordenador)

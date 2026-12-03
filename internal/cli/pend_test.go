@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"github.com/BasisTI/orq/internal/apiteste"
 	"io"
 	"net"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -163,43 +165,6 @@ func TestPendVerAntigaSemDetalhe(t *testing.T) {
 	}
 }
 
-func TestDaemonWebForaDoAr(t *testing.T) {
-	env := ambiente(t)
-	// Socket numa pasta curta (o caminho de um socket Unix tem limite) e arquivo comum no lugar.
-	dir := semdaemon.DirCurto(t, "w")
-	comum := filepath.Join(dir, "x")
-	escrever(t, comum, "x")
-	if r := rodar(t, env, "daemon", "--web", "unix:"+comum); r.code != 4 || !strings.Contains(r.err, "web_nao_abriu") {
-		t.Fatalf("socket ocupado por arquivo: %d %s", r.code, r.err)
-	}
-	if r := rodar(t, env, "daemon", "--web", "0.0.0.0:8080"); r.code != 2 || !strings.Contains(r.err, "loopback") {
-		t.Fatalf("0.0.0.0: %d %s", r.code, r.err)
-	}
-	// A trava do daemon foi solta: nada ficou preso.
-	if ativo, _, _ := enriquecer.DaemonAtivo(env["ORQ_STATE_DIR"]); ativo {
-		t.Fatal("daemon ficou ativo depois da falha de partida")
-	}
-}
-
-// Com o --detach, a falha da web é falha de partida: o pai conta o que o filho escreveu no log.
-func TestDaemonDetachComWebQueNaoAbre(t *testing.T) {
-	if testing.Short() {
-		t.Skip("sobe processo")
-	}
-	t.Setenv("ORQ_TEST_MAIN", "1")
-	env := ambiente(t)
-	for _, v := range enriquecer.VariavelBin {
-		env[v] = "/nao/existe/bin"
-	}
-	dir := semdaemon.DirCurto(t, "w")
-	comum := filepath.Join(dir, "x")
-	escrever(t, comum, "x")
-	r := rodar(t, env, "daemon", "--detach", "--web", "unix:"+comum)
-	if r.code == 0 || !strings.Contains(r.err, "daemon_nao_subiu") || !strings.Contains(r.err, "web_nao_abriu") {
-		t.Fatalf("detach: %d %s", r.code, r.err)
-	}
-}
-
 func clienteUnix(sock string) *http.Client {
 	return &http.Client{
 		Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -260,11 +225,12 @@ func TestDaemonCicloCompletoDaPendencia(t *testing.T) {
 		env[v] = "/nao/existe/bin"
 	}
 	env["ORQ_LIMPEZA_AUTOMATICA"] = "0"
-	runtime := semdaemon.DirCurto(t, "w")
-	sock := filepath.Join(runtime, "web.sock")
+	// O orq servidor num socket Unix: a pessoa usa a web dele e o daemon fala com a API dele.
+	env["ORQ_SERVIDOR_URL"] = apiteste.ServidorUnix(t, env["ORQ_DATABASE_URL"])
+	sock := strings.TrimPrefix(env["ORQ_SERVIDOR_URL"], "unix:")
 
 	var r ResultadoDetach
-	if err := json.Unmarshal([]byte(ok(t, env, "daemon", "--detach", "--tick", "200ms", "--web", "unix:"+sock, "--web-url", "https://pend.exemplo")), &r); err != nil {
+	if err := json.Unmarshal([]byte(ok(t, env, "daemon", "--detach", "--tick", "200ms", "--web-url", "https://pend.exemplo")), &r); err != nil {
 		t.Fatal(err)
 	}
 	pid, err := strconv.Atoi(r.PID)
@@ -283,11 +249,6 @@ func TestDaemonCicloCompletoDaPendencia(t *testing.T) {
 		}
 		t.Errorf("daemon %d não saiu com SIGTERM", pid)
 	})
-	// A prontidão do --detach já inclui a web escutando.
-	st, err := os.Stat(sock)
-	if err != nil || st.Mode().Perm() != 0o600 {
-		t.Fatalf("socket = %v, %v", st, err)
-	}
 	c := clienteUnix(sock)
 	if code, corpo, _ := reqWeb(t, c, "GET", "/saude", nil); code != 200 || strings.TrimSpace(corpo) != "ok" {
 		t.Fatalf("/saude = %d %q", code, corpo)
@@ -348,12 +309,128 @@ func TestDaemonCicloCompletoDaPendencia(t *testing.T) {
 	if resp, err := c.Do(req); err != nil || resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("sem usuário: %v %v", resp, err)
 	}
-	// 7. SIGTERM encerra o servidor e remove o socket.
+	// 7. SIGTERM encerra o daemon; o servidor segue.
 	_ = syscall.Kill(pid, syscall.SIGTERM)
 	esperarAte(t, "daemon sair", func() bool { ativo, _, _ := enriquecer.DaemonAtivo(env["ORQ_STATE_DIR"]); return !ativo })
-	if _, err := os.Stat(sock); !os.IsNotExist(err) {
-		t.Fatalf("socket ficou: %v", err)
+	if code, _, _ := reqWeb(t, c, "GET", "/saude", nil); code != 200 {
+		t.Fatalf("o servidor caiu com o daemon: %d", code)
 	}
+}
+
+// A ação chega pela conexão que o daemon mantém aberta: com os ciclos de tempo em uma hora, o aviso
+// de uma pendência nova e o nome de uma onda nova só podem vir do canal. O que apareceu com o
+// servidor fora de alcance é entregue na volta.
+func TestDaemonRecebeAcaoPeloCanal(t *testing.T) {
+	if testing.Short() {
+		t.Skip("sobe processo")
+	}
+	t.Setenv("ORQ_TEST_MAIN", "1")
+	t.Setenv("HERDR_SOCKET_PATH", filepath.Join(t.TempDir(), "sem.sock"))
+	env, pasta := pendEnv(t)
+	h := falsotest.Novo(t)
+	h.AgenteFixo("wA:p1", "coord", "idle")
+	env["ORQ_HERDR_BIN"] = h.Bin
+	for _, v := range []string{"ORQ_GLAB_BIN", "ORQ_GH_BIN", "ORQ_TAIGA_BIN"} {
+		env[v] = "/nao/existe/bin"
+	}
+	env["ORQ_LIMPEZA_AUTOMATICA"] = "0"
+	// O daemon fala com o servidor por um repasse que o teste derruba e levanta; a CLI, direto.
+	direto := env["ORQ_SERVIDOR_URL"]
+	servidor := apiteste.ServidorUnix(t, env["ORQ_DATABASE_URL"])
+	dir := semdaemon.DirCurto(t, "w")
+	rep := novoRepasse(t, filepath.Join(dir, "r.sock"), strings.TrimPrefix(servidor, "unix:"))
+	env["ORQ_SERVIDOR_URL"] = "unix:" + rep.caminho
+
+	var r ResultadoDetach
+	if err := json.Unmarshal([]byte(ok(t, env, "daemon", "--detach", "--tick", "1h", "--intervalo-remoto", "1h")), &r); err != nil || r.Estado != "iniciado" {
+		t.Fatalf("detach = %+v, %v", r, err)
+	}
+	t.Cleanup(func() { semdaemon.Parar(env["ORQ_STATE_DIR"]) })
+	log := filepath.Join(env["ORQ_STATE_DIR"], ArquivoLogDaemon)
+	env["ORQ_SERVIDOR_URL"] = direto
+	time.Sleep(500 * time.Millisecond) // os ciclos da partida terminam
+
+	// O arquivo é importado pela CLI (a varredura do daemon só volta em uma hora).
+	importar := func(slug string) {
+		t.Helper()
+		arq := filepath.Join(pasta, slug+".md")
+		escrever(t, arq, strings.Replace(arquivoDecisao, "Qual biblioteca de YAML?", slug, 1))
+		ok(t, env, "pend", "importar", arq)
+	}
+	chegou := func(texto string) bool { return strings.Contains(strings.Join(h.Prompts("wA:p1"), "\n"), texto) }
+	importar("chega-pelo-canal")
+	esperarAte(t, "aviso pelo canal", func() bool { return chegou("chega-pelo-canal") })
+
+	rep.derrubar()
+	importar("guardada-enquanto-fora")
+	time.Sleep(time.Second)
+	if chegou("guardada-enquanto-fora") {
+		t.Fatal("o aviso chegou com o daemon sem alcançar o servidor")
+	}
+	rep.levantar()
+	esperarAte(t, "aviso guardado", func() bool { return chegou("guardada-enquanto-fora") })
+	b, err := os.ReadFile(log)
+	if err != nil || !strings.Contains(string(b), "canal com o servidor: servidor_") || !strings.Contains(string(b), "canal: ok de novo") {
+		t.Errorf("log sem a queda e a volta do canal: %v\n%s", err, b)
+	}
+}
+
+// repasse é um socket Unix que leva as conexões a outro; derrubado, é o servidor fora do alcance.
+type repasse struct {
+	t                *testing.T
+	caminho, destino string
+	mu               sync.Mutex
+	l                net.Listener
+	conexoes         []net.Conn
+}
+
+func novoRepasse(t *testing.T, caminho, destino string) *repasse {
+	r := &repasse{t: t, caminho: caminho, destino: destino}
+	r.levantar()
+	t.Cleanup(r.derrubar)
+	return r
+}
+
+func (r *repasse) levantar() {
+	r.t.Helper()
+	l, err := net.Listen("unix", r.caminho)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.mu.Lock()
+	r.l = l
+	r.mu.Unlock()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			d, err := net.Dial("unix", r.destino)
+			if err != nil {
+				_ = c.Close()
+				continue
+			}
+			r.mu.Lock()
+			r.conexoes = append(r.conexoes, c, d)
+			r.mu.Unlock()
+			go func() { _, _ = io.Copy(d, c); _ = d.Close() }()
+			go func() { _, _ = io.Copy(c, d); _ = c.Close() }()
+		}
+	}()
+}
+
+func (r *repasse) derrubar() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.l != nil {
+		_ = r.l.Close()
+		r.l = nil
+	}
+	for _, c := range r.conexoes {
+		_ = c.Close()
+	}
+	r.conexoes = nil
 }
 
 // Regressão da revisão r1: pend ver mostra a resposta inteira (a listagem é que abrevia, com …).

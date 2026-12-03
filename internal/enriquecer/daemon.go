@@ -46,13 +46,16 @@ type Daemon struct {
 	// Nomes, se não nulo, roda a cada Tick: confere se o rótulo e o agente do pane de cada
 	// coordenador têm o nome da onda aberta mais recente dele, e corrige. Falha vai para o log.
 	Nomes interface{ Ciclo(context.Context) error }
+	// Canal, se não nulo, é a conexão que o daemon mantém aberta com o servidor: quando chega uma
+	// ação, o ciclo dela roda na hora, sem esperar o tempo.
+	Canal Canal
 
 	mu      sync.Mutex
 	ultimos map[string]string
 }
 
 // Rodar segue até ctx acabar (SIGTERM/SIGINT no orq daemon) e, ao sair, relê o Herdr e limpa
-// os tokens que publicou e ainda têm o valor do orq. Falha de fonte não derruba o laço; só o erro do banco volta.
+// os tokens que publicou e ainda têm o valor do orq. Falha de fonte não derruba o laço; só um erro do servidor que não se resolve sozinho volta.
 func (d *Daemon) Rodar(ctx context.Context) error {
 	// Cancelar ao sair do laço por erro derruba também as goroutines auxiliares, que esperam o ctx.
 	ctx, cancelar := context.WithCancel(ctx)
@@ -66,7 +69,8 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 		}
 	}
 	panes := make(chan []string, 1)
-	erros := make(chan error, 2)
+	erros := make(chan error, 3)
+	chamar := chamados{avisos: make(chan struct{}, 1), nomes: make(chan struct{}, 1), limpeza: make(chan struct{}, 1)}
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -79,7 +83,7 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			d.limpeza(ctx)
+			d.limpeza(ctx, chamar.limpeza)
 		}()
 	}
 	if d.Specs != nil {
@@ -100,14 +104,23 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			d.pendencias(ctx, tick)
+			d.pendencias(ctx, tick, chamar.avisos)
 		}()
 	}
 	if d.Nomes != nil {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			d.nomes(ctx, tick)
+			d.nomes(ctx, tick, chamar.nomes)
+		}()
+	}
+	if d.Canal != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := d.canal(ctx, chamar, sinalizar); err != nil {
+				erros <- err
+			}
 		}()
 	}
 	if d.Socket != "" {
@@ -129,12 +142,14 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 			if ctx.Err() != nil {
 				break
 			}
-			if !passageiro(err) {
+			if !Passageiro(err) {
 				falha = err
 				break
 			}
-			// Outro processo segurou o banco, ou ele caiu por um tempo: tenta no próximo tick.
-			d.logf("", "ciclo: %v", err)
+			// O servidor ou o banco dele está ocupado ou fora do alcance: tenta no próximo tick.
+			d.logf("ciclo", "ciclo: %s: %s", output.AsError(err).Code, output.AsError(err).Cause)
+		} else {
+			d.logf("ciclo", "")
 		}
 		if ps != nil && (!enviou || !slices.Equal(ps, assinados)) {
 			assinados, enviou = ps, true
@@ -157,8 +172,8 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 	cancelar()
 	wg.Wait()
 	if falha != nil {
-		// Inclui banco_somente_leitura e versao_do_banco: outro processo migrou o banco para
-		// além deste daemon. Sai (e solta a trava) em vez de ficar vivo sem poder escrever.
+		// Inclui cliente_desatualizado: o servidor passou a falar uma API que este daemon não
+		// fala. Sai (e solta a trava) em vez de ficar vivo sem poder escrever.
 		d.logf("", "orq daemon sai por erro (%s): %v", output.AsError(falha).Code, falha)
 	}
 	// ctx já acabou: a limpeza ganha um prazo próprio.
@@ -260,7 +275,7 @@ func (d *Daemon) remoto(ctx context.Context, sinalizar func()) error {
 	defer t.Stop()
 	for {
 		r, err := d.E.Atualizar(ctx, Opcoes{Fontes: []string{central.FonteMR, central.FonteTaiga}})
-		if err != nil && !passageiro(err) {
+		if err != nil && !Passageiro(err) {
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -293,79 +308,49 @@ func (d *Daemon) remoto(ctx context.Context, sinalizar func()) error {
 	}
 }
 
-// limpeza chama a limpeza automática a cada IntervaloRemoto, depois de um primeiro ciclo logo
-// ao subir. Fica fora do laço das MRs para um git fetch lento não atrasar a consulta às forjas.
-func (d *Daemon) limpeza(ctx context.Context) {
-	t := time.NewTicker(valorDur(d.IntervaloRemoto, 15*time.Second))
-	defer t.Stop()
-	for {
-		if err := d.Limpeza.Ciclo(ctx); err != nil && ctx.Err() == nil {
-			d.logf("limpeza", "limpeza automática: %v", err)
-		} else if err == nil {
-			d.logf("limpeza", "")
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-	}
+// limpeza chama a limpeza automática a cada IntervaloRemoto, ou quando o servidor chama, depois de
+// um primeiro ciclo logo ao subir. Fica fora do laço das MRs para um git fetch lento não atrasar a
+// consulta às forjas.
+func (d *Daemon) limpeza(ctx context.Context, chamada <-chan struct{}) {
+	d.repetir(ctx, valorDur(d.IntervaloRemoto, 15*time.Second), chamada, "limpeza", "limpeza automática", d.Limpeza)
 }
 
-// specs chama um ciclo de spec (a conferência das aprovadas ou a leitura pela forja) a cada IntervaloRemoto. Fica fora do laço das MRs:
-// a leitura das árvores na forja não atrasa a consulta do estado das MRs.
-func (d *Daemon) specs(ctx context.Context, nome string, c interface{ Ciclo(context.Context) error }) {
-	t := time.NewTicker(valorDur(d.IntervaloRemoto, 15*time.Second))
+// repetir roda o ciclo c ao subir e depois a cada intervalo ou chamada, até ctx acabar. A falha
+// vai para o log e não derruba o daemon.
+func (d *Daemon) repetir(ctx context.Context, intervalo time.Duration, chamada <-chan struct{}, chave, nome string, c interface{ Ciclo(context.Context) error }) {
+	t := time.NewTicker(intervalo)
 	defer t.Stop()
 	for {
 		if err := c.Ciclo(ctx); err != nil && ctx.Err() == nil {
-			d.logf(nome, "%s: %v", nome, err)
+			d.logf(chave, "%s: %v", nome, err)
 		} else if err == nil {
-			d.logf(nome, "")
+			d.logf(chave, "")
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		case <-chamada:
 		}
 	}
 }
 
-// pendencias chama o ciclo das pendências a cada tick, depois de um primeiro logo ao subir. Fica
-// fora do laço do Herdr: um herdr lento não atrasa a importação, nem o contrário.
-func (d *Daemon) pendencias(ctx context.Context, tick time.Duration) {
-	t := time.NewTicker(tick)
-	defer t.Stop()
-	for {
-		if err := d.Pendencias.Ciclo(ctx); err != nil && ctx.Err() == nil {
-			d.logf("pendencias", "pendências: %v", err)
-		} else if err == nil {
-			d.logf("pendencias", "")
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-	}
+// specs chama um ciclo de spec (a conferência das aprovadas ou a leitura pela forja) a cada
+// IntervaloRemoto. Fica fora do laço das MRs: a leitura das árvores na forja não atrasa a consulta
+// do estado das MRs.
+func (d *Daemon) specs(ctx context.Context, nome string, c interface{ Ciclo(context.Context) error }) {
+	d.repetir(ctx, valorDur(d.IntervaloRemoto, 15*time.Second), nil, nome, nome, c)
 }
 
-// nomes chama a conferência dos nomes dos panes dos coordenadores a cada tick.
-func (d *Daemon) nomes(ctx context.Context, tick time.Duration) {
-	t := time.NewTicker(tick)
-	defer t.Stop()
-	for {
-		if err := d.Nomes.Ciclo(ctx); err != nil && ctx.Err() == nil {
-			d.logf("nomes", "nomes dos panes: %v", err)
-		} else if err == nil {
-			d.logf("nomes", "")
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-	}
+// pendencias chama o ciclo das pendências a cada tick ou chamada. Fica fora do laço do Herdr: um
+// herdr lento não atrasa a importação, nem o contrário.
+func (d *Daemon) pendencias(ctx context.Context, tick time.Duration, chamada <-chan struct{}) {
+	d.repetir(ctx, tick, chamada, "pendencias", "pendências", d.Pendencias)
+}
+
+// nomes chama a conferência dos nomes dos panes dos coordenadores a cada tick ou chamada.
+func (d *Daemon) nomes(ctx context.Context, tick time.Duration, chamada <-chan struct{}) {
+	d.repetir(ctx, tick, chamada, "nomes", "nomes dos panes", d.Nomes)
 }
 
 // assinatura mantém a assinatura de eventos do Herdr com a lista de panes mais recente. Todo
@@ -444,11 +429,16 @@ func (d *Daemon) logf(chave, format string, args ...any) {
 	fmt.Fprintf(d.Log, "%s %s\n", time.Now().UTC().Format(time.RFC3339), msg)
 }
 
-// passageiro diz se err é uma falha do banco que passa sozinha: a espera de outro processo
-// (banco_ocupado) ou o Postgres fora do alcance por um tempo (banco_indisponivel).
-func passageiro(err error) bool {
-	c := output.AsError(err).Code
-	return c == "banco_ocupado" || c == "banco_indisponivel"
+// Passageiro diz se err é uma falha que passa sozinha ou que se resolve do lado do servidor, sem
+// reiniciar o daemon: o servidor fora do alcance, sem resposta ou por atualizar, e o banco dele
+// ocupado, fora do alcance ou numa versão que ele não escreve.
+func Passageiro(err error) bool {
+	switch output.AsError(err).Code {
+	case "servidor_indisponivel", "servidor_sem_resposta", "servidor_desatualizado",
+		"banco_ocupado", "banco_indisponivel", "banco_somente_leitura", "versao_do_banco":
+		return true
+	}
+	return false
 }
 
 func valorDur(d, padrao time.Duration) time.Duration {

@@ -1,5 +1,7 @@
 # Central web v2 (spec da implementação)
 
+> Desde as US #123 e #124 a web é servida pelo `orq servidor`, sobre PostgreSQL, e o daemon não serve nada. As menções abaixo a `orq daemon --web`, `--web-publico`, `--web-cabecalho` e ao SQLite são do desenho original; veja o README, "Servidor central".
+
 Spec da US #21. Ela diz como implementar, em `internal/web`, o que o protótipo aprovado mostra. O que a tela é, para quem e por quê está em [`PRODUCT.md`](../PRODUCT.md); o tema, os componentes e as regras de selo e de cor, em [`DESIGN.md`](../DESIGN.md); os dados, em [`docs/snapshot.md`](snapshot.md); as rotas e a segurança de hoje, no README (seções "Pendências com contexto e resposta pela web" e "Central pela web"). Este documento só registra o que muda.
 
 - **Protótipo aprovado:** `https://cedagente-orq.basisti.com.br/prototipo/` (atrás de login). Aprovado como composição em 2026-10-22. Ele é descartável e **não** entra no repositório; seus dados são sintéticos.

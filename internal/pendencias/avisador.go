@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/BasisTI/orq/internal/api"
 	"strings"
 
 	"github.com/BasisTI/orq/internal/central"
@@ -103,12 +104,28 @@ func traduzirCodigo(code, quem string) error {
 
 // Servico é o ciclo do daemon para as pendências: importa os arquivos novos e avisa o que falta.
 type Servico struct {
-	St  *central.Store
+	St  api.Central
 	Imp *Importador
 	Av  Avisador
 	Log func(format string, args ...any)
 
 	ultimoErro string
+	// semMarca são os avisos já entregues cuja marcação falhou (servidor sem escrever, resposta
+	// perdida): deles só a marcação se repete, nunca o prompt. Vive com o processo.
+	semMarca map[string]bool
+}
+
+// marcar grava que o aviso chave foi entregue; se não der, lembra para não repetir o prompt.
+func (s *Servico) marcar(chave string, err error) error {
+	if err == nil {
+		delete(s.semMarca, chave)
+		return nil
+	}
+	if s.semMarca == nil {
+		s.semMarca = map[string]bool{}
+	}
+	s.semMarca[chave] = true
+	return err
 }
 
 func (s *Servico) logf(f string, a ...any) {
@@ -144,6 +161,13 @@ func (s *Servico) Avisar(ctx context.Context) error {
 		if ctx.Err() != nil {
 			break
 		}
+		chave := fmt.Sprintf("pendencia %s %s %d", a.Tipo, a.Pendencia.Chave, a.Pendencia.RespostaVersao)
+		if s.semMarca[chave] {
+			if err := s.marcar(chave, s.St.MarcarAvisada(ctx, a)); err != nil && primeiro == nil {
+				primeiro = err
+			}
+			continue
+		}
 		if atendidos[a.Coordenador] {
 			continue
 		}
@@ -156,7 +180,7 @@ func (s *Servico) Avisar(ctx context.Context) error {
 		case err == nil:
 			s.ultimoErro = ""
 			atendidos[a.Coordenador] = true
-			if err := s.St.MarcarAvisada(ctx, a); err != nil && primeiro == nil {
+			if err := s.marcar(chave, s.St.MarcarAvisada(ctx, a)); err != nil && primeiro == nil {
 				primeiro = err
 			}
 			s.logf("aviso %s de %s enviado a %s", a.Tipo, a.Pendencia.ID, a.Coordenador)

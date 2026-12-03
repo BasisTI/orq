@@ -189,8 +189,8 @@ func (a *App) specLinkCmd() *cobra.Command {
 	gerar := &cobra.Command{
 		Use:   "gerar <ref> --para <rótulo> [--expira 30d] [--url-publica <base>]",
 		Short: "Gera um link público, só leitura, para a spec da US (a URL sai uma única vez)",
-		Long: `Gera um link público para a spec registrada da US: abre só a spec, em modo leitura, pelo socket público do
-daemon (orq daemon --web-publico). O código tem 256 bits; o orq guarda só o hash dele e não consegue mostrar a URL
+		Long: `Gera um link público para a spec registrada da US: abre só a spec, em modo leitura, pela página pública do
+orq servidor. O código tem 256 bits; o orq guarda só o hash dele e não consegue mostrar a URL
 de novo: copie-a daqui. Cada spec pode ter vários links ativos, cada um com o seu rótulo e revogado à parte.
 
 A base da URL vem de --url-publica ou de ORQ_WEB_PUBLICO_URL (ambiente ou orq.env); sem nenhuma das duas o comando

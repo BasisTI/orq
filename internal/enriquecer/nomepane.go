@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/BasisTI/orq/internal/api"
 	"strings"
 
 	"github.com/BasisTI/orq/internal/central"
@@ -98,7 +99,7 @@ func (f Ferramentas) RenomearPane(ctx context.Context, pane, nome string, rotulo
 // olhar o estado atual do Herdr (é o que os comandos que criam, ampliam e encerram ondas fazem).
 // Nulo quando não há o que renomear: coordenador sem pane, sem onda aberta ou com a onda sem nome.
 // Grava o resultado no diário, e falha do Herdr vai no resultado, nunca no erro.
-func (f Ferramentas) SincronizarNomePane(ctx context.Context, st *central.Store, coord string) (*RenomeioPane, error) {
+func (f Ferramentas) SincronizarNomePane(ctx context.Context, st api.Central, coord string) (*RenomeioPane, error) {
 	p, err := st.PaneEsperadoDe(ctx, coord)
 	if err != nil || p == nil || p.Nome == "" {
 		return nil, err
@@ -115,7 +116,7 @@ func (f Ferramentas) SincronizarNomePane(ctx context.Context, st *central.Store,
 // coordenador com o nome da onda aberta mais recente dele e corrige o que divergiu. Pane que o
 // Herdr não mostra mais fica como está. Falha do Herdr vai para o log, uma vez por mudança.
 type Nomes struct {
-	St  *central.Store
+	St  api.Central
 	F   Ferramentas
 	Log func(format string, args ...any)
 

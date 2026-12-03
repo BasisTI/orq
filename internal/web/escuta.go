@@ -1,5 +1,5 @@
 // Package web serve as pendências numa página: a lista, o detalhe renderizado e o formulário de
-// resposta. Roda dentro do daemon (orq daemon --web), renderiza no servidor e não precisa de JS.
+// resposta. Roda dentro do orq servidor, renderiza no servidor e não precisa de JS.
 package web
 
 import (
@@ -95,11 +95,11 @@ func abrirUnix(caminho string) (*Escuta, error) {
 		if st.Mode()&os.ModeSocket == 0 {
 			return nil, falhaAbrir(caminho+" existe e não é um socket", "mova o arquivo ou escolha outro caminho")
 		}
-		// Um socket que aceita conexão tem dono vivo; um que recusa é sobra de um daemon que caiu.
+		// Um socket que aceita conexão tem dono vivo; um que recusa é sobra de um processo que caiu.
 		c, err := net.DialTimeout("unix", caminho, time.Second)
 		if err == nil {
 			_ = c.Close()
-			return nil, falhaAbrir("já há alguém escutando em "+caminho, "só um daemon por socket; pare o outro ou escolha outro caminho")
+			return nil, falhaAbrir("já há alguém escutando em "+caminho, "só um processo por socket; pare o outro ou escolha outro caminho")
 		}
 		if !errors.Is(err, syscall.ECONNREFUSED) {
 			return nil, falhaAbrir(fmt.Sprintf("não consegui testar o socket %s: %v", caminho, err), "")

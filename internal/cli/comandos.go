@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"github.com/BasisTI/orq/internal/api"
 	"io"
 	"strconv"
 	"strings"
@@ -590,7 +591,7 @@ func (a *App) diarioCmd() *cobra.Command {
 }
 
 // preparar abre o banco, resolve o coordenador (se houver) e lê a ref da US.
-func (a *App) preparar(cmd *cobra.Command, arg string) (ctx context.Context, st *central.Store, coord *central.Coordenador, ref refs.US, err error) {
+func (a *App) preparar(cmd *cobra.Command, arg string) (ctx context.Context, st api.Central, coord *central.Coordenador, ref refs.US, err error) {
 	ctx = cmd.Context()
 	if ref, err = refs.ParseUS(arg); err != nil {
 		return ctx, nil, nil, ref, usoDe(err)
