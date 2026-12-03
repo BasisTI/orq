@@ -147,7 +147,8 @@ type SpecParaLer struct {
 func (s *Store) SpecsParaLer(ctx context.Context) ([]SpecParaLer, error) {
 	var out []SpecParaLer
 	err := s.ler(ctx, func(tx *tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT projeto, ref FROM spec ORDER BY projeto, ref`)
+		filtro, args := condicaoDono(soProprias(ctx), "onda.dono_id")
+		rows, err := tx.QueryContext(ctx, specsDoDono+filtro+` ORDER BY spec.projeto, spec.ref`, args...)
 		if err != nil {
 			return err
 		}
@@ -237,6 +238,10 @@ func validacoesAbertas(ctx context.Context, q querier, projeto string, ref int) 
 // registro mudou enquanto o daemon lia (--substituir) não grava nada: o conteúdo era da spec velha.
 func (s *Store) GravarVersaoSpec(ctx context.Context, u refs.US, caminho, mrURL, sha string, atual bool, arquivos []ArquivoSpec) error {
 	return s.escrever(ctx, func(tx *tx) error {
+		// Sem spec na US não há o que gravar; a US alheia é recusada.
+		if _, err := operarUS(ctx, tx, u, nil); err != nil {
+			return err
+		}
 		if sp, err := lerLinhaSpec(ctx, tx, u.Projeto, u.Ref); err != nil || sp == nil || sp.Caminho != caminho || sp.MRURL != mrURL {
 			return err
 		}
@@ -269,6 +274,10 @@ func (s *Store) GravarVersaoSpec(ctx context.Context, u refs.US, caminho, mrURL,
 // dele, que já precisa estar guardada, passa a ser a da ref atual; vazio deixa a atual como está.
 func (s *Store) MarcarLeituraSpec(ctx context.Context, u refs.US, sha string) error {
 	return s.escrever(ctx, func(tx *tx) error {
+		// Sem spec na US não há o que gravar; a US alheia é recusada.
+		if _, err := operarUS(ctx, tx, u, nil); err != nil {
+			return err
+		}
 		if sp, err := lerLinhaSpec(ctx, tx, u.Projeto, u.Ref); err != nil || sp == nil {
 			return err
 		}
@@ -293,6 +302,10 @@ func (s *Store) MarcarLeituraSpec(ctx context.Context, u refs.US, sha string) er
 // GravarErroLeituraSpec guarda a falha da leitura da forja. O último conteúdo bom fica.
 func (s *Store) GravarErroLeituraSpec(ctx context.Context, u refs.US, erro Erro) error {
 	return s.escrever(ctx, func(tx *tx) error {
+		// Sem spec na US não há o que gravar; a US alheia é recusada.
+		if _, err := operarUS(ctx, tx, u, nil); err != nil {
+			return err
+		}
 		if sp, err := lerLinhaSpec(ctx, tx, u.Projeto, u.Ref); err != nil || sp == nil {
 			return err
 		}

@@ -147,6 +147,12 @@ func (s *Store) ResponderPendencia(ctx context.Context, coord *Coordenador, p re
 		if alvo, err = resolverUS(ctx, tx, p.US, coord); err != nil {
 			return err
 		}
+		// "chat" é o coordenador repassando a resposta: só o dono da onda tem esse atalho. O
+		// Gerente em onda alheia assina com o próprio usuário, e o coordenador do dono é avisado.
+		por := r.Por
+		if por == PorChat && !ehDono(ctx, alvo.dono) {
+			por = quem.ID
+		}
 		id := refs.PendID(alvo.Ref, p.Numero)
 		var aberta bool
 		var opcoesJSON, textoAntes, porAntes, emAntes *string
@@ -179,19 +185,19 @@ func (s *Store) ResponderPendencia(ctx context.Context, coord *Coordenador, p re
 		}
 		agora := s.agora()
 		var avisada any
-		if r.Por == PorChat {
+		if por == PorChat {
 			avisada = agora
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE pendencia SET resposta = ?, resposta_opcao = ?, respondida_em = ?, respondida_por = ?, avisada_em = ?, aviso_falhou_em = NULL, resposta_versao = resposta_versao + 1
-			WHERE projeto = ? AND ref = ? AND numero = ?`, nulo(r.Texto), r.Opcao, agora, r.Por, avisada, alvo.Projeto, alvo.Ref, p.Numero); err != nil {
+			WHERE projeto = ? AND ref = ? AND numero = ?`, nulo(r.Texto), r.Opcao, agora, por, avisada, alvo.Projeto, alvo.Ref, p.Numero); err != nil {
 			return err
 		}
-		d := map[string]any{"id": id, "por": r.Por, "opcao": r.Opcao, "texto": nulo(r.Texto)}
+		d := map[string]any{"id": id, "por": por, "opcao": r.Opcao, "texto": nulo(r.Texto)}
 		if r.Opcao != nil {
 			d["titulo_opcao"] = escolhida.Titulo
 		}
 		switch {
-		case autenticado && r.Por == PorChat:
+		case autenticado && por == PorChat:
 			d["usuario"] = quem.ID
 		case autenticado:
 			d["por_nome"] = quem.Nome
@@ -272,4 +278,9 @@ func (s *Store) HistoricoRespostas(ctx context.Context, p refs.Pend) ([]Resposta
 }
 
 // LerUS devolve a US com MRs, pendências e o estado vivo.
-func (s *Store) LerUS(ctx context.Context, u refs.US) (US, error) { return s.verUS(ctx, u) }
+func (s *Store) LerUS(ctx context.Context, u refs.US) (US, error) {
+	if err := s.ler(ctx, func(tx *tx) error { _, err := resolverUS(ctx, tx, u, nil); return err }); err != nil {
+		return US{}, err
+	}
+	return s.verUS(ctx, u)
+}

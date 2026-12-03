@@ -2,6 +2,7 @@ package central
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -81,12 +82,12 @@ func (s *Store) EnviarMensagem(ctx context.Context, ondaID int64, texto, por str
 	}
 	var id int64
 	err := s.escrever(ctx, func(tx *tx) error {
+		if _, err := verOndaID(ctx, tx, ondaID); err != nil {
+			return err
+		}
 		var dono string
 		var encerrada *string
 		err := tx.QueryRowContext(ctx, `SELECT coordenador, encerrada_em FROM onda WHERE id = ?`, ondaID).Scan(&dono, &encerrada)
-		if semLinha(err) {
-			return naoEncontrado(fmt.Sprintf("onda %d não existe", ondaID), "veja as ondas com orq onda list")
-		}
 		if err != nil {
 			return err
 		}
@@ -115,7 +116,8 @@ func (s *Store) VerMensagem(ctx context.Context, id int64) (Mensagem, error) {
 	var ms []Mensagem
 	err := s.ler(ctx, func(tx *tx) error {
 		var err error
-		ms, err = carregarMensagens(ctx, tx, `WHERE m.id = ?`, id)
+		filtro, extra := condicaoDono(ctx, "o.dono_id")
+		ms, err = carregarMensagens(ctx, tx, `WHERE m.id = ?`+filtro, append([]any{id}, extra...)...)
 		return err
 	})
 	if err != nil {
@@ -137,11 +139,9 @@ func (s *Store) ListarMensagens(ctx context.Context, f FiltroMensagens) ([]Mensa
 	if f.Abertas {
 		where = append(where, "m.respondida_em IS NULL")
 	}
-	clause := ""
-	if len(where) > 0 {
-		clause = "WHERE " + strings.Join(where, " AND ")
-	}
-	clause += " ORDER BY m.id DESC"
+	filtro, extra := condicaoDono(ctx, "o.dono_id")
+	clause := "WHERE " + strings.Join(append(where, "TRUE"), " AND ") + filtro + " ORDER BY m.id DESC"
+	args = append(args, extra...)
 	var ms []Mensagem
 	err := s.ler(ctx, func(tx *tx) error {
 		var err error
@@ -163,6 +163,9 @@ func (s *Store) ResponderMensagem(ctx context.Context, coord *Coordenador, id in
 		return Mensagem{}, uso("resposta vazia", "passe o texto da resposta ou --arquivo <caminho> (- para stdin)")
 	}
 	err := s.escrever(ctx, func(tx *tx) error {
+		if err := operarMensagem(ctx, tx, id); err != nil {
+			return err
+		}
 		var ondaID int64
 		var dono string
 		var respondidaEm *string
@@ -204,7 +207,8 @@ func (s *Store) ResponderMensagem(ctx context.Context, coord *Coordenador, id in
 func (s *Store) MensagensParaAvisar(ctx context.Context) ([]AvisoMensagem, error) {
 	var avisos []AvisoMensagem
 	err := s.ler(ctx, func(tx *tx) error {
-		ms, err := carregarMensagens(ctx, tx, `WHERE m.avisada_em IS NULL AND m.respondida_em IS NULL AND o.encerrada_em IS NULL ORDER BY m.id ASC`)
+		filtro, args := condicaoDono(soProprias(ctx), "o.dono_id")
+		ms, err := carregarMensagens(ctx, tx, `WHERE m.avisada_em IS NULL AND m.respondida_em IS NULL AND o.encerrada_em IS NULL`+filtro+` ORDER BY m.id ASC`, args...)
 		if err != nil {
 			return err
 		}
@@ -223,6 +227,10 @@ func (s *Store) MensagensParaAvisar(ctx context.Context) ([]AvisoMensagem, error
 // MarcarMensagemAvisada grava avisada_em, limpa aviso_falhou_em e registra msg.avisada no diário.
 func (s *Store) MarcarMensagemAvisada(ctx context.Context, id int64) error {
 	return s.escrever(ctx, func(tx *tx) error {
+		// Mensagem que não existe segue sem erro, como antes: não há o que marcar.
+		if err := operarMensagem(ctx, tx, id); err != nil && !errors.Is(err, errSemMensagem) {
+			return err
+		}
 		var ondaID int64
 		var dono string
 		err := tx.QueryRowContext(ctx, `SELECT m.onda_id, o.coordenador FROM mensagem m JOIN onda o ON o.id = m.onda_id WHERE m.id = ?`, id).
@@ -253,6 +261,10 @@ func (s *Store) MarcarMensagemAvisada(ctx context.Context, id int64) error {
 // aviso_falhou_em IS NULL e a mensagem ainda não foi avisada.
 func (s *Store) RegistrarFalhaAvisoMensagem(ctx context.Context, id int64, motivo string) error {
 	return s.escrever(ctx, func(tx *tx) error {
+		// Mensagem que não existe segue sem erro, como antes: não há o que marcar.
+		if err := operarMensagem(ctx, tx, id); err != nil && !errors.Is(err, errSemMensagem) {
+			return err
+		}
 		var ondaID int64
 		var dono string
 		err := tx.QueryRowContext(ctx, `SELECT m.onda_id, o.coordenador FROM mensagem m JOIN onda o ON o.id = m.onda_id WHERE m.id = ?`, id).
@@ -296,4 +308,30 @@ func carregarMensagens(ctx context.Context, q querier, clause string, args ...an
 		ms = append(ms, m)
 	}
 	return ms, rows.Err()
+}
+
+// errSemMensagem marca a mensagem que não existe no banco, distinta da que quem pede não vê.
+var errSemMensagem = errors.New("mensagem inexistente")
+
+func mensagemNaoExiste(id int64) *output.Error {
+	return &output.Error{Code: "nao_encontrado", Cause: fmt.Sprintf("mensagem #%d não existe", id), Recovery: "veja as mensagens com orq msg list", Exit: output.ExitNotFound}
+}
+
+// operarMensagem confere que a mensagem é de uma onda que quem pede opera.
+func operarMensagem(ctx context.Context, q querier, id int64) error {
+	var dono string
+	err := q.QueryRowContext(ctx, `SELECT COALESCE(o.dono_id, '') FROM mensagem m JOIN onda o ON o.id = m.onda_id WHERE m.id = ?`, id).Scan(&dono)
+	if semLinha(err) {
+		return fmt.Errorf("%w: %w", errSemMensagem, mensagemNaoExiste(id))
+	}
+	if err != nil {
+		return err
+	}
+	if ehDono(ctx, dono) {
+		return nil
+	}
+	if u, ok := UsuarioDoContexto(ctx); ok && u.Gerente {
+		return somenteComunicacao(fmt.Sprintf("a mensagem #%d", id))
+	}
+	return mensagemNaoExiste(id)
 }

@@ -1,0 +1,148 @@
+package central
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/BasisTI/orq/internal/output"
+)
+
+// Papéis (US #57). Toda onda tem um dono, quem a criou. O Desenvolvedor vê e opera só as
+// próprias; o Gerente (client role orq-gerente do Keycloak, em Usuario.Gerente) vê todas e, nas
+// alheias, só se comunica: responde pendências e envia mensagens. Este arquivo é o único ponto
+// que decide isso.
+//
+// Contexto sem usuário é chamada de dentro do processo (a página pública, os testes): não há
+// recorte. Toda rota autenticada do orq servidor põe o usuário no contexto.
+
+// CodigoSomenteComunicacao é o erro do Gerente que tenta operar uma onda alheia (403 na API).
+const CodigoSomenteComunicacao = "somente_comunicacao"
+
+// CodigoOndaNaoEncontrada é o 404 da onda que não existe ou que quem pede não vê.
+const CodigoOndaNaoEncontrada = "onda_nao_encontrada"
+
+type chaveProprias struct{}
+
+// soProprias recorta o contexto às ondas do próprio usuário, mesmo para o Gerente: é o que o
+// daemon e o que age na máquina usam (os panes são de cada máquina; o aviso de uma onda alheia
+// cairia no pane errado e o dono nunca o receberia).
+func soProprias(ctx context.Context) context.Context {
+	return context.WithValue(ctx, chaveProprias{}, true)
+}
+
+// recorte diz se quem pede vê só as ondas de um dono, e qual.
+func recorte(ctx context.Context) (dono string, restrito bool) {
+	u, ok := UsuarioDoContexto(ctx)
+	if !ok {
+		return "", false
+	}
+	proprias, _ := ctx.Value(chaveProprias{}).(bool)
+	if u.Gerente && !proprias {
+		return "", false
+	}
+	return u.ID, true
+}
+
+// condicaoDono é o filtro SQL do recorte sobre a coluna de dono; vazio quando não há recorte.
+// Onda sem dono não casa.
+func condicaoDono(ctx context.Context, coluna string) (string, []any) {
+	dono, restrito := recorte(ctx)
+	if !restrito {
+		return "", nil
+	}
+	return " AND " + coluna + " = ?", []any{dono}
+}
+
+func ve(ctx context.Context, dono string) bool {
+	d, restrito := recorte(ctx)
+	return !restrito || d == dono
+}
+
+func ehDono(ctx context.Context, dono string) bool {
+	u, ok := UsuarioDoContexto(ctx)
+	return !ok || u.ID == dono
+}
+
+func ondaNaoEncontrada(id int64) error {
+	return &output.Error{Code: CodigoOndaNaoEncontrada, Cause: fmt.Sprintf("onda %d não existe", id), Recovery: "veja as ondas com orq onda list", Exit: output.ExitNotFound}
+}
+
+func somenteComunicacao(alvo string) error {
+	return &output.Error{Code: CodigoSomenteComunicacao, Cause: alvo + " é de outra pessoa: como Gerente você vê, responde pendências e envia mensagens, mas não opera",
+		Recovery: "peça ao dono da onda; nas suas próprias ondas você opera normalmente", Exit: output.ExitConflict}
+}
+
+// verOndaID confere que a onda existe e que quem pede a vê, e devolve o dono dela ("" sem dono).
+func verOndaID(ctx context.Context, q querier, id int64) (string, error) {
+	var dono *string
+	err := q.QueryRowContext(ctx, `SELECT dono_id FROM onda WHERE id = ?`, id).Scan(&dono)
+	if semLinha(err) {
+		return "", ondaNaoEncontrada(id)
+	}
+	if err != nil {
+		return "", err
+	}
+	d := ""
+	if dono != nil {
+		d = *dono
+	}
+	if !ve(ctx, d) {
+		// Para o daemon do Gerente, a onda alheia não é invisível: é só de comunicação.
+		if u, ok := UsuarioDoContexto(ctx); ok && u.Gerente {
+			return "", somenteComunicacao(fmt.Sprintf("a onda %d", id))
+		}
+		return "", ondaNaoEncontrada(id)
+	}
+	return d, nil
+}
+
+// operarOnda é verOndaID para quem vai operar a onda: só o dono.
+func operarOnda(ctx context.Context, q querier, id int64) error {
+	dono, err := verOndaID(ctx, q, id)
+	if err != nil {
+		return err
+	}
+	if !ehDono(ctx, dono) {
+		return somenteComunicacao(fmt.Sprintf("a onda %d", id))
+	}
+	return nil
+}
+
+// ConferirOperacao diz se quem pede pode operar a onda; quem age na máquina o pergunta antes de
+// remover qualquer coisa.
+func (s *Store) ConferirOperacao(ctx context.Context, ondaID int64) error {
+	return s.ler(ctx, func(tx *tx) error { return operarOnda(ctx, tx, ondaID) })
+}
+
+// coordenadorLivre recusa usar o coordenador que conduz uma onda aberta de outra pessoa: o nome
+// é de todos, e registrá-lo de novo ou criar uma onda nele desviaria os avisos do dono.
+func coordenadorLivre(ctx context.Context, q querier, nome string) error {
+	u, ok := UsuarioDoContexto(ctx)
+	if !ok {
+		return nil
+	}
+	var n int
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM onda WHERE coordenador = ? AND encerrada_em IS NULL AND dono_id IS DISTINCT FROM ?`, nome, u.ID).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return conflito("coordenador_de_outro_usuario", "o coordenador "+nome+" conduz uma onda aberta de outra pessoa", "registre um coordenador com outro nome")
+	}
+	return nil
+}
+
+// condicaoCoord é o recorte sobre coordenador: o que tem onda de quem pede ou foi registrado por
+// quem pede.
+func condicaoCoord(ctx context.Context) (string, []any) {
+	dono, restrito := recorte(ctx)
+	if !restrito {
+		return "", nil
+	}
+	proprias, _ := ctx.Value(chaveProprias{}).(bool)
+	registrado := "coordenador.registrado_por = ?"
+	if proprias {
+		// Para o daemon, o coordenador registrado só conta enquanto não conduz onda alheia.
+		registrado = "coordenador.registrado_por = ? AND NOT EXISTS (SELECT 1 FROM onda a WHERE a.coordenador = coordenador.nome AND a.encerrada_em IS NULL)"
+	}
+	return " AND (" + registrado + " OR EXISTS (SELECT 1 FROM onda o WHERE o.coordenador = coordenador.nome AND o.dono_id = ?))", []any{dono, dono}
+}

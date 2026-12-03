@@ -8,6 +8,7 @@ package oidc
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,10 +43,15 @@ type Config struct {
 	Segredo  string
 }
 
+// PapelGerente é o client role do client do orq que faz de alguém um Gerente.
+const PapelGerente = "orq-gerente"
+
 // Identidade é quem o provedor diz que é.
 type Identidade struct {
 	ID   string // a claim sub
 	Nome string
+	// Gerente: o token traz o client role PapelGerente do client do orq.
+	Gerente bool
 }
 
 // Login é o resultado do authorization code.
@@ -256,9 +262,38 @@ type claims struct {
 	Azp       string `json:"azp"`
 	Nome      string `json:"name"`
 	Preferido string `json:"preferred_username"`
+	// Recursos é o resource_access do Keycloak, lido à parte: um formato estranho não pode
+	// impedir o login, só não faz ninguém Gerente.
+	Recursos json.RawMessage `json:"resource_access"`
 }
 
-func identidadeDe(t *gooidc.IDToken, c claims) (Identidade, error) {
+func (p *Provedor) gerente(c claims) bool {
+	var r map[string]struct {
+		Papeis []string `json:"roles"`
+	}
+	if json.Unmarshal(c.Recursos, &r) != nil {
+		return false
+	}
+	return slices.Contains(r[p.cfg.ClientID].Papeis, PapelGerente)
+}
+
+// GerenteNoIDToken lê o papel de um ID token que este servidor já validou (Trocar) e guardou na
+// sessão da web. Não confere assinatura nem validade: nunca o chame com um token que veio do
+// pedido.
+func (p *Provedor) GerenteNoIDToken(idToken string) bool {
+	partes := strings.Split(idToken, ".")
+	if len(partes) != 3 {
+		return false
+	}
+	corpo, err := base64.RawURLEncoding.DecodeString(partes[1])
+	if err != nil {
+		return false
+	}
+	var c claims
+	return json.Unmarshal(corpo, &c) == nil && p.gerente(c)
+}
+
+func (p *Provedor) identidadeDe(t *gooidc.IDToken, c claims) (Identidade, error) {
 	if t.Subject == "" {
 		return Identidade{}, recusada("o token não tem sub")
 	}
@@ -266,7 +301,7 @@ func identidadeDe(t *gooidc.IDToken, c claims) (Identidade, error) {
 	if nome == "" {
 		nome = c.Preferido
 	}
-	return Identidade{ID: t.Subject, Nome: nome}, nil
+	return Identidade{ID: t.Subject, Nome: nome, Gerente: p.gerente(c)}, nil
 }
 
 // Trocar troca o código do callback pelos tokens e valida o ID token (assinatura, iss, aud, exp e
@@ -291,7 +326,7 @@ func (p *Provedor) Trocar(ctx context.Context, retorno, codigo, verificador, non
 	if t.Claims(&c) != nil {
 		return Login{}, recusada("claims ilegíveis")
 	}
-	id, err := identidadeDe(t, c)
+	id, err := p.identidadeDe(t, c)
 	if err != nil {
 		return Login{}, err
 	}
@@ -319,7 +354,7 @@ func (p *Provedor) ValidarAcesso(ctx context.Context, token string) (Identidade,
 	if c.Azp != p.cfg.ClientID && !slices.Contains(t.Audience, p.cfg.ClientID) {
 		return Identidade{}, recusada("o token foi emitido para outro client")
 	}
-	return identidadeDe(t, c)
+	return p.identidadeDe(t, c)
 }
 
 // IniciarDispositivo começa um device authorization grant.

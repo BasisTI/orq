@@ -107,23 +107,27 @@ func carregarDeps(ctx context.Context, q querier, projeto string, ref int) ([]st
 	return deps, rows.Err()
 }
 
-// usAlvo é a US resolvida, com o dono da onda para registrar o evento.
+// usAlvo é a US resolvida, com o coordenador da onda para registrar o evento e o dono dela.
 type usAlvo struct {
 	refs.US
 	ondaID      int64
 	coordenador string
+	dono        string
 }
 
 // resolverUS acha a US de uma referência. Com projeto, procura direto. Sem projeto (`TG-312`),
 // procura a ref em todos os projetos; havendo mais de uma, fica com a que está numa onda aberta
 // do coordenador corrente e, se ainda sobrar mais de uma, com a do projeto padrão dele. O que
-// continuar ambíguo é o erro ref_ambigua.
+// continuar ambíguo é o erro ref_ambigua. A US de onda que quem pede não vê é como a que não
+// existe: não é candidata nem aparece nos erros.
 func resolverUS(ctx context.Context, q querier, u refs.US, coord *Coordenador) (usAlvo, error) {
 	where, args := `WHERE us.ref = ?`, []any{u.Ref}
 	if u.Projeto != "" {
 		where, args = where+` AND us.projeto = ?`, append(args, u.Projeto)
 	}
-	rows, err := q.QueryContext(ctx, `SELECT us.projeto, us.onda_id, onda.coordenador, onda.encerrada_em IS NULL FROM us JOIN onda ON onda.id = us.onda_id `+where+` ORDER BY us.projeto`, args...)
+	filtro, extra := condicaoDono(ctx, "onda.dono_id")
+	where, args = where+filtro, append(args, extra...)
+	rows, err := q.QueryContext(ctx, `SELECT us.projeto, us.onda_id, onda.coordenador, COALESCE(onda.dono_id, ''), onda.encerrada_em IS NULL FROM us JOIN onda ON onda.id = us.onda_id `+where+` ORDER BY us.projeto`, args...)
 	if err != nil {
 		return usAlvo{}, err
 	}
@@ -134,7 +138,7 @@ func resolverUS(ctx context.Context, q querier, u refs.US, coord *Coordenador) (
 	var cs []cand
 	for rows.Next() {
 		c := cand{usAlvo: usAlvo{US: refs.US{Ref: u.Ref}}}
-		if err := rows.Scan(&c.Projeto, &c.ondaID, &c.coordenador, &c.aberta); err != nil {
+		if err := rows.Scan(&c.Projeto, &c.ondaID, &c.coordenador, &c.dono, &c.aberta); err != nil {
 			rows.Close()
 			return usAlvo{}, err
 		}
@@ -171,6 +175,18 @@ func resolverUS(ctx context.Context, q querier, u refs.US, coord *Coordenador) (
 		return usAlvo{}, &output.Error{Code: "ref_ambigua", Cause: fmt.Sprintf("%s existe em mais de um projeto: %s", refs.Exibir(u.Ref), strings.Join(chaves, ", ")), Recovery: "use projeto/ref, ex. " + chaves[0], Exit: output.ExitUsage}
 	}
 	return cs[0].usAlvo, nil
+}
+
+// operarUS é resolverUS para quem vai operar a US: só o dono da onda dela.
+func operarUS(ctx context.Context, q querier, u refs.US, coord *Coordenador) (usAlvo, error) {
+	alvo, err := resolverUS(ctx, q, u, coord)
+	if err != nil {
+		return usAlvo{}, err
+	}
+	if !ehDono(ctx, alvo.dono) {
+		return usAlvo{}, somenteComunicacao(alvo.Chave())
+	}
+	return alvo, nil
 }
 
 // MudancaStatus são os dados de orq us status; ponteiro nulo mantém o valor gravado.
@@ -216,7 +232,7 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 	alterada := false
 	err := s.escrever(ctx, func(tx *tx) error {
 		var err error
-		if alvo, err = resolverUS(ctx, tx, ref, coord); err != nil {
+		if alvo, err = operarUS(ctx, tx, ref, coord); err != nil {
 			return err
 		}
 		var atual US
@@ -346,7 +362,7 @@ func (s *Store) DefinirEspera(ctx context.Context, coord *Coordenador, ref refs.
 	alterada := false
 	err := s.escrever(ctx, func(tx *tx) error {
 		var err error
-		if alvo, err = resolverUS(ctx, tx, ref, coord); err != nil {
+		if alvo, err = operarUS(ctx, tx, ref, coord); err != nil {
 			return err
 		}
 		var atual *string

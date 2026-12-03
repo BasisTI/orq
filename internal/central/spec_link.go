@@ -114,7 +114,7 @@ func (s *Store) GerarLink(ctx context.Context, coord *Coordenador, ref refs.US, 
 	}
 	var out LinkGerado
 	err = s.escrever(ctx, func(tx *tx) error {
-		alvo, err := resolverUS(ctx, tx, ref, coord)
+		alvo, err := operarUS(ctx, tx, ref, coord)
 		if err != nil {
 			return err
 		}
@@ -162,7 +162,7 @@ func limparRotulo(r string) string {
 func (s *Store) RevogarLink(ctx context.Context, coord *Coordenador, ref refs.US, id int64) (LinkSpec, error) {
 	var out LinkSpec
 	err := s.escrever(ctx, func(tx *tx) error {
-		alvo, err := resolverUS(ctx, tx, ref, coord)
+		alvo, err := operarUS(ctx, tx, ref, coord)
 		if err != nil {
 			return err
 		}

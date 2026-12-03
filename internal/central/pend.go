@@ -97,7 +97,7 @@ func (s *Store) AbrirPendencia(ctx context.Context, coord *Coordenador, ref refs
 	var numero int
 	err := s.escrever(ctx, func(tx *tx) error {
 		var err error
-		if alvo, err = resolverUS(ctx, tx, ref, coord); err != nil {
+		if alvo, err = operarUS(ctx, tx, ref, coord); err != nil {
 			return err
 		}
 		if err := tx.QueryRowContext(ctx, `UPDATE us SET proxima_pendencia = proxima_pendencia + 1 WHERE projeto = ? AND ref = ? RETURNING proxima_pendencia - 1`, alvo.Projeto, alvo.Ref).Scan(&numero); err != nil {
@@ -122,7 +122,7 @@ func (s *Store) ResolverPendencia(ctx context.Context, coord *Coordenador, p ref
 	var alvo usAlvo
 	err := s.escrever(ctx, func(tx *tx) error {
 		var err error
-		if alvo, err = resolverUS(ctx, tx, p.US, coord); err != nil {
+		if alvo, err = operarUS(ctx, tx, p.US, coord); err != nil {
 			return err
 		}
 		id := refs.PendID(alvo.Ref, p.Numero)
@@ -199,12 +199,15 @@ type FiltroPendencias struct {
 	Coord       string
 	OndaID      int64
 	Projeto     string
+	// Usuario é o dono da onda (o filtro por usuário da web). Não amplia o recorte de quem pede.
+	Usuario string
 	// Limite e Deslocamento paginam (Limite 0 não limita); a ordem com Resolvidas é a mais
 	// recente primeiro.
 	Limite, Deslocamento int
 }
 
-func (f FiltroPendencias) onde() (string, []any) {
+// onde monta o WHERE do filtro, já com o recorte de quem pede.
+func (f FiltroPendencias) onde(ctx context.Context) (string, []any) {
 	var where []string
 	var args []any
 	switch {
@@ -224,16 +227,17 @@ func (f FiltroPendencias) onde() (string, []any) {
 	if f.Projeto != "" {
 		where, args = append(where, "p.projeto = ?"), append(args, f.Projeto)
 	}
-	if len(where) == 0 {
-		return "", nil
+	if f.Usuario != "" {
+		where, args = append(where, "onda.dono_id = ?"), append(args, f.Usuario)
 	}
-	return "WHERE " + strings.Join(where, " AND "), args
+	filtro, extra := condicaoDono(ctx, "onda.dono_id")
+	return "WHERE " + strings.Join(append(where, "TRUE"), " AND ") + filtro, append(args, extra...)
 }
 
 // ListarPendencias devolve as pendências por data de abertura (as resolvidas, pela resolução
 // mais recente), sem o detalhe.
 func (s *Store) ListarPendencias(ctx context.Context, f FiltroPendencias) ([]Pendencia, error) {
-	clause, args := f.onde()
+	clause, args := f.onde(ctx)
 	if f.Resolvidas {
 		clause += " ORDER BY p.resolvida_em DESC, p.id DESC"
 	} else {
@@ -254,7 +258,7 @@ func (s *Store) ListarPendencias(ctx context.Context, f FiltroPendencias) ([]Pen
 
 // ContarPendencias conta as que ListarPendencias devolveria sem a paginação.
 func (s *Store) ContarPendencias(ctx context.Context, f FiltroPendencias) (int, error) {
-	clause, args := f.onde()
+	clause, args := f.onde(ctx)
 	var n int
 	err := s.ler(ctx, func(tx *tx) error {
 		return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pendencia p JOIN us ON us.projeto = p.projeto AND us.ref = p.ref JOIN onda ON onda.id = us.onda_id `+clause, args...).Scan(&n)

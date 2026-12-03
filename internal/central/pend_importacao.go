@@ -53,7 +53,7 @@ func (s *Store) RegistrarPendencia(ctx context.Context, n NovaPendencia) (Result
 		err := tx.QueryRowContext(ctx, `SELECT numero, arquivo_hash, arquivo_alterado FROM pendencia WHERE projeto = ? AND ref = ? AND slug = ?`, n.US.Projeto, n.US.Ref, n.Slug).
 			Scan(&numero, &hash, &alterado)
 		if err == nil {
-			if alvo, err = resolverUS(ctx, tx, n.US, nil); err != nil {
+			if alvo, err = operarUS(ctx, tx, n.US, nil); err != nil {
 				return err
 			}
 			res.Alterada, err = s.conferirArquivo(ctx, tx, alvo, numero, n.Slug, n.Arquivo, hash, alterado, n.Hash)
@@ -63,7 +63,7 @@ func (s *Store) RegistrarPendencia(ctx context.Context, n NovaPendencia) (Result
 			return err
 		}
 		res.Criada = true
-		if alvo, err = resolverUS(ctx, tx, n.US, nil); err != nil {
+		if alvo, err = operarUS(ctx, tx, n.US, nil); err != nil {
 			return err
 		}
 		var aberta bool
@@ -185,7 +185,9 @@ func (c *ChaveSlug) UnmarshalText(b []byte) error {
 func (s *Store) PendenciasImportadas(ctx context.Context) (map[ChaveSlug]Importada, error) {
 	m := map[ChaveSlug]Importada{}
 	err := s.ler(ctx, func(tx *tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT projeto, ref, slug, numero, COALESCE(arquivo_hash, ''), COALESCE(arquivo_alterado, '') FROM pendencia WHERE slug IS NOT NULL`)
+		filtro, args := condicaoDono(soProprias(ctx), "onda.dono_id")
+		rows, err := tx.QueryContext(ctx, `SELECT p.projeto, p.ref, p.slug, p.numero, COALESCE(p.arquivo_hash, ''), COALESCE(p.arquivo_alterado, '') FROM pendencia p
+			JOIN us ON us.projeto = p.projeto AND us.ref = p.ref JOIN onda ON onda.id = us.onda_id WHERE p.slug IS NOT NULL`+filtro, args...)
 		if err != nil {
 			return err
 		}
@@ -226,10 +228,11 @@ type Aviso struct {
 func (s *Store) AvisosPendentes(ctx context.Context) ([]Aviso, error) {
 	var avisos []Aviso
 	err := s.ler(ctx, func(tx *tx) error {
+		filtro, args := condicaoDono(soProprias(ctx), "onda.dono_id")
 		ps, err := carregarPendenciasSQL(ctx, tx, false, `WHERE p.aberta AND (
 			(p.respondida_em IS NOT NULL AND p.avisada_em IS NULL) OR
-			(p.respondida_em IS NULL AND p.slug IS NOT NULL AND p.abertura_avisada_em IS NULL))
-			ORDER BY COALESCE(p.respondida_em, p.aberta_em), p.id`)
+			(p.respondida_em IS NULL AND p.slug IS NOT NULL AND p.abertura_avisada_em IS NULL))`+filtro+`
+			ORDER BY COALESCE(p.respondida_em, p.aberta_em), p.id`, args...)
 		if err != nil {
 			return err
 		}
@@ -260,7 +263,7 @@ func (s *Store) MarcarAvisada(ctx context.Context, a Aviso) error {
 	return s.escrever(ctx, func(tx *tx) error {
 		var alvo usAlvo
 		var err error
-		if alvo, err = resolverUS(ctx, tx, a.Pendencia.RefUS(), nil); err != nil {
+		if alvo, err = operarUS(ctx, tx, a.Pendencia.RefUS(), nil); err != nil {
 			return err
 		}
 		var res sql.Result
@@ -287,7 +290,7 @@ func (s *Store) MarcarAvisada(ctx context.Context, a Aviso) error {
 // o ciclo seguinte não repete o evento nem a marca. O aviso continua devido.
 func (s *Store) RegistrarFalhaAviso(ctx context.Context, a Aviso, motivo string) error {
 	return s.escrever(ctx, func(tx *tx) error {
-		alvo, err := resolverUS(ctx, tx, a.Pendencia.RefUS(), nil)
+		alvo, err := operarUS(ctx, tx, a.Pendencia.RefUS(), nil)
 		if err != nil {
 			return err
 		}
@@ -310,17 +313,18 @@ func (s *Store) RegistrarFalhaAviso(ctx context.Context, a Aviso, motivo string)
 // (hash) e grava a mudança no diário, uma vez por conteúdo. Não toca na pendência em si.
 func (s *Store) ConferirArquivoPendencia(ctx context.Context, u refs.US, slug, arquivo, hash string) (alterada bool, err error) {
 	err = s.escrever(ctx, func(tx *tx) error {
+		// Autoriza antes de procurar o slug: o erro não conta o que há numa onda alheia.
+		alvo, err := operarUS(ctx, tx, u, nil)
+		if err != nil {
+			return err
+		}
 		var numero int
 		var registrado, visto *string
-		err := tx.QueryRowContext(ctx, `SELECT numero, arquivo_hash, arquivo_alterado FROM pendencia WHERE projeto = ? AND ref = ? AND slug = ?`, u.Projeto, u.Ref, slug).
+		err = tx.QueryRowContext(ctx, `SELECT numero, arquivo_hash, arquivo_alterado FROM pendencia WHERE projeto = ? AND ref = ? AND slug = ?`, u.Projeto, u.Ref, slug).
 			Scan(&numero, &registrado, &visto)
 		if semLinha(err) {
 			return naoEncontrado(fmt.Sprintf("%s não tem pendência com o slug %q", u.Chave(), slug), "")
 		}
-		if err != nil {
-			return err
-		}
-		alvo, err := resolverUS(ctx, tx, u, nil)
 		if err != nil {
 			return err
 		}
