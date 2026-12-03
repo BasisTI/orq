@@ -38,7 +38,7 @@ const foto = () => pagina.evaluate(() => ({
   vivos: document.querySelectorAll('#vivo').length,
   filhosDoVivo: document.querySelector('#vivo')?.children.length,
   formularios: document.querySelectorAll('form, textarea:not(#teste-texto), input:not([name=pi])').length,
-  formulariosExtras: document.querySelectorAll('form:not(.msg-form), textarea:not(#teste-texto):not(form.msg-form textarea), input:not([name=pi])').length,
+  formulariosExtras: document.querySelectorAll('form:not(.msg-form):not(.cab-sair), textarea:not(#teste-texto):not(form.msg-form textarea), input:not([name=pi])').length,
   aviso: document.querySelector('#aviso-lista')?.textContent.trim(),
 }));
 

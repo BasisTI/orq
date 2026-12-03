@@ -220,7 +220,7 @@ connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'
 ### 5.2 O que continua igual
 
 - **`CrossOriginProtection`** em volta de tudo (R): `POST` de outra origem recusado (403). O `hx-post` do htmx é da mesma origem, então passa. Nada de token CSRF novo.
-- **Quem responde:** o `respondida_por` vem do cabeçalho do proxy (`X-Orq-User`, `--web-cabecalho`) no socket Unix, e **a requisição sem ele é recusada com 401** (só `/saude` passa); em TCP o cabeçalho é ignorado e vale `local`; `Host` conferido em TCP (421). O fragmento, o `/vivo` e os `/corpo` passam pelo mesmo `comUsuario`: **sem o cabeçalho no socket Unix, 401 também neles.**
+- **Quem responde:** o usuário da sessão criada pelo login no Keycloak (US #56, que substituiu o cabeçalho do proxy e o `local` desta spec). Sem sessão, página vai ao login (303) e fragmento, `/vivo` e `/corpo` recebem 401; `Host` conferido (421). Veja o README, "Login".
 - **Escape:** tudo vem de `html/template`; o markdown do detalhe continua pelo goldmark **sem `WithUnsafe`** (HTML bruto escapado, só `http`, `https`, `mailto`, âncora e relativo viram link, imagem perde o endereço). **Texto de agente, título de onda e de US e resposta da pessoa nunca são `template.HTML`.** A vista não tem campo `template.HTML` além do detalhe renderizado.
 - **Nada de pane no diário** (R, #16): a lista `camposDoDiario` e o `[pane]` dos textos seguem como estão. O diário novo reaproveita a função, não a reescreve.
 - **Limites do POST:** corpo até 16 KiB (413), resposta até 8 KiB (413), controles recusados (400), `Content-Type` `application/x-www-form-urlencoded` (415). O `hx-post` envia exatamente isso.

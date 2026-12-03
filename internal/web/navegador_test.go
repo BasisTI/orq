@@ -44,13 +44,17 @@ func servirNoNavegador(t *testing.T, st *central.Store, agora func() time.Time) 
 		t.Fatal(err)
 	}
 	srv := &Servidor{St: st, Porta: l.Addr().(*net.TCPAddr).Port, Agora: agora}
-	ctx, cancelar := context.WithCancel(context.Background())
-	fim := make(chan error, 1)
-	go func() { fim <- srv.Servir(ctx, l) }()
-	t.Cleanup(func() {
-		cancelar()
-		<-fim
-	})
+	// O Chromium chega já logado: o login em si é testado no auth_test.go.
+	sessao := autenticar(t, srv)
+	h := srv.Handler()
+	web := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") == "" {
+			r.Header.Set("Cookie", sessao)
+		}
+		h.ServeHTTP(w, r)
+	})}
+	go func() { _ = web.Serve(l) }()
+	t.Cleanup(func() { _ = web.Close() })
 	return fmt.Sprintf("http://127.0.0.1:%d", srv.Porta)
 }
 

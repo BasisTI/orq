@@ -20,6 +20,7 @@
 - Ainda versão 1, US #4: os campos `herdr` (coordenador e US), `taiga` (US), `atualizado_em` e `erro` (MR) e `fontes` (raiz) entraram, e `MR.estado` passou a ser preenchido. Tudo aditivo: `estado` já estava declarado como `draft|aberta|pronta|mesclada|fechada`, e quem lia a versão 1 continua lendo.
 - Ainda versão 1, US #10: o campo `projetos` (raiz) entrou, com o índice de tom de cada projeto. Aditivo.
 - Ainda versão 1, US #15: a `Pendencia` ganhou `chave`, `estado`, `tem_detalhe`, `opcoes`, `slug`, `arquivo`, `autor`, `resposta_opcao`, `respondida_em`, `respondida_por`, `avisada_em`, `resposta_versao`, `arquivo_alterado` e `sem_coordenador`. Aditivo: o sentido dos campos antigos não mudou, e `aberta` continua `true` na pendência respondida (ela só fecha em `orq pend resolver`). O `detalhe` (até 64 KiB por pendência) não vai no snapshot: `orq pend ver` o traz.
+- Ainda versão 1, US #56: a `Pendencia` ganhou `respondida_por_nome` e a `Mensagem`, `enviada_por_nome`. `respondida_por` e `enviada_por` seguem sendo quem agiu; o valor passou a ser o identificador do usuário autenticado (o `sub` do Keycloak), e `local` deixou de ser gravado.
 
 - Ainda versão 1, US #81: a `US` ganhou `modelo` e `esforco` (nulos até `orq us status --modelo/--esforco`). Aditivo; a migration 0007 só acrescenta colunas nulas e declara leitor 4 e escritor 5.
 
@@ -121,7 +122,8 @@ Mensagem {
   "onda_id": int,
   "coordenador": string,
   "texto": string,                         # texto livre da pessoa (até 8 KiB)
-  "enviada_por": string,                   # usuário da web ou "local" (web em TCP)
+  "enviada_por": string,                   # identificador do usuário no Keycloak (US #56; antes, o usuário do proxy ou "local")
+  "enviada_por_nome": string|null,         # nome legível dele; null se não for um usuário conhecido
   "enviada_em": data,
   "avisada_em": data|null,                 # quando o daemon entregou o aviso ao coordenador
   "aviso_falhou_em": data|null,            # quando o aviso falhou (ex.: coordenador ausente)
@@ -227,7 +229,8 @@ Pendencia {
   "autor": string|null,                    # agente que abriu
   "resposta_opcao": int|null,              # id da opção que a pessoa escolheu
   "respondida_em": data|null,
-  "respondida_por": string|null,           # usuário da web, "local" (web em TCP) ou "chat"
+  "respondida_por": string|null,           # identificador do usuário no Keycloak (US #56) ou "chat"; registro antigo pode ter o usuário do proxy ou "local"
+  "respondida_por_nome": string|null,      # nome legível do usuário; null para "chat" e registro antigo
   "avisada_em": data|null,                 # quando o coordenador recebeu o aviso da resposta
   "resposta_versao": int,                  # sobe a cada troca de resposta; o aviso confirma esta versão
   "arquivo_alterado": bool,                # o arquivo mudou depois do registro; a pendência não mudou
