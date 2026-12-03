@@ -26,7 +26,7 @@ Precisa de um [`orq servidor`](#servidor-central) no ar, com um PostgreSQL (veja
 
 ### Atualização
 
-> **Central ainda em SQLite (`central.db`): não atualize para o `main` antes da importação (US #125).** A Central passou do SQLite para o PostgreSQL ([Quem vem do SQLite](#quem-vem-do-sqlite)). O `orq upgrade` vai por padrão para o `main` e troca os binários sem avisar, porque quem roda é o `orq` antigo. Até a virada com o importador, fixe o último commit com SQLite, com o SHA inteiro (o `herdr plugin install` recusa o curto):
+> **Central ainda em SQLite (`central.db`): não rode `orq upgrade` para o `main` fora da virada.** A Central passou do SQLite para o PostgreSQL, e o `orq upgrade` vai por padrão para o `main` e troca os binários sem avisar, porque quem roda é o `orq` antigo. A passagem, com a importação dos dados, é o roteiro [`docs/virada-cedagente.md`](docs/virada-cedagente.md) (veja [Quem vem do SQLite](#quem-vem-do-sqlite)). Até lá, fixe o último commit com SQLite, com o SHA inteiro (o `herdr plugin install` recusa o curto):
 >
 > ```bash
 > orq upgrade --ref 87ed6245d86223fc2e5b243a76fec280bd6e3e98
@@ -89,11 +89,22 @@ O usuário precisa poder criar tabelas no esquema corrente (o `search_path` da U
 
 #### Quem vem do SQLite
 
-O `orq` não lê mais o `central.db` antigo, e a importação dele para o servidor ainda não existe (US #125). **Antes de qualquer `orq upgrade` num ambiente com Central SQLite em uso (por exemplo, o `cedagente`):**
+O `orq` não usa mais o `central.db`: ele só o importa, com `orq servidor importar`. O roteiro da virada, com a volta, é [`docs/virada-cedagente.md`](docs/virada-cedagente.md).
 
-1. Não atualize para o `main`, que é o destino padrão. Fique em `orq upgrade --ref 87ed6245d86223fc2e5b243a76fec280bd6e3e98` até a virada com o importador.
-2. Subir o `orq servidor` sobre um `ORQ_DATABASE_URL` novo não migra nada: ele abre uma Central vazia, sem coordenadores, ondas nem pendências.
-3. Se o ambiente já foi atualizado, o `central.db` segue intacto: o mesmo comando volta ao SQLite. O que tiver sido gravado no Postgres nesse meio-tempo não volta junto.
+- Fora da virada, não atualize para o `main`, que é o destino padrão: fique em `orq upgrade --ref 87ed6245d86223fc2e5b243a76fec280bd6e3e98`.
+- Subir o `orq servidor` sobre um `ORQ_DATABASE_URL` novo não migra nada: ele abre uma Central vazia até a importação.
+- Se o ambiente já foi atualizado, o `central.db` segue intacto: o mesmo comando volta ao SQLite. O que tiver sido gravado no Postgres nesse meio-tempo não volta junto.
+
+```bash
+ORQ_DATABASE_URL=postgres://… orq servidor importar <central.db> \
+  (--sub <id no Keycloak> [--nome <nome>] | --usuario <id|nome>) --maquina <nome> [--maquina-id <arquivo>]
+```
+
+- **O que entra.** Coordenadores, ondas, US, dependências, MRs, pendências (com opções e histórico de respostas), mensagens, diário, specs (com a cópia lida) e links públicos, de um `central.db` de schema 13. O cache do Herdr e as suspensões não: o daemon os recompõe. Os ids de ondas, MRs, pendências, mensagens e links se mantêm; os do diário mudam.
+- **Dono e máquina.** Tudo fica com o usuário dado (`--sub` cria quem ainda não entrou; `--usuario` escolhe quem já entrou) e as ondas, com a máquina `--maquina`. A identidade dela é o `maquina.id` do diretório de estado de quem roda, ou o arquivo de `--maquina-id`.
+- **De novo.** Uma segunda rodada não duplica, não sobrescreve o que o servidor mudou e não ressuscita o que ele removeu; só entra o que a origem ganhou. Por isso, uma mudança no `central.db` num registro já importado não passa.
+- **Tudo ou nada.** É uma transação. Registro que bata com um criado no servidor por outro caminho dá `importar_conflito` e nada é gravado.
+- O arquivo é aberto só para leitura. Pare o `orq daemon` antigo antes.
 
 ## Servidor central
 
@@ -125,6 +136,14 @@ Restart=on-failure
 
 [Install]
 WantedBy=default.target
+```
+
+### Imagem
+
+O `Dockerfile` da raiz faz a imagem do servidor (binário estático sobre `distroless`, usuário 65532, `orq servidor --escuta 0.0.0.0:8377`; fora do loopback ele exige `ORQ_URL_PUBLICA` em `https`). O workflow `imagem` a publica em `ghcr.io/basisti/orq` a cada merge no `main`, com a tag `production-AAAA.MM.DD.N`; num PR que mexe no `Dockerfile` ou nos módulos, só constrói. O deploy da Basis está em `manifests/orq/` do `argocd-apps`. A URL do banco pode ir sem credencial, com usuário e senha em `PGUSER` e `PGPASSWORD`.
+
+```bash
+docker build -t orq:local --build-arg VERSION=local --build-arg COMMIT="$(git rev-parse HEAD)" .
 ```
 
 ### Login
@@ -262,6 +281,7 @@ Em `onda list` e `pend list`, `--coord` filtra pelo coordenador dono da onda; em
 | `orq snapshot [--incluir-encerradas] [--json]` | Estado consolidado em JSON versionado (`--json` é aceito, mas a saída já é sempre JSON); contrato em [`docs/snapshot.md`](docs/snapshot.md). |
 | `orq atualizar [--fonte herdr\|mr\|taiga] [--forcar]` | Consulta as fontes uma vez (todas, sem `--fonte`; repetível ou `mr,taiga`), grava o cache e, com o Herdr entre elas, confere os tokens de sidebar. Cada chave respeita o TTL; `--forcar` ignora o TTL e a suspensão por autenticação. |
 | `orq servidor [--escuta 127.0.0.1:8377\|unix:<caminho>]` | A Central pela web, a página pública das specs e a API num servidor só, sobre o PostgreSQL, com login no Keycloak (veja [Servidor central](#servidor-central)). |
+| `orq servidor importar <central.db> (--sub <id> \| --usuario <id\|nome>) --maquina <nome>` | Importa o `central.db` do `orq` com SQLite para o Postgres (veja [Quem vem do SQLite](#quem-vem-do-sqlite)). |
 | `orq login` / `orq logout` | Entra no `orq servidor` pelo *device flow* do Keycloak, ou apaga o login desta máquina (veja [Login](#login)). |
 | `orq daemon [--tick 5s] [--intervalo-remoto 15s] [--detach] [--espera-servidor 10m] [--web-url URL]` | Mantém o cache e os tokens vivos, em primeiro plano, até SIGTERM/SIGINT. Um por máquina. Consulta as fontes com as credenciais locais e envia ao servidor; importa as pendências e avisa o coordenador. `--detach` sobe o daemon noutro processo (sessão própria, log em `daemon.log` no diretório de estado), espera ele ficar pronto e sai (se o filho sai antes, falha com o erro dele); com um daemon já no ar, só diz o pid dele. |
 | `orq tui [--coord X \| --todos] [--intervalo 2s]` | A Central no terminal (veja "TUI"). |

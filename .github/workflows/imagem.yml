@@ -1,0 +1,50 @@
+name: imagem
+# Constrói a imagem do orq servidor. No main, publica em ghcr.io/basisti/orq com a tag
+# production-AAAA.MM.DD.N, que o Image Updater do ArgoCD segue; num PR, só confere o build.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: [Dockerfile, .dockerignore, .github/workflows/imagem.yml, go.mod, go.sum]
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: imagem-${{ github.ref }}
+jobs:
+  imagem:
+    runs-on: ubuntu-latest
+    env:
+      IMAGEM: ghcr.io/basisti/orq
+      PUBLICAR: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: versao
+        run: |
+          tag="production-$(TZ=America/Sao_Paulo date +%Y.%m.%d).${GITHUB_RUN_NUMBER}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: env.PUBLICAR == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ env.PUBLICAR }}
+          tags: ${{ env.IMAGEM }}:${{ steps.versao.outputs.tag }}
+          build-args: |
+            VERSION=${{ steps.versao.outputs.tag }}
+            COMMIT=${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/BasisTI/orq
+            org.opencontainers.image.revision=${{ github.sha }}
+          # Um manifesto simples: a lista com atestado confunde o Image Updater (estratégia latest).
+          provenance: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - if: env.PUBLICAR == 'true'
+        run: echo "publicada ${IMAGEM}:${{ steps.versao.outputs.tag }}" >> "$GITHUB_STEP_SUMMARY"
