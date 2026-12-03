@@ -40,8 +40,8 @@ func Maquina(env func(string) string) (central.MaquinaLocal, error) {
 	if err != nil {
 		return falha(err.Error())
 	}
-	chave := strings.TrimSpace(string(b))
-	if x, err := hex.DecodeString(chave); err != nil || len(x) != bytesChave {
+	chave, ok := chaveDe(b)
+	if !ok {
 		return falha(caminho + " não traz uma chave de máquina")
 	}
 	host, err := os.Hostname()
@@ -49,6 +49,25 @@ func Maquina(env func(string) string) (central.MaquinaLocal, error) {
 		host = ""
 	}
 	return central.MaquinaLocal{Chave: chave, Hostname: host}, nil
+}
+
+func chaveDe(b []byte) (string, bool) {
+	chave := strings.TrimSpace(string(b))
+	x, err := hex.DecodeString(chave)
+	return chave, err == nil && len(x) == bytesChave
+}
+
+// ChaveDoArquivo lê a chave de um maquina.id que já existe, sem criá-lo.
+func ChaveDoArquivo(caminho string) (string, error) {
+	b, err := os.ReadFile(caminho)
+	if err != nil {
+		return "", &output.Error{Code: "estado_indisponivel", Cause: "não li " + caminho + ": " + err.Error(), Recovery: "aponte o " + ArquivoMaquina + " do diretório de estado da máquina", Exit: output.ExitUsage}
+	}
+	chave, ok := chaveDe(b)
+	if !ok {
+		return "", &output.Error{Code: "estado_indisponivel", Cause: caminho + " não traz uma chave de máquina", Recovery: "aponte o " + ArquivoMaquina + " do diretório de estado da máquina", Exit: output.ExitUsage}
+	}
+	return chave, nil
 }
 
 // criarChave grava uma chave nova sem substituir a de outro processo que chegou antes: o link é

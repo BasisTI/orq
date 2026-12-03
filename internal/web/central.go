@@ -281,6 +281,7 @@ var camposDoDiario = map[string][]string{
 	"limpar.recusada":         {"motivo"},
 	"limpar.onda":             {"acao", "motivo"},
 	"onda.pane_nome":          {"nome", "rotulo", "agente", "notas", "erros"},
+	"central.importar":        {"usuario", "maquina", "importadas"},
 	"recursos.gravar":         {"arquivo", "repos", "panes", "aprovados"},
 	"recursos.reabrir":        {"geracao", "mrs_encerradas"},
 }
