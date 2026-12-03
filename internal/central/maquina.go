@@ -346,11 +346,16 @@ func maquinaNaoExiste() error {
 	return naoEncontrado("essa máquina não existe", "veja as máquinas com orq maquina listar")
 }
 
+// nomeMaquinaValido diz se o nome serve para uma máquina.
+func nomeMaquinaValido(nome string) bool {
+	return nome != "" && len(nome) <= limiteMaquina && utf8.ValidString(nome) && !temControle(nome) && !strings.ContainsAny(nome, "\r\n\t")
+}
+
 // RenomearMaquina troca o nome de uma máquina de quem pede; id 0 é a máquina que fala. Duas
 // máquinas da mesma pessoa não têm o mesmo nome.
 func (s *Store) RenomearMaquina(ctx context.Context, id int64, nome string) (Maquina, error) {
 	nome = strings.TrimSpace(nome)
-	if nome == "" || len(nome) > limiteMaquina || !utf8.ValidString(nome) || temControle(nome) || strings.ContainsAny(nome, "\r\n\t") {
+	if !nomeMaquinaValido(nome) {
 		return Maquina{}, uso(fmt.Sprintf("o nome da máquina precisa de 1 a %d bytes, numa linha só", limiteMaquina), "")
 	}
 	var out Maquina

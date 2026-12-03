@@ -18,9 +18,10 @@ func (a *App) upgradeCmd() *cobra.Command {
 		Short: "Atualiza o orq do go install e o do plugin do Herdr, reinicia o daemon e confere as versões",
 		Long: `Atualiza de uma vez os binários do orq desta máquina e o daemon:
 
-ATENÇÃO, Central ainda em SQLite (central.db): o main passou a usar PostgreSQL, não lê o
-central.db, e a importação ainda não existe (US #125). Até a virada, não atualize para o main:
-fique em orq upgrade --ref ` + ultimoComSQLite + `.
+ATENÇÃO, Central ainda em SQLite (central.db): o main usa PostgreSQL e não lê o central.db. A
+passagem é a virada de docs/virada-cedagente.md (US #125), que importa o arquivo com
+orq servidor importar. Fora dela, não atualize para o main: fique em
+orq upgrade --ref ` + ultimoComSQLite + `.
 
   1. go install github.com/BasisTI/orq/cmd/orq@<ref>, quando existe um orq do go install que
      não é o mesmo arquivo que o do plugin;

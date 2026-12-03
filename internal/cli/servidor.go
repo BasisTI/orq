@@ -101,6 +101,7 @@ de quem usa, que mantém com este servidor uma conexão de saída.`,
 		},
 	}
 	cmd.Flags().StringVar(&escuta, "escuta", padrao, "endereço: <endereço>:<porta> ou unix:<caminho> (unix: usa $XDG_RUNTIME_DIR/orq/web.sock)")
+	cmd.AddCommand(a.importarCmd())
 	return cmd
 }
 

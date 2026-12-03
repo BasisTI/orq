@@ -198,8 +198,8 @@ func (a *App) lembrarDoSQLite(err error) error {
 	}
 	e := *output.AsError(err)
 	voltar := "orq upgrade --ref " + ultimoComSQLite
-	e.Cause += "; o " + antigo + " do orq anterior segue intacto, mas este orq não o lê (a importação é a US #125): para voltar, rode " + voltar
-	e.Recovery = "para manter a Central que está no central.db, volte com " + voltar + " e fique nesse ref até a importação (#125); um orq servidor sobre um ORQ_DATABASE_URL novo começa uma Central vazia"
+	e.Cause += "; o " + antigo + " do orq anterior segue intacto, mas este orq não o lê, só o importa (orq servidor importar, US #125): para voltar, rode " + voltar
+	e.Recovery = "para passar a Central do central.db ao orq servidor, siga a virada de docs/virada-cedagente.md; fora dela, volte com " + voltar + "; um orq servidor sobre um ORQ_DATABASE_URL novo, sem a importação, começa uma Central vazia"
 	return &e
 }
 
