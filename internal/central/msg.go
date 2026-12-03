@@ -22,6 +22,7 @@ type Mensagem struct {
 	Coordenador    string  `json:"coordenador"`
 	Texto          string  `json:"texto"`
 	EnviadaPor     string  `json:"enviada_por"`
+	EnviadaPorNome *string `json:"enviada_por_nome"`
 	EnviadaEm      string  `json:"enviada_em"`
 	AvisadaEm      *string `json:"avisada_em"`
 	AvisoFalhouEm  *string `json:"aviso_falhou_em"`
@@ -64,6 +65,10 @@ func textoMensagemValido(campo, v string, limite int) error {
 // no diário.
 func (s *Store) EnviarMensagem(ctx context.Context, ondaID int64, texto, por string) (Mensagem, error) {
 	texto = strings.ReplaceAll(texto, "\r\n", "\n")
+	quem, autenticado := UsuarioDoContexto(ctx)
+	if autenticado {
+		por = quem.ID
+	}
 	if err := linhaValida("enviada_por", por, limiteAutor, true); err != nil {
 		return Mensagem{}, err
 	}
@@ -93,12 +98,11 @@ func (s *Store) EnviarMensagem(ctx context.Context, ondaID int64, texto, por str
 			ondaID, texto, por, agora).Scan(&id); err != nil {
 			return err
 		}
-		return s.registrar(ctx, tx, evento{
-			coordenador: dono,
-			ondaID:      ondaID,
-			tipo:        "msg.enviar",
-			detalhe:     map[string]any{"id": id, "por": por, "texto": texto},
-		})
+		d := map[string]any{"id": id, "por": por, "texto": texto}
+		if autenticado {
+			d["por_nome"] = quem.Nome
+		}
+		return s.registrar(ctx, tx, evento{coordenador: dono, ondaID: ondaID, tipo: "msg.enviar", detalhe: d})
 	})
 	if err != nil {
 		return Mensagem{}, err
@@ -276,8 +280,8 @@ func (s *Store) RegistrarFalhaAvisoMensagem(ctx context.Context, id int64, motiv
 }
 
 func carregarMensagens(ctx context.Context, q querier, clause string, args ...any) ([]Mensagem, error) {
-	rows, err := q.QueryContext(ctx, `SELECT m.id, m.onda_id, o.coordenador, m.texto, m.enviada_por, m.enviada_em, m.avisada_em, m.aviso_falhou_em, m.resposta, m.respondida_por, m.respondida_em
-		FROM mensagem m JOIN onda o ON o.id = m.onda_id `+clause, args...)
+	rows, err := q.QueryContext(ctx, `SELECT m.id, m.onda_id, o.coordenador, m.texto, m.enviada_por, m.enviada_em, m.avisada_em, m.aviso_falhou_em, m.resposta, m.respondida_por, m.respondida_em, u.nome
+		FROM mensagem m JOIN onda o ON o.id = m.onda_id LEFT JOIN usuario u ON u.id = m.enviada_por `+clause, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -285,7 +289,7 @@ func carregarMensagens(ctx context.Context, q querier, clause string, args ...an
 	ms := []Mensagem{}
 	for rows.Next() {
 		var m Mensagem
-		if err := rows.Scan(&m.ID, &m.OndaID, &m.Coordenador, &m.Texto, &m.EnviadaPor, &m.EnviadaEm, &m.AvisadaEm, &m.AvisoFalhouEm, &m.Resposta, &m.RespondidaPor, &m.RespondidaEm); err != nil {
+		if err := rows.Scan(&m.ID, &m.OndaID, &m.Coordenador, &m.Texto, &m.EnviadaPor, &m.EnviadaEm, &m.AvisadaEm, &m.AvisoFalhouEm, &m.Resposta, &m.RespondidaPor, &m.RespondidaEm, &m.EnviadaPorNome); err != nil {
 			return nil, err
 		}
 		m.SemCoordenador = m.AvisoFalhouEm != nil && m.AvisadaEm == nil && m.RespondidaEm == nil

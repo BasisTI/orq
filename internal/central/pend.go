@@ -44,7 +44,9 @@ type Pendencia struct {
 	RespostaOpcao *int    `json:"resposta_opcao"`
 	RespondidaEm  *string `json:"respondida_em"`
 	RespondidaPor *string `json:"respondida_por"`
-	AvisadaEm     *string `json:"avisada_em"`
+	// RespondidaPorNome é o nome legível quando respondida_por é um usuário.
+	RespondidaPorNome *string `json:"respondida_por_nome"`
+	AvisadaEm         *string `json:"avisada_em"`
 	// RespostaVersao sobe a cada troca de resposta; o aviso confirma a versão que entregou.
 	RespostaVersao int `json:"resposta_versao"`
 	// ArquivoAlterado: o arquivo mudou depois do registro; a pendência não muda com ele.
@@ -309,8 +311,8 @@ func carregarPendenciasSQL(ctx context.Context, q querier, comDetalhe bool, clau
 		detalhe = "p.detalhe"
 	}
 	rows, err := q.QueryContext(ctx, `SELECT p.projeto, p.ref, p.numero, p.tipo, p.texto, p.pane_origem, p.aberta, p.resposta, p.aberta_em, p.resolvida_em, us.onda_id, onda.coordenador,
-		p.detalhe IS NOT NULL, `+detalhe+`, p.opcoes, p.slug, p.arquivo, p.autor, p.resposta_opcao, p.respondida_em, p.respondida_por, p.avisada_em, p.resposta_versao, p.arquivo_alterado IS NOT NULL, p.aviso_falhou_em IS NOT NULL, p.sha_validacao
-		FROM pendencia p JOIN us ON us.projeto = p.projeto AND us.ref = p.ref JOIN onda ON onda.id = us.onda_id `+clause, args...)
+		p.detalhe IS NOT NULL, `+detalhe+`, p.opcoes, p.slug, p.arquivo, p.autor, p.resposta_opcao, p.respondida_em, p.respondida_por, p.avisada_em, p.resposta_versao, p.arquivo_alterado IS NOT NULL, p.aviso_falhou_em IS NOT NULL, p.sha_validacao, usuario.nome
+		FROM pendencia p JOIN us ON us.projeto = p.projeto AND us.ref = p.ref JOIN onda ON onda.id = us.onda_id LEFT JOIN usuario ON usuario.id = p.respondida_por `+clause, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -322,7 +324,7 @@ func carregarPendenciasSQL(ctx context.Context, q querier, comDetalhe bool, clau
 		var opcoes *string
 		var falhou bool
 		if err := rows.Scan(&u.Projeto, &u.Ref, &p.Numero, &p.Tipo, &p.Texto, &p.PaneOrigem, &p.Aberta, &p.Resposta, &p.AbertaEm, &p.ResolvidaEm, &p.OndaID, &p.Coordenador,
-			&p.TemDetalhe, &p.Detalhe, &opcoes, &p.Slug, &p.Arquivo, &p.Autor, &p.RespostaOpcao, &p.RespondidaEm, &p.RespondidaPor, &p.AvisadaEm, &p.RespostaVersao, &p.ArquivoAlterado, &falhou, &p.SHAValidacao); err != nil {
+			&p.TemDetalhe, &p.Detalhe, &opcoes, &p.Slug, &p.Arquivo, &p.Autor, &p.RespostaOpcao, &p.RespondidaEm, &p.RespondidaPor, &p.AvisadaEm, &p.RespostaVersao, &p.ArquivoAlterado, &falhou, &p.SHAValidacao, &p.RespondidaPorNome); err != nil {
 			return nil, err
 		}
 		p.ID, p.US = refs.PendID(u.Ref, p.Numero), u.Chave()
