@@ -169,3 +169,32 @@ func TestSituacaoNaoContaMRDeMaquinaOffline(t *testing.T) {
 	naoContem(t, situacao, "pipeline falhou")
 	contem(t, situacao, "1 onda em máquina offline")
 }
+
+// O link público serve a última versão lida; com a máquina da onda offline, marcada vencido
+// (D20 do épico), sem dizer que máquina é.
+func TestPaginaPublicaMarcaVencidoComAMaquinaOffline(t *testing.T) {
+	p := publica(t)
+	u, err := p.st.GarantirUsuario(p.ctx, "ana", "ana")
+	p.ok(err)
+	ctx := central.ComMaquina(central.ComUsuario(p.ctx, u), central.MaquinaLocal{Chave: "k", Hostname: "maquinaSEGREDO"})
+	agora := p.st.Now
+	pulsar := func(atraso time.Duration) {
+		p.st.Now = func() time.Time { return agora().Add(-atraso) }
+		_, err := p.st.PulsarMaquina(ctx)
+		p.st.Now = agora
+		p.ok(err)
+	}
+	pulsar(0)
+	r := p.pede("GET", "/s/"+p.codigo)
+	if r.code != 200 {
+		t.Fatalf("GET = %d", r.code)
+	}
+	naoContem(t, r.corpo, "vencido")
+	pulsar(10 * time.Minute)
+	r = p.pede("GET", "/s/"+p.codigo)
+	if r.code != 200 {
+		t.Fatalf("GET = %d", r.code)
+	}
+	contem(t, r.corpo, ">vencido<", "spec-corpo")
+	naoContem(t, r.corpo, "SEGREDO")
+}

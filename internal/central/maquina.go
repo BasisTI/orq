@@ -112,8 +112,15 @@ func adotarSemMaquina(ctx context.Context, tx *tx, usuario string, id int64) err
 	if _, err := tx.ExecContext(ctx, `UPDATE onda SET maquina_id = ? WHERE dono_id = ? AND maquina_id IS NULL`, id, usuario); err != nil {
 		return err
 	}
+	// Um registro feito nesta máquina antes do primeiro heartbeat vale mais que o antigo: o
+	// coordenador antigo que tinha o mesmo pane é adotado sem ele.
+	if _, err := tx.ExecContext(ctx, `UPDATE coordenador SET pane_id = NULL WHERE registrado_por = ? AND maquina_id IS NULL
+		AND pane_id IN (SELECT pane_id FROM coordenador_maquina WHERE maquina_id = ?)`, usuario, id); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO coordenador_maquina (coordenador, maquina_id, pane_id, workspace_id)
-		SELECT nome, ?, pane_id, workspace_id FROM coordenador WHERE registrado_por = ? AND maquina_id IS NULL`, id, usuario); err != nil {
+		SELECT nome, ?, pane_id, workspace_id FROM coordenador WHERE registrado_por = ? AND maquina_id IS NULL
+		ON CONFLICT (coordenador, maquina_id) DO NOTHING`, id, usuario); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE coordenador SET maquina_id = ? WHERE registrado_por = ? AND maquina_id IS NULL`, id, usuario); err != nil {
@@ -196,6 +203,17 @@ func (s *Store) online(ultimo *string) bool {
 	}
 	t, err := time.Parse(time.RFC3339, *ultimo)
 	return err == nil && s.Now().Sub(t) < s.offlineApos()
+}
+
+// usEmMaquinaOffline diz se a onda da US executa numa máquina que está fora do ar.
+func (s *Store) usEmMaquinaOffline(ctx context.Context, q querier, projeto string, ref int) (bool, error) {
+	var ultimo *string
+	err := q.QueryRowContext(ctx, `SELECT m.ultimo_heartbeat FROM us JOIN onda o ON o.id = us.onda_id JOIN maquina m ON m.id = o.maquina_id
+		WHERE us.projeto = ? AND us.ref = ?`, projeto, ref).Scan(&ultimo)
+	if semLinha(err) {
+		return false, nil
+	}
+	return err == nil && !s.online(ultimo), err
 }
 
 // TemposDoAmbiente lê ORQ_HEARTBEAT e ORQ_OFFLINE_APOS (durações do Go, ex. 15s, 2m).

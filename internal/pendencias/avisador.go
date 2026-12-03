@@ -5,8 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/BasisTI/orq/internal/api"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
+
+	"github.com/BasisTI/orq/internal/api"
 
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/enriquecer"
@@ -108,23 +113,83 @@ type Servico struct {
 	Imp *Importador
 	Av  Avisador
 	Log func(format string, args ...any)
+	// DirEstado é onde os avisos entregues e ainda sem marca ficam em disco; vazio, só na memória.
+	DirEstado string
 
 	ultimoErro string
-	// semMarca são os avisos já entregues cuja marcação falhou (servidor sem escrever, resposta
-	// perdida): deles só a marcação se repete, nunca o prompt. Vive com o processo.
+	// semMarca são os avisos já entregues cuja marcação ainda não passou (servidor sem escrever,
+	// resposta perdida, daemon encerrado): deles só a marcação se repete, nunca o prompt. Fica
+	// também em DirEstado, para valer depois de um reinício.
 	semMarca map[string]bool
+	lido     bool
 }
 
-// marcar grava que o aviso chave foi entregue; se não der, lembra para não repetir o prompt.
-func (s *Servico) marcar(chave string, err error) error {
-	if err == nil {
-		delete(s.semMarca, chave)
-		return nil
+// ArquivoEntregues guarda, no diretório de estado, os avisos entregues e ainda sem marca.
+const ArquivoEntregues = "avisos-entregues.json"
+
+// carregar lê, uma vez, os avisos que um processo anterior entregou e não conseguiu marcar.
+func (s *Servico) carregar() {
+	if s.lido {
+		return
 	}
+	s.lido = true
 	if s.semMarca == nil {
 		s.semMarca = map[string]bool{}
 	}
+	if s.DirEstado == "" {
+		return
+	}
+	b, err := os.ReadFile(filepath.Join(s.DirEstado, ArquivoEntregues))
+	if errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	var chaves []string
+	if err == nil {
+		err = json.Unmarshal(b, &chaves)
+	}
+	if err != nil {
+		s.logf("%s ilegível, um aviso já entregue pode se repetir: %v", ArquivoEntregues, err)
+		return
+	}
+	for _, c := range chaves {
+		s.semMarca[c] = true
+	}
+}
+
+// guardar grava semMarca de uma vez (arquivo temporário e rename).
+func (s *Servico) guardar() {
+	if s.DirEstado == "" {
+		return
+	}
+	chaves := make([]string, 0, len(s.semMarca))
+	for c := range s.semMarca {
+		chaves = append(chaves, c)
+	}
+	sort.Strings(chaves)
+	b, err := json.Marshal(chaves)
+	if err == nil {
+		destino := filepath.Join(s.DirEstado, ArquivoEntregues)
+		if err = os.WriteFile(destino+".tmp", b, 0o600); err == nil {
+			err = os.Rename(destino+".tmp", destino)
+		}
+	}
+	if err != nil {
+		s.logf("não gravei %s, um aviso entregue pode se repetir depois de um reinício: %v", ArquivoEntregues, err)
+	}
+}
+
+// entregue anota o aviso antes de tentar marcá-lo: o processo pode morrer no meio.
+func (s *Servico) entregue(chave string) {
 	s.semMarca[chave] = true
+	s.guardar()
+}
+
+// marcar recebe o resultado da marcação do aviso entregue: se passou, esquece a anotação.
+func (s *Servico) marcar(chave string, err error) error {
+	if err == nil {
+		delete(s.semMarca, chave)
+		s.guardar()
+	}
 	return err
 }
 
@@ -147,6 +212,7 @@ func (s *Servico) Ciclo(ctx context.Context) error {
 // Avisar entrega os avisos devidos (pendências e mensagens ao coordenador). Manda no máximo um por
 // coordenador a cada ciclo: depois do primeiro, o agente vai a working e o próximo espera a vez.
 func (s *Servico) Avisar(ctx context.Context) error {
+	s.carregar()
 	atendidos := map[string]bool{}
 	var primeiro error
 	avisos, err := s.St.AvisosPendentes(ctx)
@@ -161,7 +227,7 @@ func (s *Servico) Avisar(ctx context.Context) error {
 		if ctx.Err() != nil {
 			break
 		}
-		chave := fmt.Sprintf("pendencia %s %s %d", a.Tipo, a.Pendencia.Chave, a.Pendencia.RespostaVersao)
+		chave := fmt.Sprintf("pendencia %s %s %s %d", a.Tipo, a.Pendencia.Chave, a.Pendencia.AbertaEm, a.Pendencia.RespostaVersao)
 		if s.semMarca[chave] {
 			if err := s.marcar(chave, s.St.MarcarAvisada(ctx, a)); err != nil && primeiro == nil {
 				primeiro = err
@@ -180,6 +246,7 @@ func (s *Servico) Avisar(ctx context.Context) error {
 		case err == nil:
 			s.ultimoErro = ""
 			atendidos[a.Coordenador] = true
+			s.entregue(chave)
 			if err := s.marcar(chave, s.St.MarcarAvisada(ctx, a)); err != nil && primeiro == nil {
 				primeiro = err
 			}
