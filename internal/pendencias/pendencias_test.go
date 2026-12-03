@@ -3,6 +3,7 @@ package pendencias
 import (
 	"context"
 	"encoding/json"
+	"github.com/BasisTI/orq/internal/pgteste"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,7 +17,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	code := m.Run()
+	code := pgteste.Main(m.Run)
 	falsotest.Limpar()
 	os.Exit(code)
 }
@@ -76,7 +77,7 @@ type ambiente struct {
 func novoAmbiente(t *testing.T) *ambiente {
 	t.Helper()
 	ctx := context.Background()
-	st, err := central.Open(ctx, t.TempDir())
+	st, err := central.Open(ctx, pgteste.Novo(t))
 	if err != nil {
 		t.Fatal(err)
 	}

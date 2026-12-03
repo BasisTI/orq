@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"strconv"
@@ -15,7 +14,7 @@ import (
 )
 
 // Link público da spec (US #61): um código que não se adivinha abre a spec da US, só leitura, por um
-// socket próprio. O central.db guarda só o SHA-256 do código; ele aparece uma única vez, na saída
+// socket próprio. O banco guarda só o SHA-256 do código; ele aparece uma única vez, na saída
 // do gerar, e nunca vai para o diário nem para o log.
 
 // Estados de um link.
@@ -114,7 +113,7 @@ func (s *Store) GerarLink(ctx context.Context, coord *Coordenador, ref refs.US, 
 		return LinkGerado{}, err
 	}
 	var out LinkGerado
-	err = s.escrever(ctx, func(tx *sql.Tx) error {
+	err = s.escrever(ctx, func(tx *tx) error {
 		alvo, err := resolverUS(ctx, tx, ref, coord)
 		if err != nil {
 			return err
@@ -128,13 +127,9 @@ func (s *Store) GerarLink(ctx context.Context, coord *Coordenador, ref refs.US, 
 			e := agora.Add(validade).Format(time.RFC3339)
 			expira = &e
 		}
-		r, err := tx.ExecContext(ctx, `INSERT INTO spec_link (projeto, ref, hash, rotulo, criado_em, expira_em) VALUES (?, ?, ?, ?, ?, ?)`,
-			alvo.Projeto, alvo.Ref, HashCodigoLink(codigo), rotulo, agora.Format(time.RFC3339), expira)
-		if err != nil {
-			return err
-		}
-		id, err := r.LastInsertId()
-		if err != nil {
+		var id int64
+		if err := tx.QueryRowContext(ctx, `INSERT INTO spec_link (projeto, ref, hash, rotulo, criado_em, expira_em) VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
+			alvo.Projeto, alvo.Ref, HashCodigoLink(codigo), rotulo, agora.Format(time.RFC3339), expira).Scan(&id); err != nil {
 			return err
 		}
 		out = LinkGerado{LinkSpec: LinkSpec{ID: id, Rotulo: rotulo, CriadoEm: agora.Format(time.RFC3339), ExpiraEm: expira, Estado: LinkAtivo}, Codigo: codigo}
@@ -166,7 +161,7 @@ func limparRotulo(r string) string {
 // encontrado"; já revogado, conflito.
 func (s *Store) RevogarLink(ctx context.Context, coord *Coordenador, ref refs.US, id int64) (LinkSpec, error) {
 	var out LinkSpec
-	err := s.escrever(ctx, func(tx *sql.Tx) error {
+	err := s.escrever(ctx, func(tx *tx) error {
 		alvo, err := resolverUS(ctx, tx, ref, coord)
 		if err != nil {
 			return err
@@ -197,7 +192,7 @@ func (s *Store) RevogarLink(ctx context.Context, coord *Coordenador, ref refs.US
 // tem spec registrada.
 func (s *Store) ListarLinks(ctx context.Context, coord *Coordenador, ref refs.US) ([]LinkSpec, error) {
 	out := []LinkSpec{}
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		alvo, err := resolverUS(ctx, tx, ref, coord)
 		if err != nil {
 			return err
@@ -254,7 +249,7 @@ func contarLinksAtivos(ctx context.Context, q querier, projeto string, ref int, 
 // MarcarAcesso registra um acesso válido ao link: último acesso e contador. Não é estado da
 // Central: sem evento no diário. Link inexistente, revogado ou expirado não muda nada.
 func (s *Store) MarcarAcesso(ctx context.Context, hash string) error {
-	return s.escrever(ctx, func(tx *sql.Tx) error {
+	return s.escrever(ctx, func(tx *tx) error {
 		agora := s.agora()
 		_, err := tx.ExecContext(ctx, `UPDATE spec_link SET ultimo_acesso = ?, acessos = acessos + 1 WHERE hash = ? AND revogado_em IS NULL AND (expira_em IS NULL OR expira_em > ?)`, agora, hash, agora)
 		return err
@@ -303,7 +298,7 @@ func EstadoPublico(estadoSpec string, codigoEntregue bool) string {
 // dão o mesmo erro "não encontrado": quem chama não consegue distingui-los.
 func (s *Store) SpecPorHash(ctx context.Context, hash string) (SpecPublica, error) {
 	var out SpecPublica
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		var projeto string
 		var ref int
 		var expira, revogado *string
@@ -324,8 +319,8 @@ func (s *Store) SpecPorHash(ctx context.Context, hash string) (SpecPublica, erro
 		}
 		var entregue bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM mr WHERE projeto = ? AND ref = ? AND estado = 'mesclada' AND url <> ?
-			AND url NOT IN (SELECT json_extract(detalhe, '$.mr_url') FROM evento WHERE tipo = 'spec.registrar' AND projeto = ? AND ref = ? AND json_extract(detalhe, '$.mr_url') IS NOT NULL)
-			AND url NOT IN (SELECT json_extract(detalhe, '$.anterior.mr_url') FROM evento WHERE tipo = 'spec.registrar' AND projeto = ? AND ref = ? AND json_extract(detalhe, '$.anterior.mr_url') IS NOT NULL))`,
+			AND url NOT IN (SELECT detalhe::jsonb ->> 'mr_url' FROM evento WHERE tipo = 'spec.registrar' AND projeto = ? AND ref = ? AND detalhe::jsonb ->> 'mr_url' IS NOT NULL)
+			AND url NOT IN (SELECT detalhe::jsonb #>> '{anterior,mr_url}' FROM evento WHERE tipo = 'spec.registrar' AND projeto = ? AND ref = ? AND detalhe::jsonb #>> '{anterior,mr_url}' IS NOT NULL))`,
 			projeto, ref, sp.MRURL, projeto, ref, projeto, ref).Scan(&entregue); err != nil {
 			return err
 		}

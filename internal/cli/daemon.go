@@ -152,6 +152,9 @@ para uma versão que este daemon não escreve (banco_somente_leitura) ou não l�
 ele registra o erro no log, solta a trava e sai com código 4, em vez de ficar vivo sem escrever;
 rode orq upgrade para subir um daemon da versão nova.
 
+O banco é o PostgreSQL de ORQ_DATABASE_URL (também no orq.env do plugin). Banco ocupado ou fora
+do alcance durante o laço é passageiro: o daemon registra no log e tenta no ciclo seguinte.
+
 A cada --tick o daemon também importa os arquivos de pendência da pasta de trabalho
 ($ORQ_TRABALHO_DIR/<projeto>/TG-<ref>/…/pendencias/<slug>.md) e avisa o coordenador da US quando uma
 pendência abre e quando a pessoa responde (só com ele idle ou done).
@@ -298,7 +301,7 @@ func (a *App) desacoplarDaemon(ctx context.Context, dir string, tick, remoto tim
 		return r, err
 	}
 	// O filho avisa por este pipe quando o banco abriu: só a trava de daemon não basta, porque
-	// ele ainda pode sair com versao_do_banco (ou esperar a trava de início de outro orq).
+	// ele ainda pode sair com versao_do_banco (ou esperar a trava de escrita de outro orq).
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return r, err
@@ -319,7 +322,7 @@ func (a *App) desacoplarDaemon(ctx context.Context, dir string, tick, remoto tim
 	// O filho recebe o ambiente do processo e, por cima, o ORQ_* que esta execução resolveu
 	// (inclusive o do orq.env do plugin), com o diretório de estado fixado.
 	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+dir)
-	for _, k := range []string{"ORQ_HERDR_BIN", "ORQ_GLAB_BIN", "ORQ_GH_BIN", "ORQ_TAIGA_BIN", "ORQ_GIT_BIN", "ORQ_DOCKER_BIN", "ORQ_TRABALHO_DIR", "ORQ_TMP_DIR", "ORQ_LIMPEZA_AUTOMATICA", "ORQ_WEB", "ORQ_WEB_URL", "ORQ_WEB_CABECALHO", "ORQ_WEB_PUBLICO"} {
+	for _, k := range []string{central.VarBanco, "ORQ_HERDR_BIN", "ORQ_GLAB_BIN", "ORQ_GH_BIN", "ORQ_TAIGA_BIN", "ORQ_GIT_BIN", "ORQ_DOCKER_BIN", "ORQ_TRABALHO_DIR", "ORQ_TMP_DIR", "ORQ_LIMPEZA_AUTOMATICA", "ORQ_WEB", "ORQ_WEB_URL", "ORQ_WEB_CABECALHO", "ORQ_WEB_PUBLICO"} {
 		if v := a.Env(k); v != "" {
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}

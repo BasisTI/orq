@@ -2,7 +2,6 @@ package central
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -84,7 +83,7 @@ func (s *Store) AdicionarMR(ctx context.Context, coord *Coordenador, ref refs.US
 	}
 	criada := false
 	var alvo usAlvo
-	err = s.escrever(ctx, func(tx *sql.Tx) error {
+	err = s.escrever(ctx, func(tx *tx) error {
 		var err error
 		if alvo, err = resolverUS(ctx, tx, ref, coord); err != nil {
 			return err
@@ -96,7 +95,7 @@ func (s *Store) AdicionarMR(ctx context.Context, coord *Coordenador, ref refs.US
 		return MR{}, false, err
 	}
 	var out MR
-	err = s.ler(ctx, func(tx *sql.Tx) error {
+	err = s.ler(ctx, func(tx *tx) error {
 		var err error
 		out, err = scanMR(tx.QueryRowContext(ctx, colunasMR+`WHERE mr.projeto = ? AND mr.ref = ? AND mr.url = ?`, alvo.Projeto, alvo.Ref, m.URL))
 		return err
@@ -106,7 +105,7 @@ func (s *Store) AdicionarMR(ctx context.Context, coord *Coordenador, ref refs.US
 
 // ligarMR grava a MR da US dentro da transação; a mesma URL de novo não muda nada (devolve false,
 // sem evento). AdicionarMR e RegistrarSpec usam a mesma lógica.
-func (s *Store) ligarMR(ctx context.Context, tx *sql.Tx, coord *Coordenador, alvo usAlvo, m refs.MR) (bool, error) {
+func (s *Store) ligarMR(ctx context.Context, tx *tx, coord *Coordenador, alvo usAlvo, m refs.MR) (bool, error) {
 	res, err := tx.ExecContext(ctx, `INSERT INTO mr (projeto, ref, url, projeto_path, iid, iac, adicionada_em) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
 		alvo.Projeto, alvo.Ref, m.URL, m.ProjetoPath, m.IID, m.IaC, s.agora())
 	if err != nil {
@@ -126,7 +125,7 @@ func (s *Store) RemoverMR(ctx context.Context, coord *Coordenador, ref refs.US, 
 		return MR{}, uso(err.Error(), "")
 	}
 	var out MR
-	err = s.escrever(ctx, func(tx *sql.Tx) error {
+	err = s.escrever(ctx, func(tx *tx) error {
 		alvo, err := resolverUS(ctx, tx, ref, coord)
 		if err != nil {
 			return err
@@ -171,7 +170,7 @@ func (s *Store) DefinirPrecondicaoMR(ctx context.Context, coord *Coordenador, re
 		return MR{}, err
 	}
 	var out MR
-	err = s.escrever(ctx, func(tx *sql.Tx) error {
+	err = s.escrever(ctx, func(tx *tx) error {
 		alvo, err := resolverUS(ctx, tx, ref, coord)
 		if err != nil {
 			return err

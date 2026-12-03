@@ -8,12 +8,13 @@ import (
 	"time"
 
 	"github.com/BasisTI/orq/internal/output"
+	"github.com/BasisTI/orq/internal/pgteste"
 	"github.com/BasisTI/orq/internal/refs"
 )
 
 func TestMensagensFluxoCompleto(t *testing.T) {
 	ctx := context.Background()
-	st, err := Open(ctx, t.TempDir())
+	st, err := Open(ctx, pgteste.Novo(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +160,7 @@ func TestMensagensFluxoCompleto(t *testing.T) {
 
 func TestMensagensValidacoesEOndaEncerrada(t *testing.T) {
 	ctx := context.Background()
-	st, err := Open(ctx, t.TempDir())
+	st, err := Open(ctx, pgteste.Novo(t))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -3,6 +3,7 @@ package enriquecer
 import (
 	"context"
 	"encoding/json"
+	"github.com/BasisTI/orq/internal/pgteste"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -144,7 +145,7 @@ type cenario struct {
 func novoCenario(t *testing.T) *cenario {
 	t.Helper()
 	f := novosFalsos(t)
-	st, err := central.Open(context.Background(), t.TempDir())
+	st, err := central.Open(context.Background(), pgteste.Novo(t))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2,10 +2,8 @@ package central
 
 import (
 	"context"
-	"io/fs"
 	"strings"
 	"testing"
-	"testing/fstest"
 
 	"github.com/BasisTI/orq/internal/refs"
 )
@@ -78,65 +76,5 @@ func TestStatusRecusaModeloInvalido(t *testing.T) {
 	u := snap.Coordenadores[0].Ondas[0].US[0]
 	if u.Status != "wait" || u.Modelo != nil {
 		t.Fatalf("US mudou: %+v", u)
-	}
-}
-
-// Banco já migrado pela 0007 e lido pelo binário anterior (Schema 6): ele abre sem migrar, lê e
-// ainda escreve, e a escrita dele não apaga o modelo gravado.
-func TestBancoComModeloAbreNoBinarioAnterior(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	novo, err := Open(ctx, dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	a, err := novo.RegistrarCoord(ctx, Registro{Nome: "a", Pane: "w1:p1", Projeto: "proj"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	onda(t, novo, a, NovaOnda{Titulo: "o", US: []refs.US{us(t, "1")}})
-	m := "claude-fable-5-2"
-	if _, _, err := novo.AtualizarStatus(ctx, &a, us(t, "1"), MudancaStatus{Status: "exec", Modelo: &m}); err != nil {
-		t.Fatal(err)
-	}
-	if e, err := novo.Versoes(ctx); err != nil || e.LeitorMinimo != 4 || e.EscritorMinimo != 13 || e.Banco != Schema() {
-		t.Fatalf("versões = %+v, %v", e, err)
-	}
-	_ = novo.Close()
-
-	// Binário 6: só as migrations 0001 a 0006 embutidas.
-	anterior := fstest.MapFS{}
-	es, _ := fs.ReadDir(migrationsFS, "migrations")
-	for _, e := range es {
-		if strings.HasPrefix(e.Name(), "0007") {
-			continue
-		}
-		b, _ := fs.ReadFile(migrationsFS, "migrations/"+e.Name())
-		anterior["migrations/"+e.Name()] = &fstest.MapFile{Data: b}
-	}
-	chamou := false
-	velho, err := OpenCom(ctx, dir, Opcoes{Migracoes: anterior, AntesDeMigrar: func(Migracao) { chamou = true }})
-	if err != nil {
-		t.Fatalf("binário anterior não abre: %v", err)
-	}
-	defer velho.Close()
-	if chamou {
-		t.Fatal("o binário anterior não migra")
-	}
-	// As consultas do binário anterior (sem as colunas novas) seguem válidas.
-	var status string
-	if err := velho.db.QueryRowContext(ctx, `SELECT status FROM us WHERE projeto = 'proj' AND ref = 1`).Scan(&status); err != nil || status != "exec" {
-		t.Fatalf("leitura antiga = %q, %v", status, err)
-	}
-	if _, err := velho.db.ExecContext(ctx, `UPDATE us SET status = ?, pane_id = COALESCE(?, pane_id), papel = COALESCE(?, papel), rodada = COALESCE(?, rodada), atualizado_em = ? WHERE projeto = 'proj' AND ref = 1`, "rev", nil, nil, nil, "2026-11-14T10:00:00Z"); err != nil {
-		t.Fatalf("escrita antiga: %v", err)
-	}
-	snap, err := velho.Snapshot(ctx, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u := snap.Coordenadores[0].Ondas[0].US[0]
-	if u.Status != "rev" || u.Modelo == nil || *u.Modelo != m {
-		t.Fatalf("US = %+v", u)
 	}
 }

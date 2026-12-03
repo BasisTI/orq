@@ -8,6 +8,21 @@ permissions:
 jobs:
   unit:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        # A mesma imagem que o internal/pgteste sobe quando não há ORQ_TEST_DATABASE_URL.
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: orq
+          POSTGRES_PASSWORD: orq
+          POSTGRES_DB: orq
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U orq -h 127.0.0.1"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      ORQ_TEST_DATABASE_URL: postgres://orq:orq@127.0.0.1:5432/orq?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

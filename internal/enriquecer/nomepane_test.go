@@ -2,6 +2,7 @@ package enriquecer
 
 import (
 	"context"
+	"github.com/BasisTI/orq/internal/pgteste"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,7 +15,7 @@ import (
 
 func nomesCom(t *testing.T, bin string) (*Nomes, *central.Store, *[]string) {
 	t.Helper()
-	st, err := central.Open(context.Background(), t.TempDir())
+	st, err := central.Open(context.Background(), pgteste.Novo(t))
 	if err != nil {
 		t.Fatal(err)
 	}

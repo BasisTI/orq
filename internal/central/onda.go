@@ -2,7 +2,6 @@ package central
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"regexp"
 	"strings"
@@ -80,7 +79,7 @@ type PaneEsperado struct {
 // rótulo e o agente do pane têm de ter. Com várias ondas abertas vale a mais recente (maior id).
 func (s *Store) PanesEsperados(ctx context.Context) ([]PaneEsperado, error) {
 	var out []PaneEsperado
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		var err error
 		out, err = panesEsperados(ctx, tx, "")
 		return err
@@ -92,7 +91,7 @@ func (s *Store) PanesEsperados(ctx context.Context) ([]PaneEsperado, error) {
 // não tem onda aberta.
 func (s *Store) PaneEsperadoDe(ctx context.Context, coord string) (*PaneEsperado, error) {
 	var out []PaneEsperado
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		var err error
 		out, err = panesEsperados(ctx, tx, coord)
 		return err
@@ -215,14 +214,10 @@ func (s *Store) CriarOnda(ctx context.Context, coord Coordenador, n NovaOnda) (O
 	}
 
 	var id int64
-	err := s.escrever(ctx, func(tx *sql.Tx) error {
+	err := s.escrever(ctx, func(tx *tx) error {
 		agora := s.agora()
-		res, err := tx.ExecContext(ctx, `INSERT INTO onda (coordenador, titulo, nome, autorizacao_ate, ordem, criada_em) VALUES (?, ?, ?, ?, ?, ?)`,
-			coord.Nome, titulo, nulo(nome), ate, ordem, agora)
-		if err != nil {
-			return err
-		}
-		if id, err = res.LastInsertId(); err != nil {
+		if err := tx.QueryRowContext(ctx, `INSERT INTO onda (coordenador, titulo, nome, autorizacao_ate, ordem, criada_em) VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
+			coord.Nome, titulo, nulo(nome), ate, ordem, agora).Scan(&id); err != nil {
 			return err
 		}
 		chaves := make([]string, len(lista))
@@ -247,7 +242,7 @@ func (s *Store) CriarOnda(ctx context.Context, coord Coordenador, n NovaOnda) (O
 		depende := map[string][]string{}
 		for de, paras := range deps {
 			for _, para := range paras {
-				if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO dependencia (projeto, ref, dep_projeto, dep_ref) VALUES (?, ?, ?, ?)`, de.Projeto, de.Ref, para.Projeto, para.Ref); err != nil {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO dependencia (projeto, ref, dep_projeto, dep_ref) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`, de.Projeto, de.Ref, para.Projeto, para.Ref); err != nil {
 					return err
 				}
 				depende[de.Chave()] = append(depende[de.Chave()], para.Chave())
@@ -277,7 +272,7 @@ func (s *Store) CriarOnda(ctx context.Context, coord Coordenador, n NovaOnda) (O
 // onda encerrada muda de onda (movida diz de qual) e perde as dependências antigas, guardando o
 // status se o limite é o mesmo e voltando a wait, com o evento devolvido em reinicio, se é outro.
 // A de onda aberta é recusada com us_em_outra_onda, e a que já está nesta onda, com us_ja_na_onda.
-func (s *Store) colocarUS(ctx context.Context, tx *sql.Tx, coord string, id int64, ate string, u refs.US, posicao int, agora string) (movida string, reinicio *evento, err error) {
+func (s *Store) colocarUS(ctx context.Context, tx *tx, coord string, id int64, ate string, u refs.US, posicao int, agora string) (movida string, reinicio *evento, err error) {
 	var ondaAtual int64
 	var encerrada *string
 	var ateAntigo, status string
@@ -324,7 +319,7 @@ func (s *Store) AdicionarUS(ctx context.Context, coord *Coordenador, id int64, n
 	if len(n.US) == 0 {
 		return Onda{}, uso("nenhuma US para adicionar", "passe as refs: orq onda adicionar <id> 215 216")
 	}
-	err := s.escrever(ctx, func(tx *sql.Tx) error {
+	err := s.escrever(ctx, func(tx *tx) error {
 		var dono, ate string
 		var encerrada *string
 		err := tx.QueryRowContext(ctx, `SELECT coordenador, autorizacao_ate, encerrada_em FROM onda WHERE id = ?`, id).Scan(&dono, &ate, &encerrada)
@@ -496,7 +491,7 @@ func acharCiclo(nos []refs.US, deps map[refs.US][]refs.US) string {
 // VerOnda devolve a onda com as US, MRs e pendências.
 func (s *Store) VerOnda(ctx context.Context, id int64) (Onda, error) {
 	var o Onda
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		os, err := carregarOndas(ctx, tx, `WHERE id = ?`, id)
 		if err != nil {
 			return err
@@ -513,7 +508,7 @@ func (s *Store) VerOnda(ctx context.Context, id int64) (Onda, error) {
 // OndaAberta devolve a única onda aberta do coordenador; com nenhuma ou várias, pede o id.
 func (s *Store) OndaAberta(ctx context.Context, coord string) (Onda, error) {
 	var o Onda
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		os, err := carregarOndas(ctx, tx, `WHERE coordenador = ? AND encerrada_em IS NULL`, coord)
 		if err != nil {
 			return err
@@ -555,7 +550,7 @@ func (s *Store) ListarOndas(ctx context.Context, f FiltroOndas) ([]Onda, error) 
 		clause = "WHERE " + strings.Join(where, " AND ")
 	}
 	var os []Onda
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		var err error
 		os, err = carregarOndas(ctx, tx, clause, args...)
 		return err
@@ -565,7 +560,7 @@ func (s *Store) ListarOndas(ctx context.Context, f FiltroOndas) ([]Onda, error) 
 
 // EncerrarOnda marca a onda como encerrada; as US ficam como estão.
 func (s *Store) EncerrarOnda(ctx context.Context, coord string, id int64) (Onda, error) {
-	err := s.escrever(ctx, func(tx *sql.Tx) error {
+	err := s.escrever(ctx, func(tx *tx) error {
 		var encerrada *string
 		var dono string
 		err := tx.QueryRowContext(ctx, `SELECT coordenador, encerrada_em FROM onda WHERE id = ?`, id).Scan(&dono, &encerrada)
@@ -595,7 +590,7 @@ func (s *Store) EncerrarOnda(ctx context.Context, coord string, id int64) (Onda,
 // de pronta. Devolve encerrada=false, sem gravar nada, se a onda deixou de estar pronta ou já foi
 // encerrada. O `orq onda encerrar` manual segue incondicional (EncerrarOnda).
 func (s *Store) EncerrarOndaSePronta(ctx context.Context, coord string, id int64) (encerrada bool, err error) {
-	err = s.escrever(ctx, func(tx *sql.Tx) error {
+	err = s.escrever(ctx, func(tx *tx) error {
 		os, err := carregarOndas(ctx, tx, `WHERE id = ?`, id)
 		if err != nil {
 			return err

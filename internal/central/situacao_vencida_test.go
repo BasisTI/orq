@@ -13,7 +13,7 @@ import (
 )
 
 // Um escritor grava valores novos (consulta extra boa) enquanto outro grava a falha da
-// consulta extra (que lê o valor anterior dentro da transação e mescla). BEGIN IMMEDIATE
+// consulta extra (que lê o valor anterior dentro da transação e mescla). A trava de escrita
 // serializa as duas: no fim, ou vale o valor fresco, ou o último bom com a falha — nunca
 // pipeline/aprovação perdidos sem falha visível.
 func TestSituacaoGravarMRMesclaConcorrente(t *testing.T) {

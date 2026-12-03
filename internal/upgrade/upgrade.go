@@ -187,8 +187,10 @@ func Executar(ctx context.Context, a Ambiente, o Opcoes) (*Resultado, error) {
 
 	// Conferência final, com tudo o que existe agora.
 	r.Depois = a.Conhecidos(ctx)
-	if e, existe, err := central.LerEstado(ctx, a.Dir); err == nil && existe {
-		r.Banco = &e
+	if url := a.Env(central.VarBanco); url != "" {
+		if e, existe, err := central.LerEstado(ctx, url); err == nil && existe {
+			r.Banco = &e
+		}
 	}
 	for _, b := range r.Depois {
 		if motivo := a.atraso(b, r); motivo != "" {

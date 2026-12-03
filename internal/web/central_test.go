@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"fmt"
+	"github.com/BasisTI/orq/internal/pgteste"
 	"regexp"
 	"strings"
 	"testing"
@@ -23,7 +24,7 @@ type cena struct {
 func vazia(t *testing.T, unix bool) *cena {
 	t.Helper()
 	ctx := context.Background()
-	st, err := central.Open(ctx, t.TempDir())
+	st, err := central.Open(ctx, pgteste.Novo(t))
 	if err != nil {
 		t.Fatal(err)
 	}

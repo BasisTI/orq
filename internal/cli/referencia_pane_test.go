@@ -48,7 +48,7 @@ func TestSaidasCitamOPanePeloNomeComOHerdrFalso(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := central.Open(ctx, env["ORQ_STATE_DIR"])
+	st, err := central.Open(ctx, env["ORQ_DATABASE_URL"])
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -79,7 +79,7 @@ func (a *App) root() *cobra.Command {
 			})
 		},
 	})
-	root.AddCommand(a.coordCmd(), a.ondaCmd(), a.usCmd(), a.mrCmd(), a.specCmd(), a.pendCmd(), a.msgCmd(), a.snapshotCmd(), a.diarioCmd(), a.atualizarCmd(), a.daemonCmd(), a.tuiCmd(), a.focarCmd(), a.centralCmd(), a.pluginCmd(), a.limparCmd(), a.recursosCmd(), a.upgradeCmd())
+	root.AddCommand(a.coordCmd(), a.ondaCmd(), a.usCmd(), a.mrCmd(), a.specCmd(), a.pendCmd(), a.msgCmd(), a.snapshotCmd(), a.diarioCmd(), a.atualizarCmd(), a.daemonCmd(), a.tuiCmd(), a.focarCmd(), a.centralCmd(), a.pluginCmd(), a.limparCmd(), a.recursosCmd(), a.upgradeCmd(), a.servidorCmd())
 	return root
 }
 
@@ -145,11 +145,11 @@ func (a *App) store(ctx context.Context) (*central.Store, error) {
 	if a.st != nil {
 		return a.st, nil
 	}
-	dir, err := central.DirPadrao(a.Env)
+	url, err := central.URLBanco(a.Env)
 	if err != nil {
 		return nil, err
 	}
-	st, err := central.OpenCom(ctx, dir, central.Opcoes{AntesDeMigrar: a.avisarLeitores})
+	st, err := central.OpenCom(ctx, url, central.Opcoes{AntesDeMigrar: a.avisarLeitores})
 	if err != nil {
 		return nil, err
 	}

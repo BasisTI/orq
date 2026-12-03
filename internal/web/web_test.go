@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/BasisTI/orq/internal/pgteste"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -48,7 +49,7 @@ type fixture struct {
 func nova(t *testing.T, unix bool) *fixture {
 	t.Helper()
 	ctx := context.Background()
-	st, err := central.Open(ctx, t.TempDir())
+	st, err := central.Open(ctx, pgteste.Novo(t))
 	if err != nil {
 		t.Fatal(err)
 	}

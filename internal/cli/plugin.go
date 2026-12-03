@@ -78,7 +78,7 @@ Mesmo backup e mesmo check de configurar.`,
 		Short: "Diagnóstico: binários, daemon, plugin no Herdr, sidebar, teclas e banco",
 		Long: `Confere, sem mudar nada: os binários que o orq chama (herdr, glab, gh, taiga, git, docker e go, com a
 origem do caminho e a comparação com o que o daemon em execução usa, lido de /proc), as raízes
-ORQ_STATE_DIR, ORQ_TRABALHO_DIR, ORQ_TMP_DIR e ORQ_LIMPEZA_AUTOMATICA, o daemon
+ORQ_DATABASE_URL (sem a senha), ORQ_STATE_DIR, ORQ_TRABALHO_DIR, ORQ_TMP_DIR e ORQ_LIMPEZA_AUTOMATICA, o daemon
 (trava daemon.lock no diretório de estado), o plugin orq registrado e habilitado no Herdr, as
 linhas da sidebar e as teclas no config.toml e o banco. "ok" é falso quando falta algo de que
 a Central precisa; as demais ferramentas ausentes são só avisos.`,
@@ -282,7 +282,7 @@ func (a *App) doctor(ctx context.Context, config string) Doctor {
 			for _, c := range snap.Coordenadores {
 				ondas += len(c.Ondas)
 			}
-			add("banco", "ok", fmt.Sprintf("%s: %d coordenadores, %d ondas abertas, %d pendências abertas", dir, len(snap.Coordenadores), ondas, len(snap.PendenciasAbertas)))
+			add("banco", "ok", fmt.Sprintf("%s: %d coordenadores, %d ondas abertas, %d pendências abertas", central.Descrever(a.Env(central.VarBanco)), len(snap.Coordenadores), ondas, len(snap.PendenciasAbertas)))
 			for _, fo := range central.Fontes {
 				x := snap.Fontes[fo]
 				switch {

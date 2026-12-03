@@ -285,23 +285,6 @@ func TestSnapshotTrazASpecSemSubirAVersao(t *testing.T) {
 	}
 }
 
-func TestMigracaoDaTabelaPendenciaPreservaOsDados(t *testing.T) {
-	// A 0011 refaz a tabela pendencia (o CHECK do tipo); o que já existia continua lá, com o mesmo id.
-	ctx := context.Background()
-	s, co := ambienteSpec(t)
-	p, err := s.AbrirPendencia(ctx, &co, us(t, "59"), "duvida", "antes", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if p.ID != "TG-59#P1" || p.Estado != EstadoAberta {
-		t.Fatalf("p = %+v", p)
-	}
-	var idx int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('pendencia_aberta', 'pendencia_slug')`).Scan(&idx); err != nil || idx != 2 {
-		t.Fatalf("índices = %d, %v", idx, err)
-	}
-}
-
 // M2: depois de --substituir, a validação da spec anterior não vale.
 func TestSubstituirInvalidaAValidacaoAnterior(t *testing.T) {
 	ctx := context.Background()

@@ -2,7 +2,6 @@ package central
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"strings"
 
@@ -33,7 +32,7 @@ type CoordSnapshot struct {
 // Snapshot lê tudo numa transação só. Por padrão traz só as ondas abertas.
 func (s *Store) Snapshot(ctx context.Context, incluirEncerradas bool) (Snapshot, error) {
 	snap := Snapshot{Versao: VersaoSnapshot, GeradoEm: s.agora(), Coordenadores: []CoordSnapshot{}, Projetos: []ProjetoTom{}}
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		cs, err := listarCoords(ctx, tx)
 		if err != nil {
 			return err
@@ -56,7 +55,7 @@ func (s *Store) Snapshot(ctx context.Context, incluirEncerradas bool) (Snapshot,
 		if snap.Projetos, err = carregarTons(ctx, tx); err != nil {
 			return err
 		}
-		if snap.PendenciasAbertas, err = carregarPendencias(ctx, tx, `WHERE p.aberta = 1`); err != nil {
+		if snap.PendenciasAbertas, err = carregarPendencias(ctx, tx, `WHERE p.aberta`); err != nil {
 			return err
 		}
 		snap.Fontes, err = carregarFontes(ctx, tx)
@@ -87,7 +86,7 @@ type FiltroDiario struct {
 }
 
 // condicoes monta o WHERE do diário.
-func (f FiltroDiario) condicoes(ctx context.Context, tx *sql.Tx, coord *Coordenador) (string, []any, error) {
+func (f FiltroDiario) condicoes(ctx context.Context, tx *tx, coord *Coordenador) (string, []any, error) {
 	var where []string
 	var args []any
 	if f.US != nil {
@@ -112,7 +111,7 @@ func (f FiltroDiario) condicoes(ctx context.Context, tx *sql.Tx, coord *Coordena
 // ContarDiario conta os eventos que o filtro pega, sem Limite nem Deslocamento.
 func (s *Store) ContarDiario(ctx context.Context, coord *Coordenador, f FiltroDiario) (int, error) {
 	var n int
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		w, args, err := f.condicoes(ctx, tx, coord)
 		if err != nil {
 			return err
@@ -125,7 +124,7 @@ func (s *Store) ContarDiario(ctx context.Context, coord *Coordenador, f FiltroDi
 // Diario devolve os eventos mais recentes, em ordem cronológica.
 func (s *Store) Diario(ctx context.Context, coord *Coordenador, f FiltroDiario) ([]Evento, error) {
 	es := []Evento{}
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		w, args, err := f.condicoes(ctx, tx, coord)
 		if err != nil {
 			return err

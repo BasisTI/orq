@@ -39,7 +39,7 @@ func TestNomeDeOndaAntiga(t *testing.T) {
 	c := coord(t, s, "a", "wA:p1", "proj")
 	for i, titulo := range []string{"orq-papeis-fluxos — onda grande", "IDEIA-011 conciliação", "Wazuh e outras coisas"} {
 		// O INSERT do orq anterior: sem a coluna nome.
-		if _, err := s.db.ExecContext(ctx, `INSERT INTO onda (coordenador, titulo, autorizacao_ate, ordem, criada_em) VALUES (?, ?, 'merge', 'livre', ?)`, c.Nome, titulo, "2026-11-0"+string(rune('1'+i))+"T10:00:00Z"); err != nil {
+		if _, err := (conexao{s.db}).ExecContext(ctx, `INSERT INTO onda (coordenador, titulo, autorizacao_ate, ordem, criada_em) VALUES (?, ?, 'merge', 'livre', ?)`, c.Nome, titulo, "2026-11-0"+string(rune('1'+i))+"T10:00:00Z"); err != nil {
 			t.Fatal(err)
 		}
 	}

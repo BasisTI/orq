@@ -4,18 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/BasisTI/orq/internal/output"
+	"github.com/BasisTI/orq/internal/pgteste"
 	"github.com/BasisTI/orq/internal/refs"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func novoStore(t *testing.T) *Store {
 	t.Helper()
-	s, err := Open(context.Background(), t.TempDir())
+	s, err := Open(context.Background(), pgteste.Novo(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,21 +72,22 @@ func eventos(t *testing.T, s *Store) []Evento {
 	return es
 }
 
+func TestMain(m *testing.M) { os.Exit(pgteste.Main(m.Run)) }
+
 func TestOpenReabreSemRemigrar(t *testing.T) {
-	dir := t.TempDir()
+	url := pgteste.Novo(t)
 	ctx := context.Background()
 	for i := 0; i < 2; i++ {
-		s, err := Open(ctx, dir)
+		migrou := false
+		s, err := OpenCom(ctx, url, Opcoes{AntesDeMigrar: func(Migracao) { migrou = true }})
 		if err != nil {
 			t.Fatalf("abertura %d: %v", i, err)
 		}
-		var v int
-		var modo string
-		if err := s.db.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != Schema() {
-			t.Fatalf("user_version = %d (queria %d), %v", v, Schema(), err)
+		if v, err := s.Versoes(ctx); err != nil || v.Banco != Schema() {
+			t.Fatalf("versão = %+v (queria %d), %v", v, Schema(), err)
 		}
-		if err := s.db.QueryRow("PRAGMA journal_mode").Scan(&modo); err != nil || modo != "wal" {
-			t.Fatalf("journal_mode = %q, %v", modo, err)
+		if migrou != (i == 0) {
+			t.Fatalf("abertura %d: migrou = %v", i, migrou)
 		}
 		_ = s.Close()
 	}
@@ -808,17 +812,26 @@ func TestMoverUSEntreLimites(t *testing.T) {
 	}
 }
 
-func TestOcupadoSeparaRecusaDeTimeout(t *testing.T) {
-	busy := errors.New("database is locked (5) (SQLITE_BUSY)")
-	imediato := output.AsError(ocupado(busy, time.Now()))
-	esgotado := output.AsError(ocupado(busy, time.Now().Add(-busyTimeout)))
-	if imediato.Code != "banco_ocupado" || !strings.Contains(imediato.Recovery, "na hora") || !strings.Contains(imediato.Cause, "depois de 0 ms") {
+func TestTraduzirErrosDoPostgres(t *testing.T) {
+	trava := &pgconn.PgError{Code: "55P03", Message: "canceling statement due to lock timeout"}
+	imediato := output.AsError(traduzir(&pgconn.PgError{Code: "40P01", Message: "deadlock"}, time.Now()))
+	esgotado := output.AsError(traduzir(trava, time.Now().Add(-esperaTrava)))
+	if imediato.Code != "banco_ocupado" || !strings.Contains(imediato.Recovery, "disputa") || !strings.Contains(imediato.Cause, "depois de 0 ms") {
 		t.Fatalf("imediato = %+v", imediato)
 	}
 	if esgotado.Code != "banco_ocupado" || !strings.Contains(esgotado.Recovery, "mais de 15 s") {
 		t.Fatalf("esgotado = %+v", esgotado)
 	}
-	if outro := errors.New("x"); ocupado(outro, time.Now()) != outro {
-		t.Fatal("erro que não é SQLITE_BUSY passa direto")
+	if c := codigo(traduzir(&pgconn.PgError{Code: "57P01"}, time.Now())); c != "banco_indisponivel" {
+		t.Fatalf("servidor derrubado = %q", c)
+	}
+	if c := codigo(traduzir(&pgconn.PgError{Code: "22021"}, time.Now())); c != "uso" {
+		t.Fatalf("byte inválido = %q", c)
+	}
+	if outro := errors.New("x"); traduzir(outro, time.Now()) != outro {
+		t.Fatal("erro sem tratamento passa direto")
+	}
+	if !errors.Is(traduzir(context.DeadlineExceeded, time.Now()), context.DeadlineExceeded) || codigo(traduzir(context.DeadlineExceeded, time.Now())) == "banco_indisponivel" {
+		t.Fatal("cancelamento do chamador não é banco fora do alcance")
 	}
 }

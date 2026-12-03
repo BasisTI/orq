@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,8 +15,8 @@ import (
 
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/herdrfalso/falsotest"
+	"github.com/BasisTI/orq/internal/pgteste"
 	"github.com/BasisTI/orq/internal/semdaemon"
-	_ "modernc.org/sqlite"
 )
 
 // TestMain também serve de processo auxiliar do teste de concorrência: com ORQ_TEST_HELPER,
@@ -30,7 +29,7 @@ func TestMain(m *testing.M) {
 	if os.Getenv("ORQ_TEST_MAIN") == "1" {
 		os.Exit(Main(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, os.Getenv, false))
 	}
-	code := semdaemon.Main(m)
+	code := pgteste.Main(func() int { return semdaemon.Main(m) })
 	if binFalsoDir != "" {
 		os.RemoveAll(binFalsoDir)
 	}
@@ -82,7 +81,9 @@ func ok(t *testing.T, env map[string]string, args ...string) string {
 
 func ambiente(t *testing.T) map[string]string {
 	// ORQ_TRABALHO_DIR temporário: o daemon de um teste nunca olha a pasta de trabalho real.
-	return map[string]string{"ORQ_STATE_DIR": t.TempDir(), "HERDR_PANE_ID": "wB:p1", "ORQ_TRABALHO_DIR": t.TempDir()}
+	// O banco vem primeiro: o esquema só some depois dos Cleanup que param o daemon do teste.
+	banco := pgteste.Novo(t)
+	return map[string]string{"ORQ_DATABASE_URL": banco, "ORQ_STATE_DIR": t.TempDir(), "HERDR_PANE_ID": "wB:p1", "ORQ_TRABALHO_DIR": t.TempDir()}
 }
 
 func TestErroJSONTipado(t *testing.T) {
@@ -136,7 +137,7 @@ func TestCoordenadorPeloPane(t *testing.T) {
 		t.Fatalf("onda = %s", out)
 	}
 	// Outro pane, sem coordenador registrado: criar onda falha, mas ler e mudar status não.
-	outro := map[string]string{"ORQ_STATE_DIR": env["ORQ_STATE_DIR"], "HERDR_PANE_ID": "wB:p9"}
+	outro := map[string]string{"ORQ_DATABASE_URL": env["ORQ_DATABASE_URL"], "HERDR_PANE_ID": "wB:p9"}
 	if r := rodar(t, outro, "onda", "criar", "x", "--nome", "teste", "--us", "3"); r.code != 2 || !strings.Contains(r.err, "coord_nao_resolvido") {
 		t.Fatalf("criar sem coordenador = %+v", r)
 	}
@@ -144,7 +145,7 @@ func TestCoordenadorPeloPane(t *testing.T) {
 	if r := rodar(t, outro, "--coord", "zz", "us", "status", "p/1", "rev"); r.code != 5 {
 		t.Fatalf("--coord inexistente = %+v", r)
 	}
-	ok(t, map[string]string{"ORQ_STATE_DIR": env["ORQ_STATE_DIR"], "ORQ_COORD": "a"}, "onda", "ver")
+	ok(t, map[string]string{"ORQ_DATABASE_URL": env["ORQ_DATABASE_URL"], "ORQ_COORD": "a"}, "onda", "ver")
 	prox := ok(t, env, "--output", "text", "onda", "proxima", fmt.Sprint(o.ID))
 	if !strings.HasPrefix(prox, "nada elegível: ordem estrita: TG-1 ainda em exec") {
 		t.Fatalf("proxima = %q", prox)
@@ -190,7 +191,7 @@ func TestProximaEncerramentoCLI(t *testing.T) {
 		}
 	}
 	ok(t, env, "pend", "resolver", "TG-1#P1", "--resposta", "levada para o Taiga")
-	st, err := central.Open(context.Background(), env["ORQ_STATE_DIR"])
+	st, err := central.Open(context.Background(), env["ORQ_DATABASE_URL"])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,7 +305,7 @@ func TestConcorrenciaDoisProcessos(t *testing.T) {
 			args, _ := json.Marshal(p.args)
 			cmd := exec.Command(os.Args[0], "-test.run=^$")
 			cmd.Env = append(os.Environ(), "ORQ_TEST_HELPER=1", "ORQ_TEST_REPETIR="+strconv.Itoa(n), "ORQ_TEST_ARGS="+string(args),
-				"ORQ_STATE_DIR="+env["ORQ_STATE_DIR"], "HERDR_PANE_ID=wB:p1")
+				"ORQ_DATABASE_URL="+env["ORQ_DATABASE_URL"], "HERDR_PANE_ID=wB:p1")
 			saidas[i], erros[i] = cmd.CombinedOutput()
 		}()
 	}
@@ -344,15 +345,15 @@ func TestConcorrenciaDoisProcessos(t *testing.T) {
 	}
 }
 
-// Vários processos abrem ao mesmo tempo um banco que ainda não existe: a criação, a ativação
-// do WAL e a migration não podem derrubar nenhum deles.
+// Vários processos abrem ao mesmo tempo um banco que ainda não tem o orq: a migration, sob a
+// trava de escrita, não pode derrubar nenhum deles.
 func TestConcorrenciaBancoNovo(t *testing.T) {
 	if testing.Short() {
 		t.Skip("sobe processos")
 	}
 	const rodadas, procs = 8, 4
 	for r := 0; r < rodadas; r++ {
-		dir := t.TempDir()
+		banco := pgteste.Novo(t)
 		var wg sync.WaitGroup
 		saidas := make([][]byte, procs)
 		erros := make([]error, procs)
@@ -362,7 +363,7 @@ func TestConcorrenciaBancoNovo(t *testing.T) {
 				defer wg.Done()
 				args, _ := json.Marshal([]string{"coord", "registrar", fmt.Sprintf("c%d", i), "--pane", ""})
 				cmd := exec.Command(os.Args[0], "-test.run=^$")
-				cmd.Env = append(os.Environ(), "ORQ_TEST_HELPER=1", "ORQ_TEST_REPETIR=1", "ORQ_TEST_ARGS="+string(args), "ORQ_STATE_DIR="+dir, "ORQ_COORD=", "HERDR_PANE_ID=")
+				cmd.Env = append(os.Environ(), "ORQ_TEST_HELPER=1", "ORQ_TEST_REPETIR=1", "ORQ_TEST_ARGS="+string(args), "ORQ_DATABASE_URL="+banco, "ORQ_COORD=", "HERDR_PANE_ID=")
 				saidas[i], erros[i] = cmd.CombinedOutput()
 			}()
 		}
@@ -373,7 +374,7 @@ func TestConcorrenciaBancoNovo(t *testing.T) {
 			}
 		}
 		var cs []struct{ Nome string }
-		if err := json.Unmarshal([]byte(ok(t, map[string]string{"ORQ_STATE_DIR": dir}, "coord", "list")), &cs); err != nil || len(cs) != procs {
+		if err := json.Unmarshal([]byte(ok(t, map[string]string{"ORQ_DATABASE_URL": banco}, "coord", "list")), &cs); err != nil || len(cs) != procs {
 			t.Fatalf("rodada %d: %d coordenadores, %v", r, len(cs), err)
 		}
 	}
@@ -403,7 +404,7 @@ func TestConcorrenciaTomDoProjeto(t *testing.T) {
 			args, _ := json.Marshal(p)
 			cmd := exec.Command(os.Args[0], "-test.run=^$")
 			cmd.Env = append(os.Environ(), "ORQ_TEST_HELPER=1", "ORQ_TEST_REPETIR="+strconv.Itoa(n), "ORQ_TEST_ARGS="+string(args),
-				"ORQ_STATE_DIR="+env["ORQ_STATE_DIR"], "ORQ_COORD=", "HERDR_PANE_ID=")
+				"ORQ_DATABASE_URL="+env["ORQ_DATABASE_URL"], "ORQ_COORD=", "HERDR_PANE_ID=")
 			saidas[i], erros[i] = cmd.CombinedOutput()
 		}()
 	}
@@ -483,18 +484,7 @@ func TestDiarioTomIdentificaOProjeto(t *testing.T) {
 func TestBancoMaisNovoApontaOUpgrade(t *testing.T) {
 	env := ambiente(t)
 	ok(t, env, "coord", "registrar", "a")
-	db, err := sql.Open("sqlite", "file:"+filepath.Join(env["ORQ_STATE_DIR"], "central.db")+"?_pragma=busy_timeout(15000)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Sem banco_meta, o banco mais novo é recusado como sempre.
-	if _, err := db.Exec("DROP TABLE banco_meta"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec("PRAGMA user_version = 99"); err != nil {
-		t.Fatal(err)
-	}
-	db.Close()
+	alterarBanco(t, env["ORQ_DATABASE_URL"], "UPDATE banco_meta SET valor = '99'")
 	r := rodar(t, env, "snapshot")
 	if r.code != 4 || !strings.Contains(r.err, "versao_do_banco") {
 		t.Fatalf("exit %d: %s", r.code, r.err)
@@ -503,6 +493,34 @@ func TestBancoMaisNovoApontaOUpgrade(t *testing.T) {
 		if !strings.Contains(r.err, want) {
 			t.Errorf("recovery sem %q: %s", want, r.err)
 		}
+	}
+}
+
+// alterarBanco roda comandos no banco por fora da Store.
+func alterarBanco(t *testing.T, url string, comandos ...string) {
+	t.Helper()
+	db, err := sql.Open("pgx", url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, q := range comandos {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+}
+
+// Sem ORQ_DATABASE_URL o comando diz o que falta, sem criar banco em lugar nenhum.
+func TestSemURLDoBancoDizOQueFalta(t *testing.T) {
+	env := ambiente(t)
+	delete(env, "ORQ_DATABASE_URL")
+	r := rodar(t, env, "snapshot")
+	if r.code != 2 || !strings.Contains(r.err, "banco_nao_configurado") || !strings.Contains(r.err, "ORQ_DATABASE_URL") {
+		t.Fatalf("exit %d: %s", r.code, r.err)
+	}
+	if es, _ := os.ReadDir(env["ORQ_STATE_DIR"]); len(es) != 0 {
+		t.Fatalf("o comando escreveu no estado: %v", es)
 	}
 }
 
