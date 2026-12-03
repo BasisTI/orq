@@ -136,7 +136,7 @@ func (c *Credencial) Token(ctx context.Context, recusado string) (string, error)
 	if t.RefreshToken == "" {
 		t.RefreshToken = l.RefreshToken
 	}
-	if err := Gravar(dir, c.servidor, t); err != nil {
+	if err := escrever(dir, doTokens(c.servidor, t)); err != nil {
 		return "", err
 	}
 	return t.AccessToken, nil
@@ -164,10 +164,20 @@ func Ler(dir string) (Login, bool, error) {
 	return l, true, nil
 }
 
-// Gravar guarda o login feito no servidor.
+func doTokens(servidor string, t api.Tokens) Login {
+	return Login{Servidor: normalizar(servidor), Usuario: t.Usuario, AccessToken: t.AccessToken, RefreshToken: t.RefreshToken,
+		Vence: time.Now().Add(time.Duration(t.ValidadeS) * time.Second).UTC()}
+}
+
+// Gravar guarda o login feito no servidor. Espera a renovação em andamento, que senão gravaria
+// por cima dele.
 func Gravar(dir, servidor string, t api.Tokens) error {
-	return escrever(dir, Login{Servidor: normalizar(servidor), Usuario: t.Usuario, AccessToken: t.AccessToken, RefreshToken: t.RefreshToken,
-		Vence: time.Now().Add(time.Duration(t.ValidadeS) * time.Second).UTC()})
+	soltar, err := travar(context.Background(), filepath.Join(dir, arquivoTrava))
+	if err != nil {
+		return err
+	}
+	defer soltar()
+	return escrever(dir, doTokens(servidor, t))
 }
 
 // escrever troca o arquivo de uma vez, já com 0600.
@@ -203,6 +213,12 @@ func escrever(dir string, l Login) (err error) {
 
 // Apagar remove o login guardado; havia diz se existia.
 func Apagar(dir string) (havia bool, err error) {
+	// Espera a renovação em andamento: ela recriaria o login depois do logout.
+	soltar, err := travar(context.Background(), filepath.Join(dir, arquivoTrava))
+	if err != nil {
+		return false, err
+	}
+	defer soltar()
 	err = os.Remove(filepath.Join(dir, Arquivo))
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil

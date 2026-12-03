@@ -53,6 +53,12 @@ func NovaAutenticacao(c oidc.Config, urlPublica string) (*Autenticacao, error) {
 	if u.Scheme != "https" && !(u.Scheme == "http" && (h == "127.0.0.1" || h == "localhost" || h == "::1")) {
 		return nil, errors.New("a URL pública precisa de https (http só no loopback)")
 	}
+	// Como o navegador manda o Host: minúsculas e sem a porta padrão do esquema.
+	u.Host = strings.ToLower(u.Host)
+	if porta := map[string]string{"https": "443", "http": "80"}[u.Scheme]; u.Port() == porta {
+		u.Host = strings.TrimSuffix(u.Host, ":"+porta)
+	}
+	h = u.Hostname()
 	p, err := oidc.Novo(c)
 	if err != nil {
 		return nil, err

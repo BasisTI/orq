@@ -248,6 +248,11 @@ func TestDaemonCicloCompletoDaPendencia(t *testing.T) {
 		}
 		t.Errorf("daemon %d não saiu com SIGTERM", pid)
 	})
+	t.Cleanup(func() {
+		if b, _ := os.ReadFile(filepath.Join(env["ORQ_STATE_DIR"], ArquivoLogDaemon)); t.Failed() {
+			t.Logf("daemon.log:\n%s\nprompts: %q", b, h.Prompts("wA:p1"))
+		}
+	})
 	c := clienteUnix(sock)
 	if code, corpo, _ := reqWeb(t, c, "GET", "/saude", nil); code != 200 || strings.TrimSpace(corpo) != "ok" {
 		t.Fatalf("/saude = %d %q", code, corpo)

@@ -144,6 +144,14 @@ Há três formas de entrar:
 - **Quem fez.** `respondida_por` e `enviada_por` levam o identificador estável do usuário no Keycloak (o `sub`), e a tela mostra o nome. O `orq pend responder` continua gravando `chat`; o usuário autenticado vai ao diário.
 - **O que o orq não faz ainda:** todo usuário autenticado enxerga e altera tudo (papéis e isolamento por usuário são a US #57). Um token de acesso do Keycloak revogado lá continua aceito até vencer.
 
+**Quando alguém sai.** Desativar a conta no Keycloak impede logins novos e a renovação do `orq login`, mas **não alcança os tokens de máquina** que a pessoa gerou (não vencem, e só ela os revoga pela web) nem a sessão da web já aberta (até 12 h). Quem opera o servidor corta os dois no banco, com o `sub` da pessoa no Keycloak (a escrita direta não vai ao diário):
+
+```sql
+-- cortar o acesso de uma pessoa
+UPDATE token_maquina SET revogado_em = to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') WHERE usuario_id = '<sub>' AND revogado_em IS NULL;
+DELETE FROM sessao_web WHERE usuario_id = '<sub>';
+```
+
 **Configuração do servidor** (no ambiente dele; o segredo do client não vai para as máquinas):
 
 | Variável | Conteúdo |
@@ -372,7 +380,7 @@ Só com o coordenador `idle` ou `done` (`herdr agent get`); senão, tenta no cic
 | `GET /p/<projeto>/<ref>/<n>` | o link direto da pendência (sem accordion, formulário comum, funciona sem JS): o detalhe renderizado, as opções como botões de rádio (a recomendada com selo, nenhuma marcada), o campo de texto, o histórico de respostas, o estado e os links da US no Taiga e das MRs; sem recarga automática |
 | `GET /p/<projeto>/<ref>/spec` | a spec da US (orq #60): faixa com o estado da spec, a ref, o SHA e a hora da leitura e o link da MR da spec; uma aba por arquivo (Spec, Plano, Decisões, README do épico e os `.md` do épico que a pasta referencia), trocada por link (`?aba=`), sem script. O card da US leva a ela. Veja [Specs](#specs-registro-validação-e-conferência) |
 | `GET /p/<projeto>/<ref>/<n>/corpo` | fragmento do corpo da pendência (contexto, opções, formulário; ou a resposta dada e "Trocar a resposta", `?trocar=1`), buscado na primeira abertura do accordion; sem `HX-Request` vai para `/p/…` |
-| `POST /p/<projeto>/<ref>/<n>/responder` | grava (mesmo contrato: campo `texto`, `opcao`, `respondida_por` do proxy). Sem `HX-Request`, redireciona (post/redirect/get); com `HX-Request`, devolve o item respondido e as contagens por `hx-swap-oob`, o item muda de grupo conforme a composição que a página mandou (`comp`), sem rearmar o `/vivo`, e os erros (400, 409, 413, 415, 503) vão para o alerta do formulário (`HX-Retarget: find .erro`, `HX-Reswap: innerHTML`), sem perder o texto |
+| `POST /p/<projeto>/<ref>/<n>/responder` | grava (mesmo contrato: campo `texto`, `opcao`, `respondida_por` do usuário logado). Sem `HX-Request`, redireciona (post/redirect/get); com `HX-Request`, devolve o item respondido e as contagens por `hx-swap-oob`, o item muda de grupo conforme a composição que a página mandou (`comp`), sem rearmar o `/vivo`, e os erros (400, 409, 413, 415, 503) vão para o alerta do formulário (`HX-Retarget: find .erro`, `HX-Reswap: innerHTML`), sem perder o texto |
 | `GET /historico?pagina=N` | as resolvidas, 20 por página |
 | `GET /projeto/<slug>` | a mesma Central, só com as ondas que têm US do projeto; 404 se o slug não tem onda aberta |
 | `GET /vivo?v=<hash>` | fragmento da atualização de 30 s, por aba (só `hx-swap-oob`: situação, abas, idade dos dados, o `<summary>` de cada onda e US; na Central, também o status do Taiga, as MRs e a lista de pendências de cada US, por diferença contra o `pi` que a página manda; na aba Pendências, os contadores dos grupos); nunca devolve o corpo nem o formulário de uma pendência e não troca nem remove a que está aberta ou com texto digitado (o `app.js` a retém e a marca como desatualizada); lista de ondas ou US diferente da da página vira o aviso "A lista mudou" |

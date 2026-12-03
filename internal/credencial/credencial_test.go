@@ -221,3 +221,62 @@ func TestApagar(t *testing.T) {
 		t.Fatal("sobrou token")
 	}
 }
+
+// renovadorPreso segura a renovação até o teste soltar: o login e o logout chegam no meio dela.
+type renovadorPreso struct {
+	entrou, solta chan struct{}
+	erro          error
+}
+
+func (r *renovadorPreso) Renovar(context.Context, string) (api.Tokens, error) {
+	close(r.entrou)
+	<-r.solta
+	return api.Tokens{AccessToken: "da-renovacao", RefreshToken: "r", ValidadeS: 300}, r.erro
+}
+
+func TestLoginELogoutNaoSaoDesfeitosPorRenovacaoEmAndamento(t *testing.T) {
+	recusa := &output.Error{Code: "nao_autenticado", Cause: "não vale", Exit: output.ExitConflict}
+	for nome, c := range map[string]struct {
+		erro   error
+		logout bool
+		quer   string
+	}{
+		"login durante renovação recusada": {erro: recusa, quer: "login-novo"},
+		"login durante renovação":          {quer: "login-novo"},
+		"logout durante renovação":         {logout: true},
+	} {
+		t.Run(nome, func(t *testing.T) {
+			m, env := ambiente(t)
+			dir := m["ORQ_STATE_DIR"]
+			gravar(t, dir, -time.Second)
+			r := &renovadorPreso{entrou: make(chan struct{}), solta: make(chan struct{}), erro: c.erro}
+			daemon := Nova(env, servidor)
+			daemon.Renovador = r
+			renovou := make(chan struct{})
+			go func() {
+				defer close(renovou)
+				_, _ = daemon.Token(context.Background(), "")
+			}()
+			<-r.entrou
+			pessoa := make(chan error, 1)
+			go func() {
+				if c.logout {
+					_, err := Apagar(dir)
+					pessoa <- err
+					return
+				}
+				pessoa <- Gravar(dir, servidor, api.Tokens{AccessToken: "login-novo", RefreshToken: "novo", ValidadeS: 300})
+			}()
+			time.Sleep(100 * time.Millisecond)
+			close(r.solta)
+			<-renovou
+			if err := <-pessoa; err != nil {
+				t.Fatal(err)
+			}
+			l, ok, err := Ler(dir)
+			if err != nil || ok == c.logout || l.AccessToken != c.quer || l.Invalido {
+				t.Fatalf("ficou %+v (há=%v) %v", l, ok, err)
+			}
+		})
+	}
+}
