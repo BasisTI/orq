@@ -21,6 +21,8 @@ const CodigoSomenteComunicacao = "somente_comunicacao"
 // CodigoOndaNaoEncontrada é o 404 da onda que não existe ou que quem pede não vê.
 const CodigoOndaNaoEncontrada = "onda_nao_encontrada"
 
+const codigoCoordenadorAlheio = "coordenador_de_outro_usuario"
+
 type chaveProprias struct{}
 
 // soProprias recorta o contexto às ondas do próprio usuário, mesmo para o Gerente: é o que o
@@ -126,9 +128,23 @@ func coordenadorLivre(ctx context.Context, q querier, nome string) error {
 		return err
 	}
 	if n > 0 {
-		return conflito("coordenador_de_outro_usuario", "o coordenador "+nome+" conduz uma onda aberta de outra pessoa", "registre um coordenador com outro nome")
+		return conflito(codigoCoordenadorAlheio, "o coordenador "+nome+" conduz uma onda aberta de outra pessoa", "registre um coordenador com outro nome")
 	}
 	return nil
+}
+
+// paneDeAviso é o pane a que os avisos da onda podem ir; nulo quando não há destino. O nome do
+// coordenador é de todos e pode ter sido reutilizado (ou a onda criada num que outra pessoa
+// registrou): o pane de outro usuário não recebe o aviso, que segue devido. O coordenador sem
+// registrante é anterior aos papéis e continua valendo.
+func paneDeAviso(ctx context.Context, q querier, ondaID int64) (*string, error) {
+	var pane *string
+	err := q.QueryRowContext(ctx, `SELECT c.pane_id FROM onda o JOIN coordenador c ON c.nome = o.coordenador
+		WHERE o.id = ? AND (c.registrado_por IS NULL OR c.registrado_por = o.dono_id)`, ondaID).Scan(&pane)
+	if semLinha(err) {
+		return nil, nil
+	}
+	return pane, err
 }
 
 // condicaoCoord é o recorte sobre coordenador: o que tem onda de quem pede ou foi registrado por

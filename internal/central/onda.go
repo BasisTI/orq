@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
 )
 
@@ -218,10 +219,14 @@ func (s *Store) CriarOnda(ctx context.Context, coord Coordenador, n NovaOnda) (O
 
 	var id int64
 	err := s.escrever(ctx, func(tx *tx) error {
+		quem, _ := UsuarioDoContexto(ctx)
 		if err := coordenadorLivre(ctx, tx, coord.Nome); err != nil {
+			// Criar onda por ele é operar no que é de outra pessoa: ao Gerente, o 403 da matriz.
+			if quem.Gerente && output.AsError(err).Code == codigoCoordenadorAlheio {
+				return somenteComunicacao("o coordenador " + coord.Nome + ", que conduz uma onda aberta de outra pessoa")
+			}
 			return err
 		}
-		quem, _ := UsuarioDoContexto(ctx)
 		agora := s.agora()
 		if err := tx.QueryRowContext(ctx, `INSERT INTO onda (coordenador, titulo, nome, autorizacao_ate, ordem, criada_em, dono_id) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
 			coord.Nome, titulo, nulo(nome), ate, ordem, agora, nulo(quem.ID)).Scan(&id); err != nil {
@@ -278,7 +283,8 @@ func (s *Store) CriarOnda(ctx context.Context, coord Coordenador, n NovaOnda) (O
 // colocarUS põe a US na onda `id` (limite `ate`), na posição dada. US nova entra em wait; a de
 // onda encerrada muda de onda (movida diz de qual) e perde as dependências antigas, guardando o
 // status se o limite é o mesmo e voltando a wait, com o evento devolvido em reinicio, se é outro.
-// A de onda aberta é recusada com us_em_outra_onda, e a que já está nesta onda, com us_ja_na_onda.
+// A de onda aberta é recusada com us_em_outra_onda (us_indisponivel para quem não vê aquela onda),
+// e a que já está nesta onda, com us_ja_na_onda.
 func (s *Store) colocarUS(ctx context.Context, tx *tx, coord string, id int64, ate string, u refs.US, posicao int, agora string) (movida string, reinicio *evento, err error) {
 	var ondaAtual int64
 	var encerrada *string
@@ -292,9 +298,9 @@ func (s *Store) colocarUS(ctx context.Context, tx *tx, coord string, id int64, a
 	case encerrada == nil && ondaAtual == id:
 		err = conflito("us_ja_na_onda", fmt.Sprintf("%s já está na onda %d", u.Chave(), id), "")
 	case encerrada == nil:
-		// A onda alheia não aparece nem no erro de quem não a vê.
+		// Quem não vê a onda onde a US está só fica sabendo que ela não está disponível.
 		if _, errVer := verOndaID(ctx, tx, ondaAtual); errVer != nil {
-			err = conflito("us_em_outra_onda", u.Chave()+" já está numa onda aberta de outra pessoa", "tire "+u.Chave()+" da lista ou fale com o dono dela")
+			err = conflito("us_indisponivel", u.Chave()+" não está disponível para esta onda", "tire "+u.Chave()+" da lista")
 			break
 		}
 		err = conflito("us_em_outra_onda", fmt.Sprintf("%s já está na onda %d, aberta", u.Chave(), ondaAtual), fmt.Sprintf("encerre a onda %d ou tire %s da lista", ondaAtual, u.Chave()))

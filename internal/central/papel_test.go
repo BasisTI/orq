@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
 )
 
@@ -194,7 +195,8 @@ func TestMatrizDePapeis(t *testing.T) {
 		}
 		if c.tipo == operar {
 			quer := "somente_comunicacao"
-			if c.alheia == "coordenador_de_outro_usuario" {
+			// Registrar o nome não está na matriz: é conflito de cadastro para qualquer um.
+			if c.nome == "registrar o coordenador alheio" {
 				quer = c.alheia
 			}
 			if got := codigo(c.f(e.gil)); got != quer {
@@ -247,10 +249,24 @@ func TestOndaAlheiaIgualAInexistente(t *testing.T) {
 	if a, n := alheia.Error(), nada.Error(); strings.Replace(n, "999", "1", -1) != a {
 		t.Fatalf("mensagens diferentes: %q e %q", a, n)
 	}
-	// Uma US numa onda aberta alheia não entra na onda de outro, e o erro não diz onde ela está.
-	_, err := e.s.CriarOnda(e.bia, e.coBia, NovaOnda{Titulo: "x", US: []refs.US{us(t, "alfa/1")}})
-	if codigo(err) != "us_em_outra_onda" || strings.Contains(err.Error(), "onda 1") {
-		t.Fatalf("erro = %v", err)
+	// Uma US numa onda aberta alheia não entra na onda de outro, e o erro só diz que ela está
+	// indisponível: nem o código nem o texto contam que há uma onda.
+	_, criar := e.s.CriarOnda(e.bia, e.coBia, NovaOnda{Titulo: "x", US: []refs.US{us(t, "alfa/1")}})
+	_, somar := e.s.AdicionarUS(e.bia, nil, e.oBia.ID, NovaAdicao{US: []refs.US{us(t, "alfa/1")}})
+	for _, err := range []error{criar, somar} {
+		if codigo(err) != "us_indisponivel" {
+			t.Fatalf("erro = %v", err)
+		}
+		x := output.AsError(err)
+		for _, proibido := range []string{"outra pessoa", "outra onda", "aberta", "onda 1", "dono"} {
+			if strings.Contains(x.Cause+" "+x.Recovery, proibido) {
+				t.Errorf("o erro revela %q: %s (%s)", proibido, x.Cause, x.Recovery)
+			}
+		}
+	}
+	// Quem vê a onda continua sabendo onde a US está.
+	if _, err := e.s.CriarOnda(e.gil, e.coGil, NovaOnda{Titulo: "x", US: []refs.US{us(t, "alfa/1")}}); codigo(err) != "us_em_outra_onda" {
+		t.Fatalf("gerente: %v", err)
 	}
 	// Referência sem projeto não revela as chaves alheias.
 	if _, err := e.s.AdicionarUS(e.bia, nil, e.oBia.ID, NovaAdicao{US: []refs.US{us(t, "beta/1")}}); err != nil {
@@ -428,6 +444,7 @@ func TestCacheDasOndasAlheias(t *testing.T) {
 	e := montarElenco(t)
 	s := e.s
 	const mr = "https://github.com/BasisTI/orq/pull/20"
+	const solta = "https://github.com/BasisTI/orq/pull/99"
 	if _, _, err := s.AdicionarMR(e.ana, nil, us(t, "alfa/1"), mr); err != nil {
 		t.Fatal(err)
 	}
@@ -437,34 +454,50 @@ func TestCacheDasOndasAlheias(t *testing.T) {
 	if err := s.GravarCache(e.ana, FonteTaiga, "alfa/1", ValorTaiga{Titulo: "segredo"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	for _, ctx := range []context.Context{e.bia, e.gil} {
-		if err := s.GravarMR(ctx, mr, ValorMR{Estado: "mesclada"}, nil); err != nil {
-			t.Fatal(err)
+	antes := len(eventos(t, s))
+	// A gravação recusada diz que foi: 403 ao Gerente, 404 à outra Desenvolvedora.
+	gravacoes := map[string]func(context.Context, string, string) error{
+		"GravarMR": func(c context.Context, url, _ string) error {
+			return s.GravarMR(c, url, ValorMR{Estado: "mesclada"}, nil)
+		},
+		"GravarMR com erro": func(c context.Context, url, _ string) error {
+			return s.GravarMR(c, url, ValorMR{}, &Erro{Codigo: "falso"})
+		},
+		"GravarCache MR": func(c context.Context, url, _ string) error {
+			return s.GravarCache(c, FonteMR, url, ValorMR{Estado: "mesclada"}, nil)
+		},
+		"GravarCache Taiga": func(c context.Context, _, chave string) error {
+			return s.GravarCache(c, FonteTaiga, chave, ValorTaiga{Titulo: "falso"}, nil)
+		},
+		"GravarCache Taiga com erro": func(c context.Context, _, chave string) error {
+			return s.GravarCache(c, FonteTaiga, chave, nil, &Erro{Codigo: "falso"})
+		},
+	}
+	for nome, grava := range gravacoes {
+		if got := codigo(grava(e.gil, mr, "alfa/1")); got != CodigoSomenteComunicacao {
+			t.Errorf("%s, Gerente: %q", nome, got)
 		}
+		// Para a Desenvolvedora, a alheia responde como a que não está em onda nenhuma.
+		for _, alvo := range [][2]string{{mr, "alfa/1"}, {solta, "alfa/99"}} {
+			if got := codigo(grava(e.bia, alvo[0], alvo[1])); got != "nao_encontrado" {
+				t.Errorf("%s, Desenvolvedora em %s: %q", nome, alvo[1], got)
+			}
+		}
+	}
+	if n := len(eventos(t, s)); n != antes {
+		t.Fatalf("gravação recusada escreveu no diário: %d → %d", antes, n)
 	}
 	u, err := s.LerUS(e.ana, us(t, "alfa/1"))
 	if err != nil || u.MRs[0].Estado == nil || *u.MRs[0].Estado != "draft" {
 		t.Fatalf("outra pessoa mudou o estado da MR: %+v %v", u.MRs, err)
 	}
-	// O cache genérico também não grava por cima do que é da onda de outra pessoa.
-	for _, ctx := range []context.Context{e.bia, e.gil} {
-		if err := s.GravarCache(ctx, FonteTaiga, "alfa/1", ValorTaiga{Titulo: "falso"}, nil); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.GravarCache(ctx, FonteMR, mr, ValorMR{Estado: "mesclada"}, nil); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.GravarCache(ctx, FonteMR, mr, nil, &Erro{Codigo: "falso"}); err != nil {
-			t.Fatal(err)
-		}
-	}
 	tg, err := s.LerCache(e.ana, FonteTaiga)
-	if err != nil || !strings.Contains(string(tg["alfa/1"].Valor), "segredo") {
-		t.Fatalf("cache do Taiga alheio sobrescrito: %s %v", tg["alfa/1"].Valor, err)
+	if err != nil || !strings.Contains(string(tg["alfa/1"].Valor), "segredo") || tg["alfa/1"].Erro != nil {
+		t.Fatalf("cache do Taiga alheio sobrescrito: %+v %v", tg["alfa/1"], err)
 	}
 	mrs, err := s.LerCache(e.ana, FonteMR)
 	if err != nil || !strings.Contains(string(mrs[mr].Valor), "draft") || mrs[mr].Erro != nil {
-		t.Fatalf("cache da MR alheia sobrescrito: %s %+v %v", mrs[mr].Valor, mrs[mr].Erro, err)
+		t.Fatalf("cache da MR alheia sobrescrito: %+v %v", mrs[mr], err)
 	}
 	for _, f := range []string{FonteMR, FonteTaiga} {
 		if c, err := s.LerCache(e.bia, f); err != nil || len(c) != 0 {

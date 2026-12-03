@@ -214,7 +214,7 @@ func (s *Store) MensagensParaAvisar(ctx context.Context) ([]AvisoMensagem, error
 		}
 		for _, m := range ms {
 			a := AvisoMensagem{Mensagem: m, Coordenador: m.Coordenador}
-			if err := tx.QueryRowContext(ctx, `SELECT pane_id FROM coordenador WHERE nome = ?`, m.Coordenador).Scan(&a.Pane); err != nil && !semLinha(err) {
+			if a.Pane, err = paneDeAviso(ctx, tx, m.OndaID); err != nil {
 				return err
 			}
 			avisos = append(avisos, a)

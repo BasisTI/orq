@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
 )
 
@@ -206,7 +207,7 @@ func (e *Enriquecedor) consultarChaves(ctx context.Context, fonte string, cs []c
 		if err != nil {
 			f := comoFalha(err)
 			r.Erros = append(r.Erros, ErroChave{Chave: c.chave, Erro: *f.cache()})
-			if err := c.gravar(nil, f.cache()); err != nil {
+			if err := gravarOuAnotar(&r, c, nil, f.cache()); err != nil {
 				return r, err
 			}
 			if f.Codigo == ErrAutenticacao {
@@ -225,11 +226,25 @@ func (e *Enriquecedor) consultarChaves(ctx context.Context, fonte string, cs []c
 			}
 			delete(sus, c.ferramenta)
 		}
-		if err := c.gravar(v, nil); err != nil {
+		if err := gravarOuAnotar(&r, c, v, nil); err != nil {
 			return r, err
 		}
 	}
 	return r, nil
+}
+
+// gravarOuAnotar grava a consulta de uma chave. A recusa do servidor por falta de posse (a US ou a
+// MR mudou de dono depois do snapshot) fica no resultado e não interrompe as outras chaves.
+func gravarOuAnotar(r *ResultadoFonte, c consultaChave, valor any, erro *central.Erro) error {
+	err := c.gravar(valor, erro)
+	if err == nil {
+		return nil
+	}
+	if x := output.AsError(err); x.Code == central.CodigoSomenteComunicacao || x.Code == "nao_encontrado" {
+		r.Erros = append(r.Erros, ErroChave{Chave: c.chave, Erro: central.Erro{Codigo: x.Code, Mensagem: x.Cause}})
+		return nil
+	}
+	return err
 }
 
 func (e *Enriquecedor) atualizarMRs(ctx context.Context, snap central.Snapshot, forcar bool) (ResultadoFonte, error) {

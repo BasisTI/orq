@@ -216,32 +216,30 @@ func recortarCache(ctx context.Context, q querier, fonte string, c map[string]Ca
 	return rows.Err()
 }
 
-// mrDeOutro diz se a MR só está ligada a US de ondas de outras pessoas.
-func mrDeOutro(ctx context.Context, q querier, url string) (bool, error) {
+// autorizarCache recusa a gravação do que não é de quem pede: a MR ou, no Taiga, a US
+// ("projeto/ref"). O Gerente, que vê a onda alheia, recebe somente_comunicacao; o Desenvolvedor,
+// nao_encontrado, o mesmo da chave que não está em onda nenhuma, para não revelar a diferença. A
+// chave ligada também a uma onda própria se grava. O cache do Herdr é o estado dos panes.
+func autorizarCache(ctx context.Context, q querier, fonte, chave string) error {
 	u, ok := UsuarioDoContexto(ctx)
-	if !ok {
-		return false, nil
+	if !ok || (fonte != FonteMR && fonte != FonteTaiga) {
+		return nil
+	}
+	consulta, alvo := `SELECT COUNT(*), COUNT(*) FILTER (WHERE onda.dono_id = ?) FROM mr JOIN us ON us.projeto = mr.projeto AND us.ref = mr.ref JOIN onda ON onda.id = us.onda_id WHERE mr.url = ?`, "a MR "+chave
+	if fonte == FonteTaiga {
+		consulta, alvo = `SELECT COUNT(*), COUNT(*) FILTER (WHERE onda.dono_id = ?) FROM us JOIN onda ON onda.id = us.onda_id WHERE us.projeto || '/' || us.ref = ?`, "a US "+chave
 	}
 	var total, minhas int
-	err := q.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE onda.dono_id = ?) FROM mr JOIN us ON us.projeto = mr.projeto AND us.ref = mr.ref JOIN onda ON onda.id = us.onda_id WHERE mr.url = ?`, u.ID, url).Scan(&total, &minhas)
-	return total > 0 && minhas == 0, err
-}
-
-// cacheDeOutro diz se a chave é de onda de outra pessoa: a MR ou, no Taiga, a US ("projeto/ref").
-// O cache do Herdr é o estado dos panes, não de uma onda.
-func cacheDeOutro(ctx context.Context, q querier, fonte, chave string) (bool, error) {
-	u, ok := UsuarioDoContexto(ctx)
-	switch {
-	case !ok:
-		return false, nil
-	case fonte == FonteMR:
-		return mrDeOutro(ctx, q, chave)
-	case fonte != FonteTaiga:
-		return false, nil
+	if err := q.QueryRowContext(ctx, consulta, u.ID, chave).Scan(&total, &minhas); err != nil {
+		return err
 	}
-	var outro bool
-	err := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM us JOIN onda ON onda.id = us.onda_id WHERE us.projeto || '/' || us.ref = ? AND onda.dono_id IS DISTINCT FROM ?)`, chave, u.ID).Scan(&outro)
-	return outro, err
+	switch {
+	case minhas > 0 || u.Gerente && total == 0:
+		return nil
+	case u.Gerente:
+		return somenteComunicacao(alvo)
+	}
+	return naoEncontrado(alvo+" não está em nenhuma onda", "")
 }
 
 // GravarCache registra uma consulta. Com erro, o valor anterior fica (é o último valor bom);
@@ -249,8 +247,7 @@ func cacheDeOutro(ctx context.Context, q querier, fonte, chave string) (bool, er
 // evento.
 func (s *Store) GravarCache(ctx context.Context, fonte, chave string, valor any, erro *Erro) error {
 	return s.escrever(ctx, func(tx *tx) error {
-		// Como em GravarMR: sobre o que é de outra pessoa, nada, sem erro.
-		if outro, err := cacheDeOutro(ctx, tx, fonte, chave); err != nil || outro {
+		if err := autorizarCache(ctx, tx, fonte, chave); err != nil {
 			return err
 		}
 		return s.gravarCache(ctx, tx, fonte, chave, valor, erro)
@@ -281,8 +278,8 @@ func (s *Store) gravarCache(ctx context.Context, tx *tx, fonte, chave string, va
 // mudança de estado é da Central: cada US com a MR ganha um evento mr.estado.
 func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *Erro) error {
 	return s.escrever(ctx, func(tx *tx) error {
-		// O estado de uma MR é estado da onda: quem não a tem não o muda. É cache: sem erro, nada.
-		if outro, err := mrDeOutro(ctx, tx, url); err != nil || outro {
+		// O estado de uma MR é estado da onda: quem não a tem não o muda.
+		if err := autorizarCache(ctx, tx, FonteMR, url); err != nil {
 			return err
 		}
 		if erro != nil {
