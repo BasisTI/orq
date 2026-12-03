@@ -56,7 +56,7 @@
 {{define "onda-barra"}}<summary class="onda-sum" id="{{.BarraID}}"{{if .Oob}} hx-swap-oob="true"{{end}}>
 {{template "chev"}}
 <span class="onda-titulo" title="{{.Titulo}}"><b class="onda-id">#{{.ID}}</b> <span class="onda-nome">{{.Titulo}}</span></span>
-<span class="onda-coord"><span class="coord">{{template "ic" "user"}}{{.Coordenador}}</span><span class="projs">{{range .Projetos}}{{template "proj" .}}{{end}}</span></span>
+<span class="onda-coord"><span class="coord">{{template "ic" "user"}}{{.Coordenador}}</span>{{if .Dono}}<span class="selo selo-neutro selo-dono" title="dono da onda">{{.Dono}}</span>{{end}}<span class="projs">{{range .Projetos}}{{template "proj" .}}{{end}}</span></span>
 <span class="onda-lim" title="até onde a onda vai · ordem das US">{{.Limite}}</span>
 <span class="prog" title="US prontas / total"><b>{{.Feitas}}/{{.Total}}</b><progress class="progress progress-primary prog-bar" value="{{.Feitas}}" max="{{.MaxProg}}" aria-label="{{.Feitas}} de {{.Total}} US prontas"></progress></span>
 <span class="onda-sinais">{{range .Sinais}}{{template "sel" .}}{{end}}</span>
@@ -132,6 +132,7 @@
 <div class="colunas"><div class="principal">
 {{template "situacao" .Situacao}}
 <div id="aviso-lista" class="aviso-lista" role="status"></div>
+{{if .Donos}}<nav class="filtro-dono" aria-label="Filtro por usuário"><span class="filtro-rot">Usuário</span>{{range .Donos}}<a class="btn btn-sm{{if .Atual}} btn-primary{{end}}" href="{{.Href}}"{{if .Atual}} aria-current="true"{{end}}>{{.Rotulo}}</a>{{end}}</nav>{{end}}
 {{if .Ondas}}
 <h1 class="t-pagina">{{.H1}}</h1>
 <p class="ordem-nota">Ordenadas pelo que pede atenção: pendência esperando você, pipeline que falhou, MR pronta.</p>

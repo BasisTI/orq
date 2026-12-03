@@ -384,6 +384,10 @@ details[open] > summary .chev { rotate: 90deg; }
 .filtros .btn { grid-column: 1 / -1; }
 @media (min-width: 760px) { .filtros { grid-template-columns: 11rem 11rem minmax(0, 1fr) auto; } .filtros .filtro:last-of-type, .filtros .btn { grid-column: auto; } }
 .filtro { display: grid; gap: .25rem; }
+/* O filtro por usuário, só do Gerente: o quarto select das pendências e a fileira de endereços da aba Todos. */
+.filtros-dono .filtro:first-of-type { grid-column: 1 / -1; }
+@media (min-width: 760px) { .filtros.filtros-dono { grid-template-columns: 10rem 10rem 10rem minmax(0, 1fr) auto; } .filtros-dono .filtro:first-of-type { grid-column: auto; } }
+.filtro-dono { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: .5rem 0 0; }
 .filtro-rot { font-size: .88rem; font-weight: 700; color: #2B3A48; }
 
 /* ---------- detalhe da pendência ---------- */

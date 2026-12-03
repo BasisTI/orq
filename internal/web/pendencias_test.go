@@ -207,7 +207,7 @@ func TestCascataOpcoesDoSnapshot(t *testing.T) {
 		{FiltroPend{Onda: "x"}, "p,q", "a,b", "1,2,3", true},
 	}
 	for _, k := range casos {
-		c := opcoesCascata(snap, k.f)
+		c := opcoesCascata(snap, k.f, false)
 		if valores(c.Projetos) != k.projetos || valores(c.Coords) != k.coords || valores(c.Ondas) != k.ondas || c.Normalizado != k.norm {
 			t.Errorf("%+v: projetos %s coords %s ondas %s norm %v; quer %s / %s / %s / %v", k.f, valores(c.Projetos), valores(c.Coords), valores(c.Ondas), c.Normalizado, k.projetos, k.coords, k.ondas, k.norm)
 		}
@@ -218,7 +218,7 @@ func TestCascataOpcoesDoSnapshot(t *testing.T) {
 	for _, p := range brutos {
 		for _, co := range brutos {
 			for _, o := range brutos {
-				r := opcoesCascata(snap, FiltroPend{Projeto: p, Coord: co, Onda: o})
+				r := opcoesCascata(snap, FiltroPend{Projeto: p, Coord: co, Onda: o}, false)
 				f := r.Filtro
 				if f.Onda != "" && !contemOpcao(r.Ondas, f.Onda) || f.Coord != "" && !contemOpcao(r.Coords, f.Coord) || f.Projeto != "" && !contemOpcao(r.Projetos, f.Projeto) {
 					t.Fatalf("%q/%q/%q → %+v não está nas próprias opções", p, co, o, f)
@@ -242,7 +242,7 @@ func TestCascataOpcoesDoSnapshot(t *testing.T) {
 						t.Fatalf("%q/%q/%q → %+v é uma combinação impossível", p, co, o, f)
 					}
 				}
-				if again := opcoesCascata(snap, f); again.Normalizado || again.Filtro != f {
+				if again := opcoesCascata(snap, f, false); again.Normalizado || again.Filtro != f {
 					t.Fatalf("%+v não é ponto fixo: %+v", f, again)
 				}
 			}

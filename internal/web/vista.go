@@ -19,9 +19,12 @@ import (
 // relógio. O que o modelo desenha está todo aqui, em texto puro; o escape é do html/template e
 // nenhum campo é template.HTML.
 
-// Filtro é o que a rota pede da Central. Projeto vazio é a aba Todos.
+// Filtro é o que a rota pede da Central. Projeto vazio é a aba Todos. Usuario é o dono pedido na
+// aba Todos e só vale para o Gerente.
 type Filtro struct {
 	Projeto string
+	Usuario string
+	Gerente bool
 }
 
 // Selo é uma pílula com texto sempre; Icone é o nome de um símbolo do sprite (vazio: sem ícone).
@@ -261,6 +264,8 @@ func vistaMsgs(ms []central.Mensagem) []MsgVista {
 
 // OndaVista é a barra e o corpo de uma onda.
 type OndaVista struct {
+	// Dono é o nome do usuário dono da onda.
+	Dono                     string
 	ID                       int64
 	Anchor, BarraID          string
 	Titulo                   string
@@ -323,6 +328,10 @@ type Central struct {
 	Coordenadores []string
 	// ProjetoSemOnda: a aba de projeto pedida não tem onda aberta (a rota responde 404).
 	ProjetoSemOnda bool
+	// Donos é o filtro por usuário, só do Gerente e só na aba Todos. Normalizado: o usuário pedido
+	// não vale (não é dono de onda aberta, ou quem pede não tem o filtro).
+	Donos       []LinkDono
+	Normalizado bool
 }
 
 func plural(n int, um, varios string) string {
@@ -344,11 +353,19 @@ func vistaCentral(snap central.Snapshot, agora time.Time, f Filtro) Central {
 		c.H1 = "Ondas com US de " + f.Projeto
 	}
 
+	donos := donosDe(snap)
+	if f.Usuario != "" && (!f.Gerente || f.Projeto != "" || !temDono(donos, f.Usuario)) {
+		f.Usuario, c.Normalizado = "", true
+	}
+	if f.Gerente && f.Projeto == "" {
+		c.Donos = linksDeDono(donos, f.Usuario)
+	}
+
 	tons := tonsDe(snap)
 	esperam := esperamPorOnda(snap)
 	for _, co := range snap.Coordenadores {
 		for _, o := range co.Ondas {
-			if o.EncerradaEm != nil {
+			if o.EncerradaEm != nil || f.Usuario != "" && !doDono(o, f.Usuario) {
 				continue
 			}
 			ov := vistaOnda(o, esperam[o.ID], tons, agora)
@@ -366,6 +383,11 @@ func vistaCentral(snap central.Snapshot, agora time.Time, f Filtro) Central {
 	})
 	c.ProjetoSemOnda = f.Projeto != "" && len(c.Ondas) == 0
 	c.Situacao = vistaSituacao(c.Ondas, snap, agora)
+	for i := range c.Situacao.Itens {
+		if c.Situacao.Itens[i].Href == "/pendencias" {
+			c.Situacao.Itens[i].Href = urlDoDono("/pendencias", f.Usuario)
+		}
+	}
 	c.Fontes = fontesDe(snap, agora)
 	c.Hash = hashLista(c.Ondas, c.Abas)
 	for _, co := range snap.Coordenadores {
@@ -554,7 +576,8 @@ func frescorEm(agora time.Time, fonte string, atualizadoEm *string, erro *centra
 func vistaOnda(o central.Onda, esperam int, tons map[string]int, agora time.Time) OndaVista {
 	id := strconv.FormatInt(o.ID, 10)
 	ov := OndaVista{
-		ID: o.ID, Anchor: "onda-" + id, BarraID: "onda-" + id + "-barra", Titulo: o.Titulo, Coordenador: o.Coordenador,
+		Dono: nomeDono(o.Dono),
+		ID:   o.ID, Anchor: "onda-" + id, BarraID: "onda-" + id + "-barra", Titulo: o.Titulo, Coordenador: o.Coordenador,
 		Limite: "até " + o.AutorizacaoAte + " · " + o.Ordem, Href: "/onda/" + id, Total: len(o.US), Esperam: esperam,
 		Msgs: vistaMsgs(o.Mensagens), MsgsQtd: len(o.Mensagens), LimiteMsg: LimiteTexto,
 	}

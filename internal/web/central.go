@@ -61,7 +61,7 @@ type usVista struct {
 type ondaVista struct {
 	ID                   int64
 	Href, Titulo, Ate    string
-	Ordem                string
+	Ordem, Dono          string
 	Concluida, Encerrada bool
 	Feitas               int
 	US                   []usVista
@@ -100,7 +100,7 @@ func (s *Servidor) vistaCoords(snap central.Snapshot) []coordVista {
 		cv := coordVista{Nome: c.Nome, Ondas: []ondaVista{}}
 		cv.Agente, cv.AgenteVencido = s.agente(c.Herdr)
 		for _, o := range c.Ondas {
-			ov := ondaVista{ID: o.ID, Href: "/onda/" + strconv.FormatInt(o.ID, 10), Titulo: o.Titulo, Ate: rotuloAte[o.AutorizacaoAte], Ordem: o.Ordem, Encerrada: o.EncerradaEm != nil}
+			ov := ondaVista{Dono: nomeDono(o.Dono), ID: o.ID, Href: "/onda/" + strconv.FormatInt(o.ID, 10), Titulo: o.Titulo, Ate: rotuloAte[o.AutorizacaoAte], Ordem: o.Ordem, Encerrada: o.EncerradaEm != nil}
 			if ov.Ate == "" {
 				ov.Ate = o.AutorizacaoAte
 			}

@@ -72,7 +72,7 @@ func (s *Servidor) pendencias(w http.ResponseWriter, r *http.Request) {
 		s.falha(w, r, err, "/")
 		return
 	}
-	v := vistaPendencias(snap, s.agora(), filtroDe(r.URL.Query()))
+	v := vistaPendencias(snap, s.agora(), filtroDe(r.URL.Query()), ehGerente(r))
 	w.Header().Add("Vary", "HX-Request, HX-History-Restore-Request")
 	if !ehFragmento(r) {
 		// Valor impossível na URL (onda encerrada, link velho, endereço à mão): a lista abre sem ele.
@@ -100,8 +100,8 @@ func (s *Servidor) pendencias(w http.ResponseWriter, r *http.Request) {
 // vivoPendencias é o /vivo da aba Pendências (spec §6): só as contagens das abas, a idade dos
 // dados e, se a lista é a que a página tem, os contadores dos grupos. Se a lista mudou (pendência
 // nova, resolvida, onda nova), nada é inserido nem movido: a resposta traz o aviso.
-func (s *Servidor) vivoPendencias(w http.ResponseWriter, snap central.Snapshot, q url.Values, aba AbaAtual) {
-	v := vistaPendencias(snap, s.agora(), filtroDe(aba.Query))
+func (s *Servidor) vivoPendencias(w http.ResponseWriter, snap central.Snapshot, q url.Values, aba AbaAtual, gerente bool) {
+	v := vistaPendencias(snap, s.agora(), filtroDe(aba.Query), gerente)
 	abas := conjunto(q.Get("a"))
 	var as []Aba
 	for _, a := range v.Abas {
@@ -246,7 +246,7 @@ func (s *Servidor) respostaFragmento(w http.ResponseWriter, r *http.Request, p c
 	case err != nil:
 	case aba.Tipo == abaDeTodos || aba.Tipo == abaDeProjeto:
 		// Contagem do servidor, idempotente: serve também à troca de resposta.
-		c := vistaCentral(snap, agora, Filtro{Projeto: aba.Projeto})
+		c := vistaCentral(snap, agora, filtroDaAba(aba, ehGerente(r)))
 		d.AbaPend = abaPendencias(c.Abas)
 		c.Situacao.Oob = true
 		d.Situacao = &c.Situacao
@@ -265,7 +265,7 @@ func (s *Servidor) respostaFragmento(w http.ResponseWriter, r *http.Request, p c
 			}
 		}
 	case aba.Tipo == abaDePend:
-		v := vistaPendencias(snap, agora, filtroDe(aba.Query))
+		v := vistaPendencias(snap, agora, filtroDe(aba.Query), ehGerente(r))
 		d.AbaPend = abaPendencias(v.Abas)
 		// Quem decide se o item muda de grupo é a página que fez o pedido (a composição que ela
 		// mandou), não o banco: a versão da resposta não diz em que grupo o item está na tela.
