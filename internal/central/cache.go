@@ -227,11 +227,34 @@ func mrDeOutro(ctx context.Context, q querier, url string) (bool, error) {
 	return total > 0 && minhas == 0, err
 }
 
+// cacheDeOutro diz se a chave é de onda de outra pessoa: a MR ou, no Taiga, a US ("projeto/ref").
+// O cache do Herdr é o estado dos panes, não de uma onda.
+func cacheDeOutro(ctx context.Context, q querier, fonte, chave string) (bool, error) {
+	u, ok := UsuarioDoContexto(ctx)
+	switch {
+	case !ok:
+		return false, nil
+	case fonte == FonteMR:
+		return mrDeOutro(ctx, q, chave)
+	case fonte != FonteTaiga:
+		return false, nil
+	}
+	var outro bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM us JOIN onda ON onda.id = us.onda_id WHERE us.projeto || '/' || us.ref = ? AND onda.dono_id IS DISTINCT FROM ?)`, chave, u.ID).Scan(&outro)
+	return outro, err
+}
+
 // GravarCache registra uma consulta. Com erro, o valor anterior fica (é o último valor bom);
 // sem erro, valor substitui o anterior e o erro some. Cache não é estado da Central e não gera
 // evento.
 func (s *Store) GravarCache(ctx context.Context, fonte, chave string, valor any, erro *Erro) error {
-	return s.escrever(ctx, func(tx *tx) error { return s.gravarCache(ctx, tx, fonte, chave, valor, erro) })
+	return s.escrever(ctx, func(tx *tx) error {
+		// Como em GravarMR: sobre o que é de outra pessoa, nada, sem erro.
+		if outro, err := cacheDeOutro(ctx, tx, fonte, chave); err != nil || outro {
+			return err
+		}
+		return s.gravarCache(ctx, tx, fonte, chave, valor, erro)
+	})
 }
 
 func (s *Store) gravarCache(ctx context.Context, tx *tx, fonte, chave string, valor any, erro *Erro) error {

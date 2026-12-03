@@ -446,6 +446,26 @@ func TestCacheDasOndasAlheias(t *testing.T) {
 	if err != nil || u.MRs[0].Estado == nil || *u.MRs[0].Estado != "draft" {
 		t.Fatalf("outra pessoa mudou o estado da MR: %+v %v", u.MRs, err)
 	}
+	// O cache genérico também não grava por cima do que é da onda de outra pessoa.
+	for _, ctx := range []context.Context{e.bia, e.gil} {
+		if err := s.GravarCache(ctx, FonteTaiga, "alfa/1", ValorTaiga{Titulo: "falso"}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.GravarCache(ctx, FonteMR, mr, ValorMR{Estado: "mesclada"}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.GravarCache(ctx, FonteMR, mr, nil, &Erro{Codigo: "falso"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tg, err := s.LerCache(e.ana, FonteTaiga)
+	if err != nil || !strings.Contains(string(tg["alfa/1"].Valor), "segredo") {
+		t.Fatalf("cache do Taiga alheio sobrescrito: %s %v", tg["alfa/1"].Valor, err)
+	}
+	mrs, err := s.LerCache(e.ana, FonteMR)
+	if err != nil || !strings.Contains(string(mrs[mr].Valor), "draft") || mrs[mr].Erro != nil {
+		t.Fatalf("cache da MR alheia sobrescrito: %s %+v %v", mrs[mr].Valor, mrs[mr].Erro, err)
+	}
 	for _, f := range []string{FonteMR, FonteTaiga} {
 		if c, err := s.LerCache(e.bia, f); err != nil || len(c) != 0 {
 			t.Errorf("cache %s alheio: %v %v", f, c, err)

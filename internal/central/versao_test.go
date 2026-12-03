@@ -88,7 +88,7 @@ func TestMigrationGravaOMinimo(t *testing.T) {
 	}
 	defer s.Close()
 	e, err := s.Versoes(ctx)
-	if err != nil || e.Banco != Schema() || e.LeitorMinimo != 14 || e.EscritorMinimo != 16 || e.Binario != Schema() {
+	if err != nil || e.Banco != Schema() || e.LeitorMinimo != 16 || e.EscritorMinimo != 16 || e.Binario != Schema() {
 		t.Fatalf("estado = %+v, %v", e, err)
 	}
 	// Sem a diretiva, a migration vale o próprio número: só abre quem a tem.

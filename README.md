@@ -177,7 +177,7 @@ Quem tem o *client role* `orq-gerente` é **Gerente**; os demais são **Desenvol
 
 Nas próprias ondas o Gerente é como um Desenvolvedor. Na resposta e na mensagem, `respondida_por` e `enviada_por` dizem quem agiu; o aviso vai ao coordenador da onda, na máquina do dono. O `orq daemon`, a limpeza e o `orq central abrir` só tratam as ondas do próprio usuário, mesmo as do Gerente.
 
-Nome de coordenador é único na Central: com onda aberta de outra pessoa, ele não pode ser registrado nem receber ondas (`coordenador_de_outro_usuario`); use outro nome. Uma US de onda aberta alheia não entra na sua; a de uma onda já encerrada entra e passa a seguir o novo dono.
+Nome de coordenador é único na Central: com onda aberta de outra pessoa, ele não pode ser registrado nem receber ondas (`coordenador_de_outro_usuario`); use outro nome. Uma US de onda aberta alheia não entra na sua; a de uma onda já encerrada entra e passa a seguir o novo dono, **com o histórico**: as pendências e respostas, a spec e os links públicos dela passam a ele, e o dono anterior deixa de vê-los.
 
 Na web, cada onda mostra o selo do dono, e o Gerente filtra por usuário em **Todos** (`/?usuario=<sub>`) e **Pendências** (`/pendencias?usuario=<sub>`). O `orq tui` mostra o dono (`@nome`) quando a tela tem ondas de mais de um.
 
