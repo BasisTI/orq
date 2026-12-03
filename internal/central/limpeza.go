@@ -21,7 +21,7 @@ func (s *Store) LocalizarUS(ctx context.Context, coord *Coordenador, ref refs.US
 	var alvo usAlvo
 	err := s.ler(ctx, func(tx *tx) error {
 		var err error
-		alvo, err = resolverUS(ctx, tx, ref, coord)
+		alvo, err = operarUS(ctx, tx, ref, coord)
 		return err
 	})
 	if err != nil {
@@ -58,7 +58,7 @@ func (s *Store) RegistrarExternos(ctx context.Context, coord *Coordenador, u ref
 		}
 	}
 	return s.escrever(ctx, func(tx *tx) error {
-		alvo, err := resolverUS(ctx, tx, u, coord)
+		alvo, err := operarUS(ctx, tx, u, coord)
 		if err != nil {
 			return err
 		}
@@ -85,11 +85,11 @@ func (s *Store) RegistrarExternosOnda(ctx context.Context, ondaID int64, es []Ev
 		}
 	}
 	return s.escrever(ctx, func(tx *tx) error {
+		if err := operarOnda(ctx, tx, ondaID); err != nil {
+			return err
+		}
 		var dono string
 		if err := tx.QueryRowContext(ctx, `SELECT coordenador FROM onda WHERE id = ?`, ondaID).Scan(&dono); err != nil {
-			if semLinha(err) {
-				return naoEncontrado(fmt.Sprintf("onda %d não existe", ondaID), "")
-			}
 			return err
 		}
 		if ja, err := loteGravado(ctx, tx, es, `onda_id = ?`, ondaID); ja || err != nil {

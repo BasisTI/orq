@@ -186,7 +186,7 @@ func TestRespondidaPorEhOUsuarioDoContexto(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	o, err := st.CriarOnda(ctx, co, NovaOnda{Titulo: "o", US: []refs.US{{Projeto: "orq", Ref: 1}}})
+	o, err := st.CriarOnda(ComUsuario(ctx, u), co, NovaOnda{Titulo: "o", US: []refs.US{{Projeto: "orq", Ref: 1}}})
 	if err != nil {
 		t.Fatal(err)
 	}

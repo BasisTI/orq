@@ -323,7 +323,7 @@ func (i *Importador) shaDaValidacao(ctx context.Context, l local) (sha string, r
 // problemaDoArquivo separa o que é culpa do arquivo (US que não existe, onda encerrada, opção
 // inválida) do que é do ambiente (banco ocupado, versão do banco): este tenta de novo depois.
 func problemaDoArquivo(e *output.Error) bool {
-	return e.Exit == output.ExitUsage || e.Exit == output.ExitNotFound || e.Code == "onda_encerrada"
+	return e.Exit == output.ExitUsage || e.Exit == output.ExitNotFound || e.Code == "onda_encerrada" || e.Code == central.CodigoSomenteComunicacao
 }
 
 func recoveryDe(e *output.Error) string {

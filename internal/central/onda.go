@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
 )
 
@@ -31,13 +32,15 @@ type Onda struct {
 	// Nome é o nome da onda no pane do coordenador: o gravado em `orq onda criar --nome` ou, nas
 	// ondas antigas, o início do título quando é um nome válido. Vazio quando não há nenhum dos
 	// dois: o orq não renomeia o pane por essa onda.
-	Nome           string     `json:"nome"`
-	AutorizacaoAte string     `json:"autorizacao_ate"`
-	Ordem          string     `json:"ordem"`
-	CriadaEm       string     `json:"criada_em"`
-	EncerradaEm    *string    `json:"encerrada_em"`
-	US             []US       `json:"us"`
-	Mensagens      []Mensagem `json:"mensagens"`
+	Nome           string  `json:"nome"`
+	AutorizacaoAte string  `json:"autorizacao_ate"`
+	Ordem          string  `json:"ordem"`
+	CriadaEm       string  `json:"criada_em"`
+	EncerradaEm    *string `json:"encerrada_em"`
+	// Dono é quem criou a onda; nulo só em onda anterior aos usuários.
+	Dono      *Usuario   `json:"dono"`
+	US        []US       `json:"us"`
+	Mensagens []Mensagem `json:"mensagens"`
 }
 
 // NovaOnda são os dados de `orq onda criar`.
@@ -81,7 +84,7 @@ func (s *Store) PanesEsperados(ctx context.Context) ([]PaneEsperado, error) {
 	var out []PaneEsperado
 	err := s.ler(ctx, func(tx *tx) error {
 		var err error
-		out, err = panesEsperados(ctx, tx, "")
+		out, err = panesEsperados(soProprias(ctx), tx, "")
 		return err
 	})
 	return out, err
@@ -93,7 +96,7 @@ func (s *Store) PaneEsperadoDe(ctx context.Context, coord string) (*PaneEsperado
 	var out []PaneEsperado
 	err := s.ler(ctx, func(tx *tx) error {
 		var err error
-		out, err = panesEsperados(ctx, tx, coord)
+		out, err = panesEsperados(soProprias(ctx), tx, coord)
 		return err
 	})
 	if err != nil || len(out) == 0 {
@@ -115,7 +118,8 @@ func panesEsperados(ctx context.Context, q querier, coord string) ([]PaneEsperad
 		var id int64
 		var nome *string
 		var titulo string
-		err := q.QueryRowContext(ctx, `SELECT id, nome, titulo FROM onda WHERE coordenador = ? AND encerrada_em IS NULL ORDER BY id DESC LIMIT 1`, c.Nome).Scan(&id, &nome, &titulo)
+		filtro, extra := condicaoDono(ctx, "dono_id")
+		err := q.QueryRowContext(ctx, `SELECT id, nome, titulo FROM onda WHERE coordenador = ? AND encerrada_em IS NULL`+filtro+` ORDER BY id DESC LIMIT 1`, append([]any{c.Nome}, extra...)...).Scan(&id, &nome, &titulo)
 		if semLinha(err) {
 			continue
 		}
@@ -215,9 +219,17 @@ func (s *Store) CriarOnda(ctx context.Context, coord Coordenador, n NovaOnda) (O
 
 	var id int64
 	err := s.escrever(ctx, func(tx *tx) error {
+		quem, _ := UsuarioDoContexto(ctx)
+		if err := coordenadorLivre(ctx, tx, coord.Nome); err != nil {
+			// Criar onda por ele é operar no que é de outra pessoa: ao Gerente, o 403 da matriz.
+			if quem.Gerente && output.AsError(err).Code == codigoCoordenadorAlheio {
+				return somenteComunicacao("o coordenador " + coord.Nome + ", que conduz uma onda aberta de outra pessoa")
+			}
+			return err
+		}
 		agora := s.agora()
-		if err := tx.QueryRowContext(ctx, `INSERT INTO onda (coordenador, titulo, nome, autorizacao_ate, ordem, criada_em) VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
-			coord.Nome, titulo, nulo(nome), ate, ordem, agora).Scan(&id); err != nil {
+		if err := tx.QueryRowContext(ctx, `INSERT INTO onda (coordenador, titulo, nome, autorizacao_ate, ordem, criada_em, dono_id) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+			coord.Nome, titulo, nulo(nome), ate, ordem, agora, nulo(quem.ID)).Scan(&id); err != nil {
 			return err
 		}
 		chaves := make([]string, len(lista))
@@ -271,7 +283,8 @@ func (s *Store) CriarOnda(ctx context.Context, coord Coordenador, n NovaOnda) (O
 // colocarUS põe a US na onda `id` (limite `ate`), na posição dada. US nova entra em wait; a de
 // onda encerrada muda de onda (movida diz de qual) e perde as dependências antigas, guardando o
 // status se o limite é o mesmo e voltando a wait, com o evento devolvido em reinicio, se é outro.
-// A de onda aberta é recusada com us_em_outra_onda, e a que já está nesta onda, com us_ja_na_onda.
+// A de onda aberta é recusada com us_em_outra_onda (us_indisponivel para quem não vê aquela onda),
+// e a que já está nesta onda, com us_ja_na_onda.
 func (s *Store) colocarUS(ctx context.Context, tx *tx, coord string, id int64, ate string, u refs.US, posicao int, agora string) (movida string, reinicio *evento, err error) {
 	var ondaAtual int64
 	var encerrada *string
@@ -285,6 +298,11 @@ func (s *Store) colocarUS(ctx context.Context, tx *tx, coord string, id int64, a
 	case encerrada == nil && ondaAtual == id:
 		err = conflito("us_ja_na_onda", fmt.Sprintf("%s já está na onda %d", u.Chave(), id), "")
 	case encerrada == nil:
+		// Quem não vê a onda onde a US está só fica sabendo que ela não está disponível.
+		if _, errVer := verOndaID(ctx, tx, ondaAtual); errVer != nil {
+			err = conflito("us_indisponivel", u.Chave()+" não está disponível para esta onda", "tire "+u.Chave()+" da lista")
+			break
+		}
 		err = conflito("us_em_outra_onda", fmt.Sprintf("%s já está na onda %d, aberta", u.Chave(), ondaAtual), fmt.Sprintf("encerre a onda %d ou tire %s da lista", ondaAtual, u.Chave()))
 	default:
 		movida = fmt.Sprintf("%s (da onda %d)", u.Chave(), ondaAtual)
@@ -320,12 +338,12 @@ func (s *Store) AdicionarUS(ctx context.Context, coord *Coordenador, id int64, n
 		return Onda{}, uso("nenhuma US para adicionar", "passe as refs: orq onda adicionar <id> 215 216")
 	}
 	err := s.escrever(ctx, func(tx *tx) error {
+		if err := operarOnda(ctx, tx, id); err != nil {
+			return err
+		}
 		var dono, ate string
 		var encerrada *string
 		err := tx.QueryRowContext(ctx, `SELECT coordenador, autorizacao_ate, encerrada_em FROM onda WHERE id = ?`, id).Scan(&dono, &ate, &encerrada)
-		if semLinha(err) {
-			return naoEncontrado(fmt.Sprintf("onda %d não existe", id), "veja as ondas com orq onda list")
-		}
 		if err != nil {
 			return err
 		}
@@ -497,7 +515,7 @@ func (s *Store) VerOnda(ctx context.Context, id int64) (Onda, error) {
 			return err
 		}
 		if len(os) == 0 {
-			return naoEncontrado(fmt.Sprintf("onda %d não existe", id), "veja as ondas com orq onda list")
+			return ondaNaoEncontrada(id)
 		}
 		o = os[0]
 		return nil
@@ -561,12 +579,12 @@ func (s *Store) ListarOndas(ctx context.Context, f FiltroOndas) ([]Onda, error) 
 // EncerrarOnda marca a onda como encerrada; as US ficam como estão.
 func (s *Store) EncerrarOnda(ctx context.Context, coord string, id int64) (Onda, error) {
 	err := s.escrever(ctx, func(tx *tx) error {
+		if err := operarOnda(ctx, tx, id); err != nil {
+			return err
+		}
 		var encerrada *string
 		var dono string
 		err := tx.QueryRowContext(ctx, `SELECT coordenador, encerrada_em FROM onda WHERE id = ?`, id).Scan(&dono, &encerrada)
-		if semLinha(err) {
-			return naoEncontrado(fmt.Sprintf("onda %d não existe", id), "veja as ondas com orq onda list")
-		}
 		if err != nil {
 			return err
 		}
@@ -591,12 +609,15 @@ func (s *Store) EncerrarOnda(ctx context.Context, coord string, id int64) (Onda,
 // encerrada. O `orq onda encerrar` manual segue incondicional (EncerrarOnda).
 func (s *Store) EncerrarOndaSePronta(ctx context.Context, coord string, id int64) (encerrada bool, err error) {
 	err = s.escrever(ctx, func(tx *tx) error {
+		if err := operarOnda(ctx, tx, id); err != nil {
+			return err
+		}
 		os, err := carregarOndas(ctx, tx, `WHERE id = ?`, id)
 		if err != nil {
 			return err
 		}
 		if len(os) == 0 {
-			return naoEncontrado(fmt.Sprintf("onda %d não existe", id), "veja as ondas com orq onda list")
+			return ondaNaoEncontrada(id)
 		}
 		if e := EncerramentoDe(os[0]); e == nil || !e.Pronta {
 			return nil
@@ -768,19 +789,25 @@ func proxima(o Onda) Proxima {
 }
 
 func carregarOndas(ctx context.Context, q querier, clause string, args ...any) ([]Onda, error) {
-	rows, err := q.QueryContext(ctx, `SELECT id, coordenador, titulo, nome, autorizacao_ate, ordem, criada_em, encerrada_em FROM onda `+clause+` ORDER BY id`, args...)
+	// O recorte de quem pede vale em toda leitura de ondas.
+	filtro, extra := condicaoDono(ctx, "o.dono_id")
+	rows, err := q.QueryContext(ctx, `SELECT o.id, o.coordenador, o.titulo, o.nome, o.autorizacao_ate, o.ordem, o.criada_em, o.encerrada_em, u.id, u.nome
+		FROM (SELECT * FROM onda `+clause+`) o LEFT JOIN usuario u ON u.id = o.dono_id WHERE TRUE`+filtro+` ORDER BY o.id`, append(args, extra...)...)
 	if err != nil {
 		return nil, err
 	}
 	os := []Onda{}
 	for rows.Next() {
 		var o Onda
-		var nome *string
-		if err := rows.Scan(&o.ID, &o.Coordenador, &o.Titulo, &nome, &o.AutorizacaoAte, &o.Ordem, &o.CriadaEm, &o.EncerradaEm); err != nil {
+		var nome, donoID, donoNome *string
+		if err := rows.Scan(&o.ID, &o.Coordenador, &o.Titulo, &nome, &o.AutorizacaoAte, &o.Ordem, &o.CriadaEm, &o.EncerradaEm, &donoID, &donoNome); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		o.Nome = nomeEfetivo(nome, o.Titulo)
+		if donoID != nil {
+			o.Dono = &Usuario{ID: *donoID, Nome: *donoNome}
+		}
 		os = append(os, o)
 	}
 	if err := rows.Close(); err != nil {

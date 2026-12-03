@@ -169,7 +169,7 @@ func (a *App) abrirCentral(ctx context.Context, nome string, focar bool) (Result
 	if err != nil {
 		return r, err
 	}
-	snap, err := st.Snapshot(ctx, false)
+	snap, err := st.SnapshotProprio(ctx, false)
 	if err != nil {
 		return r, err
 	}

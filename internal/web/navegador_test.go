@@ -186,7 +186,7 @@ func controle(t *testing.T, st *central.Store) string {
 	mux.HandleFunc("/nova-onda", func(w http.ResponseWriter, r *http.Request) {
 		co, err := st.RegistrarCoord(ctx, central.Registro{Nome: "aurora", Pane: "wA:p1", Projeto: "catalogo"})
 		if err == nil {
-			_, err = st.CriarOnda(ctx, co, central.NovaOnda{Titulo: "Onda nova do teste", US: []refs.US{{Projeto: "catalogo", Ref: 900}}})
+			_, err = st.CriarOnda(daAna(t, ctx, st), co, central.NovaOnda{Titulo: "Onda nova do teste", US: []refs.US{{Projeto: "catalogo", Ref: 900}}})
 		}
 		falha(w, err)
 	})

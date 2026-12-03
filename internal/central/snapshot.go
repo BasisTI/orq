@@ -29,7 +29,13 @@ type CoordSnapshot struct {
 	Ondas []Onda `json:"ondas"`
 }
 
-// Snapshot lê tudo numa transação só. Por padrão traz só as ondas abertas.
+// SnapshotProprio é o Snapshot só das ondas de quem pede, mesmo sendo Gerente: é o do daemon e
+// de tudo que age na máquina.
+func (s *Store) SnapshotProprio(ctx context.Context, incluirEncerradas bool) (Snapshot, error) {
+	return s.Snapshot(soProprias(ctx), incluirEncerradas)
+}
+
+// Snapshot lê o que quem pede vê, numa transação só. Por padrão traz só as ondas abertas.
 func (s *Store) Snapshot(ctx context.Context, incluirEncerradas bool) (Snapshot, error) {
 	snap := Snapshot{Versao: VersaoSnapshot, GeradoEm: s.agora(), Coordenadores: []CoordSnapshot{}, Projetos: []ProjetoTom{}}
 	err := s.ler(ctx, func(tx *tx) error {
@@ -55,7 +61,8 @@ func (s *Store) Snapshot(ctx context.Context, incluirEncerradas bool) (Snapshot,
 		if snap.Projetos, err = carregarTons(ctx, tx); err != nil {
 			return err
 		}
-		if snap.PendenciasAbertas, err = carregarPendencias(ctx, tx, `WHERE p.aberta`); err != nil {
+		filtro, args := condicaoDono(ctx, "onda.dono_id")
+		if snap.PendenciasAbertas, err = carregarPendencias(ctx, tx, `WHERE p.aberta`+filtro, args...); err != nil {
 			return err
 		}
 		snap.Fontes, err = carregarFontes(ctx, tx)
@@ -101,6 +108,12 @@ func (f FiltroDiario) condicoes(ctx context.Context, tx *tx, coord *Coordenador)
 	}
 	if f.Coord != "" {
 		where, args = append(where, "coordenador = ?"), append(args, f.Coord)
+	}
+	// No recorte, o diário é o das ondas visíveis e o dos coordenadores que quem pede registrou,
+	// fora de onda. Login, usuários e o resto sem onda não aparecem.
+	if dono, restrito := recorte(ctx); restrito {
+		where = append(where, `(onda_id IN (SELECT id FROM onda WHERE dono_id = ?) OR (onda_id IS NULL AND coordenador IN (SELECT nome FROM coordenador WHERE registrado_por = ?)))`)
+		args = append(args, dono, dono)
 	}
 	if len(where) == 0 {
 		return "", args, nil

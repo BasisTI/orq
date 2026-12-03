@@ -78,6 +78,10 @@ O orq daemon roda isto sozinho no merge (veja ORQ_LIMPEZA_AUTOMATICA).`,
 				if err != nil {
 					return err
 				}
+				// Antes de olhar a máquina: o Gerente vê a onda alheia, mas não a limpa.
+				if err := l.St.ConferirOperacao(ctx, onda); err != nil {
+					return err
+				}
 				if enc := central.EncerramentoDe(o); o.EncerradaEm == nil && (enc == nil || !enc.Pronta) {
 					return &output.Error{Code: "onda_aberta", Cause: fmt.Sprintf("a onda %d não está encerrada nem pronta para encerrar", onda), Recovery: "veja orq onda proxima " + strconv.FormatInt(onda, 10), Exit: output.ExitConflict}
 				}

@@ -57,7 +57,16 @@ func (s *Servidor) mostrarCentral(w http.ResponseWriter, r *http.Request, slug s
 		s.falha(w, r, err, "/")
 		return
 	}
-	c := vistaCentral(snap, s.agora(), Filtro{Projeto: slug})
+	f := Filtro{Projeto: slug, Gerente: ehGerente(r)}
+	if slug == "" {
+		f.Usuario = r.URL.Query().Get("usuario")
+	}
+	c := vistaCentral(snap, s.agora(), f)
+	// Valor impossível na URL: a lista abre sem ele, como nos filtros das pendências.
+	if c.Normalizado {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
 	if c.ProjetoSemOnda {
 		s.erro(w, r, http.StatusNotFound, "Não encontrada", "Não há projeto com esse nome nas ondas abertas.", "/")
 		return
@@ -78,7 +87,7 @@ const (
 )
 
 // AbaAtual é a aba lida do HX-Current-URL: o tipo, o slug do projeto (só na aba de projeto) e a
-// query (o filtro, na aba Pendências).
+// query (o filtro, nas abas Todos e Pendências).
 type AbaAtual struct {
 	Tipo, Projeto string
 	Query         url.Values
@@ -93,7 +102,7 @@ func abaDe(atual string) AbaAtual {
 	}
 	switch {
 	case u.Path == "/" || u.Path == "/central":
-		return AbaAtual{Tipo: abaDeTodos}
+		return AbaAtual{Tipo: abaDeTodos, Query: u.Query()}
 	case u.Path == "/pendencias":
 		return AbaAtual{Tipo: abaDePend, Query: u.Query()}
 	}
@@ -103,9 +112,18 @@ func abaDe(atual string) AbaAtual {
 	return AbaAtual{}
 }
 
+// filtroDaAba é o filtro da Central (aba Todos ou de projeto) em que a pessoa está.
+func filtroDaAba(aba AbaAtual, gerente bool) Filtro {
+	f := Filtro{Projeto: aba.Projeto, Gerente: gerente}
+	if aba.Tipo == abaDeTodos {
+		f.Usuario = aba.Query.Get("usuario")
+	}
+	return f
+}
+
 // filtroDe lê o filtro da aba Pendências de uma query.
 func filtroDe(q url.Values) FiltroPend {
-	return FiltroPend{Projeto: q.Get("projeto"), Coord: q.Get("coord"), Onda: q.Get("onda")}
+	return FiltroPend{Usuario: q.Get("usuario"), Projeto: q.Get("projeto"), Coord: q.Get("coord"), Onda: q.Get("onda")}
 }
 
 var (
@@ -156,10 +174,10 @@ func (s *Servidor) vivo(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	aba := abaDe(r.Header.Get("HX-Current-URL"))
 	if aba.Tipo == abaDePend {
-		s.vivoPendencias(w, snap, q, aba)
+		s.vivoPendencias(w, snap, q, aba, ehGerente(r))
 		return
 	}
-	c := vistaCentral(snap, s.agora(), Filtro{Projeto: aba.Projeto})
+	c := vistaCentral(snap, s.agora(), filtroDaAba(aba, ehGerente(r)))
 	igual := q.Get("v") == c.Hash
 	ondas, us, abas := conjunto(q.Get("o")), conjunto(q.Get("u")), conjunto(q.Get("a"))
 	tem := pendDaPagina(q["pi"])

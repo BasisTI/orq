@@ -53,15 +53,18 @@ func pendItemDe(p central.Pendencia, agora time.Time) PendItem {
 	}
 }
 
-// FiltroPend são os três filtros da aba Pendências, como vieram da URL ou, depois de
-// opcoesCascata, já normalizados.
+// FiltroPend são os filtros da aba Pendências, como vieram da URL ou, depois de opcoesCascata, já
+// normalizados. Usuario (o dono da onda) só vale para o Gerente.
 type FiltroPend struct {
-	Projeto, Coord, Onda string
+	Usuario, Projeto, Coord, Onda string
 }
 
 // Query é a query canônica do filtro (só o que não está em "todos", sempre na mesma ordem).
 func (f FiltroPend) Query() string {
 	v := url.Values{}
+	if f.Usuario != "" {
+		v.Set("usuario", f.Usuario)
+	}
 	if f.Projeto != "" {
 		v.Set("projeto", f.Projeto)
 	}
@@ -88,8 +91,12 @@ type OpcaoFiltro struct {
 	Sel           bool
 }
 
-// Cascata são as opções dos três selects e o filtro normalizado (spec §7).
+// Cascata são as opções dos selects e o filtro normalizado (spec §7).
 type Cascata struct {
+	// Gerente: há o filtro por usuário, com as opções em Usuarios.
+	Gerente  bool
+	Usuarios []OpcaoFiltro
+
 	Projetos, Coords, Ondas []OpcaoFiltro
 	Filtro                  FiltroPend
 	// Normalizado: o filtro pedido tinha um valor impossível, que foi descartado com os de baixo.
@@ -98,6 +105,7 @@ type Cascata struct {
 
 type ondaAberta struct {
 	id       int64
+	dono     string
 	titulo   string
 	coord    string
 	projetos map[string]bool
@@ -110,7 +118,7 @@ func ondasAbertasDe(snap central.Snapshot) []ondaAberta {
 			if o.EncerradaEm != nil {
 				continue
 			}
-			oa := ondaAberta{id: o.ID, titulo: o.Titulo, coord: co.Nome, projetos: map[string]bool{}}
+			oa := ondaAberta{id: o.ID, dono: nomeDonoID(o.Dono), titulo: o.Titulo, coord: co.Nome, projetos: map[string]bool{}}
 			for _, u := range o.US {
 				oa.projetos[u.Projeto] = true
 			}
@@ -118,6 +126,23 @@ func ondasAbertasDe(snap central.Snapshot) []ondaAberta {
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].id < out[j].id })
+	return out
+}
+
+func nomeDonoID(u *central.Usuario) string {
+	if u == nil {
+		return ""
+	}
+	return u.ID
+}
+
+func ondasDoDono(ondas []ondaAberta, id string) []ondaAberta {
+	var out []ondaAberta
+	for _, o := range ondas {
+		if o.dono == id {
+			out = append(out, o)
+		}
+	}
 	return out
 }
 
@@ -130,13 +155,30 @@ func cortar(s string, n int) string {
 	return strings.TrimSpace(string(r[:n])) + "…"
 }
 
-// opcoesCascata calcula as opções dos filtros projeto → coordenador → onda a partir do
+// opcoesCascata calcula as opções dos filtros usuário → projeto → coordenador → onda a partir do
 // snapshot (as ondas abertas e o projeto das US), não das pendências: a onda sem pendência
 // continua escolhível. Percorre de cima para baixo e, no primeiro valor que não existe naquela
 // combinação, descarta esse e os de baixo. Nenhuma combinação impossível sai daqui.
-func opcoesCascata(snap central.Snapshot, f FiltroPend) Cascata {
+func opcoesCascata(snap central.Snapshot, f FiltroPend, gerente bool) Cascata {
 	ondas := ondasAbertasDe(snap)
-	c := Cascata{}
+	c := Cascata{Gerente: gerente}
+	donos := donosDe(snap)
+	switch {
+	case f.Usuario == "":
+	case !gerente:
+		// Quem não tem o filtro perde só ele; os outros continuam valendo sobre as próprias ondas.
+		f.Usuario, c.Normalizado = "", true
+	case !temDono(donos, f.Usuario):
+		f, c.Normalizado = FiltroPend{}, true
+	}
+	if gerente {
+		for _, u := range donos {
+			c.Usuarios = append(c.Usuarios, OpcaoFiltro{Valor: u.ID, Rotulo: nomeDono(&u), Sel: u.ID == f.Usuario})
+		}
+	}
+	if f.Usuario != "" {
+		ondas = ondasDoDono(ondas, f.Usuario)
+	}
 
 	projetos := map[string]bool{}
 	for _, o := range ondas {
@@ -230,13 +272,20 @@ func (p Pendencias) NResp() int { return len(p.Respondidas) }
 func (p Pendencias) URL() string { return p.Filtro.URL() }
 
 // vistaPendencias monta a aba Pendências do snapshot. Função pura: não abre banco nem lê relógio.
-func vistaPendencias(snap central.Snapshot, agora time.Time, f FiltroPend) Pendencias {
-	p := Pendencias{Cascata: opcoesCascata(snap, f)}
+func vistaPendencias(snap central.Snapshot, agora time.Time, f FiltroPend, gerente bool) Pendencias {
+	p := Pendencias{Cascata: opcoesCascata(snap, f, gerente)}
 	p.Abas = abasDe(snap, abaTabPendencias)
 	f = p.Filtro
 	var resp []central.Pendencia
+	doUsuario := map[int64]bool{}
+	for _, o := range ondasDoDono(ondasAbertasDe(snap), f.Usuario) {
+		doUsuario[o.id] = true
+	}
 	for _, pe := range snap.PendenciasAbertas {
 		if pe.Estado != central.EstadoAberta && pe.Estado != central.EstadoRespondida {
+			continue
+		}
+		if f.Usuario != "" && !doUsuario[pe.OndaID] {
 			continue
 		}
 		if f.Projeto != "" && pe.RefUS().Projeto != f.Projeto || f.Coord != "" && pe.Coordenador != f.Coord || f.Onda != "" && strconv.FormatInt(pe.OndaID, 10) != f.Onda {
@@ -264,7 +313,7 @@ func vistaPendencias(snap central.Snapshot, agora time.Time, f FiltroPend) Pende
 func hashPendencias(p Pendencias) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "f%s\n", p.Filtro.Query())
-	for _, grupo := range [][]OpcaoFiltro{p.Projetos, p.Coords, p.Ondas} {
+	for _, grupo := range [][]OpcaoFiltro{p.Usuarios, p.Projetos, p.Coords, p.Ondas} {
 		for _, o := range grupo {
 			fmt.Fprintf(h, "%s,", o.Valor)
 		}

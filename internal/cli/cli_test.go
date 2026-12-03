@@ -521,7 +521,7 @@ func TestOndaAdicionarCLI(t *testing.T) {
 		{[]string{"onda", "adicionar", "1"}, 2, "uso"},
 		{[]string{"onda", "adicionar", "x", "5"}, 2, "uso"},
 		{[]string{"onda", "adicionar", "1", "5", "--apos", "9"}, 2, "uso"},
-		{[]string{"onda", "adicionar", "7", "5"}, 5, "nao_encontrado"},
+		{[]string{"onda", "adicionar", "7", "5"}, 5, "onda_nao_encontrada"},
 	}
 	ok(t, env, "onda", "criar", "outra", "--nome", "teste", "--us", "10")
 	cases = append(cases, struct {

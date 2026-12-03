@@ -112,7 +112,7 @@ func semear(t testing.TB, ctx context.Context, st *central.Store) {
 				deps = append(deps, [2]refs.US{r, {Projeto: u.projeto, Ref: u.dep}})
 			}
 		}
-		onda, err := st.CriarOnda(ctx, co, central.NovaOnda{Titulo: os.titulo, Ate: os.ate, Ordem: os.ordem, US: us, Deps: deps})
+		onda, err := st.CriarOnda(daAna(t, ctx, st), co, central.NovaOnda{Titulo: os.titulo, Ate: os.ate, Ordem: os.ordem, US: us, Deps: deps})
 		ok(err)
 		_ = onda
 		for _, u := range os.us {

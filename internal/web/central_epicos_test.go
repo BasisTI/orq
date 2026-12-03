@@ -18,7 +18,7 @@ func TestCentralOndaMostraEpicosSemRepetir(t *testing.T) {
 	co, err := c.st.RegistrarCoord(c.ctx, central.Registro{Nome: "alfa", Pane: "wA:p1", Projeto: "proj"})
 	c.ok(err)
 	u1, u2, u3 := refs.US{Projeto: "proj", Ref: 1}, refs.US{Projeto: "proj", Ref: 2}, refs.US{Projeto: "proj", Ref: 3}
-	_, err = c.st.CriarOnda(c.ctx, co, central.NovaOnda{Titulo: "Onda", Ate: "merge", US: []refs.US{u1, u2, u3}})
+	_, err = c.st.CriarOnda(daAna(t, c.ctx, c.st), co, central.NovaOnda{Titulo: "Onda", Ate: "merge", US: []refs.US{u1, u2, u3}})
 	c.ok(err)
 	e30 := central.EpicoTaiga{Ref: 30, Titulo: "Ajustar o orquestrador", URL: "https://taiga.exemplo/project/proj/epic/30"}
 	e31 := central.EpicoTaiga{Ref: 31, Titulo: "Outro", URL: "https://taiga.exemplo/project/proj/epic/31"}

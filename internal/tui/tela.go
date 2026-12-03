@@ -40,6 +40,9 @@ type Opcoes struct {
 	tons map[string]int
 	// links é a página de cada pendência (Item → URL); Desenhar o preenche.
 	links map[string]string
+	// donos: a tela tem ondas de mais de um usuário (a do Gerente), e a faixa diz de quem é cada
+	// uma; Desenhar o preenche.
+	donos bool
 }
 
 // Linha é uma linha física da tela. Pane, quando não vazio, é o pane que Enter ou o clique
@@ -417,6 +420,7 @@ func (e Estilos) Desenhar(s central.Snapshot, o Opcoes) Tela {
 	for _, c := range coords {
 		nomes[c.Nome] = true
 	}
+	o.donos = variosDonos(coords)
 	var abertas []central.Pendencia
 	for _, p := range s.PendenciasAbertas {
 		if nomes[p.Coordenador] {
@@ -689,6 +693,13 @@ func (e Estilos) faixa(c central.CoordSnapshot, onda central.Onda, nome string, 
 		}
 	}
 	esq := " " + nome
+	if o.donos && onda.Dono != nil {
+		dono := onda.Dono.Nome
+		if dono == "" {
+			dono = onda.Dono.ID
+		}
+		esq += e.cor(p.cinza, " · @"+limpar(dono))
+	}
 	if len(projetos) > 0 {
 		esq += e.cor(p.cinza, " · "+strings.Join(projetos, ", "))
 	}
@@ -729,6 +740,22 @@ func (e Estilos) faixa(c central.CoordSnapshot, onda central.Onda, nome string, 
 		ls = append(ls, Linha{Texto: e.linhaFaixa(" "+t, w)})
 	}
 	return ls
+}
+
+func variosDonos(coords []central.CoordSnapshot) bool {
+	primeiro := ""
+	for _, c := range coords {
+		for _, o := range c.Ondas {
+			switch {
+			case o.Dono == nil:
+			case primeiro == "":
+				primeiro = o.Dono.ID
+			case o.Dono.ID != primeiro:
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (e Estilos) linhaFaixa(s string, largura int) string {

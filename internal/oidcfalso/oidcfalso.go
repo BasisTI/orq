@@ -55,6 +55,7 @@ type Provedor struct {
 	emitidos      []string
 	saidas        []url.Values
 	validade      time.Duration
+	gerentes      map[string]bool
 	adulterar     func(tipo string, claims map[string]any)
 	assinaErrado  bool
 	foraDoAr      bool
@@ -83,7 +84,7 @@ func Subir() (*Provedor, error) {
 		return nil, err
 	}
 	p := &Provedor{chave: chave, outra: outra, usuario: Usuario{"sub-ana", "Ana Souza"}, codigos: map[string]concessao{},
-		dispositivos: map[string]*dispositivo{}, refresh: map[string]Usuario{}, validade: 5 * time.Minute}
+		dispositivos: map[string]*dispositivo{}, refresh: map[string]Usuario{}, gerentes: map[string]bool{}, validade: 5 * time.Minute}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/openid-configuration", p.descoberta)
 	mux.HandleFunc("GET /jwks", p.jwks)
@@ -121,6 +122,10 @@ func (p *Provedor) Entrar(u Usuario) { p.com(func() { p.usuario = u }) }
 
 // Validade troca a vida dos tokens de acesso e de identidade emitidos daqui em diante.
 func (p *Provedor) Validade(d time.Duration) { p.com(func() { p.validade = d }) }
+
+// Gerente dá ou tira de uma pessoa o client role orq-gerente; vale nos tokens emitidos daqui em
+// diante, como no Keycloak.
+func (p *Provedor) Gerente(id string, v bool) { p.com(func() { p.gerentes[id] = v }) }
 
 // Adulterar muda as claims dos próximos tokens; tipo é "ID" ou "Bearer". nil desfaz.
 func (p *Provedor) Adulterar(f func(tipo string, claims map[string]any)) {
@@ -210,6 +215,9 @@ func (p *Provedor) assinar(tipo string, u Usuario, nonce string) string {
 	}
 	if nonce != "" {
 		c["nonce"] = nonce
+	}
+	if p.gerentes[u.ID] {
+		c["resource_access"] = map[string]any{ClientID: map[string]any{"roles": []string{"orq-gerente"}}}
 	}
 	var j [8]byte
 	_, _ = rand.Read(j[:])

@@ -73,6 +73,7 @@ func (s *Servidor) autenticarAPI(w http.ResponseWriter, r *http.Request, next ht
 		var id oidc.Identidade
 		if id, err = s.Auth.OIDC.ValidarAcesso(r.Context(), token); err == nil {
 			u, err = s.St.GarantirUsuario(r.Context(), id.ID, id.Nome)
+			u.Gerente = id.Gerente
 		}
 	}
 	if err != nil {

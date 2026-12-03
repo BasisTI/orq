@@ -30,6 +30,9 @@ const (
 type Usuario struct {
 	ID   string `json:"id"`
 	Nome string `json:"nome"`
+	// Gerente é o papel lido do token desta requisição (US #57): vale no contexto e nunca é
+	// guardado nem cruza a API.
+	Gerente bool `json:"-"`
 }
 
 type chaveUsuario struct{}
@@ -104,9 +107,19 @@ func (s *Store) EntrarUsuario(ctx context.Context, id, nome string) (Usuario, er
 			ON CONFLICT (id) DO UPDATE SET nome = excluded.nome, ultimo_login = excluded.ultimo_login`, u.ID, u.Nome, agora, agora); err != nil {
 			return err
 		}
+		if err := adotarOndasSemDono(ctx, tx, u.ID); err != nil {
+			return err
+		}
 		return s.registrar(ctx, tx, evento{tipo: "usuario.entrar", detalhe: map[string]any{"usuario": u.ID, "nome": u.Nome}})
 	})
 	return u, err
+}
+
+// adotarOndasSemDono dá ao primeiro usuário de uma instalação as ondas que já existiam sem dono
+// (a migration 0016 não tinha a quem dá-las).
+func adotarOndasSemDono(ctx context.Context, tx *tx, id string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE onda SET dono_id = ? WHERE dono_id IS NULL AND (SELECT COUNT(*) FROM usuario) = 1`, id)
+	return err
 }
 
 // GarantirUsuario cria o usuário visto pela primeira vez num token, ou troca o nome dele; sem
@@ -135,6 +148,9 @@ func (s *Store) GarantirUsuario(ctx context.Context, id, nome string) (Usuario, 
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			return nil
+		}
+		if err := adotarOndasSemDono(ctx, tx, u.ID); err != nil {
+			return err
 		}
 		return s.registrar(ctx, tx, evento{tipo: "usuario.registrar", detalhe: map[string]any{"usuario": u.ID, "nome": u.Nome}})
 	})

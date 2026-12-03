@@ -89,7 +89,7 @@ func (a *Auto) Ciclo(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	snap, err := a.L.St.Snapshot(ctx, true)
+	snap, err := a.L.St.SnapshotProprio(ctx, true)
 	if err != nil {
 		return err
 	}
@@ -171,7 +171,7 @@ func resumoLinha(r Resultado) string {
 // pronta — todas as US no limite, MRs mescladas ou fechadas, nenhuma pendência aberta — e
 // nenhuma US dela ainda tem recursos por limpar. Antes de encerrar, remove o Docker com o rótulo da onda; se isso não termina, a onda segue aberta e tenta de novo.
 func (a *Auto) encerrarOndas(ctx context.Context) error {
-	snap, err := a.L.St.Snapshot(ctx, false)
+	snap, err := a.L.St.SnapshotProprio(ctx, false)
 	if err != nil {
 		return err
 	}

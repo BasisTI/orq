@@ -47,3 +47,13 @@ func sessaoDe(t testing.TB, ctx context.Context, st *central.Store, usuario stri
 func refPend1() refs.Pend { return refs.Pend{US: refs.US{Projeto: "orq", Ref: 15}, Numero: 1} }
 
 func opcao(n int) *int { return &n }
+
+// daAna é o contexto com que as fixtures criam ondas: a dona é a "ana", a pessoa logada.
+func daAna(t testing.TB, ctx context.Context, st *central.Store) context.Context {
+	t.Helper()
+	u, err := st.GarantirUsuario(ctx, "ana", "ana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return central.ComUsuario(ctx, u)
+}

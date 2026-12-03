@@ -16,6 +16,7 @@
 ### Histórico
 
 - Versão 1, US #3: o esqueleto.
+- Ainda versão 1, US #57: a `Onda` ganhou `dono` (`Usuario` ou nulo). Aditivo. O snapshot passou a trazer o que quem pede vê: o Desenvolvedor, só as próprias ondas, pendências e os coordenadores delas ou registrados por ele; o Gerente, tudo. A forma e o sentido dos campos não mudaram, e `versao` não sobe. A migration 0016 acrescenta o dono à onda e `registrado_por` ao coordenador; declara leitor 16 e escritor 16: um servidor anterior leria sem o recorte por dono.
 - Ainda versão 1, US #68: `MR.precondicao` (texto ou nulo) entrou, aditivo; migration 0006. Draft com `precondicao` é "Draft com pré-condição", distinto de `pronta` e de `draft` comum.
 - Ainda versão 1, US #4: os campos `herdr` (coordenador e US), `taiga` (US), `atualizado_em` e `erro` (MR) e `fontes` (raiz) entraram, e `MR.estado` passou a ser preenchido. Tudo aditivo: `estado` já estava declarado como `draft|aberta|pronta|mesclada|fechada`, e quem lia a versão 1 continua lendo.
 - Ainda versão 1, US #10: o campo `projetos` (raiz) entrou, com o índice de tom de cada projeto. Aditivo.
@@ -107,6 +108,7 @@ Coordenador {
 Onda {
   "id": int,
   "coordenador": string,
+  "dono": {"id": string, "nome": string}|null,   # quem criou a onda (US #57); nulo só em onda anterior a qualquer usuário
   "titulo": string,
   "nome": string,                          # nome da onda no pane do coordenador (orq onda criar --nome); "" numa onda antiga cujo título não começa por um nome válido (campo novo, aditivo: não sobe `versao`)
   "autorizacao_ate": "plano"|"mr-pronta"|"merge",
@@ -267,6 +269,7 @@ Opcao {"id": int, "titulo": string, "descricao": string, "recomendada": bool}
         {
           "id": 1,
           "coordenador": "colaboradados",
+          "dono": {"id": "9f1c2a7e-sub-do-keycloak", "nome": "Ana Souza"},
           "titulo": "Melhorias da noite",
           "nome": "melhorias-noite",
           "autorizacao_ate": "mr-pronta",

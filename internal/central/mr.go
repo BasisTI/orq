@@ -85,7 +85,7 @@ func (s *Store) AdicionarMR(ctx context.Context, coord *Coordenador, ref refs.US
 	var alvo usAlvo
 	err = s.escrever(ctx, func(tx *tx) error {
 		var err error
-		if alvo, err = resolverUS(ctx, tx, ref, coord); err != nil {
+		if alvo, err = operarUS(ctx, tx, ref, coord); err != nil {
 			return err
 		}
 		criada, err = s.ligarMR(ctx, tx, coord, alvo, m)
@@ -126,7 +126,7 @@ func (s *Store) RemoverMR(ctx context.Context, coord *Coordenador, ref refs.US, 
 	}
 	var out MR
 	err = s.escrever(ctx, func(tx *tx) error {
-		alvo, err := resolverUS(ctx, tx, ref, coord)
+		alvo, err := operarUS(ctx, tx, ref, coord)
 		if err != nil {
 			return err
 		}
@@ -171,7 +171,7 @@ func (s *Store) DefinirPrecondicaoMR(ctx context.Context, coord *Coordenador, re
 	}
 	var out MR
 	err = s.escrever(ctx, func(tx *tx) error {
-		alvo, err := resolverUS(ctx, tx, ref, coord)
+		alvo, err := operarUS(ctx, tx, ref, coord)
 		if err != nil {
 			return err
 		}

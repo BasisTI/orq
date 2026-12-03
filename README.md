@@ -142,7 +142,7 @@ Há três formas de entrar:
 - **Token de máquina** aparece uma única vez; o servidor guarda só o hash. A lista mostra nome, criação, último uso e estado; revogar é definitivo. Ele vale como o usuário que o gerou. Ponha-o no `orq.env` (com permissão `600`) ou no ambiente; definido, passa na frente do login.
 - **Sem credencial que o servidor aceite** (ausente, vencida ou revogada), a API responde `401` com `{"error":{"code":"nao_autenticado",…}}` e a CLI sai com código 4 dizendo para rodar `orq login`. O daemon fica no ar com os envios suspensos, avisa no log e no `orq plugin doctor`, e retoma sozinho depois de um login.
 - **Quem fez.** `respondida_por` e `enviada_por` levam o identificador estável do usuário no Keycloak (o `sub`), e a tela mostra o nome. O `orq pend responder` continua gravando `chat`; o usuário autenticado vai ao diário.
-- **O que o orq não faz ainda:** todo usuário autenticado enxerga e altera tudo (papéis e isolamento por usuário são a US #57). Um token de acesso do Keycloak revogado lá continua aceito até vencer.
+- **O que o orq não faz:** um token de acesso do Keycloak revogado lá continua aceito até vencer.
 
 **Quando alguém sai.** Desativar a conta no Keycloak impede logins novos e a renovação do `orq login`, mas **não alcança os tokens de máquina** que a pessoa gerou (não vencem, e só ela os revoga pela web) nem a sessão da web já aberta (até 12 h). Quem opera o servidor corta os dois no banco, com o `sub` da pessoa no Keycloak (a escrita direta não vai ao diário):
 
@@ -161,7 +161,25 @@ DELETE FROM sessao_web WHERE usuario_id = '<sub>';
 | `ORQ_OIDC_CLIENT_SEGREDO` | o segredo dele |
 | `ORQ_URL_PUBLICA` | o endereço do orq no navegador: `https://<host>`, sem caminho (`http` só no loopback) |
 
-**No Keycloak** (operação, fora do repositório): um client confidencial (*client authentication* ligado), com *standard flow* e *OAuth 2.0 device authorization grant*, o escopo `offline_access` permitido (é dele o *refresh token* que dura), o *redirect URI* `<ORQ_URL_PUBLICA>/auth/callback` e o *post logout redirect URI* `<ORQ_URL_PUBLICA>/auth/saiu`.
+**No Keycloak** (operação, fora do repositório): um client confidencial (*client authentication* ligado), com *standard flow* e *OAuth 2.0 device authorization grant*, o escopo `offline_access` permitido (é dele o *refresh token* que dura), o *redirect URI* `<ORQ_URL_PUBLICA>/auth/callback` e o *post logout redirect URI* `<ORQ_URL_PUBLICA>/auth/saiu`. Para o papel de Gerente, crie no client o *client role* `orq-gerente` e atribua-o a quem for; o *mapper* dos client roles (escopo `roles`) precisa levar o `resource_access` ao **token de acesso** (padrão do Keycloak) **e ao ID token** (*Add to ID token*, desligado por padrão): a API lê o primeiro, a web o segundo.
+
+### Papéis
+
+Toda onda tem um **dono**: quem a criou (`orq onda criar`). US, pendências, mensagens, specs e links públicos da onda seguem o dono. Numa instalação que já tinha ondas, elas ficam com o primeiro usuário.
+
+Quem tem o *client role* `orq-gerente` é **Gerente**; os demais são **Desenvolvedor**. O papel vem do token e o orq não o guarda: a troca no Keycloak vale no próximo login (web) ou na próxima renovação do token (CLI, TUI). O **token de máquina** não leva papel: quem o usa é Desenvolvedor.
+
+| Ação | Desenvolvedor, onda própria | Desenvolvedor, onda alheia | Gerente, onda alheia |
+|---|---|---|---|
+| Ver onda, US, pendências, mensagens e spec | sim | não existe (404) | sim |
+| Responder pendência e enviar mensagem | sim | não existe (404) | sim |
+| Criar, acrescentar US, mudar status, encerrar, registrar spec, resolver pendência e as demais operações | sim | não existe (404, `onda_nao_encontrada` ou `nao_encontrado`) | recusado (403, `somente_comunicacao`) |
+
+Nas próprias ondas o Gerente é como um Desenvolvedor. Na resposta e na mensagem, `respondida_por` e `enviada_por` dizem quem agiu; o aviso vai ao coordenador da onda, na máquina do dono. O `orq daemon`, a limpeza e o `orq central abrir` só tratam as ondas do próprio usuário, mesmo as do Gerente.
+
+Nome de coordenador é único na Central: com onda aberta de outra pessoa, ele não pode ser registrado nem receber ondas (`coordenador_de_outro_usuario`; ao Gerente que tenta criar onda por ele, `somente_comunicacao`); use outro nome. O aviso de pendência ou de mensagem só vai ao pane do coordenador que o dono da onda registrou (ou de um anterior aos papéis); se outra pessoa passou a usar o nome, o aviso fica devido até o dono registrá-lo de novo. Quem assume um nome registrado por outra pessoa não herda o pane nem o workspace dela: sem informar os seus (fora do Herdr), fica sem eles. Uma US de onda aberta alheia não entra na sua (`us_indisponivel`, sem dizer por quê); a de uma onda já encerrada entra e passa a seguir o novo dono, **com o histórico**: as pendências e respostas, a spec e os links públicos dela passam a ele, e o dono anterior deixa de vê-los.
+
+Na web, cada onda mostra o selo do dono, e o Gerente filtra por usuário em **Todos** (`/?usuario=<sub>`) e **Pendências** (`/pendencias?usuario=<sub>`). O `orq tui` mostra o dono (`@nome`) quando a tela tem ondas de mais de um.
 
 **A API.** `POST /api/v1/rpc/<Método>` (as operações da Central; os argumentos vão em JSON) e `POST /api/v1/daemon/acoes` (a espera longa do daemon), com o cabeçalho `X-Orq-Api`; `GET /api/v1/versao` e `/api/v1/snapshot`. Todos exigem `Authorization: Bearer <token de acesso do Keycloak ou token de máquina>`; o cookie da web não vale na API. Sem credencial respondem só `GET /api/v1/saude` e as três rotas por onde a máquina obtém a dela (`POST /api/v1/auth/device`, `/api/v1/auth/token`, `/api/v1/auth/renovar`), que o servidor repassa ao Keycloak. As regras continuam na store, no servidor, que não guarda credencial de Herdr, forja nem Taiga e nunca conecta nas máquinas.
 
@@ -182,7 +200,7 @@ Os cuidados de [Link público da spec](#link-público-da-spec) (limite de taxa e
 - `banco_ocupado` (exit 4) separa os dois casos no `recovery`: outro processo segurou o banco por mais de 15 s, ou o Postgres desfez a transação por disputa.
 - Cliente: sem `ORQ_SERVIDOR_URL` (ou com um endereço inválido), `servidor_nao_configurado` (exit 2). Sem conexão com o servidor, `servidor_indisponivel` (exit 1): numa escrita, o `recovery` diz que aquela escrita não foi gravada. Pedido de escrita que saiu e ficou sem resposta é `servidor_sem_resposta` (exit 1): pode ter sido gravado, confira com `orq diario` antes de repetir. Versões de API diferentes: `cliente_desatualizado` ou `servidor_desatualizado` (exit 4). O daemon, já no ar, trata os passageiros (inclusive os do banco do servidor) e tenta no ciclo seguinte.
 - Servidor: sem `ORQ_DATABASE_URL` (ou com uma URL inválida), `banco_nao_configurado` (exit 2); Postgres fora do alcance ou recusando a conexão, `banco_indisponivel` (exit 1). Nenhum dos dois repete a senha, e a resposta da API não leva a causa do banco (ela fica no log do servidor).
-- Códigos de saída: `0` ok, `1` inesperado, `2` uso (inclui `ref_ambigua` e `coord_nao_resolvido`), `4` conflito (`transicao_invalida`, `us_em_outra_onda`, `us_ja_na_onda`, `onda_encerrada`, `pendencia_resolvida`, `banco_ocupado`), `5` não encontrado.
+- Códigos de saída: `0` ok, `1` inesperado, `2` uso (inclui `ref_ambigua` e `coord_nao_resolvido`), `4` conflito (`transicao_invalida`, `us_em_outra_onda`, `us_indisponivel`, `us_ja_na_onda`, `onda_encerrada`, `pendencia_resolvida`, `banco_ocupado`), `5` não encontrado.
 
 ## Coordenador corrente
 
@@ -203,7 +221,7 @@ Em `onda list` e `pend list`, `--coord` filtra pelo coordenador dono da onda; em
 | `orq coord registrar <nome> [--pane <id>] [--workspace <id>] [--projeto <slug>]` | Cria ou atualiza o coordenador. Campo omitido mantém o valor gravado; o pane fica com um coordenador só. |
 | `orq coord list` | Lista os coordenadores. |
 | `orq onda criar <titulo> --nome <nome> --us 215,216,217,218 [--projeto <slug>] [--ate plano\|mr-pronta\|merge] [--ordem estrita\|livre] [--depende 216:215]` | Cria a onda com as US em `wait`, na ordem dada. `--nome` (obrigatório) é o nome da onda, validado como nome de agente do Herdr (`[a-z][a-z0-9_-]{0,31}`), gravado na coluna `onda.nome` (migration 0009) e devolvido no campo `nome` do JSON e do snapshot. `--ate` padrão `mr-pronta`, `--ordem` padrão `livre`. `--depende` é repetível e aceita `218:216+217`. US sem projeto usam `--projeto` ou o projeto padrão do coordenador. Depois de gravar, o orq renomeia o pane do coordenador (ver [Nome do pane do coordenador](#nome-do-pane-do-coordenador)). |
-| `orq onda adicionar <id> <ref>… [--apos <ref>] [--projeto <slug>]` | Inclui US numa onda aberta, no fim ou logo depois de `--apos` (que precisa estar na onda); a US entra em `wait`, ou guarda o status se veio de onda encerrada de mesmo limite (com limite diferente volta a `wait`); grava `onda.adicionar` no diário. Mesma regra do `onda criar` para quem já tem onda: onda aberta recusa (`us_em_outra_onda`; `us_ja_na_onda` se já está nesta), onda encerrada cede a US. Onda encerrada não recebe (`onda_encerrada`). Não cria dependências. `onda proxima` e a regra de encerramento passam a contar a US nova. Sem coordenador corrente, assina o dono da onda. |
+| `orq onda adicionar <id> <ref>… [--apos <ref>] [--projeto <slug>]` | Inclui US numa onda aberta, no fim ou logo depois de `--apos` (que precisa estar na onda); a US entra em `wait`, ou guarda o status se veio de onda encerrada de mesmo limite (com limite diferente volta a `wait`); grava `onda.adicionar` no diário. Mesma regra do `onda criar` para quem já tem onda: onda aberta recusa (`us_em_outra_onda`, ou `us_indisponivel` quando quem pede não vê aquela onda; `us_ja_na_onda` se já está nesta), onda encerrada cede a US. Onda encerrada não recebe (`onda_encerrada`). Não cria dependências. `onda proxima` e a regra de encerramento passam a contar a US nova. Sem coordenador corrente, assina o dono da onda. |
 | `orq onda ver [<id>]` | Onda com US, dependências, MRs e pendências. Sem id, a única onda aberta do coordenador. |
 | `orq onda list [--abertas]` | Lista as ondas. |
 | `orq onda proxima [<id>]` | Próxima US em `wait` que pode ser despachada; sem nada elegível, `us` vem nulo e `motivo` diz por quê. Com todas as US no limite, `encerramento` diz o próximo passo (veja [Encerrar a onda](#encerrar-a-onda)). |
@@ -422,7 +440,7 @@ A forma é a das páginas de pendências: o mesmo CSS, a mesma CSP e os mesmos c
 
 ### TUI
 
-`orq tui` desenha a Central a partir do mesmo snapshot de `orq snapshot`, relido a cada `--intervalo` (2 s); quem consulta as fontes é o daemon, o TUI só lê o cache, pela API do `orq servidor`. Com `--coord X`, as ondas abertas de um coordenador (é o que roda nos panes do workspace Central); com `--todos`, um bloco por coordenador com o total de pendências abertas (o popup do plugin); sem nenhum dos dois, o coordenador corrente ou, sem ele, todos.
+`orq tui` desenha a Central a partir do mesmo snapshot de `orq snapshot` (o Gerente vê as ondas de todos; veja [Papéis](#papéis)), relido a cada `--intervalo` (2 s); quem consulta as fontes é o daemon, o TUI só lê o cache, pela API do `orq servidor`. Com `--coord X`, as ondas abertas de um coordenador (é o que roda nos panes do workspace Central); com `--todos`, um bloco por coordenador com o total de pendências abertas (o popup do plugin); sem nenhum dos dois, o coordenador corrente ou, sem ele, todos.
 
 ```
  convey · sgo-cli                               até MR pronta  1/4 ▰▱▱▱  1 pend

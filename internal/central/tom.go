@@ -32,7 +32,14 @@ type ProjetoTom struct {
 }
 
 func carregarTons(ctx context.Context, q querier) ([]ProjetoTom, error) {
-	rows, err := q.QueryContext(ctx, `SELECT projeto, indice FROM projeto_tom ORDER BY indice`)
+	// No recorte, só os projetos do que se vê: o índice (a cor) de cada um não muda.
+	filtro, args := "", []any{}
+	if dono, restrito := recorte(ctx); restrito {
+		filtro = ` WHERE projeto IN (SELECT us.projeto FROM us JOIN onda ON onda.id = us.onda_id WHERE onda.dono_id = ?
+			UNION SELECT projeto_padrao FROM coordenador WHERE registrado_por = ? AND projeto_padrao IS NOT NULL)`
+		args = []any{dono, dono}
+	}
+	rows, err := q.QueryContext(ctx, `SELECT projeto, indice FROM projeto_tom`+filtro+` ORDER BY indice`, args...)
 	if err != nil {
 		return nil, err
 	}

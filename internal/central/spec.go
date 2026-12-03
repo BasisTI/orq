@@ -7,6 +7,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
 )
 
@@ -129,7 +130,7 @@ func (s *Store) RegistrarSpec(ctx context.Context, coord *Coordenador, ref refs.
 	var alvo usAlvo
 	err = s.escrever(ctx, func(tx *tx) error {
 		var err error
-		if alvo, err = resolverUS(ctx, tx, ref, coord); err != nil {
+		if alvo, err = operarUS(ctx, tx, ref, coord); err != nil {
 			return err
 		}
 		antes, err := lerLinhaSpec(ctx, tx, alvo.Projeto, alvo.Ref)
@@ -209,6 +210,14 @@ func (s *Store) LerSpec(ctx context.Context, coord *Coordenador, ref refs.US) (*
 func (s *Store) SpecDaUS(ctx context.Context, u refs.US) (*SpecUS, error) {
 	var out *SpecUS
 	err := s.ler(ctx, func(tx *tx) error {
+		if _, restrito := recorte(ctx); restrito {
+			if _, err := resolverUS(ctx, tx, u, nil); err != nil {
+				if output.AsError(err).Code == "nao_encontrado" {
+					return nil
+				}
+				return err
+			}
+		}
 		var err error
 		out, err = carregarSpec(ctx, tx, u.Projeto, u.Ref)
 		return err
@@ -316,7 +325,8 @@ type SpecParaConferir struct {
 func (s *Store) SpecsParaConferir(ctx context.Context) ([]SpecParaConferir, error) {
 	var out []SpecParaConferir
 	err := s.ler(ctx, func(tx *tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT projeto, ref FROM spec ORDER BY projeto, ref`)
+		filtro, args := condicaoDono(soProprias(ctx), "onda.dono_id")
+		rows, err := tx.QueryContext(ctx, specsDoDono+filtro+` ORDER BY spec.projeto, spec.ref`, args...)
 		if err != nil {
 			return err
 		}
@@ -351,6 +361,9 @@ func (s *Store) SpecsParaConferir(ctx context.Context) ([]SpecParaConferir, erro
 // não é estado da Central e não gera evento. Com erro, o último valor bom fica.
 func (s *Store) GravarConferenciaSpec(ctx context.Context, u refs.US, valor *ConferenciaSpec, erro *Erro) error {
 	return s.escrever(ctx, func(tx *tx) error {
+		if _, err := operarUS(ctx, tx, u, nil); err != nil {
+			return err
+		}
 		agora := s.agora()
 		if erro != nil {
 			_, err := tx.ExecContext(ctx, `INSERT INTO spec_conferencia (projeto, ref, consultado_em, erro_codigo, erro_mensagem, erro_em) VALUES (?, ?, ?, ?, ?, ?)
@@ -382,7 +395,7 @@ func (s *Store) AbrirValidacao(ctx context.Context, coord *Coordenador, ref refs
 	var numero int
 	err := s.escrever(ctx, func(tx *tx) error {
 		var err error
-		if alvo, err = resolverUS(ctx, tx, ref, coord); err != nil {
+		if alvo, err = operarUS(ctx, tx, ref, coord); err != nil {
 			return err
 		}
 		if err := exigirSpec(ctx, tx, alvo); err != nil {
@@ -420,3 +433,6 @@ func exigirSpec(ctx context.Context, q querier, alvo usAlvo) error {
 	}
 	return nil
 }
+
+// specsDoDono são as specs registradas, com a onda da US para o recorte.
+const specsDoDono = `SELECT spec.projeto, spec.ref FROM spec JOIN us ON us.projeto = spec.projeto AND us.ref = spec.ref JOIN onda ON onda.id = us.onda_id WHERE TRUE`

@@ -18,7 +18,7 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // Versao é a versão da API. Suba quando um método mudar de assinatura ou de sentido, inclusive
 // quando um tipo que cruza a API ganhar campo: cliente e servidor de versões diferentes se
 // recusam, em vez de perder campo em silêncio.
-const Versao = 2
+const Versao = 3
 
 // Rotas e cabeçalho da API.
 const (
@@ -51,6 +51,7 @@ type Central interface {
 	ListarOndas(ctx context.Context, f central.FiltroOndas) ([]central.Onda, error)
 	EncerrarOnda(ctx context.Context, coord string, id int64) (central.Onda, error)
 	EncerrarOndaSePronta(ctx context.Context, coord string, id int64) (bool, error)
+	ConferirOperacao(ctx context.Context, ondaID int64) error
 	ProximaUS(ctx context.Context, id int64) (central.Proxima, error)
 	PanesEsperados(ctx context.Context) ([]central.PaneEsperado, error)
 	PaneEsperadoDe(ctx context.Context, coord string) (*central.PaneEsperado, error)
@@ -113,6 +114,7 @@ type Central interface {
 
 	// Estado geral.
 	Snapshot(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
+	SnapshotProprio(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
 	Diario(ctx context.Context, coord *central.Coordenador, f central.FiltroDiario) ([]central.Evento, error)
 	RegistrarExternos(ctx context.Context, coord *central.Coordenador, u refs.US, es []central.EventoExterno) error
 	RegistrarExternosOnda(ctx context.Context, ondaID int64, es []central.EventoExterno) error
@@ -138,7 +140,7 @@ var metodos = map[string]bool{
 	"GerarLink": true, "ListarLinks": false, "RevogarLink": true,
 	"LerCache": false, "GravarCache": true, "GravarMR": true, "Suspender": true, "Retomar": true, "Suspensoes": false,
 	"TokensPublicados": false, "MarcarToken": true, "DesmarcarToken": true, "LerSessaoHerdr": false, "ReferenciaPane": false,
-	"Snapshot": false, "Diario": false, "RegistrarExternos": true, "RegistrarExternosOnda": true, "ConferirEscrita": false,
+	"Snapshot": false, "SnapshotProprio": false, "ConferirOperacao": false, "Diario": false, "RegistrarExternos": true, "RegistrarExternosOnda": true, "ConferirEscrita": false,
 }
 
 // Atende diz se o servidor atende o método.

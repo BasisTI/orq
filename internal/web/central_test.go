@@ -57,7 +57,7 @@ func (c *cena) coord(nome, pane, projeto string, ref int, ate string) (central.C
 	c.t.Helper()
 	co, err := c.st.RegistrarCoord(c.ctx, central.Registro{Nome: nome, Pane: pane, Projeto: projeto})
 	c.ok(err)
-	o, err := c.st.CriarOnda(c.ctx, co, central.NovaOnda{Titulo: "Onda de " + nome, Ate: ate, US: []refs.US{{Projeto: projeto, Ref: ref}}})
+	o, err := c.st.CriarOnda(daAna(c.t, c.ctx, c.st), co, central.NovaOnda{Titulo: "Onda de " + nome, Ate: ate, US: []refs.US{{Projeto: projeto, Ref: ref}}})
 	c.ok(err)
 	return co, o
 }
@@ -369,7 +369,7 @@ func TestCentralMesmosCabecalhosEAutenticacao(t *testing.T) {
 // A tela vazia é a ausência global de ondas abertas (spec §10), mesmo com coordenador registrado.
 func TestCentralVaziaComCoordenadorRegistrado(t *testing.T) {
 	c := vazia(t, false)
-	_, err := c.st.RegistrarCoord(c.ctx, central.Registro{Nome: "alfa", Pane: "wA:p1", Projeto: "proj"})
+	_, err := c.st.RegistrarCoord(daAna(t, c.ctx, c.st), central.Registro{Nome: "alfa", Pane: "wA:p1", Projeto: "proj"})
 	c.ok(err)
 	code, html := c.get("/")
 	if code != 200 {

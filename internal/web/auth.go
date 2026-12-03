@@ -334,6 +334,9 @@ func (s *Servidor) autenticarSessao(w http.ResponseWriter, r *http.Request, next
 	if seg := s.Auth.lerCookie(r, cookieSessao); seg != "" {
 		se, err := s.St.SessaoPorSegredo(r.Context(), seg)
 		if err == nil {
+			// O papel é o do ID token deste login, lido a cada pedido; o orq não o guarda. Token de
+			// máquina e sessão sem o ID token são de Desenvolvedor.
+			se.Usuario.Gerente = s.Auth.OIDC.GerenteNoIDToken(se.IDToken)
 			next.ServeHTTP(w, comQuem(r, se.Usuario))
 			return
 		}

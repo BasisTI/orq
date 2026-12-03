@@ -316,6 +316,8 @@ Status devolvidos, como hoje: 400, 409 `pendencia_resolvida`, 413, 415, 503.
 
 **Regra:** projeto → coordenador → onda, nessa ordem.
 
+**Por usuário (US #57, só o Gerente).** Antes do projeto vem o filtro de **usuário** (o dono da onda, `?usuario=<sub>`), com os donos de onda aberta; usuário que não vale descarta todos os filtros, e o filtro pedido por Desenvolvedor sai sozinho (ele já só vê as próprias). Na aba **Todos** o mesmo filtro é uma fileira de links (`/?usuario=<sub>`), sem JS; o valor que não vale faz 303 para `/`, e o `/vivo` e a resposta por `hx-post` o leem do `HX-Current-URL`. Cada onda mostra o selo do dono, na Central e na página dela. As abas de projeto não têm o filtro.
+
 - O filtro de **coordenador** lista só quem tem **onda com US do projeto escolhido**; sem projeto, todos os coordenadores com onda aberta.
 - O filtro de **onda** lista só as **ondas desse coordenador com US desse projeto**; sem coordenador, as ondas do projeto; sem projeto, todas.
 - **Trocar um filtro de cima limpa os de baixo.** Cada um começa em "todos". **Nenhuma combinação impossível pode ser montada** (P).
@@ -342,7 +344,7 @@ Status devolvidos, como hoje: 400, 409 `pendencia_resolvida`, 413, 415, 503.
 
 ## 9. Fora do escopo
 
-- **Multi-máquina e multiusuário** (outro projeto, depois, inspirado no ai-memory). A tela já mostra quem respondeu (`respondida_por`), mas **não tem papéis, nem conta, nem permissão por usuário**. A regra da §2.1 existe para esse projeto não precisar refazer a tela. (P, decisão 7: "a decidir".)
+- **Multi-máquina e multiusuário** (outro projeto, depois, inspirado no ai-memory). A tela mostra quem respondeu (`respondida_por`); conta e papéis vieram depois (US #56 e #57, README "Papéis"), e as máquinas são a US #58. A regra da §2.1 existe para esse projeto não precisar refazer a tela. (P, decisão 7: "a decidir".)
 - **Notificação fora da página** (push, e-mail, mensagem). O aviso ao coordenador continua o do `Avisador`; o aviso à pessoa continua sendo a própria Central aberta.
 - **Merge, mudança de status, encerramento de onda e despacho pela web.** Continuam com o coordenador e com a pessoa no chat.
 - **Tema escuro.** A pessoa escolheu só o claro (R, `PRODUCT.md`).

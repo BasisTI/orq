@@ -171,7 +171,7 @@ func (e *Enriquecedor) PublicarTokens(ctx context.Context) (ResultadoTokens, err
 		res.Pulado = &motivo
 		return res, nil
 	}
-	snap, err := e.St.Snapshot(ctx, false)
+	snap, err := e.St.SnapshotProprio(ctx, false)
 	if err != nil {
 		return res, err
 	}

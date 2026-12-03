@@ -69,7 +69,7 @@ func TestAdicionarUSRecusas(t *testing.T) {
 	}{
 		{"em outra onda aberta", o1.ID, NovaAdicao{US: []refs.US{us(t, "3"), us(t, "2")}}, "us_em_outra_onda"},
 		{"já nesta onda", o1.ID, NovaAdicao{US: []refs.US{us(t, "1")}}, "us_ja_na_onda"},
-		{"onda inexistente", 99, NovaAdicao{US: []refs.US{us(t, "3")}}, "nao_encontrado"},
+		{"onda inexistente", 99, NovaAdicao{US: []refs.US{us(t, "3")}}, "onda_nao_encontrada"},
 		{"sem US", o1.ID, NovaAdicao{}, "uso"},
 		{"repetida", o1.ID, NovaAdicao{US: []refs.US{us(t, "3"), us(t, "3")}}, "uso"},
 		{"apos fora da onda", o1.ID, NovaAdicao{US: []refs.US{us(t, "3")}, Apos: &fora}, "uso"},
