@@ -122,11 +122,11 @@ func TestAvisosTituloLimitadoELimpo(t *testing.T) {
 	}
 }
 
-func TestAvisosExigeUsuarioNoSocketUnix(t *testing.T) {
+func TestAvisosExigeSessao(t *testing.T) {
 	c := vazia(t, true)
-	w := c.f.faz(req{metodo: "GET", caminho: "/avisos", cab: map[string]string{"X-Orq-User": ""}})
+	w := c.f.faz(req{metodo: "GET", caminho: "/avisos", cab: semSessao})
 	if w.Code != 401 {
-		t.Errorf("sem X-Orq-User = %d, quer 401", w.Code)
+		t.Errorf("sem sessão = %d, quer 401", w.Code)
 	}
 	if w = c.f.faz(req{metodo: "GET", caminho: "/avisos"}); w.Code != 200 {
 		t.Errorf("com usuário = %d", w.Code)

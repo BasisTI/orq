@@ -40,7 +40,7 @@ func (s *Servidor) enviarMensagem(w http.ResponseWriter, r *http.Request) {
 		s.erro(w, r, http.StatusRequestEntityTooLarge, "Mensagem grande demais", fmt.Sprintf("O texto passa de %d KiB.", LimiteTexto>>10), voltar)
 		return
 	}
-	if _, err := s.St.EnviarMensagem(r.Context(), id, texto, usuarioDe(r)); err != nil {
+	if _, err := s.St.EnviarMensagem(r.Context(), id, texto, idDe(r)); err != nil {
 		s.falhaMensagem(w, r, err, voltar)
 		return
 	}

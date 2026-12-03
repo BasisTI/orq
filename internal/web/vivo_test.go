@@ -147,7 +147,7 @@ func TestVivoSoTemOobESemFormulario(t *testing.T) {
 	if n, o := strings.Count(html, "<summary"), strings.Count(html, `<summary class="`); n == 0 || n != o || strings.Count(html, `hx-swap-oob="true"`) < n {
 		t.Errorf("<summary> sem oob: %d summaries", n)
 	}
-	if got := h.Get("Content-Security-Policy"); got != csp {
+	if got := h.Get("Content-Security-Policy"); got != cspEsperada {
 		t.Errorf("CSP = %q", got)
 	}
 	if got := h.Get("Cache-Control"); got != "no-store" {
@@ -234,11 +234,11 @@ func TestVivoPorAbaDeProjeto(t *testing.T) {
 	naoContem(t, html, `id="onda-1-barra"`)
 }
 
-func TestVivoSemCabecalhoNoSocketUnix(t *testing.T) {
+func TestVivoSemSessao(t *testing.T) {
 	c := vazia(t, true)
-	w := c.f.faz(req{metodo: "GET", caminho: "/vivo", cab: map[string]string{"X-Orq-User": ""}})
-	if w.Code != 401 {
-		t.Errorf("/vivo sem usuário = %d, quer 401", w.Code)
+	w := c.f.faz(req{metodo: "GET", caminho: "/vivo", cab: semSessao})
+	if w.Code != http.StatusSeeOther {
+		t.Errorf("/vivo sem sessão = %d", w.Code)
 	}
 }
 
@@ -271,7 +271,7 @@ func TestCentralPaginaSemInlineEComCSP(t *testing.T) {
 	c := semeada(t)
 	for _, p := range []string{"/", "/pendencias", "/projeto/catalogo", "/vivo"} {
 		w := c.f.faz(req{metodo: "GET", caminho: p})
-		if w.Header().Get("Content-Security-Policy") != csp {
+		if w.Header().Get("Content-Security-Policy") != cspEsperada {
 			t.Errorf("%s sem a CSP exata", p)
 		}
 		if temInline(corpo(w)) {

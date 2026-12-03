@@ -159,7 +159,7 @@ func (a *App) store(context.Context) (*api.Cliente, error) {
 		}
 		endereco = "unix:" + p
 	}
-	c, err := api.Novo(endereco, api.Opcoes{Cabecalho: a.Env("ORQ_WEB_CABECALHO")})
+	c, err := api.Novo(endereco, api.Opcoes{})
 	if err != nil {
 		if endereco == "" {
 			err = a.lembrarDoSQLite(err)

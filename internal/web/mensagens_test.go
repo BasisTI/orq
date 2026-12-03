@@ -82,17 +82,17 @@ func TestCentralSecaoMensagensEEnvio(t *testing.T) {
 }
 
 func TestMensagensSegurancaEErros(t *testing.T) {
-	// Socket Unix sem cabeçalho de usuário -> 401.
+	// Sem sessão -> redireciona para o login, sem gravar.
 	cu := vazia(t, true)
 	_, ou := cu.coord("alfa", "wA:p1", "proj", 7, "")
 	w := cu.f.faz(req{
 		metodo:  "POST",
 		caminho: fmt.Sprintf("/onda/%d/mensagens", ou.ID),
 		corpo:   "texto=oi",
-		cab:     map[string]string{"X-Orq-User": ""},
+		cab:     semSessao,
 	})
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("Unix sem usuário = %d, quer 401", w.Code)
+	if w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "/auth/entrar") {
+		t.Fatalf("sem sessão = %d", w.Code)
 	}
 
 	// Cross-origin -> 403.

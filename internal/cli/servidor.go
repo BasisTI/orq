@@ -4,9 +4,12 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/BasisTI/orq/internal/oidc"
+	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/web"
 	"github.com/spf13/cobra"
 )
@@ -15,28 +18,37 @@ import (
 const escutaServidor = "127.0.0.1:8377"
 
 func (a *App) servidorCmd() *cobra.Command {
-	var escuta, cabecalho string
+	var escuta string
 	padrao := a.Env("ORQ_SERVIDOR_ESCUTA")
 	if padrao == "" {
 		padrao = escutaServidor
 	}
 	cmd := &cobra.Command{
-		Use:   "servidor [--escuta 127.0.0.1:8377] [--cabecalho X-Orq-User]",
+		Use:   "servidor [--escuta 127.0.0.1:8377]",
 		Short: "Sobe a Central num servidor só: a web, a página pública das specs e a API, sobre o Postgres",
 		Long: `Roda em primeiro plano até SIGTERM ou SIGINT, sobre o PostgreSQL de ORQ_DATABASE_URL (aplica as
 migrations pendentes ao abrir). Num endereço só atende:
 
-  - a Central pela web (pendências, ondas, specs);
+  - a Central pela web (pendências, ondas, specs, tokens de máquina), com login no Keycloak;
   - a página pública das specs, GET /s/<código>, sem usuário;
   - a API que a CLI, o daemon e o TUI usam (ORQ_SERVIDOR_URL): POST /api/v1/rpc/<Método>, a espera
-    longa do daemon em /api/v1/daemon/acoes, e GET /api/v1/saude (sem usuário), /api/v1/versao e
-    /api/v1/snapshot. Enquanto não há token, ela não autentica ninguém: um proxy na frente do
-    socket não deve repassar /api/.
+    longa do daemon em /api/v1/daemon/acoes, /api/v1/versao e /api/v1/snapshot, todos com
+    Authorization: Bearer (token do orq login ou token de máquina); GET /api/v1/saude e o login
+    das máquinas (/api/v1/auth/*) respondem sem credencial.
 
-Enquanto não há login próprio, só escuta no loopback: --escuta 127.0.0.1:<porta> (também
-ORQ_SERVIDOR_ESCUTA), para uso local, em que quem responde é "local"; ou --escuta unix:<caminho>
-(unix: usa $XDG_RUNTIME_DIR/orq/web.sock), atrás de um proxy que autentica e manda o usuário no
-cabeçalho --cabecalho. Fora do loopback ele recusa subir.
+O login é OpenID Connect e é obrigatório. Configure no ambiente:
+
+  ORQ_OIDC_EMISSOR         URL do realm (https://<keycloak>/realms/<realm>)
+  ORQ_OIDC_CLIENT_ID       client confidencial, com o device flow ligado
+  ORQ_OIDC_CLIENT_SEGREDO  segredo do client (só no servidor)
+  ORQ_URL_PUBLICA          endereço do orq no navegador (https://<host>; http só no loopback)
+
+No client, registre o redirect <ORQ_URL_PUBLICA>/auth/callback e o post logout redirect
+<ORQ_URL_PUBLICA>/auth/saiu.
+
+--escuta (também ORQ_SERVIDOR_ESCUTA) aceita <endereço>:<porta> ou unix:<caminho> (unix: usa
+$XDG_RUNTIME_DIR/orq/web.sock). O TLS é de um proxy na frente: fora do loopback, só sobe com
+ORQ_URL_PUBLICA em https.
 
 Não consulta Herdr, forjas nem Taiga, e não avisa coordenadores: isso é do orq daemon, na máquina
 de quem usa, que mantém com este servidor uma conexão de saída.`,
@@ -44,13 +56,20 @@ de quem usa, que mantém com este servidor uma conexão de saída.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, parar := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer parar()
-			// A escuta vem antes do banco: endereço recusado ou porta ocupada não podem deixar uma
-			// migration para trás.
+			// O login e a escuta vêm antes do banco: configuração recusada ou porta ocupada não podem
+			// deixar uma migration para trás.
+			auth, err := a.autenticacao()
+			if err != nil {
+				return err
+			}
 			esc, err := web.Abrir(escuta, a.Env)
 			if err != nil {
 				return err
 			}
 			defer func() { _ = esc.Close() }()
+			if !esc.Loopback && !strings.HasPrefix(auth.URLPublica(), "https://") {
+				return &output.Error{Code: "uso", Cause: "fora do loopback o orq servidor exige ORQ_URL_PUBLICA em https", Recovery: "ponha um proxy com TLS na frente e use o endereço https dele, ou escute em 127.0.0.1", Exit: output.ExitUsage}
+			}
 			st, err := a.banco(ctx)
 			if err != nil {
 				return err
@@ -64,7 +83,7 @@ de quem usa, que mantém com este servidor uma conexão de saída.`,
 			}
 			v := currentVersion()
 			u := &web.Unificado{
-				Central: &web.Servidor{St: st, Unix: esc.Unix, CabecalhoUsuario: cabecalho, Porta: esc.Porta, Log: logw,
+				Central: &web.Servidor{St: st, Auth: auth, Porta: esc.Porta, Log: logw,
 					API: &web.InfoAPI{Versao: v, Commit: currentCommit(v)}},
 				Publico: &web.Publico{Fonte: st, Log: logw},
 			}
@@ -72,7 +91,30 @@ de quem usa, que mantém com este servidor uma conexão de saída.`,
 			return u.Servir(ctx, esc.Listener)
 		},
 	}
-	cmd.Flags().StringVar(&escuta, "escuta", padrao, "endereço: 127.0.0.1:<porta> ou unix:<caminho> (unix: usa $XDG_RUNTIME_DIR/orq/web.sock)")
-	cmd.Flags().StringVar(&cabecalho, "cabecalho", a.Env("ORQ_WEB_CABECALHO"), "cabeçalho com o usuário que o proxy autenticou, aceito só no socket Unix (padrão X-Orq-User)")
+	cmd.Flags().StringVar(&escuta, "escuta", padrao, "endereço: <endereço>:<porta> ou unix:<caminho> (unix: usa $XDG_RUNTIME_DIR/orq/web.sock)")
 	return cmd
+}
+
+// autenticacao lê a configuração do login. Nenhum erro repete valor de variável: um deles é o
+// segredo do client.
+func (a *App) autenticacao() (*web.Autenticacao, error) {
+	recusa := func(causa string) error {
+		return &output.Error{Code: "oidc_nao_configurado", Cause: causa,
+			Recovery: "defina ORQ_OIDC_EMISSOR, ORQ_OIDC_CLIENT_ID, ORQ_OIDC_CLIENT_SEGREDO e ORQ_URL_PUBLICA no ambiente do orq servidor (veja o README, \"Login\")", Exit: output.ExitUsage}
+	}
+	v := map[string]string{}
+	var faltam []string
+	for _, k := range []string{"ORQ_OIDC_EMISSOR", "ORQ_OIDC_CLIENT_ID", "ORQ_OIDC_CLIENT_SEGREDO", "ORQ_URL_PUBLICA"} {
+		if v[k] = strings.TrimSpace(a.Env(k)); v[k] == "" {
+			faltam = append(faltam, k)
+		}
+	}
+	if len(faltam) > 0 {
+		return nil, recusa("falta definir " + strings.Join(faltam, ", "))
+	}
+	auth, err := web.NovaAutenticacao(oidc.Config{Emissor: v["ORQ_OIDC_EMISSOR"], ClientID: v["ORQ_OIDC_CLIENT_ID"], Segredo: v["ORQ_OIDC_CLIENT_SEGREDO"]}, v["ORQ_URL_PUBLICA"])
+	if err != nil {
+		return nil, recusa(err.Error())
+	}
+	return auth, nil
 }

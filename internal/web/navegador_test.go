@@ -137,18 +137,19 @@ func TestNavegadorSobAPoliticaDeSeguranca(t *testing.T) {
 		}
 	})
 
-	// Pelo socket Unix, sem o cabeçalho do proxy: a página 401 com o banner.
-	t.Run("SemProxy401", func(t *testing.T) {
+	// O callback sem login em andamento: a página 401 com o banner.
+	t.Run("LoginRecusado401", func(t *testing.T) {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		srv := &Servidor{St: st, Unix: true}
+		srv := &Servidor{St: st}
+		autenticar(t, srv)
 		ctx, cancelar := context.WithCancel(context.Background())
 		fim := make(chan error, 1)
 		go func() { fim <- srv.Servir(ctx, l) }()
 		defer func() { cancelar(); <-fim }()
-		r := rodarNode(t, append(env, "ORQ_CAPTURA_PREFIXO=proxy_"), "navegador.mjs", fmt.Sprintf("http://127.0.0.1:%d", l.Addr().(*net.TCPAddr).Port), "/=401")
+		r := rodarNode(t, append(env, "ORQ_CAPTURA_PREFIXO=login-"), "navegador.mjs", fmt.Sprintf("http://127.0.0.1:%d", l.Addr().(*net.TCPAddr).Port), "/auth/callback=401")
 		for _, p := range r.Problemas {
 			t.Error(p)
 		}

@@ -237,7 +237,7 @@ func (a Ambiente) conferirServidor(ctx context.Context, r *Resultado) {
 		}
 		url = "unix:" + p
 	}
-	c, err := api.Novo(url, api.Opcoes{Cabecalho: a.Env("ORQ_WEB_CABECALHO"), Prazo: 10 * time.Second})
+	c, err := api.Novo(url, api.Opcoes{Prazo: 10 * time.Second})
 	if err != nil {
 		r.Avisos = append(r.Avisos, output.AsError(err).Cause)
 		return

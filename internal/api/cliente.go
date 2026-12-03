@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -22,9 +21,10 @@ import (
 
 // Opcoes ajusta o cliente.
 type Opcoes struct {
-	// Cabecalho e Usuario identificam quem fala num socket Unix, onde o servidor exige o
-	// cabeçalho do usuário; vazios usam X-Orq-User e o usuário do sistema.
-	Cabecalho, Usuario string
+	// Credencial identifica quem fala; nil não manda nenhuma.
+	Credencial Credencial
+	// Transporte substitui o transporte HTTP (os testes, com o certificado deles).
+	Transporte http.RoundTripper
 	// Prazo de uma chamada; zero usa 45 s (acima da espera pela trava de escrita no servidor).
 	Prazo time.Duration
 }
@@ -33,12 +33,11 @@ const prazoPadrao = 45 * time.Second
 
 // Cliente fala com um orq servidor.
 type Cliente struct {
-	base      string
-	endereco  string // o ORQ_SERVIDOR_URL, para as mensagens
-	cabecalho string
-	usuario   string
-	prazo     time.Duration
-	http      *http.Client
+	base       string
+	endereco   string // o ORQ_SERVIDOR_URL, para as mensagens
+	credencial Credencial
+	prazo      time.Duration
+	http       *http.Client
 }
 
 var _ Central = (*Cliente)(nil)
@@ -57,7 +56,7 @@ func Novo(endereco string, o Opcoes) (*Cliente, error) {
 	if endereco == "" {
 		return nil, urlInvalida(VarServidor + " não está definida")
 	}
-	c := &Cliente{endereco: endereco, cabecalho: o.Cabecalho, usuario: o.Usuario, prazo: o.Prazo}
+	c := &Cliente{endereco: endereco, credencial: o.Credencial, prazo: o.Prazo}
 	if c.prazo <= 0 {
 		c.prazo = prazoPadrao
 	}
@@ -70,15 +69,6 @@ func Novo(endereco string, o Opcoes) (*Cliente, error) {
 		t.Proxy = nil
 		t.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) { return d.DialContext(ctx, "unix", caminho) }
 		c.base = "http://orq"
-		if c.cabecalho == "" {
-			c.cabecalho = "X-Orq-User"
-		}
-		if c.usuario == "" {
-			c.usuario = "local"
-			if u, err := user.Current(); err == nil && u.Username != "" {
-				c.usuario = u.Username
-			}
-		}
 	} else {
 		u, err := url.Parse(endereco)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
@@ -91,11 +81,13 @@ func Novo(endereco string, o Opcoes) (*Cliente, error) {
 		if loopback {
 			t.Proxy = nil
 		}
-		// Os cabeçalhos de usuário são do socket Unix.
-		c.cabecalho = ""
 		c.base = u.Scheme + "://" + u.Host
 	}
-	c.http = &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	var rt http.RoundTripper = t
+	if o.Transporte != nil {
+		rt = o.Transporte
+	}
+	c.http = &http.Client{Transport: rt, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return c, nil
 }
 
@@ -145,9 +137,11 @@ func (c *Cliente) Info(ctx context.Context) (InfoServidor, error) {
 	if err != nil {
 		return i, err
 	}
-	if c.cabecalho != "" {
-		r.Header.Set(c.cabecalho, c.usuario)
+	token, err := c.token(pctx, "")
+	if err != nil {
+		return i, err
 	}
+	autorizar(r, token)
 	res, err := c.http.Do(r)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -156,6 +150,12 @@ func (c *Cliente) Info(ctx context.Context) (InfoServidor, error) {
 		return i, c.indisponivel(semURL(err), false)
 	}
 	defer res.Body.Close()
+	if res.StatusCode == http.StatusUnauthorized {
+		dados, _ := io.ReadAll(io.LimitReader(res.Body, 1<<16))
+		if e := erroDe(dados); e != nil {
+			return InfoServidor{}, e
+		}
+	}
 	if res.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(res.Body, 1<<16)).Decode(&i) != nil || i.Versao == "" {
 		return InfoServidor{}, c.indisponivel(fmt.Errorf("resposta %d de %s que não é de um orq servidor", res.StatusCode, RotaVersao), false)
 	}
@@ -163,8 +163,59 @@ func (c *Cliente) Info(ctx context.Context) (InfoServidor, error) {
 	return i, nil
 }
 
-// enviar faz um POST e devolve o corpo de uma resposta 200; o resto vira output.Error.
+var errRespostaIlegivel = errors.New("resposta que não se entende")
+
+func (c *Cliente) token(ctx context.Context, recusado string) (string, error) {
+	if c.credencial == nil {
+		return "", nil
+	}
+	return c.credencial.Token(ctx, recusado)
+}
+
+func autorizar(r *http.Request, token string) {
+	if token != "" {
+		r.Header.Set("Authorization", "Bearer "+token)
+	}
+}
+
+// enviar faz um POST autenticado e devolve o corpo de uma resposta 200; o resto vira
+// output.Error. Um token recusado é renovado e o pedido, repetido uma vez: o 401 prova que nada
+// foi executado.
 func (c *Cliente) enviar(ctx context.Context, rota string, corpo any, escrita bool, prazo time.Duration) ([]byte, error) {
+	token, err := c.token(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	dados, err := c.enviarCom(ctx, rota, corpo, escrita, prazo, token)
+	if token == "" || err == nil || output.AsError(err).Code != "nao_autenticado" {
+		return dados, err
+	}
+	novo, errToken := c.token(ctx, token)
+	if errToken != nil {
+		return nil, errToken
+	}
+	if novo == "" || novo == token {
+		return nil, err
+	}
+	return c.enviarCom(ctx, rota, corpo, escrita, prazo, novo)
+}
+
+// erroDe é o output.Error do envelope, ou nil.
+func erroDe(dados []byte) error {
+	var e struct {
+		Error *erroFio `json:"error"`
+	}
+	if json.Unmarshal(dados, &e) != nil || e.Error == nil || e.Error.Code == "" {
+		return nil
+	}
+	saida := e.Error.Exit
+	if saida == 0 {
+		saida = output.ExitUnexpected
+	}
+	return &output.Error{Code: e.Error.Code, Cause: e.Error.Cause, Recovery: e.Error.Recovery, Exit: saida}
+}
+
+func (c *Cliente) enviarCom(ctx context.Context, rota string, corpo any, escrita bool, prazo time.Duration, token string) ([]byte, error) {
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false)
@@ -181,9 +232,7 @@ func (c *Cliente) enviar(ctx context.Context, rota string, corpo any, escrita bo
 	r.GetBody = nil
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set(CabecalhoVersao, strconv.Itoa(Versao))
-	if c.cabecalho != "" {
-		r.Header.Set(c.cabecalho, c.usuario)
-	}
+	autorizar(r, token)
 	res, err := c.http.Do(r)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -206,15 +255,8 @@ func (c *Cliente) enviar(ctx context.Context, rota string, corpo any, escrita bo
 	if res.StatusCode == http.StatusOK {
 		return dados, nil
 	}
-	var e struct {
-		Error *erroFio `json:"error"`
-	}
-	if json.Unmarshal(dados, &e) == nil && e.Error != nil && e.Error.Code != "" {
-		saida := e.Error.Exit
-		if saida == 0 {
-			saida = output.ExitUnexpected
-		}
-		return nil, &output.Error{Code: e.Error.Code, Cause: e.Error.Cause, Recovery: e.Error.Recovery, Exit: saida}
+	if e := erroDe(dados); e != nil {
+		return nil, e
 	}
 	if res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusMethodNotAllowed {
 		return nil, &output.Error{Code: "servidor_desatualizado", Cause: fmt.Sprintf("%s respondeu %d em %s: não é um orq servidor com esta API", c.endereco, res.StatusCode, rota),

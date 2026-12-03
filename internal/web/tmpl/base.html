@@ -26,7 +26,9 @@ arquivos, não as marcas, que pertencem às empresas e aqui só identificam o mo
 <div class="cab-in">
 <a class="marca" href="/"><img src="/estatico/orq-icon-64.png" alt="" width="32" height="32"><span class="marca-nome">orq</span><span class="marca-sub">Central</span></a>
 <button type="button" id="avisos-btn" class="btn btn-sm cab-avisos" hidden><svg class="ic" aria-hidden="true"><use href="#i-sino"/></svg><span>Ativar avisos</span></button>
-{{if .Usuario}}<span class="cab-user"><svg class="ic" aria-hidden="true"><use href="#i-user"/></svg><span>{{.Usuario}}</span></span>{{end}}
+{{if .Usuario}}<span class="cab-user"><svg class="ic" aria-hidden="true"><use href="#i-user"/></svg><span>{{.Usuario}}</span></span>
+<a class="btn btn-sm cab-link" href="/tokens">Tokens de máquina</a>
+<form class="cab-sair" method="post" action="/auth/sair"><button type="submit" class="btn btn-sm">Sair</button></form>{{end}}
 </div>
 </header>
 {{if .Abas}}<nav class="abas" aria-label="Seções da Central"><ul class="abas-in">

@@ -1,0 +1,22 @@
+{{define "tokens"}}{{template "topo" .}}
+<h1 class="t-pagina">Tokens de máquina</h1>
+<p class="ordem-nota">Para uma máquina sem ninguém na frente para aprovar o <code>orq login</code>. O token vale como você; revogar é definitivo.</p>
+{{if .Novo}}<section class="token-novo" aria-labelledby="t-novo">
+<h2 id="t-novo" class="grupo-t">Token de {{.NovoMaquina}}</h2>
+<p class="aviso">Copie agora: ele não aparece de novo. Ponha no <code>orq.env</code> da máquina (arquivo com permissão <code>600</code>).</p>
+<pre class="token-valor"><code>ORQ_TOKEN_MAQUINA={{.Novo}}</code></pre>
+</section>{{end}}
+<form class="token-form" method="post" action="/tokens">
+<label class="campo"><span class="campo-rot">Nome da máquina</span>
+<input type="text" name="nome" class="input input-bordered w-full" maxlength="60" required placeholder="cedagente"></label>
+<div class="acoes"><button type="submit" class="btn btn-primary">Gerar token</button></div>
+</form>
+{{if .Tokens}}<ul class="token-lista">{{range .Tokens}}<li class="token-item"><span class="token-dados"><strong>{{.Maquina}}</strong> <span class="selo selo-{{.EstadoCls}}">{{.Estado}}</span><span class="meta">criado em {{.CriadoEm}} · {{.UltimoUso}}</span></span>{{if .Ativo}}<form method="post" action="/tokens/{{.ID}}/revogar"><button type="submit" class="btn btn-sm">Revogar</button></form>{{end}}</li>
+{{end}}</ul>{{else}}<p class="vazio-linha vazio-caixa">Nenhum token de máquina.</p>{{end}}
+{{template "rodape" .}}{{end}}
+
+{{define "saiu"}}{{template "topo" .}}
+<h1 class="t-pagina">Você saiu</h1>
+<p>A sessão no orq foi encerrada.{{if .SemKeycloak}} O Keycloak não respondeu: a sessão nele pode continuar aberta neste navegador.{{end}}</p>
+<p class="acoes"><a class="btn btn-primary" href="/auth/entrar">Entrar de novo</a></p>
+{{template "rodape" .}}{{end}}

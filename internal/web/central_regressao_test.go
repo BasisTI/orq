@@ -105,14 +105,14 @@ func TestRegressaoMetodosCabecalhosEIdentidade(t *testing.T) {
 			if w.Code != want {
 				t.Errorf("%s %s: %d", method, path, w.Code)
 			}
-			for k, v := range map[string]string{"Content-Security-Policy": csp, "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer"} {
+			for k, v := range map[string]string{"Content-Security-Policy": cspEsperada, "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer"} {
 				if w.Header().Get(k) != v {
 					t.Errorf("%s %s: %s ausente", method, path, k)
 				}
 			}
-			w = c.f.faz(req{metodo: method, caminho: path, cab: map[string]string{"X-Orq-User": ""}})
-			if w.Code != 401 {
-				t.Errorf("%s %s sem usuário: %d", method, path, w.Code)
+			w = c.f.faz(req{metodo: method, caminho: path, cab: semSessao})
+			if w.Code != http.StatusSeeOther {
+				t.Errorf("%s %s sem sessão: %d", method, path, w.Code)
 			}
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/BasisTI/orq/internal/pgteste"
+	"net/http"
 	"regexp"
 	"strings"
 	"testing"
@@ -30,10 +31,12 @@ func vazia(t *testing.T, unix bool) *cena {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	f := &fixture{t: t, st: st}
-	f.srv = &Servidor{St: st, Unix: unix}
+	f.srv = &Servidor{St: st}
+	f.unix = unix
 	if !unix {
 		f.srv.Porta = 8080
 	}
+	f.cookie = autenticar(t, f.srv)
 	return &cena{t: t, ctx: ctx, st: st, f: f}
 }
 
@@ -348,7 +351,7 @@ func TestCentralMesmosCabecalhosEAutenticacao(t *testing.T) {
 		if w.Code != 200 {
 			t.Fatalf("GET %s = %d", p, w.Code)
 		}
-		for k, v := range map[string]string{"Content-Security-Policy": csp, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"} {
+		for k, v := range map[string]string{"Content-Security-Policy": cspEsperada, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"} {
 			if got := w.Header().Get(k); got != v {
 				t.Errorf("%s %s = %q", p, k, got)
 			}
@@ -356,9 +359,9 @@ func TestCentralMesmosCabecalhosEAutenticacao(t *testing.T) {
 		if h := corpo(w); temInline(h) {
 			t.Errorf("%s tem script ou estilo inline", p)
 		}
-		sem := c.f.faz(req{metodo: "GET", caminho: p, cab: map[string]string{"X-Orq-User": ""}})
-		if sem.Code != 401 {
-			t.Errorf("GET %s sem usuário = %d, quer 401", p, sem.Code)
+		sem := c.f.faz(req{metodo: "GET", caminho: p, cab: semSessao})
+		if sem.Code != http.StatusSeeOther {
+			t.Errorf("GET %s sem sessão = %d, quer 303", p, sem.Code)
 		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -258,6 +259,7 @@ func TestRespostaQueNaoEDoOrq(t *testing.T) {
 
 func TestVersaoDaAPI(t *testing.T) {
 	_, _, url := novo(t)
+	atual := strconv.Itoa(api.Versao)
 	pedir := func(versao, metodo, corpo string, extra ...string) (int, string) {
 		t.Helper()
 		r, err := http.NewRequest("POST", url+api.RotaRPC+metodo, strings.NewReader(corpo))
@@ -283,31 +285,35 @@ func TestVersaoDaAPI(t *testing.T) {
 		versao, metodo, corpo, quer string
 	}{
 		{"99", "ListarCoords", `{"args":[]}`, "servidor_desatualizado"},
-		{"0", "ListarCoords", `{"args":[]}`, "cliente_desatualizado"},
+		{"1", "ListarCoords", `{"args":[]}`, "cliente_desatualizado"},
 		{"", "ListarCoords", `{"args":[]}`, "uso"},
-		{"1", "MetodoDoFuturo", `{"args":[]}`, "servidor_desatualizado"},
-		{"1", "Close", `{"args":[]}`, "servidor_desatualizado"},
-		{"1", "RegistrarCoord", `{"args":[{"Nome":"a","CampoNovo":1}]}`, "servidor_desatualizado"},
-		{"1", "RegistrarCoord", `{"args":[]}`, "servidor_desatualizado"},
+		{atual, "MetodoDoFuturo", `{"args":[]}`, "servidor_desatualizado"},
+		{atual, "Close", `{"args":[]}`, "servidor_desatualizado"},
+		{atual, "RegistrarCoord", `{"args":[{"Nome":"a","CampoNovo":1}]}`, "servidor_desatualizado"},
+		{atual, "RegistrarCoord", `{"args":[]}`, "servidor_desatualizado"},
 	} {
 		if _, got := pedir(c.versao, c.metodo, c.corpo); got != c.quer {
 			t.Errorf("versão %q %s %s: código %q, queria %q", c.versao, c.metodo, c.corpo, got, c.quer)
 		}
 	}
-	// Até haver token (#56), a API não passa por proxy: o login dele é o da web, não o da API.
-	for _, h := range []string{"X-Forwarded-For", "Forwarded", "Via"} {
-		if status, code := pedir("1", "ListarCoords", `{"args":[]}`, h, "203.0.113.7"); status != http.StatusForbidden || code != "api_por_proxy" {
-			t.Errorf("pedido por proxy (%s): %d %q", h, status, code)
+	// Sem credencial, a versão é conferida antes: o orq antigo precisa saber que é antigo.
+	semCredencial, _ := apiteste.Autenticado(t, pgteste.Novo(t))
+	for versao, quer := range map[string]string{"1": "cliente_desatualizado", strconv.Itoa(api.Versao): "nao_autenticado"} {
+		r, _ := http.NewRequest("POST", semCredencial+api.RotaAcoes, strings.NewReader(`{"desde":0}`))
+		r.Header.Set(api.CabecalhoVersao, versao)
+		res, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var v struct{ Error struct{ Code string } }
+		_ = json.NewDecoder(res.Body).Decode(&v)
+		_ = res.Body.Close()
+		if v.Error.Code != quer {
+			t.Errorf("versão %s sem credencial: %d %q, queria %q", versao, res.StatusCode, v.Error.Code, quer)
 		}
 	}
-	r, _ := http.NewRequest("POST", url+api.RotaAcoes, strings.NewReader(`{"desde":0}`))
-	r.Header.Set(api.CabecalhoVersao, "1")
-	r.Header.Set("X-Forwarded-For", "203.0.113.7")
-	if res, err := http.DefaultClient.Do(r); err != nil || res.StatusCode != http.StatusForbidden {
-		t.Errorf("canal por proxy: %v %v", res, err)
-	}
 	// Página de outro site no navegador da máquina não escreve na Central em loopback.
-	if status, _ := pedir("1", "RegistrarCoord", `{"args":[{"Nome":"x"}]}`, "Sec-Fetch-Site", "cross-site"); status != http.StatusForbidden {
+	if status, _ := pedir(atual, "RegistrarCoord", `{"args":[{"Nome":"x"}]}`, "Sec-Fetch-Site", "cross-site"); status != http.StatusForbidden {
 		t.Errorf("POST de outro site: status %d", status)
 	}
 }

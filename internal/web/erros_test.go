@@ -33,23 +33,21 @@ func TestErrosDoFalhaSemBanner(t *testing.T) {
 	naoContem(t, html, `class="banner"`, "orq-banner-light.png")
 }
 
-func TestSemUsuarioNoSocketUnixDevolve401EmHTML(t *testing.T) {
+func TestLoginRecusadoDevolve401EmHTML(t *testing.T) {
 	c := vazia(t, true)
-	_, o := c.coord("alfa", "wA:p1", "proj", 7, "")
-	for _, p := range []string{"/", "/central", fmt.Sprintf("/onda/%d", o.ID)} {
-		w := c.f.faz(req{metodo: "GET", caminho: p, cab: map[string]string{"X-Orq-User": ""}})
-		if w.Code != 401 {
-			t.Fatalf("GET %s sem usuário = %d, quer 401", p, w.Code)
-		}
-		if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
-			t.Errorf("%s: Content-Type %q", p, ct)
-		}
-		html := corpo(w)
-		contem(t, html, `class="banner"`, "Acesso não autenticado", "Código 401.", "X-Orq-User")
-		naoContem(t, html, "alfa", "Onda de alfa")
-		if temInline(html) {
-			t.Errorf("%s tem script ou estilo inline", p)
-		}
+	c.coord("alfa", "wA:p1", "proj", 7, "")
+	w := c.f.faz(req{metodo: "GET", caminho: "/auth/callback?code=x&state=y", cab: semSessao})
+	if w.Code != 401 {
+		t.Fatalf("callback sem login = %d, quer 401", w.Code)
+	}
+	if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Errorf("Content-Type %q", ct)
+	}
+	html := corpo(w)
+	contem(t, html, `class="banner"`, "Não foi possível entrar", "Código 401.", `href="/auth/entrar"`)
+	naoContem(t, html, "alfa", "Onda de alfa")
+	if temInline(html) {
+		t.Error("script ou estilo inline")
 	}
 }
 

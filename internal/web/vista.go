@@ -222,13 +222,21 @@ type MsgVista struct {
 	RespondidaEm  string
 }
 
+// quemFoi é o nome legível de quem agiu; sem ele (o chat, um coordenador), o que foi gravado.
+func quemFoi(id, nome *string) string {
+	if nome != nil && *nome != "" {
+		return *nome
+	}
+	return derefStr(id)
+}
+
 func vistaMsgs(ms []central.Mensagem) []MsgVista {
 	out := make([]MsgVista, 0, len(ms))
 	for _, m := range ms {
 		mv := MsgVista{
 			ID:         m.ID,
 			Texto:      m.Texto,
-			EnviadaPor: m.EnviadaPor,
+			EnviadaPor: quemFoi(&m.EnviadaPor, m.EnviadaPorNome),
 			EnviadaEm:  hora.DataHoraRFC(m.EnviadaEm),
 		}
 		if m.RespondidaEm != nil {

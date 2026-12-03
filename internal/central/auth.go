@@ -167,7 +167,7 @@ func (s *Store) CriarSessao(ctx context.Context, usuarioID, idToken string, vali
 			hashSegredo(seg), usuarioID, agora, expira, nulo(idToken)); err != nil {
 			return err
 		}
-		return s.registrar(ctx, tx, evento{tipo: "sessao.abrir", detalhe: map[string]any{"usuario": usuarioID, "expira_em": expira}})
+		return s.registrar(ctx, tx, evento{tipo: "sessao.abrir", detalhe: map[string]any{"usuario": usuarioID}})
 	})
 	if err != nil {
 		return "", err

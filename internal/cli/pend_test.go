@@ -185,7 +185,6 @@ func reqWeb(t *testing.T, c *http.Client, metodo, caminho string, corpo url.Valu
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("X-Orq-User", "ana")
 	if corpo != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
@@ -304,10 +303,13 @@ func TestDaemonCicloCompletoDaPendencia(t *testing.T) {
 	if n := len(h.Prompts("wA:p1")); n != 2 {
 		t.Fatalf("%d avisos, queria 2", n)
 	}
-	// 6. Sem o cabeçalho de usuário, a web recusa.
+	// 6. Sem sessão, a web manda para o login.
 	req, _ := http.NewRequest("GET", "http://orq.local/", nil)
-	if resp, err := c.Do(req); err != nil || resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("sem usuário: %v %v", resp, err)
+	req.Header.Set("Cookie", "outro=1")
+	semSeguir := *c
+	semSeguir.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	if resp, err := semSeguir.Do(req); err != nil || resp.StatusCode != http.StatusSeeOther || !strings.Contains(resp.Header.Get("Location"), "/auth/entrar") {
+		t.Fatalf("sem sessão: %v %v", resp, err)
 	}
 	// 7. SIGTERM encerra o daemon; o servidor segue.
 	_ = syscall.Kill(pid, syscall.SIGTERM)

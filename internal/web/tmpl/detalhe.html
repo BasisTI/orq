@@ -28,7 +28,7 @@
 <p>{{.ResolvidaEm}}{{if .P.Resposta}} · {{.P.Resposta}}{{end}}</p>
 {{else}}
 <h2 class="t-sec">{{if eq .P.Estado "respondida"}}Trocar a resposta{{else}}Sua resposta{{end}}</h2>
-{{if eq .P.Estado "respondida"}}<p class="atual">Resposta atual: <strong>{{.RespostaAtual}}</strong> · {{.P.RespondidaPor}} em {{.RespondidaEm}}</p>{{end}}
+{{if eq .P.Estado "respondida"}}<p class="atual">Resposta atual: <strong>{{.RespostaAtual}}</strong> · {{if .P.RespondidaPorNome}}{{.P.RespondidaPorNome}}{{else}}{{.P.RespondidaPor}}{{end}} em {{.RespondidaEm}}</p>{{end}}
 {{if .Erro}}<p class="aviso erro" role="alert">{{.Erro}}</p>{{end}}
 {{template "form-resp" .}}
 {{end}}

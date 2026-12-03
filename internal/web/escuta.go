@@ -16,12 +16,14 @@ import (
 	"github.com/BasisTI/orq/internal/output"
 )
 
-// Escuta é o socket em que a web escuta: Unix (atrás do Caddy, que autentica) ou TCP no
-// loopback (uso local, sem autenticação).
+// Escuta é o socket em que o orq servidor escuta: Unix ou TCP. Quem fala é decidido pela
+// autenticação do orq; o proxy da frente fica só com o TLS.
 type Escuta struct {
 	Listener net.Listener
-	// Unix: o cabeçalho de usuário é aceito. Em TCP ele é ignorado.
+	// Unix: socket Unix.
 	Unix bool
+	// Loopback: socket Unix ou TCP no loopback.
+	Loopback bool
 	// Descricao é o endereço, para o log.
 	Descricao string
 	// Porta é a porta TCP; zero no socket Unix.
@@ -52,9 +54,8 @@ func SocketPadrao(env func(string) string) (string, error) {
 	return filepath.Join(x, "orq", "web.sock"), nil
 }
 
-// Abrir interpreta --web e abre o socket: "unix:<caminho>" (sem caminho, o padrão), ou
-// "127.0.0.1:<porta>" ("localhost" e "[::1]" também). Qualquer outro endereço é recusado: a web
-// não escuta fora do loopback.
+// Abrir interpreta --escuta e abre o socket: "unix:<caminho>" (sem caminho, o padrão) ou
+// "<endereço>:<porta>".
 func Abrir(spec string, env func(string) string) (*Escuta, error) {
 	if c, ok := strings.CutPrefix(spec, "unix:"); ok {
 		if c == "" {
@@ -69,14 +70,12 @@ func Abrir(spec string, env func(string) string) (*Escuta, error) {
 	if err != nil {
 		return nil, usoWeb(fmt.Sprintf("endereço %q inválido", spec), "use unix:<caminho> ou 127.0.0.1:<porta>")
 	}
-	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
-		return nil, usoWeb(fmt.Sprintf("o endereço %q escutaria fora do loopback", spec), "a web só escuta em 127.0.0.1; para outro dispositivo, ponha o Caddy na frente do socket Unix")
-	}
 	l, err := net.Listen("tcp", net.JoinHostPort(host, porta))
 	if err != nil {
 		return nil, falhaAbrir(err.Error(), "escolha outra porta ou veja quem usa esta (ss -ltnp)")
 	}
-	return &Escuta{Listener: l, Descricao: "http://" + l.Addr().String(), Porta: l.Addr().(*net.TCPAddr).Port}, nil
+	loopback := host == "127.0.0.1" || host == "localhost" || host == "::1"
+	return &Escuta{Listener: l, Loopback: loopback, Descricao: "http://" + l.Addr().String(), Porta: l.Addr().(*net.TCPAddr).Port}, nil
 }
 
 func abrirUnix(caminho string) (*Escuta, error) {
@@ -116,7 +115,7 @@ func abrirUnix(caminho string) (*Escuta, error) {
 		_ = l.Close()
 		return nil, falhaAbrir(err.Error(), "")
 	}
-	return &Escuta{Listener: l, Unix: true, Descricao: "unix:" + caminho}, nil
+	return &Escuta{Listener: l, Unix: true, Loopback: true, Descricao: "unix:" + caminho}, nil
 }
 
 // contextoDe devolve um contexto para a parada do servidor com prazo.

@@ -44,6 +44,10 @@ type fixture struct {
 	co  central.Coordenador
 	srv *Servidor
 	log []string
+	// unix: o servidor sem porta (socket Unix), pedido pela URL pública. cookie é a sessão da
+	// pessoa "ana".
+	unix   bool
+	cookie string
 }
 
 func nova(t *testing.T, unix bool) *fixture {
@@ -69,10 +73,12 @@ func nova(t *testing.T, unix bool) *fixture {
 		t.Fatal(err)
 	}
 	f := &fixture{t: t, st: st, co: co}
-	f.srv = &Servidor{St: st, Unix: unix, Log: func(format string, args ...any) { f.log = append(f.log, strings.TrimSpace(sprintf(format, args...))) }}
+	f.srv = &Servidor{St: st, Log: func(format string, args ...any) { f.log = append(f.log, strings.TrimSpace(sprintf(format, args...))) }}
+	f.unix = unix
 	if !unix {
 		f.srv.Porta = 8080
 	}
+	f.cookie = autenticar(t, f.srv)
 	return f
 }
 
@@ -90,12 +96,12 @@ func (f *fixture) faz(r req) *httptest.ResponseRecorder {
 		body = strings.NewReader(r.corpo)
 	}
 	rq := httptest.NewRequest(r.metodo, r.caminho, body)
-	if !f.srv.Unix {
+	if !f.unix {
 		rq.Host = "127.0.0.1:8080"
 	} else {
 		rq.Host = "pend.exemplo"
-		rq.Header.Set("X-Orq-User", "ana")
 	}
+	rq.Header.Set("Cookie", f.cookie)
 	if r.metodo == "POST" {
 		rq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
@@ -219,7 +225,7 @@ func TestMarkdownLinksPerigosos(t *testing.T) {
 }
 
 // cspEsperada é a CSP da spec (§5.1), escrita por extenso: o teste não a deriva da constante.
-const cspEsperada = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+const cspEsperada = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self' https://kc.exemplo; base-uri 'none'; frame-ancestors 'none'"
 
 func TestCabecalhosDeSegurancaEmToda(t *testing.T) {
 	f := nova(t, false)
@@ -293,38 +299,17 @@ func TestPostDeOutraOrigemRecusado(t *testing.T) {
 	}
 }
 
-func TestUsuarioPeloCabecalhoSoNoSocketUnix(t *testing.T) {
-	// Em TCP o cabeçalho é ignorado: respondida_por = local.
-	tcp := nova(t, false)
-	w := tcp.faz(req{metodo: "POST", caminho: "/p/orq/15/1/responder", corpo: form(url.Values{"opcao": {"1"}}), cab: map[string]string{"X-Orq-User": "mallory"}})
-	if w.Code != http.StatusSeeOther {
-		t.Fatalf("TCP: %d %s", w.Code, corpo(w))
-	}
-	if por := *tcp.pend().RespondidaPor; por != "local" {
-		t.Fatalf("TCP respondida_por = %q", por)
-	}
-	// No Unix, vale o cabeçalho; sem ele, 401 e nada gravado.
-	un := nova(t, true)
-	un.faz(req{metodo: "POST", caminho: "/p/orq/15/1/responder", corpo: form(url.Values{"opcao": {"1"}}), cab: map[string]string{"X-Orq-User": "maria"}})
-	if por := *un.pend().RespondidaPor; por != "maria" {
-		t.Fatalf("Unix respondida_por = %q", por)
-	}
-	sem := nova(t, true)
-	for _, c := range []struct{ m, p string }{{"GET", "/"}, {"GET", "/p/orq/15/1"}, {"POST", "/p/orq/15/1/responder"}} {
-		w := sem.faz(req{metodo: c.m, caminho: c.p, corpo: form(url.Values{"opcao": {"1"}}), cab: map[string]string{"X-Orq-User": ""}})
-		if w.Code != http.StatusUnauthorized {
-			t.Errorf("%s %s sem usuário: %d", c.m, c.p, w.Code)
+// O cabeçalho do proxy não identifica ninguém, em TCP nem no socket Unix.
+func TestXOrqUserEhIgnorado(t *testing.T) {
+	for _, unix := range []bool{false, true} {
+		f := nova(t, unix)
+		w := f.faz(req{metodo: "POST", caminho: "/p/orq/15/1/responder", corpo: form(url.Values{"opcao": {"1"}}), cab: map[string]string{"X-Orq-User": "mallory"}})
+		if w.Code != http.StatusSeeOther {
+			t.Fatalf("unix=%v: %d %s", unix, w.Code, corpo(w))
 		}
-	}
-	if sem.pend().Estado != central.EstadoAberta {
-		t.Fatal("gravou sem usuário")
-	}
-	if w := sem.faz(req{metodo: "GET", caminho: "/saude", cab: map[string]string{"X-Orq-User": ""}}); w.Code != 200 {
-		t.Errorf("/saude sem usuário: %d", w.Code)
-	}
-	// Usuário com controle é recusado.
-	if w := sem.faz(req{metodo: "GET", caminho: "/", cab: map[string]string{"X-Orq-User": "a\x01b"}}); w.Code == 200 {
-		t.Errorf("usuário com controle aceito")
+		if por := *f.pend().RespondidaPor; por != "ana" {
+			t.Fatalf("unix=%v: respondida_por = %q", unix, por)
+		}
 	}
 }
 
@@ -387,7 +372,7 @@ func TestResponderResolvidaEInexistente(t *testing.T) {
 		t.Errorf("resolvida: %d", w.Code)
 	}
 	html := corpo(f.faz(req{metodo: "GET", caminho: "/p/orq/15/1"}))
-	if strings.Contains(html, "<form") || !strings.Contains(html, "Resolvida") {
+	if strings.Contains(html, `<form class="resposta"`) || !strings.Contains(html, "Resolvida") {
 		t.Errorf("página da resolvida:\n%s", html)
 	}
 	for _, p := range []string{"/p/orq/15/9", "/p/orq/99/1", "/p/orq/x/1", "/p/ORQ/15/1", "/p/orq/15/0"} {
@@ -515,7 +500,7 @@ func TestAbrirEscuta(t *testing.T) {
 		t.Fatal("apagou o arquivo comum")
 	}
 	// Endereços recusados.
-	for _, s := range []string{"0.0.0.0:8080", ":8080", "192.168.1.5:80", "8080", "unix:rel/web.sock", "pend.exemplo:443"} {
+	for _, s := range []string{"8080", "unix:rel/web.sock"} {
 		if _, err := Abrir(s, env); err == nil {
 			t.Errorf("aceitou %q", s)
 		}
@@ -524,10 +509,16 @@ func TestAbrirEscuta(t *testing.T) {
 		t.Error("padrão sem XDG_RUNTIME_DIR")
 	}
 	tcp, err := Abrir("127.0.0.1:0", env)
-	if err != nil || tcp.Unix || tcp.Porta == 0 {
+	if err != nil || tcp.Unix || !tcp.Loopback || tcp.Porta == 0 {
 		t.Fatalf("tcp = %+v, %v", tcp, err)
 	}
 	_ = tcp.Close()
+	// Fora do loopback é aceito: quem fala é decidido pelo login.
+	fora, err := Abrir("0.0.0.0:0", env)
+	if err != nil || fora.Loopback {
+		t.Fatalf("fora = %+v, %v", fora, err)
+	}
+	_ = fora.Close()
 }
 
 func TestQuandoUsaBRTComAnoSemDependerDoFusoDoHost(t *testing.T) {

@@ -156,13 +156,11 @@ func TestEstaticoNaoListaNemSaiDoEmbed(t *testing.T) {
 	}
 }
 
-func TestEstaticoExigeUsuarioNoSocketUnix(t *testing.T) {
+// Os estáticos não são páginas: as de login recusado e de saída precisam deles sem sessão.
+func TestEstaticoNaoPedeSessao(t *testing.T) {
 	f := nova(t, true)
-	if w := f.faz(req{metodo: "GET", caminho: "/estatico/app.css", cab: map[string]string{"X-Orq-User": ""}}); w.Code != 401 {
-		t.Errorf("sem cabeçalho = %d, quer 401", w.Code)
-	}
-	if w := f.faz(req{metodo: "GET", caminho: "/estatico/app.css"}); w.Code != 200 {
-		t.Errorf("com cabeçalho = %d", w.Code)
+	if w := f.faz(req{metodo: "GET", caminho: "/estatico/app.css", cab: semSessao}); w.Code != 200 {
+		t.Errorf("sem sessão = %d", w.Code)
 	}
 }
 

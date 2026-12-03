@@ -265,7 +265,7 @@ var camposDoDiario = map[string][]string{
 	"msg.enviar":              {"id", "por", "por_nome", "texto"},
 	"usuario.entrar":          {"usuario", "nome"},
 	"usuario.registrar":       {"usuario", "nome"},
-	"sessao.abrir":            {"usuario", "expira_em"},
+	"sessao.abrir":            {"usuario"},
 	"sessao.encerrar":         {"usuario"},
 	"token_maquina.gerar":     {"id", "usuario", "maquina"},
 	"token_maquina.revogar":   {"id", "usuario", "maquina"},
