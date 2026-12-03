@@ -171,11 +171,20 @@ do `cedagente`, troque o `reverse_proxy` para o socket antigo por um redireciona
 hosts (a Central, `cedagente-orq.basisti.com.br`, e o público, o de `ORQ_WEB_PUBLICO_URL` no
 `orq.env.antes`):
 
+Enquanto a [volta](#voltar-atrás) estiver prevista, o redirecionamento é **temporário** (`307`) e
+sem cache. Um `308` aqui ficaria guardado no navegador de quem seguiu um link antigo, que
+continuaria indo à Central nova mesmo com o proxy antigo restaurado.
+
 ```caddyfile
 cedagente-orq.basisti.com.br {
-	redir https://orq.basis.com.br{uri} 308
+	header Cache-Control no-store
+	redir https://orq.basis.com.br{uri} 307
 }
 ```
+
+Guarde uma cópia da configuração anterior do proxy: a volta a restaura. Só depois de encerrada a
+janela de volta (veja o fim do passo 8) troque por `redir https://orq.basis.com.br{uri} 308`, sem o
+`header Cache-Control`.
 
 - O caminho se mantém: `/p/<projeto>/<ref>/<n>` e `/s/<código>` valem no endereço novo.
 - No host público, o log de acesso continua **sem o caminho** e agora também **sem o cabeçalho
@@ -187,12 +196,13 @@ cedagente-orq.basisti.com.br {
 ## 8. Validação final
 
 - [ ] `orq snapshot --incluir-encerradas > ~/orq-virada/depois.json` e compare com o `antes.json`:
-      mesmas ondas, US, status, MRs e pendências:
+      mesmas ondas, US, status, MRs (com o estado) e pendências. Uma MR que mudou na forja depois do
+      `antes.json` aparece como diferença no estado; confira-a lá:
 
       ```bash
       for f in antes depois; do
         jq -S '[.coordenadores[] | .nome as $c | .ondas[] | {c: $c, id,
-          us: [.us[] | {chave, status, mrs: [.mrs[].url], pend: [.pendencias[] | {chave, estado}]}]}] | sort_by(.id)' \
+          us: [.us[] | {chave, status, mrs: [.mrs[] | {url, estado}], pend: [.pendencias[] | {chave, estado}]}]}] | sort_by(.id)' \
           ~/orq-virada/$f.json > ~/orq-virada/$f.us.json
       done
       diff ~/orq-virada/antes.us.json ~/orq-virada/depois.us.json && echo iguais
@@ -208,7 +218,9 @@ cedagente-orq.basisti.com.br {
 - [ ] `orq tui` e a sidebar do Herdr mostram as ondas.
 - [ ] Quem entra com um usuário sem `orq-gerente` não vê as ondas alheias.
 
-Guarde `~/orq-virada/` e o `central.db` até a Central nova estar em uso há alguns dias.
+Guarde `~/orq-virada/` e o `central.db` até a Central nova estar em uso há alguns dias. Quando
+decidir que não há mais volta, a janela está encerrada: troque então o redirecionamento do passo 7
+para `308`.
 
 ## Voltar atrás
 
@@ -227,7 +239,8 @@ volta** para o `central.db`. Num terminal novo, defina antes `CONFIG` e `ESTADO`
    ```
 
 4. Suba o daemon antigo com as mesmas opções de antes (`orq daemon --detach`, que lê o `orq.env`).
-5. Restaure o proxy antigo.
+5. Restaure o proxy antigo. Como o redirecionamento da janela é `307` sem cache, os links antigos
+   voltam a chegar nele no mesmo navegador.
 6. `orq snapshot --incluir-encerradas` tem de bater com o `antes.json`.
 
 O `central.db` não foi alterado pela importação. Se precisar da cópia, restaure os três arquivos

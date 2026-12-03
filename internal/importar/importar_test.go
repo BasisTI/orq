@@ -266,6 +266,55 @@ func TestPendenciaNovaNaRepeticaoAvancaOContadorDaUS(t *testing.T) {
 	iguais(t, antes, retrato(t, url))
 }
 
+// O SQLite reusa o id da última MR removida: na repetição, a URL nova chega com o id que o destino
+// já deu à antiga. Ela entra com outro id; as demais mantêm o da origem.
+func TestMRComIdReusadoNaOrigemEntraComOutroId(t *testing.T) {
+	caminho, origem := abrirSQLite(t)
+	st, url := abrirPostgres(t)
+	const base = "https://github.com/BasisTI/orq/pull/"
+	adicionar := func(n string) {
+		t.Helper()
+		exec(t, origem, `INSERT INTO mr (projeto, ref, url, projeto_path, iid, iac, adicionada_em) VALUES ('orq', 2, '`+base+n+`', 'BasisTI/orq', `+n+`, 0, '2026-11-05T10:00:00Z')`)
+	}
+	id := func(q *sql.DB, n string) (v int64) {
+		t.Helper()
+		if err := q.QueryRow("SELECT id FROM mr WHERE url = '" + base + n + "'").Scan(&v); err != nil {
+			t.Fatalf("%s: %v", n, err)
+		}
+		return v
+	}
+	adicionar("80")
+	importarDe(t, st, caminho, destino())
+	// orq mr rm da MR de maior id e orq mr add de outras duas, como no orq antigo: a primeira reusa o 10.
+	exec(t, origem, `DELETE FROM mr WHERE url = '`+base+`80'`)
+	adicionar("90")
+	adicionar("91")
+	if a, b := id(origem, "90"), id(origem, "91"); a != 10 || b != 11 {
+		t.Fatalf("a origem deu os ids %d e %d, quero 10 e 11", a, b)
+	}
+	if r := importarDe(t, st, caminho, destino()); r.Tabelas["mr"].Importadas != 2 {
+		t.Fatalf("repetição = %+v", r.Tabelas["mr"])
+	}
+	db, err := sql.Open("pgx", url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	antiga, reusada, seguinte := id(db, "80"), id(db, "90"), id(db, "91")
+	if antiga != 10 || seguinte != 11 || reusada <= 11 {
+		t.Errorf("ids no destino: antiga %d, reusada %d, seguinte %d", antiga, reusada, seguinte)
+	}
+	antes := retrato(t, url)
+	if r := importarDe(t, st, caminho, destino()); r.Total() != 0 {
+		t.Errorf("terceira rodada = %+v", r.Tabelas)
+	}
+	iguais(t, antes, retrato(t, url))
+	// A sequência ficou à frente: o servidor liga outra MR sem bater.
+	if _, _, err := st.AdicionarMR(como("sub-cedric"), nil, refs.US{Projeto: "orq", Ref: 2}, base+"92"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDadoDoServidorNoCaminhoDesfazAImportacaoInteira(t *testing.T) {
 	caminho, _ := abrirSQLite(t)
 	st, url := abrirPostgres(t)

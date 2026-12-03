@@ -139,6 +139,8 @@ type importador struct {
 	anotadas map[string]bool
 	// specs são as US cuja spec entrou nesta rodada: o cache dela vai junto.
 	specs map[string]bool
+	// semID são as MRs novas cujo id da origem já é de outra no destino; entram no fim.
+	semID []LinhaImportada
 	rel   *RelatorioImportacao
 }
 
@@ -187,6 +189,9 @@ func (s *Store) Importar(ctx context.Context, dados DadosImportacao, d DestinoIm
 			rel.Tabelas[r.tabela] = c
 		}
 		if err := im.avancarIdentidades(ctx); err != nil {
+			return err
+		}
+		if err := im.inserirSemID(ctx); err != nil {
 			return err
 		}
 		if rel.Total() == 0 && !rel.Maquina.Criada && !criouUsuario {
@@ -432,6 +437,19 @@ func (im *importador) linha(ctx context.Context, r regraImportacao, l LinhaImpor
 		nova, err = im.inserir(ctx, r, l, map[string]any{"dono_id": im.usuario.ID, "maquina_id": im.maquina}, "")
 	case "token_publicado":
 		nova, err = im.inserir(ctx, r, l, map[string]any{"maquina_id": im.maquina}, "ON CONFLICT DO NOTHING")
+	case "mr":
+		ocupado, err := im.idDeOutraMR(ctx, r, l)
+		if err != nil {
+			return false, false, err
+		}
+		if ocupado {
+			im.semID = append(im.semID, l)
+			return false, false, nil
+		}
+		nova, err = im.inserir(ctx, r, l, nil, "")
+		if err != nil {
+			return false, false, err
+		}
 	case "projeto_tom":
 		nova, err = im.tom(ctx, l)
 	case "cache":
@@ -453,8 +471,50 @@ func (im *importador) linha(ctx context.Context, r regraImportacao, l LinhaImpor
 	if err != nil || chave == "" {
 		return nova, ja, err
 	}
-	_, err = im.tx.ExecContext(ctx, `INSERT INTO importacao (maquina_id, tabela, chave, importada_em) VALUES (?, ?, ?, ?)`, im.maquina, r.tabela, chave, im.s.agora())
-	return nova, ja, err
+	return nova, ja, im.anotar(ctx, r.tabela, chave)
+}
+
+func (im *importador) anotar(ctx context.Context, tabela, chave string) error {
+	_, err := im.tx.ExecContext(ctx, `INSERT INTO importacao (maquina_id, tabela, chave, importada_em) VALUES (?, ?, ?, ?)`, im.maquina, tabela, chave, im.s.agora())
+	return err
+}
+
+// idDeOutraMR diz se o id que a MR tem na origem já é de outra no destino. O SQLite reusa o id da
+// última MR removida (orq mr rm seguido de orq mr add), e a repetição traz a URL nova com o id da
+// antiga.
+func (im *importador) idDeOutraMR(ctx context.Context, r regraImportacao, l LinhaImportada) (bool, error) {
+	var ocupado bool
+	err := im.tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM mr WHERE id = ? AND NOT (projeto = ? AND ref = ? AND url = ?))`,
+		l["id"], valorImportado(r, "projeto", l["projeto"]), l["ref"], valorImportado(r, "url", l["url"])).Scan(&ocupado)
+	return ocupado, err
+}
+
+// inserirSemID grava as MRs de id ocupado com o próximo id da sequência. Vem depois de ela passar
+// à frente dos ids preservados, para não tomar o de outra MR desta rodada.
+func (im *importador) inserirSemID(ctx context.Context) error {
+	for _, r := range regrasImportacao {
+		if r.tabela != "mr" {
+			continue
+		}
+		semID := r
+		semID.colunas = strings.TrimPrefix(r.colunas, "id ")
+		for _, l := range im.semID {
+			if _, err := im.inserir(ctx, semID, l, nil, ""); err != nil {
+				return err
+			}
+			chave, err := json.Marshal(campos(l, r.chave))
+			if err != nil {
+				return err
+			}
+			if err := im.anotar(ctx, r.tabela, string(chave)); err != nil {
+				return err
+			}
+			c := im.rel.Tabelas[r.tabela]
+			c.Importadas++
+			im.rel.Tabelas[r.tabela] = c
+		}
+	}
+	return nil
 }
 
 // coordenador cria o coordenador com o pane na máquina de destino. O que a mesma pessoa já

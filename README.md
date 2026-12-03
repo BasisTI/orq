@@ -100,7 +100,7 @@ ORQ_DATABASE_URL=postgres://… orq servidor importar <central.db> \
   (--sub <id no Keycloak> [--nome <nome>] | --usuario <id|nome>) --maquina <nome> [--maquina-id <arquivo>]
 ```
 
-- **O que entra.** Coordenadores, ondas, US, dependências, MRs, pendências (com opções e histórico de respostas), mensagens, diário, specs (com a cópia lida) e links públicos, de um `central.db` de schema 13. O cache do Herdr e as suspensões não: o daemon os recompõe. Os ids de ondas, MRs, pendências, mensagens e links se mantêm; os do diário mudam.
+- **O que entra.** Coordenadores, ondas, US, dependências, MRs, pendências (com opções e histórico de respostas), mensagens, diário, specs (com a cópia lida) e links públicos, de um `central.db` de schema 13. O cache do Herdr e as suspensões não: o daemon os recompõe. Os ids de ondas, MRs, pendências, mensagens e links se mantêm; os do diário mudam. Só uma MR que chega numa repetição com o id de outra (o SQLite reusa o da última removida) entra com id novo.
 - **Dono e máquina.** Tudo fica com o usuário dado (`--sub` cria quem ainda não entrou; `--usuario` escolhe quem já entrou) e as ondas, com a máquina `--maquina`. A identidade dela é o `maquina.id` do diretório de estado de quem roda, ou o arquivo de `--maquina-id`.
 - **De novo.** Uma segunda rodada não duplica, não sobrescreve o que o servidor mudou e não ressuscita o que ele removeu; só entra o que a origem ganhou. Por isso, uma mudança no `central.db` num registro já importado não passa.
 - **Tudo ou nada.** É uma transação. Registro que bata com um criado no servidor por outro caminho dá `importar_conflito` e nada é gravado.
