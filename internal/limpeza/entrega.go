@@ -152,7 +152,7 @@ func (l *Limpador) Entregar(ctx context.Context) (avisos []string, err error) {
 			return avisos, ctx.Err()
 		case enriquecer.Passageiro(err) || output.AsError(err).Code == "cliente_desatualizado":
 			return avisos, err
-		case output.AsError(err).Exit == output.ExitUsage || output.AsError(err).Exit == output.ExitNotFound:
+		case output.AsError(err).Exit == output.ExitUsage || output.AsError(err).Exit == output.ExitNotFound || output.AsError(err).Code == central.CodigoSomenteComunicacao:
 			avisos = append(avisos, fmt.Sprintf("o servidor recusou os eventos de %s, postos de lado: %v", caminho, err))
 			_ = os.Rename(caminho, caminho+".recusado")
 		default:

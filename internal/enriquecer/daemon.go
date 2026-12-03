@@ -251,7 +251,7 @@ func (d *Daemon) panesAssinaveis(ctx context.Context) ([]string, error) {
 	if err != nil || sessao == nil {
 		return nil, err
 	}
-	snap, err := d.E.St.Snapshot(ctx, false)
+	snap, err := d.E.St.SnapshotProprio(ctx, false)
 	if err != nil {
 		return nil, err
 	}

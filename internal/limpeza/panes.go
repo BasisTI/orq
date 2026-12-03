@@ -166,7 +166,7 @@ func (l *Limpador) outraUS(ctx context.Context, u refs.US, id, nome string) stri
 			return fmt.Sprintf("o nome %q é de outra US, preservado", nome)
 		}
 	}
-	snap, err := l.St.Snapshot(ctx, false)
+	snap, err := l.St.SnapshotProprio(ctx, false)
 	if err != nil {
 		return "não consegui conferir de quem é o pane, preservado: " + err.Error()
 	}

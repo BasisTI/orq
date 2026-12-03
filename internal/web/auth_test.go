@@ -35,6 +35,8 @@ func abrirNavegador(t *testing.T) *navegador {
 	t.Helper()
 	f := nova(t, true)
 	kc := oidcfalso.Novo(t)
+	// As ondas da fixture são da "ana" local; quem entra pelo provedor as vê como Gerente.
+	kc.Gerente("sub-ana", true)
 	n := &navegador{t: t, f: f, kc: kc, log: &strings.Builder{}}
 	srv := httptest.NewUnstartedServer(nil)
 	endereco := "https://" + srv.Listener.Addr().String()
@@ -350,6 +352,7 @@ func TestAPIExigeCredencial(t *testing.T) {
 	n := abrirNavegador(t)
 	n.seguir("/") // há uma sessão no navegador: ela não vale na API
 	u := oidcfalso.Usuario{ID: "sub-bia", Nome: "Bia"}
+	n.kc.Gerente(u.ID, true)
 	erro := func(cab map[string]string) (int, string, string) {
 		res, corpo := n.semSeguir("GET", "/api/v1/snapshot", nil, cab)
 		var e struct {

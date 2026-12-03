@@ -100,7 +100,7 @@ func (e *Enriquecedor) Atualizar(ctx context.Context, op Opcoes) (Resultado, err
 		fontes = central.Fontes
 	}
 	res := Resultado{Fontes: map[string]*ResultadoFonte{}}
-	snap, err := e.St.Snapshot(ctx, false)
+	snap, err := e.St.SnapshotProprio(ctx, false)
 	if err != nil {
 		return res, err
 	}

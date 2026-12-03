@@ -298,6 +298,14 @@ func (c *Cliente) Snapshot(ctx context.Context, incluirEncerradas bool) (central
 	return um[central.Snapshot](ctx, c, "Snapshot", incluirEncerradas)
 }
 
+func (c *Cliente) SnapshotProprio(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error) {
+	return um[central.Snapshot](ctx, c, "SnapshotProprio", incluirEncerradas)
+}
+
+func (c *Cliente) ConferirOperacao(ctx context.Context, ondaID int64) error {
+	return c.nenhum(ctx, "ConferirOperacao", ondaID)
+}
+
 func (c *Cliente) Diario(ctx context.Context, coord *central.Coordenador, f central.FiltroDiario) ([]central.Evento, error) {
 	return um[[]central.Evento](ctx, c, "Diario", coord, f)
 }

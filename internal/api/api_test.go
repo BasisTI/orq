@@ -87,7 +87,9 @@ func TestIdaEVolta(t *testing.T) {
 	}
 	fixo := func() time.Time { return time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC) }
 	st.Now = fixo
-	direto, err := st.ListarPendencias(ctx, central.FiltroPendencias{})
+	// O que o banco devolve à mesma pessoa: o servidor de teste entra como a "ana".
+	eu := central.ComUsuario(ctx, central.Usuario{ID: "ana", Nome: "Ana"})
+	direto, err := st.ListarPendencias(eu, central.FiltroPendencias{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +98,7 @@ func TestIdaEVolta(t *testing.T) {
 		t.Fatal(err)
 	}
 	igualJSON(t, "pendências", direto, remoto)
-	od, err := st.VerOnda(ctx, o.ID)
+	od, err := st.VerOnda(eu, o.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +107,7 @@ func TestIdaEVolta(t *testing.T) {
 		t.Fatal(err)
 	}
 	igualJSON(t, "onda", od, or)
-	ed, err := st.Diario(ctx, nil, central.FiltroDiario{})
+	ed, err := st.Diario(eu, nil, central.FiltroDiario{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +116,7 @@ func TestIdaEVolta(t *testing.T) {
 		t.Fatal(err)
 	}
 	igualJSON(t, "diário", ed, er)
-	sd, err := st.Snapshot(ctx, false)
+	sd, err := st.Snapshot(eu, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,6 +136,13 @@ func TestIdaEVolta(t *testing.T) {
 func TestCacheEImportadas(t *testing.T) {
 	ctx := context.Background()
 	st, c, _ := novo(t)
+	coord, err := c.RegistrarCoord(ctx, central.Registro{Nome: "a", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CriarOnda(ctx, coord, central.NovaOnda{Titulo: "t", Nome: "onda-a", Ate: "plano", Ordem: "livre", US: []refs.US{{Ref: 1}, {Ref: 2}}}); err != nil {
+		t.Fatal(err)
+	}
 	v := central.ValorTaiga{Titulo: "z", Status: "In progress", URL: "https://x", Fechada: true}
 	if err := c.GravarCache(ctx, central.FonteTaiga, "orq/1", v, nil); err != nil {
 		t.Fatal(err)
@@ -141,7 +150,7 @@ func TestCacheEImportadas(t *testing.T) {
 	if err := c.GravarCache(ctx, central.FonteTaiga, "orq/2", nil, &central.Erro{Codigo: "x", Mensagem: "m"}); err != nil {
 		t.Fatal(err)
 	}
-	direto, err := st.LerCache(ctx, central.FonteTaiga)
+	direto, err := st.LerCache(central.ComUsuario(ctx, central.Usuario{ID: "ana", Nome: "Ana"}), central.FonteTaiga)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,13 +166,6 @@ func TestCacheEImportadas(t *testing.T) {
 	}
 	if remoto["orq/2"].Valor != nil {
 		t.Fatalf("sem valor tem de ficar nulo: %q", remoto["orq/2"].Valor)
-	}
-	coord, err := c.RegistrarCoord(ctx, central.Registro{Nome: "a", Projeto: "orq"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.CriarOnda(ctx, coord, central.NovaOnda{Titulo: "t", Nome: "onda-a", Ate: "plano", Ordem: "livre", US: []refs.US{{Ref: 1}}}); err != nil {
-		t.Fatal(err)
 	}
 	if _, err := c.RegistrarPendencia(ctx, central.NovaPendencia{US: refs.US{Projeto: "orq", Ref: 1}, Tipo: "duvida", Titulo: "t", Detalhe: "d", Slug: "um", Arquivo: "/a/um.md", Hash: "h", Autor: "x"}); err != nil {
 		t.Fatal(err)
@@ -376,7 +378,8 @@ func TestContratoDaInterface(t *testing.T) {
 				f := ty.Field(n)
 				nome := ty.String() + "." + f.Name
 				// Os cwd do pane só existem na consulta ao Herdr, na máquina do daemon.
-				if nome == "central.PaneHerdr.Cwd" || nome == "central.PaneHerdr.CwdPrimeiroPlano" {
+				// O papel é lido do token no servidor e não cruza a API.
+				if nome == "central.PaneHerdr.Cwd" || nome == "central.PaneHerdr.CwdPrimeiroPlano" || nome == "central.Usuario.Gerente" {
 					continue
 				}
 				if !f.IsExported() || f.Tag.Get("json") == "-" {

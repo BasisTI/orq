@@ -188,6 +188,8 @@ func (s *Servidor) Falha(w http.ResponseWriter, ctx context.Context, onde string
 		status = http.StatusServiceUnavailable
 	case "inesperado":
 		s.logf("api: %s: %s", onde, e.Cause)
+	case central.CodigoSomenteComunicacao:
+		status = http.StatusForbidden
 	default:
 		switch e.Exit {
 		case output.ExitUsage:
