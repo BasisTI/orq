@@ -435,7 +435,7 @@ A página que o usuário final abre pelo link da spec (orq #61; desenho na Parte
 ## 16. Máquinas (US #58)
 
 - **Cabeçalho:** `Máquinas online/total` abre, por `<details>`, a lista com o estado de cada uma; ao Gerente, agrupada por usuário. O `/vivo` troca só `#maq-n` e `#maq-lista` por `hx-swap-oob`, sem fechar o painel. No estreito, o painel ocupa a largura do cabeçalho.
-- **Onda:** o selo `<máquina> · online|offline` aparece na barra da Central e no diário. Offline, o agente, o Taiga, as MRs e a spec das US levam o selo `vencido`, qualquer que seja a idade do cache.
+- **Onda:** o selo `<máquina> · online|offline` aparece na barra da Central e no diário. Offline, o agente, o Taiga, as MRs e a spec das US levam o selo `vencido`, qualquer que seja a idade do cache. O resumo do topo não conta pipeline nem MR dessas ondas: diz quantas ondas estão em máquina offline.
 - **Rotas:** `GET /maquinas` e `POST /maquinas/{id}/nome` (303 de volta; 409 nome em uso, 400 nome inválido, 403 Gerente em máquina alheia, 404 máquina alheia ao Desenvolvedor).
 - Nome de máquina e de usuário podem aparecer; pane e workspace do Herdr, não.
 

@@ -94,21 +94,19 @@ func (s *Store) maquinaID(ctx context.Context, tx *tx) (int64, error) {
 		u.ID, m.Chave, nome, nomeDeMaquina(m.Hostname), s.agora()).Scan(&id); err != nil {
 		return 0, err
 	}
-	if err := adotarSemMaquina(ctx, tx, u.ID, id); err != nil {
-		return 0, err
-	}
 	return id, s.registrar(ctx, tx, evento{tipo: "maquina.registrar", detalhe: map[string]any{"id": id, "usuario": u.ID, "maquina": nome}})
 }
 
-// adotarSemMaquina dá à primeira máquina de uma pessoa as ondas e os coordenadores dela que são
-// anteriores às máquinas (era a única que existia). O que o Herdr publicou sem máquina vai à
-// primeira máquina da instalação.
+// adotarSemMaquina roda no heartbeat, antes de gravá-lo: a primeira máquina de uma pessoa em
+// que um daemon dá sinal leva as ondas e os coordenadores dela que são anteriores às máquinas.
+// Registrar um coordenador ou criar uma onda não adota nada: quem rodava as ondas antigas é a
+// máquina do daemon. O que o Herdr publicou sem máquina vai à primeira da instalação.
 func adotarSemMaquina(ctx context.Context, tx *tx, usuario string, id int64) error {
 	var minhas, todas int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE usuario_id = ?), COUNT(*) FROM maquina`, usuario).Scan(&minhas, &todas); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE usuario_id = ?), COUNT(*) FROM maquina WHERE ultimo_heartbeat IS NOT NULL`, usuario).Scan(&minhas, &todas); err != nil {
 		return err
 	}
-	if minhas != 1 {
+	if minhas != 0 {
 		return nil
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE onda SET maquina_id = ? WHERE dono_id = ? AND maquina_id IS NULL`, id, usuario); err != nil {
@@ -121,7 +119,7 @@ func adotarSemMaquina(ctx context.Context, tx *tx, usuario string, id int64) err
 	if _, err := tx.ExecContext(ctx, `UPDATE coordenador SET maquina_id = ? WHERE registrado_por = ? AND maquina_id IS NULL`, id, usuario); err != nil {
 		return err
 	}
-	if todas != 1 {
+	if todas != 0 {
 		return nil
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE token_publicado SET maquina_id = ? WHERE maquina_id = 0`, id); err != nil {
@@ -256,6 +254,9 @@ func (s *Store) PulsarMaquina(ctx context.Context) (Pulso, error) {
 		}
 		id, err := s.maquinaID(ctx, tx)
 		if err != nil {
+			return err
+		}
+		if err := adotarSemMaquina(ctx, tx, u.ID, id); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE maquina SET ultimo_heartbeat = ?, token_id = ?, hostname = ? WHERE id = ?`,

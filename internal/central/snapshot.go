@@ -89,7 +89,7 @@ func (s *Store) Snapshot(ctx context.Context, incluirEncerradas bool) (Snapshot,
 		if snap.Maquinas, err = s.maquinasVisiveis(ctx, tx); err != nil {
 			return err
 		}
-		snap.Fontes, err = carregarFontes(ctx, tx)
+		snap.Fontes, err = s.carregarFontes(ctx, tx)
 		return err
 	})
 	return snap, err

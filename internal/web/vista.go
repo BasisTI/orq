@@ -819,13 +819,18 @@ func vistaMR(m central.MR, merge bool, agora time.Time) MRVista {
 func vistaSituacao(ondas []OndaVista, snap central.Snapshot, agora time.Time) SituacaoVista {
 	var s SituacaoVista
 	s.Ondas, s.OndasRot = len(ondas), plural(len(ondas), "onda aberta", "ondas abertas")
-	var esperam, falhando, merge, revisao, concluidas int
+	var esperam, falhando, merge, revisao, concluidas, fora int
 	for _, o := range ondas {
 		esperam += o.Esperam
-		falhando += o.falhando
 		if o.Concluida {
 			concluidas++
 		}
+		// Pipeline e MR de máquina offline são velhos: não entram nas contagens do que há agora.
+		if o.Maquina != nil && !o.Maquina.Online {
+			fora++
+			continue
+		}
+		falhando += o.falhando
 		merge += o.esperaMerge
 		revisao += o.paraRevisao
 	}
@@ -843,6 +848,9 @@ func vistaSituacao(ondas []OndaVista, snap central.Snapshot, agora time.Time) Si
 	}
 	if concluidas > 0 {
 		s.Itens = append(s.Itens, ItemSituacao{Cls: "ok", Icone: "check", Texto: fmt.Sprintf("%d %s", concluidas, plural(concluidas, "onda concluída", "ondas concluídas"))})
+	}
+	if fora > 0 {
+		s.Itens = append(s.Itens, ItemSituacao{Cls: "aviso", Icone: "maquina", Texto: fmt.Sprintf("%d %s, com dados vencidos", fora, plural(fora, "onda em máquina offline", "ondas em máquina offline"))})
 	}
 	var venc []string
 	for _, nome := range central.Fontes {

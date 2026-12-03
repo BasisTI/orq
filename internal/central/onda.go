@@ -322,6 +322,11 @@ func (s *Store) colocarUS(ctx context.Context, tx *tx, coord string, id int64, a
 		if _, err = tx.ExecContext(ctx, `DELETE FROM dependencia WHERE projeto = ? AND ref = ?`, u.Projeto, u.Ref); err == nil {
 			_, err = tx.ExecContext(ctx, `UPDATE us SET onda_id = ?, posicao = ?, atualizado_em = ? WHERE projeto = ? AND ref = ?`, id, posicao, agora, u.Projeto, u.Ref)
 		}
+		// O pane é da máquina onde a US rodava: noutra, o mesmo id é outro pane.
+		if err == nil {
+			_, err = tx.ExecContext(ctx, `UPDATE us SET pane_id = NULL WHERE projeto = ? AND ref = ?
+				AND (SELECT maquina_id FROM onda WHERE id = ?) IS DISTINCT FROM (SELECT maquina_id FROM onda WHERE id = ?)`, u.Projeto, u.Ref, ondaAtual, id)
+		}
 		// O status vale para o limite da onda de onde a US veio: com outro limite, ela
 		// recomeça em wait (o done de um plano aprovado não é a MR pronta da onda nova).
 		if err == nil && ateAntigo != ate && status != "wait" {

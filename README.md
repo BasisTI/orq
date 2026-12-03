@@ -171,7 +171,8 @@ Cada máquina se identifica por um id aleatório que a CLI cria no diretório de
 - **Offline.** O que veio da máquina (agentes, MRs, Taiga e specs das ondas dela) aparece `vencido` na web e no TUI.
 - **A onda executa** na máquina em que foi criada. Avisos de pendência e de mensagem, limpeza, nome do pane, importação e specs dela são só do daemon dessa máquina; com ela offline, ficam guardados no banco e saem uma vez quando ele volta. O mesmo coordenador pode estar registrado em várias máquinas, com um pane em cada.
 - **Revogar o token de máquina** usado no último *heartbeat* deixa a máquina offline e encerra a conexão do daemon dela. Numa máquina com `orq login` o vínculo não existe: o token do Keycloak não é guardado no banco.
-- **Ondas anteriores** (sem máquina) passam à primeira máquina que o dono delas registrar. Numa pessoa com mais de uma máquina, suba primeiro o daemon daquela em que as ondas abertas rodam.
+- **Ondas anteriores** (sem máquina) passam à primeira máquina do dono em que um `orq daemon` dá sinal; registrar um coordenador ou criar uma onda não as leva. Numa pessoa com mais de uma máquina, suba primeiro o daemon daquela em que as ondas abertas rodam.
+- **Máquina que não volta** (trocada, reinstalada, `maquina.id` apagado): ainda não há como removê-la nem mover uma onda. Ela segue na lista como offline, e as ondas abertas dela não recebem avisos nem limpeza: encerre cada uma (`orq onda encerrar <id>`) e crie outra com as mesmas US na máquina nova. Erros e suspensões de máquina offline não entram no resumo das fontes.
 - O nome da máquina aparece na web; pane e workspace do Herdr continuam fora dela e do diário.
 
 ### Papéis

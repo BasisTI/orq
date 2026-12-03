@@ -150,3 +150,22 @@ func TestVivoAtualizaAsMaquinas(t *testing.T) {
 	w = c.f.faz(req{metodo: "GET", caminho: "/vivo", cab: map[string]string{"HX-Request": "true", "HX-Current-URL": "http://127.0.0.1:8080/pendencias"}})
 	contem(t, corpo(w), `id="maq-lista" hx-swap-oob="true"`)
 }
+
+// O resumo do topo não anuncia como atual o pipeline nem a MR de uma máquina offline.
+func TestSituacaoNaoContaMRDeMaquinaOffline(t *testing.T) {
+	c := vazia(t, false)
+	m := naMaquina(c, "ana", "servidor", "projb", 2, false)
+	url := "https://github.com/Exemplo/repo/pull/9"
+	_, _, err := c.st.AdicionarMR(m.ctx, nil, m.u, url)
+	c.ok(err)
+	falhou := "falhou"
+	c.ok(c.st.GravarMR(c.ctx, url, central.ValorMR{Estado: "aberta", Pipeline: falhou}, nil))
+	_, html := c.get("/")
+	_, resto, ok := strings.Cut(html, `id="situacao"`)
+	if !ok {
+		t.Fatalf("sem situação: %s", html)
+	}
+	situacao, _, _ := strings.Cut(resto, "</div>")
+	naoContem(t, situacao, "pipeline falhou")
+	contem(t, situacao, "1 onda em máquina offline")
+}

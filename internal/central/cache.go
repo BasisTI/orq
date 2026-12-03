@@ -415,7 +415,7 @@ func (s *Store) Retomar(ctx context.Context, ferramenta string) error {
 func (s *Store) Suspensoes(ctx context.Context) (map[string]Erro, error) {
 	var out map[string]Erro
 	err := s.ler(ctx, func(tx *tx) error {
-		maquinas, err := maquinasDeQuemPede(ctx, tx)
+		_, maquinas, err := s.maquinasDoResumo(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -604,28 +604,30 @@ func maquinaDoCoord(ctx context.Context, q querier, nome string) (int64, error) 
 	return m, err
 }
 
-// maquinasDeQuemPede são as máquinas cujo Herdr conta para quem pede: a dele, quando fala de uma;
-// senão as que ele vê, mais a sessão sem máquina.
-func maquinasDeQuemPede(ctx context.Context, q querier) ([]int64, error) {
+// maquinasDoResumo são as máquinas que entram no resumo das fontes: nas idades, e nos erros e
+// suspensões. Quem fala de uma máquina vê só ela. Os demais veem as online que enxergam, mais a
+// sessão sem máquina: o erro de uma máquina fora do ar não se resolve e ficaria ali para sempre.
+// Com todas offline, as idades delas seguem no resumo, para aparecerem vencidas.
+func (s *Store) maquinasDoResumo(ctx context.Context, q querier) (idades, erros []int64, err error) {
 	m, err := maquinaLida(ctx, q)
 	if err != nil || m != 0 {
-		return []int64{m}, err
+		return []int64{m}, []int64{m}, err
 	}
-	filtro, args := condicaoDono(ctx, "usuario_id")
-	rows, err := q.QueryContext(ctx, `SELECT id FROM maquina WHERE TRUE`+filtro+` ORDER BY id`, args...)
+	ms, err := s.maquinasVisiveis(ctx, q)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	defer rows.Close()
-	ids := []int64{0}
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
+	todas, online := []int64{0}, []int64{0}
+	for _, x := range ms {
+		todas = append(todas, x.ID)
+		if x.Online {
+			online = append(online, x.ID)
 		}
-		ids = append(ids, id)
 	}
-	return ids, rows.Err()
+	if len(online) == 1 {
+		return todas, online, nil
+	}
+	return online, online, nil
 }
 
 // pane devolve o estado vivo de um pane: nulo sem pane, ausente quando o Herdr respondeu e o
@@ -682,7 +684,7 @@ func carregarTaiga(ctx context.Context, q querier, chave string) (Taiga, error) 
 
 // carregarFontes resume cada fonte: a consulta mais recente, o valor bom mais recente e o erro
 // que vale para a fonte inteira (o do Herdr, ou a suspensão de uma ferramenta).
-func carregarFontes(ctx context.Context, q querier) (map[string]Fonte, error) {
+func (s *Store) carregarFontes(ctx context.Context, q querier) (map[string]Fonte, error) {
 	out := map[string]Fonte{}
 	for _, f := range []string{FonteMR, FonteTaiga} {
 		var consultado, atualizado *string
@@ -691,7 +693,7 @@ func carregarFontes(ctx context.Context, q querier) (map[string]Fonte, error) {
 		}
 		out[f] = Fonte{ConsultadoEm: consultado, AtualizadoEm: atualizado}
 	}
-	maquinas, err := maquinasDeQuemPede(ctx, q)
+	idades, erros, err := s.maquinasDoResumo(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -706,16 +708,18 @@ func carregarFontes(ctx context.Context, q querier) (map[string]Fonte, error) {
 		}
 		return a
 	}
-	for _, m := range maquinas {
+	for _, m := range idades {
 		if c, ok := cs[chaveHerdr(m)]; ok {
 			herdr.ConsultadoEm, herdr.AtualizadoEm = maisNovo(herdr.ConsultadoEm, &c.ConsultadoEm), maisNovo(herdr.AtualizadoEm, c.ValorEm)
-			if herdr.Erro == nil {
-				herdr.Erro = c.Erro
-			}
+		}
+	}
+	for _, m := range erros {
+		if c, ok := cs[chaveHerdr(m)]; ok && herdr.Erro == nil {
+			herdr.Erro = c.Erro
 		}
 	}
 	out[FonteHerdr] = herdr
-	sus, err := suspensoes(ctx, q, maquinas)
+	sus, err := suspensoes(ctx, q, erros)
 	if err != nil {
 		return nil, err
 	}
