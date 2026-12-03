@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -186,9 +187,7 @@ func (f Ferramentas) RodarComEnv(ctx context.Context, env []string, nome string,
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.WaitDelay = 2 * time.Second
-	if len(env) > 0 {
-		cmd.Env = append(os.Environ(), env...)
-	}
+	cmd.Env = semBanco(append(os.Environ(), env...))
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err = cmd.Run()
@@ -207,6 +206,11 @@ func (f Ferramentas) RodarComEnv(ctx context.Context, env []string, nome string,
 		falha.Mensagem = fmt.Sprintf("%s: %v", nome, err)
 	}
 	return nil, falha
+}
+
+// semBanco tira a URL do banco, que pode levar a senha, do ambiente de uma ferramenta externa.
+func semBanco(env []string) []string {
+	return slices.DeleteFunc(env, func(kv string) bool { return strings.HasPrefix(kv, central.VarBanco+"=") })
 }
 
 func (f Ferramentas) env() func(string) string {

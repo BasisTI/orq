@@ -26,6 +26,12 @@ Precisa de um PostgreSQL (veja [Banco](#banco)) e de Go 1.27 ou mais novo, tamb�
 
 ### Atualização
 
+> **Central ainda em SQLite (`central.db`): não atualize para o `main` antes da importação (US #125).** A Central passou do SQLite para o PostgreSQL ([Quem vem do SQLite](#quem-vem-do-sqlite)). O `orq upgrade` vai por padrão para o `main` e troca os binários sem avisar, porque quem roda é o `orq` antigo. Até a virada com o importador, fixe o último commit com SQLite, com o SHA inteiro (o `herdr plugin install` recusa o curto):
+>
+> ```bash
+> orq upgrade --ref 87ed6245d86223fc2e5b243a76fec280bd6e3e98
+> ```
+
 O `orq` do `PATH` (o do `go install`) e o do plugin do Herdr compartilham o mesmo banco, e uma migration é de mão única: quem abre o banco migra. Um comando atualiza tudo:
 
 ```bash
@@ -83,7 +89,13 @@ O usuário precisa poder criar tabelas no esquema corrente (o `search_path` da U
 
 **Daemon antes do banco.** Na partida, Postgres fora do alcance é falha (`banco_indisponivel`), a não ser com `orq daemon --espera-banco <prazo>`; o startup do plugin usa `10m`, porque no boot o container pode subir depois do Herdr. Credencial recusada ou banco inexistente falham na hora.
 
-**Quem vem do SQLite.** O `orq` não lê mais o `central.db` antigo, e a importação dele para o servidor ainda não existe (US #125). Atualizar um ambiente em uso começa um banco vazio.
+#### Quem vem do SQLite
+
+O `orq` não lê mais o `central.db` antigo, e a importação dele para o servidor ainda não existe (US #125). **Antes de qualquer `orq upgrade` num ambiente com Central SQLite em uso (por exemplo, o `cedagente`):**
+
+1. Não atualize para o `main`, que é o destino padrão. Fique em `orq upgrade --ref 87ed6245d86223fc2e5b243a76fec280bd6e3e98` até a virada com o importador.
+2. Definir `ORQ_DATABASE_URL` não migra nada: o `orq` novo abre uma Central vazia, sem coordenadores, ondas nem pendências.
+3. Se o ambiente já foi atualizado, o `central.db` segue intacto: o mesmo comando volta ao SQLite. O que tiver sido gravado no Postgres nesse meio-tempo não volta junto.
 
 ## Servidor central
 

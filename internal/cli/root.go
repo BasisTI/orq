@@ -160,7 +160,8 @@ func (a *App) store(ctx context.Context) (*central.Store, error) {
 }
 
 // ultimoComSQLite é o último commit do main em que o orq guardava o estado no central.db.
-const ultimoComSQLite = "87ed624"
+// Vai inteiro: o `herdr plugin install` busca o ref com git fetch, que recusa o SHA curto.
+const ultimoComSQLite = "87ed6245d86223fc2e5b243a76fec280bd6e3e98"
 
 // lembrarDoSQLite completa o erro de banco não configurado de quem tem um central.db: sem isso,
 // quem atualiza e segue o recovery vê uma Central vazia e acha que perdeu os dados.
@@ -174,7 +175,9 @@ func (a *App) lembrarDoSQLite(err error) error {
 		return err
 	}
 	e := *output.AsError(err)
-	e.Cause += "; o " + antigo + " do orq anterior segue intacto, mas este orq não o lê (a importação é a US #125): para voltar, rode orq upgrade --ref " + ultimoComSQLite
+	voltar := "orq upgrade --ref " + ultimoComSQLite
+	e.Cause += "; o " + antigo + " do orq anterior segue intacto, mas este orq não o lê (a importação é a US #125): para voltar, rode " + voltar
+	e.Recovery = "para manter a Central que está no central.db, volte com " + voltar + " e fique nesse ref até a importação (#125); definir ORQ_DATABASE_URL começa uma Central vazia"
 	return &e
 }
 

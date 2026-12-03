@@ -41,6 +41,13 @@ Não consulta Herdr, forjas nem Taiga, e não avisa coordenadores: isso segue no
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, parar := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer parar()
+			// A escuta vem antes do banco: endereço recusado ou porta ocupada não podem deixar uma
+			// migration para trás.
+			esc, err := web.Abrir(escuta, a.Env)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = esc.Close() }()
 			st, err := a.store(ctx)
 			if err != nil {
 				return err
@@ -48,11 +55,6 @@ Não consulta Herdr, forjas nem Taiga, e não avisa coordenadores: isso segue no
 			if err := st.ConferirEscrita(ctx); err != nil {
 				return err
 			}
-			esc, err := web.Abrir(escuta, a.Env)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = esc.Close() }()
 			logw := func(format string, args ...any) {
 				fmt.Fprintf(a.Err, "%s %s\n", time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
 			}

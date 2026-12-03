@@ -127,13 +127,24 @@ func TestSemURLAvisaDoCentralDBAntigo(t *testing.T) {
 	antigo := filepath.Join(env["ORQ_STATE_DIR"], "central.db")
 	escrever(t, antigo, "sqlite")
 	r := rodar(t, env, "snapshot")
-	var e struct{ Error struct{ Code, Cause string } }
+	var e struct {
+		Error struct{ Code, Cause, Recovery string }
+	}
 	if err := json.Unmarshal([]byte(r.err), &e); err != nil || e.Error.Code != "banco_nao_configurado" {
 		t.Fatalf("erro = %s", r.err)
 	}
-	for _, quer := range []string{antigo, "intacto", "#125", "orq upgrade --ref"} {
+	// O SHA vai inteiro: o `herdr plugin install` busca o ref com git fetch, que recusa o curto.
+	voltar := "orq upgrade --ref 87ed6245d86223fc2e5b243a76fec280bd6e3e98"
+	for _, quer := range []string{antigo, "intacto", "#125", voltar} {
 		if !strings.Contains(e.Error.Cause, quer) {
 			t.Errorf("causa sem %q: %s", quer, e.Error.Cause)
 		}
+	}
+	// Seguir o recovery não pode levar a uma Central vazia sem aviso.
+	if !strings.Contains(e.Error.Recovery, voltar) || !strings.Contains(e.Error.Recovery, "vazia") {
+		t.Errorf("recovery sem a volta ao SQLite: %s", e.Error.Recovery)
+	}
+	if ajuda := ok(t, env, "upgrade", "--help"); !strings.Contains(ajuda, voltar) || !strings.Contains(ajuda, "SQLite") {
+		t.Errorf("upgrade --help sem a pré-condição: %s", ajuda)
 	}
 }

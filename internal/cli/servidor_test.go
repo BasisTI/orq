@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"database/sql"
 	"io"
 	"net/http"
 	"os"
@@ -106,5 +107,30 @@ func TestServidorRecusaSubir(t *testing.T) {
 	morto := map[string]string{"ORQ_STATE_DIR": env["ORQ_STATE_DIR"], central.VarBanco: "postgres://orq:segredo@127.0.0.1:1/orq?sslmode=disable"}
 	if r := rodar(t, morto, "servidor", "--escuta", "127.0.0.1:0"); r.code != 1 || !strings.Contains(r.err, "banco_indisponivel") || strings.Contains(r.err, "segredo") {
 		t.Errorf("banco morto: %d %s", r.code, r.err)
+	}
+}
+
+// Escuta recusada é erro de configuração: nada pode ser migrado no banco antes dela.
+func TestServidorRecusaAEscutaAntesDeMigrar(t *testing.T) {
+	env := ambiente(t)
+	db, err := sql.Open("pgx", env[central.VarBanco])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	migrado := func() bool {
+		var n int
+		if err := db.QueryRow("SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = current_schema()").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n > 0
+	}
+	for _, escuta := range []string{"0.0.0.0:0", "semporta", "unix:relativo.sock"} {
+		if r := rodar(t, env, "servidor", "--escuta", escuta); r.code != 2 {
+			t.Fatalf("%s: %d %s", escuta, r.code, r.err)
+		}
+		if migrado() {
+			t.Fatalf("%s: o banco foi migrado antes da recusa", escuta)
+		}
 	}
 }
