@@ -37,9 +37,9 @@ const (
 	csp             = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 )
 
-// Servidor atende as páginas. Não serve arquivo do disco e não expõe o snapshot em JSON: só
-// desenha, em HTML escapado, as pendências e a Central (somente leitura). A única saída JSON é
-// /avisos, com chave, título, projeto e link do que o navegador pode notificar.
+// Servidor atende as páginas. Não serve arquivo do disco: desenha, em HTML escapado, as
+// pendências e a Central. Sem API (a web do daemon), a única saída JSON é /avisos, com chave,
+// título, projeto e link do que o navegador pode notificar; o snapshot em JSON só sai com a API.
 type Servidor struct {
 	St *central.Store
 	// Leitura, se definida, substitui o St nas leituras (Fonte); a escrita é sempre do St.
@@ -54,6 +54,9 @@ type Servidor struct {
 	// Log recebe uma linha por requisição, só com a rota (o padrão) e o status.
 	Log   func(format string, args ...any)
 	Agora func() time.Time
+
+	// API, se definida, liga a base da API (orq servidor). Veja unificado.go.
+	API *InfoAPI
 
 	modelos  *template.Template
 	estatico *estaticos
@@ -96,6 +99,9 @@ func (s *Servidor) Handler() http.Handler {
 	mux.HandleFunc("POST /onda/{id}/mensagens", s.enviarMensagem)
 	mux.HandleFunc("GET /saude", s.saude)
 	mux.HandleFunc("GET /estatico/{caminho...}", s.servirEstatico)
+	if s.API != nil {
+		s.rotasAPI(mux)
+	}
 	// O mux grava o padrão no Request que recebe; os de fora são cópias (WithContext), então a
 	// rota é anotada aqui, depois do mux, para o log.
 	comRota := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -171,11 +177,16 @@ func (s *Servidor) comUsuario(next http.Handler) http.Handler {
 		usuario := central.PorLocal
 		if s.Unix {
 			usuario = strings.TrimSpace(r.Header.Get(s.cabecalho()))
-			if r.URL.Path == "/saude" {
+			if r.URL.Path == "/saude" || (s.API != nil && r.URL.Path == saudeAPI) {
 				next.ServeHTTP(w, r)
 				return
 			}
 			if usuario == "" || len(usuario) > 100 || strings.ContainsFunc(usuario, output.UnsafeRune) {
+				if s.API != nil && strings.HasPrefix(r.URL.Path, prefixoAPI) {
+					erroAPI(w, http.StatusUnauthorized, &output.Error{Code: "nao_autenticado", Cause: "a requisição não passou pela autenticação do proxy",
+						Recovery: "o proxy precisa enviar o cabeçalho " + s.cabecalho()})
+					return
+				}
 				s.paginaErro(w, r, http.StatusUnauthorized, "Acesso não autenticado",
 					"A requisição não passou pela autenticação do proxy, então a Central não sabe quem você é. Entre pelo endereço de sempre.",
 					"O proxy precisa enviar o cabeçalho "+s.cabecalho()+".", "")
@@ -270,7 +281,7 @@ func (s *Servidor) falha(w http.ResponseWriter, r *http.Request, err error, volt
 		s.erro(w, r, http.StatusConflict, "Onda encerrada", e.Cause, voltar)
 	case e.Exit == output.ExitUsage:
 		s.erro(w, r, http.StatusBadRequest, "Resposta recusada", e.Cause, voltar)
-	case e.Code == "banco_somente_leitura" || e.Code == "versao_do_banco" || e.Code == "banco_ocupado":
+	case e.Code == "banco_somente_leitura" || e.Code == "versao_do_banco" || e.Code == "banco_ocupado" || e.Code == "banco_indisponivel":
 		s.erro(w, r, http.StatusServiceUnavailable, "Indisponível", "A Central está indisponível agora; tente de novo em instantes.", voltar)
 	default:
 		if s.Log != nil {

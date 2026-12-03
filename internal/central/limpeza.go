@@ -2,7 +2,6 @@ package central
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 
 	"github.com/BasisTI/orq/internal/refs"
@@ -19,7 +18,7 @@ type Localizacao struct {
 // US com o estado atual, sem escrever nada.
 func (s *Store) LocalizarUS(ctx context.Context, coord *Coordenador, ref refs.US) (Localizacao, US, error) {
 	var alvo usAlvo
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		var err error
 		alvo, err = resolverUS(ctx, tx, ref, coord)
 		return err
@@ -53,7 +52,7 @@ func (s *Store) RegistrarExternos(ctx context.Context, coord *Coordenador, u ref
 			return fmt.Errorf("tipo de evento %q não permitido", e.Tipo)
 		}
 	}
-	return s.escrever(ctx, func(tx *sql.Tx) error {
+	return s.escrever(ctx, func(tx *tx) error {
 		alvo, err := resolverUS(ctx, tx, u, coord)
 		if err != nil {
 			return err
@@ -77,7 +76,7 @@ func (s *Store) RegistrarExternosOnda(ctx context.Context, ondaID int64, es []Ev
 			return fmt.Errorf("tipo de evento %q não permitido", e.Tipo)
 		}
 	}
-	return s.escrever(ctx, func(tx *sql.Tx) error {
+	return s.escrever(ctx, func(tx *tx) error {
 		var dono string
 		if err := tx.QueryRowContext(ctx, `SELECT coordenador FROM onda WHERE id = ?`, ondaID).Scan(&dono); err != nil {
 			if semLinha(err) {

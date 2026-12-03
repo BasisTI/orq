@@ -2,7 +2,6 @@ package central
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -94,7 +93,7 @@ func (s *Store) AbrirPendencia(ctx context.Context, coord *Coordenador, ref refs
 	}
 	var alvo usAlvo
 	var numero int
-	err := s.escrever(ctx, func(tx *sql.Tx) error {
+	err := s.escrever(ctx, func(tx *tx) error {
 		var err error
 		if alvo, err = resolverUS(ctx, tx, ref, coord); err != nil {
 			return err
@@ -102,7 +101,7 @@ func (s *Store) AbrirPendencia(ctx context.Context, coord *Coordenador, ref refs
 		if err := tx.QueryRowContext(ctx, `UPDATE us SET proxima_pendencia = proxima_pendencia + 1 WHERE projeto = ? AND ref = ? RETURNING proxima_pendencia - 1`, alvo.Projeto, alvo.Ref).Scan(&numero); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO pendencia (projeto, ref, numero, tipo, texto, pane_origem, aberta, aberta_em) VALUES (?, ?, ?, ?, ?, ?, 1, ?)`,
+		if _, err := tx.ExecContext(ctx, `INSERT INTO pendencia (projeto, ref, numero, tipo, texto, pane_origem, aberta, aberta_em) VALUES (?, ?, ?, ?, ?, ?, TRUE, ?)`,
 			alvo.Projeto, alvo.Ref, numero, tipo, texto, nulo(pane), s.agora()); err != nil {
 			return err
 		}
@@ -119,7 +118,7 @@ func (s *Store) AbrirPendencia(ctx context.Context, coord *Coordenador, ref refs
 // orq pend responder): o texto dela ou, se escolheu só uma opção, "opção N (título)".
 func (s *Store) ResolverPendencia(ctx context.Context, coord *Coordenador, p refs.Pend, resposta string) (Pendencia, error) {
 	var alvo usAlvo
-	err := s.escrever(ctx, func(tx *sql.Tx) error {
+	err := s.escrever(ctx, func(tx *tx) error {
 		var err error
 		if alvo, err = resolverUS(ctx, tx, p.US, coord); err != nil {
 			return err
@@ -146,7 +145,7 @@ func (s *Store) ResolverPendencia(ctx context.Context, coord *Coordenador, p ref
 		if resposta == "" {
 			resposta = respostaRegistrada(atual, opcao, opcoesJSON)
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE pendencia SET aberta = 0, resposta = ?, resolvida_em = ? WHERE projeto = ? AND ref = ? AND numero = ?`,
+		if _, err := tx.ExecContext(ctx, `UPDATE pendencia SET aberta = FALSE, resposta = ?, resolvida_em = ? WHERE projeto = ? AND ref = ? AND numero = ?`,
 			nulo(resposta), s.agora(), alvo.Projeto, alvo.Ref, p.Numero); err != nil {
 			return err
 		}
@@ -208,11 +207,11 @@ func (f FiltroPendencias) onde() (string, []any) {
 	var args []any
 	switch {
 	case f.Resolvidas:
-		where = append(where, "p.aberta = 0")
+		where = append(where, "NOT p.aberta")
 	case f.Respondidas:
-		where = append(where, "p.aberta = 1 AND p.respondida_em IS NOT NULL")
+		where = append(where, "p.aberta AND p.respondida_em IS NOT NULL")
 	case f.Abertas:
-		where = append(where, "p.aberta = 1")
+		where = append(where, "p.aberta")
 	}
 	if f.Coord != "" {
 		where, args = append(where, "onda.coordenador = ?"), append(args, f.Coord)
@@ -243,7 +242,7 @@ func (s *Store) ListarPendencias(ctx context.Context, f FiltroPendencias) ([]Pen
 		args = append(args, f.Limite, f.Deslocamento)
 	}
 	var ps []Pendencia
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		var err error
 		ps, err = carregarPendenciasSQL(ctx, tx, false, clause, args...)
 		return err
@@ -255,7 +254,7 @@ func (s *Store) ListarPendencias(ctx context.Context, f FiltroPendencias) ([]Pen
 func (s *Store) ContarPendencias(ctx context.Context, f FiltroPendencias) (int, error) {
 	clause, args := f.onde()
 	var n int
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pendencia p JOIN us ON us.projeto = p.projeto AND us.ref = p.ref JOIN onda ON onda.id = us.onda_id `+clause, args...).Scan(&n)
 	})
 	return n, err
@@ -265,7 +264,7 @@ func (s *Store) ContarPendencias(ctx context.Context, f FiltroPendencias) (int, 
 // de um TG-312 sem projeto.
 func (s *Store) VerPendencia(ctx context.Context, coord *Coordenador, p refs.Pend) (Pendencia, error) {
 	var ps []Pendencia
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		alvo, err := resolverUS(ctx, tx, p.US, coord)
 		if err != nil {
 			return err
@@ -284,7 +283,7 @@ func (s *Store) VerPendencia(ctx context.Context, coord *Coordenador, p refs.Pen
 
 func (s *Store) verPendencia(ctx context.Context, u refs.US, numero int) (Pendencia, error) {
 	var ps []Pendencia
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		var err error
 		ps, err = carregarPendenciasSQL(ctx, tx, false, `WHERE p.projeto = ? AND p.ref = ? AND p.numero = ?`, u.Projeto, u.Ref, numero)
 		return err

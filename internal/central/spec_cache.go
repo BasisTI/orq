@@ -2,7 +2,6 @@ package central
 
 import (
 	"context"
-	"database/sql"
 
 	"github.com/BasisTI/orq/internal/refs"
 )
@@ -58,7 +57,7 @@ type SpecCache struct {
 // atual. naoEncontrado se a US não tem spec registrada.
 func (s *Store) LerSpecCache(ctx context.Context, u refs.US, sha string) (SpecCache, error) {
 	var out SpecCache
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		alvo, err := resolverUS(ctx, tx, u, nil)
 		if err != nil {
 			return err
@@ -147,7 +146,7 @@ type SpecParaLer struct {
 // SpecsParaLer lista as specs registradas com o estado do cache de cada uma.
 func (s *Store) SpecsParaLer(ctx context.Context) ([]SpecParaLer, error) {
 	var out []SpecParaLer
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT projeto, ref FROM spec ORDER BY projeto, ref`)
 		if err != nil {
 			return err
@@ -214,8 +213,8 @@ func (s *Store) SpecsParaLer(ctx context.Context) ([]SpecParaLer, error) {
 // mostra a spec na versão da validação. Só as abertas depois do último registro da spec: as
 // anteriores eram da spec velha.
 func validacoesAbertas(ctx context.Context, q querier, projeto string, ref int) ([]string, error) {
-	rows, err := q.QueryContext(ctx, `SELECT DISTINCT p.sha_validacao FROM pendencia p JOIN spec s ON s.projeto = p.projeto AND s.ref = p.ref
-		WHERE p.projeto = ? AND p.ref = ? AND p.tipo = 'validacao' AND p.aberta = 1 AND p.sha_validacao IS NOT NULL AND p.aberta_em >= s.atualizada_em ORDER BY p.numero`, projeto, ref)
+	rows, err := q.QueryContext(ctx, `SELECT p.sha_validacao FROM pendencia p JOIN spec s ON s.projeto = p.projeto AND s.ref = p.ref
+		WHERE p.projeto = ? AND p.ref = ? AND p.tipo = 'validacao' AND p.aberta AND p.sha_validacao IS NOT NULL AND p.aberta_em >= s.atualizada_em GROUP BY p.sha_validacao ORDER BY MIN(p.numero)`, projeto, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -237,7 +236,7 @@ func validacoesAbertas(ctx context.Context, q querier, projeto string, ref int) 
 // aberta. É cache: não é estado da Central e não gera evento. Spec que deixou de existir ou cujo
 // registro mudou enquanto o daemon lia (--substituir) não grava nada: o conteúdo era da spec velha.
 func (s *Store) GravarVersaoSpec(ctx context.Context, u refs.US, caminho, mrURL, sha string, atual bool, arquivos []ArquivoSpec) error {
-	return s.escrever(ctx, func(tx *sql.Tx) error {
+	return s.escrever(ctx, func(tx *tx) error {
 		if sp, err := lerLinhaSpec(ctx, tx, u.Projeto, u.Ref); err != nil || sp == nil || sp.Caminho != caminho || sp.MRURL != mrURL {
 			return err
 		}
@@ -251,7 +250,7 @@ func (s *Store) GravarVersaoSpec(ctx context.Context, u refs.US, caminho, mrURL,
 		}
 		for _, a := range arquivos {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO spec_arquivo (projeto, ref, sha, caminho, papel, ordem, conteudo, tamanho, grande_demais) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				u.Projeto, u.Ref, sha, a.Caminho, a.Papel, a.Ordem, a.Conteudo, a.Tamanho, a.GrandeDemais); err != nil {
+				u.Projeto, u.Ref, sha, a.Caminho, a.Papel, a.Ordem, textoGuardavel(a.Conteudo), a.Tamanho, a.GrandeDemais); err != nil {
 				return err
 			}
 		}
@@ -269,7 +268,7 @@ func (s *Store) GravarVersaoSpec(ctx context.Context, u refs.US, caminho, mrURL,
 // MarcarLeituraSpec registra que a forja foi consultada e limpa a falha anterior. Com sha, a versão
 // dele, que já precisa estar guardada, passa a ser a da ref atual; vazio deixa a atual como está.
 func (s *Store) MarcarLeituraSpec(ctx context.Context, u refs.US, sha string) error {
-	return s.escrever(ctx, func(tx *sql.Tx) error {
+	return s.escrever(ctx, func(tx *tx) error {
 		if sp, err := lerLinhaSpec(ctx, tx, u.Projeto, u.Ref); err != nil || sp == nil {
 			return err
 		}
@@ -293,7 +292,7 @@ func (s *Store) MarcarLeituraSpec(ctx context.Context, u refs.US, sha string) er
 
 // GravarErroLeituraSpec guarda a falha da leitura da forja. O último conteúdo bom fica.
 func (s *Store) GravarErroLeituraSpec(ctx context.Context, u refs.US, erro Erro) error {
-	return s.escrever(ctx, func(tx *sql.Tx) error {
+	return s.escrever(ctx, func(tx *tx) error {
 		if sp, err := lerLinhaSpec(ctx, tx, u.Projeto, u.Ref); err != nil || sp == nil {
 			return err
 		}
@@ -306,7 +305,7 @@ func (s *Store) GravarErroLeituraSpec(ctx context.Context, u refs.US, erro Erro)
 }
 
 // podarSpec descarta as versões que nem são a da ref atual nem de uma validação aberta.
-func podarSpec(ctx context.Context, tx *sql.Tx, projeto string, ref int) error {
+func podarSpec(ctx context.Context, tx *tx, projeto string, ref int) error {
 	manter := map[string]bool{}
 	var atual *string
 	if err := tx.QueryRowContext(ctx, `SELECT sha FROM spec_leitura WHERE projeto = ? AND ref = ?`, projeto, ref).Scan(&atual); err != nil && !semLinha(err) {
@@ -323,7 +322,7 @@ func podarSpec(ctx context.Context, tx *sql.Tx, projeto string, ref int) error {
 		manter[v] = true
 	}
 	// Versão de outro registro (pasta ou MR diferentes da atual) não serve a ninguém.
-	rows, err := tx.QueryContext(ctx, `SELECT v.sha, s.caminho IS v.caminho AND s.mr_url IS v.mr_url FROM spec_versao v JOIN spec s ON s.projeto = v.projeto AND s.ref = v.ref WHERE v.projeto = ? AND v.ref = ?`, projeto, ref)
+	rows, err := tx.QueryContext(ctx, `SELECT v.sha, s.caminho IS NOT DISTINCT FROM v.caminho AND s.mr_url IS NOT DISTINCT FROM v.mr_url FROM spec_versao v JOIN spec s ON s.projeto = v.projeto AND s.ref = v.ref WHERE v.projeto = ? AND v.ref = ?`, projeto, ref)
 	if err != nil {
 		return err
 	}
@@ -354,7 +353,7 @@ func podarSpec(ctx context.Context, tx *sql.Tx, projeto string, ref int) error {
 }
 
 // apagarCacheSpec tira todo o cache da spec (o registro foi substituído).
-func apagarCacheSpec(ctx context.Context, tx *sql.Tx, projeto string, ref int) error {
+func apagarCacheSpec(ctx context.Context, tx *tx, projeto string, ref int) error {
 	for _, t := range []string{"spec_arquivo", "spec_versao", "spec_leitura"} {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+t+` WHERE projeto = ? AND ref = ?`, projeto, ref); err != nil {
 			return err

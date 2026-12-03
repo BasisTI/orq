@@ -67,10 +67,10 @@ func Abrir(spec string, env func(string) string) (*Escuta, error) {
 	}
 	host, porta, err := net.SplitHostPort(spec)
 	if err != nil {
-		return nil, usoWeb(fmt.Sprintf("--web %q inválido", spec), "use unix:<caminho> ou 127.0.0.1:<porta>")
+		return nil, usoWeb(fmt.Sprintf("endereço %q inválido", spec), "use unix:<caminho> ou 127.0.0.1:<porta>")
 	}
 	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
-		return nil, usoWeb(fmt.Sprintf("--web %q escutaria fora do loopback", spec), "a web só escuta em 127.0.0.1; para outro dispositivo, ponha o Caddy na frente do socket Unix")
+		return nil, usoWeb(fmt.Sprintf("o endereço %q escutaria fora do loopback", spec), "a web só escuta em 127.0.0.1; para outro dispositivo, ponha o Caddy na frente do socket Unix")
 	}
 	l, err := net.Listen("tcp", net.JoinHostPort(host, porta))
 	if err != nil {

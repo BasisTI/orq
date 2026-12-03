@@ -47,7 +47,7 @@ func (s *Store) RegistrarPendencia(ctx context.Context, n NovaPendencia) (Result
 	var res ResultadoRegistro
 	var numero int
 	var alvo usAlvo
-	err := s.escrever(ctx, func(tx *sql.Tx) error {
+	err := s.escrever(ctx, func(tx *tx) error {
 		var hash, alterado *string
 		err := tx.QueryRowContext(ctx, `SELECT numero, arquivo_hash, arquivo_alterado FROM pendencia WHERE projeto = ? AND ref = ? AND slug = ?`, n.US.Projeto, n.US.Ref, n.Slug).
 			Scan(&numero, &hash, &alterado)
@@ -102,7 +102,7 @@ func (s *Store) RegistrarPendencia(ctx context.Context, n NovaPendencia) (Result
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO pendencia (projeto, ref, numero, tipo, texto, aberta, aberta_em, detalhe, opcoes, slug, arquivo, arquivo_hash, autor, sha_validacao)
-			VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			VALUES (?, ?, ?, ?, ?, TRUE, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			alvo.Projeto, alvo.Ref, numero, n.Tipo, n.Titulo, s.agora(), n.Detalhe, string(oj), n.Slug, n.Arquivo, n.Hash, n.Autor, nulo(n.SHA)); err != nil {
 			return err
 		}
@@ -121,7 +121,7 @@ func (s *Store) RegistrarPendencia(ctx context.Context, n NovaPendencia) (Result
 
 // conferirArquivo compara o conteúdo atual do arquivo com o do registro e grava o evento da
 // mudança, uma vez por conteúdo. Voltar ao conteúdo registrado apaga a marca.
-func (s *Store) conferirArquivo(ctx context.Context, tx *sql.Tx, alvo usAlvo, numero int, slug, arquivo string, registrado, visto *string, atual string) (bool, error) {
+func (s *Store) conferirArquivo(ctx context.Context, tx *tx, alvo usAlvo, numero int, slug, arquivo string, registrado, visto *string, atual string) (bool, error) {
 	if atual == "" || registrado == nil {
 		return false, nil
 	}
@@ -164,7 +164,7 @@ type ChaveSlug struct {
 // não consultar o banco arquivo por arquivo a cada 5 s.
 func (s *Store) PendenciasImportadas(ctx context.Context) (map[ChaveSlug]Importada, error) {
 	m := map[ChaveSlug]Importada{}
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT projeto, ref, slug, numero, COALESCE(arquivo_hash, ''), COALESCE(arquivo_alterado, '') FROM pendencia WHERE slug IS NOT NULL`)
 		if err != nil {
 			return err
@@ -205,8 +205,8 @@ type Aviso struct {
 // ele não recebeu.
 func (s *Store) AvisosPendentes(ctx context.Context) ([]Aviso, error) {
 	var avisos []Aviso
-	err := s.ler(ctx, func(tx *sql.Tx) error {
-		ps, err := carregarPendenciasSQL(ctx, tx, false, `WHERE p.aberta = 1 AND (
+	err := s.ler(ctx, func(tx *tx) error {
+		ps, err := carregarPendenciasSQL(ctx, tx, false, `WHERE p.aberta AND (
 			(p.respondida_em IS NOT NULL AND p.avisada_em IS NULL) OR
 			(p.respondida_em IS NULL AND p.slug IS NOT NULL AND p.abertura_avisada_em IS NULL))
 			ORDER BY COALESCE(p.respondida_em, p.aberta_em), p.id`)
@@ -237,7 +237,7 @@ func (s *Store) AvisosPendentes(ctx context.Context) ([]Aviso, error) {
 // avisada (resposta_versao), não um horário: resposta trocada depois da leitura do aviso, mesmo no
 // mesmo segundo, não conta, e o aviso novo ainda é devido.
 func (s *Store) MarcarAvisada(ctx context.Context, a Aviso) error {
-	return s.escrever(ctx, func(tx *sql.Tx) error {
+	return s.escrever(ctx, func(tx *tx) error {
 		var alvo usAlvo
 		var err error
 		if alvo, err = resolverUS(ctx, tx, a.Pendencia.RefUS(), nil); err != nil {
@@ -266,7 +266,7 @@ func (s *Store) MarcarAvisada(ctx context.Context, a Aviso) error {
 // RegistrarFalhaAviso grava pend.aviso_falhou (o coordenador não existe) uma vez por aviso:
 // o ciclo seguinte não repete o evento nem a marca. O aviso continua devido.
 func (s *Store) RegistrarFalhaAviso(ctx context.Context, a Aviso, motivo string) error {
-	return s.escrever(ctx, func(tx *sql.Tx) error {
+	return s.escrever(ctx, func(tx *tx) error {
 		alvo, err := resolverUS(ctx, tx, a.Pendencia.RefUS(), nil)
 		if err != nil {
 			return err
@@ -289,7 +289,7 @@ func (s *Store) RegistrarFalhaAviso(ctx context.Context, a Aviso, motivo string)
 // ConferirArquivoPendencia confere o conteúdo atual do arquivo de uma pendência já registrada
 // (hash) e grava a mudança no diário, uma vez por conteúdo. Não toca na pendência em si.
 func (s *Store) ConferirArquivoPendencia(ctx context.Context, u refs.US, slug, arquivo, hash string) (alterada bool, err error) {
-	err = s.escrever(ctx, func(tx *sql.Tx) error {
+	err = s.escrever(ctx, func(tx *tx) error {
 		var numero int
 		var registrado, visto *string
 		err := tx.QueryRowContext(ctx, `SELECT numero, arquivo_hash, arquivo_alterado FROM pendencia WHERE projeto = ? AND ref = ? AND slug = ?`, u.Projeto, u.Ref, slug).

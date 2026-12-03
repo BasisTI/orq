@@ -2,10 +2,8 @@ package central
 
 import (
 	"context"
-	"io/fs"
 	"strings"
 	"testing"
-	"testing/fstest"
 	"time"
 
 	"github.com/BasisTI/orq/internal/refs"
@@ -25,73 +23,6 @@ func storeComOnda(t *testing.T) (*Store, Coordenador) {
 	co := coord(t, s, "a", "wA:p1", "proj")
 	onda(t, s, co, NovaOnda{Titulo: "o", US: []refs.US{us(t, "312"), us(t, "313")}})
 	return s, co
-}
-
-// Um banco v3 com pendências migra para a 0005: elas continuam abertas, sem detalhe e sem opções.
-func TestMigracaoV3ComPendencias(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	v3 := fstest.MapFS{}
-	es, _ := fs.ReadDir(migrationsFS, "migrations")
-	for _, e := range es {
-		if e.Name() >= "0004" {
-			continue
-		}
-		b, _ := fs.ReadFile(migrationsFS, "migrations/"+e.Name())
-		v3["migrations/"+e.Name()] = &fstest.MapFile{Data: b}
-	}
-	antigo, err := OpenCom(ctx, dir, Opcoes{Migracoes: v3})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = antigo.RegistrarCoord(ctx, Registro{Nome: "a", Pane: "wA:p1", Projeto: "proj"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, q := range []string{
-		`INSERT INTO onda (id, coordenador, titulo, autorizacao_ate, ordem, criada_em) VALUES (1, 'a', 'o', 'merge', 'livre', '2026-10-11T12:00:00Z')`,
-		`INSERT INTO us (projeto, ref, onda_id, posicao, status, proxima_pendencia, atualizado_em) VALUES ('proj', 312, 1, 1, 'wait', 3, '2026-10-11T12:00:00Z')`,
-	} {
-		if _, err := antigo.db.ExecContext(ctx, q); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// O código novo não lê o esquema v3, então as pendências entram por SQL, como o orq 3 gravaria.
-	for i, txt := range []string{"primeira", "segunda"} {
-		if _, err := antigo.db.ExecContext(ctx, `INSERT INTO pendencia (projeto, ref, numero, tipo, texto, pane_origem, aberta, aberta_em) VALUES ('proj', 312, ?, 'duvida', ?, 'wB:p1', 1, '2026-10-11T12:00:00Z')`, i+1, txt); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := antigo.db.ExecContext(ctx, `UPDATE pendencia SET aberta = 0, resposta = 'sim', resolvida_em = '2026-10-11T13:00:00Z' WHERE numero = 2`); err != nil {
-		t.Fatal(err)
-	}
-	_ = antigo.Close()
-
-	var m Migracao
-	s, err := OpenCom(ctx, dir, Opcoes{AntesDeMigrar: func(x Migracao) { m = x }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	if m.De != 3 || m.Para != Schema() || m.LeitorMinimo != 4 || m.EscritorMinimo != 13 {
-		t.Fatalf("migração = %+v", m)
-	}
-	ps, err := s.ListarPendencias(ctx, FiltroPendencias{})
-	if err != nil || len(ps) != 2 {
-		t.Fatalf("pendências = %+v, %v", ps, err)
-	}
-	p1, p2 := ps[0], ps[1]
-	if p1.Estado != EstadoAberta || p1.TemDetalhe || len(p1.Opcoes) != 0 || p1.Slug != nil || p1.RespondidaEm != nil {
-		t.Fatalf("P1 = %+v", p1)
-	}
-	if p2.Estado != EstadoResolvida || p2.Resposta == nil || *p2.Resposta != "sim" {
-		t.Fatalf("P2 = %+v", p2)
-	}
-	// A pendência antiga responde pelo mesmo caminho.
-	r, err := s.ResponderPendencia(ctx, nil, refs.Pend{US: us(t, "proj/312"), Numero: 1}, Resposta{Texto: "ok", Por: "ana"})
-	if err != nil || r.Estado != EstadoRespondida {
-		t.Fatalf("responder = %+v, %v", r, err)
-	}
 }
 
 func TestEstadosRespostaETroca(t *testing.T) {

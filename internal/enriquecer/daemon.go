@@ -129,11 +129,11 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 			if ctx.Err() != nil {
 				break
 			}
-			if !ocupado(err) {
+			if !passageiro(err) {
 				falha = err
 				break
 			}
-			// Outro processo segurou o banco: tenta no próximo tick.
+			// Outro processo segurou o banco, ou ele caiu por um tempo: tenta no próximo tick.
 			d.logf("", "ciclo: %v", err)
 		}
 		if ps != nil && (!enviou || !slices.Equal(ps, assinados)) {
@@ -260,7 +260,7 @@ func (d *Daemon) remoto(ctx context.Context, sinalizar func()) error {
 	defer t.Stop()
 	for {
 		r, err := d.E.Atualizar(ctx, Opcoes{Fontes: []string{central.FonteMR, central.FonteTaiga}})
-		if err != nil && !ocupado(err) {
+		if err != nil && !passageiro(err) {
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -444,8 +444,12 @@ func (d *Daemon) logf(chave, format string, args ...any) {
 	fmt.Fprintf(d.Log, "%s %s\n", time.Now().UTC().Format(time.RFC3339), msg)
 }
 
-// ocupado diz se err é o banco_ocupado: espera de outro processo, passageira.
-func ocupado(err error) bool { return output.AsError(err).Code == "banco_ocupado" }
+// passageiro diz se err é uma falha do banco que passa sozinha: a espera de outro processo
+// (banco_ocupado) ou o Postgres fora do alcance por um tempo (banco_indisponivel).
+func passageiro(err error) bool {
+	c := output.AsError(err).Code
+	return c == "banco_ocupado" || c == "banco_indisponivel"
+}
 
 func valorDur(d, padrao time.Duration) time.Duration {
 	if d <= 0 {

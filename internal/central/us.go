@@ -2,7 +2,6 @@ package central
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 	"unicode"
@@ -215,7 +214,7 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 	}
 	var alvo usAlvo
 	alterada := false
-	err := s.escrever(ctx, func(tx *sql.Tx) error {
+	err := s.escrever(ctx, func(tx *tx) error {
 		var err error
 		if alvo, err = resolverUS(ctx, tx, ref, coord); err != nil {
 			return err
@@ -286,7 +285,7 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 
 func (s *Store) verUS(ctx context.Context, u refs.US) (US, error) {
 	var x US
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		us, err := carregarUS(ctx, tx, `WHERE projeto = ? AND ref = ?`, u.Projeto, u.Ref)
 		if err != nil {
 			return err
@@ -345,7 +344,7 @@ func (s *Store) DefinirEspera(ctx context.Context, coord *Coordenador, ref refs.
 	}
 	var alvo usAlvo
 	alterada := false
-	err := s.escrever(ctx, func(tx *sql.Tx) error {
+	err := s.escrever(ctx, func(tx *tx) error {
 		var err error
 		if alvo, err = resolverUS(ctx, tx, ref, coord); err != nil {
 			return err

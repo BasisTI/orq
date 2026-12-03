@@ -1,7 +1,10 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/pgteste"
 	"os"
 	"path/filepath"
 	"strings"
@@ -170,21 +173,22 @@ func TestTUIRecusaTodosComCoord(t *testing.T) {
 // O orq.env do diretório de configuração do plugin fornece ORQ_* sem passar por cima do
 // ambiente do processo.
 func TestAmbientePlugin(t *testing.T) {
+	banco := pgteste.Novo(t)
 	cfg := t.TempDir()
 	estado := t.TempDir()
-	escrever(t, filepath.Join(cfg, ArquivoAmbientePlugin), "# estado de teste\nexport ORQ_STATE_DIR='"+estado+"'\nHOME=/nao\nORQ_COORD = \"x\"\n")
+	escrever(t, filepath.Join(cfg, ArquivoAmbientePlugin), "# estado de teste\nexport ORQ_STATE_DIR='"+estado+"'\nHOME=/nao\nORQ_COORD = \"x\"\nORQ_DATABASE_URL="+banco+"\n")
 	base := map[string]string{"HERDR_PLUGIN_CONFIG_DIR": cfg, "ORQ_COORD": "do-processo"}
 	env := comAmbientePlugin(func(k string) string { return base[k] })
 	if env("ORQ_STATE_DIR") != estado || env("ORQ_COORD") != "do-processo" || env("HOME") != "" {
 		t.Fatalf("STATE=%q COORD=%q HOME=%q", env("ORQ_STATE_DIR"), env("ORQ_COORD"), env("HOME"))
 	}
-	// Pela CLI: o banco vai para o estado do arquivo.
+	// Pela CLI: o banco é o da URL do arquivo.
 	r := rodar(t, map[string]string{"HERDR_PLUGIN_CONFIG_DIR": cfg}, "coord", "registrar", "p")
 	if r.code != 0 {
 		t.Fatalf("exit %d %s", r.code, r.err)
 	}
-	if _, err := os.Stat(filepath.Join(estado, "central.db")); err != nil {
-		t.Fatalf("banco fora do estado do orq.env: %v", err)
+	if _, existe, err := central.LerEstado(context.Background(), banco); err != nil || !existe {
+		t.Fatalf("banco fora da URL do orq.env: existe = %v, %v", existe, err)
 	}
 }
 

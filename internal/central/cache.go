@@ -138,7 +138,7 @@ type EpicoTaiga struct {
 // LerCache devolve as linhas de cache da fonte, por chave.
 func (s *Store) LerCache(ctx context.Context, fonte string) (map[string]Cache, error) {
 	out := map[string]Cache{}
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		var err error
 		out, err = lerCache(ctx, tx, fonte)
 		return err
@@ -186,10 +186,10 @@ func erroDe(codigo, mensagem, em *string) *Erro {
 // sem erro, valor substitui o anterior e o erro some. Cache não é estado da Central e não gera
 // evento.
 func (s *Store) GravarCache(ctx context.Context, fonte, chave string, valor any, erro *Erro) error {
-	return s.escrever(ctx, func(tx *sql.Tx) error { return s.gravarCache(ctx, tx, fonte, chave, valor, erro) })
+	return s.escrever(ctx, func(tx *tx) error { return s.gravarCache(ctx, tx, fonte, chave, valor, erro) })
 }
 
-func (s *Store) gravarCache(ctx context.Context, tx *sql.Tx, fonte, chave string, valor any, erro *Erro) error {
+func (s *Store) gravarCache(ctx context.Context, tx *tx, fonte, chave string, valor any, erro *Erro) error {
 	agora := s.agora()
 	if erro != nil {
 		_, err := tx.ExecContext(ctx, `INSERT INTO cache (fonte, chave, consultado_em, erro_codigo, erro_mensagem, erro_em) VALUES (?, ?, ?, ?, ?, ?)
@@ -212,7 +212,7 @@ func (s *Store) gravarCache(ctx context.Context, tx *sql.Tx, fonte, chave string
 // GravarMR registra a consulta de uma MR e, sem erro, passa o estado para as linhas da MR. A
 // mudança de estado é da Central: cada US com a MR ganha um evento mr.estado.
 func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *Erro) error {
-	return s.escrever(ctx, func(tx *sql.Tx) error {
+	return s.escrever(ctx, func(tx *tx) error {
 		if erro != nil {
 			return s.gravarCache(ctx, tx, FonteMR, url, nil, erro)
 		}
@@ -292,7 +292,7 @@ func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *E
 
 // Suspender para as chamadas a uma ferramenta depois de erro de autenticação.
 func (s *Store) Suspender(ctx context.Context, ferramenta string, e Erro) error {
-	return s.escrever(ctx, func(tx *sql.Tx) error {
+	return s.escrever(ctx, func(tx *tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO suspensao (ferramenta, codigo, mensagem, desde) VALUES (?, ?, ?, ?)
 			ON CONFLICT (ferramenta) DO UPDATE SET codigo = excluded.codigo, mensagem = excluded.mensagem, desde = excluded.desde`,
 			ferramenta, e.Codigo, limitar(e.Mensagem, 500), s.agora())
@@ -302,7 +302,7 @@ func (s *Store) Suspender(ctx context.Context, ferramenta string, e Erro) error 
 
 // Retomar tira a suspensão da ferramenta.
 func (s *Store) Retomar(ctx context.Context, ferramenta string) error {
-	return s.escrever(ctx, func(tx *sql.Tx) error {
+	return s.escrever(ctx, func(tx *tx) error {
 		_, err := tx.ExecContext(ctx, `DELETE FROM suspensao WHERE ferramenta = ?`, ferramenta)
 		return err
 	})
@@ -311,7 +311,7 @@ func (s *Store) Retomar(ctx context.Context, ferramenta string) error {
 // Suspensoes devolve as ferramentas suspensas; Erro.Em é o início da suspensão.
 func (s *Store) Suspensoes(ctx context.Context) (map[string]Erro, error) {
 	var out map[string]Erro
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		var err error
 		out, err = suspensoes(ctx, tx)
 		return err
@@ -348,7 +348,7 @@ type Token struct {
 // TokensPublicados devolve os tokens que o orq publicou e ainda não limpou.
 func (s *Store) TokensPublicados(ctx context.Context) ([]Token, error) {
 	ts := []Token{}
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT alvo, alvo_id, nome, valor FROM token_publicado ORDER BY alvo, alvo_id, nome`)
 		if err != nil {
 			return err
@@ -368,7 +368,7 @@ func (s *Store) TokensPublicados(ctx context.Context) ([]Token, error) {
 
 // MarcarToken registra que o token foi publicado com esse valor.
 func (s *Store) MarcarToken(ctx context.Context, t Token) error {
-	return s.escrever(ctx, func(tx *sql.Tx) error {
+	return s.escrever(ctx, func(tx *tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO token_publicado (alvo, alvo_id, nome, valor, publicado_em) VALUES (?, ?, ?, ?, ?)
 			ON CONFLICT (alvo, alvo_id, nome) DO UPDATE SET valor = excluded.valor, publicado_em = excluded.publicado_em`,
 			t.Alvo, t.AlvoID, t.Nome, t.Valor, s.agora())
@@ -378,7 +378,7 @@ func (s *Store) MarcarToken(ctx context.Context, t Token) error {
 
 // DesmarcarToken esquece um token limpo (ou cujo alvo sumiu).
 func (s *Store) DesmarcarToken(ctx context.Context, t Token) error {
-	return s.escrever(ctx, func(tx *sql.Tx) error {
+	return s.escrever(ctx, func(tx *tx) error {
 		_, err := tx.ExecContext(ctx, `DELETE FROM token_publicado WHERE alvo = ? AND alvo_id = ? AND nome = ?`, t.Alvo, t.AlvoID, t.Nome)
 		return err
 	})
@@ -545,9 +545,15 @@ func FonteDaFerramenta(ferramenta string) string {
 
 func ptr(s string) *string { return &s }
 
+// textoGuardavel troca o que o Postgres não guarda num texto (NUL e UTF-8 inválido) pelo
+// caractere de substituição: texto de ferramenta externa e da forja não pode derrubar a escrita.
+func textoGuardavel(s string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(s, "\uFFFD"), "\x00", "\uFFFD")
+}
+
 // limitar corta s em n bytes sem partir runa.
 func limitar(s string, n int) string {
-	s = strings.TrimSpace(s)
+	s = strings.TrimSpace(textoGuardavel(s))
 	if len(s) <= n {
 		return s
 	}
@@ -561,7 +567,7 @@ func limitar(s string, n int) string {
 // consulta, quando ela falhou.
 func (s *Store) LerSessaoHerdr(ctx context.Context) (*SessaoHerdr, *Erro, error) {
 	var h herdrCache
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		var err error
 		h, err = lerHerdr(ctx, tx)
 		return err
@@ -579,7 +585,7 @@ func (s *Store) ReferenciaPane(ctx context.Context, id string) string {
 	if id == "" {
 		return ""
 	}
-	h, err := lerHerdr(ctx, s.db)
+	h, err := lerHerdr(ctx, conexao{s.db})
 	if err != nil || h.sessao == nil {
 		return id
 	}

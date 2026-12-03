@@ -78,7 +78,7 @@ func (s *Servidor) falhaMensagem(w http.ResponseWriter, r *http.Request, err err
 		s.erro(w, r, http.StatusConflict, "Onda encerrada", e.Cause, voltar)
 	case e.Exit == output.ExitUsage:
 		s.erro(w, r, http.StatusBadRequest, "Mensagem recusada", e.Cause, voltar)
-	case e.Code == "banco_somente_leitura" || e.Code == "versao_do_banco" || e.Code == "banco_ocupado":
+	case e.Code == "banco_somente_leitura" || e.Code == "versao_do_banco" || e.Code == "banco_ocupado" || e.Code == "banco_indisponivel":
 		s.erro(w, r, http.StatusServiceUnavailable, "Indisponível", "A Central está indisponível agora; tente de novo em instantes.", voltar)
 	default:
 		if s.Log != nil {

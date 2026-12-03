@@ -2,7 +2,6 @@ package central
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -141,7 +140,7 @@ func (s *Store) ResponderPendencia(ctx context.Context, coord *Coordenador, p re
 		return Pendencia{}, uso("resposta vazia", `passe --opcao N, o texto ou os dois: orq pend responder TG-312#P2 --opcao 1 "…"`)
 	}
 	var alvo usAlvo
-	err := s.escrever(ctx, func(tx *sql.Tx) error {
+	err := s.escrever(ctx, func(tx *tx) error {
 		var err error
 		if alvo, err = resolverUS(ctx, tx, p.US, coord); err != nil {
 			return err
@@ -220,12 +219,12 @@ type RespostaRegistrada struct {
 // HistoricoRespostas devolve todas as respostas da pendência, da mais antiga à mais nova.
 func (s *Store) HistoricoRespostas(ctx context.Context, p refs.Pend) ([]RespostaRegistrada, error) {
 	hist := []RespostaRegistrada{}
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		alvo, err := resolverUS(ctx, tx, p.US, nil)
 		if err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT ts, detalhe FROM evento WHERE projeto = ? AND ref = ? AND tipo = 'pend.responder' AND json_extract(detalhe, '$.id') = ? ORDER BY id`,
+		rows, err := tx.QueryContext(ctx, `SELECT ts, detalhe FROM evento WHERE projeto = ? AND ref = ? AND tipo = 'pend.responder' AND detalhe::jsonb ->> 'id' = ? ORDER BY id`,
 			alvo.Projeto, alvo.Ref, refs.PendID(alvo.Ref, p.Numero))
 		if err != nil {
 			return err

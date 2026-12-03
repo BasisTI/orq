@@ -2,7 +2,6 @@ package central
 
 import (
 	"context"
-	"database/sql"
 	"strings"
 
 	"github.com/BasisTI/orq/internal/output"
@@ -42,7 +41,7 @@ func (s *Store) RegistrarCoord(ctx context.Context, r Registro) (Coordenador, er
 		projeto = p
 	}
 	var c Coordenador
-	err := s.escrever(ctx, func(tx *sql.Tx) error {
+	err := s.escrever(ctx, func(tx *tx) error {
 		detalhe := map[string]any{}
 		if r.Pane != "" {
 			var outro string
@@ -58,9 +57,9 @@ func (s *Store) RegistrarCoord(ctx context.Context, r Registro) (Coordenador, er
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO coordenador (nome, pane_id, workspace_id, projeto_padrao, registrado_em) VALUES (?, ?, ?, ?, ?)
 			ON CONFLICT (nome) DO UPDATE SET
-			  pane_id = COALESCE(excluded.pane_id, pane_id),
-			  workspace_id = COALESCE(excluded.workspace_id, workspace_id),
-			  projeto_padrao = COALESCE(excluded.projeto_padrao, projeto_padrao),
+			  pane_id = COALESCE(excluded.pane_id, coordenador.pane_id),
+			  workspace_id = COALESCE(excluded.workspace_id, coordenador.workspace_id),
+			  projeto_padrao = COALESCE(excluded.projeto_padrao, coordenador.projeto_padrao),
 			  registrado_em = excluded.registrado_em`,
 			nome, nulo(r.Pane), nulo(r.Workspace), nulo(projeto), s.agora())
 		if err != nil {
@@ -88,7 +87,7 @@ type Resolucao struct {
 // $HERDR_PANE_ID registrado.
 func (s *Store) ResolverCoord(ctx context.Context, r Resolucao) (Coordenador, error) {
 	var c Coordenador
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		var err error
 		c, err = resolverCoord(ctx, tx, r)
 		return err
@@ -122,7 +121,7 @@ func resolverCoord(ctx context.Context, q querier, r Resolucao) (Coordenador, er
 // ListarCoords devolve os coordenadores em ordem de nome.
 func (s *Store) ListarCoords(ctx context.Context) ([]Coordenador, error) {
 	var cs []Coordenador
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		var err error
 		cs, err = listarCoords(ctx, tx)
 		return err
@@ -159,9 +158,5 @@ func scanCoord(r scanner) (Coordenador, error) {
 	return c, err
 }
 
-// querier é o que *sql.DB e *sql.Tx têm em comum.
-type querier interface {
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-}
+// querier é o que a conexão e a transação do pacote têm em comum.
+type querier = executor

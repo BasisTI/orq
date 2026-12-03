@@ -1,7 +1,7 @@
-// Package central guarda o estado da Central de US num SQLite: coordenadores, ondas, US, MRs,
-// pendências e o diário de eventos. Vários coordenadores escrevem no mesmo arquivo a partir de
-// processos diferentes, então toda escrita é uma transação curta que já começa com a trava de
-// escrita (BEGIN IMMEDIATE) e espera a vez pelo busy_timeout.
+// Package central guarda o estado da Central de US num PostgreSQL: coordenadores, ondas, US, MRs,
+// pendências e o diário de eventos. Vários coordenadores escrevem no mesmo banco a partir de
+// processos diferentes, então toda escrita é uma transação curta que começa tomando a trava de
+// escrita (um advisory lock do Postgres, uma por esquema) e espera a vez pelo lock_timeout.
 package central
 
 import (
@@ -10,25 +10,32 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/BasisTI/orq/internal/output"
-	_ "modernc.org/sqlite"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
-// Arquivo é o nome do banco dentro do diretório de estado; ArquivoTrava serializa a abertura.
-const (
-	Arquivo      = "central.db"
-	ArquivoTrava = "central.db.init.lock"
-)
+// VarBanco é a variável de ambiente com a URL do PostgreSQL da Central.
+const VarBanco = "ORQ_DATABASE_URL"
 
-// busyTimeout é quanto uma transação espera a trava de outro processo antes de desistir.
-const busyTimeout = 15 * time.Second
+// esperaTrava é quanto uma transação espera a trava de escrita de outro processo antes de desistir.
+const esperaTrava = 15 * time.Second
+
+// ocioMaximo derruba a transação de escrita de um processo parado no meio dela (suspenso, rede
+// cortada), para a trava não ficar presa. As escritas do orq são curtas.
+const ocioMaximo = time.Minute
+
+// TravaEscritaSQL toma, até o fim da transação, a trava que serializa as escritas na Central do
+// esquema corrente. Serve ao próprio Store e a quem precisa escrever por fora sem atravessá-lo.
+const TravaEscritaSQL = "SELECT pg_advisory_xact_lock(7303729, hashtext(current_schema()))"
+
+// maxConexoes limita as conexões de um processo ao Postgres.
+const maxConexoes = 8
 
 // Store é o acesso ao banco da Central.
 type Store struct {
@@ -40,8 +47,8 @@ type Store struct {
 	Now func() time.Time
 }
 
-// DirPadrao resolve o diretório de estado: $ORQ_STATE_DIR, depois $XDG_STATE_HOME/orq e,
-// por fim, ~/.local/state/orq.
+// DirPadrao resolve o diretório de estado (a trava e o log do daemon): $ORQ_STATE_DIR, depois
+// $XDG_STATE_HOME/orq e, por fim, ~/.local/state/orq.
 func DirPadrao(env func(string) string) (string, error) {
 	if d := env("ORQ_STATE_DIR"); d != "" {
 		return d, nil
@@ -60,36 +67,54 @@ func DirPadrao(env func(string) string) (string, error) {
 	return filepath.Join(home, ".local", "state", "orq"), nil
 }
 
-// Open abre (e cria, se preciso) o banco em dir e aplica as migrations pendentes.
-func Open(ctx context.Context, dir string) (*Store, error) {
-	return OpenCom(ctx, dir, Opcoes{})
+const recoveryBanco = "defina ORQ_DATABASE_URL=postgres://usuário:senha@host:5432/banco no ambiente ou no orq.env do plugin; para uso individual, suba um Postgres local (veja o README, \"Banco\")"
+
+// URLBanco devolve a URL do Postgres da Central, ou banco_nao_configurado.
+func URLBanco(env func(string) string) (string, error) {
+	if u := strings.TrimSpace(env(VarBanco)); u != "" {
+		return u, nil
+	}
+	return "", &output.Error{Code: "banco_nao_configurado", Cause: VarBanco + " não está definida", Recovery: recoveryBanco, Exit: output.ExitUsage}
+}
+
+// configurar interpreta a URL. O erro não repete a URL, que costuma levar a senha.
+func configurar(url string) (*pgx.ConnConfig, error) {
+	if strings.TrimSpace(url) == "" {
+		return nil, &output.Error{Code: "banco_nao_configurado", Cause: VarBanco + " não está definida", Recovery: recoveryBanco, Exit: output.ExitUsage}
+	}
+	cfg, err := pgx.ParseConfig(url)
+	if err != nil {
+		return nil, &output.Error{Code: "banco_nao_configurado", Cause: VarBanco + " não é uma URL de Postgres válida", Recovery: recoveryBanco, Exit: output.ExitUsage}
+	}
+	if cfg.ConnectTimeout == 0 {
+		cfg.ConnectTimeout = 10 * time.Second
+	}
+	if cfg.RuntimeParams["application_name"] == "" {
+		cfg.RuntimeParams["application_name"] = "orq"
+	}
+	return cfg, nil
+}
+
+// Open abre o banco da URL e aplica as migrations pendentes.
+func Open(ctx context.Context, url string) (*Store, error) {
+	return OpenCom(ctx, url, Opcoes{})
 }
 
 // OpenCom é Open com as opções de Opcoes.
-func OpenCom(ctx context.Context, dir string, o Opcoes) (*Store, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, &output.Error{Code: "estado_indisponivel", Cause: err.Error(), Recovery: "confira ORQ_STATE_DIR e as permissões do diretório", Exit: output.ExitUnexpected}
-	}
-	path := filepath.Join(dir, Arquivo)
-	// busy_timeout vem primeiro: o journal_mode(WAL) já precisa da trava num banco novo.
-	dsn := "file:" + (&url.URL{Path: path}).EscapedPath() +
-		"?_pragma=busy_timeout(" + strconv.FormatInt(busyTimeout.Milliseconds(), 10) + ")" +
-		"&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_txlock=immediate"
-	destravar, err := travarInicio(ctx, filepath.Join(dir, ArquivoTrava))
+func OpenCom(ctx context.Context, url string, o Opcoes) (*Store, error) {
+	cfg, err := configurar(url)
 	if err != nil {
 		return nil, err
 	}
-	defer destravar()
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
-	}
+	db := stdlib.OpenDB(*cfg)
+	db.SetMaxOpenConns(maxConexoes)
+	db.SetMaxIdleConns(maxConexoes / 2)
+	db.SetConnMaxIdleTime(5 * time.Minute)
 	s := &Store{db: db, Now: time.Now}
-	// O Ping abre a primeira conexão (e aplica o WAL) ainda dentro da trava.
 	inicio := time.Now()
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
-		return nil, ocupado(err, inicio)
+		return nil, traduzir(err, inicio)
 	}
 	if err := s.migrar(ctx, o); err != nil {
 		_ = db.Close()
@@ -101,19 +126,19 @@ func OpenCom(ctx context.Context, dir string, o Opcoes) (*Store, error) {
 // Close fecha o banco.
 func (s *Store) Close() error { return s.db.Close() }
 
-// migrar aplica, numa transação só, os arquivos NNNN_*.sql com número acima do user_version.
-// Um banco mais novo que este orq só é aberto, sem migrar, se a migration que o levou até lá
-// declarou que esta versão ainda o lê (veja versao.go).
+// migrar aplica, numa transação só e sob a trava de escrita, os arquivos NNNN_*.sql com número
+// acima da versão do banco. Um banco mais novo que este orq só é aberto, sem migrar, se a
+// migration que o levou até lá declarou que esta versão ainda o lê (veja versao.go).
 func (s *Store) migrar(ctx context.Context, o Opcoes) error {
 	ms, err := listarMigrations(o.fonte())
 	if err != nil {
 		return err
 	}
 	// Banco em dia não toma a trava de escrita: a maioria das aberturas é só leitura.
-	var atual int
 	inicio := time.Now()
-	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&atual); err != nil {
-		return ocupado(err, inicio)
+	atual, err := lerVersao(ctx, conexao{s.db})
+	if err != nil {
+		return traduzir(err, inicio)
 	}
 	ultima := 0
 	if len(ms) > 0 {
@@ -124,86 +149,90 @@ func (s *Store) migrar(ctx context.Context, o Opcoes) error {
 		return nil
 	}
 	if atual > ultima {
-		return s.compativel(ctx, s.db, false)
+		return traduzir(s.compativel(ctx, conexao{s.db}, false), inicio)
 	}
-	if o.AntesDeMigrar != nil {
-		leitor, escritor, err := s.declarado(ctx, ms, atual)
+	return s.travado(ctx, func(t *tx) error {
+		atual, err := lerVersao(ctx, t)
 		if err != nil {
 			return err
 		}
-		o.AntesDeMigrar(Migracao{De: atual, Para: ultima, LeitorMinimo: leitor, EscritorMinimo: escritor})
-	}
-	return s.escrever(ctx, func(tx *sql.Tx) error {
-		var atual int
-		if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&atual); err != nil {
-			return err
+		if atual == ultima {
+			return nil // outro processo migrou enquanto este esperava a trava
 		}
 		if atual > ultima {
 			return erroVersaoDoBanco(atual, ultima, 0)
+		}
+		if o.AntesDeMigrar != nil {
+			leitor, escritor, err := declarado(ctx, t, ms, atual)
+			if err != nil {
+				return err
+			}
+			o.AntesDeMigrar(Migracao{De: atual, Para: ultima, LeitorMinimo: leitor, EscritorMinimo: escritor})
 		}
 		for _, m := range ms {
 			if m.versao <= atual {
 				continue
 			}
-			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+			if _, err := t.ExecContext(ctx, m.sql); err != nil {
 				return fmt.Errorf("migration %s: %w", m.nome, err)
 			}
-			if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", m.versao)); err != nil {
-				return err
-			}
 		}
-		return gravarVersoes(ctx, tx, ms, atual)
+		return gravarVersoes(ctx, t, ms, atual)
 	})
 }
 
-// escrever roda fn numa transação de escrita; o driver abre com BEGIN IMMEDIATE (_txlock).
-func (s *Store) escrever(ctx context.Context, fn func(tx *sql.Tx) error) error {
+// travado roda fn numa transação que já tem a trava de escrita.
+func (s *Store) travado(ctx context.Context, fn func(t *tx) error) error {
 	inicio := time.Now()
-	tx, err := s.db.BeginTx(ctx, nil)
+	// READ COMMITTED explícito: com outro padrão no servidor, o instante da transação seria
+	// tirado antes da espera pela trava, e quem esperou leria o estado velho.
+	st, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		return ocupado(err, inicio)
+		return traduzir(err, inicio)
 	}
-	// Com a trava de escrita já tomada: um banco migrado por outro processo depois da abertura
-	// pode ter passado a exigir mais de quem escreve.
-	if err := s.compativel(ctx, tx, true); err != nil {
-		_ = tx.Rollback()
-		return ocupado(err, inicio)
+	defer func() { _ = st.Rollback() }()
+	// Sem argumentos o pgx usa o protocolo simples, que aceita vários comandos de uma vez.
+	preparo := fmt.Sprintf("SET LOCAL lock_timeout = %d; SET LOCAL idle_in_transaction_session_timeout = %d; %s",
+		esperaTrava.Milliseconds(), ocioMaximo.Milliseconds(), TravaEscritaSQL)
+	if _, err := st.ExecContext(ctx, preparo); err != nil {
+		return traduzir(err, inicio)
 	}
-	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
-		return ocupado(err, inicio)
+	if err := fn(&tx{conexao{st}}); err != nil {
+		return traduzir(err, inicio)
 	}
-	return ocupado(tx.Commit(), inicio)
+	return traduzir(st.Commit(), inicio)
 }
 
-// ler roda fn numa transação, para que leituras de várias tabelas vejam o mesmo instante.
-func (s *Store) ler(ctx context.Context, fn func(tx *sql.Tx) error) error {
-	inicio := time.Now()
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return ocupado(err, inicio)
-	}
-	defer func() { _ = tx.Rollback() }()
-	if err := s.compativel(ctx, tx, false); err != nil {
-		return ocupado(err, inicio)
-	}
-	return ocupado(fn(tx), inicio)
+// escrever roda fn numa transação de escrita, com a trava já tomada.
+func (s *Store) escrever(ctx context.Context, fn func(tx *tx) error) error {
+	return s.travado(ctx, func(t *tx) error {
+		// Com a trava de escrita já tomada: um banco migrado por outro processo depois da abertura
+		// pode ter passado a exigir mais de quem escreve.
+		if err := s.compativel(ctx, t, true); err != nil {
+			return err
+		}
+		return fn(t)
+	})
 }
 
-// ocupado traduz SQLITE_BUSY num erro tipado. O recovery separa o tempo de espera esgotado da
-// recusa imediata, que o busy_timeout não cobre e indica disputa que o orq devia ter evitado.
-func ocupado(err error, inicio time.Time) error {
-	if err == nil || !strings.Contains(err.Error(), "SQLITE_BUSY") {
-		return err
+// ler roda fn numa transação só de leitura em que todas as consultas veem o mesmo instante.
+func (s *Store) ler(ctx context.Context, fn func(tx *tx) error) error {
+	return s.lendo(ctx, func(t *tx) error {
+		if err := s.compativel(ctx, t, false); err != nil {
+			return err
+		}
+		return fn(t)
+	})
+}
+
+func (s *Store) lendo(ctx context.Context, fn func(tx *tx) error) error {
+	inicio := time.Now()
+	st, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return traduzir(err, inicio)
 	}
-	espera := time.Since(inicio)
-	e := &output.Error{Code: "banco_ocupado", Cause: fmt.Sprintf("%s (depois de %d ms)", err, espera.Milliseconds()), Exit: output.ExitConflict}
-	if espera >= busyTimeout-time.Second {
-		e.Recovery = fmt.Sprintf("outro processo segurou o banco por mais de %d s; veja se algum orq travou e tente de novo", int(busyTimeout.Seconds()))
-	} else {
-		e.Recovery = "o SQLite recusou a trava na hora, sem esperar o busy_timeout; tente de novo e, se repetir, reporte o caso no BasisTI/orq com esta causa"
-	}
-	return e
+	defer func() { _ = st.Rollback() }()
+	return traduzir(fn(&tx{conexao{st}}), inicio)
 }
 
 func (s *Store) agora() string { return s.Now().UTC().Format(time.RFC3339) }
@@ -218,7 +247,7 @@ type evento struct {
 	detalhe     map[string]any
 }
 
-func (s *Store) registrar(ctx context.Context, tx *sql.Tx, e evento) error {
+func (s *Store) registrar(ctx context.Context, tx *tx, e evento) error {
 	d, err := json.Marshal(e.detalhe)
 	if err != nil {
 		return err

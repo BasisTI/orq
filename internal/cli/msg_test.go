@@ -30,7 +30,7 @@ func rodarApp(env map[string]string, in string, outTTY bool, args ...string) (in
 func TestCLIMsgVerResponderList(t *testing.T) {
 	env, _ := pendEnv(t)
 	ctx := context.Background()
-	st, err := central.Open(ctx, env["ORQ_STATE_DIR"])
+	st, err := central.Open(ctx, env["ORQ_DATABASE_URL"])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestCLIMsgVerResponderList(t *testing.T) {
 	}
 
 	// Testar --arquivo com arquivo em disco.
-	st, err = central.Open(ctx, env["ORQ_STATE_DIR"])
+	st, err = central.Open(ctx, env["ORQ_DATABASE_URL"])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func TestCLIMsgVerResponderList(t *testing.T) {
 func TestCLIMsgResponderLimitesTruncamentoECR(t *testing.T) {
 	env, _ := pendEnv(t)
 	ctx := context.Background()
-	st, err := central.Open(ctx, env["ORQ_STATE_DIR"])
+	st, err := central.Open(ctx, env["ORQ_DATABASE_URL"])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +192,7 @@ func TestCLIMsgResponderLimitesTruncamentoECR(t *testing.T) {
 	}
 
 	// Mensagem continua sem resposta e pode ser respondida normalmente (com CRLF normalizado).
-	st, err = central.Open(ctx, env["ORQ_STATE_DIR"])
+	st, err = central.Open(ctx, env["ORQ_DATABASE_URL"])
 	if err != nil {
 		t.Fatal(err)
 	}

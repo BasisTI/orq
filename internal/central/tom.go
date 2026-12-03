@@ -2,20 +2,19 @@ package central
 
 import (
 	"context"
-	"database/sql"
 )
 
 // atribuirTom dá ao projeto o próximo índice de tom livre, se ele ainda não tem um, e grava o
-// evento projeto.tom na mesma transação. A transação é BEGIN IMMEDIATE, então dois processos
-// não leem o mesmo máximo; o UNIQUE de indice é a garantia de que, mesmo assim, nunca há dois
+// evento projeto.tom na mesma transação. A transação de escrita é serializada, então dois
+// processos não leem o mesmo máximo; o UNIQUE de indice é a garantia de que, mesmo assim, nunca há dois
 // projetos com o mesmo índice nem dois índices para o mesmo projeto (PRIMARY KEY).
-func (s *Store) atribuirTom(ctx context.Context, tx *sql.Tx, projeto, coord string) error {
+func (s *Store) atribuirTom(ctx context.Context, tx *tx, projeto, coord string) error {
 	if projeto == "" {
 		return nil
 	}
 	var indice int
 	err := tx.QueryRowContext(ctx, `INSERT INTO projeto_tom (projeto, indice)
-		SELECT ?, COALESCE(MAX(indice) + 1, 0) FROM projeto_tom WHERE true
+		SELECT ?::text, COALESCE(MAX(indice) + 1, 0) FROM projeto_tom WHERE true
 		ON CONFLICT (projeto) DO NOTHING RETURNING indice`, projeto).Scan(&indice)
 	if semLinha(err) {
 		return nil // já tinha

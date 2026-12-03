@@ -2,7 +2,6 @@ package central
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -76,7 +75,7 @@ func (s *Store) EnviarMensagem(ctx context.Context, ondaID int64, texto, por str
 		return Mensagem{}, uso("mensagem vazia", "escreva a mensagem ao coordenador")
 	}
 	var id int64
-	err := s.escrever(ctx, func(tx *sql.Tx) error {
+	err := s.escrever(ctx, func(tx *tx) error {
 		var dono string
 		var encerrada *string
 		err := tx.QueryRowContext(ctx, `SELECT coordenador, encerrada_em FROM onda WHERE id = ?`, ondaID).Scan(&dono, &encerrada)
@@ -90,12 +89,8 @@ func (s *Store) EnviarMensagem(ctx context.Context, ondaID int64, texto, por str
 			return conflito("onda_encerrada", fmt.Sprintf("a onda %d foi encerrada em %s", ondaID, *encerrada), "")
 		}
 		agora := s.agora()
-		res, err := tx.ExecContext(ctx, `INSERT INTO mensagem (onda_id, texto, enviada_por, enviada_em) VALUES (?, ?, ?, ?)`,
-			ondaID, texto, por, agora)
-		if err != nil {
-			return err
-		}
-		if id, err = res.LastInsertId(); err != nil {
+		if err := tx.QueryRowContext(ctx, `INSERT INTO mensagem (onda_id, texto, enviada_por, enviada_em) VALUES (?, ?, ?, ?) RETURNING id`,
+			ondaID, texto, por, agora).Scan(&id); err != nil {
 			return err
 		}
 		return s.registrar(ctx, tx, evento{
@@ -114,7 +109,7 @@ func (s *Store) EnviarMensagem(ctx context.Context, ondaID int64, texto, por str
 // VerMensagem devolve a mensagem pelo id.
 func (s *Store) VerMensagem(ctx context.Context, id int64) (Mensagem, error) {
 	var ms []Mensagem
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		var err error
 		ms, err = carregarMensagens(ctx, tx, `WHERE m.id = ?`, id)
 		return err
@@ -144,7 +139,7 @@ func (s *Store) ListarMensagens(ctx context.Context, f FiltroMensagens) ([]Mensa
 	}
 	clause += " ORDER BY m.id DESC"
 	var ms []Mensagem
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		var err error
 		ms, err = carregarMensagens(ctx, tx, clause, args...)
 		return err
@@ -163,7 +158,7 @@ func (s *Store) ResponderMensagem(ctx context.Context, coord *Coordenador, id in
 	if texto == "" {
 		return Mensagem{}, uso("resposta vazia", "passe o texto da resposta ou --arquivo <caminho> (- para stdin)")
 	}
-	err := s.escrever(ctx, func(tx *sql.Tx) error {
+	err := s.escrever(ctx, func(tx *tx) error {
 		var ondaID int64
 		var dono string
 		var respondidaEm *string
@@ -204,7 +199,7 @@ func (s *Store) ResponderMensagem(ctx context.Context, coord *Coordenador, id in
 // antiga para a mais nova.
 func (s *Store) MensagensParaAvisar(ctx context.Context) ([]AvisoMensagem, error) {
 	var avisos []AvisoMensagem
-	err := s.ler(ctx, func(tx *sql.Tx) error {
+	err := s.ler(ctx, func(tx *tx) error {
 		ms, err := carregarMensagens(ctx, tx, `WHERE m.avisada_em IS NULL AND m.respondida_em IS NULL AND o.encerrada_em IS NULL ORDER BY m.id ASC`)
 		if err != nil {
 			return err
@@ -223,7 +218,7 @@ func (s *Store) MensagensParaAvisar(ctx context.Context) ([]AvisoMensagem, error
 
 // MarcarMensagemAvisada grava avisada_em, limpa aviso_falhou_em e registra msg.avisada no diário.
 func (s *Store) MarcarMensagemAvisada(ctx context.Context, id int64) error {
-	return s.escrever(ctx, func(tx *sql.Tx) error {
+	return s.escrever(ctx, func(tx *tx) error {
 		var ondaID int64
 		var dono string
 		err := tx.QueryRowContext(ctx, `SELECT m.onda_id, o.coordenador FROM mensagem m JOIN onda o ON o.id = m.onda_id WHERE m.id = ?`, id).
@@ -253,7 +248,7 @@ func (s *Store) MarcarMensagemAvisada(ctx context.Context, id int64) error {
 // RegistrarFalhaAvisoMensagem grava aviso_falhou_em e msg.aviso_falhou uma única vez enquanto
 // aviso_falhou_em IS NULL e a mensagem ainda não foi avisada.
 func (s *Store) RegistrarFalhaAvisoMensagem(ctx context.Context, id int64, motivo string) error {
-	return s.escrever(ctx, func(tx *sql.Tx) error {
+	return s.escrever(ctx, func(tx *tx) error {
 		var ondaID int64
 		var dono string
 		err := tx.QueryRowContext(ctx, `SELECT m.onda_id, o.coordenador FROM mensagem m JOIN onda o ON o.id = m.onda_id WHERE m.id = ?`, id).

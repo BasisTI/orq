@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"regexp"
 	"runtime/debug"
 	"strings"
@@ -79,7 +81,7 @@ func (a *App) root() *cobra.Command {
 			})
 		},
 	})
-	root.AddCommand(a.coordCmd(), a.ondaCmd(), a.usCmd(), a.mrCmd(), a.specCmd(), a.pendCmd(), a.msgCmd(), a.snapshotCmd(), a.diarioCmd(), a.atualizarCmd(), a.daemonCmd(), a.tuiCmd(), a.focarCmd(), a.centralCmd(), a.pluginCmd(), a.limparCmd(), a.recursosCmd(), a.upgradeCmd())
+	root.AddCommand(a.coordCmd(), a.ondaCmd(), a.usCmd(), a.mrCmd(), a.specCmd(), a.pendCmd(), a.msgCmd(), a.snapshotCmd(), a.diarioCmd(), a.atualizarCmd(), a.daemonCmd(), a.tuiCmd(), a.focarCmd(), a.centralCmd(), a.pluginCmd(), a.limparCmd(), a.recursosCmd(), a.upgradeCmd(), a.servidorCmd())
 	return root
 }
 
@@ -145,16 +147,38 @@ func (a *App) store(ctx context.Context) (*central.Store, error) {
 	if a.st != nil {
 		return a.st, nil
 	}
-	dir, err := central.DirPadrao(a.Env)
+	url, err := central.URLBanco(a.Env)
 	if err != nil {
-		return nil, err
+		return nil, a.lembrarDoSQLite(err)
 	}
-	st, err := central.OpenCom(ctx, dir, central.Opcoes{AntesDeMigrar: a.avisarLeitores})
+	st, err := central.OpenCom(ctx, url, central.Opcoes{AntesDeMigrar: a.avisarLeitores})
 	if err != nil {
 		return nil, err
 	}
 	a.st = st
 	return st, nil
+}
+
+// ultimoComSQLite é o último commit do main em que o orq guardava o estado no central.db.
+// Vai inteiro: o `herdr plugin install` busca o ref com git fetch, que recusa o SHA curto.
+const ultimoComSQLite = "87ed6245d86223fc2e5b243a76fec280bd6e3e98"
+
+// lembrarDoSQLite completa o erro de banco não configurado de quem tem um central.db: sem isso,
+// quem atualiza e segue o recovery vê uma Central vazia e acha que perdeu os dados.
+func (a *App) lembrarDoSQLite(err error) error {
+	dir, derr := central.DirPadrao(a.Env)
+	if derr != nil {
+		return err
+	}
+	antigo := filepath.Join(dir, "central.db")
+	if _, serr := os.Stat(antigo); serr != nil {
+		return err
+	}
+	e := *output.AsError(err)
+	voltar := "orq upgrade --ref " + ultimoComSQLite
+	e.Cause += "; o " + antigo + " do orq anterior segue intacto, mas este orq não o lê (a importação é a US #125): para voltar, rode " + voltar
+	e.Recovery = "para manter a Central que está no central.db, volte com " + voltar + " e fique nesse ref até a importação (#125); definir ORQ_DATABASE_URL começa uma Central vazia"
+	return &e
 }
 
 func (a *App) resolucao() central.Resolucao {

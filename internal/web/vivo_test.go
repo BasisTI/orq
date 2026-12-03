@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"github.com/BasisTI/orq/internal/pgteste"
 	"html"
 	"net/http"
 	"net/http/httptest"
@@ -20,7 +21,7 @@ import (
 // 50 ms, o /vivo ganha um cache de 5 s por processo.
 func BenchmarkVivo(b *testing.B) {
 	ctx := context.Background()
-	st, err := central.Open(ctx, b.TempDir())
+	st, err := central.Open(ctx, pgteste.Novo(b))
 	if err != nil {
 		b.Fatal(err)
 	}

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"io/fs"
 	"os"
@@ -96,6 +97,17 @@ func TestSpecLinkGerarImprimeAURLUmaVezEGuardaSoOHash(t *testing.T) {
 	}
 	if !strings.Contains(diario, "spec.link.gerar") {
 		t.Fatalf("o gerar devia ter evento no diário: %s", diario)
+	}
+	db, err := sql.Open("pgx", env["ORQ_DATABASE_URL"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, tabela := range []string{"spec_link", "evento"} {
+		var tudo string
+		if err := db.QueryRow("SELECT COALESCE(string_agg(x::text, ' '), '') FROM " + tabela + " x").Scan(&tudo); err != nil || tudo == "" || strings.Contains(tudo, codigo) {
+			t.Errorf("o código está em %s (ou a tabela não foi lida): %v", tabela, err)
+		}
 	}
 	filepath.WalkDir(env["ORQ_STATE_DIR"], func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {

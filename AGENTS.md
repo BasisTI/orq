@@ -1,6 +1,6 @@
 # orq
 
-CLI da Central de US do orquestrador multiagente. Go, cobra, SQLite sem cgo (`modernc.org/sqlite`). Desenho: projeto `orq` no Taiga (https://agile.basis.com.br/project/orq).
+CLI e servidor da Central de US do orquestrador multiagente. Go, cobra, PostgreSQL (`github.com/jackc/pgx/v5`, sem cgo). Desenho: projeto `orq` no Taiga (https://agile.basis.com.br/project/orq).
 
 ## Build e testes
 
@@ -11,7 +11,9 @@ go test -race ./...
 gofmt -l .        # tem de sair vazio
 ```
 
-O CI (`.github/workflows/ci.yml`) roda os três no job `unit`, que não instala Node. O job `frontend` refaz o build do CSS e falha se `internal/web/estatico/` não bate, e roda `npm run contraste`. O teste de concorrência (`internal/cli`) sobe o próprio binário de teste como segundo processo; `go test -short` o pula.
+Os testes precisam de Postgres: sem `ORQ_TEST_DATABASE_URL`, o `internal/pgteste` sobe um container temporário (`postgres:17-alpine`, Docker) por binário de teste e o remove no fim; `ORQ_TEST_DOCKER_LABELS="chave=valor,…"` põe rótulos nele. Cada teste ganha um esquema próprio.
+
+O CI (`.github/workflows/ci.yml`) roda os três no job `unit`, com o Postgres como serviço, e não instala Node. O job `frontend` refaz o build do CSS e falha se `internal/web/estatico/` não bate, e roda `npm run contraste`. O teste de concorrência (`internal/cli`) sobe o próprio binário de teste como segundo processo; `go test -short` o pula.
 
 **Node só para quem edita o frontend da web** (`internal/web/tmpl/` ou `internal/web/frontend/input.css`): Node 24 (`internal/web/frontend/.nvmrc`; o determinismo do build só foi provado nele). Rode `scripts/build-frontend.sh` e commite `internal/web/estatico/`. `go build`, `go install` e `scripts/build-plugin.sh` seguem sem Node.
 
@@ -19,7 +21,9 @@ O CI (`.github/workflows/ci.yml`) roda os três no job `unit`, que não instala 
 
 - `cmd/orq`: `main`.
 - `internal/cli`: comandos cobra e saída em texto.
-- `internal/central`: store SQLite, migrations embutidas (`migrations/NNNN_*.sql`, aplicadas por `PRAGMA user_version`) e regras (status, onda, próxima US, pendências), mais o cache dos enriquecedores (`cache.go`).
+- `internal/central`: store PostgreSQL, migrations embutidas (`migrations/NNNN_*.sql`, versão em `banco_meta`) e regras (status, onda, próxima US, pendências), mais o cache dos enriquecedores (`cache.go`).
+- `internal/pgteste`: o Postgres dos testes (só `_test.go` importam). O pacote que abre banco chama `pgteste.Main` no `TestMain`, e o teste usa `pgteste.Novo(t)` antes de registrar o Cleanup que para um daemon.
+- `orq servidor` (`internal/cli/servidor.go`, `internal/web/unificado.go`): a Central, a página pública e a API num endereço só, apenas no loopback até haver login (#56).
 - `internal/enriquecer`: consultas ao Herdr, às forjas e ao Taiga, tokens de sidebar, cliente do socket do Herdr e o laço do `orq daemon`.
 - `internal/tui`: o `orq tui` (bubbletea v2 + lipgloss v2, de `charm.land`). Não volte ao bubbletea v1: o `init` dele consulta o fundo do terminal (OSC 11) em todo processo, e qualquer comando `orq` num tty que não responde esperava 5 s. `tela.go` desenha a partir do snapshot, sem terminal, e é o que os testes conferem (texto, estilos, OSC 8); `modelo.go` é o laço, o teclado e o mouse.
 - `internal/limpeza`: `recursos.json` da US, `orq limpar` (panes, worktree, branches, pastas, Docker por rótulo) e a limpeza automática do daemon (`auto.go`). Plano e execução usam os mesmos itens: o `--dry-run` é o plano sem executar.
@@ -41,9 +45,10 @@ O CI (`.github/workflows/ci.yml`) roda os três no job `unit`, que não instala 
 ## Convenções
 
 - Mensagens, docs e códigos de erro em português; saída JSON fora de terminal, texto num terminal (`--output` força).
-- Toda escrita no banco é uma transação curta (`BEGIN IMMEDIATE` via `_txlock`) e grava o seu evento no diário na mesma transação. A exceção é o que não é estado da Central: cache, suspensão, tokens publicados e a conferência das specs (`spec_conferencia`) dos enriquecedores. A mudança de estado de uma MR é estado e gera `mr.estado`.
+- Toda escrita no banco é uma transação curta (`Store.escrever`: toma o advisory lock de escrita do esquema, `lock_timeout` de 15 s) e grava o seu evento no diário na mesma transação; toda leitura é uma transação `REPEATABLE READ` só de leitura (`Store.ler`). As consultas usam `?`, que o pacote converte para `$n`. A exceção é o que não é estado da Central: cache, suspensão, tokens publicados e a conferência das specs (`spec_conferencia`) dos enriquecedores. A mudança de estado de uma MR é estado e gera `mr.estado`.
 - Ferramenta externa (`herdr`, `glab`, `gh`, `taiga`, `git`, `docker`) é chamada por caminho absoluto (`enriquecer.Ferramentas`), nunca pelo PATH, e só para ler — as exceções são o `orq central abrir` (workspace e panes da Central), o foco de pane (`herdr agent focus`), o `orq limpar` e a limpeza do daemon (fechar pane, `git worktree remove`, `branch -D`, `push --delete`, `docker rm|rmi|network rm|volume rm` por id listado e rotulado; nunca `prune`) e o daemon, que escreve no Herdr apenas os tokens `orq` (pane) e `orq_mrs` (workspace), com `--source orq`, e o aviso de pendência (`herdr agent prompt` ao pane do coordenador, só com ele `idle` ou `done`). Também escrevem no Herdr, só no pane do coordenador registrado em `orq coord`, o `orq onda criar|adicionar|encerrar` e a conferência do daemon (`internal/enriquecer/nomepane.go`): `herdr pane rename` e `herdr agent rename` com o nome da onda aberta mais recente. No Herdr o token é por nome, não por fonte: registre em `token_publicado` só depois de um `report-metadata` bem-sucedido, e limpe só se o Herdr ainda mostra o último valor do orq. Valor de outro produtor (ex. `mrs_prontas` da skill manual) não é adotado, sobrescrito nem limpo. Falha de subprocesso vira `Erro` no cache; não derruba o processo.
-- A abertura do banco (criação, WAL, migrations) fica dentro do `flock` de `central.db.init.lock`: a troca para WAL num banco novo devolve `SQLITE_BUSY` na hora, sem passar pelo `busy_timeout`.
+- As migrations rodam numa transação só, sob a mesma trava de escrita. Quem confere se uma tabela existe depois de esperar a trava consulta `pg_catalog` (o `to_regclass` responde pelo cache do backend).
+- Texto no Postgres: as colunas usam `COLLATE "C"` (a ordem é a dos bytes) e não aceitam NUL nem UTF-8 inválido; o que vem de ferramenta externa ou da forja passa por `textoGuardavel`. Erro e saída nunca repetem a senha da URL (`central.Descrever`).
 - O TUI não pode cair por falha de subprocesso ou de leitura: erro vai para a linha de status. Texto de agente passa por `limpar` antes de chegar ao terminal.
 - O plugin roda com o ambiente do servidor do Herdr (PATH mínimo): comandos do manifesto chamam `$HERDR_PLUGIN_ROOT/bin/orq` e `$HERDR_BIN_PATH`; `ORQ_*` para eles vem de `orq.env` no config-dir do plugin.
 - Teste que sobe o daemon (direta ou indiretamente) o para no `t.Cleanup` e usa `ORQ_STATE_DIR` e `ORQ_TRABALHO_DIR` temporários: o daemon varre a pasta de trabalho e escreve `.erro.txt` nela. Socket Unix de teste fica num diretório curto (`os.MkdirTemp`), por causa do limite do caminho.

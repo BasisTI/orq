@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/BasisTI/orq/internal/pgteste"
 	"net"
 	"net/http"
 	"os"
@@ -55,7 +56,7 @@ func servirNoNavegador(t *testing.T, st *central.Store, agora func() time.Time) 
 
 func abrirStore(t *testing.T) *central.Store {
 	t.Helper()
-	st, err := central.Open(context.Background(), t.TempDir())
+	st, err := central.Open(context.Background(), pgteste.Novo(t))
 	if err != nil {
 		t.Fatal(err)
 	}

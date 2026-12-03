@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/BasisTI/orq/internal/pgteste"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -108,7 +109,7 @@ func novo(t *testing.T) *cen {
 	git(t, c.wt, "push", "-q", "-u", "origin", "TG-13")
 	c.tip = git(t, c.wt, "rev-parse", "HEAD")
 
-	st, err := central.Open(context.Background(), filepath.Join(dir, "estado"))
+	st, err := central.Open(context.Background(), pgteste.Novo(t))
 	if err != nil {
 		t.Fatal(err)
 	}

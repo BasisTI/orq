@@ -20,7 +20,7 @@ import (
 var ferramentasDoctor = []string{"herdr", "glab", "gh", "taiga", "git", "docker", "go"}
 
 // raizesDoctor são as opções que o daemon e o coordenador precisam ver iguais.
-var raizesDoctor = []string{"ORQ_STATE_DIR", "ORQ_TRABALHO_DIR", "ORQ_TMP_DIR", "ORQ_LIMPEZA_AUTOMATICA"}
+var raizesDoctor = []string{central.VarBanco, "ORQ_STATE_DIR", "ORQ_TRABALHO_DIR", "ORQ_TMP_DIR", "ORQ_LIMPEZA_AUTOMATICA"}
 
 // Origens de um valor, no doctor.
 const (
@@ -63,6 +63,8 @@ func (v visao) valor(chave string) (valor, origem string) {
 		}
 	}
 	switch chave {
+	case central.VarBanco:
+		return central.Descrever(v.env(chave)), origem
 	case "ORQ_STATE_DIR":
 		d, err := central.DirPadrao(v.env)
 		if err != nil {

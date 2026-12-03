@@ -17,8 +17,8 @@ import (
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/enriquecer"
 	"github.com/BasisTI/orq/internal/output"
+	"github.com/BasisTI/orq/internal/pgteste"
 	"github.com/BasisTI/orq/internal/semdaemon"
-	_ "modernc.org/sqlite"
 )
 
 const (
@@ -35,7 +35,7 @@ var (
 )
 
 func TestMain(m *testing.M) {
-	code := semdaemon.Main(m)
+	code := pgteste.Main(func() int { return semdaemon.Main(m) })
 	if binsDir != "" {
 		os.RemoveAll(binsDir)
 	}
@@ -73,7 +73,7 @@ func (e errString) Error() string { return string(e) }
 // debaixo de um diretório temporário.
 type casa struct {
 	t                   *testing.T
-	raiz, estado        string
+	raiz, estado, banco string
 	goBin, plugin, path string // arquivos orq
 	antigo, novo        string
 	env                 map[string]string
@@ -103,8 +103,13 @@ func copiar(t *testing.T, de, para string) {
 func novaCasa(t *testing.T) *casa {
 	t.Helper()
 	antigo, novo := binarios(t)
+	// O banco vem antes do cleanup que para o daemon: o esquema só some depois dele.
+	banco := pgteste.Novo(t)
+	// Como na vida real, o processo do upgrade também tem a URL no ambiente: é o que um daemon
+	// subido sem antecessor herda.
+	t.Setenv("ORQ_DATABASE_URL", banco)
 	raiz := t.TempDir()
-	c := &casa{t: t, raiz: raiz, estado: filepath.Join(raiz, "estado"), antigo: antigo, novo: novo}
+	c := &casa{t: t, raiz: raiz, banco: banco, estado: filepath.Join(raiz, "estado"), antigo: antigo, novo: novo}
 	// O upgrade sobe um daemon novo por conta própria; este cleanup o para em qualquer teste,
 	// também quando o teste falha no meio. Roda antes do t.TempDir() apagar o estado.
 	t.Cleanup(c.pararDaemon)
@@ -140,10 +145,11 @@ case "$1 $2" in
 esac
 `, 0o755)
 	c.env = map[string]string{
-		"HOME":          raiz,
-		"PATH":          filepath.Join(raiz, ".local", "bin"),
-		"ORQ_GO_BIN":    filepath.Join(raiz, "bin", "go"),
-		"ORQ_HERDR_BIN": filepath.Join(raiz, "bin", "herdr"),
+		"HOME":             raiz,
+		"ORQ_DATABASE_URL": banco,
+		"PATH":             filepath.Join(raiz, ".local", "bin"),
+		"ORQ_GO_BIN":       filepath.Join(raiz, "bin", "go"),
+		"ORQ_HERDR_BIN":    filepath.Join(raiz, "bin", "herdr"),
 	}
 	return c
 }
@@ -174,7 +180,7 @@ func (c *casa) falha(nome string) { escrever(c.t, filepath.Join(c.raiz, "falha-"
 func (c *casa) subirDaemon(bin string) string {
 	c.t.Helper()
 	cmd := exec.Command(bin, "daemon", "--detach", "--output", "json", "--tick", "1h", "--intervalo-remoto", "2h")
-	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+c.estado, "ORQ_TEST_MARCA=preservada",
+	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+c.estado, "ORQ_DATABASE_URL="+c.banco, "ORQ_TEST_MARCA=preservada",
 		"ORQ_HERDR_BIN=/nao/existe/herdr", "ORQ_GLAB_BIN=/nao/existe/glab", "ORQ_GH_BIN=/nao/existe/gh", "ORQ_TAIGA_BIN=/nao/existe/taiga",
 		"HERDR_SOCKET_PATH="+filepath.Join(c.raiz, "sem.sock"))
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -614,15 +620,15 @@ func TestUpgradeNaoConfirmaDaemonQueNaoAbriuOBanco(t *testing.T) {
 	c.instalarNovo()
 	c.subirDaemon(c.plugin)
 
-	alterarBanco(t, c.estado, "UPDATE banco_meta SET valor = '99'", "PRAGMA user_version = 99")
-	// A trava de início presa por 1 s: o filho tem de esperar por ela antes de abrir o banco, e
-	// a trava de daemon que ele já segura não pode valer como "pronto".
-	f, err := os.OpenFile(filepath.Join(c.estado, "central.db.init.lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	alterarBanco(t, c.banco, "UPDATE banco_meta SET valor = '99'")
+	// O banco_meta preso por 1 s: o filho tem de esperar antes de abrir o banco, e a trava de
+	// daemon que ele já segura não pode valer como "pronto".
+	db := abrirCru(t, c.banco)
+	preso, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	fd := int(f.Fd())
-	if err := syscall.Flock(fd, syscall.LOCK_EX); err != nil {
+	if _, err := preso.Exec("LOCK TABLE banco_meta IN ACCESS EXCLUSIVE MODE"); err != nil {
 		t.Fatal(err)
 	}
 	var liberou sync.WaitGroup
@@ -630,10 +636,9 @@ func TestUpgradeNaoConfirmaDaemonQueNaoAbriuOBanco(t *testing.T) {
 	go func() {
 		defer liberou.Done()
 		time.Sleep(time.Second)
-		_ = syscall.Flock(fd, syscall.LOCK_UN)
+		_ = preso.Rollback()
 	}()
-	// A goroutine usa o descritor: só fecha o arquivo depois que ela termina.
-	defer func() { liberou.Wait(); f.Close() }()
+	defer liberou.Wait()
 
 	r, err := c.executar(Opcoes{})
 	if codigoDe(err) != "upgrade_incompleto" || r.OK {
@@ -652,14 +657,14 @@ func TestUpgradeNaoConfirmaDaemonQueNaoAbriuOBanco(t *testing.T) {
 // registra o erro, solta a trava e sai com 4, em vez de ficar vivo sem escrever.
 func TestDaemonSaiQuandoOBancoPassaAExigirMais(t *testing.T) {
 	for _, tc := range []struct{ nome, leitor, escritor, codigo string }{
-		{"escritor", "4", "99", "banco_somente_leitura"},
+		{"escritor", "14", "99", "banco_somente_leitura"},
 		{"leitor", "99", "99", "versao_do_banco"},
 	} {
 		t.Run(tc.nome, func(t *testing.T) {
 			c := novaCasa(t)
 			var stderr strings.Builder
 			cmd := exec.Command(c.plugin, "daemon", "--tick", "200ms", "--intervalo-remoto", "1h")
-			cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+c.estado, "ORQ_HERDR_BIN=/nao/existe/herdr",
+			cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+c.estado, "ORQ_DATABASE_URL="+c.banco, "ORQ_HERDR_BIN=/nao/existe/herdr",
 				"HERDR_SOCKET_PATH="+filepath.Join(c.raiz, "sem.sock"))
 			cmd.Stderr = &stderr
 			if err := cmd.Start(); err != nil {
@@ -674,9 +679,9 @@ func TestDaemonSaiQuandoOBancoPassaAExigirMais(t *testing.T) {
 				}
 				time.Sleep(25 * time.Millisecond)
 			}
-			esperarBanco(t, c.estado)
-			alterarBanco(t, c.estado, "UPDATE banco_meta SET valor = '"+tc.leitor+"' WHERE chave = 'leitor_minimo'",
-				"UPDATE banco_meta SET valor = '"+tc.escritor+"' WHERE chave = 'escritor_minimo'", "PRAGMA user_version = 99")
+			esperarBanco(t, c.banco)
+			alterarBanco(t, c.banco, "UPDATE banco_meta SET valor = '"+tc.leitor+"' WHERE chave = 'leitor_minimo'",
+				"UPDATE banco_meta SET valor = '"+tc.escritor+"' WHERE chave = 'escritor_minimo'", "UPDATE banco_meta SET valor = '99' WHERE chave = 'versao'")
 			select {
 			case err := <-saiu:
 				ee, ok := err.(*exec.ExitError)
@@ -700,15 +705,15 @@ func TestDaemonSaiQuandoOBancoPassaAExigirMais(t *testing.T) {
 // pronto: o --detach falha com a causa, em vez de devolver 0 e deixar o daemon sair depois.
 func TestDetachFalhaQuandoODaemonNaoPodeEscrever(t *testing.T) {
 	c := novaCasa(t)
-	s, err := central.Open(context.Background(), c.estado)
+	s, err := central.Open(context.Background(), c.banco)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
-	alterarBanco(t, c.estado, "UPDATE banco_meta SET valor = '99' WHERE chave = 'escritor_minimo'", "PRAGMA user_version = 99")
+	alterarBanco(t, c.banco, "UPDATE banco_meta SET valor = '99' WHERE chave = 'escritor_minimo'", "UPDATE banco_meta SET valor = '99' WHERE chave = 'versao'")
 
 	cmd := exec.Command(c.plugin, "daemon", "--detach", "--output", "json")
-	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+c.estado, "ORQ_HERDR_BIN=/nao/existe/herdr", "HERDR_SOCKET_PATH="+filepath.Join(c.raiz, "sem.sock"))
+	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+c.estado, "ORQ_DATABASE_URL="+c.banco, "ORQ_HERDR_BIN=/nao/existe/herdr", "HERDR_SOCKET_PATH="+filepath.Join(c.raiz, "sem.sock"))
 	out, err := cmd.CombinedOutput()
 	ee, ok := err.(*exec.ExitError)
 	if !ok || ee.ExitCode() != 4 {
@@ -728,7 +733,7 @@ func TestDaemonNaoPassaOPipeDeProntidaoAosSubprocessos(t *testing.T) {
 	saida := filepath.Join(c.raiz, "fd3.txt")
 	escrever(t, filepath.Join(c.raiz, "herdr-fd"), "#!/bin/sh\nif [ -L /proc/$$/fd/3 ]; then echo aberto > '"+saida+"'; else echo fechado > '"+saida+"'; fi\nexit 1\n", 0o755)
 	cmd := exec.Command(c.plugin, "daemon", "--detach", "--output", "json", "--tick", "100ms", "--intervalo-remoto", "1h")
-	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+c.estado, "ORQ_HERDR_BIN="+filepath.Join(c.raiz, "herdr-fd"),
+	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+c.estado, "ORQ_DATABASE_URL="+c.banco, "ORQ_HERDR_BIN="+filepath.Join(c.raiz, "herdr-fd"),
 		"ORQ_GLAB_BIN=/nao/existe/glab", "ORQ_GH_BIN=/nao/existe/gh", "ORQ_TAIGA_BIN=/nao/existe/taiga",
 		"HERDR_SOCKET_PATH="+filepath.Join(c.raiz, "sem.sock"))
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -766,39 +771,39 @@ func TestTravaNaLinhaConfereODispositivo(t *testing.T) {
 	}
 }
 
-// alterarBanco aplica comandos ao banco de um diretório de estado por fora da Store, enquanto um
-// daemon de teste pode estar escrevendo nele: a conexão espera a trava (busy_timeout) e toma a de
-// escrita de uma vez (_txlock=immediate), numa transação só.
-// esperarBanco espera o daemon criar o banco: ele pega a trava antes de abrir e migrar o
-// central.db, então a trava ativa não basta para alterar o banco.
-func esperarBanco(t *testing.T, dir string) {
+// esperarBanco espera o daemon migrar o banco: ele pega a trava de daemon antes de abri-lo,
+// então a trava ativa não basta para alterar o banco.
+func esperarBanco(t *testing.T, url string) {
 	t.Helper()
 	for i := 0; i < 400; i++ {
-		if db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "central.db")+"?mode=ro&_pragma=busy_timeout(5000)"); err == nil {
-			var n int
-			err := db.QueryRow("SELECT count(*) FROM sqlite_master WHERE name = 'banco_meta'").Scan(&n)
-			db.Close()
-			if err == nil && n == 1 {
-				return
-			}
+		if _, existe, err := central.LerEstado(context.Background(), url); err == nil && existe {
+			return
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	t.Fatal("o daemon não criou o banco")
+	t.Fatal("o daemon não migrou o banco")
 }
 
-func alterarBanco(t *testing.T, dir string, comandos ...string) {
+// abrirCru abre o banco por fora da Store.
+func abrirCru(t *testing.T, url string) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "central.db")+"?_pragma=busy_timeout(15000)&_txlock=immediate")
+	db, err := sql.Open("pgx", url)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	tx, err := db.Begin()
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+// alterarBanco aplica comandos ao banco por fora da Store, enquanto um daemon de teste pode estar
+// escrevendo nele: uma transação só, com a trava de escrita tomada.
+func alterarBanco(t *testing.T, url string, comandos ...string) {
+	t.Helper()
+	tx, err := abrirCru(t, url).Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range comandos {
+	for _, c := range append([]string{central.TravaEscritaSQL}, comandos...) {
 		if _, err := tx.Exec(c); err != nil {
 			_ = tx.Rollback()
 			t.Fatalf("%s: %v", c, err)

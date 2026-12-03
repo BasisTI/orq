@@ -41,9 +41,9 @@ func TestGerarLinkGuardaSoOHashESemCodigoNoDiario(t *testing.T) {
 	}
 	// Varredura: nada do banco (tabela de links e diário) tem o código em claro.
 	for _, c := range []string{a.Codigo, b.Codigo} {
-		for _, q := range []string{"SELECT group_concat(hash || rotulo || criado_em, '|') FROM spec_link", "SELECT group_concat(detalhe || tipo, '|') FROM evento"} {
+		for _, q := range []string{"SELECT string_agg(hash || rotulo || criado_em, '|') FROM spec_link", "SELECT string_agg(detalhe || tipo, '|') FROM evento"} {
 			var todo string
-			if err := s.db.QueryRow(q).Scan(&todo); err != nil {
+			if err := (conexao{s.db}).QueryRowContext(context.Background(), q).Scan(&todo); err != nil {
 				t.Fatal(err)
 			}
 			if strings.Contains(todo, c) || strings.Contains(todo, HashCodigoLink(c)) && strings.Contains(q, "evento") {
@@ -51,7 +51,7 @@ func TestGerarLinkGuardaSoOHashESemCodigoNoDiario(t *testing.T) {
 			}
 		}
 		var n int
-		if err := s.db.QueryRow(`SELECT COUNT(*) FROM spec_link WHERE hash = ?`, HashCodigoLink(c)).Scan(&n); err != nil || n != 1 {
+		if err := (conexao{s.db}).QueryRowContext(context.Background(), `SELECT COUNT(*) FROM spec_link WHERE hash = ?`, HashCodigoLink(c)).Scan(&n); err != nil || n != 1 {
 			t.Fatalf("hash de %q: %d, %v", c, n, err)
 		}
 	}
@@ -80,7 +80,7 @@ func TestGerarLinkRecusaEntradaInvalida(t *testing.T) {
 		}
 	}
 	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM spec_link`).Scan(&n); err != nil || n != 0 {
+	if err := (conexao{s.db}).QueryRowContext(context.Background(), `SELECT COUNT(*) FROM spec_link`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("links = %d, %v", n, err)
 	}
 	// Sem spec registrada, não há o que compartilhar.
@@ -283,7 +283,7 @@ func TestEstadoPublicoEntregueExigeMRDoCodigoMesclada(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ondaID int64
-	if err := s.db.QueryRow(`SELECT onda_id FROM us WHERE ref = 59`).Scan(&ondaID); err != nil {
+	if err := (conexao{s.db}).QueryRowContext(context.Background(), `SELECT onda_id FROM us WHERE ref = 59`).Scan(&ondaID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.EncerrarOnda(ctx, co.Nome, ondaID); err != nil {
@@ -362,59 +362,6 @@ func TestSubstituirIncrementaAVersaoMantemOsLinksEContaOsAtivos(t *testing.T) {
 	}
 }
 
-// A migration calcula a versão dos registros existentes pelas substituições do diário.
-func TestMigracaoCalculaAVersaoPelasSubstituicoes(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	s, err := Open(ctx, dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	base := time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
-	n := 0
-	s.Now = func() time.Time { n++; return base.Add(time.Duration(n) * time.Second) }
-	co := coord(t, s, "a", "p1", "proj")
-	onda(t, s, co, NovaOnda{Titulo: "o", US: []refs.US{us(t, "59"), us(t, "60")}})
-	for i, c := range []string{"docs/a", "docs/b", "docs/c"} {
-		if _, err := s.RegistrarSpec(ctx, &co, us(t, "59"), c, mrSpec, i > 0); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := s.RegistrarSpec(ctx, &co, us(t, "60"), "docs/z", "https://github.com/BasisTI/orq/pull/45", false); err != nil {
-		t.Fatal(err)
-	}
-	u := refs.US{Projeto: "proj", Ref: 59}
-	if err := s.GravarVersaoSpec(ctx, u, "docs/c", mrSpec, "aaaa", true, arquivosCache("v")); err != nil {
-		t.Fatal(err)
-	}
-	// Volta ao banco da 0012: sem a tabela de links e sem as colunas novas.
-	for _, q := range []string{"DROP TABLE spec_link", "ALTER TABLE spec DROP COLUMN versao", "ALTER TABLE spec_versao DROP COLUMN caminho", "ALTER TABLE spec_versao DROP COLUMN mr_url", "DROP TABLE banco_meta", "PRAGMA user_version = 12"} {
-		if _, err := s.db.Exec(q); err != nil {
-			t.Fatal(q, err)
-		}
-	}
-	_ = s.Close()
-	var m Migracao
-	s, err = OpenCom(ctx, dir, Opcoes{AntesDeMigrar: func(x Migracao) { m = x }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	if m.De != 12 || m.Para != 13 || m.EscritorMinimo != 13 || m.LeitorMinimo != 4 {
-		t.Fatalf("migração = %+v", m)
-	}
-	for ref, quer := range map[int]int{59: 3, 60: 1} {
-		var v int
-		if err := s.db.QueryRow(`SELECT versao FROM spec WHERE ref = ?`, ref).Scan(&v); err != nil || v != quer {
-			t.Errorf("TG-%d: versão %d, quero %d (%v)", ref, v, quer, err)
-		}
-	}
-	// A versão do cache existente passa a ser do registro atual.
-	if sc, err := s.LerSpecCache(ctx, u, "aaaa"); err != nil || sc.Versao == nil {
-		t.Fatalf("cache depois da migration: %+v, %v", sc, err)
-	}
-}
-
 // Corrida entre o daemon e o --substituir: o daemon leu a spec velha e só grava depois da troca.
 func TestGravarVersaoDoRegistroVelhoNaoGrava(t *testing.T) {
 	ctx := context.Background()
@@ -453,10 +400,10 @@ func TestVersaoDeOutroRegistroNaoContaNemAparece(t *testing.T) {
 	if err := s.GravarVersaoSpec(ctx, ur, "docs/specs/x/tg-59-y", mrSpec, "boa", true, arquivosCache("boa")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.Exec(`INSERT INTO spec_versao (projeto, ref, sha, lida_em, caminho, mr_url) VALUES ('proj', 59, 'velha', 'x', 'docs/outra', ?)`, mrSpec); err != nil {
+	if _, err := (conexao{s.db}).ExecContext(context.Background(), `INSERT INTO spec_versao (projeto, ref, sha, lida_em, caminho, mr_url) VALUES ('proj', 59, 'velha', 'x', 'docs/outra', ?)`, mrSpec); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.Exec(`INSERT INTO spec_versao (projeto, ref, sha, lida_em) VALUES ('proj', 59, 'semregistro', 'x')`); err != nil {
+	if _, err := (conexao{s.db}).ExecContext(context.Background(), `INSERT INTO spec_versao (projeto, ref, sha, lida_em) VALUES ('proj', 59, 'semregistro', 'x')`); err != nil {
 		t.Fatal(err)
 	}
 	ls, err := s.SpecsParaLer(ctx)
@@ -471,7 +418,7 @@ func TestVersaoDeOutroRegistroNaoContaNemAparece(t *testing.T) {
 		t.Fatal(err)
 	}
 	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM spec_versao`).Scan(&n); err != nil || n != 1 {
+	if err := (conexao{s.db}).QueryRowContext(context.Background(), `SELECT COUNT(*) FROM spec_versao`).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("versões depois da poda = %d, %v", n, err)
 	}
 }

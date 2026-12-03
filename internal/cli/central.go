@@ -36,6 +36,20 @@ type ResultadoCentral struct {
 	Criado      bool          `json:"criado"`
 	Focado      bool          `json:"focado"`
 	Panes       []PaneCentral `json:"panes"`
+	Avisos      []string      `json:"avisos,omitempty"`
+}
+
+// envDoBanco decide como o pane da Central recebe o banco: uma URL sem senha vai por --env; com
+// senha, não vai para a linha de comando (outros usuários da máquina a veriam), e o pane só a
+// acha se ela estiver no orq.env, que o orq de lá também lê.
+func envDoBanco(url string, doArquivo bool) (env, aviso string) {
+	switch {
+	case url == "" || doArquivo:
+		return "", ""
+	case central.TemSenha(url):
+		return "", central.VarBanco + " tem senha e não foi passada aos panes pela linha de comando: ponha-a no orq.env do plugin, ou tire a senha da URL e use o ~/.pgpass"
+	}
+	return central.VarBanco + "=" + url, ""
 }
 
 func (a *App) centralCmd() *cobra.Command {
@@ -92,6 +106,11 @@ func textoCentral(w io.Writer, r ResultadoCentral) error {
 	}
 	if _, err := fmt.Fprintf(w, "workspace %s (%s) %s\n", q(r.Workspace), ws, estado); err != nil {
 		return err
+	}
+	for _, av := range r.Avisos {
+		if _, err := fmt.Fprintf(w, "aviso: %s\n", q(av)); err != nil {
+			return err
+		}
 	}
 	if len(r.Panes) == 0 {
 		_, err := fmt.Fprintln(w, "nenhum coordenador com onda aberta")
@@ -191,6 +210,13 @@ func (a *App) abrirCentral(ctx context.Context, nome string, focar bool) (Result
 		if v := a.Env(k); v != "" {
 			envs = append(envs, k+"="+v)
 		}
+	}
+	banco, aviso := envDoBanco(a.Env(central.VarBanco), a.origemVar(central.VarBanco) != "")
+	if banco != "" {
+		envs = append(envs, banco)
+	}
+	if aviso != "" {
+		r.Avisos = append(r.Avisos, aviso)
 	}
 	var flagsEnv []string
 	for _, e := range envs {
