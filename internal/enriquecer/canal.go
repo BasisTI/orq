@@ -33,6 +33,13 @@ func (d *Daemon) canal(ctx context.Context, c chamados, sinalizar func()) error 
 	var cursor int64
 	pausa := valorDur(d.Reconexao, 5*time.Second)
 	for ctx.Err() == nil {
+		if d.suspenso() {
+			select {
+			case <-ctx.Done():
+			case <-time.After(pausa):
+			}
+			continue
+		}
 		inicio := time.Now()
 		a, err := d.Canal.EsperarAcoes(ctx, cursor, esperaDoCanal)
 		if ctx.Err() != nil {
@@ -42,7 +49,9 @@ func (d *Daemon) canal(ctx context.Context, c chamados, sinalizar func()) error 
 			if !Passageiro(err) {
 				return err
 			}
-			d.logf("canal", "canal com o servidor: %s", output.AsError(err).Code)
+			if !d.suspender(err) {
+				d.logf("canal", "canal com o servidor: %s", output.AsError(err).Code)
+			}
 		} else {
 			d.logf("canal", "")
 			cursor = a.Cursor

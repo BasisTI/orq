@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/BasisTI/orq/internal/central"
@@ -49,6 +50,10 @@ type Daemon struct {
 	// Canal, se não nulo, é a conexão que o daemon mantém aberta com o servidor: quando chega uma
 	// ação, o ciclo dela roda na hora, sem esperar o tempo.
 	Canal Canal
+	// DirEstado, se não vazio, recebe a marca de envios suspensos (ArquivoSuspensao).
+	DirEstado string
+
+	semEnvios atomic.Bool
 
 	mu      sync.Mutex
 	ultimos map[string]string
@@ -61,6 +66,9 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 	ctx, cancelar := context.WithCancel(ctx)
 	defer cancelar()
 	tick := valorDur(d.Tick, 5*time.Second)
+	// Marca de um daemon que morreu sem sair.
+	d.apagarSuspensao()
+	defer d.apagarSuspensao()
 	gatilho := make(chan struct{}, 1)
 	sinalizar := func() {
 		select {
@@ -146,9 +154,13 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 				falha = err
 				break
 			}
-			// O servidor ou o banco dele está ocupado ou fora do alcance: tenta no próximo tick.
-			d.logf("ciclo", "ciclo: %s: %s", output.AsError(err).Code, output.AsError(err).Cause)
+			// O servidor ou o banco dele está ocupado ou fora do alcance, ou não aceita a
+			// credencial: tenta no próximo tick.
+			if !d.suspender(err) {
+				d.logf("ciclo", "ciclo: %s: %s", output.AsError(err).Code, output.AsError(err).Cause)
+			}
 		} else {
+			d.retomar()
 			d.logf("ciclo", "")
 		}
 		if ps != nil && (!enviou || !slices.Equal(ps, assinados)) {
@@ -274,6 +286,14 @@ func (d *Daemon) remoto(ctx context.Context, sinalizar func()) error {
 	t := time.NewTicker(valorDur(d.IntervaloRemoto, 15*time.Second))
 	defer t.Stop()
 	for {
+		if d.suspenso() {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-t.C:
+				continue
+			}
+		}
 		r, err := d.E.Atualizar(ctx, Opcoes{Fontes: []string{central.FonteMR, central.FonteTaiga}})
 		if err != nil && !Passageiro(err) {
 			if ctx.Err() != nil {
@@ -281,7 +301,7 @@ func (d *Daemon) remoto(ctx context.Context, sinalizar func()) error {
 			}
 			return err
 		}
-		if err != nil {
+		if err != nil && !d.suspender(err) {
 			d.logf("", "MR e Taiga: %v", err)
 		}
 		consultou := false
@@ -321,10 +341,15 @@ func (d *Daemon) repetir(ctx context.Context, intervalo time.Duration, chamada <
 	t := time.NewTicker(intervalo)
 	defer t.Stop()
 	for {
-		if err := c.Ciclo(ctx); err != nil && ctx.Err() == nil {
-			d.logf(chave, "%s: %v", nome, err)
-		} else if err == nil {
-			d.logf(chave, "")
+		// Sem credencial aceita, o ciclo não roda: nada a enviar, e nenhuma consulta à toa.
+		if !d.suspenso() {
+			if err := c.Ciclo(ctx); err != nil && ctx.Err() == nil {
+				if !d.suspender(err) {
+					d.logf(chave, "%s: %v", nome, err)
+				}
+			} else if err == nil {
+				d.logf(chave, "")
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -431,11 +456,13 @@ func (d *Daemon) logf(chave, format string, args ...any) {
 
 // Passageiro diz se err é uma falha que passa sozinha ou que se resolve do lado do servidor, sem
 // reiniciar o daemon: o servidor fora do alcance, sem resposta ou por atualizar, e o banco dele
-// ocupado, fora do alcance ou numa versão que ele não escreve.
+// ocupado, fora do alcance ou numa versão que ele não escreve. A credencial recusada se resolve
+// com um orq login, sem reiniciar, e o Keycloak fora do alcance passa.
 func Passageiro(err error) bool {
 	switch output.AsError(err).Code {
 	case "servidor_indisponivel", "servidor_sem_resposta", "servidor_desatualizado",
-		"banco_ocupado", "banco_indisponivel", "banco_somente_leitura", "versao_do_banco":
+		"banco_ocupado", "banco_indisponivel", "banco_somente_leitura", "versao_do_banco",
+		"nao_autenticado", "provedor_indisponivel":
 		return true
 	}
 	return false

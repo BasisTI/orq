@@ -282,3 +282,13 @@ func (a *App) processo() func(string) string {
 	}
 	return a.Env
 }
+
+// doctorSuspensao diz que o daemon no ar está sem credencial que o orq servidor aceite.
+func doctorSuspensao(add func(nome, estado, detalhe string), dir string) {
+	if ativo, _, err := enriquecer.DaemonAtivo(dir); err != nil || !ativo {
+		return
+	}
+	if s, ok := enriquecer.LerSuspensao(dir); ok {
+		add("autenticação do daemon", "erro", fmt.Sprintf("envios suspensos desde %s: %s; %s", hora.DataHoraRFC(s.Desde), visivel(s.Causa), visivel(s.Recovery)))
+	}
+}

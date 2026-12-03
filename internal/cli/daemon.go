@@ -151,7 +151,11 @@ já há um daemon, não sobe outro e sai com sucesso dizendo o pid dele.
 Na partida, servidor que não responde é falha, a não ser com --espera-servidor (o startup do plugin
 usa 10m): aí o daemon tenta de novo até o prazo, e o --detach que não o viu pronto em 20 s sai
 dizendo esperando_servidor. Com ele no ar, servidor ou banco fora do alcance é passageiro: o daemon
-registra no log e tenta no ciclo seguinte. Se o servidor passa a falar uma API mais nova que a deste
+registra no log e tenta no ciclo seguinte.
+
+Ele se identifica com ORQ_TOKEN_MAQUINA (também no orq.env do plugin) ou, sem ela, com o login do
+orq login desta máquina, que renova sozinho. Sem credencial que o servidor aceite, fica no ar com
+os envios suspensos, avisa no log e no orq plugin doctor, e retoma sozinho depois de um orq login. Se o servidor passa a falar uma API mais nova que a deste
 orq (cliente_desatualizado), o daemon registra o erro, solta a trava e sai com código 4; rode orq
 upgrade.
 
@@ -204,7 +208,7 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 			if err != nil {
 				return err
 			}
-			d := &enriquecer.Daemon{E: e, Socket: enriquecer.CaminhoSocket(a.Env), Tick: tick, IntervaloRemoto: remoto, Log: a.Err, Canal: a.st}
+			d := &enriquecer.Daemon{E: e, Socket: enriquecer.CaminhoSocket(a.Env), Tick: tick, IntervaloRemoto: remoto, Log: a.Err, Canal: a.st, DirEstado: dir}
 			imp, err := a.importador(e.St)
 			if err != nil {
 				return err
@@ -363,6 +367,11 @@ func (a *App) esperarServidor(ctx context.Context, espera time.Duration, logw fu
 	pausa := 500 * time.Millisecond
 	for avisou := false; ; avisou = true {
 		err := st.ConferirEscrita(ctx)
+		// Sem credencial o daemon sobe assim mesmo, com os envios suspensos: um orq login basta
+		// para ele retomar.
+		if err != nil && output.AsError(err).Code == "nao_autenticado" {
+			return nil
+		}
 		if err == nil || !enriquecer.Passageiro(err) || time.Now().After(limite) {
 			return err
 		}
