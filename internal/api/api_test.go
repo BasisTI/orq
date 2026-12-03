@@ -378,8 +378,8 @@ func TestContratoDaInterface(t *testing.T) {
 				f := ty.Field(n)
 				nome := ty.String() + "." + f.Name
 				// Os cwd do pane só existem na consulta ao Herdr, na máquina do daemon.
-				// O papel é lido do token no servidor e não cruza a API.
-				if nome == "central.PaneHerdr.Cwd" || nome == "central.PaneHerdr.CwdPrimeiroPlano" || nome == "central.Usuario.Gerente" {
+				// O papel e o token de máquina são lidos da credencial no servidor e não cruzam a API.
+				if nome == "central.PaneHerdr.Cwd" || nome == "central.PaneHerdr.CwdPrimeiroPlano" || nome == "central.Usuario.Gerente" || nome == "central.Usuario.TokenID" {
 					continue
 				}
 				if !f.IsExported() || f.Tag.Get("json") == "-" {

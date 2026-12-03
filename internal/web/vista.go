@@ -114,6 +114,7 @@ type SpecVista struct {
 	Caminho, MR     string
 	MRURL           string
 	Href            string // a página da spec na Central
+	Vencida         bool   // a máquina que confere está offline
 	Conferencia     string // a frase da conferência da pasta; vazia sem conferência
 	ForaDaPasta     int    // arquivos de fora da pasta que a MR altera (outro sinal, não reprova a spec)
 	ConferidaEm     string
@@ -265,7 +266,9 @@ func vistaMsgs(ms []central.Mensagem) []MsgVista {
 // OndaVista é a barra e o corpo de uma onda.
 type OndaVista struct {
 	// Dono é o nome do usuário dono da onda.
-	Dono                     string
+	Dono string
+	// Maquina é onde a onda executa; offline, o que as US mostram sai vencido.
+	Maquina                  *MaqVista
 	ID                       int64
 	Anchor, BarraID          string
 	Titulo                   string
@@ -321,6 +324,8 @@ type Central struct {
 	Ondas     []OndaVista
 	Fontes    []FonteVista
 	FontesOob bool
+	// TopoOob leva o estado das máquinas ao cabeçalho no /vivo.
+	TopoOob *MaqTopo
 	// Hash identifica a lista (ids e ordem das ondas, das US e das abas): o /vivo compara o que a
 	// página tem com o do servidor e, se mudou, avisa em vez de mexer na lista.
 	Hash string
@@ -576,8 +581,8 @@ func frescorEm(agora time.Time, fonte string, atualizadoEm *string, erro *centra
 func vistaOnda(o central.Onda, esperam int, tons map[string]int, agora time.Time) OndaVista {
 	id := strconv.FormatInt(o.ID, 10)
 	ov := OndaVista{
-		Dono: nomeDono(o.Dono),
-		ID:   o.ID, Anchor: "onda-" + id, BarraID: "onda-" + id + "-barra", Titulo: o.Titulo, Coordenador: o.Coordenador,
+		Dono: nomeDono(o.Dono), Maquina: maqDaOnda(o),
+		ID: o.ID, Anchor: "onda-" + id, BarraID: "onda-" + id + "-barra", Titulo: o.Titulo, Coordenador: o.Coordenador,
 		Limite: "até " + o.AutorizacaoAte + " · " + o.Ordem, Href: "/onda/" + id, Total: len(o.US), Esperam: esperam,
 		Msgs: vistaMsgs(o.Mensagens), MsgsQtd: len(o.Mensagens), LimiteMsg: LimiteTexto,
 	}
@@ -611,6 +616,9 @@ func vistaOnda(o central.Onda, esperam int, tons map[string]int, agora time.Time
 			ov.Projetos = append(ov.Projetos, ProjetoTag{Slug: u.Projeto, Tom: tons[u.Projeto]})
 		}
 		uv := vistaUS(u, merge, tons, nomes, agora)
+		if maquinaOffline(o) {
+			uv.vencer()
+		}
 		ov.US = append(ov.US, uv)
 		for _, m := range u.MRs {
 			if m.Estado != nil && (*m.Estado == "mesclada" || *m.Estado == "fechada") {
@@ -664,6 +672,19 @@ func esperaDe(u central.US) string {
 		return ""
 	}
 	return *u.EsperaMotivo
+}
+
+// vencer marca como velho tudo o que a US mostra e veio da máquina da onda, que está offline:
+// o agente, o Taiga, as MRs e a conferência da spec.
+func (u *USVista) vencer() {
+	u.Agente.Vencido = true
+	u.TaigaVencido = !u.TaigaNunca
+	for i := range u.MRs {
+		u.MRs[i].Vencido = true
+	}
+	if u.Spec.Tem {
+		u.Spec.Vencida = true
+	}
 }
 
 func vistaUS(u central.US, merge bool, tons map[string]int, nomes map[string]string, agora time.Time) USVista {

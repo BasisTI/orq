@@ -31,6 +31,10 @@ var (
 func (s *Store) AcoesDesde(ctx context.Context, desde int64) (Acoes, error) {
 	var a Acoes
 	err := s.ler(ctx, func(tx *tx) error {
+		// O canal aberto com um token revogado se encerra aqui.
+		if err := conferirToken(ctx, tx); err != nil {
+			return err
+		}
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM evento`).Scan(&a.Cursor); err != nil {
 			return err
 		}

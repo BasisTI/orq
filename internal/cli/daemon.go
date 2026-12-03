@@ -137,6 +137,10 @@ daemon não abre o banco. Assina pane.agent_status_changed no socket do Herdr ($
 ~/.config/herdr/herdr.sock) e republica na hora. Ao sair, relê o Herdr e limpa os tokens que publicou e ainda têm o valor dele.
 Só roda um por diretório de estado: o segundo sai com daemon_ativo. O log vai para o stderr.
 
+Registra esta máquina na Central (com o hostname; orq maquina renomear troca o nome) e manda um
+heartbeat no intervalo que o servidor pede (ORQ_HEARTBEAT, 15s): sem ele por ORQ_OFFLINE_APOS (1m) a
+máquina aparece offline e o que veio dela, vencido.
+
 Mantém aberta, daqui para o servidor, a conexão por onde chegam as ações desta máquina: avisos ao
 coordenador, limpeza depois do merge e nome do pane. O servidor nunca conecta na máquina; o que
 ficou por fazer enquanto ela estava fora é entregue na volta. Os ciclos de tempo continuam como
@@ -208,7 +212,7 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 			if err != nil {
 				return err
 			}
-			d := &enriquecer.Daemon{E: e, Socket: enriquecer.CaminhoSocket(a.Env), Tick: tick, IntervaloRemoto: remoto, Log: a.Err, Canal: a.st, DirEstado: dir}
+			d := &enriquecer.Daemon{E: e, Socket: enriquecer.CaminhoSocket(a.Env), Tick: tick, IntervaloRemoto: remoto, Log: a.Err, Canal: a.st, Pulso: a.st, DirEstado: dir}
 			imp, err := a.importador(e.St)
 			if err != nil {
 				return err
@@ -226,6 +230,11 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 				d.Limpeza = &limpeza.Auto{L: l, Log: func(format string, args ...any) {
 					fmt.Fprintf(a.Err, "%s limpeza: %s\n", time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
 				}}
+			}
+			// A máquina fica registrada e online antes de o daemon se dizer pronto; depois, o
+			// heartbeat do laço a mantém.
+			if _, err := a.st.PulsarMaquina(ctx); err != nil && !enriquecer.Passageiro(err) {
+				return err
 			}
 			if pronto != nil {
 				_, _ = pronto.Write([]byte{1})

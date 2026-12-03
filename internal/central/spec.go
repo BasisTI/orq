@@ -325,7 +325,10 @@ type SpecParaConferir struct {
 func (s *Store) SpecsParaConferir(ctx context.Context) ([]SpecParaConferir, error) {
 	var out []SpecParaConferir
 	err := s.ler(ctx, func(tx *tx) error {
-		filtro, args := condicaoDono(soProprias(ctx), "onda.dono_id")
+		filtro, args, err := condicaoDaqui(ctx, tx, "onda")
+		if err != nil {
+			return err
+		}
 		rows, err := tx.QueryContext(ctx, specsDoDono+filtro+` ORDER BY spec.projeto, spec.ref`, args...)
 		if err != nil {
 			return err

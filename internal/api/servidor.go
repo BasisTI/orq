@@ -91,7 +91,8 @@ func (s *Servidor) rpc(w http.ResponseWriter, r *http.Request) {
 		EscreverErro(w, http.StatusBadRequest, servidorDesatualizado(fmt.Sprintf("%s espera %d argumentos e recebeu %d", nome, t.NumIn()-1, len(p.Args))))
 		return
 	}
-	in := []reflect.Value{reflect.ValueOf(r.Context())}
+	ctx := comMaquina(r)
+	in := []reflect.Value{reflect.ValueOf(ctx)}
 	for i, bruto := range p.Args {
 		tipo := t.In(i + 1)
 		// Um parâmetro any (o valor do cache) segue como o JSON que veio, para a store gravar os
@@ -114,7 +115,7 @@ func (s *Servidor) rpc(w http.ResponseWriter, r *http.Request) {
 	out := m.Call(in)
 	if n := len(out); n > 0 && t.Out(n-1) == reflect.TypeOf((*error)(nil)).Elem() {
 		if err, _ := out[n-1].Interface().(error); err != nil {
-			s.Falha(w, r.Context(), nome, err)
+			s.Falha(w, ctx, nome, err)
 			return
 		}
 		out = out[:n-1]
@@ -144,10 +145,11 @@ func (s *Servidor) acoes(w http.ResponseWriter, r *http.Request) {
 	t := time.NewTicker(intervaloAcoes)
 	defer t.Stop()
 	desde := p.Desde
+	ctx := comMaquina(r)
 	for {
-		a, err := s.St.AcoesDesde(r.Context(), desde)
+		a, err := s.St.AcoesDesde(ctx, desde)
 		if err != nil {
-			s.Falha(w, r.Context(), "acoes", err)
+			s.Falha(w, ctx, "acoes", err)
 			return
 		}
 		if a.Alguma() {

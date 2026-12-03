@@ -3,6 +3,7 @@ package api_test
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -83,7 +84,7 @@ func TestPapeisPelaAPI(t *testing.T) {
 	for token, quer := range map[string]int{acessoGil: http.StatusForbidden, kc.Acesso(bia): http.StatusNotFound} {
 		r, _ := http.NewRequest("POST", url+api.RotaRPC+"EncerrarOnda", strings.NewReader(`{"args":["",1]}`))
 		r.Header.Set("Authorization", "Bearer "+token)
-		r.Header.Set(api.CabecalhoVersao, "3")
+		r.Header.Set(api.CabecalhoVersao, strconv.Itoa(api.Versao))
 		res, err := http.DefaultClient.Do(r)
 		if err != nil {
 			t.Fatal(err)

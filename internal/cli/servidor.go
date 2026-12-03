@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/oidc"
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/web"
@@ -46,6 +47,9 @@ O login é OpenID Connect e é obrigatório. Configure no ambiente:
 No client, registre o redirect <ORQ_URL_PUBLICA>/auth/callback e o post logout redirect
 <ORQ_URL_PUBLICA>/auth/saiu.
 
+ORQ_HEARTBEAT (15s) é de quanto em quanto tempo cada daemon dá sinal de vida e ORQ_OFFLINE_APOS
+(1m, maior que o primeiro), a idade do último sinal a partir da qual a máquina está offline.
+
 --escuta (também ORQ_SERVIDOR_ESCUTA) aceita <endereço>:<porta> ou unix:<caminho> (unix: usa
 $XDG_RUNTIME_DIR/orq/web.sock). O TLS é de um proxy na frente: fora do loopback, só sobe com
 ORQ_URL_PUBLICA em https.
@@ -56,6 +60,10 @@ de quem usa, que mantém com este servidor uma conexão de saída.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, parar := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer parar()
+			heartbeat, offline, err := central.TemposDoAmbiente(a.Env)
+			if err != nil {
+				return err
+			}
 			// O login e a escuta vêm antes do banco: configuração recusada ou porta ocupada não podem
 			// deixar uma migration para trás.
 			auth, err := a.autenticacao()
@@ -75,6 +83,7 @@ de quem usa, que mantém com este servidor uma conexão de saída.`,
 				return err
 			}
 			defer func() { _ = st.Close() }()
+			st.Heartbeat, st.OfflineApos = heartbeat, offline
 			if err := st.ConferirEscrita(ctx); err != nil {
 				return err
 			}

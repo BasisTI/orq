@@ -62,6 +62,7 @@ type ondaVista struct {
 	ID                   int64
 	Href, Titulo, Ate    string
 	Ordem, Dono          string
+	Maquina              *MaqVista
 	Concluida, Encerrada bool
 	Feitas               int
 	US                   []usVista
@@ -100,7 +101,7 @@ func (s *Servidor) vistaCoords(snap central.Snapshot) []coordVista {
 		cv := coordVista{Nome: c.Nome, Ondas: []ondaVista{}}
 		cv.Agente, cv.AgenteVencido = s.agente(c.Herdr)
 		for _, o := range c.Ondas {
-			ov := ondaVista{Dono: nomeDono(o.Dono), ID: o.ID, Href: "/onda/" + strconv.FormatInt(o.ID, 10), Titulo: o.Titulo, Ate: rotuloAte[o.AutorizacaoAte], Ordem: o.Ordem, Encerrada: o.EncerradaEm != nil}
+			ov := ondaVista{Dono: nomeDono(o.Dono), Maquina: maqDaOnda(o), ID: o.ID, Href: "/onda/" + strconv.FormatInt(o.ID, 10), Titulo: o.Titulo, Ate: rotuloAte[o.AutorizacaoAte], Ordem: o.Ordem, Encerrada: o.EncerradaEm != nil}
 			if ov.Ate == "" {
 				ov.Ate = o.AutorizacaoAte
 			}
@@ -269,6 +270,8 @@ var camposDoDiario = map[string][]string{
 	"sessao.encerrar":         {"usuario"},
 	"token_maquina.gerar":     {"id", "usuario", "maquina"},
 	"token_maquina.revogar":   {"id", "usuario", "maquina"},
+	"maquina.registrar":       {"id", "usuario", "maquina"},
+	"maquina.renomear":        {"id", "usuario", "de", "para"},
 	"msg.avisada":             {"id", "coordenador"},
 	"msg.aviso_falhou":        {"id", "coordenador", "motivo"},
 	"msg.responder":           {"id", "por", "resposta"},

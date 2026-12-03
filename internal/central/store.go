@@ -45,6 +45,9 @@ type Store struct {
 	ultima int
 	// Now é o relógio; os testes o trocam.
 	Now func() time.Time
+	// Heartbeat é o intervalo pedido aos daemons e OfflineApos, a idade do último heartbeat a
+	// partir da qual a máquina está offline; zero usa HeartbeatPadrao e OfflinePadrao.
+	Heartbeat, OfflineApos time.Duration
 }
 
 // DirPadrao resolve o diretório de estado (a trava e o log do daemon): $ORQ_STATE_DIR, depois

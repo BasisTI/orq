@@ -21,6 +21,8 @@ import (
 
 // Opcoes ajusta o cliente.
 type Opcoes struct {
+	// Maquina é a máquina que fala; zero não apresenta nenhuma.
+	Maquina central.MaquinaLocal
 	// Credencial identifica quem fala; nil não manda nenhuma.
 	Credencial Credencial
 	// Transporte substitui o transporte HTTP (os testes, com o certificado deles).
@@ -36,6 +38,7 @@ type Cliente struct {
 	base       string
 	endereco   string // o ORQ_SERVIDOR_URL, para as mensagens
 	credencial Credencial
+	maquina    central.MaquinaLocal
 	prazo      time.Duration
 	http       *http.Client
 }
@@ -56,7 +59,7 @@ func Novo(endereco string, o Opcoes) (*Cliente, error) {
 	if endereco == "" {
 		return nil, urlInvalida(VarServidor + " não está definida")
 	}
-	c := &Cliente{endereco: endereco, credencial: o.Credencial, prazo: o.Prazo}
+	c := &Cliente{endereco: endereco, credencial: o.Credencial, maquina: o.Maquina, prazo: o.Prazo}
 	if c.prazo <= 0 {
 		c.prazo = prazoPadrao
 	}
@@ -232,6 +235,7 @@ func (c *Cliente) enviarCom(ctx context.Context, rota string, corpo any, escrita
 	r.GetBody = nil
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set(CabecalhoVersao, strconv.Itoa(Versao))
+	apresentar(r, c.maquina)
 	autorizar(r, token)
 	res, err := c.http.Do(r)
 	if err != nil {

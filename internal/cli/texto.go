@@ -47,6 +47,9 @@ func textoOndaResumo(w io.Writer, o central.Onda) error {
 	} else if o.EncerradaEm == nil {
 		nome = "  (sem nome: o orq não renomeia o pane do coordenador por esta onda)"
 	}
+	if o.Maquina != nil {
+		estado += "  máquina " + q(o.Maquina.Nome) + " (" + estadoMaquina(*o.Maquina) + ")"
+	}
 	_, err := fmt.Fprintf(w, "onda %d  %s%s  [%s · até %s · %s]  %d/%d done%s\n", o.ID, q(o.Titulo), nome, q(o.Coordenador), o.AutorizacaoAte, o.Ordem, feitas, len(o.US), estado)
 	return err
 }

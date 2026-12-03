@@ -143,6 +143,18 @@ func (s *Store) LerCache(ctx context.Context, fonte string) (map[string]Cache, e
 		if out, err = lerCache(ctx, tx, fonte); err != nil {
 			return err
 		}
+		if _, quem := UsuarioDoContexto(ctx); fonte == FonteHerdr && quem {
+			m, err := maquinaLida(ctx, tx)
+			if err != nil {
+				return err
+			}
+			c, ok := out[chaveHerdr(m)]
+			out = map[string]Cache{}
+			if ok {
+				c.Chave = ""
+				out[""] = c
+			}
+		}
 		return recortarCache(ctx, tx, fonte, out)
 	})
 	return out, err
@@ -249,6 +261,17 @@ func (s *Store) GravarCache(ctx context.Context, fonte, chave string, valor any,
 	return s.escrever(ctx, func(tx *tx) error {
 		if err := autorizarCache(ctx, tx, fonte, chave); err != nil {
 			return err
+		}
+		// A sessão do Herdr é de cada máquina: quem a grava é ela.
+		if _, quem := UsuarioDoContexto(ctx); fonte == FonteHerdr && quem {
+			if chave != "" {
+				return uso("a sessão do Herdr não tem chave", "")
+			}
+			m, err := s.maquinaID(ctx, tx)
+			if err != nil {
+				return err
+			}
+			chave = chaveHerdr(m)
 		}
 		return s.gravarCache(ctx, tx, fonte, chave, valor, erro)
 	})
@@ -360,37 +383,55 @@ func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *E
 	})
 }
 
-// Suspender para as chamadas a uma ferramenta depois de erro de autenticação.
+// Suspender para as chamadas a uma ferramenta, na máquina que fala, depois de erro de
+// autenticação: a credencial é a da máquina.
 func (s *Store) Suspender(ctx context.Context, ferramenta string, e Erro) error {
 	return s.escrever(ctx, func(tx *tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO suspensao (ferramenta, codigo, mensagem, desde) VALUES (?, ?, ?, ?)
-			ON CONFLICT (ferramenta) DO UPDATE SET codigo = excluded.codigo, mensagem = excluded.mensagem, desde = excluded.desde`,
-			ferramenta, e.Codigo, limitar(e.Mensagem, 500), s.agora())
+		m, err := s.maquinaID(ctx, tx)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO suspensao (ferramenta, maquina_id, codigo, mensagem, desde) VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT (ferramenta, maquina_id) DO UPDATE SET codigo = excluded.codigo, mensagem = excluded.mensagem, desde = excluded.desde`,
+			ferramenta, m, e.Codigo, limitar(e.Mensagem, 500), s.agora())
 		return err
 	})
 }
 
-// Retomar tira a suspensão da ferramenta.
+// Retomar tira a suspensão da ferramenta na máquina que fala.
 func (s *Store) Retomar(ctx context.Context, ferramenta string) error {
 	return s.escrever(ctx, func(tx *tx) error {
-		_, err := tx.ExecContext(ctx, `DELETE FROM suspensao WHERE ferramenta = ?`, ferramenta)
+		m, err := s.maquinaID(ctx, tx)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM suspensao WHERE ferramenta = ? AND maquina_id = ?`, ferramenta, m)
 		return err
 	})
 }
 
-// Suspensoes devolve as ferramentas suspensas; Erro.Em é o início da suspensão.
+// Suspensoes devolve as ferramentas suspensas na máquina que fala (sem máquina, nas que quem pede
+// vê); Erro.Em é o início da suspensão.
 func (s *Store) Suspensoes(ctx context.Context) (map[string]Erro, error) {
 	var out map[string]Erro
 	err := s.ler(ctx, func(tx *tx) error {
-		var err error
-		out, err = suspensoes(ctx, tx)
+		maquinas, err := maquinasDeQuemPede(ctx, tx)
+		if err != nil {
+			return err
+		}
+		out, err = suspensoes(ctx, tx, maquinas)
 		return err
 	})
 	return out, err
 }
 
-func suspensoes(ctx context.Context, q querier) (map[string]Erro, error) {
-	rows, err := q.QueryContext(ctx, `SELECT ferramenta, codigo, mensagem, desde FROM suspensao ORDER BY ferramenta`)
+func suspensoes(ctx context.Context, q querier, maquinas []int64) (map[string]Erro, error) {
+	marcas := strings.TrimSuffix(strings.Repeat("?, ", len(maquinas)), ", ")
+	args := make([]any, len(maquinas))
+	for i, m := range maquinas {
+		args[i] = m
+	}
+	rows, err := q.QueryContext(ctx, `SELECT ferramenta, codigo, mensagem, desde FROM suspensao WHERE maquina_id IN (`+marcas+`) ORDER BY ferramenta, maquina_id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -419,7 +460,11 @@ type Token struct {
 func (s *Store) TokensPublicados(ctx context.Context) ([]Token, error) {
 	ts := []Token{}
 	err := s.ler(ctx, func(tx *tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT alvo, alvo_id, nome, valor FROM token_publicado ORDER BY alvo, alvo_id, nome`)
+		m, err := maquinaLida(ctx, tx)
+		if err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT alvo, alvo_id, nome, valor FROM token_publicado WHERE maquina_id = ? ORDER BY alvo, alvo_id, nome`, m)
 		if err != nil {
 			return err
 		}
@@ -439,9 +484,13 @@ func (s *Store) TokensPublicados(ctx context.Context) ([]Token, error) {
 // MarcarToken registra que o token foi publicado com esse valor.
 func (s *Store) MarcarToken(ctx context.Context, t Token) error {
 	return s.escrever(ctx, func(tx *tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO token_publicado (alvo, alvo_id, nome, valor, publicado_em) VALUES (?, ?, ?, ?, ?)
-			ON CONFLICT (alvo, alvo_id, nome) DO UPDATE SET valor = excluded.valor, publicado_em = excluded.publicado_em`,
-			t.Alvo, t.AlvoID, t.Nome, t.Valor, s.agora())
+		m, err := s.maquinaID(ctx, tx)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO token_publicado (maquina_id, alvo, alvo_id, nome, valor, publicado_em) VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT (maquina_id, alvo, alvo_id, nome) DO UPDATE SET valor = excluded.valor, publicado_em = excluded.publicado_em`,
+			m, t.Alvo, t.AlvoID, t.Nome, t.Valor, s.agora())
 		return err
 	})
 }
@@ -449,7 +498,11 @@ func (s *Store) MarcarToken(ctx context.Context, t Token) error {
 // DesmarcarToken esquece um token limpo (ou cujo alvo sumiu).
 func (s *Store) DesmarcarToken(ctx context.Context, t Token) error {
 	return s.escrever(ctx, func(tx *tx) error {
-		_, err := tx.ExecContext(ctx, `DELETE FROM token_publicado WHERE alvo = ? AND alvo_id = ? AND nome = ?`, t.Alvo, t.AlvoID, t.Nome)
+		m, err := s.maquinaID(ctx, tx)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM token_publicado WHERE maquina_id = ? AND alvo = ? AND alvo_id = ? AND nome = ?`, m, t.Alvo, t.AlvoID, t.Nome)
 		return err
 	})
 }
@@ -490,14 +543,23 @@ type herdrCache struct {
 	linha  *Cache
 }
 
+// lerHerdr é a sessão do Herdr da máquina que fala (sem máquina, a sessão sem máquina).
 func lerHerdr(ctx context.Context, q querier) (herdrCache, error) {
+	m, err := maquinaLida(ctx, q)
+	if err != nil {
+		return herdrCache{}, err
+	}
 	cs, err := lerCache(ctx, q, FonteHerdr)
 	if err != nil {
 		return herdrCache{}, err
 	}
-	c, ok := cs[""]
+	return herdrDe(cs, m), nil
+}
+
+func herdrDe(cs map[string]Cache, maquina int64) herdrCache {
+	c, ok := cs[chaveHerdr(maquina)]
 	if !ok {
-		return herdrCache{}, nil
+		return herdrCache{}
 	}
 	h := herdrCache{linha: &c}
 	if c.Valor != nil {
@@ -506,7 +568,64 @@ func lerHerdr(ctx context.Context, q querier) (herdrCache, error) {
 			h.sessao = &s
 		}
 	}
-	return h, nil
+	return h
+}
+
+// herdrPorMaquina lê o cache do Herdr uma vez por leitura e entrega a sessão de cada máquina.
+type herdrPorMaquina struct {
+	q      querier
+	linhas map[string]Cache
+	lidas  map[int64]herdrCache
+}
+
+func novoHerdrPorMaquina(q querier) *herdrPorMaquina {
+	return &herdrPorMaquina{q: q, lidas: map[int64]herdrCache{}}
+}
+
+func (p *herdrPorMaquina) de(ctx context.Context, maquina int64) (herdrCache, error) {
+	if h, ok := p.lidas[maquina]; ok {
+		return h, nil
+	}
+	if p.linhas == nil {
+		cs, err := lerCache(ctx, p.q, FonteHerdr)
+		if err != nil {
+			return herdrCache{}, err
+		}
+		p.linhas = cs
+	}
+	p.lidas[maquina] = herdrDe(p.linhas, maquina)
+	return p.lidas[maquina], nil
+}
+
+// maquinaDoCoord é a máquina do registro mais recente do coordenador (0 sem máquina).
+func maquinaDoCoord(ctx context.Context, q querier, nome string) (int64, error) {
+	var m int64
+	err := q.QueryRowContext(ctx, `SELECT COALESCE(maquina_id, 0) FROM coordenador WHERE nome = ?`, nome).Scan(&m)
+	return m, err
+}
+
+// maquinasDeQuemPede são as máquinas cujo Herdr conta para quem pede: a dele, quando fala de uma;
+// senão as que ele vê, mais a sessão sem máquina.
+func maquinasDeQuemPede(ctx context.Context, q querier) ([]int64, error) {
+	m, err := maquinaLida(ctx, q)
+	if err != nil || m != 0 {
+		return []int64{m}, err
+	}
+	filtro, args := condicaoDono(ctx, "usuario_id")
+	rows, err := q.QueryContext(ctx, `SELECT id FROM maquina WHERE TRUE`+filtro+` ORDER BY id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := []int64{0}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // pane devolve o estado vivo de um pane: nulo sem pane, ausente quando o Herdr respondeu e o
@@ -565,23 +684,38 @@ func carregarTaiga(ctx context.Context, q querier, chave string) (Taiga, error) 
 // que vale para a fonte inteira (o do Herdr, ou a suspensão de uma ferramenta).
 func carregarFontes(ctx context.Context, q querier) (map[string]Fonte, error) {
 	out := map[string]Fonte{}
-	for _, f := range Fontes {
+	for _, f := range []string{FonteMR, FonteTaiga} {
 		var consultado, atualizado *string
 		if err := q.QueryRowContext(ctx, `SELECT max(consultado_em), max(valor_em) FROM cache WHERE fonte = ?`, f).Scan(&consultado, &atualizado); err != nil {
 			return nil, err
 		}
 		out[f] = Fonte{ConsultadoEm: consultado, AtualizadoEm: atualizado}
 	}
-	h, err := lerHerdr(ctx, q)
+	maquinas, err := maquinasDeQuemPede(ctx, q)
 	if err != nil {
 		return nil, err
 	}
-	if h.linha != nil && h.linha.Erro != nil {
-		f := out[FonteHerdr]
-		f.Erro = h.linha.Erro
-		out[FonteHerdr] = f
+	cs, err := lerCache(ctx, q, FonteHerdr)
+	if err != nil {
+		return nil, err
 	}
-	sus, err := suspensoes(ctx, q)
+	var herdr Fonte
+	maisNovo := func(a, b *string) *string {
+		if a == nil || b != nil && *b > *a {
+			return b
+		}
+		return a
+	}
+	for _, m := range maquinas {
+		if c, ok := cs[chaveHerdr(m)]; ok {
+			herdr.ConsultadoEm, herdr.AtualizadoEm = maisNovo(herdr.ConsultadoEm, &c.ConsultadoEm), maisNovo(herdr.AtualizadoEm, c.ValorEm)
+			if herdr.Erro == nil {
+				herdr.Erro = c.Erro
+			}
+		}
+	}
+	out[FonteHerdr] = herdr
+	sus, err := suspensoes(ctx, q, maquinas)
 	if err != nil {
 		return nil, err
 	}

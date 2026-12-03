@@ -177,6 +177,8 @@ type specPagina struct {
 	Voltar  string
 	Painel  SpecPainel
 	Titulo2 string
+	// Maquina é onde a onda da US executa: é o daemon dela que lê a spec.
+	Maquina *MaqVista
 }
 
 // spec atende GET /p/{projeto}/{ref}/spec: a spec da US, com uma aba por arquivo.
@@ -193,11 +195,16 @@ func (s *Servidor) spec(w http.ResponseWriter, r *http.Request) {
 	}
 	p := s.painelSpec(sc, "", r.URL.Query().Get(paramAba), hrefAbaSpec(u))
 	p.Ref = refs.Exibir(u.Ref)
+	var maquina *MaqVista
+	if snap, err := s.fonte().Snapshot(r.Context(), false); err == nil {
+		maquina = maquinaDaUS(snap, u)
+	}
 	s.pagina(w, http.StatusOK, "spec", specPagina{
-		base:   s.comAbas(r, base{Titulo: "Spec da " + refs.Exibir(u.Ref), Usuario: usuarioDe(r), Larga: true}, abaTodos),
-		US:     refs.Exibir(u.Ref),
-		Voltar: "/",
-		Painel: p,
+		Maquina: maquina,
+		base:    s.comAbas(r, base{Titulo: "Spec da " + refs.Exibir(u.Ref), Usuario: usuarioDe(r), Larga: true}, abaTodos),
+		US:      refs.Exibir(u.Ref),
+		Voltar:  "/",
+		Painel:  p,
 	})
 }
 

@@ -33,6 +33,9 @@ type Usuario struct {
 	// Gerente é o papel lido do token desta requisição (US #57): vale no contexto e nunca é
 	// guardado nem cruza a API.
 	Gerente bool `json:"-"`
+	// TokenID é o token de máquina com que o pedido se identificou (0 com o login): vale no
+	// contexto e nunca cruza a API.
+	TokenID int64 `json:"-"`
 }
 
 type chaveUsuario struct{}
@@ -292,6 +295,9 @@ func (s *Store) RevogarTokenMaquina(ctx context.Context, usuarioID string, id in
 		if _, err := tx.ExecContext(ctx, `UPDATE token_maquina SET revogado_em = ? WHERE id = ?`, s.agora(), id); err != nil {
 			return err
 		}
+		if err := derrubarMaquinas(ctx, tx, id); err != nil {
+			return err
+		}
 		return s.registrar(ctx, tx, evento{tipo: "token_maquina.revogar", detalhe: map[string]any{"id": id, "usuario": usuarioID, "maquina": maquina}})
 	})
 }
@@ -342,6 +348,7 @@ func (s *Store) AutenticarTokenMaquina(ctx context.Context, token string) (Usuar
 	if err != nil {
 		return Usuario{}, err
 	}
+	u.TokenID = id
 	limite := s.Now().Add(-intervaloUltimoUso).UTC().Format(time.RFC3339)
 	if ultimo == nil || *ultimo < limite {
 		// Um banco que não aceita escrita não pode derrubar a autenticação de quem só lê.

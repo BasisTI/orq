@@ -72,7 +72,7 @@ func (s *Servidor) mostrarCentral(w http.ResponseWriter, r *http.Request, slug s
 		return
 	}
 	s.pagina(w, http.StatusOK, "central", centralPagina{
-		base:    base{Titulo: c.H1, Usuario: usuarioDe(r), Cheia: true},
+		base:    base{Titulo: c.H1, Usuario: usuarioDe(r), Cheia: true, Maquinas: topoMaquinas(snap.Maquinas, f.Gerente)},
 		Central: c,
 		Abas:    c.Abas,
 	})
@@ -182,6 +182,8 @@ func (s *Servidor) vivo(w http.ResponseWriter, r *http.Request) {
 	ondas, us, abas := conjunto(q.Get("o")), conjunto(q.Get("u")), conjunto(q.Get("a"))
 	tem := pendDaPagina(q["pi"])
 	c.Situacao.Oob, c.FontesOob = true, true
+	c.TopoOob = topoMaquinas(snap.Maquinas, ehGerente(r))
+	c.TopoOob.Oob = true
 	var as []Aba
 	for _, a := range c.Abas {
 		if abas[a.ID] {
