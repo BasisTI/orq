@@ -140,7 +140,7 @@ WantedBy=default.target
 
 ### Imagem
 
-O `Dockerfile` da raiz faz a imagem do servidor (binário estático sobre `distroless`, usuário 65532, `orq servidor --escuta 0.0.0.0:8377`; fora do loopback ele exige `ORQ_URL_PUBLICA` em `https`). O workflow `imagem` a publica em `ghcr.io/basisti/orq` a cada merge no `main`, com a tag `production-AAAA.MM.DD.N`; num PR que mexe no `Dockerfile` ou nos módulos, só constrói. O deploy da Basis está em `manifests/orq/` do `argocd-apps`. A URL do banco pode ir sem credencial, com usuário e senha em `PGUSER` e `PGPASSWORD`.
+O `Dockerfile` da raiz faz a imagem do servidor (binário estático sobre `distroless`, usuário 65532, `orq servidor --escuta 0.0.0.0:8377`; fora do loopback ele exige `ORQ_URL_PUBLICA` em `https`). O workflow `imagem` a publica em `ghcr.io/basisti/orq` depois do `ci` verde a cada push no `main`, com a tag `production-AAAA.MM.DD.N`; num PR que mexe no `Dockerfile` ou nos módulos, só constrói. O deploy da Basis está em `manifests/orq/` do `argocd-apps`. A URL do banco pode ir sem credencial, com usuário e senha em `PGUSER` e `PGPASSWORD`.
 
 ```bash
 docker build -t orq:local --build-arg VERSION=local --build-arg COMMIT="$(git rev-parse HEAD)" .

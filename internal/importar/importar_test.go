@@ -242,6 +242,30 @@ func TestRodarDeNovoNaoDuplicaNemDesfaz(t *testing.T) {
 	}
 }
 
+// A US já importada não é regravada, mas o contador de pendências dela acompanha o da origem: sem
+// isso, a pendência que entra na repetição deixa o número dela livre aos olhos do servidor.
+func TestPendenciaNovaNaRepeticaoAvancaOContadorDaUS(t *testing.T) {
+	caminho, origem := abrirSQLite(t)
+	st, url := abrirPostgres(t)
+	importarDe(t, st, caminho, destino())
+	exec(t, origem, `INSERT INTO pendencia (id, projeto, ref, numero, tipo, texto, aberta, aberta_em, resposta_versao) VALUES (20, 'orq', 2, 4, 'duvida', 'nova na origem', 1, '2026-11-05T10:00:00Z', 0)`)
+	exec(t, origem, `UPDATE us SET proxima_pendencia = 5 WHERE projeto = 'orq' AND ref = 2`)
+	if r := importarDe(t, st, caminho, destino()); r.Tabelas["pendencia"].Importadas != 1 {
+		t.Fatalf("repetição = %+v", r.Tabelas)
+	}
+	p, err := st.AbrirPendencia(como("sub-cedric"), nil, refs.US{Projeto: "orq", Ref: 2}, "duvida", "aberta no servidor", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Numero != 5 {
+		t.Errorf("número = %d, quero 5", p.Numero)
+	}
+	// O contador do servidor, agora à frente, não volta atrás.
+	antes := retrato(t, url)
+	importarDe(t, st, caminho, destino())
+	iguais(t, antes, retrato(t, url))
+}
+
 func TestDadoDoServidorNoCaminhoDesfazAImportacaoInteira(t *testing.T) {
 	caminho, _ := abrirSQLite(t)
 	st, url := abrirPostgres(t)

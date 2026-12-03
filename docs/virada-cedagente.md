@@ -53,11 +53,14 @@ curl -sS https://orq.basis.com.br/saude              # ok
 
 ## 3. Congelar a Central antiga
 
-No `cedagente`, ainda com o `orq` antigo:
+No `cedagente`, ainda com o `orq` antigo. As três primeiras linhas definem `CONFIG` e `ESTADO`:
+**repita-as em todo terminal novo** em que um passo (ou a volta) use essas variáveis.
 
 ```bash
-ESTADO="${ORQ_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/orq}"
 CONFIG="$(herdr plugin config-dir orq)"
+ESTADO="${ORQ_STATE_DIR:-$(sed -n 's/^ORQ_STATE_DIR=//p' "$CONFIG/orq.env" 2>/dev/null | tail -n 1)}"
+ESTADO="${ESTADO:-${XDG_STATE_HOME:-$HOME/.local/state}/orq}"
+echo "$ESTADO"; ls "$ESTADO"/central.db              # confira que é o banco em uso
 mkdir -p -m 700 ~/orq-virada
 orq snapshot --incluir-encerradas > ~/orq-virada/antes.json
 cp -p "$CONFIG/orq.env" ~/orq-virada/orq.env.antes
@@ -85,13 +88,19 @@ O original não é movido nem apagado: o importador só o lê, e ele é a volta.
 
 ## 4. Atualizar o `orq`
 
+**Não use `orq upgrade` aqui**: o do binário antigo sobe o daemon novo mesmo sem nenhum rodando,
+ele sai por falta de `ORQ_SERVIDOR_URL` e o comando termina em `upgrade_incompleto`, sugerindo a
+volta. Atualize os binários direto, com o daemon parado:
+
 ```bash
-orq upgrade --ref main
-orq version                                          # schema 18 ou mais; api igual à do servidor
-curl -sS https://orq.basis.com.br/api/v1/versao      # exige credencial: 401 aqui é esperado
+go install github.com/BasisTI/orq/cmd/orq@main       # se há um orq do go install
+herdr plugin install BasisTI/orq --ref main --yes
+orq version                                          # schema 18 ou mais; o commit é o do merge
+"$(herdr plugin list --json | jq -r '.result.plugins[] | select(.plugin_id=="orq") | .plugin_root')/bin/orq" version
 ```
 
-O `upgrade` pode avisar que o servidor não respondeu, porque o `orq.env` ainda não aponta para ele.
+Os dois `version` têm de mostrar o mesmo commit. Se o `go install` trouxer um anterior (cache do
+proxy de módulos), repita com o SHA do merge no lugar de `main`, nos dois comandos.
 
 ## 5. Importar o `central.db`
 
@@ -107,6 +116,9 @@ kubectl -n orq port-forward pod/orq-db-0 15432:5432
 Noutro, sem pôr a senha em arquivo nem no histórico:
 
 ```bash
+CONFIG="$(herdr plugin config-dir orq)"
+ESTADO="${ORQ_STATE_DIR:-$(sed -n 's/^ORQ_STATE_DIR=//p' "$CONFIG/orq.env" 2>/dev/null | tail -n 1)}"
+ESTADO="${ESTADO:-${XDG_STATE_HOME:-$HOME/.local/state}/orq}"
 SEGREDO=orq.orq-db.credentials.postgresql.acid.zalan.do
 export PGUSER="$(kubectl -n orq get secret $SEGREDO -o jsonpath='{.data.username}' | base64 -d)"
 export PGPASSWORD="$(kubectl -n orq get secret $SEGREDO -o jsonpath='{.data.password}' | base64 -d)"
@@ -201,11 +213,19 @@ Guarde `~/orq-virada/` e o `central.db` até a Central nova estar em uso há alg
 ## Voltar atrás
 
 Vale enquanto nada que importe tiver sido gravado na Central nova: o que foi gravado nela **não
-volta** para o `central.db`.
+volta** para o `central.db`. Num terminal novo, defina antes `CONFIG` e `ESTADO` (passo 3).
 
 1. Pare o daemon novo (`cat "$ESTADO/daemon.lock"`, confira com `ps` e `kill`).
 2. Restaure o `orq.env`: `cp -p ~/orq-virada/orq.env.antes "$CONFIG/orq.env"`.
-3. `orq upgrade --ref 87ed6245d86223fc2e5b243a76fec280bd6e3e98` (o último commit com SQLite).
+3. Volte os binários ao último commit com SQLite:
+
+   ```bash
+   SQLITE=87ed6245d86223fc2e5b243a76fec280bd6e3e98
+   go install github.com/BasisTI/orq/cmd/orq@$SQLITE
+   herdr plugin install BasisTI/orq --ref $SQLITE --yes
+   orq version
+   ```
+
 4. Suba o daemon antigo com as mesmas opções de antes (`orq daemon --detach`, que lê o `orq.env`).
 5. Restaure o proxy antigo.
 6. `orq snapshot --incluir-encerradas` tem de bater com o `antes.json`.
@@ -227,4 +247,8 @@ psql 'host=127.0.0.1 port=15432 dbname=orq sslmode=require' \
 kubectl -n orq delete pod -l app.kubernetes.io/name=orq      # o servidor recria o esquema ao subir
 ```
 
-Depois, repita do passo 2 (a entrada na web) em diante.
+Depois, entre de novo na web (fim do passo 2) e continue:
+
+- **depois de um `importar_conflito`, sem ter voltado ao SQLite**: siga do passo 5. Não refaça o
+  passo 3: o `orq` novo não tira o `snapshot` antigo, e o redirecionamento apagaria o `antes.json`;
+- **depois de ter voltado ao SQLite**: refaça os passos 3 em diante, com um `antes.json` novo.

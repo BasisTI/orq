@@ -415,6 +415,9 @@ func (im *importador) linha(ctx context.Context, r regraImportacao, l LinhaImpor
 		}
 		chave = string(b)
 		if im.anotadas[r.tabela+"\x00"+chave] {
+			if r.tabela == "us" {
+				return false, true, im.avancarContador(ctx, l)
+			}
 			return false, true, nil
 		}
 	}
@@ -502,6 +505,15 @@ func (im *importador) tom(ctx context.Context, l LinhaImportada) (bool, error) {
 	}
 	n, err := res.RowsAffected()
 	return n > 0, err
+}
+
+// avancarContador leva à US já importada o contador de pendências da origem, quando ele está à
+// frente: uma pendência que a origem ganhou entra nesta rodada com o número dela, que o servidor não
+// pode dar de novo.
+func (im *importador) avancarContador(ctx context.Context, l LinhaImportada) error {
+	_, err := im.tx.ExecContext(ctx, `UPDATE us SET proxima_pendencia = ?::bigint WHERE projeto = ? AND ref = ? AND proxima_pendencia < ?::bigint`,
+		l["proxima_pendencia"], l["projeto"], l["ref"], l["proxima_pendencia"])
+	return err
 }
 
 // avancarIdentidades põe as sequências à frente dos ids importados.

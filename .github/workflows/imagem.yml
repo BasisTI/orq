@@ -1,25 +1,34 @@
 name: imagem
 # Constrói a imagem do orq servidor. No main, publica em ghcr.io/basisti/orq com a tag
-# production-AAAA.MM.DD.N, que o Image Updater do ArgoCD segue; num PR, só confere o build.
+# production-AAAA.MM.DD.N, que o Image Updater do ArgoCD segue, e só depois do ci verde naquele
+# commit: o servidor implantado aplica migrations, que não voltam. Num PR, só confere o build.
 on:
-  push:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
     branches: [main]
   pull_request:
     paths: [Dockerfile, .dockerignore, .github/workflows/imagem.yml, go.mod, go.sum]
-  workflow_dispatch:
 permissions:
   contents: read
   packages: write
 concurrency:
-  group: imagem-${{ github.ref }}
+  group: imagem-${{ github.event.workflow_run.head_branch || github.ref }}
 jobs:
   imagem:
+    # workflow_run também chega do ci vermelho e do ci de um PR vindo de um fork com branch main.
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     env:
       IMAGEM: ghcr.io/basisti/orq
-      PUBLICAR: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+      PUBLICAR: ${{ github.event_name == 'workflow_run' }}
+      COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.COMMIT }}
       - id: versao
         run: |
           tag="production-$(TZ=America/Sao_Paulo date +%Y.%m.%d).${GITHUB_RUN_NUMBER}"
@@ -38,10 +47,10 @@ jobs:
           tags: ${{ env.IMAGEM }}:${{ steps.versao.outputs.tag }}
           build-args: |
             VERSION=${{ steps.versao.outputs.tag }}
-            COMMIT=${{ github.sha }}
+            COMMIT=${{ env.COMMIT }}
           labels: |
             org.opencontainers.image.source=https://github.com/BasisTI/orq
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ env.COMMIT }}
           # Um manifesto simples: a lista com atestado confunde o Image Updater (estratégia latest).
           provenance: false
           cache-from: type=gha
