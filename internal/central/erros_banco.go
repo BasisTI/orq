@@ -57,6 +57,17 @@ func ocupado(err error, espera time.Duration) error {
 	return e
 }
 
+// PodeEsperar diz se err é um banco_indisponivel que o tempo resolve: o Postgres ainda não
+// responde ou está subindo. Credencial recusada (classe 28) e banco inexistente (3D000) não passam
+// sozinhos.
+func PodeEsperar(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := output.AsError(err)
+	return e.Code == "banco_indisponivel" && !strings.Contains(e.Cause, "SQLSTATE 28") && !strings.Contains(e.Cause, "SQLSTATE 3D000")
+}
+
 // indisponivel é o banco fora do alcance. A causa vem do pgx, que cita host, usuário e banco,
 // nunca a senha.
 func indisponivel(err error) error {

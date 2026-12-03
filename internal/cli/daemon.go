@@ -130,6 +130,7 @@ type opcoesWeb struct {
 func (a *App) daemonCmd() *cobra.Command {
 	var tick, remoto time.Duration
 	var detach bool
+	var esperaBanco time.Duration
 	var prontoFD int
 	var web opcoesWeb
 	cmd := &cobra.Command{
@@ -152,7 +153,9 @@ para uma versão que este daemon não escreve (banco_somente_leitura) ou não l�
 ele registra o erro no log, solta a trava e sai com código 4, em vez de ficar vivo sem escrever;
 rode orq upgrade para subir um daemon da versão nova.
 
-O banco é o PostgreSQL de ORQ_DATABASE_URL (também no orq.env do plugin). Banco ocupado ou fora
+O banco é o PostgreSQL de ORQ_DATABASE_URL (também no orq.env do plugin). Na partida, banco fora
+do alcance é falha, a não ser com --espera-banco (o startup do plugin usa 10m): aí o daemon tenta
+de novo até o prazo, e o --detach que não o viu pronto em 20 s sai dizendo esperando_banco. Banco ocupado ou fora
 do alcance durante o laço é passageiro: o daemon registra no log e tenta no ciclo seguinte.
 
 A cada --tick o daemon também importa os arquivos de pendência da pasta de trabalho
@@ -178,7 +181,7 @@ limita) e um log de acesso sem o caminho. Tem de ser outro socket que o de --web
 				return err
 			}
 			if detach {
-				r, err := a.desacoplarDaemon(cmd.Context(), dir, tick, remoto, web)
+				r, err := a.desacoplarDaemon(cmd.Context(), dir, tick, remoto, esperaBanco, web)
 				if err != nil {
 					return err
 				}
@@ -201,6 +204,12 @@ limita) e um log de acesso sem o caminho. Tem de ser outro socket que o de --web
 			defer soltar()
 			ctx, parar := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer parar()
+			logw := func(format string, args ...any) {
+				fmt.Fprintf(a.Err, "%s %s\n", time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
+			}
+			if err := a.esperarBanco(ctx, esperaBanco, logw); err != nil {
+				return err
+			}
 			e, err := a.enriquecedor(ctx)
 			if err != nil {
 				return err
@@ -209,9 +218,6 @@ limita) e um log de acesso sem o caminho. Tem de ser outro socket que o de --web
 			// faria o primeiro ciclo sair logo.
 			if err := e.St.ConferirEscrita(ctx); err != nil {
 				return err
-			}
-			logw := func(format string, args ...any) {
-				fmt.Fprintf(a.Err, "%s %s\n", time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
 			}
 			d := &enriquecer.Daemon{E: e, Socket: enriquecer.CaminhoSocket(a.Env), Tick: tick, IntervaloRemoto: remoto, Log: a.Err}
 			imp, err := a.importador(e.St)
@@ -258,6 +264,7 @@ limita) e um log de acesso sem o caminho. Tem de ser outro socket que o de --web
 	cmd.Flags().StringVar(&web.Cabecalho, "web-cabecalho", a.Env("ORQ_WEB_CABECALHO"), "cabeçalho com o usuário que o proxy autenticou, aceito só no socket Unix (padrão X-Orq-User)")
 	cmd.Flags().StringVar(&web.Publico, "web-publico", a.Env("ORQ_WEB_PUBLICO"), "serve a página pública das specs (só GET /s/<código>) em outro socket: unix:<caminho>, caminho absoluto ou 127.0.0.1:<porta>; vazio desliga")
 	cmd.Flags().BoolVar(&detach, "detach", false, "sobe o daemon em segundo plano, com o log em daemon.log, e sai")
+	cmd.Flags().DurationVar(&esperaBanco, "espera-banco", 0, "na partida, quanto esperar por um Postgres que ainda não responde (0 não espera)")
 	cmd.Flags().IntVar(&prontoFD, "pronto-fd", 0, "uso interno do --detach: descritor em que avisar que o banco abriu")
 	_ = cmd.Flags().MarkHidden("pronto-fd")
 	return cmd
@@ -271,12 +278,12 @@ const limiteLogDaemon = 5 << 20
 
 // ResultadoDetach é a saída de orq daemon --detach.
 type ResultadoDetach struct {
-	Estado string `json:"estado"` // iniciado ou ja_ativo
+	Estado string `json:"estado"` // iniciado, ja_ativo ou esperando_banco
 	PID    string `json:"pid"`
 	Log    string `json:"log"`
 }
 
-func (a *App) desacoplarDaemon(ctx context.Context, dir string, tick, remoto time.Duration, web opcoesWeb) (ResultadoDetach, error) {
+func (a *App) desacoplarDaemon(ctx context.Context, dir string, tick, remoto, esperaBanco time.Duration, web opcoesWeb) (ResultadoDetach, error) {
 	log := filepath.Join(dir, ArquivoLogDaemon)
 	r := ResultadoDetach{Log: log}
 	if ativo, pid, err := enriquecer.DaemonAtivo(dir); err != nil {
@@ -316,6 +323,9 @@ func (a *App) desacoplarDaemon(ctx context.Context, dir string, tick, remoto tim
 		if f.valor != "" {
 			args = append(args, f.nome+"="+f.valor)
 		}
+	}
+	if esperaBanco > 0 {
+		args = append(args, "--espera-banco="+esperaBanco.String())
 	}
 	cmd := exec.Command(exe, args...)
 	cmd.ExtraFiles = []*os.File{pw}
@@ -361,10 +371,38 @@ func (a *App) desacoplarDaemon(ctx context.Context, dir string, tick, remoto tim
 			// Pipe fechado sem aviso: o filho saiu, e o ramo acima traz o motivo.
 			pronto = nil
 		case <-limite.C:
+			if esperaBanco > prontidaoDaemon {
+				// O filho foi mandado esperar o banco por mais que isto: segue tentando.
+				r.Estado, r.PID = "esperando_banco", strconv.Itoa(cmd.Process.Pid)
+				return r, nil
+			}
 			return r, &output.Error{Code: "daemon_nao_subiu", Cause: fmt.Sprintf("o daemon (pid %d) não ficou pronto em %s: não abriu o banco", cmd.Process.Pid, prontidaoDaemon), Recovery: "veja " + log, Exit: output.ExitUnexpected}
 		case <-ctx.Done():
 			return r, ctx.Err()
 		}
+	}
+}
+
+// esperarBanco abre o banco na partida do daemon. Com espera, um Postgres que ainda não responde
+// (o container que sobe depois do Herdr no boot) é tentado de novo, com recuo, até o prazo; os
+// outros erros saem na hora.
+func (a *App) esperarBanco(ctx context.Context, espera time.Duration, logw func(string, ...any)) error {
+	limite := time.Now().Add(espera)
+	pausa := 500 * time.Millisecond
+	for avisou := false; ; avisou = true {
+		_, err := a.store(ctx)
+		if err == nil || !central.PodeEsperar(err) || time.Now().After(limite) {
+			return err
+		}
+		if !avisou {
+			logw("esperando o banco por até %s: %s", espera, output.AsError(err).Cause)
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(pausa):
+		}
+		pausa = min(2*pausa, 10*time.Second)
 	}
 }
 

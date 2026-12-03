@@ -11,9 +11,10 @@ platforms = ["linux"]
 [[build]]
 command = ["/bin/sh", "scripts/build-plugin.sh"]
 
-# Sobe o orq daemon desacoplado; se ele já roda (daemon.lock), sai sem subir outro.
+# Sobe o orq daemon desacoplado; se ele já roda (daemon.lock), sai sem subir outro. No boot, o
+# Postgres pode subir depois do Herdr: o daemon espera por ele.
 [[startup]]
-command = ["/bin/sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/bin/orq\" daemon --detach --output json"]
+command = ["/bin/sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/bin/orq\" daemon --detach --espera-banco 10m --output json"]
 
 [[actions]]
 id = "abrir-central"

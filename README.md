@@ -81,6 +81,8 @@ O usuário precisa poder criar tabelas no esquema corrente (o `search_path` da U
 
 `$ORQ_STATE_DIR` (sem a variável, `$XDG_STATE_HOME/orq` e, sem ela, `~/.local/state/orq`) guarda só o que é da máquina: a trava `daemon.lock` e o `daemon.log`.
 
+**Daemon antes do banco.** Na partida, Postgres fora do alcance é falha (`banco_indisponivel`), a não ser com `orq daemon --espera-banco <prazo>`; o startup do plugin usa `10m`, porque no boot o container pode subir depois do Herdr. Credencial recusada ou banco inexistente falham na hora.
+
 **Quem vem do SQLite.** O `orq` não lê mais o `central.db` antigo, e a importação dele para o servidor ainda não existe (US #125). Atualizar um ambiente em uso começa um banco vazio.
 
 ## Servidor central
@@ -89,7 +91,31 @@ O usuário precisa poder criar tabelas no esquema corrente (o `search_path` da U
 orq servidor [--escuta 127.0.0.1:8377] [--cabecalho X-Orq-User]
 ```
 
-Um processo só, sobre o `ORQ_DATABASE_URL`, com a Central (a mesma web do `orq daemon --web`), a página pública das specs (`GET /s/<código>`, sem usuário) e a base da API, só de leitura: `GET /api/v1/saude` (sem usuário), `/api/v1/versao` e `/api/v1/snapshot`. Enquanto não há login próprio (US #56), ele **só escuta no loopback**: `--escuta 127.0.0.1:<porta>` (também `ORQ_SERVIDOR_ESCUTA`), em que quem responde é `local`, ou `--escuta unix:<caminho>`, atrás de um proxy que autentica e manda o usuário em `--cabecalho` (`ORQ_WEB_CABECALHO`). O proxy não deve exigir login em `/s/` nem nos estáticos dessa página, e os cuidados de [Link público da spec](#link-público-da-spec) (limite de taxa e log sem o código) valem aqui também. O `orq servidor` não consulta Herdr, forjas nem Taiga e não avisa coordenadores: isso segue no `orq daemon`. A CLI ainda fala direto com o banco; passar a usar a API é a US #124.
+Um processo só, sobre o `ORQ_DATABASE_URL`, com a Central (a mesma web do `orq daemon --web`), a página pública das specs (`GET /s/<código>`, sem usuário) e a base da API, só de leitura: `GET /api/v1/saude` (sem usuário), `/api/v1/versao` e `/api/v1/snapshot`. Enquanto não há login próprio (US #56), ele **só escuta no loopback**: `--escuta 127.0.0.1:<porta>` (também `ORQ_SERVIDOR_ESCUTA`), em que quem responde é `local`, ou `--escuta unix:<caminho>`, atrás de um proxy que autentica e manda o usuário em `--cabecalho` (`ORQ_WEB_CABECALHO`). O proxy não deve exigir login em `/s/` nem nos estáticos dessa página, e os cuidados de [Link público da spec](#link-público-da-spec) (limite de taxa e log sem o código) valem aqui também. O `orq servidor` não consulta Herdr, forjas nem Taiga e não avisa coordenadores: isso segue no `orq daemon`. 
+**Proxy no socket Unix.** A Central e a página pública saem pelo mesmo socket, e **toda requisição que chega a ele com o cabeçalho de usuário é tratada como autenticada**. A rota sem login tem de encaminhar só a página pública e **apagar o cabeçalho que o cliente mandar**; a rota com login o sobrescreve. Em Caddy:
+
+```caddyfile
+orq.exemplo.com {
+	@publico path /s/* /estatico/app.css /estatico/orq-icon-64.png /estatico/fontes/*
+	handle @publico {
+		reverse_proxy unix//run/user/1000/orq/web.sock {
+			header_up -X-Orq-User
+		}
+	}
+	handle {
+		basic_auth {
+			ana <hash de `caddy hash-password`>
+		}
+		reverse_proxy unix//run/user/1000/orq/web.sock {
+			header_up X-Orq-User {http.auth.user.id}
+		}
+	}
+}
+```
+
+Um host só para a página pública leva o primeiro `handle` e um `respond 404` no resto. Quem tinha um vhost apontado para o socket do `--web-publico` não pode só trocar o caminho pelo do `orq servidor`.
+
+A CLI ainda fala direto com o banco; passar a usar a API é a US #124.
 
 ## Saída e erros
 
@@ -145,7 +171,7 @@ Em `onda list` e `pend list`, `--coord` filtra pelo coordenador dono da onda; em
 | `orq snapshot [--incluir-encerradas] [--json]` | Estado consolidado em JSON versionado (`--json` é aceito, mas a saída já é sempre JSON); contrato em [`docs/snapshot.md`](docs/snapshot.md). |
 | `orq atualizar [--fonte herdr\|mr\|taiga] [--forcar]` | Consulta as fontes uma vez (todas, sem `--fonte`; repetível ou `mr,taiga`), grava o cache e, com o Herdr entre elas, confere os tokens de sidebar. Cada chave respeita o TTL; `--forcar` ignora o TTL e a suspensão por autenticação. |
 | `orq servidor [--escuta 127.0.0.1:8377\|unix:<caminho>] [--cabecalho H]` | A Central, a página pública das specs e a API num servidor só (veja [Servidor central](#servidor-central)). |
-| `orq daemon [--tick 5s] [--intervalo-remoto 15s] [--detach] [--web unix:<caminho>\|127.0.0.1:<porta>] [--web-url URL] [--web-cabecalho H]` | Mantém o cache e os tokens vivos, em primeiro plano, até SIGTERM/SIGINT. Um por máquina. Importa as pendências e avisa o coordenador; com `--web`, serve a página das pendências. `--detach` sobe o daemon noutro processo (sessão própria, log em `daemon.log` no diretório de estado), espera ele abrir o banco e sai (se o filho sai antes, falha com o erro dele); com um daemon já no ar, só diz o pid dele. |
+| `orq daemon [--tick 5s] [--intervalo-remoto 15s] [--detach] [--espera-banco 10m] [--web unix:<caminho>\|127.0.0.1:<porta>] [--web-url URL] [--web-cabecalho H]` | Mantém o cache e os tokens vivos, em primeiro plano, até SIGTERM/SIGINT. Um por máquina. Importa as pendências e avisa o coordenador; com `--web`, serve a página das pendências. `--detach` sobe o daemon noutro processo (sessão própria, log em `daemon.log` no diretório de estado), espera ele abrir o banco e sai (se o filho sai antes, falha com o erro dele); com um daemon já no ar, só diz o pid dele. |
 | `orq tui [--coord X \| --todos] [--intervalo 2s]` | A Central no terminal (veja "TUI"). |
 | `orq central abrir [--nome Central] [--sem-foco]` | Cria ou reaproveita o workspace Central com um pane `orq tui --coord X` por coordenador com onda aberta. |
 | `orq focar [<pane>\|<url>]` | `herdr agent focus` no pane, dado pelo id ou por `https://orq.local/pane/<id>`; sem argumento, lê `$HERDR_PLUGIN_CLICKED_URL` (a ação `focar-pane`). |

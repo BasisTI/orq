@@ -184,7 +184,9 @@ func (s *Store) migrar(ctx context.Context, o Opcoes) error {
 // travado roda fn numa transação que já tem a trava de escrita.
 func (s *Store) travado(ctx context.Context, fn func(t *tx) error) error {
 	inicio := time.Now()
-	st, err := s.db.BeginTx(ctx, nil)
+	// READ COMMITTED explícito: com outro padrão no servidor, o instante da transação seria
+	// tirado antes da espera pela trava, e quem esperou leria o estado velho.
+	st, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return traduzir(err, inicio)
 	}

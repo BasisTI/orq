@@ -2,6 +2,7 @@ package central
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/pgteste"
 	"github.com/BasisTI/orq/internal/refs"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestPosicional(t *testing.T) {
@@ -136,6 +138,62 @@ func TestURLInvalidaNaoRepeteASenha(t *testing.T) {
 		}
 		if strings.Contains(e.Cause+e.Recovery, "segredo") {
 			t.Fatalf("a senha vazou: %+v", e)
+		}
+	}
+}
+
+// A serialização das escritas não pode depender do isolamento padrão do servidor: com REPEATABLE
+// READ de padrão, o instante da transação seria tirado antes da espera pela trava, e quem
+// esperou leria o estado velho.
+func TestEscritasSerializadasComOutroIsolamentoPadrao(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, pgteste.Novo(t)+"&default_transaction_isolation=repeatable%20read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var padrao string
+	if err := s.db.QueryRowContext(ctx, "SHOW default_transaction_isolation").Scan(&padrao); err != nil || padrao != "repeatable read" {
+		t.Fatalf("padrão = %q, %v", padrao, err)
+	}
+	co := coord(t, s, "a", "p0", "proj")
+	onda(t, s, co, NovaOnda{Titulo: "o", US: []refs.US{us(t, "1")}})
+	const n = 24
+	var wg sync.WaitGroup
+	erros := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := s.AbrirPendencia(ctx, &co, us(t, "1"), "duvida", "x", "")
+			erros <- err
+		}()
+	}
+	wg.Wait()
+	close(erros)
+	for err := range erros {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Só a falta de resposta do Postgres vale a espera na partida; recusa de credencial ou banco
+// inexistente não passam sozinhos.
+func TestPodeEsperarOBanco(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		quer bool
+	}{
+		{indisponivel(errors.New("dial tcp 127.0.0.1:5432: connect: connection refused")), true},
+		{indisponivel(&pgconn.PgError{Code: "57P03", Message: "the database system is starting up"}), true},
+		{indisponivel(&pgconn.PgError{Code: "28P01", Message: "password authentication failed"}), false},
+		{indisponivel(&pgconn.PgError{Code: "3D000", Message: "database does not exist"}), false},
+		{uso("x", ""), false},
+		{nil, false},
+	} {
+		if got := PodeEsperar(c.err); got != c.quer {
+			t.Errorf("PodeEsperar(%v) = %v", c.err, got)
 		}
 	}
 }

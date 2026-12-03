@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"regexp"
 	"runtime/debug"
 	"strings"
@@ -147,7 +149,7 @@ func (a *App) store(ctx context.Context) (*central.Store, error) {
 	}
 	url, err := central.URLBanco(a.Env)
 	if err != nil {
-		return nil, err
+		return nil, a.lembrarDoSQLite(err)
 	}
 	st, err := central.OpenCom(ctx, url, central.Opcoes{AntesDeMigrar: a.avisarLeitores})
 	if err != nil {
@@ -155,6 +157,25 @@ func (a *App) store(ctx context.Context) (*central.Store, error) {
 	}
 	a.st = st
 	return st, nil
+}
+
+// ultimoComSQLite é o último commit do main em que o orq guardava o estado no central.db.
+const ultimoComSQLite = "87ed624"
+
+// lembrarDoSQLite completa o erro de banco não configurado de quem tem um central.db: sem isso,
+// quem atualiza e segue o recovery vê uma Central vazia e acha que perdeu os dados.
+func (a *App) lembrarDoSQLite(err error) error {
+	dir, derr := central.DirPadrao(a.Env)
+	if derr != nil {
+		return err
+	}
+	antigo := filepath.Join(dir, "central.db")
+	if _, serr := os.Stat(antigo); serr != nil {
+		return err
+	}
+	e := *output.AsError(err)
+	e.Cause += "; o " + antigo + " do orq anterior segue intacto, mas este orq não o lê (a importação é a US #125): para voltar, rode orq upgrade --ref " + ultimoComSQLite
+	return &e
 }
 
 func (a *App) resolucao() central.Resolucao {
