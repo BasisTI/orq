@@ -339,7 +339,7 @@ func textoPendVer(w io.Writer, v PendVer) error {
 		if escolha == "" {
 			escolha = "só texto"
 		}
-		fmt.Fprintf(w, "\nresposta de %s em %s: %s\n", q(ouStr(p.RespondidaPor, "?")), hora.DataHoraRFC(*p.RespondidaEm), q(escolha))
+		fmt.Fprintf(w, "\nresposta de %s em %s: %s\n", q(quemFoi(p.RespondidaPor, p.RespondidaPorNome)), hora.DataHoraRFC(*p.RespondidaEm), q(escolha))
 		// Aqui a resposta vai inteira; só a listagem a abrevia.
 		if p.Resposta != nil && *p.Resposta != "" {
 			for _, l := range strings.Split(*p.Resposta, "\n") {

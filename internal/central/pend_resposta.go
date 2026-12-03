@@ -22,11 +22,8 @@ const (
 	limiteAutor    = 100
 )
 
-// Origens da resposta, além do usuário que a web autentica.
-const (
-	PorChat  = "chat"
-	PorLocal = "local"
-)
+// PorChat é a origem de uma resposta repassada pelo chat, em vez do usuário autenticado.
+const PorChat = "chat"
 
 // OpcoesAutorizacao são as opções que a Central cria numa autorização sem opções no arquivo.
 func OpcoesAutorizacao() []Opcao {
@@ -120,7 +117,8 @@ func TextoLivreValido(campo, v string, limite int) error {
 type Resposta struct {
 	Opcao *int
 	Texto string
-	// Por é o usuário que a web autenticou, "local" (web em TCP) ou "chat" (orq pend responder).
+	// Por é "chat" (orq pend responder) ou o usuário autenticado: com um usuário no contexto,
+	// qualquer outro valor é trocado por ele.
 	Por string
 }
 
@@ -130,6 +128,10 @@ type Resposta struct {
 // coordenador.
 func (s *Store) ResponderPendencia(ctx context.Context, coord *Coordenador, p refs.Pend, r Resposta) (Pendencia, error) {
 	r.Texto = strings.ReplaceAll(strings.TrimSpace(r.Texto), "\r\n", "\n")
+	quem, autenticado := UsuarioDoContexto(ctx)
+	if autenticado && r.Por != PorChat {
+		r.Por = quem.ID
+	}
 	if err := linhaValida("respondida_por", r.Por, limiteAutor, true); err != nil {
 		return Pendencia{}, err
 	}
@@ -188,6 +190,12 @@ func (s *Store) ResponderPendencia(ctx context.Context, coord *Coordenador, p re
 		if r.Opcao != nil {
 			d["titulo_opcao"] = escolhida.Titulo
 		}
+		switch {
+		case autenticado && r.Por == PorChat:
+			d["usuario"] = quem.ID
+		case autenticado:
+			d["por_nome"] = quem.Nome
+		}
 		if emAntes != nil {
 			d["anterior"] = map[string]any{"opcao": opcaoAntes, "texto": textoAntes, "por": porAntes, "em": emAntes}
 		}
@@ -209,8 +217,10 @@ func idsDasOpcoes(os []Opcao) string {
 
 // RespostaRegistrada é uma linha do histórico de respostas de uma pendência (o diário).
 type RespostaRegistrada struct {
-	Em          string  `json:"em"`
-	Por         string  `json:"por"`
+	Em  string `json:"em"`
+	Por string `json:"por"`
+	// PorNome é o nome legível de Por; vazio no chat e no que não é um usuário.
+	PorNome     string  `json:"por_nome,omitempty"`
 	Opcao       *int    `json:"opcao"`
 	TituloOpcao *string `json:"titulo_opcao"`
 	Texto       *string `json:"texto"`
@@ -246,7 +256,17 @@ func (s *Store) HistoricoRespostas(ctx context.Context, p refs.Pend) ([]Resposta
 			}
 			hist = append(hist, RespostaRegistrada{Em: ts, Por: e.Por, Opcao: e.Opcao, TituloOpcao: e.TituloOpcao, Texto: e.Texto})
 		}
-		return rows.Err()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		rows.Close()
+		for i := range hist {
+			err := tx.QueryRowContext(ctx, `SELECT nome FROM usuario WHERE id = ?`, hist[i].Por).Scan(&hist[i].PorNome)
+			if err != nil && !semLinha(err) {
+				return err
+			}
+		}
+		return nil
 	})
 	return hist, err
 }

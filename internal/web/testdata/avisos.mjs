@@ -67,9 +67,9 @@ const notificacoes = async (...ps) => (await Promise.all(ps.map((p) => p.evaluat
   await p.goto(base + '/', { waitUntil: 'networkidle' });
   confere(!(await p.locator('#avisos-btn').isVisible()), 'indisponível: o botão deveria ficar escondido');
   confere(p.avisosReq === 0, 'indisponível: consultou /avisos');
-  // Botão hidden: o usuário continua na borda direita (o seletor "+ .cab-user" não pode casar).
-  const g = await p.evaluate(() => { const u = document.querySelector('.cab-user').getBoundingClientRect(); return { dir: u.right, larg: document.querySelector('.cab-in').getBoundingClientRect().right }; });
-  confere(g.larg - g.dir < 40, `indisponível: .cab-user fora da borda direita: ${JSON.stringify(g)}`);
+  // Botão hidden: usuário e Sair continuam na borda direita (o seletor "+ .cab-user" não pode casar).
+  const g = await p.evaluate(() => { const u = document.querySelector('.cab-sair').getBoundingClientRect(); return { dir: u.right, larg: document.querySelector('.cab-in').getBoundingClientRect().right }; });
+  confere(g.larg - g.dir < 40, `indisponível: .cab-sair fora da borda direita: ${JSON.stringify(g)}`);
   await ctx.close();
 }
 

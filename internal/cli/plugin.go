@@ -210,6 +210,7 @@ func (a *App) doctor(ctx context.Context, config string) Doctor {
 	}
 	if err == nil {
 		a.doctorDaemonEShell(add, dir)
+		doctorSuspensao(add, dir)
 	}
 	var pl struct {
 		Plugins []struct {

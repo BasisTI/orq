@@ -31,11 +31,10 @@ var estaticoFS embed.FS
 
 // Limites do POST: o corpo todo e o texto da resposta.
 const (
-	LimiteCorpo     = 16 << 10
-	LimiteTexto     = central.LimiteResposta
-	itensPorPagina  = 20
-	cabecalhoPadrao = "X-Orq-User"
-	csp             = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+	LimiteCorpo    = 16 << 10
+	LimiteTexto    = central.LimiteResposta
+	itensPorPagina = 20
+	csp            = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 )
 
 // Servidor atende as páginas. Não serve arquivo do disco: desenha, em HTML escapado, as
@@ -45,11 +44,8 @@ type Servidor struct {
 	St *central.Store
 	// Leitura, se definida, substitui o St nas leituras (Fonte); a escrita é sempre do St.
 	Leitura Fonte
-	// Unix: a requisição veio do socket Unix, atrás do Caddy; o usuário vem do cabeçalho
-	// CabecalhoUsuario, e sem ele a requisição é recusada. Em TCP (loopback) o cabeçalho é
-	// ignorado e quem responde é "local".
-	Unix             bool
-	CabecalhoUsuario string
+	// Auth diz quem fala: sessão da web e Bearer da API. Sem ela, só a saúde responde.
+	Auth *Autenticacao
 	// Porta é a porta TCP, para conferir o cabeçalho Host (rebinding de DNS); zero no Unix.
 	Porta int
 	// Log recebe uma linha por requisição, só com a rota (o padrão) e o status.
@@ -70,13 +66,6 @@ func (s *Servidor) agora() time.Time {
 		return s.Agora()
 	}
 	return time.Now()
-}
-
-func (s *Servidor) cabecalho() string {
-	if s.CabecalhoUsuario != "" {
-		return s.CabecalhoUsuario
-	}
-	return cabecalhoPadrao
 }
 
 // Handler monta as rotas e o que vale para todas: CSP, proteção contra POST de outra origem,
@@ -102,6 +91,7 @@ func (s *Servidor) Handler() http.Handler {
 	mux.HandleFunc("POST /onda/{id}/mensagens", s.enviarMensagem)
 	mux.HandleFunc("GET /saude", s.saude)
 	mux.HandleFunc("GET /estatico/{caminho...}", s.servirEstatico)
+	s.rotasAuth(mux)
 	if s.API != nil {
 		s.rotasAPI(mux)
 	}
@@ -113,14 +103,15 @@ func (s *Servidor) Handler() http.Handler {
 			*rs = r.Pattern
 		}
 	})
-	protegido := http.NewCrossOriginProtection().Handler(comRota)
-	return s.comLog(s.comCabecalhos(s.comUsuario(protegido)))
+	origem := http.NewCrossOriginProtection()
+	if s.Auth != nil {
+		// Um proxy que troque o Host não pode fazer o navegador na URL pública parecer outra origem.
+		_ = origem.AddTrustedOrigin(s.Auth.base)
+	}
+	return s.comLog(s.comCabecalhos(s.comUsuario(mux, origem.Handler(comRota))))
 }
 
-type (
-	chaveUsuario struct{}
-	chaveRota    struct{}
-)
+type chaveRota struct{}
 
 type respostaStatus struct {
 	http.ResponseWriter
@@ -168,7 +159,13 @@ func (s *Servidor) comLog(next http.Handler) http.Handler {
 func (s *Servidor) comCabecalhos(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
-		h.Set("Content-Security-Policy", csp)
+		politica := csp
+		if s.Auth != nil {
+			// O Sair e o POST com a sessão vencida terminam no Keycloak, e o form-action vale
+			// também para o redirecionamento de um formulário.
+			politica = strings.Replace(csp, "form-action 'self'", "form-action 'self' "+s.Auth.origem, 1)
+		}
+		h.Set("Content-Security-Policy", politica)
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("Cache-Control", "no-store")
@@ -176,39 +173,11 @@ func (s *Servidor) comCabecalhos(next http.Handler) http.Handler {
 	})
 }
 
-// comUsuario decide quem fala. No socket Unix, o Caddy já autenticou e põe o usuário no
-// cabeçalho; sem ele, ninguém passou pela autenticação e a requisição é recusada (só /saude
-// responde). Em TCP o cabeçalho é ignorado, porque qualquer processo local o forjaria.
-func (s *Servidor) comUsuario(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		usuario := central.PorLocal
-		if s.Unix {
-			usuario = strings.TrimSpace(r.Header.Get(s.cabecalho()))
-			if r.URL.Path == "/saude" || (s.API != nil && r.URL.Path == saudeAPI) {
-				next.ServeHTTP(w, r)
-				return
-			}
-			if usuario == "" || len(usuario) > 100 || strings.ContainsFunc(usuario, output.UnsafeRune) {
-				if s.API != nil && strings.HasPrefix(r.URL.Path, prefixoAPI) {
-					erroAPI(w, http.StatusUnauthorized, &output.Error{Code: "nao_autenticado", Cause: "a requisição não passou pela autenticação do proxy",
-						Recovery: "o proxy precisa enviar o cabeçalho " + s.cabecalho()})
-					return
-				}
-				s.paginaErro(w, r, http.StatusUnauthorized, "Acesso não autenticado",
-					"A requisição não passou pela autenticação do proxy, então a Central não sabe quem você é. Entre pelo endereço de sempre.",
-					"O proxy precisa enviar o cabeçalho "+s.cabecalho()+".", "")
-				return
-			}
-		} else if !s.hostPermitido(r.Host) {
-			http.Error(w, "host não permitido", http.StatusMisdirectedRequest)
-			return
-		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), chaveUsuario{}, usuario)))
-	})
-}
-
 func (s *Servidor) hostPermitido(host string) bool {
 	if s.Porta == 0 {
+		return true
+	}
+	if s.Auth != nil && host == s.Auth.host {
 		return true
 	}
 	h, p, err := net.SplitHostPort(host)
@@ -216,11 +185,6 @@ func (s *Servidor) hostPermitido(host string) bool {
 		return false
 	}
 	return h == "127.0.0.1" || h == "localhost" || h == "::1"
-}
-
-func usuarioDe(r *http.Request) string {
-	u, _ := r.Context().Value(chaveUsuario{}).(string)
-	return u
 }
 
 type base struct {
@@ -465,7 +429,11 @@ func (s *Servidor) mostrar(w http.ResponseWriter, r *http.Request, status int, m
 		}
 	}
 	for _, h := range hist {
-		d.Historico = append(d.Historico, respostaVista{Quando: s.quando(h.Em), Por: h.Por, Texto: textoDoHistorico(h)})
+		por := h.Por
+		if h.PorNome != "" {
+			por = h.PorNome
+		}
+		d.Historico = append(d.Historico, respostaVista{Quando: s.quando(h.Em), Por: por, Texto: textoDoHistorico(h)})
 	}
 	s.pagina(w, status, "detalhe", d)
 }
@@ -530,7 +498,7 @@ func (s *Servidor) responder(w http.ResponseWriter, r *http.Request) {
 		s.erro(w, r, http.StatusBadRequest, "Formulário inválido", "Não consegui ler o formulário.", voltar)
 		return
 	}
-	resp := central.Resposta{Texto: r.PostForm.Get("texto"), Por: usuarioDe(r)}
+	resp := central.Resposta{Texto: r.PostForm.Get("texto"), Por: idDe(r)}
 	if len(resp.Texto) > LimiteTexto {
 		s.erro(w, r, http.StatusRequestEntityTooLarge, "Resposta grande demais", fmt.Sprintf("O texto passa de %d KiB.", LimiteTexto>>10), voltar)
 		return

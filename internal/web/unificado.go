@@ -24,10 +24,11 @@ const (
 )
 
 // rotasAPI registra a API (orq servidor): a que a CLI, o daemon e o TUI usam (pacote api) e três
-// leituras por GET. A identificação do usuário, a conferência do Host e a recusa de POST de outra
+// leituras por GET. A autenticação (auth_api.go), a conferência do Host e a recusa de POST de outra
 // origem são as da Central.
 func (s *Servidor) rotasAPI(mux *http.ServeMux) {
 	(&api.Servidor{St: s.St, Parando: s.Parando, Log: s.Log}).Rotas(mux)
+	s.rotasLoginAPI(mux)
 	mux.HandleFunc("GET "+saudeAPI, func(w http.ResponseWriter, r *http.Request) {
 		status := http.StatusOK
 		if err := s.St.ConferirEscrita(r.Context()); err != nil {
@@ -82,8 +83,8 @@ func responderJSON(w http.ResponseWriter, status int, v any) {
 	_ = output.WriteJSON(w, v)
 }
 
-// Unificado é o servidor central (orq servidor): num endereço só, a Central e a API, que exigem o
-// usuário, e a página pública da spec, que não. O que é público passa pelo handler do Publico, que
+// Unificado é o servidor central (orq servidor): num endereço só, a Central e a API, que exigem
+// autenticação, e a página pública da spec, que não. O que é público passa pelo handler do Publico, que
 // só conhece a FontePublica.
 type Unificado struct {
 	Central *Servidor

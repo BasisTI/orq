@@ -200,11 +200,10 @@ func (a *App) abrirCentral(ctx context.Context, nome string, focar bool) (Result
 		}
 	}
 	// O endereço do servidor não leva usuário nem senha (o cliente recusa), então pode ir na linha
-	// de comando. Do orq.env, o orq do pane já o lê sozinho.
-	for _, k := range []string{api.VarServidor, "ORQ_WEB_CABECALHO"} {
-		if v := a.Env(k); v != "" && a.origemVar(k) == "" {
-			envs = append(envs, k+"="+v)
-		}
+	// de comando. Do orq.env, o orq do pane já o lê sozinho. O token de máquina nunca vai aqui: o
+	// pane o lê do orq.env ou do próprio ambiente.
+	if v := a.Env(api.VarServidor); v != "" && a.origemVar(api.VarServidor) == "" {
+		envs = append(envs, api.VarServidor+"="+v)
 	}
 	var flagsEnv []string
 	for _, e := range envs {

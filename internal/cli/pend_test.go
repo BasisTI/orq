@@ -185,7 +185,6 @@ func reqWeb(t *testing.T, c *http.Client, metodo, caminho string, corpo url.Valu
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("X-Orq-User", "ana")
 	if corpo != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
@@ -249,6 +248,11 @@ func TestDaemonCicloCompletoDaPendencia(t *testing.T) {
 		}
 		t.Errorf("daemon %d não saiu com SIGTERM", pid)
 	})
+	t.Cleanup(func() {
+		if b, _ := os.ReadFile(filepath.Join(env["ORQ_STATE_DIR"], ArquivoLogDaemon)); t.Failed() {
+			t.Logf("daemon.log:\n%s\nprompts: %q", b, h.Prompts("wA:p1"))
+		}
+	})
 	c := clienteUnix(sock)
 	if code, corpo, _ := reqWeb(t, c, "GET", "/saude", nil); code != 200 || strings.TrimSpace(corpo) != "ok" {
 		t.Fatalf("/saude = %d %q", code, corpo)
@@ -304,10 +308,13 @@ func TestDaemonCicloCompletoDaPendencia(t *testing.T) {
 	if n := len(h.Prompts("wA:p1")); n != 2 {
 		t.Fatalf("%d avisos, queria 2", n)
 	}
-	// 6. Sem o cabeçalho de usuário, a web recusa.
+	// 6. Sem sessão, a web manda para o login.
 	req, _ := http.NewRequest("GET", "http://orq.local/", nil)
-	if resp, err := c.Do(req); err != nil || resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("sem usuário: %v %v", resp, err)
+	req.Header.Set("Cookie", "outro=1")
+	semSeguir := *c
+	semSeguir.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	if resp, err := semSeguir.Do(req); err != nil || resp.StatusCode != http.StatusSeeOther || !strings.Contains(resp.Header.Get("Location"), "/auth/entrar") {
+		t.Fatalf("sem sessão: %v %v", resp, err)
 	}
 	// 7. SIGTERM encerra o daemon; o servidor segue.
 	_ = syscall.Kill(pid, syscall.SIGTERM)

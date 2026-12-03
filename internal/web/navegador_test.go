@@ -44,13 +44,17 @@ func servirNoNavegador(t *testing.T, st *central.Store, agora func() time.Time) 
 		t.Fatal(err)
 	}
 	srv := &Servidor{St: st, Porta: l.Addr().(*net.TCPAddr).Port, Agora: agora}
-	ctx, cancelar := context.WithCancel(context.Background())
-	fim := make(chan error, 1)
-	go func() { fim <- srv.Servir(ctx, l) }()
-	t.Cleanup(func() {
-		cancelar()
-		<-fim
-	})
+	// O Chromium chega já logado: o login em si é testado no auth_test.go.
+	sessao := autenticar(t, srv)
+	h := srv.Handler()
+	web := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") == "" {
+			r.Header.Set("Cookie", sessao)
+		}
+		h.ServeHTTP(w, r)
+	})}
+	go func() { _ = web.Serve(l) }()
+	t.Cleanup(func() { _ = web.Close() })
 	return fmt.Sprintf("http://127.0.0.1:%d", srv.Porta)
 }
 
@@ -137,18 +141,19 @@ func TestNavegadorSobAPoliticaDeSeguranca(t *testing.T) {
 		}
 	})
 
-	// Pelo socket Unix, sem o cabeçalho do proxy: a página 401 com o banner.
-	t.Run("SemProxy401", func(t *testing.T) {
+	// O callback sem login em andamento: a página 401 com o banner.
+	t.Run("LoginRecusado401", func(t *testing.T) {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		srv := &Servidor{St: st, Unix: true}
+		srv := &Servidor{St: st}
+		autenticar(t, srv)
 		ctx, cancelar := context.WithCancel(context.Background())
 		fim := make(chan error, 1)
 		go func() { fim <- srv.Servir(ctx, l) }()
 		defer func() { cancelar(); <-fim }()
-		r := rodarNode(t, append(env, "ORQ_CAPTURA_PREFIXO=proxy_"), "navegador.mjs", fmt.Sprintf("http://127.0.0.1:%d", l.Addr().(*net.TCPAddr).Port), "/=401")
+		r := rodarNode(t, append(env, "ORQ_CAPTURA_PREFIXO=login-"), "navegador.mjs", fmt.Sprintf("http://127.0.0.1:%d", l.Addr().(*net.TCPAddr).Port), "/auth/callback=401")
 		for _, p := range r.Problemas {
 			t.Error(p)
 		}

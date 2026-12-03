@@ -162,7 +162,7 @@ func (s *Servidor) dadosCorpo(p central.Pendencia, ref refs.Pend, trocar bool) c
 		d.ResolvidaEm = s.quando(*p.ResolvidaEm)
 	}
 	if p.Estado == central.EstadoRespondida {
-		r := RespostaAtual{Por: derefStr(p.RespondidaPor), Comentario: derefStr(p.Resposta)}
+		r := RespostaAtual{Por: quemFoi(p.RespondidaPor, p.RespondidaPorNome), Comentario: derefStr(p.Resposta)}
 		if p.RespondidaEm != nil {
 			r.Idade = central.Idade(*p.RespondidaEm, s.agora())
 		}

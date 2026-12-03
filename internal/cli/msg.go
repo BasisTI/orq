@@ -180,7 +180,7 @@ func textoMsgVer(w io.Writer, m central.Mensagem) error {
 		{Key: "id", Value: fmt.Sprintf("#%d", m.ID)},
 		{Key: "onda", Value: fmt.Sprintf("#%d", m.OndaID)},
 		{Key: "coordenador", Value: m.Coordenador},
-		{Key: "enviada por", Value: m.EnviadaPor},
+		{Key: "enviada por", Value: quemFoi(&m.EnviadaPor, m.EnviadaPorNome)},
 		{Key: "enviada em", Value: hora.DataHoraRFC(m.EnviadaEm)},
 		{Key: "estado", Value: estadoMensagem(m)},
 	}
@@ -213,6 +213,14 @@ func textoMsgLinha(w io.Writer, m central.Mensagem) error {
 		resumo = string(r[:79]) + "…"
 	}
 	_, err := fmt.Fprintf(w, "#%-4d  onda #%-4d  %-22s  %s  %s  %s\n",
-		m.ID, m.OndaID, estadoMensagem(m), hora.DataHoraRFC(m.EnviadaEm), q(m.EnviadaPor), q(resumo))
+		m.ID, m.OndaID, estadoMensagem(m), hora.DataHoraRFC(m.EnviadaEm), q(quemFoi(&m.EnviadaPor, m.EnviadaPorNome)), q(resumo))
 	return err
+}
+
+// quemFoi mostra o nome legível com o identificador; sem nome (o chat), o que foi gravado.
+func quemFoi(id, nome *string) string {
+	if nome != nil && *nome != "" {
+		return *nome + " (" + ouStr(id, "?") + ")"
+	}
+	return ouStr(id, "?")
 }

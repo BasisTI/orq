@@ -15,6 +15,7 @@ import (
 
 	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/credencial"
 	"github.com/BasisTI/orq/internal/enriquecer"
 	"github.com/BasisTI/orq/internal/limpeza"
 	"github.com/BasisTI/orq/internal/output"
@@ -150,7 +151,11 @@ já há um daemon, não sobe outro e sai com sucesso dizendo o pid dele.
 Na partida, servidor que não responde é falha, a não ser com --espera-servidor (o startup do plugin
 usa 10m): aí o daemon tenta de novo até o prazo, e o --detach que não o viu pronto em 20 s sai
 dizendo esperando_servidor. Com ele no ar, servidor ou banco fora do alcance é passageiro: o daemon
-registra no log e tenta no ciclo seguinte. Se o servidor passa a falar uma API mais nova que a deste
+registra no log e tenta no ciclo seguinte.
+
+Ele se identifica com ORQ_TOKEN_MAQUINA (também no orq.env do plugin) ou, sem ela, com o login do
+orq login desta máquina, que renova sozinho. Sem credencial que o servidor aceite, fica no ar com
+os envios suspensos, avisa no log e no orq plugin doctor, e retoma sozinho depois de um orq login. Se o servidor passa a falar uma API mais nova que a deste
 orq (cliente_desatualizado), o daemon registra o erro, solta a trava e sai com código 4; rode orq
 upgrade.
 
@@ -203,7 +208,7 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 			if err != nil {
 				return err
 			}
-			d := &enriquecer.Daemon{E: e, Socket: enriquecer.CaminhoSocket(a.Env), Tick: tick, IntervaloRemoto: remoto, Log: a.Err, Canal: a.st}
+			d := &enriquecer.Daemon{E: e, Socket: enriquecer.CaminhoSocket(a.Env), Tick: tick, IntervaloRemoto: remoto, Log: a.Err, Canal: a.st, DirEstado: dir}
 			imp, err := a.importador(e.St)
 			if err != nil {
 				return err
@@ -299,7 +304,7 @@ func (a *App) desacoplarDaemon(ctx context.Context, dir string, tick, remoto, es
 	// O filho recebe o ambiente do processo e, por cima, o ORQ_* que esta execução resolveu
 	// (inclusive o do orq.env do plugin), com o diretório de estado fixado.
 	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+dir)
-	for _, k := range []string{api.VarServidor, "ORQ_HERDR_BIN", "ORQ_GLAB_BIN", "ORQ_GH_BIN", "ORQ_TAIGA_BIN", "ORQ_GIT_BIN", "ORQ_DOCKER_BIN", "ORQ_TRABALHO_DIR", "ORQ_TMP_DIR", "ORQ_LIMPEZA_AUTOMATICA", "ORQ_WEB_URL", "ORQ_WEB_CABECALHO"} {
+	for _, k := range []string{api.VarServidor, "ORQ_HERDR_BIN", "ORQ_GLAB_BIN", "ORQ_GH_BIN", "ORQ_TAIGA_BIN", "ORQ_GIT_BIN", "ORQ_DOCKER_BIN", "ORQ_TRABALHO_DIR", "ORQ_TMP_DIR", "ORQ_LIMPEZA_AUTOMATICA", "ORQ_WEB_URL", credencial.VarTokenMaquina} {
 		if v := a.Env(k); v != "" {
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}
@@ -362,6 +367,11 @@ func (a *App) esperarServidor(ctx context.Context, espera time.Duration, logw fu
 	pausa := 500 * time.Millisecond
 	for avisou := false; ; avisou = true {
 		err := st.ConferirEscrita(ctx)
+		// Sem credencial o daemon sobe assim mesmo, com os envios suspensos: um orq login basta
+		// para ele retomar.
+		if err != nil && output.AsError(err).Code == "nao_autenticado" {
+			return nil
+		}
 		if err == nil || !enriquecer.Passageiro(err) || time.Now().After(limite) {
 			return err
 		}

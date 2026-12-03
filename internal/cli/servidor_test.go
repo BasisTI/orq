@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"context"
 	"database/sql"
 	"io"
 	"net/http"
@@ -16,6 +17,10 @@ import (
 	"github.com/BasisTI/orq/internal/pgteste"
 )
 
+// oidcTeste é a configuração de login de um orq servidor de teste que não chega a ir ao provedor.
+var oidcTeste = map[string]string{"ORQ_OIDC_EMISSOR": "https://kc.exemplo/realms/teste", "ORQ_OIDC_CLIENT_ID": "orq",
+	"ORQ_OIDC_CLIENT_SEGREDO": "segredo-do-client-7c1", "ORQ_URL_PUBLICA": "https://orq.exemplo"}
+
 // orq servidor sobe a web, a página pública e a API sobre o Postgres de ORQ_DATABASE_URL, escuta
 // no loopback e sai limpo com SIGTERM.
 func TestServidorSobeEEncerra(t *testing.T) {
@@ -25,6 +30,9 @@ func TestServidorSobeEEncerra(t *testing.T) {
 	env := ambiente(t)
 	cmd := exec.Command(os.Args[0], "servidor", "--escuta", "127.0.0.1:0")
 	cmd.Env = append(os.Environ(), "ORQ_TEST_MAIN=1", "ORQ_DATABASE_URL="+env["ORQ_DATABASE_URL"], "ORQ_STATE_DIR="+env["ORQ_STATE_DIR"])
+	for k, v := range oidcTeste {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
 	errPipe, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -59,20 +67,50 @@ func TestServidorSobeEEncerra(t *testing.T) {
 	if !strings.HasPrefix(base, "http://127.0.0.1:") {
 		t.Fatalf("endereço = %q", base)
 	}
-	pede := func(caminho string) (int, string) {
-		r, err := (&http.Client{Timeout: 10 * time.Second}).Get(base + caminho)
+	st, err := central.Open(context.Background(), env["ORQ_DATABASE_URL"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.EntrarUsuario(context.Background(), "ana", "Ana"); err != nil {
+		t.Fatal(err)
+	}
+	maquina, err := st.GerarTokenMaquina(context.Background(), "ana", "teste")
+	if err != nil {
+		t.Fatal(err)
+	}
+	semSeguir := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	pede := func(caminho, token string) (int, string) {
+		req, err := http.NewRequest("GET", base+caminho, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		r, err := semSeguir.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer r.Body.Close()
 		b, _ := io.ReadAll(r.Body)
-		return r.StatusCode, string(b)
+		return r.StatusCode, r.Header.Get("Location") + " " + string(b)
 	}
 	ok(t, env, "coord", "registrar", "visto-pelo-servidor", "--projeto", "p")
-	for caminho, quer := range map[string]string{"/api/v1/saude": `"ok": true`, "/api/v1/snapshot": "visto-pelo-servidor", "/": "<html", "/s/nada": "<html"} {
-		status, corpo := pede(caminho)
-		if (status != 200 && caminho != "/s/nada") || !strings.Contains(corpo, quer) {
-			t.Errorf("%s = %d %.200q", caminho, status, corpo)
+	for _, c := range []struct {
+		caminho, token string
+		status         int
+		quer           string
+	}{
+		{"/api/v1/saude", "", 200, `"ok": true`},
+		{"/api/v1/snapshot", "", 401, "nao_autenticado"},
+		{"/api/v1/snapshot", maquina.Token, 200, "visto-pelo-servidor"},
+		{"/", "", 303, "https://orq.exemplo/auth/entrar"},
+		{"/s/nada", "", 404, "<html"},
+	} {
+		status, corpo := pede(c.caminho, c.token)
+		if status != c.status || !strings.Contains(corpo, c.quer) {
+			t.Errorf("%s = %d %.200q", c.caminho, status, corpo)
 		}
 	}
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
@@ -94,27 +132,62 @@ func TestServidorSobeEEncerra(t *testing.T) {
 	}
 }
 
-// Sem banco, com banco fora do alcance ou pedindo para escutar fora do loopback, o servidor não
-// sobe.
+// Sem login configurado, sem banco, com banco fora do alcance ou escutando fora do loopback com
+// URL pública sem TLS, o servidor não sobe.
 func TestServidorRecusaSubir(t *testing.T) {
 	env := ambiente(t)
-	if r := rodar(t, env, "servidor", "--escuta", "0.0.0.0:0"); r.code != 2 || !strings.Contains(r.err, "loopback") {
-		t.Errorf("fora do loopback: %d %s", r.code, r.err)
+	com := func(extra map[string]string) map[string]string {
+		m := map[string]string{}
+		for k, v := range env {
+			m[k] = v
+		}
+		for k, v := range oidcTeste {
+			m[k] = v
+		}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return m
 	}
-	semBanco := map[string]string{"ORQ_STATE_DIR": env["ORQ_STATE_DIR"]}
-	if r := rodar(t, semBanco, "servidor", "--escuta", "127.0.0.1:0"); r.code != 2 || !strings.Contains(r.err, "banco_nao_configurado") {
-		t.Errorf("sem URL: %d %s", r.code, r.err)
+	recusa := func(nome string, env map[string]string, exit int, quer ...string) {
+		t.Helper()
+		r := rodar(t, env, "servidor", "--escuta", "127.0.0.1:0")
+		if r.code != exit {
+			t.Errorf("%s: exit %d %s", nome, r.code, r.err)
+		}
+		for _, q := range quer {
+			if !strings.Contains(r.err, q) {
+				t.Errorf("%s: faltou %q em %s", nome, q, r.err)
+			}
+		}
+		if strings.Contains(r.err, "segredo-do-client-7c1") || strings.Contains(r.err, "segredo@") || strings.Contains(r.err, ":segredo") {
+			t.Errorf("%s: o erro repete um segredo: %s", nome, r.err)
+		}
 	}
-	morto := map[string]string{"ORQ_STATE_DIR": env["ORQ_STATE_DIR"], central.VarBanco: "postgres://orq:segredo@127.0.0.1:1/orq?sslmode=disable"}
-	if r := rodar(t, morto, "servidor", "--escuta", "127.0.0.1:0"); r.code != 1 || !strings.Contains(r.err, "banco_indisponivel") || strings.Contains(r.err, "segredo") {
-		t.Errorf("banco morto: %d %s", r.code, r.err)
+	for k := range oidcTeste {
+		recusa("sem "+k, com(map[string]string{k: ""}), 2, "oidc_nao_configurado", k)
 	}
+	recusa("emissor sem TLS", com(map[string]string{"ORQ_OIDC_EMISSOR": "http://kc.exemplo/realms/teste"}), 2, "oidc_nao_configurado")
+	recusa("URL pública com caminho", com(map[string]string{"ORQ_URL_PUBLICA": "https://orq.exemplo/orq"}), 2, "oidc_nao_configurado")
+	if r := rodar(t, com(map[string]string{"ORQ_URL_PUBLICA": "http://127.0.0.1:8377"}), "servidor", "--escuta", "0.0.0.0:0"); r.code != 2 || !strings.Contains(r.err, "https") {
+		t.Errorf("fora do loopback sem TLS: %d %s", r.code, r.err)
+	}
+	if r := rodar(t, com(nil), "servidor", "--cabecalho", "X-Orq-User"); r.code != 2 {
+		t.Errorf("--cabecalho: %d %s", r.code, r.err)
+	}
+	semBanco := com(nil)
+	delete(semBanco, central.VarBanco)
+	recusa("sem URL do banco", semBanco, 2, "banco_nao_configurado")
+	recusa("banco morto", com(map[string]string{central.VarBanco: "postgres://orq:segredo@127.0.0.1:1/orq?sslmode=disable"}), 1, "banco_indisponivel")
 }
 
 // Escuta recusada é erro de configuração: nada pode ser migrado no banco antes dela.
 func TestServidorRecusaAEscutaAntesDeMigrar(t *testing.T) {
 	env := ambiente(t)
 	env[central.VarBanco] = pgteste.Novo(t) // um banco que ninguém abriu
+	for k, v := range oidcTeste {
+		env[k] = v
+	}
 	db, err := sql.Open("pgx", env[central.VarBanco])
 	if err != nil {
 		t.Fatal(err)
@@ -127,7 +200,7 @@ func TestServidorRecusaAEscutaAntesDeMigrar(t *testing.T) {
 		}
 		return n > 0
 	}
-	for _, escuta := range []string{"0.0.0.0:0", "semporta", "unix:relativo.sock"} {
+	for _, escuta := range []string{"semporta", "unix:relativo.sock"} {
 		if r := rodar(t, env, "servidor", "--escuta", escuta); r.code != 2 {
 			t.Fatalf("%s: %d %s", escuta, r.code, r.err)
 		}

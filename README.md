@@ -98,20 +98,21 @@ O `orq` não lê mais o `central.db` antigo, e a importação dele para o servid
 ## Servidor central
 
 ```bash
-orq servidor [--escuta 127.0.0.1:8377] [--cabecalho X-Orq-User]
+orq servidor [--escuta 127.0.0.1:8377]
 ```
 
-Um processo só, sobre o `ORQ_DATABASE_URL`, com a Central pela web, a página pública das specs (`GET /s/<código>`, sem usuário) e a API que a CLI, o daemon e o TUI usam. Enquanto não há login próprio (US #56), ele **só escuta no loopback**: `--escuta 127.0.0.1:<porta>` (também `ORQ_SERVIDOR_ESCUTA`), em que quem responde pela web é `local`, ou `--escuta unix:<caminho>`, atrás de um proxy que autentica e manda o usuário em `--cabecalho` (`ORQ_WEB_CABECALHO`). O proxy não deve exigir login em `/s/` nem nos estáticos dessa página, e os cuidados de [Link público da spec](#link-público-da-spec) (limite de taxa e log sem o código) valem aqui também. O `orq servidor` não consulta Herdr, forjas nem Taiga e não avisa coordenadores: isso é do `orq daemon`, na máquina de quem usa.
+Um processo só, sobre o `ORQ_DATABASE_URL`, com a Central pela web, a página pública das specs (`GET /s/<código>`, sem usuário) e a API que a CLI, o daemon e o TUI usam. **Quem usa se identifica por OpenID Connect no Keycloak** (veja [Login](#login)); sem a configuração dele o servidor não sobe. `--escuta` (também `ORQ_SERVIDOR_ESCUTA`) aceita `<endereço>:<porta>` ou `unix:<caminho>`. O TLS é de um proxy na frente: fora do loopback o servidor só sobe com `ORQ_URL_PUBLICA` em `https`. O `orq servidor` não consulta Herdr, forjas nem Taiga e não avisa coordenadores: isso é do `orq daemon`, na máquina de quem usa.
 
-**Os clientes.** Todo comando que lê ou grava a Central, o daemon e o TUI falam com o servidor, no endereço de `ORQ_SERVIDOR_URL` (no ambiente ou no `orq.env` do plugin); não há valor padrão nem fila local. `http://` só vale no loopback; para fora dele, `https://`; `unix:/caminho/web.sock` (ou só `unix:`, o socket padrão `$XDG_RUNTIME_DIR/orq/web.sock`) fala pelo socket, com o usuário do sistema no cabeçalho de `ORQ_WEB_CABECALHO`.
+**Os clientes.** Todo comando que lê ou grava a Central, o daemon e o TUI falam com o servidor, no endereço de `ORQ_SERVIDOR_URL` (no ambiente ou no `orq.env` do plugin); não há valor padrão nem fila local. `http://` só vale no loopback; para fora dele, `https://`; `unix:/caminho/web.sock` (ou só `unix:`, o socket padrão `$XDG_RUNTIME_DIR/orq/web.sock`) fala pelo socket. Em qualquer um deles a máquina precisa de credencial: o [`orq login`](#login) ou um token de máquina.
 
 ```bash
 cat >> "$(herdr plugin config-dir orq)/orq.env" <<'X'
-ORQ_SERVIDOR_URL=http://127.0.0.1:8377
+ORQ_SERVIDOR_URL=https://orq.exemplo.com
 X
+orq login
 ```
 
-O servidor precisa ficar no ar; o plugin não o sobe. Como o `orq servidor` lê o mesmo `orq.env`, uma unidade de usuário do systemd basta (depois do `orq upgrade`, `systemctl --user restart orq-servidor`):
+O servidor precisa ficar no ar; o plugin não o sobe. Como o `orq servidor` lê o mesmo `orq.env` (guarde-o com permissão `600` se levar o segredo do client), uma unidade de usuário do systemd basta (depois do `orq upgrade`, `systemctl --user restart orq-servidor`):
 
 ```ini
 # ~/.config/systemd/user/orq-servidor.service
@@ -126,33 +127,53 @@ Restart=on-failure
 WantedBy=default.target
 ```
 
-**A API.** `POST /api/v1/rpc/<Método>` (as operações da Central; os argumentos vão em JSON) e `POST /api/v1/daemon/acoes` (a espera longa do daemon), com o cabeçalho `X-Orq-Api`; `GET /api/v1/saude` (sem usuário), `/api/v1/versao` e `/api/v1/snapshot`. As regras continuam na store, no servidor, que não guarda credencial de Herdr, forja nem Taiga e nunca conecta nas máquinas. **Enquanto não há token (US #56), a API não autentica ninguém**: no loopback, qualquer processo local lê e grava a Central; por isso o proxy do socket Unix não deve repassar `/api/`, e a RPC e o canal do daemon recusam (`api_por_proxy`) o pedido que traz `X-Forwarded-For`, `Forwarded` ou `Via`.
+### Login
 
-**Proxy no socket Unix.** A Central e a página pública saem pelo mesmo socket, e **toda requisição que chega a ele com o cabeçalho de usuário é tratada como autenticada**. A rota sem login tem de encaminhar só a página pública e **apagar o cabeçalho que o cliente mandar**; a rota com login o sobrescreve. Em Caddy:
+Há três formas de entrar:
+
+| Quem | Como | Credencial |
+|---|---|---|
+| Pessoa no navegador | a página sem sessão leva ao Keycloak (*authorization code* com PKCE) e volta | cookie de sessão do orq, por 12 h |
+| CLI, daemon e TUI numa máquina com a pessoa | `orq login` (*device flow*): abra o endereço mostrado, confira o código e aprove | token do Keycloak, renovado sozinho |
+| Máquina sem ninguém para aprovar | na web, **Tokens de máquina** → nome → **Gerar token** | token opaco do orq em `ORQ_TOKEN_MAQUINA` |
+
+- **Web.** **Sair** encerra a sessão no orq e no Keycloak.
+- **`orq login`** grava o `login.json` no diretório de estado (`ORQ_STATE_DIR`), com permissão `600`; CLI, TUI e daemon da máquina usam o mesmo, e ele só é enviado ao `ORQ_SERVIDOR_URL` em que o login foi feito. `orq logout` apaga o arquivo; não encerra a sessão no Keycloak.
+- **Token de máquina** aparece uma única vez; o servidor guarda só o hash. A lista mostra nome, criação, último uso e estado; revogar é definitivo. Ele vale como o usuário que o gerou. Ponha-o no `orq.env` (com permissão `600`) ou no ambiente; definido, passa na frente do login.
+- **Sem credencial que o servidor aceite** (ausente, vencida ou revogada), a API responde `401` com `{"error":{"code":"nao_autenticado",…}}` e a CLI sai com código 4 dizendo para rodar `orq login`. O daemon fica no ar com os envios suspensos, avisa no log e no `orq plugin doctor`, e retoma sozinho depois de um login.
+- **Quem fez.** `respondida_por` e `enviada_por` levam o identificador estável do usuário no Keycloak (o `sub`), e a tela mostra o nome. O `orq pend responder` continua gravando `chat`; o usuário autenticado vai ao diário.
+- **O que o orq não faz ainda:** todo usuário autenticado enxerga e altera tudo (papéis e isolamento por usuário são a US #57). Um token de acesso do Keycloak revogado lá continua aceito até vencer.
+
+**Quando alguém sai.** Desativar a conta no Keycloak impede logins novos e a renovação do `orq login`, mas **não alcança os tokens de máquina** que a pessoa gerou (não vencem, e só ela os revoga pela web) nem a sessão da web já aberta (até 12 h). Quem opera o servidor corta os dois no banco, com o `sub` da pessoa no Keycloak (a escrita direta não vai ao diário):
+
+```sql
+-- cortar o acesso de uma pessoa
+UPDATE token_maquina SET revogado_em = to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') WHERE usuario_id = '<sub>' AND revogado_em IS NULL;
+DELETE FROM sessao_web WHERE usuario_id = '<sub>';
+```
+
+**Configuração do servidor** (no ambiente dele; o segredo do client não vai para as máquinas):
+
+| Variável | Conteúdo |
+|---|---|
+| `ORQ_OIDC_EMISSOR` | URL do realm: `https://<keycloak>/realms/<realm>` (`http` só no loopback) |
+| `ORQ_OIDC_CLIENT_ID` | o client do orq |
+| `ORQ_OIDC_CLIENT_SEGREDO` | o segredo dele |
+| `ORQ_URL_PUBLICA` | o endereço do orq no navegador: `https://<host>`, sem caminho (`http` só no loopback) |
+
+**No Keycloak** (operação, fora do repositório): um client confidencial (*client authentication* ligado), com *standard flow* e *OAuth 2.0 device authorization grant*, o escopo `offline_access` permitido (é dele o *refresh token* que dura), o *redirect URI* `<ORQ_URL_PUBLICA>/auth/callback` e o *post logout redirect URI* `<ORQ_URL_PUBLICA>/auth/saiu`.
+
+**A API.** `POST /api/v1/rpc/<Método>` (as operações da Central; os argumentos vão em JSON) e `POST /api/v1/daemon/acoes` (a espera longa do daemon), com o cabeçalho `X-Orq-Api`; `GET /api/v1/versao` e `/api/v1/snapshot`. Todos exigem `Authorization: Bearer <token de acesso do Keycloak ou token de máquina>`; o cookie da web não vale na API. Sem credencial respondem só `GET /api/v1/saude` e as três rotas por onde a máquina obtém a dela (`POST /api/v1/auth/device`, `/api/v1/auth/token`, `/api/v1/auth/renovar`), que o servidor repassa ao Keycloak. As regras continuam na store, no servidor, que não guarda credencial de Herdr, forja nem Taiga e nunca conecta nas máquinas.
+
+**Proxy na frente.** O proxy fica com o TLS e repassa tudo; não autentica e não precisa de cabeçalho nenhum (o `X-Orq-User` deixou de existir). Preserve o `Host` e o `Origin` do cliente. Em Caddy:
 
 ```caddyfile
 orq.exemplo.com {
-	@publico path /s/* /estatico/app.css /estatico/orq-icon-64.png /estatico/fontes/*
-	handle /api/* {
-		respond 404
-	}
-	handle @publico {
-		reverse_proxy unix//run/user/1000/orq/web.sock {
-			header_up -X-Orq-User
-		}
-	}
-	handle {
-		basic_auth {
-			ana <hash de `caddy hash-password`>
-		}
-		reverse_proxy unix//run/user/1000/orq/web.sock {
-			header_up X-Orq-User {http.auth.user.id}
-		}
-	}
+	reverse_proxy unix//run/user/1000/orq/web.sock
 }
 ```
 
-Um host só para a página pública leva o `handle @publico` e um `respond 404` no resto. Quem tinha um vhost apontado para o socket do antigo `orq daemon --web-publico` não pode só trocar o caminho pelo do `orq servidor`.
+Os cuidados de [Link público da spec](#link-público-da-spec) (limite de taxa e log sem o código) continuam valendo, e as rotas `/api/v1/auth/*` e `/auth/*`, abertas, merecem limite de taxa também.
 
 ## Saída e erros
 
@@ -208,7 +229,8 @@ Em `onda list` e `pend list`, `--coord` filtra pelo coordenador dono da onda; em
 | `orq diario [--us <ref>] [--onda N] [--coord X] [--limite 50]` | Eventos gravados, do mais antigo ao mais novo (toda escrita gera um). |
 | `orq snapshot [--incluir-encerradas] [--json]` | Estado consolidado em JSON versionado (`--json` é aceito, mas a saída já é sempre JSON); contrato em [`docs/snapshot.md`](docs/snapshot.md). |
 | `orq atualizar [--fonte herdr\|mr\|taiga] [--forcar]` | Consulta as fontes uma vez (todas, sem `--fonte`; repetível ou `mr,taiga`), grava o cache e, com o Herdr entre elas, confere os tokens de sidebar. Cada chave respeita o TTL; `--forcar` ignora o TTL e a suspensão por autenticação. |
-| `orq servidor [--escuta 127.0.0.1:8377\|unix:<caminho>] [--cabecalho H]` | A Central pela web, a página pública das specs e a API num servidor só, sobre o PostgreSQL (veja [Servidor central](#servidor-central)). |
+| `orq servidor [--escuta 127.0.0.1:8377\|unix:<caminho>]` | A Central pela web, a página pública das specs e a API num servidor só, sobre o PostgreSQL, com login no Keycloak (veja [Servidor central](#servidor-central)). |
+| `orq login` / `orq logout` | Entra no `orq servidor` pelo *device flow* do Keycloak, ou apaga o login desta máquina (veja [Login](#login)). |
 | `orq daemon [--tick 5s] [--intervalo-remoto 15s] [--detach] [--espera-servidor 10m] [--web-url URL]` | Mantém o cache e os tokens vivos, em primeiro plano, até SIGTERM/SIGINT. Um por máquina. Consulta as fontes com as credenciais locais e envia ao servidor; importa as pendências e avisa o coordenador. `--detach` sobe o daemon noutro processo (sessão própria, log em `daemon.log` no diretório de estado), espera ele ficar pronto e sai (se o filho sai antes, falha com o erro dele); com um daemon já no ar, só diz o pid dele. |
 | `orq tui [--coord X \| --todos] [--intervalo 2s]` | A Central no terminal (veja "TUI"). |
 | `orq central abrir [--nome Central] [--sem-foco]` | Cria ou reaproveita o workspace Central com um pane `orq tui --coord X` por coordenador com onda aberta. |
@@ -358,7 +380,7 @@ Só com o coordenador `idle` ou `done` (`herdr agent get`); senão, tenta no cic
 | `GET /p/<projeto>/<ref>/<n>` | o link direto da pendência (sem accordion, formulário comum, funciona sem JS): o detalhe renderizado, as opções como botões de rádio (a recomendada com selo, nenhuma marcada), o campo de texto, o histórico de respostas, o estado e os links da US no Taiga e das MRs; sem recarga automática |
 | `GET /p/<projeto>/<ref>/spec` | a spec da US (orq #60): faixa com o estado da spec, a ref, o SHA e a hora da leitura e o link da MR da spec; uma aba por arquivo (Spec, Plano, Decisões, README do épico e os `.md` do épico que a pasta referencia), trocada por link (`?aba=`), sem script. O card da US leva a ela. Veja [Specs](#specs-registro-validação-e-conferência) |
 | `GET /p/<projeto>/<ref>/<n>/corpo` | fragmento do corpo da pendência (contexto, opções, formulário; ou a resposta dada e "Trocar a resposta", `?trocar=1`), buscado na primeira abertura do accordion; sem `HX-Request` vai para `/p/…` |
-| `POST /p/<projeto>/<ref>/<n>/responder` | grava (mesmo contrato: campo `texto`, `opcao`, `respondida_por` do proxy). Sem `HX-Request`, redireciona (post/redirect/get); com `HX-Request`, devolve o item respondido e as contagens por `hx-swap-oob`, o item muda de grupo conforme a composição que a página mandou (`comp`), sem rearmar o `/vivo`, e os erros (400, 409, 413, 415, 503) vão para o alerta do formulário (`HX-Retarget: find .erro`, `HX-Reswap: innerHTML`), sem perder o texto |
+| `POST /p/<projeto>/<ref>/<n>/responder` | grava (mesmo contrato: campo `texto`, `opcao`, `respondida_por` do usuário logado). Sem `HX-Request`, redireciona (post/redirect/get); com `HX-Request`, devolve o item respondido e as contagens por `hx-swap-oob`, o item muda de grupo conforme a composição que a página mandou (`comp`), sem rearmar o `/vivo`, e os erros (400, 409, 413, 415, 503) vão para o alerta do formulário (`HX-Retarget: find .erro`, `HX-Reswap: innerHTML`), sem perder o texto |
 | `GET /historico?pagina=N` | as resolvidas, 20 por página |
 | `GET /projeto/<slug>` | a mesma Central, só com as ondas que têm US do projeto; 404 se o slug não tem onda aberta |
 | `GET /vivo?v=<hash>` | fragmento da atualização de 30 s, por aba (só `hx-swap-oob`: situação, abas, idade dos dados, o `<summary>` de cada onda e US; na Central, também o status do Taiga, as MRs e a lista de pendências de cada US, por diferença contra o `pi` que a página manda; na aba Pendências, os contadores dos grupos); nunca devolve o corpo nem o formulário de uma pendência e não troca nem remove a que está aberta ou com texto digitado (o `app.js` a retém e a marca como desatualizada); lista de ondas ou US diferente da da página vira o aviso "A lista mudou" |
@@ -382,21 +404,21 @@ No topo, a idade do cache de cada fonte (`herdr`, `mr`, `taiga`), na mesma forma
 
 `GET /onda/<id>` traz o título e o resumo da onda (inclusive encerrada) e o diário dela paginado. O detalhe dos eventos sai em JSON compacto (só os campos da lista), cortado em 600 bytes, escapado pelo `html/template`. Onda inexistente ou id mal formado dá 404.
 
-A forma é a das páginas de pendências: o mesmo CSS, a mesma CSP e os mesmos cabeçalhos, a recarga é `<meta http-equiv="refresh" content="30">` (sem JS) e, no socket Unix, requisição sem o cabeçalho do usuário recebe 401.
+A forma é a das páginas de pendências: o mesmo CSS, a mesma CSP e os mesmos cabeçalhos, a recarga é `<meta http-equiv="refresh" content="30">` (sem JS) e requisição sem sessão vai para o login.
 
 **Segurança.**
 
-- *Quem responde.* Atrás do Caddy, no socket Unix, o usuário autenticado chega no cabeçalho `X-Orq-User` (`--cabecalho` do `orq servidor` troca o nome) e vira `respondida_por`. No socket Unix, **requisição sem o cabeçalho é recusada** (401; só `/saude` passa), porque quer dizer que não passou pela autenticação. Em TCP o cabeçalho é ignorado (qualquer processo local o forjaria) e `respondida_por = local`; o `Host` precisa ser `127.0.0.1`, `localhost` ou `[::1]` com a porta certa (421 senão). O chat grava `chat`.
+- *Quem responde.* O usuário da [sessão](#login), criada na volta do Keycloak. Sem sessão, a página vai para o login (303), o fragmento do htmx recebe 401 com o pedido de recarregar (o texto digitado fica na tela) e nada é gravado; só `/saude`, os estáticos, `/s/` e as rotas `/auth/*` respondem sem ela. Nenhum cabeçalho de proxy identifica alguém. O `Host` precisa ser o da `ORQ_URL_PUBLICA` ou, em TCP, `127.0.0.1`, `localhost` ou `[::1]` com a porta certa (421 senão). O chat grava `chat`.
 - *Origem.* `http.CrossOriginProtection`: POST de outra origem é recusado (403). O formulário só aceita `application/x-www-form-urlencoded`.
 - *Conteúdo.* O markdown vai pelo goldmark sem `WithUnsafe`: HTML bruto sai escapado (visível, nunca ativo), e só links `http`, `https`, `mailto`, âncora e caminho relativo sobrevivem (`javascript:`, `data:` e `//host` viram `#`); imagem perde o endereço. Título, opções e respostas são escapados pelo `html/template`.
-- *Cabeçalhos.* `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'` (sem `unsafe-inline`: nenhum `<script>` nem `style=` nas páginas), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`.
-- *Cache.* Páginas: `no-store`. Estáticos, nunca `public` (a web fica atrás de `basic_auth`): `app.css`, `htmx.min.js` e `app.js` pedidos com `?v=<hash do conteúdo embutido>` levam `private, max-age=31536000, immutable`; fontes, imagens e o que vem sem hash, `private, max-age=86400`. Não testado atrás do Caddy.
+- *Cabeçalhos.* `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self' <origem do Keycloak>; base-uri 'none'; frame-ancestors 'none'` (sem `unsafe-inline`: nenhum `<script>` nem `style=` nas páginas), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`.
+- *Cache.* Páginas: `no-store`. Estáticos, nunca `public`: `app.css`, `htmx.min.js` e `app.js` pedidos com `?v=<hash do conteúdo embutido>` levam `private, max-age=31536000, immutable`; fontes, imagens e o que vem sem hash, `private, max-age=86400`. Não testado atrás do Caddy.
 - *Limites.* Corpo do POST até 16 KiB (413), resposta até 8 KiB (413), caracteres de controle recusados (400; a quebra de linha e a tabulação passam).
 - *Log.* Só a rota (o padrão, `/p/{projeto}/{ref}/{n}`, sem o método, o caminho nem a query) e o status: `web <rota> <status>`.
 
-**Caddy, relay e credencial** (operação, depois do merge e com a autorização de quem opera) estão fora do orq. O que o orq espera: o Caddy autentica, encaminha para o socket (`reverse_proxy unix//run/user/<uid>/orq/web.sock`) e põe o usuário no cabeçalho (`header_up X-Orq-User {http.auth.user.id}`), sem repassar um `X-Orq-User` vindo de fora; ele preserva `Host` e `Origin` do cliente (o `CrossOriginProtection` compara os dois).
+**Proxy, DNS e client no Keycloak** (operação, depois do merge e com a autorização de quem opera) estão fora do orq; veja [Servidor central](#servidor-central).
 
-**Resposta de quem.** O coordenador só trata como resposta da pessoa o que tem `respondida_por` igual ao usuário da web, `local`, ou `chat` gravado por ele mesmo a partir de uma fala da pessoa. Worker e revisor nunca rodam `orq pend responder` nem `orq pend resolver`.
+**Resposta de quem.** O coordenador só trata como resposta da pessoa o que tem `respondida_por` igual ao identificador do usuário da web ou `chat` gravado por ele mesmo a partir de uma fala da pessoa. Worker e revisor nunca rodam `orq pend responder` nem `orq pend resolver`.
 
 ### TUI
 

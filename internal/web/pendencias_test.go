@@ -113,7 +113,7 @@ func TestPendenciasPaginaEFragmento(t *testing.T) {
 	if w.Header().Get("HX-Replace-Url") != "" {
 		t.Errorf("HX-Replace-Url sem normalização: %q", w.Header().Get("HX-Replace-Url"))
 	}
-	if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Content-Security-Policy") != csp {
+	if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Content-Security-Policy") != cspEsperada {
 		t.Errorf("cabeçalhos do fragmento: %v", w.Header())
 	}
 	semDetailsAberto(t, "fragmento", frag)
@@ -284,7 +284,7 @@ func TestCorpoDaPendencia(t *testing.T) {
 	if w.Header().Get("HX-Retarget") != "" || w.Header().Get("HX-Reswap") != "" {
 		t.Errorf("o /corpo não pode mandar HX-Retarget nem HX-Reswap: %v", w.Header())
 	}
-	if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Content-Security-Policy") != csp {
+	if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Content-Security-Policy") != cspEsperada {
 		t.Errorf("cabeçalhos: %v", w.Header())
 	}
 	// Sem HX-Request, vai para a página da pendência.
@@ -341,7 +341,7 @@ func TestPostComHXRequestNaUS(t *testing.T) {
 	}
 	// A resposta foi gravada pelo mesmo contrato: texto, autor local (TCP) e o evento.
 	p, err := c.st.VerPendencia(c.ctx, nil, refsPend("catalogo", 405, 1))
-	if err != nil || p.Estado != central.EstadoRespondida || derefStr(p.Resposta) != "autorizado" || derefStr(p.RespondidaPor) != "local" {
+	if err != nil || p.Estado != central.EstadoRespondida || derefStr(p.Resposta) != "autorizado" || derefStr(p.RespondidaPor) != "ana" {
 		t.Fatalf("pendência = %+v %v", p, err)
 	}
 	// Trocar a resposta: o item no lugar; as contagens são as do servidor e não mudam.
@@ -501,9 +501,9 @@ func TestErrosDeFragmentoVaoParaODentroDoFormulario(t *testing.T) {
 	}
 }
 
-func TestSemCabecalhoDoProxyNoSocketUnix401NosFragmentos(t *testing.T) {
+func TestSemSessaoNaoLeNemGravaPendencia(t *testing.T) {
 	f := nova(t, true)
-	sem := "X-Orq-User"
+	sem := "Cookie"
 	for _, c := range []struct{ m, p, corpo string }{
 		{"POST", "/p/orq/15/1/responder", form(url.Values{"opcao": {"1"}})},
 		{"GET", "/p/orq/15/1/corpo", ""},
@@ -516,8 +516,12 @@ func TestSemCabecalhoDoProxyNoSocketUnix401NosFragmentos(t *testing.T) {
 				cab["HX-Request"] = "true"
 			}
 			w := f.faz(req{metodo: c.m, caminho: c.p, corpo: c.corpo, cab: cab})
-			if w.Code != http.StatusUnauthorized {
-				t.Errorf("%s %s (hx=%v) sem cabeçalho = %d, quer 401", c.m, c.p, hx, w.Code)
+			quer := http.StatusSeeOther
+			if hx {
+				quer = http.StatusUnauthorized
+			}
+			if w.Code != quer {
+				t.Errorf("%s %s (hx=%v) sem sessão = %d, quer %d", c.m, c.p, hx, w.Code, quer)
 			}
 		}
 	}
