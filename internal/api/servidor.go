@@ -31,8 +31,23 @@ const intervaloAcoes = 300 * time.Millisecond
 
 // Rotas registra a API de escrita e o canal do daemon.
 func (s *Servidor) Rotas(mux *http.ServeMux) {
-	mux.HandleFunc("POST "+RotaRPC+"{metodo}", s.rpc)
-	mux.HandleFunc("POST "+RotaAcoes, s.acoes)
+	mux.HandleFunc("POST "+RotaRPC+"{metodo}", s.semProxy(s.rpc))
+	mux.HandleFunc("POST "+RotaAcoes, s.semProxy(s.acoes))
+}
+
+// semProxy recusa o pedido que passou por um proxy: o login dele é o da web, e a API ainda não
+// autentica ninguém (US #56). Quem fala direto no loopback ou no socket não manda esses cabeçalhos.
+func (s *Servidor) semProxy(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		for _, c := range []string{"X-Forwarded-For", "Forwarded", "Via"} {
+			if r.Header.Get(c) != "" {
+				escreverErro(w, http.StatusForbidden, &output.Error{Code: "api_por_proxy", Cause: "a API não atende pedido que passou por proxy (cabeçalho " + c + ")",
+					Recovery: "aponte ORQ_SERVIDOR_URL direto para o orq servidor (loopback ou socket); o acesso por proxy vem com o login (US #56)", Exit: output.ExitConflict})
+				return
+			}
+		}
+		h(w, r)
+	}
 }
 
 func (s *Servidor) logf(format string, args ...any) {

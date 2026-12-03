@@ -677,6 +677,12 @@ func TestDaemonEsperaOServidorESaiQuandoFicaParaTras(t *testing.T) {
 	}
 	var velho atomic.Bool
 	proxy := httputil.NewSingleHostReverseProxy(destino)
+	diretor := proxy.Director
+	proxy.Director = func(r *http.Request) {
+		diretor(r)
+		// O repasse do teste não é um proxy de login: sem X-Forwarded-For, que a API recusa.
+		r.Header["X-Forwarded-For"] = nil
+	}
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if velho.Load() {
 			w.WriteHeader(http.StatusConflict)
@@ -752,6 +758,17 @@ func (s *saidaSegura) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.b.String()
+}
+
+// ORQ_SERVIDOR_URL=unix: (o socket padrão) vale também na conferência do upgrade.
+func TestUpgradeConfereOServidorNoSocketPadrao(t *testing.T) {
+	runtime := semdaemon.DirCurto(t, "u")
+	env := map[string]string{"ORQ_SERVIDOR_URL": "unix:", "XDG_RUNTIME_DIR": runtime}
+	r := &Resultado{}
+	Ambiente{Env: func(k string) string { return env[k] }}.conferirServidor(context.Background(), r)
+	if len(r.Avisos) != 1 || !strings.Contains(r.Avisos[0], "não conferi o orq servidor") || strings.Contains(r.Avisos[0], "caminho absoluto") {
+		t.Fatalf("avisos = %q", r.Avisos)
+	}
 }
 
 // O daemon anterior à API não tem o endereço do servidor no ambiente: o que sobe no lugar herda o do

@@ -126,7 +126,7 @@ Restart=on-failure
 WantedBy=default.target
 ```
 
-**A API.** `POST /api/v1/rpc/<Método>` (as operações da Central; os argumentos vão em JSON) e `POST /api/v1/daemon/acoes` (a espera longa do daemon), com o cabeçalho `X-Orq-Api`; `GET /api/v1/saude` (sem usuário), `/api/v1/versao` e `/api/v1/snapshot`. As regras continuam na store, no servidor, que não guarda credencial de Herdr, forja nem Taiga e nunca conecta nas máquinas. **Enquanto não há token (US #56), a API não autentica ninguém**: no loopback, qualquer processo local lê e grava a Central; por isso o proxy do socket Unix não deve repassar `/api/`.
+**A API.** `POST /api/v1/rpc/<Método>` (as operações da Central; os argumentos vão em JSON) e `POST /api/v1/daemon/acoes` (a espera longa do daemon), com o cabeçalho `X-Orq-Api`; `GET /api/v1/saude` (sem usuário), `/api/v1/versao` e `/api/v1/snapshot`. As regras continuam na store, no servidor, que não guarda credencial de Herdr, forja nem Taiga e nunca conecta nas máquinas. **Enquanto não há token (US #56), a API não autentica ninguém**: no loopback, qualquer processo local lê e grava a Central; por isso o proxy do socket Unix não deve repassar `/api/`, e a RPC e o canal do daemon recusam (`api_por_proxy`) o pedido que traz `X-Forwarded-For`, `Forwarded` ou `Via`.
 
 **Proxy no socket Unix.** A Central e a página pública saem pelo mesmo socket, e **toda requisição que chega a ele com o cabeçalho de usuário é tratada como autenticada**. A rota sem login tem de encaminhar só a página pública e **apagar o cabeçalho que o cliente mandar**; a rota com login o sobrescreve. Em Caddy:
 

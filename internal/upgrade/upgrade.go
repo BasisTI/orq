@@ -13,6 +13,7 @@ import (
 
 	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/output"
+	"github.com/BasisTI/orq/internal/web"
 )
 
 // Módulo e pacote que o go install baixa; o plugin vem de BasisTI/orq no Herdr.
@@ -226,6 +227,15 @@ func (a Ambiente) conferirServidor(ctx context.Context, r *Resultado) {
 	if url == "" {
 		r.Avisos = append(r.Avisos, api.VarServidor+" não está definida: os comandos e o daemon precisam de um orq servidor")
 		return
+	}
+	// unix: sem caminho é o socket padrão do orq servidor.
+	if url == "unix:" {
+		p, err := web.SocketPadrao(a.Env)
+		if err != nil {
+			r.Avisos = append(r.Avisos, "não conferi o orq servidor: "+output.AsError(err).Cause)
+			return
+		}
+		url = "unix:" + p
 	}
 	c, err := api.Novo(url, api.Opcoes{Cabecalho: a.Env("ORQ_WEB_CABECALHO"), Prazo: 10 * time.Second})
 	if err != nil {
