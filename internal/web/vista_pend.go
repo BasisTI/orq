@@ -259,6 +259,7 @@ type Pendencias struct {
 	Hash string
 	// Fontes e FontesOob alimentam a coluna lateral ("Idade dos dados").
 	Fontes    []FonteVista
+	TopoOob   *MaqTopo
 	FontesOob bool
 	// Oob e Igual só valem na resposta do /vivo.
 	Igual bool

@@ -228,7 +228,10 @@ type Aviso struct {
 func (s *Store) AvisosPendentes(ctx context.Context) ([]Aviso, error) {
 	var avisos []Aviso
 	err := s.ler(ctx, func(tx *tx) error {
-		filtro, args := condicaoDono(soProprias(ctx), "onda.dono_id")
+		filtro, args, err := condicaoDaqui(ctx, tx, "onda")
+		if err != nil {
+			return err
+		}
 		ps, err := carregarPendenciasSQL(ctx, tx, false, `WHERE p.aberta AND (
 			(p.respondida_em IS NOT NULL AND p.avisada_em IS NULL) OR
 			(p.respondida_em IS NULL AND p.slug IS NOT NULL AND p.abertura_avisada_em IS NULL))`+filtro+`

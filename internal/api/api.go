@@ -18,7 +18,7 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // Versao é a versão da API. Suba quando um método mudar de assinatura ou de sentido, inclusive
 // quando um tipo que cruza a API ganhar campo: cliente e servidor de versões diferentes se
 // recusam, em vez de perder campo em silêncio.
-const Versao = 3
+const Versao = 4
 
 // Rotas e cabeçalho da API.
 const (
@@ -112,6 +112,11 @@ type Central interface {
 	LerSessaoHerdr(ctx context.Context) (*central.SessaoHerdr, *central.Erro, error)
 	ReferenciaPane(ctx context.Context, id string) string
 
+	// Máquinas.
+	PulsarMaquina(ctx context.Context) (central.Pulso, error)
+	ListarMaquinas(ctx context.Context) ([]central.Maquina, error)
+	RenomearMaquina(ctx context.Context, id int64, nome string) (central.Maquina, error)
+
 	// Estado geral.
 	Snapshot(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
 	SnapshotProprio(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
@@ -140,6 +145,7 @@ var metodos = map[string]bool{
 	"GerarLink": true, "ListarLinks": false, "RevogarLink": true,
 	"LerCache": false, "GravarCache": true, "GravarMR": true, "Suspender": true, "Retomar": true, "Suspensoes": false,
 	"TokensPublicados": false, "MarcarToken": true, "DesmarcarToken": true, "LerSessaoHerdr": false, "ReferenciaPane": false,
+	"PulsarMaquina": true, "ListarMaquinas": false, "RenomearMaquina": true,
 	"Snapshot": false, "SnapshotProprio": false, "ConferirOperacao": false, "Diario": false, "RegistrarExternos": true, "RegistrarExternosOnda": true, "ConferirEscrita": false,
 }
 

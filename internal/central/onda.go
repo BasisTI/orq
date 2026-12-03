@@ -38,7 +38,10 @@ type Onda struct {
 	CriadaEm       string  `json:"criada_em"`
 	EncerradaEm    *string `json:"encerrada_em"`
 	// Dono é quem criou a onda; nulo só em onda anterior aos usuários.
-	Dono      *Usuario   `json:"dono"`
+	Dono *Usuario `json:"dono"`
+	// Maquina é onde a onda executa: a de criação. Nula só em onda anterior às máquinas. Com ela
+	// offline, o que a onda mostra está vencido.
+	Maquina   *Maquina   `json:"maquina"`
 	US        []US       `json:"us"`
 	Mensagens []Mensagem `json:"mensagens"`
 }
@@ -119,7 +122,12 @@ func panesEsperados(ctx context.Context, q querier, coord string) ([]PaneEsperad
 		var nome *string
 		var titulo string
 		filtro, extra := condicaoDono(ctx, "dono_id")
-		err := q.QueryRowContext(ctx, `SELECT id, nome, titulo FROM onda WHERE coordenador = ? AND encerrada_em IS NULL`+filtro+` ORDER BY id DESC LIMIT 1`, append([]any{c.Nome}, extra...)...).Scan(&id, &nome, &titulo)
+		daqui, a, err := condicaoMaquina(ctx, q, "maquina_id")
+		if err != nil {
+			return nil, err
+		}
+		filtro, extra = filtro+daqui, append(extra, a...)
+		err = q.QueryRowContext(ctx, `SELECT id, nome, titulo FROM onda WHERE coordenador = ? AND encerrada_em IS NULL`+filtro+` ORDER BY id DESC LIMIT 1`, append([]any{c.Nome}, extra...)...).Scan(&id, &nome, &titulo)
 		if semLinha(err) {
 			continue
 		}
@@ -228,8 +236,13 @@ func (s *Store) CriarOnda(ctx context.Context, coord Coordenador, n NovaOnda) (O
 			return err
 		}
 		agora := s.agora()
-		if err := tx.QueryRowContext(ctx, `INSERT INTO onda (coordenador, titulo, nome, autorizacao_ate, ordem, criada_em, dono_id) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-			coord.Nome, titulo, nulo(nome), ate, ordem, agora, nulo(quem.ID)).Scan(&id); err != nil {
+		// A onda executa na máquina em que foi criada.
+		maquina, err := s.maquinaID(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `INSERT INTO onda (coordenador, titulo, nome, autorizacao_ate, ordem, criada_em, dono_id, maquina_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+			coord.Nome, titulo, nulo(nome), ate, ordem, agora, nulo(quem.ID), nuloInt(maquina)).Scan(&id); err != nil {
 			return err
 		}
 		chaves := make([]string, len(lista))
@@ -308,6 +321,11 @@ func (s *Store) colocarUS(ctx context.Context, tx *tx, coord string, id int64, a
 		movida = fmt.Sprintf("%s (da onda %d)", u.Chave(), ondaAtual)
 		if _, err = tx.ExecContext(ctx, `DELETE FROM dependencia WHERE projeto = ? AND ref = ?`, u.Projeto, u.Ref); err == nil {
 			_, err = tx.ExecContext(ctx, `UPDATE us SET onda_id = ?, posicao = ?, atualizado_em = ? WHERE projeto = ? AND ref = ?`, id, posicao, agora, u.Projeto, u.Ref)
+		}
+		// O pane é da máquina onde a US rodava: noutra, o mesmo id é outro pane.
+		if err == nil {
+			_, err = tx.ExecContext(ctx, `UPDATE us SET pane_id = NULL WHERE projeto = ? AND ref = ?
+				AND (SELECT maquina_id FROM onda WHERE id = ?) IS DISTINCT FROM (SELECT maquina_id FROM onda WHERE id = ?)`, u.Projeto, u.Ref, ondaAtual, id)
 		}
 		// O status vale para o limite da onda de onde a US veio: com outro limite, ela
 		// recomeça em wait (o done de um plano aprovado não é a MR pronta da onda nova).
@@ -510,7 +528,7 @@ func acharCiclo(nos []refs.US, deps map[refs.US][]refs.US) string {
 func (s *Store) VerOnda(ctx context.Context, id int64) (Onda, error) {
 	var o Onda
 	err := s.ler(ctx, func(tx *tx) error {
-		os, err := carregarOndas(ctx, tx, `WHERE id = ?`, id)
+		os, err := s.carregarOndas(ctx, tx, `WHERE id = ?`, id)
 		if err != nil {
 			return err
 		}
@@ -527,9 +545,21 @@ func (s *Store) VerOnda(ctx context.Context, id int64) (Onda, error) {
 func (s *Store) OndaAberta(ctx context.Context, coord string) (Onda, error) {
 	var o Onda
 	err := s.ler(ctx, func(tx *tx) error {
-		os, err := carregarOndas(ctx, tx, `WHERE coordenador = ? AND encerrada_em IS NULL`, coord)
+		os, err := s.carregarOndas(ctx, tx, `WHERE coordenador = ? AND encerrada_em IS NULL`, coord)
 		if err != nil {
 			return err
+		}
+		// Com ondas em várias máquinas, vale a única desta.
+		if len(os) > 1 {
+			var daqui []Onda
+			for _, x := range os {
+				if x.Maquina != nil && x.Maquina.Esta {
+					daqui = append(daqui, x)
+				}
+			}
+			if len(daqui) == 1 {
+				os = daqui
+			}
 		}
 		switch len(os) {
 		case 0:
@@ -570,7 +600,7 @@ func (s *Store) ListarOndas(ctx context.Context, f FiltroOndas) ([]Onda, error) 
 	var os []Onda
 	err := s.ler(ctx, func(tx *tx) error {
 		var err error
-		os, err = carregarOndas(ctx, tx, clause, args...)
+		os, err = s.carregarOndas(ctx, tx, clause, args...)
 		return err
 	})
 	return os, err
@@ -612,7 +642,7 @@ func (s *Store) EncerrarOndaSePronta(ctx context.Context, coord string, id int64
 		if err := operarOnda(ctx, tx, id); err != nil {
 			return err
 		}
-		os, err := carregarOndas(ctx, tx, `WHERE id = ?`, id)
+		os, err := s.carregarOndas(ctx, tx, `WHERE id = ?`, id)
 		if err != nil {
 			return err
 		}
@@ -788,10 +818,19 @@ func proxima(o Onda) Proxima {
 	return p
 }
 
-func carregarOndas(ctx context.Context, q querier, clause string, args ...any) ([]Onda, error) {
+func (s *Store) carregarOndas(ctx context.Context, q querier, clause string, args ...any) ([]Onda, error) {
 	// O recorte de quem pede vale em toda leitura de ondas.
 	filtro, extra := condicaoDono(ctx, "o.dono_id")
-	rows, err := q.QueryContext(ctx, `SELECT o.id, o.coordenador, o.titulo, o.nome, o.autorizacao_ate, o.ordem, o.criada_em, o.encerrada_em, u.id, u.nome
+	daqui, a, err := condicaoMaquina(ctx, q, "o.maquina_id")
+	if err != nil {
+		return nil, err
+	}
+	filtro, extra = filtro+daqui, append(extra, a...)
+	maquinas, err := s.carregarMaquinas(ctx, q, "")
+	if err != nil {
+		return nil, err
+	}
+	rows, err := q.QueryContext(ctx, `SELECT o.id, o.coordenador, o.titulo, o.nome, o.autorizacao_ate, o.ordem, o.criada_em, o.encerrada_em, u.id, u.nome, o.maquina_id
 		FROM (SELECT * FROM onda `+clause+`) o LEFT JOIN usuario u ON u.id = o.dono_id WHERE TRUE`+filtro+` ORDER BY o.id`, append(args, extra...)...)
 	if err != nil {
 		return nil, err
@@ -800,11 +839,20 @@ func carregarOndas(ctx context.Context, q querier, clause string, args ...any) (
 	for rows.Next() {
 		var o Onda
 		var nome, donoID, donoNome *string
-		if err := rows.Scan(&o.ID, &o.Coordenador, &o.Titulo, &nome, &o.AutorizacaoAte, &o.Ordem, &o.CriadaEm, &o.EncerradaEm, &donoID, &donoNome); err != nil {
+		var maquina *int64
+		if err := rows.Scan(&o.ID, &o.Coordenador, &o.Titulo, &nome, &o.AutorizacaoAte, &o.Ordem, &o.CriadaEm, &o.EncerradaEm, &donoID, &donoNome, &maquina); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		o.Nome = nomeEfetivo(nome, o.Titulo)
+		if maquina != nil {
+			for _, m := range maquinas {
+				if m.ID == *maquina {
+					o.Maquina = &m
+					break
+				}
+			}
+		}
 		if donoID != nil {
 			o.Dono = &Usuario{ID: *donoID, Nome: *donoNome}
 		}

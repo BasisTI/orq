@@ -20,7 +20,7 @@
 {{define "us-barra"}}<summary class="us-sum{{if .Espera}} us-sum-espera{{end}}" id="{{.Anchor}}-barra"{{if .Oob}} hx-swap-oob="true"{{end}}>
 {{template "chev"}}
 <span class="us-titulo" title="{{.Titulo}}"><b class="us-id">{{.ID}}</b> {{if .Titulo}}{{.Titulo}}{{else}}<span class="apagado">sem título no cache do Taiga</span>{{end}}</span>
-<span class="us-selos">{{template "sel" .Status}} {{template "agente" .Agente}}{{if .Modelo.Texto}} {{template "modelo" .Modelo}}{{end}}{{if .Spec.Tem}} {{template "sel" .Spec.Selo}}{{end}}</span>
+<span class="us-selos">{{template "sel" .Status}} {{template "agente" .Agente}}{{if .Modelo.Texto}} {{template "modelo" .Modelo}}{{end}}{{if .Spec.Tem}} {{template "sel" .Spec.Selo}}{{if .Spec.Vencida}} {{template "vencido"}}{{end}}{{end}}</span>
 <span class="us-mrs">{{if .SemMRs}}<span class="apagado">sem MR</span>{{else}}<span class="mr-res">{{template "ic" "pr"}}{{.MRsQtd}} {{if eq .MRsQtd 1}}MR{{else}}MRs{{end}}</span>{{range .ResumoMRs}} {{template "sel" .}}{{end}}{{end}}</span>
 <span class="us-espera" title="{{if .Espera}}motivo da espera: {{.Espera}}{{end}}">{{if .Espera}}{{template "ic" "relogio"}}<span>{{.Espera}}</span>{{end}}</span>
 <span class="conta-wrap">{{if .Esperam}}<span class="selo selo-aviso" title="pendências esperando você">{{template "ic" "user"}}{{.Esperam}} {{if eq .Esperam 1}}espera você{{else}}esperam você{{end}}</span>{{end}}</span>
@@ -30,7 +30,7 @@
 
 {{define "us-mrs"}}<div id="{{.Anchor}}-mrs"{{if .Oob}} hx-swap-oob="true"{{end}}>{{if .MRs}}<ul class="mrs">{{range .MRs}}{{template "c-mr" .}}{{end}}</ul>{{else}}<p class="vazio-linha">Nenhuma MR ligada a esta US.</p>{{end}}</div>{{end}}
 
-{{define "us-spec"}}<div id="{{.Anchor}}-spec"{{if .Oob}} hx-swap-oob="true"{{end}}{{if not .Spec.Tem}} hidden{{end}}><dt>Spec</dt><dd>{{if .Spec.Tem}}{{template "sel" .Spec.Selo}} <a class="spec-abrir" href="{{.Spec.Href}}">{{.Spec.Caminho}}</a>{{if .Spec.MRURL}} <a href="{{.Spec.MRURL}}" target="_blank" rel="noopener noreferrer">MR da spec<svg class="ic ic-p" aria-hidden="true"><use href="#i-externo"/></svg></a>{{end}}{{if .Spec.Conferencia}} <span class="apagado idade">{{.Spec.Conferencia}}{{if .Spec.ConferidaEm}} ({{.Spec.ConferidaEm}}){{end}}</span>{{end}}{{if .Spec.ForaDaPasta}} <span class="selo selo-aviso" title="a forja aponta arquivos alterados fora da pasta da spec: a MR não é só da spec">{{template "ic" "alerta"}}MR com {{.Spec.ForaDaPasta}} arquivo(s) fora da pasta</span>{{end}}{{if .Spec.ConferenciaErro}} <span class="selo selo-erro">{{template "ic" "alerta"}}conferência falhou: {{.Spec.ConferenciaErro}}</span>{{end}}{{end}}</dd></div>{{end}}
+{{define "us-spec"}}<div id="{{.Anchor}}-spec"{{if .Oob}} hx-swap-oob="true"{{end}}{{if not .Spec.Tem}} hidden{{end}}><dt>Spec</dt><dd>{{if .Spec.Tem}}{{template "sel" .Spec.Selo}}{{if .Spec.Vencida}} {{template "vencido"}}{{end}} <a class="spec-abrir" href="{{.Spec.Href}}">{{.Spec.Caminho}}</a>{{if .Spec.MRURL}} <a href="{{.Spec.MRURL}}" target="_blank" rel="noopener noreferrer">MR da spec<svg class="ic ic-p" aria-hidden="true"><use href="#i-externo"/></svg></a>{{end}}{{if .Spec.Conferencia}} <span class="apagado idade">{{.Spec.Conferencia}}{{if .Spec.ConferidaEm}} ({{.Spec.ConferidaEm}}){{end}}</span>{{end}}{{if .Spec.ForaDaPasta}} <span class="selo selo-aviso" title="a forja aponta arquivos alterados fora da pasta da spec: a MR não é só da spec">{{template "ic" "alerta"}}MR com {{.Spec.ForaDaPasta}} arquivo(s) fora da pasta</span>{{end}}{{if .Spec.ConferenciaErro}} <span class="selo selo-erro">{{template "ic" "alerta"}}conferência falhou: {{.Spec.ConferenciaErro}}</span>{{end}}{{end}}</dd></div>{{end}}
 
 {{define "us-modelo"}}<div id="{{.Anchor}}-modelo"{{if .Oob}} hx-swap-oob="true"{{end}}{{if not .Modelo.Texto}} hidden{{end}}><dt>Modelo</dt><dd>{{template "modelo" .Modelo}}</dd></div>{{end}}
 
@@ -56,7 +56,7 @@
 {{define "onda-barra"}}<summary class="onda-sum" id="{{.BarraID}}"{{if .Oob}} hx-swap-oob="true"{{end}}>
 {{template "chev"}}
 <span class="onda-titulo" title="{{.Titulo}}"><b class="onda-id">#{{.ID}}</b> <span class="onda-nome">{{.Titulo}}</span></span>
-<span class="onda-coord"><span class="coord">{{template "ic" "user"}}{{.Coordenador}}</span>{{if .Dono}}<span class="selo selo-neutro selo-dono" title="dono da onda">{{.Dono}}</span>{{end}}<span class="projs">{{range .Projetos}}{{template "proj" .}}{{end}}</span></span>
+<span class="onda-coord"><span class="coord">{{template "ic" "user"}}{{.Coordenador}}</span>{{if .Dono}}<span class="selo selo-neutro selo-dono" title="dono da onda">{{.Dono}}</span>{{end}}{{with .Maquina}}{{template "selo-maquina" .}}{{end}}<span class="projs">{{range .Projetos}}{{template "proj" .}}{{end}}</span></span>
 <span class="onda-lim" title="até onde a onda vai · ordem das US">{{.Limite}}</span>
 <span class="prog" title="US prontas / total"><b>{{.Feitas}}/{{.Total}}</b><progress class="progress progress-primary prog-bar" value="{{.Feitas}}" max="{{.MaxProg}}" aria-label="{{.Feitas}} de {{.Total}} US prontas"></progress></span>
 <span class="onda-sinais">{{range .Sinais}}{{template "sel" .}}{{end}}</span>
@@ -147,7 +147,7 @@
 <div id="vivo" hx-get="/vivo" hx-vals="{{.Vals}}" hx-include=".us-corpo input[name=pi]" hx-trigger="every 30s, vivo-agora" hx-swap="none" hidden></div>
 {{template "rodape" .}}{{end}}
 
-{{define "vivo"}}{{template "situacao" .Situacao}}
+{{define "vivo"}}{{template "maq-oob" .TopoOob}}{{template "situacao" .Situacao}}
 {{template "fontes" .}}
 {{range .Abas}}{{template "aba-n" .}}{{end}}
 {{range .Ondas}}{{template "onda-barra" .}}{{template "onda-epicos" .}}{{template "onda-msgs-n" .}}{{template "onda-msgs-lista" .}}{{range .US}}{{template "us-barra" .}}{{template "us-taiga" .}}{{template "us-modelo" .}}{{template "us-spec" .}}{{template "us-mrs" .}}{{template "us-vazio" .}}{{range .PendMuda}}{{template "pend-muda" .}}{{end}}{{end}}{{end}}

@@ -416,14 +416,19 @@ func (e Estilos) Desenhar(s central.Snapshot, o Opcoes) Tela {
 		}
 		t.Linhas = append(t.Linhas, Linha{Texto: cortar(e.negrito(cab)+" · "+pend, o.Largura)})
 	}
+	coords = semPaneAlheio(coords)
 	nomes := map[string]bool{}
 	for _, c := range coords {
 		nomes[c.Nome] = true
 	}
 	o.donos = variosDonos(coords)
 	var abertas []central.Pendencia
+	alheias := ondasAlheias(coords)
 	for _, p := range s.PendenciasAbertas {
 		if nomes[p.Coordenador] {
+			if alheias[p.OndaID] {
+				p.PaneOrigem = nil
+			}
 			abertas = append(abertas, p)
 		}
 	}
@@ -699,6 +704,14 @@ func (e Estilos) faixa(c central.CoordSnapshot, onda central.Onda, nome string, 
 			dono = onda.Dono.ID
 		}
 		esq += e.cor(p.cinza, " · @"+limpar(dono))
+	}
+	// A máquina em que a onda executa; offline, o que a onda mostra é velho.
+	if m := onda.Maquina; m != nil {
+		if m.Online {
+			esq += e.cor(p.cinza, " · "+limpar(m.Nome))
+		} else {
+			esq += e.novo().Foreground(p.amarelo).Render(" · " + limpar(m.Nome) + " (offline, vencido)")
+		}
 	}
 	if len(projetos) > 0 {
 		esq += e.cor(p.cinza, " · "+strings.Join(projetos, ", "))
@@ -1051,4 +1064,39 @@ func (e Estilos) rodape(s central.Snapshot, agora time.Time) string {
 		partes = append(partes, "* última consulta falhou")
 	}
 	return e.apagado(strings.Join(partes, " · "))
+}
+
+// ondasAlheias são as ondas que executam em outra máquina: o id de um pane delas, aqui, é de
+// outro pane, e focá-lo levaria ao lugar errado.
+func ondasAlheias(coords []central.CoordSnapshot) map[int64]bool {
+	m := map[int64]bool{}
+	for _, c := range coords {
+		for _, o := range c.Ondas {
+			if o.Maquina != nil && !o.Maquina.Esta {
+				m[o.ID] = true
+			}
+		}
+	}
+	return m
+}
+
+// semPaneAlheio devolve os coordenadores sem o pane das US das ondas alheias, sem mudar os que
+// recebeu.
+func semPaneAlheio(coords []central.CoordSnapshot) []central.CoordSnapshot {
+	alheias := ondasAlheias(coords)
+	out := append([]central.CoordSnapshot(nil), coords...)
+	for i := range out {
+		out[i].Ondas = append([]central.Onda(nil), out[i].Ondas...)
+		for j := range out[i].Ondas {
+			o := &out[i].Ondas[j]
+			if !alheias[o.ID] {
+				continue
+			}
+			o.US = append([]central.US(nil), o.US...)
+			for k := range o.US {
+				o.US[k].PaneID = nil
+			}
+		}
+	}
+	return out
 }

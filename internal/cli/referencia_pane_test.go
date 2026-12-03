@@ -8,7 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/credencial"
 )
 
 func TestTextoCoordCitaOPanePeloNome(t *testing.T) {
@@ -48,14 +50,16 @@ func TestSaidasCitamOPanePeloNomeComOHerdrFalso(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := central.Open(ctx, env["ORQ_DATABASE_URL"])
+	st, err := credencial.Cliente(func(k string) string { return env[k] }, env["ORQ_SERVIDOR_URL"], api.Opcoes{})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PulsarMaquina(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.GravarCache(ctx, central.FonteHerdr, "", sessao, nil); err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
 
 	texto := func(args ...string) string { return ok(t, env, append(args, "--output", "text")...) }
 	quer := func(nome, out, trecho string) {

@@ -50,6 +50,8 @@ type Daemon struct {
 	// Canal, se não nulo, é a conexão que o daemon mantém aberta com o servidor: quando chega uma
 	// ação, o ciclo dela roda na hora, sem esperar o tempo.
 	Canal Canal
+	// Pulso, se não nulo, é o heartbeat que mantém esta máquina online no servidor.
+	Pulso Pulso
 	// DirEstado, se não vazio, recebe a marca de envios suspensos (ArquivoSuspensao).
 	DirEstado string
 
@@ -77,7 +79,7 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 		}
 	}
 	panes := make(chan []string, 1)
-	erros := make(chan error, 3)
+	erros := make(chan error, 4)
 	chamar := chamados{avisos: make(chan struct{}, 1), nomes: make(chan struct{}, 1), limpeza: make(chan struct{}, 1)}
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -127,6 +129,15 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 		go func() {
 			defer wg.Done()
 			if err := d.canal(ctx, chamar, sinalizar); err != nil {
+				erros <- err
+			}
+		}()
+	}
+	if d.Pulso != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := d.heartbeat(ctx, 0); err != nil {
 				erros <- err
 			}
 		}()

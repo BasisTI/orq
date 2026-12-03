@@ -26,7 +26,7 @@ func (s *Servico) avisarMensagens(ctx context.Context, atendidos map[string]bool
 		if ctx.Err() != nil {
 			break
 		}
-		chave := fmt.Sprintf("mensagem %d", a.Mensagem.ID)
+		chave := fmt.Sprintf("mensagem %d %s", a.Mensagem.ID, a.Mensagem.EnviadaEm)
 		if s.semMarca[chave] {
 			if err := s.marcar(chave, s.St.MarcarMensagemAvisada(ctx, a.Mensagem.ID)); err != nil && primeiro == nil {
 				primeiro = err
@@ -45,6 +45,7 @@ func (s *Servico) avisarMensagens(ctx context.Context, atendidos map[string]bool
 		case err == nil:
 			s.ultimoErro = ""
 			atendidos[a.Coordenador] = true
+			s.entregue(chave)
 			if err := s.marcar(chave, s.St.MarcarMensagemAvisada(ctx, a.Mensagem.ID)); err != nil && primeiro == nil {
 				primeiro = err
 			}

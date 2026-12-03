@@ -90,6 +90,8 @@ func (s *Servidor) Handler() http.Handler {
 	mux.HandleFunc("GET /onda/{id}", s.onda)
 	mux.HandleFunc("POST /onda/{id}/mensagens", s.enviarMensagem)
 	mux.HandleFunc("GET /saude", s.saude)
+	mux.HandleFunc("GET /maquinas", s.maquinas)
+	mux.HandleFunc("POST /maquinas/{id}/nome", s.renomearMaquina)
 	mux.HandleFunc("GET /estatico/{caminho...}", s.servirEstatico)
 	s.rotasAuth(mux)
 	if s.API != nil {
@@ -196,6 +198,8 @@ type base struct {
 	// Larga usa a coluna de 900 px em vez da de 760 px; Cheia, a largura toda da página (a Central).
 	Larga bool
 	Cheia bool
+	// Maquinas é a lista compacta do cabeçalho; nula nas páginas de erro.
+	Maquinas *MaqTopo
 }
 
 // comAbas põe a faixa de abas na base de uma página, lendo as contagens do snapshot. Sem
@@ -210,6 +214,7 @@ func (s *Servidor) comAbas(r *http.Request, b base, ativa string) base {
 		return b
 	}
 	b.Abas = abasDe(snap, ativa)
+	b.Maquinas = topoMaquinas(snap.Maquinas, ehGerente(r))
 	return b
 }
 

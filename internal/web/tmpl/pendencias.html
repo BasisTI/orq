@@ -62,7 +62,7 @@
 </div>
 {{template "rodape" .}}{{end}}
 
-{{define "vivo-pend"}}{{template "fontes" .}}
+{{define "vivo-pend"}}{{template "maq-oob" .TopoOob}}{{template "fontes" .}}
 {{range .Abas}}{{template "aba-n" .}}{{end}}
 {{if .Igual}}<div id="aviso-lista" class="aviso-lista" role="status" hx-swap-oob="true"></div>
 {{if .Grupos}}<span class="grupo-n" id="grupo-n-esp" hx-swap-oob="true">{{.NEsp}}</span>

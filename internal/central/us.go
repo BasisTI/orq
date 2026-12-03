@@ -63,12 +63,18 @@ func carregarUS(ctx context.Context, q querier, clause string, args ...any) ([]U
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	h, err := lerHerdr(ctx, q)
-	if err != nil {
-		return nil, err
-	}
+	herdr := novoHerdrPorMaquina(q)
 	for i := range us {
 		u := &us[i]
+		// O pane é da máquina em que a onda executa.
+		var maquina int64
+		if err := q.QueryRowContext(ctx, `SELECT COALESCE(maquina_id, 0) FROM onda WHERE id = ?`, u.OndaID).Scan(&maquina); err != nil {
+			return nil, err
+		}
+		h, err := herdr.de(ctx, maquina)
+		if err != nil {
+			return nil, err
+		}
 		u.Herdr = h.pane(u.PaneID)
 		if u.Taiga, err = carregarTaiga(ctx, q, u.Chave); err != nil {
 			return nil, err

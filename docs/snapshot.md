@@ -23,6 +23,7 @@
 - Ainda versão 1, US #15: a `Pendencia` ganhou `chave`, `estado`, `tem_detalhe`, `opcoes`, `slug`, `arquivo`, `autor`, `resposta_opcao`, `respondida_em`, `respondida_por`, `avisada_em`, `resposta_versao`, `arquivo_alterado` e `sem_coordenador`. Aditivo: o sentido dos campos antigos não mudou, e `aberta` continua `true` na pendência respondida (ela só fecha em `orq pend resolver`). O `detalhe` (até 64 KiB por pendência) não vai no snapshot: `orq pend ver` o traz.
 - Ainda versão 1, US #56: a `Pendencia` ganhou `respondida_por_nome` e a `Mensagem`, `enviada_por_nome`. `respondida_por` e `enviada_por` seguem sendo quem agiu; o valor passou a ser o identificador do usuário autenticado (o `sub` do Keycloak), e `local` deixou de ser gravado.
 
+- Ainda versão 1, US #58: entraram `maquinas` (raiz) e `Onda.maquina` (objeto ou nulo). Aditivo, `versao` não sobe. O que vem de uma onda com `maquina.online` falso (`herdr`, `taiga`, MRs e conferência da spec dela) é **velho**: quem desenha o marca vencido, qualquer que seja o `atualizado_em`. O Herdr é de cada máquina: o `herdr` da US é o da máquina da onda, e `pane_id`, `workspace_id` e `herdr` do coordenador são os do registro dele na máquina que pede (sem máquina, o mais recente). Um `pane_id` de onda com `maquina.esta` falso não é um pane desta máquina. O snapshot que o daemon e a limpeza leem traz só as ondas da máquina que pede. A migration 0017 declara leitor 17 e escritor 17.
 - Ainda versão 1, US #81: a `US` ganhou `modelo` e `esforco` (nulos até `orq us status --modelo/--esforco`). Aditivo; a migration 0007 só acrescenta colunas nulas e declara leitor 4 e escritor 5.
 
 - Ainda versão 1, US #100: a `US` ganhou `espera_motivo` (texto curto ou nulo, até 200 caracteres; nulo até `orq us espera`). Aditivo, `versao` não sobe; a migration 0010 só acrescenta uma coluna nula e declara leitor 4 e escritor 5. O diário ganhou o evento `us.espera`. Sair de `wait` limpa o motivo.
@@ -63,7 +64,19 @@ O snapshot não traz os tokens de sidebar. O daemon publica, com nomes próprios
   "coordenadores": [Coordenador],
   "projetos": [ProjetoTom],                # índice de tom de cada projeto, na ordem de chegada
   "pendencias_abertas": [Pendencia],       # todas as abertas, de todos os coordenadores
-  "fontes": {"herdr": Fonte, "mr": Fonte, "taiga": Fonte}
+  "fontes": {"herdr": Fonte, "mr": Fonte, "taiga": Fonte},
+  "maquinas": [Maquina]                    # as que quem pede vê: as próprias; o Gerente, as de todos; por dono e nome
+}
+
+Maquina {
+  "id": int,
+  "nome": string,                          # o hostname no registro; troca com orq maquina renomear ou pela web
+  "hostname": string,
+  "dono": {"id": string, "nome": string},
+  "online": bool,                          # último heartbeat há menos de ORQ_OFFLINE_APOS (1 min)
+  "ultimo_heartbeat": data|null,           # nulo sem heartbeat, ou depois da revogação do token dela
+  "criada_em": data,
+  "esta": bool                             # é a máquina de quem pede
 }
 
 ProjetoTom {                               # o TUI pinta o título da onda com paleta[indice % len(paleta)]
@@ -109,6 +122,7 @@ Onda {
   "id": int,
   "coordenador": string,
   "dono": {"id": string, "nome": string}|null,   # quem criou a onda (US #57); nulo só em onda anterior a qualquer usuário
+  "maquina": Maquina|null,                 # onde a onda executa: a máquina do orq onda criar; nulo em onda anterior ou criada sem máquina
   "titulo": string,
   "nome": string,                          # nome da onda no pane do coordenador (orq onda criar --nome); "" numa onda antiga cujo título não começa por um nome válido (campo novo, aditivo: não sobe `versao`)
   "autorizacao_ate": "plano"|"mr-pronta"|"merge",

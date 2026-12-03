@@ -133,18 +133,48 @@ func coordenadorLivre(ctx context.Context, q querier, nome string) error {
 	return nil
 }
 
-// paneDeAviso é o pane a que os avisos da onda podem ir; nulo quando não há destino. O nome do
-// coordenador é de todos e pode ter sido reutilizado (ou a onda criada num que outra pessoa
-// registrou): o pane de outro usuário não recebe o aviso, que segue devido. O coordenador sem
-// registrante é anterior aos papéis e continua valendo.
+// paneDeAviso é o pane a que os avisos da onda podem ir, na máquina dela; nulo quando não há
+// destino. O nome do coordenador é de todos e pode ter sido reutilizado (ou a onda criada num que
+// outra pessoa registrou): o pane de outro usuário não recebe o aviso, que segue devido. O
+// coordenador sem registrante é anterior aos papéis e continua valendo.
 func paneDeAviso(ctx context.Context, q querier, ondaID int64) (*string, error) {
 	var pane *string
-	err := q.QueryRowContext(ctx, `SELECT c.pane_id FROM onda o JOIN coordenador c ON c.nome = o.coordenador
+	err := q.QueryRowContext(ctx, `SELECT CASE WHEN cm.maquina_id IS NOT NULL THEN cm.pane_id WHEN c.maquina_id IS NULL OR o.maquina_id IS NULL THEN c.pane_id END
+		FROM onda o JOIN coordenador c ON c.nome = o.coordenador LEFT JOIN coordenador_maquina cm ON cm.coordenador = c.nome AND cm.maquina_id = o.maquina_id
 		WHERE o.id = ? AND (c.registrado_por IS NULL OR c.registrado_por = o.dono_id)`, ondaID).Scan(&pane)
 	if semLinha(err) {
 		return nil, nil
 	}
 	return pane, err
+}
+
+// agindo diz se o contexto é o de quem age na máquina (soProprias).
+func agindo(ctx context.Context) bool {
+	proprias, _ := ctx.Value(chaveProprias{}).(bool)
+	return proprias
+}
+
+// condicaoMaquina restringe, para quem age numa máquina, às ondas que executam nela. Sem máquina
+// no contexto, ou fora do recorte de quem age, não restringe.
+func condicaoMaquina(ctx context.Context, q querier, coluna string) (string, []any, error) {
+	if !agindo(ctx) {
+		return "", nil, nil
+	}
+	m, err := maquinaLida(ctx, q)
+	if err != nil || m == 0 {
+		return "", nil, err
+	}
+	return " AND " + coluna + " = ?", []any{m}, nil
+}
+
+// condicaoDaqui é o recorte de quem age na máquina sobre a tabela onda (ou o apelido dela): as
+// ondas do usuário que executam ali. É o que o daemon recebe: ação de outra máquina fica guardada
+// até ela voltar.
+func condicaoDaqui(ctx context.Context, q querier, onda string) (string, []any, error) {
+	ctx = soProprias(ctx)
+	filtro, args := condicaoDono(ctx, onda+".dono_id")
+	f, a, err := condicaoMaquina(ctx, q, onda+".maquina_id")
+	return filtro + f, append(args, a...), err
 }
 
 // condicaoCoord é o recorte sobre coordenador: o que tem onda de quem pede ou foi registrado por

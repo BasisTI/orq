@@ -431,3 +431,12 @@ A página que o usuário final abre pelo link da spec (orq #61; desenho na Parte
 - **Ordem e âncoras.** As seções seguem a ordem do cache (Spec, Plano, Decisões, os outros `.md` da pasta da US, README do épico, specs compartilhadas). `ancorasPublicas` dá `us-spec`, `us-plano`, `us-decisoes`, `us-extra-N`, `epico-readme` e `epico-compartilhada-N`: único por construção e sem nada do nome do arquivo.
 - **Cabeçalhos.** Todas as respostas levam a CSP da Central, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` e `X-Robots-Tag: noindex`. O log registra o padrão da rota (`/s/{codigo}`), nunca o caminho pedido.
 - **Aviso de versão na Central.** A faixa de `/p/{projeto}/{ref}/spec` (e o painel da pendência `validacao`) mostra "Versão N — substituída em …" a partir da versão 2 (`SpecPainel.AvisoVersao`).
+
+## 16. Máquinas (US #58)
+
+- **Cabeçalho:** `Máquinas online/total` abre, por `<details>`, a lista com o estado de cada uma; ao Gerente, agrupada por usuário. O `/vivo` troca só `#maq-n` e `#maq-lista` por `hx-swap-oob`, sem fechar o painel. No estreito, o painel ocupa a largura do cabeçalho.
+- **Onda:** o selo `<máquina> · online|offline` aparece na barra da Central e no diário. Offline, o agente, o Taiga, as MRs e a spec das US levam o selo `vencido`, qualquer que seja a idade do cache. O resumo do topo não conta pipeline nem MR dessas ondas: diz quantas ondas estão em máquina offline.
+- **Link público:** com a máquina da onda offline, a faixa de `GET /s/<código>` leva o selo `vencido` (D20 do épico), sem nome de máquina.
+- **Rotas:** `GET /maquinas` e `POST /maquinas/{id}/nome` (303 de volta; 409 nome em uso, 400 nome inválido, 403 Gerente em máquina alheia, 404 máquina alheia ao Desenvolvedor).
+- Nome de máquina e de usuário podem aparecer; pane e workspace do Herdr, não.
+

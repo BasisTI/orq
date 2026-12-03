@@ -277,6 +277,9 @@ type SpecPublica struct {
 	// Arquivos e LidaEm são a versão atual do cache; sem arquivos, o daemon ainda não leu a spec.
 	Arquivos []ArquivoSpec
 	LidaEm   string
+	// Vencida: a máquina em que a onda da US executa está offline, e é o daemon dela que relê a
+	// spec. Da máquina, a página não sabe mais nada.
+	Vencida bool
 }
 
 // EstadoPublico traduz o estado da spec (e se o código foi entregue) no da faixa pública: "em
@@ -325,6 +328,9 @@ func (s *Store) SpecPorHash(ctx context.Context, hash string) (SpecPublica, erro
 			return err
 		}
 		out.Estado, out.Versao = EstadoPublico(sp.Estado, entregue), sp.Versao
+		if out.Vencida, err = s.usEmMaquinaOffline(ctx, tx, projeto, ref); err != nil {
+			return err
+		}
 		if sp.Versao >= 2 {
 			out.SubstituidaEm = sp.AtualizadaEm
 		}

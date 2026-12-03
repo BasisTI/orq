@@ -18,6 +18,7 @@ estáticos e dos links externos do próprio conteúdo. O nome da US, a ref, o SH
 <h1 class="t-pagina">{{.Titulo}}</h1>
 <div class="spec-faixa" role="status">
 <span class="selo selo-{{.EstadoCls}}">{{.Estado}}</span>
+{{if .Vencida}}<span class="selo selo-aviso" title="a especificação não está sendo relida agora: pode haver versão mais nova">vencido</span>{{end}}
 {{if .LidaEm}}<span class="apagado spec-lida">lida em {{.LidaEm}}</span>{{end}}
 {{if .AvisoVersao}}<span class="spec-versao">{{.AvisoVersao}}</span>{{end}}
 </div>

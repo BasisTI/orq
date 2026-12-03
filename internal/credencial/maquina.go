@@ -1,0 +1,80 @@
+package credencial
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/output"
+)
+
+// ArquivoMaquina guarda no diretório de estado a chave que identifica esta máquina na Central. Não
+// é segredo; apagá-la faz o orq registrar uma máquina nova.
+const ArquivoMaquina = "maquina.id"
+
+const bytesChave = 16
+
+// Maquina é esta máquina: a chave do diretório de estado, criada na primeira vez, e o hostname.
+func Maquina(env func(string) string) (central.MaquinaLocal, error) {
+	falha := func(causa string) (central.MaquinaLocal, error) {
+		return central.MaquinaLocal{}, &output.Error{Code: "estado_indisponivel", Cause: "sem a identidade desta máquina: " + causa,
+			Recovery: "confira o diretório de estado (ORQ_STATE_DIR); apagar o " + ArquivoMaquina + " dele registra uma máquina nova", Exit: output.ExitUnexpected}
+	}
+	dir, err := central.DirPadrao(env)
+	if err != nil {
+		return central.MaquinaLocal{}, err
+	}
+	caminho := filepath.Join(dir, ArquivoMaquina)
+	b, err := os.ReadFile(caminho)
+	if errors.Is(err, fs.ErrNotExist) {
+		if err := criarChave(dir, caminho); err != nil {
+			return falha(err.Error())
+		}
+		b, err = os.ReadFile(caminho)
+	}
+	if err != nil {
+		return falha(err.Error())
+	}
+	chave := strings.TrimSpace(string(b))
+	if x, err := hex.DecodeString(chave); err != nil || len(x) != bytesChave {
+		return falha(caminho + " não traz uma chave de máquina")
+	}
+	host, err := os.Hostname()
+	if err != nil {
+		host = ""
+	}
+	return central.MaquinaLocal{Chave: chave, Hostname: host}, nil
+}
+
+// criarChave grava uma chave nova sem substituir a de outro processo que chegou antes: o link é
+// atômico e falha se o arquivo já existe.
+func criarChave(dir, caminho string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	b := make([]byte, bytesChave)
+	if _, err := rand.Read(b); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ArquivoMaquina+".*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(f.Name()) }()
+	_, err = f.WriteString(hex.EncodeToString(b) + "\n")
+	if errFechar := f.Close(); err == nil {
+		err = errFechar
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Link(f.Name(), caminho); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return nil
+}

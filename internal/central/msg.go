@@ -207,7 +207,10 @@ func (s *Store) ResponderMensagem(ctx context.Context, coord *Coordenador, id in
 func (s *Store) MensagensParaAvisar(ctx context.Context) ([]AvisoMensagem, error) {
 	var avisos []AvisoMensagem
 	err := s.ler(ctx, func(tx *tx) error {
-		filtro, args := condicaoDono(soProprias(ctx), "o.dono_id")
+		filtro, args, err := condicaoDaqui(ctx, tx, "o")
+		if err != nil {
+			return err
+		}
 		ms, err := carregarMensagens(ctx, tx, `WHERE m.avisada_em IS NULL AND m.respondida_em IS NULL AND o.encerrada_em IS NULL`+filtro+` ORDER BY m.id ASC`, args...)
 		if err != nil {
 			return err

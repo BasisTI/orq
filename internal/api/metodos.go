@@ -337,3 +337,15 @@ func (c *Cliente) EsperarAcoes(ctx context.Context, desde int64, espera time.Dur
 	}
 	return a, nil
 }
+
+func (c *Cliente) PulsarMaquina(ctx context.Context) (central.Pulso, error) {
+	return um[central.Pulso](ctx, c, "PulsarMaquina")
+}
+
+func (c *Cliente) ListarMaquinas(ctx context.Context) ([]central.Maquina, error) {
+	return um[[]central.Maquina](ctx, c, "ListarMaquinas")
+}
+
+func (c *Cliente) RenomearMaquina(ctx context.Context, id int64, nome string) (central.Maquina, error) {
+	return um[central.Maquina](ctx, c, "RenomearMaquina", id, nome)
+}

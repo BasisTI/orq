@@ -20,6 +20,8 @@ type Snapshot struct {
 	Projetos          []ProjetoTom     `json:"projetos"`
 	PendenciasAbertas []Pendencia      `json:"pendencias_abertas"`
 	Fontes            map[string]Fonte `json:"fontes"`
+	// Maquinas são as que quem pede vê, com online ou offline.
+	Maquinas []Maquina `json:"maquinas"`
 }
 
 // CoordSnapshot é um coordenador com o estado vivo do pane dele e as ondas.
@@ -37,13 +39,14 @@ func (s *Store) SnapshotProprio(ctx context.Context, incluirEncerradas bool) (Sn
 
 // Snapshot lê o que quem pede vê, numa transação só. Por padrão traz só as ondas abertas.
 func (s *Store) Snapshot(ctx context.Context, incluirEncerradas bool) (Snapshot, error) {
-	snap := Snapshot{Versao: VersaoSnapshot, GeradoEm: s.agora(), Coordenadores: []CoordSnapshot{}, Projetos: []ProjetoTom{}}
+	snap := Snapshot{Versao: VersaoSnapshot, GeradoEm: s.agora(), Coordenadores: []CoordSnapshot{}, Projetos: []ProjetoTom{}, Maquinas: []Maquina{}}
 	err := s.ler(ctx, func(tx *tx) error {
 		cs, err := listarCoords(ctx, tx)
 		if err != nil {
 			return err
 		}
-		h, err := lerHerdr(ctx, tx)
+		herdr := novoHerdrPorMaquina(tx)
+		daqui, err := maquinaLida(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -52,7 +55,21 @@ func (s *Store) Snapshot(ctx context.Context, incluirEncerradas bool) (Snapshot,
 			if !incluirEncerradas {
 				clause += ` AND encerrada_em IS NULL`
 			}
-			os, err := carregarOndas(ctx, tx, clause, c.Nome)
+			os, err := s.carregarOndas(ctx, tx, clause, c.Nome)
+			if err != nil {
+				return err
+			}
+			// Quem age numa máquina não recebe o coordenador que não está nela.
+			if agindo(ctx) && daqui != 0 && c.PaneID == nil && len(os) == 0 {
+				continue
+			}
+			maquina := daqui
+			if maquina == 0 {
+				if maquina, err = maquinaDoCoord(ctx, tx, c.Nome); err != nil {
+					return err
+				}
+			}
+			h, err := herdr.de(ctx, maquina)
 			if err != nil {
 				return err
 			}
@@ -62,10 +79,17 @@ func (s *Store) Snapshot(ctx context.Context, incluirEncerradas bool) (Snapshot,
 			return err
 		}
 		filtro, args := condicaoDono(ctx, "onda.dono_id")
-		if snap.PendenciasAbertas, err = carregarPendencias(ctx, tx, `WHERE p.aberta`+filtro, args...); err != nil {
+		f, a, err := condicaoMaquina(ctx, tx, "onda.maquina_id")
+		if err != nil {
 			return err
 		}
-		snap.Fontes, err = carregarFontes(ctx, tx)
+		if snap.PendenciasAbertas, err = carregarPendencias(ctx, tx, `WHERE p.aberta`+filtro+f, append(args, a...)...); err != nil {
+			return err
+		}
+		if snap.Maquinas, err = s.maquinasVisiveis(ctx, tx); err != nil {
+			return err
+		}
+		snap.Fontes, err = s.carregarFontes(ctx, tx)
 		return err
 	})
 	return snap, err

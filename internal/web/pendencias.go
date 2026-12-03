@@ -81,7 +81,7 @@ func (s *Servidor) pendencias(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.pagina(w, http.StatusOK, "pendencias", pendenciasPagina{
-			base:       base{Titulo: "Pendências", Usuario: usuarioDe(r), Cheia: true},
+			base:       base{Titulo: "Pendências", Usuario: usuarioDe(r), Cheia: true, Maquinas: topoMaquinas(snap.Maquinas, ehGerente(r))},
 			Pendencias: v,
 			Abas:       v.Abas,
 		})
@@ -111,6 +111,8 @@ func (s *Servidor) vivoPendencias(w http.ResponseWriter, snap central.Snapshot, 
 		}
 	}
 	v.Abas, v.FontesOob = as, true
+	v.TopoOob = topoMaquinas(snap.Maquinas, gerente)
+	v.TopoOob.Oob = true
 	v.Igual = q.Get("v") == v.Hash && q.Get("comp") == v.Composicao()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := s.modelos.ExecuteTemplate(w, "vivo-pend", struct {

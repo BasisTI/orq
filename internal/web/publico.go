@@ -56,6 +56,8 @@ type paginaPublica struct {
 	EstadoCls   string
 	LidaEm      string
 	AvisoVersao string
+	// Vencida: o conteúdo é a última versão lida e ninguém a está relendo agora.
+	Vencida bool
 	// Secoes vazio: o daemon ainda não leu a spec.
 	Secoes []SecaoPublica
 }
@@ -98,7 +100,7 @@ func ancorasPublicas(arqs []central.ArquivoSpec) map[string]string {
 // montarPagina transforma a spec pública na página: uma seção por arquivo, na ordem do cache (spec,
 // plano, decisões, os outros .md da pasta da US, o README do épico e as specs compartilhadas).
 func montarPagina(sp central.SpecPublica) paginaPublica {
-	p := paginaPublica{Titulo: sp.Titulo, Estado: sp.Estado, EstadoCls: selosPublicos[sp.Estado]}
+	p := paginaPublica{Titulo: sp.Titulo, Estado: sp.Estado, EstadoCls: selosPublicos[sp.Estado], Vencida: sp.Vencida}
 	if p.Titulo == "" {
 		p.Titulo = "Especificação"
 	}

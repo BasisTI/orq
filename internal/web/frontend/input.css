@@ -124,10 +124,28 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
 .cab-link:hover, .cab-sair .btn:hover { background: color-mix(in oklab, #fff 12%, transparent); }
 .cab-user { min-width: 0; }
 .cab-user span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* máquinas: resumo no cabeçalho e a lista num painel que abre sem JavaScript */
+.cab-maquinas { position: relative; }
+.cab-maquinas > summary { list-style: none; cursor: pointer; gap: .35rem; }
+.cab-maquinas > summary::-webkit-details-marker { display: none; }
+.maq-n { font-variant-numeric: tabular-nums; }
+.maq-painel { position: absolute; right: 0; top: calc(100% + .35rem); z-index: 30; width: min(19rem, 80vw); max-height: 60vh; overflow-y: auto; padding: .6rem .75rem; background: #fff; color: #071A2E; border: 1px solid var(--linha); border-radius: var(--radius-box); box-shadow: 0 8px 24px rgb(7 26 46 / .22); }
+.maq-dono { font-weight: 700; font-size: .85rem; margin: .35rem 0 .15rem; }
+.maq-itens li { display: flex; align-items: center; justify-content: space-between; gap: .6rem; padding: .2rem 0; }
+.maq-nome { overflow-wrap: anywhere; font-size: .9rem; }
+.maq-mais { margin-top: .4rem; font-size: .85rem; }
+.cab .maq-painel a { color: #0A5E88; text-decoration: underline; }
+.cab .maq-painel a:hover { color: #071A2E; }
+.cab .maq-painel :focus-visible { outline-color: #0A5E88; }
+.maq-form { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
+.selo.selo-maquina { white-space: normal; overflow-wrap: anywhere; max-width: 100%; min-width: 0; }
 @media (max-width: 759px) {
   .cab-in { height: auto; min-height: 3.5rem; flex-wrap: wrap; padding-top: .35rem; padding-bottom: .35rem; row-gap: .35rem; }
   .cab .marca-sub { display: none; }
   .cab-user { max-width: 100%; }
+  .cab-in { position: relative; }
+  .cab-maquinas { position: static; }
+  .cab .maq-painel { left: 16px; right: 16px; width: auto; }
 }
 .token-form { display: grid; gap: .6rem; max-width: 28rem; margin: 1rem 0; }
 .token-valor { background: var(--color-base-100); border: 1px solid var(--linha); border-radius: var(--radius-field); padding: .6rem .8rem; white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }

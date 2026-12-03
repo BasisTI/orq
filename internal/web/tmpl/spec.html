@@ -22,6 +22,7 @@ links comuns (?aba=…): sem script, e o botão Voltar funciona. O painel é o m
 {{define "spec"}}{{template "topo" .}}
 <p class="voltar"><a href="{{.Voltar}}"><svg class="ic" aria-hidden="true"><use href="#i-voltar"/></svg>Central</a></p>
 <h1 class="t-pagina">Spec da {{.US}}</h1>
+{{with .Maquina}}<p class="p-meta">{{template "selo-maquina" .}}{{if not .Online}}{{template "vencido"}}{{end}}</p>{{end}}
 {{if .Painel.Caminho}}<p class="apagado spec-caminho"><code>{{.Painel.Caminho}}</code></p>{{end}}
 {{template "spec-painel" .Painel}}
 {{template "rodape" .}}{{end}}
