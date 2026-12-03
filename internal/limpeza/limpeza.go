@@ -60,6 +60,8 @@ type Limpador struct {
 	St     api.Central
 	F      enriquecer.Ferramentas
 	Raizes Raizes
+	// Avisar recebe o que não pôde ser entregue ao diário (Entregar); nil descarta.
+	Avisar func(string)
 	// PaneProprio é o pane onde o comando roda ($HERDR_PANE_ID): nunca é fechado.
 	PaneProprio string
 	// antesDoItem, se não nulo, roda logo antes de executar cada item (os testes seguram a
@@ -86,6 +88,11 @@ type Opcoes struct {
 // aprovado, sem recursos.json) volta em Resultado.Recusa, sem erro; erro é só falha do banco
 // ou referência inexistente.
 func (l *Limpador) Limpar(ctx context.Context, coord *central.Coordenador, ref refs.US, op Opcoes) (Resultado, error) {
+	if !op.DryRun {
+		if err := l.entregarAntes(ctx); err != nil {
+			return Resultado{}, err
+		}
+	}
 	loc, _, err := l.St.LocalizarUS(ctx, coord, ref)
 	if err != nil {
 		return Resultado{}, err
@@ -113,7 +120,7 @@ func (l *Limpador) Limpar(ctx context.Context, coord *central.Coordenador, ref r
 	}
 	finalizar := func() (Resultado, error) {
 		if !op.DryRun && (op.Registrar == nil || op.Registrar(res)) {
-			if err := l.St.RegistrarExternos(ctx, coord, u, eventos(res)); err != nil {
+			if err := l.registrar(ctx, lote{Coord: coord, US: &u, Eventos: eventos(res)}); err != nil {
 				return res, err
 			}
 		}

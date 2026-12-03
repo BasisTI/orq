@@ -80,6 +80,15 @@ func (a *Auto) candidata(u central.US) bool {
 // Ciclo é uma passada: limpa as US candidatas e fecha as ondas que terminaram. Erro de uma US
 // não impede as outras; só o erro do banco volta.
 func (a *Auto) Ciclo(ctx context.Context) error {
+	// Antes de tudo, o que já foi removido e o servidor não confirmou: a US pode nem ter mais
+	// recursos.json, e a onda dela pode já estar encerrada.
+	avisos, err := a.L.Entregar(ctx)
+	for _, v := range avisos {
+		a.logf("%s", v)
+	}
+	if err != nil {
+		return err
+	}
 	snap, err := a.L.St.Snapshot(ctx, true)
 	if err != nil {
 		return err
@@ -252,5 +261,5 @@ func (a *Auto) fecharOnda(ctx context.Context, coord string, id int64) error {
 		return nil
 	}
 	a.logf("onda %d encerrada: todas as US prontas e limpas", id)
-	return a.L.St.RegistrarExternosOnda(ctx, id, []central.EventoExterno{{Tipo: "limpar.onda", Detalhe: map[string]any{"acao": "encerrada pelo daemon", "motivo": "todas as US no limite, MRs mescladas ou fechadas, sem pendência aberta, sem recursos por limpar e com o Docker da onda limpo"}}})
+	return a.L.registrar(ctx, lote{Onda: id, Eventos: []central.EventoExterno{{Tipo: "limpar.onda", Detalhe: map[string]any{"acao": "encerrada pelo daemon", "motivo": "todas as US no limite, MRs mescladas ou fechadas, sem pendência aberta, sem recursos por limpar e com o Docker da onda limpo"}}}})
 }

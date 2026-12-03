@@ -28,7 +28,8 @@ func (a *App) limpador(ctx context.Context) (*limpeza.Limpador, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &limpeza.Limpador{St: st, F: enriquecer.Ferramentas{Env: a.Env}, Raizes: raizes, PaneProprio: a.Env("HERDR_PANE_ID")}, nil
+	return &limpeza.Limpador{St: st, F: enriquecer.Ferramentas{Env: a.Env}, Raizes: raizes, PaneProprio: a.Env("HERDR_PANE_ID"),
+		Avisar: func(v string) { fmt.Fprintln(a.Err, "aviso: "+v) }}, nil
 }
 
 func (a *App) limparCmd() *cobra.Command {
