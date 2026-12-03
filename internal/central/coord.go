@@ -23,7 +23,8 @@ type Registro struct {
 }
 
 // RegistrarCoord cria ou atualiza um coordenador. O pane fica com um coordenador só: quem o
-// tinha antes perde o vínculo, e o evento conta de quem ele saiu.
+// tinha antes perde o vínculo, e o evento conta de quem ele saiu. O que o registro não informa se
+// mantém, salvo o pane e o workspace quando outra pessoa assume o nome: esses são da anterior.
 func (s *Store) RegistrarCoord(ctx context.Context, r Registro) (Coordenador, error) {
 	nome := strings.TrimSpace(r.Nome)
 	if nome == "" || temControle(nome) {
@@ -62,8 +63,10 @@ func (s *Store) RegistrarCoord(ctx context.Context, r Registro) (Coordenador, er
 		_, err := tx.ExecContext(ctx, `INSERT INTO coordenador (nome, pane_id, workspace_id, projeto_padrao, registrado_em, registrado_por) VALUES (?, ?, ?, ?, ?, ?)
 			ON CONFLICT (nome) DO UPDATE SET
 			  registrado_por = COALESCE(excluded.registrado_por, coordenador.registrado_por),
-			  pane_id = COALESCE(excluded.pane_id, coordenador.pane_id),
-			  workspace_id = COALESCE(excluded.workspace_id, coordenador.workspace_id),
+			  pane_id = CASE WHEN coordenador.registrado_por <> excluded.registrado_por THEN excluded.pane_id
+			    ELSE COALESCE(excluded.pane_id, coordenador.pane_id) END,
+			  workspace_id = CASE WHEN coordenador.registrado_por <> excluded.registrado_por THEN excluded.workspace_id
+			    ELSE COALESCE(excluded.workspace_id, coordenador.workspace_id) END,
 			  projeto_padrao = COALESCE(excluded.projeto_padrao, coordenador.projeto_padrao),
 			  registrado_em = excluded.registrado_em`,
 			nome, nulo(r.Pane), nulo(r.Workspace), nulo(projeto), s.agora(), nulo(quem.ID))

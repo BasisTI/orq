@@ -98,3 +98,66 @@ func TestAvisoAoCoordenadorSemRegistranteContinua(t *testing.T) {
 		t.Fatalf("mensagens = %+v, %v", ms, err)
 	}
 }
+
+// Quem assume um nome registrado por outra pessoa sem informar pane (fora do Herdr) não herda o
+// pane nem o workspace dela: o aviso fica sem destino até registrar os próprios.
+func TestAssumirCoordenadorSemPaneNaoHerdaODaOutra(t *testing.T) {
+	e := montarElenco(t)
+	s := e.s
+	if _, err := s.RegistrarCoord(e.ana, Registro{Nome: "ca", Pane: "pa", Workspace: "wa"}); err != nil {
+		t.Fatal(err)
+	}
+	// A própria dona, sem pane, mantém o que registrou.
+	c, err := s.RegistrarCoord(e.ana, Registro{Nome: "ca"})
+	if err != nil || c.PaneID == nil || *c.PaneID != "pa" || c.WorkspaceID == nil || *c.WorkspaceID != "wa" {
+		t.Fatalf("dona sem pane: %+v, %v", c, err)
+	}
+	if _, err := s.EncerrarOnda(e.ana, "", e.oAna.ID); err != nil {
+		t.Fatal(err)
+	}
+	c, err = s.RegistrarCoord(e.bia, Registro{Nome: "ca"})
+	if err != nil || c.PaneID != nil || c.WorkspaceID != nil {
+		t.Fatalf("herdou da ana: pane %v workspace %v, %v", valor(c.PaneID), valor(c.WorkspaceID), err)
+	}
+	if _, err := s.CriarOnda(e.bia, c, NovaOnda{Titulo: "x", US: []refs.US{us(t, "delta/1")}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AbrirPendencia(e.bia, nil, us(t, "delta/1"), "duvida", "qual?", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ResponderPendencia(e.gil, nil, refs.Pend{US: us(t, "delta/1"), Numero: 1}, Resposta{Texto: "sim", Por: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	if p := paneDoAviso(t, s, e.bia); p != nil {
+		t.Fatalf("aviso da bia iria ao pane %q, que é da ana", *p)
+	}
+	if _, err := s.RegistrarCoord(e.bia, Registro{Nome: "ca", Pane: "pbia"}); err != nil {
+		t.Fatal(err)
+	}
+	if p := paneDoAviso(t, s, e.bia); p == nil || *p != "pbia" {
+		t.Fatalf("pane = %v", valor(p))
+	}
+}
+
+// Com pane próprio mas sem workspace, o da outra pessoa também não fica.
+func TestAssumirCoordenadorComPaneNaoHerdaOWorkspace(t *testing.T) {
+	e := montarElenco(t)
+	s := e.s
+	if _, err := s.RegistrarCoord(e.ana, Registro{Nome: "ca", Pane: "pa", Workspace: "wa"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EncerrarOnda(e.ana, "", e.oAna.ID); err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.RegistrarCoord(e.bia, Registro{Nome: "ca", Pane: "pbia"})
+	if err != nil || valor(c.PaneID) != "pbia" || c.WorkspaceID != nil {
+		t.Fatalf("pane %v workspace %v, %v", valor(c.PaneID), valor(c.WorkspaceID), err)
+	}
+}
+
+func valor(p *string) string {
+	if p == nil {
+		return "<nulo>"
+	}
+	return *p
+}
