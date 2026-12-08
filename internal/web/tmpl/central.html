@@ -3,7 +3,7 @@
 {{define "sel"}}<span class="selo selo-{{.Cls}}"{{if .Title}} title="{{.Title}}"{{end}}>{{if .Icone}}{{template "ic" .Icone}}{{end}}{{.Texto}}</span>{{end}}
 {{define "vencido"}}<span class="selo selo-aviso" title="o cache passou do prazo da fonte">{{template "ic" "relogio"}}vencido</span>{{end}}
 {{define "proj"}}<span class="proj"><i class="tom tom-{{.Tom}}" aria-hidden="true"></i>{{.Slug}}</span>{{end}}
-{{define "proj-chip"}}<span class="proj-chip proj-chip-{{.Tom}}"><i class="tom tom-{{.Tom}}" aria-hidden="true"></i>{{.Slug}}</span>{{end}}
+{{define "proj-chip"}}<span class="proj-chip proj-chip-{{.Tom}}"><i class="tom tom-{{.Tom}}" aria-hidden="true"></i><span class="proj-chip-txt">{{.Slug}}</span></span>{{end}}
 {{define "agente"}}<span class="agente agente-{{.Cls}}" title="{{.Title}}"><i aria-hidden="true"></i>{{.Texto}}</span>{{if .Vencido}} {{template "vencido"}}{{end}}{{end}}
 
 {{define "modelo"}}{{if .Texto}}<span class="modelo{{if .Familia}} modelo-{{.Familia}}{{end}}" title="{{.Title}}">{{if .Familia}}<svg class="ic marca" aria-hidden="true"><use href="#m-{{.Familia}}"/></svg>{{end}}<span class="modelo-txt">{{.Texto}}</span></span>{{end}}{{end}}
@@ -55,17 +55,17 @@
 </div></details>{{end}}
 
 {{define "onda-barra"}}<summary class="onda-sum onda-att-{{.AtencaoCls}}" id="{{.BarraID}}"{{if .Oob}} hx-swap-oob="true"{{end}}>
-<div class="onda-topo">
+<span class="onda-topo">
 <span class="onda-topo-esq"><b class="onda-id">#{{.ID}}</b><span class="projs">{{range .Projetos}}{{template "proj-chip" .}}{{end}}</span></span>
 <span class="onda-topo-dir">{{if .Dono}}<span class="selo selo-neutro selo-dono" title="dono da onda">{{.Dono}}</span>{{end}}{{with .Maquina}}{{template "selo-maquina" .}}{{end}}<span class="onda-lim onda-lim-{{.LimiteCls}}" title="até onde a onda vai · ordem das US">{{.Limite}}</span></span>
-</div>
-<div class="onda-principal">
+</span>
+<span class="onda-principal">
 {{template "chev"}}
 <span class="onda-titulo" title="{{.Titulo}}"><span class="onda-nome">{{.Titulo}}</span></span>
 <span class="onda-coord"><span class="coord">{{template "ic" "user"}}{{.Coordenador}}</span>{{if .Modelo.Texto}}<span class="onda-modelo">{{template "modelo" .Modelo}}</span>{{end}}</span>
 <span class="prog" title="US prontas / total"><span class="prog-topo"><b>{{.Feitas}}/{{.Total}} US</b><span class="prog-pct">{{.ProgPct}}%</span></span><progress class="progress prog-bar{{if .ProgCls}} {{.ProgCls}}{{end}}" value="{{.Feitas}}" max="{{.MaxProg}}" aria-label="{{.Feitas}} de {{.Total}} US prontas"></progress></span>
 <span class="onda-sinais">{{range .Sinais}}{{template "sel" .}}{{end}}</span>
-</div>
+</span>
 </summary>{{end}}
 
 {{define "onda-coord-modelo"}}<span id="{{.Anchor}}-modelo-coord" class="onda-modelo-meta"{{if .Oob}} hx-swap-oob="true"{{end}}{{if not .Modelo.Texto}} hidden{{end}}>{{if .Modelo.Texto}}{{template "modelo" .Modelo}}{{end}}</span>{{end}}
