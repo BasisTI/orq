@@ -295,6 +295,9 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if m.Modelo != nil || m.Esforco != nil {
 			switch papelDoModelo(m, atual) {
 			case "implementacao":
+				if novoModRev == nil && atual.Modelo != nil && ((atual.Papel != nil && *atual.Papel == "revisao") || (atual.Papel == nil && atual.Status == "rev")) {
+					novoModRev, novoEsfRev = atual.Modelo, atual.Esforco
+				}
 				if m.Modelo != nil {
 					novoModExec = m.Modelo
 				}
@@ -302,6 +305,9 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 					novoEsfExec = m.Esforco
 				}
 			case "revisao":
+				if novoModExec == nil && atual.Modelo != nil && ((atual.Papel != nil && *atual.Papel == "implementacao") || (atual.Papel == nil && (atual.Status == "exec" || atual.Status == "done"))) {
+					novoModExec, novoEsfExec = atual.Modelo, atual.Esforco
+				}
 				if m.Modelo != nil {
 					novoModRev = m.Modelo
 				}

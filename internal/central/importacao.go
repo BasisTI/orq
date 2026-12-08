@@ -435,6 +435,8 @@ func (im *importador) linha(ctx context.Context, r regraImportacao, l LinhaImpor
 		ja = !nova
 	case "onda":
 		nova, err = im.inserir(ctx, r, l, map[string]any{"dono_id": im.usuario.ID, "maquina_id": im.maquina}, "")
+	case "us":
+		nova, err = im.inserir(ctx, r, l, modelosPorPapelImportacao(l), "")
 	case "token_publicado":
 		nova, err = im.inserir(ctx, r, l, map[string]any{"maquina_id": im.maquina}, "ON CONFLICT DO NOTHING")
 	case "mr":
@@ -588,4 +590,27 @@ func (im *importador) avancarIdentidades(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// modelosPorPapelImportacao preenche modelo_executor/esforco_executor ou
+// modelo_revisor/esforco_revisor a partir do par legado (modelo, esforco) da US importada do
+// SQLite, espelhando o preenchimento retroativo da migration 0019.
+func modelosPorPapelImportacao(l LinhaImportada) map[string]any {
+	r := regraImportacao{tabela: "us"}
+	modelo := valorImportado(r, "modelo", l["modelo"])
+	sModelo, ok := modelo.(string)
+	if !ok || sModelo == "" {
+		return nil
+	}
+	esforco := valorImportado(r, "esforco", l["esforco"])
+	papel, _ := valorImportado(r, "papel", l["papel"]).(string)
+	status, _ := valorImportado(r, "status", l["status"]).(string)
+	switch {
+	case papel == "revisao" || (papel == "" && status == "rev"):
+		return map[string]any{"modelo_revisor": modelo, "esforco_revisor": esforco}
+	case papel == "implementacao" || (papel == "" && (status == "exec" || status == "done")):
+		return map[string]any{"modelo_executor": modelo, "esforco_executor": esforco}
+	default:
+		return nil
+	}
 }

@@ -484,3 +484,44 @@ func TestArquivoQueNaoEhCentralDaVersao13(t *testing.T) {
 		t.Error("o arquivo ausente foi criado")
 	}
 }
+
+func TestImportarPreservaExecutorNaPrimeiraRevisao(t *testing.T) {
+	caminho, _ := abrirSQLite(t)
+	st, _ := abrirPostgres(t)
+	importarDe(t, st, caminho, destino())
+
+	ctx := como("sub-cedric")
+	// Na fixture SQLite 13, orq/2 está em exec (papel implementacao) com claude-sonnet-5-5 medium.
+	snap, err := st.Snapshot(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var u2 *central.US
+	for _, c := range snap.Coordenadores {
+		for _, o := range c.Ondas {
+			for i := range o.US {
+				if o.US[i].Projeto == "orq" && o.US[i].Ref == 2 {
+					u2 = &o.US[i]
+				}
+			}
+		}
+	}
+	if u2 == nil {
+		t.Fatal("orq/2 não encontrada no snapshot após importação")
+	}
+	if u2.ModeloExecutor == nil || *u2.ModeloExecutor != "claude-sonnet-5-5" || u2.EsforcoExecutor == nil || *u2.EsforcoExecutor != "medium" {
+		t.Fatalf("após importação, executor = %v / %v", u2.ModeloExecutor, u2.EsforcoExecutor)
+	}
+
+	mRev := "gpt-5.5"
+	atualizada, alterada, err := st.AtualizarStatus(ctx, nil, refs.US{Projeto: "orq", Ref: 2}, central.MudancaStatus{Status: "rev", Modelo: &mRev})
+	if err != nil || !alterada {
+		t.Fatalf("rev após importação = %v, %v", alterada, err)
+	}
+	if atualizada.ModeloExecutor == nil || *atualizada.ModeloExecutor != "claude-sonnet-5-5" || atualizada.EsforcoExecutor == nil || *atualizada.EsforcoExecutor != "medium" {
+		t.Fatalf("executor perdido na primeira revisão: %+v", atualizada)
+	}
+	if atualizada.ModeloRevisor == nil || *atualizada.ModeloRevisor != mRev || atualizada.EsforcoRevisor != nil {
+		t.Fatalf("revisor incorreto: %+v", atualizada)
+	}
+}

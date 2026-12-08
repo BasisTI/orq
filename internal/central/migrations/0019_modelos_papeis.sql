@@ -1,10 +1,11 @@
 -- Modelo e esforço por papel (US #128): coordenador (na tabela coordenador e na onda), executor
 -- (implementacao) e revisor (revisao) na US, sem sobrescrever o modelo do executor quando a US
 -- entra em revisão. Só acrescenta colunas nulas e preenche os novos campos de US a partir do
--- modelo legado já gravado: quem tem o schema 17 ou 18 segue lendo e escrevendo o resto.
+-- modelo legado já gravado: leitores de schema 17 ou 18 seguem lendo, mas escritores anteriores
+-- não conhecem as colunas por papel e deixariam o estado divergente, então exige escritor 19.
 --
 -- orq:leitor-minimo 17
--- orq:escritor-minimo 17
+-- orq:escritor-minimo 19
 
 ALTER TABLE coordenador ADD COLUMN modelo TEXT COLLATE "C";
 ALTER TABLE coordenador ADD COLUMN esforco TEXT COLLATE "C";

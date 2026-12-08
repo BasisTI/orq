@@ -150,3 +150,24 @@ func TestModelosSeparadosCoordenadorExecutorERevisor(t *testing.T) {
 		t.Fatalf("snapshot us = %+v", gotUS)
 	}
 }
+
+func TestTransicaoPreservaExecutorLegadoSemColunaPapel(t *testing.T) {
+	s := novoStore(t)
+	ctx := context.Background()
+	a := coord(t, s, "a", "w1:p1", "proj")
+	onda(t, s, a, NovaOnda{Titulo: "o", US: []refs.US{us(t, "1")}})
+	// Simula US legada em exec apenas com modelo/esforco (sem modelo_executor preenchido).
+	cru(t, s, `UPDATE us SET status = 'exec', papel = 'implementacao', modelo = 'claude-sonnet-5-5', esforco = 'medium', modelo_executor = NULL, esforco_executor = NULL WHERE projeto = 'proj' AND ref = 1`)
+
+	mRev := "gpt-5.5"
+	u, alterada, err := s.AtualizarStatus(ctx, &a, us(t, "1"), MudancaStatus{Status: "rev", Modelo: &mRev})
+	if err != nil || !alterada {
+		t.Fatalf("rev = %v, %v", alterada, err)
+	}
+	if u.ModeloExecutor == nil || *u.ModeloExecutor != "claude-sonnet-5-5" || u.EsforcoExecutor == nil || *u.EsforcoExecutor != "medium" {
+		t.Fatalf("executor legado não preservado: %+v", u)
+	}
+	if u.ModeloRevisor == nil || *u.ModeloRevisor != mRev || u.EsforcoRevisor != nil {
+		t.Fatalf("revisor incorreto: %+v", u)
+	}
+}
