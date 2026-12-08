@@ -1,6 +1,8 @@
 package web
 
 import (
+	"context"
+	"errors"
 	stdhtml "html"
 	"net/http"
 	"net/http/httptest"
@@ -612,4 +614,218 @@ func TestLogDasRotasNovas(t *testing.T) {
 			t.Errorf("log[%d] = %q, quer %q", i, l, want[i])
 		}
 	}
+}
+
+func TestPendenciasContextoListaDetalhesEOOB(t *testing.T) {
+	c := vazia(t, false)
+	// Duas máquinas para o usuário logado (ana): uma online e outra offline.
+	on := naMaquina(c, "ana", "desk-ana", "catalogo", 410, true)
+	off := naMaquina(c, "ana", "note-ana", "nuvem", 82, false)
+	_, err := c.st.RegistrarPendencia(on.ctx, central.NovaPendencia{
+		US: on.u, Tipo: "duvida", Titulo: "Qual estratégia de cache?", Autor: "worker", Detalhe: "## Contexto\nDetalhe.", Slug: "cache", Hash: "h1",
+	})
+	c.ok(err)
+	_, err = c.st.RegistrarPendencia(off.ctx, central.NovaPendencia{
+		US: off.u, Tipo: "autorizacao", Titulo: "Subir migração?", Autor: "worker", Detalhe: "## Contexto\nDetalhe.", Slug: "mig", Hash: "h2",
+	})
+	c.ok(err)
+
+	idOn := strconv.FormatInt(on.onda.ID, 10)
+	idOff := strconv.FormatInt(off.onda.ID, 10)
+
+	// 1. Lista /pendencias exibe projeto, #ID da onda (linkável), usuário/dono e máquina.
+	code, html := c.get("/pendencias")
+	if code != 200 {
+		t.Fatalf("GET /pendencias = %d", code)
+	}
+	contem(t, html,
+		`class="pend-sum pend-sum-ctx"`,
+		`class="pend-ctx"`,
+		`<span class="proj"><i class="tom tom-`, `catalogo</span>`,
+		`<a class="pend-onda" href="/onda/`+idOn+`" title="Onda em desk-ana">#`+idOn+`</a>`,
+		`<span class="selo selo-neutro selo-dono" title="dono da onda">ana</span>`,
+		`desk-ana · online`,
+		`nuvem</span>`,
+		`<a class="pend-onda" href="/onda/`+idOff+`" title="Onda em note-ana">#`+idOff+`</a>`,
+		`note-ana · offline`,
+	)
+
+	// 2. Card expandido (/p/<proj>/<ref>/<n>/corpo) exibe projeto, US (TG-<ref>), #ID + título da onda, dono e máquina.
+	w := c.f.hx("GET", "/p/catalogo/410/1/corpo", "/pendencias", "")
+	if w.Code != 200 {
+		t.Fatalf("GET corpo = %d", w.Code)
+	}
+	contem(t, corpo(w),
+		`class="pend-corpo-meta"`,
+		`catalogo</span>`,
+		`<span class="pend-meta-us">TG-410</span>`,
+		`<a class="pend-onda" href="/onda/`+idOn+`">#`+idOn+` · Onda em desk-ana</a>`,
+		`>ana</span>`,
+		`desk-ana · online`,
+	)
+
+	// 3. Página de detalhes (/p/<proj>/<ref>/<n>) exibe projeto, US (TG-<ref>), #ID + título da onda, dono e máquina.
+	code, det := c.get("/p/nuvem/82/1")
+	if code != 200 {
+		t.Fatalf("GET detalhe = %d", code)
+	}
+	contem(t, det,
+		`class="p-meta p-meta-dl"`,
+		`<dt>Projeto</dt><dd><span class="proj">`, `nuvem</span>`,
+		`<dt>US</dt><dd>`, `TG-82`,
+		`<dt>Onda</dt><dd><a class="pend-onda" href="/onda/`+idOff+`">#`+idOff+` · Onda em note-ana</a></dd>`,
+		`<dt>Usuário</dt><dd><span class="selo selo-neutro selo-dono">ana</span></dd>`,
+		`<dt>Máquina</dt><dd>`, `note-ana · offline`,
+	)
+
+	// 4. Resposta via POST com HX-Request em /pendencias move o item por OOB preservando contexto.
+	q := queryDaPagina(t, c, "/pendencias")
+	w = c.f.hx("POST", "/p/catalogo/410/1/responder", "/pendencias", form(url.Values{"texto": {"ok"}, "comp": {q.Get("comp")}}))
+	if w.Code != 200 {
+		t.Fatalf("POST responder = %d", w.Code)
+	}
+	contem(t, corpo(w),
+		`hx-swap-oob="afterbegin:#lista-resp"`,
+		`class="pend-sum pend-sum-ctx"`,
+		`catalogo</span>`,
+		`<a class="pend-onda" href="/onda/`+idOn+`" title="Onda em desk-ana">#`+idOn+`</a>`,
+		`>ana</span>`,
+		`desk-ana · online`,
+	)
+
+	// 5. /vivo na aba /pendencias mantém a lista sem aviso quando composição bate.
+	q2 := queryDaPagina(t, c, "/pendencias")
+	code, vivoHTML, _ := c.vivo(q2, "/pendencias")
+	if code != 200 {
+		t.Fatalf("GET /vivo = %d", code)
+	}
+	naoContem(t, vivoHTML, "A lista mudou")
+	contem(t, vivoHTML, `id="grupo-n-esp" hx-swap-oob="true">1<`, `id="grupo-n-resp" hx-swap-oob="true">1<`)
+}
+
+type fonteEspia struct {
+	Fonte
+	t               *testing.T
+	snapAbertas     int
+	verOndaChamadas int
+	falharSnapshot  bool
+}
+
+func (f *fonteEspia) Snapshot(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error) {
+	if incluirEncerradas {
+		f.t.Errorf("Snapshot(ctx, true) não deve ser chamado nas rotas de pendências")
+	}
+	f.snapAbertas++
+	if f.falharSnapshot {
+		return central.Snapshot{}, errors.New("falha simulada no snapshot")
+	}
+	return f.Fonte.Snapshot(ctx, incluirEncerradas)
+}
+
+func (f *fonteEspia) VerOnda(ctx context.Context, id int64) (central.Onda, error) {
+	f.verOndaChamadas++
+	return f.Fonte.VerOnda(ctx, id)
+}
+
+func TestPendenciaEmOndaEncerradaSemSnapshotCompleto(t *testing.T) {
+	c := vazia(t, false)
+	enc := naMaquina(c, "ana", "desk-enc", "faturamento", 99, true)
+	_, err := c.st.RegistrarPendencia(enc.ctx, central.NovaPendencia{
+		US: enc.u, Tipo: "duvida", Titulo: "Primeira pergunta", Autor: "worker", Detalhe: "## Contexto\nDetalhe 1.", Slug: "p1", Hash: "h1",
+	})
+	c.ok(err)
+	_, err = c.st.RegistrarPendencia(enc.ctx, central.NovaPendencia{
+		US: enc.u, Tipo: "autorizacao", Titulo: "Segunda pergunta", Autor: "worker", Detalhe: "## Contexto\nDetalhe 2.", Slug: "p2", Hash: "h2",
+	})
+	c.ok(err)
+	_, err = c.st.EncerrarOnda(enc.ctx, "", enc.onda.ID)
+	c.ok(err)
+
+	espia := &fonteEspia{Fonte: c.st, t: t}
+	c.f.srv.Leitura = espia
+	idEnc := strconv.FormatInt(enc.onda.ID, 10)
+
+	// 1. /pendencias deve preencher título, dono e máquina da onda encerrada com VerOnda deduplicado (1 chamada para 2 pendências).
+	code, html := c.get("/pendencias")
+	if code != 200 {
+		t.Fatalf("GET /pendencias = %d", code)
+	}
+	contem(t, html,
+		`faturamento</span>`,
+		`<a class="pend-onda" href="/onda/`+idEnc+`" title="Onda em desk-enc">#`+idEnc+`</a>`,
+		`<span class="selo selo-neutro selo-dono" title="dono da onda">ana</span>`,
+		`desk-enc · online`,
+	)
+	if espia.verOndaChamadas != 1 {
+		t.Errorf("GET /pendencias chamou VerOnda %d vezes, quer 1 (deduplicado)", espia.verOndaChamadas)
+	}
+
+	// 2. /p/<proj>/<ref>/<n>/corpo sem Snapshot(true).
+	espia.verOndaChamadas, espia.snapAbertas = 0, 0
+	w := c.f.hx("GET", "/p/faturamento/99/1/corpo", "/pendencias", "")
+	if w.Code != 200 {
+		t.Fatalf("GET corpo = %d", w.Code)
+	}
+	contem(t, corpo(w),
+		`faturamento</span>`,
+		`<span class="pend-meta-us">TG-99</span>`,
+		`<a class="pend-onda" href="/onda/`+idEnc+`">#`+idEnc+` · Onda em desk-enc</a>`,
+		`>ana</span>`,
+		`desk-enc · online`,
+	)
+	if espia.verOndaChamadas != 1 {
+		t.Errorf("GET corpo chamou VerOnda %d vezes, quer 1", espia.verOndaChamadas)
+	}
+
+	// 3. /p/<proj>/<ref>/<n> reaproveita o Snapshot(false) de comAbas (1 única chamada) e usa VerOnda pontual.
+	espia.verOndaChamadas, espia.snapAbertas = 0, 0
+	code, det := c.get("/p/faturamento/99/1")
+	if code != 200 {
+		t.Fatalf("GET detalhe = %d", code)
+	}
+	contem(t, det,
+		`faturamento</span>`,
+		`TG-99`,
+		`<dt>Onda</dt><dd><a class="pend-onda" href="/onda/`+idEnc+`">#`+idEnc+` · Onda em desk-enc</a></dd>`,
+		`<dt>Usuário</dt><dd><span class="selo selo-neutro selo-dono">ana</span></dd>`,
+		`<dt>Máquina</dt><dd>`, `desk-enc · online`,
+	)
+	if espia.snapAbertas != 1 {
+		t.Errorf("GET detalhe chamou Snapshot(false) %d vezes, quer 1", espia.snapAbertas)
+	}
+	if espia.verOndaChamadas != 1 {
+		t.Errorf("GET detalhe chamou VerOnda %d vezes, quer 1", espia.verOndaChamadas)
+	}
+
+	// 4. POST /p/.../responder com HX-Request em /pendencias preserva contexto da onda encerrada no OOB.
+	q := queryDaPagina(t, c, "/pendencias")
+	espia.verOndaChamadas = 0
+	w = c.f.hx("POST", "/p/faturamento/99/1/responder", "/pendencias", form(url.Values{"texto": {"ok"}, "comp": {q.Get("comp")}}))
+	if w.Code != 200 {
+		t.Fatalf("POST responder = %d", w.Code)
+	}
+	contem(t, corpo(w),
+		`hx-swap-oob="afterbegin:#lista-resp"`,
+		`faturamento</span>`,
+		`<a class="pend-onda" href="/onda/`+idEnc+`" title="Onda em desk-enc">#`+idEnc+`</a>`,
+		`>ana</span>`,
+		`desk-enc · online`,
+	)
+	if espia.verOndaChamadas != 1 {
+		t.Errorf("POST responder chamou VerOnda %d vezes, quer 1", espia.verOndaChamadas)
+	}
+
+	// 5. Falha no Snapshot pós-POST em /pendencias ainda degrada preservando projeto e #ID (e VerOnda se responder).
+	espia.falharSnapshot = true
+	w = c.f.hx("POST", "/p/faturamento/99/2/responder", "/pendencias", form(url.Values{"opcao": {"1"}, "texto": {"ok 2"}}))
+	if w.Code != 200 {
+		t.Fatalf("POST responder com falha de snapshot = %d: %s", w.Code, corpo(w))
+	}
+	contem(t, corpo(w),
+		`class="pend-sum pend-sum-ctx"`,
+		`faturamento</span>`,
+		`<a class="pend-onda" href="/onda/`+idEnc+`" title="Onda em desk-enc">#`+idEnc+`</a>`,
+		`>ana</span>`,
+		`desk-enc · online`,
+	)
 }
