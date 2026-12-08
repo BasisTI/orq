@@ -292,10 +292,13 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		}
 		novoModExec, novoEsfExec := atual.ModeloExecutor, atual.EsforcoExecutor
 		novoModRev, novoEsfRev := atual.ModeloRevisor, atual.EsforcoRevisor
+		// Só promove o par legado (modelo, esforco) para o papel anterior se o registro for
+		// realmente legado (nenhuma coluna por papel preenchida ainda).
+		somenteLegado := atual.ModeloExecutor == nil && atual.ModeloRevisor == nil && atual.Modelo != nil
 		if m.Modelo != nil || m.Esforco != nil {
 			switch papelDoModelo(m, atual) {
 			case "implementacao":
-				if novoModRev == nil && atual.Modelo != nil && ((atual.Papel != nil && *atual.Papel == "revisao") || (atual.Papel == nil && atual.Status == "rev")) {
+				if somenteLegado && ((atual.Papel != nil && *atual.Papel == "revisao") || (atual.Papel == nil && atual.Status == "rev")) {
 					novoModRev, novoEsfRev = atual.Modelo, atual.Esforco
 				}
 				if m.Modelo != nil {
@@ -305,7 +308,7 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 					novoEsfExec = m.Esforco
 				}
 			case "revisao":
-				if novoModExec == nil && atual.Modelo != nil && ((atual.Papel != nil && *atual.Papel == "implementacao") || (atual.Papel == nil && (atual.Status == "exec" || atual.Status == "done"))) {
+				if somenteLegado && ((atual.Papel != nil && *atual.Papel == "implementacao") || (atual.Papel == nil && (atual.Status == "exec" || atual.Status == "done"))) {
 					novoModExec, novoEsfExec = atual.Modelo, atual.Esforco
 				}
 				if m.Modelo != nil {

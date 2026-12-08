@@ -171,3 +171,50 @@ func TestTransicaoPreservaExecutorLegadoSemColunaPapel(t *testing.T) {
 		t.Fatalf("revisor incorreto: %+v", u)
 	}
 }
+
+// Alternar status sem informar modelo na etapa intermediária não pode atribuir o modelo do
+// papel anterior ao papel oposto em nenhum dos dois sentidos (achado da revisão r2).
+func TestEtapaIntermediariaSemModeloNaoAtribuiOutroPapel(t *testing.T) {
+	s := novoStore(t)
+	ctx := context.Background()
+	a := coord(t, s, "a", "w1:p1", "proj")
+	onda(t, s, a, NovaOnda{Titulo: "o", US: []refs.US{us(t, "1"), us(t, "2")}})
+
+	m1, e1, m2 := "claude-sonnet-5-5", "medium", "gpt-5.5"
+
+	// Sentido 1: exec --modelo A --esforco E -> rev -> exec --modelo B (revisor continua nulo).
+	if _, _, err := s.AtualizarStatus(ctx, &a, us(t, "1"), MudancaStatus{Status: "exec", Modelo: &m1, Esforco: &e1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AtualizarStatus(ctx, &a, us(t, "1"), MudancaStatus{Status: "rev"}); err != nil {
+		t.Fatal(err)
+	}
+	u1, _, err := s.AtualizarStatus(ctx, &a, us(t, "1"), MudancaStatus{Status: "exec", Modelo: &m2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u1.ModeloExecutor == nil || *u1.ModeloExecutor != m2 {
+		t.Fatalf("u1 executor = %v, queria %s", u1.ModeloExecutor, m2)
+	}
+	if u1.ModeloRevisor != nil || u1.EsforcoRevisor != nil {
+		t.Fatalf("u1 revisor devia ficar nulo: modelo=%v esforco=%v", u1.ModeloRevisor, u1.EsforcoRevisor)
+	}
+
+	// Sentido 2: rev --modelo A --esforco E -> exec -> rev --modelo B (executor continua nulo).
+	if _, _, err := s.AtualizarStatus(ctx, &a, us(t, "2"), MudancaStatus{Status: "rev", Modelo: &m1, Esforco: &e1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AtualizarStatus(ctx, &a, us(t, "2"), MudancaStatus{Status: "exec"}); err != nil {
+		t.Fatal(err)
+	}
+	u2, _, err := s.AtualizarStatus(ctx, &a, us(t, "2"), MudancaStatus{Status: "rev", Modelo: &m2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u2.ModeloRevisor == nil || *u2.ModeloRevisor != m2 {
+		t.Fatalf("u2 revisor = %v, queria %s", u2.ModeloRevisor, m2)
+	}
+	if u2.ModeloExecutor != nil || u2.EsforcoExecutor != nil {
+		t.Fatalf("u2 executor devia ficar nulo: modelo=%v esforco=%v", u2.ModeloExecutor, u2.EsforcoExecutor)
+	}
+}
