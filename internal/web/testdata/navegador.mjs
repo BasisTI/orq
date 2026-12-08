@@ -43,7 +43,7 @@ async function checarCentral(pagina, nome, falhas) {
       faixaRola: faixa ? faixa.scrollWidth > faixa.clientWidth + 1 : false,
       faixaEsmaecida: faixa ? (faixa.hasAttribute('data-dir') || faixa.hasAttribute('data-esq')) && getComputedStyle(faixa).maskImage !== 'none' : false,
       abaAtivaNaVista: rA && rF ? rA.left >= rF.left - 1 && rA.right <= rF.right + 1 : false,
-      sobreposicao: barras.some((b) => b.scrollWidth > b.clientWidth + 1),
+      sobreposicao: barras.some((b) => b.scrollWidth > b.clientWidth + 1 || [...b.children].some((c) => c.getBoundingClientRect().right > b.getBoundingClientRect().right + 1)),
       // A barra da US cabe no cartão e o selo "espera você" não sai dele, com ou sem motivo (US #100).
       barrasUS: [...document.querySelectorAll('.us-sum')].filter((b) => b.scrollWidth > b.clientWidth + 1 || [...b.children].some((c) => c.getBoundingClientRect().right > b.getBoundingClientRect().right + 1)).map((b) => b.id),
       motivos: document.querySelectorAll('.us-espera > span').length,
@@ -56,8 +56,7 @@ async function checarCentral(pagina, nome, falhas) {
   if (m.linkSublinhado === false) falhas.push('o link "N pendências esperam você" não tem sublinhado');
   if (nome === '390' && m.faixaRola && !m.faixaEsmaecida) falhas.push('a faixa de abas rola no celular e não indica (borda esmaecida)');
   if (!m.abaAtivaNaVista) falhas.push('a aba ativa não está inteira na vista da faixa');
-  // Em 1280 a barra da onda já transborda no main (499004a), sem relação com a US #100: fica de fora daqui.
-  if (m.sobreposicao && nome !== '1280') falhas.push('barra de onda com conteúdo para fora da própria largura');
+  if (m.sobreposicao) falhas.push('barra de onda com conteúdo para fora da própria largura');
   if (m.barrasUS.length) falhas.push(`barra de US com conteúdo para fora da própria largura (${m.barrasUS.length}): ${m.barrasUS.slice(0, 3).join(', ')}`);
 }
 
