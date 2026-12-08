@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +22,12 @@ func TestConfigServidorDoAmbiente(t *testing.T) {
 	cfg, err := ConfigServidorDoAmbiente(env(nil))
 	if err != nil || cfg.Ativo() {
 		t.Fatalf("sem env esperava inativo: %+v, %v", cfg, err)
+	}
+	if _, err := ConfigServidorDoAmbiente(env(map[string]string{"ORQ_GITLAB_TOKEN": "segredo-gitlab"})); err == nil || strings.Contains(err.Error(), "segredo-gitlab") {
+		t.Fatalf("esperava erro exigindo ORQ_GITLAB_URL sem vazar segredo: %v", err)
+	}
+	if _, err := ConfigServidorDoAmbiente(env(map[string]string{"ORQ_GITLAB_URL": "https://gitlab.exemplo.com"})); err == nil {
+		t.Fatal("esperava erro quando ORQ_GITLAB_URL é definido sem ORQ_GITLAB_TOKEN")
 	}
 	if _, err := ConfigServidorDoAmbiente(env(map[string]string{"ORQ_TAIGA_TOKEN": "segredo-taiga"})); err == nil || strings.Contains(err.Error(), "segredo-taiga") {
 		t.Fatalf("esperava erro sem vazar segredo: %v", err)
@@ -98,17 +105,32 @@ func TestServidorEnriqueceMRGitLabGitHubETaiga(t *testing.T) {
 				"merged":          false,
 				"mergeable_state": "unstable",
 				"html_url":        "https://github.com/BasisTI/orq/pull/99",
-				"head":            map[string]any{"sha": "abc123"},
 			})
-		case "/repos/BasisTI/orq/commits/abc123/check-runs":
+		case "/graphql":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"check_runs": []map[string]any{
-					{"status": "completed", "conclusion": "failure"},
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequest": map[string]any{
+							"reviewDecision": "CHANGES_REQUESTED",
+							"commits": map[string]any{
+								"nodes": []map[string]any{
+									{
+										"commit": map[string]any{
+											"statusCheckRollup": map[string]any{
+												"contexts": map[string]any{
+													"pageInfo": map[string]any{"hasNextPage": false, "endCursor": nil},
+													"nodes": []map[string]any{
+														{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
 				},
-			})
-		case "/repos/BasisTI/orq/pulls/99/reviews":
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"state": "CHANGES_REQUESTED", "user": map[string]any{"id": 7}},
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -235,8 +257,282 @@ func TestServidorEnriqueceMRGitLabGitHubETaiga(t *testing.T) {
 	if res2.Fontes[central.FonteTaiga].Consultadas != 0 || res2.Fontes[central.FonteTaiga].EmDia != 1 {
 		t.Fatalf("TTL Taiga não respeitado: %+v", res2.Fontes[central.FonteTaiga])
 	}
-	if chamadasGL != 1 || chamadasGH != 3 || chamadasTaiga != 1 {
+	if chamadasGL != 1 || chamadasGH != 2 || chamadasTaiga != 1 {
 		t.Fatalf("chamadas inesperadas: gl=%d gh=%d taiga=%d", chamadasGL, chamadasGH, chamadasTaiga)
+	}
+}
+
+// B1: MRs com host arbitrário não autorizado são ignoradas e nenhuma requisição HTTP é disparada.
+func TestServidorIgnoraHostNaoAutorizado(t *testing.T) {
+	ctx := context.Background()
+	st, err := central.Open(ctx, pgteste.Novo(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	var chamadas atomic.Int32
+	atacante := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		chamadas.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer atacante.Close()
+
+	co, err := st.RegistrarCoord(ctx, central.Registro{Nome: "coord", Pane: "wA:p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	us := refs.US{Projeto: "orq", Ref: 1}
+	if _, err := st.CriarOnda(ctx, co, central.NovaOnda{Titulo: "Onda", US: []refs.US{us}}); err != nil {
+		t.Fatal(err)
+	}
+	// MR GitHub e MR GitLab apontando para o host do atacante.
+	if _, _, err := st.AdicionarMR(ctx, &co, us, atacante.URL+"/org/repo/pull/1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.AdicionarMR(ctx, &co, us, atacante.URL+"/grupo/proj/-/merge_requests/2"); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Servidor{
+		St: st,
+		Config: ConfigServidor{
+			GitLabURL:   "https://gitlab.autorizado.exemplo",
+			GitLabToken: "tok-gitlab-secreto",
+			GitHubToken: "tok-github-secreto",
+		},
+	}
+	res, err := srv.Ciclo(ctx)
+	if err != nil {
+		t.Fatalf("Ciclo: %v", err)
+	}
+	if res.Fontes[central.FonteMR].Consultadas != 0 {
+		t.Fatalf("não deveria consultar hosts não autorizados: %+v", res.Fontes[central.FonteMR])
+	}
+	if chamadas.Load() != 0 {
+		t.Fatalf("servidor disparou %d requisições para host não autorizado", chamadas.Load())
+	}
+}
+
+// B2: Redirecionamentos HTTP não são seguidos e credenciais não são encaminhadas ao destino.
+func TestServidorNaoSegueRedirecionamento(t *testing.T) {
+	ctx := context.Background()
+	st, err := central.Open(ctx, pgteste.Novo(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	var destinoChamado atomic.Int32
+	destino := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		destinoChamado.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer destino.Close()
+
+	origem := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, destino.URL+"/roubar", http.StatusFound)
+	}))
+	defer origem.Close()
+
+	co, err := st.RegistrarCoord(ctx, central.Registro{Nome: "coord", Pane: "wA:p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	us := refs.US{Projeto: "orq", Ref: 1}
+	if _, err := st.CriarOnda(ctx, co, central.NovaOnda{Titulo: "Onda", US: []refs.US{us}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.AdicionarMR(ctx, &co, us, origem.URL+"/basis/app/-/merge_requests/5"); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Servidor{
+		St: st,
+		Config: ConfigServidor{
+			GitLabURL:   origem.URL,
+			GitLabToken: "glpat-segredo",
+			TaigaURL:    origem.URL,
+			TaigaToken:  "taiga-segredo",
+		},
+	}
+	res, err := srv.Ciclo(ctx)
+	if err != nil {
+		t.Fatalf("Ciclo: %v", err)
+	}
+	if destinoChamado.Load() != 0 {
+		t.Fatalf("redirect foi seguido (%d chamadas ao destino)", destinoChamado.Load())
+	}
+	if len(res.Fontes[central.FonteMR].Erros) != 1 || len(res.Fontes[central.FonteTaiga].Erros) != 1 {
+		t.Fatalf("esperava falha nos dois redirects: mr=%+v taiga=%+v", res.Fontes[central.FonteMR], res.Fontes[central.FonteTaiga])
+	}
+}
+
+// S1: Suspensão de CLI local numa máquina online não suspende o enriquecedor HTTP do servidor,
+// e a suspensão do próprio servidor fica isolada em memória (não vai à tabela suspensao nem é
+// adotada por adotarSemMaquina).
+func TestServidorIsolaSuspensaoDeMaquinaOnline(t *testing.T) {
+	ctx := context.Background()
+	st, err := central.Open(ctx, pgteste.Novo(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	srvTaiga := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"subject":           "Story atualizada pelo servidor",
+			"status_extra_info": map[string]any{"name": "In progress", "is_closed": false},
+		})
+	}))
+	defer srvTaiga.Close()
+
+	u, err := st.GarantirUsuario(ctx, "ana", "Ana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mctx := central.ComMaquina(central.ComUsuario(ctx, u), central.MaquinaLocal{Chave: "k-online", Hostname: "laptop"})
+	if _, err := st.PulsarMaquina(mctx); err != nil {
+		t.Fatal(err)
+	}
+	// A máquina online suspende a CLI local do taiga.
+	if err := st.Suspender(mctx, "taiga", central.Erro{Codigo: ErrAutenticacao, Mensagem: "cli local expirada"}); err != nil {
+		t.Fatal(err)
+	}
+	co, err := st.RegistrarCoord(mctx, central.Registro{Nome: "coord", Pane: "wA:p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CriarOnda(mctx, co, central.NovaOnda{Titulo: "Onda", US: []refs.US{{Projeto: "orq", Ref: 7}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Servidor{
+		St: st,
+		Config: ConfigServidor{
+			TaigaURL:      srvTaiga.URL,
+			TaigaToken:    "tok-valido-do-servidor",
+			TaigaAuthTipo: "Bearer",
+		},
+	}
+	res, err := srv.Ciclo(ctx)
+	if err != nil {
+		t.Fatalf("Ciclo: %v", err)
+	}
+	if res.Fontes[central.FonteTaiga].Consultadas != 1 || res.Fontes[central.FonteTaiga].Suspensas != 0 || len(res.Fontes[central.FonteTaiga].Erros) != 0 {
+		t.Fatalf("servidor foi afetado pela suspensão da máquina online: %+v", res.Fontes[central.FonteTaiga])
+	}
+}
+
+// S3: Paginação GraphQL (>30 itens), StatusContext (Commit Status) falho na página 2 e paridade de reviewDecision.
+func TestServidorGitHubPaginacaoStatusContextEReviewDecision(t *testing.T) {
+	ctx := context.Background()
+	st, err := central.Open(ctx, pgteste.Novo(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	srvGH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/BasisTI/orq/pulls/10":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": "open", "draft": false, "merged": false, "mergeable_state": "clean",
+				"html_url": "https://github.com/BasisTI/orq/pull/10",
+			})
+		case "/repos/BasisTI/orq/pulls/11":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": "open", "draft": false, "merged": false, "mergeable_state": "blocked",
+				"html_url": "https://github.com/BasisTI/orq/pull/11",
+			})
+		case "/graphql":
+			var req struct {
+				Variables struct {
+					Number int     `json:"number"`
+					After  *string `json:"after"`
+				} `json:"variables"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.Variables.Number == 10 {
+				// PR 10: reviewDecision null (nao_exigida) e 2 páginas de checks (35 sucessos + 1 StatusContext FAILURE na página 2).
+				if req.Variables.After == nil {
+					nodes := make([]map[string]any, 35)
+					for i := range nodes {
+						nodes[i] = map[string]any{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{
+							"reviewDecision": nil,
+							"commits": map[string]any{"nodes": []map[string]any{{"commit": map[string]any{
+								"statusCheckRollup": map[string]any{"contexts": map[string]any{
+									"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "pag2"},
+									"nodes":    nodes,
+								}},
+							}}}},
+						}}},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{
+						"reviewDecision": nil,
+						"commits": map[string]any{"nodes": []map[string]any{{"commit": map[string]any{
+							"statusCheckRollup": map[string]any{"contexts": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false, "endCursor": nil},
+								"nodes": []map[string]any{
+									{"__typename": "StatusContext", "state": "FAILURE"},
+								},
+							}},
+						}}}},
+					}}},
+				})
+				return
+			}
+			// PR 11: sem checks (statusCheckRollup null -> "sem") e REVIEW_REQUIRED ("pendente").
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{
+					"reviewDecision": "REVIEW_REQUIRED",
+					"commits":        map[string]any{"nodes": []map[string]any{{"commit": map[string]any{"statusCheckRollup": nil}}}},
+				}}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srvGH.Close()
+
+	co, err := st.RegistrarCoord(ctx, central.Registro{Nome: "coord", Pane: "wA:p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	us := refs.US{Projeto: "orq", Ref: 130}
+	if _, err := st.CriarOnda(ctx, co, central.NovaOnda{Titulo: "Onda", US: []refs.US{us}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.AdicionarMR(ctx, &co, us, "https://github.com/BasisTI/orq/pull/10"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.AdicionarMR(ctx, &co, us, "https://github.com/BasisTI/orq/pull/11"); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Servidor{
+		St:     st,
+		Config: ConfigServidor{GitHubToken: "tok-gh", GitHubAPIURL: srvGH.URL},
+	}
+	if _, err := srv.Ciclo(ctx); err != nil {
+		t.Fatalf("Ciclo: %v", err)
+	}
+	snap, err := st.Snapshot(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mrs := snap.Coordenadores[0].Ondas[0].US[0].MRs
+	if mrs[0].Pipeline == nil || *mrs[0].Pipeline != "falhou" || mrs[0].Aprovacao == nil || *mrs[0].Aprovacao != "nao_exigida" {
+		t.Fatalf("PR 10 esperado falhou/nao_exigida: %+v", mrs[0])
+	}
+	if mrs[1].Pipeline == nil || *mrs[1].Pipeline != "sem" || mrs[1].Aprovacao == nil || *mrs[1].Aprovacao != "pendente" {
+		t.Fatalf("PR 11 esperado sem/pendente: %+v", mrs[1])
 	}
 }
 
@@ -248,7 +544,9 @@ func TestServidorSuspendeEm401SemVazarToken(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
+	var chamadas atomic.Int32
 	srvTaiga := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		chamadas.Add(1)
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{"_error_message":"Unauthorized"}`))
 	}))
@@ -263,7 +561,8 @@ func TestServidorSuspendeEm401SemVazarToken(t *testing.T) {
 	}
 	segredo := "tok-super-secreto-401"
 	srv := &Servidor{
-		St: st,
+		St:  st,
+		TTL: map[string]time.Duration{central.FonteTaiga: 0},
 		Config: ConfigServidor{
 			TaigaURL:      srvTaiga.URL,
 			TaigaToken:    segredo,
@@ -280,8 +579,17 @@ func TestServidorSuspendeEm401SemVazarToken(t *testing.T) {
 	if strings.Contains(res.Fontes[central.FonteTaiga].Erros[0].Erro.Mensagem, segredo) {
 		t.Fatal("segredo vazou na mensagem de erro")
 	}
+	// Suspensão do servidor fica em memória (não polui a tabela suspensao com maquina_id=0).
 	sus, err := st.Suspensoes(ctx)
-	if err != nil || sus["taiga"].Codigo != ErrAutenticacao {
-		t.Fatalf("esperava suspensão do taiga: %+v, %v", sus, err)
+	if err != nil || len(sus) != 0 {
+		t.Fatalf("suspensão do servidor não deveria ir para a tabela das máquinas: %+v, %v", sus, err)
+	}
+	// Segundo ciclo pula a chamada por causa da suspensão em memória.
+	res2, err := srv.Ciclo(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.Fontes[central.FonteTaiga].Suspensas != 1 || chamadas.Load() != 1 {
+		t.Fatalf("esperava 1 suspensa e 1 chamada total: %+v, chamadas=%d", res2.Fontes[central.FonteTaiga], chamadas.Load())
 	}
 }

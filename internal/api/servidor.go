@@ -49,7 +49,7 @@ func VersaoAntiga(r *http.Request) (int, bool) {
 		return 0, false
 	}
 	v, err := strconv.Atoi(h)
-	if err != nil || v >= Versao {
+	if err != nil || v < 1 || v >= Versao {
 		return 0, false
 	}
 	return v, true

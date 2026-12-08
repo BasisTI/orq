@@ -280,29 +280,31 @@ type OndaVista struct {
 	// Dono é o nome do usuário dono da onda.
 	Dono string
 	// Maquina é onde a onda executa; offline, o que as US mostram sai vencido.
-	Maquina                  *MaqVista
-	ID                       int64
-	Anchor, BarraID          string
-	Titulo                   string
-	Coordenador              string
-	Modelo                   ModeloVista
-	Projetos                 []ProjetoTag
-	Limite                   string // "até mr-pronta · estrita"
-	Href                     string // diário
-	Criada                   string
-	Epicos                   []EpicoVista // sem repetição; vazio esconde o rótulo
-	Feitas, Total            int
-	Esperam                  int
-	Sinais                   []Selo
-	US                       []USVista
-	Msgs                     []MsgVista
-	MsgsQtd                  int
-	LimiteMsg                int
-	Atencao                  int
-	Concluida                bool
-	Oob                      bool
-	falhando, prontas        int
-	esperaMerge, paraRevisao int
+	Maquina                              *MaqVista
+	ID                                   int64
+	Anchor, BarraID                      string
+	Titulo                               string
+	Coordenador                          string
+	Modelo                               ModeloVista
+	Projetos                             []ProjetoTag
+	Limite                               string // "até mr-pronta · estrita"
+	Href                                 string // diário
+	Criada                               string
+	Epicos                               []EpicoVista // sem repetição; vazio esconde o rótulo
+	Feitas, Total                        int
+	Esperam                              int
+	Sinais                               []Selo
+	US                                   []USVista
+	Msgs                                 []MsgVista
+	MsgsQtd                              int
+	LimiteMsg                            int
+	Atencao                              int
+	Concluida                            bool
+	Oob                                  bool
+	falhando, prontas                    int
+	esperaMerge, paraRevisao             int
+	falhandoAtuais                       int
+	esperaMergeAtuais, paraRevisaoAtuais int
 }
 
 // MaxProg é o máximo do <progress>: nunca zero, para a onda sem US não dar um elemento inválido.
@@ -634,19 +636,29 @@ func vistaOnda(o central.Onda, esperam int, tons map[string]int, agora time.Time
 			uv.vencer()
 		}
 		ov.US = append(ov.US, uv)
-		for _, m := range u.MRs {
+		for i, m := range u.MRs {
 			if m.Estado != nil && (*m.Estado == "mesclada" || *m.Estado == "fechada") {
 				continue
 			}
+			fresca := !uv.MRs[i].Vencido
 			if m.Pipeline != nil && *m.Pipeline == "falhou" {
 				ov.falhando++
+				if fresca {
+					ov.falhandoAtuais++
+				}
 			}
 			if m.Estado != nil && *m.Estado == "pronta" {
 				ov.prontas++
 				if merge {
 					ov.esperaMerge++
+					if fresca {
+						ov.esperaMergeAtuais++
+					}
 				} else {
 					ov.paraRevisao++
+					if fresca {
+						ov.paraRevisaoAtuais++
+					}
 				}
 			}
 		}
@@ -688,14 +700,11 @@ func esperaDe(u central.US) string {
 	return *u.EsperaMotivo
 }
 
-// vencer marca como velho tudo o que a US mostra e veio da máquina da onda, que está offline:
-// o agente, o Taiga, as MRs e a conferência da spec.
+// vencer marca como velho o que a US mostra e depende do daemon local da máquina offline:
+// o agente (Herdr) e a conferência da spec. Taiga e MRs seguem o próprio frescor, pois podem
+// estar sendo atualizados em dia pelo servidor.
 func (u *USVista) vencer() {
 	u.Agente.Vencido = true
-	u.TaigaVencido = !u.TaigaNunca
-	for i := range u.MRs {
-		u.MRs[i].Vencido = true
-	}
 	if u.Spec.Tem {
 		u.Spec.Vencida = true
 	}
@@ -846,9 +855,12 @@ func vistaSituacao(ondas []OndaVista, snap central.Snapshot, agora time.Time) Si
 		if o.Concluida {
 			concluidas++
 		}
-		// Pipeline e MR de máquina offline são velhos: não entram nas contagens do que há agora.
+		// Em máquina offline, só entram na situação MRs ainda frescas (ex.: atualizadas pelo servidor).
 		if o.Maquina != nil && !o.Maquina.Online {
 			fora++
+			falhando += o.falhandoAtuais
+			merge += o.esperaMergeAtuais
+			revisao += o.paraRevisaoAtuais
 			continue
 		}
 		falhando += o.falhando

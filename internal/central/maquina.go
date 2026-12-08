@@ -310,7 +310,8 @@ func (s *Store) PulsarMaquina(ctx context.Context) (Pulso, error) {
 }
 
 // RegistrarAPIDesatualizada anota que a máquina autenticada no contexto tentou falar com uma
-// versão antiga da API. Não gera evento no diário e é limpo no próximo heartbeat válido.
+// versão antiga da API. Só atualiza máquina já registrada (sem criar registro nem gravar evento
+// no diário) e é limpo no próximo heartbeat válido.
 func (s *Store) RegistrarAPIDesatualizada(ctx context.Context, versaoCliente, versaoServidor int) error {
 	m, _, ok := maquinaDoContexto(ctx)
 	if !ok {
@@ -320,8 +321,8 @@ func (s *Store) RegistrarAPIDesatualizada(ctx context.Context, versaoCliente, ve
 		if err := conferirToken(ctx, tx); err != nil {
 			return err
 		}
-		id, err := s.maquinaID(ctx, tx)
-		if err != nil {
+		id, err := maquinaLida(ctx, tx)
+		if err != nil || id <= 0 {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE maquina SET hostname = ?, erro_api_versao = ?, erro_api_servidor = ?, erro_api_em = ? WHERE id = ?`,

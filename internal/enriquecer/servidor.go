@@ -1,6 +1,7 @@
 package enriquecer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/BasisTI/orq/internal/api"
@@ -20,17 +22,20 @@ import (
 // IntervaloServidorPadrao é a cadência padrão do enriquecimento periódico no orq servidor.
 const IntervaloServidorPadrao = 30 * time.Second
 
-const limiteCorpoHTTP = 4 << 20
+const (
+	limiteCorpoHTTP  = 4 << 20
+	maxPaginasGitHub = 10
+)
 
 // ConfigServidor reúne as credenciais opcionais de leitura para o orq servidor enriquecer MRs
 // (GitLab/GitHub) e Taiga diretamente via HTTP, sem depender dos binários glab, gh ou taiga.
 // Nenhum token vai ao log, a erro ou ao banco.
 type ConfigServidor struct {
+	GitLabURL     string // obrigatório quando GitLabToken estiver definido (ex.: https://gitlab.basis.com.br)
 	GitLabToken   string
-	GitLabURL     string // opcional: https://gitlab.basis.com.br (restringe o envio do token a esse host)
 	GitHubToken   string
-	GitHubAPIURL  string // opcional: padrão https://api.github.com (ou https://<host>/api/v3)
-	TaigaURL      string // ex.: https://agile.basis.com.br
+	GitHubAPIURL  string // opcional: padrão https://api.github.com (só consulta PRs de github.com)
+	TaigaURL      string // obrigatório quando TaigaToken estiver definido (ex.: https://agile.basis.com.br)
 	TaigaToken    string
 	TaigaAuthTipo string // opcional: padrão "Bearer" (ex.: "Application")
 	Intervalo     time.Duration
@@ -42,7 +47,7 @@ func (c ConfigServidor) Ativo() bool {
 }
 
 // TemGitLab diz se o servidor está configurado para consultar MRs no GitLab.
-func (c ConfigServidor) TemGitLab() bool { return c.GitLabToken != "" }
+func (c ConfigServidor) TemGitLab() bool { return c.GitLabURL != "" && c.GitLabToken != "" }
 
 // TemGitHub diz se o servidor está configurado para consultar PRs no GitHub.
 func (c ConfigServidor) TemGitHub() bool { return c.GitHubToken != "" }
@@ -84,6 +89,14 @@ func ConfigServidorDoAmbiente(env func(string) string) (ConfigServidor, error) {
 	}
 	if c.TaigaAuthTipo == "" {
 		c.TaigaAuthTipo = "Bearer"
+	}
+	if (c.GitLabURL == "") != (c.GitLabToken == "") {
+		return ConfigServidor{}, &output.Error{
+			Code:     "uso",
+			Cause:    "ORQ_GITLAB_URL e ORQ_GITLAB_TOKEN precisam ser definidos juntos",
+			Recovery: "defina ambos para ativar o enriquecimento do GitLab no servidor, ou deixe os dois vazios",
+			Exit:     output.ExitUsage,
+		}
 	}
 	if (c.TaigaURL == "") != (c.TaigaToken == "") {
 		return ConfigServidor{}, &output.Error{
@@ -134,7 +147,9 @@ func validarURLBase(nome, raw string) error {
 }
 
 // Servidor enriquece MR (GitLab/GitHub) e Taiga diretamente no orq servidor via HTTP. O Herdr
-// nunca é consultado aqui: ele segue vinculado ao daemon da máquina local.
+// nunca é consultado aqui: ele segue vinculado ao daemon da máquina local. A suspensão por erro
+// de autenticação fica isolada em memória neste processo, sem interferir nem ser afetada pelas
+// suspensões de CLIs locais das máquinas.
 type Servidor struct {
 	St        api.Central
 	Config    ConfigServidor
@@ -143,6 +158,9 @@ type Servidor struct {
 	TTL       map[string]time.Duration
 	Suspensao time.Duration
 	Log       func(format string, args ...any)
+
+	mu        sync.Mutex
+	suspensas map[string]central.Erro
 }
 
 func (s *Servidor) agora() time.Time {
@@ -152,11 +170,38 @@ func (s *Servidor) agora() time.Time {
 	return time.Now()
 }
 
+func (s *Servidor) ttl(fonte string) time.Duration {
+	if d, ok := s.TTL[fonte]; ok {
+		return d
+	}
+	return TTLPadrao[fonte]
+}
+
+func (s *Servidor) emDia(c central.Cache, ok bool, fonte string) bool {
+	if !ok {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339, c.ConsultadoEm)
+	return err == nil && s.agora().Sub(t) < s.ttl(fonte)
+}
+
+func recusarRedirecionamento(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 func (s *Servidor) httpClient() *http.Client {
 	if s.HTTP != nil {
-		return s.HTTP
+		if s.HTTP.CheckRedirect != nil {
+			return s.HTTP
+		}
+		copia := *s.HTTP
+		copia.CheckRedirect = recusarRedirecionamento
+		return &copia
 	}
-	return &http.Client{Timeout: 15 * time.Second}
+	return &http.Client{
+		Timeout:       15 * time.Second,
+		CheckRedirect: recusarRedirecionamento,
+	}
 }
 
 func (s *Servidor) logf(format string, args ...any) {
@@ -165,13 +210,35 @@ func (s *Servidor) logf(format string, args ...any) {
 	}
 }
 
-func (s *Servidor) enriquecedorBase() *Enriquecedor {
-	return &Enriquecedor{
-		St:        s.St,
-		Now:       s.Now,
-		TTL:       s.TTL,
-		Suspensao: s.Suspensao,
+func (s *Servidor) ferramentaSuspensa(ferramenta string) bool {
+	s.mu.Lock()
+	e, ok := s.suspensas[ferramenta]
+	s.mu.Unlock()
+	if !ok {
+		return false
 	}
+	t, err := time.Parse(time.RFC3339, e.Em)
+	pausa := s.Suspensao
+	if pausa == 0 {
+		pausa = SuspensaoPadrao
+	}
+	return err != nil || s.agora().Sub(t) < pausa
+}
+
+func (s *Servidor) suspender(ferramenta string, e central.Erro) {
+	e.Em = s.agora().UTC().Format(time.RFC3339)
+	s.mu.Lock()
+	if s.suspensas == nil {
+		s.suspensas = map[string]central.Erro{}
+	}
+	s.suspensas[ferramenta] = e
+	s.mu.Unlock()
+}
+
+func (s *Servidor) retomar(ferramenta string) {
+	s.mu.Lock()
+	delete(s.suspensas, ferramenta)
+	s.mu.Unlock()
 }
 
 // Rodar executa o enriquecimento periódico até ctx ser cancelado.
@@ -211,9 +278,8 @@ func (s *Servidor) Ciclo(ctx context.Context) (Resultado, error) {
 	if err != nil {
 		return res, err
 	}
-	base := s.enriquecedorBase()
 	if s.Config.TemGitLab() || s.Config.TemGitHub() {
-		r, err := s.atualizarMRs(ctx, base, snap)
+		r, err := s.atualizarMRs(ctx, snap)
 		if r.Erros == nil {
 			r.Erros = []ErroChave{}
 		}
@@ -223,7 +289,7 @@ func (s *Servidor) Ciclo(ctx context.Context) (Resultado, error) {
 		}
 	}
 	if s.Config.TemTaiga() {
-		r, err := s.atualizarTaiga(ctx, base, snap)
+		r, err := s.atualizarTaiga(ctx, snap)
 		if r.Erros == nil {
 			r.Erros = []ErroChave{}
 		}
@@ -235,7 +301,48 @@ func (s *Servidor) Ciclo(ctx context.Context) (Resultado, error) {
 	return res, nil
 }
 
-func (s *Servidor) atualizarMRs(ctx context.Context, base *Enriquecedor, snap central.Snapshot) (ResultadoFonte, error) {
+func (s *Servidor) consultarChaves(ctx context.Context, fonte string, cs []consultaChave) (ResultadoFonte, error) {
+	var r ResultadoFonte
+	cache, err := s.St.LerCache(ctx, fonte)
+	if err != nil {
+		return r, err
+	}
+	novas := map[string]bool{}
+	for _, c := range cs {
+		if ctx.Err() != nil {
+			return r, ctx.Err()
+		}
+		if l, ok := cache[c.chave]; s.emDia(l, ok, fonte) {
+			r.EmDia++
+			continue
+		}
+		if s.ferramentaSuspensa(c.ferramenta) || novas[c.ferramenta] {
+			r.Suspensas++
+			continue
+		}
+		r.Consultadas++
+		v, err := c.consultar()
+		if err != nil {
+			f := comoFalha(err)
+			r.Erros = append(r.Erros, ErroChave{Chave: c.chave, Erro: *f.cache()})
+			if err := gravarOuAnotar(&r, c, nil, f.cache()); err != nil {
+				return r, err
+			}
+			if f.Codigo == ErrAutenticacao {
+				s.suspender(c.ferramenta, *f.cache())
+				novas[c.ferramenta] = true
+			}
+			continue
+		}
+		s.retomar(c.ferramenta)
+		if err := gravarOuAnotar(&r, c, v, nil); err != nil {
+			return r, err
+		}
+	}
+	return r, nil
+}
+
+func (s *Servidor) atualizarMRs(ctx context.Context, snap central.Snapshot) (ResultadoFonte, error) {
 	var cs []consultaChave
 	vistas := map[string]bool{}
 	var hostGitLab string
@@ -258,14 +365,13 @@ func (s *Servidor) atualizarMRs(ctx context.Context, base *Enriquecedor, snap ce
 					}
 					switch fj.ferramenta {
 					case "glab":
-						if !s.Config.TemGitLab() {
-							continue
-						}
-						if hostGitLab != "" && strings.ToLower(fj.host) != hostGitLab {
+						if !s.Config.TemGitLab() || hostGitLab == "" || strings.ToLower(fj.host) != hostGitLab {
 							continue
 						}
 					case "gh":
-						if !s.Config.TemGitHub() {
+						// ORQ_GITHUB_TOKEN só pode ser enviado para github.com (via api.github.com ou
+						// ORQ_GITHUB_API_URL), nunca para hosts arbitrários cadastrados numa MR.
+						if !s.Config.TemGitHub() || strings.ToLower(fj.host) != "github.com" {
 							continue
 						}
 					default:
@@ -291,10 +397,10 @@ func (s *Servidor) atualizarMRs(ctx context.Context, base *Enriquecedor, snap ce
 			}
 		}
 	}
-	return base.consultarChaves(ctx, central.FonteMR, cs, false)
+	return s.consultarChaves(ctx, central.FonteMR, cs)
 }
 
-func (s *Servidor) atualizarTaiga(ctx context.Context, base *Enriquecedor, snap central.Snapshot) (ResultadoFonte, error) {
+func (s *Servidor) atualizarTaiga(ctx context.Context, snap central.Snapshot) (ResultadoFonte, error) {
 	var cs []consultaChave
 	vistas := map[string]bool{}
 	for _, c := range snap.Coordenadores {
@@ -319,11 +425,11 @@ func (s *Servidor) atualizarTaiga(ctx context.Context, base *Enriquecedor, snap 
 			}
 		}
 	}
-	return base.consultarChaves(ctx, central.FonteTaiga, cs, false)
+	return s.consultarChaves(ctx, central.FonteTaiga, cs)
 }
 
-func (s *Servidor) fazerGET(ctx context.Context, origem, destino string, headers map[string]string) ([]byte, int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, destino, nil)
+func (s *Servidor) fazerHTTP(ctx context.Context, origem, metodo, destino string, corpo io.Reader, headers map[string]string) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, metodo, destino, corpo)
 	if err != nil {
 		return nil, 0, &Falha{Codigo: ErrFalhaComando, Mensagem: origem + ": pedido inválido"}
 	}
@@ -347,6 +453,10 @@ func (s *Servidor) fazerGET(ctx context.Context, origem, destino string, headers
 	return body, resp.StatusCode, nil
 }
 
+func (s *Servidor) fazerGET(ctx context.Context, origem, destino string, headers map[string]string) ([]byte, int, error) {
+	return s.fazerHTTP(ctx, origem, http.MethodGet, destino, nil, headers)
+}
+
 func classificarHTTP(origem string, status int) error {
 	switch status {
 	case http.StatusUnauthorized:
@@ -359,11 +469,7 @@ func classificarHTTP(origem string, status int) error {
 }
 
 func (s *Servidor) consultarMRGitLab(ctx context.Context, fj forja) (central.ValorMR, error) {
-	base := s.Config.GitLabURL
-	if base == "" {
-		base = "https://" + fj.host
-	}
-	endpoint := base + "/api/v4/projects/" + url.PathEscape(fj.projeto) + "/merge_requests/" + strconv.Itoa(fj.iid)
+	endpoint := s.Config.GitLabURL + "/api/v4/projects/" + url.PathEscape(fj.projeto) + "/merge_requests/" + strconv.Itoa(fj.iid)
 	body, status, err := s.fazerGET(ctx, "gitlab", endpoint, map[string]string{
 		"PRIVATE-TOKEN": s.Config.GitLabToken,
 	})
@@ -397,11 +503,7 @@ func (s *Servidor) consultarMRGitLab(ctx context.Context, fj forja) (central.Val
 func (s *Servidor) consultarMRGitHub(ctx context.Context, fj forja) (central.ValorMR, error) {
 	base := s.Config.GitHubAPIURL
 	if base == "" {
-		if fj.host == "github.com" {
-			base = "https://api.github.com"
-		} else {
-			base = "https://" + fj.host + "/api/v3"
-		}
+		base = "https://api.github.com"
 	}
 	headers := map[string]string{
 		"Authorization":        "Bearer " + s.Config.GitHubToken,
@@ -422,17 +524,14 @@ func (s *Servidor) consultarMRGitHub(ctx context.Context, fj forja) (central.Val
 		Merged         bool   `json:"merged"`
 		MergeableState string `json:"mergeable_state"`
 		HTMLURL        string `json:"html_url"`
-		Head           struct {
-			SHA string `json:"sha"`
-		} `json:"head"`
 	}
 	if err := json.Unmarshal(body, &r); err != nil || r.State == "" {
 		return central.ValorMR{}, &Falha{Codigo: ErrRespostaInvalida, Mensagem: "github: resposta não é um PR"}
 	}
 	estado := NormalizarGitHub(r.State, r.Draft, r.Merged, r.MergeableState)
 	vm := central.ValorMR{Estado: estado, WebURL: r.HTMLURL}
-	if estado != "mesclada" && estado != "fechada" && r.Head.SHA != "" {
-		pipe, aprov, errSit := s.situacaoGitHubHTTP(ctx, base, fj.projeto, fj.iid, r.Head.SHA, headers)
+	if estado != "mesclada" && estado != "fechada" {
+		pipe, aprov, errSit := s.situacaoGitHubGraphQL(ctx, base, fj.projeto, fj.iid, headers)
 		if errSit != nil {
 			vm.SituacaoErro = comoFalha(errSit).cache()
 		} else {
@@ -442,79 +541,148 @@ func (s *Servidor) consultarMRGitHub(ctx context.Context, fj forja) (central.Val
 	return vm, nil
 }
 
-func (s *Servidor) situacaoGitHubHTTP(ctx context.Context, base, repo string, iid int, sha string, headers map[string]string) (pipeline, aprovacao string, err error) {
-	checksURL := base + "/repos/" + repo + "/commits/" + url.PathEscape(sha) + "/check-runs"
-	bodyChecks, status, err := s.fazerGET(ctx, "github", checksURL, headers)
-	if err != nil {
-		return "", "", err
+const querySituacaoGitHub = `query($owner: String!, $repo: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      reviewDecision
+      commits(last: 1) {
+        nodes {
+          commit {
+            statusCheckRollup {
+              contexts(first: 100, after: $after) {
+                pageInfo {
+                  hasNextPage
+                  endCursor
+                }
+                nodes {
+                  __typename
+                  ... on CheckRun {
+                    status
+                    conclusion
+                  }
+                  ... on StatusContext {
+                    state
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}`
+
+// situacaoGitHubGraphQL consulta statusCheckRollup (CheckRun + StatusContext, paginado até 1000
+// itens) e reviewDecision pela API GraphQL do GitHub — a mesma fonte do `gh pr view`.
+func (s *Servidor) situacaoGitHubGraphQL(ctx context.Context, base, repoPath string, iid int, headers map[string]string) (pipeline, aprovacao string, err error) {
+	owner, repo, ok := strings.Cut(repoPath, "/")
+	if !ok || owner == "" || repo == "" {
+		return "", "", &Falha{Codigo: ErrRespostaInvalida, Mensagem: "github: repositório inválido"}
 	}
-	if status != http.StatusOK {
-		return "", "", classificarHTTP("github", status)
-	}
-	var checksResp struct {
-		CheckRuns *[]struct {
-			Status     string `json:"status"`
-			Conclusion string `json:"conclusion"`
-		} `json:"check_runs"`
-	}
-	if err := json.Unmarshal(bodyChecks, &checksResp); err != nil || checksResp.CheckRuns == nil {
-		return "", "", &Falha{Codigo: ErrRespostaInvalida, Mensagem: "github: check-runs inválido"}
-	}
-	pipeline = "sem"
-	rank := 0
-	for _, c := range *checksResp.CheckRuns {
-		v, n := "sucesso", 1
-		switch strings.ToUpper(c.Conclusion) {
-		case "FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE":
-			v, n = "falhou", 4
-		case "SUCCESS", "NEUTRAL", "SKIPPED":
-		default:
-			if strings.ToUpper(c.Status) == "IN_PROGRESS" {
-				v, n = "rodando", 3
-			} else {
-				v, n = "pendente", 2
-			}
-		}
-		if n > rank {
-			pipeline, rank = v, n
-		}
+	graphqlURL := strings.TrimSuffix(base, "/api/v3") + "/graphql"
+	gqlHeaders := map[string]string{
+		"Authorization": headers["Authorization"],
+		"Content-Type":  "application/json",
 	}
 
-	reviewsURL := base + "/repos/" + repo + "/pulls/" + strconv.Itoa(iid) + "/reviews"
-	bodyReviews, status, err := s.fazerGET(ctx, "github", reviewsURL, headers)
+	type checkItem struct {
+		Status     string `json:"status"`
+		Conclusion string `json:"conclusion"`
+		State      string `json:"state"`
+	}
+	checks := []checkItem{}
+	var reviewDecision string
+	var after *string
+
+	for pag := 0; pag < maxPaginasGitHub; pag++ {
+		vars := map[string]any{
+			"owner":  owner,
+			"repo":   repo,
+			"number": iid,
+		}
+		if after != nil {
+			vars["after"] = *after
+		}
+		payload, err := json.Marshal(map[string]any{
+			"query":     querySituacaoGitHub,
+			"variables": vars,
+		})
+		if err != nil {
+			return "", "", &Falha{Codigo: ErrFalhaComando, Mensagem: "github: erro ao montar consulta"}
+		}
+		body, status, err := s.fazerHTTP(ctx, "github", http.MethodPost, graphqlURL, bytes.NewReader(payload), gqlHeaders)
+		if err != nil {
+			return "", "", err
+		}
+		if status != http.StatusOK {
+			return "", "", classificarHTTP("github", status)
+		}
+		var resp struct {
+			Data *struct {
+				Repository *struct {
+					PullRequest *struct {
+						ReviewDecision *string `json:"reviewDecision"`
+						Commits        struct {
+							Nodes []struct {
+								Commit struct {
+									StatusCheckRollup *struct {
+										Contexts struct {
+											PageInfo struct {
+												HasNextPage bool    `json:"hasNextPage"`
+												EndCursor   *string `json:"endCursor"`
+											} `json:"pageInfo"`
+											Nodes []checkItem `json:"nodes"`
+										} `json:"contexts"`
+									} `json:"statusCheckRollup"`
+								} `json:"commit"`
+							} `json:"nodes"`
+						} `json:"commits"`
+					} `json:"pullRequest"`
+				} `json:"repository"`
+			} `json:"data"`
+			Errors []struct {
+				Message string `json:"message"`
+			} `json:"errors"`
+		}
+		if err := json.Unmarshal(body, &resp); err != nil {
+			return "", "", &Falha{Codigo: ErrRespostaInvalida, Mensagem: "github: graphql inválido"}
+		}
+		if len(resp.Errors) > 0 {
+			return "", "", &Falha{Codigo: ErrFalhaComando, Mensagem: "github: graphql falhou"}
+		}
+		if resp.Data == nil || resp.Data.Repository == nil || resp.Data.Repository.PullRequest == nil {
+			return "", "", &Falha{Codigo: ErrRespostaInvalida, Mensagem: "github: graphql sem pullRequest"}
+		}
+		pr := resp.Data.Repository.PullRequest
+		if pag == 0 && pr.ReviewDecision != nil {
+			reviewDecision = *pr.ReviewDecision
+		}
+		if len(pr.Commits.Nodes) == 0 || pr.Commits.Nodes[0].Commit.StatusCheckRollup == nil {
+			break
+		}
+		ctxs := pr.Commits.Nodes[0].Commit.StatusCheckRollup.Contexts
+		checks = append(checks, ctxs.Nodes...)
+		if !ctxs.PageInfo.HasNextPage || ctxs.PageInfo.EndCursor == nil || *ctxs.PageInfo.EndCursor == "" {
+			break
+		}
+		after = ctxs.PageInfo.EndCursor
+	}
+
+	// Reaproveita ParseSituacaoGitHub para manter 100% de paridade com `gh pr view`.
+	b, err := json.Marshal(struct {
+		Checks         []checkItem `json:"statusCheckRollup"`
+		ReviewDecision string      `json:"reviewDecision"`
+	}{
+		Checks:         checks,
+		ReviewDecision: reviewDecision,
+	})
 	if err != nil {
-		return "", "", err
+		return "", "", &Falha{Codigo: ErrFalhaComando, Mensagem: "github: erro ao normalizar situação"}
 	}
-	if status != http.StatusOK {
-		return "", "", classificarHTTP("github", status)
-	}
-	var reviews []struct {
-		State string `json:"state"`
-		User  struct {
-			ID int64 `json:"id"`
-		} `json:"user"`
-	}
-	if err := json.Unmarshal(bodyReviews, &reviews); err != nil {
-		return "", "", &Falha{Codigo: ErrRespostaInvalida, Mensagem: "github: reviews inválido"}
-	}
-	porUsuario := map[int64]string{}
-	for _, rev := range reviews {
-		st := strings.ToUpper(rev.State)
-		if st == "APPROVED" || st == "CHANGES_REQUESTED" || st == "DISMISSED" {
-			porUsuario[rev.User.ID] = st
-		}
-	}
-	temAprov := false
-	for _, st := range porUsuario {
-		if st == "CHANGES_REQUESTED" {
-			return pipeline, "pendente", nil
-		}
-		if st == "APPROVED" {
-			temAprov = true
-		}
-	}
-	if temAprov {
-		aprovacao = "aprovada"
+	pipeline, aprovacao = ParseSituacaoGitHub(b)
+	if pipeline == "" && aprovacao == "" {
+		return "", "", &Falha{Codigo: ErrRespostaInvalida, Mensagem: "github: situação vazia"}
 	}
 	return pipeline, aprovacao, nil
 }

@@ -66,3 +66,31 @@ func TestMotivoMaquinaOffline(t *testing.T) {
 		t.Fatalf("motivo esperado timeout: %+v", m)
 	}
 }
+
+// S4: RegistrarAPIDesatualizada não cria máquina fantasma nem grava evento no diário quando a
+// chave ainda não está registrada.
+func TestRegistrarAPIDesatualizadaNaoCriaMaquinaFantasma(t *testing.T) {
+	ctx := context.Background()
+	st := novoStore(t)
+	u, err := st.GarantirUsuario(ctx, "ana", "Ana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inedita := ComMaquina(ComUsuario(ctx, u), MaquinaLocal{Chave: "chave-inedita", Hostname: "efemera"})
+	if err := st.RegistrarAPIDesatualizada(inedita, 4, 6); err != nil {
+		t.Fatalf("RegistrarAPIDesatualizada: %v", err)
+	}
+	ms, err := st.ListarMaquinas(inedita)
+	if err != nil || len(ms) != 0 {
+		t.Fatalf("não deveria criar máquina fantasma: %+v, %v", ms, err)
+	}
+	ev, err := st.Diario(ctx, nil, FiltroDiario{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ev {
+		if e.Tipo == "maquina.registrar" {
+			t.Fatalf("não deveria gravar evento maquina.registrar: %+v", e)
+		}
+	}
+}

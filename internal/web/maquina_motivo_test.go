@@ -6,9 +6,11 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/refs"
 )
 
 func TestMotivoOfflineAPIDesatualizadaETimeoutNaWeb(t *testing.T) {
@@ -97,4 +99,87 @@ func TestMotivoOfflineAPIDesatualizadaETimeoutNaWeb(t *testing.T) {
 	_, htmlDepois := c.get("/")
 	contem(t, daOnda(t, htmlDepois, ligada.onda.ID), "laptop · online")
 	naoContem(t, daOnda(t, htmlDepois, ligada.onda.ID), motivoAPI)
+
+	// M1: versões <= 0 são recusadas com 409 sem derrubar a máquina online.
+	for _, invalida := range []string{"0", "-5"} {
+		wInv := c.f.faz(req{
+			metodo:  http.MethodPost,
+			caminho: api.RotaRPC + "PulsarMaquina",
+			corpo:   `{"args":[]}`,
+			cab: map[string]string{
+				"Authorization":      "Bearer " + tok.Token,
+				api.CabecalhoVersao:  invalida,
+				api.CabecalhoMaquina: "chave-analaptop",
+				api.CabecalhoHost:    "laptop",
+			},
+		})
+		if wInv.Code != http.StatusConflict {
+			t.Fatalf("versão %s esperava 409, veio %d", invalida, wInv.Code)
+		}
+	}
+	_, htmlAposInv := c.get("/")
+	contem(t, daOnda(t, htmlAposInv, ligada.onda.ID), "laptop · online")
+
+	// S4: pedido autenticado 409 com X-Orq-Maquina inédita não cria máquina fantasma.
+	wInedita := c.f.faz(req{
+		metodo:  http.MethodPost,
+		caminho: api.RotaRPC + "Snapshot",
+		corpo:   `{"args":[false]}`,
+		cab: map[string]string{
+			"Authorization":      "Bearer " + tok.Token,
+			api.CabecalhoVersao:  strconv.Itoa(versaoAntiga),
+			api.CabecalhoMaquina: "chave-fantasma",
+			api.CabecalhoHost:    "fantasma",
+		},
+	})
+	if wInedita.Code != http.StatusConflict {
+		t.Fatalf("inédita esperava 409, veio %d", wInedita.Code)
+	}
+	_, htmlMaqFinal := c.get("/maquinas")
+	naoContem(t, htmlMaqFinal, "fantasma")
+}
+
+// S2: quando o servidor mantém Taiga e MRs frescos, eles não aparecem como vencidos na US nem
+// somem da situação mesmo com a máquina da onda offline; apenas o agente (Herdr) fica vencido.
+func TestCentralNaoVenceMReTaigaAtualizadosPeloServidorEmMaquinaOffline(t *testing.T) {
+	c := vazia(t, false)
+	m := naMaquina(c, "ana", "servidor", "projb", 2, false)
+	mrURL := "https://github.com/BasisTI/orq/pull/63"
+	_, _, err := c.st.AdicionarMR(m.ctx, nil, m.u, mrURL)
+	c.ok(err)
+	// Servidor atualiza MR e Taiga agora (dentro do TTL), enquanto a máquina segue offline.
+	c.ok(c.st.GravarMR(c.ctx, mrURL, central.ValorMR{Estado: "aberta", Pipeline: "falhou", Aprovacao: "pendente"}, nil))
+	c.taiga(refs.US{Projeto: "projb", Ref: 2}, "US fresca", "In progress")
+
+	// Simula que o Herdr da máquina offline parou há 10 min.
+	agora := c.st.Now
+	c.st.Now = func() time.Time { return agora().Add(-10 * time.Minute) }
+	c.ok(c.st.GravarCache(m.ctx, central.FonteHerdr, "", central.SessaoHerdr{
+		Panes:      map[string]central.PaneHerdr{"wSEGREDO:p1": {Status: "working", WorkspaceID: "wsSEGREDO"}},
+		Workspaces: map[string]central.WorkspaceHerdr{},
+	}, nil))
+	c.st.Now = agora
+
+	_, html := c.get("/")
+
+	// Situação mostra o pipeline falhando (dados frescos) e avisa da máquina offline.
+	_, resto, ok := strings.Cut(html, `id="situacao"`)
+	if !ok {
+		t.Fatalf("sem situação: %s", html)
+	}
+	situacao, _, _ := strings.Cut(resto, "</section>")
+	contem(t, situacao, "1 pipeline falhou", "1 onda em máquina offline")
+
+	// Na US: bloco us-taiga e linha da MR não exibem "vencido", mas a barra do agente sim.
+	onda := daOnda(t, html, m.onda.ID)
+	_, restoTaiga, ok := strings.Cut(onda, `id="us-projb-2-taiga"`)
+	if !ok {
+		t.Fatalf("sem us-taiga: %s", onda)
+	}
+	taigaHTML, _, _ := strings.Cut(restoTaiga, "</dd>")
+	naoContem(t, taigaHTML, "vencido")
+
+	rowMR := linhaMR(t, html)
+	naoContem(t, rowMR, "vencido")
+	contem(t, onda, "vencido") // o agente (Herdr) continua vencido
 }

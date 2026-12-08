@@ -61,10 +61,10 @@ O Herdr e os avisos a coordenadores seguem com o orq daemon, na máquina de quem
 Opcionalmente, o servidor pode enriquecer MRs (GitLab/GitHub) e Taiga diretamente via HTTP
 quando configurado com tokens de leitura:
 
-  ORQ_GITLAB_TOKEN         token de leitura do GitLab (PRIVATE-TOKEN)
-  ORQ_GITLAB_URL           URL base do GitLab (opcional; restringe o envio do token ao host)
-  ORQ_GITHUB_TOKEN         token de leitura do GitHub (Bearer)
-  ORQ_GITHUB_API_URL       URL base da API REST do GitHub (opcional; padrão https://api.github.com)
+  ORQ_GITLAB_URL           URL base do GitLab (definido junto com ORQ_GITLAB_TOKEN)
+  ORQ_GITLAB_TOKEN         token de leitura do GitLab (PRIVATE-TOKEN, enviado só ao host de ORQ_GITLAB_URL)
+  ORQ_GITHUB_TOKEN         token de leitura do GitHub (Bearer, enviado só para PRs de github.com)
+  ORQ_GITHUB_API_URL       URL base da API REST/GraphQL do GitHub (opcional; padrão https://api.github.com)
   ORQ_TAIGA_URL            URL base do Taiga (ex. https://agile.basis.com.br)
   ORQ_TAIGA_TOKEN          token de leitura do Taiga (definido junto com ORQ_TAIGA_URL)
   ORQ_TAIGA_AUTH_TIPO      tipo do cabeçalho Authorization do Taiga (opcional; padrão Bearer)
