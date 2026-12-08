@@ -308,6 +308,49 @@ type OndaVista struct {
 // MaxProg é o máximo do <progress>: nunca zero, para a onda sem US não dar um elemento inválido.
 func (o OndaVista) MaxProg() int { return max(o.Total, 1) }
 
+// ProgPct é o percentual inteiro de US prontas (0 a 100).
+func (o OndaVista) ProgPct() int {
+	if o.Total <= 0 {
+		return 0
+	}
+	return (o.Feitas * 100) / o.Total
+}
+
+// ProgCls escolhe a classe visual da barra de progresso conforme o avanço da onda.
+func (o OndaVista) ProgCls() string {
+	if o.Total > 0 && o.Feitas >= o.Total {
+		return "prog-ok"
+	}
+	if o.Feitas == 0 {
+		return "prog-zero"
+	}
+	return ""
+}
+
+// AtencaoCls devolve a classe semântica do filete lateral de atenção da barra da onda.
+func (o OndaVista) AtencaoCls() string {
+	switch {
+	case o.Esperam > 0:
+		return "aviso"
+	case o.falhando > 0:
+		return "erro"
+	case o.prontas > 0:
+		return "info"
+	case o.Concluida:
+		return "ok"
+	default:
+		return "none"
+	}
+}
+
+// LimiteCls diferencia visualmente ondas autorizadas até merge das demais.
+func (o OndaVista) LimiteCls() string {
+	if strings.HasPrefix(o.Limite, "até merge") {
+		return "merge"
+	}
+	return "mr"
+}
+
 // FonteVista é uma linha de "Idade dos dados".
 type FonteVista struct {
 	Nome, Idade, Erro string
