@@ -170,6 +170,37 @@ func TestNavegadorSobAPoliticaDeSeguranca(t *testing.T) {
 			t.Error(p)
 		}
 	})
+
+	// S2 (orq #129): nome completo longo do Keycloak em 390 px não pode transbordar nem criar rolagem horizontal.
+	t.Run("DonoLongo390", func(t *testing.T) {
+		dl := abrirStore(t)
+		ctx := context.Background()
+		base := servirNoNavegador(t, dl, nil)
+		// servirNoNavegador chama autenticar -> GarantirUsuario("ana", "ana"); atualizamos o nome depois.
+		u, err := dl.GarantirUsuario(ctx, "ana", "Francisco José de Albuquerque Nascimento Filho")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctxU := central.ComMaquina(central.ComUsuario(ctx, u), central.MaquinaLocal{Chave: "chave-dl", Hostname: "estacao-desenvolvimento-basis-01"})
+		if _, err := dl.PulsarMaquina(ctxU); err != nil {
+			t.Fatal(err)
+		}
+		co, err := dl.RegistrarCoord(ctxU, central.Registro{Nome: "aurora", Pane: "wA:p1", Projeto: "catalogo"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		us := refsUS("catalogo", 410)
+		if _, err := dl.CriarOnda(ctxU, co, central.NovaOnda{Titulo: "Onda com nome de usuário completo longo no Keycloak", US: []refs.US{us}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dl.RegistrarPendencia(ctxU, central.NovaPendencia{US: us, Tipo: "duvida", Titulo: "Verificar quebra de selo com nome longo em celular", Autor: "worker", Detalhe: "## Contexto\nDetalhe.", Slug: "dl", Hash: "hdl"}); err != nil {
+			t.Fatal(err)
+		}
+		r := rodarNode(t, append(env, "ORQ_CAPTURA_PREFIXO=dono-longo-"), "navegador.mjs", base, "/pendencias", "/p/catalogo/410/1")
+		for _, p := range r.Problemas {
+			t.Error(p)
+		}
+	})
 }
 
 // controle é o canal de teste que muda o banco enquanto o navegador está aberto (o navegador

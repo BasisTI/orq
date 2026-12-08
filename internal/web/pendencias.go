@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"html"
 	"html/template"
 	"io"
@@ -64,6 +65,27 @@ type pendenciasPagina struct {
 	Abas []Aba
 }
 
+// completarOndas preenche, via VerOnda pontual e deduplicado, as ondas de pendências que não
+// vieram no snapshot de ondas abertas (ex.: pendência aberta em onda encerrada).
+func (s *Servidor) completarOndas(ctx context.Context, ondas map[int64]infoOnda, pends ...central.Pendencia) {
+	if ondas == nil {
+		return
+	}
+	tentadas := map[int64]bool{}
+	for _, p := range pends {
+		if p.OndaID <= 0 {
+			continue
+		}
+		if _, ok := ondas[p.OndaID]; ok || tentadas[p.OndaID] {
+			continue
+		}
+		tentadas[p.OndaID] = true
+		if o, err := s.fonte().VerOnda(ctx, p.OndaID); err == nil {
+			ondas[p.OndaID] = infoOndaDe(o)
+		}
+	}
+}
+
 // pendencias atende /pendencias: a aba Pendências, com o filtro em cascata na URL. Com HX-Request
 // devolve só o #pend-conteudo; com HX-History-Restore-Request, a página inteira.
 func (s *Servidor) pendencias(w http.ResponseWriter, r *http.Request) {
@@ -72,7 +94,9 @@ func (s *Servidor) pendencias(w http.ResponseWriter, r *http.Request) {
 		s.falha(w, r, err, "/")
 		return
 	}
-	v := vistaPendencias(snap, s.agora(), filtroDe(r.URL.Query()), ehGerente(r))
+	ondas := infosOndasDe(snap)
+	s.completarOndas(r.Context(), ondas, snap.PendenciasAbertas...)
+	v := vistaPendenciasComOndas(snap, s.agora(), filtroDe(r.URL.Query()), ehGerente(r), ondas)
 	w.Header().Add("Vary", "HX-Request, HX-History-Restore-Request")
 	if !ehFragmento(r) {
 		// Valor impossível na URL (onda encerrada, link velho, endereço à mão): a lista abre sem ele.
@@ -204,11 +228,12 @@ func (s *Servidor) corpo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := s.dadosCorpo(p, ref, r.URL.Query().Get("trocar") == "1")
-	var ondas map[int64]infoOnda
+	ondas := map[int64]infoOnda{}
 	var tons map[string]int
-	if snap, err := s.fonte().Snapshot(r.Context(), true); err == nil {
+	if snap, err := s.fonte().Snapshot(r.Context(), false); err == nil {
 		ondas, tons = infosOndasDe(snap), tonsDe(snap)
 	}
+	s.completarOndas(r.Context(), ondas, p)
 	d.Contexto = contextoPendDe(p, ondas, tons)
 	d.Spec, d.TemSpec = s.specDaValidacao(r, ref, p)
 	if d.TemSpec {
@@ -254,6 +279,11 @@ func (s *Servidor) respostaFragmento(w http.ResponseWriter, r *http.Request, p c
 	snap, err := s.fonte().Snapshot(r.Context(), false)
 	switch {
 	case err != nil:
+		if aba.Tipo == abaDePend {
+			ondas := map[int64]infoOnda{}
+			s.completarOndas(r.Context(), ondas, p)
+			d.Item.Contexto = contextoPendDe(p, ondas, nil)
+		}
 	case aba.Tipo == abaDeTodos || aba.Tipo == abaDeProjeto:
 		// Contagem do servidor, idempotente: serve também à troca de resposta.
 		c := vistaCentral(snap, agora, filtroDaAba(aba, ehGerente(r)))
@@ -275,8 +305,10 @@ func (s *Servidor) respostaFragmento(w http.ResponseWriter, r *http.Request, p c
 			}
 		}
 	case aba.Tipo == abaDePend:
-		d.Item.Contexto = contextoPendDe(p, infosOndasDe(snap), tonsDe(snap))
-		v := vistaPendencias(snap, agora, filtroDe(aba.Query), ehGerente(r))
+		ondas := infosOndasDe(snap)
+		s.completarOndas(r.Context(), ondas, p)
+		d.Item.Contexto = contextoPendDe(p, ondas, tonsDe(snap))
+		v := vistaPendenciasComOndas(snap, agora, filtroDe(aba.Query), ehGerente(r), ondas)
 		d.AbaPend = abaPendencias(v.Abas)
 		// Quem decide se o item muda de grupo é a página que fez o pedido (a composição que ela
 		// mandou), não o banco: a versão da resposta não diz em que grupo o item está na tela.

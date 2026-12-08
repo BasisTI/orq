@@ -205,17 +205,22 @@ type base struct {
 // comAbas põe a faixa de abas na base de uma página, lendo as contagens do snapshot. Sem
 // snapshot (banco ocupado) as abas saem sem contagem: a página não cai por causa delas.
 func (s *Servidor) comAbas(r *http.Request, b base, ativa string) base {
+	b, _, _ = s.comAbasSnap(r, b, ativa)
+	return b
+}
+
+func (s *Servidor) comAbasSnap(r *http.Request, b base, ativa string) (base, central.Snapshot, bool) {
 	snap, err := s.fonte().Snapshot(r.Context(), false)
 	if err != nil {
 		b.Abas = []Aba{
 			{Rotulo: "Todos", Href: "/", ID: "aba-n-todos", SemN: true, Atual: ativa == abaTodos},
 			{Rotulo: "Pendências", Href: "/pendencias", ID: "aba-n-pendencias", SemN: true, Atual: ativa == abaTabPendencias, Fim: true},
 		}
-		return b
+		return b, central.Snapshot{}, false
 	}
 	b.Abas = abasDe(snap, ativa)
 	b.Maquinas = topoMaquinas(snap.Maquinas, ehGerente(r))
-	return b
+	return b, snap, true
 }
 
 func (s *Servidor) pagina(w http.ResponseWriter, status int, nome string, dados any) {
@@ -371,6 +376,7 @@ func (s *Servidor) mostrar(w http.ResponseWriter, r *http.Request, status int, m
 		s.falha(w, r, err, "/")
 		return
 	}
+	b, snap, snapOK := s.comAbasSnap(r, base{Titulo: p.ID + " " + p.Texto, Usuario: usuarioDe(r)}, abaTabPendencias)
 	d := struct {
 		base
 		P                           central.Pendencia
@@ -396,13 +402,14 @@ func (s *Servidor) mostrar(w http.ResponseWriter, r *http.Request, status int, m
 		Href       string
 		AtualOpcao int
 		TextoAtual string
-	}{base: s.comAbas(r, base{Titulo: p.ID + " " + p.Texto, Usuario: usuarioDe(r)}, abaTabPendencias), P: p, USID: refs.Exibir(ref.US.Ref), Aberta: s.quando(p.AbertaEm), Acao: refs.RotaPendencia(ref.US.Projeto, ref.US.Ref, ref.Numero) + "/responder",
+	}{base: b, P: p, USID: refs.Exibir(ref.US.Ref), Aberta: s.quando(p.AbertaEm), Acao: refs.RotaPendencia(ref.US.Projeto, ref.US.Ref, ref.Numero) + "/responder",
 		Registrada: r.FormValue("registrada") == "1", Erro: msg, LimiteTexto: LimiteTexto, Href: refs.RotaPendencia(ref.US.Projeto, ref.US.Ref, ref.Numero)}
-	var ondas map[int64]infoOnda
+	ondas := map[int64]infoOnda{}
 	var tons map[string]int
-	if snap, err := s.fonte().Snapshot(ctx, true); err == nil {
+	if snapOK {
 		ondas, tons = infosOndasDe(snap), tonsDe(snap)
 	}
+	s.completarOndas(ctx, ondas, p)
 	d.Contexto = contextoPendDe(p, ondas, tons)
 	if p.Estado == central.EstadoRespondida {
 		d.Trocar, d.TextoAtual = true, derefStr(p.Resposta)

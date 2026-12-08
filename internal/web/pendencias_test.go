@@ -1,6 +1,8 @@
 package web
 
 import (
+	"context"
+	"errors"
 	stdhtml "html"
 	"net/http"
 	"net/http/httptest"
@@ -699,4 +701,131 @@ func TestPendenciasContextoListaDetalhesEOOB(t *testing.T) {
 	}
 	naoContem(t, vivoHTML, "A lista mudou")
 	contem(t, vivoHTML, `id="grupo-n-esp" hx-swap-oob="true">1<`, `id="grupo-n-resp" hx-swap-oob="true">1<`)
+}
+
+type fonteEspia struct {
+	Fonte
+	t               *testing.T
+	snapAbertas     int
+	verOndaChamadas int
+	falharSnapshot  bool
+}
+
+func (f *fonteEspia) Snapshot(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error) {
+	if incluirEncerradas {
+		f.t.Errorf("Snapshot(ctx, true) não deve ser chamado nas rotas de pendências")
+	}
+	f.snapAbertas++
+	if f.falharSnapshot {
+		return central.Snapshot{}, errors.New("falha simulada no snapshot")
+	}
+	return f.Fonte.Snapshot(ctx, incluirEncerradas)
+}
+
+func (f *fonteEspia) VerOnda(ctx context.Context, id int64) (central.Onda, error) {
+	f.verOndaChamadas++
+	return f.Fonte.VerOnda(ctx, id)
+}
+
+func TestPendenciaEmOndaEncerradaSemSnapshotCompleto(t *testing.T) {
+	c := vazia(t, false)
+	enc := naMaquina(c, "ana", "desk-enc", "faturamento", 99, true)
+	_, err := c.st.RegistrarPendencia(enc.ctx, central.NovaPendencia{
+		US: enc.u, Tipo: "duvida", Titulo: "Primeira pergunta", Autor: "worker", Detalhe: "## Contexto\nDetalhe 1.", Slug: "p1", Hash: "h1",
+	})
+	c.ok(err)
+	_, err = c.st.RegistrarPendencia(enc.ctx, central.NovaPendencia{
+		US: enc.u, Tipo: "autorizacao", Titulo: "Segunda pergunta", Autor: "worker", Detalhe: "## Contexto\nDetalhe 2.", Slug: "p2", Hash: "h2",
+	})
+	c.ok(err)
+	_, err = c.st.EncerrarOnda(enc.ctx, "", enc.onda.ID)
+	c.ok(err)
+
+	espia := &fonteEspia{Fonte: c.st, t: t}
+	c.f.srv.Leitura = espia
+	idEnc := strconv.FormatInt(enc.onda.ID, 10)
+
+	// 1. /pendencias deve preencher título, dono e máquina da onda encerrada com VerOnda deduplicado (1 chamada para 2 pendências).
+	code, html := c.get("/pendencias")
+	if code != 200 {
+		t.Fatalf("GET /pendencias = %d", code)
+	}
+	contem(t, html,
+		`faturamento</span>`,
+		`<a class="pend-onda" href="/onda/`+idEnc+`" title="Onda em desk-enc">#`+idEnc+`</a>`,
+		`<span class="selo selo-neutro selo-dono" title="dono da onda">ana</span>`,
+		`desk-enc · online`,
+	)
+	if espia.verOndaChamadas != 1 {
+		t.Errorf("GET /pendencias chamou VerOnda %d vezes, quer 1 (deduplicado)", espia.verOndaChamadas)
+	}
+
+	// 2. /p/<proj>/<ref>/<n>/corpo sem Snapshot(true).
+	espia.verOndaChamadas, espia.snapAbertas = 0, 0
+	w := c.f.hx("GET", "/p/faturamento/99/1/corpo", "/pendencias", "")
+	if w.Code != 200 {
+		t.Fatalf("GET corpo = %d", w.Code)
+	}
+	contem(t, corpo(w),
+		`faturamento</span>`,
+		`<span class="pend-meta-us">TG-99</span>`,
+		`<a class="pend-onda" href="/onda/`+idEnc+`">#`+idEnc+` · Onda em desk-enc</a>`,
+		`>ana</span>`,
+		`desk-enc · online`,
+	)
+	if espia.verOndaChamadas != 1 {
+		t.Errorf("GET corpo chamou VerOnda %d vezes, quer 1", espia.verOndaChamadas)
+	}
+
+	// 3. /p/<proj>/<ref>/<n> reaproveita o Snapshot(false) de comAbas (1 única chamada) e usa VerOnda pontual.
+	espia.verOndaChamadas, espia.snapAbertas = 0, 0
+	code, det := c.get("/p/faturamento/99/1")
+	if code != 200 {
+		t.Fatalf("GET detalhe = %d", code)
+	}
+	contem(t, det,
+		`faturamento</span>`,
+		`TG-99`,
+		`<dt>Onda</dt><dd><a class="pend-onda" href="/onda/`+idEnc+`">#`+idEnc+` · Onda em desk-enc</a></dd>`,
+		`<dt>Usuário</dt><dd><span class="selo selo-neutro selo-dono">ana</span></dd>`,
+		`<dt>Máquina</dt><dd>`, `desk-enc · online`,
+	)
+	if espia.snapAbertas != 1 {
+		t.Errorf("GET detalhe chamou Snapshot(false) %d vezes, quer 1", espia.snapAbertas)
+	}
+	if espia.verOndaChamadas != 1 {
+		t.Errorf("GET detalhe chamou VerOnda %d vezes, quer 1", espia.verOndaChamadas)
+	}
+
+	// 4. POST /p/.../responder com HX-Request em /pendencias preserva contexto da onda encerrada no OOB.
+	q := queryDaPagina(t, c, "/pendencias")
+	espia.verOndaChamadas = 0
+	w = c.f.hx("POST", "/p/faturamento/99/1/responder", "/pendencias", form(url.Values{"texto": {"ok"}, "comp": {q.Get("comp")}}))
+	if w.Code != 200 {
+		t.Fatalf("POST responder = %d", w.Code)
+	}
+	contem(t, corpo(w),
+		`hx-swap-oob="afterbegin:#lista-resp"`,
+		`faturamento</span>`,
+		`<a class="pend-onda" href="/onda/`+idEnc+`" title="Onda em desk-enc">#`+idEnc+`</a>`,
+		`>ana</span>`,
+		`desk-enc · online`,
+	)
+	if espia.verOndaChamadas != 1 {
+		t.Errorf("POST responder chamou VerOnda %d vezes, quer 1", espia.verOndaChamadas)
+	}
+
+	// 5. Falha no Snapshot pós-POST em /pendencias ainda degrada preservando projeto e #ID (e VerOnda se responder).
+	espia.falharSnapshot = true
+	w = c.f.hx("POST", "/p/faturamento/99/2/responder", "/pendencias", form(url.Values{"opcao": {"1"}, "texto": {"ok 2"}}))
+	if w.Code != 200 {
+		t.Fatalf("POST responder com falha de snapshot = %d: %s", w.Code, corpo(w))
+	}
+	contem(t, corpo(w),
+		`class="pend-sum pend-sum-ctx"`,
+		`faturamento</span>`,
+		`<a class="pend-onda" href="/onda/`+idEnc+`" title="Onda em desk-enc">#`+idEnc+`</a>`,
+		`>ana</span>`,
+		`desk-enc · online`,
+	)
 }

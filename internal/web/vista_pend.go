@@ -33,15 +33,19 @@ type infoOnda struct {
 	maquina *MaqVista
 }
 
+func infoOndaDe(o central.Onda) infoOnda {
+	return infoOnda{
+		titulo:  o.Titulo,
+		dono:    nomeDono(o.Dono),
+		maquina: maqDaOnda(o),
+	}
+}
+
 func infosOndasDe(snap central.Snapshot) map[int64]infoOnda {
 	m := make(map[int64]infoOnda)
 	for _, co := range snap.Coordenadores {
 		for _, o := range co.Ondas {
-			m[o.ID] = infoOnda{
-				titulo:  o.Titulo,
-				dono:    nomeDono(o.Dono),
-				maquina: maqDaOnda(o),
-			}
+			m[o.ID] = infoOndaDe(o)
 		}
 	}
 	return m
@@ -324,6 +328,12 @@ func (p Pendencias) URL() string { return p.Filtro.URL() }
 
 // vistaPendencias monta a aba Pendências do snapshot. Função pura: não abre banco nem lê relógio.
 func vistaPendencias(snap central.Snapshot, agora time.Time, f FiltroPend, gerente bool) Pendencias {
+	return vistaPendenciasComOndas(snap, agora, f, gerente, nil)
+}
+
+// vistaPendenciasComOndas é como vistaPendencias, aceitando um mapa pré-populado de ondas (ex.:
+// incluindo ondas encerradas buscadas pontualmente via VerOnda para pendências ainda abertas).
+func vistaPendenciasComOndas(snap central.Snapshot, agora time.Time, f FiltroPend, gerente bool, ondas map[int64]infoOnda) Pendencias {
 	p := Pendencias{Cascata: opcoesCascata(snap, f, gerente)}
 	p.Abas = abasDe(snap, abaTabPendencias)
 	f = p.Filtro
@@ -332,7 +342,9 @@ func vistaPendencias(snap central.Snapshot, agora time.Time, f FiltroPend, geren
 	for _, o := range ondasDoDono(ondasAbertasDe(snap), f.Usuario) {
 		doUsuario[o.id] = true
 	}
-	ondas := infosOndasDe(snap)
+	if ondas == nil {
+		ondas = infosOndasDe(snap)
+	}
 	tons := tonsDe(snap)
 	for _, pe := range snap.PendenciasAbertas {
 		if pe.Estado != central.EstadoAberta && pe.Estado != central.EstadoRespondida {
