@@ -1,6 +1,25 @@
 package central
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// LimiteModelo é o tamanho máximo, em runas, do id do modelo e do esforço.
+const LimiteModelo = 80
+
+// validarModelo recusa modelo ou esforço vazio, com espaço, com caractere de controle ou acima de LimiteModelo.
+func validarModelo(nome string, v *string) error {
+	if v == nil {
+		return nil
+	}
+	if strings.TrimSpace(*v) == "" || temControle(*v) || strings.ContainsFunc(*v, unicode.IsSpace) || utf8.RuneCountInString(*v) > LimiteModelo {
+		return uso(fmt.Sprintf("%s inválido", nome), fmt.Sprintf("use uma palavra sem espaço nem caractere de controle, de até %d caracteres", LimiteModelo))
+	}
+	return nil
+}
 
 // FamiliaModelo é a marca de um modelo, derivada do prefixo do id (US #81).
 type FamiliaModelo struct {

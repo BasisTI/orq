@@ -729,10 +729,10 @@ func TestSnapshot(t *testing.T) {
 		{"raiz", m, "coordenadores,fontes,gerado_em,maquinas,pendencias_abertas,projetos,versao"},
 		{"fontes", m["fontes"], "herdr,mr,taiga"},
 		{"fonte", m["fontes"].(map[string]any)["mr"], "atualizado_em,consultado_em,erro"},
-		{"coordenador", coordJ, "herdr,nome,ondas,pane_id,projeto_padrao,registrado_em,workspace_id"},
+		{"coordenador", coordJ, "esforco,herdr,modelo,nome,ondas,pane_id,projeto_padrao,registrado_em,workspace_id"},
 		{"herdr", coordJ["herdr"], "agente,atualizado_em,erro,nome,referencia,status,workspace_id"},
-		{"onda", ondaJ, "autorizacao_ate,coordenador,criada_em,dono,encerrada_em,id,maquina,mensagens,nome,ordem,titulo,us"},
-		{"us", usJ, "atualizado_em,chave,depende_de,esforco,espera_motivo,herdr,id,modelo,mrs,onda_id,pane_id,papel,pendencias,posicao,projeto,ref,rodada,spec,status,taiga"},
+		{"onda", ondaJ, "autorizacao_ate,coordenador,criada_em,dono,encerrada_em,esforco,id,maquina,mensagens,modelo,nome,ordem,titulo,us"},
+		{"us", usJ, "atualizado_em,chave,depende_de,esforco,esforco_executor,esforco_revisor,espera_motivo,herdr,id,modelo,modelo_executor,modelo_revisor,mrs,onda_id,pane_id,papel,pendencias,posicao,projeto,ref,rodada,spec,status,taiga"},
 		{"taiga", usJ["taiga"], "atualizado_em,erro,status,titulo,url"},
 		{"pendencia", pendJ, "aberta,aberta_em,arquivo,arquivo_alterado,autor,avisada_em,chave,coordenador,estado,id,numero,onda_id,opcoes,pane_origem,resolvida_em,respondida_em,respondida_por,respondida_por_nome,resposta,resposta_opcao,resposta_versao,sem_coordenador,slug,tem_detalhe,texto,tipo,us"},
 	}

@@ -269,6 +269,8 @@ details[open] > summary .chev { rotate: 90deg; }
 .onda-sum > .chev { grid-area: chev; margin-top: .3rem; }
 .onda-titulo { grid-area: titulo; display: flex; gap: .5rem; align-items: baseline; min-width: 0; }
 .onda-coord { grid-area: coord; display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .75rem; min-width: 0; }
+.onda-modelo { display: inline-flex; max-width: 100%; min-width: 0; }
+.onda-modelo-meta { display: inline-flex; align-items: center; margin-left: .35rem; vertical-align: middle; }
 .onda-lim { grid-area: lim; font-size: .9rem; color: #2B3A48; white-space: nowrap; }
 .prog { grid-area: prog; display: inline-flex; align-items: center; gap: .5rem; font-size: .92rem; font-variant-numeric: tabular-nums; }
 .onda-sinais { grid-area: sinais; display: flex; flex-wrap: wrap; gap: .35rem; min-width: 0; }
@@ -329,15 +331,20 @@ details[open] > summary .chev { rotate: 90deg; }
 .us-espera .ic { flex: none; margin-top: .12rem; }
 .conta-wrap { grid-area: conta; justify-self: end; }
 /* modelo do pane: o texto fica na cor do tema; só o ícone da marca leva a cor da família (≥ 3:1 sobre o branco) */
-.modelo { display: inline-flex; align-items: center; gap: .3rem; font-size: .88rem; color: #2B3A48; white-space: nowrap; }
-.modelo .marca { width: 1.05em; height: 1.05em; vertical-align: 0; }
+.modelo { display: inline-flex; align-items: center; gap: .3rem; font-size: .88rem; color: #2B3A48; white-space: nowrap; max-width: 100%; min-width: 0; }
+.modelo .marca { width: 1.05em; height: 1.05em; vertical-align: 0; flex: none; }
+.modelo-txt { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.modelo-papel { display: inline-flex; align-items: center; gap: .25rem; max-width: 100%; min-width: 0; }
+.us-modelos { display: flex; flex-direction: column; gap: .2rem; }
+.us-modelo-linha { display: inline-flex; align-items: center; gap: .35rem; flex-wrap: wrap; }
+.us-modelo-linha .rot { font-weight: 400; }
 .modelo-claude .marca { color: #B5532F; }
 .modelo-gpt .marca { color: #0B7D62; }
 .modelo-deepseek .marca { color: #3F5BE8; }
 .modelo-glm .marca { color: #2F4FD0; }
 .modelo-kimi .marca { color: #0A6AD6; }
 .modelo-gemini .marca { color: #6F55A8; }
-.us-selos, .us-mrs { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .6rem; }
+.us-selos, .us-mrs { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .6rem; min-width: 0; }
 .us-id { font-family: var(--font-display); font-size: .92rem; margin-right: .25rem; color: var(--color-secondary); }
 .mr-res { display: inline-flex; gap: .3rem; align-items: center; font-size: .9rem; }
 @media (min-width: 1100px) {

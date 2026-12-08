@@ -78,3 +78,143 @@ func TestStatusRecusaModeloInvalido(t *testing.T) {
 		t.Fatalf("US mudou: %+v", u)
 	}
 }
+
+func TestModelosSeparadosCoordenadorExecutorERevisor(t *testing.T) {
+	s := novoStore(t)
+	ctx := context.Background()
+
+	// Coordenador registrado com modelo e esforço.
+	a, err := s.RegistrarCoord(ctx, Registro{Nome: "a", Pane: "w1:p1", Projeto: "proj", Modelo: "claude-opus-4-6", Esforco: "high"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Modelo == nil || *a.Modelo != "claude-opus-4-6" || a.Esforco == nil || *a.Esforco != "high" {
+		t.Fatalf("coord = %+v", a)
+	}
+	// Onda sem --modelo herda o modelo do coordenador.
+	o1 := onda(t, s, a, NovaOnda{Titulo: "onda herdada", US: []refs.US{us(t, "1")}})
+	if o1.Modelo == nil || *o1.Modelo != "claude-opus-4-6" || o1.Esforco == nil || *o1.Esforco != "high" {
+		t.Fatalf("onda herdada = %+v", o1)
+	}
+	// Onda com --modelo próprio sobrescreve o do coordenador.
+	mOnda, eOnda := "gemini-4-neon-medium", "medium"
+	o2 := onda(t, s, a, NovaOnda{Titulo: "onda própria", Modelo: &mOnda, Esforco: &eOnda, US: []refs.US{us(t, "2")}})
+	if o2.Modelo == nil || *o2.Modelo != mOnda || o2.Esforco == nil || *o2.Esforco != eOnda {
+		t.Fatalf("onda própria = %+v", o2)
+	}
+
+	// Executor em exec grava modelo_executor e esforco_executor.
+	mExec, eExec := "claude-sonnet-5-5", "medium"
+	u, alterada, err := s.AtualizarStatus(ctx, &a, us(t, "1"), MudancaStatus{Status: "exec", Modelo: &mExec, Esforco: &eExec})
+	if err != nil || !alterada {
+		t.Fatalf("exec = %v, %v", alterada, err)
+	}
+	if u.ModeloExecutor == nil || *u.ModeloExecutor != mExec || u.EsforcoExecutor == nil || *u.EsforcoExecutor != eExec || u.ModeloRevisor != nil {
+		t.Fatalf("após exec = %+v", u)
+	}
+
+	// Revisor em rev grava modelo_revisor sem apagar modelo_executor nem herdar esforco_executor.
+	mRev := "gpt-5.5"
+	u, alterada, err = s.AtualizarStatus(ctx, &a, us(t, "1"), MudancaStatus{Status: "rev", Modelo: &mRev})
+	if err != nil || !alterada {
+		t.Fatalf("rev = %v, %v", alterada, err)
+	}
+	if u.ModeloExecutor == nil || *u.ModeloExecutor != mExec || u.EsforcoExecutor == nil || *u.EsforcoExecutor != eExec {
+		t.Fatalf("executor foi sobrescrito: %+v", u)
+	}
+	if u.ModeloRevisor == nil || *u.ModeloRevisor != mRev || u.EsforcoRevisor != nil {
+		t.Fatalf("revisor incorreto: %+v", u)
+	}
+
+	// Revisor com o mesmo modelo do executor ainda grava modelo_revisor.
+	_, _, err = s.AtualizarStatus(ctx, &a, us(t, "2"), MudancaStatus{Status: "exec", Modelo: &mRev})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u2, alterada, err := s.AtualizarStatus(ctx, &a, us(t, "2"), MudancaStatus{Status: "rev", Modelo: &mRev})
+	if err != nil || !alterada || u2.ModeloExecutor == nil || *u2.ModeloExecutor != mRev || u2.ModeloRevisor == nil || *u2.ModeloRevisor != mRev {
+		t.Fatalf("mesmo modelo exec/rev = %+v, %v, %v", u2, alterada, err)
+	}
+
+	// Snapshot traz tudo.
+	snap, err := s.Snapshot(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotCoord := snap.Coordenadores[0]
+	if gotCoord.Modelo == nil || *gotCoord.Modelo != "claude-opus-4-6" {
+		t.Fatalf("snapshot coord = %+v", gotCoord)
+	}
+	gotUS := gotCoord.Ondas[0].US[0]
+	if gotUS.ModeloExecutor == nil || *gotUS.ModeloExecutor != mExec || gotUS.ModeloRevisor == nil || *gotUS.ModeloRevisor != mRev {
+		t.Fatalf("snapshot us = %+v", gotUS)
+	}
+}
+
+func TestTransicaoPreservaExecutorLegadoSemColunaPapel(t *testing.T) {
+	s := novoStore(t)
+	ctx := context.Background()
+	a := coord(t, s, "a", "w1:p1", "proj")
+	onda(t, s, a, NovaOnda{Titulo: "o", US: []refs.US{us(t, "1")}})
+	// Simula US legada em exec apenas com modelo/esforco (sem modelo_executor preenchido).
+	cru(t, s, `UPDATE us SET status = 'exec', papel = 'implementacao', modelo = 'claude-sonnet-5-5', esforco = 'medium', modelo_executor = NULL, esforco_executor = NULL WHERE projeto = 'proj' AND ref = 1`)
+
+	mRev := "gpt-5.5"
+	u, alterada, err := s.AtualizarStatus(ctx, &a, us(t, "1"), MudancaStatus{Status: "rev", Modelo: &mRev})
+	if err != nil || !alterada {
+		t.Fatalf("rev = %v, %v", alterada, err)
+	}
+	if u.ModeloExecutor == nil || *u.ModeloExecutor != "claude-sonnet-5-5" || u.EsforcoExecutor == nil || *u.EsforcoExecutor != "medium" {
+		t.Fatalf("executor legado não preservado: %+v", u)
+	}
+	if u.ModeloRevisor == nil || *u.ModeloRevisor != mRev || u.EsforcoRevisor != nil {
+		t.Fatalf("revisor incorreto: %+v", u)
+	}
+}
+
+// Alternar status sem informar modelo na etapa intermediária não pode atribuir o modelo do
+// papel anterior ao papel oposto em nenhum dos dois sentidos (achado da revisão r2).
+func TestEtapaIntermediariaSemModeloNaoAtribuiOutroPapel(t *testing.T) {
+	s := novoStore(t)
+	ctx := context.Background()
+	a := coord(t, s, "a", "w1:p1", "proj")
+	onda(t, s, a, NovaOnda{Titulo: "o", US: []refs.US{us(t, "1"), us(t, "2")}})
+
+	m1, e1, m2 := "claude-sonnet-5-5", "medium", "gpt-5.5"
+
+	// Sentido 1: exec --modelo A --esforco E -> rev -> exec --modelo B (revisor continua nulo).
+	if _, _, err := s.AtualizarStatus(ctx, &a, us(t, "1"), MudancaStatus{Status: "exec", Modelo: &m1, Esforco: &e1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AtualizarStatus(ctx, &a, us(t, "1"), MudancaStatus{Status: "rev"}); err != nil {
+		t.Fatal(err)
+	}
+	u1, _, err := s.AtualizarStatus(ctx, &a, us(t, "1"), MudancaStatus{Status: "exec", Modelo: &m2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u1.ModeloExecutor == nil || *u1.ModeloExecutor != m2 {
+		t.Fatalf("u1 executor = %v, queria %s", u1.ModeloExecutor, m2)
+	}
+	if u1.ModeloRevisor != nil || u1.EsforcoRevisor != nil {
+		t.Fatalf("u1 revisor devia ficar nulo: modelo=%v esforco=%v", u1.ModeloRevisor, u1.EsforcoRevisor)
+	}
+
+	// Sentido 2: rev --modelo A --esforco E -> exec -> rev --modelo B (executor continua nulo).
+	if _, _, err := s.AtualizarStatus(ctx, &a, us(t, "2"), MudancaStatus{Status: "rev", Modelo: &m1, Esforco: &e1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AtualizarStatus(ctx, &a, us(t, "2"), MudancaStatus{Status: "exec"}); err != nil {
+		t.Fatal(err)
+	}
+	u2, _, err := s.AtualizarStatus(ctx, &a, us(t, "2"), MudancaStatus{Status: "rev", Modelo: &m2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u2.ModeloRevisor == nil || *u2.ModeloRevisor != m2 {
+		t.Fatalf("u2 revisor = %v, queria %s", u2.ModeloRevisor, m2)
+	}
+	if u2.ModeloExecutor != nil || u2.EsforcoExecutor != nil {
+		t.Fatalf("u2 executor devia ficar nulo: modelo=%v esforco=%v", u2.ModeloExecutor, u2.EsforcoExecutor)
+	}
+}

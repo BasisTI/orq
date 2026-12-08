@@ -123,3 +123,27 @@ func TestModeloLongoNaoEliminaColunas(t *testing.T) {
 		}
 	}
 }
+
+func TestModelosCoordenadorExecutorERevisorNoTUI(t *testing.T) {
+	s := snapshot()
+	s.Coordenadores[0].Ondas[0].Modelo = ptr("claude-opus-4-6")
+	s.Coordenadores[0].Ondas[0].Esforco = ptr("high")
+	us := s.Coordenadores[0].Ondas[0].US
+	us[0].ModeloExecutor = ptr("gemini-4-neon-medium")
+	us[0].EsforcoExecutor = ptr("medium")
+	us[0].ModeloRevisor = ptr("gpt-5.5")
+
+	op := Opcoes{Coord: "convey", Largura: 140, Agora: agora}
+	tela := cores.Desenhar(s, op)
+	plano := strings.Join(planas(tela), "\n")
+	for _, quer := range []string{"[C] opus-4-6 high", "exec [G] gemini-4-neon-medium medium", "rev [O] gpt-5.5"} {
+		if !strings.Contains(plano, quer) {
+			t.Errorf("falta %q na tela:\n%s", quer, plano)
+		}
+	}
+	for i, ln := range tela.Linhas {
+		if w := ansi.StringWidth(ln.Texto); w > op.Largura {
+			t.Errorf("linha %d excedeu largura %d (%d)", i, op.Largura, w)
+		}
+	}
+}

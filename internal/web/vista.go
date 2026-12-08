@@ -73,18 +73,18 @@ type ModeloVista struct {
 	Title   string // "Claude · claude-fable-5-2 · esforço medium"
 }
 
-// modeloDe monta o selo do modelo; sem modelo registrado devolve o valor zero (nada na tela).
-func modeloDe(u central.US) ModeloVista {
-	if u.Modelo == nil || *u.Modelo == "" {
+// modeloDePar monta o selo de um modelo e esforço; sem modelo devolve o valor zero (nada na tela).
+func modeloDePar(modelo, esforco *string) ModeloVista {
+	if modelo == nil || *modelo == "" {
 		return ModeloVista{}
 	}
-	m := ModeloVista{Texto: central.RotuloModelo(*u.Modelo, u.Esforco), Title: "modelo: " + *u.Modelo}
-	if f, ok := central.FamiliaDe(*u.Modelo); ok {
+	m := ModeloVista{Texto: central.RotuloModelo(*modelo, esforco), Title: "modelo: " + *modelo}
+	if f, ok := central.FamiliaDe(*modelo); ok {
 		m.Familia = f.Chave
-		m.Title = f.Nome + " · " + *u.Modelo
+		m.Title = f.Nome + " · " + *modelo
 	}
-	if u.Esforco != nil && *u.Esforco != "" {
-		m.Title += " · esforço " + *u.Esforco
+	if esforco != nil && *esforco != "" {
+		m.Title += " · esforço " + *esforco
 	}
 	return m
 }
@@ -181,7 +181,9 @@ type USVista struct {
 	ID, Anchor, Titulo string
 	Status             Selo
 	Agente             AgenteVista
-	Modelo             ModeloVista
+	Modelo             ModeloVista // legado: preenchido só quando nem executor nem revisor têm modelo
+	ModeloExecutor     ModeloVista
+	ModeloRevisor      ModeloVista
 	Spec               SpecVista
 	Espera             string // motivo da espera da US; vazio sem motivo
 	TaigaStatus        string
@@ -202,6 +204,16 @@ type USVista struct {
 	Oob                bool
 	// PendMuda é o que o /vivo muda na lista de pendências da US em relação ao que a página tem.
 	PendMuda []PendMuda
+}
+
+// TemModelos diz se a US tem algum modelo registrado (executor, revisor ou legado).
+func (u USVista) TemModelos() bool {
+	return u.ModeloExecutor.Texto != "" || u.ModeloRevisor.Texto != "" || u.Modelo.Texto != ""
+}
+
+// TemDoisModelos diz se a US tem tanto executor quanto revisor registrados.
+func (u USVista) TemDoisModelos() bool {
+	return u.ModeloExecutor.Texto != "" && u.ModeloRevisor.Texto != ""
 }
 
 // EpicoVista é um épico no resumo da onda: o número e, se o Taiga deu a URL, o link.
@@ -273,6 +285,7 @@ type OndaVista struct {
 	Anchor, BarraID          string
 	Titulo                   string
 	Coordenador              string
+	Modelo                   ModeloVista
 	Projetos                 []ProjetoTag
 	Limite                   string // "até mr-pronta · estrita"
 	Href                     string // diário
@@ -583,6 +596,7 @@ func vistaOnda(o central.Onda, esperam int, tons map[string]int, agora time.Time
 	ov := OndaVista{
 		Dono: nomeDono(o.Dono), Maquina: maqDaOnda(o),
 		ID: o.ID, Anchor: "onda-" + id, BarraID: "onda-" + id + "-barra", Titulo: o.Titulo, Coordenador: o.Coordenador,
+		Modelo: modeloDePar(o.Modelo, o.Esforco),
 		Limite: "até " + o.AutorizacaoAte + " · " + o.Ordem, Href: "/onda/" + id, Total: len(o.US), Esperam: esperam,
 		Msgs: vistaMsgs(o.Mensagens), MsgsQtd: len(o.Mensagens), LimiteMsg: LimiteTexto,
 	}
@@ -688,9 +702,16 @@ func (u *USVista) vencer() {
 }
 
 func vistaUS(u central.US, merge bool, tons map[string]int, nomes map[string]string, agora time.Time) USVista {
+	modExec := modeloDePar(u.ModeloExecutor, u.EsforcoExecutor)
+	modRev := modeloDePar(u.ModeloRevisor, u.EsforcoRevisor)
+	var modLegado ModeloVista
+	if modExec.Texto == "" && modRev.Texto == "" {
+		modLegado = modeloDePar(u.Modelo, u.Esforco)
+	}
 	uv := USVista{
 		ID: u.ID, Anchor: "us-" + u.Projeto + "-" + strconv.Itoa(u.Ref), Projeto: ProjetoTag{Slug: u.Projeto, Tom: tons[u.Projeto]},
-		Agente: agenteDe(u.Herdr, agora), Modelo: modeloDe(u), Spec: vistaSpec(u.Spec, agora, refs.RotaSpec(u.Projeto, u.Ref)), Espera: esperaDe(u), SemMRs: len(u.MRs) == 0, MRsQtd: len(u.MRs),
+		Agente: agenteDe(u.Herdr, agora), Modelo: modLegado, ModeloExecutor: modExec, ModeloRevisor: modRev,
+		Spec: vistaSpec(u.Spec, agora, refs.RotaSpec(u.Projeto, u.Ref)), Espera: esperaDe(u), SemMRs: len(u.MRs) == 0, MRsQtd: len(u.MRs),
 	}
 	if s, ok := statusUS[u.Status]; ok {
 		uv.Status = s
