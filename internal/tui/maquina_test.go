@@ -48,3 +48,21 @@ func TestFaixaMostraAMaquina(t *testing.T) {
 		}
 	}
 }
+
+func TestFaixaMostraMotivoOffline(t *testing.T) {
+	s := snapshot()
+	motivoAPI := central.MotivoOfflineAPIDesatualizada
+	vCli, vSrv := 4, 6
+	m := central.Maquina{ID: 1, Nome: "laptop", Online: false, MotivoOffline: &motivoAPI, APICliente: &vCli, APIServidor: &vSrv}
+	s.Coordenadores[0].Ondas[0].Maquina = &m
+	texto := strings.Join(planas(cores.Desenhar(s, Opcoes{Coord: "convey", Largura: 120, Agora: agora})), "\n")
+	if !strings.Contains(texto, "offline · API v4 ≠ v6, vencido") {
+		t.Fatalf("faixa sem motivo de API:\n%s", texto)
+	}
+	motivoTimeout := central.MotivoOfflineTimeout
+	m.MotivoOffline, m.APICliente, m.APIServidor = &motivoTimeout, nil, nil
+	texto = strings.Join(planas(cores.Desenhar(s, Opcoes{Coord: "convey", Largura: 120, Agora: agora})), "\n")
+	if !strings.Contains(texto, "offline · timeout, vencido") {
+		t.Fatalf("faixa sem motivo de timeout:\n%s", texto)
+	}
+}

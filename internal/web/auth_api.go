@@ -50,20 +50,12 @@ func (s *Servidor) falhaAutenticacao(w http.ResponseWriter, r *http.Request, err
 	}
 }
 
-// autenticarAPI exige o Bearer: um token de máquina ou o token de acesso do Keycloak. O cookie de
-// sessão não vale aqui.
-func (s *Servidor) autenticarAPI(w http.ResponseWriter, r *http.Request, next http.Handler) {
-	// Um orq de outra versão da API precisa saber disso antes de saber que falta credencial: é o
-	// que leva o daemon antigo a sair pedindo o upgrade.
-	if (strings.HasPrefix(r.URL.Path, api.RotaRPC) || r.URL.Path == api.RotaAcoes) && !api.ConferirVersao(w, r) {
-		return
-	}
+// autenticarBearer valida o Bearer da API sem responder nada ao cliente.
+func (s *Servidor) autenticarBearer(r *http.Request) (central.Usuario, bool, error) {
 	tipo, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
 	token = strings.TrimSpace(token)
 	if !strings.EqualFold(tipo, "Bearer") || token == "" {
-		w.Header().Set("WWW-Authenticate", "Bearer")
-		api.EscreverErro(w, http.StatusUnauthorized, semCredencial("pedido sem credencial"))
-		return
+		return central.Usuario{}, false, nil
 	}
 	var u central.Usuario
 	var err error
@@ -75,6 +67,45 @@ func (s *Servidor) autenticarAPI(w http.ResponseWriter, r *http.Request, next ht
 			u, err = s.St.GarantirUsuario(r.Context(), id.ID, id.Nome)
 			u.Gerente = id.Gerente
 		}
+	}
+	return u, true, err
+}
+
+// registrarAPIDesatualizada anota o motivo na máquina quando um cliente autenticado fala uma
+// versão antiga da API. Falha de autenticação ou de escrita é ignorada: o cliente continua
+// recebendo cliente_desatualizado e nenhum token vai ao log.
+func (s *Servidor) registrarAPIDesatualizada(r *http.Request, versaoCliente int) {
+	if r.Header.Get(api.CabecalhoMaquina) == "" {
+		return
+	}
+	u, tem, err := s.autenticarBearer(r)
+	if !tem || err != nil {
+		return
+	}
+	ctx := api.ComMaquina(comQuem(r, u))
+	if err := s.St.RegistrarAPIDesatualizada(ctx, versaoCliente, api.Versao); err != nil && s.Log != nil {
+		s.Log("web: api: registrar api desatualizada: %s", output.AsError(err).Code)
+	}
+}
+
+// autenticarAPI exige o Bearer: um token de máquina ou o token de acesso do Keycloak. O cookie de
+// sessão não vale aqui.
+func (s *Servidor) autenticarAPI(w http.ResponseWriter, r *http.Request, next http.Handler) {
+	// Um orq de outra versão da API precisa saber disso antes de saber que falta credencial: é o
+	// que leva o daemon antigo a sair pedindo o upgrade.
+	if strings.HasPrefix(r.URL.Path, api.RotaRPC) || r.URL.Path == api.RotaAcoes {
+		if v, antiga := api.VersaoAntiga(r); antiga {
+			s.registrarAPIDesatualizada(r, v)
+		}
+		if !api.ConferirVersao(w, r) {
+			return
+		}
+	}
+	u, tem, err := s.autenticarBearer(r)
+	if !tem {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		api.EscreverErro(w, http.StatusUnauthorized, semCredencial("pedido sem credencial"))
+		return
 	}
 	if err != nil {
 		s.falhaAutenticacao(w, r, err)

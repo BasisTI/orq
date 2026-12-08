@@ -26,6 +26,7 @@
 - Ainda versão 1, US #58: entraram `maquinas` (raiz) e `Onda.maquina` (objeto ou nulo). Aditivo, `versao` não sobe. O que vem de uma onda com `maquina.online` falso (`herdr`, `taiga`, MRs e conferência da spec dela) é **velho**: quem desenha o marca vencido, qualquer que seja o `atualizado_em`. O Herdr é de cada máquina: o `herdr` da US é o da máquina da onda, e `pane_id`, `workspace_id` e `herdr` do coordenador são os do registro dele na máquina que pede (sem máquina, o mais recente). Um `pane_id` de onda com `maquina.esta` falso não é um pane desta máquina. O snapshot que o daemon e a limpeza leem traz só as ondas da máquina que pede. A migration 0017 declara leitor 17 e escritor 17.
 - Ainda versão 1, US #81: a `US` ganhou `modelo` e `esforco` (nulos até `orq us status --modelo/--esforco`). Aditivo; a migration 0007 só acrescenta colunas nulas e declara leitor 4 e escritor 5.
 - Ainda versão 1, US #128: `Coordenador` e `Onda` ganharam `modelo` e `esforco` (modelo do coordenador), e a `US` ganhou `modelo_executor`, `esforco_executor`, `modelo_revisor` e `esforco_revisor` para registrar separadamente o modelo do executor (`implementacao`) e do revisor (`revisao`) sem sobrescrever o anterior. Aditivo, `versao` não sobe; a migration 0019 acrescenta colunas nulas, preenche os novos campos de US a partir de `modelo`/`esforco` existentes e declara leitor 17 e escritor 19.
+- Ainda versão 1, US #130: `Maquina` ganhou `motivo_offline` (`"api_desatualizada"|"timeout"|null`), `api_cliente` (`int|null`) e `api_servidor` (`int|null`) para distinguir máquina offline por incompatibilidade de versão da API (precisa `orq upgrade`) de timeout de heartbeat. Aditivo, `versao` não sobe; a migration 0020 acrescenta colunas nulas na tabela `maquina` e declara leitor 17 e escritor 19.
 
 - Ainda versão 1, US #100: a `US` ganhou `espera_motivo` (texto curto ou nulo, até 200 caracteres; nulo até `orq us espera`). Aditivo, `versao` não sobe; a migration 0010 só acrescenta uma coluna nula e declara leitor 4 e escritor 5. O diário ganhou o evento `us.espera`. Sair de `wait` limpa o motivo.
 
@@ -74,10 +75,13 @@ Maquina {
   "nome": string,                          # o hostname no registro; troca com orq maquina renomear ou pela web
   "hostname": string,
   "dono": {"id": string, "nome": string},
-  "online": bool,                          # último heartbeat há menos de ORQ_OFFLINE_APOS (1 min)
+  "online": bool,                          # último heartbeat há menos de ORQ_OFFLINE_APOS (1 min) e sem erro recente de versão da API
   "ultimo_heartbeat": data|null,           # nulo sem heartbeat, ou depois da revogação do token dela
   "criada_em": data,
-  "esta": bool                             # é a máquina de quem pede
+  "esta": bool,                            # é a máquina de quem pede
+  "motivo_offline": "api_desatualizada"|"timeout"|null,  # nulo quando online
+  "api_cliente": int|null,                 # versão da API falada pelo cliente quando motivo_offline é "api_desatualizada"
+  "api_servidor": int|null                 # versão da API do servidor quando motivo_offline é "api_desatualizada"
 }
 
 ProjetoTom {                               # o TUI pinta o título da onda com paleta[indice % len(paleta)]

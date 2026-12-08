@@ -1,4 +1,4 @@
-{{define "maq-estado"}}<span class="selo selo-{{if .Online}}ok{{else}}aviso{{end}}">{{if .Online}}online{{else}}offline{{end}}</span>{{end}}
+{{define "maq-estado"}}<span class="selo selo-{{if .Online}}ok{{else}}aviso{{end}}"{{if .MotivoDetalhe}} title="{{.MotivoDetalhe}}"{{end}}>{{if .Online}}online{{else}}offline{{if .Motivo}} · {{.Motivo}}{{end}}{{end}}</span>{{end}}
 
 {{define "maq-n"}}<span class="maq-n" id="maq-n"{{if .Oob}} hx-swap-oob="true"{{end}}>{{.Online}}/{{.Total}}</span>{{end}}
 
@@ -9,11 +9,11 @@
 {{define "maq-topo"}}<details class="cab-maquinas"><summary class="btn btn-sm cab-link" title="máquinas online / registradas">{{template "ic" "maquina"}}<span class="maq-rot">Máquinas</span> {{template "maq-n" .}}</summary>
 <div class="maq-painel">{{template "maq-lista" .}}<p class="maq-mais"><a href="/maquinas">Ver e renomear</a></p></div></details>{{end}}
 
-{{define "selo-maquina"}}<span class="selo selo-{{if .Online}}ok{{else}}aviso{{end}} selo-maquina" title="máquina onde a onda executa">{{template "ic" "maquina"}}<i class="ponto-maq ponto-maq-{{if .Online}}on{{else}}off{{end}}" aria-hidden="true"></i>{{.Nome}} · {{if .Online}}online{{else}}offline{{end}}</span>{{end}}
+{{define "selo-maquina"}}<span class="selo selo-{{if .Online}}ok{{else}}aviso{{end}} selo-maquina" title="{{if .MotivoDetalhe}}máquina onde a onda executa ({{.MotivoDetalhe}}){{else}}máquina onde a onda executa{{end}}">{{template "ic" "maquina"}}<i class="ponto-maq ponto-maq-{{if .Online}}on{{else}}off{{end}}" aria-hidden="true"></i>{{.Nome}} · {{if .Online}}online{{else}}offline{{if .Motivo}} · {{.Motivo}}{{end}}{{end}}</span>{{end}}
 
 {{define "maquinas"}}{{template "topo" .}}
 <h1 class="t-pagina">Máquinas</h1>
 <p class="ordem-nota">Cada <code>orq daemon</code> registra a máquina dele. Sem sinal, ela fica offline e o que veio dela aparece vencido; as ações esperam a volta.</p>
-{{range .Lista}}{{if .Dono}}<h2 class="grupo-t">{{.Dono}}</h2>{{end}}<ul class="token-lista">{{range .Itens}}<li class="token-item"><span class="token-dados"><strong>{{.Nome}}</strong> {{template "maq-estado" .}}<span class="meta">{{.Visto}}</span></span>{{if .Minha}}<form class="maq-form" method="post" action="/maquinas/{{.ID}}/nome"><input type="text" name="nome" class="input input-bordered input-sm" maxlength="60" required value="{{.Nome}}" aria-label="Novo nome de {{.Nome}}"><button type="submit" class="btn btn-sm">Renomear</button></form>{{end}}</li>
+{{range .Lista}}{{if .Dono}}<h2 class="grupo-t">{{.Dono}}</h2>{{end}}<ul class="token-lista">{{range .Itens}}<li class="token-item"><span class="token-dados"><strong>{{.Nome}}</strong> {{template "maq-estado" .}}<span class="meta">{{.Visto}}{{if .MotivoNota}} · {{.MotivoNota}}{{end}}</span></span>{{if .Minha}}<form class="maq-form" method="post" action="/maquinas/{{.ID}}/nome"><input type="text" name="nome" class="input input-bordered input-sm" maxlength="60" required value="{{.Nome}}" aria-label="Novo nome de {{.Nome}}"><button type="submit" class="btn btn-sm">Renomear</button></form>{{end}}</li>
 {{end}}</ul>{{else}}<p class="vazio-linha vazio-caixa">Nenhuma máquina registrada.</p>{{end}}
 {{template "rodape" .}}{{end}}

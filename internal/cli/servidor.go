@@ -1,14 +1,17 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/enriquecer"
 	"github.com/BasisTI/orq/internal/oidc"
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/web"
@@ -54,13 +57,27 @@ ORQ_HEARTBEAT (15s) é de quanto em quanto tempo cada daemon dá sinal de vida e
 $XDG_RUNTIME_DIR/orq/web.sock). O TLS é de um proxy na frente: fora do loopback, só sobe com
 ORQ_URL_PUBLICA em https.
 
-Não consulta Herdr, forjas nem Taiga, e não avisa coordenadores: isso é do orq daemon, na máquina
-de quem usa, que mantém com este servidor uma conexão de saída.`,
+O Herdr e os avisos a coordenadores seguem com o orq daemon, na máquina de quem usa.
+Opcionalmente, o servidor pode enriquecer MRs (GitLab/GitHub) e Taiga diretamente via HTTP
+quando configurado com tokens de leitura:
+
+  ORQ_GITLAB_URL           URL base do GitLab (definido junto com ORQ_GITLAB_TOKEN)
+  ORQ_GITLAB_TOKEN         token de leitura do GitLab (PRIVATE-TOKEN, enviado só ao host de ORQ_GITLAB_URL)
+  ORQ_GITHUB_TOKEN         token de leitura do GitHub (Bearer, enviado só para PRs de github.com)
+  ORQ_GITHUB_API_URL       URL base da API REST/GraphQL do GitHub (opcional; padrão https://api.github.com)
+  ORQ_TAIGA_URL            URL base do Taiga (ex. https://agile.basis.com.br)
+  ORQ_TAIGA_TOKEN          token de leitura do Taiga (definido junto com ORQ_TAIGA_URL)
+  ORQ_TAIGA_AUTH_TIPO      tipo do cabeçalho Authorization do Taiga (opcional; padrão Bearer)
+  ORQ_ENRIQUECER_INTERVALO cadência do enriquecimento no servidor (opcional; padrão 30s, mínimo 5s)`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, parar := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer parar()
 			heartbeat, offline, err := central.TemposDoAmbiente(a.Env)
+			if err != nil {
+				return err
+			}
+			enrCfg, err := enriquecer.ConfigServidorDoAmbiente(a.Env)
 			if err != nil {
 				return err
 			}
@@ -95,6 +112,21 @@ de quem usa, que mantém com este servidor uma conexão de saída.`,
 				Central: &web.Servidor{St: st, Auth: auth, Porta: esc.Porta, Log: logw,
 					API: &web.InfoAPI{Versao: v, Commit: currentCommit(v)}},
 				Publico: &web.Publico{Fonte: st, Log: logw},
+			}
+			var wg sync.WaitGroup
+			enrCtx, pararEnr := context.WithCancel(ctx)
+			defer func() {
+				pararEnr()
+				wg.Wait()
+			}()
+			if enrCfg.Ativo() {
+				enr := &enriquecer.Servidor{St: st, Config: enrCfg, Log: logw}
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					enr.Rodar(enrCtx)
+				}()
+				logw("servidor: enriquecimento ativo para %s (intervalo %s)", enrCfg.DescricaoFontes(), enrCfg.Intervalo)
 			}
 			logw("servidor: escutando em %s", esc.Descricao)
 			return u.Servir(ctx, esc.Listener)

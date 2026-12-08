@@ -151,15 +151,17 @@ func TestVivoAtualizaAsMaquinas(t *testing.T) {
 	contem(t, corpo(w), `id="maq-lista" hx-swap-oob="true"`)
 }
 
-// O resumo do topo não anuncia como atual o pipeline nem a MR de uma máquina offline.
+// O resumo do topo não anuncia como atual o pipeline nem a MR vencidos de uma máquina offline.
 func TestSituacaoNaoContaMRDeMaquinaOffline(t *testing.T) {
 	c := vazia(t, false)
 	m := naMaquina(c, "ana", "servidor", "projb", 2, false)
 	url := "https://github.com/Exemplo/repo/pull/9"
 	_, _, err := c.st.AdicionarMR(m.ctx, nil, m.u, url)
 	c.ok(err)
-	falhou := "falhou"
-	c.ok(c.st.GravarMR(c.ctx, url, central.ValorMR{Estado: "aberta", Pipeline: falhou}, nil))
+	agora := c.st.Now
+	c.st.Now = func() time.Time { return agora().Add(-10 * time.Minute) }
+	c.ok(c.st.GravarMR(c.ctx, url, central.ValorMR{Estado: "aberta", Pipeline: "falhou"}, nil))
+	c.st.Now = agora
 	_, html := c.get("/")
 	_, resto, ok := strings.Cut(html, `id="situacao"`)
 	if !ok {

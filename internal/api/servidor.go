@@ -41,6 +41,20 @@ func (s *Servidor) logf(format string, args ...any) {
 	}
 }
 
+// VersaoAntiga devolve a versão informada pelo cliente quando ela é menor que a deste servidor
+// (caso cliente_desatualizado).
+func VersaoAntiga(r *http.Request) (int, bool) {
+	h := r.Header.Get(CabecalhoVersao)
+	if h == "" {
+		return 0, false
+	}
+	v, err := strconv.Atoi(h)
+	if err != nil || v < 1 || v >= Versao {
+		return 0, false
+	}
+	return v, true
+}
+
 // ConferirVersao recusa o pedido sem o cabeçalho (que um formulário de página não consegue pôr)
 // ou de outra versão da API.
 func ConferirVersao(w http.ResponseWriter, r *http.Request) bool {
@@ -66,7 +80,23 @@ func servidorDesatualizado(causa string) *output.Error {
 	return &output.Error{Code: "servidor_desatualizado", Cause: causa, Recovery: "atualize o orq do servidor e reinicie o orq servidor", Exit: output.ExitConflict}
 }
 
+func (s *Servidor) anotarAPIDesatualizada(r *http.Request) {
+	if s.St == nil {
+		return
+	}
+	v, antiga := VersaoAntiga(r)
+	if !antiga {
+		return
+	}
+	ctx := ComMaquina(r)
+	if _, ok := central.UsuarioDoContexto(ctx); !ok {
+		return
+	}
+	_ = s.St.RegistrarAPIDesatualizada(ctx, v, Versao)
+}
+
 func (s *Servidor) rpc(w http.ResponseWriter, r *http.Request) {
+	s.anotarAPIDesatualizada(r)
 	if !ConferirVersao(w, r) {
 		return
 	}
@@ -128,6 +158,7 @@ func (s *Servidor) rpc(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Servidor) acoes(w http.ResponseWriter, r *http.Request) {
+	s.anotarAPIDesatualizada(r)
 	if !ConferirVersao(w, r) {
 		return
 	}

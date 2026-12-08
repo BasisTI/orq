@@ -23,8 +23,8 @@ func apresentar(r *http.Request, m central.MaquinaLocal) {
 	r.Header.Set(CabecalhoHost, url.PathEscape(m.Hostname))
 }
 
-// comMaquina põe no contexto a máquina que o pedido apresenta.
-func comMaquina(r *http.Request) context.Context {
+// ComMaquina põe no contexto a máquina que o pedido apresenta.
+func ComMaquina(r *http.Request) context.Context {
 	chave := r.Header.Get(CabecalhoMaquina)
 	if chave == "" {
 		return r.Context()
@@ -35,3 +35,5 @@ func comMaquina(r *http.Request) context.Context {
 	}
 	return central.ComMaquina(r.Context(), central.MaquinaLocal{Chave: chave, Hostname: host})
 }
+
+func comMaquina(r *http.Request) context.Context { return ComMaquina(r) }
