@@ -16,6 +16,54 @@ import (
 	"github.com/BasisTI/orq/internal/refs"
 )
 
+// PendContexto identifica a origem de uma pendência: projeto (com tom), onda (#ID, título e link),
+// usuário/dono e máquina (quando disponíveis no snapshot).
+type PendContexto struct {
+	Projeto    ProjetoTag
+	OndaID     int64
+	OndaHref   string
+	OndaTitulo string
+	Dono       string
+	Maquina    *MaqVista
+}
+
+type infoOnda struct {
+	titulo  string
+	dono    string
+	maquina *MaqVista
+}
+
+func infosOndasDe(snap central.Snapshot) map[int64]infoOnda {
+	m := make(map[int64]infoOnda)
+	for _, co := range snap.Coordenadores {
+		for _, o := range co.Ondas {
+			m[o.ID] = infoOnda{
+				titulo:  o.Titulo,
+				dono:    nomeDono(o.Dono),
+				maquina: maqDaOnda(o),
+			}
+		}
+	}
+	return m
+}
+
+func contextoPendDe(p central.Pendencia, ondas map[int64]infoOnda, tons map[string]int) *PendContexto {
+	u := p.RefUS()
+	ctx := &PendContexto{
+		Projeto: ProjetoTag{Slug: u.Projeto, Tom: tons[u.Projeto]},
+		OndaID:  p.OndaID,
+	}
+	if p.OndaID > 0 {
+		ctx.OndaHref = "/onda/" + strconv.FormatInt(p.OndaID, 10)
+	}
+	if info, ok := ondas[p.OndaID]; ok {
+		ctx.OndaTitulo = info.titulo
+		ctx.Dono = info.dono
+		ctx.Maquina = info.maquina
+	}
+	return ctx
+}
+
 // PendItem é uma pendência como a Central a desenha: um <details> fechado, só com o resumo. O
 // corpo (contexto, opções, formulário) é buscado em CorpoHref na primeira abertura. O mesmo item
 // serve à US e à aba Pendências (spec §2.2 e §5.3).
@@ -25,6 +73,8 @@ type PendItem struct {
 	Estado                      string
 	Respondida, SemDetalhe      bool
 	SemCoordenador              bool
+	// Contexto traz projeto, onda, dono e máquina; preenchido na aba Pendências.
+	Contexto *PendContexto
 	// Nova marca o item que acabou de ser respondido: ele pisca uma vez.
 	Nova bool
 	// Oob: o /vivo troca o item no lugar (hx-swap-oob).
@@ -282,6 +332,8 @@ func vistaPendencias(snap central.Snapshot, agora time.Time, f FiltroPend, geren
 	for _, o := range ondasDoDono(ondasAbertasDe(snap), f.Usuario) {
 		doUsuario[o.id] = true
 	}
+	ondas := infosOndasDe(snap)
+	tons := tonsDe(snap)
 	for _, pe := range snap.PendenciasAbertas {
 		if pe.Estado != central.EstadoAberta && pe.Estado != central.EstadoRespondida {
 			continue
@@ -296,13 +348,17 @@ func vistaPendencias(snap central.Snapshot, agora time.Time, f FiltroPend, geren
 			resp = append(resp, pe)
 			continue
 		}
-		p.Esperam = append(p.Esperam, pendItemDe(pe, agora))
+		it := pendItemDe(pe, agora)
+		it.Contexto = contextoPendDe(pe, ondas, tons)
+		p.Esperam = append(p.Esperam, it)
 	}
 	// A respondida mais recente em cima: é onde a resposta nova entra (afterbegin) sem a lista
 	// mudar de ordem embaixo da mão de quem lê.
 	sort.SliceStable(resp, func(i, j int) bool { return derefStr(resp[i].RespondidaEm) > derefStr(resp[j].RespondidaEm) })
 	for _, pe := range resp {
-		p.Respondidas = append(p.Respondidas, pendItemDe(pe, agora))
+		it := pendItemDe(pe, agora)
+		it.Contexto = contextoPendDe(pe, ondas, tons)
+		p.Respondidas = append(p.Respondidas, it)
 	}
 	p.Fontes = fontesDe(snap, agora)
 	p.Hash = hashPendencias(p)

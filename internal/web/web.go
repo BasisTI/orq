@@ -374,6 +374,8 @@ func (s *Servidor) mostrar(w http.ResponseWriter, r *http.Request, status int, m
 	d := struct {
 		base
 		P                           central.Pendencia
+		USID                        string
+		Contexto                    *PendContexto
 		Detalhe                     template.HTML
 		Aberta, ResolvidaEm         string
 		RespondidaEm, RespostaAtual string
@@ -394,8 +396,14 @@ func (s *Servidor) mostrar(w http.ResponseWriter, r *http.Request, status int, m
 		Href       string
 		AtualOpcao int
 		TextoAtual string
-	}{base: s.comAbas(r, base{Titulo: p.ID + " " + p.Texto, Usuario: usuarioDe(r)}, abaTabPendencias), P: p, Aberta: s.quando(p.AbertaEm), Acao: refs.RotaPendencia(ref.US.Projeto, ref.US.Ref, ref.Numero) + "/responder",
+	}{base: s.comAbas(r, base{Titulo: p.ID + " " + p.Texto, Usuario: usuarioDe(r)}, abaTabPendencias), P: p, USID: refs.Exibir(ref.US.Ref), Aberta: s.quando(p.AbertaEm), Acao: refs.RotaPendencia(ref.US.Projeto, ref.US.Ref, ref.Numero) + "/responder",
 		Registrada: r.FormValue("registrada") == "1", Erro: msg, LimiteTexto: LimiteTexto, Href: refs.RotaPendencia(ref.US.Projeto, ref.US.Ref, ref.Numero)}
+	var ondas map[int64]infoOnda
+	var tons map[string]int
+	if snap, err := s.fonte().Snapshot(ctx, true); err == nil {
+		ondas, tons = infosOndasDe(snap), tonsDe(snap)
+	}
+	d.Contexto = contextoPendDe(p, ondas, tons)
 	if p.Estado == central.EstadoRespondida {
 		d.Trocar, d.TextoAtual = true, derefStr(p.Resposta)
 		if p.RespostaOpcao != nil {

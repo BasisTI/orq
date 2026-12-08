@@ -613,3 +613,90 @@ func TestLogDasRotasNovas(t *testing.T) {
 		}
 	}
 }
+
+func TestPendenciasContextoListaDetalhesEOOB(t *testing.T) {
+	c := vazia(t, false)
+	// Duas máquinas para o usuário logado (ana): uma online e outra offline.
+	on := naMaquina(c, "ana", "desk-ana", "catalogo", 410, true)
+	off := naMaquina(c, "ana", "note-ana", "nuvem", 82, false)
+	_, err := c.st.RegistrarPendencia(on.ctx, central.NovaPendencia{
+		US: on.u, Tipo: "duvida", Titulo: "Qual estratégia de cache?", Autor: "worker", Detalhe: "## Contexto\nDetalhe.", Slug: "cache", Hash: "h1",
+	})
+	c.ok(err)
+	_, err = c.st.RegistrarPendencia(off.ctx, central.NovaPendencia{
+		US: off.u, Tipo: "autorizacao", Titulo: "Subir migração?", Autor: "worker", Detalhe: "## Contexto\nDetalhe.", Slug: "mig", Hash: "h2",
+	})
+	c.ok(err)
+
+	idOn := strconv.FormatInt(on.onda.ID, 10)
+	idOff := strconv.FormatInt(off.onda.ID, 10)
+
+	// 1. Lista /pendencias exibe projeto, #ID da onda (linkável), usuário/dono e máquina.
+	code, html := c.get("/pendencias")
+	if code != 200 {
+		t.Fatalf("GET /pendencias = %d", code)
+	}
+	contem(t, html,
+		`class="pend-sum pend-sum-ctx"`,
+		`class="pend-ctx"`,
+		`<span class="proj"><i class="tom tom-`, `catalogo</span>`,
+		`<a class="pend-onda" href="/onda/`+idOn+`" title="Onda em desk-ana">#`+idOn+`</a>`,
+		`<span class="selo selo-neutro selo-dono" title="dono da onda">ana</span>`,
+		`desk-ana · online`,
+		`nuvem</span>`,
+		`<a class="pend-onda" href="/onda/`+idOff+`" title="Onda em note-ana">#`+idOff+`</a>`,
+		`note-ana · offline`,
+	)
+
+	// 2. Card expandido (/p/<proj>/<ref>/<n>/corpo) exibe projeto, US (TG-<ref>), #ID + título da onda, dono e máquina.
+	w := c.f.hx("GET", "/p/catalogo/410/1/corpo", "/pendencias", "")
+	if w.Code != 200 {
+		t.Fatalf("GET corpo = %d", w.Code)
+	}
+	contem(t, corpo(w),
+		`class="pend-corpo-meta"`,
+		`catalogo</span>`,
+		`<span class="pend-meta-us">TG-410</span>`,
+		`<a class="pend-onda" href="/onda/`+idOn+`">#`+idOn+` · Onda em desk-ana</a>`,
+		`>ana</span>`,
+		`desk-ana · online`,
+	)
+
+	// 3. Página de detalhes (/p/<proj>/<ref>/<n>) exibe projeto, US (TG-<ref>), #ID + título da onda, dono e máquina.
+	code, det := c.get("/p/nuvem/82/1")
+	if code != 200 {
+		t.Fatalf("GET detalhe = %d", code)
+	}
+	contem(t, det,
+		`class="p-meta p-meta-dl"`,
+		`<dt>Projeto</dt><dd><span class="proj">`, `nuvem</span>`,
+		`<dt>US</dt><dd>`, `TG-82`,
+		`<dt>Onda</dt><dd><a class="pend-onda" href="/onda/`+idOff+`">#`+idOff+` · Onda em note-ana</a></dd>`,
+		`<dt>Usuário</dt><dd><span class="selo selo-neutro selo-dono">ana</span></dd>`,
+		`<dt>Máquina</dt><dd>`, `note-ana · offline`,
+	)
+
+	// 4. Resposta via POST com HX-Request em /pendencias move o item por OOB preservando contexto.
+	q := queryDaPagina(t, c, "/pendencias")
+	w = c.f.hx("POST", "/p/catalogo/410/1/responder", "/pendencias", form(url.Values{"texto": {"ok"}, "comp": {q.Get("comp")}}))
+	if w.Code != 200 {
+		t.Fatalf("POST responder = %d", w.Code)
+	}
+	contem(t, corpo(w),
+		`hx-swap-oob="afterbegin:#lista-resp"`,
+		`class="pend-sum pend-sum-ctx"`,
+		`catalogo</span>`,
+		`<a class="pend-onda" href="/onda/`+idOn+`" title="Onda em desk-ana">#`+idOn+`</a>`,
+		`>ana</span>`,
+		`desk-ana · online`,
+	)
+
+	// 5. /vivo na aba /pendencias mantém a lista sem aviso quando composição bate.
+	q2 := queryDaPagina(t, c, "/pendencias")
+	code, vivoHTML, _ := c.vivo(q2, "/pendencias")
+	if code != 200 {
+		t.Fatalf("GET /vivo = %d", code)
+	}
+	naoContem(t, vivoHTML, "A lista mudou")
+	contem(t, vivoHTML, `id="grupo-n-esp" hx-swap-oob="true">1<`, `id="grupo-n-resp" hx-swap-oob="true">1<`)
+}

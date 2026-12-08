@@ -134,6 +134,8 @@ type RespostaAtual struct {
 // corpoPend é o que os modelos "pend-corpo" e "form-resp" recebem.
 type corpoPend struct {
 	P                           central.Pendencia
+	USID                        string
+	Contexto                    *PendContexto
 	Detalhe                     template.HTML
 	SemDetalhe, ArquivoAlterado bool
 	Href, CorpoHref, Acao       string
@@ -155,7 +157,7 @@ type corpoPend struct {
 
 func (s *Servidor) dadosCorpo(p central.Pendencia, ref refs.Pend, trocar bool) corpoPend {
 	href := refs.RotaPendencia(ref.US.Projeto, ref.US.Ref, ref.Numero)
-	d := corpoPend{P: p, SemDetalhe: !p.TemDetalhe && p.Tipo != "validacao", ArquivoAlterado: p.ArquivoAlterado, Href: href, CorpoHref: href + "/corpo", Acao: href + "/responder", LimiteTexto: LimiteTexto, HX: true,
+	d := corpoPend{P: p, USID: refs.Exibir(ref.US.Ref), SemDetalhe: !p.TemDetalhe && p.Tipo != "validacao", ArquivoAlterado: p.ArquivoAlterado, Href: href, CorpoHref: href + "/corpo", Acao: href + "/responder", LimiteTexto: LimiteTexto, HX: true,
 		Trocar: trocar && p.Estado == central.EstadoRespondida}
 	if p.Detalhe != nil {
 		d.Detalhe = RenderizarMarkdown(*p.Detalhe)
@@ -202,6 +204,12 @@ func (s *Servidor) corpo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := s.dadosCorpo(p, ref, r.URL.Query().Get("trocar") == "1")
+	var ondas map[int64]infoOnda
+	var tons map[string]int
+	if snap, err := s.fonte().Snapshot(r.Context(), true); err == nil {
+		ondas, tons = infosOndasDe(snap), tonsDe(snap)
+	}
+	d.Contexto = contextoPendDe(p, ondas, tons)
 	d.Spec, d.TemSpec = s.specDaValidacao(r, ref, p)
 	if d.TemSpec {
 		d.Spec.ID = "spec-" + ref.US.Projeto + "-" + strconv.Itoa(ref.US.Ref) + "-" + strconv.Itoa(ref.Numero)
@@ -267,6 +275,7 @@ func (s *Servidor) respostaFragmento(w http.ResponseWriter, r *http.Request, p c
 			}
 		}
 	case aba.Tipo == abaDePend:
+		d.Item.Contexto = contextoPendDe(p, infosOndasDe(snap), tonsDe(snap))
 		v := vistaPendencias(snap, agora, filtroDe(aba.Query), ehGerente(r))
 		d.AbaPend = abaPendencias(v.Abas)
 		// Quem decide se o item muda de grupo é a página que fez o pedido (a composição que ela
