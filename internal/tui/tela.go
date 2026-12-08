@@ -760,7 +760,16 @@ func (e Estilos) faixa(c central.CoordSnapshot, onda central.Onda, nome string, 
 		if m.Online {
 			esq += e.cor(p.cinza, " · "+limpar(m.Nome))
 		} else {
-			esq += e.novo().Foreground(p.amarelo).Render(" · " + limpar(m.Nome) + " (offline, vencido)")
+			motivo := "offline"
+			switch {
+			case m.MotivoOffline != nil && *m.MotivoOffline == central.MotivoOfflineAPIDesatualizada && m.APICliente != nil && m.APIServidor != nil:
+				motivo = fmt.Sprintf("offline · API v%d ≠ v%d", *m.APICliente, *m.APIServidor)
+			case m.MotivoOffline != nil && *m.MotivoOffline == central.MotivoOfflineAPIDesatualizada:
+				motivo = "offline · API desatualizada"
+			case m.MotivoOffline != nil && *m.MotivoOffline == central.MotivoOfflineTimeout:
+				motivo = "offline · timeout"
+			}
+			esq += e.novo().Foreground(p.amarelo).Render(" · " + limpar(m.Nome) + " (" + motivo + ", vencido)")
 		}
 	}
 	if len(projetos) > 0 {

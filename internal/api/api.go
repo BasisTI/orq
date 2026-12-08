@@ -18,7 +18,7 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // Versao é a versão da API. Suba quando um método mudar de assinatura ou de sentido, inclusive
 // quando um tipo que cruza a API ganhar campo: cliente e servidor de versões diferentes se
 // recusam, em vez de perder campo em silêncio.
-const Versao = 5
+const Versao = 6
 
 // Rotas e cabeçalho da API.
 const (

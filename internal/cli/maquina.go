@@ -66,6 +66,12 @@ func estadoMaquina(m central.Maquina) string {
 	if m.Online {
 		return "online"
 	}
+	if m.MotivoOffline != nil && *m.MotivoOffline == central.MotivoOfflineAPIDesatualizada {
+		if m.APICliente != nil && m.APIServidor != nil {
+			return fmt.Sprintf("offline · API v%d ≠ v%d", *m.APICliente, *m.APIServidor)
+		}
+		return "offline · API desatualizada"
+	}
 	return "offline"
 }
 
@@ -74,10 +80,14 @@ func textoMaquina(w io.Writer, m central.Maquina) error {
 	if m.UltimoHeartbeat != nil {
 		visto = hora.DataHoraRFC(*m.UltimoHeartbeat)
 	}
+	estado := estadoMaquina(m)
+	if !m.Online && m.MotivoOffline != nil && *m.MotivoOffline == central.MotivoOfflineTimeout {
+		estado = "offline (timeout)"
+	}
 	esta := ""
 	if m.Esta {
 		esta = "  (esta máquina)"
 	}
-	_, err := fmt.Fprintf(w, "%d  %s  %s  último heartbeat %s  de %s%s\n", m.ID, q(m.Nome), estadoMaquina(m), visto, q(m.Dono.Nome), esta)
+	_, err := fmt.Fprintf(w, "%d  %s  %s  último heartbeat %s  de %s%s\n", m.ID, q(m.Nome), estado, visto, q(m.Dono.Nome), esta)
 	return err
 }

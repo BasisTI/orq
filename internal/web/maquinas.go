@@ -1,6 +1,7 @@
 package web
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 
@@ -9,11 +10,14 @@ import (
 	"github.com/BasisTI/orq/internal/refs"
 )
 
-// MaqVista é uma máquina na tela: o nome e se está online. Nada do Herdr dela.
+// MaqVista é uma máquina na tela: o nome, se está online e o motivo quando offline. Nada do Herdr dela.
 type MaqVista struct {
-	ID     int64
-	Nome   string
-	Online bool
+	ID            int64
+	Nome          string
+	Online        bool
+	Motivo        string // texto curto no selo: "API v5 ≠ v6" ou "timeout"
+	MotivoDetalhe string // tooltip detalhado
+	MotivoNota    string // complemento na página /maquinas
 	// Minha: quem pede é o dono e pode renomear. Visto é o último heartbeat.
 	Minha bool
 	Visto string
@@ -33,7 +37,24 @@ type MaqTopo struct {
 }
 
 func maqVista(m central.Maquina) MaqVista {
-	return MaqVista{ID: m.ID, Nome: m.Nome, Online: m.Online}
+	v := MaqVista{ID: m.ID, Nome: m.Nome, Online: m.Online}
+	if m.Online {
+		return v
+	}
+	if m.MotivoOffline != nil && *m.MotivoOffline == central.MotivoOfflineAPIDesatualizada {
+		if m.APICliente != nil && m.APIServidor != nil {
+			v.Motivo = fmt.Sprintf("API v%d ≠ v%d", *m.APICliente, *m.APIServidor)
+			v.MotivoDetalhe = fmt.Sprintf("API v%d ≠ v%d · rode orq upgrade", *m.APICliente, *m.APIServidor)
+		} else {
+			v.Motivo = "API desatualizada"
+			v.MotivoDetalhe = "versão da API incompatível · rode orq upgrade"
+		}
+		v.MotivoNota = "precisa orq upgrade"
+		return v
+	}
+	v.Motivo = "timeout"
+	v.MotivoDetalhe = "sem heartbeat recente"
+	return v
 }
 
 // maqDaOnda é o selo da máquina em que a onda executa; nulo na onda sem máquina.
@@ -107,6 +128,11 @@ func (s *Servidor) maquinas(w http.ResponseWriter, r *http.Request) {
 			v.Minha, v.Visto = m.Dono.ID == eu, "nunca deu sinal"
 			if m.UltimoHeartbeat != nil {
 				v.Visto = "último sinal " + s.quando(*m.UltimoHeartbeat)
+				if !m.Online && v.Motivo == "timeout" {
+					idade := central.Idade(*m.UltimoHeartbeat, s.agora())
+					v.MotivoDetalhe = "sem heartbeat (" + idade + ")"
+					v.MotivoNota = "sem heartbeat " + idade
+				}
 			}
 			novo.Itens = append(novo.Itens, v)
 		}

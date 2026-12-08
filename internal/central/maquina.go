@@ -162,7 +162,14 @@ func cortarBytes(s string, n int) string {
 	return s
 }
 
-// Maquina é uma máquina registrada, com o estado derivado do último heartbeat.
+// Motivos de uma máquina estar offline (ou degradada por versão de API incompatível).
+const (
+	MotivoOfflineTimeout          = "timeout"
+	MotivoOfflineAPIDesatualizada = "api_desatualizada"
+)
+
+// Maquina é uma máquina registrada, com o estado derivado do último heartbeat e de eventual
+// recusa por versão incompatível da API.
 type Maquina struct {
 	ID       int64   `json:"id"`
 	Nome     string  `json:"nome"`
@@ -174,6 +181,12 @@ type Maquina struct {
 	CriadaEm        string  `json:"criada_em"`
 	// Esta diz se é a máquina de quem pede.
 	Esta bool `json:"esta"`
+	// MotivoOffline explica por que a máquina está offline: "api_desatualizada" ou "timeout";
+	// nulo quando online.
+	MotivoOffline *string `json:"motivo_offline"`
+	// APICliente e APIServidor são preenchidos quando MotivoOffline é "api_desatualizada".
+	APICliente  *int `json:"api_cliente"`
+	APIServidor *int `json:"api_servidor"`
 }
 
 // Pulso é a resposta a um heartbeat: a máquina e de quanto em quanto tempo mandar o próximo.
@@ -207,13 +220,19 @@ func (s *Store) online(ultimo *string) bool {
 
 // usEmMaquinaOffline diz se a onda da US executa numa máquina que está fora do ar.
 func (s *Store) usEmMaquinaOffline(ctx context.Context, q querier, projeto string, ref int) (bool, error) {
-	var ultimo *string
-	err := q.QueryRowContext(ctx, `SELECT m.ultimo_heartbeat FROM us JOIN onda o ON o.id = us.onda_id JOIN maquina m ON m.id = o.maquina_id
-		WHERE us.projeto = ? AND us.ref = ?`, projeto, ref).Scan(&ultimo)
+	var ultimo, erroEm *string
+	err := q.QueryRowContext(ctx, `SELECT m.ultimo_heartbeat, m.erro_api_em FROM us JOIN onda o ON o.id = us.onda_id JOIN maquina m ON m.id = o.maquina_id
+		WHERE us.projeto = ? AND us.ref = ?`, projeto, ref).Scan(&ultimo, &erroEm)
 	if semLinha(err) {
 		return false, nil
 	}
-	return err == nil && !s.online(ultimo), err
+	if err != nil {
+		return false, err
+	}
+	if erroEm != nil && (ultimo == nil || *erroEm >= *ultimo) {
+		return true, nil
+	}
+	return !s.online(ultimo), nil
 }
 
 // TemposDoAmbiente lê ORQ_HEARTBEAT e ORQ_OFFLINE_APOS (durações do Go, ex. 15s, 2m).
@@ -277,7 +296,7 @@ func (s *Store) PulsarMaquina(ctx context.Context) (Pulso, error) {
 		if err := adotarSemMaquina(ctx, tx, u.ID, id); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE maquina SET ultimo_heartbeat = ?, token_id = ?, hostname = ? WHERE id = ?`,
+		if _, err := tx.ExecContext(ctx, `UPDATE maquina SET ultimo_heartbeat = ?, token_id = ?, hostname = ?, erro_api_versao = NULL, erro_api_servidor = NULL, erro_api_em = NULL WHERE id = ?`,
 			s.agora(), nuloInt(u.TokenID), nomeDeMaquina(m.Hostname), id); err != nil {
 			return err
 		}
@@ -290,13 +309,34 @@ func (s *Store) PulsarMaquina(ctx context.Context) (Pulso, error) {
 	return Pulso{Maquina: out, IntervaloMS: s.intervaloHeartbeat().Milliseconds()}, nil
 }
 
+// RegistrarAPIDesatualizada anota que a máquina autenticada no contexto tentou falar com uma
+// versão antiga da API. Não gera evento no diário e é limpo no próximo heartbeat válido.
+func (s *Store) RegistrarAPIDesatualizada(ctx context.Context, versaoCliente, versaoServidor int) error {
+	m, _, ok := maquinaDoContexto(ctx)
+	if !ok {
+		return nil
+	}
+	return s.escrever(ctx, func(tx *tx) error {
+		if err := conferirToken(ctx, tx); err != nil {
+			return err
+		}
+		id, err := s.maquinaID(ctx, tx)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE maquina SET hostname = ?, erro_api_versao = ?, erro_api_servidor = ?, erro_api_em = ? WHERE id = ?`,
+			nomeDeMaquina(m.Hostname), versaoCliente, versaoServidor, s.agora(), id)
+		return err
+	})
+}
+
 // carregarMaquinas lê as máquinas do WHERE em clause, por dono e nome.
 func (s *Store) carregarMaquinas(ctx context.Context, q querier, clause string, args ...any) ([]Maquina, error) {
 	esta, err := maquinaLida(ctx, q)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := q.QueryContext(ctx, `SELECT m.id, m.nome, m.hostname, u.id, u.nome, m.ultimo_heartbeat, m.criada_em
+	rows, err := q.QueryContext(ctx, `SELECT m.id, m.nome, m.hostname, u.id, u.nome, m.ultimo_heartbeat, m.criada_em, m.erro_api_versao, m.erro_api_servidor, m.erro_api_em
 		FROM maquina m JOIN usuario u ON u.id = m.usuario_id `+clause+` ORDER BY u.nome, u.id, m.nome`, args...)
 	if err != nil {
 		return nil, err
@@ -305,10 +345,26 @@ func (s *Store) carregarMaquinas(ctx context.Context, q querier, clause string, 
 	ms := []Maquina{}
 	for rows.Next() {
 		var m Maquina
-		if err := rows.Scan(&m.ID, &m.Nome, &m.Hostname, &m.Dono.ID, &m.Dono.Nome, &m.UltimoHeartbeat, &m.CriadaEm); err != nil {
+		var erroCliente, erroServidor *int
+		var erroEm *string
+		if err := rows.Scan(&m.ID, &m.Nome, &m.Hostname, &m.Dono.ID, &m.Dono.Nome, &m.UltimoHeartbeat, &m.CriadaEm, &erroCliente, &erroServidor, &erroEm); err != nil {
 			return nil, err
 		}
-		m.Online, m.Esta = s.online(m.UltimoHeartbeat), m.ID == esta
+		m.Esta = m.ID == esta
+		apiDesat := erroEm != nil && erroCliente != nil && erroServidor != nil &&
+			(m.UltimoHeartbeat == nil || *erroEm >= *m.UltimoHeartbeat)
+		switch {
+		case apiDesat:
+			m.Online = false
+			m.MotivoOffline = ptr(MotivoOfflineAPIDesatualizada)
+			m.APICliente = erroCliente
+			m.APIServidor = erroServidor
+		case !s.online(m.UltimoHeartbeat):
+			m.Online = false
+			m.MotivoOffline = ptr(MotivoOfflineTimeout)
+		default:
+			m.Online = true
+		}
 		ms = append(ms, m)
 	}
 	return ms, rows.Err()
@@ -408,7 +464,7 @@ func (s *Store) RenomearMaquina(ctx context.Context, id int64, nome string) (Maq
 
 // derrubarMaquinas deixa offline as máquinas cujo último heartbeat veio com o token revogado.
 func derrubarMaquinas(ctx context.Context, tx *tx, token int64) error {
-	_, err := tx.ExecContext(ctx, `UPDATE maquina SET ultimo_heartbeat = NULL, token_id = NULL WHERE token_id = ?`, token)
+	_, err := tx.ExecContext(ctx, `UPDATE maquina SET ultimo_heartbeat = NULL, token_id = NULL, erro_api_versao = NULL, erro_api_servidor = NULL, erro_api_em = NULL WHERE token_id = ?`, token)
 	return err
 }
 
