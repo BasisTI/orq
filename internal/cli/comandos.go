@@ -16,7 +16,7 @@ import (
 
 func (a *App) coordCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "coord", Short: "Registra e lista coordenadores"}
-	var pane, workspace, projeto string
+	var pane, workspace, projeto, modelo, esforco string
 	registrar := &cobra.Command{
 		Use:   "registrar <nome>",
 		Short: "Registra o coordenador (o pane padrão é $HERDR_PANE_ID)",
@@ -30,7 +30,13 @@ func (a *App) coordCmd() *cobra.Command {
 			if !cmd.Flags().Changed("pane") {
 				pane = a.Env("HERDR_PANE_ID")
 			}
-			c, err := st.RegistrarCoord(ctx, central.Registro{Nome: args[0], Pane: pane, Workspace: workspace, Projeto: projeto})
+			if cmd.Flags().Changed("modelo") && strings.TrimSpace(modelo) == "" {
+				return usoErr("--modelo inválido")
+			}
+			if cmd.Flags().Changed("esforco") && strings.TrimSpace(esforco) == "" {
+				return usoErr("--esforco inválido")
+			}
+			c, err := st.RegistrarCoord(ctx, central.Registro{Nome: args[0], Pane: pane, Workspace: workspace, Projeto: projeto, Modelo: modelo, Esforco: esforco})
 			if err != nil {
 				return err
 			}
@@ -40,6 +46,8 @@ func (a *App) coordCmd() *cobra.Command {
 	registrar.Flags().StringVar(&pane, "pane", "", "pane do Herdr do coordenador (padrão: $HERDR_PANE_ID)")
 	registrar.Flags().StringVar(&workspace, "workspace", "", "workspace do Herdr")
 	registrar.Flags().StringVar(&projeto, "projeto", "", "slug do projeto Taiga padrão, usado em TG-<n> sem projeto")
+	registrar.Flags().StringVar(&modelo, "modelo", "", "id do modelo do coordenador, ex. claude-opus-4-6")
+	registrar.Flags().StringVar(&esforco, "esforco", "", "esforço do coordenador, ex. high")
 	list := &cobra.Command{
 		Use:   "list",
 		Short: "Lista os coordenadores",
@@ -71,7 +79,7 @@ func (a *App) coordCmd() *cobra.Command {
 func (a *App) ondaCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "onda", Short: "Cria, amplia, consulta e encerra ondas de US"}
 
-	var projeto, us, ate, ordem, nome string
+	var projeto, us, ate, ordem, nome, modeloOnda, esforcoOnda string
 	var depende []string
 	criar := &cobra.Command{
 		Use:   "criar <titulo> --nome <nome> --us <refs>",
@@ -96,6 +104,12 @@ diário.`,
 				return usoErr("falta --nome: o nome da onda, que o orq põe no pane do coordenador (ex. --nome orq-comunicacao)")
 			}
 			n := central.NovaOnda{Titulo: args[0], Nome: nome, Projeto: projeto, Ate: ate, Ordem: ordem}
+			if cmd.Flags().Changed("modelo") {
+				n.Modelo = &modeloOnda
+			}
+			if cmd.Flags().Changed("esforco") {
+				n.Esforco = &esforcoOnda
+			}
 			for _, s := range strings.Split(us, ",") {
 				if s = strings.TrimSpace(s); s == "" {
 					continue
@@ -135,6 +149,8 @@ diário.`,
 	criar.Flags().StringVar(&us, "us", "", "US da onda, na ordem: 215,216 ou projeto/215")
 	criar.Flags().StringVar(&ate, "ate", "mr-pronta", "até onde a onda está autorizada: plano, mr-pronta ou merge")
 	criar.Flags().StringVar(&ordem, "ordem", "livre", "estrita (uma de cada vez, na ordem) ou livre")
+	criar.Flags().StringVar(&modeloOnda, "modelo", "", "id do modelo do coordenador desta onda (padrão: o do coordenador registrado)")
+	criar.Flags().StringVar(&esforcoOnda, "esforco", "", "esforço do coordenador desta onda")
 	criar.Flags().StringSliceVar(&depende, "depende", nil, "dependências <dependente>:<dependência>, ex. 216:215 ou 218:216+217 (repetível)")
 
 	ver := &cobra.Command{

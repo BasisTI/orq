@@ -87,3 +87,28 @@ func TestVivoTrocaOModeloNoCorpoDoCard(t *testing.T) {
 		}
 	}
 }
+
+// Coordenador, executor e revisor aparecem distintamente na Central web (US #128).
+func TestCentralModelosCoordenadorExecutorERevisor(t *testing.T) {
+	c := vazia(t, false)
+	co, err := c.st.RegistrarCoord(c.ctx, central.Registro{Nome: "alfa", Pane: "wA:p1", Projeto: "proj", Modelo: "claude-opus-4-6", Esforco: "high"})
+	c.ok(err)
+	_, err = c.st.CriarOnda(daAna(t, c.ctx, c.st), co, central.NovaOnda{Titulo: "Onda modelos", Nome: "onda-m", US: []refs.US{{Projeto: "proj", Ref: 10}}})
+	c.ok(err)
+
+	u := refs.US{Projeto: "proj", Ref: 10}
+	mExec, eExec := "gemini-4-neon-medium", "medium"
+	_, _, err = c.st.AtualizarStatus(c.ctx, &co, u, central.MudancaStatus{Status: "exec", Modelo: &mExec, Esforco: &eExec})
+	c.ok(err)
+	mRev := "gpt-5.5"
+	_, _, err = c.st.AtualizarStatus(c.ctx, &co, u, central.MudancaStatus{Status: "rev", Modelo: &mRev})
+	c.ok(err)
+
+	_, html := c.get("/")
+	contem(t, html,
+		`class="onda-modelo"`, `opus-4-6 high`,
+		`class="modelo-papel"`, `<span class="rot">exec</span>`, `gemini-4-neon-medium medium`,
+		`<span class="rot">rev</span>`, `gpt-5.5`,
+		`<dt>Modelos</dt>`, `<span class="rot">Executor</span>`, `<span class="rot">Revisor</span>`,
+	)
+}

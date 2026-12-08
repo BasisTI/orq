@@ -26,7 +26,14 @@ func textoCoord(w io.Writer, c central.Coordenador, ref string) error {
 	if ref != "" {
 		pane = ref
 	}
-	_, err := fmt.Fprintf(w, "%s  pane %s  workspace %s  projeto %s\n", q(c.Nome), q(pane), ou(c.WorkspaceID), ou(c.ProjetoPadrao))
+	modelo := ""
+	if c.Modelo != nil {
+		modelo = "  modelo " + q(*c.Modelo)
+		if c.Esforco != nil {
+			modelo += " " + q(*c.Esforco)
+		}
+	}
+	_, err := fmt.Fprintf(w, "%s  pane %s  workspace %s  projeto %s%s\n", q(c.Nome), q(pane), ou(c.WorkspaceID), ou(c.ProjetoPadrao), modelo)
 	return err
 }
 
@@ -46,6 +53,12 @@ func textoOndaResumo(w io.Writer, o central.Onda) error {
 		nome = "  nome " + q(o.Nome)
 	} else if o.EncerradaEm == nil {
 		nome = "  (sem nome: o orq não renomeia o pane do coordenador por esta onda)"
+	}
+	if o.Modelo != nil {
+		estado += "  modelo " + q(*o.Modelo)
+		if o.Esforco != nil {
+			estado += " " + q(*o.Esforco)
+		}
 	}
 	if o.Maquina != nil {
 		estado += "  máquina " + q(o.Maquina.Nome) + " (" + estadoMaquina(*o.Maquina) + ")"
@@ -97,7 +110,20 @@ func linhaStatus(u central.US) string {
 	if u.Papel != nil {
 		s += " " + *u.Papel
 	}
-	if u.Modelo != nil {
+	if u.ModeloExecutor != nil || u.ModeloRevisor != nil {
+		if u.ModeloExecutor != nil {
+			s += " exec:" + q(*u.ModeloExecutor)
+			if u.EsforcoExecutor != nil {
+				s += " " + q(*u.EsforcoExecutor)
+			}
+		}
+		if u.ModeloRevisor != nil {
+			s += " rev:" + q(*u.ModeloRevisor)
+			if u.EsforcoRevisor != nil {
+				s += " " + q(*u.EsforcoRevisor)
+			}
+		}
+	} else if u.Modelo != nil {
 		s += " " + q(*u.Modelo)
 		if u.Esforco != nil {
 			s += " " + q(*u.Esforco)

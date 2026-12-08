@@ -78,3 +78,75 @@ func TestStatusRecusaModeloInvalido(t *testing.T) {
 		t.Fatalf("US mudou: %+v", u)
 	}
 }
+
+func TestModelosSeparadosCoordenadorExecutorERevisor(t *testing.T) {
+	s := novoStore(t)
+	ctx := context.Background()
+
+	// Coordenador registrado com modelo e esforço.
+	a, err := s.RegistrarCoord(ctx, Registro{Nome: "a", Pane: "w1:p1", Projeto: "proj", Modelo: "claude-opus-4-6", Esforco: "high"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Modelo == nil || *a.Modelo != "claude-opus-4-6" || a.Esforco == nil || *a.Esforco != "high" {
+		t.Fatalf("coord = %+v", a)
+	}
+	// Onda sem --modelo herda o modelo do coordenador.
+	o1 := onda(t, s, a, NovaOnda{Titulo: "onda herdada", US: []refs.US{us(t, "1")}})
+	if o1.Modelo == nil || *o1.Modelo != "claude-opus-4-6" || o1.Esforco == nil || *o1.Esforco != "high" {
+		t.Fatalf("onda herdada = %+v", o1)
+	}
+	// Onda com --modelo próprio sobrescreve o do coordenador.
+	mOnda, eOnda := "gemini-4-neon-medium", "medium"
+	o2 := onda(t, s, a, NovaOnda{Titulo: "onda própria", Modelo: &mOnda, Esforco: &eOnda, US: []refs.US{us(t, "2")}})
+	if o2.Modelo == nil || *o2.Modelo != mOnda || o2.Esforco == nil || *o2.Esforco != eOnda {
+		t.Fatalf("onda própria = %+v", o2)
+	}
+
+	// Executor em exec grava modelo_executor e esforco_executor.
+	mExec, eExec := "claude-sonnet-5-5", "medium"
+	u, alterada, err := s.AtualizarStatus(ctx, &a, us(t, "1"), MudancaStatus{Status: "exec", Modelo: &mExec, Esforco: &eExec})
+	if err != nil || !alterada {
+		t.Fatalf("exec = %v, %v", alterada, err)
+	}
+	if u.ModeloExecutor == nil || *u.ModeloExecutor != mExec || u.EsforcoExecutor == nil || *u.EsforcoExecutor != eExec || u.ModeloRevisor != nil {
+		t.Fatalf("após exec = %+v", u)
+	}
+
+	// Revisor em rev grava modelo_revisor sem apagar modelo_executor nem herdar esforco_executor.
+	mRev := "gpt-5.5"
+	u, alterada, err = s.AtualizarStatus(ctx, &a, us(t, "1"), MudancaStatus{Status: "rev", Modelo: &mRev})
+	if err != nil || !alterada {
+		t.Fatalf("rev = %v, %v", alterada, err)
+	}
+	if u.ModeloExecutor == nil || *u.ModeloExecutor != mExec || u.EsforcoExecutor == nil || *u.EsforcoExecutor != eExec {
+		t.Fatalf("executor foi sobrescrito: %+v", u)
+	}
+	if u.ModeloRevisor == nil || *u.ModeloRevisor != mRev || u.EsforcoRevisor != nil {
+		t.Fatalf("revisor incorreto: %+v", u)
+	}
+
+	// Revisor com o mesmo modelo do executor ainda grava modelo_revisor.
+	_, _, err = s.AtualizarStatus(ctx, &a, us(t, "2"), MudancaStatus{Status: "exec", Modelo: &mRev})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u2, alterada, err := s.AtualizarStatus(ctx, &a, us(t, "2"), MudancaStatus{Status: "rev", Modelo: &mRev})
+	if err != nil || !alterada || u2.ModeloExecutor == nil || *u2.ModeloExecutor != mRev || u2.ModeloRevisor == nil || *u2.ModeloRevisor != mRev {
+		t.Fatalf("mesmo modelo exec/rev = %+v, %v, %v", u2, alterada, err)
+	}
+
+	// Snapshot traz tudo.
+	snap, err := s.Snapshot(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotCoord := snap.Coordenadores[0]
+	if gotCoord.Modelo == nil || *gotCoord.Modelo != "claude-opus-4-6" {
+		t.Fatalf("snapshot coord = %+v", gotCoord)
+	}
+	gotUS := gotCoord.Ondas[0].US[0]
+	if gotUS.ModeloExecutor == nil || *gotUS.ModeloExecutor != mExec || gotUS.ModeloRevisor == nil || *gotUS.ModeloRevisor != mRev {
+		t.Fatalf("snapshot us = %+v", gotUS)
+	}
+}

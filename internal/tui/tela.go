@@ -500,7 +500,9 @@ func colunasUS(cs []central.CoordSnapshot, largura int) colsUS {
 					w++ // a marca de erro
 				}
 				l.titulo = max(l.titulo, w)
-				l.status = max(l.status, ansi.StringWidth(statusTexto(u)))
+				for _, st := range statusLinhasTexto(u) {
+					l.status = max(l.status, ansi.StringWidth(st))
+				}
 				// O que a coluna mostra sem o selo do modelo nunca é cortado pelo teto.
 				sm := statusBase(u)
 				if u.PaneID != nil {
@@ -602,45 +604,90 @@ func statusBase(u central.US) string {
 	return s
 }
 
-// statusTexto é o que a coluna de status mostra sem estilo: status e rodada, o selo do modelo
-// (`[C] fable-5-2 medium`) e, com pane, a seta que leva a ele.
-func statusTexto(u central.US) string {
-	s := statusBase(u)
-	if m := modeloTexto(u); m != "" {
-		s += "  " + m
-	}
+// statusLinhasTexto devolve as linhas da coluna de status sem estilo: na primeira, status e
+// rodada, o primeiro modelo (executor, revisor ou legado) e a seta do pane; na segunda, quando
+// há executor e revisor, o modelo do revisor.
+func statusLinhasTexto(u central.US) []string {
+	exec := modeloTextoPar(u.ModeloExecutor, u.EsforcoExecutor)
+	rev := modeloTextoPar(u.ModeloRevisor, u.EsforcoRevisor)
+	seta := ""
 	if u.PaneID != nil {
-		s += " ↗"
+		seta = " ↗"
 	}
-	return s
+	if exec != "" && rev != "" {
+		return []string{statusBase(u) + "  exec " + exec + seta, "rev " + rev}
+	}
+	s := statusBase(u)
+	switch {
+	case exec != "":
+		s += "  exec " + exec
+	case rev != "":
+		s += "  rev " + rev
+	default:
+		if m := modeloTextoPar(u.Modelo, u.Esforco); m != "" {
+			s += "  " + m
+		}
+	}
+	return []string{s + seta}
 }
 
-// modeloTexto é o selo e o modelo sem estilo, `[C] fable-5-2 medium`; família desconhecida
-// sai só com o texto. Vazio quando a US não tem modelo registrado.
-func modeloTexto(u central.US) string {
-	if u.Modelo == nil || *u.Modelo == "" {
+// modeloTextoPar é o selo e o modelo sem estilo, `[C] fable-5-2 medium`; família desconhecida
+// sai só com o texto. Vazio quando não há modelo registrado.
+func modeloTextoPar(modelo, esforco *string) string {
+	if modelo == nil || *modelo == "" {
 		return ""
 	}
-	t := limpar(central.RotuloModelo(*u.Modelo, u.Esforco))
-	if f, ok := central.FamiliaDe(*u.Modelo); ok {
+	t := limpar(central.RotuloModelo(*modelo, esforco))
+	if f, ok := central.FamiliaDe(*modelo); ok {
 		return "[" + f.Letra + "] " + t
 	}
 	return t
 }
 
-// modelo desenha o selo da família (letra entre colchetes na cor da marca, em negrito) e o
+// modeloPar desenha o selo da família (letra entre colchetes na cor da marca, em negrito) e o
 // modelo curto com o esforço, apagados.
-func (e Estilos) modelo(u central.US) string {
-	if modeloTexto(u) == "" {
+func (e Estilos) modeloPar(modelo, esforco *string) string {
+	if modeloTextoPar(modelo, esforco) == "" {
 		return ""
 	}
-	t := limpar(central.RotuloModelo(*u.Modelo, u.Esforco))
-	f, ok := central.FamiliaDe(*u.Modelo)
+	t := limpar(central.RotuloModelo(*modelo, esforco))
+	f, ok := central.FamiliaDe(*modelo)
 	if !ok {
 		return e.apagado(t)
 	}
 	selo := e.novo().Foreground(e.p().marcas[f.Chave]).Bold(true).Render("[" + f.Letra + "]")
 	return selo + " " + e.cor(e.p().cinza, t)
+}
+
+// statusLinhas desenha as linhas da coluna de status com estilo.
+func (e Estilos) statusLinhas(u central.US, stEstilo lipgloss.Style) []string {
+	exec := e.modeloPar(u.ModeloExecutor, u.EsforcoExecutor)
+	rev := e.modeloPar(u.ModeloRevisor, u.EsforcoRevisor)
+	seta := ""
+	if u.PaneID != nil {
+		seta = stEstilo.Render(" ↗")
+	}
+	if exec != "" && rev != "" {
+		return []string{
+			stEstilo.Render(statusBase(u)) + "  " + e.apagado("exec ") + exec + seta,
+			e.apagado("rev ") + rev,
+		}
+	}
+	switch {
+	case exec != "":
+		return []string{stEstilo.Render(statusBase(u)) + "  " + e.apagado("exec ") + exec + seta}
+	case rev != "":
+		return []string{stEstilo.Render(statusBase(u)) + "  " + e.apagado("rev ") + rev + seta}
+	default:
+		if m := e.modeloPar(u.Modelo, u.Esforco); m != "" {
+			return []string{stEstilo.Render(statusBase(u)) + "  " + m + seta}
+		}
+	}
+	s := statusBase(u)
+	if u.PaneID != nil {
+		s += " ↗"
+	}
+	return []string{stEstilo.Render(s)}
 }
 
 func (e Estilos) coordenador(c central.CoordSnapshot, abertas []central.Pendencia, cu colsUS, cp colsPend, bloco int, o Opcoes) []Linha {
@@ -698,6 +745,9 @@ func (e Estilos) faixa(c central.CoordSnapshot, onda central.Onda, nome string, 
 		}
 	}
 	esq := " " + nome
+	if m := e.modeloPar(onda.Modelo, onda.Esforco); m != "" {
+		esq += e.cor(p.cinza, " · ") + m
+	}
 	if o.donos && onda.Dono != nil {
 		dono := onda.Dono.Nome
 		if dono == "" {
@@ -890,15 +940,11 @@ func (e Estilos) tabelaUS(us []central.US, l colsUS, o Opcoes) []Linha {
 		if blk {
 			stEstilo = e.novo().Foreground(p.vermelho).Bold(true)
 		}
-		// Sem modelo, o status e a seta saem num trecho só; com ele, o selo fica entre os dois.
-		st := stEstilo.Render(statusTexto(u))
-		if m := e.modelo(u); m != "" {
-			st = stEstilo.Render(statusBase(u)) + "  " + m
-			if u.PaneID != nil {
-				st += stEstilo.Render(" ↗")
-			}
+		stLinhas := e.statusLinhas(u, stEstilo)
+		for k, linha := range stLinhas {
+			stLinhas[k] = linkPane(pane, cortar(linha, l.status))
 		}
-		status := linkPane(pane, cortar(st, l.status))
+		status := strings.Join(stLinhas, "\n")
 		// Com erro na última consulta ao Taiga, o título é o último bom e uma marca apagada no
 		// fim diz que a consulta mais recente falhou.
 		tw := l.titulo
@@ -931,7 +977,7 @@ func (e Estilos) tabelaUS(us []central.US, l colsUS, o Opcoes) []Linha {
 		}
 		rows = append(rows, celula{
 			cels:     cels,
-			altura:   max(len(mrs), 1),
+			altura:   max(len(mrs), len(stLinhas), 1),
 			pane:     pane,
 			item:     item,
 			fundo:    e.fundoLinha(i, item, blk, o),

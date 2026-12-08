@@ -98,7 +98,11 @@ func semear(t testing.TB, ctx context.Context, st *central.Store) {
 			pane := fmt.Sprintf("wA:p%d", nPane)
 			nPane++
 			var err error
-			co, err = st.RegistrarCoord(ctx, central.Registro{Nome: os.coord, Pane: pane, Projeto: os.projeto})
+			reg := central.Registro{Nome: os.coord, Pane: pane, Projeto: os.projeto}
+			if os.coord == "aurora" {
+				reg.Modelo, reg.Esforco = "claude-opus-4-6", "high"
+			}
+			co, err = st.RegistrarCoord(ctx, reg)
 			ok(err)
 			coords[os.coord] = co
 			panes[pane] = central.PaneHerdr{Status: "idle", Agente: "claude", Nome: "sintetico-" + os.coord, WorkspaceID: "wA"}
@@ -124,6 +128,14 @@ func semear(t testing.TB, ctx context.Context, st *central.Store) {
 				panes[pane] = central.PaneHerdr{Status: u.agente, Agente: "claude", Nome: "sintetico-" + u.projeto, WorkspaceID: "wA"}
 			}
 			if u.status != "wait" {
+				if u.projeto == "catalogo" && (u.ref == 404 || u.ref == 405) {
+					mExec, eExec := "gemini-4-neon-medium", "medium"
+					_, _, err := st.AtualizarStatus(ctx, &co, r, central.MudancaStatus{Status: "exec", Pane: mud.Pane, Modelo: &mExec, Esforco: &eExec})
+					ok(err)
+					mRev := "gpt-5.5"
+					_, _, err = st.AtualizarStatus(ctx, &co, r, central.MudancaStatus{Status: "rev", Pane: mud.Pane, Modelo: &mRev})
+					ok(err)
+				}
 				_, _, err := st.AtualizarStatus(ctx, &co, r, mud)
 				ok(err)
 			}

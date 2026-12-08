@@ -35,6 +35,8 @@ type Onda struct {
 	Nome           string  `json:"nome"`
 	AutorizacaoAte string  `json:"autorizacao_ate"`
 	Ordem          string  `json:"ordem"`
+	Modelo         *string `json:"modelo"`  // id do modelo do coordenador da onda
+	Esforco        *string `json:"esforco"` // nível de esforço do coordenador da onda
 	CriadaEm       string  `json:"criada_em"`
 	EncerradaEm    *string `json:"encerrada_em"`
 	// Dono é quem criou a onda; nulo só em onda anterior aos usuários.
@@ -53,6 +55,8 @@ type NovaOnda struct {
 	Projeto string // completa as US sem projeto; vazio usa o projeto padrão do coordenador
 	Ate     string // vazio = mr-pronta
 	Ordem   string // vazio = livre
+	Modelo  *string
+	Esforco *string
 	US      []refs.US
 	Deps    [][2]refs.US // {dependente, dependência}
 }
@@ -165,6 +169,12 @@ func (s *Store) CriarOnda(ctx context.Context, coord Coordenador, n NovaOnda) (O
 	if !contem(Ordens, ordem) {
 		return Onda{}, uso(fmt.Sprintf("--ordem %q inválida", ordem), "use "+strings.Join(Ordens, " ou "))
 	}
+	if err := validarModelo("--modelo", n.Modelo); err != nil {
+		return Onda{}, err
+	}
+	if err := validarModelo("--esforco", n.Esforco); err != nil {
+		return Onda{}, err
+	}
 	if len(n.US) == 0 {
 		return Onda{}, uso("onda sem US", "passe --us 215,216")
 	}
@@ -241,8 +251,22 @@ func (s *Store) CriarOnda(ctx context.Context, coord Coordenador, n NovaOnda) (O
 		if err != nil {
 			return err
 		}
-		if err := tx.QueryRowContext(ctx, `INSERT INTO onda (coordenador, titulo, nome, autorizacao_ate, ordem, criada_em, dono_id, maquina_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-			coord.Nome, titulo, nulo(nome), ate, ordem, agora, nulo(quem.ID), nuloInt(maquina)).Scan(&id); err != nil {
+		modelo, esforco := n.Modelo, n.Esforco
+		if modelo == nil {
+			modelo, esforco = coord.Modelo, coord.Esforco
+			if modelo == nil {
+				var cm, ce *string
+				if err := tx.QueryRowContext(ctx, `SELECT modelo, esforco FROM coordenador WHERE nome = ?`, coord.Nome).Scan(&cm, &ce); err != nil && !semLinha(err) {
+					return err
+				}
+				modelo, esforco = cm, ce
+			}
+			if n.Esforco != nil {
+				esforco = n.Esforco
+			}
+		}
+		if err := tx.QueryRowContext(ctx, `INSERT INTO onda (coordenador, titulo, nome, autorizacao_ate, ordem, modelo, esforco, criada_em, dono_id, maquina_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+			coord.Nome, titulo, nulo(nome), ate, ordem, modelo, esforco, agora, nulo(quem.ID), nuloInt(maquina)).Scan(&id); err != nil {
 			return err
 		}
 		chaves := make([]string, len(lista))
@@ -274,6 +298,12 @@ func (s *Store) CriarOnda(ctx context.Context, coord Coordenador, n NovaOnda) (O
 			}
 		}
 		detalhe := map[string]any{"titulo": titulo, "nome": nome, "autorizacao_ate": ate, "ordem": ordem, "us": chaves, "depende_de": depende}
+		if modelo != nil {
+			detalhe["modelo"] = *modelo
+		}
+		if esforco != nil {
+			detalhe["esforco"] = *esforco
+		}
 		if len(movidas) > 0 {
 			detalhe["movidas"] = movidas
 		}
@@ -830,8 +860,12 @@ func (s *Store) carregarOndas(ctx context.Context, q querier, clause string, arg
 	if err != nil {
 		return nil, err
 	}
-	rows, err := q.QueryContext(ctx, `SELECT o.id, o.coordenador, o.titulo, o.nome, o.autorizacao_ate, o.ordem, o.criada_em, o.encerrada_em, u.id, u.nome, o.maquina_id
-		FROM (SELECT * FROM onda `+clause+`) o LEFT JOIN usuario u ON u.id = o.dono_id WHERE TRUE`+filtro+` ORDER BY o.id`, append(args, extra...)...)
+	rows, err := q.QueryContext(ctx, `SELECT o.id, o.coordenador, o.titulo, o.nome, o.autorizacao_ate, o.ordem,
+		COALESCE(o.modelo, c.modelo), CASE WHEN o.modelo IS NOT NULL THEN o.esforco ELSE c.esforco END,
+		o.criada_em, o.encerrada_em, u.id, u.nome, o.maquina_id
+		FROM (SELECT * FROM onda `+clause+`) o
+		LEFT JOIN coordenador c ON c.nome = o.coordenador
+		LEFT JOIN usuario u ON u.id = o.dono_id WHERE TRUE`+filtro+` ORDER BY o.id`, append(args, extra...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -840,7 +874,7 @@ func (s *Store) carregarOndas(ctx context.Context, q querier, clause string, arg
 		var o Onda
 		var nome, donoID, donoNome *string
 		var maquina *int64
-		if err := rows.Scan(&o.ID, &o.Coordenador, &o.Titulo, &nome, &o.AutorizacaoAte, &o.Ordem, &o.CriadaEm, &o.EncerradaEm, &donoID, &donoNome, &maquina); err != nil {
+		if err := rows.Scan(&o.ID, &o.Coordenador, &o.Titulo, &nome, &o.AutorizacaoAte, &o.Ordem, &o.Modelo, &o.Esforco, &o.CriadaEm, &o.EncerradaEm, &donoID, &donoNome, &maquina); err != nil {
 			rows.Close()
 			return nil, err
 		}

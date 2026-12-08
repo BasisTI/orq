@@ -15,12 +15,14 @@ type Coordenador struct {
 	PaneID        *string `json:"pane_id"`
 	WorkspaceID   *string `json:"workspace_id"`
 	ProjetoPadrao *string `json:"projeto_padrao"`
+	Modelo        *string `json:"modelo"`
+	Esforco       *string `json:"esforco"`
 	RegistradoEm  string  `json:"registrado_em"`
 }
 
 // Registro são os dados de `orq coord registrar`; campo vazio mantém o valor gravado.
 type Registro struct {
-	Nome, Pane, Workspace, Projeto string
+	Nome, Pane, Workspace, Projeto, Modelo, Esforco string
 }
 
 // RegistrarCoord cria ou atualiza um coordenador. O pane fica com um coordenador só: quem o
@@ -33,6 +35,16 @@ func (s *Store) RegistrarCoord(ctx context.Context, r Registro) (Coordenador, er
 	}
 	if temControle(r.Pane) || temControle(r.Workspace) {
 		return Coordenador{}, uso("pane ou workspace com caractere de controle", "")
+	}
+	if r.Modelo != "" {
+		if err := validarModelo("--modelo", &r.Modelo); err != nil {
+			return Coordenador{}, err
+		}
+	}
+	if r.Esforco != "" {
+		if err := validarModelo("--esforco", &r.Esforco); err != nil {
+			return Coordenador{}, err
+		}
 	}
 	projeto := ""
 	if r.Projeto != "" {
@@ -57,6 +69,12 @@ func (s *Store) RegistrarCoord(ctx context.Context, r Registro) (Coordenador, er
 			return err
 		}
 		detalhe["pane_id"], detalhe["workspace_id"], detalhe["projeto_padrao"] = c.PaneID, c.WorkspaceID, c.ProjetoPadrao
+		if c.Modelo != nil {
+			detalhe["modelo"] = *c.Modelo
+		}
+		if c.Esforco != nil {
+			detalhe["esforco"] = *c.Esforco
+		}
 		if err := s.registrar(ctx, tx, evento{coordenador: nome, tipo: "coord.registrar", detalhe: detalhe}); err != nil {
 			return err
 		}
@@ -103,10 +121,13 @@ func (s *Store) vincularCoord(ctx context.Context, tx *tx, nome string, r Regist
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO coordenador (nome, projeto_padrao, registrado_em, registrado_por) VALUES (?, ?, ?, ?)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO coordenador (nome, projeto_padrao, modelo, esforco, registrado_em, registrado_por) VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT (nome) DO UPDATE SET registrado_por = COALESCE(excluded.registrado_por, coordenador.registrado_por),
-		  projeto_padrao = COALESCE(excluded.projeto_padrao, coordenador.projeto_padrao), registrado_em = excluded.registrado_em`,
-		nome, nulo(projeto), s.agora(), nulo(quem.ID)); err != nil {
+		  projeto_padrao = COALESCE(excluded.projeto_padrao, coordenador.projeto_padrao),
+		  modelo = COALESCE(excluded.modelo, coordenador.modelo),
+		  esforco = CASE WHEN excluded.modelo IS NOT NULL AND excluded.modelo IS DISTINCT FROM coordenador.modelo AND excluded.esforco IS NULL THEN NULL ELSE COALESCE(excluded.esforco, coordenador.esforco) END,
+		  registrado_em = excluded.registrado_em`,
+		nome, nulo(projeto), nulo(r.Modelo), nulo(r.Esforco), s.agora(), nulo(quem.ID)); err != nil {
 		return err
 	}
 	if m == 0 {
@@ -181,7 +202,7 @@ func listarCoords(ctx context.Context, q querier) ([]Coordenador, error) {
 		return nil, err
 	}
 	filtro, args := condicaoCoord(ctx)
-	rows, err := q.QueryContext(ctx, `SELECT nome, pane_id, workspace_id, projeto_padrao, registrado_em FROM `+tabela+` WHERE TRUE`+filtro+` ORDER BY nome`, args...)
+	rows, err := q.QueryContext(ctx, `SELECT nome, pane_id, workspace_id, projeto_padrao, modelo, esforco, registrado_em FROM `+tabela+` WHERE TRUE`+filtro+` ORDER BY nome`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +228,7 @@ func tabelaCoord(ctx context.Context, q querier) (string, error) {
 	daqui := func(coluna string) string {
 		return `CASE WHEN cm.maquina_id IS NOT NULL THEN cm.` + coluna + ` WHEN c.maquina_id IS NULL THEN c.` + coluna + ` END AS ` + coluna
 	}
-	return `(SELECT c.nome, ` + daqui("pane_id") + `, ` + daqui("workspace_id") + `, c.projeto_padrao, c.registrado_em, c.registrado_por
+	return `(SELECT c.nome, ` + daqui("pane_id") + `, ` + daqui("workspace_id") + `, c.projeto_padrao, c.modelo, c.esforco, c.registrado_em, c.registrado_por
 		FROM coordenador c LEFT JOIN coordenador_maquina cm ON cm.coordenador = c.nome AND cm.maquina_id = ` + strconv.FormatInt(m, 10) + `) AS coordenador`, nil
 }
 
@@ -216,7 +237,7 @@ func coordPorNome(ctx context.Context, q querier, nome string) (Coordenador, err
 	if err != nil {
 		return Coordenador{}, err
 	}
-	return scanCoord(q.QueryRowContext(ctx, `SELECT nome, pane_id, workspace_id, projeto_padrao, registrado_em FROM `+tabela+` WHERE nome = ?`, nome))
+	return scanCoord(q.QueryRowContext(ctx, `SELECT nome, pane_id, workspace_id, projeto_padrao, modelo, esforco, registrado_em FROM `+tabela+` WHERE nome = ?`, nome))
 }
 
 // coordVisivel é o coordenador pela coluna (nome ou pane_id), se quem pede o vê.
@@ -226,14 +247,14 @@ func coordVisivel(ctx context.Context, q querier, coluna, valor string) (Coorden
 		return Coordenador{}, err
 	}
 	filtro, extra := condicaoCoord(ctx)
-	return scanCoord(q.QueryRowContext(ctx, `SELECT nome, pane_id, workspace_id, projeto_padrao, registrado_em FROM `+tabela+` WHERE `+coluna+` = ?`+filtro+` ORDER BY nome LIMIT 1`, append([]any{valor}, extra...)...))
+	return scanCoord(q.QueryRowContext(ctx, `SELECT nome, pane_id, workspace_id, projeto_padrao, modelo, esforco, registrado_em FROM `+tabela+` WHERE `+coluna+` = ?`+filtro+` ORDER BY nome LIMIT 1`, append([]any{valor}, extra...)...))
 }
 
 type scanner interface{ Scan(...any) error }
 
 func scanCoord(r scanner) (Coordenador, error) {
 	var c Coordenador
-	err := r.Scan(&c.Nome, &c.PaneID, &c.WorkspaceID, &c.ProjetoPadrao, &c.RegistradoEm)
+	err := r.Scan(&c.Nome, &c.PaneID, &c.WorkspaceID, &c.ProjetoPadrao, &c.Modelo, &c.Esforco, &c.RegistradoEm)
 	return c, err
 }
 

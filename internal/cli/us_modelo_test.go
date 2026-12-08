@@ -41,3 +41,47 @@ func TestUsStatusModeloEEsforco(t *testing.T) {
 		t.Errorf("modelo inválido: exit %d %s", r.code, r.err)
 	}
 }
+
+func TestModelosCoordenadorExecutorERevisorNaCLI(t *testing.T) {
+	env := ambiente(t)
+	// Registrar coordenador com modelo e esforço.
+	out := ok(t, env, "coord", "registrar", "a", "--projeto", "p", "--modelo", "claude-opus-4-6", "--esforco", "high")
+	var coord struct {
+		Modelo  *string `json:"modelo"`
+		Esforco *string `json:"esforco"`
+	}
+	if err := json.Unmarshal([]byte(out), &coord); err != nil || coord.Modelo == nil || *coord.Modelo != "claude-opus-4-6" || coord.Esforco == nil || *coord.Esforco != "high" {
+		t.Fatalf("coord = %s (%v)", out, err)
+	}
+	// Criar onda herda modelo do coordenador; --modelo sobrescreve.
+	outOnda := ok(t, env, "onda", "criar", "onda herdada", "--nome", "teste", "--us", "1,2")
+	var onda struct {
+		Modelo  *string `json:"modelo"`
+		Esforco *string `json:"esforco"`
+	}
+	if err := json.Unmarshal([]byte(outOnda), &onda); err != nil || onda.Modelo == nil || *onda.Modelo != "claude-opus-4-6" || onda.Esforco == nil || *onda.Esforco != "high" {
+		t.Fatalf("onda = %s (%v)", outOnda, err)
+	}
+	// Executor em exec, depois revisor em rev não apaga o executor.
+	ok(t, env, "us", "status", "1", "exec", "--modelo", "claude-sonnet-5-5", "--esforco", "medium")
+	outRev := ok(t, env, "us", "status", "1", "rev", "--modelo", "gpt-5.5")
+	var res struct {
+		Alterada bool
+		US       struct {
+			Modelo          *string `json:"modelo"`
+			ModeloExecutor  *string `json:"modelo_executor"`
+			EsforcoExecutor *string `json:"esforco_executor"`
+			ModeloRevisor   *string `json:"modelo_revisor"`
+			EsforcoRevisor  *string `json:"esforco_revisor"`
+		}
+	}
+	if err := json.Unmarshal([]byte(outRev), &res); err != nil || !res.Alterada {
+		t.Fatalf("rev = %s (%v)", outRev, err)
+	}
+	if res.US.ModeloExecutor == nil || *res.US.ModeloExecutor != "claude-sonnet-5-5" || res.US.EsforcoExecutor == nil || *res.US.EsforcoExecutor != "medium" {
+		t.Fatalf("executor perdido: %+v", res.US)
+	}
+	if res.US.ModeloRevisor == nil || *res.US.ModeloRevisor != "gpt-5.5" || res.US.EsforcoRevisor != nil {
+		t.Fatalf("revisor incorreto: %+v", res.US)
+	}
+}

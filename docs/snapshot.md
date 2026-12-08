@@ -25,6 +25,7 @@
 
 - Ainda versão 1, US #58: entraram `maquinas` (raiz) e `Onda.maquina` (objeto ou nulo). Aditivo, `versao` não sobe. O que vem de uma onda com `maquina.online` falso (`herdr`, `taiga`, MRs e conferência da spec dela) é **velho**: quem desenha o marca vencido, qualquer que seja o `atualizado_em`. O Herdr é de cada máquina: o `herdr` da US é o da máquina da onda, e `pane_id`, `workspace_id` e `herdr` do coordenador são os do registro dele na máquina que pede (sem máquina, o mais recente). Um `pane_id` de onda com `maquina.esta` falso não é um pane desta máquina. O snapshot que o daemon e a limpeza leem traz só as ondas da máquina que pede. A migration 0017 declara leitor 17 e escritor 17.
 - Ainda versão 1, US #81: a `US` ganhou `modelo` e `esforco` (nulos até `orq us status --modelo/--esforco`). Aditivo; a migration 0007 só acrescenta colunas nulas e declara leitor 4 e escritor 5.
+- Ainda versão 1, US #128: `Coordenador` e `Onda` ganharam `modelo` e `esforco` (modelo do coordenador), e a `US` ganhou `modelo_executor`, `esforco_executor`, `modelo_revisor` e `esforco_revisor` para registrar separadamente o modelo do executor (`implementacao`) e do revisor (`revisao`) sem sobrescrever o anterior. Aditivo, `versao` não sobe; a migration 0019 acrescenta colunas nulas, preenche os novos campos de US a partir de `modelo`/`esforco` existentes e declara leitor 17 e escritor 17.
 
 - Ainda versão 1, US #100: a `US` ganhou `espera_motivo` (texto curto ou nulo, até 200 caracteres; nulo até `orq us espera`). Aditivo, `versao` não sobe; a migration 0010 só acrescenta uma coluna nula e declara leitor 4 e escritor 5. O diário ganhou o evento `us.espera`. Sair de `wait` limpa o motivo.
 
@@ -113,6 +114,8 @@ Coordenador {
   "pane_id": string|null,                  # pane do Herdr do coordenador
   "workspace_id": string|null,
   "projeto_padrao": string|null,           # slug do Taiga usado em TG-<n> sem projeto
+  "modelo": string|null,                   # id do modelo do coordenador ("claude-opus-4-6"); nulo se não informado
+  "esforco": string|null,                  # esforço do coordenador ("high"); nulo se não informado
   "registrado_em": data,                   # último registro
   "herdr": Herdr|null,                     # nulo sem pane_id
   "ondas": [Onda]
@@ -127,6 +130,8 @@ Onda {
   "nome": string,                          # nome da onda no pane do coordenador (orq onda criar --nome); "" numa onda antiga cujo título não começa por um nome válido (campo novo, aditivo: não sobe `versao`)
   "autorizacao_ate": "plano"|"mr-pronta"|"merge",
   "ordem": "estrita"|"livre",
+  "modelo": string|null,                   # id do modelo do coordenador da onda (ou herdado do coordenador registrado)
+  "esforco": string|null,                  # esforço do coordenador da onda
   "criada_em": data,
   "encerrada_em": data|null,
   "us": [US],
@@ -163,6 +168,10 @@ US {
   "rodada": int|null,
   "modelo": string|null,                   # id do modelo do pane ("claude-fable-5-2"); nulo até o status vir com --modelo
   "esforco": string|null,                  # esforço do pane ("medium"); nulo se não informado
+  "modelo_executor": string|null,          # id do modelo do executor (implementacao); mantido ao passar para revisão
+  "esforco_executor": string|null,         # esforço do executor
+  "modelo_revisor": string|null,           # id do modelo do revisor (revisao)
+  "esforco_revisor": string|null,          # esforço do revisor
   "espera_motivo": string|null,            # por que a US espera (bloqueio externo), registrado por `orq us espera`; nulo sem motivo
   "spec": Spec|null,                       # a spec registrada (`orq spec registrar`); nulo sem registro
   "atualizado_em": data,

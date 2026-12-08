@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/BasisTI/orq/internal/output"
@@ -19,38 +18,42 @@ var (
 
 // US é uma User Story dentro de uma onda.
 type US struct {
-	ID           string      `json:"id"`    // TG-215
-	Chave        string      `json:"chave"` // projeto/215
-	Projeto      string      `json:"projeto"`
-	Ref          int         `json:"ref"`
-	OndaID       int64       `json:"onda_id"`
-	Posicao      int         `json:"posicao"`
-	DependeDe    []string    `json:"depende_de"`
-	Status       string      `json:"status"`
-	PaneID       *string     `json:"pane_id"`
-	Papel        *string     `json:"papel"`
-	Rodada       *int        `json:"rodada"`
-	Modelo       *string     `json:"modelo"`        // id do modelo do pane, ex. "claude-fable-5-2"
-	Esforco      *string     `json:"esforco"`       // nível de esforço do pane, ex. "medium"
-	EsperaMotivo *string     `json:"espera_motivo"` // por que a US espera (bloqueio externo); nulo sem motivo
-	AtualizadoEm string      `json:"atualizado_em"`
-	MRs          []MR        `json:"mrs"`
-	Pendencias   []Pendencia `json:"pendencias"`
-	Herdr        *Herdr      `json:"herdr"` // nulo sem pane
-	Taiga        Taiga       `json:"taiga"`
+	ID              string      `json:"id"`    // TG-215
+	Chave           string      `json:"chave"` // projeto/215
+	Projeto         string      `json:"projeto"`
+	Ref             int         `json:"ref"`
+	OndaID          int64       `json:"onda_id"`
+	Posicao         int         `json:"posicao"`
+	DependeDe       []string    `json:"depende_de"`
+	Status          string      `json:"status"`
+	PaneID          *string     `json:"pane_id"`
+	Papel           *string     `json:"papel"`
+	Rodada          *int        `json:"rodada"`
+	Modelo          *string     `json:"modelo"`           // id do modelo do pane, ex. "claude-fable-5-2"
+	Esforco         *string     `json:"esforco"`          // nível de esforço do pane, ex. "medium"
+	ModeloExecutor  *string     `json:"modelo_executor"`  // id do modelo do executor (implementacao)
+	EsforcoExecutor *string     `json:"esforco_executor"` // nível de esforço do executor
+	ModeloRevisor   *string     `json:"modelo_revisor"`   // id do modelo do revisor (revisao)
+	EsforcoRevisor  *string     `json:"esforco_revisor"`  // nível de esforço do revisor
+	EsperaMotivo    *string     `json:"espera_motivo"`    // por que a US espera (bloqueio externo); nulo sem motivo
+	AtualizadoEm    string      `json:"atualizado_em"`
+	MRs             []MR        `json:"mrs"`
+	Pendencias      []Pendencia `json:"pendencias"`
+	Herdr           *Herdr      `json:"herdr"` // nulo sem pane
+	Taiga           Taiga       `json:"taiga"`
 	// Spec é a spec registrada da US com o estado; nula sem registro.
 	Spec *SpecUS `json:"spec"`
 }
 
 func carregarUS(ctx context.Context, q querier, clause string, args ...any) ([]US, error) {
-	rows, err := q.QueryContext(ctx, `SELECT projeto, ref, onda_id, posicao, status, pane_id, papel, rodada, modelo, esforco, espera_motivo, atualizado_em FROM us `+clause+` ORDER BY onda_id, posicao`, args...)
+	rows, err := q.QueryContext(ctx, `SELECT projeto, ref, onda_id, posicao, status, pane_id, papel, rodada, modelo, esforco, modelo_executor, esforco_executor, modelo_revisor, esforco_revisor, espera_motivo, atualizado_em FROM us `+clause+` ORDER BY onda_id, posicao`, args...)
 	if err != nil {
 		return nil, err
 	}
 	us := []US{}
 	for rows.Next() {
 		var u US
-		if err := rows.Scan(&u.Projeto, &u.Ref, &u.OndaID, &u.Posicao, &u.Status, &u.PaneID, &u.Papel, &u.Rodada, &u.Modelo, &u.Esforco, &u.EsperaMotivo, &u.AtualizadoEm); err != nil {
+		if err := rows.Scan(&u.Projeto, &u.Ref, &u.OndaID, &u.Posicao, &u.Status, &u.PaneID, &u.Papel, &u.Rodada, &u.Modelo, &u.Esforco, &u.ModeloExecutor, &u.EsforcoExecutor, &u.ModeloRevisor, &u.EsforcoRevisor, &u.EsperaMotivo, &u.AtualizadoEm); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -207,8 +210,25 @@ type MudancaStatus struct {
 	Forcar  bool
 }
 
-// LimiteModelo é o tamanho máximo, em runas, do id do modelo e do esforço.
-const LimiteModelo = 80
+// papelDoModelo decide a qual papel da US pertence o --modelo/--esforco informado:
+// usa --papel quando explícito; senão, infere do status (exec → implementacao, rev → revisao,
+// done → papel gravado).
+func papelDoModelo(m MudancaStatus, atual US) string {
+	if m.Papel != nil {
+		return *m.Papel
+	}
+	switch m.Status {
+	case "exec":
+		return "implementacao"
+	case "rev":
+		return "revisao"
+	case "done":
+		if atual.Papel != nil {
+			return *atual.Papel
+		}
+	}
+	return ""
+}
 
 // AtualizarStatus muda o status da US e, se vierem, o pane, o papel e a rodada. Toda transição
 // é livre, inclusive as idas e voltas entre exec e rev, menos sair de done, que exige Forcar.
@@ -223,13 +243,11 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 	if m.Rodada != nil && *m.Rodada < 1 {
 		return US{}, false, uso("--rodada precisa ser 1 ou mais", "")
 	}
-	for nome, v := range map[string]*string{"--modelo": m.Modelo, "--esforco": m.Esforco} {
-		if v == nil {
-			continue
-		}
-		if strings.TrimSpace(*v) == "" || temControle(*v) || strings.ContainsFunc(*v, unicode.IsSpace) || utf8.RuneCountInString(*v) > LimiteModelo {
-			return US{}, false, uso(fmt.Sprintf("%s inválido", nome), fmt.Sprintf("use uma palavra sem espaço nem caractere de controle, de até %d caracteres", LimiteModelo))
-		}
+	if err := validarModelo("--modelo", m.Modelo); err != nil {
+		return US{}, false, err
+	}
+	if err := validarModelo("--esforco", m.Esforco); err != nil {
+		return US{}, false, err
 	}
 	if m.Pane != nil && temControle(*m.Pane) {
 		return US{}, false, uso("pane com caractere de controle", "")
@@ -242,8 +260,8 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 			return err
 		}
 		var atual US
-		err = tx.QueryRowContext(ctx, `SELECT status, pane_id, papel, rodada, modelo, esforco, espera_motivo FROM us WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref).
-			Scan(&atual.Status, &atual.PaneID, &atual.Papel, &atual.Rodada, &atual.Modelo, &atual.Esforco, &atual.EsperaMotivo)
+		err = tx.QueryRowContext(ctx, `SELECT status, pane_id, papel, rodada, modelo, esforco, modelo_executor, esforco_executor, modelo_revisor, esforco_revisor, espera_motivo FROM us WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref).
+			Scan(&atual.Status, &atual.PaneID, &atual.Papel, &atual.Rodada, &atual.Modelo, &atual.Esforco, &atual.ModeloExecutor, &atual.EsforcoExecutor, &atual.ModeloRevisor, &atual.EsforcoRevisor, &atual.EsperaMotivo)
 		if err != nil {
 			return err
 		}
@@ -272,6 +290,38 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if m.Esforco != nil && !iguais(atual.Esforco, m.Esforco) {
 			detalhe["esforco"] = *m.Esforco
 		}
+		novoModExec, novoEsfExec := atual.ModeloExecutor, atual.EsforcoExecutor
+		novoModRev, novoEsfRev := atual.ModeloRevisor, atual.EsforcoRevisor
+		if m.Modelo != nil || m.Esforco != nil {
+			switch papelDoModelo(m, atual) {
+			case "implementacao":
+				if m.Modelo != nil {
+					novoModExec = m.Modelo
+				}
+				if m.Esforco != nil {
+					novoEsfExec = m.Esforco
+				}
+			case "revisao":
+				if m.Modelo != nil {
+					novoModRev = m.Modelo
+				}
+				if m.Esforco != nil {
+					novoEsfRev = m.Esforco
+				}
+			}
+		}
+		if !iguais(atual.ModeloExecutor, novoModExec) && novoModExec != nil {
+			detalhe["modelo_executor"] = *novoModExec
+		}
+		if !iguais(atual.EsforcoExecutor, novoEsfExec) && novoEsfExec != nil {
+			detalhe["esforco_executor"] = *novoEsfExec
+		}
+		if !iguais(atual.ModeloRevisor, novoModRev) && novoModRev != nil {
+			detalhe["modelo_revisor"] = *novoModRev
+		}
+		if !iguais(atual.EsforcoRevisor, novoEsfRev) && novoEsfRev != nil {
+			detalhe["esforco_revisor"] = *novoEsfRev
+		}
 		// O motivo vale para a US que espera: sair de wait o limpa, com o evento us.espera na
 		// mesma transação (um motivo esquecido mostraria o oposto do que acontece).
 		limpaEspera := m.Status != "wait" && atual.EsperaMotivo != nil
@@ -291,8 +341,8 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 				return err
 			}
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE us SET status = ?, pane_id = COALESCE(?, pane_id), papel = COALESCE(?, papel), rodada = COALESCE(?, rodada), modelo = COALESCE(?, modelo), esforco = COALESCE(?, esforco), atualizado_em = ?
-			WHERE projeto = ? AND ref = ?`, m.Status, m.Pane, m.Papel, m.Rodada, m.Modelo, m.Esforco, s.agora(), alvo.Projeto, alvo.Ref)
+		_, err = tx.ExecContext(ctx, `UPDATE us SET status = ?, pane_id = COALESCE(?, pane_id), papel = COALESCE(?, papel), rodada = COALESCE(?, rodada), modelo = COALESCE(?, modelo), esforco = COALESCE(?, esforco), modelo_executor = ?, esforco_executor = ?, modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ?
+			WHERE projeto = ? AND ref = ?`, m.Status, m.Pane, m.Papel, m.Rodada, m.Modelo, m.Esforco, novoModExec, novoEsfExec, novoModRev, novoEsfRev, s.agora(), alvo.Projeto, alvo.Ref)
 		if err != nil {
 			return err
 		}

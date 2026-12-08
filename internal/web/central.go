@@ -244,12 +244,12 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 // escondido até alguém conferir que ele é seguro e o incluir aqui. Ficam de fora, de propósito,
 // pane_id, workspace_id, pane_origem e pane_liberado_de.
 var camposDoDiario = map[string][]string{
-	"coord.registrar":         {"projeto_padrao"},
+	"coord.registrar":         {"projeto_padrao", "modelo", "esforco"},
 	"projeto.tom":             {"projeto", "indice"},
-	"onda.criar":              {"titulo", "nome", "autorizacao_ate", "ordem", "us", "depende_de", "movidas"},
+	"onda.criar":              {"titulo", "nome", "autorizacao_ate", "ordem", "modelo", "esforco", "us", "depende_de", "movidas"},
 	"onda.adicionar":          {"us", "apos", "movidas"},
 	"onda.encerrar":           {},
-	"us.status":               {"de", "para", "status", "papel", "rodada", "modelo", "modelo_antes", "esforco", "forcado", "motivo"},
+	"us.status":               {"de", "para", "status", "papel", "rodada", "modelo", "modelo_antes", "esforco", "modelo_executor", "esforco_executor", "modelo_revisor", "esforco_revisor", "forcado", "motivo"},
 	"us.espera":               {"motivo", "motivo_antes", "limpou", "motivo_da_limpeza"},
 	"mr.add":                  {"url", "projeto_path", "iid", "iac"},
 	"mr.rm":                   {"url"},
