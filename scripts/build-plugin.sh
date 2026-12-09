@@ -28,12 +28,25 @@ if [ -z "$go_bin" ]; then
 	exit 1
 fi
 
-versao=dev
+versao=${ORQ_VERSION:-}
 commit=
 if command -v git >/dev/null 2>&1 && git rev-parse --git-dir >/dev/null 2>&1; then
-	versao=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
-	versao=${versao#v}
 	commit=$(git rev-parse HEAD 2>/dev/null || true)
+	if [ -z "$versao" ]; then
+		tag=$(git describe --tags --exact-match 2>/dev/null || true)
+		if [ -n "$tag" ]; then
+			versao=${tag#production-}
+			versao=${versao#v}
+		else
+			versao=$(TZ=America/Sao_Paulo git show -s --format=%cd --date=format-local:%Y.%m.%d HEAD 2>/dev/null || true)
+		fi
+		if [ -n "$versao" ] && [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null || true)" ]; then
+			versao="${versao}-dirty"
+		fi
+	fi
+fi
+if [ -z "$versao" ]; then
+	versao=dev
 fi
 
 mkdir -p bin

@@ -296,7 +296,7 @@ Em `onda list` e `pend list`, `--coord` filtra pelo coordenador dono da onda; em
 | `orq limpar <ref> [--dry-run] [--forcar]` | Com todas as MRs da US mescladas, fecha os panes, remove o worktree, as branches, as pastas e os recursos Docker da US; o que não passa numa conferência fica preservado, com o motivo. `--dry-run` só mostra. Recusa se o `recursos.json` não registra repo nem pane; `--forcar` segue (não vale com `--onda`). |
 | `orq limpar --onda <id> [--dry-run]` | Remove os recursos Docker com o rótulo `orq.onda=<id>` de uma onda encerrada ou pronta para encerrar. |
 | `orq upgrade [--ref main]` | Atualiza o `orq` do `go install` e o do plugin, reinicia o daemon e confere que todos estão no mesmo commit (veja [Atualização](#atualização)). |
-| `orq version` | Versão, commit e `schema` (a última migration que o binário embute). |
+| `orq version` | Versão (CalVer), commit, versão da API suportada e `schema` (a última migration que o binário embute). |
 
 ### Daemon e enriquecedores
 
@@ -533,7 +533,7 @@ O manifesto é o `herdr-plugin.toml` da raiz (id `orq`, Linux, Herdr 0.9.3+):
 
 | Entrada | O que faz |
 |---|---|
-| `[[build]]` | `scripts/build-plugin.sh`: `go build` para `bin/orq`, com a versão do `git describe`. |
+| `[[build]]` | `scripts/build-plugin.sh`: `go build` para `bin/orq`, com a versão CalVer derivada da tag ou data do commit. |
 | `[[startup]]` | `orq daemon --detach --espera-servidor 10m` no início do servidor do Herdr (não no `plugin link` nem no `enable`). O `flock` de `daemon.lock` impede um segundo daemon. |
 | ação `abrir-central` | `orq central abrir`. |
 | ação `popup-todos` | abre o pane `todos` (popup de 85% × 80% com `orq tui --todos`). |
