@@ -34,6 +34,8 @@ type MaqTopo struct {
 	Online, Total int
 	Grupos        []MaqGrupo
 	Oob           bool
+	// Atual: a página é /maquinas (o link do painel leva aria-current).
+	Atual bool
 }
 
 func maqVista(m central.Maquina) MaqVista {
@@ -118,6 +120,7 @@ func (s *Servidor) maquinas(w http.ResponseWriter, r *http.Request) {
 	}
 	eu := idDe(r)
 	topo := topoMaquinas(snap.Maquinas, ehGerente(r))
+	topo.Atual = true
 	d := paginaMaquinas{base: base{Titulo: "Máquinas", Usuario: usuarioDe(r), Abas: abasDe(snap, ""), Maquinas: topo}}
 	i := 0
 	for _, g := range topo.Grupos {

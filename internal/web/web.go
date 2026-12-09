@@ -200,6 +200,9 @@ type base struct {
 	Cheia bool
 	// Maquinas é a lista compacta do cabeçalho; nula nas páginas de erro.
 	Maquinas *MaqTopo
+	// Ativa é a tela do cabeçalho em que se está ("tokens"); vazia nas demais. A de máquinas vai
+	// em MaqTopo.Atual, porque o link dela mora no painel do cabeçalho.
+	Ativa string
 }
 
 // comAbas põe a faixa de abas na base de uma página, lendo as contagens do snapshot. Sem

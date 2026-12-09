@@ -1,4 +1,5 @@
 {{define "tokens"}}{{template "topo" .}}
+<p class="voltar"><a href="/"><svg class="ic" aria-hidden="true"><use href="#i-voltar"/></svg>Central</a></p>
 <h1 class="t-pagina">Tokens de máquina</h1>
 <p class="ordem-nota">Para uma máquina sem ninguém na frente para aprovar o <code>orq login</code>. O token vale como você; revogar é definitivo.</p>
 {{if .Novo}}<section class="token-novo" aria-labelledby="t-novo">
@@ -11,7 +12,8 @@
 <input type="text" name="nome" class="input input-bordered w-full" maxlength="60" required placeholder="cedagente"></label>
 <div class="acoes"><button type="submit" class="btn btn-primary">Gerar token</button></div>
 </form>
-{{if .Tokens}}<ul class="token-lista">{{range .Tokens}}<li class="token-item"><span class="token-dados"><strong>{{.Maquina}}</strong> <span class="selo selo-{{.EstadoCls}}">{{.Estado}}</span><span class="meta">criado em {{.CriadoEm}} · {{.UltimoUso}}</span></span>{{if .Ativo}}<form method="post" action="/tokens/{{.ID}}/revogar"><button type="submit" class="btn btn-sm">Revogar</button></form>{{end}}</li>
+{{if .Tokens}}<ul class="token-lista">{{range .Tokens}}<li class="token-item"><span class="token-dados"><strong>{{.Maquina}}</strong> <span class="selo selo-{{.EstadoCls}}">{{.Estado}}</span><span class="meta">criado em {{.CriadoEm}} · {{.UltimoUso}}</span></span>{{if .Ativo}}<details class="revogar"><summary class="btn btn-sm">Revogar</summary>
+<form class="revogar-conf" method="post" action="/tokens/{{.ID}}/revogar"><p class="revogar-perg">Confirmar revogação definitiva do token de <strong>{{.Maquina}}</strong>?</p><div class="acoes"><button type="submit" class="btn btn-sm btn-error">Revogar definitivamente</button><a class="btn btn-sm" href="/tokens">Cancelar</a></div></form></details>{{end}}</li>
 {{end}}</ul>{{else}}<p class="vazio-linha vazio-caixa">Nenhum token de máquina.</p>{{end}}
 {{template "rodape" .}}{{end}}
 

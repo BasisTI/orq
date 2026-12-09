@@ -26,7 +26,7 @@ func (s *Servidor) paginaDosTokens(w http.ResponseWriter, r *http.Request, novo,
 		s.falha(w, r, err, "/")
 		return
 	}
-	d := paginaTokens{base: s.comAbas(r, base{Titulo: "Tokens de máquina", Usuario: usuarioDe(r)}, ""), Novo: novo, NovoMaquina: maquina}
+	d := paginaTokens{base: s.comAbas(r, base{Titulo: "Tokens de máquina", Usuario: usuarioDe(r), Ativa: "tokens"}, ""), Novo: novo, NovoMaquina: maquina}
 	for _, t := range ts {
 		v := tokenVista{ID: t.ID, Maquina: t.Maquina, CriadoEm: s.quando(t.CriadoEm), UltimoUso: "nunca usado", Estado: "ativo", EstadoCls: "ok", Ativo: true}
 		if t.UltimoUso != nil {

@@ -48,7 +48,9 @@ type SpecPainel struct {
 	// Faixa do topo: estado da spec, ref, SHA e hora da leitura.
 	Estado                     Selo
 	Ref, SHA, SHACurto, LidaEm string
-	Versao                     string // "atual" ou "da validação"
+	// Versao diz que versão é a do SHA: "atual", "da validação", "última lida" (a leitura mais
+	// recente falhou) ou "cache — máquina offline" (quem lê a spec não está dando sinal).
+	Versao string
 	// AvisoVersao é "Versão N — substituída em DD/MM/AAAA HH:MM", a partir da versão 2 do registro.
 	AvisoVersao string
 	// Aviso explica o que falta (leitura ainda não feita, versão não guardada); Erro, a última falha
@@ -86,6 +88,13 @@ func rotuloAba(a central.ArquivoSpec) string {
 	return strings.TrimSuffix(nome, ".md")
 }
 
+// O rótulo ao lado do SHA na faixa da spec. Só é "atual" o que a última leitura confirmou.
+const (
+	versaoAtual        = "atual"
+	versaoUltimaLida   = "última lida"
+	versaoCacheOffline = "cache — máquina offline"
+)
+
 // painelSpec monta o painel da versão pedida. href dá o endereço de cada aba (a página da spec e a
 // da pendência têm o seu); sha é o que foi pedido ("" é a atual) e serve ao aviso de versão ausente.
 func (s *Servidor) painelSpec(sc central.SpecCache, sha, aba string, href func(chave string) string) SpecPainel {
@@ -118,9 +127,12 @@ func (s *Servidor) painelSpec(sc central.SpecCache, sha, aba string, href func(c
 	}
 	p.Tem = true
 	p.SHA, p.SHACurto, p.LidaEm = v.SHA, shaCurto(v.SHA), s.quando(v.LidaEm)
-	p.Versao = "atual"
-	if sha != "" {
+	p.Versao = versaoAtual
+	switch {
+	case sha != "":
 		p.Versao = "da validação"
+	case p.Erro != "":
+		p.Versao = versaoUltimaLida
 	}
 	porCaminho := map[string]string{}
 	for _, a := range v.Arquivos {
@@ -199,9 +211,13 @@ func (s *Servidor) spec(w http.ResponseWriter, r *http.Request) {
 	if snap, err := s.fonte().Snapshot(r.Context(), false); err == nil {
 		maquina = maquinaDaUS(snap, u)
 	}
+	// Com a máquina offline ninguém confere a forja: o SHA é o do cache, não o de agora.
+	if p.Tem && maquina != nil && !maquina.Online {
+		p.Versao = versaoCacheOffline
+	}
 	s.pagina(w, http.StatusOK, "spec", specPagina{
 		Maquina: maquina,
-		base:    s.comAbas(r, base{Titulo: "Spec da " + refs.Exibir(u.Ref), Usuario: usuarioDe(r), Larga: true}, abaTodos),
+		base:    s.comAbas(r, base{Titulo: "Spec da " + refs.Exibir(u.Ref), Usuario: usuarioDe(r), Larga: true}, ""),
 		US:      refs.Exibir(u.Ref),
 		Voltar:  "/",
 		Painel:  p,
