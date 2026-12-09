@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-10-22T00:00:00Z",
+  "generatedAt": "2026-12-09T22:18:00Z",
   "title": "Design System: orq Central web v2",
   "extensions": {
     "colorMeta": {
@@ -114,17 +114,23 @@
       "Do manter o estado inteiro na barra da onda fechada; o que depende da pessoa sobe para a frente.",
       "Do usar selo com texto (e ícone, quando cabe) para todo estado; tracejado para desconhecido e sem estado; relógio e \"vencido\" para dado velho.",
       "Do usar o mesmo vocabulário em todo lugar: \"pipeline falhou\", \"MR pronta\", \"esperam você\".",
-      "Do marcar a aba ativa por aria-current=\"page\".",
-      "Do usar laranja só em marca, aba ativa e foco; #B35A00 onde tocar texto ou anel.",
-      "Do manter esmaecido ≥70%, contorno de controle ≥3:1 (#66768A) e placeholder #5B6B7A."
+      "Do ordenar as ondas por atenção e dizê-lo numa nota; estados do agente em português com o código no `title`.",
+      "Do marcar a aba ativa por `aria-current=\"page\"`.",
+      "Do usar laranja só em marca, aba ativa e foco; `#B35A00` onde o laranja tocar texto ou anel.",
+      "Do manter esmaecido ≥70%, contorno de controle ≥3:1 (`#66768A`) e placeholder `#5B6B7A`.",
+      "Do dar às ações alvo de 44px ou mais.",
+      "Do confirmar a resposta no lugar (item fechado + toast), nunca em modal."
     ],
     "donts": [
       "Don't pôr cartão dentro de cartão; separe por filete de 1px.",
       "Don't usar kicker/eyebrow acima de títulos.",
-      "Don't usar sombra ou gradiente decorativos.",
+      "Don't usar sombra ou gradiente decorativos; a sombra do toast é a única, por flutuar.",
       "Don't usar fonte do sistema como voz de título.",
-      "Don't transmitir estado só por cor, nem usar a cor do projeto fora do ponto.",
-      "Don't pôr o banner em tela com dados, nem o banner escuro; don't manter o cartão creme depois que a arte nova chegar."
+      "Don't transmitir estado só por cor, nem usar a cor do projeto fora do ponto, nem passar de 4 tons.",
+      "Don't usar texto laranja `#F68B1F` nem esmaecer texto abaixo de 70%.",
+      "Don't mostrar nome, pane ou workspace do Herdr; don't mostrar dado vencido como atual.",
+      "Don't pôr o banner em tela com dados, nem o banner escuro; don't pôr cartão (nem o creme) atrás do banner.",
+      "Don't trocar o que está aberto ou digitado na atualização de 30 s."
     ]
   }
 }
