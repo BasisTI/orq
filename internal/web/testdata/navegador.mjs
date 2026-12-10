@@ -29,9 +29,14 @@ async function checarCentral(pagina, nome, falhas) {
     const barras = [...document.querySelectorAll('details.onda > summary')];
     const lim = [...document.querySelectorAll('.onda-lim')];
     const link = document.querySelector('.situacao-lista a');
-    const faixa = document.querySelector('.abas-in');
+    const nav = document.querySelector('.abas');
+    const faixa = nav?.querySelector('.abas-in');
     const atual = faixa?.querySelector('a[aria-current="page"]');
-    const rA = atual?.getBoundingClientRect(), rF = faixa?.getBoundingClientRect();
+    const pend = faixa?.querySelector('.abas-fim a');
+    const primeiraOnda = document.querySelector('details.onda');
+    const rA = atual?.getBoundingClientRect(), rF = faixa?.getBoundingClientRect(), rP = pend?.getBoundingClientRect();
+    const altNav = nav ? nav.getBoundingClientRect().height : 0;
+    const recuoOnda = primeiraOnda ? parseFloat(getComputedStyle(primeiraOnda).scrollMarginTop || '0') : null;
     return {
       ondas: barras.length,
       progressos: document.querySelectorAll('details.onda progress.prog-bar').length,
@@ -43,6 +48,10 @@ async function checarCentral(pagina, nome, falhas) {
       faixaRola: faixa ? faixa.scrollWidth > faixa.clientWidth + 1 : false,
       faixaEsmaecida: faixa ? (faixa.hasAttribute('data-dir') || faixa.hasAttribute('data-esq')) && getComputedStyle(faixa).maskImage !== 'none' : false,
       abaAtivaNaVista: rA && rF ? rA.left >= rF.left - 1 && rA.right <= rF.right + 1 : false,
+      abaPendenciasNaVista: rP && rF ? rP.left >= rF.left - 1 && rP.right <= rF.right + 1 && rP.bottom <= rF.bottom + 1 : true,
+      recuoAncoraInsuficiente: recuoOnda !== null && altNav > 0 && recuoOnda < altNav,
+      altNav,
+      recuoOnda,
       sobreposicao: barras.some((b) => b.scrollWidth > b.clientWidth + 1 || [...b.children].some((c) => c.getBoundingClientRect().right > b.getBoundingClientRect().right + 1)),
       // A barra da US cabe no cartão e o selo "espera você" não sai dele, com ou sem motivo (US #100).
       barrasUS: [...document.querySelectorAll('.us-sum')].filter((b) => b.scrollWidth > b.clientWidth + 1 || [...b.children].some((c) => c.getBoundingClientRect().right > b.getBoundingClientRect().right + 1)).map((b) => b.id),
@@ -55,6 +64,9 @@ async function checarCentral(pagina, nome, falhas) {
   if (nome === '1440' && !m.limiteEmUmaLinha) falhas.push(`coluna "limite · ordem" quebra em 1440 px (${m.limiteMaisLongo})`);
   if (m.linkSublinhado === false) falhas.push('o link "N pendências esperam você" não tem sublinhado');
   if (nome === '390' && m.faixaRola && !m.faixaEsmaecida) falhas.push('a faixa de abas rola no celular e não indica (borda esmaecida)');
+  if (nome !== '390' && m.faixaRola) falhas.push('a faixa de abas gera rolagem horizontal no desktop');
+  if (nome !== '390' && !m.abaPendenciasNaVista) falhas.push('a aba Pendências está cortada ou fora da faixa no desktop');
+  if (m.recuoAncoraInsuficiente) falhas.push(`scroll-margin-top (${m.recuoOnda}px) menor que a altura da faixa .abas (${m.altNav}px)`);
   if (!m.abaAtivaNaVista) falhas.push('a aba ativa não está inteira na vista da faixa');
   if (m.sobreposicao) falhas.push('barra de onda com conteúdo para fora da própria largura');
   if (m.barrasUS.length) falhas.push(`barra de US com conteúdo para fora da própria largura (${m.barrasUS.length}): ${m.barrasUS.slice(0, 3).join(', ')}`);

@@ -1,7 +1,8 @@
 // JS próprio da web: nada mais que isto, sem dependência. O resto é do htmx e do servidor.
 // 1) Abre os <details> ancestrais de location.hash (na carga e em hashchange) e rola até o alvo.
-// 2) Faixa de abas: rola a aba ativa para a vista e marca, em data-esq e data-dir, de que lado
-//    ainda há aba escondida (o CSS esmaece essa borda).
+// 2) Faixa de abas: no celular rola a aba ativa para a vista e marca data-esq/data-dir; no desktop
+//    (quebra em linhas) conta quantas linhas visuais a barra ocupa e marca data-linhas em .abas
+//    para ajustar scroll-margin-top das âncoras e o topo sticky da coluna lateral.
 // 3) Envios de resposta: o hx-sync "queue all" do formulário guarda os pedidos presos ao elemento
 //    original, e o htmx descarta o pedido que sai da fila com o elemento já fora da página. Por
 //    isso, enquanto há envio em voo ou na fila, a página não troca o fragmento (filtro) nem
@@ -28,19 +29,30 @@
     el.scrollIntoView({ block: 'start' });
   }
   function abas() {
-    var faixa = document.querySelector('.abas-in');
+    var nav = document.querySelector('.abas');
+    var faixa = nav && nav.querySelector('.abas-in');
     if (!faixa) return;
     function marcar() {
-      faixa.toggleAttribute('data-esq', faixa.scrollLeft > 1);
-      faixa.toggleAttribute('data-dir', faixa.scrollLeft < faixa.scrollWidth - faixa.clientWidth - 1);
+      var rola = faixa.scrollWidth > faixa.clientWidth + 1;
+      faixa.toggleAttribute('data-esq', rola && faixa.scrollLeft > 1);
+      faixa.toggleAttribute('data-dir', rola && faixa.scrollLeft < faixa.scrollWidth - faixa.clientWidth - 1);
+      var itens = faixa.querySelectorAll('li');
+      var linhas = 0, ultimoTop = -Infinity;
+      itens.forEach(function (li) {
+        var top = li.getBoundingClientRect().top;
+        if (top - ultimoTop > 4) { linhas++; ultimoTop = top; }
+      });
+      if (linhas >= 2) nav.setAttribute('data-linhas', String(Math.min(linhas, 4)));
+      else nav.removeAttribute('data-linhas');
     }
     var atual = faixa.querySelector('a[aria-current="page"]');
-    if (atual) {
+    if (atual && faixa.scrollWidth > faixa.clientWidth + 1) {
       var f = faixa.getBoundingClientRect(), a = atual.getBoundingClientRect();
       faixa.scrollLeft += a.left - f.left - (f.width - a.width) / 2;
     }
     faixa.addEventListener('scroll', marcar, { passive: true });
     window.addEventListener('resize', marcar);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(marcar);
     marcar();
   }
   // Formulários de resposta com envio ainda não terminado (em voo ou na fila do htmx). O controle

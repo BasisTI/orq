@@ -201,6 +201,32 @@ func TestNavegadorSobAPoliticaDeSeguranca(t *testing.T) {
 			t.Error(p)
 		}
 	})
+
+	// US #133: com 8 projetos abertos + Pendências, a barra de abas não gera rolagem horizontal nem
+	// corta Pendências nas larguras desktop (1100, 1280, 1440, 1600) e mantém scroll-margin-top >= altura da barra.
+	t.Run("MuitosProjetos", func(t *testing.T) {
+		mp := abrirStore(t)
+		ctx := context.Background()
+		base := servirNoNavegador(t, mp, nil)
+		ctxU := daAna(t, ctx, mp)
+		projetos := []string{"colabora-dados", "ecm", "identity-hub", "infra-2025", "liven-painel", "orq", "plataforma-iac", "trabalhe-conosco"}
+		for i, proj := range projetos {
+			co, err := mp.RegistrarCoord(ctxU, central.Registro{Nome: fmt.Sprintf("coord-%d", i+1), Pane: fmt.Sprintf("wA:p%d", i+1), Projeto: proj})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := mp.CriarOnda(ctxU, co, central.NovaOnda{Titulo: "Onda de " + proj, US: []refs.US{refsUS(proj, 100+i)}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := mp.RegistrarPendencia(ctxU, central.NovaPendencia{US: refsUS("trabalhe-conosco", 107), Tipo: "duvida", Titulo: "Pendência com muitas abas", Autor: "worker", Detalhe: "Detalhe.", Slug: "mp", Hash: "hmp"}); err != nil {
+			t.Fatal(err)
+		}
+		r := rodarNode(t, append(env, "ORQ_CAPTURA_PREFIXO=muitos-projetos-"), "navegador.mjs", base, "/", "/projeto/trabalhe-conosco", "/pendencias")
+		for _, p := range r.Problemas {
+			t.Error(p)
+		}
+	})
 }
 
 // controle é o canal de teste que muda o banco enquanto o navegador está aberto (o navegador

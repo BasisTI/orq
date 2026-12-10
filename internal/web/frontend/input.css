@@ -176,7 +176,13 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
 .abas-in a { display: flex; align-items: center; gap: .45rem; min-height: 3rem; padding: 0 .85rem; color: var(--color-base-content); text-decoration: none; white-space: nowrap; font-weight: 700; }
 .abas-in a:hover { background: var(--color-base-200); }
 .abas-in a[aria-current="page"] { color: var(--navy); box-shadow: inset 0 -3px 0 var(--laranja); }
-@media (min-width: 900px) { .abas-fim { margin-left: auto; } }
+/* A partir de 760 px a barra quebra em linhas limpas em vez de rolar na horizontal (US #133),
+   mantendo alvo >= 44 px (2.75rem = 46.75px) e a aba Pendências sempre inteira à direita. */
+@media (min-width: 760px) {
+  .abas-in { flex-wrap: wrap; align-items: stretch; overflow-x: visible; padding: 0 12px; column-gap: .15rem; }
+  .abas-in a { min-height: 2.75rem; height: 100%; padding: 0 .65rem; gap: .35rem; }
+  .abas-fim { margin-left: auto; }
+}
 
 /* ---------- página ---------- */
 .pagina { flex: 1; width: 100%; max-width: 1360px; margin: 0 auto; padding: 16px; }
@@ -241,16 +247,24 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
 .proj-chip-2 { background: #E7F5EE; color: #165A38; border-color: #BEE2CE; }
 .proj-chip-3 { background: #F8EAF5; color: #6D1B5D; border-color: #E4C1DD; }
 
-/* abas: contagem, projeto e a borda esmaecida de quem rola (o app.js marca data-esq e data-dir) */
+/* abas: contagem, projeto e a borda esmaecida de quem rola no celular (o app.js marca data-esq e data-dir) */
 .abas-n { font-weight: 400; color: var(--suave); background: var(--color-base-200); border-radius: 9999px; padding: 0 .5rem; font-size: .85rem; min-width: 1.5rem; text-align: center; font-variant-numeric: tabular-nums; }
 .abas-n-aviso { background: #8F5A00; color: #fff; font-weight: 700; }
-.abas-in[data-dir] { mask-image: linear-gradient(to right, #000 calc(100% - 2.25rem), transparent); }
-.abas-in[data-esq] { mask-image: linear-gradient(to left, #000 calc(100% - 2.25rem), transparent); }
-.abas-in[data-esq][data-dir] { mask-image: linear-gradient(to right, transparent, #000 2.25rem, #000 calc(100% - 2.25rem), transparent); }
+@media (max-width: 759px) {
+  .abas-in[data-dir] { mask-image: linear-gradient(to right, #000 calc(100% - 2.25rem), transparent); }
+  .abas-in[data-esq] { mask-image: linear-gradient(to left, #000 calc(100% - 2.25rem), transparent); }
+  .abas-in[data-esq][data-dir] { mask-image: linear-gradient(to right, transparent, #000 2.25rem, #000 calc(100% - 2.25rem), transparent); }
+}
 
 /* layout: ondas e coluna lateral */
 .colunas { display: grid; gap: 24px; }
-@media (min-width: 1280px) { .colunas { grid-template-columns: minmax(0, 1fr) 320px; align-items: start; } .rail { position: sticky; top: 4.5rem; } }
+@media (min-width: 1280px) {
+  .colunas { grid-template-columns: minmax(0, 1fr) 320px; align-items: start; }
+  .rail { position: sticky; top: 4.5rem; }
+  .abas[data-linhas="2"] ~ main .rail { top: 7.25rem; }
+  .abas[data-linhas="3"] ~ main .rail { top: 10rem; }
+  .abas[data-linhas="4"] ~ main .rail { top: 12.75rem; }
+}
 @media (min-width: 1280px) and (max-width: 1480px) { .colunas { grid-template-columns: minmax(0, 1fr) 280px; } }
 .principal { min-width: 0; }
 .ordem-nota { color: var(--suave); font-size: .92rem; margin-bottom: .9rem; max-width: 70ch; }
@@ -367,8 +381,11 @@ details[open] > summary .chev { rotate: 90deg; }
 
 /* linha da US */
 .us { border-top: 1px solid var(--linha); }
-/* âncora (/#onda-N, #us, #pend) abaixo da faixa .abas, que é sticky e tem 3rem */
+/* âncora (/#onda-N, #us, #pend) abaixo da faixa .abas, que é sticky e pode quebrar em linhas */
 .onda, .us, .pend { scroll-margin-top: 4rem; }
+.abas[data-linhas="2"] ~ main :is(.onda, .us, .pend) { scroll-margin-top: 7rem; }
+.abas[data-linhas="3"] ~ main :is(.onda, .us, .pend) { scroll-margin-top: 9.75rem; }
+.abas[data-linhas="4"] ~ main :is(.onda, .us, .pend) { scroll-margin-top: 12.5rem; }
 .us:first-child { border-top: 0; }
 .us-sum { display: grid; grid-template-columns: 1.25rem minmax(0, 1fr) auto; grid-template-areas: "chev tit conta" ". selos selos" ". mrs mrs"; gap: .35rem .6rem; padding: .7rem .75rem .7rem 1rem; align-items: center; }
 .us-sum > .chev { grid-area: chev; }
@@ -648,4 +665,7 @@ details[open] > summary .chev { rotate: 90deg; }
 @media (min-width: 1100px) {
   .valid-duas { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
   .valid-resp { position: sticky; top: 4rem; max-height: calc(100vh - 5rem); overflow-y: auto; }
+  .abas[data-linhas="2"] ~ main .valid-resp { top: 6.75rem; max-height: calc(100vh - 7.75rem); }
+  .abas[data-linhas="3"] ~ main .valid-resp { top: 9.5rem; max-height: calc(100vh - 10.5rem); }
+  .abas[data-linhas="4"] ~ main .valid-resp { top: 12.25rem; max-height: calc(100vh - 13.25rem); }
 }
