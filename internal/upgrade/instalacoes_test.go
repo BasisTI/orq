@@ -264,8 +264,17 @@ func TestLimpezaPreservaCwdTravasECheckoutSimbolico(t *testing.T) {
 	}
 	defer func() { _ = syscall.Flock(int(fInUse.Fd()), syscall.LOCK_UN); _ = fInUse.Close() }()
 
+	herdrFake := filepath.Join(raiz, "herdr-fake")
+	escrever(t, herdrFake, `#!/bin/sh
+echo '{"id":"cli:plugin","result":{"plugins":[{"plugin_id":"orq","plugin_root":"`+atual+`","enabled":true}],"type":"plugin_list"}}'
+`, 0o755)
 	amb := Ambiente{
-		Env:      func(string) string { return "" },
+		Env: func(k string) string {
+			if k == "ORQ_HERDR_BIN" {
+				return herdrFake
+			}
+			return ""
+		},
 		Dir:      filepath.Join(raiz, "estado"),
 		ProcRaiz: procFalso,
 	}
@@ -363,5 +372,96 @@ esac
 	}
 	if got := c.versao(c.goBin).Commit; got != commitNovo {
 		t.Errorf("GOBIN/orq commit = %s, queria %s", got, commitNovo)
+	}
+}
+
+// Regressão r2 (Bloqueante): trava real do Herdr em `plugins/.locks/.<id>.lock`, reconsulta
+// falhando aborta sem remover nada, e reconsulta sob trava vendo nova geração `2-0` preserva `2-0`.
+func TestLimpezaRespeitaTravaRealHerdrEReconsultaSobTrava(t *testing.T) {
+	raiz := t.TempDir()
+	pluginsDir := filepath.Join(raiz, "plugins")
+	id := "orq-dd9c25967736"
+	base := filepath.Join(pluginsDir, "github-installations", id)
+	mkGen := func(nome string) string {
+		p := filepath.Join(base, nome, "checkout")
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		escrever(t, filepath.Join(p, "bin", "orq"), "#!/bin/sh\nexit 0\n", 0o755)
+		return p
+	}
+	gen1 := mkGen("1-0")
+	gen2 := mkGen("2-0")
+	gen3 := mkGen("3-0")
+
+	estadoHerdr := filepath.Join(raiz, "herdr-atual")
+	falharHerdr := filepath.Join(raiz, "herdr-falhar")
+	herdrFake := filepath.Join(raiz, "herdr-fake")
+	escrever(t, herdrFake, `#!/bin/sh
+if [ -e '`+falharHerdr+`' ]; then exit 1; fi
+raiz=$(cat '`+estadoHerdr+`')
+echo '{"id":"cli:plugin","result":{"plugins":[{"plugin_id":"orq","plugin_root":"'"$raiz"'","enabled":true}],"type":"plugin_list"}}'
+`, 0o755)
+	escrever(t, estadoHerdr, gen1, 0o644)
+
+	amb := Ambiente{
+		Env: func(k string) string {
+			if k == "ORQ_HERDR_BIN" {
+				return herdrFake
+			}
+			return ""
+		},
+		Dir:      filepath.Join(raiz, "estado"),
+		ProcRaiz: t.TempDir(),
+	}
+
+	// (a) Trava real do Herdr em plugins/.locks/.<id>.lock ocupada -> pula limpeza inteira.
+	travaReal := filepath.Join(pluginsDir, ".locks", "."+id+".lock")
+	if err := os.MkdirAll(filepath.Dir(travaReal), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fLock, err := os.OpenFile(travaReal, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(fLock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	rem, pres, err := amb.limparInstalacoesAntigas(context.Background(), gen1)
+	if err != nil || len(rem) != 0 || len(pres) != 0 {
+		t.Fatalf("sob trava real do Herdr: rem=%v pres=%v err=%v", rem, pres, err)
+	}
+	for _, p := range []string{gen1, gen2, gen3} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("removeu %s sob trava real do Herdr: %v", p, err)
+		}
+	}
+	_ = syscall.Flock(int(fLock.Fd()), syscall.LOCK_UN)
+	_ = fLock.Close()
+
+	// (b) Reconsulta falhando -> aborta sem remover nada.
+	escrever(t, falharHerdr, "1", 0o644)
+	rem, pres, err = amb.limparInstalacoesAntigas(context.Background(), gen1)
+	if err != nil || len(rem) != 0 || len(pres) != 0 {
+		t.Fatalf("com reconsulta falhando: rem=%v pres=%v err=%v", rem, pres, err)
+	}
+	for _, p := range []string{gen1, gen2, gen3} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("removeu %s com reconsulta falhando: %v", p, err)
+		}
+	}
+	_ = os.Remove(falharHerdr)
+
+	// (c) Reconsulta sob trava vê que a geração ativa mudou para 2-0 -> preserva 2-0 e remove 1-0 e 3-0.
+	escrever(t, estadoHerdr, gen2, 0o644)
+	rem, _, err = amb.limparInstalacoesAntigas(context.Background(), gen1)
+	if err != nil {
+		t.Fatalf("limparInstalacoesAntigas: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(gen2, "bin", "orq")); err != nil {
+		t.Fatalf("geração ativa 2-0 foi removida: %v", err)
+	}
+	if len(rem) != 2 {
+		t.Errorf("removidas = %v, queria 1-0 e 3-0", rem)
 	}
 }

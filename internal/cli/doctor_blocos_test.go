@@ -362,3 +362,50 @@ func TestDoctorVersaoRemotaMainAntecessorNaoSugereUpgrade(t *testing.T) {
 		t.Fatalf("não deveria sugerir upgrade quando main é antecessor: %+v", d.Versoes)
 	}
 }
+
+// Regressão r2 (Sério): respostas HTTP de erro (502 HTML / 401 HTML) de proxy reverso da Central
+// não são "sem rede" e devem falhar o doctor com exit 4 e servidor.estado == "erro".
+func TestDoctorRespostaHTTPDeProxyFalhaComExit4(t *testing.T) {
+	for _, status := range []int{http.StatusBadGateway, http.StatusUnauthorized} {
+		t.Run(fmt.Sprintf("HTTP_%d_HTML", status), func(t *testing.T) {
+			c := novoCenarioDoctorCompleto(t, false)
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/html")
+				w.WriteHeader(status)
+				_, _ = fmt.Fprintf(w, "<html><body>erro %d do proxy</body></html>", status)
+			}))
+			defer proxy.Close()
+			c.shell["ORQ_SERVIDOR_URL"] = proxy.URL
+
+			code, d, _, _ := c.rodarDoctorCompleto("http://127.0.0.1:1")
+			if code != output.ExitConflict || d.OK || d.Saude.OK {
+				t.Fatalf("HTTP %d HTML deveria falhar com exit 4: code=%d OK=%v saude=%v", status, code, d.OK, d.Saude.OK)
+			}
+			itens := map[string]Item{}
+			for _, it := range d.Saude.Itens {
+				itens[it.Nome] = it
+			}
+			if srv := itens["servidor"]; srv.Estado != "erro" {
+				t.Errorf("item servidor = %+v, queria estado erro", srv)
+			}
+		})
+	}
+}
+
+// Regressão r2 (Menor): URL malformada sem `//` (ex.: `https:segredo@host`) com Opaque preenchido
+// nunca repete a credencial em texto nem em JSON.
+func TestDoctorSanitizaURLMalformadaSemBarras(t *testing.T) {
+	c := novoCenarioDoctorCompleto(t, true)
+	c.shell["ORQ_WEB_URL"] = "https:segredo-opaque-web@host.invalido"
+	c.shell["ORQ_WEB_PUBLICO_URL"] = "https:segredo-opaque-pub@host.invalido"
+
+	for _, args := range [][]string{{}, {"--output", "text"}} {
+		_, _, out, errOut := c.rodarDoctorCompleto("http://127.0.0.1:1", args...)
+		combinado := out + "\n" + errOut
+		for _, segredo := range []string{"segredo-opaque-web", "segredo-opaque-pub"} {
+			if strings.Contains(combinado, segredo) {
+				t.Errorf("args=%v vazou %q na saída:\n%s", args, segredo, combinado)
+			}
+		}
+	}
+}

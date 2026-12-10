@@ -131,6 +131,20 @@ type InfoServidor struct {
 	Banco  central.EstadoVersao `json:"banco"`
 }
 
+// erroRede marca um erro do cliente causado por falha de transporte/rede (sem resposta HTTP).
+// O *output.Error interno continua acessível via errors.As / output.AsError.
+type erroRede struct{ err error }
+
+func (e erroRede) Error() string { return e.err.Error() }
+func (e erroRede) Unwrap() error { return e.err }
+
+// EhErroDeRede informa se err ocorreu por falha de transporte/conexão (sem resposta HTTP do
+// servidor ou proxy). Respostas HTTP de erro (ex.: 502 ou 401 em HTML) devolvem false.
+func EhErroDeRede(err error) bool {
+	var r erroRede
+	return errors.As(err, &r)
+}
+
 // Info pergunta ao servidor a versão dele. Vale mesmo com a API incompatível: a rota não muda.
 func (c *Cliente) Info(ctx context.Context) (InfoServidor, error) {
 	var i InfoServidor
@@ -150,7 +164,7 @@ func (c *Cliente) Info(ctx context.Context) (InfoServidor, error) {
 		if ctx.Err() != nil {
 			return i, ctx.Err()
 		}
-		return i, c.indisponivel(semURL(err), false)
+		return i, erroRede{c.indisponivel(semURL(err), false)}
 	}
 	defer res.Body.Close()
 	if res.StatusCode == http.StatusUnauthorized {
@@ -244,9 +258,9 @@ func (c *Cliente) enviarCom(ctx context.Context, rota string, corpo any, escrita
 		}
 		var op *net.OpError
 		if errors.As(err, &op) && op.Op == "dial" {
-			return nil, c.indisponivel(op, escrita)
+			return nil, erroRede{c.indisponivel(op, escrita)}
 		}
-		return nil, c.semResposta(semURL(err), escrita)
+		return nil, erroRede{c.semResposta(semURL(err), escrita)}
 	}
 	defer res.Body.Close()
 	dados, err := io.ReadAll(res.Body)

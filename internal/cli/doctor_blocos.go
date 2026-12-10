@@ -212,14 +212,15 @@ func sanitizarLinhaLog(l string) string {
 }
 
 // sanitizarURL remove credenciais (userinfo), query e fragmento de uma URL antes de mostrá-la
-// em texto ou JSON. Se a URL não puder ser analisada, não repete o valor bruto.
+// em texto ou JSON. Se a URL não puder ser analisada ou for malformada (ex.: sem autoridade
+// `//`, com Opaque preenchido ou Host vazio), não repete o valor bruto.
 func sanitizarURL(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" {
+	if err != nil || u.Scheme == "" || u.Opaque != "" || u.Host == "" {
 		return "(URL inválida)"
 	}
 	u.User = nil
@@ -289,9 +290,10 @@ func (a *App) doctorSocketsEURLs(ctx context.Context, add func(nome, estado, det
 	}
 	if pubURL := strings.TrimSpace(a.Env("ORQ_WEB_PUBLICO_URL")); pubURL != "" {
 		pubSegura := sanitizarURL(pubURL)
-		alvo := strings.TrimRight(pubSegura, "/") + "/s/orq-doctor-check"
-		if pubSegura == "(URL inválida)" {
-			alvo = pubURL
+		alvo := pubURL
+		if u, uerr := url.Parse(pubURL); uerr == nil && u.Scheme != "" && u.Host != "" && u.Opaque == "" {
+			u.Path = strings.TrimRight(u.Path, "/") + "/s/orq-doctor-check"
+			alvo = u.String()
 		}
 		st, err := testarURL(ctx, alvo)
 		if err != nil || st >= 500 {

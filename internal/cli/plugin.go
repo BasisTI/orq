@@ -461,10 +461,11 @@ func (a *App) doctor(ctx context.Context, config string) Doctor {
 			if e.Recovery != "" {
 				detalhe += ": " + e.Recovery
 			}
-			// Sem rede (servidor inacessível / sem resposta), reporta como aviso sem derrubar o
-			// doctor; erros de configuração, autenticação ou incompatibilidade seguem como erro.
+			// Sem rede (falha de transporte/conexão sem resposta HTTP), reporta como aviso sem
+			// derrubar o doctor; respostas HTTP de erro (ex.: 502/401 HTML do proxy), erros de
+			// configuração, autenticação ou incompatibilidade seguem como erro.
 			estadoSrv := "erro"
-			if e.Code == "servidor_indisponivel" || e.Code == "servidor_sem_resposta" {
+			if api.EhErroDeRede(err) {
 				estadoSrv = "aviso"
 			}
 			addSaude("servidor", estadoSrv, detalhe, e)

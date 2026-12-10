@@ -240,26 +240,80 @@ func (a Ambiente) sincronizarLinks(ctx context.Context, pluginAntes, pluginAtual
 	return estavel, atualizados, nil
 }
 
+// travaMutacaoHerdr devolve o caminho real da trava de mutação do Herdr 0.9.5:
+// `<plugins_dir>/.locks/.<id>.lock`, onde `<plugins_dir>` é o pai de `github-installations`
+// e `<id>` é o diretório da instalação gerenciada sob `github-installations/`.
+func travaMutacaoHerdr(pai string) string {
+	id := filepath.Base(pai)
+	pluginsDir := filepath.Dir(filepath.Dir(pai))
+	return filepath.Join(pluginsDir, ".locks", "."+id+".lock")
+}
+
+// tomarTravaExclusiva adquire uma flock exclusiva não-bloqueante em caminho.
+// Retorna (arquivo, true) se adquiriu a trava (o chamador deve chamar soltarTrava), ou (nil, false)
+// se outro processo já segura a trava ou se não foi possível criá-la/travá-la.
+func tomarTravaExclusiva(caminho string) (*os.File, bool) {
+	if err := os.MkdirAll(filepath.Dir(caminho), 0o755); err != nil {
+		return nil, false
+	}
+	f, err := os.OpenFile(caminho, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, false
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, false
+	}
+	return f, true
+}
+
+func soltarTrava(f *os.File) {
+	if f == nil {
+		return
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	_ = f.Close()
+}
+
 // limparInstalacoesAntigas remove instalações antigas do plugin em `github-installations/<id>/`
 // que nenhum processo vivo (exe ou cwd), nenhuma trava do Herdr (.in-use / trava de mutação)
-// nem o binário do PATH estão usando. Só atua quando o caminho passa por todas as conferências
-// de `diretorioInstalacoes` e `checkout` é diretório real (não symlink).
+// nem o binário do PATH estão usando.
+//
+// Protocolo de concorrência compatível com o Herdr 0.9.5:
+//  1. Adquire flock exclusivo não-bloqueante em `<plugins_dir>/.locks/.<id>.lock` (e confere
+//     eventuais travas no diretório-pai). Se ocupada, pula a limpeza inteira.
+//  2. Mantendo a trava segurada, reconsulta a raiz ativa via `herdr plugin list`. Se a reconsulta
+//     falhar, aborta a limpeza sem remover nada (nunca usa a raiz antiga).
+//  3. Ainda sob a trava, confere processos vivos (exe/cwd), `.in-use` e `checkout` não-symlink,
+//     e remove apenas gerações diferentes da raiz ativa recém-consultada.
+//  4. Libera a trava ao final.
 func (a Ambiente) limparInstalacoesAntigas(ctx context.Context, pluginAtual string) (removidas, preservadas []string, err error) {
-	pai, atual, ok := diretorioInstalacoes(pluginAtual)
+	pai, _, ok := diretorioInstalacoes(pluginAtual)
 	if !ok {
 		return nil, nil, nil
 	}
-	// Reconsulta a raiz ativa do plugin no momento da limpeza para não remover uma geração recém-ativada.
-	if raizAgora, rerr := a.pluginRaiz(ctx); rerr == nil && raizAgora != "" {
-		if paiAgora, atualAgora, okAgora := diretorioInstalacoes(raizAgora); okAgora && filepath.Clean(paiAgora) == filepath.Clean(pai) {
-			atual = atualAgora
-		}
+	// 1. Adquire a trava real de mutação do Herdr antes de qualquer decisão.
+	trava, adquiriu := tomarTravaExclusiva(travaMutacaoHerdr(pai))
+	if !adquiriu {
+		return nil, nil, nil
 	}
-	// Se houver uma trava de mutação ativa no diretório-pai (ex.: outro install do Herdr em curso),
-	// preserva todas as gerações sem tocar em nada.
+	defer soltarTrava(trava)
+
+	// Respeita também eventual trava colocada diretamente em `pai`.
 	if temTravaAtivaNoDir(pai) {
 		return nil, nil, nil
 	}
+
+	// 2. Sob a trava segurada, reconsulta a geração ativa no Herdr. Se falhar, aborta sem remover nada.
+	raizAgora, rerr := a.pluginRaiz(ctx)
+	if rerr != nil || raizAgora == "" {
+		return nil, nil, nil
+	}
+	paiAgora, atual, okAgora := diretorioInstalacoes(raizAgora)
+	if !okAgora || filepath.Clean(paiAgora) != filepath.Clean(pai) {
+		return nil, nil, nil
+	}
+
 	entradas, rerr := os.ReadDir(pai)
 	if rerr != nil {
 		return nil, nil, rerr
