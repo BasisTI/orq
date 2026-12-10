@@ -49,7 +49,7 @@ a partir de 760 px o CSS mostra o conteúdo em linha (::details-content), como e
 
 {{define "rodape"}}</div></main>
 <div id="aviso" class="aviso-flash" role="status"></div>
-<footer class="rodape">{{if .Usuario}}Você é <strong>{{.Usuario}}</strong>.{{end}} Somente leitura, exceto para responder pendências, enviar mensagens ao coordenador e gerir os seus tokens e nomes de máquina. <a href="/historico">Histórico de pendências</a></footer>
+<footer class="rodape"><span class="rodape-info">{{if .Usuario}}Você é <strong>{{.Usuario}}</strong>.{{end}} Somente leitura, exceto para responder pendências, enviar mensagens ao coordenador e gerir os seus tokens e nomes de máquina. <a href="/historico">Histórico de pendências</a></span>{{if .Usuario}}<span class="rodape-versao">{{versaoServidor}}</span>{{end}}</footer>
 </body>
 </html>
 {{end}}

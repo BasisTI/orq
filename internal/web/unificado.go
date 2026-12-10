@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -15,6 +16,31 @@ import (
 type InfoAPI struct {
 	Versao string
 	Commit string
+}
+
+// versaoServidor formata a identificação discreta do servidor exibida no rodapé da Central:
+// traz sempre a versão da API (ex.: "API v6") e, quando s.API informa a versão do orq, inclui a
+// versão e o commit curto sem repeti-lo.
+func (s *Servidor) versaoServidor() string {
+	vAPI := fmt.Sprintf("API v%d", api.Versao)
+	if s.API == nil {
+		return vAPI
+	}
+	v := strings.TrimSpace(s.API.Versao)
+	if v == "" {
+		return vAPI
+	}
+	commit := strings.TrimSpace(s.API.Commit)
+	curto := commit
+	if len(curto) > 7 {
+		curto = curto[:7]
+	}
+	vNorm := strings.ToLower(strings.TrimSuffix(v, "-dirty"))
+	cNorm := strings.ToLower(commit)
+	if curto != "" && !(len(vNorm) >= 7 && strings.HasPrefix(cNorm, vNorm)) {
+		return fmt.Sprintf("orq %s (%s) · %s", v, curto, vAPI)
+	}
+	return fmt.Sprintf("orq %s · %s", v, vAPI)
 }
 
 // Prefixo da API e a rota dela que responde sem usuário, como /saude.
