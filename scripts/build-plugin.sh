@@ -62,14 +62,20 @@ case "$raiz_atual" in
 	*/github-installations/*|*/herdr/plugins/*) instalar_link=1 ;;
 esac
 if [ "$instalar_link" = "1" ] && [ "${ORQ_SEM_LINK:-}" != "1" ]; then
+	estado_dir=
 	if [ -n "${ORQ_STATE_DIR:-}" ]; then
-		estado_dir=$ORQ_STATE_DIR
+		case "$ORQ_STATE_DIR" in
+			/*) estado_dir=$ORQ_STATE_DIR ;;
+		esac
 	elif [ -n "${XDG_STATE_HOME:-}" ]; then
-		estado_dir="$XDG_STATE_HOME/orq"
-	elif [ -n "${HOME:-}" ]; then
-		estado_dir="$HOME/.local/state/orq"
-	else
-		estado_dir=
+		case "$XDG_STATE_HOME" in
+			/*) estado_dir="$XDG_STATE_HOME/orq" ;;
+		esac
+	fi
+	if [ -z "$estado_dir" ] && [ -n "${HOME:-}" ]; then
+		case "$HOME" in
+			/*) estado_dir="$HOME/.local/state/orq" ;;
+		esac
 	fi
 	if [ -n "$estado_dir" ]; then
 		link_estavel="$estado_dir/bin/orq"

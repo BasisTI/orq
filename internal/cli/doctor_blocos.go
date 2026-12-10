@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -210,6 +211,24 @@ func sanitizarLinhaLog(l string) string {
 	return l
 }
 
+// sanitizarURL remove credenciais (userinfo), query e fragmento de uma URL antes de mostrá-la
+// em texto ou JSON. Se a URL não puder ser analisada, não repete o valor bruto.
+func sanitizarURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" {
+		return "(URL inválida)"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	return u.String()
+}
+
 // testarURL faz uma sondagem HTTP rápida (sem seguir redirects) para conferir se uma URL responde.
 func testarURL(ctx context.Context, rawURL string) (status int, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -252,11 +271,12 @@ func (a *App) doctorSocketsEURLs(ctx context.Context, add func(nome, estado, det
 		}
 	}
 	if webURL := strings.TrimSpace(a.Env("ORQ_WEB_URL")); webURL != "" {
+		webSegura := sanitizarURL(webURL)
 		st, err := testarURL(ctx, webURL)
 		if err != nil || st >= 500 {
-			causa := fmt.Sprintf("ORQ_WEB_URL (%s) não responde", webURL)
+			causa := fmt.Sprintf("ORQ_WEB_URL (%s) não responde", webSegura)
 			if err == nil {
-				causa = fmt.Sprintf("ORQ_WEB_URL (%s) respondeu HTTP %d", webURL, st)
+				causa = fmt.Sprintf("ORQ_WEB_URL (%s) respondeu HTTP %d", webSegura, st)
 			}
 			add("url web", "aviso", causa, &output.Error{
 				Code:     "web_indisponivel",
@@ -264,16 +284,20 @@ func (a *App) doctorSocketsEURLs(ctx context.Context, add func(nome, estado, det
 				Recovery: "confira se o orq servidor e o proxy de ORQ_WEB_URL estão no ar",
 			})
 		} else {
-			add("url web", "ok", fmt.Sprintf("%s respondendo (HTTP %d)", webURL, st), nil)
+			add("url web", "ok", fmt.Sprintf("%s respondendo (HTTP %d)", webSegura, st), nil)
 		}
 	}
 	if pubURL := strings.TrimSpace(a.Env("ORQ_WEB_PUBLICO_URL")); pubURL != "" {
-		alvo := strings.TrimRight(pubURL, "/") + "/s/orq-doctor-check"
+		pubSegura := sanitizarURL(pubURL)
+		alvo := strings.TrimRight(pubSegura, "/") + "/s/orq-doctor-check"
+		if pubSegura == "(URL inválida)" {
+			alvo = pubURL
+		}
 		st, err := testarURL(ctx, alvo)
 		if err != nil || st >= 500 {
-			causa := fmt.Sprintf("ORQ_WEB_PUBLICO_URL (%s) não responde", pubURL)
+			causa := fmt.Sprintf("ORQ_WEB_PUBLICO_URL (%s) não responde", pubSegura)
 			if err == nil {
-				causa = fmt.Sprintf("ORQ_WEB_PUBLICO_URL (%s) respondeu HTTP %d", pubURL, st)
+				causa = fmt.Sprintf("ORQ_WEB_PUBLICO_URL (%s) respondeu HTTP %d", pubSegura, st)
 			}
 			add("url publica", "aviso", causa, &output.Error{
 				Code:     "web_publico_indisponivel",
@@ -281,7 +305,7 @@ func (a *App) doctorSocketsEURLs(ctx context.Context, add func(nome, estado, det
 				Recovery: "confira o proxy reverso de ORQ_WEB_PUBLICO_URL apontando para o orq servidor",
 			})
 		} else {
-			add("url publica", "ok", fmt.Sprintf("%s respondendo (HTTP %d)", pubURL, st), nil)
+			add("url publica", "ok", fmt.Sprintf("%s respondendo (HTTP %d)", pubSegura, st), nil)
 		}
 	}
 }
@@ -393,7 +417,7 @@ func (a *App) doctorVersoes(ctx context.Context, dir string) BlocoVersoes {
 	if base == "" {
 		base = githubAPIPadrao
 	}
-	remoto, atras, err := consultarMainRemoto(ctx, base, refCommit)
+	remoto, statusCmp, atras, err := consultarMainRemoto(ctx, base, refCommit)
 	if err != nil {
 		bloco.ConsultaOK = false
 		bloco.ErroConsulta = err.Error()
@@ -406,8 +430,12 @@ func (a *App) doctorVersoes(ctx context.Context, dir string) BlocoVersoes {
 	}
 	bloco.ConsultaOK = true
 	bloco.Remoto = remoto
-	if refCommit != "" && upgrade.MesmoCommit(refCommit, remoto.Commit) {
+	if refCommit != "" && (upgrade.MesmoCommit(refCommit, remoto.Commit) || statusCmp == "identical") {
 		add("versao remota", "ok", fmt.Sprintf("em dia com main de BasisTI/orq (%s, %s)", remoto.Versao, commitCurto(remoto.Commit)), nil)
+		return bloco
+	}
+	if statusCmp == "behind" && atras == 0 {
+		add("versao remota", "ok", fmt.Sprintf("à frente de main de BasisTI/orq (%s, %s); nenhuma atualização necessária", remoto.Versao, commitCurto(remoto.Commit)), nil)
 		return bloco
 	}
 	bloco.AtualizacaoDisponivel = true
@@ -425,7 +453,7 @@ func (a *App) doctorVersoes(ctx context.Context, dir string) BlocoVersoes {
 	return bloco
 }
 
-func consultarMainRemoto(ctx context.Context, baseURL, commitLocal string) (*InfoRemoto, int, error) {
+func consultarMainRemoto(ctx context.Context, baseURL, commitLocal string) (*InfoRemoto, string, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	cli := &http.Client{Timeout: 4 * time.Second}
@@ -433,17 +461,17 @@ func consultarMainRemoto(ctx context.Context, baseURL, commitLocal string) (*Inf
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/repos/BasisTI/orq/commits/main", nil)
 	if err != nil {
-		return nil, 0, err
+		return nil, "", 0, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "orq-doctor")
 	resp, err := cli.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, "", 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, 0, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, "", 0, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	var payload struct {
 		SHA    string `json:"sha"`
@@ -454,7 +482,7 @@ func consultarMainRemoto(ctx context.Context, baseURL, commitLocal string) (*Inf
 		} `json:"commit"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil || payload.SHA == "" {
-		return nil, 0, fmt.Errorf("resposta inválida da API do GitHub")
+		return nil, "", 0, fmt.Errorf("resposta inválida da API do GitHub")
 	}
 	versao := ""
 	if calver, ok := calverDeRFC3339(payload.Commit.Committer.Date); ok {
@@ -467,30 +495,31 @@ func consultarMainRemoto(ctx context.Context, baseURL, commitLocal string) (*Inf
 		Versao:      versao,
 	}
 	if commitLocal == "" || upgrade.MesmoCommit(commitLocal, payload.SHA) {
-		return remoto, 0, nil
+		return remoto, "identical", 0, nil
 	}
 	// Consulta quantos commits atrás está o binário local.
 	creq, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/repos/BasisTI/orq/compare/"+commitLocal+"...main", nil)
 	if err != nil {
-		return remoto, 0, nil
+		return remoto, "", 0, nil
 	}
 	creq.Header.Set("Accept", "application/vnd.github+json")
 	creq.Header.Set("User-Agent", "orq-doctor")
 	cresp, err := cli.Do(creq)
 	if err != nil {
-		return remoto, 0, nil
+		return remoto, "", 0, nil
 	}
 	defer cresp.Body.Close()
 	if cresp.StatusCode != http.StatusOK {
-		return remoto, 0, nil
+		return remoto, "", 0, nil
 	}
 	var cmp struct {
-		AheadBy int `json:"ahead_by"`
+		Status  string `json:"status"`
+		AheadBy int    `json:"ahead_by"`
 	}
-	if err := json.NewDecoder(io.LimitReader(cresp.Body, 1<<20)).Decode(&cmp); err == nil && cmp.AheadBy > 0 {
-		return remoto, cmp.AheadBy, nil
+	if err := json.NewDecoder(io.LimitReader(cresp.Body, 1<<20)).Decode(&cmp); err == nil {
+		return remoto, cmp.Status, cmp.AheadBy, nil
 	}
-	return remoto, 0, nil
+	return remoto, "", 0, nil
 }
 
 // doctorDependencias monta a lista separada de dependências obrigatórias e opcionais.
@@ -726,7 +755,7 @@ func (a *App) checarProxyPublico(registrar func(Dependencia)) {
 	antigo := strings.TrimSpace(a.Env("ORQ_WEB_PUBLICO"))
 	if pubURL != "" {
 		dep.Estado = "ok"
-		dep.Caminho = pubURL
+		dep.Caminho = sanitizarURL(pubURL)
 		if a.origemVar("ORQ_WEB_PUBLICO_URL") != "" {
 			dep.Origem = enriquecer.OrigemOrqEnv
 		} else {

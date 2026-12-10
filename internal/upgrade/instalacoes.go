@@ -2,12 +2,14 @@ package upgrade
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -101,6 +103,23 @@ func diretorioInstalacoes(pluginRoot string) (pai, atual string, ok bool) {
 		return "", "", false
 	}
 	return pai, atual, true
+}
+
+// ehSymlinkDePlugin diz se caminho é um symlink que aponta para o link estável ou para uma
+// instalação do plugin do Herdr (atual ou anterior, layout antigo ou numerado).
+func (a Ambiente) ehSymlinkDePlugin(caminho, pluginAtual string) bool {
+	st, err := os.Lstat(caminho)
+	if err != nil || st.Mode()&os.ModeSymlink == 0 {
+		return false
+	}
+	alvoBruto, err := os.Readlink(caminho)
+	if err != nil {
+		return false
+	}
+	if !filepath.IsAbs(alvoBruto) {
+		alvoBruto = filepath.Join(filepath.Dir(caminho), alvoBruto)
+	}
+	return ehLinkDePlugin(alvoBruto, resolver(caminho), "", pluginAtual, a.LinkEstavel())
 }
 
 func ehLinkDePlugin(alvoBruto, alvoReal, pluginAntes, pluginAtual, linkEstavel string) bool {
@@ -222,11 +241,23 @@ func (a Ambiente) sincronizarLinks(ctx context.Context, pluginAntes, pluginAtual
 }
 
 // limparInstalacoesAntigas remove instalações antigas do plugin em `github-installations/<id>/`
-// que nenhum processo vivo nem o binário do PATH estão usando. Só atua quando o caminho passa
-// por todas as conferências de `diretorioInstalacoes`.
+// que nenhum processo vivo (exe ou cwd), nenhuma trava do Herdr (.in-use / trava de mutação)
+// nem o binário do PATH estão usando. Só atua quando o caminho passa por todas as conferências
+// de `diretorioInstalacoes` e `checkout` é diretório real (não symlink).
 func (a Ambiente) limparInstalacoesAntigas(ctx context.Context, pluginAtual string) (removidas, preservadas []string, err error) {
 	pai, atual, ok := diretorioInstalacoes(pluginAtual)
 	if !ok {
+		return nil, nil, nil
+	}
+	// Reconsulta a raiz ativa do plugin no momento da limpeza para não remover uma geração recém-ativada.
+	if raizAgora, rerr := a.pluginRaiz(ctx); rerr == nil && raizAgora != "" {
+		if paiAgora, atualAgora, okAgora := diretorioInstalacoes(raizAgora); okAgora && filepath.Clean(paiAgora) == filepath.Clean(pai) {
+			atual = atualAgora
+		}
+	}
+	// Se houver uma trava de mutação ativa no diretório-pai (ex.: outro install do Herdr em curso),
+	// preserva todas as gerações sem tocar em nada.
+	if temTravaAtivaNoDir(pai) {
 		return nil, nil, nil
 	}
 	entradas, rerr := os.ReadDir(pai)
@@ -247,15 +278,19 @@ func (a Ambiente) limparInstalacoesAntigas(ctx context.Context, pluginAtual stri
 		if filepath.Clean(cand) == filepath.Clean(atual) {
 			continue
 		}
-		// Conferência extra: só remove diretórios que realmente têm o subdiretório checkout.
-		if st, serr := os.Stat(filepath.Join(cand, "checkout")); serr != nil || !st.IsDir() {
+		// Conferência extra: só remove diretórios que realmente têm o subdiretório `checkout` real
+		// (nunca symlink).
+		stCheckout, serr := os.Lstat(filepath.Join(cand, "checkout"))
+		if serr != nil || !stCheckout.IsDir() || stCheckout.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		usado := false
-		for _, u := range emUso {
-			if estaDentro(u, cand) {
-				usado = true
-				break
+		usado := temTravaAtivaNoDir(cand) || temTravaAtivaNoDir(filepath.Join(cand, "checkout"))
+		if !usado {
+			for _, u := range emUso {
+				if estaDentro(u, cand) {
+					usado = true
+					break
+				}
 			}
 		}
 		if usado {
@@ -274,7 +309,45 @@ func (a Ambiente) limparInstalacoesAntigas(ctx context.Context, pluginAtual stri
 	return removidas, preservadas, nil
 }
 
-// caminhosEmUso lista os caminhos de executáveis em uso por processos vivos em /proc (incluindo o
+// temTravaAtivaNoDir confere se existe algum arquivo de trava do Herdr (.in-use, .lock, *.lock)
+// em dir que esteja com flock exclusiva/compartilhada mantida por outro processo.
+func temTravaAtivaNoDir(dir string) bool {
+	entradas, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entradas {
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		nome := e.Name()
+		ehTrava := nome == ".in-use" || nome == ".lock" || strings.HasSuffix(nome, ".lock") || strings.Contains(nome, "lock") || strings.HasPrefix(nome, ".in-use")
+		if !ehTrava {
+			continue
+		}
+		if arquivoTravadoFlock(filepath.Join(dir, nome)) {
+			return true
+		}
+	}
+	return false
+}
+
+// arquivoTravadoFlock devolve true quando outro processo mantém uma flock sobre caminho.
+func arquivoTravadoFlock(caminho string) bool {
+	f, err := os.OpenFile(caminho, os.O_RDONLY, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if err != nil {
+		return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return false
+}
+
+// caminhosEmUso lista os caminhos em uso por processos vivos em /proc (exe e cwd, incluindo o
 // daemon) e pelos binários `orq` do PATH / go install.
 func (a Ambiente) caminhosEmUso(ctx context.Context) []string {
 	var out []string
@@ -302,14 +375,16 @@ func (a Ambiente) caminhosEmUso(ctx context.Context) []string {
 	if proc == "" {
 		proc = "/proc"
 	}
-	exes, _ := filepath.Glob(filepath.Join(proc, "[0-9]*", "exe"))
-	for _, e := range exes {
-		pid := filepath.Base(filepath.Dir(e))
-		if _, err := strconv.Atoi(pid); err != nil {
-			continue
-		}
-		if alvo, err := os.Readlink(e); err == nil {
-			add(alvo)
+	for _, campo := range []string{"exe", "cwd"} {
+		links, _ := filepath.Glob(filepath.Join(proc, "[0-9]*", campo))
+		for _, l := range links {
+			pid := filepath.Base(filepath.Dir(l))
+			if _, err := strconv.Atoi(pid); err != nil {
+				continue
+			}
+			if alvo, err := os.Readlink(l); err == nil {
+				add(alvo)
+			}
 		}
 	}
 	return out

@@ -286,3 +286,79 @@ exit 0
 		}
 	}
 }
+
+// Regressão r1 (Bloqueante): credenciais em userinfo ou query de ORQ_WEB_URL e ORQ_WEB_PUBLICO_URL
+// nunca podem aparecer na saída JSON nem na saída texto do doctor.
+func TestDoctorSanitizaCredenciaisDeURLsEmTextoEJSON(t *testing.T) {
+	c := novoCenarioDoctorCompleto(t, true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	c.shell["ORQ_WEB_URL"] = "http://userweb:segredo-web-123@" + host + "/painel?token=query-web-456"
+	c.shell["ORQ_WEB_PUBLICO_URL"] = "http://userpub:segredo-pub-789@" + host + "/?chave=query-pub-000"
+
+	for _, args := range [][]string{{}, {"--output", "text"}} {
+		code, _, out, errOut := c.rodarDoctorCompleto("http://127.0.0.1:1", args...)
+		if code != 0 {
+			t.Fatalf("args=%v exit %d: %s", args, code, errOut)
+		}
+		combinado := out + "\n" + errOut
+		for _, segredo := range []string{"userweb", "segredo-web-123", "query-web-456", "userpub", "segredo-pub-789", "query-pub-000"} {
+			if strings.Contains(combinado, segredo) {
+				t.Errorf("args=%v vazou %q na saída:\n%s", args, segredo, combinado)
+			}
+		}
+	}
+}
+
+// Regressão r1 (Sério): sem rede (Central remota e GitHub ambos inacessíveis), a instalação local
+// saudável termina com exit 0 e reporta a indisponibilidade de rede como aviso.
+func TestDoctorSemRedeComCentralRemotaInacessivelTerminaComSucesso(t *testing.T) {
+	c := novoCenarioDoctorCompleto(t, false)
+	c.shell["ORQ_SERVIDOR_URL"] = "http://127.0.0.1:1"
+	code, d, _, errOut := c.rodarDoctorCompleto("http://127.0.0.1:1")
+	if code != 0 || !d.OK || !d.Saude.OK || !d.Dependencias.OK {
+		t.Fatalf("queria sucesso sem rede: code=%d OK=%v saude=%v dep=%v\nerr=%s\nproblemas=%+v", code, d.OK, d.Saude.OK, d.Dependencias.OK, errOut, d.Problemas)
+	}
+	if d.Versoes.ConsultaOK {
+		t.Errorf("versões deveria registrar consulta_ok=false sem rede")
+	}
+	itens := map[string]Item{}
+	for _, it := range d.Saude.Itens {
+		itens[it.Nome] = it
+	}
+	if srv := itens["servidor"]; srv.Estado != "aviso" || srv.Erro == nil || srv.Erro.Code != "servidor_indisponivel" {
+		t.Errorf("item servidor = %+v", srv)
+	}
+}
+
+// Regressão r1 (Menor): quando main é antecessor da versão local (status=behind, ahead_by=0),
+// o doctor não anuncia atualização nem sugere `orq upgrade`.
+func TestDoctorVersaoRemotaMainAntecessorNaoSugereUpgrade(t *testing.T) {
+	c := novoCenarioDoctorCompleto(t, true)
+	scriptFalso(t, filepath.Join(c.home, ".local", "bin", "orq"), `echo '{"versao":"2026.12.11","commit":"3333333333333333333333333333333333333333","schema":20,"api":3}'`)
+	c.shell["PATH"] = filepath.Join(c.home, ".local", "bin")
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/repos/BasisTI/orq/commits/main":
+			_, _ = fmt.Fprint(w, `{"sha":"2222222222222222222222222222222222222222","commit":{"committer":{"date":"2026-12-10T12:00:00Z"}}}`)
+		case strings.HasPrefix(r.URL.Path, "/repos/BasisTI/orq/compare/"):
+			_, _ = fmt.Fprint(w, `{"status":"behind","ahead_by":0,"behind_by":1}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	code, d, _, _ := c.rodarDoctorCompleto(ts.URL)
+	if code != 0 || !d.OK {
+		t.Fatalf("code=%d OK=%v", code, d.OK)
+	}
+	if !d.Versoes.ConsultaOK || d.Versoes.AtualizacaoDisponivel || d.Versoes.ComandoAtualizar != "" {
+		t.Fatalf("não deveria sugerir upgrade quando main é antecessor: %+v", d.Versoes)
+	}
+}

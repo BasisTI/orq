@@ -461,7 +461,13 @@ func (a *App) doctor(ctx context.Context, config string) Doctor {
 			if e.Recovery != "" {
 				detalhe += ": " + e.Recovery
 			}
-			addSaude("servidor", "erro", detalhe, e)
+			// Sem rede (servidor inacessível / sem resposta), reporta como aviso sem derrubar o
+			// doctor; erros de configuração, autenticação ou incompatibilidade seguem como erro.
+			estadoSrv := "erro"
+			if e.Code == "servidor_indisponivel" || e.Code == "servidor_sem_resposta" {
+				estadoSrv = "aviso"
+			}
+			addSaude("servidor", estadoSrv, detalhe, e)
 		} else {
 			ondas := 0
 			for _, c := range snap.Coordenadores {
