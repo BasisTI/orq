@@ -107,10 +107,10 @@ quando configurado com tokens de leitura:
 			logw := func(format string, args ...any) {
 				fmt.Fprintf(a.Err, "%s %s\n", time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
 			}
-			v := currentVersion()
+			info := versaoAtual()
 			u := &web.Unificado{
 				Central: &web.Servidor{St: st, Auth: auth, Porta: esc.Porta, Log: logw,
-					API: &web.InfoAPI{Versao: v, Commit: currentCommit(v)}},
+					API: &web.InfoAPI{Versao: info.Versao, Commit: info.Commit}},
 				Publico: &web.Publico{Fonte: st, Log: logw},
 			}
 			var wg sync.WaitGroup

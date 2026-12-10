@@ -5,28 +5,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/BasisTI/orq/internal/api"
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
-	"runtime/debug"
 	"strings"
 
+	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/credencial"
 	"github.com/BasisTI/orq/internal/output"
-	"github.com/BasisTI/orq/internal/upgrade"
 	"github.com/BasisTI/orq/internal/web"
 	"github.com/spf13/cobra"
 )
-
-// Version é definida no build com -ldflags "-X github.com/BasisTI/orq/internal/cli.Version=...".
-var Version = "dev"
-
-// Commit é o commit completo do build, definido com -ldflags "-X github.com/BasisTI/orq/internal/cli.Commit=...".
-// Sem ele, vale o vcs.revision do go build ou o commit que a versão carrega (go install @ref).
-var Commit = ""
 
 // App carrega a E/S e o ambiente do processo, para os comandos serem testáveis.
 type App struct {
@@ -73,13 +63,12 @@ func (a *App) root() *cobra.Command {
 	})
 	root.AddCommand(&cobra.Command{
 		Use:   "version",
-		Short: "Mostra a versão do orq",
+		Short: "Mostra a versão do orq e a API suportada",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			v := currentVersion()
-			info := versaoInfo{Versao: v, Commit: currentCommit(v), Schema: central.Schema(), API: api.Versao}
+			info := versaoAtual()
 			return a.emit(info, func(w io.Writer) error {
-				_, err := fmt.Fprintln(w, "orq "+v)
+				_, err := fmt.Fprintln(w, formatarVersaoTexto(info))
 				return err
 			})
 		},
@@ -241,43 +230,4 @@ func usoErr(format string, args ...any) error {
 
 func usoDe(err error) error {
 	return &output.Error{Code: "uso", Cause: err.Error(), Exit: output.ExitUsage}
-}
-
-// versaoInfo é a saída de orq version. O orq upgrade lê o commit para conferir se os binários
-// estão na mesma versão e a API para saber se cada um fala com o orq servidor; o schema é o do
-// banco que o orq servidor deste binário atende.
-type versaoInfo struct {
-	Versao string `json:"versao"`
-	Commit string `json:"commit,omitempty"`
-	Schema int    `json:"schema"`
-	API    int    `json:"api"`
-}
-
-// currentCommit prefere o ldflags, depois o vcs.revision do go build e, por fim, o commit que
-// a versão carrega (pseudo-versão do go install, git describe).
-func currentCommit(versao string) string {
-	if Commit != "" {
-		return Commit
-	}
-	if info, ok := debug.ReadBuildInfo(); ok && info != nil {
-		for _, s := range info.Settings {
-			if s.Key == "vcs.revision" && s.Value != "" {
-				return s.Value
-			}
-		}
-	}
-	return upgrade.CommitDe(versao)
-}
-
-// moduleVersion casa a versão de módulo que `go install …@versão` grava.
-var moduleVersion = regexp.MustCompile(`^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
-
-// currentVersion prefere o valor do ldflags; enquanto ele for "dev", usa a versão do módulo
-// principal gravada no binário, sem o v inicial.
-func currentVersion() string {
-	info, ok := debug.ReadBuildInfo()
-	if Version != "dev" || !ok || info == nil || !moduleVersion.MatchString(info.Main.Version) {
-		return Version
-	}
-	return strings.TrimPrefix(info.Main.Version, "v")
 }

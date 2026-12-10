@@ -3,11 +3,13 @@ package cli
 import (
 	"context"
 	"encoding/json"
-	"github.com/BasisTI/orq/internal/pgteste"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/pgteste"
 )
 
 func TestVersionTrazCommitESchema(t *testing.T) {
@@ -16,11 +18,12 @@ func TestVersionTrazCommitESchema(t *testing.T) {
 		Versao string
 		Commit string
 		Schema int
+		API    int
 	}
-	if err := json.Unmarshal([]byte(ok(t, env, "version")), &v); err != nil || v.Versao == "" || v.Schema != central.Schema() {
+	if err := json.Unmarshal([]byte(ok(t, env, "version")), &v); err != nil || v.Versao == "" || v.Schema != central.Schema() || v.API != api.Versao {
 		t.Fatalf("version = %+v, %v", v, err)
 	}
-	if txt := ok(t, env, "--output", "text", "version"); !strings.HasPrefix(txt, "orq ") {
+	if txt := ok(t, env, "--output", "text", "version"); !strings.HasPrefix(txt, "orq ") || !strings.Contains(txt, fmt.Sprintf("api v%d", api.Versao)) {
 		t.Fatalf("texto = %q", txt)
 	}
 }
