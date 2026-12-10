@@ -61,7 +61,7 @@ type usVista struct {
 type ondaVista struct {
 	ID                   int64
 	Href, Titulo, Ate    string
-	Ordem, Dono          string
+	Ordem, Dono, donoID  string
 	Maquina              *MaqVista
 	Concluida, Encerrada bool
 	Feitas               int
@@ -101,7 +101,7 @@ func (s *Servidor) vistaCoords(snap central.Snapshot) []coordVista {
 		cv := coordVista{Nome: c.Nome, Ondas: []ondaVista{}}
 		cv.Agente, cv.AgenteVencido = s.agente(c.Herdr)
 		for _, o := range c.Ondas {
-			ov := ondaVista{Dono: nomeDono(o.Dono), Maquina: maqDaOnda(o), ID: o.ID, Href: "/onda/" + strconv.FormatInt(o.ID, 10), Titulo: o.Titulo, Ate: rotuloAte[o.AutorizacaoAte], Ordem: o.Ordem, Encerrada: o.EncerradaEm != nil}
+			ov := ondaVista{Dono: nomeDono(o.Dono), donoID: nomeDonoID(o.Dono), Maquina: maqDaOnda(o), ID: o.ID, Href: "/onda/" + strconv.FormatInt(o.ID, 10), Titulo: o.Titulo, Ate: rotuloAte[o.AutorizacaoAte], Ordem: o.Ordem, Encerrada: o.EncerradaEm != nil}
 			if ov.Ate == "" {
 				ov.Ate = o.AutorizacaoAte
 			}
@@ -185,6 +185,10 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 		for _, o := range cv.Ondas {
 			if o.ID == id {
 				o := o
+				// O dono só informa quando a onda é de outra pessoa.
+				if o.donoID == idDe(r) {
+					o.Dono = ""
+				}
 				alvo, coord = &o, cv.Nome
 			}
 		}

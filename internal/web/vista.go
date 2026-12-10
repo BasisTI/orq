@@ -20,11 +20,13 @@ import (
 // nenhum campo é template.HTML.
 
 // Filtro é o que a rota pede da Central. Projeto vazio é a aba Todos. Usuario é o dono pedido na
-// aba Todos e só vale para o Gerente.
+// aba Todos e só vale para o Gerente. Eu é quem pede (o id): o selo de dono só aparece quando a
+// lista tem onda de outra pessoa; vazio, todo dono conta como outra pessoa.
 type Filtro struct {
 	Projeto string
 	Usuario string
 	Gerente bool
+	Eu      string
 }
 
 // Selo é uma pílula com texto sempre; Icone é o nome de um símbolo do sprite (vazio: sem ícone).
@@ -52,7 +54,7 @@ const (
 	abaProjeto       = "projeto:"
 )
 
-// ProjetoTag é o slug do projeto com o tom do ponto (4 tons, só ali).
+// ProjetoTag é o slug do projeto com o tom dele (4 tons: o ponto, o chip e o filete lateral da onda).
 type ProjetoTag struct {
 	Slug string
 	Tom  int
@@ -206,6 +208,10 @@ type USVista struct {
 	PendMuda []PendMuda
 }
 
+// Vencido diz se algo que a barra da US mostra passou do prazo (o agente ou a spec): a barra leva
+// um selo "vencido" só, qualquer que seja o número de dados velhos.
+func (u USVista) Vencido() bool { return u.Agente.Vencido || u.Spec.Tem && u.Spec.Vencida }
+
 // TemModelos diz se a US tem algum modelo registrado (executor, revisor ou legado).
 func (u USVista) TemModelos() bool {
 	return u.ModeloExecutor.Texto != "" || u.ModeloRevisor.Texto != "" || u.Modelo.Texto != ""
@@ -277,8 +283,9 @@ func vistaMsgs(ms []central.Mensagem) []MsgVista {
 
 // OndaVista é a barra e o corpo de uma onda.
 type OndaVista struct {
-	// Dono é o nome do usuário dono da onda.
-	Dono string
+	// Dono é o nome do usuário dono da onda; vazio quando toda onda da lista é de quem pede.
+	Dono   string
+	donoID string
 	// Maquina é onde a onda executa; offline, o que as US mostram sai vencido.
 	Maquina                              *MaqVista
 	ID                                   int64
@@ -329,20 +336,14 @@ func (o OndaVista) ProgCls() string {
 	return ""
 }
 
-// AtencaoCls devolve a classe semântica do filete lateral de atenção da barra da onda.
-func (o OndaVista) AtencaoCls() string {
-	switch {
-	case o.Esperam > 0:
-		return "aviso"
-	case o.falhando > 0:
-		return "erro"
-	case o.prontas > 0:
-		return "info"
-	case o.Concluida:
-		return "ok"
-	default:
-		return "none"
+// FileteCls é o sufixo da classe do filete lateral do cartão da onda: o tom do primeiro projeto
+// listado ("0" a "3", o mesmo do chip); "neutro" na onda sem projeto. O estado da onda não mora
+// no filete: está nos selos de sinal, com texto.
+func (o OndaVista) FileteCls() string {
+	if len(o.Projetos) == 0 {
+		return "neutro"
 	}
+	return strconv.Itoa(o.Projetos[0].Tom)
 }
 
 // LimiteCls diferencia visualmente ondas autorizadas até merge das demais.
@@ -444,6 +445,16 @@ func vistaCentral(snap central.Snapshot, agora time.Time, f Filtro) Central {
 		}
 		return c.Ondas[i].ID < c.Ondas[j].ID
 	})
+	// O selo de dono só informa na visão com mais de uma pessoa: some quando toda onda é de quem pede.
+	outros := false
+	for _, o := range c.Ondas {
+		outros = outros || o.donoID != "" && o.donoID != f.Eu
+	}
+	if !outros {
+		for i := range c.Ondas {
+			c.Ondas[i].Dono = ""
+		}
+	}
 	c.ProjetoSemOnda = f.Projeto != "" && len(c.Ondas) == 0
 	c.Situacao = vistaSituacao(c.Ondas, snap, agora)
 	for i := range c.Situacao.Itens {
@@ -639,7 +650,7 @@ func frescorEm(agora time.Time, fonte string, atualizadoEm *string, erro *centra
 func vistaOnda(o central.Onda, esperam int, tons map[string]int, agora time.Time) OndaVista {
 	id := strconv.FormatInt(o.ID, 10)
 	ov := OndaVista{
-		Dono: nomeDono(o.Dono), Maquina: maqDaOnda(o),
+		Dono: nomeDono(o.Dono), donoID: nomeDonoID(o.Dono), Maquina: maqDaOnda(o),
 		ID: o.ID, Anchor: "onda-" + id, BarraID: "onda-" + id + "-barra", Titulo: o.Titulo, Coordenador: o.Coordenador,
 		Modelo: modeloDePar(o.Modelo, o.Esforco),
 		Limite: "até " + o.AutorizacaoAte + " · " + o.Ordem, Href: "/onda/" + id, Total: len(o.US), Esperam: esperam,
@@ -936,6 +947,30 @@ func vistaSituacao(ondas []OndaVista, snap central.Snapshot, agora time.Time) Si
 	}
 	s.Vencidas = strings.Join(venc, ", ")
 	return s
+}
+
+// LegendaItem é uma linha de "Como ler": o selo e o que ele quer dizer.
+type LegendaItem struct {
+	Selo Selo
+	Desc string
+}
+
+var (
+	legendaVencido      = LegendaItem{Selo{Cls: "aviso", Texto: "vencido", Icone: "relogio"}, "cache velho: não é o estado de agora"}
+	legendaDesconhecido = LegendaItem{Selo{Cls: "tracejado", Texto: "desconhecido", Icone: "duvida"}, "a fonte ainda não disse"}
+)
+
+// Legenda são os selos que a Central (aba Todos ou de projeto) pode mostrar.
+func (c Central) Legenda() []LegendaItem {
+	return []LegendaItem{
+		{Selo{Cls: "aviso-forte", Texto: "esperam você", Icone: "user"}, "pendências que só você responde"},
+		{Selo{Cls: "erro", Texto: "pipeline falhou", Icone: "x"}, "MR aberta com pipeline que falhou (o mesmo texto na onda, na US e na MR)"},
+		{Selo{Cls: "info", Texto: "MR espera merge", Icone: "merge"}, "MR mesclável em onda até merge; o merge é do coordenador"},
+		{Selo{Cls: "info", Texto: "MR pronta", Icone: "merge"}, "MR mesclável em onda que não autoriza merge: espera a revisão humana"},
+		{Selo{Cls: "ok", Texto: "concluída", Icone: "check"}, "pronta para encerrar"},
+		legendaVencido,
+		legendaDesconhecido,
+	}
 }
 
 // Vals é o hx-vals estático do #vivo: o hash da lista e a composição que a página renderizou

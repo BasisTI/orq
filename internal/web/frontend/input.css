@@ -54,6 +54,12 @@
   --laranja-texto: #B35A00;
   --suave: color-mix(in oklab, #1B2A38 70%, transparent); /* texto esmaecido: 70%, nunca menos */
   --linha: #D3DAE2;
+  /* Tons de projeto (DESIGN.md, tom-0..3): o ponto, o chip e o filete lateral da onda. */
+  --tom-0: #2B6CB0;
+  --tom-1: #B7791F;
+  --tom-2: #2F855A;
+  --tom-3: #9B2C86;
+  --tom-neutro: #C8D3DF;
   --font-sans: "Carlito", Calibri, ui-sans-serif, system-ui, sans-serif;
   --font-display: "Inter Tight", ui-sans-serif, system-ui, sans-serif;
   /* O daisyUI define o ruído como url("data:image/svg+xml…") e os componentes o usam por
@@ -113,7 +119,7 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
 .cab { background: var(--navy); color: #fff; }
 .cab-in { position: relative; max-width: 1360px; margin: 0 auto; padding: 0 16px; height: 3.5rem; display: flex; align-items: center; gap: .75rem; }
 .marca { display: flex; align-items: center; gap: .6rem; color: #fff; text-decoration: none; flex: none; margin-right: auto; }
-.marca img { border-radius: .5rem; background: #0e2a45; }
+.marca img { border-radius: .5rem; background: var(--navy); }
 .marca-nome { font-family: var(--font-display); font-weight: 700; font-size: 1.4rem; letter-spacing: -0.02em; }
 .marca-sub { color: color-mix(in oklab, #fff 72%, transparent); font-size: .95rem; padding-left: .75rem; border-left: 1px solid color-mix(in oklab, #fff 25%, transparent); }
 .cab-user { display: flex; align-items: center; gap: .4rem; min-width: 0; color: color-mix(in oklab, #fff 72%, transparent); font-size: .95rem; }
@@ -130,7 +136,10 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
 .cab-maquinas > summary { list-style: none; cursor: pointer; gap: .35rem; }
 .cab-maquinas > summary::-webkit-details-marker { display: none; }
 .maq-n { font-variant-numeric: tabular-nums; }
-.maq-painel { --cab-foco: #0A5E88; position: absolute; right: 0; top: calc(100% + .35rem); z-index: 30; width: min(19rem, 80vw); max-height: 60vh; overflow-y: auto; padding: .6rem .75rem; background: #fff; color: #071A2E; border: 1px solid var(--linha); border-radius: var(--radius-box); box-shadow: 0 8px 24px rgb(7 26 46 / .22); }
+/* máquina offline: alerta na contagem (ícone âmbar e peso; o texto segue na cor do botão) */
+.maq-n-alerta { display: inline-flex; align-items: center; gap: .3rem; font-weight: 700; }
+.maq-n-alerta .ic { color: #F5C36B; }
+.maq-painel { --cab-foco: var(--laranja-texto); position: absolute; right: 0; top: calc(100% + .35rem); z-index: 30; width: min(19rem, 80vw); max-height: 60vh; overflow-y: auto; padding: .6rem .75rem; background: #fff; color: #071A2E; border: 1px solid var(--linha); border-radius: var(--radius-box); box-shadow: 0 8px 24px rgb(7 26 46 / .22); }
 .maq-dono { font-weight: 700; font-size: .85rem; margin: .35rem 0 .15rem; }
 .maq-itens li { display: flex; align-items: center; justify-content: space-between; gap: .6rem; padding: .2rem 0; }
 .maq-nome { overflow-wrap: anywhere; font-size: .9rem; }
@@ -144,6 +153,9 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
 .ponto-maq { width: .48rem; height: .48rem; border-radius: 9999px; display: inline-block; flex: none; }
 .ponto-maq-on { background: #137547; }
 .ponto-maq-off { background: #8F5A00; }
+/* marcador compacto da máquina na barra da onda e da pendência: sem preenchimento; offline vem escrito */
+.maq-marca { display: inline-flex; align-items: center; gap: .3rem; min-width: 0; max-width: 100%; font-size: .82rem; color: #2B3A48; overflow-wrap: anywhere; }
+.maq-marca-off { color: #7A4D00; font-weight: 700; }
 /* Menu da conta (US #136). A base é o menu do celular: o <details> fechado deixa o cabeçalho em uma
    linha (marca, indicador de máquinas quando há alguma offline, e o menu), e aberto mostra as ações
    num painel branco. A partir de 760 px o conteúdo do <details> fica sempre à mostra, em linha
@@ -155,7 +167,7 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
 .cab-conta-nome { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .cab-conta-seta { rotate: 90deg; transition: rotate 180ms ease-out; }
 .cab-conta[open] .cab-conta-seta { rotate: -90deg; }
-.cab-conta-painel { --cab-fg: #071A2E; --cab-bg: #fff; --cab-borda: var(--linha); --cab-hover: var(--color-base-200); --cab-fg-inativo: #3F4E5C; --cab-atual: #EEF3FA; --cab-foco: #0A5E88; position: absolute; right: 16px; top: calc(100% - .25rem); z-index: 30; width: min(19rem, calc(100vw - 32px)); display: grid; gap: .4rem; padding: .6rem; background: #fff; color: #071A2E; border: 1px solid var(--linha); border-radius: var(--radius-box); box-shadow: 0 8px 24px rgb(7 26 46 / .22); }
+.cab-conta-painel { --cab-fg: #071A2E; --cab-bg: #fff; --cab-borda: var(--linha); --cab-hover: var(--color-base-200); --cab-fg-inativo: #3F4E5C; --cab-atual: #EEF3FA; --cab-foco: var(--laranja-texto); position: absolute; right: 16px; top: calc(100% - .25rem); z-index: 30; width: min(19rem, calc(100vw - 32px)); display: grid; gap: .4rem; padding: .6rem; background: #fff; color: #071A2E; border: 1px solid var(--linha); border-radius: var(--radius-box); box-shadow: 0 8px 24px rgb(7 26 46 / .22); }
 .cab-conta-painel .btn { width: 100%; justify-content: flex-start; }
 .cab-conta-painel .cab-user, .cab-conta-painel .cab-maquinas { display: none; }
 .cab-maq-alerta { display: inline-flex; align-items: center; gap: .35rem; flex: none; min-height: 2.75rem; padding: 0 .5rem; border-radius: var(--radius-field); color: #fff; text-decoration: none; font-weight: 700; font-size: .92rem; }
@@ -217,7 +229,7 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
 .estreita.larga { max-width: 900px; }
 .t-pagina { font-size: 1.45rem; font-weight: 700; line-height: 1.2; margin: 1.25rem 0 .25rem; text-wrap: balance; overflow-wrap: anywhere; }
 .t-grupo { font-size: 1.05rem; font-weight: 700; margin: 1.5rem 0 .5rem; display: flex; gap: .5rem; align-items: center; }
-.nota { color: var(--suave); font-size: .92rem; max-width: 70ch; margin-bottom: .9rem; }
+.nota { color: var(--suave); font-size: .92rem; max-width: 70ch; margin-bottom: .9rem; text-wrap: pretty; }
 .vazio { color: var(--suave); background: var(--color-base-100); border: 1px dashed var(--color-base-300); border-radius: var(--radius-box); padding: .9rem 1rem; }
 .meta { color: var(--suave); font-size: .9rem; overflow-wrap: anywhere; }
 .contagem { font-size: .85rem; font-weight: 400; background: #E8EDF2; color: #2B3A48; border-radius: 9999px; padding: 0 .55rem; font-family: var(--font-sans); }
@@ -230,7 +242,7 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
 /* ---------- avisos ---------- */
 .aviso { border-radius: var(--radius-field); padding: .6rem .8rem; background: #FBEFD6; color: #5F3C00; margin: .6rem 0; max-width: 70ch; }
 .aviso.ok { background: #E1F1E8; color: #0E5C38; }
-.aviso.erro { background: #FBE6E3; color: #9C1F18; }
+.aviso.erro { background: #FBE6E3; color: #9C1F18; display: flex; gap: .5rem; align-items: flex-start; }
 
 /* ---------- selos: texto sempre, cor só reforça ---------- */
 .selo { display: inline-flex; align-items: center; gap: .3rem; min-height: 1.5rem; padding: .2rem .55rem; border-radius: var(--radius-selector); font-size: .8rem; font-weight: 700; line-height: 1.2; white-space: nowrap; background: #E8EDF2; color: #2B3A48; border: 1px solid transparent; vertical-align: middle; font-variant-numeric: tabular-nums; }
@@ -261,10 +273,10 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
 .agente-apagado i { background: transparent; border: 1.5px solid #5B6B7A; }
 @keyframes pulsa { 50% { opacity: .35; } }
 .tom { display: inline-block; width: .6rem; height: .6rem; border-radius: 9999px; flex: none; }
-.tom-0 { background: #2B6CB0; }
-.tom-1 { background: #B7791F; }
-.tom-2 { background: #2F855A; }
-.tom-3 { background: #9B2C86; }
+.tom-0 { background: var(--tom-0); }
+.tom-1 { background: var(--tom-1); }
+.tom-2 { background: var(--tom-2); }
+.tom-3 { background: var(--tom-3); }
 .proj { display: inline-flex; align-items: center; gap: .35rem; font-size: .88rem; }
 .proj-chip { display: inline-flex; align-items: center; gap: .32rem; padding: .12rem .48rem; border-radius: 9999px; font-size: .8rem; font-weight: 700; line-height: 1.25; white-space: nowrap; border: 1px solid transparent; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .proj-chip-txt { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
@@ -292,7 +304,7 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
 }
 @media (min-width: 1280px) and (max-width: 1480px) { .colunas { grid-template-columns: minmax(0, 1fr) 280px; } }
 .principal { min-width: 0; }
-.ordem-nota { color: var(--suave); font-size: .92rem; margin-bottom: .9rem; max-width: 70ch; }
+.ordem-nota { color: var(--suave); font-size: .92rem; margin-bottom: .9rem; max-width: 70ch; text-wrap: pretty; }
 .aviso-lista { margin-top: .75rem; }
 .aviso-lista:empty { display: none; }
 .aviso-lista:not(:empty) { background: #E0EEF6; color: #0A4A6C; border-radius: var(--radius-field); padding: .6rem .8rem; }
@@ -318,15 +330,19 @@ summary::-webkit-details-marker { display: none; }
 .chev { transition: rotate 180ms ease-out; color: var(--suave); }
 details[open] > summary .chev { rotate: 90deg; }
 
-/* barra da onda (US #126): faixa superior de contexto + corpo principal + filete lateral de atenção */
+/* barra da onda (US #126): faixa superior de contexto + corpo principal + filete lateral.
+   O filete de 4px leva o tom do primeiro projeto da onda (US #137), o mesmo do ponto e do chip;
+   sem projeto, o neutro. A classe mora no <summary>, que o /vivo troca por oob: o :has() a lê.
+   As regras do tom vêm depois da do [open], que mexe na cor das quatro bordas. O estado da onda
+   não está no filete: está nos selos de sinal, com texto. */
 .ondas { display: grid; grid-template-columns: minmax(0, 1fr); gap: .75rem; }
-.onda { background: var(--color-base-100); border: 1px solid var(--linha); border-radius: var(--radius-box); }
+.onda { background: var(--color-base-100); border: 1px solid var(--linha); border-left: 4px solid var(--tom-neutro); border-radius: var(--radius-box); }
 .onda[open] { border-color: color-mix(in oklab, var(--color-primary) 45%, var(--linha)); }
-.onda:has(> .onda-att-aviso) { border-left: 4px solid #8F5A00; }
-.onda:has(> .onda-att-erro) { border-left: 4px solid #B3261E; }
-.onda:has(> .onda-att-info) { border-left: 4px solid #0A6E9E; }
-.onda:has(> .onda-att-ok) { border-left: 4px solid #137547; }
-.onda:has(> .onda-att-none) { border-left: 4px solid #C8D3DF; }
+.onda:has(> .onda-tom-neutro) { border-left-color: var(--tom-neutro); }
+.onda:has(> .onda-tom-0) { border-left-color: var(--tom-0); }
+.onda:has(> .onda-tom-1) { border-left-color: var(--tom-1); }
+.onda:has(> .onda-tom-2) { border-left-color: var(--tom-2); }
+.onda:has(> .onda-tom-3) { border-left-color: var(--tom-3); }
 .onda-sum { display: flex; flex-direction: column; padding: 0; border-radius: calc(var(--radius-box) - 1px); }
 .onda[open] > .onda-sum { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
 .onda-sum:hover .onda-principal, .us-sum:hover { background: color-mix(in oklab, var(--color-base-200) 55%, #fff); }
@@ -334,7 +350,7 @@ details[open] > summary .chev { rotate: 90deg; }
 .onda-topo { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .35rem .65rem; padding: .42rem .9rem; background: #F4F7FB; border-bottom: 1px solid #E4EAF0; border-top-right-radius: calc(var(--radius-box) - 1px); border-top-left-radius: calc(var(--radius-box) - 3px); font-size: .82rem; min-width: 0; }
 .onda-topo-esq { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; min-width: 0; }
 .onda-topo-dir { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .55rem; min-width: 0; }
-.onda-topo .onda-id { font-family: var(--font-display); font-weight: 700; font-size: .86rem; color: #0A2E5C; background: #E2E9F2; padding: .08rem .42rem; border-radius: var(--radius-selector); line-height: 1.25; }
+.onda-topo .onda-id { font-weight: 700; font-size: .86rem; color: #0A2E5C; background: #E2E9F2; padding: .08rem .42rem; border-radius: var(--radius-selector); line-height: 1.25; }
 .onda-topo .selo-dono { background: transparent; color: #2B3A48; padding: 0 .15rem; min-height: auto; font-weight: 700; font-size: .82rem; border: 0; }
 .onda-principal { display: grid; grid-template-columns: 1.15rem minmax(0, 1fr); grid-template-areas: "chev titulo" ". coord" ". prog" ". sinais"; column-gap: .6rem; row-gap: .45rem; padding: .72rem .9rem; align-items: start; min-width: 0; border-bottom-right-radius: calc(var(--radius-box) - 1px); border-bottom-left-radius: calc(var(--radius-box) - 3px); }
 .onda[open] > .onda-sum .onda-principal { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
@@ -342,7 +358,6 @@ details[open] > summary .chev { rotate: 90deg; }
 .onda-titulo { grid-area: titulo; display: flex; gap: .5rem; align-items: baseline; min-width: 0; }
 .onda-coord { grid-area: coord; display: flex; flex-wrap: wrap; align-items: center; gap: .2rem .65rem; min-width: 0; }
 .onda-modelo { display: inline-flex; max-width: 100%; min-width: 0; }
-.onda-modelo-meta { display: inline-flex; align-items: center; margin-left: .35rem; vertical-align: middle; }
 .onda-lim { display: inline-flex; align-items: center; padding: .08rem .48rem; border-radius: var(--radius-selector); font-size: .78rem; font-weight: 700; line-height: 1.4; white-space: nowrap; border: 1px solid transparent; }
 .onda-lim-merge { background: #E0EEF6; color: #0A4F75; border-color: #BCD9EA; }
 .onda-lim-mr { background: #EEEAF7; color: #483182; border-color: #D2C7EC; }
@@ -484,10 +499,15 @@ details[open] > summary .chev { rotate: 90deg; }
 .fontes li { display: grid; grid-template-columns: 3.5rem 1fr auto; align-items: center; gap: .5rem; }
 .fonte-nome { font-weight: 700; }
 .fonte-idade { color: #2B3A48; }
-.legenda { display: grid; gap: .55rem; }
-.legenda > div { display: grid; gap: .15rem; }
-.legenda dd { font-size: .88rem; color: #2B3A48; }
-.rail-nota { margin-top: .65rem; font-size: .88rem; color: var(--suave); }
+/* "Como ler": recolhida por padrão; o resumo é o título do bloco, com alvo de 44 px */
+.legenda-bloco { padding-top: 0; padding-bottom: 0; }
+.legenda-bloco[open] { padding-bottom: .85rem; }
+.legenda-sum { display: flex; align-items: center; gap: .5rem; min-height: 2.75rem; margin: 0 -1rem; padding: 0 1rem; border-radius: calc(var(--radius-box) - 1px); }
+.legenda-sum:hover { background: color-mix(in oklab, var(--color-base-200) 55%, #fff); }
+.legenda { display: grid; gap: .55rem; margin-top: .25rem; }
+.legenda > div { display: grid; gap: .15rem; justify-items: start; }
+.legenda dd { font-size: .88rem; color: #2B3A48; text-wrap: pretty; }
+.rail-nota { margin-top: .65rem; font-size: .88rem; color: var(--suave); text-wrap: pretty; }
 .acoes { display: flex; flex-wrap: wrap; gap: .6rem 1rem; align-items: center; }
 
 /* ===== fim da story #23 ===== */
@@ -512,8 +532,9 @@ details[open] > summary .chev { rotate: 90deg; }
 .filtro-dono { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: .5rem 0 0; }
 .filtro-rot { font-size: .88rem; font-weight: 700; color: #2B3A48; }
 
-/* ---------- detalhe da pendência ---------- */
-.p-meta { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1rem; margin: .75rem 0 1rem; color: #2B3A48; }
+/* ---------- detalhe da pendência e cabeçalho do diário da onda ---------- */
+.p-meta { display: flex; flex-wrap: wrap; gap: .4rem 1rem; align-items: center; margin: .25rem 0 1rem; color: #2B3A48; }
+.p-meta > span { display: inline-flex; gap: .3rem; align-items: center; }
 .p-meta dt { color: var(--suave); font-size: .9rem; }
 .p-meta dd { overflow-wrap: anywhere; }
 .detalhe { background: var(--color-base-100); border: 1px solid var(--linha); border-radius: var(--radius-box); padding: .25rem 1rem 1rem; margin: 1rem 0; overflow-wrap: anywhere; }
@@ -521,17 +542,15 @@ details[open] > summary .chev { rotate: 90deg; }
 .detalhe p, .detalhe ul, .detalhe ol { max-width: 70ch; }
 .detalhe ul { padding-left: 1.2rem; list-style: disc; }
 .detalhe ol { padding-left: 1.4rem; list-style: decimal; }
-.detalhe pre { overflow-x: auto; padding: .6rem; border-radius: var(--radius-field); font-size: .85rem; }
 .detalhe pre code { background: none; padding: 0; }
 .detalhe table { border-collapse: collapse; display: block; overflow-x: auto; }
 /* Bloco ou tabela mais largos que a coluna rolam na horizontal e dizem isso (US #136): uma sombra
    na borda que ainda tem conteúdo escondido, só com CSS. As duas primeiras camadas rolam com o
    conteúdo (local) e cobrem a sombra quando se chega àquela ponta. */
 .detalhe pre, .detalhe table { --rola-f: var(--rola-fundo, var(--color-base-100)); scrollbar-width: thin; background-repeat: no-repeat; background-position: left center, right center, left center, right center; background-size: 2.5rem 100%, 2.5rem 100%, .8rem 100%, .8rem 100%; background-attachment: local, local, scroll, scroll; background-image: linear-gradient(to right, var(--rola-f) 40%, transparent), linear-gradient(to left, var(--rola-f) 40%, transparent), linear-gradient(to right, rgb(7 26 46 / .24), transparent), linear-gradient(to left, rgb(7 26 46 / .24), transparent); }
-.detalhe pre { --rola-f: var(--color-base-200); background-color: var(--color-base-200); }
-.detalhe th, .detalhe td { border: 1px solid var(--linha); padding: .25rem .5rem; }
+.detalhe pre { --rola-f: var(--color-base-200); background-color: var(--color-base-200); overflow-x: auto; padding: .6rem; border-radius: var(--radius-field); font-size: .85rem; }
 /* overflow-wrap: anywhere (herdado do .detalhe e do .pend-corpo) zera a largura mínima da célula e o layout automático da tabela dá tudo à coluna longa: a palavra curta quebra letra a letra. break-word só quebra o que não cabe; a tabela larga rola pelo display: block acima. */
-.detalhe th, .detalhe td { overflow-wrap: break-word; word-break: normal; }
+.detalhe th, .detalhe td { border: 1px solid var(--linha); padding: .25rem .5rem; overflow-wrap: break-word; word-break: normal; }
 .t-sec { font-size: 1.05rem; font-weight: 700; margin: 1.5rem 0 .4rem; }
 .resposta { margin-top: 1rem; display: grid; gap: .9rem; max-width: 70ch; }
 .opcoes { border: 0; padding: 0; display: grid; gap: .5rem; }
@@ -554,9 +573,6 @@ details[open] > summary .chev { rotate: 90deg; }
 .evdet { margin: .4rem 0 0; padding: .5rem; background: var(--color-base-200); border-radius: var(--radius-field); font-size: .85rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* ===== story 4 (#25): diário da onda, banner e páginas de erro ===== */
-.onda-id { font-family: var(--font-display); color: var(--suave); }
-.p-meta { display: flex; flex-wrap: wrap; gap: .4rem 1rem; align-items: center; margin: .25rem 0 1rem; color: #2B3A48; }
-.p-meta > span { display: inline-flex; gap: .3rem; align-items: center; }
 .diario { list-style: none; background: var(--color-base-100); border: 1px solid var(--linha); border-radius: var(--radius-box); overflow: hidden; }
 .diario li { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-areas: "q" "t" "d"; gap: .1rem .9rem; padding: .65rem .9rem; border-top: 1px solid var(--linha); }
 .diario li:first-child { border-top: 0; }
@@ -568,8 +584,6 @@ details[open] > summary .chev { rotate: 90deg; }
 .pager > :last-child { justify-self: end; }
 .pager .btn { white-space: nowrap; }
 .ic-seguir { transform: rotate(180deg); }
-.acoes { display: flex; flex-wrap: wrap; gap: .6rem 1rem; align-items: center; }
-.aviso.erro { display: flex; gap: .5rem; align-items: flex-start; }
 .aviso.erro .ic { margin-top: .3em; }
 .aviso .codigo { color: var(--suave); }
 
@@ -653,7 +667,6 @@ details[open] > summary .chev { rotate: 90deg; }
 .grupo-n { font-size: .85rem; font-weight: 400; background: #E8EDF2; color: #2B3A48; border-radius: 9999px; padding: 0 .55rem; font-family: var(--font-sans); }
 .vazio-caixa { background: var(--color-base-100); border: 1px dashed var(--color-base-300); border-radius: var(--radius-box); padding: .9rem 1rem; }
 .vazio-caixa[hidden] { display: none; }
-.select { min-height: 2.75rem; background-color: #fff; }
 #pend-aviso:empty { display: none; }
 #pend-aviso:not(:empty) { background: #FBE6E3; color: #9C1F18; }
 .hist-item .ic:first-child { color: #0E5C38; }

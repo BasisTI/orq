@@ -7,20 +7,15 @@ import (
 )
 
 func TestOndaVistaHelpersDaBarra(t *testing.T) {
-	if got := (OndaVista{Esperam: 1, falhando: 1, prontas: 1, Concluida: true}).AtencaoCls(); got != "aviso" {
-		t.Errorf("AtencaoCls com pendência = %q, quer aviso", got)
+	// O filete é do projeto, não do estado: pendência, falha e conclusão não o mudam.
+	if got := (OndaVista{Esperam: 1, falhando: 1, Concluida: true, Projetos: []ProjetoTag{{Slug: "ecm", Tom: 2}, {Slug: "infra", Tom: 0}}}).FileteCls(); got != "2" {
+		t.Errorf("FileteCls com dois projetos = %q, quer o tom do primeiro (2)", got)
 	}
-	if got := (OndaVista{falhando: 1, prontas: 1}).AtencaoCls(); got != "erro" {
-		t.Errorf("AtencaoCls com falha = %q, quer erro", got)
+	if got := (OndaVista{Projetos: []ProjetoTag{{Slug: "infra", Tom: 0}}}).FileteCls(); got != "0" {
+		t.Errorf("FileteCls do tom 0 = %q, quer 0", got)
 	}
-	if got := (OndaVista{prontas: 1}).AtencaoCls(); got != "info" {
-		t.Errorf("AtencaoCls com MR pronta = %q, quer info", got)
-	}
-	if got := (OndaVista{Concluida: true}).AtencaoCls(); got != "ok" {
-		t.Errorf("AtencaoCls concluída = %q, quer ok", got)
-	}
-	if got := (OndaVista{}).AtencaoCls(); got != "none" {
-		t.Errorf("AtencaoCls normal = %q, quer none", got)
+	if got := (OndaVista{Esperam: 1}).FileteCls(); got != "neutro" {
+		t.Errorf("FileteCls sem projeto = %q, quer neutro", got)
 	}
 
 	if got := (OndaVista{Limite: "até merge · livre"}).LimiteCls(); got != "merge" {
@@ -48,14 +43,15 @@ func TestOndaVistaHelpersDaBarra(t *testing.T) {
 }
 
 // A barra da onda (US #126) separa faixa superior de contexto (.onda-topo) e corpo principal
-// (.onda-principal), aplica o filete lateral de atenção (.onda-att-*) no <summary> e atualiza
-// essa classe pelo /vivo OOB quando surge uma pendência.
+// (.onda-principal) e põe no <summary> a classe do filete lateral (.onda-tom-*, US #137): o tom do
+// primeiro projeto da onda, o mesmo do chip. O /vivo troca a barra por oob com a mesma classe, e a
+// pendência nova não a muda: o estado vai nos selos de sinal.
 func TestCentralBarraArranjoCComFileteOOB(t *testing.T) {
 	c := vazia(t, false)
 	co, _ := c.coord("alfa", "wA:p1", "proj", 7, "")
 	_, pagina := c.get("/")
 	contem(t, pagina,
-		`class="onda-sum onda-att-none"`,
+		`class="onda-sum onda-tom-0"`,
 		`class="onda-topo"`,
 		`class="onda-principal"`,
 		`class="proj-chip proj-chip-0"`,
@@ -68,5 +64,6 @@ func TestCentralBarraArranjoCComFileteOOB(t *testing.T) {
 	_, err := c.st.AbrirPendencia(c.ctx, &co, refs.US{Projeto: "proj", Ref: 7}, "duvida", "Dúvida nova", "w")
 	c.ok(err)
 	_, vivo, _ := c.vivo(q, "/")
-	contem(t, vivo, `class="onda-sum onda-att-aviso"`, `hx-swap-oob="true"`)
+	contem(t, vivo, `class="onda-sum onda-tom-0" id="onda-`, `hx-swap-oob="true"`, "1 espera você")
+	naoContem(t, pagina+vivo, "onda-att-", "modelo-coord")
 }

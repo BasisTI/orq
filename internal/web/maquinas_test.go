@@ -70,9 +70,13 @@ func TestSeloDaMaquinaEVencidoSeOffline(t *testing.T) {
 		t.Fatalf("GET / = %d", code)
 	}
 	on, off := daOnda(t, html, ligada.onda.ID), daOnda(t, html, desligada.onda.ID)
-	contem(t, on, "selo-maquina", "laptop · online")
-	naoContem(t, on, "vencido")
-	contem(t, off, "selo-maquina", "servidor · offline", "vencido")
+	// Na barra da onda a máquina é um marcador compacto, sem o selo âmbar (US #137): a linha de
+	// situação já destaca a que está offline.
+	contem(t, on, `class="maq-marca"`, `title="máquina onde a onda executa: online"`, "laptop</span>")
+	naoContem(t, on, "vencido", "selo-maquina", "offline")
+	contem(t, off, `class="maq-marca maq-marca-off"`, "servidor · offline</span>", "vencido")
+	naoContem(t, off, "selo-maquina")
+	contem(t, html, "1 onda em máquina offline, com dados vencidos")
 	// Do Herdr, só o estado: nem pane nem workspace.
 	naoContem(t, html, "SEGREDO")
 	// O diário da onda leva o selo e também não os mostra.
@@ -128,7 +132,7 @@ func TestRenomearMaquinaPelaWeb(t *testing.T) {
 		t.Fatalf("máquina alheia = %d", code)
 	}
 	_, html = c.get("/")
-	contem(t, daOnda(t, html, a.onda.ID), "estação · online")
+	contem(t, daOnda(t, html, a.onda.ID), "estação</span>")
 	// O Gerente vê a máquina alheia, sem formulário, e não a renomeia.
 	c.f.cookie = sessaoGerente(c, "gil")
 	_, html = c.get("/maquinas")

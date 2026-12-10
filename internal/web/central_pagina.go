@@ -57,7 +57,7 @@ func (s *Servidor) mostrarCentral(w http.ResponseWriter, r *http.Request, slug s
 		s.falha(w, r, err, "/")
 		return
 	}
-	f := Filtro{Projeto: slug, Gerente: ehGerente(r)}
+	f := Filtro{Projeto: slug, Gerente: ehGerente(r), Eu: idDe(r)}
 	if slug == "" {
 		f.Usuario = r.URL.Query().Get("usuario")
 	}
@@ -113,17 +113,17 @@ func abaDe(atual string) AbaAtual {
 }
 
 // filtroDaAba é o filtro da Central (aba Todos ou de projeto) em que a pessoa está.
-func filtroDaAba(aba AbaAtual, gerente bool) Filtro {
-	f := Filtro{Projeto: aba.Projeto, Gerente: gerente}
+func filtroDaAba(aba AbaAtual, r *http.Request) Filtro {
+	f := Filtro{Projeto: aba.Projeto, Gerente: ehGerente(r), Eu: idDe(r)}
 	if aba.Tipo == abaDeTodos {
 		f.Usuario = aba.Query.Get("usuario")
 	}
 	return f
 }
 
-// filtroDe lê o filtro da aba Pendências de uma query.
-func filtroDe(q url.Values) FiltroPend {
-	return FiltroPend{Usuario: q.Get("usuario"), Projeto: q.Get("projeto"), Coord: q.Get("coord"), Onda: q.Get("onda")}
+// filtroDe lê o filtro da aba Pendências de uma query; eu é quem pede.
+func filtroDe(q url.Values, eu string) FiltroPend {
+	return FiltroPend{Usuario: q.Get("usuario"), Projeto: q.Get("projeto"), Coord: q.Get("coord"), Onda: q.Get("onda"), Eu: eu}
 }
 
 var (
@@ -174,10 +174,10 @@ func (s *Servidor) vivo(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	aba := abaDe(r.Header.Get("HX-Current-URL"))
 	if aba.Tipo == abaDePend {
-		s.vivoPendencias(w, snap, q, aba, ehGerente(r))
+		s.vivoPendencias(w, snap, q, aba, ehGerente(r), idDe(r))
 		return
 	}
-	c := vistaCentral(snap, s.agora(), filtroDaAba(aba, ehGerente(r)))
+	c := vistaCentral(snap, s.agora(), filtroDaAba(aba, r))
 	igual := q.Get("v") == c.Hash
 	ondas, us, abas := conjunto(q.Get("o")), conjunto(q.Get("u")), conjunto(q.Get("a"))
 	tem := pendDaPagina(q["pi"])

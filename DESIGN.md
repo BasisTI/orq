@@ -32,6 +32,25 @@ colors:
   tom-1: "#B7791F"
   tom-2: "#2F855A"
   tom-3: "#9B2C86"
+  tom-neutro: "#C8D3DF"
+  chip-0-fundo: "#EBF3FB"
+  chip-0-texto: "#1A4977"
+  chip-0-borda: "#C6DCF2"
+  chip-1-fundo: "#FBF3E4"
+  chip-1-texto: "#744A0B"
+  chip-1-borda: "#EBD4A7"
+  chip-2-fundo: "#E7F5EE"
+  chip-2-texto: "#165A38"
+  chip-2-borda: "#BEE2CE"
+  chip-3-fundo: "#F8EAF5"
+  chip-3-texto: "#6D1B5D"
+  chip-3-borda: "#E4C1DD"
+  limite-mr-fundo: "#EEEAF7"
+  limite-mr-texto: "#483182"
+  limite-mr-borda: "#D2C7EC"
+  limite-merge-fundo: "#E0EEF6"
+  limite-merge-texto: "#0A4F75"
+  limite-merge-borda: "#BCD9EA"
 typography:
   display:
     fontFamily: "Inter Tight, ui-sans-serif, system-ui, sans-serif"
@@ -98,7 +117,52 @@ components:
   onda:
     backgroundColor: "{colors.base-100}"
     rounded: "{rounded.box}"
-    padding: "0.85rem 0.9rem"
+    padding: "0.72rem 0.9rem"
+  onda-filete-0:
+    backgroundColor: "{colors.tom-0}"
+    width: "4px"
+  onda-filete-1:
+    backgroundColor: "{colors.tom-1}"
+    width: "4px"
+  onda-filete-2:
+    backgroundColor: "{colors.tom-2}"
+    width: "4px"
+  onda-filete-3:
+    backgroundColor: "{colors.tom-3}"
+    width: "4px"
+  onda-filete-neutro:
+    backgroundColor: "{colors.tom-neutro}"
+    width: "4px"
+  proj-chip-0:
+    backgroundColor: "{colors.chip-0-fundo}"
+    textColor: "{colors.chip-0-texto}"
+    rounded: "{rounded.pill}"
+    padding: "0.12rem 0.48rem"
+  proj-chip-1:
+    backgroundColor: "{colors.chip-1-fundo}"
+    textColor: "{colors.chip-1-texto}"
+    rounded: "{rounded.pill}"
+    padding: "0.12rem 0.48rem"
+  proj-chip-2:
+    backgroundColor: "{colors.chip-2-fundo}"
+    textColor: "{colors.chip-2-texto}"
+    rounded: "{rounded.pill}"
+    padding: "0.12rem 0.48rem"
+  proj-chip-3:
+    backgroundColor: "{colors.chip-3-fundo}"
+    textColor: "{colors.chip-3-texto}"
+    rounded: "{rounded.pill}"
+    padding: "0.12rem 0.48rem"
+  onda-lim-mr:
+    backgroundColor: "{colors.limite-mr-fundo}"
+    textColor: "{colors.limite-mr-texto}"
+    rounded: "{rounded.selector}"
+    padding: "0.08rem 0.48rem"
+  onda-lim-merge:
+    backgroundColor: "{colors.limite-merge-fundo}"
+    textColor: "{colors.limite-merge-texto}"
+    rounded: "{rounded.selector}"
+    padding: "0.08rem 0.48rem"
   selo:
     backgroundColor: "{colors.selo-neutro-fundo}"
     textColor: "{colors.texto-secundario}"
@@ -154,13 +218,17 @@ Don't:
 - Don't usar kicker/eyebrow acima de títulos.
 - Don't usar sombra ou gradiente decorativos; a sombra do toast é a única, por flutuar.
 - Don't usar fonte do sistema como voz de título.
-- Don't transmitir estado só por cor, nem usar a cor do projeto fora do ponto, nem passar de 4 tons.
+- Don't transmitir estado só por cor, nem usar a cor do projeto fora do ponto, do chip e do filete lateral da onda, nem passar de 4 tons.
+- Don't pôr estado no filete lateral da onda: ele é do projeto; o estado vai nos selos de sinal.
 - Don't usar texto laranja `#F68B1F` nem esmaecer texto abaixo de 70%.
 - Don't mostrar nome, pane ou workspace do Herdr; don't mostrar dado vencido como atual.
 - Don't pôr o banner em tela com dados, nem o banner escuro; don't pôr cartão (nem o creme) atrás do banner.
 - Don't trocar o que está aberto ou digitado na atualização de 30 s.
 Do:
 - Do manter o estado inteiro na barra da onda fechada; o que depende da pessoa sobe para a frente.
+- Do colorir o filete lateral de 4px do cartão da onda com o tom do primeiro projeto listado (`tom-0..3`, o mesmo do ponto e do chip `.proj-chip-0..3`); sem projeto, `tom-neutro`.
+- Do marcar o limite da onda com `.onda-lim-merge` (azul, autoriza merge) ou `.onda-lim-mr` (lilás, para antes do merge), sempre com o texto `até …`.
+- Do calar o que se repete em toda linha: selo de dono só com onda de outra pessoa à vista, máquina como marcador compacto na barra, um `vencido` por US, legenda `Como ler` recolhida e só com os selos da tela.
 - Do usar selo com texto (e ícone, quando cabe) para todo estado; tracejado para desconhecido e sem estado; relógio e "vencido" para dado velho.
 - Do usar o mesmo vocabulário em todo lugar: "pipeline falhou", "MR pronta", "esperam você".
 - Do ordenar as ondas por atenção e dizê-lo numa nota; estados do agente em português com o código no `title`.

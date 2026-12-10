@@ -2,7 +2,7 @@
 <p class="voltar"><a href="/pendencias"><svg class="ic" aria-hidden="true"><use href="#i-voltar"/></svg>Pendências</a></p>
 <h1 class="t-pagina">Histórico</h1>
 <p class="ordem-nota">Pendências resolvidas, da mais recente para a mais antiga.</p>
-{{if .Itens}}<div class="pend-lista">{{range .Itens}}<a class="pend-sum hist-item" href="{{.Href}}">{{template "ic" "check"}}<span class="pend-chave">{{.P.ID}}</span><span class="selo selo-tipo">{{.P.Tipo}}</span><span class="pend-idade">{{.Quando}}</span><span class="pend-titulo">{{.P.Texto}}</span><span class="pend-estado">{{if and (not .P.TemDetalhe) (ne .P.Tipo "validacao")}}<span class="selo selo-apagado">[sem detalhe]</span>{{end}}</span></a>
+{{if .Itens}}<div class="pend-lista">{{range .Itens}}<a class="pend-sum hist-item" href="{{.Href}}">{{template "ic" "check"}}<span class="pend-chave">{{.P.ID}}</span><span class="selo selo-tipo">{{tipo .P.Tipo}}</span><span class="pend-idade">{{.Quando}}</span><span class="pend-titulo">{{.P.Texto}}</span><span class="pend-estado">{{if and (not .P.TemDetalhe) (ne .P.Tipo "validacao")}}<span class="selo selo-apagado">[sem detalhe]</span>{{end}}</span></a>
 {{end}}</div>{{else}}<p class="vazio-linha vazio-caixa">Nenhuma pendência resolvida.</p>{{end}}
 <nav class="pager" aria-label="Páginas do histórico">
 {{if .Anterior}}<a class="btn" href="{{.Anterior}}"><svg class="ic" aria-hidden="true"><use href="#i-voltar"/></svg>mais recentes</a>{{else}}<span></span>{{end}}
