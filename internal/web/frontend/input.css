@@ -111,35 +111,32 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
 
 /* ---------- cabeçalho navy e abas ---------- */
 .cab { background: var(--navy); color: #fff; }
-.cab-in { max-width: 1360px; margin: 0 auto; padding: 0 16px; height: 3.5rem; display: flex; align-items: center; gap: .75rem; }
-.marca { display: flex; align-items: center; gap: .6rem; color: #fff; text-decoration: none; }
+.cab-in { position: relative; max-width: 1360px; margin: 0 auto; padding: 0 16px; height: 3.5rem; display: flex; align-items: center; gap: .75rem; }
+.marca { display: flex; align-items: center; gap: .6rem; color: #fff; text-decoration: none; flex: none; margin-right: auto; }
 .marca img { border-radius: .5rem; background: #0e2a45; }
 .marca-nome { font-family: var(--font-display); font-weight: 700; font-size: 1.4rem; letter-spacing: -0.02em; }
 .marca-sub { color: color-mix(in oklab, #fff 72%, transparent); font-size: .95rem; padding-left: .75rem; border-left: 1px solid color-mix(in oklab, #fff 25%, transparent); }
-.cab-user { margin-left: auto; display: flex; align-items: center; gap: .4rem; color: color-mix(in oklab, #fff 72%, transparent); font-size: .95rem; }
-.cab-avisos { margin-left: auto; background: transparent; color: #fff; border-color: color-mix(in oklab, #fff 35%, transparent); }
-.cab-avisos:hover:not(:disabled) { background: color-mix(in oklab, #fff 12%, transparent); }
-.cab-avisos:disabled { color: color-mix(in oklab, #fff 65%, transparent); border-color: transparent; background: transparent; }
-.cab-avisos:not([hidden]) + .cab-user { margin-left: 0; }
-.cab-link, .cab-sair .btn { background: transparent; color: #fff; border-color: color-mix(in oklab, #fff 35%, transparent); white-space: nowrap; }
-.cab-link:hover, .cab-sair .btn:hover { background: color-mix(in oklab, #fff 12%, transparent); }
-/* a tela em que se está (/tokens, /maquinas): o mesmo traço laranja da aba atual */
-.cab-link[aria-current="page"], .cab-link-atual { background: color-mix(in oklab, #fff 16%, transparent); border-color: #fff; box-shadow: inset 0 -3px 0 var(--laranja); }
-.cab-user { min-width: 0; }
+.cab-user { display: flex; align-items: center; gap: .4rem; min-width: 0; color: color-mix(in oklab, #fff 72%, transparent); font-size: .95rem; }
 .cab-user span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* As cores das ações vêm de variáveis: sobre o navy valem os padrões; dentro do menu da conta
+   (fundo branco) o .cab-conta-painel as troca. */
+.cab-avisos, .cab-link, .cab-sair .btn { background: var(--cab-bg, transparent); color: var(--cab-fg, #fff); border-color: var(--cab-borda, color-mix(in oklab, #fff 35%, transparent)); white-space: nowrap; }
+.cab-avisos:hover:not(:disabled), .cab-link:hover, .cab-sair .btn:hover { background: var(--cab-hover, color-mix(in oklab, #fff 12%, transparent)); }
+.cab-avisos:disabled { color: var(--cab-fg-inativo, color-mix(in oklab, #fff 65%, transparent)); border-color: transparent; background: transparent; }
+/* a tela em que se está (/tokens, /maquinas): o mesmo traço laranja da aba atual */
+.cab-link[aria-current="page"], .cab-link-atual { background: var(--cab-atual, color-mix(in oklab, #fff 16%, transparent)); border-color: var(--cab-fg, #fff); box-shadow: inset 0 -3px 0 var(--laranja); }
 /* máquinas: resumo no cabeçalho e a lista num painel que abre sem JavaScript */
 .cab-maquinas { position: relative; }
 .cab-maquinas > summary { list-style: none; cursor: pointer; gap: .35rem; }
 .cab-maquinas > summary::-webkit-details-marker { display: none; }
 .maq-n { font-variant-numeric: tabular-nums; }
-.maq-painel { position: absolute; right: 0; top: calc(100% + .35rem); z-index: 30; width: min(19rem, 80vw); max-height: 60vh; overflow-y: auto; padding: .6rem .75rem; background: #fff; color: #071A2E; border: 1px solid var(--linha); border-radius: var(--radius-box); box-shadow: 0 8px 24px rgb(7 26 46 / .22); }
+.maq-painel { --cab-foco: #0A5E88; position: absolute; right: 0; top: calc(100% + .35rem); z-index: 30; width: min(19rem, 80vw); max-height: 60vh; overflow-y: auto; padding: .6rem .75rem; background: #fff; color: #071A2E; border: 1px solid var(--linha); border-radius: var(--radius-box); box-shadow: 0 8px 24px rgb(7 26 46 / .22); }
 .maq-dono { font-weight: 700; font-size: .85rem; margin: .35rem 0 .15rem; }
 .maq-itens li { display: flex; align-items: center; justify-content: space-between; gap: .6rem; padding: .2rem 0; }
 .maq-nome { overflow-wrap: anywhere; font-size: .9rem; }
 .maq-mais { margin-top: .4rem; font-size: .85rem; }
 .cab .maq-painel a { color: #0A5E88; text-decoration: underline; }
 .cab .maq-painel a:hover { color: #071A2E; }
-.cab .maq-painel :focus-visible { outline-color: #0A5E88; }
 .maq-form { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
 .selo.selo-maquina { white-space: normal; overflow-wrap: anywhere; max-width: 100%; min-width: 0; }
 .selo-ok.selo-maquina { border-color: #B8DFCA; }
@@ -147,13 +144,35 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
 .ponto-maq { width: .48rem; height: .48rem; border-radius: 9999px; display: inline-block; flex: none; }
 .ponto-maq-on { background: #137547; }
 .ponto-maq-off { background: #8F5A00; }
+/* Menu da conta (US #136). A base é o menu do celular: o <details> fechado deixa o cabeçalho em uma
+   linha (marca, indicador de máquinas quando há alguma offline, e o menu), e aberto mostra as ações
+   num painel branco. A partir de 760 px o conteúdo do <details> fica sempre à mostra, em linha
+   (::details-content), e o summary some: o cabeçalho de antes. Navegador sem ::details-content
+   fica com o menu também no desktop. */
+.cab-conta { min-width: 0; }
+.cab-conta-sum { display: flex; align-items: center; gap: .4rem; min-height: 2.75rem; padding: 0 .6rem; margin-right: -.6rem; border-radius: var(--radius-field); color: #fff; font-size: .95rem; }
+.cab-conta-sum:hover, .cab-conta[open] > .cab-conta-sum { background: color-mix(in oklab, #fff 12%, transparent); }
+.cab-conta-nome { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.cab-conta-seta { rotate: 90deg; transition: rotate 180ms ease-out; }
+.cab-conta[open] .cab-conta-seta { rotate: -90deg; }
+.cab-conta-painel { --cab-fg: #071A2E; --cab-bg: #fff; --cab-borda: var(--linha); --cab-hover: var(--color-base-200); --cab-fg-inativo: #3F4E5C; --cab-atual: #EEF3FA; --cab-foco: #0A5E88; position: absolute; right: 16px; top: calc(100% - .25rem); z-index: 30; width: min(19rem, calc(100vw - 32px)); display: grid; gap: .4rem; padding: .6rem; background: #fff; color: #071A2E; border: 1px solid var(--linha); border-radius: var(--radius-box); box-shadow: 0 8px 24px rgb(7 26 46 / .22); }
+.cab-conta-painel .btn { width: 100%; justify-content: flex-start; }
+.cab-conta-painel .cab-user, .cab-conta-painel .cab-maquinas { display: none; }
+.cab-maq-alerta { display: inline-flex; align-items: center; gap: .35rem; flex: none; min-height: 2.75rem; padding: 0 .5rem; border-radius: var(--radius-field); color: #fff; text-decoration: none; font-weight: 700; font-size: .92rem; }
+.cab-maq-alerta:hover { background: color-mix(in oklab, #fff 12%, transparent); }
+.cab-maq-alerta .ic { color: #F5C36B; }
 @media (max-width: 759px) {
-  .cab-in { height: auto; min-height: 3.5rem; flex-wrap: wrap; padding-top: .35rem; padding-bottom: .35rem; row-gap: .35rem; }
   .cab .marca-sub { display: none; }
-  .cab-user { max-width: 100%; }
-  .cab-in { position: relative; }
-  .cab-maquinas { position: static; }
-  .cab .maq-painel { left: 16px; right: 16px; width: auto; }
+}
+@media (min-width: 760px) {
+  @supports selector(::details-content) {
+    .cab-conta::details-content { content-visibility: visible; }
+    .cab-conta-sum, .cab-maq-alerta, .cab-conta-painel .cab-maq-link { display: none; }
+    .cab-conta-painel { --cab-fg: initial; --cab-bg: initial; --cab-borda: initial; --cab-hover: initial; --cab-fg-inativo: initial; --cab-atual: initial; --cab-foco: initial; position: static; width: auto; display: flex; align-items: center; gap: .75rem; padding: 0; background: none; color: inherit; border: 0; border-radius: 0; box-shadow: none; }
+    .cab-conta-painel .btn { width: auto; justify-content: center; }
+    .cab-conta-painel .cab-user { display: flex; }
+    .cab-conta-painel .cab-maquinas { display: block; }
+  }
 }
 .token-form { display: grid; gap: .6rem; max-width: 28rem; margin: 1rem 0; }
 .token-valor { background: var(--color-base-100); border: 1px solid var(--linha); border-radius: var(--radius-field); padding: .6rem .8rem; white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
@@ -167,8 +186,8 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
 .revogar-conf .acoes { margin: 0; }
 .token-dados { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .6rem; min-width: 0; overflow-wrap: anywhere; }
 .token-dados .meta { flex-basis: 100%; }
-.cab :focus-visible { outline-color: var(--laranja); }
-.cab a:hover { color: #fff; }
+.cab :focus-visible { outline-color: var(--cab-foco, var(--laranja)); }
+.cab a:hover { color: var(--cab-fg, #fff); }
 
 .abas { background: var(--color-base-100); border-bottom: 1px solid var(--linha); position: sticky; top: 0; z-index: 20; }
 .abas-in { max-width: 1360px; margin: 0 auto; padding: 0 8px; display: flex; overflow-x: auto; list-style: none; scrollbar-width: thin; }
@@ -182,6 +201,13 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
   .abas-in { flex-wrap: wrap; align-items: stretch; overflow-x: visible; padding: 0 12px; column-gap: .15rem; }
   .abas-in a { min-height: 2.75rem; height: 100%; padding: 0 .65rem; gap: .35rem; }
   .abas-fim { margin-left: auto; }
+}
+/* No celular a faixa rola e a aba Pendências fica presa à direita, com o contador sempre à vista
+   (US #136): fundo próprio, filete à esquerda e, enquanto há aba escondida atrás dela, um esmaecido. */
+@media (max-width: 759px) {
+  .abas-in { padding-right: 0; }
+  .abas-fim { position: sticky; right: 0; z-index: 1; margin-left: auto; background: var(--color-base-100); border-left: 1px solid var(--linha); }
+  .abas-in[data-dir] .abas-fim::before { content: ""; position: absolute; right: calc(100% + 1px); top: 0; bottom: 0; width: 1.5rem; background: linear-gradient(to right, transparent, var(--color-base-100)); pointer-events: none; }
 }
 
 /* ---------- página ---------- */
@@ -247,13 +273,12 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
 .proj-chip-2 { background: #E7F5EE; color: #165A38; border-color: #BEE2CE; }
 .proj-chip-3 { background: #F8EAF5; color: #6D1B5D; border-color: #E4C1DD; }
 
-/* abas: contagem, projeto e a borda esmaecida de quem rola no celular (o app.js marca data-esq e data-dir) */
+/* abas: contagem, projeto e a borda esmaecida de quem rola no celular (o app.js marca data-esq e data-dir).
+   À direita quem indica é a aba Pendências presa (acima): a máscara a esmaeceria junto. */
 .abas-n { font-weight: 400; color: var(--suave); background: var(--color-base-200); border-radius: 9999px; padding: 0 .5rem; font-size: .85rem; min-width: 1.5rem; text-align: center; font-variant-numeric: tabular-nums; }
 .abas-n-aviso { background: #8F5A00; color: #fff; font-weight: 700; }
 @media (max-width: 759px) {
-  .abas-in[data-dir] { mask-image: linear-gradient(to right, #000 calc(100% - 2.25rem), transparent); }
   .abas-in[data-esq] { mask-image: linear-gradient(to left, #000 calc(100% - 2.25rem), transparent); }
-  .abas-in[data-esq][data-dir] { mask-image: linear-gradient(to right, transparent, #000 2.25rem, #000 calc(100% - 2.25rem), transparent); }
 }
 
 /* layout: ondas e coluna lateral */
@@ -423,7 +448,7 @@ details[open] > summary .chev { rotate: 90deg; }
 @media (min-width: 1280px) and (max-width: 1480px) {
   .us-sum { grid-template-columns: 1.25rem minmax(8rem, 1fr) 12.5rem 13.5rem 7.8rem; column-gap: .6rem; }
 }
-.us-corpo { padding: .25rem .75rem 1rem .75rem; background: color-mix(in oklab, var(--color-base-200) 35%, #fff); border-top: 1px dashed var(--linha); }
+.us-corpo { --rola-fundo: color-mix(in oklab, var(--color-base-200) 35%, #fff); padding: .25rem .75rem 1rem .75rem; background: color-mix(in oklab, var(--color-base-200) 35%, #fff); border-top: 1px dashed var(--linha); }
 @media (min-width: 760px) { .us-corpo { padding: .25rem .9rem 1rem 1.6rem; } }
 .us-dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .6rem 1rem; margin: .75rem 0; }
 .us-dl dt { font-size: .82rem; color: var(--suave); }
@@ -496,9 +521,14 @@ details[open] > summary .chev { rotate: 90deg; }
 .detalhe p, .detalhe ul, .detalhe ol { max-width: 70ch; }
 .detalhe ul { padding-left: 1.2rem; list-style: disc; }
 .detalhe ol { padding-left: 1.4rem; list-style: decimal; }
-.detalhe pre { overflow-x: auto; background: var(--color-base-200); padding: .6rem; border-radius: var(--radius-field); font-size: .85rem; }
+.detalhe pre { overflow-x: auto; padding: .6rem; border-radius: var(--radius-field); font-size: .85rem; }
 .detalhe pre code { background: none; padding: 0; }
 .detalhe table { border-collapse: collapse; display: block; overflow-x: auto; }
+/* Bloco ou tabela mais largos que a coluna rolam na horizontal e dizem isso (US #136): uma sombra
+   na borda que ainda tem conteúdo escondido, só com CSS. As duas primeiras camadas rolam com o
+   conteúdo (local) e cobrem a sombra quando se chega àquela ponta. */
+.detalhe pre, .detalhe table { --rola-f: var(--rola-fundo, var(--color-base-100)); scrollbar-width: thin; background-repeat: no-repeat; background-position: left center, right center, left center, right center; background-size: 2.5rem 100%, 2.5rem 100%, .8rem 100%, .8rem 100%; background-attachment: local, local, scroll, scroll; background-image: linear-gradient(to right, var(--rola-f) 40%, transparent), linear-gradient(to left, var(--rola-f) 40%, transparent), linear-gradient(to right, rgb(7 26 46 / .24), transparent), linear-gradient(to left, rgb(7 26 46 / .24), transparent); }
+.detalhe pre { --rola-f: var(--color-base-200); background-color: var(--color-base-200); }
 .detalhe th, .detalhe td { border: 1px solid var(--linha); padding: .25rem .5rem; }
 /* overflow-wrap: anywhere (herdado do .detalhe e do .pend-corpo) zera a largura mínima da célula e o layout automático da tabela dá tudo à coluna longa: a palavra curta quebra letra a letra. break-word só quebra o que não cabe; a tabela larga rola pelo display: block acima. */
 .detalhe th, .detalhe td { overflow-wrap: break-word; word-break: normal; }
@@ -645,8 +675,15 @@ details[open] > summary .chev { rotate: 90deg; }
 .spec-faixa code, .spec-caminho code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: .88rem; }
 .spec-mr { margin-left: auto; display: inline-flex; gap: .25rem; align-items: center; }
 .spec-abas { margin: .75rem 0 0; }
-.spec-abas ul { display: flex; flex-wrap: wrap; gap: .25rem; list-style: none; border-bottom: 1px solid var(--linha); }
-.spec-abas a { display: flex; align-items: center; min-height: 2.5rem; padding: 0 .85rem; color: var(--color-base-content); text-decoration: none; font-weight: 700; border-radius: var(--radius-field) var(--radius-field) 0 0; }
+/* Uma linha só, que rola (US #136): quebrando, a aba ativa da segunda linha perdia o filete de baixo.
+   O app.js marca data-esq e data-dir, como na faixa de abas da Central. */
+.spec-abas ul { display: flex; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; gap: .25rem; list-style: none; border-bottom: 1px solid var(--linha); }
+.spec-abas ul[data-dir] { mask-image: linear-gradient(to right, #000 calc(100% - 2.25rem), transparent); }
+.spec-abas ul[data-esq] { mask-image: linear-gradient(to left, #000 calc(100% - 2.25rem), transparent); }
+.spec-abas ul[data-esq][data-dir] { mask-image: linear-gradient(to right, transparent, #000 2.25rem, #000 calc(100% - 2.25rem), transparent); }
+.spec-abas li { flex: none; }
+.spec-abas a:focus-visible { outline-offset: -2px; }
+.spec-abas a { display: flex; align-items: center; min-height: 2.5rem; padding: 0 .85rem; white-space: nowrap; color: var(--color-base-content); text-decoration: none; font-weight: 700; border-radius: var(--radius-field) var(--radius-field) 0 0; }
 .spec-abas a:hover { background: var(--color-base-200); }
 .spec-abas a[aria-current="page"] { color: var(--navy); box-shadow: inset 0 -3px 0 var(--laranja); }
 .spec-corpo { margin-top: 0; border-top-left-radius: 0; border-top-right-radius: 0; border-top: 0; }
@@ -668,4 +705,25 @@ details[open] > summary .chev { rotate: 90deg; }
   .abas[data-linhas="2"] ~ main .valid-resp { top: 6.75rem; max-height: calc(100vh - 7.75rem); }
   .abas[data-linhas="3"] ~ main .valid-resp { top: 9.5rem; max-height: calc(100vh - 10.5rem); }
   .abas[data-linhas="4"] ~ main .valid-resp { top: 12.25rem; max-height: calc(100vh - 13.25rem); }
+}
+
+/* ===== US #136: celular ===== */
+/* A idade volta à primeira linha da pendência, à direita do tipo; na barra da US o selo "espera você"
+   desce para a linha dos sinais e o título fica com a largura toda. */
+@media (max-width: 759px) {
+  .pend-sum { grid-template-columns: 1.25rem auto minmax(0, 1fr) auto; grid-template-areas: "chev chave tipo idade" ". tit tit tit" ". estado estado estado"; }
+  .pend-sum-ctx { grid-template-areas: "chev chave tipo idade" ". tit tit tit" ". ctx ctx ctx" ". estado estado estado"; }
+  .pend-idade { display: block; justify-self: end; white-space: nowrap; }
+  .hist-item.pend-sum { grid-template-areas: "chev chave tipo tipo" ". idade idade idade" ". tit tit tit" ". estado estado estado"; }
+  .hist-item .pend-idade { justify-self: start; white-space: normal; }
+  .us-sum { grid-template-areas: "chev tit tit" ". selos conta" ". mrs mrs"; }
+  .us-sum-espera { grid-template-areas: "chev tit tit" ". selos conta" ". mrs mrs" ". espera espera"; }
+  .conta-wrap { align-self: start; }
+  .maq-form { width: 100%; }
+  .maq-form .input { flex: 1 1 9rem; min-width: 0; }
+}
+/* Alvo de toque de 44 px ou mais (DESIGN.md) no celular e em qualquer tela de toque: botões e campos
+   pequenos, abas da spec e os links que valem por uma ação. Fica no fim para valer sobre as regras de cima. */
+@media (max-width: 759px), (pointer: coarse) {
+  .btn-sm, .input-sm, .pend-onda, .spec-abas a, .voltar a, .situacao-lista a, .onda-meta a, .mr-link, .pend-id { min-height: 2.75rem; }
 }

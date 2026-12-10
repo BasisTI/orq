@@ -229,6 +229,74 @@ func TestNavegadorSobAPoliticaDeSeguranca(t *testing.T) {
 	})
 }
 
+// US #136: a experiência no celular (390×844): cabeçalho em uma linha com o menu da conta, aba
+// Pendências sempre à vista, alvos de 44 px, idade da pendência, barra da US e a spec; e o cabeçalho
+// do desktop sem mudança. A máquina pulsa dez minutos atrás, para estar offline.
+func TestNavegadorCelular(t *testing.T) {
+	pw, chrome := ferramentasDoNavegador(t)
+	st := abrirStore(t)
+	ctx := context.Background()
+	env := []string{"ORQ_PLAYWRIGHT=" + pw, "ORQ_CHROMIUM=" + chrome}
+	if c := os.Getenv("ORQ_CAPTURAS"); c != "" {
+		env = append(env, "ORQ_CAPTURAS="+c)
+	}
+	base := servirNoNavegador(t, st, nil)
+	u, err := st.GarantirUsuario(ctx, "ana", "Francisco José de Albuquerque Nascimento Filho")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxU := central.ComMaquina(central.ComUsuario(ctx, u), central.MaquinaLocal{Chave: "chave-cel", Hostname: "estacao-desenvolvimento-basis-01"})
+	agora := st.Now
+	st.Now = func() time.Time { return agora().Add(-10 * time.Minute) }
+	_, err = st.PulsarMaquina(ctxU)
+	st.Now = agora
+	if err != nil {
+		t.Fatal(err)
+	}
+	projetos := []string{"colabora-dados", "ecm", "identity-hub", "infra-2025", "liven-painel", "orq", "plataforma-iac", "trabalhe-conosco"}
+	var ultimo central.Coordenador
+	for i, proj := range projetos {
+		co, err := st.RegistrarCoord(ctxU, central.Registro{Nome: fmt.Sprintf("coord-%d", i+1), Pane: fmt.Sprintf("wA:p%d", i+1), Projeto: proj})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.CriarOnda(ctxU, co, central.NovaOnda{Titulo: "Onda de " + proj, US: []refs.US{refsUS(proj, 100+i)}}); err != nil {
+			t.Fatal(err)
+		}
+		ultimo = co
+	}
+	us := refsUS("trabalhe-conosco", 107)
+	if err := st.GravarCache(ctx, central.FonteTaiga, us.Chave(), central.ValorTaiga{Titulo: "Refinar a experiência no celular da Central web, do cabeçalho à spec, com título longo o bastante para quebrar em duas linhas", Status: "In Progress"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for i, tipo := range []string{"duvida", "autorizacao"} {
+		if _, err := st.RegistrarPendencia(ctxU, central.NovaPendencia{US: us, Tipo: tipo, Titulo: "Pendência do celular com título que ocupa mais de uma linha na tela estreita", Autor: "worker", Detalhe: "## Contexto\nDetalhe.", Slug: fmt.Sprintf("cel%d", i), Hash: fmt.Sprintf("hcel%d", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const pasta = "docs/specs/e/tg-107-celular"
+	if _, err := st.RegistrarSpec(ctxU, &ultimo, us, pasta, mrDaSpec, false); err != nil {
+		t.Fatal(err)
+	}
+	largo := "# Spec\n\nTexto da spec.\n\n| Coluna | Descrição longa da coluna | Outra coluna com texto | Mais uma coluna larga | A última coluna da tabela |\n|---|---|---|---|---|\n| valor-um | internal/web/frontend/input.css | internal/web/tmpl/base.html | scripts/build-frontend.sh | internal/web/estatico/app.css |\n\n```\nfnm exec --using=24 sh scripts/build-frontend.sh && npm --prefix internal/web/frontend run contraste && go test -race ./...\n```\n"
+	arq := func(caminho, conteudo string, papel string, ordem int) central.ArquivoSpec {
+		return central.ArquivoSpec{Caminho: caminho, Papel: papel, Ordem: ordem, Conteudo: conteudo, Tamanho: int64(len(conteudo))}
+	}
+	if err := st.GravarVersaoSpec(ctxU, us, pasta, mrDaSpec, "cabcabcabcabcabc", true, []central.ArquivoSpec{
+		arq(pasta+"/spec.md", largo, central.PapelPasta, 0),
+		arq(pasta+"/plano.md", "# Plano\n\nPasso um.", central.PapelPasta, 1),
+		arq(pasta+"/decisoes.md", "# Decisões\n\nD1.", central.PapelPasta, 2),
+		arq("docs/specs/e/README.md", "# Épico\n\nVisão.", central.PapelEpico, 3),
+		arq("docs/specs/e/ref.md", "referência", central.PapelEpico, 4),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := rodarNode(t, env, "celular.mjs", base, "/p/trabalhe-conosco/107/spec")
+	for _, p := range r.Problemas {
+		t.Error(p)
+	}
+}
+
 // controle é o canal de teste que muda o banco enquanto o navegador está aberto (o navegador
 // não tem como criar onda; a página só responde pendência).
 func controle(t *testing.T, st *central.Store) string {
