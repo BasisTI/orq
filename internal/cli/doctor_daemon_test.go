@@ -91,8 +91,8 @@ func (c *cenarioDoctor) doctor() map[string]Item {
 	var out, errOut bytes.Buffer
 	env := func(k string) string { return c.shell[k] }
 	comArquivo, arq := ambientePlugin(env)
-	a := &App{Out: &out, Err: &errOut, Env: comArquivo, envProcesso: env, arquivoEnv: arq, procRaiz: c.proc, confirmarDaemon: c.conf}
-	if code := a.Run([]string{"plugin", "doctor", "--config", c.cfg}); code != 0 {
+	a := &App{Out: &out, Err: &errOut, Env: comArquivo, envProcesso: env, arquivoEnv: arq, procRaiz: c.proc, confirmarDaemon: c.conf, githubAPIURL: "http://127.0.0.1:1"}
+	if code := a.Run([]string{"plugin", "doctor", "--config", c.cfg}); code != 0 && code != 4 {
 		c.t.Fatalf("exit %d %s", code, errOut.String())
 	}
 	if strings.Contains(out.String(), "nao-mostrar") {

@@ -26,13 +26,17 @@ orq upgrade --ref ` + ultimoComSQLite + `.
   1. go install github.com/BasisTI/orq/cmd/orq@<ref>, quando existe um orq do go install que
      não é o mesmo arquivo que o do plugin;
   2. herdr plugin install BasisTI/orq --ref <ref> --yes, que refaz o bin/orq do plugin;
-  3. reinicia o daemon: pára o antigo (SIGTERM), espera a trava soltar e sobe o novo com os
+  3. atualiza o link estável do orq (<estado>/bin/orq) e sincroniza o link do PATH (~/.local/bin/orq
+     ou links de instalações anteriores do plugin, inclusive layout numerado do Herdr);
+  4. reinicia o daemon: pára o antigo (SIGTERM), espera a trava soltar e sobe o novo com os
      mesmos --tick e --intervalo-remoto e o mesmo ambiente. Se nenhum binário novo sobe, volta ao
      daemon anterior; um daemon parado é dito como falha;
-  4. confere que todos os binários encontrados (PATH, go install, plugin) e o daemon em
+  5. remove instalações antigas do plugin (github-installations/<id>/<n>-0) que nenhum processo
+     vivo nem o binário do PATH estão usando;
+  6. confere que todos os binários encontrados (PATH, go install, plugin) e o daemon em
      execução estão no mesmo commit, e diz qual ficou para trás e se ainda fala a API do orq
      servidor;
-  5. lista os panes ` + "`orq tui`" + ` abertos com o binário antigo, que precisam ser fechados e abertos
+  7. lista os panes ` + "`orq tui`" + ` abertos com o binário antigo, que precisam ser fechados e abertos
      de novo (orq central abrir).
 
 Uma falha no go install ou no plugin não interrompe a outra etapa nem deixa o daemon parado: o

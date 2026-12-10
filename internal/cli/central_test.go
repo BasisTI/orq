@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"github.com/BasisTI/orq/internal/apiteste"
 	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/pgteste"
 	"os"
 	"path/filepath"
@@ -279,8 +280,13 @@ func TestPluginDoctor(t *testing.T) {
 	cfg := filepath.Join(dir, "config.toml")
 	escrever(t, filepath.Join(dir, "plugins.json"), `{"result":{"plugins":[{"plugin_id":"orq","enabled":true,"plugin_root":"/x/orq"}]}}`)
 	ok(t, env, "plugin", "configurar", "--config", cfg)
+	env["ORQ_DOCTOR_GITHUB_API"] = "http://127.0.0.1:1"
 	var d Doctor
-	if err := json.Unmarshal([]byte(ok(t, env, "plugin", "doctor", "--config", cfg)), &d); err != nil {
+	res := rodar(t, env, "plugin", "doctor", "--config", cfg)
+	if res.code != output.ExitConflict {
+		t.Fatalf("exit %d, queria %d: %s", res.code, output.ExitConflict, res.err)
+	}
+	if err := json.Unmarshal([]byte(res.out), &d); err != nil {
 		t.Fatal(err)
 	}
 	estado := map[string]string{}

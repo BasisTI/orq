@@ -62,8 +62,10 @@ func (b *Binario) tem(r string) bool {
 // Ambiente reúne o que o upgrade precisa para achar as ferramentas e os binários.
 type Ambiente struct {
 	Env func(string) string
-	// Dir é o diretório de estado (onde ficam a trava e o log do daemon).
+	// Dir é o diretório de estado (onde ficam a trava, o log do daemon e o link estável).
 	Dir string
+	// ProcRaiz substitui /proc nos testes; vazio usa "/proc".
+	ProcRaiz string
 }
 
 func (a Ambiente) ferramentas() enriquecer.Ferramentas {
