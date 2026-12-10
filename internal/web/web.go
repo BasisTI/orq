@@ -73,7 +73,13 @@ func (s *Servidor) agora() time.Time {
 func (s *Servidor) Handler() http.Handler {
 	if s.modelos == nil {
 		s.estatico = carregarEstaticos()
-		s.modelos = template.Must(template.New("").Funcs(template.FuncMap{"ver": s.estatico.versao, "md": RenderizarMarkdown, "tipo": rotuloTipo, "estadoPend": seloEstadoPend}).ParseFS(modelosFS, "tmpl/*.html"))
+		s.modelos = template.Must(template.New("").Funcs(template.FuncMap{
+			"ver":            s.estatico.versao,
+			"md":             RenderizarMarkdown,
+			"tipo":           rotuloTipo,
+			"estadoPend":     seloEstadoPend,
+			"versaoServidor": s.versaoServidor,
+		}).ParseFS(modelosFS, "tmpl/*.html"))
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.inicio)
