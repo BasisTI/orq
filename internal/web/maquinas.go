@@ -3,6 +3,7 @@ package web
 import (
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 
 	"github.com/BasisTI/orq/internal/central"
@@ -21,6 +22,41 @@ type MaqVista struct {
 	// Minha: quem pede é o dono e pode renomear. Visto é o último heartbeat.
 	Minha bool
 	Visto string
+	// Ondas são as ondas abertas que executam nesta máquina (as que quem pede enxerga), só na
+	// página /maquinas: é o que para enquanto ela está offline.
+	Ondas []MaqOnda
+	// Upgrade: o daemon dela fala outra versão da API e só volta com orq upgrade. UpgradeTexto diz
+	// as versões quando a Central as conhece.
+	Upgrade      bool
+	UpgradeTexto string
+}
+
+// MaqOnda é uma onda aberta na lista de uma máquina.
+type MaqOnda struct {
+	ID           int64
+	Titulo, Href string
+}
+
+// OndasRotulo é a contagem escrita das ondas abertas da máquina.
+func (v MaqVista) OndasRotulo() string {
+	return strconv.Itoa(len(v.Ondas)) + " " + plural(len(v.Ondas), "onda aberta", "ondas abertas")
+}
+
+// ondasPorMaquina junta as ondas abertas do snapshot pela máquina em que executam, por id.
+func ondasPorMaquina(snap central.Snapshot) map[int64][]MaqOnda {
+	out := map[int64][]MaqOnda{}
+	for _, c := range snap.Coordenadores {
+		for _, o := range c.Ondas {
+			if o.Maquina == nil || o.EncerradaEm != nil {
+				continue
+			}
+			out[o.Maquina.ID] = append(out[o.Maquina.ID], MaqOnda{ID: o.ID, Titulo: o.Titulo, Href: "/onda/" + strconv.FormatInt(o.ID, 10)})
+		}
+	}
+	for _, l := range out {
+		sort.Slice(l, func(i, j int) bool { return l[i].ID < l[j].ID })
+	}
+	return out
 }
 
 // MaqGrupo são as máquinas de uma pessoa; sem Dono quando só há as de quem pede.
@@ -47,11 +83,14 @@ func maqVista(m central.Maquina) MaqVista {
 		if m.APICliente != nil && m.APIServidor != nil {
 			v.Motivo = fmt.Sprintf("API v%d ≠ v%d", *m.APICliente, *m.APIServidor)
 			v.MotivoDetalhe = fmt.Sprintf("API v%d ≠ v%d · rode orq upgrade", *m.APICliente, *m.APIServidor)
+			v.UpgradeTexto = fmt.Sprintf("O orq desta máquina fala a API v%d e a Central espera a v%d: o daemon dela fica recusado até a atualização.", *m.APICliente, *m.APIServidor)
 		} else {
 			v.Motivo = "API desatualizada"
 			v.MotivoDetalhe = "versão da API incompatível · rode orq upgrade"
+			v.UpgradeTexto = "O orq desta máquina fala uma versão da API que a Central não aceita: o daemon dela fica recusado até a atualização."
 		}
 		v.MotivoNota = "precisa orq upgrade"
+		v.Upgrade = true
 		return v
 	}
 	v.Motivo = "timeout"
@@ -122,13 +161,14 @@ func (s *Servidor) maquinas(w http.ResponseWriter, r *http.Request) {
 	topo := topoMaquinas(snap.Maquinas, ehGerente(r))
 	topo.Atual = true
 	d := paginaMaquinas{base: base{Titulo: "Máquinas", Usuario: usuarioDe(r), Abas: abasDe(snap, ""), Maquinas: topo}}
+	ondas := ondasPorMaquina(snap)
 	i := 0
 	for _, g := range topo.Grupos {
 		novo := MaqGrupo{Dono: g.Dono}
 		for _, v := range g.Itens {
 			m := snap.Maquinas[i]
 			i++
-			v.Minha, v.Visto = m.Dono.ID == eu, "nunca deu sinal"
+			v.Minha, v.Visto, v.Ondas = m.Dono.ID == eu, "nunca deu sinal", ondas[m.ID]
 			if m.UltimoHeartbeat != nil {
 				v.Visto = "último sinal " + s.quando(*m.UltimoHeartbeat)
 				if !m.Online && v.Motivo == "timeout" {

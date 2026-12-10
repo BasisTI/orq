@@ -73,6 +73,17 @@ func TestMotivoOfflineAPIDesatualizadaETimeoutNaWeb(t *testing.T) {
 	// Em /maquinas, mostra o motivo e a orientação de upgrade vs sem heartbeat.
 	_, htmlMaq := c.get("/maquinas")
 	contem(t, htmlMaq, "offline · "+motivoAPI, "precisa orq upgrade", "offline · timeout", "sem heartbeat")
+	// A orientação acionável (US #138): o comando destacado e o botão de copiar dele, escondido até o
+	// app.js confirmar a área de transferência; só na máquina com a API desatualizada.
+	idCmd := "maq-up-" + strconv.FormatInt(ligada.m.ID, 10)
+	contem(t, htmlMaq, `<div class="maq-upgrade">`,
+		fmt.Sprintf("O orq desta máquina fala a API v%d e a Central espera a v%d", versaoAntiga, api.Versao),
+		`Rode nela: <code id="`+idCmd+`" class="maq-cmd">orq upgrade</code>`,
+		`<button type="button" class="btn btn-sm" data-copiar="`+idCmd+`" hidden>Copiar</button><span class="copiar-estado" role="status"></span>`)
+	if n := strings.Count(htmlMaq, `class="maq-upgrade"`); n != 1 {
+		t.Errorf("orientação de upgrade em %d máquinas, quer 1", n)
+	}
+	naoContem(t, htmlMaq, "<script>", "onclick", "maq-up-"+strconv.FormatInt(timeout.m.ID, 10))
 	naoContem(t, htmlMaq, "intruso", tok.Token)
 
 	for _, l := range logs {

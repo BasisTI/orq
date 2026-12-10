@@ -503,3 +503,54 @@ func TestNavegadorAvisos(t *testing.T) {
 		t.Error(p)
 	}
 }
+
+// TestNavegadorOperacao (US #138): o diário em português com os dados brutos sob demanda, a página
+// /maquinas (ondas abertas, renomear recolhido, orq upgrade copiável) e o Copiar do token novo, sob a CSP.
+func TestNavegadorOperacao(t *testing.T) {
+	pw, chrome := ferramentasDoNavegador(t)
+	st := abrirStore(t)
+	ctx := daAna(t, context.Background(), st)
+	ok := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Uma máquina sem onda e outra com a onda do diário, que depois fala uma API antiga.
+	_, err := st.PulsarMaquina(central.ComMaquina(ctx, central.MaquinaLocal{Chave: "chave-mesa", Hostname: "mesa"}))
+	ok(err)
+	naVelha := central.ComMaquina(ctx, central.MaquinaLocal{Chave: "chave-cedagente", Hostname: "cedagente"})
+	_, err = st.PulsarMaquina(naVelha)
+	ok(err)
+	co, err := st.RegistrarCoord(naVelha, central.Registro{Nome: "aurora", Pane: "wSEGREDO:p1", Workspace: "wsSEGREDO", Projeto: "orq"})
+	ok(err)
+	us := refsUS("orq", 138)
+	o, err := st.CriarOnda(naVelha, co, central.NovaOnda{Titulo: "Melhorias da interface", US: []refs.US{us, refsUS("orq", 137)}})
+	ok(err)
+	pane, modelo, esforco, papel := "wSEGREDO:p7", "claude-fable-5-2", "medium", "implementacao"
+	_, _, err = st.AtualizarStatus(naVelha, &co, us, central.MudancaStatus{Status: "exec", Pane: &pane, Modelo: &modelo, Esforco: &esforco, Papel: &papel})
+	ok(err)
+	mr := "https://github.com/BasisTI/orq/pull/70"
+	_, _, err = st.AdicionarMR(naVelha, &co, us, mr)
+	ok(err)
+	ok(st.GravarMR(naVelha, mr, central.ValorMR{Estado: "aberta"}, nil))
+	motivo := "Espera a revisão do diário terminar, que depende da resposta à pendência sobre o formato dos eventos"
+	_, _, err = st.DefinirEspera(naVelha, &co, refsUS("orq", 137), &motivo)
+	ok(err)
+	p, err := st.AbrirPendencia(naVelha, &co, us, "decisao", "O diário mostra o tipo técnico do evento ao lado do título ou só nos dados brutos?", pane)
+	ok(err)
+	_, err = st.ResponderPendencia(ctx, nil, refs.Pend{US: us, Numero: p.Numero}, central.Resposta{Texto: "Só nos dados brutos: o título em português basta para quem lê."})
+	ok(err)
+	_, err = st.EnviarMensagem(ctx, o.ID, "Pode seguir com a revisão quando os checks ficarem verdes.", "")
+	ok(err)
+	ok(st.RegistrarAPIDesatualizada(naVelha, 5, 6))
+
+	env := []string{"ORQ_PLAYWRIGHT=" + pw, "ORQ_CHROMIUM=" + chrome}
+	if c := os.Getenv("ORQ_CAPTURAS"); c != "" {
+		env = append(env, "ORQ_CAPTURAS="+c)
+	}
+	r := rodarNode(t, env, "operacao.mjs", servirNoNavegador(t, st, nil), strconv.FormatInt(o.ID, 10))
+	for _, p := range r.Problemas {
+		t.Error(p)
+	}
+}

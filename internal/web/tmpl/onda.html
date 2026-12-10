@@ -4,9 +4,9 @@
 <p class="p-meta"><span><svg class="ic" aria-hidden="true"><use href="#i-user"/></svg>{{.Coordenador}}</span>{{if .Onda.Dono}}<span class="selo selo-neutro selo-dono" title="dono da onda">{{.Onda.Dono}}</span>{{end}}{{with .Onda.Maquina}}{{template "selo-maquina" .}}{{end}}<span>até {{.Onda.Ate}} · ordem {{.Onda.Ordem}}</span><span>{{.Onda.Feitas}}/{{len .Onda.US}} prontas</span>
 {{if .Onda.Concluida}}<span class="selo selo-respondida">concluída</span>{{end}}{{if .Onda.Encerrada}}<span class="selo selo-resolvida">encerrada</span>{{end}}</p>
 <h2 class="t-grupo">Diário <span class="contagem">{{.Total}}</span></h2>
-<p class="nota">Do mais recente ao mais antigo. Detalhes sem pane nem workspace do Herdr.</p>
+<p class="nota">Do mais recente ao mais antigo. Cada evento traz os dados brutos sob demanda, sem pane nem workspace do Herdr.</p>
 {{if .Eventos}}<ol class="diario">
-{{range .Eventos}}<li><span class="d-quando">{{.Quando}}</span><span class="d-tipo">{{.Tipo}}{{if .US}} <span class="selo selo-tipo">{{.US}}</span>{{end}}</span>{{if .Detalhe}}<span class="d-det">{{.Detalhe}}{{if .Cortado}}…{{end}}</span>{{end}}</li>
+{{range .Eventos}}<li><span class="d-quando">{{.Quando}}</span><span class="d-tipo">{{.Titulo}}{{if .US}} <span class="selo selo-tipo">{{.US}}</span>{{end}}</span><div class="d-det">{{if or .Frase .Link .Partes}}<p class="d-resumo">{{if .Frase}}<span class="d-frase">{{.Frase}}</span>{{end}}{{with .Link}}<a class="d-link" href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.Rotulo}}<svg class="ic ic-p" aria-hidden="true"><use href="#i-externo"/></svg></a>{{end}}{{range .Partes}}<span class="d-parte">{{if .Rotulo}}<span class="d-rot">{{.Rotulo}}</span> {{end}}{{.Texto}}</span>{{end}}</p>{{end}}{{if .Citacao}}<blockquote class="d-cit">{{.Citacao}}{{if .CitacaoCortada}}…{{end}}</blockquote>{{end}}{{if .Omitido}}<p class="d-omitido">detalhe omitido</p>{{else}}<details class="d-bruto"><summary>Ver dados brutos</summary><p class="d-tec">Tipo do evento: <code>{{.Tipo}}</code></p>{{if .Bruto}}<pre class="d-json"><code>{{.Bruto}}{{if .Cortado}}…{{end}}</code></pre>{{end}}</details>{{end}}</div></li>
 {{end}}</ol>
 {{else}}<p class="vazio">Nenhum evento.</p>{{end}}
 <nav class="pager" aria-label="Páginas do diário">

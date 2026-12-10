@@ -305,6 +305,12 @@ func TestTokenDeMaquinaNaWeb(t *testing.T) {
 	if res.StatusCode != 200 || token == "" || res.Header.Get("Cache-Control") != "no-store" {
 		t.Fatalf("gerar = %d\n%s", res.StatusCode, html)
 	}
+	// O botão de copiar (US #138) aponta para o valor e vem escondido: sem script inline, o app.js o mostra.
+	if !strings.Contains(html, `<code id="token-novo-valor">ORQ_TOKEN_MAQUINA=`+token+`</code>`) ||
+		!strings.Contains(html, `<button type="button" class="btn btn-sm" data-copiar="token-novo-valor" hidden>Copiar</button><span class="copiar-estado" role="status"></span>`) ||
+		strings.Count(html, token) != 1 {
+		t.Fatalf("token sem botão de copiar, ou repetido na página:\n%s", html)
+	}
 	_, html = n.seguir("/tokens")
 	if reToken.MatchString(html) || !strings.Contains(html, "cedagente") || !strings.Contains(html, "ativo") {
 		t.Fatalf("o token aparece de novo ou a lista sumiu:\n%s", html)

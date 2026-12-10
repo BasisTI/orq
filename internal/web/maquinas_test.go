@@ -117,6 +117,13 @@ func TestRenomearMaquinaPelaWeb(t *testing.T) {
 		t.Fatalf("GET /maquinas = %d", code)
 	}
 	contem(t, html, `action="`+caminho+`"`, "laptop", "servidor")
+	// O renomear vem recolhido (US #138): um <details> fechado por máquina própria, com Salvar e Cancelar.
+	contem(t, html, `<details class="maq-renomear"><summary class="btn btn-sm">Renomear</summary>`, `<span class="campo-rot">Novo nome de laptop</span>`,
+		`<button type="submit" class="btn btn-sm btn-primary">Salvar</button><a class="btn btn-sm" href="/maquinas">Cancelar</a>`)
+	naoContem(t, html, "<details open", `maq-renomear" open`)
+	// Cada máquina diz as ondas abertas que executam nela, com link para o diário.
+	contem(t, html, `<span class="maq-ondas-n">1 onda aberta:</span> <a class="pend-onda" href="/onda/`+strconv.FormatInt(a.onda.ID, 10)+`" title="Onda em laptop">#`+strconv.FormatInt(a.onda.ID, 10)+` · Onda em laptop</a>`)
+	naoContem(t, html, "Onda em mesa", "/onda/"+strconv.FormatInt(bia.onda.ID, 10)+`"`)
 	naoContem(t, html, "mesa", "SEGREDO")
 	post := func(caminho, nome string) (int, string) {
 		w := c.f.faz(req{metodo: "POST", caminho: caminho, corpo: form(url.Values{"nome": {nome}})})
@@ -203,4 +210,22 @@ func TestPaginaPublicaMarcaVencidoComAMaquinaOffline(t *testing.T) {
 	}
 	contem(t, r.corpo, ">vencido<", "spec-corpo")
 	naoContem(t, r.corpo, "SEGREDO")
+}
+
+// Em /maquinas, a máquina sem onda aberta diz isso, e a onda encerrada não conta (US #138).
+func TestMaquinasContamSoOndasAbertas(t *testing.T) {
+	c := vazia(t, false)
+	a := naMaquina(c, "ana", "laptop", "proja", 1, true)
+	co, err := c.st.RegistrarCoord(a.ctx, central.Registro{Nome: "coord-laptop", Pane: "wSEGREDO:p1", Workspace: "wsSEGREDO", Projeto: "proja"})
+	c.ok(err)
+	segunda, err := c.st.CriarOnda(a.ctx, co, central.NovaOnda{Titulo: "Segunda", US: []refs.US{{Projeto: "proja", Ref: 2}}})
+	c.ok(err)
+	_, html := c.get("/maquinas")
+	contem(t, html, "2 ondas abertas:", `href="/onda/`+strconv.FormatInt(segunda.ID, 10)+`" title="Segunda">`)
+	naoContem(t, html, "Nenhuma onda aberta nesta máquina.", "maq-upgrade", "data-copiar")
+	c.ok2(c.st.EncerrarOnda(a.ctx, co.Nome, a.onda.ID))
+	c.ok2(c.st.EncerrarOnda(a.ctx, co.Nome, segunda.ID))
+	_, html = c.get("/maquinas")
+	contem(t, html, `<span class="apagado">Nenhuma onda aberta nesta máquina.</span>`)
+	naoContem(t, html, "ondas abertas:", "onda aberta:")
 }
