@@ -392,6 +392,71 @@ func TestDoctorRespostaHTTPDeProxyFalhaComExit4(t *testing.T) {
 	}
 }
 
+// Regressão r3 (Sério): queda de transporte durante a leitura do corpo de uma resposta HTTP 200
+// (ex.: unexpected EOF) é falha de rede e deve manter o doctor em exit 0 com servidor.estado == "aviso".
+func TestDoctorQuedaDeTransporteNoCorpoHTTP200MantemAviso(t *testing.T) {
+	truncar := func(w http.ResponseWriter) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Fatal("ResponseWriter não suporta Hijacker")
+		}
+		conn, buf, err := hj.Hijack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{\"versao\":\"2026")
+		_ = buf.Flush()
+		_ = conn.Close()
+	}
+
+	t.Run("queda em Info", func(t *testing.T) {
+		c := novoCenarioDoctorCompleto(t, false)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			truncar(w)
+		}))
+		defer srv.Close()
+		c.shell["ORQ_SERVIDOR_URL"] = srv.URL
+
+		code, d, _, errOut := c.rodarDoctorCompleto("http://127.0.0.1:1")
+		if code != 0 || !d.OK || !d.Saude.OK {
+			t.Fatalf("queda em Info deveria manter exit 0: code=%d OK=%v saude=%v err=%s", code, d.OK, d.Saude.OK, errOut)
+		}
+		itens := map[string]Item{}
+		for _, it := range d.Saude.Itens {
+			itens[it.Nome] = it
+		}
+		if srvIt := itens["servidor"]; srvIt.Estado != "aviso" {
+			t.Errorf("item servidor = %+v, queria aviso", srvIt)
+		}
+	})
+
+	t.Run("queda em RPC Snapshot", func(t *testing.T) {
+		c := novoCenarioDoctorCompleto(t, false)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/versao") {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"versao":"2026.12.10","commit":"abc1234","api":1,"schema":1,"banco":{"banco":1}}`)
+				return
+			}
+			truncar(w)
+		}))
+		defer srv.Close()
+		c.shell["ORQ_SERVIDOR_URL"] = srv.URL
+
+		code, d, _, errOut := c.rodarDoctorCompleto("http://127.0.0.1:1")
+		if code != 0 || !d.OK || !d.Saude.OK {
+			t.Fatalf("queda em RPC Snapshot deveria manter exit 0: code=%d OK=%v saude=%v err=%s", code, d.OK, d.Saude.OK, errOut)
+		}
+		itens := map[string]Item{}
+		for _, it := range d.Saude.Itens {
+			itens[it.Nome] = it
+		}
+		if srvIt := itens["servidor"]; srvIt.Estado != "aviso" {
+			t.Errorf("item servidor = %+v, queria aviso", srvIt)
+		}
+	})
+}
+
 // Regressão r2 (Menor): URL malformada sem `//` (ex.: `https:segredo@host`) com Opaque preenchido
 // nunca repete a credencial em texto nem em JSON.
 func TestDoctorSanitizaURLMalformadaSemBarras(t *testing.T) {

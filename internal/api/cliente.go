@@ -167,13 +167,19 @@ func (c *Cliente) Info(ctx context.Context) (InfoServidor, error) {
 		return i, erroRede{c.indisponivel(semURL(err), false)}
 	}
 	defer res.Body.Close()
+	dados, err := io.ReadAll(io.LimitReader(res.Body, 1<<16))
+	if err != nil {
+		if ctx.Err() != nil {
+			return i, ctx.Err()
+		}
+		return InfoServidor{}, erroRede{c.indisponivel(semURL(err), false)}
+	}
 	if res.StatusCode == http.StatusUnauthorized {
-		dados, _ := io.ReadAll(io.LimitReader(res.Body, 1<<16))
 		if e := erroDe(dados); e != nil {
 			return InfoServidor{}, e
 		}
 	}
-	if res.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(res.Body, 1<<16)).Decode(&i) != nil || i.Versao == "" {
+	if res.StatusCode != http.StatusOK || json.Unmarshal(dados, &i) != nil || i.Versao == "" {
 		return InfoServidor{}, c.indisponivel(fmt.Errorf("resposta %d de %s que não é de um orq servidor", res.StatusCode, RotaVersao), false)
 	}
 	i.URL = c.endereco
@@ -268,7 +274,7 @@ func (c *Cliente) enviarCom(ctx context.Context, rota string, corpo any, escrita
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, c.semResposta(err, escrita)
+		return nil, erroRede{c.semResposta(err, escrita)}
 	}
 	if res.StatusCode == http.StatusOK {
 		return dados, nil
