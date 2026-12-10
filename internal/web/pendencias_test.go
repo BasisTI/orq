@@ -300,6 +300,12 @@ func TestCorpoDaPendencia(t *testing.T) {
 	naoContem(t, html, "<form")
 	html = corpo(f.hx("GET", "/p/orq/15/1/corpo?trocar=1", "/", ""))
 	contem(t, html, "<form", `value="2" checked`, ">porque sim</textarea>", "Sua nova escolha", "Trocando a resposta de ana")
+	// Cancelar (US #138) devolve o corpo da resposta sem recarregar: busca o /corpo, sem parâmetros do formulário.
+	contem(t, html, `<button type="submit" class="btn btn-primary">Enviar resposta</button><button type="button" class="btn" hx-get="/p/orq/15/1/corpo" hx-params="none" hx-target="closest .pend-corpo" hx-swap="innerHTML">Cancelar</button>`)
+	// E o que ele busca é a resposta anterior, sem formulário.
+	html = corpo(f.hx("GET", "/p/orq/15/1/corpo", "/", ""))
+	contem(t, html, "Opção 2", "porque sim", "Trocar a resposta")
+	naoContem(t, html, "<form", "Cancelar")
 	// Inexistente: erro no corpo, sem retarget (o <summary> fica).
 	for _, p := range []string{"/p/orq/15/9/corpo", "/p/orq/99/1/corpo", "/p/orq/x/1/corpo"} {
 		w := f.hx("GET", p, "/", "")

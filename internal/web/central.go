@@ -1,8 +1,6 @@
 package web
 
 import (
-	"bytes"
-	"encoding/json"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -10,7 +8,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/BasisTI/orq/internal/central"
-	"github.com/BasisTI/orq/internal/hora"
 	"github.com/BasisTI/orq/internal/refs"
 )
 
@@ -162,11 +159,6 @@ func (s *Servidor) agente(h *central.Herdr) (string, bool) {
 	return *h.Status, central.Vencido(central.FonteHerdr, h.AtualizadoEm, s.agora())
 }
 
-type eventoVista struct {
-	Quando, Tipo, US, Detalhe string
-	Cortado                   bool
-}
-
 func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != r.PathValue("id") {
@@ -217,11 +209,11 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 	evs := make([]eventoVista, 0, len(es))
 	for i := len(es) - 1; i >= 0; i-- {
 		e := es[i]
-		ev := eventoVista{Quando: s.quando(e.TS), Tipo: e.Tipo}
+		ev := vistaEvento(e.Tipo, e.Detalhe)
+		ev.Quando = s.quando(e.TS)
 		if e.US != nil {
 			ev.US = *e.US
 		}
-		ev.Detalhe, ev.Cortado = textoDetalhe(e.Tipo, e.Detalhe)
 		evs = append(evs, ev)
 	}
 	base0 := "/onda/" + strconv.FormatInt(id, 10)
@@ -291,41 +283,6 @@ var camposDoDiario = map[string][]string{
 }
 
 const detalheOmitido = "detalhe omitido"
-
-// textoDetalhe escreve o detalhe do evento como JSON compacto, só com os campos da lista do
-// tipo, com os ids de pane do Herdr (e o nome entre parênteses que os acompanha) mascarados nos
-// textos, e cortado. O escape do HTML é do template.
-func textoDetalhe(tipo string, raw json.RawMessage) (string, bool) {
-	campos, ok := camposDoDiario[tipo]
-	if !ok {
-		return detalheOmitido, false
-	}
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return detalheOmitido, false
-	}
-	// O alvo de um recurso do tipo pane é o próprio pane: não há o que mostrar dele.
-	if t, _ := m["tipo"].(string); t == "pane" {
-		delete(m, "alvo")
-	}
-	hora.Anterior(m)
-	out := map[string]any{}
-	for _, k := range campos {
-		if v, ok := m[k]; ok {
-			out[k] = mascarar(v)
-		}
-	}
-	if len(out) == 0 {
-		return "", false
-	}
-	var b bytes.Buffer
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(out); err != nil {
-		return detalheOmitido, false
-	}
-	return corte(strings.TrimSpace(b.String()))
-}
 
 // idHerdr casa o id de pane (w…:p…) ou de tab (w…:t…) do Herdr, com o nome entre parênteses que
 // vem junto no formato "id (nome)" e que o painel de limpeza escreve.

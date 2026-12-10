@@ -20,8 +20,38 @@
 //    é aplicado quando a pessoa fecha o item sem texto digitado, pedindo um /vivo na hora (evento
 //    vivo-agora), ou quando envia a resposta. A opção marcada sem texto não retém item fechado.
 //    "Nenhuma pendência." acompanha a lista, com o item retido contando como item.
+// 6) Copiar: o botão [data-copiar="<id>"] vem escondido do servidor e só aparece quando o navegador
+//    tem área de transferência (contexto seguro). O clique copia o texto do elemento de id dado e
+//    diz o resultado no botão e no role="status" ao lado; sem permissão, pede a cópia à mão.
 (function () {
   'use strict';
+  function copiar() {
+    var TEMPO = 2500;
+    function preparar(raiz) {
+      if (!navigator.clipboard || !navigator.clipboard.writeText) return;
+      (raiz || document).querySelectorAll('button[data-copiar][hidden]').forEach(function (b) { b.hidden = false; });
+    }
+    function dizer(b, texto, falhou) {
+      var est = b.parentElement && b.parentElement.querySelector('.copiar-estado');
+      if (!est) return;
+      est.textContent = texto;
+      est.toggleAttribute('data-falhou', !!falhou);
+      clearTimeout(b._copiar);
+      b._copiar = setTimeout(function () { est.textContent = ''; est.removeAttribute('data-falhou'); }, falhou ? 4 * TEMPO : TEMPO);
+    }
+    document.addEventListener('click', function (e) {
+      var b = e.target && e.target.closest && e.target.closest('button[data-copiar]');
+      if (!b) return;
+      var alvo = document.getElementById(b.getAttribute('data-copiar'));
+      if (!alvo) return;
+      navigator.clipboard.writeText(alvo.textContent).then(
+        function () { dizer(b, 'Copiado.'); },
+        function () { dizer(b, 'Não foi possível copiar. Selecione o texto e copie à mão.', true); }
+      );
+    });
+    document.addEventListener('htmx:afterSettle', function (e) { preparar(e.target && e.target.querySelectorAll ? e.target : document); });
+    document.addEventListener('DOMContentLoaded', function () { preparar(); });
+  }
   function abrirAlvo() {
     var id;
     try { id = decodeURIComponent(location.hash.slice(1)); } catch (e) { return; }
@@ -263,6 +293,7 @@
   }
   envios();
   retencao();
+  copiar();
   window.addEventListener('hashchange', abrirAlvo);
   document.addEventListener('htmx:afterSettle', function (e) { abasDaSpec(e.target && e.target.querySelectorAll ? e.target : document); });
   document.addEventListener('DOMContentLoaded', function () {

@@ -230,6 +230,20 @@ for (const [nome, largura, altura, escala] of celular ? [['390', 390, 844, 2]] :
   await ate(pagina, () => document.querySelector('#pend-nuvem-78-1 form'), null, 'D1: formulário de trocar');
   const tr = await pagina.evaluate(() => ({ opcao: document.querySelector('#pend-nuvem-78-1 input[name=opcao]:checked')?.value, texto: document.querySelector('#pend-nuvem-78-1 textarea').value }));
   if (tr.opcao !== '1' || tr.texto !== 'autorizado, pode seguir') falha(`D1(${nome}): trocar não indica a resposta atual: ${JSON.stringify(tr)}`);
+  // Cancelar (US #138): desiste da troca e a resposta anterior volta no lugar, sem recarregar a página.
+  await pagina.evaluate(() => { window.__mesmaPagina = true; });
+  await pagina.fill('#pend-nuvem-78-1 textarea', 'rascunho que vou abandonar');
+  await pagina.click('#pend-nuvem-78-1 form button:has-text("Cancelar")');
+  await ate(pagina, () => document.querySelector('#pend-nuvem-78-1 .resp-linha') && !document.querySelector('#pend-nuvem-78-1 form'), null, 'D1: Cancelar restaura a resposta');
+  const can = await pagina.evaluate(() => ({ mesma: window.__mesmaPagina === true, aberto: document.querySelector('#pend-nuvem-78-1').open, texto: document.querySelector('#pend-nuvem-78-1 .pend-corpo').textContent, aba: document.querySelector('#aba-n-pendencias').textContent.trim() }));
+  if (!can.mesma || !can.aberto || !can.texto.includes('autorizado, pode seguir') || can.texto.includes('rascunho') || can.aba !== d1.aba) falha(`D1(${nome}): Cancelar não restaurou a resposta: ${JSON.stringify(can)}`);
+  await verificarSaude(pagina, `D1(${nome}) cancelar`);
+  if (capturas) await pagina.screenshot({ path: join(capturas, `us138-trocar-cancelado-${nome}.png`), fullPage: true });
+  await pagina.click('#pend-nuvem-78-1 .pend-corpo button');
+  await ate(pagina, () => document.querySelector('#pend-nuvem-78-1 form button[type=button]'), null, 'D1: formulário de trocar de novo');
+  const tr2 = await pagina.evaluate(() => ({ texto: document.querySelector('#pend-nuvem-78-1 textarea').value, botoes: [...document.querySelectorAll('#pend-nuvem-78-1 form .acoes button')].map((b) => b.textContent.trim()) }));
+  if (tr2.texto !== 'autorizado, pode seguir' || tr2.botoes.join(',') !== 'Enviar resposta,Cancelar') falha(`D1(${nome}): formulário de trocar depois de cancelar: ${JSON.stringify(tr2)}`);
+  if (capturas) await pagina.screenshot({ path: join(capturas, `us138-trocar-${nome}.png`), fullPage: true });
   await pagina.check('#pend-nuvem-78-1 input[name=opcao][value="2"]');
   await Promise.all([pagina.waitForResponse((r) => r.url().includes('/responder')), pagina.click('#pend-nuvem-78-1 button[type=submit]')]);
   await pagina.waitForTimeout(300);
