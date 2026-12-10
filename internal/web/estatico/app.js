@@ -1,6 +1,8 @@
 // JS próprio da web: nada mais que isto, sem dependência. O resto é do htmx e do servidor.
 // 1) Abre os <details> ancestrais de location.hash (na carga e em hashchange) e rola até o alvo.
-// 2) Faixa de abas: no celular rola a aba ativa para a vista e marca data-esq/data-dir; no desktop
+// 2) Faixa de abas: no celular rola a aba ativa para a vista (no espaço que a aba Pendências, presa à
+//    direita, deixa livre) e marca data-esq/data-dir; as abas da spec (.spec-abas ul), que rolam em
+//    qualquer largura e também chegam por htmx, ganham as mesmas marcas; no desktop
 //    (quebra em linhas) conta quantas linhas visuais a barra ocupa e marca data-linhas em .abas
 //    para ajustar scroll-margin-top das âncoras e o topo sticky da coluna lateral.
 // 3) Envios de resposta: o hx-sync "queue all" do formulário guarda os pedidos presos ao elemento
@@ -46,14 +48,39 @@
       else nav.removeAttribute('data-linhas');
     }
     var atual = faixa.querySelector('a[aria-current="page"]');
-    if (atual && faixa.scrollWidth > faixa.clientWidth + 1) {
+    var fim = faixa.querySelector('.abas-fim');
+    var presa = fim && getComputedStyle(fim).position === 'sticky' ? fim.getBoundingClientRect().width : 0;
+    // A aba Pendências presa já está inteira à vista: com ela ativa a faixa fica onde está, com Todos à esquerda.
+    if (atual && faixa.scrollWidth > faixa.clientWidth + 1 && !(presa && fim.contains(atual))) {
       var f = faixa.getBoundingClientRect(), a = atual.getBoundingClientRect();
-      faixa.scrollLeft += a.left - f.left - (f.width - a.width) / 2;
+      faixa.scrollLeft += a.left - f.left - Math.max(0, (f.width - presa - a.width) / 2);
     }
     faixa.addEventListener('scroll', marcar, { passive: true });
     window.addEventListener('resize', marcar);
     if (document.fonts && document.fonts.ready) document.fonts.ready.then(marcar);
     marcar();
+  }
+  // Abas da spec: uma linha que rola. Marca as bordas com conteúdo escondido e põe a aba atual na vista.
+  function abasDaSpec(raiz) {
+    (raiz || document).querySelectorAll('.spec-abas ul:not([data-rola])').forEach(function (ul) {
+      ul.setAttribute('data-rola', '');
+      function marcar() {
+        // O painel sai da página numa troca do htmx: o ouvinte do resize sai junto.
+        if (!ul.isConnected) { window.removeEventListener('resize', marcar); return; }
+        var rola = ul.scrollWidth > ul.clientWidth + 1;
+        ul.toggleAttribute('data-esq', rola && ul.scrollLeft > 1);
+        ul.toggleAttribute('data-dir', rola && ul.scrollLeft < ul.scrollWidth - ul.clientWidth - 1);
+      }
+      var atual = ul.querySelector('a[aria-current="page"]');
+      if (atual && ul.scrollWidth > ul.clientWidth + 1) {
+        var f = ul.getBoundingClientRect(), a = atual.getBoundingClientRect();
+        ul.scrollLeft += a.left - f.left - Math.max(0, (f.width - a.width) / 2);
+      }
+      ul.addEventListener('scroll', marcar, { passive: true });
+      window.addEventListener('resize', marcar);
+      if (document.fonts && document.fonts.ready) document.fonts.ready.then(marcar);
+      marcar();
+    });
   }
   // Formulários de resposta com envio ainda não terminado (em voo ou na fila do htmx). O controle
   // é por formulário, e não por evento: um envio que o htmx abandona (formulário já fora da página
@@ -237,8 +264,10 @@
   envios();
   retencao();
   window.addEventListener('hashchange', abrirAlvo);
+  document.addEventListener('htmx:afterSettle', function (e) { abasDaSpec(e.target && e.target.querySelectorAll ? e.target : document); });
   document.addEventListener('DOMContentLoaded', function () {
     abas();
+    abasDaSpec();
     abrirAlvo();
   });
 })();

@@ -46,7 +46,8 @@ async function checarCentral(pagina, nome, falhas) {
       limiteMaisLongo: lim.map((e) => e.textContent).sort((a, b) => b.length - a.length)[0] ?? null,
       linkSublinhado: link ? getComputedStyle(link).textDecorationLine.includes('underline') : null,
       faixaRola: faixa ? faixa.scrollWidth > faixa.clientWidth + 1 : false,
-      faixaEsmaecida: faixa ? (faixa.hasAttribute('data-dir') || faixa.hasAttribute('data-esq')) && getComputedStyle(faixa).maskImage !== 'none' : false,
+      // No celular a borda esquerda esmaece por máscara; à direita quem indica é a aba Pendências presa (US #136).
+      faixaEsmaecida: faixa ? (faixa.hasAttribute('data-esq') && getComputedStyle(faixa).maskImage !== 'none') || (faixa.hasAttribute('data-dir') && !!pend && getComputedStyle(pend.parentElement, '::before').backgroundImage.includes('gradient')) : false,
       abaAtivaNaVista: rA && rF ? rA.left >= rF.left - 1 && rA.right <= rF.right + 1 : false,
       abaPendenciasNaVista: rP && rF ? rP.left >= rF.left - 1 && rP.right <= rF.right + 1 && rP.bottom <= rF.bottom + 1 : true,
       recuoAncoraInsuficiente: recuoOnda !== null && altNav > 0 && recuoOnda < altNav,

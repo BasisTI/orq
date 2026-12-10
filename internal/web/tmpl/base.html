@@ -26,11 +26,18 @@ arquivos, não as marcas, que pertencem às empresas e aqui só identificam o mo
 <header class="cab">
 <div class="cab-in">
 <a class="marca" href="/"><img src="/estatico/orq-icon-64.png" alt="" width="32" height="32"><span class="marca-nome">orq</span><span class="marca-sub">Central</span></a>
+{{if .Usuario}}{{with .Maquinas}}{{template "maq-alerta" .}}{{end}}
+{{/* Menu da conta (US #136). No celular é um menu que abre sem JavaScript e o cabeçalho fica em uma linha;
+a partir de 760 px o CSS mostra o conteúdo em linha (::details-content), como era antes, e esconde o summary. */}}
+<details class="cab-conta"><summary class="cab-conta-sum" title="Conta e configuração"><svg class="ic" aria-hidden="true"><use href="#i-user"/></svg><span class="cab-conta-nome">{{.Usuario}}</span><svg class="ic cab-conta-seta" aria-hidden="true"><use href="#i-chev"/></svg></summary>
+<div class="cab-conta-painel">
 <button type="button" id="avisos-btn" class="btn btn-sm cab-avisos" hidden><svg class="ic" aria-hidden="true"><use href="#i-sino"/></svg><span>Ativar avisos</span></button>
-{{if .Usuario}}<span class="cab-user"><svg class="ic" aria-hidden="true"><use href="#i-user"/></svg><span>{{.Usuario}}</span></span>
-{{with .Maquinas}}{{template "maq-topo" .}}{{end}}
+<span class="cab-user"><svg class="ic" aria-hidden="true"><use href="#i-user"/></svg><span>{{.Usuario}}</span></span>
+{{with .Maquinas}}<a class="btn btn-sm cab-link cab-maq-link" href="/maquinas"{{if .Atual}} aria-current="page"{{end}}>Máquinas</a>
+{{template "maq-topo" .}}{{end}}
 <a class="btn btn-sm cab-link" href="/tokens"{{if eq .Ativa "tokens"}} aria-current="page"{{end}}>Tokens de máquina</a>
-<form class="cab-sair" method="post" action="/auth/sair"><button type="submit" class="btn btn-sm">Sair</button></form>{{end}}
+<form class="cab-sair" method="post" action="/auth/sair"><button type="submit" class="btn btn-sm">Sair</button></form>
+</div></details>{{else}}<button type="button" id="avisos-btn" class="btn btn-sm cab-avisos" hidden><svg class="ic" aria-hidden="true"><use href="#i-sino"/></svg><span>Ativar avisos</span></button>{{end}}
 </div>
 </header>
 {{if .Abas}}<nav class="abas" aria-label="Seções da Central"><ul class="abas-in">
