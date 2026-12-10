@@ -48,10 +48,11 @@
       else nav.removeAttribute('data-linhas');
     }
     var atual = faixa.querySelector('a[aria-current="page"]');
-    if (atual && faixa.scrollWidth > faixa.clientWidth + 1) {
+    var fim = faixa.querySelector('.abas-fim');
+    var presa = fim && getComputedStyle(fim).position === 'sticky' ? fim.getBoundingClientRect().width : 0;
+    // A aba Pendências presa já está inteira à vista: com ela ativa a faixa fica onde está, com Todos à esquerda.
+    if (atual && faixa.scrollWidth > faixa.clientWidth + 1 && !(presa && fim.contains(atual))) {
       var f = faixa.getBoundingClientRect(), a = atual.getBoundingClientRect();
-      var fim = faixa.querySelector('.abas-fim');
-      var presa = fim && !fim.contains(atual) && getComputedStyle(fim).position === 'sticky' ? fim.getBoundingClientRect().width : 0;
       faixa.scrollLeft += a.left - f.left - Math.max(0, (f.width - presa - a.width) / 2);
     }
     faixa.addEventListener('scroll', marcar, { passive: true });
@@ -64,6 +65,8 @@
     (raiz || document).querySelectorAll('.spec-abas ul:not([data-rola])').forEach(function (ul) {
       ul.setAttribute('data-rola', '');
       function marcar() {
+        // O painel sai da página numa troca do htmx: o ouvinte do resize sai junto.
+        if (!ul.isConnected) { window.removeEventListener('resize', marcar); return; }
         var rola = ul.scrollWidth > ul.clientWidth + 1;
         ul.toggleAttribute('data-esq', rola && ul.scrollLeft > 1);
         ul.toggleAttribute('data-dir', rola && ul.scrollLeft < ul.scrollWidth - ul.clientWidth - 1);

@@ -709,13 +709,16 @@ details[open] > summary .chev { rotate: 90deg; }
 
 /* ===== US #136: celular ===== */
 /* A idade volta à primeira linha da pendência, à direita do tipo; na barra da US o selo "espera você"
-   desce para a linha dos sinais e o título fica com a largura toda. */
+   desce para a linha dos sinais e o título fica com a largura toda. A barra da pendência é flex com
+   quebra, e não grade: chave, tipo e idade têm largura própria e, quando não cabem na mesma linha
+   (chave longa numa US aberta, em 360 px), a idade desce inteira em vez de ficar sob o selo do tipo. */
 @media (max-width: 759px) {
-  .pend-sum { grid-template-columns: 1.25rem auto minmax(0, 1fr) auto; grid-template-areas: "chev chave tipo idade" ". tit tit tit" ". estado estado estado"; }
-  .pend-sum-ctx { grid-template-areas: "chev chave tipo idade" ". tit tit tit" ". ctx ctx ctx" ". estado estado estado"; }
-  .pend-idade { display: block; justify-self: end; white-space: nowrap; }
-  .hist-item.pend-sum { grid-template-areas: "chev chave tipo tipo" ". idade idade idade" ". tit tit tit" ". estado estado estado"; }
-  .hist-item .pend-idade { justify-self: start; white-space: normal; }
+  .pend-sum { display: flex; flex-wrap: wrap; }
+  .pend-sum > * { flex: none; max-width: 100%; }
+  .pend-sum > .chev, .pend-sum > .ic:first-child { width: 1.25rem; }
+  .pend-idade { display: block; margin-left: auto; white-space: nowrap; }
+  .pend-titulo, .pend-ctx, .pend-estado { flex-basis: calc(100% - 1.85rem); margin-left: 1.85rem; }
+  .hist-item .pend-idade { flex-basis: calc(100% - 1.85rem); margin-left: 1.85rem; white-space: normal; }
   .us-sum { grid-template-areas: "chev tit tit" ". selos conta" ". mrs mrs"; }
   .us-sum-espera { grid-template-areas: "chev tit tit" ". selos conta" ". mrs mrs" ". espera espera"; }
   .conta-wrap { align-self: start; }
@@ -725,5 +728,5 @@ details[open] > summary .chev { rotate: 90deg; }
 /* Alvo de toque de 44 px ou mais (DESIGN.md) no celular e em qualquer tela de toque: botões e campos
    pequenos, abas da spec e os links que valem por uma ação. Fica no fim para valer sobre as regras de cima. */
 @media (max-width: 759px), (pointer: coarse) {
-  .btn-sm, .input-sm, .pend-onda, .spec-abas a, .voltar a, .situacao-lista a, .onda-meta a, .mr-link, .pend-id { min-height: 2.75rem; }
+  .btn-sm, .input-sm, .pend-onda, .spec-abas a, .spec-mr, .voltar a, .situacao-lista a, .onda-meta a, .mr-link, .pend-id { min-height: 2.75rem; }
 }

@@ -260,7 +260,11 @@ func TestNavegadorCelular(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := st.CriarOnda(ctxU, co, central.NovaOnda{Titulo: "Onda de " + proj, US: []refs.US{refsUS(proj, 100+i)}}); err != nil {
+		uss := []refs.US{refsUS(proj, 100+i)}
+		if proj == "trabalhe-conosco" {
+			uss = append(uss, refsUS(proj, 1234))
+		}
+		if _, err := st.CriarOnda(ctxU, co, central.NovaOnda{Titulo: "Onda de " + proj, US: uss}); err != nil {
 			t.Fatal(err)
 		}
 		ultimo = co
@@ -274,6 +278,16 @@ func TestNavegadorCelular(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// O caso apertado da primeira linha da pendência (revisão r1): chave longa (TG-1234#P12), tipo
+	// "autorizacao" e idade "há 59 min", dentro da US aberta.
+	st.Now = func() time.Time { return agora().Add(-59*time.Minute - 30*time.Second) }
+	for i := 1; i <= 12; i++ {
+		if _, err := st.RegistrarPendencia(ctxU, central.NovaPendencia{US: refsUS("trabalhe-conosco", 1234), Tipo: "autorizacao", Titulo: fmt.Sprintf("Autorização %d com chave longa", i), Autor: "worker", Detalhe: "## Contexto\nDetalhe.", Slug: fmt.Sprintf("longa%d", i), Hash: fmt.Sprintf("hlonga%d", i)}); err != nil {
+			st.Now = agora
+			t.Fatal(err)
+		}
+	}
+	st.Now = agora
 	const pasta = "docs/specs/e/tg-107-celular"
 	if _, err := st.RegistrarSpec(ctxU, &ultimo, us, pasta, mrDaSpec, false); err != nil {
 		t.Fatal(err)

@@ -38,7 +38,7 @@ async function comum(pagina, falha) {
     const pend = document.querySelector('.abas-fim a');
     const n = document.querySelector('#aba-n-pendencias');
     const rP = pend?.getBoundingClientRect(), rN = n?.getBoundingClientRect();
-    const alvos = [...document.querySelectorAll('.btn, .input, .select, .abas-in a, .spec-abas a, .pend-onda, .cab-conta-sum, .cab-maq-alerta, .voltar a')].filter(visivel);
+    const alvos = [...document.querySelectorAll('.btn, .input, .select, .abas-in a, .spec-abas a, .spec-mr, .pend-onda, .cab-conta-sum, .cab-maq-alerta, .voltar a')].filter(visivel);
     return {
       cab: cab.height,
       largura: document.documentElement.clientWidth,
@@ -59,6 +59,60 @@ async function comum(pagina, falha) {
   if (m.comStyle) falha(`${m.comStyle} elemento(s) com style=`);
   if (m.csp.length) falha(`violação de CSP: ${m.csp.join('; ')}`);
   return m;
+}
+
+// A primeira linha da barra de cada pendência à vista: chave, tipo e idade não se tocam nem saem da
+// barra; a idade fica à direita do tipo ou, sem espaço, desce inteira para a linha de baixo.
+async function barrasDePendencia(pagina, falha, onde) {
+  const ps = await pagina.evaluate(() => [...document.querySelectorAll('details.pend > summary')].filter((s) => s.checkVisibility()).map((s) => {
+    const cx = (sel) => { const r = s.querySelector(sel).getBoundingClientRect(); return { e: r.left, d: r.right, t: r.top, b: r.bottom, l: r.width }; };
+    const c = cx('.pend-chave'), t = cx('.selo-tipo'), i = cx('.pend-idade'), r = s.getBoundingClientRect();
+    const toca = (a, b) => a.e < b.d - 0.5 && b.e < a.d - 0.5 && a.t < b.b - 0.5 && b.t < a.b - 0.5;
+    return {
+      chave: s.querySelector('.pend-chave').textContent.trim(), tipo: s.querySelector('.selo-tipo').textContent.trim(), idade: s.querySelector('.pend-idade').textContent.trim(),
+      larg: i.l, sobre: toca(c, t) || toca(t, i) || toca(c, i), fora: [c, t, i].some((x) => x.d > r.right + 0.5 || x.e < r.left - 0.5) || s.scrollWidth > s.clientWidth + 1,
+      mesmaLinha: Math.abs((i.t + i.b) / 2 - (t.t + t.b) / 2) < 8, depois: i.e >= t.d - 0.5, abaixo: i.t >= t.b - 0.5,
+    };
+  }));
+  if (!ps.length) falha(`${onde}: nenhuma pendência à vista`);
+  for (const p of ps) {
+    const quem = `${onde}: ${p.chave} · ${p.tipo} · ${p.idade}`;
+    if (!p.larg || !p.idade) falha(`${quem}: idade da pendência não aparece`);
+    if (p.sobre) falha(`${quem}: chave, tipo e idade se sobrepõem`);
+    if (p.fora) falha(`${quem}: conteúdo para fora da barra`);
+    if (!(p.mesmaLinha && p.depois) && !p.abaixo) falha(`${quem}: idade fora da primeira linha e sem descer para a de baixo`);
+  }
+  return ps;
+}
+
+// A US de chave longa (TG-1234#P12, autorizacao, "há 59 min") aberta dentro da onda: o caso mais apertado.
+async function pendenciasNaUSAberta(ctx, nome) {
+  const { pagina, falha } = await abrir(ctx, '/', nome);
+  await pagina.evaluate(() => {
+    for (const u of document.querySelectorAll('details.us')) {
+      if (!u.querySelector('.us-id')?.textContent.includes('1234')) continue;
+      u.closest('details.onda').open = true;
+      u.open = true;
+    }
+  });
+  const ps = await barrasDePendencia(pagina, falha, 'US aberta');
+  if (!ps.some((p) => p.chave.endsWith('1234#P12') && p.idade === 'há 59 min')) falha(`US aberta: sem a pendência TG-1234#P12 de "há 59 min": ${JSON.stringify(ps.map((p) => [p.chave, p.idade]))}`);
+  const rola = await pagina.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  if (rola > 0) falha(`US aberta: rolagem horizontal da página: ${rola}px`);
+  if (capturas) await pagina.locator('details.us[open]').first().screenshot({ path: join(capturas, `celular-us-aberta-${nome}.png`) });
+  await pagina.close();
+}
+
+// ---- 360×844: o Android estreito, só para a barra da pendência
+{
+  const ctx = await navegador.newContext({ viewport: { width: 360, height: 844 }, deviceScaleFactor: 2, reducedMotion: 'reduce', hasTouch: true, isMobile: true });
+  await pendenciasNaUSAberta(ctx, '360');
+  const { pagina, falha } = await abrir(ctx, '/pendencias', '360');
+  await comum(pagina, falha);
+  await barrasDePendencia(pagina, falha, 'lista');
+  if (capturas) await pagina.screenshot({ path: join(capturas, 'celular-pendencias-360.png'), fullPage: true });
+  await pagina.close();
+  await ctx.close();
 }
 
 // ---- 390×844
@@ -135,19 +189,22 @@ async function comum(pagina, falha) {
   {
     const { pagina, falha } = await abrir(ctx, '/pendencias', '390');
     await comum(pagina, falha);
-    const ps = await pagina.evaluate(() => [...document.querySelectorAll('details.pend > summary')].map((s) => {
-      const i = s.querySelector('.pend-idade').getBoundingClientRect(), t = s.querySelector('.selo-tipo').getBoundingClientRect(), r = s.getBoundingClientRect();
-      return { texto: s.querySelector('.pend-idade').textContent.trim(), larg: i.width, mesmaLinha: Math.abs((i.top + i.bottom) / 2 - (t.top + t.bottom) / 2) < 8, depois: i.left >= t.right - 1, fora: i.right > r.right + 1 || s.scrollWidth > s.clientWidth + 1 };
-    }));
-    if (!ps.length) falha('nenhuma pendência na lista');
-    for (const p of ps) {
-      if (!p.larg || !p.texto) falha('idade da pendência não aparece');
-      else if (!p.mesmaLinha || !p.depois) falha(`idade "${p.texto}" fora da primeira linha, à direita do tipo`);
-      if (p.fora) falha('barra da pendência com conteúdo para fora');
-    }
+    const ps = await barrasDePendencia(pagina, falha, 'lista');
+    // Com espaço (chave curta, "agora"), a idade fica mesmo na primeira linha.
+    for (const p of ps.filter((x) => x.chave.endsWith('107#P1'))) if (!p.mesmaLinha) falha(`lista: ${p.chave}: a idade "${p.idade}" cabia na primeira linha e desceu`);
+    // A aba Pendências ativa já está presa à vista: a faixa não rola sozinha e Todos segue à esquerda.
+    const f = await pagina.evaluate(() => {
+      const faixa = document.querySelector('.abas-in'), todos = faixa.querySelector('li:first-child a').getBoundingClientRect();
+      return { rola: faixa.scrollWidth > faixa.clientWidth + 1, scrollLeft: faixa.scrollLeft, esq: faixa.hasAttribute('data-esq'), todosEsq: todos.left, todosDir: todos.right, ativa: faixa.querySelector('a[aria-current="page"]').textContent.trim() };
+    });
+    if (!f.rola || !f.ativa.startsWith('Pendências')) falha(`cenário errado para a faixa em /pendencias: ${JSON.stringify(f)}`);
+    if (f.scrollLeft !== 0 || f.esq) falha(`a faixa de abas rolou sozinha em /pendencias: ${JSON.stringify(f)}`);
+    if (f.todosEsq < 0 || f.todosDir > 390) falha(`aba Todos fora da vista em /pendencias: ${JSON.stringify(f)}`);
     if (capturas) await pagina.screenshot({ path: join(capturas, 'celular-pendencias-390.png'), fullPage: true });
     await pagina.close();
   }
+
+  await pendenciasNaUSAberta(ctx, '390');
 
   // Máquinas, tokens e histórico: os alvos de toque e o cabeçalho.
   for (const caminho of ['/maquinas', '/tokens', '/historico']) {
@@ -164,13 +221,15 @@ async function comum(pagina, falha) {
     const s = await pagina.evaluate(() => {
       const ul = document.querySelector('.spec-abas ul'), lis = [...ul.querySelectorAll('li')];
       const at = ul.querySelector('a[aria-current="page"]').getBoundingClientRect(), r = ul.getBoundingClientRect();
+      const mr = document.querySelector('.spec-mr');
       const largos = [...document.querySelectorAll('.detalhe pre, .detalhe table')].map((e) => ({ tag: e.tagName, rola: e.scrollWidth > e.clientWidth + 1, fundo: getComputedStyle(e).backgroundImage, anexo: getComputedStyle(e).backgroundAttachment, cabe: e.getBoundingClientRect().right <= document.documentElement.clientWidth }));
       return {
         linhas: new Set(lis.map((l) => Math.round(l.getBoundingClientRect().top))).size, rola: ul.scrollWidth > ul.clientWidth + 1,
         marcas: ul.hasAttribute('data-dir') || ul.hasAttribute('data-esq'), mascara: getComputedStyle(ul).maskImage,
-        ativaNaVista: at.left >= r.left - 1 && at.right <= r.right + 1, ativaNoFilete: Math.abs(at.bottom - (r.bottom - 1)) <= 2 || Math.abs(at.bottom - r.bottom) <= 2, largos,
+        ativaNaVista: at.left >= r.left - 1 && at.right <= r.right + 1, ativaNoFilete: Math.abs(at.bottom - (r.bottom - 1)) <= 2 || Math.abs(at.bottom - r.bottom) <= 2, largos, mr: mr ? mr.getBoundingClientRect().height : null,
       };
     });
+    if (s.mr === null || s.mr < 44) falha(`link "MR da spec" com ${s.mr}px de altura`);
     if (s.linhas !== 1) falha(`abas da spec em ${s.linhas} linhas`);
     if (!s.rola) falha('as abas da spec deveriam rolar em 390 px com cinco arquivos');
     if (s.rola && (!s.marcas || s.mascara === 'none')) falha('as abas da spec rolam e não indicam');
