@@ -46,8 +46,10 @@ func TestDaemonSuspendeSemCredencialERetoma(t *testing.T) {
 		return string(b)
 	}
 	esperarAte(t, "suspensão", func() bool { return strings.Contains(lerLog(), "envios ao orq servidor suspensos") })
+	env["ORQ_DOCTOR_GITHUB_API"] = "http://127.0.0.1:1"
 	doctor := func() string {
-		return ok(t, env, "plugin", "doctor", "--config", filepath.Join(t.TempDir(), "config.toml"))
+		r := rodar(t, env, "plugin", "doctor", "--config", filepath.Join(t.TempDir(), "config.toml"))
+		return r.out
 	}
 	if d := doctor(); !strings.Contains(d, "envios suspensos") || !strings.Contains(d, "orq login") {
 		t.Errorf("doctor sem a suspensão: %s", d)

@@ -6,23 +6,21 @@ Desenho e entregas: projeto `orq` no Taiga (https://agile.basis.com.br/project/o
 
 Esta versão traz o estado da Central num PostgreSQL, o servidor central (`orq servidor`), os comandos de registro, o daemon que consulta o Herdr, as forjas (GitLab e GitHub) e o Taiga e publica o resumo na sidebar do Herdr, o TUI (`orq tui`), o workspace Central (`orq central abrir`) e o plugin do Herdr.
 
-## Instalação
+## Instalação, atualização e diagnóstico
 
-Como plugin do Herdr (sobe o daemon, traz as ações, o popup e o link handler):
+### Instalação
+
+A instalação inicial e a configuração do plugin do Herdr ficam em três comandos — sem copiar nem linkar binários à mão:
 
 ```bash
-herdr plugin install BasisTI/orq     # clona, roda scripts/build-plugin.sh (go build) e registra
+herdr plugin install BasisTI/orq     # clona, compila (scripts/build-plugin.sh), registra e atualiza o link do PATH
 orq plugin configurar                # linhas $orq/$orq_mrs da sidebar e as teclas, com backup e herdr config check
+orq plugin doctor                    # confere saúde, versões e dependências
 ```
 
-O `orq` do segundo comando pode ser o do plugin (`$(herdr plugin list --json | jq -r '.result.plugins[] | select(.plugin_id=="orq") | .plugin_root')/bin/orq`) ou um instalado à parte:
+Ao compilar dentro da instalação do Herdr, `scripts/build-plugin.sh` mantém um caminho estável (`<ORQ_STATE_DIR>/bin/orq` -> `<plugin_root>/bin/orq`) e aponta `~/.local/bin/orq` para ele (sem sobrescrever um binário regular instalado à mão). Assim o `orq` do `PATH` acompanha automaticamente a instalação ativa do plugin. Quem preferir instalar à parte via Go ainda pode usar `go install github.com/BasisTI/orq/cmd/orq@latest`.
 
-```bash
-go install github.com/BasisTI/orq/cmd/orq@latest
-orq version
-```
-
-Precisa de um [`orq servidor`](#servidor-central) no ar, com um PostgreSQL (veja [Banco](#banco)), e de Go 1.27 ou mais novo, também para o build do plugin. Não usa cgo. O build do plugin não recebe o PATH do plugin: `scripts/build-plugin.sh` procura o `go` no PATH e, depois, em `/usr/local/go/bin`, `~/go/bin`, `~/.local/go/bin`, `~/sdk/go/bin`, `/home/linuxbrew/.linuxbrew/bin`, `/opt/homebrew/bin`, `/usr/lib/go/bin` e `/usr/bin`; `ORQ_GO` aponta outro.
+Precisa de um [`orq servidor`](#servidor-central) no ar, com um PostgreSQL (veja [Banco](#banco)), Herdr `>= 0.9.3`, Go `>= 1.27` (também para o build do plugin; sem cgo) e `git`. O build do plugin não recebe o PATH do plugin: `scripts/build-plugin.sh` procura o `go` no PATH e, depois, em `/usr/local/go/bin`, `~/go/bin`, `~/.local/go/bin`, `~/sdk/go/bin`, `/home/linuxbrew/.linuxbrew/bin`, `/opt/homebrew/bin`, `/usr/lib/go/bin` e `/usr/bin`; `ORQ_GO` aponta outro.
 
 ### Atualização
 
@@ -32,20 +30,40 @@ Precisa de um [`orq servidor`](#servidor-central) no ar, com um PostgreSQL (veja
 > orq upgrade --ref 87ed6245d86223fc2e5b243a76fec280bd6e3e98
 > ```
 
-O `orq` do `PATH` (o do `go install`) e o do plugin do Herdr falam com o mesmo `orq servidor`, e só ele abre o banco; uma migration é de mão única e quem a aplica é o servidor, ao subir. Um comando atualiza os binários e o daemon:
+O `orq` do `PATH` e o do plugin do Herdr falam com o mesmo `orq servidor`, e só ele abre o banco; uma migration é de mão única e quem a aplica é o servidor, ao subir. Um comando atualiza os binários, sincroniza o link do `PATH`, reinicia o daemon e limpa instalações antigas do plugin:
 
 ```bash
 orq upgrade [--ref main]
 ```
 
-Ele roda `go install github.com/BasisTI/orq/cmd/orq@<ref>` (só quando existe um `orq` do `go install` que não é o mesmo arquivo que o do plugin) e `herdr plugin install BasisTI/orq --ref <ref> --yes`, e então reinicia o daemon: confere que o pid da trava é o `orq daemon` deste diretório de estado (mesmo usuário, executável `orq`, ambiente e dono da `flock`; senão recusa com `daemon_alheio` e não sinaliza nada), manda `SIGTERM` ao antigo, espera a trava `daemon.lock` soltar e sobe o novo com o mesmo ambiente e os mesmos `--tick` e `--intervalo-remoto`. No fim, confere que cada binário encontrado (`PATH`, `go install`, plugin) e o daemon em execução estão no mesmo commit; o que ficou para trás sai nomeado, com o motivo e se ainda abre o banco, e o comando termina com `upgrade_incompleto` (exit 4).
+Ele executa:
+1. `go install github.com/BasisTI/orq/cmd/orq@<ref>` (só quando existe um `orq` do `go install` distinto do plugin);
+2. `herdr plugin install BasisTI/orq --ref <ref> --yes`;
+3. atualização do link estável (`<ORQ_STATE_DIR>/bin/orq`) e migração automática de qualquer link do `PATH` que apontava para uma instalação anterior do plugin (layout antigo ou numerado `github-installations/<id>/<n>-0/checkout`), sem passo manual;
+4. reinício do daemon: confere que o pid da trava é o `orq daemon` deste diretório de estado (mesmo usuário, executável `orq`, ambiente e dono da `flock`; senão recusa com `daemon_alheio` e não sinaliza nada), manda `SIGTERM` ao antigo, espera a trava `daemon.lock` soltar e sobe o novo com o mesmo ambiente e os mesmos `--tick` e `--intervalo-remoto`;
+5. remoção segura das instalações antigas do plugin em `github-installations/<id>/` que nenhum processo vivo (daemon, `orq tui`) nem o binário do `PATH` estão usando, sempre por caminho conferido;
+6. conferência final de que cada binário encontrado (`PATH`, `go install`, plugin) e o daemon em execução estão no mesmo commit; o que ficou para trás sai nomeado, com o motivo, e o comando termina com `upgrade_incompleto` (exit 4).
 
 - Uma falha no `go install` ou no plugin não impede a outra etapa. Se nenhum binário atualizou, o daemon nem é tocado; se algum atualizou, o daemon sobe a partir dele. O daemon novo só conta como no ar depois que o `orq servidor` o atende e aceita escrita (o `--detach` espera esse aviso, e não só a trava `daemon.lock`); se ele sai antes, o upgrade mostra o erro dele e o estado final. Se o daemon novo não sobe, o comando volta ao daemon anterior (guarda uma cópia do binário dele durante a troca). O daemon que não solta a trava em 30 s fica como está: o upgrade não usa `SIGKILL`. Nada disso deixa o daemon parado, a não ser que nem o anterior volte, e então a etapa `daemon` diz `daemon PARADO`.
 - Rodar de novo só repete o que falta: o daemon que já roda a versão nova não é reiniciado.
-- Um `orq` do `PATH` que não é o do `go install` nem o do plugin não é atualizado, mas entra na conferência.
-- Os panes `orq tui` já abertos seguem com o binário antigo. O Herdr 0.9.3 não tem como reabrir um pane com outro comando, então o upgrade lista os pids e pede para fechá-los e abri-los de novo (`orq central abrir`).
+- Um `orq` regular (não symlink) do `PATH` que não é o do `go install` nem o do plugin não é sobrescrito, mas entra na conferência.
+- Os panes `orq tui` já abertos seguem com o binário antigo. O Herdr 0.9.3 não tem como reabrir um pane com outro comando, então o upgrade lista os pids e pede para fechá-los e abri-los de novo (`orq central abrir`), preservando a instalação antiga enquanto estiver em uso.
 - O comando não abre o banco nem reinicia o `orq servidor` ou o servidor do Herdr. Ele pergunta a versão ao servidor de `ORQ_SERVIDOR_URL` (campo `servidor` da saída) e avisa quando não respondeu ou está noutro commit: reinicie-o depois do upgrade. Se a versão da API mudou, o daemon novo não sobe contra o servidor antigo (o upgrade volta ao anterior): reinicie o servidor e rode `orq upgrade` de novo.
 - `orq version --output json` traz `versao`, `commit`, `schema` e `api` (a versão da API que o binário fala); é o que o upgrade lê de cada binário. O build do plugin (`scripts/build-plugin.sh`) grava o commit; o `go install` o traz na pseudo-versão.
+
+### Diagnóstico
+
+```bash
+orq plugin doctor [--config <arquivo>] [--output json]
+```
+
+Confere a instalação sem alterar nada, em três blocos:
+
+1. **Saúde:** daemon (PID, binário, versão, uptime, último ciclo e erros recentes do `daemon.log` sanitizados), `orq servidor` (URL, versão, API e versão do banco), sockets/URLs (`HERDR_SOCKET_PATH`, `ORQ_WEB_URL`, `ORQ_WEB_PUBLICO_URL`), plugin registrado/habilitado no Herdr, linhas da sidebar e teclas no `config.toml`, alinhamento de ambiente entre daemon e shell, e validade das credenciais das forjas (`gh`, `glab`) e do `taiga` (sem nunca imprimir tokens).
+2. **Versões:** compara cada binário local (`PATH`, plugin, `go install`, daemon) entre si e contra o `main` de `BasisTI/orq`, avisando quando há versão nova, quantos commits atrás e o comando exato (`orq upgrade`). Sem rede, mostra saúde e dependências normalmente e avisa que não conseguiu consultar o remoto, sem falhar o comando.
+3. **Dependências:** lista separada de **obrigatórias** (`herdr >= 0.9.3`, `go >= 1.27`, `git`) e **opcionais** (`gh`, `glab`, `taiga`, `docker`, `npx skills`, `node/npm` para desenvolvimento do frontend, e proxy reverso público `ORQ_WEB_PUBLICO_URL`), com versão encontrada, mínima exigida, o que deixa de funcionar na ausência e como instalar.
+
+Cada problema sai com código, causa e comando de correção (no mesmo envelope `{"code","cause","recovery"}` do resto do `orq`). Dependências opcionais ausentes não falham o comando (exit 0); falta de item obrigatório, versão abaixo do mínimo ou erro de saúde terminam com erro (`doctor_falhou`, exit 4).
 
 #### Versão mínima de leitor
 
@@ -289,7 +307,7 @@ Em `onda list` e `pend list`, `--coord` filtra pelo coordenador dono da onda; em
 | `orq focar [<pane>\|<url>]` | `herdr agent focus` no pane, dado pelo id ou por `https://orq.local/pane/<id>`; sem argumento, lê `$HERDR_PLUGIN_CLICKED_URL` (a ação `focar-pane`). |
 | `orq plugin configurar [--tecla prefix+u] [--tecla-central prefix+shift+u] [--config <arquivo>]` | Acrescenta ao `config.toml` do Herdr as linhas da sidebar e as teclas do plugin. |
 | `orq plugin desconfigurar [--config <arquivo>]` | Tira do `config.toml` só o que `configurar` acrescentou. |
-| `orq plugin doctor [--config <arquivo>]` | Binários, daemon, plugin registrado, sidebar, teclas e o `orq servidor`. |
+| `orq plugin doctor [--config <arquivo>]` | Diagnóstico em três blocos: saúde, versões contra `main` e dependências obrigatórias/opcionais (veja [Diagnóstico](#diagnóstico)). |
 | `orq recursos gravar <ref> [--repo R --worktree W --branch B] [--pane NOME]… [--aprovado URL=SHA]…` | Grava (ou completa) o `recursos.json` da US na pasta de trabalho e imprime o `TMPDIR` do worker e os rótulos Docker (veja [Limpeza depois do merge](#limpeza-depois-do-merge)). |
 | `orq recursos ver <ref>` | Mostra o `recursos.json` da US. |
 | `orq recursos reabrir <ref>` | Abre a rodada de correção depois do teste: sobe a geração do `recursos.json` e guarda as MRs de agora como encerradas. Rode **antes** de recriar o worktree. |

@@ -62,8 +62,10 @@ func (b *Binario) tem(r string) bool {
 // Ambiente reúne o que o upgrade precisa para achar as ferramentas e os binários.
 type Ambiente struct {
 	Env func(string) string
-	// Dir é o diretório de estado (onde ficam a trava e o log do daemon).
+	// Dir é o diretório de estado (onde ficam a trava, o log do daemon e o link estável).
 	Dir string
+	// ProcRaiz substitui /proc nos testes; vazio usa "/proc".
+	ProcRaiz string
 }
 
 func (a Ambiente) ferramentas() enriquecer.Ferramentas {
@@ -173,15 +175,17 @@ func (a Ambiente) descobrir(ctx context.Context) listaBinarios {
 		}
 		lista = append(lista, &Binario{Rotulos: []string{rotulo}, Caminho: caminho, real: r})
 	}
+	var raizPlugin string
 	if raiz, err := a.pluginRaiz(ctx); err == nil {
+		raizPlugin = raiz
 		if p := filepath.Join(raiz, "bin", "orq"); executavel(p) {
 			add(RotuloPlugin, p)
 		}
 	}
 	if d := a.binDoGo(ctx); d != "" {
-		// Link para o binário do plugin é o mesmo arquivo, que o plugin já atualiza: não é um
-		// binário do go install.
-		if p := filepath.Join(d, "orq"); executavel(p) && !lista.tem(resolver(p)) {
+		// Link para o binário do plugin (atual ou de geração anterior, layout antigo ou numerado)
+		// é gerenciado pelo plugin, não por `go install`.
+		if p := filepath.Join(d, "orq"); executavel(p) && !lista.tem(resolver(p)) && !a.ehSymlinkDePlugin(p, raizPlugin) {
 			add(RotuloGoInstall, p)
 		}
 	}

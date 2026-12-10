@@ -131,6 +131,20 @@ type InfoServidor struct {
 	Banco  central.EstadoVersao `json:"banco"`
 }
 
+// erroRede marca um erro do cliente causado por falha de transporte/rede (sem resposta HTTP).
+// O *output.Error interno continua acessível via errors.As / output.AsError.
+type erroRede struct{ err error }
+
+func (e erroRede) Error() string { return e.err.Error() }
+func (e erroRede) Unwrap() error { return e.err }
+
+// EhErroDeRede informa se err ocorreu por falha de transporte/conexão (sem resposta HTTP do
+// servidor ou proxy). Respostas HTTP de erro (ex.: 502 ou 401 em HTML) devolvem false.
+func EhErroDeRede(err error) bool {
+	var r erroRede
+	return errors.As(err, &r)
+}
+
 // Info pergunta ao servidor a versão dele. Vale mesmo com a API incompatível: a rota não muda.
 func (c *Cliente) Info(ctx context.Context) (InfoServidor, error) {
 	var i InfoServidor
@@ -150,16 +164,22 @@ func (c *Cliente) Info(ctx context.Context) (InfoServidor, error) {
 		if ctx.Err() != nil {
 			return i, ctx.Err()
 		}
-		return i, c.indisponivel(semURL(err), false)
+		return i, erroRede{c.indisponivel(semURL(err), false)}
 	}
 	defer res.Body.Close()
+	dados, err := io.ReadAll(io.LimitReader(res.Body, 1<<16))
+	if err != nil {
+		if ctx.Err() != nil {
+			return i, ctx.Err()
+		}
+		return InfoServidor{}, erroRede{c.indisponivel(semURL(err), false)}
+	}
 	if res.StatusCode == http.StatusUnauthorized {
-		dados, _ := io.ReadAll(io.LimitReader(res.Body, 1<<16))
 		if e := erroDe(dados); e != nil {
 			return InfoServidor{}, e
 		}
 	}
-	if res.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(res.Body, 1<<16)).Decode(&i) != nil || i.Versao == "" {
+	if res.StatusCode != http.StatusOK || json.Unmarshal(dados, &i) != nil || i.Versao == "" {
 		return InfoServidor{}, c.indisponivel(fmt.Errorf("resposta %d de %s que não é de um orq servidor", res.StatusCode, RotaVersao), false)
 	}
 	i.URL = c.endereco
@@ -244,9 +264,9 @@ func (c *Cliente) enviarCom(ctx context.Context, rota string, corpo any, escrita
 		}
 		var op *net.OpError
 		if errors.As(err, &op) && op.Op == "dial" {
-			return nil, c.indisponivel(op, escrita)
+			return nil, erroRede{c.indisponivel(op, escrita)}
 		}
-		return nil, c.semResposta(semURL(err), escrita)
+		return nil, erroRede{c.semResposta(semURL(err), escrita)}
 	}
 	defer res.Body.Close()
 	dados, err := io.ReadAll(res.Body)
@@ -254,7 +274,7 @@ func (c *Cliente) enviarCom(ctx context.Context, rota string, corpo any, escrita
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, c.semResposta(err, escrita)
+		return nil, erroRede{c.semResposta(err, escrita)}
 	}
 	if res.StatusCode == http.StatusOK {
 		return dados, nil

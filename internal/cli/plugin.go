@@ -16,6 +16,7 @@ import (
 	"github.com/BasisTI/orq/internal/herdrcfg"
 	"github.com/BasisTI/orq/internal/hora"
 	"github.com/BasisTI/orq/internal/output"
+	"github.com/BasisTI/orq/internal/upgrade"
 	"github.com/spf13/cobra"
 )
 
@@ -76,13 +77,21 @@ Mesmo backup e mesmo check de configurar.`,
 	}
 	doctor := &cobra.Command{
 		Use:   "doctor [--config <arquivo>]",
-		Short: "Diagnóstico: binários, daemon, plugin no Herdr, sidebar, teclas e servidor",
-		Long: `Confere, sem mudar nada: os binários que o orq chama (herdr, glab, gh, taiga, git, docker e go, com a
-origem do caminho e a comparação com o que o daemon em execução usa, lido de /proc), as raízes
-ORQ_SERVIDOR_URL, ORQ_STATE_DIR, ORQ_TRABALHO_DIR, ORQ_TMP_DIR e ORQ_LIMPEZA_AUTOMATICA, o daemon
-(trava daemon.lock no diretório de estado), o plugin orq registrado e habilitado no Herdr, as
-linhas da sidebar e as teclas no config.toml e o orq servidor. "ok" é falso quando falta algo de que
-a Central precisa; as demais ferramentas ausentes são só avisos.`,
+		Short: "Diagnóstico completo em três blocos: saúde, versões e dependências",
+		Long: `Confere, sem mudar nada, três blocos de diagnóstico:
+
+  1. Saúde: daemon (pid, binário, versão, uptime, último ciclo e erros recentes), orq servidor
+     (URL, versão, API e banco), sockets/URLs web e pública, plugin registrado no Herdr, sidebar,
+     teclas, comparação de ambiente daemon x shell e validade dos tokens (gh, glab, taiga; sem
+     imprimir valores);
+  2. Versões: cada binário do orq (PATH, plugin, go install, daemon) contra o main de BasisTI/orq,
+     avisando quantos commits atrás e o comando para atualizar (sem rede, avisa sem falhar);
+  3. Dependências: obrigatórias (Herdr >= ` + MinHerdrVersion + `, Go >= ` + MinGoVersion + `, git) e opcionais (gh, glab,
+     taiga, docker, npx skills, node/npm e proxy público da spec), com versão, mínima exigida,
+     efeito da ausência e como instalar.
+
+Cada problema sai com código, causa e comando de correção; use --output json para agentes.
+Termina com erro se faltar item obrigatório ou houver falha de saúde.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			p, err := caminho()
@@ -90,7 +99,13 @@ a Central precisa; as demais ferramentas ausentes são só avisos.`,
 				return erroCfg(err)
 			}
 			d := a.doctor(cmd.Context(), p)
-			return a.emit(d, func(w io.Writer) error { return textoDoctor(w, d) })
+			if eerr := a.emit(d, func(w io.Writer) error { return textoDoctor(w, d) }); eerr != nil {
+				return eerr
+			}
+			if !d.OK {
+				return erroDoctor(d)
+			}
+			return nil
 		},
 	}
 	cmd.AddCommand(configurar, desconfigurar, doctor)
@@ -160,52 +175,169 @@ func (a *App) aplicarConfig(ctx context.Context, caminho string, ed herdrcfg.Edi
 
 // Item é uma conferência do doctor.
 type Item struct {
+	Bloco   string `json:"bloco,omitempty"` // saude, versoes, dependencias
 	Nome    string `json:"nome"`
 	Estado  string `json:"estado"` // ok, aviso, erro
 	Detalhe string `json:"detalhe"`
 	// Origem, nos binários, diz de onde veio o caminho: variavel, orq.env, HERDR_BIN_PATH ou diretorio.
 	Origem string `json:"origem,omitempty"`
+	// Erro traz código, causa e comando de correção no formato padrão do orq quando há problema.
+	Erro *output.Error `json:"erro,omitempty"`
 }
 
 // Doctor é a saída de orq plugin doctor.
 type Doctor struct {
-	OK    bool   `json:"ok"`
-	Itens []Item `json:"itens"`
+	OK           bool              `json:"ok"`
+	Saude        BlocoSaude        `json:"saude"`
+	Versoes      BlocoVersoes      `json:"versoes"`
+	Dependencias BlocoDependencias `json:"dependencias"`
+	Problemas    []Problema        `json:"problemas"`
+	Itens        []Item            `json:"itens"`
 }
 
 func (a *App) doctor(ctx context.Context, config string) Doctor {
-	d := Doctor{OK: true, Itens: []Item{}}
-	add := func(nome, estado, detalhe string) {
-		d.Itens = append(d.Itens, Item{Nome: nome, Estado: estado, Detalhe: detalhe})
+	d := Doctor{
+		OK:        true,
+		Saude:     BlocoSaude{OK: true, Itens: []Item{}},
+		Problemas: []Problema{},
+		Itens:     []Item{},
+	}
+	registrarProblema := func(it Item) {
+		if it.Estado == "ok" {
+			return
+		}
+		p := Problema{
+			Bloco:  it.Bloco,
+			Item:   it.Nome,
+			Estado: it.Estado,
+			Code:   strings.ReplaceAll(it.Nome, " ", "_"),
+			Cause:  it.Detalhe,
+		}
+		if it.Erro != nil {
+			if it.Erro.Code != "" {
+				p.Code = it.Erro.Code
+			}
+			if it.Erro.Cause != "" {
+				p.Cause = it.Erro.Cause
+			}
+			p.Recovery = it.Erro.Recovery
+		}
+		d.Problemas = append(d.Problemas, p)
+	}
+	addSaude := func(nome, estado, detalhe string, e *output.Error) {
+		it := Item{Bloco: "saude", Nome: nome, Estado: estado, Detalhe: detalhe, Erro: e}
+		d.Saude.Itens = append(d.Saude.Itens, it)
+		d.Itens = append(d.Itens, it)
 		if estado == "erro" {
+			d.Saude.OK = false
 			d.OK = false
 		}
+		registrarProblema(it)
 	}
+	add := func(nome, estado, detalhe string) {
+		var e *output.Error
+		if estado != "ok" {
+			e = &output.Error{Code: strings.ReplaceAll(nome, " ", "_"), Cause: detalhe}
+		}
+		addSaude(nome, estado, detalhe, e)
+	}
+
 	a.doctorAmbiente(add)
 	f := enriquecer.Ferramentas{Env: a.Env, OrigemVar: a.origemVar, Timeout: 10 * time.Second}
-	binarios := ferramentasDoctor
-	for _, n := range binarios {
+	for _, n := range ferramentasDoctor {
 		r, err := f.Resolver(n)
 		switch {
 		case err == nil:
-			add("binario "+n, "ok", r.Caminho)
-			d.Itens[len(d.Itens)-1].Origem = r.Origem
-		case n == "herdr":
-			add("binario "+n, "erro", err.Error())
+			it := Item{Bloco: "dependencias", Nome: "binario " + n, Estado: "ok", Detalhe: r.Caminho, Origem: r.Origem}
+			d.Itens = append(d.Itens, it)
+		case n == "herdr" || n == "go" || n == "git":
+			it := Item{
+				Bloco:   "dependencias",
+				Nome:    "binario " + n,
+				Estado:  "erro",
+				Detalhe: err.Error(),
+				Erro: &output.Error{
+					Code:     "dependencia_ausente",
+					Cause:    err.Error(),
+					Recovery: "instale " + n + " ou defina " + enriquecer.VariavelBin[n],
+				},
+			}
+			d.Itens = append(d.Itens, it)
+			d.OK = false
 		default:
-			add("binario "+n, "aviso", err.Error())
+			it := Item{Bloco: "dependencias", Nome: "binario " + n, Estado: "aviso", Detalhe: err.Error()}
+			d.Itens = append(d.Itens, it)
 		}
 	}
+
 	dir, err := central.DirPadrao(a.Env)
 	if err != nil {
-		add("estado", "erro", err.Error())
+		addSaude("estado", "erro", err.Error(), &output.Error{
+			Code:     "estado_indisponivel",
+			Cause:    err.Error(),
+			Recovery: "defina ORQ_STATE_DIR ou HOME",
+		})
 	} else {
-		if ativo, pid, err := enriquecer.DaemonAtivo(dir); err != nil {
-			add("daemon", "erro", err.Error())
+		if ativo, pid, derr := enriquecer.DaemonAtivo(dir); derr != nil {
+			addSaude("daemon", "erro", derr.Error(), &output.Error{
+				Code:     "daemon_erro",
+				Cause:    derr.Error(),
+				Recovery: "confira as permissões de " + dir + " e rode `orq daemon --detach`",
+			})
 		} else if ativo {
-			add("daemon", "ok", "pid "+pid+" (trava em "+dir+")")
+			info := InfoDaemonDoctor{Ativo: true, PID: pid}
+			raizProc := a.procRaiz
+			if raizProc == "" {
+				raizProc = "/proc"
+			}
+			exeLink := filepath.Join(raizProc, pid, "exe")
+			if alvo, rerr := os.Readlink(exeLink); rerr == nil {
+				info.Binario = strings.TrimSuffix(alvo, " (deleted)")
+				if v, verr := upgrade.Consultar(ctx, exeLink); verr == nil {
+					info.Versao = v.Versao
+					info.Commit = v.Commit
+				}
+			}
+			if inicio, ok := inicioDoProcesso(raizProc, pid); ok {
+				info.Uptime = formatarUptime(time.Since(inicio))
+			}
+			ultimo, errosLog := lerLogDaemon(dir)
+			info.UltimoCiclo = ultimo
+			info.ErrosRecentes = errosLog
+			d.Saude.Daemon = info
+
+			partes := []string{"pid " + pid}
+			if info.Versao != "" {
+				vstr := "orq " + info.Versao
+				if c := commitCurto(info.Commit); c != "" && !versaoEhCommit(info.Versao, info.Commit) {
+					vstr += " (" + c + ")"
+				}
+				partes = append(partes, vstr)
+			}
+			if info.Uptime != "" {
+				partes = append(partes, "uptime "+info.Uptime)
+			}
+			if info.Binario != "" {
+				partes = append(partes, info.Binario)
+			}
+			partes = append(partes, "trava em "+dir)
+			addSaude("daemon", "ok", strings.Join(partes, ", "), nil)
+			if ultimo != "" {
+				addSaude("daemon ultimo ciclo", "ok", ultimo, nil)
+			}
+			if len(errosLog) > 0 {
+				addSaude("daemon erros recentes", "aviso", fmt.Sprintf("%d erro(s) recente(s) em %s (último: %s)", len(errosLog), filepath.Join(dir, ArquivoLogDaemon), errosLog[0]), &output.Error{
+					Code:     "daemon_erros_recentes",
+					Cause:    errosLog[0],
+					Recovery: "inspecione " + filepath.Join(dir, ArquivoLogDaemon),
+				})
+			}
 		} else {
-			add("daemon", "erro", "nenhum orq daemon com o estado "+dir+": o plugin o sobe no início do servidor do Herdr; à mão, orq daemon --detach")
+			addSaude("daemon", "erro", "nenhum orq daemon com o estado "+dir+": o plugin o sobe no início do servidor do Herdr; à mão, orq daemon --detach", &output.Error{
+				Code:     "daemon_parado",
+				Cause:    "nenhum orq daemon ativo com o estado " + dir,
+				Recovery: "orq daemon --detach",
+			})
 		}
 	}
 	if err == nil {
@@ -220,7 +352,11 @@ func (a *App) doctor(ctx context.Context, config string) Doctor {
 		} `json:"plugins"`
 	}
 	if err := herdrJSON(ctx, f, &pl, "plugin", "list", "--json"); err != nil {
-		add("plugin", "erro", err.Error())
+		addSaude("plugin", "erro", err.Error(), &output.Error{
+			Code:     "herdr_plugin_list_falhou",
+			Cause:    err.Error(),
+			Recovery: "confira se o Herdr está instalado e rodando",
+		})
 	} else {
 		achou := false
 		for _, p := range pl.Plugins {
@@ -229,48 +365,84 @@ func (a *App) doctor(ctx context.Context, config string) Doctor {
 			}
 			achou = true
 			if p.Enabled {
-				add("plugin", "ok", "registrado e habilitado em "+p.Root)
+				addSaude("plugin", "ok", "registrado e habilitado em "+p.Root, nil)
 			} else {
-				add("plugin", "erro", "registrado e desabilitado: herdr plugin enable "+IDPlugin)
+				addSaude("plugin", "erro", "registrado e desabilitado: herdr plugin enable "+IDPlugin, &output.Error{
+					Code:     "plugin_desabilitado",
+					Cause:    "plugin orq registrado mas desabilitado no Herdr",
+					Recovery: "herdr plugin enable " + IDPlugin,
+				})
 			}
 		}
 		if !achou {
-			add("plugin", "erro", "não registrado: herdr plugin install BasisTI/orq")
+			addSaude("plugin", "erro", "não registrado: herdr plugin install BasisTI/orq", &output.Error{
+				Code:     "plugin_nao_instalado",
+				Cause:    "plugin orq não registrado no Herdr",
+				Recovery: "herdr plugin install BasisTI/orq",
+			})
 		}
 	}
 	b, err := os.ReadFile(config)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		add("config", "erro", config+" não existe: orq plugin configurar")
+		addSaude("config", "erro", config+" não existe: orq plugin configurar", &output.Error{
+			Code:     "config_ausente",
+			Cause:    config + " não existe",
+			Recovery: "orq plugin configurar",
+		})
 	case err != nil:
-		add("config", "erro", err.Error())
+		addSaude("config", "erro", err.Error(), &output.Error{
+			Code:     "config_ilegivel",
+			Cause:    err.Error(),
+			Recovery: "confira as permissões de " + config,
+		})
 	default:
 		s, err := herdrcfg.Ler(b)
 		if err != nil {
-			add("config", "erro", err.Error())
+			addSaude("config", "erro", err.Error(), &output.Error{
+				Code:     "config_invalida",
+				Cause:    err.Error(),
+				Recovery: "corrija a sintaxe de " + config + " e rode `herdr config check`",
+			})
 			break
 		}
 		linha := func(nome string, tem bool, token string) {
 			if tem {
-				add(nome, "ok", token+" em "+config)
+				addSaude(nome, "ok", token+" em "+config, nil)
 			} else {
-				add(nome, "erro", "falta "+token+": orq plugin configurar")
+				addSaude(nome, "erro", "falta "+token+": orq plugin configurar", &output.Error{
+					Code:     "sidebar_sem_token",
+					Cause:    "falta " + token + " em " + config,
+					Recovery: "orq plugin configurar",
+				})
 			}
 		}
 		linha("sidebar agentes", s.LinhaAgentes, herdrcfg.TokenAgentes)
 		linha("sidebar espaços", s.LinhaEspacos, herdrcfg.TokenEspacos)
 		if t, ok := s.Teclas[herdrcfg.AcaoPopup]; ok {
-			add("tecla popup-todos", "ok", t)
+			addSaude("tecla popup-todos", "ok", t, nil)
 		} else {
-			add("tecla popup-todos", "erro", "sem tecla para "+herdrcfg.AcaoPopup+": orq plugin configurar")
+			addSaude("tecla popup-todos", "erro", "sem tecla para "+herdrcfg.AcaoPopup+": orq plugin configurar", &output.Error{
+				Code:     "tecla_ausente",
+				Cause:    "sem tecla configurada para " + herdrcfg.AcaoPopup,
+				Recovery: "orq plugin configurar",
+			})
 		}
 		if t, ok := s.Teclas[herdrcfg.AcaoCentral]; ok {
-			add("tecla abrir-central", "ok", t)
+			addSaude("tecla abrir-central", "ok", t, nil)
 		} else {
-			add("tecla abrir-central", "aviso", "sem tecla para "+herdrcfg.AcaoCentral)
+			addSaude("tecla abrir-central", "aviso", "sem tecla para "+herdrcfg.AcaoCentral, &output.Error{
+				Code:     "tecla_central_ausente",
+				Cause:    "sem tecla configurada para " + herdrcfg.AcaoCentral,
+				Recovery: "orq plugin configurar",
+			})
 		}
 		for _, av := range s.Avisos {
-			add("sidebar", "aviso", av)
+			addSaude("sidebar", "aviso", av, &output.Error{
+				Code:     "sidebar_aviso",
+				Cause:    av,
+				Recovery: "revise [ui.sidebar] em " + config,
+			})
 		}
 	}
 	if dir != "" {
@@ -289,26 +461,63 @@ func (a *App) doctor(ctx context.Context, config string) Doctor {
 			if e.Recovery != "" {
 				detalhe += ": " + e.Recovery
 			}
-			add("servidor", "erro", detalhe)
+			// Sem rede (falha de transporte/conexão sem resposta HTTP), reporta como aviso sem
+			// derrubar o doctor; respostas HTTP de erro (ex.: 502/401 HTML do proxy), erros de
+			// configuração, autenticação ou incompatibilidade seguem como erro.
+			estadoSrv := "erro"
+			if api.EhErroDeRede(err) {
+				estadoSrv = "aviso"
+			}
+			addSaude("servidor", estadoSrv, detalhe, e)
 		} else {
 			ondas := 0
 			for _, c := range snap.Coordenadores {
 				ondas += len(c.Ondas)
 			}
-			add("servidor", "ok", fmt.Sprintf("%s: orq %s, API %d, banco na versão %d: %d coordenadores, %d ondas abertas, %d pendências abertas", info.URL, info.Versao, info.API, info.Banco.Banco, len(snap.Coordenadores), ondas, len(snap.PendenciasAbertas)))
+			addSaude("servidor", "ok", fmt.Sprintf("%s: orq %s, API %d, banco na versão %d: %d coordenadores, %d ondas abertas, %d pendências abertas", info.URL, info.Versao, info.API, info.Banco.Banco, len(snap.Coordenadores), ondas, len(snap.PendenciasAbertas)), nil)
 			for _, fo := range central.Fontes {
 				x := snap.Fontes[fo]
 				switch {
 				case x.Erro != nil:
-					add("fonte "+fo, "aviso", x.Erro.Codigo+": "+x.Erro.Mensagem)
+					addSaude("fonte "+fo, "aviso", x.Erro.Codigo+": "+x.Erro.Mensagem, &output.Error{
+						Code:     "fonte_" + fo + "_" + x.Erro.Codigo,
+						Cause:    x.Erro.Mensagem,
+						Recovery: "orq atualizar --fonte " + fo + " --forcar",
+					})
 				case x.AtualizadoEm == nil:
-					add("fonte "+fo, "aviso", "nunca consultada")
+					addSaude("fonte "+fo, "aviso", "nunca consultada", &output.Error{
+						Code:     "fonte_nunca_consultada",
+						Cause:    "fonte " + fo + " ainda não foi consultada",
+						Recovery: "orq atualizar --fonte " + fo,
+					})
 				default:
-					add("fonte "+fo, "ok", "atualizada em "+hora.DataHoraRFC(*x.AtualizadoEm))
+					addSaude("fonte "+fo, "ok", "atualizada em "+hora.DataHoraRFC(*x.AtualizadoEm), nil)
 				}
 			}
 		}
 	}
+
+	// Sockets/URLs web e pública e tokens da forja e Taiga (sem imprimir valores).
+	a.doctorSocketsEURLs(ctx, addSaude)
+	a.doctorTokens(ctx, f, addSaude)
+
+	// Bloco 2: Versões (binários locais contra main do BasisTI/orq).
+	d.Versoes = a.doctorVersoes(ctx, dir)
+	for _, it := range d.Versoes.Itens {
+		d.Itens = append(d.Itens, it)
+		registrarProblema(it)
+	}
+
+	// Bloco 3: Dependências (obrigatórias e opcionais).
+	d.Dependencias = a.doctorDependencias(ctx, f)
+	if !d.Dependencias.OK {
+		d.OK = false
+	}
+	for _, it := range d.Dependencias.Itens {
+		d.Itens = append(d.Itens, it)
+		registrarProblema(it)
+	}
+
 	return d
 }
 
@@ -336,20 +545,95 @@ func (a *App) doctorAmbiente(add func(nome, estado, detalhe string)) {
 }
 
 func textoDoctor(w io.Writer, d Doctor) error {
-	for _, it := range d.Itens {
+	imprimirItem := func(it Item) error {
 		marca := map[string]string{"ok": "ok   ", "aviso": "aviso", "erro": "ERRO "}[it.Estado]
 		detalhe := q(it.Detalhe)
 		if it.Origem != "" {
 			detalhe += " (" + it.Origem + ")"
 		}
-		if _, err := fmt.Fprintf(w, "%s  %-20s %s\n", marca, it.Nome, detalhe); err != nil {
+		if _, err := fmt.Fprintf(w, "%s  %-22s %s\n", marca, it.Nome, detalhe); err != nil {
+			return err
+		}
+		if it.Estado != "ok" && it.Erro != nil && it.Erro.Recovery != "" {
+			if _, err := fmt.Fprintf(w, "       [%s] corrigir: %s\n", q(it.Erro.Code), q(it.Erro.Recovery)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if _, err := fmt.Fprintln(w, "=== Saúde ==="); err != nil {
+		return err
+	}
+	for _, it := range d.Saude.Itens {
+		if err := imprimirItem(it); err != nil {
 			return err
 		}
 	}
-	res := "tudo certo"
+
+	if _, err := fmt.Fprintln(w, "\n=== Versões ==="); err != nil {
+		return err
+	}
+	for _, it := range d.Versoes.Itens {
+		if err := imprimirItem(it); err != nil {
+			return err
+		}
+	}
+
+	if _, err := fmt.Fprintln(w, "\n=== Dependências ==="); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(w, "-- Obrigatórias --"); err != nil {
+		return err
+	}
+	for _, dep := range d.Dependencias.Obrigatorias {
+		if err := imprimirDep(w, dep); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintln(w, "-- Opcionais --"); err != nil {
+		return err
+	}
+	for _, dep := range d.Dependencias.Opcionais {
+		if err := imprimirDep(w, dep); err != nil {
+			return err
+		}
+	}
+
+	res := "\ntudo certo"
 	if !d.OK {
-		res = "falta algo (veja ERRO acima)"
+		res = "\nfalta algo (veja ERRO acima)"
 	}
 	_, err := fmt.Fprintln(w, res)
 	return err
+}
+
+func imprimirDep(w io.Writer, dep Dependencia) error {
+	marca := map[string]string{"ok": "ok   ", "aviso": "aviso", "erro": "ERRO "}[dep.Estado]
+	var partes []string
+	if dep.Versao != "" {
+		partes = append(partes, "v"+dep.Versao)
+	}
+	if dep.Minima != "" {
+		partes = append(partes, "mín. "+dep.Minima)
+	}
+	if dep.Caminho != "" {
+		partes = append(partes, q(dep.Caminho))
+	}
+	if dep.Origem != "" {
+		partes = append(partes, "("+dep.Origem+")")
+	}
+	det := strings.Join(partes, " ")
+	if dep.Estado != "ok" && dep.Erro != nil {
+		det = q(dep.Erro.Cause)
+	}
+	if _, err := fmt.Fprintf(w, "%s  %-22s %s\n", marca, dep.Nome, det); err != nil {
+		return err
+	}
+	if dep.Estado != "ok" && dep.ComoInstalar != "" {
+		if _, err := fmt.Fprintf(w, "       instalar: %s\n", q(dep.ComoInstalar)); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -31,9 +31,11 @@ type App struct {
 	envProcesso func(string) string
 	arquivoEnv  map[string]string
 
-	// Os testes do doctor trocam: a raiz do /proc (padrão /proc) e a conferência do daemon.
+	// Os testes do doctor trocam: a raiz do /proc (padrão /proc), a conferência do daemon e a
+	// URL base da API do GitHub (padrão https://api.github.com).
 	procRaiz        string
 	confirmarDaemon func(dir, pid string) error
+	githubAPIURL    string
 
 	ran       bool
 	output    string

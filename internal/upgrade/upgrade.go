@@ -63,13 +63,17 @@ type Resultado struct {
 	Ref    string  `json:"ref"`
 	Etapas []Etapa `json:"etapas"`
 	// Referencia é o commit em que todos os binários têm de estar: o do que o upgrade instalou.
-	Referencia string            `json:"referencia,omitempty"`
-	Antes      []*Binario        `json:"antes"`
-	Depois     []*Binario        `json:"depois"`
-	Atrasados  []Atraso          `json:"atrasados"`
-	TUIs       []TUI             `json:"tuis_para_reabrir"`
-	Servidor   *api.InfoServidor `json:"servidor,omitempty"`
-	Avisos     []string          `json:"avisos,omitempty"`
+	Referencia             string            `json:"referencia,omitempty"`
+	Antes                  []*Binario        `json:"antes"`
+	Depois                 []*Binario        `json:"depois"`
+	Atrasados              []Atraso          `json:"atrasados"`
+	TUIs                   []TUI             `json:"tuis_para_reabrir"`
+	LinkEstavel            string            `json:"link_estavel,omitempty"`
+	LinksAtualizados       []string          `json:"links_atualizados,omitempty"`
+	InstalacoesRemovidas   []string          `json:"instalacoes_removidas,omitempty"`
+	InstalacoesPreservadas []string          `json:"instalacoes_preservadas,omitempty"`
+	Servidor               *api.InfoServidor `json:"servidor,omitempty"`
+	Avisos                 []string          `json:"avisos,omitempty"`
 }
 
 func (r *Resultado) etapa(nome, estado, detalhe string) {
@@ -152,6 +156,7 @@ func Executar(ctx context.Context, a Ambiente, o Opcoes) (*Resultado, error) {
 		}
 	}
 	// plugin
+	var pluginAtual string
 	switch {
 	case errors.Is(errPlugin, errNaoInstalado):
 		r.etapa("plugin", estadoPulou, errPlugin.Error())
@@ -164,6 +169,25 @@ func Executar(ctx context.Context, a Ambiente, o Opcoes) (*Resultado, error) {
 		} else {
 			r.etapa("plugin", estadoOK, RepoPlugin+" --ref "+o.Ref)
 			instalados = append(instalados, RotuloPlugin)
+			if p, perr := a.pluginRaiz(ctx); perr == nil {
+				pluginAtual = p
+			} else {
+				pluginAtual = plugin
+			}
+			// Mantém o caminho estável e atualiza links do PATH (layouts antigos ou numerados)
+			// antes de conferir as versões.
+			estavel, atualizados, lerr := a.sincronizarLinks(ctx, plugin, pluginAtual)
+			r.LinkEstavel = estavel
+			r.LinksAtualizados = atualizados
+			if lerr != nil {
+				r.etapa("link", estadoFalha, lerr.Error())
+			} else if estavel != "" {
+				det := estavel + " -> " + filepath.Join(pluginAtual, "bin", "orq")
+				if len(atualizados) > 0 {
+					det += " (atualizados: " + strings.Join(atualizados, ", ") + ")"
+				}
+				r.etapa("link", estadoOK, det)
+			}
 		}
 	}
 
@@ -187,6 +211,26 @@ func Executar(ctx context.Context, a Ambiente, o Opcoes) (*Resultado, error) {
 
 	// Daemon: só depois de os binários estarem no lugar, e só se um deles ficou novo.
 	a.reiniciarDaemon(ctx, r, o, depoisInstalar)
+
+	// Limpeza de instalações antigas do plugin que nenhum processo vivo nem o PATH usam.
+	if pluginAtual != "" {
+		removidas, preservadas, cerr := a.limparInstalacoesAntigas(ctx, pluginAtual)
+		r.InstalacoesRemovidas = removidas
+		r.InstalacoesPreservadas = preservadas
+		switch {
+		case cerr != nil:
+			r.Avisos = append(r.Avisos, cerr.Error())
+		case len(removidas) > 0 || len(preservadas) > 0:
+			var partes []string
+			if len(removidas) > 0 {
+				partes = append(partes, fmt.Sprintf("%d removida(s)", len(removidas)))
+			}
+			if len(preservadas) > 0 {
+				partes = append(partes, fmt.Sprintf("%d preservada(s) em uso", len(preservadas)))
+			}
+			r.etapa("limpeza", estadoOK, strings.Join(partes, ", "))
+		}
+	}
 
 	// Conferência final, com tudo o que existe agora.
 	r.Depois = a.Conhecidos(ctx)

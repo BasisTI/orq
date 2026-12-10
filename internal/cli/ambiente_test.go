@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/BasisTI/orq/internal/output"
 )
 
 // A regra de `herdr plugin config-dir orq` no Herdr 0.9.3, sem chamar o Herdr.
@@ -129,9 +131,14 @@ func TestDoctorOrigemEDaemonEShell(t *testing.T) {
 	delete(env, "ORQ_GLAB_BIN")
 	env["ORQ_GH_BIN"] = porVariavel
 
+	env["ORQ_DOCTOR_GITHUB_API"] = "http://127.0.0.1:1"
 	lerDoctor := func() map[string]Item {
 		var d Doctor
-		if err := json.Unmarshal([]byte(ok(t, env, "plugin", "doctor", "--config", cfg)), &d); err != nil {
+		r := rodar(t, env, "plugin", "doctor", "--config", cfg)
+		if r.code != 0 && r.code != output.ExitConflict {
+			t.Fatalf("doctor exit %d: %s", r.code, r.err)
+		}
+		if err := json.Unmarshal([]byte(r.out), &d); err != nil {
 			t.Fatal(err)
 		}
 		m := map[string]Item{}
