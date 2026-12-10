@@ -73,7 +73,7 @@ func (s *Servidor) agora() time.Time {
 func (s *Servidor) Handler() http.Handler {
 	if s.modelos == nil {
 		s.estatico = carregarEstaticos()
-		s.modelos = template.Must(template.New("").Funcs(template.FuncMap{"ver": s.estatico.versao, "md": RenderizarMarkdown}).ParseFS(modelosFS, "tmpl/*.html"))
+		s.modelos = template.Must(template.New("").Funcs(template.FuncMap{"ver": s.estatico.versao, "md": RenderizarMarkdown, "tipo": rotuloTipo, "estadoPend": seloEstadoPend}).ParseFS(modelosFS, "tmpl/*.html"))
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.inicio)
@@ -414,6 +414,7 @@ func (s *Servidor) mostrar(w http.ResponseWriter, r *http.Request, status int, m
 	}
 	s.completarOndas(ctx, ondas, p)
 	d.Contexto = contextoPendDe(p, ondas, tons)
+	d.Contexto.semDonoProprio(idDe(r))
 	if p.Estado == central.EstadoRespondida {
 		d.Trocar, d.TextoAtual = true, derefStr(p.Resposta)
 		if p.RespostaOpcao != nil {

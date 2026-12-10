@@ -49,11 +49,12 @@ func TestDesenvolvedorNaWebSoVeAsProprias(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("GET / = %d", code)
 	}
-	contem(t, html, "Onda de ana", `class="selo selo-neutro selo-dono"`)
-	naoContem(t, html, "Onda de Bia Lima", "filtro-dono", "projb")
+	contem(t, html, "Onda de ana")
+	// Só há ondas dela à vista: o selo de dono não se repete em cada linha (US #137).
+	naoContem(t, html, "Onda de Bia Lima", "filtro-dono", "projb", "selo-dono")
 	_, html = c.get("/pendencias")
 	contem(t, html, "pergunta de ana")
-	naoContem(t, html, "pergunta de Bia Lima", `name="usuario"`)
+	naoContem(t, html, "pergunta de Bia Lima", `name="usuario"`, "selo-dono")
 	for de, para := range map[string]string{"/?usuario=bia": "/", "/?usuario=ana": "/", "/pendencias?usuario=bia&projeto=proja": "/pendencias?projeto=proja"} {
 		w := c.f.faz(req{metodo: "GET", caminho: de})
 		if w.Code != http.StatusSeeOther || w.Header().Get("Location") != para {
@@ -83,6 +84,10 @@ func TestGerenteFiltraPorUsuario(t *testing.T) {
 	c.f.cookie = sessaoGerente(c, "gil")
 	_, html := c.get("/")
 	contem(t, html, "Onda de ana", "Onda de Bia Lima", `class="filtro-dono"`, `href="/?usuario=bia"`, `href="/" aria-current="true">todos`)
+	// Na visão de mais de uma pessoa, toda onda e toda pendência dizem de quem são.
+	contem(t, html, `title="dono da onda">ana</span>`, `title="dono da onda">Bia Lima</span>`)
+	_, pends := c.get("/pendencias")
+	contem(t, pends, `title="dono da onda">ana</span>`, `title="dono da onda">Bia Lima</span>`)
 	_, html = c.get("/?usuario=bia")
 	contem(t, html, "Onda de Bia Lima", `href="/?usuario=bia" aria-current="true">Bia Lima`, "<b>1</b> onda aberta")
 	naoContem(t, html, "Onda de ana")

@@ -1,6 +1,7 @@
 {{define "maq-estado"}}<span class="selo selo-{{if .Online}}ok{{else}}aviso{{end}}"{{if .MotivoDetalhe}} title="{{.MotivoDetalhe}}"{{end}}>{{if .Online}}online{{else}}offline{{if .Motivo}} · {{.Motivo}}{{end}}{{end}}</span>{{end}}
 
-{{define "maq-n"}}<span class="maq-n" id="maq-n"{{if .Oob}} hx-swap-oob="true"{{end}}>{{.Online}}/{{.Total}}</span>{{end}}
+{{/* A contagem do cabeçalho; com máquina offline leva o sinal de alerta (ícone e peso, não só cor). */}}
+{{define "maq-n"}}<span class="maq-n{{if lt .Online .Total}} maq-n-alerta{{end}}" id="maq-n"{{if .Oob}} hx-swap-oob="true"{{end}}>{{if lt .Online .Total}}{{template "ic" "alerta"}}{{end}}{{.Online}}/{{.Total}}</span>{{end}}
 
 {{define "maq-lista"}}<div id="maq-lista"{{if .Oob}} hx-swap-oob="true"{{end}}>{{range .Grupos}}{{if .Dono}}<p class="maq-dono">{{.Dono}}</p>{{end}}<ul class="maq-itens">{{range .Itens}}<li><span class="maq-nome">{{.Nome}}</span>{{template "maq-estado" .}}</li>{{end}}</ul>{{else}}<p class="vazio-linha">Nenhuma máquina registrada.</p>{{end}}</div>{{end}}
 
@@ -13,6 +14,11 @@
 <div class="maq-painel">{{template "maq-lista" .}}<p class="maq-mais"><a href="/maquinas"{{if .Atual}} aria-current="page"{{end}}>Ver e renomear</a></p></div></details>{{end}}
 
 {{define "selo-maquina"}}<span class="selo selo-{{if .Online}}ok{{else}}aviso{{end}} selo-maquina" title="{{if .MotivoDetalhe}}máquina onde a onda executa ({{.MotivoDetalhe}}){{else}}máquina onde a onda executa{{end}}">{{template "ic" "maquina"}}<i class="ponto-maq ponto-maq-{{if .Online}}on{{else}}off{{end}}" aria-hidden="true"></i>{{.Nome}} · {{if .Online}}online{{else}}offline{{if .Motivo}} · {{.Motivo}}{{end}}{{end}}</span>{{end}}
+
+{{/* O marcador compacto da máquina na barra da onda e da pendência: sem preenchimento, porque a linha
+     de situação e o cabeçalho já destacam a máquina offline. O selo inteiro (acima) fica no corpo da
+     pendência, na página dela e no diário da onda. */}}
+{{define "maq-marca"}}<span class="maq-marca{{if not .Online}} maq-marca-off{{end}}" title="máquina onde a onda executa: {{if .Online}}online{{else}}offline{{if .MotivoDetalhe}} ({{.MotivoDetalhe}}){{end}}{{end}}">{{template "ic" "maquina"}}<i class="ponto-maq ponto-maq-{{if .Online}}on{{else}}off{{end}}" aria-hidden="true"></i>{{.Nome}}{{if not .Online}} · offline{{end}}</span>{{end}}
 
 {{define "maquinas"}}{{template "topo" .}}
 <p class="voltar"><a href="/"><svg class="ic" aria-hidden="true"><use href="#i-voltar"/></svg>Central</a></p>

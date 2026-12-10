@@ -32,6 +32,25 @@ colors:
   tom-1: "#B7791F"
   tom-2: "#2F855A"
   tom-3: "#9B2C86"
+  tom-neutro: "#C8D3DF"
+  chip-0-fundo: "#EBF3FB"
+  chip-0-texto: "#1A4977"
+  chip-0-borda: "#C6DCF2"
+  chip-1-fundo: "#FBF3E4"
+  chip-1-texto: "#744A0B"
+  chip-1-borda: "#EBD4A7"
+  chip-2-fundo: "#E7F5EE"
+  chip-2-texto: "#165A38"
+  chip-2-borda: "#BEE2CE"
+  chip-3-fundo: "#F8EAF5"
+  chip-3-texto: "#6D1B5D"
+  chip-3-borda: "#E4C1DD"
+  limite-mr-fundo: "#EEEAF7"
+  limite-mr-texto: "#483182"
+  limite-mr-borda: "#D2C7EC"
+  limite-merge-fundo: "#E0EEF6"
+  limite-merge-texto: "#0A4F75"
+  limite-merge-borda: "#BCD9EA"
 typography:
   display:
     fontFamily: "Inter Tight, ui-sans-serif, system-ui, sans-serif"
@@ -98,7 +117,52 @@ components:
   onda:
     backgroundColor: "{colors.base-100}"
     rounded: "{rounded.box}"
-    padding: "0.85rem 0.9rem"
+    padding: "0.72rem 0.9rem"
+  onda-filete-0:
+    backgroundColor: "{colors.tom-0}"
+    width: "4px"
+  onda-filete-1:
+    backgroundColor: "{colors.tom-1}"
+    width: "4px"
+  onda-filete-2:
+    backgroundColor: "{colors.tom-2}"
+    width: "4px"
+  onda-filete-3:
+    backgroundColor: "{colors.tom-3}"
+    width: "4px"
+  onda-filete-neutro:
+    backgroundColor: "{colors.tom-neutro}"
+    width: "4px"
+  proj-chip-0:
+    backgroundColor: "{colors.chip-0-fundo}"
+    textColor: "{colors.chip-0-texto}"
+    rounded: "{rounded.pill}"
+    padding: "0.12rem 0.48rem"
+  proj-chip-1:
+    backgroundColor: "{colors.chip-1-fundo}"
+    textColor: "{colors.chip-1-texto}"
+    rounded: "{rounded.pill}"
+    padding: "0.12rem 0.48rem"
+  proj-chip-2:
+    backgroundColor: "{colors.chip-2-fundo}"
+    textColor: "{colors.chip-2-texto}"
+    rounded: "{rounded.pill}"
+    padding: "0.12rem 0.48rem"
+  proj-chip-3:
+    backgroundColor: "{colors.chip-3-fundo}"
+    textColor: "{colors.chip-3-texto}"
+    rounded: "{rounded.pill}"
+    padding: "0.12rem 0.48rem"
+  onda-lim-mr:
+    backgroundColor: "{colors.limite-mr-fundo}"
+    textColor: "{colors.limite-mr-texto}"
+    rounded: "{rounded.selector}"
+    padding: "0.08rem 0.48rem"
+  onda-lim-merge:
+    backgroundColor: "{colors.limite-merge-fundo}"
+    textColor: "{colors.limite-merge-texto}"
+    rounded: "{rounded.selector}"
+    padding: "0.08rem 0.48rem"
   selo:
     backgroundColor: "{colors.selo-neutro-fundo}"
     textColor: "{colors.texto-secundario}"
@@ -175,7 +239,8 @@ Paleta fria e sóbria: navy e azul-institucional para ação, âmbar-escuro para
 ### Tertiary (semânticas)
 - **Âmbar-escuro** (`warning`): "depende de você". Fundo do selo `aviso-forte` ("esperam você") e da contagem de aba com pendência; branco sobre ele: 5,78:1.
 - **Erro** (`error`), **Sucesso** (`success`), **Info** (`info`): vêm do tema; na tela aparecem através dos pares fundo pastel/texto escuro dos selos (`selo-*`), mais o ponto do agente.
-- **Tons de projeto** (`tom-0` a `tom-3`): quatro tons, só no ponto de 0,6rem ao lado do slug do projeto.
+- **Tons de projeto** (`tom-0` a `tom-3`, `--tom-0..3` no CSS): quatro tons, em três lugares e só neles: o ponto de 0,6rem ao lado do slug, o chip do projeto na barra da onda (`.proj-chip-0..3`: fundo pastel `chip-N-fundo`, texto `chip-N-texto` ≥ 7:1, filete `chip-N-borda`, pílula de 0.8rem em 700 com o ponto dentro) e o filete lateral de 4px do cartão da onda (US #137). `tom-neutro` (`#C8D3DF`) é o filete da onda sem projeto.
+- **Limite da onda** (`.onda-lim-merge`, `.onda-lim-mr`): pílula de cantos pequenos (0.78rem, 700) com o texto `até <limite> · <ordem>`; azul (`limite-merge-*`) quando a onda autoriza merge, lilás (`limite-mr-*`) quando para antes. O texto diz o limite; a cor só separa os dois casos.
 
 ### Neutral
 - **Fundo frio** (`base-200`): fundo da página e da meta da onda.
@@ -254,16 +319,16 @@ Lista horizontal rolável, sticky, fundo branco, filete inferior 1px. Item: 3rem
 Caixa branca de 1px: uma frase e uma lista em linha de fatos em 700, cada um com ícone e cor de texto escura (âmbar `#7A4D00` o primeiro, "N pendências esperam você" e é link; vermelho, azul e verde para pipeline, MR, ok). Se houver fonte vencida, uma segunda faixa, separada por filete, em âmbar com relógio: "Dados vencidos: ..."
 
 ### Barra de onda
-`<details>` branco, 1px, 0.5rem. A barra fechada diz tudo: chevron, `#id` (esmaecido) e título (Inter Tight 700, trunca em 3 linhas no celular e 2 a partir de 760px), coordenador e projetos (ponto + slug), `até <limite> · <ordem>`, progresso `n/total` com barra de 4.5rem em primary, e os selos de sinal em fim de linha. Aberta: título inteiro, borda azulada, corpo com uma meta em `base-200` (diário em link) e a lista de US.
+`<details>` branco, 1px, 0.5rem, com **filete lateral esquerdo de 4px no tom do primeiro projeto listado** (`tom-0..3`, o mesmo do chip; `tom-neutro` sem projeto). O filete é do projeto, nunca do estado: a classe `.onda-tom-N` mora no `<summary>`, que o `/vivo` troca por oob, e o cartão a lê por `:has()`. A barra fechada diz tudo, em duas faixas: no topo (`.onda-topo`, fundo `#F4F7FB`), `#id`, chips de projeto, dono (só quando há onda de outra pessoa à vista), máquina (marcador compacto `.maq-marca`: ícone, ponto e nome, sem preenchimento; offline vem escrito em âmbar-escuro 700 e o motivo vai no `title`) e a pílula do limite (`.onda-lim-*`); no corpo (`.onda-principal`), chevron, título (Inter Tight 700, trunca em 3 linhas no celular e 2 a partir de 760px), coordenador e modelo, progresso `n/total US` com barra, e os selos de sinal em fim de linha. Aberta: título inteiro, borda azulada (o filete segue no tom do projeto), corpo com uma meta em `base-200` (data de criação, épicos e diário em link; o coordenador não se repete) e a lista de US.
 
 ### Linha de US
-`<details>` sem caixa, separada por filete. Resumo: chevron, id e título (2 linhas), selos de status/Taiga e estado do agente, MRs em resumo, contagem de "espera você". Corpo em fundo `base-200` 35%, filete tracejado em cima, `dl` de fatos (No Taiga com link externo, agente, dependências em `.dep`), seção de MRs e de pendências.
+`<details>` sem caixa, separada por filete. Resumo: chevron, id e título (2 linhas), selos de status/Taiga e estado do agente, MRs em resumo, contagem de "espera você". Dado velho na barra (agente, spec) vira **um** selo `vencido` por US; o corpo diz qual dado é. Corpo em fundo `base-200` 35%, filete tracejado em cima, `dl` de fatos (No Taiga com link externo, agente, dependências em `.dep`), seção de MRs e de pendências.
 
 ### MR
 Linha dentro da US: link em 700 (`projeto!N`, caminho em 400) e um bloco de selos em par rótulo/valor: estado (`draft`, `aberta`, `pronta`, `mesclada`, `fechada`, `sem estado`), pipeline, aprovação, `vencido` e "consulta extra falhou". Em onda `até merge`, MR pronta aparece "MR espera merge"; nas demais, "MR pronta" (o merge não está autorizado).
 
 ### Pendência
-`<details>` com resumo em seis colunas (chave `TG-78 P1`, tipo, idade, título 1 linha, estado). Aberta, o título fica em 700 e o corpo (`max-width` 62rem) traz o markdown do contexto (`max-width` 70ch), a recomendação, as opções e o formulário.
+`<details>` com resumo em seis colunas (chave `TG-78 P1`, tipo, idade, título 1 linha, estado). O tipo sai acentuado (`dúvida`, `autorização`, `decisão`, `validação`); o código sem acento fica no estado e na API. Na aba Pendências, a linha de contexto traz projeto, onda, dono (só com pendência de outra pessoa à vista) e o marcador compacto da máquina. Aberta, o título fica em 700 e o corpo (`max-width` 62rem) traz o markdown do contexto (`max-width` 70ch), a recomendação, as opções e o formulário.
 - **Opções:** cartões de rádio (`.opcao`), 1px `base-300`, `min-height` 3rem; título em 700, descrição em texto secundário; marcada: borda e anel primary e fundo `#EEF3FA`; foco-visível: anel laranja-texto. Rádio obrigatório quando há opções; comentário obrigatório quando não há.
 - **Resposta:** textarea com rótulo em 700, botão primário "Enviar resposta" navy-azul (2.75rem), link direto à página `/p/...` ao lado.
 - **Estados:** `aberta` (selo âmbar "espera você"); `respondida` (linha verde com ícone "Respondida por ... com a opção ...", comentário em citação com filete, botão de trocar a resposta, pisca verde ao chegar); `sem detalhe` (faixa âmbar clara com ícone: o arquivo da pendência não tem corpo para mostrar).
@@ -284,7 +349,7 @@ Aba Pendências: três `select` (Projeto, Coordenador, Onda), rótulo 0.88rem em
 Faixa navy flutuante, centro inferior, `max-width` `min(92vw, 28rem)`, texto branco com ícone, `role="status"`: "Resposta enviada: TG-78 P1. O coordenador é avisado." Sobe em 200ms; some sem JS.
 
 ### Coluna lateral
-Visível ≥1280px, sticky. Dois blocos brancos de 1px: "Idade dos dados" (fonte em 700, idade, selo `em dia` ou `vencido`: herdr, mr, taiga) e a legenda dos selos (selo + descrição em texto secundário), com nota esmaecida.
+Visível ≥1280px, sticky. Dois blocos brancos de 1px: "Idade dos dados" (fonte em 700, idade, selo `em dia` ou `vencido`: herdr, mr, taiga) e "Como ler", um `<details>` **recolhido por padrão** (resumo de 2.75rem com chevron) com a legenda só dos selos da tela em que se está (os de MR ficam fora da aba Pendências) e a nota esmaecida. O `/vivo` não toca na legenda. Notas e descrições usam `text-wrap: pretty`.
 
 ### Diário
 Lista branca de 1px (`ol` sem marcador), um evento por linha: quando (esmaecido, 5.5rem), tipo (700) e detalhe; a partir de 760px, três colunas. Paginador abaixo. Nada de pane.
@@ -298,6 +363,9 @@ Lista branca de 1px (`ol` sem marcador), um evento por linha: quando (esmaecido,
 
 ### Do:
 - **Do** manter o estado inteiro na barra da onda fechada; o que depende da pessoa sobe para a frente.
+- **Do** colorir o filete lateral de 4px do cartão da onda com o tom do primeiro projeto listado (`tom-0..3`, o mesmo do ponto e do chip `.proj-chip-0..3`); sem projeto, `tom-neutro`.
+- **Do** marcar o limite da onda com `.onda-lim-merge` (azul, autoriza merge) ou `.onda-lim-mr` (lilás, para antes do merge), sempre com o texto `até …`.
+- **Do** calar o que se repete em toda linha: selo de dono só com onda de outra pessoa à vista, máquina como marcador compacto na barra, um `vencido` por US, legenda `Como ler` recolhida e só com os selos da tela.
 - **Do** usar selo com texto (e ícone, quando cabe) para todo estado; tracejado para desconhecido e sem estado; relógio e "vencido" para dado velho.
 - **Do** usar o mesmo vocabulário em todo lugar: "pipeline falhou", "MR pronta", "esperam você".
 - **Do** ordenar as ondas por atenção e dizê-lo numa nota; estados do agente em português com o código no `title`.
@@ -312,7 +380,8 @@ Lista branca de 1px (`ol` sem marcador), um evento por linha: quando (esmaecido,
 - **Don't** usar kicker/eyebrow acima de títulos.
 - **Don't** usar sombra ou gradiente decorativos; a sombra do toast é a única, por flutuar.
 - **Don't** usar fonte do sistema como voz de título.
-- **Don't** transmitir estado só por cor, nem usar a cor do projeto fora do ponto, nem passar de 4 tons.
+- **Don't** transmitir estado só por cor, nem usar a cor do projeto fora do ponto, do chip e do filete lateral da onda, nem passar de 4 tons.
+- **Don't** pôr estado no filete lateral da onda: ele é do projeto; o estado vai nos selos de sinal.
 - **Don't** usar texto laranja `#F68B1F` nem esmaecer texto abaixo de 70%.
 - **Don't** mostrar nome, pane ou workspace do Herdr; **don't** mostrar dado vencido como atual.
 - **Don't** pôr o banner em tela com dados, nem o banner escuro; **don't** pôr cartão (nem o creme) atrás do banner.
@@ -320,7 +389,7 @@ Lista branca de 1px (`ol` sem marcador), um evento por linha: quando (esmaecido,
 
 ## Decisões de produto que viraram regra visual
 
-Confirmadas pela pessoa: ondas ordenadas por atenção (3 pendência esperando, 2 pipeline falhou, 1 MR pronta, 0 o resto); a respondida sai de "esperam você" mas segura o `concluída`; estados do agente em português com o código no `title`; cor por projeto só no ponto, em 4 tons; só tema claro; estrutura em abas (Todos, projetos, Pendências) com accordion de onda e de US e a pendência respondida nos dois lugares; filtros em cascata.
+Confirmadas pela pessoa: ondas ordenadas por atenção (3 pendência esperando, 2 pipeline falhou, 1 MR pronta, 0 o resto); a respondida sai de "esperam você" mas segura o `concluída`; estados do agente em português com o código no `title`; cor por projeto em 4 tons, no ponto, no chip e no filete lateral do cartão da onda (decisão de 2026-12-09, US #137; antes, só no ponto); só tema claro; estrutura em abas (Todos, projetos, Pendências) com accordion de onda e de US e a pendência respondida nos dois lugares; filtros em cascata.
 
 ## Resolvido na implementação (story #23)
 

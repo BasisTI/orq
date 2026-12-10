@@ -96,7 +96,7 @@ func (s *Servidor) pendencias(w http.ResponseWriter, r *http.Request) {
 	}
 	ondas := infosOndasDe(snap)
 	s.completarOndas(r.Context(), ondas, snap.PendenciasAbertas...)
-	v := vistaPendenciasComOndas(snap, s.agora(), filtroDe(r.URL.Query()), ehGerente(r), ondas)
+	v := vistaPendenciasComOndas(snap, s.agora(), filtroDe(r.URL.Query(), idDe(r)), ehGerente(r), ondas)
 	w.Header().Add("Vary", "HX-Request, HX-History-Restore-Request")
 	if !ehFragmento(r) {
 		// Valor impossível na URL (onda encerrada, link velho, endereço à mão): a lista abre sem ele.
@@ -124,8 +124,8 @@ func (s *Servidor) pendencias(w http.ResponseWriter, r *http.Request) {
 // vivoPendencias é o /vivo da aba Pendências (spec §6): só as contagens das abas, a idade dos
 // dados e, se a lista é a que a página tem, os contadores dos grupos. Se a lista mudou (pendência
 // nova, resolvida, onda nova), nada é inserido nem movido: a resposta traz o aviso.
-func (s *Servidor) vivoPendencias(w http.ResponseWriter, snap central.Snapshot, q url.Values, aba AbaAtual, gerente bool) {
-	v := vistaPendencias(snap, s.agora(), filtroDe(aba.Query), gerente)
+func (s *Servidor) vivoPendencias(w http.ResponseWriter, snap central.Snapshot, q url.Values, aba AbaAtual, gerente bool, eu string) {
+	v := vistaPendencias(snap, s.agora(), filtroDe(aba.Query, eu), gerente)
 	abas := conjunto(q.Get("a"))
 	var as []Aba
 	for _, a := range v.Abas {
@@ -235,6 +235,7 @@ func (s *Servidor) corpo(w http.ResponseWriter, r *http.Request) {
 	}
 	s.completarOndas(r.Context(), ondas, p)
 	d.Contexto = contextoPendDe(p, ondas, tons)
+	d.Contexto.semDonoProprio(idDe(r))
 	d.Spec, d.TemSpec = s.specDaValidacao(r, ref, p)
 	if d.TemSpec {
 		d.Spec.ID = "spec-" + ref.US.Projeto + "-" + strconv.Itoa(ref.US.Ref) + "-" + strconv.Itoa(ref.Numero)
@@ -283,10 +284,11 @@ func (s *Servidor) respostaFragmento(w http.ResponseWriter, r *http.Request, p c
 			ondas := map[int64]infoOnda{}
 			s.completarOndas(r.Context(), ondas, p)
 			d.Item.Contexto = contextoPendDe(p, ondas, nil)
+			d.Item.Contexto.semDonoProprio(idDe(r))
 		}
 	case aba.Tipo == abaDeTodos || aba.Tipo == abaDeProjeto:
 		// Contagem do servidor, idempotente: serve também à troca de resposta.
-		c := vistaCentral(snap, agora, filtroDaAba(aba, ehGerente(r)))
+		c := vistaCentral(snap, agora, filtroDaAba(aba, r))
 		d.AbaPend = abaPendencias(c.Abas)
 		c.Situacao.Oob = true
 		d.Situacao = &c.Situacao
@@ -308,7 +310,9 @@ func (s *Servidor) respostaFragmento(w http.ResponseWriter, r *http.Request, p c
 		ondas := infosOndasDe(snap)
 		s.completarOndas(r.Context(), ondas, p)
 		d.Item.Contexto = contextoPendDe(p, ondas, tonsDe(snap))
-		v := vistaPendenciasComOndas(snap, agora, filtroDe(aba.Query), ehGerente(r), ondas)
+		v := vistaPendenciasComOndas(snap, agora, filtroDe(aba.Query, idDe(r)), ehGerente(r), ondas)
+		// O item respondido segue a regra da lista em que ele entra: com dono só se ela tem o de outra pessoa.
+		soDonosDeOutros(idDe(r), v.Esperam, v.Respondidas, []PendItem{d.Item})
 		d.AbaPend = abaPendencias(v.Abas)
 		// Quem decide se o item muda de grupo é a página que fez o pedido (a composição que ela
 		// mandou), não o banco: a versão da resposta não diz em que grupo o item está na tela.

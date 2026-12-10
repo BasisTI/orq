@@ -1,18 +1,18 @@
 {{define "detalhe"}}{{template "topo" .}}
 <p class="voltar"><a href="/pendencias"><svg class="ic" aria-hidden="true"><use href="#i-voltar"/></svg>Pendências</a></p>
 <h1 class="t-pagina">{{.P.Texto}}</h1>
-<p class="selos"><strong>{{.P.ID}}</strong> <span class="selo selo-tipo">{{.P.Tipo}}</span> <span class="selo selo-{{.P.Estado}}">{{.P.Estado}}</span>{{if .P.SemCoordenador}} <span class="selo selo-aviso">sem coordenador</span>{{end}}</p>
+<p class="selos"><strong>{{.P.ID}}</strong> <span class="selo selo-tipo">{{tipo .P.Tipo}}</span> {{template "sel" (estadoPend .P.Estado)}}{{if .P.SemCoordenador}} <span class="selo selo-aviso">sem coordenador</span>{{end}}</p>
 {{if .Registrada}}<p class="aviso ok" role="status">Resposta registrada.</p>{{end}}
 <dl class="p-meta p-meta-dl">
 {{with .Contexto}}<dt>Projeto</dt><dd>{{template "proj" .Projeto}}</dd>{{end}}
-<dt>US</dt><dd>{{if .TaigaURL}}<a href="{{.TaigaURL}}" rel="noopener noreferrer">{{.USID}}</a>{{else}}{{.USID}}{{end}}{{if .TaigaTitulo}} · {{.TaigaTitulo}}{{end}}</dd>
+<dt>US</dt><dd>{{if .TaigaURL}}<a href="{{.TaigaURL}}" target="_blank" rel="noopener noreferrer">{{.USID}}<svg class="ic ic-p" aria-hidden="true"><use href="#i-externo"/></svg></a>{{else}}{{.USID}}{{end}}{{if .TaigaTitulo}} · {{.TaigaTitulo}}{{end}}</dd>
 {{with .Contexto}}{{if .OndaID}}<dt>Onda</dt><dd><a class="pend-onda" href="{{.OndaHref}}">#{{.OndaID}}{{if .OndaTitulo}} · {{.OndaTitulo}}{{end}}</a></dd>{{end}}
 {{if .Dono}}<dt>Usuário</dt><dd><span class="selo selo-neutro selo-dono">{{.Dono}}</span></dd>{{end}}
 {{with .Maquina}}<dt>Máquina</dt><dd>{{template "selo-maquina" .}}</dd>{{end}}{{end}}
 <dt>Coordenador</dt><dd>{{.P.Coordenador}}</dd>
 {{if .P.Autor}}<dt>Autor</dt><dd>{{.P.Autor}}</dd>{{end}}
 <dt>Aberta em</dt><dd>{{.Aberta}}</dd>
-{{if .MRs}}<dt>MRs</dt><dd>{{range .MRs}}<a href="{{.URL}}" rel="noopener noreferrer">{{.Rotulo}}</a>{{if .Estado}} <span class="selo selo-tipo">{{.Estado}}</span>{{end}}{{if .Precondicao}} <span class="selo selo-aviso">com pré-condição</span> <span class="apagado">{{.Precondicao}}</span>{{end}}<br>{{end}}</dd>{{end}}
+{{if .MRs}}<dt>MRs</dt><dd>{{range .MRs}}<a href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.Rotulo}}<svg class="ic ic-p" aria-hidden="true"><use href="#i-externo"/></svg></a>{{if .Estado}} <span class="selo selo-tipo">{{.Estado}}</span>{{end}}{{if .Precondicao}} <span class="selo selo-aviso">com pré-condição</span> <span class="apagado">{{.Precondicao}}</span>{{end}}<br>{{end}}</dd>{{end}}
 </dl>
 {{if .P.ArquivoAlterado}}<p class="aviso">O arquivo de origem mudou depois do registro. Esta página mostra o que foi registrado.</p>{{end}}
 

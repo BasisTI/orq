@@ -60,9 +60,9 @@
       "name": "Barra de onda",
       "kind": "card",
       "refersTo": "onda",
-      "description": "Accordion fechado que carrega o estado inteiro: título, coordenador, limite, progresso e sinais.",
-      "html": "<div class=\"ds-onda\"><span class=\"ds-onda-id\">#61</span> <b class=\"ds-onda-nome\">Migrar o catálogo para o novo esquema</b><div class=\"ds-onda-meta\">até merge · estrita · 3/5</div></div>",
-      "css": ".ds-onda{background:#fff;border:1px solid #D3DAE2;border-radius:.5rem;padding:.85rem .9rem;font-family:Carlito,Calibri,sans-serif;color:#1B2A38}.ds-onda:hover{background:#F5F7FA}.ds-onda-id{font-family:'Inter Tight',system-ui,sans-serif;color:rgba(27,42,56,.7)}.ds-onda-nome{font-family:'Inter Tight',system-ui,sans-serif;font-size:1.05rem;line-height:1.25;color:#071A2E;letter-spacing:-.01em}.ds-onda-meta{font-size:.9rem;color:#2B3A48;margin-top:.5rem}"
+      "description": "Accordion fechado que carrega o estado inteiro: título, coordenador, limite, progresso e sinais. O filete lateral de 4px leva o tom do primeiro projeto (o mesmo do chip); o estado vai nos selos.",
+      "html": "<div class=\"ds-onda\"><span class=\"ds-onda-id\">#61</span> <span class=\"ds-chip\"><i></i>catalogo</span> <span class=\"ds-lim\">até merge · estrita</span><br><b class=\"ds-onda-nome\">Migrar o catálogo para o novo esquema</b><div class=\"ds-onda-meta\">3/5 US</div></div>",
+      "css": ".ds-onda{background:#fff;border:1px solid #D3DAE2;border-left:4px solid #2B6CB0;border-radius:.5rem;padding:.85rem .9rem;font-family:Carlito,Calibri,sans-serif;color:#1B2A38}.ds-onda:hover{background:#F5F7FA}.ds-onda-id{font-family:'Inter Tight',system-ui,sans-serif;color:rgba(27,42,56,.7)}.ds-onda-nome{font-family:'Inter Tight',system-ui,sans-serif;font-size:1.05rem;line-height:1.25;color:#071A2E;letter-spacing:-.01em}.ds-onda-meta{font-size:.9rem;color:#2B3A48;margin-top:.5rem}.ds-chip{display:inline-flex;align-items:center;gap:.32rem;padding:.12rem .48rem;border-radius:9999px;font-size:.8rem;font-weight:700;background:#EBF3FB;color:#1A4977;border:1px solid #C6DCF2}.ds-chip i{width:.6rem;height:.6rem;border-radius:9999px;background:#2B6CB0}.ds-lim{display:inline-flex;padding:.08rem .48rem;border-radius:.25rem;font-size:.78rem;font-weight:700;background:#E0EEF6;color:#0A4F75;border:1px solid #BCD9EA}"
     },
     {
       "name": "Opção de resposta",

@@ -17,19 +17,49 @@ import (
 )
 
 // PendContexto identifica a origem de uma pendência: projeto (com tom), onda (#ID, título e link),
-// usuário/dono e máquina (quando disponíveis no snapshot).
+// usuário/dono e máquina (quando disponíveis no snapshot). Dono fica vazio quando a onda é de quem
+// pede e não há pendência de outra pessoa à vista (semDonoProprio, soDonosDeOutros).
 type PendContexto struct {
 	Projeto    ProjetoTag
 	OndaID     int64
 	OndaHref   string
 	OndaTitulo string
 	Dono       string
+	donoID     string
 	Maquina    *MaqVista
+}
+
+// semDonoProprio tira o selo de dono da pendência que é de quem pede: fora de uma lista, ele só
+// informa quando a onda é de outra pessoa.
+func (c *PendContexto) semDonoProprio(eu string) {
+	if c != nil && c.donoID == eu {
+		c.Dono = ""
+	}
+}
+
+// soDonosDeOutros tira o selo de dono de todos os itens quando nenhum é de outra pessoa (a visão
+// de um operador só); com alguém mais na lista, todos o mantêm. Sem eu, todo dono é outra pessoa.
+func soDonosDeOutros(eu string, grupos ...[]PendItem) {
+	for _, g := range grupos {
+		for _, it := range g {
+			if c := it.Contexto; c != nil && c.donoID != "" && c.donoID != eu {
+				return
+			}
+		}
+	}
+	for _, g := range grupos {
+		for _, it := range g {
+			if it.Contexto != nil {
+				it.Contexto.Dono = ""
+			}
+		}
+	}
 }
 
 type infoOnda struct {
 	titulo  string
 	dono    string
+	donoID  string
 	maquina *MaqVista
 }
 
@@ -37,6 +67,7 @@ func infoOndaDe(o central.Onda) infoOnda {
 	return infoOnda{
 		titulo:  o.Titulo,
 		dono:    nomeDono(o.Dono),
+		donoID:  nomeDonoID(o.Dono),
 		maquina: maqDaOnda(o),
 	}
 }
@@ -62,7 +93,7 @@ func contextoPendDe(p central.Pendencia, ondas map[int64]infoOnda, tons map[stri
 	}
 	if info, ok := ondas[p.OndaID]; ok {
 		ctx.OndaTitulo = info.titulo
-		ctx.Dono = info.dono
+		ctx.Dono, ctx.donoID = info.dono, info.donoID
 		ctx.Maquina = info.maquina
 	}
 	return ctx
@@ -94,6 +125,28 @@ type PendMuda struct {
 
 var iconesTipo = map[string]string{"decisao": "decisao", "autorizacao": "autoriza", "duvida": "duvida", "validacao": "autoriza"}
 
+// rotulosTipo é o tipo da pendência como a pessoa o lê; o código (sem acento) fica no estado e na API.
+var rotulosTipo = map[string]string{"decisao": "decisão", "autorizacao": "autorização", "duvida": "dúvida", "validacao": "validação"}
+
+// rotuloTipo escreve o tipo da pendência em português; o tipo que esta versão não conhece sai como veio.
+func rotuloTipo(tipo string) string {
+	if r, ok := rotulosTipo[tipo]; ok {
+		return r
+	}
+	return tipo
+}
+
+// seloEstadoPend é o selo do estado da pendência na página dela: o mesmo vocabulário da Central.
+func seloEstadoPend(estado string) Selo {
+	switch estado {
+	case central.EstadoAberta:
+		return Selo{Cls: "aviso-forte", Texto: "espera você", Icone: "user"}
+	case central.EstadoRespondida:
+		return Selo{Cls: "ok", Texto: "respondida", Icone: "check"}
+	}
+	return Selo{Cls: "apagado", Texto: estado}
+}
+
 // pendItemDe monta o item do resumo de uma pendência do snapshot. Não lê relógio: recebe agora.
 func pendItemDe(p central.Pendencia, agora time.Time) PendItem {
 	u := p.RefUS()
@@ -101,16 +154,18 @@ func pendItemDe(p central.Pendencia, agora time.Time) PendItem {
 	return PendItem{
 		Anchor: "pend-" + u.Projeto + "-" + strconv.Itoa(u.Ref) + "-" + strconv.Itoa(p.Numero),
 		ID:     p.ID, Href: href, CorpoHref: href + "/corpo",
-		Tipo: p.Tipo, Icone: iconesTipo[p.Tipo], Titulo: p.Texto, Idade: central.Idade(p.AbertaEm, agora),
+		Tipo: rotuloTipo(p.Tipo), Icone: iconesTipo[p.Tipo], Titulo: p.Texto, Idade: central.Idade(p.AbertaEm, agora),
 		Estado: p.Estado, Respondida: p.Estado == central.EstadoRespondida,
 		SemDetalhe: !p.TemDetalhe && p.Tipo != "validacao", SemCoordenador: p.SemCoordenador,
 	}
 }
 
 // FiltroPend são os filtros da aba Pendências, como vieram da URL ou, depois de opcoesCascata, já
-// normalizados. Usuario (o dono da onda) só vale para o Gerente.
+// normalizados. Usuario (o dono da onda) só vale para o Gerente. Eu é quem pede (o id) e não é
+// filtro nem vai à URL: decide se o selo de dono aparece.
 type FiltroPend struct {
 	Usuario, Projeto, Coord, Onda string
+	Eu                            string
 }
 
 // Query é a query canônica do filtro (só o que não está em "todos", sempre na mesma ordem).
@@ -223,7 +278,7 @@ func opcoesCascata(snap central.Snapshot, f FiltroPend, gerente bool) Cascata {
 		// Quem não tem o filtro perde só ele; os outros continuam valendo sobre as próprias ondas.
 		f.Usuario, c.Normalizado = "", true
 	case !temDono(donos, f.Usuario):
-		f, c.Normalizado = FiltroPend{}, true
+		f, c.Normalizado = FiltroPend{Eu: f.Eu}, true
 	}
 	if gerente {
 		for _, u := range donos {
@@ -319,6 +374,16 @@ type Pendencias struct {
 	Igual bool
 }
 
+// Legenda são os selos que a aba Pendências pode mostrar; os de MR ficam na Central.
+func (p Pendencias) Legenda() []LegendaItem {
+	return []LegendaItem{
+		{Selo{Cls: "ok", Texto: "respondida", Icone: "check"}, "continua aberta até o coordenador ler a resposta e resolver"},
+		{Selo{Cls: "aviso", Texto: "sem coordenador"}, "a resposta não foi entregue: o coordenador não existe mais"},
+		{Selo{Cls: "apagado", Texto: "[sem detalhe]"}, "pendência antiga, só com o título"},
+		legendaVencido,
+	}
+}
+
 // NEsp e NResp são as contagens dos dois grupos.
 func (p Pendencias) NEsp() int  { return len(p.Esperam) }
 func (p Pendencias) NResp() int { return len(p.Respondidas) }
@@ -372,6 +437,7 @@ func vistaPendenciasComOndas(snap central.Snapshot, agora time.Time, f FiltroPen
 		it.Contexto = contextoPendDe(pe, ondas, tons)
 		p.Respondidas = append(p.Respondidas, it)
 	}
+	soDonosDeOutros(f.Eu, p.Esperam, p.Respondidas)
 	p.Fontes = fontesDe(snap, agora)
 	p.Hash = hashPendencias(p)
 	return p

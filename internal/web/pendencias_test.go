@@ -633,7 +633,8 @@ func TestPendenciasContextoListaDetalhesEOOB(t *testing.T) {
 	idOn := strconv.FormatInt(on.onda.ID, 10)
 	idOff := strconv.FormatInt(off.onda.ID, 10)
 
-	// 1. Lista /pendencias exibe projeto, #ID da onda (linkável), usuário/dono e máquina.
+	// 1. Lista /pendencias exibe projeto, #ID da onda (linkável) e máquina (marcador compacto). O dono
+	// não aparece: todas as pendências são de quem está logado (US #137).
 	code, html := c.get("/pendencias")
 	if code != 200 {
 		t.Fatalf("GET /pendencias = %d", code)
@@ -643,12 +644,12 @@ func TestPendenciasContextoListaDetalhesEOOB(t *testing.T) {
 		`class="pend-ctx"`,
 		`<span class="proj"><i class="tom tom-`, `catalogo</span>`,
 		`<a class="pend-onda" href="/onda/`+idOn+`" title="Onda em desk-ana">#`+idOn+`</a>`,
-		`<span class="selo selo-neutro selo-dono" title="dono da onda">ana</span>`,
-		`desk-ana · online`,
+		`<span class="maq-marca" title="máquina onde a onda executa: online">`, `desk-ana</span>`,
 		`nuvem</span>`,
 		`<a class="pend-onda" href="/onda/`+idOff+`" title="Onda em note-ana">#`+idOff+`</a>`,
-		`note-ana · offline`,
+		`note-ana · offline</span>`,
 	)
+	naoContem(t, html, "selo-dono", "selo-maquina")
 
 	// 2. Card expandido (/p/<proj>/<ref>/<n>/corpo) exibe projeto, US (TG-<ref>), #ID + título da onda, dono e máquina.
 	w := c.f.hx("GET", "/p/catalogo/410/1/corpo", "/pendencias", "")
@@ -660,9 +661,9 @@ func TestPendenciasContextoListaDetalhesEOOB(t *testing.T) {
 		`catalogo</span>`,
 		`<span class="pend-meta-us">TG-410</span>`,
 		`<a class="pend-onda" href="/onda/`+idOn+`">#`+idOn+` · Onda em desk-ana</a>`,
-		`>ana</span>`,
 		`desk-ana · online`,
 	)
+	naoContem(t, corpo(w), "selo-dono")
 
 	// 3. Página de detalhes (/p/<proj>/<ref>/<n>) exibe projeto, US (TG-<ref>), #ID + título da onda, dono e máquina.
 	code, det := c.get("/p/nuvem/82/1")
@@ -674,9 +675,9 @@ func TestPendenciasContextoListaDetalhesEOOB(t *testing.T) {
 		`<dt>Projeto</dt><dd><span class="proj">`, `nuvem</span>`,
 		`<dt>US</dt><dd>`, `TG-82`,
 		`<dt>Onda</dt><dd><a class="pend-onda" href="/onda/`+idOff+`">#`+idOff+` · Onda em note-ana</a></dd>`,
-		`<dt>Usuário</dt><dd><span class="selo selo-neutro selo-dono">ana</span></dd>`,
 		`<dt>Máquina</dt><dd>`, `note-ana · offline`,
 	)
+	naoContem(t, det, "<dt>Usuário</dt>", "selo-dono")
 
 	// 4. Resposta via POST com HX-Request em /pendencias move o item por OOB preservando contexto.
 	q := queryDaPagina(t, c, "/pendencias")
@@ -689,9 +690,9 @@ func TestPendenciasContextoListaDetalhesEOOB(t *testing.T) {
 		`class="pend-sum pend-sum-ctx"`,
 		`catalogo</span>`,
 		`<a class="pend-onda" href="/onda/`+idOn+`" title="Onda em desk-ana">#`+idOn+`</a>`,
-		`>ana</span>`,
-		`desk-ana · online`,
+		`desk-ana</span>`,
 	)
+	naoContem(t, corpo(w), "selo-dono")
 
 	// 5. /vivo na aba /pendencias mantém a lista sem aviso quando composição bate.
 	q2 := queryDaPagina(t, c, "/pendencias")
@@ -753,9 +754,9 @@ func TestPendenciaEmOndaEncerradaSemSnapshotCompleto(t *testing.T) {
 	contem(t, html,
 		`faturamento</span>`,
 		`<a class="pend-onda" href="/onda/`+idEnc+`" title="Onda em desk-enc">#`+idEnc+`</a>`,
-		`<span class="selo selo-neutro selo-dono" title="dono da onda">ana</span>`,
-		`desk-enc · online`,
+		`desk-enc</span>`,
 	)
+	naoContem(t, html, "selo-dono")
 	if espia.verOndaChamadas != 1 {
 		t.Errorf("GET /pendencias chamou VerOnda %d vezes, quer 1 (deduplicado)", espia.verOndaChamadas)
 	}
@@ -770,9 +771,9 @@ func TestPendenciaEmOndaEncerradaSemSnapshotCompleto(t *testing.T) {
 		`faturamento</span>`,
 		`<span class="pend-meta-us">TG-99</span>`,
 		`<a class="pend-onda" href="/onda/`+idEnc+`">#`+idEnc+` · Onda em desk-enc</a>`,
-		`>ana</span>`,
 		`desk-enc · online`,
 	)
+	naoContem(t, corpo(w), "selo-dono")
 	if espia.verOndaChamadas != 1 {
 		t.Errorf("GET corpo chamou VerOnda %d vezes, quer 1", espia.verOndaChamadas)
 	}
@@ -787,9 +788,9 @@ func TestPendenciaEmOndaEncerradaSemSnapshotCompleto(t *testing.T) {
 		`faturamento</span>`,
 		`TG-99`,
 		`<dt>Onda</dt><dd><a class="pend-onda" href="/onda/`+idEnc+`">#`+idEnc+` · Onda em desk-enc</a></dd>`,
-		`<dt>Usuário</dt><dd><span class="selo selo-neutro selo-dono">ana</span></dd>`,
 		`<dt>Máquina</dt><dd>`, `desk-enc · online`,
 	)
+	naoContem(t, det, "<dt>Usuário</dt>", "selo-dono")
 	if espia.snapAbertas != 1 {
 		t.Errorf("GET detalhe chamou Snapshot(false) %d vezes, quer 1", espia.snapAbertas)
 	}
@@ -808,9 +809,9 @@ func TestPendenciaEmOndaEncerradaSemSnapshotCompleto(t *testing.T) {
 		`hx-swap-oob="afterbegin:#lista-resp"`,
 		`faturamento</span>`,
 		`<a class="pend-onda" href="/onda/`+idEnc+`" title="Onda em desk-enc">#`+idEnc+`</a>`,
-		`>ana</span>`,
-		`desk-enc · online`,
+		`desk-enc</span>`,
 	)
+	naoContem(t, corpo(w), "selo-dono")
 	if espia.verOndaChamadas != 1 {
 		t.Errorf("POST responder chamou VerOnda %d vezes, quer 1", espia.verOndaChamadas)
 	}
@@ -825,7 +826,7 @@ func TestPendenciaEmOndaEncerradaSemSnapshotCompleto(t *testing.T) {
 		`class="pend-sum pend-sum-ctx"`,
 		`faturamento</span>`,
 		`<a class="pend-onda" href="/onda/`+idEnc+`" title="Onda em desk-enc">#`+idEnc+`</a>`,
-		`>ana</span>`,
-		`desk-enc · online`,
+		`desk-enc</span>`,
 	)
+	naoContem(t, corpo(w), "selo-dono")
 }

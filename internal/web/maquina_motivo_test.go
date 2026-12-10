@@ -64,10 +64,10 @@ func TestMotivoOfflineAPIDesatualizadaETimeoutNaWeb(t *testing.T) {
 
 	motivoAPI := fmt.Sprintf("API v%d ≠ v%d", versaoAntiga, api.Versao)
 
-	// Na Central (/), ambas as ondas mostram o motivo distinto no selo da máquina.
+	// Na Central (/), a barra de cada onda diz "offline" no marcador compacto e o motivo distinto no title.
 	_, html := c.get("/")
-	contem(t, daOnda(t, html, ligada.onda.ID), "laptop · offline · "+motivoAPI)
-	contem(t, daOnda(t, html, timeout.onda.ID), "mesa · offline · timeout")
+	contem(t, daOnda(t, html, ligada.onda.ID), "laptop · offline</span>", "offline ("+motivoAPI+" · rode orq upgrade)")
+	contem(t, daOnda(t, html, timeout.onda.ID), "mesa · offline</span>", "offline (sem heartbeat recente)")
 	naoContem(t, html, "intruso", tok.Token)
 
 	// Em /maquinas, mostra o motivo e a orientação de upgrade vs sem heartbeat.
@@ -97,8 +97,8 @@ func TestMotivoOfflineAPIDesatualizadaETimeoutNaWeb(t *testing.T) {
 		t.Fatalf("heartbeat válido = %d: %s", wOK.Code, corpo(wOK))
 	}
 	_, htmlDepois := c.get("/")
-	contem(t, daOnda(t, htmlDepois, ligada.onda.ID), "laptop · online")
-	naoContem(t, daOnda(t, htmlDepois, ligada.onda.ID), motivoAPI)
+	contem(t, daOnda(t, htmlDepois, ligada.onda.ID), `ponto-maq-on" aria-hidden="true"></i>laptop</span>`)
+	naoContem(t, daOnda(t, htmlDepois, ligada.onda.ID), motivoAPI, "offline")
 
 	// M1: versões <= 0 são recusadas com 409 sem derrubar a máquina online.
 	for _, invalida := range []string{"0", "-5"} {
@@ -118,7 +118,7 @@ func TestMotivoOfflineAPIDesatualizadaETimeoutNaWeb(t *testing.T) {
 		}
 	}
 	_, htmlAposInv := c.get("/")
-	contem(t, daOnda(t, htmlAposInv, ligada.onda.ID), "laptop · online")
+	contem(t, daOnda(t, htmlAposInv, ligada.onda.ID), `ponto-maq-on" aria-hidden="true"></i>laptop</span>`)
 
 	// S4: pedido autenticado 409 com X-Orq-Maquina inédita não cria máquina fantasma.
 	wInedita := c.f.faz(req{
