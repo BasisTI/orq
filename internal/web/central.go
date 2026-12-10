@@ -229,7 +229,7 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 		Total             int
 		Pagina, Paginas   int
 		Anterior, Proxima string
-	}{s.comAbas(r, base{Titulo: "Onda " + strconv.FormatInt(id, 10), Usuario: usuarioDe(r), Recarregar: true, Larga: true}, abaTodos), *alvo, coord, evs, total, pagina, paginas, "", ""}
+	}{s.comAbas(r, base{Titulo: "Onda " + strconv.FormatInt(id, 10), Usuario: usuarioDe(r), Recarregar: true, Larga: true}, ""), *alvo, coord, evs, total, pagina, paginas, "", ""}
 	if pagina > 1 {
 		d.Anterior = base0 + "?pagina=" + strconv.Itoa(pagina-1)
 	}

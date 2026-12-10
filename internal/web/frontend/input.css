@@ -92,10 +92,11 @@
 a.btn { text-decoration: none; }
 a.btn-primary, .btn-primary { color: var(--color-primary-content); }
 /* placeholder a 5,48:1 (o do daisyUI dá 3,07:1 sobre branco) */
-.textarea::placeholder, .select::placeholder { color: #5B6B7A; opacity: 1; }
+.textarea::placeholder, .select::placeholder, .input::placeholder { color: #5B6B7A; opacity: 1; }
 /* contorno dos controles a 3:1 ou mais sobre branco (WCAG 1.4.11); o do daisyUI dá 1,48:1 */
-.radio, .select, .textarea { --input-color: #66768A; }
-.select { min-height: 2.75rem; background-color: #fff; }
+.radio, .select, .textarea, .input { --input-color: #66768A; }
+.select, .input { min-height: 2.75rem; background-color: #fff; }
+.input-sm { min-height: 2.25rem; }
 
 [hidden] { display: none !important; }
 .apagado { color: var(--suave); }
@@ -122,6 +123,8 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
 .cab-avisos:not([hidden]) + .cab-user { margin-left: 0; }
 .cab-link, .cab-sair .btn { background: transparent; color: #fff; border-color: color-mix(in oklab, #fff 35%, transparent); white-space: nowrap; }
 .cab-link:hover, .cab-sair .btn:hover { background: color-mix(in oklab, #fff 12%, transparent); }
+/* a tela em que se está (/tokens, /maquinas): o mesmo traço laranja da aba atual */
+.cab-link[aria-current="page"], .cab-link-atual { background: color-mix(in oklab, #fff 16%, transparent); border-color: #fff; box-shadow: inset 0 -3px 0 var(--laranja); }
 .cab-user { min-width: 0; }
 .cab-user span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* máquinas: resumo no cabeçalho e a lista num painel que abre sem JavaScript */
@@ -157,6 +160,11 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
 .token-lista { list-style: none; padding: 0; margin: 1rem 0; background: var(--color-base-100); border: 1px solid var(--linha); border-radius: var(--radius-field); }
 .token-item { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .5rem 1rem; padding: .7rem .9rem; border-top: 1px solid var(--linha); }
 .token-item:first-child { border-top: 0; }
+/* revogar em dois passos, sem script: o <details> abre a confirmação; Cancelar recarrega a página */
+.revogar { display: flex; flex-direction: column; align-items: flex-end; gap: .5rem; }
+.revogar-conf { display: grid; gap: .5rem; justify-items: end; padding: .6rem .75rem; border: 1px solid var(--color-error); border-radius: var(--radius-field); background: #FBE6E3; }
+.revogar-perg { margin: 0; color: #9C1F18; }
+.revogar-conf .acoes { margin: 0; }
 .token-dados { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .6rem; min-width: 0; overflow-wrap: anywhere; }
 .token-dados .meta { flex-basis: 100%; }
 .cab :focus-visible { outline-color: var(--laranja); }
@@ -359,6 +367,8 @@ details[open] > summary .chev { rotate: 90deg; }
 
 /* linha da US */
 .us { border-top: 1px solid var(--linha); }
+/* âncora (/#onda-N, #us, #pend) abaixo da faixa .abas, que é sticky e tem 3rem */
+.onda, .us, .pend { scroll-margin-top: 4rem; }
 .us:first-child { border-top: 0; }
 .us-sum { display: grid; grid-template-columns: 1.25rem minmax(0, 1fr) auto; grid-template-areas: "chev tit conta" ". selos selos" ". mrs mrs"; gap: .35rem .6rem; padding: .7rem .75rem .7rem 1rem; align-items: center; }
 .us-sum > .chev { grid-area: chev; }
