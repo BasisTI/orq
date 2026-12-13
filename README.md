@@ -680,6 +680,21 @@ Cada item sai em `removido`, `preservado` (com o motivo), `falhou` ou `ausente` 
 
 **No merge, pelo daemon.** A cada `--intervalo-remoto`, o daemon roda o `limpar` nas US com MR, todas `mescladas` no cache, e `recursos.json`. Quando algo fica preservado, tenta de novo a cada 5 min e só grava no diário se o desfecho mudou. Quando a onda aberta (que não é só de plano) está pronta para encerrar (a regra de [Encerrar a onda](#encerrar-a-onda)) e nenhuma US dela tem mais `recursos.json`, o daemon remove o Docker com `orq.onda=<id>` e só então a encerra (`onda.encerrar`, `limpar.onda`); se o Docker não limpa por completo (volume em uso, Docker fora do ar), a onda segue aberta e ele tenta de novo a cada 5 min. `ORQ_LIMPEZA_AUTOMATICA=0` (também `false`, `nao`, `off`), no ambiente ou no `orq.env` do plugin, desliga as duas coisas; o padrão é ligado, e o daemon já em execução precisa ser reiniciado para ler a mudança. US sem `recursos.json` não são tocadas, e o orq não faz faxina de resíduos antigos.
 
+### Observação consolidada e aviso antecipado de CI (US #143 / API v9)
+
+O daemon do `orq` mantém um único observador por `(forja, projeto, MR, SHA, pipeline)` compartilhado entre todos os assinantes daquela MR (`orq ci assinar <url-mr>`). Ele faz um único fluxo de consultas somente leitura à forja, identifica job e tentativa, reconcilia pelo banco após reinício sem repetir alertas, descarta eventos obsoletos em push/retry, nunca emite falso alerta em falha opcional, transitória ou resposta incompleta, e mantém o diagnóstico antecipado estritamente separado do aceite (que continua exigindo `merge_request_event`, pipeline completa `success`, `check-quality` com evidência positiva de análise além do rodapé do runner e revalidação do head).
+
+Comandos:
+- `orq ci assinar <url-mr> [--assinante <id>] [--pane <id>] [--us <ref>] [--jobs-obrigatorios <csv>]`
+- `orq ci cancelar <url-mr> [--assinante <id>]`
+- `orq ci assinaturas [--mr <url>] [--assinante <id>] [--todas]`
+- `orq ci sinais [--mr <url>] [--sha <sha>] [--pipeline <id>] [--job <nome>]`
+- `orq ci metricas [--forja <forja>] [--projeto <projeto>] [--mr <iid>] [--de <data>] [--ate <data>]`
+
+Em falha ou indisponibilidade do daemon, mantenha o script `scripts/esperar-pipeline-mr.sh` da skill `basis-ci-gitlab` como contingência.
+
+**Upgrade (API v8 → v9, schema 22 → 23):** a migration `0023_ci_observacao.sql` é puramente aditiva (`leitor-minimo 17`, `escritor-minimo 19`). Como novos métodos RPC foram adicionados, a versão da API subiu para `v9`: atualize e reinicie o `orq servidor` primeiro (ele aplica a migration `0023`), e em seguida rode `orq upgrade` nas máquinas clientes/daemons para que falem a API `v9`.
+
 ## Licença
 
 Apache License 2.0. Veja [LICENSE](LICENSE). Copyright 2026 Basis Tecnologia da Informação S.A.

@@ -47,6 +47,10 @@ type Daemon struct {
 	// Nomes, se não nulo, roda a cada Tick: confere se o rótulo e o agente do pane de cada
 	// coordenador têm o nome da onda aberta mais recente dele, e corrige. Falha vai para o log.
 	Nomes interface{ Ciclo(context.Context) error }
+	// ObservadorCI, se não nulo, roda a cada IntervaloRemoto: observa MRs assinadas com um
+	// fluxo único por (forja, projeto, MR, SHA, pipeline), emite sinais antecipados sem repetir
+	// após reinício e registra métricas de CI. Falha vai para o log.
+	ObservadorCI interface{ Ciclo(context.Context) error }
 	// Canal, se não nulo, é a conexão que o daemon mantém aberta com o servidor: quando chega uma
 	// ação, o ciclo dela roda na hora, sem esperar o tempo.
 	Canal Canal
@@ -122,6 +126,13 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 		go func() {
 			defer wg.Done()
 			d.nomes(ctx, tick, chamar.nomes)
+		}()
+	}
+	if d.ObservadorCI != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.specs(ctx, "ci", d.ObservadorCI)
 		}()
 	}
 	if d.Canal != nil {

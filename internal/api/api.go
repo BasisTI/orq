@@ -17,8 +17,8 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 
 // Versao é a versão da API. Suba quando um método mudar de assinatura ou de sentido, inclusive
 // quando um tipo que cruza a API ganhar campo: cliente e servidor de versões diferentes se
-// recusam, em vez de perder campo em silêncio. (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142.)
-const Versao = 8
+// recusam, em vez de perder campo em silêncio. (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142; v9 inclui observação e aviso de CI 2D / orq #143.)
+const Versao = 9
 
 // Rotas e cabeçalho da API.
 const (
@@ -129,6 +129,18 @@ type Central interface {
 	CapacidadeMaquina(ctx context.Context, maquinaID int64) (central.Capacidade, error)
 	DefinirCapacidadeMaquina(ctx context.Context, maquinaID int64, lim central.LimitesCapacidade) (central.Capacidade, error)
 
+	// Observação consolidada e aviso antecipado de CI (US #143).
+	AssinarCI(ctx context.Context, coord *central.Coordenador, a central.AssinaturaCI) (central.AssinaturaCI, error)
+	CancelarAssinaturaCI(ctx context.Context, coord *central.Coordenador, forja, projeto string, mrIID int, assinante string) error
+	ListarAssinaturasCI(ctx context.Context, f central.FiltroAssinaturasCI) ([]central.AssinaturaCI, error)
+	RegistrarObservacaoCI(ctx context.Context, obs central.ObservacaoCI) (central.ObservacaoCI, error)
+	RegistrarSinalCI(ctx context.Context, s central.SinalCI) (central.SinalCI, bool, error)
+	AvisosCIPendentes(ctx context.Context) ([]central.AvisoCI, error)
+	MarcarAvisoCIEntregue(ctx context.Context, sinalID int64, assinante string) error
+	RegistrarFalhaAvisoCI(ctx context.Context, sinalID int64, assinante, motivo string) error
+	ListarSinaisCI(ctx context.Context, f central.FiltroSinaisCI) ([]central.SinalCI, error)
+	ConsultarMetricasCI(ctx context.Context, f central.FiltroMetricasCI) (central.RelatorioMetricasCI, error)
+
 	// Estado geral.
 	Snapshot(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
 	SnapshotProprio(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
@@ -160,7 +172,11 @@ var metodos = map[string]bool{
 	"PulsarMaquina": true, "ListarMaquinas": false, "RenomearMaquina": true,
 	"ReservarCapacidade": true, "RenovarReserva": true, "LiberarReserva": true, "ConferirReserva": false,
 	"ListarReservas": false, "CapacidadeMaquina": false, "DefinirCapacidadeMaquina": true,
-	"Snapshot": false, "SnapshotProprio": false, "ConferirOperacao": false, "Diario": false, "RegistrarExternos": true, "RegistrarExternosOnda": true, "ConferirEscrita": false,
+	"AssinarCI": true, "CancelarAssinaturaCI": true, "ListarAssinaturasCI": false,
+	"RegistrarObservacaoCI": true, "RegistrarSinalCI": true, "AvisosCIPendentes": false,
+	"MarcarAvisoCIEntregue": true, "RegistrarFalhaAvisoCI": true, "ListarSinaisCI": false,
+	"ConsultarMetricasCI": false,
+	"Snapshot":            false, "SnapshotProprio": false, "ConferirOperacao": false, "Diario": false, "RegistrarExternos": true, "RegistrarExternosOnda": true, "ConferirEscrita": false,
 }
 
 // Atende diz se o servidor atende o método.

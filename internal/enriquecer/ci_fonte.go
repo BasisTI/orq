@@ -1,0 +1,661 @@
+package enriquecer
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/refs"
+)
+
+// AlvoCI identifica a MR/PR observada na forja.
+type AlvoCI struct {
+	Forja   string // gitlab ou github
+	Host    string
+	Projeto string
+	MRIID   int
+	MRURL   string
+}
+
+// AlvoCIDeURL deriva AlvoCI a partir da URL da MR/PR.
+func AlvoCIDeURL(rawURL string) (AlvoCI, error) {
+	fj, err := forjaDe(rawURL)
+	if err != nil {
+		return AlvoCI{}, err
+	}
+	m, err := refs.ParseMR(rawURL)
+	if err != nil {
+		return AlvoCI{}, &Falha{Codigo: ErrRespostaInvalida, Mensagem: err.Error()}
+	}
+	f := central.ForjaGitLab
+	if fj.ferramenta == "gh" {
+		f = central.ForjaGitHub
+	}
+	return AlvoCI{
+		Forja:   f,
+		Host:    fj.host,
+		Projeto: m.ProjetoPath,
+		MRIID:   m.IID,
+		MRURL:   m.URL,
+	}, nil
+}
+
+// PipelineCI é o resumo da head_pipeline da MR.
+type PipelineCI struct {
+	ID         int64
+	SHA        string
+	Status     string
+	Source     string
+	WebURL     string
+	CreatedAt  *string
+	StartedAt  *string
+	FinishedAt *string
+}
+
+// MRCI é a leitura de uma MR/PR para observação de CI.
+type MRCI struct {
+	Forja        string
+	Projeto      string
+	ProjectID    string
+	MRIID        int
+	MRURL        string
+	SHA          string
+	HeadPipeline *PipelineCI
+}
+
+// JobCI representa um job (ou check-run no GitHub) de uma pipeline.
+type JobCI struct {
+	ID            int64
+	Name          string
+	Status        string
+	AllowFailure  bool
+	FailureReason string
+	Retried       bool
+	WebURL        string
+	CreatedAt     *string
+	StartedAt     *string
+	FinishedAt    *string
+}
+
+// ErroHTTPCI preserva o código HTTP e o contexto da falha de leitura da forja (inclusive na
+// segunda consulta de jobs para confirmação de tentativa ativa).
+type ErroHTTPCI struct {
+	Contexto   string
+	StatusHTTP int
+	Codigo     string
+	Mensagem   string
+	Permanente bool
+}
+
+func (e *ErroHTTPCI) Error() string {
+	if e.StatusHTTP > 0 {
+		return fmt.Sprintf("%s: HTTP %d (%s): %s", e.Contexto, e.StatusHTTP, e.Codigo, e.Mensagem)
+	}
+	return fmt.Sprintf("%s (%s): %s", e.Contexto, e.Codigo, e.Mensagem)
+}
+
+// LeitorCI abstrai as consultas somente leitura de CI numa forja (produção via Ferramentas ou
+// HTTP fake via LeitorCIHTTP em testes).
+type LeitorCI interface {
+	LerMR(ctx context.Context, alvo AlvoCI) (MRCI, error)
+	LerJobs(ctx context.Context, alvo AlvoCI, pipelineID int64, sha string) ([]JobCI, error)
+	LerTrace(ctx context.Context, alvo AlvoCI, jobID int64) (string, error)
+}
+
+// FalhaTransitoriaCI diz se failure_reason é falha transitória de infraestrutura/runner e não deve
+// gerar sinal antecipado de bloqueio definitivo.
+func FalhaTransitoriaCI(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "runner_system_failure",
+		"api_failure",
+		"stuck_or_timeout_failure",
+		"scheduler_failure",
+		"data_integrity_failure",
+		"job_execution_timeout",
+		"runner_unsupported",
+		"unmet_prerequisites",
+		"stale_schedule",
+		"archived_failure",
+		"unknown_failure",
+		"timed_out",
+		"startup_failure",
+		"stale":
+		return true
+	}
+	return false
+}
+
+// JobStatusAtivoCI diz se o status indica execução ainda em andamento.
+func JobStatusAtivoCI(status string) bool {
+	switch status {
+	case "running", "pending", "created", "waiting_for_resource", "preparing", "scheduled", "queued", "in_progress":
+		return true
+	}
+	return false
+}
+
+// JobStatusTerminalValidoAceite diz se o status de um job obrigatório é aceitável numa pipeline success.
+func JobStatusTerminalValidoAceite(status string) bool {
+	switch status {
+	case "success", "skipped", "manual", "neutral":
+		return true
+	}
+	return false
+}
+
+var (
+	reHTTPStatus = regexp.MustCompile(`(?i)\bHTTP\s+([1-5][0-9]{2})\b|\b([45][0-9]{2})\s+(Unauthorized|Forbidden|Not\s+Found|Internal\s+Server\s+Error|Bad\s+Gateway|Service\s+Unavailable)\b`)
+	reANSI       = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)`)
+	reComandoEco = regexp.MustCompile(`^(\$\s|\+\s)`)
+	reLinhaNeg   = regexp.MustCompile(`(?i)(desativad[oa]|desabilitad[oa]|disabled|skipped|puland[oa]|ignorand[oa]|sem\s+an[aá]lise|not\s+configured|n[aã]o\s+configurad[oa]|no\s+tests|nenhum\s+teste|\b0\s+tests?\s+run\b|tests\s+run:\s*0\b)`)
+	reEvidencia  = regexp.MustCompile(`(?i)(analisando\s+target\b|target\(s\)\s+analisado|targets?\s+analisados?|check-quality:\s*(ok|aprovad[oa]|conclu[ií]d[oa]|passed)\b|analysis\s+successful|quality\s+gate(\s+status)?\s*[:=]?\s*(ok|passed|aprovad[oa])\b|info:\s*analysis\s+total\s+time|build\s+success(ful)?\b|tests\s+run:\s*[1-9][0-9]*|test\s+suites:\s*[1-9][0-9]*\s+passed|\b[1-9][0-9]*\s+passed\b|^---\s*pass:|^ok\s+\S+)`)
+	reRunnerLine = regexp.MustCompile(`(?i)^(running\s+with\s+gitlab-runner|preparing\s+the\s+.*executor|preparing\s+environment|getting\s+source\s+from\s+git|executing\s+"step_script"|restoring\s+cache|saving\s+cache|uploading\s+artifacts|cleaning\s+up\s+project\s+directory|job\s+succeeded|section_start:|section_end:|using\s+docker\s+executor|pulling\s+docker\s+image|authenticated\s+with\s+image\s+registry|skipping\s+git\s+submodules|checking\s+out\s+[0-9a-f]+|fetching\s+changes)`)
+)
+
+func extrairStatusHTTP(texto string) int {
+	m := reHTTPStatus.FindStringSubmatch(texto)
+	if len(m) == 0 {
+		return 0
+	}
+	for _, g := range m[1:3] {
+		if g != "" {
+			if n, err := strconv.Atoi(g); err == nil {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func erroDeStatusHTTP(contexto string, status int, detalhe string) *ErroHTTPCI {
+	codigo := ErrFalhaComando
+	permanente := false
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		codigo = ErrAutenticacao
+		permanente = true
+	case http.StatusNotFound:
+		codigo = ErrNaoEncontrado
+		permanente = true
+	}
+	return &ErroHTTPCI{
+		Contexto:   contexto,
+		StatusHTTP: status,
+		Codigo:     codigo,
+		Mensagem:   resumir([]byte(detalhe)),
+		Permanente: permanente,
+	}
+}
+
+func erroDeFalhaFerramenta(contexto string, err error) *ErroHTTPCI {
+	f := comoFalha(classificarForja(err))
+	bruto := string(f.Erro) + "\n" + string(f.Saida) + "\n" + f.Mensagem
+	status := extrairStatusHTTP(bruto)
+	if status > 0 {
+		return erroDeStatusHTTP(contexto, status, f.Mensagem)
+	}
+	perm := f.Codigo == ErrAutenticacao || f.Codigo == ErrNaoEncontrado
+	return &ErroHTTPCI{
+		Contexto:   contexto,
+		Codigo:     f.Codigo,
+		Mensagem:   f.Mensagem,
+		Permanente: perm,
+	}
+}
+
+// AnalisarTraceCheckQuality valida o trace do job check-quality exigindo, além do rodapé do runner
+// ("Job succeeded"), evidência positiva de análise nos templates suportados.
+// Retorna estado_aceite (EstadoAceiteAceita, EstadoAceiteSemAnalise ou EstadoAceiteInconclusivo),
+// a linha de evidência encontrada e eventual erro (não-nulo para inconclusivo).
+func AnalisarTraceCheckQuality(trace string) (estado string, evidencia string, err error) {
+	if strings.TrimSpace(trace) == "" {
+		return central.EstadoAceiteInconclusivo, "", &ErroHTTPCI{
+			Contexto: "trace de check-quality",
+			Codigo:   ErrRespostaInvalida,
+			Mensagem: "trace de check-quality vazio",
+		}
+	}
+	trim := strings.TrimSpace(trace)
+	if strings.HasPrefix(trim, "{") {
+		var obj map[string]any
+		if json.Unmarshal([]byte(trim), &obj) == nil {
+			_, temMsg := obj["message"]
+			_, temErr := obj["error"]
+			if temMsg || temErr {
+				return central.EstadoAceiteInconclusivo, "", &ErroHTTPCI{
+					Contexto:   "trace de check-quality",
+					StatusHTTP: extrairStatusHTTP(trim),
+					Codigo:     ErrRespostaInvalida,
+					Mensagem:   "erro JSON ao ler trace: " + resumir([]byte(trim)),
+				}
+			}
+		}
+	}
+	if strings.Contains(trace, "Nenhuma mudança detectada") {
+		return central.EstadoAceiteSemAnalise, "Nenhuma mudança detectada", nil
+	}
+	if !strings.Contains(trace, "Job succeeded") {
+		return central.EstadoAceiteInconclusivo, "", &ErroHTTPCI{
+			Contexto: "trace de check-quality",
+			Codigo:   ErrRespostaInvalida,
+			Mensagem: "trace de check-quality incompleto (sem conclusão Job succeeded)",
+		}
+	}
+	// Procura evidência positiva de análise fora das linhas boilerplate do runner,
+	// descartando comandos ecoados (inclusive com ANSI), logs negativos e mero nome de ferramenta.
+	for _, linha := range strings.Split(trace, "\n") {
+		l := strings.TrimSpace(reANSI.ReplaceAllString(strings.TrimRight(linha, "\r"), ""))
+		if l == "" || reRunnerLine.MatchString(l) || reComandoEco.MatchString(l) || reLinhaNeg.MatchString(l) {
+			continue
+		}
+		if reEvidencia.MatchString(l) {
+			return central.EstadoAceiteAceita, resumir([]byte(l)), nil
+		}
+	}
+	return central.EstadoAceiteInconclusivo, "", &ErroHTTPCI{
+		Contexto: "trace de check-quality",
+		Codigo:   ErrRespostaInvalida,
+		Mensagem: "trace de check-quality sem evidência de análise além do rodapé do runner",
+	}
+}
+
+// limparControleJSON remove caracteres de controle ASCII (exceto espaço/tab/LF/CR) que costumam
+// aparecer em descrições de MR do GitLab e quebram parsers estritos.
+func limparControleJSON(b []byte) []byte {
+	return bytes.Map(func(r rune) rune {
+		if r < 0x20 && r != '\n' && r != '\r' && r != '\t' {
+			return -1
+		}
+		return r
+	}, b)
+}
+
+func parseMRGitLabJSON(alvo AlvoCI, raw []byte) (MRCI, error) {
+	limpo := limparControleJSON(raw)
+	var r struct {
+		IID        int    `json:"iid"`
+		ProjectID  any    `json:"project_id"`
+		SHA        string `json:"sha"`
+		WebURL     string `json:"web_url"`
+		References struct {
+			Full string `json:"full"`
+		} `json:"references"`
+		HeadPipeline *struct {
+			ID         int64   `json:"id"`
+			SHA        string  `json:"sha"`
+			Status     string  `json:"status"`
+			Source     string  `json:"source"`
+			WebURL     string  `json:"web_url"`
+			CreatedAt  *string `json:"created_at"`
+			StartedAt  *string `json:"started_at"`
+			FinishedAt *string `json:"finished_at"`
+		} `json:"head_pipeline"`
+	}
+	if err := json.Unmarshal(limpo, &r); err != nil || strings.TrimSpace(r.SHA) == "" {
+		return MRCI{}, &ErroHTTPCI{
+			Contexto: "leitura da MR",
+			Codigo:   ErrRespostaInvalida,
+			Mensagem: "resposta da MR inválida ou sem sha: " + resumir(raw),
+		}
+	}
+	proj := alvo.Projeto
+	if proj == "" && strings.Contains(r.References.Full, "!") {
+		proj = strings.SplitN(r.References.Full, "!", 2)[0]
+	}
+	pidStr := ""
+	if r.ProjectID != nil {
+		pidStr = strings.TrimSpace(fmt.Sprintf("%v", r.ProjectID))
+	}
+	mr := MRCI{
+		Forja:     central.ForjaGitLab,
+		Projeto:   proj,
+		ProjectID: pidStr,
+		MRIID:     alvo.MRIID,
+		MRURL:     valorOu(r.WebURL, alvo.MRURL),
+		SHA:       strings.TrimSpace(r.SHA),
+	}
+	if r.HeadPipeline != nil && r.HeadPipeline.ID > 0 {
+		mr.HeadPipeline = &PipelineCI{
+			ID:         r.HeadPipeline.ID,
+			SHA:        strings.TrimSpace(r.HeadPipeline.SHA),
+			Status:     strings.TrimSpace(r.HeadPipeline.Status),
+			Source:     strings.TrimSpace(r.HeadPipeline.Source),
+			WebURL:     strings.TrimSpace(r.HeadPipeline.WebURL),
+			CreatedAt:  r.HeadPipeline.CreatedAt,
+			StartedAt:  r.HeadPipeline.StartedAt,
+			FinishedAt: r.HeadPipeline.FinishedAt,
+		}
+	}
+	return mr, nil
+}
+
+// parseJobsGitLabPaginado decodifica um ou mais arrays JSON concatenados (saída de glab --paginate
+// ou páginas HTTP individuais) e valida que todo item possui id > 0, name e status não vazios.
+func parseJobsGitLabPaginado(raw []byte) ([]JobCI, error) {
+	limpo := bytes.TrimSpace(limparControleJSON(raw))
+	if len(limpo) == 0 {
+		return []JobCI{}, nil
+	}
+	type rawJob struct {
+		ID            *int64  `json:"id"`
+		Name          *string `json:"name"`
+		Status        *string `json:"status"`
+		AllowFailure  bool    `json:"allow_failure"`
+		FailureReason *string `json:"failure_reason"`
+		Retried       bool    `json:"retried"`
+		WebURL        string  `json:"web_url"`
+		CreatedAt     *string `json:"created_at"`
+		StartedAt     *string `json:"started_at"`
+		FinishedAt    *string `json:"finished_at"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(limpo))
+	var out []JobCI
+	paginas := 0
+	for {
+		var pagina []rawJob
+		err := dec.Decode(&pagina)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, &ErroHTTPCI{
+				Contexto:   "leitura de jobs da pipeline",
+				StatusHTTP: extrairStatusHTTP(string(limpo)),
+				Codigo:     ErrRespostaInvalida,
+				Mensagem:   "resposta de jobs inválida ou parcial: " + resumir(limpo),
+			}
+		}
+		paginas++
+		for _, j := range pagina {
+			if j.ID == nil || *j.ID <= 0 || j.Name == nil || strings.TrimSpace(*j.Name) == "" || j.Status == nil || strings.TrimSpace(*j.Status) == "" {
+				return nil, &ErroHTTPCI{
+					Contexto: "leitura de jobs da pipeline",
+					Codigo:   ErrRespostaInvalida,
+					Mensagem: "job incompleto na resposta (falta id, name ou status)",
+				}
+			}
+			reason := ""
+			if j.FailureReason != nil {
+				reason = strings.TrimSpace(*j.FailureReason)
+			}
+			out = append(out, JobCI{
+				ID:            *j.ID,
+				Name:          strings.TrimSpace(*j.Name),
+				Status:        strings.TrimSpace(*j.Status),
+				AllowFailure:  j.AllowFailure,
+				FailureReason: reason,
+				Retried:       j.Retried,
+				WebURL:        strings.TrimSpace(j.WebURL),
+				CreatedAt:     j.CreatedAt,
+				StartedAt:     j.StartedAt,
+				FinishedAt:    j.FinishedAt,
+			})
+		}
+	}
+	if paginas == 0 {
+		return nil, &ErroHTTPCI{
+			Contexto: "leitura de jobs da pipeline",
+			Codigo:   ErrRespostaInvalida,
+			Mensagem: "resposta de jobs vazia ou não é array JSON",
+		}
+	}
+	return out, nil
+}
+
+func parsePRGitHubJSON(alvo AlvoCI, raw []byte) (MRCI, error) {
+	var r struct {
+		Number  int    `json:"number"`
+		HTMLURL string `json:"html_url"`
+		Head    struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
+	}
+	if err := json.Unmarshal(raw, &r); err != nil || strings.TrimSpace(r.Head.SHA) == "" {
+		return MRCI{}, &ErroHTTPCI{
+			Contexto: "leitura do PR",
+			Codigo:   ErrRespostaInvalida,
+			Mensagem: "resposta do PR inválida ou sem head.sha: " + resumir(raw),
+		}
+	}
+	return MRCI{
+		Forja:   central.ForjaGitHub,
+		Projeto: alvo.Projeto,
+		MRIID:   alvo.MRIID,
+		MRURL:   valorOu(r.HTMLURL, alvo.MRURL),
+		SHA:     strings.TrimSpace(r.Head.SHA),
+		HeadPipeline: &PipelineCI{
+			ID:     int64(alvo.MRIID),
+			SHA:    strings.TrimSpace(r.Head.SHA),
+			Status: "running",
+			Source: "pull_request",
+			WebURL: valorOu(r.HTMLURL, alvo.MRURL) + "/checks",
+		},
+	}, nil
+}
+
+func parseCheckRunsGitHubJSON(raw []byte) ([]JobCI, error) {
+	var r struct {
+		CheckRuns []struct {
+			ID          *int64  `json:"id"`
+			Name        *string `json:"name"`
+			Status      *string `json:"status"`
+			Conclusion  *string `json:"conclusion"`
+			HTMLURL     string  `json:"html_url"`
+			StartedAt   *string `json:"started_at"`
+			CompletedAt *string `json:"completed_at"`
+		} `json:"check_runs"`
+	}
+	if err := json.Unmarshal(raw, &r); err != nil || r.CheckRuns == nil {
+		return nil, &ErroHTTPCI{
+			Contexto: "leitura de check-runs",
+			Codigo:   ErrRespostaInvalida,
+			Mensagem: "resposta de check-runs inválida: " + resumir(raw),
+		}
+	}
+	out := make([]JobCI, 0, len(r.CheckRuns))
+	for _, c := range r.CheckRuns {
+		if c.ID == nil || *c.ID <= 0 || c.Name == nil || strings.TrimSpace(*c.Name) == "" || c.Status == nil || strings.TrimSpace(*c.Status) == "" {
+			return nil, &ErroHTTPCI{
+				Contexto: "leitura de check-runs",
+				Codigo:   ErrRespostaInvalida,
+				Mensagem: "check-run incompleto (falta id, name ou status)",
+			}
+		}
+		st := strings.ToLower(strings.TrimSpace(*c.Status))
+		reason := ""
+		if c.Conclusion != nil && *c.Conclusion != "" {
+			conc := strings.ToLower(strings.TrimSpace(*c.Conclusion))
+			switch conc {
+			case "success", "neutral", "skipped":
+				st = conc
+			case "failure", "action_required":
+				st = "failed"
+				reason = conc
+			case "timed_out", "startup_failure", "stale":
+				st = "failed"
+				reason = conc
+			case "cancelled":
+				st = "canceled"
+				reason = conc
+			default:
+				st = conc
+			}
+		}
+		out = append(out, JobCI{
+			ID:            *c.ID,
+			Name:          strings.TrimSpace(*c.Name),
+			Status:        st,
+			FailureReason: reason,
+			WebURL:        c.HTMLURL,
+			StartedAt:     c.StartedAt,
+			FinishedAt:    c.CompletedAt,
+		})
+	}
+	return out, nil
+}
+
+// LeitorCIFerramentas consulta GitLab e GitHub somente leitura usando Ferramentas (glab/gh).
+type LeitorCIFerramentas struct {
+	F Ferramentas
+}
+
+func (l LeitorCIFerramentas) LerMR(ctx context.Context, alvo AlvoCI) (MRCI, error) {
+	if alvo.Forja == central.ForjaGitHub {
+		args := []string{"api"}
+		if alvo.Host != "" && alvo.Host != "github.com" {
+			args = append(args, "--hostname", alvo.Host)
+		}
+		args = append(args, "repos/"+alvo.Projeto+"/pulls/"+strconv.Itoa(alvo.MRIID))
+		out, err := l.F.Rodar(ctx, "gh", args...)
+		if err != nil {
+			return MRCI{}, erroDeFalhaFerramenta("leitura do PR", err)
+		}
+		return parsePRGitHubJSON(alvo, out)
+	}
+	caminho := "projects/" + url.QueryEscape(alvo.Projeto) + "/merge_requests/" + strconv.Itoa(alvo.MRIID)
+	out, err := l.F.Rodar(ctx, "glab", "api", "--hostname", alvo.Host, caminho)
+	if err != nil {
+		return MRCI{}, erroDeFalhaFerramenta("leitura da MR", err)
+	}
+	return parseMRGitLabJSON(alvo, out)
+}
+
+func (l LeitorCIFerramentas) LerJobs(ctx context.Context, alvo AlvoCI, pipelineID int64, sha string) ([]JobCI, error) {
+	if alvo.Forja == central.ForjaGitHub {
+		args := []string{"api"}
+		if alvo.Host != "" && alvo.Host != "github.com" {
+			args = append(args, "--hostname", alvo.Host)
+		}
+		args = append(args, fmt.Sprintf("repos/%s/commits/%s/check-runs?per_page=100", alvo.Projeto, sha))
+		out, err := l.F.Rodar(ctx, "gh", args...)
+		if err != nil {
+			return nil, erroDeFalhaFerramenta("leitura de check-runs", err)
+		}
+		return parseCheckRunsGitHubJSON(out)
+	}
+	caminho := fmt.Sprintf("projects/%s/pipelines/%d/jobs?per_page=100&include_retried=true", url.QueryEscape(alvo.Projeto), pipelineID)
+	out, err := l.F.Rodar(ctx, "glab", "api", "--hostname", alvo.Host, "--paginate", caminho)
+	if err != nil {
+		return nil, erroDeFalhaFerramenta(fmt.Sprintf("leitura de jobs da pipeline #%d", pipelineID), err)
+	}
+	return parseJobsGitLabPaginado(out)
+}
+
+func (l LeitorCIFerramentas) LerTrace(ctx context.Context, alvo AlvoCI, jobID int64) (string, error) {
+	if alvo.Forja == central.ForjaGitHub {
+		return "", nil
+	}
+	caminho := fmt.Sprintf("projects/%s/jobs/%d/trace", url.QueryEscape(alvo.Projeto), jobID)
+	out, err := l.F.Rodar(ctx, "glab", "api", "--hostname", alvo.Host, caminho)
+	if err != nil {
+		return "", erroDeFalhaFerramenta(fmt.Sprintf("leitura do trace do job #%d", jobID), err)
+	}
+	return string(out), nil
+}
+
+// LeitorCIHTTP consulta diretamente a API HTTP da forja (usado em testes isolados com httptest).
+type LeitorCIHTTP struct {
+	BaseURL string
+	Client  *http.Client
+}
+
+func (l *LeitorCIHTTP) client() *http.Client {
+	if l.Client != nil {
+		return l.Client
+	}
+	return http.DefaultClient
+}
+
+func (l *LeitorCIHTTP) get(ctx context.Context, contexto, fullURL string) ([]byte, http.Header, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+	if err != nil {
+		return nil, nil, &ErroHTTPCI{Contexto: contexto, Codigo: ErrFalhaComando, Mensagem: err.Error()}
+	}
+	res, err := l.client().Do(req)
+	if err != nil {
+		return nil, nil, &ErroHTTPCI{Contexto: contexto, Codigo: ErrFalhaComando, Mensagem: err.Error()}
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		return nil, nil, &ErroHTTPCI{Contexto: contexto, StatusHTTP: res.StatusCode, Codigo: ErrRespostaInvalida, Mensagem: err.Error()}
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return nil, res.Header, erroDeStatusHTTP(contexto, res.StatusCode, string(body))
+	}
+	return body, res.Header, nil
+}
+
+func (l *LeitorCIHTTP) LerMR(ctx context.Context, alvo AlvoCI) (MRCI, error) {
+	base := strings.TrimRight(l.BaseURL, "/")
+	if alvo.Forja == central.ForjaGitHub {
+		u := fmt.Sprintf("%s/repos/%s/pulls/%d", base, alvo.Projeto, alvo.MRIID)
+		b, _, err := l.get(ctx, "leitura do PR", u)
+		if err != nil {
+			return MRCI{}, err
+		}
+		return parsePRGitHubJSON(alvo, b)
+	}
+	u := fmt.Sprintf("%s/api/v4/projects/%s/merge_requests/%d", base, url.PathEscape(alvo.Projeto), alvo.MRIID)
+	b, _, err := l.get(ctx, "leitura da MR", u)
+	if err != nil {
+		return MRCI{}, err
+	}
+	return parseMRGitLabJSON(alvo, b)
+}
+
+func (l *LeitorCIHTTP) LerJobs(ctx context.Context, alvo AlvoCI, pipelineID int64, sha string) ([]JobCI, error) {
+	base := strings.TrimRight(l.BaseURL, "/")
+	if alvo.Forja == central.ForjaGitHub {
+		u := fmt.Sprintf("%s/repos/%s/commits/%s/check-runs?per_page=100", base, alvo.Projeto, sha)
+		b, _, err := l.get(ctx, "leitura de check-runs", u)
+		if err != nil {
+			return nil, err
+		}
+		return parseCheckRunsGitHubJSON(b)
+	}
+	contexto := fmt.Sprintf("leitura de jobs da pipeline #%d", pipelineID)
+	var todos []JobCI
+	page := "1"
+	for {
+		u := fmt.Sprintf("%s/api/v4/projects/%s/pipelines/%d/jobs?per_page=100&include_retried=true&page=%s",
+			base, url.PathEscape(alvo.Projeto), pipelineID, page)
+		b, hdr, err := l.get(ctx, contexto, u)
+		if err != nil {
+			return nil, err
+		}
+		lote, err := parseJobsGitLabPaginado(b)
+		if err != nil {
+			return nil, err
+		}
+		todos = append(todos, lote...)
+		next := strings.TrimSpace(hdr.Get("X-Next-Page"))
+		if next == "" || next == page {
+			break
+		}
+		page = next
+	}
+	return todos, nil
+}
+
+func (l *LeitorCIHTTP) LerTrace(ctx context.Context, alvo AlvoCI, jobID int64) (string, error) {
+	if alvo.Forja == central.ForjaGitHub {
+		return "", nil
+	}
+	base := strings.TrimRight(l.BaseURL, "/")
+	u := fmt.Sprintf("%s/api/v4/projects/%s/jobs/%d/trace", base, url.PathEscape(alvo.Projeto), jobID)
+	b, _, err := l.get(ctx, fmt.Sprintf("leitura do trace do job #%d", jobID), u)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
