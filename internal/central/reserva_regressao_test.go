@@ -566,3 +566,203 @@ func TestRegressaoR2EvidenciaMesmoSegundoEFutura(t *testing.T) {
 		t.Fatalf("evidência futura vs cache working (liberar) = %v, queria %s", err, CodigoPaneAtivo)
 	}
 }
+
+// Regressão R3 Bloqueante 1: ociosidade observada depois do vínculo do pane mas ANTES da
+// transição para exec no mesmo segundo (12:00:01.100 vínculo -> 12:00:01.400 idle -> 12:00:01.900 exec)
+// não pode autorizar reatribuição nem liberação. Cobre também preservação do vínculo em renovação
+// só de TTL e atualização separada via AtualizarStatus.
+func TestRegressaoR3OciosidadeAnteriorAoInicioNoMesmoSegundo(t *testing.T) {
+	s := novoStore(t)
+	now, avancar := relogioFixo(time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC))
+	s.Now = now
+	ana := pessoa(t, s, "sub-ana", "Ana", false)
+	ctx := ComMaquina(ana, MaquinaLocal{Chave: "m1", Hostname: "host-1"})
+	pulsar(t, s, ctx)
+
+	co, err := s.RegistrarCoord(ctx, Registro{Nome: "a", Pane: "w1:p1", Projeto: "proj"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := s.CriarOnda(ctx, co, NovaOnda{Titulo: "r3-seg", Nome: "r3-seg", Ordem: "livre", US: []refs.US{us(t, "1"), us(t, "2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u1, u2 := us(t, "1"), us(t, "2")
+
+	// Caso A: transição via RenovarReserva no mesmo segundo do vínculo.
+	rA, err := s.ReservarCapacidade(ctx, &co, PedidoReserva{
+		OndaID: o.ID, US: &u1, Classe: ClasseExecutor, Dono: "a", ChaveIdempotente: "r3-seg-a",
+		Worktree: "/tmp/proj", TTLMS: (5 * time.Second).Milliseconds(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	avancar(1100 * time.Millisecond) // 12:00:01.100Z
+	pane := "w1:p2"
+	if _, err := s.RenovarReserva(ctx, &co, PedidoRenovacao{
+		ID: rA.ID, Dono: "a", Geracao: 1, PaneID: &pane, TTLMS: (5 * time.Second).Milliseconds(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	obsEntre := "2026-12-13T12:00:01.400Z"
+	avancar(800 * time.Millisecond) // 12:00:01.900Z
+	stExec, papImp := "exec", "implementacao"
+	rA, err = s.RenovarReserva(ctx, &co, PedidoRenovacao{
+		ID: rA.ID, Dono: "a", Geracao: 1, PaneID: &pane, StatusUS: &stExec, Papel: &papImp, TTLMS: (5 * time.Second).Milliseconds(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Renovação só de TTL posterior não apaga pane_id nem ultimo_inicio_em.
+	avancar(1 * time.Second)
+	rA, err = s.RenovarReserva(ctx, &co, PedidoRenovacao{
+		ID: rA.ID, Dono: "a", Geracao: 1, TTLMS: (5 * time.Second).Milliseconds(),
+	})
+	if err != nil || rA.PaneID == nil || *rA.PaneID != pane {
+		t.Fatalf("renovação só de TTL apagou vínculo: %+v, %v", rA, err)
+	}
+	avancar(6 * time.Second)
+	if _, err := s.ReservarCapacidade(ctx, &co, PedidoReserva{
+		OndaID: o.ID, US: &u1, Classe: ClasseExecutor, Dono: "b", ChaveIdempotente: "r3-seg-b", Worktree: "/tmp/proj",
+		PanesVerificados: []PaneVerificado{{PaneID: pane, Status: "idle", VerificadoEm: obsEntre, Geracao: 1}},
+	}); codigo(err) != CodigoReconciliacaoPendente {
+		t.Fatalf("evidência entre vínculo e exec (reatribuir) = %v, queria %s", err, CodigoReconciliacaoPendente)
+	}
+	if _, err := s.LiberarReserva(ctx, &co, PedidoLiberacao{
+		ID: rA.ID, Dono: "a", Geracao: 1,
+		PaneVerificado: &PaneVerificado{PaneID: pane, Status: "idle", VerificadoEm: obsEntre, Geracao: 1},
+	}); codigo(err) != CodigoReconciliacaoPendente {
+		t.Fatalf("evidência entre vínculo e exec (liberar) = %v, queria %s", err, CodigoReconciliacaoPendente)
+	}
+
+	// Caso B: início via AtualizarStatus separado no mesmo segundo do vínculo.
+	rB, err := s.ReservarCapacidade(ctx, &co, PedidoReserva{
+		OndaID: o.ID, US: &u2, Classe: ClasseExecutor, Dono: "a", ChaveIdempotente: "r3-seg-u2-a",
+		Worktree: "/tmp/proj2", TTLMS: (5 * time.Second).Milliseconds(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pane2 := "w1:p9"
+	if _, err := s.RenovarReserva(ctx, &co, PedidoRenovacao{
+		ID: rB.ID, Dono: "a", Geracao: 1, PaneID: &pane2, TTLMS: (5 * time.Second).Milliseconds(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	avancar(200 * time.Millisecond)
+	obsAntesStatus := now().UTC().Format(time.RFC3339Nano)
+	avancar(300 * time.Millisecond)
+	if _, _, err := s.AtualizarStatus(ctx, &co, u2, MudancaStatus{Status: "exec", Pane: &pane2, Papel: &papImp}); err != nil {
+		t.Fatal(err)
+	}
+	avancar(6 * time.Second)
+	if _, err := s.ReservarCapacidade(ctx, &co, PedidoReserva{
+		OndaID: o.ID, US: &u2, Classe: ClasseExecutor, Dono: "b", ChaveIdempotente: "r3-seg-u2-b", Worktree: "/tmp/proj2",
+		PanesVerificados: []PaneVerificado{{PaneID: pane2, Status: "idle", VerificadoEm: obsAntesStatus, Geracao: 1}},
+	}); codigo(err) != CodigoReconciliacaoPendente {
+		t.Fatalf("evidência antes de AtualizarStatus no mesmo segundo = %v, queria %s", err, CodigoReconciliacaoPendente)
+	}
+}
+
+// Regressão R3 Bloqueante 2: validação centralizada entre reserva e US bloqueia implementação
+// acima do limite da onda em AtualizarStatus (com reserva ativa), RenovarReserva (com campos
+// omitidos), ConferirReserva e repetição idempotente — preservando clientes sem reserva e
+// liberação segura.
+func TestRegressaoR3AutorizacaoEfetivaCentralizada(t *testing.T) {
+	s := novoStore(t)
+	now, avancar := relogioFixo(time.Date(2026, 12, 13, 20, 0, 0, 0, time.UTC))
+	s.Now = now
+	ctx := context.Background()
+	co := coord(t, s, "a", "w1:p1", "proj")
+	o := onda(t, s, co, NovaOnda{
+		Titulo: "r3-efetivo",
+		Ate:    "plano",
+		Ordem:  "livre",
+		US:     []refs.US{us(t, "1"), us(t, "2")},
+	})
+	u1, u2 := us(t, "1"), us(t, "2")
+	papImp, pane := "implementacao", "w1:p2"
+
+	// 1) Cliente SEM reserva continua funcionando normalmente em AtualizarStatus (compatibilidade).
+	if _, _, err := s.AtualizarStatus(ctx, &co, u2, MudancaStatus{Status: "exec", Papel: &papImp, Pane: &pane}); err != nil {
+		t.Fatalf("AtualizarStatus sem reserva foi quebrado: %v", err)
+	}
+	// Se alguém tentar reservar u2 (já em exec/implementacao) na onda plano -> bloqueado!
+	if _, err := s.ReservarCapacidade(ctx, &co, PedidoReserva{
+		OndaID: o.ID, US: &u2, Classe: ClasseExecutor, Dono: "a", ChaveIdempotente: "r3-u2-bloq",
+	}); codigo(err) != CodigoAutorizacaoInsuf {
+		t.Fatalf("reservar US já em exec numa onda plano = %v, queria %s", err, CodigoAutorizacaoInsuf)
+	}
+
+	// 2) Com reserva ativa em u1 numa onda plano: AtualizarStatus tentando elevar para exec/implementacao é recusado!
+	r1, err := s.ReservarCapacidade(ctx, &co, PedidoReserva{
+		OndaID: o.ID, US: &u1, Classe: ClasseExecutor, Dono: "a", ChaveIdempotente: "r3-u1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AtualizarStatus(ctx, &co, u1, MudancaStatus{Status: "exec", Papel: &papImp, Pane: &pane}); codigo(err) != CodigoAutorizacaoInsuf {
+		t.Fatalf("AtualizarStatus exec em onda plano com reserva ativa = %v, queria %s", err, CodigoAutorizacaoInsuf)
+	}
+
+	// 3) Mesmo que a US chegue a exec/implementacao por fora (ex.: estado legado pré-existente),
+	// RenovarReserva (só com pane), ConferirReserva e repetição idempotente TODOS recusam,
+	// mas LiberarReserva segura continua permitida!
+	if _, err := s.db.ExecContext(ctx, `UPDATE us SET status = 'exec', papel = 'implementacao', pane_id = $1 WHERE projeto = 'proj' AND ref = 1`, pane); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RenovarReserva(ctx, &co, PedidoRenovacao{ID: r1.ID, Dono: "a", Geracao: 1, PaneID: &pane}); codigo(err) != CodigoAutorizacaoInsuf {
+		t.Fatalf("RenovarReserva com US já em exec/implementacao = %v, queria %s", err, CodigoAutorizacaoInsuf)
+	}
+	if _, err := s.ConferirReserva(ctx, r1.ID, "a", 1); codigo(err) != CodigoAutorizacaoInsuf {
+		t.Fatalf("ConferirReserva com US já em exec/implementacao = %v, queria %s", err, CodigoAutorizacaoInsuf)
+	}
+	if _, err := s.ReservarCapacidade(ctx, &co, PedidoReserva{
+		OndaID: o.ID, US: &u1, Classe: ClasseExecutor, Dono: "a", ChaveIdempotente: "r3-u1",
+	}); codigo(err) != CodigoAutorizacaoInsuf {
+		t.Fatalf("repetição idempotente com US já em exec/implementacao = %v, queria %s", err, CodigoAutorizacaoInsuf)
+	}
+	// Liberação segura segue permitida quando o pane é comprovadamente ocioso!
+	avancar(2 * time.Second)
+	if lib, err := s.LiberarReserva(ctx, &co, PedidoLiberacao{
+		ID: r1.ID, Dono: "a", Geracao: 1,
+		PaneVerificado: &PaneVerificado{PaneID: pane, Status: "done", VerificadoEm: now().UTC().Format(time.RFC3339), Geracao: 1},
+	}); err != nil || lib.Estado != ReservaLiberada {
+		t.Fatalf("liberação segura bloqueada indevidamente: %+v, %v", lib, err)
+	}
+}
+
+// Regressão R3 Sério 1: preencher papel na renovação atualiza papel_atual sem alterar a
+// identidade imutável do pedido original, mantendo a repetição idempotente íntegra.
+func TestRegressaoR3IdentidadeImutavelNaRepeticao(t *testing.T) {
+	s := novoStore(t)
+	ctx := context.Background()
+	co := coord(t, s, "a", "w1:p1", "proj")
+	o := onda(t, s, co, NovaOnda{Titulo: "r3-retry", Ate: "mr-pronta", Ordem: "livre", US: []refs.US{us(t, "1")}})
+	u1 := us(t, "1")
+
+	r1, err := s.ReservarCapacidade(ctx, &co, PedidoReserva{
+		OndaID: o.ID, US: &u1, Classe: ClasseExecutor, Dono: "a", ChaveIdempotente: "A", Worktree: "/tmp/proj",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pane, stExec, papImp := "w1:p2", "exec", "implementacao"
+	rRen, err := s.RenovarReserva(ctx, &co, PedidoRenovacao{
+		ID: r1.ID, Dono: "a", Geracao: 1, PaneID: &pane, StatusUS: &stExec, Papel: &papImp,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rRen.Papel != nil || rRen.PapelAtual == nil || *rRen.PapelAtual != "implementacao" {
+		t.Fatalf("identidade vs estado mutável = papel:%v papel_atual:%v", rRen.Papel, rRen.PapelAtual)
+	}
+
+	// Repetir integralmente o pedido original (sem papel) recupera a mesma reserva com Idempotente=true!
+	rDup, err := s.ReservarCapacidade(ctx, &co, PedidoReserva{
+		OndaID: o.ID, US: &u1, Classe: ClasseExecutor, Dono: "a", ChaveIdempotente: "A", Worktree: "/tmp/proj",
+	})
+	if err != nil || !rDup.Idempotente || rDup.ID != r1.ID {
+		t.Fatalf("repetição do pedido original após renovação com papel = %+v, %v", rDup, err)
+	}
+}

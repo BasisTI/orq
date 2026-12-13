@@ -268,6 +268,9 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if atual.Status == "done" && m.Status != "done" && !m.Forcar {
 			return conflito("transicao_invalida", fmt.Sprintf("%s está em done; voltar para %s exige --forcar", alvo.Chave(), m.Status), "repita com --forcar se a US precisa mesmo reabrir")
 		}
+		if err := s.validarAtualizacaoUSComReservaAtiva(ctx, tx, alvo, atual, m, s.Now().UTC()); err != nil {
+			return err
+		}
 		detalhe := map[string]any{}
 		if atual.Status != m.Status {
 			detalhe["de"], detalhe["para"] = atual.Status, m.Status

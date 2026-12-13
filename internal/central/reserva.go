@@ -120,12 +120,14 @@ type Reserva struct {
 	Classe               string  `json:"classe"`
 	Papel                *string `json:"papel,omitempty"`
 	AutorizacaoRequerida *string `json:"autorizacao_requerida,omitempty"`
+	PapelAtual           *string `json:"papel_atual,omitempty"`
 	Dono                 string  `json:"dono"`
 	ChaveIdempotente     string  `json:"chave_idempotente"`
 	Geracao              int64   `json:"geracao"`
 	Worktree             *string `json:"worktree"`
 	PaneID               *string `json:"pane_id"`
 	PaneVinculadoEm      *string `json:"pane_vinculado_em,omitempty"`
+	UltimoInicioEm       *string `json:"ultimo_inicio_em,omitempty"`
 	Estado               string  `json:"estado"`
 	CriadaEm             string  `json:"criada_em"`
 	RenovadaEm           string  `json:"renovada_em"`
@@ -301,6 +303,86 @@ func autorizacaoMinima(statusUS, papel, autReq string) string {
 	return melhor
 }
 
+// estadoUSReserva consolida, na mesma transação, o estado da onda e da US associado a uma reserva.
+type estadoUSReserva struct {
+	ondaID         int64
+	autorizacaoAte string
+	encerradaEm    *string
+	status         string
+	papel          *string
+	paneID         *string
+	atualizadoEm   string
+}
+
+func carregarEstadoUSReserva(ctx context.Context, q querier, projeto string, ref int) (estadoUSReserva, error) {
+	var e estadoUSReserva
+	err := q.QueryRowContext(ctx, `SELECT us.onda_id, o.autorizacao_ate, o.encerrada_em, us.status, us.papel, us.pane_id, us.atualizado_em
+		FROM us JOIN onda o ON o.id = us.onda_id
+		WHERE us.projeto = ? AND us.ref = ?`, projeto, ref).
+		Scan(&e.ondaID, &e.autorizacaoAte, &e.encerradaEm, &e.status, &e.papel, &e.paneID, &e.atualizadoEm)
+	return e, err
+}
+
+// validarAutorizacaoDespacho é o ponto único de validação de autorização efetiva entre onda, US e
+// reserva, considerando todos os campos (inclusive os já gravados na US/reserva quando omitidos no pedido).
+func validarAutorizacaoDespacho(ondaID int64, autorizacaoAte string, statusEfetivo, papelEfetivo, papelReserva, papelAtualReserva, autReqReserva, autReqPedido string) error {
+	minimo := autorizacaoMinima(statusEfetivo, papelEfetivo, autReqPedido)
+	for _, cand := range []string{
+		autorizacaoMinima("", papelReserva, autReqReserva),
+		autorizacaoMinima("", papelAtualReserva, ""),
+	} {
+		if nivelAutorizacao(cand) > nivelAutorizacao(minimo) {
+			minimo = cand
+		}
+	}
+	if minimo != "" && nivelAutorizacao(autorizacaoAte) < nivelAutorizacao(minimo) {
+		return conflito(CodigoAutorizacaoInsuf,
+			fmt.Sprintf("onda %d autorizada até %s, mas o estado/despacho exige %s", ondaID, autorizacaoAte, minimo),
+			"respeite o limite da onda ou crie uma onda com --ate "+minimo)
+	}
+	return nil
+}
+
+// validarAtualizacaoUSComReservaAtiva centraliza a validação entre AtualizarStatus e reservas ativas
+// da US na mesma transação de escrita (sob TravaEscritaSQL). Sem reserva ativa, preserva 100% o
+// comportamento dos clientes existentes. Com reserva ativa:
+// - bloqueia transições para status ativo (plan/exec/rev) ou papel acima da autorização da onda;
+// - registra ultimo_inicio_em com precisão de nanossegundos quando inicia execução ou troca pane.
+func (s *Store) validarAtualizacaoUSComReservaAtiva(ctx context.Context, tx *tx, alvo usAlvo, atual US, m MudancaStatus, agora time.Time) error {
+	ativas, err := carregarReservas(ctx, tx, `WHERE projeto = ? AND ref = ? AND estado = ?`, alvo.Projeto, alvo.Ref, ReservaAtiva)
+	if err != nil || len(ativas) == 0 {
+		return err
+	}
+	var autorizacaoAte string
+	if err := tx.QueryRowContext(ctx, `SELECT autorizacao_ate FROM onda WHERE id = ?`, alvo.ondaID).Scan(&autorizacaoAte); err != nil {
+		return err
+	}
+	// Transições para status ativo (plan/exec/rev) validam autorização efetiva contra a onda e a
+	// reserva ativa. Transições para done/wait seguem livres para conclusão e recuperação por etapas.
+	if m.Status != "done" && m.Status != "wait" {
+		papelEfetivo := derefStr(atual.Papel)
+		if m.Papel != nil {
+			papelEfetivo = *m.Papel
+		}
+		for _, r := range ativas {
+			if err := validarAutorizacaoDespacho(alvo.ondaID, autorizacaoAte, m.Status, papelEfetivo, derefStr(r.Papel), derefStr(r.PapelAtual), derefStr(r.AutorizacaoRequerida), ""); err != nil {
+				return err
+			}
+		}
+	}
+	// Registra o marco preciso de último início/vínculo quando a US entra/segue ativa ou altera pane.
+	mudouPane := m.Pane != nil && !iguais(atual.PaneID, m.Pane)
+	entrouAtiva := m.Status != "wait" && m.Status != "done"
+	if mudouPane || entrouAtiva {
+		inicioNano := agora.UTC().Format(formatoNanoUTC)
+		if _, err := tx.ExecContext(ctx, `UPDATE reserva SET ultimo_inicio_em = ? WHERE projeto = ? AND ref = ? AND estado = ?`,
+			inicioNano, alvo.Projeto, alvo.Ref, ReservaAtiva); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func derefStr(p *string) string {
 	if p == nil {
 		return ""
@@ -339,9 +421,14 @@ func alvoReconciliacaoReserva(ctx context.Context, q querier, r Reserva) (alvoRe
 	adicionarPane := func(id string, desde time.Time, exato bool) {
 		for i := range alvo.panes {
 			if alvo.panes[i].paneID == id {
-				if desde.After(alvo.panes[i].desde) {
+				switch {
+				case desde.After(alvo.panes[i].desde):
 					alvo.panes[i].desde = desde
 					alvo.panes[i].desdeExato = exato
+				case !exato && alvo.panes[i].desdeExato && desde.Truncate(time.Second).Equal(alvo.panes[i].desde.Truncate(time.Second)):
+					// Se uma atualização imprecisa (truncada ao segundo) ocorreu no mesmo segundo
+					// sem marco exato posterior, preserva o marco exato se já veio de ultimo_inicio_em;
+					// se a atualização imprecisa for de segundo posterior, o caso acima já a promoveu.
 				}
 				return
 			}
@@ -349,24 +436,32 @@ func alvoReconciliacaoReserva(ctx context.Context, q querier, r Reserva) (alvoRe
 		alvo.panes = append(alvo.panes, paneAlvo{paneID: id, desde: desde, desdeExato: exato})
 	}
 
-	if r.PaneID != nil && *r.PaneID != "" {
-		desde := criada
-		exato := false
-		if r.PaneVinculadoEm != nil {
-			if t, ok := parseInstante(*r.PaneVinculadoEm); ok && !t.Before(desde) {
-				desde, exato = t, true
+	// Marco preciso mais recente da reserva (vínculo inicial ou último início de execução).
+	marcoReserva := criada
+	marcoExato := false
+	for _, raw := range []*string{r.PaneVinculadoEm, r.UltimoInicioEm} {
+		if raw != nil {
+			if t, ok := parseInstante(*raw); ok && (!marcoExato || t.After(marcoReserva)) && !t.Before(criada) {
+				marcoReserva, marcoExato = t, true
 			}
 		}
-		adicionarPane(*r.PaneID, desde, exato)
+	}
+
+	if r.PaneID != nil && *r.PaneID != "" {
+		adicionarPane(*r.PaneID, marcoReserva, marcoExato)
 	}
 
 	// Qualquer pane registrado na US precisa ser reconciliado (mesmo se a US voltou a wait ou foi
 	// para done, e mesmo se diverge do pane vinculado na reserva).
 	if usPane != nil && *usPane != "" {
-		desde := criada
-		exato := false
-		if temUSAtu && usAtu.After(desde) {
-			desde = usAtu
+		desde := marcoReserva
+		exato := marcoExato
+		if temUSAtu {
+			// Só substitui por us.atualizado_em (truncado em 1s) se for de um segundo estritamente
+			// posterior ao marco exato da reserva (ex.: atualização externa sem marco exato).
+			if usAtu.After(desde.Truncate(time.Second)) {
+				desde, exato = usAtu, false
+			}
 		}
 		adicionarPane(*usPane, desde, exato)
 	}
@@ -585,7 +680,7 @@ func contarUsoMaquina(ctx context.Context, q querier, maquinaID int64) (LimitesC
 }
 
 func carregarReservas(ctx context.Context, q querier, clause string, args ...any) ([]Reserva, error) {
-	rows, err := q.QueryContext(ctx, `SELECT id, maquina_id, onda_id, projeto, ref, classe, papel, autorizacao_requerida, dono, chave_idempotente, geracao, worktree, pane_id, pane_vinculado_em, estado, criada_em, renovada_em, vence_em, liberada_em, motivo_fim
+	rows, err := q.QueryContext(ctx, `SELECT id, maquina_id, onda_id, projeto, ref, classe, papel, autorizacao_requerida, papel_atual, dono, chave_idempotente, geracao, worktree, pane_id, pane_vinculado_em, ultimo_inicio_em, estado, criada_em, renovada_em, vence_em, liberada_em, motivo_fim
 		FROM reserva `+clause+` ORDER BY id`, args...)
 	if err != nil {
 		return nil, err
@@ -594,7 +689,7 @@ func carregarReservas(ctx context.Context, q querier, clause string, args ...any
 	out := []Reserva{}
 	for rows.Next() {
 		var r Reserva
-		if err := rows.Scan(&r.ID, &r.MaquinaID, &r.OndaID, &r.Projeto, &r.Ref, &r.Classe, &r.Papel, &r.AutorizacaoRequerida, &r.Dono, &r.ChaveIdempotente, &r.Geracao, &r.Worktree, &r.PaneID, &r.PaneVinculadoEm, &r.Estado, &r.CriadaEm, &r.RenovadaEm, &r.VenceEm, &r.LiberadaEm, &r.MotivoFim); err != nil {
+		if err := rows.Scan(&r.ID, &r.MaquinaID, &r.OndaID, &r.Projeto, &r.Ref, &r.Classe, &r.Papel, &r.AutorizacaoRequerida, &r.PapelAtual, &r.Dono, &r.ChaveIdempotente, &r.Geracao, &r.Worktree, &r.PaneID, &r.PaneVinculadoEm, &r.UltimoInicioEm, &r.Estado, &r.CriadaEm, &r.RenovadaEm, &r.VenceEm, &r.LiberadaEm, &r.MotivoFim); err != nil {
 			return nil, err
 		}
 		r.ChaveUS = refs.US{Projeto: r.Projeto, Ref: r.Ref}.Chave()
@@ -680,11 +775,8 @@ func (s *Store) ReservarCapacidade(ctx context.Context, coord *Coordenador, p Pe
 		if o.EncerradaEm != nil {
 			return conflito("onda_encerrada", fmt.Sprintf("a onda %d foi encerrada em %s", o.ID, *o.EncerradaEm), "crie uma onda com orq onda criar")
 		}
-		autReq := autorizacaoMinima("", p.Papel, p.AutorizacaoRequerida)
-		if autReq != "" && nivelAutorizacao(o.AutorizacaoAte) < nivelAutorizacao(autReq) {
-			return conflito(CodigoAutorizacaoInsuf,
-				fmt.Sprintf("onda %d autorizada até %s, mas o despacho exige %s", o.ID, o.AutorizacaoAte, autReq),
-				"respeite o limite da onda ou crie uma onda com --ate "+autReq)
+		if err := validarAutorizacaoDespacho(o.ID, o.AutorizacaoAte, "", p.Papel, "", "", "", p.AutorizacaoRequerida); err != nil {
+			return err
 		}
 
 		var maquinaID int64
@@ -748,6 +840,9 @@ func (s *Store) ReservarCapacidade(ctx context.Context, coord *Coordenador, p Pe
 			}
 			if uEx.Status == "done" {
 				return conflito(CodigoUSConcluida, fmt.Sprintf("%s já está em done; não é permitido confirmar novo despacho", uEx.Chave), "libere a reserva ociosa em vez de retomar a US concluída")
+			}
+			if err := validarAutorizacaoDespacho(o.ID, o.AutorizacaoAte, uEx.Status, derefStr(uEx.Papel), derefStr(ex.Papel), derefStr(ex.PapelAtual), derefStr(ex.AutorizacaoRequerida), p.AutorizacaoRequerida); err != nil {
+				return err
 			}
 			if faltam := depsPendentes(uEx); len(faltam) > 0 {
 				return conflito(CodigoDependenciaPendente, fmt.Sprintf("%s depende de %s", uEx.Chave, strings.Join(faltam, ", ")), "conclua as dependências antes de confirmar o despacho")
@@ -824,9 +919,16 @@ func (s *Store) ReservarCapacidade(ctx context.Context, coord *Coordenador, p Pe
 			}
 		}
 
-		// 6. Revalida estado, dependências e ordem da US alvo.
+		// 6. Revalida estado, autorização efetiva da US, dependências e ordem da US alvo.
 		if alvo.Status == "done" {
 			return conflito(CodigoUSConcluida, fmt.Sprintf("%s já está em done", alvo.Chave), "reabra a US antes de despachar novo agente")
+		}
+		papelAlvo := p.Papel
+		if papelAlvo == "" {
+			papelAlvo = derefStr(alvo.Papel)
+		}
+		if err := validarAutorizacaoDespacho(o.ID, o.AutorizacaoAte, alvo.Status, papelAlvo, p.Papel, p.Papel, p.AutorizacaoRequerida, p.AutorizacaoRequerida); err != nil {
+			return err
 		}
 		if faltam := depsPendentes(*alvo); len(faltam) > 0 {
 			return conflito(CodigoDependenciaPendente, fmt.Sprintf("%s depende de %s", alvo.Chave, strings.Join(faltam, ", ")), "conclua as dependências antes de reservar")
@@ -958,9 +1060,9 @@ func (s *Store) ReservarCapacidade(ctx context.Context, coord *Coordenador, p Pe
 		// 10. Grava a reserva e o evento no diário na mesma transação curta.
 		venceStr := agora.Add(ttl).Format(time.RFC3339)
 		var id int64
-		if err := tx.QueryRowContext(ctx, `INSERT INTO reserva (maquina_id, onda_id, projeto, ref, classe, papel, autorizacao_requerida, dono, chave_idempotente, geracao, worktree, estado, criada_em, renovada_em, vence_em)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-			maquinaID, o.ID, alvo.Projeto, alvo.Ref, p.Classe, nulo(p.Papel), nulo(p.AutorizacaoRequerida), dono, chave, novaGeracao, worktree, ReservaAtiva, agoraStr, agoraStr, venceStr).Scan(&id); err != nil {
+		if err := tx.QueryRowContext(ctx, `INSERT INTO reserva (maquina_id, onda_id, projeto, ref, classe, papel, autorizacao_requerida, papel_atual, dono, chave_idempotente, geracao, worktree, estado, criada_em, renovada_em, vence_em)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+			maquinaID, o.ID, alvo.Projeto, alvo.Ref, p.Classe, nulo(p.Papel), nulo(p.AutorizacaoRequerida), nulo(p.Papel), dono, chave, novaGeracao, worktree, ReservaAtiva, agoraStr, agoraStr, venceStr).Scan(&id); err != nil {
 			return err
 		}
 		detalhe := map[string]any{
@@ -1056,28 +1158,30 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 		if pane != nil && r.PaneID != nil && *r.PaneID != "" && *r.PaneID != *pane {
 			return conflito(CodigoReservaFencing, fmt.Sprintf("reserva %d já está vinculada ao pane %s", r.ID, *r.PaneID), "libere a reserva antes de vincular outro pane")
 		}
-		var encerrada *string
-		var autorizacaoAte string
-		if err := tx.QueryRowContext(ctx, `SELECT encerrada_em, autorizacao_ate FROM onda WHERE id = ?`, r.OndaID).Scan(&encerrada, &autorizacaoAte); err != nil {
+		est, err := carregarEstadoUSReserva(ctx, tx, r.Projeto, r.Ref)
+		if err != nil {
 			return err
 		}
-		if encerrada != nil {
-			return conflito("onda_encerrada", fmt.Sprintf("a onda %d foi encerrada em %s", r.OndaID, *encerrada), "")
+		if est.ondaID != r.OndaID {
+			return naoEncontrado(fmt.Sprintf("%s não pertence mais à onda %d", r.ChaveUS, r.OndaID), "")
 		}
-		// Revalida sempre o mínimo de autorização (status_us, papel efetivo e autorização original).
-		papelEfetivo := derefStr(r.Papel)
-		if p.Papel != nil {
-			papelEfetivo = *p.Papel
+		if est.encerradaEm != nil {
+			return conflito("onda_encerrada", fmt.Sprintf("a onda %d foi encerrada em %s", r.OndaID, *est.encerradaEm), "")
 		}
-		statusEfetivo := ""
+		if est.status == "done" {
+			return conflito(CodigoUSConcluida, fmt.Sprintf("%s já está em done", r.ChaveUS), "libere a reserva ociosa ou reabra a US com --forcar")
+		}
+		// Revalida sempre o mínimo de autorização combinando estado atual da US, reserva e pedido.
+		statusEfetivo := est.status
 		if p.StatusUS != nil {
 			statusEfetivo = *p.StatusUS
 		}
-		autMin := autorizacaoMinima(statusEfetivo, papelEfetivo, derefStr(r.AutorizacaoRequerida))
-		if autMin != "" && nivelAutorizacao(autorizacaoAte) < nivelAutorizacao(autMin) {
-			return conflito(CodigoAutorizacaoInsuf,
-				fmt.Sprintf("onda %d autorizada até %s, mas a renovação/transição exige %s", r.OndaID, autorizacaoAte, autMin),
-				"respeite o limite da onda ou crie uma onda com --ate "+autMin)
+		papelEfetivo := derefStr(est.papel)
+		if p.Papel != nil {
+			papelEfetivo = *p.Papel
+		}
+		if err := validarAutorizacaoDespacho(r.OndaID, est.autorizacaoAte, statusEfetivo, papelEfetivo, derefStr(r.Papel), derefStr(r.PapelAtual), derefStr(r.AutorizacaoRequerida), ""); err != nil {
+			return err
 		}
 
 		paneEfetivo := pane
@@ -1088,19 +1192,11 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 			if paneEfetivo == nil || *paneEfetivo == "" {
 				return uso("status_us exige pane_id vinculado na reserva antes de iniciar a execução", "passe pane_id na mesma renovação")
 			}
-			var usOnda int64
-			var usStatus string
-			var usPane, usPapel, usEspera *string
+			var usEspera *string
 			var usRodada *int
-			if err := tx.QueryRowContext(ctx, `SELECT onda_id, status, pane_id, papel, rodada, espera_motivo FROM us WHERE projeto = ? AND ref = ?`, r.Projeto, r.Ref).
-				Scan(&usOnda, &usStatus, &usPane, &usPapel, &usRodada, &usEspera); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT rodada, espera_motivo FROM us WHERE projeto = ? AND ref = ?`, r.Projeto, r.Ref).
+				Scan(&usRodada, &usEspera); err != nil {
 				return err
-			}
-			if usOnda != r.OndaID {
-				return naoEncontrado(fmt.Sprintf("%s não pertence mais à onda %d", r.ChaveUS, r.OndaID), "")
-			}
-			if usStatus == "done" {
-				return conflito(CodigoUSConcluida, fmt.Sprintf("%s já está em done", r.ChaveUS), "reabra a US com --forcar antes de iniciar execução")
 			}
 			if usEspera != nil {
 				if _, err := tx.ExecContext(ctx, `UPDATE us SET espera_motivo = NULL WHERE projeto = ? AND ref = ?`, r.Projeto, r.Ref); err != nil {
@@ -1122,10 +1218,10 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 				return err
 			}
 			detUS := map[string]any{"status": *p.StatusUS, "pane_id": *paneEfetivo}
-			if usStatus != *p.StatusUS {
-				detUS["de"], detUS["para"] = usStatus, *p.StatusUS
+			if est.status != *p.StatusUS {
+				detUS["de"], detUS["para"] = est.status, *p.StatusUS
 			}
-			if p.Papel != nil && !iguais(usPapel, p.Papel) {
+			if p.Papel != nil && !iguais(est.papel, p.Papel) {
 				detUS["papel"] = *p.Papel
 			}
 			if p.Rodada != nil && (usRodada == nil || *usRodada != *p.Rodada) {
@@ -1142,14 +1238,18 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 				return err
 			}
 		}
-		var paneVinculadoEm *string
-		if pane != nil && (r.PaneID == nil || *r.PaneID == "") {
-			v := agora.Format(formatoNanoUTC)
-			paneVinculadoEm = &v
+		var paneVinculadoEm, ultimoInicioEm *string
+		agoraNano := agora.Format(formatoNanoUTC)
+		vinculouPane := pane != nil && (r.PaneID == nil || *r.PaneID == "")
+		if vinculouPane {
+			paneVinculadoEm = &agoraNano
+		}
+		if vinculouPane || p.StatusUS != nil {
+			ultimoInicioEm = &agoraNano
 		}
 		venceStr := agora.Add(ttl).Format(time.RFC3339)
-		if _, err := tx.ExecContext(ctx, `UPDATE reserva SET renovada_em = ?, vence_em = ?, pane_id = COALESCE(?, pane_id), pane_vinculado_em = COALESCE(pane_vinculado_em, ?), papel = COALESCE(?, papel) WHERE id = ?`,
-			agoraStr, venceStr, pane, paneVinculadoEm, p.Papel, r.ID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE reserva SET renovada_em = ?, vence_em = ?, pane_id = COALESCE(?, pane_id), pane_vinculado_em = COALESCE(pane_vinculado_em, ?), ultimo_inicio_em = COALESCE(?, ultimo_inicio_em), papel_atual = COALESCE(?, papel_atual) WHERE id = ?`,
+			agoraStr, venceStr, pane, paneVinculadoEm, ultimoInicioEm, p.Papel, r.ID); err != nil {
 			return err
 		}
 		if err := s.registrar(ctx, tx, evento{
@@ -1308,30 +1408,21 @@ func (s *Store) ConferirReserva(ctx context.Context, id int64, dono string, gera
 		if r.VenceEm <= s.agora() {
 			return conflito(CodigoReservaExpirada, fmt.Sprintf("reserva %d venceu em %s", r.ID, r.VenceEm), "reconcilie e faça uma nova reserva")
 		}
-		var encerrada *string
-		var autorizacaoAte string
-		if err := tx.QueryRowContext(ctx, `SELECT encerrada_em, autorizacao_ate FROM onda WHERE id = ?`, r.OndaID).Scan(&encerrada, &autorizacaoAte); err != nil {
+		est, err := carregarEstadoUSReserva(ctx, tx, r.Projeto, r.Ref)
+		if err != nil {
 			return err
 		}
-		if encerrada != nil {
-			return conflito("onda_encerrada", fmt.Sprintf("a onda %d foi encerrada em %s", r.OndaID, *encerrada), "")
-		}
-		autMin := autorizacaoMinima("", derefStr(r.Papel), derefStr(r.AutorizacaoRequerida))
-		if autMin != "" && nivelAutorizacao(autorizacaoAte) < nivelAutorizacao(autMin) {
-			return conflito(CodigoAutorizacaoInsuf,
-				fmt.Sprintf("onda %d autorizada até %s, mas a reserva exige %s", r.OndaID, autorizacaoAte, autMin),
-				"respeite o limite da onda")
-		}
-		var usOnda int64
-		var usStatus string
-		if err := tx.QueryRowContext(ctx, `SELECT onda_id, status FROM us WHERE projeto = ? AND ref = ?`, r.Projeto, r.Ref).Scan(&usOnda, &usStatus); err != nil {
-			return err
-		}
-		if usOnda != r.OndaID {
+		if est.ondaID != r.OndaID {
 			return naoEncontrado(fmt.Sprintf("%s não pertence mais à onda %d", r.ChaveUS, r.OndaID), "")
 		}
-		if usStatus == "done" {
+		if est.encerradaEm != nil {
+			return conflito("onda_encerrada", fmt.Sprintf("a onda %d foi encerrada em %s", r.OndaID, *est.encerradaEm), "")
+		}
+		if est.status == "done" {
 			return conflito(CodigoUSConcluida, fmt.Sprintf("%s já está em done; não é permitido confirmar novo despacho", r.ChaveUS), "libere a reserva ociosa")
+		}
+		if err := validarAutorizacaoDespacho(r.OndaID, est.autorizacaoAte, est.status, derefStr(est.papel), derefStr(r.Papel), derefStr(r.PapelAtual), derefStr(r.AutorizacaoRequerida), ""); err != nil {
+			return err
 		}
 		out = r
 		return nil
@@ -1371,7 +1462,7 @@ func (s *Store) ListarReservas(ctx context.Context, f FiltroReservas) ([]Reserva
 		if f.ApenasAtivas {
 			where, args = append(where, "r.estado = ?"), append(args, ReservaAtiva)
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT r.id, r.maquina_id, r.onda_id, r.projeto, r.ref, r.classe, r.papel, r.autorizacao_requerida, r.dono, r.chave_idempotente, r.geracao, r.worktree, r.pane_id, r.pane_vinculado_em, r.estado, r.criada_em, r.renovada_em, r.vence_em, r.liberada_em, r.motivo_fim
+		rows, err := tx.QueryContext(ctx, `SELECT r.id, r.maquina_id, r.onda_id, r.projeto, r.ref, r.classe, r.papel, r.autorizacao_requerida, r.papel_atual, r.dono, r.chave_idempotente, r.geracao, r.worktree, r.pane_id, r.pane_vinculado_em, r.ultimo_inicio_em, r.estado, r.criada_em, r.renovada_em, r.vence_em, r.liberada_em, r.motivo_fim
 			FROM reserva r JOIN onda o ON o.id = r.onda_id WHERE `+strings.Join(where, " AND ")+` ORDER BY r.id`, args...)
 		if err != nil {
 			return err
@@ -1380,7 +1471,7 @@ func (s *Store) ListarReservas(ctx context.Context, f FiltroReservas) ([]Reserva
 		out = []Reserva{}
 		for rows.Next() {
 			var r Reserva
-			if err := rows.Scan(&r.ID, &r.MaquinaID, &r.OndaID, &r.Projeto, &r.Ref, &r.Classe, &r.Papel, &r.AutorizacaoRequerida, &r.Dono, &r.ChaveIdempotente, &r.Geracao, &r.Worktree, &r.PaneID, &r.PaneVinculadoEm, &r.Estado, &r.CriadaEm, &r.RenovadaEm, &r.VenceEm, &r.LiberadaEm, &r.MotivoFim); err != nil {
+			if err := rows.Scan(&r.ID, &r.MaquinaID, &r.OndaID, &r.Projeto, &r.Ref, &r.Classe, &r.Papel, &r.AutorizacaoRequerida, &r.PapelAtual, &r.Dono, &r.ChaveIdempotente, &r.Geracao, &r.Worktree, &r.PaneID, &r.PaneVinculadoEm, &r.UltimoInicioEm, &r.Estado, &r.CriadaEm, &r.RenovadaEm, &r.VenceEm, &r.LiberadaEm, &r.MotivoFim); err != nil {
 				return err
 			}
 			r.ChaveUS = refs.US{Projeto: r.Projeto, Ref: r.Ref}.Chave()

@@ -20,14 +20,18 @@ CREATE TABLE reserva (
   projeto               TEXT COLLATE "C" NOT NULL,
   ref                   BIGINT NOT NULL,
   classe                TEXT COLLATE "C" NOT NULL CHECK (classe IN ('executor', 'revisor', 'build_pesado')),
+  -- Identidade imutável do pedido original (comparada na idempotência).
   papel                 TEXT COLLATE "C" CHECK (papel IN ('planejamento', 'implementacao', 'revisao')),
   autorizacao_requerida TEXT COLLATE "C" CHECK (autorizacao_requerida IN ('plano', 'mr-pronta', 'merge')),
+  -- Estado mutável da execução (papel atual e marcos precisos de vínculo/início).
+  papel_atual           TEXT COLLATE "C" CHECK (papel_atual IN ('planejamento', 'implementacao', 'revisao')),
   dono                  TEXT COLLATE "C" NOT NULL,
   chave_idempotente     TEXT COLLATE "C" NOT NULL,
   geracao               BIGINT NOT NULL,
   worktree              TEXT COLLATE "C",
   pane_id               TEXT COLLATE "C",
   pane_vinculado_em     TEXT COLLATE "C",
+  ultimo_inicio_em      TEXT COLLATE "C",
   estado                TEXT COLLATE "C" NOT NULL CHECK (estado IN ('ativa', 'liberada', 'expirada')),
   criada_em             TEXT COLLATE "C" NOT NULL,
   renovada_em           TEXT COLLATE "C" NOT NULL,
