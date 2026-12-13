@@ -68,10 +68,11 @@ type chaveAlvoCI struct {
 }
 
 type estadoConfirmadoAlvo struct {
-	confirmado   bool
-	sha          string
-	pipelineID   int64
-	falhasAtivas map[string]int64 // jobName -> jobID ativo em falha obrigatória definitiva
+	confirmado             bool
+	sha                    string
+	pipelineID             int64
+	falhasConfirmadas      map[string]int64 // jobName -> jobID confirmado em falha obrigatória definitiva
+	substituidoOuResolvido map[string]bool  // jobName com evidência positiva de substituição, resolução ou falha transitória
 }
 
 func (o *ObservadorCI) agora() time.Time {
@@ -246,7 +247,7 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 	}
 	if mr.HeadPipeline == nil || mr.HeadPipeline.SHA != mr.SHA {
 		// Head novo ainda sem pipeline correspondente: confirma o novo SHA (invalida avisos do SHA antigo).
-		return estadoConfirmadoAlvo{confirmado: true, sha: mr.SHA, pipelineID: 0, falhasAtivas: map[string]int64{}}, nil
+		return estadoConfirmadoAlvo{confirmado: true, sha: mr.SHA, pipelineID: 0, falhasConfirmadas: map[string]int64{}, substituidoOuResolvido: map[string]bool{}}, nil
 	}
 	p := mr.HeadPipeline
 	obsBase := central.ObservacaoCI{
@@ -278,7 +279,7 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 			// Pipeline externa (external / external_pull_request_event) ou push nunca aceita nem emite sinal.
 			obsBase.EstadoAceite = central.EstadoAceitePendente
 			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
-			return estadoConfirmadoAlvo{confirmado: true, sha: mr.SHA, pipelineID: p.ID, falhasAtivas: map[string]int64{}}, err
+			return estadoConfirmadoAlvo{confirmado: true, sha: mr.SHA, pipelineID: p.ID, falhasConfirmadas: map[string]int64{}, substituidoOuResolvido: map[string]bool{}}, err
 		}
 	}
 
@@ -309,25 +310,48 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 	}
 
 	est := estadoConfirmadoAlvo{
-		confirmado:   true,
-		sha:          mr.SHA,
-		pipelineID:   p.ID,
-		falhasAtivas: map[string]int64{},
+		confirmado:             true,
+		sha:                    mr.SHA,
+		pipelineID:             p.ID,
+		falhasConfirmadas:      map[string]int64{},
+		substituidoOuResolvido: map[string]bool{},
 	}
+	// Jobs que já não estão em falha definitiva na listagem atual (ex.: retry 502 running/success,
+	// allow_failure=true ou falha transitória explícita) têm evidência positiva de resolução/substituição.
+	marcarResolvidosDe := func(lista []TentativaAtivaCI) {
+		for _, a := range lista {
+			j := a.Job
+			if j.Status != "failed" || j.AllowFailure || FalhaTransitoriaCI(j.FailureReason) {
+				est.substituidoOuResolvido[j.Name] = true
+			}
+		}
+	}
+	marcarResolvidosDe(ativas)
 
 	switch p.Status {
 	case "success":
 		err := o.avaliarAceite(ctx, alvo, mr, obsBase, jobs, ativas)
 		return est, err
 	case "failed", "canceled", "skipped", "manual":
-		falhasConf, descartou, err := o.avaliarFalhasObrigatorias(ctx, alvo, mr, obsBase, assinaturas, ativas)
+		resFalhas, err := o.avaliarFalhasObrigatorias(ctx, alvo, mr, obsBase, assinaturas, ativas)
 		if err != nil {
 			return estadoConfirmadoAlvo{confirmado: false}, err
 		}
-		if descartou {
-			return estadoConfirmadoAlvo{confirmado: false}, nil
+		for k, v := range resFalhas.falhasConfirmadas {
+			est.falhasConfirmadas[k] = v
 		}
-		est.falhasAtivas = falhasConf
+		for k, v := range resFalhas.substituidoOuResolvido {
+			if v {
+				est.substituidoOuResolvido[k] = true
+			}
+		}
+		// S3: se a leitura inicial ou a confirmação revelar retry/job obrigatório ativo (ex.: 502 running),
+		// descarta o desfecho terminal antigo e mantém observação pendente até nova leitura consistente.
+		if resFalhas.descartado || resFalhas.temJobAtivo || temJobObrigatorioAtivo(ativas) {
+			obsBase.EstadoAceite = central.EstadoAceitePendente
+			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+			return est, err
+		}
 		// Revalida MR antes de registrar desfecho terminal.
 		ok, err := o.revalidarMR(ctx, alvo, mr, "terminal")
 		if err != nil {
@@ -359,11 +383,21 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 		if _, err := o.St.RegistrarObservacaoCI(ctx, obsBase); err != nil {
 			return estadoConfirmadoAlvo{confirmado: false}, err
 		}
-		falhasConf, descartou, err := o.avaliarFalhasObrigatorias(ctx, alvo, mr, obsBase, assinaturas, ativas)
-		if err != nil || descartou {
+		resFalhas, err := o.avaliarFalhasObrigatorias(ctx, alvo, mr, obsBase, assinaturas, ativas)
+		if err != nil {
 			return estadoConfirmadoAlvo{confirmado: false}, err
 		}
-		est.falhasAtivas = falhasConf
+		for k, v := range resFalhas.falhasConfirmadas {
+			est.falhasConfirmadas[k] = v
+		}
+		for k, v := range resFalhas.substituidoOuResolvido {
+			if v {
+				est.substituidoOuResolvido[k] = true
+			}
+		}
+		if resFalhas.descartado {
+			return estadoConfirmadoAlvo{confirmado: false}, nil
+		}
 		return est, nil
 	}
 }
@@ -400,9 +434,29 @@ func acharJobAtivo(ativas []TentativaAtivaCI, nome string) (TentativaAtivaCI, bo
 	return TentativaAtivaCI{}, false
 }
 
+func temJobObrigatorioAtivo(ativas []TentativaAtivaCI) bool {
+	for _, a := range ativas {
+		if a.Job.AllowFailure || a.Job.Retried {
+			continue
+		}
+		if JobStatusAtivoCI(a.Job.Status) {
+			return true
+		}
+	}
+	return false
+}
+
+type resultadoAvaliacaoFalhas struct {
+	falhasConfirmadas      map[string]int64
+	substituidoOuResolvido map[string]bool
+	temJobAtivo            bool
+	descartado             bool
+}
+
 // avaliarFalhasObrigatorias identifica falhas obrigatórias não transitórias, revalida a MR e faz a
 // segunda consulta de jobs para confirmar a tentativa ativa e reclassificar a falha antes de gravar
-// sinais (S1). Conserva o erro HTTP da segunda consulta de jobs quando ela falha (ressalva da #96).
+// sinais (S1). Distingue evidência positiva de substituição/resolução (cancela) de confirmação
+// incerta/vazia/sem failure_reason (suspende sem cancelar, S2) e detecta retry ativo (S3).
 func (o *ObservadorCI) avaliarFalhasObrigatorias(
 	ctx context.Context,
 	alvo AlvoCI,
@@ -410,8 +464,11 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 	obsBase central.ObservacaoCI,
 	assinaturas []central.AssinaturaCI,
 	ativas []TentativaAtivaCI,
-) (falhasConfirmadas map[string]int64, descartado bool, err error) {
-	falhasConfirmadas = map[string]int64{}
+) (resultadoAvaliacaoFalhas, error) {
+	res := resultadoAvaliacaoFalhas{
+		falhasConfirmadas:      map[string]int64{},
+		substituidoOuResolvido: map[string]bool{},
+	}
 	var candidatas []TentativaAtivaCI
 	for _, a := range ativas {
 		if !falhaObrigatoriaDefinitiva(alvo.Forja, a.Job) {
@@ -423,7 +480,7 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 		candidatas = append(candidatas, a)
 	}
 	if len(candidatas) == 0 {
-		return falhasConfirmadas, false, nil
+		return res, nil
 	}
 
 	// 1. Revalida MR antes de emitir sinais: push ou mudança de status descarta o snapshot antigo.
@@ -435,10 +492,11 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 		obsBase.UltimoErroMensagem = msg
 		obsBase.UltimoErroHTTP = stHTTP
 		_, _ = o.St.RegistrarObservacaoCI(ctx, obsBase)
-		return nil, false, err
+		return res, err
 	}
 	if !ok {
-		return nil, true, nil
+		res.descartado = true
+		return res, nil
 	}
 
 	// 2. Segunda consulta de jobs: confirma que cada candidato segue sendo a tentativa ativa
@@ -452,9 +510,10 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 		obsBase.UltimoErroMensagem = msg
 		obsBase.UltimoErroHTTP = stHTTP
 		_, _ = o.St.RegistrarObservacaoCI(ctx, obsBase)
-		return nil, false, err
+		return res, err
 	}
 	ativasConf := ResumirTentativasAtivas(jobsConf)
+	res.temJobAtivo = temJobObrigatorioAtivo(ativasConf)
 	porNome := map[string]TentativaAtivaCI{}
 	for _, a := range ativasConf {
 		porNome[a.Job.Name] = a
@@ -462,11 +521,20 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 
 	for _, c := range candidatas {
 		atual, existe := porNome[c.Job.Name]
-		if !existe || atual.Job.ID != c.Job.ID || !falhaObrigatoriaDefinitiva(alvo.Forja, atual.Job) {
-			// Substituído por retry, virou opcional ou falha transitória/indeterminada: descarta.
+		if !existe {
+			// Confirmação devolveu lista sem o job (ex.: resposta vazia []): incerto -> suspende, NÃO cancela (S2).
 			continue
 		}
-		falhasConfirmadas[atual.Job.Name] = atual.Job.ID
+		if atual.Job.ID != c.Job.ID || atual.Job.Status != "failed" || atual.Job.AllowFailure || atual.Job.Retried || FalhaTransitoriaCI(atual.Job.FailureReason) {
+			// Evidência positiva de retry, resolução, opcional ou falha transitória explícita -> pode cancelar pendente.
+			res.substituidoOuResolvido[c.Job.Name] = true
+			continue
+		}
+		if !falhaObrigatoriaDefinitiva(alvo.Forja, atual.Job) {
+			// Ex.: status=failed no GitLab sem failure_reason -> classificação incerta: suspende, NÃO cancela (S2).
+			continue
+		}
+		res.falhasConfirmadas[atual.Job.Name] = atual.Job.ID
 		var reason *string
 		if atual.Job.FailureReason != "" {
 			r := atual.Job.FailureReason
@@ -496,10 +564,10 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 			DetectadoEm:           o.agoraISO(),
 		})
 		if err != nil {
-			return nil, false, err
+			return res, err
 		}
 	}
-	return falhasConfirmadas, false, nil
+	return res, nil
 }
 
 func (o *ObservadorCI) avaliarAceite(
@@ -732,9 +800,19 @@ func (o *ObservadorCI) entregarAvisosPendentes(ctx context.Context, confirmados 
 			// Erro de acesso (ex.: HTTP 401/403) ou alvo não confirmado neste ciclo: suspende reenvio (S2).
 			continue
 		}
-		if av.Sinal.SHA != est.sha || av.Sinal.PipelineID != est.pipelineID || est.falhasAtivas[av.Sinal.Job] != av.Sinal.JobID {
-			// Superado por push, nova pipeline ou retry: invalida definitivamente sem entregar (S2).
-			_ = o.St.RegistrarFalhaAvisoCI(ctx, av.Sinal.ID, av.Assinante, central.PrefixoMotivoSuperado+" sha, pipeline ou tentativa substituída")
+		if av.Sinal.SHA != est.sha || av.Sinal.PipelineID != est.pipelineID {
+			// Evidência positiva de push ou nova pipeline: invalida definitivamente sem entregar.
+			_ = o.St.RegistrarFalhaAvisoCI(ctx, av.Sinal.ID, av.Assinante, central.PrefixoMotivoSuperado+" sha ou pipeline substituída")
+			continue
+		}
+		if jid, ok := est.falhasConfirmadas[av.Sinal.Job]; ok && jid == av.Sinal.JobID {
+			// Falha ativa confirmada neste ciclo: procede com entrega.
+		} else if est.substituidoOuResolvido[av.Sinal.Job] || (est.falhasConfirmadas[av.Sinal.Job] != 0 && est.falhasConfirmadas[av.Sinal.Job] != av.Sinal.JobID) {
+			// Evidência positiva de substituição (retry), resolução ou reclassificação transitória: cancela.
+			_ = o.St.RegistrarFalhaAvisoCI(ctx, av.Sinal.ID, av.Assinante, central.PrefixoMotivoSuperado+" tentativa substituída ou resolvida")
+			continue
+		} else {
+			// Resposta incerta (ex.: confirmação vazia [] ou sem failure_reason): suspende e NÃO cancela (S2).
 			continue
 		}
 		entregar := o.Entregar

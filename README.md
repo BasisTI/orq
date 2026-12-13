@@ -682,16 +682,22 @@ Cada item sai em `removido`, `preservado` (com o motivo), `falhou` ou `ausente` 
 
 ### Observação consolidada e aviso antecipado de CI (US #143 / API v9)
 
-O daemon do `orq` mantém um único observador por `(forja, instância, projeto, MR, SHA, pipeline)` compartilhado entre todos os assinantes daquela MR (`orq ci assinar <url-mr>`). Ele faz um único fluxo de consultas somente leitura à forja (com paginação completa no GitLab e no GitHub, validando `total_count`), identifica job e tentativa (derivando nova tentativa por `job_id` quando a forja lista apenas a tentativa atual), reconcilia pelo banco após reinício sem repetir alertas, descarta eventos obsoletos em push/retry, invalida entregas pendentes superadas, suspende reenvios em erro de acesso, isola leituras/escritas/entregas por dono e máquina no servidor, nunca emite falso alerta em falha opcional, transitória ou resposta incompleta, e mantém o diagnóstico antecipado estritamente separado do aceite (que continua exigindo `merge_request_event`, pipeline completa `success`, `check-quality` com evidência positiva específica de análise além do rodapé do runner, revalidação do head e reconfirmação dos jobs após ler o trace). A duração total é medida apenas em estado terminal e recalculada com o fim definitivo.
+O daemon do `orq` mantém um único observador por `(dono, máquina, forja, instância, projeto, MR, SHA, pipeline)` compartilhado entre todos os assinantes daquele escopo (`orq ci assinar <url-mr>`).
 
-Comandos:
+**Estratégia e garantias:**
+- **Isolamento por dono e máquina desde o schema SQL:** assinaturas, observações, sinais e entregas são particionados por `(dono_id, maquina_id)` (`0023_ci_observacao.sql`), impedindo interferência entre usuários distintos mesmo quando ambos assinam a mesma URL. Assinantes do mesmo escopo compartilham um único fluxo de consultas à forja.
+- **Entrega idempotente e suspensão segura:** `RegistrarSinalCI` reconcilia entregas para todos os assinantes ativos do escopo sem jamais reemitir entregas já concluídas. Respostas incertas (lista vazia na confirmação, `failed` sem `failure_reason`, erro HTTP/acesso 401/403) **suspendem** o reenvio sem cancelar o aviso; cancelamento definitivo (`superado:`) só ocorre com evidência positiva de novo head, nova pipeline, retry, resolução ou falha transitória explícita.
+- **Snapshot coerente e reconfirmação:** paginação completa no GitLab (`--paginate` / `X-Next-Page`) e no GitHub (`--paginate` / `Link: rel="next"`), rejeitando sobreposição/duplicação de IDs entre páginas ou contagem abaixo de `total_count`. Em pipeline `success`, o observador reconfirma os jobs após ler o trace; em pipeline `failed`, descarta o desfecho terminal se a confirmação revelar retry/job obrigatório ativo.
+- **Evidência positiva inequívoca e invariante de aceite no servidor:** diagnóstico antecipado (`diagnostico_antecipado=true`, `aceite=false`) nunca aprova. O servidor recusa `estado_aceite=aceita` sem `pipeline_status=success` e (no GitLab) sem `merge_request_event`, `check_quality_status=success` e evidência não vazia. A análise do trace descarta comandos ecoados (com/sem ANSI), declarações explícitas de análise ignorada/pulada/desabilitada, `0 target(s)` e resumos Maven com todos os testes pulados (`Tests run == Skipped`), exigindo resultado positivo específico dos templates suportados. A duração total é medida apenas em estado terminal e recalculada com o fim definitivo.
+
+**Comandos:**
 - `orq ci assinar <url-mr> [--assinante <id>] [--pane <id>] [--us <ref>] [--jobs-obrigatorios <csv>]`
 - `orq ci cancelar <url-mr> [--assinante <id>]`
 - `orq ci assinaturas [--mr <url>] [--assinante <id>] [--todas]`
 - `orq ci sinais [--mr <url>] [--sha <sha>] [--pipeline <id>] [--job <nome>]`
 - `orq ci metricas [--forja <forja>] [--projeto <projeto>] [--mr <iid>] [--de <data>] [--ate <data>]`
 
-Em falha ou indisponibilidade do daemon, mantenha o script `scripts/esperar-pipeline-mr.sh` da skill `basis-ci-gitlab` como contingência.
+**Limites e contingência:** a observação nas forjas é estritamente somente leitura. Cada escopo `(dono, máquina)` mantém seu próprio estado autoritativo no banco (dois usuários diferentes não compartilham estado nem credenciais de forja entre si). Em falha ou indisponibilidade do daemon, mantenha o script `scripts/esperar-pipeline-mr.sh` da skill `basis-ci-gitlab` como contingência.
 
 **Upgrade (API v8 → v9, schema 22 → 23):** a migration `0023_ci_observacao.sql` é puramente aditiva (`leitor-minimo 17`, `escritor-minimo 19`). Como novos métodos RPC foram adicionados, a versão da API subiu para `v9`: atualize e reinicie o `orq servidor` primeiro (ele aplica a migration `0023`), e em seguida rode `orq upgrade` nas máquinas clientes/daemons para que falem a API `v9`.
 

@@ -157,13 +157,47 @@ var (
 	reHTTPStatus     = regexp.MustCompile(`(?i)\bHTTP\s+([1-5][0-9]{2})\b|\b([45][0-9]{2})\s+(Unauthorized|Forbidden|Not\s+Found|Internal\s+Server\s+Error|Bad\s+Gateway|Service\s+Unavailable)\b`)
 	reANSI           = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)`)
 	reComandoEco     = regexp.MustCompile(`^(\$\s|\+\s)`)
-	reAnaliseNegGlob = regexp.MustCompile(`(?i)(\b0\s+target(\(s\)|s)?\s+analisad|\ban[aá]lise\s+(ignorada|desabilitada|desativada|pulada|skip)|\bsonar(qube)?\s+(desativad[oa]|desabilitad[oa]|ignorad[oa]|skipped|disabled)|\bquality\s+gate(\s+status)?\s*[:=]?\s*(skipped|disabled|desativad[oa]|desabilitad[oa])|\bcheck-quality\s+(ignorad[oa]|desabilitad[oa]|desativad[oa]|skipped|disabled)|\bsem\s+an[aá]lise\b)`)
-	reLinhaNeg       = regexp.MustCompile(`(?i)(desativad[oa]|desabilitad[oa]|disabled|ignorad[oa]|puland[oa]|not\s+configured|n[aã]o\s+configurad[oa]|no\s+tests|nenhum\s+teste|\b0\s+tests?\s+run\b|tests\s+run:\s*0\b|\banalysis\s+skipped\b)`)
-	reEvidenciaCI    = regexp.MustCompile(`(?i)(analisando\s+target\s+\S+|\b[1-9][0-9]*\s+target(\(s\)|s)?\s+analisad[oa]s?\b|check-quality:\s*(ok|aprovad[oa]|conclu[ií]d[oa]|passed)\b|analysis\s+successful|info:\s*analysis\s+total\s+time:|quality\s+gate(\s+status)?\s*[:=]\s*(ok|passed|aprovad[oa])\b|tests\s+run:\s*[1-9][0-9]*|test\s+suites:\s*[1-9][0-9]*\s+passed|\b[1-9][0-9]*\s+passed\b)`)
+	reAnaliseNegGlob = regexp.MustCompile(`(?i)(\b0\s+target(\(s\)|s)?\s+analisad|\ban[aá]lise\s+(ignorada|desabilitada|desativada|pulada|skip)|\b(ignorando|pulando|desabilitando|desativando)\s+[^\n]*an[aá]lise|\banalysis\s+(skipped|ignored|disabled)|\b(skipping|ignoring)\s+[^\n]*(analysis|sonar|quality|check-quality)|\bsonar(qube)?\s*[:=-]?\s*(desativad[oa]|desabilitad[oa]|ignorad[oa]|skipped|disabled)|\bquality\s+gate(\s+status)?\s*[:=]?\s*(skipped|disabled|desativad[oa]|desabilitad[oa])|\bcheck-quality\s*[:=-]?[^\n]*\b(ignorad[oa]|desabilitad[oa]|desativad[oa]|skipped|disabled)\b|\bsem\s+an[aá]lise\b)`)
+	reLinhaNeg       = regexp.MustCompile(`(?i)(desativad[oa]|desabilitad[oa]|disabled|ignorad[oa]|puland[oa]|not\s+configured|n[aã]o\s+configurad[oa]|no\s+tests|nenhum\s+teste|\b0\s+tests?\s+run\b|tests\s+run:\s*0\b|\bskipped\b)`)
+	reMavenTestsRun  = regexp.MustCompile(`(?i)\btests\s+run:\s*([0-9]+)`)
+	reMavenFailures  = regexp.MustCompile(`(?i)\bfailures:\s*([0-9]+)`)
+	reMavenErrors    = regexp.MustCompile(`(?i)\berrors:\s*([0-9]+)`)
+	reMavenSkipped   = regexp.MustCompile(`(?i)\bskipped:\s*([0-9]+)`)
+	reEvidenciaCI    = regexp.MustCompile(`(?i)(analisando\s+target\s+\S+|\b[1-9][0-9]*\s+target(\(s\)|s)?\s+analisad[oa]s?\b|check-quality:\s*(ok|aprovad[oa]|conclu[ií]d[oa]|passed)\b|analysis\s+successful|info:\s*analysis\s+total\s+time:|quality\s+gate(\s+status)?\s*[:=]\s*(ok|passed|aprovad[oa])\b|test\s+suites:\s*[1-9][0-9]*\s+passed|\b[1-9][0-9]*\s+passed\b)`)
 	reEvidenciaGo    = regexp.MustCompile(`^(---\s*PASS:\s+|ok\s+\S+\s+([0-9]+\.[0-9]+s|\(cached\)))`)
 	reRunnerLine     = regexp.MustCompile(`(?i)^(running\s+with\s+gitlab-runner|preparing\s+the\s+.*executor|preparing\s+environment|getting\s+source\s+from\s+git|executing\s+"step_script"|restoring\s+cache|saving\s+cache|uploading\s+artifacts|cleaning\s+up\s+project\s+directory|job\s+succeeded|section_start:|section_end:|using\s+docker\s+executor|pulling\s+docker\s+image|authenticated\s+with\s+image\s+registry|skipping\s+git\s+submodules|checking\s+out\s+[0-9a-f]+|fetching\s+changes)`)
 	reLinkNext       = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
 )
+
+// mavenTestsRunPositivo verifica um resumo Maven `Tests run: R, Failures: F, Errors: E, Skipped: S`
+// exigindo ao menos 1 teste efetivamente executado (R > 0, F == 0, E == 0 e R > S) (B2).
+func mavenTestsRunPositivo(linha string) bool {
+	mRun := reMavenTestsRun.FindStringSubmatch(linha)
+	if len(mRun) != 2 {
+		return false
+	}
+	run, err := strconv.Atoi(mRun[1])
+	if err != nil || run <= 0 {
+		return false
+	}
+	if mFail := reMavenFailures.FindStringSubmatch(linha); len(mFail) == 2 {
+		if f, err := strconv.Atoi(mFail[1]); err != nil || f > 0 {
+			return false
+		}
+	}
+	if mErr := reMavenErrors.FindStringSubmatch(linha); len(mErr) == 2 {
+		if e, err := strconv.Atoi(mErr[1]); err != nil || e > 0 {
+			return false
+		}
+	}
+	if mSkip := reMavenSkipped.FindStringSubmatch(linha); len(mSkip) == 2 {
+		s, err := strconv.Atoi(mSkip[1])
+		if err != nil || s >= run {
+			return false
+		}
+	}
+	return true
+}
 
 func extrairStatusHTTP(texto string) int {
 	m := reHTTPStatus.FindStringSubmatch(texto)
@@ -273,6 +307,9 @@ func AnalisarTraceCheckQuality(trace string) (estado string, evidencia string, e
 	}
 
 	for _, l := range linhasUteis {
+		if mavenTestsRunPositivo(l) {
+			return central.EstadoAceiteAceita, resumir([]byte(l)), nil
+		}
 		if reLinhaNeg.MatchString(l) {
 			continue
 		}
@@ -529,10 +566,11 @@ func converterCheckRunsGitHub(r rawCheckRunsGitHub) ([]JobCI, *int, error) {
 }
 
 // parseCheckRunsGitHubPaginado decodifica um ou mais objetos JSON concatenados (saída de
-// `gh api --paginate`) e valida completude contra total_count (B4).
+// `gh api --paginate`) e valida conjunto único coerente de IDs distintos contra total_count (B3/B4).
 func parseCheckRunsGitHubPaginado(raw []byte) ([]JobCI, error) {
 	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(raw)))
 	var todos []JobCI
+	vistosID := map[int64]bool{}
 	var maxTotal *int
 	paginas := 0
 	for {
@@ -553,7 +591,17 @@ func parseCheckRunsGitHubPaginado(raw []byte) ([]JobCI, error) {
 		if err != nil {
 			return nil, err
 		}
-		todos = append(todos, lote...)
+		for _, j := range lote {
+			if vistosID[j.ID] {
+				return nil, &ErroHTTPCI{
+					Contexto: "leitura de check-runs",
+					Codigo:   ErrRespostaInvalida,
+					Mensagem: fmt.Sprintf("sobreposição/duplicação do check-run #%d entre páginas", j.ID),
+				}
+			}
+			vistosID[j.ID] = true
+			todos = append(todos, j)
+		}
 		if tc != nil && (maxTotal == nil || *tc > *maxTotal) {
 			v := *tc
 			maxTotal = &v
@@ -566,11 +614,11 @@ func parseCheckRunsGitHubPaginado(raw []byte) ([]JobCI, error) {
 			Mensagem: "resposta de check-runs vazia",
 		}
 	}
-	if maxTotal != nil && len(todos) < *maxTotal {
+	if maxTotal != nil && len(vistosID) < *maxTotal {
 		return nil, &ErroHTTPCI{
 			Contexto: "leitura de check-runs",
 			Codigo:   ErrRespostaInvalida,
-			Mensagem: fmt.Sprintf("listagem de check-runs incompleta: recebidos %d de %d", len(todos), *maxTotal),
+			Mensagem: fmt.Sprintf("listagem de check-runs incompleta: recebidos %d IDs distintos de %d", len(vistosID), *maxTotal),
 		}
 	}
 	return todos, nil
@@ -711,14 +759,15 @@ func (l *LeitorCIHTTP) LerJobs(ctx context.Context, alvo AlvoCI, pipelineID int6
 	base := strings.TrimRight(l.BaseURL, "/")
 	if alvo.Forja == central.ForjaGitHub {
 		var todos []JobCI
+		vistosID := map[int64]bool{}
 		var maxTotal *int
 		nextURL := fmt.Sprintf("%s/repos/%s/commits/%s/check-runs?per_page=100&page=1", base, alvo.Projeto, sha)
-		vistos := map[string]bool{}
+		vistosURL := map[string]bool{}
 		for pag := 1; pag <= 100 && nextURL != ""; pag++ {
-			if vistos[nextURL] {
+			if vistosURL[nextURL] {
 				break
 			}
-			vistos[nextURL] = true
+			vistosURL[nextURL] = true
 			b, hdr, err := l.get(ctx, "leitura de check-runs", nextURL)
 			if err != nil {
 				return nil, err
@@ -727,7 +776,17 @@ func (l *LeitorCIHTTP) LerJobs(ctx context.Context, alvo AlvoCI, pipelineID int6
 			if err != nil {
 				return nil, err
 			}
-			todos = append(todos, lote...)
+			for _, j := range lote {
+				if vistosID[j.ID] {
+					return nil, &ErroHTTPCI{
+						Contexto: "leitura de check-runs",
+						Codigo:   ErrRespostaInvalida,
+						Mensagem: fmt.Sprintf("sobreposição/duplicação do check-run #%d entre páginas", j.ID),
+					}
+				}
+				vistosID[j.ID] = true
+				todos = append(todos, j)
+			}
 			if tc != nil && (maxTotal == nil || *tc > *maxTotal) {
 				v := *tc
 				maxTotal = &v
@@ -740,17 +799,17 @@ func (l *LeitorCIHTTP) LerJobs(ctx context.Context, alvo AlvoCI, pipelineID int6
 				}
 				continue
 			}
-			if maxTotal != nil && len(todos) < *maxTotal && len(lote) > 0 {
+			if maxTotal != nil && len(vistosID) < *maxTotal && len(lote) > 0 {
 				nextURL = fmt.Sprintf("%s/repos/%s/commits/%s/check-runs?per_page=100&page=%d", base, alvo.Projeto, sha, pag+1)
 				continue
 			}
 			nextURL = ""
 		}
-		if maxTotal != nil && len(todos) < *maxTotal {
+		if maxTotal != nil && len(vistosID) < *maxTotal {
 			return nil, &ErroHTTPCI{
 				Contexto: "leitura de check-runs",
 				Codigo:   ErrRespostaInvalida,
-				Mensagem: fmt.Sprintf("listagem de check-runs incompleta: recebidos %d de %d", len(todos), *maxTotal),
+				Mensagem: fmt.Sprintf("listagem de check-runs incompleta: recebidos %d IDs distintos de %d", len(vistosID), *maxTotal),
 			}
 		}
 		return todos, nil

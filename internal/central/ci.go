@@ -35,7 +35,7 @@ const TipoSinalFalhaObrigatoria = "falha-job-obrigatorio"
 const PrefixoMotivoSuperado = "superado:"
 
 // AssinaturaCI registra um assinante interessado nos sinais e no estado de CI de uma MR.
-// Múltiplos assinantes na mesma MR (mesma forja e instância) compartilham um único observador.
+// Múltiplos assinantes do mesmo escopo (dono, máquina) na mesma MR compartilham um único observador.
 type AssinaturaCI struct {
 	ID               int64  `json:"id,omitempty"`
 	Forja            string `json:"forja"`
@@ -69,8 +69,8 @@ type FiltroAssinaturasCI struct {
 }
 
 // ObservacaoCI representa o estado consolidado de um observador único por
-// (forja, instancia, projeto, mr_iid, sha, pipeline_id), incluindo métricas de fila, primeira falha
-// obrigatória e término da pipeline.
+// (dono, máquina, forja, instancia, projeto, mr_iid, sha, pipeline_id), incluindo métricas de fila,
+// primeira falha obrigatória e término da pipeline.
 type ObservacaoCI struct {
 	ID                         int64   `json:"id,omitempty"`
 	Forja                      string  `json:"forja"`
@@ -245,6 +245,29 @@ func estadoAceiteTerminal(e string) bool {
 	return e == EstadoAceiteAceita || e == EstadoAceiteReprovada || e == EstadoAceiteSemAnalise
 }
 
+// validarInvarianteAceite impede no servidor a gravação de estado_aceite=aceita sem as condições
+// mínimas de pipeline/evidência (B1).
+func validarInvarianteAceite(obs ObservacaoCI) error {
+	if obs.EstadoAceite != EstadoAceiteAceita {
+		return nil
+	}
+	if obs.PipelineStatus != "success" {
+		return uso(fmt.Sprintf("estado_aceite=aceita exige pipeline_status=success (recebido %q)", obs.PipelineStatus), "")
+	}
+	if obs.Forja == ForjaGitLab {
+		if obs.PipelineSource != "merge_request_event" {
+			return uso(fmt.Sprintf("aceite no GitLab exige pipeline_source=merge_request_event (recebido %q)", obs.PipelineSource), "")
+		}
+		if obs.CheckQualityStatus != "success" {
+			return uso(fmt.Sprintf("aceite no GitLab exige check_quality_status=success (recebido %q)", obs.CheckQualityStatus), "")
+		}
+		if strings.TrimSpace(obs.CheckQualityEvidencia) == "" {
+			return uso("aceite no GitLab exige check_quality_evidencia não vazia", "")
+		}
+	}
+	return nil
+}
+
 func normalizarAlvoCI(forja, instancia, projeto string, mrIID int, mrURL string) (string, string, string, int, string, error) {
 	if strings.TrimSpace(mrURL) != "" {
 		f, inst, m, err := ForjaInstanciaDeURL(mrURL)
@@ -303,31 +326,33 @@ func jobCoincideFiltroCSV(csv, job string) bool {
 	return false
 }
 
-// autorizarEscritaAlvoCI garante que um usuário autenticado só escreve observações/sinais para um
-// alvo onde possui assinatura ativa própria (e na própria máquina, quando identificada).
-func autorizarEscritaAlvoCI(ctx context.Context, tx *tx, forja, instancia, projeto string, mrIID int) error {
+// escopoEscritaCI devolve o (dono_id, maquina_id) efetivo da escrita corrente, garantindo
+// separação completa entre donos e máquinas desde a chave SQL.
+func (s *Store) escopoEscritaCI(ctx context.Context, tx *tx) (string, int64, error) {
+	donoID := ""
+	if u, ok := UsuarioDoContexto(ctx); ok {
+		donoID = u.ID
+	}
+	maquinaID, err := s.maquinaID(ctx, tx)
+	if err != nil {
+		return "", 0, err
+	}
+	return donoID, maquinaID, nil
+}
+
+// autorizarEscritaAlvoCI garante que um usuário autenticado só escreve observações/sinais no seu
+// próprio escopo (dono_id, maquina_id) e apenas para alvos onde possui assinatura ativa própria.
+func autorizarEscritaAlvoCI(ctx context.Context, tx *tx, donoID string, maquinaID int64, forja, instancia, projeto string, mrIID int) error {
 	u, ok := UsuarioDoContexto(ctx)
 	if !ok {
 		return nil
 	}
-	m, err := maquinaLida(ctx, tx)
-	if err != nil {
-		return err
-	}
 	var total, minhas int
-	if m != 0 {
-		err = tx.QueryRowContext(ctx, `
-			SELECT COUNT(*), COUNT(*) FILTER (WHERE dono_id = ? AND (maquina_id = ? OR maquina_id = 0))
-			FROM ci_assinatura
-			WHERE ativa = TRUE AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ?`,
-			u.ID, m, forja, instancia, projeto, mrIID).Scan(&total, &minhas)
-	} else {
-		err = tx.QueryRowContext(ctx, `
-			SELECT COUNT(*), COUNT(*) FILTER (WHERE dono_id = ?)
-			FROM ci_assinatura
-			WHERE ativa = TRUE AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ?`,
-			u.ID, forja, instancia, projeto, mrIID).Scan(&total, &minhas)
-	}
+	err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*), COUNT(*) FILTER (WHERE dono_id = ? AND maquina_id = ?)
+		FROM ci_assinatura
+		WHERE ativa = TRUE AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ?`,
+		donoID, maquinaID, forja, instancia, projeto, mrIID).Scan(&total, &minhas)
 	if err != nil {
 		return err
 	}
@@ -338,11 +363,11 @@ func autorizarEscritaAlvoCI(ctx context.Context, tx *tx, forja, instancia, proje
 	if u.Gerente && total > 0 {
 		return somenteComunicacao(alvo)
 	}
-	return naoEncontrado("assinatura ativa de CI para "+alvo+" não encontrada", "")
+	return naoEncontrado("assinatura ativa de CI para "+alvo+" não encontrada neste escopo", "")
 }
 
-// autorizarEntregaCI garante que apenas o dono da assinatura (e a máquina, quando identificada)
-// pode confirmar ou atualizar o estado de entrega de um aviso.
+// autorizarEntregaCI garante que apenas o dono e a máquina proprietários do sinal/entrega podem
+// confirmar ou atualizar o estado da entrega.
 func autorizarEntregaCI(ctx context.Context, tx *tx, sinalID int64, assinante string) error {
 	u, ok := UsuarioDoContexto(ctx)
 	if !ok {
@@ -352,13 +377,12 @@ func autorizarEntregaCI(ctx context.Context, tx *tx, sinalID int64, assinante st
 	if err != nil {
 		return err
 	}
-	var dono *string
+	var dono string
 	var maqID int64
 	err = tx.QueryRowContext(ctx, `
-		SELECT a.dono_id, a.maquina_id
+		SELECT s.dono_id, s.maquina_id
 		FROM ci_aviso_entrega e
 		JOIN ci_sinal s ON s.id = e.sinal_id
-		JOIN ci_assinatura a ON a.forja = s.forja AND a.instancia = s.instancia AND a.projeto = s.projeto AND a.mr_iid = s.mr_iid AND a.assinante = e.assinante
 		WHERE e.sinal_id = ? AND e.assinante = ?`,
 		sinalID, assinante).Scan(&dono, &maqID)
 	if semLinha(err) {
@@ -367,23 +391,20 @@ func autorizarEntregaCI(ctx context.Context, tx *tx, sinalID int64, assinante st
 	if err != nil {
 		return err
 	}
-	d := ""
-	if dono != nil {
-		d = *dono
-	}
-	if d != u.ID {
+	if dono != u.ID {
 		if u.Gerente {
 			return somenteComunicacao("o aviso de CI de " + assinante)
 		}
 		return naoEncontrado(fmt.Sprintf("entrega de aviso CI %d/%s não encontrada", sinalID, assinante), "")
 	}
-	if m != 0 && maqID != 0 && maqID != m {
+	if m != 0 && maqID != m {
 		return naoEncontrado(fmt.Sprintf("entrega de aviso CI %d/%s pertence a outra máquina", sinalID, assinante), "")
 	}
 	return nil
 }
 
-// AssinarCI cria ou reativa a assinatura de um assinante na observação consolidada de uma MR.
+// AssinarCI cria ou reativa a assinatura de um assinante na observação consolidada de uma MR no
+// escopo (dono_id, maquina_id) corrente.
 func (s *Store) AssinarCI(ctx context.Context, coord *Coordenador, a AssinaturaCI) (AssinaturaCI, error) {
 	forja, instancia, projeto, mrIID, mrURL, err := normalizarAlvoCI(a.Forja, a.Instancia, a.Projeto, a.MRIID, a.MRURL)
 	if err != nil {
@@ -400,13 +421,9 @@ func (s *Store) AssinarCI(ctx context.Context, coord *Coordenador, a AssinaturaC
 
 	var out AssinaturaCI
 	err = s.escrever(ctx, func(tx *tx) error {
-		maquinaID, err := s.maquinaID(ctx, tx)
+		donoID, maquinaID, err := s.escopoEscritaCI(ctx, tx)
 		if err != nil {
 			return err
-		}
-		var dono *string
-		if u, ok := UsuarioDoContexto(ctx); ok {
-			dono = ptr(u.ID)
 		}
 		var ondaID *int64
 		var usProj *string
@@ -442,40 +459,27 @@ func (s *Store) AssinarCI(ctx context.Context, coord *Coordenador, a AssinaturaC
 			ondaID = &oid
 		}
 
-		// Se já existe assinatura deste assinante para outra pessoa, impede sobrescrever.
-		var donoExistente *string
-		err = tx.QueryRowContext(ctx, `SELECT dono_id FROM ci_assinatura WHERE forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND assinante = ?`,
-			forja, instancia, projeto, mrIID, assinante).Scan(&donoExistente)
-		if err != nil && !semLinha(err) {
-			return err
-		}
-		if err == nil && donoExistente != nil && !ehDono(ctx, *donoExistente) {
-			return somenteComunicacao("a assinatura de CI " + assinante)
-		}
-
 		agora := s.agora()
 		var id int64
 		err = tx.QueryRowContext(ctx, `
 			INSERT INTO ci_assinatura (
-				forja, instancia, projeto, mr_iid, mr_url, assinante, coordenador, pane_id,
-				onda_id, us_projeto, us_ref, dono_id, maquina_id, jobs_obrigatorios,
+				dono_id, maquina_id, forja, instancia, projeto, mr_iid, mr_url, assinante,
+				coordenador, pane_id, onda_id, us_projeto, us_ref, jobs_obrigatorios,
 				ativa, criada_em, atualizada_em
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, ?, ?)
-			ON CONFLICT (forja, instancia, projeto, mr_iid, assinante) DO UPDATE SET
+			ON CONFLICT (dono_id, maquina_id, forja, instancia, projeto, mr_iid, assinante) DO UPDATE SET
 				mr_url = excluded.mr_url,
 				coordenador = COALESCE(NULLIF(excluded.coordenador, ''), ci_assinatura.coordenador),
 				pane_id = COALESCE(NULLIF(excluded.pane_id, ''), ci_assinatura.pane_id),
 				onda_id = COALESCE(excluded.onda_id, ci_assinatura.onda_id),
 				us_projeto = COALESCE(excluded.us_projeto, ci_assinatura.us_projeto),
 				us_ref = COALESCE(excluded.us_ref, ci_assinatura.us_ref),
-				dono_id = COALESCE(ci_assinatura.dono_id, excluded.dono_id),
-				maquina_id = excluded.maquina_id,
 				jobs_obrigatorios = excluded.jobs_obrigatorios,
 				ativa = TRUE,
 				atualizada_em = excluded.atualizada_em
 			RETURNING id`,
-			forja, instancia, projeto, mrIID, mrURL, assinante, nullStr(coordNome), nullStr(paneID),
-			ondaID, usProj, usRef, dono, maquinaID, nullStr(jobsCSV), agora, agora,
+			donoID, maquinaID, forja, instancia, projeto, mrIID, mrURL, assinante,
+			nullStr(coordNome), nullStr(paneID), ondaID, usProj, usRef, nullStr(jobsCSV), agora, agora,
 		).Scan(&id)
 		if err != nil {
 			return err
@@ -507,7 +511,7 @@ func (s *Store) AssinarCI(ctx context.Context, coord *Coordenador, a AssinaturaC
 	return out, err
 }
 
-// CancelarAssinaturaCI desativa a assinatura de CI de um assinante para uma MR (forja, instância, projeto, mr_iid).
+// CancelarAssinaturaCI desativa a assinatura de CI de um assinante no escopo (dono_id, maquina_id).
 func (s *Store) CancelarAssinaturaCI(ctx context.Context, coord *Coordenador, forja, instancia, projeto string, mrIID int, assinante string) error {
 	forja = strings.TrimSpace(strings.ToLower(forja))
 	instancia = normalizarInstancia(instancia)
@@ -523,27 +527,28 @@ func (s *Store) CancelarAssinaturaCI(ctx context.Context, coord *Coordenador, fo
 		return uso("informe forja, projeto, mr_iid e assinante", "")
 	}
 	return s.escrever(ctx, func(tx *tx) error {
+		donoID, maquinaID, err := s.escopoEscritaCI(ctx, tx)
+		if err != nil {
+			return err
+		}
 		var id int64
-		var dono *string
-		var err error
 		if instancia != "" {
-			err = tx.QueryRowContext(ctx, `SELECT id, dono_id FROM ci_assinatura WHERE forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND assinante = ?`,
-				forja, instancia, projeto, mrIID, assinante).Scan(&id, &dono)
+			err = tx.QueryRowContext(ctx, `
+				SELECT id FROM ci_assinatura
+				WHERE dono_id = ? AND maquina_id = ? AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND assinante = ?`,
+				donoID, maquinaID, forja, instancia, projeto, mrIID, assinante).Scan(&id)
 		} else {
-			err = tx.QueryRowContext(ctx, `SELECT id, dono_id FROM ci_assinatura WHERE forja = ? AND projeto = ? AND mr_iid = ? AND assinante = ? ORDER BY id LIMIT 1`,
-				forja, projeto, mrIID, assinante).Scan(&id, &dono)
+			err = tx.QueryRowContext(ctx, `
+				SELECT id FROM ci_assinatura
+				WHERE dono_id = ? AND maquina_id = ? AND forja = ? AND projeto = ? AND mr_iid = ? AND assinante = ?
+				ORDER BY id LIMIT 1`,
+				donoID, maquinaID, forja, projeto, mrIID, assinante).Scan(&id)
 		}
 		if semLinha(err) {
 			return naoEncontrado(fmt.Sprintf("assinatura de CI %s para %s/%s#%d não encontrada", assinante, forja, projeto, mrIID), "")
 		}
 		if err != nil {
 			return err
-		}
-		if dono != nil && !ehDono(ctx, *dono) {
-			if u, ok := UsuarioDoContexto(ctx); ok && u.Gerente {
-				return somenteComunicacao("a assinatura de CI " + assinante)
-			}
-			return naoEncontrado(fmt.Sprintf("assinatura de CI %s para %s/%s#%d não encontrada", assinante, forja, projeto, mrIID), "")
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE ci_assinatura SET ativa = FALSE, atualizada_em = ? WHERE id = ?`, s.agora(), id)
 		return err
@@ -561,7 +566,7 @@ func scanAssinaturaCI(r scanner) (AssinaturaCI, error) {
 	return a, err
 }
 
-// ListarAssinaturasCI devolve as assinaturas de CI conforme o filtro e o recorte de papéis.
+// ListarAssinaturasCI devolve as assinaturas de CI conforme o filtro e o recorte de papéis/máquina.
 func (s *Store) ListarAssinaturasCI(ctx context.Context, f FiltroAssinaturasCI) ([]AssinaturaCI, error) {
 	out := []AssinaturaCI{}
 	err := s.ler(ctx, func(tx *tx) error {
@@ -608,10 +613,8 @@ func (s *Store) ListarAssinaturasCI(ctx context.Context, f FiltroAssinaturasCI) 
 			if err != nil {
 				return err
 			}
-			if m != 0 {
-				where = append(where, "(maquina_id = ? OR maquina_id = 0)")
-				args = append(args, m)
-			}
+			where = append(where, "maquina_id = ?")
+			args = append(args, m)
 		}
 		filtroDono, argsDono := condicaoDono(qctx, "dono_id")
 		sqlStr := colsAssinaturaCI + " WHERE 1=1"
@@ -702,10 +705,9 @@ func scanObservacaoCI(r scanner) (ObservacaoCI, error) {
 	return o, err
 }
 
-// RegistrarObservacaoCI persiste ou atualiza o estado de um observador único por
-// (forja, instancia, projeto, mr_iid, sha, pipeline_id), exigindo assinatura ativa autorizada
-// quando há usuário no contexto, invalidando entregas pendentes de SHAs/pipelines superados e
-// atualizando métricas de fila, primeira falha obrigatória e término.
+// RegistrarObservacaoCI persiste ou atualiza o estado de um observador único no escopo
+// (dono_id, maquina_id, forja, instancia, projeto, mr_iid, sha, pipeline_id), exigindo assinatura
+// ativa própria quando autenticado e validando no servidor as condições mínimas de aceite (B1).
 func (s *Store) RegistrarObservacaoCI(ctx context.Context, obs ObservacaoCI) (ObservacaoCI, error) {
 	forja, instancia, projeto, mrIID, mrURL, err := normalizarAlvoCI(obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID, obs.MRURL)
 	if err != nil {
@@ -723,70 +725,58 @@ func (s *Store) RegistrarObservacaoCI(ctx context.Context, obs ObservacaoCI) (Ob
 	if err := validarEstadoAceite(obs.EstadoAceite); err != nil {
 		return ObservacaoCI{}, err
 	}
+	if err := validarInvarianteAceite(obs); err != nil {
+		return ObservacaoCI{}, err
+	}
 
 	var out ObservacaoCI
 	err = s.escrever(ctx, func(tx *tx) error {
-		if err := autorizarEscritaAlvoCI(ctx, tx, obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID); err != nil {
+		donoID, maquinaID, err := s.escopoEscritaCI(ctx, tx)
+		if err != nil {
 			return err
 		}
-		var err error
-		out, err = s.registrarObservacaoCITx(ctx, tx, obs)
+		if err := autorizarEscritaAlvoCI(ctx, tx, donoID, maquinaID, obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID); err != nil {
+			return err
+		}
+		out, err = s.registrarObservacaoCITx(ctx, tx, donoID, maquinaID, obs)
 		return err
 	})
 	return out, err
 }
 
-func (s *Store) registrarObservacaoCITx(ctx context.Context, tx *tx, obs ObservacaoCI) (ObservacaoCI, error) {
+func (s *Store) registrarObservacaoCITx(ctx context.Context, tx *tx, donoID string, maquinaID int64, obs ObservacaoCI) (ObservacaoCI, error) {
 	agora := s.agora()
-	// Novo SHA na mesma MR (mesma forja e instância) torna obsoletas observações ainda pendentes.
+	// Novo SHA na mesma MR dentro do MESMO escopo (dono_id, maquina_id) torna obsoletas observações pendentes.
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE ci_observacao
 		SET estado_aceite = ?, atualizada_em = ?
-		WHERE forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND sha <> ? AND estado_aceite = ?`,
-		EstadoAceiteObsoleta, agora, obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID, obs.SHA, EstadoAceitePendente,
+		WHERE dono_id = ? AND maquina_id = ? AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND sha <> ? AND estado_aceite = ?`,
+		EstadoAceiteObsoleta, agora, donoID, maquinaID, obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID, obs.SHA, EstadoAceitePendente,
 	); err != nil {
 		return ObservacaoCI{}, err
 	}
 
-	// Invalida entregas pendentes de sinais de SHAs ou pipelines superados desta MR,
-	// independentemente do estado histórico da observação anterior (S2), respeitando dono quando autenticado.
-	if u, ok := UsuarioDoContexto(ctx); ok {
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE ci_aviso_entrega e
-			SET cancelada_em = ?, cancelada_motivo = ?
-			FROM ci_sinal s, ci_assinatura a
-			WHERE e.sinal_id = s.id
-			  AND a.forja = s.forja AND a.instancia = s.instancia AND a.projeto = s.projeto AND a.mr_iid = s.mr_iid AND a.assinante = e.assinante
-			  AND a.dono_id = ?
-			  AND e.entregue_em IS NULL AND e.cancelada_em IS NULL
-			  AND s.forja = ? AND s.instancia = ? AND s.projeto = ? AND s.mr_iid = ?
-			  AND (s.sha <> ? OR s.pipeline_id <> ?)`,
-			agora, PrefixoMotivoSuperado+" novo sha ou pipeline", u.ID,
-			obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID, obs.SHA, obs.PipelineID,
-		); err != nil {
-			return ObservacaoCI{}, err
-		}
-	} else {
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE ci_aviso_entrega e
-			SET cancelada_em = ?, cancelada_motivo = ?
-			FROM ci_sinal s
-			WHERE e.sinal_id = s.id
-			  AND e.entregue_em IS NULL AND e.cancelada_em IS NULL
-			  AND s.forja = ? AND s.instancia = ? AND s.projeto = ? AND s.mr_iid = ?
-			  AND (s.sha <> ? OR s.pipeline_id <> ?)`,
-			agora, PrefixoMotivoSuperado+" novo sha ou pipeline",
-			obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID, obs.SHA, obs.PipelineID,
-		); err != nil {
-			return ObservacaoCI{}, err
-		}
+	// Invalida entregas pendentes de sinais de SHAs ou pipelines superados apenas dentro do mesmo (dono_id, maquina_id).
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE ci_aviso_entrega e
+		SET cancelada_em = ?, cancelada_motivo = ?
+		FROM ci_sinal s
+		WHERE e.sinal_id = s.id
+		  AND e.entregue_em IS NULL AND e.cancelada_em IS NULL
+		  AND s.dono_id = ? AND s.maquina_id = ?
+		  AND s.forja = ? AND s.instancia = ? AND s.projeto = ? AND s.mr_iid = ?
+		  AND (s.sha <> ? OR s.pipeline_id <> ?)`,
+		agora, PrefixoMotivoSuperado+" novo sha ou pipeline",
+		donoID, maquinaID, obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID, obs.SHA, obs.PipelineID,
+	); err != nil {
+		return ObservacaoCI{}, err
 	}
 
-	// Carrega existente (se houver) para preservar marcos iniciais sem congelar duração definitiva.
+	// Carrega existente (se houver) no mesmo escopo para preservar marcos iniciais sem congelar duração definitiva.
 	var existente ObservacaoCI
 	temExistente := false
-	row := tx.QueryRowContext(ctx, colsObservacaoCI+` WHERE forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND sha = ? AND pipeline_id = ?`,
-		obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID, obs.SHA, obs.PipelineID)
+	row := tx.QueryRowContext(ctx, colsObservacaoCI+` WHERE dono_id = ? AND maquina_id = ? AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND sha = ? AND pipeline_id = ?`,
+		donoID, maquinaID, obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID, obs.SHA, obs.PipelineID)
 	if cur, err := scanObservacaoCI(row); err == nil {
 		existente = cur
 		temExistente = true
@@ -832,7 +822,6 @@ func (s *Store) registrarObservacaoCITx(ctx context.Context, tx *tx, obs Observa
 		if existente.PrimeiraFalhaS != nil && obs.PrimeiraFalhaS == nil {
 			obs.PrimeiraFalhaS = existente.PrimeiraFalhaS
 		}
-		// Se o erro não foi limpo nem atualizado, preserva o último erro quando o estado segue inconclusivo.
 		if obs.UltimoErroCodigo == "" && obs.EstadoAceite == EstadoAceiteInconclusivo {
 			obs.UltimoErroCodigo = existente.UltimoErroCodigo
 			obs.UltimoErroMensagem = existente.UltimoErroMensagem
@@ -853,15 +842,15 @@ func (s *Store) registrarObservacaoCITx(ctx context.Context, tx *tx, obs Observa
 	var id int64
 	err := tx.QueryRowContext(ctx, `
 		INSERT INTO ci_observacao (
-			forja, instancia, projeto, project_id, mr_iid, mr_url, sha, pipeline_id,
+			dono_id, maquina_id, forja, instancia, projeto, project_id, mr_iid, mr_url, sha, pipeline_id,
 			pipeline_source, pipeline_status, pipeline_url, estado_aceite,
 			check_quality_status, check_quality_evidencia,
 			pipeline_criada_em, pipeline_iniciada_em, pipeline_finalizada_em,
 			primeira_observacao_em, primeira_falha_obrigatoria_em, termino_em,
 			fila_s, primeira_falha_s, duracao_total_s,
 			ultimo_erro_codigo, ultimo_erro_mensagem, ultimo_erro_http, ultimo_erro_em, atualizada_em
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (forja, instancia, projeto, mr_iid, sha, pipeline_id) DO UPDATE SET
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (dono_id, maquina_id, forja, instancia, projeto, mr_iid, sha, pipeline_id) DO UPDATE SET
 			project_id = excluded.project_id,
 			mr_url = excluded.mr_url,
 			pipeline_source = excluded.pipeline_source,
@@ -884,7 +873,7 @@ func (s *Store) registrarObservacaoCITx(ctx context.Context, tx *tx, obs Observa
 			ultimo_erro_em = excluded.ultimo_erro_em,
 			atualizada_em = excluded.atualizada_em
 		RETURNING id`,
-		obs.Forja, obs.Instancia, obs.Projeto, nullStr(obs.ProjectID), obs.MRIID, obs.MRURL, obs.SHA, obs.PipelineID,
+		donoID, maquinaID, obs.Forja, obs.Instancia, obs.Projeto, nullStr(obs.ProjectID), obs.MRIID, obs.MRURL, obs.SHA, obs.PipelineID,
 		nullStr(obs.PipelineSource), obs.PipelineStatus, nullStr(obs.PipelineURL), obs.EstadoAceite,
 		nullStr(obs.CheckQualityStatus), nullStr(limitar(obs.CheckQualityEvidencia, 500)),
 		obs.PipelineCriadaEm, obs.PipelineIniciadaEm, obs.PipelineFinalizadaEm,
@@ -912,11 +901,47 @@ func scanSinalCI(r scanner) (SinalCI, error) {
 	return s, err
 }
 
+// reconciliarEntregasSinalTx garante entrega idempotente para todos os assinantes ativos do mesmo
+// escopo (dono_id, maquina_id), sem jamais duplicar nem reabrir entregas já existentes (S1).
+func reconciliarEntregasSinalTx(ctx context.Context, tx *tx, sinalID int64, donoID string, maquinaID int64, forja, instancia, projeto string, mrIID int, job string) error {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT assinante, COALESCE(jobs_obrigatorios, '')
+		FROM ci_assinatura
+		WHERE ativa = TRUE AND dono_id = ? AND maquina_id = ? AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ?
+		ORDER BY id`,
+		donoID, maquinaID, forja, instancia, projeto, mrIID)
+	if err != nil {
+		return err
+	}
+	var assinantes []string
+	for rows.Next() {
+		var ass, jobs string
+		if err := rows.Scan(&ass, &jobs); err != nil {
+			rows.Close()
+			return err
+		}
+		if jobCoincideFiltroCSV(jobs, job) {
+			assinantes = append(assinantes, ass)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, ass := range assinantes {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO ci_aviso_entrega (sinal_id, assinante) VALUES (?, ?)
+			ON CONFLICT (sinal_id, assinante) DO NOTHING`, sinalID, ass); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // RegistrarSinalCI grava um sinal antecipado de falha obrigatória de forma idempotente por
-// (forja, instancia, projeto, mr_iid, sha, pipeline_id, job, job_id), derivando a tentativa com
-// base no histórico persistido quando a forja não retorna tentativas anteriores (S4).
-// Quando há usuário no contexto, exige assinatura própria e enfileira apenas para assinantes do
-// próprio escopo autorizado (B1). Nunca aprova nem altera o estado de aceite para aceita.
+// (dono_id, maquina_id, forja, instancia, projeto, mr_iid, sha, pipeline_id, job, job_id),
+// derivando a tentativa com base no histórico persistido quando a forja não retorna tentativas
+// anteriores (S4) e reconciliando entregas idempotentes para todos os assinantes do escopo (S1).
+// Nunca aprova nem altera o estado de aceite para aceita.
 func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, bool, error) {
 	forja, instancia, projeto, mrIID, mrURL, err := normalizarAlvoCI(sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.MRURL)
 	if err != nil {
@@ -939,15 +964,19 @@ func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, boo
 	var out SinalCI
 	criado := false
 	err = s.escrever(ctx, func(tx *tx) error {
-		if err := autorizarEscritaAlvoCI(ctx, tx, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID); err != nil {
+		donoID, maquinaID, err := s.escopoEscritaCI(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if err := autorizarEscritaAlvoCI(ctx, tx, donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID); err != nil {
 			return err
 		}
 		agora := s.agora()
 		if sig.DetectadoEm == "" {
 			sig.DetectadoEm = agora
 		}
-		// Garante a observação correspondente e registra o marco de primeira falha obrigatória.
-		obs, err := s.registrarObservacaoCITx(ctx, tx, ObservacaoCI{
+		// Garante a observação correspondente no mesmo escopo e registra o marco de primeira falha obrigatória.
+		obs, err := s.registrarObservacaoCITx(ctx, tx, donoID, maquinaID, ObservacaoCI{
 			Forja:                      sig.Forja,
 			Instancia:                  sig.Instancia,
 			Projeto:                    sig.Projeto,
@@ -965,13 +994,15 @@ func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, boo
 			return err
 		}
 
-		// Idempotência pela identidade real do job (job_id) — S4.
-		var id int64
+		// Idempotência pela identidade real do job (job_id) dentro do escopo (dono_id, maquina_id).
 		existente, err := scanSinalCI(tx.QueryRowContext(ctx, colsSinalCI+`
-			WHERE forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND sha = ? AND pipeline_id = ? AND job = ? AND job_id = ?`,
-			sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.SHA, sig.PipelineID, sig.Job, sig.JobID))
+			WHERE dono_id = ? AND maquina_id = ? AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND sha = ? AND pipeline_id = ? AND job = ? AND job_id = ?`,
+			donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.SHA, sig.PipelineID, sig.Job, sig.JobID))
 		if err == nil {
-			// Mesmo job_id já registrado: não repete alertas.
+			// Mesmo job_id já registrado: reconcilia entregas para eventuais novos assinantes sem repetir entregues (S1).
+			if err := reconciliarEntregasSinalTx(ctx, tx, existente.ID, donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.Job); err != nil {
+				return err
+			}
 			out = existente
 			return nil
 		}
@@ -979,28 +1010,28 @@ func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, boo
 			return err
 		}
 
-		// Novo job_id: deriva tentativa estável usando histórico persistido quando a forja não
-		// devolve tentativas anteriores (ex.: GitHub check-runs).
+		// Novo job_id: deriva tentativa estável usando histórico persistido do mesmo escopo (S4).
 		var maxTent int
 		if err := tx.QueryRowContext(ctx, `
 			SELECT COALESCE(MAX(tentativa), 0)
 			FROM ci_sinal
-			WHERE forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND sha = ? AND pipeline_id = ? AND job = ?`,
-			sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.SHA, sig.PipelineID, sig.Job).Scan(&maxTent); err != nil {
+			WHERE dono_id = ? AND maquina_id = ? AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND sha = ? AND pipeline_id = ? AND job = ?`,
+			donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.SHA, sig.PipelineID, sig.Job).Scan(&maxTent); err != nil {
 			return err
 		}
 		if sig.Tentativa <= maxTent {
 			sig.Tentativa = maxTent + 1
 		}
 
+		var id int64
 		err = tx.QueryRowContext(ctx, `
 			INSERT INTO ci_sinal (
-				observacao_id, forja, instancia, projeto, project_id, mr_iid, mr_url,
+				observacao_id, dono_id, maquina_id, forja, instancia, projeto, project_id, mr_iid, mr_url,
 				pipeline_id, pipeline_status, pipeline_source, sha, job, job_id, tentativa, status,
 				failure_reason, allow_failure, web_url, diagnostico_antecipado, aceite, detectado_em
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?, TRUE, FALSE, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?, TRUE, FALSE, ?)
 			RETURNING id`,
-			obs.ID, sig.Forja, sig.Instancia, sig.Projeto, nullStr(sig.ProjectID), sig.MRIID, sig.MRURL,
+			obs.ID, donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, nullStr(sig.ProjectID), sig.MRIID, sig.MRURL,
 			sig.PipelineID, sig.PipelineStatus, sig.PipelineSource, sig.SHA, sig.Job, sig.JobID, sig.Tentativa, sig.Status,
 			sig.FailureReason, nullStr(sig.WebURL), sig.DetectadoEm,
 		).Scan(&id)
@@ -1009,45 +1040,8 @@ func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, boo
 		}
 		criado = true
 
-		// Enfileira entrega única apenas para assinantes ativos dentro do escopo autorizado (B1).
-		qAss := `SELECT assinante, COALESCE(jobs_obrigatorios, '')
-			FROM ci_assinatura
-			WHERE ativa = TRUE AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ?`
-		argsAss := []any{sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID}
-		if u, ok := UsuarioDoContexto(ctx); ok {
-			qAss += ` AND dono_id = ?`
-			argsAss = append(argsAss, u.ID)
-			if m, err := maquinaLida(ctx, tx); err == nil && m != 0 {
-				qAss += ` AND (maquina_id = ? OR maquina_id = 0)`
-				argsAss = append(argsAss, m)
-			}
-		}
-		qAss += ` ORDER BY id`
-
-		rows, err := tx.QueryContext(ctx, qAss, argsAss...)
-		if err != nil {
+		if err := reconciliarEntregasSinalTx(ctx, tx, id, donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.Job); err != nil {
 			return err
-		}
-		var assinantes []string
-		for rows.Next() {
-			var ass, jobs string
-			if err := rows.Scan(&ass, &jobs); err != nil {
-				rows.Close()
-				return err
-			}
-			if jobCoincideFiltroCSV(jobs, sig.Job) {
-				assinantes = append(assinantes, ass)
-			}
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		for _, ass := range assinantes {
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO ci_aviso_entrega (sinal_id, assinante) VALUES (?, ?)
-				ON CONFLICT (sinal_id, assinante) DO NOTHING`, id, ass); err != nil {
-				return err
-			}
 		}
 
 		out, err = scanSinalCI(tx.QueryRowContext(ctx, colsSinalCI+` WHERE id = ?`, id))
@@ -1057,7 +1051,7 @@ func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, boo
 }
 
 // AvisosCIPendentes lista os avisos antecipados de CI ainda não entregues nem cancelados para
-// assinantes ativos (recortados pela máquina que fala e pelo dono quando há usuário no contexto).
+// assinantes ativos no escopo (dono_id, maquina_id) corrente.
 func (s *Store) AvisosCIPendentes(ctx context.Context) ([]AvisoCI, error) {
 	out := []AvisoCI{}
 	err := s.ler(ctx, func(tx *tx) error {
@@ -1068,13 +1062,9 @@ func (s *Store) AvisosCIPendentes(ctx context.Context) ([]AvisoCI, error) {
 		}
 		var where []string
 		var args []any
-		where = append(where, "e.entregue_em IS NULL", "e.cancelada_em IS NULL", "a.ativa = TRUE", "o.estado_aceite <> ?")
-		args = append(args, EstadoAceiteObsoleta)
-		if m != 0 {
-			where = append(where, "(a.maquina_id = ? OR a.maquina_id = 0)")
-			args = append(args, m)
-		}
-		filtroDono, argsDono := condicaoDono(qctx, "a.dono_id")
+		where = append(where, "e.entregue_em IS NULL", "e.cancelada_em IS NULL", "a.ativa = TRUE", "o.estado_aceite <> ?", "s.maquina_id = ?")
+		args = append(args, EstadoAceiteObsoleta, m)
+		filtroDono, argsDono := condicaoDono(qctx, "s.dono_id")
 		sqlStr := `SELECT s.id, s.observacao_id, s.forja, s.instancia, s.projeto, COALESCE(s.project_id, ''), s.mr_iid, s.mr_url,
 			s.pipeline_id, s.pipeline_status, s.pipeline_source, s.sha, s.job, s.job_id, s.tentativa, s.status,
 			s.failure_reason, s.allow_failure, COALESCE(s.web_url, ''), s.diagnostico_antecipado, s.aceite, s.detectado_em,
@@ -1082,7 +1072,8 @@ func (s *Store) AvisosCIPendentes(ctx context.Context) ([]AvisoCI, error) {
 			FROM ci_aviso_entrega e
 			JOIN ci_sinal s ON s.id = e.sinal_id
 			JOIN ci_observacao o ON o.id = s.observacao_id
-			JOIN ci_assinatura a ON a.forja = s.forja AND a.instancia = s.instancia AND a.projeto = s.projeto AND a.mr_iid = s.mr_iid AND a.assinante = e.assinante
+			JOIN ci_assinatura a ON a.dono_id = s.dono_id AND a.maquina_id = s.maquina_id
+			  AND a.forja = s.forja AND a.instancia = s.instancia AND a.projeto = s.projeto AND a.mr_iid = s.mr_iid AND a.assinante = e.assinante
 			WHERE ` + strings.Join(where, " AND ") + filtroDono + ` ORDER BY s.id, e.assinante`
 		args = append(args, argsDono...)
 		rows, err := tx.QueryContext(ctx, sqlStr, args...)
@@ -1130,7 +1121,7 @@ func (s *Store) MarcarAvisoCIEntregue(ctx context.Context, sinalID int64, assina
 
 // RegistrarFalhaAvisoCI anota uma tentativa de entrega que falhou para diagnóstico.
 // Quando motivo começa com PrefixoMotivoSuperado ("superado:"), cancela definitivamente a entrega
-// pendente para que avisos de tentativas substituídas por retry/push não sejam reenviados (S2).
+// pendente para que avisos de tentativas comprovadamente substituídas por retry/push não sejam reenviados.
 func (s *Store) RegistrarFalhaAvisoCI(ctx context.Context, sinalID int64, assinante, motivo string) error {
 	assinante = strings.TrimSpace(assinante)
 	if sinalID <= 0 || assinante == "" {
@@ -1158,58 +1149,56 @@ func (s *Store) RegistrarFalhaAvisoCI(ctx context.Context, sinalID int64, assina
 	})
 }
 
-// ListarSinaisCI devolve os sinais antecipados de CI conforme o filtro e o recorte de visibilidade (B1).
+// ListarSinaisCI devolve os sinais antecipados de CI conforme o filtro e o recorte direto por dono_id (B1).
 func (s *Store) ListarSinaisCI(ctx context.Context, f FiltroSinaisCI) ([]SinalCI, error) {
 	out := []SinalCI{}
 	err := s.ler(ctx, func(tx *tx) error {
 		var where []string
 		var args []any
 		if f.Forja != "" {
-			where = append(where, "ci_sinal.forja = ?")
+			where = append(where, "forja = ?")
 			args = append(args, strings.ToLower(strings.TrimSpace(f.Forja)))
 		}
 		if f.Instancia != "" {
-			where = append(where, "ci_sinal.instancia = ?")
+			where = append(where, "instancia = ?")
 			args = append(args, normalizarInstancia(f.Instancia))
 		}
 		if f.Projeto != "" {
-			where = append(where, "ci_sinal.projeto = ?")
+			where = append(where, "projeto = ?")
 			args = append(args, strings.TrimSpace(f.Projeto))
 		}
 		if f.MRIID > 0 {
-			where = append(where, "ci_sinal.mr_iid = ?")
+			where = append(where, "mr_iid = ?")
 			args = append(args, f.MRIID)
 		}
 		if f.MRURL != "" {
 			if m, err := refs.ParseMR(f.MRURL); err == nil {
-				where = append(where, "ci_sinal.mr_url = ?")
+				where = append(where, "mr_url = ?")
 				args = append(args, m.URL)
 			} else {
-				where = append(where, "ci_sinal.mr_url = ?")
+				where = append(where, "mr_url = ?")
 				args = append(args, strings.TrimSpace(f.MRURL))
 			}
 		}
 		if f.SHA != "" {
-			where = append(where, "ci_sinal.sha = ?")
+			where = append(where, "sha = ?")
 			args = append(args, strings.TrimSpace(f.SHA))
 		}
 		if f.PipelineID > 0 {
-			where = append(where, "ci_sinal.pipeline_id = ?")
+			where = append(where, "pipeline_id = ?")
 			args = append(args, f.PipelineID)
 		}
 		if f.Job != "" {
-			where = append(where, "ci_sinal.job = ?")
+			where = append(where, "job = ?")
 			args = append(args, strings.TrimSpace(f.Job))
 		}
-		if dono, restrito := recorte(ctx); restrito {
-			where = append(where, `EXISTS (SELECT 1 FROM ci_assinatura a WHERE a.forja = ci_sinal.forja AND a.instancia = ci_sinal.instancia AND a.projeto = ci_sinal.projeto AND a.mr_iid = ci_sinal.mr_iid AND a.dono_id = ?)`)
-			args = append(args, dono)
-		}
-		sqlStr := colsSinalCI
+		filtroDono, argsDono := condicaoDono(ctx, "dono_id")
+		sqlStr := colsSinalCI + " WHERE 1=1"
 		if len(where) > 0 {
-			sqlStr += " WHERE " + strings.Join(where, " AND ")
+			sqlStr += " AND " + strings.Join(where, " AND ")
 		}
-		sqlStr += " ORDER BY ci_sinal.id"
+		sqlStr += filtroDono + " ORDER BY id"
+		args = append(args, argsDono...)
 		rows, err := tx.QueryContext(ctx, sqlStr, args...)
 		if err != nil {
 			return err
@@ -1228,7 +1217,7 @@ func (s *Store) ListarSinaisCI(ctx context.Context, f FiltroSinaisCI) ([]SinalCI
 }
 
 // ConsultarMetricasCI agrega tempo de fila, tempo até a primeira falha obrigatória e tempo até o
-// término da pipeline por observação e por (forja, instancia, projeto), respeitando o recorte de visibilidade (B1).
+// término da pipeline por observação e por (forja, instancia, projeto), recortando diretamente por dono_id (B1).
 func (s *Store) ConsultarMetricasCI(ctx context.Context, f FiltroMetricasCI) (RelatorioMetricasCI, error) {
 	de, err := parseLimitePeriodo("--de", f.De, false)
 	if err != nil {
@@ -1247,38 +1236,36 @@ func (s *Store) ConsultarMetricasCI(ctx context.Context, f FiltroMetricasCI) (Re
 		var where []string
 		var args []any
 		if f.Forja != "" {
-			where = append(where, "ci_observacao.forja = ?")
+			where = append(where, "forja = ?")
 			args = append(args, strings.ToLower(strings.TrimSpace(f.Forja)))
 		}
 		if f.Instancia != "" {
-			where = append(where, "ci_observacao.instancia = ?")
+			where = append(where, "instancia = ?")
 			args = append(args, normalizarInstancia(f.Instancia))
 		}
 		if f.Projeto != "" {
-			where = append(where, "ci_observacao.projeto = ?")
+			where = append(where, "projeto = ?")
 			args = append(args, strings.TrimSpace(f.Projeto))
 		}
 		if f.MRIID > 0 {
-			where = append(where, "ci_observacao.mr_iid = ?")
+			where = append(where, "mr_iid = ?")
 			args = append(args, f.MRIID)
 		}
 		if de != "" {
-			where = append(where, "ci_observacao.primeira_observacao_em >= ?")
+			where = append(where, "primeira_observacao_em >= ?")
 			args = append(args, de)
 		}
 		if ate != "" {
-			where = append(where, "ci_observacao.primeira_observacao_em <= ?")
+			where = append(where, "primeira_observacao_em <= ?")
 			args = append(args, ate)
 		}
-		if dono, restrito := recorte(ctx); restrito {
-			where = append(where, `EXISTS (SELECT 1 FROM ci_assinatura a WHERE a.forja = ci_observacao.forja AND a.instancia = ci_observacao.instancia AND a.projeto = ci_observacao.projeto AND a.mr_iid = ci_observacao.mr_iid AND a.dono_id = ?)`)
-			args = append(args, dono)
-		}
-		sqlStr := colsObservacaoCI
+		filtroDono, argsDono := condicaoDono(ctx, "dono_id")
+		sqlStr := colsObservacaoCI + " WHERE 1=1"
 		if len(where) > 0 {
-			sqlStr += " WHERE " + strings.Join(where, " AND ")
+			sqlStr += " AND " + strings.Join(where, " AND ")
 		}
-		sqlStr += " ORDER BY ci_observacao.id"
+		sqlStr += filtroDono + " ORDER BY id"
+		args = append(args, argsDono...)
 		rows, err := tx.QueryContext(ctx, sqlStr, args...)
 		if err != nil {
 			return err

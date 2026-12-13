@@ -189,16 +189,17 @@ func TestCIObservacaoAssinantesReconciliacaoEMetricas(t *testing.T) {
 	iniciadaB := "2026-12-13T18:04:15Z"   // 15s fila
 	finalizadaB := "2026-12-13T18:06:00Z" // 120s total
 	_, err = st.RegistrarObservacaoCI(ctx, central.ObservacaoCI{
-		MRURL:                mrURL,
-		SHA:                  shaB,
-		PipelineID:           201,
-		PipelineSource:       "merge_request_event",
-		PipelineStatus:       "success",
-		EstadoAceite:         central.EstadoAceiteAceita,
-		CheckQualityStatus:   "success",
-		PipelineCriadaEm:     &criadaB,
-		PipelineIniciadaEm:   &iniciadaB,
-		PipelineFinalizadaEm: &finalizadaB,
+		MRURL:                 mrURL,
+		SHA:                   shaB,
+		PipelineID:            201,
+		PipelineSource:        "merge_request_event",
+		PipelineStatus:        "success",
+		EstadoAceite:          central.EstadoAceiteAceita,
+		CheckQualityStatus:    "success",
+		CheckQualityEvidencia: "Analisando target app",
+		PipelineCriadaEm:      &criadaB,
+		PipelineIniciadaEm:    &iniciadaB,
+		PipelineFinalizadaEm:  &finalizadaB,
 	})
 	if err != nil {
 		t.Fatalf("RegistrarObservacaoCI shaB: %v", err)
@@ -309,31 +310,87 @@ func TestCIIsolamentoUsuariosAutorizacaoB1(t *testing.T) {
 		t.Fatalf("Bia injetou pendência para Ana: %d", len(pendentesAna))
 	}
 
-	// Mesmo que Bia também assine a mesma MR, sinal registrado por Bia só enfileira para Bia, nunca para Ana.
+	// Mesmo que Bia também assine a mesma MR:
+	// 1) Bia não consegue forjar failed/aceita sem evidência (invariante server-side B1).
+	// 2) Observações/obsolescência de Bia não alteram a observação nem os avisos pendentes de Ana (B1).
+	// 3) Ambos os donos recebem seu próprio aviso para o mesmo job_id 701 (S1).
 	if _, err := st.AssinarCI(ctxBia, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "bia-coord"}); err != nil {
 		t.Fatalf("Bia AssinarCI: %v", err)
 	}
-	if _, _, err := st.RegistrarSinalCI(ctxBia, central.SinalCI{
+	if _, err := st.RegistrarObservacaoCI(ctxBia, central.ObservacaoCI{
+		MRURL:          mrURL,
+		SHA:            sha,
+		PipelineID:     500,
+		PipelineSource: "merge_request_event",
+		PipelineStatus: "failed",
+		EstadoAceite:   central.EstadoAceiteAceita,
+	}); err == nil {
+		t.Fatal("servidor deveria recusar pipeline_status=failed com estado_aceite=aceita")
+	}
+	if _, err := st.RegistrarObservacaoCI(ctxBia, central.ObservacaoCI{
+		MRURL:          mrURL,
+		SHA:            "dddd0000dddd0000dddd0000dddd0000dddd0000",
+		PipelineID:     501,
+		PipelineSource: "merge_request_event",
+		PipelineStatus: "running",
+		EstadoAceite:   central.EstadoAceitePendente,
+	}); err != nil {
+		t.Fatalf("Bia RegistrarObservacaoCI def/501: %v", err)
+	}
+	// Obsolescência de Bia NÃO afetou Ana!
+	pendentesAna, _ = st.AvisosCIPendentes(ctxAna)
+	if len(pendentesAna) != 1 || pendentesAna[0].Sinal.SHA != sha {
+		t.Fatalf("obsolescência de Bia afetou pendentes de Ana: %+v", pendentesAna)
+	}
+	metAna, _ := st.ConsultarMetricasCI(ctxAna, central.FiltroMetricasCI{})
+	if len(metAna.Observacoes) != 1 || metAna.Observacoes[0].EstadoAceite != central.EstadoAceitePendente {
+		t.Fatalf("observação de Ana foi alterada por Bia: %+v", metAna.Observacoes)
+	}
+
+	// S1: Bia registra o MESMO job_id 701 no mesmo SHA/pipeline -> Bia recebe seu próprio aviso sem interferir em Ana.
+	if _, criadoBia, err := st.RegistrarSinalCI(ctxBia, central.SinalCI{
 		MRURL:          mrURL,
 		PipelineID:     500,
 		PipelineStatus: "running",
 		PipelineSource: "merge_request_event",
 		SHA:            sha,
-		Job:            "job-bia",
-		JobID:          778,
+		Job:            "check-quality",
+		JobID:          701,
 		Tentativa:      1,
 		Status:         "failed",
 		FailureReason:  &motivo,
-	}); err != nil {
-		t.Fatalf("Bia RegistrarSinalCI com assinatura própria: %v", err)
-	}
-	pendentesAna, _ = st.AvisosCIPendentes(ctxAna)
-	if len(pendentesAna) != 1 {
-		t.Fatalf("sinal de Bia enfileirou para Ana: %d", len(pendentesAna))
+	}); err != nil || !criadoBia {
+		t.Fatalf("S1: Bia deveria criar sinal no seu escopo: criado=%v err=%v", criadoBia, err)
 	}
 	pendentesBia, _ := st.AvisosCIPendentes(ctxBia)
-	if len(pendentesBia) != 1 || pendentesBia[0].Assinante != "bia-coord" {
-		t.Fatalf("pendentes de Bia = %+v", pendentesBia)
+	if len(pendentesBia) != 1 || pendentesBia[0].Assinante != "bia-coord" || pendentesBia[0].Sinal.JobID != 701 {
+		t.Fatalf("S1: pendentes de Bia = %+v", pendentesBia)
+	}
+
+	// S1 (reconciliação idempotente): Ana entrega ana-coord, adiciona ana-2, re-registra job 701 -> só ana-2 fica pendente.
+	if err := st.MarcarAvisoCIEntregue(ctxAna, sigAna.ID, "ana-coord"); err != nil {
+		t.Fatalf("Ana MarcarAvisoCIEntregue: %v", err)
+	}
+	if _, err := st.AssinarCI(ctxAna, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "ana-2"}); err != nil {
+		t.Fatalf("Ana AssinarCI ana-2: %v", err)
+	}
+	if _, criadoDup, err := st.RegistrarSinalCI(ctxAna, central.SinalCI{
+		MRURL:          mrURL,
+		PipelineID:     500,
+		PipelineStatus: "running",
+		PipelineSource: "merge_request_event",
+		SHA:            sha,
+		Job:            "check-quality",
+		JobID:          701,
+		Tentativa:      1,
+		Status:         "failed",
+		FailureReason:  &motivo,
+	}); err != nil || criadoDup {
+		t.Fatalf("re-registro de 701: criado=%v err=%v", criadoDup, err)
+	}
+	pendentesAna, _ = st.AvisosCIPendentes(ctxAna)
+	if len(pendentesAna) != 1 || pendentesAna[0].Assinante != "ana-2" {
+		t.Fatalf("reconciliação deveria enfileirar apenas ana-2 (sem reemitir ana-coord): %+v", pendentesAna)
 	}
 }
 
