@@ -84,14 +84,16 @@ func TestReservaConcorrentePelaAPI(t *testing.T) {
 	if err != nil || r.PaneID == nil || *r.PaneID != pane {
 		t.Fatalf("RenovarReserva pela API = %+v, %v", r, err)
 	}
-	verWorking := time.Now().UTC().Add(50 * time.Millisecond).Format(time.RFC3339Nano)
+	time.Sleep(5 * time.Millisecond)
+	verWorking := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := c.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
 		ID: r.ID, Dono: r.Dono, Geracao: r.Geracao,
 		PaneVerificado: &central.PaneVerificado{PaneID: pane, Status: "working", VerificadoEm: verWorking, Geracao: r.Geracao},
 	}); codigo(err) != central.CodigoPaneAtivo {
 		t.Fatalf("LiberarReserva pane working = %v, queria %s", err, central.CodigoPaneAtivo)
 	}
-	verDone := time.Now().UTC().Add(100 * time.Millisecond).Format(time.RFC3339Nano)
+	time.Sleep(5 * time.Millisecond)
+	verDone := time.Now().UTC().Format(time.RFC3339Nano)
 	lib, err := c.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
 		ID: r.ID, Dono: r.Dono, Geracao: r.Geracao, Motivo: "concluido",
 		PaneVerificado: &central.PaneVerificado{PaneID: pane, Status: "done", VerificadoEm: verDone, Geracao: r.Geracao},
