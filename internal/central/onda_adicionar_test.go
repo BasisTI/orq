@@ -186,3 +186,111 @@ func TestEncerrarOndaSeProntaReavaliaNaTransacao(t *testing.T) {
 		t.Fatalf("já encerrada: encerrada=%v, %v", enc, err)
 	}
 }
+
+func TestAdicionarUSAntesDaAtivaEmOndaEstrita(t *testing.T) {
+	s := novoStore(t)
+	ctx := context.Background()
+	co := coord(t, s, "a", "p1", "proj")
+	o := onda(t, s, co, NovaOnda{
+		Titulo: "estrita",
+		Ordem:  "estrita",
+		US:     []refs.US{us(t, "1"), us(t, "2"), us(t, "3")},
+		Deps:   [][2]refs.US{{us(t, "2"), us(t, "1")}},
+	})
+
+	if _, _, err := s.AtualizarStatus(ctx, &co, us(t, "1"), MudancaStatus{Status: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.ProximaUS(ctx, o.ID)
+	if err != nil || p.US == nil || p.US.Chave != "proj/2" {
+		t.Fatalf("antes da inserção: %+v, %v", p, err)
+	}
+	if _, _, err := s.AtualizarStatus(ctx, &co, us(t, "2"), MudancaStatus{Status: "exec"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Inserir US 4 após US 1 coloca US 4 (wait) antes da US 2 (exec).
+	apos := us(t, "1")
+	v, err := s.AdicionarUS(ctx, &co, o.ID, NovaAdicao{US: []refs.US{us(t, "4")}, Apos: &apos})
+	if err != nil || chaves(v) != "proj/1,proj/4,proj/2,proj/3" {
+		t.Fatalf("ordem após inserção: %q, %v", chaves(v), err)
+	}
+
+	// Enquanto US 2 estiver ativa (exec ou rev), US 4 não pode ser liberada.
+	for _, st := range []string{"exec", "rev"} {
+		if st != "exec" {
+			if _, _, err := s.AtualizarStatus(ctx, &co, us(t, "2"), MudancaStatus{Status: st}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p, err := s.ProximaUS(ctx, o.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.US != nil || len(p.Elegiveis) != 0 || p.Encerramento != nil || !strings.Contains(p.Motivo, "ordem estrita: TG-2 ainda em "+st) {
+			t.Fatalf("com TG-2 em %s: proxima = %+v", st, p)
+		}
+	}
+
+	// Quando US 2 conclui (done), a seleção retorna a US 4 inserida antes dela.
+	if _, _, err := s.AtualizarStatus(ctx, &co, us(t, "2"), MudancaStatus{Status: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	p, err = s.ProximaUS(ctx, o.ID)
+	if err != nil || p.US == nil || p.US.Chave != "proj/4" || len(p.Elegiveis) != 1 || p.Motivo != "" || p.Encerramento != nil {
+		t.Fatalf("após TG-2 done: proxima = %+v, %v", p, err)
+	}
+
+	// Com US 4 ativa em plan, US 3 continua retida; ao concluir US 4, US 3 sai; ao concluir US 3, pronta para encerrar.
+	if _, _, err := s.AtualizarStatus(ctx, &co, us(t, "4"), MudancaStatus{Status: "plan"}); err != nil {
+		t.Fatal(err)
+	}
+	p, err = s.ProximaUS(ctx, o.ID)
+	if err != nil || p.US != nil || !strings.Contains(p.Motivo, "ordem estrita: TG-4 ainda em plan") {
+		t.Fatalf("com TG-4 em plan: proxima = %+v, %v", p, err)
+	}
+	if _, _, err := s.AtualizarStatus(ctx, &co, us(t, "4"), MudancaStatus{Status: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	p, err = s.ProximaUS(ctx, o.ID)
+	if err != nil || p.US == nil || p.US.Chave != "proj/3" {
+		t.Fatalf("após TG-4 done: proxima = %+v, %v", p, err)
+	}
+	if _, _, err := s.AtualizarStatus(ctx, &co, us(t, "3"), MudancaStatus{Status: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	p, err = s.ProximaUS(ctx, o.ID)
+	if err != nil || p.US != nil || p.Encerramento == nil || !p.Encerramento.Pronta {
+		t.Fatalf("após conclusão: proxima = %+v, %v", p, err)
+	}
+}
+
+func TestAdicionarUSAntesDaAtivaEmOndaLivre(t *testing.T) {
+	s := novoStore(t)
+	ctx := context.Background()
+	co := coord(t, s, "a", "p1", "proj")
+	o := onda(t, s, co, NovaOnda{
+		Titulo: "livre",
+		Ordem:  "livre",
+		US:     []refs.US{us(t, "1"), us(t, "2"), us(t, "3")},
+	})
+
+	if _, _, err := s.AtualizarStatus(ctx, &co, us(t, "1"), MudancaStatus{Status: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AtualizarStatus(ctx, &co, us(t, "2"), MudancaStatus{Status: "exec"}); err != nil {
+		t.Fatal(err)
+	}
+	apos := us(t, "1")
+	if _, err := s.AdicionarUS(ctx, &co, o.ID, NovaAdicao{US: []refs.US{us(t, "4")}, Apos: &apos}); err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := s.ProximaUS(ctx, o.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.US == nil || p.US.Chave != "proj/4" || strings.Join(p.Elegiveis, ",") != "proj/4,proj/3" || p.Motivo != "" {
+		t.Fatalf("onda livre: proxima = %+v", p)
+	}
+}

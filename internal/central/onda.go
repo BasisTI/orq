@@ -768,9 +768,13 @@ func EncerramentoDe(o Onda) *Encerramento {
 }
 
 // ProximaUS escolhe a próxima US em wait que pode ser despachada. Uma US está liberada quando
-// todas as dependências estão em done; em ordem estrita, só a primeira US ainda não concluída
-// é candidata, e só depois que a anterior chegou a done. Done é o limite da autorização da
-// onda (veja Limites), que vem junto na resposta para quem despacha saber até onde ir.
+// todas as dependências estão em done; em ordem estrita, nenhuma US sai enquanto houver outra
+// ativa em qualquer posição da onda, e só a primeira US ainda não concluída é candidata. Done
+// é o limite da autorização da onda (veja Limites), que vem junto na resposta para quem
+// despacha saber até onde ir.
+//
+// Esta proteção atua apenas na seleção de leitura; não substitui uma reserva transacional
+// contra corrida entre dois coordenadores.
 func (s *Store) ProximaUS(ctx context.Context, id int64) (Proxima, error) {
 	o, err := s.VerOnda(ctx, id)
 	if err != nil {
@@ -784,6 +788,14 @@ func proxima(o Onda) Proxima {
 	if o.EncerradaEm != nil {
 		p.Motivo = "onda encerrada em " + *o.EncerradaEm
 		return p
+	}
+	if o.Ordem == "estrita" {
+		for _, u := range o.US {
+			if u.Status != "done" && u.Status != "wait" {
+				p.Motivo = fmt.Sprintf("ordem estrita: %s ainda em %s", u.ID, u.Status)
+				return p
+			}
+		}
 	}
 	status := map[string]string{}
 	for _, u := range o.US {
@@ -809,10 +821,6 @@ func proxima(o Onda) Proxima {
 		case "wait":
 		default:
 			andamento = append(andamento, fmt.Sprintf("%s em %s", u.ID, u.Status))
-			if o.Ordem == "estrita" {
-				p.Motivo = fmt.Sprintf("ordem estrita: %s ainda em %s", u.ID, u.Status)
-				return p
-			}
 			continue
 		}
 		if faltam := pendentes(u); len(faltam) > 0 {
