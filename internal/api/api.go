@@ -18,7 +18,7 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // Versao é a versão da API. Suba quando um método mudar de assinatura ou de sentido, inclusive
 // quando um tipo que cruza a API ganhar campo: cliente e servidor de versões diferentes se
 // recusam, em vez de perder campo em silêncio.
-const Versao = 6
+const Versao = 7
 
 // Rotas e cabeçalho da API.
 const (
@@ -57,6 +57,9 @@ type Central interface {
 	PaneEsperadoDe(ctx context.Context, coord string) (*central.PaneEsperado, error)
 	AtualizarStatus(ctx context.Context, coord *central.Coordenador, ref refs.US, m central.MudancaStatus) (central.US, bool, error)
 	DefinirEspera(ctx context.Context, coord *central.Coordenador, ref refs.US, motivo *string) (central.US, bool, error)
+	RegistrarRevisao(ctx context.Context, coord *central.Coordenador, ref refs.US, n central.NovaRevisao) (central.ResultadoRegistroRevisao, error)
+	RegistrarTelemetria(ctx context.Context, coord *central.Coordenador, ref refs.US, n central.NovoEventoTelemetria) (central.ResultadoTelemetria, error)
+	ConsultarMetricas(ctx context.Context, coord *central.Coordenador, f central.FiltroMetricas) (central.RelatorioMetricas, error)
 	AdicionarMR(ctx context.Context, coord *central.Coordenador, ref refs.US, rawURL string) (central.MR, bool, error)
 	RemoverMR(ctx context.Context, coord *central.Coordenador, ref refs.US, rawURL string) (central.MR, error)
 	DefinirPrecondicaoMR(ctx context.Context, coord *central.Coordenador, ref refs.US, rawURL, texto string) (central.MR, error)
@@ -134,7 +137,7 @@ var metodos = map[string]bool{
 	"RegistrarCoord": true, "ResolverCoord": false, "ListarCoords": false,
 	"CriarOnda": true, "AdicionarUS": true, "VerOnda": false, "OndaAberta": false, "ListarOndas": false,
 	"EncerrarOnda": true, "EncerrarOndaSePronta": true, "ProximaUS": false, "PanesEsperados": false, "PaneEsperadoDe": false,
-	"AtualizarStatus": true, "DefinirEspera": true, "AdicionarMR": true, "RemoverMR": true, "DefinirPrecondicaoMR": true, "LocalizarUS": false,
+	"AtualizarStatus": true, "DefinirEspera": true, "RegistrarRevisao": true, "RegistrarTelemetria": true, "ConsultarMetricas": false, "AdicionarMR": true, "RemoverMR": true, "DefinirPrecondicaoMR": true, "LocalizarUS": false,
 	"AbrirPendencia": true, "AbrirValidacao": true, "ResponderPendencia": true, "ResolverPendencia": true,
 	"ListarPendencias": false, "VerPendencia": false, "HistoricoRespostas": false, "RegistrarPendencia": true,
 	"PendenciasImportadas": false, "ConferirArquivoPendencia": true, "AvisosPendentes": false, "MarcarAvisada": true, "RegistrarFalhaAviso": true,

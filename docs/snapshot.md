@@ -27,6 +27,7 @@
 - Ainda versão 1, US #81: a `US` ganhou `modelo` e `esforco` (nulos até `orq us status --modelo/--esforco`). Aditivo; a migration 0007 só acrescenta colunas nulas e declara leitor 4 e escritor 5.
 - Ainda versão 1, US #128: `Coordenador` e `Onda` ganharam `modelo` e `esforco` (modelo do coordenador), e a `US` ganhou `modelo_executor`, `esforco_executor`, `modelo_revisor` e `esforco_revisor` para registrar separadamente o modelo do executor (`implementacao`) e do revisor (`revisao`) sem sobrescrever o anterior. Aditivo, `versao` não sobe; a migration 0019 acrescenta colunas nulas, preenche os novos campos de US a partir de `modelo`/`esforco` existentes e declara leitor 17 e escritor 19.
 - Ainda versão 1, US #130: `Maquina` ganhou `motivo_offline` (`"api_desatualizada"|"timeout"|null`), `api_cliente` (`int|null`) e `api_servidor` (`int|null`) para distinguir máquina offline por incompatibilidade de versão da API (precisa `orq upgrade`) de timeout de heartbeat. Aditivo, `versao` não sobe; a migration 0020 acrescenta colunas nulas na tabela `maquina` e declara leitor 17 e escritor 19.
+- Ainda versão 1, US #87 (Roadmap 2B): a `US` ganhou `ciclo` (`int`, começa em 1 e sobe ao reabrir de `done` com `--forcar`), `revisoes` (`[RevisaoRodada]`, `[]` quando vazio) e `telemetria` (`[EventoTelemetria]`, `[]` quando vazio). Aditivo, `versao` do snapshot não sobe. A migration 0021 acrescenta `ciclo` em `us` (`DEFAULT 1`) e cria as tabelas aditivas `revisao_rodada` e `telemetria_evento`, declarando leitor 17 e escritor 19 (um binário anterior de schema 17+ segue lendo o banco migrado e um de schema 19+ segue escrevendo nas tabelas antigas). Como `US`, `MudancaStatus` e a interface RPC ganharam novos campos e métodos, `api.Versao` subiu para 7: a compatibilidade cliente/servidor é tratada separadamente da compatibilidade de banco (`cliente_desatualizado` para cliente v6 em servidor v7, `servidor_desatualizado` para cliente v7 em servidor v6). O diário ganhou `us.revisao` e `us.telemetria`.
 
 - Ainda versão 1, US #100: a `US` ganhou `espera_motivo` (texto curto ou nulo, até 200 caracteres; nulo até `orq us espera`). Aditivo, `versao` não sobe; a migration 0010 só acrescenta uma coluna nula e declara leitor 4 e escritor 5. O diário ganhou o evento `us.espera`. Sair de `wait` limpa o motivo.
 
@@ -167,6 +168,7 @@ US {
   "posicao": int,                          # 1, 2… dentro da onda
   "depende_de": [string],                  # chaves das US de que esta depende
   "status": "wait"|"plan"|"exec"|"rev"|"done",
+  "ciclo": int,                            # começa em 1; sobe ao reabrir de done com --forcar (preserva histórico do ciclo anterior)
   "pane_id": string|null,                  # pane que conduz a US agora
   "papel": "planejamento"|"implementacao"|"revisao"|null,
   "rodada": int|null,
@@ -181,6 +183,8 @@ US {
   "atualizado_em": data,
   "mrs": [MR],
   "pendencias": [Pendencia],               # abertas e resolvidas
+  "revisoes": [RevisaoRodada],             # rodadas de revisão registradas (por ciclo e rodada); [] quando vazio
+  "telemetria": [EventoTelemetria],        # marcos idempotentes de tempos e causas; [] quando vazio
   "herdr": Herdr|null,                     # nulo sem pane_id
   "taiga": {
     "titulo": string|null,
@@ -267,6 +271,94 @@ Pendencia {
 }
 
 Opcao {"id": int, "titulo": string, "descricao": string, "recomendada": bool}
+
+RevisaoRodada {                            # rodada de revisão da US (US #87 / 2B)
+  "id": int,
+  "projeto": string,
+  "ref": int,
+  "us": string,                            # chave "projeto/ref"
+  "onda_id": int,
+  "ciclo": int,                            # ciclo da US (1, 2…); reabrir de done abre novo ciclo
+  "rodada": int,                           # 1, 2…; único por (projeto, ref, ciclo, rodada)
+  "sha": string|null,                      # commit revisado (hex lowercase)
+  "resultado": "aprovada"|"devolvida"|"bloqueada"|"falhou",
+  "modelo": string|null,                   # modelo efetivo do revisor
+  "esforco": string|null,                  # esforço do revisor
+  "familia": string|null,                  # família derivada de modelo (ou explícita); null se desconhecida
+  "achados": {                             # null = informação ausente; {0,0,0} = zero achados confirmados
+    "bloqueante": int,
+    "serio": int,
+    "menor": int
+  }|null,
+  "causa_retorno": "codigo"|"ci"|"rebase"|"evidencia_insuficiente"|"escopo"|"spec"|"outro"|null,
+  "observacao": string|null,
+  "registrada_em": data,
+  "atualizada_em": data
+}
+
+EventoTelemetria {                         # marco idempotente de tempo/causa (US #87 / 2B)
+  "id": int,
+  "projeto": string,
+  "ref": int,
+  "us": string,
+  "onda_id": int,
+  "ciclo": int,
+  "rodada": int|null,
+  "tipo": "elegivel"|"despacho"|"relatorio_disponivel"|"revisao_inicio"|"revisao_fim"|"bloqueio"|"resposta"|"retomada",
+  "chave": string,                         # chave de idempotência; única por (projeto, ref, tipo, chave)
+  "origem_em": data|null,                  # horário real do evento (nunca inventado quando ausente)
+  "observado_em": data,                    # horário em que o orq observou/registrou o evento
+  "papel": "planejamento"|"implementacao"|"revisao"|null,
+  "modelo": string|null,
+  "esforco": string|null,
+  "familia": string|null,
+  "sha": string|null,
+  "referencia": string|null,               # ex. "TG-87#P1" para parear bloqueio, resposta e retomada
+  "causa": string|null,
+  "observacao": string|null
+}
+```
+
+## Consultas prontas de revisão e telemetria (US #87 / 2B)
+
+Comando nativo (consulta o banco via API, respeitando o recorte do usuário e usando união de intervalos por ciclo para o caminho crítico):
+
+```bash
+# Achados por modelo, projeto, período, rodadas até aprovação e tempos por ciclo
+orq metricas --projeto orq --de 2026-12-01 --ate 2026-12-31 --output json
+
+# Filtrar por modelo ou família
+orq metricas --modelo gpt-6.3-astra --output json
+orq metricas --familia gpt --projeto orq
+```
+
+Exemplos de `jq` sobre `orq snapshot --incluir-encerradas` (quando se quer inspecionar direto do snapshot):
+
+```bash
+# Achados por modelo/família (ignorando rodadas com achados ausentes, mantendo zero achados)
+orq snapshot --incluir-encerradas | jq '
+  [.coordenadores[].ondas[].us[].revisoes[]]
+  | group_by([.familia, .modelo, .esforco])
+  | map({
+      familia: .[0].familia,
+      modelo: .[0].modelo,
+      esforco: .[0].esforco,
+      rodadas: length,
+      aprovadas_zero: ([.[] | select(.resultado=="aprovada" and .achados != null and (.achados.bloqueante+.achados.serio+.achados.menor)==0)] | length),
+      achados_ausentes: ([.[] | select(.achados == null)] | length),
+      bloqueante: ([.[] | select(.achados != null) | .achados.bloqueante] | add // 0),
+      serio: ([.[] | select(.achados != null) | .achados.serio] | add // 0),
+      menor: ([.[] | select(.achados != null) | .achados.menor] | add // 0)
+    })'
+
+# Quantas rodadas cada US levou até a aprovação (por projeto e período)
+orq snapshot --incluir-encerradas | jq --arg proj "orq" --arg de "2026-12-01T00:00:00Z" '
+  [.coordenadores[].ondas[].us[] | select(.projeto == $proj)]
+  | map({
+      us: .chave,
+      rodadas: ([.revisoes[] | select(.registrada_em >= $de)] | length),
+      aprovada_na_rodada: ([.revisoes[] | select(.registrada_em >= $de and .resultado == "aprovada") | .rodada] | min)
+    })'
 ```
 
 `texto`, `titulo` e `resposta` vêm de agentes e podem trazer qualquer caractere; quem desenha no terminal deve escapar controles (a CLI faz isso no modo texto).
