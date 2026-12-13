@@ -1,0 +1,308 @@
+package cli
+
+import (
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+
+	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/refs"
+	"github.com/spf13/cobra"
+)
+
+func (a *App) usRevisaoCmd() *cobra.Command {
+	var rodada, ciclo int
+	var resultado, sha, modelo, esforco, familia, achadosStr, causa, obs string
+	cmd := &cobra.Command{
+		Use:   "revisao <ref>",
+		Short: "Registra (ou corrige) uma rodada de revisão da US com achados, modelo e causa",
+		Long: "Registra o resultado de uma rodada de revisão da US (aprovada, devolvida, bloqueada ou falhou), " +
+			"com totais de achados por severidade (--achados bloqueante=N,serio=N,menor=N ou --achados 0 para zero achados; " +
+			"omitir --achados grava informação ausente), SHA, modelo efetivo, esforço, família e causa de retorno separadamente. " +
+			"Reenvio idêntico da mesma (US, ciclo, rodada) é idempotente; mudança de campo atualiza sem dupla contagem.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, st, coord, ref, err := a.preparar(cmd, args[0])
+			if err != nil {
+				return err
+			}
+			n := central.NovaRevisao{Rodada: rodada, Resultado: resultado}
+			if cmd.Flags().Changed("ciclo") {
+				n.Ciclo = &ciclo
+			}
+			if cmd.Flags().Changed("sha") {
+				n.SHA = &sha
+			}
+			if cmd.Flags().Changed("modelo") {
+				n.Modelo = &modelo
+			}
+			if cmd.Flags().Changed("esforco") {
+				n.Esforco = &esforco
+			}
+			if cmd.Flags().Changed("familia") {
+				n.Familia = &familia
+			}
+			if cmd.Flags().Changed("achados") {
+				ach, err := central.ParseAchados(achadosStr)
+				if err != nil {
+					return err
+				}
+				n.Achados = ach
+			}
+			if cmd.Flags().Changed("causa-retorno") {
+				n.CausaRetorno = &causa
+			}
+			if cmd.Flags().Changed("observacao") {
+				n.Observacao = &obs
+			}
+			res, err := st.RegistrarRevisao(ctx, coord, ref, n)
+			if err != nil {
+				return err
+			}
+			return a.emit(res, func(w io.Writer) error {
+				sufixo := ""
+				switch {
+				case res.Atualizada:
+					sufixo = " (atualizada)"
+				case !res.Criada:
+					sufixo = " (sem mudança)"
+				}
+				r := res.Revisao
+				achTxt := "achados=ausente"
+				if r.Achados != nil {
+					achTxt = fmt.Sprintf("achados=B:%d S:%d M:%d", r.Achados.Bloqueante, r.Achados.Serio, r.Achados.Menor)
+				}
+				extra := ""
+				if r.CausaRetorno != nil {
+					extra += " causa=" + q(*r.CausaRetorno)
+				}
+				if r.Modelo != nil {
+					extra += " modelo=" + q(*r.Modelo)
+				}
+				_, err := fmt.Fprintf(w, "%s c%d r%d %s %s%s%s\n", r.US, r.Ciclo, r.Rodada, r.Resultado, achTxt, extra, sufixo)
+				return err
+			})
+		},
+	}
+	cmd.Flags().IntVar(&rodada, "rodada", 0, "número da rodada de revisão (1, 2…)")
+	cmd.Flags().IntVar(&ciclo, "ciclo", 0, "ciclo da US (padrão: ciclo atual)")
+	cmd.Flags().StringVar(&resultado, "resultado", "", "resultado: aprovada, devolvida, bloqueada ou falhou")
+	cmd.Flags().StringVar(&sha, "sha", "", "SHA do commit revisado (7 a 40 hex)")
+	cmd.Flags().StringVar(&modelo, "modelo", "", "id do modelo efetivo do revisor")
+	cmd.Flags().StringVar(&esforco, "esforco", "", "nível de esforço do revisor")
+	cmd.Flags().StringVar(&familia, "familia", "", "família do modelo (padrão: derivada do --modelo)")
+	cmd.Flags().StringVar(&achadosStr, "achados", "", "totais por severidade: bloqueante=N,serio=N,menor=N ou 0")
+	cmd.Flags().StringVar(&causa, "causa-retorno", "", "causa do retorno: codigo, ci, rebase, evidencia_insuficiente, escopo, spec, outro")
+	cmd.Flags().StringVar(&obs, "observacao", "", "observação curta (até 500 caracteres)")
+	return cmd
+}
+
+func (a *App) usEventoCmd() *cobra.Command {
+	var ciclo, rodada int
+	var chave, origem, observado, papel, modelo, esforco, familia, sha, referencia, causa, obs string
+	cmd := &cobra.Command{
+		Use:   "evento <ref> <tipo>",
+		Short: "Registra um evento idempotente de telemetria de tempos ou causas da US",
+		Long: "Registra um marco de ciclo de vida da US: elegivel, despacho, relatorio_disponivel, " +
+			"revisao_inicio, revisao_fim, bloqueio, resposta ou retomada. " +
+			"A chave (--chave) garante idempotência: reenvios com o mesmo (US, tipo, chave) não duplicam.",
+		Args: cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, st, coord, ref, err := a.preparar(cmd, args[0])
+			if err != nil {
+				return err
+			}
+			n := central.NovoEventoTelemetria{Tipo: args[1], Chave: chave}
+			if cmd.Flags().Changed("ciclo") {
+				n.Ciclo = &ciclo
+			}
+			if cmd.Flags().Changed("rodada") {
+				n.Rodada = &rodada
+			}
+			if cmd.Flags().Changed("origem") {
+				n.OrigemEm = &origem
+			}
+			if cmd.Flags().Changed("observado") {
+				n.ObservadoEm = &observado
+			}
+			if cmd.Flags().Changed("papel") {
+				n.Papel = &papel
+			}
+			if cmd.Flags().Changed("modelo") {
+				n.Modelo = &modelo
+			}
+			if cmd.Flags().Changed("esforco") {
+				n.Esforco = &esforco
+			}
+			if cmd.Flags().Changed("familia") {
+				n.Familia = &familia
+			}
+			if cmd.Flags().Changed("sha") {
+				n.SHA = &sha
+			}
+			if cmd.Flags().Changed("referencia") {
+				n.Referencia = &referencia
+			}
+			if cmd.Flags().Changed("causa") {
+				n.Causa = &causa
+			}
+			if cmd.Flags().Changed("observacao") {
+				n.Observacao = &obs
+			}
+			res, err := st.RegistrarTelemetria(ctx, coord, ref, n)
+			if err != nil {
+				return err
+			}
+			return a.emit(res, func(w io.Writer) error {
+				sufixo := ""
+				if !res.Criado {
+					sufixo = " (já registrado)"
+				}
+				e := res.Evento
+				_, err := fmt.Fprintf(w, "%s c%d %s chave=%s%s\n", e.US, e.Ciclo, e.Tipo, q(e.Chave), sufixo)
+				return err
+			})
+		},
+	}
+	cmd.Flags().StringVar(&chave, "chave", "", "chave determinística de idempotência (obrigatória)")
+	cmd.Flags().IntVar(&ciclo, "ciclo", 0, "ciclo da US (padrão: ciclo atual)")
+	cmd.Flags().IntVar(&rodada, "rodada", 0, "rodada associada (1, 2…)")
+	cmd.Flags().StringVar(&origem, "origem", "", "horário de origem do evento em RFC 3339 (opcional)")
+	cmd.Flags().StringVar(&observado, "observado", "", "horário de observação em RFC 3339 (padrão: agora)")
+	cmd.Flags().StringVar(&papel, "papel", "", "papel: planejamento, implementacao ou revisao")
+	cmd.Flags().StringVar(&modelo, "modelo", "", "id do modelo efetivo")
+	cmd.Flags().StringVar(&esforco, "esforco", "", "nível de esforço")
+	cmd.Flags().StringVar(&familia, "familia", "", "família do modelo (padrão: derivada do --modelo)")
+	cmd.Flags().StringVar(&sha, "sha", "", "SHA associado")
+	cmd.Flags().StringVar(&referencia, "referencia", "", "referência para parear bloqueio/resposta/retomada (ex. TG-87#P1)")
+	cmd.Flags().StringVar(&causa, "causa", "", "causa do evento ou bloqueio")
+	cmd.Flags().StringVar(&obs, "observacao", "", "observação curta (até 500 caracteres)")
+	return cmd
+}
+
+func (a *App) metricasCmd() *cobra.Command {
+	var projeto, de, ate, modelo, familia, us string
+	var onda int64
+	cmd := &cobra.Command{
+		Use:   "metricas",
+		Short: "Consulta achados por modelo/projeto/período, rodadas até aprovação e tempos por ciclo",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			st, err := a.store(ctx)
+			if err != nil {
+				return err
+			}
+			f := central.FiltroMetricas{
+				Projeto: projeto,
+				De:      de,
+				Ate:     ate,
+				Modelo:  modelo,
+				Familia: familia,
+				OndaID:  onda,
+			}
+			var coord *central.Coordenador
+			if us != "" {
+				ref, err := refs.ParseUS(us)
+				if err != nil {
+					return usoDe(err)
+				}
+				f.US = &ref
+				if coord, err = a.coordOpcional(ctx, st); err != nil {
+					return err
+				}
+			}
+			rel, err := st.ConsultarMetricas(ctx, coord, f)
+			if err != nil {
+				return err
+			}
+			return a.emit(rel, func(w io.Writer) error { return textoMetricas(w, rel) })
+		},
+	}
+	cmd.Flags().StringVar(&projeto, "projeto", "", "filtra pelo slug do projeto Taiga")
+	cmd.Flags().StringVar(&de, "de", "", "início do período (YYYY-MM-DD ou RFC 3339 UTC)")
+	cmd.Flags().StringVar(&ate, "ate", "", "fim do período (YYYY-MM-DD ou RFC 3339 UTC)")
+	cmd.Flags().StringVar(&modelo, "modelo", "", "filtra pelo id do modelo")
+	cmd.Flags().StringVar(&familia, "familia", "", "filtra pela família do modelo (claude, gpt, gemini…)")
+	cmd.Flags().Int64Var(&onda, "onda", 0, "filtra pelo id da onda")
+	cmd.Flags().StringVar(&us, "us", "", "filtra por uma US")
+	return cmd
+}
+
+func textoMetricas(w io.Writer, rel central.RelatorioMetricas) error {
+	if len(rel.PorModelo) == 0 && len(rel.Ciclos) == 0 {
+		_, err := fmt.Fprintln(w, "sem dados de revisão ou telemetria para o filtro informado")
+		return err
+	}
+	if len(rel.PorModelo) > 0 {
+		if _, err := fmt.Fprintln(w, "Por modelo:"); err != nil {
+			return err
+		}
+		for _, m := range rel.PorModelo {
+			nome := ou(m.Modelo)
+			if m.Esforco != nil {
+				nome += " " + q(*m.Esforco)
+			}
+			if m.Familia != nil {
+				nome += " [" + q(*m.Familia) + "]"
+			}
+			causas := formatarCausas(m.CausasRetorno)
+			if _, err := fmt.Fprintf(w, "  %s  rodadas=%d (aprov=%d dev=%d bloq=%d falha=%d)  achados=B:%d S:%d M:%d (inf=%d aus=%d zero=%d)%s\n",
+				nome, m.Rodadas, m.Aprovadas, m.Devolvidas, m.Bloqueadas, m.Falhas,
+				m.Achados.Bloqueante, m.Achados.Serio, m.Achados.Menor,
+				m.ComAchadosInformados, m.SemAchadosInformados, m.AprovadasZeroAchados, causas); err != nil {
+				return err
+			}
+		}
+	}
+	if len(rel.USRodadas) > 0 {
+		if _, err := fmt.Fprintln(w, "Rodadas por US:"); err != nil {
+			return err
+		}
+		for _, u := range rel.USRodadas {
+			aprov := "pendente"
+			if u.Aprovada && u.RodadasAteAprovacao != nil {
+				aprov = fmt.Sprintf("aprovada em %d", *u.RodadasAteAprovacao)
+			}
+			if _, err := fmt.Fprintf(w, "  %s c%d  rodadas=%d  %s%s\n", u.US, u.Ciclo, u.Rodadas, aprov, formatarCausas(u.CausasRetorno)); err != nil {
+				return err
+			}
+		}
+	}
+	if len(rel.Ciclos) > 0 {
+		if _, err := fmt.Fprintln(w, "Tempos por ciclo (união de intervalos):"); err != nil {
+			return err
+		}
+		for _, c := range rel.Ciclos {
+			if _, err := fmt.Fprintf(w, "  %s c%d  fila=%s exec=%s rev=%s bloq=%s resp=%s crit=%s (abertos=%d)\n",
+				c.US, c.Ciclo, fmtSeg(c.FilaS), fmtSeg(c.ExecucaoS), fmtSeg(c.RevisaoS), fmtSeg(c.BloqueioS), fmtSeg(c.RespostaS), fmtSeg(c.CaminhoCriticoS), c.BloqueiosEmAberto); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func formatarCausas(m map[string]int) string {
+	if len(m) == 0 {
+		return ""
+	}
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	partes := make([]string, 0, len(ks))
+	for _, k := range ks {
+		partes = append(partes, fmt.Sprintf("%s=%d", k, m[k]))
+	}
+	return "  causas=" + strings.Join(partes, ",")
+}
+
+func fmtSeg(s *int64) string {
+	if s == nil {
+		return "-"
+	}
+	return fmt.Sprintf("%ds", *s)
+}

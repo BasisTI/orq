@@ -18,42 +18,45 @@ var (
 
 // US é uma User Story dentro de uma onda.
 type US struct {
-	ID              string      `json:"id"`    // TG-215
-	Chave           string      `json:"chave"` // projeto/215
-	Projeto         string      `json:"projeto"`
-	Ref             int         `json:"ref"`
-	OndaID          int64       `json:"onda_id"`
-	Posicao         int         `json:"posicao"`
-	DependeDe       []string    `json:"depende_de"`
-	Status          string      `json:"status"`
-	PaneID          *string     `json:"pane_id"`
-	Papel           *string     `json:"papel"`
-	Rodada          *int        `json:"rodada"`
-	Modelo          *string     `json:"modelo"`           // id do modelo do pane, ex. "claude-fable-5-2"
-	Esforco         *string     `json:"esforco"`          // nível de esforço do pane, ex. "medium"
-	ModeloExecutor  *string     `json:"modelo_executor"`  // id do modelo do executor (implementacao)
-	EsforcoExecutor *string     `json:"esforco_executor"` // nível de esforço do executor
-	ModeloRevisor   *string     `json:"modelo_revisor"`   // id do modelo do revisor (revisao)
-	EsforcoRevisor  *string     `json:"esforco_revisor"`  // nível de esforço do revisor
-	EsperaMotivo    *string     `json:"espera_motivo"`    // por que a US espera (bloqueio externo); nulo sem motivo
-	AtualizadoEm    string      `json:"atualizado_em"`
-	MRs             []MR        `json:"mrs"`
-	Pendencias      []Pendencia `json:"pendencias"`
-	Herdr           *Herdr      `json:"herdr"` // nulo sem pane
-	Taiga           Taiga       `json:"taiga"`
+	ID              string             `json:"id"`    // TG-215
+	Chave           string             `json:"chave"` // projeto/215
+	Projeto         string             `json:"projeto"`
+	Ref             int                `json:"ref"`
+	OndaID          int64              `json:"onda_id"`
+	Posicao         int                `json:"posicao"`
+	DependeDe       []string           `json:"depende_de"`
+	Status          string             `json:"status"`
+	Ciclo           int                `json:"ciclo"`
+	PaneID          *string            `json:"pane_id"`
+	Papel           *string            `json:"papel"`
+	Rodada          *int               `json:"rodada"`
+	Modelo          *string            `json:"modelo"`           // id do modelo do pane, ex. "claude-fable-5-2"
+	Esforco         *string            `json:"esforco"`          // nível de esforço do pane, ex. "medium"
+	ModeloExecutor  *string            `json:"modelo_executor"`  // id do modelo do executor (implementacao)
+	EsforcoExecutor *string            `json:"esforco_executor"` // nível de esforço do executor
+	ModeloRevisor   *string            `json:"modelo_revisor"`   // id do modelo do revisor (revisao)
+	EsforcoRevisor  *string            `json:"esforco_revisor"`  // nível de esforço do revisor
+	EsperaMotivo    *string            `json:"espera_motivo"`    // por que a US espera (bloqueio externo); nulo sem motivo
+	AtualizadoEm    string             `json:"atualizado_em"`
+	MRs             []MR               `json:"mrs"`
+	Pendencias      []Pendencia        `json:"pendencias"`
+	Revisoes        []RevisaoRodada    `json:"revisoes"`
+	Telemetria      []EventoTelemetria `json:"telemetria"`
+	Herdr           *Herdr             `json:"herdr"` // nulo sem pane
+	Taiga           Taiga              `json:"taiga"`
 	// Spec é a spec registrada da US com o estado; nula sem registro.
 	Spec *SpecUS `json:"spec"`
 }
 
 func carregarUS(ctx context.Context, q querier, clause string, args ...any) ([]US, error) {
-	rows, err := q.QueryContext(ctx, `SELECT projeto, ref, onda_id, posicao, status, pane_id, papel, rodada, modelo, esforco, modelo_executor, esforco_executor, modelo_revisor, esforco_revisor, espera_motivo, atualizado_em FROM us `+clause+` ORDER BY onda_id, posicao`, args...)
+	rows, err := q.QueryContext(ctx, `SELECT projeto, ref, onda_id, posicao, status, ciclo, pane_id, papel, rodada, modelo, esforco, modelo_executor, esforco_executor, modelo_revisor, esforco_revisor, espera_motivo, atualizado_em FROM us `+clause+` ORDER BY onda_id, posicao`, args...)
 	if err != nil {
 		return nil, err
 	}
 	us := []US{}
 	for rows.Next() {
 		var u US
-		if err := rows.Scan(&u.Projeto, &u.Ref, &u.OndaID, &u.Posicao, &u.Status, &u.PaneID, &u.Papel, &u.Rodada, &u.Modelo, &u.Esforco, &u.ModeloExecutor, &u.EsforcoExecutor, &u.ModeloRevisor, &u.EsforcoRevisor, &u.EsperaMotivo, &u.AtualizadoEm); err != nil {
+		if err := rows.Scan(&u.Projeto, &u.Ref, &u.OndaID, &u.Posicao, &u.Status, &u.Ciclo, &u.PaneID, &u.Papel, &u.Rodada, &u.Modelo, &u.Esforco, &u.ModeloExecutor, &u.EsforcoExecutor, &u.ModeloRevisor, &u.EsforcoRevisor, &u.EsperaMotivo, &u.AtualizadoEm); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -92,6 +95,12 @@ func carregarUS(ctx context.Context, q querier, clause string, args ...any) ([]U
 			return nil, err
 		}
 		if u.Pendencias, err = carregarPendencias(ctx, q, `WHERE p.projeto = ? AND p.ref = ?`, u.Projeto, u.Ref); err != nil {
+			return nil, err
+		}
+		if u.Revisoes, err = carregarRevisoesUS(ctx, q, u.Projeto, u.Ref); err != nil {
+			return nil, err
+		}
+		if u.Telemetria, err = carregarTelemetriaUS(ctx, q, u.Projeto, u.Ref); err != nil {
 			return nil, err
 		}
 	}
@@ -208,6 +217,10 @@ type MudancaStatus struct {
 	Modelo  *string
 	Esforco *string
 	Forcar  bool
+	// Achados, CausaRetorno e SHA permitem registrar a rodada de revisão no retorno (US #87).
+	Achados      *AchadosRevisao `json:"achados,omitempty"`
+	CausaRetorno *string         `json:"causa_retorno,omitempty"`
+	SHA          *string         `json:"sha,omitempty"`
 }
 
 // papelDoModelo decide a qual papel da US pertence o --modelo/--esforco informado:
@@ -252,6 +265,38 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 	if m.Pane != nil && temControle(*m.Pane) {
 		return US{}, false, uso("pane com caractere de controle", "")
 	}
+	temRevisao := m.Achados != nil || m.CausaRetorno != nil
+	if m.SHA != nil && !temRevisao {
+		return US{}, false, uso("--sha em us status exige --achados ou --causa-retorno", "para registrar uma rodada de revisão, use orq us revisao")
+	}
+	var resultadoRev string
+	if temRevisao {
+		switch m.Status {
+		case "done":
+			resultadoRev = "aprovada"
+		case "exec":
+			resultadoRev = "devolvida"
+		default:
+			return US{}, false, uso(fmt.Sprintf("--achados/--causa-retorno em us status só valem para exec ou done (recebeu %s)", m.Status), "use orq us revisao para registrar outros resultados")
+		}
+		if err := validarAchados(m.Achados); err != nil {
+			return US{}, false, err
+		}
+		var err error
+		if m.SHA, err = normalizarSHAOpt(m.SHA); err != nil {
+			return US{}, false, err
+		}
+		if m.CausaRetorno != nil {
+			c := strings.ToLower(strings.TrimSpace(*m.CausaRetorno))
+			if !contem(CausasRetorno, c) {
+				return US{}, false, uso(fmt.Sprintf("--causa-retorno %q inválida", *m.CausaRetorno), "use "+strings.Join(CausasRetorno, ", "))
+			}
+			if resultadoRev == "aprovada" {
+				return US{}, false, uso("--causa-retorno não se aplica a revisão aprovada", "remova --causa-retorno ou use status exec")
+			}
+			m.CausaRetorno = &c
+		}
+	}
 	var alvo usAlvo
 	alterada := false
 	err := s.escrever(ctx, func(tx *tx) error {
@@ -260,13 +305,24 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 			return err
 		}
 		var atual US
-		err = tx.QueryRowContext(ctx, `SELECT status, pane_id, papel, rodada, modelo, esforco, modelo_executor, esforco_executor, modelo_revisor, esforco_revisor, espera_motivo FROM us WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref).
-			Scan(&atual.Status, &atual.PaneID, &atual.Papel, &atual.Rodada, &atual.Modelo, &atual.Esforco, &atual.ModeloExecutor, &atual.EsforcoExecutor, &atual.ModeloRevisor, &atual.EsforcoRevisor, &atual.EsperaMotivo)
+		err = tx.QueryRowContext(ctx, `SELECT status, ciclo, pane_id, papel, rodada, modelo, esforco, modelo_executor, esforco_executor, modelo_revisor, esforco_revisor, espera_motivo FROM us WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref).
+			Scan(&atual.Status, &atual.Ciclo, &atual.PaneID, &atual.Papel, &atual.Rodada, &atual.Modelo, &atual.Esforco, &atual.ModeloExecutor, &atual.EsforcoExecutor, &atual.ModeloRevisor, &atual.EsforcoRevisor, &atual.EsperaMotivo)
 		if err != nil {
 			return err
 		}
 		if atual.Status == "done" && m.Status != "done" && !m.Forcar {
 			return conflito("transicao_invalida", fmt.Sprintf("%s está em done; voltar para %s exige --forcar", alvo.Chave(), m.Status), "repita com --forcar se a US precisa mesmo reabrir")
+		}
+		var rodadaRev int
+		if temRevisao {
+			switch {
+			case m.Rodada != nil:
+				rodadaRev = *m.Rodada
+			case atual.Rodada != nil && *atual.Rodada >= 1:
+				rodadaRev = *atual.Rodada
+			default:
+				return uso("--achados/--causa-retorno exige --rodada", "informe --rodada N (1 ou mais)")
+			}
 		}
 		detalhe := map[string]any{}
 		if atual.Status != m.Status {
@@ -334,28 +390,49 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		// O motivo vale para a US que espera: sair de wait o limpa, com o evento us.espera na
 		// mesma transação (um motivo esquecido mostraria o oposto do que acontece).
 		limpaEspera := m.Status != "wait" && atual.EsperaMotivo != nil
-		if len(detalhe) == 0 && !limpaEspera {
-			return nil
-		}
-		if atual.Status == "done" && m.Status != "done" {
+		reabrindo := atual.Status == "done" && m.Status != "done"
+		novoCiclo := proximoCiclo(atual.Ciclo, reabrindo)
+		if reabrindo {
 			detalhe["forcado"] = true
+			detalhe["ciclo"] = novoCiclo
 		}
-		detalhe["status"] = m.Status
-		alterada = true
-		if limpaEspera {
-			if _, err = tx.ExecContext(ctx, `UPDATE us SET espera_motivo = NULL WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref); err != nil {
+		if len(detalhe) > 0 || limpaEspera {
+			detalhe["status"] = m.Status
+			alterada = true
+			if limpaEspera {
+				if _, err = tx.ExecContext(ctx, `UPDATE us SET espera_motivo = NULL WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref); err != nil {
+					return err
+				}
+				if err = s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.espera", detalhe: map[string]any{"limpou": true, "motivo_antes": *atual.EsperaMotivo, "motivo_da_limpeza": "a US saiu de wait (" + m.Status + ")"}}); err != nil {
+					return err
+				}
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE us SET status = ?, ciclo = ?, pane_id = COALESCE(?, pane_id), papel = COALESCE(?, papel), rodada = COALESCE(?, rodada), modelo = COALESCE(?, modelo), esforco = COALESCE(?, esforco), modelo_executor = ?, esforco_executor = ?, modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ?
+				WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, m.Modelo, m.Esforco, novoModExec, novoEsfExec, novoModRev, novoEsfRev, s.agora(), alvo.Projeto, alvo.Ref)
+			if err != nil {
 				return err
 			}
-			if err = s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.espera", detalhe: map[string]any{"limpou": true, "motivo_antes": *atual.EsperaMotivo, "motivo_da_limpeza": "a US saiu de wait (" + m.Status + ")"}}); err != nil {
+			if err = s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.status", detalhe: detalhe}); err != nil {
 				return err
 			}
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE us SET status = ?, pane_id = COALESCE(?, pane_id), papel = COALESCE(?, papel), rodada = COALESCE(?, rodada), modelo = COALESCE(?, modelo), esforco = COALESCE(?, esforco), modelo_executor = ?, esforco_executor = ?, modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ?
-			WHERE projeto = ? AND ref = ?`, m.Status, m.Pane, m.Papel, m.Rodada, m.Modelo, m.Esforco, novoModExec, novoEsfExec, novoModRev, novoEsfRev, s.agora(), alvo.Projeto, alvo.Ref)
-		if err != nil {
-			return err
+		if temRevisao {
+			// A revisão pertence ao ciclo em que foi feita (se estiver reabrindo, novoCiclo; senão atual.Ciclo).
+			resRev, err := s.registrarRevisaoTx(ctx, tx, coord, alvo, novoCiclo, novoModRev, novoEsfRev, NovaRevisao{
+				Rodada:       rodadaRev,
+				SHA:          m.SHA,
+				Resultado:    resultadoRev,
+				Achados:      m.Achados,
+				CausaRetorno: m.CausaRetorno,
+			})
+			if err != nil {
+				return err
+			}
+			if resRev.Criada || resRev.Atualizada {
+				alterada = true
+			}
 		}
-		return s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.status", detalhe: detalhe})
+		return nil
 	})
 	if err != nil {
 		return US{}, false, err
