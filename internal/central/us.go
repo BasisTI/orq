@@ -268,7 +268,7 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if atual.Status == "done" && m.Status != "done" && !m.Forcar {
 			return conflito("transicao_invalida", fmt.Sprintf("%s está em done; voltar para %s exige --forcar", alvo.Chave(), m.Status), "repita com --forcar se a US precisa mesmo reabrir")
 		}
-		if err := s.validarAtualizacaoUSComReservaAtiva(ctx, tx, alvo, atual, m, s.Now().UTC()); err != nil {
+		if err := s.validarAutorizacaoUSComReservaAtiva(ctx, tx, alvo, atual, m); err != nil {
 			return err
 		}
 		detalhe := map[string]any{}
@@ -356,6 +356,9 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		_, err = tx.ExecContext(ctx, `UPDATE us SET status = ?, pane_id = COALESCE(?, pane_id), papel = COALESCE(?, papel), rodada = COALESCE(?, rodada), modelo = COALESCE(?, modelo), esforco = COALESCE(?, esforco), modelo_executor = ?, esforco_executor = ?, modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ?
 			WHERE projeto = ? AND ref = ?`, m.Status, m.Pane, m.Papel, m.Rodada, m.Modelo, m.Esforco, novoModExec, novoEsfExec, novoModRev, novoEsfRev, s.agora(), alvo.Projeto, alvo.Ref)
 		if err != nil {
+			return err
+		}
+		if err := s.marcarInicioReservaAtiva(ctx, tx, alvo, atual, m, s.Now().UTC()); err != nil {
 			return err
 		}
 		return s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.status", detalhe: detalhe})

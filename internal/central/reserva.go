@@ -324,10 +324,12 @@ func carregarEstadoUSReserva(ctx context.Context, q querier, projeto string, ref
 }
 
 // validarAutorizacaoDespacho é o ponto único de validação de autorização efetiva entre onda, US e
-// reserva, considerando todos os campos (inclusive os já gravados na US/reserva quando omitidos no pedido).
-func validarAutorizacaoDespacho(ondaID int64, autorizacaoAte string, statusEfetivo, papelEfetivo, papelReserva, papelAtualReserva, autReqReserva, autReqPedido string) error {
-	minimo := autorizacaoMinima(statusEfetivo, papelEfetivo, autReqPedido)
+// reserva, considerando todos os campos efetivos (inclusive o papel persistido na US quando a
+// operação não o substitui na mesma transação).
+func validarAutorizacaoDespacho(ondaID int64, autorizacaoAte string, statusEfetivo, papelUS, papelSolicitado, papelReserva, papelAtualReserva, autReqReserva, autReqPedido string) error {
+	minimo := autorizacaoMinima(statusEfetivo, papelUS, autReqPedido)
 	for _, cand := range []string{
+		autorizacaoMinima("", papelSolicitado, ""),
 		autorizacaoMinima("", papelReserva, autReqReserva),
 		autorizacaoMinima("", papelAtualReserva, ""),
 	} {
@@ -343,44 +345,51 @@ func validarAutorizacaoDespacho(ondaID int64, autorizacaoAte string, statusEfeti
 	return nil
 }
 
-// validarAtualizacaoUSComReservaAtiva centraliza a validação entre AtualizarStatus e reservas ativas
-// da US na mesma transação de escrita (sob TravaEscritaSQL). Sem reserva ativa, preserva 100% o
-// comportamento dos clientes existentes. Com reserva ativa:
-// - bloqueia transições para status ativo (plan/exec/rev) ou papel acima da autorização da onda;
-// - registra ultimo_inicio_em com precisão de nanossegundos quando inicia execução ou troca pane.
-func (s *Store) validarAtualizacaoUSComReservaAtiva(ctx context.Context, tx *tx, alvo usAlvo, atual US, m MudancaStatus, agora time.Time) error {
+// validarAutorizacaoUSComReservaAtiva valida, dentro da transação de AtualizarStatus, se a
+// transição solicitada respeita a autorização da onda quando há reserva ativa para a US.
+// Sem reserva ativa, preserva 100% o comportamento dos clientes existentes.
+func (s *Store) validarAutorizacaoUSComReservaAtiva(ctx context.Context, tx *tx, alvo usAlvo, atual US, m MudancaStatus) error {
 	ativas, err := carregarReservas(ctx, tx, `WHERE projeto = ? AND ref = ? AND estado = ?`, alvo.Projeto, alvo.Ref, ReservaAtiva)
 	if err != nil || len(ativas) == 0 {
 		return err
+	}
+	// Transições para done/wait seguem livres para conclusão e recuperação por etapas.
+	if m.Status == "done" || m.Status == "wait" {
+		return nil
 	}
 	var autorizacaoAte string
 	if err := tx.QueryRowContext(ctx, `SELECT autorizacao_ate FROM onda WHERE id = ?`, alvo.ondaID).Scan(&autorizacaoAte); err != nil {
 		return err
 	}
-	// Transições para status ativo (plan/exec/rev) validam autorização efetiva contra a onda e a
-	// reserva ativa. Transições para done/wait seguem livres para conclusão e recuperação por etapas.
-	if m.Status != "done" && m.Status != "wait" {
-		papelEfetivo := derefStr(atual.Papel)
-		if m.Papel != nil {
-			papelEfetivo = *m.Papel
-		}
-		for _, r := range ativas {
-			if err := validarAutorizacaoDespacho(alvo.ondaID, autorizacaoAte, m.Status, papelEfetivo, derefStr(r.Papel), derefStr(r.PapelAtual), derefStr(r.AutorizacaoRequerida), ""); err != nil {
-				return err
-			}
-		}
+	// Quando m.Papel != nil, AtualizarStatus substitui efetivamente o papel gravado na US;
+	// quando omitido, conserva atual.Papel.
+	papelEfetivo := derefStr(atual.Papel)
+	if m.Papel != nil {
+		papelEfetivo = *m.Papel
 	}
-	// Registra o marco preciso de último início/vínculo quando a US entra/segue ativa ou altera pane.
-	mudouPane := m.Pane != nil && !iguais(atual.PaneID, m.Pane)
-	entrouAtiva := m.Status != "wait" && m.Status != "done"
-	if mudouPane || entrouAtiva {
-		inicioNano := agora.UTC().Format(formatoNanoUTC)
-		if _, err := tx.ExecContext(ctx, `UPDATE reserva SET ultimo_inicio_em = ? WHERE projeto = ? AND ref = ? AND estado = ?`,
-			inicioNano, alvo.Projeto, alvo.Ref, ReservaAtiva); err != nil {
+	for _, r := range ativas {
+		if err := validarAutorizacaoDespacho(alvo.ondaID, autorizacaoAte, m.Status, papelEfetivo, "", derefStr(r.Papel), derefStr(r.PapelAtual), derefStr(r.AutorizacaoRequerida), ""); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// marcarInicioReservaAtiva registra ultimo_inicio_em com precisão de nanossegundos nas reservas
+// ativas da US somente quando AtualizarStatus produziu mudança relevante (início/transição ativa
+// ou troca de pane/papel/rodada), sem invalidar evidência de ociosidade em repetição no-op.
+func (s *Store) marcarInicioReservaAtiva(ctx context.Context, tx *tx, alvo usAlvo, atual US, m MudancaStatus, agora time.Time) error {
+	mudouPane := m.Pane != nil && !iguais(atual.PaneID, m.Pane)
+	mudouStatusAtivo := m.Status != "wait" && m.Status != "done" && atual.Status != m.Status
+	mudouPapelAtivo := m.Status != "wait" && m.Status != "done" && m.Papel != nil && !iguais(atual.Papel, m.Papel)
+	mudouRodadaAtiva := m.Status != "wait" && m.Status != "done" && m.Rodada != nil && (atual.Rodada == nil || *atual.Rodada != *m.Rodada)
+	if !mudouPane && !mudouStatusAtivo && !mudouPapelAtivo && !mudouRodadaAtiva {
+		return nil
+	}
+	inicioNano := agora.UTC().Format(formatoNanoUTC)
+	_, err := tx.ExecContext(ctx, `UPDATE reserva SET ultimo_inicio_em = ? WHERE projeto = ? AND ref = ? AND estado = ?`,
+		inicioNano, alvo.Projeto, alvo.Ref, ReservaAtiva)
+	return err
 }
 
 func derefStr(p *string) string {
@@ -775,7 +784,7 @@ func (s *Store) ReservarCapacidade(ctx context.Context, coord *Coordenador, p Pe
 		if o.EncerradaEm != nil {
 			return conflito("onda_encerrada", fmt.Sprintf("a onda %d foi encerrada em %s", o.ID, *o.EncerradaEm), "crie uma onda com orq onda criar")
 		}
-		if err := validarAutorizacaoDespacho(o.ID, o.AutorizacaoAte, "", p.Papel, "", "", "", p.AutorizacaoRequerida); err != nil {
+		if err := validarAutorizacaoDespacho(o.ID, o.AutorizacaoAte, "", "", p.Papel, "", "", "", p.AutorizacaoRequerida); err != nil {
 			return err
 		}
 
@@ -841,7 +850,7 @@ func (s *Store) ReservarCapacidade(ctx context.Context, coord *Coordenador, p Pe
 			if uEx.Status == "done" {
 				return conflito(CodigoUSConcluida, fmt.Sprintf("%s já está em done; não é permitido confirmar novo despacho", uEx.Chave), "libere a reserva ociosa em vez de retomar a US concluída")
 			}
-			if err := validarAutorizacaoDespacho(o.ID, o.AutorizacaoAte, uEx.Status, derefStr(uEx.Papel), derefStr(ex.Papel), derefStr(ex.PapelAtual), derefStr(ex.AutorizacaoRequerida), p.AutorizacaoRequerida); err != nil {
+			if err := validarAutorizacaoDespacho(o.ID, o.AutorizacaoAte, uEx.Status, derefStr(uEx.Papel), p.Papel, derefStr(ex.Papel), derefStr(ex.PapelAtual), derefStr(ex.AutorizacaoRequerida), p.AutorizacaoRequerida); err != nil {
 				return err
 			}
 			if faltam := depsPendentes(uEx); len(faltam) > 0 {
@@ -919,15 +928,13 @@ func (s *Store) ReservarCapacidade(ctx context.Context, coord *Coordenador, p Pe
 			}
 		}
 
-		// 6. Revalida estado, autorização efetiva da US, dependências e ordem da US alvo.
+		// 6. Revalida estado, autorização efetiva (considerando tanto o papel persistido na US
+		// quanto o papel solicitado, já que a criação não substitui o papel gravado na US),
+		// dependências e ordem da US alvo.
 		if alvo.Status == "done" {
 			return conflito(CodigoUSConcluida, fmt.Sprintf("%s já está em done", alvo.Chave), "reabra a US antes de despachar novo agente")
 		}
-		papelAlvo := p.Papel
-		if papelAlvo == "" {
-			papelAlvo = derefStr(alvo.Papel)
-		}
-		if err := validarAutorizacaoDespacho(o.ID, o.AutorizacaoAte, alvo.Status, papelAlvo, p.Papel, p.Papel, p.AutorizacaoRequerida, p.AutorizacaoRequerida); err != nil {
+		if err := validarAutorizacaoDespacho(o.ID, o.AutorizacaoAte, alvo.Status, derefStr(alvo.Papel), p.Papel, p.Papel, p.Papel, p.AutorizacaoRequerida, p.AutorizacaoRequerida); err != nil {
 			return err
 		}
 		if faltam := depsPendentes(*alvo); len(faltam) > 0 {
@@ -1172,15 +1179,22 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 			return conflito(CodigoUSConcluida, fmt.Sprintf("%s já está em done", r.ChaveUS), "libere a reserva ociosa ou reabra a US com --forcar")
 		}
 		// Revalida sempre o mínimo de autorização combinando estado atual da US, reserva e pedido.
+		// Só substitui o papel persistido da US na validação quando esta transação efetivamente o
+		// grava na US (p.StatusUS != nil && p.Papel != nil); senão considera ambos.
 		statusEfetivo := est.status
 		if p.StatusUS != nil {
 			statusEfetivo = *p.StatusUS
 		}
-		papelEfetivo := derefStr(est.papel)
+		papelUSEfetivo := derefStr(est.papel)
+		papelSolicitado := ""
 		if p.Papel != nil {
-			papelEfetivo = *p.Papel
+			if p.StatusUS != nil {
+				papelUSEfetivo = *p.Papel
+			} else {
+				papelSolicitado = *p.Papel
+			}
 		}
-		if err := validarAutorizacaoDespacho(r.OndaID, est.autorizacaoAte, statusEfetivo, papelEfetivo, derefStr(r.Papel), derefStr(r.PapelAtual), derefStr(r.AutorizacaoRequerida), ""); err != nil {
+		if err := validarAutorizacaoDespacho(r.OndaID, est.autorizacaoAte, statusEfetivo, papelUSEfetivo, papelSolicitado, derefStr(r.Papel), derefStr(r.PapelAtual), derefStr(r.AutorizacaoRequerida), ""); err != nil {
 			return err
 		}
 
@@ -1421,7 +1435,7 @@ func (s *Store) ConferirReserva(ctx context.Context, id int64, dono string, gera
 		if est.status == "done" {
 			return conflito(CodigoUSConcluida, fmt.Sprintf("%s já está em done; não é permitido confirmar novo despacho", r.ChaveUS), "libere a reserva ociosa")
 		}
-		if err := validarAutorizacaoDespacho(r.OndaID, est.autorizacaoAte, est.status, derefStr(est.papel), derefStr(r.Papel), derefStr(r.PapelAtual), derefStr(r.AutorizacaoRequerida), ""); err != nil {
+		if err := validarAutorizacaoDespacho(r.OndaID, est.autorizacaoAte, est.status, derefStr(est.papel), "", derefStr(r.Papel), derefStr(r.PapelAtual), derefStr(r.AutorizacaoRequerida), ""); err != nil {
 			return err
 		}
 		out = r

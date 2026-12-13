@@ -766,3 +766,163 @@ func TestRegressaoR3IdentidadeImutavelNaRepeticao(t *testing.T) {
 		t.Fatalf("repetição do pedido original após renovação com papel = %+v, %v", rDup, err)
 	}
 }
+
+// Regressão R4 Sério: quando a US em wait conserva papel anterior (ex.: implementacao) em onda
+// plano e o pedido solicita planejamento sem substituir o papel na US, criação, repetição,
+// renovação sem StatusUS e conferência devem concordar (recusar sem alocar vaga inutilizável).
+// Quando a US tem o papel efetivamente atualizado para planejamento (por etapas ou via renovação
+// com StatusUS=plan), todas passam e concordam.
+func TestRegressaoR4DivergenciaPapelPersistidoESolicitado(t *testing.T) {
+	s := novoStore(t)
+	ctx := context.Background()
+	co := coord(t, s, "a", "w1:p1", "proj")
+	o := onda(t, s, co, NovaOnda{
+		Titulo: "r4-papel",
+		Ate:    "plano",
+		Ordem:  "livre",
+		US:     []refs.US{us(t, "1"), us(t, "2")},
+	})
+	u1, u2 := us(t, "1"), us(t, "2")
+	papImp, papPlan := "implementacao", "planejamento"
+
+	// Cliente existente (sem reserva) vai a exec/implementacao e volta a wait mantendo papel implementacao.
+	if _, _, err := s.AtualizarStatus(ctx, &co, u1, MudancaStatus{Status: "exec", Papel: &papImp}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AtualizarStatus(ctx, &co, u1, MudancaStatus{Status: "wait"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Criação com papel planejamento recusa imediatamente (sem alocar vaga inutilizável) e repetição concorda.
+	for i := 0; i < 2; i++ {
+		if _, err := s.ReservarCapacidade(ctx, &co, PedidoReserva{
+			OndaID: o.ID, US: &u1, Classe: ClasseExecutor, Papel: "planejamento",
+			Dono: "a", ChaveIdempotente: "r4-a",
+		}); codigo(err) != CodigoAutorizacaoInsuf {
+			t.Fatalf("tentativa %d = %v, queria %s", i+1, err, CodigoAutorizacaoInsuf)
+		}
+	}
+	cap, err := s.CapacidadeMaquina(ctx, 0)
+	if err != nil || cap.EmUso.Executor != 0 {
+		t.Fatalf("vaga alocada indevidamente: %+v, %v", cap, err)
+	}
+
+	// Recuperação por etapas: atualizar US para plan com planejamento -> criação, repetição,
+	// conferência e renovação todas concordam!
+	if _, _, err := s.AtualizarStatus(ctx, &co, u1, MudancaStatus{Status: "plan", Papel: &papPlan}); err != nil {
+		t.Fatal(err)
+	}
+	r1, err := s.ReservarCapacidade(ctx, &co, PedidoReserva{
+		OndaID: o.ID, US: &u1, Classe: ClasseExecutor, Papel: "planejamento",
+		Dono: "a", ChaveIdempotente: "r4-a",
+	})
+	if err != nil {
+		t.Fatalf("criação após atualizar papel da US: %v", err)
+	}
+	if rDup, err := s.ReservarCapacidade(ctx, &co, PedidoReserva{
+		OndaID: o.ID, US: &u1, Classe: ClasseExecutor, Papel: "planejamento",
+		Dono: "a", ChaveIdempotente: "r4-a",
+	}); err != nil || !rDup.Idempotente || rDup.ID != r1.ID {
+		t.Fatalf("repetição idempotente = %+v, %v", rDup, err)
+	}
+	if _, err := s.ConferirReserva(ctx, r1.ID, "a", 1); err != nil {
+		t.Fatalf("ConferirReserva = %v", err)
+	}
+	pane := "w1:p2"
+	if _, err := s.RenovarReserva(ctx, &co, PedidoRenovacao{ID: r1.ID, Dono: "a", Geracao: 1, PaneID: &pane, Papel: &papPlan}); err != nil {
+		t.Fatalf("RenovarReserva = %v", err)
+	}
+	if _, err := s.ConferirReserva(ctx, r1.ID, "a", 1); err != nil {
+		t.Fatalf("ConferirReserva após renovar = %v", err)
+	}
+
+	// Variante de renovação com estado legado na US (us.papel=implementacao):
+	// sem StatusUS (não grava na US) -> recusa; com StatusUS=plan + Papel=planejamento (grava na US) -> aceita e ConferirReserva concorda!
+	r2, err := s.ReservarCapacidade(ctx, &co, PedidoReserva{
+		OndaID: o.ID, US: &u2, Classe: ClasseExecutor, Papel: "planejamento",
+		Dono: "a", ChaveIdempotente: "r4-u2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE us SET papel = 'implementacao' WHERE projeto = 'proj' AND ref = 2`); err != nil {
+		t.Fatal(err)
+	}
+	pane2, stPlan := "w1:p3", "plan"
+	if _, err := s.RenovarReserva(ctx, &co, PedidoRenovacao{ID: r2.ID, Dono: "a", Geracao: 1, PaneID: &pane2, Papel: &papPlan}); codigo(err) != CodigoAutorizacaoInsuf {
+		t.Fatalf("renovar sem StatusUS mantendo papel implementacao na US = %v, queria %s", err, CodigoAutorizacaoInsuf)
+	}
+	if _, err := s.RenovarReserva(ctx, &co, PedidoRenovacao{ID: r2.ID, Dono: "a", Geracao: 1, PaneID: &pane2, StatusUS: &stPlan, Papel: &papPlan}); err != nil {
+		t.Fatalf("renovar substituindo efetivamente papel na US = %v", err)
+	}
+	if _, err := s.ConferirReserva(ctx, r2.ID, "a", 1); err != nil {
+		t.Fatalf("ConferirReserva após substituição efetiva = %v", err)
+	}
+}
+
+// Regressão R4 Menor: repetir AtualizarStatus sem mudança real (alterada=false) não avança
+// ultimo_inicio_em nem invalida evidência de ociosidade posterior ao início real.
+func TestRegressaoR4RepetirStatusSemMudancaPreservaMarco(t *testing.T) {
+	s := novoStore(t)
+	now, avancar := relogioFixo(time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC))
+	s.Now = now
+	ctx := context.Background()
+	co := coord(t, s, "a", "w1:p1", "proj")
+	o := onda(t, s, co, NovaOnda{Titulo: "r4-rep", Ate: "mr-pronta", Ordem: "livre", US: []refs.US{us(t, "1"), us(t, "2")}})
+	u1, u2 := us(t, "1"), us(t, "2")
+
+	// Caso A: repetir o mesmo AtualizarStatus (no-op) preserva o marco de 12:00:01.100Z.
+	r1, err := s.ReservarCapacidade(ctx, &co, PedidoReserva{
+		OndaID: o.ID, US: &u1, Classe: ClasseExecutor, Dono: "a", ChaveIdempotente: "r4-rep-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	avancar(1100 * time.Millisecond) // 12:00:01.100Z
+	pane, stExec, papImp := "w1:p2", "exec", "implementacao"
+	if _, err := s.RenovarReserva(ctx, &co, PedidoRenovacao{
+		ID: r1.ID, Dono: "a", Geracao: 1, PaneID: &pane, StatusUS: &stExec, Papel: &papImp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	obsIdle := "2026-12-13T12:00:01.400Z"
+	avancar(800 * time.Millisecond) // 12:00:01.900Z
+	_, mudou, err := s.AtualizarStatus(ctx, &co, u1, MudancaStatus{Status: "exec", Pane: &pane, Papel: &papImp})
+	if err != nil || mudou {
+		t.Fatalf("repetição no-op: mudou=%v, err=%v", mudou, err)
+	}
+	// Evidência de 12:00:01.400Z continua válida e libera a vaga!
+	if lib, err := s.LiberarReserva(ctx, &co, PedidoLiberacao{
+		ID: r1.ID, Dono: "a", Geracao: 1,
+		PaneVerificado: &PaneVerificado{PaneID: pane, Status: "idle", VerificadoEm: obsIdle, Geracao: 1},
+	}); err != nil || lib.Estado != ReservaLiberada {
+		t.Fatalf("liberação após no-op falhou: %+v, %v", lib, err)
+	}
+
+	// Caso B (controle): transição real (rodada 1 -> 2) atualiza ultimo_inicio_em e invalida evidência anterior.
+	r2, err := s.ReservarCapacidade(ctx, &co, PedidoReserva{
+		OndaID: o.ID, US: &u2, Classe: ClasseExecutor, Dono: "a", ChaveIdempotente: "r4-rep-2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pane2, rod1, rod2 := "w1:p3", 1, 2
+	if _, err := s.RenovarReserva(ctx, &co, PedidoRenovacao{
+		ID: r2.ID, Dono: "a", Geracao: 1, PaneID: &pane2, StatusUS: &stExec, Papel: &papImp, Rodada: &rod1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	avancar(300 * time.Millisecond)
+	obsAntes := now().UTC().Format(time.RFC3339Nano)
+	avancar(300 * time.Millisecond)
+	_, mudou, err = s.AtualizarStatus(ctx, &co, u2, MudancaStatus{Status: "exec", Rodada: &rod2})
+	if err != nil || !mudou {
+		t.Fatalf("mudança real de rodada: mudou=%v, err=%v", mudou, err)
+	}
+	if _, err := s.LiberarReserva(ctx, &co, PedidoLiberacao{
+		ID: r2.ID, Dono: "a", Geracao: 1,
+		PaneVerificado: &PaneVerificado{PaneID: pane2, Status: "idle", VerificadoEm: obsAntes, Geracao: 1},
+	}); codigo(err) != CodigoReconciliacaoPendente {
+		t.Fatalf("liberação com evidência anterior à mudança real = %v, queria %s", err, CodigoReconciliacaoPendente)
+	}
+}
