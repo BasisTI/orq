@@ -324,8 +324,8 @@ func ondaID(s string) (int64, error) {
 }
 
 func (a *App) usCmd() *cobra.Command {
-	cmd := &cobra.Command{Use: "us", Short: "Atualiza o status das US"}
-	var pane, papel, modelo, esforco string
+	cmd := &cobra.Command{Use: "us", Short: "Atualiza o status, revisões e telemetria das US"}
+	var pane, papel, modelo, esforco, achadosStr, causaRetorno, sha string
 	var rodada int
 	var forcar bool
 	status := &cobra.Command{
@@ -362,6 +362,19 @@ func (a *App) usCmd() *cobra.Command {
 			if cmd.Flags().Changed("esforco") {
 				m.Esforco = &esforco
 			}
+			if cmd.Flags().Changed("achados") {
+				ach, err := central.ParseAchados(achadosStr)
+				if err != nil {
+					return err
+				}
+				m.Achados = ach
+			}
+			if cmd.Flags().Changed("causa-retorno") {
+				m.CausaRetorno = &causaRetorno
+			}
+			if cmd.Flags().Changed("sha") {
+				m.SHA = &sha
+			}
 			u, alterada, err := st.AtualizarStatus(ctx, coord, ref, m)
 			if err != nil {
 				return err
@@ -389,6 +402,9 @@ func (a *App) usCmd() *cobra.Command {
 	status.Flags().StringVar(&modelo, "modelo", "", "id do modelo do pane, ex. claude-fable-5-2")
 	status.Flags().StringVar(&esforco, "esforco", "", "esforço do pane, ex. medium")
 	status.Flags().BoolVar(&forcar, "forcar", false, "permite sair de done")
+	status.Flags().StringVar(&achadosStr, "achados", "", "achados da rodada de revisão: bloqueante=N,serio=N,menor=N ou 0")
+	status.Flags().StringVar(&causaRetorno, "causa-retorno", "", "causa do retorno: codigo, ci, rebase, evidencia_insuficiente, escopo, spec, outro")
+	status.Flags().StringVar(&sha, "sha", "", "SHA do commit revisado (usado junto com --achados ou --causa-retorno)")
 	cmd.AddCommand(status)
 	var limpar bool
 	espera := &cobra.Command{
@@ -433,7 +449,7 @@ func (a *App) usCmd() *cobra.Command {
 		},
 	}
 	espera.Flags().BoolVar(&limpar, "limpar", false, "remove o motivo da espera")
-	cmd.AddCommand(espera)
+	cmd.AddCommand(espera, a.usRevisaoCmd(), a.usEventoCmd())
 	return cmd
 }
 

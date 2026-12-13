@@ -96,6 +96,18 @@ func (c *Cliente) DefinirEspera(ctx context.Context, coord *central.Coordenador,
 	return dois[central.US, bool](ctx, c, "DefinirEspera", coord, ref, motivo)
 }
 
+func (c *Cliente) RegistrarRevisao(ctx context.Context, coord *central.Coordenador, ref refs.US, n central.NovaRevisao) (central.ResultadoRegistroRevisao, error) {
+	return um[central.ResultadoRegistroRevisao](ctx, c, "RegistrarRevisao", coord, ref, n)
+}
+
+func (c *Cliente) RegistrarTelemetria(ctx context.Context, coord *central.Coordenador, ref refs.US, n central.NovoEventoTelemetria) (central.ResultadoTelemetria, error) {
+	return um[central.ResultadoTelemetria](ctx, c, "RegistrarTelemetria", coord, ref, n)
+}
+
+func (c *Cliente) ConsultarMetricas(ctx context.Context, coord *central.Coordenador, f central.FiltroMetricas) (central.RelatorioMetricas, error) {
+	return um[central.RelatorioMetricas](ctx, c, "ConsultarMetricas", coord, f)
+}
+
 func (c *Cliente) AdicionarMR(ctx context.Context, coord *central.Coordenador, ref refs.US, rawURL string) (central.MR, bool, error) {
 	return dois[central.MR, bool](ctx, c, "AdicionarMR", coord, ref, rawURL)
 }

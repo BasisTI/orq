@@ -53,6 +53,8 @@ var titulosDoDiario = map[string]string{
 	"onda.encerrar":           "Onda encerrada",
 	"us.status":               "Status da US",
 	"us.espera":               "Motivo da espera",
+	"us.revisao":              "Rodada de revisão",
+	"us.telemetria":           "Marco de telemetria",
 	"mr.add":                  "MR adicionada",
 	"mr.rm":                   "MR removida",
 	"mr.estado":               "Estado da MR",
@@ -315,6 +317,31 @@ func (d detalheEvento) resumir(tipo string) {
 			d.citar(d.texto("motivo"))
 			d.campo("antes", "motivo_antes")
 		}
+	case "us.revisao":
+		ev.Frase = d.texto("resultado")
+		if d.verdade("atualizada") {
+			ev.Frase += " (corrigida)"
+		}
+		d.campo("ciclo", "ciclo")
+		d.campo("rodada", "rodada")
+		d.modelo("revisor", "modelo", "esforco")
+		d.campo("família", "familia")
+		if sha := d.texto("sha"); sha != "" {
+			d.parte("commit", shaCurto(sha))
+		}
+		if ach, ok := d.m["achados"].(map[string]any); ok {
+			d.parte("achados", fmt.Sprintf("B:%v S:%v M:%v", ach["bloqueante"], ach["serio"], ach["menor"]))
+		}
+		d.campo("causa", "causa_retorno")
+		d.citar(d.texto("observacao"))
+	case "us.telemetria":
+		ev.Frase = d.texto("tipo")
+		d.campo("ciclo", "ciclo")
+		d.campo("rodada", "rodada")
+		d.campo("ref", "referencia")
+		d.campo("causa", "causa")
+		d.modelo("modelo", "modelo", "esforco")
+		d.citar(d.texto("observacao"))
 	case "mr.add":
 		d.mr("url")
 		if d.verdade("iac") {
