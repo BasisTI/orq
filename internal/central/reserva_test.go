@@ -642,7 +642,7 @@ func TestReservaRenovacaoTardiaEFencingDonoAntigo(t *testing.T) {
 
 func TestReservaSoLiberarCapacidadeOciosa(t *testing.T) {
 	s := novoStore(t)
-	now, _ := relogioFixo(time.Date(2026, 12, 13, 15, 0, 0, 0, time.UTC))
+	now, avancar := relogioFixo(time.Date(2026, 12, 13, 15, 0, 0, 0, time.UTC))
 	s.Now = now
 	ctx := context.Background()
 
@@ -661,6 +661,7 @@ func TestReservaSoLiberarCapacidadeOciosa(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	avancar(2 * time.Second)
 
 	// Sem evidência do pane -> recusa liberar.
 	if _, err := s.LiberarReserva(ctx, &co, PedidoLiberacao{ID: r.ID, Dono: "a", Geracao: r.Geracao}); codigo(err) != CodigoReconciliacaoPendente {
@@ -673,10 +674,11 @@ func TestReservaSoLiberarCapacidadeOciosa(t *testing.T) {
 		t.Fatalf("liberar pane working = %v, queria %s", err, CodigoPaneAtivo)
 	}
 
-	// Pane fica done (evidência explícita ou cache) -> libera!
+	// Pane fica done com observação posterior ao cache -> libera!
+	avancar(2 * time.Second)
 	lib, err := s.LiberarReserva(ctx, &co, PedidoLiberacao{
 		ID: r.ID, Dono: "a", Geracao: r.Geracao, Motivo: "execucao concluida",
-		PaneVerificado: &PaneVerificado{PaneID: "w1:p9", Status: "done"},
+		PaneVerificado: &PaneVerificado{PaneID: "w1:p9", Status: "done", VerificadoEm: now().UTC().Format(time.RFC3339), Geracao: r.Geracao},
 	})
 	if err != nil || lib.Estado != ReservaLiberada {
 		t.Fatalf("liberar pane done = %+v, %v", lib, err)
@@ -778,9 +780,10 @@ func TestReservaRetomadaDepoisDeCI(t *testing.T) {
 	if _, _, err := s.AtualizarStatus(ctx, &co, u1, MudancaStatus{Status: "exec", Pane: &p1}); err != nil {
 		t.Fatal(err)
 	}
+	avancar(2 * time.Second)
 	if _, err := s.LiberarReserva(ctx, &co, PedidoLiberacao{
 		ID: r1.ID, Dono: "coord-r1", Geracao: 1, Motivo: "aguardando CI",
-		PaneVerificado: &PaneVerificado{PaneID: p1, Status: "done"},
+		PaneVerificado: &PaneVerificado{PaneID: p1, Status: "done", VerificadoEm: now().UTC().Format(time.RFC3339), Geracao: 1},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -798,7 +801,11 @@ func TestReservaRetomadaDepoisDeCI(t *testing.T) {
 	if _, err := s.ConferirReserva(ctx, r1.ID, "coord-r1", 1); codigo(err) != CodigoReservaEncerrada {
 		t.Fatalf("dono antigo r1 = %v, queria %s", err, CodigoReservaEncerrada)
 	}
-	if _, err := s.LiberarReserva(ctx, &co, PedidoLiberacao{ID: r2.ID, Dono: "coord-r2", Geracao: 2, Motivo: "CI verde"}); err != nil {
+	avancar(2 * time.Second)
+	if _, err := s.LiberarReserva(ctx, &co, PedidoLiberacao{
+		ID: r2.ID, Dono: "coord-r2", Geracao: 2, Motivo: "CI verde",
+		PaneVerificado: &PaneVerificado{PaneID: p1, Status: "done", VerificadoEm: now().UTC().Format(time.RFC3339), Geracao: 2},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	// Entra revisor na geração 3.

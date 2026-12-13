@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"io"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -12,6 +13,20 @@ import (
 	"github.com/BasisTI/orq/internal/refs"
 	"github.com/spf13/cobra"
 )
+
+func canonicalizarWorktreeCLI(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(v); err == nil {
+		v = abs
+	}
+	if resolvido, err := filepath.EvalSymlinks(v); err == nil {
+		return filepath.Clean(resolvido)
+	}
+	return filepath.Clean(v)
+}
 
 func (a *App) reservaCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "reserva", Short: "Reserva, renova e libera capacidade de despacho por máquina"}
@@ -49,7 +64,7 @@ func (a *App) reservaCmd() *cobra.Command {
 				AutorizacaoRequerida: ateReq,
 				Dono:                 dono,
 				ChaveIdempotente:     chave,
-				Worktree:             worktree,
+				Worktree:             canonicalizarWorktreeCLI(worktree),
 				TTLMS:                ttl.Milliseconds(),
 				GeracaoEsperada:      geracaoEsperada,
 			})
@@ -69,12 +84,13 @@ func (a *App) reservaCmd() *cobra.Command {
 	criar.Flags().DurationVar(&ttl, "ttl", 0, "validade da reserva (ex.: 5m; padrão: 5m)")
 	criar.Flags().Int64Var(&geracaoEsperada, "geracao-esperada", 0, "geração anterior esperada da US (fencing na retomada)")
 
-	var renDono, renPane string
+	var renDono, renPane, renStatus, renPapel string
 	var renGeracao int64
+	var renRodada int
 	var renTTL time.Duration
 	renovar := &cobra.Command{
 		Use:   "renovar <id> --geracao <n>",
-		Short: "Renova uma reserva ativa e opcionalmente vincula o pane criado",
+		Short: "Renova uma reserva ativa, vincula o pane criado e opcionalmente transita o status da US atomicamente",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -94,6 +110,15 @@ func (a *App) reservaCmd() *cobra.Command {
 			if cmd.Flags().Changed("pane") {
 				p.PaneID = &renPane
 			}
+			if cmd.Flags().Changed("status") {
+				p.StatusUS = &renStatus
+			}
+			if cmd.Flags().Changed("papel") {
+				p.Papel = &renPapel
+			}
+			if cmd.Flags().Changed("rodada") {
+				p.Rodada = &renRodada
+			}
 			r, err := st.RenovarReserva(ctx, coord, p)
 			if err != nil {
 				return err
@@ -105,8 +130,11 @@ func (a *App) reservaCmd() *cobra.Command {
 	renovar.Flags().StringVar(&renDono, "dono", "", "dono da reserva (padrão: coordenador corrente)")
 	renovar.Flags().StringVar(&renPane, "pane", "", "pane_id do Herdr criado após a confirmação da reserva")
 	renovar.Flags().DurationVar(&renTTL, "ttl", 0, "nova validade a partir de agora (padrão: 5m)")
+	renovar.Flags().StringVar(&renStatus, "status", "", "transita o status da US atomicamente junto com o vínculo do pane (plan, exec, rev)")
+	renovar.Flags().StringVar(&renPapel, "papel", "", "papel da US na transição atômica (planejamento, implementacao, revisao)")
+	renovar.Flags().IntVar(&renRodada, "rodada", 0, "rodada da US na transição atômica")
 
-	var libDono, libMotivo, libPane, libPaneStatus string
+	var libDono, libMotivo, libPane, libPaneStatus, libVerificadoEm string
 	var libGeracao int64
 	liberar := &cobra.Command{
 		Use:   "liberar <id> --geracao <n>",
@@ -128,7 +156,16 @@ func (a *App) reservaCmd() *cobra.Command {
 			}
 			p := central.PedidoLiberacao{ID: id, Dono: libDono, Geracao: libGeracao, Motivo: libMotivo}
 			if libPane != "" || libPaneStatus != "" {
-				p.PaneVerificado = &central.PaneVerificado{PaneID: libPane, Status: libPaneStatus}
+				verEm := strings.TrimSpace(libVerificadoEm)
+				if verEm == "" {
+					verEm = time.Now().UTC().Format(time.RFC3339Nano)
+				}
+				p.PaneVerificado = &central.PaneVerificado{
+					PaneID:       libPane,
+					Status:       libPaneStatus,
+					VerificadoEm: verEm,
+					Geracao:      libGeracao,
+				}
 			}
 			r, err := st.LiberarReserva(ctx, coord, p)
 			if err != nil {
@@ -142,6 +179,7 @@ func (a *App) reservaCmd() *cobra.Command {
 	liberar.Flags().StringVar(&libMotivo, "motivo", "", "motivo da liberação")
 	liberar.Flags().StringVar(&libPane, "pane", "", "pane_id verificado fora da transação")
 	liberar.Flags().StringVar(&libPaneStatus, "pane-status", "", "status observado do pane (ausente, done, idle, ...)")
+	liberar.Flags().StringVar(&libVerificadoEm, "verificado-em", "", "instante RFC 3339 da observação do pane (padrão: agora)")
 
 	var listOnda int64
 	var listClasse string

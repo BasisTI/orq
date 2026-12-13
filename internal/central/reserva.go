@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -99,10 +100,12 @@ type Capacidade struct {
 
 // PaneVerificado é o estado de um pane observado no Herdr fora da transação (pelo chamador ou
 // daemon) para reconciliar antes de reatribuir ou liberar, sem esperar o Herdr dentro do banco.
+// VerificadoEm (RFC 3339 / RFC 3339Nano) é obrigatório e precisa ser posterior ao vínculo do pane.
 type PaneVerificado struct {
 	PaneID       string `json:"pane_id"`
 	Status       string `json:"status"`
 	VerificadoEm string `json:"verificado_em,omitempty"`
+	Geracao      int64  `json:"geracao,omitempty"`
 }
 
 // Reserva é uma vaga de despacho reservada em uma máquina para uma US, com dono, chave
@@ -157,13 +160,17 @@ type PedidoReserva struct {
 	PanesVerificados []PaneVerificado `json:"panes_verificados,omitempty"`
 }
 
-// PedidoRenovacao renova a validade de uma reserva ativa e opcionalmente vincula o pane_id criado.
+// PedidoRenovacao renova a validade de uma reserva ativa, opcionalmente vincula o pane_id criado
+// e pode transitar o status da US atomicamente na mesma transação.
 type PedidoRenovacao struct {
-	ID      int64   `json:"id"`
-	Dono    string  `json:"dono"`
-	Geracao int64   `json:"geracao"`
-	PaneID  *string `json:"pane_id,omitempty"`
-	TTLMS   int64   `json:"ttl_ms,omitempty"`
+	ID       int64   `json:"id"`
+	Dono     string  `json:"dono"`
+	Geracao  int64   `json:"geracao"`
+	PaneID   *string `json:"pane_id,omitempty"`
+	TTLMS    int64   `json:"ttl_ms,omitempty"`
+	StatusUS *string `json:"status_us,omitempty"`
+	Papel    *string `json:"papel,omitempty"`
+	Rodada   *int    `json:"rodada,omitempty"`
 }
 
 // PedidoLiberacao libera explicitamente uma reserva ativa, somente quando a capacidade está ociosa.
@@ -238,47 +245,152 @@ func normalizarOpcional(campo, valor string, limite int) (*string, error) {
 	return &v, nil
 }
 
+func normalizarWorktree(valor string) (*string, error) {
+	v := strings.TrimSpace(valor)
+	if v == "" {
+		return nil, nil
+	}
+	if len(v) > 512 || !utf8.ValidString(v) || temControle(v) {
+		return nil, uso("worktree inválido (até 512 bytes, sem caractere de controle)", "")
+	}
+	limpo := filepath.Clean(v)
+	if len(limpo) > 512 {
+		return nil, uso("worktree inválido (até 512 bytes, sem caractere de controle)", "")
+	}
+	return &limpo, nil
+}
+
+func parseInstante(s string) (time.Time, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t.UTC(), true
+}
+
+type alvoReconciliacao struct {
+	paneID  string
+	incerto bool
+	desde   time.Time
+}
+
+// alvoReconciliacaoReserva determina qual pane (ou estado incerto da US) precisa ser reconciliado
+// antes de expirar ou liberar uma reserva, cobrindo inclusive queda intermediária entre a reserva
+// e o vínculo explícito do pane na reserva.
+func alvoReconciliacaoReserva(ctx context.Context, q querier, r Reserva) (alvoReconciliacao, error) {
+	var alvo alvoReconciliacao
+	if t, ok := parseInstante(r.CriadaEm); ok {
+		alvo.desde = t
+	}
+	if t, ok := parseInstante(r.RenovadaEm); ok && t.After(alvo.desde) {
+		alvo.desde = t
+	}
+	var usStatus, usAtualizado string
+	var usPane *string
+	err := q.QueryRowContext(ctx, `SELECT status, pane_id, atualizado_em FROM us WHERE projeto = ? AND ref = ?`, r.Projeto, r.Ref).
+		Scan(&usStatus, &usPane, &usAtualizado)
+	if err != nil && !semLinha(err) {
+		return alvo, err
+	}
+	if r.PaneID != nil && *r.PaneID != "" {
+		alvo.paneID = *r.PaneID
+		return alvo, nil
+	}
+	usAtiva := usStatus != "" && usStatus != "wait" && usStatus != "done"
+	if usAtiva && usPane != nil && *usPane != "" {
+		alvo.paneID = *usPane
+		if t, ok := parseInstante(usAtualizado); ok && t.After(alvo.desde) {
+			alvo.desde = t
+		}
+		return alvo, nil
+	}
+	if usAtiva {
+		if t, ok := parseInstante(usAtualizado); ok && !t.Before(alvo.desde) {
+			alvo.incerto = true
+		}
+	}
+	return alvo, nil
+}
+
 // estadoPaneNoHerdr avalia, sem I/O externo, se paneID está comprovadamente ocioso na máquina.
-// Primeiro usa a evidência explícita (se informada para o paneID); senão, consulta o cache do
-// Herdr da máquina, exigindo cache sem erro e dentro da janela de frescor (offlineApos).
-func (s *Store) estadoPaneNoHerdr(ctx context.Context, q querier, maquinaID int64, paneID string, verificados map[string]PaneVerificado, agora time.Time) (ocioso bool, conhecido bool, status string, err error) {
+// Exige observação estritamente posterior a desde e dentro da janela de frescor (offlineApos),
+// sem aceitar evidência sem timestamp, anterior ao vínculo ou contradita por cache mais recente.
+func (s *Store) estadoPaneNoHerdr(ctx context.Context, q querier, maquinaID int64, paneID string, geracao int64, desde time.Time, verificados map[string]PaneVerificado, agora time.Time) (ocioso bool, conhecido bool, status string, err error) {
+	limiteFuturo := agora.Add(5 * time.Second)
+	fresca := func(ts time.Time) bool {
+		return ts.After(desde) && agora.Sub(ts) < s.offlineApos() && !ts.After(limiteFuturo)
+	}
+
+	var temPV, pvOcioso bool
+	var pvStatus string
+	var pvTime time.Time
 	if pv, ok := verificados[paneID]; ok {
 		st := strings.TrimSpace(pv.Status)
-		if st == "" {
-			return false, false, "", nil
+		if st != "" && (pv.Geracao == 0 || pv.Geracao == geracao) {
+			if ts, okTS := parseInstante(pv.VerificadoEm); okTS && fresca(ts) {
+				temPV, pvOcioso, pvStatus, pvTime = true, paneOcioso(st), st, ts
+			}
 		}
-		return paneOcioso(st), true, st, nil
 	}
+
+	var temCache, cacheOcioso bool
+	var cacheStatus string
+	var cacheTime time.Time
 	var valor, valorEm, erroCod *string
 	err = q.QueryRowContext(ctx, `SELECT valor, valor_em, erro_codigo FROM cache WHERE fonte = ? AND chave = ?`, FonteHerdr, chaveHerdr(maquinaID)).Scan(&valor, &valorEm, &erroCod)
-	if semLinha(err) {
-		return false, false, "", nil
-	}
-	if err != nil {
+	if err != nil && !semLinha(err) {
 		return false, false, "", err
 	}
-	if erroCod != nil || valor == nil || valorEm == nil {
+	if err == nil && erroCod == nil && valor != nil && valorEm != nil {
+		if ts, okTS := parseInstante(*valorEm); okTS && fresca(ts) {
+			var sessao SessaoHerdr
+			if jerr := json.Unmarshal([]byte(*valor), &sessao); jerr == nil {
+				if p, existe := sessao.Panes[paneID]; existe {
+					temCache, cacheOcioso, cacheStatus, cacheTime = true, paneOcioso(p.Status), p.Status, ts
+				} else {
+					temCache, cacheOcioso, cacheStatus, cacheTime = true, true, "ausente", ts
+				}
+			}
+		}
+	}
+
+	switch {
+	case !temPV && !temCache:
 		return false, false, "", nil
+	case temPV && !temCache:
+		return pvOcioso, true, pvStatus, nil
+	case !temPV && temCache:
+		return cacheOcioso, true, cacheStatus, nil
+	default:
+		// Ambas as fontes são válidas e frescas: a mais recente prevalece, com fail-closed em
+		// empate ou contradição dentro do mesmo segundo.
+		if cacheTime.After(pvTime) {
+			return cacheOcioso, true, cacheStatus, nil
+		}
+		if pvTime.After(cacheTime) {
+			if pvOcioso && !cacheOcioso && pvTime.Sub(cacheTime) < time.Second {
+				return false, true, cacheStatus, nil
+			}
+			return pvOcioso, true, pvStatus, nil
+		}
+		if !cacheOcioso {
+			return false, true, cacheStatus, nil
+		}
+		if !pvOcioso {
+			return false, true, pvStatus, nil
+		}
+		return true, true, pvStatus, nil
 	}
-	ts, perr := time.Parse(time.RFC3339, *valorEm)
-	if perr != nil || agora.Sub(ts) >= s.offlineApos() {
-		return false, false, "", nil
-	}
-	var sessao SessaoHerdr
-	if jerr := json.Unmarshal([]byte(*valor), &sessao); jerr != nil {
-		return false, false, "", nil
-	}
-	p, existe := sessao.Panes[paneID]
-	if !existe {
-		return true, true, "ausente", nil
-	}
-	return paneOcioso(p.Status), true, p.Status, nil
 }
 
 // reconciliarVencidas percorre as reservas ativas já vencidas (vence_em <= agora) da máquina e
-// expira SOMENTE aquelas que não têm pane vinculado ou cujo pane está comprovadamente ocioso.
-// Reservas vencidas com pane ainda ativo ou sem evidência fresca permanecem ativas (fail-closed)
-// e são devolvidas em retidas para diagnóstico claro.
+// expira SOMENTE aquelas sem pane/início ativo ou cujo pane está comprovadamente ocioso com
+// observação posterior ao vínculo. Reservas com pane ativo, início incerto ou sem evidência
+// fresca permanecem ativas (fail-closed) e são devolvidas em retidas.
 func (s *Store) reconciliarVencidas(ctx context.Context, tx *tx, maquinaID int64, verificados map[string]PaneVerificado, agora time.Time) (retidas []Reserva, err error) {
 	agoraStr := agora.UTC().Format(time.RFC3339)
 	vencidas, err := carregarReservas(ctx, tx, `WHERE maquina_id = ? AND estado = ? AND vence_em <= ?`, maquinaID, ReservaAtiva, agoraStr)
@@ -286,13 +398,21 @@ func (s *Store) reconciliarVencidas(ctx context.Context, tx *tx, maquinaID int64
 		return nil, err
 	}
 	for _, r := range vencidas {
-		if r.PaneID == nil || *r.PaneID == "" {
+		alvo, err := alvoReconciliacaoReserva(ctx, tx, r)
+		if err != nil {
+			return nil, err
+		}
+		if alvo.incerto {
+			retidas = append(retidas, r)
+			continue
+		}
+		if alvo.paneID == "" {
 			if err := s.expirarReservaTx(ctx, tx, r, agoraStr, "expirada_sem_pane"); err != nil {
 				return nil, err
 			}
 			continue
 		}
-		ocioso, conhecido, st, err := s.estadoPaneNoHerdr(ctx, tx, maquinaID, *r.PaneID, verificados, agora)
+		ocioso, conhecido, st, err := s.estadoPaneNoHerdr(ctx, tx, maquinaID, alvo.paneID, r.Geracao, alvo.desde, verificados, agora)
 		if err != nil {
 			return nil, err
 		}
@@ -422,7 +542,7 @@ func (s *Store) ReservarCapacidade(ctx context.Context, coord *Coordenador, p Pe
 	if err != nil {
 		return Reserva{}, err
 	}
-	worktree, err := normalizarOpcional("worktree", p.Worktree, 512)
+	worktree, err := normalizarWorktree(p.Worktree)
 	if err != nil {
 		return Reserva{}, err
 	}
@@ -460,9 +580,16 @@ func (s *Store) ReservarCapacidade(ctx context.Context, coord *Coordenador, p Pe
 		if o.EncerradaEm != nil {
 			return conflito("onda_encerrada", fmt.Sprintf("a onda %d foi encerrada em %s", o.ID, *o.EncerradaEm), "crie uma onda com orq onda criar")
 		}
+		autMinPapel := ""
+		switch p.Papel {
+		case "planejamento":
+			autMinPapel = "plano"
+		case "implementacao", "revisao":
+			autMinPapel = "mr-pronta"
+		}
 		autReq := p.AutorizacaoRequerida
-		if autReq == "" && (p.Papel == "implementacao" || p.Papel == "revisao") {
-			autReq = "mr-pronta"
+		if nivelAutorizacao(autMinPapel) > nivelAutorizacao(autReq) {
+			autReq = autMinPapel
 		}
 		if autReq != "" && nivelAutorizacao(o.AutorizacaoAte) < nivelAutorizacao(autReq) {
 			return conflito(CodigoAutorizacaoInsuf,
@@ -481,7 +608,27 @@ func (s *Store) ReservarCapacidade(ctx context.Context, coord *Coordenador, p Pe
 			return err
 		}
 
-		// 3. Confere idempotência pela chave.
+		statusUS := map[string]string{}
+		usPorChave := map[string]US{}
+		for _, u := range o.US {
+			statusUS[u.Chave] = u.Status
+			usPorChave[u.Chave] = u
+		}
+		depsPendentes := func(u US) []string {
+			var faltam []string
+			for _, d := range u.DependeDe {
+				if st, ok := statusUS[d]; !ok || st != "done" {
+					if !ok {
+						st = "fora da onda"
+					}
+					faltam = append(faltam, fmt.Sprintf("%s (%s)", d, st))
+				}
+			}
+			return faltam
+		}
+
+		// 3. Confere idempotência pela chave, revalidando estado e dependências da US antes de
+		// confirmar novo despacho.
 		existentes, err := carregarReservas(ctx, tx, `WHERE chave_idempotente = ?`, chave)
 		if err != nil {
 			return err
@@ -505,12 +652,22 @@ func (s *Store) ReservarCapacidade(ctx context.Context, coord *Coordenador, p Pe
 			if ex.VenceEm <= agoraStr {
 				return conflito(CodigoReservaExpirada, fmt.Sprintf("reserva %d da chave %q já venceu em %s", ex.ID, chave, ex.VenceEm), "reconcilie o pane e gere uma nova chave idempotente")
 			}
+			uEx, okUS := usPorChave[ex.ChaveUS]
+			if !okUS {
+				return naoEncontrado(fmt.Sprintf("%s não está mais na onda %d", ex.ChaveUS, o.ID), "libere a reserva obsoleta")
+			}
+			if uEx.Status == "done" {
+				return conflito(CodigoUSConcluida, fmt.Sprintf("%s já está em done; não é permitido confirmar novo despacho", uEx.Chave), "libere a reserva ociosa em vez de retomar a US concluída")
+			}
+			if faltam := depsPendentes(uEx); len(faltam) > 0 {
+				return conflito(CodigoDependenciaPendente, fmt.Sprintf("%s depende de %s", uEx.Chave, strings.Join(faltam, ", ")), "conclua as dependências antes de confirmar o despacho")
+			}
 			ex.Idempotente = true
 			out = ex
 			return nil
 		}
 
-		// 4. Carrega reservas ativas na onda e na máquina para validar ordem, US, worktree e capacidade.
+		// 4. Carrega reservas ativas na onda para validar ordem, US, worktree e capacidade.
 		ativasOnda, err := carregarReservas(ctx, tx, `WHERE onda_id = ? AND estado = ?`, o.ID, ReservaAtiva)
 		if err != nil {
 			return err
@@ -518,23 +675,6 @@ func (s *Store) ReservarCapacidade(ctx context.Context, coord *Coordenador, p Pe
 		ativaPorUS := map[string][]Reserva{}
 		for _, r := range ativasOnda {
 			ativaPorUS[r.ChaveUS] = append(ativaPorUS[r.ChaveUS], r)
-		}
-
-		statusUS := map[string]string{}
-		for _, u := range o.US {
-			statusUS[u.Chave] = u.Status
-		}
-		depsPendentes := func(u US) []string {
-			var faltam []string
-			for _, d := range u.DependeDe {
-				if st, ok := statusUS[d]; !ok || st != "done" {
-					if !ok {
-						st = "fora da onda"
-					}
-					faltam = append(faltam, fmt.Sprintf("%s (%s)", d, st))
-				}
-			}
-			return faltam
 		}
 
 		// 5. Resolve a US alvo (explícita ou próxima elegível em wait da onda).
@@ -631,19 +771,30 @@ func (s *Store) ReservarCapacidade(ctx context.Context, coord *Coordenador, p Pe
 		// 7. Confere se há reserva ativa conflitante na mesma US ou no mesmo worktree (inclusive
 		// reservas vencidas retidas porque o pane ainda não foi comprovado ocioso).
 		erroBloqueioVencida := func(r Reserva) error {
-			if r.VenceEm <= agoraStr && r.PaneID != nil && *r.PaneID != "" {
-				ocioso, conhecido, st, perr := s.estadoPaneNoHerdr(ctx, tx, maquinaID, *r.PaneID, verificados, agora)
+			if r.VenceEm <= agoraStr {
+				alvoRec, perr := alvoReconciliacaoReserva(ctx, tx, r)
 				if perr != nil {
 					return perr
 				}
-				if conhecido && !ocioso {
-					return conflito(CodigoPaneAtivo,
-						fmt.Sprintf("reserva %d de %s venceu em %s, mas o pane %s segue ativo (%s); reatribuição bloqueada para evitar dois escritores", r.ID, r.Dono, r.VenceEm, *r.PaneID, st),
-						"encerre o pane ou aguarde ficar ocioso (done/idle/ausente) antes de reatribuir")
+				if alvoRec.incerto {
+					return conflito(CodigoReconciliacaoPendente,
+						fmt.Sprintf("reserva %d de %s venceu em %s, mas %s já está ativa sem pane vinculado na reserva", r.ID, r.Dono, r.VenceEm, r.ChaveUS),
+						"reconcilie a US e os panes da máquina no Herdr antes de reatribuir")
 				}
-				return conflito(CodigoReconciliacaoPendente,
-					fmt.Sprintf("reserva %d de %s venceu em %s, mas não há evidência fresca do pane %s no Herdr", r.ID, r.Dono, r.VenceEm, *r.PaneID),
-					"verifique o pane no Herdr e reenvie com a reconciliação ou aguarde o daemon atualizar o cache")
+				if alvoRec.paneID != "" {
+					ocioso, conhecido, st, perr := s.estadoPaneNoHerdr(ctx, tx, maquinaID, alvoRec.paneID, r.Geracao, alvoRec.desde, verificados, agora)
+					if perr != nil {
+						return perr
+					}
+					if conhecido && !ocioso {
+						return conflito(CodigoPaneAtivo,
+							fmt.Sprintf("reserva %d de %s venceu em %s, mas o pane %s segue ativo (%s); reatribuição bloqueada para evitar dois escritores", r.ID, r.Dono, r.VenceEm, alvoRec.paneID, st),
+							"encerre o pane ou aguarde ficar ocioso (done/idle/ausente) antes de reatribuir")
+					}
+					return conflito(CodigoReconciliacaoPendente,
+						fmt.Sprintf("reserva %d de %s venceu em %s, mas não há evidência fresca e posterior ao vínculo para o pane %s no Herdr", r.ID, r.Dono, r.VenceEm, alvoRec.paneID),
+						"verifique o pane no Herdr com observação atual e reenvie ou aguarde o daemon atualizar o cache")
+				}
 			}
 			return nil
 		}
@@ -782,6 +933,17 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 		}
 		pane = &v
 	}
+	if p.StatusUS != nil {
+		if *p.StatusUS != "plan" && *p.StatusUS != "exec" && *p.StatusUS != "rev" {
+			return Reserva{}, uso(fmt.Sprintf("status_us %q inválido na renovação (use plan, exec ou rev)", *p.StatusUS), "")
+		}
+	}
+	if p.Papel != nil && !contem(Papeis, *p.Papel) {
+		return Reserva{}, uso(fmt.Sprintf("papel %q inválido", *p.Papel), "use "+strings.Join(Papeis, ", "))
+	}
+	if p.Rodada != nil && *p.Rodada < 1 {
+		return Reserva{}, uso("rodada precisa ser 1 ou mais", "")
+	}
 
 	var out Reserva
 	err = s.escrever(ctx, func(tx *tx) error {
@@ -807,6 +969,75 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 		}
 		if pane != nil && r.PaneID != nil && *r.PaneID != "" && *r.PaneID != *pane {
 			return conflito(CodigoReservaFencing, fmt.Sprintf("reserva %d já está vinculada ao pane %s", r.ID, *r.PaneID), "libere a reserva antes de vincular outro pane")
+		}
+		paneEfetivo := pane
+		if paneEfetivo == nil {
+			paneEfetivo = r.PaneID
+		}
+		if p.StatusUS != nil {
+			if paneEfetivo == nil || *paneEfetivo == "" {
+				return uso("status_us exige pane_id vinculado na reserva antes de iniciar a execução", "passe pane_id na mesma renovação")
+			}
+			var encerrada *string
+			if err := tx.QueryRowContext(ctx, `SELECT encerrada_em FROM onda WHERE id = ?`, r.OndaID).Scan(&encerrada); err != nil {
+				return err
+			}
+			if encerrada != nil {
+				return conflito("onda_encerrada", fmt.Sprintf("a onda %d foi encerrada em %s", r.OndaID, *encerrada), "")
+			}
+			var usOnda int64
+			var usStatus string
+			var usPane, usPapel, usEspera *string
+			var usRodada *int
+			if err := tx.QueryRowContext(ctx, `SELECT onda_id, status, pane_id, papel, rodada, espera_motivo FROM us WHERE projeto = ? AND ref = ?`, r.Projeto, r.Ref).
+				Scan(&usOnda, &usStatus, &usPane, &usPapel, &usRodada, &usEspera); err != nil {
+				return err
+			}
+			if usOnda != r.OndaID {
+				return naoEncontrado(fmt.Sprintf("%s não pertence mais à onda %d", r.ChaveUS, r.OndaID), "")
+			}
+			if usStatus == "done" {
+				return conflito(CodigoUSConcluida, fmt.Sprintf("%s já está em done", r.ChaveUS), "reabra a US com --forcar antes de iniciar execução")
+			}
+			if usEspera != nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE us SET espera_motivo = NULL WHERE projeto = ? AND ref = ?`, r.Projeto, r.Ref); err != nil {
+					return err
+				}
+				if err := s.registrar(ctx, tx, evento{
+					coordenador: dono,
+					ondaID:      r.OndaID,
+					projeto:     r.Projeto,
+					ref:         r.Ref,
+					tipo:        "us.espera",
+					detalhe:     map[string]any{"limpou": true, "motivo_antes": *usEspera, "motivo_da_limpeza": "a US saiu de wait (" + *p.StatusUS + ")"},
+				}); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE us SET status = ?, pane_id = ?, papel = COALESCE(?, papel), rodada = COALESCE(?, rodada), atualizado_em = ? WHERE projeto = ? AND ref = ?`,
+				*p.StatusUS, *paneEfetivo, p.Papel, p.Rodada, agoraStr, r.Projeto, r.Ref); err != nil {
+				return err
+			}
+			detUS := map[string]any{"status": *p.StatusUS, "pane_id": *paneEfetivo}
+			if usStatus != *p.StatusUS {
+				detUS["de"], detUS["para"] = usStatus, *p.StatusUS
+			}
+			if p.Papel != nil && !iguais(usPapel, p.Papel) {
+				detUS["papel"] = *p.Papel
+			}
+			if p.Rodada != nil && (usRodada == nil || *usRodada != *p.Rodada) {
+				detUS["rodada"] = *p.Rodada
+			}
+			if err := s.registrar(ctx, tx, evento{
+				coordenador: dono,
+				ondaID:      r.OndaID,
+				projeto:     r.Projeto,
+				ref:         r.Ref,
+				tipo:        "us.status",
+				detalhe:     detUS,
+			}); err != nil {
+				return err
+			}
 		}
 		venceStr := agora.Add(ttl).Format(time.RFC3339)
 		if _, err := tx.ExecContext(ctx, `UPDATE reserva SET renovada_em = ?, vence_em = ?, pane_id = COALESCE(?, pane_id) WHERE id = ?`,
@@ -885,20 +1116,30 @@ func (s *Store) LiberarReserva(ctx context.Context, coord *Coordenador, p Pedido
 		agora := s.Now().UTC()
 		agoraStr := agora.Format(time.RFC3339)
 
-		// Só liberar capacidade realmente ociosa: se há pane vinculado, exige prova de ociosidade.
-		if r.PaneID != nil && *r.PaneID != "" {
-			ocioso, conhecido, st, err := s.estadoPaneNoHerdr(ctx, tx, r.MaquinaID, *r.PaneID, verificados, agora)
+		// Só liberar capacidade realmente ociosa: se há pane vinculado (na reserva ou na US ativa),
+		// exige prova fresca e posterior ao vínculo de que está ocioso.
+		alvoRec, err := alvoReconciliacaoReserva(ctx, tx, r)
+		if err != nil {
+			return err
+		}
+		if alvoRec.incerto {
+			return conflito(CodigoReconciliacaoPendente,
+				fmt.Sprintf("não é possível liberar a reserva %d: %s está ativa sem pane vinculado", r.ID, r.ChaveUS),
+				"reconcilie a US e o pane no Herdr antes de liberar a capacidade")
+		}
+		if alvoRec.paneID != "" {
+			ocioso, conhecido, st, err := s.estadoPaneNoHerdr(ctx, tx, r.MaquinaID, alvoRec.paneID, r.Geracao, alvoRec.desde, verificados, agora)
 			if err != nil {
 				return err
 			}
 			if !conhecido {
 				return conflito(CodigoReconciliacaoPendente,
-					fmt.Sprintf("não é possível liberar a reserva %d sem confirmar o estado do pane %s no Herdr", r.ID, *r.PaneID),
-					"confirme o pane no Herdr (ausente, done ou idle) antes de liberar a capacidade")
+					fmt.Sprintf("não é possível liberar a reserva %d sem observação fresca e posterior ao vínculo para o pane %s no Herdr", r.ID, alvoRec.paneID),
+					"confirme o pane no Herdr (ausente, done ou idle) com horário atual antes de liberar a capacidade")
 			}
 			if !ocioso {
 				return conflito(CodigoPaneAtivo,
-					fmt.Sprintf("não é possível liberar a reserva %d: o pane %s ainda está ativo (%s)", r.ID, *r.PaneID, st),
+					fmt.Sprintf("não é possível liberar a reserva %d: o pane %s ainda está ativo (%s)", r.ID, alvoRec.paneID, st),
 					"encerre o agente ou aguarde o pane ficar ocioso (done/idle/ausente)")
 			}
 		}
@@ -964,6 +1205,24 @@ func (s *Store) ConferirReserva(ctx context.Context, id int64, dono string, gera
 		}
 		if r.VenceEm <= s.agora() {
 			return conflito(CodigoReservaExpirada, fmt.Sprintf("reserva %d venceu em %s", r.ID, r.VenceEm), "reconcilie e faça uma nova reserva")
+		}
+		var encerrada *string
+		if err := tx.QueryRowContext(ctx, `SELECT encerrada_em FROM onda WHERE id = ?`, r.OndaID).Scan(&encerrada); err != nil {
+			return err
+		}
+		if encerrada != nil {
+			return conflito("onda_encerrada", fmt.Sprintf("a onda %d foi encerrada em %s", r.OndaID, *encerrada), "")
+		}
+		var usOnda int64
+		var usStatus string
+		if err := tx.QueryRowContext(ctx, `SELECT onda_id, status FROM us WHERE projeto = ? AND ref = ?`, r.Projeto, r.Ref).Scan(&usOnda, &usStatus); err != nil {
+			return err
+		}
+		if usOnda != r.OndaID {
+			return naoEncontrado(fmt.Sprintf("%s não pertence mais à onda %d", r.ChaveUS, r.OndaID), "")
+		}
+		if usStatus == "done" {
+			return conflito(CodigoUSConcluida, fmt.Sprintf("%s já está em done; não é permitido confirmar novo despacho", r.ChaveUS), "libere a reserva ociosa")
 		}
 		out = r
 		return nil
