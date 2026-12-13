@@ -17,8 +17,8 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 
 // Versao é a versão da API. Suba quando um método mudar de assinatura ou de sentido, inclusive
 // quando um tipo que cruza a API ganhar campo: cliente e servidor de versões diferentes se
-// recusam, em vez de perder campo em silêncio.
-const Versao = 6
+// recusam, em vez de perder campo em silêncio. (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142.)
+const Versao = 8
 
 // Rotas e cabeçalho da API.
 const (
@@ -117,6 +117,15 @@ type Central interface {
 	ListarMaquinas(ctx context.Context) ([]central.Maquina, error)
 	RenomearMaquina(ctx context.Context, id int64, nome string) (central.Maquina, error)
 
+	// Reservas de capacidade (US #142).
+	ReservarCapacidade(ctx context.Context, coord *central.Coordenador, p central.PedidoReserva) (central.Reserva, error)
+	RenovarReserva(ctx context.Context, coord *central.Coordenador, p central.PedidoRenovacao) (central.Reserva, error)
+	LiberarReserva(ctx context.Context, coord *central.Coordenador, p central.PedidoLiberacao) (central.Reserva, error)
+	ConferirReserva(ctx context.Context, id int64, dono string, geracao int64) (central.Reserva, error)
+	ListarReservas(ctx context.Context, f central.FiltroReservas) ([]central.Reserva, error)
+	CapacidadeMaquina(ctx context.Context, maquinaID int64) (central.Capacidade, error)
+	DefinirCapacidadeMaquina(ctx context.Context, maquinaID int64, lim central.LimitesCapacidade) (central.Capacidade, error)
+
 	// Estado geral.
 	Snapshot(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
 	SnapshotProprio(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
@@ -146,6 +155,8 @@ var metodos = map[string]bool{
 	"LerCache": false, "GravarCache": true, "GravarMR": true, "Suspender": true, "Retomar": true, "Suspensoes": false,
 	"TokensPublicados": false, "MarcarToken": true, "DesmarcarToken": true, "LerSessaoHerdr": false, "ReferenciaPane": false,
 	"PulsarMaquina": true, "ListarMaquinas": false, "RenomearMaquina": true,
+	"ReservarCapacidade": true, "RenovarReserva": true, "LiberarReserva": true, "ConferirReserva": false,
+	"ListarReservas": false, "CapacidadeMaquina": false, "DefinirCapacidadeMaquina": true,
 	"Snapshot": false, "SnapshotProprio": false, "ConferirOperacao": false, "Diario": false, "RegistrarExternos": true, "RegistrarExternosOnda": true, "ConferirEscrita": false,
 }
 

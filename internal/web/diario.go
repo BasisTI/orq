@@ -86,6 +86,11 @@ var titulosDoDiario = map[string]string{
 	"central.importar":        "Central importada",
 	"recursos.gravar":         "Recursos da US gravados",
 	"recursos.reabrir":        "Recursos da US reabertos",
+	"reserva.criar":           "Capacidade reservada",
+	"reserva.renovar":         "Reserva renovada",
+	"reserva.liberar":         "Reserva liberada",
+	"reserva.expirar":         "Reserva expirada",
+	"capacidade.definir":      "Capacidade da máquina definida",
 }
 
 // vistaEvento monta o evento legível a partir do tipo e do detalhe cru do diário.
@@ -426,6 +431,23 @@ func (d detalheEvento) resumir(tipo string) {
 		d.campo("usuário", "usuario")
 	case "recursos.reabrir":
 		d.campo("geração", "geracao")
+	case "reserva.criar":
+		d.campo("classe", "classe")
+		d.campo("dono", "dono")
+		d.campo("geração", "geracao")
+		d.campo("worktree", "worktree")
+	case "reserva.renovar":
+		d.campo("dono", "dono")
+		d.campo("geração", "geracao")
+	case "reserva.liberar", "reserva.expirar":
+		d.campo("classe", "classe")
+		d.campo("dono", "dono")
+		d.campo("geração", "geracao")
+		d.citar(d.texto("motivo"))
+	case "capacidade.definir":
+		d.campo("executor", "executor")
+		d.campo("revisor", "revisor")
+		d.campo("build pesado", "build_pesado")
 	}
 }
 

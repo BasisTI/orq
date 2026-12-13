@@ -280,6 +280,11 @@ var camposDoDiario = map[string][]string{
 	"central.importar":        {"usuario", "maquina", "importadas"},
 	"recursos.gravar":         {"arquivo", "repos", "panes", "aprovados"},
 	"recursos.reabrir":        {"geracao", "mrs_encerradas"},
+	"reserva.criar":           {"id", "maquina_id", "classe", "dono", "geracao", "worktree", "vence_em"},
+	"reserva.renovar":         {"id", "dono", "geracao", "vence_em"},
+	"reserva.liberar":         {"id", "dono", "geracao", "motivo"},
+	"reserva.expirar":         {"id", "maquina_id", "classe", "dono", "geracao", "motivo"},
+	"capacidade.definir":      {"maquina_id", "executor", "revisor", "build_pesado"},
 }
 
 const detalheOmitido = "detalhe omitido"
