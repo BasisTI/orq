@@ -17,10 +17,10 @@ import (
 	"github.com/BasisTI/orq/internal/refs"
 )
 
-// AlvoCI identifica a MR/PR observada na forja.
+// AlvoCI identifica a MR/PR observada na forja (incluindo a instância normalizada).
 type AlvoCI struct {
 	Forja   string // gitlab ou github
-	Host    string
+	Host    string // instância normalizada (ex.: gitlab.example, github.com)
 	Projeto string
 	MRIID   int
 	MRURL   string
@@ -42,7 +42,7 @@ func AlvoCIDeURL(rawURL string) (AlvoCI, error) {
 	}
 	return AlvoCI{
 		Forja:   f,
-		Host:    fj.host,
+		Host:    strings.ToLower(strings.TrimSpace(fj.host)),
 		Projeto: m.ProjetoPath,
 		MRIID:   m.IID,
 		MRURL:   m.URL,
@@ -64,6 +64,7 @@ type PipelineCI struct {
 // MRCI é a leitura de uma MR/PR para observação de CI.
 type MRCI struct {
 	Forja        string
+	Instancia    string
 	Projeto      string
 	ProjectID    string
 	MRIID        int
@@ -153,12 +154,15 @@ func JobStatusTerminalValidoAceite(status string) bool {
 }
 
 var (
-	reHTTPStatus = regexp.MustCompile(`(?i)\bHTTP\s+([1-5][0-9]{2})\b|\b([45][0-9]{2})\s+(Unauthorized|Forbidden|Not\s+Found|Internal\s+Server\s+Error|Bad\s+Gateway|Service\s+Unavailable)\b`)
-	reANSI       = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)`)
-	reComandoEco = regexp.MustCompile(`^(\$\s|\+\s)`)
-	reLinhaNeg   = regexp.MustCompile(`(?i)(desativad[oa]|desabilitad[oa]|disabled|skipped|puland[oa]|ignorand[oa]|sem\s+an[aá]lise|not\s+configured|n[aã]o\s+configurad[oa]|no\s+tests|nenhum\s+teste|\b0\s+tests?\s+run\b|tests\s+run:\s*0\b)`)
-	reEvidencia  = regexp.MustCompile(`(?i)(analisando\s+target\b|target\(s\)\s+analisado|targets?\s+analisados?|check-quality:\s*(ok|aprovad[oa]|conclu[ií]d[oa]|passed)\b|analysis\s+successful|quality\s+gate(\s+status)?\s*[:=]?\s*(ok|passed|aprovad[oa])\b|info:\s*analysis\s+total\s+time|build\s+success(ful)?\b|tests\s+run:\s*[1-9][0-9]*|test\s+suites:\s*[1-9][0-9]*\s+passed|\b[1-9][0-9]*\s+passed\b|^---\s*pass:|^ok\s+\S+)`)
-	reRunnerLine = regexp.MustCompile(`(?i)^(running\s+with\s+gitlab-runner|preparing\s+the\s+.*executor|preparing\s+environment|getting\s+source\s+from\s+git|executing\s+"step_script"|restoring\s+cache|saving\s+cache|uploading\s+artifacts|cleaning\s+up\s+project\s+directory|job\s+succeeded|section_start:|section_end:|using\s+docker\s+executor|pulling\s+docker\s+image|authenticated\s+with\s+image\s+registry|skipping\s+git\s+submodules|checking\s+out\s+[0-9a-f]+|fetching\s+changes)`)
+	reHTTPStatus     = regexp.MustCompile(`(?i)\bHTTP\s+([1-5][0-9]{2})\b|\b([45][0-9]{2})\s+(Unauthorized|Forbidden|Not\s+Found|Internal\s+Server\s+Error|Bad\s+Gateway|Service\s+Unavailable)\b`)
+	reANSI           = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)`)
+	reComandoEco     = regexp.MustCompile(`^(\$\s|\+\s)`)
+	reAnaliseNegGlob = regexp.MustCompile(`(?i)(\b0\s+target(\(s\)|s)?\s+analisad|\ban[aá]lise\s+(ignorada|desabilitada|desativada|pulada|skip)|\bsonar(qube)?\s+(desativad[oa]|desabilitad[oa]|ignorad[oa]|skipped|disabled)|\bquality\s+gate(\s+status)?\s*[:=]?\s*(skipped|disabled|desativad[oa]|desabilitad[oa])|\bcheck-quality\s+(ignorad[oa]|desabilitad[oa]|desativad[oa]|skipped|disabled)|\bsem\s+an[aá]lise\b)`)
+	reLinhaNeg       = regexp.MustCompile(`(?i)(desativad[oa]|desabilitad[oa]|disabled|ignorad[oa]|puland[oa]|not\s+configured|n[aã]o\s+configurad[oa]|no\s+tests|nenhum\s+teste|\b0\s+tests?\s+run\b|tests\s+run:\s*0\b|\banalysis\s+skipped\b)`)
+	reEvidenciaCI    = regexp.MustCompile(`(?i)(analisando\s+target\s+\S+|\b[1-9][0-9]*\s+target(\(s\)|s)?\s+analisad[oa]s?\b|check-quality:\s*(ok|aprovad[oa]|conclu[ií]d[oa]|passed)\b|analysis\s+successful|info:\s*analysis\s+total\s+time:|quality\s+gate(\s+status)?\s*[:=]\s*(ok|passed|aprovad[oa])\b|tests\s+run:\s*[1-9][0-9]*|test\s+suites:\s*[1-9][0-9]*\s+passed|\b[1-9][0-9]*\s+passed\b)`)
+	reEvidenciaGo    = regexp.MustCompile(`^(---\s*PASS:\s+|ok\s+\S+\s+([0-9]+\.[0-9]+s|\(cached\)))`)
+	reRunnerLine     = regexp.MustCompile(`(?i)^(running\s+with\s+gitlab-runner|preparing\s+the\s+.*executor|preparing\s+environment|getting\s+source\s+from\s+git|executing\s+"step_script"|restoring\s+cache|saving\s+cache|uploading\s+artifacts|cleaning\s+up\s+project\s+directory|job\s+succeeded|section_start:|section_end:|using\s+docker\s+executor|pulling\s+docker\s+image|authenticated\s+with\s+image\s+registry|skipping\s+git\s+submodules|checking\s+out\s+[0-9a-f]+|fetching\s+changes)`)
+	reLinkNext       = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
 )
 
 func extrairStatusHTTP(texto string) int {
@@ -213,9 +217,9 @@ func erroDeFalhaFerramenta(contexto string, err error) *ErroHTTPCI {
 }
 
 // AnalisarTraceCheckQuality valida o trace do job check-quality exigindo, além do rodapé do runner
-// ("Job succeeded"), evidência positiva de análise nos templates suportados.
-// Retorna estado_aceite (EstadoAceiteAceita, EstadoAceiteSemAnalise ou EstadoAceiteInconclusivo),
-// a linha de evidência encontrada e eventual erro (não-nulo para inconclusivo).
+// ("Job succeeded"), evidência positiva específica de análise nos templates suportados.
+// Descarta comandos ecoados (inclusive com ANSI), logs explícitos de análise ignorada/desabilitada,
+// contagem zero de targets/testes e mero nome/versão de ferramenta (B2).
 func AnalisarTraceCheckQuality(trace string) (estado string, evidencia string, err error) {
 	if strings.TrimSpace(trace) == "" {
 		return central.EstadoAceiteInconclusivo, "", &ErroHTTPCI{
@@ -250,14 +254,29 @@ func AnalisarTraceCheckQuality(trace string) (estado string, evidencia string, e
 			Mensagem: "trace de check-quality incompleto (sem conclusão Job succeeded)",
 		}
 	}
-	// Procura evidência positiva de análise fora das linhas boilerplate do runner,
-	// descartando comandos ecoados (inclusive com ANSI), logs negativos e mero nome de ferramenta.
+
+	var linhasUteis []string
 	for _, linha := range strings.Split(trace, "\n") {
 		l := strings.TrimSpace(reANSI.ReplaceAllString(strings.TrimRight(linha, "\r"), ""))
-		if l == "" || reRunnerLine.MatchString(l) || reComandoEco.MatchString(l) || reLinhaNeg.MatchString(l) {
+		if l == "" || reRunnerLine.MatchString(l) || reComandoEco.MatchString(l) {
 			continue
 		}
-		if reEvidencia.MatchString(l) {
+		// Evidência explícita de análise ignorada/desabilitada ou 0 targets invalida o trace inteiro.
+		if reAnaliseNegGlob.MatchString(l) {
+			return central.EstadoAceiteInconclusivo, "", &ErroHTTPCI{
+				Contexto: "trace de check-quality",
+				Codigo:   ErrRespostaInvalida,
+				Mensagem: "trace indica análise ignorada, desabilitada ou sem targets: " + resumir([]byte(l)),
+			}
+		}
+		linhasUteis = append(linhasUteis, l)
+	}
+
+	for _, l := range linhasUteis {
+		if reLinhaNeg.MatchString(l) {
+			continue
+		}
+		if reEvidenciaCI.MatchString(l) || reEvidenciaGo.MatchString(l) {
 			return central.EstadoAceiteAceita, resumir([]byte(l)), nil
 		}
 	}
@@ -317,6 +336,7 @@ func parseMRGitLabJSON(alvo AlvoCI, raw []byte) (MRCI, error) {
 	}
 	mr := MRCI{
 		Forja:     central.ForjaGitLab,
+		Instancia: alvo.Host,
 		Projeto:   proj,
 		ProjectID: pidStr,
 		MRIID:     alvo.MRIID,
@@ -339,7 +359,8 @@ func parseMRGitLabJSON(alvo AlvoCI, raw []byte) (MRCI, error) {
 }
 
 // parseJobsGitLabPaginado decodifica um ou mais arrays JSON concatenados (saída de glab --paginate
-// ou páginas HTTP individuais) e valida que todo item possui id > 0, name e status não vazios.
+// ou páginas HTTP individuais) e valida que todo item possui id > 0, name, status e allow_failure
+// presentes (S1: impede payload parcial de mascarar obrigatoriedade).
 func parseJobsGitLabPaginado(raw []byte) ([]JobCI, error) {
 	limpo := bytes.TrimSpace(limparControleJSON(raw))
 	if len(limpo) == 0 {
@@ -349,7 +370,7 @@ func parseJobsGitLabPaginado(raw []byte) ([]JobCI, error) {
 		ID            *int64  `json:"id"`
 		Name          *string `json:"name"`
 		Status        *string `json:"status"`
-		AllowFailure  bool    `json:"allow_failure"`
+		AllowFailure  *bool   `json:"allow_failure"`
 		FailureReason *string `json:"failure_reason"`
 		Retried       bool    `json:"retried"`
 		WebURL        string  `json:"web_url"`
@@ -376,11 +397,12 @@ func parseJobsGitLabPaginado(raw []byte) ([]JobCI, error) {
 		}
 		paginas++
 		for _, j := range pagina {
-			if j.ID == nil || *j.ID <= 0 || j.Name == nil || strings.TrimSpace(*j.Name) == "" || j.Status == nil || strings.TrimSpace(*j.Status) == "" {
+			if j.ID == nil || *j.ID <= 0 || j.Name == nil || strings.TrimSpace(*j.Name) == "" ||
+				j.Status == nil || strings.TrimSpace(*j.Status) == "" || j.AllowFailure == nil {
 				return nil, &ErroHTTPCI{
 					Contexto: "leitura de jobs da pipeline",
 					Codigo:   ErrRespostaInvalida,
-					Mensagem: "job incompleto na resposta (falta id, name ou status)",
+					Mensagem: "job incompleto na resposta (falta id, name, status ou allow_failure)",
 				}
 			}
 			reason := ""
@@ -391,7 +413,7 @@ func parseJobsGitLabPaginado(raw []byte) ([]JobCI, error) {
 				ID:            *j.ID,
 				Name:          strings.TrimSpace(*j.Name),
 				Status:        strings.TrimSpace(*j.Status),
-				AllowFailure:  j.AllowFailure,
+				AllowFailure:  *j.AllowFailure,
 				FailureReason: reason,
 				Retried:       j.Retried,
 				WebURL:        strings.TrimSpace(j.WebURL),
@@ -427,11 +449,12 @@ func parsePRGitHubJSON(alvo AlvoCI, raw []byte) (MRCI, error) {
 		}
 	}
 	return MRCI{
-		Forja:   central.ForjaGitHub,
-		Projeto: alvo.Projeto,
-		MRIID:   alvo.MRIID,
-		MRURL:   valorOu(r.HTMLURL, alvo.MRURL),
-		SHA:     strings.TrimSpace(r.Head.SHA),
+		Forja:     central.ForjaGitHub,
+		Instancia: valorOu(alvo.Host, "github.com"),
+		Projeto:   alvo.Projeto,
+		MRIID:     alvo.MRIID,
+		MRURL:     valorOu(r.HTMLURL, alvo.MRURL),
+		SHA:       strings.TrimSpace(r.Head.SHA),
 		HeadPipeline: &PipelineCI{
 			ID:     int64(alvo.MRIID),
 			SHA:    strings.TrimSpace(r.Head.SHA),
@@ -442,29 +465,31 @@ func parsePRGitHubJSON(alvo AlvoCI, raw []byte) (MRCI, error) {
 	}, nil
 }
 
-func parseCheckRunsGitHubJSON(raw []byte) ([]JobCI, error) {
-	var r struct {
-		CheckRuns []struct {
-			ID          *int64  `json:"id"`
-			Name        *string `json:"name"`
-			Status      *string `json:"status"`
-			Conclusion  *string `json:"conclusion"`
-			HTMLURL     string  `json:"html_url"`
-			StartedAt   *string `json:"started_at"`
-			CompletedAt *string `json:"completed_at"`
-		} `json:"check_runs"`
-	}
-	if err := json.Unmarshal(raw, &r); err != nil || r.CheckRuns == nil {
-		return nil, &ErroHTTPCI{
+type rawCheckRunsGitHub struct {
+	TotalCount *int `json:"total_count"`
+	CheckRuns  []struct {
+		ID          *int64  `json:"id"`
+		Name        *string `json:"name"`
+		Status      *string `json:"status"`
+		Conclusion  *string `json:"conclusion"`
+		HTMLURL     string  `json:"html_url"`
+		StartedAt   *string `json:"started_at"`
+		CompletedAt *string `json:"completed_at"`
+	} `json:"check_runs"`
+}
+
+func converterCheckRunsGitHub(r rawCheckRunsGitHub) ([]JobCI, *int, error) {
+	if r.CheckRuns == nil {
+		return nil, nil, &ErroHTTPCI{
 			Contexto: "leitura de check-runs",
 			Codigo:   ErrRespostaInvalida,
-			Mensagem: "resposta de check-runs inválida: " + resumir(raw),
+			Mensagem: "resposta de check-runs sem campo check_runs",
 		}
 	}
 	out := make([]JobCI, 0, len(r.CheckRuns))
 	for _, c := range r.CheckRuns {
 		if c.ID == nil || *c.ID <= 0 || c.Name == nil || strings.TrimSpace(*c.Name) == "" || c.Status == nil || strings.TrimSpace(*c.Status) == "" {
-			return nil, &ErroHTTPCI{
+			return nil, nil, &ErroHTTPCI{
 				Contexto: "leitura de check-runs",
 				Codigo:   ErrRespostaInvalida,
 				Mensagem: "check-run incompleto (falta id, name ou status)",
@@ -500,7 +525,76 @@ func parseCheckRunsGitHubJSON(raw []byte) ([]JobCI, error) {
 			FinishedAt:    c.CompletedAt,
 		})
 	}
-	return out, nil
+	return out, r.TotalCount, nil
+}
+
+// parseCheckRunsGitHubPaginado decodifica um ou mais objetos JSON concatenados (saída de
+// `gh api --paginate`) e valida completude contra total_count (B4).
+func parseCheckRunsGitHubPaginado(raw []byte) ([]JobCI, error) {
+	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(raw)))
+	var todos []JobCI
+	var maxTotal *int
+	paginas := 0
+	for {
+		var r rawCheckRunsGitHub
+		err := dec.Decode(&r)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, &ErroHTTPCI{
+				Contexto: "leitura de check-runs",
+				Codigo:   ErrRespostaInvalida,
+				Mensagem: "resposta de check-runs inválida: " + resumir(raw),
+			}
+		}
+		paginas++
+		lote, tc, err := converterCheckRunsGitHub(r)
+		if err != nil {
+			return nil, err
+		}
+		todos = append(todos, lote...)
+		if tc != nil && (maxTotal == nil || *tc > *maxTotal) {
+			v := *tc
+			maxTotal = &v
+		}
+	}
+	if paginas == 0 {
+		return nil, &ErroHTTPCI{
+			Contexto: "leitura de check-runs",
+			Codigo:   ErrRespostaInvalida,
+			Mensagem: "resposta de check-runs vazia",
+		}
+	}
+	if maxTotal != nil && len(todos) < *maxTotal {
+		return nil, &ErroHTTPCI{
+			Contexto: "leitura de check-runs",
+			Codigo:   ErrRespostaInvalida,
+			Mensagem: fmt.Sprintf("listagem de check-runs incompleta: recebidos %d de %d", len(todos), *maxTotal),
+		}
+	}
+	return todos, nil
+}
+
+func parseCheckRunsGitHubPagina(raw []byte) ([]JobCI, *int, error) {
+	var r rawCheckRunsGitHub
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return nil, nil, &ErroHTTPCI{
+			Contexto: "leitura de check-runs",
+			Codigo:   ErrRespostaInvalida,
+			Mensagem: "resposta de check-runs inválida: " + resumir(raw),
+		}
+	}
+	return converterCheckRunsGitHub(r)
+}
+
+func extrairLinkNext(hdr http.Header) string {
+	for _, h := range hdr.Values("Link") {
+		if m := reLinkNext.FindStringSubmatch(h); len(m) == 2 {
+			return strings.TrimSpace(m[1])
+		}
+	}
+	return ""
 }
 
 // LeitorCIFerramentas consulta GitLab e GitHub somente leitura usando Ferramentas (glab/gh).
@@ -531,7 +625,7 @@ func (l LeitorCIFerramentas) LerMR(ctx context.Context, alvo AlvoCI) (MRCI, erro
 
 func (l LeitorCIFerramentas) LerJobs(ctx context.Context, alvo AlvoCI, pipelineID int64, sha string) ([]JobCI, error) {
 	if alvo.Forja == central.ForjaGitHub {
-		args := []string{"api"}
+		args := []string{"api", "--paginate"}
 		if alvo.Host != "" && alvo.Host != "github.com" {
 			args = append(args, "--hostname", alvo.Host)
 		}
@@ -540,7 +634,7 @@ func (l LeitorCIFerramentas) LerJobs(ctx context.Context, alvo AlvoCI, pipelineI
 		if err != nil {
 			return nil, erroDeFalhaFerramenta("leitura de check-runs", err)
 		}
-		return parseCheckRunsGitHubJSON(out)
+		return parseCheckRunsGitHubPaginado(out)
 	}
 	caminho := fmt.Sprintf("projects/%s/pipelines/%d/jobs?per_page=100&include_retried=true", url.QueryEscape(alvo.Projeto), pipelineID)
 	out, err := l.F.Rodar(ctx, "glab", "api", "--hostname", alvo.Host, "--paginate", caminho)
@@ -616,12 +710,50 @@ func (l *LeitorCIHTTP) LerMR(ctx context.Context, alvo AlvoCI) (MRCI, error) {
 func (l *LeitorCIHTTP) LerJobs(ctx context.Context, alvo AlvoCI, pipelineID int64, sha string) ([]JobCI, error) {
 	base := strings.TrimRight(l.BaseURL, "/")
 	if alvo.Forja == central.ForjaGitHub {
-		u := fmt.Sprintf("%s/repos/%s/commits/%s/check-runs?per_page=100", base, alvo.Projeto, sha)
-		b, _, err := l.get(ctx, "leitura de check-runs", u)
-		if err != nil {
-			return nil, err
+		var todos []JobCI
+		var maxTotal *int
+		nextURL := fmt.Sprintf("%s/repos/%s/commits/%s/check-runs?per_page=100&page=1", base, alvo.Projeto, sha)
+		vistos := map[string]bool{}
+		for pag := 1; pag <= 100 && nextURL != ""; pag++ {
+			if vistos[nextURL] {
+				break
+			}
+			vistos[nextURL] = true
+			b, hdr, err := l.get(ctx, "leitura de check-runs", nextURL)
+			if err != nil {
+				return nil, err
+			}
+			lote, tc, err := parseCheckRunsGitHubPagina(b)
+			if err != nil {
+				return nil, err
+			}
+			todos = append(todos, lote...)
+			if tc != nil && (maxTotal == nil || *tc > *maxTotal) {
+				v := *tc
+				maxTotal = &v
+			}
+			if lnk := extrairLinkNext(hdr); lnk != "" {
+				if strings.HasPrefix(lnk, "/") {
+					nextURL = base + lnk
+				} else {
+					nextURL = lnk
+				}
+				continue
+			}
+			if maxTotal != nil && len(todos) < *maxTotal && len(lote) > 0 {
+				nextURL = fmt.Sprintf("%s/repos/%s/commits/%s/check-runs?per_page=100&page=%d", base, alvo.Projeto, sha, pag+1)
+				continue
+			}
+			nextURL = ""
 		}
-		return parseCheckRunsGitHubJSON(b)
+		if maxTotal != nil && len(todos) < *maxTotal {
+			return nil, &ErroHTTPCI{
+				Contexto: "leitura de check-runs",
+				Codigo:   ErrRespostaInvalida,
+				Mensagem: fmt.Sprintf("listagem de check-runs incompleta: recebidos %d de %d", len(todos), *maxTotal),
+			}
+		}
+		return todos, nil
 	}
 	contexto := fmt.Sprintf("leitura de jobs da pipeline #%d", pipelineID)
 	var todos []JobCI

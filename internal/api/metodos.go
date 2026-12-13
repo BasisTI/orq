@@ -394,8 +394,8 @@ func (c *Cliente) AssinarCI(ctx context.Context, coord *central.Coordenador, a c
 	return um[central.AssinaturaCI](ctx, c, "AssinarCI", coord, a)
 }
 
-func (c *Cliente) CancelarAssinaturaCI(ctx context.Context, coord *central.Coordenador, forja, projeto string, mrIID int, assinante string) error {
-	return c.nenhum(ctx, "CancelarAssinaturaCI", coord, forja, projeto, mrIID, assinante)
+func (c *Cliente) CancelarAssinaturaCI(ctx context.Context, coord *central.Coordenador, forja, instancia, projeto string, mrIID int, assinante string) error {
+	return c.nenhum(ctx, "CancelarAssinaturaCI", coord, forja, instancia, projeto, mrIID, assinante)
 }
 
 func (c *Cliente) ListarAssinaturasCI(ctx context.Context, f central.FiltroAssinaturasCI) ([]central.AssinaturaCI, error) {

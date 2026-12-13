@@ -467,8 +467,8 @@ func TestObservadorCICenariosRessalvas96(t *testing.T) {
 				trace: "Running with gitlab-runner\n[INFO] ANALYSIS SUCCESSFUL, you can find the results at: https://sonar.example\nJob succeeded\n",
 			},
 			{
-				nome:  "maven-build-success",
-				trace: "Running with gitlab-runner\n[INFO] Tests run: 12, Failures: 0\n[INFO] BUILD SUCCESS\nJob succeeded\n",
+				nome:  "maven-tests-run-com-skipped-zero",
+				trace: "Running with gitlab-runner\nTests run: 3, Failures: 0, Errors: 0, Skipped: 0\nJob succeeded\n",
 			},
 			{
 				nome:  "go-test-ok",
@@ -481,5 +481,351 @@ func TestObservadorCICenariosRessalvas96(t *testing.T) {
 				t.Errorf("%s: AnalisarTraceCheckQuality = (%q, %q, %v), queria aceita com evidência", tc.nome, est, ev, err)
 			}
 		}
+
+		// Regressão B2: 0 targets, análise ignorada + BUILD SUCCESS, análise ignorada + OK SonarQube.
+		falsosB2 := []struct {
+			nome  string
+			trace string
+		}{
+			{"zero-targets", "Running with gitlab-runner\n0 target(s) analisado(s)\nJob succeeded\n"},
+			{"ignorada-e-build-success", "Running with gitlab-runner\nAnálise ignorada por configuração\n[INFO] BUILD SUCCESS\nJob succeeded\n"},
+			{"ignorada-e-ok-sonarqube", "Running with gitlab-runner\nAnálise ignorada\nOK SonarQube\nJob succeeded\n"},
+			{"build-success-generico-isolado", "Running with gitlab-runner\n[INFO] BUILD SUCCESS\nJob succeeded\n"},
+		}
+		for _, tc := range falsosB2 {
+			est, _, err := enriquecer.AnalisarTraceCheckQuality(tc.trace)
+			if err == nil || est != central.EstadoAceiteInconclusivo {
+				t.Errorf("B2 %s: AnalisarTraceCheckQuality = (%q, %v), queria inconclusivo com erro", tc.nome, est, err)
+			}
+		}
 	})
+}
+
+// Regressão B3, B4, S1, S2, S3, S4 e S5 no ObservadorCI com HTTP fake e pgteste.
+func TestObservadorCIRegressoesR2(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("B3-retry-verde-entre-trace-e-decisao-reavalia-nova-tentativa", func(t *testing.T) {
+		st := abrirStoreCI(t)
+		mrURL := "https://gitlab.example/basis/app/-/merge_requests/30"
+		sha := "1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa"
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "c1"})
+
+		var jobsCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.Contains(r.URL.Path, "/merge_requests/30"):
+				fmt.Fprintf(w, `{"iid":30,"sha":"%s","web_url":"%s","head_pipeline":{"id":200,"sha":"%s","status":"success","source":"merge_request_event"}}`, sha, mrURL, sha)
+			case strings.Contains(r.URL.Path, "/pipelines/200/jobs"):
+				if jobsCalls.Add(1) == 1 {
+					w.Write([]byte(`[{"id":501,"name":"check-quality","status":"success","allow_failure":false,"retried":false}]`))
+					return
+				}
+				// Reconfirmação pós-trace já mostra retry 502!
+				w.Write([]byte(`[
+					{"id":501,"name":"check-quality","status":"success","allow_failure":false,"retried":true},
+					{"id":502,"name":"check-quality","status":"success","allow_failure":false,"retried":false}
+				]`))
+			case strings.Contains(r.URL.Path, "/jobs/501/trace"):
+				w.Write([]byte("Running with gitlab-runner\nAnalisando target app\nJob succeeded\n"))
+			case strings.Contains(r.URL.Path, "/jobs/502/trace"):
+				w.Write([]byte("Running with gitlab-runner\nNenhuma mudança detectada\nJob succeeded\n"))
+			}
+		}))
+		defer srv.Close()
+
+		obs := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}}
+		if err := obs.Ciclo(ctx); err != nil {
+			t.Fatalf("Ciclo B3: %v", err)
+		}
+		met, _ := st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{MRIID: 30})
+		if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != central.EstadoAceiteSemAnalise {
+			t.Fatalf("B3: esperado sem_analise (de 502), veio %+v", met.Observacoes)
+		}
+	})
+
+	t.Run("B4-github-pagina-2-com-falha-e-listagem-incompleta", func(t *testing.T) {
+		st := abrirStoreCI(t)
+		mrURL := "https://github.com/BasisTI/app/pull/31"
+		sha := "2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb"
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "c1"})
+
+		var pag2Calls atomic.Int32
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/pulls/31"):
+				fmt.Fprintf(w, `{"number":31,"html_url":"%s","head":{"sha":"%s"}}`, mrURL, sha)
+			case strings.Contains(r.URL.Path, "/check-runs"):
+				if r.URL.Query().Get("page") == "2" {
+					pag2Calls.Add(1)
+					w.Write([]byte(`{"total_count":101,"check_runs":[{"id":101,"name":"check-101","status":"completed","conclusion":"failure","html_url":"https://github.com/BasisTI/app/runs/101"}]}`))
+					return
+				}
+				var runs []string
+				for i := 1; i <= 100; i++ {
+					runs = append(runs, fmt.Sprintf(`{"id":%d,"name":"check-%d","status":"completed","conclusion":"success"}`, i, i))
+				}
+				w.Header().Set("Link", fmt.Sprintf(`<%s/repos/BasisTI/app/commits/%s/check-runs?per_page=100&page=2>; rel="next"`, srv.URL, sha))
+				fmt.Fprintf(w, `{"total_count":101,"check_runs":[%s]}`, strings.Join(runs, ","))
+			}
+		}))
+		defer srv.Close()
+
+		var entregas []central.AvisoCI
+		obs := &enriquecer.ObservadorCI{
+			St:       st,
+			Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+			Entregar: func(_ context.Context, av central.AvisoCI) error { entregas = append(entregas, av); return nil },
+		}
+		if err := obs.Ciclo(ctx); err != nil {
+			t.Fatalf("Ciclo B4: %v", err)
+		}
+		if pag2Calls.Load() == 0 {
+			t.Fatal("B4: página 2 nunca foi consultada")
+		}
+		met, _ := st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{Forja: central.ForjaGitHub, MRIID: 31})
+		if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != central.EstadoAceiteReprovada {
+			t.Fatalf("B4: esperado reprovada pela falha na página 2, veio %+v", met.Observacoes)
+		}
+		if len(entregas) != 1 || entregas[0].Sinal.Job != "check-101" {
+			t.Fatalf("B4: esperado 1 sinal para check-101, veio %+v", entregas)
+		}
+	})
+
+	t.Run("S1-confirmacao-parcial-ou-reclassificada-transitoria-nao-emite-sinal", func(t *testing.T) {
+		for _, modo := range []string{"parcial", "transitoria"} {
+			t.Run(modo, func(t *testing.T) {
+				st := abrirStoreCI(t)
+				mrURL := "https://gitlab.example/basis/app/-/merge_requests/32"
+				sha := "3333cccc3333cccc3333cccc3333cccc3333cccc"
+				_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "c1"})
+
+				var jobsCalls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case strings.Contains(r.URL.Path, "/merge_requests/32"):
+						fmt.Fprintf(w, `{"iid":32,"sha":"%s","web_url":"%s","head_pipeline":{"id":320,"sha":"%s","status":"running","source":"merge_request_event"}}`, sha, mrURL, sha)
+					case strings.Contains(r.URL.Path, "/pipelines/320/jobs"):
+						if jobsCalls.Add(1) == 1 {
+							w.Write([]byte(`[{"id":501,"name":"unit","status":"failed","allow_failure":false,"failure_reason":"script_failure","retried":false}]`))
+							return
+						}
+						if modo == "parcial" {
+							w.Write([]byte(`[{"id":501,"name":"unit","status":"failed"}]`))
+						} else {
+							w.Write([]byte(`[{"id":501,"name":"unit","status":"failed","allow_failure":false,"failure_reason":"runner_system_failure","retried":false}]`))
+						}
+					}
+				}))
+				defer srv.Close()
+
+				var avisos int
+				obs := &enriquecer.ObservadorCI{
+					St:       st,
+					Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+					Entregar: func(context.Context, central.AvisoCI) error { avisos++; return nil },
+				}
+				_ = obs.Ciclo(ctx)
+				if avisos != 0 {
+					t.Fatalf("S1/%s: não deveria emitir sinal, emitiu %d", modo, avisos)
+				}
+			})
+		}
+	})
+
+	t.Run("S2-aviso-pendente-nao-sobrevive-a-retry-push-ou-403", func(t *testing.T) {
+		for _, cenario := range []string{"retry", "push", "403"} {
+			t.Run(cenario, func(t *testing.T) {
+				st := abrirStoreCI(t)
+				mrURL := "https://gitlab.example/basis/app/-/merge_requests/33"
+				shaA := "aaaa3333aaaa3333aaaa3333aaaa3333aaaa3333"
+				shaB := "bbbb3333bbbb3333bbbb3333bbbb3333bbbb3333"
+				_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "c1"})
+
+				var mu sync.Mutex
+				fase := 1
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					f := fase
+					mu.Unlock()
+					if f == 1 {
+						switch {
+						case strings.Contains(r.URL.Path, "/merge_requests/33"):
+							fmt.Fprintf(w, `{"iid":33,"sha":"%s","web_url":"%s","head_pipeline":{"id":330,"sha":"%s","status":"failed","source":"merge_request_event"}}`, shaA, mrURL, shaA)
+						case strings.Contains(r.URL.Path, "/pipelines/330/jobs"):
+							w.Write([]byte(`[{"id":501,"name":"unit","status":"failed","allow_failure":false,"failure_reason":"script_failure","retried":false}]`))
+						}
+						return
+					}
+					switch cenario {
+					case "403":
+						w.WriteHeader(http.StatusForbidden)
+						w.Write([]byte(`{"message":"403 Forbidden"}`))
+					case "retry":
+						switch {
+						case strings.Contains(r.URL.Path, "/merge_requests/33"):
+							fmt.Fprintf(w, `{"iid":33,"sha":"%s","web_url":"%s","head_pipeline":{"id":330,"sha":"%s","status":"running","source":"merge_request_event"}}`, shaA, mrURL, shaA)
+						case strings.Contains(r.URL.Path, "/pipelines/330/jobs"):
+							w.Write([]byte(`[
+								{"id":501,"name":"unit","status":"failed","allow_failure":false,"failure_reason":"script_failure","retried":true},
+								{"id":502,"name":"unit","status":"running","allow_failure":false,"retried":false}
+							]`))
+						}
+					case "push":
+						switch {
+						case strings.Contains(r.URL.Path, "/merge_requests/33"):
+							fmt.Fprintf(w, `{"iid":33,"sha":"%s","web_url":"%s","head_pipeline":{"id":331,"sha":"%s","status":"running","source":"merge_request_event"}}`, shaB, mrURL, shaB)
+						case strings.Contains(r.URL.Path, "/pipelines/331/jobs"):
+							w.Write([]byte(`[{"id":601,"name":"unit","status":"running","allow_failure":false,"retried":false}]`))
+						}
+					}
+				}))
+				defer srv.Close()
+
+				// Fase 1: destino ocupado -> sinal 501 gravado mas fica pendente.
+				obs1 := &enriquecer.ObservadorCI{
+					St:       st,
+					Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+					Entregar: func(context.Context, central.AvisoCI) error { return fmt.Errorf("ocupado") },
+				}
+				_ = obs1.Ciclo(ctx)
+
+				// Fase 2: recria observador no mesmo banco sob novo cenário.
+				mu.Lock()
+				fase = 2
+				mu.Unlock()
+				var entregues int
+				obs2 := &enriquecer.ObservadorCI{
+					St:       st,
+					Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+					Entregar: func(context.Context, central.AvisoCI) error { entregues++; return nil },
+				}
+				_ = obs2.Ciclo(ctx)
+				if entregues != 0 {
+					t.Fatalf("S2/%s: aviso superado/suspenso não deveria ser entregue, entregou %d", cenario, entregues)
+				}
+			})
+		}
+	})
+
+	t.Run("S3-instancias-gitlab-distintas-isoladas", func(t *testing.T) {
+		st := abrirStoreCI(t)
+		mrA := "https://gitlab.example/g/app/-/merge_requests/10"
+		mrB := "https://outra.example/g/app/-/merge_requests/10"
+		shaA := "aaaa4444aaaa4444aaaa4444aaaa4444aaaa4444"
+		shaB := "bbbb4444bbbb4444bbbb4444bbbb4444bbbb4444"
+
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrA, Assinante: "a"})
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrB, Assinante: "b"})
+
+		leitor := &leitorPorHost{
+			mrs: map[string]enriquecer.MRCI{
+				"gitlab.example": {
+					Forja: central.ForjaGitLab, Instancia: "gitlab.example", Projeto: "g/app", MRIID: 10, MRURL: mrA, SHA: shaA,
+					HeadPipeline: &enriquecer.PipelineCI{ID: 100, SHA: shaA, Status: "running", Source: "merge_request_event"},
+				},
+				"outra.example": {
+					Forja: central.ForjaGitLab, Instancia: "outra.example", Projeto: "g/app", MRIID: 10, MRURL: mrB, SHA: shaB,
+					HeadPipeline: &enriquecer.PipelineCI{ID: 200, SHA: shaB, Status: "running", Source: "merge_request_event"},
+				},
+			},
+			jobs: map[string][]enriquecer.JobCI{
+				"gitlab.example": {{ID: 501, Name: "unit", Status: "failed", AllowFailure: false, FailureReason: "script_failure"}},
+				"outra.example":  {{ID: 901, Name: "unit", Status: "running", AllowFailure: false}},
+			},
+		}
+
+		var entregas []central.AvisoCI
+		obs := &enriquecer.ObservadorCI{
+			St:       st,
+			Leitor:   leitor,
+			Entregar: func(_ context.Context, av central.AvisoCI) error { entregas = append(entregas, av); return nil },
+		}
+		if err := obs.Ciclo(ctx); err != nil {
+			t.Fatalf("Ciclo S3: %v", err)
+		}
+		if len(entregas) != 1 || entregas[0].Assinante != "a" || entregas[0].Sinal.Instancia != "gitlab.example" {
+			t.Fatalf("S3: aviso cruzou instâncias: %+v", entregas)
+		}
+	})
+
+	t.Run("S4-github-nova-falha-sem-historico-e-S5-duracao-terminal", func(t *testing.T) {
+		st := abrirStoreCI(t)
+		mrURL := "https://github.com/BasisTI/app/pull/34"
+		sha := "4444dddd4444dddd4444dddd4444dddd4444dddd"
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "c1"})
+
+		var mu sync.Mutex
+		checkID := int64(501)
+		rodandoOutro := true
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			cid := checkID
+			outro := rodandoOutro
+			mu.Unlock()
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/pulls/34"):
+				fmt.Fprintf(w, `{"number":34,"html_url":"%s","head":{"sha":"%s"}}`, mrURL, sha)
+			case strings.Contains(r.URL.Path, "/check-runs"):
+				if outro {
+					fmt.Fprintf(w, `{"total_count":2,"check_runs":[{"id":%d,"name":"unit","status":"completed","conclusion":"failure","started_at":"2026-12-13T12:00:00Z","completed_at":"2026-12-13T12:00:10Z"},{"id":999,"name":"build","status":"in_progress","started_at":"2026-12-13T12:00:00Z"}]}`, cid)
+				} else {
+					fmt.Fprintf(w, `{"total_count":1,"check_runs":[{"id":%d,"name":"unit","status":"completed","conclusion":"failure","started_at":"2026-12-13T12:00:00Z","completed_at":"2026-12-13T12:01:00Z"}]}`, cid)
+				}
+			}
+		}))
+		defer srv.Close()
+
+		var entregas []central.AvisoCI
+		obs := &enriquecer.ObservadorCI{
+			St:       st,
+			Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+			Entregar: func(_ context.Context, av central.AvisoCI) error { entregas = append(entregas, av); return nil },
+		}
+		// Rodada 1: 501 falha aos 10s enquanto build roda -> 1 entrega (t1) e duracao_total_s nil (S5).
+		if err := obs.Ciclo(ctx); err != nil {
+			t.Fatalf("Ciclo 1: %v", err)
+		}
+		if len(entregas) != 1 || entregas[0].Sinal.JobID != 501 || entregas[0].Sinal.Tentativa != 1 {
+			t.Fatalf("S4 rodada 1: %+v", entregas)
+		}
+		met1, _ := st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{Forja: central.ForjaGitHub, MRIID: 34})
+		if met1.Observacoes[0].DuracaoTotalS != nil {
+			t.Fatalf("S5: observação running não pode congelar duracao_total_s: %v", *met1.Observacoes[0].DuracaoTotalS)
+		}
+
+		// Rodada 2: somente 502 falha aos 60s (sem histórico de 501) -> entrega t2 (S4) e duracao_total_s=60 (S5).
+		mu.Lock()
+		checkID = 502
+		rodandoOutro = false
+		mu.Unlock()
+		if err := obs.Ciclo(ctx); err != nil {
+			t.Fatalf("Ciclo 2: %v", err)
+		}
+		if len(entregas) != 2 || entregas[1].Sinal.JobID != 502 || entregas[1].Sinal.Tentativa != 2 {
+			t.Fatalf("S4 rodada 2: %+v", entregas)
+		}
+		met2, _ := st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{Forja: central.ForjaGitHub, MRIID: 34})
+		if met2.Observacoes[0].DuracaoTotalS == nil || *met2.Observacoes[0].DuracaoTotalS != 60 {
+			t.Fatalf("S5: duracao_total_s = %v, quer 60", met2.Observacoes[0].DuracaoTotalS)
+		}
+	})
+}
+
+type leitorPorHost struct {
+	mrs  map[string]enriquecer.MRCI
+	jobs map[string][]enriquecer.JobCI
+}
+
+func (l *leitorPorHost) LerMR(_ context.Context, alvo enriquecer.AlvoCI) (enriquecer.MRCI, error) {
+	return l.mrs[alvo.Host], nil
+}
+
+func (l *leitorPorHost) LerJobs(_ context.Context, alvo enriquecer.AlvoCI, _ int64, _ string) ([]enriquecer.JobCI, error) {
+	return l.jobs[alvo.Host], nil
+}
+
+func (l *leitorPorHost) LerTrace(_ context.Context, _ enriquecer.AlvoCI, _ int64) (string, error) {
+	return "", nil
 }

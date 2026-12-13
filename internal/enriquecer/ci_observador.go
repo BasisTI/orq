@@ -48,9 +48,9 @@ func ResumirTentativasAtivas(jobs []JobCI) []TentativaAtivaCI {
 }
 
 // ObservadorCI consolida a observação de CI no daemon: mantém um único fluxo de consultas por
-// (forja, projeto, MR, SHA, pipeline) compartilhado entre múltiplos assinantes, reconcilia após
-// reinício via banco sem repetir alertas, mede fila/primeira falha/término e mantém diagnóstico
-// antecipado separado do aceite.
+// (forja, instancia, projeto, MR, SHA, pipeline) compartilhado entre múltiplos assinantes,
+// reconcilia após reinício via banco sem repetir alertas, mede fila/primeira falha/término e
+// mantém diagnóstico antecipado separado do aceite.
 type ObservadorCI struct {
 	St     api.Central
 	F      Ferramentas
@@ -60,6 +60,18 @@ type ObservadorCI struct {
 	Entregar func(ctx context.Context, av central.AvisoCI) error
 	Now      func() time.Time
 	Log      func(format string, args ...any)
+}
+
+type chaveAlvoCI struct {
+	forja, instancia, projeto string
+	mrIID                     int
+}
+
+type estadoConfirmadoAlvo struct {
+	confirmado   bool
+	sha          string
+	pipelineID   int64
+	falhasAtivas map[string]int64 // jobName -> jobID ativo em falha obrigatória definitiva
 }
 
 func (o *ObservadorCI) agora() time.Time {
@@ -87,27 +99,25 @@ func (o *ObservadorCI) logf(format string, args ...any) {
 }
 
 // Ciclo executa uma rodada do observador consolidado:
-// 1. Deduplica assinaturas ativas desta máquina por (forja, projeto, mr_iid).
-// 2. Faz um único fluxo de consultas por alvo, atualizando a observação e gravando sinais novos.
-// 3. Entrega avisos pendentes (no máximo um por tentativa por assinante), reconciliando após reinício.
+//  1. Deduplica assinaturas ativas desta máquina por (forja, instancia, projeto, mr_iid).
+//  2. Faz um único fluxo de consultas por alvo, atualizando a observação e gravando sinais novos.
+//  3. Entrega avisos pendentes somente quando o alvo foi confirmado neste ciclo com o mesmo
+//     (SHA, pipeline, job_id) ainda ativo e falhado; invalida entregas superadas e suspende em erro de acesso.
 func (o *ObservadorCI) Ciclo(ctx context.Context) error {
 	assinaturas, err := o.St.ListarAssinaturasCI(ctx, central.FiltroAssinaturasCI{SoAtivas: true, SoDaqui: true})
 	if err != nil {
 		return err
 	}
-	type chaveAlvo struct {
-		forja, projeto string
-		mrIID          int
-	}
-	grupos := map[chaveAlvo][]central.AssinaturaCI{}
-	var ordem []chaveAlvo
+	grupos := map[chaveAlvoCI][]central.AssinaturaCI{}
+	var ordem []chaveAlvoCI
 	for _, a := range assinaturas {
-		k := chaveAlvo{a.Forja, a.Projeto, a.MRIID}
+		k := chaveAlvoCI{a.Forja, strings.ToLower(strings.TrimSpace(a.Instancia)), a.Projeto, a.MRIID}
 		if _, ok := grupos[k]; !ok {
 			ordem = append(ordem, k)
 		}
 		grupos[k] = append(grupos[k], a)
 	}
+	confirmados := map[chaveAlvoCI]estadoConfirmadoAlvo{}
 	var primeiroErro error
 	for _, k := range ordem {
 		if ctx.Err() != nil {
@@ -116,16 +126,18 @@ func (o *ObservadorCI) Ciclo(ctx context.Context) error {
 		lista := grupos[k]
 		alvo, err := AlvoCIDeURL(lista[0].MRURL)
 		if err != nil {
-			alvo = AlvoCI{Forja: k.forja, Projeto: k.projeto, MRIID: k.mrIID, MRURL: lista[0].MRURL}
+			alvo = AlvoCI{Forja: k.forja, Host: k.instancia, Projeto: k.projeto, MRIID: k.mrIID, MRURL: lista[0].MRURL}
 		}
-		if err := o.observarAlvo(ctx, alvo, lista); err != nil {
-			o.logf("ci %s %s#%d: %v", alvo.Forja, alvo.Projeto, alvo.MRIID, err)
+		est, err := o.observarAlvo(ctx, alvo, lista)
+		confirmados[k] = est
+		if err != nil {
+			o.logf("ci %s %s/%s#%d: %v", alvo.Forja, alvo.Host, alvo.Projeto, alvo.MRIID, err)
 			if primeiroErro == nil {
 				primeiroErro = err
 			}
 		}
 	}
-	if err := o.entregarAvisosPendentes(ctx); err != nil {
+	if err := o.entregarAvisosPendentes(ctx, confirmados); err != nil {
 		o.logf("ci entregas: %v", err)
 		if primeiroErro == nil {
 			primeiroErro = err
@@ -212,33 +224,46 @@ func jobInteressaAssinantes(job string, assinaturas []central.AssinaturaCI) bool
 	return false
 }
 
-func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinaturas []central.AssinaturaCI) error {
+// falhaObrigatoriaDefinitiva verifica se um job ativo possui dados suficientes para ser classificado
+// como falha obrigatória não transitória (S1).
+func falhaObrigatoriaDefinitiva(forja string, j JobCI) bool {
+	if j.Status != "failed" || j.AllowFailure || j.Retried {
+		return false
+	}
+	if forja == central.ForjaGitLab && strings.TrimSpace(j.FailureReason) == "" {
+		// Sem failure_reason no GitLab não é possível descartar falha transitória: não alerta.
+		return false
+	}
+	return !FalhaTransitoriaCI(j.FailureReason)
+}
+
+func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinaturas []central.AssinaturaCI) (estadoConfirmadoAlvo, error) {
 	l := o.leitor()
 	mr, err := l.LerMR(ctx, alvo)
 	if err != nil {
-		// Erro de leitura da MR: falha fechada, sem emitir sinal nem aceitar.
-		return err
+		// Erro de leitura/acesso da MR: confirmado=false suspende entregas pendentes (S2).
+		return estadoConfirmadoAlvo{confirmado: false}, err
 	}
 	if mr.HeadPipeline == nil || mr.HeadPipeline.SHA != mr.SHA {
-		// Head ainda sem pipeline correspondente (ou pipeline de SHA anterior): aguarda sem aceitar nem sinalizar.
-		return nil
+		// Head novo ainda sem pipeline correspondente: confirma o novo SHA (invalida avisos do SHA antigo).
+		return estadoConfirmadoAlvo{confirmado: true, sha: mr.SHA, pipelineID: 0, falhasAtivas: map[string]int64{}}, nil
 	}
 	p := mr.HeadPipeline
 	obsBase := central.ObservacaoCI{
-		Forja:                alvo.Forja,
-		Projeto:              mr.Projeto,
-		ProjectID:            mr.ProjectID,
-		MRIID:                alvo.MRIID,
-		MRURL:                mr.MRURL,
-		SHA:                  mr.SHA,
-		PipelineID:           p.ID,
-		PipelineSource:       p.Source,
-		PipelineStatus:       p.Status,
-		PipelineURL:          p.WebURL,
-		EstadoAceite:         central.EstadoAceitePendente,
-		PipelineCriadaEm:     p.CreatedAt,
-		PipelineIniciadaEm:   p.StartedAt,
-		PipelineFinalizadaEm: p.FinishedAt,
+		Forja:              alvo.Forja,
+		Instancia:          alvo.Host,
+		Projeto:            mr.Projeto,
+		ProjectID:          mr.ProjectID,
+		MRIID:              alvo.MRIID,
+		MRURL:              mr.MRURL,
+		SHA:                mr.SHA,
+		PipelineID:         p.ID,
+		PipelineSource:     p.Source,
+		PipelineStatus:     p.Status,
+		PipelineURL:        p.WebURL,
+		EstadoAceite:       central.EstadoAceitePendente,
+		PipelineCriadaEm:   p.CreatedAt,
+		PipelineIniciadaEm: p.StartedAt,
 	}
 
 	if alvo.Forja == central.ForjaGitLab {
@@ -247,13 +272,13 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 			obsBase.UltimoErroCodigo = ErrRespostaInvalida
 			obsBase.UltimoErroMensagem = fmt.Sprintf("origem da pipeline #%d ausente", p.ID)
 			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
-			return err
+			return estadoConfirmadoAlvo{confirmado: false}, err
 		}
 		if p.Source != "merge_request_event" {
 			// Pipeline externa (external / external_pull_request_event) ou push nunca aceita nem emite sinal.
 			obsBase.EstadoAceite = central.EstadoAceitePendente
 			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
-			return err
+			return estadoConfirmadoAlvo{confirmado: true, sha: mr.SHA, pipelineID: p.ID, falhasAtivas: map[string]int64{}}, err
 		}
 	}
 
@@ -266,16 +291,13 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 		obsBase.UltimoErroHTTP = stHTTP
 		_, regErr := o.St.RegistrarObservacaoCI(ctx, obsBase)
 		if regErr != nil {
-			return regErr
+			return estadoConfirmadoAlvo{confirmado: false}, regErr
 		}
-		return err
+		return estadoConfirmadoAlvo{confirmado: false}, err
 	}
 
 	if obsBase.PipelineIniciadaEm == nil {
 		obsBase.PipelineIniciadaEm = menorInicioJobs(jobs)
-	}
-	if obsBase.PipelineFinalizadaEm == nil {
-		obsBase.PipelineFinalizadaEm = maiorFimJobs(jobs)
 	}
 
 	ativas := ResumirTentativasAtivas(jobs)
@@ -286,13 +308,26 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 		p.Status = obsBase.PipelineStatus
 	}
 
+	est := estadoConfirmadoAlvo{
+		confirmado:   true,
+		sha:          mr.SHA,
+		pipelineID:   p.ID,
+		falhasAtivas: map[string]int64{},
+	}
+
 	switch p.Status {
 	case "success":
-		return o.avaliarAceite(ctx, alvo, mr, obsBase, ativas)
+		err := o.avaliarAceite(ctx, alvo, mr, obsBase, jobs, ativas)
+		return est, err
 	case "failed", "canceled", "skipped", "manual":
-		if descartou, err := o.avaliarFalhasObrigatorias(ctx, alvo, mr, obsBase, assinaturas, ativas); err != nil || descartou {
-			return err
+		falhasConf, descartou, err := o.avaliarFalhasObrigatorias(ctx, alvo, mr, obsBase, assinaturas, ativas)
+		if err != nil {
+			return estadoConfirmadoAlvo{confirmado: false}, err
 		}
+		if descartou {
+			return estadoConfirmadoAlvo{confirmado: false}, nil
+		}
+		est.falhasAtivas = falhasConf
 		// Revalida MR antes de registrar desfecho terminal.
 		ok, err := o.revalidarMR(ctx, alvo, mr, "terminal")
 		if err != nil {
@@ -302,26 +337,34 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 			obsBase.UltimoErroMensagem = msg
 			obsBase.UltimoErroHTTP = stHTTP
 			_, _ = o.St.RegistrarObservacaoCI(ctx, obsBase)
-			return err
+			return estadoConfirmadoAlvo{confirmado: false}, err
 		}
 		if !ok {
-			return nil
+			return estadoConfirmadoAlvo{confirmado: false}, nil
 		}
 		agora := o.agoraISO()
 		obsBase.EstadoAceite = central.EstadoAceiteReprovada
+		obsBase.PipelineFinalizadaEm = p.FinishedAt
+		if obsBase.PipelineFinalizadaEm == nil {
+			obsBase.PipelineFinalizadaEm = maiorFimJobs(jobs)
+		}
 		obsBase.TerminoEm = &agora
 		if cq, ok := acharJobAtivo(ativas, "check-quality"); ok {
 			obsBase.CheckQualityStatus = cq.Job.Status
 		}
 		_, err = o.St.RegistrarObservacaoCI(ctx, obsBase)
-		return err
+		return est, err
 	default:
-		// Pipeline em execução (running, pending, created, preparing, waiting_for_resource, scheduled).
+		// Pipeline em execução (running, pending, ...): NÃO preenche PipelineFinalizadaEm (S5).
 		if _, err := o.St.RegistrarObservacaoCI(ctx, obsBase); err != nil {
-			return err
+			return estadoConfirmadoAlvo{confirmado: false}, err
 		}
-		_, err := o.avaliarFalhasObrigatorias(ctx, alvo, mr, obsBase, assinaturas, ativas)
-		return err
+		falhasConf, descartou, err := o.avaliarFalhasObrigatorias(ctx, alvo, mr, obsBase, assinaturas, ativas)
+		if err != nil || descartou {
+			return estadoConfirmadoAlvo{confirmado: false}, err
+		}
+		est.falhasAtivas = falhasConf
+		return est, nil
 	}
 }
 
@@ -358,8 +401,8 @@ func acharJobAtivo(ativas []TentativaAtivaCI, nome string) (TentativaAtivaCI, bo
 }
 
 // avaliarFalhasObrigatorias identifica falhas obrigatórias não transitórias, revalida a MR e faz a
-// segunda consulta de jobs para confirmar a tentativa ativa antes de gravar sinais.
-// Conserva o erro HTTP da segunda consulta de jobs quando ela falha (ressalva da PR #96).
+// segunda consulta de jobs para confirmar a tentativa ativa e reclassificar a falha antes de gravar
+// sinais (S1). Conserva o erro HTTP da segunda consulta de jobs quando ela falha (ressalva da #96).
 func (o *ObservadorCI) avaliarFalhasObrigatorias(
 	ctx context.Context,
 	alvo AlvoCI,
@@ -367,23 +410,20 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 	obsBase central.ObservacaoCI,
 	assinaturas []central.AssinaturaCI,
 	ativas []TentativaAtivaCI,
-) (descartado bool, err error) {
+) (falhasConfirmadas map[string]int64, descartado bool, err error) {
+	falhasConfirmadas = map[string]int64{}
 	var candidatas []TentativaAtivaCI
 	for _, a := range ativas {
-		j := a.Job
-		if j.Status != "failed" || j.AllowFailure || j.Retried {
+		if !falhaObrigatoriaDefinitiva(alvo.Forja, a.Job) {
 			continue
 		}
-		if FalhaTransitoriaCI(j.FailureReason) {
-			continue
-		}
-		if !jobInteressaAssinantes(j.Name, assinaturas) {
+		if !jobInteressaAssinantes(a.Job.Name, assinaturas) {
 			continue
 		}
 		candidatas = append(candidatas, a)
 	}
 	if len(candidatas) == 0 {
-		return false, nil
+		return falhasConfirmadas, false, nil
 	}
 
 	// 1. Revalida MR antes de emitir sinais: push ou mudança de status descarta o snapshot antigo.
@@ -395,14 +435,15 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 		obsBase.UltimoErroMensagem = msg
 		obsBase.UltimoErroHTTP = stHTTP
 		_, _ = o.St.RegistrarObservacaoCI(ctx, obsBase)
-		return false, err
+		return nil, false, err
 	}
 	if !ok {
-		return true, nil
+		return nil, true, nil
 	}
 
 	// 2. Segunda consulta de jobs: confirma que cada candidato segue sendo a tentativa ativa
-	//    (sem retry superando o job_id). Se esta consulta falhar, CONSERVA o erro HTTP real dela.
+	//    (sem retry superando o job_id) e RECLASSIFICA obrigatoriedade e natureza da falha (S1).
+	//    Se esta consulta falhar, CONSERVA o erro HTTP real dela.
 	jobsConf, err := o.leitor().LerJobs(ctx, alvo, mr.HeadPipeline.ID, mr.SHA)
 	if err != nil {
 		cod, msg, stHTTP := erroHTTPDe(err)
@@ -411,7 +452,7 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 		obsBase.UltimoErroMensagem = msg
 		obsBase.UltimoErroHTTP = stHTTP
 		_, _ = o.St.RegistrarObservacaoCI(ctx, obsBase)
-		return false, err
+		return nil, false, err
 	}
 	ativasConf := ResumirTentativasAtivas(jobsConf)
 	porNome := map[string]TentativaAtivaCI{}
@@ -421,13 +462,14 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 
 	for _, c := range candidatas {
 		atual, existe := porNome[c.Job.Name]
-		if !existe || atual.Job.ID != c.Job.ID || atual.Job.Status != "failed" || atual.Job.AllowFailure || atual.Job.Retried {
-			// Substituído por retry ou alterado antes do envio: descarta sinal obsoleto.
+		if !existe || atual.Job.ID != c.Job.ID || !falhaObrigatoriaDefinitiva(alvo.Forja, atual.Job) {
+			// Substituído por retry, virou opcional ou falha transitória/indeterminada: descarta.
 			continue
 		}
+		falhasConfirmadas[atual.Job.Name] = atual.Job.ID
 		var reason *string
-		if c.Job.FailureReason != "" {
-			r := c.Job.FailureReason
+		if atual.Job.FailureReason != "" {
+			r := atual.Job.FailureReason
 			reason = &r
 		}
 		_, _, err := o.St.RegistrarSinalCI(ctx, central.SinalCI{
@@ -435,6 +477,7 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 			DiagnosticoAntecipado: true,
 			Aceite:                false,
 			Forja:                 alvo.Forja,
+			Instancia:             alvo.Host,
 			Projeto:               mr.Projeto,
 			ProjectID:             mr.ProjectID,
 			MRIID:                 alvo.MRIID,
@@ -442,21 +485,21 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 			PipelineID:            mr.HeadPipeline.ID,
 			PipelineStatus:        mr.HeadPipeline.Status,
 			PipelineSource:        mr.HeadPipeline.Source,
-			Job:                   c.Job.Name,
-			JobID:                 c.Job.ID,
-			Tentativa:             c.Tentativa,
+			Job:                   atual.Job.Name,
+			JobID:                 atual.Job.ID,
+			Tentativa:             atual.Tentativa,
 			SHA:                   mr.SHA,
-			Status:                c.Job.Status,
+			Status:                atual.Job.Status,
 			FailureReason:         reason,
 			AllowFailure:          false,
-			WebURL:                c.Job.WebURL,
+			WebURL:                atual.Job.WebURL,
 			DetectadoEm:           o.agoraISO(),
 		})
 		if err != nil {
-			return false, err
+			return nil, false, err
 		}
 	}
-	return false, nil
+	return falhasConfirmadas, false, nil
 }
 
 func (o *ObservadorCI) avaliarAceite(
@@ -464,33 +507,118 @@ func (o *ObservadorCI) avaliarAceite(
 	alvo AlvoCI,
 	mr MRCI,
 	obsBase central.ObservacaoCI,
+	jobs []JobCI,
 	ativas []TentativaAtivaCI,
 ) error {
-	for _, a := range ativas {
-		j := a.Job
-		if j.AllowFailure || j.Retried {
-			continue
+	for passo := 0; passo < 3; passo++ {
+		for _, a := range ativas {
+			j := a.Job
+			if j.AllowFailure || j.Retried {
+				continue
+			}
+			if JobStatusAtivoCI(j.Status) {
+				obsBase.EstadoAceite = central.EstadoAceitePendente
+				_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+				return err
+			}
+			if !JobStatusTerminalValidoAceite(j.Status) {
+				obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
+				obsBase.UltimoErroCodigo = ErrRespostaInvalida
+				obsBase.UltimoErroMensagem = fmt.Sprintf("inconsistência: pipeline #%d success com job obrigatório %s em status %q", mr.HeadPipeline.ID, j.Name, j.Status)
+				_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+				return err
+			}
 		}
-		if JobStatusAtivoCI(j.Status) {
-			obsBase.EstadoAceite = central.EstadoAceitePendente
-			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
-			return err
-		}
-		if !JobStatusTerminalValidoAceite(j.Status) {
-			obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
-			obsBase.UltimoErroCodigo = ErrRespostaInvalida
-			obsBase.UltimoErroMensagem = fmt.Sprintf("inconsistência: pipeline #%d success com job obrigatório %s em status %q", mr.HeadPipeline.ID, j.Name, j.Status)
-			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
-			return err
-		}
-	}
 
-	if alvo.Forja == central.ForjaGitHub {
-		if len(ativas) == 0 {
-			obsBase.EstadoAceite = central.EstadoAceitePendente
-			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+		if alvo.Forja == central.ForjaGitHub {
+			if len(ativas) == 0 {
+				obsBase.EstadoAceite = central.EstadoAceitePendente
+				_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+				return err
+			}
+			ok, err := o.revalidarMR(ctx, alvo, mr, "aceite")
+			if err != nil {
+				cod, msg, stHTTP := erroHTTPDe(err)
+				obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
+				obsBase.UltimoErroCodigo = cod
+				obsBase.UltimoErroMensagem = msg
+				obsBase.UltimoErroHTTP = stHTTP
+				_, _ = o.St.RegistrarObservacaoCI(ctx, obsBase)
+				return err
+			}
+			if !ok {
+				return nil
+			}
+			agora := o.agoraISO()
+			obsBase.EstadoAceite = central.EstadoAceiteAceita
+			obsBase.PipelineFinalizadaEm = mr.HeadPipeline.FinishedAt
+			if obsBase.PipelineFinalizadaEm == nil {
+				obsBase.PipelineFinalizadaEm = maiorFimJobs(jobs)
+			}
+			obsBase.TerminoEm = &agora
+			_, err = o.St.RegistrarObservacaoCI(ctx, obsBase)
 			return err
 		}
+
+		// GitLab: exige check-quality mais recente em success + trace com evidência de análise efetiva.
+		cq, existe := acharJobAtivo(ativas, "check-quality")
+		if !existe || cq.Job.Status != "success" {
+			ok, err := o.revalidarMR(ctx, alvo, mr, "terminal")
+			if err != nil {
+				cod, msg, stHTTP := erroHTTPDe(err)
+				obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
+				obsBase.UltimoErroCodigo = cod
+				obsBase.UltimoErroMensagem = msg
+				obsBase.UltimoErroHTTP = stHTTP
+				_, _ = o.St.RegistrarObservacaoCI(ctx, obsBase)
+				return err
+			}
+			if !ok {
+				return nil
+			}
+			agora := o.agoraISO()
+			obsBase.EstadoAceite = central.EstadoAceiteReprovada
+			obsBase.PipelineFinalizadaEm = mr.HeadPipeline.FinishedAt
+			if obsBase.PipelineFinalizadaEm == nil {
+				obsBase.PipelineFinalizadaEm = maiorFimJobs(jobs)
+			}
+			obsBase.TerminoEm = &agora
+			if existe {
+				obsBase.CheckQualityStatus = cq.Job.Status
+			} else {
+				obsBase.CheckQualityStatus = "ausente"
+			}
+			_, err = o.St.RegistrarObservacaoCI(ctx, obsBase)
+			return err
+		}
+
+		obsBase.CheckQualityStatus = cq.Job.Status
+		trace, err := o.leitor().LerTrace(ctx, alvo, cq.Job.ID)
+		if err != nil {
+			cod, msg, stHTTP := erroHTTPDe(err)
+			obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
+			obsBase.UltimoErroCodigo = cod
+			obsBase.UltimoErroMensagem = msg
+			obsBase.UltimoErroHTTP = stHTTP
+			_, _ = o.St.RegistrarObservacaoCI(ctx, obsBase)
+			return err
+		}
+
+		estadoTrace, evidencia, traceErr := AnalisarTraceCheckQuality(trace)
+		if traceErr != nil {
+			cod, msg, stHTTP := erroHTTPDe(traceErr)
+			obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
+			obsBase.UltimoErroCodigo = cod
+			obsBase.UltimoErroMensagem = msg
+			obsBase.UltimoErroHTTP = stHTTP
+			_, regErr := o.St.RegistrarObservacaoCI(ctx, obsBase)
+			if regErr != nil {
+				return regErr
+			}
+			return traceErr
+		}
+
+		// Revalidação final da MR antes de conceder aceite (ou sem_analise).
 		ok, err := o.revalidarMR(ctx, alvo, mr, "aceite")
 		if err != nil {
 			cod, msg, stHTTP := erroHTTPDe(err)
@@ -504,17 +632,10 @@ func (o *ObservadorCI) avaliarAceite(
 		if !ok {
 			return nil
 		}
-		agora := o.agoraISO()
-		obsBase.EstadoAceite = central.EstadoAceiteAceita
-		obsBase.TerminoEm = &agora
-		_, err = o.St.RegistrarObservacaoCI(ctx, obsBase)
-		return err
-	}
 
-	// GitLab: exige check-quality mais recente em success + trace com evidência de análise efetiva.
-	cq, existe := acharJobAtivo(ativas, "check-quality")
-	if !existe || cq.Job.Status != "success" {
-		ok, err := o.revalidarMR(ctx, alvo, mr, "terminal")
+		// B3: reconfirma os jobs da pipeline após ler o trace para garantir que check-quality (e os
+		// demais jobs obrigatórios) não sofreram retry entre a listagem inicial e a decisão.
+		jobsConf, err := o.leitor().LerJobs(ctx, alvo, mr.HeadPipeline.ID, mr.SHA)
 		if err != nil {
 			cod, msg, stHTTP := erroHTTPDe(err)
 			obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
@@ -524,68 +645,42 @@ func (o *ObservadorCI) avaliarAceite(
 			_, _ = o.St.RegistrarObservacaoCI(ctx, obsBase)
 			return err
 		}
-		if !ok {
-			return nil
+		ativasConf := ResumirTentativasAtivas(jobsConf)
+		cqConf, existeConf := acharJobAtivo(ativasConf, "check-quality")
+		if !existeConf || cqConf.Job.ID != cq.Job.ID || cqConf.Job.Status != "success" || !todosObrigatoriosTerminaisValidos(ativasConf) {
+			// Tentativa ativa mudou (ex.: retry 501 -> 502) ou outro job mudou: reinicia avaliação!
+			jobs = jobsConf
+			ativas = ativasConf
+			continue
 		}
+
 		agora := o.agoraISO()
-		obsBase.EstadoAceite = central.EstadoAceiteReprovada
-		obsBase.TerminoEm = &agora
-		if existe {
-			obsBase.CheckQualityStatus = cq.Job.Status
-		} else {
-			obsBase.CheckQualityStatus = "ausente"
+		obsBase.EstadoAceite = estadoTrace
+		obsBase.CheckQualityEvidencia = evidencia
+		obsBase.PipelineFinalizadaEm = mr.HeadPipeline.FinishedAt
+		if obsBase.PipelineFinalizadaEm == nil {
+			obsBase.PipelineFinalizadaEm = maiorFimJobs(jobsConf)
 		}
+		obsBase.TerminoEm = &agora
 		_, err = o.St.RegistrarObservacaoCI(ctx, obsBase)
 		return err
 	}
-
-	obsBase.CheckQualityStatus = cq.Job.Status
-	trace, err := o.leitor().LerTrace(ctx, alvo, cq.Job.ID)
-	if err != nil {
-		cod, msg, stHTTP := erroHTTPDe(err)
-		obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
-		obsBase.UltimoErroCodigo = cod
-		obsBase.UltimoErroMensagem = msg
-		obsBase.UltimoErroHTTP = stHTTP
-		_, _ = o.St.RegistrarObservacaoCI(ctx, obsBase)
-		return err
-	}
-
-	estadoTrace, evidencia, traceErr := AnalisarTraceCheckQuality(trace)
-	if traceErr != nil {
-		cod, msg, stHTTP := erroHTTPDe(traceErr)
-		obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
-		obsBase.UltimoErroCodigo = cod
-		obsBase.UltimoErroMensagem = msg
-		obsBase.UltimoErroHTTP = stHTTP
-		_, regErr := o.St.RegistrarObservacaoCI(ctx, obsBase)
-		if regErr != nil {
-			return regErr
-		}
-		return traceErr
-	}
-
-	// Revalidação final antes de conceder aceite (ou sem_analise).
-	ok, err := o.revalidarMR(ctx, alvo, mr, "aceite")
-	if err != nil {
-		cod, msg, stHTTP := erroHTTPDe(err)
-		obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
-		obsBase.UltimoErroCodigo = cod
-		obsBase.UltimoErroMensagem = msg
-		obsBase.UltimoErroHTTP = stHTTP
-		_, _ = o.St.RegistrarObservacaoCI(ctx, obsBase)
-		return err
-	}
-	if !ok {
-		return nil
-	}
-
-	agora := o.agoraISO()
-	obsBase.EstadoAceite = estadoTrace
-	obsBase.CheckQualityEvidencia = evidencia
-	obsBase.TerminoEm = &agora
-	_, err = o.St.RegistrarObservacaoCI(ctx, obsBase)
+	// Se continuou mudando em 3 passadas seguidas, mantém pendente para o próximo ciclo.
+	obsBase.EstadoAceite = central.EstadoAceitePendente
+	_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
 	return err
+}
+
+func todosObrigatoriosTerminaisValidos(ativas []TentativaAtivaCI) bool {
+	for _, a := range ativas {
+		if a.Job.AllowFailure || a.Job.Retried {
+			continue
+		}
+		if !JobStatusTerminalValidoAceite(a.Job.Status) {
+			return false
+		}
+	}
+	return true
 }
 
 func (o *ObservadorCI) revalidarMR(ctx context.Context, alvo AlvoCI, antes MRCI, modo string) (bool, error) {
@@ -616,7 +711,7 @@ func (o *ObservadorCI) revalidarMR(ctx context.Context, alvo AlvoCI, antes MRCI,
 	return true, nil
 }
 
-func (o *ObservadorCI) entregarAvisosPendentes(ctx context.Context) error {
+func (o *ObservadorCI) entregarAvisosPendentes(ctx context.Context, confirmados map[chaveAlvoCI]estadoConfirmadoAlvo) error {
 	avisos, err := o.St.AvisosCIPendentes(ctx)
 	if err != nil {
 		return err
@@ -625,6 +720,22 @@ func (o *ObservadorCI) entregarAvisosPendentes(ctx context.Context) error {
 	for _, av := range avisos {
 		if ctx.Err() != nil {
 			break
+		}
+		k := chaveAlvoCI{
+			forja:     av.Sinal.Forja,
+			instancia: strings.ToLower(strings.TrimSpace(av.Sinal.Instancia)),
+			projeto:   av.Sinal.Projeto,
+			mrIID:     av.Sinal.MRIID,
+		}
+		est, existe := confirmados[k]
+		if !existe || !est.confirmado {
+			// Erro de acesso (ex.: HTTP 401/403) ou alvo não confirmado neste ciclo: suspende reenvio (S2).
+			continue
+		}
+		if av.Sinal.SHA != est.sha || av.Sinal.PipelineID != est.pipelineID || est.falhasAtivas[av.Sinal.Job] != av.Sinal.JobID {
+			// Superado por push, nova pipeline ou retry: invalida definitivamente sem entregar (S2).
+			_ = o.St.RegistrarFalhaAvisoCI(ctx, av.Sinal.ID, av.Assinante, central.PrefixoMotivoSuperado+" sha, pipeline ou tentativa substituída")
+			continue
 		}
 		entregar := o.Entregar
 		if entregar == nil {

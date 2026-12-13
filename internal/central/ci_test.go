@@ -171,7 +171,7 @@ func TestCIObservacaoAssinantesReconciliacaoEMetricas(t *testing.T) {
 		t.Fatalf("esperado 2 avisos na tentativa 2, veio %d err=%v", len(avisos), err)
 	}
 
-	// Push novo (shaB) torna a observação pendente de shaA obsoleta e impede entrega de avisos obsoletos.
+	// Pipeline 200 termina reprovada (300s após criação); push novo (shaB) invalida avisos pendentes de shaA (S2).
 	finA := "2026-12-13T18:03:00Z" // 300s após criação
 	_, err = st.RegistrarObservacaoCI(ctx, central.ObservacaoCI{
 		MRURL:                mrURL,
@@ -179,7 +179,7 @@ func TestCIObservacaoAssinantesReconciliacaoEMetricas(t *testing.T) {
 		PipelineID:           200,
 		PipelineSource:       "merge_request_event",
 		PipelineStatus:       "failed",
-		EstadoAceite:         central.EstadoAceitePendente,
+		EstadoAceite:         central.EstadoAceiteReprovada,
 		PipelineFinalizadaEm: &finA,
 	})
 	if err != nil {
@@ -214,7 +214,7 @@ func TestCIObservacaoAssinantesReconciliacaoEMetricas(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ConsultarMetricasCI: %v", err)
 	}
-	if met.Resumo.TotalObservacoes != 2 || met.Resumo.Aceitas != 1 || met.Resumo.Obsoletas != 1 || met.Resumo.TotalSinais != 3 {
+	if met.Resumo.TotalObservacoes != 2 || met.Resumo.Aceitas != 1 || met.Resumo.Reprovadas != 1 || met.Resumo.TotalSinais != 3 {
 		t.Fatalf("resumo inesperado: %+v", met.Resumo)
 	}
 	// Fila média = (45 + 15) / 2 = 30s; Fila max = 45s.
@@ -228,5 +228,189 @@ func TestCIObservacaoAssinantesReconciliacaoEMetricas(t *testing.T) {
 	// Duração total média = (300 + 120) / 2 = 210s.
 	if met.Resumo.DuracaoTotalMediaS == nil || *met.Resumo.DuracaoTotalMediaS != 210 {
 		t.Fatalf("duracao_total_media_s = %v, quer 210", met.Resumo.DuracaoTotalMediaS)
+	}
+}
+
+// Regressão B1: isolamento entre usuários sem gerência nas leituras, escritas, entregas e métricas.
+func TestCIIsolamentoUsuariosAutorizacaoB1(t *testing.T) {
+	ctx := context.Background()
+	st, err := central.Open(ctx, pgteste.Novo(t))
+	if err != nil {
+		t.Fatalf("central.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ctxAna := central.ComUsuario(ctx, central.Usuario{ID: "ana", Nome: "Ana"})
+	ctxBia := central.ComUsuario(ctx, central.Usuario{ID: "bia", Nome: "Bia"})
+
+	mrURL := "https://gitlab.example/basis/privado/-/merge_requests/77"
+	sha := "1111222233334444555566667777888899990000"
+
+	if _, err := st.AssinarCI(ctxAna, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "ana-coord"}); err != nil {
+		t.Fatalf("Ana AssinarCI: %v", err)
+	}
+	motivo := "script_failure"
+	sigAna, criado, err := st.RegistrarSinalCI(ctxAna, central.SinalCI{
+		MRURL:          mrURL,
+		PipelineID:     500,
+		PipelineStatus: "running",
+		PipelineSource: "merge_request_event",
+		SHA:            sha,
+		Job:            "check-quality",
+		JobID:          701,
+		Tentativa:      1,
+		Status:         "failed",
+		FailureReason:  &motivo,
+	})
+	if err != nil || !criado {
+		t.Fatalf("Ana RegistrarSinalCI: criado=%v err=%v", criado, err)
+	}
+
+	// Bia não assinou: vê 0 assinaturas, 0 sinais e 0 observações/métricas.
+	if assBia, err := st.ListarAssinaturasCI(ctxBia, central.FiltroAssinaturasCI{}); err != nil || len(assBia) != 0 {
+		t.Fatalf("Bia viu assinaturas: %+v err=%v", assBia, err)
+	}
+	if sigsBia, err := st.ListarSinaisCI(ctxBia, central.FiltroSinaisCI{}); err != nil || len(sigsBia) != 0 {
+		t.Fatalf("Bia viu sinais de Ana: %+v err=%v", sigsBia, err)
+	}
+	if metBia, err := st.ConsultarMetricasCI(ctxBia, central.FiltroMetricasCI{}); err != nil || len(metBia.Observacoes) != 0 {
+		t.Fatalf("Bia viu observações de Ana: %+v err=%v", metBia.Observacoes, err)
+	}
+
+	// Bia tenta marcar aviso de Ana como entregue -> deve falhar e não reduzir pendentes de Ana.
+	if err := st.MarcarAvisoCIEntregue(ctxBia, sigAna.ID, "ana-coord"); err == nil {
+		t.Fatal("Bia não deveria conseguir marcar aviso de Ana como entregue")
+	}
+	if err := st.RegistrarFalhaAvisoCI(ctxBia, sigAna.ID, "ana-coord", "superado: ataque"); err == nil {
+		t.Fatal("Bia não deveria conseguir cancelar/falhar aviso de Ana")
+	}
+	pendentesAna, err := st.AvisosCIPendentes(ctxAna)
+	if err != nil || len(pendentesAna) != 1 {
+		t.Fatalf("pendentes de Ana alterados por Bia: %d err=%v", len(pendentesAna), err)
+	}
+
+	// Bia tenta publicar sinal para a MR que só Ana assinou -> deve falhar sem criar pendência para Ana.
+	if _, _, err := st.RegistrarSinalCI(ctxBia, central.SinalCI{
+		MRURL:          mrURL,
+		PipelineID:     500,
+		PipelineStatus: "running",
+		PipelineSource: "merge_request_event",
+		SHA:            sha,
+		Job:            "job-injetado",
+		JobID:          777,
+		Tentativa:      1,
+		Status:         "failed",
+		FailureReason:  &motivo,
+	}); err == nil {
+		t.Fatal("Bia não deveria conseguir registrar sinal sem assinatura própria")
+	}
+	pendentesAna, _ = st.AvisosCIPendentes(ctxAna)
+	if len(pendentesAna) != 1 {
+		t.Fatalf("Bia injetou pendência para Ana: %d", len(pendentesAna))
+	}
+
+	// Mesmo que Bia também assine a mesma MR, sinal registrado por Bia só enfileira para Bia, nunca para Ana.
+	if _, err := st.AssinarCI(ctxBia, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "bia-coord"}); err != nil {
+		t.Fatalf("Bia AssinarCI: %v", err)
+	}
+	if _, _, err := st.RegistrarSinalCI(ctxBia, central.SinalCI{
+		MRURL:          mrURL,
+		PipelineID:     500,
+		PipelineStatus: "running",
+		PipelineSource: "merge_request_event",
+		SHA:            sha,
+		Job:            "job-bia",
+		JobID:          778,
+		Tentativa:      1,
+		Status:         "failed",
+		FailureReason:  &motivo,
+	}); err != nil {
+		t.Fatalf("Bia RegistrarSinalCI com assinatura própria: %v", err)
+	}
+	pendentesAna, _ = st.AvisosCIPendentes(ctxAna)
+	if len(pendentesAna) != 1 {
+		t.Fatalf("sinal de Bia enfileirou para Ana: %d", len(pendentesAna))
+	}
+	pendentesBia, _ := st.AvisosCIPendentes(ctxBia)
+	if len(pendentesBia) != 1 || pendentesBia[0].Assinante != "bia-coord" {
+		t.Fatalf("pendentes de Bia = %+v", pendentesBia)
+	}
+}
+
+// Regressão S4 e S5: nova tentativa sem histórico (job_id 501 -> 502) deriva tentativa=2;
+// duração total só é gravada em estado terminal e recalculada com fim definitivo.
+func TestCISinalSemHistoricoEDuracaoTerminalS4S5(t *testing.T) {
+	ctx := context.Background()
+	st, err := central.Open(ctx, pgteste.Novo(t))
+	if err != nil {
+		t.Fatalf("central.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	mrURL := "https://github.com/BasisTI/orq/pull/99"
+	sha := "aaaa1111bbbb2222cccc3333dddd4444eeee5555"
+	if _, err := st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "c1"}); err != nil {
+		t.Fatal(err)
+	}
+	criada := "2026-12-13T12:00:00Z"
+	fimParcial := "2026-12-13T12:00:10Z"
+	obsPend, err := st.RegistrarObservacaoCI(ctx, central.ObservacaoCI{
+		MRURL:                mrURL,
+		SHA:                  sha,
+		PipelineID:           99,
+		PipelineSource:       "pull_request",
+		PipelineStatus:       "running",
+		EstadoAceite:         central.EstadoAceitePendente,
+		PipelineCriadaEm:     &criada,
+		PipelineFinalizadaEm: &fimParcial,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obsPend.DuracaoTotalS != nil {
+		t.Fatalf("observação pendente não deve ter duracao_total_s: %v", *obsPend.DuracaoTotalS)
+	}
+
+	motivo := "failure"
+	s1, c1, err := st.RegistrarSinalCI(ctx, central.SinalCI{
+		MRURL: mrURL, PipelineID: 99, PipelineStatus: "running", PipelineSource: "pull_request",
+		SHA: sha, Job: "unit", JobID: 501, Tentativa: 1, Status: "failed", FailureReason: &motivo,
+	})
+	if err != nil || !c1 || s1.Tentativa != 1 {
+		t.Fatalf("s1 = %+v criado=%v err=%v", s1, c1, err)
+	}
+	// Nova execução 502 chegando com Tentativa=1 (forja só lista tentativa atual) -> deriva tentativa=2!
+	s2, c2, err := st.RegistrarSinalCI(ctx, central.SinalCI{
+		MRURL: mrURL, PipelineID: 99, PipelineStatus: "failed", PipelineSource: "pull_request",
+		SHA: sha, Job: "unit", JobID: 502, Tentativa: 1, Status: "failed", FailureReason: &motivo,
+	})
+	if err != nil || !c2 || s2.Tentativa != 2 || s2.JobID != 502 {
+		t.Fatalf("s2 = %+v criado=%v err=%v", s2, c2, err)
+	}
+	// Reenvio idempotente de 502 não duplica.
+	s2Dup, c2Dup, err := st.RegistrarSinalCI(ctx, central.SinalCI{
+		MRURL: mrURL, PipelineID: 99, PipelineStatus: "failed", PipelineSource: "pull_request",
+		SHA: sha, Job: "unit", JobID: 502, Tentativa: 1, Status: "failed", FailureReason: &motivo,
+	})
+	if err != nil || c2Dup || s2Dup.ID != s2.ID {
+		t.Fatalf("s2Dup = %+v criado=%v err=%v", s2Dup, c2Dup, err)
+	}
+
+	// Fim definitivo aos 60s recalcula duracao_total_s = 60.
+	fimDef := "2026-12-13T12:01:00Z"
+	obsTerm, err := st.RegistrarObservacaoCI(ctx, central.ObservacaoCI{
+		MRURL:                mrURL,
+		SHA:                  sha,
+		PipelineID:           99,
+		PipelineSource:       "pull_request",
+		PipelineStatus:       "failed",
+		EstadoAceite:         central.EstadoAceiteReprovada,
+		PipelineFinalizadaEm: &fimDef,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obsTerm.DuracaoTotalS == nil || *obsTerm.DuracaoTotalS != 60 {
+		t.Fatalf("duracao_total_s = %v, quer 60", obsTerm.DuracaoTotalS)
 	}
 }

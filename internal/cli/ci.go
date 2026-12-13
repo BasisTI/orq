@@ -77,7 +77,7 @@ func (a *App) ciCancelarCmd() *cobra.Command {
 		Short: "Cancela a assinatura de CI de um assinante numa MR/PR",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			forja, mr, err := central.ForjaDeURL(args[0])
+			forja, instancia, mr, err := central.ForjaInstanciaDeURL(args[0])
 			if err != nil {
 				return usoDe(err)
 			}
@@ -89,12 +89,12 @@ func (a *App) ciCancelarCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := st.CancelarAssinaturaCI(cmd.Context(), coord, forja, mr.ProjetoPath, mr.IID, assinante); err != nil {
+			if err := st.CancelarAssinaturaCI(cmd.Context(), coord, forja, instancia, mr.ProjetoPath, mr.IID, assinante); err != nil {
 				return err
 			}
-			res := map[string]any{"forja": forja, "projeto": mr.ProjetoPath, "mr_iid": mr.IID, "assinante": assinante, "ativa": false}
+			res := map[string]any{"forja": forja, "instancia": instancia, "projeto": mr.ProjetoPath, "mr_iid": mr.IID, "assinante": assinante, "ativa": false}
 			return a.emit(res, func(w io.Writer) error {
-				_, err := fmt.Fprintf(w, "assinatura cancelada: %s %s#%d\n", forja, mr.ProjetoPath, mr.IID)
+				_, err := fmt.Fprintf(w, "assinatura cancelada: %s %s/%s#%d\n", forja, instancia, mr.ProjetoPath, mr.IID)
 				return err
 			})
 		},

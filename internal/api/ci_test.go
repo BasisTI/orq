@@ -81,7 +81,7 @@ func TestAPICIRoundTrip(t *testing.T) {
 		t.Fatalf("ConsultarMetricasCI: %+v err=%v", met, err)
 	}
 
-	if err := cli.CancelarAssinaturaCI(ctx, nil, central.ForjaGitLab, "basis/orq", 143, "coord-1"); err != nil {
+	if err := cli.CancelarAssinaturaCI(ctx, nil, central.ForjaGitLab, "gitlab.example", "basis/orq", 143, "coord-1"); err != nil {
 		t.Fatalf("CancelarAssinaturaCI: %v", err)
 	}
 }

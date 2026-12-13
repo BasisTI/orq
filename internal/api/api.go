@@ -131,7 +131,7 @@ type Central interface {
 
 	// Observação consolidada e aviso antecipado de CI (US #143).
 	AssinarCI(ctx context.Context, coord *central.Coordenador, a central.AssinaturaCI) (central.AssinaturaCI, error)
-	CancelarAssinaturaCI(ctx context.Context, coord *central.Coordenador, forja, projeto string, mrIID int, assinante string) error
+	CancelarAssinaturaCI(ctx context.Context, coord *central.Coordenador, forja, instancia, projeto string, mrIID int, assinante string) error
 	ListarAssinaturasCI(ctx context.Context, f central.FiltroAssinaturasCI) ([]central.AssinaturaCI, error)
 	RegistrarObservacaoCI(ctx context.Context, obs central.ObservacaoCI) (central.ObservacaoCI, error)
 	RegistrarSinalCI(ctx context.Context, s central.SinalCI) (central.SinalCI, bool, error)
