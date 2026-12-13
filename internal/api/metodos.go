@@ -361,3 +361,31 @@ func (c *Cliente) ListarMaquinas(ctx context.Context) ([]central.Maquina, error)
 func (c *Cliente) RenomearMaquina(ctx context.Context, id int64, nome string) (central.Maquina, error) {
 	return um[central.Maquina](ctx, c, "RenomearMaquina", id, nome)
 }
+
+func (c *Cliente) ReservarCapacidade(ctx context.Context, coord *central.Coordenador, p central.PedidoReserva) (central.Reserva, error) {
+	return um[central.Reserva](ctx, c, "ReservarCapacidade", coord, p)
+}
+
+func (c *Cliente) RenovarReserva(ctx context.Context, coord *central.Coordenador, p central.PedidoRenovacao) (central.Reserva, error) {
+	return um[central.Reserva](ctx, c, "RenovarReserva", coord, p)
+}
+
+func (c *Cliente) LiberarReserva(ctx context.Context, coord *central.Coordenador, p central.PedidoLiberacao) (central.Reserva, error) {
+	return um[central.Reserva](ctx, c, "LiberarReserva", coord, p)
+}
+
+func (c *Cliente) ConferirReserva(ctx context.Context, id int64, dono string, geracao int64) (central.Reserva, error) {
+	return um[central.Reserva](ctx, c, "ConferirReserva", id, dono, geracao)
+}
+
+func (c *Cliente) ListarReservas(ctx context.Context, f central.FiltroReservas) ([]central.Reserva, error) {
+	return um[[]central.Reserva](ctx, c, "ListarReservas", f)
+}
+
+func (c *Cliente) CapacidadeMaquina(ctx context.Context, maquinaID int64) (central.Capacidade, error) {
+	return um[central.Capacidade](ctx, c, "CapacidadeMaquina", maquinaID)
+}
+
+func (c *Cliente) DefinirCapacidadeMaquina(ctx context.Context, maquinaID int64, lim central.LimitesCapacidade) (central.Capacidade, error) {
+	return um[central.Capacidade](ctx, c, "DefinirCapacidadeMaquina", maquinaID, lim)
+}

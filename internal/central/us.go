@@ -324,6 +324,9 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 				return uso("--achados/--causa-retorno exige --rodada", "informe --rodada N (1 ou mais)")
 			}
 		}
+		if err := s.validarAutorizacaoUSComReservaAtiva(ctx, tx, alvo, atual, m); err != nil {
+			return err
+		}
 		detalhe := map[string]any{}
 		if atual.Status != m.Status {
 			detalhe["de"], detalhe["para"] = atual.Status, m.Status
@@ -410,6 +413,9 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 			_, err = tx.ExecContext(ctx, `UPDATE us SET status = ?, ciclo = ?, pane_id = COALESCE(?, pane_id), papel = COALESCE(?, papel), rodada = COALESCE(?, rodada), modelo = COALESCE(?, modelo), esforco = COALESCE(?, esforco), modelo_executor = ?, esforco_executor = ?, modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ?
 				WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, m.Modelo, m.Esforco, novoModExec, novoEsfExec, novoModRev, novoEsfRev, s.agora(), alvo.Projeto, alvo.Ref)
 			if err != nil {
+				return err
+			}
+			if err := s.marcarInicioReservaAtiva(ctx, tx, alvo, atual, m, s.Now().UTC()); err != nil {
 				return err
 			}
 			if err = s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.status", detalhe: detalhe}); err != nil {
