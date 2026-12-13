@@ -332,8 +332,9 @@ func (s *Store) colocarUS(ctx context.Context, tx *tx, coord string, id int64, a
 	var ondaAtual int64
 	var encerrada *string
 	var ateAntigo, status string
-	err = tx.QueryRowContext(ctx, `SELECT us.onda_id, onda.encerrada_em, onda.autorizacao_ate, us.status FROM us JOIN onda ON onda.id = us.onda_id WHERE us.projeto = ? AND us.ref = ?`, u.Projeto, u.Ref).
-		Scan(&ondaAtual, &encerrada, &ateAntigo, &status)
+	var ciclo int
+	err = tx.QueryRowContext(ctx, `SELECT us.onda_id, onda.encerrada_em, onda.autorizacao_ate, us.status, us.ciclo FROM us JOIN onda ON onda.id = us.onda_id WHERE us.projeto = ? AND us.ref = ?`, u.Projeto, u.Ref).
+		Scan(&ondaAtual, &encerrada, &ateAntigo, &status, &ciclo)
 	switch {
 	case semLinha(err):
 		_, err = tx.ExecContext(ctx, `INSERT INTO us (projeto, ref, onda_id, posicao, status, atualizado_em) VALUES (?, ?, ?, ?, 'wait', ?)`, u.Projeto, u.Ref, id, posicao, agora)
@@ -358,11 +359,13 @@ func (s *Store) colocarUS(ctx context.Context, tx *tx, coord string, id int64, a
 				AND (SELECT maquina_id FROM onda WHERE id = ?) IS DISTINCT FROM (SELECT maquina_id FROM onda WHERE id = ?)`, u.Projeto, u.Ref, ondaAtual, id)
 		}
 		// O status vale para o limite da onda de onde a US veio: com outro limite, ela
-		// recomeça em wait (o done de um plano aprovado não é a MR pronta da onda nova).
+		// recomeça em wait (o done de um plano aprovado não é a MR pronta da onda nova)
+		// e abre um novo ciclo para preservar o histórico de revisões/telemetria da onda anterior.
 		if err == nil && ateAntigo != ate && status != "wait" {
-			_, err = tx.ExecContext(ctx, `UPDATE us SET status = 'wait' WHERE projeto = ? AND ref = ?`, u.Projeto, u.Ref)
+			novoCiclo := proximoCiclo(ciclo, true)
+			_, err = tx.ExecContext(ctx, `UPDATE us SET status = 'wait', ciclo = ? WHERE projeto = ? AND ref = ?`, novoCiclo, u.Projeto, u.Ref)
 			reinicio = &evento{coordenador: coord, ondaID: id, projeto: u.Projeto, ref: u.Ref, tipo: "us.status",
-				detalhe: map[string]any{"de": status, "para": "wait", "status": "wait",
+				detalhe: map[string]any{"de": status, "para": "wait", "status": "wait", "ciclo": novoCiclo,
 					"motivo": fmt.Sprintf("veio da onda %d (até %s) para a onda %d (até %s): o status valia para o limite anterior", ondaAtual, ateAntigo, id, ate)}}
 		}
 	}

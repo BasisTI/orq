@@ -490,3 +490,252 @@ func TestMetricasERevisaoRespeitamRecorteDePapeis(t *testing.T) {
 		t.Errorf("gerente operar onda de ana = %v", err)
 	}
 }
+
+// Regressão Bloqueante 1 (r1): mover US de onda encerrada para nova onda com outro limite
+// (seja via CriarOnda ou AdicionarUS) avança o ciclo e preserva as rodadas da onda anterior.
+func TestNovaOndaComOutroLimiteAvancaCicloEPreservaHistoricoPorOnda(t *testing.T) {
+	s := novoStore(t)
+	ctx := context.Background()
+	a := coord(t, s, "a", "w1:p1", "orq")
+
+	// Onda 1 até mr-pronta: R1 devolvida com 1 sério, R2 aprovada, done e encerra.
+	o1 := onda(t, s, a, NovaOnda{Titulo: "o1", Nome: "o1", Ate: "mr-pronta", Ordem: "livre", US: []refs.US{us(t, "87"), us(t, "88")}})
+	if _, err := s.RegistrarRevisao(ctx, &a, us(t, "87"), NovaRevisao{
+		Rodada: 1, Resultado: "devolvida", Modelo: ponteiro("gpt-6.3-astra"), Achados: &AchadosRevisao{Serio: 1}, CausaRetorno: ponteiro("codigo"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RegistrarRevisao(ctx, &a, us(t, "87"), NovaRevisao{
+		Rodada: 2, Resultado: "aprovada", Modelo: ponteiro("gpt-6.3-astra"), Achados: &AchadosRevisao{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AtualizarStatus(ctx, &a, us(t, "87"), MudancaStatus{Status: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RegistrarRevisao(ctx, &a, us(t, "88"), NovaRevisao{
+		Rodada: 1, Resultado: "aprovada", Modelo: ponteiro("gpt-6.3-astra"), Achados: &AchadosRevisao{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AtualizarStatus(ctx, &a, us(t, "88"), MudancaStatus{Status: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EncerrarOnda(ctx, a.Nome, o1.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Onda 2 até merge: inclui 87 na criação e 88 via AdicionarUS.
+	o2 := onda(t, s, a, NovaOnda{Titulo: "o2", Nome: "o2", Ate: "merge", Ordem: "livre", US: []refs.US{us(t, "87")}})
+	if _, err := s.AdicionarUS(ctx, &a, o2.ID, NovaAdicao{US: []refs.US{us(t, "88")}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range []string{"87", "88"} {
+		res, err := s.RegistrarRevisao(ctx, &a, us(t, ref), NovaRevisao{
+			Rodada: 1, Resultado: "aprovada", Modelo: ponteiro("gemini-4-neon"), Achados: &AchadosRevisao{},
+		})
+		if err != nil || !res.Criada || res.Atualizada || res.Revisao.Ciclo != 2 || res.Revisao.OndaID != o2.ID {
+			t.Fatalf("US %s nova R1 = %+v, %v", ref, res, err)
+		}
+	}
+
+	// Consultar métricas por onda: onda 1 conserva 3 revisões (2 da 87 + 1 da 88) com gpt-6.3-astra;
+	// onda 2 tem 2 revisões (1 da 87 + 1 da 88) com gemini-4-neon.
+	m1, err := s.ConsultarMetricas(ctx, nil, FiltroMetricas{OndaID: o1.ID})
+	if err != nil || len(m1.Revisoes) != 3 {
+		t.Fatalf("métricas onda 1 = %+v, %v", m1.Revisoes, err)
+	}
+	for _, r := range m1.Revisoes {
+		if r.Modelo == nil || *r.Modelo != "gpt-6.3-astra" || r.OndaID != o1.ID {
+			t.Errorf("onda 1 corrompida: %+v", r)
+		}
+	}
+	m2, err := s.ConsultarMetricas(ctx, nil, FiltroMetricas{OndaID: o2.ID})
+	if err != nil || len(m2.Revisoes) != 2 {
+		t.Fatalf("métricas onda 2 = %+v, %v", m2.Revisoes, err)
+	}
+	for _, r := range m2.Revisoes {
+		if r.Modelo == nil || *r.Modelo != "gemini-4-neon" || r.OndaID != o2.ID || r.Ciclo != 2 {
+			t.Errorf("onda 2 incorreta: %+v", r)
+		}
+	}
+}
+
+// Regressão Bloqueante 2 (r1): após transferir US de onda encerrada de Ana para Bia, as métricas
+// seguem o recorte da dona atual (Bia), mantendo consistência com VerOnda/Snapshot.
+func TestMetricasSeguemNovoDonoAposTransferenciaDeOndaEncerrada(t *testing.T) {
+	s := novoStore(t)
+	ana := pessoa(t, s, "ana", "Ana", false)
+	bia := pessoa(t, s, "bia", "Bia", false)
+	ger := pessoa(t, s, "ger", "Gerente", true)
+
+	coAna, err := s.RegistrarCoord(ana, Registro{Nome: "co-ana", Pane: "w1:p1", Projeto: "alfa"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coBia, err := s.RegistrarCoord(bia, Registro{Nome: "co-bia", Pane: "w2:p1", Projeto: "alfa"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oAna, err := s.CriarOnda(ana, coAna, NovaOnda{Titulo: "ana", Nome: "ana", Ate: "mr-pronta", Ordem: "livre", US: []refs.US{{Projeto: "alfa", Ref: 1}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RegistrarRevisao(ana, &coAna, refs.US{Projeto: "alfa", Ref: 1}, NovaRevisao{
+		Rodada: 1, Resultado: "aprovada", Modelo: ponteiro("gpt-6.3-astra"), Achados: &AchadosRevisao{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RegistrarTelemetria(ana, &coAna, refs.US{Projeto: "alfa", Ref: 1}, NovoEventoTelemetria{
+		Tipo: "elegivel", Chave: "c1-eleg",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EncerrarOnda(ana, coAna.Nome, oAna.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bia cria onda e assume alfa/1 (mesmo limite, sem abrir nova rodada).
+	oBia, err := s.CriarOnda(bia, coBia, NovaOnda{Titulo: "bia", Nome: "bia", Ate: "mr-pronta", Ordem: "livre", US: []refs.US{{Projeto: "alfa", Ref: 1}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oVerBia, err := s.VerOnda(bia, oBia.ID)
+	if err != nil || len(oVerBia.US) != 1 || len(oVerBia.US[0].Revisoes) != 1 || len(oVerBia.US[0].Telemetria) != 1 {
+		t.Fatalf("US na onda de Bia = %+v, %v", oVerBia.US, err)
+	}
+
+	// Bia vê 1 revisão e 1 ciclo nas métricas; Ana vê 0 e 0; Gerente vê 1 e 1 (inclusive por OndaID original).
+	mBia, err := s.ConsultarMetricas(bia, nil, FiltroMetricas{Projeto: "alfa"})
+	if err != nil || len(mBia.Revisoes) != 1 || len(mBia.Ciclos) != 1 {
+		t.Fatalf("métricas Bia = rev:%d ciclos:%d, %v", len(mBia.Revisoes), len(mBia.Ciclos), err)
+	}
+	mAna, err := s.ConsultarMetricas(ana, nil, FiltroMetricas{Projeto: "alfa"})
+	if err != nil || len(mAna.Revisoes) != 0 || len(mAna.Ciclos) != 0 {
+		t.Fatalf("métricas Ana = rev:%d ciclos:%d, %v", len(mAna.Revisoes), len(mAna.Ciclos), err)
+	}
+	mGer, err := s.ConsultarMetricas(ger, nil, FiltroMetricas{OndaID: oAna.ID})
+	if err != nil || len(mGer.Revisoes) != 1 || len(mGer.Ciclos) != 1 {
+		t.Fatalf("métricas Gerente (onda origem) = rev:%d ciclos:%d, %v", len(mGer.Revisoes), len(mGer.Ciclos), err)
+	}
+}
+
+// Regressão Sério 1 (r1): reenviar R1 omitindo modelo/esforço depois de R2 trocar o modelo da US
+// preserva a autoria original da R1 e não grava evento de correção no diário.
+func TestReenvioR1SemModeloAposTrocaNaR2PreservaAutoriaOriginal(t *testing.T) {
+	s := novoStore(t)
+	ctx := context.Background()
+	a := coord(t, s, "a", "w1:p1", "orq")
+	o := onda(t, s, a, NovaOnda{Titulo: "o", US: []refs.US{us(t, "87")}})
+
+	// R1 com gpt-6.3-astra medium; registra devolvida omitindo modelo/esforço (herda na criação).
+	if _, _, err := s.AtualizarStatus(ctx, &a, us(t, "87"), MudancaStatus{Status: "rev", Rodada: ponteiro(1), Modelo: ponteiro("gpt-6.3-astra"), Esforco: ponteiro("medium")}); err != nil {
+		t.Fatal(err)
+	}
+	r1, err := s.RegistrarRevisao(ctx, &a, us(t, "87"), NovaRevisao{
+		Rodada: 1, SHA: ponteiro("abcdef1"), Resultado: "devolvida", Achados: &AchadosRevisao{Serio: 1}, CausaRetorno: ponteiro("codigo"),
+	})
+	if err != nil || !r1.Criada || r1.Revisao.Modelo == nil || *r1.Revisao.Modelo != "gpt-6.3-astra" || r1.Revisao.Esforco == nil || *r1.Revisao.Esforco != "medium" {
+		t.Fatalf("r1 = %+v, %v", r1, err)
+	}
+
+	// Passa para R2 com claude-fable-5-2 high e aprova.
+	if _, _, err := s.AtualizarStatus(ctx, &a, us(t, "87"), MudancaStatus{Status: "rev", Rodada: ponteiro(2), Modelo: ponteiro("claude-fable-5-2"), Esforco: ponteiro("high")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RegistrarRevisao(ctx, &a, us(t, "87"), NovaRevisao{
+		Rodada: 2, SHA: ponteiro("1234567"), Resultado: "aprovada", Achados: &AchadosRevisao{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reenvia exatamente a primeira chamada (sem modelo/esforço): deve ser no-op e manter GPT!
+	r1Dup, err := s.RegistrarRevisao(ctx, &a, us(t, "87"), NovaRevisao{
+		Rodada: 1, SHA: ponteiro("abcdef1"), Resultado: "devolvida", Achados: &AchadosRevisao{Serio: 1}, CausaRetorno: ponteiro("codigo"),
+	})
+	if err != nil || r1Dup.Criada || r1Dup.Atualizada {
+		t.Fatalf("reenvio r1 não foi idempotente: %+v, %v", r1Dup, err)
+	}
+	if r1Dup.Revisao.Modelo == nil || *r1Dup.Revisao.Modelo != "gpt-6.3-astra" || r1Dup.Revisao.Esforco == nil || *r1Dup.Revisao.Esforco != "medium" {
+		t.Fatalf("autoria da r1 mudou para %+v", r1Dup.Revisao)
+	}
+	evs, err := s.Diario(ctx, nil, FiltroDiario{OndaID: o.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range evs {
+		if e.Tipo == "us.revisao" && strings.Contains(string(e.Detalhe), `"atualizada":true`) {
+			t.Fatalf("diário não devia ter evento de correção: %s", e.Detalhe)
+		}
+	}
+}
+
+// Regressão Sério 2 (r1): filtrar por modelo que aprovou na R2 não pode encurtar
+// rodadas_ate_aprovacao de 2 para 1.
+func TestFiltroPorSegundoModeloMantemRodadasAteAprovacaoDoCiclo(t *testing.T) {
+	s := novoStore(t)
+	ctx := context.Background()
+	a := coord(t, s, "a", "w1:p1", "orq")
+	onda(t, s, a, NovaOnda{Titulo: "o", US: []refs.US{us(t, "87")}})
+
+	if _, err := s.RegistrarRevisao(ctx, &a, us(t, "87"), NovaRevisao{
+		Rodada: 1, Resultado: "devolvida", Modelo: ponteiro("gpt-6.3-astra"), Achados: &AchadosRevisao{Serio: 1}, CausaRetorno: ponteiro("codigo"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RegistrarRevisao(ctx, &a, us(t, "87"), NovaRevisao{
+		Rodada: 2, Resultado: "aprovada", Modelo: ponteiro("claude-fable-5-2"), Achados: &AchadosRevisao{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	semFiltro, err := s.ConsultarMetricas(ctx, nil, FiltroMetricas{US: ponteiro(us(t, "87"))})
+	if err != nil || len(semFiltro.USRodadas) != 1 || semFiltro.USRodadas[0].RodadasAteAprovacao == nil || *semFiltro.USRodadas[0].RodadasAteAprovacao != 2 {
+		t.Fatalf("sem filtro = %+v, %v", semFiltro.USRodadas, err)
+	}
+	comClaude, err := s.ConsultarMetricas(ctx, nil, FiltroMetricas{Modelo: "claude-fable-5-2"})
+	if err != nil || len(comClaude.USRodadas) != 1 {
+		t.Fatalf("com filtro claude = %+v, %v", comClaude.USRodadas, err)
+	}
+	ur := comClaude.USRodadas[0]
+	if ur.Rodadas != 1 || !ur.Aprovada || ur.RodadasAteAprovacao == nil || *ur.RodadasAteAprovacao != 2 {
+		t.Fatalf("filtro pelo 2º modelo distorceu aprovação: %+v", ur)
+	}
+}
+
+// Regressão Menor (r1): um escritor antigo (schema 19/20) que faz UPDATE us SET status = 'exec'
+// saindo de done sem conhecer a coluna ciclo ainda avança o ciclo via trigger us_ciclo_reabrir.
+func TestEscritorAntigoQueReabreSemTocarCicloAvancaCicloViaTrigger(t *testing.T) {
+	s := novoStore(t)
+	ctx := context.Background()
+	a := coord(t, s, "a", "w1:p1", "orq")
+	onda(t, s, a, NovaOnda{Titulo: "o", US: []refs.US{us(t, "87")}})
+
+	if _, err := s.RegistrarRevisao(ctx, &a, us(t, "87"), NovaRevisao{
+		Rodada: 1, Resultado: "aprovada", Modelo: ponteiro("gpt-6.3-astra"), Achados: &AchadosRevisao{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AtualizarStatus(ctx, &a, us(t, "87"), MudancaStatus{Status: "done"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simula o UPDATE de um binário de schema 20 (sem mencionar ciclo).
+	cru(t, s, `UPDATE us SET status = 'exec' WHERE projeto = 'orq' AND ref = 87`)
+
+	// Nova R1 gravada na 21 deve entrar no ciclo 2, sem sobrescrever a R1 aprovada do ciclo 1.
+	r2, err := s.RegistrarRevisao(ctx, &a, us(t, "87"), NovaRevisao{
+		Rodada: 1, Resultado: "devolvida", Modelo: ponteiro("claude-fable-5-2"), Achados: &AchadosRevisao{Bloqueante: 1}, CausaRetorno: ponteiro("codigo"),
+	})
+	if err != nil || !r2.Criada || r2.Atualizada || r2.Revisao.Ciclo != 2 {
+		t.Fatalf("nova R1 após escritor antigo = %+v, %v", r2, err)
+	}
+	snap, err := s.Snapshot(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u87 := snap.Coordenadores[0].Ondas[0].US[0]
+	if u87.Ciclo != 2 || len(u87.Revisoes) != 2 || u87.Revisoes[0].Resultado != "aprovada" || u87.Revisoes[1].Resultado != "devolvida" {
+		t.Fatalf("histórico após escritor antigo = ciclo:%d revisoes:%+v", u87.Ciclo, u87.Revisoes)
+	}
+}

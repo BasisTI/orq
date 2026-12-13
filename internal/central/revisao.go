@@ -288,28 +288,66 @@ func (s *Store) RegistrarRevisao(ctx context.Context, coord *Coordenador, ref re
 	return res, err
 }
 
+// proximoCiclo devolve o próximo número de ciclo quando a US reabre ou reinicia noutra onda.
+func proximoCiclo(atual int, avancar bool) int {
+	if atual < 1 {
+		atual = 1
+	}
+	if avancar {
+		return atual + 1
+	}
+	return atual
+}
+
 func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenador, alvo usAlvo, cicloAtual int, modRev, esfRev *string, n NovaRevisao) (ResultadoRegistroRevisao, error) {
 	ciclo := cicloAtual
 	if n.Ciclo != nil {
 		ciclo = *n.Ciclo
 	}
-	modelo, esforco := n.Modelo, n.Esforco
-	if modelo == nil && modRev != nil {
-		modelo = modRev
-		if esforco == nil {
-			esforco = esfRev
-		}
-	}
-	familia := n.Familia
-	if familia == nil && modelo != nil {
-		if f, ok := FamiliaDe(*modelo); ok {
-			ch := f.Chave
-			familia = &ch
-		}
-	}
 	existente, achou, err := lerRevisaoRodada(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada)
 	if err != nil {
 		return ResultadoRegistroRevisao{}, err
+	}
+	var modelo, esforco, familia *string
+	if achou {
+		// Ao reenviar uma rodada já gravada, campos de identidade omitidos preservam os da
+		// rodada existente em vez de herdar o modelo atual da US (que pode ter mudado em r+1).
+		modelo, esforco, familia = n.Modelo, n.Esforco, n.Familia
+		if modelo == nil {
+			modelo = existente.Modelo
+			if esforco == nil {
+				esforco = existente.Esforco
+			}
+			if familia == nil {
+				familia = existente.Familia
+			}
+		} else {
+			if esforco == nil && iguais(modelo, existente.Modelo) {
+				esforco = existente.Esforco
+			}
+			if familia == nil {
+				if f, ok := FamiliaDe(*modelo); ok {
+					ch := f.Chave
+					familia = &ch
+				}
+			}
+		}
+	} else {
+		// Na criação, herda modelo/esforço do revisor atual da US se omitidos.
+		modelo, esforco = n.Modelo, n.Esforco
+		if modelo == nil && modRev != nil {
+			modelo = modRev
+			if esforco == nil {
+				esforco = esfRev
+			}
+		}
+		familia = n.Familia
+		if familia == nil && modelo != nil {
+			if f, ok := FamiliaDe(*modelo); ok {
+				ch := f.Chave
+				familia = &ch
+			}
+		}
 	}
 	if achou {
 		if revisarIgual(existente, n.SHA, modelo, esforco, familia, n.CausaRetorno, n.Observacao, n.Resultado, n.Achados) {

@@ -391,9 +391,8 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		// mesma transação (um motivo esquecido mostraria o oposto do que acontece).
 		limpaEspera := m.Status != "wait" && atual.EsperaMotivo != nil
 		reabrindo := atual.Status == "done" && m.Status != "done"
-		novoCiclo := atual.Ciclo
+		novoCiclo := proximoCiclo(atual.Ciclo, reabrindo)
 		if reabrindo {
-			novoCiclo = atual.Ciclo + 1
 			detalhe["forcado"] = true
 			detalhe["ciclo"] = novoCiclo
 		}

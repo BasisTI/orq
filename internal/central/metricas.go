@@ -126,6 +126,12 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		Ciclos:     []MetricaCiclo{},
 	}
 	var telEventos []EventoTelemetria
+	type chaveCiclo struct {
+		projeto string
+		ref     int
+		ciclo   int
+	}
+	historicoCiclo := map[chaveCiclo][]RevisaoRodada{}
 	err = s.ler(ctx, func(tx *tx) error {
 		var alvoUS *usAlvo
 		if f.US != nil {
@@ -137,7 +143,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		}
 		filtroDono, argsDono := condicaoDono(ctx, "o.dono_id")
 
-		// 1. Revisões.
+		// 1. Revisões (o recorte de dono segue a onda atual da US; r.onda_id é preservado para o filtro histórico).
 		var wRev []string
 		var aRev []any
 		if f.Projeto != "" {
@@ -163,7 +169,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		}
 		qRev := `SELECT r.id, r.projeto, r.ref, r.onda_id, r.ciclo, r.rodada, r.sha, r.resultado, r.modelo, r.esforco, r.familia,
 			r.achados_informados, r.achados_bloqueante, r.achados_serio, r.achados_menor, r.causa_retorno, r.observacao, r.registrada_em, r.atualizada_em
-			FROM revisao_rodada r JOIN onda o ON o.id = r.onda_id WHERE 1=1` + filtroDono
+			FROM revisao_rodada r JOIN us u ON u.projeto = r.projeto AND u.ref = r.ref JOIN onda o ON o.id = u.onda_id WHERE 1=1` + filtroDono
 		argsRev := append(append([]any{}, argsDono...), aRev...)
 		if len(wRev) > 0 {
 			qRev += " AND " + strings.Join(wRev, " AND ")
@@ -188,7 +194,38 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			return err
 		}
 
-		// 2. Telemetria.
+		// 1b. Histórico completo de cada (US, ciclo) retornado, para calcular rodadas_ate_aprovacao
+		// sem distorção quando há filtro por modelo ou família.
+		for _, r := range out.Revisoes {
+			k := chaveCiclo{r.Projeto, r.Ref, r.Ciclo}
+			if _, ok := historicoCiclo[k]; ok {
+				continue
+			}
+			hrows, err := tx.QueryContext(ctx, `SELECT r.id, r.projeto, r.ref, r.onda_id, r.ciclo, r.rodada, r.sha, r.resultado, r.modelo, r.esforco, r.familia,
+				r.achados_informados, r.achados_bloqueante, r.achados_serio, r.achados_menor, r.causa_retorno, r.observacao, r.registrada_em, r.atualizada_em
+				FROM revisao_rodada r WHERE r.projeto = ? AND r.ref = ? AND r.ciclo = ? ORDER BY r.rodada, r.id`, k.projeto, k.ref, k.ciclo)
+			if err != nil {
+				return err
+			}
+			var lista []RevisaoRodada
+			for hrows.Next() {
+				hr, err := scanRevisao(hrows.Scan)
+				if err != nil {
+					hrows.Close()
+					return err
+				}
+				lista = append(lista, hr)
+			}
+			if err := hrows.Close(); err != nil {
+				return err
+			}
+			if err := hrows.Err(); err != nil {
+				return err
+			}
+			historicoCiclo[k] = lista
+		}
+
+		// 2. Telemetria (o recorte de dono segue a onda atual da US; t.onda_id é preservado para o filtro histórico).
 		var wTel []string
 		var aTel []any
 		if f.Projeto != "" {
@@ -214,7 +251,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		}
 		qTel := `SELECT t.id, t.projeto, t.ref, t.onda_id, t.ciclo, t.rodada, t.tipo, t.chave, t.origem_em, t.observado_em,
 			t.papel, t.modelo, t.esforco, t.familia, t.sha, t.referencia, t.causa, t.observacao
-			FROM telemetria_evento t JOIN onda o ON o.id = t.onda_id WHERE 1=1` + filtroDono
+			FROM telemetria_evento t JOIN us u ON u.projeto = t.projeto AND u.ref = t.ref JOIN onda o ON o.id = u.onda_id WHERE 1=1` + filtroDono
 		argsTel := append(append([]any{}, argsDono...), aTel...)
 		if len(wTel) > 0 {
 			qTel += " AND " + strings.Join(wTel, " AND ")
@@ -243,7 +280,9 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 
 	out.PorModelo = agregarPorModelo(out.Revisoes)
 	out.PorProjeto = agregarPorProjeto(out.Revisoes)
-	out.USRodadas = agregarUSRodadas(out.Revisoes)
+	out.USRodadas = agregarUSRodadas(out.Revisoes, func(projeto string, ref, ciclo int) []RevisaoRodada {
+		return historicoCiclo[chaveCiclo{projeto, ref, ciclo}]
+	})
 	out.Ciclos = calcularMetricasCiclos(telEventos)
 	return out, nil
 }
@@ -356,7 +395,7 @@ func agregarPorProjeto(revs []RevisaoRodada) []MetricaProjeto {
 	return out
 }
 
-func agregarUSRodadas(revs []RevisaoRodada) []MetricaUSRodadas {
+func agregarUSRodadas(revs []RevisaoRodada, completo func(projeto string, ref, ciclo int) []RevisaoRodada) []MetricaUSRodadas {
 	type chave struct {
 		projeto string
 		ref     int
@@ -394,7 +433,7 @@ func agregarUSRodadas(revs []RevisaoRodada) []MetricaUSRodadas {
 			CausasRetorno: map[string]int{},
 		}
 		vistos := map[string]bool{}
-		for i, r := range rs {
+		for _, r := range rs {
 			if r.Modelo != nil && !vistos[*r.Modelo] {
 				vistos[*r.Modelo] = true
 				m.Modelos = append(m.Modelos, *r.Modelo)
@@ -402,10 +441,22 @@ func agregarUSRodadas(revs []RevisaoRodada) []MetricaUSRodadas {
 			if r.CausaRetorno != nil {
 				m.CausasRetorno[*r.CausaRetorno]++
 			}
-			if r.Resultado == "aprovada" && !m.Aprovada {
+		}
+		// Aprovação e contagem de rodadas até a aprovação são calculadas sobre o histórico
+		// completo do ciclo da US, para não encurtar quando há filtro por modelo ou família.
+		hist := rs
+		if completo != nil {
+			if h := completo(k.projeto, k.ref, k.ciclo); len(h) > 0 {
+				hist = append([]RevisaoRodada(nil), h...)
+				sort.Slice(hist, func(i, j int) bool { return hist[i].Rodada < hist[j].Rodada })
+			}
+		}
+		for i, r := range hist {
+			if r.Resultado == "aprovada" {
 				m.Aprovada = true
 				n := i + 1
 				m.RodadasAteAprovacao = &n
+				break
 			}
 		}
 		out = append(out, m)

@@ -27,7 +27,7 @@
 - Ainda versão 1, US #81: a `US` ganhou `modelo` e `esforco` (nulos até `orq us status --modelo/--esforco`). Aditivo; a migration 0007 só acrescenta colunas nulas e declara leitor 4 e escritor 5.
 - Ainda versão 1, US #128: `Coordenador` e `Onda` ganharam `modelo` e `esforco` (modelo do coordenador), e a `US` ganhou `modelo_executor`, `esforco_executor`, `modelo_revisor` e `esforco_revisor` para registrar separadamente o modelo do executor (`implementacao`) e do revisor (`revisao`) sem sobrescrever o anterior. Aditivo, `versao` não sobe; a migration 0019 acrescenta colunas nulas, preenche os novos campos de US a partir de `modelo`/`esforco` existentes e declara leitor 17 e escritor 19.
 - Ainda versão 1, US #130: `Maquina` ganhou `motivo_offline` (`"api_desatualizada"|"timeout"|null`), `api_cliente` (`int|null`) e `api_servidor` (`int|null`) para distinguir máquina offline por incompatibilidade de versão da API (precisa `orq upgrade`) de timeout de heartbeat. Aditivo, `versao` não sobe; a migration 0020 acrescenta colunas nulas na tabela `maquina` e declara leitor 17 e escritor 19.
-- Ainda versão 1, US #87 (Roadmap 2B): a `US` ganhou `ciclo` (`int`, começa em 1 e sobe ao reabrir de `done` com `--forcar`), `revisoes` (`[RevisaoRodada]`, `[]` quando vazio) e `telemetria` (`[EventoTelemetria]`, `[]` quando vazio). Aditivo, `versao` do snapshot não sobe. A migration 0021 acrescenta `ciclo` em `us` (`DEFAULT 1`) e cria as tabelas aditivas `revisao_rodada` e `telemetria_evento`, declarando leitor 17 e escritor 19 (um binário anterior de schema 17+ segue lendo o banco migrado e um de schema 19+ segue escrevendo nas tabelas antigas). Como `US`, `MudancaStatus` e a interface RPC ganharam novos campos e métodos, `api.Versao` subiu para 7: a compatibilidade cliente/servidor é tratada separadamente da compatibilidade de banco (`cliente_desatualizado` para cliente v6 em servidor v7, `servidor_desatualizado` para cliente v7 em servidor v6). O diário ganhou `us.revisao` e `us.telemetria`.
+- Ainda versão 1, US #87 (Roadmap 2B): a `US` ganhou `ciclo` (`int`, começa em 1 e sobe ao reabrir de `done` com `--forcar` ou ao reiniciar em `wait` em nova onda com outro limite), `revisoes` (`[RevisaoRodada]`, `[]` quando vazio) e `telemetria` (`[EventoTelemetria]`, `[]` quando vazio). Aditivo, `versao` do snapshot não sobe. A migration 0021 acrescenta `ciclo` em `us` (`DEFAULT 1`), o trigger `us_ciclo_reabrir` (que garante o avanço de `ciclo` ao sair de `done` mesmo para escritores de schema 19/20) e cria as tabelas aditivas `revisao_rodada` e `telemetria_evento`, declarando leitor 17 e escritor 19 (um binário anterior de schema 17+ segue lendo o banco migrado e um de schema 19+ segue escrevendo nas tabelas antigas). Como `US`, `MudancaStatus` e a interface RPC ganharam novos campos e métodos, `api.Versao` subiu para 7: a compatibilidade cliente/servidor é tratada separadamente da compatibilidade de banco (`cliente_desatualizado` para cliente v6 em servidor v7, `servidor_desatualizado` para cliente v7 em servidor v6). O diário ganhou `us.revisao` e `us.telemetria`.
 
 - Ainda versão 1, US #100: a `US` ganhou `espera_motivo` (texto curto ou nulo, até 200 caracteres; nulo até `orq us espera`). Aditivo, `versao` não sobe; a migration 0010 só acrescenta uma coluna nula e declara leitor 4 e escritor 5. O diário ganhou o evento `us.espera`. Sair de `wait` limpa o motivo.
 
@@ -351,14 +351,18 @@ orq snapshot --incluir-encerradas | jq '
       menor: ([.[] | select(.achados != null) | .achados.menor] | add // 0)
     })'
 
-# Quantas rodadas cada US levou até a aprovação (por projeto e período)
+# Quantas rodadas cada US levou até a aprovação (por projeto, ciclo e período)
 orq snapshot --incluir-encerradas | jq --arg proj "orq" --arg de "2026-12-01T00:00:00Z" '
-  [.coordenadores[].ondas[].us[] | select(.projeto == $proj)]
-  | map({
-      us: .chave,
-      rodadas: ([.revisoes[] | select(.registrada_em >= $de)] | length),
-      aprovada_na_rodada: ([.revisoes[] | select(.registrada_em >= $de and .resultado == "aprovada") | .rodada] | min)
-    })'
+  [.coordenadores[].ondas[].us[] | select(.projeto == $proj)
+   | .chave as $us
+   | [.revisoes[] | select(.registrada_em >= $de)]
+   | group_by(.ciclo)[]
+   | {
+       us: $us,
+       ciclo: .[0].ciclo,
+       rodadas: length,
+       aprovada_na_rodada: ([.[] | select(.resultado == "aprovada") | .rodada] | min)
+     }]'
 ```
 
 `texto`, `titulo` e `resposta` vêm de agentes e podem trazer qualquer caractere; quem desenha no terminal deve escapar controles (a CLI faz isso no modo texto).
