@@ -488,6 +488,18 @@ func TestObservadorCICenariosRessalvas96(t *testing.T) {
 				nome:  "daggerverse-sem-anuncio-verificando-concluido",
 				trace: "Running with gitlab-runner\n🔍 [Quality] Verificando: app\n✅ [Quality] OK: app\nJob succeeded\n",
 			},
+			{
+				nome:  "daggerverse-recheck-mesmo-alvo-concluido",
+				trace: "🎯 Targets para quality check: [app]\n🔍 [Quality] Verificando: app\n✅ [Quality] OK: app\n🔍 [Quality] Verificando: app\n✅ [Quality] OK: app\nJob succeeded\n",
+			},
+			{
+				nome:  "vitest-resumo-positivo",
+				trace: " Test Files  1 passed (1)\n      Tests  3 passed (3)\n   Duration  1.43s\nJob succeeded\n",
+			},
+			{
+				nome:  "vitest-resumo-positivo-com-timestamp",
+				trace: "2026-12-13T19:00:00.000000Z 00O      Tests  3 passed (3)\nJob succeeded\n",
+			},
 		}
 		for _, tc := range positivos {
 			est, ev, err := enriquecer.AnalisarTraceCheckQuality(tc.trace)
@@ -523,6 +535,13 @@ func TestObservadorCICenariosRessalvas96(t *testing.T) {
 			{"substring-livre-sem-ancora", "Running with gitlab-runner\nlog auxiliar citando [Quality] OK: app no meio da frase\nJob succeeded\n"},
 			{"daggerverse-dois-blocos-incompletos", "🎯 Targets para quality check: [app api]\n✅ [Quality] OK: app\n🎯 Targets para quality check: [app api]\n✅ [Quality] OK: api\nJob succeeded\n"},
 			{"daggerverse-sem-anuncio-verificando-incompleto", "🔍 [Quality] Verificando: app\n✅ [Quality] OK: app\n🔍 [Quality] Verificando: api\nJob succeeded\n"},
+			// Regressão B1/B2/S3 (R6): alvo fora da lista após OK, novo Verificando invalidando OK anterior e Vitest negativo.
+			{"daggerverse-alvo-fora-da-lista-apos-ok", "🎯 Targets para quality check: [app]\n✅ [Quality] OK: app\n🔍 [Quality] Verificando: api\nJob succeeded\n"},
+			{"daggerverse-ok-anterior-novo-verificando-incompleto", "🎯 Targets para quality check: [app]\n🔍 [Quality] Verificando: app\n✅ [Quality] OK: app\n🔍 [Quality] Verificando: app\nJob succeeded\n"},
+			{"daggerverse-sem-anuncio-ok-anterior-novo-verificando-incompleto", "🔍 [Quality] Verificando: app\n✅ [Quality] OK: app\n🔍 [Quality] Verificando: app\nJob succeeded\n"},
+			{"vitest-comando-ecoado-com-timestamp", "2026-12-13T19:00:00.000000Z 00O $ echo \"Tests  3 passed (3)\"\nJob succeeded\n"},
+			{"vitest-zero-passed", " Test Files  0 passed (0)\n      Tests  0 passed (0)\nJob succeeded\n"},
+			{"vitest-com-failed", "      Tests  1 failed | 2 passed (3)\nJob succeeded\n"},
 		}
 		for _, tc := range falsosB2 {
 			est, _, err := enriquecer.AnalisarTraceCheckQuality(tc.trace)

@@ -166,7 +166,7 @@ var (
 	reQualityOK        = regexp.MustCompile(`^(?:✅\s+)?\[Quality\]\s+OK:\s+(\S+)$`)
 	reMavenLinha       = regexp.MustCompile(`(?i)^(?:\[INFO\]\s+)?Tests\s+run:\s*([0-9]+),\s*Failures:\s*([0-9]+),\s*Errors:\s*([0-9]+)(?:,\s*Skipped:\s*([0-9]+))?(?:,.*)?$`)
 	reEvidenciaTerm    = regexp.MustCompile(`(?i)^(?:(?:\[INFO\]|INFO:)\s+)?(?:analysis\s+successful(?:,.*)?|analysis\s+total\s+time:\s+[0-9].*|quality\s+gate(?:\s+status)?\s*[:=]\s*(?:ok|passed|aprovad[oa]))$`)
-	reEvidenciaTestes  = regexp.MustCompile(`(?i)^(?:(?:tests?|test\s+suites):\s+[1-9][0-9]*\s+passed(?:,.*)?|=+\s+[1-9][0-9]*\s+passed(?:\s+in\s+[0-9.]+s)?\s*=+)$`)
+	reEvidenciaTestes  = regexp.MustCompile(`(?i)^(?:(?:tests?|test\s+suites):\s+[1-9][0-9]*\s+passed(?:,.*)?|tests?\s+[1-9][0-9]*\s+passed(?:\s+\|\s+[0-9]+\s+(?:skipped|todo))*\s+\([0-9]+\)|=+\s+[1-9][0-9]*\s+passed(?:\s+in\s+[0-9.]+s)?\s*=+)$`)
 	reEvidenciaGo      = regexp.MustCompile(`^(?:---\s*PASS:\s+\S+\s+\([0-9]+\.[0-9]+s\)|ok\s+\S+\s+(?:[0-9]+\.[0-9]+s|\(cached\))(?:\s.*)?)$`)
 	reRunnerLine       = regexp.MustCompile(`(?i)^(running\s+with\s+gitlab-runner|preparing\s+the\s+.*executor|preparing\s+environment|getting\s+source\s+from\s+git|executing\s+"step_script"|restoring\s+cache|saving\s+cache|uploading\s+artifacts|cleaning\s+up\s+project\s+directory|job\s+succeeded|section_start:|section_end:|using\s+docker\s+executor|pulling\s+docker\s+image|authenticated\s+with\s+image\s+registry|skipping\s+git\s+submodules|checking\s+out\s+[0-9a-f]+|fetching\s+changes)`)
 	reLinkNext         = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
@@ -319,26 +319,34 @@ func AnalisarTraceCheckQuality(trace string) (estado string, evidencia string, e
 		linhasUteis = append(linhasUteis, l)
 	}
 
-	// Template 1 — Daggerverse orchestrator com blocos independentes (B2):
+	// Template 1 — Daggerverse orchestrator com máquina de estados monotônica por alvo/bloco (B2):
 	// Cada anúncio `Targets para quality check: [...]` inicia um bloco independente; o bloco
-	// anterior precisa estar completo antes de abrir outro. Sem anúncio, todo alvo iniciado por
-	// `[Quality] Verificando: <alvo>` deve concluir com `[Quality] OK: <alvo>`.
+	// anterior precisa estar completo antes de abrir outro. Dentro de um bloco, um novo
+	// `[Quality] Verificando: <alvo>` invalida qualquer `[Quality] OK: <alvo>` anterior e exige
+	// uma conclusão `[Quality] OK: <alvo>` posterior. Qualquer inconsistência é irreversível.
 	type blocoDagger struct {
 		teveAnuncio bool
 		anunciados  []string
 		anunSet     map[string]bool
-		verificados map[string]bool
+		pendentes   map[string]bool
 		concluidos  map[string]bool
 		primeiraOK  string
 	}
 	novoBloco := func() blocoDagger {
 		return blocoDagger{
-			anunSet:     map[string]bool{},
-			verificados: map[string]bool{},
-			concluidos:  map[string]bool{},
+			anunSet:    map[string]bool{},
+			pendentes:  map[string]bool{},
+			concluidos: map[string]bool{},
 		}
 	}
 	validarBloco := func(b blocoDagger) error {
+		for alvo := range b.pendentes {
+			return &ErroHTTPCI{
+				Contexto: "trace de check-quality",
+				Codigo:   ErrRespostaInvalida,
+				Mensagem: fmt.Sprintf("bloco Dagger iniciou [Quality] Verificando para %q sem conclusão [Quality] OK posterior", alvo),
+			}
+		}
 		if b.teveAnuncio {
 			if len(b.anunciados) == 0 {
 				return &ErroHTTPCI{
@@ -354,15 +362,6 @@ func AnalisarTraceCheckQuality(trace string) (estado string, evidencia string, e
 						Codigo:   ErrRespostaInvalida,
 						Mensagem: fmt.Sprintf("bloco Dagger sem conclusão terminal [Quality] OK para o target anunciado %q", alvo),
 					}
-				}
-			}
-		}
-		for alvo := range b.verificados {
-			if !b.concluidos[alvo] {
-				return &ErroHTTPCI{
-					Contexto: "trace de check-quality",
-					Codigo:   ErrRespostaInvalida,
-					Mensagem: fmt.Sprintf("bloco Dagger iniciou [Quality] Verificando para %q sem conclusão [Quality] OK", alvo),
 				}
 			}
 		}
@@ -404,7 +403,8 @@ func AnalisarTraceCheckQuality(trace string) (estado string, evidencia string, e
 					Mensagem: fmt.Sprintf("bloco Dagger verificou target %q fora da lista anunciada", m[1]),
 				}
 			}
-			bloco.verificados[m[1]] = true
+			delete(bloco.concluidos, m[1])
+			bloco.pendentes[m[1]] = true
 			continue
 		}
 		if m := reQualityOK.FindStringSubmatch(l); len(m) == 2 {
@@ -416,6 +416,7 @@ func AnalisarTraceCheckQuality(trace string) (estado string, evidencia string, e
 					Mensagem: fmt.Sprintf("bloco Dagger concluiu target %q fora da lista anunciada", m[1]),
 				}
 			}
+			delete(bloco.pendentes, m[1])
 			bloco.concluidos[m[1]] = true
 			if bloco.primeiraOK == "" {
 				bloco.primeiraOK = l
