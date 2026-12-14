@@ -412,7 +412,7 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		// realmente legado (nenhuma coluna por papel preenchida ainda).
 		somenteLegado := atual.ModeloExecutor == nil && atual.ModeloRevisor == nil && atual.Modelo != nil
 		if m.Modelo != nil || m.Esforco != nil {
-			switch papelDoModelo(m, atual) {
+			switch papelValidacao {
 			case "implementacao":
 				if somenteLegado && ((atual.Papel != nil && *atual.Papel == "revisao") || (atual.Papel == nil && atual.Status == "rev")) {
 					novoModRev, novoEsfRev = atual.Modelo, atual.Esforco

@@ -2377,3 +2377,263 @@ func TestBloqueantesR10AutoridadeEscopoProvaEReversao(t *testing.T) {
 		}
 	})
 }
+
+// TestBloqueantesR11ProvaEscopoCicloWaitEDevolucao cobre os 4 bloqueantes e 3 sérios do parecer R10:
+// (1) primeira revisão com identificação explícita (parcial ou completa) exige vínculo e prova;
+//
+//	classe/papel da reserva validados; conferência de build paralelo não limpa divergência do revisor;
+//
+// (2) renovação de C1 não afeta C2; reserva vencida não vincula nem confere evidência;
+// (3) wait identificado com pane/identidade é recusado sem contaminar pane conferido;
+// (4) devolução exec com modelo explícito preserva modelo_executor; done sem SHA com P31 não grava
+//
+//	divergência; renovação com rodada contraditória não grava divergência; revisão direta devolvida
+//	com SHA de R1 sob contrato R2 é recusada.
+func TestBloqueantesR11ProvaEscopoCicloWaitEDevolucao(t *testing.T) {
+	ctx := context.Background()
+	sha1 := "1111111111111111111111111111111111111111"
+	sha2 := "2222222222222222222222222222222222222222"
+	famExec := "gemini"
+	papelRev := "revisao"
+	statusRev := "rev"
+	paneP31 := "w1:p31"
+	paneP32 := "w1:p32"
+	modGem := "gemini-4-neon-medium"
+	modGPT := "gpt-6.3-astra-medium"
+	esfLow := "low"
+	esfMed := "medium"
+	rod1 := 1
+	rod2 := 2
+	causaCI := "ci"
+
+	type cenR11 struct {
+		st      *central.Store
+		db      *sql.DB
+		coord   central.Coordenador
+		ondaID  int64
+		u       refs.US
+		resVig  central.Reserva
+		cR2     central.ContratoDespacho
+		avancar func(time.Duration)
+	}
+	novoBase := func(t *testing.T, conferirVig bool) cenR11 {
+		t.Helper()
+		dsn := pgteste.Novo(t)
+		st, err := central.Open(ctx, dsn)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		db, err := sql.Open("pgx", dsn)
+		if err != nil {
+			t.Fatalf("sql.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		agora := time.Date(2026, 12, 14, 19, 0, 0, 0, time.UTC)
+		st.Now = func() time.Time { return agora }
+		coord, err := st.RegistrarCoord(ctx, central.Registro{Nome: "coord-r11", Pane: "w1:p1", Projeto: "orq"})
+		if err != nil {
+			t.Fatalf("RegistrarCoord: %v", err)
+		}
+		u := refs.US{Projeto: "orq", Ref: 170}
+		o, err := st.CriarOnda(ctx, coord, central.NovaOnda{
+			Nome: "onda-r11", Titulo: "Bloqueantes R11", Ate: "mr-pronta", Ordem: "livre", US: []refs.US{u},
+		})
+		if err != nil {
+			t.Fatalf("CriarOnda: %v", err)
+		}
+		cR2 := contratoImplementacaoValido()
+		cR2.Onda = fmt.Sprint(o.ID)
+		cR2.US = u.Chave()
+		cR2.Papel = "revisao"
+		cR2.Rodada = 2
+		cR2.SHA = sha2
+		cR2.ExecutorFamilia = &famExec
+		cR2.Escolhido = &central.ModeloContrato{
+			Alias: "revisor-padrao", Harness: "codex", Modelo: modGPT, Esforco: "medium", Familia: "gpt",
+		}
+		resVig, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+			OndaID: o.ID, US: &u, Classe: central.ClasseRevisor, Papel: "revisao", ChaveIdempotente: "r11-vig",
+		})
+		if err != nil {
+			t.Fatalf("reservar vig: %v", err)
+		}
+		if conferirVig {
+			if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+				ID: resVig.ID, Geracao: resVig.Geracao, PaneID: &paneP32, StatusUS: &statusRev, Papel: &papelRev, Rodada: &rod2,
+				Contrato: &cR2, Observado: &central.IdentidadeObservada{PaneID: paneP32, Harness: "codex", Modelo: modGPT, Esforco: "medium"},
+			}); err != nil {
+				t.Fatalf("renovar vig: %v", err)
+			}
+		}
+		return cenR11{
+			st: st, db: db, coord: coord, ondaID: o.ID, u: u, resVig: resVig, cR2: cR2,
+			avancar: func(d time.Duration) { agora = agora.Add(d) },
+		}
+	}
+
+	// B1 (Item 4 do parecer R10): primeira revisão com identificação explícita (só reserva, só geração,
+	// par completo direto ou done combinado) SEM contrato/conferência prévia DEVE ser recusada!
+	t.Run("B1_primeira_revisao_identificada_exige_contrato_e_prova", func(t *testing.T) {
+		c := novoBase(t, false)
+		// Só reserva
+		if _, err := c.st.RegistrarRevisao(ctx, &c.coord, c.u, central.NovaRevisao{
+			Rodada: 2, ReservaID: &c.resVig.ID, SHA: &sha2, Resultado: "aprovada", Achados: &central.AchadosRevisao{},
+		}); err == nil || output.AsError(err).Code != "tentativa_obrigatoria" {
+			t.Fatalf("só reserva sem geração deveria falhar com tentativa_obrigatoria, veio %v", err)
+		}
+		// Só geração
+		if _, err := c.st.RegistrarRevisao(ctx, &c.coord, c.u, central.NovaRevisao{
+			Rodada: 2, Geracao: &c.resVig.Geracao, SHA: &sha2, Resultado: "aprovada", Achados: &central.AchadosRevisao{},
+		}); err == nil || output.AsError(err).Code != "tentativa_obrigatoria" {
+			t.Fatalf("só geração sem reserva deveria falhar com tentativa_obrigatoria, veio %v", err)
+		}
+		// Par completo direto sem contrato vinculado
+		if _, err := c.st.RegistrarRevisao(ctx, &c.coord, c.u, central.NovaRevisao{
+			Rodada: 2, ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao, SHA: &sha2, Resultado: "aprovada", Achados: &central.AchadosRevisao{},
+		}); err == nil || output.AsError(err).Code != "contrato_divergente" {
+			t.Fatalf("par completo direto sem contrato deveria falhar com contrato_divergente, veio %v", err)
+		}
+		// Done combinado com par completo sem contrato vinculado
+		if _, _, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao,
+		}); err == nil || output.AsError(err).Code != "contrato_divergente" {
+			t.Fatalf("done combinado com par completo sem contrato deveria falhar com contrato_divergente, veio %v", err)
+		}
+		// Escopo da reserva: vincular contrato de implementação em reserva de revisor falha com contrato_divergente!
+		cExec := contratoImplementacaoValido()
+		cExec.Onda = fmt.Sprint(c.ondaID)
+		cExec.US = c.u.Chave()
+		if _, err := c.st.RegistrarDespacho(ctx, &c.coord, c.resVig.ID, cExec, central.AlvoDespacho{Papel: "implementacao"}); err == nil || output.AsError(err).Code != "contrato_divergente" {
+			t.Fatalf("vincular contrato implementacao em reserva revisor deveria falhar com contrato_divergente, veio %v", err)
+		}
+		// Sério QAbuildconf: reserva build_pesado NÃO pode vincular contrato de revisão nem limpar divergência do revisor!
+		resBuild, err := c.st.ReservarCapacidade(ctx, &c.coord, central.PedidoReserva{
+			OndaID: c.ondaID, US: &c.u, Classe: central.ClasseBuildPesado, ChaveIdempotente: "r11-build",
+		})
+		if err != nil {
+			t.Fatalf("reservar build_pesado: %v", err)
+		}
+		if _, err := c.st.RegistrarConferenciaDespacho(ctx, &c.coord, resBuild.ID, c.cR2, central.IdentidadeObservada{
+			PaneID: paneP31, Harness: "codex", Modelo: modGPT, Esforco: "medium",
+		}); err == nil || output.AsError(err).Code != "contrato_divergente" {
+			t.Fatalf("conferir contrato de revisão em reserva build_pesado deveria falhar com contrato_divergente, veio %v", err)
+		}
+	})
+
+	// B2 (Item 1 do parecer R10): renovação de C1 NÃO pode afetar C2 após reabertura, e reserva vencida
+	// NÃO pode vincular nem conferir evidência!
+	t.Run("B2_renovacao_c1_nao_afeta_c2_e_reserva_vencida_sem_evidencia", func(t *testing.T) {
+		c := novoBase(t, true)
+		if _, alt, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao, Pane: &paneP32,
+		}); err != nil || !alt {
+			t.Fatalf("concluir C1: alt=%v err=%v", alt, err)
+		}
+		if _, alt, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, central.MudancaStatus{Status: "wait", Forcar: true}); err != nil || !alt {
+			t.Fatalf("reabrir C2: alt=%v err=%v", alt, err)
+		}
+		// Tentar renovar a reserva de C1 em C2 (com status rev e contrato original) DEVE falhar com tentativa_encerrada!
+		if _, err := c.st.RenovarReserva(ctx, &c.coord, central.PedidoRenovacao{
+			ID: c.resVig.ID, Geracao: c.resVig.Geracao, PaneID: &paneP32, StatusUS: &statusRev, Papel: &papelRev, Rodada: &rod2,
+			Contrato: &c.cR2, Observado: &central.IdentidadeObservada{PaneID: paneP32, Harness: "codex", Modelo: modGPT, Esforco: "medium"},
+		}); err == nil || output.AsError(err).Code != "tentativa_encerrada" {
+			t.Fatalf("renovar reserva de C1 em C2 deveria falhar com tentativa_encerrada, veio %v", err)
+		}
+		// US deve permanecer em wait (C2 intocado).
+		oVer, _ := c.st.VerOnda(ctx, c.ondaID)
+		if oVer.US[0].Status != "wait" || oVer.US[0].Ciclo != 2 {
+			t.Fatalf("C2 deveria permanecer em wait após renovação de C1 recusada, veio status=%q ciclo=%d", oVer.US[0].Status, oVer.US[0].Ciclo)
+		}
+		// Sério: reserva vencida NÃO pode vincular nem conferir evidência!
+		cVenc := novoBase(t, false)
+		cVenc.avancar(20 * time.Minute)
+		if _, err := cVenc.st.RegistrarDespacho(ctx, &cVenc.coord, cVenc.resVig.ID, cVenc.cR2, central.AlvoDespacho{}); err == nil || output.AsError(err).Code != central.CodigoReservaExpirada {
+			t.Fatalf("RegistrarDespacho em reserva vencida deveria falhar com reserva_expirada, veio %v", err)
+		}
+		if _, err := cVenc.st.RegistrarConferenciaDespacho(ctx, &cVenc.coord, cVenc.resVig.ID, cVenc.cR2, central.IdentidadeObservada{
+			PaneID: paneP32, Harness: "codex", Modelo: modGPT, Esforco: "low",
+		}); err == nil || output.AsError(err).Code != central.CodigoReservaExpirada {
+			t.Fatalf("RegistrarConferenciaDespacho em reserva vencida deveria falhar com reserva_expirada, veio %v", err)
+		}
+	})
+
+	// B3 (Item 2 do parecer R10): wait identificado com --pane w1:p31 é recusado sem contaminar pane conferido!
+	t.Run("B3_wait_identificado_preserva_pane_conferido", func(t *testing.T) {
+		c := novoBase(t, true)
+		if _, _, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, central.MudancaStatus{
+			Status: "wait", ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao, Pane: &paneP31,
+		}); err == nil || output.AsError(err).Code != "uso" {
+			t.Fatalf("wait identificado com --pane divergente deveria falhar com uso, veio %v", err)
+		}
+		// Done vigente omitindo --pane continua herdando P32 e concluindo!
+		if _, alt, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao,
+		}); err != nil || !alt {
+			t.Fatalf("done vigente após wait identificado recusado deveria passar herdando P32, veio alt=%v err=%v", alt, err)
+		}
+	})
+
+	// B4 (Item 3 do parecer R10): devolução exec com modelo explícito preserva modelo_executor;
+	// done sem SHA com P31 não grava divergência; renovação com rodada contraditória não grava divergência;
+	// revisão direta devolvida com SHA de R1 sob contrato R2 é recusada!
+	t.Run("B4_devolucao_preserva_executor_e_escopo_antes_de_divergencia", func(t *testing.T) {
+		c := novoBase(t, true)
+		if _, err := c.db.ExecContext(ctx, `UPDATE us SET modelo_executor = $1, esforco_executor = $2, modelo_revisor = $3, esforco_revisor = $4 WHERE projeto = 'orq' AND ref = 170`,
+			modGem, esfMed, modGPT, esfMed); err != nil {
+			t.Fatalf("seed modelos: %v", err)
+		}
+		// 1. Devolução exec com modelo explícito GPT (revisor) e papel omitido NÃO pode sobrescrever modelo_executor (Gemini)!
+		uExec, alt, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, central.MudancaStatus{
+			Status: "exec", Rodada: &rod2, SHA: &sha2, CausaRetorno: &causaCI,
+			Achados: &central.AchadosRevisao{Bloqueante: 1}, Modelo: &modGPT,
+			ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao, Pane: &paneP32,
+		})
+		if err != nil || !alt || uExec.Status != "exec" {
+			t.Fatalf("devolução exec com modelo explícito do revisor deveria passar: us=%+v alt=%v err=%v", uExec, alt, err)
+		}
+		if uExec.ModeloExecutor == nil || *uExec.ModeloExecutor != modGem {
+			t.Fatalf("modelo_executor deveria permanecer %q após devolução, veio %v", modGem, uExec.ModeloExecutor)
+		}
+
+		// 2. nosha: done com P31 e SHA ausente falha com contrato_divergente SEM gravar divergência!
+		cNoSHA := novoBase(t, true)
+		if _, _, err := cNoSHA.st.AtualizarStatus(ctx, &cNoSHA.coord, cNoSHA.u, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, Achados: &central.AchadosRevisao{},
+			ReservaID: &cNoSHA.resVig.ID, Geracao: &cNoSHA.resVig.Geracao, Pane: &paneP31,
+		}); err == nil || output.AsError(err).Code != "contrato_divergente" {
+			t.Fatalf("done combinado sem SHA com P31 deveria falhar com contrato_divergente, veio %v", err)
+		}
+		var divNoSHA bool
+		_ = cNoSHA.db.QueryRowContext(ctx, `SELECT divergencia FROM despacho_controle WHERE reserva_id = $1`, cNoSHA.resVig.ID).Scan(&divNoSHA)
+		if divNoSHA {
+			t.Fatalf("done combinado sem SHA NÃO deveria persistir divergencia=true!")
+		}
+
+		// 3. norod: renovação com contrato R2, rodada pedida 1 e esforço low falha com contrato_divergente SEM gravar divergência!
+		cNoRod := novoBase(t, false)
+		if _, err := cNoRod.st.RenovarReserva(ctx, &cNoRod.coord, central.PedidoRenovacao{
+			ID: cNoRod.resVig.ID, Geracao: cNoRod.resVig.Geracao, PaneID: &paneP32, StatusUS: &statusRev, Papel: &papelRev, Rodada: &rod1,
+			Contrato: &cNoRod.cR2, Observado: &central.IdentidadeObservada{PaneID: paneP32, Harness: "codex", Modelo: modGPT, Esforco: esfLow},
+		}); err == nil || output.AsError(err).Code != "contrato_divergente" {
+			t.Fatalf("renovação com contrato R2 e rodada pedida 1 deveria falhar com contrato_divergente, veio %v", err)
+		}
+		var nCtrl int
+		_ = cNoRod.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM despacho_controle WHERE reserva_id = $1`, cNoRod.resVig.ID).Scan(&nCtrl)
+		if nCtrl != 0 {
+			t.Fatalf("renovação recusada por rodada contraditória NÃO deveria gravar despacho_controle, encontrou %d", nCtrl)
+		}
+
+		// 4. directsha: revisão direta devolvida com SHA de R1 sob contrato R2 (sha2) falha com contrato_divergente!
+		cDir := novoBase(t, true)
+		if _, err := cDir.st.RegistrarRevisao(ctx, &cDir.coord, cDir.u, central.NovaRevisao{
+			Rodada: 2, ReservaID: &cDir.resVig.ID, Geracao: &cDir.resVig.Geracao, Pane: &paneP32,
+			SHA: &sha1, Resultado: "devolvida", CausaRetorno: &causaCI, Achados: &central.AchadosRevisao{Bloqueante: 1},
+		}); err == nil || output.AsError(err).Code != "contrato_divergente" {
+			t.Fatalf("revisão direta devolvida com sha1 sob contrato R2 (sha2) deveria falhar com contrato_divergente, veio %v", err)
+		}
+	})
+}

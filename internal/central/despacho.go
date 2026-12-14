@@ -497,16 +497,18 @@ func (s *Store) RegistrarDespacho(ctx context.Context, coord *Coordenador, reser
 			projeto    string
 			ref        int
 			estado     string
+			classe     string
+			venceEm    string
 			papelRes   sql.NullString
 			ateOnda    string
 			cicloAtual int
 		)
 		err := tx.QueryRowContext(ctx, `
-			SELECT r.geracao, r.onda_id, r.projeto, r.ref, r.estado, r.papel, o.autorizacao_ate, u.ciclo
+			SELECT r.geracao, r.onda_id, r.projeto, r.ref, r.estado, r.classe, r.vence_em, r.papel, o.autorizacao_ate, u.ciclo
 			FROM reserva r
 			JOIN onda o ON o.id = r.onda_id
 			JOIN us u ON u.projeto = r.projeto AND u.ref = r.ref
-			WHERE r.id = ?`, reservaID).Scan(&geracao, &ondaID, &projeto, &ref, &estado, &papelRes, &ateOnda, &cicloAtual)
+			WHERE r.id = ?`, reservaID).Scan(&geracao, &ondaID, &projeto, &ref, &estado, &classe, &venceEm, &papelRes, &ateOnda, &cicloAtual)
 		if semLinha(err) {
 			return naoEncontrado(fmt.Sprintf("reserva %d não encontrada", reservaID), "liste reservas com orq reserva listar")
 		}
@@ -518,6 +520,9 @@ func (s *Store) RegistrarDespacho(ctx context.Context, coord *Coordenador, reser
 		}
 		if estado != ReservaAtiva {
 			return erroContrato("reserva_inativa", fmt.Sprintf("reserva %d está %s", reservaID, estado), "crie uma reserva ativa antes de vincular o contrato")
+		}
+		if venceEm <= s.Now().UTC().Format(time.RFC3339) {
+			return conflito(CodigoReservaExpirada, fmt.Sprintf("reserva %d venceu em %s e não pode vincular contrato", reservaID, venceEm), "reconcilie o pane e obtenha uma nova reserva")
 		}
 
 		// Confronta campos explícitos do alvo com os dados autoritativos da reserva/onda antes de completar os ausentes.
@@ -553,6 +558,9 @@ func (s *Store) RegistrarDespacho(ctx context.Context, coord *Coordenador, reser
 
 		val, err := ValidarContratoDespacho(c, alvo)
 		if err != nil {
+			return err
+		}
+		if err := validarClasseEPapelReserva(reservaID, classe, papelRes.String, val.Papel); err != nil {
 			return err
 		}
 
@@ -629,6 +637,26 @@ func (s *Store) RegistrarDespacho(ctx context.Context, coord *Coordenador, reser
 	return out, err
 }
 
+// validarClasseEPapelReserva garante que o papel do contrato é compatível com a classe e o papel da reserva.
+func validarClasseEPapelReserva(reservaID int64, classe, papelReserva, papelContrato string) error {
+	switch classe {
+	case ClasseRevisor:
+		if papelContrato != "revisao" {
+			return erroContrato("contrato_divergente", fmt.Sprintf("reserva %d de classe %q não aceita contrato de papel %q", reservaID, classe, papelContrato), "use uma reserva de classe compatível com o papel")
+		}
+	case ClasseExecutor:
+		if papelContrato != "implementacao" && papelContrato != "planejamento" {
+			return erroContrato("contrato_divergente", fmt.Sprintf("reserva %d de classe %q não aceita contrato de papel %q", reservaID, classe, papelContrato), "use uma reserva de classe compatível com o papel")
+		}
+	case ClasseBuildPesado:
+		return erroContrato("contrato_divergente", fmt.Sprintf("reserva %d de classe %q não autoriza contrato de despacho de papel %q", reservaID, classe, papelContrato), "use uma reserva de executor ou revisor")
+	}
+	if strings.TrimSpace(papelReserva) != "" && strings.TrimSpace(papelReserva) != papelContrato {
+		return erroContrato("contrato_divergente", fmt.Sprintf("papel %q do contrato diverge do papel %q da reserva %d", papelContrato, papelReserva, reservaID), "use uma reserva do mesmo papel do contrato")
+	}
+	return nil
+}
+
 // conferirDespachoTx executa a conferência de identidade e modelo dentro de uma transação já aberta.
 // Retorna (res, errNegocio, errDB). Quando errNegocio é uma divergência de identidade/modelo/pane,
 // a divergência já fica gravada em despacho_controle e no diário, e errDB é nil para que o chamador
@@ -640,7 +668,7 @@ func (s *Store) conferirDespachoTx(
 	reservaID, geracao, ondaID int64,
 	projeto string,
 	ref, cicloAtual int,
-	paneVinculado, ateOnda string,
+	classeRes, papelRes, paneVinculado, ateOnda string,
 	c ContratoDespacho,
 	obs IdentidadeObservada,
 ) (ResultadoConferenciaModelo, error, error) {
@@ -653,14 +681,24 @@ func (s *Store) conferirDespachoTx(
 	if err != nil {
 		return ResultadoConferenciaModelo{}, nil, err
 	}
+	if err := validarClasseEPapelReserva(reservaID, classeRes, papelRes, val.Papel); err != nil {
+		return ResultadoConferenciaModelo{}, nil, err
+	}
 
 	if err := s.verificarRodadaDisponivelParaDespachoTx(ctx, tx, projeto, ref, cicloAtual, val.Papel, val.Rodada, reservaID); err != nil {
 		return ResultadoConferenciaModelo{}, nil, err
 	}
 
-	// Se a reserva já possui contrato persistido, a conferência DEVE corresponder ao contrato persistido!
+	// Se a reserva já possui contrato persistido, confere primeiro o ciclo/onda de origem e depois o contrato!
 	var paneAnterior string
 	if existente, errExist := lerControleDespachoTx(ctx, tx, reservaID); errExist == nil {
+		if existente.Ciclo != cicloAtual || existente.OndaID != ondaID {
+			return ResultadoConferenciaModelo{}, nil, erroContrato(
+				"tentativa_encerrada",
+				fmt.Sprintf("reserva %d pertence ao ciclo %d (onda %d), não ao ciclo atual %d (onda %d)", reservaID, existente.Ciclo, existente.OndaID, cicloAtual, ondaID),
+				"libere a reserva do ciclo anterior e obtenha uma nova reserva no ciclo atual",
+			)
+		}
 		mesmoContrato := existente.Papel == val.Papel &&
 			existente.Rodada == val.Rodada &&
 			strings.EqualFold(existente.SHA, val.SHA) &&
@@ -739,13 +777,15 @@ func (s *Store) conferirDespachoTx(
 		return ResultadoConferenciaModelo{}, nil, err
 	}
 
-	// Conferência positiva reconcilia divergências pendentes anteriores da mesma US.
+	// Conferência positiva reconcilia divergências pendentes anteriores APENAS da mesma onda, ciclo e papel
+	// (evita que uma conferência paralela de outro papel/classe limpe divergência do revisor).
 	if !res.Divergencia {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE despacho_controle
 			SET resolvido_em = ?, atualizado_em = ?
-			WHERE projeto = ? AND ref = ? AND divergencia = TRUE AND resolvido_em IS NULL`,
-			agora, agora, projeto, ref); err != nil {
+			WHERE projeto = ? AND ref = ? AND onda_id = ? AND ciclo = ? AND papel = ?
+			  AND divergencia = TRUE AND resolvido_em IS NULL`,
+			agora, agora, projeto, ref, ondaID, cicloAtual, val.Papel); err != nil {
 			return ResultadoConferenciaModelo{}, nil, err
 		}
 	}
@@ -800,16 +840,19 @@ func (s *Store) RegistrarConferenciaDespacho(ctx context.Context, coord *Coorden
 			projeto    string
 			ref        int
 			estado     string
+			classe     string
+			venceEm    string
+			papelRes   sql.NullString
 			paneRes    sql.NullString
 			ateOnda    string
 			cicloAtual int
 		)
 		err := tx.QueryRowContext(ctx, `
-			SELECT r.geracao, r.onda_id, r.projeto, r.ref, r.estado, r.pane_id, o.autorizacao_ate, u.ciclo
+			SELECT r.geracao, r.onda_id, r.projeto, r.ref, r.estado, r.classe, r.vence_em, r.papel, r.pane_id, o.autorizacao_ate, u.ciclo
 			FROM reserva r
 			JOIN onda o ON o.id = r.onda_id
 			JOIN us u ON u.projeto = r.projeto AND u.ref = r.ref
-			WHERE r.id = ?`, reservaID).Scan(&geracao, &ondaID, &projeto, &ref, &estado, &paneRes, &ateOnda, &cicloAtual)
+			WHERE r.id = ?`, reservaID).Scan(&geracao, &ondaID, &projeto, &ref, &estado, &classe, &venceEm, &papelRes, &paneRes, &ateOnda, &cicloAtual)
 		if semLinha(err) {
 			return naoEncontrado(fmt.Sprintf("reserva %d não encontrada", reservaID), "liste reservas com orq reserva listar")
 		}
@@ -822,8 +865,11 @@ func (s *Store) RegistrarConferenciaDespacho(ctx context.Context, coord *Coorden
 		if estado != ReservaAtiva {
 			return erroContrato("reserva_inativa", fmt.Sprintf("reserva %d está %s", reservaID, estado), "crie uma reserva ativa antes de conferir o modelo")
 		}
+		if venceEm <= s.Now().UTC().Format(time.RFC3339) {
+			return conflito(CodigoReservaExpirada, fmt.Sprintf("reserva %d venceu em %s e não pode produzir conferência", reservaID, venceEm), "reconcilie o pane e obtenha uma nova reserva")
+		}
 		var errTx error
-		res, errConf, errTx = s.conferirDespachoTx(ctx, tx, coord, reservaID, geracao, ondaID, projeto, ref, cicloAtual, paneRes.String, ateOnda, c, obs)
+		res, errConf, errTx = s.conferirDespachoTx(ctx, tx, coord, reservaID, geracao, ondaID, projeto, ref, cicloAtual, classe, papelRes.String, paneRes.String, ateOnda, c, obs)
 		return errTx
 	})
 	if errDB != nil {
@@ -1194,30 +1240,24 @@ func (s *Store) verificarEntregaRevisao(
 		)
 	}
 
-	if !temControleRev {
-		return modelo, esforco, familia, nil
-	}
-
-	// Sob controle 2E de revisão, TODOS os resultados (aprovada, devolvida, bloqueada, falhou)
-	// devem identificar a tentativa produtora (--reserva e --geracao).
+	// Sob controle 2E OU quando há identificação explícita de tentativa (--reserva/--geracao),
+	// TODOS os resultados (inclusive na primeira revisão) exigem o par completo, contrato vinculado
+	// e coerência de escopo/SHA!
 	if reservaID == nil || geracao == nil {
 		return modelo, esforco, familia, erroContrato(
 			"tentativa_obrigatoria",
-			fmt.Sprintf("entrega da rodada %d (%s) sob controle de despacho exige identificar a tentativa produtora (--reserva e --geracao)", rodada, resultado),
+			fmt.Sprintf("entrega da rodada %d (%s) exige identificar o par completo da tentativa produtora (--reserva e --geracao)", rodada, resultado),
 			fmt.Sprintf("informe --reserva %d --geracao %d (e --pane se aplicável), ou registre primeiro com `orq us revisao ... --reserva %d --geracao %d` e conclua com `orq us status ... done`", resAtivaID, resAtivaGen, resAtivaID, resAtivaGen),
 		)
 	}
 
 	dc, errRes := lerControleDespachoTx(ctx, q, resAtivaID)
 	if semLinha(errRes) {
-		if resultado == "aprovada" {
-			return modelo, esforco, familia, erroContrato(
-				"contrato_divergente",
-				fmt.Sprintf("reserva ativa de revisão %d sem contrato vinculado para aprovar rodada %d", resAtivaID, rodada),
-				"valide e confira o contrato de revisão na reserva ativa antes de aprovar",
-			)
-		}
-		return modelo, esforco, familia, nil
+		return modelo, esforco, familia, erroContrato(
+			"contrato_divergente",
+			fmt.Sprintf("reserva ativa de revisão %d sem contrato vinculado para registrar rodada %d (%s)", resAtivaID, rodada, resultado),
+			"valide e confira o contrato de revisão na reserva ativa antes de entregar o resultado",
+		)
 	}
 	if errRes != nil {
 		return modelo, esforco, familia, errRes
@@ -1242,6 +1282,15 @@ func (s *Store) verificarEntregaRevisao(
 			"tentativa_encerrada",
 			fmt.Sprintf("entrega da rodada %d (ciclo %d) diverge da tentativa vigente na reserva %d (rodada %d, ciclo %d)", rodada, ciclo, resAtivaID, dc.Rodada, dc.Ciclo),
 			"registre a entrega apenas na rodada vigente ou use --corrigir-historico para rodada já encerrada",
+		)
+	}
+	// Confronta SHA contra dc.SHA em TODOS os resultados controlados quando informado (e obrigatório em aprovada).
+	if strings.TrimSpace(dc.SHA) != "" && sha != nil && strings.TrimSpace(*sha) != "" &&
+		!strings.EqualFold(strings.TrimSpace(*sha), strings.TrimSpace(dc.SHA)) {
+		return modelo, esforco, familia, erroContrato(
+			"contrato_divergente",
+			fmt.Sprintf("entrega da rodada %d (%s) com SHA %q diverge do SHA %q conferido no contrato de revisão", rodada, resultado, strings.TrimSpace(*sha), dc.SHA),
+			"entregue apenas o SHA conferido no contrato da rodada atual",
 		)
 	}
 	if resultado != "aprovada" {
@@ -1401,7 +1450,7 @@ func (s *Store) verificarConferenciaReservaTx(
 	coord *Coordenador,
 	reservaID, geracao, ondaID int64,
 	projeto string,
-	ref int,
+	ref, cicloAtual int,
 	paneEfetivo string,
 	papel *string,
 	rodada *int,
@@ -1416,6 +1465,13 @@ func (s *Store) verificarConferenciaReservaTx(
 	}
 	if err != nil {
 		return nil, false, err
+	}
+	if dc.Ciclo != cicloAtual || dc.OndaID != ondaID {
+		return erroContrato(
+			"tentativa_encerrada",
+			fmt.Sprintf("reserva %d pertence ao ciclo %d (onda %d), não ao ciclo atual %d (onda %d)", reservaID, dc.Ciclo, dc.OndaID, cicloAtual, ondaID),
+			"libere a reserva do ciclo anterior e obtenha uma nova reserva no ciclo atual",
+		), false, nil
 	}
 	if dc.Divergencia {
 		if !exigeConferido && strings.TrimSpace(paneEfetivo) == "" {
@@ -1692,6 +1748,12 @@ func (s *Store) classificarEResolverTentativaStatusTx(
 
 		// Tentativa produtora válida, vigente e autorizada no ciclo/onda atuais!
 		if m.Status == "wait" {
+			if m.Pane != nil || m.Papel != nil || m.Rodada != nil || m.Modelo != nil || m.Esforco != nil {
+				return 0, efeitoStatusNormal, uso(
+					"transição para wait sob controle de despacho não pode alterar pane, papel, rodada, modelo ou esforço conferidos da tentativa",
+					"use `orq us status <ref> wait` sem flags de identidade para preservar o pane conferido",
+				), false, nil
+			}
 			return ativoID, efeitoStatusNormal, nil, false, nil
 		}
 		if err := s.verificarBloqueioDivergenciaUS(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
@@ -1767,9 +1829,14 @@ func (s *Store) validarIdentidadeContraControleStatusTx(
 	if rodadaEfetiva != nil && *rodadaEfetiva > 0 && *rodadaEfetiva != dc.Rodada {
 		return erroContrato("contrato_divergente", fmt.Sprintf("rodada %d em us status (%s) diverge da rodada conferida %d na reserva %d", *rodadaEfetiva, statusDestino, dc.Rodada, resID), "use a rodada do contrato conferido"), false, nil
 	}
-	if temRevisao && shaEntrega != nil && strings.TrimSpace(*shaEntrega) != "" && strings.TrimSpace(dc.SHA) != "" &&
-		!strings.EqualFold(strings.TrimSpace(*shaEntrega), strings.TrimSpace(dc.SHA)) {
-		return erroContrato("contrato_divergente", fmt.Sprintf("SHA %q na entrega diverge do SHA %q conferido na reserva %d", strings.TrimSpace(*shaEntrega), dc.SHA, resID), "entregue apenas o SHA conferido no contrato"), false, nil
+	if temRevisao && strings.TrimSpace(dc.SHA) != "" {
+		shaStr := ""
+		if shaEntrega != nil {
+			shaStr = strings.TrimSpace(*shaEntrega)
+		}
+		if (statusDestino == "done" && shaStr == "") || (shaStr != "" && !strings.EqualFold(shaStr, strings.TrimSpace(dc.SHA))) {
+			return erroContrato("contrato_divergente", fmt.Sprintf("SHA %q na entrega diverge do SHA %q conferido na reserva %d", shaStr, dc.SHA, resID), "entregue apenas o SHA conferido no contrato"), false, nil
+		}
 	}
 
 	// 2. Identidade efetiva (geração, pane, modelo, família, esforço) da tentativa correspondente.

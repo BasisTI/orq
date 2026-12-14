@@ -553,6 +553,17 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "status", "1", "done", "--rodada", "2", "--sha", sha1, "--achados", "0", "--reserva", fmt.Sprint(resRevR2.ID), "--geracao", fmt.Sprint(resRevR2.Geracao), "--pane", "w1:p30")); code != "contrato_divergente" {
 		t.Fatalf("escopo contraditório (sha1 + p30) deveria falhar com contrato_divergente sem gravar divergência, veio %q", code)
 	}
+	// Regressões R11 (CLI/RPC): wait identificado com pane divergente, done sem SHA com P30 e
+	// devolvida direta com SHA de R1 sob contrato R2 DEVEM falhar sem gravar divergência nem bloquear resRevR2!
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "status", "1", "wait", "--reserva", fmt.Sprint(resRevR2.ID), "--geracao", fmt.Sprint(resRevR2.Geracao), "--pane", "w1:p30")); code != "uso" {
+		t.Fatalf("wait identificado com --pane divergente deveria falhar com uso, veio %q", code)
+	}
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "status", "1", "done", "--rodada", "2", "--achados", "0", "--reserva", fmt.Sprint(resRevR2.ID), "--geracao", fmt.Sprint(resRevR2.Geracao), "--pane", "w1:p30")); code != "contrato_divergente" {
+		t.Fatalf("done combinado sem SHA com pane divergente deveria falhar com contrato_divergente sem gravar divergência, veio %q", code)
+	}
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "2", "--reserva", fmt.Sprint(resRevR2.ID), "--geracao", fmt.Sprint(resRevR2.Geracao), "--pane", "w1:p31", "--resultado", "devolvida", "--sha", sha1, "--causa-retorno", "ci", "--achados", "bloqueante=1")); code != "contrato_divergente" {
+		t.Fatalf("devolvida direta com sha1 sob contrato R2 deveria falhar com contrato_divergente, veio %q", code)
+	}
 	// Regressão R8 (Menor 1 CLI/RPC): --corrigir-historico em R1 não pode trocar produtor para resRevR2!
 	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "1", "--resultado", "devolvida", "--sha", sha1, "--causa-retorno", "ci", "--achados", "menor=1", "--reserva", fmt.Sprint(resRevR2.ID), "--geracao", fmt.Sprint(resRevR2.Geracao), "--corrigir-historico")); code != "uso" {
 		t.Fatalf("--corrigir-historico tentando trocar produtor de R1 por R2 deveria falhar com uso, veio %q", code)

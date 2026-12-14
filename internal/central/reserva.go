@@ -1214,17 +1214,25 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 		if paneEfetivo == nil {
 			paneEfetivo = r.PaneID
 		}
+		var cicloAtual int
+		if err := tx.QueryRowContext(ctx, `SELECT ciclo FROM us WHERE projeto = ? AND ref = ?`, r.Projeto, r.Ref).Scan(&cicloAtual); err != nil {
+			return err
+		}
 		// Conferência atômica na mesma transação quando contrato e identidade são enviados juntos.
 		if p.Contrato != nil && p.Observado != nil {
+			// Valida escopo (papel e rodada) contra o contrato ANTES de gravar observação/divergência!
+			if p.Papel != nil && strings.TrimSpace(*p.Papel) != "" && strings.TrimSpace(p.Contrato.Papel) != "" &&
+				strings.TrimSpace(*p.Papel) != strings.TrimSpace(p.Contrato.Papel) {
+				return erroContrato("contrato_divergente", fmt.Sprintf("papel %q na renovação diverge do papel %q do contrato", *p.Papel, p.Contrato.Papel), "informe o mesmo papel do contrato")
+			}
+			if p.Rodada != nil && *p.Rodada > 0 && p.Contrato.Rodada > 0 && *p.Rodada != p.Contrato.Rodada {
+				return erroContrato("contrato_divergente", fmt.Sprintf("rodada %d na renovação diverge da rodada %d do contrato", *p.Rodada, p.Contrato.Rodada), "informe a mesma rodada do contrato")
+			}
 			obs := *p.Observado
 			if strings.TrimSpace(obs.PaneID) == "" && paneEfetivo != nil {
 				obs.PaneID = *paneEfetivo
 			}
-			var cicloAtual int
-			if err := tx.QueryRowContext(ctx, `SELECT ciclo FROM us WHERE projeto = ? AND ref = ?`, r.Projeto, r.Ref).Scan(&cicloAtual); err != nil {
-				return err
-			}
-			_, errNeg, errTx := s.conferirDespachoTx(ctx, tx, coord, r.ID, r.Geracao, r.OndaID, r.Projeto, r.Ref, cicloAtual, derefStr(paneEfetivo), est.autorizacaoAte, *p.Contrato, obs)
+			_, errNeg, errTx := s.conferirDespachoTx(ctx, tx, coord, r.ID, r.Geracao, r.OndaID, r.Projeto, r.Ref, cicloAtual, r.Classe, derefStr(r.Papel), derefStr(paneEfetivo), est.autorizacaoAte, *p.Contrato, obs)
 			if errTx != nil {
 				return errTx
 			}
@@ -1246,7 +1254,7 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 			if err := s.verificarBloqueioDivergenciaUS(ctx, tx, r.Projeto, r.Ref); err != nil {
 				return err
 			}
-			errNeg, persistiuDiv, errTx := s.verificarConferenciaReservaTx(ctx, tx, coord, r.ID, r.Geracao, r.OndaID, r.Projeto, r.Ref, paneEfetivoStr, p.Papel, p.Rodada, true)
+			errNeg, persistiuDiv, errTx := s.verificarConferenciaReservaTx(ctx, tx, coord, r.ID, r.Geracao, r.OndaID, r.Projeto, r.Ref, cicloAtual, paneEfetivoStr, p.Papel, p.Rodada, true)
 			if errTx != nil {
 				return errTx
 			}
@@ -1259,7 +1267,7 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 				return errNeg
 			}
 		} else {
-			errNeg, persistiuDiv, errTx := s.verificarConferenciaReservaTx(ctx, tx, coord, r.ID, r.Geracao, r.OndaID, r.Projeto, r.Ref, paneEfetivoStr, p.Papel, p.Rodada, false)
+			errNeg, persistiuDiv, errTx := s.verificarConferenciaReservaTx(ctx, tx, coord, r.ID, r.Geracao, r.OndaID, r.Projeto, r.Ref, cicloAtual, paneEfetivoStr, p.Papel, p.Rodada, false)
 			if errTx != nil {
 				return errTx
 			}
