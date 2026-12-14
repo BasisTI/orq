@@ -1904,3 +1904,125 @@ func TestObservadorCIRegressoesR10(t *testing.T) {
 		}
 	})
 }
+
+// Regressão B1 (R11): regra conservadora para check-runs simultâneos/independentes no GitHub
+// (mesmo app e suíte com external_id distintos, iguais sobrepostos, ausentes sem prova temporal,
+// em curso, dois verdes permutados e retry sequencial legítimo).
+func TestObservadorCIRegressoesR11(t *testing.T) {
+	ctx := context.Background()
+
+	type cenario struct {
+		nome             string
+		mrIID            int
+		resp1            string
+		resp2            string
+		esperadoEstado   string
+		esperadoSinais   int
+		esperadoJobIDSig int64
+	}
+	casos := []cenario{
+		{
+			nome:             "external_id-distinto-sobreposto-501-falho-502-verde",
+			mrIID:            101,
+			resp1:            `{"total_count":2,"check_runs":[{"id":501,"name":"unit","status":"completed","conclusion":"failure","external_id":"linux","started_at":"2026-12-13T10:00:00Z","completed_at":"2026-12-13T10:05:00Z","app":{"id":20},"check_suite":{"id":1020}},{"id":502,"name":"unit","status":"completed","conclusion":"success","external_id":"windows","started_at":"2026-12-13T10:00:01Z","completed_at":"2026-12-13T10:02:00Z","app":{"id":20},"check_suite":{"id":1020}}]}`,
+			esperadoEstado:   central.EstadoAceiteReprovada,
+			esperadoSinais:   1,
+			esperadoJobIDSig: 501,
+		},
+		{
+			nome:           "external_id-distinto-501-em-curso-502-verde",
+			mrIID:          102,
+			resp1:          `{"total_count":2,"check_runs":[{"id":501,"name":"unit","status":"in_progress","external_id":"linux","started_at":"2026-12-13T10:00:00Z","app":{"id":20},"check_suite":{"id":1020}},{"id":502,"name":"unit","status":"completed","conclusion":"success","external_id":"windows","started_at":"2026-12-13T10:00:01Z","completed_at":"2026-12-13T10:02:00Z","app":{"id":20},"check_suite":{"id":1020}}]}`,
+			esperadoEstado: central.EstadoAceitePendente,
+			esperadoSinais: 0,
+		},
+		{
+			nome:             "mesmo-external_id-sobreposto-501-falho-502-verde",
+			mrIID:            103,
+			resp1:            `{"total_count":2,"check_runs":[{"id":501,"name":"unit","status":"completed","conclusion":"failure","external_id":"linux","started_at":"2026-12-13T10:00:00Z","completed_at":"2026-12-13T10:05:00Z","app":{"id":20},"check_suite":{"id":1020}},{"id":502,"name":"unit","status":"completed","conclusion":"success","external_id":"linux","started_at":"2026-12-13T10:00:01Z","completed_at":"2026-12-13T10:02:00Z","app":{"id":20},"check_suite":{"id":1020}}]}`,
+			esperadoEstado:   central.EstadoAceiteReprovada,
+			esperadoSinais:   1,
+			esperadoJobIDSig: 501,
+		},
+		{
+			nome:             "ausente-external_id-sem-timestamps-sem-prova-substituicao",
+			mrIID:            104,
+			resp1:            `{"total_count":2,"check_runs":[{"id":501,"name":"unit","status":"completed","conclusion":"failure","app":{"id":20},"check_suite":{"id":1020}},{"id":502,"name":"unit","status":"completed","conclusion":"success","app":{"id":20},"check_suite":{"id":1020}}]}`,
+			esperadoEstado:   central.EstadoAceiteReprovada,
+			esperadoSinais:   1,
+			esperadoJobIDSig: 501,
+		},
+		{
+			nome:           "dois-verdes-simultaneos-com-permutacao-aceita",
+			mrIID:          105,
+			resp1:          `{"total_count":2,"check_runs":[{"id":501,"name":"unit","status":"completed","conclusion":"success","external_id":"linux","started_at":"2026-12-13T10:00:00Z","completed_at":"2026-12-13T10:02:00Z","app":{"id":20},"check_suite":{"id":1020}},{"id":502,"name":"unit","status":"completed","conclusion":"success","external_id":"windows","started_at":"2026-12-13T10:00:01Z","completed_at":"2026-12-13T10:02:00Z","app":{"id":20},"check_suite":{"id":1020}}]}`,
+			resp2:          `{"total_count":2,"check_runs":[{"id":502,"name":"unit","status":"completed","conclusion":"success","external_id":"windows","started_at":"2026-12-13T10:00:01Z","completed_at":"2026-12-13T10:02:00Z","app":{"id":20},"check_suite":{"id":1020}},{"id":501,"name":"unit","status":"completed","conclusion":"success","external_id":"linux","started_at":"2026-12-13T10:00:00Z","completed_at":"2026-12-13T10:02:00Z","app":{"id":20},"check_suite":{"id":1020}}]}`,
+			esperadoEstado: central.EstadoAceiteAceita,
+			esperadoSinais: 0,
+		},
+		{
+			nome:           "retry-sequencial-legitimo-mesmo-external_id-aceita",
+			mrIID:          106,
+			resp1:          `{"total_count":2,"check_runs":[{"id":501,"name":"unit","status":"completed","conclusion":"failure","external_id":"linux","started_at":"2026-12-13T10:00:00Z","completed_at":"2026-12-13T10:02:00Z","app":{"id":20},"check_suite":{"id":1020}},{"id":502,"name":"unit","status":"completed","conclusion":"success","external_id":"linux","started_at":"2026-12-13T10:03:00Z","completed_at":"2026-12-13T10:05:00Z","app":{"id":20},"check_suite":{"id":1020}}]}`,
+			esperadoEstado: central.EstadoAceiteAceita,
+			esperadoSinais: 0,
+		},
+	}
+
+	for _, tc := range casos {
+		t.Run(tc.nome, func(t *testing.T) {
+			st := abrirStoreCI(t)
+			mrURL := fmt.Sprintf("https://github.com/BasisTI/app/pull/%d", tc.mrIID)
+			sha := fmt.Sprintf("1111%04d1111%04d1111%04d1111%04d1111%04d", tc.mrIID, tc.mrIID, tc.mrIID, tc.mrIID, tc.mrIID)
+			_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{
+				MRURL:            mrURL,
+				Assinante:        "a",
+				JobsObrigatorios: "unit",
+			})
+
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, fmt.Sprintf("/pulls/%d", tc.mrIID)) {
+					fmt.Fprintf(w, `{"number":%d,"html_url":"%s","head":{"sha":"%s"}}`, tc.mrIID, mrURL, sha)
+					return
+				}
+				if calls.Add(1) > 1 && tc.resp2 != "" {
+					w.Write([]byte(tc.resp2))
+					return
+				}
+				w.Write([]byte(tc.resp1))
+			}))
+			defer srv.Close()
+
+			var entregues []central.AvisoCI
+			obs1 := &enriquecer.ObservadorCI{
+				St:       st,
+				Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+				Entregar: func(_ context.Context, av central.AvisoCI) error { entregues = append(entregues, av); return nil },
+			}
+			if err := obs1.Ciclo(ctx); err != nil {
+				t.Fatalf("Ciclo 1: %v", err)
+			}
+			// Recria observador e executa 2º ciclo para validar estabilidade e ausência de duplicação.
+			obs2 := &enriquecer.ObservadorCI{
+				St:       st,
+				Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+				Entregar: func(_ context.Context, av central.AvisoCI) error { entregues = append(entregues, av); return nil },
+			}
+			if err := obs2.Ciclo(ctx); err != nil {
+				t.Fatalf("Ciclo 2: %v", err)
+			}
+			met, _ := st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{Forja: central.ForjaGitHub, MRIID: tc.mrIID})
+			if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != tc.esperadoEstado {
+				t.Fatalf("%s: esperado estado %q, veio %+v", tc.nome, tc.esperadoEstado, met.Observacoes)
+			}
+			sinais, _ := st.ListarSinaisCI(ctx, central.FiltroSinaisCI{Forja: central.ForjaGitHub, MRIID: tc.mrIID})
+			if len(sinais) != tc.esperadoSinais || len(entregues) != tc.esperadoSinais {
+				t.Fatalf("%s: esperado %d sinal/entrega, veio sinais=%d entregas=%d", tc.nome, tc.esperadoSinais, len(sinais), len(entregues))
+			}
+			if tc.esperadoJobIDSig > 0 && sinais[0].JobID != tc.esperadoJobIDSig {
+				t.Fatalf("%s: esperado sinal para job_id=%d, veio %d", tc.nome, tc.esperadoJobIDSig, sinais[0].JobID)
+			}
+		})
+	}
+}

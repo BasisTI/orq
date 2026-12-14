@@ -33,35 +33,122 @@ func chaveDeJob(j JobCI) chaveJobCI {
 }
 
 // ResumirTentativasAtivas agrupa jobs de forma estruturada por (nome literal, produtor/suite),
-// ordenando por ID e devolvendo a tentativa mais recente de cada par, numerada 1-based.
-// Homônimos de produtores ou suites distintos permanecem separados (B2).
+// ordenando por ID e devolvendo a tentativa mais recente de cada par (padrão GitLab).
 func ResumirTentativasAtivas(jobs []JobCI) []TentativaAtivaCI {
-	porChave := map[chaveJobCI][]JobCI{}
-	for _, j := range jobs {
-		chave := chaveDeJob(j)
-		porChave[chave] = append(porChave[chave], j)
+	return ResumirTentativasAtivasForja(central.ForjaGitLab, jobs)
+}
+
+// checkSubstituiAnteriorGitHub aplica a regra conservadora para o GitHub: como a API de check-runs
+// não possui campo `retried`, um check-run `novo` só substitui `anterior` na mesma listagem quando
+// há prova positiva de substituição sequencial:
+//  1. mesmo nome literal, mesmo produtor/suite e mesmo external_id;
+//  2. `novo.ID > anterior.ID`;
+//  3. `anterior` já está em estado terminal (nunca em curso);
+//  4. ambos possuem timestamps RFC 3339 válidos e `novo.StartedAt >= anterior.FinishedAt` (sem sobreposição).
+//
+// Nunca deduz retry apenas por ID crescente; execuções simultâneas, sobrepostas, em curso ou sem
+// prova temporal de substituição permanecem independentes no conjunto ativo (B1 R11).
+func checkSubstituiAnteriorGitHub(anterior, novo JobCI) bool {
+	if novo.ID <= anterior.ID {
+		return false
 	}
-	chaves := make([]chaveJobCI, 0, len(porChave))
-	for c := range porChave {
-		chaves = append(chaves, c)
+	if chaveDeJob(anterior) != chaveDeJob(novo) || anterior.ExternalID != novo.ExternalID {
+		return false
 	}
-	sort.Slice(chaves, func(i, j int) bool {
-		if chaves[i].Nome != chaves[j].Nome {
-			return chaves[i].Nome < chaves[j].Nome
+	if JobStatusAtivoCI(anterior.Status) {
+		return false
+	}
+	if anterior.FinishedAt == nil || *anterior.FinishedAt == "" || novo.StartedAt == nil || *novo.StartedAt == "" {
+		return false
+	}
+	tFimAnt, errAnt := time.Parse(time.RFC3339, *anterior.FinishedAt)
+	tIniNovo, errNovo := time.Parse(time.RFC3339, *novo.StartedAt)
+	if errAnt != nil || errNovo != nil {
+		return false
+	}
+	return !tIniNovo.Before(tFimAnt)
+}
+
+// ResumirTentativasAtivasForja consolida as tentativas ativas respeitando a semântica de cada forja:
+//   - GitLab: agrupa por (nome literal, produtor), ordenando por ID.
+//   - GitHub: preserva todos os check-runs independentes, agrupando em cadeia sequencial apenas quando
+//     há prova positiva de substituição (checkSubstituiAnteriorGitHub).
+func ResumirTentativasAtivasForja(forja string, jobs []JobCI) []TentativaAtivaCI {
+	if forja != central.ForjaGitHub {
+		porChave := map[chaveJobCI][]JobCI{}
+		for _, j := range jobs {
+			chave := chaveDeJob(j)
+			porChave[chave] = append(porChave[chave], j)
 		}
-		return chaves[i].Produtor < chaves[j].Produtor
-	})
-	out := make([]TentativaAtivaCI, 0, len(chaves))
-	for _, c := range chaves {
-		lista := porChave[c]
-		sort.Slice(lista, func(i, j int) bool { return lista[i].ID < lista[j].ID })
-		ultimo := lista[len(lista)-1]
+		chaves := make([]chaveJobCI, 0, len(porChave))
+		for c := range porChave {
+			chaves = append(chaves, c)
+		}
+		sort.Slice(chaves, func(i, j int) bool {
+			if chaves[i].Nome != chaves[j].Nome {
+				return chaves[i].Nome < chaves[j].Nome
+			}
+			return chaves[i].Produtor < chaves[j].Produtor
+		})
+		out := make([]TentativaAtivaCI, 0, len(chaves))
+		for _, c := range chaves {
+			lista := porChave[c]
+			sort.Slice(lista, func(i, j int) bool { return lista[i].ID < lista[j].ID })
+			ultimo := lista[len(lista)-1]
+			out = append(out, TentativaAtivaCI{
+				Job:             ultimo,
+				Tentativa:       len(lista),
+				TotalTentativas: len(lista),
+			})
+		}
+		return out
+	}
+
+	// GitHub: ordena por ID para construir cadeias sequenciais apenas onde há prova de substituição.
+	ordenados := make([]JobCI, len(jobs))
+	copy(ordenados, jobs)
+	sort.Slice(ordenados, func(i, j int) bool { return ordenados[i].ID < ordenados[j].ID })
+
+	var cadeias [][]JobCI
+	for _, j := range ordenados {
+		encaixou := -1
+		for idx := range cadeias {
+			ult := cadeias[idx][len(cadeias[idx])-1]
+			if checkSubstituiAnteriorGitHub(ult, j) {
+				encaixou = idx
+				break
+			}
+		}
+		if encaixou >= 0 {
+			cadeias[encaixou] = append(cadeias[encaixou], j)
+		} else {
+			cadeias = append(cadeias, []JobCI{j})
+		}
+	}
+
+	out := make([]TentativaAtivaCI, 0, len(cadeias))
+	for _, cad := range cadeias {
+		ultimo := cad[len(cad)-1]
 		out = append(out, TentativaAtivaCI{
 			Job:             ultimo,
-			Tentativa:       len(lista),
-			TotalTentativas: len(lista),
+			Tentativa:       len(cad),
+			TotalTentativas: len(cad),
 		})
 	}
+	// Ordenação determinística invariante a permutações na resposta JSON.
+	sort.Slice(out, func(i, j int) bool {
+		cI, cJ := chaveDeJob(out[i].Job), chaveDeJob(out[j].Job)
+		if cI.Nome != cJ.Nome {
+			return cI.Nome < cJ.Nome
+		}
+		if cI.Produtor != cJ.Produtor {
+			return cI.Produtor < cJ.Produtor
+		}
+		if out[i].Job.ExternalID != out[j].Job.ExternalID {
+			return out[i].Job.ExternalID < out[j].Job.ExternalID
+		}
+		return out[i].Job.ID < out[j].Job.ID
+	})
 	return out
 }
 
@@ -320,7 +407,7 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 		obsBase.PipelineIniciadaEm = menorInicioJobs(jobs)
 	}
 
-	ativas := ResumirTentativasAtivas(jobs)
+	ativas := ResumirTentativasAtivasForja(alvo.Forja, jobs)
 
 	// No GitHub, o status consolidado da "pipeline" do commit deriva dos check-runs ativos.
 	if alvo.Forja == central.ForjaGitHub {
@@ -534,22 +621,31 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 		_, _ = o.St.RegistrarObservacaoCI(ctx, obsBase)
 		return res, err
 	}
-	ativasConf := ResumirTentativasAtivas(jobsConf)
+	ativasConf := ResumirTentativasAtivasForja(alvo.Forja, jobsConf)
 	res.temJobAtivo = temJobObrigatorioAtivo(ativasConf)
-	porChave := map[chaveJobCI]TentativaAtivaCI{}
+	porID := map[int64]TentativaAtivaCI{}
+	porChave := map[chaveJobCI][]TentativaAtivaCI{}
 	for _, a := range ativasConf {
-		porChave[chaveDeJob(a.Job)] = a
+		porID[a.Job.ID] = a
+		chave := chaveDeJob(a.Job)
+		porChave[chave] = append(porChave[chave], a)
 	}
 
 	for _, c := range candidatas {
 		chave := chaveDeJob(c.Job)
-		atual, existe := porChave[chave]
-		if !existe {
-			// Confirmação devolveu lista sem o job (ex.: resposta vazia []): incerto -> suspende, NÃO cancela (S2).
+		atual, existeID := porID[c.Job.ID]
+		if !existeID {
+			listaChave := porChave[chave]
+			if len(listaChave) == 0 {
+				// Confirmação devolveu lista sem o job (ex.: resposta vazia []): incerto -> suspende, NÃO cancela (S2).
+				continue
+			}
+			// O ID candidato não aparece mais na confirmação, mas o mesmo (nome, produtor) tem outra tentativa ativa -> substituído.
+			res.substituidoOuResolvido[chave] = true
 			continue
 		}
-		if atual.Job.ID != c.Job.ID || atual.Job.Status != "failed" || atual.Job.AllowFailure || atual.Job.Retried || FalhaTransitoriaCI(atual.Job.FailureReason) {
-			// Evidência positiva de retry, resolução, opcional ou falha transitória explícita -> pode cancelar pendente.
+		if atual.Job.Status != "failed" || atual.Job.AllowFailure || atual.Job.Retried || FalhaTransitoriaCI(atual.Job.FailureReason) {
+			// Evidência positiva de resolução, opcional ou falha transitória explícita -> pode cancelar pendente.
 			res.substituidoOuResolvido[chave] = true
 			continue
 		}
@@ -678,7 +774,7 @@ func (o *ObservadorCI) avaliarAceite(
 				_, _ = o.St.RegistrarObservacaoCI(ctx, obsBase)
 				return err
 			}
-			ativasConf := ResumirTentativasAtivas(jobsConf)
+			ativasConf := ResumirTentativasAtivasForja(alvo.Forja, jobsConf)
 			if pend, motivo := verificarFalhasPersistidasResolvidas(ativasConf, falhasPersistidas); pend {
 				obsBase.EstadoAceite = central.EstadoAceitePendente
 				_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
@@ -812,7 +908,7 @@ func (o *ObservadorCI) avaliarAceite(
 			_, _ = o.St.RegistrarObservacaoCI(ctx, obsBase)
 			return err
 		}
-		ativasConf := ResumirTentativasAtivas(jobsConf)
+		ativasConf := ResumirTentativasAtivasForja(alvo.Forja, jobsConf)
 		if pend, motivo := verificarFalhasPersistidasResolvidas(ativasConf, falhasPersistidas); pend {
 			obsBase.EstadoAceite = central.EstadoAceitePendente
 			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
@@ -914,29 +1010,38 @@ func (o *ObservadorCI) falhasObrigatoriasPersistidas(
 
 // verificarFalhasPersistidasResolvidas exige que toda falha obrigatória já confirmada possua uma
 // tentativa posterior (ID > idFalhado) do MESMO (nome literal, produtor/suite) presente e concluída
-// com êxito na listagem atual (B1/B2).
+// com êxito na listagem atual, e que nenhuma outra execução simultânea desse mesmo (nome, produtor)
+// esteja falhada, ativa ou com ID <= idFalhado (B1/B2).
 func verificarFalhasPersistidasResolvidas(ativas []TentativaAtivaCI, falhas map[chaveJobCI]int64) (pendente bool, motivo string) {
 	if len(falhas) == 0 {
 		return false, ""
 	}
-	porChave := map[chaveJobCI]TentativaAtivaCI{}
+	porChave := map[chaveJobCI][]TentativaAtivaCI{}
 	for _, a := range ativas {
-		porChave[chaveDeJob(a.Job)] = a
+		chave := chaveDeJob(a.Job)
+		porChave[chave] = append(porChave[chave], a)
 	}
 	for chaveFalha, idFalhado := range falhas {
-		atual, ok := porChave[chaveFalha]
-		if !ok {
+		lista := porChave[chaveFalha]
+		if len(lista) == 0 {
 			return false, fmt.Sprintf("inconsistência: falha obrigatória confirmada do job %q (produtor %q, id %d) ausente ou com produtor distinto na listagem", chaveFalha.Nome, chaveFalha.Produtor, idFalhado)
 		}
-		if atual.Job.ID <= idFalhado {
-			return false, fmt.Sprintf("inconsistência: falha obrigatória confirmada do job %q (produtor %q, id %d) sem tentativa posterior concluída (atual id %d)", chaveFalha.Nome, chaveFalha.Produtor, idFalhado, atual.Job.ID)
+		temPosteriorOK := false
+		for _, atual := range lista {
+			if JobStatusAtivoCI(atual.Job.Status) {
+				pendente = true
+				continue
+			}
+			if atual.Job.ID <= idFalhado {
+				return false, fmt.Sprintf("inconsistência: falha obrigatória confirmada do job %q (produtor %q, id %d) sem substituição comprovada (presente id %d)", chaveFalha.Nome, chaveFalha.Produtor, idFalhado, atual.Job.ID)
+			}
+			if atual.Job.Status != "success" || atual.Job.Retried {
+				return false, fmt.Sprintf("inconsistência: tentativa posterior do job %q (produtor %q, id %d) não concluiu com êxito (%q)", chaveFalha.Nome, chaveFalha.Produtor, atual.Job.ID, atual.Job.Status)
+			}
+			temPosteriorOK = true
 		}
-		if JobStatusAtivoCI(atual.Job.Status) {
-			pendente = true
-			continue
-		}
-		if atual.Job.Status != "success" || atual.Job.Retried {
-			return false, fmt.Sprintf("inconsistência: tentativa posterior do job %q (produtor %q, id %d) não concluiu com êxito (%q)", chaveFalha.Nome, chaveFalha.Produtor, atual.Job.ID, atual.Job.Status)
+		if !pendente && !temPosteriorOK {
+			return false, fmt.Sprintf("inconsistência: falha obrigatória confirmada do job %q (produtor %q, id %d) sem tentativa posterior concluída com êxito", chaveFalha.Nome, chaveFalha.Produtor, idFalhado)
 		}
 	}
 	return pendente, ""
