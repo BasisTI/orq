@@ -1,0 +1,70 @@
+# Atualização coordenada e reversão (servidor, CLI, plugin e daemon)
+
+Roteiro operacional para viradas de versão do `orq` que sobem `api.Versao` (US #144 / Roadmap 2E).
+
+## Por que uma migration aditiva não resolve compatibilidade RPC
+
+O `orq` separa duas compatibilidades:
+
+1. **Banco de dados (schema):** migrations aditivas declaram `-- orq:leitor-minimo` e `-- orq:escritor-minimo`. Por exemplo, as migrations `0021`, `0022` e `0023` mantêm `leitor-minimo 17` e `escritor-minimo 19`: um `orq servidor` anterior (ex.: schema 22 / API 8 ou schema 23 / API 9) continua abrindo e escrevendo no banco migrado sem corromper nem apagar eventos anteriores.
+2. **RPC HTTP (`X-Orq-Api`):** `api.ConferirVersao` exige igualdade exata entre a versão de API do cliente e a do servidor (`DisallowUnknownFields`), impedindo que campos novos sejam descartados em silêncio. Quando há divergência:
+   - cliente mais velho que o servidor recebe HTTP 409 `cliente_desatualizado`;
+   - cliente mais novo que o servidor recebe HTTP 409 `servidor_desatualizado`.
+   Em ambos os casos, a operação é bloqueada **antes** de qualquer escrita e **nenhum evento anterior é apagado**.
+
+Consequência prática: atualizar apenas o servidor (ou apenas a CLI/daemon) interrompe as chamadas RPC da ponta desatualizada até que ambos estejam na mesma `api.Versao`.
+
+## Matriz de referência (2C → 2D → 2E)
+
+| Etapa | `api.Versao` | `Schema()` | `leitor-minimo` / `escritor-minimo` | Observação |
+|---|---|---|---|---|
+| 2C (US #142) | 8 | 22 | 17 / 19 | Reservas de capacidade |
+| 2D (US #143) | 9 | 23 | 17 / 19 | Observação e aviso antecipado de CI |
+| 2E (US #144) | 10 | 23 | 17 / 19 | Métricas integradas (`espera_ci_s`, P50/P90, lacunas) e validação de despacho |
+
+## Sequência de atualização coordenada
+
+Execute em janela curta sem despachos em andamento:
+
+1. **Pré-voo (antes da virada):**
+   - Anotar versões atuais (`orq version`, `GET /api/v1/versao`, tag de imagem do `orq servidor`).
+   - Confirmar que não há reservas críticas no meio de uma transição (`orq reserva listar`).
+   - Guardar snapshot de conferência (`orq snapshot --incluir-encerradas > antes.json`).
+2. **Banco e `orq servidor`:**
+   - Publicar a nova imagem (`ghcr.io/basisti/orq:production-AAAA.MM.DD.N`) e atualizar o deployment do `orq servidor`.
+   - Ao subir, o `orq servidor` aplica migrations aditivas pendentes sob trava de escrita em uma transação única.
+   - Validar `GET /saude` (`ok`) e `GET /api/v1/versao` (confirmando `api`, `schema` e `banco`).
+   - Durante o intervalo entre o passo 2 e o passo 3, clientes antigos recebem `cliente_desatualizado` sem perder eventos.
+3. **CLI, plugin do Herdr e `orq daemon` (em cada máquina):**
+   - Rodar `orq upgrade` (ou `orq upgrade --ref <tag|commit>`).
+   - O `orq upgrade` atualiza o binário do `go install` e o plugin do Herdr (`herdr plugin install`), sincroniza links estáveis, para o daemon antigo (guardando backup `orq-anterior`), sobe o daemon novo e confere a versão contra o `orq servidor`.
+   - Se o daemon novo falhar ao subir, o `orq upgrade` restaura automaticamente o daemon anterior e retorna `upgrade_incompleto`.
+4. **TUIs abertas:**
+   - Reabrir qualquer `orq tui` listado em `tuis_para_reabrir`.
+5. **Validação pós-virada:**
+   - Conferir `orq version`, `orq doctor`, `orq snapshot`, `orq metricas` e `orq reserva listar`.
+   - Conferir que eventos históricos (diário, revisões, telemetria, reservas e observações de CI) permanecem íntegros.
+
+## Reversão (rollback)
+
+Caso a versão nova precise ser revertida após a virada:
+
+1. **Reverter `orq servidor`:**
+   - Voltar a imagem/binário do `orq servidor` para a tag/commit anterior (ex.: API 9/schema 23 ou API 8/schema 22).
+   - Não é necessário desfazer migrations aditivas quando `leitor-minimo` e `escritor-minimo` continuam compatíveis com o binário anterior (schema 22 e 23 aceitam leitura 17+ e escrita 19+).
+   - Conferir `GET /saude` e `GET /api/v1/versao`.
+2. **Reverter CLI, plugin e daemon em cada máquina:**
+   - Rodar `orq upgrade --ref <commit-ou-tag-anterior>` (ou restaurar o binário/plugin anterior e reiniciar `orq daemon --detach`).
+   - Reabrir TUIs abertas.
+3. **Validação pós-reversão:**
+   - Conferir que `GET /api/v1/versao` e `orq version` reportam a mesma `api.Versao`.
+   - Conferir que `orq snapshot` e `orq diario` preservam integralmente os eventos gravados antes e durante a janela (nenhum evento apagado).
+   - Validar uma operação de escrita na versão revertida (ex.: criar reserva ou atualizar status) para comprovar que o banco aceita escrita normalmente.
+
+## Verificação em ambiente descartável
+
+Os testes automatizados em `internal/api/compat_2e_test.go` e `internal/cli/integracao_2e_test.go` exercitam em Postgres e servidores descartáveis:
+
+- bloqueio por incompatibilidade RPC (`cliente_desatualizado` e `servidor_desatualizado`) preservando todos os eventos anteriores;
+- atualização coordenada de servidor, cliente e daemon;
+- reversão do servidor para schema/API anterior contra o mesmo banco migrado sem perda de eventos.

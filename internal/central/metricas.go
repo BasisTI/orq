@@ -3,6 +3,7 @@ package central
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -73,12 +74,65 @@ type MetricaCiclo struct {
 	Eventos                int    `json:"eventos"`
 	FilaS                  *int64 `json:"fila_s"`
 	ExecucaoS              *int64 `json:"execucao_s"`
+	EsperaCIS              *int64 `json:"espera_ci_s"`
 	RevisaoS               *int64 `json:"revisao_s"`
 	BloqueioS              *int64 `json:"bloqueio_s"`
 	RespostaS              *int64 `json:"resposta_s"`
 	PosRespostaAteRetomada *int64 `json:"pos_resposta_ate_retomada_s"`
 	CaminhoCriticoS        *int64 `json:"caminho_critico_s"`
 	BloqueiosEmAberto      int    `json:"bloqueios_em_aberto"`
+}
+
+// PercentisSegundos agrega amostras em segundos com P50 e P90 (método nearest-rank).
+// Sem amostras, P50S e P90S ficam nulos (nunca inventados).
+type PercentisSegundos struct {
+	Amostras int    `json:"amostras"`
+	P50S     *int64 `json:"p50_s"`
+	P90S     *int64 `json:"p90_s"`
+}
+
+// LacunasMetricas explicita ausências de dados no recorte consultado.
+type LacunasMetricas struct {
+	CiclosSemDespacho       int `json:"ciclos_sem_despacho"`
+	CiclosSemEsperaCI       int `json:"ciclos_sem_espera_ci"`
+	CiclosSemRevisao        int `json:"ciclos_sem_revisao"`
+	CiclosSemCaminhoCritico int `json:"ciclos_sem_caminho_critico"`
+	RevisoesSemAchados      int `json:"revisoes_sem_achados"`
+	RevisoesSemCausaRetorno int `json:"revisoes_sem_causa_retorno"`
+}
+
+// ResumoMetricas resume tempos (P50/P90), causas de retorno e lacunas do recorte.
+type ResumoMetricas struct {
+	TotalCiclos      int               `json:"total_ciclos"`
+	TotalUS          int               `json:"total_us"`
+	TempoAteDespacho PercentisSegundos `json:"tempo_ate_despacho"`
+	EsperaCI         PercentisSegundos `json:"espera_ci"`
+	Revisao          PercentisSegundos `json:"revisao"`
+	Ciclo            PercentisSegundos `json:"ciclo"`
+	CausasRetorno    map[string]int    `json:"causas_retorno"`
+	Lacunas          LacunasMetricas   `json:"lacunas"`
+}
+
+// DeltaPercentis compara percentis entre o recorte atual e a linha de base.
+// Delta é atual - base (negativo indica redução); fica nulo quando qualquer lado não tem amostra.
+type DeltaPercentis struct {
+	Atual    PercentisSegundos `json:"atual"`
+	Base     PercentisSegundos `json:"base"`
+	DeltaP50 *int64            `json:"delta_p50_s"`
+	DeltaP90 *int64            `json:"delta_p90_s"`
+}
+
+// ComparacaoMetricas compara dois relatórios (ex.: onda atual vs linha de base de dezembro)
+// pelo mesmo recorte, preservando lacunas sem atribuir economia a esperas sobrepostas.
+type ComparacaoMetricas struct {
+	OndaAtual        int64          `json:"onda_atual,omitempty"`
+	OndaBase         int64          `json:"onda_base,omitempty"`
+	Atual            ResumoMetricas `json:"atual"`
+	Base             ResumoMetricas `json:"base"`
+	TempoAteDespacho DeltaPercentis `json:"tempo_ate_despacho"`
+	EsperaCI         DeltaPercentis `json:"espera_ci"`
+	Revisao          DeltaPercentis `json:"revisao"`
+	Ciclo            DeltaPercentis `json:"ciclo"`
 }
 
 // RelatorioMetricas é o retorno de ConsultarMetricas.
@@ -88,6 +142,7 @@ type RelatorioMetricas struct {
 	PorProjeto []MetricaProjeto   `json:"por_projeto"`
 	USRodadas  []MetricaUSRodadas `json:"us_rodadas"`
 	Ciclos     []MetricaCiclo     `json:"ciclos"`
+	Resumo     ResumoMetricas     `json:"resumo"`
 }
 
 func parseLimitePeriodo(nome, s string, fimDoDia bool) (string, error) {
@@ -126,6 +181,14 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		Ciclos:     []MetricaCiclo{},
 	}
 	var telEventos []EventoTelemetria
+	type obsIntervalo struct {
+		projeto string
+		ref     int
+		ciclo   int
+		inicio  time.Time
+		fim     time.Time
+	}
+	var ciObs []obsIntervalo
 	type chaveCiclo struct {
 		projeto string
 		ref     int
@@ -272,10 +335,100 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		if err := trows.Close(); err != nil {
 			return err
 		}
-		return trows.Err()
+		if err := trows.Err(); err != nil {
+			return err
+		}
+
+		// 3. Observações de CI vinculadas às US do recorte (via ci_assinatura ou mr), respeitando dono e filtros.
+		// Quando filtrado por modelo/família, restringe às US presentes nas revisões/telemetria filtradas.
+		var wCI []string
+		var aCI []any
+		if f.Projeto != "" {
+			wCI, aCI = append(wCI, "u.projeto = ?"), append(aCI, f.Projeto)
+		}
+		if de != "" {
+			wCI, aCI = append(wCI, "COALESCE(ci.pipeline_criada_em, ci.primeira_observacao_em) >= ?"), append(aCI, de)
+		}
+		if ate != "" {
+			wCI, aCI = append(wCI, "COALESCE(ci.pipeline_criada_em, ci.primeira_observacao_em) <= ?"), append(aCI, ate)
+		}
+		if f.OndaID != 0 {
+			wCI, aCI = append(wCI, "COALESCE(a.onda_id, u.onda_id) = ?"), append(aCI, f.OndaID)
+		}
+		if alvoUS != nil {
+			wCI, aCI = append(wCI, "u.projeto = ? AND u.ref = ?"), append(aCI, alvoUS.Projeto, alvoUS.Ref)
+		}
+		qCI := `SELECT DISTINCT ci.id, u.projeto, u.ref, u.ciclo,
+			COALESCE(ci.pipeline_criada_em, ci.primeira_observacao_em),
+			COALESCE(ci.pipeline_finalizada_em, ci.termino_em, '')
+			FROM ci_observacao ci
+			LEFT JOIN ci_assinatura a ON a.dono_id = ci.dono_id AND a.maquina_id = ci.maquina_id
+				AND a.forja = ci.forja AND a.instancia = ci.instancia
+				AND a.projeto = ci.projeto AND a.mr_iid = ci.mr_iid
+				AND a.us_projeto IS NOT NULL AND a.us_ref IS NOT NULL
+			LEFT JOIN mr m ON m.url = ci.mr_url
+			JOIN us u ON u.projeto = COALESCE(a.us_projeto, m.projeto) AND u.ref = COALESCE(a.us_ref, m.ref)
+			JOIN onda o ON o.id = u.onda_id
+			WHERE 1=1` + filtroDono
+		argsCI := append(append([]any{}, argsDono...), aCI...)
+		if len(wCI) > 0 {
+			qCI += " AND " + strings.Join(wCI, " AND ")
+		}
+		qCI += " ORDER BY u.projeto, u.ref, ci.id"
+		ciRows, err := tx.QueryContext(ctx, qCI, argsCI...)
+		if err != nil {
+			return err
+		}
+		var permitidas map[string]bool
+		if f.Modelo != "" || f.Familia != "" {
+			permitidas = map[string]bool{}
+			for _, r := range out.Revisoes {
+				permitidas[r.US] = true
+			}
+			for _, e := range telEventos {
+				permitidas[e.US] = true
+			}
+		}
+		for ciRows.Next() {
+			var id int64
+			var proj, iniStr, fimStr string
+			var ref, ciclo int
+			if err := ciRows.Scan(&id, &proj, &ref, &ciclo, &iniStr, &fimStr); err != nil {
+				ciRows.Close()
+				return err
+			}
+			if fimStr == "" {
+				continue
+			}
+			if permitidas != nil && !permitidas[refs.US{Projeto: proj, Ref: ref}.Chave()] {
+				continue
+			}
+			tIni, err1 := time.Parse(time.RFC3339, iniStr)
+			tFim, err2 := time.Parse(time.RFC3339, fimStr)
+			if err1 != nil || err2 != nil || tFim.Before(tIni) {
+				continue
+			}
+			ciObs = append(ciObs, obsIntervalo{
+				projeto: proj,
+				ref:     ref,
+				ciclo:   ciclo,
+				inicio:  tIni.UTC(),
+				fim:     tFim.UTC(),
+			})
+		}
+		if err := ciRows.Close(); err != nil {
+			return err
+		}
+		return ciRows.Err()
 	})
 	if err != nil {
 		return RelatorioMetricas{}, err
+	}
+
+	ciPorCiclo := map[chaveCicloMetrica][]intervalo{}
+	for _, o := range ciObs {
+		k := chaveCicloMetrica{o.projeto, o.ref, o.ciclo}
+		ciPorCiclo[k] = append(ciPorCiclo[k], intervalo{inicio: o.inicio, fim: o.fim})
 	}
 
 	out.PorModelo = agregarPorModelo(out.Revisoes)
@@ -283,8 +436,15 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 	out.USRodadas = agregarUSRodadas(out.Revisoes, func(projeto string, ref, ciclo int) []RevisaoRodada {
 		return historicoCiclo[chaveCiclo{projeto, ref, ciclo}]
 	})
-	out.Ciclos = calcularMetricasCiclos(telEventos)
+	out.Ciclos = calcularMetricasCiclos(telEventos, ciPorCiclo)
+	out.Resumo = resumirMetricas(out.Revisoes, out.Ciclos)
 	return out, nil
+}
+
+type chaveCicloMetrica struct {
+	projeto string
+	ref     int
+	ciclo   int
 }
 
 func strVal(p *string) string {
@@ -515,20 +675,31 @@ func instanteEvento(e EventoTelemetria) (time.Time, bool) {
 	return t.UTC(), true
 }
 
-func calcularMetricasCiclos(evs []EventoTelemetria) []MetricaCiclo {
-	type chave struct {
-		projeto string
-		ref     int
-		ciclo   int
+func ehCausaCI(causa *string) bool {
+	if causa == nil {
+		return false
 	}
-	grupos := map[chave][]EventoTelemetria{}
-	var ordem []chave
+	c := strings.ToLower(strings.TrimSpace(*causa))
+	return c == "ci" || strings.HasPrefix(c, "ci:") || strings.HasPrefix(c, "ci_")
+}
+
+func calcularMetricasCiclos(evs []EventoTelemetria, ciPorCiclo map[chaveCicloMetrica][]intervalo) []MetricaCiclo {
+	grupos := map[chaveCicloMetrica][]EventoTelemetria{}
+	vistos := map[chaveCicloMetrica]bool{}
+	var ordem []chaveCicloMetrica
 	for _, e := range evs {
-		k := chave{e.Projeto, e.Ref, e.Ciclo}
-		if _, ok := grupos[k]; !ok {
+		k := chaveCicloMetrica{e.Projeto, e.Ref, e.Ciclo}
+		if !vistos[k] {
+			vistos[k] = true
 			ordem = append(ordem, k)
 		}
 		grupos[k] = append(grupos[k], e)
+	}
+	for k := range ciPorCiclo {
+		if !vistos[k] {
+			vistos[k] = true
+			ordem = append(ordem, k)
+		}
 	}
 	sort.Slice(ordem, func(i, j int) bool {
 		if ordem[i].projeto != ordem[j].projeto {
@@ -541,12 +712,12 @@ func calcularMetricasCiclos(evs []EventoTelemetria) []MetricaCiclo {
 	})
 	out := make([]MetricaCiclo, 0, len(ordem))
 	for _, k := range ordem {
-		out = append(out, calcularMetricaUmCiclo(k.projeto, k.ref, k.ciclo, grupos[k]))
+		out = append(out, calcularMetricaUmCiclo(k.projeto, k.ref, k.ciclo, grupos[k], ciPorCiclo[k]))
 	}
 	return out
 }
 
-func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetria) MetricaCiclo {
+func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetria, ciObs []intervalo) MetricaCiclo {
 	type evTempo struct {
 		e EventoTelemetria
 		t time.Time
@@ -572,7 +743,13 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 		Eventos: len(evs),
 	}
 
-	var ivFila, ivExec, ivRev, ivBloq, ivResp, ivPosResp, ivCrit []intervalo
+	var ivFila, ivExec, ivCI, ivRev, ivBloq, ivResp, ivPosResp, ivCrit []intervalo
+	for _, iv := range ciObs {
+		if !iv.fim.Before(iv.inicio) {
+			ivCI = append(ivCI, iv)
+			ivCrit = append(ivCrit, iv)
+		}
+	}
 
 	// Fila: primeiro elegivel até o primeiro despacho posterior.
 	var tElegivel *time.Time
@@ -592,6 +769,7 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 	type aberto struct {
 		rodada int
 		ref    string
+		causa  *string
 		t      time.Time
 		respT  *time.Time
 	}
@@ -655,7 +833,7 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 				revAbertas = append(revAbertas[:idx], revAbertas[idx+1:]...)
 			}
 		case "bloqueio":
-			bloqAbertos = append(bloqAbertos, aberto{ref: refDe(x.e), t: x.t})
+			bloqAbertos = append(bloqAbertos, aberto{ref: refDe(x.e), causa: x.e.Causa, t: x.t})
 		case "resposta":
 			// Resposta registra o tempo até responder, mas NÃO encerra o bloqueio (retomada é separada).
 			rf := refDe(x.e)
@@ -689,6 +867,9 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 				iv := intervalo{inicio: a.t, fim: x.t}
 				ivBloq = append(ivBloq, iv)
 				ivCrit = append(ivCrit, iv)
+				if ehCausaCI(a.causa) || ehCausaCI(x.e.Causa) {
+					ivCI = append(ivCI, iv)
+				}
 				if a.respT != nil && !x.t.Before(*a.respT) {
 					ivPosResp = append(ivPosResp, intervalo{inicio: *a.respT, fim: x.t})
 				}
@@ -699,6 +880,7 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 
 	mc.FilaS = uniaoIntervalos(ivFila)
 	mc.ExecucaoS = uniaoIntervalos(ivExec)
+	mc.EsperaCIS = uniaoIntervalos(ivCI)
 	mc.RevisaoS = uniaoIntervalos(ivRev)
 	mc.BloqueioS = uniaoIntervalos(ivBloq)
 	mc.RespostaS = uniaoIntervalos(ivResp)
@@ -706,4 +888,109 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 	mc.CaminhoCriticoS = uniaoIntervalos(ivCrit)
 	mc.BloqueiosEmAberto = len(bloqAbertos)
 	return mc
+}
+
+// calcularPercentis calcula P50 e P90 pelo método nearest-rank (ceil(p*n)-1) sobre as amostras
+// ordenadas. Sem amostras devolve P50S e P90S nulos.
+func calcularPercentis(valores []int64) PercentisSegundos {
+	n := len(valores)
+	if n == 0 {
+		return PercentisSegundos{}
+	}
+	ord := append([]int64(nil), valores...)
+	sort.Slice(ord, func(i, j int) bool { return ord[i] < ord[j] })
+	rank := func(p float64) int64 {
+		idx := int(math.Ceil(p*float64(n))) - 1
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= n {
+			idx = n - 1
+		}
+		return ord[idx]
+	}
+	p50 := rank(0.50)
+	p90 := rank(0.90)
+	return PercentisSegundos{
+		Amostras: n,
+		P50S:     &p50,
+		P90S:     &p90,
+	}
+}
+
+func resumirMetricas(revs []RevisaoRodada, ciclos []MetricaCiclo) ResumoMetricas {
+	res := ResumoMetricas{
+		TotalCiclos:   len(ciclos),
+		CausasRetorno: map[string]int{},
+	}
+	usVistas := map[string]bool{}
+	var vDespacho, vCI, vRev, vCiclo []int64
+	for _, c := range ciclos {
+		usVistas[c.US] = true
+		if c.FilaS != nil {
+			vDespacho = append(vDespacho, *c.FilaS)
+		} else {
+			res.Lacunas.CiclosSemDespacho++
+		}
+		if c.EsperaCIS != nil {
+			vCI = append(vCI, *c.EsperaCIS)
+		} else {
+			res.Lacunas.CiclosSemEsperaCI++
+		}
+		if c.RevisaoS != nil {
+			vRev = append(vRev, *c.RevisaoS)
+		} else {
+			res.Lacunas.CiclosSemRevisao++
+		}
+		if c.CaminhoCriticoS != nil {
+			vCiclo = append(vCiclo, *c.CaminhoCriticoS)
+		} else {
+			res.Lacunas.CiclosSemCaminhoCritico++
+		}
+	}
+	for _, r := range revs {
+		usVistas[r.US] = true
+		if r.Achados == nil {
+			res.Lacunas.RevisoesSemAchados++
+		}
+		if r.CausaRetorno != nil {
+			res.CausasRetorno[*r.CausaRetorno]++
+		} else if r.Resultado == "devolvida" || r.Resultado == "bloqueada" {
+			res.Lacunas.RevisoesSemCausaRetorno++
+		}
+	}
+	res.TotalUS = len(usVistas)
+	res.TempoAteDespacho = calcularPercentis(vDespacho)
+	res.EsperaCI = calcularPercentis(vCI)
+	res.Revisao = calcularPercentis(vRev)
+	res.Ciclo = calcularPercentis(vCiclo)
+	return res
+}
+
+func compararPercentis(atual, base PercentisSegundos) DeltaPercentis {
+	d := DeltaPercentis{Atual: atual, Base: base}
+	if atual.P50S != nil && base.P50S != nil {
+		v := *atual.P50S - *base.P50S
+		d.DeltaP50 = &v
+	}
+	if atual.P90S != nil && base.P90S != nil {
+		v := *atual.P90S - *base.P90S
+		d.DeltaP90 = &v
+	}
+	return d
+}
+
+// CompararRelatorios compara dois relatórios (atual vs linha de base) pelo mesmo recorte.
+// Quando qualquer lado não tem amostra, o delta fica nulo (nunca inventado).
+func CompararRelatorios(ondaAtual, ondaBase int64, atual, base RelatorioMetricas) ComparacaoMetricas {
+	return ComparacaoMetricas{
+		OndaAtual:        ondaAtual,
+		OndaBase:         ondaBase,
+		Atual:            atual.Resumo,
+		Base:             base.Resumo,
+		TempoAteDespacho: compararPercentis(atual.Resumo.TempoAteDespacho, base.Resumo.TempoAteDespacho),
+		EsperaCI:         compararPercentis(atual.Resumo.EsperaCI, base.Resumo.EsperaCI),
+		Revisao:          compararPercentis(atual.Resumo.Revisao, base.Resumo.Revisao),
+		Ciclo:            compararPercentis(atual.Resumo.Ciclo, base.Resumo.Ciclo),
+	}
 }

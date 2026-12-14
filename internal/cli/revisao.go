@@ -183,10 +183,10 @@ func (a *App) usEventoCmd() *cobra.Command {
 
 func (a *App) metricasCmd() *cobra.Command {
 	var projeto, de, ate, modelo, familia, us string
-	var onda int64
+	var onda, compararOnda int64
 	cmd := &cobra.Command{
 		Use:   "metricas",
-		Short: "Consulta achados por modelo/projeto/período, rodadas até aprovação e tempos por ciclo",
+		Short: "Consulta achados por modelo/projeto/período, rodadas até aprovação, espera de CI, P50/P90 e lacunas",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
@@ -217,6 +217,22 @@ func (a *App) metricasCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if compararOnda != 0 {
+				fBase := f
+				fBase.OndaID = compararOnda
+				fBase.De, fBase.Ate = "", ""
+				base, err := st.ConsultarMetricas(ctx, coord, fBase)
+				if err != nil {
+					return err
+				}
+				comp := central.CompararRelatorios(onda, compararOnda, rel, base)
+				saida := struct {
+					Atual      central.RelatorioMetricas  `json:"atual"`
+					Base       central.RelatorioMetricas  `json:"base"`
+					Comparacao central.ComparacaoMetricas `json:"comparacao"`
+				}{Atual: rel, Base: base, Comparacao: comp}
+				return a.emit(saida, func(w io.Writer) error { return textoComparacaoMetricas(w, comp) })
+			}
 			return a.emit(rel, func(w io.Writer) error { return textoMetricas(w, rel) })
 		},
 	}
@@ -226,6 +242,7 @@ func (a *App) metricasCmd() *cobra.Command {
 	cmd.Flags().StringVar(&modelo, "modelo", "", "filtra pelo id do modelo")
 	cmd.Flags().StringVar(&familia, "familia", "", "filtra pela família do modelo (claude, gpt, gemini…)")
 	cmd.Flags().Int64Var(&onda, "onda", 0, "filtra pelo id da onda")
+	cmd.Flags().Int64Var(&compararOnda, "comparar-onda", 0, "compara com a onda de linha de base usando o mesmo recorte")
 	cmd.Flags().StringVar(&us, "us", "", "filtra por uma US")
 	return cmd
 }
@@ -275,13 +292,98 @@ func textoMetricas(w io.Writer, rel central.RelatorioMetricas) error {
 			return err
 		}
 		for _, c := range rel.Ciclos {
-			if _, err := fmt.Fprintf(w, "  %s c%d  fila=%s exec=%s rev=%s bloq=%s resp=%s crit=%s (abertos=%d)\n",
-				c.US, c.Ciclo, fmtSeg(c.FilaS), fmtSeg(c.ExecucaoS), fmtSeg(c.RevisaoS), fmtSeg(c.BloqueioS), fmtSeg(c.RespostaS), fmtSeg(c.CaminhoCriticoS), c.BloqueiosEmAberto); err != nil {
+			if _, err := fmt.Fprintf(w, "  %s c%d  fila=%s exec=%s ci=%s rev=%s bloq=%s resp=%s crit=%s (abertos=%d)\n",
+				c.US, c.Ciclo, fmtSeg(c.FilaS), fmtSeg(c.ExecucaoS), fmtSeg(c.EsperaCIS), fmtSeg(c.RevisaoS), fmtSeg(c.BloqueioS), fmtSeg(c.RespostaS), fmtSeg(c.CaminhoCriticoS), c.BloqueiosEmAberto); err != nil {
+				return err
+			}
+		}
+		r := rel.Resumo
+		if _, err := fmt.Fprintf(w, "Resumo (P50/P90, n=%d ciclos, %d US):\n", r.TotalCiclos, r.TotalUS); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "  despacho=%s  espera_ci=%s  revisao=%s  ciclo=%s%s\n",
+			fmtPercentis(r.TempoAteDespacho), fmtPercentis(r.EsperaCI), fmtPercentis(r.Revisao), fmtPercentis(r.Ciclo), formatarCausas(r.CausasRetorno)); err != nil {
+			return err
+		}
+		if lac := formatarLacunas(r.Lacunas); lac != "" {
+			if _, err := fmt.Fprintf(w, "  lacunas: %s\n", lac); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+func textoComparacaoMetricas(w io.Writer, comp central.ComparacaoMetricas) error {
+	if _, err := fmt.Fprintf(w, "Comparação onda #%d vs linha de base #%d (mesmo recorte, união de intervalos):\n", comp.OndaAtual, comp.OndaBase); err != nil {
+		return err
+	}
+	linha := func(nome string, d central.DeltaPercentis) error {
+		_, err := fmt.Fprintf(w, "  %-10s atual=%s  base=%s  delta(P50=%s, P90=%s)\n",
+			nome+":", fmtPercentis(d.Atual), fmtPercentis(d.Base), fmtDeltaSeg(d.DeltaP50), fmtDeltaSeg(d.DeltaP90))
+		return err
+	}
+	for _, item := range []struct {
+		nome string
+		d    central.DeltaPercentis
+	}{
+		{"despacho", comp.TempoAteDespacho},
+		{"espera_ci", comp.EsperaCI},
+		{"revisao", comp.Revisao},
+		{"ciclo", comp.Ciclo},
+	} {
+		if err := linha(item.nome, item.d); err != nil {
+			return err
+		}
+	}
+	if lac := formatarLacunas(comp.Atual.Lacunas); lac != "" {
+		if _, err := fmt.Fprintf(w, "  lacunas_atual: %s\n", lac); err != nil {
+			return err
+		}
+	}
+	if lac := formatarLacunas(comp.Base.Lacunas); lac != "" {
+		if _, err := fmt.Fprintf(w, "  lacunas_base: %s\n", lac); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func fmtPercentis(p central.PercentisSegundos) string {
+	return fmt.Sprintf("P50=%s/P90=%s(n=%d)", fmtSeg(p.P50S), fmtSeg(p.P90S), p.Amostras)
+}
+
+func fmtDeltaSeg(s *int64) string {
+	if s == nil {
+		return "-"
+	}
+	if *s > 0 {
+		return fmt.Sprintf("+%ds", *s)
+	}
+	return fmt.Sprintf("%ds", *s)
+}
+
+func formatarLacunas(l central.LacunasMetricas) string {
+	var p []string
+	if l.CiclosSemDespacho > 0 {
+		p = append(p, fmt.Sprintf("sem_despacho=%d", l.CiclosSemDespacho))
+	}
+	if l.CiclosSemEsperaCI > 0 {
+		p = append(p, fmt.Sprintf("sem_espera_ci=%d", l.CiclosSemEsperaCI))
+	}
+	if l.CiclosSemRevisao > 0 {
+		p = append(p, fmt.Sprintf("sem_revisao=%d", l.CiclosSemRevisao))
+	}
+	if l.CiclosSemCaminhoCritico > 0 {
+		p = append(p, fmt.Sprintf("sem_caminho_critico=%d", l.CiclosSemCaminhoCritico))
+	}
+	if l.RevisoesSemAchados > 0 {
+		p = append(p, fmt.Sprintf("revisoes_sem_achados=%d", l.RevisoesSemAchados))
+	}
+	if l.RevisoesSemCausaRetorno > 0 {
+		p = append(p, fmt.Sprintf("revisoes_sem_causa=%d", l.RevisoesSemCausaRetorno))
+	}
+	return strings.Join(p, ", ")
 }
 
 func formatarCausas(m map[string]int) string {
