@@ -145,11 +145,12 @@ func NormalizarProdutorCI(p string) string {
 	return formatarComponentesProdutorCI(parseComponentesProdutorCI(p))
 }
 
-// MesclarProdutorCI funde dois produtores por componentes (ex.: app, suite) de forma idempotente
-// e comutativa para campos parciais (S1 R15):
-//   - componente ausente em um dos lados é incorporado sem conflito;
-//   - componente presente em ambos com o mesmo valor é igual semanticamente sem conflito;
-//   - componente presente em ambos com valores distintos marca conflito e preserva o valor já registrado.
+// MesclarProdutorCI funde dois produtores por componentes (ex.: app, suite ou produtor externo)
+// de forma idempotente e comutativa para campos parciais (S1 R15 / B1 R16):
+//   - valida primeiro TODOS os componentes em comum; se qualquer componente divergir,
+//     marca conflito e preserva integralmente o produtor anterior sem incorporar fragmentos
+//     da amostra incompatível;
+//   - sem divergência, incorpora componentes ausentes sem conflito.
 func MesclarProdutorCI(atual, novo string) (string, bool) {
 	cA := parseComponentesProdutorCI(atual)
 	cB := parseComponentesProdutorCI(novo)
@@ -159,19 +160,46 @@ func MesclarProdutorCI(atual, novo string) (string, bool) {
 	if len(cB) == 0 {
 		return formatarComponentesProdutorCI(cA), false
 	}
+	for k, vB := range cB {
+		if vA, existe := cA[k]; existe && vA != vB {
+			return formatarComponentesProdutorCI(cA), true
+		}
+	}
 	res := make(map[string]string, len(cA)+len(cB))
 	for k, v := range cA {
 		res[k] = v
 	}
-	conflito := false
 	for k, vB := range cB {
-		if vA, existe := res[k]; !existe {
+		if _, existe := res[k]; !existe {
 			res[k] = vB
-		} else if vA != vB {
-			conflito = true
 		}
 	}
-	return formatarComponentesProdutorCI(res), conflito
+	return formatarComponentesProdutorCI(res), false
+}
+
+// MesclarIdentidadeCI valida e funde em bloco os campos de identidade de um check/sinal
+// (nome do job, produtor por componentes e external_id) (B1 R16):
+//   - se QUALQUER campo de identidade divergir entre as duas amostras, marca conflitoIdent=true
+//     e preserva integralmente a identidade anterior sem incorporar nenhum fragmento da amostra
+//     incompatível;
+//   - se todos forem compatíveis, completa campos ausentes de forma idempotente e comutativa.
+func MesclarIdentidadeCI(nomeA, prodA, extA, nomeB, prodB, extB string) (nome, prod, ext string, conflitoIdent bool) {
+	nA := strings.TrimSpace(nomeA)
+	nB := strings.TrimSpace(nomeB)
+	pANorm := NormalizarProdutorCI(prodA)
+	eA := strings.TrimSpace(extA)
+
+	nomeConflito := nA != "" && nB != "" && nA != nB
+	pMesclado, prodConflito := MesclarProdutorCI(prodA, prodB)
+	eMesclado, extConflito := MesclarExternalIDCI(extA, extB)
+	if nomeConflito || prodConflito || extConflito {
+		return nA, pANorm, eA, true
+	}
+	nMesclado := nA
+	if nMesclado == "" {
+		nMesclado = nB
+	}
+	return nMesclado, pMesclado, eMesclado, false
 }
 
 // MesclarExternalIDCI funde external_id tratando vazio como ausente (sem conflito),
@@ -222,13 +250,28 @@ func NormalizarNovoCheckCI(c CheckCI) CheckCI {
 
 // MesclarCheckCI funde um novo lote do mesmo job_id sobre o registro persistido em ci_check:
 //   - preserva estados terminais (só atualiza status/failure_reason/allow_failure a partir de ativo);
-//   - funde produtor por componentes, external_id e instantes RFC3339Nano (início mais cedo, fim mais tarde);
-//   - mantém visto_lote imutável e avança ultimo_lote monotonicamente;
-//   - acumula conflito monotonicamente sem impedir enriquecimento compatível.
+//   - valida identidade em bloco (nome, produtor por componentes, external_id): havendo conflito de
+//     identidade, marca ConflitoIdentidade monotonicamente sem incorporar nenhum fragmento da amostra
+//     incompatível;
+//   - funde instantes RFC3339Nano (início mais cedo, fim mais tarde) separando divergência temporal
+//     de conflito de identidade;
+//   - mantém visto_lote imutável e avança ultimo_lote monotonicamente.
 func MesclarCheckCI(atual, novo CheckCI) CheckCI {
 	out := atual
-	prod, confProd := MesclarProdutorCI(atual.Produtor, novo.Produtor)
-	ext, confExt := MesclarExternalIDCI(atual.ExternalID, novo.ExternalID)
+	confIdent := atual.ConflitoIdentidade || novo.ConflitoIdentidade
+	if !atual.ConflitoIdentidade {
+		nome, prod, ext, ci := MesclarIdentidadeCI(atual.Job, atual.Produtor, atual.ExternalID, novo.Job, novo.Produtor, novo.ExternalID)
+		if ci {
+			confIdent = true
+		}
+		out.Job = nome
+		out.Produtor = prod
+		out.ExternalID = ext
+	} else {
+		out.Job = strings.TrimSpace(atual.Job)
+		out.Produtor = NormalizarProdutorCI(atual.Produtor)
+		out.ExternalID = strings.TrimSpace(atual.ExternalID)
+	}
 	ini, confIni := MesclarInstanteCI(valorPtrStr(atual.IniciadoEm), valorPtrStr(novo.IniciadoEm), ModoInstanteInicio)
 	fim, confFim := MesclarInstanteCI(valorPtrStr(atual.FinalizadoEm), valorPtrStr(novo.FinalizadoEm), ModoInstanteFim)
 
@@ -245,8 +288,6 @@ func MesclarCheckCI(atual, novo CheckCI) CheckCI {
 		confStatus = true
 	}
 
-	out.Produtor = prod
-	out.ExternalID = ext
 	out.IniciadoEm = ptrStrOuNil(ini)
 	out.FinalizadoEm = ptrStrOuNil(fim)
 	if w := strings.TrimSpace(novo.WebURL); w != "" {
@@ -258,6 +299,7 @@ func MesclarCheckCI(atual, novo CheckCI) CheckCI {
 	if out.UltimoLote < out.VistoLote {
 		out.UltimoLote = out.VistoLote
 	}
-	out.Conflito = atual.Conflito || novo.Conflito || confProd || confExt || confIni || confFim || confStatus
+	out.ConflitoIdentidade = confIdent
+	out.Conflito = atual.Conflito || novo.Conflito || confIdent || confIni || confFim || confStatus
 	return out
 }

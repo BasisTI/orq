@@ -131,34 +131,36 @@ type SinalCI struct {
 	WebURL                string  `json:"web_url"`
 	IniciadoEm            *string `json:"iniciado_em,omitempty"`
 	FinalizadoEm          *string `json:"finalizado_em,omitempty"`
+	ConflitoIdentidade    bool    `json:"conflito_identidade,omitempty"`
 	DetectadoEm           string  `json:"detectado_em"`
 }
 
 // CheckCI representa um check-run (inclusive verde ou em curso) persistido no histórico completo
 // de uma observação GitHub, identificado por job_id imutável no escopo (dono, máquina, observação).
 type CheckCI struct {
-	ID            int64   `json:"id,omitempty"`
-	ObservacaoID  int64   `json:"observacao_id,omitempty"`
-	Forja         string  `json:"forja"`
-	Instancia     string  `json:"instancia,omitempty"`
-	Projeto       string  `json:"projeto"`
-	MRIID         int     `json:"mr_iid"`
-	SHA           string  `json:"sha"`
-	PipelineID    int64   `json:"pipeline_id"`
-	Job           string  `json:"job"`
-	Produtor      string  `json:"produtor,omitempty"`
-	ExternalID    string  `json:"external_id,omitempty"`
-	JobID         int64   `json:"job_id"`
-	Status        string  `json:"status"`
-	FailureReason *string `json:"failure_reason,omitempty"`
-	AllowFailure  bool    `json:"allow_failure"`
-	WebURL        string  `json:"web_url,omitempty"`
-	IniciadoEm    *string `json:"iniciado_em,omitempty"`
-	FinalizadoEm  *string `json:"finalizado_em,omitempty"`
-	VistoLote     int64   `json:"visto_lote,omitempty"`
-	UltimoLote    int64   `json:"ultimo_lote,omitempty"`
-	Conflito      bool    `json:"conflito,omitempty"`
-	AtualizadoEm  string  `json:"atualizado_em,omitempty"`
+	ID                 int64   `json:"id,omitempty"`
+	ObservacaoID       int64   `json:"observacao_id,omitempty"`
+	Forja              string  `json:"forja"`
+	Instancia          string  `json:"instancia,omitempty"`
+	Projeto            string  `json:"projeto"`
+	MRIID              int     `json:"mr_iid"`
+	SHA                string  `json:"sha"`
+	PipelineID         int64   `json:"pipeline_id"`
+	Job                string  `json:"job"`
+	Produtor           string  `json:"produtor,omitempty"`
+	ExternalID         string  `json:"external_id,omitempty"`
+	JobID              int64   `json:"job_id"`
+	Status             string  `json:"status"`
+	FailureReason      *string `json:"failure_reason,omitempty"`
+	AllowFailure       bool    `json:"allow_failure"`
+	WebURL             string  `json:"web_url,omitempty"`
+	IniciadoEm         *string `json:"iniciado_em,omitempty"`
+	FinalizadoEm       *string `json:"finalizado_em,omitempty"`
+	VistoLote          int64   `json:"visto_lote,omitempty"`
+	UltimoLote         int64   `json:"ultimo_lote,omitempty"`
+	Conflito           bool    `json:"conflito,omitempty"`
+	ConflitoIdentidade bool    `json:"conflito_identidade,omitempty"`
+	AtualizadoEm       string  `json:"atualizado_em,omitempty"`
 }
 
 // AvisoCI é um sinal pendente de entrega para um assinante específico.
@@ -920,7 +922,7 @@ func (s *Store) registrarObservacaoCITx(ctx context.Context, tx *tx, donoID stri
 
 const colsSinalCI = `SELECT id, observacao_id, forja, instancia, projeto, COALESCE(project_id, ''), mr_iid, mr_url,
 	pipeline_id, pipeline_status, pipeline_source, sha, job, produtor, external_id, job_id, tentativa, status,
-	failure_reason, allow_failure, COALESCE(web_url, ''), iniciado_em, finalizado_em, diagnostico_antecipado, aceite, detectado_em
+	failure_reason, allow_failure, COALESCE(web_url, ''), iniciado_em, finalizado_em, conflito_identidade, diagnostico_antecipado, aceite, detectado_em
 	FROM ci_sinal`
 
 func scanSinalCI(r scanner) (SinalCI, error) {
@@ -928,7 +930,7 @@ func scanSinalCI(r scanner) (SinalCI, error) {
 	s.Tipo = TipoSinalFalhaObrigatoria
 	err := r.Scan(&s.ID, &s.ObservacaoID, &s.Forja, &s.Instancia, &s.Projeto, &s.ProjectID, &s.MRIID, &s.MRURL,
 		&s.PipelineID, &s.PipelineStatus, &s.PipelineSource, &s.SHA, &s.Job, &s.Produtor, &s.ExternalID, &s.JobID, &s.Tentativa, &s.Status,
-		&s.FailureReason, &s.AllowFailure, &s.WebURL, &s.IniciadoEm, &s.FinalizadoEm, &s.DiagnosticoAntecipado, &s.Aceite, &s.DetectadoEm)
+		&s.FailureReason, &s.AllowFailure, &s.WebURL, &s.IniciadoEm, &s.FinalizadoEm, &s.ConflitoIdentidade, &s.DiagnosticoAntecipado, &s.Aceite, &s.DetectadoEm)
 	return s, err
 }
 
@@ -1048,8 +1050,19 @@ func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, boo
 			donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.SHA, sig.PipelineID, sig.JobID))
 		if err == nil {
 			// Enriquece campos ausentes e funde metadados semanticamente quando o mesmo job_id
-			// for reconfirmado, sem duplicar sinal/entrega e preservando envelope temporal (S1 R12 / R15).
-			novoProd, _ := MesclarProdutorCI(existente.Produtor, sig.Produtor)
+			// for reconfirmado, jamais complementando identidade a partir de amostra incompatível (B1 R16).
+			novoProd := existente.Produtor
+			novoExt := existente.ExternalID
+			confIdent := existente.ConflitoIdentidade || sig.ConflitoIdentidade
+			if !existente.ConflitoIdentidade {
+				_, pMesclado, eMesclado, ci := MesclarIdentidadeCI(existente.Job, existente.Produtor, existente.ExternalID, sig.Job, sig.Produtor, sig.ExternalID)
+				if ci {
+					confIdent = true
+				} else {
+					novoProd = pMesclado
+					novoExt = eMesclado
+				}
+			}
 			if novoProd != existente.Produtor {
 				var conflito int
 				if err := tx.QueryRowContext(ctx, `
@@ -1059,19 +1072,19 @@ func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, boo
 					novoProd = existente.Produtor
 				}
 			}
-			novoExt, _ := MesclarExternalIDCI(existente.ExternalID, sig.ExternalID)
 			novoIniStr, _ := MesclarInstanteCI(valorPtrStr(existente.IniciadoEm), valorPtrStr(sig.IniciadoEm), ModoInstanteInicio)
 			novoFimStr, _ := MesclarInstanteCI(valorPtrStr(existente.FinalizadoEm), valorPtrStr(sig.FinalizadoEm), ModoInstanteFim)
 			novoIni := ptrStrOuNil(novoIniStr)
 			novoFim := ptrStrOuNil(novoFimStr)
-			if novoProd != existente.Produtor || novoExt != existente.ExternalID || novoIniStr != valorPtrStr(existente.IniciadoEm) || novoFimStr != valorPtrStr(existente.FinalizadoEm) {
+			if novoProd != existente.Produtor || novoExt != existente.ExternalID || novoIniStr != valorPtrStr(existente.IniciadoEm) || novoFimStr != valorPtrStr(existente.FinalizadoEm) || confIdent != existente.ConflitoIdentidade {
 				if _, err := tx.ExecContext(ctx, `
-					UPDATE ci_sinal SET produtor = ?, external_id = ?, iniciado_em = ?, finalizado_em = ? WHERE id = ?`,
-					novoProd, novoExt, novoIni, novoFim, existente.ID); err == nil {
+					UPDATE ci_sinal SET produtor = ?, external_id = ?, iniciado_em = ?, finalizado_em = ?, conflito_identidade = ? WHERE id = ?`,
+					novoProd, novoExt, novoIni, novoFim, confIdent, existente.ID); err == nil {
 					existente.Produtor = novoProd
 					existente.ExternalID = novoExt
 					existente.IniciadoEm = novoIni
 					existente.FinalizadoEm = novoFim
+					existente.ConflitoIdentidade = confIdent
 				}
 			}
 			// Mesmo job_id já registrado: reconcilia entregas pelo nome literal para eventuais novos assinantes sem repetir entregues (S1).
@@ -1103,12 +1116,12 @@ func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, boo
 			INSERT INTO ci_sinal (
 				observacao_id, dono_id, maquina_id, forja, instancia, projeto, project_id, mr_iid, mr_url,
 				pipeline_id, pipeline_status, pipeline_source, sha, job, produtor, external_id, job_id, tentativa, status,
-				failure_reason, allow_failure, web_url, iniciado_em, finalizado_em, diagnostico_antecipado, aceite, detectado_em
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?, ?, ?, TRUE, FALSE, ?)
+				failure_reason, allow_failure, web_url, iniciado_em, finalizado_em, conflito_identidade, diagnostico_antecipado, aceite, detectado_em
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?, ?, ?, ?, TRUE, FALSE, ?)
 			RETURNING id`,
 			obs.ID, donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, nullStr(sig.ProjectID), sig.MRIID, sig.MRURL,
 			sig.PipelineID, sig.PipelineStatus, sig.PipelineSource, sig.SHA, sig.Job, sig.Produtor, sig.ExternalID, sig.JobID, sig.Tentativa, sig.Status,
-			sig.FailureReason, nullStr(sig.WebURL), sig.IniciadoEm, sig.FinalizadoEm, sig.DetectadoEm,
+			sig.FailureReason, nullStr(sig.WebURL), sig.IniciadoEm, sig.FinalizadoEm, sig.ConflitoIdentidade, sig.DetectadoEm,
 		).Scan(&id)
 		if err != nil {
 			return err
@@ -1142,7 +1155,7 @@ func (s *Store) AvisosCIPendentes(ctx context.Context) ([]AvisoCI, error) {
 		filtroDono, argsDono := condicaoDono(qctx, "s.dono_id")
 		sqlStr := `SELECT s.id, s.observacao_id, s.forja, s.instancia, s.projeto, COALESCE(s.project_id, ''), s.mr_iid, s.mr_url,
 			s.pipeline_id, s.pipeline_status, s.pipeline_source, s.sha, s.job, s.produtor, s.external_id, s.job_id, s.tentativa, s.status,
-			s.failure_reason, s.allow_failure, COALESCE(s.web_url, ''), s.iniciado_em, s.finalizado_em, s.diagnostico_antecipado, s.aceite, s.detectado_em,
+			s.failure_reason, s.allow_failure, COALESCE(s.web_url, ''), s.iniciado_em, s.finalizado_em, s.conflito_identidade, s.diagnostico_antecipado, s.aceite, s.detectado_em,
 			e.assinante, COALESCE(a.coordenador, ''), COALESCE(a.pane_id, '')
 			FROM ci_aviso_entrega e
 			JOIN ci_sinal s ON s.id = e.sinal_id
@@ -1162,7 +1175,7 @@ func (s *Store) AvisosCIPendentes(ctx context.Context) ([]AvisoCI, error) {
 			if err := rows.Scan(
 				&av.Sinal.ID, &av.Sinal.ObservacaoID, &av.Sinal.Forja, &av.Sinal.Instancia, &av.Sinal.Projeto, &av.Sinal.ProjectID, &av.Sinal.MRIID, &av.Sinal.MRURL,
 				&av.Sinal.PipelineID, &av.Sinal.PipelineStatus, &av.Sinal.PipelineSource, &av.Sinal.SHA, &av.Sinal.Job, &av.Sinal.Produtor, &av.Sinal.ExternalID, &av.Sinal.JobID, &av.Sinal.Tentativa, &av.Sinal.Status,
-				&av.Sinal.FailureReason, &av.Sinal.AllowFailure, &av.Sinal.WebURL, &av.Sinal.IniciadoEm, &av.Sinal.FinalizadoEm, &av.Sinal.DiagnosticoAntecipado, &av.Sinal.Aceite, &av.Sinal.DetectadoEm,
+				&av.Sinal.FailureReason, &av.Sinal.AllowFailure, &av.Sinal.WebURL, &av.Sinal.IniciadoEm, &av.Sinal.FinalizadoEm, &av.Sinal.ConflitoIdentidade, &av.Sinal.DiagnosticoAntecipado, &av.Sinal.Aceite, &av.Sinal.DetectadoEm,
 				&av.Assinante, &av.Coordenador, &av.PaneID,
 			); err != nil {
 				return err
@@ -1354,7 +1367,7 @@ func (s *Store) RegistrarChecksCI(ctx context.Context, obs ObservacaoCI, checks 
 		rows, err := tx.QueryContext(ctx, `
 			SELECT id, observacao_id, forja, instancia, projeto, mr_iid, sha, pipeline_id,
 				job, produtor, external_id, job_id, status, failure_reason, allow_failure,
-				COALESCE(web_url, ''), iniciado_em, finalizado_em, visto_lote, ultimo_lote, conflito, atualizado_em
+				COALESCE(web_url, ''), iniciado_em, finalizado_em, visto_lote, ultimo_lote, conflito, conflito_identidade, atualizado_em
 			FROM ci_check
 			WHERE dono_id = ? AND maquina_id = ? AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND sha = ? AND pipeline_id = ?`,
 			donoID, maquinaID, obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID, obs.SHA, obs.PipelineID)
@@ -1367,7 +1380,7 @@ func (s *Store) RegistrarChecksCI(ctx context.Context, obs ObservacaoCI, checks 
 			if err := rows.Scan(
 				&e.ID, &e.ObservacaoID, &e.Forja, &e.Instancia, &e.Projeto, &e.MRIID, &e.SHA, &e.PipelineID,
 				&e.Job, &e.Produtor, &e.ExternalID, &e.JobID, &e.Status, &e.FailureReason, &e.AllowFailure,
-				&e.WebURL, &e.IniciadoEm, &e.FinalizadoEm, &e.VistoLote, &e.UltimoLote, &e.Conflito, &e.AtualizadoEm,
+				&e.WebURL, &e.IniciadoEm, &e.FinalizadoEm, &e.VistoLote, &e.UltimoLote, &e.Conflito, &e.ConflitoIdentidade, &e.AtualizadoEm,
 			); err != nil {
 				rows.Close()
 				return err
@@ -1403,10 +1416,10 @@ func (s *Store) RegistrarChecksCI(ctx context.Context, obs ObservacaoCI, checks 
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE ci_check
 					SET produtor = ?, external_id = ?, status = ?, failure_reason = ?, allow_failure = ?,
-						web_url = ?, iniciado_em = ?, finalizado_em = ?, ultimo_lote = ?, conflito = ?, atualizado_em = ?
+						web_url = ?, iniciado_em = ?, finalizado_em = ?, ultimo_lote = ?, conflito = ?, conflito_identidade = ?, atualizado_em = ?
 					WHERE id = ?`,
 					fundido.Produtor, fundido.ExternalID, fundido.Status, fundido.FailureReason, fundido.AllowFailure,
-					nullStr(fundido.WebURL), fundido.IniciadoEm, fundido.FinalizadoEm, fundido.UltimoLote, fundido.Conflito, agora,
+					nullStr(fundido.WebURL), fundido.IniciadoEm, fundido.FinalizadoEm, fundido.UltimoLote, fundido.Conflito, fundido.ConflitoIdentidade, agora,
 					atual.ID,
 				); err != nil {
 					return err
@@ -1420,12 +1433,12 @@ func (s *Store) RegistrarChecksCI(ctx context.Context, obs ObservacaoCI, checks 
 				INSERT INTO ci_check (
 					observacao_id, dono_id, maquina_id, forja, instancia, projeto, mr_iid, sha, pipeline_id,
 					job, produtor, external_id, job_id, status, failure_reason, allow_failure, web_url,
-					iniciado_em, finalizado_em, visto_lote, ultimo_lote, conflito, atualizado_em
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					iniciado_em, finalizado_em, visto_lote, ultimo_lote, conflito, conflito_identidade, atualizado_em
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				RETURNING id`,
 				obsID, donoID, maquinaID, obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID, obs.SHA, obs.PipelineID,
 				novo.Job, novo.Produtor, novo.ExternalID, novo.JobID, novo.Status, novo.FailureReason, novo.AllowFailure, nullStr(novo.WebURL),
-				novo.IniciadoEm, novo.FinalizadoEm, lote, lote, novo.Conflito, agora,
+				novo.IniciadoEm, novo.FinalizadoEm, lote, lote, novo.Conflito, novo.ConflitoIdentidade, agora,
 			).Scan(&novoID); err != nil {
 				return err
 			}
@@ -1485,7 +1498,7 @@ func (s *Store) ListarChecksCI(ctx context.Context, f FiltroSinaisCI) ([]CheckCI
 		filtroDono, argsDono := condicaoDono(qctx, "dono_id")
 		sqlStr := `SELECT id, observacao_id, forja, instancia, projeto, mr_iid, sha, pipeline_id,
 			job, produtor, external_id, job_id, status, failure_reason, allow_failure,
-			COALESCE(web_url, ''), iniciado_em, finalizado_em, visto_lote, ultimo_lote, conflito, atualizado_em
+			COALESCE(web_url, ''), iniciado_em, finalizado_em, visto_lote, ultimo_lote, conflito, conflito_identidade, atualizado_em
 			FROM ci_check WHERE 1=1`
 		if len(where) > 0 {
 			sqlStr += " AND " + strings.Join(where, " AND ")
@@ -1502,7 +1515,7 @@ func (s *Store) ListarChecksCI(ctx context.Context, f FiltroSinaisCI) ([]CheckCI
 			if err := rows.Scan(
 				&c.ID, &c.ObservacaoID, &c.Forja, &c.Instancia, &c.Projeto, &c.MRIID, &c.SHA, &c.PipelineID,
 				&c.Job, &c.Produtor, &c.ExternalID, &c.JobID, &c.Status, &c.FailureReason, &c.AllowFailure,
-				&c.WebURL, &c.IniciadoEm, &c.FinalizadoEm, &c.VistoLote, &c.UltimoLote, &c.Conflito, &c.AtualizadoEm,
+				&c.WebURL, &c.IniciadoEm, &c.FinalizadoEm, &c.VistoLote, &c.UltimoLote, &c.Conflito, &c.ConflitoIdentidade, &c.AtualizadoEm,
 			); err != nil {
 				return err
 			}

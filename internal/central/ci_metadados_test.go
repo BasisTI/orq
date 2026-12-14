@@ -32,6 +32,61 @@ func TestCIMetadadosProdutorComutativoEConflito(t *testing.T) {
 	if _, conf := MesclarProdutorCI("app:20|suite:1020", "app:20|suite:1021"); !conf {
 		t.Fatalf("troca de suite 1020->1021 deveria marcar conflito")
 	}
+	// B1 R16: jamais incorporar suite de um app contraditório
+	if p, conf := MesclarProdutorCI("app:20", "app:30|suite:1020"); !conf || p != "app:20" {
+		t.Fatalf("amostra incompatível não pode incorporar suite: p=%q conf=%v", p, conf)
+	}
+	if p, conf := MesclarProdutorCI("app:30|suite:1020", "app:20"); !conf || p != "app:30|suite:1020" {
+		t.Fatalf("ordem inversa incompatível deve preservar anterior e marcar conflito: p=%q conf=%v", p, conf)
+	}
+	// Produtor externo livre contraditório
+	if p, conf := MesclarProdutorCI("ci-externo-a", "ci-externo-b|suite:1020"); !conf || p != "ci-externo-a" {
+		t.Fatalf("produtor externo contraditório não pode incorporar suite: p=%q conf=%v", p, conf)
+	}
+}
+
+func TestCIMetadadosIdentidadeBlocoEMonotonicidade(t *testing.T) {
+	// Conflito em external_id impede incorporar produtor da amostra incompatível
+	n, p, e, ci := MesclarIdentidadeCI("unit", "app:20", "linux", "unit", "app:20|suite:1020", "windows")
+	if !ci || n != "unit" || p != "app:20" || e != "linux" {
+		t.Fatalf("conflito de external_id não pode complementar suite: (%q,%q,%q,%v)", n, p, e, ci)
+	}
+	// Conflito em nome do job impede incorporar produtor e external_id
+	n, p, e, ci = MesclarIdentidadeCI("unit", "app:20", "", "unit-outro", "app:20|suite:1020", "linux")
+	if !ci || n != "unit" || p != "app:20" || e != "" {
+		t.Fatalf("conflito de nome não pode complementar identidade: (%q,%q,%q,%v)", n, p, e, ci)
+	}
+	// Complementação compatível completa todos os campos sem conflito
+	n, p, e, ci = MesclarIdentidadeCI("unit", "app:20", "", "unit", "app:20|suite:1020", "linux")
+	if ci || n != "unit" || p != "app:20|suite:1020" || e != "linux" {
+		t.Fatalf("complementação compatível falhou: (%q,%q,%q,%v)", n, p, e, ci)
+	}
+
+	// Separação entre conflito temporal e ConflitoIdentidade em MesclarCheckCI
+	f1 := "2026-12-13T10:05:00Z"
+	f2 := "2026-12-13T10:11:00Z"
+	base := CheckCI{Job: "unit", Produtor: "app:20|suite:1020", ExternalID: "linux", Status: "failed", FinalizadoEm: &f1, VistoLote: 1, UltimoLote: 1}
+	tempDiff := CheckCI{Job: "unit", Produtor: "app:20|suite:1020", ExternalID: "linux", Status: "failed", FinalizadoEm: &f2, UltimoLote: 2}
+	resTemp := MesclarCheckCI(base, tempDiff)
+	if !resTemp.Conflito || resTemp.ConflitoIdentidade {
+		t.Fatalf("divergência apenas temporal deve marcar Conflito=true e ConflitoIdentidade=false: %+v", resTemp)
+	}
+	if resTemp.FinalizadoEm == nil || *resTemp.FinalizadoEm != f2 {
+		t.Fatalf("divergência temporal deve manter fim mais tarde %s, veio %v", f2, resTemp.FinalizadoEm)
+	}
+
+	// Conflito de identidade é monotônico e impede complementação posterior
+	idBase := CheckCI{Job: "unit", Produtor: "app:20", ExternalID: "linux", Status: "failed", VistoLote: 1, UltimoLote: 1}
+	idBad := CheckCI{Job: "unit", Produtor: "app:30|suite:1020", ExternalID: "linux", Status: "failed", UltimoLote: 2}
+	idGoodLate := CheckCI{Job: "unit", Produtor: "app:20|suite:1020", ExternalID: "linux", Status: "failed", UltimoLote: 3}
+	res1 := MesclarCheckCI(idBase, idBad)
+	if !res1.ConflitoIdentidade || !res1.Conflito || res1.Produtor != "app:20" {
+		t.Fatalf("conflito de identidade deve travar sem incorporar suite: %+v", res1)
+	}
+	res2 := MesclarCheckCI(res1, idGoodLate)
+	if !res2.ConflitoIdentidade || res2.Produtor != "app:20" {
+		t.Fatalf("ConflitoIdentidade deve permanecer monotônico após amostra posterior: %+v", res2)
+	}
 }
 
 func TestCIMetadadosInstanteFusoPrecisaoEEnvelopeComutativo(t *testing.T) {

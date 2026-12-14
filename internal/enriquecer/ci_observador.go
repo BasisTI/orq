@@ -1052,6 +1052,9 @@ func (o *ObservadorCI) falhasObrigatoriasPersistidas(
 //     exige ambos em RFC 3339 válido com `candidato.StartedAt >= sig.FinalizadoEm` (sem sobreposição).
 //     Checks independentes com `external_id` distinto ou sobrepostos nunca substituem `sig`.
 func sinalSubstituidoPorJob(forja string, sig central.SinalCI, candidato JobCI) bool {
+	if sig.ConflitoIdentidade {
+		return false
+	}
 	if candidato.ID <= sig.JobID {
 		return false
 	}
@@ -1167,26 +1170,32 @@ func jobsParaChecksCI(obs central.ObservacaoCI, jobs []JobCI) []central.CheckCI 
 }
 
 type checkHistItem struct {
-	ID           int64
-	Nome         string
-	Produtor     string
-	ExternalID   string
-	Status       string
-	AllowFailure bool
-	IniciadoEm   string
-	FinalizadoEm string
-	VistoLote    int64
-	UltimoLote   int64
-	Conflito     bool
+	ID                 int64
+	Nome               string
+	Produtor           string
+	ExternalID         string
+	Status             string
+	AllowFailure       bool
+	IniciadoEm         string
+	FinalizadoEm       string
+	VistoLote          int64
+	UltimoLote         int64
+	Conflito           bool
+	ConflitoIdentidade bool
 }
 
-// checkHistSubstitui aplica a regra unificada de substituição de cadeias no histórico GitHub (R13/R14):
+// checkHistSubstitui aplica a regra unificada de substituição de cadeias no histórico GitHub (R13–R16):
+//   - Se qualquer dos dois possui conflito de identidade (ConflitoIdentidade), NUNCA substitui nem
+//     serve de prova de substituição (B1 R16).
 //   - Exige novo.ID > ult.ID, mesmo nome literal, mesmo produtor/suite, mesmo external_id e ult já concluído.
 //   - Havendo timestamp em qualquer dos dois (ult.FinalizadoEm ou novo.IniciadoEm), exige ambos válidos em
-//     RFC 3339 e novo.IniciadoEm >= ult.FinalizadoEm (sem sobreposição).
+//     RFC 3339Nano e novo.IniciadoEm >= ult.FinalizadoEm (sem sobreposição).
 //   - Sem timestamps em ambos, NUNCA substitui se coexistiram em qualquer lote (novo.VistoLote <= ult.UltimoLote)
 //     ou se ult ainda está presente na leitura atual (B1 R12/R14).
 func checkHistSubstitui(ult, novo checkHistItem, presentesAgora map[int64]bool) bool {
+	if ult.ConflitoIdentidade || novo.ConflitoIdentidade {
+		return false
+	}
 	if novo.ID <= ult.ID {
 		return false
 	}
@@ -1265,15 +1274,16 @@ func (o *ObservadorCI) verificarCadeiasHistoricoGitHub(
 			ultLote = c.VistoLote
 		}
 		item := checkHistItem{
-			ID:           c.JobID,
-			Nome:         strings.TrimSpace(c.Job),
-			Produtor:     strings.TrimSpace(c.Produtor),
-			ExternalID:   strings.TrimSpace(c.ExternalID),
-			Status:       strings.TrimSpace(c.Status),
-			AllowFailure: c.AllowFailure,
-			VistoLote:    c.VistoLote,
-			UltimoLote:   ultLote,
-			Conflito:     c.Conflito,
+			ID:                 c.JobID,
+			Nome:               strings.TrimSpace(c.Job),
+			Produtor:           strings.TrimSpace(c.Produtor),
+			ExternalID:         strings.TrimSpace(c.ExternalID),
+			Status:             strings.TrimSpace(c.Status),
+			AllowFailure:       c.AllowFailure,
+			VistoLote:          c.VistoLote,
+			UltimoLote:         ultLote,
+			Conflito:           c.Conflito || c.ConflitoIdentidade,
+			ConflitoIdentidade: c.ConflitoIdentidade,
 		}
 		if c.IniciadoEm != nil {
 			item.IniciadoEm = strings.TrimSpace(*c.IniciadoEm)
@@ -1303,15 +1313,22 @@ func (o *ObservadorCI) verificarCadeiasHistoricoGitHub(
 				item.Conflito = true
 				item.Status = sStatus
 			}
-			prod, confProd := central.MesclarProdutorCI(item.Produtor, sProd)
-			ext, confExt := central.MesclarExternalIDCI(item.ExternalID, sExt)
+			confIdent := item.ConflitoIdentidade || s.ConflitoIdentidade
+			if !item.ConflitoIdentidade {
+				nome, prod, ext, ci := central.MesclarIdentidadeCI(item.Nome, item.Produtor, item.ExternalID, s.Job, sProd, sExt)
+				if ci {
+					confIdent = true
+				}
+				item.Nome = nome
+				item.Produtor = prod
+				item.ExternalID = ext
+			}
 			ini, confIni := central.MesclarInstanteCI(item.IniciadoEm, sIni, central.ModoInstanteInicio)
 			fim, confFim := central.MesclarInstanteCI(item.FinalizadoEm, sFim, central.ModoInstanteFim)
-			item.Produtor = prod
-			item.ExternalID = ext
 			item.IniciadoEm = ini
 			item.FinalizadoEm = fim
-			if confProd || confExt || confIni || confFim {
+			item.ConflitoIdentidade = confIdent
+			if confIdent || confIni || confFim {
 				item.Conflito = true
 			}
 			porID[s.JobID] = item
@@ -1320,17 +1337,18 @@ func (o *ObservadorCI) verificarCadeiasHistoricoGitHub(
 		iniNorm, confIni := central.MesclarInstanteCI("", sIni, central.ModoInstanteInicio)
 		fimNorm, confFim := central.MesclarInstanteCI("", sFim, central.ModoInstanteFim)
 		porID[s.JobID] = checkHistItem{
-			ID:           s.JobID,
-			Nome:         strings.TrimSpace(s.Job),
-			Produtor:     central.NormalizarProdutorCI(sProd),
-			ExternalID:   sExt,
-			Status:       sStatus,
-			AllowFailure: s.AllowFailure,
-			IniciadoEm:   iniNorm,
-			FinalizadoEm: fimNorm,
-			VistoLote:    0,
-			UltimoLote:   0,
-			Conflito:     confIni || confFim,
+			ID:                 s.JobID,
+			Nome:               strings.TrimSpace(s.Job),
+			Produtor:           central.NormalizarProdutorCI(sProd),
+			ExternalID:         sExt,
+			Status:             sStatus,
+			AllowFailure:       s.AllowFailure,
+			IniciadoEm:         iniNorm,
+			FinalizadoEm:       fimNorm,
+			VistoLote:          0,
+			UltimoLote:         0,
+			Conflito:           s.ConflitoIdentidade || confIni || confFim,
+			ConflitoIdentidade: s.ConflitoIdentidade,
 		}
 	}
 
@@ -1371,6 +1389,9 @@ func (o *ObservadorCI) verificarCadeiasHistoricoGitHub(
 		ult := cad[len(cad)-1]
 		if ult.AllowFailure {
 			continue
+		}
+		if ult.ConflitoIdentidade {
+			return false, fmt.Sprintf("inconsistência: histórico do check %q (produtor %q, external_id %q, id %d) possui conflito de identidade no escopo", ult.Nome, ult.Produtor, ult.ExternalID, ult.ID), nil
 		}
 		if ult.Conflito {
 			return false, fmt.Sprintf("inconsistência: histórico do check %q (produtor %q, external_id %q, id %d) possui estado terminal ou metadados contraditórios", ult.Nome, ult.Produtor, ult.ExternalID, ult.ID), nil

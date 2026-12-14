@@ -98,6 +98,7 @@ CREATE TABLE ci_sinal (
   web_url                TEXT COLLATE "C",
   iniciado_em            TEXT COLLATE "C",
   finalizado_em          TEXT COLLATE "C",
+  conflito_identidade    BOOLEAN NOT NULL DEFAULT FALSE,
   diagnostico_antecipado BOOLEAN NOT NULL DEFAULT TRUE CHECK (diagnostico_antecipado = TRUE),
   aceite                 BOOLEAN NOT NULL DEFAULT FALSE CHECK (aceite = FALSE),
   detectado_em           TEXT COLLATE "C" NOT NULL,
@@ -143,9 +144,10 @@ CREATE TABLE ci_check (
   iniciado_em    TEXT COLLATE "C",
   finalizado_em  TEXT COLLATE "C",
   visto_lote     BIGINT NOT NULL DEFAULT 1,
-  ultimo_lote    BIGINT NOT NULL DEFAULT 1,
-  conflito       BOOLEAN NOT NULL DEFAULT FALSE,
-  atualizado_em  TEXT COLLATE "C" NOT NULL,
+  ultimo_lote         BIGINT NOT NULL DEFAULT 1,
+  conflito            BOOLEAN NOT NULL DEFAULT FALSE,
+  conflito_identidade BOOLEAN NOT NULL DEFAULT FALSE,
+  atualizado_em       TEXT COLLATE "C" NOT NULL,
   UNIQUE (dono_id, maquina_id, forja, instancia, projeto, mr_iid, sha, pipeline_id, job_id)
 );
 
