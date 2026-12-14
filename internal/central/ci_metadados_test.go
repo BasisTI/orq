@@ -82,8 +82,11 @@ func TestCIMetadadosAppIDVersusSlug(t *testing.T) {
 	if ProdutoresSubstituiveisCI("suite:1020", "app:20|suite:1020") {
 		t.Fatalf("ausência de app.id no anterior não pode provar substituição")
 	}
-	if !ProdutoresSubstituiveisCI("", "") || !ProdutoresSubstituiveisCI("suite:1020", "suite:1020") {
-		t.Fatalf("sem app.id em ambos deve manter compatibilidade canônica por suite")
+	if ProdutoresSubstituiveisCI("", "") {
+		t.Fatalf("duas identidades vazias nunca podem provar origem comum entre IDs distintos (B1 R19)")
+	}
+	if !ProdutoresSubstituiveisCI("suite:1020", "suite:1020") || !ProdutoresSubstituiveisCI("app:20", "app:20") {
+		t.Fatalf("evidência canônica positiva igual (app ou suite) deveria permitir substituição")
 	}
 }
 

@@ -181,11 +181,18 @@ func MesclarProdutorCI(atual, novo string) (string, bool) {
 	return formatarComponentesProdutorCI(res), false
 }
 
-// ProdutoresSubstituiveisCI verifica se dois produtores de job_ids distintos comprovam a mesma
-// identidade canônica (`app` numérico, `suite`, produtor externo) para fins de substituição (retry).
-// Sem igualdade canônica (ex.: falta de app.id em um dos lados), não infere substituição ambígua.
+// ProdutoresSubstituiveisCI verifica se dois produtores de job_ids distintos no GitHub comprovam
+// positivamente a mesma identidade canônica (`app` numérico, `suite`, produtor externo) para fins
+// de substituição (retry) (B1 R19):
+//   - exige evidência canônica positiva (produtor não vazio) e igual em ambos os lados;
+//   - duas identidades vazias nunca provam origem comum entre IDs distintos.
 func ProdutoresSubstituiveisCI(ant, novo string) bool {
-	return NormalizarProdutorCI(ant) == NormalizarProdutorCI(novo)
+	a := NormalizarProdutorCI(ant)
+	b := NormalizarProdutorCI(novo)
+	if a == "" || b == "" {
+		return false
+	}
+	return a == b
 }
 
 // MesclarIdentidadeCI valida e funde em bloco os campos de identidade de um check/sinal
