@@ -389,3 +389,51 @@ func (c *Cliente) CapacidadeMaquina(ctx context.Context, maquinaID int64) (centr
 func (c *Cliente) DefinirCapacidadeMaquina(ctx context.Context, maquinaID int64, lim central.LimitesCapacidade) (central.Capacidade, error) {
 	return um[central.Capacidade](ctx, c, "DefinirCapacidadeMaquina", maquinaID, lim)
 }
+
+func (c *Cliente) AssinarCI(ctx context.Context, coord *central.Coordenador, a central.AssinaturaCI) (central.AssinaturaCI, error) {
+	return um[central.AssinaturaCI](ctx, c, "AssinarCI", coord, a)
+}
+
+func (c *Cliente) CancelarAssinaturaCI(ctx context.Context, coord *central.Coordenador, forja, instancia, projeto string, mrIID int, assinante string) error {
+	return c.nenhum(ctx, "CancelarAssinaturaCI", coord, forja, instancia, projeto, mrIID, assinante)
+}
+
+func (c *Cliente) ListarAssinaturasCI(ctx context.Context, f central.FiltroAssinaturasCI) ([]central.AssinaturaCI, error) {
+	return um[[]central.AssinaturaCI](ctx, c, "ListarAssinaturasCI", f)
+}
+
+func (c *Cliente) RegistrarObservacaoCI(ctx context.Context, obs central.ObservacaoCI) (central.ObservacaoCI, error) {
+	return um[central.ObservacaoCI](ctx, c, "RegistrarObservacaoCI", obs)
+}
+
+func (c *Cliente) RegistrarSinalCI(ctx context.Context, s central.SinalCI) (central.SinalCI, bool, error) {
+	return dois[central.SinalCI, bool](ctx, c, "RegistrarSinalCI", s)
+}
+
+func (c *Cliente) AvisosCIPendentes(ctx context.Context) ([]central.AvisoCI, error) {
+	return um[[]central.AvisoCI](ctx, c, "AvisosCIPendentes")
+}
+
+func (c *Cliente) MarcarAvisoCIEntregue(ctx context.Context, sinalID int64, assinante string) error {
+	return c.nenhum(ctx, "MarcarAvisoCIEntregue", sinalID, assinante)
+}
+
+func (c *Cliente) RegistrarFalhaAvisoCI(ctx context.Context, sinalID int64, assinante, motivo string) error {
+	return c.nenhum(ctx, "RegistrarFalhaAvisoCI", sinalID, assinante, motivo)
+}
+
+func (c *Cliente) ListarSinaisCI(ctx context.Context, f central.FiltroSinaisCI) ([]central.SinalCI, error) {
+	return um[[]central.SinalCI](ctx, c, "ListarSinaisCI", f)
+}
+
+func (c *Cliente) RegistrarChecksCI(ctx context.Context, obs central.ObservacaoCI, checks []central.CheckCI) error {
+	return c.nenhum(ctx, "RegistrarChecksCI", obs, checks)
+}
+
+func (c *Cliente) ListarChecksCI(ctx context.Context, f central.FiltroSinaisCI) ([]central.CheckCI, error) {
+	return um[[]central.CheckCI](ctx, c, "ListarChecksCI", f)
+}
+
+func (c *Cliente) ConsultarMetricasCI(ctx context.Context, f central.FiltroMetricasCI) (central.RelatorioMetricasCI, error) {
+	return um[central.RelatorioMetricasCI](ctx, c, "ConsultarMetricasCI", f)
+}

@@ -287,6 +287,7 @@ var camposDoDiario = map[string][]string{
 	"reserva.liberar":         {"id", "dono", "geracao", "motivo"},
 	"reserva.expirar":         {"id", "maquina_id", "classe", "dono", "geracao", "motivo"},
 	"capacidade.definir":      {"maquina_id", "executor", "revisor", "build_pesado"},
+	"ci.assinar":              {"forja", "projeto", "mr_iid", "url", "assinante"},
 }
 
 const detalheOmitido = "detalhe omitido"

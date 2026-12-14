@@ -222,6 +222,7 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 			d.Specs = &enriquecer.ConferenciaSpecs{E: e, Log: func(format string, args ...any) { logw(format, args...) }}
 			d.LeituraSpecs = &enriquecer.LeituraSpecs{E: e, Log: func(format string, args ...any) { logw(format, args...) }}
 			d.Nomes = &enriquecer.Nomes{St: e.St, F: e.F, Log: func(format string, args ...any) { logw(format, args...) }}
+			d.ObservadorCI = &enriquecer.ObservadorCI{St: e.St, F: e.F, Log: func(format string, args ...any) { logw("ci: "+format, args...) }}
 			if limpeza.LigadaPeloAmbiente(a.Env) {
 				l, err := a.limpador(ctx)
 				if err != nil {

@@ -93,6 +93,7 @@ var titulosDoDiario = map[string]string{
 	"reserva.liberar":         "Reserva liberada",
 	"reserva.expirar":         "Reserva expirada",
 	"capacidade.definir":      "Capacidade da máquina definida",
+	"ci.assinar":              "Assinatura de CI registrada",
 }
 
 // vistaEvento monta o evento legível a partir do tipo e do detalhe cru do diário.
