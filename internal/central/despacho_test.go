@@ -2,6 +2,8 @@ package central_test
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"sync"
 	"testing"
@@ -1543,4 +1545,510 @@ func TestIsolamentoTentativaR8CombinadoHistoricoLegadoELeitura(t *testing.T) {
 	}); err != nil || !alt || u5Done.Status != "done" {
 		t.Fatalf("Menor 2: done legado com --pane sem controle 2E deveria passar, veio us=%+v alt=%v err=%v", u5Done, alt, err)
 	}
+}
+
+// TestMatrizIsolamentoR9Alternativa1 transforma a matriz completa do parecer R8 em asserções
+// transacionais da Store, comparando estado integral (US, reserva, controle, revisão e diário)
+// antes e depois de cada recusa, em três ordens (A: antes, B: depois, C: corrida concorrente com
+// repetição histórica R1) e preservando o controle positivo da própria tentativa vigente.
+func TestMatrizIsolamentoR9Alternativa1(t *testing.T) {
+	ctx := context.Background()
+	sha1 := "1111111111111111111111111111111111111111"
+	sha2 := "2222222222222222222222222222222222222222"
+	famExec := "gemini"
+	papelRev := "revisao"
+	statusRev := "rev"
+	paneP30 := "w1:p30"
+	paneP31 := "w1:p31"
+	paneP32 := "w1:p32"
+	esfLow := "low"
+	rod1 := 1
+	rod2 := 2
+	causaCI := "ci"
+
+	type estadoIntegral struct {
+		US       string
+		Reserva  string
+		Controle string
+		Revisoes string
+		Diario   string
+	}
+
+	capturarEstado := func(t *testing.T, st *central.Store, db *sql.DB, coord central.Coordenador, oID int64, u refs.US) estadoIntegral {
+		t.Helper()
+		o, err := st.VerOnda(ctx, oID)
+		if err != nil {
+			t.Fatalf("VerOnda: %v", err)
+		}
+		var usJSON string
+		for _, x := range o.US {
+			if x.Projeto == u.Projeto && x.Ref == u.Ref {
+				b, _ := json.Marshal(x)
+				usJSON = string(b)
+			}
+		}
+		resList, err := st.ListarReservas(ctx, central.FiltroReservas{OndaID: oID})
+		if err != nil {
+			t.Fatalf("ListarReservas: %v", err)
+		}
+		bRes, _ := json.Marshal(resList)
+		rows, err := db.QueryContext(ctx, `SELECT reserva_id, geracao, conferido, divergencia, COALESCE(motivo,''), COALESCE(resolvido_em,''), COALESCE(pane_observado,''), atualizado_em FROM despacho_controle ORDER BY id`)
+		if err != nil {
+			t.Fatalf("query despacho_controle: %v", err)
+		}
+		var controles []string
+		for rows.Next() {
+			var rid, gen int64
+			var conf, div bool
+			var mot, resv, pn, atu string
+			if err := rows.Scan(&rid, &gen, &conf, &div, &mot, &resv, &pn, &atu); err != nil {
+				rows.Close()
+				t.Fatalf("scan despacho_controle: %v", err)
+			}
+			controles = append(controles, fmt.Sprintf("%d/%d:conf=%v:div=%v:mot=%s:res=%s:pn=%s:atu=%s", rid, gen, conf, div, mot, resv, pn, atu))
+		}
+		rows.Close()
+		bDC, _ := json.Marshal(controles)
+		met, err := st.ConsultarMetricas(ctx, &coord, central.FiltroMetricas{US: &u})
+		if err != nil {
+			t.Fatalf("ConsultarMetricas: %v", err)
+		}
+		bRev, _ := json.Marshal(met.Revisoes)
+		evs, err := st.Diario(ctx, &coord, central.FiltroDiario{OndaID: oID})
+		if err != nil {
+			t.Fatalf("Diario: %v", err)
+		}
+		bEv, _ := json.Marshal(evs)
+		return estadoIntegral{
+			US:       usJSON,
+			Reserva:  string(bRes),
+			Controle: string(bDC),
+			Revisoes: string(bRev),
+			Diario:   string(bEv),
+		}
+	}
+
+	type cenarioR9 struct {
+		st      *central.Store
+		db      *sql.DB
+		coord   central.Coordenador
+		ondaID  int64
+		u       refs.US
+		resR1   central.Reserva
+		resAnt  central.Reserva
+		resVig  central.Reserva
+		cR2     central.ContratoDespacho
+		avancar func(time.Duration)
+	}
+
+	novoCenario := func(t *testing.T) cenarioR9 {
+		t.Helper()
+		dsn := pgteste.Novo(t)
+		st, err := central.Open(ctx, dsn)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		db, err := sql.Open("pgx", dsn)
+		if err != nil {
+			t.Fatalf("sql.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		agora := time.Date(2026, 12, 14, 18, 0, 0, 0, time.UTC)
+		st.Now = func() time.Time { return agora }
+		coord, err := st.RegistrarCoord(ctx, central.Registro{Nome: "coord-r9", Pane: "w1:p1", Projeto: "orq"})
+		if err != nil {
+			t.Fatalf("RegistrarCoord: %v", err)
+		}
+		u := refs.US{Projeto: "orq", Ref: 170}
+		o, err := st.CriarOnda(ctx, coord, central.NovaOnda{
+			Nome: "onda-r9", Titulo: "Matriz R9", Ate: "mr-pronta", Ordem: "livre", US: []refs.US{u},
+		})
+		if err != nil {
+			t.Fatalf("CriarOnda: %v", err)
+		}
+		novoC := func(rod int, sha string) central.ContratoDespacho {
+			c := contratoImplementacaoValido()
+			c.Onda = fmt.Sprint(o.ID)
+			c.US = u.Chave()
+			c.Papel = "revisao"
+			c.Rodada = rod
+			c.SHA = sha
+			c.ExecutorFamilia = &famExec
+			c.Escolhido = &central.ModeloContrato{
+				Alias: "revisor-padrao", Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium", Familia: "gpt",
+			}
+			return c
+		}
+		// R1 gravada e liberada.
+		c1 := novoC(1, sha1)
+		resR1, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+			OndaID: o.ID, US: &u, Classe: central.ClasseRevisor, Papel: "revisao", ChaveIdempotente: "r9-r1",
+		})
+		if err != nil {
+			t.Fatalf("reservar R1: %v", err)
+		}
+		if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+			ID: resR1.ID, Geracao: resR1.Geracao, PaneID: &paneP30, StatusUS: &statusRev, Papel: &papelRev, Rodada: &rod1,
+			Contrato: &c1, Observado: &central.IdentidadeObservada{PaneID: paneP30, Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium"},
+		}); err != nil {
+			t.Fatalf("renovar R1: %v", err)
+		}
+		if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+			Rodada: 1, ReservaID: &resR1.ID, Geracao: &resR1.Geracao, Pane: &paneP30,
+			SHA: &sha1, Resultado: "devolvida", CausaRetorno: &causaCI, Achados: &central.AchadosRevisao{Bloqueante: 1},
+		}); err != nil {
+			t.Fatalf("registrar R1: %v", err)
+		}
+		agora = agora.Add(2 * time.Second)
+		if _, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
+			ID: resR1.ID, Geracao: resR1.Geracao, Motivo: "devolvida_r1",
+			PaneVerificado: &central.PaneVerificado{PaneID: paneP30, Status: "done", VerificadoEm: agora.Format(time.RFC3339Nano), Geracao: resR1.Geracao},
+		}); err != nil {
+			t.Fatalf("liberar R1: %v", err)
+		}
+		// R2 antiga (equivalente a 5/3 p31) liberada sem resultado.
+		c2 := novoC(2, sha2)
+		resAnt, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+			OndaID: o.ID, US: &u, Classe: central.ClasseRevisor, Papel: "revisao", ChaveIdempotente: "r9-ant",
+		})
+		if err != nil {
+			t.Fatalf("reservar ant: %v", err)
+		}
+		if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+			ID: resAnt.ID, Geracao: resAnt.Geracao, PaneID: &paneP31, StatusUS: &statusRev, Papel: &papelRev, Rodada: &rod2,
+			Contrato: &c2, Observado: &central.IdentidadeObservada{PaneID: paneP31, Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium"},
+		}); err != nil {
+			t.Fatalf("renovar ant: %v", err)
+		}
+		agora = agora.Add(2 * time.Second)
+		if _, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
+			ID: resAnt.ID, Geracao: resAnt.Geracao, Motivo: "sem_resultado",
+			PaneVerificado: &central.PaneVerificado{PaneID: paneP31, Status: "done", VerificadoEm: agora.Format(time.RFC3339Nano), Geracao: resAnt.Geracao},
+		}); err != nil {
+			t.Fatalf("liberar ant: %v", err)
+		}
+		// R2 vigente (equivalente a 6/4 p32) ativa e conferida.
+		resVig, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+			OndaID: o.ID, US: &u, Classe: central.ClasseRevisor, Papel: "revisao", ChaveIdempotente: "r9-vig",
+		})
+		if err != nil {
+			t.Fatalf("reservar vig: %v", err)
+		}
+		if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+			ID: resVig.ID, Geracao: resVig.Geracao, PaneID: &paneP32, StatusUS: &statusRev, Papel: &papelRev, Rodada: &rod2,
+			Contrato: &c2, Observado: &central.IdentidadeObservada{PaneID: paneP32, Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium"},
+		}); err != nil {
+			t.Fatalf("renovar vig: %v", err)
+		}
+		return cenarioR9{
+			st: st, db: db, coord: coord, ondaID: o.ID, u: u,
+			resR1: resR1, resAnt: resAnt, resVig: resVig, cR2: c2,
+			avancar: func(d time.Duration) { agora = agora.Add(d) },
+		}
+	}
+
+	// Referência: execução isolada da vigente (done 6/4 p32) para comparar com a corrida C.
+	refCen := novoCenario(t)
+	if _, alt, err := refCen.st.AtualizarStatus(ctx, &refCen.coord, refCen.u, central.MudancaStatus{
+		Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+		ReservaID: &refCen.resVig.ID, Geracao: &refCen.resVig.Geracao, Pane: &paneP32,
+	}); err != nil || !alt {
+		t.Fatalf("referência vigente isolada falhou: alt=%v err=%v", alt, err)
+	}
+	estadoRefIsolado := capturarEstado(t, refCen.st, refCen.db, refCen.coord, refCen.ondaID, refCen.u)
+
+	type casoRejeicao struct {
+		nome    string
+		montar  func(c cenarioR9) central.MudancaStatus
+		codigoA string
+		codigoB string
+	}
+	casos := []casoRejeicao{
+		{
+			nome: "full_antiga_p31",
+			montar: func(c cenarioR9) central.MudancaStatus {
+				return central.MudancaStatus{
+					Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+					ReservaID: &c.resAnt.ID, Geracao: &c.resAnt.Geracao, Pane: &paneP31,
+				}
+			},
+			codigoA: "tentativa_encerrada", codigoB: "tentativa_encerrada",
+		},
+		{
+			nome: "r5_so_reserva_antiga_p31",
+			montar: func(c cenarioR9) central.MudancaStatus {
+				return central.MudancaStatus{
+					Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+					ReservaID: &c.resAnt.ID, Pane: &paneP31,
+				}
+			},
+			codigoA: "tentativa_encerrada", codigoB: "tentativa_encerrada",
+		},
+		{
+			nome: "g3_so_geracao_antiga_p31",
+			montar: func(c cenarioR9) central.MudancaStatus {
+				return central.MudancaStatus{
+					Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+					Geracao: &c.resAnt.Geracao, Pane: &paneP31,
+				}
+			},
+			codigoA: "tentativa_encerrada", codigoB: "tentativa_encerrada",
+		},
+		{
+			nome: "mix_6_3_p31",
+			montar: func(c cenarioR9) central.MudancaStatus {
+				return central.MudancaStatus{
+					Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+					ReservaID: &c.resVig.ID, Geracao: &c.resAnt.Geracao, Pane: &paneP31,
+				}
+			},
+			codigoA: "tentativa_encerrada", codigoB: "tentativa_encerrada",
+		},
+		{
+			nome: "mix2_5_4_p31",
+			montar: func(c cenarioR9) central.MudancaStatus {
+				return central.MudancaStatus{
+					Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+					ReservaID: &c.resAnt.ID, Geracao: &c.resVig.Geracao, Pane: &paneP31,
+				}
+			},
+			codigoA: "tentativa_encerrada", codigoB: "tentativa_encerrada",
+		},
+		{
+			nome: "p_apenas_p31",
+			montar: func(c cenarioR9) central.MudancaStatus {
+				return central.MudancaStatus{
+					Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+					Pane: &paneP31,
+				}
+			},
+			codigoA: "tentativa_obrigatoria", codigoB: "tentativa_obrigatoria",
+		},
+		{
+			nome: "r6_so_reserva_vigente_p31",
+			montar: func(c cenarioR9) central.MudancaStatus {
+				return central.MudancaStatus{
+					Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+					ReservaID: &c.resVig.ID, Pane: &paneP31,
+				}
+			},
+			codigoA: "tentativa_obrigatoria", codigoB: "tentativa_obrigatoria",
+		},
+		{
+			nome: "g4_so_geracao_vigente_p31",
+			montar: func(c cenarioR9) central.MudancaStatus {
+				return central.MudancaStatus{
+					Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+					Geracao: &c.resVig.Geracao, Pane: &paneP31,
+				}
+			},
+			codigoA: "tentativa_obrigatoria", codigoB: "tentativa_obrigatoria",
+		},
+		{
+			nome: "low_sem_ids_esforco_low",
+			montar: func(c cenarioR9) central.MudancaStatus {
+				return central.MudancaStatus{
+					Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+					Esforco: &esfLow,
+				}
+			},
+			codigoA: "tentativa_obrigatoria", codigoB: "tentativa_obrigatoria",
+		},
+		{
+			nome: "sin_sem_ids_nem_pane",
+			montar: func(c cenarioR9) central.MudancaStatus {
+				return central.MudancaStatus{
+					Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+				}
+			},
+			codigoA: "tentativa_obrigatoria", codigoB: "tentativa_obrigatoria",
+		},
+		{
+			nome: "exec_combinado_so_p31",
+			montar: func(c cenarioR9) central.MudancaStatus {
+				return central.MudancaStatus{
+					Status: "exec", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{Bloqueante: 1},
+					CausaRetorno: &causaCI, Pane: &paneP31,
+				}
+			},
+			codigoA: "tentativa_obrigatoria", codigoB: "tentativa_obrigatoria",
+		},
+		{
+			nome: "wait_antiga_5_3_p31",
+			montar: func(c cenarioR9) central.MudancaStatus {
+				return central.MudancaStatus{
+					Status: "wait", ReservaID: &c.resAnt.ID, Geracao: &c.resAnt.Geracao, Pane: &paneP31,
+				}
+			},
+			codigoA: "tentativa_encerrada", codigoB: "tentativa_encerrada",
+		},
+	}
+
+	for _, tc := range casos {
+		t.Run(tc.nome, func(t *testing.T) {
+			// Ordem A: entrada em teste ANTES da vigente (com comparação integral antes/depois + pane herdado na vigente!).
+			cA := novoCenario(t)
+			antesA := capturarEstado(t, cA.st, cA.db, cA.coord, cA.ondaID, cA.u)
+			if _, _, err := cA.st.AtualizarStatus(ctx, &cA.coord, cA.u, tc.montar(cA)); output.AsError(err).Code != tc.codigoA {
+				t.Fatalf("Ordem A (%s): esperava %q, veio %v", tc.nome, tc.codigoA, err)
+			}
+			depoisA := capturarEstado(t, cA.st, cA.db, cA.coord, cA.ondaID, cA.u)
+			if antesA != depoisA {
+				t.Fatalf("Ordem A (%s): recusa alterou estado persistido!\nantes=%+v\ndepois=%+v", tc.nome, antesA, depoisA)
+			}
+			// Vigente (omitindo --pane para testar herança limpa!) deve concluir com sucesso!
+			if _, alt, err := cA.st.AtualizarStatus(ctx, &cA.coord, cA.u, central.MudancaStatus{
+				Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+				ReservaID: &cA.resVig.ID, Geracao: &cA.resVig.Geracao,
+			}); err != nil || !alt {
+				t.Fatalf("Ordem A (%s): vigente após recusa (com pane herdado) falhou: alt=%v err=%v", tc.nome, alt, err)
+			}
+			// Repetição da vigente sem alteração.
+			if _, alt, err := cA.st.AtualizarStatus(ctx, &cA.coord, cA.u, central.MudancaStatus{
+				Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+				ReservaID: &cA.resVig.ID, Geracao: &cA.resVig.Geracao, Pane: &paneP32,
+			}); err != nil || alt {
+				t.Fatalf("Ordem A (%s): repetição vigente deveria ser alterada=false, veio alt=%v err=%v", tc.nome, alt, err)
+			}
+
+			// Ordem B: vigente primeiro -> entrada em teste depois -> comparação integral -> repetição vigente!
+			cB := novoCenario(t)
+			if _, alt, err := cB.st.AtualizarStatus(ctx, &cB.coord, cB.u, central.MudancaStatus{
+				Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+				ReservaID: &cB.resVig.ID, Geracao: &cB.resVig.Geracao, Pane: &paneP32,
+			}); err != nil || !alt {
+				t.Fatalf("Ordem B (%s): vigente falhou: alt=%v err=%v", tc.nome, alt, err)
+			}
+			antesB := capturarEstado(t, cB.st, cB.db, cB.coord, cB.ondaID, cB.u)
+			if _, _, err := cB.st.AtualizarStatus(ctx, &cB.coord, cB.u, tc.montar(cB)); output.AsError(err).Code != tc.codigoB {
+				t.Fatalf("Ordem B (%s): esperava %q, veio %v", tc.nome, tc.codigoB, err)
+			}
+			depoisB := capturarEstado(t, cB.st, cB.db, cB.coord, cB.ondaID, cB.u)
+			if antesB != depoisB {
+				t.Fatalf("Ordem B (%s): recusa alterou estado persistido!\nantes=%+v\ndepois=%+v", tc.nome, antesB, depoisB)
+			}
+			if _, alt, err := cB.st.AtualizarStatus(ctx, &cB.coord, cB.u, central.MudancaStatus{
+				Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+				ReservaID: &cB.resVig.ID, Geracao: &cB.resVig.Geracao, Pane: &paneP32,
+			}); err != nil || alt {
+				t.Fatalf("Ordem B (%s): repetição vigente após recusa falhou: alt=%v err=%v", tc.nome, alt, err)
+			}
+
+			// Ordem C: corrida concorrente (entrada em teste + vigente + repetição histórica R1) ->
+			// estado final deve coincidir integralmente com a execução isolada da vigente!
+			cC := novoCenario(t)
+			var errTeste, errVig, errHist error
+			var altVig bool
+			var repHist central.ResultadoRegistroRevisao
+			var wg sync.WaitGroup
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				_, _, errTeste = cC.st.AtualizarStatus(ctx, &cC.coord, cC.u, tc.montar(cC))
+			}()
+			go func() {
+				defer wg.Done()
+				_, altVig, errVig = cC.st.AtualizarStatus(ctx, &cC.coord, cC.u, central.MudancaStatus{
+					Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+					ReservaID: &cC.resVig.ID, Geracao: &cC.resVig.Geracao, Pane: &paneP32,
+				})
+			}()
+			go func() {
+				defer wg.Done()
+				repHist, errHist = cC.st.RegistrarRevisao(ctx, &cC.coord, cC.u, central.NovaRevisao{
+					Rodada: 1, ReservaID: &cC.resR1.ID, Geracao: &cC.resR1.Geracao, Pane: &paneP30,
+					SHA: &sha1, Resultado: "devolvida", CausaRetorno: &causaCI, Achados: &central.AchadosRevisao{Bloqueante: 1},
+				})
+			}()
+			wg.Wait()
+			if output.AsError(errTeste).Code != tc.codigoA {
+				t.Fatalf("Ordem C (%s): entrada em teste deveria falhar com %q, veio %v", tc.nome, tc.codigoA, errTeste)
+			}
+			if errVig != nil || !altVig {
+				t.Fatalf("Ordem C (%s): vigente deveria concluir com alterada=true, veio alt=%v err=%v", tc.nome, altVig, errVig)
+			}
+			if errHist != nil || repHist.Criada || repHist.Atualizada {
+				t.Fatalf("Ordem C (%s): repetição histórica R1 deveria ser idempotente, veio %+v err=%v", tc.nome, repHist, errHist)
+			}
+			estadoFinalC := capturarEstado(t, cC.st, cC.db, cC.coord, cC.ondaID, cC.u)
+			if estadoFinalC != estadoRefIsolado {
+				t.Fatalf("Ordem C (%s): estado final difere da execução isolada da vigente!\nfinal=%+v\nref=%+v", tc.nome, estadoFinalC, estadoRefIsolado)
+			}
+		})
+	}
+
+	// Controle positivo: 6/4 com pane incompatível (p31) DEVE persistir divergência e bloquear até reconferência!
+	t.Run("real_controle_positivo_6_4_p31", func(t *testing.T) {
+		c := novoCenario(t)
+		if _, _, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao, Pane: &paneP31,
+		}); output.AsError(err).Code != "divergencia_modelo" {
+			t.Fatalf("controle positivo 6/4 p31 deveria falhar com divergencia_modelo, veio %v", err)
+		}
+		var divPers bool
+		if err := c.db.QueryRowContext(ctx, `SELECT divergencia FROM despacho_controle WHERE reserva_id = $1`, c.resVig.ID).Scan(&divPers); err != nil || !divPers {
+			t.Fatalf("esperava divergência persistida em despacho_controle, veio div=%v err=%v", divPers, err)
+		}
+		if _, _, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao, Pane: &paneP32,
+		}); output.AsError(err).Code != "divergencia_modelo" {
+			t.Fatalf("done após divergência real deveria permanecer bloqueado, veio %v", err)
+		}
+		if _, err := c.st.RegistrarConferenciaDespacho(ctx, &c.coord, c.resVig.ID, c.cR2, central.IdentidadeObservada{
+			PaneID: paneP32, Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium",
+		}); err != nil {
+			t.Fatalf("reconferência positiva falhou: %v", err)
+		}
+		if _, alt, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao, Pane: &paneP32,
+		}); err != nil || !alt {
+			t.Fatalf("done após reconferência positiva deveria passar, veio alt=%v err=%v", alt, err)
+		}
+	})
+
+	// Recuperação administrativa explícita (`wait` SEM reserva/geração) continua funcionando;
+	// repetição do done combinado identificado após liberação da reserva é idempotente sem alterar nada!
+	t.Run("wait_administrativo_e_repeticao_done_pos_liberacao", func(t *testing.T) {
+		c := novoCenario(t)
+		if uW, alt, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, central.MudancaStatus{Status: "wait"}); err != nil || !alt || uW.Status != "wait" {
+			t.Fatalf("wait administrativo explícito sem IDs deveria funcionar, veio us=%+v alt=%v err=%v", uW, alt, err)
+		}
+		// Novo cenário para testar repetição do done combinado após liberar a reserva vigente.
+		c2 := novoCenario(t)
+		if _, alt, err := c2.st.AtualizarStatus(ctx, &c2.coord, c2.u, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			ReservaID: &c2.resVig.ID, Geracao: &c2.resVig.Geracao, Pane: &paneP32,
+		}); err != nil || !alt {
+			t.Fatalf("done vigente falhou: alt=%v err=%v", alt, err)
+		}
+		c2.avancar(2 * time.Second)
+		if _, err := c2.st.LiberarReserva(ctx, &c2.coord, central.PedidoLiberacao{
+			ID: c2.resVig.ID, Geracao: c2.resVig.Geracao, Motivo: "concluida",
+			PaneVerificado: &central.PaneVerificado{PaneID: paneP32, Status: "done", VerificadoEm: c2.st.Now().Format(time.RFC3339Nano), Geracao: c2.resVig.Geracao},
+		}); err != nil {
+			t.Fatalf("liberar vigente: %v", err)
+		}
+		antes := capturarEstado(t, c2.st, c2.db, c2.coord, c2.ondaID, c2.u)
+		if _, alt, err := c2.st.AtualizarStatus(ctx, &c2.coord, c2.u, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			ReservaID: &c2.resVig.ID, Geracao: &c2.resVig.Geracao, Pane: &paneP32,
+		}); err != nil || alt {
+			t.Fatalf("repetição idempotente do done combinado após liberação deveria retornar alterada=false sem erro, veio alt=%v err=%v", alt, err)
+		}
+		depois := capturarEstado(t, c2.st, c2.db, c2.coord, c2.ondaID, c2.u)
+		if antes != depois {
+			t.Fatalf("repetição idempotente pós-liberação alterou estado!")
+		}
+		// Já 5/3 pós-liberação continua recusada com tentativa_encerrada sem alterar estado.
+		if _, _, err := c2.st.AtualizarStatus(ctx, &c2.coord, c2.u, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			ReservaID: &c2.resAnt.ID, Geracao: &c2.resAnt.Geracao, Pane: &paneP31,
+		}); output.AsError(err).Code != "tentativa_encerrada" {
+			t.Fatalf("5/3 pós-liberação deveria falhar com tentativa_encerrada, veio %v", err)
+		}
+	})
 }

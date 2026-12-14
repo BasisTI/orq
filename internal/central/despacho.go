@@ -1408,99 +1408,245 @@ func (s *Store) verificarConferenciaReservaTx(
 	return nil, false, nil
 }
 
-// validarIdentidadeStatusUSTx garante que `orq us status` (para status != wait, inclusive done)
-// confira PRIMEIRO a identidade da tentativa produtora (reserva_id/geracao, se informados) antes
-// de comparar pane/modelo/esforço ou gravar divergência na tentativa vigente. Assim, uma entrega
-// obsoleta (ex.: 5/3 com pane antigo) é recusada com tentativa_encerrada sem invalidar 6/4,
-// preservando a gravação de divergência quando a incompatibilidade parte da própria tentativa vigente.
-func (s *Store) validarIdentidadeStatusUSTx(
+// tipoOperacaoStatus classifica cada chamada de AtualizarStatus dentro da transação antes de
+// qualquer comparação de identidade, escrita de divergência ou mutação da US/reserva.
+type tipoOperacaoStatus string
+
+const (
+	opStatusLegado           tipoOperacaoStatus = "legado"
+	opStatusAdministrativa   tipoOperacaoStatus = "administrativa"
+	opStatusEntregaCombinada tipoOperacaoStatus = "entrega_combinada"
+	opStatusComTentativa     tipoOperacaoStatus = "status_com_tentativa"
+)
+
+// classificarEResolverTentativaStatusTx implementa a alternativa 1 do desenho A:
+// na mesma transação e ANTES de qualquer efeito (inclusive persistência de divergência,
+// herança ou atualização da US/reserva), classifica a operação e resolve a tentativa produtora.
+//
+// Regras:
+//   - Entrega combinada controlada (`temRevisao` com controle 2E ou IDs): valida primeiro IDs
+//     divergentes (`tentativa_encerrada`), depois exige o par completo `--reserva` + `--geracao`
+//     (`tentativa_obrigatoria`), sem gravar divergência nem alterar estado. Repetição idempotente
+//     pós-liberação do `done` combinado identificado é reconhecida sem escrita.
+//   - Status com tentativa explícita (inclusive `wait` com `--reserva`/`--geracao`): recusa
+//     identificação obsoleta (`tentativa_encerrada`) ou incompleta (`tentativa_obrigatoria`) sem escrita.
+//   - Legado sem controle 2E e sem IDs: liberado integralmente.
+//   - Administração explícita sem IDs e sem revisão combinada: `wait` de recuperação é livre;
+//     demais status preservam a conferência contra a tentativa vigente/última conferida do ciclo.
+func (s *Store) classificarEResolverTentativaStatusTx(
 	ctx context.Context,
 	tx *tx,
 	coord *Coordenador,
-	projeto string,
-	ref, ciclo int,
-	statusDestino string,
-	reservaID, geracao *int64,
-	paneEfetivo, papelEfetivo *string,
-	rodadaEfetiva *int,
-	modeloEfetivo, esforcoEfetivo *string,
-) (errNegocio error, persistiuDivergencia bool, errDB error) {
-	if s.ultima < 24 || statusDestino == "wait" {
-		return nil, false, nil
+	alvo usAlvo,
+	atual US,
+	m MudancaStatus,
+	temRevisao bool,
+	rodadaRev int,
+	efPane, efPapel *string,
+	efRodada *int,
+	efModelo, efEsforco *string,
+) (resResolvidaID int64, errNegocio error, persistiuDivergencia bool, errDB error) {
+	if s.ultima < 24 {
+		return 0, nil, false, nil
 	}
-	var resID, resGen int64
-	var ativa bool
-	err := tx.QueryRowContext(ctx, `
+
+	var temControleCiclo bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM despacho_controle
+			WHERE projeto = ? AND ref = ? AND ciclo = ?
+		)`, alvo.Projeto, alvo.Ref, atual.Ciclo).Scan(&temControleCiclo); err != nil {
+		return 0, nil, false, err
+	}
+
+	temAlgumID := m.ReservaID != nil || m.Geracao != nil
+	var op tipoOperacaoStatus
+	switch {
+	case temRevisao && (temControleCiclo || temAlgumID):
+		op = opStatusEntregaCombinada
+	case temAlgumID:
+		op = opStatusComTentativa
+	case !temControleCiclo:
+		op = opStatusLegado
+	default:
+		op = opStatusAdministrativa
+	}
+
+	if op == opStatusLegado {
+		return 0, nil, false, nil
+	}
+
+	// Carrega reserva ativa da US (priorizando a classe de revisão quando é entrega combinada,
+	// e a reserva ativa com controle conferido mais recente nos demais casos).
+	var (
+		ativoID    int64
+		ativoGen   int64
+		temAtiva   bool
+		confID     int64
+		confGen    int64
+		temConfAtv bool
+	)
+	if op == opStatusEntregaCombinada {
+		errAt := tx.QueryRowContext(ctx, `
+			SELECT id, geracao
+			FROM reserva
+			WHERE projeto = ? AND ref = ? AND classe = ? AND estado = ?
+			ORDER BY id DESC LIMIT 1`, alvo.Projeto, alvo.Ref, ClasseRevisor, ReservaAtiva).Scan(&ativoID, &ativoGen)
+		if errAt == nil {
+			temAtiva = true
+		} else if !semLinha(errAt) {
+			return 0, nil, false, errAt
+		}
+	}
+	errConf := tx.QueryRowContext(ctx, `
 		SELECT dc.reserva_id, r.geracao
 		FROM despacho_controle dc
 		JOIN reserva r ON r.id = dc.reserva_id
 		WHERE dc.projeto = ? AND dc.ref = ? AND r.estado = ? AND dc.conferido = TRUE AND dc.divergencia = FALSE
-		ORDER BY dc.id DESC LIMIT 1`, projeto, ref, ReservaAtiva).Scan(&resID, &resGen)
-	if err == nil {
-		ativa = true
-	} else if semLinha(err) {
-		// Se o chamador identificou explicitamente uma tentativa (reserva/geração) mas não há
-		// reserva ativa correspondente, recusa como tentativa_encerrada antes de qualquer comparação.
-		if reservaID != nil || geracao != nil {
-			var resAtivaID, resAtivaGen int64
-			errAt := tx.QueryRowContext(ctx, `
-				SELECT id, geracao
-				FROM reserva
-				WHERE projeto = ? AND ref = ? AND estado = ?
-				ORDER BY id DESC LIMIT 1`, projeto, ref, ReservaAtiva).Scan(&resAtivaID, &resAtivaGen)
-			if semLinha(errAt) {
-				return erroContrato(
-					"tentativa_encerrada",
-					fmt.Sprintf("não há reserva ativa para %s/%d correspondente à tentativa informada", projeto, ref),
-					"descarte a entrega da tentativa encerrada",
-				), false, nil
+		ORDER BY dc.id DESC LIMIT 1`, alvo.Projeto, alvo.Ref, ReservaAtiva).Scan(&confID, &confGen)
+	if errConf == nil {
+		temConfAtv = true
+		if !temAtiva {
+			ativoID, ativoGen, temAtiva = confID, confGen, true
+		}
+	} else if !semLinha(errConf) {
+		return 0, nil, false, errConf
+	}
+	if !temAtiva {
+		errAny := tx.QueryRowContext(ctx, `
+			SELECT id, geracao
+			FROM reserva
+			WHERE projeto = ? AND ref = ? AND estado = ?
+			ORDER BY id DESC LIMIT 1`, alvo.Projeto, alvo.Ref, ReservaAtiva).Scan(&ativoID, &ativoGen)
+		if errAny == nil {
+			temAtiva = true
+		} else if !semLinha(errAny) {
+			return 0, nil, false, errAny
+		}
+	}
+
+	// 1. Entregas combinadas controladas e status com tentativa explícita:
+	// valida tentativa produtora ANTES de qualquer comparação de identidade ou divergência!
+	if op == opStatusEntregaCombinada || op == opStatusComTentativa {
+		// Caso especial de repetição idempotente do `done` combinado identificado após liberação da reserva.
+		if op == opStatusEntregaCombinada && !temAtiva && atual.Status == "done" && m.Status == "done" &&
+			m.ReservaID != nil && m.Geracao != nil && rodadaRev >= 1 {
+			existente, achou, errLer := s.lerRevisaoRodada(ctx, tx, alvo.Projeto, alvo.Ref, atual.Ciclo, rodadaRev)
+			if errLer != nil {
+				return 0, nil, false, errLer
 			}
-			if errAt != nil {
-				return nil, false, errAt
-			}
-			if (reservaID != nil && *reservaID != resAtivaID) || (geracao != nil && *geracao != resAtivaGen) {
-				return erroContrato(
-					"tentativa_encerrada",
-					fmt.Sprintf("entrega da tentativa (%d/%d) não corresponde à reserva ativa (%d/%d)", derefInt64(reservaID), derefInt64(geracao), resAtivaID, resAtivaGen),
-					"descarte a entrega da tentativa anterior e aguarde a tentativa vigente",
-				), false, nil
+			if achou && existente.ReservaID != nil && *existente.ReservaID == *m.ReservaID &&
+				existente.Geracao != nil && *existente.Geracao == *m.Geracao &&
+				existente.Resultado == "aprovada" && iguais(existente.SHA, m.SHA) &&
+				achadosIguais(existente.Achados, m.Achados) && iguais(existente.CausaRetorno, m.CausaRetorno) {
+				paneOK := true
+				if m.Pane != nil && strings.TrimSpace(*m.Pane) != "" {
+					var paneProd sql.NullString
+					errPn := tx.QueryRowContext(ctx, `
+						SELECT COALESCE(NULLIF(dc.pane_observado, ''), r.pane_id)
+						FROM reserva r
+						LEFT JOIN despacho_controle dc ON dc.reserva_id = r.id
+						WHERE r.id = ?`, *existente.ReservaID).Scan(&paneProd)
+					if errPn == nil && paneProd.Valid && strings.TrimSpace(paneProd.String) != "" &&
+						strings.TrimSpace(*m.Pane) != strings.TrimSpace(paneProd.String) {
+						paneOK = false
+					}
+				}
+				if paneOK {
+					return 0, nil, false, nil
+				}
 			}
 		}
-		if statusDestino != "done" {
-			return nil, false, nil
+
+		if !temAtiva {
+			return 0, erroContrato(
+				"tentativa_encerrada",
+				fmt.Sprintf("não há reserva ativa para %s/%d correspondente à tentativa informada", alvo.Projeto, alvo.Ref),
+				"descarte a entrega da tentativa encerrada ou obtenha nova reserva",
+			), false, nil
 		}
-		err = tx.QueryRowContext(ctx, `
+		if m.ReservaID != nil && *m.ReservaID != ativoID {
+			return 0, erroContrato(
+				"tentativa_encerrada",
+				fmt.Sprintf("entrega da reserva %d não corresponde à reserva ativa %d", *m.ReservaID, ativoID),
+				"descarte a entrega da tentativa anterior e aguarde a tentativa vigente",
+			), false, nil
+		}
+		if m.Geracao != nil && *m.Geracao != ativoGen {
+			return 0, erroContrato(
+				"tentativa_encerrada",
+				fmt.Sprintf("entrega da geração %d não corresponde à geração ativa %d da reserva %d", *m.Geracao, ativoGen, ativoID),
+				"descarte a entrega da geração anterior e aguarde a tentativa vigente",
+			), false, nil
+		}
+		if m.ReservaID == nil || m.Geracao == nil {
+			return 0, erroContrato(
+				"tentativa_obrigatoria",
+				fmt.Sprintf("operação controlada em %s/%d exige identificar o par completo da tentativa produtora (--reserva e --geracao)", alvo.Projeto, alvo.Ref),
+				fmt.Sprintf("informe --reserva %d --geracao %d (e --pane se aplicável), ou use `orq us revisao` + `orq us status done`", ativoID, ativoGen),
+			), false, nil
+		}
+
+		// Tentativa produtora válida e ativa resolvida!
+		if m.Status == "wait" {
+			return ativoID, nil, false, nil
+		}
+		// Confere bloqueio pré-existente de divergência antes de comparar/gravar nova divergência.
+		if err := s.verificarBloqueioDivergenciaUS(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
+			return ativoID, err, false, nil
+		}
+		if !temConfAtv || confID != ativoID {
+			return ativoID, nil, false, nil
+		}
+		errNeg, pers, errTx := s.validarIdentidadeContraControleStatusTx(ctx, tx, coord, confID, confGen, true, m.Status, efPane, efPapel, efRodada, efModelo, efEsforco)
+		return ativoID, errNeg, pers, errTx
+	}
+
+	// 2. Operação administrativa explícita (sem IDs de tentativa e sem revisão combinada):
+	// `wait` de recuperação é permitido; demais status conferem bloqueio e identidade contra
+	// a reserva ativa conferida (ou último controle conferido do ciclo em `done`).
+	if m.Status == "wait" {
+		return 0, nil, false, nil
+	}
+	if err := s.verificarBloqueioDivergenciaUS(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
+		return 0, err, false, nil
+	}
+	resID, resGen, ativa := confID, confGen, temConfAtv
+	if !ativa {
+		if m.Status != "done" {
+			return 0, nil, false, nil
+		}
+		errUlt := tx.QueryRowContext(ctx, `
 			SELECT dc.reserva_id, dc.geracao
 			FROM despacho_controle dc
 			WHERE dc.projeto = ? AND dc.ref = ? AND dc.ciclo = ? AND dc.conferido = TRUE AND dc.divergencia = FALSE
-			ORDER BY dc.id DESC LIMIT 1`, projeto, ref, ciclo).Scan(&resID, &resGen)
-		if semLinha(err) {
-			return nil, false, nil
+			ORDER BY dc.id DESC LIMIT 1`, alvo.Projeto, alvo.Ref, atual.Ciclo).Scan(&resID, &resGen)
+		if semLinha(errUlt) {
+			return 0, nil, false, nil
 		}
-		if err != nil {
-			return nil, false, err
+		if errUlt != nil {
+			return 0, nil, false, errUlt
 		}
-	} else {
-		return nil, false, err
 	}
+	errNeg, pers, errTx := s.validarIdentidadeContraControleStatusTx(ctx, tx, coord, resID, resGen, ativa, m.Status, efPane, efPapel, efRodada, efModelo, efEsforco)
+	return resID, errNeg, pers, errTx
+}
 
-	// Conferir PRIMEIRO a tentativa produtora informada antes de comparar pane/modelo/esforço ou
-	// persistir divergência na tentativa ativa (evita que 5/3 com pane antigo invalide 6/4!).
-	if reservaID != nil && *reservaID != resID {
-		return erroContrato(
-			"tentativa_encerrada",
-			fmt.Sprintf("entrega da reserva %d não corresponde à reserva ativa %d", *reservaID, resID),
-			"descarte a entrega da tentativa anterior e aguarde a tentativa vigente",
-		), false, nil
-	}
-	if geracao != nil && *geracao != resGen {
-		return erroContrato(
-			"tentativa_encerrada",
-			fmt.Sprintf("entrega da geração %d não corresponde à geração ativa %d da reserva %d", *geracao, resGen, resID),
-			"descarte a entrega da geração anterior e aguarde a tentativa vigente",
-		), false, nil
-	}
-
+// validarIdentidadeContraControleStatusTx compara pane, modelo, esforço, papel e rodada efetivos
+// contra o controle de despacho já resolvido (resID/resGen). Só persiste divergência quando a
+// reserva está ativa e a chamada já foi validada como pertencente à tentativa correspondente (ou
+// administração explícita sem revisão combinada).
+func (s *Store) validarIdentidadeContraControleStatusTx(
+	ctx context.Context,
+	tx *tx,
+	coord *Coordenador,
+	resID, resGen int64,
+	ativa bool,
+	statusDestino string,
+	paneEfetivo, papelEfetivo *string,
+	rodadaEfetiva *int,
+	modeloEfetivo, esforcoEfetivo *string,
+) (errNegocio error, persistiuDivergencia bool, errDB error) {
 	dc, err := lerControleDespachoTx(ctx, tx, resID)
 	if err != nil {
 		return nil, false, err

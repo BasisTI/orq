@@ -377,10 +377,11 @@ func (s *Store) validarAutorizacaoUSComReservaAtiva(ctx context.Context, tx *tx,
 	return nil
 }
 
-// marcarInicioReservaAtiva registra ultimo_inicio_em com precisão de nanossegundos nas reservas
-// ativas da US somente quando AtualizarStatus produziu mudança relevante (início/transição ativa
-// ou troca de pane/papel/rodada), sem invalidar evidência de ociosidade em repetição no-op.
-func (s *Store) marcarInicioReservaAtiva(ctx context.Context, tx *tx, alvo usAlvo, atual US, m MudancaStatus, agora time.Time) error {
+// marcarInicioReservaAtiva registra ultimo_inicio_em com precisão de nanossegundos na reserva
+// ativa resolvida (ou nas reservas ativas da US no fluxo legado/administrativo) somente quando
+// AtualizarStatus produziu mudança relevante (início/transição ativa ou troca de pane/papel/rodada),
+// sem invalidar evidência de ociosidade em repetição no-op.
+func (s *Store) marcarInicioReservaAtiva(ctx context.Context, tx *tx, alvo usAlvo, atual US, m MudancaStatus, resResolvidaID int64, agora time.Time) error {
 	mudouPane := m.Pane != nil && !iguais(atual.PaneID, m.Pane)
 	mudouStatusAtivo := m.Status != "wait" && m.Status != "done" && atual.Status != m.Status
 	mudouPapelAtivo := m.Status != "wait" && m.Status != "done" && m.Papel != nil && !iguais(atual.Papel, m.Papel)
@@ -389,6 +390,11 @@ func (s *Store) marcarInicioReservaAtiva(ctx context.Context, tx *tx, alvo usAlv
 		return nil
 	}
 	inicioNano := agora.UTC().Format(formatoNanoUTC)
+	if resResolvidaID > 0 {
+		_, err := tx.ExecContext(ctx, `UPDATE reserva SET ultimo_inicio_em = ? WHERE id = ? AND estado = ?`,
+			inicioNano, resResolvidaID, ReservaAtiva)
+		return err
+	}
 	_, err := tx.ExecContext(ctx, `UPDATE reserva SET ultimo_inicio_em = ? WHERE projeto = ? AND ref = ? AND estado = ?`,
 		inicioNano, alvo.Projeto, alvo.Ref, ReservaAtiva)
 	return err

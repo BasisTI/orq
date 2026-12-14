@@ -524,10 +524,23 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 		t.Fatalf("chamada combinada us status done sem --reserva/--geracao deveria falhar com tentativa_obrigatoria, veio %q", code)
 	}
 
-	// Regressão R8 (Bloqueante CLI/RPC): entrega combinada obsoleta (resRevR1 com pane antigo w1:p30)
-	// falha com tentativa_encerrada SEM invalidar resRevR2 (w1:p31)!
+	// Regressão R8 + R9 (CLI/RPC): entrega combinada obsoleta (resRevR1 com pane antigo w1:p30),
+	// entregas sem par completo (apenas pane, apenas reserva, exec combinado sem IDs) e `wait` com
+	// identificação obsoleta DEVEM ser recusadas SEM invalidar resRevR2 (w1:p31) nem alterar a US!
 	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "status", "1", "done", "--rodada", "2", "--sha", sha2, "--achados", "0", "--reserva", fmt.Sprint(resRevR1.ID), "--geracao", fmt.Sprint(resRevR1.Geracao), "--pane", "w1:p30")); code != "tentativa_encerrada" {
 		t.Fatalf("done combinado com tentativa obsoleta e pane antigo deveria falhar com tentativa_encerrada, veio %q", code)
+	}
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "status", "1", "done", "--rodada", "2", "--sha", sha2, "--achados", "0", "--pane", "w1:p30")); code != "tentativa_obrigatoria" {
+		t.Fatalf("done combinado apenas com pane antigo deveria falhar com tentativa_obrigatoria sem gravar divergência, veio %q", code)
+	}
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "status", "1", "done", "--rodada", "2", "--sha", sha2, "--achados", "0", "--reserva", fmt.Sprint(resRevR2.ID), "--pane", "w1:p30")); code != "tentativa_obrigatoria" {
+		t.Fatalf("done combinado apenas com reserva (sem geração) deveria falhar com tentativa_obrigatoria sem gravar divergência, veio %q", code)
+	}
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "status", "1", "exec", "--rodada", "2", "--sha", sha2, "--achados", "bloqueante=1", "--causa-retorno", "ci", "--pane", "w1:p30")); code != "tentativa_obrigatoria" {
+		t.Fatalf("exec combinado sem par completo deveria falhar com tentativa_obrigatoria sem gravar divergência, veio %q", code)
+	}
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "status", "1", "wait", "--reserva", fmt.Sprint(resRevR1.ID), "--geracao", fmt.Sprint(resRevR1.Geracao), "--pane", "w1:p30")); code != "tentativa_encerrada" {
+		t.Fatalf("wait com identificação obsoleta deveria falhar com tentativa_encerrada sem alterar US, veio %q", code)
 	}
 	// Regressão R8 (Menor 1 CLI/RPC): --corrigir-historico em R1 não pode trocar produtor para resRevR2!
 	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "1", "--resultado", "devolvida", "--sha", sha1, "--causa-retorno", "ci", "--achados", "menor=1", "--reserva", fmt.Sprint(resRevR2.ID), "--geracao", fmt.Sprint(resRevR2.Geracao), "--corrigir-historico")); code != "uso" {

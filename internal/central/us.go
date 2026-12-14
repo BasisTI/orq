@@ -307,19 +307,11 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if alvo, err = operarUS(ctx, tx, ref, coord); err != nil {
 			return err
 		}
-		if m.Status != "wait" {
-			if err := s.verificarBloqueioDivergenciaUS(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
-				return err
-			}
-		}
 		var atual US
 		err = tx.QueryRowContext(ctx, `SELECT status, ciclo, pane_id, papel, rodada, modelo, esforco, modelo_executor, esforco_executor, modelo_revisor, esforco_revisor, espera_motivo FROM us WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref).
 			Scan(&atual.Status, &atual.Ciclo, &atual.PaneID, &atual.Papel, &atual.Rodada, &atual.Modelo, &atual.Esforco, &atual.ModeloExecutor, &atual.EsforcoExecutor, &atual.ModeloRevisor, &atual.EsforcoRevisor, &atual.EsperaMotivo)
 		if err != nil {
 			return err
-		}
-		if atual.Status == "done" && m.Status != "done" && !m.Forcar {
-			return conflito("transicao_invalida", fmt.Sprintf("%s está em done; voltar para %s exige --forcar", alvo.Chave(), m.Status), "repita com --forcar se a US precisa mesmo reabrir")
 		}
 		var rodadaRev int
 		if temRevisao {
@@ -332,10 +324,8 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 				return uso("--achados/--causa-retorno exige --rodada", "informe --rodada N (1 ou mais)")
 			}
 		}
-		if err := s.validarAutorizacaoUSComReservaAtiva(ctx, tx, alvo, atual, m); err != nil {
-			return err
-		}
-		// Validação centralizada da identidade efetiva após herança contra reserva ativa conferida.
+		// Classificação e resolução transacional da tentativa produtora ANTES de qualquer efeito,
+		// bloqueio de transição, herança ou escrita de divergência (Alternativa 1 / Desenho A).
 		efPane := atual.PaneID
 		if m.Pane != nil {
 			efPane = m.Pane
@@ -365,7 +355,7 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if efEsforco == nil {
 			efEsforco = baseEsf
 		}
-		errNeg, persistiuDiv, errTx := s.validarIdentidadeStatusUSTx(ctx, tx, coord, alvo.Projeto, alvo.Ref, atual.Ciclo, m.Status, m.ReservaID, m.Geracao, efPane, efPapel, efRodada, efModelo, efEsforco)
+		resResolvidaID, errNeg, persistiuDiv, errTx := s.classificarEResolverTentativaStatusTx(ctx, tx, coord, alvo, atual, m, temRevisao, rodadaRev, efPane, efPapel, efRodada, efModelo, efEsforco)
 		if errTx != nil {
 			return errTx
 		}
@@ -375,6 +365,12 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 				return nil
 			}
 			return errNeg
+		}
+		if atual.Status == "done" && m.Status != "done" && !m.Forcar {
+			return conflito("transicao_invalida", fmt.Sprintf("%s está em done; voltar para %s exige --forcar", alvo.Chave(), m.Status), "repita com --forcar se a US precisa mesmo reabrir")
+		}
+		if err := s.validarAutorizacaoUSComReservaAtiva(ctx, tx, alvo, atual, m); err != nil {
+			return err
 		}
 		detalhe := map[string]any{}
 		if atual.Status != m.Status {
@@ -464,7 +460,7 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 			if err != nil {
 				return err
 			}
-			if err := s.marcarInicioReservaAtiva(ctx, tx, alvo, atual, m, s.Now().UTC()); err != nil {
+			if err := s.marcarInicioReservaAtiva(ctx, tx, alvo, atual, m, resResolvidaID, s.Now().UTC()); err != nil {
 				return err
 			}
 			if err = s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.status", detalhe: detalhe}); err != nil {
