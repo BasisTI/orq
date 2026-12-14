@@ -469,8 +469,20 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 	// Conferência + transição atômica na mesma transação via `reserva renovar --contrato ...` (Desenho A)!
 	ok(t, env, "--coord", vencedorCrd, "reserva", "renovar", fmt.Sprint(resRevR2.ID), "--geracao", fmt.Sprint(resRevR2.Geracao), "--pane", "w1:p31", "--status", "rev", "--papel", "revisao", "--rodada", "2", "--contrato", pRevR2, "--harness", "codex", "--modelo", "gpt-6.3-astra-medium", "--esforco", "medium")
 	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "revisao_inicio", "--chave", "u1-ri2", "--rodada", "2", "--origem", "2026-12-14T10:05:00Z")
+	// Regressão R6-1 (CLI/RPC): --corrigir-historico não pode criar aprovação em rodada ativa sem registro!
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "2", "--resultado", "aprovada", "--sha", sha1, "--modelo", "gemini-4-neon-medium", "--achados", "0", "--corrigir-historico")); code != "uso" {
+		t.Fatalf("--corrigir-historico em R2 ativa sem registro deveria falhar com uso, veio %q", code)
+	}
+	// Regressão R6-2 (CLI/RPC): aprovação 2E sem --reserva/--geracao falha com tentativa_obrigatoria!
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "2", "--resultado", "aprovada", "--sha", sha2, "--achados", "0")); code != "tentativa_obrigatoria" {
+		t.Fatalf("aprovação R2 sem --reserva/--geracao deveria falhar com tentativa_obrigatoria, veio %q", code)
+	}
+	// Regressão R6-4 (CLI/RPC): esforço low com modelo herdado na aprovação falha com divergencia_modelo!
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "2", "--reserva", fmt.Sprint(resRevR2.ID), "--geracao", fmt.Sprint(resRevR2.Geracao), "--pane", "w1:p31", "--resultado", "aprovada", "--sha", sha2, "--esforco", "low", "--achados", "0")); code != "divergencia_modelo" {
+		t.Fatalf("aprovação R2 com modelo herdado e esforço low deveria falhar com divergencia_modelo, veio %q", code)
+	}
 	// Regressão R2 (aprovação no SHA errado): com contrato R2 conferido no sha2, aprovar R2 no sha1 falha!
-	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "2", "--resultado", "aprovada", "--sha", sha1, "--modelo", "gpt-6.3-astra-medium", "--achados", "0")); code != "contrato_divergente" {
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "2", "--reserva", fmt.Sprint(resRevR2.ID), "--geracao", fmt.Sprint(resRevR2.Geracao), "--pane", "w1:p31", "--resultado", "aprovada", "--sha", sha1, "--modelo", "gpt-6.3-astra-medium", "--achados", "0")); code != "contrato_divergente" {
 		t.Fatalf("aprovação R2 no sha1 com contrato sha2 deveria falhar com contrato_divergente, veio %q", code)
 	}
 	// Regressão R4-1 (CLI/RPC): tentar alterar pane/modelo via `us status` durante revisão conferida
@@ -478,18 +490,22 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "status", "1", "rev", "--pane", "w1:p30", "--papel", "revisao", "--modelo", "gemini-4-neon-medium")); code != "divergencia_modelo" {
 		t.Fatalf("us status com modelo do executor durante revisão conferida deveria falhar com divergencia_modelo, veio %q", code)
 	}
-	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "2", "--resultado", "aprovada", "--sha", sha2, "--achados", "0")); code != "divergencia_modelo" {
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "2", "--reserva", fmt.Sprint(resRevR2.ID), "--geracao", fmt.Sprint(resRevR2.Geracao), "--pane", "w1:p31", "--resultado", "aprovada", "--sha", sha2, "--achados", "0")); code != "divergencia_modelo" {
 		t.Fatalf("aprovação após invalidação por us status deveria falhar com divergencia_modelo, veio %q", code)
 	}
 	// Reconferência positiva no pane/modelo corretos destrava!
 	ok(t, env, "--coord", vencedorCrd, "despacho", "conferir", "--contrato", pRevR2, "--reserva", fmt.Sprint(resRevR2.ID), "--harness", "codex", "--modelo", "gpt-6.3-astra-medium", "--esforco", "medium", "--pane", "w1:p31")
 
-	// Regressão R4-3 (CLI/RPC): resposta tardia tentando aprovar R1/sha1 (já devolvida e encerrada) falha com tentativa_encerrada!
+	// Regressão R4-3 + R6-3 (CLI/RPC): resposta tardia tentando aprovar R1/sha1 OU reescrever achados/causa
+	// mantendo devolvida na R1 encerrada sem --corrigir-historico falha com tentativa_encerrada!
 	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "1", "--resultado", "aprovada", "--sha", sha1, "--achados", "0")); code != "tentativa_encerrada" {
 		t.Fatalf("resposta tardia na R1 encerrada deveria falhar com tentativa_encerrada, veio %q", code)
 	}
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "1", "--resultado", "devolvida", "--sha", sha1, "--achados", "menor=1")); code != "tentativa_encerrada" {
+		t.Fatalf("alterar achados e omitir causa mantendo devolvida na R1 encerrada deveria falhar com tentativa_encerrada, veio %q", code)
+	}
 
-	ok(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "2", "--resultado", "aprovada", "--sha", sha2, "--modelo", "gpt-6.3-astra-medium", "--achados", "0")
+	ok(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "2", "--reserva", fmt.Sprint(resRevR2.ID), "--geracao", fmt.Sprint(resRevR2.Geracao), "--pane", "w1:p31", "--resultado", "aprovada", "--sha", sha2, "--modelo", "gpt-6.3-astra-medium", "--achados", "0")
 	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "revisao_fim", "--chave", "u1-rf2", "--rodada", "2", "--origem", "2026-12-14T10:06:00Z")
 
 	// Preservação de decisão humana: abre pendência, registra bloqueio -> resposta humana -> retomada.
@@ -502,9 +518,12 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "resposta", "--chave", "u1-p1-resp", "--referencia", pend.ID, "--origem", "2026-12-14T10:06:30Z")
 	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "retomada", "--chave", "u1-p1-ret", "--referencia", pend.ID, "--origem", "2026-12-14T10:06:45Z")
 
-	// Liberar vaga do revisor R2 e concluir US 1 -> US 3 (dependente) torna-se elegível!
+	// Liberar vaga do revisor R2; done com papel/rodada divergentes falha; done herdando revisão R2 passa!
 	time.Sleep(10 * time.Millisecond)
 	ok(t, env, "--coord", vencedorCrd, "reserva", "liberar", fmt.Sprint(resRevR2.ID), "--geracao", fmt.Sprint(resRevR2.Geracao), "--motivo", "aprovada_r2", "--pane", "w1:p31", "--pane-status", "done")
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "status", "1", "done", "--papel", "implementacao", "--rodada", "1")); code != "contrato_divergente" {
+		t.Fatalf("done com papel implementacao e rodada 1 (revisão R2 conferida) deveria falhar com contrato_divergente, veio %q", code)
+	}
 	ok(t, env, "--coord", vencedorCrd, "us", "status", "1", "done")
 
 	var resUS3 central.Reserva

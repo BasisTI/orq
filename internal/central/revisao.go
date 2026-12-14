@@ -103,6 +103,9 @@ type RevisaoRodada struct {
 type NovaRevisao struct {
 	Ciclo             *int            `json:"ciclo,omitempty"`
 	Rodada            int             `json:"rodada"`
+	ReservaID         *int64          `json:"reserva_id,omitempty"`
+	Geracao           *int64          `json:"geracao,omitempty"`
+	Pane              *string         `json:"pane,omitempty"`
 	SHA               *string         `json:"sha,omitempty"`
 	Resultado         string          `json:"resultado"`
 	Modelo            *string         `json:"modelo,omitempty"`
@@ -206,6 +209,19 @@ func validarNovaRevisao(n *NovaRevisao) error {
 	}
 	if n.Observacao, err = normalizarTextoCurto("--observacao", n.Observacao, LimiteObservacao); err != nil {
 		return err
+	}
+	if n.ReservaID != nil && *n.ReservaID <= 0 {
+		return uso("--reserva precisa ser 1 ou mais", "")
+	}
+	if n.Geracao != nil && *n.Geracao <= 0 {
+		return uso("--geracao precisa ser 1 ou mais", "")
+	}
+	if n.Pane != nil {
+		p := strings.TrimSpace(*n.Pane)
+		if p == "" || len(p) > 128 || !utf8.ValidString(p) || temControle(p) {
+			return uso("--pane inválido (1 a 128 bytes, sem caractere de controle)", "")
+		}
+		n.Pane = &p
 	}
 	return nil
 }
@@ -350,19 +366,33 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 			}
 		}
 	}
-	// Preserva idempotência para repetição idêntica de decisão já gravada.
-	if achou && revisarIgual(existente, n.SHA, modelo, esforco, familia, n.CausaRetorno, n.Observacao, n.Resultado, n.Achados) {
-		return ResultadoRegistroRevisao{Revisao: existente, Criada: false, Atualizada: false}, nil
-	}
-	// Impede que resposta tardia altere o resultado de uma tentativa encerrada (exige --corrigir-historico explícito).
-	if achou {
-		if err := s.verificarTentativaEncerradaRevisao(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada, existente.Resultado, n.Resultado, n.CorrigirHistorico); err != nil {
+	// Antes de aceitar idempotência, recusa entrega carregando reserva/geração/pane de outra tentativa
+	// quando há reserva ativa de revisão diferente (ex.: corrida concorrente entre gerações).
+	if !n.CorrigirHistorico {
+		if err := s.verificarTentativaAtivaNaoDivergente(ctx, tx, alvo.Projeto, alvo.Ref, n.ReservaID, n.Geracao, n.Pane); err != nil {
 			return ResultadoRegistroRevisao{}, err
 		}
 	}
-	// Valida a identidade EFETIVA (após herança!) contra a tentativa conferida antes de aceitar aprovação.
-	if n.Resultado == "aprovada" && !n.CorrigirHistorico {
-		modelo, esforco, familia, err = s.verificarAprovacaoRevisao(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada, n.SHA, modelo, esforco, familia)
+	// Preserva idempotência para repetição integralmente idêntica de decisão já gravada.
+	if achou && revisarIgual(existente, n.SHA, modelo, esforco, familia, n.CausaRetorno, n.Observacao, n.Resultado, n.Achados) {
+		return ResultadoRegistroRevisao{Revisao: existente, Criada: false, Atualizada: false}, nil
+	}
+	if n.CorrigirHistorico {
+		// Correção histórica explícita só pode alterar um registro histórico já existente e encerrado.
+		if err := s.verificarCorrecaoHistoricaRevisao(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada, achou); err != nil {
+			return ResultadoRegistroRevisao{}, err
+		}
+	} else {
+		// Qualquer alteração em rodada encerrada (resultado, SHA, achados, causa, observação ou identidade)
+		// exige --corrigir-historico explícito.
+		if achou {
+			if err := s.verificarTentativaEncerradaRevisao(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada); err != nil {
+				return ResultadoRegistroRevisao{}, err
+			}
+		}
+		// Valida vínculo da tentativa produtora (reserva, geração, pane), SHA obrigatório e identidade
+		// efetiva pós-herança (modelo, família e esforço separadamente) antes de aceitar a entrega.
+		modelo, esforco, familia, err = s.verificarEntregaRevisao(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada, n.Resultado, n.ReservaID, n.Geracao, n.Pane, n.SHA, modelo, esforco, familia)
 		if err != nil {
 			return ResultadoRegistroRevisao{}, err
 		}

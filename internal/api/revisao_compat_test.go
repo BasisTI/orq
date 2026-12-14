@@ -34,6 +34,21 @@ func TestRevisaoTelemetriaMetricasIdaEVoltaECompatibilidadeAPI(t *testing.T) {
 	if err != nil || !rev.Criada || rev.Revisao.Achados == nil || rev.Revisao.Achados.Total() != 0 {
 		t.Fatalf("RegistrarRevisao = %+v, %v", rev, err)
 	}
+	// Verifica que os campos de identidade da tentativa produtora (reserva_id, geracao, pane)
+	// atravessam o RPC JSON sem perda silenciosa e são conferidos na Store.
+	var resInex int64 = 99999
+	var genInex int64 = 7
+	paneInex := "w1:p99"
+	if _, err := c.RegistrarRevisao(ctx, &coord, refs.US{Ref: 87}, central.NovaRevisao{
+		Rodada:    2,
+		ReservaID: &resInex,
+		Geracao:   &genInex,
+		Pane:      &paneInex,
+		Resultado: "aprovada",
+		Achados:   &central.AchadosRevisao{},
+	}); err == nil {
+		t.Fatalf("esperava rejeição RPC para tentativa produtora encerrada/inexistente")
+	}
 	orig := "2026-12-13T10:00:00Z"
 	tel, err := c.RegistrarTelemetria(ctx, &coord, refs.US{Ref: 87}, central.NovoEventoTelemetria{
 		Tipo:     "elegivel",

@@ -13,7 +13,8 @@ import (
 
 func (a *App) usRevisaoCmd() *cobra.Command {
 	var rodada, ciclo int
-	var resultado, sha, modelo, esforco, familia, achadosStr, causa, obs string
+	var reservaID, geracao int64
+	var pane, resultado, sha, modelo, esforco, familia, achadosStr, causa, obs string
 	var corrigirHistorico bool
 	cmd := &cobra.Command{
 		Use:   "revisao <ref>",
@@ -31,6 +32,15 @@ func (a *App) usRevisaoCmd() *cobra.Command {
 			n := central.NovaRevisao{Rodada: rodada, Resultado: resultado}
 			if cmd.Flags().Changed("ciclo") {
 				n.Ciclo = &ciclo
+			}
+			if cmd.Flags().Changed("reserva") {
+				n.ReservaID = &reservaID
+			}
+			if cmd.Flags().Changed("geracao") {
+				n.Geracao = &geracao
+			}
+			if cmd.Flags().Changed("pane") {
+				n.Pane = &pane
 			}
 			if cmd.Flags().Changed("sha") {
 				n.SHA = &sha
@@ -89,6 +99,9 @@ func (a *App) usRevisaoCmd() *cobra.Command {
 	}
 	cmd.Flags().IntVar(&rodada, "rodada", 0, "número da rodada de revisão (1, 2…)")
 	cmd.Flags().IntVar(&ciclo, "ciclo", 0, "ciclo da US (padrão: ciclo atual)")
+	cmd.Flags().Int64Var(&reservaID, "reserva", 0, "id da reserva da tentativa produtora")
+	cmd.Flags().Int64Var(&geracao, "geracao", 0, "geração da reserva da tentativa produtora")
+	cmd.Flags().StringVar(&pane, "pane", "", "pane da tentativa produtora (ex.: w1:p31)")
 	cmd.Flags().StringVar(&resultado, "resultado", "", "resultado: aprovada, devolvida, bloqueada ou falhou")
 	cmd.Flags().StringVar(&sha, "sha", "", "SHA do commit revisado (7 a 40 hex)")
 	cmd.Flags().StringVar(&modelo, "modelo", "", "id do modelo efetivo do revisor")

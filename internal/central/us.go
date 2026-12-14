@@ -346,19 +346,24 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if m.Rodada != nil {
 			efRodada = m.Rodada
 		}
-		efModelo := m.Modelo
-		efEsforco := m.Esforco
-		if efModelo == nil {
-			switch papelDoModelo(m, atual) {
-			case "implementacao":
-				efModelo, efEsforco = atual.ModeloExecutor, atual.EsforcoExecutor
-			case "revisao":
-				efModelo, efEsforco = atual.ModeloRevisor, atual.EsforcoRevisor
-			default:
-				efModelo, efEsforco = atual.Modelo, atual.Esforco
-			}
+		var baseMod, baseEsf *string
+		switch papelDoModelo(m, atual) {
+		case "implementacao":
+			baseMod, baseEsf = atual.ModeloExecutor, atual.EsforcoExecutor
+		case "revisao":
+			baseMod, baseEsf = atual.ModeloRevisor, atual.EsforcoRevisor
+		default:
+			baseMod, baseEsf = atual.Modelo, atual.Esforco
 		}
-		errNeg, persistiuDiv, errTx := s.validarIdentidadeStatusUSTx(ctx, tx, coord, alvo.Projeto, alvo.Ref, m.Status, efPane, efPapel, efRodada, efModelo, efEsforco)
+		efModelo := m.Modelo
+		if efModelo == nil {
+			efModelo = baseMod
+		}
+		efEsforco := m.Esforco
+		if efEsforco == nil {
+			efEsforco = baseEsf
+		}
+		errNeg, persistiuDiv, errTx := s.validarIdentidadeStatusUSTx(ctx, tx, coord, alvo.Projeto, alvo.Ref, atual.Ciclo, m.Status, efPane, efPapel, efRodada, efModelo, efEsforco)
 		if errTx != nil {
 			return errTx
 		}

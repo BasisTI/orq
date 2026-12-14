@@ -2,6 +2,8 @@ package central_test
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -507,9 +509,47 @@ func TestBloqueioRealAposDivergenciaNaCentral(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RenovarReserva atômica (conferir + transitar) falhou: %v", err)
 	}
+	// Regressão R6-1 (negativa): --corrigir-historico NÃO pode criar aprovação em rodada ativa sem registro!
+	modGemR6 := "gemini-4-neon-medium"
+	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+		Rodada:            2,
+		SHA:               &sha1,
+		Modelo:            &modGemR6,
+		Resultado:         "aprovada",
+		Achados:           &central.AchadosRevisao{},
+		CorrigirHistorico: true,
+	}); output.AsError(err).Code != "uso" {
+		t.Fatalf("--corrigir-historico em rodada ativa sem registro deveria falhar com uso, veio %v", err)
+	}
+	// Regressão R6-2 (negativa): aprovação sob controle 2E sem identificar reserva/geração falha com tentativa_obrigatoria!
+	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+		Rodada:    2,
+		SHA:       &sha2,
+		Resultado: "aprovada",
+		Achados:   &central.AchadosRevisao{},
+	}); output.AsError(err).Code != "tentativa_obrigatoria" {
+		t.Fatalf("aprovação 2E sem reserva/geração deveria falhar com tentativa_obrigatoria, veio %v", err)
+	}
+	// Regressão R6-4 (negativa): esforço divergente (low) com modelo herdado (nil) na aprovação falha com divergencia_modelo!
+	esfLow := "low"
+	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+		Rodada:    2,
+		ReservaID: &resRev2.ID,
+		Geracao:   &resRev2.Geracao,
+		Pane:      &paneP31,
+		SHA:       &sha2,
+		Esforco:   &esfLow,
+		Resultado: "aprovada",
+		Achados:   &central.AchadosRevisao{},
+	}); output.AsError(err).Code != "divergencia_modelo" {
+		t.Fatalf("aprovação com modelo herdado e esforço low deveria falhar com divergencia_modelo, veio %v", err)
+	}
 	// Aprovar R2 com sha1 (SHA errado) deve falhar!
 	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
 		Rodada:    2,
+		ReservaID: &resRev2.ID,
+		Geracao:   &resRev2.Geracao,
+		Pane:      &paneP31,
 		SHA:       &sha1,
 		Resultado: "aprovada",
 		Achados:   &central.AchadosRevisao{},
@@ -519,20 +559,67 @@ func TestBloqueioRealAposDivergenciaNaCentral(t *testing.T) {
 	// Aprovar R3 (rodada sem contrato conferido) deve falhar!
 	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
 		Rodada:    3,
+		ReservaID: &resRev2.ID,
+		Geracao:   &resRev2.Geracao,
+		Pane:      &paneP31,
 		SHA:       &sha2,
 		Resultado: "aprovada",
 		Achados:   &central.AchadosRevisao{},
-	}); output.AsError(err).Code != "contrato_divergente" {
-		t.Fatalf("aprovação R3 sem contrato conferido deveria falhar com contrato_divergente, veio %v", err)
+	}); output.AsError(err).Code != "tentativa_encerrada" {
+		t.Fatalf("aprovação R3 divergente da rodada vigente R2 deveria falhar com tentativa_encerrada, veio %v", err)
 	}
-	// Aprovar R2 no sha2 (SHA e rodada corretos) deve passar!
+	// Aprovar R2 no sha2 com reserva, geração e pane corretos (modelo e esforço herdados) deve passar!
 	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
 		Rodada:    2,
+		ReservaID: &resRev2.ID,
+		Geracao:   &resRev2.Geracao,
+		Pane:      &paneP31,
 		SHA:       &sha2,
 		Resultado: "aprovada",
 		Achados:   &central.AchadosRevisao{},
 	}); err != nil {
 		t.Fatalf("aprovação R2 no sha2 deveria passar: %v", err)
+	}
+	// Regressão R6-1 (negativa): --corrigir-historico em rodada R2 que ainda está ativa falha com tentativa_ativa!
+	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+		Rodada:            2,
+		SHA:               &sha1,
+		Resultado:         "devolvida",
+		Achados:           &central.AchadosRevisao{Menor: 1},
+		CorrigirHistorico: true,
+	}); output.AsError(err).Code != "tentativa_ativa" {
+		t.Fatalf("--corrigir-historico em rodada ainda ativa deveria falhar com tentativa_ativa, veio %v", err)
+	}
+
+	// Regressão R6-4 (negativa): us status rev omitindo modelo e passando esforço low bloqueia com divergencia_modelo!
+	if _, _, err := st.AtualizarStatus(ctx, &coord, u, central.MudancaStatus{
+		Status:  "rev",
+		Esforco: &esfLow,
+	}); output.AsError(err).Code != "divergencia_modelo" {
+		t.Fatalf("us status rev com modelo herdado e esforço low deveria bloquear com divergencia_modelo, veio %v", err)
+	}
+	if _, _, err := st.AtualizarStatus(ctx, &coord, u, central.MudancaStatus{Status: "done"}); output.AsError(err).Code != "divergencia_modelo" {
+		t.Fatalf("done após divergência de esforço em us status deveria bloquear, veio %v", err)
+	}
+	// Reconferência positiva destrava novamente.
+	if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, resRev2.ID, cRev, central.IdentidadeObservada{
+		PaneID:  paneP31,
+		Harness: "codex",
+		Modelo:  "gpt-6.3-astra-medium",
+		Esforco: "medium",
+	}); err != nil {
+		t.Fatalf("reconferência positiva após esforço low falhou: %v", err)
+	}
+
+	// Regressão R6-2 (negativa): done com papel implementacao ou rodada 1 divergentes da revisão R2 conferida falha!
+	papelExec := "implementacao"
+	rodada1 := 1
+	if _, _, err := st.AtualizarStatus(ctx, &coord, u, central.MudancaStatus{
+		Status: "done",
+		Papel:  &papelExec,
+		Rodada: &rodada1,
+	}); output.AsError(err).Code != "contrato_divergente" {
+		t.Fatalf("done com papel implementacao e rodada 1 (revisão R2 conferida) deveria falhar com contrato_divergente, veio %v", err)
 	}
 
 	// Regressão R4-1: us status tentando trocar pane/modelo para família do executor durante reserva
@@ -629,7 +716,7 @@ func TestBloqueioRealAposDivergenciaNaCentral(t *testing.T) {
 		t.Fatalf("tentar trocar pane já vinculado deveria preservar reserva_fencing, veio %v", err)
 	}
 
-	// Regressão R4-3: resposta tardia tentando substituir R1 devolvida (tentativa encerrada) bloqueia!
+	// Regressão R6-2: tentar registrar R1 devolvida quando R2 já é a rodada ativa falha com tentativa_encerrada!
 	causaCI := "ci"
 	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
 		Rodada:       1,
@@ -637,10 +724,118 @@ func TestBloqueioRealAposDivergenciaNaCentral(t *testing.T) {
 		Resultado:    "devolvida",
 		CausaRetorno: &causaCI,
 		Achados:      &central.AchadosRevisao{Bloqueante: 1},
+	}); output.AsError(err).Code != "tentativa_encerrada" {
+		t.Fatalf("registrar R1 devolvida enquanto R2 está ativa deveria falhar com tentativa_encerrada, veio %v", err)
+	}
+}
+
+func TestVinculoTentativaRevisaoGeracoesLiberacaoEConcorrencia(t *testing.T) {
+	ctx := context.Background()
+	st, err := central.Open(ctx, pgteste.Novo(t))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	agora := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC)
+	st.Now = func() time.Time { return agora }
+
+	coord, err := st.RegistrarCoord(ctx, central.Registro{Nome: "coord-r6", Pane: "w1:p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatalf("RegistrarCoord: %v", err)
+	}
+	u := refs.US{Projeto: "orq", Ref: 146}
+	o, err := st.CriarOnda(ctx, coord, central.NovaOnda{
+		Nome:   "onda-r6",
+		Titulo: "Vínculo de tentativa R6",
+		Ate:    "mr-pronta",
+		Ordem:  "livre",
+		US:     []refs.US{u},
+	})
+	if err != nil {
+		t.Fatalf("CriarOnda: %v", err)
+	}
+
+	sha1 := "1111111111111111111111111111111111111111"
+	sha2 := "2222222222222222222222222222222222222222"
+	papelRev := "revisao"
+	statusRev := "rev"
+	paneP31 := "w1:p31"
+	paneP32 := "w1:p32"
+
+	// 1. R1 ativa: registra devolvida com causa=ci e 1 bloqueante; repetição integral é idempotente.
+	resR1, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+		OndaID:           o.ID,
+		US:               &u,
+		Classe:           central.ClasseRevisor,
+		Papel:            "revisao",
+		ChaveIdempotente: "r6-rev-1",
+	})
+	if err != nil {
+		t.Fatalf("reservar R1: %v", err)
+	}
+	famExec := "gemini"
+	cR1 := contratoImplementacaoValido()
+	cR1.Onda = fmt.Sprint(o.ID)
+	cR1.US = "orq/146"
+	cR1.Papel = "revisao"
+	cR1.Rodada = 1
+	cR1.SHA = sha1
+	cR1.ExecutorFamilia = &famExec
+	cR1.Escolhido = &central.ModeloContrato{
+		Alias:   "revisor-padrao",
+		Harness: "codex",
+		Modelo:  "gpt-6.3-astra-medium",
+		Esforco: "medium",
+		Familia: "gpt",
+	}
+	rod1 := 1
+	if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+		ID:       resR1.ID,
+		Geracao:  resR1.Geracao,
+		PaneID:   &paneP31,
+		StatusUS: &statusRev,
+		Papel:    &papelRev,
+		Rodada:   &rod1,
+		Contrato: &cR1,
+		Observado: &central.IdentidadeObservada{
+			PaneID:  paneP31,
+			Harness: "codex",
+			Modelo:  "gpt-6.3-astra-medium",
+			Esforco: "medium",
+		},
+	}); err != nil {
+		t.Fatalf("renovar atômica R1: %v", err)
+	}
+	causaCI := "ci"
+	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+		Rodada:       1,
+		ReservaID:    &resR1.ID,
+		Geracao:      &resR1.Geracao,
+		Pane:         &paneP31,
+		SHA:          &sha1,
+		Resultado:    "devolvida",
+		CausaRetorno: &causaCI,
+		Achados:      &central.AchadosRevisao{Bloqueante: 1},
 	}); err != nil {
 		t.Fatalf("registrar R1 devolvida: %v", err)
 	}
-	// Repetição idêntica da R1 devolvida continua idempotente.
+	agora = agora.Add(2 * time.Second)
+	if _, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
+		ID:      resR1.ID,
+		Geracao: resR1.Geracao,
+		Motivo:  "devolvida_r1",
+		PaneVerificado: &central.PaneVerificado{
+			PaneID:       paneP31,
+			Status:       "done",
+			VerificadoEm: agora.Format(time.RFC3339Nano),
+			Geracao:      resR1.Geracao,
+		},
+	}); err != nil {
+		t.Fatalf("liberar R1: %v", err)
+	}
+
+	// 2. Regressão R6-3: repetição integral de R1 encerrada é idempotente; manter "devolvida"
+	// alterando achados/causa ou SHA sem --corrigir-historico falha com tentativa_encerrada!
 	if rep, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
 		Rodada:       1,
 		SHA:          &sha1,
@@ -648,25 +843,195 @@ func TestBloqueioRealAposDivergenciaNaCentral(t *testing.T) {
 		CausaRetorno: &causaCI,
 		Achados:      &central.AchadosRevisao{Bloqueante: 1},
 	}); err != nil || rep.Criada || rep.Atualizada {
-		t.Fatalf("repetição idêntica da R1 deveria ser idempotente, veio %+v err=%v", rep, err)
+		t.Fatalf("repetição integral da R1 encerrada deveria ser idempotente, veio %+v err=%v", rep, err)
 	}
-	// Resposta tardia tentando aprovar R1/sha1 sem --corrigir-historico -> tentativa_encerrada!
 	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
 		Rodada:    1,
 		SHA:       &sha1,
-		Resultado: "aprovada",
-		Achados:   &central.AchadosRevisao{},
+		Resultado: "devolvida",
+		Achados:   &central.AchadosRevisao{Menor: 1},
 	}); output.AsError(err).Code != "tentativa_encerrada" {
-		t.Fatalf("resposta tardia na R1 encerrada deveria falhar com tentativa_encerrada, veio %v", err)
+		t.Fatalf("alterar achados e omitir causa mantendo devolvida na R1 encerrada deveria falhar com tentativa_encerrada, veio %v", err)
 	}
-	// Com CorrigirHistorico explícito, a correção histórica intencional é permitida.
+	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+		Rodada:       1,
+		SHA:          &sha2,
+		Resultado:    "devolvida",
+		CausaRetorno: &causaCI,
+		Achados:      &central.AchadosRevisao{Bloqueante: 1},
+	}); output.AsError(err).Code != "tentativa_encerrada" {
+		t.Fatalf("alterar SHA mantendo devolvida na R1 encerrada deveria falhar com tentativa_encerrada, veio %v", err)
+	}
+	// Com --corrigir-historico explícito na R1 encerrada, a correção é permitida.
 	if corr, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
 		Rodada:            1,
 		SHA:               &sha1,
-		Resultado:         "aprovada",
-		Achados:           &central.AchadosRevisao{},
+		Resultado:         "devolvida",
+		CausaRetorno:      &causaCI,
+		Achados:           &central.AchadosRevisao{Bloqueante: 1, Menor: 1},
 		CorrigirHistorico: true,
 	}); err != nil || !corr.Atualizada {
-		t.Fatalf("correção histórica explícita deveria ser permitida: %+v err=%v", corr, err)
+		t.Fatalf("correção histórica explícita na R1 encerrada deveria ser permitida: %+v err=%v", corr, err)
+	}
+
+	// 3. Regressão R6-2 (após liberação sem resultado): cria R2 gen 2, confere e libera ANTES do primeiro resultado.
+	resR2GenA, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+		OndaID:           o.ID,
+		US:               &u,
+		Classe:           central.ClasseRevisor,
+		Papel:            "revisao",
+		ChaveIdempotente: "r6-rev-2a",
+	})
+	if err != nil {
+		t.Fatalf("reservar R2 gen A: %v", err)
+	}
+	cR2 := cR1
+	cR2.Rodada = 2
+	cR2.SHA = sha2
+	rod2 := 2
+	if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+		ID:       resR2GenA.ID,
+		Geracao:  resR2GenA.Geracao,
+		PaneID:   &paneP31,
+		StatusUS: &statusRev,
+		Papel:    &papelRev,
+		Rodada:   &rod2,
+		Contrato: &cR2,
+		Observado: &central.IdentidadeObservada{
+			PaneID:  paneP31,
+			Harness: "codex",
+			Modelo:  "gpt-6.3-astra-medium",
+			Esforco: "medium",
+		},
+	}); err != nil {
+		t.Fatalf("renovar atômica R2 gen A: %v", err)
+	}
+	agora = agora.Add(2 * time.Second)
+	if _, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
+		ID:      resR2GenA.ID,
+		Geracao: resR2GenA.Geracao,
+		Motivo:  "liberada_sem_resultado",
+		PaneVerificado: &central.PaneVerificado{
+			PaneID:       paneP31,
+			Status:       "done",
+			VerificadoEm: agora.Format(time.RFC3339Nano),
+			Geracao:      resR2GenA.Geracao,
+		},
+	}); err != nil {
+		t.Fatalf("liberar R2 gen A sem resultado: %v", err)
+	}
+	// Primeira aprovação após liberação sem resultado DEVE ser recusada (com ou sem reserva/geração)!
+	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+		Rodada:    2,
+		SHA:       &sha2,
+		Resultado: "aprovada",
+		Achados:   &central.AchadosRevisao{},
+	}); output.AsError(err).Code != "tentativa_encerrada" {
+		t.Fatalf("primeira aprovação após liberação sem resultado (sem id) deveria falhar com tentativa_encerrada, veio %v", err)
+	}
+	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+		Rodada:    2,
+		ReservaID: &resR2GenA.ID,
+		Geracao:   &resR2GenA.Geracao,
+		Pane:      &paneP31,
+		SHA:       &sha2,
+		Resultado: "aprovada",
+		Achados:   &central.AchadosRevisao{},
+	}); output.AsError(err).Code != "tentativa_encerrada" {
+		t.Fatalf("primeira aprovação após liberação sem resultado (com id antigo) deveria falhar com tentativa_encerrada, veio %v", err)
+	}
+
+	// 4. Regressão R6-2 (troca de geração na mesma rodada e SHA + concorrência):
+	// Substitui gen A (p31) por gen B (p32) na mesma R2 e sha2; envia entrega da gen A e gen B em paralelo!
+	resR2GenB, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+		OndaID:           o.ID,
+		US:               &u,
+		Classe:           central.ClasseRevisor,
+		Papel:            "revisao",
+		ChaveIdempotente: "r6-rev-2b",
+	})
+	if err != nil {
+		t.Fatalf("reservar R2 gen B: %v", err)
+	}
+	if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+		ID:       resR2GenB.ID,
+		Geracao:  resR2GenB.Geracao,
+		PaneID:   &paneP32,
+		StatusUS: &statusRev,
+		Papel:    &papelRev,
+		Rodada:   &rod2,
+		Contrato: &cR2,
+		Observado: &central.IdentidadeObservada{
+			PaneID:  paneP32,
+			Harness: "codex",
+			Modelo:  "gpt-6.3-astra-medium",
+			Esforco: "medium",
+		},
+	}); err != nil {
+		t.Fatalf("renovar atômica R2 gen B: %v", err)
+	}
+
+	var errAntiga, errVigente error
+	var resVigente central.ResultadoRegistroRevisao
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, errAntiga = st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+			Rodada:    2,
+			ReservaID: &resR2GenA.ID,
+			Geracao:   &resR2GenA.Geracao,
+			Pane:      &paneP31,
+			SHA:       &sha2,
+			Resultado: "aprovada",
+			Achados:   &central.AchadosRevisao{},
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		resVigente, errVigente = st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+			Rodada:    2,
+			ReservaID: &resR2GenB.ID,
+			Geracao:   &resR2GenB.Geracao,
+			Pane:      &paneP32,
+			SHA:       &sha2,
+			Resultado: "aprovada",
+			Achados:   &central.AchadosRevisao{},
+		})
+	}()
+	wg.Wait()
+	if output.AsError(errAntiga).Code != "tentativa_encerrada" {
+		t.Fatalf("entrega concorrente da geração antiga na mesma R2/sha2 deveria falhar com tentativa_encerrada, veio %v", errAntiga)
+	}
+	if errVigente != nil || !resVigente.Criada {
+		t.Fatalf("entrega concorrente da geração vigente deveria criar R2 aprovada, veio %+v err=%v", resVigente, errVigente)
+	}
+
+	// 5. Após liberar gen B, done com papel implementacao e rodada 1 ainda falha com contrato_divergente;
+	// done herdando papel revisao e rodada 2 passa!
+	agora = agora.Add(2 * time.Second)
+	if _, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
+		ID:      resR2GenB.ID,
+		Geracao: resR2GenB.Geracao,
+		Motivo:  "aprovada_r2_gen_b",
+		PaneVerificado: &central.PaneVerificado{
+			PaneID:       paneP32,
+			Status:       "done",
+			VerificadoEm: agora.Format(time.RFC3339Nano),
+			Geracao:      resR2GenB.Geracao,
+		},
+	}); err != nil {
+		t.Fatalf("liberar R2 gen B: %v", err)
+	}
+	papelExec := "implementacao"
+	if _, _, err := st.AtualizarStatus(ctx, &coord, u, central.MudancaStatus{
+		Status: "done",
+		Papel:  &papelExec,
+		Rodada: &rod1,
+	}); output.AsError(err).Code != "contrato_divergente" {
+		t.Fatalf("done após liberação com papel implementacao e rodada 1 deveria falhar com contrato_divergente, veio %v", err)
+	}
+	if _, _, err := st.AtualizarStatus(ctx, &coord, u, central.MudancaStatus{Status: "done"}); err != nil {
+		t.Fatalf("done herdando papel revisao e rodada 2 deveria passar: %v", err)
 	}
 }
