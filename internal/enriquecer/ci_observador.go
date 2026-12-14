@@ -52,7 +52,9 @@ func checkSubstituiAnteriorGitHub(anterior, novo JobCI) bool {
 	if novo.ID <= anterior.ID {
 		return false
 	}
-	if chaveDeJob(anterior) != chaveDeJob(novo) || anterior.ExternalID != novo.ExternalID {
+	if strings.TrimSpace(anterior.Name) != strings.TrimSpace(novo.Name) ||
+		central.NormalizarProdutorCI(ProdutorJob(anterior)) != central.NormalizarProdutorCI(ProdutorJob(novo)) ||
+		strings.TrimSpace(anterior.ExternalID) != strings.TrimSpace(novo.ExternalID) {
 		return false
 	}
 	if JobStatusAtivoCI(anterior.Status) {
@@ -61,9 +63,9 @@ func checkSubstituiAnteriorGitHub(anterior, novo JobCI) bool {
 	if anterior.FinishedAt == nil || *anterior.FinishedAt == "" || novo.StartedAt == nil || *novo.StartedAt == "" {
 		return false
 	}
-	tFimAnt, errAnt := time.Parse(time.RFC3339, *anterior.FinishedAt)
-	tIniNovo, errNovo := time.Parse(time.RFC3339, *novo.StartedAt)
-	if errAnt != nil || errNovo != nil {
+	tFimAnt, _, okAnt := central.ParseInstanteCI(*anterior.FinishedAt)
+	tIniNovo, _, okNovo := central.ParseInstanteCI(*novo.StartedAt)
+	if !okAnt || !okNovo {
 		return false
 	}
 	return !tIniNovo.Before(tFimAnt)
@@ -1053,7 +1055,8 @@ func sinalSubstituidoPorJob(forja string, sig central.SinalCI, candidato JobCI) 
 	if candidato.ID <= sig.JobID {
 		return false
 	}
-	if strings.TrimSpace(candidato.Name) != strings.TrimSpace(sig.Job) || ProdutorJob(candidato) != strings.TrimSpace(sig.Produtor) {
+	if strings.TrimSpace(candidato.Name) != strings.TrimSpace(sig.Job) ||
+		central.NormalizarProdutorCI(ProdutorJob(candidato)) != central.NormalizarProdutorCI(sig.Produtor) {
 		return false
 	}
 	if forja != central.ForjaGitHub {
@@ -1062,15 +1065,15 @@ func sinalSubstituidoPorJob(forja string, sig central.SinalCI, candidato JobCI) 
 	if strings.TrimSpace(candidato.ExternalID) != strings.TrimSpace(sig.ExternalID) {
 		return false
 	}
-	temFimSig := sig.FinalizadoEm != nil && *sig.FinalizadoEm != ""
-	temIniCand := candidato.StartedAt != nil && *candidato.StartedAt != ""
+	temFimSig := sig.FinalizadoEm != nil && strings.TrimSpace(*sig.FinalizadoEm) != ""
+	temIniCand := candidato.StartedAt != nil && strings.TrimSpace(*candidato.StartedAt) != ""
 	if temFimSig || temIniCand {
 		if !temFimSig || !temIniCand {
 			return false
 		}
-		tFimSig, errSig := time.Parse(time.RFC3339, *sig.FinalizadoEm)
-		tIniCand, errCand := time.Parse(time.RFC3339, *candidato.StartedAt)
-		if errSig != nil || errCand != nil {
+		tFimSig, _, okSig := central.ParseInstanteCI(*sig.FinalizadoEm)
+		tIniCand, _, okCand := central.ParseInstanteCI(*candidato.StartedAt)
+		if !okSig || !okCand {
 			return false
 		}
 		return !tIniCand.Before(tFimSig)
@@ -1187,7 +1190,9 @@ func checkHistSubstitui(ult, novo checkHistItem, presentesAgora map[int64]bool) 
 	if novo.ID <= ult.ID {
 		return false
 	}
-	if ult.Nome != novo.Nome || ult.Produtor != novo.Produtor || ult.ExternalID != novo.ExternalID {
+	if ult.Nome != novo.Nome ||
+		central.NormalizarProdutorCI(ult.Produtor) != central.NormalizarProdutorCI(novo.Produtor) ||
+		ult.ExternalID != novo.ExternalID {
 		return false
 	}
 	if JobStatusAtivoCI(ult.Status) {
@@ -1197,9 +1202,9 @@ func checkHistSubstitui(ult, novo checkHistItem, presentesAgora map[int64]bool) 
 		if ult.FinalizadoEm == "" || novo.IniciadoEm == "" {
 			return false
 		}
-		tFimUlt, errU := time.Parse(time.RFC3339, ult.FinalizadoEm)
-		tIniNovo, errN := time.Parse(time.RFC3339, novo.IniciadoEm)
-		if errU != nil || errN != nil {
+		tFimUlt, _, okU := central.ParseInstanteCI(ult.FinalizadoEm)
+		tIniNovo, _, okN := central.ParseInstanteCI(novo.IniciadoEm)
+		if !okU || !okN {
 			return false
 		}
 		return !tIniNovo.Before(tFimUlt)
@@ -1298,48 +1303,34 @@ func (o *ObservadorCI) verificarCadeiasHistoricoGitHub(
 				item.Conflito = true
 				item.Status = sStatus
 			}
-			if sProd != "" {
-				if item.Produtor == "" {
-					item.Produtor = sProd
-				} else if item.Produtor != sProd {
-					item.Conflito = true
-				}
-			}
-			if sExt != "" {
-				if item.ExternalID == "" {
-					item.ExternalID = sExt
-				} else if item.ExternalID != sExt {
-					item.Conflito = true
-				}
-			}
-			if sIni != "" {
-				if item.IniciadoEm == "" {
-					item.IniciadoEm = sIni
-				} else if item.IniciadoEm != sIni {
-					item.Conflito = true
-				}
-			}
-			if sFim != "" {
-				if item.FinalizadoEm == "" {
-					item.FinalizadoEm = sFim
-				} else if item.FinalizadoEm != sFim {
-					item.Conflito = true
-				}
+			prod, confProd := central.MesclarProdutorCI(item.Produtor, sProd)
+			ext, confExt := central.MesclarExternalIDCI(item.ExternalID, sExt)
+			ini, confIni := central.MesclarInstanteCI(item.IniciadoEm, sIni, central.ModoInstanteInicio)
+			fim, confFim := central.MesclarInstanteCI(item.FinalizadoEm, sFim, central.ModoInstanteFim)
+			item.Produtor = prod
+			item.ExternalID = ext
+			item.IniciadoEm = ini
+			item.FinalizadoEm = fim
+			if confProd || confExt || confIni || confFim {
+				item.Conflito = true
 			}
 			porID[s.JobID] = item
 			continue
 		}
+		iniNorm, confIni := central.MesclarInstanteCI("", sIni, central.ModoInstanteInicio)
+		fimNorm, confFim := central.MesclarInstanteCI("", sFim, central.ModoInstanteFim)
 		porID[s.JobID] = checkHistItem{
 			ID:           s.JobID,
 			Nome:         strings.TrimSpace(s.Job),
-			Produtor:     sProd,
+			Produtor:     central.NormalizarProdutorCI(sProd),
 			ExternalID:   sExt,
 			Status:       sStatus,
 			AllowFailure: s.AllowFailure,
-			IniciadoEm:   sIni,
-			FinalizadoEm: sFim,
+			IniciadoEm:   iniNorm,
+			FinalizadoEm: fimNorm,
 			VistoLote:    0,
 			UltimoLote:   0,
+			Conflito:     confIni || confFim,
 		}
 	}
 

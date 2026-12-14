@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/BasisTI/orq/internal/refs"
 )
@@ -676,9 +675,9 @@ func diffSegundos(inicio, fim *string) *int64 {
 	if inicio == nil || fim == nil || *inicio == "" || *fim == "" {
 		return nil
 	}
-	t0, err0 := time.Parse(time.RFC3339, *inicio)
-	t1, err1 := time.Parse(time.RFC3339, *fim)
-	if err0 != nil || err1 != nil {
+	t0, _, ok0 := ParseInstanteCI(*inicio)
+	t1, _, ok1 := ParseInstanteCI(*fim)
+	if !ok0 || !ok1 {
 		return nil
 	}
 	d := int64(t1.Sub(t0).Seconds())
@@ -986,8 +985,22 @@ func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, boo
 	sig.AllowFailure = false
 	sig.SHA = strings.TrimSpace(sig.SHA)
 	sig.Job = strings.TrimSpace(sig.Job)
-	sig.Produtor = strings.TrimSpace(sig.Produtor)
+	sig.Produtor = NormalizarProdutorCI(sig.Produtor)
 	sig.ExternalID = strings.TrimSpace(sig.ExternalID)
+	if sig.IniciadoEm != nil {
+		if ini, _ := MesclarInstanteCI("", *sig.IniciadoEm, ModoInstanteInicio); ini != "" {
+			sig.IniciadoEm = ptrStrOuNil(ini)
+		} else {
+			sig.IniciadoEm = nil
+		}
+	}
+	if sig.FinalizadoEm != nil {
+		if fim, _ := MesclarInstanteCI("", *sig.FinalizadoEm, ModoInstanteFim); fim != "" {
+			sig.FinalizadoEm = ptrStrOuNil(fim)
+		} else {
+			sig.FinalizadoEm = nil
+		}
+	}
 	sig.PipelineStatus = strings.TrimSpace(sig.PipelineStatus)
 	sig.PipelineSource = strings.TrimSpace(sig.PipelineSource)
 	sig.Status = strings.TrimSpace(sig.Status)
@@ -1034,31 +1047,24 @@ func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, boo
 			WHERE dono_id = ? AND maquina_id = ? AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND sha = ? AND pipeline_id = ? AND job_id = ?`,
 			donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.SHA, sig.PipelineID, sig.JobID))
 		if err == nil {
-			// Enriquece campos ausentes quando o mesmo job_id for reconfirmado com metadados
-			// compatíveis, sem nunca sobrescrever campos já preenchidos nem duplicar sinal/entrega (S1 R12).
-			novoProd := existente.Produtor
-			if novoProd == "" && sig.Produtor != "" {
+			// Enriquece campos ausentes e funde metadados semanticamente quando o mesmo job_id
+			// for reconfirmado, sem duplicar sinal/entrega e preservando envelope temporal (S1 R12 / R15).
+			novoProd, _ := MesclarProdutorCI(existente.Produtor, sig.Produtor)
+			if novoProd != existente.Produtor {
 				var conflito int
 				if err := tx.QueryRowContext(ctx, `
 					SELECT COUNT(*) FROM ci_sinal
 					WHERE dono_id = ? AND maquina_id = ? AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND sha = ? AND pipeline_id = ? AND job = ? AND produtor = ? AND tentativa = ? AND id <> ?`,
-					donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.SHA, sig.PipelineID, existente.Job, sig.Produtor, existente.Tentativa, existente.ID).Scan(&conflito); err == nil && conflito == 0 {
-					novoProd = sig.Produtor
+					donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.SHA, sig.PipelineID, existente.Job, novoProd, existente.Tentativa, existente.ID).Scan(&conflito); err != nil || conflito > 0 {
+					novoProd = existente.Produtor
 				}
 			}
-			novoExt := existente.ExternalID
-			if novoExt == "" && sig.ExternalID != "" {
-				novoExt = sig.ExternalID
-			}
-			novoIni := existente.IniciadoEm
-			if (novoIni == nil || *novoIni == "") && sig.IniciadoEm != nil && *sig.IniciadoEm != "" {
-				novoIni = sig.IniciadoEm
-			}
-			novoFim := existente.FinalizadoEm
-			if (novoFim == nil || *novoFim == "") && sig.FinalizadoEm != nil && *sig.FinalizadoEm != "" {
-				novoFim = sig.FinalizadoEm
-			}
-			if novoProd != existente.Produtor || novoExt != existente.ExternalID || novoIni != existente.IniciadoEm || novoFim != existente.FinalizadoEm {
+			novoExt, _ := MesclarExternalIDCI(existente.ExternalID, sig.ExternalID)
+			novoIniStr, _ := MesclarInstanteCI(valorPtrStr(existente.IniciadoEm), valorPtrStr(sig.IniciadoEm), ModoInstanteInicio)
+			novoFimStr, _ := MesclarInstanteCI(valorPtrStr(existente.FinalizadoEm), valorPtrStr(sig.FinalizadoEm), ModoInstanteFim)
+			novoIni := ptrStrOuNil(novoIniStr)
+			novoFim := ptrStrOuNil(novoFimStr)
+			if novoProd != existente.Produtor || novoExt != existente.ExternalID || novoIniStr != valorPtrStr(existente.IniciadoEm) || novoFimStr != valorPtrStr(existente.FinalizadoEm) {
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE ci_sinal SET produtor = ?, external_id = ?, iniciado_em = ?, finalizado_em = ? WHERE id = ?`,
 					novoProd, novoExt, novoIni, novoFim, existente.ID); err == nil {
@@ -1342,15 +1348,47 @@ func (s *Store) RegistrarChecksCI(ctx context.Context, obs ObservacaoCI, checks 
 			return err
 		}
 
-		var maxLote int64
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(GREATEST(visto_lote, ultimo_lote)), 0) FROM ci_check WHERE observacao_id = ?`, obsID).Scan(&maxLote); err != nil {
+		// Carrega checks já persistidos no escopo para aplicar a fusão semântica centralizada
+		// (produtor por componentes, instantes RFC3339Nano com envelope temporal e preservação terminal).
+		existentes := map[int64]CheckCI{}
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id, observacao_id, forja, instancia, projeto, mr_iid, sha, pipeline_id,
+				job, produtor, external_id, job_id, status, failure_reason, allow_failure,
+				COALESCE(web_url, ''), iniciado_em, finalizado_em, visto_lote, ultimo_lote, conflito, atualizado_em
+			FROM ci_check
+			WHERE dono_id = ? AND maquina_id = ? AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND sha = ? AND pipeline_id = ?`,
+			donoID, maquinaID, obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID, obs.SHA, obs.PipelineID)
+		if err != nil {
 			return err
 		}
+		var maxLote int64
+		for rows.Next() {
+			var e CheckCI
+			if err := rows.Scan(
+				&e.ID, &e.ObservacaoID, &e.Forja, &e.Instancia, &e.Projeto, &e.MRIID, &e.SHA, &e.PipelineID,
+				&e.Job, &e.Produtor, &e.ExternalID, &e.JobID, &e.Status, &e.FailureReason, &e.AllowFailure,
+				&e.WebURL, &e.IniciadoEm, &e.FinalizadoEm, &e.VistoLote, &e.UltimoLote, &e.Conflito, &e.AtualizadoEm,
+			); err != nil {
+				rows.Close()
+				return err
+			}
+			existentes[e.JobID] = e
+			if e.VistoLote > maxLote {
+				maxLote = e.VistoLote
+			}
+			if e.UltimoLote > maxLote {
+				maxLote = e.UltimoLote
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+
 		lote := maxLote + 1
 		agora := s.agora()
-
-		// Estados ativos que ainda podem transitar legitimamente para um estado terminal.
-		const ativosSQL = `('running','pending','created','waiting_for_resource','preparing','scheduled','queued','in_progress')`
 
 		for _, c := range checks {
 			nome := strings.TrimSpace(c.Job)
@@ -1358,37 +1396,41 @@ func (s *Store) RegistrarChecksCI(ctx context.Context, obs ObservacaoCI, checks 
 			if nome == "" || c.JobID <= 0 || st == "" {
 				continue
 			}
-			prod := strings.TrimSpace(c.Produtor)
-			ext := strings.TrimSpace(c.ExternalID)
-			if _, err := tx.ExecContext(ctx, `
+			c.VistoLote = lote
+			c.UltimoLote = lote
+			if atual, ok := existentes[c.JobID]; ok {
+				fundido := MesclarCheckCI(atual, c)
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE ci_check
+					SET produtor = ?, external_id = ?, status = ?, failure_reason = ?, allow_failure = ?,
+						web_url = ?, iniciado_em = ?, finalizado_em = ?, ultimo_lote = ?, conflito = ?, atualizado_em = ?
+					WHERE id = ?`,
+					fundido.Produtor, fundido.ExternalID, fundido.Status, fundido.FailureReason, fundido.AllowFailure,
+					nullStr(fundido.WebURL), fundido.IniciadoEm, fundido.FinalizadoEm, fundido.UltimoLote, fundido.Conflito, agora,
+					atual.ID,
+				); err != nil {
+					return err
+				}
+				existentes[c.JobID] = fundido
+				continue
+			}
+			novo := NormalizarNovoCheckCI(c)
+			var novoID int64
+			if err := tx.QueryRowContext(ctx, `
 				INSERT INTO ci_check (
 					observacao_id, dono_id, maquina_id, forja, instancia, projeto, mr_iid, sha, pipeline_id,
 					job, produtor, external_id, job_id, status, failure_reason, allow_failure, web_url,
 					iniciado_em, finalizado_em, visto_lote, ultimo_lote, conflito, atualizado_em
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?)
-				ON CONFLICT (dono_id, maquina_id, forja, instancia, projeto, mr_iid, sha, pipeline_id, job_id) DO UPDATE SET
-					conflito = ci_check.conflito
-						OR (ci_check.status NOT IN `+ativosSQL+` AND excluded.status <> ci_check.status)
-						OR (ci_check.produtor <> '' AND excluded.produtor <> '' AND ci_check.produtor <> excluded.produtor)
-						OR (ci_check.external_id <> '' AND excluded.external_id <> '' AND ci_check.external_id <> excluded.external_id)
-						OR (ci_check.iniciado_em IS NOT NULL AND ci_check.iniciado_em <> '' AND excluded.iniciado_em IS NOT NULL AND excluded.iniciado_em <> '' AND ci_check.iniciado_em <> excluded.iniciado_em)
-						OR (ci_check.finalizado_em IS NOT NULL AND ci_check.finalizado_em <> '' AND excluded.finalizado_em IS NOT NULL AND excluded.finalizado_em <> '' AND ci_check.finalizado_em <> excluded.finalizado_em),
-					produtor = CASE WHEN ci_check.produtor = '' THEN excluded.produtor ELSE ci_check.produtor END,
-					external_id = CASE WHEN ci_check.external_id = '' THEN excluded.external_id ELSE ci_check.external_id END,
-					status = CASE WHEN ci_check.status IN `+ativosSQL+` THEN excluded.status ELSE ci_check.status END,
-					failure_reason = CASE WHEN ci_check.status IN `+ativosSQL+` THEN excluded.failure_reason ELSE ci_check.failure_reason END,
-					allow_failure = CASE WHEN ci_check.status IN `+ativosSQL+` THEN excluded.allow_failure ELSE ci_check.allow_failure END,
-					web_url = CASE WHEN excluded.web_url IS NOT NULL THEN excluded.web_url ELSE ci_check.web_url END,
-					iniciado_em = CASE WHEN ci_check.iniciado_em IS NULL OR ci_check.iniciado_em = '' THEN excluded.iniciado_em ELSE ci_check.iniciado_em END,
-					finalizado_em = CASE WHEN ci_check.finalizado_em IS NULL OR ci_check.finalizado_em = '' THEN excluded.finalizado_em ELSE ci_check.finalizado_em END,
-					ultimo_lote = GREATEST(ci_check.ultimo_lote, excluded.ultimo_lote),
-					atualizado_em = excluded.atualizado_em`,
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				RETURNING id`,
 				obsID, donoID, maquinaID, obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID, obs.SHA, obs.PipelineID,
-				nome, prod, ext, c.JobID, st, c.FailureReason, c.AllowFailure, nullStr(c.WebURL),
-				c.IniciadoEm, c.FinalizadoEm, lote, lote, agora,
-			); err != nil {
+				novo.Job, novo.Produtor, novo.ExternalID, novo.JobID, novo.Status, novo.FailureReason, novo.AllowFailure, nullStr(novo.WebURL),
+				novo.IniciadoEm, novo.FinalizadoEm, lote, lote, novo.Conflito, agora,
+			).Scan(&novoID); err != nil {
 				return err
 			}
+			novo.ID = novoID
+			existentes[c.JobID] = novo
 		}
 		return nil
 	})
