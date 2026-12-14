@@ -149,6 +149,7 @@ type FiltroSinaisCI struct {
 	SHA        string `json:"sha,omitempty"`
 	PipelineID int64  `json:"pipeline_id,omitempty"`
 	Job        string `json:"job,omitempty"`
+	SoDaqui    bool   `json:"so_daqui,omitempty"`
 }
 
 // FiltroMetricasCI restringe ConsultarMetricasCI.
@@ -1153,6 +1154,10 @@ func (s *Store) RegistrarFalhaAvisoCI(ctx context.Context, sinalID int64, assina
 func (s *Store) ListarSinaisCI(ctx context.Context, f FiltroSinaisCI) ([]SinalCI, error) {
 	out := []SinalCI{}
 	err := s.ler(ctx, func(tx *tx) error {
+		qctx := ctx
+		if f.SoDaqui {
+			qctx = soProprias(ctx)
+		}
 		var where []string
 		var args []any
 		if f.Forja != "" {
@@ -1192,7 +1197,15 @@ func (s *Store) ListarSinaisCI(ctx context.Context, f FiltroSinaisCI) ([]SinalCI
 			where = append(where, "job = ?")
 			args = append(args, strings.TrimSpace(f.Job))
 		}
-		filtroDono, argsDono := condicaoDono(ctx, "dono_id")
+		if f.SoDaqui {
+			m, err := maquinaLida(ctx, tx)
+			if err != nil {
+				return err
+			}
+			where = append(where, "maquina_id = ?")
+			args = append(args, m)
+		}
+		filtroDono, argsDono := condicaoDono(qctx, "dono_id")
 		sqlStr := colsSinalCI + " WHERE 1=1"
 		if len(where) > 0 {
 			sqlStr += " AND " + strings.Join(where, " AND ")

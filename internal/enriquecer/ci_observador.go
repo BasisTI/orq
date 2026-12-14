@@ -634,11 +634,47 @@ func (o *ObservadorCI) avaliarAceite(
 			if !ok {
 				return nil
 			}
+			// B1 (R8): simetria com GitLab — exige segunda leitura paginada consistente dos check-runs
+			// após revalidar o head da PR, reconfirmando falhas persistidas e tentativas ativas.
+			jobsConf, err := o.leitor().LerJobs(ctx, alvo, mr.HeadPipeline.ID, mr.SHA)
+			if err != nil {
+				cod, msg, stHTTP := erroHTTPDe(err)
+				obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
+				obsBase.UltimoErroCodigo = cod
+				obsBase.UltimoErroMensagem = msg
+				obsBase.UltimoErroHTTP = stHTTP
+				_, _ = o.St.RegistrarObservacaoCI(ctx, obsBase)
+				return err
+			}
+			ativasConf := ResumirTentativasAtivas(jobsConf)
+			if pend, motivo := verificarFalhasPersistidasResolvidas(ativasConf, falhasPersistidas); pend {
+				obsBase.EstadoAceite = central.EstadoAceitePendente
+				_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+				return err
+			} else if motivo != "" {
+				obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
+				obsBase.UltimoErroCodigo = ErrRespostaInvalida
+				obsBase.UltimoErroMensagem = motivo
+				_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+				return err
+			}
+			if len(ativasConf) == 0 || temJobObrigatorioAtivo(ativasConf) {
+				obsBase.EstadoAceite = central.EstadoAceitePendente
+				_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+				return err
+			}
+			if !todosObrigatoriosTerminaisValidos(ativasConf) {
+				obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
+				obsBase.UltimoErroCodigo = ErrRespostaInvalida
+				obsBase.UltimoErroMensagem = "inconsistência: check-run obrigatório falhou ou mudou de status na confirmação do GitHub"
+				_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+				return err
+			}
 			agora := o.agoraISO()
 			obsBase.EstadoAceite = central.EstadoAceiteAceita
 			obsBase.PipelineFinalizadaEm = mr.HeadPipeline.FinishedAt
 			if obsBase.PipelineFinalizadaEm == nil {
-				obsBase.PipelineFinalizadaEm = maiorFimJobs(jobs)
+				obsBase.PipelineFinalizadaEm = maiorFimJobs(jobsConf)
 			}
 			obsBase.TerminoEm = &agora
 			_, err = o.St.RegistrarObservacaoCI(ctx, obsBase)
@@ -780,8 +816,8 @@ func todosObrigatoriosTerminaisValidos(ativas []TentativaAtivaCI) bool {
 }
 
 // falhasObrigatoriasPersistidas carrega as falhas obrigatórias já confirmadas no banco para o mesmo
-// contexto (dono, máquina, forja, instância, projeto, MR, SHA, pipeline), garantindo continuidade
-// mesmo após reinício do observador/daemon (B1).
+// contexto (dono, máquina, forja, instância, projeto, MR, SHA, pipeline) de forma estritamente
+// somente leitura (sem gravar estado provisório na observação), garantindo continuidade após reinício (B1/S1).
 func (o *ObservadorCI) falhasObrigatoriasPersistidas(
 	ctx context.Context,
 	alvo AlvoCI,
@@ -799,6 +835,7 @@ func (o *ObservadorCI) falhasObrigatoriasPersistidas(
 		MRIID:      alvo.MRIID,
 		SHA:        mr.SHA,
 		PipelineID: pid,
+		SoDaqui:    true,
 	})
 	if err != nil {
 		return nil, err
@@ -806,16 +843,9 @@ func (o *ObservadorCI) falhasObrigatoriasPersistidas(
 	if len(sinais) == 0 {
 		return nil, nil
 	}
-	// Resolve o ID da observação da máquina corrente para isolar falhas de outras máquinas na mesma MR.
-	obsRef := obsBase
-	obsRef.EstadoAceite = central.EstadoAceitePendente
-	obsAtual, err := o.St.RegistrarObservacaoCI(ctx, obsRef)
-	if err != nil {
-		return nil, err
-	}
 	out := map[string]int64{}
 	for _, s := range sinais {
-		if s.ObservacaoID != obsAtual.ID || s.AllowFailure || s.Job == "" || s.JobID <= 0 {
+		if s.AllowFailure || s.Job == "" || s.JobID <= 0 {
 			continue
 		}
 		if s.JobID > out[s.Job] {
