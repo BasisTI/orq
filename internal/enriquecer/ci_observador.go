@@ -1173,14 +1173,16 @@ type checkHistItem struct {
 	IniciadoEm   string
 	FinalizadoEm string
 	VistoLote    int64
+	UltimoLote   int64
+	Conflito     bool
 }
 
-// checkHistSubstitui aplica a regra unificada de substituição de cadeias no histórico GitHub (R13):
+// checkHistSubstitui aplica a regra unificada de substituição de cadeias no histórico GitHub (R13/R14):
 //   - Exige novo.ID > ult.ID, mesmo nome literal, mesmo produtor/suite, mesmo external_id e ult já concluído.
 //   - Havendo timestamp em qualquer dos dois (ult.FinalizadoEm ou novo.IniciadoEm), exige ambos válidos em
 //     RFC 3339 e novo.IniciadoEm >= ult.FinalizadoEm (sem sobreposição).
-//   - Sem timestamps em ambos, NUNCA substitui se foram vistos no mesmo lote (simultâneos) ou se ambos
-//     estão presentes na leitura atual ou se novo não surgiu num lote estritamente posterior (B1 R12).
+//   - Sem timestamps em ambos, NUNCA substitui se coexistiram em qualquer lote (novo.VistoLote <= ult.UltimoLote)
+//     ou se ult ainda está presente na leitura atual (B1 R12/R14).
 func checkHistSubstitui(ult, novo checkHistItem, presentesAgora map[int64]bool) bool {
 	if novo.ID <= ult.ID {
 		return false
@@ -1202,11 +1204,16 @@ func checkHistSubstitui(ult, novo checkHistItem, presentesAgora map[int64]bool) 
 		}
 		return !tIniNovo.Before(tFimUlt)
 	}
-	// Sem timestamps: só substitui se novo surgiu num lote posterior e ult não coexiste na leitura atual.
-	if presentesAgora[ult.ID] && presentesAgora[novo.ID] {
+	// Sem timestamps: só substitui se novo surgiu estritamente após o último lote em que ult foi visto
+	// (evitando promover checks que coexistiram antes ou durante a falha) e ult não está na leitura atual.
+	if presentesAgora[ult.ID] {
 		return false
 	}
-	return novo.VistoLote > ult.VistoLote && !presentesAgora[ult.ID]
+	ultFimLote := ult.UltimoLote
+	if ultFimLote < ult.VistoLote {
+		ultFimLote = ult.VistoLote
+	}
+	return novo.VistoLote > ultFimLote
 }
 
 // verificarCadeiasHistoricoGitHub reconstrói todas as cadeias individuais sobre o histórico completo
@@ -1248,6 +1255,10 @@ func (o *ObservadorCI) verificarCadeiasHistoricoGitHub(
 
 	porID := map[int64]checkHistItem{}
 	for _, c := range checksHist {
+		ultLote := c.UltimoLote
+		if ultLote < c.VistoLote {
+			ultLote = c.VistoLote
+		}
 		item := checkHistItem{
 			ID:           c.JobID,
 			Nome:         strings.TrimSpace(c.Job),
@@ -1256,6 +1267,8 @@ func (o *ObservadorCI) verificarCadeiasHistoricoGitHub(
 			Status:       strings.TrimSpace(c.Status),
 			AllowFailure: c.AllowFailure,
 			VistoLote:    c.VistoLote,
+			UltimoLote:   ultLote,
+			Conflito:     c.Conflito,
 		}
 		if c.IniciadoEm != nil {
 			item.IniciadoEm = strings.TrimSpace(*c.IniciadoEm)
@@ -1265,27 +1278,69 @@ func (o *ObservadorCI) verificarCadeiasHistoricoGitHub(
 		}
 		porID[item.ID] = item
 	}
-	// Mescla eventuais sinais persistidos fora de ci_check (ex.: gravados diretamente via API/Store).
+	// Fonte defensiva independente (B2 R14): mescla sinais persistidos de falha obrigatória mesmo
+	// quando job_id já existe em ci_check, preservando falha confirmada e sinalizando contradições
+	// de status ou metadados sem impedir enriquecimento compatível de campos vazios.
 	for _, s := range falhasPersistidas {
-		if _, ok := porID[s.JobID]; ok {
+		sStatus := strings.TrimSpace(s.Status)
+		sProd := strings.TrimSpace(s.Produtor)
+		sExt := strings.TrimSpace(s.ExternalID)
+		sIni := ""
+		if s.IniciadoEm != nil {
+			sIni = strings.TrimSpace(*s.IniciadoEm)
+		}
+		sFim := ""
+		if s.FinalizadoEm != nil {
+			sFim = strings.TrimSpace(*s.FinalizadoEm)
+		}
+		if item, ok := porID[s.JobID]; ok {
+			if sStatus != "" && item.Status != sStatus {
+				item.Conflito = true
+				item.Status = sStatus
+			}
+			if sProd != "" {
+				if item.Produtor == "" {
+					item.Produtor = sProd
+				} else if item.Produtor != sProd {
+					item.Conflito = true
+				}
+			}
+			if sExt != "" {
+				if item.ExternalID == "" {
+					item.ExternalID = sExt
+				} else if item.ExternalID != sExt {
+					item.Conflito = true
+				}
+			}
+			if sIni != "" {
+				if item.IniciadoEm == "" {
+					item.IniciadoEm = sIni
+				} else if item.IniciadoEm != sIni {
+					item.Conflito = true
+				}
+			}
+			if sFim != "" {
+				if item.FinalizadoEm == "" {
+					item.FinalizadoEm = sFim
+				} else if item.FinalizadoEm != sFim {
+					item.Conflito = true
+				}
+			}
+			porID[s.JobID] = item
 			continue
 		}
-		item := checkHistItem{
+		porID[s.JobID] = checkHistItem{
 			ID:           s.JobID,
 			Nome:         strings.TrimSpace(s.Job),
-			Produtor:     strings.TrimSpace(s.Produtor),
-			ExternalID:   strings.TrimSpace(s.ExternalID),
-			Status:       strings.TrimSpace(s.Status),
+			Produtor:     sProd,
+			ExternalID:   sExt,
+			Status:       sStatus,
 			AllowFailure: s.AllowFailure,
+			IniciadoEm:   sIni,
+			FinalizadoEm: sFim,
 			VistoLote:    0,
+			UltimoLote:   0,
 		}
-		if s.IniciadoEm != nil {
-			item.IniciadoEm = strings.TrimSpace(*s.IniciadoEm)
-		}
-		if s.FinalizadoEm != nil {
-			item.FinalizadoEm = strings.TrimSpace(*s.FinalizadoEm)
-		}
-		porID[item.ID] = item
 	}
 
 	if len(porID) == 0 {
@@ -1325,6 +1380,9 @@ func (o *ObservadorCI) verificarCadeiasHistoricoGitHub(
 		ult := cad[len(cad)-1]
 		if ult.AllowFailure {
 			continue
+		}
+		if ult.Conflito {
+			return false, fmt.Sprintf("inconsistência: histórico do check %q (produtor %q, external_id %q, id %d) possui estado terminal ou metadados contraditórios", ult.Nome, ult.Produtor, ult.ExternalID, ult.ID), nil
 		}
 		if JobStatusAtivoCI(ult.Status) {
 			pendente = true

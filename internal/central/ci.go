@@ -157,6 +157,8 @@ type CheckCI struct {
 	IniciadoEm    *string `json:"iniciado_em,omitempty"`
 	FinalizadoEm  *string `json:"finalizado_em,omitempty"`
 	VistoLote     int64   `json:"visto_lote,omitempty"`
+	UltimoLote    int64   `json:"ultimo_lote,omitempty"`
+	Conflito      bool    `json:"conflito,omitempty"`
 	AtualizadoEm  string  `json:"atualizado_em,omitempty"`
 }
 
@@ -1341,11 +1343,14 @@ func (s *Store) RegistrarChecksCI(ctx context.Context, obs ObservacaoCI, checks 
 		}
 
 		var maxLote int64
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(visto_lote), 0) FROM ci_check WHERE observacao_id = ?`, obsID).Scan(&maxLote); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(GREATEST(visto_lote, ultimo_lote)), 0) FROM ci_check WHERE observacao_id = ?`, obsID).Scan(&maxLote); err != nil {
 			return err
 		}
 		lote := maxLote + 1
 		agora := s.agora()
+
+		// Estados ativos que ainda podem transitar legitimamente para um estado terminal.
+		const ativosSQL = `('running','pending','created','waiting_for_resource','preparing','scheduled','queued','in_progress')`
 
 		for _, c := range checks {
 			nome := strings.TrimSpace(c.Job)
@@ -1359,21 +1364,28 @@ func (s *Store) RegistrarChecksCI(ctx context.Context, obs ObservacaoCI, checks 
 				INSERT INTO ci_check (
 					observacao_id, dono_id, maquina_id, forja, instancia, projeto, mr_iid, sha, pipeline_id,
 					job, produtor, external_id, job_id, status, failure_reason, allow_failure, web_url,
-					iniciado_em, finalizado_em, visto_lote, atualizado_em
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					iniciado_em, finalizado_em, visto_lote, ultimo_lote, conflito, atualizado_em
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?)
 				ON CONFLICT (dono_id, maquina_id, forja, instancia, projeto, mr_iid, sha, pipeline_id, job_id) DO UPDATE SET
+					conflito = ci_check.conflito
+						OR (ci_check.status NOT IN `+ativosSQL+` AND excluded.status <> ci_check.status)
+						OR (ci_check.produtor <> '' AND excluded.produtor <> '' AND ci_check.produtor <> excluded.produtor)
+						OR (ci_check.external_id <> '' AND excluded.external_id <> '' AND ci_check.external_id <> excluded.external_id)
+						OR (ci_check.iniciado_em IS NOT NULL AND ci_check.iniciado_em <> '' AND excluded.iniciado_em IS NOT NULL AND excluded.iniciado_em <> '' AND ci_check.iniciado_em <> excluded.iniciado_em)
+						OR (ci_check.finalizado_em IS NOT NULL AND ci_check.finalizado_em <> '' AND excluded.finalizado_em IS NOT NULL AND excluded.finalizado_em <> '' AND ci_check.finalizado_em <> excluded.finalizado_em),
 					produtor = CASE WHEN ci_check.produtor = '' THEN excluded.produtor ELSE ci_check.produtor END,
 					external_id = CASE WHEN ci_check.external_id = '' THEN excluded.external_id ELSE ci_check.external_id END,
-					status = excluded.status,
-					failure_reason = excluded.failure_reason,
-					allow_failure = excluded.allow_failure,
+					status = CASE WHEN ci_check.status IN `+ativosSQL+` THEN excluded.status ELSE ci_check.status END,
+					failure_reason = CASE WHEN ci_check.status IN `+ativosSQL+` THEN excluded.failure_reason ELSE ci_check.failure_reason END,
+					allow_failure = CASE WHEN ci_check.status IN `+ativosSQL+` THEN excluded.allow_failure ELSE ci_check.allow_failure END,
 					web_url = CASE WHEN excluded.web_url IS NOT NULL THEN excluded.web_url ELSE ci_check.web_url END,
 					iniciado_em = CASE WHEN ci_check.iniciado_em IS NULL OR ci_check.iniciado_em = '' THEN excluded.iniciado_em ELSE ci_check.iniciado_em END,
 					finalizado_em = CASE WHEN ci_check.finalizado_em IS NULL OR ci_check.finalizado_em = '' THEN excluded.finalizado_em ELSE ci_check.finalizado_em END,
+					ultimo_lote = GREATEST(ci_check.ultimo_lote, excluded.ultimo_lote),
 					atualizado_em = excluded.atualizado_em`,
 				obsID, donoID, maquinaID, obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID, obs.SHA, obs.PipelineID,
 				nome, prod, ext, c.JobID, st, c.FailureReason, c.AllowFailure, nullStr(c.WebURL),
-				c.IniciadoEm, c.FinalizadoEm, lote, agora,
+				c.IniciadoEm, c.FinalizadoEm, lote, lote, agora,
 			); err != nil {
 				return err
 			}
@@ -1431,7 +1443,7 @@ func (s *Store) ListarChecksCI(ctx context.Context, f FiltroSinaisCI) ([]CheckCI
 		filtroDono, argsDono := condicaoDono(qctx, "dono_id")
 		sqlStr := `SELECT id, observacao_id, forja, instancia, projeto, mr_iid, sha, pipeline_id,
 			job, produtor, external_id, job_id, status, failure_reason, allow_failure,
-			COALESCE(web_url, ''), iniciado_em, finalizado_em, visto_lote, atualizado_em
+			COALESCE(web_url, ''), iniciado_em, finalizado_em, visto_lote, ultimo_lote, conflito, atualizado_em
 			FROM ci_check WHERE 1=1`
 		if len(where) > 0 {
 			sqlStr += " AND " + strings.Join(where, " AND ")
@@ -1448,7 +1460,7 @@ func (s *Store) ListarChecksCI(ctx context.Context, f FiltroSinaisCI) ([]CheckCI
 			if err := rows.Scan(
 				&c.ID, &c.ObservacaoID, &c.Forja, &c.Instancia, &c.Projeto, &c.MRIID, &c.SHA, &c.PipelineID,
 				&c.Job, &c.Produtor, &c.ExternalID, &c.JobID, &c.Status, &c.FailureReason, &c.AllowFailure,
-				&c.WebURL, &c.IniciadoEm, &c.FinalizadoEm, &c.VistoLote, &c.AtualizadoEm,
+				&c.WebURL, &c.IniciadoEm, &c.FinalizadoEm, &c.VistoLote, &c.UltimoLote, &c.Conflito, &c.AtualizadoEm,
 			); err != nil {
 				return err
 			}
