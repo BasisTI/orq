@@ -1332,36 +1332,30 @@ func checkHistSubstitui(ult, novo checkHistItem, presentesAgora map[int64]bool) 
 	return novo.VistoLote > ultFimLote
 }
 
-// verificarCadeiasHistoricoGitHub reconstrói todas as cadeias individuais sobre o histórico completo
-// persistido em ci_check (+ eventuais sinais em ci_sinal) no escopo (dono, máquina, PR, SHA, pipeline).
-// Garante que:
-//   - Um check verde já visto como independente/simultâneo nunca resolve uma falha omitida (B1 R12).
-//   - Um único sucesso posterior encaixa em no máximo uma cadeia, nunca resolvendo duas falhas sobrepostas (B2 R12).
-//   - Metadados enriquecidos tardiamente em ci_check/ci_sinal habilitam o retry válido (S1 R12).
-//   - Checks independentes verdes de ID menor não bloqueiam o aceite após retry válido (S1 R11).
-func (o *ObservadorCI) verificarCadeiasHistoricoGitHub(
+// reconstruirCadeiasHistoricoGitHub reconstrói todas as cadeias individuais sobre o histórico
+// completo persistido em ci_check (+ sinais defensivos em ci_sinal) no escopo exato
+// (dono, máquina, forja, instância, projeto, MR, SHA, pipeline), sendo a única fonte da verdade
+// tanto para decisão de aceite quanto para cancelamento de avisos no GitHub (B1 R21).
+func (o *ObservadorCI) reconstruirCadeiasHistoricoGitHub(
 	ctx context.Context,
-	alvo AlvoCI,
-	mr MRCI,
-	obsBase central.ObservacaoCI,
+	forja, instancia, projeto string,
+	mrIID int,
+	sha string,
+	pipelineID int64,
 	ativas []TentativaAtivaCI,
 	falhasPersistidas []central.SinalCI,
-) (pendente bool, motivo string, err error) {
-	var pid int64
-	if mr.HeadPipeline != nil {
-		pid = mr.HeadPipeline.ID
-	}
+) ([][]checkHistItem, map[int64]bool, error) {
 	checksHist, err := o.St.ListarChecksCI(ctx, central.FiltroSinaisCI{
-		Forja:      alvo.Forja,
-		Instancia:  obsBase.Instancia,
-		Projeto:    alvo.Projeto,
-		MRIID:      alvo.MRIID,
-		SHA:        mr.SHA,
-		PipelineID: pid,
+		Forja:      forja,
+		Instancia:  instancia,
+		Projeto:    projeto,
+		MRIID:      mrIID,
+		SHA:        sha,
+		PipelineID: pipelineID,
 		SoDaqui:    true,
 	})
 	if err != nil {
-		return false, "", err
+		return nil, nil, err
 	}
 
 	presentesAgora := map[int64]bool{}
@@ -1455,7 +1449,7 @@ func (o *ObservadorCI) verificarCadeiasHistoricoGitHub(
 	}
 
 	if len(porID) == 0 {
-		return false, "", nil
+		return nil, presentesAgora, nil
 	}
 
 	ordenados := make([]checkHistItem, 0, len(porID))
@@ -1485,6 +1479,72 @@ func (o *ObservadorCI) verificarCadeiasHistoricoGitHub(
 		} else {
 			cadeias = append(cadeias, []checkHistItem{item})
 		}
+	}
+	return cadeias, presentesAgora, nil
+}
+
+// substituidosNoHistoricoGitHub devolve os job_ids do escopo cuja substituição individual por um
+// sucessor presente na listagem atual está comprovada nas cadeias reconstruídas do histórico (B1 R21).
+func (o *ObservadorCI) substituidosNoHistoricoGitHub(
+	ctx context.Context,
+	sig central.SinalCI,
+	ativas []TentativaAtivaCI,
+) (map[int64]bool, error) {
+	sinais, err := o.St.ListarSinaisCI(ctx, central.FiltroSinaisCI{
+		Forja:      sig.Forja,
+		Instancia:  sig.Instancia,
+		Projeto:    sig.Projeto,
+		MRIID:      sig.MRIID,
+		SHA:        sig.SHA,
+		PipelineID: sig.PipelineID,
+		SoDaqui:    true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	cadeias, presentesAgora, err := o.reconstruirCadeiasHistoricoGitHub(
+		ctx, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.SHA, sig.PipelineID, ativas, sinais,
+	)
+	if err != nil {
+		return nil, err
+	}
+	out := map[int64]bool{}
+	for _, cad := range cadeias {
+		if len(cad) < 2 {
+			continue
+		}
+		ult := cad[len(cad)-1]
+		if !presentesAgora[ult.ID] {
+			continue
+		}
+		for _, el := range cad[:len(cad)-1] {
+			out[el.ID] = true
+		}
+	}
+	return out, nil
+}
+
+// verificarCadeiasHistoricoGitHub valida todas as cadeias individuais reconstruídas sobre ci_check + ci_sinal.
+func (o *ObservadorCI) verificarCadeiasHistoricoGitHub(
+	ctx context.Context,
+	alvo AlvoCI,
+	mr MRCI,
+	obsBase central.ObservacaoCI,
+	ativas []TentativaAtivaCI,
+	falhasPersistidas []central.SinalCI,
+) (pendente bool, motivo string, err error) {
+	var pid int64
+	if mr.HeadPipeline != nil {
+		pid = mr.HeadPipeline.ID
+	}
+	cadeias, presentesAgora, err := o.reconstruirCadeiasHistoricoGitHub(
+		ctx, alvo.Forja, obsBase.Instancia, alvo.Projeto, alvo.MRIID, mr.SHA, pid, ativas, falhasPersistidas,
+	)
+	if err != nil {
+		return false, "", err
+	}
+	if len(cadeias) == 0 {
+		return false, "", nil
 	}
 
 	for _, cad := range cadeias {
@@ -1612,6 +1672,12 @@ func (o *ObservadorCI) entregarAvisosPendentes(ctx context.Context, confirmados 
 	if err != nil {
 		return err
 	}
+	type chaveEscopoGH struct {
+		alvo       chaveAlvoCI
+		sha        string
+		pipelineID int64
+	}
+	substituidosGH := map[chaveEscopoGH]map[int64]bool{}
 	var primeiro error
 	for _, av := range avisos {
 		if ctx.Err() != nil {
@@ -1642,14 +1708,31 @@ func (o *ObservadorCI) entregarAvisosPendentes(ctx context.Context, confirmados 
 			_ = o.St.RegistrarFalhaAvisoCI(ctx, av.Sinal.ID, av.Assinante, central.PrefixoMotivoSuperado+" pipeline substituída")
 			continue
 		}
+		substituido := false
+		if est.forja == central.ForjaGitHub {
+			// B1 R21: no GitHub usa a mesma prova individual P1 das cadeias reconstruídas do histórico,
+			// eliminando inferência paralela por maior ID sem considerar coexistência.
+			ke := chaveEscopoGH{alvo: k, sha: av.Sinal.SHA, pipelineID: av.Sinal.PipelineID}
+			mapa, ok := substituidosGH[ke]
+			if !ok {
+				m, err := o.substituidosNoHistoricoGitHub(ctx, av.Sinal, est.ativas)
+				if err == nil {
+					mapa = m
+				}
+				substituidosGH[ke] = mapa
+			}
+			substituido = mapa[av.Sinal.JobID]
+		} else {
+			substituido = sinalSubstituidoEmAtivas(est.forja, av.Sinal, est.ativas)
+		}
 		if est.falhasConfirmadasPorID[av.Sinal.JobID] {
 			// Execução específica confirmada em falha ativa neste ciclo: procede com entrega (B2 R12).
-		} else if est.resolvidosPorID[av.Sinal.JobID] || sinalSubstituidoEmAtivas(est.forja, av.Sinal, est.ativas) {
+		} else if est.resolvidosPorID[av.Sinal.JobID] || substituido {
 			// Evidência positiva de resolução do próprio ID ou substituição individual comprovada: cancela.
 			_ = o.St.RegistrarFalhaAvisoCI(ctx, av.Sinal.ID, av.Assinante, central.PrefixoMotivoSuperado+" tentativa substituída ou resolvida")
 			continue
 		} else {
-			// Resposta incerta (ex.: confirmação vazia [], sem failure_reason ou check omitido): suspende e NÃO cancela (S2/B2).
+			// Resposta incerta (ex.: confirmação vazia [], sem failure_reason ou check omitido): suspende e NÃO cancela (S2/B2/R21).
 			continue
 		}
 		entregar := o.Entregar

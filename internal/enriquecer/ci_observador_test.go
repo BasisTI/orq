@@ -3825,3 +3825,183 @@ func TestObservadorCIRegressoesR20(t *testing.T) {
 		}
 	})
 }
+
+func TestObservadorCIRegressoesR21(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("B1-coexistencia-receptor-ocupado-omissao-parcial-e-retorno-entrega-uma-vez-por-assinante", func(t *testing.T) {
+		for _, tc := range []struct {
+			nome      string
+			mrIID     int
+			c1Parcial string
+		}{
+			{
+				nome:      "parcial-sem-app-id",
+				mrIID:     200,
+				c1Parcial: `{"total_count":1,"check_runs":[{"id":503,"name":"unit","status":"completed","conclusion":"success","app":{"slug":"build"}}]}`,
+			},
+			{
+				nome:      "parcial-com-app-id",
+				mrIID:     201,
+				c1Parcial: `{"total_count":1,"check_runs":[{"id":503,"name":"unit","status":"completed","conclusion":"success","app":{"id":20,"slug":"build"}}]}`,
+			},
+		} {
+			t.Run(tc.nome, func(t *testing.T) {
+				st := abrirStoreCI(t)
+				mrURL := fmt.Sprintf("https://github.com/BasisTI/app/pull/%d", tc.mrIID)
+				sha := fmt.Sprintf("2121%04d2121%04d2121%04d2121%04d2121%04d", tc.mrIID, tc.mrIID, tc.mrIID, tc.mrIID, tc.mrIID)
+				_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "a", JobsObrigatorios: "unit"})
+				_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "b", JobsObrigatorios: "unit"})
+
+				const c0Ambos = `{"total_count":2,"check_runs":[{"id":501,"name":"unit","status":"completed","conclusion":"failure","app":{"id":20,"slug":"build"}},{"id":503,"name":"unit","status":"completed","conclusion":"success","app":{"id":20,"slug":"build"}}]}`
+
+				var mu sync.Mutex
+				body := c0Ambos
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasSuffix(r.URL.Path, fmt.Sprintf("/pulls/%d", tc.mrIID)) {
+						fmt.Fprintf(w, `{"number":%d,"html_url":"%s","head":{"sha":"%s"}}`, tc.mrIID, mrURL, sha)
+						return
+					}
+					mu.Lock()
+					b := body
+					mu.Unlock()
+					w.Write([]byte(b))
+				}))
+				defer srv.Close()
+
+				// Ciclo 0: 501 failure + 503 success juntos; receptor ocupado -> 1 sinal, 2 pendentes.
+				obs0 := &enriquecer.ObservadorCI{
+					St:       st,
+					Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+					Entregar: func(context.Context, central.AvisoCI) error { return fmt.Errorf("ocupado") },
+				}
+				_ = obs0.Ciclo(ctx)
+				pend0, _ := st.AvisosCIPendentes(ctx)
+				if len(pend0) != 2 {
+					t.Fatalf("%s ciclo 0: esperado 2 pendentes, houve %d", tc.nome, len(pend0))
+				}
+
+				// Ciclo 1 (após reinício): só 503 success (que coexistiu no lote 1!), receptor disponível ->
+				// inconclusivo, NÃO cancela pendentes, 0 entregas!
+				var entregas []string
+				entregarOK := func(_ context.Context, av central.AvisoCI) error {
+					entregas = append(entregas, fmt.Sprintf("%s/%d/%d", av.Assinante, av.Sinal.JobID, av.Sinal.Tentativa))
+					return nil
+				}
+				mu.Lock()
+				body = tc.c1Parcial
+				mu.Unlock()
+				obs1 := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}, Entregar: entregarOK}
+				_ = obs1.Ciclo(ctx)
+				pend1, _ := st.AvisosCIPendentes(ctx)
+				if len(pend1) != 2 || len(entregas) != 0 {
+					t.Fatalf("%s ciclo 1: deveria suspender mantendo 2 pendentes e 0 entregas, veio pend=%d entregas=%v", tc.nome, len(pend1), entregas)
+				}
+
+				// Ciclos 2 a 4 (após reinício): ambos retornam, receptor disponível -> entrega 501/1 uma vez a cada assinante!
+				mu.Lock()
+				body = c0Ambos
+				mu.Unlock()
+				for i := 2; i <= 4; i++ {
+					obs := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}, Entregar: entregarOK}
+					if err := obs.Ciclo(ctx); err != nil {
+						t.Fatalf("%s ciclo %d: %v", tc.nome, i, err)
+					}
+				}
+				if len(entregas) != 2 {
+					t.Fatalf("%s ciclos 2-4: esperado exatamente 2 entregas (a/501/1 e b/501/1), houve %v", tc.nome, entregas)
+				}
+				pendFim, _ := st.AvisosCIPendentes(ctx)
+				if len(pendFim) != 0 {
+					t.Fatalf("%s fim: esperado 0 pendentes, houve %d", tc.nome, len(pendFim))
+				}
+			})
+		}
+	})
+
+	t.Run("B1-retry-verdadeiro-e-push-genuino-cancelam-avisos-pendentes-com-zero-entregas", func(t *testing.T) {
+		for _, tc := range []struct {
+			nome   string
+			mrIID  int
+			c0     string
+			c1     string
+			novoSH bool
+		}{
+			{
+				nome:  "retry-com-horarios",
+				mrIID: 202,
+				c0:    `{"total_count":1,"check_runs":[{"id":501,"name":"unit","status":"completed","conclusion":"failure","external_id":"linux","started_at":"2026-12-13T10:00:00Z","completed_at":"2026-12-13T10:05:00Z","app":{"id":20}}]}`,
+				c1:    `{"total_count":1,"check_runs":[{"id":503,"name":"unit","status":"completed","conclusion":"success","external_id":"linux","started_at":"2026-12-13T10:10:01Z","completed_at":"2026-12-13T10:12:00Z","app":{"id":20}}]}`,
+			},
+			{
+				nome:  "retry-sem-horarios-lote-posterior",
+				mrIID: 203,
+				c0:    `{"total_count":1,"check_runs":[{"id":501,"name":"unit","status":"completed","conclusion":"failure","app":{"id":20}}]}`,
+				c1:    `{"total_count":1,"check_runs":[{"id":504,"name":"unit","status":"completed","conclusion":"success","app":{"id":20}}]}`,
+			},
+			{
+				nome:   "push-genuino-novo-sha",
+				mrIID:  204,
+				c0:     `{"total_count":2,"check_runs":[{"id":501,"name":"unit","status":"completed","conclusion":"failure","app":{"id":20}},{"id":503,"name":"unit","status":"completed","conclusion":"success","app":{"id":20}}]}`,
+				c1:     `{"total_count":1,"check_runs":[{"id":601,"name":"unit","status":"completed","conclusion":"success","app":{"id":20}}]}`,
+				novoSH: true,
+			},
+		} {
+			t.Run(tc.nome, func(t *testing.T) {
+				st := abrirStoreCI(t)
+				mrURL := fmt.Sprintf("https://github.com/BasisTI/app/pull/%d", tc.mrIID)
+				sha1 := fmt.Sprintf("2121%04d2121%04d2121%04d2121%04d2121%04d", tc.mrIID, tc.mrIID, tc.mrIID, tc.mrIID, tc.mrIID)
+				sha2 := fmt.Sprintf("2122%04d2122%04d2122%04d2122%04d2122%04d", tc.mrIID, tc.mrIID, tc.mrIID, tc.mrIID, tc.mrIID)
+				_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "a", JobsObrigatorios: "unit"})
+				_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "b", JobsObrigatorios: "unit"})
+
+				var mu sync.Mutex
+				shaAtual, body := sha1, tc.c0
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					s, b := shaAtual, body
+					mu.Unlock()
+					if strings.HasSuffix(r.URL.Path, fmt.Sprintf("/pulls/%d", tc.mrIID)) {
+						fmt.Fprintf(w, `{"number":%d,"html_url":"%s","head":{"sha":"%s"}}`, tc.mrIID, mrURL, s)
+						return
+					}
+					w.Write([]byte(b))
+				}))
+				defer srv.Close()
+
+				// Ciclo 0: receptor ocupado -> 2 pendentes
+				obs0 := &enriquecer.ObservadorCI{
+					St:       st,
+					Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+					Entregar: func(context.Context, central.AvisoCI) error { return fmt.Errorf("ocupado") },
+				}
+				_ = obs0.Ciclo(ctx)
+				pend0, _ := st.AvisosCIPendentes(ctx)
+				if len(pend0) != 2 {
+					t.Fatalf("%s ciclo 0: esperado 2 pendentes, houve %d", tc.nome, len(pend0))
+				}
+
+				// Ciclo 1: retry verdadeiro ou push genuíno -> cancela pendentes com 0 entregas e aceita!
+				var entregas int
+				mu.Lock()
+				body = tc.c1
+				if tc.novoSH {
+					shaAtual = sha2
+				}
+				mu.Unlock()
+				obs1 := &enriquecer.ObservadorCI{
+					St:       st,
+					Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+					Entregar: func(context.Context, central.AvisoCI) error { entregas++; return nil },
+				}
+				if err := obs1.Ciclo(ctx); err != nil {
+					t.Fatalf("%s ciclo 1: %v", tc.nome, err)
+				}
+				pend1, _ := st.AvisosCIPendentes(ctx)
+				if len(pend1) != 0 || entregas != 0 {
+					t.Fatalf("%s ciclo 1: esperado 0 pendentes e 0 entregas, veio pend=%d entregas=%d", tc.nome, len(pend1), entregas)
+				}
+			})
+		}
+	})
+}
