@@ -21,21 +21,23 @@ type TentativaAtivaCI struct {
 	TotalTentativas int
 }
 
-// ResumirTentativasAtivas agrupa jobs por nome ordenando por ID e devolve a tentativa mais recente
-// de cada job, numerada 1-based (igual ao contrato da PR #96).
+// ResumirTentativasAtivas agrupa jobs pela identidade completa (nome + produtor/suite/external_id
+// quando disponíveis), ordenando por ID e devolvendo a tentativa mais recente de cada identidade,
+// numerada 1-based. Homônimos de produtores ou suites distintos permanecem separados (B2).
 func ResumirTentativasAtivas(jobs []JobCI) []TentativaAtivaCI {
-	porNome := map[string][]JobCI{}
+	porChave := map[string][]JobCI{}
 	for _, j := range jobs {
-		porNome[j.Name] = append(porNome[j.Name], j)
+		chave := IdentidadeJob(j)
+		porChave[chave] = append(porChave[chave], j)
 	}
-	nomes := make([]string, 0, len(porNome))
-	for n := range porNome {
-		nomes = append(nomes, n)
+	chaves := make([]string, 0, len(porChave))
+	for c := range porChave {
+		chaves = append(chaves, c)
 	}
-	sort.Strings(nomes)
-	out := make([]TentativaAtivaCI, 0, len(nomes))
-	for _, n := range nomes {
-		lista := porNome[n]
+	sort.Strings(chaves)
+	out := make([]TentativaAtivaCI, 0, len(chaves))
+	for _, c := range chaves {
+		lista := porChave[c]
 		sort.Slice(lista, func(i, j int) bool { return lista[i].ID < lista[j].ID })
 		ultimo := lista[len(lista)-1]
 		out = append(out, TentativaAtivaCI{
@@ -322,7 +324,7 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 		for _, a := range lista {
 			j := a.Job
 			if j.Status != "failed" || j.AllowFailure || FalhaTransitoriaCI(j.FailureReason) {
-				est.substituidoOuResolvido[j.Name] = true
+				est.substituidoOuResolvido[IdentidadeJob(j)] = true
 			}
 		}
 	}
@@ -330,7 +332,7 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 
 	switch p.Status {
 	case "success":
-		err := o.avaliarAceite(ctx, alvo, mr, obsBase, jobs, ativas)
+		err := o.avaliarAceite(ctx, alvo, mr, obsBase, obrigatoriosDeclarados(assinaturas), jobs, ativas)
 		return est, err
 	case "failed", "canceled", "skipped", "manual":
 		resFalhas, err := o.avaliarFalhasObrigatorias(ctx, alvo, mr, obsBase, assinaturas, ativas)
@@ -514,27 +516,28 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 	}
 	ativasConf := ResumirTentativasAtivas(jobsConf)
 	res.temJobAtivo = temJobObrigatorioAtivo(ativasConf)
-	porNome := map[string]TentativaAtivaCI{}
+	porChave := map[string]TentativaAtivaCI{}
 	for _, a := range ativasConf {
-		porNome[a.Job.Name] = a
+		porChave[IdentidadeJob(a.Job)] = a
 	}
 
 	for _, c := range candidatas {
-		atual, existe := porNome[c.Job.Name]
+		chave := IdentidadeJob(c.Job)
+		atual, existe := porChave[chave]
 		if !existe {
 			// Confirmação devolveu lista sem o job (ex.: resposta vazia []): incerto -> suspende, NÃO cancela (S2).
 			continue
 		}
 		if atual.Job.ID != c.Job.ID || atual.Job.Status != "failed" || atual.Job.AllowFailure || atual.Job.Retried || FalhaTransitoriaCI(atual.Job.FailureReason) {
 			// Evidência positiva de retry, resolução, opcional ou falha transitória explícita -> pode cancelar pendente.
-			res.substituidoOuResolvido[c.Job.Name] = true
+			res.substituidoOuResolvido[chave] = true
 			continue
 		}
 		if !falhaObrigatoriaDefinitiva(alvo.Forja, atual.Job) {
 			// Ex.: status=failed no GitLab sem failure_reason -> classificação incerta: suspende, NÃO cancela (S2).
 			continue
 		}
-		res.falhasConfirmadas[atual.Job.Name] = atual.Job.ID
+		res.falhasConfirmadas[chave] = atual.Job.ID
 		var reason *string
 		if atual.Job.FailureReason != "" {
 			r := atual.Job.FailureReason
@@ -553,7 +556,7 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 			PipelineID:            mr.HeadPipeline.ID,
 			PipelineStatus:        mr.HeadPipeline.Status,
 			PipelineSource:        mr.HeadPipeline.Source,
-			Job:                   atual.Job.Name,
+			Job:                   chave,
 			JobID:                 atual.Job.ID,
 			Tentativa:             atual.Tentativa,
 			SHA:                   mr.SHA,
@@ -575,6 +578,7 @@ func (o *ObservadorCI) avaliarAceite(
 	alvo AlvoCI,
 	mr MRCI,
 	obsBase central.ObservacaoCI,
+	obrigatorios []string,
 	jobs []JobCI,
 	ativas []TentativaAtivaCI,
 ) error {
@@ -589,6 +593,13 @@ func (o *ObservadorCI) avaliarAceite(
 			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
 			return err
 		} else if motivo != "" {
+			obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
+			obsBase.UltimoErroCodigo = ErrRespostaInvalida
+			obsBase.UltimoErroMensagem = motivo
+			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+			return err
+		}
+		if motivo := verificarObrigatoriosDeclarados(ativas, obrigatorios); motivo != "" {
 			obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
 			obsBase.UltimoErroCodigo = ErrRespostaInvalida
 			obsBase.UltimoErroMensagem = motivo
@@ -663,10 +674,24 @@ func (o *ObservadorCI) avaliarAceite(
 				_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
 				return err
 			}
+			if motivo := verificarObrigatoriosDeclarados(ativasConf, obrigatorios); motivo != "" {
+				obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
+				obsBase.UltimoErroCodigo = ErrRespostaInvalida
+				obsBase.UltimoErroMensagem = motivo
+				_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+				return err
+			}
 			if !todosObrigatoriosTerminaisValidos(ativasConf) {
 				obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
 				obsBase.UltimoErroCodigo = ErrRespostaInvalida
 				obsBase.UltimoErroMensagem = "inconsistência: check-run obrigatório falhou ou mudou de status na confirmação do GitHub"
+				_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+				return err
+			}
+			if iguais, motivo := conjuntosAtivosIguais(ativas, ativasConf); !iguais {
+				obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
+				obsBase.UltimoErroCodigo = ErrRespostaInvalida
+				obsBase.UltimoErroMensagem = motivo
 				_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
 				return err
 			}
@@ -778,6 +803,13 @@ func (o *ObservadorCI) avaliarAceite(
 			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
 			return err
 		}
+		if motivo := verificarObrigatoriosDeclarados(ativasConf, obrigatorios); motivo != "" {
+			obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
+			obsBase.UltimoErroCodigo = ErrRespostaInvalida
+			obsBase.UltimoErroMensagem = motivo
+			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+			return err
+		}
 		cqConf, existeConf := acharJobAtivo(ativasConf, "check-quality")
 		if !existeConf || cqConf.Job.ID != cq.Job.ID || cqConf.Job.Status != "success" || !todosObrigatoriosTerminaisValidos(ativasConf) {
 			// Tentativa ativa mudou (ex.: retry 501 -> 502) ou outro job mudou: reinicia avaliação!
@@ -859,28 +891,92 @@ func (o *ObservadorCI) falhasObrigatoriasPersistidas(
 }
 
 // verificarFalhasPersistidasResolvidas exige que toda falha obrigatória já confirmada possua uma
-// tentativa posterior (ID > idFalhado) presente e concluída com êxito na listagem atual (B1).
+// tentativa posterior (ID > idFalhado) da MESMA identidade completa (nome + produtor/suite/external_id)
+// presente e concluída com êxito na listagem atual (B1/B2).
 func verificarFalhasPersistidasResolvidas(ativas []TentativaAtivaCI, falhas map[string]int64) (pendente bool, motivo string) {
 	if len(falhas) == 0 {
 		return false, ""
 	}
-	for jobNome, idFalhado := range falhas {
-		atual, ok := acharJobAtivo(ativas, jobNome)
+	porChave := map[string]TentativaAtivaCI{}
+	for _, a := range ativas {
+		porChave[IdentidadeJob(a.Job)] = a
+	}
+	for chaveFalha, idFalhado := range falhas {
+		atual, ok := porChave[chaveFalha]
 		if !ok {
-			return false, fmt.Sprintf("inconsistência: falha obrigatória confirmada do job %s (id %d) ausente na listagem", jobNome, idFalhado)
+			return false, fmt.Sprintf("inconsistência: falha obrigatória confirmada do job %s (id %d) ausente ou com produtor distinto na listagem", chaveFalha, idFalhado)
 		}
 		if atual.Job.ID <= idFalhado {
-			return false, fmt.Sprintf("inconsistência: falha obrigatória confirmada do job %s (id %d) sem tentativa posterior concluída (atual id %d)", jobNome, idFalhado, atual.Job.ID)
+			return false, fmt.Sprintf("inconsistência: falha obrigatória confirmada do job %s (id %d) sem tentativa posterior concluída (atual id %d)", chaveFalha, idFalhado, atual.Job.ID)
 		}
 		if JobStatusAtivoCI(atual.Job.Status) {
 			pendente = true
 			continue
 		}
 		if atual.Job.Status != "success" || atual.Job.Retried {
-			return false, fmt.Sprintf("inconsistência: tentativa posterior do job %s (id %d) não concluiu com êxito (%q)", jobNome, atual.Job.ID, atual.Job.Status)
+			return false, fmt.Sprintf("inconsistência: tentativa posterior do job %s (id %d) não concluiu com êxito (%q)", chaveFalha, atual.Job.ID, atual.Job.Status)
 		}
 	}
 	return pendente, ""
+}
+
+// obrigatoriosDeclarados devolve a união ordenada de todos os jobs obrigatórios declarados nas
+// assinaturas ativas do alvo.
+func obrigatoriosDeclarados(assinaturas []central.AssinaturaCI) []string {
+	vistos := map[string]bool{}
+	var out []string
+	for _, a := range assinaturas {
+		for _, parte := range strings.Split(a.JobsObrigatorios, ",") {
+			j := strings.TrimSpace(parte)
+			if j != "" && !vistos[j] {
+				vistos[j] = true
+				out = append(out, j)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// verificarObrigatoriosDeclarados exige que todos os jobs obrigatórios declarados nas assinaturas
+// estejam presentes no conjunto ativo da listagem (mesmo se ausentes nas duas leituras, B1).
+func verificarObrigatoriosDeclarados(ativas []TentativaAtivaCI, obrigatorios []string) string {
+	if len(obrigatorios) == 0 {
+		return ""
+	}
+	presentes := map[string]bool{}
+	for _, a := range ativas {
+		presentes[a.Job.Name] = true
+		presentes[IdentidadeJob(a.Job)] = true
+	}
+	for _, nome := range obrigatorios {
+		if !presentes[nome] {
+			return fmt.Sprintf("inconsistência: job obrigatório declarado %q ausente na listagem", nome)
+		}
+	}
+	return ""
+}
+
+// conjuntosAtivosIguais verifica igualdade exata dos conjuntos efetivos entre a 1ª e a 2ª leitura
+// (identidade completa, ID da tentativa ativa, número da tentativa, status/conclusão e flags),
+// sendo invariante à ordem em que os itens chegaram no JSON (B1).
+func conjuntosAtivosIguais(a, b []TentativaAtivaCI) (bool, string) {
+	if len(a) != len(b) {
+		return false, fmt.Sprintf("inconsistência: conjunto efetivo divergiu entre leituras (%d vs %d itens)", len(a), len(b))
+	}
+	for i := range a {
+		idA, idB := IdentidadeJob(a[i].Job), IdentidadeJob(b[i].Job)
+		if idA != idB ||
+			a[i].Job.ID != b[i].Job.ID ||
+			a[i].Tentativa != b[i].Tentativa ||
+			a[i].Job.Status != b[i].Job.Status ||
+			a[i].Job.AllowFailure != b[i].Job.AllowFailure ||
+			a[i].Job.Retried != b[i].Job.Retried {
+			return false, fmt.Sprintf("inconsistência: tentativa efetiva divergiu entre leituras (%s#%d/%s vs %s#%d/%s)",
+				idA, a[i].Job.ID, a[i].Job.Status, idB, b[i].Job.ID, b[i].Job.Status)
+		}
+	}
+	return true, ""
 }
 
 func (o *ObservadorCI) revalidarMR(ctx context.Context, alvo AlvoCI, antes MRCI, modo string) (bool, error) {

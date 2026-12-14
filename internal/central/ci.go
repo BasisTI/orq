@@ -315,12 +315,24 @@ func normalizarJobsCSV(csv string) string {
 	return strings.Join(out, ",")
 }
 
+// NomeBaseJobCI extrai o nome lógico do job quando a identidade está qualificada com
+// produtor/suite/workflow (ex.: "unit [app:20|suite:1020]" -> "unit").
+func NomeBaseJobCI(job string) string {
+	job = strings.TrimSpace(job)
+	if idx := strings.Index(job, " ["); idx > 0 && strings.HasSuffix(job, "]") {
+		return job[:idx]
+	}
+	return job
+}
+
 func jobCoincideFiltroCSV(csv, job string) bool {
 	if strings.TrimSpace(csv) == "" {
 		return true
 	}
+	base := NomeBaseJobCI(job)
 	for _, parte := range strings.Split(csv, ",") {
-		if strings.TrimSpace(parte) == job {
+		p := strings.TrimSpace(parte)
+		if p == job || p == base {
 			return true
 		}
 	}

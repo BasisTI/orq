@@ -1590,3 +1590,163 @@ func TestObservadorCIRegressoesR8(t *testing.T) {
 		}
 	})
 }
+
+// Regressão B1 e B2 (R9): identidade completa por produtor/suite no GitHub (sem confundir homônimos
+// com retry), exigência do conjunto completo de obrigatórios declarados mesmo se ausentes nas duas
+// leituras e igualdade exata dos conjuntos efetivos entre a 1ª e a 2ª leitura.
+func TestObservadorCIRegressoesR9(t *testing.T) {
+	ctx := context.Background()
+
+	const (
+		checkUnitApp20OK   = `{"id":600,"name":"unit","status":"completed","conclusion":"success","app":{"id":20,"slug":"ci-app"},"check_suite":{"id":1020}}`
+		checkLintApp20OK   = `{"id":601,"name":"lint","status":"completed","conclusion":"success","app":{"id":20,"slug":"ci-app"},"check_suite":{"id":1020}}`
+		checkDocsApp20OK   = `{"id":602,"name":"docs","status":"completed","conclusion":"success","app":{"id":20,"slug":"ci-app"},"check_suite":{"id":1020}}`
+		checkUnitApp30Fail = `{"id":599,"name":"unit","status":"completed","conclusion":"failure","app":{"id":30,"slug":"outro-app"},"check_suite":{"id":1030}}`
+		checkUnitApp20Fail = `{"id":501,"name":"unit","status":"completed","conclusion":"failure","app":{"id":20,"slug":"ci-app"},"check_suite":{"id":1020}}`
+		checkUnitApp30OK   = `{"id":605,"name":"unit","status":"completed","conclusion":"success","app":{"id":30,"slug":"outro-app"},"check_suite":{"id":1030}}`
+		checkUnitApp20R2OK = `{"id":605,"name":"unit","status":"completed","conclusion":"success","app":{"id":20,"slug":"ci-app"},"check_suite":{"id":1020}}`
+	)
+
+	rodarCenario := func(t *testing.T, mrIID int, resp1, resp2 string, esperado string) {
+		t.Helper()
+		st := abrirStoreCI(t)
+		mrURL := fmt.Sprintf("https://github.com/BasisTI/app/pull/%d", mrIID)
+		sha := fmt.Sprintf("eeee%04deeee%04deeee%04deeee%04deeee%04d", mrIID, mrIID, mrIID, mrIID, mrIID)
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{
+			MRURL:            mrURL,
+			Assinante:        "c1",
+			JobsObrigatorios: "unit,lint",
+		})
+		var chamadas atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, fmt.Sprintf("/pulls/%d", mrIID)) {
+				fmt.Fprintf(w, `{"number":%d,"html_url":"%s","head":{"sha":"%s"}}`, mrIID, mrURL, sha)
+				return
+			}
+			if chamadas.Add(1) == 1 {
+				w.Write([]byte(resp1))
+				return
+			}
+			w.Write([]byte(resp2))
+		}))
+		defer srv.Close()
+
+		obs := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}}
+		_ = obs.Ciclo(ctx)
+		met, _ := st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{Forja: central.ForjaGitHub, MRIID: mrIID})
+		if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != esperado {
+			t.Fatalf("MR #%d: esperado %q, veio %+v", mrIID, esperado, met.Observacoes)
+		}
+	}
+
+	t.Run("B1-obrigatorio-desaparece-na-segunda-leitura", func(t *testing.T) {
+		rodarCenario(t, 80,
+			fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, checkUnitApp20OK, checkLintApp20OK),
+			fmt.Sprintf(`{"total_count":1,"check_runs":[%s]}`, checkUnitApp20OK),
+			central.EstadoAceiteInconclusivo,
+		)
+	})
+
+	t.Run("B1-troca-de-identidade-mantendo-total-count", func(t *testing.T) {
+		rodarCenario(t, 81,
+			fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, checkUnitApp20OK, checkLintApp20OK),
+			fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, checkUnitApp20OK, checkDocsApp20OK),
+			central.EstadoAceiteInconclusivo,
+		)
+	})
+
+	t.Run("B1-obrigatorio-declarado-ausente-nas-duas-leituras", func(t *testing.T) {
+		rodarCenario(t, 82,
+			fmt.Sprintf(`{"total_count":1,"check_runs":[%s]}`, checkUnitApp20OK),
+			fmt.Sprintf(`{"total_count":1,"check_runs":[%s]}`, checkUnitApp20OK),
+			central.EstadoAceiteInconclusivo,
+		)
+	})
+
+	t.Run("B1-reordenacao-estavel-aceita", func(t *testing.T) {
+		rodarCenario(t, 83,
+			fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, checkUnitApp20OK, checkLintApp20OK),
+			fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, checkLintApp20OK, checkUnitApp20OK),
+			central.EstadoAceiteAceita,
+		)
+	})
+
+	t.Run("B2-homonimo-falhado-de-outro-app-nao-e-ocultado-por-id-maior", func(t *testing.T) {
+		rodarCenario(t, 84,
+			fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, checkUnitApp20OK, checkLintApp20OK),
+			fmt.Sprintf(`{"total_count":3,"check_runs":[%s,%s,%s]}`, checkUnitApp20OK, checkLintApp20OK, checkUnitApp30Fail),
+			central.EstadoAceiteInconclusivo,
+		)
+	})
+
+	t.Run("B2-outro-produtor-nao-resolve-falha-persistida-e-retry-legitimo-resolve", func(t *testing.T) {
+		st := abrirStoreCI(t)
+		mrURL := "https://github.com/BasisTI/app/pull/85"
+		sha := "eeee8585eeee8585eeee8585eeee8585eeee8585"
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{
+			MRURL:            mrURL,
+			Assinante:        "c1",
+			JobsObrigatorios: "unit,lint",
+		})
+
+		var mu sync.Mutex
+		fase := 1
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			f := fase
+			mu.Unlock()
+			if strings.HasSuffix(r.URL.Path, "/pulls/85") {
+				fmt.Fprintf(w, `{"number":85,"html_url":"%s","head":{"sha":"%s"}}`, mrURL, sha)
+				return
+			}
+			switch f {
+			case 1:
+				fmt.Fprintf(w, `{"total_count":2,"check_runs":[%s,%s]}`, checkUnitApp20Fail, checkLintApp20OK)
+			case 2:
+				// Após reinício: apenas unit 605 verde do app 30 (produtor distinto!) -> NÃO pode resolver app 20!
+				fmt.Fprintf(w, `{"total_count":2,"check_runs":[%s,%s]}`, checkUnitApp30OK, checkLintApp20OK)
+			case 3:
+				// Retry legítimo do mesmo app 20 / suite 1020 + lint 601 estáveis nas duas leituras -> aceita!
+				fmt.Fprintf(w, `{"total_count":2,"check_runs":[%s,%s]}`, checkUnitApp20R2OK, checkLintApp20OK)
+			}
+		}))
+		defer srv.Close()
+
+		var avisos []central.AvisoCI
+		obs1 := &enriquecer.ObservadorCI{
+			St:       st,
+			Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+			Entregar: func(_ context.Context, av central.AvisoCI) error { avisos = append(avisos, av); return nil },
+		}
+		if err := obs1.Ciclo(ctx); err != nil {
+			t.Fatalf("Ciclo 1: %v", err)
+		}
+		if len(avisos) != 1 || avisos[0].Sinal.Job != "unit [app:20|suite:1020]" {
+			t.Fatalf("Ciclo 1: esperado 1 aviso para unit [app:20|suite:1020], veio %+v", avisos)
+		}
+
+		// Fase 2 (recria observador): app 30 verde NÃO resolve falha do app 20!
+		mu.Lock()
+		fase = 2
+		mu.Unlock()
+		obs2 := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}}
+		_ = obs2.Ciclo(ctx)
+		met, _ := st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{Forja: central.ForjaGitHub, MRIID: 85})
+		if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != central.EstadoAceiteInconclusivo {
+			t.Fatalf("B2 outro produtor: esperado inconclusivo, veio %+v", met.Observacoes)
+		}
+
+		// Fase 3: retry legítimo do mesmo produtor app 20 / suite 1020 -> aceita!
+		mu.Lock()
+		fase = 3
+		mu.Unlock()
+		obs3 := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}}
+		if err := obs3.Ciclo(ctx); err != nil {
+			t.Fatalf("Ciclo 3: %v", err)
+		}
+		met, _ = st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{Forja: central.ForjaGitHub, MRIID: 85})
+		if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != central.EstadoAceiteAceita {
+			t.Fatalf("B2 retry legítimo: esperado aceita, veio %+v", met.Observacoes)
+		}
+	})
+}

@@ -74,9 +74,15 @@ type MRCI struct {
 }
 
 // JobCI representa um job (ou check-run no GitHub) de uma pipeline.
+// No GitHub preserva a identidade do produtor (AppID/AppSlug), suite (SuiteID) e ExternalID
+// quando disponíveis para não confundir homônimos de produtores distintos com retry (B2).
 type JobCI struct {
 	ID            int64
 	Name          string
+	AppID         int64
+	AppSlug       string
+	SuiteID       int64
+	ExternalID    string
 	Status        string
 	AllowFailure  bool
 	FailureReason string
@@ -85,6 +91,29 @@ type JobCI struct {
 	CreatedAt     *string
 	StartedAt     *string
 	FinishedAt    *string
+}
+
+// IdentidadeJob devolve a chave canônica estável do job/check-run:
+// - Sem metadados de produtor/suite (ex.: GitLab): devolve o próprio Name.
+// - Com metadados (ex.: GitHub check-run): qualifica com app, suite e external_id quando presentes.
+func IdentidadeJob(j JobCI) string {
+	nome := strings.TrimSpace(j.Name)
+	var partes []string
+	if j.AppID > 0 {
+		partes = append(partes, fmt.Sprintf("app:%d", j.AppID))
+	} else if slug := strings.ToLower(strings.TrimSpace(j.AppSlug)); slug != "" {
+		partes = append(partes, "app:"+slug)
+	}
+	if j.SuiteID > 0 {
+		partes = append(partes, fmt.Sprintf("suite:%d", j.SuiteID))
+	}
+	if ext := strings.TrimSpace(j.ExternalID); ext != "" {
+		partes = append(partes, "ext:"+ext)
+	}
+	if len(partes) == 0 {
+		return nome
+	}
+	return fmt.Sprintf("%s [%s]", nome, strings.Join(partes, "|"))
 }
 
 // ErroHTTPCI preserva o código HTTP e o contexto da falha de leitura da forja (inclusive na
@@ -672,11 +701,19 @@ func parsePRGitHubJSON(alvo AlvoCI, raw []byte) (MRCI, error) {
 type rawCheckRunsGitHub struct {
 	TotalCount *int `json:"total_count"`
 	CheckRuns  []struct {
-		ID          *int64  `json:"id"`
-		Name        *string `json:"name"`
-		Status      *string `json:"status"`
-		Conclusion  *string `json:"conclusion"`
-		HTMLURL     string  `json:"html_url"`
+		ID         *int64  `json:"id"`
+		Name       *string `json:"name"`
+		Status     *string `json:"status"`
+		Conclusion *string `json:"conclusion"`
+		ExternalID *string `json:"external_id"`
+		HTMLURL    string  `json:"html_url"`
+		App        *struct {
+			ID   *int64  `json:"id"`
+			Slug *string `json:"slug"`
+		} `json:"app"`
+		CheckSuite *struct {
+			ID *int64 `json:"id"`
+		} `json:"check_suite"`
 		StartedAt   *string `json:"started_at"`
 		CompletedAt *string `json:"completed_at"`
 	} `json:"check_runs"`
@@ -719,9 +756,29 @@ func converterCheckRunsGitHub(r rawCheckRunsGitHub) ([]JobCI, *int, error) {
 				st = conc
 			}
 		}
+		var appID, suiteID int64
+		var appSlug, externalID string
+		if c.App != nil {
+			if c.App.ID != nil && *c.App.ID > 0 {
+				appID = *c.App.ID
+			}
+			if c.App.Slug != nil {
+				appSlug = strings.TrimSpace(*c.App.Slug)
+			}
+		}
+		if c.CheckSuite != nil && c.CheckSuite.ID != nil && *c.CheckSuite.ID > 0 {
+			suiteID = *c.CheckSuite.ID
+		}
+		if c.ExternalID != nil {
+			externalID = strings.TrimSpace(*c.ExternalID)
+		}
 		out = append(out, JobCI{
 			ID:            *c.ID,
 			Name:          strings.TrimSpace(*c.Name),
+			AppID:         appID,
+			AppSlug:       appSlug,
+			SuiteID:       suiteID,
+			ExternalID:    externalID,
 			Status:        st,
 			FailureReason: reason,
 			WebURL:        c.HTMLURL,
