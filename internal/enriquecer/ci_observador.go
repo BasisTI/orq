@@ -53,7 +53,7 @@ func checkSubstituiAnteriorGitHub(anterior, novo JobCI) bool {
 		return false
 	}
 	if strings.TrimSpace(anterior.Name) != strings.TrimSpace(novo.Name) ||
-		central.NormalizarProdutorCI(ProdutorJob(anterior)) != central.NormalizarProdutorCI(ProdutorJob(novo)) ||
+		!central.ProdutoresSubstituiveisCI(ProdutorJob(anterior), ProdutorJob(novo)) ||
 		strings.TrimSpace(anterior.ExternalID) != strings.TrimSpace(novo.ExternalID) {
 		return false
 	}
@@ -1058,12 +1058,14 @@ func sinalSubstituidoPorJob(forja string, sig central.SinalCI, candidato JobCI) 
 	if candidato.ID <= sig.JobID {
 		return false
 	}
-	if strings.TrimSpace(candidato.Name) != strings.TrimSpace(sig.Job) ||
-		central.NormalizarProdutorCI(ProdutorJob(candidato)) != central.NormalizarProdutorCI(sig.Produtor) {
+	if strings.TrimSpace(candidato.Name) != strings.TrimSpace(sig.Job) {
 		return false
 	}
 	if forja != central.ForjaGitHub {
-		return true
+		return central.NormalizarProdutorCI(ProdutorJob(candidato)) == central.NormalizarProdutorCI(sig.Produtor)
+	}
+	if !central.ProdutoresSubstituiveisCI(sig.Produtor, ProdutorJob(candidato)) {
+		return false
 	}
 	if strings.TrimSpace(candidato.ExternalID) != strings.TrimSpace(sig.ExternalID) {
 		return false
@@ -1200,7 +1202,7 @@ func checkHistSubstitui(ult, novo checkHistItem, presentesAgora map[int64]bool) 
 		return false
 	}
 	if ult.Nome != novo.Nome ||
-		central.NormalizarProdutorCI(ult.Produtor) != central.NormalizarProdutorCI(novo.Produtor) ||
+		!central.ProdutoresSubstituiveisCI(ult.Produtor, novo.Produtor) ||
 		ult.ExternalID != novo.ExternalID {
 		return false
 	}

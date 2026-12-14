@@ -145,11 +145,13 @@ func NormalizarProdutorCI(p string) string {
 	return formatarComponentesProdutorCI(parseComponentesProdutorCI(p))
 }
 
-// MesclarProdutorCI funde dois produtores por componentes (ex.: app, suite ou produtor externo)
-// de forma idempotente e comutativa para campos parciais (S1 R15 / B1 R16):
+// MesclarProdutorCI funde dois produtores por componentes (ex.: app, app_slug, suite ou produtor externo)
+// de forma idempotente e comutativa para campos parciais (S1 R15 / B1 R16 / S1 R17):
 //   - valida primeiro TODOS os componentes em comum; se qualquer componente divergir,
 //     marca conflito e preserva integralmente o produtor anterior sem incorporar fragmentos
 //     da amostra incompatível;
+//   - quando ambos trazem o mesmo app.id numérico (`app`), variação de `app_slug` (apelido mutável)
+//     não configura conflito de identidade;
 //   - sem divergência, incorpora componentes ausentes sem conflito.
 func MesclarProdutorCI(atual, novo string) (string, bool) {
 	cA := parseComponentesProdutorCI(atual)
@@ -160,10 +162,16 @@ func MesclarProdutorCI(atual, novo string) (string, bool) {
 	if len(cB) == 0 {
 		return formatarComponentesProdutorCI(cA), false
 	}
+	mesmoAppID := cA["app"] != "" && cB["app"] != "" && cA["app"] == cB["app"]
 	for k, vB := range cB {
-		if vA, existe := cA[k]; existe && vA != vB {
-			return formatarComponentesProdutorCI(cA), true
+		vA, existe := cA[k]
+		if !existe || vA == vB {
+			continue
 		}
+		if k == "app_slug" && mesmoAppID {
+			continue
+		}
+		return formatarComponentesProdutorCI(cA), true
 	}
 	res := make(map[string]string, len(cA)+len(cB))
 	for k, v := range cA {
@@ -175,6 +183,40 @@ func MesclarProdutorCI(atual, novo string) (string, bool) {
 		}
 	}
 	return formatarComponentesProdutorCI(res), false
+}
+
+// ProdutoresSubstituiveisCI verifica se dois produtores de job_ids distintos comprovam a mesma
+// identidade canônica para fins de substituição (retry) (S1 R17):
+//   - compara pela identidade canônica (`app` ID numérico, `suite`, produtor externo);
+//   - nunca usa `app_slug` como prova suficiente quando faltar `app` (ID numérico);
+//   - quando ambos possuem o mesmo `app` (ID numérico), `app_slug` pode variar ou ser omitido.
+func ProdutoresSubstituiveisCI(ant, novo string) bool {
+	cA := parseComponentesProdutorCI(ant)
+	cB := parseComponentesProdutorCI(novo)
+	if (cA["app_slug"] != "" && cA["app"] == "") || (cB["app_slug"] != "" && cB["app"] == "") {
+		return false
+	}
+	canon := func(c map[string]string) map[string]string {
+		out := make(map[string]string, len(c))
+		for k, v := range c {
+			if k == "app_slug" {
+				continue
+			}
+			out[k] = v
+		}
+		return out
+	}
+	kA := canon(cA)
+	kB := canon(cB)
+	if len(kA) != len(kB) {
+		return false
+	}
+	for k, vA := range kA {
+		if kB[k] != vA {
+			return false
+		}
+	}
+	return true
 }
 
 // MesclarIdentidadeCI valida e funde em bloco os campos de identidade de um check/sinal
