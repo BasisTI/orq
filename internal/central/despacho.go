@@ -132,32 +132,33 @@ type ResultadoConferenciaModelo struct {
 
 // ControleDespacho é o registro persistido na Central vinculando contrato, reserva, geração e conferência.
 type ControleDespacho struct {
-	ID              int64   `json:"id"`
-	ReservaID       int64   `json:"reserva_id"`
-	Geracao         int64   `json:"geracao"`
-	OndaID          int64   `json:"onda_id"`
-	Projeto         string  `json:"projeto"`
-	Ref             int     `json:"ref"`
-	Ciclo           int     `json:"ciclo"`
-	Papel           string  `json:"papel"`
-	Rodada          int     `json:"rodada"`
-	SHA             string  `json:"sha,omitempty"`
-	Politica        string  `json:"politica"`
-	HashPolitica    string  `json:"hash_politica"`
-	Escopo          string  `json:"escopo"`
-	ExcecaoFamilia  bool    `json:"excecao_familia"`
-	EsperadoHarness string  `json:"esperado_harness"`
-	EsperadoModelo  string  `json:"esperado_modelo"`
-	EsperadoEsforco string  `json:"esperado_esforco,omitempty"`
-	EsperadoFamilia string  `json:"esperado_familia"`
-	Conferido       bool    `json:"conferido"`
-	Divergencia     bool    `json:"divergencia"`
-	PaneObservado   *string `json:"pane_observado,omitempty"`
-	ModeloObservado *string `json:"modelo_observado,omitempty"`
-	Motivo          *string `json:"motivo,omitempty"`
-	ResolvidoEm     *string `json:"resolvido_em,omitempty"`
-	CriadoEm        string  `json:"criado_em"`
-	AtualizadoEm    string  `json:"atualizado_em"`
+	ID               int64   `json:"id"`
+	ReservaID        int64   `json:"reserva_id"`
+	Geracao          int64   `json:"geracao"`
+	OndaID           int64   `json:"onda_id"`
+	Projeto          string  `json:"projeto"`
+	Ref              int     `json:"ref"`
+	Ciclo            int     `json:"ciclo"`
+	Papel            string  `json:"papel"`
+	Rodada           int     `json:"rodada"`
+	SHA              string  `json:"sha,omitempty"`
+	Politica         string  `json:"politica"`
+	HashPolitica     string  `json:"hash_politica"`
+	Escopo           string  `json:"escopo"`
+	ExcecaoFamilia   bool    `json:"excecao_familia"`
+	EsperadoHarness  string  `json:"esperado_harness"`
+	EsperadoModelo   string  `json:"esperado_modelo"`
+	EsperadoEsforco  string  `json:"esperado_esforco,omitempty"`
+	EsperadoFamilia  string  `json:"esperado_familia"`
+	Conferido        bool    `json:"conferido"`
+	Divergencia      bool    `json:"divergencia"`
+	PaneObservado    *string `json:"pane_observado,omitempty"`
+	ModeloObservado  *string `json:"modelo_observado,omitempty"`
+	EsforcoObservado *string `json:"esforco_observado,omitempty"`
+	Motivo           *string `json:"motivo,omitempty"`
+	ResolvidoEm      *string `json:"resolvido_em,omitempty"`
+	CriadoEm         string  `json:"criado_em"`
+	AtualizadoEm     string  `json:"atualizado_em"`
 }
 
 // ParseContratoDespacho lê o JSON de um contrato de despacho.
@@ -884,16 +885,21 @@ func lerControleDespachoTx(ctx context.Context, q querier, reservaID int64) (Con
 		SELECT id, reserva_id, geracao, onda_id, projeto, ref, ciclo, papel, rodada, sha,
 			politica, hash_politica, escopo, excecao_familia,
 			esperado_harness, esperado_modelo, esperado_esforco, esperado_familia,
-			conferido, divergencia, pane_observado, modelo_observado, motivo, resolvido_em,
+			conferido, divergencia, pane_observado, modelo_observado, esforco_observado, motivo, resolvido_em,
 			criado_em, atualizado_em
 		FROM despacho_controle WHERE reserva_id = ?`, reservaID).Scan(
 		&d.ID, &d.ReservaID, &d.Geracao, &d.OndaID, &d.Projeto, &d.Ref, &d.Ciclo, &d.Papel, &d.Rodada, &d.SHA,
 		&d.Politica, &d.HashPolitica, &d.Escopo, &d.ExcecaoFamilia,
 		&d.EsperadoHarness, &d.EsperadoModelo, &d.EsperadoEsforco, &d.EsperadoFamilia,
-		&d.Conferido, &d.Divergencia, &d.PaneObservado, &d.ModeloObservado, &d.Motivo, &d.ResolvidoEm,
+		&d.Conferido, &d.Divergencia, &d.PaneObservado, &d.ModeloObservado, &d.EsforcoObservado, &d.Motivo, &d.ResolvidoEm,
 		&d.CriadoEm, &d.AtualizadoEm,
 	)
 	return d, err
+}
+
+func controleConferidoPositivamente(dc ControleDespacho, genAtiva int64) bool {
+	return dc.Conferido && !dc.Divergencia && dc.Geracao == genAtiva &&
+		dc.PaneObservado != nil && strings.TrimSpace(*dc.PaneObservado) != ""
 }
 
 // verificarBloqueioDivergenciaUS bloqueia operações de avanço quando há divergência de modelo/identidade
@@ -973,15 +979,19 @@ func validarIdentidadeEfetivaControle(
 			"registre a operação com a família efetivamente conferida na rodada",
 		)
 	}
+	esfRef := strings.TrimSpace(dc.EsperadoEsforco)
+	if esfRef == "" && dc.EsforcoObservado != nil {
+		esfRef = strings.TrimSpace(*dc.EsforcoObservado)
+	}
 	if esforco == nil || strings.TrimSpace(*esforco) == "" {
-		if dc.EsperadoEsforco != "" {
-			e := dc.EsperadoEsforco
+		if esfRef != "" {
+			e := esfRef
 			esforco = &e
 		}
-	} else if dc.EsperadoEsforco != "" && !strings.EqualFold(strings.TrimSpace(*esforco), dc.EsperadoEsforco) {
+	} else if esfRef != "" && !strings.EqualFold(strings.TrimSpace(*esforco), esfRef) {
 		return modelo, esforco, familia, erroContrato(
 			"divergencia_modelo",
-			fmt.Sprintf("esforço efetivo %q %s diverge do esforço %q conferido no contrato de revisão", *esforco, contexto, dc.EsperadoEsforco),
+			fmt.Sprintf("esforço efetivo %q %s diverge do esforço %q conferido na tentativa", *esforco, contexto, esfRef),
 			"registre a operação com o esforço efetivamente conferido na rodada",
 		)
 	}
@@ -1294,9 +1304,7 @@ func (s *Store) verificarEntregaRevisao(
 		)
 	}
 	if resultado != "aprovada" {
-		conferenciaPositiva := dc.Conferido && !dc.Divergencia && dc.Geracao == resAtivaGen &&
-			dc.PaneObservado != nil && strings.TrimSpace(*dc.PaneObservado) != ""
-		if !conferenciaPositiva {
+		if !controleConferidoPositivamente(dc, resAtivaGen) {
 			// Sem conferência positiva (pendente ou divergente): preserva ausência de modelo/esforço
 			// para não atribuir falhas ou devoluções ao modelo apenas previsto no contrato.
 			if familia == nil || strings.TrimSpace(*familia) == "" {
@@ -1642,6 +1650,7 @@ func (s *Store) classificarEResolverTentativaStatusTx(
 		JOIN reserva r ON r.id = dc.reserva_id
 		WHERE dc.projeto = ? AND dc.ref = ? AND dc.ciclo = ? AND dc.onda_id = ?
 		  AND r.estado = ? AND dc.conferido = TRUE AND dc.divergencia = FALSE
+		  AND dc.pane_observado IS NOT NULL AND TRIM(dc.pane_observado) <> ''
 		ORDER BY dc.id DESC LIMIT 1`, alvo.Projeto, alvo.Ref, atual.Ciclo, alvo.ondaID, ReservaAtiva).Scan(&confID, &confGen, &ativoOnda, &ativoVenc)
 	if errConf == nil {
 		temConfAtv = true
@@ -1810,6 +1819,7 @@ func (s *Store) classificarEResolverTentativaStatusTx(
 			FROM despacho_controle dc
 			WHERE dc.projeto = ? AND dc.ref = ? AND dc.ciclo = ? AND dc.onda_id = ?
 			  AND dc.conferido = TRUE AND dc.divergencia = FALSE
+			  AND dc.pane_observado IS NOT NULL AND TRIM(dc.pane_observado) <> ''
 			ORDER BY dc.id DESC LIMIT 1`, alvo.Projeto, alvo.Ref, atual.Ciclo, alvo.ondaID).Scan(&resID, &resGen)
 		if semLinha(errUlt) {
 			return 0, op, efeitoStatusNormal, nil, nil, nil, false, nil
