@@ -716,10 +716,22 @@ func TestBloqueioRealAposDivergenciaNaCentral(t *testing.T) {
 		t.Fatalf("tentar trocar pane já vinculado deveria preservar reserva_fencing, veio %v", err)
 	}
 
-	// Regressão R6-2: tentar registrar R1 devolvida quando R2 já é a rodada ativa falha com tentativa_encerrada!
+	// Regressão R7: tentar registrar R1 devolvida sem identificação falha com tentativa_obrigatoria,
+	// e com a reserva da R2 ativa falha com tentativa_encerrada!
 	causaCI := "ci"
 	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
 		Rodada:       1,
+		SHA:          &sha1,
+		Resultado:    "devolvida",
+		CausaRetorno: &causaCI,
+		Achados:      &central.AchadosRevisao{Bloqueante: 1},
+	}); output.AsError(err).Code != "tentativa_obrigatoria" {
+		t.Fatalf("registrar R1 devolvida sem identificação sob controle 2E deveria falhar com tentativa_obrigatoria, veio %v", err)
+	}
+	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+		Rodada:       1,
+		ReservaID:    &resRev3.ID,
+		Geracao:      &resRev3.Geracao,
 		SHA:          &sha1,
 		Resultado:    "devolvida",
 		CausaRetorno: &causaCI,
@@ -1033,5 +1045,208 @@ func TestVinculoTentativaRevisaoGeracoesLiberacaoEConcorrencia(t *testing.T) {
 	}
 	if _, _, err := st.AtualizarStatus(ctx, &coord, u, central.MudancaStatus{Status: "done"}); err != nil {
 		t.Fatalf("done herdando papel revisao e rodada 2 deveria passar: %v", err)
+	}
+}
+
+func TestVinculoTentativaR7DuasOrdensHistoricoEChamadaCombinada(t *testing.T) {
+	ctx := context.Background()
+	st, err := central.Open(ctx, pgteste.Novo(t))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	agora := time.Date(2026, 12, 14, 16, 0, 0, 0, time.UTC)
+	st.Now = func() time.Time { return agora }
+
+	coord, err := st.RegistrarCoord(ctx, central.Registro{Nome: "coord-r7", Pane: "w1:p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatalf("RegistrarCoord: %v", err)
+	}
+	uA := refs.US{Projeto: "orq", Ref: 151} // Ordem A: devolvida sem id primeiro -> aprovada gen 4 depois
+	uB := refs.US{Projeto: "orq", Ref: 152} // Ordem B: aprovada gen 4 primeiro -> devolvida sem id depois + histórico identificado
+	uC := refs.US{Projeto: "orq", Ref: 153} // Gen 4 atualiza própria R2 após gen 3 liberada + chamada combinada done
+	o, err := st.CriarOnda(ctx, coord, central.NovaOnda{
+		Nome:   "onda-r7",
+		Titulo: "Vínculo R7 duas ordens",
+		Ate:    "mr-pronta",
+		Ordem:  "livre",
+		US:     []refs.US{uA, uB, uC},
+	})
+	if err != nil {
+		t.Fatalf("CriarOnda: %v", err)
+	}
+
+	sha1 := "1111111111111111111111111111111111111111"
+	sha2 := "2222222222222222222222222222222222222222"
+	famExec := "gemini"
+	papelRev := "revisao"
+	statusRev := "rev"
+	paneP31 := "w1:p31"
+	paneP32 := "w1:p32"
+	rod1 := 1
+	rod2 := 2
+	causaCI := "ci"
+
+	prepararGen3LiberadaEGen4Ativa := func(u refs.US, prefixo string) (central.Reserva, central.Reserva) {
+		t.Helper()
+		cR2 := contratoImplementacaoValido()
+		cR2.Onda = fmt.Sprint(o.ID)
+		cR2.US = u.Chave()
+		cR2.Papel = "revisao"
+		cR2.Rodada = 2
+		cR2.SHA = sha2
+		cR2.ExecutorFamilia = &famExec
+		cR2.Escolhido = &central.ModeloContrato{
+			Alias: "revisor-padrao", Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium", Familia: "gpt",
+		}
+		res3, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+			OndaID: o.ID, US: &u, Classe: central.ClasseRevisor, Papel: "revisao", ChaveIdempotente: prefixo + "-g3",
+		})
+		if err != nil {
+			t.Fatalf("reservar gen3 %s: %v", prefixo, err)
+		}
+		if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+			ID: res3.ID, Geracao: res3.Geracao, PaneID: &paneP31, StatusUS: &statusRev, Papel: &papelRev, Rodada: &rod2,
+			Contrato: &cR2, Observado: &central.IdentidadeObservada{PaneID: paneP31, Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium"},
+		}); err != nil {
+			t.Fatalf("renovar gen3 %s: %v", prefixo, err)
+		}
+		agora = agora.Add(2 * time.Second)
+		if _, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
+			ID: res3.ID, Geracao: res3.Geracao, Motivo: "liberada_sem_resultado",
+			PaneVerificado: &central.PaneVerificado{PaneID: paneP31, Status: "done", VerificadoEm: agora.Format(time.RFC3339Nano), Geracao: res3.Geracao},
+		}); err != nil {
+			t.Fatalf("liberar gen3 %s: %v", prefixo, err)
+		}
+		res4, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+			OndaID: o.ID, US: &u, Classe: central.ClasseRevisor, Papel: "revisao", ChaveIdempotente: prefixo + "-g4",
+		})
+		if err != nil {
+			t.Fatalf("reservar gen4 %s: %v", prefixo, err)
+		}
+		if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+			ID: res4.ID, Geracao: res4.Geracao, PaneID: &paneP32, StatusUS: &statusRev, Papel: &papelRev, Rodada: &rod2,
+			Contrato: &cR2, Observado: &central.IdentidadeObservada{PaneID: paneP32, Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium"},
+		}); err != nil {
+			t.Fatalf("renovar gen4 %s: %v", prefixo, err)
+		}
+		return res3, res4
+	}
+
+	// Ordem A: devolvida/bloqueada/falhou SEM identificação chegam ANTES da aprovação vigente gen 4.
+	// Todas devem falhar com tentativa_obrigatoria, e a aprovação gen 4 em seguida DEVE passar!
+	resA3, resA4 := prepararGen3LiberadaEGen4Ativa(uA, "ua")
+	for _, r := range []string{"devolvida", "bloqueada", "falhou"} {
+		if _, err := st.RegistrarRevisao(ctx, &coord, uA, central.NovaRevisao{
+			Rodada: 2, SHA: &sha2, Resultado: r, CausaRetorno: &causaCI, Achados: &central.AchadosRevisao{Bloqueante: 1},
+		}); output.AsError(err).Code != "tentativa_obrigatoria" {
+			t.Fatalf("Ordem A: %s sem identificação deveria falhar com tentativa_obrigatoria, veio %v", r, err)
+		}
+	}
+	if _, err := st.RegistrarRevisao(ctx, &coord, uA, central.NovaRevisao{
+		Rodada: 2, ReservaID: &resA3.ID, Geracao: &resA3.Geracao, Pane: &paneP31,
+		SHA: &sha2, Resultado: "devolvida", CausaRetorno: &causaCI, Achados: &central.AchadosRevisao{Bloqueante: 1},
+	}); output.AsError(err).Code != "tentativa_encerrada" {
+		t.Fatalf("Ordem A: devolvida identificada da gen3 deveria falhar com tentativa_encerrada, veio %v", err)
+	}
+	apA, err := st.RegistrarRevisao(ctx, &coord, uA, central.NovaRevisao{
+		Rodada: 2, ReservaID: &resA4.ID, Geracao: &resA4.Geracao, Pane: &paneP32,
+		SHA: &sha2, Resultado: "aprovada", Achados: &central.AchadosRevisao{},
+	})
+	if err != nil || !apA.Criada {
+		t.Fatalf("Ordem A: aprovação vigente gen4 deveria passar com criada=true, veio %+v err=%v", apA, err)
+	}
+	repA, err := st.RegistrarRevisao(ctx, &coord, uA, central.NovaRevisao{
+		Rodada: 2, ReservaID: &resA4.ID, Geracao: &resA4.Geracao, Pane: &paneP32,
+		SHA: &sha2, Resultado: "aprovada", Achados: &central.AchadosRevisao{},
+	})
+	if err != nil || repA.Criada || repA.Atualizada {
+		t.Fatalf("Ordem A: repetição da aprovação gen4 deveria ser idempotente, veio %+v err=%v", repA, err)
+	}
+
+	// Ordem B: R1 gravada e encerrada -> gen4 aprova R2 primeiro -> devolvida sem identificação falha;
+	// repetição histórica identificada da R1 (com resB1) é idempotente; alteração tardia da R1 falha!
+	cB1 := contratoImplementacaoValido()
+	cB1.Onda = fmt.Sprint(o.ID)
+	cB1.US = uB.Chave()
+	cB1.Papel = "revisao"
+	cB1.Rodada = 1
+	cB1.SHA = sha1
+	cB1.ExecutorFamilia = &famExec
+	cB1.Escolhido = &central.ModeloContrato{
+		Alias: "revisor-padrao", Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium", Familia: "gpt",
+	}
+	resB1, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+		OndaID: o.ID, US: &uB, Classe: central.ClasseRevisor, Papel: "revisao", ChaveIdempotente: "ub-r1",
+	})
+	if err != nil {
+		t.Fatalf("reservar uB R1: %v", err)
+	}
+	if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+		ID: resB1.ID, Geracao: resB1.Geracao, PaneID: &paneP31, StatusUS: &statusRev, Papel: &papelRev, Rodada: &rod1,
+		Contrato: &cB1, Observado: &central.IdentidadeObservada{PaneID: paneP31, Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium"},
+	}); err != nil {
+		t.Fatalf("renovar uB R1: %v", err)
+	}
+	if _, err := st.RegistrarRevisao(ctx, &coord, uB, central.NovaRevisao{
+		Rodada: 1, ReservaID: &resB1.ID, Geracao: &resB1.Geracao, Pane: &paneP31,
+		SHA: &sha1, Resultado: "devolvida", CausaRetorno: &causaCI, Achados: &central.AchadosRevisao{Bloqueante: 1},
+	}); err != nil {
+		t.Fatalf("registrar uB R1: %v", err)
+	}
+	agora = agora.Add(2 * time.Second)
+	if _, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
+		ID: resB1.ID, Geracao: resB1.Geracao, Motivo: "devolvida_r1",
+		PaneVerificado: &central.PaneVerificado{PaneID: paneP31, Status: "done", VerificadoEm: agora.Format(time.RFC3339Nano), Geracao: resB1.Geracao},
+	}); err != nil {
+		t.Fatalf("liberar uB R1: %v", err)
+	}
+	_, resB4 := prepararGen3LiberadaEGen4Ativa(uB, "ub")
+	if apB, err := st.RegistrarRevisao(ctx, &coord, uB, central.NovaRevisao{
+		Rodada: 2, ReservaID: &resB4.ID, Geracao: &resB4.Geracao, Pane: &paneP32,
+		SHA: &sha2, Resultado: "aprovada", Achados: &central.AchadosRevisao{},
+	}); err != nil || !apB.Criada {
+		t.Fatalf("Ordem B: aprovação gen4 deveria passar, veio %+v err=%v", apB, err)
+	}
+	if _, err := st.RegistrarRevisao(ctx, &coord, uB, central.NovaRevisao{
+		Rodada: 2, SHA: &sha2, Resultado: "devolvida", CausaRetorno: &causaCI, Achados: &central.AchadosRevisao{Bloqueante: 1},
+	}); output.AsError(err).Code != "tentativa_obrigatoria" {
+		t.Fatalf("Ordem B: devolvida sem identificação após aprovação gen4 deveria falhar com tentativa_obrigatoria, veio %v", err)
+	}
+	// Menor 1: repetição histórica integral identificada de R1 após R2 ativa é idempotente; alteração falha!
+	if repB1, err := st.RegistrarRevisao(ctx, &coord, uB, central.NovaRevisao{
+		Rodada: 1, ReservaID: &resB1.ID, Geracao: &resB1.Geracao, Pane: &paneP31,
+		SHA: &sha1, Resultado: "devolvida", CausaRetorno: &causaCI, Achados: &central.AchadosRevisao{Bloqueante: 1},
+	}); err != nil || repB1.Criada || repB1.Atualizada {
+		t.Fatalf("repetição histórica integral identificada da R1 deveria ser idempotente, veio %+v err=%v", repB1, err)
+	}
+	if _, err := st.RegistrarRevisao(ctx, &coord, uB, central.NovaRevisao{
+		Rodada: 1, ReservaID: &resB1.ID, Geracao: &resB1.Geracao, Pane: &paneP31,
+		SHA: &sha1, Resultado: "devolvida", Achados: &central.AchadosRevisao{Menor: 1},
+	}); output.AsError(err).Code != "tentativa_encerrada" {
+		t.Fatalf("alteração tardia da R1 identificada deveria falhar com tentativa_encerrada, veio %v", err)
+	}
+
+	// Cenário C: gen4 atualiza sua PRÓPRIA R2 ativa após gen3 ter sido liberada (encerramento pelo
+	// vínculo do registro!), e chamada combinada `AtualizarStatus(done)` funciona com ReservaID/Geracao!
+	_, resC4 := prepararGen3LiberadaEGen4Ativa(uC, "uc")
+	if _, err := st.RegistrarRevisao(ctx, &coord, uC, central.NovaRevisao{
+		Rodada: 2, ReservaID: &resC4.ID, Geracao: &resC4.Geracao, Pane: &paneP32,
+		SHA: &sha2, Resultado: "devolvida", CausaRetorno: &causaCI, Achados: &central.AchadosRevisao{Menor: 1},
+	}); err != nil {
+		t.Fatalf("gen4 registrar devolvida inicial na R2: %v", err)
+	}
+	// Chamada combinada sem ReservaID/Geracao -> tentativa_obrigatoria; com ReservaID/Geracao -> sucesso!
+	if _, _, err := st.AtualizarStatus(ctx, &coord, uC, central.MudancaStatus{
+		Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+	}); output.AsError(err).Code != "tentativa_obrigatoria" {
+		t.Fatalf("chamada combinada done sem reserva/geração deveria falhar com tentativa_obrigatoria, veio %v", err)
+	}
+	usDone, alt, err := st.AtualizarStatus(ctx, &coord, uC, central.MudancaStatus{
+		Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+		ReservaID: &resC4.ID, Geracao: &resC4.Geracao,
+	})
+	if err != nil || !alt || usDone.Status != "done" {
+		t.Fatalf("chamada combinada done com reserva/geração vigentes (atualizando própria R2 após gen3 liberada) deveria passar: us=%+v alt=%v err=%v", usDone, alt, err)
 	}
 }

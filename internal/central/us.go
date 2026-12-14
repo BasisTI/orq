@@ -217,10 +217,12 @@ type MudancaStatus struct {
 	Modelo  *string
 	Esforco *string
 	Forcar  bool
-	// Achados, CausaRetorno e SHA permitem registrar a rodada de revisão no retorno (US #87).
+	// Achados, CausaRetorno, SHA, ReservaID e Geracao permitem registrar a rodada de revisão na transição (US #87 / #144).
 	Achados      *AchadosRevisao `json:"achados,omitempty"`
 	CausaRetorno *string         `json:"causa_retorno,omitempty"`
 	SHA          *string         `json:"sha,omitempty"`
+	ReservaID    *int64          `json:"reserva_id,omitempty"`
+	Geracao      *int64          `json:"geracao,omitempty"`
 }
 
 // papelDoModelo decide a qual papel da US pertence o --modelo/--esforco informado:
@@ -473,6 +475,9 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 			// A revisão pertence ao ciclo em que foi feita (se estiver reabrindo, novoCiclo; senão atual.Ciclo).
 			resRev, err := s.registrarRevisaoTx(ctx, tx, coord, alvo, novoCiclo, novoModRev, novoEsfRev, NovaRevisao{
 				Rodada:       rodadaRev,
+				ReservaID:    m.ReservaID,
+				Geracao:      m.Geracao,
+				Pane:         m.Pane,
 				SHA:          m.SHA,
 				Resultado:    resultadoRev,
 				Achados:      m.Achados,

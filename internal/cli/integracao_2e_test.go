@@ -422,7 +422,11 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 	ok(t, env, "--coord", vencedorCrd, "despacho", "validar", "--contrato", pRevR1, "--reserva", fmt.Sprint(resRevR1.ID), "--papel", "revisao", "--rodada", "1", "--sha", sha1)
 	ok(t, env, "--coord", vencedorCrd, "despacho", "conferir", "--contrato", pRevR1, "--reserva", fmt.Sprint(resRevR1.ID), "--harness", "codex", "--modelo", "gpt-6.3-astra-medium", "--esforco", "medium", "--pane", "w1:p30")
 	ok(t, env, "--coord", vencedorCrd, "reserva", "renovar", fmt.Sprint(resRevR1.ID), "--geracao", fmt.Sprint(resRevR1.Geracao), "--pane", "w1:p30", "--status", "rev", "--papel", "revisao", "--rodada", "1")
-	ok(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "1", "--resultado", "devolvida", "--sha", sha1, "--modelo", "gpt-6.3-astra-medium", "--causa-retorno", "ci", "--achados", "bloqueante=1,serio=0,menor=0")
+	// Regressão R7 (Bloqueante): devolução sob controle 2E sem --reserva/--geracao falha com tentativa_obrigatoria!
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "1", "--resultado", "devolvida", "--sha", sha1, "--modelo", "gpt-6.3-astra-medium", "--causa-retorno", "ci", "--achados", "bloqueante=1,serio=0,menor=0")); code != "tentativa_obrigatoria" {
+		t.Fatalf("devolução R1 sem --reserva/--geracao deveria falhar com tentativa_obrigatoria, veio %q", code)
+	}
+	ok(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "1", "--reserva", fmt.Sprint(resRevR1.ID), "--geracao", fmt.Sprint(resRevR1.Geracao), "--pane", "w1:p30", "--resultado", "devolvida", "--sha", sha1, "--modelo", "gpt-6.3-astra-medium", "--causa-retorno", "ci", "--achados", "bloqueante=1,serio=0,menor=0")
 	time.Sleep(10 * time.Millisecond)
 	ok(t, env, "--coord", vencedorCrd, "reserva", "liberar", fmt.Sprint(resRevR1.ID), "--geracao", fmt.Sprint(resRevR1.Geracao), "--motivo", "devolvida_r1", "--pane", "w1:p30", "--pane-status", "done")
 
@@ -503,6 +507,21 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 	}
 	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "1", "--resultado", "devolvida", "--sha", sha1, "--achados", "menor=1")); code != "tentativa_encerrada" {
 		t.Fatalf("alterar achados e omitir causa mantendo devolvida na R1 encerrada deveria falhar com tentativa_encerrada, veio %q", code)
+	}
+
+	// Regressão R7 (Menor 1): repetição histórica integral da R1 COM os identificadores da tentativa
+	// produtora (resRevR1) após início da R2 deve ser idempotente (criada=false, atualizada=false)!
+	var repHistR1 central.ResultadoRegistroRevisao
+	if err := json.Unmarshal([]byte(ok(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "1", "--reserva", fmt.Sprint(resRevR1.ID), "--geracao", fmt.Sprint(resRevR1.Geracao), "--pane", "w1:p30", "--resultado", "devolvida", "--sha", sha1, "--modelo", "gpt-6.3-astra-medium", "--causa-retorno", "ci", "--achados", "bloqueante=1,serio=0,menor=0")), &repHistR1); err != nil {
+		t.Fatalf("repetição histórica identificada da R1 falhou: %v", err)
+	}
+	if repHistR1.Criada || repHistR1.Atualizada {
+		t.Fatalf("repetição histórica identificada da R1 deveria ser idempotente, veio %+v", repHistR1)
+	}
+	// Regressão R7 (Menor 2): chamada combinada `us status 1 done --rodada 2 --sha ... --achados 0`
+	// sem --reserva/--geracao sob controle 2E falha com tentativa_obrigatoria (orientando o uso).
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "status", "1", "done", "--rodada", "2", "--sha", sha2, "--achados", "0")); code != "tentativa_obrigatoria" {
+		t.Fatalf("chamada combinada us status done sem --reserva/--geracao deveria falhar com tentativa_obrigatoria, veio %q", code)
 	}
 
 	ok(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "2", "--reserva", fmt.Sprint(resRevR2.ID), "--geracao", fmt.Sprint(resRevR2.Geracao), "--pane", "w1:p31", "--resultado", "aprovada", "--sha", sha2, "--modelo", "gpt-6.3-astra-medium", "--achados", "0")

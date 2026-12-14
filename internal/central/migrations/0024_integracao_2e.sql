@@ -134,3 +134,8 @@ CREATE TABLE despacho_controle (
 );
 
 CREATE INDEX despacho_controle_us_ativo ON despacho_controle(projeto, ref, divergencia) WHERE resolvido_em IS NULL;
+
+-- Vínculo da rodada de revisão à tentativa produtora (reserva e geração) para distinguir
+-- repetição histórica integral de entrega tardia e determinar encerramento pelo registro.
+ALTER TABLE revisao_rodada ADD COLUMN reserva_id BIGINT REFERENCES reserva(id);
+ALTER TABLE revisao_rodada ADD COLUMN geracao BIGINT;

@@ -1102,6 +1102,16 @@ func (s *Store) verificarEntregaRevisao(
 		return modelo, esforco, familia, nil
 	}
 
+	// Sob controle 2E de revisão, TODOS os resultados (aprovada, devolvida, bloqueada, falhou)
+	// devem identificar a tentativa produtora (--reserva e --geracao).
+	if reservaID == nil || geracao == nil {
+		return modelo, esforco, familia, erroContrato(
+			"tentativa_obrigatoria",
+			fmt.Sprintf("entrega da rodada %d (%s) sob controle de despacho exige identificar a tentativa produtora (--reserva e --geracao)", rodada, resultado),
+			fmt.Sprintf("informe --reserva %d --geracao %d (e --pane se aplicável), ou registre primeiro com `orq us revisao ... --reserva %d --geracao %d` e conclua com `orq us status ... done`", resAtivaID, resAtivaGen, resAtivaID, resAtivaGen),
+		)
+	}
+
 	dc, errRes := lerControleDespachoTx(ctx, q, resAtivaID)
 	if semLinha(errRes) {
 		if resultado == "aprovada" {
@@ -1135,14 +1145,6 @@ func (s *Store) verificarEntregaRevisao(
 		return modelo, esforco, familia, nil
 	}
 
-	// Para aprovação sob controle 2E, a identidade da tentativa produtora (reserva e geração) é obrigatória.
-	if reservaID == nil || geracao == nil {
-		return modelo, esforco, familia, erroContrato(
-			"tentativa_obrigatoria",
-			fmt.Sprintf("aprovação da rodada %d sob controle de despacho exige identificar a tentativa produtora (--reserva e --geracao)", rodada),
-			fmt.Sprintf("informe --reserva %d --geracao %d (e --pane se aplicável) correspondentes à tentativa conferida", resAtivaID, resAtivaGen),
-		)
-	}
 	if dc.Divergencia || !dc.Conferido {
 		return modelo, esforco, familia, erroContrato("divergencia_modelo", fmt.Sprintf("reserva ativa de revisão %d sem conferência positiva válida", resAtivaID), "confira a identidade real antes de aprovar")
 	}
@@ -1191,37 +1193,56 @@ func (s *Store) verificarEntregaRevisao(
 }
 
 // verificarTentativaEncerradaRevisao impede que qualquer alteração (de resultado, SHA, achados,
-// causa de retorno, observação ou identidade) reescreva uma rodada já gravada cuja tentativa foi
-// encerrada (reserva não ativa ou rodada superada), exceto sob --corrigir-historico explícito.
-func (s *Store) verificarTentativaEncerradaRevisao(ctx context.Context, q querier, projeto string, ref, ciclo, rodada int) error {
+// causa de retorno, observação ou identidade) reescreva uma rodada já gravada cuja tentativa
+// produtora foi encerrada (reserva do registro não ativa ou rodada superada), exceto sob
+// --corrigir-historico explícito. Quando o registro possui vínculo próprio (reserva_id/geracao),
+// o encerramento é determinado por essa tentativa — sem confundir com gerações anteriores liberadas.
+func (s *Store) verificarTentativaEncerradaRevisao(ctx context.Context, q querier, existente RevisaoRodada) error {
 	if s.ultima < 24 {
 		return nil
 	}
-	// Verifica se a rodada pertence a uma tentativa encerrada (reserva de revisão liberada/expirada)
-	// ou se já existe rodada posterior registrada no ciclo.
-	var encerrada bool
+	var superada bool
 	if err := q.QueryRowContext(ctx, `
 		SELECT EXISTS(
-			SELECT 1
-			FROM despacho_controle dc
-			JOIN reserva r ON r.id = dc.reserva_id
-			WHERE dc.projeto = ? AND dc.ref = ? AND dc.ciclo = ? AND dc.papel = 'revisao'
-			  AND dc.rodada = ? AND r.estado <> ?
-		) OR EXISTS(
 			SELECT 1 FROM despacho_controle
 			WHERE projeto = ? AND ref = ? AND ciclo = ? AND papel = 'revisao' AND rodada > ?
 		) OR EXISTS(
 			SELECT 1 FROM revisao_rodada
 			WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada > ?
-		)`, projeto, ref, ciclo, rodada, ReservaAtiva,
-		projeto, ref, ciclo, rodada,
-		projeto, ref, ciclo, rodada).Scan(&encerrada); err != nil {
+		)`, existente.Projeto, existente.Ref, existente.Ciclo, existente.Rodada,
+		existente.Projeto, existente.Ref, existente.Ciclo, existente.Rodada).Scan(&superada); err != nil {
 		return err
+	}
+	var encerrada bool
+	if superada {
+		encerrada = true
+	} else if existente.ReservaID != nil {
+		var estado string
+		var geracao int64
+		err := q.QueryRowContext(ctx, `SELECT estado, geracao FROM reserva WHERE id = ?`, *existente.ReservaID).Scan(&estado, &geracao)
+		if semLinha(err) {
+			encerrada = true
+		} else if err != nil {
+			return err
+		} else if estado != ReservaAtiva || (existente.Geracao != nil && geracao != *existente.Geracao) {
+			encerrada = true
+		}
+	} else {
+		if err := q.QueryRowContext(ctx, `
+			SELECT EXISTS(
+				SELECT 1
+				FROM despacho_controle dc
+				JOIN reserva r ON r.id = dc.reserva_id
+				WHERE dc.projeto = ? AND dc.ref = ? AND dc.ciclo = ? AND dc.papel = 'revisao'
+				  AND dc.rodada = ? AND r.estado <> ?
+			)`, existente.Projeto, existente.Ref, existente.Ciclo, existente.Rodada, ReservaAtiva).Scan(&encerrada); err != nil {
+			return err
+		}
 	}
 	if encerrada {
 		return erroContrato(
 			"tentativa_encerrada",
-			fmt.Sprintf("rodada %d de %s/%d (ciclo %d) já foi encerrada e não pode ser alterada sem correção histórica explícita", rodada, projeto, ref, ciclo),
+			fmt.Sprintf("rodada %d de %s/%d (ciclo %d) já foi encerrada e não pode ser alterada sem correção histórica explícita", existente.Rodada, existente.Projeto, existente.Ref, existente.Ciclo),
 			"repita exatamente os mesmos campos para idempotência ou use --corrigir-historico para correção histórica explícita",
 		)
 	}

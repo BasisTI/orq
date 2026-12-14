@@ -87,6 +87,8 @@ type RevisaoRodada struct {
 	OndaID       int64           `json:"onda_id"`
 	Ciclo        int             `json:"ciclo"`
 	Rodada       int             `json:"rodada"`
+	ReservaID    *int64          `json:"reserva_id,omitempty"`
+	Geracao      *int64          `json:"geracao,omitempty"`
 	SHA          *string         `json:"sha"`
 	Resultado    string          `json:"resultado"`
 	Modelo       *string         `json:"modelo"`
@@ -321,7 +323,7 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 	if n.Ciclo != nil {
 		ciclo = *n.Ciclo
 	}
-	existente, achou, err := lerRevisaoRodada(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada)
+	existente, achou, err := s.lerRevisaoRodada(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada)
 	if err != nil {
 		return ResultadoRegistroRevisao{}, err
 	}
@@ -366,16 +368,31 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 			}
 		}
 	}
-	// Antes de aceitar idempotência, recusa entrega carregando reserva/geração/pane de outra tentativa
+	// Preserva idempotência para repetição integralmente idêntica de decisão já gravada,
+	// incluindo repetição histórica identificada da mesma tentativa produtora (reserva/geração).
+	// Entregas carregando reserva/geração de OUTRA tentativa (ex.: geração antiga em corrida na
+	// mesma rodada) não casam aqui e caem na rejeição de tentativa encerrada.
+	if achou && revisarIgual(existente, n.SHA, modelo, esforco, familia, n.CausaRetorno, n.Observacao, n.Resultado, n.Achados) {
+		mesmaTentativa := true
+		if n.ReservaID != nil && (existente.ReservaID == nil || *existente.ReservaID != *n.ReservaID) {
+			mesmaTentativa = false
+		}
+		if n.Geracao != nil && (existente.Geracao == nil || *existente.Geracao != *n.Geracao) {
+			mesmaTentativa = false
+		}
+		if n.ReservaID == nil && n.Geracao == nil && n.Pane != nil && strings.TrimSpace(*n.Pane) != "" {
+			mesmaTentativa = false
+		}
+		if mesmaTentativa {
+			return ResultadoRegistroRevisao{Revisao: existente, Criada: false, Atualizada: false}, nil
+		}
+	}
+	// Antes de prosseguir, recusa entrega carregando reserva/geração/pane de outra tentativa
 	// quando há reserva ativa de revisão diferente (ex.: corrida concorrente entre gerações).
 	if !n.CorrigirHistorico {
 		if err := s.verificarTentativaAtivaNaoDivergente(ctx, tx, alvo.Projeto, alvo.Ref, n.ReservaID, n.Geracao, n.Pane); err != nil {
 			return ResultadoRegistroRevisao{}, err
 		}
-	}
-	// Preserva idempotência para repetição integralmente idêntica de decisão já gravada.
-	if achou && revisarIgual(existente, n.SHA, modelo, esforco, familia, n.CausaRetorno, n.Observacao, n.Resultado, n.Achados) {
-		return ResultadoRegistroRevisao{Revisao: existente, Criada: false, Atualizada: false}, nil
 	}
 	if n.CorrigirHistorico {
 		// Correção histórica explícita só pode alterar um registro histórico já existente e encerrado.
@@ -384,9 +401,9 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 		}
 	} else {
 		// Qualquer alteração em rodada encerrada (resultado, SHA, achados, causa, observação ou identidade)
-		// exige --corrigir-historico explícito.
+		// exige --corrigir-historico explícito. O encerramento é determinado pelo vínculo do registro.
 		if achou {
-			if err := s.verificarTentativaEncerradaRevisao(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada); err != nil {
+			if err := s.verificarTentativaEncerradaRevisao(ctx, tx, existente); err != nil {
 				return ResultadoRegistroRevisao{}, err
 			}
 		}
@@ -405,17 +422,32 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 			informados = true
 			b, se, me = n.Achados.Bloqueante, n.Achados.Serio, n.Achados.Menor
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE revisao_rodada
-			SET sha = ?, resultado = ?, modelo = ?, esforco = ?, familia = ?,
-			    achados_informados = ?, achados_bloqueante = ?, achados_serio = ?, achados_menor = ?,
-			    causa_retorno = ?, observacao = ?, atualizada_em = ?
-			WHERE id = ?`,
-			n.SHA, n.Resultado, modelo, esforco, familia,
-			informados, b, se, me,
-			n.CausaRetorno, n.Observacao, agora, existente.ID); err != nil {
-			return ResultadoRegistroRevisao{}, err
+		if s.ultima >= 24 {
+			if _, err := tx.ExecContext(ctx, `UPDATE revisao_rodada
+				SET sha = ?, resultado = ?, modelo = ?, esforco = ?, familia = ?,
+				    achados_informados = ?, achados_bloqueante = ?, achados_serio = ?, achados_menor = ?,
+				    causa_retorno = ?, observacao = ?, atualizada_em = ?,
+				    reserva_id = COALESCE(?, reserva_id), geracao = COALESCE(?, geracao)
+				WHERE id = ?`,
+				n.SHA, n.Resultado, modelo, esforco, familia,
+				informados, b, se, me,
+				n.CausaRetorno, n.Observacao, agora,
+				n.ReservaID, n.Geracao, existente.ID); err != nil {
+				return ResultadoRegistroRevisao{}, err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `UPDATE revisao_rodada
+				SET sha = ?, resultado = ?, modelo = ?, esforco = ?, familia = ?,
+				    achados_informados = ?, achados_bloqueante = ?, achados_serio = ?, achados_menor = ?,
+				    causa_retorno = ?, observacao = ?, atualizada_em = ?
+				WHERE id = ?`,
+				n.SHA, n.Resultado, modelo, esforco, familia,
+				informados, b, se, me,
+				n.CausaRetorno, n.Observacao, agora, existente.ID); err != nil {
+				return ResultadoRegistroRevisao{}, err
+			}
 		}
-		novo, _, err := lerRevisaoRodada(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada)
+		novo, _, err := s.lerRevisaoRodada(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada)
 		if err != nil {
 			return ResultadoRegistroRevisao{}, err
 		}
@@ -434,17 +466,30 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 		informados = true
 		b, se, me = n.Achados.Bloqueante, n.Achados.Serio, n.Achados.Menor
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO revisao_rodada
-		(projeto, ref, onda_id, ciclo, rodada, sha, resultado, modelo, esforco, familia,
-		 achados_informados, achados_bloqueante, achados_serio, achados_menor,
-		 causa_retorno, observacao, registrada_em, atualizada_em)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, n.Rodada, n.SHA, n.Resultado, modelo, esforco, familia,
-		informados, b, se, me,
-		n.CausaRetorno, n.Observacao, agora, agora); err != nil {
-		return ResultadoRegistroRevisao{}, err
+	if s.ultima >= 24 {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO revisao_rodada
+			(projeto, ref, onda_id, ciclo, rodada, reserva_id, geracao, sha, resultado, modelo, esforco, familia,
+			 achados_informados, achados_bloqueante, achados_serio, achados_menor,
+			 causa_retorno, observacao, registrada_em, atualizada_em)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, n.Rodada, n.ReservaID, n.Geracao, n.SHA, n.Resultado, modelo, esforco, familia,
+			informados, b, se, me,
+			n.CausaRetorno, n.Observacao, agora, agora); err != nil {
+			return ResultadoRegistroRevisao{}, err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO revisao_rodada
+			(projeto, ref, onda_id, ciclo, rodada, sha, resultado, modelo, esforco, familia,
+			 achados_informados, achados_bloqueante, achados_serio, achados_menor,
+			 causa_retorno, observacao, registrada_em, atualizada_em)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, n.Rodada, n.SHA, n.Resultado, modelo, esforco, familia,
+			informados, b, se, me,
+			n.CausaRetorno, n.Observacao, agora, agora); err != nil {
+			return ResultadoRegistroRevisao{}, err
+		}
 	}
-	novo, _, err := lerRevisaoRodada(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada)
+	novo, _, err := s.lerRevisaoRodada(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada)
 	if err != nil {
 		return ResultadoRegistroRevisao{}, err
 	}
@@ -458,7 +503,7 @@ func scanRevisao(scan func(dest ...any) error) (RevisaoRodada, error) {
 	var r RevisaoRodada
 	var inf bool
 	var b, se, me *int
-	if err := scan(&r.ID, &r.Projeto, &r.Ref, &r.OndaID, &r.Ciclo, &r.Rodada, &r.SHA, &r.Resultado, &r.Modelo, &r.Esforco, &r.Familia, &inf, &b, &se, &me, &r.CausaRetorno, &r.Observacao, &r.RegistradaEm, &r.AtualizadaEm); err != nil {
+	if err := scan(&r.ID, &r.Projeto, &r.Ref, &r.OndaID, &r.Ciclo, &r.Rodada, &r.ReservaID, &r.Geracao, &r.SHA, &r.Resultado, &r.Modelo, &r.Esforco, &r.Familia, &inf, &b, &se, &me, &r.CausaRetorno, &r.Observacao, &r.RegistradaEm, &r.AtualizadaEm); err != nil {
 		return RevisaoRodada{}, err
 	}
 	r.US = refs.US{Projeto: r.Projeto, Ref: r.Ref}.Chave()
@@ -478,10 +523,23 @@ func scanRevisao(scan func(dest ...any) error) (RevisaoRodada, error) {
 	return r, nil
 }
 
-const colsRevisao = `id, projeto, ref, onda_id, ciclo, rodada, sha, resultado, modelo, esforco, familia, achados_informados, achados_bloqueante, achados_serio, achados_menor, causa_retorno, observacao, registrada_em, atualizada_em`
+func colsRevisaoSQL(comTentativa bool, p string) string {
+	tent := "NULL::BIGINT, NULL::BIGINT"
+	if comTentativa {
+		tent = p + "reserva_id, " + p + "geracao"
+	}
+	return p + "id, " + p + "projeto, " + p + "ref, " + p + "onda_id, " + p + "ciclo, " + p + "rodada, " + tent + ", " +
+		p + "sha, " + p + "resultado, " + p + "modelo, " + p + "esforco, " + p + "familia, " +
+		p + "achados_informados, " + p + "achados_bloqueante, " + p + "achados_serio, " + p + "achados_menor, " +
+		p + "causa_retorno, " + p + "observacao, " + p + "registrada_em, " + p + "atualizada_em"
+}
 
-func lerRevisaoRodada(ctx context.Context, q querier, projeto string, ref, ciclo, rodada int) (RevisaoRodada, bool, error) {
-	row := q.QueryRowContext(ctx, `SELECT `+colsRevisao+` FROM revisao_rodada WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ?`, projeto, ref, ciclo, rodada)
+func (s *Store) colsRevisaoSQL(p string) string {
+	return colsRevisaoSQL(s.ultima >= 24, p)
+}
+
+func (s *Store) lerRevisaoRodada(ctx context.Context, q querier, projeto string, ref, ciclo, rodada int) (RevisaoRodada, bool, error) {
+	row := q.QueryRowContext(ctx, `SELECT `+s.colsRevisaoSQL("")+` FROM revisao_rodada WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ?`, projeto, ref, ciclo, rodada)
 	r, err := scanRevisao(row.Scan)
 	if err == sql.ErrNoRows {
 		return RevisaoRodada{}, false, nil
@@ -493,7 +551,7 @@ func lerRevisaoRodada(ctx context.Context, q querier, projeto string, ref, ciclo
 }
 
 func carregarRevisoesUS(ctx context.Context, q querier, projeto string, ref int) ([]RevisaoRodada, error) {
-	rows, err := q.QueryContext(ctx, `SELECT `+colsRevisao+` FROM revisao_rodada WHERE projeto = ? AND ref = ? ORDER BY ciclo, rodada, id`, projeto, ref)
+	rows, err := q.QueryContext(ctx, `SELECT `+colsRevisaoSQL(false, "")+` FROM revisao_rodada WHERE projeto = ? AND ref = ? ORDER BY ciclo, rodada, id`, projeto, ref)
 	if err != nil {
 		return nil, err
 	}

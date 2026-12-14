@@ -256,8 +256,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		if alvoUS != nil {
 			wRev, aRev = append(wRev, "r.projeto = ? AND r.ref = ?"), append(aRev, alvoUS.Projeto, alvoUS.Ref)
 		}
-		qRev := `SELECT r.id, r.projeto, r.ref, r.onda_id, r.ciclo, r.rodada, r.sha, r.resultado, r.modelo, r.esforco, r.familia,
-			r.achados_informados, r.achados_bloqueante, r.achados_serio, r.achados_menor, r.causa_retorno, r.observacao, r.registrada_em, r.atualizada_em
+		qRev := `SELECT ` + s.colsRevisaoSQL("r.") + `
 			FROM revisao_rodada r JOIN us u ON u.projeto = r.projeto AND u.ref = r.ref JOIN onda o ON o.id = u.onda_id WHERE 1=1` + filtroDono
 		argsRev := append(append([]any{}, argsDono...), aRev...)
 		if len(wRev) > 0 {
@@ -290,8 +289,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			if _, ok := historicoCiclo[k]; ok {
 				continue
 			}
-			hrows, err := tx.QueryContext(ctx, `SELECT r.id, r.projeto, r.ref, r.onda_id, r.ciclo, r.rodada, r.sha, r.resultado, r.modelo, r.esforco, r.familia,
-				r.achados_informados, r.achados_bloqueante, r.achados_serio, r.achados_menor, r.causa_retorno, r.observacao, r.registrada_em, r.atualizada_em
+			hrows, err := tx.QueryContext(ctx, `SELECT `+s.colsRevisaoSQL("r.")+`
 				FROM revisao_rodada r WHERE r.projeto = ? AND r.ref = ? AND r.ciclo = ? ORDER BY r.rodada, r.id`, k.projeto, k.ref, k.ciclo)
 			if err != nil {
 				return err

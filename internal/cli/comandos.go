@@ -327,6 +327,7 @@ func (a *App) usCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "us", Short: "Atualiza o status, revisões e telemetria das US"}
 	var pane, papel, modelo, esforco, achadosStr, causaRetorno, sha string
 	var rodada int
+	var reservaID, geracao int64
 	var forcar bool
 	status := &cobra.Command{
 		Use:   "status <ref> <wait|plan|exec|rev|done>",
@@ -375,6 +376,12 @@ func (a *App) usCmd() *cobra.Command {
 			if cmd.Flags().Changed("sha") {
 				m.SHA = &sha
 			}
+			if cmd.Flags().Changed("reserva") {
+				m.ReservaID = &reservaID
+			}
+			if cmd.Flags().Changed("geracao") {
+				m.Geracao = &geracao
+			}
 			u, alterada, err := st.AtualizarStatus(ctx, coord, ref, m)
 			if err != nil {
 				return err
@@ -405,6 +412,8 @@ func (a *App) usCmd() *cobra.Command {
 	status.Flags().StringVar(&achadosStr, "achados", "", "achados da rodada de revisão: bloqueante=N,serio=N,menor=N ou 0")
 	status.Flags().StringVar(&causaRetorno, "causa-retorno", "", "causa do retorno: codigo, ci, rebase, evidencia_insuficiente, escopo, spec, outro")
 	status.Flags().StringVar(&sha, "sha", "", "SHA do commit revisado (usado junto com --achados ou --causa-retorno)")
+	status.Flags().Int64Var(&reservaID, "reserva", 0, "id da reserva da tentativa produtora (para chamada combinada com revisão)")
+	status.Flags().Int64Var(&geracao, "geracao", 0, "geração da reserva da tentativa produtora (para chamada combinada com revisão)")
 	cmd.AddCommand(status)
 	var limpar bool
 	espera := &cobra.Command{
