@@ -139,6 +139,8 @@ type Central interface {
 	MarcarAvisoCIEntregue(ctx context.Context, sinalID int64, assinante string) error
 	RegistrarFalhaAvisoCI(ctx context.Context, sinalID int64, assinante, motivo string) error
 	ListarSinaisCI(ctx context.Context, f central.FiltroSinaisCI) ([]central.SinalCI, error)
+	RegistrarChecksCI(ctx context.Context, obs central.ObservacaoCI, checks []central.CheckCI) error
+	ListarChecksCI(ctx context.Context, f central.FiltroSinaisCI) ([]central.CheckCI, error)
 	ConsultarMetricasCI(ctx context.Context, f central.FiltroMetricasCI) (central.RelatorioMetricasCI, error)
 
 	// Estado geral.
@@ -175,6 +177,7 @@ var metodos = map[string]bool{
 	"AssinarCI": true, "CancelarAssinaturaCI": true, "ListarAssinaturasCI": false,
 	"RegistrarObservacaoCI": true, "RegistrarSinalCI": true, "AvisosCIPendentes": false,
 	"MarcarAvisoCIEntregue": true, "RegistrarFalhaAvisoCI": true, "ListarSinaisCI": false,
+	"RegistrarChecksCI": true, "ListarChecksCI": false,
 	"ConsultarMetricasCI": false,
 	"Snapshot":            false, "SnapshotProprio": false, "ConferirOperacao": false, "Diario": false, "RegistrarExternos": true, "RegistrarExternosOnda": true, "ConferirEscrita": false,
 }

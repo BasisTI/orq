@@ -1604,7 +1604,7 @@ func TestObservadorCIRegressoesR9(t *testing.T) {
 		checkUnitApp30Fail = `{"id":599,"name":"unit","status":"completed","conclusion":"failure","app":{"id":30,"slug":"outro-app"},"check_suite":{"id":1030}}`
 		checkUnitApp20Fail = `{"id":501,"name":"unit","status":"completed","conclusion":"failure","app":{"id":20,"slug":"ci-app"},"check_suite":{"id":1020}}`
 		checkUnitApp30OK   = `{"id":605,"name":"unit","status":"completed","conclusion":"success","app":{"id":30,"slug":"outro-app"},"check_suite":{"id":1030}}`
-		checkUnitApp20R2OK = `{"id":605,"name":"unit","status":"completed","conclusion":"success","app":{"id":20,"slug":"ci-app"},"check_suite":{"id":1020}}`
+		checkUnitApp20R2OK = `{"id":606,"name":"unit","status":"completed","conclusion":"success","app":{"id":20,"slug":"ci-app"},"check_suite":{"id":1020}}`
 	)
 
 	rodarCenario := func(t *testing.T, mrIID int, resp1, resp2 string, esperado string) {
@@ -2212,6 +2212,224 @@ func TestObservadorCIRegressoesR12(t *testing.T) {
 				met, _ := st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{Forja: central.ForjaGitHub, MRIID: tc.mrIID})
 				if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != central.EstadoAceiteAceita {
 					t.Fatalf("S1 %s: esperado aceita, veio %+v", tc.nome, met.Observacoes)
+				}
+			})
+		}
+	})
+}
+
+// Regressão B1, B2 e S1 (R13): histórico completo de check-runs em ci_check (inclusive verdes e em
+// curso) reconstruindo cadeias individuais com histórico de simultaneidade após reinício, impedindo
+// verde independente de resolver falha omitida, impedindo um único sucesso de resolver duas falhas
+// sobrepostas e enriquecendo metadados tardios sem duplicar entregas.
+func TestObservadorCIRegressoesR13(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("B1-sem-horarios-verde-ja-visto-independente-nao-resolve-falha-omitida", func(t *testing.T) {
+		st := abrirStoreCI(t)
+		mrURL := "https://github.com/BasisTI/app/pull/120"
+		sha := "1313120013131200131312001313120013131200"
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "a", JobsObrigatorios: "unit"})
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "b", JobsObrigatorios: "unit"})
+
+		var mu sync.Mutex
+		body := `{"total_count":2,"check_runs":[{"id":501,"name":"unit","status":"completed","conclusion":"failure","app":{"id":20},"check_suite":{"id":1020}},{"id":502,"name":"unit","status":"completed","conclusion":"success","app":{"id":20},"check_suite":{"id":1020}}]}`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/pulls/120") {
+				fmt.Fprintf(w, `{"number":120,"html_url":"%s","head":{"sha":"%s"}}`, mrURL, sha)
+				return
+			}
+			mu.Lock()
+			b := body
+			mu.Unlock()
+			w.Write([]byte(b))
+		}))
+		defer srv.Close()
+
+		var entregas int
+		obs1 := &enriquecer.ObservadorCI{
+			St:       st,
+			Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+			Entregar: func(context.Context, central.AvisoCI) error { entregas++; return nil },
+		}
+		if err := obs1.Ciclo(ctx); err != nil {
+			t.Fatalf("Ciclo 1: %v", err)
+		}
+		if entregas != 2 {
+			t.Fatalf("Ciclo 1: esperado 2 entregas para 501, houve %d", entregas)
+		}
+
+		// Reinício: omite 501 e devolve somente 502 verde já visto junto com 501 no lote 1 -> inconclusivo!
+		mu.Lock()
+		body = `{"total_count":1,"check_runs":[{"id":502,"name":"unit","status":"completed","conclusion":"success","app":{"id":20},"check_suite":{"id":1020}}]}`
+		mu.Unlock()
+		obs2 := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}}
+		_ = obs2.Ciclo(ctx)
+		met, _ := st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{Forja: central.ForjaGitHub, MRIID: 120})
+		if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != central.EstadoAceiteInconclusivo {
+			t.Fatalf("B1 semTempo: verde já visto independente não pode aceitar, veio %+v", met.Observacoes)
+		}
+
+		// Controle positivo: novo retry 503 (lote posterior) resolve 501 -> aceita!
+		mu.Lock()
+		body = `{"total_count":2,"check_runs":[{"id":502,"name":"unit","status":"completed","conclusion":"success","app":{"id":20},"check_suite":{"id":1020}},{"id":503,"name":"unit","status":"completed","conclusion":"success","app":{"id":20},"check_suite":{"id":1020}}]}`
+		mu.Unlock()
+		obs3 := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}}
+		if err := obs3.Ciclo(ctx); err != nil {
+			t.Fatalf("Ciclo 3 novo retry: %v", err)
+		}
+		met, _ = st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{Forja: central.ForjaGitHub, MRIID: 120})
+		if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != central.EstadoAceiteAceita {
+			t.Fatalf("B1 semTempo novo retry 503: esperado aceita, veio %+v", met.Observacoes)
+		}
+	})
+
+	t.Run("B2-dupla-falha-sobreposta-um-sucesso-nao-resolve-ambas-e-dois-sucessos-resolvem", func(t *testing.T) {
+		st := abrirStoreCI(t)
+		mrURL := "https://github.com/BasisTI/app/pull/121"
+		sha := "1313121013131210131312101313121013131210"
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "a", JobsObrigatorios: "unit"})
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "b", JobsObrigatorios: "unit"})
+
+		const (
+			f501 = `{"id":501,"name":"unit","status":"completed","conclusion":"failure","external_id":"linux","started_at":"2026-12-13T10:00:00Z","completed_at":"2026-12-13T10:05:00Z","app":{"id":20},"check_suite":{"id":1020}}`
+			f502 = `{"id":502,"name":"unit","status":"completed","conclusion":"failure","external_id":"linux","started_at":"2026-12-13T10:00:01Z","completed_at":"2026-12-13T10:02:00Z","app":{"id":20},"check_suite":{"id":1020}}`
+			s503 = `{"id":503,"name":"unit","status":"completed","conclusion":"success","external_id":"linux","started_at":"2026-12-13T10:10:01Z","completed_at":"2026-12-13T10:12:00Z","app":{"id":20},"check_suite":{"id":1020}}`
+			s504 = `{"id":504,"name":"unit","status":"completed","conclusion":"success","external_id":"linux","started_at":"2026-12-13T10:10:02Z","completed_at":"2026-12-13T10:12:30Z","app":{"id":20},"check_suite":{"id":1020}}`
+		)
+
+		var mu sync.Mutex
+		body := fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, f501, f502)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/pulls/121") {
+				fmt.Fprintf(w, `{"number":121,"html_url":"%s","head":{"sha":"%s"}}`, mrURL, sha)
+				return
+			}
+			mu.Lock()
+			b := body
+			mu.Unlock()
+			w.Write([]byte(b))
+		}))
+		defer srv.Close()
+
+		var entregas int
+		obs1 := &enriquecer.ObservadorCI{
+			St:       st,
+			Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+			Entregar: func(context.Context, central.AvisoCI) error { entregas++; return nil },
+		}
+		if err := obs1.Ciclo(ctx); err != nil {
+			t.Fatalf("Ciclo 1: %v", err)
+		}
+		if entregas != 4 {
+			t.Fatalf("Ciclo 1 duplaOmitida: esperado 4 entregas, houve %d", entregas)
+		}
+
+		// Reinício: somente UM sucesso 503 posterior -> resolve só 1 cadeia, outra segue falhada -> inconclusivo!
+		mu.Lock()
+		body = fmt.Sprintf(`{"total_count":1,"check_runs":[%s]}`, s503)
+		mu.Unlock()
+		obs2 := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}}
+		_ = obs2.Ciclo(ctx)
+		met, _ := st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{Forja: central.ForjaGitHub, MRIID: 121})
+		if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != central.EstadoAceiteInconclusivo {
+			t.Fatalf("B2 duplaOmitida 1 sucesso: esperado inconclusivo, veio %+v", met.Observacoes)
+		}
+
+		// Com DOIS sucessos posteriores 503 e 504 -> ambas cadeias resolvidas -> aceita!
+		mu.Lock()
+		body = fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, s503, s504)
+		mu.Unlock()
+		obs3 := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}}
+		if err := obs3.Ciclo(ctx); err != nil {
+			t.Fatalf("Ciclo 3 dois sucessos: %v", err)
+		}
+		met, _ = st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{Forja: central.ForjaGitHub, MRIID: 121})
+		if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != central.EstadoAceiteAceita {
+			t.Fatalf("B2 duplaOmitida 2 sucessos: esperado aceita, veio %+v", met.Observacoes)
+		}
+	})
+
+	t.Run("S1-metadados-tardios-fimTardio-e-extTardio-enriquecem-sem-duplicar-e-aceitam-retry", func(t *testing.T) {
+		for _, tc := range []struct {
+			nome   string
+			mrIID  int
+			c1Fail string
+		}{
+			{
+				nome:   "fimTardio",
+				mrIID:  122,
+				c1Fail: `{"id":501,"name":"unit","status":"completed","conclusion":"failure","external_id":"linux","started_at":"2026-12-13T10:00:00Z","app":{"id":20},"check_suite":{"id":1020}}`,
+			},
+			{
+				nome:   "extTardio",
+				mrIID:  123,
+				c1Fail: `{"id":501,"name":"unit","status":"completed","conclusion":"failure","started_at":"2026-12-13T10:00:00Z","completed_at":"2026-12-13T10:05:00Z","app":{"id":20},"check_suite":{"id":1020}}`,
+			},
+		} {
+			t.Run(tc.nome, func(t *testing.T) {
+				st := abrirStoreCI(t)
+				mrURL := fmt.Sprintf("https://github.com/BasisTI/app/pull/%d", tc.mrIID)
+				sha := fmt.Sprintf("1313%04d1313%04d1313%04d1313%04d1313%04d", tc.mrIID, tc.mrIID, tc.mrIID, tc.mrIID, tc.mrIID)
+				_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "a", JobsObrigatorios: "unit"})
+
+				const (
+					cCompleto = `{"id":501,"name":"unit","status":"completed","conclusion":"failure","external_id":"linux","started_at":"2026-12-13T10:00:00Z","completed_at":"2026-12-13T10:05:00Z","app":{"id":20},"check_suite":{"id":1020}}`
+					cRetry503 = `{"id":503,"name":"unit","status":"completed","conclusion":"success","external_id":"linux","started_at":"2026-12-13T10:10:01Z","completed_at":"2026-12-13T10:12:00Z","app":{"id":20},"check_suite":{"id":1020}}`
+				)
+
+				var mu sync.Mutex
+				body := fmt.Sprintf(`{"total_count":1,"check_runs":[%s]}`, tc.c1Fail)
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasSuffix(r.URL.Path, fmt.Sprintf("/pulls/%d", tc.mrIID)) {
+						fmt.Fprintf(w, `{"number":%d,"html_url":"%s","head":{"sha":"%s"}}`, tc.mrIID, mrURL, sha)
+						return
+					}
+					mu.Lock()
+					b := body
+					mu.Unlock()
+					w.Write([]byte(b))
+				}))
+				defer srv.Close()
+
+				var entregas int
+				entregar := func(context.Context, central.AvisoCI) error { entregas++; return nil }
+
+				// Ciclo 1: falha 501 sem metadado completo -> 1 entrega.
+				obs1 := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}, Entregar: entregar}
+				if err := obs1.Ciclo(ctx); err != nil {
+					t.Fatalf("Ciclo 1: %v", err)
+				}
+				if entregas != 1 {
+					t.Fatalf("Ciclo 1: esperado 1 entrega, houve %d", entregas)
+				}
+
+				// Ciclo 2: 501 volta completo -> enriquece sem duplicar entrega!
+				mu.Lock()
+				body = fmt.Sprintf(`{"total_count":1,"check_runs":[%s]}`, cCompleto)
+				mu.Unlock()
+				obs2 := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}, Entregar: entregar}
+				if err := obs2.Ciclo(ctx); err != nil {
+					t.Fatalf("Ciclo 2: %v", err)
+				}
+				if entregas != 1 {
+					t.Fatalf("Ciclo 2 %s: enriquecimento não pode duplicar entrega, houve %d", tc.nome, entregas)
+				}
+
+				// Ciclo 3: 501 completo + retry 503 verde -> aceita!
+				mu.Lock()
+				body = fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, cCompleto, cRetry503)
+				mu.Unlock()
+				obs3 := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}, Entregar: entregar}
+				if err := obs3.Ciclo(ctx); err != nil {
+					t.Fatalf("Ciclo 3: %v", err)
+				}
+				met, _ := st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{Forja: central.ForjaGitHub, MRIID: tc.mrIID})
+				if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != central.EstadoAceiteAceita {
+					t.Fatalf("S1 %s: esperado aceita após retry 503, veio %+v", tc.nome, met.Observacoes)
+				}
+				if entregas != 1 {
+					t.Fatalf("S1 %s: esperado 1 única entrega no total, houve %d", tc.nome, entregas)
 				}
 			})
 		}

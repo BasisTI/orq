@@ -135,6 +135,31 @@ type SinalCI struct {
 	DetectadoEm           string  `json:"detectado_em"`
 }
 
+// CheckCI representa um check-run (inclusive verde ou em curso) persistido no histórico completo
+// de uma observação GitHub, identificado por job_id imutável no escopo (dono, máquina, observação).
+type CheckCI struct {
+	ID            int64   `json:"id,omitempty"`
+	ObservacaoID  int64   `json:"observacao_id,omitempty"`
+	Forja         string  `json:"forja"`
+	Instancia     string  `json:"instancia,omitempty"`
+	Projeto       string  `json:"projeto"`
+	MRIID         int     `json:"mr_iid"`
+	SHA           string  `json:"sha"`
+	PipelineID    int64   `json:"pipeline_id"`
+	Job           string  `json:"job"`
+	Produtor      string  `json:"produtor,omitempty"`
+	ExternalID    string  `json:"external_id,omitempty"`
+	JobID         int64   `json:"job_id"`
+	Status        string  `json:"status"`
+	FailureReason *string `json:"failure_reason,omitempty"`
+	AllowFailure  bool    `json:"allow_failure"`
+	WebURL        string  `json:"web_url,omitempty"`
+	IniciadoEm    *string `json:"iniciado_em,omitempty"`
+	FinalizadoEm  *string `json:"finalizado_em,omitempty"`
+	VistoLote     int64   `json:"visto_lote,omitempty"`
+	AtualizadoEm  string  `json:"atualizado_em,omitempty"`
+}
+
 // AvisoCI é um sinal pendente de entrega para um assinante específico.
 type AvisoCI struct {
 	Sinal       SinalCI `json:"sinal"`
@@ -1007,16 +1032,38 @@ func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, boo
 			WHERE dono_id = ? AND maquina_id = ? AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND sha = ? AND pipeline_id = ? AND job_id = ?`,
 			donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.SHA, sig.PipelineID, sig.JobID))
 		if err == nil {
-			// Se o produtor antes estava ausente e agora foi informado, enriquece sem duplicar sinal nem entrega.
-			if existente.Produtor == "" && sig.Produtor != "" {
+			// Enriquece campos ausentes quando o mesmo job_id for reconfirmado com metadados
+			// compatíveis, sem nunca sobrescrever campos já preenchidos nem duplicar sinal/entrega (S1 R12).
+			novoProd := existente.Produtor
+			if novoProd == "" && sig.Produtor != "" {
 				var conflito int
 				if err := tx.QueryRowContext(ctx, `
 					SELECT COUNT(*) FROM ci_sinal
 					WHERE dono_id = ? AND maquina_id = ? AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND sha = ? AND pipeline_id = ? AND job = ? AND produtor = ? AND tentativa = ? AND id <> ?`,
 					donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.SHA, sig.PipelineID, existente.Job, sig.Produtor, existente.Tentativa, existente.ID).Scan(&conflito); err == nil && conflito == 0 {
-					if _, err := tx.ExecContext(ctx, `UPDATE ci_sinal SET produtor = ? WHERE id = ?`, sig.Produtor, existente.ID); err == nil {
-						existente.Produtor = sig.Produtor
-					}
+					novoProd = sig.Produtor
+				}
+			}
+			novoExt := existente.ExternalID
+			if novoExt == "" && sig.ExternalID != "" {
+				novoExt = sig.ExternalID
+			}
+			novoIni := existente.IniciadoEm
+			if (novoIni == nil || *novoIni == "") && sig.IniciadoEm != nil && *sig.IniciadoEm != "" {
+				novoIni = sig.IniciadoEm
+			}
+			novoFim := existente.FinalizadoEm
+			if (novoFim == nil || *novoFim == "") && sig.FinalizadoEm != nil && *sig.FinalizadoEm != "" {
+				novoFim = sig.FinalizadoEm
+			}
+			if novoProd != existente.Produtor || novoExt != existente.ExternalID || novoIni != existente.IniciadoEm || novoFim != existente.FinalizadoEm {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE ci_sinal SET produtor = ?, external_id = ?, iniciado_em = ?, finalizado_em = ? WHERE id = ?`,
+					novoProd, novoExt, novoIni, novoFim, existente.ID); err == nil {
+					existente.Produtor = novoProd
+					existente.ExternalID = novoExt
+					existente.IniciadoEm = novoIni
+					existente.FinalizadoEm = novoFim
 				}
 			}
 			// Mesmo job_id já registrado: reconcilia entregas pelo nome literal para eventuais novos assinantes sem repetir entregues (S1).
@@ -1242,6 +1289,170 @@ func (s *Store) ListarSinaisCI(ctx context.Context, f FiltroSinaisCI) ([]SinalCI
 				return err
 			}
 			out = append(out, sig)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// RegistrarChecksCI persiste o histórico completo de check-runs observados (verdes, em curso, falhos)
+// no escopo (dono_id, maquina_id, observação) por job_id imutável, sem alterar o estado_aceite nem a
+// duração de uma observação já existente. Campos opcionais ausentes são enriquecidos quando chegam
+// em leituras posteriores, sem nunca sobrescrever valores já preenchidos nem alterar visto_lote.
+func (s *Store) RegistrarChecksCI(ctx context.Context, obs ObservacaoCI, checks []CheckCI) error {
+	if len(checks) == 0 {
+		return nil
+	}
+	forja, instancia, projeto, mrIID, mrURL, err := normalizarAlvoCI(obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID, obs.MRURL)
+	if err != nil {
+		return err
+	}
+	obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID, obs.MRURL = forja, instancia, projeto, mrIID, mrURL
+	obs.SHA = strings.TrimSpace(obs.SHA)
+	if obs.SHA == "" {
+		return uso("sha é obrigatório ao registrar checks de CI", "")
+	}
+	return s.escrever(ctx, func(tx *tx) error {
+		donoID, maquinaID, err := s.escopoEscritaCI(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if err := autorizarEscritaAlvoCI(ctx, tx, donoID, maquinaID, obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID); err != nil {
+			return err
+		}
+		// Localiza observação existente SEM alterá-la (preserva estado_aceite e duracao_total_s em push/erro).
+		var obsID int64
+		err = tx.QueryRowContext(ctx, `
+			SELECT id FROM ci_observacao
+			WHERE dono_id = ? AND maquina_id = ? AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND sha = ? AND pipeline_id = ?`,
+			donoID, maquinaID, obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID, obs.SHA, obs.PipelineID).Scan(&obsID)
+		if semLinha(err) {
+			if obs.PipelineStatus == "" {
+				obs.PipelineStatus = "running"
+			}
+			obs.EstadoAceite = EstadoAceitePendente
+			criada, err := s.registrarObservacaoCITx(ctx, tx, donoID, maquinaID, obs)
+			if err != nil {
+				return err
+			}
+			obsID = criada.ID
+		} else if err != nil {
+			return err
+		}
+
+		var maxLote int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(visto_lote), 0) FROM ci_check WHERE observacao_id = ?`, obsID).Scan(&maxLote); err != nil {
+			return err
+		}
+		lote := maxLote + 1
+		agora := s.agora()
+
+		for _, c := range checks {
+			nome := strings.TrimSpace(c.Job)
+			st := strings.TrimSpace(c.Status)
+			if nome == "" || c.JobID <= 0 || st == "" {
+				continue
+			}
+			prod := strings.TrimSpace(c.Produtor)
+			ext := strings.TrimSpace(c.ExternalID)
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO ci_check (
+					observacao_id, dono_id, maquina_id, forja, instancia, projeto, mr_iid, sha, pipeline_id,
+					job, produtor, external_id, job_id, status, failure_reason, allow_failure, web_url,
+					iniciado_em, finalizado_em, visto_lote, atualizado_em
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT (dono_id, maquina_id, forja, instancia, projeto, mr_iid, sha, pipeline_id, job_id) DO UPDATE SET
+					produtor = CASE WHEN ci_check.produtor = '' THEN excluded.produtor ELSE ci_check.produtor END,
+					external_id = CASE WHEN ci_check.external_id = '' THEN excluded.external_id ELSE ci_check.external_id END,
+					status = excluded.status,
+					failure_reason = excluded.failure_reason,
+					allow_failure = excluded.allow_failure,
+					web_url = CASE WHEN excluded.web_url IS NOT NULL THEN excluded.web_url ELSE ci_check.web_url END,
+					iniciado_em = CASE WHEN ci_check.iniciado_em IS NULL OR ci_check.iniciado_em = '' THEN excluded.iniciado_em ELSE ci_check.iniciado_em END,
+					finalizado_em = CASE WHEN ci_check.finalizado_em IS NULL OR ci_check.finalizado_em = '' THEN excluded.finalizado_em ELSE ci_check.finalizado_em END,
+					atualizado_em = excluded.atualizado_em`,
+				obsID, donoID, maquinaID, obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID, obs.SHA, obs.PipelineID,
+				nome, prod, ext, c.JobID, st, c.FailureReason, c.AllowFailure, nullStr(c.WebURL),
+				c.IniciadoEm, c.FinalizadoEm, lote, agora,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// ListarChecksCI devolve o histórico persistido de check-runs conforme o filtro (somente leitura).
+func (s *Store) ListarChecksCI(ctx context.Context, f FiltroSinaisCI) ([]CheckCI, error) {
+	out := []CheckCI{}
+	err := s.ler(ctx, func(tx *tx) error {
+		qctx := ctx
+		if f.SoDaqui {
+			qctx = soProprias(ctx)
+		}
+		var where []string
+		var args []any
+		if f.Forja != "" {
+			where = append(where, "forja = ?")
+			args = append(args, strings.ToLower(strings.TrimSpace(f.Forja)))
+		}
+		if f.Instancia != "" {
+			where = append(where, "instancia = ?")
+			args = append(args, normalizarInstancia(f.Instancia))
+		}
+		if f.Projeto != "" {
+			where = append(where, "projeto = ?")
+			args = append(args, strings.TrimSpace(f.Projeto))
+		}
+		if f.MRIID > 0 {
+			where = append(where, "mr_iid = ?")
+			args = append(args, f.MRIID)
+		}
+		if f.SHA != "" {
+			where = append(where, "sha = ?")
+			args = append(args, strings.TrimSpace(f.SHA))
+		}
+		if f.PipelineID > 0 {
+			where = append(where, "pipeline_id = ?")
+			args = append(args, f.PipelineID)
+		}
+		if f.Job != "" {
+			where = append(where, "job = ?")
+			args = append(args, strings.TrimSpace(f.Job))
+		}
+		if f.SoDaqui {
+			m, err := maquinaLida(ctx, tx)
+			if err != nil {
+				return err
+			}
+			where = append(where, "maquina_id = ?")
+			args = append(args, m)
+		}
+		filtroDono, argsDono := condicaoDono(qctx, "dono_id")
+		sqlStr := `SELECT id, observacao_id, forja, instancia, projeto, mr_iid, sha, pipeline_id,
+			job, produtor, external_id, job_id, status, failure_reason, allow_failure,
+			COALESCE(web_url, ''), iniciado_em, finalizado_em, visto_lote, atualizado_em
+			FROM ci_check WHERE 1=1`
+		if len(where) > 0 {
+			sqlStr += " AND " + strings.Join(where, " AND ")
+		}
+		sqlStr += filtroDono + " ORDER BY job_id"
+		args = append(args, argsDono...)
+		rows, err := tx.QueryContext(ctx, sqlStr, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var c CheckCI
+			if err := rows.Scan(
+				&c.ID, &c.ObservacaoID, &c.Forja, &c.Instancia, &c.Projeto, &c.MRIID, &c.SHA, &c.PipelineID,
+				&c.Job, &c.Produtor, &c.ExternalID, &c.JobID, &c.Status, &c.FailureReason, &c.AllowFailure,
+				&c.WebURL, &c.IniciadoEm, &c.FinalizadoEm, &c.VistoLote, &c.AtualizadoEm,
+			); err != nil {
+				return err
+			}
+			out = append(out, c)
 		}
 		return rows.Err()
 	})

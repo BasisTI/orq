@@ -426,6 +426,14 @@ func (c *Cliente) ListarSinaisCI(ctx context.Context, f central.FiltroSinaisCI) 
 	return um[[]central.SinalCI](ctx, c, "ListarSinaisCI", f)
 }
 
+func (c *Cliente) RegistrarChecksCI(ctx context.Context, obs central.ObservacaoCI, checks []central.CheckCI) error {
+	return c.nenhum(ctx, "RegistrarChecksCI", obs, checks)
+}
+
+func (c *Cliente) ListarChecksCI(ctx context.Context, f central.FiltroSinaisCI) ([]central.CheckCI, error) {
+	return um[[]central.CheckCI](ctx, c, "ListarChecksCI", f)
+}
+
 func (c *Cliente) ConsultarMetricasCI(ctx context.Context, f central.FiltroMetricasCI) (central.RelatorioMetricasCI, error) {
 	return um[central.RelatorioMetricasCI](ctx, c, "ConsultarMetricasCI", f)
 }

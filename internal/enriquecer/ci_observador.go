@@ -408,6 +408,14 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 		obsBase.PipelineIniciadaEm = menorInicioJobs(jobs)
 	}
 
+	// No GitHub, persiste o histórico completo de todos os check-runs (verdes, em curso e falhos)
+	// por job_id imutável sem alterar o estado_aceite/duração de observação já existente (R13).
+	if alvo.Forja == central.ForjaGitHub && len(jobs) > 0 {
+		if err := o.St.RegistrarChecksCI(ctx, obsBase, jobsParaChecksCI(obsBase, jobs)); err != nil {
+			return estadoConfirmadoAlvo{confirmado: false}, err
+		}
+	}
+
 	ativas := ResumirTentativasAtivasForja(alvo.Forja, jobs)
 
 	// No GitHub, o status consolidado da "pipeline" do commit deriva dos check-runs ativos.
@@ -623,6 +631,11 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 		_, _ = o.St.RegistrarObservacaoCI(ctx, obsBase)
 		return res, err
 	}
+	if alvo.Forja == central.ForjaGitHub && len(jobsConf) > 0 {
+		if err := o.St.RegistrarChecksCI(ctx, obsBase, jobsParaChecksCI(obsBase, jobsConf)); err != nil {
+			return res, err
+		}
+	}
 	ativasConf := ResumirTentativasAtivasForja(alvo.Forja, jobsConf)
 	res.ativasConf = ativasConf
 	res.temJobAtivo = temJobObrigatorioAtivo(ativasConf)
@@ -705,16 +718,35 @@ func (o *ObservadorCI) avaliarAceite(
 	}
 
 	for passo := 0; passo < 3; passo++ {
-		if pend, motivo := verificarFalhasPersistidasResolvidas(alvo.Forja, ativas, falhasPersistidas); pend {
-			obsBase.EstadoAceite = central.EstadoAceitePendente
-			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
-			return err
-		} else if motivo != "" {
-			obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
-			obsBase.UltimoErroCodigo = ErrRespostaInvalida
-			obsBase.UltimoErroMensagem = motivo
-			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
-			return err
+		if alvo.Forja == central.ForjaGitHub {
+			pend, motivo, err := o.verificarCadeiasHistoricoGitHub(ctx, alvo, mr, obsBase, ativas, falhasPersistidas)
+			if err != nil {
+				return err
+			}
+			if pend {
+				obsBase.EstadoAceite = central.EstadoAceitePendente
+				_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+				return err
+			}
+			if motivo != "" {
+				obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
+				obsBase.UltimoErroCodigo = ErrRespostaInvalida
+				obsBase.UltimoErroMensagem = motivo
+				_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+				return err
+			}
+		} else {
+			if pend, motivo := verificarFalhasPersistidasResolvidas(alvo.Forja, ativas, falhasPersistidas); pend {
+				obsBase.EstadoAceite = central.EstadoAceitePendente
+				_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+				return err
+			} else if motivo != "" {
+				obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
+				obsBase.UltimoErroCodigo = ErrRespostaInvalida
+				obsBase.UltimoErroMensagem = motivo
+				_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+				return err
+			}
 		}
 		if motivo := verificarObrigatoriosDeclarados(ativas, obrigatorios); motivo != "" {
 			obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
@@ -774,15 +806,25 @@ func (o *ObservadorCI) avaliarAceite(
 				_, _ = o.St.RegistrarObservacaoCI(ctx, obsBase)
 				return err
 			}
+			if len(jobsConf) > 0 {
+				if err := o.St.RegistrarChecksCI(ctx, obsBase, jobsParaChecksCI(obsBase, jobsConf)); err != nil {
+					return err
+				}
+			}
 			ativasConf := ResumirTentativasAtivasForja(alvo.Forja, jobsConf)
-			if pend, motivo := verificarFalhasPersistidasResolvidas(alvo.Forja, ativasConf, falhasPersistidas); pend {
+			pendConf, motivoConf, err := o.verificarCadeiasHistoricoGitHub(ctx, alvo, mr, obsBase, ativasConf, falhasPersistidas)
+			if err != nil {
+				return err
+			}
+			if pendConf {
 				obsBase.EstadoAceite = central.EstadoAceitePendente
 				_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
 				return err
-			} else if motivo != "" {
+			}
+			if motivoConf != "" {
 				obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
 				obsBase.UltimoErroCodigo = ErrRespostaInvalida
-				obsBase.UltimoErroMensagem = motivo
+				obsBase.UltimoErroMensagem = motivoConf
 				_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
 				return err
 			}
@@ -1089,6 +1131,221 @@ func verificarFalhasPersistidasResolvidas(forja string, ativas []TentativaAtivaC
 		}
 	}
 	return pendente, ""
+}
+
+func jobsParaChecksCI(obs central.ObservacaoCI, jobs []JobCI) []central.CheckCI {
+	out := make([]central.CheckCI, 0, len(jobs))
+	for _, j := range jobs {
+		var reason *string
+		if j.FailureReason != "" {
+			r := j.FailureReason
+			reason = &r
+		}
+		out = append(out, central.CheckCI{
+			Forja:         obs.Forja,
+			Instancia:     obs.Instancia,
+			Projeto:       obs.Projeto,
+			MRIID:         obs.MRIID,
+			SHA:           obs.SHA,
+			PipelineID:    obs.PipelineID,
+			Job:           strings.TrimSpace(j.Name),
+			Produtor:      ProdutorJob(j),
+			ExternalID:    strings.TrimSpace(j.ExternalID),
+			JobID:         j.ID,
+			Status:        strings.TrimSpace(j.Status),
+			FailureReason: reason,
+			AllowFailure:  j.AllowFailure,
+			WebURL:        j.WebURL,
+			IniciadoEm:    j.StartedAt,
+			FinalizadoEm:  j.FinishedAt,
+		})
+	}
+	return out
+}
+
+type checkHistItem struct {
+	ID           int64
+	Nome         string
+	Produtor     string
+	ExternalID   string
+	Status       string
+	AllowFailure bool
+	IniciadoEm   string
+	FinalizadoEm string
+	VistoLote    int64
+}
+
+// checkHistSubstitui aplica a regra unificada de substituição de cadeias no histórico GitHub (R13):
+//   - Exige novo.ID > ult.ID, mesmo nome literal, mesmo produtor/suite, mesmo external_id e ult já concluído.
+//   - Havendo timestamp em qualquer dos dois (ult.FinalizadoEm ou novo.IniciadoEm), exige ambos válidos em
+//     RFC 3339 e novo.IniciadoEm >= ult.FinalizadoEm (sem sobreposição).
+//   - Sem timestamps em ambos, NUNCA substitui se foram vistos no mesmo lote (simultâneos) ou se ambos
+//     estão presentes na leitura atual ou se novo não surgiu num lote estritamente posterior (B1 R12).
+func checkHistSubstitui(ult, novo checkHistItem, presentesAgora map[int64]bool) bool {
+	if novo.ID <= ult.ID {
+		return false
+	}
+	if ult.Nome != novo.Nome || ult.Produtor != novo.Produtor || ult.ExternalID != novo.ExternalID {
+		return false
+	}
+	if JobStatusAtivoCI(ult.Status) {
+		return false
+	}
+	if ult.FinalizadoEm != "" || novo.IniciadoEm != "" {
+		if ult.FinalizadoEm == "" || novo.IniciadoEm == "" {
+			return false
+		}
+		tFimUlt, errU := time.Parse(time.RFC3339, ult.FinalizadoEm)
+		tIniNovo, errN := time.Parse(time.RFC3339, novo.IniciadoEm)
+		if errU != nil || errN != nil {
+			return false
+		}
+		return !tIniNovo.Before(tFimUlt)
+	}
+	// Sem timestamps: só substitui se novo surgiu num lote posterior e ult não coexiste na leitura atual.
+	if presentesAgora[ult.ID] && presentesAgora[novo.ID] {
+		return false
+	}
+	return novo.VistoLote > ult.VistoLote && !presentesAgora[ult.ID]
+}
+
+// verificarCadeiasHistoricoGitHub reconstrói todas as cadeias individuais sobre o histórico completo
+// persistido em ci_check (+ eventuais sinais em ci_sinal) no escopo (dono, máquina, PR, SHA, pipeline).
+// Garante que:
+//   - Um check verde já visto como independente/simultâneo nunca resolve uma falha omitida (B1 R12).
+//   - Um único sucesso posterior encaixa em no máximo uma cadeia, nunca resolvendo duas falhas sobrepostas (B2 R12).
+//   - Metadados enriquecidos tardiamente em ci_check/ci_sinal habilitam o retry válido (S1 R12).
+//   - Checks independentes verdes de ID menor não bloqueiam o aceite após retry válido (S1 R11).
+func (o *ObservadorCI) verificarCadeiasHistoricoGitHub(
+	ctx context.Context,
+	alvo AlvoCI,
+	mr MRCI,
+	obsBase central.ObservacaoCI,
+	ativas []TentativaAtivaCI,
+	falhasPersistidas []central.SinalCI,
+) (pendente bool, motivo string, err error) {
+	var pid int64
+	if mr.HeadPipeline != nil {
+		pid = mr.HeadPipeline.ID
+	}
+	checksHist, err := o.St.ListarChecksCI(ctx, central.FiltroSinaisCI{
+		Forja:      alvo.Forja,
+		Instancia:  obsBase.Instancia,
+		Projeto:    alvo.Projeto,
+		MRIID:      alvo.MRIID,
+		SHA:        mr.SHA,
+		PipelineID: pid,
+		SoDaqui:    true,
+	})
+	if err != nil {
+		return false, "", err
+	}
+
+	presentesAgora := map[int64]bool{}
+	for _, a := range ativas {
+		presentesAgora[a.Job.ID] = true
+	}
+
+	porID := map[int64]checkHistItem{}
+	for _, c := range checksHist {
+		item := checkHistItem{
+			ID:           c.JobID,
+			Nome:         strings.TrimSpace(c.Job),
+			Produtor:     strings.TrimSpace(c.Produtor),
+			ExternalID:   strings.TrimSpace(c.ExternalID),
+			Status:       strings.TrimSpace(c.Status),
+			AllowFailure: c.AllowFailure,
+			VistoLote:    c.VistoLote,
+		}
+		if c.IniciadoEm != nil {
+			item.IniciadoEm = strings.TrimSpace(*c.IniciadoEm)
+		}
+		if c.FinalizadoEm != nil {
+			item.FinalizadoEm = strings.TrimSpace(*c.FinalizadoEm)
+		}
+		porID[item.ID] = item
+	}
+	// Mescla eventuais sinais persistidos fora de ci_check (ex.: gravados diretamente via API/Store).
+	for _, s := range falhasPersistidas {
+		if _, ok := porID[s.JobID]; ok {
+			continue
+		}
+		item := checkHistItem{
+			ID:           s.JobID,
+			Nome:         strings.TrimSpace(s.Job),
+			Produtor:     strings.TrimSpace(s.Produtor),
+			ExternalID:   strings.TrimSpace(s.ExternalID),
+			Status:       strings.TrimSpace(s.Status),
+			AllowFailure: s.AllowFailure,
+			VistoLote:    0,
+		}
+		if s.IniciadoEm != nil {
+			item.IniciadoEm = strings.TrimSpace(*s.IniciadoEm)
+		}
+		if s.FinalizadoEm != nil {
+			item.FinalizadoEm = strings.TrimSpace(*s.FinalizadoEm)
+		}
+		porID[item.ID] = item
+	}
+
+	if len(porID) == 0 {
+		return false, "", nil
+	}
+
+	ordenados := make([]checkHistItem, 0, len(porID))
+	for _, item := range porID {
+		ordenados = append(ordenados, item)
+	}
+	sort.Slice(ordenados, func(i, j int) bool { return ordenados[i].ID < ordenados[j].ID })
+
+	var cadeias [][]checkHistItem
+	for _, item := range ordenados {
+		encaixou := -1
+		// Prefere fechar uma cadeia em falha/não-verde antes de anexar a uma cadeia já verde.
+		for idx := range cadeias {
+			ult := cadeias[idx][len(cadeias[idx])-1]
+			if checkHistSubstitui(ult, item, presentesAgora) {
+				if ult.Status != "success" {
+					encaixou = idx
+					break
+				}
+				if encaixou < 0 {
+					encaixou = idx
+				}
+			}
+		}
+		if encaixou >= 0 {
+			cadeias[encaixou] = append(cadeias[encaixou], item)
+		} else {
+			cadeias = append(cadeias, []checkHistItem{item})
+		}
+	}
+
+	for _, cad := range cadeias {
+		ult := cad[len(cad)-1]
+		if ult.AllowFailure {
+			continue
+		}
+		if JobStatusAtivoCI(ult.Status) {
+			pendente = true
+			continue
+		}
+		if !JobStatusTerminalValidoAceite(ult.Status) {
+			return false, fmt.Sprintf("inconsistência: cadeia do check %q (produtor %q, external_id %q, id %d) permanece em %q sem substituição comprovada", ult.Nome, ult.Produtor, ult.ExternalID, ult.ID, ult.Status), nil
+		}
+		// Se a cadeia teve falha anterior, exige que o check de recuperação esteja presente e em success na leitura atual.
+		teveFalha := false
+		for _, el := range cad[:len(cad)-1] {
+			if !JobStatusTerminalValidoAceite(el.Status) {
+				teveFalha = true
+				break
+			}
+		}
+		if teveFalha && (ult.Status != "success" || !presentesAgora[ult.ID]) {
+			return false, fmt.Sprintf("inconsistência: recuperação da cadeia do check %q (id %d) ausente ou não concluída com êxito na listagem atual", ult.Nome, ult.ID), nil
+		}
+	}
+	return pendente, "", nil
 }
 
 // obrigatoriosDeclarados devolve a união ordenada de todos os jobs obrigatórios declarados nas
