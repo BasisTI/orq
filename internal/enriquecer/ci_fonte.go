@@ -154,47 +154,58 @@ func JobStatusTerminalValidoAceite(status string) bool {
 }
 
 var (
-	reHTTPStatus     = regexp.MustCompile(`(?i)\bHTTP\s+([1-5][0-9]{2})\b|\b([45][0-9]{2})\s+(Unauthorized|Forbidden|Not\s+Found|Internal\s+Server\s+Error|Bad\s+Gateway|Service\s+Unavailable)\b`)
-	reANSI           = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)`)
-	reComandoEco     = regexp.MustCompile(`^(\$\s|\+\s)`)
-	reAnaliseNegGlob = regexp.MustCompile(`(?i)(\[quality\]\s*falhou:|quality\s+gate\s+failed|\b0\s+target(\(s\)|s)?\s+analisad|\ban[aá]lise\b[^\n]*\b(ignorada|desabilitada|desativada|pulada|skip(ped)?)\b|\b(ignorando|pulando|desabilitando|desativando)\b[^\n]*\ban[aá]lise\b|\banalysis\b[^\n]*\b(skipped|ignored|disabled)\b|\b(skipping|ignoring)\b[^\n]*\b(analysis|sonar|quality|check-quality)\b|\bsonar(qube|scanner)?\b[^\n]*\b(desativad[oa]|desabilitad[oa]|ignorad[oa]|skipped|disabled)\b|\bquality\s+gate\b[^\n]*\b(skipped|disabled|desativad[oa]|desabilitad[oa]|failed|error)\b|\bcheck-quality\b[^\n]*\b(ignorad[oa]|desabilitad[oa]|desativad[oa]|skipped|disabled|failed)\b|\bsem\s+an[aá]lise\b)`)
-	reLinhaNeg       = regexp.MustCompile(`(?i)(desativad[oa]|desabilitad[oa]|disabled|ignorad[oa]|puland[oa]|not\s+configured|n[aã]o\s+configurad[oa]|no\s+tests|nenhum\s+teste|\b0\s+tests?\s+run\b|tests\s+run:\s*0\b|\bskipped\b|\bfailed\b)`)
-	reTargetsAnuncio = regexp.MustCompile(`Targets para quality check:\s*\[([^\]]*)\]`)
-	reQualityOK      = regexp.MustCompile(`\[Quality\]\s+OK:\s*(\S+)`)
-	reMavenTestsRun  = regexp.MustCompile(`(?i)\btests\s+run:\s*([0-9]+)`)
-	reMavenFailures  = regexp.MustCompile(`(?i)\bfailures:\s*([0-9]+)`)
-	reMavenErrors    = regexp.MustCompile(`(?i)\berrors:\s*([0-9]+)`)
-	reMavenSkipped   = regexp.MustCompile(`(?i)\bskipped:\s*([0-9]+)`)
-	reEvidenciaTerm  = regexp.MustCompile(`(?i)(analysis\s+successful|info:\s*analysis\s+total\s+time:|quality\s+gate(\s+status)?\s*[:=]\s*(ok|passed|aprovad[oa])\b|test\s+suites:\s*[1-9][0-9]*\s+passed|\b[1-9][0-9]*\s+passed\b)`)
-	reEvidenciaGo    = regexp.MustCompile(`^(---\s*PASS:\s+\S+|ok\s+\S+\s+([0-9]+\.[0-9]+s|\(cached\)))`)
-	reRunnerLine     = regexp.MustCompile(`(?i)^(running\s+with\s+gitlab-runner|preparing\s+the\s+.*executor|preparing\s+environment|getting\s+source\s+from\s+git|executing\s+"step_script"|restoring\s+cache|saving\s+cache|uploading\s+artifacts|cleaning\s+up\s+project\s+directory|job\s+succeeded|section_start:|section_end:|using\s+docker\s+executor|pulling\s+docker\s+image|authenticated\s+with\s+image\s+registry|skipping\s+git\s+submodules|checking\s+out\s+[0-9a-f]+|fetching\s+changes)`)
-	reLinkNext       = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
+	reHTTPStatus       = regexp.MustCompile(`(?i)\bHTTP\s+([1-5][0-9]{2})\b|\b([45][0-9]{2})\s+(Unauthorized|Forbidden|Not\s+Found|Internal\s+Server\s+Error|Bad\s+Gateway|Service\s+Unavailable)\b`)
+	reANSI             = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)`)
+	rePrefixoGitLabTS  = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})\s+(?:[0-9a-fA-F]{2}[OE][+ ]?\s*)?`)
+	rePrefixoDaggerLog = regexp.MustCompile(`^(?:[0-9]+:[0-9]{2}(?:\.[0-9]+)?\s*\|\s*|#[0-9]+\s+[0-9.]+\s+)`)
+	reComandoEco       = regexp.MustCompile(`^(\$\s|\+\s)`)
+	reAnaliseNegGlob   = regexp.MustCompile(`(?i)(\[quality\]\s*falhou:|quality\s+gate\s+failed|\b0\s+target(\(s\)|s)?\s+analisad|\ban[aá]lise\b[^\n]*\b(ignorada|desabilitada|desativada|pulada|skip(ped)?)\b|\b(ignorando|pulando|desabilitando|desativando)\b[^\n]*\ban[aá]lise\b|\banalysis\b[^\n]*\b(skipped|ignored|disabled)\b|\b(skipping|ignoring)\b[^\n]*\b(analysis|sonar|quality|check-quality)\b|\bsonar(qube|scanner)?\b[^\n]*\b(desativad[oa]|desabilitad[oa]|ignorad[oa]|skipped|disabled)\b|\bquality\s+gate\b[^\n]*\b(skipped|disabled|desativad[oa]|desabilitad[oa]|failed|error)\b|\bcheck-quality\b[^\n]*\b(ignorad[oa]|desabilitad[oa]|desativad[oa]|skipped|disabled|failed)\b|\bsem\s+an[aá]lise\b)`)
+	reLinhaNeg         = regexp.MustCompile(`(?i)(desativad[oa]|desabilitad[oa]|disabled|ignorad[oa]|puland[oa]|not\s+configured|n[aã]o\s+configurad[oa]|no\s+tests|nenhum\s+teste|\b0\s+tests?\s+run\b|tests\s+run:\s*0\b|\bskipped\b|\bfailed\b)`)
+	reTargetsAnuncio   = regexp.MustCompile(`^(?:🎯\s+)?Targets para quality check:\s*\[([^\]]*)\]$`)
+	reQualityVerif     = regexp.MustCompile(`^(?:🔍\s+)?\[Quality\]\s+Verificando:\s+(\S+)$`)
+	reQualityOK        = regexp.MustCompile(`^(?:✅\s+)?\[Quality\]\s+OK:\s+(\S+)$`)
+	reMavenLinha       = regexp.MustCompile(`(?i)^(?:\[INFO\]\s+)?Tests\s+run:\s*([0-9]+),\s*Failures:\s*([0-9]+),\s*Errors:\s*([0-9]+)(?:,\s*Skipped:\s*([0-9]+))?(?:,.*)?$`)
+	reEvidenciaTerm    = regexp.MustCompile(`(?i)^(?:(?:\[INFO\]|INFO:)\s+)?(?:analysis\s+successful(?:,.*)?|analysis\s+total\s+time:\s+[0-9].*|quality\s+gate(?:\s+status)?\s*[:=]\s*(?:ok|passed|aprovad[oa]))$`)
+	reEvidenciaTestes  = regexp.MustCompile(`(?i)^(?:(?:tests?|test\s+suites):\s+[1-9][0-9]*\s+passed(?:,.*)?|=+\s+[1-9][0-9]*\s+passed(?:\s+in\s+[0-9.]+s)?\s*=+)$`)
+	reEvidenciaGo      = regexp.MustCompile(`^(?:---\s*PASS:\s+\S+\s+\([0-9]+\.[0-9]+s\)|ok\s+\S+\s+(?:[0-9]+\.[0-9]+s|\(cached\))(?:\s.*)?)$`)
+	reRunnerLine       = regexp.MustCompile(`(?i)^(running\s+with\s+gitlab-runner|preparing\s+the\s+.*executor|preparing\s+environment|getting\s+source\s+from\s+git|executing\s+"step_script"|restoring\s+cache|saving\s+cache|uploading\s+artifacts|cleaning\s+up\s+project\s+directory|job\s+succeeded|section_start:|section_end:|using\s+docker\s+executor|pulling\s+docker\s+image|authenticated\s+with\s+image\s+registry|skipping\s+git\s+submodules|checking\s+out\s+[0-9a-f]+|fetching\s+changes)`)
+	reLinkNext         = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
 )
 
-// mavenTestsRunPositivo verifica um resumo Maven `Tests run: R, Failures: F, Errors: E, Skipped: S`
-// exigindo ao menos 1 teste efetivamente executado (R > 0, F == 0, E == 0 e R > S) (B2).
+// normalizarLinhaTrace remove \r, ANSI e prefixos conhecidos do GitLab Runner (timestamps/stream)
+// e Dagger plain progress, devolvendo a linha limpa pronta para classificação ancorada (B1).
+func normalizarLinhaTrace(linha string) string {
+	l := strings.TrimRight(linha, "\r")
+	l = reANSI.ReplaceAllString(l, "")
+	l = strings.TrimSpace(l)
+	for {
+		antes := l
+		l = rePrefixoGitLabTS.ReplaceAllString(l, "")
+		l = rePrefixoDaggerLog.ReplaceAllString(l, "")
+		l = strings.TrimSpace(l)
+		if l == antes {
+			break
+		}
+	}
+	return l
+}
+
+// mavenTestsRunPositivo verifica uma linha inteira ancorada de resumo Maven
+// `Tests run: R, Failures: F, Errors: E[, Skipped: S]` exigindo >= 1 teste executado (R > 0, F == 0, E == 0 e R > S).
 func mavenTestsRunPositivo(linha string) bool {
-	mRun := reMavenTestsRun.FindStringSubmatch(linha)
-	if len(mRun) != 2 {
+	m := reMavenLinha.FindStringSubmatch(linha)
+	if len(m) < 4 {
 		return false
 	}
-	run, err := strconv.Atoi(mRun[1])
-	if err != nil || run <= 0 {
+	run, errR := strconv.Atoi(m[1])
+	fail, errF := strconv.Atoi(m[2])
+	errs, errE := strconv.Atoi(m[3])
+	if errR != nil || errF != nil || errE != nil || run <= 0 || fail > 0 || errs > 0 {
 		return false
 	}
-	if mFail := reMavenFailures.FindStringSubmatch(linha); len(mFail) == 2 {
-		if f, err := strconv.Atoi(mFail[1]); err != nil || f > 0 {
-			return false
-		}
-	}
-	if mErr := reMavenErrors.FindStringSubmatch(linha); len(mErr) == 2 {
-		if e, err := strconv.Atoi(mErr[1]); err != nil || e > 0 {
-			return false
-		}
-	}
-	if mSkip := reMavenSkipped.FindStringSubmatch(linha); len(mSkip) == 2 {
-		s, err := strconv.Atoi(mSkip[1])
-		if err != nil || s >= run {
+	if m[4] != "" {
+		skip, errS := strconv.Atoi(m[4])
+		if errS != nil || skip >= run {
 			return false
 		}
 	}
@@ -293,7 +304,7 @@ func AnalisarTraceCheckQuality(trace string) (estado string, evidencia string, e
 
 	var linhasUteis []string
 	for _, linha := range strings.Split(trace, "\n") {
-		l := strings.TrimSpace(reANSI.ReplaceAllString(strings.TrimRight(linha, "\r"), ""))
+		l := normalizarLinhaTrace(linha)
 		if l == "" || reRunnerLine.MatchString(l) || reComandoEco.MatchString(l) {
 			continue
 		}
@@ -308,49 +319,118 @@ func AnalisarTraceCheckQuality(trace string) (estado string, evidencia string, e
 		linhasUteis = append(linhasUteis, l)
 	}
 
-	// Template 1 — Daggerverse orchestrator:
-	// Anúncio `🎯 Targets para quality check: [t1 t2 ...]` exige cobertura de TODOS os alvos
-	// anunciados com linha terminal `✅ [Quality] OK: <alvo>`. Anúncio ou `Verificando:` sozinho nunca vale.
-	var anunciados []string
-	teveAnuncio := false
-	concluidos := map[string]bool{}
-	primeiraOK := ""
-	for _, l := range linhasUteis {
-		if m := reTargetsAnuncio.FindStringSubmatch(l); len(m) == 2 {
-			teveAnuncio = true
-			anunciados = append(anunciados, strings.Fields(strings.TrimSpace(m[1]))...)
-		}
-		if m := reQualityOK.FindStringSubmatch(l); len(m) == 2 {
-			concluidos[m[1]] = true
-			if primeiraOK == "" {
-				primeiraOK = l
-			}
+	// Template 1 — Daggerverse orchestrator com blocos independentes (B2):
+	// Cada anúncio `Targets para quality check: [...]` inicia um bloco independente; o bloco
+	// anterior precisa estar completo antes de abrir outro. Sem anúncio, todo alvo iniciado por
+	// `[Quality] Verificando: <alvo>` deve concluir com `[Quality] OK: <alvo>`.
+	type blocoDagger struct {
+		teveAnuncio bool
+		anunciados  []string
+		anunSet     map[string]bool
+		verificados map[string]bool
+		concluidos  map[string]bool
+		primeiraOK  string
+	}
+	novoBloco := func() blocoDagger {
+		return blocoDagger{
+			anunSet:     map[string]bool{},
+			verificados: map[string]bool{},
+			concluidos:  map[string]bool{},
 		}
 	}
-	if teveAnuncio {
-		if len(anunciados) == 0 {
-			return central.EstadoAceiteInconclusivo, "", &ErroHTTPCI{
-				Contexto: "trace de check-quality",
-				Codigo:   ErrRespostaInvalida,
-				Mensagem: "trace anunciou lista vazia de targets para quality check",
-			}
-		}
-		for _, alvo := range anunciados {
-			if !concluidos[alvo] {
-				return central.EstadoAceiteInconclusivo, "", &ErroHTTPCI{
+	validarBloco := func(b blocoDagger) error {
+		if b.teveAnuncio {
+			if len(b.anunciados) == 0 {
+				return &ErroHTTPCI{
 					Contexto: "trace de check-quality",
 					Codigo:   ErrRespostaInvalida,
-					Mensagem: fmt.Sprintf("trace sem conclusão terminal [Quality] OK para o target anunciado %q", alvo),
+					Mensagem: "bloco Dagger anunciou lista vazia de targets para quality check",
+				}
+			}
+			for _, alvo := range b.anunciados {
+				if !b.concluidos[alvo] {
+					return &ErroHTTPCI{
+						Contexto: "trace de check-quality",
+						Codigo:   ErrRespostaInvalida,
+						Mensagem: fmt.Sprintf("bloco Dagger sem conclusão terminal [Quality] OK para o target anunciado %q", alvo),
+					}
 				}
 			}
 		}
-		return central.EstadoAceiteAceita, resumir([]byte(primeiraOK)), nil
-	}
-	if primeiraOK != "" {
-		return central.EstadoAceiteAceita, resumir([]byte(primeiraOK)), nil
+		for alvo := range b.verificados {
+			if !b.concluidos[alvo] {
+				return &ErroHTTPCI{
+					Contexto: "trace de check-quality",
+					Codigo:   ErrRespostaInvalida,
+					Mensagem: fmt.Sprintf("bloco Dagger iniciou [Quality] Verificando para %q sem conclusão [Quality] OK", alvo),
+				}
+			}
+		}
+		if len(b.concluidos) == 0 {
+			return &ErroHTTPCI{
+				Contexto: "trace de check-quality",
+				Codigo:   ErrRespostaInvalida,
+				Mensagem: "bloco Dagger sem nenhuma conclusão [Quality] OK",
+			}
+		}
+		return nil
 	}
 
-	// Templates 2, 3 e 4 — Conclusão terminal positiva de SonarQube, Maven Surefire/Failsafe, Go, Jest/Vitest/Pytest.
+	teveDagger := false
+	bloco := novoBloco()
+	evidenciaDagger := ""
+	for _, l := range linhasUteis {
+		if m := reTargetsAnuncio.FindStringSubmatch(l); len(m) == 2 {
+			if teveDagger {
+				if err := validarBloco(bloco); err != nil {
+					return central.EstadoAceiteInconclusivo, "", err
+				}
+				bloco = novoBloco()
+			}
+			teveDagger = true
+			bloco.teveAnuncio = true
+			for _, a := range strings.Fields(strings.TrimSpace(m[1])) {
+				bloco.anunciados = append(bloco.anunciados, a)
+				bloco.anunSet[a] = true
+			}
+			continue
+		}
+		if m := reQualityVerif.FindStringSubmatch(l); len(m) == 2 {
+			teveDagger = true
+			if bloco.teveAnuncio && !bloco.anunSet[m[1]] {
+				return central.EstadoAceiteInconclusivo, "", &ErroHTTPCI{
+					Contexto: "trace de check-quality",
+					Codigo:   ErrRespostaInvalida,
+					Mensagem: fmt.Sprintf("bloco Dagger verificou target %q fora da lista anunciada", m[1]),
+				}
+			}
+			bloco.verificados[m[1]] = true
+			continue
+		}
+		if m := reQualityOK.FindStringSubmatch(l); len(m) == 2 {
+			teveDagger = true
+			if bloco.teveAnuncio && !bloco.anunSet[m[1]] {
+				return central.EstadoAceiteInconclusivo, "", &ErroHTTPCI{
+					Contexto: "trace de check-quality",
+					Codigo:   ErrRespostaInvalida,
+					Mensagem: fmt.Sprintf("bloco Dagger concluiu target %q fora da lista anunciada", m[1]),
+				}
+			}
+			bloco.concluidos[m[1]] = true
+			if bloco.primeiraOK == "" {
+				bloco.primeiraOK = l
+			}
+			evidenciaDagger = l
+		}
+	}
+	if teveDagger {
+		if err := validarBloco(bloco); err != nil {
+			return central.EstadoAceiteInconclusivo, "", err
+		}
+		return central.EstadoAceiteAceita, resumir([]byte(evidenciaDagger)), nil
+	}
+
+	// Templates 2, 3 e 4 — Conclusão terminal positiva ancorada na linha inteira (SonarQube, Maven, Go, Jest/Vitest/Pytest).
 	for _, l := range linhasUteis {
 		if mavenTestsRunPositivo(l) {
 			return central.EstadoAceiteAceita, resumir([]byte(l)), nil
@@ -358,7 +438,7 @@ func AnalisarTraceCheckQuality(trace string) (estado string, evidencia string, e
 		if reLinhaNeg.MatchString(l) {
 			continue
 		}
-		if reEvidenciaTerm.MatchString(l) || reEvidenciaGo.MatchString(l) {
+		if reEvidenciaTerm.MatchString(l) || reEvidenciaTestes.MatchString(l) || reEvidenciaGo.MatchString(l) {
 			return central.EstadoAceiteAceita, resumir([]byte(l)), nil
 		}
 	}

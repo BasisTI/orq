@@ -476,6 +476,18 @@ func TestObservadorCICenariosRessalvas96(t *testing.T) {
 				nome:  "go-test-ok",
 				trace: "Running with gitlab-runner\nok  github.com/BasisTI/orq/internal/central 1.2s\nJob succeeded\n",
 			},
+			{
+				nome:  "daggerverse-com-timestamp-gitlab",
+				trace: "2026-12-13T19:00:00.000000Z 00O 🎯 Targets para quality check: [app]\n2026-12-13T19:00:01.000000Z 00O 🔍 [Quality] Verificando: app\n2026-12-13T19:00:02.000000Z 00O ✅ [Quality] OK: app\nJob succeeded\n",
+			},
+			{
+				nome:  "sonar-com-timestamp-gitlab",
+				trace: "2026-12-13T19:00:00.000000Z 00O [INFO] ANALYSIS SUCCESSFUL, you can find the results at: https://sonar.example\nJob succeeded\n",
+			},
+			{
+				nome:  "daggerverse-sem-anuncio-verificando-concluido",
+				trace: "Running with gitlab-runner\n🔍 [Quality] Verificando: app\n✅ [Quality] OK: app\nJob succeeded\n",
+			},
 		}
 		for _, tc := range positivos {
 			est, ev, err := enriquecer.AnalisarTraceCheckQuality(tc.trace)
@@ -505,6 +517,12 @@ func TestObservadorCICenariosRessalvas96(t *testing.T) {
 			{"daggerverse-com-falhou", "Running with gitlab-runner\n🎯 Targets para quality check: [app]\n✅ [Quality] OK: app\n❌ [Quality] Falhou: app: erro\nJob succeeded\n"},
 			{"check-quality-ok-skipped", "Running with gitlab-runner\ncheck-quality: OK (skipped)\nJob succeeded\n"},
 			{"maven-todos-skipped", "Running with gitlab-runner\nTests run: 3, Failures: 0, Errors: 0, Skipped: 3\nJob succeeded\n"},
+			// Regressão B1/B2 (R5): comando com timestamp GitLab, substring livre, blocos incompletos e Verificando sem OK.
+			{"comando-timestamp-grep-quality-ok", "2026-12-13T19:00:00.000000Z 00O $ grep -Fq \"[Quality] OK: app\" quality.log || true\nJob succeeded\n"},
+			{"comando-timestamp-grep-analysis-successful", "2026-12-13T19:00:00.000000Z 00O $ grep -Fq \"ANALYSIS SUCCESSFUL\" quality.log || true\nJob succeeded\n"},
+			{"substring-livre-sem-ancora", "Running with gitlab-runner\nlog auxiliar citando [Quality] OK: app no meio da frase\nJob succeeded\n"},
+			{"daggerverse-dois-blocos-incompletos", "🎯 Targets para quality check: [app api]\n✅ [Quality] OK: app\n🎯 Targets para quality check: [app api]\n✅ [Quality] OK: api\nJob succeeded\n"},
+			{"daggerverse-sem-anuncio-verificando-incompleto", "🔍 [Quality] Verificando: app\n✅ [Quality] OK: app\n🔍 [Quality] Verificando: api\nJob succeeded\n"},
 		}
 		for _, tc := range falsosB2 {
 			est, _, err := enriquecer.AnalisarTraceCheckQuality(tc.trace)
