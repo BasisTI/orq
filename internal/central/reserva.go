@@ -168,14 +168,16 @@ type PedidoReserva struct {
 // PedidoRenovacao renova a validade de uma reserva ativa, opcionalmente vincula o pane_id criado
 // e pode transitar o status da US atomicamente na mesma transação.
 type PedidoRenovacao struct {
-	ID       int64   `json:"id"`
-	Dono     string  `json:"dono"`
-	Geracao  int64   `json:"geracao"`
-	PaneID   *string `json:"pane_id,omitempty"`
-	TTLMS    int64   `json:"ttl_ms,omitempty"`
-	StatusUS *string `json:"status_us,omitempty"`
-	Papel    *string `json:"papel,omitempty"`
-	Rodada   *int    `json:"rodada,omitempty"`
+	ID        int64                `json:"id"`
+	Dono      string               `json:"dono"`
+	Geracao   int64                `json:"geracao"`
+	PaneID    *string              `json:"pane_id,omitempty"`
+	TTLMS     int64                `json:"ttl_ms,omitempty"`
+	StatusUS  *string              `json:"status_us,omitempty"`
+	Papel     *string              `json:"papel,omitempty"`
+	Rodada    *int                 `json:"rodada,omitempty"`
+	Contrato  *ContratoDespacho    `json:"contrato,omitempty"`
+	Observado *IdentidadeObservada `json:"observado,omitempty"`
 }
 
 // PedidoLiberacao libera explicitamente uma reserva ativa, somente quando a capacidade está ociosa.
@@ -1139,8 +1141,12 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 	if p.Rodada != nil && *p.Rodada < 1 {
 		return Reserva{}, uso("rodada precisa ser 1 ou mais", "")
 	}
+	if (p.Contrato != nil) != (p.Observado != nil) {
+		return Reserva{}, uso("contrato e observado devem ser informados juntos na renovação atômica", "")
+	}
 
 	var out Reserva
+	var errDivergencia error
 	err = s.escrever(ctx, func(tx *tx) error {
 		r, err := reservaPorID(ctx, tx, p.ID)
 		if err != nil {
@@ -1202,15 +1208,44 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 		if paneEfetivo == nil {
 			paneEfetivo = r.PaneID
 		}
+		// Conferência atômica na mesma transação quando contrato e identidade são enviados juntos.
+		if p.Contrato != nil && p.Observado != nil {
+			obs := *p.Observado
+			if strings.TrimSpace(obs.PaneID) == "" && paneEfetivo != nil {
+				obs.PaneID = *paneEfetivo
+			}
+			var cicloAtual int
+			if err := tx.QueryRowContext(ctx, `SELECT ciclo FROM us WHERE projeto = ? AND ref = ?`, r.Projeto, r.Ref).Scan(&cicloAtual); err != nil {
+				return err
+			}
+			_, errNeg, errTx := s.conferirDespachoTx(ctx, tx, coord, r.ID, r.Geracao, r.OndaID, r.Projeto, r.Ref, cicloAtual, derefStr(r.PaneID), est.autorizacaoAte, *p.Contrato, obs)
+			if errTx != nil {
+				return errTx
+			}
+			if errNeg != nil {
+				// Retorna nil para commitar a divergência persistida e devolve errNeg fora da transação.
+				errDivergencia = errNeg
+				return nil
+			}
+		}
 		if p.StatusUS != nil {
+			if paneEfetivo == nil || *paneEfetivo == "" {
+				return uso("status_us exige pane_id vinculado na reserva antes de iniciar a execução", "passe pane_id na mesma renovação")
+			}
 			if err := s.verificarBloqueioDivergenciaUS(ctx, tx, r.Projeto, r.Ref); err != nil {
 				return err
 			}
-			if err := s.verificarConferenciaReserva(ctx, tx, r.ID); err != nil {
-				return err
+			errNeg, persistiuDiv, errTx := s.verificarConferenciaReservaTx(ctx, tx, coord, r.ID, r.Geracao, r.OndaID, r.Projeto, r.Ref, *paneEfetivo, p.Papel, p.Rodada)
+			if errTx != nil {
+				return errTx
 			}
-			if paneEfetivo == nil || *paneEfetivo == "" {
-				return uso("status_us exige pane_id vinculado na reserva antes de iniciar a execução", "passe pane_id na mesma renovação")
+			if errNeg != nil {
+				if persistiuDiv {
+					// Commit da invalidação de divergência antes de retornar erro ao chamador.
+					errDivergencia = errNeg
+					return nil
+				}
+				return errNeg
 			}
 			var usEspera *string
 			var usRodada *int
@@ -1290,7 +1325,13 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 		out, err = reservaPorID(ctx, tx, r.ID)
 		return err
 	})
-	return out, err
+	if err != nil {
+		return Reserva{}, err
+	}
+	if errDivergencia != nil {
+		return Reserva{}, errDivergencia
+	}
+	return out, nil
 }
 
 // LiberarReserva libera uma reserva ativa, exigindo dono e geração válidos e comprovando que o

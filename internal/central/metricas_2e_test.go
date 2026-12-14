@@ -393,4 +393,128 @@ func TestMetricas2E_CILegadaMigracaoRollbackEOrigemIncerta(t *testing.T) {
 	if relFinal.Resumo.Lacunas.ObservacoesCISemCicloOrigem != 1 {
 		t.Fatalf("esperava lacuna de origem incerta preservada (1), veio %+v", relFinal.Resumo.Lacunas)
 	}
+
+	// Regressão R3-5 (Desenho A — CI): reobservar EXATAMENTE a mesma pipeline legada da US 145
+	// (us_ciclo IS NULL) no ciclo atual JAMAIS converte origem desconhecida em ciclo atual!
+	if _, err := stFinal.RegistrarObservacaoCI(ctx, ObservacaoCI{
+		Forja:                "github",
+		Instancia:            "github.com",
+		Projeto:              "BasisTI/orq",
+		MRIID:                145,
+		MRURL:                mr145,
+		SHA:                  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		PipelineID:           2,
+		PipelineStatus:       "success",
+		EstadoAceite:         EstadoAceiteAceita,
+		PipelineCriadaEm:     ponteiro("2026-12-13T11:00:00Z"),
+		PipelineFinalizadaEm: ponteiro("2026-12-13T11:01:40Z"),
+	}); err != nil {
+		t.Fatalf("reobservar CI legada 145: %v", err)
+	}
+	relPosReobs, err := stFinal.ConsultarMetricas(ctx, &c, FiltroMetricas{OndaID: o.ID})
+	if err != nil {
+		t.Fatalf("ConsultarMetricas pós-reobservação: %v", err)
+	}
+	if relPosReobs.Resumo.Lacunas.ObservacoesCISemCicloOrigem != 1 {
+		t.Fatalf("reobservação converteu origem desconhecida em ciclo atual: lacunas=%+v ciclos=%+v", relPosReobs.Resumo.Lacunas, relPosReobs.Ciclos)
+	}
+	for _, mc := range relPosReobs.Ciclos {
+		if mc.US == "orq/145" {
+			t.Fatalf("orq/145 com origem incerta não deveria aparecer em Ciclos após reobservação: %+v", mc)
+		}
+	}
+}
+
+// Regressões R3-6 e R3-7 (Desenho A — Métricas):
+//   - Filtro por --modelo seleciona os ciclos onde o modelo atuou e mede TODOS os marcos desses ciclos
+//     (execução Gemini 60s + revisão GPT 180s = 240s, nunca 60s isolado).
+//   - Intervalo aberto (despacho sem relatorio_disponivel) impede CicloCompleto e exclui dos percentis.
+func TestMetricas2E_FiltroModeloMedeCicloInteiroEParesAbertosExcluidos(t *testing.T) {
+	st := novoStore(t)
+	ctx := context.Background()
+
+	c := coord(t, st, "coord-fa", "w1:p1", "orq")
+	o := onda(t, st, c, NovaOnda{
+		Titulo: "onda-desenho-a",
+		Ate:    "mr-pronta",
+		US:     []refs.US{{Projeto: "orq", Ref: 301}, {Projeto: "orq", Ref: 302}},
+	})
+
+	// US 301: execução Gemini 10:00->10:01 (60s), revisão GPT 10:02->10:05 (180s), aprovada e done -> 240s.
+	u301 := refs.US{Projeto: "orq", Ref: 301}
+	for _, ev := range []NovoEventoTelemetria{
+		{Tipo: "despacho", Chave: "301-d", Rodada: ponteiro(1), Papel: ponteiro("implementacao"), Modelo: ponteiro("gemini-4-neon-medium"), OrigemEm: ponteiro("2026-12-14T10:00:00Z")},
+		{Tipo: "relatorio_disponivel", Chave: "301-r", Rodada: ponteiro(1), Papel: ponteiro("implementacao"), Modelo: ponteiro("gemini-4-neon-medium"), OrigemEm: ponteiro("2026-12-14T10:01:00Z")},
+		{Tipo: "revisao_inicio", Chave: "301-ri", Rodada: ponteiro(1), Papel: ponteiro("revisao"), Modelo: ponteiro("gpt-6.3-astra-medium"), OrigemEm: ponteiro("2026-12-14T10:02:00Z")},
+		{Tipo: "revisao_fim", Chave: "301-rf", Rodada: ponteiro(1), Papel: ponteiro("revisao"), Modelo: ponteiro("gpt-6.3-astra-medium"), OrigemEm: ponteiro("2026-12-14T10:05:00Z")},
+	} {
+		if _, err := st.RegistrarTelemetria(ctx, &c, u301, ev); err != nil {
+			t.Fatalf("RegistrarTelemetria 301 %s: %v", ev.Chave, err)
+		}
+	}
+	if _, err := st.RegistrarRevisao(ctx, &c, u301, NovaRevisao{
+		Rodada:    1,
+		Resultado: "aprovada",
+		Modelo:    ponteiro("gpt-6.3-astra-medium"),
+		Achados:   &AchadosRevisao{},
+	}); err != nil {
+		t.Fatalf("RegistrarRevisao 301: %v", err)
+	}
+	if _, _, err := st.AtualizarStatus(ctx, &c, u301, MudancaStatus{Status: "done"}); err != nil {
+		t.Fatalf("301 done: %v", err)
+	}
+
+	// US 302: despacho SEM relatorio_disponivel (par aberto!) + revisão fechada + done -> NÃO pode ser CicloCompleto!
+	u302 := refs.US{Projeto: "orq", Ref: 302}
+	for _, ev := range []NovoEventoTelemetria{
+		{Tipo: "elegivel", Chave: "302-e", OrigemEm: ponteiro("2026-12-14T11:00:00Z")},
+		{Tipo: "despacho", Chave: "302-d", Rodada: ponteiro(1), Papel: ponteiro("implementacao"), Modelo: ponteiro("claude-sonnet-4"), OrigemEm: ponteiro("2026-12-14T11:00:30Z")},
+		{Tipo: "revisao_inicio", Chave: "302-ri", Rodada: ponteiro(1), Papel: ponteiro("revisao"), Modelo: ponteiro("gpt-6.3-astra-medium"), OrigemEm: ponteiro("2026-12-14T11:02:00Z")},
+		{Tipo: "revisao_fim", Chave: "302-rf", Rodada: ponteiro(1), Papel: ponteiro("revisao"), Modelo: ponteiro("gpt-6.3-astra-medium"), OrigemEm: ponteiro("2026-12-14T11:03:00Z")},
+	} {
+		if _, err := st.RegistrarTelemetria(ctx, &c, u302, ev); err != nil {
+			t.Fatalf("RegistrarTelemetria 302 %s: %v", ev.Chave, err)
+		}
+	}
+	if _, err := st.RegistrarRevisao(ctx, &c, u302, NovaRevisao{
+		Rodada:    1,
+		Resultado: "aprovada",
+		Modelo:    ponteiro("gpt-6.3-astra-medium"),
+		Achados:   &AchadosRevisao{},
+	}); err != nil {
+		t.Fatalf("RegistrarRevisao 302: %v", err)
+	}
+	if _, _, err := st.AtualizarStatus(ctx, &c, u302, MudancaStatus{Status: "done"}); err != nil {
+		t.Fatalf("302 done: %v", err)
+	}
+
+	// Sem filtro: apenas US 301 (pares fechados -> 240s) entra em Resumo.Ciclo; US 302 tem DespachosEmAberto=1 e fica fora!
+	relTodos, err := st.ConsultarMetricas(ctx, &c, FiltroMetricas{OndaID: o.ID})
+	if err != nil {
+		t.Fatalf("ConsultarMetricas todos: %v", err)
+	}
+	if relTodos.Resumo.Ciclo.Amostras != 1 || *relTodos.Resumo.Ciclo.P50S != 240 {
+		t.Fatalf("apenas US 301 com pares fechados deveria entrar no ciclo (240s), veio %+v", relTodos.Resumo.Ciclo)
+	}
+	if relTodos.Resumo.Lacunas.CiclosIncompletos != 1 {
+		t.Fatalf("US 302 com despacho aberto deveria constar em CiclosIncompletos=1, veio %+v", relTodos.Resumo.Lacunas)
+	}
+	if relTodos.Ciclos[1].US != "orq/302" || relTodos.Ciclos[1].DespachosEmAberto != 1 || relTodos.Ciclos[1].CicloCompleto {
+		t.Fatalf("US 302 deveria ter DespachosEmAberto=1 e CicloCompleto=false: %+v", relTodos.Ciclos[1])
+	}
+
+	// Com filtro --modelo gemini-4-neon-medium: seleciona o ciclo da US 301 e mede TODOS os marcos (240s, NÃO 60s)!
+	relGemini, err := st.ConsultarMetricas(ctx, &c, FiltroMetricas{OndaID: o.ID, Modelo: "gemini-4-neon-medium"})
+	if err != nil {
+		t.Fatalf("ConsultarMetricas modelo gemini: %v", err)
+	}
+	if len(relGemini.Ciclos) != 1 || relGemini.Ciclos[0].US != "orq/301" {
+		t.Fatalf("filtro por gemini deveria selecionar apenas ciclo da US 301, veio %+v", relGemini.Ciclos)
+	}
+	if !relGemini.Ciclos[0].CicloCompleto || relGemini.Ciclos[0].CicloTotalS == nil || *relGemini.Ciclos[0].CicloTotalS != 240 {
+		t.Fatalf("filtro por modelo deveria medir ciclo inteiro (240s), não fase isolada (60s): %+v", relGemini.Ciclos[0])
+	}
+	if relGemini.Resumo.Ciclo.Amostras != 1 || *relGemini.Resumo.Ciclo.P50S != 240 {
+		t.Fatalf("percentis filtrados por modelo inesperados: %+v", relGemini.Resumo.Ciclo)
+	}
 }

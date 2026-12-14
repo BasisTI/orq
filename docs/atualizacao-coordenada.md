@@ -70,3 +70,9 @@ Os testes automatizados em `internal/api/compat_2e_test.go` e `internal/cli/inte
 - fluxo ponta a ponta com Herdr falso, forja simulada, reservas, conferência com bloqueio real por divergência e métricas.
 
 O ensaio de binários reais (`orq` API 9 ↔ `orq` API 10, incluindo CLI e servidor) é executado em ambiente descartável separado durante a validação da entrega, sem tocar a Central compartilhada.
+
+## Semântica das métricas e do controle de despacho (Desenho A — US #144)
+
+- **Vínculo de despacho:** cada tentativa vincula reserva, geração, pane, ciclo, papel, rodada, contrato e SHA (obrigatório em revisão). A conferência pode ocorrer na mesma transação de `orq reserva renovar --contrato ...`; qualquer divergência de modelo, esforço, harness, família ou pane é persistida (commitada) e invalida confirmações anteriores até nova conferência positiva válida.
+- **Origem histórica de CI:** `(us_projeto, us_ref, us_ciclo, onda_id)` é congelada no `INSERT` (inclusive por trigger para escritores v9 após rollback) e preservada integralmente em `UPDATE`/`ON CONFLICT`, inclusive quando `NULL` (origem incerta permanece lacuna em `observacoes_ci_sem_ciclo_origem`).
+- **Ciclos e percentis (`P50`/`P90`):** filtros por `--modelo` ou `--familia` selecionam os ciclos em que o modelo/família atuou e medem todos os marcos desses ciclos. Apenas ciclos completos — com marco inicial, conclusão comprovada no recorte, sem truncamento em `--de`/`--ate` e sem despachos, revisões ou bloqueios em aberto — entram nos percentis de ciclo; ciclos parciais preservam `caminho_critico_s` e são contabilizados em `lacunas.ciclos_incompletos`.

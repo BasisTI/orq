@@ -84,6 +84,8 @@ type MetricaCiclo struct {
 	CaminhoCriticoS        *int64 `json:"caminho_critico_s"`
 	CicloCompleto          bool   `json:"ciclo_completo"`
 	CicloTotalS            *int64 `json:"ciclo_total_s"`
+	DespachosEmAberto      int    `json:"despachos_em_aberto"`
+	RevisoesEmAberto       int    `json:"revisoes_em_aberto"`
 	BloqueiosEmAberto      int    `json:"bloqueios_em_aberto"`
 }
 
@@ -176,6 +178,15 @@ func parseLimitePeriodo(nome, s string, fimDoDia bool) (string, error) {
 
 // ConsultarMetricas agrega revisões (por modelo, projeto e US/ciclo) e tempos por ciclo com
 // união de intervalos, respeitando o recorte de visibilidade de papéis (US #57).
+//
+// Semântica de filtro por modelo/família (Desenho A — US #144):
+//   - Revisões e agregados PorModelo/PorProjeto/USRodadas refletem as rodadas filtradas pelo modelo/família.
+//   - Para Ciclos e Resumo (P50/P90), o filtro por modelo/família SELECIONA os ciclos em que esse
+//     modelo/família atuou (em revisão ou telemetria) e mede TODOS os marcos desses ciclos, para que
+//     uma fase isolada nunca vire "ciclo completo".
+//   - Percentis P50/P90 de ciclo incluem apenas ciclos completos: com marco inicial, conclusão
+//     comprovada no recorte, sem truncamento nas bordas (--de/--ate) e com todos os pares fechados
+//     (sem despachos, revisões ou bloqueios em aberto).
 func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f FiltroMetricas) (RelatorioMetricas, error) {
 	de, err := parseLimitePeriodo("--de", f.De, false)
 	if err != nil {
@@ -304,6 +315,63 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		}
 
 		// 2. Telemetria (o recorte de dono segue a onda atual da US; t.onda_id é preservado para o filtro histórico).
+		// Quando há filtro por modelo ou família, primeiro seleciona os ciclos onde esse modelo/família
+		// atuou (em revisões ou telemetria) e então carrega TODOS os marcos desses ciclos.
+		var ciclosFiltrados map[chaveCicloMetrica]bool
+		if f.Modelo != "" || f.Familia != "" {
+			ciclosFiltrados = map[chaveCicloMetrica]bool{}
+			for _, r := range out.Revisoes {
+				ciclosFiltrados[chaveCicloMetrica{r.Projeto, r.Ref, r.Ciclo}] = true
+			}
+			var wSel []string
+			var aSel []any
+			if f.Projeto != "" {
+				wSel, aSel = append(wSel, "t.projeto = ?"), append(aSel, f.Projeto)
+			}
+			if de != "" {
+				wSel, aSel = append(wSel, "COALESCE(t.origem_em, t.observado_em) >= ?"), append(aSel, de)
+			}
+			if ate != "" {
+				wSel, aSel = append(wSel, "COALESCE(t.origem_em, t.observado_em) <= ?"), append(aSel, ate)
+			}
+			if f.Modelo != "" {
+				wSel, aSel = append(wSel, "t.modelo = ?"), append(aSel, f.Modelo)
+			}
+			if f.Familia != "" {
+				wSel, aSel = append(wSel, "t.familia = ?"), append(aSel, strings.ToLower(f.Familia))
+			}
+			if f.OndaID != 0 {
+				wSel, aSel = append(wSel, "t.onda_id = ?"), append(aSel, f.OndaID)
+			}
+			if alvoUS != nil {
+				wSel, aSel = append(wSel, "t.projeto = ? AND t.ref = ?"), append(aSel, alvoUS.Projeto, alvoUS.Ref)
+			}
+			qSel := `SELECT DISTINCT t.projeto, t.ref, t.ciclo
+				FROM telemetria_evento t JOIN us u ON u.projeto = t.projeto AND u.ref = t.ref JOIN onda o ON o.id = u.onda_id WHERE 1=1` + filtroDono
+			argsSel := append(append([]any{}, argsDono...), aSel...)
+			if len(wSel) > 0 {
+				qSel += " AND " + strings.Join(wSel, " AND ")
+			}
+			srows, err := tx.QueryContext(ctx, qSel, argsSel...)
+			if err != nil {
+				return err
+			}
+			for srows.Next() {
+				var k chaveCicloMetrica
+				if err := srows.Scan(&k.projeto, &k.ref, &k.ciclo); err != nil {
+					srows.Close()
+					return err
+				}
+				ciclosFiltrados[k] = true
+			}
+			if err := srows.Close(); err != nil {
+				return err
+			}
+			if err := srows.Err(); err != nil {
+				return err
+			}
+		}
+
 		var wTel []string
 		var aTel []any
 		if f.Projeto != "" {
@@ -314,12 +382,6 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		}
 		if ate != "" {
 			wTel, aTel = append(wTel, "COALESCE(t.origem_em, t.observado_em) <= ?"), append(aTel, ate)
-		}
-		if f.Modelo != "" {
-			wTel, aTel = append(wTel, "t.modelo = ?"), append(aTel, f.Modelo)
-		}
-		if f.Familia != "" {
-			wTel, aTel = append(wTel, "t.familia = ?"), append(aTel, strings.ToLower(f.Familia))
 		}
 		if f.OndaID != 0 {
 			wTel, aTel = append(wTel, "t.onda_id = ?"), append(aTel, f.OndaID)
@@ -344,6 +406,9 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			if err != nil {
 				trows.Close()
 				return err
+			}
+			if ciclosFiltrados != nil && !ciclosFiltrados[chaveCicloMetrica{e.Projeto, e.Ref, e.Ciclo}] {
+				continue
 			}
 			telEventos = append(telEventos, e)
 		}
@@ -396,16 +461,6 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		if err != nil {
 			return err
 		}
-		var permitidas map[string]bool
-		if f.Modelo != "" || f.Familia != "" {
-			permitidas = map[string]bool{}
-			for _, r := range out.Revisoes {
-				permitidas[r.US] = true
-			}
-			for _, e := range telEventos {
-				permitidas[e.US] = true
-			}
-		}
 		for ciRows.Next() {
 			var id int64
 			var proj, iniStr, fimStr string
@@ -418,11 +473,13 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			if fimStr == "" {
 				continue
 			}
-			if permitidas != nil && !permitidas[refs.US{Projeto: proj, Ref: ref}.Chave()] {
+			if !cicloNull.Valid || cicloNull.Int64 <= 0 {
+				if ciclosFiltrados == nil {
+					obsCISemCicloOrigem++
+				}
 				continue
 			}
-			if !cicloNull.Valid || cicloNull.Int64 <= 0 {
-				obsCISemCicloOrigem++
+			if ciclosFiltrados != nil && !ciclosFiltrados[chaveCicloMetrica{proj, ref, int(cicloNull.Int64)}] {
 				continue
 			}
 			tIni, err1 := time.Parse(time.RFC3339, iniStr)
@@ -995,11 +1052,13 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 	mc.RespostaS = uniaoIntervalos(ivResp)
 	mc.PosRespostaAteRetomada = uniaoIntervalos(ivPosResp)
 	mc.CaminhoCriticoS = uniaoIntervalos(ivCrit)
+	mc.DespachosEmAberto = len(despachosAbertos)
+	mc.RevisoesEmAberto = len(revAbertas)
 	mc.BloqueiosEmAberto = len(bloqAbertos)
 
 	// Um ciclo só é completo (elegível para percentis de ciclo) quando possui marco inicial
-	// comprovado (elegivel ou despacho), conclusão comprovada (aprovação ou done no ciclo),
-	// caminho crítico mensurado e nenhum bloqueio em aberto.
+	// comprovado (elegivel ou despacho), conclusão comprovada no recorte sem truncamento de bordas,
+	// caminho crítico mensurado e TODOS os pares fechados (sem despachos, revisões ou bloqueios em aberto).
 	temInicio := false
 	for _, x := range lista {
 		if x.e.Tipo == "elegivel" || x.e.Tipo == "despacho" {
@@ -1007,7 +1066,7 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 			break
 		}
 	}
-	if temInicio && concluido && mc.CaminhoCriticoS != nil && mc.BloqueiosEmAberto == 0 {
+	if temInicio && concluido && mc.CaminhoCriticoS != nil && mc.BloqueiosEmAberto == 0 && mc.DespachosEmAberto == 0 && mc.RevisoesEmAberto == 0 {
 		v := *mc.CaminhoCriticoS
 		mc.CicloCompleto = true
 		mc.CicloTotalS = &v

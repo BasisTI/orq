@@ -138,6 +138,13 @@ func TestValidarContratoRevisaoIndependente(t *testing.T) {
 		t.Fatalf("revisor independente deveria ser aceito: %v", err)
 	}
 
+	// Variante R3-3: contrato de revisão SEM SHA é recusado mesmo sem --sha no alvo!
+	cRevSemSHA := cIndep
+	cRevSemSHA.SHA = ""
+	if _, err := central.ValidarContratoDespacho(cRevSemSHA, central.AlvoDespacho{}); output.AsError(err).Code != "contrato_invalido" {
+		t.Fatalf("contrato de revisão sem SHA deveria falhar com contrato_invalido, veio %v", err)
+	}
+
 	// Exceção humana explícita -> permite mesma família.
 	cExcecao := c
 	cExcecao.EscopoAutorizacao = &central.EscopoAutorizacao{Escopo: "mr-pronta", ExcecaoFamilia: true}
@@ -211,6 +218,8 @@ func TestBloqueioRealAposDivergenciaNaCentral(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	agora := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC)
+	st.Now = func() time.Time { return agora }
 
 	coord, err := st.RegistrarCoord(ctx, central.Registro{Nome: "coord-b", Pane: "w1:pb", Projeto: "orq"})
 	if err != nil {
@@ -350,7 +359,8 @@ func TestBloqueioRealAposDivergenciaNaCentral(t *testing.T) {
 		t.Fatalf("RenovarReserva após reconciliação falhou: %v", err)
 	}
 
-	// Variante 1C: após vincular pane w1:p10 na reserva, conferir outro pane falha!
+	// Variante 1C / R3-2: após vincular pane w1:p10 na reserva, conferir outro pane (w1:p99)
+	// falha com divergencia_modelo E PERSISTE a divergência invalidando a confirmação anterior!
 	if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, resv.ID, c, central.IdentidadeObservada{
 		PaneID:  "w1:p99",
 		Harness: "agy",
@@ -359,9 +369,30 @@ func TestBloqueioRealAposDivergenciaNaCentral(t *testing.T) {
 	}); output.AsError(err).Code != "divergencia_modelo" {
 		t.Fatalf("pane diferente do vinculado na reserva deveria falhar com divergencia_modelo, veio %v", err)
 	}
+	// Após divergência de pane, done e aprovação DEVEM ficar bloqueados até reconferir positivamente!
+	if _, _, err := st.AtualizarStatus(ctx, &coord, u, central.MudancaStatus{Status: "done"}); output.AsError(err).Code != "divergencia_modelo" {
+		t.Fatalf("AtualizarStatus(done) após divergência de pane deveria bloquear com divergencia_modelo, veio %v", err)
+	}
+	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+		Rodada:    1,
+		Resultado: "aprovada",
+		Achados:   &central.AchadosRevisao{},
+	}); output.AsError(err).Code != "divergencia_modelo" {
+		t.Fatalf("RegistrarRevisao(aprovada) após divergência de pane deveria bloquear com divergencia_modelo, veio %v", err)
+	}
+	// Reconferir positivamente no pane correto (w1:p10) destrava novamente.
+	if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, resv.ID, c, central.IdentidadeObservada{
+		PaneID:  pane,
+		Harness: "agy",
+		Modelo:  "gemini-4-neon-medium",
+		Esforco: "medium",
+	}); err != nil {
+		t.Fatalf("reconferência positiva no pane correto falhou: %v", err)
+	}
 
-	// Variante 1D (Regressão R2): aprovação de revisão exige rodada e SHA conferidos no contrato de revisão!
-	time.Sleep(10 * time.Millisecond)
+	// Variante 1D / R3-1 e R3-4: transição de revisor com pane diferente do conferido invalida confirmação;
+	// e conferência + transição na mesma transação (RenovarReserva com Contrato+Observado) funciona atomicamente!
+	agora = agora.Add(2 * time.Second)
 	if _, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
 		ID:      resv.ID,
 		Geracao: resv.Geracao,
@@ -369,7 +400,7 @@ func TestBloqueioRealAposDivergenciaNaCentral(t *testing.T) {
 		PaneVerificado: &central.PaneVerificado{
 			PaneID:       pane,
 			Status:       "done",
-			VerificadoEm: time.Now().UTC().Format(time.RFC3339Nano),
+			VerificadoEm: agora.Format(time.RFC3339Nano),
 			Geracao:      resv.Geracao,
 		},
 	}); err != nil {
@@ -403,13 +434,78 @@ func TestBloqueioRealAposDivergenciaNaCentral(t *testing.T) {
 	if _, err := st.RegistrarDespacho(ctx, &coord, resRev.ID, cRev, central.AlvoDespacho{}); err != nil {
 		t.Fatalf("RegistrarDespacho rev2: %v", err)
 	}
+	// Variante R3-1: confere w1:p30 mas tenta renovar/transitar para w1:p31 -> bloqueia e PERSISTE divergência!
 	if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, resRev.ID, cRev, central.IdentidadeObservada{
 		PaneID:  "w1:p30",
 		Harness: "codex",
 		Modelo:  "gpt-6.3-astra-medium",
 		Esforco: "medium",
 	}); err != nil {
-		t.Fatalf("RegistrarConferenciaDespacho rev2: %v", err)
+		t.Fatalf("RegistrarConferenciaDespacho p30: %v", err)
+	}
+	paneP31 := "w1:p31"
+	statusRev := "rev"
+	if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+		ID:       resRev.ID,
+		Geracao:  resRev.Geracao,
+		PaneID:   &paneP31,
+		StatusUS: &statusRev,
+	}); output.AsError(err).Code != "divergencia_modelo" {
+		t.Fatalf("renovar para pane p31 tendo conferido p30 deveria falhar com divergencia_modelo, veio %v", err)
+	}
+	// A divergência de pane foi persistida -> tentar aprovar agora deve falhar com divergencia_modelo!
+	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+		Rodada:    2,
+		SHA:       &sha2,
+		Resultado: "aprovada",
+		Achados:   &central.AchadosRevisao{},
+	}); output.AsError(err).Code != "divergencia_modelo" {
+		t.Fatalf("aprovação após divergência de pane na renovação deveria falhar com divergencia_modelo, veio %v", err)
+	}
+	// Variante R3-4: libera reserva divergente e cria nova reserva de revisão, conferindo e transitando
+	// NA MESMA TRANSAÇÃO via RenovarReserva(Contrato + Observado)!
+	agora = agora.Add(2 * time.Second)
+	if _, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
+		ID:      resRev.ID,
+		Geracao: resRev.Geracao,
+		Motivo:  "pane_divergente",
+		PaneVerificado: &central.PaneVerificado{
+			PaneID:       pane,
+			Status:       "done",
+			VerificadoEm: agora.Format(time.RFC3339Nano),
+			Geracao:      resRev.Geracao,
+		},
+	}); err != nil {
+		t.Fatalf("LiberarReserva rev divergente: %v", err)
+	}
+	resRev2, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+		OndaID:           o.ID,
+		US:               &u,
+		Classe:           central.ClasseRevisor,
+		Papel:            "revisao",
+		ChaveIdempotente: "bloq-rev2-ok",
+	})
+	if err != nil {
+		t.Fatalf("ReservarCapacidade revisor 2: %v", err)
+	}
+	papelRev := "revisao"
+	rodada2 := 2
+	if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+		ID:       resRev2.ID,
+		Geracao:  resRev2.Geracao,
+		PaneID:   &paneP31,
+		StatusUS: &statusRev,
+		Papel:    &papelRev,
+		Rodada:   &rodada2,
+		Contrato: &cRev,
+		Observado: &central.IdentidadeObservada{
+			PaneID:  paneP31,
+			Harness: "codex",
+			Modelo:  "gpt-6.3-astra-medium",
+			Esforco: "medium",
+		},
+	}); err != nil {
+		t.Fatalf("RenovarReserva atômica (conferir + transitar) falhou: %v", err)
 	}
 	// Aprovar R2 com sha1 (SHA errado) deve falhar!
 	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{

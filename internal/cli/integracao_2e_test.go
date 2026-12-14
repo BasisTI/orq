@@ -65,6 +65,7 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 	}
 	ok(t, env, "--coord", "coord-a", "us", "evento", "90", "elegivel", "--chave", "b90-e", "--origem", "2026-12-02T10:00:00Z")
 	ok(t, env, "--coord", "coord-a", "us", "evento", "90", "despacho", "--chave", "b90-d", "--rodada", "1", "--origem", "2026-12-02T10:02:00Z")
+	ok(t, env, "--coord", "coord-a", "us", "evento", "90", "relatorio_disponivel", "--chave", "b90-rel", "--rodada", "1", "--origem", "2026-12-02T10:03:00Z")
 	ok(t, env, "--coord", "coord-a", "us", "evento", "90", "bloqueio", "--chave", "b90-ci1", "--referencia", "ci-90", "--causa", "ci", "--origem", "2026-12-02T10:02:00Z")
 	ok(t, env, "--coord", "coord-a", "us", "evento", "90", "retomada", "--chave", "b90-ci2", "--referencia", "ci-90", "--origem", "2026-12-02T10:05:00Z")
 	ok(t, env, "--coord", "coord-a", "us", "evento", "90", "revisao_inicio", "--chave", "b90-ri", "--rodada", "1", "--origem", "2026-12-02T10:05:00Z")
@@ -171,6 +172,10 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 					return
 				}
 				paneLancado = splitRes.Result.Pane.PaneID
+				if outRun, err := exec.Command(herdrBin, "pane", "run", paneLancado, "--", "agy").CombinedOutput(); err != nil {
+					t.Errorf("herdr pane run falhou: %v: %s", err, string(outRun))
+					return
+				}
 				vencedores = append(vencedores, res)
 				vencedorCrd = coordNome
 			} else {
@@ -180,15 +185,18 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 	}
 	wg.Wait()
 	panesCriadosNoHerdr := len(herdr.estado().Panes) - panesAntes
-	splitsLogados := 0
+	splitsLogados, runsLogados := 0, 0
 	for _, linha := range herdr.log() {
 		if strings.HasPrefix(linha, "pane|split|") {
 			splitsLogados++
 		}
+		if strings.HasPrefix(linha, "pane|run|") {
+			runsLogados++
+		}
 	}
-	if len(vencedores) != 1 || len(codigosPerd) != 1 || codigosPerd[0] != central.CodigoUSJaReservada || panesCriadosNoHerdr != 1 || splitsLogados != 1 || paneLancado == "" {
-		t.Fatalf("disputa entre 2 coordenadores: vencedores=%d perdedores=%v panesCriados=%d splitsLogados=%d pane=%q (esperado 1, [%s], 1, 1)",
-			len(vencedores), codigosPerd, panesCriadosNoHerdr, splitsLogados, paneLancado, central.CodigoUSJaReservada)
+	if len(vencedores) != 1 || len(codigosPerd) != 1 || codigosPerd[0] != central.CodigoUSJaReservada || panesCriadosNoHerdr != 1 || splitsLogados != 1 || runsLogados != 1 || paneLancado == "" {
+		t.Fatalf("disputa entre 2 coordenadores: vencedores=%d perdedores=%v panesCriados=%d splitsLogados=%d runsLogados=%d pane=%q (esperado 1, [%s], 1, 1, 1)",
+			len(vencedores), codigosPerd, panesCriadosNoHerdr, splitsLogados, runsLogados, paneLancado, central.CodigoUSJaReservada)
 	}
 	resUS1 := vencedores[0]
 
@@ -244,6 +252,7 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 	ok(t, env, "--coord", vencedorCrd, "reserva", "renovar", fmt.Sprint(resUS1.ID), "--geracao", fmt.Sprint(resUS1.Geracao), "--pane", paneLancado, "--status", "exec", "--papel", "implementacao", "--rodada", "1")
 	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "elegivel", "--chave", "u1-e", "--origem", "2026-12-14T10:00:00Z")
 	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "despacho", "--chave", "u1-d1", "--rodada", "1", "--papel", "implementacao", "--modelo", "gemini-4-neon-medium", "--origem", "2026-12-14T10:00:30Z")
+	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "relatorio_disponivel", "--chave", "u1-rel1", "--rodada", "1", "--papel", "implementacao", "--modelo", "gemini-4-neon-medium", "--origem", "2026-12-14T10:02:00Z")
 
 	// 3. US 2 independente em paralelo: validada desde o início + troca por cota com fencing.
 	contratoUS2 := contratoUS1
@@ -457,9 +466,8 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 	if err := json.Unmarshal([]byte(ok(t, env, "--coord", vencedorCrd, "reserva", "criar", ondaIDStr, "--us", "1", "--classe", "revisor", "--papel", "revisao", "--chave", "k-us1-rev2")), &resRevR2); err != nil {
 		t.Fatalf("reserva revisor R2: %v", err)
 	}
-	ok(t, env, "--coord", vencedorCrd, "despacho", "validar", "--contrato", pRevR2, "--reserva", fmt.Sprint(resRevR2.ID), "--papel", "revisao", "--rodada", "2", "--sha", sha2)
-	ok(t, env, "--coord", vencedorCrd, "despacho", "conferir", "--contrato", pRevR2, "--reserva", fmt.Sprint(resRevR2.ID), "--harness", "codex", "--modelo", "gpt-6.3-astra-medium", "--esforco", "medium", "--pane", "w1:p31")
-	ok(t, env, "--coord", vencedorCrd, "reserva", "renovar", fmt.Sprint(resRevR2.ID), "--geracao", fmt.Sprint(resRevR2.Geracao), "--pane", "w1:p31", "--status", "rev", "--papel", "revisao", "--rodada", "2")
+	// Conferência + transição atômica na mesma transação via `reserva renovar --contrato ...` (Desenho A)!
+	ok(t, env, "--coord", vencedorCrd, "reserva", "renovar", fmt.Sprint(resRevR2.ID), "--geracao", fmt.Sprint(resRevR2.Geracao), "--pane", "w1:p31", "--status", "rev", "--papel", "revisao", "--rodada", "2", "--contrato", pRevR2, "--harness", "codex", "--modelo", "gpt-6.3-astra-medium", "--esforco", "medium")
 	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "revisao_inicio", "--chave", "u1-ri2", "--rodada", "2", "--origem", "2026-12-14T10:05:00Z")
 	// Regressão R2 (aprovação no SHA errado): com contrato R2 conferido no sha2, aprovar R2 no sha1 falha!
 	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "2", "--resultado", "aprovada", "--sha", sha1, "--modelo", "gpt-6.3-astra-medium", "--achados", "0")); code != "contrato_divergente" {
@@ -504,8 +512,8 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 	if !compOut.Comparacao.RecorteCompativel {
 		t.Fatalf("ondas com mesmo limite mr-pronta deveriam ser compatíveis: %+v", compOut.Comparacao)
 	}
-	if compOut.Atual.Resumo.Ciclo.Amostras != 1 || *compOut.Atual.Resumo.Ciclo.P50S != 225 {
-		t.Fatalf("apenas US 1 completa deveria entrar nos percentis de ciclo (n=1, 225s), veio %+v", compOut.Atual.Resumo.Ciclo)
+	if compOut.Atual.Resumo.Ciclo.Amostras != 1 || *compOut.Atual.Resumo.Ciclo.P50S != 315 {
+		t.Fatalf("apenas US 1 completa com pares fechados deveria entrar nos percentis de ciclo (n=1, 315s), veio %+v", compOut.Atual.Resumo.Ciclo)
 	}
 	if compOut.Atual.Resumo.Lacunas.CiclosIncompletos != 1 {
 		t.Fatalf("US 2 parcial deveria constar em lacunas.ciclos_incompletos=1, veio %+v", compOut.Atual.Resumo.Lacunas)

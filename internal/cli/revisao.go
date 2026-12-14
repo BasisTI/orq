@@ -187,7 +187,11 @@ func (a *App) metricasCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "metricas",
 		Short: "Consulta achados por modelo/projeto/período, rodadas até aprovação, espera de CI, P50/P90 e lacunas",
-		Args:  cobra.NoArgs,
+		Long: "Consulta revisões e tempos por ciclo usando união de intervalos (sem dupla contagem de esperas sobrepostas). " +
+			"Filtros por --modelo ou --familia selecionam os ciclos em que o modelo/família atuou e medem todos os marcos " +
+			"desses ciclos. Os percentis P50/P90 de ciclo incluem apenas ciclos completos (com marco inicial, conclusão " +
+			"comprovada no recorte, sem truncamento em --de/--ate e com todos os pares de despacho, revisão e bloqueio fechados).",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 			st, err := a.store(ctx)

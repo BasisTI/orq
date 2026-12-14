@@ -933,11 +933,7 @@ func (s *Store) registrarObservacaoCITx(ctx context.Context, tx *tx, donoID stri
 			ultimo_erro_mensagem = excluded.ultimo_erro_mensagem,
 			ultimo_erro_http = excluded.ultimo_erro_http,
 			ultimo_erro_em = excluded.ultimo_erro_em,
-			atualizada_em = excluded.atualizada_em,
-			us_projeto = COALESCE(ci_observacao.us_projeto, excluded.us_projeto),
-			us_ref = COALESCE(ci_observacao.us_ref, excluded.us_ref),
-			us_ciclo = COALESCE(ci_observacao.us_ciclo, excluded.us_ciclo),
-			onda_id = COALESCE(ci_observacao.onda_id, excluded.onda_id)
+			atualizada_em = excluded.atualizada_em
 		RETURNING id`,
 		donoID, maquinaID, obs.Forja, obs.Instancia, obs.Projeto, nullStr(obs.ProjectID), obs.MRIID, obs.MRURL, obs.SHA, obs.PipelineID,
 		nullStr(obs.PipelineSource), obs.PipelineStatus, nullStr(obs.PipelineURL), obs.EstadoAceite,
