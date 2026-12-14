@@ -674,7 +674,9 @@ func TestBloqueioRealAposDivergenciaNaCentral(t *testing.T) {
 	if err != nil {
 		t.Fatalf("criar reserva rev3: %v", err)
 	}
-	if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, resRev3.ID, cRev, central.IdentidadeObservada{
+	cRev3 := cRev
+	cRev3.Rodada = 3
+	if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, resRev3.ID, cRev3, central.IdentidadeObservada{
 		PaneID:  paneP31,
 		Harness: "codex",
 		Modelo:  "gpt-6.3-astra-medium",
@@ -693,7 +695,7 @@ func TestBloqueioRealAposDivergenciaNaCentral(t *testing.T) {
 		t.Fatalf("done após divergência em renovar sem StatusUS deveria bloquear, veio %v", err)
 	}
 	// Reconferir positivamente em w1:p31 e vincular w1:p31 destrava; depois tentar trocar pane já vinculado preserva reserva_fencing.
-	if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, resRev3.ID, cRev, central.IdentidadeObservada{
+	if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, resRev3.ID, cRev3, central.IdentidadeObservada{
 		PaneID:  paneP31,
 		Harness: "codex",
 		Modelo:  "gpt-6.3-astra-medium",
@@ -1248,5 +1250,297 @@ func TestVinculoTentativaR7DuasOrdensHistoricoEChamadaCombinada(t *testing.T) {
 	})
 	if err != nil || !alt || usDone.Status != "done" {
 		t.Fatalf("chamada combinada done com reserva/geração vigentes (atualizando própria R2 após gen3 liberada) deveria passar: us=%+v alt=%v err=%v", usDone, alt, err)
+	}
+}
+
+func TestIsolamentoTentativaR8CombinadoHistoricoLegadoELeitura(t *testing.T) {
+	ctx := context.Background()
+	st, err := central.Open(ctx, pgteste.Novo(t))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	agora := time.Date(2026, 12, 14, 17, 0, 0, 0, time.UTC)
+	st.Now = func() time.Time { return agora }
+
+	coord, err := st.RegistrarCoord(ctx, central.Registro{Nome: "coord-r8", Pane: "w1:p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatalf("RegistrarCoord: %v", err)
+	}
+	u1 := refs.US{Projeto: "orq", Ref: 161} // Ordem 1: antiga 5/3 p31 -> vigente 6/4 p32
+	u2 := refs.US{Projeto: "orq", Ref: 162} // Ordem 2: vigente 6/4 p32 -> antiga 5/3 p31 -> repetição 6/4 p32
+	u3 := refs.US{Projeto: "orq", Ref: 163} // Concorrência 5/3 + 6/4 + histórico R1 + pane diferente + correção histórica
+	u4 := refs.US{Projeto: "orq", Ref: 164} // Divergência real da própria tentativa vigente + falhou exige nova rodada
+	u5 := refs.US{Projeto: "orq", Ref: 165} // Legado sem controle 2E: done com --pane funciona
+	o, err := st.CriarOnda(ctx, coord, central.NovaOnda{
+		Nome: "onda-r8", Titulo: "Isolamento R8", Ate: "mr-pronta", Ordem: "livre",
+		US: []refs.US{u1, u2, u3, u4, u5},
+	})
+	if err != nil {
+		t.Fatalf("CriarOnda: %v", err)
+	}
+
+	sha1 := "1111111111111111111111111111111111111111"
+	sha2 := "2222222222222222222222222222222222222222"
+	famExec := "gemini"
+	papelRev := "revisao"
+	statusRev := "rev"
+	paneP30 := "w1:p30"
+	paneP31 := "w1:p31"
+	paneP32 := "w1:p32"
+	paneP99 := "w1:p99"
+	rod1 := 1
+	rod2 := 2
+	rod3 := 3
+	causaCI := "ci"
+
+	novoContratoRev := func(u refs.US, rod int, sha string) central.ContratoDespacho {
+		c := contratoImplementacaoValido()
+		c.Onda = fmt.Sprint(o.ID)
+		c.US = u.Chave()
+		c.Papel = "revisao"
+		c.Rodada = rod
+		c.SHA = sha
+		c.ExecutorFamilia = &famExec
+		c.Escolhido = &central.ModeloContrato{
+			Alias: "revisor-padrao", Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium", Familia: "gpt",
+		}
+		return c
+	}
+	prepararAntigaEVigente := func(u refs.US, pref string) (central.Reserva, central.Reserva) {
+		t.Helper()
+		c2 := novoContratoRev(u, 2, sha2)
+		ant, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+			OndaID: o.ID, US: &u, Classe: central.ClasseRevisor, Papel: "revisao", ChaveIdempotente: pref + "-ant",
+		})
+		if err != nil {
+			t.Fatalf("reservar ant %s: %v", pref, err)
+		}
+		if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+			ID: ant.ID, Geracao: ant.Geracao, PaneID: &paneP31, StatusUS: &statusRev, Papel: &papelRev, Rodada: &rod2,
+			Contrato: &c2, Observado: &central.IdentidadeObservada{PaneID: paneP31, Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium"},
+		}); err != nil {
+			t.Fatalf("renovar ant %s: %v", pref, err)
+		}
+		agora = agora.Add(2 * time.Second)
+		if _, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
+			ID: ant.ID, Geracao: ant.Geracao, Motivo: "sem_resultado",
+			PaneVerificado: &central.PaneVerificado{PaneID: paneP31, Status: "done", VerificadoEm: agora.Format(time.RFC3339Nano), Geracao: ant.Geracao},
+		}); err != nil {
+			t.Fatalf("liberar ant %s: %v", pref, err)
+		}
+		vig, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+			OndaID: o.ID, US: &u, Classe: central.ClasseRevisor, Papel: "revisao", ChaveIdempotente: pref + "-vig",
+		})
+		if err != nil {
+			t.Fatalf("reservar vig %s: %v", pref, err)
+		}
+		if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+			ID: vig.ID, Geracao: vig.Geracao, PaneID: &paneP32, StatusUS: &statusRev, Papel: &papelRev, Rodada: &rod2,
+			Contrato: &c2, Observado: &central.IdentidadeObservada{PaneID: paneP32, Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium"},
+		}); err != nil {
+			t.Fatalf("renovar vig %s: %v", pref, err)
+		}
+		return ant, vig
+	}
+
+	// 1. Ordem 1: entrega combinada obsoleta (antiga com paneP31) ANTES da vigente (paneP32)
+	// retorna tentativa_encerrada SEM invalidar a vigente; vigente conclui e leituras US vs Métricas batem!
+	ant1, vig1 := prepararAntigaEVigente(u1, "u1")
+	if _, _, err := st.AtualizarStatus(ctx, &coord, u1, central.MudancaStatus{
+		Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+		ReservaID: &ant1.ID, Geracao: &ant1.Geracao, Pane: &paneP31,
+	}); output.AsError(err).Code != "tentativa_encerrada" {
+		t.Fatalf("Ordem 1: done obsoleto com pane antigo deveria falhar com tentativa_encerrada, veio %v", err)
+	}
+	us1Done, alt1, err := st.AtualizarStatus(ctx, &coord, u1, central.MudancaStatus{
+		Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+		ReservaID: &vig1.ID, Geracao: &vig1.Geracao, Pane: &paneP32,
+	})
+	if err != nil || !alt1 || us1Done.Status != "done" {
+		t.Fatalf("Ordem 1: done vigente após rejeição da antiga deveria passar: us=%+v alt=%v err=%v", us1Done, alt1, err)
+	}
+	// Menor 3: leitura coerente de reserva_id/geracao entre US.Revisoes e ConsultarMetricas!
+	if len(us1Done.Revisoes) != 1 || us1Done.Revisoes[0].ReservaID == nil || *us1Done.Revisoes[0].ReservaID != vig1.ID ||
+		us1Done.Revisoes[0].Geracao == nil || *us1Done.Revisoes[0].Geracao != vig1.Geracao {
+		t.Fatalf("Menor 3: US.Revisoes deveria trazer reserva=%d geracao=%d, veio %+v", vig1.ID, vig1.Geracao, us1Done.Revisoes)
+	}
+	met1, err := st.ConsultarMetricas(ctx, &coord, central.FiltroMetricas{US: &u1})
+	if err != nil || len(met1.Revisoes) != 1 || met1.Revisoes[0].ReservaID == nil || *met1.Revisoes[0].ReservaID != vig1.ID ||
+		met1.Revisoes[0].Geracao == nil || *met1.Revisoes[0].Geracao != vig1.Geracao {
+		t.Fatalf("Menor 3: ConsultarMetricas deveria coincidir com US.Revisoes (%d/%d), veio %+v err=%v", vig1.ID, vig1.Geracao, met1.Revisoes, err)
+	}
+
+	// 2. Ordem 2: vigente conclui primeiro -> obsoleta com paneP31 falha com tentativa_encerrada ->
+	// repetição vigente retorna alterada=false sem divergência!
+	ant2, vig2 := prepararAntigaEVigente(u2, "u2")
+	if _, alt, err := st.AtualizarStatus(ctx, &coord, u2, central.MudancaStatus{
+		Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+		ReservaID: &vig2.ID, Geracao: &vig2.Geracao, Pane: &paneP32,
+	}); err != nil || !alt {
+		t.Fatalf("Ordem 2: done vigente falhou: alt=%v err=%v", alt, err)
+	}
+	if _, _, err := st.AtualizarStatus(ctx, &coord, u2, central.MudancaStatus{
+		Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+		ReservaID: &ant2.ID, Geracao: &ant2.Geracao, Pane: &paneP31,
+	}); output.AsError(err).Code != "tentativa_encerrada" {
+		t.Fatalf("Ordem 2: done obsoleto após done vigente deveria falhar com tentativa_encerrada, veio %v", err)
+	}
+	if _, alt, err := st.AtualizarStatus(ctx, &coord, u2, central.MudancaStatus{
+		Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+		ReservaID: &vig2.ID, Geracao: &vig2.Geracao, Pane: &paneP32,
+	}); err != nil || alt {
+		t.Fatalf("Ordem 2: repetição vigente deveria retornar alterada=false sem erro, veio alt=%v err=%v", alt, err)
+	}
+
+	// 3. Concorrência 5/3 + 6/4 + repetição histórica R1 + limite pane diferente + Menor 1 (correção histórica preserva produtor)!
+	c3R1 := novoContratoRev(u3, 1, sha1)
+	res3R1, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+		OndaID: o.ID, US: &u3, Classe: central.ClasseRevisor, Papel: "revisao", ChaveIdempotente: "u3-r1",
+	})
+	if err != nil {
+		t.Fatalf("reservar u3 R1: %v", err)
+	}
+	if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+		ID: res3R1.ID, Geracao: res3R1.Geracao, PaneID: &paneP30, StatusUS: &statusRev, Papel: &papelRev, Rodada: &rod1,
+		Contrato: &c3R1, Observado: &central.IdentidadeObservada{PaneID: paneP30, Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium"},
+	}); err != nil {
+		t.Fatalf("renovar u3 R1: %v", err)
+	}
+	if _, err := st.RegistrarRevisao(ctx, &coord, u3, central.NovaRevisao{
+		Rodada: 1, ReservaID: &res3R1.ID, Geracao: &res3R1.Geracao, Pane: &paneP30,
+		SHA: &sha1, Resultado: "devolvida", CausaRetorno: &causaCI, Achados: &central.AchadosRevisao{Bloqueante: 1},
+	}); err != nil {
+		t.Fatalf("registrar u3 R1: %v", err)
+	}
+	agora = agora.Add(2 * time.Second)
+	if _, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
+		ID: res3R1.ID, Geracao: res3R1.Geracao, Motivo: "devolvida_r1",
+		PaneVerificado: &central.PaneVerificado{PaneID: paneP30, Status: "done", VerificadoEm: agora.Format(time.RFC3339Nano), Geracao: res3R1.Geracao},
+	}); err != nil {
+		t.Fatalf("liberar u3 R1: %v", err)
+	}
+	ant3, vig3 := prepararAntigaEVigente(u3, "u3")
+
+	var errAnt3, errVig3, errHist3 error
+	var altVig3 bool
+	var repHist3 central.ResultadoRegistroRevisao
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		_, _, errAnt3 = st.AtualizarStatus(ctx, &coord, u3, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			ReservaID: &ant3.ID, Geracao: &ant3.Geracao, Pane: &paneP31,
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		_, altVig3, errVig3 = st.AtualizarStatus(ctx, &coord, u3, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			ReservaID: &vig3.ID, Geracao: &vig3.Geracao, Pane: &paneP32,
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		repHist3, errHist3 = st.RegistrarRevisao(ctx, &coord, u3, central.NovaRevisao{
+			Rodada: 1, ReservaID: &res3R1.ID, Geracao: &res3R1.Geracao, Pane: &paneP30,
+			SHA: &sha1, Resultado: "devolvida", CausaRetorno: &causaCI, Achados: &central.AchadosRevisao{Bloqueante: 1},
+		})
+	}()
+	wg.Wait()
+	if output.AsError(errAnt3).Code != "tentativa_encerrada" {
+		t.Fatalf("Concorrência: antiga deveria falhar com tentativa_encerrada, veio %v", errAnt3)
+	}
+	if errVig3 != nil || !altVig3 {
+		t.Fatalf("Concorrência: vigente deveria concluir com alterada=true, veio alt=%v err=%v", altVig3, errVig3)
+	}
+	if errHist3 != nil || repHist3.Criada || repHist3.Atualizada {
+		t.Fatalf("Concorrência: repetição histórica R1 deveria ser idempotente, veio %+v err=%v", repHist3, errHist3)
+	}
+	// Repetição histórica R1 com pane DIFERENTE (w1:p99) NÃO é aceita como idempotente!
+	if _, err := st.RegistrarRevisao(ctx, &coord, u3, central.NovaRevisao{
+		Rodada: 1, ReservaID: &res3R1.ID, Geracao: &res3R1.Geracao, Pane: &paneP99,
+		SHA: &sha1, Resultado: "devolvida", CausaRetorno: &causaCI, Achados: &central.AchadosRevisao{Bloqueante: 1},
+	}); output.AsError(err).Code != "tentativa_encerrada" {
+		t.Fatalf("repetição histórica R1 com pane diferente deveria falhar com tentativa_encerrada, veio %v", err)
+	}
+	// Menor 1: correção histórica de R1 tentando trocar produtor para vig3 é RECUSADA; sem trocar produtor preserva res3R1!
+	if _, err := st.RegistrarRevisao(ctx, &coord, u3, central.NovaRevisao{
+		Rodada: 1, ReservaID: &vig3.ID, Geracao: &vig3.Geracao,
+		SHA: &sha1, Resultado: "devolvida", CausaRetorno: &causaCI, Achados: &central.AchadosRevisao{Menor: 1},
+		CorrigirHistorico: true,
+	}); output.AsError(err).Code != "uso" {
+		t.Fatalf("Menor 1: --corrigir-historico trocando produtor de R1 por R2 deveria falhar com uso, veio %v", err)
+	}
+	corr3, err := st.RegistrarRevisao(ctx, &coord, u3, central.NovaRevisao{
+		Rodada: 1, SHA: &sha1, Resultado: "devolvida", CausaRetorno: &causaCI, Achados: &central.AchadosRevisao{Menor: 1},
+		CorrigirHistorico: true,
+	})
+	if err != nil || !corr3.Atualizada || corr3.Revisao.ReservaID == nil || *corr3.Revisao.ReservaID != res3R1.ID ||
+		corr3.Revisao.Geracao == nil || *corr3.Revisao.Geracao != res3R1.Geracao {
+		t.Fatalf("Menor 1: correção histórica deveria preservar produtor original (%d/%d), veio %+v err=%v", res3R1.ID, res3R1.Geracao, corr3, err)
+	}
+
+	// 4. Divergência real da PRÓPRIA tentativa vigente continua sendo persistida; e após `falhou`
+	// em R2, abrir nova tentativa na mesma R2 é antecipadamente bloqueado com rodada_ja_decidida!
+	_, vig4 := prepararAntigaEVigente(u4, "u4")
+	if _, _, err := st.AtualizarStatus(ctx, &coord, u4, central.MudancaStatus{
+		Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+		ReservaID: &vig4.ID, Geracao: &vig4.Geracao, Pane: &paneP99,
+	}); output.AsError(err).Code != "divergencia_modelo" {
+		t.Fatalf("divergência real da própria tentativa vigente deveria falhar com divergencia_modelo, veio %v", err)
+	}
+	// Reconferir positivamente, registrar falhou e liberar -> nova reserva na mesma R2 falha no despacho com rodada_ja_decidida!
+	c4R2 := novoContratoRev(u4, 2, sha2)
+	if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, vig4.ID, c4R2, central.IdentidadeObservada{
+		PaneID: paneP32, Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium",
+	}); err != nil {
+		t.Fatalf("reconferir vig4: %v", err)
+	}
+	if _, err := st.RegistrarRevisao(ctx, &coord, u4, central.NovaRevisao{
+		Rodada: 2, ReservaID: &vig4.ID, Geracao: &vig4.Geracao, Pane: &paneP32,
+		SHA: &sha2, Resultado: "falhou",
+	}); err != nil {
+		t.Fatalf("registrar falhou na R2: %v", err)
+	}
+	agora = agora.Add(2 * time.Second)
+	if _, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
+		ID: vig4.ID, Geracao: vig4.Geracao, Motivo: "falhou_r2",
+		PaneVerificado: &central.PaneVerificado{PaneID: paneP32, Status: "done", VerificadoEm: agora.Format(time.RFC3339Nano), Geracao: vig4.Geracao},
+	}); err != nil {
+		t.Fatalf("liberar vig4 após falhou: %v", err)
+	}
+	res4Sub, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+		OndaID: o.ID, US: &u4, Classe: central.ClasseRevisor, Papel: "revisao", ChaveIdempotente: "u4-sub",
+	})
+	if err != nil {
+		t.Fatalf("reservar substituta u4: %v", err)
+	}
+	if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+		ID: res4Sub.ID, Geracao: res4Sub.Geracao, PaneID: &paneP32, StatusUS: &statusRev, Papel: &papelRev, Rodada: &rod2,
+		Contrato: &c4R2, Observado: &central.IdentidadeObservada{PaneID: paneP32, Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium"},
+	}); output.AsError(err).Code != "rodada_ja_decidida" {
+		t.Fatalf("despachar substituta na mesma R2 após falhou deveria falhar com rodada_ja_decidida, veio %v", err)
+	}
+	// Abrir R3 passa!
+	c4R3 := novoContratoRev(u4, 3, sha2)
+	if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+		ID: res4Sub.ID, Geracao: res4Sub.Geracao, PaneID: &paneP32, StatusUS: &statusRev, Papel: &papelRev, Rodada: &rod3,
+		Contrato: &c4R3, Observado: &central.IdentidadeObservada{PaneID: paneP32, Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium"},
+	}); err != nil {
+		t.Fatalf("despachar substituta na nova rodada R3 após falhou deveria passar: %v", err)
+	}
+
+	// 5. Menor 2: compatibilidade de `done` legado com `--pane` sem controle 2E nem reserva!
+	if _, _, err := st.AtualizarStatus(ctx, &coord, u5, central.MudancaStatus{
+		Status: "rev", Pane: &paneP31, Papel: &papelRev, Rodada: &rod1,
+	}); err != nil {
+		t.Fatalf("legado rev com pane: %v", err)
+	}
+	if u5Done, alt, err := st.AtualizarStatus(ctx, &coord, u5, central.MudancaStatus{
+		Status: "done", Pane: &paneP31, Rodada: &rod1, SHA: &sha1, Achados: &central.AchadosRevisao{},
+	}); err != nil || !alt || u5Done.Status != "done" {
+		t.Fatalf("Menor 2: done legado com --pane sem controle 2E deveria passar, veio us=%+v alt=%v err=%v", u5Done, alt, err)
 	}
 }

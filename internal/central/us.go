@@ -48,7 +48,7 @@ type US struct {
 	Spec *SpecUS `json:"spec"`
 }
 
-func carregarUS(ctx context.Context, q querier, clause string, args ...any) ([]US, error) {
+func (s *Store) carregarUS(ctx context.Context, q querier, clause string, args ...any) ([]US, error) {
 	rows, err := q.QueryContext(ctx, `SELECT projeto, ref, onda_id, posicao, status, ciclo, pane_id, papel, rodada, modelo, esforco, modelo_executor, esforco_executor, modelo_revisor, esforco_revisor, espera_motivo, atualizado_em FROM us `+clause+` ORDER BY onda_id, posicao`, args...)
 	if err != nil {
 		return nil, err
@@ -97,7 +97,7 @@ func carregarUS(ctx context.Context, q querier, clause string, args ...any) ([]U
 		if u.Pendencias, err = carregarPendencias(ctx, q, `WHERE p.projeto = ? AND p.ref = ?`, u.Projeto, u.Ref); err != nil {
 			return nil, err
 		}
-		if u.Revisoes, err = carregarRevisoesUS(ctx, q, u.Projeto, u.Ref); err != nil {
+		if u.Revisoes, err = s.carregarRevisoesUS(ctx, q, u.Projeto, u.Ref); err != nil {
 			return nil, err
 		}
 		if u.Telemetria, err = carregarTelemetriaUS(ctx, q, u.Projeto, u.Ref); err != nil {
@@ -365,7 +365,7 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if efEsforco == nil {
 			efEsforco = baseEsf
 		}
-		errNeg, persistiuDiv, errTx := s.validarIdentidadeStatusUSTx(ctx, tx, coord, alvo.Projeto, alvo.Ref, atual.Ciclo, m.Status, efPane, efPapel, efRodada, efModelo, efEsforco)
+		errNeg, persistiuDiv, errTx := s.validarIdentidadeStatusUSTx(ctx, tx, coord, alvo.Projeto, alvo.Ref, atual.Ciclo, m.Status, m.ReservaID, m.Geracao, efPane, efPapel, efRodada, efModelo, efEsforco)
 		if errTx != nil {
 			return errTx
 		}
@@ -505,7 +505,7 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 func (s *Store) verUS(ctx context.Context, u refs.US) (US, error) {
 	var x US
 	err := s.ler(ctx, func(tx *tx) error {
-		us, err := carregarUS(ctx, tx, `WHERE projeto = ? AND ref = ?`, u.Projeto, u.Ref)
+		us, err := s.carregarUS(ctx, tx, `WHERE projeto = ? AND ref = ?`, u.Projeto, u.Ref)
 		if err != nil {
 			return err
 		}

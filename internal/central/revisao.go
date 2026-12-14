@@ -383,6 +383,18 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 		if n.ReservaID == nil && n.Geracao == nil && n.Pane != nil && strings.TrimSpace(*n.Pane) != "" {
 			mesmaTentativa = false
 		}
+		if mesmaTentativa && n.Pane != nil && strings.TrimSpace(*n.Pane) != "" && existente.ReservaID != nil && s.ultima >= 24 {
+			var paneProd sql.NullString
+			errPn := tx.QueryRowContext(ctx, `
+				SELECT COALESCE(NULLIF(dc.pane_observado, ''), r.pane_id)
+				FROM reserva r
+				LEFT JOIN despacho_controle dc ON dc.reserva_id = r.id
+				WHERE r.id = ?`, *existente.ReservaID).Scan(&paneProd)
+			if errPn == nil && paneProd.Valid && strings.TrimSpace(paneProd.String) != "" &&
+				strings.TrimSpace(*n.Pane) != strings.TrimSpace(paneProd.String) {
+				mesmaTentativa = false
+			}
+		}
 		if mesmaTentativa {
 			return ResultadoRegistroRevisao{Revisao: existente, Criada: false, Atualizada: false}, nil
 		}
@@ -395,8 +407,9 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 		}
 	}
 	if n.CorrigirHistorico {
-		// Correção histórica explícita só pode alterar um registro histórico já existente e encerrado.
-		if err := s.verificarCorrecaoHistoricaRevisao(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada, achou); err != nil {
+		// Correção histórica explícita só pode alterar um registro histórico já existente e encerrado,
+		// preservando o produtor original (reserva_id/geracao).
+		if err := s.verificarCorrecaoHistoricaRevisao(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada, achou, existente, n.ReservaID, n.Geracao); err != nil {
 			return ResultadoRegistroRevisao{}, err
 		}
 	} else {
@@ -422,7 +435,7 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 			informados = true
 			b, se, me = n.Achados.Bloqueante, n.Achados.Serio, n.Achados.Menor
 		}
-		if s.ultima >= 24 {
+		if s.ultima >= 24 && !n.CorrigirHistorico {
 			if _, err := tx.ExecContext(ctx, `UPDATE revisao_rodada
 				SET sha = ?, resultado = ?, modelo = ?, esforco = ?, familia = ?,
 				    achados_informados = ?, achados_bloqueante = ?, achados_serio = ?, achados_menor = ?,
@@ -550,8 +563,8 @@ func (s *Store) lerRevisaoRodada(ctx context.Context, q querier, projeto string,
 	return r, true, nil
 }
 
-func carregarRevisoesUS(ctx context.Context, q querier, projeto string, ref int) ([]RevisaoRodada, error) {
-	rows, err := q.QueryContext(ctx, `SELECT `+colsRevisaoSQL(false, "")+` FROM revisao_rodada WHERE projeto = ? AND ref = ? ORDER BY ciclo, rodada, id`, projeto, ref)
+func (s *Store) carregarRevisoesUS(ctx context.Context, q querier, projeto string, ref int) ([]RevisaoRodada, error) {
+	rows, err := q.QueryContext(ctx, `SELECT `+s.colsRevisaoSQL("")+` FROM revisao_rodada WHERE projeto = ? AND ref = ? ORDER BY ciclo, rodada, id`, projeto, ref)
 	if err != nil {
 		return nil, err
 	}

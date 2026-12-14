@@ -568,6 +568,10 @@ func (s *Store) RegistrarDespacho(ctx context.Context, coord *Coordenador, reser
 			return errExist
 		}
 
+		if err := s.verificarRodadaDisponivelParaDespachoTx(ctx, tx, projeto, ref, cicloAtual, val.Papel, val.Rodada, reservaID); err != nil {
+			return err
+		}
+
 		agora := s.agora()
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO despacho_controle (
@@ -632,6 +636,10 @@ func (s *Store) conferirDespachoTx(
 		AteOnda: ateOnda,
 	})
 	if err != nil {
+		return ResultadoConferenciaModelo{}, nil, err
+	}
+
+	if err := s.verificarRodadaDisponivelParaDespachoTx(ctx, tx, projeto, ref, cicloAtual, val.Papel, val.Rodada, reservaID); err != nil {
 		return ResultadoConferenciaModelo{}, nil, err
 	}
 
@@ -919,13 +927,58 @@ func validarIdentidadeEfetivaControle(
 	return modelo, esforco, familia, nil
 }
 
+// verificarRodadaDisponivelParaDespachoTx antecipa, no momento do despacho/conferência de revisão,
+// que uma rodada já decidida (ex.: após falhou, devolvida, bloqueada ou aprovada por outra reserva)
+// não pode ser reutilizada por nova tentativa — exigindo abertura da próxima rodada.
+func (s *Store) verificarRodadaDisponivelParaDespachoTx(ctx context.Context, q querier, projeto string, ref, ciclo int, papel string, rodada int, reservaID int64) error {
+	if s.ultima < 24 || papel != "revisao" || rodada < 1 {
+		return nil
+	}
+	var (
+		resultado string
+		prodResID sql.NullInt64
+	)
+	err := q.QueryRowContext(ctx, `
+		SELECT resultado, reserva_id
+		FROM revisao_rodada
+		WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ?`,
+		projeto, ref, ciclo, rodada).Scan(&resultado, &prodResID)
+	if semLinha(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if prodResID.Valid && prodResID.Int64 == reservaID {
+		return nil
+	}
+	return erroContrato(
+		"rodada_ja_decidida",
+		fmt.Sprintf("rodada %d de %s/%d (ciclo %d) já possui resultado %q registrado pela tentativa anterior; abra a rodada %d para nova tentativa", rodada, projeto, ref, ciclo, resultado, rodada+1),
+		fmt.Sprintf("incremente --rodada para %d ao despachar nova revisão após %s", rodada+1, resultado),
+	)
+}
+
 // verificarCorrecaoHistoricaRevisao garante que --corrigir-historico só altere uma rodada
-// histórica já existente e encerrada, nunca criando aprovação/registro em tentativa ativa.
-func (s *Store) verificarCorrecaoHistoricaRevisao(ctx context.Context, q querier, projeto string, ref, ciclo, rodada int, achou bool) error {
+// histórica já existente e encerrada, preservando o produtor original (nunca cria aprovação em
+// tentativa ativa nem troca a reserva/geração produtora do registro histórico).
+func (s *Store) verificarCorrecaoHistoricaRevisao(ctx context.Context, q querier, projeto string, ref, ciclo, rodada int, achou bool, existente RevisaoRodada, reservaID, geracao *int64) error {
 	if !achou {
 		return uso(
 			fmt.Sprintf("--corrigir-historico só pode alterar uma rodada histórica já registrada e encerrada (%s/%d c%d r%d ainda não existe)", projeto, ref, ciclo, rodada),
 			"remova --corrigir-historico para registrar uma nova rodada",
+		)
+	}
+	if reservaID != nil && existente.ReservaID != nil && *reservaID != *existente.ReservaID {
+		return uso(
+			fmt.Sprintf("--corrigir-historico não pode alterar a reserva produtora da rodada %d (original %d, informado %d)", rodada, *existente.ReservaID, *reservaID),
+			"omita --reserva ou informe a reserva produtora original ao corrigir o conteúdo histórico",
+		)
+	}
+	if geracao != nil && existente.Geracao != nil && *geracao != *existente.Geracao {
+		return uso(
+			fmt.Sprintf("--corrigir-historico não pode alterar a geração produtora da rodada %d (original %d, informado %d)", rodada, *existente.Geracao, *geracao),
+			"omita --geracao ou informe a geração produtora original ao corrigir o conteúdo histórico",
 		)
 	}
 	if s.ultima < 24 {
@@ -954,7 +1007,8 @@ func (s *Store) verificarCorrecaoHistoricaRevisao(ctx context.Context, q querier
 
 // verificarTentativaAtivaNaoDivergente impede que uma entrega carregando reserva/geração/pane de
 // outra tentativa (ex.: geração antiga em corrida concorrente) seja aceita como idempotente quando
-// já existe outra reserva ativa de revisão para a US.
+// já existe outra reserva ativa de revisão para a US. Em US legada sem controle 2E, pane isolado
+// não é tratado como identificador de tentativa.
 func (s *Store) verificarTentativaAtivaNaoDivergente(
 	ctx context.Context,
 	q querier,
@@ -966,7 +1020,8 @@ func (s *Store) verificarTentativaAtivaNaoDivergente(
 	if s.ultima < 24 {
 		return nil
 	}
-	if reservaID == nil && geracao == nil && (pane == nil || strings.TrimSpace(*pane) == "") {
+	temID := reservaID != nil || geracao != nil
+	if !temID && (pane == nil || strings.TrimSpace(*pane) == "") {
 		return nil
 	}
 	var (
@@ -1043,7 +1098,7 @@ func (s *Store) verificarEntregaRevisao(
 		)`, projeto, ref, ciclo).Scan(&temControleRev); err != nil {
 		return modelo, esforco, familia, err
 	}
-	temIdTentativa := reservaID != nil || geracao != nil || (pane != nil && strings.TrimSpace(*pane) != "")
+	temIdTentativa := reservaID != nil || geracao != nil
 	if !temControleRev && !temIdTentativa {
 		return modelo, esforco, familia, nil
 	}
@@ -1354,10 +1409,10 @@ func (s *Store) verificarConferenciaReservaTx(
 }
 
 // validarIdentidadeStatusUSTx garante que `orq us status` (para status != wait, inclusive done)
-// não altere a identidade efetiva (pane, modelo, esforço, papel, rodada) para valores incompatíveis
-// com a reserva ativa conferida da US (ou, em done após liberação, com o último controle conferido
-// do ciclo). Em caso de divergência de pane/modelo/esforço em reserva ativa, invalida e persiste a
-// divergência na transação (retornando persistiuDivergencia = true para commit).
+// confira PRIMEIRO a identidade da tentativa produtora (reserva_id/geracao, se informados) antes
+// de comparar pane/modelo/esforço ou gravar divergência na tentativa vigente. Assim, uma entrega
+// obsoleta (ex.: 5/3 com pane antigo) é recusada com tentativa_encerrada sem invalidar 6/4,
+// preservando a gravação de divergência quando a incompatibilidade parte da própria tentativa vigente.
 func (s *Store) validarIdentidadeStatusUSTx(
 	ctx context.Context,
 	tx *tx,
@@ -1365,6 +1420,7 @@ func (s *Store) validarIdentidadeStatusUSTx(
 	projeto string,
 	ref, ciclo int,
 	statusDestino string,
+	reservaID, geracao *int64,
 	paneEfetivo, papelEfetivo *string,
 	rodadaEfetiva *int,
 	modeloEfetivo, esforcoEfetivo *string,
@@ -1383,6 +1439,33 @@ func (s *Store) validarIdentidadeStatusUSTx(
 	if err == nil {
 		ativa = true
 	} else if semLinha(err) {
+		// Se o chamador identificou explicitamente uma tentativa (reserva/geração) mas não há
+		// reserva ativa correspondente, recusa como tentativa_encerrada antes de qualquer comparação.
+		if reservaID != nil || geracao != nil {
+			var resAtivaID, resAtivaGen int64
+			errAt := tx.QueryRowContext(ctx, `
+				SELECT id, geracao
+				FROM reserva
+				WHERE projeto = ? AND ref = ? AND estado = ?
+				ORDER BY id DESC LIMIT 1`, projeto, ref, ReservaAtiva).Scan(&resAtivaID, &resAtivaGen)
+			if semLinha(errAt) {
+				return erroContrato(
+					"tentativa_encerrada",
+					fmt.Sprintf("não há reserva ativa para %s/%d correspondente à tentativa informada", projeto, ref),
+					"descarte a entrega da tentativa encerrada",
+				), false, nil
+			}
+			if errAt != nil {
+				return nil, false, errAt
+			}
+			if (reservaID != nil && *reservaID != resAtivaID) || (geracao != nil && *geracao != resAtivaGen) {
+				return erroContrato(
+					"tentativa_encerrada",
+					fmt.Sprintf("entrega da tentativa (%d/%d) não corresponde à reserva ativa (%d/%d)", derefInt64(reservaID), derefInt64(geracao), resAtivaID, resAtivaGen),
+					"descarte a entrega da tentativa anterior e aguarde a tentativa vigente",
+				), false, nil
+			}
+		}
 		if statusDestino != "done" {
 			return nil, false, nil
 		}
@@ -1400,6 +1483,24 @@ func (s *Store) validarIdentidadeStatusUSTx(
 	} else {
 		return nil, false, err
 	}
+
+	// Conferir PRIMEIRO a tentativa produtora informada antes de comparar pane/modelo/esforço ou
+	// persistir divergência na tentativa ativa (evita que 5/3 com pane antigo invalide 6/4!).
+	if reservaID != nil && *reservaID != resID {
+		return erroContrato(
+			"tentativa_encerrada",
+			fmt.Sprintf("entrega da reserva %d não corresponde à reserva ativa %d", *reservaID, resID),
+			"descarte a entrega da tentativa anterior e aguarde a tentativa vigente",
+		), false, nil
+	}
+	if geracao != nil && *geracao != resGen {
+		return erroContrato(
+			"tentativa_encerrada",
+			fmt.Sprintf("entrega da geração %d não corresponde à geração ativa %d da reserva %d", *geracao, resGen, resID),
+			"descarte a entrega da geração anterior e aguarde a tentativa vigente",
+		), false, nil
+	}
+
 	dc, err := lerControleDespachoTx(ctx, tx, resID)
 	if err != nil {
 		return nil, false, err
@@ -1433,4 +1534,11 @@ func (s *Store) validarIdentidadeStatusUSTx(
 		return erroContrato("contrato_divergente", fmt.Sprintf("rodada %d em us status (%s) diverge da rodada conferida %d na reserva %d", *rodadaEfetiva, statusDestino, dc.Rodada, resID), "use a rodada do contrato conferido"), false, nil
 	}
 	return nil, false, nil
+}
+
+func derefInt64(p *int64) int64 {
+	if p == nil {
+		return 0
+	}
+	return *p
 }

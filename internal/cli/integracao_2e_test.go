@@ -524,6 +524,16 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 		t.Fatalf("chamada combinada us status done sem --reserva/--geracao deveria falhar com tentativa_obrigatoria, veio %q", code)
 	}
 
+	// Regressão R8 (Bloqueante CLI/RPC): entrega combinada obsoleta (resRevR1 com pane antigo w1:p30)
+	// falha com tentativa_encerrada SEM invalidar resRevR2 (w1:p31)!
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "status", "1", "done", "--rodada", "2", "--sha", sha2, "--achados", "0", "--reserva", fmt.Sprint(resRevR1.ID), "--geracao", fmt.Sprint(resRevR1.Geracao), "--pane", "w1:p30")); code != "tentativa_encerrada" {
+		t.Fatalf("done combinado com tentativa obsoleta e pane antigo deveria falhar com tentativa_encerrada, veio %q", code)
+	}
+	// Regressão R8 (Menor 1 CLI/RPC): --corrigir-historico em R1 não pode trocar produtor para resRevR2!
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "1", "--resultado", "devolvida", "--sha", sha1, "--causa-retorno", "ci", "--achados", "menor=1", "--reserva", fmt.Sprint(resRevR2.ID), "--geracao", fmt.Sprint(resRevR2.Geracao), "--corrigir-historico")); code != "uso" {
+		t.Fatalf("--corrigir-historico tentando trocar produtor de R1 por R2 deveria falhar com uso, veio %q", code)
+	}
+
 	ok(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "2", "--reserva", fmt.Sprint(resRevR2.ID), "--geracao", fmt.Sprint(resRevR2.Geracao), "--pane", "w1:p31", "--resultado", "aprovada", "--sha", sha2, "--modelo", "gpt-6.3-astra-medium", "--achados", "0")
 	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "revisao_fim", "--chave", "u1-rf2", "--rodada", "2", "--origem", "2026-12-14T10:06:00Z")
 
