@@ -63,6 +63,7 @@ Caso a versão nova precise ser revertida após a virada:
    - Conferir que `GET /api/v1/versao` e `orq version` reportam a mesma `api.Versao`.
    - Conferir que `orq snapshot` e `orq diario` preservam integralmente os eventos gravados antes e durante a janela (nenhum evento apagado).
    - Validar uma escrita legada autorizada na versão revertida (ex.: criar reserva, atualizar status ou registrar revisão legada sem vínculo 2E) e confirmar que tentativas de alteração em rodadas controladas (`reserva_id IS NOT NULL`) são bloqueadas pela barreira.
+   - **Diagnóstico esperado na v9 (M1):** ao bater na barreira `revisao_rodada_proteger_controlada_trg`, o binário anterior (v9) reporta erro interno/genérico cuja causa inclui `SQLSTATE P0001` (`rodada controlada (reserva_id=...) protegida contra escrita de versão anterior sem vínculo de tentativa`), confirmando que a linha controlada e o diário permaneceram intactos.
    - Ao retornar para v10, conferir conteúdo (`resultado`, `sha`, `achados`) e produtor (`reserva_id`, `geracao`) das rodadas controladas em `orq snapshot` e `orq metricas`.
 
 ## Verificação em ambiente descartável

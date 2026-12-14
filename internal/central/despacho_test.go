@@ -2637,3 +2637,317 @@ func TestBloqueantesR11ProvaEscopoCicloWaitEDevolucao(t *testing.T) {
 		}
 	})
 }
+
+// TestBloqueantesR12HerancaTentativaRenovacaoEtapasELegado cobre B1, B2 e S1 do parecer R11:
+//   - B1: devolução anterior (R1 medium / modelo A) NÃO contamina esforço ou modelo omitidos na
+//     tentativa seguinte (R2 high / modelo B), em entrega direta e combinada (done/exec), mantendo
+//     bloqueio de divergência real quando valor explícito contradiz a tentativa atual;
+//   - B2: renovação em etapas (despacho conferir -> reserva renovar com rodada 1 + P31) retorna
+//     contrato_divergente SEM gravar divergência, permitindo 2 P32 em seguida e mantendo divergência
+//     legítima em 2 P31;
+//   - S1: devolução legada sem controle 2E preserva Executor (Gemini/Claude) e autoria da revisão (GPT).
+func TestBloqueantesR12HerancaTentativaRenovacaoEtapasELegado(t *testing.T) {
+	ctx := context.Background()
+	sha1 := "1111111111111111111111111111111111111111"
+	sha2 := "2222222222222222222222222222222222222222"
+	famExec := "gemini"
+	papelRev := "revisao"
+	statusRev := "rev"
+	paneP1 := "w1:p1"
+	paneP2 := "w1:p2"
+	paneP3 := "w1:p3"
+	paneP31 := "w1:p31"
+	paneP32 := "w1:p32"
+	modGem := "gemini-4-neon-medium"
+	modClaude := "claude-fable-5-2"
+	modGPT1 := "gpt-6.3-astra-medium"
+	modGPT2 := "gpt-6.3-astra-high"
+	esfMed := "medium"
+	esfHigh := "high"
+	esfLow := "low"
+	rod1 := 1
+	rod2 := 2
+	causaCI := "ci"
+	causaCod := "codigo"
+
+	novoStore := func(t *testing.T) (*central.Store, *sql.DB, central.Coordenador, int64, refs.US, func(time.Duration)) {
+		t.Helper()
+		dsn := pgteste.Novo(t)
+		st, err := central.Open(ctx, dsn)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		db, err := sql.Open("pgx", dsn)
+		if err != nil {
+			t.Fatalf("sql.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		agora := time.Date(2026, 12, 14, 19, 30, 0, 0, time.UTC)
+		st.Now = func() time.Time { return agora }
+		coord, err := st.RegistrarCoord(ctx, central.Registro{Nome: "coord-r12", Pane: "w1:p0", Projeto: "orq"})
+		if err != nil {
+			t.Fatalf("RegistrarCoord: %v", err)
+		}
+		u := refs.US{Projeto: "orq", Ref: 170}
+		o, err := st.CriarOnda(ctx, coord, central.NovaOnda{
+			Nome: "onda-r12", Titulo: "R12", Ate: "mr-pronta", Ordem: "livre", US: []refs.US{u},
+		})
+		if err != nil {
+			t.Fatalf("CriarOnda: %v", err)
+		}
+		return st, db, coord, o.ID, u, func(d time.Duration) { agora = agora.Add(d) }
+	}
+
+	novoContratoRev := func(ondaID int64, u refs.US, rod int, sha, mod, esf string) central.ContratoDespacho {
+		c := contratoImplementacaoValido()
+		c.Onda = fmt.Sprint(ondaID)
+		c.US = u.Chave()
+		c.Papel = "revisao"
+		c.Rodada = rod
+		c.SHA = sha
+		c.ExecutorFamilia = &famExec
+		c.Escolhido = &central.ModeloContrato{
+			Alias: "revisor-padrao", Harness: "codex", Modelo: mod, Esforco: esf, Familia: "gpt",
+		}
+		return c
+	}
+
+	// B1: R1 devolve com (modGPT1, medium) -> R2 confere com (modGPT2 ou modGPT1, high).
+	// Entregas de R2 omitindo modelo/esforço (direta, done combinado e exec combinado) DEVEM herdar da
+	// tentativa atual (R2), nunca da R1! Valor explícito errado (low) continua gerando divergência real.
+	prepararR1DevolvidaER2Conferida := func(t *testing.T, modR2, esfR2 string) (*central.Store, *sql.DB, central.Coordenador, int64, refs.US, central.Reserva) {
+		t.Helper()
+		st, db, coord, oID, u, avancar := novoStore(t)
+		res1, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+			OndaID: oID, US: &u, Classe: central.ClasseRevisor, Papel: "revisao", ChaveIdempotente: "r12-1",
+		})
+		if err != nil {
+			t.Fatalf("reservar R1: %v", err)
+		}
+		c1 := novoContratoRev(oID, u, 1, sha1, modGPT1, esfMed)
+		if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+			ID: res1.ID, Geracao: res1.Geracao, PaneID: &paneP31, StatusUS: &statusRev, Papel: &papelRev, Rodada: &rod1,
+			Contrato: &c1, Observado: &central.IdentidadeObservada{PaneID: paneP31, Harness: "codex", Modelo: modGPT1, Esforco: esfMed},
+		}); err != nil {
+			t.Fatalf("renovar R1: %v", err)
+		}
+		if _, alt, err := st.AtualizarStatus(ctx, &coord, u, central.MudancaStatus{
+			Status: "exec", Rodada: &rod1, SHA: &sha1, CausaRetorno: &causaCI,
+			Modelo: &modGPT1, Esforco: &esfMed, ReservaID: &res1.ID, Geracao: &res1.Geracao,
+		}); err != nil || !alt {
+			t.Fatalf("devolver R1: alt=%v err=%v", alt, err)
+		}
+		avancar(2 * time.Second)
+		if _, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
+			ID: res1.ID, Geracao: res1.Geracao, Motivo: "devolvida",
+			PaneVerificado: &central.PaneVerificado{PaneID: paneP31, Status: "done", VerificadoEm: st.Now().Format(time.RFC3339Nano), Geracao: res1.Geracao},
+		}); err != nil {
+			t.Fatalf("liberar R1: %v", err)
+		}
+		res2, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+			OndaID: oID, US: &u, Classe: central.ClasseRevisor, Papel: "revisao", ChaveIdempotente: "r12-2",
+		})
+		if err != nil {
+			t.Fatalf("reservar R2: %v", err)
+		}
+		c2 := novoContratoRev(oID, u, 2, sha2, modR2, esfR2)
+		if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+			ID: res2.ID, Geracao: res2.Geracao, PaneID: &paneP32, StatusUS: &statusRev, Papel: &papelRev, Rodada: &rod2,
+			Contrato: &c2, Observado: &central.IdentidadeObservada{PaneID: paneP32, Harness: "codex", Modelo: modR2, Esforco: esfR2},
+		}); err != nil {
+			t.Fatalf("renovar R2: %v", err)
+		}
+		return st, db, coord, oID, u, res2
+	}
+
+	t.Run("B1_duas_rodadas_troca_esforco_e_modelo", func(t *testing.T) {
+		// 1. Done combinado omitindo modelo/esforço após troca de esforço (medium -> high) e de modelo (modGPT1 -> modGPT2)
+		st, _, coord, _, u, res2 := prepararR1DevolvidaER2Conferida(t, modGPT2, esfHigh)
+		uDone, alt, err := st.AtualizarStatus(ctx, &coord, u, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			ReservaID: &res2.ID, Geracao: &res2.Geracao, Pane: &paneP32,
+		})
+		if err != nil || !alt || uDone.Status != "done" {
+			t.Fatalf("B1 done combinado omitindo modelo/esforço deveria herdar da tentativa R2 (%s/%s): us=%+v alt=%v err=%v", modGPT2, esfHigh, uDone, alt, err)
+		}
+		if len(uDone.Revisoes) != 2 || uDone.Revisoes[1].Esforco == nil || *uDone.Revisoes[1].Esforco != esfHigh ||
+			uDone.Revisoes[1].Modelo == nil || *uDone.Revisoes[1].Modelo != modGPT2 {
+			t.Fatalf("B1 revisão R2 deveria gravar %s/%s, veio %+v", modGPT2, esfHigh, uDone.Revisoes)
+		}
+
+		// 2. Revisão direta omitindo modelo/esforço (aprovada e devolvida) + controle positivo de divergência explícita
+		stDir, _, coordDir, _, uDir, res2Dir := prepararR1DevolvidaER2Conferida(t, modGPT2, esfHigh)
+		revDir, err := stDir.RegistrarRevisao(ctx, &coordDir, uDir, central.NovaRevisao{
+			Rodada: 2, ReservaID: &res2Dir.ID, Geracao: &res2Dir.Geracao, Pane: &paneP32,
+			SHA: &sha2, Resultado: "aprovada", Achados: &central.AchadosRevisao{},
+		})
+		if err != nil || !revDir.Criada || revDir.Revisao.Esforco == nil || *revDir.Revisao.Esforco != esfHigh ||
+			revDir.Revisao.Modelo == nil || *revDir.Revisao.Modelo != modGPT2 {
+			t.Fatalf("B1 revisão direta aprovada omitindo modelo/esforço deveria gravar %s/%s, veio %+v err=%v", modGPT2, esfHigh, revDir, err)
+		}
+		stDirDev, _, coordDirDev, _, uDirDev, res2DirDev := prepararR1DevolvidaER2Conferida(t, modGPT2, esfHigh)
+		revDirDev, err := stDirDev.RegistrarRevisao(ctx, &coordDirDev, uDirDev, central.NovaRevisao{
+			Rodada: 2, ReservaID: &res2DirDev.ID, Geracao: &res2DirDev.Geracao, Pane: &paneP32,
+			SHA: &sha2, Resultado: "devolvida", CausaRetorno: &causaCI, Achados: &central.AchadosRevisao{Bloqueante: 1},
+		})
+		if err != nil || !revDirDev.Criada || revDirDev.Revisao.Esforco == nil || *revDirDev.Revisao.Esforco != esfHigh ||
+			revDirDev.Revisao.Modelo == nil || *revDirDev.Revisao.Modelo != modGPT2 {
+			t.Fatalf("B1 revisão direta devolvida omitindo modelo/esforço deveria gravar %s/%s, veio %+v err=%v", modGPT2, esfHigh, revDirDev, err)
+		}
+		stDirDiv, _, coordDirDiv, _, uDirDiv, res2DirDiv := prepararR1DevolvidaER2Conferida(t, modGPT2, esfHigh)
+		if _, err := stDirDiv.RegistrarRevisao(ctx, &coordDirDiv, uDirDiv, central.NovaRevisao{
+			Rodada: 2, ReservaID: &res2DirDiv.ID, Geracao: &res2DirDiv.Geracao, Pane: &paneP32,
+			SHA: &sha2, Resultado: "aprovada", Achados: &central.AchadosRevisao{}, Modelo: &modGPT1,
+		}); err == nil || output.AsError(err).Code != "divergencia_modelo" {
+			t.Fatalf("B1 controle positivo direto: modelo explícito antigo (%s) contra R2 (%s) deveria falhar com divergencia_modelo, veio %v", modGPT1, modGPT2, err)
+		}
+
+		// 3. Exec combinado omitindo modelo/esforço + done combinado com modelo/esforço explícitos válidos
+		stExec, _, coordExec, _, uExec, res2Exec := prepararR1DevolvidaER2Conferida(t, modGPT2, esfHigh)
+		uEx, alt, err := stExec.AtualizarStatus(ctx, &coordExec, uExec, central.MudancaStatus{
+			Status: "exec", Rodada: &rod2, SHA: &sha2, CausaRetorno: &causaCI,
+			Achados:   &central.AchadosRevisao{Bloqueante: 1},
+			ReservaID: &res2Exec.ID, Geracao: &res2Exec.Geracao, Pane: &paneP32,
+		})
+		if err != nil || !alt || uEx.Status != "exec" {
+			t.Fatalf("B1 exec combinado omitindo modelo/esforço deveria herdar %s/%s da R2: us=%+v alt=%v err=%v", modGPT2, esfHigh, uEx, alt, err)
+		}
+		if len(uEx.Revisoes) != 2 || uEx.Revisoes[1].Esforco == nil || *uEx.Revisoes[1].Esforco != esfHigh ||
+			uEx.Revisoes[1].Modelo == nil || *uEx.Revisoes[1].Modelo != modGPT2 {
+			t.Fatalf("B1 exec combinado R2 deveria gravar %s/%s, veio %+v", modGPT2, esfHigh, uEx.Revisoes)
+		}
+		stExp, _, coordExp, _, uExp, res2Exp := prepararR1DevolvidaER2Conferida(t, modGPT2, esfHigh)
+		if uOk, alt, err := stExp.AtualizarStatus(ctx, &coordExp, uExp, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			Modelo: &modGPT2, Esforco: &esfHigh, ReservaID: &res2Exp.ID, Geracao: &res2Exp.Geracao, Pane: &paneP32,
+		}); err != nil || !alt || uOk.Status != "done" {
+			t.Fatalf("B1 done combinado com campos explícitos corretos da R2 deveria passar: us=%+v alt=%v err=%v", uOk, alt, err)
+		}
+
+		// 4. Controle positivo: esforço explícito divergente (low) e modelo explícito divergente (R1) na R2 CONTINUAM falhando com divergencia_modelo!
+		stDiv, _, coordDiv, _, uDiv, res2Div := prepararR1DevolvidaER2Conferida(t, modGPT2, esfHigh)
+		if _, _, err := stDiv.AtualizarStatus(ctx, &coordDiv, uDiv, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			Esforco: &esfLow, ReservaID: &res2Div.ID, Geracao: &res2Div.Geracao, Pane: &paneP32,
+		}); err == nil || output.AsError(err).Code != "divergencia_modelo" {
+			t.Fatalf("B1 controle positivo: esforço explícito low contra R2 high deveria falhar com divergencia_modelo, veio %v", err)
+		}
+		stDivMod, _, coordDivMod, _, uDivMod, res2DivMod := prepararR1DevolvidaER2Conferida(t, modGPT2, esfHigh)
+		if _, _, err := stDivMod.AtualizarStatus(ctx, &coordDivMod, uDivMod, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			Modelo: &modGPT1, ReservaID: &res2DivMod.ID, Geracao: &res2DivMod.Geracao, Pane: &paneP32,
+		}); err == nil || output.AsError(err).Code != "divergencia_modelo" {
+			t.Fatalf("B1 controle positivo: modelo explícito antigo (%s) contra R2 (%s) deveria falhar com divergencia_modelo, veio %v", modGPT1, modGPT2, err)
+		}
+	})
+
+	// B2: renovação em etapas (despacho conferir -> reserva renovar com rodada 1 + P31) retorna
+	// contrato_divergente SEM gravar divergência; 2 P32 passa em seguida; 2 P31 grava divergência legítima!
+	t.Run("B2_renovacao_em_etapas_valida_escopo_antes_de_pane", func(t *testing.T) {
+		st, db, coord, oID, u, _ := novoStore(t)
+		res, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+			OndaID: oID, US: &u, Classe: central.ClasseRevisor, Papel: "revisao", ChaveIdempotente: "r12-b2",
+		})
+		if err != nil {
+			t.Fatalf("reservar B2: %v", err)
+		}
+		c2 := novoContratoRev(oID, u, 2, sha2, modGPT1, esfMed)
+		if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, res.ID, c2, central.IdentidadeObservada{
+			PaneID: paneP32, Harness: "codex", Modelo: modGPT1, Esforco: esfMed,
+		}); err != nil {
+			t.Fatalf("conferir B2: %v", err)
+		}
+		// 1 P31 (com status e sem status) e papel errado + P31 -> contrato_divergente SEM gravar divergência!
+		papelImpl := "implementacao"
+		if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+			ID: res.ID, Geracao: res.Geracao, StatusUS: &statusRev, Papel: &papelRev, Rodada: &rod1, PaneID: &paneP31,
+		}); err == nil || output.AsError(err).Code != "contrato_divergente" {
+			t.Fatalf("B2 (1 P31 com status) deveria falhar com contrato_divergente, veio %v", err)
+		}
+		if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+			ID: res.ID, Geracao: res.Geracao, Papel: &papelRev, Rodada: &rod1, PaneID: &paneP31,
+		}); err == nil || output.AsError(err).Code != "contrato_divergente" {
+			t.Fatalf("B2 (1 P31 sem status) deveria falhar com contrato_divergente, veio %v", err)
+		}
+		if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+			ID: res.ID, Geracao: res.Geracao, Papel: &papelImpl, Rodada: &rod2, PaneID: &paneP31,
+		}); err == nil || output.AsError(err).Code != "contrato_divergente" {
+			t.Fatalf("B2 (papel implementacao + P31 sem status) deveria falhar com contrato_divergente, veio %v", err)
+		}
+		var div bool
+		_ = db.QueryRowContext(ctx, `SELECT divergencia FROM despacho_controle WHERE reserva_id = $1`, res.ID).Scan(&div)
+		if div {
+			t.Fatalf("B2: 1 P31 NÃO deveria persistir divergencia=true!")
+		}
+		// 2 P32 em seguida DEVE passar!
+		if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+			ID: res.ID, Geracao: res.Geracao, StatusUS: &statusRev, Papel: &papelRev, Rodada: &rod2, PaneID: &paneP32,
+		}); err != nil {
+			t.Fatalf("B2 (2 P32 após 1 P31) deveria passar: %v", err)
+		}
+		// Controle positivo: em banco novo, 2 P31 (rodada correta, pane divergente) DEVE gravar divergência!
+		st2, db2, coord2, oID2, u2, _ := novoStore(t)
+		res2, _ := st2.ReservarCapacidade(ctx, &coord2, central.PedidoReserva{
+			OndaID: oID2, US: &u2, Classe: central.ClasseRevisor, Papel: "revisao", ChaveIdempotente: "r12-b2-pos",
+		})
+		c2b := novoContratoRev(oID2, u2, 2, sha2, modGPT1, esfMed)
+		_, _ = st2.RegistrarConferenciaDespacho(ctx, &coord2, res2.ID, c2b, central.IdentidadeObservada{
+			PaneID: paneP32, Harness: "codex", Modelo: modGPT1, Esforco: esfMed,
+		})
+		if _, err := st2.RenovarReserva(ctx, &coord2, central.PedidoRenovacao{
+			ID: res2.ID, Geracao: res2.Geracao, StatusUS: &statusRev, Papel: &papelRev, Rodada: &rod2, PaneID: &paneP31,
+		}); err == nil || output.AsError(err).Code != "divergencia_modelo" {
+			t.Fatalf("B2 controle positivo (2 P31) deveria falhar com divergencia_modelo, veio %v", err)
+		}
+		var div2 bool
+		_ = db2.QueryRowContext(ctx, `SELECT divergencia FROM despacho_controle WHERE reserva_id = $1`, res2.ID).Scan(&div2)
+		if !div2 {
+			t.Fatalf("B2 controle positivo (2 P31) deveria persistir divergencia=true!")
+		}
+	})
+
+	// S1: devolução legada sem controle 2E nem reserva preserva Executor (Gemini/Claude) e autoria da revisão (GPT)!
+	t.Run("S1_devolucao_legada_preserva_executor_e_autoria_revisao", func(t *testing.T) {
+		st, _, coord, _, u, _ := novoStore(t)
+		if _, _, err := st.AtualizarStatus(ctx, &coord, u, central.MudancaStatus{
+			Status: "exec", Pane: &paneP1, Modelo: &modGem, Esforco: &esfMed,
+		}); err != nil {
+			t.Fatalf("legado exec 1: %v", err)
+		}
+		if _, _, err := st.AtualizarStatus(ctx, &coord, u, central.MudancaStatus{
+			Status: "rev", Pane: &paneP2, Modelo: &modGPT1, Esforco: &esfMed, Rodada: &rod1,
+		}); err != nil {
+			t.Fatalf("legado rev 1: %v", err)
+		}
+		uRet, alt, err := st.AtualizarStatus(ctx, &coord, u, central.MudancaStatus{
+			Status: "exec", Pane: &paneP1, Modelo: &modGem, Esforco: &esfHigh, Rodada: &rod1,
+			Achados: &central.AchadosRevisao{Menor: 1}, CausaRetorno: &causaCod, SHA: &sha2,
+		})
+		if err != nil || !alt {
+			t.Fatalf("S1 devolução legada falhou: alt=%v err=%v", alt, err)
+		}
+		if uRet.ModeloExecutor == nil || *uRet.ModeloExecutor != modGem || uRet.EsforcoExecutor == nil || *uRet.EsforcoExecutor != esfHigh {
+			t.Fatalf("S1 legado: esperava Executor=%s/%s, veio %v/%v", modGem, esfHigh, uRet.ModeloExecutor, uRet.EsforcoExecutor)
+		}
+		if uRet.ModeloRevisor == nil || *uRet.ModeloRevisor != modGPT1 || uRet.EsforcoRevisor == nil || *uRet.EsforcoRevisor != esfMed {
+			t.Fatalf("S1 legado: esperava Revisor=%s/%s, veio %v/%v", modGPT1, esfMed, uRet.ModeloRevisor, uRet.EsforcoRevisor)
+		}
+		if len(uRet.Revisoes) != 1 || uRet.Revisoes[0].Modelo == nil || *uRet.Revisoes[0].Modelo != modGPT1 {
+			t.Fatalf("S1 legado: esperava revisao_rodada.modelo=%s, veio %+v", modGPT1, uRet.Revisoes)
+		}
+		// Variante com novo executor Claude high em P3 também mantém revisão em GPT!
+		uRet2, _, err := st.AtualizarStatus(ctx, &coord, u, central.MudancaStatus{
+			Status: "exec", Pane: &paneP3, Modelo: &modClaude, Esforco: &esfHigh, Rodada: &rod1,
+			Achados: &central.AchadosRevisao{Menor: 1}, CausaRetorno: &causaCod, SHA: &sha2,
+		})
+		if err != nil {
+			t.Fatalf("S1 legado Claude falhou: %v", err)
+		}
+		if uRet2.ModeloExecutor == nil || *uRet2.ModeloExecutor != modClaude || uRet2.ModeloRevisor == nil || *uRet2.ModeloRevisor != modGPT1 ||
+			uRet2.Revisoes[0].Modelo == nil || *uRet2.Revisoes[0].Modelo != modGPT1 {
+			t.Fatalf("S1 legado Claude: esperava Executor=%s, Revisor=%s, revisao=%s; veio exec=%v rev=%v revs=%+v",
+				modClaude, modGPT1, modGPT1, uRet2.ModeloExecutor, uRet2.ModeloRevisor, uRet2.Revisoes)
+		}
+	})
+}

@@ -343,28 +343,7 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if m.Rodada != nil {
 			efRodada = m.Rodada
 		}
-		var baseMod, baseEsf *string
-		papelValidacao := papelDoModelo(m, atual)
-		if temRevisao && m.Papel == nil {
-			papelValidacao = "revisao"
-		}
-		switch papelValidacao {
-		case "implementacao":
-			baseMod, baseEsf = atual.ModeloExecutor, atual.EsforcoExecutor
-		case "revisao":
-			baseMod, baseEsf = atual.ModeloRevisor, atual.EsforcoRevisor
-		default:
-			baseMod, baseEsf = atual.Modelo, atual.Esforco
-		}
-		efModelo := m.Modelo
-		if efModelo == nil {
-			efModelo = baseMod
-		}
-		efEsforco := m.Esforco
-		if efEsforco == nil {
-			efEsforco = baseEsf
-		}
-		resResolvidaID, efeito, errNeg, persistiuDiv, errTx := s.classificarEResolverTentativaStatusTx(ctx, tx, coord, alvo, atual, m, temRevisao, rodadaRev, efPane, efPapel, efRodada, efModelo, efEsforco)
+		resResolvidaID, opStatus, efeito, errNeg, persistiuDiv, errTx := s.classificarEResolverTentativaStatusTx(ctx, tx, coord, alvo, atual, m, temRevisao, rodadaRev, efPane, efPapel, efRodada, m.Modelo, m.Esforco)
 		if errTx != nil {
 			return errTx
 		}
@@ -412,7 +391,15 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		// realmente legado (nenhuma coluna por papel preenchida ainda).
 		somenteLegado := atual.ModeloExecutor == nil && atual.ModeloRevisor == nil && atual.Modelo != nil
 		if m.Modelo != nil || m.Esforco != nil {
-			switch papelValidacao {
+			// Em entrega controlada (`opStatusEntregaCombinada`), modelo/esforço explícitos pertencem
+			// ao produtor da revisão (não sobrescrevem o executor). No fluxo legado (`opStatusLegado`),
+			// preserva-se a convenção histórica de `papelDoModelo` (ex.: `exec --achados --modelo <exec>`
+			// atualiza o executor mantendo a autoria da revisão em `modelo_revisor`, S1 R11).
+			papelGravacao := papelDoModelo(m, atual)
+			if opStatus == opStatusEntregaCombinada && m.Papel == nil {
+				papelGravacao = "revisao"
+			}
+			switch papelGravacao {
 			case "implementacao":
 				if somenteLegado && ((atual.Papel != nil && *atual.Papel == "revisao") || (atual.Papel == nil && atual.Status == "rev")) {
 					novoModRev, novoEsfRev = atual.Modelo, atual.Esforco

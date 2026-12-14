@@ -352,15 +352,27 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 			}
 		}
 	} else {
-		// Na criação, herda modelo/esforço do revisor atual da US se omitidos.
-		modelo, esforco = n.Modelo, n.Esforco
-		if modelo == nil && modRev != nil {
-			modelo = modRev
-			if esforco == nil {
-				esforco = esfRev
+		// Na criação: quando a US está sob controle 2E ou a entrega traz reserva/geração explícitos,
+		// NÃO herda modelo/esforço antigos da US (podem ser de uma rodada anterior, B1 R11); a
+		// identidade omitida será preenchida a partir do controle conferido da tentativa atual em
+		// verificarEntregaRevisao. Em US legada sem controle, preserva a herança da US.
+		modelo, esforco, familia = n.Modelo, n.Esforco, n.Familia
+		controlada := n.ReservaID != nil || n.Geracao != nil
+		if !controlada && s.ultima >= 24 {
+			_ = tx.QueryRowContext(ctx, `
+				SELECT EXISTS(
+					SELECT 1 FROM despacho_controle
+					WHERE projeto = ? AND ref = ? AND papel = 'revisao'
+				)`, alvo.Projeto, alvo.Ref).Scan(&controlada)
+		}
+		if !controlada {
+			if modelo == nil && modRev != nil {
+				modelo = modRev
+				if esforco == nil {
+					esforco = esfRev
+				}
 			}
 		}
-		familia = n.Familia
 		if familia == nil && modelo != nil {
 			if f, ok := FamiliaDe(*modelo); ok {
 				ch := f.Chave
