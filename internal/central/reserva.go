@@ -1228,6 +1228,11 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 				return nil
 			}
 		}
+		// Mesmo SEM StatusUS, mudar o pane ou geração após conferência positiva invalida a confirmação!
+		paneEfetivoStr := ""
+		if paneEfetivo != nil {
+			paneEfetivoStr = *paneEfetivo
+		}
 		if p.StatusUS != nil {
 			if paneEfetivo == nil || *paneEfetivo == "" {
 				return uso("status_us exige pane_id vinculado na reserva antes de iniciar a execução", "passe pane_id na mesma renovação")
@@ -1235,7 +1240,7 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 			if err := s.verificarBloqueioDivergenciaUS(ctx, tx, r.Projeto, r.Ref); err != nil {
 				return err
 			}
-			errNeg, persistiuDiv, errTx := s.verificarConferenciaReservaTx(ctx, tx, coord, r.ID, r.Geracao, r.OndaID, r.Projeto, r.Ref, *paneEfetivo, p.Papel, p.Rodada)
+			errNeg, persistiuDiv, errTx := s.verificarConferenciaReservaTx(ctx, tx, coord, r.ID, r.Geracao, r.OndaID, r.Projeto, r.Ref, paneEfetivoStr, p.Papel, p.Rodada, true)
 			if errTx != nil {
 				return errTx
 			}
@@ -1247,6 +1252,20 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 				}
 				return errNeg
 			}
+		} else {
+			errNeg, persistiuDiv, errTx := s.verificarConferenciaReservaTx(ctx, tx, coord, r.ID, r.Geracao, r.OndaID, r.Projeto, r.Ref, paneEfetivoStr, p.Papel, p.Rodada, false)
+			if errTx != nil {
+				return errTx
+			}
+			if errNeg != nil {
+				if persistiuDiv {
+					errDivergencia = errNeg
+					return nil
+				}
+				return errNeg
+			}
+		}
+		if p.StatusUS != nil {
 			var usEspera *string
 			var usRodada *int
 			if err := tx.QueryRowContext(ctx, `SELECT rodada, espera_motivo FROM us WHERE projeto = ? AND ref = ?`, r.Projeto, r.Ref).

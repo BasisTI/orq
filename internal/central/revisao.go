@@ -101,16 +101,17 @@ type RevisaoRodada struct {
 
 // NovaRevisao são os dados para registrar (ou corrigir) uma rodada de revisão.
 type NovaRevisao struct {
-	Ciclo        *int            `json:"ciclo,omitempty"`
-	Rodada       int             `json:"rodada"`
-	SHA          *string         `json:"sha,omitempty"`
-	Resultado    string          `json:"resultado"`
-	Modelo       *string         `json:"modelo,omitempty"`
-	Esforco      *string         `json:"esforco,omitempty"`
-	Familia      *string         `json:"familia,omitempty"`
-	Achados      *AchadosRevisao `json:"achados,omitempty"`
-	CausaRetorno *string         `json:"causa_retorno,omitempty"`
-	Observacao   *string         `json:"observacao,omitempty"`
+	Ciclo             *int            `json:"ciclo,omitempty"`
+	Rodada            int             `json:"rodada"`
+	SHA               *string         `json:"sha,omitempty"`
+	Resultado         string          `json:"resultado"`
+	Modelo            *string         `json:"modelo,omitempty"`
+	Esforco           *string         `json:"esforco,omitempty"`
+	Familia           *string         `json:"familia,omitempty"`
+	Achados           *AchadosRevisao `json:"achados,omitempty"`
+	CausaRetorno      *string         `json:"causa_retorno,omitempty"`
+	Observacao        *string         `json:"observacao,omitempty"`
+	CorrigirHistorico bool            `json:"corrigir_historico,omitempty"`
 }
 
 // ResultadoRegistroRevisao é o retorno de RegistrarRevisao.
@@ -304,11 +305,6 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 	if n.Ciclo != nil {
 		ciclo = *n.Ciclo
 	}
-	if n.Resultado == "aprovada" {
-		if err := s.verificarAprovacaoRevisao(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada, n.SHA, n.Modelo); err != nil {
-			return ResultadoRegistroRevisao{}, err
-		}
-	}
 	existente, achou, err := lerRevisaoRodada(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada)
 	if err != nil {
 		return ResultadoRegistroRevisao{}, err
@@ -354,10 +350,24 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 			}
 		}
 	}
+	// Preserva idempotência para repetição idêntica de decisão já gravada.
+	if achou && revisarIgual(existente, n.SHA, modelo, esforco, familia, n.CausaRetorno, n.Observacao, n.Resultado, n.Achados) {
+		return ResultadoRegistroRevisao{Revisao: existente, Criada: false, Atualizada: false}, nil
+	}
+	// Impede que resposta tardia altere o resultado de uma tentativa encerrada (exige --corrigir-historico explícito).
 	if achou {
-		if revisarIgual(existente, n.SHA, modelo, esforco, familia, n.CausaRetorno, n.Observacao, n.Resultado, n.Achados) {
-			return ResultadoRegistroRevisao{Revisao: existente, Criada: false, Atualizada: false}, nil
+		if err := s.verificarTentativaEncerradaRevisao(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada, existente.Resultado, n.Resultado, n.CorrigirHistorico); err != nil {
+			return ResultadoRegistroRevisao{}, err
 		}
+	}
+	// Valida a identidade EFETIVA (após herança!) contra a tentativa conferida antes de aceitar aprovação.
+	if n.Resultado == "aprovada" && !n.CorrigirHistorico {
+		modelo, esforco, familia, err = s.verificarAprovacaoRevisao(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada, n.SHA, modelo, esforco, familia)
+		if err != nil {
+			return ResultadoRegistroRevisao{}, err
+		}
+	}
+	if achou {
 		agora := s.agora()
 		var informados bool
 		var b, se, me any

@@ -440,7 +440,8 @@ func TestMetricas2E_FiltroModeloMedeCicloInteiroEParesAbertosExcluidos(t *testin
 		US:     []refs.US{{Projeto: "orq", Ref: 301}, {Projeto: "orq", Ref: 302}},
 	})
 
-	// US 301: execução Gemini 10:00->10:01 (60s), revisão GPT 10:02->10:05 (180s), aprovada e done -> 240s.
+	// US 301: execução Gemini 10:00->10:01 (60s), revisão GPT 10:02->10:05 (180s), aprovada por GPT,
+	// US AINDA EM `rev` (janela após aprovação e ANTES de done — Regressão R4-4)!
 	u301 := refs.US{Projeto: "orq", Ref: 301}
 	for _, ev := range []NovoEventoTelemetria{
 		{Tipo: "despacho", Chave: "301-d", Rodada: ponteiro(1), Papel: ponteiro("implementacao"), Modelo: ponteiro("gemini-4-neon-medium"), OrigemEm: ponteiro("2026-12-14T10:00:00Z")},
@@ -460,6 +461,37 @@ func TestMetricas2E_FiltroModeloMedeCicloInteiroEParesAbertosExcluidos(t *testin
 	}); err != nil {
 		t.Fatalf("RegistrarRevisao 301: %v", err)
 	}
+	if _, _, err := st.AtualizarStatus(ctx, &c, u301, MudancaStatus{Status: "rev"}); err != nil {
+		t.Fatalf("301 rev: %v", err)
+	}
+
+	// Regressão R4-4: NA JANELA APÓS APROVAÇÃO E ANTES DE DONE (US em rev):
+	// sem filtro, Gemini (executor) e GPT (revisor) devem TODOS retornar completo=true, n=1, P50=240s,
+	// mantendo out.Revisoes filtrada por modelo (0 revisões para Gemini, 1 para GPT)!
+	for _, tc := range []struct {
+		nome     string
+		modelo   string
+		querRevs int
+	}{
+		{"sem_filtro", "", 1},
+		{"gemini_executor", "gemini-4-neon-medium", 0},
+		{"gpt_revisor", "gpt-6.3-astra-medium", 1},
+	} {
+		relJanela, err := st.ConsultarMetricas(ctx, &c, FiltroMetricas{OndaID: o.ID, US: &u301, Modelo: tc.modelo})
+		if err != nil {
+			t.Fatalf("janela pré-done (%s): %v", tc.nome, err)
+		}
+		if len(relJanela.Revisoes) != tc.querRevs {
+			t.Fatalf("janela pré-done (%s): revisoes exibidas=%d, esperava %d", tc.nome, len(relJanela.Revisoes), tc.querRevs)
+		}
+		if len(relJanela.Ciclos) != 1 || !relJanela.Ciclos[0].CicloCompleto || relJanela.Ciclos[0].CicloTotalS == nil || *relJanela.Ciclos[0].CicloTotalS != 240 {
+			t.Fatalf("janela pré-done (%s): esperava ciclo completo 240s, veio %+v", tc.nome, relJanela.Ciclos)
+		}
+		if relJanela.Resumo.Ciclo.Amostras != 1 || *relJanela.Resumo.Ciclo.P50S != 240 {
+			t.Fatalf("janela pré-done (%s): percentis inesperados: %+v", tc.nome, relJanela.Resumo.Ciclo)
+		}
+	}
+
 	if _, _, err := st.AtualizarStatus(ctx, &c, u301, MudancaStatus{Status: "done"}); err != nil {
 		t.Fatalf("301 done: %v", err)
 	}

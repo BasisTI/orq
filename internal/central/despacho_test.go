@@ -534,4 +534,139 @@ func TestBloqueioRealAposDivergenciaNaCentral(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("aprovação R2 no sha2 deveria passar: %v", err)
 	}
+
+	// Regressão R4-1: us status tentando trocar pane/modelo para família do executor durante reserva
+	// conferida de revisão bloqueia com divergencia_modelo e invalida confirmação!
+	paneP30 := "w1:p30"
+	modGem := "gemini-4-neon-medium"
+	if _, _, err := st.AtualizarStatus(ctx, &coord, u, central.MudancaStatus{
+		Status: "rev",
+		Pane:   &paneP30,
+		Papel:  &papelRev,
+		Modelo: &modGem,
+	}); output.AsError(err).Code != "divergencia_modelo" {
+		t.Fatalf("us status com pane/modelo divergente deveria bloquear com divergencia_modelo, veio %v", err)
+	}
+	// Após invalidação por us status, done bloqueia!
+	if _, _, err := st.AtualizarStatus(ctx, &coord, u, central.MudancaStatus{Status: "done"}); output.AsError(err).Code != "divergencia_modelo" {
+		t.Fatalf("done após invalidação por us status deveria bloquear com divergencia_modelo, veio %v", err)
+	}
+	// Reconferência positiva destrava novamente.
+	if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, resRev2.ID, cRev, central.IdentidadeObservada{
+		PaneID:  paneP31,
+		Harness: "codex",
+		Modelo:  "gpt-6.3-astra-medium",
+		Esforco: "medium",
+	}); err != nil {
+		t.Fatalf("reconferência positiva rev2 falhou: %v", err)
+	}
+
+	// Regressão R4-2: em reserva ainda sem pane_id vinculado, conferir para w1:p31 e depois
+	// chamar RenovarReserva SEM StatusUS com pane divergente (w1:p30) bloqueia e persiste divergência!
+	agora = agora.Add(2 * time.Second)
+	if _, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
+		ID:      resRev2.ID,
+		Geracao: resRev2.Geracao,
+		Motivo:  "troca_para_r4_2",
+		PaneVerificado: &central.PaneVerificado{
+			PaneID:       paneP31,
+			Status:       "done",
+			VerificadoEm: agora.Format(time.RFC3339Nano),
+			Geracao:      resRev2.Geracao,
+		},
+	}); err != nil {
+		t.Fatalf("liberar resRev2 para R4-2: %v", err)
+	}
+	resRev3, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+		OndaID:           o.ID,
+		US:               &u,
+		Classe:           central.ClasseRevisor,
+		Papel:            "revisao",
+		ChaveIdempotente: "chave-bloqueio-rev-3",
+	})
+	if err != nil {
+		t.Fatalf("criar reserva rev3: %v", err)
+	}
+	if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, resRev3.ID, cRev, central.IdentidadeObservada{
+		PaneID:  paneP31,
+		Harness: "codex",
+		Modelo:  "gpt-6.3-astra-medium",
+		Esforco: "medium",
+	}); err != nil {
+		t.Fatalf("conferência positiva rev3 falhou: %v", err)
+	}
+	if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+		ID:      resRev3.ID,
+		Geracao: resRev3.Geracao,
+		PaneID:  &paneP30,
+	}); output.AsError(err).Code != "divergencia_modelo" {
+		t.Fatalf("RenovarReserva sem StatusUS para pane divergente deveria bloquear com divergencia_modelo, veio %v", err)
+	}
+	if _, _, err := st.AtualizarStatus(ctx, &coord, u, central.MudancaStatus{Status: "done"}); output.AsError(err).Code != "divergencia_modelo" {
+		t.Fatalf("done após divergência em renovar sem StatusUS deveria bloquear, veio %v", err)
+	}
+	// Reconferir positivamente em w1:p31 e vincular w1:p31 destrava; depois tentar trocar pane já vinculado preserva reserva_fencing.
+	if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, resRev3.ID, cRev, central.IdentidadeObservada{
+		PaneID:  paneP31,
+		Harness: "codex",
+		Modelo:  "gpt-6.3-astra-medium",
+		Esforco: "medium",
+	}); err != nil {
+		t.Fatalf("reconferência positiva rev3 falhou: %v", err)
+	}
+	if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+		ID:      resRev3.ID,
+		Geracao: resRev3.Geracao,
+		PaneID:  &paneP31,
+	}); err != nil {
+		t.Fatalf("renovar rev3 no pane conferido w1:p31 falhou: %v", err)
+	}
+	if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+		ID:      resRev3.ID,
+		Geracao: resRev3.Geracao,
+		PaneID:  &paneP30,
+	}); output.AsError(err).Code != central.CodigoReservaFencing {
+		t.Fatalf("tentar trocar pane já vinculado deveria preservar reserva_fencing, veio %v", err)
+	}
+
+	// Regressão R4-3: resposta tardia tentando substituir R1 devolvida (tentativa encerrada) bloqueia!
+	causaCI := "ci"
+	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+		Rodada:       1,
+		SHA:          &sha1,
+		Resultado:    "devolvida",
+		CausaRetorno: &causaCI,
+		Achados:      &central.AchadosRevisao{Bloqueante: 1},
+	}); err != nil {
+		t.Fatalf("registrar R1 devolvida: %v", err)
+	}
+	// Repetição idêntica da R1 devolvida continua idempotente.
+	if rep, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+		Rodada:       1,
+		SHA:          &sha1,
+		Resultado:    "devolvida",
+		CausaRetorno: &causaCI,
+		Achados:      &central.AchadosRevisao{Bloqueante: 1},
+	}); err != nil || rep.Criada || rep.Atualizada {
+		t.Fatalf("repetição idêntica da R1 deveria ser idempotente, veio %+v err=%v", rep, err)
+	}
+	// Resposta tardia tentando aprovar R1/sha1 sem --corrigir-historico -> tentativa_encerrada!
+	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+		Rodada:    1,
+		SHA:       &sha1,
+		Resultado: "aprovada",
+		Achados:   &central.AchadosRevisao{},
+	}); output.AsError(err).Code != "tentativa_encerrada" {
+		t.Fatalf("resposta tardia na R1 encerrada deveria falhar com tentativa_encerrada, veio %v", err)
+	}
+	// Com CorrigirHistorico explícito, a correção histórica intencional é permitida.
+	if corr, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+		Rodada:            1,
+		SHA:               &sha1,
+		Resultado:         "aprovada",
+		Achados:           &central.AchadosRevisao{},
+		CorrigirHistorico: true,
+	}); err != nil || !corr.Atualizada {
+		t.Fatalf("correção histórica explícita deveria ser permitida: %+v err=%v", corr, err)
+	}
 }

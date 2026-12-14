@@ -473,6 +473,22 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "2", "--resultado", "aprovada", "--sha", sha1, "--modelo", "gpt-6.3-astra-medium", "--achados", "0")); code != "contrato_divergente" {
 		t.Fatalf("aprovação R2 no sha1 com contrato sha2 deveria falhar com contrato_divergente, veio %q", code)
 	}
+	// Regressão R4-1 (CLI/RPC): tentar alterar pane/modelo via `us status` durante revisão conferida
+	// falha com divergencia_modelo e invalida a confirmação até reconferência positiva!
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "status", "1", "rev", "--pane", "w1:p30", "--papel", "revisao", "--modelo", "gemini-4-neon-medium")); code != "divergencia_modelo" {
+		t.Fatalf("us status com modelo do executor durante revisão conferida deveria falhar com divergencia_modelo, veio %q", code)
+	}
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "2", "--resultado", "aprovada", "--sha", sha2, "--achados", "0")); code != "divergencia_modelo" {
+		t.Fatalf("aprovação após invalidação por us status deveria falhar com divergencia_modelo, veio %q", code)
+	}
+	// Reconferência positiva no pane/modelo corretos destrava!
+	ok(t, env, "--coord", vencedorCrd, "despacho", "conferir", "--contrato", pRevR2, "--reserva", fmt.Sprint(resRevR2.ID), "--harness", "codex", "--modelo", "gpt-6.3-astra-medium", "--esforco", "medium", "--pane", "w1:p31")
+
+	// Regressão R4-3 (CLI/RPC): resposta tardia tentando aprovar R1/sha1 (já devolvida e encerrada) falha com tentativa_encerrada!
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "1", "--resultado", "aprovada", "--sha", sha1, "--achados", "0")); code != "tentativa_encerrada" {
+		t.Fatalf("resposta tardia na R1 encerrada deveria falhar com tentativa_encerrada, veio %q", code)
+	}
+
 	ok(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "2", "--resultado", "aprovada", "--sha", sha2, "--modelo", "gpt-6.3-astra-medium", "--achados", "0")
 	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "revisao_fim", "--chave", "u1-rf2", "--rodada", "2", "--origem", "2026-12-14T10:06:00Z")
 

@@ -569,6 +569,27 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			if ciclosConcluidos[k] {
 				continue
 			}
+			// Quando o recorte foi filtrado por modelo/família, out.Revisoes contém apenas rodadas daquele
+			// modelo/família (para exibição), mas a conclusão do ciclo selecionado considera qualquer
+			// revisão aprovada daquele ciclo dentro dos mesmos limites de onda e período (Desenho A).
+			if ciclosFiltrados != nil {
+				wAprov := []string{"projeto = ?", "ref = ?", "ciclo = ?", "resultado = 'aprovada'"}
+				aAprov := []any{k.projeto, k.ref, k.ciclo}
+				if f.OndaID != 0 {
+					wAprov, aAprov = append(wAprov, "onda_id = ?"), append(aAprov, f.OndaID)
+				}
+				if de != "" {
+					wAprov, aAprov = append(wAprov, "registrada_em >= ?"), append(aAprov, de)
+				}
+				if ate != "" {
+					wAprov, aAprov = append(wAprov, "registrada_em <= ?"), append(aAprov, ate)
+				}
+				var temAprov bool
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM revisao_rodada WHERE `+strings.Join(wAprov, " AND ")+`)`, aAprov...).Scan(&temAprov); err == nil && temAprov {
+					ciclosConcluidos[k] = true
+					continue
+				}
+			}
 			// Sem revisão aprovada no recorte, status done/ciclo anterior só comprova conclusão quando
 			// existe marco final fechado dentro do recorte (nunca apenas fila/despacho).
 			if !temMarcoFinalNoRecorte[k] {

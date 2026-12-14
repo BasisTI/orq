@@ -298,6 +298,7 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		}
 	}
 	var alvo usAlvo
+	var errDivergencia error
 	alterada := false
 	err := s.escrever(ctx, func(tx *tx) error {
 		var err error
@@ -331,6 +332,42 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		}
 		if err := s.validarAutorizacaoUSComReservaAtiva(ctx, tx, alvo, atual, m); err != nil {
 			return err
+		}
+		// Validação centralizada da identidade efetiva após herança contra reserva ativa conferida.
+		efPane := atual.PaneID
+		if m.Pane != nil {
+			efPane = m.Pane
+		}
+		efPapel := atual.Papel
+		if m.Papel != nil {
+			efPapel = m.Papel
+		}
+		efRodada := atual.Rodada
+		if m.Rodada != nil {
+			efRodada = m.Rodada
+		}
+		efModelo := m.Modelo
+		efEsforco := m.Esforco
+		if efModelo == nil {
+			switch papelDoModelo(m, atual) {
+			case "implementacao":
+				efModelo, efEsforco = atual.ModeloExecutor, atual.EsforcoExecutor
+			case "revisao":
+				efModelo, efEsforco = atual.ModeloRevisor, atual.EsforcoRevisor
+			default:
+				efModelo, efEsforco = atual.Modelo, atual.Esforco
+			}
+		}
+		errNeg, persistiuDiv, errTx := s.validarIdentidadeStatusUSTx(ctx, tx, coord, alvo.Projeto, alvo.Ref, m.Status, efPane, efPapel, efRodada, efModelo, efEsforco)
+		if errTx != nil {
+			return errTx
+		}
+		if errNeg != nil {
+			if persistiuDiv {
+				errDivergencia = errNeg
+				return nil
+			}
+			return errNeg
 		}
 		detalhe := map[string]any{}
 		if atual.Status != m.Status {
@@ -447,6 +484,9 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 	})
 	if err != nil {
 		return US{}, false, err
+	}
+	if errDivergencia != nil {
+		return US{}, false, errDivergencia
 	}
 	u, err := s.verUS(ctx, alvo.US)
 	return u, alterada, err

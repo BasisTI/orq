@@ -14,6 +14,7 @@ import (
 func (a *App) usRevisaoCmd() *cobra.Command {
 	var rodada, ciclo int
 	var resultado, sha, modelo, esforco, familia, achadosStr, causa, obs string
+	var corrigirHistorico bool
 	cmd := &cobra.Command{
 		Use:   "revisao <ref>",
 		Short: "Registra (ou corrige) uma rodada de revisão da US com achados, modelo e causa",
@@ -56,6 +57,7 @@ func (a *App) usRevisaoCmd() *cobra.Command {
 			if cmd.Flags().Changed("observacao") {
 				n.Observacao = &obs
 			}
+			n.CorrigirHistorico = corrigirHistorico
 			res, err := st.RegistrarRevisao(ctx, coord, ref, n)
 			if err != nil {
 				return err
@@ -95,6 +97,7 @@ func (a *App) usRevisaoCmd() *cobra.Command {
 	cmd.Flags().StringVar(&achadosStr, "achados", "", "totais por severidade: bloqueante=N,serio=N,menor=N ou 0")
 	cmd.Flags().StringVar(&causa, "causa-retorno", "", "causa do retorno: codigo, ci, rebase, evidencia_insuficiente, escopo, spec, outro")
 	cmd.Flags().StringVar(&obs, "observacao", "", "observação curta (até 500 caracteres)")
+	cmd.Flags().BoolVar(&corrigirHistorico, "corrigir-historico", false, "autoriza explicitamente corrigir uma rodada histórica já encerrada")
 	return cmd
 }
 
