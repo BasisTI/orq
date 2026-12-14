@@ -333,13 +333,22 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		efPapel := atual.Papel
 		if m.Papel != nil {
 			efPapel = m.Papel
+		} else if temRevisao {
+			// Em devolução/aprovação combinada (`exec`/`done` com achados ou causa), o produtor
+			// é o revisor mesmo quando o status destino é `exec`.
+			pRev := "revisao"
+			efPapel = &pRev
 		}
 		efRodada := atual.Rodada
 		if m.Rodada != nil {
 			efRodada = m.Rodada
 		}
 		var baseMod, baseEsf *string
-		switch papelDoModelo(m, atual) {
+		papelValidacao := papelDoModelo(m, atual)
+		if temRevisao && m.Papel == nil {
+			papelValidacao = "revisao"
+		}
+		switch papelValidacao {
 		case "implementacao":
 			baseMod, baseEsf = atual.ModeloExecutor, atual.EsforcoExecutor
 		case "revisao":
@@ -355,7 +364,7 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if efEsforco == nil {
 			efEsforco = baseEsf
 		}
-		resResolvidaID, errNeg, persistiuDiv, errTx := s.classificarEResolverTentativaStatusTx(ctx, tx, coord, alvo, atual, m, temRevisao, rodadaRev, efPane, efPapel, efRodada, efModelo, efEsforco)
+		resResolvidaID, efeito, errNeg, persistiuDiv, errTx := s.classificarEResolverTentativaStatusTx(ctx, tx, coord, alvo, atual, m, temRevisao, rodadaRev, efPane, efPapel, efRodada, efModelo, efEsforco)
 		if errTx != nil {
 			return errTx
 		}
@@ -365,6 +374,9 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 				return nil
 			}
 			return errNeg
+		}
+		if efeito == efeitoStatusNoOp {
+			return nil
 		}
 		if atual.Status == "done" && m.Status != "done" && !m.Forcar {
 			return conflito("transicao_invalida", fmt.Sprintf("%s está em done; voltar para %s exige --forcar", alvo.Chave(), m.Status), "repita com --forcar se a US precisa mesmo reabrir")

@@ -1224,7 +1224,7 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 			if err := tx.QueryRowContext(ctx, `SELECT ciclo FROM us WHERE projeto = ? AND ref = ?`, r.Projeto, r.Ref).Scan(&cicloAtual); err != nil {
 				return err
 			}
-			_, errNeg, errTx := s.conferirDespachoTx(ctx, tx, coord, r.ID, r.Geracao, r.OndaID, r.Projeto, r.Ref, cicloAtual, derefStr(r.PaneID), est.autorizacaoAte, *p.Contrato, obs)
+			_, errNeg, errTx := s.conferirDespachoTx(ctx, tx, coord, r.ID, r.Geracao, r.OndaID, r.Projeto, r.Ref, cicloAtual, derefStr(paneEfetivo), est.autorizacaoAte, *p.Contrato, obs)
 			if errTx != nil {
 				return errTx
 			}

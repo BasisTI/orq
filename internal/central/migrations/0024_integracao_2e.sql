@@ -139,3 +139,28 @@ CREATE INDEX despacho_controle_us_ativo ON despacho_controle(projeto, ref, diver
 -- repetição histórica integral de entrega tardia e determinar encerramento pelo registro.
 ALTER TABLE revisao_rodada ADD COLUMN reserva_id BIGINT REFERENCES reserva(id);
 ALTER TABLE revisao_rodada ADD COLUMN geracao BIGINT;
+
+-- Barreira verificável de reversão (Bloqueante 5 / US #144):
+-- protege rodadas controladas (reserva_id IS NOT NULL) contra UPDATE/DELETE de escritores
+-- anteriores (ex.: API 9 / schema 23 após rollback) que não conhecem o vínculo de tentativa,
+-- enquanto preserva integralmente INSERT e UPDATE de rodadas legadas (reserva_id IS NULL).
+-- Escritores v10 habilitam a variável transacional `orq.escritor_revisao_2e = 'on'` somente após
+-- concluir as validações de tentativa/correção histórica na mesma transação.
+CREATE OR REPLACE FUNCTION revisao_rodada_proteger_controlada() RETURNS trigger AS $$
+BEGIN
+  IF OLD.reserva_id IS NOT NULL
+     AND current_setting('orq.escritor_revisao_2e', true) IS DISTINCT FROM 'on' THEN
+    RAISE EXCEPTION 'rodada controlada (reserva_id=%) protegida contra escrita de versão anterior sem vínculo de tentativa', OLD.reserva_id
+      USING ERRCODE = 'P0001';
+  END IF;
+  IF TG_OP = 'DELETE' THEN
+    RETURN OLD;
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER revisao_rodada_proteger_controlada_trg
+  BEFORE UPDATE OR DELETE ON revisao_rodada
+  FOR EACH ROW
+  EXECUTE FUNCTION revisao_rodada_proteger_controlada();

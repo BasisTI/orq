@@ -2052,3 +2052,328 @@ func TestMatrizIsolamentoR9Alternativa1(t *testing.T) {
 		}
 	})
 }
+
+// TestBloqueantesR10AutoridadeEscopoProvaEReversao cobre os 5 bloqueantes do parecer R9:
+// (1) ciclo futuro, reabertura C2 e reserva expirada; (2) wait administrativo com identidade e
+// repetição pós-liberação com campos alterados; (3) escopo contraditório sem gravar divergência e
+// devolução legítima exec herdando revisor; (4) prova de execução na aprovação, alvo cruzado no
+// RegistrarDespacho e renovação atômica sem evento intermediário; (5) barreira de banco contra
+// escrita v9 em rodadas controladas preservando escritas legadas legítimas.
+func TestBloqueantesR10AutoridadeEscopoProvaEReversao(t *testing.T) {
+	ctx := context.Background()
+	sha1 := "1111111111111111111111111111111111111111"
+	sha2 := "2222222222222222222222222222222222222222"
+	famExec := "gemini"
+	papelRev := "revisao"
+	papelExec := "implementacao"
+	statusRev := "rev"
+	paneP31 := "w1:p31"
+	paneP32 := "w1:p32"
+	modGem := "gemini-4-neon-medium"
+	esfLow := "low"
+	esfMed := "medium"
+	rod1 := 1
+	rod2 := 2
+	ciclo2 := 2
+	causaCI := "ci"
+
+	type cenR10 struct {
+		st      *central.Store
+		db      *sql.DB
+		coord   central.Coordenador
+		ondaID  int64
+		u       refs.US
+		resVig  central.Reserva
+		cR2     central.ContratoDespacho
+		avancar func(time.Duration)
+	}
+	novo := func(t *testing.T) cenR10 {
+		t.Helper()
+		dsn := pgteste.Novo(t)
+		st, err := central.Open(ctx, dsn)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		db, err := sql.Open("pgx", dsn)
+		if err != nil {
+			t.Fatalf("sql.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		agora := time.Date(2026, 12, 14, 18, 0, 0, 0, time.UTC)
+		st.Now = func() time.Time { return agora }
+		coord, err := st.RegistrarCoord(ctx, central.Registro{Nome: "coord-r10", Pane: "w1:p1", Projeto: "orq"})
+		if err != nil {
+			t.Fatalf("RegistrarCoord: %v", err)
+		}
+		u := refs.US{Projeto: "orq", Ref: 170}
+		o, err := st.CriarOnda(ctx, coord, central.NovaOnda{
+			Nome: "onda-r10", Titulo: "Bloqueantes R10", Ate: "mr-pronta", Ordem: "livre", US: []refs.US{u},
+		})
+		if err != nil {
+			t.Fatalf("CriarOnda: %v", err)
+		}
+		cR2 := contratoImplementacaoValido()
+		cR2.Onda = fmt.Sprint(o.ID)
+		cR2.US = u.Chave()
+		cR2.Papel = "revisao"
+		cR2.Rodada = 2
+		cR2.SHA = sha2
+		cR2.ExecutorFamilia = &famExec
+		cR2.Escolhido = &central.ModeloContrato{
+			Alias: "revisor-padrao", Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium", Familia: "gpt",
+		}
+		resVig, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+			OndaID: o.ID, US: &u, Classe: central.ClasseRevisor, Papel: "revisao", ChaveIdempotente: "r10-vig",
+		})
+		if err != nil {
+			t.Fatalf("reservar vig: %v", err)
+		}
+		if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+			ID: resVig.ID, Geracao: resVig.Geracao, PaneID: &paneP32, StatusUS: &statusRev, Papel: &papelRev, Rodada: &rod2,
+			Contrato: &cR2, Observado: &central.IdentidadeObservada{PaneID: paneP32, Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium"},
+		}); err != nil {
+			t.Fatalf("renovar vig: %v", err)
+		}
+		return cenR10{
+			st: st, db: db, coord: coord, ondaID: o.ID, u: u, resVig: resVig, cR2: cR2,
+			avancar: func(d time.Duration) { agora = agora.Add(d) },
+		}
+	}
+
+	t.Run("B1_ciclo_futuro", func(t *testing.T) {
+		c := novo(t)
+		_, err := c.st.RegistrarRevisao(ctx, &c.coord, c.u, central.NovaRevisao{
+			Ciclo: &ciclo2, Rodada: 2, SHA: &sha2, Resultado: "aprovada", Achados: &central.AchadosRevisao{},
+		})
+		if err == nil {
+			t.Fatalf("aprovação em ciclo futuro (C2 estando em C1) deveria falhar")
+		}
+		var nRev int
+		_ = c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM revisao_rodada WHERE projeto = 'orq' AND ref = 170`).Scan(&nRev)
+		if nRev != 0 {
+			t.Fatalf("ciclo futuro recusado não deveria gravar revisao_rodada, encontrou %d", nRev)
+		}
+	})
+
+	t.Run("B1_reabertura_c2_sem_autoridade_de_c1", func(t *testing.T) {
+		c := novo(t)
+		if _, alt, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao, Pane: &paneP32,
+		}); err != nil || !alt {
+			t.Fatalf("concluir C1: alt=%v err=%v", alt, err)
+		}
+		// Reabre para C2 via wait --forcar mantendo a reserva de C1 ainda aberta.
+		if _, alt, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, central.MudancaStatus{Status: "wait", Forcar: true}); err != nil || !alt {
+			t.Fatalf("reabrir C2: alt=%v err=%v", alt, err)
+		}
+		if _, _, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao, Pane: &paneP32,
+		}); err == nil || output.AsError(err).Code != "tentativa_encerrada" {
+			t.Fatalf("reserva de C1 não pode aprovar em C2 (esperava tentativa_encerrada), veio %v", err)
+		}
+		if _, err := c.st.RegistrarRevisao(ctx, &c.coord, c.u, central.NovaRevisao{
+			Rodada: 2, ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao, Pane: &paneP32,
+			SHA: &sha2, Resultado: "aprovada", Achados: &central.AchadosRevisao{},
+		}); err == nil || output.AsError(err).Code != "tentativa_encerrada" {
+			t.Fatalf("revisão direta com reserva de C1 em C2 deveria falhar com tentativa_encerrada, veio %v", err)
+		}
+	})
+
+	t.Run("B1_reserva_expirada", func(t *testing.T) {
+		c := novo(t)
+		c.avancar(20 * time.Minute)
+		if _, err := c.st.RegistrarRevisao(ctx, &c.coord, c.u, central.NovaRevisao{
+			Rodada: 2, ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao, Pane: &paneP32,
+			SHA: &sha2, Resultado: "aprovada", Achados: &central.AchadosRevisao{},
+		}); err == nil || output.AsError(err).Code != central.CodigoReservaExpirada {
+			t.Fatalf("aprovação direta com reserva vencida deveria falhar com reserva_expirada, veio %v", err)
+		}
+		if _, _, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao, Pane: &paneP32,
+		}); err == nil || output.AsError(err).Code != central.CodigoReservaExpirada {
+			t.Fatalf("aprovação combinada com reserva vencida deveria falhar com reserva_expirada, veio %v", err)
+		}
+	})
+
+	t.Run("B2_wait_administrativo_com_pane", func(t *testing.T) {
+		c := novo(t)
+		if _, _, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, central.MudancaStatus{
+			Status: "wait", Pane: &paneP31,
+		}); err == nil || output.AsError(err).Code != "uso" {
+			t.Fatalf("wait administrativo com --pane sob controle 2E deveria falhar com uso, veio %v", err)
+		}
+		// Vigente omitindo --pane continua herdando p32 limpo e concluindo!
+		if _, alt, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao,
+		}); err != nil || !alt {
+			t.Fatalf("done vigente após wait administrativo recusado deveria passar, veio alt=%v err=%v", alt, err)
+		}
+	})
+
+	t.Run("B2_repeticao_pos_liberacao_com_identidade_alterada", func(t *testing.T) {
+		c := novo(t)
+		if _, alt, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao, Pane: &paneP32,
+		}); err != nil || !alt {
+			t.Fatalf("done inicial falhou: alt=%v err=%v", alt, err)
+		}
+		c.avancar(2 * time.Second)
+		if _, err := c.st.LiberarReserva(ctx, &c.coord, central.PedidoLiberacao{
+			ID: c.resVig.ID, Geracao: c.resVig.Geracao, Motivo: "fim",
+			PaneVerificado: &central.PaneVerificado{PaneID: paneP32, Status: "done", VerificadoEm: c.st.Now().Format(time.RFC3339Nano), Geracao: c.resVig.Geracao},
+		}); err != nil {
+			t.Fatalf("liberar: %v", err)
+		}
+		for nome, m := range map[string]central.MudancaStatus{
+			"papel_exec": {Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{}, ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao, Papel: &papelExec},
+			"esforco":    {Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{}, ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao, Esforco: &esfLow},
+			"modelo":     {Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{}, ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao, Modelo: &modGem},
+		} {
+			if _, _, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, m); err == nil || output.AsError(err).Code != "tentativa_encerrada" {
+				t.Fatalf("repetição pós-liberação alterando %s deveria falhar com tentativa_encerrada, veio %v", nome, err)
+			}
+		}
+		// Repetição exata retorna alterada=false sem escrever nada!
+		if _, alt, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, central.MudancaStatus{
+			Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{},
+			ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao, Pane: &paneP32,
+		}); err != nil || alt {
+			t.Fatalf("repetição exata pós-liberação deveria retornar alterada=false, veio alt=%v err=%v", alt, err)
+		}
+	})
+
+	t.Run("B3_escopo_contraditorio_sem_gravar_divergencia", func(t *testing.T) {
+		for nome, m := range map[string]central.MudancaStatus{
+			"sha_r1":     {Status: "done", Rodada: &rod2, SHA: &sha1, Achados: &central.AchadosRevisao{}, Pane: &paneP31},
+			"papel_exec": {Status: "done", Rodada: &rod2, SHA: &sha2, Achados: &central.AchadosRevisao{}, Papel: &papelExec, Pane: &paneP31},
+			"rodada_1":   {Status: "done", Rodada: &rod1, SHA: &sha2, Achados: &central.AchadosRevisao{}, Pane: &paneP31},
+		} {
+			c := novo(t)
+			m.ReservaID = &c.resVig.ID
+			m.Geracao = &c.resVig.Geracao
+			if _, _, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, m); err == nil || output.AsError(err).Code != "contrato_divergente" {
+				t.Fatalf("escopo contraditório (%s) deveria falhar com contrato_divergente sem gravar divergência, veio %v", nome, err)
+			}
+			var div bool
+			_ = c.db.QueryRowContext(ctx, `SELECT divergencia FROM despacho_controle WHERE reserva_id = $1`, c.resVig.ID).Scan(&div)
+			if div {
+				t.Fatalf("escopo contraditório (%s) NÃO deveria persistir divergencia=true no controle!", nome)
+			}
+		}
+	})
+
+	t.Run("B3_devolucao_legitima_exec_herda_revisor", func(t *testing.T) {
+		c := novo(t)
+		// Preenche modelo_executor = Gemini e modelo_revisor = GPT no banco para reproduzir o cenário real.
+		if _, err := c.db.ExecContext(ctx, `UPDATE us SET modelo_executor = $1, esforco_executor = $2, modelo_revisor = $3, esforco_revisor = $4 WHERE projeto = 'orq' AND ref = 170`,
+			modGem, esfMed, "gpt-6.3-astra-medium", esfMed); err != nil {
+			t.Fatalf("seed modelos por papel: %v", err)
+		}
+		uExec, alt, err := c.st.AtualizarStatus(ctx, &c.coord, c.u, central.MudancaStatus{
+			Status: "exec", Rodada: &rod2, SHA: &sha2, CausaRetorno: &causaCI,
+			Achados:   &central.AchadosRevisao{Bloqueante: 1},
+			ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao, Pane: &paneP32,
+		})
+		if err != nil || !alt || uExec.Status != "exec" {
+			t.Fatalf("devolução legítima para exec omitindo papel/modelo deveria herdar revisor GPT e passar, veio us=%+v alt=%v err=%v", uExec, alt, err)
+		}
+	})
+
+	t.Run("B4_aprovacao_sem_pane_alvo_cruzado_e_renovacao_atomica", func(t *testing.T) {
+		dsn := pgteste.Novo(t)
+		st, err := central.Open(ctx, dsn)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		db, err := sql.Open("pgx", dsn)
+		if err != nil {
+			t.Fatalf("sql.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		coord, _ := st.RegistrarCoord(ctx, central.Registro{Nome: "coord-b4", Pane: "w1:p1", Projeto: "orq"})
+		u := refs.US{Projeto: "orq", Ref: 170}
+		u2 := refs.US{Projeto: "orq", Ref: 171}
+		o, _ := st.CriarOnda(ctx, coord, central.NovaOnda{Nome: "onda-b4", Titulo: "B4", Ate: "mr-pronta", Ordem: "livre", US: []refs.US{u, u2}})
+		cR2 := contratoImplementacaoValido()
+		cR2.Onda = fmt.Sprint(o.ID)
+		cR2.US = u.Chave()
+		cR2.Papel = "revisao"
+		cR2.Rodada = 2
+		cR2.SHA = sha2
+		cR2.ExecutorFamilia = &famExec
+		cR2.Escolhido = &central.ModeloContrato{
+			Alias: "revisor-padrao", Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium", Familia: "gpt",
+		}
+		res, _ := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+			OndaID: o.ID, US: &u, Classe: central.ClasseRevisor, Papel: "revisao", ChaveIdempotente: "b4-1",
+		})
+		// QAcross: contrato + alvo de orq/999 na reserva de orq/170 -> contrato_divergente!
+		c999 := cR2
+		c999.US = "orq/999"
+		if _, err := st.RegistrarDespacho(ctx, &coord, res.ID, c999, central.AlvoDespacho{US: "orq/999"}); err == nil || output.AsError(err).Code != "contrato_divergente" {
+			t.Fatalf("QAcross: RegistrarDespacho com alvo/contrato de outra US deveria falhar com contrato_divergente, veio %v", err)
+		}
+		// QAnopane: conferência sem pane observado NÃO autoriza aprovação!
+		if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, res.ID, cR2, central.IdentidadeObservada{
+			Harness: "codex", Modelo: "gpt-6.3-astra-medium", Esforco: "medium",
+		}); err != nil {
+			t.Fatalf("conferência sem pane: %v", err)
+		}
+		if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+			Rodada: 2, ReservaID: &res.ID, Geracao: &res.Geracao, SHA: &sha2,
+			Resultado: "aprovada", Achados: &central.AchadosRevisao{},
+		}); err == nil {
+			t.Fatalf("QAnopane: aprovação sem pane comprovado na reserva/conferência deveria falhar")
+		}
+		// QApane: renovação atômica com Observado=P31 e PaneID=P32 falha com divergencia_modelo SEM emitir us.despacho_conferido!
+		res2, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+			OndaID: o.ID, US: &u2, Classe: central.ClasseExecutor, Papel: "implementacao", ChaveIdempotente: "b4-2",
+		})
+		if err != nil {
+			t.Fatalf("reservar u2: %v", err)
+		}
+		cExec := contratoImplementacaoValido()
+		cExec.Onda = fmt.Sprint(o.ID)
+		cExec.US = u2.Chave()
+		statusExec := "exec"
+		if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+			ID: res2.ID, Geracao: res2.Geracao, PaneID: &paneP32, StatusUS: &statusExec, Papel: &papelExec, Rodada: &rod1,
+			Contrato: &cExec, Observado: &central.IdentidadeObservada{PaneID: paneP31, Harness: "agy", Modelo: modGem, Esforco: "medium"},
+		}); err == nil || output.AsError(err).Code != "divergencia_modelo" {
+			t.Fatalf("QApane: renovação atômica com P31 observado e P32 efetivo deveria falhar com divergencia_modelo, veio %v", err)
+		}
+		var nConf int
+		_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM evento WHERE tipo = 'us.despacho_conferido' AND detalhe::text LIKE '%"reserva_id":'||$1||'%'`, res2.ID).Scan(&nConf)
+		if nConf != 0 {
+			t.Fatalf("QApane: renovação atômica divergente NÃO deveria gravar evento intermediário us.despacho_conferido, encontrou %d", nConf)
+		}
+	})
+
+	t.Run("B5_barreira_reversao_v9_em_rodada_controlada", func(t *testing.T) {
+		c := novo(t)
+		if _, err := c.st.RegistrarRevisao(ctx, &c.coord, c.u, central.NovaRevisao{
+			Rodada: 2, ReservaID: &c.resVig.ID, Geracao: &c.resVig.Geracao, Pane: &paneP32,
+			SHA: &sha2, Resultado: "aprovada", Achados: &central.AchadosRevisao{},
+		}); err != nil {
+			t.Fatalf("aprovar R2 controlada: %v", err)
+		}
+		// Simula escritor v9 (sem set_config orq.escritor_revisao_2e) tentando sobrescrever R2 controlada!
+		if _, err := c.db.ExecContext(ctx, `UPDATE revisao_rodada SET resultado = 'devolvida' WHERE projeto = 'orq' AND ref = 170 AND ciclo = 1 AND rodada = 2`); err == nil {
+			t.Fatalf("B5: escritor v9 NÃO deveria conseguir sobrescrever rodada controlada (reserva_id IS NOT NULL)")
+		}
+		// Escrita legada legítima (INSERT e UPDATE de linha com reserva_id IS NULL) continua funcionando!
+		if _, err := c.db.ExecContext(ctx, `INSERT INTO revisao_rodada (projeto, ref, onda_id, ciclo, rodada, resultado, achados_informados, registrada_em, atualizada_em) VALUES ('orq', 170, $1, 1, 9, 'devolvida', false, '2026-12-14T18:00:00Z', '2026-12-14T18:00:00Z')`, c.ondaID); err != nil {
+			t.Fatalf("B5: INSERT legado v9 deveria continuar funcionando: %v", err)
+		}
+		if _, err := c.db.ExecContext(ctx, `UPDATE revisao_rodada SET resultado = 'aprovada' WHERE projeto = 'orq' AND ref = 170 AND ciclo = 1 AND rodada = 9`); err != nil {
+			t.Fatalf("B5: UPDATE legado v9 (reserva_id IS NULL) deveria continuar funcionando: %v", err)
+		}
+	})
+}

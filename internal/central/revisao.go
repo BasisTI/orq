@@ -422,7 +422,7 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 		}
 		// Valida vínculo da tentativa produtora (reserva, geração, pane), SHA obrigatório e identidade
 		// efetiva pós-herança (modelo, família e esforço separadamente) antes de aceitar a entrega.
-		modelo, esforco, familia, err = s.verificarEntregaRevisao(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada, n.Resultado, n.ReservaID, n.Geracao, n.Pane, n.SHA, modelo, esforco, familia)
+		modelo, esforco, familia, err = s.verificarEntregaRevisao(ctx, tx, alvo.Projeto, alvo.Ref, alvo.ondaID, cicloAtual, ciclo, n.Rodada, n.Resultado, n.ReservaID, n.Geracao, n.Pane, n.SHA, modelo, esforco, familia)
 		if err != nil {
 			return ResultadoRegistroRevisao{}, err
 		}
@@ -434,6 +434,11 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 		if n.Achados != nil {
 			informados = true
 			b, se, me = n.Achados.Bloqueante, n.Achados.Serio, n.Achados.Menor
+		}
+		if s.ultima >= 24 {
+			if _, err := tx.ExecContext(ctx, `SELECT set_config('orq.escritor_revisao_2e', 'on', true)`); err != nil {
+				return ResultadoRegistroRevisao{}, err
+			}
 		}
 		if s.ultima >= 24 && !n.CorrigirHistorico {
 			if _, err := tx.ExecContext(ctx, `UPDATE revisao_rodada

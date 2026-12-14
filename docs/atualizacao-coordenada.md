@@ -49,17 +49,21 @@ Execute em janela curta sem despachos em andamento:
 
 Caso a versão nova precise ser revertida após a virada:
 
-1. **Reverter `orq servidor`:**
+1. **Drenar tentativas e confirmar barreira no banco (antes de reverter):**
+   - Confirmar que não há tentativas ativas pendentes (`orq reserva listar`) e drenar entregas em andamento antes de trocar o binário do servidor.
+   - A migration `0024` instala a barreira `revisao_rodada_proteger_controlada_trg`: qualquer `UPDATE`/`DELETE` vindo de escritor anterior (API 9 / schema 23, que não sinaliza `orq.escritor_revisao_2e = 'on'`) sobre rodadas controladas (`reserva_id IS NOT NULL`) é bloqueado no PostgreSQL sem alterar a revisão nem o diário, enquanto escritas legadas legítimas (`INSERT` ou `UPDATE` em linhas com `reserva_id IS NULL`) seguem permitidas.
+2. **Reverter `orq servidor`:**
    - Voltar a imagem/binário do `orq servidor` para a tag/commit anterior (ex.: API 9/schema 23 ou API 8/schema 22).
    - Não é necessário desfazer migrations aditivas quando `leitor-minimo` e `escritor-minimo` continuam compatíveis com o binário anterior (schema 22 e 23 aceitam leitura 17+ e escrita 19+).
    - Conferir `GET /saude` e `GET /api/v1/versao`.
-2. **Reverter CLI, plugin e daemon em cada máquina:**
+3. **Reverter CLI, plugin e daemon em cada máquina:**
    - Rodar `orq upgrade --ref <commit-ou-tag-anterior>` (ou restaurar o binário/plugin anterior e reiniciar `orq daemon --detach`).
    - Reabrir TUIs abertas.
-3. **Validação pós-reversão:**
+4. **Validação pós-reversão e retomada para v10:**
    - Conferir que `GET /api/v1/versao` e `orq version` reportam a mesma `api.Versao`.
    - Conferir que `orq snapshot` e `orq diario` preservam integralmente os eventos gravados antes e durante a janela (nenhum evento apagado).
-   - Validar uma operação de escrita na versão revertida (ex.: criar reserva ou atualizar status) para comprovar que o banco aceita escrita normalmente.
+   - Validar uma escrita legada autorizada na versão revertida (ex.: criar reserva, atualizar status ou registrar revisão legada sem vínculo 2E) e confirmar que tentativas de alteração em rodadas controladas (`reserva_id IS NOT NULL`) são bloqueadas pela barreira.
+   - Ao retornar para v10, conferir conteúdo (`resultado`, `sha`, `achados`) e produtor (`reserva_id`, `geracao`) das rodadas controladas em `orq snapshot` e `orq metricas`.
 
 ## Verificação em ambiente descartável
 
