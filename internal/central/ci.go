@@ -122,6 +122,7 @@ type SinalCI struct {
 	PipelineSource        string  `json:"pipeline_source"`
 	Job                   string  `json:"job"`
 	Produtor              string  `json:"produtor,omitempty"`
+	ExternalID            string  `json:"external_id,omitempty"`
 	JobID                 int64   `json:"job_id"`
 	Tentativa             int     `json:"tentativa"`
 	SHA                   string  `json:"sha"`
@@ -129,6 +130,8 @@ type SinalCI struct {
 	FailureReason         *string `json:"failure_reason"`
 	AllowFailure          bool    `json:"allow_failure"`
 	WebURL                string  `json:"web_url"`
+	IniciadoEm            *string `json:"iniciado_em,omitempty"`
+	FinalizadoEm          *string `json:"finalizado_em,omitempty"`
 	DetectadoEm           string  `json:"detectado_em"`
 }
 
@@ -890,16 +893,16 @@ func (s *Store) registrarObservacaoCITx(ctx context.Context, tx *tx, donoID stri
 }
 
 const colsSinalCI = `SELECT id, observacao_id, forja, instancia, projeto, COALESCE(project_id, ''), mr_iid, mr_url,
-	pipeline_id, pipeline_status, pipeline_source, sha, job, produtor, job_id, tentativa, status,
-	failure_reason, allow_failure, COALESCE(web_url, ''), diagnostico_antecipado, aceite, detectado_em
+	pipeline_id, pipeline_status, pipeline_source, sha, job, produtor, external_id, job_id, tentativa, status,
+	failure_reason, allow_failure, COALESCE(web_url, ''), iniciado_em, finalizado_em, diagnostico_antecipado, aceite, detectado_em
 	FROM ci_sinal`
 
 func scanSinalCI(r scanner) (SinalCI, error) {
 	var s SinalCI
 	s.Tipo = TipoSinalFalhaObrigatoria
 	err := r.Scan(&s.ID, &s.ObservacaoID, &s.Forja, &s.Instancia, &s.Projeto, &s.ProjectID, &s.MRIID, &s.MRURL,
-		&s.PipelineID, &s.PipelineStatus, &s.PipelineSource, &s.SHA, &s.Job, &s.Produtor, &s.JobID, &s.Tentativa, &s.Status,
-		&s.FailureReason, &s.AllowFailure, &s.WebURL, &s.DiagnosticoAntecipado, &s.Aceite, &s.DetectadoEm)
+		&s.PipelineID, &s.PipelineStatus, &s.PipelineSource, &s.SHA, &s.Job, &s.Produtor, &s.ExternalID, &s.JobID, &s.Tentativa, &s.Status,
+		&s.FailureReason, &s.AllowFailure, &s.WebURL, &s.IniciadoEm, &s.FinalizadoEm, &s.DiagnosticoAntecipado, &s.Aceite, &s.DetectadoEm)
 	return s, err
 }
 
@@ -957,6 +960,7 @@ func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, boo
 	sig.SHA = strings.TrimSpace(sig.SHA)
 	sig.Job = strings.TrimSpace(sig.Job)
 	sig.Produtor = strings.TrimSpace(sig.Produtor)
+	sig.ExternalID = strings.TrimSpace(sig.ExternalID)
 	sig.PipelineStatus = strings.TrimSpace(sig.PipelineStatus)
 	sig.PipelineSource = strings.TrimSpace(sig.PipelineSource)
 	sig.Status = strings.TrimSpace(sig.Status)
@@ -1043,13 +1047,13 @@ func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, boo
 		err = tx.QueryRowContext(ctx, `
 			INSERT INTO ci_sinal (
 				observacao_id, dono_id, maquina_id, forja, instancia, projeto, project_id, mr_iid, mr_url,
-				pipeline_id, pipeline_status, pipeline_source, sha, job, produtor, job_id, tentativa, status,
-				failure_reason, allow_failure, web_url, diagnostico_antecipado, aceite, detectado_em
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?, TRUE, FALSE, ?)
+				pipeline_id, pipeline_status, pipeline_source, sha, job, produtor, external_id, job_id, tentativa, status,
+				failure_reason, allow_failure, web_url, iniciado_em, finalizado_em, diagnostico_antecipado, aceite, detectado_em
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?, ?, ?, TRUE, FALSE, ?)
 			RETURNING id`,
 			obs.ID, donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, nullStr(sig.ProjectID), sig.MRIID, sig.MRURL,
-			sig.PipelineID, sig.PipelineStatus, sig.PipelineSource, sig.SHA, sig.Job, sig.Produtor, sig.JobID, sig.Tentativa, sig.Status,
-			sig.FailureReason, nullStr(sig.WebURL), sig.DetectadoEm,
+			sig.PipelineID, sig.PipelineStatus, sig.PipelineSource, sig.SHA, sig.Job, sig.Produtor, sig.ExternalID, sig.JobID, sig.Tentativa, sig.Status,
+			sig.FailureReason, nullStr(sig.WebURL), sig.IniciadoEm, sig.FinalizadoEm, sig.DetectadoEm,
 		).Scan(&id)
 		if err != nil {
 			return err
@@ -1082,8 +1086,8 @@ func (s *Store) AvisosCIPendentes(ctx context.Context) ([]AvisoCI, error) {
 		args = append(args, EstadoAceiteObsoleta, m)
 		filtroDono, argsDono := condicaoDono(qctx, "s.dono_id")
 		sqlStr := `SELECT s.id, s.observacao_id, s.forja, s.instancia, s.projeto, COALESCE(s.project_id, ''), s.mr_iid, s.mr_url,
-			s.pipeline_id, s.pipeline_status, s.pipeline_source, s.sha, s.job, s.produtor, s.job_id, s.tentativa, s.status,
-			s.failure_reason, s.allow_failure, COALESCE(s.web_url, ''), s.diagnostico_antecipado, s.aceite, s.detectado_em,
+			s.pipeline_id, s.pipeline_status, s.pipeline_source, s.sha, s.job, s.produtor, s.external_id, s.job_id, s.tentativa, s.status,
+			s.failure_reason, s.allow_failure, COALESCE(s.web_url, ''), s.iniciado_em, s.finalizado_em, s.diagnostico_antecipado, s.aceite, s.detectado_em,
 			e.assinante, COALESCE(a.coordenador, ''), COALESCE(a.pane_id, '')
 			FROM ci_aviso_entrega e
 			JOIN ci_sinal s ON s.id = e.sinal_id
@@ -1102,8 +1106,8 @@ func (s *Store) AvisosCIPendentes(ctx context.Context) ([]AvisoCI, error) {
 			av.Sinal.Tipo = TipoSinalFalhaObrigatoria
 			if err := rows.Scan(
 				&av.Sinal.ID, &av.Sinal.ObservacaoID, &av.Sinal.Forja, &av.Sinal.Instancia, &av.Sinal.Projeto, &av.Sinal.ProjectID, &av.Sinal.MRIID, &av.Sinal.MRURL,
-				&av.Sinal.PipelineID, &av.Sinal.PipelineStatus, &av.Sinal.PipelineSource, &av.Sinal.SHA, &av.Sinal.Job, &av.Sinal.Produtor, &av.Sinal.JobID, &av.Sinal.Tentativa, &av.Sinal.Status,
-				&av.Sinal.FailureReason, &av.Sinal.AllowFailure, &av.Sinal.WebURL, &av.Sinal.DiagnosticoAntecipado, &av.Sinal.Aceite, &av.Sinal.DetectadoEm,
+				&av.Sinal.PipelineID, &av.Sinal.PipelineStatus, &av.Sinal.PipelineSource, &av.Sinal.SHA, &av.Sinal.Job, &av.Sinal.Produtor, &av.Sinal.ExternalID, &av.Sinal.JobID, &av.Sinal.Tentativa, &av.Sinal.Status,
+				&av.Sinal.FailureReason, &av.Sinal.AllowFailure, &av.Sinal.WebURL, &av.Sinal.IniciadoEm, &av.Sinal.FinalizadoEm, &av.Sinal.DiagnosticoAntecipado, &av.Sinal.Aceite, &av.Sinal.DetectadoEm,
 				&av.Assinante, &av.Coordenador, &av.PaneID,
 			); err != nil {
 				return err
