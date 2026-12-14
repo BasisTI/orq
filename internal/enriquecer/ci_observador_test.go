@@ -3625,3 +3625,203 @@ func TestObservadorCIRegressoesR19(t *testing.T) {
 		}
 	})
 }
+
+func TestObservadorCIRegressoesR20(t *testing.T) {
+	ctx := context.Background()
+
+	const (
+		f501App20 = `{"id":501,"name":"unit","status":"completed","conclusion":"failure","external_id":"linux","started_at":"2026-12-13T10:00:00Z","completed_at":"2026-12-13T10:05:00Z","app":{"id":20,"slug":"build"}}`
+		s503App20 = `{"id":503,"name":"unit","status":"completed","conclusion":"success","external_id":"linux","started_at":"2026-12-13T10:10:01Z","completed_at":"2026-12-13T10:12:00Z","app":{"id":20,"slug":"build"}}`
+		f501SemID = `{"id":501,"name":"unit","status":"completed","conclusion":"failure","external_id":"linux","started_at":"2026-12-13T10:00:00Z","completed_at":"2026-12-13T10:05:00Z","app":{"slug":"build"}}`
+		s503SemID = `{"id":503,"name":"unit","status":"completed","conclusion":"success","external_id":"linux","started_at":"2026-12-13T10:10:01Z","completed_at":"2026-12-13T10:12:00Z","app":{"slug":"build"}}`
+		f501App30 = `{"id":501,"name":"unit","status":"completed","conclusion":"failure","external_id":"linux","started_at":"2026-12-13T10:00:00Z","completed_at":"2026-12-13T10:05:00Z","app":{"id":30,"slug":"build"}}`
+	)
+
+	t.Run("B1-omitidos-apos-retry-comprovado-primeira-segunda-ambas-mantem-aceite-sem-sinal", func(t *testing.T) {
+		for _, tc := range []struct {
+			nome  string
+			mrIID int
+			r1    string
+			r2    string
+		}{
+			{
+				nome:  "ambas-omitem-id",
+				mrIID: 190,
+				r1:    fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, f501SemID, s503SemID),
+				r2:    fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, f501SemID, s503SemID),
+			},
+			{
+				nome:  "primeira-omite-id-segunda-restaura",
+				mrIID: 191,
+				r1:    fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, f501SemID, s503SemID),
+				r2:    fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, f501App20, s503App20),
+			},
+			{
+				nome:  "primeira-tem-id-segunda-omite",
+				mrIID: 192,
+				r1:    fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, f501App20, s503App20),
+				r2:    fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, f501SemID, s503SemID),
+			},
+		} {
+			t.Run(tc.nome, func(t *testing.T) {
+				st := abrirStoreCI(t)
+				mrURL := fmt.Sprintf("https://github.com/BasisTI/app/pull/%d", tc.mrIID)
+				sha := fmt.Sprintf("2020%04d2020%04d2020%04d2020%04d2020%04d", tc.mrIID, tc.mrIID, tc.mrIID, tc.mrIID, tc.mrIID)
+				_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "a", JobsObrigatorios: "unit"})
+				_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "b", JobsObrigatorios: "unit"})
+
+				completo := fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, f501App20, s503App20)
+				var mu sync.Mutex
+				leitura1, leitura2 := completo, completo
+				chamada := 0
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasSuffix(r.URL.Path, fmt.Sprintf("/pulls/%d", tc.mrIID)) {
+						fmt.Fprintf(w, `{"number":%d,"html_url":"%s","head":{"sha":"%s"}}`, tc.mrIID, mrURL, sha)
+						return
+					}
+					mu.Lock()
+					chamada++
+					n := chamada
+					b1, b2 := leitura1, leitura2
+					mu.Unlock()
+					if n%2 == 1 {
+						w.Write([]byte(b1))
+						return
+					}
+					w.Write([]byte(b2))
+				}))
+				defer srv.Close()
+
+				var entregas int
+				entregar := func(context.Context, central.AvisoCI) error { entregas++; return nil }
+
+				// Ciclo 0: recuperação comprovada com app.id=20 -> aceita, 0 sinais.
+				obs0 := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}, Entregar: entregar}
+				if err := obs0.Ciclo(ctx); err != nil {
+					t.Fatalf("%s ciclo 0: %v", tc.nome, err)
+				}
+				met, _ := st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{Forja: central.ForjaGitHub, MRIID: tc.mrIID})
+				if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != central.EstadoAceiteAceita || entregas != 0 {
+					t.Fatalf("%s ciclo 0: esperado aceita e 0 entregas, veio %+v entregas=%d", tc.nome, met.Observacoes, entregas)
+				}
+
+				// Ciclos 1 e 2 (após reinício): omissão de app.id -> DEVE continuar aceita com 0 sinais/entregas!
+				mu.Lock()
+				leitura1, leitura2 = tc.r1, tc.r2
+				mu.Unlock()
+				for i := 1; i <= 2; i++ {
+					obs := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}, Entregar: entregar}
+					if err := obs.Ciclo(ctx); err != nil {
+						t.Fatalf("%s ciclo %d: %v", tc.nome, i, err)
+					}
+					met, _ = st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{Forja: central.ForjaGitHub, MRIID: tc.mrIID})
+					if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != central.EstadoAceiteAceita {
+						t.Fatalf("%s ciclo %d: esperado aceita, veio %+v", tc.nome, i, met.Observacoes)
+					}
+					sinais, _ := st.ListarSinaisCI(ctx, central.FiltroSinaisCI{Forja: central.ForjaGitHub, MRIID: tc.mrIID})
+					if len(sinais) != 0 || entregas != 0 {
+						t.Fatalf("%s ciclo %d: esperado 0 sinais e 0 entregas, veio sinais=%d entregas=%d", tc.nome, i, len(sinais), entregas)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("B1-fluxo-inverso-primeira-sem-id-segunda-com-id-nao-reprova-nem-alerta-e-proximo-aceita", func(t *testing.T) {
+		st := abrirStoreCI(t)
+		mrURL := "https://github.com/BasisTI/app/pull/193"
+		sha := "2020019320200193202001932020019320200193"
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "a", JobsObrigatorios: "unit"})
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "b", JobsObrigatorios: "unit"})
+
+		semID := fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, f501SemID, s503SemID)
+		comID := fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, f501App20, s503App20)
+		var mu sync.Mutex
+		chamada := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/pulls/193") {
+				fmt.Fprintf(w, `{"number":193,"html_url":"%s","head":{"sha":"%s"}}`, mrURL, sha)
+				return
+			}
+			mu.Lock()
+			chamada++
+			n := chamada
+			mu.Unlock()
+			if n == 1 {
+				w.Write([]byte(semID))
+				return
+			}
+			if n == 2 {
+				w.Write([]byte(comID))
+				return
+			}
+			// Ciclo seguinte mesmo sem app.id já usa o histórico confirmado na leitura 2!
+			w.Write([]byte(semID))
+		}))
+		defer srv.Close()
+
+		var entregas int
+		entregar := func(context.Context, central.AvisoCI) error { entregas++; return nil }
+
+		// Ciclo 0: 1ª leitura sem ID, 2ª leitura com app.id=20 -> NÃO reprova nem alerta!
+		obs0 := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}, Entregar: entregar}
+		if err := obs0.Ciclo(ctx); err != nil {
+			t.Fatalf("Fluxo inverso ciclo 0: %v", err)
+		}
+		met, _ := st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{Forja: central.ForjaGitHub, MRIID: 193})
+		if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite == central.EstadoAceiteReprovada || entregas != 0 {
+			t.Fatalf("Fluxo inverso ciclo 0: não deveria reprovar nem entregar, veio %+v entregas=%d", met.Observacoes, entregas)
+		}
+
+		// Ciclo 1 (após reinício): histórico já tem app:20 -> aceita com 0 entregas!
+		obs1 := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}, Entregar: entregar}
+		if err := obs1.Ciclo(ctx); err != nil {
+			t.Fatalf("Fluxo inverso ciclo 1: %v", err)
+		}
+		met, _ = st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{Forja: central.ForjaGitHub, MRIID: 193})
+		if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != central.EstadoAceiteAceita || entregas != 0 {
+			t.Fatalf("Fluxo inverso ciclo 1: esperado aceita e 0 entregas, veio %+v entregas=%d", met.Observacoes, entregas)
+		}
+	})
+
+	t.Run("B1-produtores-contraditorios-apos-retry-fica-inconclusivo-sem-alerta-indevido", func(t *testing.T) {
+		st := abrirStoreCI(t)
+		mrURL := "https://github.com/BasisTI/app/pull/194"
+		sha := "2020019420200194202001942020019420200194"
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "a", JobsObrigatorios: "unit"})
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "b", JobsObrigatorios: "unit"})
+
+		var mu sync.Mutex
+		body := fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, f501App20, s503App20)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/pulls/194") {
+				fmt.Fprintf(w, `{"number":194,"html_url":"%s","head":{"sha":"%s"}}`, mrURL, sha)
+				return
+			}
+			mu.Lock()
+			b := body
+			mu.Unlock()
+			w.Write([]byte(b))
+		}))
+		defer srv.Close()
+
+		var entregas int
+		entregar := func(context.Context, central.AvisoCI) error { entregas++; return nil }
+
+		obs0 := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}, Entregar: entregar}
+		if err := obs0.Ciclo(ctx); err != nil {
+			t.Fatalf("Ciclo 0: %v", err)
+		}
+
+		// Ciclo 1: 501 muda contraditoriamente de app 20 -> 30 -> inconclusivo sem alerta indevido!
+		mu.Lock()
+		body = fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, f501App30, s503App20)
+		mu.Unlock()
+		obs1 := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}, Entregar: entregar}
+		_ = obs1.Ciclo(ctx)
+		met, _ := st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{Forja: central.ForjaGitHub, MRIID: 194})
+		if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != central.EstadoAceiteInconclusivo || entregas != 0 {
+			t.Fatalf("Contraditório após retry: esperado inconclusivo e 0 entregas, veio %+v entregas=%d", met.Observacoes, entregas)
+		}
+	})
+}

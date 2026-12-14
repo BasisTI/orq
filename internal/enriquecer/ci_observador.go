@@ -406,16 +406,20 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 		return estadoConfirmadoAlvo{confirmado: false}, err
 	}
 
-	if obsBase.PipelineIniciadaEm == nil {
-		obsBase.PipelineIniciadaEm = menorInicioJobs(jobs)
-	}
-
 	// No GitHub, persiste o histórico completo de todos os check-runs (verdes, em curso e falhos)
-	// por job_id imutável sem alterar o estado_aceite/duração de observação já existente (R13).
+	// por job_id imutável e enriquece a lista ATUAL com os campos canônicos já conhecidos e não
+	// conflitantes do histórico antes de agrupar tentativas ativas, derivar status ou emitir avisos (B1 R20).
+	var conflitoIdentPorID map[int64]bool
 	if alvo.Forja == central.ForjaGitHub && len(jobs) > 0 {
-		if err := o.St.RegistrarChecksCI(ctx, obsBase, jobsParaChecksCI(obsBase, jobs)); err != nil {
+		var err error
+		jobs, conflitoIdentPorID, err = o.registrarEEnriquecerChecksGitHub(ctx, alvo, obsBase, jobs)
+		if err != nil {
 			return estadoConfirmadoAlvo{confirmado: false}, err
 		}
+	}
+
+	if obsBase.PipelineIniciadaEm == nil {
+		obsBase.PipelineIniciadaEm = menorInicioJobs(jobs)
 	}
 
 	ativas := ResumirTentativasAtivasForja(alvo.Forja, jobs)
@@ -452,7 +456,7 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 		err := o.avaliarAceite(ctx, alvo, mr, obsBase, obrigatoriosDeclarados(assinaturas), jobs, ativas)
 		return est, err
 	case "failed", "canceled", "skipped", "manual":
-		resFalhas, err := o.avaliarFalhasObrigatorias(ctx, alvo, mr, obsBase, assinaturas, ativas)
+		resFalhas, err := o.avaliarFalhasObrigatorias(ctx, alvo, mr, obsBase, assinaturas, ativas, conflitoIdentPorID)
 		if err != nil {
 			return estadoConfirmadoAlvo{confirmado: false}, err
 		}
@@ -465,9 +469,19 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 		if resFalhas.ativasConf != nil {
 			est.ativas = resFalhas.ativasConf
 		}
-		// S3: se a leitura inicial ou a confirmação revelar retry/job obrigatório ativo (ex.: 502 running),
-		// descarta o desfecho terminal antigo e mantém observação pendente até nova leitura consistente.
-		if resFalhas.descartado || resFalhas.temJobAtivo || temJobObrigatorioAtivo(ativas) {
+		// B1 R20: se todas as falhas detectadas na lista atual pertencem a checks em conflito de
+		// identidade, suspende em inconclusivo sem gravar reprovada nem emitir alerta indevido.
+		if resFalhas.conflitoIdentidade && len(resFalhas.falhasConfirmadasPorID) == 0 {
+			obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
+			obsBase.UltimoErroCodigo = ErrRespostaInvalida
+			obsBase.UltimoErroMensagem = "inconsistência: check-run em conflito de identidade no escopo"
+			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+			return est, err
+		}
+		// S3 / B1 R20: se a leitura inicial ou a confirmação revelar retry/job obrigatório ativo ou
+		// se a confirmação no GitHub já comprovou a substituição da falha por retry verde, descarta
+		// o desfecho terminal antigo e mantém observação pendente até nova leitura consistente.
+		if resFalhas.descartado || resFalhas.temJobAtivo || resFalhas.falhaResolvidaNaConf || temJobObrigatorioAtivo(ativas) {
 			obsBase.EstadoAceite = central.EstadoAceitePendente
 			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
 			return est, err
@@ -503,7 +517,7 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 		if _, err := o.St.RegistrarObservacaoCI(ctx, obsBase); err != nil {
 			return estadoConfirmadoAlvo{confirmado: false}, err
 		}
-		resFalhas, err := o.avaliarFalhasObrigatorias(ctx, alvo, mr, obsBase, assinaturas, ativas)
+		resFalhas, err := o.avaliarFalhasObrigatorias(ctx, alvo, mr, obsBase, assinaturas, ativas, conflitoIdentPorID)
 		if err != nil {
 			return estadoConfirmadoAlvo{confirmado: false}, err
 		}
@@ -572,6 +586,8 @@ type resultadoAvaliacaoFalhas struct {
 	resolvidosPorID        map[int64]bool
 	ativasConf             []TentativaAtivaCI
 	temJobAtivo            bool
+	falhaResolvidaNaConf   bool
+	conflitoIdentidade     bool
 	descartado             bool
 }
 
@@ -585,6 +601,7 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 	obsBase central.ObservacaoCI,
 	assinaturas []central.AssinaturaCI,
 	ativas []TentativaAtivaCI,
+	conflitoIdentInicial map[int64]bool,
 ) (resultadoAvaliacaoFalhas, error) {
 	res := resultadoAvaliacaoFalhas{
 		falhasConfirmadasPorID: map[int64]bool{},
@@ -593,6 +610,10 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 	var candidatas []TentativaAtivaCI
 	for _, a := range ativas {
 		if !falhaObrigatoriaDefinitiva(alvo.Forja, a.Job) {
+			continue
+		}
+		if conflitoIdentInicial[a.Job.ID] {
+			res.conflitoIdentidade = true
 			continue
 		}
 		if !jobInteressaAssinantes(a.Job.Name, assinaturas) {
@@ -633,14 +654,20 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 		_, _ = o.St.RegistrarObservacaoCI(ctx, obsBase)
 		return res, err
 	}
+	var conflitoIdentConf map[int64]bool
 	if alvo.Forja == central.ForjaGitHub && len(jobsConf) > 0 {
-		if err := o.St.RegistrarChecksCI(ctx, obsBase, jobsParaChecksCI(obsBase, jobsConf)); err != nil {
+		var err error
+		jobsConf, conflitoIdentConf, err = o.registrarEEnriquecerChecksGitHub(ctx, alvo, obsBase, jobsConf)
+		if err != nil {
 			return res, err
 		}
 	}
 	ativasConf := ResumirTentativasAtivasForja(alvo.Forja, jobsConf)
 	res.ativasConf = ativasConf
 	res.temJobAtivo = temJobObrigatorioAtivo(ativasConf)
+	if alvo.Forja == central.ForjaGitHub && len(ativasConf) > 0 && derivarStatusGitHub(ativasConf) == "success" {
+		res.falhaResolvidaNaConf = true
+	}
 	porID := map[int64]TentativaAtivaCI{}
 	for _, a := range ativasConf {
 		porID[a.Job.ID] = a
@@ -655,6 +682,10 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 		if !existeID {
 			// Confirmação não trouxe o mesmo job_id: se foi substituído por retry válido em ativasConf,
 			// entregarAvisosPendentes cancelará via sinalSubstituidoPorJob; se foi resposta vazia/parcial, suspende (S2).
+			continue
+		}
+		if conflitoIdentConf[atual.Job.ID] {
+			res.conflitoIdentidade = true
 			continue
 		}
 		if atual.Job.Status != "failed" || atual.Job.AllowFailure || atual.Job.Retried || FalhaTransitoriaCI(atual.Job.FailureReason) {
@@ -809,7 +840,9 @@ func (o *ObservadorCI) avaliarAceite(
 				return err
 			}
 			if len(jobsConf) > 0 {
-				if err := o.St.RegistrarChecksCI(ctx, obsBase, jobsParaChecksCI(obsBase, jobsConf)); err != nil {
+				var err error
+				jobsConf, _, err = o.registrarEEnriquecerChecksGitHub(ctx, alvo, obsBase, jobsConf)
+				if err != nil {
 					return err
 				}
 			}
@@ -1169,6 +1202,73 @@ func jobsParaChecksCI(obs central.ObservacaoCI, jobs []JobCI) []central.CheckCI 
 		})
 	}
 	return out
+}
+
+// registrarEEnriquecerChecksGitHub persiste o lote atual em ci_check e enriquece APENAS os checks
+// presentes na lista atual `jobs` (por job_id no mesmo escopo dono/máquina/PR/SHA/pipeline) com os
+// campos canônicos já conhecidos e não conflitantes do histórico (B1 R20):
+//   - nunca acrescenta checks ausentes da leitura atual;
+//   - nunca usa metadados de outro job_id nem de registro com ConflitoIdentidade;
+//   - devolve também os job_ids presentes que estão em ConflitoIdentidade para impedir alertas indevidos.
+func (o *ObservadorCI) registrarEEnriquecerChecksGitHub(
+	ctx context.Context,
+	alvo AlvoCI,
+	obsBase central.ObservacaoCI,
+	jobs []JobCI,
+) ([]JobCI, map[int64]bool, error) {
+	if alvo.Forja != central.ForjaGitHub || len(jobs) == 0 {
+		return jobs, nil, nil
+	}
+	if err := o.St.RegistrarChecksCI(ctx, obsBase, jobsParaChecksCI(obsBase, jobs)); err != nil {
+		return nil, nil, err
+	}
+	hist, err := o.St.ListarChecksCI(ctx, central.FiltroSinaisCI{
+		Forja:      alvo.Forja,
+		Instancia:  obsBase.Instancia,
+		Projeto:    alvo.Projeto,
+		MRIID:      alvo.MRIID,
+		SHA:        obsBase.SHA,
+		PipelineID: obsBase.PipelineID,
+		SoDaqui:    true,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	porID := make(map[int64]central.CheckCI, len(hist))
+	for _, h := range hist {
+		porID[h.JobID] = h
+	}
+	conflitoIdent := map[int64]bool{}
+	enriquecidos := make([]JobCI, len(jobs))
+	for i, j := range jobs {
+		out := j
+		if h, ok := porID[j.ID]; ok {
+			if h.ConflitoIdentidade {
+				conflitoIdent[j.ID] = true
+			} else {
+				appID, suiteID := central.ExtrairAppESuiteProdutorCI(h.Produtor)
+				if out.AppID == 0 && appID > 0 {
+					out.AppID = appID
+				}
+				if out.SuiteID == 0 && suiteID > 0 {
+					out.SuiteID = suiteID
+				}
+				if strings.TrimSpace(out.ExternalID) == "" && strings.TrimSpace(h.ExternalID) != "" {
+					out.ExternalID = h.ExternalID
+				}
+				if (out.StartedAt == nil || strings.TrimSpace(*out.StartedAt) == "") && h.IniciadoEm != nil && strings.TrimSpace(*h.IniciadoEm) != "" {
+					v := *h.IniciadoEm
+					out.StartedAt = &v
+				}
+				if (out.FinishedAt == nil || strings.TrimSpace(*out.FinishedAt) == "") && h.FinalizadoEm != nil && strings.TrimSpace(*h.FinalizadoEm) != "" {
+					v := *h.FinalizadoEm
+					out.FinishedAt = &v
+				}
+			}
+		}
+		enriquecidos[i] = out
+	}
+	return enriquecidos, conflitoIdent, nil
 }
 
 type checkHistItem struct {

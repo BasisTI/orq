@@ -2,6 +2,7 @@ package central
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -144,6 +145,23 @@ func formatarComponentesProdutorCI(comp map[string]string) string {
 // NormalizarProdutorCI devolve a representação canônica ordenada por componentes (ex.: app:20|suite:1020).
 func NormalizarProdutorCI(p string) string {
 	return formatarComponentesProdutorCI(parseComponentesProdutorCI(p))
+}
+
+// ExtrairAppESuiteProdutorCI extrai os IDs numéricos canônicos de `app` e `suite` de um produtor
+// persistido (ex.: "app:20|suite:1020"), devolvendo 0 para componentes ausentes ou não numéricos.
+func ExtrairAppESuiteProdutorCI(p string) (appID, suiteID int64) {
+	comp := parseComponentesProdutorCI(p)
+	if v := comp["app"]; v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			appID = n
+		}
+	}
+	if v := comp["suite"]; v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			suiteID = n
+		}
+	}
+	return appID, suiteID
 }
 
 // MesclarProdutorCI funde dois produtores por componentes canônicos (app numérico, suite ou
