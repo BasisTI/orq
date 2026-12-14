@@ -1294,25 +1294,24 @@ func (s *Store) verificarEntregaRevisao(
 		)
 	}
 	if resultado != "aprovada" {
-		// Preenche modelo/esforço/família omitidos pela identidade da tentativa atual (sem herdar rodada anterior).
-		if modelo == nil || strings.TrimSpace(*modelo) == "" {
-			m := dc.EsperadoModelo
-			modelo = &m
-		}
-		if (esforco == nil || strings.TrimSpace(*esforco) == "") && dc.EsperadoEsforco != "" {
-			e := dc.EsperadoEsforco
-			esforco = &e
-		}
-		if familia == nil || strings.TrimSpace(*familia) == "" {
-			if f, ok := FamiliaDe(*modelo); ok {
-				ch := f.Chave
-				familia = &ch
-			} else if dc.EsperadoFamilia != "" {
-				f := dc.EsperadoFamilia
-				familia = &f
+		conferenciaPositiva := dc.Conferido && !dc.Divergencia && dc.Geracao == resAtivaGen &&
+			dc.PaneObservado != nil && strings.TrimSpace(*dc.PaneObservado) != ""
+		if !conferenciaPositiva {
+			// Sem conferência positiva (pendente ou divergente): preserva ausência de modelo/esforço
+			// para não atribuir falhas ou devoluções ao modelo apenas previsto no contrato.
+			if familia == nil || strings.TrimSpace(*familia) == "" {
+				if modelo != nil && strings.TrimSpace(*modelo) != "" {
+					if f, ok := FamiliaDe(*modelo); ok {
+						ch := f.Chave
+						familia = &ch
+					}
+				}
 			}
+			return modelo, esforco, familia, nil
 		}
-		return modelo, esforco, familia, nil
+		// Com conferência positiva, exige compatibilidade com o produtor conferido (impedindo
+		// mistura de declarações incompatíveis) e resolve campos omitidos a partir dele.
+		return validarIdentidadeEfetivaControle(dc, modelo, esforco, familia, fmt.Sprintf("na revisão (%s)", resultado))
 	}
 
 	if dc.Divergencia || !dc.Conferido {
@@ -1583,9 +1582,9 @@ func (s *Store) classificarEResolverTentativaStatusTx(
 	efPane, efPapel *string,
 	efRodada *int,
 	modeloSolicitado, esforcoSolicitado *string,
-) (resResolvidaID int64, op tipoOperacaoStatus, efeito efeitoStatus, errNegocio error, persistiuDivergencia bool, errDB error) {
+) (resResolvidaID int64, op tipoOperacaoStatus, efeito efeitoStatus, modResolvido, esfResolvido *string, errNegocio error, persistiuDivergencia bool, errDB error) {
 	if s.ultima < 24 {
-		return 0, opStatusLegado, efeitoStatusNormal, nil, false, nil
+		return 0, opStatusLegado, efeitoStatusNormal, nil, nil, nil, false, nil
 	}
 
 	var temControleUS bool
@@ -1594,7 +1593,7 @@ func (s *Store) classificarEResolverTentativaStatusTx(
 			SELECT 1 FROM despacho_controle
 			WHERE projeto = ? AND ref = ?
 		)`, alvo.Projeto, alvo.Ref).Scan(&temControleUS); err != nil {
-		return 0, opStatusLegado, efeitoStatusNormal, nil, false, err
+		return 0, opStatusLegado, efeitoStatusNormal, nil, nil, nil, false, err
 	}
 
 	temAlgumID := m.ReservaID != nil || m.Geracao != nil
@@ -1610,7 +1609,7 @@ func (s *Store) classificarEResolverTentativaStatusTx(
 	}
 
 	if op == opStatusLegado {
-		return 0, op, efeitoStatusNormal, nil, false, nil
+		return 0, op, efeitoStatusNormal, nil, nil, nil, false, nil
 	}
 
 	// Carrega reserva ativa da US com onda e validade (priorizando classe de revisão em entrega combinada
@@ -1634,7 +1633,7 @@ func (s *Store) classificarEResolverTentativaStatusTx(
 		if errAt == nil {
 			temAtiva = true
 		} else if !semLinha(errAt) {
-			return 0, op, efeitoStatusNormal, nil, false, errAt
+			return 0, op, efeitoStatusNormal, nil, nil, nil, false, errAt
 		}
 	}
 	errConf := tx.QueryRowContext(ctx, `
@@ -1650,7 +1649,7 @@ func (s *Store) classificarEResolverTentativaStatusTx(
 			ativoID, ativoGen, temAtiva = confID, confGen, true
 		}
 	} else if !semLinha(errConf) {
-		return 0, op, efeitoStatusNormal, nil, false, errConf
+		return 0, op, efeitoStatusNormal, nil, nil, nil, false, errConf
 	}
 	if !temAtiva {
 		errAny := tx.QueryRowContext(ctx, `
@@ -1661,7 +1660,7 @@ func (s *Store) classificarEResolverTentativaStatusTx(
 		if errAny == nil {
 			temAtiva = true
 		} else if !semLinha(errAny) {
-			return 0, op, efeitoStatusNormal, nil, false, errAny
+			return 0, op, efeitoStatusNormal, nil, nil, nil, false, errAny
 		}
 	}
 
@@ -1675,7 +1674,7 @@ func (s *Store) classificarEResolverTentativaStatusTx(
 			m.ReservaID != nil && m.Geracao != nil && rodadaRev >= 1 {
 			existente, achou, errLer := s.lerRevisaoRodada(ctx, tx, alvo.Projeto, alvo.Ref, atual.Ciclo, rodadaRev)
 			if errLer != nil {
-				return 0, op, efeitoStatusNormal, nil, false, errLer
+				return 0, op, efeitoStatusNormal, nil, nil, nil, false, errLer
 			}
 			if achou && existente.ReservaID != nil && *existente.ReservaID == *m.ReservaID &&
 				existente.Geracao != nil && *existente.Geracao == *m.Geracao &&
@@ -1705,48 +1704,48 @@ func (s *Store) classificarEResolverTentativaStatusTx(
 				}
 				if igual {
 					// Repetição integral pós-liberação: encerra sem escrita alguma (efeitoStatusNoOp)!
-					return 0, op, efeitoStatusNoOp, nil, false, nil
+					return 0, op, efeitoStatusNoOp, nil, nil, nil, false, nil
 				}
 			}
 		}
 
 		if !temAtiva {
-			return 0, op, efeitoStatusNormal, erroContrato(
+			return 0, op, efeitoStatusNormal, nil, nil, erroContrato(
 				"tentativa_encerrada",
 				fmt.Sprintf("não há reserva ativa para %s/%d correspondente à tentativa informada", alvo.Projeto, alvo.Ref),
 				"descarte a entrega da tentativa encerrada ou obtenha nova reserva",
 			), false, nil
 		}
 		if m.ReservaID != nil && *m.ReservaID != ativoID {
-			return 0, op, efeitoStatusNormal, erroContrato(
+			return 0, op, efeitoStatusNormal, nil, nil, erroContrato(
 				"tentativa_encerrada",
 				fmt.Sprintf("entrega da reserva %d não corresponde à reserva ativa %d", *m.ReservaID, ativoID),
 				"descarte a entrega da tentativa anterior e aguarde a tentativa vigente",
 			), false, nil
 		}
 		if m.Geracao != nil && *m.Geracao != ativoGen {
-			return 0, op, efeitoStatusNormal, erroContrato(
+			return 0, op, efeitoStatusNormal, nil, nil, erroContrato(
 				"tentativa_encerrada",
 				fmt.Sprintf("entrega da geração %d não corresponde à geração ativa %d da reserva %d", *m.Geracao, ativoGen, ativoID),
 				"descarte a entrega da geração anterior e aguarde a tentativa vigente",
 			), false, nil
 		}
 		if m.ReservaID == nil || m.Geracao == nil {
-			return 0, op, efeitoStatusNormal, erroContrato(
+			return 0, op, efeitoStatusNormal, nil, nil, erroContrato(
 				"tentativa_obrigatoria",
 				fmt.Sprintf("operação controlada em %s/%d exige identificar o par completo da tentativa produtora (--reserva e --geracao)", alvo.Projeto, alvo.Ref),
 				fmt.Sprintf("informe --reserva %d --geracao %d (e --pane se aplicável), ou use `orq us revisao` + `orq us status done`", ativoID, ativoGen),
 			), false, nil
 		}
 		if ativoVenc <= agoraStr {
-			return 0, op, efeitoStatusNormal, conflito(
+			return 0, op, efeitoStatusNormal, nil, nil, conflito(
 				CodigoReservaExpirada,
 				fmt.Sprintf("reserva %d venceu em %s e não pode autorizar entrega", ativoID, ativoVenc),
 				"reconcilie o pane e obtenha uma nova reserva antes de entregar",
 			), false, nil
 		}
 		if ativoOnda != alvo.ondaID {
-			return 0, op, efeitoStatusNormal, erroContrato(
+			return 0, op, efeitoStatusNormal, nil, nil, erroContrato(
 				"tentativa_encerrada",
 				fmt.Sprintf("reserva ativa %d pertence à onda %d, não à onda atual %d", ativoID, ativoOnda, alvo.ondaID),
 				"obtenha uma reserva na onda atual da US",
@@ -1755,56 +1754,56 @@ func (s *Store) classificarEResolverTentativaStatusTx(
 		// Confere se a reserva ativa possui controle de OUTRO ciclo/onda (ex.: reabertura C1 -> C2).
 		if dcAt, errDC := lerControleDespachoTx(ctx, tx, ativoID); errDC == nil {
 			if dcAt.Ciclo != atual.Ciclo || dcAt.OndaID != alvo.ondaID {
-				return 0, op, efeitoStatusNormal, erroContrato(
+				return 0, op, efeitoStatusNormal, nil, nil, erroContrato(
 					"tentativa_encerrada",
 					fmt.Sprintf("reserva %d pertence ao ciclo %d (onda %d), não ao ciclo atual %d (onda %d)", ativoID, dcAt.Ciclo, dcAt.OndaID, atual.Ciclo, alvo.ondaID),
 					"obtenha e confira uma nova reserva para o ciclo atual",
 				), false, nil
 			}
 		} else if !semLinha(errDC) {
-			return 0, op, efeitoStatusNormal, nil, false, errDC
+			return 0, op, efeitoStatusNormal, nil, nil, nil, false, errDC
 		}
 
 		// Tentativa produtora válida, vigente e autorizada no ciclo/onda atuais!
 		if m.Status == "wait" {
 			if m.Pane != nil || m.Papel != nil || m.Rodada != nil || m.Modelo != nil || m.Esforco != nil {
-				return 0, op, efeitoStatusNormal, uso(
+				return 0, op, efeitoStatusNormal, nil, nil, uso(
 					"transição para wait sob controle de despacho não pode alterar pane, papel, rodada, modelo ou esforço conferidos da tentativa",
 					"use `orq us status <ref> wait` sem flags de identidade para preservar o pane conferido",
 				), false, nil
 			}
-			return ativoID, op, efeitoStatusNormal, nil, false, nil
+			return ativoID, op, efeitoStatusNormal, nil, nil, nil, false, nil
 		}
 		if err := s.verificarBloqueioDivergenciaUS(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
-			return ativoID, op, efeitoStatusNormal, err, false, nil
+			return ativoID, op, efeitoStatusNormal, nil, nil, err, false, nil
 		}
 		if !temConfAtv || confID != ativoID {
-			return ativoID, op, efeitoStatusNormal, nil, false, nil
+			return ativoID, op, efeitoStatusNormal, nil, nil, nil, false, nil
 		}
 		// Campos omitidos (modeloSolicitado/esforcoSolicitado == nil) herdam da tentativa atual (dc),
 		// nunca de valores antigos deixados na US por uma rodada anterior (B1 R11).
-		errNeg, pers, errTx := s.validarIdentidadeContraControleStatusTx(ctx, tx, coord, confID, confGen, true, m.Status, temRevisao, m.SHA, efPane, efPapel, efRodada, modeloSolicitado, esforcoSolicitado)
-		return ativoID, op, efeitoStatusNormal, errNeg, pers, errTx
+		modRes, esfRes, errNeg, pers, errTx := s.validarIdentidadeContraControleStatusTx(ctx, tx, coord, confID, confGen, true, m.Status, temRevisao, m.SHA, efPane, efPapel, efRodada, modeloSolicitado, esforcoSolicitado)
+		return ativoID, op, efeitoStatusNormal, modRes, esfRes, errNeg, pers, errTx
 	}
 
 	// 2. Operação administrativa explícita (sem IDs de tentativa e sem revisão combinada):
 	// `wait` de recuperação sob controle 2E é permitido APENAS sem alterar identidade da tentativa!
 	if m.Status == "wait" {
 		if m.Pane != nil || m.Papel != nil || m.Rodada != nil || m.Modelo != nil || m.Esforco != nil {
-			return 0, op, efeitoStatusNormal, uso(
+			return 0, op, efeitoStatusNormal, nil, nil, uso(
 				"recuperação administrativa para wait sob controle de despacho não pode alterar pane, papel, rodada, modelo ou esforço da tentativa",
 				"use apenas `orq us status <ref> wait` sem flags de identidade",
 			), false, nil
 		}
-		return 0, op, efeitoStatusNormal, nil, false, nil
+		return 0, op, efeitoStatusNormal, nil, nil, nil, false, nil
 	}
 	if err := s.verificarBloqueioDivergenciaUS(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
-		return 0, op, efeitoStatusNormal, err, false, nil
+		return 0, op, efeitoStatusNormal, nil, nil, err, false, nil
 	}
 	resID, resGen, ativa := confID, confGen, temConfAtv
 	if !ativa {
 		if m.Status != "done" {
-			return 0, op, efeitoStatusNormal, nil, false, nil
+			return 0, op, efeitoStatusNormal, nil, nil, nil, false, nil
 		}
 		errUlt := tx.QueryRowContext(ctx, `
 			SELECT dc.reserva_id, dc.geracao
@@ -1813,14 +1812,14 @@ func (s *Store) classificarEResolverTentativaStatusTx(
 			  AND dc.conferido = TRUE AND dc.divergencia = FALSE
 			ORDER BY dc.id DESC LIMIT 1`, alvo.Projeto, alvo.Ref, atual.Ciclo, alvo.ondaID).Scan(&resID, &resGen)
 		if semLinha(errUlt) {
-			return 0, op, efeitoStatusNormal, nil, false, nil
+			return 0, op, efeitoStatusNormal, nil, nil, nil, false, nil
 		}
 		if errUlt != nil {
-			return 0, op, efeitoStatusNormal, nil, false, errUlt
+			return 0, op, efeitoStatusNormal, nil, nil, nil, false, errUlt
 		}
 	}
-	errNeg, pers, errTx := s.validarIdentidadeContraControleStatusTx(ctx, tx, coord, resID, resGen, ativa, m.Status, false, nil, efPane, efPapel, efRodada, modeloSolicitado, esforcoSolicitado)
-	return resID, op, efeitoStatusNormal, errNeg, pers, errTx
+	modRes, esfRes, errNeg, pers, errTx := s.validarIdentidadeContraControleStatusTx(ctx, tx, coord, resID, resGen, ativa, m.Status, false, nil, efPane, efPapel, efRodada, modeloSolicitado, esforcoSolicitado)
+	return resID, op, efeitoStatusNormal, modRes, esfRes, errNeg, pers, errTx
 }
 
 // validarIdentidadeContraControleStatusTx valida PRIMEIRO o escopo (papel, rodada e SHA) antes de
@@ -1837,18 +1836,18 @@ func (s *Store) validarIdentidadeContraControleStatusTx(
 	paneEfetivo, papelEfetivo *string,
 	rodadaEfetiva *int,
 	modeloEfetivo, esforcoEfetivo *string,
-) (errNegocio error, persistiuDivergencia bool, errDB error) {
+) (modResolvido, esfResolvido *string, errNegocio error, persistiuDivergencia bool, errDB error) {
 	dc, err := lerControleDespachoTx(ctx, tx, resID)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, nil, false, err
 	}
 
 	// 1. Escopo da entrega (papel, rodada, SHA) ANTES de qualquer persistência de divergência!
 	if papelEfetivo != nil && strings.TrimSpace(*papelEfetivo) != "" && strings.TrimSpace(*papelEfetivo) != dc.Papel {
-		return erroContrato("contrato_divergente", fmt.Sprintf("papel %q em us status (%s) diverge do papel conferido %q na reserva %d", *papelEfetivo, statusDestino, dc.Papel, resID), "use o papel do contrato conferido"), false, nil
+		return nil, nil, erroContrato("contrato_divergente", fmt.Sprintf("papel %q em us status (%s) diverge do papel conferido %q na reserva %d", *papelEfetivo, statusDestino, dc.Papel, resID), "use o papel do contrato conferido"), false, nil
 	}
 	if rodadaEfetiva != nil && *rodadaEfetiva > 0 && *rodadaEfetiva != dc.Rodada {
-		return erroContrato("contrato_divergente", fmt.Sprintf("rodada %d em us status (%s) diverge da rodada conferida %d na reserva %d", *rodadaEfetiva, statusDestino, dc.Rodada, resID), "use a rodada do contrato conferido"), false, nil
+		return nil, nil, erroContrato("contrato_divergente", fmt.Sprintf("rodada %d em us status (%s) diverge da rodada conferida %d na reserva %d", *rodadaEfetiva, statusDestino, dc.Rodada, resID), "use a rodada do contrato conferido"), false, nil
 	}
 	if temRevisao && strings.TrimSpace(dc.SHA) != "" {
 		shaStr := ""
@@ -1856,7 +1855,7 @@ func (s *Store) validarIdentidadeContraControleStatusTx(
 			shaStr = strings.TrimSpace(*shaEntrega)
 		}
 		if (statusDestino == "done" && shaStr == "") || (shaStr != "" && !strings.EqualFold(shaStr, strings.TrimSpace(dc.SHA))) {
-			return erroContrato("contrato_divergente", fmt.Sprintf("SHA %q na entrega diverge do SHA %q conferido na reserva %d", shaStr, dc.SHA, resID), "entregue apenas o SHA conferido no contrato"), false, nil
+			return nil, nil, erroContrato("contrato_divergente", fmt.Sprintf("SHA %q na entrega diverge do SHA %q conferido na reserva %d", shaStr, dc.SHA, resID), "entregue apenas o SHA conferido no contrato"), false, nil
 		}
 	}
 
@@ -1869,20 +1868,22 @@ func (s *Store) validarIdentidadeContraControleStatusTx(
 	case paneEfetivo != nil && strings.TrimSpace(*paneEfetivo) != "" && paneConf != "" && strings.TrimSpace(*paneEfetivo) != strings.TrimSpace(paneConf):
 		motivoDiv = fmt.Sprintf("us status alterou pane para %q, divergente do pane conferido %q na reserva %d", strings.TrimSpace(*paneEfetivo), paneConf, resID)
 	default:
-		if _, _, _, errID := validarIdentidadeEfetivaControle(dc, modeloEfetivo, esforcoEfetivo, nil, "em us status"); errID != nil {
+		var errID error
+		modResolvido, esfResolvido, _, errID = validarIdentidadeEfetivaControle(dc, modeloEfetivo, esforcoEfetivo, nil, "em us status")
+		if errID != nil {
 			motivoDiv = errID.Error()
 		}
 	}
 	if motivoDiv != "" {
 		if ativa {
 			if err := s.persistirDivergenciaControleTx(ctx, tx, coord, dc, resGen, motivoDiv); err != nil {
-				return nil, false, err
+				return nil, nil, nil, false, err
 			}
-			return erroContrato("divergencia_modelo", motivoDiv, "encerre o pane divergente e registre nova conferência positiva antes de prosseguir"), true, nil
+			return nil, nil, erroContrato("divergencia_modelo", motivoDiv, "encerre o pane divergente e registre nova conferência positiva antes de prosseguir"), true, nil
 		}
-		return erroContrato("divergencia_modelo", motivoDiv, "use a identidade conferida da tentativa ao concluir a US"), false, nil
+		return nil, nil, erroContrato("divergencia_modelo", motivoDiv, "use a identidade conferida da tentativa ao concluir a US"), false, nil
 	}
-	return nil, false, nil
+	return modResolvido, esfResolvido, nil, false, nil
 }
 
 func derefInt64(p *int64) int64 {

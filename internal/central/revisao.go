@@ -481,6 +481,21 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 		if err != nil {
 			return ResultadoRegistroRevisao{}, err
 		}
+		if !n.CorrigirHistorico && ciclo == cicloAtual && novo.ReservaID != nil && (novo.Modelo != nil || novo.Esforco != nil) {
+			novoModUS, novoEsfUS := modRev, esfRev
+			if novo.Modelo != nil {
+				novoModUS = novo.Modelo
+			}
+			if novo.Esforco != nil {
+				novoEsfUS = novo.Esforco
+			}
+			if !iguais(modRev, novoModUS) || !iguais(esfRev, novoEsfUS) {
+				if _, err := tx.ExecContext(ctx, `UPDATE us SET modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ? WHERE projeto = ? AND ref = ?`,
+					novoModUS, novoEsfUS, agora, alvo.Projeto, alvo.Ref); err != nil {
+					return ResultadoRegistroRevisao{}, err
+				}
+			}
+		}
 		det := detalheRevisao(novo)
 		det["atualizada"] = true
 		det["anterior"] = detalheRevisao(existente)
@@ -522,6 +537,21 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 	novo, _, err := s.lerRevisaoRodada(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada)
 	if err != nil {
 		return ResultadoRegistroRevisao{}, err
+	}
+	if !n.CorrigirHistorico && ciclo == cicloAtual && novo.ReservaID != nil && (novo.Modelo != nil || novo.Esforco != nil) {
+		novoModUS, novoEsfUS := modRev, esfRev
+		if novo.Modelo != nil {
+			novoModUS = novo.Modelo
+		}
+		if novo.Esforco != nil {
+			novoEsfUS = novo.Esforco
+		}
+		if !iguais(modRev, novoModUS) || !iguais(esfRev, novoEsfUS) {
+			if _, err := tx.ExecContext(ctx, `UPDATE us SET modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ? WHERE projeto = ? AND ref = ?`,
+				novoModUS, novoEsfUS, agora, alvo.Projeto, alvo.Ref); err != nil {
+				return ResultadoRegistroRevisao{}, err
+			}
+		}
 	}
 	if err := s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.revisao", detalhe: detalheRevisao(novo)}); err != nil {
 		return ResultadoRegistroRevisao{}, err

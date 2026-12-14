@@ -343,7 +343,7 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if m.Rodada != nil {
 			efRodada = m.Rodada
 		}
-		resResolvidaID, opStatus, efeito, errNeg, persistiuDiv, errTx := s.classificarEResolverTentativaStatusTx(ctx, tx, coord, alvo, atual, m, temRevisao, rodadaRev, efPane, efPapel, efRodada, m.Modelo, m.Esforco)
+		resResolvidaID, opStatus, efeito, modResolvido, esfResolvido, errNeg, persistiuDiv, errTx := s.classificarEResolverTentativaStatusTx(ctx, tx, coord, alvo, atual, m, temRevisao, rodadaRev, efPane, efPapel, efRodada, m.Modelo, m.Esforco)
 		if errTx != nil {
 			return errTx
 		}
@@ -363,6 +363,17 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if err := s.validarAutorizacaoUSComReservaAtiva(ctx, tx, alvo, atual, m); err != nil {
 			return err
 		}
+		// Em entrega combinada controlada com conferência positiva, usa a mesma identidade efetiva
+		// resolvida da tentativa atual na projeção da US, no evento us.status e na rodada (S1 R12).
+		modEfetivo, esfEfetivo := m.Modelo, m.Esforco
+		if opStatus == opStatusEntregaCombinada {
+			if modEfetivo == nil && modResolvido != nil {
+				modEfetivo = modResolvido
+			}
+			if esfEfetivo == nil && esfResolvido != nil {
+				esfEfetivo = esfResolvido
+			}
+		}
 		detalhe := map[string]any{}
 		if atual.Status != m.Status {
 			detalhe["de"], detalhe["para"] = atual.Status, m.Status
@@ -376,22 +387,22 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if m.Rodada != nil && (atual.Rodada == nil || *atual.Rodada != *m.Rodada) {
 			detalhe["rodada"] = *m.Rodada
 		}
-		if m.Modelo != nil && !iguais(atual.Modelo, m.Modelo) {
-			detalhe["modelo"] = *m.Modelo
+		if modEfetivo != nil && !iguais(atual.Modelo, modEfetivo) {
+			detalhe["modelo"] = *modEfetivo
 			if atual.Modelo != nil {
 				detalhe["modelo_antes"] = *atual.Modelo
 			}
 		}
-		if m.Esforco != nil && !iguais(atual.Esforco, m.Esforco) {
-			detalhe["esforco"] = *m.Esforco
+		if esfEfetivo != nil && !iguais(atual.Esforco, esfEfetivo) {
+			detalhe["esforco"] = *esfEfetivo
 		}
 		novoModExec, novoEsfExec := atual.ModeloExecutor, atual.EsforcoExecutor
 		novoModRev, novoEsfRev := atual.ModeloRevisor, atual.EsforcoRevisor
 		// Só promove o par legado (modelo, esforco) para o papel anterior se o registro for
 		// realmente legado (nenhuma coluna por papel preenchida ainda).
 		somenteLegado := atual.ModeloExecutor == nil && atual.ModeloRevisor == nil && atual.Modelo != nil
-		if m.Modelo != nil || m.Esforco != nil {
-			// Em entrega controlada (`opStatusEntregaCombinada`), modelo/esforço explícitos pertencem
+		if modEfetivo != nil || esfEfetivo != nil {
+			// Em entrega controlada (`opStatusEntregaCombinada`), modelo/esforço pertencem
 			// ao produtor da revisão (não sobrescrevem o executor). No fluxo legado (`opStatusLegado`),
 			// preserva-se a convenção histórica de `papelDoModelo` (ex.: `exec --achados --modelo <exec>`
 			// atualiza o executor mantendo a autoria da revisão em `modelo_revisor`, S1 R11).
@@ -404,21 +415,21 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 				if somenteLegado && ((atual.Papel != nil && *atual.Papel == "revisao") || (atual.Papel == nil && atual.Status == "rev")) {
 					novoModRev, novoEsfRev = atual.Modelo, atual.Esforco
 				}
-				if m.Modelo != nil {
-					novoModExec = m.Modelo
+				if modEfetivo != nil {
+					novoModExec = modEfetivo
 				}
-				if m.Esforco != nil {
-					novoEsfExec = m.Esforco
+				if esfEfetivo != nil {
+					novoEsfExec = esfEfetivo
 				}
 			case "revisao":
 				if somenteLegado && ((atual.Papel != nil && *atual.Papel == "implementacao") || (atual.Papel == nil && (atual.Status == "exec" || atual.Status == "done"))) {
 					novoModExec, novoEsfExec = atual.Modelo, atual.Esforco
 				}
-				if m.Modelo != nil {
-					novoModRev = m.Modelo
+				if modEfetivo != nil {
+					novoModRev = modEfetivo
 				}
-				if m.Esforco != nil {
-					novoEsfRev = m.Esforco
+				if esfEfetivo != nil {
+					novoEsfRev = esfEfetivo
 				}
 			}
 		}
@@ -455,7 +466,7 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 				}
 			}
 			_, err = tx.ExecContext(ctx, `UPDATE us SET status = ?, ciclo = ?, pane_id = COALESCE(?, pane_id), papel = COALESCE(?, papel), rodada = COALESCE(?, rodada), modelo = COALESCE(?, modelo), esforco = COALESCE(?, esforco), modelo_executor = ?, esforco_executor = ?, modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ?
-				WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, m.Modelo, m.Esforco, novoModExec, novoEsfExec, novoModRev, novoEsfRev, s.agora(), alvo.Projeto, alvo.Ref)
+				WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, modEfetivo, esfEfetivo, novoModExec, novoEsfExec, novoModRev, novoEsfRev, s.agora(), alvo.Projeto, alvo.Ref)
 			if err != nil {
 				return err
 			}
