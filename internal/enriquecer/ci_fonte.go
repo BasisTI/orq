@@ -93,11 +93,9 @@ type JobCI struct {
 	FinishedAt    *string
 }
 
-// IdentidadeJob devolve a chave canônica estável do job/check-run:
-// - Sem metadados de produtor/suite (ex.: GitLab): devolve o próprio Name.
-// - Com metadados (ex.: GitHub check-run): qualifica com app, suite e external_id quando presentes.
-func IdentidadeJob(j JobCI) string {
-	nome := strings.TrimSpace(j.Name)
+// ProdutorJob devolve a identidade estruturada do produtor/suite do check-run (sem misturar o
+// nome literal do job nem o external_id volátil). No GitLab ou sem metadados, devolve "".
+func ProdutorJob(j JobCI) string {
 	var partes []string
 	if j.AppID > 0 {
 		partes = append(partes, fmt.Sprintf("app:%d", j.AppID))
@@ -107,13 +105,7 @@ func IdentidadeJob(j JobCI) string {
 	if j.SuiteID > 0 {
 		partes = append(partes, fmt.Sprintf("suite:%d", j.SuiteID))
 	}
-	if ext := strings.TrimSpace(j.ExternalID); ext != "" {
-		partes = append(partes, "ext:"+ext)
-	}
-	if len(partes) == 0 {
-		return nome
-	}
-	return fmt.Sprintf("%s [%s]", nome, strings.Join(partes, "|"))
+	return strings.Join(partes, "|")
 }
 
 // ErroHTTPCI preserva o código HTTP e o contexto da falha de leitura da forja (inclusive na

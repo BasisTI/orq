@@ -88,6 +88,7 @@ CREATE TABLE ci_sinal (
   pipeline_source        TEXT COLLATE "C" NOT NULL,
   sha                    TEXT COLLATE "C" NOT NULL,
   job                    TEXT COLLATE "C" NOT NULL,
+  produtor               TEXT COLLATE "C" NOT NULL DEFAULT '',
   job_id                 BIGINT NOT NULL CHECK (job_id > 0),
   tentativa              BIGINT NOT NULL CHECK (tentativa > 0),
   status                 TEXT COLLATE "C" NOT NULL,
@@ -97,8 +98,8 @@ CREATE TABLE ci_sinal (
   diagnostico_antecipado BOOLEAN NOT NULL DEFAULT TRUE CHECK (diagnostico_antecipado = TRUE),
   aceite                 BOOLEAN NOT NULL DEFAULT FALSE CHECK (aceite = FALSE),
   detectado_em           TEXT COLLATE "C" NOT NULL,
-  UNIQUE (dono_id, maquina_id, forja, instancia, projeto, mr_iid, sha, pipeline_id, job, job_id),
-  UNIQUE (dono_id, maquina_id, forja, instancia, projeto, mr_iid, sha, pipeline_id, job, tentativa)
+  UNIQUE (dono_id, maquina_id, forja, instancia, projeto, mr_iid, sha, pipeline_id, job_id),
+  UNIQUE (dono_id, maquina_id, forja, instancia, projeto, mr_iid, sha, pipeline_id, job, produtor, tentativa)
 );
 
 CREATE INDEX ci_sinal_escopo_alvo ON ci_sinal(dono_id, maquina_id, forja, instancia, projeto, mr_iid, sha, pipeline_id);

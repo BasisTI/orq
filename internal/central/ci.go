@@ -121,6 +121,7 @@ type SinalCI struct {
 	PipelineStatus        string  `json:"pipeline_status"`
 	PipelineSource        string  `json:"pipeline_source"`
 	Job                   string  `json:"job"`
+	Produtor              string  `json:"produtor,omitempty"`
 	JobID                 int64   `json:"job_id"`
 	Tentativa             int     `json:"tentativa"`
 	SHA                   string  `json:"sha"`
@@ -315,24 +316,12 @@ func normalizarJobsCSV(csv string) string {
 	return strings.Join(out, ",")
 }
 
-// NomeBaseJobCI extrai o nome lógico do job quando a identidade está qualificada com
-// produtor/suite/workflow (ex.: "unit [app:20|suite:1020]" -> "unit").
-func NomeBaseJobCI(job string) string {
-	job = strings.TrimSpace(job)
-	if idx := strings.Index(job, " ["); idx > 0 && strings.HasSuffix(job, "]") {
-		return job[:idx]
-	}
-	return job
-}
-
 func jobCoincideFiltroCSV(csv, job string) bool {
 	if strings.TrimSpace(csv) == "" {
 		return true
 	}
-	base := NomeBaseJobCI(job)
 	for _, parte := range strings.Split(csv, ",") {
-		p := strings.TrimSpace(parte)
-		if p == job || p == base {
+		if strings.TrimSpace(parte) == job {
 			return true
 		}
 	}
@@ -901,7 +890,7 @@ func (s *Store) registrarObservacaoCITx(ctx context.Context, tx *tx, donoID stri
 }
 
 const colsSinalCI = `SELECT id, observacao_id, forja, instancia, projeto, COALESCE(project_id, ''), mr_iid, mr_url,
-	pipeline_id, pipeline_status, pipeline_source, sha, job, job_id, tentativa, status,
+	pipeline_id, pipeline_status, pipeline_source, sha, job, produtor, job_id, tentativa, status,
 	failure_reason, allow_failure, COALESCE(web_url, ''), diagnostico_antecipado, aceite, detectado_em
 	FROM ci_sinal`
 
@@ -909,7 +898,7 @@ func scanSinalCI(r scanner) (SinalCI, error) {
 	var s SinalCI
 	s.Tipo = TipoSinalFalhaObrigatoria
 	err := r.Scan(&s.ID, &s.ObservacaoID, &s.Forja, &s.Instancia, &s.Projeto, &s.ProjectID, &s.MRIID, &s.MRURL,
-		&s.PipelineID, &s.PipelineStatus, &s.PipelineSource, &s.SHA, &s.Job, &s.JobID, &s.Tentativa, &s.Status,
+		&s.PipelineID, &s.PipelineStatus, &s.PipelineSource, &s.SHA, &s.Job, &s.Produtor, &s.JobID, &s.Tentativa, &s.Status,
 		&s.FailureReason, &s.AllowFailure, &s.WebURL, &s.DiagnosticoAntecipado, &s.Aceite, &s.DetectadoEm)
 	return s, err
 }
@@ -967,6 +956,7 @@ func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, boo
 	sig.AllowFailure = false
 	sig.SHA = strings.TrimSpace(sig.SHA)
 	sig.Job = strings.TrimSpace(sig.Job)
+	sig.Produtor = strings.TrimSpace(sig.Produtor)
 	sig.PipelineStatus = strings.TrimSpace(sig.PipelineStatus)
 	sig.PipelineSource = strings.TrimSpace(sig.PipelineSource)
 	sig.Status = strings.TrimSpace(sig.Status)
@@ -1007,13 +997,26 @@ func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, boo
 			return err
 		}
 
-		// Idempotência pela identidade real do job (job_id) dentro do escopo (dono_id, maquina_id).
+		// Idempotência pela identidade imutável da execução (job_id) dentro do escopo (dono_id, maquina_id),
+		// independente de variações em metadados opcionais (app, suite, external_id) entre leituras/reinícios (B1).
 		existente, err := scanSinalCI(tx.QueryRowContext(ctx, colsSinalCI+`
-			WHERE dono_id = ? AND maquina_id = ? AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND sha = ? AND pipeline_id = ? AND job = ? AND job_id = ?`,
-			donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.SHA, sig.PipelineID, sig.Job, sig.JobID))
+			WHERE dono_id = ? AND maquina_id = ? AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND sha = ? AND pipeline_id = ? AND job_id = ?`,
+			donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.SHA, sig.PipelineID, sig.JobID))
 		if err == nil {
-			// Mesmo job_id já registrado: reconcilia entregas para eventuais novos assinantes sem repetir entregues (S1).
-			if err := reconciliarEntregasSinalTx(ctx, tx, existente.ID, donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.Job); err != nil {
+			// Se o produtor antes estava ausente e agora foi informado, enriquece sem duplicar sinal nem entrega.
+			if existente.Produtor == "" && sig.Produtor != "" {
+				var conflito int
+				if err := tx.QueryRowContext(ctx, `
+					SELECT COUNT(*) FROM ci_sinal
+					WHERE dono_id = ? AND maquina_id = ? AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND sha = ? AND pipeline_id = ? AND job = ? AND produtor = ? AND tentativa = ? AND id <> ?`,
+					donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.SHA, sig.PipelineID, existente.Job, sig.Produtor, existente.Tentativa, existente.ID).Scan(&conflito); err == nil && conflito == 0 {
+					if _, err := tx.ExecContext(ctx, `UPDATE ci_sinal SET produtor = ? WHERE id = ?`, sig.Produtor, existente.ID); err == nil {
+						existente.Produtor = sig.Produtor
+					}
+				}
+			}
+			// Mesmo job_id já registrado: reconcilia entregas pelo nome literal para eventuais novos assinantes sem repetir entregues (S1).
+			if err := reconciliarEntregasSinalTx(ctx, tx, existente.ID, donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, existente.Job); err != nil {
 				return err
 			}
 			out = existente
@@ -1023,13 +1026,13 @@ func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, boo
 			return err
 		}
 
-		// Novo job_id: deriva tentativa estável usando histórico persistido do mesmo escopo (S4).
+		// Novo job_id: deriva tentativa estável usando histórico persistido do mesmo (job, produtor) no escopo (S4/B2).
 		var maxTent int
 		if err := tx.QueryRowContext(ctx, `
 			SELECT COALESCE(MAX(tentativa), 0)
 			FROM ci_sinal
-			WHERE dono_id = ? AND maquina_id = ? AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND sha = ? AND pipeline_id = ? AND job = ?`,
-			donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.SHA, sig.PipelineID, sig.Job).Scan(&maxTent); err != nil {
+			WHERE dono_id = ? AND maquina_id = ? AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ? AND sha = ? AND pipeline_id = ? AND job = ? AND produtor = ?`,
+			donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.SHA, sig.PipelineID, sig.Job, sig.Produtor).Scan(&maxTent); err != nil {
 			return err
 		}
 		if sig.Tentativa <= maxTent {
@@ -1040,12 +1043,12 @@ func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, boo
 		err = tx.QueryRowContext(ctx, `
 			INSERT INTO ci_sinal (
 				observacao_id, dono_id, maquina_id, forja, instancia, projeto, project_id, mr_iid, mr_url,
-				pipeline_id, pipeline_status, pipeline_source, sha, job, job_id, tentativa, status,
+				pipeline_id, pipeline_status, pipeline_source, sha, job, produtor, job_id, tentativa, status,
 				failure_reason, allow_failure, web_url, diagnostico_antecipado, aceite, detectado_em
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?, TRUE, FALSE, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?, TRUE, FALSE, ?)
 			RETURNING id`,
 			obs.ID, donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, nullStr(sig.ProjectID), sig.MRIID, sig.MRURL,
-			sig.PipelineID, sig.PipelineStatus, sig.PipelineSource, sig.SHA, sig.Job, sig.JobID, sig.Tentativa, sig.Status,
+			sig.PipelineID, sig.PipelineStatus, sig.PipelineSource, sig.SHA, sig.Job, sig.Produtor, sig.JobID, sig.Tentativa, sig.Status,
 			sig.FailureReason, nullStr(sig.WebURL), sig.DetectadoEm,
 		).Scan(&id)
 		if err != nil {
@@ -1079,7 +1082,7 @@ func (s *Store) AvisosCIPendentes(ctx context.Context) ([]AvisoCI, error) {
 		args = append(args, EstadoAceiteObsoleta, m)
 		filtroDono, argsDono := condicaoDono(qctx, "s.dono_id")
 		sqlStr := `SELECT s.id, s.observacao_id, s.forja, s.instancia, s.projeto, COALESCE(s.project_id, ''), s.mr_iid, s.mr_url,
-			s.pipeline_id, s.pipeline_status, s.pipeline_source, s.sha, s.job, s.job_id, s.tentativa, s.status,
+			s.pipeline_id, s.pipeline_status, s.pipeline_source, s.sha, s.job, s.produtor, s.job_id, s.tentativa, s.status,
 			s.failure_reason, s.allow_failure, COALESCE(s.web_url, ''), s.diagnostico_antecipado, s.aceite, s.detectado_em,
 			e.assinante, COALESCE(a.coordenador, ''), COALESCE(a.pane_id, '')
 			FROM ci_aviso_entrega e
@@ -1099,7 +1102,7 @@ func (s *Store) AvisosCIPendentes(ctx context.Context) ([]AvisoCI, error) {
 			av.Sinal.Tipo = TipoSinalFalhaObrigatoria
 			if err := rows.Scan(
 				&av.Sinal.ID, &av.Sinal.ObservacaoID, &av.Sinal.Forja, &av.Sinal.Instancia, &av.Sinal.Projeto, &av.Sinal.ProjectID, &av.Sinal.MRIID, &av.Sinal.MRURL,
-				&av.Sinal.PipelineID, &av.Sinal.PipelineStatus, &av.Sinal.PipelineSource, &av.Sinal.SHA, &av.Sinal.Job, &av.Sinal.JobID, &av.Sinal.Tentativa, &av.Sinal.Status,
+				&av.Sinal.PipelineID, &av.Sinal.PipelineStatus, &av.Sinal.PipelineSource, &av.Sinal.SHA, &av.Sinal.Job, &av.Sinal.Produtor, &av.Sinal.JobID, &av.Sinal.Tentativa, &av.Sinal.Status,
 				&av.Sinal.FailureReason, &av.Sinal.AllowFailure, &av.Sinal.WebURL, &av.Sinal.DiagnosticoAntecipado, &av.Sinal.Aceite, &av.Sinal.DetectadoEm,
 				&av.Assinante, &av.Coordenador, &av.PaneID,
 			); err != nil {

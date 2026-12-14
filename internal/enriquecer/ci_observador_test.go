@@ -1721,8 +1721,8 @@ func TestObservadorCIRegressoesR9(t *testing.T) {
 		if err := obs1.Ciclo(ctx); err != nil {
 			t.Fatalf("Ciclo 1: %v", err)
 		}
-		if len(avisos) != 1 || avisos[0].Sinal.Job != "unit [app:20|suite:1020]" {
-			t.Fatalf("Ciclo 1: esperado 1 aviso para unit [app:20|suite:1020], veio %+v", avisos)
+		if len(avisos) != 1 || avisos[0].Sinal.Job != "unit" || avisos[0].Sinal.Produtor != "app:20|suite:1020" {
+			t.Fatalf("Ciclo 1: esperado 1 aviso para job=unit produtor=app:20|suite:1020, veio %+v", avisos)
 		}
 
 		// Fase 2 (recria observador): app 30 verde NÃO resolve falha do app 20!
@@ -1747,6 +1747,160 @@ func TestObservadorCIRegressoesR9(t *testing.T) {
 		met, _ = st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{Forja: central.ForjaGitHub, MRIID: 85})
 		if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != central.EstadoAceiteAceita {
 			t.Fatalf("B2 retry legítimo: esperado aceita, veio %+v", met.Observacoes)
+		}
+	})
+}
+
+// Regressão B1 e S1 (R10): dedup imutável por job_id independente de transições em metadados
+// opcionais (external_id, app) nas duas direções, e entrega exata pelo nome literal (inclusive com colchetes).
+func TestObservadorCIRegressoesR10(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("B1-transicoes-de-metadados-opcionais-mesmo-job-id-nao-duplicam-aviso", func(t *testing.T) {
+		casos := []struct {
+			nome  string
+			mrIID int
+			resp1 string
+			resp2 string
+		}{
+			{
+				nome:  "external_id-X-para-vazio",
+				mrIID: 90,
+				resp1: `{"total_count":1,"check_runs":[{"id":501,"name":"unit","status":"completed","conclusion":"failure","external_id":"X","app":{"id":20},"check_suite":{"id":1020}}]}`,
+				resp2: `{"total_count":1,"check_runs":[{"id":501,"name":"unit","status":"completed","conclusion":"failure","external_id":"","app":{"id":20},"check_suite":{"id":1020}}]}`,
+			},
+			{
+				nome:  "external_id-vazio-para-X",
+				mrIID: 91,
+				resp1: `{"total_count":1,"check_runs":[{"id":501,"name":"unit","status":"completed","conclusion":"failure","app":{"id":20},"check_suite":{"id":1020}}]}`,
+				resp2: `{"total_count":1,"check_runs":[{"id":501,"name":"unit","status":"completed","conclusion":"failure","external_id":"X","app":{"id":20},"check_suite":{"id":1020}}]}`,
+			},
+			{
+				nome:  "app-ausente-para-app-20",
+				mrIID: 92,
+				resp1: `{"total_count":1,"check_runs":[{"id":501,"name":"unit","status":"completed","conclusion":"failure","check_suite":{"id":1020}}]}`,
+				resp2: `{"total_count":1,"check_runs":[{"id":501,"name":"unit","status":"completed","conclusion":"failure","app":{"id":20},"check_suite":{"id":1020}}]}`,
+			},
+			{
+				nome:  "app-20-para-app-ausente",
+				mrIID: 93,
+				resp1: `{"total_count":1,"check_runs":[{"id":501,"name":"unit","status":"completed","conclusion":"failure","app":{"id":20},"check_suite":{"id":1020}}]}`,
+				resp2: `{"total_count":1,"check_runs":[{"id":501,"name":"unit","status":"completed","conclusion":"failure","check_suite":{"id":1020}}]}`,
+			},
+		}
+		for _, tc := range casos {
+			t.Run(tc.nome, func(t *testing.T) {
+				st := abrirStoreCI(t)
+				mrURL := fmt.Sprintf("https://github.com/BasisTI/app/pull/%d", tc.mrIID)
+				sha := fmt.Sprintf("ffff%04dffff%04dffff%04dffff%04dffff%04d", tc.mrIID, tc.mrIID, tc.mrIID, tc.mrIID, tc.mrIID)
+				_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "a"})
+
+				var mu sync.Mutex
+				respAtual := tc.resp1
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasSuffix(r.URL.Path, fmt.Sprintf("/pulls/%d", tc.mrIID)) {
+						fmt.Fprintf(w, `{"number":%d,"html_url":"%s","head":{"sha":"%s"}}`, tc.mrIID, mrURL, sha)
+						return
+					}
+					mu.Lock()
+					body := respAtual
+					mu.Unlock()
+					w.Write([]byte(body))
+				}))
+				defer srv.Close()
+
+				var entregues []central.AvisoCI
+				obs1 := &enriquecer.ObservadorCI{
+					St:       st,
+					Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+					Entregar: func(_ context.Context, av central.AvisoCI) error { entregues = append(entregues, av); return nil },
+				}
+				if err := obs1.Ciclo(ctx); err != nil {
+					t.Fatalf("Ciclo 1: %v", err)
+				}
+				if len(entregues) != 1 {
+					t.Fatalf("Ciclo 1: esperado 1 entrega, houve %d", len(entregues))
+				}
+
+				// Recria ObservadorCI sobre a mesma store com a variação de metadados mantendo ID 501.
+				mu.Lock()
+				respAtual = tc.resp2
+				mu.Unlock()
+				obs2 := &enriquecer.ObservadorCI{
+					St:       st,
+					Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+					Entregar: func(_ context.Context, av central.AvisoCI) error { entregues = append(entregues, av); return nil },
+				}
+				if err := obs2.Ciclo(ctx); err != nil {
+					t.Fatalf("Ciclo 2: %v", err)
+				}
+				if len(entregues) != 1 {
+					t.Fatalf("B1 %s: mesmo job_id 501 não pode gerar 2º aviso, houve %d entregas", tc.nome, len(entregues))
+				}
+				sinais, _ := st.ListarSinaisCI(ctx, central.FiltroSinaisCI{Forja: central.ForjaGitHub, MRIID: tc.mrIID})
+				if len(sinais) != 1 || sinais[0].JobID != 501 || sinais[0].Job != "unit" {
+					t.Fatalf("B1 %s: esperado 1 sinal para job_id=501 job=unit, veio %+v", tc.nome, sinais)
+				}
+			})
+		}
+	})
+
+	t.Run("S1-nome-literal-com-colchetes-entrega-apenas-assinante-correspondente", func(t *testing.T) {
+		st := abrirStoreCI(t)
+		mrURL := "https://github.com/BasisTI/app/pull/95"
+		sha := "ffff9595ffff9595ffff9595ffff9595ffff9595"
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "a", JobsObrigatorios: "unit [linux]"})
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "b", JobsObrigatorios: "unit"})
+
+		var mu sync.Mutex
+		bodyChecks := `{"total_count":1,"check_runs":[{"id":501,"name":"unit [linux]","status":"completed","conclusion":"failure","app":{"id":20},"check_suite":{"id":1020}}]}`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/pulls/95") {
+				fmt.Fprintf(w, `{"number":95,"html_url":"%s","head":{"sha":"%s"}}`, mrURL, sha)
+				return
+			}
+			mu.Lock()
+			b := bodyChecks
+			mu.Unlock()
+			w.Write([]byte(b))
+		}))
+		defer srv.Close()
+
+		porAssinante := map[string][]central.AvisoCI{}
+		entregar := func(_ context.Context, av central.AvisoCI) error {
+			porAssinante[av.Assinante] = append(porAssinante[av.Assinante], av)
+			return nil
+		}
+
+		obs1 := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}, Entregar: entregar}
+		if err := obs1.Ciclo(ctx); err != nil {
+			t.Fatalf("Ciclo 1: %v", err)
+		}
+		if len(porAssinante["a"]) != 1 || porAssinante["a"][0].Sinal.Job != "unit [linux]" || porAssinante["a"][0].Sinal.Produtor != "app:20|suite:1020" {
+			t.Fatalf("S1: assinante a deveria receber 1 aviso literal 'unit [linux]', veio %+v", porAssinante["a"])
+		}
+		if len(porAssinante["b"]) != 0 {
+			t.Fatalf("S1: assinante b (filtro 'unit') não deveria receber 'unit [linux]', veio %+v", porAssinante["b"])
+		}
+
+		// Reinício com o mesmo ID 501 não duplica para a nem entrega para b.
+		obs2 := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}, Entregar: entregar}
+		if err := obs2.Ciclo(ctx); err != nil {
+			t.Fatalf("Ciclo 2 reinício: %v", err)
+		}
+		if len(porAssinante["a"]) != 1 || len(porAssinante["b"]) != 0 {
+			t.Fatalf("S1 reinício: esperado a=1 b=0, veio a=%d b=%d", len(porAssinante["a"]), len(porAssinante["b"]))
+		}
+
+		// Falha literal de 'unit' (ID 502) entrega apenas para b.
+		mu.Lock()
+		bodyChecks = `{"total_count":2,"check_runs":[{"id":501,"name":"unit [linux]","status":"completed","conclusion":"failure","app":{"id":20},"check_suite":{"id":1020}},{"id":502,"name":"unit","status":"completed","conclusion":"failure","app":{"id":20},"check_suite":{"id":1020}}]}`
+		mu.Unlock()
+		if err := obs2.Ciclo(ctx); err != nil {
+			t.Fatalf("Ciclo 3 unit literal: %v", err)
+		}
+		if len(porAssinante["a"]) != 1 || len(porAssinante["b"]) != 1 || porAssinante["b"][0].Sinal.Job != "unit" {
+			t.Fatalf("S1 controle unit: esperado a=1 b=1(unit), veio a=%+v b=%+v", porAssinante["a"], porAssinante["b"])
 		}
 	})
 }

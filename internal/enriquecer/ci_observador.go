@@ -21,20 +21,36 @@ type TentativaAtivaCI struct {
 	TotalTentativas int
 }
 
-// ResumirTentativasAtivas agrupa jobs pela identidade completa (nome + produtor/suite/external_id
-// quando disponíveis), ordenando por ID e devolvendo a tentativa mais recente de cada identidade,
-// numerada 1-based. Homônimos de produtores ou suites distintos permanecem separados (B2).
+// chaveJobCI identifica um job/check-run de forma estruturada (nome literal + produtor/suite),
+// sem codificar nem decodificar metadados dentro da string de exibição do nome (B1/S1).
+type chaveJobCI struct {
+	Nome     string
+	Produtor string
+}
+
+func chaveDeJob(j JobCI) chaveJobCI {
+	return chaveJobCI{Nome: strings.TrimSpace(j.Name), Produtor: ProdutorJob(j)}
+}
+
+// ResumirTentativasAtivas agrupa jobs de forma estruturada por (nome literal, produtor/suite),
+// ordenando por ID e devolvendo a tentativa mais recente de cada par, numerada 1-based.
+// Homônimos de produtores ou suites distintos permanecem separados (B2).
 func ResumirTentativasAtivas(jobs []JobCI) []TentativaAtivaCI {
-	porChave := map[string][]JobCI{}
+	porChave := map[chaveJobCI][]JobCI{}
 	for _, j := range jobs {
-		chave := IdentidadeJob(j)
+		chave := chaveDeJob(j)
 		porChave[chave] = append(porChave[chave], j)
 	}
-	chaves := make([]string, 0, len(porChave))
+	chaves := make([]chaveJobCI, 0, len(porChave))
 	for c := range porChave {
 		chaves = append(chaves, c)
 	}
-	sort.Strings(chaves)
+	sort.Slice(chaves, func(i, j int) bool {
+		if chaves[i].Nome != chaves[j].Nome {
+			return chaves[i].Nome < chaves[j].Nome
+		}
+		return chaves[i].Produtor < chaves[j].Produtor
+	})
 	out := make([]TentativaAtivaCI, 0, len(chaves))
 	for _, c := range chaves {
 		lista := porChave[c]
@@ -73,8 +89,9 @@ type estadoConfirmadoAlvo struct {
 	confirmado             bool
 	sha                    string
 	pipelineID             int64
-	falhasConfirmadas      map[string]int64 // jobName -> jobID confirmado em falha obrigatória definitiva
-	substituidoOuResolvido map[string]bool  // jobName com evidência positiva de substituição, resolução ou falha transitória
+	falhasConfirmadas      map[chaveJobCI]int64 // (nome, produtor) -> jobID confirmado em falha obrigatória definitiva
+	falhasConfirmadasPorID map[int64]bool       // jobID confirmado em falha obrigatória definitiva neste ciclo
+	substituidoOuResolvido map[chaveJobCI]bool  // (nome, produtor) com evidência positiva de substituição, resolução ou falha transitória
 }
 
 func (o *ObservadorCI) agora() time.Time {
@@ -249,7 +266,7 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 	}
 	if mr.HeadPipeline == nil || mr.HeadPipeline.SHA != mr.SHA {
 		// Head novo ainda sem pipeline correspondente: confirma o novo SHA (invalida avisos do SHA antigo).
-		return estadoConfirmadoAlvo{confirmado: true, sha: mr.SHA, pipelineID: 0, falhasConfirmadas: map[string]int64{}, substituidoOuResolvido: map[string]bool{}}, nil
+		return estadoConfirmadoAlvo{confirmado: true, sha: mr.SHA, pipelineID: 0, falhasConfirmadas: map[chaveJobCI]int64{}, falhasConfirmadasPorID: map[int64]bool{}, substituidoOuResolvido: map[chaveJobCI]bool{}}, nil
 	}
 	p := mr.HeadPipeline
 	obsBase := central.ObservacaoCI{
@@ -281,7 +298,7 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 			// Pipeline externa (external / external_pull_request_event) ou push nunca aceita nem emite sinal.
 			obsBase.EstadoAceite = central.EstadoAceitePendente
 			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
-			return estadoConfirmadoAlvo{confirmado: true, sha: mr.SHA, pipelineID: p.ID, falhasConfirmadas: map[string]int64{}, substituidoOuResolvido: map[string]bool{}}, err
+			return estadoConfirmadoAlvo{confirmado: true, sha: mr.SHA, pipelineID: p.ID, falhasConfirmadas: map[chaveJobCI]int64{}, falhasConfirmadasPorID: map[int64]bool{}, substituidoOuResolvido: map[chaveJobCI]bool{}}, err
 		}
 	}
 
@@ -315,8 +332,9 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 		confirmado:             true,
 		sha:                    mr.SHA,
 		pipelineID:             p.ID,
-		falhasConfirmadas:      map[string]int64{},
-		substituidoOuResolvido: map[string]bool{},
+		falhasConfirmadas:      map[chaveJobCI]int64{},
+		falhasConfirmadasPorID: map[int64]bool{},
+		substituidoOuResolvido: map[chaveJobCI]bool{},
 	}
 	// Jobs que já não estão em falha definitiva na listagem atual (ex.: retry 502 running/success,
 	// allow_failure=true ou falha transitória explícita) têm evidência positiva de resolução/substituição.
@@ -324,7 +342,7 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 		for _, a := range lista {
 			j := a.Job
 			if j.Status != "failed" || j.AllowFailure || FalhaTransitoriaCI(j.FailureReason) {
-				est.substituidoOuResolvido[IdentidadeJob(j)] = true
+				est.substituidoOuResolvido[chaveDeJob(j)] = true
 			}
 		}
 	}
@@ -341,6 +359,7 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 		}
 		for k, v := range resFalhas.falhasConfirmadas {
 			est.falhasConfirmadas[k] = v
+			est.falhasConfirmadasPorID[v] = true
 		}
 		for k, v := range resFalhas.substituidoOuResolvido {
 			if v {
@@ -391,6 +410,7 @@ func (o *ObservadorCI) observarAlvo(ctx context.Context, alvo AlvoCI, assinatura
 		}
 		for k, v := range resFalhas.falhasConfirmadas {
 			est.falhasConfirmadas[k] = v
+			est.falhasConfirmadasPorID[v] = true
 		}
 		for k, v := range resFalhas.substituidoOuResolvido {
 			if v {
@@ -449,8 +469,8 @@ func temJobObrigatorioAtivo(ativas []TentativaAtivaCI) bool {
 }
 
 type resultadoAvaliacaoFalhas struct {
-	falhasConfirmadas      map[string]int64
-	substituidoOuResolvido map[string]bool
+	falhasConfirmadas      map[chaveJobCI]int64
+	substituidoOuResolvido map[chaveJobCI]bool
 	temJobAtivo            bool
 	descartado             bool
 }
@@ -468,8 +488,8 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 	ativas []TentativaAtivaCI,
 ) (resultadoAvaliacaoFalhas, error) {
 	res := resultadoAvaliacaoFalhas{
-		falhasConfirmadas:      map[string]int64{},
-		substituidoOuResolvido: map[string]bool{},
+		falhasConfirmadas:      map[chaveJobCI]int64{},
+		substituidoOuResolvido: map[chaveJobCI]bool{},
 	}
 	var candidatas []TentativaAtivaCI
 	for _, a := range ativas {
@@ -516,13 +536,13 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 	}
 	ativasConf := ResumirTentativasAtivas(jobsConf)
 	res.temJobAtivo = temJobObrigatorioAtivo(ativasConf)
-	porChave := map[string]TentativaAtivaCI{}
+	porChave := map[chaveJobCI]TentativaAtivaCI{}
 	for _, a := range ativasConf {
-		porChave[IdentidadeJob(a.Job)] = a
+		porChave[chaveDeJob(a.Job)] = a
 	}
 
 	for _, c := range candidatas {
-		chave := IdentidadeJob(c.Job)
+		chave := chaveDeJob(c.Job)
 		atual, existe := porChave[chave]
 		if !existe {
 			// Confirmação devolveu lista sem o job (ex.: resposta vazia []): incerto -> suspende, NÃO cancela (S2).
@@ -556,7 +576,8 @@ func (o *ObservadorCI) avaliarFalhasObrigatorias(
 			PipelineID:            mr.HeadPipeline.ID,
 			PipelineStatus:        mr.HeadPipeline.Status,
 			PipelineSource:        mr.HeadPipeline.Source,
-			Job:                   chave,
+			Job:                   atual.Job.Name,
+			Produtor:              chave.Produtor,
 			JobID:                 atual.Job.ID,
 			Tentativa:             atual.Tentativa,
 			SHA:                   mr.SHA,
@@ -855,7 +876,7 @@ func (o *ObservadorCI) falhasObrigatoriasPersistidas(
 	alvo AlvoCI,
 	mr MRCI,
 	obsBase central.ObservacaoCI,
-) (map[string]int64, error) {
+) (map[chaveJobCI]int64, error) {
 	var pid int64
 	if mr.HeadPipeline != nil {
 		pid = mr.HeadPipeline.ID
@@ -875,13 +896,14 @@ func (o *ObservadorCI) falhasObrigatoriasPersistidas(
 	if len(sinais) == 0 {
 		return nil, nil
 	}
-	out := map[string]int64{}
+	out := map[chaveJobCI]int64{}
 	for _, s := range sinais {
 		if s.AllowFailure || s.Job == "" || s.JobID <= 0 {
 			continue
 		}
-		if s.JobID > out[s.Job] {
-			out[s.Job] = s.JobID
+		chave := chaveJobCI{Nome: s.Job, Produtor: s.Produtor}
+		if s.JobID > out[chave] {
+			out[chave] = s.JobID
 		}
 	}
 	if len(out) == 0 {
@@ -891,30 +913,30 @@ func (o *ObservadorCI) falhasObrigatoriasPersistidas(
 }
 
 // verificarFalhasPersistidasResolvidas exige que toda falha obrigatória já confirmada possua uma
-// tentativa posterior (ID > idFalhado) da MESMA identidade completa (nome + produtor/suite/external_id)
-// presente e concluída com êxito na listagem atual (B1/B2).
-func verificarFalhasPersistidasResolvidas(ativas []TentativaAtivaCI, falhas map[string]int64) (pendente bool, motivo string) {
+// tentativa posterior (ID > idFalhado) do MESMO (nome literal, produtor/suite) presente e concluída
+// com êxito na listagem atual (B1/B2).
+func verificarFalhasPersistidasResolvidas(ativas []TentativaAtivaCI, falhas map[chaveJobCI]int64) (pendente bool, motivo string) {
 	if len(falhas) == 0 {
 		return false, ""
 	}
-	porChave := map[string]TentativaAtivaCI{}
+	porChave := map[chaveJobCI]TentativaAtivaCI{}
 	for _, a := range ativas {
-		porChave[IdentidadeJob(a.Job)] = a
+		porChave[chaveDeJob(a.Job)] = a
 	}
 	for chaveFalha, idFalhado := range falhas {
 		atual, ok := porChave[chaveFalha]
 		if !ok {
-			return false, fmt.Sprintf("inconsistência: falha obrigatória confirmada do job %s (id %d) ausente ou com produtor distinto na listagem", chaveFalha, idFalhado)
+			return false, fmt.Sprintf("inconsistência: falha obrigatória confirmada do job %q (produtor %q, id %d) ausente ou com produtor distinto na listagem", chaveFalha.Nome, chaveFalha.Produtor, idFalhado)
 		}
 		if atual.Job.ID <= idFalhado {
-			return false, fmt.Sprintf("inconsistência: falha obrigatória confirmada do job %s (id %d) sem tentativa posterior concluída (atual id %d)", chaveFalha, idFalhado, atual.Job.ID)
+			return false, fmt.Sprintf("inconsistência: falha obrigatória confirmada do job %q (produtor %q, id %d) sem tentativa posterior concluída (atual id %d)", chaveFalha.Nome, chaveFalha.Produtor, idFalhado, atual.Job.ID)
 		}
 		if JobStatusAtivoCI(atual.Job.Status) {
 			pendente = true
 			continue
 		}
 		if atual.Job.Status != "success" || atual.Job.Retried {
-			return false, fmt.Sprintf("inconsistência: tentativa posterior do job %s (id %d) não concluiu com êxito (%q)", chaveFalha, atual.Job.ID, atual.Job.Status)
+			return false, fmt.Sprintf("inconsistência: tentativa posterior do job %q (produtor %q, id %d) não concluiu com êxito (%q)", chaveFalha.Nome, chaveFalha.Produtor, atual.Job.ID, atual.Job.Status)
 		}
 	}
 	return pendente, ""
@@ -939,15 +961,14 @@ func obrigatoriosDeclarados(assinaturas []central.AssinaturaCI) []string {
 }
 
 // verificarObrigatoriosDeclarados exige que todos os jobs obrigatórios declarados nas assinaturas
-// estejam presentes no conjunto ativo da listagem (mesmo se ausentes nas duas leituras, B1).
+// estejam presentes pelo nome literal exato no conjunto ativo da listagem (B1/S1).
 func verificarObrigatoriosDeclarados(ativas []TentativaAtivaCI, obrigatorios []string) string {
 	if len(obrigatorios) == 0 {
 		return ""
 	}
 	presentes := map[string]bool{}
 	for _, a := range ativas {
-		presentes[a.Job.Name] = true
-		presentes[IdentidadeJob(a.Job)] = true
+		presentes[strings.TrimSpace(a.Job.Name)] = true
 	}
 	for _, nome := range obrigatorios {
 		if !presentes[nome] {
@@ -958,22 +979,23 @@ func verificarObrigatoriosDeclarados(ativas []TentativaAtivaCI, obrigatorios []s
 }
 
 // conjuntosAtivosIguais verifica igualdade exata dos conjuntos efetivos entre a 1ª e a 2ª leitura
-// (identidade completa, ID da tentativa ativa, número da tentativa, status/conclusão e flags),
+// (nome literal, produtor/suite, external_id, ID da tentativa ativa, número da tentativa, status/conclusão e flags),
 // sendo invariante à ordem em que os itens chegaram no JSON (B1).
 func conjuntosAtivosIguais(a, b []TentativaAtivaCI) (bool, string) {
 	if len(a) != len(b) {
 		return false, fmt.Sprintf("inconsistência: conjunto efetivo divergiu entre leituras (%d vs %d itens)", len(a), len(b))
 	}
 	for i := range a {
-		idA, idB := IdentidadeJob(a[i].Job), IdentidadeJob(b[i].Job)
-		if idA != idB ||
+		cA, cB := chaveDeJob(a[i].Job), chaveDeJob(b[i].Job)
+		if cA != cB ||
+			a[i].Job.ExternalID != b[i].Job.ExternalID ||
 			a[i].Job.ID != b[i].Job.ID ||
 			a[i].Tentativa != b[i].Tentativa ||
 			a[i].Job.Status != b[i].Job.Status ||
 			a[i].Job.AllowFailure != b[i].Job.AllowFailure ||
 			a[i].Job.Retried != b[i].Job.Retried {
-			return false, fmt.Sprintf("inconsistência: tentativa efetiva divergiu entre leituras (%s#%d/%s vs %s#%d/%s)",
-				idA, a[i].Job.ID, a[i].Job.Status, idB, b[i].Job.ID, b[i].Job.Status)
+			return false, fmt.Sprintf("inconsistência: tentativa efetiva divergiu entre leituras (%q[%s]#%d/%s vs %q[%s]#%d/%s)",
+				cA.Nome, cA.Produtor, a[i].Job.ID, a[i].Job.Status, cB.Nome, cB.Produtor, b[i].Job.ID, b[i].Job.Status)
 		}
 	}
 	return true, ""
@@ -1042,9 +1064,10 @@ func (o *ObservadorCI) entregarAvisosPendentes(ctx context.Context, confirmados 
 			_ = o.St.RegistrarFalhaAvisoCI(ctx, av.Sinal.ID, av.Assinante, central.PrefixoMotivoSuperado+" pipeline substituída")
 			continue
 		}
-		if jid, ok := est.falhasConfirmadas[av.Sinal.Job]; ok && jid == av.Sinal.JobID {
+		chaveAv := chaveJobCI{Nome: av.Sinal.Job, Produtor: av.Sinal.Produtor}
+		if est.falhasConfirmadasPorID[av.Sinal.JobID] || (est.falhasConfirmadas[chaveAv] != 0 && est.falhasConfirmadas[chaveAv] == av.Sinal.JobID) {
 			// Falha ativa confirmada neste ciclo: procede com entrega.
-		} else if est.substituidoOuResolvido[av.Sinal.Job] || (est.falhasConfirmadas[av.Sinal.Job] != 0 && est.falhasConfirmadas[av.Sinal.Job] != av.Sinal.JobID) {
+		} else if est.substituidoOuResolvido[chaveAv] || (est.falhasConfirmadas[chaveAv] != 0 && est.falhasConfirmadas[chaveAv] != av.Sinal.JobID) {
 			// Evidência positiva de substituição (retry), resolução ou reclassificação transitória: cancela.
 			_ = o.St.RegistrarFalhaAvisoCI(ctx, av.Sinal.ID, av.Assinante, central.PrefixoMotivoSuperado+" tentativa substituída ou resolvida")
 			continue
