@@ -129,6 +129,10 @@ type Central interface {
 	CapacidadeMaquina(ctx context.Context, maquinaID int64) (central.Capacidade, error)
 	DefinirCapacidadeMaquina(ctx context.Context, maquinaID int64, lim central.LimitesCapacidade) (central.Capacidade, error)
 
+	// Controle de despacho e conferência de modelo real (US #144).
+	RegistrarDespacho(ctx context.Context, coord *central.Coordenador, reservaID int64, c central.ContratoDespacho, alvo central.AlvoDespacho) (central.ControleDespacho, error)
+	RegistrarConferenciaDespacho(ctx context.Context, coord *central.Coordenador, reservaID int64, c central.ContratoDespacho, obs central.IdentidadeObservada) (central.ResultadoConferenciaModelo, error)
+
 	// Observação consolidada e aviso antecipado de CI (US #143).
 	AssinarCI(ctx context.Context, coord *central.Coordenador, a central.AssinaturaCI) (central.AssinaturaCI, error)
 	CancelarAssinaturaCI(ctx context.Context, coord *central.Coordenador, forja, instancia, projeto string, mrIID int, assinante string) error
@@ -174,6 +178,7 @@ var metodos = map[string]bool{
 	"PulsarMaquina": true, "ListarMaquinas": false, "RenomearMaquina": true,
 	"ReservarCapacidade": true, "RenovarReserva": true, "LiberarReserva": true, "ConferirReserva": false,
 	"ListarReservas": false, "CapacidadeMaquina": false, "DefinirCapacidadeMaquina": true,
+	"RegistrarDespacho": true, "RegistrarConferenciaDespacho": true,
 	"AssinarCI": true, "CancelarAssinaturaCI": true, "ListarAssinaturasCI": false,
 	"RegistrarObservacaoCI": true, "RegistrarSinalCI": true, "AvisosCIPendentes": false,
 	"MarcarAvisoCIEntregue": true, "RegistrarFalhaAvisoCI": true, "ListarSinaisCI": false,

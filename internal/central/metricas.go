@@ -65,7 +65,8 @@ type MetricaUSRodadas struct {
 }
 
 // MetricaCiclo resume os tempos medidos de uma US num ciclo usando união de intervalos.
-// Campos sem marcos completos ficam nulos (nunca inventados).
+// Campos sem marcos completos ficam nulos (nunca inventados). CaminhoCriticoS pode refletir
+// medição parcial em ciclos ainda abertos; CicloTotalS só é preenchido quando CicloCompleto é true.
 type MetricaCiclo struct {
 	US                     string `json:"us"`
 	Projeto                string `json:"projeto"`
@@ -80,6 +81,8 @@ type MetricaCiclo struct {
 	RespostaS              *int64 `json:"resposta_s"`
 	PosRespostaAteRetomada *int64 `json:"pos_resposta_ate_retomada_s"`
 	CaminhoCriticoS        *int64 `json:"caminho_critico_s"`
+	CicloCompleto          bool   `json:"ciclo_completo"`
+	CicloTotalS            *int64 `json:"ciclo_total_s"`
 	BloqueiosEmAberto      int    `json:"bloqueios_em_aberto"`
 }
 
@@ -97,11 +100,13 @@ type LacunasMetricas struct {
 	CiclosSemEsperaCI       int `json:"ciclos_sem_espera_ci"`
 	CiclosSemRevisao        int `json:"ciclos_sem_revisao"`
 	CiclosSemCaminhoCritico int `json:"ciclos_sem_caminho_critico"`
+	CiclosIncompletos       int `json:"ciclos_incompletos"`
 	RevisoesSemAchados      int `json:"revisoes_sem_achados"`
 	RevisoesSemCausaRetorno int `json:"revisoes_sem_causa_retorno"`
 }
 
 // ResumoMetricas resume tempos (P50/P90), causas de retorno e lacunas do recorte.
+// Ciclo considera apenas ciclos completos com limites inicial e final comprovados.
 type ResumoMetricas struct {
 	TotalCiclos      int               `json:"total_ciclos"`
 	TotalUS          int               `json:"total_us"`
@@ -114,7 +119,8 @@ type ResumoMetricas struct {
 }
 
 // DeltaPercentis compara percentis entre o recorte atual e a linha de base.
-// Delta é atual - base (negativo indica redução); fica nulo quando qualquer lado não tem amostra.
+// Delta é atual - base (negativo indica redução); fica nulo quando qualquer lado não tem amostra
+// ou quando os recortes não são comparáveis.
 type DeltaPercentis struct {
 	Atual    PercentisSegundos `json:"atual"`
 	Base     PercentisSegundos `json:"base"`
@@ -123,16 +129,20 @@ type DeltaPercentis struct {
 }
 
 // ComparacaoMetricas compara dois relatórios (ex.: onda atual vs linha de base de dezembro)
-// pelo mesmo recorte, preservando lacunas sem atribuir economia a esperas sobrepostas.
+// pelo mesmo recorte e limite de onda, preservando lacunas sem atribuir economia a esperas sobrepostas.
 type ComparacaoMetricas struct {
-	OndaAtual        int64          `json:"onda_atual,omitempty"`
-	OndaBase         int64          `json:"onda_base,omitempty"`
-	Atual            ResumoMetricas `json:"atual"`
-	Base             ResumoMetricas `json:"base"`
-	TempoAteDespacho DeltaPercentis `json:"tempo_ate_despacho"`
-	EsperaCI         DeltaPercentis `json:"espera_ci"`
-	Revisao          DeltaPercentis `json:"revisao"`
-	Ciclo            DeltaPercentis `json:"ciclo"`
+	OndaAtual               int64          `json:"onda_atual,omitempty"`
+	OndaBase                int64          `json:"onda_base,omitempty"`
+	LimiteOndaAtual         string         `json:"limite_onda_atual,omitempty"`
+	LimiteOndaBase          string         `json:"limite_onda_base,omitempty"`
+	RecorteCompativel       bool           `json:"recorte_compativel"`
+	MotivoIncompatibilidade string         `json:"motivo_incompatibilidade,omitempty"`
+	Atual                   ResumoMetricas `json:"atual"`
+	Base                    ResumoMetricas `json:"base"`
+	TempoAteDespacho        DeltaPercentis `json:"tempo_ate_despacho"`
+	EsperaCI                DeltaPercentis `json:"espera_ci"`
+	Revisao                 DeltaPercentis `json:"revisao"`
+	Ciclo                   DeltaPercentis `json:"ciclo"`
 }
 
 // RelatorioMetricas é o retorno de ConsultarMetricas.
@@ -189,6 +199,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		fim     time.Time
 	}
 	var ciObs []obsIntervalo
+	ciclosConcluidos := map[chaveCicloMetrica]bool{}
 	type chaveCiclo struct {
 		projeto string
 		ref     int
@@ -339,8 +350,9 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			return err
 		}
 
-		// 3. Observações de CI vinculadas às US do recorte (via ci_assinatura ou mr), respeitando dono e filtros.
-		// Quando filtrado por modelo/família, restringe às US presentes nas revisões/telemetria filtradas.
+		// 3. Observações de CI vinculadas às US do recorte, usando a origem histórica (us_projeto, us_ref,
+		// us_ciclo, onda_id) gravada na observação (com fallback para ci_assinatura/mr em linhas legadas).
+		// Reabrir a US (avançando u.ciclo) não reatribui observações históricas já gravadas.
 		var wCI []string
 		var aCI []any
 		if f.Projeto != "" {
@@ -353,12 +365,12 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			wCI, aCI = append(wCI, "COALESCE(ci.pipeline_criada_em, ci.primeira_observacao_em) <= ?"), append(aCI, ate)
 		}
 		if f.OndaID != 0 {
-			wCI, aCI = append(wCI, "COALESCE(a.onda_id, u.onda_id) = ?"), append(aCI, f.OndaID)
+			wCI, aCI = append(wCI, "COALESCE(ci.onda_id, a.onda_id, u.onda_id) = ?"), append(aCI, f.OndaID)
 		}
 		if alvoUS != nil {
 			wCI, aCI = append(wCI, "u.projeto = ? AND u.ref = ?"), append(aCI, alvoUS.Projeto, alvoUS.Ref)
 		}
-		qCI := `SELECT DISTINCT ci.id, u.projeto, u.ref, u.ciclo,
+		qCI := `SELECT DISTINCT ci.id, u.projeto, u.ref, COALESCE(ci.us_ciclo, u.ciclo),
 			COALESCE(ci.pipeline_criada_em, ci.primeira_observacao_em),
 			COALESCE(ci.pipeline_finalizada_em, ci.termino_em, '')
 			FROM ci_observacao ci
@@ -367,7 +379,8 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 				AND a.projeto = ci.projeto AND a.mr_iid = ci.mr_iid
 				AND a.us_projeto IS NOT NULL AND a.us_ref IS NOT NULL
 			LEFT JOIN mr m ON m.url = ci.mr_url
-			JOIN us u ON u.projeto = COALESCE(a.us_projeto, m.projeto) AND u.ref = COALESCE(a.us_ref, m.ref)
+			JOIN us u ON u.projeto = COALESCE(ci.us_projeto, a.us_projeto, m.projeto)
+				AND u.ref = COALESCE(ci.us_ref, a.us_ref, m.ref)
 			JOIN onda o ON o.id = u.onda_id
 			WHERE 1=1` + filtroDono
 		argsCI := append(append([]any{}, argsDono...), aCI...)
@@ -419,7 +432,39 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		if err := ciRows.Close(); err != nil {
 			return err
 		}
-		return ciRows.Err()
+		if err := ciRows.Err(); err != nil {
+			return err
+		}
+
+		// 4. Descobre ciclos concluídos (US em done no ciclo, ou ciclo anterior ao ciclo atual após reabertura,
+		// ou ciclo com revisão aprovada no histórico).
+		usParaChecar := map[chaveCicloMetrica]bool{}
+		for _, r := range out.Revisoes {
+			k := chaveCicloMetrica{r.Projeto, r.Ref, r.Ciclo}
+			usParaChecar[k] = true
+			if r.Resultado == "aprovada" {
+				ciclosConcluidos[k] = true
+			}
+		}
+		for _, e := range telEventos {
+			usParaChecar[chaveCicloMetrica{e.Projeto, e.Ref, e.Ciclo}] = true
+		}
+		for _, o := range ciObs {
+			usParaChecar[chaveCicloMetrica{o.projeto, o.ref, o.ciclo}] = true
+		}
+		for k := range usParaChecar {
+			if ciclosConcluidos[k] {
+				continue
+			}
+			var stUS string
+			var cicloAtualUS int
+			if err := tx.QueryRowContext(ctx, `SELECT status, ciclo FROM us WHERE projeto = ? AND ref = ?`, k.projeto, k.ref).Scan(&stUS, &cicloAtualUS); err == nil {
+				if (stUS == "done" && k.ciclo == cicloAtualUS) || k.ciclo < cicloAtualUS {
+					ciclosConcluidos[k] = true
+				}
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return RelatorioMetricas{}, err
@@ -436,7 +481,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 	out.USRodadas = agregarUSRodadas(out.Revisoes, func(projeto string, ref, ciclo int) []RevisaoRodada {
 		return historicoCiclo[chaveCiclo{projeto, ref, ciclo}]
 	})
-	out.Ciclos = calcularMetricasCiclos(telEventos, ciPorCiclo)
+	out.Ciclos = calcularMetricasCiclos(telEventos, ciPorCiclo, out.Revisoes, ciclosConcluidos)
 	out.Resumo = resumirMetricas(out.Revisoes, out.Ciclos)
 	return out, nil
 }
@@ -683,23 +728,26 @@ func ehCausaCI(causa *string) bool {
 	return c == "ci" || strings.HasPrefix(c, "ci:") || strings.HasPrefix(c, "ci_")
 }
 
-func calcularMetricasCiclos(evs []EventoTelemetria, ciPorCiclo map[chaveCicloMetrica][]intervalo) []MetricaCiclo {
+func calcularMetricasCiclos(evs []EventoTelemetria, ciPorCiclo map[chaveCicloMetrica][]intervalo, revs []RevisaoRodada, concluidos map[chaveCicloMetrica]bool) []MetricaCiclo {
 	grupos := map[chaveCicloMetrica][]EventoTelemetria{}
 	vistos := map[chaveCicloMetrica]bool{}
 	var ordem []chaveCicloMetrica
-	for _, e := range evs {
-		k := chaveCicloMetrica{e.Projeto, e.Ref, e.Ciclo}
+	add := func(k chaveCicloMetrica) {
 		if !vistos[k] {
 			vistos[k] = true
 			ordem = append(ordem, k)
 		}
+	}
+	for _, e := range evs {
+		k := chaveCicloMetrica{e.Projeto, e.Ref, e.Ciclo}
+		add(k)
 		grupos[k] = append(grupos[k], e)
 	}
 	for k := range ciPorCiclo {
-		if !vistos[k] {
-			vistos[k] = true
-			ordem = append(ordem, k)
-		}
+		add(k)
+	}
+	for _, r := range revs {
+		add(chaveCicloMetrica{r.Projeto, r.Ref, r.Ciclo})
 	}
 	sort.Slice(ordem, func(i, j int) bool {
 		if ordem[i].projeto != ordem[j].projeto {
@@ -712,12 +760,12 @@ func calcularMetricasCiclos(evs []EventoTelemetria, ciPorCiclo map[chaveCicloMet
 	})
 	out := make([]MetricaCiclo, 0, len(ordem))
 	for _, k := range ordem {
-		out = append(out, calcularMetricaUmCiclo(k.projeto, k.ref, k.ciclo, grupos[k], ciPorCiclo[k]))
+		out = append(out, calcularMetricaUmCiclo(k.projeto, k.ref, k.ciclo, grupos[k], ciPorCiclo[k], concluidos[k]))
 	}
 	return out
 }
 
-func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetria, ciObs []intervalo) MetricaCiclo {
+func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetria, ciObs []intervalo, concluido bool) MetricaCiclo {
 	type evTempo struct {
 		e EventoTelemetria
 		t time.Time
@@ -887,6 +935,22 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 	mc.PosRespostaAteRetomada = uniaoIntervalos(ivPosResp)
 	mc.CaminhoCriticoS = uniaoIntervalos(ivCrit)
 	mc.BloqueiosEmAberto = len(bloqAbertos)
+
+	// Um ciclo só é completo (elegível para percentis de ciclo) quando possui marco inicial
+	// comprovado (elegivel ou despacho), conclusão comprovada (aprovação ou done no ciclo),
+	// caminho crítico mensurado e nenhum bloqueio em aberto.
+	temInicio := false
+	for _, x := range lista {
+		if x.e.Tipo == "elegivel" || x.e.Tipo == "despacho" {
+			temInicio = true
+			break
+		}
+	}
+	if temInicio && concluido && mc.CaminhoCriticoS != nil && mc.BloqueiosEmAberto == 0 {
+		v := *mc.CaminhoCriticoS
+		mc.CicloCompleto = true
+		mc.CicloTotalS = &v
+	}
 	return mc
 }
 
@@ -942,10 +1006,13 @@ func resumirMetricas(revs []RevisaoRodada, ciclos []MetricaCiclo) ResumoMetricas
 		} else {
 			res.Lacunas.CiclosSemRevisao++
 		}
-		if c.CaminhoCriticoS != nil {
-			vCiclo = append(vCiclo, *c.CaminhoCriticoS)
-		} else {
+		if c.CaminhoCriticoS == nil {
 			res.Lacunas.CiclosSemCaminhoCritico++
+		}
+		if c.CicloCompleto && c.CicloTotalS != nil {
+			vCiclo = append(vCiclo, *c.CicloTotalS)
+		} else {
+			res.Lacunas.CiclosIncompletos++
 		}
 	}
 	for _, r := range revs {
@@ -980,17 +1047,39 @@ func compararPercentis(atual, base PercentisSegundos) DeltaPercentis {
 	return d
 }
 
-// CompararRelatorios compara dois relatórios (atual vs linha de base) pelo mesmo recorte.
-// Quando qualquer lado não tem amostra, o delta fica nulo (nunca inventado).
-func CompararRelatorios(ondaAtual, ondaBase int64, atual, base RelatorioMetricas) ComparacaoMetricas {
-	return ComparacaoMetricas{
+// CompararRelatorios compara dois relatórios (atual vs linha de base) pelo mesmo recorte e limite de onda.
+// Quando as ondas não são comparáveis (limite diferente, mesma onda ou onda ausente), marca
+// RecorteCompativel = false e mantém todos os deltas nulos para nunca publicar economia inválida.
+func CompararRelatorios(ondaAtual, ondaBase int64, limiteAtual, limiteBase string, atual, base RelatorioMetricas) ComparacaoMetricas {
+	limAtual := strings.TrimSpace(limiteAtual)
+	limBase := strings.TrimSpace(limiteBase)
+	comp := ComparacaoMetricas{
 		OndaAtual:        ondaAtual,
 		OndaBase:         ondaBase,
+		LimiteOndaAtual:  limAtual,
+		LimiteOndaBase:   limBase,
 		Atual:            atual.Resumo,
 		Base:             base.Resumo,
-		TempoAteDespacho: compararPercentis(atual.Resumo.TempoAteDespacho, base.Resumo.TempoAteDespacho),
-		EsperaCI:         compararPercentis(atual.Resumo.EsperaCI, base.Resumo.EsperaCI),
-		Revisao:          compararPercentis(atual.Resumo.Revisao, base.Resumo.Revisao),
-		Ciclo:            compararPercentis(atual.Resumo.Ciclo, base.Resumo.Ciclo),
+		TempoAteDespacho: DeltaPercentis{Atual: atual.Resumo.TempoAteDespacho, Base: base.Resumo.TempoAteDespacho},
+		EsperaCI:         DeltaPercentis{Atual: atual.Resumo.EsperaCI, Base: base.Resumo.EsperaCI},
+		Revisao:          DeltaPercentis{Atual: atual.Resumo.Revisao, Base: base.Resumo.Revisao},
+		Ciclo:            DeltaPercentis{Atual: atual.Resumo.Ciclo, Base: base.Resumo.Ciclo},
 	}
+	switch {
+	case ondaAtual <= 0 || ondaBase <= 0:
+		comp.MotivoIncompatibilidade = "comparação exige --onda e --comparar-onda válidos"
+		return comp
+	case ondaAtual == ondaBase:
+		comp.MotivoIncompatibilidade = fmt.Sprintf("onda atual (#%d) é igual à onda de linha de base (#%d)", ondaAtual, ondaBase)
+		return comp
+	case limAtual != "" && limBase != "" && limAtual != limBase:
+		comp.MotivoIncompatibilidade = fmt.Sprintf("limites de onda distintos: onda #%d (%s) vs linha de base #%d (%s)", ondaAtual, limAtual, ondaBase, limBase)
+		return comp
+	}
+	comp.RecorteCompativel = true
+	comp.TempoAteDespacho = compararPercentis(atual.Resumo.TempoAteDespacho, base.Resumo.TempoAteDespacho)
+	comp.EsperaCI = compararPercentis(atual.Resumo.EsperaCI, base.Resumo.EsperaCI)
+	comp.Revisao = compararPercentis(atual.Resumo.Revisao, base.Resumo.Revisao)
+	comp.Ciclo = compararPercentis(atual.Resumo.Ciclo, base.Resumo.Ciclo)
+	return comp
 }

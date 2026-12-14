@@ -1203,6 +1203,12 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 			paneEfetivo = r.PaneID
 		}
 		if p.StatusUS != nil {
+			if err := s.verificarBloqueioDivergenciaUS(ctx, tx, r.Projeto, r.Ref); err != nil {
+				return err
+			}
+			if err := s.verificarConferenciaReserva(ctx, tx, r.ID); err != nil {
+				return err
+			}
 			if paneEfetivo == nil || *paneEfetivo == "" {
 				return uso("status_us exige pane_id vinculado na reserva antes de iniciar a execução", "passe pane_id na mesma renovação")
 			}

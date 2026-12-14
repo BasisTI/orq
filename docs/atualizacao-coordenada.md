@@ -20,7 +20,7 @@ Consequência prática: atualizar apenas o servidor (ou apenas a CLI/daemon) int
 |---|---|---|---|---|
 | 2C (US #142) | 8 | 22 | 17 / 19 | Reservas de capacidade |
 | 2D (US #143) | 9 | 23 | 17 / 19 | Observação e aviso antecipado de CI |
-| 2E (US #144) | 10 | 23 | 17 / 19 | Métricas integradas (`espera_ci_s`, P50/P90, lacunas) e validação de despacho |
+| 2E (US #144) | 10 | 24 | 17 / 19 | Métricas integradas (`espera_ci_s` por ciclo de origem, P50/P90 de ciclos completos, lacunas) e controle de despacho |
 
 ## Sequência de atualização coordenada
 
@@ -42,7 +42,7 @@ Execute em janela curta sem despachos em andamento:
 4. **TUIs abertas:**
    - Reabrir qualquer `orq tui` listado em `tuis_para_reabrir`.
 5. **Validação pós-virada:**
-   - Conferir `orq version`, `orq doctor`, `orq snapshot`, `orq metricas` e `orq reserva listar`.
+   - Conferir `orq version`, `orq plugin doctor`, `orq snapshot`, `orq metricas` e `orq reserva listar`.
    - Conferir que eventos históricos (diário, revisões, telemetria, reservas e observações de CI) permanecem íntegros.
 
 ## Reversão (rollback)
@@ -63,8 +63,10 @@ Caso a versão nova precise ser revertida após a virada:
 
 ## Verificação em ambiente descartável
 
-Os testes automatizados em `internal/api/compat_2e_test.go` e `internal/cli/integracao_2e_test.go` exercitam em Postgres e servidores descartáveis:
+Os testes automatizados em `internal/api/compat_2e_test.go` e `internal/cli/integracao_2e_test.go` exercitam em Postgres e servidores HTTP descartáveis:
 
-- bloqueio por incompatibilidade RPC (`cliente_desatualizado` e `servidor_desatualizado`) preservando todos os eventos anteriores;
-- atualização coordenada de servidor, cliente e daemon;
-- reversão do servidor para schema/API anterior contra o mesmo banco migrado sem perda de eventos.
+- bloqueio por incompatibilidade RPC (`cliente_desatualizado` e `servidor_desatualizado`) preservando todos os eventos anteriores (conferidos por ID, tipo, projeto, ref e detalhe);
+- ida e volta de versões RPC (servidor simulando API anterior e servidor API 10 alternados contra o mesmo banco migrado aditivamente) e compatibilidade de leitura/escrita após rollback de schema (22/23 sobre banco 24);
+- fluxo ponta a ponta com Herdr falso, forja simulada, reservas, conferência com bloqueio real por divergência e métricas.
+
+O ensaio de binários reais (`orq` API 9 ↔ `orq` API 10, incluindo CLI e servidor) é executado em ambiente descartável separado durante a validação da entrega, sem tocar a Central compartilhada.

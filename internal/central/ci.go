@@ -872,6 +872,34 @@ func (s *Store) registrarObservacaoCITx(ctx context.Context, tx *tx, donoID stri
 	}
 	calcularMetricasObservacao(&obs)
 
+	// Resolve a origem histórica (US, ciclo e onda) no momento da observação, preservando-a
+	// mesmo se a US for reaberta posteriormente (avançando us.ciclo) ou movida de onda.
+	var (
+		usProjOrigem  sql.NullString
+		usRefOrigem   sql.NullInt64
+		usCicloOrigem sql.NullInt64
+		ondaIDOrigem  sql.NullInt64
+	)
+	_ = tx.QueryRowContext(ctx, `
+		SELECT u.projeto, u.ref, u.ciclo, COALESCE(a.onda_id, u.onda_id)
+		FROM ci_assinatura a
+		JOIN us u ON u.projeto = a.us_projeto AND u.ref = a.us_ref
+		WHERE a.dono_id = ? AND a.maquina_id = ? AND a.forja = ? AND a.instancia = ? AND a.projeto = ? AND a.mr_iid = ?
+		  AND a.us_projeto IS NOT NULL AND a.us_ref IS NOT NULL
+		ORDER BY a.ativa DESC, a.id DESC LIMIT 1`,
+		donoID, maquinaID, obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID,
+	).Scan(&usProjOrigem, &usRefOrigem, &usCicloOrigem, &ondaIDOrigem)
+	if !usProjOrigem.Valid && obs.MRURL != "" {
+		_ = tx.QueryRowContext(ctx, `
+			SELECT u.projeto, u.ref, u.ciclo, u.onda_id
+			FROM mr m
+			JOIN us u ON u.projeto = m.projeto AND u.ref = m.ref
+			WHERE m.url = ?
+			ORDER BY u.onda_id DESC LIMIT 1`,
+			obs.MRURL,
+		).Scan(&usProjOrigem, &usRefOrigem, &usCicloOrigem, &ondaIDOrigem)
+	}
+
 	var id int64
 	err := tx.QueryRowContext(ctx, `
 		INSERT INTO ci_observacao (
@@ -881,8 +909,9 @@ func (s *Store) registrarObservacaoCITx(ctx context.Context, tx *tx, donoID stri
 			pipeline_criada_em, pipeline_iniciada_em, pipeline_finalizada_em,
 			primeira_observacao_em, primeira_falha_obrigatoria_em, termino_em,
 			fila_s, primeira_falha_s, duracao_total_s,
-			ultimo_erro_codigo, ultimo_erro_mensagem, ultimo_erro_http, ultimo_erro_em, atualizada_em
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ultimo_erro_codigo, ultimo_erro_mensagem, ultimo_erro_http, ultimo_erro_em, atualizada_em,
+			us_projeto, us_ref, us_ciclo, onda_id
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (dono_id, maquina_id, forja, instancia, projeto, mr_iid, sha, pipeline_id) DO UPDATE SET
 			project_id = excluded.project_id,
 			mr_url = excluded.mr_url,
@@ -904,7 +933,11 @@ func (s *Store) registrarObservacaoCITx(ctx context.Context, tx *tx, donoID stri
 			ultimo_erro_mensagem = excluded.ultimo_erro_mensagem,
 			ultimo_erro_http = excluded.ultimo_erro_http,
 			ultimo_erro_em = excluded.ultimo_erro_em,
-			atualizada_em = excluded.atualizada_em
+			atualizada_em = excluded.atualizada_em,
+			us_projeto = COALESCE(ci_observacao.us_projeto, excluded.us_projeto),
+			us_ref = COALESCE(ci_observacao.us_ref, excluded.us_ref),
+			us_ciclo = COALESCE(ci_observacao.us_ciclo, excluded.us_ciclo),
+			onda_id = COALESCE(ci_observacao.onda_id, excluded.onda_id)
 		RETURNING id`,
 		donoID, maquinaID, obs.Forja, obs.Instancia, obs.Projeto, nullStr(obs.ProjectID), obs.MRIID, obs.MRURL, obs.SHA, obs.PipelineID,
 		nullStr(obs.PipelineSource), obs.PipelineStatus, nullStr(obs.PipelineURL), obs.EstadoAceite,
@@ -913,6 +946,7 @@ func (s *Store) registrarObservacaoCITx(ctx context.Context, tx *tx, donoID stri
 		obs.PrimeiraObservacaoEm, obs.PrimeiraFalhaObrigatoriaEm, obs.TerminoEm,
 		obs.FilaS, obs.PrimeiraFalhaS, obs.DuracaoTotalS,
 		nullStr(obs.UltimoErroCodigo), nullStr(limitar(obs.UltimoErroMensagem, 500)), obs.UltimoErroHTTP, obs.UltimoErroEm, agora,
+		usProjOrigem, usRefOrigem, usCicloOrigem, ondaIDOrigem,
 	).Scan(&id)
 	if err != nil {
 		return ObservacaoCI{}, err

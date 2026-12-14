@@ -218,14 +218,30 @@ func (a *App) metricasCmd() *cobra.Command {
 				return err
 			}
 			if compararOnda != 0 {
+				if onda == 0 {
+					return usoErr("--comparar-onda exige --onda explícita para evitar misturar a linha de base no recorte atual")
+				}
+				if onda == compararOnda {
+					return usoErr("--onda e --comparar-onda devem ser ondas distintas")
+				}
+				if de != "" || ate != "" {
+					return usoErr("--comparar-onda não pode ser combinado com --de/--ate")
+				}
+				oAtual, err := st.VerOnda(ctx, onda)
+				if err != nil {
+					return err
+				}
+				oBase, err := st.VerOnda(ctx, compararOnda)
+				if err != nil {
+					return err
+				}
 				fBase := f
 				fBase.OndaID = compararOnda
-				fBase.De, fBase.Ate = "", ""
 				base, err := st.ConsultarMetricas(ctx, coord, fBase)
 				if err != nil {
 					return err
 				}
-				comp := central.CompararRelatorios(onda, compararOnda, rel, base)
+				comp := central.CompararRelatorios(onda, compararOnda, oAtual.AutorizacaoAte, oBase.AutorizacaoAte, rel, base)
 				saida := struct {
 					Atual      central.RelatorioMetricas  `json:"atual"`
 					Base       central.RelatorioMetricas  `json:"base"`
@@ -292,8 +308,12 @@ func textoMetricas(w io.Writer, rel central.RelatorioMetricas) error {
 			return err
 		}
 		for _, c := range rel.Ciclos {
-			if _, err := fmt.Fprintf(w, "  %s c%d  fila=%s exec=%s ci=%s rev=%s bloq=%s resp=%s crit=%s (abertos=%d)\n",
-				c.US, c.Ciclo, fmtSeg(c.FilaS), fmtSeg(c.ExecucaoS), fmtSeg(c.EsperaCIS), fmtSeg(c.RevisaoS), fmtSeg(c.BloqueioS), fmtSeg(c.RespostaS), fmtSeg(c.CaminhoCriticoS), c.BloqueiosEmAberto); err != nil {
+			estadoCiclo := ""
+			if !c.CicloCompleto {
+				estadoCiclo = " parcial"
+			}
+			if _, err := fmt.Fprintf(w, "  %s c%d  fila=%s exec=%s ci=%s rev=%s bloq=%s resp=%s crit=%s (abertos=%d%s)\n",
+				c.US, c.Ciclo, fmtSeg(c.FilaS), fmtSeg(c.ExecucaoS), fmtSeg(c.EsperaCIS), fmtSeg(c.RevisaoS), fmtSeg(c.BloqueioS), fmtSeg(c.RespostaS), fmtSeg(c.CaminhoCriticoS), c.BloqueiosEmAberto, estadoCiclo); err != nil {
 				return err
 			}
 		}
@@ -315,8 +335,16 @@ func textoMetricas(w io.Writer, rel central.RelatorioMetricas) error {
 }
 
 func textoComparacaoMetricas(w io.Writer, comp central.ComparacaoMetricas) error {
-	if _, err := fmt.Fprintf(w, "Comparação onda #%d vs linha de base #%d (mesmo recorte, união de intervalos):\n", comp.OndaAtual, comp.OndaBase); err != nil {
-		return err
+	if !comp.RecorteCompativel {
+		if _, err := fmt.Fprintf(w, "Comparação onda #%d (%s) vs linha de base #%d (%s): recorte incompatível — %s (deltas omitidos):\n",
+			comp.OndaAtual, comp.LimiteOndaAtual, comp.OndaBase, comp.LimiteOndaBase, comp.MotivoIncompatibilidade); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintf(w, "Comparação onda #%d (%s) vs linha de base #%d (%s) (mesmo recorte, união de intervalos):\n",
+			comp.OndaAtual, comp.LimiteOndaAtual, comp.OndaBase, comp.LimiteOndaBase); err != nil {
+			return err
+		}
 	}
 	linha := func(nome string, d central.DeltaPercentis) error {
 		_, err := fmt.Fprintf(w, "  %-10s atual=%s  base=%s  delta(P50=%s, P90=%s)\n",
@@ -376,6 +404,9 @@ func formatarLacunas(l central.LacunasMetricas) string {
 	}
 	if l.CiclosSemCaminhoCritico > 0 {
 		p = append(p, fmt.Sprintf("sem_caminho_critico=%d", l.CiclosSemCaminhoCritico))
+	}
+	if l.CiclosIncompletos > 0 {
+		p = append(p, fmt.Sprintf("ciclos_incompletos=%d", l.CiclosIncompletos))
 	}
 	if l.RevisoesSemAchados > 0 {
 		p = append(p, fmt.Sprintf("revisoes_sem_achados=%d", l.RevisoesSemAchados))

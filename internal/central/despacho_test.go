@@ -1,10 +1,13 @@
 package central_test
 
 import (
+	"context"
 	"testing"
 
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/output"
+	"github.com/BasisTI/orq/internal/pgteste"
+	"github.com/BasisTI/orq/internal/refs"
 )
 
 func contratoImplementacaoValido() central.ContratoDespacho {
@@ -29,6 +32,7 @@ func contratoImplementacaoValido() central.ContratoDespacho {
 			Alias:   "implementacao-padrao",
 			Harness: "agy",
 			Modelo:  "gemini-4-neon-medium",
+			Esforco: "medium",
 			Familia: "gemini",
 		},
 	}
@@ -48,8 +52,22 @@ func TestValidarContratoDespacho(t *testing.T) {
 	if err != nil {
 		t.Fatalf("contrato válido falhou: %v", err)
 	}
-	if !res.Valido || res.Modelo != "gemini-4-neon-medium" || res.Familia != "gemini" {
+	if !res.Valido || res.Modelo != "gemini-4-neon-medium" || res.Familia != "gemini" || res.Esforco != "medium" {
 		t.Fatalf("resultado inesperado: %+v", res)
+	}
+
+	// Contrato sem onda quando --onda foi solicitado -> rejeita.
+	cSemOnda := contratoImplementacaoValido()
+	cSemOnda.Onda = ""
+	if _, err := central.ValidarContratoDespacho(cSemOnda, central.AlvoDespacho{Onda: "436"}); output.AsError(err).Code != "contrato_divergente" {
+		t.Fatalf("esperava contrato_divergente para contrato sem onda, veio %v", err)
+	}
+
+	// Contrato sem SHA quando --sha foi solicitado -> rejeita.
+	cSemSHA := contratoImplementacaoValido()
+	cSemSHA.SHA = ""
+	if _, err := central.ValidarContratoDespacho(cSemSHA, central.AlvoDespacho{SHA: "afd775c7bb87f2b369dfe1b94b13a3a1a3b91b49"}); output.AsError(err).Code != "contrato_divergente" {
+		t.Fatalf("esperava contrato_divergente para contrato sem SHA, veio %v", err)
 	}
 
 	// Versão de contrato incompatível.
@@ -112,9 +130,10 @@ func TestValidarContratoRevisaoIndependente(t *testing.T) {
 		Alias:   "revisor-padrao",
 		Harness: "codex",
 		Modelo:  "gpt-6.3-astra-medium",
+		Esforco: "medium",
 		Familia: "gpt",
 	}
-	if _, err := central.ValidarContratoDespacho(cIndep, central.AlvoDespacho{Papel: "revisao"}); err != nil {
+	if _, err := central.ValidarContratoDespacho(cIndep, central.AlvoDespacho{Papel: "revisao", SHA: c.SHA}); err != nil {
 		t.Fatalf("revisor independente deveria ser aceito: %v", err)
 	}
 
@@ -126,19 +145,49 @@ func TestValidarContratoRevisaoIndependente(t *testing.T) {
 	}
 }
 
-func TestConferirModeloObservado(t *testing.T) {
+func TestConferirModeloObservadoEsforcoEEvidencia(t *testing.T) {
 	c := contratoImplementacaoValido()
 
-	// Modelo e harness corretos.
+	// Sem pane nem harness -> identidade_sem_evidencia.
+	resSemEv, err := central.ConferirModeloObservado(c, central.IdentidadeObservada{
+		Modelo:  "gemini-4-neon-medium",
+		Esforco: "medium",
+	})
+	if output.AsError(err).Code != "identidade_sem_evidencia" || resSemEv.Conferido {
+		t.Fatalf("esperava identidade_sem_evidencia, veio res=%+v err=%v", resSemEv, err)
+	}
+
+	// Esforço divergente (low vs medium) -> divergencia_modelo.
+	resEsf, err := central.ConferirModeloObservado(c, central.IdentidadeObservada{
+		PaneID:  "w1:p1",
+		Harness: "agy",
+		Modelo:  "gemini-4-neon-medium",
+		Esforco: "low",
+	})
+	if output.AsError(err).Code != "divergencia_modelo" || !resEsf.Divergencia {
+		t.Fatalf("esperava divergencia_modelo para esforço divergente, veio res=%+v err=%v", resEsf, err)
+	}
+
+	// Esforço ausente quando contrato exige medium -> divergencia_modelo.
+	if _, err := central.ConferirModeloObservado(c, central.IdentidadeObservada{
+		PaneID:  "w1:p1",
+		Harness: "agy",
+		Modelo:  "gemini-4-neon-medium",
+	}); output.AsError(err).Code != "divergencia_modelo" {
+		t.Fatalf("esperava divergencia_modelo para esforço ausente, veio %v", err)
+	}
+
+	// Modelo, esforço e harness corretos.
 	res, err := central.ConferirModeloObservado(c, central.IdentidadeObservada{
 		PaneID:  "pane-1",
 		Harness: "agy",
 		Modelo:  "gemini-4-neon-medium",
+		Esforco: "medium",
 	})
 	if err != nil {
 		t.Fatalf("conferência válida falhou: %v", err)
 	}
-	if !res.Conferido || res.Divergencia || res.ObservadoFamilia != "gemini" {
+	if !res.Conferido || res.Divergencia || res.ObservadoFamilia != "gemini" || res.ObservadoEsforco != "medium" {
 		t.Fatalf("resultado inesperado: %+v", res)
 	}
 
@@ -147,16 +196,115 @@ func TestConferirModeloObservado(t *testing.T) {
 		PaneID:  "pane-1",
 		Harness: "agy",
 		Modelo:  "claude-sonnet-4",
+		Esforco: "medium",
 	})
 	if output.AsError(err).Code != "divergencia_modelo" || !resDiv.Divergencia {
 		t.Fatalf("esperava divergencia_modelo, veio res=%+v err=%v", resDiv, err)
 	}
+}
 
-	// Harness diferente.
-	if _, err := central.ConferirModeloObservado(c, central.IdentidadeObservada{
-		Harness: "codex",
-		Modelo:  "gemini-4-neon-medium",
+func TestBloqueioRealAposDivergenciaNaCentral(t *testing.T) {
+	ctx := context.Background()
+	st, err := central.Open(ctx, pgteste.Novo(t))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	coord, err := st.RegistrarCoord(ctx, central.Registro{Nome: "coord-b", Pane: "w1:pb", Projeto: "orq"})
+	if err != nil {
+		t.Fatalf("RegistrarCoord: %v", err)
+	}
+	o, err := st.CriarOnda(ctx, coord, central.NovaOnda{
+		Titulo: "onda-bloq",
+		Nome:   "onda-bloq",
+		Ate:    "mr-pronta",
+		US:     []refs.US{{Projeto: "orq", Ref: 144}},
+	})
+	if err != nil {
+		t.Fatalf("CriarOnda: %v", err)
+	}
+	u := refs.US{Projeto: "orq", Ref: 144}
+	resv, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+		OndaID:           o.ID,
+		US:               &u,
+		Classe:           central.ClasseExecutor,
+		Papel:            "implementacao",
+		ChaveIdempotente: "bloq-k1",
+	})
+	if err != nil {
+		t.Fatalf("ReservarCapacidade: %v", err)
+	}
+
+	c := contratoImplementacaoValido()
+	c.Onda = "1"
+	if _, err := st.RegistrarDespacho(ctx, &coord, resv.ID, c, central.AlvoDespacho{}); err != nil {
+		t.Fatalf("RegistrarDespacho: %v", err)
+	}
+
+	// Sem conferência ainda: renovar com status exec bloqueia com conferencia_pendente.
+	pane := "w1:p10"
+	statusExec := "exec"
+	if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+		ID:       resv.ID,
+		Geracao:  resv.Geracao,
+		PaneID:   &pane,
+		StatusUS: &statusExec,
+	}); output.AsError(err).Code != "conferencia_pendente" {
+		t.Fatalf("esperava conferencia_pendente antes de conferir, veio %v", err)
+	}
+
+	// Registrar conferência DIVERGENTE (claude-sonnet-4 em vez de gemini-4-neon-medium).
+	if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, resv.ID, c, central.IdentidadeObservada{
+		PaneID:  pane,
+		Harness: "agy",
+		Modelo:  "claude-sonnet-4",
+		Esforco: "medium",
 	}); output.AsError(err).Code != "divergencia_modelo" {
-		t.Fatalf("esperava divergencia_modelo para harness distinto, veio %v", err)
+		t.Fatalf("esperava divergencia_modelo, veio %v", err)
+	}
+
+	// Após divergência: TODAS as transições de avanço devem ser bloqueadas!
+	if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+		ID:       resv.ID,
+		Geracao:  resv.Geracao,
+		PaneID:   &pane,
+		StatusUS: &statusExec,
+	}); output.AsError(err).Code != "divergencia_modelo" {
+		t.Fatalf("RenovarReserva deveria bloquear após divergência, veio %v", err)
+	}
+	if _, err := st.RegistrarTelemetria(ctx, &coord, u, central.NovoEventoTelemetria{
+		Tipo:  "despacho",
+		Chave: "bloq-d1",
+	}); output.AsError(err).Code != "divergencia_modelo" {
+		t.Fatalf("RegistrarTelemetria(despacho) deveria bloquear após divergência, veio %v", err)
+	}
+	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+		Rodada:    1,
+		Resultado: "aprovada",
+		Achados:   &central.AchadosRevisao{},
+	}); output.AsError(err).Code != "divergencia_modelo" {
+		t.Fatalf("RegistrarRevisao(aprovada) deveria bloquear após divergência, veio %v", err)
+	}
+	if _, _, err := st.AtualizarStatus(ctx, &coord, u, central.MudancaStatus{Status: "done"}); output.AsError(err).Code != "divergencia_modelo" {
+		t.Fatalf("AtualizarStatus(done) deveria bloquear após divergência, veio %v", err)
+	}
+
+	// Reconciliação: conferência positiva destrava as transições!
+	if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, resv.ID, c, central.IdentidadeObservada{
+		PaneID:  pane,
+		Harness: "agy",
+		Modelo:  "gemini-4-neon-medium",
+		Esforco: "medium",
+	}); err != nil {
+		t.Fatalf("conferência positiva deveria destravar: %v", err)
+	}
+	if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+		ID:       resv.ID,
+		Geracao:  resv.Geracao,
+		PaneID:   &pane,
+		StatusUS: &statusExec,
+	}); err != nil {
+		t.Fatalf("RenovarReserva após reconciliação falhou: %v", err)
 	}
 }

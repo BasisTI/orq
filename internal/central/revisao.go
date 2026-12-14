@@ -276,6 +276,11 @@ func (s *Store) RegistrarRevisao(ctx context.Context, coord *Coordenador, ref re
 		if err != nil {
 			return err
 		}
+		if n.Resultado == "aprovada" {
+			if err := s.verificarBloqueioDivergenciaUS(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
+				return err
+			}
+		}
 		var cicloAtual int
 		var modRev, esfRev *string
 		if err := tx.QueryRowContext(ctx, `SELECT ciclo, modelo_revisor, esforco_revisor FROM us WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref).

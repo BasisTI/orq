@@ -288,6 +288,9 @@ var camposDoDiario = map[string][]string{
 	"reserva.expirar":         {"id", "maquina_id", "classe", "dono", "geracao", "motivo"},
 	"capacidade.definir":      {"maquina_id", "executor", "revisor", "build_pesado"},
 	"ci.assinar":              {"forja", "projeto", "mr_iid", "url", "assinante"},
+	"us.despacho_validado":    {"reserva_id", "papel", "rodada", "modelo", "familia", "sha"},
+	"us.despacho_conferido":   {"reserva_id", "papel", "rodada", "esperado_modelo", "observado_modelo", "divergencia"},
+	"us.despacho_divergencia": {"reserva_id", "papel", "rodada", "esperado_modelo", "observado_modelo", "divergencia", "motivo"},
 }
 
 const detalheOmitido = "detalhe omitido"

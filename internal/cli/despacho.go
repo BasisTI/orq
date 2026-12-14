@@ -41,6 +41,7 @@ func (a *App) lerContratoArquivo(caminho string) (central.ContratoDespacho, erro
 func (a *App) despachoValidarCmd() *cobra.Command {
 	var caminho, onda, projeto, us, papel, sha, ateOnda string
 	var rodada int
+	var reservaID int64
 	var conferirCentral bool
 	cmd := &cobra.Command{
 		Use:   "validar --contrato <arquivo>",
@@ -59,6 +60,26 @@ func (a *App) despachoValidarCmd() *cobra.Command {
 				Rodada:  rodada,
 				SHA:     sha,
 				AteOnda: ateOnda,
+			}
+			if reservaID > 0 {
+				st, err := a.store(cmd.Context())
+				if err != nil {
+					return err
+				}
+				coord, err := a.coordOpcional(cmd.Context(), st)
+				if err != nil {
+					return err
+				}
+				ctrl, err := st.RegistrarDespacho(cmd.Context(), coord, reservaID, c, alvo)
+				if err != nil {
+					return err
+				}
+				return a.emit(ctrl, func(w io.Writer) error {
+					_, err := fmt.Fprintf(w, "contrato vinculado à reserva #%d: %s/%d %s r%d  %s/%s [%s]  escopo=%s\n",
+						ctrl.ReservaID, ctrl.Projeto, ctrl.Ref, ctrl.Papel, ctrl.Rodada,
+						ctrl.EsperadoHarness, ctrl.EsperadoModelo, ctrl.EsperadoFamilia, ctrl.Escopo)
+					return err
+				})
 			}
 			if conferirCentral {
 				st, err := a.store(cmd.Context())
@@ -92,6 +113,7 @@ func (a *App) despachoValidarCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&caminho, "contrato", "", "caminho do JSON do contrato de seleção (ou - para stdin)")
+	cmd.Flags().Int64Var(&reservaID, "reserva", 0, "id da reserva ativa para vincular e persistir o contrato na Central")
 	cmd.Flags().StringVar(&onda, "onda", "", "onda esperada")
 	cmd.Flags().StringVar(&projeto, "projeto", "", "projeto esperado")
 	cmd.Flags().StringVar(&us, "us", "", "US esperada (TG-N ou projeto/N)")
@@ -105,6 +127,7 @@ func (a *App) despachoValidarCmd() *cobra.Command {
 
 func (a *App) despachoConferirCmd() *cobra.Command {
 	var caminho, pane, harness, modelo, esforco, familia string
+	var reservaID int64
 	cmd := &cobra.Command{
 		Use:   "conferir --contrato <arquivo> --modelo <modelo>",
 		Short: "Confere se a identidade e o modelo real observados batem com o contrato aprovado",
@@ -114,15 +137,32 @@ func (a *App) despachoConferirCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			res, err := central.ConferirModeloObservado(c, central.IdentidadeObservada{
+			obs := central.IdentidadeObservada{
 				PaneID:  pane,
 				Harness: harness,
 				Modelo:  modelo,
 				Esforco: esforco,
 				Familia: familia,
-			})
-			if err != nil {
-				return err
+			}
+			var res central.ResultadoConferenciaModelo
+			if reservaID > 0 {
+				st, err := a.store(cmd.Context())
+				if err != nil {
+					return err
+				}
+				coord, err := a.coordOpcional(cmd.Context(), st)
+				if err != nil {
+					return err
+				}
+				res, err = st.RegistrarConferenciaDespacho(cmd.Context(), coord, reservaID, c, obs)
+				if err != nil {
+					return err
+				}
+			} else {
+				res, err = central.ConferirModeloObservado(c, obs)
+				if err != nil {
+					return err
+				}
 			}
 			return a.emit(res, func(w io.Writer) error {
 				_, err := fmt.Fprintf(w, "modelo conferido: %s [%s] (harness=%s)\n",
@@ -132,6 +172,7 @@ func (a *App) despachoConferirCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&caminho, "contrato", "", "caminho do JSON do contrato de seleção (ou - para stdin)")
+	cmd.Flags().Int64Var(&reservaID, "reserva", 0, "id da reserva ativa para persistir conferência/divergência na Central")
 	cmd.Flags().StringVar(&pane, "pane", "", "pane_id observado no Herdr")
 	cmd.Flags().StringVar(&harness, "harness", "", "harness observado no agente")
 	cmd.Flags().StringVar(&modelo, "modelo", "", "id do modelo real observado (obrigatório)")

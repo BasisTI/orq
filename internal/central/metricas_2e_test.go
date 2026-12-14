@@ -15,10 +15,10 @@ func TestMetricas2E_EsperaCISobrepostaP50P90ELacunas(t *testing.T) {
 	oBase := onda(t, st, c, NovaOnda{
 		Titulo: "base-dez",
 		Ate:    "mr-pronta",
-		US:     []refs.US{{Projeto: "orq", Ref: 101}, {Projeto: "orq", Ref: 102}, {Projeto: "orq", Ref: 103}},
+		US:     []refs.US{{Projeto: "orq", Ref: 101}, {Projeto: "orq", Ref: 102}, {Projeto: "orq", Ref: 103}, {Projeto: "orq", Ref: 104}},
 	})
 
-	// US 101: fila=60s (10:00->10:01), exec=120s (10:01->10:03), CI sobreposta:
+	// US 101: ciclo completo (aprovada + done), fila=60s, exec=120s, CI sobreposta:
 	// - telemetria bloqueio causa="ci" 10:02:00->10:04:00 (120s, sobrepõe 60s com exec!)
 	// - ci_observacao 10:02:30->10:05:00 (150s, sobrepõe 90s com bloqueio CI!)
 	// União de espera CI = 10:02:00->10:05:00 = 180s (NÃO 270s!).
@@ -65,16 +65,13 @@ func TestMetricas2E_EsperaCISobrepostaP50P90ELacunas(t *testing.T) {
 		t.Fatalf("RegistrarObservacaoCI 101: %v", err)
 	}
 
-	// US 102: fila=120s, exec=180s, CI=60s (sem sobreposição), rev=120s -> crit=480s.
+	// US 102: ciclo PARCIAL em andamento (sem aprovação nem done): fila=120s, bloqueio cota=30s -> NÃO deve entrar nos percentis de ciclo!
 	u102 := refs.US{Projeto: "orq", Ref: 102}
 	for _, ev := range []NovoEventoTelemetria{
 		{Tipo: "elegivel", Chave: "102-e", OrigemEm: ponteiro("2026-12-01T11:00:00Z")},
 		{Tipo: "despacho", Chave: "102-d", Rodada: ponteiro(1), OrigemEm: ponteiro("2026-12-01T11:02:00Z")},
-		{Tipo: "relatorio_disponivel", Chave: "102-rel", Rodada: ponteiro(1), OrigemEm: ponteiro("2026-12-01T11:05:00Z")},
-		{Tipo: "bloqueio", Chave: "102-b", Referencia: ponteiro("ci-2"), Causa: ponteiro("ci"), OrigemEm: ponteiro("2026-12-01T11:05:00Z")},
-		{Tipo: "retomada", Chave: "102-ret", Referencia: ponteiro("ci-2"), OrigemEm: ponteiro("2026-12-01T11:06:00Z")},
-		{Tipo: "revisao_inicio", Chave: "102-ri", Rodada: ponteiro(1), OrigemEm: ponteiro("2026-12-01T11:06:00Z")},
-		{Tipo: "revisao_fim", Chave: "102-rf", Rodada: ponteiro(1), OrigemEm: ponteiro("2026-12-01T11:08:00Z")},
+		{Tipo: "bloqueio", Chave: "102-b", Referencia: ponteiro("cota-2"), Causa: ponteiro("cota"), OrigemEm: ponteiro("2026-12-01T11:02:00Z")},
+		{Tipo: "retomada", Chave: "102-ret", Referencia: ponteiro("cota-2"), OrigemEm: ponteiro("2026-12-01T11:02:30Z")},
 	} {
 		if _, err := st.RegistrarTelemetria(ctx, &c, u102, ev); err != nil {
 			t.Fatalf("RegistrarTelemetria 102 %s: %v", ev.Chave, err)
@@ -91,7 +88,18 @@ func TestMetricas2E_EsperaCISobrepostaP50P90ELacunas(t *testing.T) {
 		t.Fatalf("RegistrarTelemetria 103: %v", err)
 	}
 
-	// Revisões: uma devolvida com causa "ci" (sem achados), outra devolvida sem causa, outra aprovada com achados=0.
+	// US 104: revisão aprovada SEM telemetria nem CI -> deve aparecer em Ciclos e explicitar lacunas!
+	u104 := refs.US{Projeto: "orq", Ref: 104}
+	if _, err := st.RegistrarRevisao(ctx, &c, u104, NovaRevisao{
+		Rodada:    1,
+		Resultado: "aprovada",
+		Achados:   &AchadosRevisao{},
+		Modelo:    ponteiro("gpt-6.3-astra-medium"),
+	}); err != nil {
+		t.Fatalf("RegistrarRevisao 104: %v", err)
+	}
+
+	// Revisões de 101 e 102.
 	if _, err := st.RegistrarRevisao(ctx, &c, u101, NovaRevisao{
 		Rodada:       1,
 		Resultado:    "devolvida",
@@ -108,6 +116,9 @@ func TestMetricas2E_EsperaCISobrepostaP50P90ELacunas(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RegistrarRevisao 101 r2: %v", err)
 	}
+	if _, _, err := st.AtualizarStatus(ctx, &c, u101, MudancaStatus{Status: "done"}); err != nil {
+		t.Fatalf("AtualizarStatus 101 done: %v", err)
+	}
 	if _, err := st.RegistrarRevisao(ctx, &c, u102, NovaRevisao{
 		Rodada:    1,
 		Resultado: "devolvida",
@@ -117,74 +128,96 @@ func TestMetricas2E_EsperaCISobrepostaP50P90ELacunas(t *testing.T) {
 		t.Fatalf("RegistrarRevisao 102 r1: %v", err)
 	}
 
+	// Regressão Achado #2: reabrir US 101 (ciclo 1 -> ciclo 2) SEM nova pipeline NÃO pode reatribuir CI do ciclo 1!
+	if _, _, err := st.AtualizarStatus(ctx, &c, u101, MudancaStatus{Status: "exec", Forcar: true}); err != nil {
+		t.Fatalf("reabrir US 101 para ciclo 2: %v", err)
+	}
+
 	relBase, err := st.ConsultarMetricas(ctx, &c, FiltroMetricas{OndaID: oBase.ID})
 	if err != nil {
 		t.Fatalf("ConsultarMetricas: %v", err)
 	}
-	if len(relBase.Ciclos) != 3 {
-		t.Fatalf("esperava 3 ciclos, veio %d", len(relBase.Ciclos))
+	// Deve haver 4 ciclos: 101 c1, 102 c1, 103 c1, 104 c1 (sem c2 fantasma com a CI do c1!).
+	if len(relBase.Ciclos) != 4 {
+		t.Fatalf("esperava 4 ciclos (incluindo 104 sem telemetria e sem c2 fantasma), veio %d: %+v", len(relBase.Ciclos), relBase.Ciclos)
 	}
 
-	// Conferir US 101 sem dupla contagem de sobreposição.
+	// Conferir US 101 c1 preservada após reabertura, sem dupla contagem de sobreposição.
 	c101 := relBase.Ciclos[0]
-	if c101.EsperaCIS == nil || *c101.EsperaCIS != 180 {
-		t.Fatalf("US 101 espera_ci_s deveria ser 180 (união), veio %v", c101.EsperaCIS)
+	if c101.US != "orq/101" || c101.Ciclo != 1 {
+		t.Fatalf("esperava orq/101 c1, veio %s c%d", c101.US, c101.Ciclo)
 	}
-	if c101.CaminhoCriticoS == nil || *c101.CaminhoCriticoS != 360 {
-		t.Fatalf("US 101 caminho_critico_s deveria ser 360 (união), veio %v", c101.CaminhoCriticoS)
+	if c101.EsperaCIS == nil || *c101.EsperaCIS != 180 {
+		t.Fatalf("US 101 c1 espera_ci_s deveria permanecer 180 após reabertura, veio %v", c101.EsperaCIS)
+	}
+	if !c101.CicloCompleto || c101.CicloTotalS == nil || *c101.CicloTotalS != 360 {
+		t.Fatalf("US 101 c1 deveria ser ciclo completo com 360s, veio completo=%v total=%v", c101.CicloCompleto, c101.CicloTotalS)
 	}
 
-	// Conferir P50/P90 (nearest-rank sobre amostras [60, 120] para despacho, [60, 180] para CI, [60, 120] para revisão, [360, 480] para ciclo).
+	// Regressão Achado #3: US 102 parcial mantém CaminhoCriticoS=150s medido, mas CicloCompleto=false e CicloTotalS=nil!
+	c102 := relBase.Ciclos[1]
+	if c102.CicloCompleto || c102.CicloTotalS != nil {
+		t.Fatalf("US 102 parcial não deveria entrar como ciclo completo: %+v", c102)
+	}
+	if c102.CaminhoCriticoS == nil || *c102.CaminhoCriticoS != 150 {
+		t.Fatalf("US 102 deveria preservar tempo parcial medido (150s), veio %v", c102.CaminhoCriticoS)
+	}
+
+	// Percentis de Ciclo devem considerar SOMENTE ciclos completos (apenas US 101 -> n=1, P50=360, P90=360)!
 	r := relBase.Resumo
+	if r.Ciclo.Amostras != 1 || *r.Ciclo.P50S != 360 || *r.Ciclo.P90S != 360 {
+		t.Fatalf("percentis de ciclo deveriam excluir ciclos parciais (n=1, 360s), veio %+v", r.Ciclo)
+	}
 	if r.TempoAteDespacho.Amostras != 2 || *r.TempoAteDespacho.P50S != 60 || *r.TempoAteDespacho.P90S != 120 {
 		t.Fatalf("percentis despacho inesperados: %+v", r.TempoAteDespacho)
 	}
-	if r.EsperaCI.Amostras != 2 || *r.EsperaCI.P50S != 60 || *r.EsperaCI.P90S != 180 {
+	if r.EsperaCI.Amostras != 1 || *r.EsperaCI.P50S != 180 {
 		t.Fatalf("percentis espera_ci inesperados: %+v", r.EsperaCI)
-	}
-	if r.Revisao.Amostras != 2 || *r.Revisao.P50S != 60 || *r.Revisao.P90S != 120 {
-		t.Fatalf("percentis revisao inesperados: %+v", r.Revisao)
-	}
-	if r.Ciclo.Amostras != 2 || *r.Ciclo.P50S != 360 || *r.Ciclo.P90S != 480 {
-		t.Fatalf("percentis ciclo inesperados: %+v", r.Ciclo)
 	}
 	if r.CausasRetorno["ci"] != 1 {
 		t.Fatalf("causas_retorno inesperado: %+v", r.CausasRetorno)
 	}
-	// Lacunas da US 103 e das revisões.
-	if r.Lacunas.CiclosSemDespacho != 1 || r.Lacunas.CiclosSemEsperaCI != 1 || r.Lacunas.CiclosSemRevisao != 1 || r.Lacunas.CiclosSemCaminhoCritico != 1 {
-		t.Fatalf("lacunas de ciclos inesperadas: %+v", r.Lacunas)
+	// Lacunas explícitas: 102 (parcial), 103 (só despacho), 104 (só revisão) -> 3 ciclos incompletos!
+	if r.Lacunas.CiclosIncompletos != 3 || r.Lacunas.CiclosSemCaminhoCritico != 2 {
+		t.Fatalf("lacunas inesperadas: %+v", r.Lacunas)
 	}
 	if r.Lacunas.RevisoesSemAchados != 1 || r.Lacunas.RevisoesSemCausaRetorno != 1 {
 		t.Fatalf("lacunas de revisões inesperadas: %+v", r.Lacunas)
 	}
 
-	// Comparação com uma onda atual (com despacho mais rápido e sem espera CI -> delta CI deve ser nil).
-	oAtual := onda(t, st, c, NovaOnda{
-		Titulo: "onda-atual",
-		Ate:    "mr-pronta",
+	// Regressão Achado #4: comparação entre limites distintos (mr-pronta vs merge) marca incompatível e omite deltas!
+	oMerge := onda(t, st, c, NovaOnda{
+		Titulo: "onda-merge",
+		Ate:    "merge",
 		US:     []refs.US{{Projeto: "orq", Ref: 201}},
 	})
 	u201 := refs.US{Projeto: "orq", Ref: 201}
 	for _, ev := range []NovoEventoTelemetria{
 		{Tipo: "elegivel", Chave: "201-e", OrigemEm: ponteiro("2026-12-14T10:00:00Z")},
 		{Tipo: "despacho", Chave: "201-d", Rodada: ponteiro(1), OrigemEm: ponteiro("2026-12-14T10:00:20Z")},
-		{Tipo: "revisao_inicio", Chave: "201-ri", Rodada: ponteiro(1), OrigemEm: ponteiro("2026-12-14T10:01:00Z")},
-		{Tipo: "revisao_fim", Chave: "201-rf", Rodada: ponteiro(1), OrigemEm: ponteiro("2026-12-14T10:01:40Z")},
 	} {
 		if _, err := st.RegistrarTelemetria(ctx, &c, u201, ev); err != nil {
 			t.Fatalf("RegistrarTelemetria 201: %v", err)
 		}
 	}
-	relAtual, err := st.ConsultarMetricas(ctx, &c, FiltroMetricas{OndaID: oAtual.ID})
+	relMerge, err := st.ConsultarMetricas(ctx, &c, FiltroMetricas{OndaID: oMerge.ID})
 	if err != nil {
-		t.Fatalf("ConsultarMetricas atual: %v", err)
+		t.Fatalf("ConsultarMetricas merge: %v", err)
 	}
-	comp := CompararRelatorios(oAtual.ID, oBase.ID, relAtual, relBase)
-	if comp.TempoAteDespacho.DeltaP50 == nil || *comp.TempoAteDespacho.DeltaP50 != -40 {
-		t.Fatalf("esperava delta P50 despacho -40s, veio %v", comp.TempoAteDespacho.DeltaP50)
+	compIncomp := CompararRelatorios(oMerge.ID, oBase.ID, oMerge.AutorizacaoAte, oBase.AutorizacaoAte, relMerge, relBase)
+	if compIncomp.RecorteCompativel || compIncomp.MotivoIncompatibilidade == "" {
+		t.Fatalf("limites mr-pronta vs merge deveriam ser marcados incompatíveis: %+v", compIncomp)
 	}
-	if comp.EsperaCI.DeltaP50 != nil || comp.EsperaCI.DeltaP90 != nil {
-		t.Fatalf("sem amostra de CI na onda atual, delta deveria ser nil, veio %+v", comp.EsperaCI)
+	if compIncomp.TempoAteDespacho.DeltaP50 != nil || compIncomp.Ciclo.DeltaP50 != nil {
+		t.Fatalf("recorte incompatível não pode publicar deltas: %+v", compIncomp)
+	}
+
+	// Mesmo limite (mr-pronta vs mr-pronta) -> compatível e calcula delta.
+	compOK := CompararRelatorios(oMerge.ID, oBase.ID, "mr-pronta", "mr-pronta", relMerge, relBase)
+	if !compOK.RecorteCompativel || compOK.TempoAteDespacho.DeltaP50 == nil || *compOK.TempoAteDespacho.DeltaP50 != -40 {
+		t.Fatalf("esperava comparação compatível com delta -40s, veio %+v", compOK)
+	}
+	if compOK.EsperaCI.DeltaP50 != nil || compOK.Ciclo.DeltaP50 != nil {
+		t.Fatalf("sem amostra de CI/ciclo completo na onda atual, deltas devem ser nil: %+v", compOK)
 	}
 }

@@ -304,6 +304,11 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if alvo, err = operarUS(ctx, tx, ref, coord); err != nil {
 			return err
 		}
+		if m.Status != "wait" {
+			if err := s.verificarBloqueioDivergenciaUS(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
+				return err
+			}
+		}
 		var atual US
 		err = tx.QueryRowContext(ctx, `SELECT status, ciclo, pane_id, papel, rodada, modelo, esforco, modelo_executor, esforco_executor, modelo_revisor, esforco_revisor, espera_motivo FROM us WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref).
 			Scan(&atual.Status, &atual.Ciclo, &atual.PaneID, &atual.Papel, &atual.Rodada, &atual.Modelo, &atual.Esforco, &atual.ModeloExecutor, &atual.EsforcoExecutor, &atual.ModeloRevisor, &atual.EsforcoRevisor, &atual.EsperaMotivo)

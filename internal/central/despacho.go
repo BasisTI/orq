@@ -1,8 +1,11 @@
 package central
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/BasisTI/orq/internal/output"
@@ -69,15 +72,16 @@ type ObservadoContrato struct {
 }
 
 // AlvoDespacho são os parâmetros esperados pelo coordenador ao validar o contrato antes do despacho.
-// Campos vazios/zero não restringem a validação.
+// Campos vazios/zero não restringem a validação; quando preenchidos, exigem correspondência explícita
+// no contrato (contrato sem o campo é recusado).
 type AlvoDespacho struct {
-	Onda    string
-	Projeto string
-	US      string
-	Papel   string
-	Rodada  int
-	SHA     string
-	AteOnda string // plano, mr-pronta ou merge (quando conferido contra a onda)
+	Onda    string `json:"onda,omitempty"`
+	Projeto string `json:"projeto,omitempty"`
+	US      string `json:"us,omitempty"`
+	Papel   string `json:"papel,omitempty"`
+	Rodada  int    `json:"rodada,omitempty"`
+	SHA     string `json:"sha,omitempty"`
+	AteOnda string `json:"ate_onda,omitempty"`
 }
 
 // ResultadoValidacaoContrato resume a validação de pré-despacho de um contrato.
@@ -90,6 +94,7 @@ type ResultadoValidacaoContrato struct {
 	US             string `json:"us"`
 	Papel          string `json:"papel"`
 	Rodada         int    `json:"rodada"`
+	SHA            string `json:"sha,omitempty"`
 	Escopo         string `json:"escopo"`
 	Harness        string `json:"harness"`
 	Modelo         string `json:"modelo"`
@@ -111,13 +116,46 @@ type IdentidadeObservada struct {
 type ResultadoConferenciaModelo struct {
 	Conferido        bool   `json:"conferido"`
 	Divergencia      bool   `json:"divergencia"`
+	ReservaID        int64  `json:"reserva_id,omitempty"`
 	PaneID           string `json:"pane_id,omitempty"`
 	EsperadoHarness  string `json:"esperado_harness"`
 	EsperadoModelo   string `json:"esperado_modelo"`
+	EsperadoEsforco  string `json:"esperado_esforco,omitempty"`
 	EsperadoFamilia  string `json:"esperado_familia"`
+	ObservadoHarness string `json:"observado_harness,omitempty"`
 	ObservadoModelo  string `json:"observado_modelo"`
+	ObservadoEsforco string `json:"observado_esforco,omitempty"`
 	ObservadoFamilia string `json:"observado_familia"`
 	Motivo           string `json:"motivo,omitempty"`
+}
+
+// ControleDespacho é o registro persistido na Central vinculando contrato, reserva e conferência.
+type ControleDespacho struct {
+	ID              int64   `json:"id"`
+	ReservaID       int64   `json:"reserva_id"`
+	OndaID          int64   `json:"onda_id"`
+	Projeto         string  `json:"projeto"`
+	Ref             int     `json:"ref"`
+	Ciclo           int     `json:"ciclo"`
+	Papel           string  `json:"papel"`
+	Rodada          int     `json:"rodada"`
+	SHA             string  `json:"sha,omitempty"`
+	Politica        string  `json:"politica"`
+	HashPolitica    string  `json:"hash_politica"`
+	Escopo          string  `json:"escopo"`
+	ExcecaoFamilia  bool    `json:"excecao_familia"`
+	EsperadoHarness string  `json:"esperado_harness"`
+	EsperadoModelo  string  `json:"esperado_modelo"`
+	EsperadoEsforco string  `json:"esperado_esforco,omitempty"`
+	EsperadoFamilia string  `json:"esperado_familia"`
+	Conferido       bool    `json:"conferido"`
+	Divergencia     bool    `json:"divergencia"`
+	PaneObservado   *string `json:"pane_observado,omitempty"`
+	ModeloObservado *string `json:"modelo_observado,omitempty"`
+	Motivo          *string `json:"motivo,omitempty"`
+	ResolvidoEm     *string `json:"resolvido_em,omitempty"`
+	CriadoEm        string  `json:"criado_em"`
+	AtualizadoEm    string  `json:"atualizado_em"`
 }
 
 // ParseContratoDespacho lê o JSON de um contrato de despacho.
@@ -172,7 +210,7 @@ func normalizarRefUSContrato(projeto, raw string) string {
 
 // ValidarContratoDespacho valida o contrato de seleção antes de reservar vaga ou lançar agente.
 // Garante versão compatível do contrato, status selecionado, autorização compatível com o papel,
-// consistência do modelo/família, separação de famílias na revisão independente e aderência ao alvo.
+// consistência do modelo/família, separação de famílias na revisão independente e aderência estrita ao alvo.
 func ValidarContratoDespacho(c ContratoDespacho, alvo AlvoDespacho) (ResultadoValidacaoContrato, error) {
 	if strings.TrimSpace(c.VersaoContrato) != VersaoContratoAtual {
 		return ResultadoValidacaoContrato{}, erroContrato(
@@ -227,12 +265,18 @@ func ValidarContratoDespacho(c ContratoDespacho, alvo AlvoDespacho) (ResultadoVa
 	}
 	harness := strings.TrimSpace(c.Escolhido.Harness)
 	modelo := strings.TrimSpace(c.Escolhido.Modelo)
+	esforco := strings.TrimSpace(c.Escolhido.Esforco)
 	familia := strings.ToLower(strings.TrimSpace(c.Escolhido.Familia))
 	if harness == "" || modelo == "" || familia == "" {
 		return ResultadoValidacaoContrato{}, erroContrato("contrato_invalido", "escolhido precisa informar harness, modelo e familia", "verifique a seleção do agente")
 	}
 	if err := validarModelo("escolhido.modelo", &modelo); err != nil {
 		return ResultadoValidacaoContrato{}, erroContrato("contrato_invalido", output.AsError(err).Cause, output.AsError(err).Recovery)
+	}
+	if esforco != "" {
+		if err := validarModelo("escolhido.esforco", &esforco); err != nil {
+			return ResultadoValidacaoContrato{}, erroContrato("contrato_invalido", output.AsError(err).Cause, output.AsError(err).Recovery)
+		}
 	}
 	if famDerivada, ok := FamiliaDe(modelo); ok && famDerivada.Chave != familia {
 		return ResultadoValidacaoContrato{}, erroContrato(
@@ -263,9 +307,14 @@ func ValidarContratoDespacho(c ContratoDespacho, alvo AlvoDespacho) (ResultadoVa
 		}
 	}
 
-	// Conferência contra o alvo do despacho (quando informado).
-	if alvo.Onda != "" && strings.TrimSpace(c.Onda) != "" && strings.TrimSpace(c.Onda) != strings.TrimSpace(alvo.Onda) {
-		return ResultadoValidacaoContrato{}, erroContrato("contrato_divergente", fmt.Sprintf("contrato da onda %q não corresponde à onda %q", c.Onda, alvo.Onda), "gere um novo contrato para a onda atual")
+	// Conferência estrita contra o alvo do despacho: campo solicitado exige presença e igualdade no contrato.
+	if alvo.Onda != "" {
+		if strings.TrimSpace(c.Onda) == "" {
+			return ResultadoValidacaoContrato{}, erroContrato("contrato_divergente", fmt.Sprintf("contrato sem onda definida (esperada %q)", alvo.Onda), "gere um contrato contendo a onda alvo")
+		}
+		if strings.TrimSpace(c.Onda) != strings.TrimSpace(alvo.Onda) {
+			return ResultadoValidacaoContrato{}, erroContrato("contrato_divergente", fmt.Sprintf("contrato da onda %q não corresponde à onda %q", c.Onda, alvo.Onda), "gere um novo contrato para a onda atual")
+		}
 	}
 	if alvo.Projeto != "" && strings.TrimSpace(c.Projeto) != strings.TrimSpace(alvo.Projeto) {
 		return ResultadoValidacaoContrato{}, erroContrato("contrato_divergente", fmt.Sprintf("contrato do projeto %q não corresponde a %q", c.Projeto, alvo.Projeto), "gere um contrato para o projeto alvo")
@@ -283,8 +332,13 @@ func ValidarContratoDespacho(c ContratoDespacho, alvo AlvoDespacho) (ResultadoVa
 	if alvo.Rodada > 0 && c.Rodada != alvo.Rodada {
 		return ResultadoValidacaoContrato{}, erroContrato("contrato_divergente", fmt.Sprintf("contrato da rodada %d não corresponde à rodada %d", c.Rodada, alvo.Rodada), "gere um contrato para a rodada atual")
 	}
-	if alvo.SHA != "" && strings.TrimSpace(c.SHA) != "" && !strings.EqualFold(strings.TrimSpace(c.SHA), strings.TrimSpace(alvo.SHA)) {
-		return ResultadoValidacaoContrato{}, erroContrato("contrato_divergente", fmt.Sprintf("contrato do SHA %q não corresponde ao SHA %q", c.SHA, alvo.SHA), "atualize o contrato para o SHA atual antes de despachar")
+	if alvo.SHA != "" {
+		if strings.TrimSpace(c.SHA) == "" {
+			return ResultadoValidacaoContrato{}, erroContrato("contrato_divergente", fmt.Sprintf("contrato sem SHA definido (esperado %q)", alvo.SHA), "gere um contrato vinculando o SHA atual")
+		}
+		if !strings.EqualFold(strings.TrimSpace(c.SHA), strings.TrimSpace(alvo.SHA)) {
+			return ResultadoValidacaoContrato{}, erroContrato("contrato_divergente", fmt.Sprintf("contrato do SHA %q não corresponde ao SHA %q", c.SHA, alvo.SHA), "atualize o contrato para o SHA atual antes de despachar")
+		}
 	}
 	if alvo.AteOnda != "" {
 		nivelOnda := nivelAutorizacao(alvo.AteOnda)
@@ -304,43 +358,61 @@ func ValidarContratoDespacho(c ContratoDespacho, alvo AlvoDespacho) (ResultadoVa
 		Valido:         true,
 		VersaoContrato: c.VersaoContrato,
 		Politica:       c.Politica,
-		Onda:           c.Onda,
+		Onda:           strings.TrimSpace(c.Onda),
 		Projeto:        c.Projeto,
 		US:             c.US,
 		Papel:          c.Papel,
 		Rodada:         c.Rodada,
+		SHA:            strings.TrimSpace(c.SHA),
 		Escopo:         c.EscopoAutorizacao.Escopo,
 		Harness:        harness,
 		Modelo:         modelo,
-		Esforco:        strings.TrimSpace(c.Escolhido.Esforco),
+		Esforco:        esforco,
 		Familia:        familia,
 		ExcecaoFamilia: c.EscopoAutorizacao.ExcecaoFamilia,
 	}, nil
 }
 
-// ConferirModeloObservado valida se a identidade e o modelo real observados no agente lançado
-// correspondem ao contrato aprovado antes do despacho. Em revisão sem exceção humana, também
-// impede que o modelo real caia na mesma família do executor.
+// ConferirModeloObservado valida se a identidade (pane/harness), modelo, esforço e família reais
+// observados no agente lançado correspondem ao contrato aprovado antes do despacho. Exige evidência
+// mínima de identidade (pane ou harness) e, em revisão sem exceção humana, impede que o modelo real
+// caia na mesma família do executor.
 func ConferirModeloObservado(c ContratoDespacho, obs IdentidadeObservada) (ResultadoConferenciaModelo, error) {
 	val, err := ValidarContratoDespacho(c, AlvoDespacho{})
 	if err != nil {
 		return ResultadoConferenciaModelo{}, err
 	}
+	paneObs := strings.TrimSpace(obs.PaneID)
+	harnessObs := strings.TrimSpace(obs.Harness)
+	if paneObs == "" && harnessObs == "" {
+		return ResultadoConferenciaModelo{
+			Conferido:       false,
+			EsperadoHarness: val.Harness,
+			EsperadoModelo:  val.Modelo,
+			EsperadoEsforco: val.Esforco,
+			EsperadoFamilia: val.Familia,
+			Motivo:          "identidade sem evidência: informe --pane e/ou --harness observados do agente",
+		}, erroContrato("identidade_sem_evidencia", "identidade sem evidência: informe pane ou harness observados", "colete pane_id e harness reais do Herdr antes de conferir")
+	}
 	modeloObs := strings.TrimSpace(obs.Modelo)
 	if modeloObs == "" {
 		return ResultadoConferenciaModelo{}, uso("modelo observado vazio", "informe o modelo real observado no agente")
 	}
+	esforcoObs := strings.TrimSpace(obs.Esforco)
 	famObs := strings.ToLower(strings.TrimSpace(obs.Familia))
 	if famDerivada, ok := FamiliaDe(modeloObs); ok {
 		if famObs != "" && famObs != famDerivada.Chave {
 			res := ResultadoConferenciaModelo{
 				Conferido:        true,
 				Divergencia:      true,
-				PaneID:           strings.TrimSpace(obs.PaneID),
+				PaneID:           paneObs,
 				EsperadoHarness:  val.Harness,
 				EsperadoModelo:   val.Modelo,
+				EsperadoEsforco:  val.Esforco,
 				EsperadoFamilia:  val.Familia,
+				ObservadoHarness: harnessObs,
 				ObservadoModelo:  modeloObs,
+				ObservadoEsforco: esforcoObs,
 				ObservadoFamilia: famObs,
 				Motivo:           fmt.Sprintf("família observada %q diverge do modelo real %q (família %q)", famObs, modeloObs, famDerivada.Chave),
 			}
@@ -351,23 +423,38 @@ func ConferirModeloObservado(c ContratoDespacho, obs IdentidadeObservada) (Resul
 
 	res := ResultadoConferenciaModelo{
 		Conferido:        true,
-		PaneID:           strings.TrimSpace(obs.PaneID),
+		PaneID:           paneObs,
 		EsperadoHarness:  val.Harness,
 		EsperadoModelo:   val.Modelo,
+		EsperadoEsforco:  val.Esforco,
 		EsperadoFamilia:  val.Familia,
+		ObservadoHarness: harnessObs,
 		ObservadoModelo:  modeloObs,
+		ObservadoEsforco: esforcoObs,
 		ObservadoFamilia: famObs,
 	}
 
-	if h := strings.TrimSpace(obs.Harness); h != "" && !strings.EqualFold(h, val.Harness) {
+	if harnessObs != "" && !strings.EqualFold(harnessObs, val.Harness) {
 		res.Divergencia = true
-		res.Motivo = fmt.Sprintf("harness observado %q diverge do contratado %q", h, val.Harness)
+		res.Motivo = fmt.Sprintf("harness observado %q diverge do contratado %q", harnessObs, val.Harness)
 		return res, erroContrato("divergencia_modelo", res.Motivo, "encerre o pane divergente e lance com o harness contratado")
 	}
 	if !strings.EqualFold(modeloObs, val.Modelo) {
 		res.Divergencia = true
 		res.Motivo = fmt.Sprintf("modelo observado %q diverge do contratado %q", modeloObs, val.Modelo)
 		return res, erroContrato("divergencia_modelo", res.Motivo, "encerre o pane divergente ou gere um novo contrato antes de continuar")
+	}
+	if val.Esforco != "" {
+		if esforcoObs == "" {
+			res.Divergencia = true
+			res.Motivo = fmt.Sprintf("esforço observado ausente (contratado %q)", val.Esforco)
+			return res, erroContrato("divergencia_modelo", res.Motivo, "confirme o esforço real do agente antes de prosseguir")
+		}
+		if !strings.EqualFold(esforcoObs, val.Esforco) {
+			res.Divergencia = true
+			res.Motivo = fmt.Sprintf("esforço observado %q diverge do contratado %q", esforcoObs, val.Esforco)
+			return res, erroContrato("divergencia_modelo", res.Motivo, "encerre o pane divergente e lance com o esforço contratado")
+		}
 	}
 	if famObs != "" && !strings.EqualFold(famObs, val.Familia) {
 		res.Divergencia = true
@@ -384,4 +471,324 @@ func ConferirModeloObservado(c ContratoDespacho, obs IdentidadeObservada) (Resul
 		}
 	}
 	return res, nil
+}
+
+// RegistrarDespacho valida o contrato contra a reserva ativa e a onda e persiste o vínculo na Central.
+func (s *Store) RegistrarDespacho(ctx context.Context, coord *Coordenador, reservaID int64, c ContratoDespacho, alvo AlvoDespacho) (ControleDespacho, error) {
+	if reservaID <= 0 {
+		return ControleDespacho{}, uso("id da reserva inválido", "informe o id de uma reserva ativa")
+	}
+	var out ControleDespacho
+	err := s.escrever(ctx, func(tx *tx) error {
+		var (
+			ondaID     int64
+			projeto    string
+			ref        int
+			estado     string
+			papelRes   sql.NullString
+			ateOnda    string
+			cicloAtual int
+		)
+		err := tx.QueryRowContext(ctx, `
+			SELECT r.onda_id, r.projeto, r.ref, r.estado, r.papel, o.autorizacao_ate, u.ciclo
+			FROM reserva r
+			JOIN onda o ON o.id = r.onda_id
+			JOIN us u ON u.projeto = r.projeto AND u.ref = r.ref
+			WHERE r.id = ?`, reservaID).Scan(&ondaID, &projeto, &ref, &estado, &papelRes, &ateOnda, &cicloAtual)
+		if semLinha(err) {
+			return naoEncontrado(fmt.Sprintf("reserva %d não encontrada", reservaID), "liste reservas com orq reserva listar")
+		}
+		if err != nil {
+			return err
+		}
+		if err := operarOnda(ctx, tx, ondaID); err != nil {
+			return err
+		}
+		if estado != ReservaAtiva {
+			return erroContrato("reserva_inativa", fmt.Sprintf("reserva %d está %s", reservaID, estado), "crie uma reserva ativa antes de vincular o contrato")
+		}
+
+		// Completa o alvo com os dados autoritativos da reserva/onda.
+		if alvo.Onda == "" {
+			alvo.Onda = strconv.FormatInt(ondaID, 10)
+		}
+		if alvo.Projeto == "" {
+			alvo.Projeto = projeto
+		}
+		if alvo.US == "" {
+			alvo.US = refs.US{Projeto: projeto, Ref: ref}.Chave()
+		}
+		if alvo.Papel == "" && papelRes.Valid && papelRes.String != "" {
+			alvo.Papel = papelRes.String
+		}
+		if alvo.AteOnda == "" {
+			alvo.AteOnda = ateOnda
+		}
+
+		val, err := ValidarContratoDespacho(c, alvo)
+		if err != nil {
+			return err
+		}
+
+		agora := s.agora()
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO despacho_controle (
+				reserva_id, onda_id, projeto, ref, ciclo, papel, rodada, sha,
+				politica, hash_politica, escopo, excecao_familia,
+				esperado_harness, esperado_modelo, esperado_esforco, esperado_familia,
+				conferido, divergencia, criado_em, atualizado_em
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, FALSE, ?, ?)
+			ON CONFLICT (reserva_id) DO UPDATE SET
+				ciclo = excluded.ciclo,
+				papel = excluded.papel,
+				rodada = excluded.rodada,
+				sha = excluded.sha,
+				politica = excluded.politica,
+				hash_politica = excluded.hash_politica,
+				escopo = excluded.escopo,
+				excecao_familia = excluded.excecao_familia,
+				esperado_harness = excluded.esperado_harness,
+				esperado_modelo = excluded.esperado_modelo,
+				esperado_esforco = excluded.esperado_esforco,
+				esperado_familia = excluded.esperado_familia,
+				conferido = FALSE,
+				divergencia = FALSE,
+				motivo = NULL,
+				resolvido_em = NULL,
+				atualizado_em = excluded.atualizado_em`,
+			reservaID, ondaID, projeto, ref, cicloAtual, val.Papel, val.Rodada, val.SHA,
+			val.Politica, strings.TrimSpace(c.HashPolitica), val.Escopo, val.ExcecaoFamilia,
+			val.Harness, val.Modelo, val.Esforco, val.Familia, agora, agora,
+		)
+		if err != nil {
+			return err
+		}
+		out, err = lerControleDespachoTx(ctx, tx, reservaID)
+		if err != nil {
+			return err
+		}
+		autorNome := ""
+		if coord != nil {
+			autorNome = coord.Nome
+		}
+		return s.registrar(ctx, tx, evento{
+			coordenador: autorNome,
+			ondaID:      ondaID,
+			projeto:     projeto,
+			ref:         ref,
+			tipo:        "us.despacho_validado",
+			detalhe: map[string]any{
+				"reserva_id": reservaID,
+				"papel":      val.Papel,
+				"rodada":     val.Rodada,
+				"modelo":     val.Modelo,
+				"familia":    val.Familia,
+				"sha":        val.SHA,
+			},
+		})
+	})
+	return out, err
+}
+
+// RegistrarConferenciaDespacho confere a identidade e o modelo real contra o contrato da reserva e
+// persiste o resultado na Central. Divergências ficam gravadas e bloqueiam transições posteriores
+// da US/reserva até reconciliação com conferência positiva.
+func (s *Store) RegistrarConferenciaDespacho(ctx context.Context, coord *Coordenador, reservaID int64, c ContratoDespacho, obs IdentidadeObservada) (ResultadoConferenciaModelo, error) {
+	if reservaID <= 0 {
+		return ResultadoConferenciaModelo{}, uso("id da reserva inválido", "informe o id de uma reserva ativa")
+	}
+	res, errConf := ConferirModeloObservado(c, obs)
+	res.ReservaID = reservaID
+	if errConf != nil && !res.Divergencia {
+		return res, errConf
+	}
+
+	errDB := s.escrever(ctx, func(tx *tx) error {
+		var (
+			ondaID     int64
+			projeto    string
+			ref        int
+			estado     string
+			ateOnda    string
+			cicloAtual int
+		)
+		err := tx.QueryRowContext(ctx, `
+			SELECT r.onda_id, r.projeto, r.ref, r.estado, o.autorizacao_ate, u.ciclo
+			FROM reserva r
+			JOIN onda o ON o.id = r.onda_id
+			JOIN us u ON u.projeto = r.projeto AND u.ref = r.ref
+			WHERE r.id = ?`, reservaID).Scan(&ondaID, &projeto, &ref, &estado, &ateOnda, &cicloAtual)
+		if semLinha(err) {
+			return naoEncontrado(fmt.Sprintf("reserva %d não encontrada", reservaID), "liste reservas com orq reserva listar")
+		}
+		if err != nil {
+			return err
+		}
+		if err := operarOnda(ctx, tx, ondaID); err != nil {
+			return err
+		}
+		if estado != ReservaAtiva {
+			return erroContrato("reserva_inativa", fmt.Sprintf("reserva %d está %s", reservaID, estado), "crie uma reserva ativa antes de conferir o modelo")
+		}
+
+		val, err := ValidarContratoDespacho(c, AlvoDespacho{
+			Onda:    strconv.FormatInt(ondaID, 10),
+			Projeto: projeto,
+			US:      refs.US{Projeto: projeto, Ref: ref}.Chave(),
+			AteOnda: ateOnda,
+		})
+		if err != nil {
+			return err
+		}
+
+		agora := s.agora()
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO despacho_controle (
+				reserva_id, onda_id, projeto, ref, ciclo, papel, rodada, sha,
+				politica, hash_politica, escopo, excecao_familia,
+				esperado_harness, esperado_modelo, esperado_esforco, esperado_familia,
+				conferido, divergencia, pane_observado, harness_observado, modelo_observado,
+				esforco_observado, familia_observada, motivo, resolvido_em, criado_em, atualizado_em
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+			ON CONFLICT (reserva_id) DO UPDATE SET
+				conferido = TRUE,
+				divergencia = excluded.divergencia,
+				pane_observado = excluded.pane_observado,
+				harness_observado = excluded.harness_observado,
+				modelo_observado = excluded.modelo_observado,
+				esforco_observado = excluded.esforco_observado,
+				familia_observada = excluded.familia_observada,
+				motivo = excluded.motivo,
+				resolvido_em = NULL,
+				atualizado_em = excluded.atualizado_em`,
+			reservaID, ondaID, projeto, ref, cicloAtual, val.Papel, val.Rodada, val.SHA,
+			val.Politica, strings.TrimSpace(c.HashPolitica), val.Escopo, val.ExcecaoFamilia,
+			val.Harness, val.Modelo, val.Esforco, val.Familia,
+			res.Divergencia, nullStr(res.PaneID), nullStr(res.ObservadoHarness), nullStr(res.ObservadoModelo),
+			nullStr(res.ObservadoEsforco), nullStr(res.ObservadoFamilia), nullStr(res.Motivo), agora, agora,
+		)
+		if err != nil {
+			return err
+		}
+
+		// Conferência positiva reconcilia divergências pendentes anteriores da mesma US.
+		if !res.Divergencia {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE despacho_controle
+				SET resolvido_em = ?, atualizado_em = ?
+				WHERE projeto = ? AND ref = ? AND divergencia = TRUE AND resolvido_em IS NULL`,
+				agora, agora, projeto, ref); err != nil {
+				return err
+			}
+		}
+
+		autorNome := ""
+		if coord != nil {
+			autorNome = coord.Nome
+		}
+		tipoEv := "us.despacho_conferido"
+		if res.Divergencia {
+			tipoEv = "us.despacho_divergencia"
+		}
+		return s.registrar(ctx, tx, evento{
+			coordenador: autorNome,
+			ondaID:      ondaID,
+			projeto:     projeto,
+			ref:         ref,
+			tipo:        tipoEv,
+			detalhe: map[string]any{
+				"reserva_id":       reservaID,
+				"papel":            val.Papel,
+				"rodada":           val.Rodada,
+				"esperado_modelo":  res.EsperadoModelo,
+				"observado_modelo": res.ObservadoModelo,
+				"divergencia":      res.Divergencia,
+				"motivo":           res.Motivo,
+			},
+		})
+	})
+	if errDB != nil {
+		return ResultadoConferenciaModelo{}, errDB
+	}
+	return res, errConf
+}
+
+func lerControleDespachoTx(ctx context.Context, q querier, reservaID int64) (ControleDespacho, error) {
+	var d ControleDespacho
+	err := q.QueryRowContext(ctx, `
+		SELECT id, reserva_id, onda_id, projeto, ref, ciclo, papel, rodada, sha,
+			politica, hash_politica, escopo, excecao_familia,
+			esperado_harness, esperado_modelo, esperado_esforco, esperado_familia,
+			conferido, divergencia, pane_observado, modelo_observado, motivo, resolvido_em,
+			criado_em, atualizado_em
+		FROM despacho_controle WHERE reserva_id = ?`, reservaID).Scan(
+		&d.ID, &d.ReservaID, &d.OndaID, &d.Projeto, &d.Ref, &d.Ciclo, &d.Papel, &d.Rodada, &d.SHA,
+		&d.Politica, &d.HashPolitica, &d.Escopo, &d.ExcecaoFamilia,
+		&d.EsperadoHarness, &d.EsperadoModelo, &d.EsperadoEsforco, &d.EsperadoFamilia,
+		&d.Conferido, &d.Divergencia, &d.PaneObservado, &d.ModeloObservado, &d.Motivo, &d.ResolvidoEm,
+		&d.CriadoEm, &d.AtualizadoEm,
+	)
+	return d, err
+}
+
+// verificarBloqueioDivergenciaUS bloqueia operações de avanço quando há divergência de modelo/identidade
+// registrada e ainda não reconciliada para a US.
+func (s *Store) verificarBloqueioDivergenciaUS(ctx context.Context, q querier, projeto string, ref int) error {
+	if s.ultima < 24 {
+		return nil
+	}
+	var (
+		reservaID int64
+		motivo    sql.NullString
+	)
+	err := q.QueryRowContext(ctx, `
+		SELECT reserva_id, motivo
+		FROM despacho_controle
+		WHERE projeto = ? AND ref = ? AND divergencia = TRUE AND resolvido_em IS NULL
+		ORDER BY id DESC LIMIT 1`, projeto, ref).Scan(&reservaID, &motivo)
+	if semLinha(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	msg := fmt.Sprintf("US %s/%d bloqueada por divergência de identidade/modelo na reserva %d", projeto, ref, reservaID)
+	if motivo.Valid && motivo.String != "" {
+		msg += ": " + motivo.String
+	}
+	return erroContrato("divergencia_modelo", msg, "encerre o pane divergente e registre conferência positiva antes de prosseguir")
+}
+
+// verificarConferenciaReserva bloqueia a transição de status de uma reserva que possui contrato
+// vinculado mas ainda não passou por conferência positiva de identidade/modelo.
+func (s *Store) verificarConferenciaReserva(ctx context.Context, q querier, reservaID int64) error {
+	if s.ultima < 24 {
+		return nil
+	}
+	var (
+		conferido   bool
+		divergencia bool
+		motivo      sql.NullString
+	)
+	err := q.QueryRowContext(ctx, `
+		SELECT conferido, divergencia, motivo
+		FROM despacho_controle
+		WHERE reserva_id = ?`, reservaID).Scan(&conferido, &divergencia, &motivo)
+	if semLinha(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if divergencia {
+		msg := fmt.Sprintf("reserva %d bloqueada por divergência de identidade/modelo", reservaID)
+		if motivo.Valid && motivo.String != "" {
+			msg += ": " + motivo.String
+		}
+		return erroContrato("divergencia_modelo", msg, "encerre o pane divergente e reconcilie a identidade antes de prosseguir")
+	}
+	if !conferido {
+		return erroContrato("conferencia_pendente", fmt.Sprintf("reserva %d possui contrato validado mas sem conferência do modelo real", reservaID), "rode `orq despacho conferir --reserva ...` com pane/harness e modelo observados")
+	}
+	return nil
 }

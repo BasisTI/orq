@@ -390,6 +390,14 @@ func (c *Cliente) DefinirCapacidadeMaquina(ctx context.Context, maquinaID int64,
 	return um[central.Capacidade](ctx, c, "DefinirCapacidadeMaquina", maquinaID, lim)
 }
 
+func (c *Cliente) RegistrarDespacho(ctx context.Context, coord *central.Coordenador, reservaID int64, ct central.ContratoDespacho, alvo central.AlvoDespacho) (central.ControleDespacho, error) {
+	return um[central.ControleDespacho](ctx, c, "RegistrarDespacho", coord, reservaID, ct, alvo)
+}
+
+func (c *Cliente) RegistrarConferenciaDespacho(ctx context.Context, coord *central.Coordenador, reservaID int64, ct central.ContratoDespacho, obs central.IdentidadeObservada) (central.ResultadoConferenciaModelo, error) {
+	return um[central.ResultadoConferenciaModelo](ctx, c, "RegistrarConferenciaDespacho", coord, reservaID, ct, obs)
+}
+
 func (c *Cliente) AssinarCI(ctx context.Context, coord *central.Coordenador, a central.AssinaturaCI) (central.AssinaturaCI, error) {
 	return um[central.AssinaturaCI](ctx, c, "AssinarCI", coord, a)
 }
