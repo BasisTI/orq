@@ -578,7 +578,24 @@ func (o *ObservadorCI) avaliarAceite(
 	jobs []JobCI,
 	ativas []TentativaAtivaCI,
 ) error {
+	falhasPersistidas, err := o.falhasObrigatoriasPersistidas(ctx, alvo, mr, obsBase)
+	if err != nil {
+		return err
+	}
+
 	for passo := 0; passo < 3; passo++ {
+		if pend, motivo := verificarFalhasPersistidasResolvidas(ativas, falhasPersistidas); pend {
+			obsBase.EstadoAceite = central.EstadoAceitePendente
+			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+			return err
+		} else if motivo != "" {
+			obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
+			obsBase.UltimoErroCodigo = ErrRespostaInvalida
+			obsBase.UltimoErroMensagem = motivo
+			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+			return err
+		}
+
 		for _, a := range ativas {
 			j := a.Job
 			if j.AllowFailure || j.Retried {
@@ -714,6 +731,17 @@ func (o *ObservadorCI) avaliarAceite(
 			return err
 		}
 		ativasConf := ResumirTentativasAtivas(jobsConf)
+		if pend, motivo := verificarFalhasPersistidasResolvidas(ativasConf, falhasPersistidas); pend {
+			obsBase.EstadoAceite = central.EstadoAceitePendente
+			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+			return err
+		} else if motivo != "" {
+			obsBase.EstadoAceite = central.EstadoAceiteInconclusivo
+			obsBase.UltimoErroCodigo = ErrRespostaInvalida
+			obsBase.UltimoErroMensagem = motivo
+			_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+			return err
+		}
 		cqConf, existeConf := acharJobAtivo(ativasConf, "check-quality")
 		if !existeConf || cqConf.Job.ID != cq.Job.ID || cqConf.Job.Status != "success" || !todosObrigatoriosTerminaisValidos(ativasConf) {
 			// Tentativa ativa mudou (ex.: retry 501 -> 502) ou outro job mudou: reinicia avaliação!
@@ -735,7 +763,7 @@ func (o *ObservadorCI) avaliarAceite(
 	}
 	// Se continuou mudando em 3 passadas seguidas, mantém pendente para o próximo ciclo.
 	obsBase.EstadoAceite = central.EstadoAceitePendente
-	_, err := o.St.RegistrarObservacaoCI(ctx, obsBase)
+	_, err = o.St.RegistrarObservacaoCI(ctx, obsBase)
 	return err
 }
 
@@ -749,6 +777,80 @@ func todosObrigatoriosTerminaisValidos(ativas []TentativaAtivaCI) bool {
 		}
 	}
 	return true
+}
+
+// falhasObrigatoriasPersistidas carrega as falhas obrigatórias já confirmadas no banco para o mesmo
+// contexto (dono, máquina, forja, instância, projeto, MR, SHA, pipeline), garantindo continuidade
+// mesmo após reinício do observador/daemon (B1).
+func (o *ObservadorCI) falhasObrigatoriasPersistidas(
+	ctx context.Context,
+	alvo AlvoCI,
+	mr MRCI,
+	obsBase central.ObservacaoCI,
+) (map[string]int64, error) {
+	var pid int64
+	if mr.HeadPipeline != nil {
+		pid = mr.HeadPipeline.ID
+	}
+	sinais, err := o.St.ListarSinaisCI(ctx, central.FiltroSinaisCI{
+		Forja:      alvo.Forja,
+		Instancia:  obsBase.Instancia,
+		Projeto:    alvo.Projeto,
+		MRIID:      alvo.MRIID,
+		SHA:        mr.SHA,
+		PipelineID: pid,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(sinais) == 0 {
+		return nil, nil
+	}
+	// Resolve o ID da observação da máquina corrente para isolar falhas de outras máquinas na mesma MR.
+	obsRef := obsBase
+	obsRef.EstadoAceite = central.EstadoAceitePendente
+	obsAtual, err := o.St.RegistrarObservacaoCI(ctx, obsRef)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]int64{}
+	for _, s := range sinais {
+		if s.ObservacaoID != obsAtual.ID || s.AllowFailure || s.Job == "" || s.JobID <= 0 {
+			continue
+		}
+		if s.JobID > out[s.Job] {
+			out[s.Job] = s.JobID
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// verificarFalhasPersistidasResolvidas exige que toda falha obrigatória já confirmada possua uma
+// tentativa posterior (ID > idFalhado) presente e concluída com êxito na listagem atual (B1).
+func verificarFalhasPersistidasResolvidas(ativas []TentativaAtivaCI, falhas map[string]int64) (pendente bool, motivo string) {
+	if len(falhas) == 0 {
+		return false, ""
+	}
+	for jobNome, idFalhado := range falhas {
+		atual, ok := acharJobAtivo(ativas, jobNome)
+		if !ok {
+			return false, fmt.Sprintf("inconsistência: falha obrigatória confirmada do job %s (id %d) ausente na listagem", jobNome, idFalhado)
+		}
+		if atual.Job.ID <= idFalhado {
+			return false, fmt.Sprintf("inconsistência: falha obrigatória confirmada do job %s (id %d) sem tentativa posterior concluída (atual id %d)", jobNome, idFalhado, atual.Job.ID)
+		}
+		if JobStatusAtivoCI(atual.Job.Status) {
+			pendente = true
+			continue
+		}
+		if atual.Job.Status != "success" || atual.Job.Retried {
+			return false, fmt.Sprintf("inconsistência: tentativa posterior do job %s (id %d) não concluiu com êxito (%q)", jobNome, atual.Job.ID, atual.Job.Status)
+		}
+	}
+	return pendente, ""
 }
 
 func (o *ObservadorCI) revalidarMR(ctx context.Context, alvo AlvoCI, antes MRCI, modo string) (bool, error) {

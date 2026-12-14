@@ -166,7 +166,9 @@ var (
 	reQualityOK        = regexp.MustCompile(`^(?:✅\s+)?\[Quality\]\s+OK:\s+(\S+)$`)
 	reMavenLinha       = regexp.MustCompile(`(?i)^(?:\[INFO\]\s+)?Tests\s+run:\s*([0-9]+),\s*Failures:\s*([0-9]+),\s*Errors:\s*([0-9]+)(?:,\s*Skipped:\s*([0-9]+))?(?:,.*)?$`)
 	reEvidenciaTerm    = regexp.MustCompile(`(?i)^(?:(?:\[INFO\]|INFO:)\s+)?(?:analysis\s+successful(?:,.*)?|analysis\s+total\s+time:\s+[0-9].*|quality\s+gate(?:\s+status)?\s*[:=]\s*(?:ok|passed|aprovad[oa]))$`)
-	reEvidenciaTestes  = regexp.MustCompile(`(?i)^(?:(?:tests?|test\s+suites):\s+[1-9][0-9]*\s+passed(?:,.*)?|tests?\s+[1-9][0-9]*\s+passed(?:\s+\|\s+[0-9]+\s+(?:skipped|todo))*\s+\([0-9]+\)|=+\s+[1-9][0-9]*\s+passed(?:\s+in\s+[0-9.]+s)?\s*=+)$`)
+	reEvidenciaTestes  = regexp.MustCompile(`(?i)^(?:(?:tests?|test\s+suites):\s+[1-9][0-9]*\s+passed(?:,.*)?|=+\s+[1-9][0-9]*\s+passed(?:\s+in\s+[0-9.]+s)?\s*=+)$`)
+	reVitestLinha      = regexp.MustCompile(`(?i)^tests?\s+([0-9]+\s+(?:passed|skipped|todo)(?:\s+\|\s+[0-9]+\s+(?:passed|skipped|todo))*)\s+\(([0-9]+)\)$`)
+	reVitestParte      = regexp.MustCompile(`(?i)^([0-9]+)\s+(passed|skipped|todo)$`)
 	reEvidenciaGo      = regexp.MustCompile(`^(?:---\s*PASS:\s+\S+\s+\([0-9]+\.[0-9]+s\)|ok\s+\S+\s+(?:[0-9]+\.[0-9]+s|\(cached\))(?:\s.*)?)$`)
 	reRunnerLine       = regexp.MustCompile(`(?i)^(running\s+with\s+gitlab-runner|preparing\s+the\s+.*executor|preparing\s+environment|getting\s+source\s+from\s+git|executing\s+"step_script"|restoring\s+cache|saving\s+cache|uploading\s+artifacts|cleaning\s+up\s+project\s+directory|job\s+succeeded|section_start:|section_end:|using\s+docker\s+executor|pulling\s+docker\s+image|authenticated\s+with\s+image\s+registry|skipping\s+git\s+submodules|checking\s+out\s+[0-9a-f]+|fetching\s+changes)`)
 	reLinkNext         = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
@@ -210,6 +212,36 @@ func mavenTestsRunPositivo(linha string) bool {
 		}
 	}
 	return true
+}
+
+// vitestResumoPositivo verifica uma linha inteira ancorada de resumo Vitest
+// (`Tests  P passed [| S skipped] [| T todo] (TOTAL)`), exigindo P > 0, nenhum `failed`
+// e soma exata das parcelas igual a TOTAL (S2). Avaliada antes do filtro genérico de `skipped`.
+func vitestResumoPositivo(linha string) bool {
+	m := reVitestLinha.FindStringSubmatch(linha)
+	if len(m) != 3 {
+		return false
+	}
+	total, errT := strconv.Atoi(m[2])
+	if errT != nil || total <= 0 {
+		return false
+	}
+	var passed, soma int
+	for _, seg := range strings.Split(m[1], "|") {
+		pm := reVitestParte.FindStringSubmatch(strings.TrimSpace(seg))
+		if len(pm) != 3 {
+			return false
+		}
+		n, errN := strconv.Atoi(pm[1])
+		if errN != nil {
+			return false
+		}
+		soma += n
+		if strings.EqualFold(pm[2], "passed") {
+			passed += n
+		}
+	}
+	return passed > 0 && soma == total
 }
 
 func extrairStatusHTTP(texto string) int {
@@ -433,7 +465,7 @@ func AnalisarTraceCheckQuality(trace string) (estado string, evidencia string, e
 
 	// Templates 2, 3 e 4 — Conclusão terminal positiva ancorada na linha inteira (SonarQube, Maven, Go, Jest/Vitest/Pytest).
 	for _, l := range linhasUteis {
-		if mavenTestsRunPositivo(l) {
+		if mavenTestsRunPositivo(l) || vitestResumoPositivo(l) {
 			return central.EstadoAceiteAceita, resumir([]byte(l)), nil
 		}
 		if reLinhaNeg.MatchString(l) {

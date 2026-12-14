@@ -500,6 +500,18 @@ func TestObservadorCICenariosRessalvas96(t *testing.T) {
 				nome:  "vitest-resumo-positivo-com-timestamp",
 				trace: "2026-12-13T19:00:00.000000Z 00O      Tests  3 passed (3)\nJob succeeded\n",
 			},
+			{
+				nome:  "vitest-resumo-positivo-com-skipped",
+				trace: " Test Files  1 passed (1)\n      Tests  3 passed | 1 skipped (4)\n   Duration  1.43s\nJob succeeded\n",
+			},
+			{
+				nome:  "vitest-resumo-positivo-com-todo",
+				trace: "      Tests  3 passed | 1 todo (4)\nJob succeeded\n",
+			},
+			{
+				nome:  "vitest-resumo-positivo-com-skipped-e-todo",
+				trace: "      Tests  2 passed | 1 skipped | 1 todo (4)\nJob succeeded\n",
+			},
 		}
 		for _, tc := range positivos {
 			est, ev, err := enriquecer.AnalisarTraceCheckQuality(tc.trace)
@@ -542,6 +554,11 @@ func TestObservadorCICenariosRessalvas96(t *testing.T) {
 			{"vitest-comando-ecoado-com-timestamp", "2026-12-13T19:00:00.000000Z 00O $ echo \"Tests  3 passed (3)\"\nJob succeeded\n"},
 			{"vitest-zero-passed", " Test Files  0 passed (0)\n      Tests  0 passed (0)\nJob succeeded\n"},
 			{"vitest-com-failed", "      Tests  1 failed | 2 passed (3)\nJob succeeded\n"},
+			// Regressão S2 (R7): Vitest com soma divergente, tudo skipped ou análise ignorada global.
+			{"vitest-soma-divergente", "      Tests  3 passed (5)\nJob succeeded\n"},
+			{"vitest-zero-passed-com-skipped", "      Tests  0 passed | 3 skipped (3)\nJob succeeded\n"},
+			{"vitest-so-skipped", "      Tests  3 skipped (3)\nJob succeeded\n"},
+			{"vitest-com-analysis-skipped-global", "Analysis skipped\n      Tests  3 passed | 1 skipped (4)\nJob succeeded\n"},
 		}
 		for _, tc := range falsosB2 {
 			est, _, err := enriquecer.AnalisarTraceCheckQuality(tc.trace)
@@ -1186,6 +1203,226 @@ func TestObservadorCIRegressoesR4(t *testing.T) {
 		sinais, _ := st.ListarSinaisCI(ctx, central.FiltroSinaisCI{MRIID: 51})
 		if len(sinais) != 0 {
 			t.Fatalf("S3: não deveria gravar sinal com tentativa falsa: %+v", sinais)
+		}
+	})
+}
+
+// Regressão B1 (R7): continuidade de falhas obrigatórias confirmadas após reinício do observador,
+// exigindo tentativa posterior concluída com êxito nas duas leituras no mesmo contexto (dono, máquina, SHA, pipeline).
+func TestObservadorCIRegressoesR7(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("B1-reinicio-com-listagem-parcial-omite-job-falhado-nao-aceita", func(t *testing.T) {
+		st := abrirStoreCI(t)
+		mrURL := "https://gitlab.example/basis/app/-/merge_requests/60"
+		sha := "cccc6060cccc6060cccc6060cccc6060cccc6060"
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "c1"})
+
+		var mu sync.Mutex
+		fase := 1
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			f := fase
+			mu.Unlock()
+			switch {
+			case strings.Contains(r.URL.Path, "/merge_requests/60"):
+				if f == 1 {
+					fmt.Fprintf(w, `{"iid":60,"sha":"%s","web_url":"%s","head_pipeline":{"id":600,"sha":"%s","status":"failed","source":"merge_request_event"}}`, sha, mrURL, sha)
+				} else {
+					fmt.Fprintf(w, `{"iid":60,"sha":"%s","web_url":"%s","head_pipeline":{"id":600,"sha":"%s","status":"success","source":"merge_request_event"}}`, sha, mrURL, sha)
+				}
+			case strings.Contains(r.URL.Path, "/pipelines/600/jobs"):
+				if f == 1 {
+					w.Write([]byte(`[{"id":501,"name":"unit","status":"failed","allow_failure":false,"failure_reason":"script_failure","retried":false}]`))
+				} else {
+					// Listagem parcial pós-reinício omite unit 501!
+					w.Write([]byte(`[{"id":502,"name":"check-quality","status":"success","allow_failure":false,"retried":false}]`))
+				}
+			case strings.Contains(r.URL.Path, "/jobs/502/trace"):
+				w.Write([]byte("🎯 Targets para quality check: [app]\n✅ [Quality] OK: app\nJob succeeded\n"))
+			}
+		}))
+		defer srv.Close()
+
+		var entregues int
+		obs1 := &enriquecer.ObservadorCI{
+			St:       st,
+			Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+			Entregar: func(context.Context, central.AvisoCI) error { entregues++; return nil },
+		}
+		if err := obs1.Ciclo(ctx); err != nil {
+			t.Fatalf("Ciclo 1: %v", err)
+		}
+		if entregues != 1 {
+			t.Fatalf("Ciclo 1: esperado 1 entrega, houve %d", entregues)
+		}
+
+		// Recria o observador sobre o mesmo PostgreSQL com resposta parcial omitindo unit.
+		mu.Lock()
+		fase = 2
+		mu.Unlock()
+		obs2 := &enriquecer.ObservadorCI{
+			St:     st,
+			Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+		}
+		_ = obs2.Ciclo(ctx)
+		met, _ := st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{MRIID: 60})
+		if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != central.EstadoAceiteInconclusivo {
+			t.Fatalf("B1 reinício parcial: esperado inconclusivo, veio %+v", met.Observacoes)
+		}
+	})
+
+	t.Run("B1-reinicio-retry-verde-em-ambas-leituras-aceita-e-some-na-confirmacao-recusa", func(t *testing.T) {
+		st := abrirStoreCI(t)
+		mrURL := "https://gitlab.example/basis/app/-/merge_requests/61"
+		sha := "cccc6161cccc6161cccc6161cccc6161cccc6161"
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "c1"})
+
+		var mu sync.Mutex
+		fase := 1
+		jobsChamadasFase2 := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			f := fase
+			mu.Unlock()
+			switch {
+			case strings.Contains(r.URL.Path, "/merge_requests/61"):
+				if f == 1 {
+					fmt.Fprintf(w, `{"iid":61,"sha":"%s","web_url":"%s","head_pipeline":{"id":610,"sha":"%s","status":"failed","source":"merge_request_event"}}`, sha, mrURL, sha)
+				} else {
+					fmt.Fprintf(w, `{"iid":61,"sha":"%s","web_url":"%s","head_pipeline":{"id":610,"sha":"%s","status":"success","source":"merge_request_event"}}`, sha, mrURL, sha)
+				}
+			case strings.Contains(r.URL.Path, "/pipelines/610/jobs"):
+				if f == 1 {
+					w.Write([]byte(`[{"id":501,"name":"unit","status":"failed","allow_failure":false,"failure_reason":"script_failure","retried":false}]`))
+				} else if f == 2 {
+					mu.Lock()
+					jobsChamadasFase2++
+					n := jobsChamadasFase2
+					mu.Unlock()
+					if n == 1 {
+						w.Write([]byte(`[
+							{"id":503,"name":"unit","status":"success","allow_failure":false,"retried":false},
+							{"id":502,"name":"check-quality","status":"success","allow_failure":false,"retried":false}
+						]`))
+					} else {
+						// Confirmação pós-trace omite unit 503 -> deve recusar!
+						w.Write([]byte(`[{"id":502,"name":"check-quality","status":"success","allow_failure":false,"retried":false}]`))
+					}
+				} else {
+					// Ambas leituras trazem unit 503 success + check-quality 502 success -> aceita!
+					w.Write([]byte(`[
+						{"id":503,"name":"unit","status":"success","allow_failure":false,"retried":false},
+						{"id":502,"name":"check-quality","status":"success","allow_failure":false,"retried":false}
+					]`))
+				}
+			case strings.Contains(r.URL.Path, "/jobs/502/trace"):
+				w.Write([]byte("🎯 Targets para quality check: [app]\n✅ [Quality] OK: app\nJob succeeded\n"))
+			}
+		}))
+		defer srv.Close()
+
+		obs1 := &enriquecer.ObservadorCI{
+			St:       st,
+			Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+			Entregar: func(context.Context, central.AvisoCI) error { return nil },
+		}
+		if err := obs1.Ciclo(ctx); err != nil {
+			t.Fatalf("Ciclo 1: %v", err)
+		}
+
+		// Fase 2: unit 503 aparece na 1ª leitura mas some na confirmação pós-trace -> inconclusivo!
+		mu.Lock()
+		fase = 2
+		mu.Unlock()
+		obs2 := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}}
+		_ = obs2.Ciclo(ctx)
+		met, _ := st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{MRIID: 61})
+		if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != central.EstadoAceiteInconclusivo {
+			t.Fatalf("B1 confirmação omitindo unit: esperado inconclusivo, veio %+v", met.Observacoes)
+		}
+
+		// Fase 3: ambas leituras confirmam unit 503 success -> aceita!
+		mu.Lock()
+		fase = 3
+		mu.Unlock()
+		obs3 := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}}
+		if err := obs3.Ciclo(ctx); err != nil {
+			t.Fatalf("Ciclo 3: %v", err)
+		}
+		met, _ = st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{MRIID: 61})
+		if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != central.EstadoAceiteAceita {
+			t.Fatalf("B1 retry verde em ambas leituras: esperado aceita, veio %+v", met.Observacoes)
+		}
+	})
+
+	t.Run("B1-novo-head-e-outra-maquina-isolados", func(t *testing.T) {
+		st := abrirStoreCI(t)
+		mrURL := "https://gitlab.example/basis/app/-/merge_requests/62"
+		shaA := "cccc6262aaaa6262aaaa6262aaaa6262aaaa6262"
+		shaB := "cccc6262bbbb6262bbbb6262bbbb6262bbbb6262"
+
+		ctxA := central.ComMaquina(ctx, central.MaquinaLocal{Chave: "maq-a", Hostname: "host-a"})
+		ctxB := central.ComMaquina(ctx, central.MaquinaLocal{Chave: "maq-b", Hostname: "host-b"})
+		_, _ = st.AssinarCI(ctxA, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "c1"})
+		_, _ = st.AssinarCI(ctxB, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "c2"})
+
+		var mu sync.Mutex
+		shaAtual := shaA
+		pidAtual := int64(620)
+		statusAtual := "failed"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			s, p, stP := shaAtual, pidAtual, statusAtual
+			mu.Unlock()
+			switch {
+			case strings.Contains(r.URL.Path, "/merge_requests/62"):
+				fmt.Fprintf(w, `{"iid":62,"sha":"%s","web_url":"%s","head_pipeline":{"id":%d,"sha":"%s","status":"%s","source":"merge_request_event"}}`, s, mrURL, p, s, stP)
+			case strings.Contains(r.URL.Path, "/jobs") && !strings.Contains(r.URL.Path, "/trace"):
+				if stP == "failed" {
+					w.Write([]byte(`[{"id":501,"name":"unit","status":"failed","allow_failure":false,"failure_reason":"script_failure","retried":false}]`))
+				} else {
+					w.Write([]byte(`[{"id":502,"name":"check-quality","status":"success","allow_failure":false,"retried":false}]`))
+				}
+			case strings.Contains(r.URL.Path, "/jobs/502/trace"):
+				w.Write([]byte("🎯 Targets para quality check: [app]\n✅ [Quality] OK: app\nJob succeeded\n"))
+			}
+		}))
+		defer srv.Close()
+
+		// Máquina A grava falha 501 em SHA_A / pipeline 620.
+		obsA := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}, Entregar: func(context.Context, central.AvisoCI) error { return nil }}
+		if err := obsA.Ciclo(ctxA); err != nil {
+			t.Fatalf("Ciclo maq-a SHA_A: %v", err)
+		}
+
+		// Máquina B na mesma MR/SHA_A/pipeline 620 não é bloqueada pela falha da Máquina A.
+		mu.Lock()
+		statusAtual = "success"
+		mu.Unlock()
+		obsB := &enriquecer.ObservadorCI{St: st, Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()}}
+		if err := obsB.Ciclo(ctxB); err != nil {
+			t.Fatalf("Ciclo maq-b SHA_A: %v", err)
+		}
+
+		// Novo head SHA_B / pipeline 621 na Máquina A também aceita sem ser bloqueado por SHA_A.
+		mu.Lock()
+		shaAtual = shaB
+		pidAtual = 621
+		statusAtual = "success"
+		mu.Unlock()
+		if err := obsA.Ciclo(ctxA); err != nil {
+			t.Fatalf("Ciclo maq-a SHA_B: %v", err)
+		}
+		met, _ := st.ConsultarMetricasCI(ctxA, central.FiltroMetricasCI{MRIID: 62})
+		aceitasB := 0
+		for _, o := range met.Observacoes {
+			if o.SHA == shaB && o.EstadoAceite == central.EstadoAceiteAceita {
+				aceitasB++
+			}
+		}
+		if aceitasB == 0 {
+			t.Fatalf("B1 novo head SHA_B deveria aceitar, observacoes=%+v", met.Observacoes)
 		}
 	})
 }
