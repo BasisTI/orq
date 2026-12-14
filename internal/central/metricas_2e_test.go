@@ -2,8 +2,13 @@ package central
 
 import (
 	"context"
+	"io/fs"
+	"strconv"
+	"strings"
 	"testing"
+	"testing/fstest"
 
+	"github.com/BasisTI/orq/internal/pgteste"
 	"github.com/BasisTI/orq/internal/refs"
 )
 
@@ -219,5 +224,173 @@ func TestMetricas2E_EsperaCISobrepostaP50P90ELacunas(t *testing.T) {
 	}
 	if compOK.EsperaCI.DeltaP50 != nil || compOK.Ciclo.DeltaP50 != nil {
 		t.Fatalf("sem amostra de CI/ciclo completo na onda atual, deltas devem ser nil: %+v", compOK)
+	}
+
+	// Regressão Classe 3A (borda final truncada): filtrar US 101 até 10:01:01Z (logo após despacho)
+	// NÃO pode marcar CicloCompleto=true nem jogar fila (60s) no P50/P90 de ciclo!
+	relTruncFim, err := st.ConsultarMetricas(ctx, &c, FiltroMetricas{
+		OndaID: oBase.ID,
+		US:     &u101,
+		Ate:    "2026-12-01T10:01:01Z",
+	})
+	if err != nil {
+		t.Fatalf("ConsultarMetricas truncado fim: %v", err)
+	}
+	if len(relTruncFim.Ciclos) != 1 || relTruncFim.Ciclos[0].CicloCompleto || relTruncFim.Ciclos[0].CicloTotalS != nil {
+		t.Fatalf("ciclo truncado na borda final não pode ser completo: %+v", relTruncFim.Ciclos)
+	}
+	if relTruncFim.Resumo.Ciclo.Amostras != 0 || relTruncFim.Resumo.Ciclo.P50S != nil || relTruncFim.Resumo.Lacunas.CiclosIncompletos != 1 {
+		t.Fatalf("ciclo truncado na borda final entrou no P50/P90: %+v", relTruncFim.Resumo)
+	}
+
+	// Regressão Classe 3B (borda inicial truncada): filtrar US 101 a partir de 10:02:00Z (após elegivel/despacho)
+	// também NÃO pode marcar CicloCompleto=true nem entrar no P50/P90 de ciclo!
+	relTruncIni, err := st.ConsultarMetricas(ctx, &c, FiltroMetricas{
+		OndaID: oBase.ID,
+		US:     &u101,
+		De:     "2026-12-01T10:02:00Z",
+	})
+	if err != nil {
+		t.Fatalf("ConsultarMetricas truncado inicio: %v", err)
+	}
+	if len(relTruncIni.Ciclos) != 1 || relTruncIni.Ciclos[0].CicloCompleto || relTruncIni.Ciclos[0].CicloTotalS != nil {
+		t.Fatalf("ciclo truncado na borda inicial não pode ser completo: %+v", relTruncIni.Ciclos)
+	}
+	if relTruncIni.Resumo.Ciclo.Amostras != 0 || relTruncIni.Resumo.Ciclo.P50S != nil || relTruncIni.Resumo.Lacunas.CiclosIncompletos != 1 {
+		t.Fatalf("ciclo truncado na borda inicial entrou no P50/P90: %+v", relTruncIni.Resumo)
+	}
+}
+
+func migrationsAteVersao(t *testing.T, maxVersao int) fs.FS {
+	t.Helper()
+	out := fstest.MapFS{}
+	entries, err := fs.ReadDir(migrationsFS, "migrations")
+	if err != nil {
+		t.Fatalf("ReadDir migrationsFS: %v", err)
+	}
+	for _, e := range entries {
+		n, err := strconv.Atoi(strings.SplitN(e.Name(), "_", 2)[0])
+		if err != nil {
+			t.Fatalf("nome migration %s: %v", e.Name(), err)
+		}
+		if n > maxVersao {
+			continue
+		}
+		b, err := fs.ReadFile(migrationsFS, "migrations/"+e.Name())
+		if err != nil {
+			t.Fatalf("ReadFile %s: %v", e.Name(), err)
+		}
+		out["migrations/"+e.Name()] = &fstest.MapFile{Data: b}
+	}
+	return out
+}
+
+// Regressão Classe 2 (R2): CI gravada na schema 23 antes da migration 0024 preserva ciclo 1 após
+// migração + rollback + reabertura; CI gravada após rollback pela schema 23 tem ciclo congelado pela
+// trigger; CI legada cuja US já estava em ciclo 2+ antes da 0024 vira lacuna (origem incerta).
+func TestMetricas2E_CILegadaMigracaoRollbackEOrigemIncerta(t *testing.T) {
+	url := pgteste.Novo(t)
+	ctx := context.Background()
+
+	// Fase 1: banco em schema 23 (pré-0024).
+	st23, err := OpenCom(ctx, url, Opcoes{Migracoes: migrationsAteVersao(t, 23)})
+	if err != nil {
+		t.Fatalf("OpenCom schema 23: %v", err)
+	}
+	c := coord(t, st23, "coord-leg", "w1:p1", "orq")
+	o := onda(t, st23, c, NovaOnda{
+		Titulo: "onda-legada",
+		Ate:    "mr-pronta",
+		US:     []refs.US{{Projeto: "orq", Ref: 144}, {Projeto: "orq", Ref: 145}},
+	})
+	u144 := refs.US{Projeto: "orq", Ref: 144}
+	u145 := refs.US{Projeto: "orq", Ref: 145}
+	mr144 := "https://github.com/BasisTI/orq/pull/144"
+	mr145 := "https://github.com/BasisTI/orq/pull/145"
+	if _, _, err := st23.AdicionarMR(ctx, &c, u144, mr144); err != nil {
+		t.Fatalf("AdicionarMR 144: %v", err)
+	}
+	if _, _, err := st23.AdicionarMR(ctx, &c, u145, mr145); err != nil {
+		t.Fatalf("AdicionarMR 145: %v", err)
+	}
+	// US 145 já avança para ciclo 2 ANTES da migration 0024 (tornando a origem da CI legada incerta).
+	if _, _, err := st23.AtualizarStatus(ctx, &c, u145, MudancaStatus{Status: "done"}); err != nil {
+		t.Fatalf("145 done: %v", err)
+	}
+	if _, _, err := st23.AtualizarStatus(ctx, &c, u145, MudancaStatus{Status: "exec", Forcar: true}); err != nil {
+		t.Fatalf("145 reabrir: %v", err)
+	}
+	// Insere observações legadas diretamente no schema 23 (sem colunas us_ciclo).
+	if _, err := st23.db.ExecContext(ctx, `
+		INSERT INTO ci_observacao (dono_id, maquina_id, forja, instancia, projeto, mr_iid, mr_url, sha, pipeline_id, pipeline_status, estado_aceite, pipeline_criada_em, pipeline_finalizada_em, primeira_observacao_em, atualizada_em)
+		VALUES ('', 0, 'github', 'github.com', 'BasisTI/orq', 144, $1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 'success', 'aceita', '2026-12-13T10:00:00Z', '2026-12-13T10:02:30Z', '2026-12-13T10:00:00Z', '2026-12-13T10:02:30Z')`,
+		mr144); err != nil {
+		t.Fatalf("insert ci_observacao legada 144: %v", err)
+	}
+	if _, err := st23.db.ExecContext(ctx, `
+		INSERT INTO ci_observacao (dono_id, maquina_id, forja, instancia, projeto, mr_iid, mr_url, sha, pipeline_id, pipeline_status, estado_aceite, pipeline_criada_em, pipeline_finalizada_em, primeira_observacao_em, atualizada_em)
+		VALUES ('', 0, 'github', 'github.com', 'BasisTI/orq', 145, $1, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 2, 'success', 'aceita', '2026-12-13T11:00:00Z', '2026-12-13T11:01:40Z', '2026-12-13T11:00:00Z', '2026-12-13T11:01:40Z')`,
+		mr145); err != nil {
+		t.Fatalf("insert ci_observacao legada 145: %v", err)
+	}
+	_ = st23.Close()
+
+	// Fase 2: migrar para schema 24 (backfill determinístico congela u144 c1 e mantém u145 incerta).
+	st24, err := Open(ctx, url)
+	if err != nil {
+		t.Fatalf("Open schema 24: %v", err)
+	}
+	rel2, err := st24.ConsultarMetricas(ctx, &c, FiltroMetricas{OndaID: o.ID})
+	if err != nil {
+		t.Fatalf("ConsultarMetricas fase 2: %v", err)
+	}
+	if rel2.Resumo.Lacunas.ObservacoesCISemCicloOrigem != 1 {
+		t.Fatalf("esperava 1 observação CI com ciclo de origem incerto (u145), veio %+v", rel2.Resumo.Lacunas)
+	}
+	if len(rel2.Ciclos) != 1 || rel2.Ciclos[0].US != "orq/144" || rel2.Ciclos[0].Ciclo != 1 || *rel2.Ciclos[0].EsperaCIS != 150 {
+		t.Fatalf("esperava apenas orq/144 c1 com 150s, veio %+v", rel2.Ciclos)
+	}
+	if _, _, err := st24.AtualizarStatus(ctx, &c, u144, MudancaStatus{Status: "done"}); err != nil {
+		t.Fatalf("144 done: %v", err)
+	}
+	_ = st24.Close()
+
+	// Fase 3: rollback para schema 23, reabrir US 144 (ciclo 2) e gravar nova CI no schema 23 (trigger congela ciclo 2!).
+	stRoll, err := OpenCom(ctx, url, Opcoes{Migracoes: migrationsAteVersao(t, 23)})
+	if err != nil {
+		t.Fatalf("OpenCom rollback schema 23: %v", err)
+	}
+	if _, _, err := stRoll.AtualizarStatus(ctx, &c, u144, MudancaStatus{Status: "exec", Forcar: true}); err != nil {
+		t.Fatalf("144 reabrir no rollback: %v", err)
+	}
+	if _, err := stRoll.db.ExecContext(ctx, `
+		INSERT INTO ci_observacao (dono_id, maquina_id, forja, instancia, projeto, mr_iid, mr_url, sha, pipeline_id, pipeline_status, estado_aceite, pipeline_criada_em, pipeline_finalizada_em, primeira_observacao_em, atualizada_em)
+		VALUES ('', 0, 'github', 'github.com', 'BasisTI/orq', 144, $1, 'cccccccccccccccccccccccccccccccccccccccc', 3, 'success', 'aceita', '2026-12-13T12:00:00Z', '2026-12-13T12:01:00Z', '2026-12-13T12:00:00Z', '2026-12-13T12:01:00Z')`,
+		mr144); err != nil {
+		t.Fatalf("insert ci_observacao pós-rollback: %v", err)
+	}
+	_ = stRoll.Close()
+
+	// Fase 4: reabrir na v10 (schema 24) -> ciclo 1 mantém 150s e ciclo 2 tem 60s!
+	stFinal, err := Open(ctx, url)
+	if err != nil {
+		t.Fatalf("Open final: %v", err)
+	}
+	t.Cleanup(func() { _ = stFinal.Close() })
+	relFinal, err := stFinal.ConsultarMetricas(ctx, &c, FiltroMetricas{OndaID: o.ID})
+	if err != nil {
+		t.Fatalf("ConsultarMetricas final: %v", err)
+	}
+	if len(relFinal.Ciclos) != 2 {
+		t.Fatalf("esperava 2 ciclos (144 c1=150s e 144 c2=60s), veio %+v", relFinal.Ciclos)
+	}
+	if relFinal.Ciclos[0].Ciclo != 1 || *relFinal.Ciclos[0].EsperaCIS != 150 {
+		t.Fatalf("ciclo 1 perdeu CI legada: %+v", relFinal.Ciclos[0])
+	}
+	if relFinal.Ciclos[1].Ciclo != 2 || *relFinal.Ciclos[1].EsperaCIS != 60 {
+		t.Fatalf("ciclo 2 não congelou CI pós-rollback via trigger: %+v", relFinal.Ciclos[1])
+	}
+	if relFinal.Resumo.Lacunas.ObservacoesCISemCicloOrigem != 1 {
+		t.Fatalf("esperava lacuna de origem incerta preservada (1), veio %+v", relFinal.Resumo.Lacunas)
 	}
 }

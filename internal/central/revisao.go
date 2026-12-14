@@ -276,11 +276,6 @@ func (s *Store) RegistrarRevisao(ctx context.Context, coord *Coordenador, ref re
 		if err != nil {
 			return err
 		}
-		if n.Resultado == "aprovada" {
-			if err := s.verificarBloqueioDivergenciaUS(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
-				return err
-			}
-		}
 		var cicloAtual int
 		var modRev, esfRev *string
 		if err := tx.QueryRowContext(ctx, `SELECT ciclo, modelo_revisor, esforco_revisor FROM us WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref).
@@ -308,6 +303,11 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 	ciclo := cicloAtual
 	if n.Ciclo != nil {
 		ciclo = *n.Ciclo
+	}
+	if n.Resultado == "aprovada" {
+		if err := s.verificarAprovacaoRevisao(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada, n.SHA, n.Modelo); err != nil {
+			return ResultadoRegistroRevisao{}, err
+		}
 	}
 	existente, achou, err := lerRevisaoRodada(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, n.Rodada)
 	if err != nil {

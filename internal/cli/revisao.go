@@ -408,6 +408,9 @@ func formatarLacunas(l central.LacunasMetricas) string {
 	if l.CiclosIncompletos > 0 {
 		p = append(p, fmt.Sprintf("ciclos_incompletos=%d", l.CiclosIncompletos))
 	}
+	if l.ObservacoesCISemCicloOrigem > 0 {
+		p = append(p, fmt.Sprintf("ci_sem_ciclo_origem=%d", l.ObservacoesCISemCicloOrigem))
+	}
 	if l.RevisoesSemAchados > 0 {
 		p = append(p, fmt.Sprintf("revisoes_sem_achados=%d", l.RevisoesSemAchados))
 	}

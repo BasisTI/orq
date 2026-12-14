@@ -7,10 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,7 +48,9 @@ func erroCLI(t *testing.T, res resultado) string {
 
 func TestIntegracao2EPontaAPonta(t *testing.T) {
 	ctx := context.Background()
-	env := ambiente(t)
+	herdr := novoHerdrGrade(t)
+	env := herdr.env
+	herdrBin := env["ORQ_HERDR_BIN"]
 	dir := t.TempDir()
 
 	// Registrar dois coordenadores no mesmo ambiente isolado.
@@ -123,14 +125,15 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 	ok(t, env, "--coord", "coord-a", "despacho", "validar", "--contrato", pContrato1, "--onda", ondaIDStr, "--us", "orq/1", "--papel", "implementacao", "--rodada", "1", "--sha", sha1, "--conferir-central")
 
 	// Dois coordenadores tentam reservar a mesma US 1 em paralelo: exatamente 1 vence,
-	// o perdedor recebe exatamente us_ja_reservada, e apenas 1 agente é lançado no Herdr!
+	// o perdedor recebe exatamente us_ja_reservada, e apenas 1 pane é efetivamente lançado no Herdr falso!
+	panesAntes := len(herdr.estado().Panes)
 	var (
-		wg             sync.WaitGroup
-		muRes          sync.Mutex
-		vencedores     []central.Reserva
-		codigosPerd    []string
-		vencedorCrd    string
-		lancamentosUS1 atomic.Int32
+		wg          sync.WaitGroup
+		muRes       sync.Mutex
+		vencedores  []central.Reserva
+		codigosPerd []string
+		vencedorCrd string
+		paneLancado string
 	)
 	for _, par := range []struct {
 		coord, chave, wt string
@@ -150,8 +153,24 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 					t.Errorf("unmarshal reserva %s: %v", coordNome, err)
 					return
 				}
-				// Só quem venceu a reserva lança o agente.
-				lancamentosUS1.Add(1)
+				// Só quem venceu a reserva lança um pane real no Herdr falso!
+				outSplit, err := exec.Command(herdrBin, "pane", "split", "w1:p1", "--direction", "right").CombinedOutput()
+				if err != nil {
+					t.Errorf("herdr pane split falhou: %v: %s", err, string(outSplit))
+					return
+				}
+				var splitRes struct {
+					Result struct {
+						Pane struct {
+							PaneID string `json:"pane_id"`
+						} `json:"pane"`
+					} `json:"result"`
+				}
+				if err := json.Unmarshal(outSplit, &splitRes); err != nil || splitRes.Result.Pane.PaneID == "" {
+					t.Errorf("decode pane split: %v out=%s", err, string(outSplit))
+					return
+				}
+				paneLancado = splitRes.Result.Pane.PaneID
 				vencedores = append(vencedores, res)
 				vencedorCrd = coordNome
 			} else {
@@ -160,9 +179,16 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 		}(par.coord, par.chave, par.wt)
 	}
 	wg.Wait()
-	if len(vencedores) != 1 || len(codigosPerd) != 1 || codigosPerd[0] != central.CodigoUSJaReservada || lancamentosUS1.Load() != 1 {
-		t.Fatalf("disputa entre 2 coordenadores: vencedores=%d perdedores=%v lancamentos=%d (esperado 1, [%s], 1)",
-			len(vencedores), codigosPerd, lancamentosUS1.Load(), central.CodigoUSJaReservada)
+	panesCriadosNoHerdr := len(herdr.estado().Panes) - panesAntes
+	splitsLogados := 0
+	for _, linha := range herdr.log() {
+		if strings.HasPrefix(linha, "pane|split|") {
+			splitsLogados++
+		}
+	}
+	if len(vencedores) != 1 || len(codigosPerd) != 1 || codigosPerd[0] != central.CodigoUSJaReservada || panesCriadosNoHerdr != 1 || splitsLogados != 1 || paneLancado == "" {
+		t.Fatalf("disputa entre 2 coordenadores: vencedores=%d perdedores=%v panesCriados=%d splitsLogados=%d pane=%q (esperado 1, [%s], 1, 1)",
+			len(vencedores), codigosPerd, panesCriadosNoHerdr, splitsLogados, paneLancado, central.CodigoUSJaReservada)
 	}
 	resUS1 := vencedores[0]
 
@@ -170,17 +196,35 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 	ok(t, env, "--coord", vencedorCrd, "despacho", "validar", "--contrato", pContrato1, "--reserva", fmt.Sprint(resUS1.ID), "--sha", sha1)
 
 	// Sem conferência de modelo ainda -> renovar com status exec bloqueia (conferencia_pendente)!
-	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "reserva", "renovar", fmt.Sprint(resUS1.ID), "--geracao", fmt.Sprint(resUS1.Geracao), "--pane", "w1:p10", "--status", "exec")); code != "conferencia_pendente" {
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "reserva", "renovar", fmt.Sprint(resUS1.ID), "--geracao", fmt.Sprint(resUS1.Geracao), "--pane", paneLancado, "--status", "exec")); code != "conferencia_pendente" {
 		t.Fatalf("esperava conferencia_pendente antes de conferir, veio %q", code)
 	}
 
+	// Regressão R2 (troca de contrato na conferência): enviar contrato de Claude para reserva validada
+	// para Gemini deve ser recusado com contrato_divergente!
+	contratoTrocaClaude := contratoUS1
+	contratoTrocaClaude.Escolhido = &central.ModeloContrato{
+		Alias:   "implementacao-fallback",
+		Harness: "claude",
+		Modelo:  "claude-sonnet-4",
+		Esforco: "medium",
+		Familia: "claude",
+	}
+	pTrocaClaude := escreverContratoTemp(t, dir, "contrato-us1-troca.json", contratoTrocaClaude)
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "despacho", "conferir", "--contrato", pTrocaClaude, "--reserva", fmt.Sprint(resUS1.ID), "--harness", "claude", "--modelo", "claude-sonnet-4", "--esforco", "medium", "--pane", paneLancado)); code != "contrato_divergente" {
+		t.Fatalf("troca de contrato na conferência deveria falhar com contrato_divergente, veio %q", code)
+	}
+
 	// Conferência DIVERGENTE (claude-sonnet-4 no pane contratado para gemini) persiste bloqueio real na Central!
-	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "despacho", "conferir", "--contrato", pContrato1, "--reserva", fmt.Sprint(resUS1.ID), "--harness", "agy", "--modelo", "claude-sonnet-4", "--esforco", "medium", "--pane", "w1:p10")); code != "divergencia_modelo" {
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "despacho", "conferir", "--contrato", pContrato1, "--reserva", fmt.Sprint(resUS1.ID), "--harness", "agy", "--modelo", "claude-sonnet-4", "--esforco", "medium", "--pane", paneLancado)); code != "divergencia_modelo" {
 		t.Fatalf("esperava divergencia_modelo para modelo diferente, veio %q", code)
 	}
 
-	// Regressão Achado #1 (Bloqueante): após divergência, TODAS as transições de avanço devem ser bloqueadas!
-	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "reserva", "renovar", fmt.Sprint(resUS1.ID), "--geracao", fmt.Sprint(resUS1.Geracao), "--pane", "w1:p10", "--status", "exec")); code != "divergencia_modelo" {
+	// Regressão R2 (revalidar após divergência): repetir `despacho validar --reserva` JAMAIS limpa a divergência!
+	ok(t, env, "--coord", vencedorCrd, "despacho", "validar", "--contrato", pContrato1, "--reserva", fmt.Sprint(resUS1.ID), "--sha", sha1)
+
+	// Regressão Achado #1 (Bloqueante): mesmo após revalidar, TODAS as transições de avanço continuam bloqueadas!
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "reserva", "renovar", fmt.Sprint(resUS1.ID), "--geracao", fmt.Sprint(resUS1.Geracao), "--pane", paneLancado, "--status", "exec")); code != "divergencia_modelo" {
 		t.Fatalf("reserva renovar --status exec deveria bloquear após divergência, veio %q", code)
 	}
 	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "evento", "1", "despacho", "--chave", "u1-d-bloq")); code != "divergencia_modelo" {
@@ -193,11 +237,11 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 		t.Fatalf("us status done deveria bloquear após divergência, veio %q", code)
 	}
 
-	// Reconciliação: conferência positiva com modelo, esforço e identidade reais destrava a US 1!
-	ok(t, env, "--coord", vencedorCrd, "despacho", "conferir", "--contrato", pContrato1, "--reserva", fmt.Sprint(resUS1.ID), "--harness", "agy", "--modelo", "gemini-4-neon-medium", "--esforco", "medium", "--pane", "w1:p10")
+	// Reconciliação: conferência positiva do contrato persistido destrava a US 1!
+	ok(t, env, "--coord", vencedorCrd, "despacho", "conferir", "--contrato", pContrato1, "--reserva", fmt.Sprint(resUS1.ID), "--harness", "agy", "--modelo", "gemini-4-neon-medium", "--esforco", "medium", "--pane", paneLancado)
 
 	// Agora a transição atômica passa!
-	ok(t, env, "--coord", vencedorCrd, "reserva", "renovar", fmt.Sprint(resUS1.ID), "--geracao", fmt.Sprint(resUS1.Geracao), "--pane", "w1:p10", "--status", "exec", "--papel", "implementacao", "--rodada", "1")
+	ok(t, env, "--coord", vencedorCrd, "reserva", "renovar", fmt.Sprint(resUS1.ID), "--geracao", fmt.Sprint(resUS1.Geracao), "--pane", paneLancado, "--status", "exec", "--papel", "implementacao", "--rodada", "1")
 	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "elegivel", "--chave", "u1-e", "--origem", "2026-12-14T10:00:00Z")
 	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "despacho", "--chave", "u1-d1", "--rodada", "1", "--papel", "implementacao", "--modelo", "gemini-4-neon-medium", "--origem", "2026-12-14T10:00:30Z")
 
@@ -344,7 +388,7 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 
 	// Libera vaga do executor da US 1 antes de abrir a vaga de revisor (transição limpa de vagas!).
 	time.Sleep(10 * time.Millisecond)
-	ok(t, env, "--coord", vencedorCrd, "reserva", "liberar", fmt.Sprint(resUS1.ID), "--geracao", fmt.Sprint(resUS1.Geracao), "--motivo", "pronta_para_revisao", "--pane", "w1:p10", "--pane-status", "done")
+	ok(t, env, "--coord", vencedorCrd, "reserva", "liberar", fmt.Sprint(resUS1.ID), "--geracao", fmt.Sprint(resUS1.Geracao), "--motivo", "pronta_para_revisao", "--pane", paneLancado, "--pane-status", "done")
 
 	// 5a. Revisão R1 no sha1: reserva de revisor própria + contrato R1/sha1 + conferência + devolução por CI.
 	famExec := "gemini"
@@ -417,6 +461,10 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 	ok(t, env, "--coord", vencedorCrd, "despacho", "conferir", "--contrato", pRevR2, "--reserva", fmt.Sprint(resRevR2.ID), "--harness", "codex", "--modelo", "gpt-6.3-astra-medium", "--esforco", "medium", "--pane", "w1:p31")
 	ok(t, env, "--coord", vencedorCrd, "reserva", "renovar", fmt.Sprint(resRevR2.ID), "--geracao", fmt.Sprint(resRevR2.Geracao), "--pane", "w1:p31", "--status", "rev", "--papel", "revisao", "--rodada", "2")
 	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "revisao_inicio", "--chave", "u1-ri2", "--rodada", "2", "--origem", "2026-12-14T10:05:00Z")
+	// Regressão R2 (aprovação no SHA errado): com contrato R2 conferido no sha2, aprovar R2 no sha1 falha!
+	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "2", "--resultado", "aprovada", "--sha", sha1, "--modelo", "gpt-6.3-astra-medium", "--achados", "0")); code != "contrato_divergente" {
+		t.Fatalf("aprovação R2 no sha1 com contrato sha2 deveria falhar com contrato_divergente, veio %q", code)
+	}
 	ok(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "2", "--resultado", "aprovada", "--sha", sha2, "--modelo", "gpt-6.3-astra-medium", "--achados", "0")
 	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "revisao_fim", "--chave", "u1-rf2", "--rodada", "2", "--origem", "2026-12-14T10:06:00Z")
 

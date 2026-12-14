@@ -2,6 +2,7 @@ package central
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"math"
 	"sort"
@@ -96,13 +97,14 @@ type PercentisSegundos struct {
 
 // LacunasMetricas explicita ausências de dados no recorte consultado.
 type LacunasMetricas struct {
-	CiclosSemDespacho       int `json:"ciclos_sem_despacho"`
-	CiclosSemEsperaCI       int `json:"ciclos_sem_espera_ci"`
-	CiclosSemRevisao        int `json:"ciclos_sem_revisao"`
-	CiclosSemCaminhoCritico int `json:"ciclos_sem_caminho_critico"`
-	CiclosIncompletos       int `json:"ciclos_incompletos"`
-	RevisoesSemAchados      int `json:"revisoes_sem_achados"`
-	RevisoesSemCausaRetorno int `json:"revisoes_sem_causa_retorno"`
+	CiclosSemDespacho           int `json:"ciclos_sem_despacho"`
+	CiclosSemEsperaCI           int `json:"ciclos_sem_espera_ci"`
+	CiclosSemRevisao            int `json:"ciclos_sem_revisao"`
+	CiclosSemCaminhoCritico     int `json:"ciclos_sem_caminho_critico"`
+	CiclosIncompletos           int `json:"ciclos_incompletos"`
+	ObservacoesCISemCicloOrigem int `json:"observacoes_ci_sem_ciclo_origem"`
+	RevisoesSemAchados          int `json:"revisoes_sem_achados"`
+	RevisoesSemCausaRetorno     int `json:"revisoes_sem_causa_retorno"`
 }
 
 // ResumoMetricas resume tempos (P50/P90), causas de retorno e lacunas do recorte.
@@ -199,7 +201,9 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		fim     time.Time
 	}
 	var ciObs []obsIntervalo
+	obsCISemCicloOrigem := 0
 	ciclosConcluidos := map[chaveCicloMetrica]bool{}
+	ciclosTruncados := map[chaveCicloMetrica]bool{}
 	type chaveCiclo struct {
 		projeto string
 		ref     int
@@ -350,9 +354,9 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			return err
 		}
 
-		// 3. Observações de CI vinculadas às US do recorte, usando a origem histórica (us_projeto, us_ref,
-		// us_ciclo, onda_id) gravada na observação (com fallback para ci_assinatura/mr em linhas legadas).
-		// Reabrir a US (avançando u.ciclo) não reatribui observações históricas já gravadas.
+		// 3. Observações de CI vinculadas às US do recorte, usando EXCLUSIVAMENTE a origem histórica
+		// congelada (ci.us_ciclo). Linhas legadas cuja origem de ciclo é incerta (ci.us_ciclo IS NULL)
+		// nunca são reatribuídas ao ciclo atual da US: são registradas em lacunas.observacoes_ci_sem_ciclo_origem.
 		var wCI []string
 		var aCI []any
 		if f.Projeto != "" {
@@ -370,7 +374,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		if alvoUS != nil {
 			wCI, aCI = append(wCI, "u.projeto = ? AND u.ref = ?"), append(aCI, alvoUS.Projeto, alvoUS.Ref)
 		}
-		qCI := `SELECT DISTINCT ci.id, u.projeto, u.ref, COALESCE(ci.us_ciclo, u.ciclo),
+		qCI := `SELECT DISTINCT ci.id, u.projeto, u.ref, ci.us_ciclo,
 			COALESCE(ci.pipeline_criada_em, ci.primeira_observacao_em),
 			COALESCE(ci.pipeline_finalizada_em, ci.termino_em, '')
 			FROM ci_observacao ci
@@ -405,8 +409,9 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		for ciRows.Next() {
 			var id int64
 			var proj, iniStr, fimStr string
-			var ref, ciclo int
-			if err := ciRows.Scan(&id, &proj, &ref, &ciclo, &iniStr, &fimStr); err != nil {
+			var ref int
+			var cicloNull sql.NullInt64
+			if err := ciRows.Scan(&id, &proj, &ref, &cicloNull, &iniStr, &fimStr); err != nil {
 				ciRows.Close()
 				return err
 			}
@@ -414,6 +419,10 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 				continue
 			}
 			if permitidas != nil && !permitidas[refs.US{Projeto: proj, Ref: ref}.Chave()] {
+				continue
+			}
+			if !cicloNull.Valid || cicloNull.Int64 <= 0 {
+				obsCISemCicloOrigem++
 				continue
 			}
 			tIni, err1 := time.Parse(time.RFC3339, iniStr)
@@ -424,7 +433,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			ciObs = append(ciObs, obsIntervalo{
 				projeto: proj,
 				ref:     ref,
-				ciclo:   ciclo,
+				ciclo:   int(cicloNull.Int64),
 				inicio:  tIni.UTC(),
 				fim:     tFim.UTC(),
 			})
@@ -436,24 +445,76 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			return err
 		}
 
-		// 4. Descobre ciclos concluídos (US em done no ciclo, ou ciclo anterior ao ciclo atual após reabertura,
-		// ou ciclo com revisão aprovada no histórico).
+		// 4. Descobre ciclos concluídos DENTRO do recorte e detecta truncamento em qualquer borda (--de ou --ate).
 		usParaChecar := map[chaveCicloMetrica]bool{}
+		temMarcoFinalNoRecorte := map[chaveCicloMetrica]bool{}
 		for _, r := range out.Revisoes {
 			k := chaveCicloMetrica{r.Projeto, r.Ref, r.Ciclo}
 			usParaChecar[k] = true
 			if r.Resultado == "aprovada" {
 				ciclosConcluidos[k] = true
+				temMarcoFinalNoRecorte[k] = true
 			}
 		}
 		for _, e := range telEventos {
-			usParaChecar[chaveCicloMetrica{e.Projeto, e.Ref, e.Ciclo}] = true
+			k := chaveCicloMetrica{e.Projeto, e.Ref, e.Ciclo}
+			usParaChecar[k] = true
+			if e.Tipo == "revisao_fim" || e.Tipo == "relatorio_disponivel" {
+				temMarcoFinalNoRecorte[k] = true
+			}
 		}
 		for _, o := range ciObs {
 			usParaChecar[chaveCicloMetrica{o.projeto, o.ref, o.ciclo}] = true
 		}
+
 		for k := range usParaChecar {
+			// Verifica se o filtro temporal (--de ou --ate) truncou qualquer borda do ciclo no banco.
+			if de != "" || ate != "" {
+				var minTel, maxTel, minRev, maxRev, minCI, maxCI sql.NullString
+				_ = tx.QueryRowContext(ctx, `
+					SELECT MIN(COALESCE(origem_em, observado_em)), MAX(COALESCE(origem_em, observado_em))
+					FROM telemetria_evento WHERE projeto = ? AND ref = ? AND ciclo = ?`,
+					k.projeto, k.ref, k.ciclo).Scan(&minTel, &maxTel)
+				_ = tx.QueryRowContext(ctx, `
+					SELECT MIN(registrada_em), MAX(registrada_em)
+					FROM revisao_rodada WHERE projeto = ? AND ref = ? AND ciclo = ?`,
+					k.projeto, k.ref, k.ciclo).Scan(&minRev, &maxRev)
+				_ = tx.QueryRowContext(ctx, `
+					SELECT MIN(COALESCE(pipeline_criada_em, primeira_observacao_em)),
+					       MAX(COALESCE(pipeline_finalizada_em, termino_em, pipeline_criada_em, primeira_observacao_em))
+					FROM ci_observacao WHERE us_projeto = ? AND us_ref = ? AND us_ciclo = ?`,
+					k.projeto, k.ref, k.ciclo).Scan(&minCI, &maxCI)
+
+				truncado := false
+				if de != "" {
+					for _, mn := range []sql.NullString{minTel, minRev, minCI} {
+						if mn.Valid && mn.String != "" && mn.String < de {
+							truncado = true
+							break
+						}
+					}
+				}
+				if ate != "" && !truncado {
+					for _, mx := range []sql.NullString{maxTel, maxRev, maxCI} {
+						if mx.Valid && mx.String != "" && mx.String > ate {
+							truncado = true
+							break
+						}
+					}
+				}
+				if truncado {
+					ciclosTruncados[k] = true
+					delete(ciclosConcluidos, k)
+					continue
+				}
+			}
+
 			if ciclosConcluidos[k] {
+				continue
+			}
+			// Sem revisão aprovada no recorte, status done/ciclo anterior só comprova conclusão quando
+			// existe marco final fechado dentro do recorte (nunca apenas fila/despacho).
+			if !temMarcoFinalNoRecorte[k] {
 				continue
 			}
 			var stUS string
@@ -481,8 +542,8 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 	out.USRodadas = agregarUSRodadas(out.Revisoes, func(projeto string, ref, ciclo int) []RevisaoRodada {
 		return historicoCiclo[chaveCiclo{projeto, ref, ciclo}]
 	})
-	out.Ciclos = calcularMetricasCiclos(telEventos, ciPorCiclo, out.Revisoes, ciclosConcluidos)
-	out.Resumo = resumirMetricas(out.Revisoes, out.Ciclos)
+	out.Ciclos = calcularMetricasCiclos(telEventos, ciPorCiclo, out.Revisoes, ciclosConcluidos, ciclosTruncados)
+	out.Resumo = resumirMetricas(out.Revisoes, out.Ciclos, obsCISemCicloOrigem)
 	return out, nil
 }
 
@@ -728,7 +789,7 @@ func ehCausaCI(causa *string) bool {
 	return c == "ci" || strings.HasPrefix(c, "ci:") || strings.HasPrefix(c, "ci_")
 }
 
-func calcularMetricasCiclos(evs []EventoTelemetria, ciPorCiclo map[chaveCicloMetrica][]intervalo, revs []RevisaoRodada, concluidos map[chaveCicloMetrica]bool) []MetricaCiclo {
+func calcularMetricasCiclos(evs []EventoTelemetria, ciPorCiclo map[chaveCicloMetrica][]intervalo, revs []RevisaoRodada, concluidos, truncados map[chaveCicloMetrica]bool) []MetricaCiclo {
 	grupos := map[chaveCicloMetrica][]EventoTelemetria{}
 	vistos := map[chaveCicloMetrica]bool{}
 	var ordem []chaveCicloMetrica
@@ -760,7 +821,7 @@ func calcularMetricasCiclos(evs []EventoTelemetria, ciPorCiclo map[chaveCicloMet
 	})
 	out := make([]MetricaCiclo, 0, len(ordem))
 	for _, k := range ordem {
-		out = append(out, calcularMetricaUmCiclo(k.projeto, k.ref, k.ciclo, grupos[k], ciPorCiclo[k], concluidos[k]))
+		out = append(out, calcularMetricaUmCiclo(k.projeto, k.ref, k.ciclo, grupos[k], ciPorCiclo[k], concluidos[k] && !truncados[k]))
 	}
 	return out
 }
@@ -982,10 +1043,13 @@ func calcularPercentis(valores []int64) PercentisSegundos {
 	}
 }
 
-func resumirMetricas(revs []RevisaoRodada, ciclos []MetricaCiclo) ResumoMetricas {
+func resumirMetricas(revs []RevisaoRodada, ciclos []MetricaCiclo, obsCISemCicloOrigem int) ResumoMetricas {
 	res := ResumoMetricas{
 		TotalCiclos:   len(ciclos),
 		CausasRetorno: map[string]int{},
+		Lacunas: LacunasMetricas{
+			ObservacoesCISemCicloOrigem: obsCISemCicloOrigem,
+		},
 	}
 	usVistas := map[string]bool{}
 	var vDespacho, vCI, vRev, vCiclo []int64

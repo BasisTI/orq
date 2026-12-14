@@ -530,6 +530,33 @@ func (s *Store) RegistrarDespacho(ctx context.Context, coord *Coordenador, reser
 			return err
 		}
 
+		// Se a reserva já tem contrato vinculado, revalidar é idempotente APENAS para o mesmo contrato
+		// e JAMAIS limpa divergência ou conferência pendente. Trocar o contrato na mesma reserva é recusado.
+		if existente, errExist := lerControleDespachoTx(ctx, tx, reservaID); errExist == nil {
+			mesmoContrato := existente.Papel == val.Papel &&
+				existente.Rodada == val.Rodada &&
+				strings.EqualFold(existente.SHA, val.SHA) &&
+				existente.Politica == val.Politica &&
+				existente.HashPolitica == strings.TrimSpace(c.HashPolitica) &&
+				existente.Escopo == val.Escopo &&
+				existente.ExcecaoFamilia == val.ExcecaoFamilia &&
+				strings.EqualFold(existente.EsperadoHarness, val.Harness) &&
+				strings.EqualFold(existente.EsperadoModelo, val.Modelo) &&
+				strings.EqualFold(existente.EsperadoEsforco, val.Esforco) &&
+				strings.EqualFold(existente.EsperadoFamilia, val.Familia)
+			if !mesmoContrato {
+				return erroContrato(
+					"contrato_ja_vinculado",
+					fmt.Sprintf("reserva %d já possui outro contrato vinculado (%s r%d %s/%s)", reservaID, existente.Papel, existente.Rodada, existente.EsperadoHarness, existente.EsperadoModelo),
+					"libere a reserva atual e crie uma nova reserva para vincular outro contrato",
+				)
+			}
+			out = existente
+			return nil
+		} else if !semLinha(errExist) {
+			return errExist
+		}
+
 		agora := s.agora()
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO despacho_controle (
@@ -537,25 +564,7 @@ func (s *Store) RegistrarDespacho(ctx context.Context, coord *Coordenador, reser
 				politica, hash_politica, escopo, excecao_familia,
 				esperado_harness, esperado_modelo, esperado_esforco, esperado_familia,
 				conferido, divergencia, criado_em, atualizado_em
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, FALSE, ?, ?)
-			ON CONFLICT (reserva_id) DO UPDATE SET
-				ciclo = excluded.ciclo,
-				papel = excluded.papel,
-				rodada = excluded.rodada,
-				sha = excluded.sha,
-				politica = excluded.politica,
-				hash_politica = excluded.hash_politica,
-				escopo = excluded.escopo,
-				excecao_familia = excluded.excecao_familia,
-				esperado_harness = excluded.esperado_harness,
-				esperado_modelo = excluded.esperado_modelo,
-				esperado_esforco = excluded.esperado_esforco,
-				esperado_familia = excluded.esperado_familia,
-				conferido = FALSE,
-				divergencia = FALSE,
-				motivo = NULL,
-				resolvido_em = NULL,
-				atualizado_em = excluded.atualizado_em`,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, FALSE, ?, ?)`,
 			reservaID, ondaID, projeto, ref, cicloAtual, val.Papel, val.Rodada, val.SHA,
 			val.Politica, strings.TrimSpace(c.HashPolitica), val.Escopo, val.ExcecaoFamilia,
 			val.Harness, val.Modelo, val.Esforco, val.Familia, agora, agora,
@@ -590,34 +599,34 @@ func (s *Store) RegistrarDespacho(ctx context.Context, coord *Coordenador, reser
 	return out, err
 }
 
-// RegistrarConferenciaDespacho confere a identidade e o modelo real contra o contrato da reserva e
-// persiste o resultado na Central. Divergências ficam gravadas e bloqueiam transições posteriores
-// da US/reserva até reconciliação com conferência positiva.
+// RegistrarConferenciaDespacho confere a identidade e o modelo real contra o contrato persistido
+// da reserva e grava o resultado na Central. Rejeita tentativa de trocar o contrato na conferência.
+// Divergências ficam gravadas e bloqueiam transições posteriores até reconciliação positiva válida.
 func (s *Store) RegistrarConferenciaDespacho(ctx context.Context, coord *Coordenador, reservaID int64, c ContratoDespacho, obs IdentidadeObservada) (ResultadoConferenciaModelo, error) {
 	if reservaID <= 0 {
 		return ResultadoConferenciaModelo{}, uso("id da reserva inválido", "informe o id de uma reserva ativa")
 	}
-	res, errConf := ConferirModeloObservado(c, obs)
-	res.ReservaID = reservaID
-	if errConf != nil && !res.Divergencia {
-		return res, errConf
-	}
 
+	var (
+		res     ResultadoConferenciaModelo
+		errConf error
+	)
 	errDB := s.escrever(ctx, func(tx *tx) error {
 		var (
 			ondaID     int64
 			projeto    string
 			ref        int
 			estado     string
+			paneRes    sql.NullString
 			ateOnda    string
 			cicloAtual int
 		)
 		err := tx.QueryRowContext(ctx, `
-			SELECT r.onda_id, r.projeto, r.ref, r.estado, o.autorizacao_ate, u.ciclo
+			SELECT r.onda_id, r.projeto, r.ref, r.estado, r.pane_id, o.autorizacao_ate, u.ciclo
 			FROM reserva r
 			JOIN onda o ON o.id = r.onda_id
 			JOIN us u ON u.projeto = r.projeto AND u.ref = r.ref
-			WHERE r.id = ?`, reservaID).Scan(&ondaID, &projeto, &ref, &estado, &ateOnda, &cicloAtual)
+			WHERE r.id = ?`, reservaID).Scan(&ondaID, &projeto, &ref, &estado, &paneRes, &ateOnda, &cicloAtual)
 		if semLinha(err) {
 			return naoEncontrado(fmt.Sprintf("reserva %d não encontrada", reservaID), "liste reservas com orq reserva listar")
 		}
@@ -639,6 +648,48 @@ func (s *Store) RegistrarConferenciaDespacho(ctx context.Context, coord *Coorden
 		})
 		if err != nil {
 			return err
+		}
+
+		// Se a reserva já possui contrato persistido, a conferência DEVE corresponder ao contrato persistido!
+		if existente, errExist := lerControleDespachoTx(ctx, tx, reservaID); errExist == nil {
+			mesmoContrato := existente.Papel == val.Papel &&
+				existente.Rodada == val.Rodada &&
+				strings.EqualFold(existente.SHA, val.SHA) &&
+				existente.Politica == val.Politica &&
+				existente.HashPolitica == strings.TrimSpace(c.HashPolitica) &&
+				existente.Escopo == val.Escopo &&
+				existente.ExcecaoFamilia == val.ExcecaoFamilia &&
+				strings.EqualFold(existente.EsperadoHarness, val.Harness) &&
+				strings.EqualFold(existente.EsperadoModelo, val.Modelo) &&
+				strings.EqualFold(existente.EsperadoEsforco, val.Esforco) &&
+				strings.EqualFold(existente.EsperadoFamilia, val.Familia)
+			if !mesmoContrato {
+				return erroContrato(
+					"contrato_divergente",
+					fmt.Sprintf("contrato enviado (%s r%d %s/%s) diverge do contrato persistido na reserva %d (%s r%d %s/%s)",
+						val.Papel, val.Rodada, val.Harness, val.Modelo,
+						reservaID, existente.Papel, existente.Rodada, existente.EsperadoHarness, existente.EsperadoModelo),
+					"use o contrato originalmente vinculado à reserva ou libere-a e crie uma nova reserva",
+				)
+			}
+		} else if !semLinha(errExist) {
+			return errExist
+		}
+
+		// Se a reserva já tem pane vinculado, o pane observado não pode divergir dele.
+		if paneRes.Valid && strings.TrimSpace(paneRes.String) != "" && strings.TrimSpace(obs.PaneID) != "" &&
+			strings.TrimSpace(obs.PaneID) != strings.TrimSpace(paneRes.String) {
+			return erroContrato(
+				"divergencia_modelo",
+				fmt.Sprintf("pane observado %q diverge do pane %q vinculado à reserva %d", obs.PaneID, paneRes.String, reservaID),
+				"confira o pane real vinculado à reserva",
+			)
+		}
+
+		res, errConf = ConferirModeloObservado(c, obs)
+		res.ReservaID = reservaID
+		if errConf != nil && !res.Divergencia {
+			return errConf
 		}
 
 		agora := s.agora()
@@ -732,7 +783,8 @@ func lerControleDespachoTx(ctx context.Context, q querier, reservaID int64) (Con
 }
 
 // verificarBloqueioDivergenciaUS bloqueia operações de avanço quando há divergência de modelo/identidade
-// registrada e ainda não reconciliada para a US.
+// registrada e ainda não reconciliada para a US, ou quando existe reserva ativa com contrato vinculado
+// ainda sem conferência positiva.
 func (s *Store) verificarBloqueioDivergenciaUS(ctx context.Context, q querier, projeto string, ref int) error {
 	if s.ultima < 24 {
 		return nil
@@ -746,17 +798,94 @@ func (s *Store) verificarBloqueioDivergenciaUS(ctx context.Context, q querier, p
 		FROM despacho_controle
 		WHERE projeto = ? AND ref = ? AND divergencia = TRUE AND resolvido_em IS NULL
 		ORDER BY id DESC LIMIT 1`, projeto, ref).Scan(&reservaID, &motivo)
-	if semLinha(err) {
+	if err == nil {
+		msg := fmt.Sprintf("US %s/%d bloqueada por divergência de identidade/modelo na reserva %d", projeto, ref, reservaID)
+		if motivo.Valid && motivo.String != "" {
+			msg += ": " + motivo.String
+		}
+		return erroContrato("divergencia_modelo", msg, "encerre o pane divergente e registre conferência positiva antes de prosseguir")
+	}
+	if !semLinha(err) {
+		return err
+	}
+	// Bloqueia avanço se houver reserva ativa da US com contrato vinculado ainda não conferido.
+	var resPendente int64
+	err = q.QueryRowContext(ctx, `
+		SELECT dc.reserva_id
+		FROM despacho_controle dc
+		JOIN reserva r ON r.id = dc.reserva_id
+		WHERE dc.projeto = ? AND dc.ref = ? AND r.estado = ? AND dc.conferido = FALSE
+		ORDER BY dc.id DESC LIMIT 1`, projeto, ref, ReservaAtiva).Scan(&resPendente)
+	if err == nil {
+		return erroContrato("conferencia_pendente", fmt.Sprintf("US %s/%d possui reserva ativa %d com contrato validado sem conferência do modelo real", projeto, ref, resPendente), "rode `orq despacho conferir --reserva ...` antes de prosseguir")
+	}
+	if !semLinha(err) {
+		return err
+	}
+	return nil
+}
+
+// verificarAprovacaoRevisao garante que, quando há controle de contrato de revisão registrado para
+// a US no ciclo, a aprovação corresponde à rodada, ao SHA e ao modelo efetivamente conferidos.
+func (s *Store) verificarAprovacaoRevisao(ctx context.Context, q querier, projeto string, ref, ciclo, rodada int, sha, modelo *string) error {
+	if s.ultima < 24 {
 		return nil
+	}
+	if err := s.verificarBloqueioDivergenciaUS(ctx, q, projeto, ref); err != nil {
+		return err
+	}
+	var temControleRev bool
+	if err := q.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM despacho_controle
+			WHERE projeto = ? AND ref = ? AND ciclo = ? AND papel = 'revisao'
+		)`, projeto, ref, ciclo).Scan(&temControleRev); err != nil {
+		return err
+	}
+	if !temControleRev {
+		return nil
+	}
+	var (
+		shaConf    string
+		modeloConf string
+	)
+	err := q.QueryRowContext(ctx, `
+		SELECT sha, esperado_modelo
+		FROM despacho_controle
+		WHERE projeto = ? AND ref = ? AND ciclo = ? AND papel = 'revisao' AND rodada = ?
+		  AND conferido = TRUE AND divergencia = FALSE
+		ORDER BY id DESC LIMIT 1`, projeto, ref, ciclo, rodada).Scan(&shaConf, &modeloConf)
+	if semLinha(err) {
+		return erroContrato(
+			"contrato_divergente",
+			fmt.Sprintf("aprovação da rodada %d de %s/%d (ciclo %d) sem contrato de revisão conferido para esta rodada", rodada, projeto, ref, ciclo),
+			"valide e confira o contrato de revisão da rodada atual antes de aprovar",
+		)
 	}
 	if err != nil {
 		return err
 	}
-	msg := fmt.Sprintf("US %s/%d bloqueada por divergência de identidade/modelo na reserva %d", projeto, ref, reservaID)
-	if motivo.Valid && motivo.String != "" {
-		msg += ": " + motivo.String
+	if shaConf != "" {
+		shaAprov := ""
+		if sha != nil {
+			shaAprov = strings.TrimSpace(*sha)
+		}
+		if shaAprov == "" || !strings.EqualFold(shaAprov, shaConf) {
+			return erroContrato(
+				"contrato_divergente",
+				fmt.Sprintf("aprovação da rodada %d com SHA %q diverge do SHA %q conferido no contrato de revisão", rodada, shaAprov, shaConf),
+				"aprove apenas o SHA conferido ou valide e confira um novo contrato para o SHA atual",
+			)
+		}
 	}
-	return erroContrato("divergencia_modelo", msg, "encerre o pane divergente e registre conferência positiva antes de prosseguir")
+	if modelo != nil && strings.TrimSpace(*modelo) != "" && !strings.EqualFold(strings.TrimSpace(*modelo), modeloConf) {
+		return erroContrato(
+			"divergencia_modelo",
+			fmt.Sprintf("modelo %q na aprovação diverge do modelo %q conferido no contrato de revisão", *modelo, modeloConf),
+			"registre o modelo efetivamente conferido na rodada",
+		)
+	}
+	return nil
 }
 
 // verificarConferenciaReserva bloqueia a transição de status de uma reserva que possui contrato

@@ -3,6 +3,7 @@ package central_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/output"
@@ -242,7 +243,7 @@ func TestBloqueioRealAposDivergenciaNaCentral(t *testing.T) {
 		t.Fatalf("RegistrarDespacho: %v", err)
 	}
 
-	// Sem conferência ainda: renovar com status exec bloqueia com conferencia_pendente.
+	// Sem conferência ainda: renovar com status exec, done e aprovação bloqueiam com conferencia_pendente.
 	pane := "w1:p10"
 	statusExec := "exec"
 	if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
@@ -252,6 +253,38 @@ func TestBloqueioRealAposDivergenciaNaCentral(t *testing.T) {
 		StatusUS: &statusExec,
 	}); output.AsError(err).Code != "conferencia_pendente" {
 		t.Fatalf("esperava conferencia_pendente antes de conferir, veio %v", err)
+	}
+	if _, _, err := st.AtualizarStatus(ctx, &coord, u, central.MudancaStatus{Status: "done"}); output.AsError(err).Code != "conferencia_pendente" {
+		t.Fatalf("AtualizarStatus(done) sem conferência deveria falhar com conferencia_pendente, veio %v", err)
+	}
+	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+		Rodada:    1,
+		Resultado: "aprovada",
+		Achados:   &central.AchadosRevisao{},
+	}); output.AsError(err).Code != "conferencia_pendente" {
+		t.Fatalf("RegistrarRevisao(aprovada) sem conferência deveria falhar com conferencia_pendente, veio %v", err)
+	}
+
+	// Variante 1B: tentar vincular OUTRO contrato (Claude) na mesma reserva já vinculada a Gemini falha!
+	cClaude := c
+	cClaude.Escolhido = &central.ModeloContrato{
+		Alias:   "implementacao-fallback",
+		Harness: "claude",
+		Modelo:  "claude-sonnet-4",
+		Esforco: "medium",
+		Familia: "claude",
+	}
+	if _, err := st.RegistrarDespacho(ctx, &coord, resv.ID, cClaude, central.AlvoDespacho{}); output.AsError(err).Code != "contrato_ja_vinculado" {
+		t.Fatalf("trocar contrato na mesma reserva deveria falhar com contrato_ja_vinculado, veio %v", err)
+	}
+	// Tentar conferir passando o contrato trocado (Claude) contra a reserva de Gemini também falha!
+	if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, resv.ID, cClaude, central.IdentidadeObservada{
+		PaneID:  pane,
+		Harness: "claude",
+		Modelo:  "claude-sonnet-4",
+		Esforco: "medium",
+	}); output.AsError(err).Code != "contrato_divergente" {
+		t.Fatalf("conferência com contrato trocado deveria falhar com contrato_divergente, veio %v", err)
 	}
 
 	// Registrar conferência DIVERGENTE (claude-sonnet-4 em vez de gemini-4-neon-medium).
@@ -264,7 +297,16 @@ func TestBloqueioRealAposDivergenciaNaCentral(t *testing.T) {
 		t.Fatalf("esperava divergencia_modelo, veio %v", err)
 	}
 
-	// Após divergência: TODAS as transições de avanço devem ser bloqueadas!
+	// Variante 1A (Regressão R2): repetir RegistrarDespacho (revalidar) JAMAIS limpa a divergência!
+	ctrlReval, err := st.RegistrarDespacho(ctx, &coord, resv.ID, c, central.AlvoDespacho{})
+	if err != nil {
+		t.Fatalf("revalidar mesmo contrato deveria ser idempotente, veio %v", err)
+	}
+	if !ctrlReval.Divergencia || !ctrlReval.Conferido {
+		t.Fatalf("revalidar apagou divergência: %+v", ctrlReval)
+	}
+
+	// Após divergência (mesmo após retry de validação): TODAS as transições de avanço continuam bloqueadas!
 	if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
 		ID:       resv.ID,
 		Geracao:  resv.Geracao,
@@ -290,7 +332,7 @@ func TestBloqueioRealAposDivergenciaNaCentral(t *testing.T) {
 		t.Fatalf("AtualizarStatus(done) deveria bloquear após divergência, veio %v", err)
 	}
 
-	// Reconciliação: conferência positiva destrava as transições!
+	// Reconciliação: conferência positiva do contrato persistido destrava as transições!
 	if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, resv.ID, c, central.IdentidadeObservada{
 		PaneID:  pane,
 		Harness: "agy",
@@ -306,5 +348,94 @@ func TestBloqueioRealAposDivergenciaNaCentral(t *testing.T) {
 		StatusUS: &statusExec,
 	}); err != nil {
 		t.Fatalf("RenovarReserva após reconciliação falhou: %v", err)
+	}
+
+	// Variante 1C: após vincular pane w1:p10 na reserva, conferir outro pane falha!
+	if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, resv.ID, c, central.IdentidadeObservada{
+		PaneID:  "w1:p99",
+		Harness: "agy",
+		Modelo:  "gemini-4-neon-medium",
+		Esforco: "medium",
+	}); output.AsError(err).Code != "divergencia_modelo" {
+		t.Fatalf("pane diferente do vinculado na reserva deveria falhar com divergencia_modelo, veio %v", err)
+	}
+
+	// Variante 1D (Regressão R2): aprovação de revisão exige rodada e SHA conferidos no contrato de revisão!
+	time.Sleep(10 * time.Millisecond)
+	if _, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
+		ID:      resv.ID,
+		Geracao: resv.Geracao,
+		Motivo:  "pronta_revisao",
+		PaneVerificado: &central.PaneVerificado{
+			PaneID:       pane,
+			Status:       "done",
+			VerificadoEm: time.Now().UTC().Format(time.RFC3339Nano),
+			Geracao:      resv.Geracao,
+		},
+	}); err != nil {
+		t.Fatalf("LiberarReserva executor: %v", err)
+	}
+	resRev, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+		OndaID:           o.ID,
+		US:               &u,
+		Classe:           central.ClasseRevisor,
+		Papel:            "revisao",
+		ChaveIdempotente: "bloq-rev2",
+	})
+	if err != nil {
+		t.Fatalf("ReservarCapacidade revisor: %v", err)
+	}
+	famExec := "gemini"
+	sha1 := "1111111111111111111111111111111111111111"
+	sha2 := "2222222222222222222222222222222222222222"
+	cRev := c
+	cRev.Papel = "revisao"
+	cRev.Rodada = 2
+	cRev.SHA = sha2
+	cRev.ExecutorFamilia = &famExec
+	cRev.Escolhido = &central.ModeloContrato{
+		Alias:   "revisor-padrao",
+		Harness: "codex",
+		Modelo:  "gpt-6.3-astra-medium",
+		Esforco: "medium",
+		Familia: "gpt",
+	}
+	if _, err := st.RegistrarDespacho(ctx, &coord, resRev.ID, cRev, central.AlvoDespacho{}); err != nil {
+		t.Fatalf("RegistrarDespacho rev2: %v", err)
+	}
+	if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, resRev.ID, cRev, central.IdentidadeObservada{
+		PaneID:  "w1:p30",
+		Harness: "codex",
+		Modelo:  "gpt-6.3-astra-medium",
+		Esforco: "medium",
+	}); err != nil {
+		t.Fatalf("RegistrarConferenciaDespacho rev2: %v", err)
+	}
+	// Aprovar R2 com sha1 (SHA errado) deve falhar!
+	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+		Rodada:    2,
+		SHA:       &sha1,
+		Resultado: "aprovada",
+		Achados:   &central.AchadosRevisao{},
+	}); output.AsError(err).Code != "contrato_divergente" {
+		t.Fatalf("aprovação R2 no sha1 com contrato sha2 deveria falhar com contrato_divergente, veio %v", err)
+	}
+	// Aprovar R3 (rodada sem contrato conferido) deve falhar!
+	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+		Rodada:    3,
+		SHA:       &sha2,
+		Resultado: "aprovada",
+		Achados:   &central.AchadosRevisao{},
+	}); output.AsError(err).Code != "contrato_divergente" {
+		t.Fatalf("aprovação R3 sem contrato conferido deveria falhar com contrato_divergente, veio %v", err)
+	}
+	// Aprovar R2 no sha2 (SHA e rodada corretos) deve passar!
+	if _, err := st.RegistrarRevisao(ctx, &coord, u, central.NovaRevisao{
+		Rodada:    2,
+		SHA:       &sha2,
+		Resultado: "aprovada",
+		Achados:   &central.AchadosRevisao{},
+	}); err != nil {
+		t.Fatalf("aprovação R2 no sha2 deveria passar: %v", err)
 	}
 }
