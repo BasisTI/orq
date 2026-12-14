@@ -46,46 +46,44 @@ func TestCIMetadadosProdutorComutativoEConflito(t *testing.T) {
 }
 
 func TestCIMetadadosAppIDVersusSlug(t *testing.T) {
-	// Omissão e enriquecimento de app.id com app.slug estável nas duas ordens (S1 R17)
-	p1, c1 := MesclarProdutorCI("app:20|app_slug:build|suite:1020", "app_slug:build|suite:1020")
-	p2, c2 := MesclarProdutorCI("app_slug:build|suite:1020", "app:20|app_slug:build|suite:1020")
-	if c1 || c2 || p1 != "app:20|app_slug:build|suite:1020" || p2 != p1 {
-		t.Fatalf("omissão/enriquecimento de app.id com slug estável falhou: (%q,%v) vs (%q,%v)", p1, c1, p2, c2)
+	// app_slug é descartado na normalização; identidade depende apenas de app numérico e suite (R18)
+	if got := NormalizarProdutorCI("app:20|app_slug:build|suite:1020"); got != "app:20|suite:1020" {
+		t.Fatalf("app_slug deveria ser descartado: veio %q", got)
+	}
+	if got := NormalizarProdutorCI("app_slug:build|suite:1020"); got != "suite:1020" {
+		t.Fatalf("app_slug isolado deveria ser descartado: veio %q", got)
 	}
 
-	// Slug mutável com app.id estável: NÃO gera conflito
-	if _, conf := MesclarProdutorCI("app:20|app_slug:build|suite:1020", "app:20|app_slug:build-v2|suite:1020"); conf {
-		t.Fatalf("slug mutável com mesmo app.id não deveria gerar conflito")
+	// Omissão e enriquecimento de app.id nas duas ordens preservam app:20 sem conflito
+	p1, c1 := MesclarProdutorCI("app:20|suite:1020", "suite:1020")
+	p2, c2 := MesclarProdutorCI("suite:1020", "app:20|suite:1020")
+	if c1 || c2 || p1 != "app:20|suite:1020" || p2 != p1 {
+		t.Fatalf("omissão/enriquecimento de app.id falhou: (%q,%v) vs (%q,%v)", p1, c1, p2, c2)
 	}
 
-	// IDs divergentes com slug igual: DEVE gerar conflito
-	if p, conf := MesclarProdutorCI("app:20|app_slug:build", "app:30|app_slug:build|suite:1020"); !conf || p != "app:20|app_slug:build" {
-		t.Fatalf("IDs divergentes com slug igual deveriam marcar conflito sem incorporar suite: p=%q conf=%v", p, conf)
+	// IDs divergentes (mesmo com slug igual descartado): DEVE gerar conflito sem incorporar suite
+	if p, conf := MesclarProdutorCI("app:20|app_slug:build", "app:30|app_slug:build|suite:1020"); !conf || p != "app:20" {
+		t.Fatalf("IDs divergentes deveriam marcar conflito sem incorporar suite: p=%q conf=%v", p, conf)
 	}
 
-	// Sem app.id e slugs divergentes: DEVE gerar conflito
-	if _, conf := MesclarProdutorCI("app_slug:build|suite:1020", "app_slug:outro|suite:1020"); !conf {
-		t.Fatalf("slugs divergentes sem app.id deveriam marcar conflito")
-	}
-
-	// ProdutoresSubstituiveisCI: exige app.id quando há app_slug, permite slug mutável/omitido com mesmo app.id
+	// ProdutoresSubstituiveisCI: exige igualdade canônica (app numérico e suite), sem inferir com ID ausente
 	if !ProdutoresSubstituiveisCI("app:20|app_slug:build|suite:1020", "app:20|app_slug:build-v2|suite:1020") {
-		t.Fatalf("mesmo app.id com slug mutável deveria permitir substituição")
+		t.Fatalf("mesmo app.id e suite com slug diferente deveria permitir substituição")
 	}
 	if !ProdutoresSubstituiveisCI("app:20|app_slug:build|suite:1020", "app:20|suite:1020") {
-		t.Fatalf("mesmo app.id com slug omitido deveria permitir substituição")
+		t.Fatalf("mesmo app.id e suite com slug omitido deveria permitir substituição")
 	}
-	if ProdutoresSubstituiveisCI("app:20|app_slug:build|suite:1020", "app:30|app_slug:build|suite:1020") {
-		t.Fatalf("app.id divergente com slug igual nunca pode substituir")
+	if ProdutoresSubstituiveisCI("app:20|suite:1020", "app:30|suite:1020") {
+		t.Fatalf("app.id divergente nunca pode substituir")
 	}
-	if ProdutoresSubstituiveisCI("app:20|app_slug:build|suite:1020", "app_slug:build|suite:1020") {
-		t.Fatalf("slug sem app.id no novo não pode ser prova suficiente de substituição")
+	if ProdutoresSubstituiveisCI("app:20|suite:1020", "suite:1020") {
+		t.Fatalf("ausência de app.id no novo não pode provar substituição de app:20")
 	}
-	if ProdutoresSubstituiveisCI("app_slug:build|suite:1020", "app_slug:build|suite:1020") {
-		t.Fatalf("slug sem app.id em ambos não pode ser prova suficiente de substituição")
+	if ProdutoresSubstituiveisCI("suite:1020", "app:20|suite:1020") {
+		t.Fatalf("ausência de app.id no anterior não pode provar substituição")
 	}
 	if !ProdutoresSubstituiveisCI("", "") || !ProdutoresSubstituiveisCI("suite:1020", "suite:1020") {
-		t.Fatalf("sem id/slug deve manter compatibilidade canônica por suite")
+		t.Fatalf("sem app.id em ambos deve manter compatibilidade canônica por suite")
 	}
 }
 

@@ -93,17 +93,14 @@ type JobCI struct {
 	FinishedAt    *string
 }
 
-// ProdutorJob devolve a identidade estruturada do produtor/suite do check-run (sem misturar o
-// nome literal do job nem o external_id volátil). Mantém app.id (`app:<id>`) e app.slug
-// (`app_slug:<slug>`) como componentes distintos para não comparar ID numérico a slug (S1 R17).
+// ProdutorJob devolve a identidade estruturada do produtor/suite do check-run (sem misturar
+// nome literal, external_id volátil nem app.slug, que é apenas apresentação mutável e opcional
+// descartada na origem). Depende estritamente de app.id numérico e check_suite.id (R18).
 // No GitLab ou sem metadados, devolve "".
 func ProdutorJob(j JobCI) string {
 	var partes []string
 	if j.AppID > 0 {
 		partes = append(partes, fmt.Sprintf("app:%d", j.AppID))
-	}
-	if slug := strings.ToLower(strings.TrimSpace(j.AppSlug)); slug != "" {
-		partes = append(partes, "app_slug:"+slug)
 	}
 	if j.SuiteID > 0 {
 		partes = append(partes, fmt.Sprintf("suite:%d", j.SuiteID))
