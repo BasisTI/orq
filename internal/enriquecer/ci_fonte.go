@@ -157,14 +157,16 @@ var (
 	reHTTPStatus     = regexp.MustCompile(`(?i)\bHTTP\s+([1-5][0-9]{2})\b|\b([45][0-9]{2})\s+(Unauthorized|Forbidden|Not\s+Found|Internal\s+Server\s+Error|Bad\s+Gateway|Service\s+Unavailable)\b`)
 	reANSI           = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)`)
 	reComandoEco     = regexp.MustCompile(`^(\$\s|\+\s)`)
-	reAnaliseNegGlob = regexp.MustCompile(`(?i)(\b0\s+target(\(s\)|s)?\s+analisad|\ban[aá]lise\s+(ignorada|desabilitada|desativada|pulada|skip)|\b(ignorando|pulando|desabilitando|desativando)\s+[^\n]*an[aá]lise|\banalysis\s+(skipped|ignored|disabled)|\b(skipping|ignoring)\s+[^\n]*(analysis|sonar|quality|check-quality)|\bsonar(qube)?\s*[:=-]?\s*(desativad[oa]|desabilitad[oa]|ignorad[oa]|skipped|disabled)|\bquality\s+gate(\s+status)?\s*[:=]?\s*(skipped|disabled|desativad[oa]|desabilitad[oa])|\bcheck-quality\s*[:=-]?[^\n]*\b(ignorad[oa]|desabilitad[oa]|desativad[oa]|skipped|disabled)\b|\bsem\s+an[aá]lise\b)`)
-	reLinhaNeg       = regexp.MustCompile(`(?i)(desativad[oa]|desabilitad[oa]|disabled|ignorad[oa]|puland[oa]|not\s+configured|n[aã]o\s+configurad[oa]|no\s+tests|nenhum\s+teste|\b0\s+tests?\s+run\b|tests\s+run:\s*0\b|\bskipped\b)`)
+	reAnaliseNegGlob = regexp.MustCompile(`(?i)(\[quality\]\s*falhou:|quality\s+gate\s+failed|\b0\s+target(\(s\)|s)?\s+analisad|\ban[aá]lise\b[^\n]*\b(ignorada|desabilitada|desativada|pulada|skip(ped)?)\b|\b(ignorando|pulando|desabilitando|desativando)\b[^\n]*\ban[aá]lise\b|\banalysis\b[^\n]*\b(skipped|ignored|disabled)\b|\b(skipping|ignoring)\b[^\n]*\b(analysis|sonar|quality|check-quality)\b|\bsonar(qube|scanner)?\b[^\n]*\b(desativad[oa]|desabilitad[oa]|ignorad[oa]|skipped|disabled)\b|\bquality\s+gate\b[^\n]*\b(skipped|disabled|desativad[oa]|desabilitad[oa]|failed|error)\b|\bcheck-quality\b[^\n]*\b(ignorad[oa]|desabilitad[oa]|desativad[oa]|skipped|disabled|failed)\b|\bsem\s+an[aá]lise\b)`)
+	reLinhaNeg       = regexp.MustCompile(`(?i)(desativad[oa]|desabilitad[oa]|disabled|ignorad[oa]|puland[oa]|not\s+configured|n[aã]o\s+configurad[oa]|no\s+tests|nenhum\s+teste|\b0\s+tests?\s+run\b|tests\s+run:\s*0\b|\bskipped\b|\bfailed\b)`)
+	reTargetsAnuncio = regexp.MustCompile(`Targets para quality check:\s*\[([^\]]*)\]`)
+	reQualityOK      = regexp.MustCompile(`\[Quality\]\s+OK:\s*(\S+)`)
 	reMavenTestsRun  = regexp.MustCompile(`(?i)\btests\s+run:\s*([0-9]+)`)
 	reMavenFailures  = regexp.MustCompile(`(?i)\bfailures:\s*([0-9]+)`)
 	reMavenErrors    = regexp.MustCompile(`(?i)\berrors:\s*([0-9]+)`)
 	reMavenSkipped   = regexp.MustCompile(`(?i)\bskipped:\s*([0-9]+)`)
-	reEvidenciaCI    = regexp.MustCompile(`(?i)(analisando\s+target\s+\S+|\b[1-9][0-9]*\s+target(\(s\)|s)?\s+analisad[oa]s?\b|check-quality:\s*(ok|aprovad[oa]|conclu[ií]d[oa]|passed)\b|analysis\s+successful|info:\s*analysis\s+total\s+time:|quality\s+gate(\s+status)?\s*[:=]\s*(ok|passed|aprovad[oa])\b|test\s+suites:\s*[1-9][0-9]*\s+passed|\b[1-9][0-9]*\s+passed\b)`)
-	reEvidenciaGo    = regexp.MustCompile(`^(---\s*PASS:\s+|ok\s+\S+\s+([0-9]+\.[0-9]+s|\(cached\)))`)
+	reEvidenciaTerm  = regexp.MustCompile(`(?i)(analysis\s+successful|info:\s*analysis\s+total\s+time:|quality\s+gate(\s+status)?\s*[:=]\s*(ok|passed|aprovad[oa])\b|test\s+suites:\s*[1-9][0-9]*\s+passed|\b[1-9][0-9]*\s+passed\b)`)
+	reEvidenciaGo    = regexp.MustCompile(`^(---\s*PASS:\s+\S+|ok\s+\S+\s+([0-9]+\.[0-9]+s|\(cached\)))`)
 	reRunnerLine     = regexp.MustCompile(`(?i)^(running\s+with\s+gitlab-runner|preparing\s+the\s+.*executor|preparing\s+environment|getting\s+source\s+from\s+git|executing\s+"step_script"|restoring\s+cache|saving\s+cache|uploading\s+artifacts|cleaning\s+up\s+project\s+directory|job\s+succeeded|section_start:|section_end:|using\s+docker\s+executor|pulling\s+docker\s+image|authenticated\s+with\s+image\s+registry|skipping\s+git\s+submodules|checking\s+out\s+[0-9a-f]+|fetching\s+changes)`)
 	reLinkNext       = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
 )
@@ -306,6 +308,49 @@ func AnalisarTraceCheckQuality(trace string) (estado string, evidencia string, e
 		linhasUteis = append(linhasUteis, l)
 	}
 
+	// Template 1 — Daggerverse orchestrator:
+	// Anúncio `🎯 Targets para quality check: [t1 t2 ...]` exige cobertura de TODOS os alvos
+	// anunciados com linha terminal `✅ [Quality] OK: <alvo>`. Anúncio ou `Verificando:` sozinho nunca vale.
+	var anunciados []string
+	teveAnuncio := false
+	concluidos := map[string]bool{}
+	primeiraOK := ""
+	for _, l := range linhasUteis {
+		if m := reTargetsAnuncio.FindStringSubmatch(l); len(m) == 2 {
+			teveAnuncio = true
+			anunciados = append(anunciados, strings.Fields(strings.TrimSpace(m[1]))...)
+		}
+		if m := reQualityOK.FindStringSubmatch(l); len(m) == 2 {
+			concluidos[m[1]] = true
+			if primeiraOK == "" {
+				primeiraOK = l
+			}
+		}
+	}
+	if teveAnuncio {
+		if len(anunciados) == 0 {
+			return central.EstadoAceiteInconclusivo, "", &ErroHTTPCI{
+				Contexto: "trace de check-quality",
+				Codigo:   ErrRespostaInvalida,
+				Mensagem: "trace anunciou lista vazia de targets para quality check",
+			}
+		}
+		for _, alvo := range anunciados {
+			if !concluidos[alvo] {
+				return central.EstadoAceiteInconclusivo, "", &ErroHTTPCI{
+					Contexto: "trace de check-quality",
+					Codigo:   ErrRespostaInvalida,
+					Mensagem: fmt.Sprintf("trace sem conclusão terminal [Quality] OK para o target anunciado %q", alvo),
+				}
+			}
+		}
+		return central.EstadoAceiteAceita, resumir([]byte(primeiraOK)), nil
+	}
+	if primeiraOK != "" {
+		return central.EstadoAceiteAceita, resumir([]byte(primeiraOK)), nil
+	}
+
+	// Templates 2, 3 e 4 — Conclusão terminal positiva de SonarQube, Maven Surefire/Failsafe, Go, Jest/Vitest/Pytest.
 	for _, l := range linhasUteis {
 		if mavenTestsRunPositivo(l) {
 			return central.EstadoAceiteAceita, resumir([]byte(l)), nil
@@ -313,14 +358,14 @@ func AnalisarTraceCheckQuality(trace string) (estado string, evidencia string, e
 		if reLinhaNeg.MatchString(l) {
 			continue
 		}
-		if reEvidenciaCI.MatchString(l) || reEvidenciaGo.MatchString(l) {
+		if reEvidenciaTerm.MatchString(l) || reEvidenciaGo.MatchString(l) {
 			return central.EstadoAceiteAceita, resumir([]byte(l)), nil
 		}
 	}
 	return central.EstadoAceiteInconclusivo, "", &ErroHTTPCI{
 		Contexto: "trace de check-quality",
 		Codigo:   ErrRespostaInvalida,
-		Mensagem: "trace de check-quality sem evidência de análise além do rodapé do runner",
+		Mensagem: "trace de check-quality sem evidência terminal de análise além do rodapé do runner",
 	}
 }
 
@@ -417,6 +462,7 @@ func parseJobsGitLabPaginado(raw []byte) ([]JobCI, error) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(limpo))
 	var out []JobCI
+	vistosID := map[int64]bool{}
 	paginas := 0
 	for {
 		var pagina []rawJob
@@ -442,6 +488,14 @@ func parseJobsGitLabPaginado(raw []byte) ([]JobCI, error) {
 					Mensagem: "job incompleto na resposta (falta id, name, status ou allow_failure)",
 				}
 			}
+			if vistosID[*j.ID] {
+				return nil, &ErroHTTPCI{
+					Contexto: "leitura de jobs da pipeline",
+					Codigo:   ErrRespostaInvalida,
+					Mensagem: fmt.Sprintf("sobreposição/duplicação do job #%d entre páginas", *j.ID),
+				}
+			}
+			vistosID[*j.ID] = true
 			reason := ""
 			if j.FailureReason != nil {
 				reason = strings.TrimSpace(*j.FailureReason)
@@ -816,6 +870,7 @@ func (l *LeitorCIHTTP) LerJobs(ctx context.Context, alvo AlvoCI, pipelineID int6
 	}
 	contexto := fmt.Sprintf("leitura de jobs da pipeline #%d", pipelineID)
 	var todos []JobCI
+	vistosID := map[int64]bool{}
 	page := "1"
 	for {
 		u := fmt.Sprintf("%s/api/v4/projects/%s/pipelines/%d/jobs?per_page=100&include_retried=true&page=%s",
@@ -828,7 +883,17 @@ func (l *LeitorCIHTTP) LerJobs(ctx context.Context, alvo AlvoCI, pipelineID int6
 		if err != nil {
 			return nil, err
 		}
-		todos = append(todos, lote...)
+		for _, j := range lote {
+			if vistosID[j.ID] {
+				return nil, &ErroHTTPCI{
+					Contexto: contexto,
+					Codigo:   ErrRespostaInvalida,
+					Mensagem: fmt.Sprintf("sobreposição/duplicação do job #%d entre páginas", j.ID),
+				}
+			}
+			vistosID[j.ID] = true
+			todos = append(todos, j)
+		}
 		next := strings.TrimSpace(hdr.Get("X-Next-Page"))
 		if next == "" || next == page {
 			break

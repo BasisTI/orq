@@ -800,9 +800,18 @@ func (o *ObservadorCI) entregarAvisosPendentes(ctx context.Context, confirmados 
 			// Erro de acesso (ex.: HTTP 401/403) ou alvo não confirmado neste ciclo: suspende reenvio (S2).
 			continue
 		}
-		if av.Sinal.SHA != est.sha || av.Sinal.PipelineID != est.pipelineID {
-			// Evidência positiva de push ou nova pipeline: invalida definitivamente sem entregar.
-			_ = o.St.RegistrarFalhaAvisoCI(ctx, av.Sinal.ID, av.Assinante, central.PrefixoMotivoSuperado+" sha ou pipeline substituída")
+		if av.Sinal.SHA != est.sha {
+			// Evidência positiva de push (novo SHA): invalida definitivamente sem entregar.
+			_ = o.St.RegistrarFalhaAvisoCI(ctx, av.Sinal.ID, av.Assinante, central.PrefixoMotivoSuperado+" sha substituído")
+			continue
+		}
+		if est.pipelineID == 0 {
+			// Mesmo SHA mas MR parcial sem head_pipeline confirmada: suspende e NÃO cancela (S1).
+			continue
+		}
+		if av.Sinal.PipelineID != est.pipelineID {
+			// Evidência positiva de nova pipeline real para o mesmo SHA: invalida definitivamente.
+			_ = o.St.RegistrarFalhaAvisoCI(ctx, av.Sinal.ID, av.Assinante, central.PrefixoMotivoSuperado+" pipeline substituída")
 			continue
 		}
 		if jid, ok := est.falhasConfirmadas[av.Sinal.Job]; ok && jid == av.Sinal.JobID {

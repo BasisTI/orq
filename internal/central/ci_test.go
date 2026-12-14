@@ -196,7 +196,7 @@ func TestCIObservacaoAssinantesReconciliacaoEMetricas(t *testing.T) {
 		PipelineStatus:        "success",
 		EstadoAceite:          central.EstadoAceiteAceita,
 		CheckQualityStatus:    "success",
-		CheckQualityEvidencia: "Analisando target app",
+		CheckQualityEvidencia: "✅ [Quality] OK: app",
 		PipelineCriadaEm:      &criadaB,
 		PipelineIniciadaEm:    &iniciadaB,
 		PipelineFinalizadaEm:  &finalizadaB,
@@ -469,5 +469,62 @@ func TestCISinalSemHistoricoEDuracaoTerminalS4S5(t *testing.T) {
 	}
 	if obsTerm.DuracaoTotalS == nil || *obsTerm.DuracaoTotalS != 60 {
 		t.Fatalf("duracao_total_s = %v, quer 60", obsTerm.DuracaoTotalS)
+	}
+}
+
+// Regressão S4 (R4): ausência de identificação de máquina (m == 0) não permite consumir entrega
+// pertencente a uma máquina específica do mesmo usuário.
+func TestCIMaquinaAusenteNaoConsomeOutraMaquinaS4(t *testing.T) {
+	ctx := context.Background()
+	st, err := central.Open(ctx, pgteste.Novo(t))
+	if err != nil {
+		t.Fatalf("central.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	uAna, err := st.GarantirUsuario(ctx, "ana", "Ana")
+	if err != nil {
+		t.Fatalf("GarantirUsuario: %v", err)
+	}
+	ctxAnaSemMaq := central.ComUsuario(ctx, uAna)
+	ctxAnaMaqA := central.ComMaquina(ctxAnaSemMaq, central.MaquinaLocal{Chave: "maq-a-12345678", Hostname: "A"})
+	ctxAnaMaqB := central.ComMaquina(ctxAnaSemMaq, central.MaquinaLocal{Chave: "maq-b-12345678", Hostname: "B"})
+
+	mrURL := "https://gitlab.example/basis/app/-/merge_requests/88"
+	sha := "aaaa8888aaaa8888aaaa8888aaaa8888aaaa8888"
+
+	if _, err := st.AssinarCI(ctxAnaMaqA, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "coord-a"}); err != nil {
+		t.Fatalf("AssinarCI maqA: %v", err)
+	}
+	if _, err := st.AssinarCI(ctxAnaMaqB, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "coord-b"}); err != nil {
+		t.Fatalf("AssinarCI maqB: %v", err)
+	}
+	motivo := "script_failure"
+	sigA, criado, err := st.RegistrarSinalCI(ctxAnaMaqA, central.SinalCI{
+		MRURL: mrURL, PipelineID: 880, PipelineStatus: "running", PipelineSource: "merge_request_event",
+		SHA: sha, Job: "unit", JobID: 501, Tentativa: 1, Status: "failed", FailureReason: &motivo,
+	})
+	if err != nil || !criado {
+		t.Fatalf("RegistrarSinalCI maqA: criado=%v err=%v", criado, err)
+	}
+
+	// Máquina B não pode confirmar entrega de A.
+	if err := st.MarcarAvisoCIEntregue(ctxAnaMaqB, sigA.ID, "coord-a"); err == nil {
+		t.Fatal("máquina B não deveria confirmar entrega da máquina A")
+	}
+	// Mesmo usuário SEM máquina no contexto (m == 0) também NÃO pode confirmar entrega da máquina A!
+	if err := st.MarcarAvisoCIEntregue(ctxAnaSemMaq, sigA.ID, "coord-a"); err == nil {
+		t.Fatal("S4: usuário sem máquina no contexto não deveria consumir entrega da máquina A")
+	}
+	if err := st.RegistrarFalhaAvisoCI(ctxAnaSemMaq, sigA.ID, "coord-a", "superado: indevido"); err == nil {
+		t.Fatal("S4: usuário sem máquina no contexto não deveria alterar/cancelar entrega da máquina A")
+	}
+	pendentesA, err := st.AvisosCIPendentes(ctxAnaMaqA)
+	if err != nil || len(pendentesA) != 1 {
+		t.Fatalf("S4: pendentes da máquina A deveriam continuar em 1, veio %d err=%v", len(pendentesA), err)
+	}
+	// Somente a própria máquina A consegue confirmar.
+	if err := st.MarcarAvisoCIEntregue(ctxAnaMaqA, sigA.ID, "coord-a"); err != nil {
+		t.Fatalf("máquina A deveria confirmar própria entrega: %v", err)
 	}
 }

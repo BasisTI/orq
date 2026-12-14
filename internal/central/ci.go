@@ -397,7 +397,7 @@ func autorizarEntregaCI(ctx context.Context, tx *tx, sinalID int64, assinante st
 		}
 		return naoEncontrado(fmt.Sprintf("entrega de aviso CI %d/%s não encontrada", sinalID, assinante), "")
 	}
-	if m != 0 && maqID != m {
+	if maqID != m {
 		return naoEncontrado(fmt.Sprintf("entrega de aviso CI %d/%s pertence a outra máquina", sinalID, assinante), "")
 	}
 	return nil

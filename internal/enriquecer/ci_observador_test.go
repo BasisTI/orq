@@ -270,7 +270,7 @@ func TestObservadorCICenariosRessalvas96(t *testing.T) {
 		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "c1"})
 
 		logSemAnalise := "Running with gitlab-runner\nNenhuma mudança detectada\n" + strings.Repeat("cleanup line\n", 20000) + "Job succeeded\n"
-		logComAnalise := "Running with gitlab-runner\nAnalisando target app (maven)\n" + strings.Repeat("mvn test ok\n", 20000) + "Job succeeded\n"
+		logComAnalise := "Running with gitlab-runner\n🎯 Targets para quality check: [app]\n🔍 [Quality] Verificando: app\n" + strings.Repeat("mvn test ok\n", 20000) + "✅ [Quality] OK: app\nJob succeeded\n"
 
 		curSHA := shaA
 		curPID := int64(401)
@@ -461,8 +461,8 @@ func TestObservadorCICenariosRessalvas96(t *testing.T) {
 			trace string
 		}{
 			{
-				nome:  "orchestrator-analisando-target",
-				trace: "Running with gitlab-runner\n\x1b[32;1m$ dagger call check-quality --base-branch origin/develop\x1b[0;m\nAnalisando target app\nJob succeeded\n",
+				nome:  "daggerverse-targets-cobertos",
+				trace: "Running with gitlab-runner\n\x1b[32;1m$ dagger call check-quality --base-branch origin/develop\x1b[0;m\n🎯 Targets para quality check: [app api]\n🔍 [Quality] Verificando: app\n✅ [Quality] OK: app\n🔍 [Quality] Verificando: api\n✅ [Quality] OK: api\nJob succeeded\n",
 			},
 			{
 				nome:  "sonar-analysis-successful",
@@ -484,7 +484,7 @@ func TestObservadorCICenariosRessalvas96(t *testing.T) {
 			}
 		}
 
-		// Regressão B2: 0 targets, análise ignorada + BUILD SUCCESS, análise ignorada + OK SonarQube.
+		// Regressão B1/B2 (R2-R4): início sozinho nunca vale; cobertura parcial/vazia de alvos; contradições.
 		falsosB2 := []struct {
 			nome  string
 			trace string
@@ -493,9 +493,16 @@ func TestObservadorCICenariosRessalvas96(t *testing.T) {
 			{"ignorada-e-build-success", "Running with gitlab-runner\nAnálise ignorada por configuração\n[INFO] BUILD SUCCESS\nJob succeeded\n"},
 			{"ignorada-e-ok-sonarqube", "Running with gitlab-runner\nAnálise ignorada\nOK SonarQube\nJob succeeded\n"},
 			{"build-success-generico-isolado", "Running with gitlab-runner\n[INFO] BUILD SUCCESS\nJob succeeded\n"},
-			// Regressão B2 (R3): contraditórios/pulados após início de análise e todos os testes pulados.
+			{"analisando-sozinho-inicio", "Running with gitlab-runner\nAnalisando target app\nJob succeeded\n"},
+			{"analisando-e-analise-dois-pontos-ignorada", "Running with gitlab-runner\nAnalisando target app\nAnálise: ignorada\nJob succeeded\n"},
+			{"analisando-e-analise-foi-ignorada", "Running with gitlab-runner\nAnalisando target app\nAnálise foi ignorada por configuração\nJob succeeded\n"},
+			{"analisando-e-sonarscanner-skipped", "Running with gitlab-runner\nAnalisando target app\nSonarScanner skipped\nJob succeeded\n"},
 			{"analisando-e-analysis-skipped", "Running with gitlab-runner\nAnalisando target app\nAnalysis skipped\nJob succeeded\n"},
 			{"analisando-e-ignorando-analise", "Running with gitlab-runner\nAnalisando target app\nIgnorando análise por configuração\nJob succeeded\n"},
+			{"daggerverse-so-inicio-verificando", "Running with gitlab-runner\n🎯 Targets para quality check: [app]\n🔍 [Quality] Verificando: app\nJob succeeded\n"},
+			{"daggerverse-cobertura-parcial", "Running with gitlab-runner\n🎯 Targets para quality check: [app api]\n🔍 [Quality] Verificando: app\n✅ [Quality] OK: app\nJob succeeded\n"},
+			{"daggerverse-lista-vazia", "Running with gitlab-runner\n🎯 Targets para quality check: []\nJob succeeded\n"},
+			{"daggerverse-com-falhou", "Running with gitlab-runner\n🎯 Targets para quality check: [app]\n✅ [Quality] OK: app\n❌ [Quality] Falhou: app: erro\nJob succeeded\n"},
 			{"check-quality-ok-skipped", "Running with gitlab-runner\ncheck-quality: OK (skipped)\nJob succeeded\n"},
 			{"maven-todos-skipped", "Running with gitlab-runner\nTests run: 3, Failures: 0, Errors: 0, Skipped: 3\nJob succeeded\n"},
 		}
@@ -534,7 +541,7 @@ func TestObservadorCIRegressoesR2(t *testing.T) {
 					{"id":502,"name":"check-quality","status":"success","allow_failure":false,"retried":false}
 				]`))
 			case strings.Contains(r.URL.Path, "/jobs/501/trace"):
-				w.Write([]byte("Running with gitlab-runner\nAnalisando target app\nJob succeeded\n"))
+				w.Write([]byte("Running with gitlab-runner\n🎯 Targets para quality check: [app]\n✅ [Quality] OK: app\nJob succeeded\n"))
 			case strings.Contains(r.URL.Path, "/jobs/502/trace"):
 				w.Write([]byte("Running with gitlab-runner\nNenhuma mudança detectada\nJob succeeded\n"))
 			}
@@ -1034,6 +1041,114 @@ fi
 		met, _ := st.ConsultarMetricasCI(ctx, central.FiltroMetricasCI{MRIID: 42})
 		if len(met.Observacoes) != 1 || met.Observacoes[0].EstadoAceite != central.EstadoAceitePendente || met.Observacoes[0].DuracaoTotalS != nil {
 			t.Fatalf("S3: deveria ficar pendente sem duração terminal, veio %+v", met.Observacoes)
+		}
+	})
+}
+
+// Regressões R4:
+// - S1: MR parcial (mesmo SHA sem head_pipeline) suspende e NÃO cancela aviso válido; retoma depois.
+// - S3: sobreposição de páginas no GitLab (mesmo job_id em X-Next-Page) falha fechado sem criar tentativa 2 falsa.
+func TestObservadorCIRegressoesR4(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("S1-mr-parcial-mesmo-sha-suspende-e-retoma-sem-cancelar", func(t *testing.T) {
+		st := abrirStoreCI(t)
+		mrURL := "https://gitlab.example/basis/app/-/merge_requests/50"
+		sha := "aaaa5050aaaa5050aaaa5050aaaa5050aaaa5050"
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "c1"})
+
+		var mu sync.Mutex
+		mrParcial := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			parcial := mrParcial
+			mu.Unlock()
+			switch {
+			case strings.Contains(r.URL.Path, "/merge_requests/50"):
+				if parcial {
+					// MR parcial com mesmo SHA e sem head_pipeline!
+					fmt.Fprintf(w, `{"iid":50,"sha":"%s","web_url":"%s"}`, sha, mrURL)
+					return
+				}
+				fmt.Fprintf(w, `{"iid":50,"sha":"%s","web_url":"%s","head_pipeline":{"id":200,"sha":"%s","status":"running","source":"merge_request_event"}}`, sha, mrURL, sha)
+			case strings.Contains(r.URL.Path, "/pipelines/200/jobs"):
+				w.Write([]byte(`[{"id":501,"name":"unit","status":"failed","allow_failure":false,"failure_reason":"script_failure","retried":false}]`))
+			}
+		}))
+		defer srv.Close()
+
+		// Ciclo 1: destino ocupado -> grava 501 pendente.
+		obs1 := &enriquecer.ObservadorCI{
+			St:       st,
+			Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+			Entregar: func(context.Context, central.AvisoCI) error { return fmt.Errorf("ocupado") },
+		}
+		_ = obs1.Ciclo(ctx)
+
+		// Ciclo 2: MR parcial (mesmo SHA, sem head_pipeline) -> suspende sem cancelar!
+		mu.Lock()
+		mrParcial = true
+		mu.Unlock()
+		var entregues int
+		obs2 := &enriquecer.ObservadorCI{
+			St:       st,
+			Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+			Entregar: func(context.Context, central.AvisoCI) error { entregues++; return nil },
+		}
+		if err := obs2.Ciclo(ctx); err != nil {
+			t.Fatalf("Ciclo 2 parcial: %v", err)
+		}
+		if entregues != 0 {
+			t.Fatalf("S1: ciclo 2 parcial deveria suspender, entregou %d", entregues)
+		}
+
+		// Ciclo 3: pipeline 200 volta confirmada e destino livre -> entrega exatamente 1 vez!
+		mu.Lock()
+		mrParcial = false
+		mu.Unlock()
+		if err := obs2.Ciclo(ctx); err != nil {
+			t.Fatalf("Ciclo 3 recuperado: %v", err)
+		}
+		if entregues != 1 {
+			t.Fatalf("S1: ciclo 3 deveria retomar e entregar 1 vez, entregou %d", entregues)
+		}
+	})
+
+	t.Run("S3-gitlab-sobreposicao-paginas-nao-cria-tentativa-2", func(t *testing.T) {
+		st := abrirStoreCI(t)
+		mrURL := "https://gitlab.example/basis/app/-/merge_requests/51"
+		sha := "bbbb5151bbbb5151bbbb5151bbbb5151bbbb5151"
+		_, _ = st.AssinarCI(ctx, nil, central.AssinaturaCI{MRURL: mrURL, Assinante: "c1"})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.Contains(r.URL.Path, "/merge_requests/51"):
+				fmt.Fprintf(w, `{"iid":51,"sha":"%s","web_url":"%s","head_pipeline":{"id":510,"sha":"%s","status":"running","source":"merge_request_event"}}`, sha, mrURL, sha)
+			case strings.Contains(r.URL.Path, "/pipelines/510/jobs"):
+				if r.URL.Query().Get("page") == "1" {
+					w.Header().Set("X-Next-Page", "2")
+				}
+				// Ambas as páginas devolvem o mesmo job id=501!
+				w.Write([]byte(`[{"id":501,"name":"unit","status":"failed","allow_failure":false,"failure_reason":"script_failure","retried":false}]`))
+			}
+		}))
+		defer srv.Close()
+
+		var avisos int
+		obs := &enriquecer.ObservadorCI{
+			St:       st,
+			Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+			Entregar: func(context.Context, central.AvisoCI) error { avisos++; return nil },
+		}
+		if err := obs.Ciclo(ctx); err == nil {
+			t.Fatal("S3: sobreposição de páginas GitLab deveria falhar fechado")
+		}
+		if avisos != 0 {
+			t.Fatalf("S3: sobreposição não deveria emitir aviso, emitiu %d", avisos)
+		}
+		sinais, _ := st.ListarSinaisCI(ctx, central.FiltroSinaisCI{MRIID: 51})
+		if len(sinais) != 0 {
+			t.Fatalf("S3: não deveria gravar sinal com tentativa falsa: %+v", sinais)
 		}
 	})
 }
