@@ -2,8 +2,11 @@ package central
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode"
@@ -74,7 +77,7 @@ type NovoAchadoRevisao struct {
 	Evidencia   *string `json:"evidencia,omitempty"`
 }
 
-// PRAprovada registra a aprovação de uma PR específica em um SHA específico.
+// PRAprovada registra a aprovação vigente de uma PR específica em um SHA e versão específicos.
 type PRAprovada struct {
 	ID         int64   `json:"id"`
 	Projeto    string  `json:"projeto"`
@@ -85,6 +88,7 @@ type PRAprovada struct {
 	PRURL      string  `json:"pr_url"`
 	SHA        string  `json:"sha"`
 	Rodada     int     `json:"rodada"`
+	Versao     int     `json:"versao"`
 	Modelo     *string `json:"modelo,omitempty"`
 	AprovadaEm string  `json:"aprovada_em"`
 }
@@ -93,41 +97,46 @@ type PRAprovada struct {
 type AprovacaoPR struct {
 	Ciclo  *int    `json:"ciclo,omitempty"`
 	Rodada int     `json:"rodada"`
+	Versao *int    `json:"versao,omitempty"`
 	PRURL  string  `json:"pr_url"`
 	SHA    string  `json:"sha"`
 	Modelo *string `json:"modelo,omitempty"`
 }
 
-// RevisaoClasseDecisao registra a única decisão humana aberta/resolvida quando uma classe
-// atinge a 3ª ocorrência numa PR/ciclo.
+// RevisaoClasseDecisao registra um episódio imutável de escalada/decisão humana quando uma classe
+// atinge a 3ª ocorrência numa PR/ciclo (cada nova escalada recebe sequência e código únicos).
 type RevisaoClasseDecisao struct {
-	ID             int64   `json:"id"`
-	Projeto        string  `json:"projeto"`
-	Ref            int     `json:"ref"`
-	US             string  `json:"us"`
-	OndaID         int64   `json:"onda_id"`
-	Ciclo          int     `json:"ciclo"`
-	PRURL          string  `json:"pr_url"`
-	ClasseCausa    string  `json:"classe_causa"`
-	PrimeiraRodada int     `json:"primeira_rodada"`
-	PrimeiraEm     string  `json:"primeira_em"`
-	EscaladaRodada *int    `json:"escalada_rodada,omitempty"`
-	EscaladaEm     *string `json:"escalada_em,omitempty"`
-	PendenciaChave *string `json:"pendencia_chave,omitempty"`
-	Alternativas   *string `json:"alternativas,omitempty"`
-	Evidencias     *string `json:"evidencias,omitempty"`
-	Status         string  `json:"status"`
-	RodadaDecisao  *int    `json:"rodada_decisao,omitempty"`
-	DecisaoEm      *string `json:"decisao_em,omitempty"`
-	CriadaEm       string  `json:"criada_em"`
-	AtualizadaEm   string  `json:"atualizada_em"`
+	ID              int64   `json:"id"`
+	Projeto         string  `json:"projeto"`
+	Ref             int     `json:"ref"`
+	US              string  `json:"us"`
+	OndaID          int64   `json:"onda_id"`
+	Ciclo           int     `json:"ciclo"`
+	PRURL           string  `json:"pr_url"`
+	ClasseCausa     string  `json:"classe_causa"`
+	Sequencia       int     `json:"sequencia"`
+	EscaladaCodigo  string  `json:"escalada_codigo"`
+	PrimeiraRodada  int     `json:"primeira_rodada"`
+	PrimeiraEm      string  `json:"primeira_em"`
+	EscaladaRodada  *int    `json:"escalada_rodada,omitempty"`
+	EscaladaEm      *string `json:"escalada_em,omitempty"`
+	PendenciaNumero *int    `json:"pendencia_numero,omitempty"`
+	PendenciaChave  *string `json:"pendencia_chave,omitempty"`
+	Alternativas    *string `json:"alternativas,omitempty"`
+	Evidencias      *string `json:"evidencias,omitempty"`
+	Status          string  `json:"status"`
+	RodadaDecisao   *int    `json:"rodada_decisao,omitempty"`
+	DecisaoEm       *string `json:"decisao_em,omitempty"`
+	CriadaEm        string  `json:"criada_em"`
+	AtualizadaEm    string  `json:"atualizada_em"`
 }
 
-// DecisaoClasse atualiza/vincula ou resolve a decisão única de uma classe escalada.
+// DecisaoClasse atualiza/vincula ou resolve a decisão única de um episódio de escalada.
 type DecisaoClasse struct {
 	Ciclo          *int    `json:"ciclo,omitempty"`
 	PRURL          string  `json:"pr_url"`
 	ClasseCausa    string  `json:"classe_causa"`
+	EscaladaCodigo *string `json:"escalada_codigo,omitempty"`
 	PendenciaChave *string `json:"pendencia_chave,omitempty"`
 	Alternativas   *string `json:"alternativas,omitempty"`
 	Evidencias     *string `json:"evidencias,omitempty"`
@@ -281,25 +290,89 @@ func scanAchado(scan func(dest ...any) error) (AchadoRevisao, error) {
 
 func scanPRAprovada(scan func(dest ...any) error) (PRAprovada, error) {
 	var p PRAprovada
-	if err := scan(&p.ID, &p.Projeto, &p.Ref, &p.OndaID, &p.Ciclo, &p.PRURL, &p.SHA, &p.Rodada, &p.Modelo, &p.AprovadaEm); err != nil {
+	if err := scan(&p.ID, &p.Projeto, &p.Ref, &p.OndaID, &p.Ciclo, &p.PRURL, &p.SHA, &p.Rodada, &p.Versao, &p.Modelo, &p.AprovadaEm); err != nil {
 		return PRAprovada{}, err
 	}
 	p.US = refs.US{Projeto: p.Projeto, Ref: p.Ref}.Chave()
 	return p, nil
 }
 
+const colsDecisaoClasse = `id, projeto, ref, onda_id, ciclo, pr_url, classe_causa,
+	sequencia, escalada_codigo, primeira_rodada, primeira_em, escalada_rodada, escalada_em,
+	pendencia_numero, pendencia_chave, alternativas, evidencias,
+	status, rodada_decisao, decisao_em, criada_em, atualizada_em`
+
 func scanDecisaoClasse(scan func(dest ...any) error) (RevisaoClasseDecisao, error) {
 	var d RevisaoClasseDecisao
 	if err := scan(
 		&d.ID, &d.Projeto, &d.Ref, &d.OndaID, &d.Ciclo, &d.PRURL, &d.ClasseCausa,
-		&d.PrimeiraRodada, &d.PrimeiraEm, &d.EscaladaRodada, &d.EscaladaEm,
-		&d.PendenciaChave, &d.Alternativas, &d.Evidencias, &d.Status, &d.RodadaDecisao, &d.DecisaoEm,
+		&d.Sequencia, &d.EscaladaCodigo, &d.PrimeiraRodada, &d.PrimeiraEm, &d.EscaladaRodada, &d.EscaladaEm,
+		&d.PendenciaNumero, &d.PendenciaChave, &d.Alternativas, &d.Evidencias, &d.Status, &d.RodadaDecisao, &d.DecisaoEm,
 		&d.CriadaEm, &d.AtualizadaEm,
 	); err != nil {
 		return RevisaoClasseDecisao{}, err
 	}
 	d.US = refs.US{Projeto: d.Projeto, Ref: d.Ref}.Chave()
 	return d, nil
+}
+
+func gerarCodigoEscalada(projeto string, ref, ciclo int, prURL, classe string, sequencia int) string {
+	sum := sha256.Sum256([]byte(prURL))
+	hash6 := hex.EncodeToString(sum[:])[:6]
+	return fmt.Sprintf("esc-%s-%d-c%d-%s-%s-e%d", strings.ToLower(projeto), ref, ciclo, hash6, strings.ToLower(classe), sequencia)
+}
+
+var (
+	reCodigoEscalada = regexp.MustCompile(`(?i)\besc-[a-z0-9._-]+-e[0-9]+\b`)
+	reRefPRCurta     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_/-])([a-z0-9_.-]+)#([0-9]+)\b`)
+	reURLPRouMR      = regexp.MustCompile(`(?i)https?://[^\s)>\]"']+/(?:pull|merge_requests)/([0-9]+)`)
+)
+
+func extrairRepoENumPR(prURL string) (repo string, num string) {
+	u := strings.ToLower(strings.TrimSpace(prURL))
+	u = strings.TrimRight(u, "/")
+	for _, sep := range []string{"/pull/", "/merge_requests/"} {
+		if idx := strings.Index(u, sep); idx > 0 {
+			numPart := u[idx+len(sep):]
+			if slash := strings.IndexByte(numPart, '/'); slash >= 0 {
+				numPart = numPart[:slash]
+			}
+			prefix := strings.TrimSuffix(u[:idx], "/-")
+			if last := strings.LastIndexByte(prefix, '/'); last >= 0 {
+				repo = prefix[last+1:]
+			}
+			return repo, numPart
+		}
+	}
+	return "", ""
+}
+
+func corpusCasaPR(corpus, prURL string) (casaAlvo bool, mencionaOutraPR bool) {
+	cLower := strings.ToLower(corpus)
+	prLower := strings.ToLower(prURL)
+	repoAlvo, numAlvo := extrairRepoENumPR(prLower)
+	if strings.Contains(cLower, prLower) {
+		casaAlvo = true
+	}
+	// Confere todas as URLs de PR/MR no corpus.
+	for _, m := range reURLPRouMR.FindAllString(cLower, -1) {
+		r, n := extrairRepoENumPR(m)
+		if r == repoAlvo && n == numAlvo && r != "" && n != "" {
+			casaAlvo = true
+		} else if r != "" && n != "" {
+			mencionaOutraPR = true
+		}
+	}
+	// Confere referências curtas <repo>#<num> (ignorando chaves de pendência como #P1).
+	for _, sm := range reRefPRCurta.FindAllStringSubmatch(cLower, -1) {
+		r, n := sm[1], sm[2]
+		if r == repoAlvo && n == numAlvo && r != "" && n != "" {
+			casaAlvo = true
+		} else if r != "" && n != "" {
+			mencionaOutraPR = true
+		}
+	}
+	return casaAlvo, mencionaOutraPR
 }
 
 func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *RevisaoClasseDecisao) AvaliacaoClasse {
@@ -382,14 +455,18 @@ func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *
 	}
 }
 
-// AprovarPR registra a aprovação de uma PR específica em um SHA específico.
-// Enquanto o SHA permanecer inalterado, novos achados não podem reabrir essa PR.
+// AprovarPR registra a aprovação de uma PR específica em um SHA e versão específicos,
+// gravando o histórico imutável (revisao_pr_aprovacao_hist) e preservando a aprovação mais recente
+// contra replay de rodada, versão ou SHA anterior da mesma rodada (O3).
 func (s *Store) AprovarPR(ctx context.Context, coord *Coordenador, ref refs.US, a AprovacaoPR) (PRAprovada, error) {
 	if a.Ciclo != nil && *a.Ciclo < 1 {
 		return PRAprovada{}, uso("--ciclo precisa ser 1 ou mais", "")
 	}
 	if a.Rodada < 1 {
 		return PRAprovada{}, uso("--rodada precisa ser 1 ou mais", "")
+	}
+	if a.Versao != nil && *a.Versao < 1 {
+		return PRAprovada{}, uso("--versao precisa ser 1 ou mais", "")
 	}
 	var err error
 	if a.PRURL, err = normalizarPRURL(a.PRURL); err != nil {
@@ -417,9 +494,14 @@ func (s *Store) AprovarPR(ctx context.Context, coord *Coordenador, ref refs.US, 
 		if a.Ciclo != nil {
 			ciclo = *a.Ciclo
 		}
-		// O3: preserva ordem e histórico em AprovarPR — replay de aprovação de rodada anterior
-		// (a.Rodada < existente.Rodada) NUNCA sobrescreve uma aprovação mais recente!
-		rowEx := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, sha, rodada, modelo, aprovada_em
+		novaVersao := 1
+		if a.Versao != nil {
+			novaVersao = *a.Versao
+		}
+		// O3: preserva ordem e histórico imutável em AprovarPR — replay de aprovação de rodada anterior,
+		// versão anterior ou SHA já aprovado anteriormente na mesma rodada (ex.: aaaaaaa -> bbbbbbb -> aaaaaaa)
+		// NUNCA sobrescreve a aprovação vigente mais recente!
+		rowEx := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, sha, rodada, versao, modelo, aprovada_em
 			FROM revisao_pr_aprovacao WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?`,
 			alvo.Projeto, alvo.Ref, ciclo, a.PRURL)
 		if ex, errEx := scanPRAprovada(rowEx.Scan); errEx == nil {
@@ -427,27 +509,73 @@ func (s *Store) AprovarPR(ctx context.Context, coord *Coordenador, ref refs.US, 
 				out = ex
 				return nil
 			}
-			if a.Rodada == ex.Rodada && shasIguais(a.SHA, ex.SHA) {
-				out = ex
-				return nil
+			if a.Rodada == ex.Rodada {
+				if shasIguais(a.SHA, ex.SHA) {
+					out = ex
+					return nil
+				}
+				if a.Versao != nil {
+					if *a.Versao <= ex.Versao {
+						out = ex
+						return nil
+					}
+					novaVersao = *a.Versao
+				} else {
+					// Verifica no histórico imutável se este SHA já foi aprovado antes nesta rodada (replay fora de ordem).
+					rowsH, errH := tx.QueryContext(ctx, `SELECT sha FROM revisao_pr_aprovacao_hist
+						WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND rodada = ?`,
+						alvo.Projeto, alvo.Ref, ciclo, a.PRURL, a.Rodada)
+					if errH != nil {
+						return errH
+					}
+					jaVisto := false
+					for rowsH.Next() {
+						var shaH string
+						if errS := rowsH.Scan(&shaH); errS != nil {
+							rowsH.Close()
+							return errS
+						}
+						if shasIguais(shaH, a.SHA) {
+							jaVisto = true
+							break
+						}
+					}
+					rowsH.Close()
+					if errH := rowsH.Err(); errH != nil {
+						return errH
+					}
+					if jaVisto {
+						out = ex
+						return nil
+					}
+					novaVersao = ex.Versao + 1
+				}
 			}
 		} else if errEx != sql.ErrNoRows {
 			return errEx
 		}
 
 		agora := s.agora()
+		// Grava no histórico imutável (append-only).
+		if _, err := tx.ExecContext(ctx, `INSERT INTO revisao_pr_aprovacao_hist
+			(projeto, ref, onda_id, ciclo, pr_url, sha, rodada, versao, modelo, aprovada_em)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, a.PRURL, a.SHA, a.Rodada, novaVersao, a.Modelo, agora); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO revisao_pr_aprovacao
-			(projeto, ref, onda_id, ciclo, pr_url, sha, rodada, modelo, aprovada_em)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			(projeto, ref, onda_id, ciclo, pr_url, sha, rodada, versao, modelo, aprovada_em)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (projeto, ref, ciclo, pr_url) DO UPDATE SET
 				sha = EXCLUDED.sha,
 				rodada = EXCLUDED.rodada,
+				versao = EXCLUDED.versao,
 				modelo = EXCLUDED.modelo,
 				aprovada_em = EXCLUDED.aprovada_em`,
-			alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, a.PRURL, a.SHA, a.Rodada, a.Modelo, agora); err != nil {
+			alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, a.PRURL, a.SHA, a.Rodada, novaVersao, a.Modelo, agora); err != nil {
 			return err
 		}
-		row := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, sha, rodada, modelo, aprovada_em
+		row := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, sha, rodada, versao, modelo, aprovada_em
 			FROM revisao_pr_aprovacao WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?`,
 			alvo.Projeto, alvo.Ref, ciclo, a.PRURL)
 		out, err = scanPRAprovada(row.Scan)
@@ -457,6 +585,7 @@ func (s *Store) AprovarPR(ctx context.Context, coord *Coordenador, ref refs.US, 
 		det := map[string]any{
 			"ciclo":  out.Ciclo,
 			"rodada": out.Rodada,
+			"versao": out.Versao,
 			"pr_url": out.PRURL,
 			"sha":    out.SHA,
 		}
@@ -592,11 +721,10 @@ func (s *Store) RegistrarAchadoRevisao(ctx context.Context, coord *Coordenador, 
 		}
 
 		var decPtr *RevisaoClasseDecisao
-		rowDec := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, classe_causa,
-			primeira_rodada, primeira_em, escalada_rodada, escalada_em, pendencia_chave, alternativas, evidencias,
-			status, rodada_decisao, decisao_em, criada_em, atualizada_em
+		rowDec := tx.QueryRowContext(ctx, `SELECT `+colsDecisaoClasse+`
 			FROM revisao_classe_decisao
-			WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND classe_causa = ?`,
+			WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND classe_causa = ?
+			ORDER BY sequencia DESC LIMIT 1`,
 			alvo.Projeto, alvo.Ref, ciclo, n.PRURL, n.ClasseCausa)
 		if d, errD := scanDecisaoClasse(rowDec.Scan); errD == nil {
 			decPtr = &d
@@ -606,31 +734,45 @@ func (s *Store) RegistrarAchadoRevisao(ctx context.Context, coord *Coordenador, 
 
 		aval := avaliarClasseDeAchados(n.PRURL, n.ClasseCausa, todos, decPtr)
 
-		// Na 3ª ocorrência (ou mais), cria UMA ÚNICA decisão de desenho se ainda não existir;
-		// ou se a decisão anterior já foi resolvida e houve 3 novas rodadas após rodada_decisao (O2),
-		// reabre a decisão exigindo uma NOVA pendência de decisão respondida para o novo desenho!
-		if aval.ExigeDecisao && decPtr == nil && len(todos) > 0 {
-			prim := todos[0]
+		// O2 + O9 + S5 (Opção 1A): cada escalada (3ª ocorrência) cria um EPISÓDIO PRÓPRIO E IMUTÁVEL
+		// com sequencia e escalada_codigo únicos! Quando uma decisão anterior já foi resolvida e
+		// ocorrem 3 novas rodadas após rodada_decisao (ex.: R4–R6), o episódio anterior fica preservado
+		// intacto (histórico e métricas) e um NOVO episódio (sequencia+1) é aberto!
+		if aval.ExigeDecisao && (decPtr == nil || decPtr.Status == StatusDecisaoClasseResolvida) && len(todos) > 0 {
+			seq := 1
+			primRodada := todos[0].Rodada
+			primEm := todos[0].RegistradoEm
+			if decPtr != nil {
+				seq = decPtr.Sequencia + 1
+				if decPtr.RodadaDecisao != nil {
+					for _, a := range todos {
+						if a.Rodada > *decPtr.RodadaDecisao {
+							primRodada = a.Rodada
+							primEm = a.RegistradoEm
+							break
+						}
+					}
+				}
+			}
+			escCodigo := gerarCodigoEscalada(alvo.Projeto, alvo.Ref, ciclo, n.PRURL, n.ClasseCausa, seq)
 			evResumo := strings.Join(aval.VariantesAnteriores, "; ")
 			if utf8.RuneCountInString(evResumo) > LimiteEvidenciaAchado {
 				evResumo = string([]rune(evResumo)[:LimiteEvidenciaAchado])
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO revisao_classe_decisao
-				(projeto, ref, onda_id, ciclo, pr_url, classe_causa, primeira_rodada, primeira_em,
-				 escalada_rodada, escalada_em, evidencias, status, criada_em, atualizada_em)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT (projeto, ref, ciclo, pr_url, classe_causa) DO NOTHING`,
-				alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, n.PRURL, n.ClasseCausa,
-				prim.Rodada, prim.RegistradoEm, n.Rodada, agora, evResumo,
+				(projeto, ref, onda_id, ciclo, pr_url, classe_causa, sequencia, escalada_codigo,
+				 primeira_rodada, primeira_em, escalada_rodada, escalada_em, evidencias, status, criada_em, atualizada_em)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT (projeto, ref, ciclo, pr_url, classe_causa, sequencia) DO NOTHING`,
+				alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, n.PRURL, n.ClasseCausa, seq, escCodigo,
+				primRodada, primEm, n.Rodada, agora, evResumo,
 				StatusDecisaoClasseAberta, agora, agora); err != nil {
 				return err
 			}
-			rowDec2 := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, classe_causa,
-				primeira_rodada, primeira_em, escalada_rodada, escalada_em, pendencia_chave, alternativas, evidencias,
-				status, rodada_decisao, decisao_em, criada_em, atualizada_em
+			rowDec2 := tx.QueryRowContext(ctx, `SELECT `+colsDecisaoClasse+`
 				FROM revisao_classe_decisao
-				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND classe_causa = ?`,
-				alvo.Projeto, alvo.Ref, ciclo, n.PRURL, n.ClasseCausa)
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND classe_causa = ? AND sequencia = ?`,
+				alvo.Projeto, alvo.Ref, ciclo, n.PRURL, n.ClasseCausa, seq)
 			d2, errD2 := scanDecisaoClasse(rowDec2.Scan)
 			if errD2 != nil {
 				return errD2
@@ -640,50 +782,14 @@ func (s *Store) RegistrarAchadoRevisao(ctx context.Context, coord *Coordenador, 
 				coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref,
 				tipo: "us.classe_escalada",
 				detalhe: map[string]any{
-					"ciclo":        ciclo,
-					"rodada":       n.Rodada,
-					"pr_url":       n.PRURL,
-					"classe_causa": n.ClasseCausa,
-					"ocorrencias":  aval.OcorrenciasRodadas,
-					"acao":         aval.Acao,
-				},
-			}); err != nil {
-				return err
-			}
-		} else if aval.ExigeDecisao && decPtr != nil && decPtr.Status == StatusDecisaoClasseResolvida {
-			// O2: nova 3ª ocorrência pós-decisão (ex.: R4–R6 após decisão na R3) reabre o bloqueio
-			// e limpa pendencia_chave/decisao_em, preservando a pendência antiga em pendencias_usadas
-			// para impedir reaproveitamento da resposta antiga!
-			evResumo := strings.Join(aval.VariantesAnteriores, "; ")
-			if utf8.RuneCountInString(evResumo) > LimiteEvidenciaAchado {
-				evResumo = string([]rune(evResumo)[:LimiteEvidenciaAchado])
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE revisao_classe_decisao
-				SET status = ?, escalada_rodada = ?, escalada_em = ?,
-				    pendencia_chave = NULL, decisao_em = NULL, evidencias = ?, atualizada_em = ?
-				WHERE id = ?`,
-				StatusDecisaoClasseAberta, n.Rodada, agora, evResumo, agora, decPtr.ID); err != nil {
-				return err
-			}
-			rowDec2 := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, classe_causa,
-				primeira_rodada, primeira_em, escalada_rodada, escalada_em, pendencia_chave, alternativas, evidencias,
-				status, rodada_decisao, decisao_em, criada_em, atualizada_em
-				FROM revisao_classe_decisao WHERE id = ?`, decPtr.ID)
-			d2, errD2 := scanDecisaoClasse(rowDec2.Scan)
-			if errD2 != nil {
-				return errD2
-			}
-			aval.DecisaoUnica = &d2
-			if err := s.registrar(ctx, tx, evento{
-				coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref,
-				tipo: "us.classe_escalada",
-				detalhe: map[string]any{
-					"ciclo":        ciclo,
-					"rodada":       n.Rodada,
-					"pr_url":       n.PRURL,
-					"classe_causa": n.ClasseCausa,
-					"ocorrencias":  aval.OcorrenciasRodadas,
-					"acao":         aval.Acao,
+					"ciclo":           ciclo,
+					"rodada":          n.Rodada,
+					"pr_url":          n.PRURL,
+					"classe_causa":    n.ClasseCausa,
+					"sequencia":       seq,
+					"escalada_codigo": escCodigo,
+					"ocorrencias":     aval.OcorrenciasRodadas,
+					"acao":            aval.Acao,
 				},
 			}); err != nil {
 				return err
@@ -767,12 +873,20 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 		if d.Ciclo != nil {
 			ciclo = *d.Ciclo
 		}
-		row := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, classe_causa,
-			primeira_rodada, primeira_em, escalada_rodada, escalada_em, pendencia_chave, alternativas, evidencias,
-			status, rodada_decisao, decisao_em, criada_em, atualizada_em
-			FROM revisao_classe_decisao
-			WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND classe_causa = ?`,
-			alvo.Projeto, alvo.Ref, ciclo, d.PRURL, d.ClasseCausa)
+		var row *sql.Row
+		if d.EscaladaCodigo != nil && strings.TrimSpace(*d.EscaladaCodigo) != "" {
+			cod := strings.ToLower(strings.TrimSpace(*d.EscaladaCodigo))
+			row = tx.QueryRowContext(ctx, `SELECT `+colsDecisaoClasse+`
+				FROM revisao_classe_decisao
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND classe_causa = ? AND LOWER(escalada_codigo) = ?`,
+				alvo.Projeto, alvo.Ref, ciclo, d.PRURL, d.ClasseCausa, cod)
+		} else {
+			row = tx.QueryRowContext(ctx, `SELECT `+colsDecisaoClasse+`
+				FROM revisao_classe_decisao
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND classe_causa = ?
+				ORDER BY sequencia DESC LIMIT 1`,
+				alvo.Projeto, alvo.Ref, ciclo, d.PRURL, d.ClasseCausa)
+		}
 		ex, err := scanDecisaoClasse(row.Scan)
 		if err == sql.ErrNoRows {
 			return naoEncontrado(fmt.Sprintf("nenhuma decisão aberta para classe %q em %s (%s)", d.ClasseCausa, alvo.Chave(), d.PRURL), "a decisão única é aberta automaticamente na 3ª ocorrência da classe")
@@ -781,7 +895,7 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 			return err
 		}
 
-		// O2: se a decisão já está resolvida e repetem --resolver (replay idêntico), retorna intacto
+		// O2: se a escalada já está resolvida e repetem --resolver (replay idêntico), retorna intacto
 		// sem recalcular MAX(rodada) nem avançar rodada_decisao!
 		if d.Resolver && ex.Status == StatusDecisaoClasseResolvida {
 			if d.PendenciaChave == nil || (ex.PendenciaChave != nil && strings.EqualFold(*d.PendenciaChave, *ex.PendenciaChave)) {
@@ -790,22 +904,9 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 			}
 		}
 
-		// O2: lê pendências já consumidas em resoluções anteriores desta decisão.
-		var pendUsadasRaw sql.NullString
-		if err := tx.QueryRowContext(ctx, `SELECT pendencias_usadas FROM revisao_classe_decisao WHERE id = ?`, ex.ID).Scan(&pendUsadasRaw); err != nil {
-			return err
-		}
-		pendUsadas := map[string]bool{}
-		if pendUsadasRaw.Valid && pendUsadasRaw.String != "" {
-			for _, p := range strings.Split(pendUsadasRaw.String, ",") {
-				if p = strings.TrimSpace(p); p != "" {
-					pendUsadas[strings.ToLower(p)] = true
-				}
-			}
-		}
-
-		// O2: valida pendência real vinculada à mesma US, do tipo 'decisao', correspondente à classe/PR
-		// e não consumida em decisão anterior ou em outra classe!
+		// O2 (Opção 1A): valida pendência real vinculada à mesma US, tipo 'decisao', exclusiva por
+		// pendencia_numero (zero LIKE — elimina colisão P1 vs P10!) e com vínculo exato à escalada/PR
+		// (elimina resposta cruzada entre duas PRs com a mesma classe!).
 		pendEfetiva := ex.PendenciaChave
 		if d.PendenciaChave != nil {
 			pendEfetiva = d.PendenciaChave
@@ -815,6 +916,7 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 		var pendAberta bool
 		var pendValidada bool
 		var pendChaveNorm string
+		var pendNumero *int
 		if pendEfetiva != nil && *pendEfetiva != "" {
 			pRef, errP := refs.ParsePend(*pendEfetiva)
 			if errP != nil {
@@ -832,6 +934,8 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 				return errQ
 			}
 			pendChaveNorm = fmt.Sprintf("%s/%d#P%d", alvo.Projeto, alvo.Ref, pRef.Numero)
+			numCopy := pRef.Numero
+			pendNumero = &numCopy
 			if pendTipo != "decisao" {
 				return &output.Error{
 					Code:     CodigoPendenciaNaoCorrespondente,
@@ -840,41 +944,77 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 					Exit:     output.ExitConflict,
 				}
 			}
-			// Impede reutilizar pendência já consumida em resolução anterior (ex.: R1–R3 usada para suprimir R4–R6).
-			if pendUsadas[strings.ToLower(pendChaveNorm)] {
-				return &output.Error{
-					Code:     CodigoPendenciaNaoCorrespondente,
-					Cause:    fmt.Sprintf("pendência %s já foi consumida em decisão anterior da classe %q", pendChaveNorm, d.ClasseCausa),
-					Recovery: "abra e responda uma nova pendência de decisão para a nova escalada",
-					Exit:     output.ExitConflict,
-				}
-			}
-			// Confere se a pendência está vinculada a outra decisão de classe.
-			var outraClasse string
-			errOut := tx.QueryRowContext(ctx, `SELECT classe_causa FROM revisao_classe_decisao
-				WHERE projeto = ? AND ref = ? AND ciclo = ? AND id <> ?
-				  AND (LOWER(COALESCE(pendencia_chave, '')) = LOWER(?) OR LOWER(COALESCE(pendencias_usadas, '')) LIKE ?)`,
-				alvo.Projeto, alvo.Ref, ciclo, ex.ID, pendChaveNorm, "%"+strings.ToLower(pendChaveNorm)+"%").Scan(&outraClasse)
+			// O2: comparação EXATA por pendencia_numero (BIGINT) contra todas as outras escaladas
+			// (outra classe, outra PR ou episódio anterior da mesma classe). Zero LIKE!
+			var outraClasse, outraPR, outraEsc string
+			errOut := tx.QueryRowContext(ctx, `SELECT classe_causa, pr_url, escalada_codigo FROM revisao_classe_decisao
+				WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND id <> ?
+				LIMIT 1`,
+				alvo.Projeto, alvo.Ref, pRef.Numero, ex.ID).Scan(&outraClasse, &outraPR, &outraEsc)
 			if errOut == nil {
 				return &output.Error{
 					Code:     CodigoPendenciaNaoCorrespondente,
-					Cause:    fmt.Sprintf("pendência %s já está associada à decisão da classe %q", pendChaveNorm, outraClasse),
-					Recovery: "use a pendência específica desta classe e PR",
+					Cause:    fmt.Sprintf("pendência %s já está associada à escalada %s (classe %q, PR %s)", pendChaveNorm, outraEsc, outraClasse, outraPR),
+					Recovery: "abra e responda uma pendência específica desta escalada, classe e PR",
 					Exit:     output.ExitConflict,
 				}
+			} else if errOut != sql.ErrNoRows {
+				return errOut
 			}
-			// Confere correspondência temática mínima (classe_causa ou pr_url no texto/detalhe/slug),
-			// exceto quando já estava explicitamente vinculada antes na mesma decisão aberta.
-			jaVinculada := ex.PendenciaChave != nil && strings.EqualFold(*ex.PendenciaChave, pendChaveNorm)
+
+			// O2: valida vínculo exato com a escalada/PR alvo.
+			jaVinculada := ex.PendenciaNumero != nil && *ex.PendenciaNumero == pRef.Numero
 			if !jaVinculada {
-				corpus := strings.ToLower(pendTexto + " " + pendDetalhe.String + " " + pendSlug.String)
-				casaClasse := strings.Contains(corpus, strings.ToLower(d.ClasseCausa))
-				casaPR := strings.Contains(corpus, strings.ToLower(d.PRURL))
-				if !casaClasse && !casaPR {
+				corpus := pendTexto + "\n" + pendDetalhe.String + "\n" + pendSlug.String
+				corpusLower := strings.ToLower(corpus)
+				codigosNoCorpus := reCodigoEscalada.FindAllString(corpusLower, -1)
+				casaEscalada := false
+				if len(codigosNoCorpus) > 0 {
+					for _, c := range codigosNoCorpus {
+						if strings.EqualFold(c, ex.EscaladaCodigo) {
+							casaEscalada = true
+							break
+						}
+					}
+					if !casaEscalada {
+						return &output.Error{
+							Code:     CodigoPendenciaNaoCorrespondente,
+							Cause:    fmt.Sprintf("pendência %s referencia outra escalada (%s) e não %s", pendChaveNorm, codigosNoCorpus[0], ex.EscaladaCodigo),
+							Recovery: "use a pendência gerada para o código de escalada " + ex.EscaladaCodigo,
+							Exit:     output.ExitConflict,
+						}
+					}
+				}
+				casaPR, mencionaOutraPR := corpusCasaPR(corpus, d.PRURL)
+				if mencionaOutraPR && !casaPR {
 					return &output.Error{
 						Code:     CodigoPendenciaNaoCorrespondente,
-						Cause:    fmt.Sprintf("pendência %s não menciona a classe %q nem a PR %s", pendChaveNorm, d.ClasseCausa, d.PRURL),
-						Recovery: "abra a pendência citando a classe de causa ou a URL da PR antes de vinculá-la",
+						Cause:    fmt.Sprintf("pendência %s pertence a outra PR e não à PR alvo %s", pendChaveNorm, d.PRURL),
+						Recovery: "use a pendência específica da PR " + d.PRURL,
+						Exit:     output.ExitConflict,
+					}
+				}
+				// Se há múltiplas PRs distintas com a mesma classe nesta US/ciclo, exige identificação explícita da PR ou escalada!
+				var qtdPRsClasse int
+				if err := tx.QueryRowContext(ctx, `SELECT COUNT(DISTINCT pr_url) FROM revisao_achado
+					WHERE projeto = ? AND ref = ? AND ciclo = ? AND classe_causa = ?`,
+					alvo.Projeto, alvo.Ref, ciclo, d.ClasseCausa).Scan(&qtdPRsClasse); err != nil {
+					return err
+				}
+				casaClasse := strings.Contains(corpusLower, strings.ToLower(d.ClasseCausa))
+				if qtdPRsClasse > 1 && !casaEscalada && !casaPR {
+					return &output.Error{
+						Code:     CodigoPendenciaNaoCorrespondente,
+						Cause:    fmt.Sprintf("pendência %s não identifica explicitamente a PR %s nem a escalada %s (há %d PRs com a classe %q)", pendChaveNorm, d.PRURL, ex.EscaladaCodigo, qtdPRsClasse, d.ClasseCausa),
+						Recovery: "cite o código da escalada (" + ex.EscaladaCodigo + ") ou a PR alvo na pendência",
+						Exit:     output.ExitConflict,
+					}
+				}
+				if !casaEscalada && !casaClasse && !casaPR {
+					return &output.Error{
+						Code:     CodigoPendenciaNaoCorrespondente,
+						Cause:    fmt.Sprintf("pendência %s não menciona a escalada %s, a classe %q nem a PR %s", pendChaveNorm, ex.EscaladaCodigo, d.ClasseCausa, d.PRURL),
+						Recovery: "abra a pendência citando o código da escalada, a classe de causa e a PR alvo antes de vinculá-la",
 						Exit:     output.ExitConflict,
 					}
 				}
@@ -886,7 +1026,6 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 		novoStatus := ex.Status
 		var decisaoEm any = ex.DecisaoEm
 		var rodadaDecisao any = ex.RodadaDecisao
-		var novasUsadas any = pendUsadasRaw
 		if d.Resolver {
 			// O2: não permite resolver decisão de desenho sem pendência real respondida pela pessoa!
 			temRespostaHumana := pendValidada && (pendRespondidaEm.Valid && strings.TrimSpace(pendRespondidaEm.String) != "" || (!pendAberta && pendResposta.Valid && strings.TrimSpace(pendResposta.String) != ""))
@@ -914,21 +1053,14 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 				return err
 			}
 			rodadaDecisao = maxRod
-			pendUsadas[strings.ToLower(pendChaveNorm)] = true
-			listaUsadas := make([]string, 0, len(pendUsadas))
-			for k := range pendUsadas {
-				listaUsadas = append(listaUsadas, k)
-			}
-			sort.Strings(listaUsadas)
-			novasUsadas = strings.Join(listaUsadas, ",")
 		}
 		var pendGravar any = d.PendenciaChave
 		if pendChaveNorm != "" {
 			pendGravar = pendChaveNorm
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE revisao_classe_decisao
-			SET pendencia_chave = COALESCE(?, pendencia_chave),
-			    pendencias_usadas = ?,
+			SET pendencia_numero = COALESCE(?, pendencia_numero),
+			    pendencia_chave = COALESCE(?, pendencia_chave),
 			    alternativas = COALESCE(?, alternativas),
 			    evidencias = COALESCE(?, evidencias),
 			    status = ?,
@@ -936,22 +1068,22 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 			    decisao_em = ?,
 			    atualizada_em = ?
 			WHERE id = ?`,
-			pendGravar, novasUsadas, d.Alternativas, d.Evidencias, novoStatus, rodadaDecisao, decisaoEm, agora, ex.ID); err != nil {
+			pendNumero, pendGravar, d.Alternativas, d.Evidencias, novoStatus, rodadaDecisao, decisaoEm, agora, ex.ID); err != nil {
 			return err
 		}
-		row2 := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, classe_causa,
-			primeira_rodada, primeira_em, escalada_rodada, escalada_em, pendencia_chave, alternativas, evidencias,
-			status, rodada_decisao, decisao_em, criada_em, atualizada_em
+		row2 := tx.QueryRowContext(ctx, `SELECT `+colsDecisaoClasse+`
 			FROM revisao_classe_decisao WHERE id = ?`, ex.ID)
 		out, err = scanDecisaoClasse(row2.Scan)
 		if err != nil {
 			return err
 		}
 		det := map[string]any{
-			"ciclo":        out.Ciclo,
-			"pr_url":       out.PRURL,
-			"classe_causa": out.ClasseCausa,
-			"status":       out.Status,
+			"ciclo":           out.Ciclo,
+			"pr_url":          out.PRURL,
+			"classe_causa":    out.ClasseCausa,
+			"sequencia":       out.Sequencia,
+			"escalada_codigo": out.EscaladaCodigo,
+			"status":          out.Status,
 		}
 		if out.PendenciaChave != nil {
 			det["pendencia_chave"] = *out.PendenciaChave
@@ -1042,7 +1174,7 @@ func (s *Store) ConsultarRecorrencia(ctx context.Context, coord *Coordenador, f 
 
 		// 2. PRs aprovadas
 		whereP, argsP := montarFiltro("p")
-		rowsP, err := tx.QueryContext(ctx, `SELECT p.id, p.projeto, p.ref, p.onda_id, p.ciclo, p.pr_url, p.sha, p.rodada, p.modelo, p.aprovada_em
+		rowsP, err := tx.QueryContext(ctx, `SELECT p.id, p.projeto, p.ref, p.onda_id, p.ciclo, p.pr_url, p.sha, p.rodada, p.versao, p.modelo, p.aprovada_em
 			FROM revisao_pr_aprovacao p
 			JOIN onda o ON o.id = p.onda_id
 			WHERE `+whereP+`
@@ -1063,10 +1195,11 @@ func (s *Store) ConsultarRecorrencia(ctx context.Context, coord *Coordenador, f 
 			return err
 		}
 
-		// 3. Decisões
+		// 3. Decisões (todos os episódios preservados em ordem; decMap aponta para o episódio mais recente)
 		whereD, argsD := montarFiltro("d")
 		rowsD, err := tx.QueryContext(ctx, `SELECT d.id, d.projeto, d.ref, d.onda_id, d.ciclo, d.pr_url, d.classe_causa,
-			d.primeira_rodada, d.primeira_em, d.escalada_rodada, d.escalada_em, d.pendencia_chave, d.alternativas, d.evidencias,
+			d.sequencia, d.escalada_codigo, d.primeira_rodada, d.primeira_em, d.escalada_rodada, d.escalada_em,
+			d.pendencia_numero, d.pendencia_chave, d.alternativas, d.evidencias,
 			d.status, d.rodada_decisao, d.decisao_em, d.criada_em, d.atualizada_em
 			FROM revisao_classe_decisao d
 			JOIN onda o ON o.id = d.onda_id

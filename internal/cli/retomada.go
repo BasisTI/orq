@@ -21,7 +21,7 @@ func (a *App) usRetomadaCmd() *cobra.Command {
 func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
 	var ciclo, rodada, maxTentativas int
 	var reservaID, geracao int64
-	var chave, papel, modo, motivo, pane, sha, statusPane, fimTestes string
+	var chave, papel, modo, motivo, pane, sha, statusPane, fimTestes, provaNaoEnvio, decisaoHumana string
 	var backgroundAtivo, relatorioValido, dryRun, reconciliarAnterior, confirmarPreEnvio bool
 	cmd := &cobra.Command{
 		Use:   "solicitar <ref>",
@@ -66,6 +66,12 @@ func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
 			if cmd.Flags().Changed("fim-testes") {
 				p.FimTestesEm = &fimTestes
 			}
+			if cmd.Flags().Changed("prova-nao-envio") {
+				p.ProvaNaoEnvio = &provaNaoEnvio
+			}
+			if cmd.Flags().Changed("decisao-humana") {
+				p.DecisaoHumana = &decisaoHumana
+			}
 			res, err := st.SolicitarRetomada(ctx, coord, ref, p)
 			if err != nil {
 				return err
@@ -100,7 +106,9 @@ func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
 	cmd.Flags().IntVar(&maxTentativas, "max-tentativas", central.MaxTentativasRetomadaPadrao, "limite máximo de tentativas na rodada")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "valida sem gravar tentativa nem consumir vaga")
 	cmd.Flags().BoolVar(&reconciliarAnterior, "reconciliar-anterior", false, "encerra tentativa anterior enviada/autorizada (com evidência positiva de ociosidade) antes de abrir a próxima")
-	cmd.Flags().BoolVar(&confirmarPreEnvio, "confirmar-pre-envio", false, "revalida somente-leitura autorização, reserva de agente, pane e pendências no instante do envio")
+	cmd.Flags().BoolVar(&confirmarPreEnvio, "confirmar-pre-envio", false, "revalida vínculo congelado e realiza transição exclusiva autorizada -> em_envio no instante do envio")
+	cmd.Flags().StringVar(&provaNaoEnvio, "prova-nao-envio", "", "prova verificável de que o prompt anterior não foi transmitido (libera em_envio/incerta)")
+	cmd.Flags().StringVar(&decisaoHumana, "decisao-humana", "", "chave de pendência de decisão respondida que autoriza reconciliar envio incerto (ex.: orq/145#P1)")
 	return cmd
 }
 

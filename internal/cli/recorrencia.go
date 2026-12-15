@@ -80,7 +80,7 @@ func (a *App) usAchadoCmd() *cobra.Command {
 }
 
 func (a *App) usPRAprovarCmd() *cobra.Command {
-	var ciclo, rodada int
+	var ciclo, rodada, versao int
 	var prURL, sha, modelo string
 	cmd := &cobra.Command{
 		Use:   "pr-aprovar <ref>",
@@ -95,6 +95,9 @@ func (a *App) usPRAprovarCmd() *cobra.Command {
 			if cmd.Flags().Changed("ciclo") {
 				ap.Ciclo = &ciclo
 			}
+			if cmd.Flags().Changed("versao") {
+				ap.Versao = &versao
+			}
 			if cmd.Flags().Changed("modelo") {
 				ap.Modelo = &modelo
 			}
@@ -103,13 +106,14 @@ func (a *App) usPRAprovarCmd() *cobra.Command {
 				return err
 			}
 			return a.emit(res, func(w io.Writer) error {
-				_, err := fmt.Fprintf(w, "%s c%d r%d aprovada pr=%s sha=%s\n", res.US, res.Ciclo, res.Rodada, res.PRURL, res.SHA)
+				_, err := fmt.Fprintf(w, "%s c%d r%d v%d aprovada pr=%s sha=%s\n", res.US, res.Ciclo, res.Rodada, res.Versao, res.PRURL, res.SHA)
 				return err
 			})
 		},
 	}
 	cmd.Flags().IntVar(&ciclo, "ciclo", 0, "ciclo da US (padrão: ciclo atual)")
 	cmd.Flags().IntVar(&rodada, "rodada", 0, "número da rodada de aprovação (obrigatório)")
+	cmd.Flags().IntVar(&versao, "versao", 0, "versão explícita da entrega/aprovação na rodada (opcional)")
 	cmd.Flags().StringVar(&prURL, "pr", "", "URL completa da PR ou MR (obrigatória)")
 	cmd.Flags().StringVar(&sha, "sha", "", "SHA aprovado (obrigatório)")
 	cmd.Flags().StringVar(&modelo, "modelo", "", "modelo do revisor que aprovou")
@@ -118,7 +122,7 @@ func (a *App) usPRAprovarCmd() *cobra.Command {
 
 func (a *App) usClasseDecisaoCmd() *cobra.Command {
 	var ciclo int
-	var prURL, classe, pendencia, alternativas, evidencias string
+	var prURL, classe, escalada, pendencia, alternativas, evidencias string
 	var resolver bool
 	cmd := &cobra.Command{
 		Use:   "classe-decisao <ref>",
@@ -132,6 +136,9 @@ func (a *App) usClasseDecisaoCmd() *cobra.Command {
 			d := central.DecisaoClasse{PRURL: prURL, ClasseCausa: classe, Resolver: resolver}
 			if cmd.Flags().Changed("ciclo") {
 				d.Ciclo = &ciclo
+			}
+			if cmd.Flags().Changed("escalada") {
+				d.EscaladaCodigo = &escalada
 			}
 			if cmd.Flags().Changed("pendencia") {
 				d.PendenciaChave = &pendencia
@@ -147,7 +154,7 @@ func (a *App) usClasseDecisaoCmd() *cobra.Command {
 				return err
 			}
 			return a.emit(res, func(w io.Writer) error {
-				_, err := fmt.Fprintf(w, "%s c%d classe=%s status=%s\n", res.US, res.Ciclo, res.ClasseCausa, res.Status)
+				_, err := fmt.Fprintf(w, "%s c%d classe=%s escalada=%s status=%s\n", res.US, res.Ciclo, res.ClasseCausa, res.EscaladaCodigo, res.Status)
 				return err
 			})
 		},
@@ -155,6 +162,7 @@ func (a *App) usClasseDecisaoCmd() *cobra.Command {
 	cmd.Flags().IntVar(&ciclo, "ciclo", 0, "ciclo da US (padrão: ciclo atual)")
 	cmd.Flags().StringVar(&prURL, "pr", "", "URL completa da PR ou MR (obrigatória)")
 	cmd.Flags().StringVar(&classe, "classe", "", "slug da classe de causa (obrigatória)")
+	cmd.Flags().StringVar(&escalada, "escalada", "", "código único da escalada (opcional; padrão: mais recente)")
 	cmd.Flags().StringVar(&pendencia, "pendencia", "", "chave da pendência associada (ex.: orq/145#P1)")
 	cmd.Flags().StringVar(&alternativas, "alternativas", "", "alternativas de desenho apresentadas")
 	cmd.Flags().StringVar(&evidencias, "evidencias", "", "evidências consolidadas da recorrência")

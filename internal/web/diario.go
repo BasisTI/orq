@@ -98,6 +98,7 @@ var titulosDoDiario = map[string]string{
 	"us.despacho_conferido":   "Identidade e modelo conferidos",
 	"us.despacho_divergencia": "Divergência de identidade ou modelo",
 	"us.retomada_solicitada":  "Retomada de sessão autorizada",
+	"us.retomada_em_envio":    "Retomada de sessão assumida para envio",
 	"us.retomada_atualizada":  "Retomada de sessão atualizada",
 	"us.retomada_impedida":    "Retomada de sessão impedida",
 	"us.achado":               "Achado de revisão registrado",

@@ -679,7 +679,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			}
 
 			cRet, aRet := montarExtra("rt", "criada_em")
-			qRet := `SELECT rt.id, rt.projeto, rt.ref, rt.onda_id, rt.ciclo, rt.rodada, rt.tentativa,
+			qRet := `SELECT rt.id, rt.projeto, rt.ref, rt.onda_id, rt.ciclo, rt.rodada, rt.papel, rt.tentativa,
 				rt.chave, rt.modo, rt.motivo, rt.reserva_id, rt.geracao, rt.pane_id, rt.sha,
 				rt.coordenador, rt.max_tentativas, rt.status, rt.impedimento, rt.fim_testes_em,
 				rt.criada_em, rt.atualizada_em, rt.concluida_em
@@ -731,7 +731,8 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 
 			cDec, aDec := montarExtra("d", "criada_em")
 			qDec := `SELECT d.id, d.projeto, d.ref, d.onda_id, d.ciclo, d.pr_url, d.classe_causa,
-				d.primeira_rodada, d.primeira_em, d.escalada_rodada, d.escalada_em, d.pendencia_chave, d.alternativas, d.evidencias,
+				d.sequencia, d.escalada_codigo, d.primeira_rodada, d.primeira_em, d.escalada_rodada, d.escalada_em,
+				d.pendencia_numero, d.pendencia_chave, d.alternativas, d.evidencias,
 				d.status, d.rodada_decisao, d.decisao_em, d.criada_em, d.atualizada_em
 				FROM revisao_classe_decisao d JOIN us u ON u.projeto = d.projeto AND u.ref = d.ref JOIN onda o ON o.id = u.onda_id WHERE 1=1` + filtroDono + cDec + ` ORDER BY d.id`
 			drows, err := tx.QueryContext(ctx, qDec, append(append([]any{}, argsDono...), aDec...)...)
@@ -1075,15 +1076,24 @@ func agregarPorClasse(achados []AchadoRevisao, decisoes []RevisaoClasseDecisao) 
 			a.m.EscaladasClasse++
 		}
 	}
+	episodiosPorClasse := map[chave]int{}
 	for _, d := range decisoes {
 		a := obter(d.PRURL, d.ClasseCausa)
-		a.m.DecisoesDesenho++
+		episodiosPorClasse[chave{d.PRURL, d.ClasseCausa}]++
+		if d.Status == StatusDecisaoClasseResolvida {
+			a.m.DecisoesDesenho++
+		}
 		if d.DecisaoEm != nil {
 			if tIni, err1 := time.Parse(time.RFC3339, d.PrimeiraEm); err1 == nil {
 				if tFim, err2 := time.Parse(time.RFC3339, *d.DecisaoEm); err2 == nil && !tFim.Before(tIni) {
 					a.ivsDec = append(a.ivsDec, intervalo{inicio: tIni.UTC(), fim: tFim.UTC()})
 				}
 			}
+		}
+	}
+	for k, nEp := range episodiosPorClasse {
+		if a := mapa[k]; a != nil && nEp > a.m.EscaladasClasse {
+			a.m.EscaladasClasse = nEp
 		}
 	}
 	sort.Slice(ordem, func(i, j int) bool {
@@ -1484,7 +1494,7 @@ func resumirMetricas(revs []RevisaoRodada, ciclos []MetricaCiclo, classes []Metr
 			}
 		case StatusRetomadaAutorizada:
 			res.Retomadas.AutorizadasSemEnvio++
-		case StatusRetomadaIncerta:
+		case StatusRetomadaEmEnvio, StatusRetomadaIncerta:
 			res.Retomadas.Incertas++
 		case StatusRetomadaImpedida:
 			res.Retomadas.Impedidas++
