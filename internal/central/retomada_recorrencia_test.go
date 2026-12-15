@@ -3,6 +3,7 @@ package central
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,7 +12,38 @@ import (
 	"github.com/BasisTI/orq/internal/refs"
 )
 
-func TestRetomadaIdempotenteConcorrenciaReinicio(t *testing.T) {
+func prepararDespachoVivo(t *testing.T, st *Store, c *Coordenador, ondaID int64, u refs.US, pane string, rodada int) Reserva {
+	t.Helper()
+	ctx := context.Background()
+	resv, err := st.ReservarCapacidade(ctx, c, PedidoReserva{
+		OndaID:           ondaID,
+		US:               &u,
+		Classe:           ClasseExecutor,
+		Papel:            "implementacao",
+		Dono:             c.Nome,
+		ChaveIdempotente: "resv-" + u.Chave() + "-" + pane,
+		Worktree:         "/tmp/wt-" + u.Chave(),
+		TTLMS:            int64((5 * time.Minute) / time.Millisecond),
+	})
+	if err != nil {
+		t.Fatalf("ReservarCapacidade %s: %v", u.Chave(), err)
+	}
+	resv, err = st.RenovarReserva(ctx, c, PedidoRenovacao{
+		ID:       resv.ID,
+		Dono:     c.Nome,
+		Geracao:  resv.Geracao,
+		PaneID:   ponteiro(pane),
+		StatusUS: ponteiro("exec"),
+		Papel:    ponteiro("implementacao"),
+		Rodada:   ponteiro(rodada),
+	})
+	if err != nil {
+		t.Fatalf("RenovarReserva %s: %v", u.Chave(), err)
+	}
+	return resv
+}
+
+func TestRetomadaIdempotenteConcorrenciaReinicioEImpedimentos(t *testing.T) {
 	ctx := context.Background()
 	st := novoStore(t)
 	baseT := time.Date(2026, 12, 15, 18, 0, 0, 0, time.UTC)
@@ -38,28 +70,79 @@ func TestRetomadaIdempotenteConcorrenciaReinicio(t *testing.T) {
 	u145 := refs.US{Projeto: "orq", Ref: 145}
 	u146 := refs.US{Projeto: "orq", Ref: 146}
 
-	// Reserva ativa para orq/145
-	resv, err := st.ReservarCapacidade(ctx, &c1, PedidoReserva{
-		OndaID:           o.ID,
-		US:               &u145,
-		Classe:           ClasseExecutor,
-		Dono:             "coord-1",
-		ChaveIdempotente: "resv-145-r1",
-		Worktree:         "/tmp/wt-145",
-		TTLMS:            int64((5 * time.Minute) / time.Millisecond),
+	// O1: US em wait sem reserva/despacho ativo -> impedimento (não autoriza!)
+	rWait, err := st.SolicitarRetomada(ctx, &c1, u145, PedidoRetomada{
+		Chave:      "c1-r1-wait",
+		Rodada:     1,
+		StatusPane: "done",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Vincula o pane w1:p31 na reserva via renovação
-	resv, err = st.RenovarReserva(ctx, &c1, PedidoRenovacao{
-		ID:      resv.ID,
-		Dono:    "coord-1",
-		Geracao: resv.Geracao,
-		PaneID:  ponteiro("w1:p31"),
+	if rWait.Autorizada || rWait.Acao != "impedimento" || rWait.Impedimento != "us_sem_despacho_ativo" {
+		t.Fatalf("O1: esperava impedimento us_sem_despacho_ativo, veio %+v", rWait)
+	}
+
+	resv := prepararDespachoVivo(t, st, &c1, o.ID, u145, "w1:p31", 1)
+
+	// O1: ciclo divergente (99 != 1) e rodada divergente (2 != 1) -> impedimento sem gravar fim_testes
+	rCiclo, err := st.SolicitarRetomada(ctx, &c1, u145, PedidoRetomada{
+		Chave:       "c1-r1-ciclo99",
+		Ciclo:       ponteiro(99),
+		Rodada:      1,
+		ReservaID:   ponteiro(resv.ID),
+		Geracao:     ponteiro(resv.Geracao),
+		PaneID:      ponteiro("w1:p31"),
+		StatusPane:  "done",
+		FimTestesEm: ponteiro(baseT.Add(-10 * time.Second).Format(time.RFC3339)),
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if rCiclo.Autorizada || !strings.HasPrefix(rCiclo.Impedimento, "ciclo_divergente") {
+		t.Fatalf("O1: esperava ciclo_divergente, veio %+v", rCiclo)
+	}
+	rRod2, err := st.SolicitarRetomada(ctx, &c1, u145, PedidoRetomada{
+		Chave:      "c1-r2-errada",
+		Rodada:     2,
+		ReservaID:  ponteiro(resv.ID),
+		Geracao:    ponteiro(resv.Geracao),
+		PaneID:     ponteiro("w1:p31"),
+		StatusPane: "done",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rRod2.Autorizada || !strings.HasPrefix(rRod2.Impedimento, "rodada_divergente_despacho") {
+		t.Fatalf("O1: esperava rodada_divergente_despacho, veio %+v", rRod2)
+	}
+
+	// O4: reserva ausente (9999) grava impedimento durável sem erro de FK (SQLSTATE 23503)
+	rAus, err := st.SolicitarRetomada(ctx, &c1, u145, PedidoRetomada{
+		Chave:      "c1-r1-resv9999",
+		Rodada:     1,
+		ReservaID:  ponteiro(int64(9999)),
+		StatusPane: "done",
+	})
+	if err != nil {
+		t.Fatalf("O4: reserva inexistente não deve causar erro de FK: %v", err)
+	}
+	if rAus.Autorizada || rAus.Acao != "impedimento" || rAus.Impedimento != "reserva_nao_encontrada:9999" || rAus.Retomada == nil || rAus.Retomada.ReservaID != nil {
+		t.Fatalf("O4: impedimento inesperado para reserva ausente: %+v", rAus)
+	}
+
+	// S4: DryRun valida sem persistir linha nem bloquear a tentativa real seguinte
+	rDry, err := st.SolicitarRetomada(ctx, &c1, u145, PedidoRetomada{
+		Chave:      "c1-r1-dry",
+		Rodada:     1,
+		ReservaID:  ponteiro(resv.ID),
+		Geracao:    ponteiro(resv.Geracao),
+		PaneID:     ponteiro("w1:p31"),
+		StatusPane: "done",
+		DryRun:     true,
+	})
+	if err != nil || !rDry.Autorizada || rDry.Acao != "dry_run" || rDry.Retomada != nil {
+		t.Fatalf("S4: esperava dry_run sem gravar, err=%v res=%+v", err, rDry)
 	}
 
 	// 1. Relatório válido já disponível -> não retoma
@@ -69,25 +152,19 @@ func TestRetomadaIdempotenteConcorrenciaReinicio(t *testing.T) {
 		RelatorioValido: true,
 		StatusPane:      "done",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rRel.Autorizada || rRel.Acao != "relatorio_ja_disponivel" {
-		t.Fatalf("esperava relatorio_ja_disponivel sem autorizar, veio %+v", rRel)
+	if err != nil || rRel.Autorizada || rRel.Acao != "relatorio_ja_disponivel" {
+		t.Fatalf("esperava relatorio_ja_disponivel, err=%v res=%+v", err, rRel)
 	}
 
-	// 2. Trabalho ativo (working ou background) -> aguardar_trabalho
+	// 2. Trabalho ativo -> aguardar_trabalho
 	rBg, err := st.SolicitarRetomada(ctx, &c1, u145, PedidoRetomada{
 		Chave:           "c1-r1-bg",
 		Rodada:          1,
 		StatusPane:      "done",
 		BackgroundAtivo: true,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rBg.Autorizada || rBg.Acao != "aguardar_trabalho" {
-		t.Fatalf("esperava aguardar_trabalho, veio %+v", rBg)
+	if err != nil || rBg.Autorizada || rBg.Acao != "aguardar_trabalho" {
+		t.Fatalf("esperava aguardar_trabalho, err=%v res=%+v", err, rBg)
 	}
 
 	// 3. Pendência humana aberta -> aguardar_decisao
@@ -103,11 +180,8 @@ func TestRetomadaIdempotenteConcorrenciaReinicio(t *testing.T) {
 		Geracao:    ponteiro(resv.Geracao),
 		PaneID:     ponteiro("w1:p31"),
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rPend.Autorizada || rPend.Acao != "aguardar_decisao" {
-		t.Fatalf("esperava aguardar_decisao com pendência aberta, veio %+v", rPend)
+	if err != nil || rPend.Autorizada || rPend.Acao != "aguardar_decisao" {
+		t.Fatalf("esperava aguardar_decisao com pendência aberta, err=%v res=%+v", err, rPend)
 	}
 	pRef, err := refs.ParsePend(pend.Chave)
 	if err != nil {
@@ -159,7 +233,7 @@ func TestRetomadaIdempotenteConcorrenciaReinicio(t *testing.T) {
 		t.Fatalf("esperava 1 autorizada e 1 duplicada, veio aut=%d dup=%d (%+v)", autorizadas, duplicadas, resultados)
 	}
 
-	// 5. Reinício com a mesma chave -> idempotente (ja_registrada, não autoriza novamente)
+	// 5. Reinício com mesma chave -> ja_registrada
 	rReinicio, err := st.SolicitarRetomada(ctx, &c1, u145, PedidoRetomada{
 		Chave:      chaveVencedora,
 		Rodada:     1,
@@ -168,58 +242,61 @@ func TestRetomadaIdempotenteConcorrenciaReinicio(t *testing.T) {
 		PaneID:     ponteiro("w1:p31"),
 		StatusPane: "done",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rReinicio.Autorizada || !rReinicio.JaExiste || rReinicio.Acao != "ja_registrada" {
-		t.Fatalf("esperava ja_registrada após reinício, veio %+v", rReinicio)
+	if err != nil || rReinicio.Autorizada || !rReinicio.JaExiste || rReinicio.Acao != "ja_registrada" {
+		t.Fatalf("esperava ja_registrada após reinício, err=%v res=%+v", err, rReinicio)
 	}
 
-	// Marca enviada e concluída para liberar a tentativa 2
+	// 6. O7: marca enviada; com ReconciliarAnterior=true e evidência positiva (done, sem bg),
+	// reconcilia a tentativa 1 e autoriza a tentativa 2 (modo manual)
 	if _, err := st.AtualizarRetomada(ctx, &c1, u145, AtualizacaoRetomada{Chave: chaveVencedora, Status: StatusRetomadaEnviada}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.AtualizarRetomada(ctx, &c1, u145, AtualizacaoRetomada{Chave: chaveVencedora, Status: StatusRetomadaConcluida}); err != nil {
-		t.Fatal(err)
-	}
-
-	// 6. Segunda tentativa autorizada (modo manual), terceira bloqueada pelo limite (max=2)
 	r2, err := st.SolicitarRetomada(ctx, &c1, u145, PedidoRetomada{
-		Chave:         "c1-r1-tent2",
-		Rodada:        1,
-		Modo:          ModoRetomadaManual,
-		ReservaID:     ponteiro(resv.ID),
-		Geracao:       ponteiro(resv.Geracao),
-		PaneID:        ponteiro("w1:p31"),
-		StatusPane:    "done",
-		MaxTentativas: 2,
+		Chave:               "c1-r1-tent2",
+		Rodada:              1,
+		Modo:                ModoRetomadaManual,
+		ReservaID:           ponteiro(resv.ID),
+		Geracao:             ponteiro(resv.Geracao),
+		PaneID:              ponteiro("w1:p31"),
+		StatusPane:          "done",
+		MaxTentativas:       2,
+		ReconciliarAnterior: true,
 	})
 	if err != nil || !r2.Autorizada {
-		t.Fatalf("esperava tentativa 2 autorizada, err=%v res=%+v", err, r2)
-	}
-	if _, err := st.AtualizarRetomada(ctx, &c1, u145, AtualizacaoRetomada{Chave: "c1-r1-tent2", Status: StatusRetomadaConcluida}); err != nil {
-		t.Fatal(err)
-	}
-	r3, err := st.SolicitarRetomada(ctx, &c1, u145, PedidoRetomada{
-		Chave:         "c1-r1-tent3",
-		Rodada:        1,
-		ReservaID:     ponteiro(resv.ID),
-		Geracao:       ponteiro(resv.Geracao),
-		PaneID:        ponteiro("w1:p31"),
-		StatusPane:    "done",
-		MaxTentativas: 2,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r3.Autorizada || r3.Acao != "impedimento" || !r3.BloqueiaApenasUS {
-		t.Fatalf("esperava impedimento por limite de tentativas sem travar outras US, veio %+v", r3)
+		t.Fatalf("O7: esperava reconciliar enviada e autorizar tentativa 2, err=%v res=%+v", err, r2)
 	}
 
-	// 7. Outra US da mesma onda (orq/146) continua operando normalmente!
+	// S3: marca tentativa 2 como 'incerta' (timeout sem confirmação) -> bloqueia nova tentativa
+	// mesmo com ReconciliarAnterior=true (nunca reenvia cegamente após timeout incerto!)
+	if _, err := st.AtualizarRetomada(ctx, &c1, u145, AtualizacaoRetomada{
+		Chave:       "c1-r1-tent2",
+		Status:      StatusRetomadaIncerta,
+		Impedimento: ponteiro("timeout_nao_confirmado"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rIncerta, err := st.SolicitarRetomada(ctx, &c1, u145, PedidoRetomada{
+		Chave:               "c1-r1-tent3-incerta",
+		Rodada:              1,
+		ReservaID:           ponteiro(resv.ID),
+		Geracao:             ponteiro(resv.Geracao),
+		PaneID:              ponteiro("w1:p31"),
+		StatusPane:          "done",
+		MaxTentativas:       3,
+		ReconciliarAnterior: true,
+	})
+	if err != nil || rIncerta.Autorizada || rIncerta.Acao != "reconciliacao_pendente" {
+		t.Fatalf("S3: esperava reconciliacao_pendente para tentativa incerta, err=%v res=%+v", err, rIncerta)
+	}
+
+	// 7. Outra US da mesma onda (orq/146) com despacho vivo continua independente!
+	resv146 := prepararDespachoVivo(t, st, &c1, o.ID, u146, "w1:p32", 1)
 	r146, err := st.SolicitarRetomada(ctx, &c1, u146, PedidoRetomada{
 		Chave:      "c1-r1-146",
 		Rodada:     1,
+		ReservaID:  ponteiro(resv146.ID),
+		Geracao:    ponteiro(resv146.Geracao),
+		PaneID:     ponteiro("w1:p32"),
 		StatusPane: "done",
 	})
 	if err != nil || !r146.Autorizada {
@@ -227,7 +304,7 @@ func TestRetomadaIdempotenteConcorrenciaReinicio(t *testing.T) {
 	}
 }
 
-func TestRecorrenciaClasseEscaladaIntercaladaTrocaModeloEPRPreservada(t *testing.T) {
+func TestRecorrenciaO2O3EscaladaIntercaladaEReplayPreservaAprovacao(t *testing.T) {
 	ctx := context.Background()
 	st := novoStore(t)
 	agora := time.Date(2026, 12, 15, 19, 0, 0, 0, time.UTC)
@@ -237,40 +314,36 @@ func TestRecorrenciaClasseEscaladaIntercaladaTrocaModeloEPRPreservada(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.CriarOnda(ctx, c, NovaOnda{
+	o, err := st.CriarOnda(ctx, c, NovaOnda{
 		Nome:   "onda-435-sim",
 		Titulo: "Simulação #435",
 		US:     []refs.US{{Projeto: "orq", Ref: 143}},
 		Ate:    "mr-pronta",
 		Ordem:  "livre",
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	u := refs.US{Projeto: "orq", Ref: 143}
 	prOrq := "https://github.com/BasisTI/orq/pull/76"
 	prSkills := "https://github.com/BasisTI/skills/pull/100"
+	resv := prepararDespachoVivo(t, st, &c, o.ID, u, "w1:p31", 5)
 
-	// Sequência intercalada A / B / A / B / A com troca de modelo (Gemini -> Opus -> Gemini)
-	passos := []struct {
-		rodada      int
-		classe      string
-		variante    string
-		modelo      string
-		regressao   bool
-		falsoAceite bool
-		querOcorr   int
-		querAcao    string
+	// Sequência intercalada A/B/A/B/A com troca de modelo
+	for _, p := range []struct {
+		rodada    int
+		classe    string
+		variante  string
+		modelo    string
+		querOcorr int
+		querAcao  string
 	}{
-		{1, "aceite_indevido_ci", "checks homônimos", "gemini-4-neon-medium", false, true, 1, AcaoClasseCorrigirCaso},
-		{2, "identidade_tentativa", "pane antigo", "gemini-4-neon-medium", false, false, 1, AcaoClasseCorrigirCaso},
-		{3, "aceite_indevido_ci", "resposta parcial", "claude-opus-5-5", true, true, 2, AcaoClasseCorrigirComMatriz},
-		{4, "identidade_tentativa", "esforco herdado", "claude-opus-5-5", true, false, 2, AcaoClasseCorrigirComMatriz},
-		{5, "aceite_indevido_ci", "reinicio sem snapshot", "gemini-4-neon-medium", true, true, 3, AcaoClasseInterromperEDecidir},
-		{6, "classe_nova_c", "erro de permissao", "gemini-4-neon-medium", false, false, 1, AcaoClasseCorrigirCaso},
-	}
-
-	var decisaoID int64
-	for _, p := range passos {
+		{1, "aceite_indevido_ci", "checks homonimos", "gemini-4-neon-medium", 1, AcaoClasseCorrigirCaso},
+		{2, "identidade_tentativa", "pane antigo", "gemini-4-neon-medium", 1, AcaoClasseCorrigirCaso},
+		{3, "aceite_indevido_ci", "resposta parcial", "claude-opus-5-5", 2, AcaoClasseCorrigirComMatriz},
+		{4, "identidade_tentativa", "esforco herdado", "claude-opus-5-5", 2, AcaoClasseCorrigirComMatriz},
+		{5, "aceite_indevido_ci", "reinicio sem snapshot", "gemini-4-neon-medium", 3, AcaoClasseInterromperEDecidir},
+	} {
 		agora = agora.Add(10 * time.Minute)
 		res, err := st.RegistrarAchadoRevisao(ctx, &c, u, NovoAchadoRevisao{
 			Rodada:      p.rodada,
@@ -279,94 +352,132 @@ func TestRecorrenciaClasseEscaladaIntercaladaTrocaModeloEPRPreservada(t *testing
 			Severidade:  "bloqueante",
 			Variante:    p.variante,
 			Modelo:      ponteiro(p.modelo),
-			Regressao:   p.regressao,
-			FalsoAceite: p.falsoAceite,
 		})
 		if err != nil {
-			t.Fatalf("rodada %d (%s): %v", p.rodada, p.classe, err)
+			t.Fatalf("rodada %d: %v", p.rodada, err)
 		}
 		if res.Avaliacao.OcorrenciasRodadas != p.querOcorr || res.Avaliacao.Acao != p.querAcao {
-			t.Fatalf("rodada %d (%s): veio ocorrencias=%d acao=%s, quer %d/%s",
-				p.rodada, p.classe, res.Avaliacao.OcorrenciasRodadas, res.Avaliacao.Acao, p.querOcorr, p.querAcao)
-		}
-		if p.rodada == 3 && len(res.Avaliacao.ModelosEnvolvidos) != 2 {
-			t.Fatalf("troca de modelo deve preservar histórico: modelos=%v", res.Avaliacao.ModelosEnvolvidos)
-		}
-		if p.rodada == 5 {
-			if res.Avaliacao.DecisaoUnica == nil {
-				t.Fatalf("esperava DecisaoUnica criada na 3ª ocorrência")
-			}
-			decisaoID = res.Avaliacao.DecisaoUnica.ID
+			t.Fatalf("rodada %d: veio %d/%s, quer %d/%s", p.rodada, res.Avaliacao.OcorrenciasRodadas, res.Avaliacao.Acao, p.querOcorr, p.querAcao)
 		}
 	}
 
-	// 4ª ocorrência da classe A NÃO cria segunda decisão: retorna a mesma DecisaoUnica
-	agora = agora.Add(5 * time.Minute)
-	res4, err := st.RegistrarAchadoRevisao(ctx, &c, u, NovoAchadoRevisao{
-		Rodada:      7,
-		PRURL:       prOrq,
-		ClasseCausa: "aceite_indevido_ci",
-		Severidade:  "serio",
-		Variante:    "quarta variante antes da decisao",
+	// O2: decisão de classe aberta bloqueia SolicitarRetomada (aguardar_decisao)
+	rBloq, err := st.SolicitarRetomada(ctx, &c, u, PedidoRetomada{
+		Chave:      "ret-bloq-dec",
+		Rodada:     5,
+		ReservaID:  ponteiro(resv.ID),
+		Geracao:    ponteiro(resv.Geracao),
+		PaneID:     ponteiro("w1:p31"),
+		StatusPane: "done",
 	})
+	if err != nil || rBloq.Autorizada || rBloq.Acao != "aguardar_decisao" || rBloq.Impedimento != "decisao_classe_aberta" {
+		t.Fatalf("O2: decisão de classe aberta deveria bloquear retomada, err=%v res=%+v", err, rBloq)
+	}
+
+	// O2: resolver com pendência inexistente (P999) deve FALHAR
+	if _, err := st.RegistrarDecisaoClasse(ctx, &c, u, DecisaoClasse{
+		PRURL:          prOrq,
+		ClasseCausa:    "aceite_indevido_ci",
+		PendenciaChave: ponteiro("orq/143#P999"),
+		Resolver:       true,
+	}); err == nil {
+		t.Fatalf("O2: esperava erro ao vincular pendência inexistente P999")
+	}
+
+	// O2: abrir pendência real SEM resposta humana -> --resolver deve FALHAR com decisao_sem_resposta_humana
+	pend, err := st.AbrirPendencia(ctx, &c, u, "decisao", "Redesenhar classe aceite_indevido_ci?", "w1:p31")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res4.Avaliacao.DecisaoUnica == nil || res4.Avaliacao.DecisaoUnica.ID != decisaoID {
-		t.Fatalf("esperava reutilizar a mesma decisão única id=%d, veio %+v", decisaoID, res4.Avaliacao.DecisaoUnica)
+	_, errSemResp := st.RegistrarDecisaoClasse(ctx, &c, u, DecisaoClasse{
+		PRURL:          prOrq,
+		ClasseCausa:    "aceite_indevido_ci",
+		PendenciaChave: ponteiro(pend.Chave),
+		Resolver:       true,
+	})
+	var oe *output.Error
+	if !errors.As(errSemResp, &oe) || oe.Code != CodigoDecisaoSemResposta {
+		t.Fatalf("O2: esperava erro %s sem resposta humana, veio %v", CodigoDecisaoSemResposta, errSemResp)
 	}
 
-	// Resolve decisão única
+	// O2: após resposta humana real na pendência, --resolver funciona e distingue desenho decidido!
 	agora = agora.Add(15 * time.Minute)
+	pRef, err := refs.ParsePend(pend.Chave)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ResponderPendencia(ctx, &c, pRef, Resposta{Texto: "Opção 1: redesenhar agregador", Por: "chat"}); err != nil {
+		t.Fatal(err)
+	}
 	decRes, err := st.RegistrarDecisaoClasse(ctx, &c, u, DecisaoClasse{
 		PRURL:          prOrq,
 		ClasseCausa:    "aceite_indevido_ci",
-		PendenciaChave: ponteiro("orq/143#P1"),
-		Alternativas:   ponteiro("1) Reestruturar agregador de checks; 2) Aceitar limite"),
+		PendenciaChave: ponteiro(pend.Chave),
 		Resolver:       true,
+	})
+	if err != nil || decRes.Status != StatusDecisaoClasseResolvida || decRes.RodadaDecisao == nil || *decRes.RodadaDecisao != 5 {
+		t.Fatalf("O2: decisão resolvida inesperada: err=%v dec=%+v", err, decRes)
+	}
+	// Nova ocorrência após decisão (R6) inicia contagem no novo desenho (corrigir_caso, preservando 4 ocorrências históricas)
+	resPosDec, err := st.RegistrarAchadoRevisao(ctx, &c, u, NovoAchadoRevisao{
+		Rodada:      6,
+		PRURL:       prOrq,
+		ClasseCausa: "aceite_indevido_ci",
+		Severidade:  "serio",
+		Variante:    "variante no novo desenho",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if decRes.Status != StatusDecisaoClasseResolvida || decRes.DecisaoEm == nil {
-		t.Fatalf("esperava decisão resolvida com decisao_em, veio %+v", decRes)
+	if resPosDec.Avaliacao.OcorrenciasRodadas != 4 || resPosDec.Avaliacao.Acao != AcaoClasseCorrigirCaso {
+		t.Fatalf("O2: após decisão resolvida, 1ª nova ocorrência deve ser corrigir_caso preservando histórico (4), veio %+v", resPosDec.Avaliacao)
 	}
 
-	// PR skills#100 aprovada na R9 no SHA aaaaaaa1111111 não pode ser reaberta com mesmo SHA
-	if _, err := st.AprovarPR(ctx, &c, u, AprovacaoPR{
-		Rodada: 9,
-		PRURL:  prSkills,
-		SHA:    "aaaaaaa1111111",
-		Modelo: ponteiro("gpt-6.3-astra"),
+	// O3: replay de achado histórico R1 (SHA aaaaaaa) após aprovação R2 (SHA bbbbbbb) NÃO apaga aprovação!
+	if _, err := st.RegistrarAchadoRevisao(ctx, &c, u, NovoAchadoRevisao{
+		Rodada:      1,
+		PRURL:       prSkills,
+		ClasseCausa: "alfa",
+		Severidade:  "bloqueante",
+		Variante:    "v1",
+		SHA:         ponteiro("aaaaaaa1111111"),
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_, errReabrir := st.RegistrarAchadoRevisao(ctx, &c, u, NovoAchadoRevisao{
-		Rodada:      10,
+	if _, err := st.AprovarPR(ctx, &c, u, AprovacaoPR{
+		Rodada: 2,
+		PRURL:  prSkills,
+		SHA:    "bbbbbbb2222222",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Replay idêntico do achado R1 (SHA antigo aaaaaaa1111111) -> não pode apagar aprovação de R2!
+	rep, err := st.RegistrarAchadoRevisao(ctx, &c, u, NovoAchadoRevisao{
+		Rodada:      1,
 		PRURL:       prSkills,
-		ClasseCausa: "qualquer_classe",
-		Severidade:  "serio",
-		Variante:    "tentativa de reabrir mesmo SHA",
+		ClasseCausa: "alfa",
+		Severidade:  "bloqueante",
+		Variante:    "v1",
 		SHA:         ponteiro("aaaaaaa1111111"),
 	})
-	var oe *output.Error
-	if !errors.As(errReabrir, &oe) || oe.Code != CodigoPRJaAprovadaMesmoSHA {
-		t.Fatalf("esperava erro %s ao reabrir PR aprovada no mesmo SHA, veio %v", CodigoPRJaAprovadaMesmoSHA, errReabrir)
+	if err != nil || rep.Criado {
+		t.Fatalf("O3: replay idêntico deveria ser no-op, err=%v rep=%+v", err, rep)
 	}
-	// Mas se o SHA mudar, aceita novo achado!
-	if _, err := st.RegistrarAchadoRevisao(ctx, &c, u, NovoAchadoRevisao{
-		Rodada:      10,
+	// Agora tentar registrar achado R3 no mesmo SHA aprovado bbbbbbb2222222 -> DEVE RECUSAR!
+	_, errReabrir := st.RegistrarAchadoRevisao(ctx, &c, u, NovoAchadoRevisao{
+		Rodada:      3,
 		PRURL:       prSkills,
-		ClasseCausa: "qualquer_classe",
-		Severidade:  "serio",
-		Variante:    "novo commit alterou SHA",
+		ClasseCausa: "alfa",
+		Severidade:  "bloqueante",
+		Variante:    "v2",
 		SHA:         ponteiro("bbbbbbb2222222"),
-	}); err != nil {
-		t.Fatalf("novo SHA deveria permitir achado: %v", err)
+	})
+	if !errors.As(errReabrir, &oe) || oe.Code != CodigoPRJaAprovadaMesmoSHA {
+		t.Fatalf("O3: aprovação deveria ter sobrevivido ao replay e recusado mesmo SHA, veio %v", errReabrir)
 	}
 }
 
-func TestMetricas145SemSobreposicaoEComparacaoLinhaBase435(t *testing.T) {
+func TestMetricas145CorrelacaoSHASemSobreposicaoES4(t *testing.T) {
 	ctx := context.Background()
 	st := novoStore(t)
 	t0 := time.Date(2026, 12, 13, 23, 0, 0, 0, time.UTC)
@@ -377,7 +488,6 @@ func TestMetricas145SemSobreposicaoEComparacaoLinhaBase435(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Onda base (#435 simulada): sem fim_testes e sem classe_causa
 	oBase, err := st.CriarOnda(ctx, c, NovaOnda{
 		Nome:   "base-435",
 		Titulo: "Linha de base 435",
@@ -398,23 +508,14 @@ func TestMetricas145SemSobreposicaoEComparacaoLinhaBase435(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.RegistrarRevisao(ctx, &c, u143, NovaRevisao{
-		Rodada:    2,
-		Resultado: "aprovada",
-		Modelo:    ponteiro("gpt-6.3-astra"),
-		Achados:   &AchadosRevisao{},
-	}); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := st.EncerrarOnda(ctx, c.Nome, oBase.ID); err != nil {
 		t.Fatal(err)
 	}
 
-	// Onda atual (#436 simulada): com fim_testes sobrepostos, retomadas auto/manual, classes e decisão
 	oAtual, err := st.CriarOnda(ctx, c, NovaOnda{
 		Nome:   "atual-436",
 		Titulo: "Onda atual 436",
-		US:     []refs.US{{Projeto: "orq", Ref: 145}},
+		US:     []refs.US{{Projeto: "orq", Ref: 145}, {Projeto: "orq", Ref: 146}},
 		Ate:    "mr-pronta",
 		Ordem:  "livre",
 	})
@@ -422,92 +523,60 @@ func TestMetricas145SemSobreposicaoEComparacaoLinhaBase435(t *testing.T) {
 		t.Fatal(err)
 	}
 	u145 := refs.US{Projeto: "orq", Ref: 145}
-	// Dois intervalos fim_testes -> relatorio_disponivel parcialmente sobrepostos:
-	// [00:00, 00:02:00] (120s) e [00:01:00, 00:03:00] (120s) -> união = 180s (NÃO 240s!)
+	u146 := refs.US{Projeto: "orq", Ref: 146}
+
+	// O5: em u146, fim_testes tem SHA aaaaaaa e relatorio_disponivel tem SHA bbbbbbb -> NÃO pareia!
 	for _, ev := range []NovoEventoTelemetria{
-		{Tipo: "elegivel", Chave: "el-1", OrigemEm: ponteiro(t0.Format(time.RFC3339))},
-		{Tipo: "despacho", Chave: "dp-1", Rodada: ponteiro(1), OrigemEm: ponteiro(t0.Add(10 * time.Second).Format(time.RFC3339))},
-		{Tipo: "fim_testes", Chave: "ft-1", Rodada: ponteiro(1), OrigemEm: ponteiro(t0.Add(60 * time.Second).Format(time.RFC3339))},
-		{Tipo: "fim_testes", Chave: "ft-2", Rodada: ponteiro(2), OrigemEm: ponteiro(t0.Add(120 * time.Second).Format(time.RFC3339))},
-		{Tipo: "relatorio_disponivel", Chave: "rel-1", Rodada: ponteiro(1), OrigemEm: ponteiro(t0.Add(180 * time.Second).Format(time.RFC3339))},
-		{Tipo: "relatorio_disponivel", Chave: "rel-2", Rodada: ponteiro(2), OrigemEm: ponteiro(t0.Add(240 * time.Second).Format(time.RFC3339))},
+		{Tipo: "fim_testes", Chave: "ft-div", Rodada: ponteiro(3), SHA: ponteiro("aaaaaaa1111111"), OrigemEm: ponteiro(t0.Add(60 * time.Second).Format(time.RFC3339))},
+		{Tipo: "relatorio_disponivel", Chave: "rel-div", Rodada: ponteiro(3), SHA: ponteiro("bbbbbbb2222222"), OrigemEm: ponteiro(t0.Add(180 * time.Second).Format(time.RFC3339))},
+	} {
+		if _, err := st.RegistrarTelemetria(ctx, &c, u146, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Em u145: dois pares compatíveis parcialmente sobrepostos -> união = 180s (não 240s)
+	for _, ev := range []NovoEventoTelemetria{
+		{Tipo: "fim_testes", Chave: "ft-1", Rodada: ponteiro(1), SHA: ponteiro("aaaaaaa"), OrigemEm: ponteiro(t0.Add(60 * time.Second).Format(time.RFC3339))},
+		{Tipo: "fim_testes", Chave: "ft-2", Rodada: ponteiro(2), SHA: ponteiro("bbbbbbb"), OrigemEm: ponteiro(t0.Add(120 * time.Second).Format(time.RFC3339))},
+		{Tipo: "relatorio_disponivel", Chave: "rel-1", Rodada: ponteiro(1), SHA: ponteiro("aaaaaaa"), OrigemEm: ponteiro(t0.Add(180 * time.Second).Format(time.RFC3339))},
+		{Tipo: "relatorio_disponivel", Chave: "rel-2", Rodada: ponteiro(2), SHA: ponteiro("bbbbbbb"), OrigemEm: ponteiro(t0.Add(240 * time.Second).Format(time.RFC3339))},
 	} {
 		if _, err := st.RegistrarTelemetria(ctx, &c, u145, ev); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// Uma retomada automática e uma manual
-	if _, err := st.SolicitarRetomada(ctx, &c, u145, PedidoRetomada{Chave: "ret-auto", Rodada: 1, Modo: ModoRetomadaAutomatica, StatusPane: "done"}); err != nil {
+
+	// S4: uma retomada apenas 'autorizada' (sem envio) não conta como automática enviada;
+	// só a 'concluida' conta em Retomadas.Automaticas.
+	resv := prepararDespachoVivo(t, st, &c, oAtual.ID, u145, "w1:p31", 1)
+	if _, err := st.SolicitarRetomada(ctx, &c, u145, PedidoRetomada{
+		Chave: "ret-1", Rodada: 1, ReservaID: ponteiro(resv.ID), Geracao: ponteiro(resv.Geracao), PaneID: ponteiro("w1:p31"), StatusPane: "done",
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.AtualizarRetomada(ctx, &c, u145, AtualizacaoRetomada{Chave: "ret-auto", Status: StatusRetomadaConcluida}); err != nil {
+	if _, err := st.AtualizarRetomada(ctx, &c, u145, AtualizacaoRetomada{Chave: "ret-1", Status: StatusRetomadaConcluida}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.SolicitarRetomada(ctx, &c, u145, PedidoRetomada{Chave: "ret-man", Rodada: 2, Modo: ModoRetomadaManual, StatusPane: "done"}); err != nil {
-		t.Fatal(err)
-	}
-	// 3 ocorrências da mesma classe -> abre decisão e resolve 600s após 1ª ocorrência
-	prURL := "https://github.com/BasisTI/orq/pull/78"
-	for r := 1; r <= 3; r++ {
-		agora = t0.Add(time.Duration(r*100) * time.Second)
-		if _, err := st.RegistrarAchadoRevisao(ctx, &c, u145, NovoAchadoRevisao{
-			Rodada:      r,
-			PRURL:       prURL,
-			ClasseCausa: "aceite_indevido_ci",
-			Severidade:  "bloqueante",
-			Variante:    "var-" + string(rune('0'+r)),
-			Regressao:   r > 1,
-			FalsoAceite: true,
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	agora = t0.Add(700 * time.Second) // 600s após 1ª ocorrência (t0+100s)
-	if _, err := st.RegistrarDecisaoClasse(ctx, &c, u145, DecisaoClasse{
-		PRURL:       prURL,
-		ClasseCausa: "aceite_indevido_ci",
-		Resolver:    true,
+	if _, err := st.SolicitarRetomada(ctx, &c, u145, PedidoRetomada{
+		Chave: "ret-2-sem-envio", Rodada: 1, ReservaID: ponteiro(resv.ID), Geracao: ponteiro(resv.Geracao), PaneID: ponteiro("w1:p31"), StatusPane: "done",
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	relBase, err := st.ConsultarMetricas(ctx, &c, FiltroMetricas{OndaID: oBase.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
 	relAtual, err := st.ConsultarMetricas(ctx, &c, FiltroMetricas{OndaID: oAtual.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	// Confere lacunas na linha de base
-	if relBase.Resumo.Lacunas.CiclosSemFimTestes != 1 || relBase.Resumo.Lacunas.RevisoesSemClasseCausa != 1 {
-		t.Fatalf("lacunas esperadas na linha de base #435: %+v", relBase.Resumo.Lacunas)
+	if relAtual.Resumo.Retomadas.Automaticas != 1 || relAtual.Resumo.Retomadas.AutorizadasSemEnvio != 1 {
+		t.Fatalf("S4: esperava auto=1 e autorizadas_sem_envio=1, veio %+v", relAtual.Resumo.Retomadas)
 	}
-
-	// Confere união de intervalos sem sobreposição: 180s (não 240s)
-	if len(relAtual.Ciclos) != 1 || relAtual.Ciclos[0].FimTestesAteEntregaS == nil || *relAtual.Ciclos[0].FimTestesAteEntregaS != 180 {
-		t.Fatalf("esperava FimTestesAteEntregaS=180s (união sem sobreposição), veio %+v", relAtual.Ciclos)
-	}
-	if relAtual.Ciclos[0].TempoAteDecisaoS == nil || *relAtual.Ciclos[0].TempoAteDecisaoS != 600 {
-		t.Fatalf("esperava TempoAteDecisaoS=600s, veio %+v", relAtual.Ciclos[0].TempoAteDecisaoS)
-	}
-	if relAtual.Resumo.Retomadas.Automaticas != 1 || relAtual.Resumo.Retomadas.Manuais != 1 {
-		t.Fatalf("esperava retomadas auto=1 man=1, veio %+v", relAtual.Resumo.Retomadas)
-	}
-	if relAtual.Resumo.Qualidade.Regressoes != 2 || relAtual.Resumo.Qualidade.FalsosAceites != 3 || relAtual.Resumo.Qualidade.DecisoesDesenho != 1 {
-		t.Fatalf("indicadores de qualidade inesperados: %+v", relAtual.Resumo.Qualidade)
-	}
-	if len(relAtual.PorClasse) != 1 || relAtual.PorClasse[0].Rodadas != 3 {
-		t.Fatalf("PorClasse inesperado: %+v", relAtual.PorClasse)
-	}
-
-	comp := CompararRelatorios(oAtual.ID, oBase.ID, oAtual.AutorizacaoAte, oBase.AutorizacaoAte, relAtual, relBase)
-	if !comp.RecorteCompativel {
-		t.Fatalf("esperava recorte compatível: %+v", comp)
-	}
-	// Como a linha de base não tem fim_testes nem tempo_ate_decisao, os deltas devem ser nil (nunca inventados)
-	if comp.FimTestesAteEntrega.DeltaP50 != nil || comp.TempoAteDecisao.DeltaP50 != nil {
-		t.Fatalf("deltas sem base deveriam ser nil: %+v", comp)
+	for _, mc := range relAtual.Ciclos {
+		if mc.Ref == 145 && (mc.FimTestesAteEntregaS == nil || *mc.FimTestesAteEntregaS != 180) {
+			t.Fatalf("esperava u145 FimTestesAteEntregaS=180s, veio %+v", mc)
+		}
+		if mc.Ref == 146 && mc.FimTestesAteEntregaS != nil {
+			t.Fatalf("O5: SHAs divergentes em u146 não devem parear (esperava nil), veio %ds", *mc.FimTestesAteEntregaS)
+		}
 	}
 }

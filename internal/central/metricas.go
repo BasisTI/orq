@@ -106,10 +106,13 @@ type MetricaClasse struct {
 	TempoAteDecisaoS *int64 `json:"tempo_ate_decisao_s"`
 }
 
-// ResumoRetomadas agrega contagens de retomadas automáticas, manuais, impedidas e evitadas (US #145).
+// ResumoRetomadas agrega contagens de retomadas automáticas e manuais (apenas envios comprovados),
+// além de autorizadas sem envio, incertas, impedidas e evitadas por relatório (US #145).
 type ResumoRetomadas struct {
 	Automaticas          int `json:"automaticas"`
 	Manuais              int `json:"manuais"`
+	AutorizadasSemEnvio  int `json:"autorizadas_sem_envio"`
+	Incertas             int `json:"incertas"`
 	Impedidas            int `json:"impedidas"`
 	EvitadasPorRelatorio int `json:"evitadas_por_relatorio"`
 }
@@ -729,7 +732,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			cDec, aDec := montarExtra("d", "criada_em")
 			qDec := `SELECT d.id, d.projeto, d.ref, d.onda_id, d.ciclo, d.pr_url, d.classe_causa,
 				d.primeira_rodada, d.primeira_em, d.escalada_rodada, d.escalada_em, d.pendencia_chave, d.alternativas, d.evidencias,
-				d.status, d.decisao_em, d.criada_em, d.atualizada_em
+				d.status, d.rodada_decisao, d.decisao_em, d.criada_em, d.atualizada_em
 				FROM revisao_classe_decisao d JOIN us u ON u.projeto = d.projeto AND u.ref = d.ref JOIN onda o ON o.id = u.onda_id WHERE 1=1` + filtroDono + cDec + ` ORDER BY d.id`
 			drows, err := tx.QueryContext(ctx, qDec, append(append([]any{}, argsDono...), aDec...)...)
 			if err != nil {
@@ -1182,7 +1185,9 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 		}
 	}
 	for _, rt := range retomadas {
-		if rt.Status == StatusRetomadaAutorizada || rt.Status == StatusRetomadaEnviada || rt.Status == StatusRetomadaConcluida {
+		// S4: conta apenas envios comprovados (enviada/concluida); autorizada sem envio e incerta
+		// não contaminam a contagem de retomadas executadas.
+		if rt.Status == StatusRetomadaEnviada || rt.Status == StatusRetomadaConcluida {
 			if rt.Modo == ModoRetomadaManual {
 				mc.RetomadasManuais++
 			} else {
@@ -1219,6 +1224,7 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 		rodada int
 		ref    string
 		causa  *string
+		sha    *string
 		t      time.Time
 		respT  *time.Time
 	}
@@ -1248,7 +1254,7 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 				despachosAbertos = append(despachosAbertos, aberto{rodada: rodadaDe(x.e), t: x.t})
 			}
 		case "fim_testes":
-			fimTestesAbertos = append(fimTestesAbertos, aberto{rodada: rodadaDe(x.e), t: x.t})
+			fimTestesAbertos = append(fimTestesAbertos, aberto{rodada: rodadaDe(x.e), sha: x.e.SHA, t: x.t})
 		case "relatorio_disponivel":
 			if x.e.Papel != nil && *x.e.Papel == "revisao" {
 				continue
@@ -1257,6 +1263,10 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 			idxFT := -1
 			for i, a := range fimTestesAbertos {
 				if (r == 0 || a.rodada == 0 || a.rodada == r) && !x.t.Before(a.t) {
+					// O5: exige compatibilidade de SHA quando ambos os marcos informam SHA.
+					if a.sha != nil && x.e.SHA != nil && !shasIguais(*a.sha, *x.e.SHA) {
+						continue
+					}
 					idxFT = i
 					break
 				}
@@ -1466,12 +1476,16 @@ func resumirMetricas(revs []RevisaoRodada, ciclos []MetricaCiclo, classes []Metr
 	}
 	for _, rt := range retomadas {
 		switch rt.Status {
-		case StatusRetomadaAutorizada, StatusRetomadaEnviada, StatusRetomadaConcluida:
+		case StatusRetomadaEnviada, StatusRetomadaConcluida:
 			if rt.Modo == ModoRetomadaManual {
 				res.Retomadas.Manuais++
 			} else {
 				res.Retomadas.Automaticas++
 			}
+		case StatusRetomadaAutorizada:
+			res.Retomadas.AutorizadasSemEnvio++
+		case StatusRetomadaIncerta:
+			res.Retomadas.Incertas++
 		case StatusRetomadaImpedida:
 			res.Retomadas.Impedidas++
 		case StatusRetomadaEvitadaRelatorio:

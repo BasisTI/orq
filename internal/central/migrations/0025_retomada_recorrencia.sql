@@ -28,7 +28,7 @@ CREATE TABLE retomada_tentativa (
   sha            TEXT COLLATE "C",
   coordenador    TEXT COLLATE "C",
   max_tentativas BIGINT NOT NULL DEFAULT 2 CHECK (max_tentativas >= 1),
-  status         TEXT COLLATE "C" NOT NULL CHECK (status IN ('autorizada', 'enviada', 'concluida', 'impedida', 'cancelada', 'evitada_relatorio')),
+  status         TEXT COLLATE "C" NOT NULL CHECK (status IN ('autorizada', 'enviada', 'incerta', 'concluida', 'impedida', 'cancelada', 'evitada_relatorio')),
   impedimento    TEXT COLLATE "C",
   fim_testes_em  TEXT COLLATE "C",
   criada_em      TEXT COLLATE "C" NOT NULL,
@@ -40,7 +40,7 @@ CREATE TABLE retomada_tentativa (
 
 CREATE UNIQUE INDEX retomada_tentativa_ativa_unica
   ON retomada_tentativa(projeto, ref, ciclo, rodada)
-  WHERE status IN ('autorizada', 'enviada');
+  WHERE status IN ('autorizada', 'enviada', 'incerta');
 
 CREATE INDEX retomada_tentativa_onda ON retomada_tentativa(onda_id);
 CREATE INDEX retomada_tentativa_us_ciclo ON retomada_tentativa(projeto, ref, ciclo, rodada);
@@ -104,6 +104,7 @@ CREATE TABLE revisao_classe_decisao (
   alternativas    TEXT COLLATE "C",
   evidencias      TEXT COLLATE "C",
   status          TEXT COLLATE "C" NOT NULL CHECK (status IN ('aberta', 'resolvida')),
+  rodada_decisao  BIGINT,
   decisao_em      TEXT COLLATE "C",
   criada_em       TEXT COLLATE "C" NOT NULL,
   atualizada_em   TEXT COLLATE "C" NOT NULL,

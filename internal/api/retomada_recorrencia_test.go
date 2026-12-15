@@ -3,6 +3,7 @@ package api_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/refs"
@@ -27,10 +28,42 @@ func TestRPCRetomadaERecorrencia145(t *testing.T) {
 		t.Fatal(err)
 	}
 	u := refs.US{Projeto: "orq", Ref: 145}
+	resv, err := cli.ReservarCapacidade(ctx, &c, central.PedidoReserva{
+		OndaID:           o.ID,
+		US:               &u,
+		Classe:           central.ClasseExecutor,
+		Papel:            "implementacao",
+		Dono:             c.Nome,
+		ChaveIdempotente: "rpc-resv-145",
+		Worktree:         "/tmp/wt-rpc",
+		TTLMS:            int64((5 * time.Minute) / time.Millisecond),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pane := "w1:p31"
+	stExec := "exec"
+	papel := "implementacao"
+	rod1 := 1
+	resv, err = cli.RenovarReserva(ctx, &c, central.PedidoRenovacao{
+		ID:       resv.ID,
+		Dono:     c.Nome,
+		Geracao:  resv.Geracao,
+		PaneID:   &pane,
+		StatusUS: &stExec,
+		Papel:    &papel,
+		Rodada:   &rod1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	resRet, err := cli.SolicitarRetomada(ctx, &c, u, central.PedidoRetomada{
 		Chave:      "rpc-ret-1",
 		Rodada:     1,
+		ReservaID:  &resv.ID,
+		Geracao:    &resv.Geracao,
+		PaneID:     &pane,
 		StatusPane: "done",
 	})
 	if err != nil || !resRet.Autorizada {
@@ -59,10 +92,22 @@ func TestRPCRetomadaERecorrencia145(t *testing.T) {
 			t.Fatalf("RegistrarAchadoRevisao r%d via RPC falhou: %v", r, err)
 		}
 	}
+	pend, err := cli.AbrirPendencia(ctx, &c, u, "decisao", "Decidir classe_rpc", pane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pRef, err := refs.ParsePend(pend.Chave)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli.ResponderPendencia(ctx, &c, pRef, central.Resposta{Texto: "Opção 1", Por: "chat"}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := cli.RegistrarDecisaoClasse(ctx, &c, u, central.DecisaoClasse{
-		PRURL:       pr,
-		ClasseCausa: "classe_rpc",
-		Resolver:    true,
+		PRURL:          pr,
+		ClasseCausa:    "classe_rpc",
+		PendenciaChave: &pend.Chave,
+		Resolver:       true,
 	}); err != nil {
 		t.Fatalf("RegistrarDecisaoClasse via RPC falhou: %v", err)
 	}

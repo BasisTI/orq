@@ -18,7 +18,9 @@ const (
 	AcaoClasseCorrigirCaso          = "corrigir_caso"
 	AcaoClasseCorrigirComMatriz     = "corrigir_classe_com_matriz"
 	AcaoClasseInterromperEDecidir   = "interromper_e_decidir"
+	AcaoClasseDecisaoResolvida      = "decisao_resolvida"
 	CodigoPRJaAprovadaMesmoSHA      = "pr_ja_aprovada_mesmo_sha"
+	CodigoDecisaoSemResposta        = "decisao_sem_resposta_humana"
 	StatusDecisaoClasseAberta       = "aberta"
 	StatusDecisaoClasseResolvida    = "resolvida"
 	LimiteClasseCausa               = 80
@@ -114,6 +116,7 @@ type RevisaoClasseDecisao struct {
 	Alternativas   *string `json:"alternativas,omitempty"`
 	Evidencias     *string `json:"evidencias,omitempty"`
 	Status         string  `json:"status"`
+	RodadaDecisao  *int    `json:"rodada_decisao,omitempty"`
 	DecisaoEm      *string `json:"decisao_em,omitempty"`
 	CriadaEm       string  `json:"criada_em"`
 	AtualizadaEm   string  `json:"atualizada_em"`
@@ -289,7 +292,7 @@ func scanDecisaoClasse(scan func(dest ...any) error) (RevisaoClasseDecisao, erro
 	if err := scan(
 		&d.ID, &d.Projeto, &d.Ref, &d.OndaID, &d.Ciclo, &d.PRURL, &d.ClasseCausa,
 		&d.PrimeiraRodada, &d.PrimeiraEm, &d.EscaladaRodada, &d.EscaladaEm,
-		&d.PendenciaChave, &d.Alternativas, &d.Evidencias, &d.Status, &d.DecisaoEm,
+		&d.PendenciaChave, &d.Alternativas, &d.Evidencias, &d.Status, &d.RodadaDecisao, &d.DecisaoEm,
 		&d.CriadaEm, &d.AtualizadaEm,
 	); err != nil {
 		return RevisaoClasseDecisao{}, err
@@ -329,10 +332,37 @@ func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *
 
 	oc := len(rodadas)
 	acao := AcaoClasseCorrigirCaso
-	if oc == 2 {
+	exigeMatriz := false
+	exigeDecisao := false
+	if dec != nil && dec.Status == StatusDecisaoClasseResolvida && dec.RodadaDecisao != nil {
+		// O2: distingue bloqueio aberto de desenho já decidido, preservando histórico total.
+		ocApos := 0
+		for _, r := range rodadas {
+			if r > *dec.RodadaDecisao {
+				ocApos++
+			}
+		}
+		switch {
+		case ocApos == 0:
+			acao = AcaoClasseDecisaoResolvida
+		case ocApos == 1:
+			acao = AcaoClasseCorrigirCaso
+		case ocApos == 2:
+			acao = AcaoClasseCorrigirComMatriz
+			exigeMatriz = true
+		default:
+			acao = AcaoClasseInterromperEDecidir
+			exigeDecisao = true
+		}
+	} else if dec != nil && dec.Status == StatusDecisaoClasseAberta {
+		acao = AcaoClasseInterromperEDecidir
+		exigeDecisao = true
+	} else if oc == 2 {
 		acao = AcaoClasseCorrigirComMatriz
+		exigeMatriz = true
 	} else if oc >= 3 {
 		acao = AcaoClasseInterromperEDecidir
+		exigeDecisao = true
 	}
 	return AvaliacaoClasse{
 		PRURL:               prURL,
@@ -345,8 +375,8 @@ func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *
 		VariantesAnteriores: variantes,
 		ModelosEnvolvidos:   modelos,
 		Acao:                acao,
-		ExigeMatriz:         oc == 2,
-		ExigeDecisao:        oc >= 3,
+		ExigeMatriz:         exigeMatriz,
+		ExigeDecisao:        exigeDecisao,
 		DecisaoUnica:        dec,
 	}
 }
@@ -444,58 +474,78 @@ func (s *Store) RegistrarAchadoRevisao(ctx context.Context, coord *Coordenador, 
 			ciclo = *n.Ciclo
 		}
 
-		// Preserva PR já aprovada com SHA inalterado.
-		var shaAprov string
-		var rodadaAprov int
-		errAp := tx.QueryRowContext(ctx, `SELECT sha, rodada FROM revisao_pr_aprovacao WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?`,
-			alvo.Projeto, alvo.Ref, ciclo, n.PRURL).Scan(&shaAprov, &rodadaAprov)
-		if errAp == nil {
-			if n.SHA == nil || shasIguais(shaAprov, *n.SHA) {
-				return &output.Error{
-					Code:     CodigoPRJaAprovadaMesmoSHA,
-					Cause:    fmt.Sprintf("PR %s já foi aprovada na rodada %d no SHA %s e não pode ser reaberta com SHA inalterado", n.PRURL, rodadaAprov, shaAprov),
-					Recovery: "preserve a PR aprovada e acompanhe apenas PRs pendentes, ou informe o novo SHA caso haja novo commit",
-					Exit:     output.ExitConflict,
-				}
-			}
-			// SHA mudou: invalida aprovação anterior daquela PR para o novo commit.
-			if _, err := tx.ExecContext(ctx, `DELETE FROM revisao_pr_aprovacao WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?`,
-				alvo.Projeto, alvo.Ref, ciclo, n.PRURL); err != nil {
-				return err
-			}
-		} else if errAp != sql.ErrNoRows {
-			return errAp
-		}
-
-		familia := n.Familia
-		if familia == nil && n.Modelo != nil {
-			if f, ok := FamiliaDe(*n.Modelo); ok {
-				ch := f.Chave
-				familia = &ch
-			}
-		}
-		agora := s.agora()
-		resIns, err := tx.ExecContext(ctx, `INSERT INTO revisao_achado
-			(projeto, ref, onda_id, ciclo, rodada, pr_url, classe_causa, severidade, variante,
-			 sha, modelo, esforco, familia, regressao, falso_aceite, evidencia, registrado_em)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (projeto, ref, ciclo, rodada, pr_url, classe_causa, variante) DO NOTHING`,
-			alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, n.Rodada, n.PRURL, n.ClasseCausa, n.Severidade, n.Variante,
-			n.SHA, n.Modelo, n.Esforco, familia, n.Regressao, n.FalsoAceite, n.Evidencia, agora)
-		if err != nil {
-			return err
-		}
-		affected, _ := resIns.RowsAffected()
-		criado := affected > 0
-
-		rowAch := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, rodada, pr_url, classe_causa, severidade, variante,
+		// O3: verifica PRIMEIRO se é replay idêntico de um achado já registrado.
+		// Replay ou evento histórico nunca pode apagar aprovação posterior de PR!
+		rowEx := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, rodada, pr_url, classe_causa, severidade, variante,
 			sha, modelo, esforco, familia, regressao, falso_aceite, evidencia, registrado_em
 			FROM revisao_achado
 			WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ? AND pr_url = ? AND classe_causa = ? AND variante = ?`,
 			alvo.Projeto, alvo.Ref, ciclo, n.Rodada, n.PRURL, n.ClasseCausa, n.Variante)
-		ach, err := scanAchado(rowAch.Scan)
-		if err != nil {
-			return err
+		achEx, errEx := scanAchado(rowEx.Scan)
+		criado := false
+		var ach AchadoRevisao
+		agora := s.agora()
+		if errEx == nil {
+			// Replay idêntico: preserva aprovação intacta.
+			ach = achEx
+		} else if errEx != sql.ErrNoRows {
+			return errEx
+		} else {
+			// Achado novo: preserva PR já aprovada com SHA inalterado e nunca invalida aprovação
+			// posterior a partir de rodada histórica (n.Rodada <= rodadaAprov).
+			var shaAprov string
+			var rodadaAprov int
+			errAp := tx.QueryRowContext(ctx, `SELECT sha, rodada FROM revisao_pr_aprovacao WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?`,
+				alvo.Projeto, alvo.Ref, ciclo, n.PRURL).Scan(&shaAprov, &rodadaAprov)
+			if errAp == nil {
+				if n.SHA == nil || shasIguais(shaAprov, *n.SHA) {
+					return &output.Error{
+						Code:     CodigoPRJaAprovadaMesmoSHA,
+						Cause:    fmt.Sprintf("PR %s já foi aprovada na rodada %d no SHA %s e não pode ser reaberta com SHA inalterado", n.PRURL, rodadaAprov, shaAprov),
+						Recovery: "preserve a PR aprovada e acompanhe apenas PRs pendentes, ou informe o novo SHA caso haja novo commit",
+						Exit:     output.ExitConflict,
+					}
+				}
+				// Somente um commit novo em rodada posterior (n.Rodada > rodadaAprov) invalida a aprovação anterior.
+				if n.Rodada > rodadaAprov {
+					if _, err := tx.ExecContext(ctx, `DELETE FROM revisao_pr_aprovacao WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?`,
+						alvo.Projeto, alvo.Ref, ciclo, n.PRURL); err != nil {
+						return err
+					}
+				}
+			} else if errAp != sql.ErrNoRows {
+				return errAp
+			}
+
+			familia := n.Familia
+			if familia == nil && n.Modelo != nil {
+				if f, ok := FamiliaDe(*n.Modelo); ok {
+					ch := f.Chave
+					familia = &ch
+				}
+			}
+			resIns, err := tx.ExecContext(ctx, `INSERT INTO revisao_achado
+				(projeto, ref, onda_id, ciclo, rodada, pr_url, classe_causa, severidade, variante,
+				 sha, modelo, esforco, familia, regressao, falso_aceite, evidencia, registrado_em)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT (projeto, ref, ciclo, rodada, pr_url, classe_causa, variante) DO NOTHING`,
+				alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, n.Rodada, n.PRURL, n.ClasseCausa, n.Severidade, n.Variante,
+				n.SHA, n.Modelo, n.Esforco, familia, n.Regressao, n.FalsoAceite, n.Evidencia, agora)
+			if err != nil {
+				return err
+			}
+			affected, _ := resIns.RowsAffected()
+			criado = affected > 0
+
+			rowAch := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, rodada, pr_url, classe_causa, severidade, variante,
+				sha, modelo, esforco, familia, regressao, falso_aceite, evidencia, registrado_em
+				FROM revisao_achado
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ? AND pr_url = ? AND classe_causa = ? AND variante = ?`,
+				alvo.Projeto, alvo.Ref, ciclo, n.Rodada, n.PRURL, n.ClasseCausa, n.Variante)
+			ach, err = scanAchado(rowAch.Scan)
+			if err != nil {
+				return err
+			}
 		}
 
 		// Carrega todos os achados da mesma (US, ciclo, pr_url, classe_causa) para contar ocorrências
@@ -525,7 +575,7 @@ func (s *Store) RegistrarAchadoRevisao(ctx context.Context, coord *Coordenador, 
 		var decPtr *RevisaoClasseDecisao
 		rowDec := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, classe_causa,
 			primeira_rodada, primeira_em, escalada_rodada, escalada_em, pendencia_chave, alternativas, evidencias,
-			status, decisao_em, criada_em, atualizada_em
+			status, rodada_decisao, decisao_em, criada_em, atualizada_em
 			FROM revisao_classe_decisao
 			WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND classe_causa = ?`,
 			alvo.Projeto, alvo.Ref, ciclo, n.PRURL, n.ClasseCausa)
@@ -556,7 +606,7 @@ func (s *Store) RegistrarAchadoRevisao(ctx context.Context, coord *Coordenador, 
 			}
 			rowDec2 := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, classe_causa,
 				primeira_rodada, primeira_em, escalada_rodada, escalada_em, pendencia_chave, alternativas, evidencias,
-				status, decisao_em, criada_em, atualizada_em
+				status, rodada_decisao, decisao_em, criada_em, atualizada_em
 				FROM revisao_classe_decisao
 				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND classe_causa = ?`,
 				alvo.Projeto, alvo.Ref, ciclo, n.PRURL, n.ClasseCausa)
@@ -660,7 +710,7 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 		}
 		row := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, classe_causa,
 			primeira_rodada, primeira_em, escalada_rodada, escalada_em, pendencia_chave, alternativas, evidencias,
-			status, decisao_em, criada_em, atualizada_em
+			status, rodada_decisao, decisao_em, criada_em, atualizada_em
 			FROM revisao_classe_decisao
 			WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND classe_causa = ?`,
 			alvo.Projeto, alvo.Ref, ciclo, d.PRURL, d.ClasseCausa)
@@ -671,29 +721,81 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 		if err != nil {
 			return err
 		}
+
+		// O2: valida pendência real vinculada à mesma US.
+		pendEfetiva := ex.PendenciaChave
+		if d.PendenciaChave != nil {
+			pendEfetiva = d.PendenciaChave
+		}
+		var pendRespondidaEm, pendResolvidaEm, pendResposta sql.NullString
+		var pendAberta bool
+		var pendValidada bool
+		if pendEfetiva != nil && *pendEfetiva != "" {
+			pRef, errP := refs.ParsePend(*pendEfetiva)
+			if errP != nil {
+				return uso(fmt.Sprintf("--pendencia %q inválida: %v", *pendEfetiva, errP), "use <projeto>/<ref>#P<n> ou TG-<ref>#P<n>")
+			}
+			if (pRef.US.Projeto != "" && pRef.US.Projeto != alvo.Projeto) || pRef.US.Ref != alvo.Ref {
+				return uso(fmt.Sprintf("pendência %q não pertence à US %s", *pendEfetiva, alvo.Chave()), "informe uma pendência desta US")
+			}
+			errQ := tx.QueryRowContext(ctx, `SELECT aberta, resposta, respondida_em, resolvida_em FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
+				alvo.Projeto, alvo.Ref, pRef.Numero).Scan(&pendAberta, &pendResposta, &pendRespondidaEm, &pendResolvidaEm)
+			if errQ == sql.ErrNoRows {
+				return naoEncontrado(fmt.Sprintf("pendência %s não encontrada na US %s", *pendEfetiva, alvo.Chave()), "abra ou importe a pendência antes de vinculá-la à decisão")
+			}
+			if errQ != nil {
+				return errQ
+			}
+			pendValidada = true
+		}
+
 		agora := s.agora()
 		novoStatus := ex.Status
 		var decisaoEm any = ex.DecisaoEm
+		var rodadaDecisao any = ex.RodadaDecisao
 		if d.Resolver {
+			// O2: não permite resolver decisão de desenho sem pendência real respondida pela pessoa!
+			temRespostaHumana := pendValidada && (pendRespondidaEm.Valid && strings.TrimSpace(pendRespondidaEm.String) != "" || (!pendAberta && pendResposta.Valid && strings.TrimSpace(pendResposta.String) != ""))
+			if !temRespostaHumana {
+				return &output.Error{
+					Code:     CodigoDecisaoSemResposta,
+					Cause:    fmt.Sprintf("não é possível resolver a decisão da classe %q sem pendência real respondida para %s", d.ClasseCausa, alvo.Chave()),
+					Recovery: "vincule uma pendência existente da US já respondida pela pessoa (--pendencia <chave>) antes de usar --resolver",
+					Exit:     output.ExitConflict,
+				}
+			}
 			novoStatus = StatusDecisaoClasseResolvida
 			if ex.DecisaoEm == nil {
-				decisaoEm = agora
+				if pendRespondidaEm.Valid && strings.TrimSpace(pendRespondidaEm.String) != "" {
+					decisaoEm = pendRespondidaEm.String
+				} else if pendResolvidaEm.Valid && strings.TrimSpace(pendResolvidaEm.String) != "" {
+					decisaoEm = pendResolvidaEm.String
+				} else {
+					decisaoEm = agora
+				}
 			}
+			var maxRod int
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(rodada), ?) FROM revisao_achado WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND classe_causa = ?`,
+				ex.PrimeiraRodada, alvo.Projeto, alvo.Ref, ciclo, d.PRURL, d.ClasseCausa).Scan(&maxRod); err != nil {
+				return err
+			}
+			rodadaDecisao = maxRod
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE revisao_classe_decisao
 			SET pendencia_chave = COALESCE(?, pendencia_chave),
 			    alternativas = COALESCE(?, alternativas),
 			    evidencias = COALESCE(?, evidencias),
 			    status = ?,
+			    rodada_decisao = ?,
 			    decisao_em = ?,
 			    atualizada_em = ?
 			WHERE id = ?`,
-			d.PendenciaChave, d.Alternativas, d.Evidencias, novoStatus, decisaoEm, agora, ex.ID); err != nil {
+			d.PendenciaChave, d.Alternativas, d.Evidencias, novoStatus, rodadaDecisao, decisaoEm, agora, ex.ID); err != nil {
 			return err
 		}
 		row2 := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, classe_causa,
 			primeira_rodada, primeira_em, escalada_rodada, escalada_em, pendencia_chave, alternativas, evidencias,
-			status, decisao_em, criada_em, atualizada_em
+			status, rodada_decisao, decisao_em, criada_em, atualizada_em
 			FROM revisao_classe_decisao WHERE id = ?`, ex.ID)
 		out, err = scanDecisaoClasse(row2.Scan)
 		if err != nil {
@@ -819,7 +921,7 @@ func (s *Store) ConsultarRecorrencia(ctx context.Context, coord *Coordenador, f 
 		whereD, argsD := montarFiltro("d")
 		rowsD, err := tx.QueryContext(ctx, `SELECT d.id, d.projeto, d.ref, d.onda_id, d.ciclo, d.pr_url, d.classe_causa,
 			d.primeira_rodada, d.primeira_em, d.escalada_rodada, d.escalada_em, d.pendencia_chave, d.alternativas, d.evidencias,
-			d.status, d.decisao_em, d.criada_em, d.atualizada_em
+			d.status, d.rodada_decisao, d.decisao_em, d.criada_em, d.atualizada_em
 			FROM revisao_classe_decisao d
 			JOIN onda o ON o.id = d.onda_id
 			WHERE `+whereD+`

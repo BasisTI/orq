@@ -21,8 +21,8 @@ func (a *App) usRetomadaCmd() *cobra.Command {
 func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
 	var ciclo, rodada, maxTentativas int
 	var reservaID, geracao int64
-	var chave, modo, motivo, pane, sha, statusPane, fimTestes string
-	var backgroundAtivo, relatorioValido bool
+	var chave, papel, modo, motivo, pane, sha, statusPane, fimTestes string
+	var backgroundAtivo, relatorioValido, dryRun, reconciliarAnterior bool
 	cmd := &cobra.Command{
 		Use:   "solicitar <ref>",
 		Short: "Revalida e reivindica atomicamente uma retomada idempotente",
@@ -33,17 +33,22 @@ func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
 				return err
 			}
 			p := central.PedidoRetomada{
-				Chave:           chave,
-				Rodada:          rodada,
-				Modo:            modo,
-				Motivo:          motivo,
-				StatusPane:      statusPane,
-				BackgroundAtivo: backgroundAtivo,
-				RelatorioValido: relatorioValido,
-				MaxTentativas:   maxTentativas,
+				Chave:               chave,
+				Rodada:              rodada,
+				Modo:                modo,
+				Motivo:              motivo,
+				StatusPane:          statusPane,
+				BackgroundAtivo:     backgroundAtivo,
+				RelatorioValido:     relatorioValido,
+				MaxTentativas:       maxTentativas,
+				DryRun:              dryRun,
+				ReconciliarAnterior: reconciliarAnterior,
 			}
 			if cmd.Flags().Changed("ciclo") {
 				p.Ciclo = &ciclo
+			}
+			if cmd.Flags().Changed("papel") {
+				p.Papel = &papel
 			}
 			if cmd.Flags().Changed("reserva") {
 				p.ReservaID = &reservaID
@@ -80,6 +85,7 @@ func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
 	cmd.Flags().StringVar(&chave, "chave", "", "chave determinística de idempotência (obrigatória)")
 	cmd.Flags().IntVar(&ciclo, "ciclo", 0, "ciclo da US (padrão: ciclo atual)")
 	cmd.Flags().IntVar(&rodada, "rodada", 0, "número da rodada (obrigatório)")
+	cmd.Flags().StringVar(&papel, "papel", "", "papel esperado no despacho (planejamento, implementacao ou revisao)")
 	cmd.Flags().StringVar(&modo, "modo", central.ModoRetomadaAutomatica, "modo: automatica ou manual")
 	cmd.Flags().StringVar(&motivo, "motivo", "ocioso_sem_relatorio", "motivo da retomada")
 	cmd.Flags().Int64Var(&reservaID, "reserva", 0, "id da reserva ativa para revalidação")
@@ -91,6 +97,8 @@ func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&relatorioValido, "relatorio-valido", false, "indica que o relatório válido já está disponível")
 	cmd.Flags().StringVar(&fimTestes, "fim-testes", "", "instante de término dos testes em background (RFC 3339)")
 	cmd.Flags().IntVar(&maxTentativas, "max-tentativas", central.MaxTentativasRetomadaPadrao, "limite máximo de tentativas na rodada")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "valida sem gravar tentativa nem consumir vaga")
+	cmd.Flags().BoolVar(&reconciliarAnterior, "reconciliar-anterior", false, "encerra tentativa anterior enviada (com evidência positiva de ociosidade) antes de abrir a próxima")
 	return cmd
 }
 
@@ -120,7 +128,7 @@ func (a *App) usRetomadaAtualizarCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&chave, "chave", "", "chave da retomada (obrigatória)")
-	cmd.Flags().StringVar(&status, "status", "", "novo status: enviada, concluida, impedida, cancelada ou evitada_relatorio")
+	cmd.Flags().StringVar(&status, "status", "", "novo status: enviada, incerta, concluida, impedida, cancelada ou evitada_relatorio")
 	cmd.Flags().StringVar(&impedimento, "impedimento", "", "motivo do impedimento quando status=impedida")
 	return cmd
 }
