@@ -329,26 +329,13 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 	}
 	var modelo, esforco, familia *string
 	if achou {
-		// Ao reenviar uma rodada já gravada, campos de identidade omitidos preservam os da
-		// rodada existente em vez de herdar o modelo atual da US (que pode ter mudado em r+1).
-		modelo, esforco, familia = n.Modelo, n.Esforco, n.Familia
-		if modelo == nil {
-			modelo = existente.Modelo
-			if esforco == nil {
-				esforco = existente.Esforco
-			}
-			if familia == nil {
-				familia = existente.Familia
-			}
-		} else {
-			if esforco == nil && iguais(modelo, existente.Modelo) {
-				esforco = existente.Esforco
-			}
-			if familia == nil {
-				if f, ok := FamiliaDe(*modelo); ok {
-					ch := f.Chave
-					familia = &ch
-				}
+		// Ao reenviar uma rodada já gravada, campos de identidade omitidos preservam os da decisão
+		// existente (se for do mesmo produtor) em vez de herdar o modelo atual da US.
+		modelo, esforco, familia = herdarIdentidadeDaDecisao(existente, true, n.ReservaID, n.Geracao, n.Modelo, n.Esforco, n.Familia)
+		if familia == nil && modelo != nil {
+			if f, ok := FamiliaDe(*modelo); ok {
+				ch := f.Chave
+				familia = &ch
 			}
 		}
 	} else {
@@ -481,8 +468,9 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 		if err != nil {
 			return ResultadoRegistroRevisao{}, err
 		}
-		if !n.CorrigirHistorico && ciclo == cicloAtual && novo.ReservaID != nil && (novo.Modelo != nil || novo.Esforco != nil) {
-			// Substitui o par completo do produtor atual na US para nunca misturar com campos de rodada anterior (S1 R13).
+		if !n.CorrigirHistorico && ciclo == cicloAtual && novo.ReservaID != nil {
+			// A US mostra o par completo do produtor da decisão, inclusive nulo quando desconhecido,
+			// para nunca misturar com campos de rodada anterior (S1 R13, R15).
 			if !iguais(modRev, novo.Modelo) || !iguais(esfRev, novo.Esforco) {
 				if _, err := tx.ExecContext(ctx, `UPDATE us SET modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ? WHERE projeto = ? AND ref = ?`,
 					novo.Modelo, novo.Esforco, agora, alvo.Projeto, alvo.Ref); err != nil {
@@ -532,8 +520,9 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 	if err != nil {
 		return ResultadoRegistroRevisao{}, err
 	}
-	if !n.CorrigirHistorico && ciclo == cicloAtual && novo.ReservaID != nil && (novo.Modelo != nil || novo.Esforco != nil) {
-		// Substitui o par completo do produtor atual na US para nunca misturar com campos de rodada anterior (S1 R13).
+	if !n.CorrigirHistorico && ciclo == cicloAtual && novo.ReservaID != nil {
+		// A US mostra o par completo do produtor da decisão, inclusive nulo quando desconhecido,
+		// para nunca misturar com campos de rodada anterior (S1 R13, R15).
 		if !iguais(modRev, novo.Modelo) || !iguais(esfRev, novo.Esforco) {
 			if _, err := tx.ExecContext(ctx, `UPDATE us SET modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ? WHERE projeto = ? AND ref = ?`,
 				novo.Modelo, novo.Esforco, agora, alvo.Projeto, alvo.Ref); err != nil {
@@ -545,6 +534,52 @@ func (s *Store) registrarRevisaoTx(ctx context.Context, tx *tx, coord *Coordenad
 		return ResultadoRegistroRevisao{}, err
 	}
 	return ResultadoRegistroRevisao{Revisao: novo, Criada: true, Atualizada: false}, nil
+}
+
+// mesmoProdutorDaDecisao diz se a entrega identificada por (reservaID, geracao) vem do mesmo produtor
+// da decisão já gravada na rodada. Entrega sem identificação é a repetição legada da própria decisão
+// (precedente da 2C); entrega identificada só é do mesmo produtor se cada ID informado coincide com
+// o vínculo gravado na decisão.
+func mesmoProdutorDaDecisao(existente RevisaoRodada, reservaID, geracao *int64) bool {
+	if reservaID == nil && geracao == nil {
+		return true
+	}
+	if reservaID != nil && (existente.ReservaID == nil || *existente.ReservaID != *reservaID) {
+		return false
+	}
+	if geracao != nil && (existente.Geracao == nil || *existente.Geracao != *geracao) {
+		return false
+	}
+	return true
+}
+
+// herdarIdentidadeDaDecisao é a única regra que completa modelo, esforço e família omitidos numa
+// entrega a partir da decisão já gravada na mesma (US, ciclo, rodada). Serve à revisão direta e à
+// projeção da entrega combinada na US e no diário, para que as duas saídas não divirjam.
+//
+//   - Sem decisão ou de outro produtor: nada é herdado (a troca de produtor nunca carrega o par
+//     anterior; os campos desconhecidos ficam nulos ou vêm da evidência da tentativa atual).
+//   - Mesmo produtor com modelo omitido: herda o modelo e, se omitidos, esforço e família.
+//   - Mesmo produtor com o mesmo modelo: herda o esforço omitido (repetição da mesma decisão).
+//   - Mesmo produtor com outro modelo: é correção explícita; não herda o esforço do modelo antigo.
+func herdarIdentidadeDaDecisao(existente RevisaoRodada, achou bool, reservaID, geracao *int64, modelo, esforco, familia *string) (*string, *string, *string) {
+	if !achou || !mesmoProdutorDaDecisao(existente, reservaID, geracao) {
+		return modelo, esforco, familia
+	}
+	if modelo == nil {
+		modelo = existente.Modelo
+		if esforco == nil {
+			esforco = existente.Esforco
+		}
+		if familia == nil {
+			familia = existente.Familia
+		}
+		return modelo, esforco, familia
+	}
+	if esforco == nil && existente.Modelo != nil && strings.EqualFold(strings.TrimSpace(*modelo), strings.TrimSpace(*existente.Modelo)) {
+		esforco = existente.Esforco
+	}
+	return modelo, esforco, familia
 }
 
 func scanRevisao(scan func(dest ...any) error) (RevisaoRodada, error) {

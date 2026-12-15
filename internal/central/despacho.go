@@ -897,9 +897,20 @@ func lerControleDespachoTx(ctx context.Context, q querier, reservaID int64) (Con
 	return d, err
 }
 
+// evidenciaDaTentativa separa as duas perguntas que a conferência da tentativa (reserva, geração)
+// responde: se ela foi confirmada (conferida, sem divergência e na geração vigente) e se essa
+// confirmação traz o pane da execução. Confirmada limita o que qualquer entrega da tentativa pode
+// declarar (modelo, família e esforço); só a confirmação com pane prova a execução e permite
+// preencher campos omitidos ou aprovar.
+func evidenciaDaTentativa(dc ControleDespacho, genAtiva int64) (confirmada, comPane bool) {
+	confirmada = dc.Conferido && !dc.Divergencia && dc.Geracao == genAtiva
+	comPane = confirmada && dc.PaneObservado != nil && strings.TrimSpace(*dc.PaneObservado) != ""
+	return confirmada, comPane
+}
+
 func controleConferidoPositivamente(dc ControleDespacho, genAtiva int64) bool {
-	return dc.Conferido && !dc.Divergencia && dc.Geracao == genAtiva &&
-		dc.PaneObservado != nil && strings.TrimSpace(*dc.PaneObservado) != ""
+	_, comPane := evidenciaDaTentativa(dc, genAtiva)
+	return comPane
 }
 
 // verificarBloqueioDivergenciaUS bloqueia operações de avanço quando há divergência de modelo/identidade
@@ -945,16 +956,23 @@ func (s *Store) verificarBloqueioDivergenciaUS(ctx context.Context, q querier, p
 	return nil
 }
 
-// validarIdentidadeEfetivaControle resolve separadamente modelo, família e esforço após herança
-// e confere cada campo contra o controle de despacho conferido (dc).
+// validarIdentidadeEfetivaControle confere separadamente modelo, família e esforço declarados contra
+// a conferência confirmada da tentativa (dc). Com preencher (conferência com pane), completa os
+// campos omitidos a partir dela; sem preencher (conferência sem pane), só recusa o que contradiz a
+// evidência e deixa os omitidos nulos, sem atribuir a entrega ao modelo conferido.
 func validarIdentidadeEfetivaControle(
 	dc ControleDespacho,
 	modelo, esforco, familia *string,
 	contexto string,
+	preencher bool,
 ) (*string, *string, *string, error) {
 	if modelo == nil || strings.TrimSpace(*modelo) == "" {
-		m := dc.EsperadoModelo
-		modelo = &m
+		if preencher {
+			m := dc.EsperadoModelo
+			modelo = &m
+		} else {
+			modelo = nil
+		}
 	} else if !strings.EqualFold(strings.TrimSpace(*modelo), dc.EsperadoModelo) {
 		return modelo, esforco, familia, erroContrato(
 			"divergencia_modelo",
@@ -962,7 +980,7 @@ func validarIdentidadeEfetivaControle(
 			"registre a operação com o modelo efetivamente conferido na rodada",
 		)
 	}
-	if familia == nil || strings.TrimSpace(*familia) == "" {
+	if (familia == nil || strings.TrimSpace(*familia) == "") && modelo != nil {
 		if f, ok := FamiliaDe(*modelo); ok {
 			ch := f.Chave
 			familia = &ch
@@ -984,7 +1002,8 @@ func validarIdentidadeEfetivaControle(
 		esfRef = strings.TrimSpace(*dc.EsforcoObservado)
 	}
 	if esforco == nil || strings.TrimSpace(*esforco) == "" {
-		if esfRef != "" {
+		esforco = nil
+		if preencher && esfRef != "" {
 			e := esfRef
 			esforco = &e
 		}
@@ -1304,9 +1323,10 @@ func (s *Store) verificarEntregaRevisao(
 		)
 	}
 	if resultado != "aprovada" {
-		if !controleConferidoPositivamente(dc, resAtivaGen) {
-			// Sem conferência positiva (pendente ou divergente): preserva ausência de modelo/esforço
-			// para não atribuir falhas ou devoluções ao modelo apenas previsto no contrato.
+		confirmada, comPane := evidenciaDaTentativa(dc, resAtivaGen)
+		if !confirmada {
+			// Sem conferência confirmada (pendente ou divergente): preserva a declaração e a ausência
+			// de modelo/esforço para não atribuir falhas ou devoluções ao modelo apenas previsto.
 			if familia == nil || strings.TrimSpace(*familia) == "" {
 				if modelo != nil && strings.TrimSpace(*modelo) != "" {
 					if f, ok := FamiliaDe(*modelo); ok {
@@ -1317,9 +1337,9 @@ func (s *Store) verificarEntregaRevisao(
 			}
 			return modelo, esforco, familia, nil
 		}
-		// Com conferência positiva, exige compatibilidade com o produtor conferido (impedindo
-		// mistura de declarações incompatíveis) e resolve campos omitidos a partir dele.
-		return validarIdentidadeEfetivaControle(dc, modelo, esforco, familia, fmt.Sprintf("na revisão (%s)", resultado))
+		// Com conferência confirmada, com ou sem pane, exige compatibilidade com o produtor conferido;
+		// só a conferência com pane resolve campos omitidos a partir dele (B1 R14).
+		return validarIdentidadeEfetivaControle(dc, modelo, esforco, familia, fmt.Sprintf("na revisão (%s)", resultado), comPane)
 	}
 
 	if dc.Divergencia || !dc.Conferido {
@@ -1373,7 +1393,7 @@ func (s *Store) verificarEntregaRevisao(
 	}
 
 	// Conferir identidade efetiva (modelo, família e esforço resolvidos separadamente após herança).
-	return validarIdentidadeEfetivaControle(dc, modelo, esforco, familia, "na aprovação")
+	return validarIdentidadeEfetivaControle(dc, modelo, esforco, familia, "na aprovação", true)
 }
 
 // verificarTentativaEncerradaRevisao impede que qualquer alteração (de resultado, SHA, achados,
@@ -1644,13 +1664,15 @@ func (s *Store) classificarEResolverTentativaStatusTx(
 			return 0, op, efeitoStatusNormal, nil, nil, nil, false, errAt
 		}
 	}
+	// A consulta identifica a última tentativa confirmada do ciclo/onda com reserva ativa, com ou sem
+	// pane observado: o pane só decide se a evidência preenche campos omitidos, nunca se ela limita o
+	// que a entrega declara (B1 R14).
 	errConf := tx.QueryRowContext(ctx, `
 		SELECT dc.reserva_id, r.geracao, r.onda_id, r.vence_em
 		FROM despacho_controle dc
 		JOIN reserva r ON r.id = dc.reserva_id
 		WHERE dc.projeto = ? AND dc.ref = ? AND dc.ciclo = ? AND dc.onda_id = ?
 		  AND r.estado = ? AND dc.conferido = TRUE AND dc.divergencia = FALSE
-		  AND dc.pane_observado IS NOT NULL AND TRIM(dc.pane_observado) <> ''
 		ORDER BY dc.id DESC LIMIT 1`, alvo.Projeto, alvo.Ref, atual.Ciclo, alvo.ondaID, ReservaAtiva).Scan(&confID, &confGen, &ativoOnda, &ativoVenc)
 	if errConf == nil {
 		temConfAtv = true
@@ -1761,7 +1783,9 @@ func (s *Store) classificarEResolverTentativaStatusTx(
 			), false, nil
 		}
 		// Confere se a reserva ativa possui controle de OUTRO ciclo/onda (ex.: reabertura C1 -> C2).
-		if dcAt, errDC := lerControleDespachoTx(ctx, tx, ativoID); errDC == nil {
+		dcAt, errDC := lerControleDespachoTx(ctx, tx, ativoID)
+		temDCAt := errDC == nil
+		if temDCAt {
 			if dcAt.Ciclo != atual.Ciclo || dcAt.OndaID != alvo.ondaID {
 				return 0, op, efeitoStatusNormal, nil, nil, erroContrato(
 					"tentativa_encerrada",
@@ -1786,12 +1810,24 @@ func (s *Store) classificarEResolverTentativaStatusTx(
 		if err := s.verificarBloqueioDivergenciaUS(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
 			return ativoID, op, efeitoStatusNormal, nil, nil, err, false, nil
 		}
-		if !temConfAtv || confID != ativoID {
+		// A identidade é conferida contra a conferência da PRÓPRIA tentativa identificada, com ou sem
+		// pane; conferência pendente ou divergente já foi recusada acima.
+		if !temDCAt {
 			return ativoID, op, efeitoStatusNormal, nil, nil, nil, false, nil
 		}
-		// Campos omitidos (modeloSolicitado/esforcoSolicitado == nil) herdam da tentativa atual (dc),
-		// nunca de valores antigos deixados na US por uma rodada anterior (B1 R11).
-		modRes, esfRes, errNeg, pers, errTx := s.validarIdentidadeContraControleStatusTx(ctx, tx, coord, confID, confGen, true, m.Status, temRevisao, m.SHA, efPane, efPapel, efRodada, modeloSolicitado, esforcoSolicitado)
+		confirmadaAt, comPaneAt := evidenciaDaTentativa(dcAt, ativoGen)
+		if !confirmadaAt && dcAt.Geracao == ativoGen {
+			return ativoID, op, efeitoStatusNormal, nil, nil, nil, false, nil
+		}
+		// Sem pane conferido, o escopo só confronta o que a própria entrega declara: papel e rodada
+		// guardados na US podem ser de outra tentativa e não provam nada contra esta (R15).
+		papelEsc, rodadaEsc := efPapel, efRodada
+		if !comPaneAt {
+			papelEsc, rodadaEsc = escopoDeclaradoStatus(m, temRevisao)
+		}
+		// Campos omitidos (modeloSolicitado/esforcoSolicitado == nil) herdam da tentativa atual (dc)
+		// apenas com pane conferido, nunca de valores antigos deixados na US por uma rodada anterior (B1 R11).
+		modRes, esfRes, errNeg, pers, errTx := s.validarIdentidadeContraControleStatusTx(ctx, tx, coord, ativoID, ativoGen, true, m.Status, temRevisao, m.SHA, efPane, papelEsc, rodadaEsc, modeloSolicitado, esforcoSolicitado)
 		return ativoID, op, efeitoStatusNormal, modRes, esfRes, errNeg, pers, errTx
 	}
 
@@ -1819,7 +1855,6 @@ func (s *Store) classificarEResolverTentativaStatusTx(
 			FROM despacho_controle dc
 			WHERE dc.projeto = ? AND dc.ref = ? AND dc.ciclo = ? AND dc.onda_id = ?
 			  AND dc.conferido = TRUE AND dc.divergencia = FALSE
-			  AND dc.pane_observado IS NOT NULL AND TRIM(dc.pane_observado) <> ''
 			ORDER BY dc.id DESC LIMIT 1`, alvo.Projeto, alvo.Ref, atual.Ciclo, alvo.ondaID).Scan(&resID, &resGen)
 		if semLinha(errUlt) {
 			return 0, op, efeitoStatusNormal, nil, nil, nil, false, nil
@@ -1828,8 +1863,56 @@ func (s *Store) classificarEResolverTentativaStatusTx(
 			return 0, op, efeitoStatusNormal, nil, nil, nil, false, errUlt
 		}
 	}
-	modRes, esfRes, errNeg, pers, errTx := s.validarIdentidadeContraControleStatusTx(ctx, tx, coord, resID, resGen, ativa, m.Status, false, nil, efPane, efPapel, efRodada, modeloSolicitado, esforcoSolicitado)
+	dcAdm, errAdm := lerControleDespachoTx(ctx, tx, resID)
+	if errAdm != nil {
+		return 0, op, efeitoStatusNormal, nil, nil, nil, false, errAdm
+	}
+	papelEsc, rodadaEsc := efPapel, efRodada
+	if _, comPane := evidenciaDaTentativa(dcAdm, dcAdm.Geracao); !comPane {
+		// Conferência sem pane na intervenção administrativa: só o modelo/esforço declarado para o
+		// mesmo papel da tentativa conferida é confrontado; papel e rodada herdados da US e modelo
+		// de outro papel (ex.: executor) não são evidência contra ela (R15).
+		if (modeloSolicitado == nil && esforcoSolicitado == nil) || papelDoModelo(m, atual) != dcAdm.Papel {
+			return 0, op, efeitoStatusNormal, nil, nil, nil, false, nil
+		}
+		papelEsc, rodadaEsc = m.Papel, m.Rodada
+	}
+	modRes, esfRes, errNeg, pers, errTx := s.validarIdentidadeContraControleStatusTx(ctx, tx, coord, resID, resGen, ativa, m.Status, false, nil, efPane, papelEsc, rodadaEsc, modeloSolicitado, esforcoSolicitado)
 	return resID, op, efeitoStatusNormal, modRes, esfRes, errNeg, pers, errTx
+}
+
+// escopoDeclaradoStatus devolve o papel e a rodada que a própria mudança de status declara (o
+// produtor de uma entrega combinada é sempre o revisor), sem os valores guardados na US.
+func escopoDeclaradoStatus(m MudancaStatus, temRevisao bool) (*string, *int) {
+	papel := m.Papel
+	if papel == nil && temRevisao {
+		p := "revisao"
+		papel = &p
+	}
+	return papel, m.Rodada
+}
+
+// conferirIdentidadeResolvidaTx confronta o par (modelo, esforço) já resolvido de uma entrega —
+// inclusive o que veio da decisão gravada pelo mesmo produtor — com a conferência confirmada da
+// tentativa, sem preencher nada. Uma decisão declarada antes da conferência não volta para a US,
+// a rodada ou o diário se a conferência a contradiz; a recusa não grava divergência, porque não é
+// observação nova da execução (R15).
+func (s *Store) conferirIdentidadeResolvidaTx(ctx context.Context, q querier, reservaID int64, modelo, esforco *string) error {
+	if s.ultima < 24 || reservaID <= 0 || (modelo == nil && esforco == nil) {
+		return nil
+	}
+	dc, err := lerControleDespachoTx(ctx, q, reservaID)
+	if semLinha(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if confirmada, _ := evidenciaDaTentativa(dc, dc.Geracao); !confirmada {
+		return nil
+	}
+	_, _, _, err = validarIdentidadeEfetivaControle(dc, modelo, esforco, nil, "na identidade resolvida da entrega (inclui a decisão já gravada da rodada)", false)
+	return err
 }
 
 // validarIdentidadeContraControleStatusTx valida PRIMEIRO o escopo (papel, rodada e SHA) antes de
@@ -1879,7 +1962,8 @@ func (s *Store) validarIdentidadeContraControleStatusTx(
 		motivoDiv = fmt.Sprintf("us status alterou pane para %q, divergente do pane conferido %q na reserva %d", strings.TrimSpace(*paneEfetivo), paneConf, resID)
 	default:
 		var errID error
-		modResolvido, esfResolvido, _, errID = validarIdentidadeEfetivaControle(dc, modeloEfetivo, esforcoEfetivo, nil, "em us status")
+		_, comPane := evidenciaDaTentativa(dc, dc.Geracao)
+		modResolvido, esfResolvido, _, errID = validarIdentidadeEfetivaControle(dc, modeloEfetivo, esforcoEfetivo, nil, "em us status", comPane)
 		if errID != nil {
 			motivoDiv = errID.Error()
 		}

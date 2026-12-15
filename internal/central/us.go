@@ -363,17 +363,52 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if err := s.validarAutorizacaoUSComReservaAtiva(ctx, tx, alvo, atual, m); err != nil {
 			return err
 		}
-		// Em entrega combinada controlada com conferência positiva, usa a mesma identidade efetiva
-		// resolvida da tentativa atual na projeção da US, no evento us.status e na rodada (S1 R12).
-		modEfetivo, esfEfetivo := m.Modelo, m.Esforco
-		if opStatus == opStatusEntregaCombinada {
-			if modEfetivo == nil && modResolvido != nil {
-				modEfetivo = modResolvido
+		// Entrega do revisor: resolve UMA vez o par (modelo, esforço) do produtor e usa o mesmo
+		// resultado na projeção da US, no evento us.status e na rodada. Ordem: o declarado; o que a
+		// decisão já gravada nesta rodada pelo MESMO produtor (reserva, geração) guarda; a evidência
+		// da tentativa conferida com pane. A decisão de outro produtor e a US nunca são origem, e o
+		// par resolvido inteiro é confrontado com a conferência confirmada da tentativa (S1 R14, R15).
+		// Além da entrega combinada, vale para o status identificado de uma tentativa de revisão que
+		// declara modelo ou esforço do revisor.
+		reabrindo := atual.Status == "done" && m.Status != "done"
+		novoCiclo := proximoCiclo(atual.Ciclo, reabrindo)
+		entregaRevisor := opStatus == opStatusEntregaCombinada
+		rodadaProdutor := rodadaRev
+		if !entregaRevisor && opStatus == opStatusComTentativa && resResolvidaID > 0 && (m.Modelo != nil || m.Esforco != nil) && papelDoModelo(m, atual) == "revisao" {
+			var papelTentativa string
+			errP := tx.QueryRowContext(ctx, `SELECT papel FROM despacho_controle WHERE reserva_id = ?`, resResolvidaID).Scan(&papelTentativa)
+			if errP != nil && !semLinha(errP) {
+				return errP
 			}
-			if esfEfetivo == nil && esfResolvido != nil {
-				esfEfetivo = esfResolvido
+			if papelTentativa == "revisao" {
+				entregaRevisor = true
+				if efRodada != nil {
+					rodadaProdutor = *efRodada
+				}
 			}
 		}
+		modEfetivo, esfEfetivo := m.Modelo, m.Esforco
+		if entregaRevisor {
+			if rodadaProdutor >= 1 {
+				decisao, achouDecisao, err := s.lerRevisaoRodada(ctx, tx, alvo.Projeto, alvo.Ref, novoCiclo, rodadaProdutor)
+				if err != nil {
+					return err
+				}
+				modEfetivo, esfEfetivo, _ = herdarIdentidadeDaDecisao(decisao, achouDecisao, m.ReservaID, m.Geracao, modEfetivo, esfEfetivo, nil)
+			}
+			if modEfetivo == nil {
+				modEfetivo = modResolvido
+			}
+			if esfEfetivo == nil {
+				esfEfetivo = esfResolvido
+			}
+			if err := s.conferirIdentidadeResolvidaTx(ctx, tx, resResolvidaID, modEfetivo, esfEfetivo); err != nil {
+				return err
+			}
+		}
+		// Na entrega do revisor o par dele é sempre substituído por inteiro, inclusive por nulo
+		// quando desconhecido.
+		substituiParRevisor := entregaRevisor && (m.Papel == nil || *m.Papel == "revisao")
 		detalhe := map[string]any{}
 		if atual.Status != m.Status {
 			detalhe["de"], detalhe["para"] = atual.Status, m.Status
@@ -401,7 +436,7 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		// Só promove o par legado (modelo, esforco) para o papel anterior se o registro for
 		// realmente legado (nenhuma coluna por papel preenchida ainda).
 		somenteLegado := atual.ModeloExecutor == nil && atual.ModeloRevisor == nil && atual.Modelo != nil
-		if modEfetivo != nil || esfEfetivo != nil {
+		if modEfetivo != nil || esfEfetivo != nil || substituiParRevisor {
 			// Em entrega controlada (`opStatusEntregaCombinada`), modelo/esforço pertencem
 			// ao produtor da revisão (não sobrescrevem o executor). No fluxo legado (`opStatusLegado`),
 			// preserva-se a convenção histórica de `papelDoModelo` (ex.: `exec --achados --modelo <exec>`
@@ -425,7 +460,7 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 				if somenteLegado && ((atual.Papel != nil && *atual.Papel == "implementacao") || (atual.Papel == nil && (atual.Status == "exec" || atual.Status == "done"))) {
 					novoModExec, novoEsfExec = atual.Modelo, atual.Esforco
 				}
-				if opStatus == opStatusEntregaCombinada {
+				if substituiParRevisor {
 					// Na entrega controlada, substitui o par completo do produtor atual para nunca
 					// misturar o modelo da nova tentativa com esforço herdado de rodada anterior (S1 R13).
 					novoModRev, novoEsfRev = modEfetivo, esfEfetivo
@@ -448,22 +483,20 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if !iguais(atual.ModeloRevisor, novoModRev) {
 			if novoModRev != nil {
 				detalhe["modelo_revisor"] = *novoModRev
-			} else if opStatus == opStatusEntregaCombinada {
+			} else if substituiParRevisor {
 				detalhe["modelo_revisor"] = nil
 			}
 		}
 		if !iguais(atual.EsforcoRevisor, novoEsfRev) {
 			if novoEsfRev != nil {
 				detalhe["esforco_revisor"] = *novoEsfRev
-			} else if opStatus == opStatusEntregaCombinada {
+			} else if substituiParRevisor {
 				detalhe["esforco_revisor"] = nil
 			}
 		}
 		// O motivo vale para a US que espera: sair de wait o limpa, com o evento us.espera na
 		// mesma transação (um motivo esquecido mostraria o oposto do que acontece).
 		limpaEspera := m.Status != "wait" && atual.EsperaMotivo != nil
-		reabrindo := atual.Status == "done" && m.Status != "done"
-		novoCiclo := proximoCiclo(atual.Ciclo, reabrindo)
 		if reabrindo {
 			detalhe["forcado"] = true
 			detalhe["ciclo"] = novoCiclo
@@ -479,7 +512,9 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 					return err
 				}
 			}
-			if opStatus == opStatusEntregaCombinada && (modEfetivo != nil || esfEfetivo != nil) {
+			// As colunas por papel recebem sempre o par resolvido; as colunas legadas (modelo, esforco)
+			// só são substituídas quando a entrega combinada conhece algum campo do produtor.
+			if substituiParRevisor && (modEfetivo != nil || esfEfetivo != nil) {
 				_, err = tx.ExecContext(ctx, `UPDATE us SET status = ?, ciclo = ?, pane_id = COALESCE(?, pane_id), papel = COALESCE(?, papel), rodada = COALESCE(?, rodada), modelo = ?, esforco = ?, modelo_executor = ?, esforco_executor = ?, modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ?
 					WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, modEfetivo, esfEfetivo, novoModExec, novoEsfExec, novoModRev, novoEsfRev, s.agora(), alvo.Projeto, alvo.Ref)
 			} else {
