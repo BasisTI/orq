@@ -1996,6 +1996,45 @@ func (s *Store) conferirIdentidadeResolvidaTx(ctx context.Context, q querier, re
 	return err
 }
 
+// resolverIdentidadeTentativaTx resolve UMA única vez o par (modelo, esforço) de uma tentativa
+// identificada (reserva, geração) usando a mesma regra em AtualizarStatus e RenovarReserva:
+//  1. valores declarados na chamada (modDecl, esfDecl);
+//  2. para revisão, campos omitidos herdados da decisão gravada no (ciclo, rodada) pelo MESMO
+//     produtor (reserva, geração), sem nunca herdar de outro produtor;
+//  3. campos ainda omitidos completados pela conferência positiva com pane (modConf, esfConf);
+//  4. confrontação final do par resolvido inteiro contra a conferência confirmada (R17).
+func (s *Store) resolverIdentidadeTentativaTx(
+	ctx context.Context,
+	q querier,
+	projeto string,
+	ref, ciclo int,
+	papel string,
+	rodada int,
+	reservaID, geracao *int64,
+	modDecl, esfDecl *string,
+	modConf, esfConf *string,
+	resConfID int64,
+) (*string, *string, error) {
+	mod, esf := modDecl, esfDecl
+	if papel == "revisao" && rodada >= 1 {
+		decisao, achou, err := s.lerRevisaoRodada(ctx, q, projeto, ref, ciclo, rodada)
+		if err != nil {
+			return nil, nil, err
+		}
+		mod, esf, _ = herdarIdentidadeDaDecisao(decisao, achou, reservaID, geracao, mod, esf, nil)
+	}
+	if mod == nil {
+		mod = modConf
+	}
+	if esf == nil {
+		esf = esfConf
+	}
+	if err := s.conferirIdentidadeResolvidaTx(ctx, q, resConfID, mod, esf); err != nil {
+		return nil, nil, err
+	}
+	return mod, esf, nil
+}
+
 // validarIdentidadeContraControleStatusTx valida PRIMEIRO o escopo (papel, rodada e SHA) antes de
 // comparar pane/modelo/esforço ou gravar divergência na tentativa resolvida (Bloqueante 3 R9).
 func (s *Store) validarIdentidadeContraControleStatusTx(

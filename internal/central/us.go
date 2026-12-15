@@ -359,13 +359,11 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if err := s.validarAutorizacaoUSComReservaAtiva(ctx, tx, alvo, atual, m); err != nil {
 			return err
 		}
-		// Entrega do produtor: resolve UMA vez o par (modelo, esforço) e usa o mesmo resultado na
-		// projeção da US, no evento us.status e na rodada. Ordem: o declarado; o que a decisão já
-		// gravada nesta rodada pelo MESMO produtor (reserva, geração) guarda (só revisão tem decisão);
-		// a evidência da tentativa conferida com pane. A decisão de outro produtor e a US nunca são
-		// origem, e o par resolvido inteiro é confrontado com a conferência confirmada da tentativa
-		// (S1 R14, R15, R16). Vale para a entrega combinada (revisor) e para o status identificado de
-		// qualquer tentativa que declara modelo/esforço do próprio papel ou passa a um pane novo.
+		// Entrega do produtor: resolve UMA vez o par (modelo, esforço) via resolverIdentidadeTentativaTx
+		// e usa o mesmo resultado na projeção da US, no evento us.status e na rodada. Vale para a
+		// entrega combinada (revisor) e para qualquer status identificado (exceto wait) cujo papel
+		// coincide com o da tentativa — reconciliando a US pela autoria efetiva mesmo quando o
+		// identificador do pane não mudou e sem flags de modelo/esforço (S1 e S2 R16).
 		reabrindo := atual.Status == "done" && m.Status != "done"
 		novoCiclo := proximoCiclo(atual.Ciclo, reabrindo)
 		paneMudou := m.Pane != nil && !iguais(atual.PaneID, m.Pane)
@@ -373,29 +371,17 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		papelEntrega := "revisao"
 		rodadaProdutor := rodadaRev
 		if !entregaProdutor && opStatus == opStatusComTentativa && resResolvidaID > 0 && autoria.tentativa != nil &&
-			autoria.papelProdutor == autoria.tentativa.Papel && (m.Modelo != nil || m.Esforco != nil || paneMudou) {
+			m.Status != "wait" && autoria.papelProdutor == autoria.tentativa.Papel {
 			// A rodada efetiva já foi conferida igual à da tentativa na classificação; a decisão do mesmo
-			// produtor é procurada nela (S1 R15).
+			// produtor é procurada nela (S1 R15, S2 R16).
 			entregaProdutor = true
 			papelEntrega = autoria.tentativa.Papel
 			rodadaProdutor = autoria.tentativa.Rodada
 		}
 		modEfetivo, esfEfetivo := m.Modelo, m.Esforco
 		if entregaProdutor {
-			if papelEntrega == "revisao" && rodadaProdutor >= 1 {
-				decisao, achouDecisao, err := s.lerRevisaoRodada(ctx, tx, alvo.Projeto, alvo.Ref, novoCiclo, rodadaProdutor)
-				if err != nil {
-					return err
-				}
-				modEfetivo, esfEfetivo, _ = herdarIdentidadeDaDecisao(decisao, achouDecisao, m.ReservaID, m.Geracao, modEfetivo, esfEfetivo, nil)
-			}
-			if modEfetivo == nil {
-				modEfetivo = modResolvido
-			}
-			if esfEfetivo == nil {
-				esfEfetivo = esfResolvido
-			}
-			if err := s.conferirIdentidadeResolvidaTx(ctx, tx, resResolvidaID, modEfetivo, esfEfetivo); err != nil {
+			modEfetivo, esfEfetivo, err = s.resolverIdentidadeTentativaTx(ctx, tx, alvo.Projeto, alvo.Ref, novoCiclo, papelEntrega, rodadaProdutor, m.ReservaID, m.Geracao, m.Modelo, m.Esforco, modResolvido, esfResolvido, resResolvidaID)
+			if err != nil {
 				return err
 			}
 		}
