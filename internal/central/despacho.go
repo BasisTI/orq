@@ -913,6 +913,24 @@ func controleConferidoPositivamente(dc ControleDespacho, genAtiva int64) bool {
 	return comPane
 }
 
+// identidadeConferidaComPane devolve o par (modelo, esforço) que a conferência com pane da tentativa
+// prova — o mesmo que preenche campos omitidos numa entrega (validarIdentidadeEfetivaControle) —
+// ou ok=false sem essa prova. O esforço é o contratado, senão o observado, senão nulo.
+func identidadeConferidaComPane(dc ControleDespacho, genAtiva int64) (modelo, esforco *string, ok bool) {
+	if _, comPane := evidenciaDaTentativa(dc, genAtiva); !comPane {
+		return nil, nil, false
+	}
+	m := dc.EsperadoModelo
+	modelo = &m
+	if e := strings.TrimSpace(dc.EsperadoEsforco); e != "" {
+		esforco = &e
+	} else if dc.EsforcoObservado != nil && strings.TrimSpace(*dc.EsforcoObservado) != "" {
+		e := strings.TrimSpace(*dc.EsforcoObservado)
+		esforco = &e
+	}
+	return modelo, esforco, true
+}
+
 // verificarBloqueioDivergenciaUS bloqueia operações de avanço quando há divergência de modelo/identidade
 // registrada e ainda não reconciliada para a US, ou quando existe reserva ativa com contrato vinculado
 // ainda sem conferência positiva.
@@ -1815,19 +1833,28 @@ func (s *Store) classificarEResolverTentativaStatusTx(
 		if !temDCAt {
 			return ativoID, op, efeitoStatusNormal, nil, nil, nil, false, nil
 		}
-		confirmadaAt, comPaneAt := evidenciaDaTentativa(dcAt, ativoGen)
+		// A rodada efetiva da entrega identificada precisa ser a da própria tentativa. Um pedido cuja
+		// rodada (informada ou, se omitida, a atual da US) é outra não pode ser atribuído a ela: é
+		// recusado fora de escopo ANTES de qualquer comparação de identidade ou divergência gravada (R16).
+		if efRodada != nil && *efRodada > 0 && *efRodada != dcAt.Rodada {
+			origem := "informada"
+			if m.Rodada == nil {
+				origem = "atual da US, pois --rodada foi omitida"
+			}
+			return 0, op, efeitoStatusNormal, nil, nil, erroContrato(
+				"contrato_divergente",
+				fmt.Sprintf("a tentativa (reserva %d, geração %d) é da rodada %d, mas o pedido vale para a rodada %d (%s)", ativoID, ativoGen, dcAt.Rodada, *efRodada, origem),
+				fmt.Sprintf("repita com --rodada %d para entregar na rodada da tentativa", dcAt.Rodada),
+			), false, nil
+		}
+		confirmadaAt, _ := evidenciaDaTentativa(dcAt, ativoGen)
 		if !confirmadaAt && dcAt.Geracao == ativoGen {
 			return ativoID, op, efeitoStatusNormal, nil, nil, nil, false, nil
 		}
-		// Sem pane conferido, o escopo só confronta o que a própria entrega declara: papel e rodada
-		// guardados na US podem ser de outra tentativa e não provam nada contra esta (R15).
-		papelEsc, rodadaEsc := efPapel, efRodada
-		if !comPaneAt {
-			papelEsc, rodadaEsc = escopoDeclaradoStatus(m, temRevisao)
-		}
-		// Campos omitidos (modeloSolicitado/esforcoSolicitado == nil) herdam da tentativa atual (dc)
-		// apenas com pane conferido, nunca de valores antigos deixados na US por uma rodada anterior (B1 R11).
-		modRes, esfRes, errNeg, pers, errTx := s.validarIdentidadeContraControleStatusTx(ctx, tx, coord, ativoID, ativoGen, true, m.Status, temRevisao, m.SHA, efPane, papelEsc, rodadaEsc, modeloSolicitado, esforcoSolicitado)
+		// Papel e rodada chegam já resolvidos uma única vez (resolverAutoriaStatusTx): o declarado, a
+		// tentativa identificada e, só por último, o guardado na US. Campos omitidos de modelo/esforço
+		// herdam da tentativa atual (dc) apenas com pane conferido (B1 R11, R15).
+		modRes, esfRes, errNeg, pers, errTx := s.validarIdentidadeContraControleStatusTx(ctx, tx, coord, ativoID, ativoGen, true, m.Status, temRevisao, m.SHA, efPane, efPapel, efRodada, modeloSolicitado, esforcoSolicitado)
 		return ativoID, op, efeitoStatusNormal, modRes, esfRes, errNeg, pers, errTx
 	}
 
@@ -1875,21 +1902,75 @@ func (s *Store) classificarEResolverTentativaStatusTx(
 		if (modeloSolicitado == nil && esforcoSolicitado == nil) || papelDoModelo(m, atual) != dcAdm.Papel {
 			return 0, op, efeitoStatusNormal, nil, nil, nil, false, nil
 		}
-		papelEsc, rodadaEsc = m.Papel, m.Rodada
+		papelEsc, rodadaEsc = m.Papel, efRodada
 	}
 	modRes, esfRes, errNeg, pers, errTx := s.validarIdentidadeContraControleStatusTx(ctx, tx, coord, resID, resGen, ativa, m.Status, false, nil, efPane, papelEsc, rodadaEsc, modeloSolicitado, esforcoSolicitado)
 	return resID, op, efeitoStatusNormal, modRes, esfRes, errNeg, pers, errTx
 }
 
-// escopoDeclaradoStatus devolve o papel e a rodada que a própria mudança de status declara (o
-// produtor de uma entrega combinada é sempre o revisor), sem os valores guardados na US.
-func escopoDeclaradoStatus(m MudancaStatus, temRevisao bool) (*string, *int) {
-	papel := m.Papel
-	if papel == nil && temRevisao {
-		p := "revisao"
-		papel = &p
+// autoriaStatus é o produtor e a rodada de uma mudança de status, resolvidos uma única vez no início
+// da transação e usados por todos os passos seguintes — classificação, escopo, divergência,
+// herança pela decisão, projeção na US, diário e rodada — para que nenhum deles escolha outra (R16).
+type autoriaStatus struct {
+	// tentativa é o controle da tentativa identificada pelo par completo (reserva, geração) desta
+	// US; nulo sem par completo, sem controle ou com geração de outra tentativa.
+	tentativa *ControleDespacho
+	// rodada efetiva: a informada; senão a atual da US; senão (US sem rodada) a da tentativa.
+	rodada            *int
+	rodadaDaTentativa bool
+	// papel efetivo do produtor: o informado; o revisor na entrega combinada; o da tentativa
+	// identificada; só por último o guardado na US.
+	papel *string
+	// papelProdutor decide a qual par por papel pertence o modelo/esforço informado.
+	papelProdutor string
+}
+
+// resolverAutoriaStatusTx resolve a autoria (tentativa e papel) e a rodada efetiva de uma mudança
+// de status, sem escrever nada. A rodada omitida vale a atual da US, e não a da tentativa, para que
+// um pedido ambíguo seja recusado fora de escopo em vez de reinterpretado; só quando a US ainda não
+// tem rodada a da tentativa identificada é a única possível. `wait` nunca altera a tentativa.
+func (s *Store) resolverAutoriaStatusTx(ctx context.Context, q querier, alvo usAlvo, atual US, m MudancaStatus, temRevisao bool) (autoriaStatus, error) {
+	var a autoriaStatus
+	if s.ultima >= 24 && m.ReservaID != nil && m.Geracao != nil {
+		dc, err := lerControleDespachoTx(ctx, q, *m.ReservaID)
+		switch {
+		case err == nil:
+			if dc.Projeto == alvo.Projeto && dc.Ref == alvo.Ref && dc.Geracao == *m.Geracao {
+				a.tentativa = &dc
+			}
+		case !semLinha(err):
+			return a, err
+		}
 	}
-	return papel, m.Rodada
+	identificada := a.tentativa != nil && m.Status != "wait"
+	switch {
+	case m.Rodada != nil:
+		a.rodada = m.Rodada
+	case atual.Rodada != nil:
+		a.rodada = atual.Rodada
+	case identificada:
+		r := a.tentativa.Rodada
+		a.rodada, a.rodadaDaTentativa = &r, true
+	}
+	switch {
+	case m.Papel != nil:
+		a.papel = m.Papel
+	case temRevisao:
+		p := "revisao"
+		a.papel = &p
+	case identificada:
+		p := a.tentativa.Papel
+		a.papel = &p
+	default:
+		a.papel = atual.Papel
+	}
+	a.papelProdutor = papelDoModelo(m, atual)
+	if m.Papel == nil && identificada && !temRevisao {
+		// O modelo informado num status identificado pertence ao papel da tentativa que o declara,
+		// não ao papel inferido do status destino.
+		a.papelProdutor = a.tentativa.Papel
+	}
+	return a, nil
 }
 
 // conferirIdentidadeResolvidaTx confronta o par (modelo, esforço) já resolvido de uma entrega —

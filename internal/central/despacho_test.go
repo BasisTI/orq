@@ -3281,7 +3281,9 @@ func TestAchadosR13FalhaSemConferenciaEIdentidadeRevisorNaUS(t *testing.T) {
 					t.Fatalf("%s: Snapshot deveria exibir revisor %s/%s, veio %v/%v", tc.nome, tc.modR2, tc.esfR2, uSnap.ModeloRevisor, uSnap.EsforcoRevisor)
 				}
 				var detStatus string
-				if err := db.QueryRowContext(ctx, `SELECT detalhe FROM evento WHERE tipo = 'us.status' ORDER BY id DESC LIMIT 1`).Scan(&detStatus); err != nil {
+				// Desde a R16 a renovação com pane novo já projeta o par conferido na US (e no diário);
+				// o último us.status que registra o esforço do revisor tem de trazer o da R2.
+				if err := db.QueryRowContext(ctx, `SELECT detalhe FROM evento WHERE tipo = 'us.status' AND jsonb_exists(detalhe::jsonb, 'esforco_revisor') ORDER BY id DESC LIMIT 1`).Scan(&detStatus); err != nil {
 					t.Fatalf("%s: ler evento us.status: %v", tc.nome, err)
 				}
 				if !strings.Contains(detStatus, tc.esfR2) {

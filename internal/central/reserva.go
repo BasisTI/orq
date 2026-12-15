@@ -1282,8 +1282,9 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 		if p.StatusUS != nil {
 			var usEspera *string
 			var usRodada *int
-			if err := tx.QueryRowContext(ctx, `SELECT rodada, espera_motivo FROM us WHERE projeto = ? AND ref = ?`, r.Projeto, r.Ref).
-				Scan(&usRodada, &usEspera); err != nil {
+			var usPane, usModelo, usEsforco, usModExec, usEsfExec, usModRev, usEsfRev *string
+			if err := tx.QueryRowContext(ctx, `SELECT rodada, espera_motivo, pane_id, modelo, esforco, modelo_executor, esforco_executor, modelo_revisor, esforco_revisor FROM us WHERE projeto = ? AND ref = ?`, r.Projeto, r.Ref).
+				Scan(&usRodada, &usEspera, &usPane, &usModelo, &usEsforco, &usModExec, &usEsfExec, &usModRev, &usEsfRev); err != nil {
 				return err
 			}
 			if usEspera != nil {
@@ -1306,6 +1307,47 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 				return err
 			}
 			detUS := map[string]any{"status": *p.StatusUS, "pane_id": *paneEfetivo}
+			// A tentativa passa a conduzir a US num pane novo: o par genérico e o par do papel dela
+			// passam à identidade que a conferência com pane prova (nula sem prova), para que o pane
+			// novo nunca exiba o modelo do anterior (S2 R15, R16).
+			if !iguais(usPane, paneEfetivo) {
+				if dcRen, errDC := lerControleDespachoTx(ctx, tx, r.ID); errDC == nil {
+					modConf, esfConf, _ := identidadeConferidaComPane(dcRen, r.Geracao)
+					novoModExec, novoEsfExec, novoModRev, novoEsfRev := usModExec, usEsfExec, usModRev, usEsfRev
+					switch dcRen.Papel {
+					case "revisao":
+						novoModRev, novoEsfRev = modConf, esfConf
+					case "implementacao":
+						novoModExec, novoEsfExec = modConf, esfConf
+					}
+					if _, err := tx.ExecContext(ctx, `UPDATE us SET modelo = ?, esforco = ?, modelo_executor = ?, esforco_executor = ?, modelo_revisor = ?, esforco_revisor = ? WHERE projeto = ? AND ref = ?`,
+						modConf, esfConf, novoModExec, novoEsfExec, novoModRev, novoEsfRev, r.Projeto, r.Ref); err != nil {
+						return err
+					}
+					for _, c := range []struct {
+						campo         string
+						antes, depois *string
+					}{
+						{"modelo", usModelo, modConf}, {"esforco", usEsforco, esfConf},
+						{"modelo_executor", usModExec, novoModExec}, {"esforco_executor", usEsfExec, novoEsfExec},
+						{"modelo_revisor", usModRev, novoModRev}, {"esforco_revisor", usEsfRev, novoEsfRev},
+					} {
+						if iguais(c.antes, c.depois) {
+							continue
+						}
+						if c.depois != nil {
+							detUS[c.campo] = *c.depois
+						} else {
+							detUS[c.campo] = nil
+						}
+						if c.campo == "modelo" && c.antes != nil {
+							detUS["modelo_antes"] = *c.antes
+						}
+					}
+				} else if !semLinha(errDC) {
+					return errDC
+				}
+			}
 			if est.status != *p.StatusUS {
 				detUS["de"], detUS["para"] = est.status, *p.StatusUS
 			}
