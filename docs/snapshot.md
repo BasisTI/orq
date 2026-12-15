@@ -172,8 +172,8 @@ US {
   "pane_id": string|null,                  # pane que conduz a US agora
   "papel": "planejamento"|"implementacao"|"revisao"|null,
   "rodada": int|null,
-  "modelo": string|null,                   # id do modelo do pane ("claude-fable-5-2"); nulo até o status vir com --modelo
-  "esforco": string|null,                  # esforço do pane ("medium"); nulo se não informado
+  "modelo": string|null,                   # id do modelo do pane ("claude-fable-5-2"); nulo até o status vir com --modelo; sob controle 2E, segue a identidade efetiva da tentativa (nulo se desconhecida) na troca de produtor ou de pane
+  "esforco": string|null,                  # esforço do pane ("medium"); nulo se não informado (mesma regra sob controle 2E)
   "modelo_executor": string|null,          # id do modelo do executor (implementacao); mantido ao passar para revisão
   "esforco_executor": string|null,         # esforço do executor
   "modelo_revisor": string|null,           # id do modelo do revisor (revisao)

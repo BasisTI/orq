@@ -17,8 +17,8 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 
 // Versao é a versão da API. Suba quando um método mudar de assinatura ou de sentido, inclusive
 // quando um tipo que cruza a API ganhar campo: cliente e servidor de versões diferentes se
-// recusam, em vez de perder campo em silêncio. (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142; v9 inclui observação e aviso de CI 2D / orq #143.)
-const Versao = 9
+// recusam, em vez de perder campo em silêncio. (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142; v9 inclui observação e aviso de CI 2D / orq #143; v10 inclui métricas integradas 2E com espera de CI, P50/P90 e lacunas / orq #144.)
+const Versao = 10
 
 // Rotas e cabeçalho da API.
 const (
@@ -129,6 +129,10 @@ type Central interface {
 	CapacidadeMaquina(ctx context.Context, maquinaID int64) (central.Capacidade, error)
 	DefinirCapacidadeMaquina(ctx context.Context, maquinaID int64, lim central.LimitesCapacidade) (central.Capacidade, error)
 
+	// Controle de despacho e conferência de modelo real (US #144).
+	RegistrarDespacho(ctx context.Context, coord *central.Coordenador, reservaID int64, c central.ContratoDespacho, alvo central.AlvoDespacho) (central.ControleDespacho, error)
+	RegistrarConferenciaDespacho(ctx context.Context, coord *central.Coordenador, reservaID int64, c central.ContratoDespacho, obs central.IdentidadeObservada) (central.ResultadoConferenciaModelo, error)
+
 	// Observação consolidada e aviso antecipado de CI (US #143).
 	AssinarCI(ctx context.Context, coord *central.Coordenador, a central.AssinaturaCI) (central.AssinaturaCI, error)
 	CancelarAssinaturaCI(ctx context.Context, coord *central.Coordenador, forja, instancia, projeto string, mrIID int, assinante string) error
@@ -174,6 +178,7 @@ var metodos = map[string]bool{
 	"PulsarMaquina": true, "ListarMaquinas": false, "RenomearMaquina": true,
 	"ReservarCapacidade": true, "RenovarReserva": true, "LiberarReserva": true, "ConferirReserva": false,
 	"ListarReservas": false, "CapacidadeMaquina": false, "DefinirCapacidadeMaquina": true,
+	"RegistrarDespacho": true, "RegistrarConferenciaDespacho": true,
 	"AssinarCI": true, "CancelarAssinaturaCI": true, "ListarAssinaturasCI": false,
 	"RegistrarObservacaoCI": true, "RegistrarSinalCI": true, "AvisosCIPendentes": false,
 	"MarcarAvisoCIEntregue": true, "RegistrarFalhaAvisoCI": true, "ListarSinaisCI": false,

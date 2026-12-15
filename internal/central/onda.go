@@ -910,7 +910,7 @@ func (s *Store) carregarOndas(ctx context.Context, q querier, clause string, arg
 		return nil, err
 	}
 	for i := range os {
-		us, err := carregarUS(ctx, q, `WHERE onda_id = ?`, os[i].ID)
+		us, err := s.carregarUS(ctx, q, `WHERE onda_id = ?`, os[i].ID)
 		if err != nil {
 			return nil, err
 		}

@@ -201,6 +201,11 @@ func (s *Store) RegistrarTelemetria(ctx context.Context, coord *Coordenador, ref
 		if err != nil {
 			return err
 		}
+		if n.Tipo == "despacho" {
+			if err := s.verificarBloqueioDivergenciaUS(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
+				return err
+			}
+		}
 		existente, achou, err := lerTelemetriaPorChave(ctx, tx, alvo.Projeto, alvo.Ref, n.Tipo, n.Chave)
 		if err != nil {
 			return err

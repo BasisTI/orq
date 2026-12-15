@@ -168,14 +168,16 @@ type PedidoReserva struct {
 // PedidoRenovacao renova a validade de uma reserva ativa, opcionalmente vincula o pane_id criado
 // e pode transitar o status da US atomicamente na mesma transação.
 type PedidoRenovacao struct {
-	ID       int64   `json:"id"`
-	Dono     string  `json:"dono"`
-	Geracao  int64   `json:"geracao"`
-	PaneID   *string `json:"pane_id,omitempty"`
-	TTLMS    int64   `json:"ttl_ms,omitempty"`
-	StatusUS *string `json:"status_us,omitempty"`
-	Papel    *string `json:"papel,omitempty"`
-	Rodada   *int    `json:"rodada,omitempty"`
+	ID        int64                `json:"id"`
+	Dono      string               `json:"dono"`
+	Geracao   int64                `json:"geracao"`
+	PaneID    *string              `json:"pane_id,omitempty"`
+	TTLMS     int64                `json:"ttl_ms,omitempty"`
+	StatusUS  *string              `json:"status_us,omitempty"`
+	Papel     *string              `json:"papel,omitempty"`
+	Rodada    *int                 `json:"rodada,omitempty"`
+	Contrato  *ContratoDespacho    `json:"contrato,omitempty"`
+	Observado *IdentidadeObservada `json:"observado,omitempty"`
 }
 
 // PedidoLiberacao libera explicitamente uma reserva ativa, somente quando a capacidade está ociosa.
@@ -375,10 +377,11 @@ func (s *Store) validarAutorizacaoUSComReservaAtiva(ctx context.Context, tx *tx,
 	return nil
 }
 
-// marcarInicioReservaAtiva registra ultimo_inicio_em com precisão de nanossegundos nas reservas
-// ativas da US somente quando AtualizarStatus produziu mudança relevante (início/transição ativa
-// ou troca de pane/papel/rodada), sem invalidar evidência de ociosidade em repetição no-op.
-func (s *Store) marcarInicioReservaAtiva(ctx context.Context, tx *tx, alvo usAlvo, atual US, m MudancaStatus, agora time.Time) error {
+// marcarInicioReservaAtiva registra ultimo_inicio_em com precisão de nanossegundos na reserva
+// ativa resolvida (ou nas reservas ativas da US no fluxo legado/administrativo) somente quando
+// AtualizarStatus produziu mudança relevante (início/transição ativa ou troca de pane/papel/rodada),
+// sem invalidar evidência de ociosidade em repetição no-op.
+func (s *Store) marcarInicioReservaAtiva(ctx context.Context, tx *tx, alvo usAlvo, atual US, m MudancaStatus, resResolvidaID int64, agora time.Time) error {
 	mudouPane := m.Pane != nil && !iguais(atual.PaneID, m.Pane)
 	mudouStatusAtivo := m.Status != "wait" && m.Status != "done" && atual.Status != m.Status
 	mudouPapelAtivo := m.Status != "wait" && m.Status != "done" && m.Papel != nil && !iguais(atual.Papel, m.Papel)
@@ -387,6 +390,11 @@ func (s *Store) marcarInicioReservaAtiva(ctx context.Context, tx *tx, alvo usAlv
 		return nil
 	}
 	inicioNano := agora.UTC().Format(formatoNanoUTC)
+	if resResolvidaID > 0 {
+		_, err := tx.ExecContext(ctx, `UPDATE reserva SET ultimo_inicio_em = ? WHERE id = ? AND estado = ?`,
+			inicioNano, resResolvidaID, ReservaAtiva)
+		return err
+	}
 	_, err := tx.ExecContext(ctx, `UPDATE reserva SET ultimo_inicio_em = ? WHERE projeto = ? AND ref = ? AND estado = ?`,
 		inicioNano, alvo.Projeto, alvo.Ref, ReservaAtiva)
 	return err
@@ -1139,8 +1147,12 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 	if p.Rodada != nil && *p.Rodada < 1 {
 		return Reserva{}, uso("rodada precisa ser 1 ou mais", "")
 	}
+	if (p.Contrato != nil) != (p.Observado != nil) {
+		return Reserva{}, uso("contrato e observado devem ser informados juntos na renovação atômica", "")
+	}
 
 	var out Reserva
+	var errDivergencia error
 	err = s.escrever(ctx, func(tx *tx) error {
 		r, err := reservaPorID(ctx, tx, p.ID)
 		if err != nil {
@@ -1202,14 +1214,77 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 		if paneEfetivo == nil {
 			paneEfetivo = r.PaneID
 		}
+		var cicloAtual int
+		if err := tx.QueryRowContext(ctx, `SELECT ciclo FROM us WHERE projeto = ? AND ref = ?`, r.Projeto, r.Ref).Scan(&cicloAtual); err != nil {
+			return err
+		}
+		// Conferência atômica na mesma transação quando contrato e identidade são enviados juntos.
+		if p.Contrato != nil && p.Observado != nil {
+			// Valida escopo (papel e rodada) contra o contrato ANTES de gravar observação/divergência!
+			if p.Papel != nil && strings.TrimSpace(*p.Papel) != "" && strings.TrimSpace(p.Contrato.Papel) != "" &&
+				strings.TrimSpace(*p.Papel) != strings.TrimSpace(p.Contrato.Papel) {
+				return erroContrato("contrato_divergente", fmt.Sprintf("papel %q na renovação diverge do papel %q do contrato", *p.Papel, p.Contrato.Papel), "informe o mesmo papel do contrato")
+			}
+			if p.Rodada != nil && *p.Rodada > 0 && p.Contrato.Rodada > 0 && *p.Rodada != p.Contrato.Rodada {
+				return erroContrato("contrato_divergente", fmt.Sprintf("rodada %d na renovação diverge da rodada %d do contrato", *p.Rodada, p.Contrato.Rodada), "informe a mesma rodada do contrato")
+			}
+			obs := *p.Observado
+			if strings.TrimSpace(obs.PaneID) == "" && paneEfetivo != nil {
+				obs.PaneID = *paneEfetivo
+			}
+			_, errNeg, errTx := s.conferirDespachoTx(ctx, tx, coord, r.ID, r.Geracao, r.OndaID, r.Projeto, r.Ref, cicloAtual, r.Classe, derefStr(r.Papel), derefStr(paneEfetivo), est.autorizacaoAte, *p.Contrato, obs)
+			if errTx != nil {
+				return errTx
+			}
+			if errNeg != nil {
+				// Retorna nil para commitar a divergência persistida e devolve errNeg fora da transação.
+				errDivergencia = errNeg
+				return nil
+			}
+		}
+		// Mesmo SEM StatusUS, mudar o pane ou geração após conferência positiva invalida a confirmação!
+		paneEfetivoStr := ""
+		if paneEfetivo != nil {
+			paneEfetivoStr = *paneEfetivo
+		}
 		if p.StatusUS != nil {
 			if paneEfetivo == nil || *paneEfetivo == "" {
 				return uso("status_us exige pane_id vinculado na reserva antes de iniciar a execução", "passe pane_id na mesma renovação")
 			}
+			if err := s.verificarBloqueioDivergenciaUS(ctx, tx, r.Projeto, r.Ref); err != nil {
+				return err
+			}
+			errNeg, persistiuDiv, errTx := s.verificarConferenciaReservaTx(ctx, tx, coord, r.ID, r.Geracao, r.OndaID, r.Projeto, r.Ref, cicloAtual, paneEfetivoStr, p.Papel, p.Rodada, true)
+			if errTx != nil {
+				return errTx
+			}
+			if errNeg != nil {
+				if persistiuDiv {
+					// Commit da invalidação de divergência antes de retornar erro ao chamador.
+					errDivergencia = errNeg
+					return nil
+				}
+				return errNeg
+			}
+		} else {
+			errNeg, persistiuDiv, errTx := s.verificarConferenciaReservaTx(ctx, tx, coord, r.ID, r.Geracao, r.OndaID, r.Projeto, r.Ref, cicloAtual, paneEfetivoStr, p.Papel, p.Rodada, false)
+			if errTx != nil {
+				return errTx
+			}
+			if errNeg != nil {
+				if persistiuDiv {
+					errDivergencia = errNeg
+					return nil
+				}
+				return errNeg
+			}
+		}
+		if p.StatusUS != nil {
 			var usEspera *string
 			var usRodada *int
-			if err := tx.QueryRowContext(ctx, `SELECT rodada, espera_motivo FROM us WHERE projeto = ? AND ref = ?`, r.Projeto, r.Ref).
-				Scan(&usRodada, &usEspera); err != nil {
+			var usModelo, usEsforco, usModExec, usEsfExec, usModRev, usEsfRev *string
+			if err := tx.QueryRowContext(ctx, `SELECT rodada, espera_motivo, modelo, esforco, modelo_executor, esforco_executor, modelo_revisor, esforco_revisor FROM us WHERE projeto = ? AND ref = ?`, r.Projeto, r.Ref).
+				Scan(&usRodada, &usEspera, &usModelo, &usEsforco, &usModExec, &usEsfExec, &usModRev, &usEsfRev); err != nil {
 				return err
 			}
 			if usEspera != nil {
@@ -1232,6 +1307,51 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 				return err
 			}
 			detUS := map[string]any{"status": *p.StatusUS, "pane_id": *paneEfetivo}
+			// A tentativa assume o status da US: reconcilia o par genérico e o par do papel dela pela
+			// autoria efetiva (decisão do mesmo produtor -> conferência com pane -> nulo), sem depender
+			// de o identificador do pane mudar — preserva esforço já declarado pela mesma decisão e
+			// substitui/limpa a identidade do produtor anterior mesmo com pane reutilizado (S1 e S2 R16).
+			if dcRen, errDC := lerControleDespachoTx(ctx, tx, r.ID); errDC == nil {
+				modConf, esfConf, _ := identidadeConferidaComPane(dcRen, r.Geracao)
+				resID, resGen := r.ID, r.Geracao
+				modEf, esfEf, errID := s.resolverIdentidadeTentativaTx(ctx, tx, r.Projeto, r.Ref, cicloAtual, dcRen.Papel, dcRen.Rodada, &resID, &resGen, nil, nil, modConf, esfConf, r.ID)
+				if errID != nil {
+					return errID
+				}
+				novoModExec, novoEsfExec, novoModRev, novoEsfRev := usModExec, usEsfExec, usModRev, usEsfRev
+				switch dcRen.Papel {
+				case "revisao":
+					novoModRev, novoEsfRev = modEf, esfEf
+				case "implementacao":
+					novoModExec, novoEsfExec = modEf, esfEf
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE us SET modelo = ?, esforco = ?, modelo_executor = ?, esforco_executor = ?, modelo_revisor = ?, esforco_revisor = ? WHERE projeto = ? AND ref = ?`,
+					modEf, esfEf, novoModExec, novoEsfExec, novoModRev, novoEsfRev, r.Projeto, r.Ref); err != nil {
+					return err
+				}
+				for _, c := range []struct {
+					campo         string
+					antes, depois *string
+				}{
+					{"modelo", usModelo, modEf}, {"esforco", usEsforco, esfEf},
+					{"modelo_executor", usModExec, novoModExec}, {"esforco_executor", usEsfExec, novoEsfExec},
+					{"modelo_revisor", usModRev, novoModRev}, {"esforco_revisor", usEsfRev, novoEsfRev},
+				} {
+					if iguais(c.antes, c.depois) {
+						continue
+					}
+					if c.depois != nil {
+						detUS[c.campo] = *c.depois
+					} else {
+						detUS[c.campo] = nil
+					}
+					if c.campo == "modelo" && c.antes != nil {
+						detUS["modelo_antes"] = *c.antes
+					}
+				}
+			} else if !semLinha(errDC) {
+				return errDC
+			}
 			if est.status != *p.StatusUS {
 				detUS["de"], detUS["para"] = est.status, *p.StatusUS
 			}
@@ -1284,7 +1404,13 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 		out, err = reservaPorID(ctx, tx, r.ID)
 		return err
 	})
-	return out, err
+	if err != nil {
+		return Reserva{}, err
+	}
+	if errDivergencia != nil {
+		return Reserva{}, errDivergencia
+	}
+	return out, nil
 }
 
 // LiberarReserva libera uma reserva ativa, exigindo dono e geração válidos e comprovando que o

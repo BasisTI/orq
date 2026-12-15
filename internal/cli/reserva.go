@@ -84,7 +84,7 @@ func (a *App) reservaCmd() *cobra.Command {
 	criar.Flags().DurationVar(&ttl, "ttl", 0, "validade da reserva (ex.: 5m; padrão: 5m)")
 	criar.Flags().Int64Var(&geracaoEsperada, "geracao-esperada", 0, "geração anterior esperada da US (fencing na retomada)")
 
-	var renDono, renPane, renStatus, renPapel string
+	var renDono, renPane, renStatus, renPapel, renContrato, renHarness, renModelo, renEsforco, renFamilia string
 	var renGeracao int64
 	var renRodada int
 	var renTTL time.Duration
@@ -119,6 +119,20 @@ func (a *App) reservaCmd() *cobra.Command {
 			if cmd.Flags().Changed("rodada") {
 				p.Rodada = &renRodada
 			}
+			if strings.TrimSpace(renContrato) != "" {
+				ct, err := a.lerContratoArquivo(renContrato)
+				if err != nil {
+					return err
+				}
+				p.Contrato = &ct
+				p.Observado = &central.IdentidadeObservada{
+					PaneID:  renPane,
+					Harness: renHarness,
+					Modelo:  renModelo,
+					Esforco: renEsforco,
+					Familia: renFamilia,
+				}
+			}
 			r, err := st.RenovarReserva(ctx, coord, p)
 			if err != nil {
 				return err
@@ -133,6 +147,11 @@ func (a *App) reservaCmd() *cobra.Command {
 	renovar.Flags().StringVar(&renStatus, "status", "", "transita o status da US atomicamente junto com o vínculo do pane (plan, exec, rev)")
 	renovar.Flags().StringVar(&renPapel, "papel", "", "papel da US na transição atômica (planejamento, implementacao, revisao)")
 	renovar.Flags().IntVar(&renRodada, "rodada", 0, "rodada da US na transição atômica")
+	renovar.Flags().StringVar(&renContrato, "contrato", "", "caminho do JSON do contrato para conferir e transitar na mesma transação")
+	renovar.Flags().StringVar(&renHarness, "harness", "", "harness real observado no agente (usado com --contrato)")
+	renovar.Flags().StringVar(&renModelo, "modelo", "", "modelo real observado no agente (usado com --contrato)")
+	renovar.Flags().StringVar(&renEsforco, "esforco", "", "esforço real observado no agente (usado com --contrato)")
+	renovar.Flags().StringVar(&renFamilia, "familia", "", "família observada (padrão: derivada de --modelo)")
 
 	var libDono, libMotivo, libPane, libPaneStatus, libVerificadoEm string
 	var libGeracao int64

@@ -1,0 +1,83 @@
+# Atualização coordenada e reversão (servidor, CLI, plugin e daemon)
+
+Roteiro operacional para viradas de versão do `orq` que sobem `api.Versao` (US #144 / Roadmap 2E).
+
+## Por que uma migration aditiva não resolve compatibilidade RPC
+
+O `orq` separa duas compatibilidades:
+
+1. **Banco de dados (schema):** migrations aditivas declaram `-- orq:leitor-minimo` e `-- orq:escritor-minimo`. Por exemplo, as migrations `0021`, `0022` e `0023` mantêm `leitor-minimo 17` e `escritor-minimo 19`: um `orq servidor` anterior (ex.: schema 22 / API 8 ou schema 23 / API 9) continua abrindo e escrevendo no banco migrado sem corromper nem apagar eventos anteriores.
+2. **RPC HTTP (`X-Orq-Api`):** `api.ConferirVersao` exige igualdade exata entre a versão de API do cliente e a do servidor (`DisallowUnknownFields`), impedindo que campos novos sejam descartados em silêncio. Quando há divergência:
+   - cliente mais velho que o servidor recebe HTTP 409 `cliente_desatualizado`;
+   - cliente mais novo que o servidor recebe HTTP 409 `servidor_desatualizado`.
+   Em ambos os casos, a operação é bloqueada **antes** de qualquer escrita e **nenhum evento anterior é apagado**.
+
+Consequência prática: atualizar apenas o servidor (ou apenas a CLI/daemon) interrompe as chamadas RPC da ponta desatualizada até que ambos estejam na mesma `api.Versao`.
+
+## Matriz de referência (2C → 2D → 2E)
+
+| Etapa | `api.Versao` | `Schema()` | `leitor-minimo` / `escritor-minimo` | Observação |
+|---|---|---|---|---|
+| 2C (US #142) | 8 | 22 | 17 / 19 | Reservas de capacidade |
+| 2D (US #143) | 9 | 23 | 17 / 19 | Observação e aviso antecipado de CI |
+| 2E (US #144) | 10 | 24 | 17 / 19 | Métricas integradas (`espera_ci_s` por ciclo de origem, P50/P90 de ciclos completos, lacunas) e controle de despacho |
+
+## Sequência de atualização coordenada
+
+Execute em janela curta sem despachos em andamento:
+
+1. **Pré-voo (antes da virada):**
+   - Anotar versões atuais (`orq version`, `GET /api/v1/versao`, tag de imagem do `orq servidor`).
+   - Confirmar que não há reservas críticas no meio de uma transição (`orq reserva listar`).
+   - Guardar snapshot de conferência (`orq snapshot --incluir-encerradas > antes.json`).
+2. **Banco e `orq servidor`:**
+   - Publicar a nova imagem (`ghcr.io/basisti/orq:production-AAAA.MM.DD.N`) e atualizar o deployment do `orq servidor`.
+   - Ao subir, o `orq servidor` aplica migrations aditivas pendentes sob trava de escrita em uma transação única.
+   - Validar `GET /saude` (`ok`) e `GET /api/v1/versao` (confirmando `api`, `schema` e `banco`).
+   - Durante o intervalo entre o passo 2 e o passo 3, clientes antigos recebem `cliente_desatualizado` sem perder eventos.
+3. **CLI, plugin do Herdr e `orq daemon` (em cada máquina):**
+   - Rodar `orq upgrade` (ou `orq upgrade --ref <tag|commit>`).
+   - O `orq upgrade` atualiza o binário do `go install` e o plugin do Herdr (`herdr plugin install`), sincroniza links estáveis, para o daemon antigo (guardando backup `orq-anterior`), sobe o daemon novo e confere a versão contra o `orq servidor`.
+   - Se o daemon novo falhar ao subir, o `orq upgrade` restaura automaticamente o daemon anterior e retorna `upgrade_incompleto`.
+4. **TUIs abertas:**
+   - Reabrir qualquer `orq tui` listado em `tuis_para_reabrir`.
+5. **Validação pós-virada:**
+   - Conferir `orq version`, `orq plugin doctor`, `orq snapshot`, `orq metricas` e `orq reserva listar`.
+   - Conferir que eventos históricos (diário, revisões, telemetria, reservas e observações de CI) permanecem íntegros.
+
+## Reversão (rollback)
+
+Caso a versão nova precise ser revertida após a virada:
+
+1. **Drenar tentativas e confirmar barreira no banco (antes de reverter):**
+   - Confirmar que não há tentativas ativas pendentes (`orq reserva listar`) e drenar entregas em andamento antes de trocar o binário do servidor.
+   - A migration `0024` instala a barreira `revisao_rodada_proteger_controlada_trg`: qualquer `UPDATE`/`DELETE` vindo de escritor anterior (API 9 / schema 23, que não sinaliza `orq.escritor_revisao_2e = 'on'`) sobre rodadas controladas (`reserva_id IS NOT NULL`) é bloqueado no PostgreSQL sem alterar a revisão nem o diário, enquanto escritas legadas legítimas (`INSERT` ou `UPDATE` em linhas com `reserva_id IS NULL`) seguem permitidas.
+2. **Reverter `orq servidor`:**
+   - Voltar a imagem/binário do `orq servidor` para a tag/commit anterior (ex.: API 9/schema 23 ou API 8/schema 22).
+   - Não é necessário desfazer migrations aditivas quando `leitor-minimo` e `escritor-minimo` continuam compatíveis com o binário anterior (schema 22 e 23 aceitam leitura 17+ e escrita 19+).
+   - Conferir `GET /saude` e `GET /api/v1/versao`.
+3. **Reverter CLI, plugin e daemon em cada máquina:**
+   - Rodar `orq upgrade --ref <commit-ou-tag-anterior>` (ou restaurar o binário/plugin anterior e reiniciar `orq daemon --detach`).
+   - Reabrir TUIs abertas.
+4. **Validação pós-reversão e retomada para v10:**
+   - Conferir que `GET /api/v1/versao` e `orq version` reportam a mesma `api.Versao`.
+   - Conferir que `orq snapshot` e `orq diario` preservam integralmente os eventos gravados antes e durante a janela (nenhum evento apagado).
+   - Validar uma escrita legada autorizada na versão revertida (ex.: criar reserva, atualizar status ou registrar revisão legada sem vínculo 2E) e confirmar que tentativas de alteração em rodadas controladas (`reserva_id IS NOT NULL`) são bloqueadas pela barreira.
+   - **Diagnóstico esperado na v9 (M1):** ao bater na barreira `revisao_rodada_proteger_controlada_trg`, o binário anterior (v9) reporta erro interno/genérico cuja causa inclui `SQLSTATE P0001` (`rodada controlada (reserva_id=...) protegida contra escrita de versão anterior sem vínculo de tentativa`), confirmando que a linha controlada e o diário permaneceram intactos.
+   - Ao retornar para v10, conferir conteúdo (`resultado`, `sha`, `achados`) e produtor (`reserva_id`, `geracao`) das rodadas controladas em `orq snapshot` e `orq metricas`.
+
+## Verificação em ambiente descartável
+
+Os testes automatizados em `internal/api/compat_2e_test.go` e `internal/cli/integracao_2e_test.go` exercitam em Postgres e servidores HTTP descartáveis:
+
+- bloqueio por incompatibilidade RPC (`cliente_desatualizado` e `servidor_desatualizado`) preservando todos os eventos anteriores (conferidos por ID, tipo, projeto, ref e detalhe);
+- ida e volta de versões RPC (servidor simulando API anterior e servidor API 10 alternados contra o mesmo banco migrado aditivamente) e compatibilidade de leitura/escrita após rollback de schema (22/23 sobre banco 24);
+- fluxo ponta a ponta com Herdr falso, forja simulada, reservas, conferência com bloqueio real por divergência e métricas.
+
+O ensaio de binários reais (`orq` API 9 ↔ `orq` API 10, incluindo CLI e servidor) é executado em ambiente descartável separado durante a validação da entrega, sem tocar a Central compartilhada.
+
+## Semântica das métricas e do controle de despacho (Desenho A — US #144)
+
+- **Vínculo de despacho:** cada tentativa vincula reserva, geração, pane, ciclo, papel, rodada, contrato e SHA (obrigatório em revisão). A conferência pode ocorrer na mesma transação de `orq reserva renovar --contrato ...`; qualquer divergência de modelo, esforço, harness, família ou pane é persistida (commitada) e invalida confirmações anteriores até nova conferência positiva válida.
+- **Origem histórica de CI:** `(us_projeto, us_ref, us_ciclo, onda_id)` é congelada no `INSERT` (inclusive por trigger para escritores v9 após rollback) e preservada integralmente em `UPDATE`/`ON CONFLICT`, inclusive quando `NULL` (origem incerta permanece lacuna em `observacoes_ci_sem_ciclo_origem`).
+- **Ciclos e percentis (`P50`/`P90`):** filtros por `--modelo` ou `--familia` selecionam os ciclos em que o modelo/família atuou e medem todos os marcos desses ciclos. Apenas ciclos completos — com marco inicial, conclusão comprovada no recorte, sem truncamento em `--de`/`--ate` e sem despachos, revisões ou bloqueios em aberto — entram nos percentis de ciclo; ciclos parciais preservam `caminho_critico_s` e são contabilizados em `lacunas.ciclos_incompletos`.

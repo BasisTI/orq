@@ -13,7 +13,9 @@ import (
 
 func (a *App) usRevisaoCmd() *cobra.Command {
 	var rodada, ciclo int
-	var resultado, sha, modelo, esforco, familia, achadosStr, causa, obs string
+	var reservaID, geracao int64
+	var pane, resultado, sha, modelo, esforco, familia, achadosStr, causa, obs string
+	var corrigirHistorico bool
 	cmd := &cobra.Command{
 		Use:   "revisao <ref>",
 		Short: "Registra (ou corrige) uma rodada de revisão da US com achados, modelo e causa",
@@ -30,6 +32,15 @@ func (a *App) usRevisaoCmd() *cobra.Command {
 			n := central.NovaRevisao{Rodada: rodada, Resultado: resultado}
 			if cmd.Flags().Changed("ciclo") {
 				n.Ciclo = &ciclo
+			}
+			if cmd.Flags().Changed("reserva") {
+				n.ReservaID = &reservaID
+			}
+			if cmd.Flags().Changed("geracao") {
+				n.Geracao = &geracao
+			}
+			if cmd.Flags().Changed("pane") {
+				n.Pane = &pane
 			}
 			if cmd.Flags().Changed("sha") {
 				n.SHA = &sha
@@ -56,6 +67,7 @@ func (a *App) usRevisaoCmd() *cobra.Command {
 			if cmd.Flags().Changed("observacao") {
 				n.Observacao = &obs
 			}
+			n.CorrigirHistorico = corrigirHistorico
 			res, err := st.RegistrarRevisao(ctx, coord, ref, n)
 			if err != nil {
 				return err
@@ -87,6 +99,9 @@ func (a *App) usRevisaoCmd() *cobra.Command {
 	}
 	cmd.Flags().IntVar(&rodada, "rodada", 0, "número da rodada de revisão (1, 2…)")
 	cmd.Flags().IntVar(&ciclo, "ciclo", 0, "ciclo da US (padrão: ciclo atual)")
+	cmd.Flags().Int64Var(&reservaID, "reserva", 0, "id da reserva da tentativa produtora")
+	cmd.Flags().Int64Var(&geracao, "geracao", 0, "geração da reserva da tentativa produtora")
+	cmd.Flags().StringVar(&pane, "pane", "", "pane da tentativa produtora (ex.: w1:p31)")
 	cmd.Flags().StringVar(&resultado, "resultado", "", "resultado: aprovada, devolvida, bloqueada ou falhou")
 	cmd.Flags().StringVar(&sha, "sha", "", "SHA do commit revisado (7 a 40 hex)")
 	cmd.Flags().StringVar(&modelo, "modelo", "", "id do modelo efetivo do revisor")
@@ -95,6 +110,7 @@ func (a *App) usRevisaoCmd() *cobra.Command {
 	cmd.Flags().StringVar(&achadosStr, "achados", "", "totais por severidade: bloqueante=N,serio=N,menor=N ou 0")
 	cmd.Flags().StringVar(&causa, "causa-retorno", "", "causa do retorno: codigo, ci, rebase, evidencia_insuficiente, escopo, spec, outro")
 	cmd.Flags().StringVar(&obs, "observacao", "", "observação curta (até 500 caracteres)")
+	cmd.Flags().BoolVar(&corrigirHistorico, "corrigir-historico", false, "autoriza explicitamente corrigir uma rodada histórica já encerrada")
 	return cmd
 }
 
@@ -183,11 +199,15 @@ func (a *App) usEventoCmd() *cobra.Command {
 
 func (a *App) metricasCmd() *cobra.Command {
 	var projeto, de, ate, modelo, familia, us string
-	var onda int64
+	var onda, compararOnda int64
 	cmd := &cobra.Command{
 		Use:   "metricas",
-		Short: "Consulta achados por modelo/projeto/período, rodadas até aprovação e tempos por ciclo",
-		Args:  cobra.NoArgs,
+		Short: "Consulta achados por modelo/projeto/período, rodadas até aprovação, espera de CI, P50/P90 e lacunas",
+		Long: "Consulta revisões e tempos por ciclo usando união de intervalos (sem dupla contagem de esperas sobrepostas). " +
+			"Filtros por --modelo ou --familia selecionam os ciclos em que o modelo/família atuou e medem todos os marcos " +
+			"desses ciclos. Os percentis P50/P90 de ciclo incluem apenas ciclos completos (com marco inicial, conclusão " +
+			"comprovada no recorte, sem truncamento em --de/--ate e com todos os pares de despacho, revisão e bloqueio fechados).",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 			st, err := a.store(ctx)
@@ -217,6 +237,38 @@ func (a *App) metricasCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if compararOnda != 0 {
+				if onda == 0 {
+					return usoErr("--comparar-onda exige --onda explícita para evitar misturar a linha de base no recorte atual")
+				}
+				if onda == compararOnda {
+					return usoErr("--onda e --comparar-onda devem ser ondas distintas")
+				}
+				if de != "" || ate != "" {
+					return usoErr("--comparar-onda não pode ser combinado com --de/--ate")
+				}
+				oAtual, err := st.VerOnda(ctx, onda)
+				if err != nil {
+					return err
+				}
+				oBase, err := st.VerOnda(ctx, compararOnda)
+				if err != nil {
+					return err
+				}
+				fBase := f
+				fBase.OndaID = compararOnda
+				base, err := st.ConsultarMetricas(ctx, coord, fBase)
+				if err != nil {
+					return err
+				}
+				comp := central.CompararRelatorios(onda, compararOnda, oAtual.AutorizacaoAte, oBase.AutorizacaoAte, rel, base)
+				saida := struct {
+					Atual      central.RelatorioMetricas  `json:"atual"`
+					Base       central.RelatorioMetricas  `json:"base"`
+					Comparacao central.ComparacaoMetricas `json:"comparacao"`
+				}{Atual: rel, Base: base, Comparacao: comp}
+				return a.emit(saida, func(w io.Writer) error { return textoComparacaoMetricas(w, comp) })
+			}
 			return a.emit(rel, func(w io.Writer) error { return textoMetricas(w, rel) })
 		},
 	}
@@ -226,6 +278,7 @@ func (a *App) metricasCmd() *cobra.Command {
 	cmd.Flags().StringVar(&modelo, "modelo", "", "filtra pelo id do modelo")
 	cmd.Flags().StringVar(&familia, "familia", "", "filtra pela família do modelo (claude, gpt, gemini…)")
 	cmd.Flags().Int64Var(&onda, "onda", 0, "filtra pelo id da onda")
+	cmd.Flags().Int64Var(&compararOnda, "comparar-onda", 0, "compara com a onda de linha de base usando o mesmo recorte")
 	cmd.Flags().StringVar(&us, "us", "", "filtra por uma US")
 	return cmd
 }
@@ -275,13 +328,116 @@ func textoMetricas(w io.Writer, rel central.RelatorioMetricas) error {
 			return err
 		}
 		for _, c := range rel.Ciclos {
-			if _, err := fmt.Fprintf(w, "  %s c%d  fila=%s exec=%s rev=%s bloq=%s resp=%s crit=%s (abertos=%d)\n",
-				c.US, c.Ciclo, fmtSeg(c.FilaS), fmtSeg(c.ExecucaoS), fmtSeg(c.RevisaoS), fmtSeg(c.BloqueioS), fmtSeg(c.RespostaS), fmtSeg(c.CaminhoCriticoS), c.BloqueiosEmAberto); err != nil {
+			estadoCiclo := ""
+			if !c.CicloCompleto {
+				estadoCiclo = " parcial"
+			}
+			if _, err := fmt.Fprintf(w, "  %s c%d  fila=%s exec=%s ci=%s rev=%s bloq=%s resp=%s crit=%s (abertos=%d%s)\n",
+				c.US, c.Ciclo, fmtSeg(c.FilaS), fmtSeg(c.ExecucaoS), fmtSeg(c.EsperaCIS), fmtSeg(c.RevisaoS), fmtSeg(c.BloqueioS), fmtSeg(c.RespostaS), fmtSeg(c.CaminhoCriticoS), c.BloqueiosEmAberto, estadoCiclo); err != nil {
+				return err
+			}
+		}
+		r := rel.Resumo
+		if _, err := fmt.Fprintf(w, "Resumo (P50/P90, n=%d ciclos, %d US):\n", r.TotalCiclos, r.TotalUS); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "  despacho=%s  espera_ci=%s  revisao=%s  ciclo=%s%s\n",
+			fmtPercentis(r.TempoAteDespacho), fmtPercentis(r.EsperaCI), fmtPercentis(r.Revisao), fmtPercentis(r.Ciclo), formatarCausas(r.CausasRetorno)); err != nil {
+			return err
+		}
+		if lac := formatarLacunas(r.Lacunas); lac != "" {
+			if _, err := fmt.Fprintf(w, "  lacunas: %s\n", lac); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+func textoComparacaoMetricas(w io.Writer, comp central.ComparacaoMetricas) error {
+	if !comp.RecorteCompativel {
+		if _, err := fmt.Fprintf(w, "Comparação onda #%d (%s) vs linha de base #%d (%s): recorte incompatível — %s (deltas omitidos):\n",
+			comp.OndaAtual, comp.LimiteOndaAtual, comp.OndaBase, comp.LimiteOndaBase, comp.MotivoIncompatibilidade); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintf(w, "Comparação onda #%d (%s) vs linha de base #%d (%s) (mesmo recorte, união de intervalos):\n",
+			comp.OndaAtual, comp.LimiteOndaAtual, comp.OndaBase, comp.LimiteOndaBase); err != nil {
+			return err
+		}
+	}
+	linha := func(nome string, d central.DeltaPercentis) error {
+		_, err := fmt.Fprintf(w, "  %-10s atual=%s  base=%s  delta(P50=%s, P90=%s)\n",
+			nome+":", fmtPercentis(d.Atual), fmtPercentis(d.Base), fmtDeltaSeg(d.DeltaP50), fmtDeltaSeg(d.DeltaP90))
+		return err
+	}
+	for _, item := range []struct {
+		nome string
+		d    central.DeltaPercentis
+	}{
+		{"despacho", comp.TempoAteDespacho},
+		{"espera_ci", comp.EsperaCI},
+		{"revisao", comp.Revisao},
+		{"ciclo", comp.Ciclo},
+	} {
+		if err := linha(item.nome, item.d); err != nil {
+			return err
+		}
+	}
+	if lac := formatarLacunas(comp.Atual.Lacunas); lac != "" {
+		if _, err := fmt.Fprintf(w, "  lacunas_atual: %s\n", lac); err != nil {
+			return err
+		}
+	}
+	if lac := formatarLacunas(comp.Base.Lacunas); lac != "" {
+		if _, err := fmt.Fprintf(w, "  lacunas_base: %s\n", lac); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func fmtPercentis(p central.PercentisSegundos) string {
+	return fmt.Sprintf("P50=%s/P90=%s(n=%d)", fmtSeg(p.P50S), fmtSeg(p.P90S), p.Amostras)
+}
+
+func fmtDeltaSeg(s *int64) string {
+	if s == nil {
+		return "-"
+	}
+	if *s > 0 {
+		return fmt.Sprintf("+%ds", *s)
+	}
+	return fmt.Sprintf("%ds", *s)
+}
+
+func formatarLacunas(l central.LacunasMetricas) string {
+	var p []string
+	if l.CiclosSemDespacho > 0 {
+		p = append(p, fmt.Sprintf("sem_despacho=%d", l.CiclosSemDespacho))
+	}
+	if l.CiclosSemEsperaCI > 0 {
+		p = append(p, fmt.Sprintf("sem_espera_ci=%d", l.CiclosSemEsperaCI))
+	}
+	if l.CiclosSemRevisao > 0 {
+		p = append(p, fmt.Sprintf("sem_revisao=%d", l.CiclosSemRevisao))
+	}
+	if l.CiclosSemCaminhoCritico > 0 {
+		p = append(p, fmt.Sprintf("sem_caminho_critico=%d", l.CiclosSemCaminhoCritico))
+	}
+	if l.CiclosIncompletos > 0 {
+		p = append(p, fmt.Sprintf("ciclos_incompletos=%d", l.CiclosIncompletos))
+	}
+	if l.ObservacoesCISemCicloOrigem > 0 {
+		p = append(p, fmt.Sprintf("ci_sem_ciclo_origem=%d", l.ObservacoesCISemCicloOrigem))
+	}
+	if l.RevisoesSemAchados > 0 {
+		p = append(p, fmt.Sprintf("revisoes_sem_achados=%d", l.RevisoesSemAchados))
+	}
+	if l.RevisoesSemCausaRetorno > 0 {
+		p = append(p, fmt.Sprintf("revisoes_sem_causa=%d", l.RevisoesSemCausaRetorno))
+	}
+	return strings.Join(p, ", ")
 }
 
 func formatarCausas(m map[string]int) string {
