@@ -15,18 +15,19 @@ import (
 
 // Ações de escalada por classe de causa na revisão (US #145).
 const (
-	AcaoClasseCorrigirCaso          = "corrigir_caso"
-	AcaoClasseCorrigirComMatriz     = "corrigir_classe_com_matriz"
-	AcaoClasseInterromperEDecidir   = "interromper_e_decidir"
-	AcaoClasseDecisaoResolvida      = "decisao_resolvida"
-	CodigoPRJaAprovadaMesmoSHA      = "pr_ja_aprovada_mesmo_sha"
-	CodigoDecisaoSemResposta        = "decisao_sem_resposta_humana"
-	StatusDecisaoClasseAberta       = "aberta"
-	StatusDecisaoClasseResolvida    = "resolvida"
-	LimiteClasseCausa               = 80
-	LimiteVarianteAchado            = 240
-	LimiteEvidenciaAchado           = 500
-	LimiteAlternativasDecisaoClasse = 1000
+	AcaoClasseCorrigirCaso           = "corrigir_caso"
+	AcaoClasseCorrigirComMatriz      = "corrigir_classe_com_matriz"
+	AcaoClasseInterromperEDecidir    = "interromper_e_decidir"
+	AcaoClasseDecisaoResolvida       = "decisao_resolvida"
+	CodigoPRJaAprovadaMesmoSHA       = "pr_ja_aprovada_mesmo_sha"
+	CodigoDecisaoSemResposta         = "decisao_sem_resposta_humana"
+	CodigoPendenciaNaoCorrespondente = "pendencia_nao_correspondente"
+	StatusDecisaoClasseAberta        = "aberta"
+	StatusDecisaoClasseResolvida     = "resolvida"
+	LimiteClasseCausa                = 80
+	LimiteVarianteAchado             = 240
+	LimiteEvidenciaAchado            = 500
+	LimiteAlternativasDecisaoClasse  = 1000
 )
 
 // SeveridadesAchado são as severidades aceitas para achados individuais.
@@ -416,6 +417,24 @@ func (s *Store) AprovarPR(ctx context.Context, coord *Coordenador, ref refs.US, 
 		if a.Ciclo != nil {
 			ciclo = *a.Ciclo
 		}
+		// O3: preserva ordem e histórico em AprovarPR — replay de aprovação de rodada anterior
+		// (a.Rodada < existente.Rodada) NUNCA sobrescreve uma aprovação mais recente!
+		rowEx := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, sha, rodada, modelo, aprovada_em
+			FROM revisao_pr_aprovacao WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?`,
+			alvo.Projeto, alvo.Ref, ciclo, a.PRURL)
+		if ex, errEx := scanPRAprovada(rowEx.Scan); errEx == nil {
+			if a.Rodada < ex.Rodada {
+				out = ex
+				return nil
+			}
+			if a.Rodada == ex.Rodada && shasIguais(a.SHA, ex.SHA) {
+				out = ex
+				return nil
+			}
+		} else if errEx != sql.ErrNoRows {
+			return errEx
+		}
+
 		agora := s.agora()
 		if _, err := tx.ExecContext(ctx, `INSERT INTO revisao_pr_aprovacao
 			(projeto, ref, onda_id, ciclo, pr_url, sha, rodada, modelo, aprovada_em)
@@ -587,8 +606,10 @@ func (s *Store) RegistrarAchadoRevisao(ctx context.Context, coord *Coordenador, 
 
 		aval := avaliarClasseDeAchados(n.PRURL, n.ClasseCausa, todos, decPtr)
 
-		// Na 3ª ocorrência (ou mais), cria UMA ÚNICA decisão de desenho se ainda não existir.
-		if aval.OcorrenciasRodadas >= 3 && decPtr == nil && len(todos) > 0 {
+		// Na 3ª ocorrência (ou mais), cria UMA ÚNICA decisão de desenho se ainda não existir;
+		// ou se a decisão anterior já foi resolvida e houve 3 novas rodadas após rodada_decisao (O2),
+		// reabre a decisão exigindo uma NOVA pendência de decisão respondida para o novo desenho!
+		if aval.ExigeDecisao && decPtr == nil && len(todos) > 0 {
 			prim := todos[0]
 			evResumo := strings.Join(aval.VariantesAnteriores, "; ")
 			if utf8.RuneCountInString(evResumo) > LimiteEvidenciaAchado {
@@ -610,6 +631,44 @@ func (s *Store) RegistrarAchadoRevisao(ctx context.Context, coord *Coordenador, 
 				FROM revisao_classe_decisao
 				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND classe_causa = ?`,
 				alvo.Projeto, alvo.Ref, ciclo, n.PRURL, n.ClasseCausa)
+			d2, errD2 := scanDecisaoClasse(rowDec2.Scan)
+			if errD2 != nil {
+				return errD2
+			}
+			aval.DecisaoUnica = &d2
+			if err := s.registrar(ctx, tx, evento{
+				coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref,
+				tipo: "us.classe_escalada",
+				detalhe: map[string]any{
+					"ciclo":        ciclo,
+					"rodada":       n.Rodada,
+					"pr_url":       n.PRURL,
+					"classe_causa": n.ClasseCausa,
+					"ocorrencias":  aval.OcorrenciasRodadas,
+					"acao":         aval.Acao,
+				},
+			}); err != nil {
+				return err
+			}
+		} else if aval.ExigeDecisao && decPtr != nil && decPtr.Status == StatusDecisaoClasseResolvida {
+			// O2: nova 3ª ocorrência pós-decisão (ex.: R4–R6 após decisão na R3) reabre o bloqueio
+			// e limpa pendencia_chave/decisao_em, preservando a pendência antiga em pendencias_usadas
+			// para impedir reaproveitamento da resposta antiga!
+			evResumo := strings.Join(aval.VariantesAnteriores, "; ")
+			if utf8.RuneCountInString(evResumo) > LimiteEvidenciaAchado {
+				evResumo = string([]rune(evResumo)[:LimiteEvidenciaAchado])
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE revisao_classe_decisao
+				SET status = ?, escalada_rodada = ?, escalada_em = ?,
+				    pendencia_chave = NULL, decisao_em = NULL, evidencias = ?, atualizada_em = ?
+				WHERE id = ?`,
+				StatusDecisaoClasseAberta, n.Rodada, agora, evResumo, agora, decPtr.ID); err != nil {
+				return err
+			}
+			rowDec2 := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, classe_causa,
+				primeira_rodada, primeira_em, escalada_rodada, escalada_em, pendencia_chave, alternativas, evidencias,
+				status, rodada_decisao, decisao_em, criada_em, atualizada_em
+				FROM revisao_classe_decisao WHERE id = ?`, decPtr.ID)
 			d2, errD2 := scanDecisaoClasse(rowDec2.Scan)
 			if errD2 != nil {
 				return errD2
@@ -722,14 +781,40 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 			return err
 		}
 
-		// O2: valida pendência real vinculada à mesma US.
+		// O2: se a decisão já está resolvida e repetem --resolver (replay idêntico), retorna intacto
+		// sem recalcular MAX(rodada) nem avançar rodada_decisao!
+		if d.Resolver && ex.Status == StatusDecisaoClasseResolvida {
+			if d.PendenciaChave == nil || (ex.PendenciaChave != nil && strings.EqualFold(*d.PendenciaChave, *ex.PendenciaChave)) {
+				out = ex
+				return nil
+			}
+		}
+
+		// O2: lê pendências já consumidas em resoluções anteriores desta decisão.
+		var pendUsadasRaw sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT pendencias_usadas FROM revisao_classe_decisao WHERE id = ?`, ex.ID).Scan(&pendUsadasRaw); err != nil {
+			return err
+		}
+		pendUsadas := map[string]bool{}
+		if pendUsadasRaw.Valid && pendUsadasRaw.String != "" {
+			for _, p := range strings.Split(pendUsadasRaw.String, ",") {
+				if p = strings.TrimSpace(p); p != "" {
+					pendUsadas[strings.ToLower(p)] = true
+				}
+			}
+		}
+
+		// O2: valida pendência real vinculada à mesma US, do tipo 'decisao', correspondente à classe/PR
+		// e não consumida em decisão anterior ou em outra classe!
 		pendEfetiva := ex.PendenciaChave
 		if d.PendenciaChave != nil {
 			pendEfetiva = d.PendenciaChave
 		}
-		var pendRespondidaEm, pendResolvidaEm, pendResposta sql.NullString
+		var pendTipo, pendTexto string
+		var pendDetalhe, pendSlug, pendRespondidaEm, pendResolvidaEm, pendResposta sql.NullString
 		var pendAberta bool
 		var pendValidada bool
+		var pendChaveNorm string
 		if pendEfetiva != nil && *pendEfetiva != "" {
 			pRef, errP := refs.ParsePend(*pendEfetiva)
 			if errP != nil {
@@ -738,13 +823,61 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 			if (pRef.US.Projeto != "" && pRef.US.Projeto != alvo.Projeto) || pRef.US.Ref != alvo.Ref {
 				return uso(fmt.Sprintf("pendência %q não pertence à US %s", *pendEfetiva, alvo.Chave()), "informe uma pendência desta US")
 			}
-			errQ := tx.QueryRowContext(ctx, `SELECT aberta, resposta, respondida_em, resolvida_em FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
-				alvo.Projeto, alvo.Ref, pRef.Numero).Scan(&pendAberta, &pendResposta, &pendRespondidaEm, &pendResolvidaEm)
+			errQ := tx.QueryRowContext(ctx, `SELECT tipo, texto, detalhe, slug, aberta, resposta, respondida_em, resolvida_em FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
+				alvo.Projeto, alvo.Ref, pRef.Numero).Scan(&pendTipo, &pendTexto, &pendDetalhe, &pendSlug, &pendAberta, &pendResposta, &pendRespondidaEm, &pendResolvidaEm)
 			if errQ == sql.ErrNoRows {
 				return naoEncontrado(fmt.Sprintf("pendência %s não encontrada na US %s", *pendEfetiva, alvo.Chave()), "abra ou importe a pendência antes de vinculá-la à decisão")
 			}
 			if errQ != nil {
 				return errQ
+			}
+			pendChaveNorm = fmt.Sprintf("%s/%d#P%d", alvo.Projeto, alvo.Ref, pRef.Numero)
+			if pendTipo != "decisao" {
+				return &output.Error{
+					Code:     CodigoPendenciaNaoCorrespondente,
+					Cause:    fmt.Sprintf("pendência %s é do tipo %q e não uma decisão de desenho ('decisao') para a classe %q", pendChaveNorm, pendTipo, d.ClasseCausa),
+					Recovery: "vincule a pendência de tipo 'decisao' correspondente a esta classe e PR",
+					Exit:     output.ExitConflict,
+				}
+			}
+			// Impede reutilizar pendência já consumida em resolução anterior (ex.: R1–R3 usada para suprimir R4–R6).
+			if pendUsadas[strings.ToLower(pendChaveNorm)] {
+				return &output.Error{
+					Code:     CodigoPendenciaNaoCorrespondente,
+					Cause:    fmt.Sprintf("pendência %s já foi consumida em decisão anterior da classe %q", pendChaveNorm, d.ClasseCausa),
+					Recovery: "abra e responda uma nova pendência de decisão para a nova escalada",
+					Exit:     output.ExitConflict,
+				}
+			}
+			// Confere se a pendência está vinculada a outra decisão de classe.
+			var outraClasse string
+			errOut := tx.QueryRowContext(ctx, `SELECT classe_causa FROM revisao_classe_decisao
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND id <> ?
+				  AND (LOWER(COALESCE(pendencia_chave, '')) = LOWER(?) OR LOWER(COALESCE(pendencias_usadas, '')) LIKE ?)`,
+				alvo.Projeto, alvo.Ref, ciclo, ex.ID, pendChaveNorm, "%"+strings.ToLower(pendChaveNorm)+"%").Scan(&outraClasse)
+			if errOut == nil {
+				return &output.Error{
+					Code:     CodigoPendenciaNaoCorrespondente,
+					Cause:    fmt.Sprintf("pendência %s já está associada à decisão da classe %q", pendChaveNorm, outraClasse),
+					Recovery: "use a pendência específica desta classe e PR",
+					Exit:     output.ExitConflict,
+				}
+			}
+			// Confere correspondência temática mínima (classe_causa ou pr_url no texto/detalhe/slug),
+			// exceto quando já estava explicitamente vinculada antes na mesma decisão aberta.
+			jaVinculada := ex.PendenciaChave != nil && strings.EqualFold(*ex.PendenciaChave, pendChaveNorm)
+			if !jaVinculada {
+				corpus := strings.ToLower(pendTexto + " " + pendDetalhe.String + " " + pendSlug.String)
+				casaClasse := strings.Contains(corpus, strings.ToLower(d.ClasseCausa))
+				casaPR := strings.Contains(corpus, strings.ToLower(d.PRURL))
+				if !casaClasse && !casaPR {
+					return &output.Error{
+						Code:     CodigoPendenciaNaoCorrespondente,
+						Cause:    fmt.Sprintf("pendência %s não menciona a classe %q nem a PR %s", pendChaveNorm, d.ClasseCausa, d.PRURL),
+						Recovery: "abra a pendência citando a classe de causa ou a URL da PR antes de vinculá-la",
+						Exit:     output.ExitConflict,
+					}
+				}
 			}
 			pendValidada = true
 		}
@@ -753,6 +886,7 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 		novoStatus := ex.Status
 		var decisaoEm any = ex.DecisaoEm
 		var rodadaDecisao any = ex.RodadaDecisao
+		var novasUsadas any = pendUsadasRaw
 		if d.Resolver {
 			// O2: não permite resolver decisão de desenho sem pendência real respondida pela pessoa!
 			temRespostaHumana := pendValidada && (pendRespondidaEm.Valid && strings.TrimSpace(pendRespondidaEm.String) != "" || (!pendAberta && pendResposta.Valid && strings.TrimSpace(pendResposta.String) != ""))
@@ -780,9 +914,21 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 				return err
 			}
 			rodadaDecisao = maxRod
+			pendUsadas[strings.ToLower(pendChaveNorm)] = true
+			listaUsadas := make([]string, 0, len(pendUsadas))
+			for k := range pendUsadas {
+				listaUsadas = append(listaUsadas, k)
+			}
+			sort.Strings(listaUsadas)
+			novasUsadas = strings.Join(listaUsadas, ",")
+		}
+		var pendGravar any = d.PendenciaChave
+		if pendChaveNorm != "" {
+			pendGravar = pendChaveNorm
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE revisao_classe_decisao
 			SET pendencia_chave = COALESCE(?, pendencia_chave),
+			    pendencias_usadas = ?,
 			    alternativas = COALESCE(?, alternativas),
 			    evidencias = COALESCE(?, evidencias),
 			    status = ?,
@@ -790,7 +936,7 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 			    decisao_em = ?,
 			    atualizada_em = ?
 			WHERE id = ?`,
-			d.PendenciaChave, d.Alternativas, d.Evidencias, novoStatus, rodadaDecisao, decisaoEm, agora, ex.ID); err != nil {
+			pendGravar, novasUsadas, d.Alternativas, d.Evidencias, novoStatus, rodadaDecisao, decisaoEm, agora, ex.ID); err != nil {
 			return err
 		}
 		row2 := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, classe_causa,

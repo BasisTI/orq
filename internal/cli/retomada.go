@@ -22,7 +22,7 @@ func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
 	var ciclo, rodada, maxTentativas int
 	var reservaID, geracao int64
 	var chave, papel, modo, motivo, pane, sha, statusPane, fimTestes string
-	var backgroundAtivo, relatorioValido, dryRun, reconciliarAnterior bool
+	var backgroundAtivo, relatorioValido, dryRun, reconciliarAnterior, confirmarPreEnvio bool
 	cmd := &cobra.Command{
 		Use:   "solicitar <ref>",
 		Short: "Revalida e reivindica atomicamente uma retomada idempotente",
@@ -43,6 +43,7 @@ func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
 				MaxTentativas:       maxTentativas,
 				DryRun:              dryRun,
 				ReconciliarAnterior: reconciliarAnterior,
+				ConfirmarPreEnvio:   confirmarPreEnvio,
 			}
 			if cmd.Flags().Changed("ciclo") {
 				p.Ciclo = &ciclo
@@ -98,7 +99,8 @@ func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
 	cmd.Flags().StringVar(&fimTestes, "fim-testes", "", "instante de término dos testes em background (RFC 3339)")
 	cmd.Flags().IntVar(&maxTentativas, "max-tentativas", central.MaxTentativasRetomadaPadrao, "limite máximo de tentativas na rodada")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "valida sem gravar tentativa nem consumir vaga")
-	cmd.Flags().BoolVar(&reconciliarAnterior, "reconciliar-anterior", false, "encerra tentativa anterior enviada (com evidência positiva de ociosidade) antes de abrir a próxima")
+	cmd.Flags().BoolVar(&reconciliarAnterior, "reconciliar-anterior", false, "encerra tentativa anterior enviada/autorizada (com evidência positiva de ociosidade) antes de abrir a próxima")
+	cmd.Flags().BoolVar(&confirmarPreEnvio, "confirmar-pre-envio", false, "revalida somente-leitura autorização, reserva de agente, pane e pendências no instante do envio")
 	return cmd
 }
 

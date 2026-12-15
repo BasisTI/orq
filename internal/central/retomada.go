@@ -88,12 +88,13 @@ type PedidoRetomada struct {
 	MaxTentativas       int     `json:"max_tentativas,omitempty"`
 	DryRun              bool    `json:"dry_run,omitempty"`
 	ReconciliarAnterior bool    `json:"reconciliar_anterior,omitempty"`
+	ConfirmarPreEnvio   bool    `json:"confirmar_pre_envio,omitempty"`
 }
 
 // ResultadoRetomada informa se a retomada foi autorizada e a ação recomendada ao coordenador.
 type ResultadoRetomada struct {
 	Autorizada       bool               `json:"autorizada"`
-	Acao             string             `json:"acao"` // retomar | dry_run | relatorio_ja_disponivel | aguardar_trabalho | aguardar_decisao | ja_registrada | ja_em_andamento | reconciliacao_pendente | impedimento
+	Acao             string             `json:"acao"` // retomar | dry_run | confirmado_pre_envio | relatorio_ja_disponivel | aguardar_trabalho | aguardar_decisao | ja_registrada | ja_em_andamento | reconciliacao_pendente | impedimento
 	JaExiste         bool               `json:"ja_existe"`
 	Duplicada        bool               `json:"duplicada"`
 	BloqueiaApenasUS bool               `json:"bloqueia_apenas_us"`
@@ -239,16 +240,159 @@ func detalheRetomada(r RetomadaTentativa) map[string]any {
 	return d
 }
 
-// SolicitarRetomada revalida atomicamente o despacho vivo (status, ciclo, rodada, papel, reserva,
-// geração, pane, SHA e autorização), relatório, pendências humanas e decisões de classe abertas,
-// trabalho ativo e exclusividade (contra dois coordenadores, reinício e envio incerto) antes de
-// autorizar a retomada de uma sessão ociosa. Em DryRun, executa todas as validações em transação
-// somente-leitura sem persistir linhas nem consumir vagas/métricas.
+// validarReservaAgenteTx verifica a reserva de agente (executor/revisor, nunca build_pesado)
+// associada ao despacho vivo. Quando a US já usou reservas de agente ou --reserva/--geracao foram
+// informados, exige reserva de agente ativa com pane vinculado (nunca faz fallback para us.pane_id
+// remanescente após liberação — O1).
+func (s *Store) validarReservaAgenteTx(
+	ctx context.Context, tx *tx, alvo usAlvo, agora string,
+	paneUS *string, reqResID, reqGer *int64, reqPane, reqPapel, reqSHA *string, reqRodada int,
+) (resIDValido *int64, resGerValida *int64, resPaneValido *string, motivoImp string, err error) {
+	var resPapel *string
+	if reqResID != nil {
+		var resProj, resClasse, resStatus, resExpira string
+		var resRef int
+		var resGer int64
+		var resPane, resPapelAtual sql.NullString
+		errRes := tx.QueryRowContext(ctx, `SELECT projeto, ref, classe, estado, geracao, vence_em, pane_id, COALESCE(papel_atual, papel) FROM reserva WHERE id = ?`, *reqResID).
+			Scan(&resProj, &resRef, &resClasse, &resStatus, &resGer, &resExpira, &resPane, &resPapelAtual)
+		if errRes == sql.ErrNoRows {
+			return nil, nil, nil, fmt.Sprintf("reserva_nao_encontrada:%d", *reqResID), nil
+		}
+		if errRes != nil {
+			return nil, nil, nil, "", errRes
+		}
+		idCopy := *reqResID
+		resIDValido = &idCopy
+		if resProj != alvo.Projeto || resRef != alvo.Ref {
+			return resIDValido, nil, nil, "reserva_outra_us", nil
+		}
+		if resClasse != ClasseExecutor && resClasse != ClasseRevisor {
+			return resIDValido, nil, nil, "reserva_nao_e_agente:" + resClasse, nil
+		}
+		if resStatus != ReservaAtiva {
+			return resIDValido, nil, nil, "reserva_encerrada", nil
+		}
+		if expT, errT := time.Parse(time.RFC3339, resExpira); errT == nil {
+			if agoraT, errA := time.Parse(time.RFC3339, agora); errA == nil && !expT.After(agoraT) {
+				return resIDValido, nil, nil, "reserva_expirada", nil
+			}
+		}
+		if reqGer != nil && *reqGer != resGer {
+			return resIDValido, nil, nil, "reserva_fencing_divergente", nil
+		}
+		resGerValida = &resGer
+		if !resPane.Valid || strings.TrimSpace(resPane.String) == "" {
+			return resIDValido, resGerValida, nil, "pane_nao_vinculado_reserva", nil
+		}
+		pn := resPane.String
+		resPaneValido = &pn
+		if reqPane != nil && *reqPane != pn {
+			return resIDValido, resGerValida, resPaneValido, "pane_divergente_reserva", nil
+		}
+		if resPapelAtual.Valid && resPapelAtual.String != "" {
+			pp := resPapelAtual.String
+			resPapel = &pp
+		}
+	} else {
+		// O1: seleciona EXCLUSIVAMENTE reserva ativa de agente (executor/revisor), nunca build_pesado.
+		var resID, resGer int64
+		var resExpira string
+		var resPane, resPapelAtual sql.NullString
+		errAt := tx.QueryRowContext(ctx, `SELECT id, geracao, vence_em, pane_id, COALESCE(papel_atual, papel)
+			FROM reserva
+			WHERE projeto = ? AND ref = ? AND estado = 'ativa' AND classe IN ('executor', 'revisor')
+			ORDER BY id DESC LIMIT 1`,
+			alvo.Projeto, alvo.Ref).Scan(&resID, &resGer, &resExpira, &resPane, &resPapelAtual)
+		if errAt == nil {
+			resIDValido = &resID
+			if expT, errT := time.Parse(time.RFC3339, resExpira); errT == nil {
+				if agoraT, errA := time.Parse(time.RFC3339, agora); errA == nil && !expT.After(agoraT) {
+					return resIDValido, nil, nil, "reserva_expirada", nil
+				}
+			}
+			if reqGer != nil && *reqGer != resGer {
+				return resIDValido, nil, nil, "reserva_fencing_divergente", nil
+			}
+			resGerValida = &resGer
+			if !resPane.Valid || strings.TrimSpace(resPane.String) == "" {
+				return resIDValido, resGerValida, nil, "pane_nao_vinculado_reserva", nil
+			}
+			pn := resPane.String
+			resPaneValido = &pn
+			if reqPane != nil && *reqPane != pn {
+				return resIDValido, resGerValida, resPaneValido, "pane_divergente_reserva", nil
+			}
+			if resPapelAtual.Valid && resPapelAtual.String != "" {
+				pp := resPapelAtual.String
+				resPapel = &pp
+			}
+		} else if errAt != sql.ErrNoRows {
+			return nil, nil, nil, "", errAt
+		} else {
+			// Nenhuma reserva ativa de agente!
+			// O1: se a US já utilizou reservas de agente (ex.: foi liberada/expirada) ou se --geracao
+			// foi informada, NUNCA faz fallback para o pane remanescente da US!
+			var teveReservaAgente bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM reserva WHERE projeto = ? AND ref = ? AND classe IN ('executor', 'revisor'))`,
+				alvo.Projeto, alvo.Ref).Scan(&teveReservaAgente); err != nil {
+				return nil, nil, nil, "", err
+			}
+			if teveReservaAgente || reqGer != nil {
+				return nil, nil, nil, "reserva_agente_inativa", nil
+			}
+			// Fluxo legado sem reserva: exige pane ativo vinculado à US.
+			if paneUS == nil || *paneUS == "" {
+				return nil, nil, nil, "sem_despacho_ativo", nil
+			}
+			if reqPane != nil && *reqPane != *paneUS {
+				return nil, nil, nil, "pane_divergente_us", nil
+			}
+			resPaneValido = paneUS
+		}
+	}
+
+	if reqPapel != nil && resPapel != nil && *reqPapel != *resPapel {
+		return resIDValido, resGerValida, resPaneValido, fmt.Sprintf("papel_divergente_reserva:%s!=%s", *reqPapel, *resPapel), nil
+	}
+
+	if resIDValido != nil && s.ultima >= 24 {
+		var dcPapel, dcSHA string
+		var dcRodada int
+		var dcPane sql.NullString
+		errDC := tx.QueryRowContext(ctx, `SELECT papel, rodada, sha, pane_observado FROM despacho_controle WHERE reserva_id = ?`, *resIDValido).
+			Scan(&dcPapel, &dcRodada, &dcSHA, &dcPane)
+		if errDC == nil {
+			if dcRodada != reqRodada {
+				return resIDValido, resGerValida, resPaneValido, fmt.Sprintf("rodada_divergente_contrato:%d!=%d", reqRodada, dcRodada), nil
+			}
+			if reqPapel != nil && *reqPapel != dcPapel {
+				return resIDValido, resGerValida, resPaneValido, fmt.Sprintf("papel_divergente_contrato:%s!=%s", *reqPapel, dcPapel), nil
+			}
+			if dcSHA != "" && reqSHA != nil && !shasIguais(dcSHA, *reqSHA) {
+				return resIDValido, resGerValida, resPaneValido, "sha_divergente_contrato", nil
+			}
+			if dcPane.Valid && dcPane.String != "" && reqPane != nil && *reqPane != dcPane.String {
+				return resIDValido, resGerValida, resPaneValido, "pane_divergente_contrato", nil
+			}
+		} else if errDC != sql.ErrNoRows {
+			return nil, nil, nil, "", errDC
+		}
+	}
+	return resIDValido, resGerValida, resPaneValido, "", nil
+}
+
+// SolicitarRetomada revalida atomicamente o despacho vivo (status, ciclo, rodada, papel, reserva
+// de agente executor/revisor, geração, pane, SHA e autorização), relatório, pendências humanas e
+// decisões de classe abertas, trabalho ativo e exclusividade antes de autorizar a retomada.
+// Em DryRun ou ConfirmarPreEnvio, executa em transação somente-leitura sem gravar linhas.
 func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref refs.US, p PedidoRetomada) (ResultadoRetomada, error) {
 	if err := validarPedidoRetomada(&p); err != nil {
 		return ResultadoRetomada{}, err
 	}
 	var out ResultadoRetomada
+	somenteLeitura := p.DryRun || p.ConfirmarPreEnvio
+
 	execFn := func(tx *tx) error {
 		alvo, err := operarUS(ctx, tx, ref, coord)
 		if err != nil {
@@ -265,8 +409,73 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 		agora := s.agora()
 		coordAutor := autor(coord, alvo)
 
+		// S2: modo ConfirmarPreEnvio revalida atomicamente no instante imediatamente anterior ao envio
+		// se a autorização (chave) ainda é válida, se a reserva de agente continua ativa/mesmo pane
+		// e se não abriu pendência humana ou decisão de classe.
+		if p.ConfirmarPreEnvio {
+			ex, ok, err := lerRetomadaPorChave(ctx, tx, alvo.Projeto, alvo.Ref, p.Chave)
+			if err != nil {
+				return err
+			}
+			if !ok || ex.Status != StatusRetomadaAutorizada {
+				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "autorizacao_invalida_no_envio"}
+				return nil
+			}
+			var pendAberta int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pendencia WHERE projeto = ? AND ref = ? AND aberta = TRUE AND respondida_em IS NULL`,
+				alvo.Projeto, alvo.Ref).Scan(&pendAberta); err != nil {
+				return err
+			}
+			if pendAberta > 0 {
+				out = ResultadoRetomada{Autorizada: false, Acao: "aguardar_decisao", BloqueiaApenasUS: true, Impedimento: "pendencia_aberta"}
+				return nil
+			}
+			var decAberta int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM revisao_classe_decisao WHERE projeto = ? AND ref = ? AND ciclo = ? AND status = 'aberta'`,
+				alvo.Projeto, alvo.Ref, cicloAtual).Scan(&decAberta); err != nil {
+				return err
+			}
+			if decAberta > 0 {
+				out = ResultadoRetomada{Autorizada: false, Acao: "aguardar_decisao", BloqueiaApenasUS: true, Impedimento: "decisao_classe_aberta"}
+				return nil
+			}
+			if statusUS == "done" || statusUS == "wait" {
+				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "us_sem_despacho_ativo"}
+				return nil
+			}
+			if ex.Ciclo != cicloAtual || (rodadaUS != nil && *rodadaUS != ex.Rodada) {
+				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "despacho_mudou_no_envio"}
+				return nil
+			}
+			paneCheck := p.PaneID
+			if paneCheck == nil {
+				paneCheck = ex.PaneID
+			}
+			if ex.PaneID != nil && paneCheck != nil && *ex.PaneID != *paneCheck {
+				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "pane_mudou_no_envio"}
+				return nil
+			}
+			resCheck := p.ReservaID
+			if resCheck == nil {
+				resCheck = ex.ReservaID
+			}
+			gerCheck := p.Geracao
+			if gerCheck == nil {
+				gerCheck = ex.Geracao
+			}
+			_, _, _, imp, err := s.validarReservaAgenteTx(ctx, tx, alvo, agora, paneUS, resCheck, gerCheck, paneCheck, p.Papel, ex.SHA, ex.Rodada)
+			if err != nil {
+				return err
+			}
+			if imp != "" {
+				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: imp}
+				return nil
+			}
+			out = ResultadoRetomada{Autorizada: true, Acao: "confirmado_pre_envio", BloqueiaApenasUS: true, Retomada: &ex}
+			return nil
+		}
+
 		// Helper para gravar impedimento sem violar FK (O4) e sem travar outras US.
-		// Em DryRun não persiste nada no banco (S4).
 		registrarImpedimento := func(motivoImp string, resIDFK *int64) error {
 			if p.DryRun {
 				out = ResultadoRetomada{
@@ -308,7 +517,7 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			return nil
 		}
 
-		// Idempotência pela mesma chave (ex.: reinício do mesmo coordenador com a mesma chave).
+		// Idempotência pela mesma chave.
 		if ex, ok, err := lerRetomadaPorChave(ctx, tx, alvo.Projeto, alvo.Ref, p.Chave); err != nil {
 			return err
 		} else if ok {
@@ -325,30 +534,45 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			return nil
 		}
 
-		// 1. Relatório válido já apareceu: não retomar; reconcilia tentativa ativa pendente (O7).
+		// 1. O8: Relatório válido já apareceu -> reconcilia tentativa ativa SEM duplicar contagem e
+		// SEM converter tentativa incerta em envio comprovado!
 		if p.RelatorioValido {
-			if !p.DryRun {
-				// Encerra qualquer tentativa ativa/enviada/incerta da rodada como concluída/evitada.
-				if _, err := tx.ExecContext(ctx, `UPDATE retomada_tentativa
-					SET status = CASE WHEN status = 'autorizada' THEN 'evitada_relatorio' ELSE 'concluida' END,
-					    atualizada_em = ?, concluida_em = COALESCE(concluida_em, ?)
-					WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ?
-					  AND status IN ('autorizada', 'enviada', 'incerta')`,
-					agora, agora, alvo.Projeto, alvo.Ref, cicloAtual, p.Rodada); err != nil {
-					return err
+			if p.DryRun {
+				out = ResultadoRetomada{Autorizada: false, Acao: "relatorio_ja_disponivel", BloqueiaApenasUS: true}
+				return nil
+			}
+			rowAtiva := tx.QueryRowContext(ctx, `SELECT `+colsRetomada+` FROM retomada_tentativa
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ?
+				  AND status IN ('autorizada', 'enviada', 'incerta') AND concluida_em IS NULL
+				ORDER BY id DESC LIMIT 1`, alvo.Projeto, alvo.Ref, cicloAtual, p.Rodada)
+			if ativa, errAt := scanRetomada(rowAtiva.Scan); errAt == nil {
+				switch ativa.Status {
+				case StatusRetomadaAutorizada:
+					if _, err := tx.ExecContext(ctx, `UPDATE retomada_tentativa
+						SET status = ?, atualizada_em = ?, concluida_em = ?
+						WHERE id = ?`, StatusRetomadaEvitadaRelatorio, agora, agora, ativa.ID); err != nil {
+						return err
+					}
+				case StatusRetomadaEnviada:
+					if _, err := tx.ExecContext(ctx, `UPDATE retomada_tentativa
+						SET status = ?, atualizada_em = ?, concluida_em = ?
+						WHERE id = ?`, StatusRetomadaConcluida, agora, agora, ativa.ID); err != nil {
+						return err
+					}
+				case StatusRetomadaIncerta:
+					// O8: preserva status 'incerta' (chegada do relatório não comprova envio!),
+					// apenas encerra a trava ativa gravando concluida_em e anotando o motivo.
+					impNota := "relatorio_chegou_sem_confirmacao_envio"
+					if ativa.Impedimento != nil && *ativa.Impedimento != "" {
+						impNota = *ativa.Impedimento + ";" + impNota
+					}
+					if _, err := tx.ExecContext(ctx, `UPDATE retomada_tentativa
+						SET impedimento = ?, atualizada_em = ?, concluida_em = ?
+						WHERE id = ?`, impNota, agora, agora, ativa.ID); err != nil {
+						return err
+					}
 				}
-				tent := 1
-				_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(tentativa), 0) + 1 FROM retomada_tentativa WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ?`,
-					alvo.Projeto, alvo.Ref, cicloAtual, p.Rodada).Scan(&tent)
-				if _, err := tx.ExecContext(ctx, `INSERT INTO retomada_tentativa
-					(projeto, ref, onda_id, ciclo, rodada, tentativa, chave, modo, motivo, reserva_id, geracao, pane_id, sha, coordenador, max_tentativas, status, fim_testes_em, criada_em, atualizada_em, concluida_em)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-					alvo.Projeto, alvo.Ref, alvo.ondaID, cicloAtual, p.Rodada, tent, p.Chave, p.Modo, p.Motivo,
-					p.Geracao, p.PaneID, p.SHA, coordAutor, p.MaxTentativas,
-					StatusRetomadaEvitadaRelatorio, p.FimTestesEm, agora, agora, agora); err != nil {
-					return err
-				}
-				novo, _, err := lerRetomadaPorChave(ctx, tx, alvo.Projeto, alvo.Ref, p.Chave)
+				reconciliada, _, err := lerRetomadaPorChave(ctx, tx, alvo.Projeto, alvo.Ref, ativa.Chave)
 				if err != nil {
 					return err
 				}
@@ -356,25 +580,55 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 					Autorizada:       false,
 					Acao:             "relatorio_ja_disponivel",
 					BloqueiaApenasUS: true,
-					Retomada:         &novo,
+					Retomada:         &reconciliada,
 				}
 				return nil
+			} else if errAt != sql.ErrNoRows {
+				return errAt
+			}
+			// O8: se já existe evitada_relatorio nesta (US, ciclo, rodada), não infla com segunda linha!
+			rowEv := tx.QueryRowContext(ctx, `SELECT `+colsRetomada+` FROM retomada_tentativa
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ? AND status = 'evitada_relatorio'
+				ORDER BY id DESC LIMIT 1`, alvo.Projeto, alvo.Ref, cicloAtual, p.Rodada)
+			if jaEv, errEv := scanRetomada(rowEv.Scan); errEv == nil {
+				out = ResultadoRetomada{
+					Autorizada:       false,
+					Acao:             "relatorio_ja_disponivel",
+					JaExiste:         true,
+					BloqueiaApenasUS: true,
+					Retomada:         &jaEv,
+				}
+				return nil
+			} else if errEv != sql.ErrNoRows {
+				return errEv
+			}
+			tent := 1
+			_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(tentativa), 0) + 1 FROM retomada_tentativa WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ?`,
+				alvo.Projeto, alvo.Ref, cicloAtual, p.Rodada).Scan(&tent)
+			if _, err := tx.ExecContext(ctx, `INSERT INTO retomada_tentativa
+				(projeto, ref, onda_id, ciclo, rodada, tentativa, chave, modo, motivo, reserva_id, geracao, pane_id, sha, coordenador, max_tentativas, status, fim_testes_em, criada_em, atualizada_em, concluida_em)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				alvo.Projeto, alvo.Ref, alvo.ondaID, cicloAtual, p.Rodada, tent, p.Chave, p.Modo, p.Motivo,
+				p.Geracao, p.PaneID, p.SHA, coordAutor, p.MaxTentativas,
+				StatusRetomadaEvitadaRelatorio, p.FimTestesEm, agora, agora, agora); err != nil {
+				return err
+			}
+			novo, _, err := lerRetomadaPorChave(ctx, tx, alvo.Projeto, alvo.Ref, p.Chave)
+			if err != nil {
+				return err
 			}
 			out = ResultadoRetomada{
 				Autorizada:       false,
 				Acao:             "relatorio_ja_disponivel",
 				BloqueiaApenasUS: true,
+				Retomada:         &novo,
 			}
 			return nil
 		}
 
 		// 2. Trabalho ativo (working ou processo em background): acompanhar sem reenviar prompt.
 		if p.StatusPane == "working" || p.BackgroundAtivo {
-			out = ResultadoRetomada{
-				Autorizada:       false,
-				Acao:             "aguardar_trabalho",
-				BloqueiaApenasUS: true,
-			}
+			out = ResultadoRetomada{Autorizada: false, Acao: "aguardar_trabalho", BloqueiaApenasUS: true}
 			return nil
 		}
 
@@ -385,12 +639,7 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			return err
 		}
 		if pendAberta > 0 {
-			out = ResultadoRetomada{
-				Autorizada:       false,
-				Acao:             "aguardar_decisao",
-				BloqueiaApenasUS: true,
-				Impedimento:      "pendencia_aberta",
-			}
+			out = ResultadoRetomada{Autorizada: false, Acao: "aguardar_decisao", BloqueiaApenasUS: true, Impedimento: "pendencia_aberta"}
 			return nil
 		}
 		var decAberta int
@@ -399,12 +648,7 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			return err
 		}
 		if decAberta > 0 {
-			out = ResultadoRetomada{
-				Autorizada:       false,
-				Acao:             "aguardar_decisao",
-				BloqueiaApenasUS: true,
-				Impedimento:      "decisao_classe_aberta",
-			}
+			out = ResultadoRetomada{Autorizada: false, Acao: "aguardar_decisao", BloqueiaApenasUS: true, Impedimento: "decisao_classe_aberta"}
 			return nil
 		}
 
@@ -428,124 +672,14 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			return registrarImpedimento("divergencia_despacho", nil)
 		}
 
-		// Revalidação de reserva (fornecida ou ativa da US) + despacho_controle (O1, O4).
-		var resIDValido *int64
-		var resGeracaoValida *int64
-		var resPaneValido *string
-		var resPapel *string
-		if p.ReservaID != nil {
-			var resProj, resStatus, resExpira string
-			var resRef int
-			var resGer int64
-			var resPane, resPapelAtual sql.NullString
-			errRes := tx.QueryRowContext(ctx, `SELECT projeto, ref, estado, geracao, vence_em, pane_id, COALESCE(papel_atual, papel) FROM reserva WHERE id = ?`, *p.ReservaID).
-				Scan(&resProj, &resRef, &resStatus, &resGer, &resExpira, &resPane, &resPapelAtual)
-			if errRes == sql.ErrNoRows {
-				// O4: reserva não existe -> grava impedimento com reserva_id = NULL para não violar FK.
-				return registrarImpedimento(fmt.Sprintf("reserva_nao_encontrada:%d", *p.ReservaID), nil)
-			}
-			if errRes != nil {
-				return errRes
-			}
-			idCopy := *p.ReservaID
-			resIDValido = &idCopy
-			if resProj != alvo.Projeto || resRef != alvo.Ref {
-				return registrarImpedimento("reserva_outra_us", resIDValido)
-			}
-			if resStatus != ReservaAtiva {
-				return registrarImpedimento("reserva_encerrada", resIDValido)
-			}
-			if expT, errT := time.Parse(time.RFC3339, resExpira); errT == nil {
-				if agoraT, errA := time.Parse(time.RFC3339, agora); errA == nil && !expT.After(agoraT) {
-					return registrarImpedimento("reserva_expirada", resIDValido)
-				}
-			}
-			if p.Geracao != nil && *p.Geracao != resGer {
-				return registrarImpedimento("reserva_fencing_divergente", resIDValido)
-			}
-			resGeracaoValida = &resGer
-			if resPane.Valid && resPane.String != "" {
-				pn := resPane.String
-				resPaneValido = &pn
-				if p.PaneID != nil && *p.PaneID != pn {
-					return registrarImpedimento("pane_divergente_reserva", resIDValido)
-				}
-			}
-			if resPapelAtual.Valid && resPapelAtual.String != "" {
-				pp := resPapelAtual.String
-				resPapel = &pp
-			}
-		} else {
-			// Tenta derivar da reserva ativa da US; se existir, exige compatibilidade completa.
-			var resID, resGer int64
-			var resExpira string
-			var resPane, resPapelAtual sql.NullString
-			errAt := tx.QueryRowContext(ctx, `SELECT id, geracao, vence_em, pane_id, COALESCE(papel_atual, papel)
-				FROM reserva WHERE projeto = ? AND ref = ? AND estado = 'ativa' ORDER BY id DESC LIMIT 1`,
-				alvo.Projeto, alvo.Ref).Scan(&resID, &resGer, &resExpira, &resPane, &resPapelAtual)
-			if errAt == nil {
-				resIDValido = &resID
-				if expT, errT := time.Parse(time.RFC3339, resExpira); errT == nil {
-					if agoraT, errA := time.Parse(time.RFC3339, agora); errA == nil && !expT.After(agoraT) {
-						return registrarImpedimento("reserva_expirada", resIDValido)
-					}
-				}
-				if p.Geracao != nil && *p.Geracao != resGer {
-					return registrarImpedimento("reserva_fencing_divergente", resIDValido)
-				}
-				resGeracaoValida = &resGer
-				if resPane.Valid && resPane.String != "" {
-					pn := resPane.String
-					resPaneValido = &pn
-					if p.PaneID != nil && *p.PaneID != pn {
-						return registrarImpedimento("pane_divergente_reserva", resIDValido)
-					}
-				}
-				if resPapelAtual.Valid && resPapelAtual.String != "" {
-					pp := resPapelAtual.String
-					resPapel = &pp
-				}
-			} else if errAt != sql.ErrNoRows {
-				return errAt
-			} else {
-				// Sem reserva ativa: exige ao menos pane ativo vinculado à US (nunca autoriza sessão órfã).
-				if paneUS == nil || *paneUS == "" {
-					return registrarImpedimento("sem_despacho_ativo", nil)
-				}
-				if p.PaneID != nil && *p.PaneID != *paneUS {
-					return registrarImpedimento("pane_divergente_us", nil)
-				}
-				resPaneValido = paneUS
-			}
+		resIDValido, resGeracaoValida, resPaneValido, impRes, err := s.validarReservaAgenteTx(
+			ctx, tx, alvo, agora, paneUS, p.ReservaID, p.Geracao, p.PaneID, p.Papel, p.SHA, p.Rodada,
+		)
+		if err != nil {
+			return err
 		}
-
-		if p.Papel != nil && resPapel != nil && *p.Papel != *resPapel {
-			return registrarImpedimento(fmt.Sprintf("papel_divergente_reserva:%s!=%s", *p.Papel, *resPapel), resIDValido)
-		}
-
-		// Se existir despacho_controle para a reserva, valida rodada, papel, SHA e pane observado.
-		if resIDValido != nil && s.ultima >= 24 {
-			var dcPapel, dcSHA string
-			var dcRodada int
-			var dcPane sql.NullString
-			errDC := tx.QueryRowContext(ctx, `SELECT papel, rodada, sha, pane_observado FROM despacho_controle WHERE reserva_id = ?`, *resIDValido).
-				Scan(&dcPapel, &dcRodada, &dcSHA, &dcPane)
-			if errDC == nil {
-				if dcRodada != p.Rodada {
-					return registrarImpedimento(fmt.Sprintf("rodada_divergente_contrato:%d!=%d", p.Rodada, dcRodada), resIDValido)
-				}
-				if p.Papel != nil && *p.Papel != dcPapel {
-					return registrarImpedimento(fmt.Sprintf("papel_divergente_contrato:%s!=%s", *p.Papel, dcPapel), resIDValido)
-				}
-				if dcSHA != "" && p.SHA != nil && !shasIguais(dcSHA, *p.SHA) {
-					return registrarImpedimento("sha_divergente_contrato", resIDValido)
-				}
-				if dcPane.Valid && dcPane.String != "" && p.PaneID != nil && *p.PaneID != dcPane.String {
-					return registrarImpedimento("pane_divergente_contrato", resIDValido)
-				}
-			} else if errDC != sql.ErrNoRows {
-				return errDC
-			}
+		if impRes != "" {
+			return registrarImpedimento(impRes, resIDValido)
 		}
 
 		// 5. Estado inseguro do pane (sumiu, blocked, falhou).
@@ -558,9 +692,10 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			return registrarImpedimento("sessao_falhou", resIDValido)
 		}
 
-		// 6. Exclusividade contra dois coordenadores, reinício e envio incerto (O7, S3).
+		// 6. Exclusividade contra dois coordenadores, reinício, queda após autorização (O7) e envio incerto (S3).
 		rowAtiva := tx.QueryRowContext(ctx, `SELECT `+colsRetomada+` FROM retomada_tentativa
-			WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ? AND status IN ('autorizada', 'enviada', 'incerta')
+			WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ?
+			  AND status IN ('autorizada', 'enviada', 'incerta') AND concluida_em IS NULL
 			ORDER BY id DESC LIMIT 1`, alvo.Projeto, alvo.Ref, cicloAtual, p.Rodada)
 		if ativa, errAt := scanRetomada(rowAtiva.Scan); errAt == nil {
 			if ativa.Status == StatusRetomadaIncerta {
@@ -574,13 +709,24 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 				}
 				return nil
 			}
-			// O7: reconciliação explícita de tentativa 'enviada' com evidência positiva de ociosidade.
-			if ativa.Status == StatusRetomadaEnviada && p.ReconciliarAnterior && (p.StatusPane == "done" || p.StatusPane == "idle") && !p.BackgroundAtivo {
+			// O7: reconciliação explícita com evidência positiva de ociosidade (done/idle, sem background):
+			// - se 'enviada' -> encerra como 'concluida';
+			// - se 'autorizada' (processo caiu antes de enviar) -> encerra como 'impedida'
+			//   ('autorizada_interrompida_antes_envio') para liberar recuperação sem contar como envio!
+			if p.ReconciliarAnterior && (p.StatusPane == "done" || p.StatusPane == "idle") && !p.BackgroundAtivo {
 				if !p.DryRun {
-					if _, err := tx.ExecContext(ctx, `UPDATE retomada_tentativa
-						SET status = ?, atualizada_em = ?, concluida_em = ?
-						WHERE id = ?`, StatusRetomadaConcluida, agora, agora, ativa.ID); err != nil {
-						return err
+					if ativa.Status == StatusRetomadaEnviada {
+						if _, err := tx.ExecContext(ctx, `UPDATE retomada_tentativa
+							SET status = ?, atualizada_em = ?, concluida_em = ?
+							WHERE id = ?`, StatusRetomadaConcluida, agora, agora, ativa.ID); err != nil {
+							return err
+						}
+					} else if ativa.Status == StatusRetomadaAutorizada {
+						if _, err := tx.ExecContext(ctx, `UPDATE retomada_tentativa
+							SET status = ?, impedimento = ?, atualizada_em = ?, concluida_em = ?
+							WHERE id = ?`, StatusRetomadaImpedida, "autorizada_interrompida_antes_envio", agora, agora, ativa.ID); err != nil {
+							return err
+						}
 					}
 				}
 			} else {
@@ -598,7 +744,6 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 		}
 
 		// 7. Limite configurável de tentativas efetivas na (US, ciclo, rodada).
-		// Inclui 'incerta' (S3) e exclui 'evitada_relatorio'/'cancelada'.
 		var usadas int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM retomada_tentativa
 			WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ?
@@ -610,13 +755,9 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			return registrarImpedimento(fmt.Sprintf("limite_tentativas_atingido:%d/%d", usadas, p.MaxTentativas), resIDValido)
 		}
 
-		// DryRun: não persiste nada, devolve aprovação simulada (S4).
+		// DryRun: não persiste nada (S4).
 		if p.DryRun {
-			out = ResultadoRetomada{
-				Autorizada:       true,
-				Acao:             "dry_run",
-				BloqueiaApenasUS: true,
-			}
+			out = ResultadoRetomada{Autorizada: true, Acao: "dry_run", BloqueiaApenasUS: true}
 			return nil
 		}
 
@@ -679,7 +820,7 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 	}
 
 	var err error
-	if p.DryRun {
+	if somenteLeitura {
 		err = s.ler(ctx, execFn)
 	} else {
 		err = s.escrever(ctx, execFn)

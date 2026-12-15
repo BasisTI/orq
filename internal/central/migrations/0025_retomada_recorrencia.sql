@@ -40,7 +40,7 @@ CREATE TABLE retomada_tentativa (
 
 CREATE UNIQUE INDEX retomada_tentativa_ativa_unica
   ON retomada_tentativa(projeto, ref, ciclo, rodada)
-  WHERE status IN ('autorizada', 'enviada', 'incerta');
+  WHERE status IN ('autorizada', 'enviada', 'incerta') AND concluida_em IS NULL;
 
 CREATE INDEX retomada_tentativa_onda ON retomada_tentativa(onda_id);
 CREATE INDEX retomada_tentativa_us_ciclo ON retomada_tentativa(projeto, ref, ciclo, rodada);
@@ -101,6 +101,7 @@ CREATE TABLE revisao_classe_decisao (
   escalada_rodada BIGINT,
   escalada_em     TEXT COLLATE "C",
   pendencia_chave TEXT COLLATE "C",
+  pendencias_usadas TEXT COLLATE "C",
   alternativas    TEXT COLLATE "C",
   evidencias      TEXT COLLATE "C",
   status          TEXT COLLATE "C" NOT NULL CHECK (status IN ('aberta', 'resolvida')),
