@@ -398,6 +398,34 @@ func (c *Cliente) RegistrarConferenciaDespacho(ctx context.Context, coord *centr
 	return um[central.ResultadoConferenciaModelo](ctx, c, "RegistrarConferenciaDespacho", coord, reservaID, ct, obs)
 }
 
+func (c *Cliente) SolicitarRetomada(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoRetomada) (central.ResultadoRetomada, error) {
+	return um[central.ResultadoRetomada](ctx, c, "SolicitarRetomada", coord, ref, p)
+}
+
+func (c *Cliente) AtualizarRetomada(ctx context.Context, coord *central.Coordenador, ref refs.US, u central.AtualizacaoRetomada) (central.RetomadaTentativa, error) {
+	return um[central.RetomadaTentativa](ctx, c, "AtualizarRetomada", coord, ref, u)
+}
+
+func (c *Cliente) ListarRetomadas(ctx context.Context, coord *central.Coordenador, f central.FiltroRetomadas) ([]central.RetomadaTentativa, error) {
+	return um[[]central.RetomadaTentativa](ctx, c, "ListarRetomadas", coord, f)
+}
+
+func (c *Cliente) AprovarPR(ctx context.Context, coord *central.Coordenador, ref refs.US, a central.AprovacaoPR) (central.PRAprovada, error) {
+	return um[central.PRAprovada](ctx, c, "AprovarPR", coord, ref, a)
+}
+
+func (c *Cliente) RegistrarAchadoRevisao(ctx context.Context, coord *central.Coordenador, ref refs.US, n central.NovoAchadoRevisao) (central.ResultadoAchadoRevisao, error) {
+	return um[central.ResultadoAchadoRevisao](ctx, c, "RegistrarAchadoRevisao", coord, ref, n)
+}
+
+func (c *Cliente) RegistrarDecisaoClasse(ctx context.Context, coord *central.Coordenador, ref refs.US, d central.DecisaoClasse) (central.RevisaoClasseDecisao, error) {
+	return um[central.RevisaoClasseDecisao](ctx, c, "RegistrarDecisaoClasse", coord, ref, d)
+}
+
+func (c *Cliente) ConsultarRecorrencia(ctx context.Context, coord *central.Coordenador, f central.FiltroRecorrencia) (central.RelatorioRecorrencia, error) {
+	return um[central.RelatorioRecorrencia](ctx, c, "ConsultarRecorrencia", coord, f)
+}
+
 func (c *Cliente) AssinarCI(ctx context.Context, coord *central.Coordenador, a central.AssinaturaCI) (central.AssinaturaCI, error) {
 	return um[central.AssinaturaCI](ctx, c, "AssinarCI", coord, a)
 }

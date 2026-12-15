@@ -1,0 +1,873 @@
+package central
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"sort"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/BasisTI/orq/internal/output"
+	"github.com/BasisTI/orq/internal/refs"
+)
+
+// Ações de escalada por classe de causa na revisão (US #145).
+const (
+	AcaoClasseCorrigirCaso          = "corrigir_caso"
+	AcaoClasseCorrigirComMatriz     = "corrigir_classe_com_matriz"
+	AcaoClasseInterromperEDecidir   = "interromper_e_decidir"
+	CodigoPRJaAprovadaMesmoSHA      = "pr_ja_aprovada_mesmo_sha"
+	StatusDecisaoClasseAberta       = "aberta"
+	StatusDecisaoClasseResolvida    = "resolvida"
+	LimiteClasseCausa               = 80
+	LimiteVarianteAchado            = 240
+	LimiteEvidenciaAchado           = 500
+	LimiteAlternativasDecisaoClasse = 1000
+)
+
+// SeveridadesAchado são as severidades aceitas para achados individuais.
+var SeveridadesAchado = []string{"bloqueante", "serio", "menor"}
+
+// AchadoRevisao registra um achado individual de revisão com classe de causa e PR específicas,
+// separadas de severidade e da causa genérica da devolução.
+type AchadoRevisao struct {
+	ID           int64   `json:"id"`
+	Projeto      string  `json:"projeto"`
+	Ref          int     `json:"ref"`
+	US           string  `json:"us"`
+	OndaID       int64   `json:"onda_id"`
+	Ciclo        int     `json:"ciclo"`
+	Rodada       int     `json:"rodada"`
+	PRURL        string  `json:"pr_url"`
+	ClasseCausa  string  `json:"classe_causa"`
+	Severidade   string  `json:"severidade"`
+	Variante     string  `json:"variante"`
+	SHA          *string `json:"sha,omitempty"`
+	Modelo       *string `json:"modelo,omitempty"`
+	Esforco      *string `json:"esforco,omitempty"`
+	Familia      *string `json:"familia,omitempty"`
+	Regressao    bool    `json:"regressao"`
+	FalsoAceite  bool    `json:"falso_aceite"`
+	Evidencia    *string `json:"evidencia,omitempty"`
+	RegistradoEm string  `json:"registrado_em"`
+}
+
+// NovoAchadoRevisao são os dados de entrada para RegistrarAchadoRevisao.
+type NovoAchadoRevisao struct {
+	Ciclo       *int    `json:"ciclo,omitempty"`
+	Rodada      int     `json:"rodada"`
+	PRURL       string  `json:"pr_url"`
+	ClasseCausa string  `json:"classe_causa"`
+	Severidade  string  `json:"severidade"`
+	Variante    string  `json:"variante"`
+	SHA         *string `json:"sha,omitempty"`
+	Modelo      *string `json:"modelo,omitempty"`
+	Esforco     *string `json:"esforco,omitempty"`
+	Familia     *string `json:"familia,omitempty"`
+	Regressao   bool    `json:"regressao,omitempty"`
+	FalsoAceite bool    `json:"falso_aceite,omitempty"`
+	Evidencia   *string `json:"evidencia,omitempty"`
+}
+
+// PRAprovada registra a aprovação de uma PR específica em um SHA específico.
+type PRAprovada struct {
+	ID         int64   `json:"id"`
+	Projeto    string  `json:"projeto"`
+	Ref        int     `json:"ref"`
+	US         string  `json:"us"`
+	OndaID     int64   `json:"onda_id"`
+	Ciclo      int     `json:"ciclo"`
+	PRURL      string  `json:"pr_url"`
+	SHA        string  `json:"sha"`
+	Rodada     int     `json:"rodada"`
+	Modelo     *string `json:"modelo,omitempty"`
+	AprovadaEm string  `json:"aprovada_em"`
+}
+
+// AprovacaoPR são os dados de entrada para AprovarPR.
+type AprovacaoPR struct {
+	Ciclo  *int    `json:"ciclo,omitempty"`
+	Rodada int     `json:"rodada"`
+	PRURL  string  `json:"pr_url"`
+	SHA    string  `json:"sha"`
+	Modelo *string `json:"modelo,omitempty"`
+}
+
+// RevisaoClasseDecisao registra a única decisão humana aberta/resolvida quando uma classe
+// atinge a 3ª ocorrência numa PR/ciclo.
+type RevisaoClasseDecisao struct {
+	ID             int64   `json:"id"`
+	Projeto        string  `json:"projeto"`
+	Ref            int     `json:"ref"`
+	US             string  `json:"us"`
+	OndaID         int64   `json:"onda_id"`
+	Ciclo          int     `json:"ciclo"`
+	PRURL          string  `json:"pr_url"`
+	ClasseCausa    string  `json:"classe_causa"`
+	PrimeiraRodada int     `json:"primeira_rodada"`
+	PrimeiraEm     string  `json:"primeira_em"`
+	EscaladaRodada *int    `json:"escalada_rodada,omitempty"`
+	EscaladaEm     *string `json:"escalada_em,omitempty"`
+	PendenciaChave *string `json:"pendencia_chave,omitempty"`
+	Alternativas   *string `json:"alternativas,omitempty"`
+	Evidencias     *string `json:"evidencias,omitempty"`
+	Status         string  `json:"status"`
+	DecisaoEm      *string `json:"decisao_em,omitempty"`
+	CriadaEm       string  `json:"criada_em"`
+	AtualizadaEm   string  `json:"atualizada_em"`
+}
+
+// DecisaoClasse atualiza/vincula ou resolve a decisão única de uma classe escalada.
+type DecisaoClasse struct {
+	Ciclo          *int    `json:"ciclo,omitempty"`
+	PRURL          string  `json:"pr_url"`
+	ClasseCausa    string  `json:"classe_causa"`
+	PendenciaChave *string `json:"pendencia_chave,omitempty"`
+	Alternativas   *string `json:"alternativas,omitempty"`
+	Evidencias     *string `json:"evidencias,omitempty"`
+	Resolver       bool    `json:"resolver,omitempty"`
+}
+
+// AvaliacaoClasse resume a contagem de ocorrências (por rodadas distintas, mesmo intercaladas
+// A/B/A/B/A e preservada em troca de modelo) e a ação de escalada para uma (PR, classe_causa).
+type AvaliacaoClasse struct {
+	PRURL               string                `json:"pr_url"`
+	ClasseCausa         string                `json:"classe_causa"`
+	OcorrenciasRodadas  int                   `json:"ocorrencias_rodadas"`
+	TotalAchados        int                   `json:"total_achados"`
+	Regressoes          int                   `json:"regressoes"`
+	FalsosAceites       int                   `json:"falsos_aceites"`
+	Rodadas             []int                 `json:"rodadas"`
+	VariantesAnteriores []string              `json:"variantes_anteriores"`
+	ModelosEnvolvidos   []string              `json:"modelos_envolvidos"`
+	Acao                string                `json:"acao"`
+	ExigeMatriz         bool                  `json:"exige_matriz"`
+	ExigeDecisao        bool                  `json:"exige_decisao"`
+	DecisaoUnica        *RevisaoClasseDecisao `json:"decisao_unica,omitempty"`
+}
+
+// ResultadoAchadoRevisao devolve o achado gravado e a avaliação atualizada da classe.
+type ResultadoAchadoRevisao struct {
+	Achado    AchadoRevisao   `json:"achado"`
+	Criado    bool            `json:"criado"`
+	Avaliacao AvaliacaoClasse `json:"avaliacao"`
+}
+
+// FiltroRecorrencia restringe ConsultarRecorrencia.
+type FiltroRecorrencia struct {
+	OndaID  int64    `json:"onda_id,omitempty"`
+	Projeto string   `json:"projeto,omitempty"`
+	US      *refs.US `json:"us,omitempty"`
+	Ciclo   int      `json:"ciclo,omitempty"`
+	PRURL   string   `json:"pr_url,omitempty"`
+}
+
+// RelatorioRecorrencia consolida achados, avaliações por (PR, classe), PRs aprovadas e decisões.
+type RelatorioRecorrencia struct {
+	Achados      []AchadoRevisao        `json:"achados"`
+	Avaliacoes   []AvaliacaoClasse      `json:"avaliacoes"`
+	PRsAprovadas []PRAprovada           `json:"prs_aprovadas"`
+	Decisoes     []RevisaoClasseDecisao `json:"decisoes"`
+}
+
+func normalizarClasseCausa(s string) (string, error) {
+	c := strings.ToLower(strings.TrimSpace(s))
+	if c == "" || utf8.RuneCountInString(c) > LimiteClasseCausa {
+		return "", uso("--classe inválida", fmt.Sprintf("use um slug de 1 a %d caracteres (ex.: aceite_indevido_ci)", LimiteClasseCausa))
+	}
+	for _, r := range c {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.') {
+			return "", uso(fmt.Sprintf("--classe %q inválida", s), "use apenas letras minúsculas, dígitos, '_', '-' ou '.'")
+		}
+	}
+	return c, nil
+}
+
+func normalizarPRURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", uso("--pr obrigatório", "informe a URL completa da PR ou MR")
+	}
+	m, err := refs.ParseMR(raw)
+	if err != nil {
+		return "", uso(err.Error(), "informe uma URL válida de PR (GitHub) ou MR (GitLab)")
+	}
+	return m.URL, nil
+}
+
+func validarNovoAchado(n *NovoAchadoRevisao) error {
+	if n.Ciclo != nil && *n.Ciclo < 1 {
+		return uso("--ciclo precisa ser 1 ou mais", "")
+	}
+	if n.Rodada < 1 {
+		return uso("--rodada precisa ser 1 ou mais", "")
+	}
+	var err error
+	if n.PRURL, err = normalizarPRURL(n.PRURL); err != nil {
+		return err
+	}
+	if n.ClasseCausa, err = normalizarClasseCausa(n.ClasseCausa); err != nil {
+		return err
+	}
+	sev := strings.ToLower(strings.TrimSpace(n.Severidade))
+	if sev == "sério" {
+		sev = "serio"
+	}
+	if !contem(SeveridadesAchado, sev) {
+		return uso(fmt.Sprintf("--severidade %q inválida", n.Severidade), "use bloqueante, serio ou menor")
+	}
+	n.Severidade = sev
+	v := strings.TrimSpace(n.Variante)
+	if v == "" || temControle(v) || utf8.RuneCountInString(v) > LimiteVarianteAchado {
+		return uso("--variante inválida", fmt.Sprintf("informe uma descrição curta de até %d caracteres", LimiteVarianteAchado))
+	}
+	n.Variante = v
+	if n.SHA, err = normalizarSHAOpt(n.SHA); err != nil {
+		return err
+	}
+	if err = validarModelo("--modelo", n.Modelo); err != nil {
+		return err
+	}
+	if err = validarModelo("--esforco", n.Esforco); err != nil {
+		return err
+	}
+	if n.Familia != nil {
+		if err = validarModelo("--familia", n.Familia); err != nil {
+			return err
+		}
+		f := strings.ToLower(*n.Familia)
+		n.Familia = &f
+	}
+	if n.Evidencia, err = normalizarTextoCurto("--evidencia", n.Evidencia, LimiteEvidenciaAchado); err != nil {
+		return err
+	}
+	return nil
+}
+
+func shasIguais(a, b string) bool {
+	a = strings.ToLower(strings.TrimSpace(a))
+	b = strings.ToLower(strings.TrimSpace(b))
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	if len(a) >= 7 && len(b) >= 7 {
+		return strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
+	}
+	return false
+}
+
+func scanAchado(scan func(dest ...any) error) (AchadoRevisao, error) {
+	var a AchadoRevisao
+	if err := scan(
+		&a.ID, &a.Projeto, &a.Ref, &a.OndaID, &a.Ciclo, &a.Rodada,
+		&a.PRURL, &a.ClasseCausa, &a.Severidade, &a.Variante,
+		&a.SHA, &a.Modelo, &a.Esforco, &a.Familia, &a.Regressao, &a.FalsoAceite,
+		&a.Evidencia, &a.RegistradoEm,
+	); err != nil {
+		return AchadoRevisao{}, err
+	}
+	a.US = refs.US{Projeto: a.Projeto, Ref: a.Ref}.Chave()
+	return a, nil
+}
+
+func scanPRAprovada(scan func(dest ...any) error) (PRAprovada, error) {
+	var p PRAprovada
+	if err := scan(&p.ID, &p.Projeto, &p.Ref, &p.OndaID, &p.Ciclo, &p.PRURL, &p.SHA, &p.Rodada, &p.Modelo, &p.AprovadaEm); err != nil {
+		return PRAprovada{}, err
+	}
+	p.US = refs.US{Projeto: p.Projeto, Ref: p.Ref}.Chave()
+	return p, nil
+}
+
+func scanDecisaoClasse(scan func(dest ...any) error) (RevisaoClasseDecisao, error) {
+	var d RevisaoClasseDecisao
+	if err := scan(
+		&d.ID, &d.Projeto, &d.Ref, &d.OndaID, &d.Ciclo, &d.PRURL, &d.ClasseCausa,
+		&d.PrimeiraRodada, &d.PrimeiraEm, &d.EscaladaRodada, &d.EscaladaEm,
+		&d.PendenciaChave, &d.Alternativas, &d.Evidencias, &d.Status, &d.DecisaoEm,
+		&d.CriadaEm, &d.AtualizadaEm,
+	); err != nil {
+		return RevisaoClasseDecisao{}, err
+	}
+	d.US = refs.US{Projeto: d.Projeto, Ref: d.Ref}.Chave()
+	return d, nil
+}
+
+func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *RevisaoClasseDecisao) AvaliacaoClasse {
+	rodadasSet := map[int]bool{}
+	modelosSet := map[string]bool{}
+	variantes := []string{}
+	var regressoes, falsosAceites int
+	for _, a := range achados {
+		rodadasSet[a.Rodada] = true
+		if a.Regressao {
+			regressoes++
+		}
+		if a.FalsoAceite {
+			falsosAceites++
+		}
+		if a.Modelo != nil && *a.Modelo != "" {
+			modelosSet[*a.Modelo] = true
+		}
+		variantes = append(variantes, fmt.Sprintf("r%d: %s", a.Rodada, a.Variante))
+	}
+	rodadas := make([]int, 0, len(rodadasSet))
+	for r := range rodadasSet {
+		rodadas = append(rodadas, r)
+	}
+	sort.Ints(rodadas)
+	modelos := make([]string, 0, len(modelosSet))
+	for m := range modelosSet {
+		modelos = append(modelos, m)
+	}
+	sort.Strings(modelos)
+
+	oc := len(rodadas)
+	acao := AcaoClasseCorrigirCaso
+	if oc == 2 {
+		acao = AcaoClasseCorrigirComMatriz
+	} else if oc >= 3 {
+		acao = AcaoClasseInterromperEDecidir
+	}
+	return AvaliacaoClasse{
+		PRURL:               prURL,
+		ClasseCausa:         classe,
+		OcorrenciasRodadas:  oc,
+		TotalAchados:        len(achados),
+		Regressoes:          regressoes,
+		FalsosAceites:       falsosAceites,
+		Rodadas:             rodadas,
+		VariantesAnteriores: variantes,
+		ModelosEnvolvidos:   modelos,
+		Acao:                acao,
+		ExigeMatriz:         oc == 2,
+		ExigeDecisao:        oc >= 3,
+		DecisaoUnica:        dec,
+	}
+}
+
+// AprovarPR registra a aprovação de uma PR específica em um SHA específico.
+// Enquanto o SHA permanecer inalterado, novos achados não podem reabrir essa PR.
+func (s *Store) AprovarPR(ctx context.Context, coord *Coordenador, ref refs.US, a AprovacaoPR) (PRAprovada, error) {
+	if a.Ciclo != nil && *a.Ciclo < 1 {
+		return PRAprovada{}, uso("--ciclo precisa ser 1 ou mais", "")
+	}
+	if a.Rodada < 1 {
+		return PRAprovada{}, uso("--rodada precisa ser 1 ou mais", "")
+	}
+	var err error
+	if a.PRURL, err = normalizarPRURL(a.PRURL); err != nil {
+		return PRAprovada{}, err
+	}
+	shaNorm, err := normalizarSHAOpt(&a.SHA)
+	if err != nil || shaNorm == nil {
+		return PRAprovada{}, uso("--sha obrigatório e válido (7 a 40 hex)", "")
+	}
+	a.SHA = *shaNorm
+	if err = validarModelo("--modelo", a.Modelo); err != nil {
+		return PRAprovada{}, err
+	}
+	var out PRAprovada
+	err = s.escrever(ctx, func(tx *tx) error {
+		alvo, err := operarUS(ctx, tx, ref, coord)
+		if err != nil {
+			return err
+		}
+		var cicloAtual int
+		if err := tx.QueryRowContext(ctx, `SELECT ciclo FROM us WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref).Scan(&cicloAtual); err != nil {
+			return err
+		}
+		ciclo := cicloAtual
+		if a.Ciclo != nil {
+			ciclo = *a.Ciclo
+		}
+		agora := s.agora()
+		if _, err := tx.ExecContext(ctx, `INSERT INTO revisao_pr_aprovacao
+			(projeto, ref, onda_id, ciclo, pr_url, sha, rodada, modelo, aprovada_em)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT (projeto, ref, ciclo, pr_url) DO UPDATE SET
+				sha = EXCLUDED.sha,
+				rodada = EXCLUDED.rodada,
+				modelo = EXCLUDED.modelo,
+				aprovada_em = EXCLUDED.aprovada_em`,
+			alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, a.PRURL, a.SHA, a.Rodada, a.Modelo, agora); err != nil {
+			return err
+		}
+		row := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, sha, rodada, modelo, aprovada_em
+			FROM revisao_pr_aprovacao WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?`,
+			alvo.Projeto, alvo.Ref, ciclo, a.PRURL)
+		out, err = scanPRAprovada(row.Scan)
+		if err != nil {
+			return err
+		}
+		det := map[string]any{
+			"ciclo":  out.Ciclo,
+			"rodada": out.Rodada,
+			"pr_url": out.PRURL,
+			"sha":    out.SHA,
+		}
+		if out.Modelo != nil {
+			det["modelo"] = *out.Modelo
+		}
+		return s.registrar(ctx, tx, evento{
+			coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref,
+			tipo: "us.pr_aprovada", detalhe: det,
+		})
+	})
+	return out, err
+}
+
+// RegistrarAchadoRevisao grava um achado com classe de causa por PR, separado de severidade e da
+// causa genérica de devolução, avalia a recorrência (incluindo A/B/A/B/A e troca de modelo),
+// protege PR já aprovada com SHA inalterado e abre uma única decisão na 3ª ocorrência.
+func (s *Store) RegistrarAchadoRevisao(ctx context.Context, coord *Coordenador, ref refs.US, n NovoAchadoRevisao) (ResultadoAchadoRevisao, error) {
+	if err := validarNovoAchado(&n); err != nil {
+		return ResultadoAchadoRevisao{}, err
+	}
+	var out ResultadoAchadoRevisao
+	err := s.escrever(ctx, func(tx *tx) error {
+		alvo, err := operarUS(ctx, tx, ref, coord)
+		if err != nil {
+			return err
+		}
+		var cicloAtual int
+		if err := tx.QueryRowContext(ctx, `SELECT ciclo FROM us WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref).Scan(&cicloAtual); err != nil {
+			return err
+		}
+		ciclo := cicloAtual
+		if n.Ciclo != nil {
+			ciclo = *n.Ciclo
+		}
+
+		// Preserva PR já aprovada com SHA inalterado.
+		var shaAprov string
+		var rodadaAprov int
+		errAp := tx.QueryRowContext(ctx, `SELECT sha, rodada FROM revisao_pr_aprovacao WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?`,
+			alvo.Projeto, alvo.Ref, ciclo, n.PRURL).Scan(&shaAprov, &rodadaAprov)
+		if errAp == nil {
+			if n.SHA == nil || shasIguais(shaAprov, *n.SHA) {
+				return &output.Error{
+					Code:     CodigoPRJaAprovadaMesmoSHA,
+					Cause:    fmt.Sprintf("PR %s já foi aprovada na rodada %d no SHA %s e não pode ser reaberta com SHA inalterado", n.PRURL, rodadaAprov, shaAprov),
+					Recovery: "preserve a PR aprovada e acompanhe apenas PRs pendentes, ou informe o novo SHA caso haja novo commit",
+					Exit:     output.ExitConflict,
+				}
+			}
+			// SHA mudou: invalida aprovação anterior daquela PR para o novo commit.
+			if _, err := tx.ExecContext(ctx, `DELETE FROM revisao_pr_aprovacao WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?`,
+				alvo.Projeto, alvo.Ref, ciclo, n.PRURL); err != nil {
+				return err
+			}
+		} else if errAp != sql.ErrNoRows {
+			return errAp
+		}
+
+		familia := n.Familia
+		if familia == nil && n.Modelo != nil {
+			if f, ok := FamiliaDe(*n.Modelo); ok {
+				ch := f.Chave
+				familia = &ch
+			}
+		}
+		agora := s.agora()
+		resIns, err := tx.ExecContext(ctx, `INSERT INTO revisao_achado
+			(projeto, ref, onda_id, ciclo, rodada, pr_url, classe_causa, severidade, variante,
+			 sha, modelo, esforco, familia, regressao, falso_aceite, evidencia, registrado_em)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT (projeto, ref, ciclo, rodada, pr_url, classe_causa, variante) DO NOTHING`,
+			alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, n.Rodada, n.PRURL, n.ClasseCausa, n.Severidade, n.Variante,
+			n.SHA, n.Modelo, n.Esforco, familia, n.Regressao, n.FalsoAceite, n.Evidencia, agora)
+		if err != nil {
+			return err
+		}
+		affected, _ := resIns.RowsAffected()
+		criado := affected > 0
+
+		rowAch := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, rodada, pr_url, classe_causa, severidade, variante,
+			sha, modelo, esforco, familia, regressao, falso_aceite, evidencia, registrado_em
+			FROM revisao_achado
+			WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ? AND pr_url = ? AND classe_causa = ? AND variante = ?`,
+			alvo.Projeto, alvo.Ref, ciclo, n.Rodada, n.PRURL, n.ClasseCausa, n.Variante)
+		ach, err := scanAchado(rowAch.Scan)
+		if err != nil {
+			return err
+		}
+
+		// Carrega todos os achados da mesma (US, ciclo, pr_url, classe_causa) para contar ocorrências
+		// por rodada (A/B/A/B/A e troca de modelo preservados).
+		rows, err := tx.QueryContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, rodada, pr_url, classe_causa, severidade, variante,
+			sha, modelo, esforco, familia, regressao, falso_aceite, evidencia, registrado_em
+			FROM revisao_achado
+			WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND classe_causa = ?
+			ORDER BY rodada, id`, alvo.Projeto, alvo.Ref, ciclo, n.PRURL, n.ClasseCausa)
+		if err != nil {
+			return err
+		}
+		var todos []AchadoRevisao
+		for rows.Next() {
+			item, err := scanAchado(rows.Scan)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			todos = append(todos, item)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+
+		var decPtr *RevisaoClasseDecisao
+		rowDec := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, classe_causa,
+			primeira_rodada, primeira_em, escalada_rodada, escalada_em, pendencia_chave, alternativas, evidencias,
+			status, decisao_em, criada_em, atualizada_em
+			FROM revisao_classe_decisao
+			WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND classe_causa = ?`,
+			alvo.Projeto, alvo.Ref, ciclo, n.PRURL, n.ClasseCausa)
+		if d, errD := scanDecisaoClasse(rowDec.Scan); errD == nil {
+			decPtr = &d
+		} else if errD != sql.ErrNoRows {
+			return errD
+		}
+
+		aval := avaliarClasseDeAchados(n.PRURL, n.ClasseCausa, todos, decPtr)
+
+		// Na 3ª ocorrência (ou mais), cria UMA ÚNICA decisão de desenho se ainda não existir.
+		if aval.OcorrenciasRodadas >= 3 && decPtr == nil && len(todos) > 0 {
+			prim := todos[0]
+			evResumo := strings.Join(aval.VariantesAnteriores, "; ")
+			if utf8.RuneCountInString(evResumo) > LimiteEvidenciaAchado {
+				evResumo = string([]rune(evResumo)[:LimiteEvidenciaAchado])
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO revisao_classe_decisao
+				(projeto, ref, onda_id, ciclo, pr_url, classe_causa, primeira_rodada, primeira_em,
+				 escalada_rodada, escalada_em, evidencias, status, criada_em, atualizada_em)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT (projeto, ref, ciclo, pr_url, classe_causa) DO NOTHING`,
+				alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, n.PRURL, n.ClasseCausa,
+				prim.Rodada, prim.RegistradoEm, n.Rodada, agora, evResumo,
+				StatusDecisaoClasseAberta, agora, agora); err != nil {
+				return err
+			}
+			rowDec2 := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, classe_causa,
+				primeira_rodada, primeira_em, escalada_rodada, escalada_em, pendencia_chave, alternativas, evidencias,
+				status, decisao_em, criada_em, atualizada_em
+				FROM revisao_classe_decisao
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND classe_causa = ?`,
+				alvo.Projeto, alvo.Ref, ciclo, n.PRURL, n.ClasseCausa)
+			d2, errD2 := scanDecisaoClasse(rowDec2.Scan)
+			if errD2 != nil {
+				return errD2
+			}
+			aval.DecisaoUnica = &d2
+			if err := s.registrar(ctx, tx, evento{
+				coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref,
+				tipo: "us.classe_escalada",
+				detalhe: map[string]any{
+					"ciclo":        ciclo,
+					"rodada":       n.Rodada,
+					"pr_url":       n.PRURL,
+					"classe_causa": n.ClasseCausa,
+					"ocorrencias":  aval.OcorrenciasRodadas,
+					"acao":         aval.Acao,
+				},
+			}); err != nil {
+				return err
+			}
+		}
+
+		if criado {
+			det := map[string]any{
+				"ciclo":        ach.Ciclo,
+				"rodada":       ach.Rodada,
+				"pr_url":       ach.PRURL,
+				"classe_causa": ach.ClasseCausa,
+				"severidade":   ach.Severidade,
+				"variante":     ach.Variante,
+				"regressao":    ach.Regressao,
+				"falso_aceite": ach.FalsoAceite,
+				"ocorrencias":  aval.OcorrenciasRodadas,
+				"acao":         aval.Acao,
+			}
+			if ach.SHA != nil {
+				det["sha"] = *ach.SHA
+			}
+			if ach.Modelo != nil {
+				det["modelo"] = *ach.Modelo
+			}
+			if err := s.registrar(ctx, tx, evento{
+				coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref,
+				tipo: "us.achado", detalhe: det,
+			}); err != nil {
+				return err
+			}
+		}
+
+		out = ResultadoAchadoRevisao{
+			Achado:    ach,
+			Criado:    criado,
+			Avaliacao: aval,
+		}
+		return nil
+	})
+	return out, err
+}
+
+// RegistrarDecisaoClasse vincula pendência, alternativas e evidências à decisão única de uma classe
+// escalada e opcionalmente a marca como resolvida (registrando decisao_em para métricas).
+func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, ref refs.US, d DecisaoClasse) (RevisaoClasseDecisao, error) {
+	if d.Ciclo != nil && *d.Ciclo < 1 {
+		return RevisaoClasseDecisao{}, uso("--ciclo precisa ser 1 ou mais", "")
+	}
+	var err error
+	if d.PRURL, err = normalizarPRURL(d.PRURL); err != nil {
+		return RevisaoClasseDecisao{}, err
+	}
+	if d.ClasseCausa, err = normalizarClasseCausa(d.ClasseCausa); err != nil {
+		return RevisaoClasseDecisao{}, err
+	}
+	if d.PendenciaChave != nil {
+		pk := strings.TrimSpace(*d.PendenciaChave)
+		if pk == "" || strings.ContainsFunc(pk, unicode.IsSpace) || len(pk) > 120 {
+			return RevisaoClasseDecisao{}, uso("--pendencia inválida", "")
+		}
+		d.PendenciaChave = &pk
+	}
+	if d.Alternativas, err = normalizarTextoCurto("--alternativas", d.Alternativas, LimiteAlternativasDecisaoClasse); err != nil {
+		return RevisaoClasseDecisao{}, err
+	}
+	if d.Evidencias, err = normalizarTextoCurto("--evidencias", d.Evidencias, LimiteAlternativasDecisaoClasse); err != nil {
+		return RevisaoClasseDecisao{}, err
+	}
+	var out RevisaoClasseDecisao
+	err = s.escrever(ctx, func(tx *tx) error {
+		alvo, err := operarUS(ctx, tx, ref, coord)
+		if err != nil {
+			return err
+		}
+		var cicloAtual int
+		if err := tx.QueryRowContext(ctx, `SELECT ciclo FROM us WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref).Scan(&cicloAtual); err != nil {
+			return err
+		}
+		ciclo := cicloAtual
+		if d.Ciclo != nil {
+			ciclo = *d.Ciclo
+		}
+		row := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, classe_causa,
+			primeira_rodada, primeira_em, escalada_rodada, escalada_em, pendencia_chave, alternativas, evidencias,
+			status, decisao_em, criada_em, atualizada_em
+			FROM revisao_classe_decisao
+			WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND classe_causa = ?`,
+			alvo.Projeto, alvo.Ref, ciclo, d.PRURL, d.ClasseCausa)
+		ex, err := scanDecisaoClasse(row.Scan)
+		if err == sql.ErrNoRows {
+			return naoEncontrado(fmt.Sprintf("nenhuma decisão aberta para classe %q em %s (%s)", d.ClasseCausa, alvo.Chave(), d.PRURL), "a decisão única é aberta automaticamente na 3ª ocorrência da classe")
+		}
+		if err != nil {
+			return err
+		}
+		agora := s.agora()
+		novoStatus := ex.Status
+		var decisaoEm any = ex.DecisaoEm
+		if d.Resolver {
+			novoStatus = StatusDecisaoClasseResolvida
+			if ex.DecisaoEm == nil {
+				decisaoEm = agora
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE revisao_classe_decisao
+			SET pendencia_chave = COALESCE(?, pendencia_chave),
+			    alternativas = COALESCE(?, alternativas),
+			    evidencias = COALESCE(?, evidencias),
+			    status = ?,
+			    decisao_em = ?,
+			    atualizada_em = ?
+			WHERE id = ?`,
+			d.PendenciaChave, d.Alternativas, d.Evidencias, novoStatus, decisaoEm, agora, ex.ID); err != nil {
+			return err
+		}
+		row2 := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, classe_causa,
+			primeira_rodada, primeira_em, escalada_rodada, escalada_em, pendencia_chave, alternativas, evidencias,
+			status, decisao_em, criada_em, atualizada_em
+			FROM revisao_classe_decisao WHERE id = ?`, ex.ID)
+		out, err = scanDecisaoClasse(row2.Scan)
+		if err != nil {
+			return err
+		}
+		det := map[string]any{
+			"ciclo":        out.Ciclo,
+			"pr_url":       out.PRURL,
+			"classe_causa": out.ClasseCausa,
+			"status":       out.Status,
+		}
+		if out.PendenciaChave != nil {
+			det["pendencia_chave"] = *out.PendenciaChave
+		}
+		return s.registrar(ctx, tx, evento{
+			coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref,
+			tipo: "us.classe_decisao", detalhe: det,
+		})
+	})
+	return out, err
+}
+
+// ConsultarRecorrencia devolve achados, avaliações por (PR, classe_causa), PRs aprovadas e decisões.
+func (s *Store) ConsultarRecorrencia(ctx context.Context, coord *Coordenador, f FiltroRecorrencia) (RelatorioRecorrencia, error) {
+	out := RelatorioRecorrencia{
+		Achados:      []AchadoRevisao{},
+		Avaliacoes:   []AvaliacaoClasse{},
+		PRsAprovadas: []PRAprovada{},
+		Decisoes:     []RevisaoClasseDecisao{},
+	}
+	var prNorm string
+	if strings.TrimSpace(f.PRURL) != "" {
+		var err error
+		if prNorm, err = normalizarPRURL(f.PRURL); err != nil {
+			return RelatorioRecorrencia{}, err
+		}
+	}
+	err := s.ler(ctx, func(tx *tx) error {
+		var alvoUS *usAlvo
+		if f.US != nil {
+			a, err := resolverUS(ctx, tx, *f.US, coord)
+			if err != nil {
+				return err
+			}
+			alvoUS = &a
+		}
+		filtroDono, argsDono := condicaoDono(ctx, "o.dono_id")
+		montarFiltro := func(alias string) (string, []any) {
+			conds := []string{"1=1"}
+			args := append([]any{}, argsDono...)
+			if f.OndaID > 0 {
+				conds = append(conds, alias+".onda_id = ?")
+				args = append(args, f.OndaID)
+			}
+			if f.Projeto != "" {
+				conds = append(conds, alias+".projeto = ?")
+				args = append(args, f.Projeto)
+			}
+			if alvoUS != nil {
+				conds = append(conds, alias+".projeto = ?", alias+".ref = ?")
+				args = append(args, alvoUS.Projeto, alvoUS.Ref)
+			}
+			if f.Ciclo > 0 {
+				conds = append(conds, alias+".ciclo = ?")
+				args = append(args, f.Ciclo)
+			}
+			if prNorm != "" {
+				conds = append(conds, alias+".pr_url = ?")
+				args = append(args, prNorm)
+			}
+			return "1=1" + filtroDono + " AND " + strings.Join(conds, " AND "), args
+		}
+
+		// 1. Achados
+		whereA, argsA := montarFiltro("a")
+		rowsA, err := tx.QueryContext(ctx, `SELECT a.id, a.projeto, a.ref, a.onda_id, a.ciclo, a.rodada,
+			a.pr_url, a.classe_causa, a.severidade, a.variante,
+			a.sha, a.modelo, a.esforco, a.familia, a.regressao, a.falso_aceite, a.evidencia, a.registrado_em
+			FROM revisao_achado a
+			JOIN onda o ON o.id = a.onda_id
+			WHERE `+whereA+`
+			ORDER BY a.projeto, a.ref, a.ciclo, a.pr_url, a.rodada, a.id`, argsA...)
+		if err != nil {
+			return err
+		}
+		for rowsA.Next() {
+			item, err := scanAchado(rowsA.Scan)
+			if err != nil {
+				rowsA.Close()
+				return err
+			}
+			out.Achados = append(out.Achados, item)
+		}
+		rowsA.Close()
+		if err := rowsA.Err(); err != nil {
+			return err
+		}
+
+		// 2. PRs aprovadas
+		whereP, argsP := montarFiltro("p")
+		rowsP, err := tx.QueryContext(ctx, `SELECT p.id, p.projeto, p.ref, p.onda_id, p.ciclo, p.pr_url, p.sha, p.rodada, p.modelo, p.aprovada_em
+			FROM revisao_pr_aprovacao p
+			JOIN onda o ON o.id = p.onda_id
+			WHERE `+whereP+`
+			ORDER BY p.id`, argsP...)
+		if err != nil {
+			return err
+		}
+		for rowsP.Next() {
+			item, err := scanPRAprovada(rowsP.Scan)
+			if err != nil {
+				rowsP.Close()
+				return err
+			}
+			out.PRsAprovadas = append(out.PRsAprovadas, item)
+		}
+		rowsP.Close()
+		if err := rowsP.Err(); err != nil {
+			return err
+		}
+
+		// 3. Decisões
+		whereD, argsD := montarFiltro("d")
+		rowsD, err := tx.QueryContext(ctx, `SELECT d.id, d.projeto, d.ref, d.onda_id, d.ciclo, d.pr_url, d.classe_causa,
+			d.primeira_rodada, d.primeira_em, d.escalada_rodada, d.escalada_em, d.pendencia_chave, d.alternativas, d.evidencias,
+			d.status, d.decisao_em, d.criada_em, d.atualizada_em
+			FROM revisao_classe_decisao d
+			JOIN onda o ON o.id = d.onda_id
+			WHERE `+whereD+`
+			ORDER BY d.id`, argsD...)
+		if err != nil {
+			return err
+		}
+		type chaveDec struct {
+			proj   string
+			ref    int
+			ciclo  int
+			pr     string
+			classe string
+		}
+		decMap := map[chaveDec]RevisaoClasseDecisao{}
+		for rowsD.Next() {
+			item, err := scanDecisaoClasse(rowsD.Scan)
+			if err != nil {
+				rowsD.Close()
+				return err
+			}
+			out.Decisoes = append(out.Decisoes, item)
+			decMap[chaveDec{item.Projeto, item.Ref, item.Ciclo, item.PRURL, item.ClasseCausa}] = item
+		}
+		rowsD.Close()
+		if err := rowsD.Err(); err != nil {
+			return err
+		}
+
+		// 4. Avaliações agrupadas por (projeto, ref, ciclo, pr_url, classe_causa)
+		grupos := map[chaveDec][]AchadoRevisao{}
+		var ordem []chaveDec
+		for _, a := range out.Achados {
+			k := chaveDec{a.Projeto, a.Ref, a.Ciclo, a.PRURL, a.ClasseCausa}
+			if _, ok := grupos[k]; !ok {
+				ordem = append(ordem, k)
+			}
+			grupos[k] = append(grupos[k], a)
+		}
+		for _, k := range ordem {
+			var dec *RevisaoClasseDecisao
+			if d, ok := decMap[k]; ok {
+				cp := d
+				dec = &cp
+			}
+			out.Avaliacoes = append(out.Avaliacoes, avaliarClasseDeAchados(k.pr, k.classe, grupos[k], dec))
+		}
+		return nil
+	})
+	return out, err
+}

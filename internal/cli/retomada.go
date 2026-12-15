@@ -1,0 +1,175 @@
+package cli
+
+import (
+	"fmt"
+	"io"
+
+	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/refs"
+	"github.com/spf13/cobra"
+)
+
+func (a *App) usRetomadaCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "retomada",
+		Short: "Coordena retomada idempotente de sessões ociosas da US",
+	}
+	cmd.AddCommand(a.usRetomadaSolicitarCmd(), a.usRetomadaAtualizarCmd(), a.usRetomadaListarCmd())
+	return cmd
+}
+
+func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
+	var ciclo, rodada, maxTentativas int
+	var reservaID, geracao int64
+	var chave, modo, motivo, pane, sha, statusPane, fimTestes string
+	var backgroundAtivo, relatorioValido bool
+	cmd := &cobra.Command{
+		Use:   "solicitar <ref>",
+		Short: "Revalida e reivindica atomicamente uma retomada idempotente",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, st, coord, ref, err := a.preparar(cmd, args[0])
+			if err != nil {
+				return err
+			}
+			p := central.PedidoRetomada{
+				Chave:           chave,
+				Rodada:          rodada,
+				Modo:            modo,
+				Motivo:          motivo,
+				StatusPane:      statusPane,
+				BackgroundAtivo: backgroundAtivo,
+				RelatorioValido: relatorioValido,
+				MaxTentativas:   maxTentativas,
+			}
+			if cmd.Flags().Changed("ciclo") {
+				p.Ciclo = &ciclo
+			}
+			if cmd.Flags().Changed("reserva") {
+				p.ReservaID = &reservaID
+			}
+			if cmd.Flags().Changed("geracao") {
+				p.Geracao = &geracao
+			}
+			if cmd.Flags().Changed("pane") {
+				p.PaneID = &pane
+			}
+			if cmd.Flags().Changed("sha") {
+				p.SHA = &sha
+			}
+			if cmd.Flags().Changed("fim-testes") {
+				p.FimTestesEm = &fimTestes
+			}
+			res, err := st.SolicitarRetomada(ctx, coord, ref, p)
+			if err != nil {
+				return err
+			}
+			return a.emit(res, func(w io.Writer) error {
+				extra := ""
+				if res.Impedimento != "" {
+					extra = " impedimento=" + q(res.Impedimento)
+				}
+				if res.Retomada != nil {
+					extra += fmt.Sprintf(" chave=%s tentativa=%d/%d status=%s", q(res.Retomada.Chave), res.Retomada.Tentativa, res.Retomada.MaxTentativas, res.Retomada.Status)
+				}
+				_, err := fmt.Fprintf(w, "retomada acao=%s autorizada=%v%s\n", res.Acao, res.Autorizada, extra)
+				return err
+			})
+		},
+	}
+	cmd.Flags().StringVar(&chave, "chave", "", "chave determinística de idempotência (obrigatória)")
+	cmd.Flags().IntVar(&ciclo, "ciclo", 0, "ciclo da US (padrão: ciclo atual)")
+	cmd.Flags().IntVar(&rodada, "rodada", 0, "número da rodada (obrigatório)")
+	cmd.Flags().StringVar(&modo, "modo", central.ModoRetomadaAutomatica, "modo: automatica ou manual")
+	cmd.Flags().StringVar(&motivo, "motivo", "ocioso_sem_relatorio", "motivo da retomada")
+	cmd.Flags().Int64Var(&reservaID, "reserva", 0, "id da reserva ativa para revalidação")
+	cmd.Flags().Int64Var(&geracao, "geracao", 0, "geração (fencing) da reserva ativa")
+	cmd.Flags().StringVar(&pane, "pane", "", "pane da sessão (ex.: w1:p31)")
+	cmd.Flags().StringVar(&sha, "sha", "", "SHA esperado da rodada")
+	cmd.Flags().StringVar(&statusPane, "status-pane", "", "estado observado do pane (working, idle, done, blocked, sumiu, falhou)")
+	cmd.Flags().BoolVar(&backgroundAtivo, "background-ativo", false, "indica processo/testes em segundo plano ainda ativos")
+	cmd.Flags().BoolVar(&relatorioValido, "relatorio-valido", false, "indica que o relatório válido já está disponível")
+	cmd.Flags().StringVar(&fimTestes, "fim-testes", "", "instante de término dos testes em background (RFC 3339)")
+	cmd.Flags().IntVar(&maxTentativas, "max-tentativas", central.MaxTentativasRetomadaPadrao, "limite máximo de tentativas na rodada")
+	return cmd
+}
+
+func (a *App) usRetomadaAtualizarCmd() *cobra.Command {
+	var chave, status, impedimento string
+	cmd := &cobra.Command{
+		Use:   "atualizar <ref>",
+		Short: "Atualiza o desfecho de uma tentativa de retomada",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, st, coord, ref, err := a.preparar(cmd, args[0])
+			if err != nil {
+				return err
+			}
+			u := central.AtualizacaoRetomada{Chave: chave, Status: status}
+			if cmd.Flags().Changed("impedimento") {
+				u.Impedimento = &impedimento
+			}
+			res, err := st.AtualizarRetomada(ctx, coord, ref, u)
+			if err != nil {
+				return err
+			}
+			return a.emit(res, func(w io.Writer) error {
+				_, err := fmt.Fprintf(w, "%s c%d r%d retomada chave=%s status=%s\n", res.US, res.Ciclo, res.Rodada, q(res.Chave), res.Status)
+				return err
+			})
+		},
+	}
+	cmd.Flags().StringVar(&chave, "chave", "", "chave da retomada (obrigatória)")
+	cmd.Flags().StringVar(&status, "status", "", "novo status: enviada, concluida, impedida, cancelada ou evitada_relatorio")
+	cmd.Flags().StringVar(&impedimento, "impedimento", "", "motivo do impedimento quando status=impedida")
+	return cmd
+}
+
+func (a *App) usRetomadaListarCmd() *cobra.Command {
+	var onda int64
+	var ciclo, rodada int
+	cmd := &cobra.Command{
+		Use:   "listar [<ref>]",
+		Short: "Lista tentativas de retomada registradas",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			st, err := a.store(ctx)
+			if err != nil {
+				return err
+			}
+			f := central.FiltroRetomadas{OndaID: onda, Ciclo: ciclo, Rodada: rodada}
+			var coord *central.Coordenador
+			if len(args) == 1 {
+				ref, err := refs.ParseUS(args[0])
+				if err != nil {
+					return usoDe(err)
+				}
+				f.US = &ref
+				if coord, err = a.coordOpcional(ctx, st); err != nil {
+					return err
+				}
+			}
+			lista, err := st.ListarRetomadas(ctx, coord, f)
+			if err != nil {
+				return err
+			}
+			return a.emit(lista, func(w io.Writer) error {
+				if len(lista) == 0 {
+					_, err := fmt.Fprintln(w, "nenhuma retomada registrada")
+					return err
+				}
+				for _, r := range lista {
+					if _, err := fmt.Fprintf(w, "%s c%d r%d #%d [%s] %s chave=%s\n", r.US, r.Ciclo, r.Rodada, r.Tentativa, r.Modo, r.Status, q(r.Chave)); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		},
+	}
+	cmd.Flags().Int64Var(&onda, "onda", 0, "filtra pelo id da onda")
+	cmd.Flags().IntVar(&ciclo, "ciclo", 0, "filtra pelo ciclo")
+	cmd.Flags().IntVar(&rodada, "rodada", 0, "filtra pela rodada")
+	return cmd
+}

@@ -97,6 +97,13 @@ var titulosDoDiario = map[string]string{
 	"us.despacho_validado":    "Contrato de despacho validado",
 	"us.despacho_conferido":   "Identidade e modelo conferidos",
 	"us.despacho_divergencia": "Divergência de identidade ou modelo",
+	"us.retomada_solicitada":  "Retomada de sessão autorizada",
+	"us.retomada_atualizada":  "Retomada de sessão atualizada",
+	"us.retomada_impedida":    "Retomada de sessão impedida",
+	"us.achado":               "Achado de revisão registrado",
+	"us.pr_aprovada":          "PR aprovada no SHA",
+	"us.classe_escalada":      "Classe de defeitos escalada para decisão",
+	"us.classe_decisao":       "Decisão de classe de defeitos atualizada",
 }
 
 // vistaEvento monta o evento legível a partir do tipo e do detalhe cru do diário.
