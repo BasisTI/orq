@@ -498,9 +498,11 @@ func (s *Store) AprovarPR(ctx context.Context, coord *Coordenador, ref refs.US, 
 		if a.Versao != nil {
 			novaVersao = *a.Versao
 		}
-		// O3: preserva ordem e histórico imutável em AprovarPR — replay de aprovação de rodada anterior,
-		// versão anterior ou SHA já aprovado anteriormente na mesma rodada (ex.: aaaaaaa -> bbbbbbb -> aaaaaaa)
-		// NUNCA sobrescreve a aprovação vigente mais recente!
+		// O3 R5: preserva ordem e histórico imutável em AprovarPR:
+		// 1) avanço explícito de versão no mesmo SHA (v1 aaaaaaa -> v3 aaaaaaa) atualiza a versão vigente;
+		// 2) replay de rodada/versão/SHA anterior nunca sobrescreve a aprovação vigente;
+		// 3) após invalidação por achado em rodada posterior (ex.: R1 aprovou A, R2 achou B),
+		//    replay de aprovação antiga (R1 A) NÃO restaura a aprovação invalidada!
 		rowEx := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, sha, rodada, versao, modelo, aprovada_em
 			FROM revisao_pr_aprovacao WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?`,
 			alvo.Projeto, alvo.Ref, ciclo, a.PRURL)
@@ -511,10 +513,13 @@ func (s *Store) AprovarPR(ctx context.Context, coord *Coordenador, ref refs.US, 
 			}
 			if a.Rodada == ex.Rodada {
 				if shasIguais(a.SHA, ex.SHA) {
-					out = ex
-					return nil
-				}
-				if a.Versao != nil {
+					if a.Versao != nil && *a.Versao > ex.Versao {
+						novaVersao = *a.Versao
+					} else {
+						out = ex
+						return nil
+					}
+				} else if a.Versao != nil {
 					if *a.Versao <= ex.Versao {
 						out = ex
 						return nil
@@ -553,6 +558,36 @@ func (s *Store) AprovarPR(ctx context.Context, coord *Coordenador, ref refs.US, 
 			}
 		} else if errEx != sql.ErrNoRows {
 			return errEx
+		} else {
+			// Sem aprovação vigente: verifica se este evento é replay de uma aprovação já registrada no
+			// histórico imutável (revisao_pr_aprovacao_hist) que foi invalidada por achado posterior
+			// (ex.: R1 aprovou A, R2 achou B, replay R1 aprovou A -> NÃO restaura a trava invalidada!).
+			var maxRodAch int
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(rodada), 0) FROM revisao_achado
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?`,
+				alvo.Projeto, alvo.Ref, ciclo, a.PRURL).Scan(&maxRodAch); err != nil {
+				return err
+			}
+			var jaNoHist bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+				SELECT 1 FROM revisao_pr_aprovacao_hist
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?
+				  AND (rodada > ? OR (rodada = ? AND versao >= ?))
+			)`, alvo.Projeto, alvo.Ref, ciclo, a.PRURL, a.Rodada, a.Rodada, novaVersao).Scan(&jaNoHist); err != nil {
+				return err
+			}
+			if jaNoHist && maxRodAch > a.Rodada {
+				rowH := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, sha, rodada, versao, modelo, aprovada_em
+					FROM revisao_pr_aprovacao_hist
+					WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?
+					ORDER BY rodada DESC, versao DESC, id DESC LIMIT 1`,
+					alvo.Projeto, alvo.Ref, ciclo, a.PRURL)
+				if hist, errH := scanPRAprovada(rowH.Scan); errH == nil {
+					out = hist
+					return nil
+				}
+				return nil
+			}
 		}
 
 		agora := s.agora()
@@ -1002,19 +1037,21 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 					return err
 				}
 				casaClasse := strings.Contains(corpusLower, strings.ToLower(d.ClasseCausa))
+				// O2 R5: a URL da PR sozinha NUNCA satisfaz o vínculo sem o código da escalada ou a classe alvo!
+				// (Impede que "Redesenhar beta em <URL>" resolva a escalada da classe "alfa".)
+				if !casaEscalada && !casaClasse {
+					return &output.Error{
+						Code:     CodigoPendenciaNaoCorrespondente,
+						Cause:    fmt.Sprintf("pendência %s não menciona o código da escalada %s nem a classe %q", pendChaveNorm, ex.EscaladaCodigo, d.ClasseCausa),
+						Recovery: "abra a pendência citando o código da escalada (" + ex.EscaladaCodigo + ") e a classe " + d.ClasseCausa + " antes de vinculá-la",
+						Exit:     output.ExitConflict,
+					}
+				}
 				if qtdPRsClasse > 1 && !casaEscalada && !casaPR {
 					return &output.Error{
 						Code:     CodigoPendenciaNaoCorrespondente,
 						Cause:    fmt.Sprintf("pendência %s não identifica explicitamente a PR %s nem a escalada %s (há %d PRs com a classe %q)", pendChaveNorm, d.PRURL, ex.EscaladaCodigo, qtdPRsClasse, d.ClasseCausa),
 						Recovery: "cite o código da escalada (" + ex.EscaladaCodigo + ") ou a PR alvo na pendência",
-						Exit:     output.ExitConflict,
-					}
-				}
-				if !casaEscalada && !casaClasse && !casaPR {
-					return &output.Error{
-						Code:     CodigoPendenciaNaoCorrespondente,
-						Cause:    fmt.Sprintf("pendência %s não menciona a escalada %s, a classe %q nem a PR %s", pendChaveNorm, ex.EscaladaCodigo, d.ClasseCausa, d.PRURL),
-						Recovery: "abra a pendência citando o código da escalada, a classe de causa e a PR alvo antes de vinculá-la",
 						Exit:     output.ExitConflict,
 					}
 				}

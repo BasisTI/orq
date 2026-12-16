@@ -19,9 +19,9 @@ func (a *App) usRetomadaCmd() *cobra.Command {
 }
 
 func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
-	var ciclo, rodada, maxTentativas int
+	var ciclo, rodada, maxTentativas, versaoEntrega int
 	var reservaID, geracao int64
-	var chave, papel, modo, motivo, pane, sha, statusPane, fimTestes, provaNaoEnvio, decisaoHumana string
+	var chave, papel, modo, motivo, pane, prURL, sha, statusPane, fimTestes, provaNaoEnvio, decisaoHumana string
 	var backgroundAtivo, relatorioValido, dryRun, reconciliarAnterior, confirmarPreEnvio bool
 	cmd := &cobra.Command{
 		Use:   "solicitar <ref>",
@@ -60,8 +60,14 @@ func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
 			if cmd.Flags().Changed("pane") {
 				p.PaneID = &pane
 			}
+			if cmd.Flags().Changed("pr") {
+				p.PRURL = &prURL
+			}
 			if cmd.Flags().Changed("sha") {
 				p.SHA = &sha
+			}
+			if cmd.Flags().Changed("versao-entrega") {
+				p.VersaoEntrega = &versaoEntrega
 			}
 			if cmd.Flags().Changed("fim-testes") {
 				p.FimTestesEm = &fimTestes
@@ -98,7 +104,9 @@ func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
 	cmd.Flags().Int64Var(&reservaID, "reserva", 0, "id da reserva ativa para revalidação")
 	cmd.Flags().Int64Var(&geracao, "geracao", 0, "geração (fencing) da reserva ativa")
 	cmd.Flags().StringVar(&pane, "pane", "", "pane da sessão (ex.: w1:p31)")
+	cmd.Flags().StringVar(&prURL, "pr", "", "URL da PR/MR vinculada à tentativa ou entrega")
 	cmd.Flags().StringVar(&sha, "sha", "", "SHA esperado da rodada")
+	cmd.Flags().IntVar(&versaoEntrega, "versao-entrega", 0, "versão da entrega registrada (opcional)")
 	cmd.Flags().StringVar(&statusPane, "status-pane", "", "estado observado do pane (working, idle, done, blocked, sumiu, falhou)")
 	cmd.Flags().BoolVar(&backgroundAtivo, "background-ativo", false, "indica processo/testes em segundo plano ainda ativos")
 	cmd.Flags().BoolVar(&relatorioValido, "relatorio-valido", false, "indica que o relatório válido já está disponível")
