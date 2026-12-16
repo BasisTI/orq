@@ -121,7 +121,9 @@ func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
 }
 
 func (a *App) usRetomadaAtualizarCmd() *cobra.Command {
-	var chave, status, impedimento string
+	var chave, status, impedimento, tokenEnvio string
+	var recusaPreEnvio, entregaAntesEnvio bool
+	var versaoEntrega int
 	cmd := &cobra.Command{
 		Use:   "atualizar <ref>",
 		Short: "Atualiza o desfecho de uma tentativa de retomada",
@@ -131,9 +133,20 @@ func (a *App) usRetomadaAtualizarCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			u := central.AtualizacaoRetomada{Chave: chave, Status: status}
+			u := central.AtualizacaoRetomada{
+				Chave:             chave,
+				Status:            status,
+				RecusaPreEnvio:    recusaPreEnvio,
+				EntregaAntesEnvio: entregaAntesEnvio,
+			}
 			if cmd.Flags().Changed("impedimento") {
 				u.Impedimento = &impedimento
+			}
+			if cmd.Flags().Changed("token-envio") {
+				u.TokenEnvio = &tokenEnvio
+			}
+			if cmd.Flags().Changed("versao-entrega") {
+				u.VersaoEntrega = &versaoEntrega
 			}
 			res, err := st.AtualizarRetomada(ctx, coord, ref, u)
 			if err != nil {
@@ -148,6 +161,10 @@ func (a *App) usRetomadaAtualizarCmd() *cobra.Command {
 	cmd.Flags().StringVar(&chave, "chave", "", "chave da retomada (obrigatória)")
 	cmd.Flags().StringVar(&status, "status", "", "novo status: enviada, incerta, concluida, impedida, cancelada ou evitada_relatorio")
 	cmd.Flags().StringVar(&impedimento, "impedimento", "", "motivo do impedimento quando status=impedida")
+	cmd.Flags().StringVar(&tokenEnvio, "token-envio", "", "token exclusivo devolvido por --confirmar-pre-envio (obrigatório a partir de em_envio)")
+	cmd.Flags().BoolVar(&recusaPreEnvio, "recusa-pre-envio", false, "declaração tipada de recusa comprovada anterior à transmissão")
+	cmd.Flags().BoolVar(&entregaAntesEnvio, "entrega-antes-envio", false, "declaração tipada de relatório válido detectado antes do envio")
+	cmd.Flags().IntVar(&versaoEntrega, "versao-entrega", 0, "versão da entrega detectada antes do envio")
 	return cmd
 }
 

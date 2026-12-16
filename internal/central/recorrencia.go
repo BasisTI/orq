@@ -79,18 +79,20 @@ type NovoAchadoRevisao struct {
 
 // PRAprovada registra a aprovação vigente de uma PR específica em um SHA e versão específicos.
 type PRAprovada struct {
-	ID         int64   `json:"id"`
-	Projeto    string  `json:"projeto"`
-	Ref        int     `json:"ref"`
-	US         string  `json:"us"`
-	OndaID     int64   `json:"onda_id"`
-	Ciclo      int     `json:"ciclo"`
-	PRURL      string  `json:"pr_url"`
-	SHA        string  `json:"sha"`
-	Rodada     int     `json:"rodada"`
-	Versao     int     `json:"versao"`
-	Modelo     *string `json:"modelo,omitempty"`
-	AprovadaEm string  `json:"aprovada_em"`
+	ID             int64   `json:"id"`
+	Projeto        string  `json:"projeto"`
+	Ref            int     `json:"ref"`
+	US             string  `json:"us"`
+	OndaID         int64   `json:"onda_id"`
+	Ciclo          int     `json:"ciclo"`
+	PRURL          string  `json:"pr_url"`
+	SHA            string  `json:"sha"`
+	Rodada         int     `json:"rodada"`
+	Versao         int     `json:"versao"`
+	Modelo         *string `json:"modelo,omitempty"`
+	AprovadaEm     string  `json:"aprovada_em"`
+	Vigente        bool    `json:"vigente"`
+	ReplayIgnorado bool    `json:"replay_ignorado,omitempty"`
 }
 
 // AprovacaoPR são os dados de entrada para AprovarPR.
@@ -294,6 +296,7 @@ func scanPRAprovada(scan func(dest ...any) error) (PRAprovada, error) {
 		return PRAprovada{}, err
 	}
 	p.US = refs.US{Projeto: p.Projeto, Ref: p.Ref}.Chave()
+	p.Vigente = true
 	return p, nil
 }
 
@@ -508,6 +511,7 @@ func (s *Store) AprovarPR(ctx context.Context, coord *Coordenador, ref refs.US, 
 			alvo.Projeto, alvo.Ref, ciclo, a.PRURL)
 		if ex, errEx := scanPRAprovada(rowEx.Scan); errEx == nil {
 			if a.Rodada < ex.Rodada {
+				ex.ReplayIgnorado = true
 				out = ex
 				return nil
 			}
@@ -521,6 +525,7 @@ func (s *Store) AprovarPR(ctx context.Context, coord *Coordenador, ref refs.US, 
 					}
 				} else if a.Versao != nil {
 					if *a.Versao <= ex.Versao {
+						ex.ReplayIgnorado = true
 						out = ex
 						return nil
 					}
@@ -550,6 +555,7 @@ func (s *Store) AprovarPR(ctx context.Context, coord *Coordenador, ref refs.US, 
 						return errH
 					}
 					if jaVisto {
+						ex.ReplayIgnorado = true
 						out = ex
 						return nil
 					}
@@ -559,30 +565,33 @@ func (s *Store) AprovarPR(ctx context.Context, coord *Coordenador, ref refs.US, 
 		} else if errEx != sql.ErrNoRows {
 			return errEx
 		} else {
-			// Sem aprovação vigente: verifica se este evento é replay de uma aprovação já registrada no
-			// histórico imutável (revisao_pr_aprovacao_hist) que foi invalidada por achado posterior
-			// (ex.: R1 aprovou A, R2 achou B, replay R1 aprovou A -> NÃO restaura a trava invalidada!).
+			// O3 + S7 R6: ordenação primária por RODADA e preservação da invalidação!
+			// Se já existe aprovação histórica nessa rodada (qualquer versão!) ou rodada superior E
+			// um achado em rodada posterior invalidou a aprovação (maxRodAch > a.Rodada), qualquer
+			// aprovação atrasada dessa rodada (mesmo com --versao 2 > 1!) é replay ignorado (Vigente=false)!
 			var maxRodAch int
 			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(rodada), 0) FROM revisao_achado
 				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?`,
 				alvo.Projeto, alvo.Ref, ciclo, a.PRURL).Scan(&maxRodAch); err != nil {
 				return err
 			}
-			var jaNoHist bool
+			var jaTeveAprovRodadaOuSuperior bool
 			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
 				SELECT 1 FROM revisao_pr_aprovacao_hist
 				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?
-				  AND (rodada > ? OR (rodada = ? AND versao >= ?))
-			)`, alvo.Projeto, alvo.Ref, ciclo, a.PRURL, a.Rodada, a.Rodada, novaVersao).Scan(&jaNoHist); err != nil {
+				  AND rodada >= ?
+			)`, alvo.Projeto, alvo.Ref, ciclo, a.PRURL, a.Rodada).Scan(&jaTeveAprovRodadaOuSuperior); err != nil {
 				return err
 			}
-			if jaNoHist && maxRodAch > a.Rodada {
+			if jaTeveAprovRodadaOuSuperior && maxRodAch > a.Rodada {
 				rowH := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, sha, rodada, versao, modelo, aprovada_em
 					FROM revisao_pr_aprovacao_hist
 					WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?
 					ORDER BY rodada DESC, versao DESC, id DESC LIMIT 1`,
 					alvo.Projeto, alvo.Ref, ciclo, a.PRURL)
 				if hist, errH := scanPRAprovada(rowH.Scan); errH == nil {
+					hist.Vigente = false
+					hist.ReplayIgnorado = true
 					out = hist
 					return nil
 				}
@@ -1036,7 +1045,8 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 					alvo.Projeto, alvo.Ref, ciclo, d.ClasseCausa).Scan(&qtdPRsClasse); err != nil {
 					return err
 				}
-				casaClasse := strings.Contains(corpusLower, strings.ToLower(d.ClasseCausa))
+				// O2 R6: identificador exato da classe (com fronteiras de palavra — "alfa" NÃO casa "alfabeto"!).
+				casaClasse := contemIdentificadorExato(corpus, d.ClasseCausa)
 				// O2 R5: a URL da PR sozinha NUNCA satisfaz o vínculo sem o código da escalada ou a classe alvo!
 				// (Impede que "Redesenhar beta em <URL>" resolva a escalada da classe "alfa".)
 				if !casaEscalada && !casaClasse {

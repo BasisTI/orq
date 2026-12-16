@@ -28,7 +28,10 @@ CREATE TABLE retomada_tentativa (
   pane_id        TEXT COLLATE "C",
   pr_url         TEXT COLLATE "C",
   sha            TEXT COLLATE "C",
+  versao_entrega BIGINT,
   coordenador    TEXT COLLATE "C",
+  token_envio    TEXT COLLATE "C",
+  pendencia_reconciliacao_numero BIGINT,
   max_tentativas BIGINT NOT NULL DEFAULT 2 CHECK (max_tentativas >= 1),
   status         TEXT COLLATE "C" NOT NULL CHECK (status IN ('autorizada', 'em_envio', 'enviada', 'incerta', 'concluida', 'impedida', 'cancelada', 'evitada_relatorio')),
   impedimento    TEXT COLLATE "C",
@@ -43,6 +46,10 @@ CREATE TABLE retomada_tentativa (
 CREATE UNIQUE INDEX retomada_tentativa_ativa_unica
   ON retomada_tentativa(projeto, ref, ciclo, rodada)
   WHERE status IN ('autorizada', 'em_envio', 'enviada', 'incerta') AND concluida_em IS NULL;
+
+CREATE UNIQUE INDEX retomada_tentativa_decisao_unica
+  ON retomada_tentativa(projeto, ref, pendencia_reconciliacao_numero)
+  WHERE pendencia_reconciliacao_numero IS NOT NULL;
 
 CREATE INDEX retomada_tentativa_onda ON retomada_tentativa(onda_id);
 CREATE INDEX retomada_tentativa_us_ciclo ON retomada_tentativa(projeto, ref, ciclo, rodada);

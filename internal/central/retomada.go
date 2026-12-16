@@ -2,8 +2,11 @@ package central
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -64,7 +67,9 @@ type RetomadaTentativa struct {
 	PaneID        *string `json:"pane_id,omitempty"`
 	PRURL         *string `json:"pr_url,omitempty"`
 	SHA           *string `json:"sha,omitempty"`
+	VersaoEntrega *int    `json:"versao_entrega,omitempty"`
 	Coordenador   *string `json:"coordenador,omitempty"`
+	TokenEnvio    *string `json:"token_envio,omitempty"`
 	MaxTentativas int     `json:"max_tentativas"`
 	Status        string  `json:"status"`
 	Impedimento   *string `json:"impedimento,omitempty"`
@@ -113,9 +118,13 @@ type ResultadoRetomada struct {
 
 // AtualizacaoRetomada altera o estado de uma retomada após tentativa de envio ou conclusão.
 type AtualizacaoRetomada struct {
-	Chave       string  `json:"chave"`
-	Status      string  `json:"status"`
-	Impedimento *string `json:"impedimento,omitempty"`
+	Chave             string  `json:"chave"`
+	Status            string  `json:"status"`
+	Impedimento       *string `json:"impedimento,omitempty"`
+	TokenEnvio        *string `json:"token_envio,omitempty"`
+	RecusaPreEnvio    bool    `json:"recusa_pre_envio,omitempty"`
+	EntregaAntesEnvio bool    `json:"entrega_antes_envio,omitempty"`
+	VersaoEntrega     *int    `json:"versao_entrega,omitempty"`
 }
 
 // FiltroRetomadas restringe a listagem de retomadas.
@@ -212,7 +221,7 @@ func scanRetomada(scan func(dest ...any) error) (RetomadaTentativa, error) {
 	if err := scan(
 		&r.ID, &r.Projeto, &r.Ref, &r.OndaID, &r.Ciclo, &r.Rodada, &r.Papel, &r.Tentativa,
 		&r.Chave, &r.Modo, &r.Motivo, &r.ReservaID, &r.Geracao, &r.PaneID, &r.PRURL, &r.SHA,
-		&r.Coordenador, &r.MaxTentativas, &r.Status, &r.Impedimento, &r.FimTestesEm,
+		&r.VersaoEntrega, &r.Coordenador, &r.MaxTentativas, &r.Status, &r.Impedimento, &r.FimTestesEm,
 		&r.CriadaEm, &r.AtualizadaEm, &r.ConcluidaEm,
 	); err != nil {
 		return RetomadaTentativa{}, err
@@ -223,8 +232,25 @@ func scanRetomada(scan func(dest ...any) error) (RetomadaTentativa, error) {
 
 const colsRetomada = `id, projeto, ref, onda_id, ciclo, rodada, papel, tentativa,
 	chave, modo, motivo, reserva_id, geracao, pane_id, pr_url, sha,
-	coordenador, max_tentativas, status, impedimento, fim_testes_em,
+	versao_entrega, coordenador, max_tentativas, status, impedimento, fim_testes_em,
 	criada_em, atualizada_em, concluida_em`
+
+func gerarTokenEnvio() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func contemIdentificadorExato(corpus, alvo string) bool {
+	a := strings.ToLower(strings.TrimSpace(alvo))
+	if a == "" {
+		return false
+	}
+	re := regexp.MustCompile(`(?i)(?:^|[^a-z0-9_.-])` + regexp.QuoteMeta(a) + `(?:$|[^a-z0-9_.-])`)
+	return re.MatchString(corpus)
+}
 
 func lerRetomadaPorChave(ctx context.Context, q querier, projeto string, ref int, chave string) (RetomadaTentativa, bool, error) {
 	row := q.QueryRowContext(ctx, `SELECT `+colsRetomada+` FROM retomada_tentativa WHERE projeto = ? AND ref = ? AND chave = ?`, projeto, ref, chave)
@@ -421,8 +447,9 @@ func respostaHumanaAutorizaReenvio(resp string) bool {
 		return false
 	}
 	negativos := []string{
-		"não", "nao", "recus", "cancel", "manter", "aguard", "parar", "interromp",
-		"abort", "bloque", "veto", "nunca", "jamais", "negar", "negad", "sem reenvio",
+		"não", "nao", "proib", "recus", "cancel", "manter", "aguard", "parar", "interromp",
+		"abort", "bloque", "veto", "nunca", "jamais", "negar", "negad", "imped", "contra",
+		"indevid", "desist", "sem reenvio",
 	}
 	for _, neg := range negativos {
 		if strings.Contains(s, neg) {
@@ -446,8 +473,15 @@ func entregaCorrespondeTentativa(ativa RetomadaTentativa, p PedidoRetomada) bool
 			return false
 		}
 	}
-	if ativa.SHA != nil && *ativa.SHA != "" && p.SHA != nil && *p.SHA != "" {
-		if !shasIguais(*ativa.SHA, *p.SHA) {
+	// O10 R6: se a tentativa congelou SHA, a entrega DEVE informar SHA compatível (nunca aceita SHA vazio!).
+	if ativa.SHA != nil && *ativa.SHA != "" {
+		if p.SHA == nil || *p.SHA == "" || !shasIguais(*ativa.SHA, *p.SHA) {
+			return false
+		}
+	}
+	// O10 R6: se a tentativa congelou versao_entrega, a entrega DEVE ter versao_entrega >= tentativa!
+	if ativa.VersaoEntrega != nil && *ativa.VersaoEntrega > 0 {
+		if p.VersaoEntrega == nil || *p.VersaoEntrega < *ativa.VersaoEntrega {
 			return false
 		}
 	}
@@ -511,6 +545,11 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "autorizacao_invalida_no_envio"}
 				return nil
 			}
+			// O1 R6: somente o coordenador titular que criou a autorização pode assumir em_envio!
+			if ex.Coordenador != nil && *ex.Coordenador != "" && coordAutor != *ex.Coordenador {
+				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "coordenador_divergente_no_envio"}
+				return nil
+			}
 			var pendAberta int
 			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pendencia WHERE projeto = ? AND ref = ? AND aberta = TRUE AND respondida_em IS NULL`,
 				alvo.Projeto, alvo.Ref).Scan(&pendAberta); err != nil {
@@ -559,17 +598,32 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "pane_mudou_no_envio"}
 				return nil
 			}
-			if p.PRURL != nil {
-				if ex.PRURL == nil || *ex.PRURL != *p.PRURL {
+			// O1 R6: PR e SHA congelados na tentativa são OBRIGATÓRIOS na confirmação pré-envio (omitir falha!).
+			if ex.PRURL != nil && *ex.PRURL != "" {
+				if p.PRURL == nil || *p.PRURL == "" {
+					out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "pr_obrigatoria_no_envio"}
+					return nil
+				}
+				if *ex.PRURL != *p.PRURL {
 					out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "pr_mudou_no_envio"}
 					return nil
 				}
+			} else if p.PRURL != nil {
+				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "pr_mudou_no_envio"}
+				return nil
 			}
-			if p.SHA != nil {
-				if ex.SHA == nil || !shasIguais(*p.SHA, *ex.SHA) {
+			if ex.SHA != nil && *ex.SHA != "" {
+				if p.SHA == nil || *p.SHA == "" {
+					out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "sha_obrigatorio_no_envio"}
+					return nil
+				}
+				if !shasIguais(*p.SHA, *ex.SHA) {
 					out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "sha_mudou_no_envio"}
 					return nil
 				}
+			} else if p.SHA != nil {
+				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "sha_mudou_no_envio"}
+				return nil
 			}
 			papelCheck := ex.Papel
 			if papelCheck == nil {
@@ -596,11 +650,15 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 				out = ResultadoRetomada{Autorizada: true, Acao: "confirmado_pre_envio", BloqueiaApenasUS: true, Retomada: &ex}
 				return nil
 			}
-			// Transição exclusiva autorizada -> em_envio.
+			// Transição exclusiva autorizada -> em_envio com token criptográfico de titularidade (O7 R6).
+			tokEnvio, err := gerarTokenEnvio()
+			if err != nil {
+				return err
+			}
 			resUpd, err := tx.ExecContext(ctx, `UPDATE retomada_tentativa
-				SET status = ?, atualizada_em = ?
+				SET status = ?, token_envio = ?, atualizada_em = ?
 				WHERE id = ? AND status = ? AND concluida_em IS NULL`,
-				StatusRetomadaEmEnvio, agora, ex.ID, StatusRetomadaAutorizada)
+				StatusRetomadaEmEnvio, tokEnvio, agora, ex.ID, StatusRetomadaAutorizada)
 			if err != nil {
 				return err
 			}
@@ -619,6 +677,8 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			}); err != nil {
 				return err
 			}
+			// Token de titularidade devolvido EXCLUSIVAMENTE na resposta desta transição (nunca gravado no diário nem listado!).
+			emEnvio.TokenEnvio = &tokEnvio
 			out = ResultadoRetomada{Autorizada: true, Acao: "confirmado_pre_envio", BloqueiaApenasUS: true, Retomada: &emEnvio}
 			return nil
 		}
@@ -638,10 +698,10 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(tentativa), 0) + 1 FROM retomada_tentativa WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ?`,
 				alvo.Projeto, alvo.Ref, cicloAtual, p.Rodada).Scan(&tent)
 			if _, err := tx.ExecContext(ctx, `INSERT INTO retomada_tentativa
-				(projeto, ref, onda_id, ciclo, rodada, papel, tentativa, chave, modo, motivo, reserva_id, geracao, pane_id, pr_url, sha, coordenador, max_tentativas, status, impedimento, fim_testes_em, criada_em, atualizada_em, concluida_em)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				(projeto, ref, onda_id, ciclo, rodada, papel, tentativa, chave, modo, motivo, reserva_id, geracao, pane_id, pr_url, sha, versao_entrega, coordenador, max_tentativas, status, impedimento, fim_testes_em, criada_em, atualizada_em, concluida_em)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				alvo.Projeto, alvo.Ref, alvo.ondaID, cicloAtual, p.Rodada, papelDespacho, tent, p.Chave, p.Modo, p.Motivo,
-				resIDFK, p.Geracao, p.PaneID, p.PRURL, p.SHA, coordAutor, p.MaxTentativas,
+				resIDFK, p.Geracao, p.PaneID, p.PRURL, p.SHA, p.VersaoEntrega, coordAutor, p.MaxTentativas,
 				StatusRetomadaImpedida, motivoImp, nil, agora, agora, agora); err != nil {
 				return err
 			}
@@ -788,10 +848,10 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(tentativa), 0) + 1 FROM retomada_tentativa WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ?`,
 				alvo.Projeto, alvo.Ref, cicloAtual, p.Rodada).Scan(&tent)
 			if _, err := tx.ExecContext(ctx, `INSERT INTO retomada_tentativa
-				(projeto, ref, onda_id, ciclo, rodada, papel, tentativa, chave, modo, motivo, reserva_id, geracao, pane_id, pr_url, sha, coordenador, max_tentativas, status, fim_testes_em, criada_em, atualizada_em, concluida_em)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				(projeto, ref, onda_id, ciclo, rodada, papel, tentativa, chave, modo, motivo, reserva_id, geracao, pane_id, pr_url, sha, versao_entrega, coordenador, max_tentativas, status, fim_testes_em, criada_em, atualizada_em, concluida_em)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				alvo.Projeto, alvo.Ref, alvo.ondaID, cicloAtual, p.Rodada, papelDespacho, tent, p.Chave, p.Modo, p.Motivo,
-				p.Geracao, p.PaneID, p.PRURL, p.SHA, coordAutor, p.MaxTentativas,
+				p.Geracao, p.PaneID, p.PRURL, p.SHA, p.VersaoEntrega, coordAutor, p.MaxTentativas,
 				StatusRetomadaEvitadaRelatorio, p.FimTestesEm, agora, agora, agora); err != nil {
 				return err
 			}
@@ -911,16 +971,31 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 					if (pRef.US.Projeto != "" && pRef.US.Projeto != alvo.Projeto) || pRef.US.Ref != alvo.Ref {
 						return uso(fmt.Sprintf("pendência %q não pertence à US %s", *p.DecisaoHumana, alvo.Chave()), "informe uma pendência desta US")
 					}
-					var pTipo string
+					var pTipo, pTexto string
 					var pAberta bool
-					var pResp, pRespEm sql.NullString
-					errQ := tx.QueryRowContext(ctx, `SELECT tipo, aberta, resposta, respondida_em FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
-						alvo.Projeto, alvo.Ref, pRef.Numero).Scan(&pTipo, &pAberta, &pResp, &pRespEm)
+					var pDetalhe, pSlug, pResp, pRespEm sql.NullString
+					errQ := tx.QueryRowContext(ctx, `SELECT tipo, texto, detalhe, slug, aberta, resposta, respondida_em FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
+						alvo.Projeto, alvo.Ref, pRef.Numero).Scan(&pTipo, &pTexto, &pDetalhe, &pSlug, &pAberta, &pResp, &pRespEm)
 					if errQ == sql.ErrNoRows {
 						return naoEncontrado(fmt.Sprintf("pendência %s não encontrada na US %s", *p.DecisaoHumana, alvo.Chave()), "")
 					}
 					if errQ != nil {
 						return errQ
+					}
+					// O7 R6: consumo único por pendência de reconciliação (nunca reutiliza a mesma P1 para outra tentativa!).
+					var chUsada string
+					errJa := tx.QueryRowContext(ctx, `SELECT chave FROM retomada_tentativa
+						WHERE projeto = ? AND ref = ? AND pendencia_reconciliacao_numero = ? AND id <> ? LIMIT 1`,
+						alvo.Projeto, alvo.Ref, pRef.Numero, ativa.ID).Scan(&chUsada)
+					if errJa == nil {
+						return &output.Error{
+							Code:     "decisao_ja_consumida",
+							Cause:    fmt.Sprintf("pendência %s já foi consumida na reconciliação da tentativa %q", *p.DecisaoHumana, chUsada),
+							Recovery: "abra e responda uma nova pendência de decisão específica para esta tentativa",
+							Exit:     output.ExitConflict,
+						}
+					} else if errJa != sql.ErrNoRows {
+						return errJa
 					}
 					temResp := pTipo == "decisao" && (pRespEm.Valid && strings.TrimSpace(pRespEm.String) != "" || (!pAberta && pResp.Valid && strings.TrimSpace(pResp.String) != ""))
 					if !temResp {
@@ -931,7 +1006,17 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 							Exit:     output.ExitConflict,
 						}
 					}
-					// O7 R5: resposta humana negativa ("Não reenviar", "cancelar", etc.) NUNCA autoriza!
+					// O7 R6: a pendência DEVE referenciar explicitamente a tentativa (chave) que está sendo reconciliada!
+					corpusPend := pTexto + "\n" + pDetalhe.String + "\n" + pSlug.String
+					if !contemIdentificadorExato(corpusPend, ativa.Chave) {
+						return &output.Error{
+							Code:     CodigoPendenciaNaoCorrespondente,
+							Cause:    fmt.Sprintf("pendência %s não menciona explicitamente a tentativa %q", *p.DecisaoHumana, ativa.Chave),
+							Recovery: "abra a pendência citando a chave da tentativa incerta (" + ativa.Chave + ") antes de reconciliá-la",
+							Exit:     output.ExitConflict,
+						}
+					}
+					// O7 R6: resposta humana negativa/proibitiva ("Não reenviar", "Proibido reenviar", etc.) NUNCA autoriza!
 					if !respostaHumanaAutorizaReenvio(pResp.String) {
 						return &output.Error{
 							Code:     "decisao_humana_negativa",
@@ -946,8 +1031,8 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 							impNota = *ativa.Impedimento + ";" + impNota
 						}
 						if _, err := tx.ExecContext(ctx, `UPDATE retomada_tentativa
-							SET status = ?, impedimento = ?, atualizada_em = ?, concluida_em = ?
-							WHERE id = ?`, StatusRetomadaIncerta, impNota, agora, agora, ativa.ID); err != nil {
+							SET status = ?, impedimento = ?, pendencia_reconciliacao_numero = ?, atualizada_em = ?, concluida_em = ?
+							WHERE id = ?`, StatusRetomadaIncerta, impNota, pRef.Numero, agora, agora, ativa.ID); err != nil {
 							return err
 						}
 					}
@@ -1052,10 +1137,10 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			gerFinal = resGeracaoValida
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO retomada_tentativa
-			(projeto, ref, onda_id, ciclo, rodada, papel, tentativa, chave, modo, motivo, reserva_id, geracao, pane_id, pr_url, sha, coordenador, max_tentativas, status, fim_testes_em, criada_em, atualizada_em)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			(projeto, ref, onda_id, ciclo, rodada, papel, tentativa, chave, modo, motivo, reserva_id, geracao, pane_id, pr_url, sha, versao_entrega, coordenador, max_tentativas, status, fim_testes_em, criada_em, atualizada_em)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			alvo.Projeto, alvo.Ref, alvo.ondaID, cicloAtual, p.Rodada, papelEfetivo, tent, p.Chave, p.Modo, p.Motivo,
-			resIDValido, gerFinal, paneFinal, p.PRURL, p.SHA, coordAutor, p.MaxTentativas,
+			resIDValido, gerFinal, paneFinal, p.PRURL, p.SHA, p.VersaoEntrega, coordAutor, p.MaxTentativas,
 			StatusRetomadaAutorizada, p.FimTestesEm, agora, agora); err != nil {
 			return err
 		}
@@ -1142,16 +1227,56 @@ func (s *Store) AtualizarRetomada(ctx context.Context, coord *Coordenador, ref r
 			}
 		}
 		if ex.Status == StatusRetomadaEmEnvio {
+			// O7 R6: exige token_envio exclusivo do titular (gerado na transição autorizada -> em_envio)
+			// e flags tipadas (RecusaPreEnvio / EntregaAntesEnvio), NUNCA prefixo textual livre!
+			var tokBanco sql.NullString
+			if err := tx.QueryRowContext(ctx, `SELECT token_envio FROM retomada_tentativa WHERE id = ?`, ex.ID).Scan(&tokBanco); err != nil {
+				return err
+			}
+			if tokBanco.Valid && tokBanco.String != "" {
+				if u.TokenEnvio == nil || *u.TokenEnvio != tokBanco.String {
+					return &output.Error{
+						Code:     "token_envio_invalido",
+						Cause:    fmt.Sprintf("retomada %q em status \"em_envio\" só pode ser atualizada pelo titular com --token-envio válido", u.Chave),
+						Recovery: "aguarde o desfecho do titular ou reconcilie após confirmação via decisão humana",
+						Exit:     output.ExitConflict,
+					}
+				}
+			}
 			permitida := u.Status == StatusRetomadaEnviada ||
 				u.Status == StatusRetomadaIncerta ||
-				(u.Status == StatusRetomadaImpedida && u.Impedimento != nil && strings.HasPrefix(*u.Impedimento, "recusa_pre_envio:")) ||
-				(u.Status == StatusRetomadaEvitadaRelatorio && u.Impedimento != nil && *u.Impedimento == "relatorio_antes_do_envio")
+				(u.Status == StatusRetomadaImpedida && u.RecusaPreEnvio) ||
+				(u.Status == StatusRetomadaEvitadaRelatorio && u.EntregaAntesEnvio)
 			if !permitida {
 				return &output.Error{
 					Code:     "transicao_invalida",
-					Cause:    fmt.Sprintf("retomada %q em status \"em_envio\" não pode transitar para %q sem comprovação de recusa pré-envio", u.Chave, u.Status),
-					Recovery: "registre enviada, incerta ou recusa_pre_envio:<motivo>",
+					Cause:    fmt.Sprintf("retomada %q em status \"em_envio\" não pode transitar para %q sem comprovação tipada do titular", u.Chave, u.Status),
+					Recovery: "registre enviada, incerta, --recusa-pre-envio ou --entrega-antes-envio com --token-envio válido",
 					Exit:     output.ExitConflict,
+				}
+			}
+			// O10 R6: entrega na fronteira antes do envio também persiste em entrega_rodada atomicamente!
+			if u.Status == StatusRetomadaEvitadaRelatorio && u.EntregaAntesEnvio {
+				prEnt := ""
+				if ex.PRURL != nil {
+					prEnt = *ex.PRURL
+				}
+				shaEnt := ""
+				if ex.SHA != nil {
+					shaEnt = *ex.SHA
+				}
+				verEnt := 1
+				if u.VersaoEntrega != nil && *u.VersaoEntrega > 0 {
+					verEnt = *u.VersaoEntrega
+				} else if ex.VersaoEntrega != nil && *ex.VersaoEntrega > 0 {
+					verEnt = *ex.VersaoEntrega
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO entrega_rodada
+					(projeto, ref, onda_id, ciclo, rodada, pr_url, sha, versao, coordenador, registrada_em)
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT (projeto, ref, ciclo, rodada, pr_url, sha, versao) DO NOTHING`,
+					alvo.Projeto, alvo.Ref, alvo.ondaID, ex.Ciclo, ex.Rodada, prEnt, shaEnt, verEnt, autor(coord, alvo), s.agora()); err != nil {
+					return err
 				}
 			}
 		}
@@ -1219,7 +1344,7 @@ func (s *Store) ListarRetomadas(ctx context.Context, coord *Coordenador, f Filtr
 		}
 		q := `SELECT rt.id, rt.projeto, rt.ref, rt.onda_id, rt.ciclo, rt.rodada, rt.papel, rt.tentativa,
 			rt.chave, rt.modo, rt.motivo, rt.reserva_id, rt.geracao, rt.pane_id, rt.pr_url, rt.sha,
-			rt.coordenador, rt.max_tentativas, rt.status, rt.impedimento, rt.fim_testes_em,
+			rt.versao_entrega, rt.coordenador, rt.max_tentativas, rt.status, rt.impedimento, rt.fim_testes_em,
 			rt.criada_em, rt.atualizada_em, rt.concluida_em
 			FROM retomada_tentativa rt
 			JOIN onda o ON o.id = rt.onda_id

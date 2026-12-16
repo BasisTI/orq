@@ -55,16 +55,18 @@ func TestRegressaoR5_O7ProvaInsuficienteCancelamentoEDecisaoNegativa(t *testing.
 		t.Fatalf("O7 R5 (corridaprova): texto livre em --prova-nao-envio não pode liberar em_envio, err=%v res=%+v", err, rProvaEmEnvio)
 	}
 
-	// O7 R5 (cancela em em_envio): AtualizarRetomada(cancelada) é recusado!
+	// O7 R5 (cancela em em_envio): AtualizarRetomada(cancelada) é recusado mesmo com token do titular!
 	var oe *output.Error
-	_, errCancEm := st.AtualizarRetomada(ctx, &c, u, AtualizacaoRetomada{Chave: "o7-envio1", Status: StatusRetomadaCancelada})
+	_, errCancEm := st.AtualizarRetomada(ctx, &c, u, AtualizacaoRetomada{
+		Chave: "o7-envio1", Status: StatusRetomadaCancelada, TokenEnvio: pre.Retomada.TokenEnvio,
+	})
 	if !errors.As(errCancEm, &oe) || oe.Code != "transicao_invalida" {
 		t.Fatalf("O7 R5: em_envio -> cancelada deveria falhar com transicao_invalida, veio %v", errCancEm)
 	}
 
-	// Marca como incerta (timeout).
+	// Marca como incerta (timeout) usando token do titular.
 	if _, err := st.AtualizarRetomada(ctx, &c, u, AtualizacaoRetomada{
-		Chave: "o7-envio1", Status: StatusRetomadaIncerta, Impedimento: ponteiro("envio_incerto:timeout"),
+		Chave: "o7-envio1", Status: StatusRetomadaIncerta, Impedimento: ponteiro("envio_incerto:timeout"), TokenEnvio: pre.Retomada.TokenEnvio,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +88,7 @@ func TestRegressaoR5_O7ProvaInsuficienteCancelamentoEDecisaoNegativa(t *testing.
 	}
 
 	// O7 R5 (negada): resposta humana "Não reenviar" NUNCA autoriza!
-	pNeg, err := st.AbrirPendencia(ctx, &c, u, "decisao", "Reenviar?", "w1:p31")
+	pNeg, err := st.AbrirPendencia(ctx, &c, u, "decisao", "Reenviar o7-envio1?", "w1:p31")
 	if err != nil {
 		t.Fatal(err)
 	}
