@@ -113,7 +113,7 @@ func TestRegressaoR6_O7TokenTitularidadeVetoOutraEConsumoUnico(t *testing.T) {
 		t.Fatal(err)
 	}
 	pSimRef, _ := refs.ParsePend(pSim.Chave)
-	if _, err := st.ResponderPendencia(ctx, &c, pSimRef, Resposta{Texto: "Sim", Por: "chat"}); err != nil {
+	if err := responderOpcaoCatalogo(st, &c, pSimRef, AcaoAutorizarReenvio, "Autorizar novo envio"); err != nil {
 		t.Fatal(err)
 	}
 	r2, err := st.SolicitarRetomada(ctx, &c, u, PedidoRetomada{

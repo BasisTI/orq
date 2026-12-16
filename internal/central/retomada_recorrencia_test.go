@@ -196,12 +196,13 @@ func TestRetomadaIdempotenteConcorrenciaReinicioEImpedimentos(t *testing.T) {
 	resultados := make([]ResultadoRetomada, 2)
 	erros := make([]error, 2)
 	fimTestes := baseT.Add(-30 * time.Second).Format(time.RFC3339)
-	for i, co := range []*Coordenador{&c1, &c2} {
+	// O1 R12: só o titular da reserva cria tentativa; a disputa é entre dois processos do mesmo titular.
+	for i, sufixo := range []string{"a", "b"} {
 		wg.Add(1)
-		go func(idx int, coord *Coordenador) {
+		go func(idx int, coord *Coordenador, sufixo string) {
 			defer wg.Done()
 			resultados[idx], erros[idx] = st.SolicitarRetomada(ctx, coord, u145, PedidoRetomada{
-				Chave:         "c1-r1-conc-" + coord.Nome,
+				Chave:         "c1-r1-conc-" + sufixo,
 				Rodada:        1,
 				ReservaID:     ponteiro(resv.ID),
 				Geracao:       ponteiro(resv.Geracao),
@@ -210,7 +211,7 @@ func TestRetomadaIdempotenteConcorrenciaReinicioEImpedimentos(t *testing.T) {
 				FimTestesEm:   ponteiro(fimTestes),
 				MaxTentativas: 2,
 			})
-		}(i, co)
+		}(i, &c1, sufixo)
 	}
 	wg.Wait()
 	for i, e := range erros {
@@ -222,13 +223,10 @@ func TestRetomadaIdempotenteConcorrenciaReinicioEImpedimentos(t *testing.T) {
 	var chaveVencedora string
 	coordVencedor := &c1
 	coordPerdedor := &c2
-	coords := []*Coordenador{&c1, &c2}
-	for i, r := range resultados {
+	for _, r := range resultados {
 		if r.Autorizada {
 			autorizadas++
 			chaveVencedora = r.Retomada.Chave
-			coordVencedor = coords[i]
-			coordPerdedor = coords[1-i]
 		}
 		if r.Duplicada && r.Acao == "ja_em_andamento" {
 			duplicadas++
@@ -236,6 +234,13 @@ func TestRetomadaIdempotenteConcorrenciaReinicioEImpedimentos(t *testing.T) {
 	}
 	if autorizadas != 1 || duplicadas != 1 {
 		t.Fatalf("esperava 1 autorizada e 1 duplicada, veio aut=%d dup=%d (%+v)", autorizadas, duplicadas, resultados)
+	}
+	// O1 R12: outro coordenador nem chega a disputar: a Central recusa por titularidade sem gravar nada.
+	if _, err := st.SolicitarRetomada(ctx, &c2, u145, PedidoRetomada{
+		Chave: "c1-r1-conc-c2", Rodada: 1, ReservaID: ponteiro(resv.ID), Geracao: ponteiro(resv.Geracao),
+		PaneID: ponteiro("w1:p31"), StatusPane: "done", MaxTentativas: 2,
+	}); codigoErro(err) != "coordenador_divergente" {
+		t.Fatalf("O1 R12: outro coordenador deveria receber coordenador_divergente, veio %v", err)
 	}
 
 	// O1 R7: outro coordenador (perdedor) NÃO pode atualizar a tentativa do titular!
@@ -434,7 +439,7 @@ func TestRecorrenciaO2O3EscaladaIntercaladaEReplayPreservaAprovacao(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.ResponderPendencia(ctx, &c, pRef, Resposta{Texto: "Sim, autorizo redesenhar o agregador", Por: "chat"}); err != nil {
+	if err := responderOpcaoCatalogo(st, &c, pRef, AcaoResolverEpisodio, "Redesenhar agora"); err != nil {
 		t.Fatal(err)
 	}
 	decRes, err := st.RegistrarDecisaoClasse(ctx, &c, u, DecisaoClasse{

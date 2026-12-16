@@ -107,7 +107,7 @@ func TestR9ContratoO1O2O7O10ES9(t *testing.T) {
 		t.Fatal(err)
 	}
 	pSimRef, _ := refs.ParsePend(pSim.Chave)
-	_, _ = st.ResponderPendencia(ctx, &c1, pSimRef, Resposta{Texto: "Sim", Por: "chat"})
+	_ = responderOpcaoCatalogo(st, &c1, pSimRef, AcaoAutorizarReenvio, "Autorizar novo envio")
 	_, _ = st.ResolverPendencia(ctx, &c1, pSimRef, "")
 	if _, err := st.SolicitarRetomada(ctx, &c2, u145, PedidoRetomada{
 		Chave: "r9-outro-dec", Rodada: 1, Modo: ModoRetomadaManual,

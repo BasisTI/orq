@@ -185,14 +185,12 @@ func TestIntegracaoS8S9IntervencaoEReconciliacaoP2(t *testing.T) {
 		"--token-envio", preRes.Retomada.TokenEnvio, "--impedimento", "envio_incerto:timeout")
 
 	// Abre e responde decisão afirmativa específica para s9-inc.
-	pDecOut := mustOK("pend", "add", "orq/145", "--tipo", "decisao", "Reenviar a tentativa s9-inc?")
+	// R12 (O7): a autorização vem da opção tipada do catálogo, importada pelo fluxo de arquivos.
 	var pDec struct {
 		Chave string `json:"chave"`
 	}
-	if err := json.Unmarshal([]byte(pDecOut), &pDec); err != nil {
-		t.Fatalf("parse pDec: %v", err)
-	}
-	mustOK("pend", "responder", pDec.Chave, "Sim")
+	pDec.Chave = importarDecisaoCatalogo(t, baseURL, "orq/145", "Reenviar a tentativa s9-inc?",
+		"Reenviar a tentativa s9-inc depois do tempo esgotado?", "autorizar_reenvio", "Autorizar novo envio")
 	mustOK("pend", "resolver", pDec.Chave)
 
 	// 4a. --dry-run explícito NÃO pode persistir reconciliação!

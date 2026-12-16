@@ -205,13 +205,13 @@ func normalizarPRURL(raw string) (string, error) {
 	if raw == "" {
 		return "", uso("--pr obrigatório", "informe a URL completa da PR ou MR")
 	}
-	m, err := refs.ParseMR(raw)
+	// O10 R12: identidade canônica única da PR em todas as leituras e escritas (esquema https, host sem
+	// porta padrão, caixa da forja): http://, :443, BasisTI/basisti, barra final e query são a mesma PR.
+	id, err := refs.IdentidadePR(raw)
 	if err != nil {
 		return "", uso(err.Error(), "informe uma URL válida de PR (GitHub) ou MR (GitLab)")
 	}
-	// O10 R11: canonicaliza caixa segundo a forja (GitHub owner/repo e GitLab grupo/projeto são case-insensitive)
-	// para que BasisTI/orq#76 e basisti/orq#76 compartilhem a mesma identidade em leituras e escritas.
-	return strings.ToLower(m.URL), nil
+	return id, nil
 }
 
 func validarNovoAchado(n *NovoAchadoRevisao) error {
@@ -1156,11 +1156,11 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 					Exit:     output.ExitConflict,
 				}
 			}
-			if !respostaHumanaResolveDecisao(pendResposta, pendRespOpcao, pendOpcoes) {
+			if !respostaHumanaResolveDecisao(pendResposta, pendRespOpcao, pendOpcoes, d.ClasseCausa) {
 				return &output.Error{
 					Code:     "decisao_humana_negativa",
 					Cause:    fmt.Sprintf("resposta humana na pendência %s não é uma decisão afirmativa conclusiva para a escalada %s", pendChaveNorm, ex.EscaladaCodigo),
-					Recovery: "obtenha uma decisão humana afirmativa conclusiva (não negativa, não pergunta e não adiada) antes de resolver a classe",
+					Recovery: "a pessoa precisa escolher uma opção tipada `resolver_episodio` com título do catálogo (ex.: \"Redesenhar a invariante da classe " + d.ClasseCausa + " antes de nova rodada\"); texto livre ou título editado não resolvem",
 					Exit:     output.ExitConflict,
 				}
 			}

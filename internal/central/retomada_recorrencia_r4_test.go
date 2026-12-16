@@ -202,7 +202,7 @@ func TestRegressaoR4_O7TransicaoExclusivaEmEnvioCorridaEPerdaGravacao(t *testing
 		t.Fatal(err)
 	}
 	pRef, _ := refs.ParsePend(pDec.Chave)
-	if _, err := st.ResponderPendencia(ctx, &c, pRef, Resposta{Texto: "Autorizado reenviar", Por: "chat"}); err != nil {
+	if err := responderOpcaoCatalogo(st, &c, pRef, AcaoAutorizarReenvio, "Autorizar novo envio"); err != nil {
 		t.Fatal(err)
 	}
 	r4, err := st.SolicitarRetomada(ctx, &c, u, PedidoRetomada{
@@ -323,7 +323,7 @@ func TestRegressaoR4_O2RespostaCruzadaP1VsP10EO9HistoricoEpisodios(t *testing.T)
 	}
 	agora = agora.Add(10 * time.Minute)
 	pOrqRef, _ := refs.ParsePend(pOrq.Chave)
-	if _, err := st.ResponderPendencia(ctx, &c, pOrqRef, Resposta{Texto: "Sim, autorizo redesenhar para orq#76", Por: "chat"}); err != nil {
+	if err := responderOpcaoCatalogo(st, &c, pOrqRef, AcaoResolverEpisodio, "Redesenhar agora"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -393,7 +393,7 @@ func TestRegressaoR4_O2RespostaCruzadaP1VsP10EO9HistoricoEpisodios(t *testing.T)
 	}
 	agora = agora.Add(12 * time.Minute)
 	pOrq2Ref, _ := refs.ParsePend(pOrq2.Chave)
-	if _, err := st.ResponderPendencia(ctx, &c, pOrq2Ref, Resposta{Texto: "Sim, autorizo redesenhar episodio 2", Por: "chat"}); err != nil {
+	if err := responderOpcaoCatalogo(st, &c, pOrq2Ref, AcaoResolverEpisodio, "Redesenhar agora"); err != nil {
 		t.Fatal(err)
 	}
 	dec2, err := st.RegistrarDecisaoClasse(ctx, &c, u, DecisaoClasse{
@@ -434,7 +434,7 @@ func TestRegressaoR4_O2RespostaCruzadaP1VsP10EO9HistoricoEpisodios(t *testing.T)
 		t.Fatal(err)
 	}
 	p10Ref, _ := refs.ParsePend(p10.Chave)
-	if _, err := st.ResponderPendencia(ctx, &c, p10Ref, Resposta{Texto: "ok beta", Por: "chat"}); err != nil {
+	if err := responderOpcaoCatalogo(st, &c, p10Ref, AcaoResolverEpisodio, "Redesenhar agora"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.RegistrarDecisaoClasse(ctx, &c, u, DecisaoClasse{

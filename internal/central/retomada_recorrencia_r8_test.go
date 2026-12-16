@@ -77,7 +77,8 @@ func TestR8ContratoComumO1O2O3O7O10(t *testing.T) {
 		MaxTentativas:       2,
 		ReconciliarAnterior: true,
 	})
-	if err != nil || rOutro.Autorizada || rOutro.Impedimento != "coordenador_divergente" {
+	// R12: a recusa por titularidade agora é única (erro coordenador_divergente, sem gravar nada).
+	if rOutro.Autorizada || (codigoErro(err) != "coordenador_divergente" && rOutro.Impedimento != "coordenador_divergente") {
 		t.Fatalf("O1 R8: outro coordenador não deveria reconciliar autorizada alheia, err=%v res=%+v", err, rOutro)
 	}
 
@@ -208,7 +209,7 @@ func TestR8ContratoComumO1O2O3O7O10(t *testing.T) {
 		t.Fatal(err)
 	}
 	pBoaRef, _ := refs.ParsePend(pBoa.Chave)
-	_, _ = st.ResponderPendencia(ctx, &c1, pBoaRef, Resposta{Texto: "Sim, autorizo redesenhar", Por: "chat"})
+	_ = responderOpcaoCatalogo(st, &c1, pBoaRef, AcaoResolverEpisodio, "Redesenhar agora")
 	if decOk, err := st.RegistrarDecisaoClasse(ctx, &c1, u145, DecisaoClasse{
 		PRURL: pr1, ClasseCausa: "alfa", PendenciaChave: ponteiro(pBoa.Chave), Resolver: true,
 	}); err != nil || decOk.Status != StatusDecisaoClasseResolvida {

@@ -124,15 +124,24 @@ func TestIntegracaoCLI145RetomadaRecorrenciaMetricas(t *testing.T) {
 		t.Fatalf("parse escalada_codigo: %v (%s)", err, ach3Out)
 	}
 	// O2 R8: cria e responde pendência real citando o código exato da escalada antes de resolver!
-	pendOut := mustOK("pend", "add", "orq/143", "--tipo", "decisao", "Redesenhar classe aceite_indevido_ci ("+ach3.Avaliacao.DecisaoUnica.EscaladaCodigo+")")
+	// R12 (O2): a pessoa escolhe a opção tipada do catálogo; texto livre não resolveria o episódio.
+	pendLivre := mustOK("pend", "add", "orq/143", "--tipo", "decisao", "Redesenhar classe aceite_indevido_ci ("+ach3.Avaliacao.DecisaoUnica.EscaladaCodigo+")")
 	var pend struct {
 		Chave string `json:"chave"`
 	}
-	if err := json.Unmarshal([]byte(pendOut), &pend); err != nil || pend.Chave == "" {
-		t.Fatalf("parse pend: %v (%s)", err, pendOut)
+	if err := json.Unmarshal([]byte(pendLivre), &pend); err != nil || pend.Chave == "" {
+		t.Fatalf("parse pend: %v (%s)", err, pendLivre)
 	}
 	mustOK("pend", "responder", pend.Chave, "Sim, autorizo redesenhar o agregador")
-	mustOK("us", "classe-decisao", "orq/143", "--pr", prOrq, "--classe", "aceite_indevido_ci", "--pendencia", pend.Chave, "--resolver")
+	if code, _, _ := rodarCLI(t, baseURL, "us", "classe-decisao", "orq/143", "--pr", prOrq, "--classe", "aceite_indevido_ci", "--pendencia", pend.Chave, "--resolver"); code == 0 {
+		t.Fatalf("O2 R12: texto livre não deveria resolver o episódio")
+	}
+	mustOK("pend", "resolver", pend.Chave)
+	pendCat := importarDecisaoCatalogo(t, baseURL, "orq/143",
+		"Recorrência da classe aceite_indevido_ci ("+ach3.Avaliacao.DecisaoUnica.EscaladaCodigo+")",
+		"Como prosseguir com a classe aceite_indevido_ci na escalada "+ach3.Avaliacao.DecisaoUnica.EscaladaCodigo+"?",
+		"resolver_episodio", "Redesenhar a invariante da classe aceite_indevido_ci antes de nova rodada")
+	mustOK("us", "classe-decisao", "orq/143", "--pr", prOrq, "--classe", "aceite_indevido_ci", "--pendencia", pendCat, "--resolver")
 
 	mustOK("us", "pr-aprovar", "orq/143", "--rodada", "9", "--pr", prSkills, "--sha", "aaaaaaa1111111")
 	codeRe, _, errRe := rodarCLI(t, baseURL, "us", "achado", "orq/143", "--rodada", "10", "--pr", prSkills, "--classe", "nova", "--severidade", "serio", "--variante", "reabrir", "--sha", "aaaaaaa1111111")

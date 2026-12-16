@@ -111,7 +111,7 @@ func TestRegressaoR5_O7ProvaInsuficienteCancelamentoEDecisaoNegativa(t *testing.
 		t.Fatal(err)
 	}
 	pSimRef, _ := refs.ParsePend(pSim.Chave)
-	if _, err := st.ResponderPendencia(ctx, &c, pSimRef, Resposta{Texto: "Sim, autorizado reenviar", Por: "chat"}); err != nil {
+	if err := responderOpcaoCatalogo(st, &c, pSimRef, AcaoAutorizarReenvio, "Autorizar novo envio"); err != nil {
 		t.Fatal(err)
 	}
 	rSim, err := st.SolicitarRetomada(ctx, &c, u, PedidoRetomada{

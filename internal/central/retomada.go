@@ -308,6 +308,120 @@ func detalheRetomada(r RetomadaTentativa) map[string]any {
 	return d
 }
 
+// despachoVigente é o despacho vigente resolvido pela própria Central (despacho_controle + reserva).
+type despachoVigente struct {
+	ID        int64 // 0 quando a reserva é anterior ao contrato (sem linha em despacho_controle)
+	ReservaID int64
+	Geracao   int64
+	Ciclo     int
+	Rodada    int
+	Papel     string
+	Dono      string
+	SHA       string
+	Pane      string
+}
+
+// conferirDespachoVigenteTx é a regra comum de despacho vigente e titular (US #145, R12: O1 e O12),
+// aplicada do mesmo jeito na criação da tentativa, na confirmação pré-envio e na criação da intervenção
+// P3. A partir da reserva efetiva exige: reserva de agente da própria US, ativa e não vencida; dono da
+// reserva igual ao coordenador que pede (titular); despacho_controle da reserva na mesma geração, no
+// ciclo atual da US e na rodada vigente; e, quando o chamador informa um ID de despacho, que seja
+// exatamente o despacho vigente (nunca o ID da reserva, um ID antigo ou inexistente). Devolve o código
+// do impedimento (vazio quando tudo confere); o chamador não persiste nada para coordenador_divergente.
+func (s *Store) conferirDespachoVigenteTx(
+	ctx context.Context, tx *tx, projeto string, ref int, reservaID int64, despachoInformado *int64, rodada int, titular, agora string,
+) (despachoVigente, string, error) {
+	var dv despachoVigente
+	var rProj, rClasse, rEstado, rVence, rDono string
+	var rRef int
+	var rGer int64
+	err := tx.QueryRowContext(ctx, `SELECT projeto, ref, classe, estado, vence_em, dono, geracao FROM reserva WHERE id = ?`, reservaID).
+		Scan(&rProj, &rRef, &rClasse, &rEstado, &rVence, &rDono, &rGer)
+	if semLinha(err) {
+		return dv, fmt.Sprintf("reserva_nao_encontrada:%d", reservaID), nil
+	}
+	if err != nil {
+		return dv, "", err
+	}
+	dv.ReservaID, dv.Geracao, dv.Dono = reservaID, rGer, rDono
+	if rProj != projeto || rRef != ref {
+		return dv, "reserva_outra_us", nil
+	}
+	if rClasse != ClasseExecutor && rClasse != ClasseRevisor {
+		return dv, "reserva_nao_e_agente:" + rClasse, nil
+	}
+	if titular != "" && rDono != titular {
+		return dv, "coordenador_divergente", nil
+	}
+	if rEstado != ReservaAtiva {
+		return dv, "despacho_nao_vigente:reserva_" + rEstado, nil
+	}
+	if expT, errT := time.Parse(time.RFC3339, rVence); errT == nil {
+		if agoraT, errA := time.Parse(time.RFC3339, agora); errA == nil && !expT.After(agoraT) {
+			return dv, "despacho_nao_vigente:reserva_expirada", nil
+		}
+	}
+	var usCiclo int
+	var usRodada sql.NullInt64
+	var usStatus string
+	if err := tx.QueryRowContext(ctx, `SELECT ciclo, rodada, status FROM us WHERE projeto = ? AND ref = ?`, projeto, ref).
+		Scan(&usCiclo, &usRodada, &usStatus); err != nil {
+		return dv, "", err
+	}
+	if usStatus == "done" || usStatus == "wait" {
+		return dv, "despacho_nao_vigente:us_" + usStatus, nil
+	}
+	if s.ultima < 24 {
+		if despachoInformado != nil {
+			return dv, fmt.Sprintf("despacho_nao_vigente:%d", *despachoInformado), nil
+		}
+		return dv, "", nil
+	}
+	var dGer int64
+	var dSHA string
+	var dPane sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT id, geracao, ciclo, rodada, papel, sha, pane_observado FROM despacho_controle WHERE reserva_id = ?`, reservaID).
+		Scan(&dv.ID, &dGer, &dv.Ciclo, &dv.Rodada, &dv.Papel, &dSHA, &dPane)
+	if semLinha(err) {
+		dv.ID = 0
+		if despachoInformado != nil {
+			return dv, fmt.Sprintf("despacho_nao_vigente:%d", *despachoInformado), nil
+		}
+		return dv, "", nil
+	}
+	if err != nil {
+		return dv, "", err
+	}
+	dv.SHA, dv.Pane = dSHA, dPane.String
+	if despachoInformado != nil && *despachoInformado != dv.ID {
+		return dv, fmt.Sprintf("despacho_divergente:%d!=%d", *despachoInformado, dv.ID), nil
+	}
+	if dGer != rGer {
+		return dv, fmt.Sprintf("despacho_geracao_divergente:%d!=%d", dGer, rGer), nil
+	}
+	if dv.Ciclo != usCiclo {
+		return dv, fmt.Sprintf("despacho_ciclo_divergente:%d!=%d", dv.Ciclo, usCiclo), nil
+	}
+	if usRodada.Valid && int(usRodada.Int64) != dv.Rodada {
+		return dv, fmt.Sprintf("despacho_rodada_nao_vigente:%d!=%d", dv.Rodada, usRodada.Int64), nil
+	}
+	if rodada > 0 && rodada != dv.Rodada {
+		return dv, fmt.Sprintf("rodada_divergente_contrato:%d!=%d", rodada, dv.Rodada), nil
+	}
+	return dv, "", nil
+}
+
+// erroTitularDivergente é a recusa única (criação, confirmação e intervenção) para quem não é o dono
+// da reserva do despacho vigente. Nada é gravado na US de outro coordenador.
+func erroTitularDivergente(reservaID int64, dono, quem string) error {
+	return &output.Error{
+		Code:     "coordenador_divergente",
+		Cause:    fmt.Sprintf("o despacho vigente (reserva %d) pertence ao coordenador %q e não pode ser retomado por %q", reservaID, dono, quem),
+		Recovery: "somente o coordenador titular da reserva do despacho pode criar, confirmar ou registrar intervenção",
+		Exit:     output.ExitConflict,
+	}
+}
+
 // validarReservaAgenteTx verifica a reserva de agente (executor/revisor, nunca build_pesado)
 // associada ao despacho vivo. Quando a US já usou reservas de agente ou --reserva/--geracao foram
 // informados, exige reserva de agente ativa com pane vinculado (nunca faz fallback para us.pane_id
@@ -455,29 +569,12 @@ var (
 	reIncertezaDecisao   = regexp.MustCompile(`(?i)\b(amanh[ãa]|depois|talvez|ainda\s+vou|vou\s+decidir|vou\s+pensar|posso|indecis\w*|d[úu]vid\w*|pendente|aguard\w*|esper\w*|adiar|adiad\w*|posterg\w*|somente\s+se|apenas\s+se|desde\s+que|condicion\w*|caso\s+|se\s+a\s+|se\s+o\s+|se\s+houver|se\s+for|recebimento|recebido|ci[êe]ncia|ciente|anotado|lido|acusar|em\s+aberto|deixar\s+em\s+aberto|reservar\s+a\s+decis[ãa]o|outra\s+reuni[ãa]o|analis\w*|deliber\w*|pr[óo]xim[ao]\s+(?:semana|encontro|reuni[ãa]o|dia|ciclo))\b`)
 	rePerguntaInversa    = regexp.MustCompile(`(?i)\b(manter\s+bloque\w*|deixar\b.*\bbloque\w*|impedir|proibir|bloquear|cancelar|vedar|suspender|encerrar|n[ãa]o\s+reenvi\w*|n[ãa]o\s+retom\w*|descart\w*|registrar\s+no\s+di[áa]rio|arquiv\w*|ignor\w*|adiar|posterg\w*)\b`)
 	rePerguntaReenvioPos = regexp.MustCompile(`(?i)\b(reenvi\w*|retom\w*|novo\s+envio|nova\s+tentativa)\b`)
-	reAfirmReenvioEstrut = regexp.MustCompile(`(?i)^\s*(?:sim|ok|autorizo|autorizado|aprovo|aprovado|reenviar|reenvie|sim,?\s+(?:(?:autorizo|autorizado)(?:\s+(?:o\s+)?reenvi\w*)?|(?:aprovo|aprovado)(?:\s+(?:o\s+)?reenvi\w*)?|reenviar|reenvie|pode\s+reenviar)|(?:autorizo|autorizado|aprovo|aprovado|confirmo|confirmar|autorizar)\s+(?:o\s+)?reenvi\w*|pode\s+reenviar|reenvio\s+autorizado)\s*[.!]?\s*$`)
-	reAfirmReenvioOpcao  = regexp.MustCompile(`(?i)^\s*(?:sim|autoriz\w*|aprov\w*|reenvi\w*|retom\w*|prossegu\w*|liber\w*|ok)\b`)
-	reAfirmDecisaoOpcao  = regexp.MustCompile(`(?i)\b(mudar\s+o\s+desenho|redesenhar|dividir|trocar\s+abordagem|trocar\s+modelo|autoriz\w*|aprov\w*|aceitar|prossegu\w*|seguir|adotar|aplicar|corrigir\s+classe|sim)\b`)
-	reAfirmDecisaoEstrut = regexp.MustCompile(`(?i)^\s*(?:sim|ok(?:\s+[a-z0-9_.-]+)?|autorizo|aprovo|(?:sim,?\s+)?(?:autorizo|aprovo)\s+(?:prosseguir|continuar|redesenhar|o\s+redesenho|a\s+continuidade|a\s+mudan[çc]a|aplicar|seguir)(?:\b.*)?|sim,?\s+(?:autorizo|aprovo|prosseguir|redesenhar)(?:\b.*)?)\s*[.!]?\s*$`)
-	reOpcaoTexto         = regexp.MustCompile(`(?i)^\s*op[çc][ãa]o\s+([0-9]+)(?:\b.*)?$`)
-	rePaneDespachoLegado = regexp.MustCompile(`(?i)(?:despacho(?:_intervencao)?:\s*\S+:r\d+:|pane:\s*)(w[A-Za-z0-9_-]+:p[A-Za-z0-9_-]+)`)
+	// O7 R12: no legado pré-P3 a rodada, a US e o pane do veto vêm SÓ do campo estruturado do despacho
+	// (`Despacho:`/`despacho_intervencao: <us>:r<N>:<pane>`) ou do prefixo fixo do título gerado — nunca
+	// da chave livre ("origem-r1") nem do texto solto.
+	reDespachoLegado = regexp.MustCompile(`(?i)despacho(?:_intervencao)?:\s*([a-z0-9._-]+/[0-9]+):r([0-9]+):(w[A-Za-z0-9_-]+:p[A-Za-z0-9_-]+)`)
+	reTituloLegado   = regexp.MustCompile(`^Intervenção humana para retomada de ([a-z0-9._-]+/[0-9]+) \(R([0-9]+)[,)]`)
 )
-
-func textoRespostaEfetiva(resposta sql.NullString, opcao sql.NullInt64, opcoesJSON sql.NullString) (texto string, ehOpcao bool, tituloOpcao string, acaoOpcao string) {
-	if opcao.Valid {
-		var opPtr *string
-		if opcoesJSON.Valid {
-			s := opcoesJSON.String
-			opPtr = &s
-		}
-		if o, ok := achar(decodificarOpcoes(opPtr), int(opcao.Int64)); ok {
-			return strings.TrimSpace(o.Titulo + " " + o.Descricao), true, strings.TrimSpace(o.Titulo), strings.ToLower(strings.TrimSpace(o.Acao))
-		}
-		// Opção escolhida fora do catálogo de opções da pendência: não presume semântica do número!
-		return "", true, "", ""
-	}
-	return strings.TrimSpace(resposta.String), false, "", ""
-}
 
 func contemNegacaoOuIncerteza(s string) bool {
 	if strings.Contains(s, "?") {
@@ -496,92 +593,22 @@ func perguntaEhDeReenvio(corpus string) bool {
 	return rePerguntaReenvioPos.MatchString(s)
 }
 
+// respostaHumanaAutorizaReenvio (O7 R12): só a opção tipada `autorizar_reenvio` exibida com um título
+// canônico do catálogo autoriza. Texto livre ("Sim") e opção editada nunca autorizam.
 func respostaHumanaAutorizaReenvio(resposta sql.NullString, opcao sql.NullInt64, opcoesJSON sql.NullString) bool {
-	texto, ehOpcao, titulo, acao := textoRespostaEfetiva(resposta, opcao, opcoesJSON)
-	if texto == "" {
-		return false
-	}
-	if ehOpcao {
-		if contemNegacaoOuIncerteza(texto) || titulo == "" || contemNegacaoOuIncerteza(titulo) {
-			return false
-		}
-		// O7 R11: ação tipada e opção exibida têm origem comum — se há ação, precisa ser autorizar_reenvio
-		// E o título exibido precisa confirmar afirmativamente o reenvio (bloqueia "Decidir na próxima semana" com acao forjada).
-		if acao != "" && acao != "autorizar_reenvio" {
-			return false
-		}
-		return reAfirmReenvioOpcao.MatchString(titulo)
-	}
-	if contemNegacaoOuIncerteza(texto) {
-		return false
-	}
-	// O7 R9/R10: exige ação afirmativa estruturada e conclusiva (bloqueia condicionais e opções inexistentes).
-	return reAfirmReenvioEstrut.MatchString(texto)
+	return efeitoPositivoDaEscolha(resposta, opcao, opcoesJSON, "", EfeitoAutorizaReenvio)
 }
 
-func respostaHumanaResolveDecisao(resposta sql.NullString, opcao sql.NullInt64, opcoesJSON sql.NullString) bool {
-	texto, ehOpcao, titulo, acao := textoRespostaEfetiva(resposta, opcao, opcoesJSON)
-	if texto == "" {
-		return false
-	}
-	if ehOpcao {
-		if contemNegacaoOuIncerteza(texto) || titulo == "" || contemNegacaoOuIncerteza(titulo) {
-			return false
-		}
-		// O2 R11: ação tipada e opção exibida precisam ser coerentes (bloqueia "Analisar alternativas",
-		// "Decidir na próxima semana", "Deliberar no próximo encontro", "Discordo de prosseguir" mesmo com acao=resolver_episodio).
-		if acao != "" && acao != "resolver_episodio" {
-			return false
-		}
-		return reAfirmDecisaoOpcao.MatchString(titulo)
-	}
-	if contemNegacaoOuIncerteza(texto) {
-		return false
-	}
-	// O2 R10: se o texto cita "Opção N", EXIGE que a opção N exista no catálogo de opções da pendência!
-	if m := reOpcaoTexto.FindStringSubmatch(texto); len(m) == 2 {
-		num, err := strconv.Atoi(m[1])
-		if err != nil {
-			return false
-		}
-		var opPtr *string
-		if opcoesJSON.Valid {
-			s := opcoesJSON.String
-			opPtr = &s
-		}
-		o, ok := achar(decodificarOpcoes(opPtr), num)
-		if !ok {
-			return false
-		}
-		comb := strings.TrimSpace(o.Titulo + " " + o.Descricao)
-		if contemNegacaoOuIncerteza(comb) || strings.TrimSpace(o.Titulo) == "" {
-			return false
-		}
-		if ac := strings.ToLower(strings.TrimSpace(o.Acao)); ac != "" && ac != "resolver_episodio" {
-			return false
-		}
-		return reAfirmDecisaoOpcao.MatchString(o.Titulo)
-	}
-	// O2 R9/R10: exige ação estruturada afirmativa (bloqueia "Decido adiar...", "Confirmo recebimento", "Opção 99" sem catálogo).
-	return reAfirmDecisaoEstrut.MatchString(texto)
+// respostaHumanaResolveDecisao (O2 R12): só a opção tipada `resolver_episodio` exibida com um título
+// canônico do catálogo (com a classe exata, quando o título a cita) resolve o episódio.
+func respostaHumanaResolveDecisao(resposta sql.NullString, opcao sql.NullInt64, opcoesJSON sql.NullString, classe string) bool {
+	return efeitoPositivoDaEscolha(resposta, opcao, opcoesJSON, classe, EfeitoResolveEpisodio)
 }
 
+// pendenciaEhVetoIntervencao (O7 R12): veto do catálogo veta; escolha inconclusiva também bloqueia.
 func pendenciaEhVetoIntervencao(resp sql.NullString, respOpcao sql.NullInt64, opcoes sql.NullString) bool {
-	tResp, ehOp, _, acao := textoRespostaEfetiva(resp, respOpcao, opcoes)
-	if ehOp {
-		switch acao {
-		case "encerrar_rodada", "vetar_reenvio", "recusar":
-			return true
-		case "adiar", "retomar_manual", "autorizar_reenvio":
-			// Adiar não é veto permanente; retomar_manual/autorizar_reenvio não vetam.
-			return false
-		}
-		if tResp != "" && reNegacaoDecisao.MatchString(tResp) {
-			return true
-		}
-		return false
-	}
-	return tResp != "" && reNegacaoDecisao.MatchString(tResp)
+	veta, _ := efeitoVetoDaEscolha(resp, respOpcao, opcoes)
+	return veta
 }
 
 // despachoVetadoPorIntervencao verifica se existe decisão humana de veto/encerramento de rodada
@@ -589,7 +616,7 @@ func pendenciaEhVetoIntervencao(resp sql.NullString, respOpcao sql.NullInt64, op
 // seguro para registros legados pré-P3 sem colisão de rodada R1/R10 nem de pane na chave).
 func (s *Store) despachoVetadoPorIntervencao(ctx context.Context, tx *tx, projeto string, ref, ciclo, rodada int, despachoID *int64, pane string) (bool, error) {
 	// 1. P3 Opção 1A: vínculo relacional direto em intervencao_despacho (sem parse textual).
-	if s.ultima >= 25 {
+	if s.ultima >= 26 {
 		rows, err := tx.QueryContext(ctx, `SELECT i.despacho_id, i.pane_id, p.resposta, p.resposta_opcao, p.opcoes
 			FROM intervencao_despacho i
 			JOIN pendencia p ON p.projeto = i.projeto AND p.ref = i.ref AND p.numero = i.pendencia_numero
@@ -626,23 +653,27 @@ func (s *Store) despachoVetadoPorIntervencao(ctx context.Context, tx *tx, projet
 	}
 
 	// 2. Legado/migração pré-P3: pendências importadas via arquivo (slug 'intervencao-%')
-	// ainda sem linha em intervencao_despacho. Usa fronteira exata de rodada (R1 != R10)
-	// e extrai o pane exclusivamente do campo Despacho/pane (nunca da chave no título).
-	rowsLeg, err := tx.QueryContext(ctx, `SELECT p.slug, p.texto, p.detalhe, p.resposta, p.resposta_opcao, p.opcoes
+	// ainda sem linha em intervencao_despacho. O escopo (US, rodada, pane) vem só do campo estruturado
+	// do despacho ou do prefixo fixo do título gerado; registro sem escopo reconhecível vale para a US
+	// inteira (leitura conservadora: nenhum veto existente se perde na migração).
+	consultaLeg := `SELECT p.slug, p.texto, p.detalhe, p.resposta, p.resposta_opcao, p.opcoes
 		FROM pendencia p
 		WHERE p.projeto = ? AND p.ref = ? AND p.tipo = 'decisao'
 		  AND p.slug LIKE 'intervencao-%'
+		  AND (p.respondida_em IS NOT NULL OR NOT p.aberta)`
+	if s.ultima >= 26 {
+		consultaLeg += `
 		  AND NOT EXISTS (
 		    SELECT 1 FROM intervencao_despacho i
 		    WHERE i.projeto = p.projeto AND i.ref = p.ref AND i.pendencia_numero = p.numero
-		  )
-		  AND (p.respondida_em IS NOT NULL OR NOT p.aberta)`,
-		projeto, ref)
+		  )`
+	}
+	rowsLeg, err := tx.QueryContext(ctx, consultaLeg, projeto, ref)
 	if err != nil {
 		return false, err
 	}
 	defer rowsLeg.Close()
-	reRodadaExata := regexp.MustCompile(fmt.Sprintf(`(?i)(?:^|[^a-z0-9])(?:r|rodada:\s*r)%d(?:$|[^0-9])`, rodada))
+	usAlvo := refs.US{Projeto: projeto, Ref: ref}.Chave()
 	for rowsLeg.Next() {
 		var slug, texto string
 		var detalhe, resp, opcoes sql.NullString
@@ -650,20 +681,39 @@ func (s *Store) despachoVetadoPorIntervencao(ctx context.Context, tx *tx, projet
 		if err := rowsLeg.Scan(&slug, &texto, &detalhe, &resp, &respOpcao, &opcoes); err != nil {
 			return false, err
 		}
-		comb := slug + "\n" + texto + "\n" + detalhe.String
-		if !reRodadaExata.MatchString(comb) {
+		if !escopoLegadoAlcanca(texto, detalhe.String, usAlvo, rodada, pane) {
 			continue
-		}
-		if pane != "" {
-			if m := rePaneDespachoLegado.FindStringSubmatch(detalhe.String); len(m) == 2 && m[1] != pane {
-				continue
-			}
 		}
 		if pendenciaEhVetoIntervencao(resp, respOpcao, opcoes) {
 			return true, nil
 		}
 	}
 	return false, rowsLeg.Err()
+}
+
+// escopoLegadoAlcanca decide se uma intervenção legada (arquivo pré-P3) alcança a rodada e o pane
+// pedidos. Fonte única: o campo estruturado `despacho_intervencao:`/`Despacho:` (US, rodada e pane) e,
+// na falta dele, o prefixo fixo do título gerado (US e rodada). A chave livre e o texto solto não
+// definem escopo. Sem nenhum campo reconhecível, a intervenção alcança a US inteira.
+func escopoLegadoAlcanca(titulo, detalhe, usAlvo string, rodada int, pane string) bool {
+	if ms := reDespachoLegado.FindAllStringSubmatch(detalhe, -1); len(ms) > 0 {
+		for _, m := range ms {
+			n, err := strconv.Atoi(m[2])
+			if err != nil || !strings.EqualFold(m[1], usAlvo) || n != rodada {
+				continue
+			}
+			if pane != "" && m[3] != pane {
+				continue
+			}
+			return true
+		}
+		return false
+	}
+	if m := reTituloLegado.FindStringSubmatch(strings.TrimSpace(titulo)); len(m) == 3 {
+		n, err := strconv.Atoi(m[2])
+		return err == nil && strings.EqualFold(m[1], usAlvo) && n == rodada
+	}
+	return true
 }
 
 func entregaCorrespondeTentativa(ativa RetomadaTentativa, p PedidoRetomada) bool {
@@ -783,19 +833,8 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 				out = ResultadoRetomada{Autorizada: false, Acao: "aguardar_decisao", BloqueiaApenasUS: true, Impedimento: "decisao_classe_aberta"}
 				return nil
 			}
-			// O7 R10: veto humano em intervenção P2 impede confirmação pré-envio mesmo após reinício!
-			paneVet := ""
-			if ex.PaneID != nil {
-				paneVet = *ex.PaneID
-			} else if p.PaneID != nil {
-				paneVet = *p.PaneID
-			}
-			if vetado, errV := s.despachoVetadoPorIntervencao(ctx, tx, alvo.Projeto, alvo.Ref, ex.Ciclo, ex.Rodada, p.DespachoID, paneVet); errV != nil {
-				return errV
-			} else if vetado {
-				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "retomada_vetada_por_decisao_humana"}
-				return nil
-			}
+			// O7 R12: o veto é conferido mais abaixo, contra o despacho vigente resolvido pela própria Central
+			// (nunca contra o ID informado pelo chamador antes de validá-lo).
 			if statusUS == "done" || statusUS == "wait" {
 				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "us_sem_despacho_ativo"}
 				return nil
@@ -879,6 +918,41 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			}
 			if imp != "" {
 				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: imp}
+				return nil
+			}
+			// O1 R12: mesma regra de despacho vigente e titular da criação, agora na confirmação pré-envio.
+			var despEf *int64
+			if ex.ReservaID != nil {
+				dv, impD, errD := s.conferirDespachoVigenteTx(ctx, tx, alvo.Projeto, alvo.Ref, *ex.ReservaID, p.DespachoID, ex.Rodada, coordAutor, agora)
+				if errD != nil {
+					return errD
+				}
+				if impD == "coordenador_divergente" {
+					return erroTitularDivergente(*ex.ReservaID, dv.Dono, coordAutor)
+				}
+				if impD != "" {
+					out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: impD}
+					return nil
+				}
+				if dv.ID > 0 {
+					id := dv.ID
+					despEf = &id
+				}
+			} else if p.DespachoID != nil {
+				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "despacho_sem_reserva_vigente"}
+				return nil
+			}
+			// O7 R10/R12: veto humano vinculado ao despacho vigente impede a confirmação mesmo após reinício.
+			paneVet := ""
+			if ex.PaneID != nil {
+				paneVet = *ex.PaneID
+			} else if p.PaneID != nil {
+				paneVet = *p.PaneID
+			}
+			if vetado, errV := s.despachoVetadoPorIntervencao(ctx, tx, alvo.Projeto, alvo.Ref, ex.Ciclo, ex.Rodada, despEf, paneVet); errV != nil {
+				return errV
+			} else if vetado {
+				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "retomada_vetada_por_decisao_humana"}
 				return nil
 			}
 			if p.DryRun {
@@ -1194,20 +1268,8 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			out = ResultadoRetomada{Autorizada: false, Acao: "aguardar_decisao", BloqueiaApenasUS: true, Impedimento: "decisao_classe_aberta"}
 			return nil
 		}
-		// O7 R10: veto humano em intervenção P2 vinculada ao despacho impede autorização
-		// mesmo após reinício, transporte restaurado, decisão omitida ou nova chave!
-		paneVet := ""
-		if p.PaneID != nil {
-			paneVet = *p.PaneID
-		} else if paneUS != nil {
-			paneVet = *paneUS
-		}
-		if vetado, errV := s.despachoVetadoPorIntervencao(ctx, tx, alvo.Projeto, alvo.Ref, cicloAtual, p.Rodada, p.DespachoID, paneVet); errV != nil {
-			return errV
-		} else if vetado {
-			out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "retomada_vetada_por_decisao_humana"}
-			return nil
-		}
+		// O7 R12: o veto humano é conferido logo após a validação do despacho vigente (passo 4), contra o
+		// ID resolvido pela Central — mesmo após reinício, transporte restaurado, decisão omitida ou nova chave.
 
 		// 4. Validação estrita do despacho vivo ANTES de gravar telemetria ou autorizar (O1, O4).
 		if statusUS == "done" {
@@ -1243,6 +1305,41 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 		}
 		if impRes != "" {
 			return registrarImpedimento(impRes, resIDValido)
+		}
+		// O1 + O12 R12: regra comum de despacho vigente e titular (mesma da confirmação e da intervenção P3).
+		var despEf *int64
+		if resIDValido != nil {
+			dv, impD, errD := s.conferirDespachoVigenteTx(ctx, tx, alvo.Projeto, alvo.Ref, *resIDValido, p.DespachoID, p.Rodada, coordAutor, agora)
+			if errD != nil {
+				return errD
+			}
+			if impD == "coordenador_divergente" {
+				// Quem não é titular não grava nada na US de outro coordenador.
+				return erroTitularDivergente(*resIDValido, dv.Dono, coordAutor)
+			}
+			if impD != "" {
+				return registrarImpedimento(impD, resIDValido)
+			}
+			if dv.ID > 0 {
+				id := dv.ID
+				despEf = &id
+			}
+		} else if p.DespachoID != nil {
+			return registrarImpedimento("despacho_sem_reserva_vigente", nil)
+		}
+		paneVet := ""
+		if p.PaneID != nil {
+			paneVet = *p.PaneID
+		} else if resPaneValido != nil {
+			paneVet = *resPaneValido
+		} else if paneUS != nil {
+			paneVet = *paneUS
+		}
+		if vetado, errV := s.despachoVetadoPorIntervencao(ctx, tx, alvo.Projeto, alvo.Ref, cicloAtual, p.Rodada, despEf, paneVet); errV != nil {
+			return errV
+		} else if vetado {
+			out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "retomada_vetada_por_decisao_humana"}
+			return nil
 		}
 
 		// 5. Estado inseguro do pane (sumiu, blocked, falhou).
@@ -1793,6 +1890,9 @@ type NovaIntervencaoDespacho struct {
 	USEsperada      *string `json:"us_esperada,omitempty"`
 	RodadaEsperada  *int    `json:"rodada_esperada,omitempty"`
 	ReservaEsperada *int64  `json:"reserva_esperada,omitempty"`
+	// SomenteExistente (S8 R12) consulta e atualiza a sessão vigente de uma intervenção já registrada,
+	// sem nunca criar uma nova (o script usa antes de esperar por pendência aberta).
+	SomenteExistente bool `json:"somente_existente,omitempty"`
 }
 
 // ResultadoIntervencaoDespacho devolve o vínculo canônico da intervenção registrada na Central.
@@ -1806,22 +1906,76 @@ type ResultadoIntervencaoDespacho struct {
 	Rodada          int    `json:"rodada"`
 	PaneID          string `json:"pane_id,omitempty"`
 	SessaoObservada string `json:"sessao_observada,omitempty"`
+	SessaoAbertura  string `json:"sessao_abertura,omitempty"`
 	Coordenador     string `json:"coordenador"`
-	PendenciaNumero int    `json:"pendencia_numero"`
-	PendenciaChave  string `json:"pendencia_chave"`
-	Estado          string `json:"estado"` // aberta | respondida | resolvida
+	PendenciaNumero int    `json:"pendencia_numero,omitempty"`
+	PendenciaChave  string `json:"pendencia_chave,omitempty"`
+	Estado          string `json:"estado"` // aberta | respondida | resolvida | inexistente (só com SomenteExistente)
 	JaExiste        bool   `json:"ja_existe"`
 	Vetada          bool   `json:"vetada"`
 	AcaoEscolhida   string `json:"acao_escolhida,omitempty"`
+	// Vigente diz se o despacho ainda é o vigente da US (reserva ativa, mesma geração, ciclo e rodada).
+	Vigente bool `json:"vigente"`
+	// ImpedimentoVigencia explica por que o despacho deixou de ser vigente.
+	ImpedimentoVigencia string `json:"impedimento_vigencia,omitempty"`
+	// SessaoAtualizada diz que esta chamada gravou a sessão vigente no vínculo e na pendência.
+	SessaoAtualizada bool `json:"sessao_atualizada"`
+}
+
+func rotuloOuPadrao(v, padrao string) string {
+	if strings.TrimSpace(v) == "" {
+		return padrao
+	}
+	return strings.TrimSpace(v)
+}
+
+// detalheIntervencao monta o texto da pendência de intervenção. A sessão exibida é sempre a vigente
+// registrada no vínculo; a da abertura aparece separada, como evidência histórica (S8 R12).
+func detalheIntervencao(us string, dID, resvID, geracao int64, ciclo, rodada int, papel, pane, sessaoVigente, sessaoAbertura, motivo, relatorio, sha string) string {
+	paneLabel := rotuloOuPadrao(pane, "desconhecido")
+	sessaoLabel := rotuloOuPadrao(sessaoVigente, "ausente")
+	historico := ""
+	if a := strings.TrimSpace(sessaoAbertura); a != "" && a != strings.TrimSpace(sessaoVigente) {
+		historico = fmt.Sprintf(" (na abertura da intervenção: %s)", a)
+	}
+	return fmt.Sprintf("## Contexto\nA US %s (despacho %d, reserva %d, geração %d, ciclo %d, rodada R%d, papel %s, pane %s, sessão observada vigente %s%s) teve o envio automático suspenso conforme P2 Opção 1 (%s).\n\n## Pergunta\nComo prosseguir com o despacho %d no pane %s?\n\n## Recomendação\nOpção 1. Validar manualmente a sessão vigente no pane %s antes de acionar o worker, preservando P1 Opção 1A e P2 Opção 1.\n\n## O que fica bloqueado\nApenas o envio automático do despacho %d na US %s. Demais US, detecção e reconciliação seguem normalmente.\n\n## Evidências\n- Despacho ID: %d (reserva %d, geração %d)\n- US: %s, ciclo: %d, rodada: R%d\n- Pane: %s, sessão observada vigente: %s%s\n- Motivo P2: %s\n- Relatório esperado: %s (SHA: %s)\n",
+		us, dID, resvID, geracao, ciclo, rodada, papel, paneLabel, sessaoLabel, historico, motivo,
+		dID, paneLabel, paneLabel, dID, us,
+		dID, resvID, geracao, us, ciclo, rodada, paneLabel, sessaoLabel, historico, motivo,
+		rotuloOuPadrao(relatorio, "não informado"), rotuloOuPadrao(sha, "não informado"))
+}
+
+// opcoesIntervencao são as opções da intervenção P3, com títulos e ações do catálogo controlado.
+func opcoesIntervencao(pane string) []Opcao {
+	return []Opcao{
+		{
+			ID:          1,
+			Titulo:      "Confirmar sessão e retomar manualmente",
+			Descricao:   fmt.Sprintf("Validar a sessão vigente no pane %s e acionar o worker manualmente.", rotuloOuPadrao(pane, "desconhecido")),
+			Recomendada: true,
+			Acao:        AcaoRetomarManual,
+		},
+		{
+			ID:        2,
+			Titulo:    "Não retomar e encerrar a rodada",
+			Descricao: "Manter a retomada suspensa e vetar novos envios automáticos nesta rodada.",
+			Acao:      AcaoEncerrarRodada,
+		},
+	}
 }
 
 // RegistrarIntervencaoDespacho implementa TG-145#P3 Opção 1A: cria ou retorna de forma
 // transacional e idempotente a intervenção humana vinculada ao despacho_controle.id.
+//
+// R12: a criação de um vínculo novo exige o despacho vigente (O12, mesma regra da criação e da
+// confirmação da tentativa); a consulta de um vínculo existente continua possível depois de
+// encerrado. Enquanto a pendência está aberta e o despacho é vigente, a sessão observada mais
+// recente é gravada no vínculo E no texto da pendência, com evento no diário (S8).
 func (s *Store) RegistrarIntervencaoDespacho(ctx context.Context, coord *Coordenador, p NovaIntervencaoDespacho) (ResultadoIntervencaoDespacho, error) {
-	if s.ultima < 25 {
+	if s.ultima < 26 {
 		return ResultadoIntervencaoDespacho{}, &output.Error{
 			Code:     "schema_desatualizado",
-			Cause:    "o banco ainda não tem as tabelas de retomada/intervenção (schema 25)",
+			Cause:    "o banco ainda não tem a tabela de intervenção por despacho (schema 26)",
 			Recovery: "atualize o orq servidor antes de registrar intervenções por despacho",
 			Exit:     output.ExitConflict,
 		}
@@ -1833,9 +1987,22 @@ func (s *Store) RegistrarIntervencaoDespacho(ctx context.Context, coord *Coorden
 	if motivo == "" {
 		motivo = "transporte_sem_garantia_sessao"
 	}
+	if len(motivo) > 200 || temControle(motivo) || !utf8.ValidString(motivo) {
+		return ResultadoIntervencaoDespacho{}, uso("--motivo inválido (até 200 bytes, sem caractere de controle)", "")
+	}
+	var err error
+	if p.SessaoObservada, err = normalizarTextoCurto("--sessao", p.SessaoObservada, 128); err != nil {
+		return ResultadoIntervencaoDespacho{}, err
+	}
+	if p.PaneObservado, err = normalizarTextoCurto("--pane", p.PaneObservado, 128); err != nil {
+		return ResultadoIntervencaoDespacho{}, err
+	}
+	if p.Relatorio, err = normalizarTextoCurto("--relatorio", p.Relatorio, 400); err != nil {
+		return ResultadoIntervencaoDespacho{}, err
+	}
 
 	var out ResultadoIntervencaoDespacho
-	err := s.escrever(ctx, func(tx *tx) error {
+	err = s.escrever(ctx, func(tx *tx) error {
 		var dID, resvID, geracao, ondaID int64
 		var projeto, papel string
 		var ref, ciclo, rodada int
@@ -1937,25 +2104,54 @@ func (s *Store) RegistrarIntervencaoDespacho(ctx context.Context, coord *Coorden
 			}
 		}
 
+		agora := s.agora()
+		// O12 R12: vigência pela regra comum (reserva ativa, mesma geração, ciclo e rodada da US).
+		_, impVig, err := s.conferirDespachoVigenteTx(ctx, tx, projeto, ref, resvID, &dID, 0, titular, agora)
+		if err != nil {
+			return err
+		}
+		vigente := impVig == ""
+
 		paneEf := ""
 		if dPane.Valid && strings.TrimSpace(dPane.String) != "" {
 			paneEf = strings.TrimSpace(dPane.String)
-		} else if p.PaneObservado != nil && strings.TrimSpace(*p.PaneObservado) != "" {
-			paneEf = strings.TrimSpace(*p.PaneObservado)
+		} else if p.PaneObservado != nil {
+			paneEf = *p.PaneObservado
 		}
 		sessaoEf := ""
 		if p.SessaoObservada != nil {
-			sessaoEf = strings.TrimSpace(*p.SessaoObservada)
+			sessaoEf = *p.SessaoObservada
+		}
+		relEf := ""
+		if p.Relatorio != nil {
+			relEf = *p.Relatorio
+		}
+		shaLabel := dSHA.String
+		if p.SHA != nil && strings.TrimSpace(*p.SHA) != "" {
+			shaLabel = strings.TrimSpace(*p.SHA)
+		}
+
+		base := ResultadoIntervencaoDespacho{
+			DespachoID:          dID,
+			ReservaID:           resvID,
+			Geracao:             geracao,
+			OndaID:              ondaID,
+			US:                  usAlvoRef.Chave(),
+			Ciclo:               ciclo,
+			Rodada:              rodada,
+			Coordenador:         titular,
+			Vigente:             vigente,
+			ImpedimentoVigencia: impVig,
 		}
 
 		// Idempotência transacional: se já existe intervenção para este despacho_id,
 		// devolve o mesmo identificador preservando a resposta humana já registrada!
 		var exNum int
-		var exChave string
-		var exPane, exSessao sql.NullString
-		errEx := tx.QueryRowContext(ctx, `SELECT pendencia_numero, pendencia_chave, pane_id, sessao_observada
+		var exChave, exMotivo string
+		var exPane, exSessao, exSessaoAbertura, exRelatorio sql.NullString
+		errEx := tx.QueryRowContext(ctx, `SELECT pendencia_numero, pendencia_chave, pane_id, sessao_observada, sessao_abertura, relatorio, motivo
 			FROM intervencao_despacho WHERE despacho_id = ?`, dID).
-			Scan(&exNum, &exChave, &exPane, &exSessao)
+			Scan(&exNum, &exChave, &exPane, &exSessao, &exSessaoAbertura, &exRelatorio, &exMotivo)
 		if errEx == nil {
 			var aberta bool
 			var respEm, resEm, resp, opcoes sql.NullString
@@ -1971,50 +2167,84 @@ func (s *Store) RegistrarIntervencaoDespacho(ctx context.Context, coord *Coorden
 			} else if respEm.Valid {
 				estado = "respondida"
 			}
-			// Se a pendência segue aberta e sem resposta, atualiza pane/sessão observada mais recente.
-			if estado == "aberta" && (sessaoEf != "" || paneEf != "") {
-				novoPane := exPane.String
-				if paneEf != "" {
-					novoPane = paneEf
+			out = base
+			out.PendenciaNumero = exNum
+			out.PendenciaChave = exChave
+			out.Estado = estado
+			out.JaExiste = true
+			out.PaneID = exPane.String
+			out.SessaoObservada = exSessao.String
+			out.SessaoAbertura = exSessaoAbertura.String
+			if out.SessaoAbertura == "" {
+				out.SessaoAbertura = exSessao.String
+			}
+			// S8 R12: enquanto aberta e vigente, a sessão observada agora passa a ser a vigente no vínculo
+			// e no texto exibido à pessoa (a da abertura fica como evidência histórica).
+			novaSessao := exSessao.String
+			if sessaoEf != "" {
+				novaSessao = sessaoEf
+			}
+			novoPane := exPane.String
+			if paneEf != "" {
+				novoPane = paneEf
+			}
+			if estado == "aberta" && vigente && (novaSessao != exSessao.String || novoPane != exPane.String) {
+				abertura := out.SessaoAbertura
+				novoRel := exRelatorio.String
+				if relEf != "" {
+					novoRel = relEf
 				}
-				novaSessao := exSessao.String
-				if sessaoEf != "" {
-					novaSessao = sessaoEf
-				}
-				if _, err := tx.ExecContext(ctx, `UPDATE intervencao_despacho SET pane_id = ?, sessao_observada = ?, atualizada_em = ? WHERE despacho_id = ?`,
-					nulo(novoPane), nulo(novaSessao), s.agora(), dID); err != nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE intervencao_despacho
+					SET pane_id = ?, sessao_observada = ?, sessao_abertura = ?, relatorio = ?, atualizada_em = ? WHERE despacho_id = ?`,
+					nulo(novoPane), nulo(novaSessao), nulo(abertura), nulo(novoRel), agora, dID); err != nil {
 					return err
 				}
-				exPane = sql.NullString{String: novoPane, Valid: novoPane != ""}
-				exSessao = sql.NullString{String: novaSessao, Valid: novaSessao != ""}
+				det := detalheIntervencao(usAlvoRef.Chave(), dID, resvID, geracao, ciclo, rodada, papel, novoPane, novaSessao, abertura, exMotivo, novoRel, shaLabel)
+				opJSON, err := json.Marshal(opcoesIntervencao(novoPane))
+				if err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE pendencia SET detalhe = ?, opcoes = ?, pane_origem = ?
+					WHERE projeto = ? AND ref = ? AND numero = ? AND aberta = TRUE AND respondida_em IS NULL`,
+					det, string(opJSON), nulo(novoPane), projeto, ref, exNum); err != nil {
+					return err
+				}
+				if err := s.registrar(ctx, tx, evento{
+					coordenador: titular, ondaID: ondaID, projeto: projeto, ref: ref,
+					tipo: "us.intervencao_sessao",
+					detalhe: map[string]any{
+						"despacho_id":     dID,
+						"pendencia_chave": exChave,
+						"sessao_anterior": exSessao.String,
+						"sessao_vigente":  novaSessao,
+					},
+				}); err != nil {
+					return err
+				}
+				out.PaneID = novoPane
+				out.SessaoObservada = novaSessao
+				out.SessaoAtualizada = true
 			}
-			vetada := false
-			acaoEsc := ""
 			if estado != "aberta" {
-				vetada = pendenciaEhVetoIntervencao(resp, respOp, opcoes)
-				_, _, _, acaoEsc = textoRespostaEfetiva(resp, respOp, opcoes)
-			}
-			out = ResultadoIntervencaoDespacho{
-				DespachoID:      dID,
-				ReservaID:       resvID,
-				Geracao:         geracao,
-				OndaID:          ondaID,
-				US:              usAlvoRef.Chave(),
-				Ciclo:           ciclo,
-				Rodada:          rodada,
-				PaneID:          exPane.String,
-				SessaoObservada: exSessao.String,
-				Coordenador:     titular,
-				PendenciaNumero: exNum,
-				PendenciaChave:  exChave,
-				Estado:          estado,
-				JaExiste:        true,
-				Vetada:          vetada,
-				AcaoEscolhida:   acaoEsc,
+				out.Vetada, out.AcaoEscolhida = efeitoVetoDaEscolha(resp, respOp, opcoes)
 			}
 			return nil
 		} else if !semLinha(errEx) {
 			return errEx
+		}
+
+		if p.SomenteExistente {
+			out = base
+			out.Estado = "inexistente"
+			return nil
+		}
+		if !vigente {
+			return &output.Error{
+				Code:     "despacho_nao_vigente",
+				Cause:    fmt.Sprintf("despacho %d da US %s não é o despacho vigente (%s); nenhuma intervenção criada", dID, usAlvoRef.Chave(), impVig),
+				Recovery: "informe o ID do despacho vigente (orq despacho registrar da reserva ativa) ou consulte a intervenção já existente",
+				Exit:     output.ExitConflict,
+			}
 		}
 
 		// Cria a pendência e o vínculo intervencao_despacho na mesma transação!
@@ -2025,60 +2255,21 @@ func (s *Store) RegistrarIntervencaoDespacho(ctx context.Context, coord *Coorden
 		}
 		pendChave := fmt.Sprintf("%s#P%d", usAlvoRef.Chave(), numero)
 		slug := fmt.Sprintf("intervencao-d%d", dID)
-		paneLabel := paneEf
-		if paneLabel == "" {
-			paneLabel = "desconhecido"
-		}
-		sessaoLabel := sessaoEf
-		if sessaoLabel == "" {
-			sessaoLabel = "ausente"
-		}
 		titulo := fmt.Sprintf("Intervenção humana para retomada de %s (R%d, despacho %d)", usAlvoRef.Chave(), rodada, dID)
-		opcoes := []Opcao{
-			{
-				ID:          1,
-				Titulo:      "Confirmar sessão e retomar manualmente",
-				Descricao:   fmt.Sprintf("Validar a sessão ativa no pane %s e acionar o worker manualmente.", paneLabel),
-				Recomendada: true,
-				Acao:        "retomar_manual",
-			},
-			{
-				ID:        2,
-				Titulo:    "Não retomar e encerrar a rodada",
-				Descricao: "Manter a retomada suspensa e vetar novos envios automáticos nesta rodada.",
-				Acao:      "encerrar_rodada",
-			},
-		}
-		opJSON, err := json.Marshal(opcoes)
+		opJSON, err := json.Marshal(opcoesIntervencao(paneEf))
 		if err != nil {
 			return err
 		}
-		shaLabel := dSHA.String
-		if p.SHA != nil && strings.TrimSpace(*p.SHA) != "" {
-			shaLabel = strings.TrimSpace(*p.SHA)
-		}
-		if shaLabel == "" {
-			shaLabel = "não informado"
-		}
-		relLabel := "não informado"
-		if p.Relatorio != nil && strings.TrimSpace(*p.Relatorio) != "" {
-			relLabel = strings.TrimSpace(*p.Relatorio)
-		}
-		detalhe := fmt.Sprintf("## Contexto\nA US %s (despacho %d, reserva %d, geração %d, ciclo %d, rodada R%d, papel %s, pane %s, sessão observada %s) teve o envio automático suspenso conforme P2 Opção 1 (%s).\n\n## Pergunta\nComo prosseguir com o despacho %d no pane %s?\n\n## Recomendação\nOpção 1. Validar manualmente a sessão ativa no pane %s antes de acionar o worker, preservando P1 Opção 1A e P2 Opção 1.\n\n## O que fica bloqueado\nApenas o envio automático do despacho %d na US %s. Demais US, detecção e reconciliação seguem normalmente.\n\n## Evidências\n- Despacho ID: %d (reserva %d, geração %d)\n- US: %s, ciclo: %d, rodada: R%d\n- Pane: %s, sessão observada: %s\n- Motivo P2: %s\n- Relatório esperado: %s (SHA: %s)\n",
-			usAlvoRef.Chave(), dID, resvID, geracao, ciclo, rodada, papel, paneLabel, sessaoLabel, motivo,
-			dID, paneLabel, paneLabel, dID, usAlvoRef.Chave(),
-			dID, resvID, geracao, usAlvoRef.Chave(), ciclo, rodada, paneLabel, sessaoLabel, motivo, relLabel, shaLabel)
-
-		agora := s.agora()
+		detalhe := detalheIntervencao(usAlvoRef.Chave(), dID, resvID, geracao, ciclo, rodada, papel, paneEf, sessaoEf, sessaoEf, motivo, relEf, shaLabel)
 		if _, err := tx.ExecContext(ctx, `INSERT INTO pendencia (projeto, ref, numero, tipo, texto, detalhe, opcoes, slug, pane_origem, aberta, aberta_em)
 			VALUES (?, ?, ?, 'decisao', ?, ?, ?, ?, ?, TRUE, ?)`,
 			projeto, ref, numero, titulo, detalhe, string(opJSON), slug, nulo(paneEf), agora); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO intervencao_despacho
-			(despacho_id, reserva_id, geracao, onda_id, projeto, ref, ciclo, rodada, pane_id, sessao_observada, coordenador, motivo, pendencia_numero, pendencia_chave, criada_em, atualizada_em)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			dID, resvID, geracao, ondaID, projeto, ref, ciclo, rodada, nulo(paneEf), nulo(sessaoEf), titular, motivo, numero, pendChave, agora, agora); err != nil {
+			(despacho_id, reserva_id, geracao, onda_id, projeto, ref, ciclo, rodada, pane_id, sessao_observada, sessao_abertura, relatorio, coordenador, motivo, pendencia_numero, pendencia_chave, criada_em, atualizada_em)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			dID, resvID, geracao, ondaID, projeto, ref, ciclo, rodada, nulo(paneEf), nulo(sessaoEf), nulo(sessaoEf), nulo(relEf), titular, motivo, numero, pendChave, agora, agora); err != nil {
 			return err
 		}
 		if err := s.registrar(ctx, tx, evento{
@@ -2098,23 +2289,13 @@ func (s *Store) RegistrarIntervencaoDespacho(ctx context.Context, coord *Coorden
 			return err
 		}
 
-		out = ResultadoIntervencaoDespacho{
-			DespachoID:      dID,
-			ReservaID:       resvID,
-			Geracao:         geracao,
-			OndaID:          ondaID,
-			US:              usAlvoRef.Chave(),
-			Ciclo:           ciclo,
-			Rodada:          rodada,
-			PaneID:          paneEf,
-			SessaoObservada: sessaoEf,
-			Coordenador:     titular,
-			PendenciaNumero: numero,
-			PendenciaChave:  pendChave,
-			Estado:          "aberta",
-			JaExiste:        false,
-			Vetada:          false,
-		}
+		out = base
+		out.PaneID = paneEf
+		out.SessaoObservada = sessaoEf
+		out.SessaoAbertura = sessaoEf
+		out.PendenciaNumero = numero
+		out.PendenciaChave = pendChave
+		out.Estado = "aberta"
 		return nil
 	})
 	return out, err

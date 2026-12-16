@@ -115,15 +115,25 @@ func TestRPCRetomadaERecorrencia145(t *testing.T) {
 			escCod = resAch.Avaliacao.DecisaoUnica.EscaladaCodigo
 		}
 	}
-	pend, err := cli.AbrirPendencia(ctx, &c, u, "decisao", "Decidir classe_rpc ("+escCod+")", pane)
+	// R12 (O2): a decisão vem de uma opção tipada do catálogo controlado, nunca de texto livre.
+	reg, err := cli.RegistrarPendencia(ctx, central.NovaPendencia{
+		US: u, Tipo: "decisao", Titulo: "Decidir classe_rpc (" + escCod + ")", Detalhe: "Código: " + escCod,
+		Opcoes: []central.Opcao{
+			{ID: 1, Titulo: "Redesenhar a invariante da classe classe_rpc antes de nova rodada", Descricao: "Unifica a fonte de verdade da classe.", Recomendada: true, Acao: central.AcaoResolverEpisodio},
+			{ID: 2, Titulo: "Recusar", Descricao: "Recusar a proposta.", Acao: central.AcaoRecusar},
+		},
+		Slug: "rpc-classe", Arquivo: "orq/TG-145/pendencias/rpc-classe.md", Autor: "coord", Hash: "h-rpc",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	pend := reg.Pendencia
 	pRef, err := refs.ParsePend(pend.Chave)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cli.ResponderPendencia(ctx, &c, pRef, central.Resposta{Texto: "Sim, autorizo redesenhar", Por: "chat"}); err != nil {
+	op1 := 1
+	if _, err := cli.ResponderPendencia(ctx, &c, pRef, central.Resposta{Opcao: &op1, Por: "chat"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := cli.RegistrarDecisaoClasse(ctx, &c, u, central.DecisaoClasse{

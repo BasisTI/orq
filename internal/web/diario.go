@@ -105,6 +105,7 @@ var titulosDoDiario = map[string]string{
 	"us.pr_aprovada":          "PR aprovada no SHA",
 	"us.classe_escalada":      "Classe de defeitos escalada para decisão",
 	"us.classe_decisao":       "Decisão de classe de defeitos atualizada",
+	"us.intervencao_sessao":   "Sessão vigente da intervenção atualizada",
 }
 
 // vistaEvento monta o evento legível a partir do tipo e do detalhe cru do diário.

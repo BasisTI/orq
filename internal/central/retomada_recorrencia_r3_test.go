@@ -194,7 +194,7 @@ func TestRegressaoR3_O2PendenciaAlheiaEReplayResolucaoEO3ReplayAprovacao(t *test
 		t.Fatal(err)
 	}
 	pDec1Ref, _ := refs.ParsePend(pDec1.Chave)
-	if _, err := st.ResponderPendencia(ctx, &c, pDec1Ref, Resposta{Texto: "Sim, autorizo redesenhar", Por: "chat"}); err != nil {
+	if err := responderOpcaoCatalogo(st, &c, pDec1Ref, AcaoResolverEpisodio, "Redesenhar agora"); err != nil {
 		t.Fatal(err)
 	}
 	dec1, err := st.RegistrarDecisaoClasse(ctx, &c, u, DecisaoClasse{

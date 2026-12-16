@@ -231,6 +231,7 @@ func (a *App) usRetomadaIntervencaoCmd() *cobra.Command {
 	var despachoID, reservaID int64
 	var rodada int
 	var pane, sessao, motivo, chave, relatorio, sha, usEsperada string
+	var somenteExistente bool
 	cmd := &cobra.Command{
 		Use:   "intervencao",
 		Short: "Registra diretamente na Central a intervenção humana vinculada a um despacho (P3 Opção 1A)",
@@ -246,8 +247,9 @@ func (a *App) usRetomadaIntervencaoCmd() *cobra.Command {
 				return err
 			}
 			p := central.NovaIntervencaoDespacho{
-				DespachoID: despachoID,
-				Motivo:     motivo,
+				DespachoID:       despachoID,
+				Motivo:           motivo,
+				SomenteExistente: somenteExistente,
 			}
 			if cmd.Flags().Changed("pane") {
 				p.PaneObservado = &pane
@@ -278,8 +280,8 @@ func (a *App) usRetomadaIntervencaoCmd() *cobra.Command {
 				return err
 			}
 			return a.emit(res, func(w io.Writer) error {
-				_, err := fmt.Fprintf(w, "intervencao despacho=%d us=%s r%d pendencia=%s estado=%s ja_existe=%v vetada=%v\n",
-					res.DespachoID, res.US, res.Rodada, res.PendenciaChave, res.Estado, res.JaExiste, res.Vetada)
+				_, err := fmt.Fprintf(w, "intervencao despacho=%d us=%s r%d pendencia=%s estado=%s ja_existe=%v vetada=%v vigente=%v sessao=%s\n",
+					res.DespachoID, res.US, res.Rodada, res.PendenciaChave, res.Estado, res.JaExiste, res.Vetada, res.Vigente, res.SessaoObservada)
 				return err
 			})
 		},
@@ -294,5 +296,6 @@ func (a *App) usRetomadaIntervencaoCmd() *cobra.Command {
 	cmd.Flags().StringVar(&usEsperada, "us", "", "US esperada para conferência cruzada (opcional; destino deriva do despacho)")
 	cmd.Flags().IntVar(&rodada, "rodada", 0, "rodada esperada para conferência cruzada (opcional; destino deriva do despacho)")
 	cmd.Flags().Int64Var(&reservaID, "reserva", 0, "id da reserva esperada para conferência cruzada (opcional; não substitui --despacho)")
+	cmd.Flags().BoolVar(&somenteExistente, "somente-existente", false, "só consulta a intervenção já registrada e grava a sessão vigente; nunca cria uma nova")
 	return cmd
 }

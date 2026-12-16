@@ -151,7 +151,7 @@ func TestR10ContratoO2O7O10O11(t *testing.T) {
 	// Resolve E1 legitimamente para liberar u145 nos testes de O7
 	pOkE1, _ := st.AbrirPendencia(ctx, &c1, u145, "decisao", "Decisão "+escCod+" alfa "+prOrq, "w1:p31")
 	pOkE1Ref, _ := refs.ParsePend(pOkE1.Chave)
-	_, _ = st.ResponderPendencia(ctx, &c1, pOkE1Ref, Resposta{Texto: "Sim, autorizo redesenhar", Por: "chat"})
+	_ = responderOpcaoCatalogo(st, &c1, pOkE1Ref, AcaoResolverEpisodio, "Redesenhar agora")
 	if _, err := st.RegistrarDecisaoClasse(ctx, &c1, u145, DecisaoClasse{
 		PRURL: prOrq, ClasseCausa: "alfa", PendenciaChave: ponteiro(pOkE1.Chave), Resolver: true,
 	}); err != nil {
