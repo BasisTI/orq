@@ -220,10 +220,15 @@ func TestRetomadaIdempotenteConcorrenciaReinicioEImpedimentos(t *testing.T) {
 	}
 	autorizadas, duplicadas := 0, 0
 	var chaveVencedora string
-	for _, r := range resultados {
+	coordVencedor := &c1
+	coordPerdedor := &c2
+	coords := []*Coordenador{&c1, &c2}
+	for i, r := range resultados {
 		if r.Autorizada {
 			autorizadas++
 			chaveVencedora = r.Retomada.Chave
+			coordVencedor = coords[i]
+			coordPerdedor = coords[1-i]
 		}
 		if r.Duplicada && r.Acao == "ja_em_andamento" {
 			duplicadas++
@@ -233,8 +238,13 @@ func TestRetomadaIdempotenteConcorrenciaReinicioEImpedimentos(t *testing.T) {
 		t.Fatalf("esperava 1 autorizada e 1 duplicada, veio aut=%d dup=%d (%+v)", autorizadas, duplicadas, resultados)
 	}
 
+	// O1 R7: outro coordenador (perdedor) NÃO pode atualizar a tentativa do titular!
+	if _, err := st.AtualizarRetomada(ctx, coordPerdedor, u145, AtualizacaoRetomada{Chave: chaveVencedora, Status: StatusRetomadaCancelada}); err == nil {
+		t.Fatalf("esperava recusa coordenador_divergente ao tentar cancelar tentativa de outro coordenador")
+	}
+
 	// 5. Reinício com mesma chave -> ja_registrada
-	rReinicio, err := st.SolicitarRetomada(ctx, &c1, u145, PedidoRetomada{
+	rReinicio, err := st.SolicitarRetomada(ctx, coordVencedor, u145, PedidoRetomada{
 		Chave:      chaveVencedora,
 		Rodada:     1,
 		ReservaID:  ponteiro(resv.ID),
@@ -246,9 +256,9 @@ func TestRetomadaIdempotenteConcorrenciaReinicioEImpedimentos(t *testing.T) {
 		t.Fatalf("esperava ja_registrada após reinício, err=%v res=%+v", err, rReinicio)
 	}
 
-	// 6. O7: marca enviada; com ReconciliarAnterior=true e evidência positiva (done, sem bg),
+	// 6. O7: marca enviada pelo titular; com ReconciliarAnterior=true e evidência positiva (done, sem bg),
 	// reconcilia a tentativa 1 e autoriza a tentativa 2 (modo manual)
-	if _, err := st.AtualizarRetomada(ctx, &c1, u145, AtualizacaoRetomada{Chave: chaveVencedora, Status: StatusRetomadaEnviada}); err != nil {
+	if _, err := st.AtualizarRetomada(ctx, coordVencedor, u145, AtualizacaoRetomada{Chave: chaveVencedora, Status: StatusRetomadaEnviada}); err != nil {
 		t.Fatal(err)
 	}
 	r2, err := st.SolicitarRetomada(ctx, &c1, u145, PedidoRetomada{

@@ -565,25 +565,24 @@ func (s *Store) AprovarPR(ctx context.Context, coord *Coordenador, ref refs.US, 
 		} else if errEx != sql.ErrNoRows {
 			return errEx
 		} else {
-			// O3 + S7 R6: ordenação primária por RODADA e preservação da invalidação!
-			// Se já existe aprovação histórica nessa rodada (qualquer versão!) ou rodada superior E
-			// um achado em rodada posterior invalidou a aprovação (maxRodAch > a.Rodada), qualquer
-			// aprovação atrasada dessa rodada (mesmo com --versao 2 > 1!) é replay ignorado (Vigente=false)!
+			// O3 + S7 R7: ordenação primária por RODADA e preservação da invalidação mesmo em rodadas
+			// intermediárias (ex.: R1 aprovou A, R3 achou B invalidando, depois chega R2 A atrasada!).
+			// Se já houve qualquer aprovação no histórico para esta PR e maxRodAch > a.Rodada,
+			// qualquer aprovação de rodada < maxRodAch é obsoleta (Vigente=false, ReplayIgnorado=true)!
 			var maxRodAch int
 			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(rodada), 0) FROM revisao_achado
 				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?`,
 				alvo.Projeto, alvo.Ref, ciclo, a.PRURL).Scan(&maxRodAch); err != nil {
 				return err
 			}
-			var jaTeveAprovRodadaOuSuperior bool
+			var jaTeveAprovHist bool
 			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
 				SELECT 1 FROM revisao_pr_aprovacao_hist
 				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?
-				  AND rodada >= ?
-			)`, alvo.Projeto, alvo.Ref, ciclo, a.PRURL, a.Rodada).Scan(&jaTeveAprovRodadaOuSuperior); err != nil {
+			)`, alvo.Projeto, alvo.Ref, ciclo, a.PRURL).Scan(&jaTeveAprovHist); err != nil {
 				return err
 			}
-			if jaTeveAprovRodadaOuSuperior && maxRodAch > a.Rodada {
+			if jaTeveAprovHist && maxRodAch > a.Rodada {
 				rowH := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, sha, rodada, versao, modelo, aprovada_em
 					FROM revisao_pr_aprovacao_hist
 					WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?
@@ -955,7 +954,7 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 		if d.PendenciaChave != nil {
 			pendEfetiva = d.PendenciaChave
 		}
-		var pendTipo, pendTexto string
+		var pendTipo, pendTexto, pendAbertaEm string
 		var pendDetalhe, pendSlug, pendRespondidaEm, pendResolvidaEm, pendResposta sql.NullString
 		var pendAberta bool
 		var pendValidada bool
@@ -969,8 +968,8 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 			if (pRef.US.Projeto != "" && pRef.US.Projeto != alvo.Projeto) || pRef.US.Ref != alvo.Ref {
 				return uso(fmt.Sprintf("pendência %q não pertence à US %s", *pendEfetiva, alvo.Chave()), "informe uma pendência desta US")
 			}
-			errQ := tx.QueryRowContext(ctx, `SELECT tipo, texto, detalhe, slug, aberta, resposta, respondida_em, resolvida_em FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
-				alvo.Projeto, alvo.Ref, pRef.Numero).Scan(&pendTipo, &pendTexto, &pendDetalhe, &pendSlug, &pendAberta, &pendResposta, &pendRespondidaEm, &pendResolvidaEm)
+			errQ := tx.QueryRowContext(ctx, `SELECT tipo, texto, detalhe, slug, aberta, aberta_em, resposta, respondida_em, resolvida_em FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
+				alvo.Projeto, alvo.Ref, pRef.Numero).Scan(&pendTipo, &pendTexto, &pendDetalhe, &pendSlug, &pendAberta, &pendAbertaEm, &pendResposta, &pendRespondidaEm, &pendResolvidaEm)
 			if errQ == sql.ErrNoRows {
 				return naoEncontrado(fmt.Sprintf("pendência %s não encontrada na US %s", *pendEfetiva, alvo.Chave()), "abra ou importe a pendência antes de vinculá-la à decisão")
 			}
@@ -1006,6 +1005,60 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 				return errOut
 			}
 
+			// O2 R7: ordem temporal obrigatória — pendência aberta ou respondida ANTES da escalada
+			// (ex.: resposta anterior ao 1º achado ou P2 da R3 usada no episódio 2 da R6) JAMAIS resolve!
+			marcoEscalada := ex.CriadaEm
+			if ex.EscaladaEm != nil && *ex.EscaladaEm != "" {
+				marcoEscalada = *ex.EscaladaEm
+			}
+			if pendAbertaEm != "" && marcoEscalada != "" && pendAbertaEm < marcoEscalada {
+				return &output.Error{
+					Code:     CodigoPendenciaNaoCorrespondente,
+					Cause:    fmt.Sprintf("pendência %s foi aberta antes da escalada %s (%s < %s)", pendChaveNorm, ex.EscaladaCodigo, pendAbertaEm, marcoEscalada),
+					Recovery: "abra e responda uma pendência após a abertura da escalada " + ex.EscaladaCodigo,
+					Exit:     output.ExitConflict,
+				}
+			}
+			if pendRespondidaEm.Valid && pendRespondidaEm.String != "" && marcoEscalada != "" && pendRespondidaEm.String < marcoEscalada {
+				return &output.Error{
+					Code:     CodigoPendenciaNaoCorrespondente,
+					Cause:    fmt.Sprintf("pendência %s foi respondida antes da escalada %s (%s < %s)", pendChaveNorm, ex.EscaladaCodigo, pendRespondidaEm.String, marcoEscalada),
+					Recovery: "obtenha uma resposta humana após a abertura da escalada " + ex.EscaladaCodigo,
+					Exit:     output.ExitConflict,
+				}
+			}
+			// O2 R7: desempate monotônico no mesmo segundo via evento.id (impede pendência aberta/respondida
+			// antes da escalada no mesmo segundo de relógio, como contrato/anterior).
+			var escEvID, pendAddEvID, pendRespEvID int64
+			_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM evento
+				WHERE projeto = ? AND ref = ? AND tipo = 'us.classe_escalada' AND detalhe LIKE ?`,
+				alvo.Projeto, alvo.Ref, "%\"escalada_codigo\":\""+ex.EscaladaCodigo+"\"%").Scan(&escEvID)
+			if escEvID > 0 {
+				padPendID := "%\"id\":\"" + refs.PendID(alvo.Ref, pRef.Numero) + "\"%"
+				_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM evento
+					WHERE projeto = ? AND ref = ? AND tipo = 'pend.add' AND detalhe LIKE ?`,
+					alvo.Projeto, alvo.Ref, padPendID).Scan(&pendAddEvID)
+				if pendAddEvID > 0 && pendAddEvID < escEvID {
+					return &output.Error{
+						Code:     CodigoPendenciaNaoCorrespondente,
+						Cause:    fmt.Sprintf("pendência %s foi aberta antes da escalada %s (evento %d < %d)", pendChaveNorm, ex.EscaladaCodigo, pendAddEvID, escEvID),
+						Recovery: "abra e responda uma pendência após a abertura da escalada " + ex.EscaladaCodigo,
+						Exit:     output.ExitConflict,
+					}
+				}
+				_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM evento
+					WHERE projeto = ? AND ref = ? AND tipo IN ('pend.responder', 'pend.resolver') AND detalhe LIKE ?`,
+					alvo.Projeto, alvo.Ref, padPendID).Scan(&pendRespEvID)
+				if pendRespEvID > 0 && pendRespEvID < escEvID {
+					return &output.Error{
+						Code:     CodigoPendenciaNaoCorrespondente,
+						Cause:    fmt.Sprintf("pendência %s foi respondida antes da escalada %s (evento %d < %d)", pendChaveNorm, ex.EscaladaCodigo, pendRespEvID, escEvID),
+						Recovery: "obtenha uma resposta humana após a abertura da escalada " + ex.EscaladaCodigo,
+						Exit:     output.ExitConflict,
+					}
+				}
+			}
+
 			// O2: valida vínculo exato com a escalada/PR alvo.
 			jaVinculada := ex.PendenciaNumero != nil && *ex.PendenciaNumero == pRef.Numero
 			if !jaVinculada {
@@ -1027,6 +1080,15 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 							Recovery: "use a pendência gerada para o código de escalada " + ex.EscaladaCodigo,
 							Exit:     output.ExitConflict,
 						}
+					}
+				}
+				// O2 R7: em episódios reabertos (sequencia >= 2), EXIGE o código exato da escalada!
+				if ex.Sequencia > 1 && !casaEscalada {
+					return &output.Error{
+						Code:     CodigoPendenciaNaoCorrespondente,
+						Cause:    fmt.Sprintf("pendência %s não contém o código exato da escalada %s (episódio %d)", pendChaveNorm, ex.EscaladaCodigo, ex.Sequencia),
+						Recovery: "importe e responda a pendência gerada para " + ex.EscaladaCodigo,
+						Exit:     output.ExitConflict,
 					}
 				}
 				casaPR, mencionaOutraPR := corpusCasaPR(corpus, d.PRURL)

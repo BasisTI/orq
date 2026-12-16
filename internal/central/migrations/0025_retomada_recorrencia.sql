@@ -26,6 +26,7 @@ CREATE TABLE retomada_tentativa (
   reserva_id     BIGINT REFERENCES reserva(id),
   geracao        BIGINT,
   pane_id        TEXT COLLATE "C",
+  sessao_id      TEXT COLLATE "C",
   pr_url         TEXT COLLATE "C",
   sha            TEXT COLLATE "C",
   versao_entrega BIGINT,

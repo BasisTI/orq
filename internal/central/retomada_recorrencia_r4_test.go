@@ -407,8 +407,15 @@ func TestRegressaoR4_O2RespostaCruzadaP1VsP10EO9HistoricoEpisodios(t *testing.T)
 		}
 	}
 
-	// 3. O2 P1 vs P10: cria pendências até P10 (beta) e P11 (gama); resolver beta com P10 NÃO pode
-	// colidir com P1 (já usada) nem com outra pendência cujo número seja prefixo!
+	// 3. O2 P1 vs P10: escala beta primeiro (3 ocorrências), depois cria pendências até P10 (beta);
+	// resolver beta com P10 NÃO pode colidir com P1 (já usada) nem com outra pendência cujo número seja prefixo!
+	for r := 1; r <= 3; r++ {
+		if _, err := st.RegistrarAchadoRevisao(ctx, &c, u, NovoAchadoRevisao{
+			Rodada: r, PRURL: prOrq, ClasseCausa: "beta", Severidade: "bloqueante", Variante: "b" + string(rune('0'+r)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for i := 0; i < 7; i++ {
 		if _, err := st.AbrirPendencia(ctx, &c, u, "duvida", "filler", "w1:p31"); err != nil {
 			t.Fatal(err)
@@ -421,13 +428,6 @@ func TestRegressaoR4_O2RespostaCruzadaP1VsP10EO9HistoricoEpisodios(t *testing.T)
 	p10Ref, _ := refs.ParsePend(p10.Chave)
 	if _, err := st.ResponderPendencia(ctx, &c, p10Ref, Resposta{Texto: "ok beta", Por: "chat"}); err != nil {
 		t.Fatal(err)
-	}
-	for r := 1; r <= 3; r++ {
-		if _, err := st.RegistrarAchadoRevisao(ctx, &c, u, NovoAchadoRevisao{
-			Rodada: r, PRURL: prOrq, ClasseCausa: "beta", Severidade: "bloqueante", Variante: "b" + string(rune('0'+r)),
-		}); err != nil {
-			t.Fatal(err)
-		}
 	}
 	if _, err := st.RegistrarDecisaoClasse(ctx, &c, u, DecisaoClasse{
 		PRURL: prOrq, ClasseCausa: "beta", PendenciaChave: ponteiro(p10.Chave), Resolver: true,

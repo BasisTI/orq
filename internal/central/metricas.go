@@ -680,7 +680,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 
 			cRet, aRet := montarExtra("rt", "criada_em")
 			qRet := `SELECT rt.id, rt.projeto, rt.ref, rt.onda_id, rt.ciclo, rt.rodada, rt.papel, rt.tentativa,
-				rt.chave, rt.modo, rt.motivo, rt.reserva_id, rt.geracao, rt.pane_id, rt.pr_url, rt.sha,
+				rt.chave, rt.modo, rt.motivo, rt.reserva_id, rt.geracao, rt.pane_id, rt.sessao_id, rt.pr_url, rt.sha,
 				rt.versao_entrega, rt.coordenador, rt.max_tentativas, rt.status, rt.impedimento, rt.fim_testes_em,
 				rt.criada_em, rt.atualizada_em, rt.concluida_em
 				FROM retomada_tentativa rt JOIN us u ON u.projeto = rt.projeto AND u.ref = rt.ref JOIN onda o ON o.id = u.onda_id WHERE 1=1` + filtroDono + cRet + ` ORDER BY rt.id`
