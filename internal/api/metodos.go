@@ -410,6 +410,10 @@ func (c *Cliente) ListarRetomadas(ctx context.Context, coord *central.Coordenado
 	return um[[]central.RetomadaTentativa](ctx, c, "ListarRetomadas", coord, f)
 }
 
+func (c *Cliente) RegistrarIntervencaoDespacho(ctx context.Context, coord *central.Coordenador, p central.NovaIntervencaoDespacho) (central.ResultadoIntervencaoDespacho, error) {
+	return um[central.ResultadoIntervencaoDespacho](ctx, c, "RegistrarIntervencaoDespacho", coord, p)
+}
+
 func (c *Cliente) AprovarPR(ctx context.Context, coord *central.Coordenador, ref refs.US, a central.AprovacaoPR) (central.PRAprovada, error) {
 	return um[central.PRAprovada](ctx, c, "AprovarPR", coord, ref, a)
 }

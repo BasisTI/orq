@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -89,6 +90,7 @@ type PedidoRetomada struct {
 	Papel               *string `json:"papel,omitempty"`
 	Modo                string  `json:"modo,omitempty"`   // padrão: automatica
 	Motivo              string  `json:"motivo,omitempty"` // padrão: ocioso_sem_relatorio
+	DespachoID          *int64  `json:"despacho_id,omitempty"`
 	ReservaID           *int64  `json:"reserva_id,omitempty"`
 	Geracao             *int64  `json:"geracao,omitempty"`
 	PaneID              *string `json:"pane_id,omitempty"`
@@ -449,15 +451,16 @@ func (s *Store) validarReservaAgenteTx(
 }
 
 var (
-	reNegacaoDecisao     = regexp.MustCompile(`(?i)\b(n[ãa]o|nunca|jamais|rejeit\w*|recus\w*|negad\w*|negar|veto|vetad\w*|vedad\w*|vedar|proib\w*|abort\w*|cancel\w*|imped\w*|suspen\w*|parar|desist\w*|contra|indevid\w*|interromp\w*|encerrar|bloque\w*|manter\s+bloque\w*|sem\s+reenvio)\b`)
-	reIncertezaDecisao   = regexp.MustCompile(`(?i)\b(amanh[ãa]|depois|talvez|ainda\s+vou|vou\s+decidir|vou\s+pensar|posso|indecis\w*|d[úu]vid\w*|pendente|aguard\w*|esper\w*|adiar|adiad\w*|posterg\w*|somente\s+se|apenas\s+se|desde\s+que|condicion\w*|caso\s+|se\s+a\s+|se\s+o\s+|se\s+houver|se\s+for|recebimento|recebido|ci[êe]ncia|ciente|anotado|lido|acusar|em\s+aberto|deixar\s+em\s+aberto|reservar\s+a\s+decis[ãa]o|outra\s+reuni[ãa]o)\b`)
-	rePerguntaInversa    = regexp.MustCompile(`(?i)\b(manter\s+bloque\w*|deixar\b.*\bbloque\w*|impedir|proibir|bloquear|cancelar|vedar|suspender|encerrar|n[ãa]o\s+reenvi\w*|n[ãa]o\s+retom\w*)\b`)
+	reNegacaoDecisao     = regexp.MustCompile(`(?i)\b(n[ãa]o|nunca|jamais|rejeit\w*|recus\w*|negad\w*|negar|veto|vetad\w*|vedad\w*|vedar|proib\w*|abort\w*|cancel\w*|imped\w*|suspen\w*|parar|desist\w*|contra|indevid\w*|interromp\w*|encerrar|bloque\w*|manter\s+bloque\w*|sem\s+reenvio|discord\w*|descart\w*)\b`)
+	reIncertezaDecisao   = regexp.MustCompile(`(?i)\b(amanh[ãa]|depois|talvez|ainda\s+vou|vou\s+decidir|vou\s+pensar|posso|indecis\w*|d[úu]vid\w*|pendente|aguard\w*|esper\w*|adiar|adiad\w*|posterg\w*|somente\s+se|apenas\s+se|desde\s+que|condicion\w*|caso\s+|se\s+a\s+|se\s+o\s+|se\s+houver|se\s+for|recebimento|recebido|ci[êe]ncia|ciente|anotado|lido|acusar|em\s+aberto|deixar\s+em\s+aberto|reservar\s+a\s+decis[ãa]o|outra\s+reuni[ãa]o|analis\w*|deliber\w*|pr[óo]xim[ao]\s+(?:semana|encontro|reuni[ãa]o|dia|ciclo))\b`)
+	rePerguntaInversa    = regexp.MustCompile(`(?i)\b(manter\s+bloque\w*|deixar\b.*\bbloque\w*|impedir|proibir|bloquear|cancelar|vedar|suspender|encerrar|n[ãa]o\s+reenvi\w*|n[ãa]o\s+retom\w*|descart\w*|registrar\s+no\s+di[áa]rio|arquiv\w*|ignor\w*|adiar|posterg\w*)\b`)
+	rePerguntaReenvioPos = regexp.MustCompile(`(?i)\b(reenvi\w*|retom\w*|novo\s+envio|nova\s+tentativa)\b`)
 	reAfirmReenvioEstrut = regexp.MustCompile(`(?i)^\s*(?:sim|ok|autorizo|autorizado|aprovo|aprovado|reenviar|reenvie|sim,?\s+(?:(?:autorizo|autorizado)(?:\s+(?:o\s+)?reenvi\w*)?|(?:aprovo|aprovado)(?:\s+(?:o\s+)?reenvi\w*)?|reenviar|reenvie|pode\s+reenviar)|(?:autorizo|autorizado|aprovo|aprovado|confirmo|confirmar|autorizar)\s+(?:o\s+)?reenvi\w*|pode\s+reenviar|reenvio\s+autorizado)\s*[.!]?\s*$`)
 	reAfirmReenvioOpcao  = regexp.MustCompile(`(?i)^\s*(?:sim|autoriz\w*|aprov\w*|reenvi\w*|retom\w*|prossegu\w*|liber\w*|ok)\b`)
-	reAfirmDecisaoOpcao  = regexp.MustCompile(`(?i)\b(mudar\s+o\s+desenho|redesenhar|dividir|trocar\s+abordagem|trocar\s+modelo|autoriz\w*|aprov\w*|prossegu\w*|seguir|adotar|aplicar|corrigir\s+classe|sim)\b`)
+	reAfirmDecisaoOpcao  = regexp.MustCompile(`(?i)\b(mudar\s+o\s+desenho|redesenhar|dividir|trocar\s+abordagem|trocar\s+modelo|autoriz\w*|aprov\w*|aceitar|prossegu\w*|seguir|adotar|aplicar|corrigir\s+classe|sim)\b`)
 	reAfirmDecisaoEstrut = regexp.MustCompile(`(?i)^\s*(?:sim|ok(?:\s+[a-z0-9_.-]+)?|autorizo|aprovo|(?:sim,?\s+)?(?:autorizo|aprovo)\s+(?:prosseguir|continuar|redesenhar|o\s+redesenho|a\s+continuidade|a\s+mudan[çc]a|aplicar|seguir)(?:\b.*)?|sim,?\s+(?:autorizo|aprovo|prosseguir|redesenhar)(?:\b.*)?)\s*[.!]?\s*$`)
 	reOpcaoTexto         = regexp.MustCompile(`(?i)^\s*op[çc][ãa]o\s+([0-9]+)(?:\b.*)?$`)
-	rePaneNoTexto        = regexp.MustCompile(`\b(w[A-Za-z0-9_-]+:p[A-Za-z0-9_-]+)\b`)
+	rePaneDespachoLegado = regexp.MustCompile(`(?i)(?:despacho(?:_intervencao)?:\s*\S+:r\d+:|pane:\s*)(w[A-Za-z0-9_-]+:p[A-Za-z0-9_-]+)`)
 )
 
 func textoRespostaEfetiva(resposta sql.NullString, opcao sql.NullInt64, opcoesJSON sql.NullString) (texto string, ehOpcao bool, tituloOpcao string, acaoOpcao string) {
@@ -485,17 +488,12 @@ func contemNegacaoOuIncerteza(s string) bool {
 
 func perguntaEhDeReenvio(corpus string) bool {
 	s := strings.ToLower(corpus)
-	// O7 R9/R10: pergunta de sentido inverso ("Manter bloqueado...", "Deixar ... bloqueado?") NUNCA autoriza reenvio!
+	// O7 R9/R10/R11: pergunta de sentido inverso ou neutra ("Descartar o reenvio...",
+	// "Registrar no diário...", "Manter bloqueado...") NUNCA autoriza reenvio!
 	if rePerguntaInversa.MatchString(s) {
 		return false
 	}
-	marcadores := []string{"reenvi", "retom", "tentativa", "envio"}
-	for _, m := range marcadores {
-		if strings.Contains(s, m) {
-			return true
-		}
-	}
-	return false
+	return rePerguntaReenvioPos.MatchString(s)
 }
 
 func respostaHumanaAutorizaReenvio(resposta sql.NullString, opcao sql.NullInt64, opcoesJSON sql.NullString) bool {
@@ -507,9 +505,10 @@ func respostaHumanaAutorizaReenvio(resposta sql.NullString, opcao sql.NullInt64,
 		if contemNegacaoOuIncerteza(texto) || titulo == "" || contemNegacaoOuIncerteza(titulo) {
 			return false
 		}
-		// O7 R10: se a opção tem ação tipada explícita, exige ação autorizar_reenvio e coerência do texto.
-		if acao != "" {
-			return acao == "autorizar_reenvio"
+		// O7 R11: ação tipada e opção exibida têm origem comum — se há ação, precisa ser autorizar_reenvio
+		// E o título exibido precisa confirmar afirmativamente o reenvio (bloqueia "Decidir na próxima semana" com acao forjada).
+		if acao != "" && acao != "autorizar_reenvio" {
+			return false
 		}
 		return reAfirmReenvioOpcao.MatchString(titulo)
 	}
@@ -529,11 +528,11 @@ func respostaHumanaResolveDecisao(resposta sql.NullString, opcao sql.NullInt64, 
 		if contemNegacaoOuIncerteza(texto) || titulo == "" || contemNegacaoOuIncerteza(titulo) {
 			return false
 		}
-		// O2 R10: se a opção tem ação tipada explícita, exige ação resolver_episodio e coerência do texto.
-		if acao != "" {
-			return acao == "resolver_episodio"
+		// O2 R11: ação tipada e opção exibida precisam ser coerentes (bloqueia "Analisar alternativas",
+		// "Decidir na próxima semana", "Deliberar no próximo encontro", "Discordo de prosseguir" mesmo com acao=resolver_episodio).
+		if acao != "" && acao != "resolver_episodio" {
+			return false
 		}
-		// Opção sem ação tipada: exige ação conclusiva explícita no título (rejeita "Deixar em aberto"!).
 		return reAfirmDecisaoOpcao.MatchString(titulo)
 	}
 	if contemNegacaoOuIncerteza(texto) {
@@ -558,8 +557,8 @@ func respostaHumanaResolveDecisao(resposta sql.NullString, opcao sql.NullInt64, 
 		if contemNegacaoOuIncerteza(comb) || strings.TrimSpace(o.Titulo) == "" {
 			return false
 		}
-		if ac := strings.ToLower(strings.TrimSpace(o.Acao)); ac != "" {
-			return ac == "resolver_episodio"
+		if ac := strings.ToLower(strings.TrimSpace(o.Acao)); ac != "" && ac != "resolver_episodio" {
+			return false
 		}
 		return reAfirmDecisaoOpcao.MatchString(o.Titulo)
 	}
@@ -567,55 +566,104 @@ func respostaHumanaResolveDecisao(resposta sql.NullString, opcao sql.NullInt64, 
 	return reAfirmDecisaoEstrut.MatchString(texto)
 }
 
+func pendenciaEhVetoIntervencao(resp sql.NullString, respOpcao sql.NullInt64, opcoes sql.NullString) bool {
+	tResp, ehOp, _, acao := textoRespostaEfetiva(resp, respOpcao, opcoes)
+	if ehOp {
+		switch acao {
+		case "encerrar_rodada", "vetar_reenvio", "recusar":
+			return true
+		case "adiar", "retomar_manual", "autorizar_reenvio":
+			// Adiar não é veto permanente; retomar_manual/autorizar_reenvio não vetam.
+			return false
+		}
+		if tResp != "" && reNegacaoDecisao.MatchString(tResp) {
+			return true
+		}
+		return false
+	}
+	return tResp != "" && reNegacaoDecisao.MatchString(tResp)
+}
+
 // despachoVetadoPorIntervencao verifica se existe decisão humana de veto/encerramento de rodada
-// em intervenção P2 vinculada ao despacho (US, rodada, pane). Persiste após reinício e mesmo quando
-// --decisao-humana é omitida ou o transporte atômico é restaurado (O7/S8 R10).
-func despachoVetadoPorIntervencao(ctx context.Context, tx *tx, projeto string, ref, rodada int, pane string) (bool, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT slug, texto, detalhe, resposta, resposta_opcao, opcoes
-		FROM pendencia
-		WHERE projeto = ? AND ref = ? AND tipo = 'decisao'
-		  AND slug LIKE 'intervencao-%'
-		  AND (respondida_em IS NOT NULL OR NOT aberta)`,
+// vinculada ao despacho (P3 Opção 1A via tabela relacional intervencao_despacho, com fallback
+// seguro para registros legados pré-P3 sem colisão de rodada R1/R10 nem de pane na chave).
+func (s *Store) despachoVetadoPorIntervencao(ctx context.Context, tx *tx, projeto string, ref, ciclo, rodada int, despachoID *int64, pane string) (bool, error) {
+	// 1. P3 Opção 1A: vínculo relacional direto em intervencao_despacho (sem parse textual).
+	if s.ultima >= 25 {
+		rows, err := tx.QueryContext(ctx, `SELECT i.despacho_id, i.pane_id, p.resposta, p.resposta_opcao, p.opcoes
+			FROM intervencao_despacho i
+			JOIN pendencia p ON p.projeto = i.projeto AND p.ref = i.ref AND p.numero = i.pendencia_numero
+			WHERE i.projeto = ? AND i.ref = ? AND i.ciclo = ? AND i.rodada = ?
+			  AND (p.respondida_em IS NOT NULL OR NOT p.aberta)`,
+			projeto, ref, ciclo, rodada)
+		if err != nil {
+			return false, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var dID int64
+			var iPane, resp, opcoes sql.NullString
+			var respOpcao sql.NullInt64
+			if err := rows.Scan(&dID, &iPane, &resp, &respOpcao, &opcoes); err != nil {
+				return false, err
+			}
+			if despachoID != nil && *despachoID > 0 && dID == *despachoID {
+				if pendenciaEhVetoIntervencao(resp, respOpcao, opcoes) {
+					return true, nil
+				}
+				continue
+			}
+			if pane != "" && iPane.Valid && iPane.String != "" && iPane.String != pane {
+				continue
+			}
+			if pendenciaEhVetoIntervencao(resp, respOpcao, opcoes) {
+				return true, nil
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return false, err
+		}
+	}
+
+	// 2. Legado/migração pré-P3: pendências importadas via arquivo (slug 'intervencao-%')
+	// ainda sem linha em intervencao_despacho. Usa fronteira exata de rodada (R1 != R10)
+	// e extrai o pane exclusivamente do campo Despacho/pane (nunca da chave no título).
+	rowsLeg, err := tx.QueryContext(ctx, `SELECT p.slug, p.texto, p.detalhe, p.resposta, p.resposta_opcao, p.opcoes
+		FROM pendencia p
+		WHERE p.projeto = ? AND p.ref = ? AND p.tipo = 'decisao'
+		  AND p.slug LIKE 'intervencao-%'
+		  AND NOT EXISTS (
+		    SELECT 1 FROM intervencao_despacho i
+		    WHERE i.projeto = p.projeto AND i.ref = p.ref AND i.pendencia_numero = p.numero
+		  )
+		  AND (p.respondida_em IS NOT NULL OR NOT p.aberta)`,
 		projeto, ref)
 	if err != nil {
 		return false, err
 	}
-	defer rows.Close()
-	rodTag1 := fmt.Sprintf("-r%d-", rodada)
-	rodTag2 := fmt.Sprintf(":r%d:", rodada)
-	rodTag3 := fmt.Sprintf("(r%d,", rodada)
-	rodTag4 := fmt.Sprintf("rodada: r%d", rodada)
-	for rows.Next() {
+	defer rowsLeg.Close()
+	reRodadaExata := regexp.MustCompile(fmt.Sprintf(`(?i)(?:^|[^a-z0-9])(?:r|rodada:\s*r)%d(?:$|[^0-9])`, rodada))
+	for rowsLeg.Next() {
 		var slug, texto string
 		var detalhe, resp, opcoes sql.NullString
 		var respOpcao sql.NullInt64
-		if err := rows.Scan(&slug, &texto, &detalhe, &resp, &respOpcao, &opcoes); err != nil {
+		if err := rowsLeg.Scan(&slug, &texto, &detalhe, &resp, &respOpcao, &opcoes); err != nil {
 			return false, err
 		}
-		comb := strings.ToLower(slug + "\n" + texto + "\n" + detalhe.String)
-		if !strings.Contains(comb, rodTag1) && !strings.Contains(comb, rodTag2) &&
-			!strings.Contains(comb, rodTag3) && !strings.Contains(comb, rodTag4) {
+		comb := slug + "\n" + texto + "\n" + detalhe.String
+		if !reRodadaExata.MatchString(comb) {
 			continue
 		}
 		if pane != "" {
-			if m := rePaneNoTexto.FindStringSubmatch(texto + "\n" + detalhe.String); len(m) == 2 && m[1] != pane {
+			if m := rePaneDespachoLegado.FindStringSubmatch(detalhe.String); len(m) == 2 && m[1] != pane {
 				continue
 			}
 		}
-		// Verifica se a resposta humana foi um veto/encerramento da rodada!
-		tResp, ehOp, _, acao := textoRespostaEfetiva(resp, respOpcao, opcoes)
-		if ehOp {
-			if acao == "encerrar_rodada" || acao == "vetar_reenvio" || acao == "recusar" {
-				return true, nil
-			}
-			if acao == "" && tResp != "" && contemNegacaoOuIncerteza(tResp) {
-				return true, nil
-			}
-		} else if tResp != "" && contemNegacaoOuIncerteza(tResp) {
+		if pendenciaEhVetoIntervencao(resp, respOpcao, opcoes) {
 			return true, nil
 		}
 	}
-	return false, rows.Err()
+	return false, rowsLeg.Err()
 }
 
 func entregaCorrespondeTentativa(ativa RetomadaTentativa, p PedidoRetomada) bool {
@@ -742,7 +790,7 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			} else if p.PaneID != nil {
 				paneVet = *p.PaneID
 			}
-			if vetado, errV := despachoVetadoPorIntervencao(ctx, tx, alvo.Projeto, alvo.Ref, ex.Rodada, paneVet); errV != nil {
+			if vetado, errV := s.despachoVetadoPorIntervencao(ctx, tx, alvo.Projeto, alvo.Ref, ex.Ciclo, ex.Rodada, p.DespachoID, paneVet); errV != nil {
 				return errV
 			} else if vetado {
 				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "retomada_vetada_por_decisao_humana"}
@@ -918,10 +966,6 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 		// versão superior (v1 -> v3) ou outra PR (orq#76 -> skills#76) SEMPRE passa pela
 		// validação de versão vigente e identidade de entrega!
 		if p.RelatorioValido {
-			if p.DryRun {
-				out = ResultadoRetomada{Autorizada: false, Acao: "relatorio_ja_disponivel", BloqueiaApenasUS: true}
-				return nil
-			}
 			prEnt := ""
 			if p.PRURL != nil {
 				prEnt = *p.PRURL
@@ -932,7 +976,7 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			}
 			var maxVerPersistida int
 			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(versao), 0) FROM entrega_rodada
-				WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ? AND pr_url = ?`,
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ? AND LOWER(pr_url) = LOWER(?)`,
 				alvo.Projeto, alvo.Ref, cicloAtual, p.Rodada, prEnt).Scan(&maxVerPersistida); err != nil {
 				return err
 			}
@@ -955,6 +999,10 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 					Impedimento:      "versao_entrega_inferior_a_vigente",
 					BloqueiaApenasUS: true,
 				}
+				return nil
+			}
+			if p.DryRun {
+				out = ResultadoRetomada{Autorizada: false, Acao: "relatorio_ja_disponivel", BloqueiaApenasUS: true}
 				return nil
 			}
 
@@ -1154,7 +1202,7 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 		} else if paneUS != nil {
 			paneVet = *paneUS
 		}
-		if vetado, errV := despachoVetadoPorIntervencao(ctx, tx, alvo.Projeto, alvo.Ref, p.Rodada, paneVet); errV != nil {
+		if vetado, errV := s.despachoVetadoPorIntervencao(ctx, tx, alvo.Projeto, alvo.Ref, cicloAtual, p.Rodada, p.DespachoID, paneVet); errV != nil {
 			return errV
 		} else if vetado {
 			out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "retomada_vetada_por_decisao_humana"}
@@ -1607,7 +1655,7 @@ func (s *Store) AtualizarRetomada(ctx context.Context, coord *Coordenador, ref r
 				}
 				var maxVerPersistida int
 				if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(versao), 0) FROM entrega_rodada
-					WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ? AND pr_url = ?`,
+					WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ? AND LOWER(pr_url) = LOWER(?)`,
 					alvo.Projeto, alvo.Ref, ex.Ciclo, ex.Rodada, prEnt).Scan(&maxVerPersistida); err != nil {
 					return err
 				}
@@ -1726,6 +1774,348 @@ func (s *Store) ListarRetomadas(ctx context.Context, coord *Coordenador, f Filtr
 			out = append(out, r)
 		}
 		return rows.Err()
+	})
+	return out, err
+}
+
+// NovaIntervencaoDespacho solicita à Central o registro direto (P3 Opção 1A) de uma pendência
+// de intervenção humana a partir do identificador canônico do despacho (despacho_controle.id).
+// A Central deriva US, ciclo, rodada, reserva e geração do próprio registro de despacho,
+// conferindo titularidade e garantindo idempotência transacional sem arquivo intermediário.
+type NovaIntervencaoDespacho struct {
+	DespachoID      int64   `json:"despacho_id"`
+	PaneObservado   *string `json:"pane_observado,omitempty"`
+	SessaoObservada *string `json:"sessao_observada,omitempty"`
+	Motivo          string  `json:"motivo,omitempty"`
+	Chave           *string `json:"chave,omitempty"`
+	Relatorio       *string `json:"relatorio,omitempty"`
+	SHA             *string `json:"sha,omitempty"`
+	USEsperada      *string `json:"us_esperada,omitempty"`
+	RodadaEsperada  *int    `json:"rodada_esperada,omitempty"`
+	ReservaEsperada *int64  `json:"reserva_esperada,omitempty"`
+}
+
+// ResultadoIntervencaoDespacho devolve o vínculo canônico da intervenção registrada na Central.
+type ResultadoIntervencaoDespacho struct {
+	DespachoID      int64  `json:"despacho_id"`
+	ReservaID       int64  `json:"reserva_id"`
+	Geracao         int64  `json:"geracao"`
+	OndaID          int64  `json:"onda_id"`
+	US              string `json:"us"`
+	Ciclo           int    `json:"ciclo"`
+	Rodada          int    `json:"rodada"`
+	PaneID          string `json:"pane_id,omitempty"`
+	SessaoObservada string `json:"sessao_observada,omitempty"`
+	Coordenador     string `json:"coordenador"`
+	PendenciaNumero int    `json:"pendencia_numero"`
+	PendenciaChave  string `json:"pendencia_chave"`
+	Estado          string `json:"estado"` // aberta | respondida | resolvida
+	JaExiste        bool   `json:"ja_existe"`
+	Vetada          bool   `json:"vetada"`
+	AcaoEscolhida   string `json:"acao_escolhida,omitempty"`
+}
+
+// RegistrarIntervencaoDespacho implementa TG-145#P3 Opção 1A: cria ou retorna de forma
+// transacional e idempotente a intervenção humana vinculada ao despacho_controle.id.
+func (s *Store) RegistrarIntervencaoDespacho(ctx context.Context, coord *Coordenador, p NovaIntervencaoDespacho) (ResultadoIntervencaoDespacho, error) {
+	if s.ultima < 25 {
+		return ResultadoIntervencaoDespacho{}, &output.Error{
+			Code:     "schema_desatualizado",
+			Cause:    "o banco ainda não tem as tabelas de retomada/intervenção (schema 25)",
+			Recovery: "atualize o orq servidor antes de registrar intervenções por despacho",
+			Exit:     output.ExitConflict,
+		}
+	}
+	if p.DespachoID <= 0 {
+		return ResultadoIntervencaoDespacho{}, uso("--despacho obrigatório e precisa ser positivo", "informe o ID do despacho registrado em despacho_controle (não o ID da reserva)")
+	}
+	motivo := strings.TrimSpace(p.Motivo)
+	if motivo == "" {
+		motivo = "transporte_sem_garantia_sessao"
+	}
+
+	var out ResultadoIntervencaoDespacho
+	err := s.escrever(ctx, func(tx *tx) error {
+		var dID, resvID, geracao, ondaID int64
+		var projeto, papel string
+		var ref, ciclo, rodada int
+		var dSHA, dPane sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT id, reserva_id, geracao, onda_id, projeto, ref, ciclo, papel, rodada, sha, pane_observado
+			FROM despacho_controle WHERE id = ?`, p.DespachoID).
+			Scan(&dID, &resvID, &geracao, &ondaID, &projeto, &ref, &ciclo, &papel, &rodada, &dSHA, &dPane)
+		if semLinha(err) {
+			return &output.Error{
+				Code:     "despacho_nao_encontrado",
+				Cause:    fmt.Sprintf("despacho %d não existe em despacho_controle", p.DespachoID),
+				Recovery: "informe o ID retornado por orq despacho registrar (não confunda com --reserva)",
+				Exit:     output.ExitNotFound,
+			}
+		}
+		if err != nil {
+			return err
+		}
+
+		// Confere titularidade pela reserva vinculada ao despacho.
+		var resvCoord sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT dono FROM reserva WHERE id = ?`, resvID).Scan(&resvCoord); err != nil {
+			return err
+		}
+		usAlvoRef := refs.US{Projeto: projeto, Ref: ref}
+		alvo, err := operarUS(ctx, tx, usAlvoRef, coord)
+		if err != nil {
+			return err
+		}
+		coordChamador := autor(coord, alvo)
+		if resvCoord.Valid && resvCoord.String != "" && coordChamador != "" && resvCoord.String != coordChamador {
+			return &output.Error{
+				Code:     "coordenador_divergente",
+				Cause:    fmt.Sprintf("despacho %d (reserva %d) pertence ao coordenador %q e não pode receber intervenção de %q", dID, resvID, resvCoord.String, coordChamador),
+				Recovery: "execute a intervenção com o coordenador titular da reserva/despacho",
+				Exit:     output.ExitConflict,
+			}
+		}
+		titular := coordChamador
+		if resvCoord.Valid && resvCoord.String != "" {
+			titular = resvCoord.String
+		}
+
+		// Conferência cruzada opcional de parâmetros informados pelo chamador (nunca substituem o despacho).
+		if p.USEsperada != nil && strings.TrimSpace(*p.USEsperada) != "" {
+			uEsp, errU := refs.ParseUS(*p.USEsperada)
+			if errU != nil || (uEsp.Projeto != "" && uEsp.Projeto != projeto) || uEsp.Ref != ref {
+				return &output.Error{
+					Code:     "despacho_us_divergente",
+					Cause:    fmt.Sprintf("despacho %d pertence à US %s e não a %q", dID, usAlvoRef.Chave(), *p.USEsperada),
+					Recovery: "use o ID do despacho correspondente à US alvo",
+					Exit:     output.ExitConflict,
+				}
+			}
+		}
+		if p.RodadaEsperada != nil && *p.RodadaEsperada > 0 && *p.RodadaEsperada != rodada {
+			return &output.Error{
+				Code:     "despacho_rodada_divergente",
+				Cause:    fmt.Sprintf("despacho %d pertence à rodada %d e não à rodada %d", dID, rodada, *p.RodadaEsperada),
+				Recovery: "use o ID do despacho da rodada vigente",
+				Exit:     output.ExitConflict,
+			}
+		}
+		if p.ReservaEsperada != nil && *p.ReservaEsperada > 0 && *p.ReservaEsperada != resvID {
+			return &output.Error{
+				Code:     "despacho_reserva_divergente",
+				Cause:    fmt.Sprintf("despacho %d está vinculado à reserva %d e não à reserva %d", dID, resvID, *p.ReservaEsperada),
+				Recovery: "confira o par --despacho e --reserva do mesmo despacho",
+				Exit:     output.ExitConflict,
+			}
+		}
+
+		// Se a chave da tentativa foi informada e já existe tentativa registrada, confere pertencimento.
+		if p.Chave != nil && strings.TrimSpace(*p.Chave) != "" {
+			ch := strings.TrimSpace(*p.Chave)
+			var tCiclo, tRodada int
+			var tCoord sql.NullString
+			errT := tx.QueryRowContext(ctx, `SELECT ciclo, rodada, coordenador FROM retomada_tentativa
+				WHERE projeto = ? AND ref = ? AND chave = ?`, projeto, ref, ch).Scan(&tCiclo, &tRodada, &tCoord)
+			if errT == nil {
+				if tCiclo != ciclo || tRodada != rodada {
+					return &output.Error{
+						Code:     "tentativa_despacho_divergente",
+						Cause:    fmt.Sprintf("tentativa %q pertence ao ciclo %d/rodada %d, divergente do despacho %d (ciclo %d/rodada %d)", ch, tCiclo, tRodada, dID, ciclo, rodada),
+						Recovery: "informe a chave correspondente ao despacho ou omita --chave",
+						Exit:     output.ExitConflict,
+					}
+				}
+				if tCoord.Valid && tCoord.String != "" && titular != "" && tCoord.String != titular {
+					return &output.Error{
+						Code:     "coordenador_divergente",
+						Cause:    fmt.Sprintf("tentativa %q pertence ao coordenador %q e não a %q", ch, tCoord.String, titular),
+						Recovery: "use o coordenador titular da tentativa",
+						Exit:     output.ExitConflict,
+					}
+				}
+			} else if !semLinha(errT) {
+				return errT
+			}
+		}
+
+		paneEf := ""
+		if dPane.Valid && strings.TrimSpace(dPane.String) != "" {
+			paneEf = strings.TrimSpace(dPane.String)
+		} else if p.PaneObservado != nil && strings.TrimSpace(*p.PaneObservado) != "" {
+			paneEf = strings.TrimSpace(*p.PaneObservado)
+		}
+		sessaoEf := ""
+		if p.SessaoObservada != nil {
+			sessaoEf = strings.TrimSpace(*p.SessaoObservada)
+		}
+
+		// Idempotência transacional: se já existe intervenção para este despacho_id,
+		// devolve o mesmo identificador preservando a resposta humana já registrada!
+		var exNum int
+		var exChave string
+		var exPane, exSessao sql.NullString
+		errEx := tx.QueryRowContext(ctx, `SELECT pendencia_numero, pendencia_chave, pane_id, sessao_observada
+			FROM intervencao_despacho WHERE despacho_id = ?`, dID).
+			Scan(&exNum, &exChave, &exPane, &exSessao)
+		if errEx == nil {
+			var aberta bool
+			var respEm, resEm, resp, opcoes sql.NullString
+			var respOp sql.NullInt64
+			if err := tx.QueryRowContext(ctx, `SELECT aberta, respondida_em, resolvida_em, resposta, resposta_opcao, opcoes
+				FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`, projeto, ref, exNum).
+				Scan(&aberta, &respEm, &resEm, &resp, &respOp, &opcoes); err != nil {
+				return err
+			}
+			estado := "aberta"
+			if !aberta || resEm.Valid {
+				estado = "resolvida"
+			} else if respEm.Valid {
+				estado = "respondida"
+			}
+			// Se a pendência segue aberta e sem resposta, atualiza pane/sessão observada mais recente.
+			if estado == "aberta" && (sessaoEf != "" || paneEf != "") {
+				novoPane := exPane.String
+				if paneEf != "" {
+					novoPane = paneEf
+				}
+				novaSessao := exSessao.String
+				if sessaoEf != "" {
+					novaSessao = sessaoEf
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE intervencao_despacho SET pane_id = ?, sessao_observada = ?, atualizada_em = ? WHERE despacho_id = ?`,
+					nulo(novoPane), nulo(novaSessao), s.agora(), dID); err != nil {
+					return err
+				}
+				exPane = sql.NullString{String: novoPane, Valid: novoPane != ""}
+				exSessao = sql.NullString{String: novaSessao, Valid: novaSessao != ""}
+			}
+			vetada := false
+			acaoEsc := ""
+			if estado != "aberta" {
+				vetada = pendenciaEhVetoIntervencao(resp, respOp, opcoes)
+				_, _, _, acaoEsc = textoRespostaEfetiva(resp, respOp, opcoes)
+			}
+			out = ResultadoIntervencaoDespacho{
+				DespachoID:      dID,
+				ReservaID:       resvID,
+				Geracao:         geracao,
+				OndaID:          ondaID,
+				US:              usAlvoRef.Chave(),
+				Ciclo:           ciclo,
+				Rodada:          rodada,
+				PaneID:          exPane.String,
+				SessaoObservada: exSessao.String,
+				Coordenador:     titular,
+				PendenciaNumero: exNum,
+				PendenciaChave:  exChave,
+				Estado:          estado,
+				JaExiste:        true,
+				Vetada:          vetada,
+				AcaoEscolhida:   acaoEsc,
+			}
+			return nil
+		} else if !semLinha(errEx) {
+			return errEx
+		}
+
+		// Cria a pendência e o vínculo intervencao_despacho na mesma transação!
+		var numero int
+		if err := tx.QueryRowContext(ctx, `UPDATE us SET proxima_pendencia = proxima_pendencia + 1 WHERE projeto = ? AND ref = ? RETURNING proxima_pendencia - 1`,
+			projeto, ref).Scan(&numero); err != nil {
+			return err
+		}
+		pendChave := fmt.Sprintf("%s#P%d", usAlvoRef.Chave(), numero)
+		slug := fmt.Sprintf("intervencao-d%d", dID)
+		paneLabel := paneEf
+		if paneLabel == "" {
+			paneLabel = "desconhecido"
+		}
+		sessaoLabel := sessaoEf
+		if sessaoLabel == "" {
+			sessaoLabel = "ausente"
+		}
+		titulo := fmt.Sprintf("Intervenção humana para retomada de %s (R%d, despacho %d)", usAlvoRef.Chave(), rodada, dID)
+		opcoes := []Opcao{
+			{
+				ID:          1,
+				Titulo:      "Confirmar sessão e retomar manualmente",
+				Descricao:   fmt.Sprintf("Validar a sessão ativa no pane %s e acionar o worker manualmente.", paneLabel),
+				Recomendada: true,
+				Acao:        "retomar_manual",
+			},
+			{
+				ID:        2,
+				Titulo:    "Não retomar e encerrar a rodada",
+				Descricao: "Manter a retomada suspensa e vetar novos envios automáticos nesta rodada.",
+				Acao:      "encerrar_rodada",
+			},
+		}
+		opJSON, err := json.Marshal(opcoes)
+		if err != nil {
+			return err
+		}
+		shaLabel := dSHA.String
+		if p.SHA != nil && strings.TrimSpace(*p.SHA) != "" {
+			shaLabel = strings.TrimSpace(*p.SHA)
+		}
+		if shaLabel == "" {
+			shaLabel = "não informado"
+		}
+		relLabel := "não informado"
+		if p.Relatorio != nil && strings.TrimSpace(*p.Relatorio) != "" {
+			relLabel = strings.TrimSpace(*p.Relatorio)
+		}
+		detalhe := fmt.Sprintf("## Contexto\nA US %s (despacho %d, reserva %d, geração %d, ciclo %d, rodada R%d, papel %s, pane %s, sessão observada %s) teve o envio automático suspenso conforme P2 Opção 1 (%s).\n\n## Pergunta\nComo prosseguir com o despacho %d no pane %s?\n\n## Recomendação\nOpção 1. Validar manualmente a sessão ativa no pane %s antes de acionar o worker, preservando P1 Opção 1A e P2 Opção 1.\n\n## O que fica bloqueado\nApenas o envio automático do despacho %d na US %s. Demais US, detecção e reconciliação seguem normalmente.\n\n## Evidências\n- Despacho ID: %d (reserva %d, geração %d)\n- US: %s, ciclo: %d, rodada: R%d\n- Pane: %s, sessão observada: %s\n- Motivo P2: %s\n- Relatório esperado: %s (SHA: %s)\n",
+			usAlvoRef.Chave(), dID, resvID, geracao, ciclo, rodada, papel, paneLabel, sessaoLabel, motivo,
+			dID, paneLabel, paneLabel, dID, usAlvoRef.Chave(),
+			dID, resvID, geracao, usAlvoRef.Chave(), ciclo, rodada, paneLabel, sessaoLabel, motivo, relLabel, shaLabel)
+
+		agora := s.agora()
+		if _, err := tx.ExecContext(ctx, `INSERT INTO pendencia (projeto, ref, numero, tipo, texto, detalhe, opcoes, slug, pane_origem, aberta, aberta_em)
+			VALUES (?, ?, ?, 'decisao', ?, ?, ?, ?, ?, TRUE, ?)`,
+			projeto, ref, numero, titulo, detalhe, string(opJSON), slug, nulo(paneEf), agora); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO intervencao_despacho
+			(despacho_id, reserva_id, geracao, onda_id, projeto, ref, ciclo, rodada, pane_id, sessao_observada, coordenador, motivo, pendencia_numero, pendencia_chave, criada_em, atualizada_em)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			dID, resvID, geracao, ondaID, projeto, ref, ciclo, rodada, nulo(paneEf), nulo(sessaoEf), titular, motivo, numero, pendChave, agora, agora); err != nil {
+			return err
+		}
+		if err := s.registrar(ctx, tx, evento{
+			coordenador: titular,
+			ondaID:      ondaID,
+			projeto:     projeto,
+			ref:         ref,
+			tipo:        "pend.add",
+			detalhe: map[string]any{
+				"id":          refs.PendID(ref, numero),
+				"tipo":        "decisao",
+				"texto":       titulo,
+				"despacho_id": dID,
+				"pane_origem": nulo(paneEf),
+			},
+		}); err != nil {
+			return err
+		}
+
+		out = ResultadoIntervencaoDespacho{
+			DespachoID:      dID,
+			ReservaID:       resvID,
+			Geracao:         geracao,
+			OndaID:          ondaID,
+			US:              usAlvoRef.Chave(),
+			Ciclo:           ciclo,
+			Rodada:          rodada,
+			PaneID:          paneEf,
+			SessaoObservada: sessaoEf,
+			Coordenador:     titular,
+			PendenciaNumero: numero,
+			PendenciaChave:  pendChave,
+			Estado:          "aberta",
+			JaExiste:        false,
+			Vetada:          false,
+		}
+		return nil
 	})
 	return out, err
 }

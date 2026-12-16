@@ -137,6 +137,7 @@ type Central interface {
 	SolicitarRetomada(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoRetomada) (central.ResultadoRetomada, error)
 	AtualizarRetomada(ctx context.Context, coord *central.Coordenador, ref refs.US, u central.AtualizacaoRetomada) (central.RetomadaTentativa, error)
 	ListarRetomadas(ctx context.Context, coord *central.Coordenador, f central.FiltroRetomadas) ([]central.RetomadaTentativa, error)
+	RegistrarIntervencaoDespacho(ctx context.Context, coord *central.Coordenador, p central.NovaIntervencaoDespacho) (central.ResultadoIntervencaoDespacho, error)
 	AprovarPR(ctx context.Context, coord *central.Coordenador, ref refs.US, a central.AprovacaoPR) (central.PRAprovada, error)
 	RegistrarAchadoRevisao(ctx context.Context, coord *central.Coordenador, ref refs.US, n central.NovoAchadoRevisao) (central.ResultadoAchadoRevisao, error)
 	RegistrarDecisaoClasse(ctx context.Context, coord *central.Coordenador, ref refs.US, d central.DecisaoClasse) (central.RevisaoClasseDecisao, error)
@@ -188,7 +189,7 @@ var metodos = map[string]bool{
 	"ReservarCapacidade": true, "RenovarReserva": true, "LiberarReserva": true, "ConferirReserva": false,
 	"ListarReservas": false, "CapacidadeMaquina": false, "DefinirCapacidadeMaquina": true,
 	"RegistrarDespacho": true, "RegistrarConferenciaDespacho": true,
-	"SolicitarRetomada": true, "AtualizarRetomada": true, "ListarRetomadas": false,
+	"SolicitarRetomada": true, "AtualizarRetomada": true, "ListarRetomadas": false, "RegistrarIntervencaoDespacho": true,
 	"AprovarPR": true, "RegistrarAchadoRevisao": true, "RegistrarDecisaoClasse": true, "ConsultarRecorrencia": false,
 	"AssinarCI": true, "CancelarAssinaturaCI": true, "ListarAssinaturasCI": false,
 	"RegistrarObservacaoCI": true, "RegistrarSinalCI": true, "AvisosCIPendentes": false,

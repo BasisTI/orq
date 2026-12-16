@@ -14,13 +14,13 @@ func (a *App) usRetomadaCmd() *cobra.Command {
 		Use:   "retomada",
 		Short: "Coordena retomada idempotente de sessões ociosas da US",
 	}
-	cmd.AddCommand(a.usRetomadaSolicitarCmd(), a.usRetomadaAtualizarCmd(), a.usRetomadaListarCmd())
+	cmd.AddCommand(a.usRetomadaSolicitarCmd(), a.usRetomadaAtualizarCmd(), a.usRetomadaListarCmd(), a.usRetomadaIntervencaoCmd())
 	return cmd
 }
 
 func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
 	var ciclo, rodada, maxTentativas, versaoEntrega int
-	var reservaID, geracao int64
+	var despachoID, reservaID, geracao int64
 	var chave, papel, modo, motivo, pane, sessao, prURL, sha, statusPane, fimTestes, provaNaoEnvio, decisaoHumana string
 	var backgroundAtivo, relatorioValido, dryRun, somenteReconciliar, reconciliarAnterior, confirmarPreEnvio bool
 	cmd := &cobra.Command{
@@ -51,6 +51,9 @@ func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
 			}
 			if cmd.Flags().Changed("papel") {
 				p.Papel = &papel
+			}
+			if cmd.Flags().Changed("despacho") {
+				p.DespachoID = &despachoID
 			}
 			if cmd.Flags().Changed("reserva") {
 				p.ReservaID = &reservaID
@@ -105,6 +108,7 @@ func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
 	cmd.Flags().StringVar(&papel, "papel", "", "papel esperado no despacho (planejamento, implementacao ou revisao)")
 	cmd.Flags().StringVar(&modo, "modo", central.ModoRetomadaAutomatica, "modo: automatica ou manual")
 	cmd.Flags().StringVar(&motivo, "motivo", "ocioso_sem_relatorio", "motivo da retomada")
+	cmd.Flags().Int64Var(&despachoID, "despacho", 0, "id do despacho registrado (despacho_controle.id)")
 	cmd.Flags().Int64Var(&reservaID, "reserva", 0, "id da reserva ativa para revalidação")
 	cmd.Flags().Int64Var(&geracao, "geracao", 0, "geração (fencing) da reserva ativa")
 	cmd.Flags().StringVar(&pane, "pane", "", "pane da sessão (ex.: w1:p31)")
@@ -220,5 +224,75 @@ func (a *App) usRetomadaListarCmd() *cobra.Command {
 	cmd.Flags().Int64Var(&onda, "onda", 0, "filtra pelo id da onda")
 	cmd.Flags().IntVar(&ciclo, "ciclo", 0, "filtra pelo ciclo")
 	cmd.Flags().IntVar(&rodada, "rodada", 0, "filtra pela rodada")
+	return cmd
+}
+
+func (a *App) usRetomadaIntervencaoCmd() *cobra.Command {
+	var despachoID, reservaID int64
+	var rodada int
+	var pane, sessao, motivo, chave, relatorio, sha, usEsperada string
+	cmd := &cobra.Command{
+		Use:   "intervencao",
+		Short: "Registra diretamente na Central a intervenção humana vinculada a um despacho (P3 Opção 1A)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			st, err := a.store(ctx)
+			if err != nil {
+				return err
+			}
+			coord, err := a.coordOpcional(ctx, st)
+			if err != nil {
+				return err
+			}
+			p := central.NovaIntervencaoDespacho{
+				DespachoID: despachoID,
+				Motivo:     motivo,
+			}
+			if cmd.Flags().Changed("pane") {
+				p.PaneObservado = &pane
+			}
+			if cmd.Flags().Changed("sessao") {
+				p.SessaoObservada = &sessao
+			}
+			if cmd.Flags().Changed("chave") {
+				p.Chave = &chave
+			}
+			if cmd.Flags().Changed("relatorio") {
+				p.Relatorio = &relatorio
+			}
+			if cmd.Flags().Changed("sha") {
+				p.SHA = &sha
+			}
+			if cmd.Flags().Changed("us") {
+				p.USEsperada = &usEsperada
+			}
+			if cmd.Flags().Changed("rodada") {
+				p.RodadaEsperada = &rodada
+			}
+			if cmd.Flags().Changed("reserva") {
+				p.ReservaEsperada = &reservaID
+			}
+			res, err := st.RegistrarIntervencaoDespacho(ctx, coord, p)
+			if err != nil {
+				return err
+			}
+			return a.emit(res, func(w io.Writer) error {
+				_, err := fmt.Fprintf(w, "intervencao despacho=%d us=%s r%d pendencia=%s estado=%s ja_existe=%v vetada=%v\n",
+					res.DespachoID, res.US, res.Rodada, res.PendenciaChave, res.Estado, res.JaExiste, res.Vetada)
+				return err
+			})
+		},
+	}
+	cmd.Flags().Int64Var(&despachoID, "despacho", 0, "id do despacho registrado na Central (despacho_controle.id, obrigatório)")
+	cmd.Flags().StringVar(&pane, "pane", "", "pane observado do worker")
+	cmd.Flags().StringVar(&sessao, "sessao", "", "sessão observada do worker")
+	cmd.Flags().StringVar(&motivo, "motivo", "transporte_sem_garantia_sessao", "motivo da intervenção humana")
+	cmd.Flags().StringVar(&chave, "chave", "", "chave da tentativa de retomada (opcional, validada se já existir)")
+	cmd.Flags().StringVar(&relatorio, "relatorio", "", "caminho do relatório esperado (evidência)")
+	cmd.Flags().StringVar(&sha, "sha", "", "SHA esperado da rodada (evidência)")
+	cmd.Flags().StringVar(&usEsperada, "us", "", "US esperada para conferência cruzada (opcional; destino deriva do despacho)")
+	cmd.Flags().IntVar(&rodada, "rodada", 0, "rodada esperada para conferência cruzada (opcional; destino deriva do despacho)")
+	cmd.Flags().Int64Var(&reservaID, "reserva", 0, "id da reserva esperada para conferência cruzada (opcional; não substitui --despacho)")
 	return cmd
 }

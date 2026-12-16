@@ -209,7 +209,9 @@ func normalizarPRURL(raw string) (string, error) {
 	if err != nil {
 		return "", uso(err.Error(), "informe uma URL válida de PR (GitHub) ou MR (GitLab)")
 	}
-	return m.URL, nil
+	// O10 R11: canonicaliza caixa segundo a forja (GitHub owner/repo e GitLab grupo/projeto são case-insensitive)
+	// para que BasisTI/orq#76 e basisti/orq#76 compartilhem a mesma identidade em leituras e escritas.
+	return strings.ToLower(m.URL), nil
 }
 
 func validarNovoAchado(n *NovoAchadoRevisao) error {
@@ -320,7 +322,7 @@ func scanDecisaoClasse(scan func(dest ...any) error) (RevisaoClasseDecisao, erro
 }
 
 func gerarCodigoEscalada(projeto string, ref, ciclo int, prURL, classe string, sequencia int) string {
-	sum := sha256.Sum256([]byte(prURL))
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(prURL))))
 	hash6 := hex.EncodeToString(sum[:])[:6]
 	return fmt.Sprintf("esc-%s-%d-c%d-%s-%s-e%d", strings.ToLower(projeto), ref, ciclo, hash6, strings.ToLower(classe), sequencia)
 }

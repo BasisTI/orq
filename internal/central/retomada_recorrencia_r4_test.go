@@ -375,7 +375,7 @@ func TestRegressaoR4_O2RespostaCruzadaP1VsP10EO9HistoricoEpisodios(t *testing.T)
 	}
 	achouOrq := false
 	for _, cl := range mAntesP2.PorClasse {
-		if cl.PRURL == prOrq && cl.ClasseCausa == "alfa" {
+		if strings.EqualFold(cl.PRURL, prOrq) && cl.ClasseCausa == "alfa" {
 			achouOrq = true
 			if cl.TempoAteDecisaoS == nil || *cl.TempoAteDecisaoS <= 0 || cl.DecisoesDesenho != 1 || cl.EscaladasClasse != 2 {
 				t.Fatalf("O9 R4: antes de P2 esperava TempoAteDecisaoS>0, DecisoesDesenho=1, EscaladasClasse=2, veio %+v", cl)

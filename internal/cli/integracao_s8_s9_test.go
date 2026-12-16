@@ -53,9 +53,22 @@ func TestIntegracaoS8S9IntervencaoEReconciliacaoP2(t *testing.T) {
 	if err := json.Unmarshal([]byte(resvOut), &resv); err != nil {
 		t.Fatalf("parse reserva: %v", err)
 	}
+	tmp := t.TempDir()
+	contratoPath := filepath.Join(tmp, "contrato-s8s9.json")
+	contratoJSON := `{"versao_contrato":"1.0","politica":"separacao-familias-v1","hash_politica":"sha256:r11s8s9000000000000000000000000000000000000000000000000000000000","status":"selecionado","onda":"` + jsonNumber(onda.ID) + `","projeto":"orq","us":"orq/145","papel":"implementacao","rodada":1,"sha":"eb462b5","escopo_autorizacao":{"escopo":"mr-pronta","aliases_autorizados":["claude-impl"],"modo_autonomo":true},"escolhido":{"alias":"claude-impl","harness":"claude","modelo":"claude-sonnet-4","esforco":"medium","familia":"claude"}}`
+	if err := os.WriteFile(contratoPath, []byte(contratoJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	despOut := mustOK("despacho", "validar", "--contrato", contratoPath, "--reserva", jsonNumber(resv.ID))
+	var desp struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(despOut), &desp); err != nil || desp.ID <= 0 {
+		t.Fatalf("parse despacho: %v (%s)", err, despOut)
+	}
+	mustOK("despacho", "conferir", "--contrato", contratoPath, "--reserva", jsonNumber(resv.ID), "--pane", "w1:p31", "--harness", "claude", "--modelo", "claude-sonnet-4", "--esforco", "medium")
 	mustOK("reserva", "renovar", jsonNumber(resv.ID), "--dono", "coord-145", "--geracao", jsonNumber(resv.Geracao), "--pane", "w1:p31", "--status", "exec", "--papel", "implementacao", "--rodada", "1")
 
-	tmp := t.TempDir()
 	fakeBin := filepath.Join(tmp, "bin")
 	pendDir := filepath.Join(tmp, "orq", "TG-145", "pendencias")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -108,45 +121,44 @@ func TestIntegracaoS8S9IntervencaoEReconciliacaoP2(t *testing.T) {
 		return rc, string(out)
 	}
 
-	// 1. S8: sem --pendencias-dir NÃO pode emitir falso intervencao_humana_sessao!
-	rcSemDir, outSemDir := runRet("coord-145", "--chave", "s8-semdir")
-	if rcSemDir != 14 || !strings.Contains(outSemDir, `"acao":"erro_intervencao"`) {
-		t.Fatalf("S8: sem --pendencias-dir esperava rc=14 erro_intervencao, veio rc=%d out=%s", rcSemDir, outSemDir)
+	// 1. S8 (P3 Opção 1A): sem --despacho NÃO pode emitir falso intervencao_humana_sessao!
+	rcSemDesp, outSemDesp := runRet("coord-145", "--chave", "s8-semdesp")
+	if rcSemDesp != 14 || !strings.Contains(outSemDesp, `"acao":"erro_intervencao"`) {
+		t.Fatalf("S8 (P3 1A): sem --despacho esperava rc=14 erro_intervencao, veio rc=%d out=%s", rcSemDesp, outSemDesp)
 	}
 
-	// 2. S8: com --pendencias-dir gera arquivo completo, importa via `orq pend importar` e abre pendência na Central!
-	rcP2, outP2 := runRet("coord-145", "--chave", "s8-chave-1", "--pendencias-dir", pendDir)
+	// 2. S8 (P3 Opção 1A): com --despacho cria intervenção diretamente na Central (sem arquivo em pendDir)!
+	rcP2, outP2 := runRet("coord-145", "--chave", "s8-chave-1", "--despacho", jsonNumber(desp.ID), "--pendencias-dir", pendDir)
 	if rcP2 != 12 || !strings.Contains(outP2, `"acao":"intervencao_humana_sessao"`) {
 		t.Fatalf("S8: esperava rc=12 intervencao_humana_sessao, veio rc=%d out=%s", rcP2, outP2)
 	}
 	var respP2 struct {
-		PendenciaArquivo string `json:"pendencia_arquivo"`
-		PendenciaChave   string `json:"pendencia_chave"`
+		PendenciaChave string `json:"pendencia_chave"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(outP2)), &respP2); err != nil {
 		t.Fatalf("S8: parse JSON: %v (%s)", err, outP2)
 	}
-	if respP2.PendenciaArquivo == "" || respP2.PendenciaChave == "" {
-		t.Fatalf("S8: esperava pendencia_arquivo e pendencia_chave preenchidos, veio %+v", respP2)
+	if respP2.PendenciaChave == "" {
+		t.Fatalf("S8: esperava pendencia_chave preenchida, veio %+v", respP2)
 	}
 	// Verifica que a pendência está realmente aberta na Central (`orq pend list --abertas`)!
 	abertasOut := mustOK("pend", "list", "--abertas")
 	if !strings.Contains(abertasOut, respP2.PendenciaChave) {
 		t.Fatalf("S8: pendência %s não apareceu em `orq pend list --abertas`: %s", respP2.PendenciaChave, abertasOut)
 	}
-	// Verifica zero tentativas órfãs na tabela retomada_tentativa
+	// Verifica zero tentativas órfãs na tabela retomada_tentativa e zero arquivos .md criados!
 	listRet0 := mustOK("us", "retomada", "listar", "orq/145", "--rodada", "1")
 	if strings.TrimSpace(listRet0) != "[]" {
 		t.Fatalf("S8: não deveria haver tentativa órfã, veio %s", listRet0)
 	}
+	if mds, err := filepath.Glob(filepath.Join(pendDir, "*.md")); err != nil || len(mds) != 0 {
+		t.Fatalf("S8 (P3 1A): não deveria criar arquivo .md em %s, veio %d (%v)", pendDir, len(mds), mds)
+	}
 
-	// 3. S8 idempotência: repetir a mesma chamada (ou com pendência aberta) mantém 1 arquivo e 1 pendência aberta!
-	rcRep, outRep := runRet("coord-145", "--chave", "s8-chave-1", "--pendencias-dir", pendDir)
+	// 3. S8 idempotência: repetir a mesma chamada (ou com pendência aberta) mantém 0 arquivos e 1 pendência aberta!
+	rcRep, outRep := runRet("coord-145", "--chave", "s8-chave-1", "--despacho", jsonNumber(desp.ID), "--pendencias-dir", pendDir)
 	if rcRep != 12 {
 		t.Fatalf("S8 idempotência: esperava rc=12, veio rc=%d out=%s", rcRep, outRep)
-	}
-	if mds, err := filepath.Glob(filepath.Join(pendDir, "*.md")); err != nil || len(mds) != 1 {
-		t.Fatalf("S8 idempotência: esperava exatamente 1 arquivo .md em %s, veio %d (%v)", pendDir, len(mds), mds)
 	}
 
 	// Responde com opção 1 (não veto) e resolve a pendência de intervenção para limpar o estado antes de testar S9!

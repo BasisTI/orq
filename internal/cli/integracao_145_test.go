@@ -172,9 +172,22 @@ func TestIntegracaoCLI145RetomadaRecorrenciaMetricas(t *testing.T) {
 		if err := json.Unmarshal([]byte(resv145Out), &resv145); err != nil {
 			t.Fatalf("parse reserva 145: %v", err)
 		}
+		tmp := t.TempDir()
+		contratoPath := filepath.Join(tmp, "contrato-145.json")
+		contratoJSON := `{"versao_contrato":"1.0","politica":"separacao-familias-v1","hash_politica":"sha256:r11integ00000000000000000000000000000000000000000000000000000000","status":"selecionado","onda":"` + jsonNumber(onda.ID) + `","projeto":"orq","us":"orq/145","papel":"implementacao","rodada":1,"sha":"43dabb8","escopo_autorizacao":{"escopo":"mr-pronta","aliases_autorizados":["claude-impl"],"modo_autonomo":true},"escolhido":{"alias":"claude-impl","harness":"claude","modelo":"claude-sonnet-4","esforco":"medium","familia":"claude"}}`
+		if err := os.WriteFile(contratoPath, []byte(contratoJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		desp145Out := mustOK("despacho", "validar", "--contrato", contratoPath, "--reserva", jsonNumber(resv145.ID))
+		var desp145 struct {
+			ID int64 `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(desp145Out), &desp145); err != nil || desp145.ID <= 0 {
+			t.Fatalf("parse despacho 145: %v (%s)", err, desp145Out)
+		}
+		mustOK("despacho", "conferir", "--contrato", contratoPath, "--reserva", jsonNumber(resv145.ID), "--pane", "w1:p32", "--harness", "claude", "--modelo", "claude-sonnet-4", "--esforco", "medium")
 		mustOK("reserva", "renovar", jsonNumber(resv145.ID), "--dono", "coord-145", "--geracao", jsonNumber(resv145.Geracao), "--pane", "w1:p32", "--status", "exec", "--papel", "implementacao", "--rodada", "1")
 
-		tmp := t.TempDir()
 		fakeBin := filepath.Join(tmp, "bin")
 		pendDir := filepath.Join(tmp, "pendencias")
 		if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -183,8 +196,9 @@ func TestIntegracaoCLI145RetomadaRecorrenciaMetricas(t *testing.T) {
 		if err := os.Symlink(orqTestBin, filepath.Join(fakeBin, "orq")); err != nil {
 			t.Fatal(err)
 		}
-		// 4a. P2 Opção 1: com Herdr no formato instalado (sem --session-id em agent prompt --help),
-		// retomar-worker.sh suspende envio automático com saída 12 (intervencao_humana_sessao) e 0 prompts!
+		// 4a. P2 Opção 1 + P3 Opção 1A: com Herdr no formato instalado (sem --session-id em agent prompt --help),
+		// retomar-worker.sh suspende envio automático com saída 12 (intervencao_humana_sessao), cria a intervenção
+		// diretamente na Central pelo --despacho (0 arquivos em pendDirP2) e envia 0 prompts!
 		herdrRealSemGarantia := "#!/bin/bash\ncase \"$1:$2\" in\n  agent:get) echo '{\"result\":{\"agent\":{\"name\":\"w1\",\"agent_status\":\"done\",\"pane_id\":\"w1:p32\",\"terminal_id\":\"T-32\",\"agent_session\":{\"value\":\"sess-A\"}}}}' ;;\n  pane:process-info) echo '{\"result\":{\"process_info\":{\"foreground_processes\":[{\"pid\":999}]}}}' ;;\n  agent:prompt) [ \"${3:-}\" = \"--help\" ] && echo 'Usage: herdr agent prompt <TARGET> <TEXT> [--wait]' && exit 0; echo 'ERRO_PROMPT_NAO_DEVERIA_SER_CHAMADO' >&2; exit 1 ;;\nesac\n"
 		if err := os.WriteFile(filepath.Join(fakeBin, "herdr"), []byte(herdrRealSemGarantia), 0o755); err != nil {
 			t.Fatal(err)
@@ -209,6 +223,7 @@ func TestIntegracaoCLI145RetomadaRecorrenciaMetricas(t *testing.T) {
 			"--us", "orq/145",
 			"--rodada", "1",
 			"--onda", jsonNumber(onda.ID),
+			"--despacho", jsonNumber(desp145.ID),
 			"--reserva", jsonNumber(resv145.ID),
 			"--geracao", jsonNumber(resv145.Geracao),
 			"--pane", "w1:p32",
@@ -225,10 +240,10 @@ func TestIntegracaoCLI145RetomadaRecorrenciaMetricas(t *testing.T) {
 			PendenciaChave string `json:"pendencia_chave"`
 		}
 		if err := json.Unmarshal([]byte(strings.TrimSpace(string(outRetP2))), &respP2); err != nil || respP2.PendenciaChave == "" {
-			t.Fatalf("O6/P2: esperava pendencia_chave importada, veio %s", string(outRetP2))
+			t.Fatalf("O6/P2: esperava pendencia_chave criada na Central, veio %s", string(outRetP2))
 		}
-		if mds, err := filepath.Glob(filepath.Join(pendDirP2, "*.md")); err != nil || len(mds) != 1 {
-			t.Fatalf("O6/P2: esperava 1 arquivo .md de intervenção humana em %s, veio %d (err=%v)", pendDirP2, len(mds), err)
+		if mds, err := filepath.Glob(filepath.Join(pendDirP2, "*.md")); err != nil || len(mds) != 0 {
+			t.Fatalf("O6/P3 1A: não deveria criar arquivo .md de intervenção em %s, veio %d (err=%v)", pendDirP2, len(mds), err)
 		}
 		// Responde com opção 1 (não veto) e resolve a pendência de intervenção P2 antes de testar o controle positivo atômico.
 		mustOK("pend", "responder", respP2.PendenciaChave, "--opcao", "1")
