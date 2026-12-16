@@ -120,7 +120,7 @@ func TestR12DespachoVigenteETitularNasTresOperacoes(t *testing.T) {
 	}
 
 	// S8: sessão muda de A para B com a intervenção aberta: vínculo, texto e diário passam a mostrar B.
-	intB, err := st.RegistrarIntervencaoDespacho(ctx, &c1, NovaIntervencaoDespacho{DespachoID: desp1.ID, SessaoObservada: ponteiro("B"), SomenteExistente: true})
+	intB, err := st.RegistrarIntervencaoDespacho(ctx, &c1, NovaIntervencaoDespacho{DespachoID: desp1.ID, PaneObservado: ponteiro("w1:p31"), SessaoObservada: ponteiro("B"), SomenteExistente: true})
 	if err != nil || !intB.JaExiste || !intB.SessaoAtualizada || intB.SessaoObservada != "B" || intB.SessaoAbertura != "A" || intB.PendenciaChave != int1.PendenciaChave {
 		t.Fatalf("S8: esperava sessão vigente B com a mesma pendência, veio %+v err=%v", intB, err)
 	}
@@ -139,7 +139,7 @@ func TestR12DespachoVigenteETitularNasTresOperacoes(t *testing.T) {
 		t.Fatalf("S8: esperava 1 evento us.intervencao_sessao, veio %d", n)
 	}
 	// Repetir com a mesma sessão não grava de novo (idempotente).
-	if intB2, err := st.RegistrarIntervencaoDespacho(ctx, &c1, NovaIntervencaoDespacho{DespachoID: desp1.ID, SessaoObservada: ponteiro("B")}); err != nil || intB2.SessaoAtualizada {
+	if intB2, err := st.RegistrarIntervencaoDespacho(ctx, &c1, NovaIntervencaoDespacho{DespachoID: desp1.ID, PaneObservado: ponteiro("w1:p31"), SessaoObservada: ponteiro("B")}); err != nil || intB2.SessaoAtualizada {
 		t.Fatalf("S8: repetição com a mesma sessão não deveria regravar, veio %+v err=%v", intB2, err)
 	}
 
@@ -374,6 +374,7 @@ func TestR12IdentidadeCanonicaDaPR(t *testing.T) {
 	}
 	for _, v := range []string{
 		"https://github.com:443/BasisTI/orq/pull/76",
+		"https://github.com.:443/BasisTI/orq/pull/76",
 		"http://github.com/BasisTI/orq/pull/76",
 		"http://github.com:80/basisti/orq/pull/76",
 		"https://GITHUB.com/basisti/ORQ/pull/76/",

@@ -35,7 +35,7 @@ autor: coord-145
 opcoes:
   - id: 1
     titulo: %s
-    descricao: Escolha do catálogo controlado.
+    descricao: Unifica a fonte de verdade da classe.
     recomendada: true
     acao: %s
   - id: 2

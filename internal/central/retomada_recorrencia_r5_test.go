@@ -101,17 +101,17 @@ func TestRegressaoR5_O7ProvaInsuficienteCancelamentoEDecisaoNegativa(t *testing.
 		PaneID: ponteiro("w1:p31"), StatusPane: "done", MaxTentativas: 2,
 		ReconciliarAnterior: true, DecisaoHumana: ponteiro(pNeg.Chave),
 	})
-	if !errors.As(errNeg, &oe) || oe.Code != "decisao_humana_negativa" {
-		t.Fatalf("O7 R5 (negada): esperava decisao_humana_negativa para 'Não reenviar', veio %v", errNeg)
+	if !errors.As(errNeg, &oe) || oe.Code != CodigoPendenciaNaoCorrespondente {
+		t.Fatalf("O7 R5 (negada): esperava recusa por falta de vínculo para 'Não reenviar', veio %v", errNeg)
 	}
 
 	// Controle positivo: resposta humana afirmativa ("Sim, autorizado reenviar") libera com limite 2.
-	pSim, err := st.AbrirPendencia(ctx, &c, u, "decisao", "Reenviar o7-envio1?", "w1:p31")
+	pSim, err := st.AbrirDecisaoReenvio(ctx, &c, u, pre.Retomada.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pSimRef, _ := refs.ParsePend(pSim.Chave)
-	if err := responderOpcaoCatalogo(st, &c, pSimRef, AcaoAutorizarReenvio, "Autorizar novo envio"); err != nil {
+	if _, err := st.ResponderPendencia(ctx, &c, pSimRef, Resposta{Opcao: ponteiro(1), Por: "chat"}); err != nil {
 		t.Fatal(err)
 	}
 	rSim, err := st.SolicitarRetomada(ctx, &c, u, PedidoRetomada{

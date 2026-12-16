@@ -22,7 +22,7 @@ func codigoErro(err error) string {
 func responderOpcaoCatalogo(st *Store, c *Coordenador, ref refs.Pend, acao, titulo string) error {
 	ctx := context.Background()
 	opcoes := []Opcao{
-		{ID: 1, Titulo: titulo, Descricao: "Escolha do catálogo controlado.", Recomendada: true, Acao: acao},
+		{ID: 1, Titulo: titulo, Recomendada: true, Acao: acao},
 		{ID: 2, Titulo: "Recusar", Descricao: "Recusar a proposta.", Acao: AcaoRecusar},
 	}
 	b, err := json.Marshal(opcoes)

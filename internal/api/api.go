@@ -18,7 +18,8 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // Versao é a versão da API. Suba quando um método mudar de assinatura ou de sentido, inclusive
 // quando um tipo que cruza a API ganhar campo: cliente e servidor de versões diferentes se
 // recusam, em vez de perder campo em silêncio. (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142; v9 inclui observação e aviso de CI 2D / orq #143; v10 inclui métricas integradas 2E com espera de CI, P50/P90 e lacunas / orq #144; v11 inclui retomada idempotente, classes de causa por PR/achado e métricas de recorrência / orq #145; v12 inclui a intervenção só de consulta e a vigência do despacho na intervenção / orq #145 R12.)
-const Versao = 12
+// v13 vincula a decisão à tentativa e fornece as opções do episódio.
+const Versao = 13
 
 // Rotas e cabeçalho da API.
 const (
@@ -137,6 +138,7 @@ type Central interface {
 	SolicitarRetomada(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoRetomada) (central.ResultadoRetomada, error)
 	AtualizarRetomada(ctx context.Context, coord *central.Coordenador, ref refs.US, u central.AtualizacaoRetomada) (central.RetomadaTentativa, error)
 	ListarRetomadas(ctx context.Context, coord *central.Coordenador, f central.FiltroRetomadas) ([]central.RetomadaTentativa, error)
+	AbrirDecisaoReenvio(ctx context.Context, coord *central.Coordenador, ref refs.US, id int64) (central.Pendencia, error)
 	RegistrarIntervencaoDespacho(ctx context.Context, coord *central.Coordenador, p central.NovaIntervencaoDespacho) (central.ResultadoIntervencaoDespacho, error)
 	AprovarPR(ctx context.Context, coord *central.Coordenador, ref refs.US, a central.AprovacaoPR) (central.PRAprovada, error)
 	RegistrarAchadoRevisao(ctx context.Context, coord *central.Coordenador, ref refs.US, n central.NovoAchadoRevisao) (central.ResultadoAchadoRevisao, error)
@@ -189,7 +191,7 @@ var metodos = map[string]bool{
 	"ReservarCapacidade": true, "RenovarReserva": true, "LiberarReserva": true, "ConferirReserva": false,
 	"ListarReservas": false, "CapacidadeMaquina": false, "DefinirCapacidadeMaquina": true,
 	"RegistrarDespacho": true, "RegistrarConferenciaDespacho": true,
-	"SolicitarRetomada": true, "AtualizarRetomada": true, "ListarRetomadas": false, "RegistrarIntervencaoDespacho": true,
+	"SolicitarRetomada": true, "AtualizarRetomada": true, "ListarRetomadas": false, "RegistrarIntervencaoDespacho": true, "AbrirDecisaoReenvio": true,
 	"AprovarPR": true, "RegistrarAchadoRevisao": true, "RegistrarDecisaoClasse": true, "ConsultarRecorrencia": false,
 	"AssinarCI": true, "CancelarAssinaturaCI": true, "ListarAssinaturasCI": false,
 	"RegistrarObservacaoCI": true, "RegistrarSinalCI": true, "AvisosCIPendentes": false,

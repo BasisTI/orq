@@ -564,34 +564,13 @@ func (s *Store) validarReservaAgenteTx(
 	return resIDValido, resGerValida, resPaneValido, "", nil
 }
 
+// Só linhas de evidência inteiras ou o campo final do contexto gerado
+// identificam o despacho legado. A chave livre pode conter "despacho:...".
 var (
-	reNegacaoDecisao     = regexp.MustCompile(`(?i)\b(n[ãa]o|nunca|jamais|rejeit\w*|recus\w*|negad\w*|negar|veto|vetad\w*|vedad\w*|vedar|proib\w*|abort\w*|cancel\w*|imped\w*|suspen\w*|parar|desist\w*|contra|indevid\w*|interromp\w*|encerrar|bloque\w*|manter\s+bloque\w*|sem\s+reenvio|discord\w*|descart\w*)\b`)
-	reIncertezaDecisao   = regexp.MustCompile(`(?i)\b(amanh[ãa]|depois|talvez|ainda\s+vou|vou\s+decidir|vou\s+pensar|posso|indecis\w*|d[úu]vid\w*|pendente|aguard\w*|esper\w*|adiar|adiad\w*|posterg\w*|somente\s+se|apenas\s+se|desde\s+que|condicion\w*|caso\s+|se\s+a\s+|se\s+o\s+|se\s+houver|se\s+for|recebimento|recebido|ci[êe]ncia|ciente|anotado|lido|acusar|em\s+aberto|deixar\s+em\s+aberto|reservar\s+a\s+decis[ãa]o|outra\s+reuni[ãa]o|analis\w*|deliber\w*|pr[óo]xim[ao]\s+(?:semana|encontro|reuni[ãa]o|dia|ciclo))\b`)
-	rePerguntaInversa    = regexp.MustCompile(`(?i)\b(manter\s+bloque\w*|deixar\b.*\bbloque\w*|impedir|proibir|bloquear|cancelar|vedar|suspender|encerrar|n[ãa]o\s+reenvi\w*|n[ãa]o\s+retom\w*|descart\w*|registrar\s+no\s+di[áa]rio|arquiv\w*|ignor\w*|adiar|posterg\w*)\b`)
-	rePerguntaReenvioPos = regexp.MustCompile(`(?i)\b(reenvi\w*|retom\w*|novo\s+envio|nova\s+tentativa)\b`)
-	// O7 R12: no legado pré-P3 a rodada, a US e o pane do veto vêm SÓ do campo estruturado do despacho
-	// (`Despacho:`/`despacho_intervencao: <us>:r<N>:<pane>`) ou do prefixo fixo do título gerado — nunca
-	// da chave livre ("origem-r1") nem do texto solto.
-	reDespachoLegado = regexp.MustCompile(`(?i)despacho(?:_intervencao)?:\s*([a-z0-9._-]+/[0-9]+):r([0-9]+):(w[A-Za-z0-9_-]+:p[A-Za-z0-9_-]+)`)
+	reDespachoLegado = regexp.MustCompile(`(?im)^[ \t]*(?:-[ \t]+)?despacho(?:_intervencao)?:[ \t]*([a-z0-9._-]+/[0-9]+):r([0-9]+):(w[a-z0-9_-]+:p[a-z0-9_-]+)[ \t]*\r?$`)
+	reContextoLegado = regexp.MustCompile(`(?im)^A US [^\n]*, despacho_intervencao: ([a-z0-9._-]+/[0-9]+):r([0-9]+):(w[a-z0-9_-]+:p[a-z0-9_-]+)\)(?: ficou ociosa[^\n]*)?\r?$`)
 	reTituloLegado   = regexp.MustCompile(`^Intervenção humana para retomada de ([a-z0-9._-]+/[0-9]+) \(R([0-9]+)[,)]`)
 )
-
-func contemNegacaoOuIncerteza(s string) bool {
-	if strings.Contains(s, "?") {
-		return true
-	}
-	return reNegacaoDecisao.MatchString(s) || reIncertezaDecisao.MatchString(s)
-}
-
-func perguntaEhDeReenvio(corpus string) bool {
-	s := strings.ToLower(corpus)
-	// O7 R9/R10/R11: pergunta de sentido inverso ou neutra ("Descartar o reenvio...",
-	// "Registrar no diário...", "Manter bloqueado...") NUNCA autoriza reenvio!
-	if rePerguntaInversa.MatchString(s) {
-		return false
-	}
-	return rePerguntaReenvioPos.MatchString(s)
-}
 
 // respostaHumanaAutorizaReenvio (O7 R12): só a opção tipada `autorizar_reenvio` exibida com um título
 // canônico do catálogo autoriza. Texto livre ("Sim") e opção editada nunca autorizam.
@@ -696,24 +675,47 @@ func (s *Store) despachoVetadoPorIntervencao(ctx context.Context, tx *tx, projet
 // na falta dele, o prefixo fixo do título gerado (US e rodada). A chave livre e o texto solto não
 // definem escopo. Sem nenhum campo reconhecível, a intervenção alcança a US inteira.
 func escopoLegadoAlcanca(titulo, detalhe, usAlvo string, rodada int, pane string) bool {
-	if ms := reDespachoLegado.FindAllStringSubmatch(detalhe, -1); len(ms) > 0 {
-		for _, m := range ms {
-			n, err := strconv.Atoi(m[2])
-			if err != nil || !strings.EqualFold(m[1], usAlvo) || n != rodada {
-				continue
-			}
-			if pane != "" && m[3] != pane {
-				continue
-			}
-			return true
-		}
-		return false
+	m := reDespachoLegado.FindStringSubmatch(detalhe)
+	if m == nil {
+		m = reContextoLegado.FindStringSubmatch(detalhe)
+	}
+	if m != nil {
+		n, err := strconv.Atoi(m[2])
+		return err == nil && strings.EqualFold(m[1], usAlvo) && n == rodada && (pane == "" || m[3] == pane)
 	}
 	if m := reTituloLegado.FindStringSubmatch(strings.TrimSpace(titulo)); len(m) == 3 {
 		n, err := strconv.Atoi(m[2])
 		return err == nil && strings.EqualFold(m[1], usAlvo) && n == rodada
 	}
 	return true
+}
+
+// Uma versão antiga do servidor pode ter escrito uma grafia anterior
+// mesmo depois da migração. Compare todas as grafias da rodada com a
+// mesma regra usada na entrada, antes de escolher o máximo.
+func versaoVigenteEntrega(ctx context.Context, q querier, u refs.US, ciclo, rodada int, pr string) (int, error) {
+	rows, err := q.QueryContext(ctx, `SELECT pr_url,MAX(versao) FROM entrega_rodada
+ WHERE projeto=? AND ref=? AND ciclo=? AND rodada=? GROUP BY pr_url`, u.Projeto, u.Ref, ciclo, rodada)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	vigente := 0
+	for rows.Next() {
+		var url string
+		var v int
+		if err := rows.Scan(&url, &v); err != nil {
+			return 0, err
+		}
+		if url != pr {
+			canonica, err := refs.IdentidadePR(url)
+			if err != nil || canonica != pr {
+				continue
+			}
+		}
+		vigente = max(vigente, v)
+	}
+	return vigente, rows.Err()
 }
 
 func entregaCorrespondeTentativa(ativa RetomadaTentativa, p PedidoRetomada) bool {
@@ -1048,10 +1050,8 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			if p.SHA != nil {
 				shaEnt = *p.SHA
 			}
-			var maxVerPersistida int
-			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(versao), 0) FROM entrega_rodada
-				WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ? AND LOWER(pr_url) = LOWER(?)`,
-				alvo.Projeto, alvo.Ref, cicloAtual, p.Rodada, prEnt).Scan(&maxVerPersistida); err != nil {
+			maxVerPersistida, err := versaoVigenteEntrega(ctx, tx, alvo.US, cicloAtual, p.Rodada, prEnt)
+			if err != nil {
 				return err
 			}
 			verEnt := 1
@@ -1392,12 +1392,13 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 					if (pRef.US.Projeto != "" && pRef.US.Projeto != alvo.Projeto) || pRef.US.Ref != alvo.Ref {
 						return uso(fmt.Sprintf("pendência %q não pertence à US %s", *p.DecisaoHumana, alvo.Chave()), "informe uma pendência desta US")
 					}
-					var pTipo, pTexto string
+					var pTipo string
+					var tentativaID sql.NullInt64
 					var pAberta bool
-					var pDetalhe, pSlug, pResp, pRespEm, pOpcoes sql.NullString
+					var pResp, pRespEm, pOpcoes sql.NullString
 					var pRespOpcao sql.NullInt64
-					errQ := tx.QueryRowContext(ctx, `SELECT tipo, texto, detalhe, slug, aberta, resposta, resposta_opcao, opcoes, respondida_em FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
-						alvo.Projeto, alvo.Ref, pRef.Numero).Scan(&pTipo, &pTexto, &pDetalhe, &pSlug, &pAberta, &pResp, &pRespOpcao, &pOpcoes, &pRespEm)
+					errQ := tx.QueryRowContext(ctx, `SELECT tipo, tentativa_reenvio_id, aberta, resposta, resposta_opcao, opcoes, respondida_em FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
+						alvo.Projeto, alvo.Ref, pRef.Numero).Scan(&pTipo, &tentativaID, &pAberta, &pResp, &pRespOpcao, &pOpcoes, &pRespEm)
 					if errQ == sql.ErrNoRows {
 						return naoEncontrado(fmt.Sprintf("pendência %s não encontrada na US %s", *p.DecisaoHumana, alvo.Chave()), "")
 					}
@@ -1428,17 +1429,10 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 							Exit:     output.ExitConflict,
 						}
 					}
-					// O7 R7/R8: a pendência DEVE ser sobre retomada/reenvio E referenciar explicitamente a chave da tentativa!
-					corpusPend := pTexto + "\n" + pDetalhe.String + "\n" + pSlug.String
-					if !contemIdentificadorExato(corpusPend, ativa.Chave) || !perguntaEhDeReenvio(corpusPend) {
-						return &output.Error{
-							Code:     CodigoPendenciaNaoCorrespondente,
-							Cause:    fmt.Sprintf("pendência %s não é uma decisão específica de retomada/reenvio para a tentativa %q", *p.DecisaoHumana, ativa.Chave),
-							Recovery: "abra a pendência perguntando sobre reenvio/retomada e citando a chave da tentativa (" + ativa.Chave + ")",
-							Exit:     output.ExitConflict,
-						}
+					// A autorização pertence à tentativa sobre a qual a pessoa decidiu.
+					if !tentativaID.Valid || tentativaID.Int64 != ativa.ID {
+						return conflito(CodigoPendenciaNaoCorrespondente, fmt.Sprintf("pendência %s sem vínculo com a tentativa %d", *p.DecisaoHumana, ativa.ID), fmt.Sprintf("abra a decisão com orq us retomada decisao %s --tentativa-id %d", alvo.Chave(), ativa.ID))
 					}
-					// O7 R8: exige ação afirmativa inequívoca (sem inferência por trechos soltos; bloqueia negativa, dúvida, pergunta).
 					if !respostaHumanaAutorizaReenvio(pResp, pRespOpcao, pOpcoes) {
 						return &output.Error{
 							Code:     "decisao_humana_negativa",
@@ -1744,16 +1738,17 @@ func (s *Store) AtualizarRetomada(ctx context.Context, coord *Coordenador, ref r
 			if u.Status == StatusRetomadaEvitadaRelatorio && u.EntregaAntesEnvio {
 				prEnt := ""
 				if ex.PRURL != nil {
-					prEnt = *ex.PRURL
+					prEnt, err = normalizarPRURL(*ex.PRURL)
+					if err != nil {
+						return err
+					}
 				}
 				shaEnt := ""
 				if ex.SHA != nil {
 					shaEnt = *ex.SHA
 				}
-				var maxVerPersistida int
-				if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(versao), 0) FROM entrega_rodada
-					WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ? AND LOWER(pr_url) = LOWER(?)`,
-					alvo.Projeto, alvo.Ref, ex.Ciclo, ex.Rodada, prEnt).Scan(&maxVerPersistida); err != nil {
+				maxVerPersistida, err := versaoVigenteEntrega(ctx, tx, alvo.US, ex.Ciclo, ex.Rodada, prEnt)
+				if err != nil {
 					return err
 				}
 				minVer := maxVerPersistida
@@ -1947,21 +1942,9 @@ func detalheIntervencao(us string, dID, resvID, geracao int64, ciclo, rodada int
 
 // opcoesIntervencao são as opções da intervenção P3, com títulos e ações do catálogo controlado.
 func opcoesIntervencao(pane string) []Opcao {
-	return []Opcao{
-		{
-			ID:          1,
-			Titulo:      "Confirmar sessão e retomar manualmente",
-			Descricao:   fmt.Sprintf("Validar a sessão vigente no pane %s e acionar o worker manualmente.", rotuloOuPadrao(pane, "desconhecido")),
-			Recomendada: true,
-			Acao:        AcaoRetomarManual,
-		},
-		{
-			ID:        2,
-			Titulo:    "Não retomar e encerrar a rodada",
-			Descricao: "Manter a retomada suspensa e vetar novos envios automáticos nesta rodada.",
-			Acao:      AcaoEncerrarRodada,
-		},
-	}
+	manual := opcaoCatalogo(1, AcaoRetomarManual, 0, "", fmt.Sprintf("Validar a sessão vigente no pane %s e acionar o worker manualmente.", rotuloOuPadrao(pane, "desconhecido")))
+	manual.Recomendada = true
+	return []Opcao{manual, opcaoCatalogo(2, AcaoEncerrarRodada, 0, "", "Manter a retomada suspensa e vetar novos envios automáticos nesta rodada.")}
 }
 
 // RegistrarIntervencaoDespacho implementa TG-145#P3 Opção 1A: cria ou retorna de forma
@@ -2115,11 +2098,9 @@ func (s *Store) RegistrarIntervencaoDespacho(ctx context.Context, coord *Coorden
 		paneEf := ""
 		if dPane.Valid && strings.TrimSpace(dPane.String) != "" {
 			paneEf = strings.TrimSpace(dPane.String)
-		} else if p.PaneObservado != nil {
-			paneEf = *p.PaneObservado
 		}
 		sessaoEf := ""
-		if p.SessaoObservada != nil {
+		if p.SessaoObservada != nil && p.PaneObservado != nil && *p.PaneObservado == paneEf && dPane.Valid && paneEf != "" {
 			sessaoEf = *p.SessaoObservada
 		}
 		relEf := ""
@@ -2175,19 +2156,13 @@ func (s *Store) RegistrarIntervencaoDespacho(ctx context.Context, coord *Coorden
 			out.PaneID = exPane.String
 			out.SessaoObservada = exSessao.String
 			out.SessaoAbertura = exSessaoAbertura.String
-			if out.SessaoAbertura == "" {
-				out.SessaoAbertura = exSessao.String
-			}
-			// S8 R12: enquanto aberta e vigente, a sessão observada agora passa a ser a vigente no vínculo
-			// e no texto exibido à pessoa (a da abertura fica como evidência histórica).
+			// Consulta sem observação preserva a última leitura. Uma nova leitura
+			// incompleta ou de outro pane invalida o par anterior, sem mover o despacho.
 			novaSessao := exSessao.String
-			if sessaoEf != "" {
+			if p.SomenteExistente || p.PaneObservado != nil || p.SessaoObservada != nil {
 				novaSessao = sessaoEf
 			}
-			novoPane := exPane.String
-			if paneEf != "" {
-				novoPane = paneEf
-			}
+			novoPane := paneEf
 			if estado == "aberta" && vigente && (novaSessao != exSessao.String || novoPane != exPane.String) {
 				abertura := out.SessaoAbertura
 				novoRel := exRelatorio.String

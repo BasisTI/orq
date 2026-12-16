@@ -7,15 +7,8 @@ import (
 	"unicode"
 )
 
-// Catálogo controlado das ações tipadas de decisão humana (US #145, R12: O2 e O7).
-//
-// Regra comum: uma escolha humana só produz efeito positivo (autorizar reenvio, resolver episódio)
-// quando a opção escolhida traz uma ação do catálogo E o título exibido à pessoa é um dos títulos
-// canônicos dessa mesma ação. Ação e título têm, assim, uma única origem. A Central nunca interpreta
-// linguagem livre para conceder efeito: resposta em texto livre, opção fora do catálogo, título
-// editado ("Autorizar somente o estudo da proposta") ou ação que não casa com o título são
-// inconclusivos. Texto livre só pode retirar efeito (filtro conservador de negação ou dúvida na
-// descrição), nunca concedê-lo. Para o veto vale o contrário: o inconclusivo bloqueia.
+// A Central fornece as opções completas. A descrição não é linguagem livre
+// quando uma resposta pode autorizar uma transição.
 const (
 	AcaoRetomarManual    = "retomar_manual"
 	AcaoEncerrarRodada   = "encerrar_rodada"
@@ -164,22 +157,58 @@ func escolhaHumana(resposta sql.NullString, opcao sql.NullInt64, opcoesJSON sql.
 	return Opcao{}, false, false, strings.TrimSpace(resposta.String)
 }
 
-// efeitoPositivoDaEscolha só concede o efeito pedido quando a escolha é uma opção tipada coerente com
-// o catálogo e sem negação ou dúvida no título e na descrição exibidos.
+// A primeira formulação de cada ação é a exibida nas decisões novas.
+// Títulos alternativos do catálogo servem para decisões já registradas.
+func opcaoCatalogo(id int, acao string, indice int, classe, descricao string) Opcao {
+	entrada, _ := entradaCatalogo(acao)
+	titulo := strings.ReplaceAll(entrada.Titulos[indice], marcadorClasseCatalogo, classe)
+	return Opcao{ID: id, Acao: acao, Titulo: titulo, Descricao: descricao}
+}
+
+func opcoesReenvio() []Opcao {
+	return []Opcao{
+		opcaoCatalogo(1, AcaoAutorizarReenvio, 0, "", "Reenviar agora."),
+		opcaoCatalogo(2, AcaoVetarReenvio, 0, "", "Impedir novo envio para esta tentativa."),
+		opcaoCatalogo(3, AcaoAdiar, 0, "", "Manter a tentativa em espera para decidir depois."),
+	}
+}
+
+func opcoesEpisodio(classe string) []Opcao {
+	redesenhar := opcaoCatalogo(1, AcaoResolverEpisodio, 0, classe, "Unifica a fonte de verdade da classe.")
+	redesenhar.Recomendada = true
+	return []Opcao{
+		redesenhar,
+		opcaoCatalogo(2, AcaoResolverEpisodio, 1, classe, "Encerrar o episódio e registrar o limite e a variante residual."),
+	}
+}
+
+// Só aceita pares completos gerados pelo catálogo. Os formatos curtos antigos
+// sem descrição e o par literal de redesenho continuam reconhecíveis.
 func efeitoPositivoDaEscolha(resposta sql.NullString, opcao sql.NullInt64, opcoesJSON sql.NullString, classe string, quer EfeitoAcao) bool {
 	o, ehOpcao, existe, _ := escolhaHumana(resposta, opcao, opcoesJSON)
 	if !ehOpcao || !existe {
-		// Texto livre nunca concede efeito positivo (sem interpretação de linguagem livre).
 		return false
 	}
 	a := classificarOpcao(o, classe)
 	if !a.Coerente || !a.Tipada || a.Efeito != quer {
 		return false
 	}
-	if strings.Contains(o.Titulo, "?") || strings.Contains(o.Descricao, "?") {
-		return false
+	if o.Descricao == "" {
+		return true
 	}
-	return !contemNegacaoOuIncerteza(o.Descricao)
+	if quer == EfeitoResolveEpisodio && o.Titulo == "Redesenhar agora" && o.Descricao == "Redesenhar agora." {
+		return true
+	}
+	opcoes := opcoesEpisodio(classe)
+	if quer == EfeitoAutorizaReenvio {
+		opcoes = opcoesReenvio()
+	}
+	for _, padrao := range opcoes {
+		if padrao.Acao == o.Acao && padrao.Titulo == o.Titulo && padrao.Descricao == o.Descricao {
+			return true
+		}
+	}
+	return false
 }
 
 // efeitoVetoDaEscolha aplica a leitura conservadora do veto: veto do catálogo veta; ação coerente que

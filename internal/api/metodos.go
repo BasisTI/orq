@@ -477,3 +477,7 @@ func (c *Cliente) ListarChecksCI(ctx context.Context, f central.FiltroSinaisCI) 
 func (c *Cliente) ConsultarMetricasCI(ctx context.Context, f central.FiltroMetricasCI) (central.RelatorioMetricasCI, error) {
 	return um[central.RelatorioMetricasCI](ctx, c, "ConsultarMetricasCI", f)
 }
+
+func (c *Cliente) AbrirDecisaoReenvio(ctx context.Context, coord *central.Coordenador, ref refs.US, id int64) (central.Pendencia, error) {
+	return um[central.Pendencia](ctx, c, "AbrirDecisaoReenvio", coord, ref, id)
+}

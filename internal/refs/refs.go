@@ -158,8 +158,14 @@ func IdentidadePR(raw string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	host := strings.ToLower(u.Hostname())
-	if porta := u.Port(); porta != "" && porta != "443" && porta != "80" {
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" {
+		return "", fmt.Errorf("host da PR vazio")
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if porta := strings.TrimLeft(u.Port(), "0"); porta != "" && porta != "443" && porta != "80" {
 		host += ":" + porta
 	}
 	return strings.ToLower("https://" + host + u.EscapedPath()), nil

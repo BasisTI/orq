@@ -137,8 +137,8 @@ func TestR11ContratoP3O2O7O10(t *testing.T) {
 	}
 	// Atualiza sessão observada enquanto aberta (B no lugar de A) preservando mesma pendência
 	repB, err := st.RegistrarIntervencaoDespacho(ctx, &c1, NovaIntervencaoDespacho{
-		DespachoID:      desp145.ID,
-		SessaoObservada: ponteiro("sess-B"),
+		DespachoID:    desp145.ID,
+		PaneObservado: ponteiro("w1:p31"), SessaoObservada: ponteiro("sess-B"),
 	})
 	if err != nil || !repB.JaExiste || repB.PendenciaChave != chaveUnica || repB.SessaoObservada != "sess-B" {
 		t.Fatalf("esperava ja_existe=true, mesma chave e sessao=sess-B, veio %+v err=%v", repB, err)

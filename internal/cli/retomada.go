@@ -14,7 +14,7 @@ func (a *App) usRetomadaCmd() *cobra.Command {
 		Use:   "retomada",
 		Short: "Coordena retomada idempotente de sessões ociosas da US",
 	}
-	cmd.AddCommand(a.usRetomadaSolicitarCmd(), a.usRetomadaAtualizarCmd(), a.usRetomadaListarCmd(), a.usRetomadaIntervencaoCmd())
+	cmd.AddCommand(a.usRetomadaSolicitarCmd(), a.usRetomadaAtualizarCmd(), a.usRetomadaListarCmd(), a.usRetomadaIntervencaoCmd(), a.usRetomadaDecisaoCmd())
 	return cmd
 }
 
@@ -297,5 +297,23 @@ func (a *App) usRetomadaIntervencaoCmd() *cobra.Command {
 	cmd.Flags().IntVar(&rodada, "rodada", 0, "rodada esperada para conferência cruzada (opcional; destino deriva do despacho)")
 	cmd.Flags().Int64Var(&reservaID, "reserva", 0, "id da reserva esperada para conferência cruzada (opcional; não substitui --despacho)")
 	cmd.Flags().BoolVar(&somenteExistente, "somente-existente", false, "só consulta a intervenção já registrada e grava a sessão vigente; nunca cria uma nova")
+	return cmd
+}
+
+func (a *App) usRetomadaDecisaoCmd() *cobra.Command {
+	var id int64
+	cmd := &cobra.Command{Use: "decisao <ref> --tentativa-id <id>", Short: "Pede decisão sobre reenvio de uma tentativa incerta", Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, st, coord, ref, err := a.preparar(cmd, args[0])
+			if err != nil {
+				return err
+			}
+			p, err := st.AbrirDecisaoReenvio(ctx, coord, ref, id)
+			if err != nil {
+				return err
+			}
+			return a.emit(p, func(w io.Writer) error { _, err := fmt.Fprintln(w, p.Chave); return err })
+		}}
+	cmd.Flags().Int64Var(&id, "tentativa-id", 0, "ID da tentativa em orq us retomada listar")
 	return cmd
 }

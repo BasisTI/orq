@@ -102,12 +102,12 @@ func TestR9ContratoO1O2O7O10ES9(t *testing.T) {
 
 	// 4. O1 + S9: resposta afirmativa válida -> outro coordenador NÃO pode consumir nem reconciliar!
 	// Titular reconcilia com SomenteReconciliar=true sem abrir nova tentativa!
-	pSim, err := st.AbrirPendencia(ctx, &c1, u145, "decisao", "Reenviar a tentativa r9-aut?", "w1:p31")
+	pSim, err := st.AbrirDecisaoReenvio(ctx, &c1, u145, rPre.Retomada.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pSimRef, _ := refs.ParsePend(pSim.Chave)
-	_ = responderOpcaoCatalogo(st, &c1, pSimRef, AcaoAutorizarReenvio, "Autorizar novo envio")
+	_, _ = st.ResponderPendencia(ctx, &c1, pSimRef, Resposta{Opcao: ponteiro(1), Por: "chat"})
 	_, _ = st.ResolverPendencia(ctx, &c1, pSimRef, "")
 	if _, err := st.SolicitarRetomada(ctx, &c2, u145, PedidoRetomada{
 		Chave: "r9-outro-dec", Rodada: 1, Modo: ModoRetomadaManual,

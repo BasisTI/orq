@@ -175,6 +175,7 @@ func TestIntegracaoS8S9IntervencaoEReconciliacaoP2(t *testing.T) {
 		"--pane", "w1:p31", "--sessao", "sess-A", "--sha", "eb462b5", "--confirmar-pre-envio")
 	var preRes struct {
 		Retomada struct {
+			ID         int64  `json:"id"`
 			TokenEnvio string `json:"token_envio"`
 		} `json:"retomada"`
 	}
@@ -185,12 +186,14 @@ func TestIntegracaoS8S9IntervencaoEReconciliacaoP2(t *testing.T) {
 		"--token-envio", preRes.Retomada.TokenEnvio, "--impedimento", "envio_incerto:timeout")
 
 	// Abre e responde decisão afirmativa específica para s9-inc.
-	// R12 (O7): a autorização vem da opção tipada do catálogo, importada pelo fluxo de arquivos.
 	var pDec struct {
 		Chave string `json:"chave"`
 	}
-	pDec.Chave = importarDecisaoCatalogo(t, baseURL, "orq/145", "Reenviar a tentativa s9-inc?",
-		"Reenviar a tentativa s9-inc depois do tempo esgotado?", "autorizar_reenvio", "Autorizar novo envio")
+	decisao := mustOK("us", "retomada", "decisao", "orq/145", "--tentativa-id", jsonNumber(preRes.Retomada.ID))
+	if err := json.Unmarshal([]byte(decisao), &pDec); err != nil || pDec.Chave == "" {
+		t.Fatalf("decisão: %v %s", err, decisao)
+	}
+	mustOK("pend", "responder", pDec.Chave, "--opcao", "1")
 	mustOK("pend", "resolver", pDec.Chave)
 
 	// 4a. --dry-run explícito NÃO pode persistir reconciliação!

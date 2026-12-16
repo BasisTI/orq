@@ -148,6 +148,7 @@ type DecisaoClasse struct {
 // AvaliacaoClasse resume a contagem de ocorrências (por rodadas distintas, mesmo intercaladas
 // A/B/A/B/A e preservada em troca de modelo) e a ação de escalada para uma (PR, classe_causa).
 type AvaliacaoClasse struct {
+	Opcoes              []Opcao               `json:"opcoes,omitempty"`
 	PRURL               string                `json:"pr_url"`
 	ClasseCausa         string                `json:"classe_causa"`
 	OcorrenciasRodadas  int                   `json:"ocorrencias_rodadas"`
@@ -443,7 +444,12 @@ func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *
 		acao = AcaoClasseInterromperEDecidir
 		exigeDecisao = true
 	}
+	var opcoes []Opcao
+	if exigeDecisao {
+		opcoes = opcoesEpisodio(classe)
+	}
 	return AvaliacaoClasse{
+		Opcoes:              opcoes,
 		PRURL:               prURL,
 		ClasseCausa:         classe,
 		OcorrenciasRodadas:  oc,

@@ -85,8 +85,8 @@ func TestRegressaoR6_O7TokenTitularidadeVetoOutraEConsumoUnico(t *testing.T) {
 		ReservaID: ponteiro(resv.ID), Geracao: ponteiro(resv.Geracao), PaneID: ponteiro("w1:p31"),
 		StatusPane: "done", MaxTentativas: 3, ReconciliarAnterior: true, DecisaoHumana: ponteiro(pVeto.Chave),
 	})
-	if !errors.As(errVeto, &oe) || oe.Code != "decisao_humana_negativa" {
-		t.Fatalf("O7 R6 (veto): esperava decisao_humana_negativa para 'Proibido reenviar', veio %v", errVeto)
+	if !errors.As(errVeto, &oe) || oe.Code != CodigoPendenciaNaoCorrespondente {
+		t.Fatalf("O7 R6 (veto): esperava recusa por falta de vínculo para 'Proibido reenviar', veio %v", errVeto)
 	}
 
 	// 3. O7 R6 (outra): "Aprovar a documentação?" + "Sim" não menciona r6-envio1 -> RECUSA!
@@ -108,12 +108,12 @@ func TestRegressaoR6_O7TokenTitularidadeVetoOutraEConsumoUnico(t *testing.T) {
 	}
 
 	// 4. O7 R6 (sim + consumo único): P3 específica para r6-envio1 libera r6-envio2, mas NÃO pode ser reusada para r6-envio3!
-	pSim, err := st.AbrirPendencia(ctx, &c, u, "decisao", "Reenviar a tentativa r6-envio1?", "w1:p31")
+	pSim, err := st.AbrirDecisaoReenvio(ctx, &c, u, pre.Retomada.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pSimRef, _ := refs.ParsePend(pSim.Chave)
-	if err := responderOpcaoCatalogo(st, &c, pSimRef, AcaoAutorizarReenvio, "Autorizar novo envio"); err != nil {
+	if _, err := st.ResponderPendencia(ctx, &c, pSimRef, Resposta{Opcao: ponteiro(1), Por: "chat"}); err != nil {
 		t.Fatal(err)
 	}
 	r2, err := st.SolicitarRetomada(ctx, &c, u, PedidoRetomada{

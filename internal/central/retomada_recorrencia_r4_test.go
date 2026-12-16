@@ -197,12 +197,12 @@ func TestRegressaoR4_O7TransicaoExclusivaEmEnvioCorridaEPerdaGravacao(t *testing
 		t.Fatalf("O7 R4: em_envio não pode ser reconciliado só por Herdr ocioso, err=%v res=%+v", err, r3)
 	}
 	// Com decisão humana respondida (--decisao-humana), permite reconciliar em_envio e abrir nova tentativa (se limite permitir).
-	pDec, err := st.AbrirPendencia(ctx, &c, u, "decisao", "Confirmar nova tentativa após envio sem confirmação de o7-corr2", "w1:p31")
+	pDec, err := st.AbrirDecisaoReenvio(ctx, &c, u, pre2.Retomada.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pRef, _ := refs.ParsePend(pDec.Chave)
-	if err := responderOpcaoCatalogo(st, &c, pRef, AcaoAutorizarReenvio, "Autorizar novo envio"); err != nil {
+	if _, err := st.ResponderPendencia(ctx, &c, pRef, Resposta{Opcao: ponteiro(1), Por: "chat"}); err != nil {
 		t.Fatal(err)
 	}
 	r4, err := st.SolicitarRetomada(ctx, &c, u, PedidoRetomada{
