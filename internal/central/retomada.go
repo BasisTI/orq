@@ -101,6 +101,7 @@ type PedidoRetomada struct {
 	FimTestesEm         *string `json:"fim_testes_em,omitempty"`
 	MaxTentativas       int     `json:"max_tentativas,omitempty"`
 	DryRun              bool    `json:"dry_run,omitempty"`
+	SomenteReconciliar  bool    `json:"somente_reconciliar,omitempty"`
 	ReconciliarAnterior bool    `json:"reconciliar_anterior,omitempty"`
 	ConfirmarPreEnvio   bool    `json:"confirmar_pre_envio,omitempty"`
 	ProvaNaoEnvio       *string `json:"prova_nao_envio,omitempty"`
@@ -447,10 +448,12 @@ func (s *Store) validarReservaAgenteTx(
 }
 
 var (
-	reNegacaoDecisao   = regexp.MustCompile(`(?i)\b(n[ãa]o|nunca|jamais|rejeit\w*|recus\w*|negad\w*|negar|veto|vetad\w*|vedad\w*|vedar|proib\w*|abort\w*|cancel\w*|imped\w*|suspen\w*|parar|desist\w*|contra|indevid\w*|interromp\w*|sem\s+reenvio)\b`)
-	reIncertezaDecisao = regexp.MustCompile(`(?i)\b(amanh[ãa]|depois|talvez|ainda\s+vou|vou\s+decidir|vou\s+pensar|posso|indecis\w*|d[úu]vid\w*|pendente|aguard\w*|esper\w*)\b`)
-	reAfirmReenvio     = regexp.MustCompile(`(?i)^\s*(sim|ok|autorizo|autorizado|autorizar|aprovo|aprovado|aprovar|confirmo|confirmado|confirmar|prossiga|prosseguir|reenviar|reenvie|reenvio\s+autorizado|pode\s+reenviar|liberar|liberado)\b`)
-	reAfirmDecisao     = regexp.MustCompile(`(?i)^\s*(sim|ok|autorizo|autorizado|autorizar|aprovo|aprovado|aprovar|confirmo|confirmado|op[çc][ãa]o\s+[0-9]+|escolho|decido|prossiga|prosseguir|seguir|redesenhar|manter\s+1a|adotar|aplicar|mudar)\b`)
+	reNegacaoDecisao     = regexp.MustCompile(`(?i)\b(n[ãa]o|nunca|jamais|rejeit\w*|recus\w*|negad\w*|negar|veto|vetad\w*|vedad\w*|vedar|proib\w*|abort\w*|cancel\w*|imped\w*|suspen\w*|parar|desist\w*|contra|indevid\w*|interromp\w*|manter\s+bloque\w*|sem\s+reenvio)\b`)
+	reIncertezaDecisao   = regexp.MustCompile(`(?i)\b(amanh[ãa]|depois|talvez|ainda\s+vou|vou\s+decidir|vou\s+pensar|posso|indecis\w*|d[úu]vid\w*|pendente|aguard\w*|esper\w*|adiar|adiad\w*|posterg\w*|somente\s+se|apenas\s+se|desde\s+que|condicion\w*|caso\s+|se\s+a\s+|se\s+o\s+|se\s+houver|se\s+for|recebimento|recebido|ci[êe]ncia|ciente|anotado|lido|acusar)\b`)
+	rePerguntaInversa    = regexp.MustCompile(`(?i)\b(manter\s+bloque\w*|impedir|proibir|bloquear|cancelar|vedar|suspender|n[ãa]o\s+reenvi\w*|n[ãa]o\s+retom\w*)\b`)
+	reAfirmReenvioEstrut = regexp.MustCompile(`(?i)^\s*(?:sim|ok|autorizo|autorizado|aprovo|aprovado|reenviar|reenvie|sim,?\s+(?:(?:autorizo|autorizado)(?:\s+(?:o\s+)?reenvi\w*)?|(?:aprovo|aprovado)(?:\s+(?:o\s+)?reenvi\w*)?|reenviar|reenvie|pode\s+reenviar)|(?:autorizo|autorizado|aprovo|aprovado|confirmo|confirmar|autorizar)\s+(?:o\s+)?reenvi\w*|pode\s+reenviar|reenvio\s+autorizado)\s*[.!]?\s*$`)
+	reAfirmReenvioOpcao  = regexp.MustCompile(`(?i)^\s*(?:sim|autoriz\w*|aprov\w*|confirm\w*|reenvi\w*|retom\w*|prossegu\w*|liber\w*|ok)\b`)
+	reAfirmDecisaoEstrut = regexp.MustCompile(`(?i)^\s*(?:sim|ok(?:\s+[a-z0-9_.-]+)?|autorizo|aprovo|op[çc][ãa]o\s+[0-9]+(?:\b.*)?|(?:sim,?\s+)?(?:autorizo|aprovo)\s+(?:prosseguir|continuar|redesenhar|o\s+redesenho|a\s+continuidade|a\s+mudan[çc]a|aplicar|seguir)(?:\b.*)?|sim,?\s+(?:autorizo|aprovo|prosseguir|redesenhar)(?:\b.*)?)\s*[.!]?\s*$`)
 )
 
 func textoRespostaEfetiva(resposta sql.NullString, opcao sql.NullInt64, opcoesJSON sql.NullString) (texto string, ehOpcao bool, tituloOpcao string) {
@@ -478,6 +481,10 @@ func contemNegacaoOuIncerteza(s string) bool {
 
 func perguntaEhDeReenvio(corpus string) bool {
 	s := strings.ToLower(corpus)
+	// O7 R9: pergunta de sentido inverso ("Manter bloqueado o reenvio...") NUNCA autoriza reenvio com "Sim"!
+	if rePerguntaInversa.MatchString(s) {
+		return false
+	}
 	marcadores := []string{"reenvi", "retom", "tentativa", "envio"}
 	for _, m := range marcadores {
 		if strings.Contains(s, m) {
@@ -493,9 +500,10 @@ func respostaHumanaAutorizaReenvio(resposta sql.NullString, opcao sql.NullInt64,
 		return false
 	}
 	if ehOpcao {
-		return titulo != "" && !contemNegacaoOuIncerteza(titulo) && reAfirmReenvio.MatchString(titulo)
+		return titulo != "" && !contemNegacaoOuIncerteza(titulo) && reAfirmReenvioOpcao.MatchString(titulo)
 	}
-	return reAfirmReenvio.MatchString(texto)
+	// O7 R9: exige ação afirmativa estruturada e conclusiva (bloqueia condicionais como "Autorizo somente se ...").
+	return reAfirmReenvioEstrut.MatchString(texto)
 }
 
 func respostaHumanaResolveDecisao(resposta sql.NullString, opcao sql.NullInt64, opcoesJSON sql.NullString) bool {
@@ -506,7 +514,8 @@ func respostaHumanaResolveDecisao(resposta sql.NullString, opcao sql.NullInt64, 
 	if ehOpcao {
 		return titulo != "" && !contemNegacaoOuIncerteza(titulo)
 	}
-	return reAfirmDecisao.MatchString(texto)
+	// O2 R9: exige ação estruturada afirmativa (bloqueia texto genérico como "Decido adiar..." ou "Confirmo recebimento").
+	return reAfirmDecisaoEstrut.MatchString(texto)
 }
 
 func entregaCorrespondeTentativa(ativa RetomadaTentativa, p PedidoRetomada) bool {
@@ -871,6 +880,15 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 					}
 					return nil
 				}
+				// O1 R9: mesma guarda transacional de titularidade na conclusão de tentativa ativa via relatório!
+				if ativa.Coordenador != nil && *ativa.Coordenador != "" && coordAutor != *ativa.Coordenador {
+					return &output.Error{
+						Code:     "coordenador_divergente",
+						Cause:    fmt.Sprintf("retomada %q pertence ao coordenador %q e não pode ser encerrada por entrega de %q", ativa.Chave, *ativa.Coordenador, coordAutor),
+						Recovery: "somente o coordenador titular da tentativa ativa pode encerrá-la",
+						Exit:     output.ExitConflict,
+					}
+				}
 				if _, err := tx.ExecContext(ctx, `INSERT INTO entrega_rodada
 					(projeto, ref, onda_id, ciclo, rodada, pr_url, sha, versao, coordenador, registrada_em)
 					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1065,6 +1083,15 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 				}
 				reconciliadaPorDecisao := false
 				if p.ReconciliarAnterior && p.DecisaoHumana != nil {
+					// O1 R9: mesma guarda transacional de titularidade na reconciliação de incerta/em_envio por decisão!
+					if ativa.Coordenador != nil && *ativa.Coordenador != "" && coordAutor != *ativa.Coordenador {
+						return &output.Error{
+							Code:     "coordenador_divergente",
+							Cause:    fmt.Sprintf("retomada %q pertence ao coordenador %q e não pode ser reconciliada por %q", ativa.Chave, *ativa.Coordenador, coordAutor),
+							Recovery: "somente o coordenador titular da tentativa pode reconciliá-la",
+							Exit:     output.ExitConflict,
+						}
+					}
 					pRef, errP := refs.ParsePend(*p.DecisaoHumana)
 					if errP != nil {
 						return uso(fmt.Sprintf("--decisao-humana %q inválida: %v", *p.DecisaoHumana, errP), "use <projeto>/<ref>#P<n>")
@@ -1211,12 +1238,27 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			return err
 		}
 		if usadas >= p.MaxTentativas {
+			if p.SomenteReconciliar {
+				out = ResultadoRetomada{
+					Autorizada:       false,
+					Acao:             "impedimento",
+					Impedimento:      fmt.Sprintf("limite_tentativas_atingido:%d/%d", usadas, p.MaxTentativas),
+					BloqueiaApenasUS: true,
+				}
+				return nil
+			}
 			return registrarImpedimento(fmt.Sprintf("limite_tentativas_atingido:%d/%d", usadas, p.MaxTentativas), resIDValido)
 		}
 
 		// DryRun: não persiste nada (S4).
 		if p.DryRun {
 			out = ResultadoRetomada{Autorizada: true, Acao: "dry_run", BloqueiaApenasUS: true}
+			return nil
+		}
+
+		// S9 R9: reconciliação persistida separadamente do envio (sem abrir nova tentativa nem gastar orçamento)!
+		if p.SomenteReconciliar {
+			out = ResultadoRetomada{Autorizada: false, Acao: "reconciliada_sem_novo_envio", BloqueiaApenasUS: true}
 			return nil
 		}
 
@@ -1405,19 +1447,8 @@ func (s *Store) AtualizarRetomada(ctx context.Context, coord *Coordenador, ref r
 					Exit:     output.ExitConflict,
 				}
 			}
-			// O10 R7: aplica a MESMA regra de compatibilidade de versão em EntregaAntesEnvio!
-			// Se a tentativa congelou versao_entrega=3, entrega v1 é recusada (versao_entrega_incompativel)!
+			// O10 R7/R9: aplica a MESMA regra de versão vigente (MAX em entrega_rodada E tentativa) em EntregaAntesEnvio!
 			if u.Status == StatusRetomadaEvitadaRelatorio && u.EntregaAntesEnvio {
-				if ex.VersaoEntrega != nil && *ex.VersaoEntrega > 0 {
-					if u.VersaoEntrega == nil || *u.VersaoEntrega < *ex.VersaoEntrega {
-						return &output.Error{
-							Code:     "versao_entrega_incompativel",
-							Cause:    fmt.Sprintf("entrega de versão inferior à exigida pela tentativa %q (esperado >= %d)", u.Chave, *ex.VersaoEntrega),
-							Recovery: "aguarde uma entrega de versão igual ou superior à congelada na tentativa",
-							Exit:     output.ExitConflict,
-						}
-					}
-				}
 				prEnt := ""
 				if ex.PRURL != nil {
 					prEnt = *ex.PRURL
@@ -1426,11 +1457,34 @@ func (s *Store) AtualizarRetomada(ctx context.Context, coord *Coordenador, ref r
 				if ex.SHA != nil {
 					shaEnt = *ex.SHA
 				}
+				var maxVerPersistida int
+				if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(versao), 0) FROM entrega_rodada
+					WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ? AND pr_url = ?`,
+					alvo.Projeto, alvo.Ref, ex.Ciclo, ex.Rodada, prEnt).Scan(&maxVerPersistida); err != nil {
+					return err
+				}
+				minVer := maxVerPersistida
+				if ex.VersaoEntrega != nil && *ex.VersaoEntrega > minVer {
+					minVer = *ex.VersaoEntrega
+				}
 				verEnt := 1
 				if u.VersaoEntrega != nil && *u.VersaoEntrega > 0 {
 					verEnt = *u.VersaoEntrega
-				} else if ex.VersaoEntrega != nil && *ex.VersaoEntrega > 0 {
-					verEnt = *ex.VersaoEntrega
+				} else if minVer > 1 {
+					return &output.Error{
+						Code:     "versao_entrega_incompativel",
+						Cause:    fmt.Sprintf("entrega sem versão explícita quando a versão vigente exigida é >= %d", minVer),
+						Recovery: "informe --versao-entrega igual ou superior à versão vigente",
+						Exit:     output.ExitConflict,
+					}
+				}
+				if minVer > 0 && verEnt < minVer {
+					return &output.Error{
+						Code:     "versao_entrega_incompativel",
+						Cause:    fmt.Sprintf("entrega de versão %d inferior à versão vigente exigida (>= %d) na tentativa %q", verEnt, minVer, u.Chave),
+						Recovery: "aguarde uma entrega de versão igual ou superior à vigente",
+						Exit:     output.ExitConflict,
+					}
 				}
 				if _, err := tx.ExecContext(ctx, `INSERT INTO entrega_rodada
 					(projeto, ref, onda_id, ciclo, rodada, pr_url, sha, versao, coordenador, registrada_em)

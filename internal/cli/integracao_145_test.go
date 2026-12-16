@@ -197,11 +197,12 @@ func TestIntegracaoCLI145RetomadaRecorrenciaMetricas(t *testing.T) {
 			"PATH="+fakeBin+":"+os.Getenv("PATH"),
 			"ORQ_SERVIDOR_URL="+baseURL,
 			"ORQ_COORD=coord-145",
+			"ORQ_TRABALHO_DIR="+tmp,
 		)
 
 		retScript := filepath.Join(orqTestSkillsDir, "skills", "orquestrador", "scripts", "retomar-worker.sh")
 		relPath := filepath.Join(tmp, "relatorio-r1.md")
-		pendDirP2 := filepath.Join(tmp, "pendencias-p2")
+		pendDirP2 := filepath.Join(tmp, "orq", "TG-145", "pendencias")
 		cmdRetP2 := exec.Command("bash", retScript,
 			"--agente", "w1",
 			"--relatorio", relPath,
@@ -220,9 +221,18 @@ func TestIntegracaoCLI145RetomadaRecorrenciaMetricas(t *testing.T) {
 		if errP2 == nil || !strings.Contains(string(outRetP2), `"acao":"intervencao_humana_sessao"`) {
 			t.Fatalf("O6/P2: esperava saída 12 intervencao_humana_sessao sem --session-id, err=%v\n%s", errP2, string(outRetP2))
 		}
-		if entriesP2, err := os.ReadDir(pendDirP2); err != nil || len(entriesP2) != 1 {
-			t.Fatalf("O6/P2: esperava 1 arquivo de intervenção humana em %s, veio %d (err=%v)", pendDirP2, len(entriesP2), err)
+		var respP2 struct {
+			PendenciaChave string `json:"pendencia_chave"`
 		}
+		if err := json.Unmarshal([]byte(strings.TrimSpace(string(outRetP2))), &respP2); err != nil || respP2.PendenciaChave == "" {
+			t.Fatalf("O6/P2: esperava pendencia_chave importada, veio %s", string(outRetP2))
+		}
+		if mds, err := filepath.Glob(filepath.Join(pendDirP2, "*.md")); err != nil || len(mds) != 1 {
+			t.Fatalf("O6/P2: esperava 1 arquivo .md de intervenção humana em %s, veio %d (err=%v)", pendDirP2, len(mds), err)
+		}
+		// Resolve a pendência de intervenção P2 antes de testar o controle positivo atômico.
+		mustOK("pend", "responder", respP2.PendenciaChave, "--opcao", "2")
+		mustOK("pend", "resolver", respP2.PendenciaChave)
 
 		// 4a-pos. Controle positivo: transporte simulado com garantia atômica --session-id em agent prompt!
 		herdrFake := "#!/bin/bash\ncase \"$1:$2\" in\n  agent:get) echo '{\"result\":{\"agent\":{\"name\":\"w1\",\"agent_status\":\"done\",\"pane_id\":\"w1:p32\",\"terminal_id\":\"T-32\",\"agent_session\":{\"value\":\"sess-A\"}}}}' ;;\n  pane:process-info) echo '{\"result\":{\"process_info\":{\"foreground_processes\":[{\"pid\":999}]}}}' ;;\n  agent:prompt) [ \"${3:-}\" = \"--help\" ] && echo 'Usage: herdr agent prompt <TARGET> <TEXT> [--wait] [--session-id <id>]' && exit 0; echo '{\"result\":{\"ok\":true}}' ;;\nesac\n"

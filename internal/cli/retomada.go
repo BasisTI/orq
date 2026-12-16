@@ -22,7 +22,7 @@ func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
 	var ciclo, rodada, maxTentativas, versaoEntrega int
 	var reservaID, geracao int64
 	var chave, papel, modo, motivo, pane, sessao, prURL, sha, statusPane, fimTestes, provaNaoEnvio, decisaoHumana string
-	var backgroundAtivo, relatorioValido, dryRun, reconciliarAnterior, confirmarPreEnvio bool
+	var backgroundAtivo, relatorioValido, dryRun, somenteReconciliar, reconciliarAnterior, confirmarPreEnvio bool
 	cmd := &cobra.Command{
 		Use:   "solicitar <ref>",
 		Short: "Revalida e reivindica atomicamente uma retomada idempotente",
@@ -42,6 +42,7 @@ func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
 				RelatorioValido:     relatorioValido,
 				MaxTentativas:       maxTentativas,
 				DryRun:              dryRun,
+				SomenteReconciliar:  somenteReconciliar,
 				ReconciliarAnterior: reconciliarAnterior,
 				ConfirmarPreEnvio:   confirmarPreEnvio,
 			}
@@ -117,6 +118,7 @@ func (a *App) usRetomadaSolicitarCmd() *cobra.Command {
 	cmd.Flags().StringVar(&fimTestes, "fim-testes", "", "instante de término dos testes em background (RFC 3339)")
 	cmd.Flags().IntVar(&maxTentativas, "max-tentativas", central.MaxTentativasRetomadaPadrao, "limite máximo de tentativas na rodada")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "valida sem gravar tentativa nem consumir vaga")
+	cmd.Flags().BoolVar(&somenteReconciliar, "somente-reconciliar", false, "persiste reconciliação de tentativa anterior sem abrir nova tentativa nem gastar orçamento")
 	cmd.Flags().BoolVar(&reconciliarAnterior, "reconciliar-anterior", false, "encerra tentativa anterior enviada/autorizada (com evidência positiva de ociosidade) antes de abrir a próxima")
 	cmd.Flags().BoolVar(&confirmarPreEnvio, "confirmar-pre-envio", false, "revalida vínculo congelado e realiza transição exclusiva autorizada -> em_envio no instante do envio")
 	cmd.Flags().StringVar(&provaNaoEnvio, "prova-nao-envio", "", "prova verificável de que o prompt anterior não foi transmitido (libera em_envio/incerta)")
