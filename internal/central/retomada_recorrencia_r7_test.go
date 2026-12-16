@@ -204,7 +204,7 @@ func TestR7RegressoesO1O2O3O7O10ES2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.ResponderPendencia(ctx, &c1, pAntesRef, Resposta{Texto: "Opção 1", Por: "chat"}); err != nil {
+	if _, err := st.ResponderPendencia(ctx, &c1, pAntesRef, Resposta{Texto: "Sim, autorizo redesenhar", Por: "chat"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.ResolverPendencia(ctx, &c1, pAntesRef, ""); err != nil {

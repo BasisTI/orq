@@ -149,8 +149,8 @@ func TestIntegracaoS8S9IntervencaoEReconciliacaoP2(t *testing.T) {
 		t.Fatalf("S8 idempotência: esperava exatamente 1 arquivo .md em %s, veio %d (%v)", pendDir, len(mds), mds)
 	}
 
-	// Responde e resolve a pendência de intervenção para limpar o estado antes de testar S9!
-	mustOK("pend", "responder", respP2.PendenciaChave, "--opcao", "2")
+	// Responde com opção 1 (não veto) e resolve a pendência de intervenção para limpar o estado antes de testar S9!
+	mustOK("pend", "responder", respP2.PendenciaChave, "--opcao", "1")
 	mustOK("pend", "resolver", respP2.PendenciaChave)
 
 	// 4. S9: reconciliação de tentativa incerta sob transporte sem garantia (separada de envio) + titularidade + reinício!

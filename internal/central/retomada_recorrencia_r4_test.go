@@ -323,7 +323,7 @@ func TestRegressaoR4_O2RespostaCruzadaP1VsP10EO9HistoricoEpisodios(t *testing.T)
 	}
 	agora = agora.Add(10 * time.Minute)
 	pOrqRef, _ := refs.ParsePend(pOrq.Chave)
-	if _, err := st.ResponderPendencia(ctx, &c, pOrqRef, Resposta{Texto: "Opção 1 para orq#76", Por: "chat"}); err != nil {
+	if _, err := st.ResponderPendencia(ctx, &c, pOrqRef, Resposta{Texto: "Sim, autorizo redesenhar para orq#76", Por: "chat"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -393,7 +393,7 @@ func TestRegressaoR4_O2RespostaCruzadaP1VsP10EO9HistoricoEpisodios(t *testing.T)
 	}
 	agora = agora.Add(12 * time.Minute)
 	pOrq2Ref, _ := refs.ParsePend(pOrq2.Chave)
-	if _, err := st.ResponderPendencia(ctx, &c, pOrq2Ref, Resposta{Texto: "Opção 1 episódio 2", Por: "chat"}); err != nil {
+	if _, err := st.ResponderPendencia(ctx, &c, pOrq2Ref, Resposta{Texto: "Sim, autorizo redesenhar episodio 2", Por: "chat"}); err != nil {
 		t.Fatal(err)
 	}
 	dec2, err := st.RegistrarDecisaoClasse(ctx, &c, u, DecisaoClasse{

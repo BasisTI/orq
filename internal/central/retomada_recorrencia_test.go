@@ -434,7 +434,7 @@ func TestRecorrenciaO2O3EscaladaIntercaladaEReplayPreservaAprovacao(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.ResponderPendencia(ctx, &c, pRef, Resposta{Texto: "Opção 1: redesenhar agregador", Por: "chat"}); err != nil {
+	if _, err := st.ResponderPendencia(ctx, &c, pRef, Resposta{Texto: "Sim, autorizo redesenhar o agregador", Por: "chat"}); err != nil {
 		t.Fatal(err)
 	}
 	decRes, err := st.RegistrarDecisaoClasse(ctx, &c, u, DecisaoClasse{

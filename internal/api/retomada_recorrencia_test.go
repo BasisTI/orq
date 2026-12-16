@@ -123,7 +123,7 @@ func TestRPCRetomadaERecorrencia145(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cli.ResponderPendencia(ctx, &c, pRef, central.Resposta{Texto: "Opção 1", Por: "chat"}); err != nil {
+	if _, err := cli.ResponderPendencia(ctx, &c, pRef, central.Resposta{Texto: "Sim, autorizo redesenhar", Por: "chat"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := cli.RegistrarDecisaoClasse(ctx, &c, u, central.DecisaoClasse{

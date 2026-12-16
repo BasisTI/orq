@@ -131,7 +131,7 @@ func TestIntegracaoCLI145RetomadaRecorrenciaMetricas(t *testing.T) {
 	if err := json.Unmarshal([]byte(pendOut), &pend); err != nil || pend.Chave == "" {
 		t.Fatalf("parse pend: %v (%s)", err, pendOut)
 	}
-	mustOK("pend", "responder", pend.Chave, "Opção 1: redesenhar agregador")
+	mustOK("pend", "responder", pend.Chave, "Sim, autorizo redesenhar o agregador")
 	mustOK("us", "classe-decisao", "orq/143", "--pr", prOrq, "--classe", "aceite_indevido_ci", "--pendencia", pend.Chave, "--resolver")
 
 	mustOK("us", "pr-aprovar", "orq/143", "--rodada", "9", "--pr", prSkills, "--sha", "aaaaaaa1111111")
@@ -230,8 +230,8 @@ func TestIntegracaoCLI145RetomadaRecorrenciaMetricas(t *testing.T) {
 		if mds, err := filepath.Glob(filepath.Join(pendDirP2, "*.md")); err != nil || len(mds) != 1 {
 			t.Fatalf("O6/P2: esperava 1 arquivo .md de intervenção humana em %s, veio %d (err=%v)", pendDirP2, len(mds), err)
 		}
-		// Resolve a pendência de intervenção P2 antes de testar o controle positivo atômico.
-		mustOK("pend", "responder", respP2.PendenciaChave, "--opcao", "2")
+		// Responde com opção 1 (não veto) e resolve a pendência de intervenção P2 antes de testar o controle positivo atômico.
+		mustOK("pend", "responder", respP2.PendenciaChave, "--opcao", "1")
 		mustOK("pend", "resolver", respP2.PendenciaChave)
 
 		// 4a-pos. Controle positivo: transporte simulado com garantia atômica --session-id em agent prompt!
