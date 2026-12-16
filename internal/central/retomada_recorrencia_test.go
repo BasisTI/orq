@@ -256,12 +256,21 @@ func TestRetomadaIdempotenteConcorrenciaReinicioEImpedimentos(t *testing.T) {
 		t.Fatalf("esperava ja_registrada após reinício, err=%v res=%+v", err, rReinicio)
 	}
 
-	// 6. O7: marca enviada pelo titular; com ReconciliarAnterior=true e evidência positiva (done, sem bg),
+	// 6. O7: confirma pré-envio e marca enviada pelo titular; com ReconciliarAnterior=true e evidência positiva (done, sem bg),
 	// reconcilia a tentativa 1 e autoriza a tentativa 2 (modo manual)
-	if _, err := st.AtualizarRetomada(ctx, coordVencedor, u145, AtualizacaoRetomada{Chave: chaveVencedora, Status: StatusRetomadaEnviada}); err != nil {
+	rPre, err := st.SolicitarRetomada(ctx, coordVencedor, u145, PedidoRetomada{
+		Chave: chaveVencedora, Rodada: 1, ReservaID: ponteiro(resv.ID), Geracao: ponteiro(resv.Geracao),
+		PaneID: ponteiro("w1:p31"), ConfirmarPreEnvio: true,
+	})
+	if err != nil || !rPre.Autorizada || rPre.Retomada.TokenEnvio == nil {
+		t.Fatalf("esperava confirmado_pre_envio com token, err=%v res=%+v", err, rPre)
+	}
+	if _, err := st.AtualizarRetomada(ctx, coordVencedor, u145, AtualizacaoRetomada{
+		Chave: chaveVencedora, Status: StatusRetomadaEnviada, TokenEnvio: rPre.Retomada.TokenEnvio,
+	}); err != nil {
 		t.Fatal(err)
 	}
-	r2, err := st.SolicitarRetomada(ctx, &c1, u145, PedidoRetomada{
+	r2, err := st.SolicitarRetomada(ctx, coordVencedor, u145, PedidoRetomada{
 		Chave:               "c1-r1-tent2",
 		Rodada:              1,
 		Modo:                ModoRetomadaManual,
@@ -276,11 +285,19 @@ func TestRetomadaIdempotenteConcorrenciaReinicioEImpedimentos(t *testing.T) {
 		t.Fatalf("O7: esperava reconciliar enviada e autorizar tentativa 2, err=%v res=%+v", err, r2)
 	}
 
-	// S3: marca tentativa 2 como 'incerta' (timeout sem confirmação) -> bloqueia nova tentativa
+	// S3: confirma pré-envio e marca tentativa 2 como 'incerta' (timeout sem confirmação) -> bloqueia nova tentativa
 	// mesmo com ReconciliarAnterior=true (nunca reenvia cegamente após timeout incerto!)
-	if _, err := st.AtualizarRetomada(ctx, &c1, u145, AtualizacaoRetomada{
+	rPre2, err := st.SolicitarRetomada(ctx, coordVencedor, u145, PedidoRetomada{
+		Chave: "c1-r1-tent2", Rodada: 1, ReservaID: ponteiro(resv.ID), Geracao: ponteiro(resv.Geracao),
+		PaneID: ponteiro("w1:p31"), ConfirmarPreEnvio: true,
+	})
+	if err != nil || !rPre2.Autorizada {
+		t.Fatalf("rPre2 falhou: err=%v res=%+v", err, rPre2)
+	}
+	if _, err := st.AtualizarRetomada(ctx, coordVencedor, u145, AtualizacaoRetomada{
 		Chave:       "c1-r1-tent2",
 		Status:      StatusRetomadaIncerta,
+		TokenEnvio:  rPre2.Retomada.TokenEnvio,
 		Impedimento: ponteiro("timeout_nao_confirmado"),
 	}); err != nil {
 		t.Fatal(err)
@@ -394,8 +411,9 @@ func TestRecorrenciaO2O3EscaladaIntercaladaEReplayPreservaAprovacao(t *testing.T
 		t.Fatalf("O2: esperava erro ao vincular pendência inexistente P999")
 	}
 
-	// O2: abrir pendência real SEM resposta humana -> --resolver deve FALHAR com decisao_sem_resposta_humana
-	pend, err := st.AbrirPendencia(ctx, &c, u, "decisao", "Redesenhar classe aceite_indevido_ci?", "w1:p31")
+	// O2: abrir pendência real com código da escalada SEM resposta humana -> --resolver deve FALHAR com decisao_sem_resposta_humana
+	escCod := gerarCodigoEscalada(u.Projeto, u.Ref, 1, prOrq, "aceite_indevido_ci", 1)
+	pend, err := st.AbrirPendencia(ctx, &c, u, "decisao", "Redesenhar classe aceite_indevido_ci ("+escCod+")?", "w1:p31")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -563,6 +581,15 @@ func TestMetricas145CorrelacaoSHASemSobreposicaoES4(t *testing.T) {
 	if _, err := st.SolicitarRetomada(ctx, &c, u145, PedidoRetomada{
 		Chave: "ret-1", Rodada: 1, ReservaID: ponteiro(resv.ID), Geracao: ponteiro(resv.Geracao), PaneID: ponteiro("w1:p31"), StatusPane: "done",
 	}); err != nil {
+		t.Fatal(err)
+	}
+	preMet, err := st.SolicitarRetomada(ctx, &c, u145, PedidoRetomada{
+		Chave: "ret-1", Rodada: 1, ReservaID: ponteiro(resv.ID), Geracao: ponteiro(resv.Geracao), PaneID: ponteiro("w1:p31"), ConfirmarPreEnvio: true,
+	})
+	if err != nil || !preMet.Autorizada {
+		t.Fatalf("preMet falhou: err=%v res=%+v", err, preMet)
+	}
+	if _, err := st.AtualizarRetomada(ctx, &c, u145, AtualizacaoRetomada{Chave: "ret-1", Status: StatusRetomadaEnviada, TokenEnvio: preMet.Retomada.TokenEnvio}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.AtualizarRetomada(ctx, &c, u145, AtualizacaoRetomada{Chave: "ret-1", Status: StatusRetomadaConcluida}); err != nil {

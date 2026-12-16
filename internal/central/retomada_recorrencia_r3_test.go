@@ -187,8 +187,9 @@ func TestRegressaoR3_O2PendenciaAlheiaEReplayResolucaoEO3ReplayAprovacao(t *test
 		t.Fatalf("O2: dúvida alheia deveria ser recusada com %s, veio %v", CodigoPendenciaNaoCorrespondente, errDuv)
 	}
 
-	// O2.2: decisão P2 legítima sobre alfa -> resolve R1–R3 (rodada_decisao = 3)
-	pDec1, err := st.AbrirPendencia(ctx, &c, u, "decisao", "Recorrência da classe alfa na PR orq#76", "w1:p31")
+	// O2.2: decisão P2 legítima sobre alfa com código da escalada -> resolve R1–R3 (rodada_decisao = 3)
+	escAlfa1 := gerarCodigoEscalada(u.Projeto, u.Ref, 1, pr, "alfa", 1)
+	pDec1, err := st.AbrirPendencia(ctx, &c, u, "decisao", "Recorrência da classe alfa na PR orq#76 ("+escAlfa1+")", "w1:p31")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,22 +225,22 @@ func TestRegressaoR3_O2PendenciaAlheiaEReplayResolucaoEO3ReplayAprovacao(t *test
 		t.Fatalf("O2: reusar P2 antiga para suprimir R6 deveria falhar com %s, veio %v", CodigoPendenciaNaoCorrespondente, errReuso)
 	}
 
-	// O3: aprovar R1 aaaaaaa, aprovar R2 bbbbbbb, repetir aprovação R1 -> R2 bbbbbbb preservada!
-	if _, err := st.AprovarPR(ctx, &c, u, AprovacaoPR{Rodada: 1, PRURL: pr, SHA: "aaaaaaa1111111"}); err != nil {
+	// O3: aprovar R7 aaaaaaa, aprovar R8 bbbbbbb (após achados R1-R6), repetir aprovação R7 -> R8 bbbbbbb preservada!
+	if _, err := st.AprovarPR(ctx, &c, u, AprovacaoPR{Rodada: 7, PRURL: pr, SHA: "aaaaaaa1111111"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.AprovarPR(ctx, &c, u, AprovacaoPR{Rodada: 2, PRURL: pr, SHA: "bbbbbbb2222222"}); err != nil {
+	if _, err := st.AprovarPR(ctx, &c, u, AprovacaoPR{Rodada: 8, PRURL: pr, SHA: "bbbbbbb2222222"}); err != nil {
 		t.Fatal(err)
 	}
-	apRep, err := st.AprovarPR(ctx, &c, u, AprovacaoPR{Rodada: 1, PRURL: pr, SHA: "aaaaaaa1111111"})
-	if err != nil || apRep.Rodada != 2 || apRep.SHA != "bbbbbbb2222222" {
-		t.Fatalf("O3: replay de aprovação R1 não pode sobrescrever R2 bbbbbbb, veio err=%v ap=%+v", err, apRep)
+	apRep, err := st.AprovarPR(ctx, &c, u, AprovacaoPR{Rodada: 7, PRURL: pr, SHA: "aaaaaaa1111111"})
+	if err != nil || apRep.Rodada != 8 || apRep.SHA != "bbbbbbb2222222" {
+		t.Fatalf("O3: replay de aprovação R7 não pode sobrescrever R8 bbbbbbb, veio err=%v ap=%+v", err, apRep)
 	}
-	_, errR3 := st.RegistrarAchadoRevisao(ctx, &c, u, NovoAchadoRevisao{
-		Rodada: 3, PRURL: pr, ClasseCausa: "beta", Severidade: "serio", Variante: "v3", SHA: ponteiro("bbbbbbb2222222"),
+	_, errR9 := st.RegistrarAchadoRevisao(ctx, &c, u, NovoAchadoRevisao{
+		Rodada: 9, PRURL: pr, ClasseCausa: "beta", Severidade: "serio", Variante: "v9", SHA: ponteiro("bbbbbbb2222222"),
 	})
-	if !errors.As(errR3, &oe) || oe.Code != CodigoPRJaAprovadaMesmoSHA {
-		t.Fatalf("O3: achado R3 no mesmo SHA aprovado bbbbbbb deveria ser recusado, veio %v", errR3)
+	if !errors.As(errR9, &oe) || oe.Code != CodigoPRJaAprovadaMesmoSHA {
+		t.Fatalf("O3: achado R9 no mesmo SHA aprovado bbbbbbb deveria ser recusado, veio %v", errR9)
 	}
 }
 
@@ -302,7 +303,13 @@ func TestRegressaoR3_O7QuedaAutorizadaEO8ContagemSemDuplicacao(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.AtualizarRetomada(ctx, &c, u206, AtualizacaoRetomada{Chave: "o8-inc", Status: StatusRetomadaIncerta, Impedimento: ponteiro("timeout")}); err != nil {
+	preInc, err := st.SolicitarRetomada(ctx, &c, u206, PedidoRetomada{
+		Chave: "o8-inc", Rodada: 1, ReservaID: ponteiro(resv6.ID), Geracao: ponteiro(resv6.Geracao), PaneID: ponteiro("w1:p33"), ConfirmarPreEnvio: true,
+	})
+	if err != nil || !preInc.Autorizada {
+		t.Fatalf("preInc falhou: err=%v res=%+v", err, preInc)
+	}
+	if _, err := st.AtualizarRetomada(ctx, &c, u206, AtualizacaoRetomada{Chave: "o8-inc", Status: StatusRetomadaIncerta, TokenEnvio: preInc.Retomada.TokenEnvio, Impedimento: ponteiro("timeout")}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.SolicitarRetomada(ctx, &c, u206, PedidoRetomada{Chave: "o8-inc-rel", Rodada: 1, RelatorioValido: true}); err != nil {

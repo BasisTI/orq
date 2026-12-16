@@ -241,8 +241,15 @@ func TestRegressaoR4_O8ReleituraAposIncertaEConcluida(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	prePrim, err := st.SolicitarRetomada(ctx, &c, u, PedidoRetomada{
+		Chave: "o8-prim", Rodada: 1, ReservaID: ponteiro(resv.ID), Geracao: ponteiro(resv.Geracao),
+		PaneID: ponteiro("w1:p31"), ConfirmarPreEnvio: true,
+	})
+	if err != nil || !prePrim.Autorizada {
+		t.Fatalf("prePrim falhou: err=%v res=%+v", err, prePrim)
+	}
 	if _, err := st.AtualizarRetomada(ctx, &c, u, AtualizacaoRetomada{
-		Chave: "o8-prim", Status: StatusRetomadaIncerta, Impedimento: ponteiro("envio_incerto:nao_confirmado"),
+		Chave: "o8-prim", Status: StatusRetomadaIncerta, TokenEnvio: prePrim.Retomada.TokenEnvio, Impedimento: ponteiro("envio_incerto:nao_confirmado"),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -421,7 +428,8 @@ func TestRegressaoR4_O2RespostaCruzadaP1VsP10EO9HistoricoEpisodios(t *testing.T)
 			t.Fatal(err)
 		}
 	}
-	p10, err := st.AbrirPendencia(ctx, &c, u, "decisao", "Redesenhar beta em "+prOrq, "w1:p31")
+	escBeta1 := gerarCodigoEscalada(u.Projeto, u.Ref, 1, prOrq, "beta", 1)
+	p10, err := st.AbrirPendencia(ctx, &c, u, "decisao", "Redesenhar beta em "+prOrq+" ("+escBeta1+")", "w1:p31")
 	if err != nil {
 		t.Fatal(err)
 	}

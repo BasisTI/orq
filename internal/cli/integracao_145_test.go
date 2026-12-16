@@ -88,6 +88,16 @@ func TestIntegracaoCLI145RetomadaRecorrenciaMetricas(t *testing.T) {
 	if err := json.Unmarshal([]byte(retDupOut), &retDup); err != nil || retDup.Autorizada || !retDup.Duplicada || retDup.Acao != "ja_em_andamento" {
 		t.Fatalf("retDup inesperado: err=%v out=%s", err, retDupOut)
 	}
+	preOut := mustOK("us", "retomada", "solicitar", "orq/143", "--chave", "r6-auto-1", "--rodada", "6", "--reserva", jsonNumber(resv143.ID), "--geracao", jsonNumber(resv143.Geracao), "--pane", "w1:p31", "--sha", "0bc4805", "--confirmar-pre-envio")
+	var preRes struct {
+		Retomada struct {
+			TokenEnvio string `json:"token_envio"`
+		} `json:"retomada"`
+	}
+	if err := json.Unmarshal([]byte(preOut), &preRes); err != nil || preRes.Retomada.TokenEnvio == "" {
+		t.Fatalf("parse preOut: %v (%s)", err, preOut)
+	}
+	mustOK("us", "retomada", "atualizar", "orq/143", "--chave", "r6-auto-1", "--status", "enviada", "--token-envio", preRes.Retomada.TokenEnvio)
 	mustOK("us", "retomada", "atualizar", "orq/143", "--chave", "r6-auto-1", "--status", "concluida")
 
 	// 2. Recorrência A/B/A/B/A na PR orq#76 + pendência real respondida (O2) + aprovação preservada na skills#100
@@ -103,8 +113,18 @@ func TestIntegracaoCLI145RetomadaRecorrenciaMetricas(t *testing.T) {
 	if !strings.Contains(ach3Out, "interromper_e_decidir") {
 		t.Fatalf("esperava interromper_e_decidir na 3ª ocorrência: %s", ach3Out)
 	}
-	// O2: cria e responde pendência real antes de resolver a decisão de classe
-	pendOut := mustOK("pend", "add", "orq/143", "--tipo", "decisao", "Redesenhar classe aceite_indevido_ci")
+	var ach3 struct {
+		Avaliacao struct {
+			DecisaoUnica struct {
+				EscaladaCodigo string `json:"escalada_codigo"`
+			} `json:"decisao_unica"`
+		} `json:"avaliacao"`
+	}
+	if err := json.Unmarshal([]byte(ach3Out), &ach3); err != nil || ach3.Avaliacao.DecisaoUnica.EscaladaCodigo == "" {
+		t.Fatalf("parse escalada_codigo: %v (%s)", err, ach3Out)
+	}
+	// O2 R8: cria e responde pendência real citando o código exato da escalada antes de resolver!
+	pendOut := mustOK("pend", "add", "orq/143", "--tipo", "decisao", "Redesenhar classe aceite_indevido_ci ("+ach3.Avaliacao.DecisaoUnica.EscaladaCodigo+")")
 	var pend struct {
 		Chave string `json:"chave"`
 	}
@@ -163,8 +183,10 @@ func TestIntegracaoCLI145RetomadaRecorrenciaMetricas(t *testing.T) {
 		if err := os.Symlink(orqTestBin, filepath.Join(fakeBin, "orq")); err != nil {
 			t.Fatal(err)
 		}
-		herdrFake := "#!/bin/bash\ncase \"$1:$2\" in\n  agent:get) echo '{\"result\":{\"agent\":{\"name\":\"w1\",\"agent_status\":\"done\",\"pane_id\":\"w1:p32\"}}}' ;;\n  pane:process-info) echo '{\"result\":{\"process_info\":{\"foreground_processes\":[{\"pid\":999}]}}}' ;;\n  agent:prompt) echo '{\"result\":{\"ok\":true}}' ;;\nesac\n"
-		if err := os.WriteFile(filepath.Join(fakeBin, "herdr"), []byte(herdrFake), 0o755); err != nil {
+		// 4a. P2 Opção 1: com Herdr no formato instalado (sem --session-id em agent prompt --help),
+		// retomar-worker.sh suspende envio automático com saída 12 (intervencao_humana_sessao) e 0 prompts!
+		herdrRealSemGarantia := "#!/bin/bash\ncase \"$1:$2\" in\n  agent:get) echo '{\"result\":{\"agent\":{\"name\":\"w1\",\"agent_status\":\"done\",\"pane_id\":\"w1:p32\",\"terminal_id\":\"T-32\",\"agent_session\":{\"value\":\"sess-A\"}}}}' ;;\n  pane:process-info) echo '{\"result\":{\"process_info\":{\"foreground_processes\":[{\"pid\":999}]}}}' ;;\n  agent:prompt) [ \"${3:-}\" = \"--help\" ] && echo 'Usage: herdr agent prompt <TARGET> <TEXT> [--wait]' && exit 0; echo 'ERRO_PROMPT_NAO_DEVERIA_SER_CHAMADO' >&2; exit 1 ;;\nesac\n"
+		if err := os.WriteFile(filepath.Join(fakeBin, "herdr"), []byte(herdrRealSemGarantia), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		psFake := "#!/bin/bash\nprintf '  999     1 agy\\n'\n"
@@ -177,9 +199,36 @@ func TestIntegracaoCLI145RetomadaRecorrenciaMetricas(t *testing.T) {
 			"ORQ_COORD=coord-145",
 		)
 
-		// 4a. retomar-worker.sh real contra API real
 		retScript := filepath.Join(orqTestSkillsDir, "skills", "orquestrador", "scripts", "retomar-worker.sh")
 		relPath := filepath.Join(tmp, "relatorio-r1.md")
+		pendDirP2 := filepath.Join(tmp, "pendencias-p2")
+		cmdRetP2 := exec.Command("bash", retScript,
+			"--agente", "w1",
+			"--relatorio", relPath,
+			"--us", "orq/145",
+			"--rodada", "1",
+			"--onda", jsonNumber(onda.ID),
+			"--reserva", jsonNumber(resv145.ID),
+			"--geracao", jsonNumber(resv145.Geracao),
+			"--pane", "w1:p32",
+			"--chave", "int-cross-p2",
+			"--sha", "43dabb8",
+			"--pendencias-dir", pendDirP2,
+		)
+		cmdRetP2.Env = envScripts
+		outRetP2, errP2 := cmdRetP2.CombinedOutput()
+		if errP2 == nil || !strings.Contains(string(outRetP2), `"acao":"intervencao_humana_sessao"`) {
+			t.Fatalf("O6/P2: esperava saída 12 intervencao_humana_sessao sem --session-id, err=%v\n%s", errP2, string(outRetP2))
+		}
+		if entriesP2, err := os.ReadDir(pendDirP2); err != nil || len(entriesP2) != 1 {
+			t.Fatalf("O6/P2: esperava 1 arquivo de intervenção humana em %s, veio %d (err=%v)", pendDirP2, len(entriesP2), err)
+		}
+
+		// 4a-pos. Controle positivo: transporte simulado com garantia atômica --session-id em agent prompt!
+		herdrFake := "#!/bin/bash\ncase \"$1:$2\" in\n  agent:get) echo '{\"result\":{\"agent\":{\"name\":\"w1\",\"agent_status\":\"done\",\"pane_id\":\"w1:p32\",\"terminal_id\":\"T-32\",\"agent_session\":{\"value\":\"sess-A\"}}}}' ;;\n  pane:process-info) echo '{\"result\":{\"process_info\":{\"foreground_processes\":[{\"pid\":999}]}}}' ;;\n  agent:prompt) [ \"${3:-}\" = \"--help\" ] && echo 'Usage: herdr agent prompt <TARGET> <TEXT> [--wait] [--session-id <id>]' && exit 0; echo '{\"result\":{\"ok\":true}}' ;;\nesac\n"
+		if err := os.WriteFile(filepath.Join(fakeBin, "herdr"), []byte(herdrFake), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		cmdRet := exec.Command("bash", retScript,
 			"--agente", "w1",
 			"--relatorio", relPath,

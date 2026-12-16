@@ -205,8 +205,15 @@ func TestRegressaoR5_O10EntregaVinculadaPorPRNaoLiberaOutraPR(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	preO10, err := st.SolicitarRetomada(ctx, &c, u, PedidoRetomada{
+		Chave: "o10-orq", Rodada: 1, PRURL: ponteiro(prOrq), SHA: ponteiro("f85b180"),
+		ReservaID: ponteiro(resv.ID), Geracao: ponteiro(resv.Geracao), PaneID: ponteiro("w1:p31"), ConfirmarPreEnvio: true,
+	})
+	if err != nil || !preO10.Autorizada {
+		t.Fatalf("preO10 falhou: err=%v res=%+v", err, preO10)
+	}
 	if _, err := st.AtualizarRetomada(ctx, &c, u, AtualizacaoRetomada{
-		Chave: "o10-orq", Status: StatusRetomadaIncerta, Impedimento: ponteiro("envio_incerto:timeout"),
+		Chave: "o10-orq", Status: StatusRetomadaIncerta, TokenEnvio: preO10.Retomada.TokenEnvio, Impedimento: ponteiro("envio_incerto:timeout"),
 	}); err != nil {
 		t.Fatal(err)
 	}

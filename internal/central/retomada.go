@@ -446,6 +446,36 @@ func (s *Store) validarReservaAgenteTx(
 	return resIDValido, resGerValida, resPaneValido, "", nil
 }
 
+var (
+	reNegacaoDecisao   = regexp.MustCompile(`(?i)\b(n[ãa]o|nunca|jamais|rejeit\w*|recus\w*|negad\w*|negar|veto|vetad\w*|vedad\w*|vedar|proib\w*|abort\w*|cancel\w*|imped\w*|suspen\w*|parar|desist\w*|contra|indevid\w*|interromp\w*|sem\s+reenvio)\b`)
+	reIncertezaDecisao = regexp.MustCompile(`(?i)\b(amanh[ãa]|depois|talvez|ainda\s+vou|vou\s+decidir|vou\s+pensar|posso|indecis\w*|d[úu]vid\w*|pendente|aguard\w*|esper\w*)\b`)
+	reAfirmReenvio     = regexp.MustCompile(`(?i)^\s*(sim|ok|autorizo|autorizado|autorizar|aprovo|aprovado|aprovar|confirmo|confirmado|confirmar|prossiga|prosseguir|reenviar|reenvie|reenvio\s+autorizado|pode\s+reenviar|liberar|liberado)\b`)
+	reAfirmDecisao     = regexp.MustCompile(`(?i)^\s*(sim|ok|autorizo|autorizado|autorizar|aprovo|aprovado|aprovar|confirmo|confirmado|op[çc][ãa]o\s+[0-9]+|escolho|decido|prossiga|prosseguir|seguir|redesenhar|manter\s+1a|adotar|aplicar|mudar)\b`)
+)
+
+func textoRespostaEfetiva(resposta sql.NullString, opcao sql.NullInt64, opcoesJSON sql.NullString) (texto string, ehOpcao bool, tituloOpcao string) {
+	if opcao.Valid {
+		var opPtr *string
+		if opcoesJSON.Valid {
+			s := opcoesJSON.String
+			opPtr = &s
+		}
+		if o, ok := achar(decodificarOpcoes(opPtr), int(opcao.Int64)); ok {
+			return strings.TrimSpace(o.Titulo + " " + o.Descricao), true, strings.TrimSpace(o.Titulo)
+		}
+		// Opção escolhida fora do catálogo de opções da pendência: não presume semântica do número!
+		return "", true, ""
+	}
+	return strings.TrimSpace(resposta.String), false, ""
+}
+
+func contemNegacaoOuIncerteza(s string) bool {
+	if strings.Contains(s, "?") {
+		return true
+	}
+	return reNegacaoDecisao.MatchString(s) || reIncertezaDecisao.MatchString(s)
+}
+
 func perguntaEhDeReenvio(corpus string) bool {
 	s := strings.ToLower(corpus)
 	marcadores := []string{"reenvi", "retom", "tentativa", "envio"}
@@ -457,30 +487,26 @@ func perguntaEhDeReenvio(corpus string) bool {
 	return false
 }
 
-func respostaHumanaAutorizaReenvio(resp string) bool {
-	s := strings.ToLower(strings.TrimSpace(resp))
-	if s == "" {
+func respostaHumanaAutorizaReenvio(resposta sql.NullString, opcao sql.NullInt64, opcoesJSON sql.NullString) bool {
+	texto, ehOpcao, titulo := textoRespostaEfetiva(resposta, opcao, opcoesJSON)
+	if texto == "" || contemNegacaoOuIncerteza(texto) {
 		return false
 	}
-	negativos := []string{
-		"não", "nao", "proib", "vedad", "vedar", "recus", "cancel", "manter", "aguard", "parar",
-		"interromp", "abort", "bloque", "veto", "nunca", "jamais", "negar", "negad", "imped",
-		"contra", "indevid", "desist", "suspen", "sem reenvio",
+	if ehOpcao {
+		return titulo != "" && !contemNegacaoOuIncerteza(titulo) && reAfirmReenvio.MatchString(titulo)
 	}
-	for _, neg := range negativos {
-		if strings.Contains(s, neg) {
-			return false
-		}
+	return reAfirmReenvio.MatchString(texto)
+}
+
+func respostaHumanaResolveDecisao(resposta sql.NullString, opcao sql.NullInt64, opcoesJSON sql.NullString) bool {
+	texto, ehOpcao, titulo := textoRespostaEfetiva(resposta, opcao, opcoesJSON)
+	if texto == "" || contemNegacaoOuIncerteza(texto) {
+		return false
 	}
-	afirmativos := []string{
-		"sim", "autoriz", "reenvi", "retom", "prossegu", "continu", "aprov", "liber", "confirm", "pode", "ok",
+	if ehOpcao {
+		return titulo != "" && !contemNegacaoOuIncerteza(titulo)
 	}
-	for _, af := range afirmativos {
-		if strings.Contains(s, af) {
-			return true
-		}
-	}
-	return false
+	return reAfirmDecisao.MatchString(texto)
 }
 
 func entregaCorrespondeTentativa(ativa RetomadaTentativa, p PedidoRetomada) bool {
@@ -773,7 +799,9 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 				out = ResultadoRetomada{Autorizada: false, Acao: "relatorio_ja_disponivel", BloqueiaApenasUS: true}
 				return nil
 			}
-			// O10: persiste o registro explícito da entrega em entrega_rodada.
+			// O10 R8: separa validação da aceitação ANTES de gravar em entrega_rodada!
+			// A versão vigente por (projeto, ref, ciclo, rodada, pr_url) vale SEMPRE,
+			// independentemente de haver tentativa ativa ou já encerrada (v1 após v3 NUNCA libera!).
 			prEnt := ""
 			if p.PRURL != nil {
 				prEnt = *p.PRURL
@@ -782,16 +810,33 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			if p.SHA != nil {
 				shaEnt = *p.SHA
 			}
+			var maxVerPersistida int
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(versao), 0) FROM entrega_rodada
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ? AND pr_url = ?`,
+				alvo.Projeto, alvo.Ref, cicloAtual, p.Rodada, prEnt).Scan(&maxVerPersistida); err != nil {
+				return err
+			}
 			verEnt := 1
 			if p.VersaoEntrega != nil {
 				verEnt = *p.VersaoEntrega
+			} else if maxVerPersistida > 1 {
+				// Sem versão explícita quando já existe versão vigente > 1: incompatível!
+				out = ResultadoRetomada{
+					Autorizada:       false,
+					Acao:             "entrega_incompativel",
+					Impedimento:      "versao_entrega_inferior_a_vigente",
+					BloqueiaApenasUS: true,
+				}
+				return nil
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO entrega_rodada
-				(projeto, ref, onda_id, ciclo, rodada, pr_url, sha, versao, coordenador, registrada_em)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT (projeto, ref, ciclo, rodada, pr_url, sha, versao) DO NOTHING`,
-				alvo.Projeto, alvo.Ref, alvo.ondaID, cicloAtual, p.Rodada, prEnt, shaEnt, verEnt, coordAutor, agora); err != nil {
-				return err
+			if maxVerPersistida > 0 && verEnt < maxVerPersistida {
+				out = ResultadoRetomada{
+					Autorizada:       false,
+					Acao:             "entrega_incompativel",
+					Impedimento:      "versao_entrega_inferior_a_vigente",
+					BloqueiaApenasUS: true,
+				}
+				return nil
 			}
 
 			rowAtiva := tx.QueryRowContext(ctx, `SELECT `+colsRetomada+` FROM retomada_tentativa
@@ -799,12 +844,17 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 				  AND status IN ('autorizada', 'em_envio', 'enviada', 'incerta') AND concluida_em IS NULL
 				ORDER BY id DESC LIMIT 1`, alvo.Projeto, alvo.Ref, cicloAtual, p.Rodada)
 			if ativa, errAt := scanRetomada(rowAtiva.Scan); errAt == nil {
-				// O10 R7: distingue entrega de OUTRA PR (independente -> relatorio_ja_disponivel sem tocar na trava)
-				// de entrega da MESMA PR com SHA ou versão incompatível (ex.: v1 < v3 -> entrega_incompativel,
-				// não libera revisão nem encerra a trava)!
+				// O10 R7/R8: valida compatibilidade com a tentativa ativa ANTES de gravar em entrega_rodada!
 				if !entregaCorrespondeTentativa(ativa, p) {
 					outraPR := ativa.PRURL != nil && *ativa.PRURL != "" && p.PRURL != nil && *p.PRURL != "" && *ativa.PRURL != *p.PRURL
 					if outraPR {
+						if _, err := tx.ExecContext(ctx, `INSERT INTO entrega_rodada
+							(projeto, ref, onda_id, ciclo, rodada, pr_url, sha, versao, coordenador, registrada_em)
+							VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+							ON CONFLICT (projeto, ref, ciclo, rodada, pr_url, sha, versao) DO NOTHING`,
+							alvo.Projeto, alvo.Ref, alvo.ondaID, cicloAtual, p.Rodada, prEnt, shaEnt, verEnt, coordAutor, agora); err != nil {
+							return err
+						}
 						out = ResultadoRetomada{
 							Autorizada:       false,
 							Acao:             "relatorio_ja_disponivel",
@@ -820,6 +870,13 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 						Retomada:         &ativa,
 					}
 					return nil
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO entrega_rodada
+					(projeto, ref, onda_id, ciclo, rodada, pr_url, sha, versao, coordenador, registrada_em)
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT (projeto, ref, ciclo, rodada, pr_url, sha, versao) DO NOTHING`,
+					alvo.Projeto, alvo.Ref, alvo.ondaID, cicloAtual, p.Rodada, prEnt, shaEnt, verEnt, coordAutor, agora); err != nil {
+					return err
 				}
 				switch ativa.Status {
 				case StatusRetomadaAutorizada:
@@ -860,6 +917,14 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 				return nil
 			} else if errAt != sql.ErrNoRows {
 				return errAt
+			}
+			// Somente persiste entrega_rodada após todas as validações de versão vigente!
+			if _, err := tx.ExecContext(ctx, `INSERT INTO entrega_rodada
+				(projeto, ref, onda_id, ciclo, rodada, pr_url, sha, versao, coordenador, registrada_em)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT (projeto, ref, ciclo, rodada, pr_url, sha, versao) DO NOTHING`,
+				alvo.Projeto, alvo.Ref, alvo.ondaID, cicloAtual, p.Rodada, prEnt, shaEnt, verEnt, coordAutor, agora); err != nil {
+				return err
 			}
 			// O8: se já existe QUALQUER tentativa registrada/encerrada (evitada_relatorio, incerta,
 			// concluida, enviada, em_envio) nesta (US, ciclo, rodada), mera releitura do relatório
@@ -1009,9 +1074,10 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 					}
 					var pTipo, pTexto string
 					var pAberta bool
-					var pDetalhe, pSlug, pResp, pRespEm sql.NullString
-					errQ := tx.QueryRowContext(ctx, `SELECT tipo, texto, detalhe, slug, aberta, resposta, respondida_em FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
-						alvo.Projeto, alvo.Ref, pRef.Numero).Scan(&pTipo, &pTexto, &pDetalhe, &pSlug, &pAberta, &pResp, &pRespEm)
+					var pDetalhe, pSlug, pResp, pRespEm, pOpcoes sql.NullString
+					var pRespOpcao sql.NullInt64
+					errQ := tx.QueryRowContext(ctx, `SELECT tipo, texto, detalhe, slug, aberta, resposta, resposta_opcao, opcoes, respondida_em FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
+						alvo.Projeto, alvo.Ref, pRef.Numero).Scan(&pTipo, &pTexto, &pDetalhe, &pSlug, &pAberta, &pResp, &pRespOpcao, &pOpcoes, &pRespEm)
 					if errQ == sql.ErrNoRows {
 						return naoEncontrado(fmt.Sprintf("pendência %s não encontrada na US %s", *p.DecisaoHumana, alvo.Chave()), "")
 					}
@@ -1033,7 +1099,7 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 					} else if errJa != sql.ErrNoRows {
 						return errJa
 					}
-					temResp := pTipo == "decisao" && (pRespEm.Valid && strings.TrimSpace(pRespEm.String) != "" || (!pAberta && pResp.Valid && strings.TrimSpace(pResp.String) != ""))
+					temResp := pTipo == "decisao" && (pRespEm.Valid && strings.TrimSpace(pRespEm.String) != "" || (!pAberta && (pRespOpcao.Valid || (pResp.Valid && strings.TrimSpace(pResp.String) != ""))))
 					if !temResp {
 						return &output.Error{
 							Code:     CodigoDecisaoSemResposta,
@@ -1042,7 +1108,7 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 							Exit:     output.ExitConflict,
 						}
 					}
-					// O7 R7: a pendência DEVE ser sobre retomada/reenvio E referenciar explicitamente a chave da tentativa!
+					// O7 R7/R8: a pendência DEVE ser sobre retomada/reenvio E referenciar explicitamente a chave da tentativa!
 					corpusPend := pTexto + "\n" + pDetalhe.String + "\n" + pSlug.String
 					if !contemIdentificadorExato(corpusPend, ativa.Chave) || !perguntaEhDeReenvio(corpusPend) {
 						return &output.Error{
@@ -1052,12 +1118,12 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 							Exit:     output.ExitConflict,
 						}
 					}
-					// O7 R6: resposta humana negativa/proibitiva ("Não reenviar", "Proibido reenviar", etc.) NUNCA autoriza!
-					if !respostaHumanaAutorizaReenvio(pResp.String) {
+					// O7 R8: exige ação afirmativa inequívoca (sem inferência por trechos soltos; bloqueia negativa, dúvida, pergunta).
+					if !respostaHumanaAutorizaReenvio(pResp, pRespOpcao, pOpcoes) {
 						return &output.Error{
 							Code:     "decisao_humana_negativa",
 							Cause:    fmt.Sprintf("resposta humana na pendência %s não autoriza reenvio da tentativa %s", *p.DecisaoHumana, ativa.Chave),
-							Recovery: "respeite a decisão humana negativa e não reenvie o prompt",
+							Recovery: "respeite a decisão humana negativa ou inconclusiva e não reenvie o prompt",
 							Exit:     output.ExitConflict,
 						}
 					}
@@ -1090,7 +1156,20 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 					return nil
 				}
 			} else if p.ReconciliarAnterior && (p.StatusPane == "done" || p.StatusPane == "idle") && !p.BackgroundAtivo {
-				// O7: reconciliação explícita com evidência positiva de ociosidade (done/idle, sem background):
+				// O1 R8: aplica a MESMA regra de titularidade na reconciliação!
+				// Somente o coordenador titular da tentativa ativa pode reconciliá-la ou concluí-la.
+				if ativa.Coordenador != nil && *ativa.Coordenador != "" && coordAutor != *ativa.Coordenador {
+					out = ResultadoRetomada{
+						Autorizada:       false,
+						Acao:             "impedimento",
+						Duplicada:        true,
+						BloqueiaApenasUS: true,
+						Impedimento:      "coordenador_divergente",
+						Retomada:         &ativa,
+					}
+					return nil
+				}
+				// O7: reconciliação explícita pelo titular com evidência positiva de ociosidade (done/idle, sem background):
 				// - se 'enviada' -> encerra como 'concluida';
 				// - se 'autorizada' (nunca entrou em 'em_envio', logo comprovadamente sem transmissão!) ->
 				//   encerra como 'impedida' ('autorizada_interrompida_antes_envio') para liberar recuperação.
@@ -1259,6 +1338,21 @@ func (s *Store) AtualizarRetomada(ctx context.Context, coord *Coordenador, ref r
 				Cause:    fmt.Sprintf("retomada %q já está encerrada com status %q e não pode transitar para %q", u.Chave, ex.Status, u.Status),
 				Recovery: "consulte o estado atual com `orq us retomada listar`",
 				Exit:     output.ExitConflict,
+			}
+		}
+		// O7 R8: matriz explícita para 'autorizada' — JAMAIS salta direto para 'enviada', 'incerta' ou 'concluida'!
+		// Para chegar a 'enviada', a tentativa precisa obrigatoriamente passar por ConfirmarPreEnvio -> 'em_envio'.
+		if ex.Status == StatusRetomadaAutorizada {
+			permitidaAut := u.Status == StatusRetomadaCancelada ||
+				u.Status == StatusRetomadaImpedida ||
+				u.Status == StatusRetomadaEvitadaRelatorio
+			if !permitidaAut {
+				return &output.Error{
+					Code:     "transicao_invalida",
+					Cause:    fmt.Sprintf("retomada %q em status \"autorizada\" não pode transitar diretamente para %q sem confirmação pré-envio", u.Chave, u.Status),
+					Recovery: "confirme o pré-envio (--confirmar-pre-envio) para obter --token-envio antes de registrar envio",
+					Exit:     output.ExitConflict,
+				}
 			}
 		}
 		// O7 R7: tentativa já enviada (transmissão confirmada) JAMAIS pode ser cancelada ou devolvida ao orçamento!

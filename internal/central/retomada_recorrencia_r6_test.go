@@ -124,7 +124,14 @@ func TestRegressaoR6_O7TokenTitularidadeVetoOutraEConsumoUnico(t *testing.T) {
 	if err != nil || !r2.Autorizada {
 		t.Fatalf("esperava autorizar r6-envio2 com P3 específica, err=%v res=%+v", err, r2)
 	}
-	if _, err := st.AtualizarRetomada(ctx, &c, u, AtualizacaoRetomada{Chave: "r6-envio2", Status: StatusRetomadaIncerta}); err != nil {
+	preR6, err := st.SolicitarRetomada(ctx, &c, u, PedidoRetomada{
+		Chave: "r6-envio2", Rodada: 1, PRURL: ponteiro(pr), SHA: ponteiro("f85b180"),
+		ReservaID: ponteiro(resv.ID), Geracao: ponteiro(resv.Geracao), PaneID: ponteiro("w1:p31"), ConfirmarPreEnvio: true,
+	})
+	if err != nil || !preR6.Autorizada {
+		t.Fatalf("preR6 falhou: err=%v res=%+v", err, preR6)
+	}
+	if _, err := st.AtualizarRetomada(ctx, &c, u, AtualizacaoRetomada{Chave: "r6-envio2", Status: StatusRetomadaIncerta, TokenEnvio: preR6.Retomada.TokenEnvio}); err != nil {
 		t.Fatal(err)
 	}
 	_, errReuso := st.SolicitarRetomada(ctx, &c, u, PedidoRetomada{

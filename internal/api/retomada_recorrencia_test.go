@@ -69,6 +69,24 @@ func TestRPCRetomadaERecorrencia145(t *testing.T) {
 	if err != nil || !resRet.Autorizada {
 		t.Fatalf("SolicitarRetomada via RPC falhou: err=%v res=%+v", err, resRet)
 	}
+	preRet, err := cli.SolicitarRetomada(ctx, &c, u, central.PedidoRetomada{
+		Chave:             "rpc-ret-1",
+		Rodada:            1,
+		ReservaID:         &resv.ID,
+		Geracao:           &resv.Geracao,
+		PaneID:            &pane,
+		ConfirmarPreEnvio: true,
+	})
+	if err != nil || !preRet.Autorizada || preRet.Retomada == nil || preRet.Retomada.TokenEnvio == nil {
+		t.Fatalf("ConfirmarPreEnvio via RPC falhou: err=%v res=%+v", err, preRet)
+	}
+	if _, err := cli.AtualizarRetomada(ctx, &c, u, central.AtualizacaoRetomada{
+		Chave:      "rpc-ret-1",
+		Status:     central.StatusRetomadaEnviada,
+		TokenEnvio: preRet.Retomada.TokenEnvio,
+	}); err != nil {
+		t.Fatalf("AtualizarRetomada (enviada) via RPC falhou: %v", err)
+	}
 	if _, err := cli.AtualizarRetomada(ctx, &c, u, central.AtualizacaoRetomada{
 		Chave:  "rpc-ret-1",
 		Status: central.StatusRetomadaConcluida,
@@ -81,18 +99,23 @@ func TestRPCRetomadaERecorrencia145(t *testing.T) {
 	}
 
 	pr := "https://github.com/BasisTI/orq/pull/99"
+	var escCod string
 	for r := 1; r <= 3; r++ {
-		if _, err := cli.RegistrarAchadoRevisao(ctx, &c, u, central.NovoAchadoRevisao{
+		resAch, err := cli.RegistrarAchadoRevisao(ctx, &c, u, central.NovoAchadoRevisao{
 			Rodada:      r,
 			PRURL:       pr,
 			ClasseCausa: "classe_rpc",
 			Severidade:  "bloqueante",
 			Variante:    "v" + string(rune('0'+r)),
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("RegistrarAchadoRevisao r%d via RPC falhou: %v", r, err)
 		}
+		if resAch.Avaliacao.DecisaoUnica != nil {
+			escCod = resAch.Avaliacao.DecisaoUnica.EscaladaCodigo
+		}
 	}
-	pend, err := cli.AbrirPendencia(ctx, &c, u, "decisao", "Decidir classe_rpc", pane)
+	pend, err := cli.AbrirPendencia(ctx, &c, u, "decisao", "Decidir classe_rpc ("+escCod+")", pane)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -565,24 +565,16 @@ func (s *Store) AprovarPR(ctx context.Context, coord *Coordenador, ref refs.US, 
 		} else if errEx != sql.ErrNoRows {
 			return errEx
 		} else {
-			// O3 + S7 R7: ordenação primária por RODADA e preservação da invalidação mesmo em rodadas
-			// intermediárias (ex.: R1 aprovou A, R3 achou B invalidando, depois chega R2 A atrasada!).
-			// Se já houve qualquer aprovação no histórico para esta PR e maxRodAch > a.Rodada,
-			// qualquer aprovação de rodada < maxRodAch é obsoleta (Vigente=false, ReplayIgnorado=true)!
+			// O3 R8: a ordem das rodadas vale SEMPRE, inclusive na 1ª aprovação recebida (sem histórico prévio)!
+			// Se já existe achado em rodada posterior (maxRodAch > a.Rodada), uma aprovação atrasada de rodada
+			// anterior (ex.: R2 após achado R3) JAMAIS pode entrar na tabela vigente nem bloquear rodadas futuras!
 			var maxRodAch int
 			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(rodada), 0) FROM revisao_achado
 				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?`,
 				alvo.Projeto, alvo.Ref, ciclo, a.PRURL).Scan(&maxRodAch); err != nil {
 				return err
 			}
-			var jaTeveAprovHist bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
-				SELECT 1 FROM revisao_pr_aprovacao_hist
-				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?
-			)`, alvo.Projeto, alvo.Ref, ciclo, a.PRURL).Scan(&jaTeveAprovHist); err != nil {
-				return err
-			}
-			if jaTeveAprovHist && maxRodAch > a.Rodada {
+			if maxRodAch > a.Rodada {
 				rowH := tx.QueryRowContext(ctx, `SELECT id, projeto, ref, onda_id, ciclo, pr_url, sha, rodada, versao, modelo, aprovada_em
 					FROM revisao_pr_aprovacao_hist
 					WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ?
@@ -593,6 +585,20 @@ func (s *Store) AprovarPR(ctx context.Context, coord *Coordenador, ref refs.US, 
 					hist.ReplayIgnorado = true
 					out = hist
 					return nil
+				}
+				out = PRAprovada{
+					Projeto:        alvo.Projeto,
+					Ref:            alvo.Ref,
+					US:             alvo.Chave(),
+					OndaID:         alvo.ondaID,
+					Ciclo:          ciclo,
+					PRURL:          a.PRURL,
+					SHA:            a.SHA,
+					Rodada:         a.Rodada,
+					Versao:         0,
+					Modelo:         a.Modelo,
+					Vigente:        false,
+					ReplayIgnorado: true,
 				}
 				return nil
 			}
@@ -955,7 +961,8 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 			pendEfetiva = d.PendenciaChave
 		}
 		var pendTipo, pendTexto, pendAbertaEm string
-		var pendDetalhe, pendSlug, pendRespondidaEm, pendResolvidaEm, pendResposta sql.NullString
+		var pendDetalhe, pendSlug, pendRespondidaEm, pendResolvidaEm, pendResposta, pendOpcoes sql.NullString
+		var pendRespOpcao sql.NullInt64
 		var pendAberta bool
 		var pendValidada bool
 		var pendChaveNorm string
@@ -968,8 +975,8 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 			if (pRef.US.Projeto != "" && pRef.US.Projeto != alvo.Projeto) || pRef.US.Ref != alvo.Ref {
 				return uso(fmt.Sprintf("pendência %q não pertence à US %s", *pendEfetiva, alvo.Chave()), "informe uma pendência desta US")
 			}
-			errQ := tx.QueryRowContext(ctx, `SELECT tipo, texto, detalhe, slug, aberta, aberta_em, resposta, respondida_em, resolvida_em FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
-				alvo.Projeto, alvo.Ref, pRef.Numero).Scan(&pendTipo, &pendTexto, &pendDetalhe, &pendSlug, &pendAberta, &pendAbertaEm, &pendResposta, &pendRespondidaEm, &pendResolvidaEm)
+			errQ := tx.QueryRowContext(ctx, `SELECT tipo, texto, detalhe, slug, aberta, aberta_em, resposta, resposta_opcao, opcoes, respondida_em, resolvida_em FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
+				alvo.Projeto, alvo.Ref, pRef.Numero).Scan(&pendTipo, &pendTexto, &pendDetalhe, &pendSlug, &pendAberta, &pendAbertaEm, &pendResposta, &pendRespOpcao, &pendOpcoes, &pendRespondidaEm, &pendResolvidaEm)
 			if errQ == sql.ErrNoRows {
 				return naoEncontrado(fmt.Sprintf("pendência %s não encontrada na US %s", *pendEfetiva, alvo.Chave()), "abra ou importe a pendência antes de vinculá-la à decisão")
 			}
@@ -1082,8 +1089,8 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 						}
 					}
 				}
-				// O2 R7: em episódios reabertos (sequencia >= 2), EXIGE o código exato da escalada!
-				if ex.Sequencia > 1 && !casaEscalada {
+				// O2 R8: elimina a exceção do primeiro episódio — EXIGE o código exato da escalada em TODOS os episódios (>= 1)!
+				if !casaEscalada {
 					return &output.Error{
 						Code:     CodigoPendenciaNaoCorrespondente,
 						Cause:    fmt.Sprintf("pendência %s não contém o código exato da escalada %s (episódio %d)", pendChaveNorm, ex.EscaladaCodigo, ex.Sequencia),
@@ -1136,13 +1143,22 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 		var decisaoEm any = ex.DecisaoEm
 		var rodadaDecisao any = ex.RodadaDecisao
 		if d.Resolver {
-			// O2: não permite resolver decisão de desenho sem pendência real respondida pela pessoa!
-			temRespostaHumana := pendValidada && (pendRespondidaEm.Valid && strings.TrimSpace(pendRespondidaEm.String) != "" || (!pendAberta && pendResposta.Valid && strings.TrimSpace(pendResposta.String) != ""))
+			// O2 R8: não permite resolver decisão de desenho sem pendência real respondida pela pessoa
+			// com ação afirmativa/conclusiva (recusa, dúvida, pergunta ou opção negativa NÃO resolvem)!
+			temRespostaHumana := pendValidada && (pendRespondidaEm.Valid && strings.TrimSpace(pendRespondidaEm.String) != "" || (!pendAberta && (pendRespOpcao.Valid || (pendResposta.Valid && strings.TrimSpace(pendResposta.String) != ""))))
 			if !temRespostaHumana {
 				return &output.Error{
 					Code:     CodigoDecisaoSemResposta,
 					Cause:    fmt.Sprintf("não é possível resolver a decisão da classe %q sem pendência real respondida para %s", d.ClasseCausa, alvo.Chave()),
 					Recovery: "vincule uma pendência existente da US já respondida pela pessoa (--pendencia <chave>) antes de usar --resolver",
+					Exit:     output.ExitConflict,
+				}
+			}
+			if !respostaHumanaResolveDecisao(pendResposta, pendRespOpcao, pendOpcoes) {
+				return &output.Error{
+					Code:     "decisao_humana_negativa",
+					Cause:    fmt.Sprintf("resposta humana na pendência %s não é uma decisão afirmativa conclusiva para a escalada %s", pendChaveNorm, ex.EscaladaCodigo),
+					Recovery: "obtenha uma decisão humana afirmativa conclusiva (não negativa, não pergunta e não adiada) antes de resolver a classe",
 					Exit:     output.ExitConflict,
 				}
 			}
