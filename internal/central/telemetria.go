@@ -12,10 +12,11 @@ import (
 	"github.com/BasisTI/orq/internal/refs"
 )
 
-// TiposTelemetria são os marcos de ciclo de vida aceitos em telemetria_evento (US #87 / 2B).
+// TiposTelemetria são os marcos de ciclo de vida aceitos em telemetria_evento (US #87 / 2B, US #145).
 var TiposTelemetria = []string{
 	"elegivel",
 	"despacho",
+	"fim_testes",
 	"relatorio_disponivel",
 	"revisao_inicio",
 	"revisao_fim",

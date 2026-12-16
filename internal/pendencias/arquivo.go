@@ -67,6 +67,7 @@ type frontmatter struct {
 		Titulo      string `yaml:"titulo"`
 		Descricao   string `yaml:"descricao"`
 		Recomendada bool   `yaml:"recomendada"`
+		Acao        string `yaml:"acao,omitempty"`
 	} `yaml:"opcoes"`
 }
 
@@ -141,7 +142,7 @@ func Ler(conteudo []byte) (*Arquivo, error) {
 	}
 	opcoes := make([]central.Opcao, len(fm.Opcoes))
 	for i, o := range fm.Opcoes {
-		opcoes[i] = central.Opcao{ID: o.ID, Titulo: o.Titulo, Descricao: o.Descricao, Recomendada: o.Recomendada}
+		opcoes[i] = central.Opcao{ID: o.ID, Titulo: o.Titulo, Descricao: o.Descricao, Recomendada: o.Recomendada, Acao: strings.TrimSpace(o.Acao)}
 	}
 	if contem(central.TiposPendencia, fm.Tipo) {
 		if _, err := central.ValidarOpcoes(fm.Tipo, opcoes); err != nil {

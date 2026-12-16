@@ -120,7 +120,7 @@ func (a *App) usEventoCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "evento <ref> <tipo>",
 		Short: "Registra um evento idempotente de telemetria de tempos ou causas da US",
-		Long: "Registra um marco de ciclo de vida da US: elegivel, despacho, relatorio_disponivel, " +
+		Long: "Registra um marco de ciclo de vida da US: elegivel, despacho, fim_testes, relatorio_disponivel, " +
 			"revisao_inicio, revisao_fim, bloqueio, resposta ou retomada. " +
 			"A chave (--chave) garante idempotência: reenvios com o mesmo (US, tipo, chave) não duplicam.",
 		Args: cobra.ExactArgs(2),
@@ -323,6 +323,17 @@ func textoMetricas(w io.Writer, rel central.RelatorioMetricas) error {
 			}
 		}
 	}
+	if len(rel.PorClasse) > 0 {
+		if _, err := fmt.Fprintln(w, "Por classe de causa:"); err != nil {
+			return err
+		}
+		for _, cl := range rel.PorClasse {
+			if _, err := fmt.Fprintf(w, "  %s (%s)  rodadas=%d achados=%d reg=%d falso_aceite=%d escaladas=%d decisoes=%d ate_decisao=%s\n",
+				cl.ClasseCausa, cl.PRURL, cl.Rodadas, cl.Ocorrencias, cl.Regressoes, cl.FalsosAceites, cl.EscaladasClasse, cl.DecisoesDesenho, fmtSeg(cl.TempoAteDecisaoS)); err != nil {
+				return err
+			}
+		}
+	}
 	if len(rel.Ciclos) > 0 {
 		if _, err := fmt.Fprintln(w, "Tempos por ciclo (união de intervalos):"); err != nil {
 			return err
@@ -332,8 +343,8 @@ func textoMetricas(w io.Writer, rel central.RelatorioMetricas) error {
 			if !c.CicloCompleto {
 				estadoCiclo = " parcial"
 			}
-			if _, err := fmt.Fprintf(w, "  %s c%d  fila=%s exec=%s ci=%s rev=%s bloq=%s resp=%s crit=%s (abertos=%d%s)\n",
-				c.US, c.Ciclo, fmtSeg(c.FilaS), fmtSeg(c.ExecucaoS), fmtSeg(c.EsperaCIS), fmtSeg(c.RevisaoS), fmtSeg(c.BloqueioS), fmtSeg(c.RespostaS), fmtSeg(c.CaminhoCriticoS), c.BloqueiosEmAberto, estadoCiclo); err != nil {
+			if _, err := fmt.Fprintf(w, "  %s c%d  fila=%s exec=%s fim_testes=%s ci=%s rev=%s bloq=%s resp=%s decisao=%s crit=%s ret(auto=%d,man=%d) (abertos=%d%s)\n",
+				c.US, c.Ciclo, fmtSeg(c.FilaS), fmtSeg(c.ExecucaoS), fmtSeg(c.FimTestesAteEntregaS), fmtSeg(c.EsperaCIS), fmtSeg(c.RevisaoS), fmtSeg(c.BloqueioS), fmtSeg(c.RespostaS), fmtSeg(c.TempoAteDecisaoS), fmtSeg(c.CaminhoCriticoS), c.RetomadasAutomaticas, c.RetomadasManuais, c.BloqueiosEmAberto, estadoCiclo); err != nil {
 				return err
 			}
 		}
@@ -341,9 +352,21 @@ func textoMetricas(w io.Writer, rel central.RelatorioMetricas) error {
 		if _, err := fmt.Fprintf(w, "Resumo (P50/P90, n=%d ciclos, %d US):\n", r.TotalCiclos, r.TotalUS); err != nil {
 			return err
 		}
-		if _, err := fmt.Fprintf(w, "  despacho=%s  espera_ci=%s  revisao=%s  ciclo=%s%s\n",
-			fmtPercentis(r.TempoAteDespacho), fmtPercentis(r.EsperaCI), fmtPercentis(r.Revisao), fmtPercentis(r.Ciclo), formatarCausas(r.CausasRetorno)); err != nil {
+		if _, err := fmt.Fprintf(w, "  despacho=%s  fim_testes=%s  espera_ci=%s  revisao=%s  decisao=%s  ciclo=%s%s\n",
+			fmtPercentis(r.TempoAteDespacho), fmtPercentis(r.FimTestesAteEntrega), fmtPercentis(r.EsperaCI), fmtPercentis(r.Revisao), fmtPercentis(r.TempoAteDecisao), fmtPercentis(r.Ciclo), formatarCausas(r.CausasRetorno)); err != nil {
 			return err
+		}
+		if r.Retomadas.Automaticas > 0 || r.Retomadas.Manuais > 0 || r.Retomadas.Impedidas > 0 || r.Retomadas.EvitadasPorRelatorio > 0 {
+			if _, err := fmt.Fprintf(w, "  retomadas: auto=%d manual=%d impedidas=%d evitadas=%d\n",
+				r.Retomadas.Automaticas, r.Retomadas.Manuais, r.Retomadas.Impedidas, r.Retomadas.EvitadasPorRelatorio); err != nil {
+				return err
+			}
+		}
+		if r.Qualidade.Regressoes > 0 || r.Qualidade.FalsosAceites > 0 || r.Qualidade.ClassesRecorrentes > 0 || r.Qualidade.DecisoesDesenho > 0 {
+			if _, err := fmt.Fprintf(w, "  qualidade: regressoes=%d falsos_aceites=%d classes_recorrentes=%d decisoes_desenho=%d\n",
+				r.Qualidade.Regressoes, r.Qualidade.FalsosAceites, r.Qualidade.ClassesRecorrentes, r.Qualidade.DecisoesDesenho); err != nil {
+				return err
+			}
 		}
 		if lac := formatarLacunas(r.Lacunas); lac != "" {
 			if _, err := fmt.Fprintf(w, "  lacunas: %s\n", lac); err != nil {
@@ -376,8 +399,10 @@ func textoComparacaoMetricas(w io.Writer, comp central.ComparacaoMetricas) error
 		d    central.DeltaPercentis
 	}{
 		{"despacho", comp.TempoAteDespacho},
+		{"fim_testes", comp.FimTestesAteEntrega},
 		{"espera_ci", comp.EsperaCI},
 		{"revisao", comp.Revisao},
+		{"decisao", comp.TempoAteDecisao},
 		{"ciclo", comp.Ciclo},
 	} {
 		if err := linha(item.nome, item.d); err != nil {
@@ -416,6 +441,9 @@ func formatarLacunas(l central.LacunasMetricas) string {
 	if l.CiclosSemDespacho > 0 {
 		p = append(p, fmt.Sprintf("sem_despacho=%d", l.CiclosSemDespacho))
 	}
+	if l.CiclosSemFimTestes > 0 {
+		p = append(p, fmt.Sprintf("sem_fim_testes=%d", l.CiclosSemFimTestes))
+	}
 	if l.CiclosSemEsperaCI > 0 {
 		p = append(p, fmt.Sprintf("sem_espera_ci=%d", l.CiclosSemEsperaCI))
 	}
@@ -436,6 +464,9 @@ func formatarLacunas(l central.LacunasMetricas) string {
 	}
 	if l.RevisoesSemCausaRetorno > 0 {
 		p = append(p, fmt.Sprintf("revisoes_sem_causa=%d", l.RevisoesSemCausaRetorno))
+	}
+	if l.RevisoesSemClasseCausa > 0 {
+		p = append(p, fmt.Sprintf("revisoes_sem_classe=%d", l.RevisoesSemClasseCausa))
 	}
 	return strings.Join(p, ", ")
 }

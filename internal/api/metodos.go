@@ -398,6 +398,38 @@ func (c *Cliente) RegistrarConferenciaDespacho(ctx context.Context, coord *centr
 	return um[central.ResultadoConferenciaModelo](ctx, c, "RegistrarConferenciaDespacho", coord, reservaID, ct, obs)
 }
 
+func (c *Cliente) SolicitarRetomada(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoRetomada) (central.ResultadoRetomada, error) {
+	return um[central.ResultadoRetomada](ctx, c, "SolicitarRetomada", coord, ref, p)
+}
+
+func (c *Cliente) AtualizarRetomada(ctx context.Context, coord *central.Coordenador, ref refs.US, u central.AtualizacaoRetomada) (central.RetomadaTentativa, error) {
+	return um[central.RetomadaTentativa](ctx, c, "AtualizarRetomada", coord, ref, u)
+}
+
+func (c *Cliente) ListarRetomadas(ctx context.Context, coord *central.Coordenador, f central.FiltroRetomadas) ([]central.RetomadaTentativa, error) {
+	return um[[]central.RetomadaTentativa](ctx, c, "ListarRetomadas", coord, f)
+}
+
+func (c *Cliente) RegistrarIntervencaoDespacho(ctx context.Context, coord *central.Coordenador, p central.NovaIntervencaoDespacho) (central.ResultadoIntervencaoDespacho, error) {
+	return um[central.ResultadoIntervencaoDespacho](ctx, c, "RegistrarIntervencaoDespacho", coord, p)
+}
+
+func (c *Cliente) AprovarPR(ctx context.Context, coord *central.Coordenador, ref refs.US, a central.AprovacaoPR) (central.PRAprovada, error) {
+	return um[central.PRAprovada](ctx, c, "AprovarPR", coord, ref, a)
+}
+
+func (c *Cliente) RegistrarAchadoRevisao(ctx context.Context, coord *central.Coordenador, ref refs.US, n central.NovoAchadoRevisao) (central.ResultadoAchadoRevisao, error) {
+	return um[central.ResultadoAchadoRevisao](ctx, c, "RegistrarAchadoRevisao", coord, ref, n)
+}
+
+func (c *Cliente) RegistrarDecisaoClasse(ctx context.Context, coord *central.Coordenador, ref refs.US, d central.DecisaoClasse) (central.RevisaoClasseDecisao, error) {
+	return um[central.RevisaoClasseDecisao](ctx, c, "RegistrarDecisaoClasse", coord, ref, d)
+}
+
+func (c *Cliente) ConsultarRecorrencia(ctx context.Context, coord *central.Coordenador, f central.FiltroRecorrencia) (central.RelatorioRecorrencia, error) {
+	return um[central.RelatorioRecorrencia](ctx, c, "ConsultarRecorrencia", coord, f)
+}
+
 func (c *Cliente) AssinarCI(ctx context.Context, coord *central.Coordenador, a central.AssinaturaCI) (central.AssinaturaCI, error) {
 	return um[central.AssinaturaCI](ctx, c, "AssinarCI", coord, a)
 }
@@ -444,4 +476,8 @@ func (c *Cliente) ListarChecksCI(ctx context.Context, f central.FiltroSinaisCI) 
 
 func (c *Cliente) ConsultarMetricasCI(ctx context.Context, f central.FiltroMetricasCI) (central.RelatorioMetricasCI, error) {
 	return um[central.RelatorioMetricasCI](ctx, c, "ConsultarMetricasCI", f)
+}
+
+func (c *Cliente) AbrirDecisaoReenvio(ctx context.Context, coord *central.Coordenador, ref refs.US, id int64) (central.Pendencia, error) {
+	return um[central.Pendencia](ctx, c, "AbrirDecisaoReenvio", coord, ref, id)
 }

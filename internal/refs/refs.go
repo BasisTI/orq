@@ -145,6 +145,32 @@ func ParseMR(raw string) (MR, error) {
 	}, nil
 }
 
+// IdentidadePR é a identidade canônica de uma PR/MR para comparar versões e decisões
+// (US #145, O10 R12): esquema https, host em minúsculas sem a porta padrão (443 ou 80) e
+// caminho em minúsculas (GitHub e GitLab não distinguem caixa em dono, grupo e projeto).
+// Duas grafias da mesma PR (http/https, :443, caixa, barra final, query) dão o mesmo valor.
+func IdentidadePR(raw string) (string, error) {
+	m, err := ParseMR(raw)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(m.URL)
+	if err != nil {
+		return "", err
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" {
+		return "", fmt.Errorf("host da PR vazio")
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if porta := strings.TrimLeft(u.Port(), "0"); porta != "" && porta != "443" && porta != "80" {
+		host += ":" + porta
+	}
+	return strings.ToLower("https://" + host + u.EscapedPath()), nil
+}
+
 // RotaPendencia é o caminho da página de uma pendência na web do orq servidor.
 func RotaPendencia(projeto string, ref, numero int) string {
 	return "/p/" + url.PathEscape(projeto) + "/" + strconv.Itoa(ref) + "/" + strconv.Itoa(numero)

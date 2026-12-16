@@ -291,6 +291,15 @@ var camposDoDiario = map[string][]string{
 	"us.despacho_validado":    {"reserva_id", "papel", "rodada", "modelo", "familia", "sha"},
 	"us.despacho_conferido":   {"reserva_id", "papel", "rodada", "esperado_modelo", "observado_modelo", "divergencia"},
 	"us.despacho_divergencia": {"reserva_id", "papel", "rodada", "esperado_modelo", "observado_modelo", "divergencia", "motivo"},
+	"us.retomada_solicitada":  {"ciclo", "rodada", "papel", "tentativa", "chave", "modo", "motivo", "reserva_id", "geracao", "pr_url", "sha", "max_tentativas", "status", "fim_testes_em"},
+	"us.retomada_em_envio":    {"ciclo", "rodada", "papel", "tentativa", "chave", "modo", "motivo", "reserva_id", "geracao", "pr_url", "sha", "max_tentativas", "status"},
+	"us.retomada_atualizada":  {"ciclo", "rodada", "papel", "tentativa", "chave", "modo", "motivo", "pr_url", "status", "impedimento"},
+	"us.retomada_impedida":    {"ciclo", "rodada", "papel", "tentativa", "chave", "modo", "motivo", "pr_url", "status", "impedimento"},
+	"us.achado":               {"ciclo", "rodada", "pr_url", "classe_causa", "severidade", "variante", "sha", "modelo", "regressao", "falso_aceite", "ocorrencias", "acao"},
+	"us.pr_aprovada":          {"ciclo", "rodada", "versao", "pr_url", "sha", "modelo"},
+	"us.classe_escalada":      {"ciclo", "rodada", "pr_url", "classe_causa", "sequencia", "escalada_codigo", "ocorrencias", "acao"},
+	"us.classe_decisao":       {"ciclo", "pr_url", "classe_causa", "sequencia", "escalada_codigo", "status", "pendencia_chave"},
+	"us.intervencao_sessao":   {"despacho_id", "pendencia_chave", "sessao_anterior", "sessao_vigente"},
 }
 
 const detalheOmitido = "detalhe omitido"

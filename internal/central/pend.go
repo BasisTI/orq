@@ -70,6 +70,7 @@ type Opcao struct {
 	Titulo      string `json:"titulo"`
 	Descricao   string `json:"descricao"`
 	Recomendada bool   `json:"recomendada"`
+	Acao        string `json:"acao,omitempty"`
 }
 
 // Estados de uma pendência, derivados de aberta e respondida_em.
