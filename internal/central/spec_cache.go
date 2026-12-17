@@ -2,6 +2,7 @@ package central
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/BasisTI/orq/internal/refs"
 )
@@ -143,7 +144,37 @@ type SpecParaLer struct {
 	Erro         *Erro
 }
 
-// SpecsParaLer lista as specs registradas com o estado do cache de cada uma.
+// estadoMRDaSpec devolve o estado conhecido da MR da spec: primeiro o da linha vinculada em mr;
+// quando ausente ou ainda nulo, consulta o último valor conhecido da URL no cache de MR.
+func estadoMRDaSpec(ctx context.Context, q querier, projeto string, ref int, mrURL string) (string, error) {
+	var estado *string
+	err := q.QueryRowContext(ctx, `SELECT estado FROM mr WHERE projeto = ? AND ref = ? AND url = ?`, projeto, ref, mrURL).Scan(&estado)
+	if err != nil && !semLinha(err) {
+		return "", err
+	}
+	if estado != nil && *estado != "" {
+		return *estado, nil
+	}
+	var valor *string
+	err = q.QueryRowContext(ctx, `SELECT valor FROM cache WHERE fonte = ? AND chave = ?`, FonteMR, mrURL).Scan(&valor)
+	if semLinha(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if valor != nil {
+		var v ValorMR
+		if json.Unmarshal([]byte(*valor), &v) == nil {
+			return v.Estado, nil
+		}
+	}
+	return "", nil
+}
+
+// SpecsParaLer alimenta a fila de trabalho do daemon de leitura das specs: lista apenas as specs
+// elegíveis (no recorte do dono/máquina), excluindo specs cuja MR esteja fechada sem merge ou cuja
+// US já tenha MR de código mesclada (spec congelada). Não apaga versões guardadas no cache.
 func (s *Store) SpecsParaLer(ctx context.Context) ([]SpecParaLer, error) {
 	var out []SpecParaLer
 	err := s.ler(ctx, func(tx *tx) error {
@@ -173,6 +204,20 @@ func (s *Store) SpecsParaLer(ctx context.Context) ([]SpecParaLer, error) {
 				return err
 			}
 			if sp == nil {
+				continue
+			}
+			mrEstado, err := estadoMRDaSpec(ctx, tx, u.Projeto, u.Ref, sp.MRURL)
+			if err != nil {
+				return err
+			}
+			if mrEstado == "fechada" {
+				continue
+			}
+			congelada, err := codigoUSMesclado(ctx, tx, u.Projeto, u.Ref, sp.MRURL)
+			if err != nil {
+				return err
+			}
+			if congelada {
 				continue
 			}
 			item := SpecParaLer{US: u, Caminho: sp.Caminho, MRURL: sp.MRURL, Mesclada: sp.Estado == SpecMesclada, Versoes: map[string]bool{}}

@@ -235,23 +235,27 @@ func TestCicloDaLeituraDasSpecs(t *testing.T) {
 	if sc.Versao == nil || sc.Versao.SHA != shaCabeca || len(sc.Versao.Arquivos) != 4 || sc.Leitura == nil || *sc.Leitura.SHA != shaCabeca || sc.Leitura.Erro != nil {
 		t.Fatalf("cache = %+v", sc)
 	}
-	// Sem mudança de SHA: só a consulta da MR, nenhum arquivo relido.
+	// Sem mudança de SHA dentro do TTL de 60 s: nenhuma chamada à forja.
 	c.chamadas("gh")
 	for i := 0; i < 3; i++ {
 		if err := svc.Ciclo(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
+	if chamadas := c.chamadas("gh"); len(chamadas) != 0 {
+		t.Fatalf("gh chamado %d vezes em 3 ciclos dentro do TTL, queria 0: %v", len(chamadas), chamadas)
+	}
+	// Após o TTL de 60 s, renova a MR (1 chamada) sem reler nenhum arquivo.
+	c.rel.passar(time.Minute)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
 	chamadas := c.chamadas("gh")
-	if len(chamadas) != 3 {
-		t.Fatalf("gh chamado %d vezes em 3 ciclos parados, queria 3 (a MR): %v", len(chamadas), chamadas)
+	if len(chamadas) != 1 || chamadas[0][1] != apiPR {
+		t.Fatalf("após TTL queria só 1 chamada da MR, veio: %v", chamadas)
 	}
-	for _, ch := range chamadas {
-		if ch[1] != apiPR {
-			t.Fatalf("chamada que não é a da MR: %v", ch)
-		}
-	}
-	// A cabeça andou: lê de novo, e a versão antiga é descartada.
+	// A cabeça andou e o TTL venceu: lê de novo, e a versão antiga é descartada.
+	c.rel.passar(time.Minute)
 	cabecaGH(c.falsos, shaRebased)
 	sp, ep = arquivosSpec("v2")
 	arvoreGH(c.falsos, shaRebased, sp, ep)
@@ -288,7 +292,8 @@ func TestLeituraDaValidacaoPeloSHADelaEPreservada(t *testing.T) {
 	if err != nil || val.Versao == nil || val.Versao.Arquivos[0].Conteudo != "da validação" {
 		t.Fatalf("validação = %+v, %v", val.Versao, err)
 	}
-	// A cabeça anda de novo: a versão da validação aberta fica; a da cabeça velha sai.
+	// A cabeça anda de novo (após o TTL de 60 s): a versão da validação aberta fica; a da cabeça velha sai.
+	c.rel.passar(time.Minute)
 	cabecaGH(c.falsos, shaRebased)
 	sp, ep = arquivosSpec("terceira")
 	arvoreGH(c.falsos, shaRebased, sp, ep)
@@ -321,6 +326,7 @@ func TestLeituraDaValidacaoPeloSHADelaEPreservada(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A poda roda quando o daemon grava; sem mudança de SHA ela espera a próxima leitura.
+	c.rel.passar(time.Minute)
 	cabecaGH(c.falsos, "dddddddd44444444")
 	sp, ep = arquivosSpec("quarta")
 	arvoreGH(c.falsos, "dddddddd44444444", sp, ep)
