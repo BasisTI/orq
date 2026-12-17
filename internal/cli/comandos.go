@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"github.com/BasisTI/orq/internal/api"
 	"io"
@@ -260,11 +261,76 @@ diário.`,
 			if err != nil {
 				return err
 			}
-			// Reconciliação de vínculos tardios: MRs adicionadas entre VerOnda e EncerrarOnda.
-			var novas []string
-			for _, u := range enriquecer.URLsMRsNaoTerminais(o) {
-				if !tentadas[u] {
-					novas = append(novas, u)
+			// Reconciliação de vínculos tardios: MRs adicionadas ou reincluídas entre VerOnda e EncerrarOnda.
+			errosPassada1 := map[string]bool{}
+			if mrsRes != nil {
+				for _, e := range mrsRes.Erros {
+					errosPassada1[e.Chave] = true
+				}
+			}
+			var novas, reaplicar []string
+			vistasNovas := map[string]bool{}
+			vistasReaplicar := map[string]bool{}
+			for _, u := range o.US {
+				for _, m := range u.MRs {
+					if enriquecer.MRTerminal(m) {
+						continue
+					}
+					if !tentadas[m.URL] {
+						if !vistasNovas[m.URL] {
+							vistasNovas[m.URL] = true
+							novas = append(novas, m.URL)
+						}
+						continue
+					}
+					// URL já consultada com sucesso na passada 1, mas este vínculo (novo em outra US
+					// ou removido e reincluído) entrou sem estado: reaplica do cache sem reconsultar a forja.
+					if m.Estado == nil && !errosPassada1[m.URL] && !vistasReaplicar[m.URL] {
+						vistasReaplicar[m.URL] = true
+						reaplicar = append(reaplicar, m.URL)
+					}
+				}
+			}
+			recarregar := false
+			if len(reaplicar) > 0 {
+				cache, errCache := st.LerCache(ctx, central.FonteMR)
+				if errCache != nil {
+					if mrsRes == nil {
+						mrsRes = &enriquecer.ResultadoFonte{Erros: []enriquecer.ErroChave{}}
+					}
+					e := output.AsError(errCache)
+					for _, u := range reaplicar {
+						mrsRes.Erros = append(mrsRes.Erros, enriquecer.ErroChave{
+							Chave: u,
+							Erro:  central.Erro{Codigo: e.Code, Mensagem: e.Cause},
+						})
+					}
+				} else {
+					for _, u := range reaplicar {
+						c, ok := cache[u]
+						if !ok || len(c.Valor) == 0 {
+							continue
+						}
+						var vm central.ValorMR
+						if json.Unmarshal(c.Valor, &vm) != nil || vm.Estado == "" {
+							continue
+						}
+						if mrsRes != nil && mrsRes.Suspensas > 0 && vm.Estado != "mesclada" {
+							continue
+						}
+						if errGrv := st.GravarMR(ctx, u, vm, nil); errGrv != nil {
+							if mrsRes == nil {
+								mrsRes = &enriquecer.ResultadoFonte{Erros: []enriquecer.ErroChave{}}
+							}
+							e := output.AsError(errGrv)
+							mrsRes.Erros = append(mrsRes.Erros, enriquecer.ErroChave{
+								Chave: u,
+								Erro:  central.Erro{Codigo: e.Code, Mensagem: e.Cause},
+							})
+							continue
+						}
+						recarregar = true
+					}
 				}
 			}
 			if len(novas) > 0 {
@@ -285,9 +351,12 @@ diário.`,
 					mrsRes.EmDia += r2.EmDia
 					mrsRes.Suspensas += r2.Suspensas
 					mrsRes.Erros = append(mrsRes.Erros, r2.Erros...)
-					if atual, errVer := st.VerOnda(ctx, id); errVer == nil {
-						o = atual
-					}
+					recarregar = true
+				}
+			}
+			if recarregar {
+				if atual, errVer := st.VerOnda(ctx, id); errVer == nil {
+					o = atual
 				}
 			}
 			a.avisarPendenciasAbertas(ctx, st, o.ID, "")

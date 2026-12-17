@@ -56,13 +56,13 @@ compartilhada entre US próprias tem o estado propagado a todos os vínculos pr�
 			if err := enriquecer.ValidarFontes(fontes); err != nil {
 				return usoDe(err)
 			}
-			if usRef != "" {
+			if cmd.Flags().Changed("us") {
 				for _, f := range fontes {
 					if f == central.FonteHerdr {
 						return usoErr("--us não se aplica à fonte herdr")
 					}
 				}
-				ref, err := refs.ParseUS(usRef)
+				ref, err := refs.ParseUS(strings.TrimSpace(usRef))
 				if err != nil {
 					return usoDe(err)
 				}

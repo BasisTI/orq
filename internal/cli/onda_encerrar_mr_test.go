@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -313,15 +314,16 @@ func TestOndaEncerrarReconciliaVinculoTardio(t *testing.T) {
 	// Quando o encerrar consulta pr1, um gancho sincronizado adiciona pr2 na mesma US antes de EncerrarOnda.
 	entrou := filepath.Join(t.TempDir(), "entrou")
 	liberar := filepath.Join(t.TempDir(), "liberar")
+	defer func() { _ = os.WriteFile(liberar, []byte("ok"), 0o644) }()
 	hookPath := filepath.Join(ff.dir, "resp", "gh", chaveForja("api", "repos/BasisTI/orq/pulls/101")+".hook")
 	hookScript := ": > '" + entrou + "'\nwhile [ ! -f '" + liberar + "' ]; do sleep 0.01; done\n"
 	if err := os.WriteFile(hookPath, []byte(hookScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	done := make(chan string, 1)
+	done := make(chan resultado, 1)
 	go func() {
-		done <- ok(t, env, "onda", "encerrar", "1")
+		done <- rodar(t, env, "onda", "encerrar", "1")
 	}()
 
 	deadline := time.Now().Add(5 * time.Second)
@@ -340,9 +342,17 @@ func TestOndaEncerrarReconciliaVinculoTardio(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out := <-done
+	var res resultado
+	select {
+	case res = <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timeout aguardando onda encerrar")
+	}
+	if res.code != 0 {
+		t.Fatalf("onda encerrar falhou: exit %d\n%s", res.code, res.err)
+	}
 	var o central.Onda
-	if err := json.Unmarshal([]byte(out), &o); err != nil {
+	if err := json.Unmarshal([]byte(res.out), &o); err != nil {
 		t.Fatal(err)
 	}
 	estados := map[string]string{}
@@ -353,6 +363,137 @@ func TestOndaEncerrarReconciliaVinculoTardio(t *testing.T) {
 	}
 	if estados[pr1] != "mesclada" || estados[pr2] != "mesclada" {
 		t.Fatalf("vínculo tardio não reconciliado: %+v", estados)
+	}
+}
+
+// R1.3 (regressão Sério 1): vínculo tardio de URL já consultada em outra US e reinclusão da mesma
+// URL durante o encerramento são reconciliados sem consulta redundante à forja e atualizam a
+// faixa pública da segunda US para "entregue".
+func TestOndaEncerrarReconciliaVinculoTardioMesmaURLEReinclusao(t *testing.T) {
+	env := ambiente(t)
+	ff := novasForjasFalsas(t, env)
+	env["ORQ_WEB_PUBLICO_URL"] = env["ORQ_SERVIDOR_URL"]
+
+	const (
+		pr49     = "https://github.com/BasisTI/orq/pull/49"
+		pr50     = "https://github.com/BasisTI/orq/pull/50"
+		prSpec62 = "https://github.com/BasisTI/orq/pull/62"
+	)
+
+	ok(t, env, "coord", "registrar", "a", "--projeto", "orq")
+	ok(t, env, "onda", "criar", "o", "--nome", "o", "--us", "61,62")
+	ok(t, env, "mr", "add", "61", pr49)
+	ok(t, env, "mr", "add", "61", pr50)
+	ok(t, env, "spec", "registrar", "62", "--caminho", "docs/specs/x/tg-62-y", "--mr", prSpec62)
+
+	var link62 LinkGeradoSaida
+	if err := json.Unmarshal([]byte(ok(t, env, "spec", "link", "gerar", "62", "--para", "cliente")), &link62); err != nil {
+		t.Fatal(err)
+	}
+
+	// Spec da 62 já mesclada antes do encerramento.
+	ff.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/62")
+	ok(t, env, "atualizar", "--fonte", "mr", "--forcar", "--us", "orq/62")
+	ff.chamadas("gh")
+
+	ff.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/49")
+	ff.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/50")
+
+	// Barreira em pr50 (chamado depois de pr49 já ter confirmado merge).
+	entrou := filepath.Join(t.TempDir(), "entrou")
+	liberar := filepath.Join(t.TempDir(), "liberar")
+	defer func() { _ = os.WriteFile(liberar, []byte("ok"), 0o644) }()
+	hookPath := filepath.Join(ff.dir, "resp", "gh", chaveForja("api", "repos/BasisTI/orq/pulls/50")+".hook")
+	hookScript := ": > '" + entrou + "'\nwhile [ ! -f '" + liberar + "' ]; do sleep 0.01; done\n"
+	if err := os.WriteFile(hookPath, []byte(hookScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan resultado, 1)
+	go func() {
+		done <- rodar(t, env, "onda", "encerrar", "1")
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(entrou); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timeout esperando hook de pr50")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Durante a consulta de pr50:
+	// 1) liga pr49 (já confirmada) à US 62;
+	// 2) remove e reinclui pr49 na US 61.
+	ok(t, env, "mr", "add", "62", pr49)
+	ok(t, env, "mr", "rm", "61", pr49)
+	ok(t, env, "mr", "add", "61", pr49)
+	if err := os.WriteFile(liberar, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var res resultado
+	select {
+	case res = <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timeout aguardando onda encerrar")
+	}
+	if res.code != 0 {
+		t.Fatalf("onda encerrar falhou: exit %d\n%s", res.code, res.err)
+	}
+
+	// Leitura independente por `onda ver`: ambas as US têm pr49 com estado "mesclada".
+	var oVer central.Onda
+	if err := json.Unmarshal([]byte(ok(t, env, "onda", "ver", "1")), &oVer); err != nil {
+		t.Fatal(err)
+	}
+	estPorUS := map[string]map[string]string{}
+	for _, u := range oVer.US {
+		estPorUS[u.Chave] = map[string]string{}
+		for _, m := range u.MRs {
+			if m.Estado != nil {
+				estPorUS[u.Chave][m.URL] = *m.Estado
+			}
+		}
+	}
+	if estPorUS["orq/61"][pr49] != "mesclada" || estPorUS["orq/61"][pr50] != "mesclada" {
+		t.Fatalf("orq/61 após reinclusão = %+v", estPorUS["orq/61"])
+	}
+	if estPorUS["orq/62"][pr49] != "mesclada" {
+		t.Fatalf("orq/62 após vínculo tardio de URL já consultada = %+v", estPorUS["orq/62"])
+	}
+
+	// Zero consulta redundante à forja para pr49.
+	chamadas49 := 0
+	for _, c := range ff.chamadas("gh") {
+		if strings.Contains(c, "pulls/49") {
+			chamadas49++
+		}
+	}
+	if chamadas49 != 1 {
+		t.Fatalf("chamadas gh para pulls/49 = %d, queria exatamente 1", chamadas49)
+	}
+
+	// Evento único mr.estado -> mesclada para orq/62 e rota pública já mostra "entregue".
+	var evs62 []central.Evento
+	if err := json.Unmarshal([]byte(ok(t, env, "diario", "--us", "orq/62")), &evs62); err != nil {
+		t.Fatal(err)
+	}
+	cont62 := 0
+	for _, ev := range evs62 {
+		if ev.Tipo == "mr.estado" && strings.Contains(string(ev.Detalhe), pr49) && strings.Contains(string(ev.Detalhe), `"mesclada"`) {
+			cont62++
+		}
+	}
+	if cont62 != 1 {
+		t.Fatalf("eventos mr.estado mesclada para orq/62 = %d, queria 1", cont62)
+	}
+	html62 := getPublico(t, link62.URL)
+	if !strings.Contains(html62, central.PublicoEntregue) {
+		t.Fatalf("rota pública da orq/62 não mostra %q:\n%s", central.PublicoEntregue, html62)
 	}
 }
 
@@ -382,6 +523,40 @@ func TestAtualizarPorUSEncerrada(t *testing.T) {
 	// --us com --fonte herdr falha com exit 2 (uso).
 	if r := rodar(t, env, "atualizar", "--fonte", "herdr", "--us", "orq/61"); r.code != 2 || !strings.Contains(r.err, `"uso"`) {
 		t.Fatalf("--us + herdr = %+v", r)
+	}
+	// Regressão Sério 2: --us= vazio e --us com espaços falham com exit 2 sem consultar fontes.
+	for _, args := range [][]string{
+		{"atualizar", "--fonte", "mr", "--forcar", "--us="},
+		{"atualizar", "--fonte", "mr", "--forcar", "--us", "   "},
+		{"atualizar", "--us="},
+	} {
+		if r := rodar(t, env, args...); r.code != 2 || !strings.Contains(r.err, `"uso"`) {
+			t.Fatalf("%v = %+v, queria exit 2 uso", args, r)
+		}
+		if got := ff.chamadas("gh"); len(got) != 0 {
+			t.Fatalf("%v disparou gh: %v", args, got)
+		}
+		if got := ff.chamadas("taiga"); len(got) != 0 {
+			t.Fatalf("%v disparou taiga: %v", args, got)
+		}
+	}
+
+	// Envelhece encerrada_em da onda 1 para 48h atrás (fora da janela de 24h do daemon):
+	// ausência legítima de --us não a consulta, mas --us orq/61 continua funcionando.
+	db, err := sql.Open("pgx", env["ORQ_DATABASE_URL"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`UPDATE onda SET encerrada_em = $1 WHERE id = 1`, time.Now().UTC().Add(-48*time.Hour).Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	var rSemUS enriquecer.Resultado
+	if err := json.Unmarshal([]byte(ok(t, env, "atualizar", "--fonte", "mr", "--forcar")), &rSemUS); err != nil {
+		t.Fatal(err)
+	}
+	if rSemUS.Fontes["mr"].Consultadas != 0 || len(ff.chamadas("gh")) != 0 {
+		t.Fatalf("sem --us consultou onda encerrada há 48h: %+v", rSemUS.Fontes["mr"])
 	}
 
 	// Forja falha para pr61: saída 0 mas erro reportado por chave.

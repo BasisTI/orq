@@ -43,18 +43,26 @@ func TestConsultaAtrasadaNaoDesfazMergeNosDoisOrdenamentos(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Prepara script gh com barreira apenas em `pr view` (consulta complementar do daemon).
+			// Prepara script gh com resposta por URL e barreira exclusiva para o PR #49 em `pr view`.
 			barreiraDir := t.TempDir()
 			entrou := filepath.Join(barreiraDir, "entrou")
 			liberar := filepath.Join(barreiraDir, "liberar")
-			apiResp := filepath.Join(barreiraDir, "api.json")
+			defer func() { _ = os.WriteFile(liberar, []byte("ok"), 0o644) }()
+			apiResp := filepath.Join(barreiraDir, "api49.json")
 			if err := os.WriteFile(apiResp, []byte(`{"state":"open","draft":false,"merged":false,"mergeable_state":"clean"}`), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			ghScript := "#!/bin/sh\n" +
-				"if [ \"$1\" = \"api\" ]; then cat '" + apiResp + "'; exit 0; fi\n" +
+				"if [ \"$1\" = \"api\" ] && [ \"$2\" = \"repos/BasisTI/orq/pulls/61\" ]; then\n" +
+				"  printf '%s' '{\"state\":\"closed\",\"draft\":false,\"merged\":true,\"mergeable_state\":\"unknown\"}'\n" +
+				"  exit 0\n" +
+				"fi\n" +
+				"if [ \"$1\" = \"api\" ] && [ \"$2\" = \"repos/BasisTI/orq/pulls/49\" ]; then\n" +
+				"  cat '" + apiResp + "'\n" +
+				"  exit 0\n" +
+				"fi\n" +
 				"if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then\n" +
-				"  : > '" + entrou + "'\n" +
+				"  printf '%s' \"$3\" > '" + entrou + "'\n" +
 				"  while [ ! -f '" + liberar + "' ]; do sleep 0.01; done\n" +
 				"  printf '%s' '{\"statusCheckRollup\":[],\"reviewDecision\":\"APPROVED\"}'\n" +
 				"  exit 0\n" +
@@ -67,21 +75,24 @@ func TestConsultaAtrasadaNaoDesfazMergeNosDoisOrdenamentos(t *testing.T) {
 			c.env[VariavelBin["gh"]] = ghBin
 			c.e.F = c.ferramentas()
 
-			// Inicia consulta do daemon em goroutine: ela lê "pronta" no `gh api` e trava no `gh pr view`.
+			// Inicia consulta do daemon em goroutine: ela lê "pronta" do #49 no `gh api` e trava no `gh pr view 49`.
 			doneDaemon := make(chan error, 1)
 			go func() {
 				_, err := c.e.Atualizar(ctx, Opcoes{Fontes: []string{central.FonteMR}, Forcar: true})
 				doneDaemon <- err
 			}()
 
-			// Aguarda daemon entrar no `gh pr view`.
+			// Aguarda daemon entrar no `gh pr view` e exige explicitamente que o PR retido seja #49.
 			deadline := time.Now().Add(5 * time.Second)
 			for {
-				if _, err := os.Stat(entrou); err == nil {
+				if b, err := os.ReadFile(entrou); err == nil && len(b) > 0 {
+					if got := strings.TrimSpace(string(b)); got != "49" {
+						t.Fatalf("PR retido na barreira = %q, queria 49", got)
+					}
 					break
 				}
 				if time.Now().After(deadline) {
-					t.Fatal("timeout esperando daemon entrar na barreira do gh pr view")
+					t.Fatal("timeout esperando daemon entrar na barreira do gh pr view 49")
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
