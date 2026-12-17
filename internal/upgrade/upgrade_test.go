@@ -62,7 +62,7 @@ func binarios(t *testing.T) (antigo, novo string) {
 		}
 		for nome, v := range map[string][2]string{"antigo": {versaoAntiga, commitAntigo}, "novo": {versaoNova, commitNovo}} {
 			ld := "-X github.com/BasisTI/orq/internal/cli.Version=" + v[0] + " -X github.com/BasisTI/orq/internal/cli.Commit=" + v[1]
-			cmd := exec.Command("go", "build", "-ldflags", ld, "-o", filepath.Join(binsDir, nome), "github.com/BasisTI/orq/cmd/orq")
+			cmd := exec.Command("go", "build", "-tags", "orq_teste_isolamento", "-ldflags", ld, "-o", filepath.Join(binsDir, nome), "github.com/BasisTI/orq/cmd/orq")
 			cmd.Env = semdaemon.AmbienteIsolado(binsDir, nil)
 			out, err := cmd.CombinedOutput()
 			if err != nil {

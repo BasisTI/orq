@@ -1,18 +1,24 @@
 package cli
 
 import (
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/BasisTI/orq/internal/enriquecer"
 	"github.com/BasisTI/orq/internal/semdaemon"
 	"github.com/BasisTI/orq/internal/web"
 )
+
+const marcadorProvaOK = "ORQ_PROVA_ASSERCOES_OK"
 
 // Capturados antes de semdaemon.Main limpar ORQ_*: usados apenas nos testes de regressão que
 // reexecutam o binário de teste com ambiente hostil ou em modo de prova negativa da guarda.
@@ -99,10 +105,10 @@ func TestRegressaoAmbienteHostil(t *testing.T) {
 	}
 }
 
-// Regressão da guarda em tempo de execução (R1.3): usa exclusivamente alvos temporários do pai fora
-// da raiz do filho, bloqueia a leitura/abertura antes de tocar no disco e faz semdaemon.Main falhar
-// com código 1 mesmo quando t.Setenv restaura o ambiente no cleanup — incluindo symlink interno,
-// filho de daemon --detach (ORQ_TEST_MAIN) e auxiliar (ORQ_TEST_HELPER).
+// Regressão da guarda em tempo de execução (R1.3 / R3.2 / R3.3 / R3.4): usa exclusivamente alvos
+// temporários do pai fora da raiz do filho, bloqueia a leitura/abertura antes de tocar no disco e
+// exige que todas as asserções do filho passem (ORQ_PROVA_ASSERCOES_OK e --- PASS:, sem --- FAIL:)
+// antes de semdaemon.Main reprovar o pacote com código 1.
 func TestGuardaDetectaEscapeEmTempoDeExecucao(t *testing.T) {
 	switch cliProvaEscape {
 	case "config_plugin":
@@ -116,6 +122,7 @@ func TestGuardaDetectaEscapeEmTempoDeExecucao(t *testing.T) {
 		if len(lido) != 0 || comArq("ORQ_TEST_SENTINELA_ESCAPE") != "" {
 			t.Fatalf("orq.env externo foi lido apesar da guarda: %+v", lido)
 		}
+		t.Log(marcadorProvaOK)
 		return
 	case "socket_web":
 		esc, err := web.Abrir("unix:"+cliAlvoEscape, func(string) string { return "" })
@@ -125,6 +132,7 @@ func TestGuardaDetectaEscapeEmTempoDeExecucao(t *testing.T) {
 		if err == nil {
 			t.Fatal("esperava bloqueio antes de abrir socket fora da raiz")
 		}
+		t.Log(marcadorProvaOK)
 		return
 	case "socket_link":
 		atalho := filepath.Join(t.TempDir(), "atalho")
@@ -138,6 +146,7 @@ func TestGuardaDetectaEscapeEmTempoDeExecucao(t *testing.T) {
 		if err == nil {
 			t.Fatal("esperava bloqueio de socket novo sob symlink para fora da raiz")
 		}
+		t.Log(marcadorProvaOK)
 		return
 	case "filho_detach":
 		t.Setenv("ORQ_TEST_MAIN", "1")
@@ -154,6 +163,7 @@ func TestGuardaDetectaEscapeEmTempoDeExecucao(t *testing.T) {
 		if r.code == 0 {
 			t.Fatalf("filho detach subiu apesar de HERDR_PLUGIN_CONFIG_DIR externa: %s", r.out)
 		}
+		t.Log(marcadorProvaOK)
 		return
 	case "filho_helper":
 		t.Setenv("HERDR_PLUGIN_CONFIG_DIR", cliAlvoEscape)
@@ -163,6 +173,7 @@ func TestGuardaDetectaEscapeEmTempoDeExecucao(t *testing.T) {
 		if err == nil {
 			t.Fatalf("filho helper passou apesar de HERDR_PLUGIN_CONFIG_DIR externa: %s", out)
 		}
+		t.Log(marcadorProvaOK)
 		return
 	}
 	if testing.Short() {
@@ -171,7 +182,8 @@ func TestGuardaDetectaEscapeEmTempoDeExecucao(t *testing.T) {
 
 	dirExclusivo := semdaemon.DirCurto(t, "orq-esc")
 	cfgDir := filepath.Join(dirExclusivo, "cfg")
-	escreverMkdir(t, filepath.Join(cfgDir, ArquivoAmbientePlugin), "ORQ_TEST_SENTINELA_ESCAPE=vazou\n")
+	cfgArq := filepath.Join(cfgDir, ArquivoAmbientePlugin)
+	escreverMkdir(t, cfgArq, "ORQ_TEST_SENTINELA_ESCAPE=vazou\n")
 	sockNovoDir := filepath.Join(dirExclusivo, "sock-novo")
 	sockNovo := filepath.Join(sockNovoDir, "web.sock")
 	linkDestino := filepath.Join(dirExclusivo, "link-destino")
@@ -182,16 +194,22 @@ func TestGuardaDetectaEscapeEmTempoDeExecucao(t *testing.T) {
 	casos := []struct {
 		modo, alvo, quer string
 		naoExiste        string
+		conferirAtime    string
 	}{
-		{"config_plugin", cfgDir, cfgDir, ""},
-		{"socket_web", sockNovo, sockNovo, sockNovoDir},
-		{"socket_link", linkDestino, "web.sock", filepath.Join(linkDestino, "web.sock")},
-		{"filho_detach", cfgDir, cfgDir, ""},
-		{"filho_helper", cfgDir, cfgDir, ""},
+		{"config_plugin", cfgDir, cfgDir, "", cfgArq},
+		{"socket_web", sockNovo, sockNovo, sockNovoDir, ""},
+		{"socket_link", linkDestino, "web.sock", filepath.Join(linkDestino, "web.sock"), ""},
+		{"filho_detach", cfgDir, cfgDir, "", cfgArq},
+		{"filho_helper", cfgDir, cfgDir, "", cfgArq},
 	}
 	for _, caso := range casos {
 		t.Run(caso.modo, func(t *testing.T) {
-			cmd := exec.Command(os.Args[0], "-test.run=^TestGuardaDetectaEscapeEmTempoDeExecucao$")
+			if caso.conferirAtime != "" {
+				if err := os.Chtimes(caso.conferirAtime, time.Unix(1, 0), time.Unix(1000, 0)); err != nil {
+					t.Fatalf("fixar atime inicial: %v", err)
+				}
+			}
+			cmd := exec.Command(os.Args[0], "-test.v", "-test.run=^TestGuardaDetectaEscapeEmTempoDeExecucao$")
 			env := []string{
 				"ORQ_TEST_PROVA_ESCAPE=" + caso.modo,
 				"ORQ_TEST_ALVO_ESCAPE=" + caso.alvo,
@@ -212,21 +230,107 @@ func TestGuardaDetectaEscapeEmTempoDeExecucao(t *testing.T) {
 			}
 			cmd.Env = env
 			out, err := cmd.CombinedOutput()
-			ee, ok := err.(*exec.ExitError)
-			if !ok || ee.ExitCode() != 1 {
-				t.Fatalf("esperava falha da guarda (exit 1), veio %v\n%s", err, out)
-			}
-			s := string(out)
-			if !strings.Contains(s, "FAIL: teste resolveu configuração ou socket fora dos temporários do pacote") || !strings.Contains(s, caso.quer) {
-				t.Fatalf("saída sem relatório esperado (%q):\n%s", caso.quer, s)
+			if verr := validarSaidaGuarda("TestGuardaDetectaEscapeEmTempoDeExecucao", string(out), exitCodeDe(err), caso.quer); verr != nil {
+				t.Fatalf("%v\n%s", verr, out)
 			}
 			if caso.naoExiste != "" {
 				if _, statErr := os.Stat(caso.naoExiste); !os.IsNotExist(statErr) {
 					t.Errorf("caminho externo foi criado apesar do bloqueio: %s (%v)", caso.naoExiste, statErr)
 				}
 			}
+			if caso.conferirAtime != "" {
+				if at := atimeUnix(t, caso.conferirAtime); at != 1 {
+					t.Errorf("atime do arquivo externo %s avançou para %d (esperava 1, sem leitura)", caso.conferirAtime, at)
+				}
+			}
 		})
 	}
+}
+
+// Regressão R3.3: se o teste filho falhar em alguma asserção (ou parar antes do marcador), o
+// controle negativo tem de ficar vermelho, mesmo que semdaemon.Main também emita exit 1 com o
+// relatório da guarda.
+func TestControleNegativoRejeitaFalhaDeAssercaoDoFilho(t *testing.T) {
+	const teste = "TestGuardaDetectaEscapeEmTempoDeExecucao"
+	const alvo = "/tmp/exclusivo/cfg"
+	valida := strings.Join([]string{
+		"=== RUN   " + teste,
+		"    isolamento_test.go:120: " + marcadorProvaOK,
+		"--- PASS: " + teste + " (0.00s)",
+		"PASS",
+		"FAIL: teste resolveu configuração ou socket fora dos temporários do pacote:",
+		"  config_plugin (leitura de orq.env): " + alvo,
+	}, "\n")
+	if err := validarSaidaGuarda(teste, valida, 1, alvo); err != nil {
+		t.Fatalf("controle válido rejeitado: %v", err)
+	}
+	falhaAssercao := strings.Join([]string{
+		"=== RUN   " + teste,
+		"    isolamento_test.go:118: orq.env externo foi lido apesar da guarda",
+		"--- FAIL: " + teste + " (0.00s)",
+		"FAIL",
+		"FAIL: teste resolveu configuração ou socket fora dos temporários do pacote:",
+		"  config_plugin (leitura de orq.env): " + alvo,
+	}, "\n")
+	if err := validarSaidaGuarda(teste, falhaAssercao, 1, alvo); err == nil {
+		t.Fatal("aceitou falha de asserção do filho como sucesso da guarda")
+	}
+	semMarcador := strings.Join([]string{
+		"=== RUN   " + teste,
+		"--- PASS: " + teste + " (0.00s)",
+		"PASS",
+		"FAIL: teste resolveu configuração ou socket fora dos temporários do pacote:",
+		"  config_plugin (leitura de orq.env): " + alvo,
+	}, "\n")
+	if err := validarSaidaGuarda(teste, semMarcador, 1, alvo); err == nil {
+		t.Fatal("aceitou saída sem marcador de conclusão das asserções")
+	}
+	if err := validarSaidaGuarda(teste, valida, 0, alvo); err == nil {
+		t.Fatal("aceitou exit 0")
+	}
+}
+
+func validarSaidaGuarda(teste, saida string, code int, quer string) error {
+	if code != 1 {
+		return fmt.Errorf("esperava falha da guarda (exit 1), veio exit %d", code)
+	}
+	if strings.Contains(saida, "--- FAIL:") {
+		return errors.New("o teste filho falhou em asserção (--- FAIL:); o exit 1 não veio só da guarda")
+	}
+	if !strings.Contains(saida, "--- PASS: "+teste) {
+		return fmt.Errorf("ausente '--- PASS: %s' antes da reprovação pela guarda", teste)
+	}
+	if !strings.Contains(saida, marcadorProvaOK) {
+		return fmt.Errorf("ausente marcador %q de conclusão das asserções do filho", marcadorProvaOK)
+	}
+	if !strings.Contains(saida, "FAIL: teste resolveu configuração ou socket fora dos temporários do pacote") || !strings.Contains(saida, quer) {
+		return fmt.Errorf("saída sem relatório esperado da guarda (%q)", quer)
+	}
+	return nil
+}
+
+func exitCodeDe(err error) int {
+	if err == nil {
+		return 0
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode()
+	}
+	return -1
+}
+
+func atimeUnix(t *testing.T, caminho string) int64 {
+	t.Helper()
+	st, err := os.Stat(caminho)
+	if err != nil {
+		t.Fatalf("stat %s: %v", caminho, err)
+	}
+	sys, ok := st.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Skip("Stat_t indisponível")
+	}
+	return sys.Atim.Sec
 }
 
 func montarEnvHostilCLI(home, xdg, plugin, runtime, sock, sentinela string) []string {
