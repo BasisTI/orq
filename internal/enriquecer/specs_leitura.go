@@ -45,6 +45,16 @@ type estadoFalhaValidacao struct {
 	mensagem string
 }
 
+// assinaturaCacheMR captura o estado observável de uma URL em FonteMR no instante em que um
+// fechamento local foi memorizado, permitindo detectar reaberturas gravadas até no mesmo segundo
+// sem perder o silêncio quando a entrada remota permanece inalterada.
+type assinaturaCacheMR struct {
+	existe       bool
+	estado       string
+	valorEm      string
+	consultadoEm string
+}
+
 // LeituraSpecs é o ciclo do daemon que lê a spec registrada pela forja e guarda o conteúdo no cache
 // da Central (central.GravarVersaoSpec). A ref é a branch de origem da MR da spec enquanto ela está
 // aberta e a branch alvo depois de mesclada. Compartilha DetalheMR em memória com o enriquecedor de
@@ -69,6 +79,9 @@ type LeituraSpecs struct {
 	// urlsAtivas guarda as URLs de MR presentes na última seleção da Store para invalidar fechamento
 	// local quando uma spec sai da fila e depois retorna reaberta.
 	urlsAtivas map[string]bool
+
+	// fechadoBaseline guarda a assinatura de FonteMR observada quando o fechamento local nasceu.
+	fechadoBaseline map[string]assinaturaCacheMR
 
 	// cache guarda a última versão confirmada (assinatura + arquivos) por registro ativo.
 	cache      map[chaveRegistroSpec]*cacheSpecMemoria
@@ -166,6 +179,7 @@ func (l *LeituraSpecs) podarMemoria(specs []central.SpecParaLer) {
 	for u := range l.urlsAtivas {
 		if !urlsAgora[u] {
 			l.E.invalidarFechadaMR(u)
+			delete(l.fechadoBaseline, u)
 		}
 	}
 	l.urlsAtivas = urlsAgora
@@ -194,9 +208,51 @@ func (l *LeituraSpecs) podarMemoria(specs []central.SpecParaLer) {
 	}
 }
 
+func assinaturaDeCacheMR(cacheMR map[string]central.Cache, rawURL string) (assinaturaCacheMR, time.Time, bool) {
+	c, ok := cacheMR[rawURL]
+	if !ok {
+		c, ok = cacheMR[normalizarURLMR(rawURL)]
+	}
+	if !ok || c.Valor == nil || c.ValorEm == nil {
+		return assinaturaCacheMR{}, time.Time{}, false
+	}
+	var v central.ValorMR
+	if json.Unmarshal(c.Valor, &v) != nil {
+		return assinaturaCacheMR{}, time.Time{}, false
+	}
+	tRemoto, err := time.Parse(time.RFC3339, *c.ValorEm)
+	if err != nil {
+		return assinaturaCacheMR{}, time.Time{}, false
+	}
+	return assinaturaCacheMR{
+		existe:       true,
+		estado:       v.Estado,
+		valorEm:      *c.ValorEm,
+		consultadoEm: c.ConsultadoEm,
+	}, tRemoto, true
+}
+
+func (l *LeituraSpecs) registrarBaselineFechada(ctx context.Context, rawURL string) {
+	chave := normalizarURLMR(rawURL)
+	if l.fechadoBaseline == nil {
+		l.fechadoBaseline = map[string]assinaturaCacheMR{}
+	}
+	if _, ok := l.fechadoBaseline[chave]; ok {
+		return
+	}
+	cacheMR, err := l.E.St.LerCache(ctx, central.FonteMR)
+	if err != nil {
+		l.fechadoBaseline[chave] = assinaturaCacheMR{}
+		return
+	}
+	ass, _, _ := assinaturaDeCacheMR(cacheMR, rawURL)
+	l.fechadoBaseline[chave] = ass
+}
+
 // reconciliarFechadasLocais consulta o cache remoto de FonteMR somente quando existe alguma spec
 // na fila com fechamento memorizado localmente. Se outro processo gravou um estado não-fechado
-// mais recente em FonteMR (reabertura entre dois ciclos), invalida o fechamento local.
+// mais recente em FonteMR (inclusive no mesmo segundo, quando a entrada mudou desde o baseline
+// capturado no fechamento), invalida o fechamento local.
 func (l *LeituraSpecs) reconciliarFechadasLocais(ctx context.Context, specs []central.SpecParaLer) error {
 	var pendentes []struct {
 		url       string
@@ -218,23 +274,16 @@ func (l *LeituraSpecs) reconciliarFechadasLocais(ctx context.Context, specs []ce
 		return err
 	}
 	for _, p := range pendentes {
-		c, ok := cacheMR[p.url]
-		if !ok {
-			c, ok = cacheMR[normalizarURLMR(p.url)]
-		}
-		if !ok || c.Valor == nil || c.ValorEm == nil {
+		ass, tRemoto, ok := assinaturaDeCacheMR(cacheMR, p.url)
+		if !ok || ass.estado == "" || ass.estado == "fechada" {
 			continue
 		}
-		var v central.ValorMR
-		if json.Unmarshal(c.Valor, &v) != nil || v.Estado == "" || v.Estado == "fechada" {
-			continue
-		}
-		tRemoto, err := time.Parse(time.RFC3339, *c.ValorEm)
-		if err != nil {
-			continue
-		}
-		if tRemoto.After(p.fechadoEm) {
+		fechadoSeg := p.fechadoEm.UTC().Truncate(time.Second)
+		chave := normalizarURLMR(p.url)
+		base := l.fechadoBaseline[chave]
+		if tRemoto.After(fechadoSeg) || (tRemoto.Equal(fechadoSeg) && ass != base) {
 			l.E.invalidarFechadaMR(p.url)
+			delete(l.fechadoBaseline, chave)
 		}
 	}
 	return nil
@@ -305,6 +354,15 @@ func (l *LeituraSpecs) Ciclo(ctx context.Context) error {
 			switch {
 			case res.errBanco != nil:
 				primeiro = errors.Join(primeiro, res.errBanco)
+				// Erro de escrita/marcação aplica espera de 60 s para a ref atual e para validação
+				// coincidente no mesmo SHA, sem gravar erro falso de forja nem promover cache.
+				l.falhou[chave] = true
+				if shaTentado != "" {
+					cv := chaveValidacaoSpec{reg: reg, sha: shaTentado}
+					prev := l.falhasVal[cv]
+					prev.ultimoEm = agora
+					l.falhasVal[cv] = prev
+				}
 			case res.errForja != nil:
 				l.falhou[chave] = true
 				f := comoFalha(res.errForja)
@@ -333,8 +391,10 @@ func (l *LeituraSpecs) Ciclo(ctx context.Context) error {
 			default:
 				l.falhou[chave] = false
 				if res.fechada {
+					l.registrarBaselineFechada(ctx, s.MRURL)
 					continue
 				}
+				delete(l.fechadoBaseline, normalizarURLMR(s.MRURL))
 				if res.consultouAlvo {
 					l.alvoConsultado[reg] = agora
 				}
@@ -363,6 +423,9 @@ func (l *LeituraSpecs) Ciclo(ctx context.Context) error {
 			switch {
 			case errBanco != nil:
 				primeiro = errors.Join(primeiro, errBanco)
+				prev := l.falhasVal[cv]
+				prev.ultimoEm = agoraVal
+				l.falhasVal[cv] = prev
 			case errForja != nil:
 				f := comoFalha(errForja)
 				if f.Codigo == ErrAutenticacao {
@@ -370,13 +433,15 @@ func (l *LeituraSpecs) Ciclo(ctx context.Context) error {
 						primeiro = e
 					}
 					sus[fj.ferramenta] = central.Erro{Codigo: f.Codigo, Mensagem: f.Mensagem, Em: agoraVal.UTC().Format("2006-01-02T15:04:05Z")}
-					break validacoes
 				}
 				prev := l.falhasVal[cv]
 				if prev.codigo != f.Codigo || prev.mensagem != f.Mensagem {
 					l.logf("spec %s: leitura validação %s: %s", chave, shaCurto(v), f.Error())
 				}
 				l.falhasVal[cv] = estadoFalhaValidacao{ultimoEm: agoraVal, codigo: f.Codigo, mensagem: f.Mensagem}
+				if f.Codigo == ErrAutenticacao {
+					break validacoes
+				}
 			default:
 				delete(l.falhasVal, cv)
 				l.logf("spec %s: validação lida em %s", chave, shaCurto(v))

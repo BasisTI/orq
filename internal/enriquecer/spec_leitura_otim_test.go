@@ -443,14 +443,33 @@ func TestR13GitLabSemBlobsEPastaNaRaiz(t *testing.T) {
 
 type storeErroGravacao struct {
 	api.Central
-	falhar atomic.Bool
+	falhar       atomic.Bool
+	falharSHA    string
+	falharMarcar atomic.Bool
+	mu           sync.Mutex
+	gravacoes    int
+	marcacoes    int
 }
 
 func (s *storeErroGravacao) GravarVersaoSpec(ctx context.Context, u refs.US, caminho, mrURL, sha string, atual bool, arquivos []central.ArquivoSpec) error {
-	if s.falhar.Load() {
+	s.mu.Lock()
+	s.gravacoes++
+	alvo := s.falharSHA
+	s.mu.Unlock()
+	if s.falhar.Load() && (alvo == "" || alvo == sha) {
 		return errors.New("erro simulado de banco")
 	}
 	return s.Central.GravarVersaoSpec(ctx, u, caminho, mrURL, sha, atual, arquivos)
+}
+
+func (s *storeErroGravacao) MarcarLeituraSpec(ctx context.Context, u refs.US, sha string) error {
+	s.mu.Lock()
+	s.marcacoes++
+	s.mu.Unlock()
+	if s.falharMarcar.Load() {
+		return errors.New("erro simulado de marcação")
+	}
+	return s.Central.MarcarLeituraSpec(ctx, u, sha)
 }
 
 // R1.3 + R1.4: Erro de banco em GravarVersaoSpec não promove SHA no cache local e não grava erro
@@ -838,5 +857,220 @@ func TestR2RegressaoSHACoincidenteFalhaSemDuplicar(t *testing.T) {
 	}
 	if scB, err := c.st.LerSpecCache(ctx, u, ""); err != nil || scB.Versao == nil || scB.Versao.SHA != shaB || scB.Leitura.Erro != nil {
 		t.Fatalf("B devia ter recuperado aos 60 s: %+v, %v", scB, err)
+	}
+}
+
+// Regressão R3.1 (Sério 1 R2): erro de gravação ou marcação aplica espera de 60 s (0/15/60 s),
+// tanto na ref atual (com validação coincidente) quanto em validação independente, sem gravar erro
+// de forja nem promover cache, e sem bloquear outra validação distinta.
+func TestR31ErroGravacaoEMarcacaoEspera60s(t *testing.T) {
+	ctx := context.Background()
+	c, co, u := cenarioLeitura(t)
+	wrap := &storeErroGravacao{Central: c.e.St}
+	c.e.St = wrap
+	svc := &LeituraSpecs{E: c.e}
+
+	shaA := shaCabeca
+	shaB := "eeeeeeee55555555"
+	shaC := "ffffffff66666666"
+	cabecaGH(c.falsos, shaA)
+	spA, epA := arquivosSpec("versao A")
+	arvoreGH(c.falsos, shaA, spA, epA)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Abre validação coincidente em B e distinta em C; GravarVersaoSpec falha só para B.
+	if _, err := c.st.AbrirValidacao(ctx, &co, u, shaB, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.st.AbrirValidacao(ctx, &co, u, shaC, ""); err != nil {
+		t.Fatal(err)
+	}
+	c.rel.passar(time.Minute)
+	cabecaGH(c.falsos, shaB)
+	spB, epB := arquivosSpec("versao B")
+	arvoreGH(c.falsos, shaB, spB, epB)
+	spC, epC := arquivosSpec("versao C")
+	arvoreGH(c.falsos, shaC, spC, epC)
+	wrap.falharSHA = shaB
+	wrap.falhar.Store(true)
+	c.chamadas("gh")
+
+	if err := svc.Ciclo(ctx); err == nil {
+		t.Fatal("esperava erro de gravação retornado por Ciclo")
+	}
+	// B foi lido 1 vez, C foi gravada normalmente, e spec_leitura segue sem erro de forja.
+	if scA, err := c.st.LerSpecCache(ctx, u, ""); err != nil || scA.Versao == nil || scA.Versao.SHA != shaA || scA.Leitura.Erro != nil {
+		t.Fatalf("ref atual não devia ter erro de forja nem promover B: %+v, %v", scA, err)
+	}
+	if scC, err := c.st.LerSpecCache(ctx, u, shaC); err != nil || scC.Versao == nil || scC.Versao.Arquivos[0].Conteudo != "versao C" {
+		t.Fatalf("validação C distinta devia ter sido gravada: %+v, %v", scC, err)
+	}
+
+	// Aos 15 s (< 60 s): 0 chamadas à forja para B (nem atual nem validação coincidente).
+	c.chamadas("gh")
+	c.rel.passar(15 * time.Second)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatalf("aos 15 s esperava nil (em espera), veio %v", err)
+	}
+	if ch := c.chamadas("gh"); len(ch) != 0 {
+		t.Fatalf("aos 15 s após erro de gravação esperava 0 chamadas, veio %v", ch)
+	}
+
+	// Aos 60 s: retoma B e grava com sucesso quando o banco volta.
+	wrap.falhar.Store(false)
+	c.rel.passar(45 * time.Second)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatalf("aos 60 s recuperação falhou: %v", err)
+	}
+	if scB, err := c.st.LerSpecCache(ctx, u, ""); err != nil || scB.Versao == nil || scB.Versao.SHA != shaB {
+		t.Fatalf("B devia ter sido gravado aos 60 s: %+v, %v", scB, err)
+	}
+
+	// Validação pura V com erro de gravação também respeita 60 s.
+	shaV := "7777777777777777"
+	if _, err := c.st.AbrirValidacao(ctx, &co, u, shaV, ""); err != nil {
+		t.Fatal(err)
+	}
+	spV, epV := arquivosSpec("versao V")
+	arvoreGH(c.falsos, shaV, spV, epV)
+	wrap.falharSHA = shaV
+	wrap.falhar.Store(true)
+	if err := svc.Ciclo(ctx); err == nil {
+		t.Fatal("esperava erro de gravação da validação V")
+	}
+	c.chamadas("gh")
+	c.rel.passar(15 * time.Second)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatalf("aos 15 s validação V em backoff devia retornar nil: %v", err)
+	}
+	if ch := c.chamadas("gh"); len(ch) != 0 {
+		t.Fatalf("validação V em backoff após erro de gravação gerou chamadas: %v", ch)
+	}
+	wrap.falhar.Store(false)
+	c.rel.passar(45 * time.Second)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatalf("aos 60 s validação V devia recuperar: %v", err)
+	}
+	if scV, err := c.st.LerSpecCache(ctx, u, shaV); err != nil || scV.Versao == nil || scV.Versao.Arquivos[0].Conteudo != "versao V" {
+		t.Fatalf("validação V não recuperou: %+v, %v", scV, err)
+	}
+
+	// Erro de marcação (MarcarLeituraSpec ao promover versão já guardada shaC) também respeita 60 s.
+	c.rel.passar(time.Minute)
+	cabecaGH(c.falsos, shaC)
+	wrap.falharMarcar.Store(true)
+	if err := svc.Ciclo(ctx); err == nil {
+		t.Fatal("esperava erro de MarcarLeituraSpec")
+	}
+	c.chamadas("gh")
+	c.rel.passar(15 * time.Second)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatalf("aos 15 s após erro de marcação esperava nil: %v", err)
+	}
+	if ch := c.chamadas("gh"); len(ch) != 0 {
+		t.Fatalf("aos 15 s após erro de marcação esperava 0 chamadas, veio %v", ch)
+	}
+	wrap.falharMarcar.Store(false)
+	c.rel.passar(45 * time.Second)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatalf("aos 60 s marcação devia recuperar: %v", err)
+	}
+	if scC, err := c.st.LerSpecCache(ctx, u, ""); err != nil || scC.Versao == nil || scC.Versao.SHA != shaC {
+		t.Fatalf("shaC devia ter sido promovido aos 60 s: %+v, %v", scC, err)
+	}
+}
+
+// Regressão R3.2 (Menor 1 R2): 401 na validação emite o log deduplicado associado à US e ao SHA
+// antes de suspender e abandonar o laço de validações, sem marcar spec_leitura.
+func TestR32Log401NaValidacaoAntesDaSuspensao(t *testing.T) {
+	ctx := context.Background()
+	c, co, u := cenarioLeitura(t)
+	shaV := "aaaaaaaa11111111"
+	shaW := "cccccccc33333333"
+	cabecaGH(c.falsos, shaCabeca)
+	sp, ep := arquivosSpec("atual ok")
+	arvoreGH(c.falsos, shaCabeca, sp, ep)
+	var logs []string
+	svc := &LeituraSpecs{E: c.e, Log: func(f string, a ...any) { logs = append(logs, f) }}
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.st.AbrirValidacao(ctx, &co, u, shaV, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.st.AbrirValidacao(ctx, &co, u, shaW, ""); err != nil {
+		t.Fatal(err)
+	}
+	c.responder("gh", "HTTP 401 Unauthorized", true, "api", "repos/BasisTI/orq/git/trees/"+shaV)
+	logs = nil
+	c.chamadas("gh")
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(logs) != 1 || !strings.Contains(logs[0], "leitura validação") {
+		t.Fatalf("esperava 1 log de validação no 401, veio %v", logs)
+	}
+	if ch := c.chamadas("gh"); len(ch) != 1 {
+		t.Fatalf("esperava exatamente 1 chamada (sem consultar W), veio %v", ch)
+	}
+	if sc, err := c.st.LerSpecCache(ctx, u, ""); err != nil || sc.Leitura == nil || sc.Leitura.Erro != nil {
+		t.Fatalf("ref atual não devia ter sido marcada por 401 na validação: %+v, %v", sc.Leitura, err)
+	}
+}
+
+// Regressão R3.3 (Menor 2 R2): reabertura externa gravada no mesmo segundo (subsegundo) invalida
+// o fechamento local, enquanto evidência antiga inalterada no mesmo segundo preserva o silêncio.
+func TestR33ReaberturaNoMesmoSegundoEPreservacaoSilencio(t *testing.T) {
+	ctx := context.Background()
+	c, _, u := cenarioLeitura(t)
+	svc := &LeituraSpecs{E: c.e}
+
+	// Fixa relógio em 21:00:00.200 (subsegundo).
+	c.rel.t = time.Date(2026, 12, 17, 21, 0, 0, 200_000_000, time.UTC)
+	c.responder("gh", js(map[string]any{"state": "closed", "merged": false, "head": map[string]any{"sha": shaCabeca, "ref": "tg-59"}, "base": map[string]any{"ref": "main"}}), false, "api", apiPR)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c.chamadas("gh")
+
+	// Às 21:00:00.800 (mesmo segundo!), outro processo grava reabertura em FonteMR (ValorEm=21:00:00Z).
+	c.rel.passar(600 * time.Millisecond)
+	if err := c.st.GravarMR(ctx, prSpec, central.ValorMR{Estado: "aberta"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	cabecaGH(c.falsos, shaCabeca)
+	sp, ep := arquivosSpec("reaberta mesmo segundo")
+	arvoreGH(c.falsos, shaCabeca, sp, ep)
+
+	c.rel.passar(15 * time.Second)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if sc, err := c.st.LerSpecCache(ctx, u, ""); err != nil || sc.Versao == nil || sc.Versao.Arquivos[0].Conteudo != "reaberta mesmo segundo" {
+		t.Fatalf("reabertura no mesmo segundo devia invalidar fechamento local: %+v, %v", sc, err)
+	}
+
+	// Controle: se FonteMR já tinha "aberta" no mesmo segundo ANTES do fechamento local e não mudou,
+	// o silêncio é preservado por 1 hora.
+	c.rel.t = time.Date(2026, 12, 17, 22, 0, 0, 100_000_000, time.UTC)
+	if err := c.st.GravarMR(ctx, prSpec, central.ValorMR{Estado: "aberta"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	c.rel.passar(100 * time.Millisecond) // 22:00:00.200
+	c.responder("gh", js(map[string]any{"state": "closed", "merged": false, "head": map[string]any{"sha": shaCabeca, "ref": "tg-59"}, "base": map[string]any{"ref": "main"}}), false, "api", apiPR)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c.chamadas("gh")
+	for _, dt := range []time.Duration{15 * time.Second, time.Hour} {
+		c.rel.passar(dt)
+		if err := svc.Ciclo(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if ch := c.chamadas("gh"); len(ch) != 0 {
+			t.Fatalf("evidência pré-fechamento inalterada no mesmo segundo não devia invalidar silêncio: %v", ch)
+		}
 	}
 }
