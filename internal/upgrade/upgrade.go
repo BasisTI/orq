@@ -314,8 +314,14 @@ func (a Ambiente) atraso(b *Binario, r *Resultado) string {
 		switch {
 		case b.API == 0:
 			m += "; é anterior à API: abre o banco direto e não fala com o orq servidor"
-		case b.API != r.Servidor.API:
-			m += fmt.Sprintf("; fala a API %d e o orq servidor, a %d", b.API, r.Servidor.API)
+		case !r.Servidor.AceitaAPI(b.API):
+			if r.Servidor.APIMin > 0 {
+				m += fmt.Sprintf("; fala a API %d, fora da faixa aceita pelo orq servidor (v%d–v%d)", b.API, r.Servidor.APIMin, r.Servidor.API)
+			} else {
+				m += fmt.Sprintf("; fala a API %d e o orq servidor, a %d", b.API, r.Servidor.API)
+			}
+		case b.API < r.Servidor.API:
+			m += fmt.Sprintf("; fala a API %d (compatível com o orq servidor v%d, atualização recomendada)", b.API, r.Servidor.API)
 		}
 	}
 	if !b.tem(RotuloDaemon) && !b.tem(RotuloGoInstall) && !b.tem(RotuloPlugin) {

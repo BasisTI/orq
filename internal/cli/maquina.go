@@ -64,9 +64,29 @@ func (a *App) maquinaCmd() *cobra.Command {
 
 func estadoMaquina(m central.Maquina) string {
 	if m.Online {
+		if m.Compatibilidade != nil {
+			if m.Compatibilidade.Daemon != nil && m.Compatibilidade.Daemon.Situacao == central.SituacaoAPIAtualizacaoRecomendada {
+				d := m.Compatibilidade.Daemon
+				if d.EncerraEm > 0 {
+					return fmt.Sprintf("online · API v%d (v%d encerra suporte; rode orq upgrade)", d.Versao, d.EncerraEm)
+				}
+				return fmt.Sprintf("online · API v%d (rode orq upgrade)", d.Versao)
+			}
+			if m.Compatibilidade.CLI != nil {
+				switch m.Compatibilidade.CLI.Situacao {
+				case central.SituacaoAPIIncompativelCliente:
+					return fmt.Sprintf("online · CLI v%d ≠ v%d (rode orq upgrade)", m.Compatibilidade.CLI.Versao, m.Compatibilidade.VersaoServidor)
+				case central.SituacaoAPIIncompativelServidor:
+					return fmt.Sprintf("online · CLI v%d > v%d (atualize o orq servidor)", m.Compatibilidade.CLI.Versao, m.Compatibilidade.VersaoServidor)
+				}
+			}
+		}
 		return "online"
 	}
 	if m.MotivoOffline != nil && *m.MotivoOffline == central.MotivoOfflineAPIDesatualizada {
+		if m.Compatibilidade != nil && m.Compatibilidade.Daemon != nil && m.Compatibilidade.Daemon.Situacao == central.SituacaoAPIIncompativelServidor && m.APICliente != nil && m.APIServidor != nil {
+			return fmt.Sprintf("offline · API v%d > v%d (atualize o orq servidor)", *m.APICliente, *m.APIServidor)
+		}
 		if m.APICliente != nil && m.APIServidor != nil {
 			return fmt.Sprintf("offline · API v%d ≠ v%d", *m.APICliente, *m.APIServidor)
 		}

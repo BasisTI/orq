@@ -81,8 +81,16 @@ Maquina {
   "criada_em": data,
   "esta": bool,                            # é a máquina de quem pede
   "motivo_offline": "api_desatualizada"|"timeout"|null,  # nulo quando online
-  "api_cliente": int|null,                 # versão da API falada pelo cliente quando motivo_offline é "api_desatualizada"
-  "api_servidor": int|null                 # versão da API do servidor quando motivo_offline é "api_desatualizada"
+  "api_cliente": int|null,                 # versão da API falada pelo cliente quando motivo_offline é "api_desatualizada" (nulo quando online)
+  "api_servidor": int|null,                # versão da API do servidor quando motivo_offline é "api_desatualizada" (nulo quando online)
+  "compatibilidade_api": {                 # opcional (US #151): diagnóstico de compatibilidade por componente frente à janela do servidor
+    "situacao": "atual"|"atualizacao_recomendada"|"incompativel_cliente"|"incompativel_servidor"|"desconhecida",
+    "versao_servidor": int,
+    "faixa_min": int,
+    "faixa_max": int,
+    "daemon": {"versao": int, "situacao": string, "encerra_em": int, "observado_em": data, "acao": string}|null,
+    "cli": {"versao": int, "situacao": string, "encerra_em": int, "observado_em": data, "acao": string}|null
+  }|null
 }
 
 ProjetoTom {                               # o TUI pinta o título da onda com paleta[indice % len(paleta)]

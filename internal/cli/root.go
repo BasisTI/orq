@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/central"
@@ -37,10 +38,13 @@ type App struct {
 	confirmarDaemon func(dir, pid string) error
 	githubAPIURL    string
 
-	ran       bool
-	output    string
-	flagCoord string
-	st        *api.Cliente
+	ran         bool
+	output      string
+	flagCoord   string
+	st          *api.Cliente
+	componente  string
+	nowAvisoAPI func() time.Time
+	avisoAPI    *limitadorAvisoAPI
 }
 
 var errUsage = errors.New("uso incorreto")
@@ -54,6 +58,11 @@ func (a *App) root() *cobra.Command {
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
 			// Flags lidas: daqui em diante o erro vem do comando, não do cobra.
 			a.ran = true
+			if cmd.Name() == "daemon" {
+				a.componente = central.ComponenteDaemon
+			} else {
+				a.componente = central.ComponenteCLI
+			}
 			_, err := output.DetectMode(a.output, a.OutTTY)
 			return err
 		},
@@ -146,7 +155,14 @@ func (a *App) store(context.Context) (*api.Cliente, error) {
 	if err != nil {
 		return nil, err
 	}
-	c, err := credencial.Cliente(a.Env, endereco, api.Opcoes{})
+	comp := a.componente
+	if comp == "" {
+		comp = central.ComponenteCLI
+	}
+	if a.avisoAPI == nil {
+		a.avisoAPI = novoLimitadorAvisoAPI(a.Env, comp, a.Err, a.nowAvisoAPI)
+	}
+	c, err := credencial.Cliente(a.Env, endereco, api.Opcoes{AoAvisarAPI: a.avisoAPI.Avisar})
 	if err != nil {
 		if endereco == "" {
 			err = a.lembrarDoSQLite(err)

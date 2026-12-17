@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/output"
@@ -16,7 +17,7 @@ type MaqVista struct {
 	ID            int64
 	Nome          string
 	Online        bool
-	Motivo        string // texto curto no selo: "API v5 ≠ v6" ou "timeout"
+	Motivo        string // texto curto no selo: "API v9 ≠ v14" ou "timeout"
 	MotivoDetalhe string // tooltip detalhado
 	MotivoNota    string // complemento na página /maquinas
 	// Minha: quem pede é o dono e pode renomear. Visto é o último heartbeat.
@@ -25,10 +26,16 @@ type MaqVista struct {
 	// Ondas são as ondas abertas que executam nesta máquina (as que quem pede enxerga), só na
 	// página /maquinas: é o que para enquanto ela está offline.
 	Ondas []MaqOnda
-	// Upgrade: o daemon dela fala outra versão da API e só volta com orq upgrade. UpgradeTexto diz
-	// as versões quando a Central as conhece.
-	Upgrade      bool
-	UpgradeTexto string
+	// Upgrade: o daemon dela fala outra versão da API e só volta com atualização. UpgradeTexto diz
+	// as versões quando a Central as conhece; UpgradeComando é "orq upgrade" quando a ação é no cliente.
+	Upgrade        bool
+	UpgradeTexto   string
+	UpgradeComando string
+	// AvisoCompat: máquina online (ou em timeout) com atualização recomendada ou CLI incompatível.
+	AvisoCompat  bool
+	AvisoSelo    string
+	AvisoTexto   string
+	AvisoComando string
 }
 
 // MaqOnda é uma onda aberta na lista de uma máquina.
@@ -74,16 +81,108 @@ type MaqTopo struct {
 	Atual bool
 }
 
+func descreverComponenteAviso(rotulo string, c *central.ComponenteAPI, comp *central.CompatibilidadeAPI) (texto, comando, selo string) {
+	if c == nil || comp == nil {
+		return "", "", ""
+	}
+	faixa := fmt.Sprintf("v%d–v%d", comp.FaixaMin, comp.FaixaMax)
+	switch c.Situacao {
+	case central.SituacaoAPIAtualizacaoRecomendada:
+		selo = fmt.Sprintf("API v%d", c.Versao)
+		if c.EncerraEm > 0 {
+			texto = fmt.Sprintf("%s fala a API v%d e a Central fala a v%d (aceita %s): a API v%d encerrará o suporte à v%d.",
+				rotulo, c.Versao, comp.VersaoServidor, faixa, c.EncerraEm, c.Versao)
+		} else {
+			texto = fmt.Sprintf("%s fala a API v%d e a Central fala a v%d (aceita %s): atualização recomendada.",
+				rotulo, c.Versao, comp.VersaoServidor, faixa)
+		}
+		return texto, "orq upgrade", selo
+	case central.SituacaoAPIIncompativelCliente:
+		selo = fmt.Sprintf("CLI v%d ≠ v%d", c.Versao, comp.VersaoServidor)
+		texto = fmt.Sprintf("%s recusada na API v%d (Central v%d, aceita %s): atualize o orq nesta máquina.",
+			rotulo, c.Versao, comp.VersaoServidor, faixa)
+		return texto, "orq upgrade", selo
+	case central.SituacaoAPIIncompativelServidor:
+		selo = fmt.Sprintf("CLI v%d > v%d", c.Versao, comp.VersaoServidor)
+		texto = fmt.Sprintf("%s recusada na API v%d (Central v%d, aceita %s): atualize e reinicie o orq servidor.",
+			rotulo, c.Versao, comp.VersaoServidor, faixa)
+		return texto, "", selo
+	default:
+		return "", "", ""
+	}
+}
+
+func preencherAvisosCompat(v *MaqVista, m central.Maquina) {
+	comp := m.Compatibilidade
+	if comp == nil {
+		return
+	}
+	var textos []string
+	var selos []string
+	var cmd string
+	if m.Online && comp.Daemon != nil && comp.Daemon.Situacao != central.SituacaoAPIAtual {
+		t, c, s := descreverComponenteAviso("O daemon desta máquina", comp.Daemon, comp)
+		if t != "" {
+			textos = append(textos, t)
+		}
+		if s != "" {
+			selos = append(selos, s)
+		}
+		if c != "" {
+			cmd = c
+		}
+	}
+	if comp.CLI != nil && comp.CLI.Situacao != central.SituacaoAPIAtual {
+		t, c, s := descreverComponenteAviso("A CLI desta máquina", comp.CLI, comp)
+		if t != "" {
+			textos = append(textos, t)
+		}
+		if s != "" && len(selos) == 0 {
+			selos = append(selos, s)
+		}
+		if c != "" && cmd == "" {
+			cmd = c
+		}
+	}
+	if len(textos) == 0 {
+		return
+	}
+	v.AvisoCompat = true
+	v.AvisoTexto = strings.Join(textos, " ")
+	v.AvisoComando = cmd
+	if len(selos) > 0 {
+		v.AvisoSelo = selos[0]
+	}
+	if m.Online && v.MotivoDetalhe == "" {
+		v.MotivoDetalhe = v.AvisoTexto
+	}
+}
+
 func maqVista(m central.Maquina) MaqVista {
 	v := MaqVista{ID: m.ID, Nome: m.Nome, Online: m.Online}
 	if m.Online {
+		preencherAvisosCompat(&v, m)
 		return v
 	}
 	if m.MotivoOffline != nil && *m.MotivoOffline == central.MotivoOfflineAPIDesatualizada {
+		servidorAntigo := m.Compatibilidade != nil && m.Compatibilidade.Daemon != nil &&
+			m.Compatibilidade.Daemon.Situacao == central.SituacaoAPIIncompativelServidor
+		faixa := ""
+		if m.Compatibilidade != nil && m.Compatibilidade.FaixaMin > 0 {
+			faixa = fmt.Sprintf(" (aceita v%d–v%d)", m.Compatibilidade.FaixaMin, m.Compatibilidade.FaixaMax)
+		}
+		if servidorAntigo && m.APICliente != nil && m.APIServidor != nil {
+			v.Motivo = fmt.Sprintf("API v%d > v%d", *m.APICliente, *m.APIServidor)
+			v.MotivoDetalhe = fmt.Sprintf("API v%d > v%d · atualize o orq servidor", *m.APICliente, *m.APIServidor)
+			v.UpgradeTexto = fmt.Sprintf("O daemon desta máquina fala a API v%d e a Central fala a v%d%s: atualize e reinicie o orq servidor.", *m.APICliente, *m.APIServidor, faixa)
+			v.MotivoNota = "servidor desatualizado"
+			v.Upgrade = true
+			return v
+		}
 		if m.APICliente != nil && m.APIServidor != nil {
 			v.Motivo = fmt.Sprintf("API v%d ≠ v%d", *m.APICliente, *m.APIServidor)
 			v.MotivoDetalhe = fmt.Sprintf("API v%d ≠ v%d · rode orq upgrade", *m.APICliente, *m.APIServidor)
-			v.UpgradeTexto = fmt.Sprintf("O orq desta máquina fala a API v%d e a Central espera a v%d: o daemon dela fica recusado até a atualização.", *m.APICliente, *m.APIServidor)
+			v.UpgradeTexto = fmt.Sprintf("O orq desta máquina fala a API v%d e a Central espera a v%d%s: o daemon dela fica recusado até a atualização.", *m.APICliente, *m.APIServidor, faixa)
 		} else {
 			v.Motivo = "API desatualizada"
 			v.MotivoDetalhe = "versão da API incompatível · rode orq upgrade"
@@ -91,10 +190,12 @@ func maqVista(m central.Maquina) MaqVista {
 		}
 		v.MotivoNota = "precisa orq upgrade"
 		v.Upgrade = true
+		v.UpgradeComando = "orq upgrade"
 		return v
 	}
 	v.Motivo = "timeout"
 	v.MotivoDetalhe = "sem heartbeat recente"
+	preencherAvisosCompat(&v, m)
 	return v
 }
 

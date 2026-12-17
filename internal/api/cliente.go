@@ -29,18 +29,22 @@ type Opcoes struct {
 	Transporte http.RoundTripper
 	// Prazo de uma chamada; zero usa 45 s (acima da espera pela trava de escrita no servidor).
 	Prazo time.Duration
+	// AoAvisarAPI é chamado quando o servidor devolve cabeçalhos de aviso antecipado de fim de
+	// suporte da versão de API deste cliente; nunca altera stdout nem o resultado da chamada.
+	AoAvisarAPI func(AvisoAPI)
 }
 
 const prazoPadrao = 45 * time.Second
 
 // Cliente fala com um orq servidor.
 type Cliente struct {
-	base       string
-	endereco   string // o ORQ_SERVIDOR_URL, para as mensagens
-	credencial Credencial
-	maquina    central.MaquinaLocal
-	prazo      time.Duration
-	http       *http.Client
+	base        string
+	endereco    string // o ORQ_SERVIDOR_URL, para as mensagens
+	credencial  Credencial
+	maquina     central.MaquinaLocal
+	prazo       time.Duration
+	http        *http.Client
+	aoAvisarAPI func(AvisoAPI)
 }
 
 var _ Central = (*Cliente)(nil)
@@ -59,7 +63,7 @@ func Novo(endereco string, o Opcoes) (*Cliente, error) {
 	if endereco == "" {
 		return nil, urlInvalida(VarServidor + " não está definida")
 	}
-	c := &Cliente{endereco: endereco, credencial: o.Credencial, maquina: o.Maquina, prazo: o.Prazo}
+	c := &Cliente{endereco: endereco, credencial: o.Credencial, maquina: o.Maquina, prazo: o.Prazo, aoAvisarAPI: o.AoAvisarAPI}
 	if c.prazo <= 0 {
 		c.prazo = prazoPadrao
 	}
@@ -123,12 +127,27 @@ func (c *Cliente) semResposta(causa error, escrita bool) error {
 
 // InfoServidor é o que o GET /api/v1/versao do servidor diz dele e do banco que atende.
 type InfoServidor struct {
-	URL    string               `json:"url,omitempty"`
-	Versao string               `json:"versao"`
-	Commit string               `json:"commit,omitempty"`
-	API    int                  `json:"api"`
-	Schema int                  `json:"schema"`
-	Banco  central.EstadoVersao `json:"banco"`
+	URL           string               `json:"url,omitempty"`
+	Versao        string               `json:"versao"`
+	Commit        string               `json:"commit,omitempty"`
+	API           int                  `json:"api"`
+	APIMin        int                  `json:"api_min,omitempty"`
+	APISuportadas []int                `json:"api_suportadas,omitempty"`
+	APIPublicadas []int                `json:"api_publicadas,omitempty"`
+	Schema        int                  `json:"schema"`
+	Banco         central.EstadoVersao `json:"banco"`
+}
+
+// AceitaAPI diz se o servidor descrito por InfoServidor aceita a versão v. Com servidores antigos
+// (APIMin == 0), vale igualdade exata com API.
+func (i InfoServidor) AceitaAPI(v int) bool {
+	if i.API <= 0 || v <= 0 {
+		return false
+	}
+	if i.APIMin <= 0 {
+		return v == i.API
+	}
+	return v >= i.APIMin && v <= i.API
 }
 
 // erroRede marca um erro do cliente causado por falha de transporte/rede (sem resposta HTTP).
@@ -277,6 +296,11 @@ func (c *Cliente) enviarCom(ctx context.Context, rota string, corpo any, escrita
 		return nil, erroRede{c.semResposta(err, escrita)}
 	}
 	if res.StatusCode == http.StatusOK {
+		if c.aoAvisarAPI != nil {
+			if av, ok := lerAvisoAPI(c.endereco, res.Header); ok {
+				c.aoAvisarAPI(av)
+			}
+		}
 		return dados, nil
 	}
 	if e := erroDe(dados); e != nil {

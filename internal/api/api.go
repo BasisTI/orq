@@ -16,10 +16,10 @@ import (
 const VarServidor = "ORQ_SERVIDOR_URL"
 
 // Versao é a versão da API. Suba quando um método mudar de assinatura ou de sentido, inclusive
-// quando um tipo que cruza a API ganhar campo: cliente e servidor de versões diferentes se
-// recusam, em vez de perder campo em silêncio. (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142; v9 inclui observação e aviso de CI 2D / orq #143; v10 inclui métricas integradas 2E com espera de CI, P50/P90 e lacunas / orq #144; v11 inclui retomada idempotente, classes de causa por PR/achado e métricas de recorrência / orq #145; v12 inclui a intervenção só de consulta e a vigência do despacho na intervenção / orq #145 R12.)
-// v13 vincula a decisão à tentativa e fornece as opções do episódio.
-const Versao = 13
+// quando um tipo que cruza a API ganhar campo: o servidor aceita a janela móvel [VersaoMinima..Versao]
+// (versão atual e pelo menos duas versões publicadas anteriores em main) e recusa fora dela.
+// (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142; v9 inclui observação e aviso de CI 2D / orq #143; v10 inclui métricas integradas 2E com espera de CI, P50/P90 e lacunas / orq #144; v11 inclui retomada idempotente, classes de causa por PR/achado e métricas de recorrência / orq #145; v12 inclui a intervenção só de consulta e a vigência do despacho na intervenção / orq #145 R12; v13 vincula a decisão à tentativa e fornece as opções do episódio; v14 introduz janela móvel de compatibilidade, aviso antecipado e diagnóstico por componente / orq #151.)
+const Versao = 14
 
 // Rotas e cabeçalho da API.
 const (

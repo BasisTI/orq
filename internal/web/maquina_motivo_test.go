@@ -30,8 +30,8 @@ func TestMotivoOfflineAPIDesatualizadaETimeoutNaWeb(t *testing.T) {
 		logs = append(logs, fmt.Sprintf(format, args...))
 	}
 
-	// Pedido autenticado com versão antiga devolve 409 cliente_desatualizado e anota o motivo na máquina.
-	versaoAntiga := api.Versao - 1
+	// Pedido autenticado com versão fora da janela devolve 409 cliente_desatualizado e anota o motivo na máquina.
+	versaoAntiga := api.VersaoMinima - 1
 	w := c.f.faz(req{
 		metodo:  http.MethodPost,
 		caminho: api.RotaRPC + "PulsarMaquina",

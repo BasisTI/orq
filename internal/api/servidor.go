@@ -41,22 +41,18 @@ func (s *Servidor) logf(format string, args ...any) {
 	}
 }
 
-// VersaoAntiga devolve a versão informada pelo cliente quando ela é menor que a deste servidor
-// (caso cliente_desatualizado).
+// VersaoAntiga devolve a versão informada pelo cliente quando ela é menor que a janela suportada
+// por este servidor (caso cliente_desatualizado).
 func VersaoAntiga(r *http.Request) (int, bool) {
-	h := r.Header.Get(CabecalhoVersao)
-	if h == "" {
-		return 0, false
-	}
-	v, err := strconv.Atoi(h)
-	if err != nil || v < 1 || v >= Versao {
+	v, sit, fora := DiagnosticoRecusa(r)
+	if !fora || sit != central.DiagnosticoClienteAntigo {
 		return 0, false
 	}
 	return v, true
 }
 
 // ConferirVersao recusa o pedido sem o cabeçalho (que um formulário de página não consegue pôr)
-// ou de outra versão da API.
+// ou fora da janela móvel [VersaoMinima..Versao].
 func ConferirVersao(w http.ResponseWriter, r *http.Request) bool {
 	h := r.Header.Get(CabecalhoVersao)
 	if h == "" {
@@ -66,11 +62,15 @@ func ConferirVersao(w http.ResponseWriter, r *http.Request) bool {
 	v, err := strconv.Atoi(h)
 	switch {
 	case err != nil || v > Versao:
-		EscreverErro(w, http.StatusConflict, servidorDesatualizado(fmt.Sprintf("o cliente fala a API %s e este servidor, a %d", h, Versao)))
+		EscreverErro(w, http.StatusConflict, servidorDesatualizado(fmt.Sprintf("o cliente fala a API %s; este servidor fala a API %d e aceita de %d a %d", h, Versao, VersaoMinima, Versao)))
 		return false
-	case v < Versao:
-		EscreverErro(w, http.StatusConflict, &output.Error{Code: "cliente_desatualizado", Cause: fmt.Sprintf("o cliente fala a API %d e o servidor, a %d", v, Versao),
-			Recovery: "atualize este orq com orq upgrade", Exit: output.ExitConflict})
+	case v < VersaoMinima:
+		EscreverErro(w, http.StatusConflict, &output.Error{
+			Code:     "cliente_desatualizado",
+			Cause:    fmt.Sprintf("o cliente fala a API %d; este servidor fala a API %d e aceita de %d a %d", v, Versao, VersaoMinima, Versao),
+			Recovery: "atualize este orq com orq upgrade",
+			Exit:     output.ExitConflict,
+		})
 		return false
 	}
 	return true
@@ -84,15 +84,15 @@ func (s *Servidor) anotarAPIDesatualizada(r *http.Request) {
 	if s.St == nil {
 		return
 	}
-	v, antiga := VersaoAntiga(r)
-	if !antiga {
+	v, sit, fora := DiagnosticoRecusa(r)
+	if !fora {
 		return
 	}
 	ctx := ComMaquina(r)
 	if _, ok := central.UsuarioDoContexto(ctx); !ok {
 		return
 	}
-	_ = s.St.RegistrarAPIDesatualizada(ctx, v, Versao)
+	_ = s.St.RegistrarDiagnosticoAPI(ctx, ComponenteDaRequisicao(r), sit, v, Versao)
 }
 
 func (s *Servidor) rpc(w http.ResponseWriter, r *http.Request) {
@@ -100,9 +100,14 @@ func (s *Servidor) rpc(w http.ResponseWriter, r *http.Request) {
 	if !ConferirVersao(w, r) {
 		return
 	}
+	versaoCliente, _ := VersaoNegociada(r)
 	nome := r.PathValue("metodo")
 	if !Atende(nome) {
 		EscreverErro(w, http.StatusNotFound, servidorDesatualizado("este servidor não tem o método "+strconv.Quote(nome)))
+		return
+	}
+	if errVer := ConferirMetodoNaVersao(versaoCliente, nome); errVer != nil {
+		EscreverErro(w, http.StatusConflict, errVer)
 		return
 	}
 	var p pedido[json.RawMessage]
@@ -121,7 +126,7 @@ func (s *Servidor) rpc(w http.ResponseWriter, r *http.Request) {
 		EscreverErro(w, http.StatusBadRequest, servidorDesatualizado(fmt.Sprintf("%s espera %d argumentos e recebeu %d", nome, t.NumIn()-1, len(p.Args))))
 		return
 	}
-	ctx := comMaquina(r)
+	ctx := central.ComVersaoAPI(comMaquina(r), versaoCliente)
 	in := []reflect.Value{reflect.ValueOf(ctx)}
 	for i, bruto := range p.Args {
 		tipo := t.In(i + 1)
@@ -150,10 +155,14 @@ func (s *Servidor) rpc(w http.ResponseWriter, r *http.Request) {
 		}
 		out = out[:n-1]
 	}
+	if s.St != nil && ComponenteDaRequisicao(r) == central.ComponenteCLI {
+		_ = s.St.RegistrarDiagnosticoAPI(ctx, central.ComponenteCLI, central.DiagnosticoCompativel, versaoCliente, Versao)
+	}
 	res := make([]any, len(out))
 	for i, v := range out {
 		res[i] = v.Interface()
 	}
+	EscreverCabecalhosVersao(w, versaoCliente)
 	responder(w, map[string]any{"result": res})
 }
 
@@ -162,6 +171,7 @@ func (s *Servidor) acoes(w http.ResponseWriter, r *http.Request) {
 	if !ConferirVersao(w, r) {
 		return
 	}
+	versaoCliente, _ := VersaoNegociada(r)
 	var p struct {
 		Desde    int64 `json:"desde"`
 		EsperaMS int64 `json:"espera_ms"`
@@ -176,7 +186,7 @@ func (s *Servidor) acoes(w http.ResponseWriter, r *http.Request) {
 	t := time.NewTicker(intervaloAcoes)
 	defer t.Stop()
 	desde := p.Desde
-	ctx := comMaquina(r)
+	ctx := central.ComVersaoAPI(comMaquina(r), versaoCliente)
 	for {
 		a, err := s.St.AcoesDesde(ctx, desde)
 		if err != nil {
@@ -184,6 +194,7 @@ func (s *Servidor) acoes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if a.Alguma() {
+			EscreverCabecalhosVersao(w, versaoCliente)
 			responder(w, a)
 			return
 		}
@@ -196,6 +207,7 @@ func (s *Servidor) acoes(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		}
+		EscreverCabecalhosVersao(w, versaoCliente)
 		responder(w, a)
 		return
 	}
