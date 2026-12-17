@@ -42,11 +42,18 @@ func comAmbientePlugin(env func(string) string) func(string) string {
 	return e
 }
 
+// aoLerConfigPlugin, quando definido por testes, recebe o diretório resolvido por ambientePlugin
+// na hora da leitura do orq.env. Em produção permanece nil.
+var aoLerConfigPlugin func(dir string)
+
 // ambientePlugin é comAmbientePlugin que também devolve as chaves lidas do arquivo.
 func ambientePlugin(env func(string) string) (func(string) string, map[string]string) {
 	dir := DirConfigPlugin(env)
 	if dir == "" {
 		return env, nil
+	}
+	if aoLerConfigPlugin != nil {
+		aoLerConfigPlugin(dir)
 	}
 	extra := lerAmbientePlugin(filepath.Join(dir, ArquivoAmbientePlugin))
 	if len(extra) == 0 {

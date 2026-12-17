@@ -20,9 +20,24 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
+)
+
+// Escape é uma resolução de configuração do plugin, socket web ou diretório de trabalho fora da
+// raiz privada do pacote.
+type Escape struct {
+	Tipo    string // "config_plugin", "socket_web", "ambiente"
+	Caminho string
+	Origem  string
+}
+
+var (
+	guardaMu  sync.Mutex
+	raizAtiva string
+	escapes   []Escape
 )
 
 // Vazado é um daemon que sobrou vivo debaixo da raiz de temporários do pacote.
@@ -34,7 +49,8 @@ type Vazado struct {
 
 // Main roda a suíte do pacote com uma raiz de temporários própria (TMPDIR), para que a varredura
 // só enxergue o que este pacote subiu e não o de outro pacote rodando em paralelo. Devolve o
-// código de saída para o os.Exit do TestMain: 1 se a suíte passou mas deixou daemon vivo.
+// código de saída para o os.Exit do TestMain: 1 se a suíte passou mas deixou daemon vivo ou
+// escapou do isolamento (configuração do plugin ou socket web fora da raiz privada).
 func Main(m *testing.M) int {
 	raiz, err := novaRaiz()
 	if err != nil {
@@ -45,7 +61,19 @@ func Main(m *testing.M) int {
 		fmt.Fprintln(os.Stderr, "semdaemon:", err)
 		return 1
 	}
+	ativarGuarda(raiz)
+	defer desativarGuarda()
+	registrarEscapes(ConferirIsolamento(raiz, os.Getenv))
+
 	code := m.Run()
+
+	registrarEscapes(ConferirIsolamento(raiz, os.Getenv))
+	if achados := coletarEscapes(); len(achados) > 0 {
+		fmt.Fprint(os.Stderr, RelatorioIsolamento(achados))
+		if code == 0 {
+			code = 1
+		}
+	}
 	vazados := Encerrar(raiz)
 	if len(vazados) > 0 {
 		fmt.Fprint(os.Stderr, Relatorio(vazados))
@@ -64,10 +92,11 @@ const prefixoRaiz = "orq-teste-"
 const maxTmpdir = 30
 
 // isolarAmbiente põe o processo de teste, e com ele todo subprocesso que herda os.Environ(), fora
-// da máquina: TMPDIR na raiz privada, HOME e XDG_* dentro dela e nenhuma ORQ_*/HERDR_* herdada.
-// Sem isso o teste lê o orq.env real (HOME/.config/herdr/plugins/config/orq), e o daemon de
-// teste tenta escutar no socket do orq servidor real. As caches do Go são fixadas antes de trocar
-// o HOME, para o `go build` dos testes não recomeçar do zero.
+// da máquina: TMPDIR na raiz privada, HOME, XDG_CONFIG_HOME, HERDR_PLUGIN_CONFIG_DIR,
+// XDG_RUNTIME_DIR, ORQ_TRABALHO_DIR e ORQ_TMP_DIR dentro dela e nenhuma ORQ_*/HERDR_*/XDG_*
+// herdada. Sem isso o teste lê o orq.env real (HOME/.config/herdr/plugins/config/orq) ou toca em
+// diretórios/sockets reais. As caches do Go são fixadas antes de trocar o HOME, para o `go build`
+// dos testes não recomeçar do zero.
 func isolarAmbiente(raiz string) error {
 	if os.Getenv("GOCACHE") == "" {
 		if c, err := os.UserCacheDir(); err == nil {
@@ -85,17 +114,229 @@ func isolarAmbiente(raiz string) error {
 			os.Unsetenv(k)
 		}
 	}
-	home := filepath.Join(raiz, "home")
-	runtime := filepath.Join(raiz, "run")
-	for _, d := range []string{home, runtime} {
+	dirs := subdirsIsolados(raiz)
+	for _, d := range []string{dirs.home, dirs.config, dirs.pluginCfg, dirs.runtime, dirs.trabalho, dirs.tmp} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return err
 		}
 	}
 	os.Setenv("TMPDIR", raiz)
-	os.Setenv("HOME", home)
-	os.Setenv("XDG_RUNTIME_DIR", runtime)
+	os.Setenv("HOME", dirs.home)
+	os.Setenv("XDG_CONFIG_HOME", dirs.config)
+	os.Setenv("HERDR_PLUGIN_CONFIG_DIR", dirs.pluginCfg)
+	os.Setenv("XDG_RUNTIME_DIR", dirs.runtime)
+	os.Setenv("ORQ_TRABALHO_DIR", dirs.trabalho)
+	os.Setenv("ORQ_TMP_DIR", dirs.tmp)
 	return nil
+}
+
+type dirsIsolados struct {
+	home, config, pluginCfg, runtime, trabalho, tmp string
+}
+
+func subdirsIsolados(raiz string) dirsIsolados {
+	cfg := filepath.Join(raiz, "config")
+	return dirsIsolados{
+		home:      filepath.Join(raiz, "home"),
+		config:    cfg,
+		pluginCfg: filepath.Join(cfg, "herdr", "plugins", "config", "orq"),
+		runtime:   filepath.Join(raiz, "run"),
+		trabalho:  filepath.Join(raiz, "trabalho"),
+		tmp:       filepath.Join(raiz, "tmp"),
+	}
+}
+
+// AmbienteIsolado monta um ambiente mínimo para subprocessos de teste ancorado em raiz, sem herdar
+// ORQ_*, HERDR_* ou XDG_* do processo atual. Preserva apenas variáveis essenciais de sistema/build
+// e fixa HOME, XDG_CONFIG_HOME, HERDR_PLUGIN_CONFIG_DIR, XDG_RUNTIME_DIR, TMPDIR, ORQ_TRABALHO_DIR
+// e ORQ_TMP_DIR sob raiz antes de aplicar extra. Quando a guarda de Main está ativa, confere o
+// ambiente resultante no momento da construção.
+func AmbienteIsolado(raiz string, extra map[string]string) []string {
+	dirs := subdirsIsolados(raiz)
+	for _, d := range []string{dirs.home, dirs.config, dirs.pluginCfg, dirs.runtime, dirs.trabalho, dirs.tmp} {
+		_ = os.MkdirAll(d, 0o700)
+	}
+	m := map[string]string{}
+	for _, k := range []string{"PATH", "GOCACHE", "GOPATH", "GOMODCACHE", "LANG", "LC_ALL", "TZ", "USER", "TERM"} {
+		if v := os.Getenv(k); v != "" {
+			m[k] = v
+		}
+	}
+	m["TMPDIR"] = raiz
+	m["HOME"] = dirs.home
+	m["XDG_CONFIG_HOME"] = dirs.config
+	m["HERDR_PLUGIN_CONFIG_DIR"] = dirs.pluginCfg
+	m["XDG_RUNTIME_DIR"] = dirs.runtime
+	m["ORQ_TRABALHO_DIR"] = dirs.trabalho
+	m["ORQ_TMP_DIR"] = dirs.tmp
+	for k, v := range extra {
+		if v == "" {
+			delete(m, k)
+			continue
+		}
+		m[k] = v
+	}
+	guardaMu.Lock()
+	ativa := raizAtiva
+	guardaMu.Unlock()
+	if ativa != "" {
+		registrarEscapes(ConferirIsolamento(ativa, func(k string) string { return m[k] }))
+	}
+	chaves := make([]string, 0, len(m))
+	for k := range m {
+		chaves = append(chaves, k)
+	}
+	sort.Strings(chaves)
+	out := make([]string, 0, len(chaves))
+	for _, k := range chaves {
+		out = append(out, k+"="+m[k])
+	}
+	return out
+}
+
+func ativarGuarda(raiz string) {
+	guardaMu.Lock()
+	defer guardaMu.Unlock()
+	raizAtiva = raiz
+	escapes = nil
+}
+
+func desativarGuarda() {
+	guardaMu.Lock()
+	defer guardaMu.Unlock()
+	raizAtiva = ""
+}
+
+func registrarEscapes(novos []Escape) {
+	if len(novos) == 0 {
+		return
+	}
+	guardaMu.Lock()
+	defer guardaMu.Unlock()
+	for _, e := range novos {
+		if !contemEscape(escapes, e) {
+			escapes = append(escapes, e)
+		}
+	}
+}
+
+func coletarEscapes() []Escape {
+	guardaMu.Lock()
+	defer guardaMu.Unlock()
+	out := make([]Escape, len(escapes))
+	copy(out, escapes)
+	return out
+}
+
+func contemEscape(lista []Escape, alvo Escape) bool {
+	for _, e := range lista {
+		if e == alvo {
+			return true
+		}
+	}
+	return false
+}
+
+// RegistrarConfigPlugin confere, na hora da leitura do orq.env, se dir está sob a raiz privada do
+// pacote. Quando chamado fora de semdaemon.Main, não faz nada.
+func RegistrarConfigPlugin(dir string) {
+	if dir == "" {
+		return
+	}
+	guardaMu.Lock()
+	ativa := raizAtiva
+	guardaMu.Unlock()
+	if ativa == "" {
+		return
+	}
+	if !sobOuIgual(ativa, dir) {
+		registrarEscapes([]Escape{{Tipo: "config_plugin", Caminho: dir, Origem: "leitura de orq.env"}})
+	}
+}
+
+// RegistrarSocketWeb confere, na hora da abertura de um socket Unix da web, se caminho está sob a
+// raiz privada do pacote. Quando chamado fora de semdaemon.Main, não faz nada.
+func RegistrarSocketWeb(caminho string) {
+	if caminho == "" {
+		return
+	}
+	guardaMu.Lock()
+	ativa := raizAtiva
+	guardaMu.Unlock()
+	if ativa == "" {
+		return
+	}
+	if !sobOuIgual(ativa, caminho) {
+		registrarEscapes([]Escape{{Tipo: "socket_web", Caminho: caminho, Origem: "abertura de socket unix"}})
+	}
+}
+
+// ConferirIsolamento verifica se o diretório de configuração do plugin, o socket web padrão,
+// qualquer socket Unix explícito (ORQ_WEB, ORQ_WEB_PUBLICO, ORQ_SERVIDOR_ESCUTA) e as raízes
+// ORQ_TRABALHO_DIR/ORQ_TMP_DIR resolvem dentro de raiz.
+func ConferirIsolamento(raiz string, env func(string) string) []Escape {
+	var out []Escape
+	if dir, origem := resolverConfigPlugin(env); dir != "" && !sobOuIgual(raiz, dir) {
+		out = append(out, Escape{Tipo: "config_plugin", Caminho: dir, Origem: origem})
+	}
+	if xdg := env("XDG_RUNTIME_DIR"); xdg != "" && filepath.IsAbs(xdg) {
+		sock := filepath.Join(xdg, "orq", "web.sock")
+		if !sobOuIgual(raiz, sock) {
+			out = append(out, Escape{Tipo: "socket_web", Caminho: sock, Origem: "XDG_RUNTIME_DIR"})
+		}
+	}
+	for _, k := range []string{"ORQ_WEB", "ORQ_WEB_PUBLICO", "ORQ_SERVIDOR_ESCUTA"} {
+		v := env(k)
+		if c, ok := strings.CutPrefix(v, "unix:"); ok && c != "" && !sobOuIgual(raiz, c) {
+			out = append(out, Escape{Tipo: "socket_web", Caminho: c, Origem: k})
+		}
+	}
+	for _, k := range []string{"ORQ_TRABALHO_DIR", "ORQ_TMP_DIR"} {
+		if v := env(k); v != "" && !sobOuIgual(raiz, v) {
+			out = append(out, Escape{Tipo: "ambiente", Caminho: v, Origem: k})
+		}
+	}
+	return out
+}
+
+func resolverConfigPlugin(env func(string) string) (dir, origem string) {
+	if d := env("HERDR_PLUGIN_CONFIG_DIR"); d != "" {
+		return d, "HERDR_PLUGIN_CONFIG_DIR"
+	}
+	if x := env("XDG_CONFIG_HOME"); x != "" && filepath.IsAbs(x) {
+		return filepath.Join(x, "herdr", "plugins", "config", "orq"), "XDG_CONFIG_HOME"
+	}
+	if h := env("HOME"); h != "" {
+		return filepath.Join(h, ".config", "herdr", "plugins", "config", "orq"), "HOME"
+	}
+	return "", ""
+}
+
+// RelatorioIsolamento descreve escapes de isolamento detectados pela rede de segurança.
+func RelatorioIsolamento(achados []Escape) string {
+	var b strings.Builder
+	b.WriteString("FAIL: teste resolveu configuração ou socket fora dos temporários do pacote:\n")
+	for _, e := range achados {
+		fmt.Fprintf(&b, "  %s (%s): %s\n", e.Tipo, e.Origem, e.Caminho)
+	}
+	return b.String()
+}
+
+func sobOuIgual(raiz, caminho string) bool {
+	if !filepath.IsAbs(caminho) {
+		return false
+	}
+	r := resolverSeExistir(raiz)
+	c := resolverSeExistir(caminho)
+	return c == r || sob(r, c)
+}
+
+func resolverSeExistir(caminho string) string {
+	limpo := filepath.Clean(caminho)
+	if real, err := filepath.EvalSymlinks(limpo); err == nil {
+		return real
+	}
+	return limpo
 }
 
 // novaRaiz cria o diretório privado desta execução, sempre novo, com o caminho real (sem links).
