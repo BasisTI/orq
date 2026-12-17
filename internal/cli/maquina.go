@@ -103,6 +103,14 @@ func textoMaquina(w io.Writer, m central.Maquina) error {
 	estado := estadoMaquina(m)
 	if !m.Online && m.MotivoOffline != nil && *m.MotivoOffline == central.MotivoOfflineTimeout {
 		estado = "offline (timeout)"
+		if m.Compatibilidade != nil && m.Compatibilidade.Daemon != nil && m.Compatibilidade.Daemon.Situacao == central.SituacaoAPIAtualizacaoRecomendada {
+			d := m.Compatibilidade.Daemon
+			if d.EncerraEm > 0 {
+				estado += fmt.Sprintf(" · último pulso API v%d (v%d encerra suporte; rode orq upgrade)", d.Versao, d.EncerraEm)
+			} else {
+				estado += fmt.Sprintf(" · último pulso API v%d (rode orq upgrade)", d.Versao)
+			}
+		}
 	}
 	esta := ""
 	if m.Esta {

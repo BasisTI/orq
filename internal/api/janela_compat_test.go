@@ -14,6 +14,7 @@ import (
 	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/apiteste"
 	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/oidcfalso"
 	"github.com/BasisTI/orq/internal/pgteste"
 	"github.com/BasisTI/orq/internal/refs"
 )
@@ -360,5 +361,160 @@ func TestRecusaNaoAlteraEstadoOperacional(t *testing.T) {
 	// Conferir que o relógio usado pelo teste de integração permanece válido.
 	if _, err := time.Parse(time.RFC3339, *m.UltimoHeartbeat); err != nil {
 		t.Fatalf("ultimo_heartbeat inválido: %v", err)
+	}
+}
+
+// TestRegressaoS1ComponentesDaemonNaoApagamCLI comprova S1:
+//  1. RPCs do daemon (SnapshotProprio, AvisosPendentes, ConferirEscrita) e chamadas ambíguas
+//     (ReferenciaPane) nunca apagam o diagnóstico de incompatibilidade da CLI;
+//  2. Partida de daemon legado v9 (ConferirEscrita) é atribuída ao componente daemon.
+func TestRegressaoS1ComponentesDaemonNaoApagamCLI(t *testing.T) {
+	ctx := context.Background()
+	banco := pgteste.Novo(t)
+	st, err := central.Open(ctx, banco)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.PoliticaAPI = api.PoliticaPadrao()
+	t.Cleanup(func() { _ = st.Close() })
+
+	srvURL, _ := apiteste.Autenticado(t, banco)
+	ana, err := st.GarantirUsuario(ctx, "ana", "Ana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := st.GerarTokenMaquina(central.ComUsuario(ctx, ana), ana.ID, "tok-s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Daemon v14 pulsa.
+	resp, body := chamarComCabecalhos(t, srvURL, api.RotaRPC+"PulsarMaquina", api.Versao, tok.Token, "chave-s1", "host-s1", map[string]any{"args": []any{}})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pulso v14 = %d: %s", resp.StatusCode, string(body))
+	}
+	// CLI v9 recebe 409 em ListarCoords.
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ListarCoords", api.VersaoMinima-1, tok.Token, "chave-s1", "host-s1", map[string]any{"args": []any{}})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("CLI v9 = %d: %s", resp.StatusCode, string(body))
+	}
+	// Daemon executa RPCs de ciclo (sem cabeçalho X-Orq-Componente, simulando cliente legado, e também chamada ambígua).
+	for _, chamada := range []struct {
+		metodo string
+		args   []any
+	}{
+		{"SnapshotProprio", []any{false}},
+		{"AvisosPendentes", []any{}},
+		{"ConferirEscrita", []any{}},
+		{"ReferenciaPane", []any{"w1:p1"}},
+	} {
+		resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+chamada.metodo, api.Versao, tok.Token, "chave-s1", "host-s1", map[string]any{"args": chamada.args})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("daemon %s = %d: %s", chamada.metodo, resp.StatusCode, string(body))
+		}
+	}
+
+	ms, err := st.ListarMaquinas(central.ComUsuario(ctx, ana))
+	if err != nil || len(ms) != 1 {
+		t.Fatalf("ListarMaquinas: %+v, %v", ms, err)
+	}
+	m := ms[0]
+	if !m.Online {
+		t.Fatalf("máquina deveria seguir online: %+v", m)
+	}
+	if m.Compatibilidade == nil || m.Compatibilidade.CLI == nil || m.Compatibilidade.CLI.Situacao != central.SituacaoAPIIncompativelCliente || m.Compatibilidade.CLI.Versao != api.VersaoMinima-1 {
+		t.Fatalf("RPC do daemon apagou diagnóstico da CLI: %+v", m.Compatibilidade)
+	}
+
+	// Segunda máquina: partida de daemon v9 (ConferirEscrita recusada) é atribuída ao daemon, não à CLI.
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"PulsarMaquina", api.Versao, tok.Token, "chave-s1-b", "host-s1-b", map[string]any{"args": []any{}})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pulso b = %d: %s", resp.StatusCode, string(body))
+	}
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConferirEscrita", api.VersaoMinima-1, tok.Token, "chave-s1-b", "host-s1-b", map[string]any{"args": []any{}})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("ConferirEscrita v9 = %d: %s", resp.StatusCode, string(body))
+	}
+	ms, err = st.ListarMaquinas(central.ComUsuario(ctx, ana))
+	if err != nil || len(ms) != 2 {
+		t.Fatalf("ListarMaquinas b: %+v, %v", ms, err)
+	}
+	var mb central.Maquina
+	for _, x := range ms {
+		if x.Nome == "host-s1-b" {
+			mb = x
+		}
+	}
+	if mb.Compatibilidade == nil || mb.Compatibilidade.Daemon == nil || mb.Compatibilidade.Daemon.Situacao != central.SituacaoAPIIncompativelCliente {
+		t.Fatalf("ConferirEscrita v9 deveria ser atribuída ao daemon: %+v", mb.Compatibilidade)
+	}
+	if mb.Compatibilidade.CLI != nil {
+		t.Fatalf("ConferirEscrita v9 não deveria contaminar CLI: %+v", mb.Compatibilidade.CLI)
+	}
+}
+
+// TestRegressaoS2RecusaMetodoSemEfeitosNaAutenticacao comprova S2:
+//  1. Token de máquina recém-gerado (ultimo_uso == nil) recusado em método indisponível na v10
+//     devolve 409 operacao_incompativel_versao e preserva ultimo_uso == nil;
+//  2. Pedido sem credencial continua devolvendo 401 nao_autenticado;
+//  3. Token OIDC válido com nome alterado devolve 409 sem atualizar o nome do usuário nem gravar evento.
+func TestRegressaoS2RecusaMetodoSemEfeitosNaAutenticacao(t *testing.T) {
+	ctx := context.Background()
+	banco := pgteste.Novo(t)
+	st, err := central.Open(ctx, banco)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	srvURL, prov := apiteste.Autenticado(t, banco)
+	ana, err := st.GarantirUsuario(ctx, "ana", "Ana Original")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokNovo, err := st.GerarTokenMaquina(central.ComUsuario(ctx, ana), ana.ID, "tok-s2-novo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	diarioAntes, err := st.Diario(ctx, nil, central.FiltroDiario{Limite: 500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	corpo := map[string]any{"args": []any{nil, refs.US{Projeto: "orq", Ref: 151}, central.PedidoRetomada{}}}
+
+	// 1. Sem credencial -> 401 nao_autenticado.
+	resp, body := chamarComCabecalhos(t, srvURL, api.RotaRPC+"SolicitarRetomada", 10, "", "", "", corpo)
+	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(string(body), "nao_autenticado") {
+		t.Fatalf("sem credencial esperava 401 nao_autenticado, veio %d: %s", resp.StatusCode, string(body))
+	}
+
+	// 2. Token de máquina novo -> 409 operacao_incompativel_versao, ultimo_uso continua nil.
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"SolicitarRetomada", 10, tokNovo.Token, "chave-s2", "host-s2", corpo)
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "operacao_incompativel_versao") {
+		t.Fatalf("token novo esperava 409 operacao_incompativel_versao, veio %d: %s", resp.StatusCode, string(body))
+	}
+	tokens, err := st.ListarTokensMaquina(central.ComUsuario(ctx, ana), ana.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tk := range tokens {
+		if tk.ID == tokNovo.ID && tk.UltimoUso != nil {
+			t.Fatalf("S2: recusa de método marcou ultimo_uso do token: %v", *tk.UltimoUso)
+		}
+	}
+
+	// 3. Token OIDC com nome alterado -> 409 operacao_incompativel_versao, nome do usuário inalterado.
+	tokOIDC := prov.Acesso(oidcfalso.Usuario{ID: "ana", Nome: "Ana Alterada"})
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"SolicitarRetomada", 10, tokOIDC, "chave-s2", "host-s2", corpo)
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "operacao_incompativel_versao") {
+		t.Fatalf("OIDC esperava 409 operacao_incompativel_versao, veio %d: %s", resp.StatusCode, string(body))
+	}
+	uDepois, existe, err := st.ConsultarUsuario(ctx, "ana")
+	if err != nil || !existe || uDepois.Nome != "Ana Original" {
+		t.Fatalf("S2: recusa OIDC alterou usuário no banco: %+v existe=%v err=%v", uDepois, existe, err)
+	}
+	diarioDepois, err := st.Diario(ctx, nil, central.FiltroDiario{Limite: 500})
+	if err != nil || len(diarioDepois) != len(diarioAntes) {
+		t.Fatalf("S2: recusa de método gravou evento no diário: antes=%d depois=%d err=%v", len(diarioAntes), len(diarioDepois), err)
 	}
 }

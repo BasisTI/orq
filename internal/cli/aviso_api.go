@@ -56,7 +56,13 @@ func (l *limitadorAvisoAPI) Avisar(av api.AvisoAPI) {
 	if ult, ok := l.memoria[chave]; ok && agora.Sub(ult) < l.intervalo {
 		return
 	}
+	destravar := travarArquivoAvisoAPI(l.dir)
+	defer destravar()
+
 	estado := l.lerDisco()
+	if estado == nil {
+		estado = map[string]string{}
+	}
 	if raw, ok := estado[chave]; ok {
 		if ult, err := time.Parse(time.RFC3339, raw); err == nil && agora.Sub(ult) < l.intervalo {
 			l.memoria[chave] = ult
@@ -79,6 +85,9 @@ func (l *limitadorAvisoAPI) lerDisco() map[string]string {
 		return out
 	}
 	_ = json.Unmarshal(b, &out)
+	if out == nil {
+		out = map[string]string{}
+	}
 	return out
 }
 

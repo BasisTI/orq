@@ -89,8 +89,11 @@ func (s *Servidor) autenticarBearerSomenteLeitura(r *http.Request) (central.Usua
 		return central.Usuario{}, true, err
 	}
 	u, existe, err := s.St.ConsultarUsuario(r.Context(), id.ID)
-	if err != nil || !existe {
-		return central.Usuario{}, false, err
+	if err != nil {
+		return central.Usuario{}, true, err
+	}
+	if !existe {
+		u = central.Usuario{ID: id.ID, Nome: id.Nome}
 	}
 	u.Gerente = id.Gerente
 	return u, true, nil
@@ -103,12 +106,16 @@ func (s *Servidor) registrarRecusaAPI(r *http.Request, versaoCliente int, situac
 	if r.Header.Get(api.CabecalhoMaquina) == "" {
 		return
 	}
+	comp := api.ComponenteDaRequisicao(r)
+	if comp == "" {
+		return
+	}
 	u, tem, err := s.autenticarBearerSomenteLeitura(r)
 	if !tem || err != nil {
 		return
 	}
 	ctx := api.ComMaquina(comQuem(r, u))
-	if err := s.St.RegistrarDiagnosticoAPI(ctx, api.ComponenteDaRequisicao(r), situacao, versaoCliente, api.Versao); err != nil && s.Log != nil {
+	if err := s.St.RegistrarDiagnosticoAPI(ctx, comp, situacao, versaoCliente, api.Versao); err != nil && s.Log != nil {
 		s.Log("web: api: registrar diagnostico api: %s", output.AsError(err).Code)
 	}
 }
@@ -124,6 +131,27 @@ func (s *Servidor) autenticarAPI(w http.ResponseWriter, r *http.Request, next ht
 		}
 		if !api.ConferirVersao(w, r) {
 			return
+		}
+		// Validação de disponibilidade do método antes de qualquer escrita da autenticação
+		// (ultimo_uso de token de máquina ou GarantirUsuario), preservando a identificação via
+		// autenticação somente leitura.
+		if metodo, ok := strings.CutPrefix(r.URL.Path, api.RotaRPC); ok {
+			if versaoCliente, okVer := api.VersaoNegociada(r); okVer {
+				if errVer := api.ConferirMetodoNaVersao(versaoCliente, metodo); errVer != nil {
+					_, tem, err := s.autenticarBearerSomenteLeitura(r)
+					if !tem {
+						w.Header().Set("WWW-Authenticate", "Bearer")
+						api.EscreverErro(w, http.StatusUnauthorized, semCredencial("pedido sem credencial"))
+						return
+					}
+					if err != nil {
+						s.falhaAutenticacao(w, r, err)
+						return
+					}
+					api.EscreverErro(w, http.StatusConflict, errVer)
+					return
+				}
+			}
 		}
 	}
 	u, tem, err := s.autenticarBearer(r)

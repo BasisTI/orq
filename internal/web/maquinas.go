@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/hora"
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
 )
@@ -81,20 +82,24 @@ type MaqTopo struct {
 	Atual bool
 }
 
-func descreverComponenteAviso(rotulo string, c *central.ComponenteAPI, comp *central.CompatibilidadeAPI) (texto, comando, selo string) {
+func descreverComponenteAviso(rotulo string, c *central.ComponenteAPI, comp *central.CompatibilidadeAPI, comData bool) (texto, comando, selo string) {
 	if c == nil || comp == nil {
 		return "", "", ""
 	}
 	faixa := fmt.Sprintf("v%d–v%d", comp.FaixaMin, comp.FaixaMax)
+	quando := ""
+	if comData && c.ObservadoEm != "" {
+		quando = " (último pulso em " + hora.DataHoraRFC(c.ObservadoEm) + ")"
+	}
 	switch c.Situacao {
 	case central.SituacaoAPIAtualizacaoRecomendada:
 		selo = fmt.Sprintf("API v%d", c.Versao)
 		if c.EncerraEm > 0 {
-			texto = fmt.Sprintf("%s fala a API v%d e a Central fala a v%d (aceita %s): a API v%d encerrará o suporte à v%d.",
-				rotulo, c.Versao, comp.VersaoServidor, faixa, c.EncerraEm, c.Versao)
+			texto = fmt.Sprintf("%s fala a API v%d%s e a Central fala a v%d (aceita %s): a API v%d encerrará o suporte à v%d.",
+				rotulo, c.Versao, quando, comp.VersaoServidor, faixa, c.EncerraEm, c.Versao)
 		} else {
-			texto = fmt.Sprintf("%s fala a API v%d e a Central fala a v%d (aceita %s): atualização recomendada.",
-				rotulo, c.Versao, comp.VersaoServidor, faixa)
+			texto = fmt.Sprintf("%s fala a API v%d%s e a Central fala a v%d (aceita %s): atualização recomendada.",
+				rotulo, c.Versao, quando, comp.VersaoServidor, faixa)
 		}
 		return texto, "orq upgrade", selo
 	case central.SituacaoAPIIncompativelCliente:
@@ -120,12 +125,12 @@ func preencherAvisosCompat(v *MaqVista, m central.Maquina) {
 	var textos []string
 	var selos []string
 	var cmd string
-	if m.Online && comp.Daemon != nil && comp.Daemon.Situacao != central.SituacaoAPIAtual {
-		t, c, s := descreverComponenteAviso("O daemon desta máquina", comp.Daemon, comp)
+	if !v.Upgrade && comp.Daemon != nil && comp.Daemon.Situacao != central.SituacaoAPIAtual {
+		t, c, s := descreverComponenteAviso("O daemon desta máquina", comp.Daemon, comp, !m.Online)
 		if t != "" {
 			textos = append(textos, t)
 		}
-		if s != "" {
+		if s != "" && m.Online {
 			selos = append(selos, s)
 		}
 		if c != "" {
@@ -133,11 +138,11 @@ func preencherAvisosCompat(v *MaqVista, m central.Maquina) {
 		}
 	}
 	if comp.CLI != nil && comp.CLI.Situacao != central.SituacaoAPIAtual {
-		t, c, s := descreverComponenteAviso("A CLI desta máquina", comp.CLI, comp)
+		t, c, s := descreverComponenteAviso("A CLI desta máquina", comp.CLI, comp, false)
 		if t != "" {
 			textos = append(textos, t)
 		}
-		if s != "" && len(selos) == 0 {
+		if s != "" && len(selos) == 0 && m.Online {
 			selos = append(selos, s)
 		}
 		if c != "" && cmd == "" {

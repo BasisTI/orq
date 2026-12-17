@@ -88,11 +88,15 @@ func (s *Servidor) anotarAPIDesatualizada(r *http.Request) {
 	if !fora {
 		return
 	}
+	comp := ComponenteDaRequisicao(r)
+	if comp == "" {
+		return
+	}
 	ctx := ComMaquina(r)
 	if _, ok := central.UsuarioDoContexto(ctx); !ok {
 		return
 	}
-	_ = s.St.RegistrarDiagnosticoAPI(ctx, ComponenteDaRequisicao(r), sit, v, Versao)
+	_ = s.St.RegistrarDiagnosticoAPI(ctx, comp, sit, v, Versao)
 }
 
 func (s *Servidor) rpc(w http.ResponseWriter, r *http.Request) {

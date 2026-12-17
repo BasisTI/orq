@@ -123,3 +123,73 @@ func TestCompatibilidadeMaquinaNaWebESnapshot(t *testing.T) {
 	)
 	naoContem(t, htmlSrvAntigo, `id="maq-up-`)
 }
+
+// TestRegressaoS4AvisoDaemonPreservadoEmTimeout comprova S4:
+// máquina com último pulso v10 que entra em timeout (com ou sem CLI atual registrada) mantém o
+// status offline/timeout (contagem 0/1) E preserva a visibilidade da última versão conhecida do
+// daemon, a data, a faixa aceita, o encerramento na v15 e o comando orq upgrade.
+func TestRegressaoS4AvisoDaemonPreservadoEmTimeout(t *testing.T) {
+	c := vazia(t, false)
+	_ = naMaquina(c, "ana", "laptop", "proja", 1, true)
+	c.f.srv.API = &InfoAPI{Versao: "teste"}
+	c.st.PoliticaAPI = api.PoliticaPadrao()
+
+	u, err := c.st.GarantirUsuario(c.ctx, "ana", "ana")
+	c.ok(err)
+	tok, err := c.st.GerarTokenMaquina(central.ComUsuario(c.ctx, u), u.ID, "tok-s4")
+	c.ok(err)
+
+	// Daemon v10 pulsa.
+	w := c.f.faz(req{
+		metodo:  http.MethodPost,
+		caminho: api.RotaRPC + "PulsarMaquina",
+		corpo:   `{"args":[]}`,
+		cab: map[string]string{
+			"Authorization":      "Bearer " + tok.Token,
+			api.CabecalhoVersao:  "10",
+			api.CabecalhoMaquina: "chave-analaptop",
+			api.CabecalhoHost:    "laptop",
+		},
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("pulso v10 = %d: %s", w.Code, corpo(w))
+	}
+
+	// Avança o relógio 1 hora -> máquina entra em timeout (sem CLI registrada).
+	base := c.st.Now()
+	c.st.Now = func() time.Time { return base.Add(time.Hour) }
+
+	_, htmlTimeout := c.get("/maquinas")
+	contem(t, htmlTimeout,
+		"offline · timeout",
+		"0/1",
+		"API v10",
+		"último pulso em ",
+		fmt.Sprintf("aceita v%d–v%d", api.VersaoMinima, api.Versao),
+		"a API v15 encerrará o suporte à v10",
+		`class="maq-cmd">orq upgrade</code>`,
+	)
+
+	// Mesmo após uma CLI v14 atual consultar na máquina em timeout, o aviso do daemon v10 permanece.
+	wCLI := c.f.faz(req{
+		metodo:  http.MethodPost,
+		caminho: api.RotaRPC + "ListarCoords",
+		corpo:   `{"args":[]}`,
+		cab: map[string]string{
+			"Authorization":      "Bearer " + tok.Token,
+			api.CabecalhoVersao:  strconv.Itoa(api.Versao),
+			api.CabecalhoMaquina: "chave-analaptop",
+			api.CabecalhoHost:    "laptop",
+		},
+	})
+	if wCLI.Code != http.StatusOK {
+		t.Fatalf("CLI v14 = %d: %s", wCLI.Code, corpo(wCLI))
+	}
+	_, htmlComCLI := c.get("/maquinas")
+	contem(t, htmlComCLI,
+		"offline · timeout",
+		"0/1",
+		"a API v15 encerrará o suporte à v10",
+		`class="maq-cmd">orq upgrade</code>`,
+	)
+}

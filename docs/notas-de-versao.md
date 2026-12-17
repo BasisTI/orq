@@ -52,5 +52,7 @@ Com a janela móvel ativa a partir da v14, **não é mais necessário atualizar 
 Caso seja necessário reverter o `orq servidor` de v14 para v13 (ou v10):
 
 1. Como a migration `0028_maquina_api_versao.sql` mantém `leitor-minimo 17` e `escritor-minimo 19`, o banco migrado permanece legível e gravável por servidores v13/v10 sem desfazer a migration.
-2. **Atenção ao protocolo após rollback:** servidores anteriores à v14 (como v13) ainda exigem **igualdade exata** de `X-Orq-Api` e recusarão clientes já atualizados para v14 com `servidor_desatualizado`. Portanto, se alguma máquina já tiver sido atualizada para v14 antes do rollback do servidor, reverta também os clientes v14 dessas máquinas com `orq upgrade --ref 3247ab2c7f7aee37725d16d7cb26cc05287854cb`.
+2. **Atenção ao protocolo após rollback:** servidores anteriores à v14 (como v13 e v10) exigem **igualdade exata** de `X-Orq-Api`. Portanto, após reverter o servidor, alinhe **todas** as máquinas cujos clientes falem versão divergente da versão de destino antes de retomar:
+   - **Rollback do servidor para v13:** máquinas em `v14` (recusadas com `servidor_desatualizado`) e máquinas mantidas em `v10` pela janela (recusadas com `cliente_desatualizado`) devem rodar `orq upgrade --ref 3247ab2c7f7aee37725d16d7cb26cc05287854cb`.
+   - **Rollback do servidor para v10:** máquinas em `v14` ou `v13` (recusadas com `servidor_desatualizado`) devem rodar `orq upgrade --ref 43dabb8d20a2028d8c0e58cc533fd87fe93805ad`.
 3. Consulte o roteiro completo de operação e rollback em [atualizacao-coordenada.md](atualizacao-coordenada.md).

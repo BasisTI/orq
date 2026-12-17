@@ -162,7 +162,7 @@ func (a *App) store(context.Context) (*api.Cliente, error) {
 	if a.avisoAPI == nil {
 		a.avisoAPI = novoLimitadorAvisoAPI(a.Env, comp, a.Err, a.nowAvisoAPI)
 	}
-	c, err := credencial.Cliente(a.Env, endereco, api.Opcoes{AoAvisarAPI: a.avisoAPI.Avisar})
+	c, err := credencial.Cliente(a.Env, endereco, api.Opcoes{Componente: comp, AoAvisarAPI: a.avisoAPI.Avisar})
 	if err != nil {
 		if endereco == "" {
 			err = a.lembrarDoSQLite(err)

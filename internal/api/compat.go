@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/output"
@@ -19,8 +20,10 @@ const VersaoMinima = 10
 
 var versoesPublicadasJanela = []int{10, 13, 14}
 
-// Cabeçalhos informativos de compatibilidade e aviso antecipado enviados nas respostas HTTP.
+// Cabeçalhos informativos de compatibilidade e aviso antecipado enviados nas respostas HTTP,
+// além do cabeçalho opcional X-Orq-Componente enviado por clientes v14+ ("daemon" ou "cli").
 const (
+	CabecalhoComponente   = "X-Orq-Componente"
 	CabecalhoAPIServidor  = "X-Orq-Api-Servidor"
 	CabecalhoAPIMin       = "X-Orq-Api-Min"
 	CabecalhoAPIAviso     = "X-Orq-Api-Aviso"
@@ -139,13 +142,83 @@ func ConferirMetodoNaVersao(versaoCliente int, metodo string) *output.Error {
 	}
 }
 
-// ComponenteDaRequisicao classifica o pedido HTTP como "daemon" (heartbeat ou canal de ações)
-// ou "cli" (demais RPCs e autenticação), para isolar o diagnóstico na Central.
+// metodosDaemon lista os RPCs usados pelo daemon/enriquecedor em clientes legados (sem o cabeçalho
+// X-Orq-Componente), incluindo ConferirEscrita (primeira chamada do daemon na partida).
+var metodosDaemon = map[string]bool{
+	"PulsarMaquina":               true,
+	"ConferirEscrita":             true,
+	"SnapshotProprio":             true,
+	"AvisosPendentes":             true,
+	"MarcarAvisada":               true,
+	"RegistrarFalhaAviso":         true,
+	"MensagensParaAvisar":         true,
+	"MarcarMensagemAvisada":       true,
+	"RegistrarFalhaAvisoMensagem": true,
+	"SpecsParaConferir":           true,
+	"GravarConferenciaSpec":       true,
+	"SpecsParaLer":                true,
+	"GravarVersaoSpec":            true,
+	"MarcarLeituraSpec":           true,
+	"GravarErroLeituraSpec":       true,
+	"TokensPublicados":            true,
+	"MarcarToken":                 true,
+	"DesmarcarToken":              true,
+	"PanesEsperados":              true,
+	"PaneEsperadoDe":              true,
+	"PendenciasImportadas":        true,
+	"ConferirArquivoPendencia":    true,
+	"AvisosCIPendentes":           true,
+	"MarcarAvisoCIEntregue":       true,
+	"RegistrarFalhaAvisoCI":       true,
+	"RegistrarObservacaoCI":       true,
+	"RegistrarSinalCI":            true,
+	"RegistrarChecksCI":           true,
+	"LerCache":                    true,
+	"GravarCache":                 true,
+	"GravarMR":                    true,
+	"Suspender":                   true,
+	"Retomar":                     true,
+	"Suspensoes":                  true,
+	"LerSessaoHerdr":              true,
+}
+
+// metodosAmbiguos lista RPCs usados tanto pela CLI quanto pelo daemon em clientes legados; sem o
+// cabeçalho X-Orq-Componente não podem atribuir diagnóstico nem apagar o do outro componente.
+var metodosAmbiguos = map[string]bool{
+	"ReferenciaPane":       true,
+	"ListarAssinaturasCI":  true,
+	"ListarSinaisCI":       true,
+	"ListarChecksCI":       true,
+	"SpecDaUS":             true,
+	"RegistrarPendencia":   true,
+	"EncerrarOndaSePronta": true,
+}
+
+// ComponenteDaRequisicao classifica o pedido HTTP como "daemon", "cli" ou "" (ambíguo).
+// Clientes v14+ informam explicitamente via X-Orq-Componente; clientes legados são classificados
+// apenas quando a rota/método identifica inequivocamente o componente.
 func ComponenteDaRequisicao(r *http.Request) string {
-	if r.URL.Path == RotaAcoes || r.URL.Path == RotaRPC+"PulsarMaquina" {
+	switch strings.TrimSpace(r.Header.Get(CabecalhoComponente)) {
+	case central.ComponenteDaemon:
+		return central.ComponenteDaemon
+	case central.ComponenteCLI:
+		return central.ComponenteCLI
+	}
+	if r.URL.Path == RotaAcoes {
 		return central.ComponenteDaemon
 	}
-	return central.ComponenteCLI
+	if metodo, ok := strings.CutPrefix(r.URL.Path, RotaRPC); ok {
+		if metodosDaemon[metodo] {
+			return central.ComponenteDaemon
+		}
+		if metodosAmbiguos[metodo] {
+			return ""
+		}
+		if Atende(metodo) {
+			return central.ComponenteCLI
+		}
+	}
+	return ""
 }
 
 // DiagnosticoRecusa classifica uma versão fora da janela para diagnóstico isolado na Central.

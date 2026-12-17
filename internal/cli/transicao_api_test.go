@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,16 +15,22 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/apiteste"
 	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/enriquecer"
+	"github.com/BasisTI/orq/internal/oidc"
+	"github.com/BasisTI/orq/internal/oidcfalso"
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/pendencias"
 	"github.com/BasisTI/orq/internal/pgteste"
 	"github.com/BasisTI/orq/internal/refs"
+	"github.com/BasisTI/orq/internal/web"
 )
 
 // Captura as variáveis de binários reais antes de TestMain/semdaemon.Main limpar ORQ_* do ambiente.
@@ -135,6 +144,100 @@ func TestAvisoAPIComLimitacaoDeFrequenciaSemPoluirJSON(t *testing.T) {
 	}
 }
 
+// TestRegressaoM1M2LimitadorConcorrenteENull comprova M1 e M2:
+// - 64 instâncias independentes concorrentes no mesmo diretório e mesma chave emitem exatamente 1 aviso;
+// - 16 instâncias concorrentes com chaves distintas preservam todas as 16 entradas no disco;
+// - arquivo aviso-api.json contendo "null" ou JSON corrompido nunca gera panic nem quebra stdout/exit.
+func TestRegressaoM1M2LimitadorConcorrenteENull(t *testing.T) {
+	// M1a: 64 instâncias independentes concorrentes, mesma chave -> exatamente 1 aviso.
+	dir := t.TempDir()
+	env := func(k string) string {
+		if k == "ORQ_STATE_DIR" {
+			return dir
+		}
+		return ""
+	}
+	fixo := func() time.Time { return time.Date(2026, 12, 17, 20, 0, 0, 0, time.UTC) }
+	av := api.AvisoAPI{Servidor: "http://127.0.0.1:8377", ClienteAPI: 14, ServidorAPI: 15, MinimaAPI: 13, EncerraEm: 16}
+
+	var emitidos atomic.Int32
+	var wg sync.WaitGroup
+	inicio := make(chan struct{})
+	for range 64 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var buf bytes.Buffer
+			lim := novoLimitadorAvisoAPI(env, central.ComponenteCLI, &buf, fixo)
+			<-inicio
+			lim.Avisar(av)
+			if buf.Len() > 0 {
+				emitidos.Add(1)
+			}
+		}()
+	}
+	close(inicio)
+	wg.Wait()
+	if got := emitidos.Load(); got != 1 {
+		t.Fatalf("M1a: esperava exatamente 1 aviso entre 64 instâncias concorrentes, vieram %d", got)
+	}
+
+	// M1b: 16 instâncias concorrentes com chaves distintas -> nenhuma chave perdida no arquivo.
+	dirChaves := t.TempDir()
+	envChaves := func(k string) string {
+		if k == "ORQ_STATE_DIR" {
+			return dirChaves
+		}
+		return ""
+	}
+	inicio2 := make(chan struct{})
+	for i := range 16 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			var buf bytes.Buffer
+			lim := novoLimitadorAvisoAPI(envChaves, central.ComponenteCLI, &buf, fixo)
+			<-inicio2
+			lim.Avisar(api.AvisoAPI{
+				Servidor:    fmt.Sprintf("http://127.0.0.1:%d", 9000+idx),
+				ClienteAPI:  14,
+				ServidorAPI: 15,
+				MinimaAPI:   13,
+				EncerraEm:   16,
+			})
+		}(i)
+	}
+	close(inicio2)
+	wg.Wait()
+	raw, err := os.ReadFile(filepath.Join(dirChaves, arquivoAvisoAPI))
+	if err != nil {
+		t.Fatalf("M1b: ler arquivo: %v", err)
+	}
+	var salvo map[string]string
+	if err := json.Unmarshal(raw, &salvo); err != nil || len(salvo) != 16 {
+		t.Fatalf("M1b: esperava 16 chaves preservadas sem perda, veio %d (err=%v)", len(salvo), err)
+	}
+
+	// M2: aviso-api.json contendo "null" e JSON corrompido -> sem panic, emite aviso e regrava válido.
+	for _, conteudo := range []string{"null", "{invalido"} {
+		dirNull := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dirNull, arquivoAvisoAPI), []byte(conteudo), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		lim := novoLimitadorAvisoAPI(func(k string) string {
+			if k == "ORQ_STATE_DIR" {
+				return dirNull
+			}
+			return ""
+		}, central.ComponenteCLI, &buf, fixo)
+		lim.Avisar(av)
+		if !strings.Contains(buf.String(), "orq upgrade") {
+			t.Fatalf("M2 (%q): esperava aviso emitido, veio %q", conteudo, buf.String())
+		}
+	}
+}
+
 // transporteVersaoForcada substitui X-Orq-Api para simular um cliente/daemon de versão anterior (ex.: v13)
 // falando com o servidor v14.
 type transporteVersaoForcada struct {
@@ -150,91 +253,138 @@ func (tv transporteVersaoForcada) RoundTrip(r *http.Request) (*http.Response, er
 	return tv.base.RoundTrip(clone)
 }
 
-type avisadorControlavel struct {
-	mu      sync.Mutex
-	ocupado bool
-	prompts []pendencias.Destino
+// storeComFalhaPrimeiraMarcacao envolve api.Central para simular perda da resposta de MarcarAvisada
+// uma única vez após o prompt já ter sido aceito pelo Herdr falso.
+type storeComFalhaPrimeiraMarcacao struct {
+	api.Central
+	falharProxima atomic.Bool
+	marcacoes     atomic.Int32
 }
 
-func (a *avisadorControlavel) Avisar(_ context.Context, d pendencias.Destino, _ string) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.ocupado {
-		return pendencias.ErrOcupado
+func (s *storeComFalhaPrimeiraMarcacao) MarcarAvisada(ctx context.Context, a central.Aviso) error {
+	s.marcacoes.Add(1)
+	if s.falharProxima.Swap(false) {
+		return &output.Error{Code: "servidor_sem_resposta", Cause: "perda simulada da confirmação de marcação", Exit: output.ExitUnexpected}
 	}
-	a.prompts = append(a.prompts, d)
-	return nil
+	return s.Central.MarcarAvisada(ctx, a)
 }
 
-func (a *avisadorControlavel) total() int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return len(a.prompts)
+func portaLivreLoopback(t *testing.T) (string, int) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	_, pStr, _ := net.SplitHostPort(addr)
+	p, _ := strconv.Atoi(pStr)
+	_ = l.Close()
+	return addr, p
 }
 
-func TestTransicaoServidorComOndaAtivaERetomadaUnica(t *testing.T) {
-	ctx := context.Background()
-	banco := pgteste.Novo(t)
-	srvV14URL := apiteste.Servidor(t, banco)
-
-	// Servidor controlado por um handler trocável: começa simulando v13 (aceita só v13) e depois
-	// vira para v14 (aceita v10..v14) sobre o mesmo banco Postgres, com onda e pendência ativas.
-	var mu sync.RWMutex
-	emV14 := false
-	switchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.RLock()
-		v14 := emV14
-		mu.RUnlock()
-		if !v14 && (strings.HasPrefix(r.URL.Path, api.RotaRPC) || r.URL.Path == api.RotaAcoes) {
+// subirServidorEmEndereco sobe uma instância real de web.Unificado na porta fixa addr sobre banco.
+// Quando exigirV13 é true, simula o servidor de origem v13 exigindo X-Orq-Api == 13.
+func subirServidorEmEndereco(t *testing.T, banco, addr string, porta int, tokAuto string, exigirV13 bool) (parar func()) {
+	t.Helper()
+	st, err := central.Open(context.Background(), banco)
+	if err != nil {
+		t.Fatalf("central.Open: %v", err)
+	}
+	p := oidcfalso.Novo(t)
+	auth, err := web.NovaAutenticacao(oidc.Config{Emissor: p.Emissor(), ClientID: oidcfalso.ClientID, Segredo: oidcfalso.Segredo}, apiteste.URLPublica)
+	if err != nil {
+		t.Fatalf("NovaAutenticacao: %v", err)
+	}
+	parando := make(chan struct{})
+	u := &web.Unificado{
+		Central: &web.Servidor{St: st, Auth: auth, Porta: porta, Parando: parando, API: &web.InfoAPI{Versao: "teste"}},
+		Publico: &web.Publico{Fonte: st},
+	}
+	baseHandler := u.Handler()
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if exigirV13 && (strings.HasPrefix(r.URL.Path, api.RotaRPC) || r.URL.Path == api.RotaAcoes) {
 			if r.Header.Get(api.CabecalhoVersao) != "13" {
-				api.EscreverErro(w, http.StatusConflict, &output.Error{Code: "servidor_desatualizado", Cause: "simulação v13", Exit: output.ExitConflict})
+				api.EscreverErro(w, http.StatusConflict, &output.Error{Code: "servidor_desatualizado", Cause: "servidor origem v13", Exit: output.ExitConflict})
 				return
 			}
 		}
-		req, err := http.NewRequestWithContext(r.Context(), r.Method, srvV14URL+r.URL.RequestURI(), r.Body)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
+		if strings.HasPrefix(r.URL.Path, "/api/") && r.Header.Get("Authorization") == "" && tokAuto != "" {
+			r.Header.Set("Authorization", "Bearer "+tokAuto)
 		}
-		req.Header = r.Header.Clone()
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
-			return
-		}
-		defer resp.Body.Close()
-		for k, vs := range resp.Header {
-			for _, v := range vs {
-				w.Header().Add(k, v)
-			}
-		}
-		w.WriteHeader(resp.StatusCode)
-		var buf bytes.Buffer
-		_, _ = buf.ReadFrom(resp.Body)
-		_, _ = w.Write(buf.Bytes())
-	}))
-	t.Cleanup(switchSrv.Close)
+		baseHandler.ServeHTTP(w, r)
+	})
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("listen %s: %v", addr, err)
+	}
+	srv := &http.Server{Handler: h}
+	go func() { _ = srv.Serve(l) }()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(parando)
+			_ = srv.Close()
+			_ = l.Close()
+			_ = st.Close()
+		})
+	}
+}
 
-	// Cliente simulando daemon/coordenador v13 falando com switchSrv.
-	cliV13, err := api.Novo(switchSrv.URL, api.Opcoes{
+// TestTransicaoServidorComOndaAtivaERetomadaUnica comprova S3 / R1.4 ponta a ponta:
+// 1) Dois servidores HTTP reais distintos sobre o mesmo Postgres e mesma porta (v13 -> v14);
+// 2) Daemon vivo com espera longa aberta interrompida pelo desligamento real do servidor v13;
+// 3) Resposta registrada na Central v14 antes da reconexão do daemon;
+// 4) Entrega ao Herdr falso real (ocupado -> idle), conferindo referência TG-151#P1 e texto da resposta;
+// 5) Perda simulada da confirmação de MarcarAvisada sem segundo prompt no Herdr falso;
+// 6) Competição concorrente pela confirmação pré-envio de retomada com exatamente 1 envio real ao executor no Herdr falso.
+func TestTransicaoServidorComOndaAtivaERetomadaUnica(t *testing.T) {
+	ctx := context.Background()
+	banco := pgteste.Novo(t)
+
+	// Prepara usuário e token de máquina no banco compartilhado.
+	stInit, err := central.Open(ctx, banco)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ana, err := stInit.GarantirUsuario(ctx, "ana", "Ana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := stInit.GerarTokenMaquina(central.ComUsuario(ctx, ana), ana.ID, "tok-transicao")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = stInit.Close()
+
+	addr, porta := portaLivreLoopback(t)
+	baseURL := "http://" + addr
+
+	// Sobe Servidor 1 (origem v13 real).
+	pararV13 := subirServidorEmEndereco(t, banco, addr, porta, tok.Token, true)
+	t.Cleanup(pararV13)
+
+	// Herdr falso real com coordenador w1:p1 (inicialmente working) e executor w1:p2 (idle).
+	hg := novoHerdrGrade(t)
+	est := hg.estado()
+	est.Panes["w1:p1"] = &paneFalso{Rotulo: "coord-transicao", Nome: "coord-transicao", Status: "working", Fixo: true}
+	est.Panes["w1:p2"] = &paneFalso{Rotulo: "TG-151_Executor", Nome: "tg-151_executor", Status: "idle", Fixo: true}
+	hg.salvar(est)
+	ferr := enriquecer.Ferramentas{Env: func(k string) string { return hg.env[k] }}
+
+	// Cliente v13 (daemon + coordenador).
+	cliV13, err := api.Novo(baseURL, api.Opcoes{
 		Maquina:    central.MaquinaLocal{Chave: "maq-transicao", Hostname: "transicao"},
 		Transporte: transporteVersaoForcada{base: http.DefaultTransport, versao: 13},
+		Prazo:      5 * time.Second,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cliV13.Close() })
 
-	// Cliente v14 representando a Central respondendo à pendência na nova versão.
-	cliV14, err := api.Novo(srvV14URL, api.Opcoes{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = cliV14.Close() })
-
-	// Fase 1 (servidor v13): daemon pulsa, registra coordenador, cria onda, reserva capacidade e abre pendência.
+	// Fase 1 (Servidor v13): pulso, coordenador, onda, reserva + renovação e pendência.
 	if _, err := cliV13.PulsarMaquina(ctx); err != nil {
-		t.Fatalf("pulso fase 1: %v", err)
+		t.Fatalf("pulso v13: %v", err)
 	}
 	coord, err := cliV13.RegistrarCoord(ctx, central.Registro{Nome: "coord-transicao", Pane: "w1:p1", Workspace: "w1"})
 	if err != nil {
@@ -281,60 +431,104 @@ func TestTransicaoServidorComOndaAtivaERetomadaUnica(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AbrirPendencia: %v", err)
 	}
-	acoesAntes, err := cliV13.EsperarAcoes(ctx, 0, 50*time.Millisecond)
+
+	// Estabelece cursor inicial e abre espera longa REAL contra o Servidor 1 (v13).
+	ac0, err := cliV13.EsperarAcoes(ctx, 0, 50*time.Millisecond)
 	if err != nil {
 		t.Fatalf("EsperarAcoes inicial: %v", err)
 	}
+	type resEspera struct {
+		a   central.Acoes
+		err error
+	}
+	esperaCh := make(chan resEspera, 1)
+	inicioEspera := time.Now()
+	go func() {
+		a, err := cliV13.EsperarAcoes(ctx, ac0.Cursor, 15*time.Second)
+		esperaCh <- resEspera{a: a, err: err}
+	}()
+	// Aguarda um instante mínimo para a requisição entrar na espera longa do Servidor 1 e derruba o Servidor 1!
+	time.Sleep(150 * time.Millisecond)
+	pararV13()
+	select {
+	case rEsp := <-esperaCh:
+		// O desligamento pode derrubar o socket (err != nil) ou soltar a espera graciosamente via s.Parando
+		// devolvendo Acoes vazias muito antes do prazo de 15s.
+		if rEsp.err == nil && (rEsp.a.Alguma() || time.Since(inicioEspera) >= 5*time.Second) {
+			t.Fatalf("espera longa não foi interrompida pela queda do Servidor 1: acoes=%+v dur=%s", rEsp.a, time.Since(inicioEspera))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timeout aguardando interrupção da espera longa do Servidor 1")
+	}
 
-	// Fase 2: servidor vira para v14 com a onda ativa e a pessoa responde à pendência na Central (v14).
-	mu.Lock()
-	emV14 = true
-	mu.Unlock()
+	// Sobe Servidor 2 (v14 real) na MESMA porta e MESMO Postgres, e responde à pendência na Central v14
+	// ANTES de o daemon reconectar.
+	pararV14 := subirServidorEmEndereco(t, banco, addr, porta, tok.Token, false)
+	t.Cleanup(pararV14)
 
+	cliV14, err := api.Novo(baseURL, api.Opcoes{Prazo: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cliV14.Close() })
 	if _, err := cliV14.ResponderPendencia(ctx, nil, refs.Pend{US: usRef, Numero: pend.Numero}, central.Resposta{Texto: "Prosseguir com retomada"}); err != nil {
 		t.Fatalf("ResponderPendencia na v14: %v", err)
 	}
 
-	// Daemon v13 reconecta no canal de ações e recebe o aviso de pendência respondida.
-	acoesDepois, err := cliV13.EsperarAcoes(ctx, acoesAntes.Cursor, 200*time.Millisecond)
-	if err != nil || !acoesDepois.Avisos {
-		t.Fatalf("EsperarAcoes v13 pós-virada: acoes=%+v err=%v", acoesDepois, err)
+	// Daemon v13 reconecta no canal de ações do Servidor 2 (v14) com o cursor anterior e recebe Avisos=true.
+	acDepois, err := cliV13.EsperarAcoes(ctx, ac0.Cursor, 2*time.Second)
+	if err != nil || !acDepois.Avisos {
+		t.Fatalf("EsperarAcoes pós-troca: acoes=%+v err=%v", acDepois, err)
 	}
 
-	av := &avisadorControlavel{ocupado: true}
+	// Serviço de pendências com Herdr falso real + falha simulada na 1ª MarcarAvisada (perda de confirmação).
+	envStore := &storeComFalhaPrimeiraMarcacao{Central: cliV13}
+	envStore.falharProxima.Store(true)
 	svc := &pendencias.Servico{
-		St:        cliV13,
-		Av:        av,
+		St:        envStore,
+		Av:        pendencias.Herdr{F: ferr},
 		DirEstado: t.TempDir(),
 	}
-	// Enquanto coordenador está ocupado, não envia prompt nem marca como avisada.
+
+	// Coordenador ocupado (working): 0 prompts no Herdr falso.
 	if err := svc.Ciclo(ctx); err != nil {
 		t.Fatalf("ciclo ocupado: %v", err)
 	}
-	if av.total() != 0 {
-		t.Fatalf("não deveria enviar prompt com coordenador ocupado: %d", av.total())
+	if ps := hg.estado().Panes["w1:p1"].Prompts; len(ps) != 0 {
+		t.Fatalf("não deveria enviar prompt com coordenador working: %+v", ps)
 	}
 
-	// Coordenador fica idle: entrega exatamente 1 prompt ao pane certo e marca avisada.
-	av.mu.Lock()
-	av.ocupado = false
-	av.mu.Unlock()
-	if err := svc.Ciclo(ctx); err != nil {
-		t.Fatalf("ciclo idle: %v", err)
+	// Coordenador fica idle: 1º ciclo entrega 1 prompt ao Herdr falso, grava recibo local em DirEstado,
+	// e falha na confirmação de MarcarAvisada (perda simulada).
+	est = hg.estado()
+	est.Panes["w1:p1"].Status = "idle"
+	hg.salvar(est)
+	_ = svc.Ciclo(ctx)
+	psCoord := hg.estado().Panes["w1:p1"].Prompts
+	if len(psCoord) != 1 {
+		t.Fatalf("esperava exatamente 1 prompt em w1:p1 após entrega, veio %d: %+v", len(psCoord), psCoord)
 	}
-	if av.total() != 1 || av.prompts[0].Pane != "w1:p1" {
-		t.Fatalf("esperava exatamente 1 prompt em w1:p1, veio %+v", av.prompts)
-	}
-	// Repetição do ciclo após marcação não pode reenviar.
-	if err := svc.Ciclo(ctx); err != nil {
-		t.Fatalf("ciclo repetido: %v", err)
-	}
-	if av.total() != 1 {
-		t.Fatalf("repetição reenviou prompt: %+v", av.prompts)
+	if !strings.Contains(psCoord[0], "TG-151 pendência P1 respondida") || !strings.Contains(psCoord[0], "orq/151#P1") {
+		t.Fatalf("prompt entregue ao coordenador não contém referência/estado esperado: %q", psCoord[0])
 	}
 
-	// Coordenador v13 consome a resposta e solicita retomada idempotente; segundo pedido com mesma
-	// chave retorna a mesma tentativa sem criar duplicata.
+	// 2º ciclo (repetição após perda da confirmação de marcação): NÃO pode reenviar prompt ao Herdr falso,
+	// apenas conclui MarcarAvisada usando o recibo salvo!
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatalf("ciclo de recuperação da marcação: %v", err)
+	}
+	// 3º ciclo após marcação concluída: segue sem reenvio.
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatalf("ciclo pós-marcação: %v", err)
+	}
+	if ps := hg.estado().Panes["w1:p1"].Prompts; len(ps) != 1 {
+		t.Fatalf("perda de marcação ou repetição duplicou prompt ao coordenador: %d (%+v)", len(ps), ps)
+	}
+	if envStore.marcacoes.Load() < 2 {
+		t.Fatalf("esperava ao menos 2 chamadas a MarcarAvisada (1 falha + 1 confirmação), houve %d", envStore.marcacoes.Load())
+	}
+
+	// Competição concorrente pela confirmação pré-envio e envio real ao executor no Herdr falso!
 	pedidoRet := central.PedidoRetomada{
 		Chave:      "ret-transicao-p1",
 		Rodada:     1,
@@ -350,24 +544,42 @@ func TestTransicaoServidorComOndaAtivaERetomadaUnica(t *testing.T) {
 	if err != nil || !res1.Autorizada || res1.Retomada == nil {
 		t.Fatalf("SolicitarRetomada 1: res=%+v err=%v", res1, err)
 	}
-	res2, err := cliV13.SolicitarRetomada(ctx, &coord, usRef, pedidoRet)
-	if err != nil {
-		t.Fatalf("SolicitarRetomada 2 (repetição): %v", err)
+
+	var vencedores atomic.Int32
+	var tokenVencedor string
+	var muTok sync.Mutex
+	var wg sync.WaitGroup
+	largada := make(chan struct{})
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pConf := pedidoRet
+			pConf.ConfirmarPreEnvio = true
+			<-largada
+			c, err := cliV13.SolicitarRetomada(ctx, &coord, usRef, pConf)
+			if err == nil && c.Autorizada && c.Retomada != nil && c.Retomada.TokenEnvio != nil {
+				vencedores.Add(1)
+				muTok.Lock()
+				tokenVencedor = *c.Retomada.TokenEnvio
+				muTok.Unlock()
+				// Envio real ao pane do executor no Herdr falso!
+				if _, err := ferr.Rodar(ctx, "herdr", "agent", "prompt", paneAlvo, "Retomar TG-151 após resposta TG-151#P1"); err != nil {
+					t.Errorf("herdr agent prompt executor: %v", err)
+				}
+			}
+		}()
 	}
-	if res2.Retomada == nil || res1.Retomada.ID != res2.Retomada.ID || !res2.JaExiste {
-		t.Fatalf("retomada duplicada: res1=%+v res2=%+v", res1, res2)
-	}
-	// Confirmação pré-envio exclusiva e conclusão.
-	pedidoConf := pedidoRet
-	pedidoConf.ConfirmarPreEnvio = true
-	conf, err := cliV13.SolicitarRetomada(ctx, &coord, usRef, pedidoConf)
-	if err != nil || !conf.Autorizada || conf.Retomada == nil || conf.Retomada.TokenEnvio == nil {
-		t.Fatalf("confirmação pré-envio: conf=%+v err=%v", conf, err)
+	close(largada)
+	wg.Wait()
+
+	if vencedores.Load() != 1 || tokenVencedor == "" {
+		t.Fatalf("competição pré-envio deveria autorizar exatamente 1 envio, houve %d", vencedores.Load())
 	}
 	if _, err := cliV13.AtualizarRetomada(ctx, &coord, usRef, central.AtualizacaoRetomada{
 		Chave:      pedidoRet.Chave,
 		Status:     central.StatusRetomadaEnviada,
-		TokenEnvio: conf.Retomada.TokenEnvio,
+		TokenEnvio: &tokenVencedor,
 	}); err != nil {
 		t.Fatalf("AtualizarRetomada enviada: %v", err)
 	}
@@ -378,9 +590,47 @@ func TestTransicaoServidorComOndaAtivaERetomadaUnica(t *testing.T) {
 	if err != nil || final.Status != central.StatusRetomadaConcluida {
 		t.Fatalf("AtualizarRetomada concluida: %+v err=%v", final, err)
 	}
+	// Contagem final real no Herdr falso: exatamente 1 prompt para w1:p1 e 1 prompt para w1:p2!
+	if psExec := hg.estado().Panes["w1:p2"].Prompts; len(psExec) != 1 {
+		t.Fatalf("esperava exatamente 1 prompt de retomada no executor w1:p2, veio %d (%+v)", len(psExec), psExec)
+	}
 	lista, err := cliV13.ListarRetomadas(ctx, &coord, central.FiltroRetomadas{US: &usRef})
 	if err != nil || len(lista) != 1 {
 		t.Fatalf("esperava exatamente 1 tentativa de retomada, veio %d (err=%v)", len(lista), err)
+	}
+}
+
+func esperarHTTP(t *testing.T, url string, prazo time.Duration) {
+	t.Helper()
+	fim := time.Now().Add(prazo)
+	for time.Now().Before(fim) {
+		resp, err := http.Get(url)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("servidor não respondeu 200 em %s dentro de %s", url, prazo)
+}
+
+func pararProcesso(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	done := make(chan struct{})
+	go func() {
+		_, _ = cmd.Process.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		_ = cmd.Process.Kill()
+		<-done
 	}
 }
 
@@ -412,7 +662,6 @@ func TestMatrizBinariosReaisPublicados(t *testing.T) {
 		if _, err := os.Stat(p); err != nil {
 			t.Fatalf("binário %s (%s) indisponível: %v", b.env, p, err)
 		}
-		// Confere a versão de API reportada pelo próprio binário.
 		out, err := exec.Command(p, "--output", "json", "version").CombinedOutput()
 		if err != nil {
 			t.Fatalf("%s version falhou: %v (%s)", p, err, string(out))
@@ -430,49 +679,237 @@ func TestMatrizBinariosReaisPublicados(t *testing.T) {
 		}{caminho: p, apiEsp: b.apiEsp, aceito: b.aceito})
 	}
 
-	banco := pgteste.Novo(t)
-	srvURL := apiteste.Servidor(t, banco)
+	// Compila o binário atual (v14) para os testes de troca real de servidor.
+	binV14 := filepath.Join(t.TempDir(), "orq-v14")
+	if out, err := exec.Command("go", "build", "-o", binV14, "github.com/BasisTI/orq/cmd/orq").CombinedOutput(); err != nil {
+		t.Fatalf("compilar orq-v14: %v (%s)", err, string(out))
+	}
 
 	for _, b := range ativos {
-		stateDir := t.TempDir()
-		rodarBin := func(args ...string) (string, error) {
-			cmd := exec.Command(b.caminho, append([]string{"--output", "json"}, args...)...)
-			cmd.Env = append(os.Environ(),
-				api.VarServidor+"="+srvURL,
-				"ORQ_STATE_DIR="+stateDir,
-			)
-			out, err := cmd.CombinedOutput()
-			return string(out), err
-		}
+		b := b
+		t.Run(fmt.Sprintf("bin_v%d", b.apiEsp), func(t *testing.T) {
+			ctx := context.Background()
+			banco := pgteste.Novo(t)
+			prov := oidcfalso.Novo(t)
+			addr, _ := portaLivreLoopback(t)
+			baseURL := "http://" + addr
 
-		// Consulta de versão do binário sempre funciona.
-		if out, err := rodarBin("version"); err != nil {
-			t.Fatalf("bin v%d version falhou: %v (%s)", b.apiEsp, err, out)
-		}
-		out, err := rodarBin("coord", "list")
-		if b.aceito {
+			// Cria usuário e token de máquina no Postgres (usando o servidor v14 primeiro apenas se v9,
+			// ou abrindo com o servidor histórico para v10/v13!).
+			iniciarServidor := func(bin string) *exec.Cmd {
+				cmd := exec.Command(bin, "servidor", "--escuta", addr)
+				cmd.Env = append(os.Environ(),
+					central.VarBanco+"="+banco,
+					"ORQ_OIDC_EMISSOR="+prov.Emissor(),
+					"ORQ_OIDC_CLIENT_ID="+oidcfalso.ClientID,
+					"ORQ_OIDC_CLIENT_SEGREDO="+oidcfalso.Segredo,
+					"ORQ_URL_PUBLICA="+baseURL,
+					"ORQ_HEARTBEAT=1s",
+					"ORQ_OFFLINE_APOS=10s",
+				)
+				if err := cmd.Start(); err != nil {
+					t.Fatalf("start %s servidor: %v", bin, err)
+				}
+				esperarHTTP(t, baseURL+"/api/v1/saude", 15*time.Second)
+				return cmd
+			}
+
+			if !b.aceito {
+				// Binário v9 contra servidor v14 real: CLI e partida do daemon recusados com cliente_desatualizado.
+				srvV14 := iniciarServidor(binV14)
+				t.Cleanup(func() { pararProcesso(srvV14) })
+
+				st, err := central.Open(ctx, banco)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = st.Close() })
+				ana, err := st.GarantirUsuario(ctx, "ana", "Ana")
+				if err != nil {
+					t.Fatal(err)
+				}
+				tok, err := st.GerarTokenMaquina(central.ComUsuario(ctx, ana), ana.ID, "tok-v9")
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				stateDir := t.TempDir()
+				out, err := exec.Command(b.caminho, "--output", "json", "coord", "list").CombinedOutput()
+				_ = out
+				cmdCLI := exec.Command(b.caminho, "--output", "json", "coord", "list")
+				cmdCLI.Env = append(os.Environ(), api.VarServidor+"="+baseURL, "ORQ_TOKEN_MAQUINA="+tok.Token, "ORQ_STATE_DIR="+stateDir)
+				outCLI, errCLI := cmdCLI.CombinedOutput()
+				if errCLI == nil || !strings.Contains(string(outCLI), "cliente_desatualizado") {
+					t.Fatalf("bin v9 CLI esperava cliente_desatualizado, err=%v out=%s", errCLI, string(outCLI))
+				}
+
+				// Partida do daemon v9 falha com cliente_desatualizado sem ficar viva.
+				cmdDaemon := exec.Command(b.caminho, "daemon", "--tick", "200ms")
+				cmdDaemon.Env = append(os.Environ(), api.VarServidor+"="+baseURL, "ORQ_TOKEN_MAQUINA="+tok.Token, "ORQ_STATE_DIR="+stateDir)
+				outD, errD := cmdDaemon.CombinedOutput()
+				if errD == nil || !strings.Contains(string(outD), "cliente_desatualizado") {
+					t.Fatalf("bin v9 daemon esperava cliente_desatualizado, err=%v out=%s", errD, string(outD))
+				}
+				return
+			}
+
+			// v10 e v13: troca REAL de processo servidor (histórico -> v14) sobre o mesmo Postgres,
+			// mantendo o processo real do daemon histórico vivo e entregando aviso de pendência ao Herdr falso!
+			srvOrig := iniciarServidor(b.caminho)
+			pararOrig := func() { pararProcesso(srvOrig) }
+			t.Cleanup(pararOrig)
+
+			// Gera usuário e token diretamente no banco já migrado pelo servidor histórico (usando schema da store).
+			// Como a store v14 migraria o banco ao abrir, usamos um SQL direto ou subimos após criar o token via SQL!
+			// Ainda mais limpo: o servidor histórico já criou as tabelas usuario e token_maquina (migration 0015).
+			// Para evitar migrar antes da hora, abrimos uma conexão simples ou geramos token via CLI?
+			// Não precisamos: podemos abrir com central.Opcoes? Mais simples: criamos o token com st.GerarTokenMaquina
+			// só depois? Não, precisamos do token antes! Podemos usar o próprio `st` com `api`? Não, o `apiteste`
+			// usa `st` v14. Vamos verificar: migration 0028 tem `leitor-minimo 17` e `escritor-minimo 19`, então
+			// se o banco já tiver schema 28 o servidor histórico (schema 24 ou 27) lê e escreve nele!
+			// Porém, para testar a migração real schema 24/27 -> 28, inserimos o token via binário v14 só depois?
+			// Melhor: usar `oidcfalso` com token OIDC válido de `prov.Acesso(...)`? O daemon usa ORQ_TOKEN_MAQUINA,
+			// e o servidor aceita Bearer OIDC! Vamos usar `ORQ_TOKEN_MAQUINA`? Não, `credencial` só envia o valor
+			// de `ORQ_TOKEN_MAQUINA` como `Authorization: Bearer <valor>`, que o servidor valida como OIDC se não
+			// começar com `orq_m_`! Testemos: `prov.Acesso` funciona direto em v10, v13 e v14 sem tocar no banco!
+			tokOIDC := prov.Acesso(oidcfalso.Usuario{ID: "ana", Nome: "Ana"})
+
+			hg := novoHerdrGrade(t)
+			est := hg.estado()
+			est.Panes["w1:p1"] = &paneFalso{Rotulo: "coord-bin", Nome: "coord-bin", Status: "idle", Fixo: true}
+			hg.salvar(est)
+
+			stateDir := t.TempDir()
+			rodar := func(bin string, args ...string) (string, error) {
+				cmd := exec.Command(bin, append([]string{"--output", "json"}, args...)...)
+				cmd.Env = append(os.Environ(),
+					api.VarServidor+"="+baseURL,
+					"ORQ_TOKEN_MAQUINA="+tokOIDC,
+					"ORQ_STATE_DIR="+stateDir,
+					"ORQ_HERDR_BIN="+hg.env["ORQ_HERDR_BIN"],
+					"HERDR_BIN_PATH="+hg.env["ORQ_HERDR_BIN"],
+					"HOME="+hg.env["HOME"],
+				)
+				out, err := cmd.CombinedOutput()
+				return string(out), err
+			}
+
+			// Sobe o processo REAL do daemon histórico!
+			logPath := filepath.Join(t.TempDir(), "daemon.log")
+			logFile, err := os.Create(logPath)
 			if err != nil {
-				t.Fatalf("bin v%d deveria ser aceito pelo servidor v%d: %v (%s)", b.apiEsp, api.Versao, err, out)
+				t.Fatal(err)
 			}
-			// Escrita real: registrar coordenador, criar onda, reservar/liberar e abrir/responder pendência.
-			nome := "coord-bin-v" + strconv.Itoa(b.apiEsp)
-			if out, err := rodarBin("coord", "registrar", nome, "--projeto", "orq", "--pane", "w9:p"+strconv.Itoa(b.apiEsp)); err != nil {
-				t.Fatalf("bin v%d coord registrar falhou: %v (%s)", b.apiEsp, err, out)
+			t.Cleanup(func() { _ = logFile.Close() })
+			cmdDaemon := exec.Command(b.caminho, "daemon", "--tick", "200ms", "--intervalo-remoto", "10s")
+			cmdDaemon.Stdout = logFile
+			cmdDaemon.Stderr = logFile
+			cmdDaemon.Env = append(os.Environ(),
+				api.VarServidor+"="+baseURL,
+				"ORQ_TOKEN_MAQUINA="+tokOIDC,
+				"ORQ_STATE_DIR="+stateDir,
+				"ORQ_HERDR_BIN="+hg.env["ORQ_HERDR_BIN"],
+				"HERDR_BIN_PATH="+hg.env["ORQ_HERDR_BIN"],
+				"HOME="+hg.env["HOME"],
+			)
+			if err := cmdDaemon.Start(); err != nil {
+				t.Fatalf("start daemon v%d: %v", b.apiEsp, err)
 			}
-			ref := strconv.Itoa(500 + b.apiEsp)
-			if out, err := rodarBin("--coord", nome, "onda", "criar", "Onda bin v"+strconv.Itoa(b.apiEsp), "--nome", "onda-v"+strconv.Itoa(b.apiEsp), "--us", ref); err != nil {
-				t.Fatalf("bin v%d onda criar falhou: %v (%s)", b.apiEsp, err, out)
+			t.Cleanup(func() { pararProcesso(cmdDaemon) })
+
+			// Aguarda a máquina aparecer registrada via heartbeat do daemon histórico.
+			prazoMaq := time.Now().Add(10 * time.Second)
+			for time.Now().Before(prazoMaq) {
+				outM, errM := rodar(b.caminho, "maquina", "listar")
+				if errM == nil && strings.Contains(outM, `"online": true`) {
+					break
+				}
+				time.Sleep(150 * time.Millisecond)
 			}
-			if out, err := rodarBin("--coord", nome, "pend", "add", "orq/"+ref, "--tipo", "duvida", "Teste compat v"+strconv.Itoa(b.apiEsp)); err != nil {
-				t.Fatalf("bin v%d pend add falhou: %v (%s)", b.apiEsp, err, out)
+
+			// Cria coordenador, onda, reserva e pendência usando a CLI histórica contra o servidor histórico!
+			nomeCoord := fmt.Sprintf("coord-v%d", b.apiEsp)
+			if out, err := rodar(b.caminho, "coord", "registrar", nomeCoord, "--projeto", "orq", "--pane", "w1:p1"); err != nil {
+				t.Fatalf("v%d coord registrar: %v (%s)", b.apiEsp, err, out)
 			}
-			if out, err := rodarBin("maquina", "listar"); err != nil {
-				t.Fatalf("bin v%d maquina listar falhou: %v (%s)", b.apiEsp, err, out)
+			ondaOut, err := rodar(b.caminho, "--coord", nomeCoord, "onda", "criar", fmt.Sprintf("Onda v%d", b.apiEsp), "--nome", fmt.Sprintf("onda-v%d", b.apiEsp), "--us", "151")
+			if err != nil {
+				t.Fatalf("v%d onda criar: %v (%s)", b.apiEsp, err, ondaOut)
 			}
-		} else {
-			if err == nil || !strings.Contains(out, "cliente_desatualizado") {
-				t.Fatalf("bin v%d deveria falhar com cliente_desatualizado, err=%v out=%s", b.apiEsp, err, out)
+			var ondaResp struct {
+				ID int64 `json:"id"`
 			}
-		}
+			if err := json.Unmarshal([]byte(ondaOut), &ondaResp); err != nil || ondaResp.ID == 0 {
+				t.Fatalf("v%d parse onda: %v (%s)", b.apiEsp, err, ondaOut)
+			}
+			if out, err := rodar(b.caminho, "--coord", nomeCoord, "reserva", "criar", strconv.FormatInt(ondaResp.ID, 10), "--us", "orq/151", "--classe", "executor", "--dono", nomeCoord, "--chave", fmt.Sprintf("rsv-v%d", b.apiEsp)); err != nil {
+				t.Fatalf("v%d reserva criar: %v (%s)", b.apiEsp, err, out)
+			}
+			if out, err := rodar(b.caminho, "--coord", nomeCoord, "pend", "add", "orq/151", "--tipo", "decisao", "Confirmar na virada?"); err != nil {
+				t.Fatalf("v%d pend add: %v (%s)", b.apiEsp, err, out)
+			}
+
+			// TROCA REAL DO SERVIDOR: para o servidor histórico (enquanto daemon histórico segue vivo!)
+			// e sobe o servidor v14 real na mesma porta e mesmo Postgres (aplicando migration 0028).
+			pararOrig()
+			srvV14 := iniciarServidor(binV14)
+			t.Cleanup(func() { pararProcesso(srvV14) })
+
+			// Responde à pendência como a Central Web (PorWeb) contra o processo real orq-v14 servidor!
+			cliV14Resp, err := api.Novo(baseURL, api.Opcoes{Credencial: credencialFixa(tokOIDC), Prazo: 5 * time.Second})
+			if err != nil {
+				t.Fatalf("api.Novo v14: %v", err)
+			}
+			t.Cleanup(func() { _ = cliV14Resp.Close() })
+			if _, err := cliV14Resp.ResponderPendencia(ctx, nil, refs.Pend{US: refs.US{Projeto: "orq", Ref: 151}, Numero: 1}, central.Resposta{Texto: "Aprovado na virada"}); err != nil {
+				t.Fatalf("v14 ResponderPendencia: %v", err)
+			}
+
+			// Aguarda o daemon histórico VIVO reconectar ao servidor v14 e entregar a resposta ao Herdr falso!
+			prazoPrompt := time.Now().Add(15 * time.Second)
+			var entregue bool
+			for time.Now().Before(prazoPrompt) {
+				ps := hg.estado().Panes["w1:p1"].Prompts
+				for _, txt := range ps {
+					if strings.Contains(txt, "TG-151 pendência P1 respondida") && strings.Contains(txt, "orq/151#P1") {
+						entregue = true
+						break
+					}
+				}
+				if entregue {
+					break
+				}
+				time.Sleep(150 * time.Millisecond)
+			}
+			if !entregue {
+				logBytes, _ := os.ReadFile(logPath)
+				t.Fatalf("daemon v%d vivo não entregou resposta após troca de servidor para v14\nprompts=%+v\ndaemon.log:\n%s",
+					b.apiEsp, hg.estado().Panes["w1:p1"].Prompts, string(logBytes))
+			}
+
+			// Aguarda mais 2 ticks para comprovar ausência de duplicação da resposta!
+			time.Sleep(500 * time.Millisecond)
+			var nResp int
+			for _, txt := range hg.estado().Panes["w1:p1"].Prompts {
+				if strings.Contains(txt, "TG-151 pendência P1 respondida") {
+					nResp++
+				}
+			}
+			if nResp != 1 {
+				t.Fatalf("daemon v%d duplicou aviso da resposta: %d ocorrências (%+v)", b.apiEsp, nResp, hg.estado().Panes["w1:p1"].Prompts)
+			}
+
+			// Confere na v14 que a máquina do daemon histórico aparece online com aviso de atualização recomendada!
+			outMaq, err := rodar(binV14, "maquina", "listar")
+			if err != nil || !strings.Contains(outMaq, `"online": true`) || !strings.Contains(outMaq, `"atualizacao_recomendada"`) {
+				t.Fatalf("maquina listar v14 após virada de daemon v%d inesperado: err=%v out=%s", b.apiEsp, err, outMaq)
+			}
+		})
 	}
 }
+
+type credencialFixa string
+
+func (c credencialFixa) Token(context.Context, string) (string, error) { return string(c), nil }
+
+var _ = errors.New

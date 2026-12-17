@@ -29,6 +29,9 @@ type Opcoes struct {
 	Transporte http.RoundTripper
 	// Prazo de uma chamada; zero usa 45 s (acima da espera pela trava de escrita no servidor).
 	Prazo time.Duration
+	// Componente identifica quem fala ("daemon" ou "cli") via X-Orq-Componente para diagnóstico
+	// isolado por componente na Central (US #151).
+	Componente string
 	// AoAvisarAPI é chamado quando o servidor devolve cabeçalhos de aviso antecipado de fim de
 	// suporte da versão de API deste cliente; nunca altera stdout nem o resultado da chamada.
 	AoAvisarAPI func(AvisoAPI)
@@ -44,6 +47,7 @@ type Cliente struct {
 	maquina     central.MaquinaLocal
 	prazo       time.Duration
 	http        *http.Client
+	componente  string
 	aoAvisarAPI func(AvisoAPI)
 }
 
@@ -63,7 +67,7 @@ func Novo(endereco string, o Opcoes) (*Cliente, error) {
 	if endereco == "" {
 		return nil, urlInvalida(VarServidor + " não está definida")
 	}
-	c := &Cliente{endereco: endereco, credencial: o.Credencial, maquina: o.Maquina, prazo: o.Prazo, aoAvisarAPI: o.AoAvisarAPI}
+	c := &Cliente{endereco: endereco, credencial: o.Credencial, maquina: o.Maquina, prazo: o.Prazo, componente: o.Componente, aoAvisarAPI: o.AoAvisarAPI}
 	if c.prazo <= 0 {
 		c.prazo = prazoPadrao
 	}
@@ -274,6 +278,9 @@ func (c *Cliente) enviarCom(ctx context.Context, rota string, corpo any, escrita
 	r.GetBody = nil
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set(CabecalhoVersao, strconv.Itoa(Versao))
+	if c.componente != "" {
+		r.Header.Set(CabecalhoComponente, c.componente)
+	}
 	apresentar(r, c.maquina)
 	autorizar(r, token)
 	res, err := c.http.Do(r)
