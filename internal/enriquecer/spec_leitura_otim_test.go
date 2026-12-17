@@ -579,3 +579,264 @@ func TestR14FalhaDeValidacaoIsoladaDaAtual(t *testing.T) {
 	}
 	_ = pV
 }
+
+// Regressão Sério 1: 401 na primeira de duas validações pendentes suspende gh uma vez,
+// interrompe imediatamente as demais consultas de gh e mantém outra ferramenta (glab) ativa.
+func TestR2RegressaoAuthSuspendeImediatamenteEOutraFerramentaSegue(t *testing.T) {
+	ctx := context.Background()
+	c, co, u := cenarioLeitura(t)
+	shaV := "aaaaaaaa11111111"
+	shaW := "cccccccc33333333"
+	cabecaGH(c.falsos, shaCabeca)
+	sp, ep := arquivosSpec("atual")
+	arvoreGH(c.falsos, shaCabeca, sp, ep)
+	svc := &LeituraSpecs{E: c.e}
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.st.AbrirValidacao(ctx, &co, u, shaV, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.st.AbrirValidacao(ctx, &co, u, shaW, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Segunda US no GitLab (outra ferramenta) deve continuar sendo lida normalmente.
+	u2 := refs.US{Projeto: "orq", Ref: 71}
+	mrGL := "https://gitlab.basis.com.br/basis/orq/-/merge_requests/71"
+	proj := url.QueryEscape("basis/orq")
+	if _, err := c.st.AdicionarUS(ctx, &co, 1, central.NovaAdicao{US: []refs.US{u2}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.st.RegistrarSpec(ctx, &co, u2, pastaSpec, mrGL, false); err != nil {
+		t.Fatal(err)
+	}
+	c.responder("glab", js(map[string]any{"state": "opened", "sha": shaAprov, "source_branch": "tg-71", "target_branch": "main", "web_url": mrGL}), false,
+		"api", "--hostname", "gitlab.basis.com.br", "projects/"+proj+"/merge_requests/71")
+	c.responder("glab", js([]map[string]any{{"id": "t-p", "path": pastaSpec, "type": "tree", "mode": "040000"}}), false,
+		"api", "--hostname", "gitlab.basis.com.br", "projects/"+proj+"/repository/tree?path="+url.QueryEscape(epicoSpec)+"&ref="+shaAprov+"&per_page=100&page=1")
+	c.responder("glab", js([]map[string]any{{"id": "b-s", "path": pastaSpec + "/spec.md", "type": "blob", "mode": "100644"}}), false,
+		"api", "--hostname", "gitlab.basis.com.br", "projects/"+proj+"/repository/tree?path="+url.QueryEscape(pastaSpec)+"&ref="+shaAprov+"&per_page=100&page=1")
+	c.responder("glab", "spec gl ok", false, "api", "--hostname", "gitlab.basis.com.br", "projects/"+proj+"/repository/blobs/b-s/raw")
+
+	c.responder("gh", "HTTP 401 Unauthorized", true, "api", "repos/BasisTI/orq/git/trees/"+shaV)
+	c.chamadas("gh")
+	c.chamadas("glab")
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	chGH := c.chamadas("gh")
+	for _, ch := range chGH {
+		if strings.Contains(strings.Join(ch, " "), shaW) {
+			t.Fatalf("consultou validação W depois de 401 em V: %v", chGH)
+		}
+	}
+	if len(chGH) != 1 {
+		t.Fatalf("esperava exatamente 1 chamada gh (a de V que deu 401), veio %v", chGH)
+	}
+	if sus, err := c.st.Suspensoes(ctx); err != nil || sus["gh"].Codigo != ErrAutenticacao {
+		t.Fatalf("gh devia estar suspenso: %+v, %v", sus, err)
+	}
+	if sc2, err := c.st.LerSpecCache(ctx, u2, ""); err != nil || sc2.Versao == nil || sc2.Versao.Arquivos[0].Conteudo != "spec gl ok" {
+		t.Fatalf("glab devia continuar funcionando após suspensão de gh: %+v, %v", sc2, err)
+	}
+}
+
+// Regressão Sério 2: MR descoberta como mesclada localmente (enquanto Store ainda indica
+// Mesclada=false) respeita 300 s antes de consultar a branch alvo novamente, mantendo validações independentes.
+func TestR2RegressaoMescladaDescobertaLocalmenteRespeita300s(t *testing.T) {
+	ctx := context.Background()
+	c, co, u := cenarioLeitura(t)
+	svc := &LeituraSpecs{E: c.e}
+	// Store ainda com Mesclada=false, mas a forja já responde merged=true.
+	c.responder("gh", js(map[string]any{"state": "closed", "merged": true, "head": map[string]any{"sha": shaCabeca, "ref": "tg-59"}, "base": map[string]any{"ref": "main"}}), false, "api", apiPR)
+	c.responder("gh", js(map[string]any{"commit": map[string]any{"sha": shaAprov}}), false, "api", "repos/BasisTI/orq/branches/main")
+	sp, ep := arquivosSpec("mesclada local")
+	arvoreGHComIDs(c.falsos, shaAprov, "ep1", "p1", "i1", sp, ep, "m1")
+
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ops := contarOperacoesGH(c.chamadas("gh"))
+	if ops["mr"] != 1 || ops["branch"] != 1 {
+		t.Fatalf("t=0 esperava mr=1 branch=1, veio %v", ops)
+	}
+
+	// Em t+15 s e t+299 s: 0 chamadas a branches/main.
+	for _, dt := range []time.Duration{15 * time.Second, 284 * time.Second} {
+		c.rel.passar(dt)
+		if err := svc.Ciclo(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if ch := c.chamadas("gh"); len(ch) != 0 {
+			t.Fatalf("antes de 300 s esperava 0 chamadas ao alvo, veio %v", ch)
+		}
+	}
+
+	// Validação aberta ainda é lida independentemente antes de 300 s (sem consultar branches/main).
+	shaVal := "9999999999999999"
+	if _, err := c.st.AbrirValidacao(ctx, &co, u, shaVal, ""); err != nil {
+		t.Fatal(err)
+	}
+	spVal, epVal := arquivosSpec("val independente")
+	arvoreGH(c.falsos, shaVal, spVal, epVal)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ops = contarOperacoesGH(c.chamadas("gh"))
+	if ops["branch"] != 0 || ops["blob"] == 0 {
+		t.Fatalf("validação devia ser lida sem consultar branch alvo: %v", ops)
+	}
+
+	// Aos 300 s: volta a consultar branches/main (sem chamar api/pulls).
+	c.rel.passar(time.Second)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ops = contarOperacoesGH(c.chamadas("gh"))
+	if ops["mr"] != 0 || ops["branch"] != 1 {
+		t.Fatalf("aos 300 s esperava mr=0 branch=1, veio %v", ops)
+	}
+}
+
+// Regressão Sério 3: fechamento memorizado localmente é invalidado tanto quando a spec sai e volta
+// à fila quanto quando outro processo grava reabertura em FonteMR entre dois ciclos.
+func TestR2RegressaoFechamentoInvalidadoPorReaberturaExterna(t *testing.T) {
+	ctx := context.Background()
+	c, _, u := cenarioLeitura(t)
+	svc := &LeituraSpecs{E: c.e}
+
+	// Subcaso A: fechamento local -> Store retira da fila -> reabertura externa volta à fila.
+	c.responder("gh", js(map[string]any{"state": "closed", "merged": false, "head": map[string]any{"sha": shaCabeca, "ref": "tg-59"}, "base": map[string]any{"ref": "main"}}), false, "api", apiPR)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c.chamadas("gh")
+	// Outro processo grava fechada na Central; fila fica vazia.
+	if err := c.st.GravarMR(ctx, prSpec, central.ValorMR{Estado: "fechada"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ch := c.chamadas("gh"); len(ch) != 0 {
+		t.Fatalf("fora da fila esperava 0 chamadas, veio %v", ch)
+	}
+	// Outro processo grava reabertura na Central; spec volta à fila.
+	c.rel.passar(10 * time.Second)
+	if err := c.st.GravarMR(ctx, prSpec, central.ValorMR{Estado: "aberta"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	cabecaGH(c.falsos, shaCabeca)
+	sp, ep := arquivosSpec("reaberta via fila")
+	arvoreGH(c.falsos, shaCabeca, sp, ep)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if sc, err := c.st.LerSpecCache(ctx, u, ""); err != nil || sc.Versao == nil || sc.Versao.Arquivos[0].Conteudo != "reaberta via fila" {
+		t.Fatalf("retorno à fila após reabertura devia retomar leitura: %+v, %v", sc, err)
+	}
+
+	// Subcaso B: fechamento local e reabertura externa entre dois ciclos (sem sair da fila).
+	c.rel.passar(time.Minute)
+	c.responder("gh", js(map[string]any{"state": "closed", "merged": false, "head": map[string]any{"sha": shaCabeca, "ref": "tg-59"}, "base": map[string]any{"ref": "main"}}), false, "api", apiPR)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c.chamadas("gh")
+	// Sem evidência posterior, mantém silêncio mesmo após 1 hora.
+	c.rel.passar(time.Hour)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ch := c.chamadas("gh"); len(ch) != 0 {
+		t.Fatalf("sem evidência posterior esperava silêncio, veio %v", ch)
+	}
+	// Outro processo atualiza FonteMR para aberta com timestamp posterior.
+	c.rel.passar(5 * time.Second)
+	if err := c.st.GravarMR(ctx, prSpec, central.ValorMR{Estado: "aberta"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	cabecaGH(c.falsos, shaRebased)
+	sp2, ep2 := arquivosSpec("reaberta entre ciclos")
+	arvoreGH(c.falsos, shaRebased, sp2, ep2)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if sc, err := c.st.LerSpecCache(ctx, u, ""); err != nil || sc.Versao == nil || sc.Versao.SHA != shaRebased || sc.Versao.Arquivos[0].Conteudo != "reaberta entre ciclos" {
+		t.Fatalf("reabertura entre ciclos devia invalidar fechamento local: %+v, %v", sc, err)
+	}
+}
+
+// Regressão Sério 4: quando a cabeça B coincide com uma validação aberta e falha (HTTP 502 ou erro
+// de banco), B é tentado uma única vez no ciclo, compartilha backoff de 60 s e não bloqueia C.
+func TestR2RegressaoSHACoincidenteFalhaSemDuplicar(t *testing.T) {
+	ctx := context.Background()
+	c, co, u := cenarioLeitura(t)
+	shaA := shaCabeca
+	shaB := "eeeeeeee55555555"
+	shaC := "ffffffff66666666"
+	svc := &LeituraSpecs{E: c.e}
+
+	// Lê versão inicial A.
+	cabecaGH(c.falsos, shaA)
+	spA, epA := arquivosSpec("versao A")
+	arvoreGH(c.falsos, shaA, spA, epA)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Abre validação coincidente em B e outra validação distinta em C.
+	if _, err := c.st.AbrirValidacao(ctx, &co, u, shaB, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.st.AbrirValidacao(ctx, &co, u, shaC, ""); err != nil {
+		t.Fatal(err)
+	}
+	c.rel.passar(time.Minute)
+	cabecaGH(c.falsos, shaB)
+	c.responder("gh", "HTTP 502 Bad Gateway", true, "api", "repos/BasisTI/orq/git/trees/"+shaB)
+	spC, epC := arquivosSpec("validacao C")
+	arvoreGH(c.falsos, shaC, spC, epC)
+
+	c.chamadas("gh")
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	chamadasB := 0
+	for _, ch := range c.chamadas("gh") {
+		if strings.Contains(strings.Join(ch, " "), shaB) {
+			chamadasB++
+		}
+	}
+	if chamadasB != 1 {
+		t.Fatalf("esperava exatamente 1 tentativa de árvore para B, veio %d", chamadasB)
+	}
+	// A preservado em spec_leitura com erro da atual; C lida normalmente no mesmo ciclo.
+	if scA, err := c.st.LerSpecCache(ctx, u, ""); err != nil || scA.Versao == nil || scA.Versao.SHA != shaA || scA.Leitura.Erro == nil {
+		t.Fatalf("A devia estar preservado com erro na atual: %+v, %v", scA, err)
+	}
+	if scC, err := c.st.LerSpecCache(ctx, u, shaC); err != nil || scC.Versao == nil || scC.Versao.Arquivos[0].Conteudo != "validacao C" {
+		t.Fatalf("validação C devia ter sido lida no mesmo ciclo: %+v, %v", scC, err)
+	}
+
+	// Em t+15 s (< 60 s): backoff compartilhado -> 0 chamadas para B.
+	c.rel.passar(15 * time.Second)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ch := c.chamadas("gh"); len(ch) != 0 {
+		t.Fatalf("em t+15 s esperava 0 chamadas para B em backoff, veio %v", ch)
+	}
+
+	// Em t+60 s: tenta B novamente e recupera.
+	c.rel.passar(45 * time.Second)
+	spB, epB := arquivosSpec("versao B recuperada")
+	arvoreGH(c.falsos, shaB, spB, epB)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if scB, err := c.st.LerSpecCache(ctx, u, ""); err != nil || scB.Versao == nil || scB.Versao.SHA != shaB || scB.Leitura.Erro != nil {
+		t.Fatalf("B devia ter recuperado aos 60 s: %+v, %v", scB, err)
+	}
+}

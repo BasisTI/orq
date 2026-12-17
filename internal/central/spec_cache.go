@@ -220,7 +220,7 @@ func (s *Store) SpecsParaLer(ctx context.Context) ([]SpecParaLer, error) {
 			if congelada {
 				continue
 			}
-			item := SpecParaLer{US: u, Caminho: sp.Caminho, MRURL: sp.MRURL, Mesclada: sp.Estado == SpecMesclada, Versoes: map[string]bool{}}
+			item := SpecParaLer{US: u, Caminho: sp.Caminho, MRURL: sp.MRURL, Mesclada: sp.Estado == SpecMesclada || mrEstado == "mesclada", Versoes: map[string]bool{}}
 			if item.Validacoes, err = validacoesAbertas(ctx, tx, u.Projeto, u.Ref); err != nil {
 				return err
 			}

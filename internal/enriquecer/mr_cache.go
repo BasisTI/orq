@@ -126,6 +126,29 @@ func podarCacheDetalheMR(entradas map[string]entradaDetalheMR) {
 	}
 }
 
+// fechadaMR informa se a URL tem fechamento memorizado no cache local e quando ele foi observado.
+func (e *Enriquecedor) fechadaMR(rawURL string) (time.Time, bool) {
+	chave := normalizarURLMR(rawURL)
+	e.cacheMR.mu.Lock()
+	defer e.cacheMR.mu.Unlock()
+	ent, ok := e.cacheMR.entradas[chave]
+	if !ok || ent.detalhe.Estado != "fechada" {
+		return time.Time{}, false
+	}
+	return ent.lidoEm, true
+}
+
+// invalidarFechadaMR descarta o fechamento memorizado localmente para a URL (quando a spec sai da
+// fila ou quando outra evidência posterior em FonteMR confirma reabertura).
+func (e *Enriquecedor) invalidarFechadaMR(rawURL string) {
+	chave := normalizarURLMR(rawURL)
+	e.cacheMR.mu.Lock()
+	defer e.cacheMR.mu.Unlock()
+	if ent, ok := e.cacheMR.entradas[chave]; ok && ent.detalhe.Estado == "fechada" {
+		delete(e.cacheMR.entradas, chave)
+	}
+}
+
 // consultarMR usa o detalhe compartilhado em memória para montar ValorMR sem duplicar
 // ConsultarMRDetalhe com o ciclo de leitura das specs, mantendo intactas a consulta de situação
 // (pipeline/aprovação) e a política do enriquecedor de MR.

@@ -285,4 +285,11 @@ func TestSpecsParaLerFallbackCacheMRFechada(t *testing.T) {
 	if ls, err := s.SpecsParaLer(ctx); err != nil || len(ls) != 0 {
 		t.Fatalf("fechada no cache de MR devia excluir da fila: %+v, %v", ls, err)
 	}
+	// Quando apenas o cache de MR conhece o merge, SpecsParaLer propaga Mesclada=true.
+	if err := s.GravarCache(ctx, FonteMR, mrSpec, ValorMR{Estado: "mesclada"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ls, err := s.SpecsParaLer(ctx); err != nil || len(ls) != 1 || !ls[0].Mesclada {
+		t.Fatalf("mesclada no cache de MR devia propagar Mesclada=true: %+v, %v", ls, err)
+	}
 }
