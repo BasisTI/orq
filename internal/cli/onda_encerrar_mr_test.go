@@ -647,3 +647,246 @@ func TestPapeisEncerrarEAtualizarUSNaoChamamForja(t *testing.T) {
 		t.Fatalf("gerente disparou forja em onda alheia: %v", got)
 	}
 }
+
+// R3.2 (regressão Sério 1 R2): suspensão de C por 401 em B não impede aplicar o estado confirmado
+// de A (fechada, pronta ou mesclada, inclusive em forjas distintas) a vínculo tardio em outra US,
+// e C suspensa com cache antigo de outra onda não é preenchida com o cache antigo.
+func TestOndaEncerrarSuspensaoNaoBloqueiaReconciliacaoDeOutraURL(t *testing.T) {
+	casos := []struct {
+		nome     string
+		estadoA  string
+		respA    string
+		glabA    bool
+		comC     bool
+		cacheAnt bool
+	}{
+		{nome: "fechada_sem_C", estadoA: "fechada", respA: `{"state":"closed","draft":false,"merged":false,"mergeable_state":"unknown"}`},
+		{nome: "fechada_com_C_suspensa", estadoA: "fechada", respA: `{"state":"closed","draft":false,"merged":false,"mergeable_state":"unknown"}`, comC: true},
+		{nome: "pronta_com_C_cache_antigo", estadoA: "pronta", respA: `{"state":"open","draft":false,"merged":false,"mergeable_state":"clean"}`, comC: true, cacheAnt: true},
+		{nome: "mesclada_forjas_distintas", estadoA: "mesclada", respA: `{"state":"merged","draft":false,"detailed_merge_status":"not_open","merged_at":"2026-12-17T10:00:00Z"}`, glabA: true, comC: true, cacheAnt: true},
+	}
+	for _, tc := range casos {
+		t.Run(tc.nome, func(t *testing.T) {
+			env := ambiente(t)
+			ff := novasForjasFalsas(t, env)
+			ok(t, env, "coord", "registrar", "a", "--projeto", "orq")
+
+			const (
+				prB = "https://github.com/BasisTI/orq/pull/50"
+				prC = "https://github.com/BasisTI/orq/pull/51"
+			)
+			prA := "https://github.com/BasisTI/orq/pull/49"
+			if tc.glabA {
+				prA = "https://gitlab.basis.com.br/basis/app/-/merge_requests/49"
+			}
+
+			// Se cacheAnt, cria uma onda anterior com prC "pronta" no cache e a encerra.
+			if tc.cacheAnt {
+				ok(t, env, "onda", "criar", "ant", "--nome", "ant", "--us", "99")
+				ok(t, env, "mr", "add", "99", prC)
+				ff.responder("gh", `{"state":"open","draft":false,"merged":false,"mergeable_state":"clean"}`, false, "api", "repos/BasisTI/orq/pulls/51")
+				ff.responder("gh", `{"statusCheckRollup":[],"reviewDecision":"APPROVED"}`, false, "pr", "view", "51", "-R", "BasisTI/orq", "--json", "statusCheckRollup,reviewDecision")
+				ok(t, env, "onda", "encerrar", "1")
+				ff.chamadas("gh")
+			}
+
+			ondaID := "1"
+			if tc.cacheAnt {
+				ondaID = "2"
+			}
+			ok(t, env, "onda", "criar", "o", "--nome", "o", "--us", "61,62")
+			ok(t, env, "mr", "add", "61", prA)
+			ok(t, env, "mr", "add", "61", prB)
+			if tc.comC {
+				ok(t, env, "mr", "add", "61", prC)
+			}
+
+			if tc.glabA {
+				ff.responder("glab", tc.respA, false, "api", "--hostname", "gitlab.basis.com.br", "projects/basis%2Fapp/merge_requests/49")
+			} else {
+				ff.responder("gh", tc.respA, false, "api", "repos/BasisTI/orq/pulls/49")
+				if tc.estadoA == "pronta" {
+					ff.responder("gh", `{"statusCheckRollup":[],"reviewDecision":"APPROVED"}`, false, "pr", "view", "49", "-R", "BasisTI/orq", "--json", "statusCheckRollup,reviewDecision")
+				}
+			}
+			ff.responder("gh", "HTTP 401: Bad credentials", true, "api", "repos/BasisTI/orq/pulls/50")
+
+			entrou := filepath.Join(t.TempDir(), "entrou")
+			liberar := filepath.Join(t.TempDir(), "liberar")
+			defer func() { _ = os.WriteFile(liberar, []byte("ok"), 0o644) }()
+			hookPath := filepath.Join(ff.dir, "resp", "gh", chaveForja("api", "repos/BasisTI/orq/pulls/50")+".hook")
+			if err := os.WriteFile(hookPath, []byte(": > '"+entrou+"'\nwhile [ ! -f '"+liberar+"' ]; do sleep 0.01; done\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			done := make(chan resultado, 1)
+			go func() {
+				done <- rodar(t, env, "onda", "encerrar", ondaID)
+			}()
+
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				if _, err := os.Stat(entrou); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("timeout esperando hook de prB")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			ok(t, env, "mr", "add", "62", prA)
+			if err := os.WriteFile(liberar, []byte("ok"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			var res resultado
+			select {
+			case res = <-done:
+			case <-time.After(15 * time.Second):
+				t.Fatal("timeout aguardando onda encerrar")
+			}
+			if res.code != 0 {
+				t.Fatalf("onda encerrar falhou: exit %d\n%s", res.code, res.err)
+			}
+
+			var oVer central.Onda
+			if err := json.Unmarshal([]byte(ok(t, env, "onda", "ver", ondaID)), &oVer); err != nil {
+				t.Fatal(err)
+			}
+			estPorUS := map[string]map[string]*string{}
+			for _, u := range oVer.US {
+				estPorUS[u.Chave] = map[string]*string{}
+				for _, m := range u.MRs {
+					estPorUS[u.Chave][m.URL] = m.Estado
+				}
+			}
+			if estPorUS["orq/61"][prA] == nil || *estPorUS["orq/61"][prA] != tc.estadoA {
+				t.Fatalf("orq/61 prA = %v, queria %s", estPorUS["orq/61"][prA], tc.estadoA)
+			}
+			if estPorUS["orq/62"][prA] == nil || *estPorUS["orq/62"][prA] != tc.estadoA {
+				t.Fatalf("orq/62 prA = %v, queria %s", estPorUS["orq/62"][prA], tc.estadoA)
+			}
+			if tc.comC && estPorUS["orq/61"][prC] != nil {
+				t.Fatalf("prC suspensa recebeu estado %q indevidamente (cache antigo)", *estPorUS["orq/61"][prC])
+			}
+			// prC suspensa nunca pode ter sido chamada na forja; prA foi chamada apenas 1 vez.
+			for _, c := range ff.chamadas("gh") {
+				if strings.Contains(c, "pulls/51") {
+					t.Fatalf("prC suspensa foi chamada na forja: %s", c)
+				}
+			}
+		})
+	}
+}
+
+// R3.3 (regressão Sério 2 R2): reconciliar vínculo tardio preenche o estado com o último valor bom
+// vigente SEM regravar o cache, preservando erro 502 concorrente e datas (valor_em, consultado_em,
+// erro_em) nos dois ordenamentos.
+func TestOndaEncerrarReconciliacaoPreservaErroEDatasDoCache(t *testing.T) {
+	for _, ordem := range []string{"erro_antes_do_encerrar", "erro_depois_do_encerrar"} {
+		t.Run(ordem, func(t *testing.T) {
+			env := ambiente(t)
+			ff := novasForjasFalsas(t, env)
+			ok(t, env, "coord", "registrar", "a", "--projeto", "orq")
+			ok(t, env, "onda", "criar", "o", "--nome", "o", "--us", "61,62")
+			const (
+				pr49 = "https://github.com/BasisTI/orq/pull/49"
+				pr50 = "https://github.com/BasisTI/orq/pull/50"
+			)
+			ok(t, env, "mr", "add", "61", pr49)
+			ok(t, env, "mr", "add", "61", pr50)
+
+			ff.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/49")
+			ff.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/50")
+
+			entrou := filepath.Join(t.TempDir(), "entrou")
+			liberar := filepath.Join(t.TempDir(), "liberar")
+			defer func() { _ = os.WriteFile(liberar, []byte("ok"), 0o644) }()
+			hookPath := filepath.Join(ff.dir, "resp", "gh", chaveForja("api", "repos/BasisTI/orq/pulls/50")+".hook")
+			if err := os.WriteFile(hookPath, []byte(": > '"+entrou+"'\nwhile [ ! -f '"+liberar+"' ]; do sleep 0.01; done\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			done := make(chan resultado, 1)
+			go func() {
+				done <- rodar(t, env, "onda", "encerrar", "1")
+			}()
+
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				if _, err := os.Stat(entrou); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("timeout esperando hook de pr50")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			ok(t, env, "mr", "add", "62", pr49)
+			ff.responder("gh", "HTTP 502: Bad Gateway", true, "api", "repos/BasisTI/orq/pulls/49")
+
+			db, err := sql.Open("pgx", env["ORQ_DATABASE_URL"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+
+			var valorEmAntes, consultadoEmAntes, erroEmAntes string
+			if ordem == "erro_antes_do_encerrar" {
+				ok(t, env, "atualizar", "--fonte", "mr", "--forcar", "--us", "orq/62")
+				if err := db.QueryRow(`SELECT valor_em, consultado_em, erro_em FROM cache WHERE fonte = 'mr' AND chave = $1`, pr49).
+					Scan(&valorEmAntes, &consultadoEmAntes, &erroEmAntes); err != nil {
+					t.Fatalf("cache antes de liberar pr50: %v", err)
+				}
+			}
+
+			if err := os.WriteFile(liberar, []byte("ok"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var res resultado
+			select {
+			case res = <-done:
+			case <-time.After(15 * time.Second):
+				t.Fatal("timeout aguardando onda encerrar")
+			}
+			if res.code != 0 {
+				t.Fatalf("onda encerrar falhou: exit %d\n%s", res.code, res.err)
+			}
+
+			if ordem == "erro_depois_do_encerrar" {
+				ok(t, env, "atualizar", "--fonte", "mr", "--forcar", "--us", "orq/62")
+			}
+
+			// Ambas as US têm estado "mesclada" E preservam o erro 502 da última consulta.
+			var oVer central.Onda
+			if err := json.Unmarshal([]byte(ok(t, env, "onda", "ver", "1")), &oVer); err != nil {
+				t.Fatal(err)
+			}
+			for _, u := range oVer.US {
+				for _, m := range u.MRs {
+					if m.URL != pr49 {
+						continue
+					}
+					if m.Estado == nil || *m.Estado != "mesclada" {
+						t.Fatalf("%s pr49 estado = %v, queria mesclada", u.Chave, m.Estado)
+					}
+					if m.Erro == nil || m.Erro.Codigo != enriquecer.ErrFalhaComando {
+						t.Fatalf("%s pr49 erro = %+v, queria falha_comando preservado", u.Chave, m.Erro)
+					}
+				}
+			}
+			if ordem == "erro_antes_do_encerrar" {
+				var valorEmDepois, consultadoEmDepois, erroEmDepois string
+				if err := db.QueryRow(`SELECT valor_em, consultado_em, erro_em FROM cache WHERE fonte = 'mr' AND chave = $1`, pr49).
+					Scan(&valorEmDepois, &consultadoEmDepois, &erroEmDepois); err != nil {
+					t.Fatalf("cache depois do encerrar: %v", err)
+				}
+				if valorEmDepois != valorEmAntes || consultadoEmDepois != consultadoEmAntes || erroEmDepois != erroEmAntes {
+					t.Fatalf("reconciliação alterou datas do cache: antes=(%s,%s,%s) depois=(%s,%s,%s)",
+						valorEmAntes, consultadoEmAntes, erroEmAntes, valorEmDepois, consultadoEmDepois, erroEmDepois)
+				}
+			}
+		})
+	}
+}

@@ -410,6 +410,70 @@ func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *E
 	})
 }
 
+// reconciliarVinculosNulosDaOnda preenche, dentro da transação de encerramento da onda, os
+// vínculos da onda ainda sem estado (mr.estado IS NULL) cujo estado já está confirmado no cache
+// vigente, sem regravar o cache (preservando erros, valor_em e consultado_em).
+//
+// Um vínculo sem estado só é elegível quando:
+//   - já existe outro vínculo da mesma URL com estado preenchido nesta onda; ou
+//   - esta onda já registrou evento mr.estado para esta URL (cobre remoção e reinclusão); ou
+//   - o valor vigente no cache já é "mesclada" (terminal e irreversível).
+//
+// Assim, uma URL suspensa que só possui cache antigo não mesclado de outra onda permanece nula.
+func (s *Store) reconciliarVinculosNulosDaOnda(ctx context.Context, tx *tx, ondaID int64, coord string) error {
+	rows, err := tx.QueryContext(ctx, `SELECT mr.id, mr.projeto, mr.ref, mr.url, c.valor,
+		EXISTS (SELECT 1 FROM mr m2 JOIN us u2 ON u2.projeto = m2.projeto AND u2.ref = m2.ref
+			WHERE u2.onda_id = ? AND m2.url = mr.url AND m2.estado IS NOT NULL) AS outro_na_onda,
+		EXISTS (SELECT 1 FROM evento e
+			WHERE e.onda_id = ? AND e.tipo = 'mr.estado' AND e.detalhe::jsonb ->> 'url' = mr.url) AS ja_na_onda
+		FROM mr
+		JOIN us ON us.projeto = mr.projeto AND us.ref = mr.ref
+		JOIN cache c ON c.fonte = ? AND c.chave = mr.url AND c.valor IS NOT NULL
+		WHERE us.onda_id = ? AND mr.estado IS NULL
+		ORDER BY mr.id`, ondaID, ondaID, FonteMR, ondaID)
+	if err != nil {
+		return err
+	}
+	type pend struct {
+		id          int64
+		projeto     string
+		ref         int
+		url         string
+		valor       string
+		outroNaOnda bool
+		jaNaOnda    bool
+	}
+	var ps []pend
+	for rows.Next() {
+		var p pend
+		if err := rows.Scan(&p.id, &p.projeto, &p.ref, &p.url, &p.valor, &p.outroNaOnda, &p.jaNaOnda); err != nil {
+			rows.Close()
+			return err
+		}
+		ps = append(ps, p)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, p := range ps {
+		var vm ValorMR
+		if json.Unmarshal([]byte(p.valor), &vm) != nil || vm.Estado == "" {
+			continue
+		}
+		if !p.outroNaOnda && !p.jaNaOnda && vm.Estado != "mesclada" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE mr SET estado = ? WHERE id = ? AND estado IS NULL`, vm.Estado, p.id); err != nil {
+			return err
+		}
+		if err := s.registrar(ctx, tx, evento{coordenador: coord, ondaID: ondaID, projeto: p.projeto, ref: p.ref, tipo: "mr.estado",
+			detalhe: map[string]any{"url": p.url, "de": nil, "para": vm.Estado}}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Suspender para as chamadas a uma ferramenta, na máquina que fala, depois de erro de
 // autenticação: a credencial é a da máquina.
 func (s *Store) Suspender(ctx context.Context, ferramenta string, e Erro) error {

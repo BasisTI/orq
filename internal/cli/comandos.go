@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"github.com/BasisTI/orq/internal/api"
 	"io"
@@ -244,97 +243,43 @@ diário.`,
 			}
 			enr := &enriquecer.Enriquecedor{St: st, F: enriquecer.Ferramentas{Env: a.Env}}
 			var mrsRes *enriquecer.ResultadoFonte
-			tentadas := map[string]bool{}
+			estados1 := map[string]enriquecer.EstadoConsulta{}
 			if antes.EncerradaEm == nil {
 				if urls := enriquecer.URLsMRsNaoTerminais(antes); len(urls) > 0 {
-					for _, u := range urls {
-						tentadas[u] = true
-					}
-					r, err := enr.AtualizarMRsURLs(ctx, urls, true)
+					r, est, err := enr.AtualizarMRsURLsDetalhe(ctx, urls, true)
 					if err != nil {
 						return err
 					}
 					mrsRes = &r
+					estados1 = est
 				}
 			}
 			o, err := st.EncerrarOnda(ctx, nome, id)
 			if err != nil {
 				return err
 			}
-			// Reconciliação de vínculos tardios: MRs adicionadas ou reincluídas entre VerOnda e EncerrarOnda.
-			errosPassada1 := map[string]bool{}
-			if mrsRes != nil {
-				for _, e := range mrsRes.Erros {
-					errosPassada1[e.Chave] = true
-				}
-			}
-			var novas, reaplicar []string
+			// Reconciliação pós-encerramento: vínculos elegíveis de URLs já confirmadas foram
+			// preenchidos atomicamente em EncerrarOnda sem regravar o cache; aqui consultamos na
+			// forja apenas URLs inéditas adicionadas entre VerOnda e EncerrarOnda (separadas por
+			// URL de eventuais erros ou suspensões da passada 1).
+			var novas []string
 			vistasNovas := map[string]bool{}
-			vistasReaplicar := map[string]bool{}
 			for _, u := range o.US {
 				for _, m := range u.MRs {
 					if enriquecer.MRTerminal(m) {
 						continue
 					}
-					if !tentadas[m.URL] {
-						if !vistasNovas[m.URL] {
-							vistasNovas[m.URL] = true
-							novas = append(novas, m.URL)
-						}
+					if _, jaAvaliada := estados1[m.URL]; jaAvaliada {
 						continue
 					}
-					// URL já consultada com sucesso na passada 1, mas este vínculo (novo em outra US
-					// ou removido e reincluído) entrou sem estado: reaplica do cache sem reconsultar a forja.
-					if m.Estado == nil && !errosPassada1[m.URL] && !vistasReaplicar[m.URL] {
-						vistasReaplicar[m.URL] = true
-						reaplicar = append(reaplicar, m.URL)
-					}
-				}
-			}
-			recarregar := false
-			if len(reaplicar) > 0 {
-				cache, errCache := st.LerCache(ctx, central.FonteMR)
-				if errCache != nil {
-					if mrsRes == nil {
-						mrsRes = &enriquecer.ResultadoFonte{Erros: []enriquecer.ErroChave{}}
-					}
-					e := output.AsError(errCache)
-					for _, u := range reaplicar {
-						mrsRes.Erros = append(mrsRes.Erros, enriquecer.ErroChave{
-							Chave: u,
-							Erro:  central.Erro{Codigo: e.Code, Mensagem: e.Cause},
-						})
-					}
-				} else {
-					for _, u := range reaplicar {
-						c, ok := cache[u]
-						if !ok || len(c.Valor) == 0 {
-							continue
-						}
-						var vm central.ValorMR
-						if json.Unmarshal(c.Valor, &vm) != nil || vm.Estado == "" {
-							continue
-						}
-						if mrsRes != nil && mrsRes.Suspensas > 0 && vm.Estado != "mesclada" {
-							continue
-						}
-						if errGrv := st.GravarMR(ctx, u, vm, nil); errGrv != nil {
-							if mrsRes == nil {
-								mrsRes = &enriquecer.ResultadoFonte{Erros: []enriquecer.ErroChave{}}
-							}
-							e := output.AsError(errGrv)
-							mrsRes.Erros = append(mrsRes.Erros, enriquecer.ErroChave{
-								Chave: u,
-								Erro:  central.Erro{Codigo: e.Code, Mensagem: e.Cause},
-							})
-							continue
-						}
-						recarregar = true
+					if !vistasNovas[m.URL] {
+						vistasNovas[m.URL] = true
+						novas = append(novas, m.URL)
 					}
 				}
 			}
 			if len(novas) > 0 {
-				r2, err2 := enr.AtualizarMRsURLs(ctx, novas, true)
+				r2, _, err2 := enr.AtualizarMRsURLsDetalhe(ctx, novas, true)
 				if mrsRes == nil {
 					mrsRes = &enriquecer.ResultadoFonte{Erros: []enriquecer.ErroChave{}}
 				}
@@ -351,12 +296,9 @@ diário.`,
 					mrsRes.EmDia += r2.EmDia
 					mrsRes.Suspensas += r2.Suspensas
 					mrsRes.Erros = append(mrsRes.Erros, r2.Erros...)
-					recarregar = true
-				}
-			}
-			if recarregar {
-				if atual, errVer := st.VerOnda(ctx, id); errVer == nil {
-					o = atual
+					if atual, errVer := st.VerOnda(ctx, id); errVer == nil {
+						o = atual
+					}
 				}
 			}
 			a.avisarPendenciasAbertas(ctx, st, o.ID, "")

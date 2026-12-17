@@ -67,6 +67,17 @@ type ResultadoFonte struct {
 	Erros       []ErroChave `json:"erros"`
 }
 
+// EstadoConsulta é o desfecho individual de uma chave numa execução do enriquecedor, separado
+// dos totais agregados de ResultadoFonte.
+type EstadoConsulta string
+
+const (
+	ConsultaOK       EstadoConsulta = "ok"
+	ConsultaEmDia    EstadoConsulta = "em_dia"
+	ConsultaSuspensa EstadoConsulta = "suspensa"
+	ConsultaErro     EstadoConsulta = "erro"
+)
+
 // ErroChave é a falha da consulta de uma chave (URL da MR, projeto/ref, ou "" no Herdr).
 type ErroChave struct {
 	Chave string       `json:"chave"`
@@ -217,19 +228,25 @@ type consultaChave struct {
 }
 
 func (e *Enriquecedor) consultarChaves(ctx context.Context, fonte string, cs []consultaChave, forcar bool) (ResultadoFonte, error) {
+	r, _, err := e.consultarChavesDetalhe(ctx, fonte, cs, forcar)
+	return r, err
+}
+
+func (e *Enriquecedor) consultarChavesDetalhe(ctx context.Context, fonte string, cs []consultaChave, forcar bool) (ResultadoFonte, map[string]EstadoConsulta, error) {
 	var r ResultadoFonte
+	estados := make(map[string]EstadoConsulta, len(cs))
 	cache, err := e.St.LerCache(ctx, fonte)
 	if err != nil {
-		return r, err
+		return r, estados, err
 	}
 	sus, err := e.St.Suspensoes(ctx)
 	if err != nil {
-		return r, err
+		return r, estados, err
 	}
 	novas := map[string]bool{}
 	for _, c := range cs {
 		if ctx.Err() != nil {
-			return r, ctx.Err()
+			return r, estados, ctx.Err()
 		}
 		ttl := c.ttl
 		if ttl <= 0 {
@@ -237,11 +254,13 @@ func (e *Enriquecedor) consultarChaves(ctx context.Context, fonte string, cs []c
 		}
 		if l, ok := cache[c.chave]; !forcar && e.emDiaComTTL(l, ok, ttl) {
 			r.EmDia++
+			estados[c.chave] = ConsultaEmDia
 			continue
 		}
 		// --forcar passa por cima da suspensão anterior, não da que nasceu nesta execução.
 		if (!forcar && e.suspensa(sus, c.ferramenta)) || novas[c.ferramenta] {
 			r.Suspensas++
+			estados[c.chave] = ConsultaSuspensa
 			continue
 		}
 		r.Consultadas++
@@ -249,13 +268,14 @@ func (e *Enriquecedor) consultarChaves(ctx context.Context, fonte string, cs []c
 		if err != nil {
 			f := comoFalha(err)
 			r.Erros = append(r.Erros, ErroChave{Chave: c.chave, Erro: *f.cache()})
+			estados[c.chave] = ConsultaErro
 			if err := gravarOuAnotar(&r, c, nil, f.cache()); err != nil {
-				return r, err
+				return r, estados, err
 			}
 			if f.Codigo == ErrAutenticacao {
 				// Não tenta login nem define token: para de chamar a ferramenta e registra.
 				if err := e.St.Suspender(ctx, c.ferramenta, *f.cache()); err != nil {
-					return r, err
+					return r, estados, err
 				}
 				novas[c.ferramenta] = true
 				sus[c.ferramenta] = central.Erro{Codigo: f.Codigo, Mensagem: f.Mensagem, Em: e.agora().UTC().Format(time.RFC3339)}
@@ -264,15 +284,21 @@ func (e *Enriquecedor) consultarChaves(ctx context.Context, fonte string, cs []c
 		}
 		if _, ok := sus[c.ferramenta]; ok {
 			if err := e.St.Retomar(ctx, c.ferramenta); err != nil {
-				return r, err
+				return r, estados, err
 			}
 			delete(sus, c.ferramenta)
 		}
+		antesErros := len(r.Erros)
 		if err := gravarOuAnotar(&r, c, v, nil); err != nil {
-			return r, err
+			return r, estados, err
+		}
+		if len(r.Erros) > antesErros {
+			estados[c.chave] = ConsultaErro
+		} else {
+			estados[c.chave] = ConsultaOK
 		}
 	}
-	return r, nil
+	return r, estados, nil
 }
 
 // gravarOuAnotar grava a consulta de uma chave. A recusa do servidor por falta de posse (a US ou a
@@ -322,6 +348,12 @@ func URLsMRsNaoTerminais(o central.Onda) []string {
 
 // AtualizarMRsURLs consulta as MRs das URLs dadas e grava o estado na Central.
 func (e *Enriquecedor) AtualizarMRsURLs(ctx context.Context, urls []string, forcar bool) (ResultadoFonte, error) {
+	r, _, err := e.AtualizarMRsURLsDetalhe(ctx, urls, forcar)
+	return r, err
+}
+
+// AtualizarMRsURLsDetalhe é AtualizarMRsURLs devolvendo também o desfecho individual por URL.
+func (e *Enriquecedor) AtualizarMRsURLsDetalhe(ctx context.Context, urls []string, forcar bool) (ResultadoFonte, map[string]EstadoConsulta, error) {
 	var cs []consultaChave
 	vistas := map[string]bool{}
 	for _, u := range urls {
@@ -332,13 +364,13 @@ func (e *Enriquecedor) AtualizarMRsURLs(ctx context.Context, urls []string, forc
 		cs = append(cs, e.consultaMR(ctx, u, 0))
 	}
 	if len(cs) == 0 {
-		return ResultadoFonte{Erros: []ErroChave{}}, nil
+		return ResultadoFonte{Erros: []ErroChave{}}, map[string]EstadoConsulta{}, nil
 	}
-	r, err := e.consultarChaves(ctx, central.FonteMR, cs, forcar)
+	r, estados, err := e.consultarChavesDetalhe(ctx, central.FonteMR, cs, forcar)
 	if r.Erros == nil {
 		r.Erros = []ErroChave{}
 	}
-	return r, err
+	return r, estados, err
 }
 
 // AtualizarMRsOnda consulta forçadamente as MRs não terminais de uma onda (usado antes de encerrar).
