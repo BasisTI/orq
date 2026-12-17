@@ -108,11 +108,16 @@ func (h *herdrGrade) limparLog() { escrever(h.t, filepath.Join(h.dir, "log"), ""
 
 // fechar simula o usuário fechando o pane (sem passar pelo orq).
 func (h *herdrGrade) fechar(pane string) {
-	e := h.estado()
-	aba := e.AbaDe(pane)
-	e.Abas[aba] = herdrfalso.Retirar(e.Abas[aba], pane)
-	delete(e.Panes, pane)
-	h.salvar(e)
+	h.t.Helper()
+	err := herdrfalso.Atualizar(h.dir, func(e *estadoFalso) error {
+		aba := e.AbaDe(pane)
+		e.Abas[aba] = herdrfalso.Retirar(e.Abas[aba], pane)
+		delete(e.Panes, pane)
+		return nil
+	})
+	if err != nil {
+		h.t.Fatal(err)
+	}
 }
 
 // forma descreve a árvore da aba da Central como D(...) para divisão para baixo e R(...) para a
