@@ -305,30 +305,54 @@ func TestConferirIsolamento(t *testing.T) {
 	}
 }
 
-// A guarda em tempo de execução registra escapes na hora de uso mesmo se o ambiente voltar ao
-// normal antes do fim da suíte.
+// A guarda em tempo de execução bloqueia e registra escapes na hora de uso mesmo se o ambiente
+// voltar ao normal antes do fim da suíte, inclusive quando o caminho novo passa por symlink interno.
 func TestGuardaEmTempoDeExecucao(t *testing.T) {
 	raiz := raizPrivada(t)
 	ativarGuarda(raiz)
 	defer desativarGuarda()
 
-	// Dentro da raiz: nada registrado.
-	RegistrarConfigPlugin(filepath.Join(raiz, "config", "herdr", "plugins", "config", "orq"))
-	RegistrarSocketWeb(filepath.Join(raiz, "run", "orq", "web.sock"))
+	// Dentro da raiz: nada registrado e sem erro.
+	if err := RegistrarConfigPlugin(filepath.Join(raiz, "config", "herdr", "plugins", "config", "orq")); err != nil {
+		t.Fatalf("falso positivo config dentro da raiz: %v", err)
+	}
+	if err := RegistrarSocketWeb(filepath.Join(raiz, "run", "orq", "web.sock")); err != nil {
+		t.Fatalf("falso positivo socket dentro da raiz: %v", err)
+	}
 	if got := coletarEscapes(); len(got) != 0 {
 		t.Fatalf("falsos positivos dentro da raiz: %+v", got)
 	}
 
-	// Fora da raiz: registrado imediatamente.
-	RegistrarConfigPlugin("/home/real/.config/herdr/plugins/config/orq")
-	RegistrarSocketWeb("/run/user/1000/orq/web.sock")
+	// Fora da raiz: bloqueado (erro não nulo) e registrado imediatamente.
+	externo := t.TempDir()
+	cfgFora := filepath.Join(externo, "orq")
+	sockFora := filepath.Join(externo, "web.sock")
+	if err := RegistrarConfigPlugin(cfgFora); err == nil {
+		t.Fatal("esperava bloqueio de config fora da raiz")
+	}
+	if err := RegistrarSocketWeb(sockFora); err == nil {
+		t.Fatal("esperava bloqueio de socket fora da raiz")
+	}
+
+	// Symlink interno apontando para pasta externa com arquivo final ainda inexistente.
+	atalho := filepath.Join(raiz, "atalho")
+	if err := os.Symlink(externo, atalho); err != nil {
+		t.Fatal(err)
+	}
+	sockViaLink := filepath.Join(atalho, "novo.sock")
+	if err := RegistrarSocketWeb(sockViaLink); err == nil {
+		t.Fatal("esperava bloqueio de socket novo sob symlink para fora da raiz")
+	}
+
 	got := coletarEscapes()
-	if len(got) != 2 {
-		t.Fatalf("escapes = %+v, queria 2", got)
+	if len(got) != 3 {
+		t.Fatalf("escapes = %+v, queria 3", got)
 	}
 	rel := RelatorioIsolamento(got)
-	if !strings.Contains(rel, "FAIL:") || !strings.Contains(rel, "/home/real/.config/herdr/plugins/config/orq") || !strings.Contains(rel, "/run/user/1000/orq/web.sock") {
-		t.Fatalf("relatório = %q", rel)
+	for _, quer := range []string{"FAIL:", cfgFora, sockFora, sockViaLink} {
+		if !strings.Contains(rel, quer) {
+			t.Fatalf("relatório sem %q: %q", quer, rel)
+		}
 	}
 }
 

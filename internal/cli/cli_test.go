@@ -25,15 +25,23 @@ import (
 // TestMain também serve de processo auxiliar do teste de concorrência: com ORQ_TEST_HELPER,
 // o binário de teste vira um orq que repete os argumentos ORQ_TEST_REPETIR vezes.
 func TestMain(m *testing.M) {
+	aoLerConfigPlugin = semdaemon.RegistrarConfigPlugin
+	web.AoAbrirSocketUnix = semdaemon.RegistrarSocketWeb
 	if os.Getenv("ORQ_TEST_HELPER") == "1" {
+		if err := semdaemon.AtivarGuardaFilho(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 		os.Exit(processoAuxiliar())
 	}
 	// Com ORQ_TEST_MAIN, o binário de teste é o orq (o filho de orq daemon --detach).
 	if os.Getenv("ORQ_TEST_MAIN") == "1" {
+		if err := semdaemon.AtivarGuardaFilho(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 		os.Exit(Main(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, os.Getenv, false))
 	}
-	aoLerConfigPlugin = semdaemon.RegistrarConfigPlugin
-	web.AoAbrirSocketUnix = semdaemon.RegistrarSocketWeb
 	code := pgteste.Main(func() int { return semdaemon.Main(m) })
 	if binFalsoDir != "" {
 		os.RemoveAll(binFalsoDir)

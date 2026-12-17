@@ -62,7 +62,9 @@ func binarios(t *testing.T) (antigo, novo string) {
 		}
 		for nome, v := range map[string][2]string{"antigo": {versaoAntiga, commitAntigo}, "novo": {versaoNova, commitNovo}} {
 			ld := "-X github.com/BasisTI/orq/internal/cli.Version=" + v[0] + " -X github.com/BasisTI/orq/internal/cli.Commit=" + v[1]
-			out, err := exec.Command("go", "build", "-ldflags", ld, "-o", filepath.Join(binsDir, nome), "github.com/BasisTI/orq/cmd/orq").CombinedOutput()
+			cmd := exec.Command("go", "build", "-ldflags", ld, "-o", filepath.Join(binsDir, nome), "github.com/BasisTI/orq/cmd/orq")
+			cmd.Env = semdaemon.AmbienteIsolado(binsDir, nil)
+			out, err := cmd.CombinedOutput()
 			if err != nil {
 				binsErr = &os.PathError{Op: "go build", Path: nome, Err: errString(err.Error() + ": " + string(out))}
 				return
@@ -212,6 +214,9 @@ func (c *casa) envSubprocesso(extra map[string]string) []string {
 // subirDaemon sobe um daemon do binário antigo, com um ambiente que o upgrade tem de preservar.
 func (c *casa) subirDaemon(bin string) string {
 	c.t.Helper()
+	if err := semdaemon.ConferirAmbienteAtual(); err != nil {
+		c.t.Fatal(err)
+	}
 	cmd := exec.Command(bin, "daemon", "--detach", "--output", "json", "--tick", "1h", "--intervalo-remoto", "2h")
 	cmd.Env = c.envSubprocesso(map[string]string{"ORQ_TEST_MARCA": "preservada"})
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -251,6 +256,9 @@ func (c *casa) versao(bin string) Info {
 
 func (c *casa) executar(o Opcoes) (*Resultado, error) {
 	c.t.Helper()
+	if err := semdaemon.ConferirAmbienteAtual(); err != nil {
+		c.t.Fatal(err)
+	}
 	if o.Ref == "" {
 		o.Ref = "main"
 	}

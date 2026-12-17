@@ -26,6 +26,12 @@ import (
 	"time"
 )
 
+// VarRaiz propaga a raiz privada do pacote para processos auxiliares de teste (ex.: ORQ_TEST_MAIN,
+// ORQ_TEST_HELPER) para que a guarda de isolamento continue ativa também nos filhos.
+const VarRaiz = "ORQ_SEMDAEMON_RAIZ"
+
+const arquivoEscapes = ".semdaemon-escapes.log"
+
 // Escape é uma resolução de configuração do plugin, socket web ou diretório de trabalho fora da
 // raiz privada do pacote.
 type Escape struct {
@@ -61,6 +67,7 @@ func Main(m *testing.M) int {
 		fmt.Fprintln(os.Stderr, "semdaemon:", err)
 		return 1
 	}
+	os.Setenv(VarRaiz, raiz)
 	ativarGuarda(raiz)
 	defer desativarGuarda()
 	registrarEscapes(ConferirIsolamento(raiz, os.Getenv))
@@ -68,6 +75,7 @@ func Main(m *testing.M) int {
 	code := m.Run()
 
 	registrarEscapes(ConferirIsolamento(raiz, os.Getenv))
+	carregarEscapesDeFilhos(raiz)
 	if achados := coletarEscapes(); len(achados) > 0 {
 		fmt.Fprint(os.Stderr, RelatorioIsolamento(achados))
 		if code == 0 {
@@ -180,6 +188,9 @@ func AmbienteIsolado(raiz string, extra map[string]string) []string {
 	ativa := raizAtiva
 	guardaMu.Unlock()
 	if ativa != "" {
+		if _, tem := m[VarRaiz]; !tem {
+			m[VarRaiz] = ativa
+		}
 		registrarEscapes(ConferirIsolamento(ativa, func(k string) string { return m[k] }))
 	}
 	chaves := make([]string, 0, len(m))
@@ -212,12 +223,90 @@ func registrarEscapes(novos []Escape) {
 		return
 	}
 	guardaMu.Lock()
-	defer guardaMu.Unlock()
+	ativa := raizAtiva
+	var adicionados []Escape
 	for _, e := range novos {
+		if !contemEscape(escapes, e) {
+			escapes = append(escapes, e)
+			adicionados = append(adicionados, e)
+		}
+	}
+	guardaMu.Unlock()
+	if ativa != "" && len(adicionados) > 0 {
+		persistirEscapes(ativa, adicionados)
+	}
+}
+
+func persistirEscapes(raiz string, lista []Escape) {
+	f, err := os.OpenFile(filepath.Join(raiz, arquivoEscapes), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	for _, e := range lista {
+		fmt.Fprintf(f, "%s\t%s\t%s\n", e.Tipo, e.Origem, e.Caminho)
+	}
+}
+
+func carregarEscapesDeFilhos(raiz string) {
+	b, err := os.ReadFile(filepath.Join(raiz, arquivoEscapes))
+	if err != nil {
+		return
+	}
+	var lidos []Escape
+	for _, linha := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if linha == "" {
+			continue
+		}
+		partes := strings.SplitN(linha, "\t", 3)
+		if len(partes) != 3 {
+			continue
+		}
+		lidos = append(lidos, Escape{Tipo: partes[0], Origem: partes[1], Caminho: partes[2]})
+	}
+	if len(lidos) == 0 {
+		return
+	}
+	guardaMu.Lock()
+	defer guardaMu.Unlock()
+	for _, e := range lidos {
 		if !contemEscape(escapes, e) {
 			escapes = append(escapes, e)
 		}
 	}
+}
+
+// AtivarGuardaFilho ativa a guarda de isolamento num processo auxiliar de teste (como ORQ_TEST_MAIN
+// ou ORQ_TEST_HELPER) a partir de ORQ_SEMDAEMON_RAIZ e valida o ambiente efetivo do filho antes de
+// ele executar código da CLI. Se houver escape, registra-o no arquivo da raiz (para o TestMain do
+// pai sempre reprovar a suíte) e devolve erro para impedir a leitura/abertura externa.
+func AtivarGuardaFilho() error {
+	raiz := os.Getenv(VarRaiz)
+	if raiz == "" {
+		return nil
+	}
+	ativarGuarda(raiz)
+	if achados := ConferirIsolamento(raiz, os.Getenv); len(achados) > 0 {
+		registrarEscapes(achados)
+		return fmt.Errorf("%s", strings.TrimSpace(RelatorioIsolamento(achados)))
+	}
+	return nil
+}
+
+// ConferirAmbienteAtual valida o ambiente atual do processo contra a raiz ativa de semdaemon.Main.
+// Útil antes de lançar binários externos compilados separadamente (como em internal/upgrade).
+func ConferirAmbienteAtual() error {
+	guardaMu.Lock()
+	ativa := raizAtiva
+	guardaMu.Unlock()
+	if ativa == "" {
+		return nil
+	}
+	if achados := ConferirIsolamento(ativa, os.Getenv); len(achados) > 0 {
+		registrarEscapes(achados)
+		return fmt.Errorf("%s", strings.TrimSpace(RelatorioIsolamento(achados)))
+	}
+	return nil
 }
 
 func coletarEscapes() []Escape {
@@ -238,37 +327,45 @@ func contemEscape(lista []Escape, alvo Escape) bool {
 }
 
 // RegistrarConfigPlugin confere, na hora da leitura do orq.env, se dir está sob a raiz privada do
-// pacote. Quando chamado fora de semdaemon.Main, não faz nada.
-func RegistrarConfigPlugin(dir string) {
+// pacote. Quando fora da raiz, registra o escape e devolve erro para bloquear a leitura.
+// Quando chamado fora de semdaemon.Main/AtivarGuardaFilho, não faz nada.
+func RegistrarConfigPlugin(dir string) error {
 	if dir == "" {
-		return
+		return nil
 	}
 	guardaMu.Lock()
 	ativa := raizAtiva
 	guardaMu.Unlock()
 	if ativa == "" {
-		return
+		return nil
 	}
 	if !sobOuIgual(ativa, dir) {
-		registrarEscapes([]Escape{{Tipo: "config_plugin", Caminho: dir, Origem: "leitura de orq.env"}})
+		e := Escape{Tipo: "config_plugin", Caminho: dir, Origem: "leitura de orq.env"}
+		registrarEscapes([]Escape{e})
+		return fmt.Errorf("semdaemon: leitura de orq.env bloqueada fora da raiz privada: %s", dir)
 	}
+	return nil
 }
 
 // RegistrarSocketWeb confere, na hora da abertura de um socket Unix da web, se caminho está sob a
-// raiz privada do pacote. Quando chamado fora de semdaemon.Main, não faz nada.
-func RegistrarSocketWeb(caminho string) {
+// raiz privada do pacote. Quando fora da raiz, registra o escape e devolve erro para bloquear a
+// criação ou conexão ao socket. Quando chamado fora de semdaemon.Main/AtivarGuardaFilho, não faz nada.
+func RegistrarSocketWeb(caminho string) error {
 	if caminho == "" {
-		return
+		return nil
 	}
 	guardaMu.Lock()
 	ativa := raizAtiva
 	guardaMu.Unlock()
 	if ativa == "" {
-		return
+		return nil
 	}
 	if !sobOuIgual(ativa, caminho) {
-		registrarEscapes([]Escape{{Tipo: "socket_web", Caminho: caminho, Origem: "abertura de socket unix"}})
+		e := Escape{Tipo: "socket_web", Caminho: caminho, Origem: "abertura de socket unix"}
+		registrarEscapes([]Escape{e})
+		return fmt.Errorf("semdaemon: abertura de socket unix bloqueada fora da raiz privada: %s", caminho)
 	}
+	return nil
 }
 
 // ConferirIsolamento verifica se o diretório de configuração do plugin, o socket web padrão,
@@ -326,17 +423,30 @@ func sobOuIgual(raiz, caminho string) bool {
 	if !filepath.IsAbs(caminho) {
 		return false
 	}
-	r := resolverSeExistir(raiz)
-	c := resolverSeExistir(caminho)
+	r := resolverAncestral(raiz)
+	c := resolverAncestral(caminho)
 	return c == r || sob(r, c)
 }
 
-func resolverSeExistir(caminho string) string {
-	limpo := filepath.Clean(caminho)
-	if real, err := filepath.EvalSymlinks(limpo); err == nil {
-		return real
+// resolverAncestral resolve symlinks no maior prefixo existente de caminho e anexa os componentes
+// ainda inexistentes, impedindo que um caminho novo sob um symlink interno escape da raiz.
+func resolverAncestral(caminho string) string {
+	cur := filepath.Clean(caminho)
+	var resto []string
+	for {
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(resto) - 1; i >= 0; i-- {
+				real = filepath.Join(real, resto[i])
+			}
+			return real
+		}
+		pai := filepath.Dir(cur)
+		if pai == cur {
+			return filepath.Clean(caminho)
+		}
+		resto = append(resto, filepath.Base(cur))
+		cur = pai
 	}
-	return limpo
 }
 
 // novaRaiz cria o diretório privado desta execução, sempre novo, com o caminho real (sem links).

@@ -79,8 +79,8 @@ func Abrir(spec string, env func(string) string) (*Escuta, error) {
 }
 
 // AoAbrirSocketUnix, quando definido por testes, recebe o caminho do socket Unix antes do bind.
-// Em produção permanece nil.
-var AoAbrirSocketUnix func(caminho string)
+// Se devolver erro, a abertura é interrompida antes de tocar no disco. Em produção é nil.
+var AoAbrirSocketUnix func(caminho string) error
 
 func abrirUnix(caminho string) (*Escuta, error) {
 	if !filepath.IsAbs(caminho) {
@@ -88,7 +88,9 @@ func abrirUnix(caminho string) (*Escuta, error) {
 	}
 	caminho = filepath.Clean(caminho)
 	if AoAbrirSocketUnix != nil {
-		AoAbrirSocketUnix(caminho)
+		if err := AoAbrirSocketUnix(caminho); err != nil {
+			return nil, err
+		}
 	}
 	if len(caminho) > MaxCaminhoSocket {
 		return nil, falhaAbrir(fmt.Sprintf("o caminho do socket tem %d bytes, mais que o limite de %d do socket Unix: %s", len(caminho), MaxCaminhoSocket, caminho),
