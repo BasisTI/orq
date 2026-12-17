@@ -299,6 +299,10 @@ func (s *Store) gravarCache(ctx context.Context, tx *tx, fonte, chave string, va
 
 // GravarMR registra a consulta de uma MR e, sem erro, passa o estado para as linhas da MR. A
 // mudança de estado é da Central: cada US com a MR ganha um evento mr.estado.
+//
+// Uma vez que o merge da MR foi confirmado (no cache ou em algum vínculo), uma consulta atrasada
+// com estado não mesclado não regride o cache nem os vínculos; novos vínculos da mesma URL ainda
+// são preenchidos com "mesclada". Uma MR "fechada" pode ser reaberta normalmente.
 func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *Erro) error {
 	return s.escrever(ctx, func(tx *tx) error {
 		// O estado de uma MR é estado da onda: quem não a tem não o muda.
@@ -308,30 +312,53 @@ func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *E
 		if erro != nil {
 			return s.gravarCache(ctx, tx, FonteMR, url, nil, erro)
 		}
-		if valor.SituacaoErro != nil {
-			// A consulta extra falhou: o estado é novo, pipeline e aprovação são os do último
-			// valor bom (se houve), com a falha ao lado.
-			valor.SituacaoErro.Em = s.agora()
-			var ant, antEm *string
-			err := tx.QueryRowContext(ctx, `SELECT valor, valor_em FROM cache WHERE fonte = ? AND chave = ?`, FonteMR, url).Scan(&ant, &antEm)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-			var v ValorMR
-			if ant != nil && json.Unmarshal([]byte(*ant), &v) == nil {
-				valor.Pipeline, valor.Aprovacao, valor.SituacaoEm = v.Pipeline, v.Aprovacao, v.SituacaoEm
-				// Cache de binário anterior não tem situacao_em: os valores são do valor_em da linha.
-				if valor.SituacaoEm == "" && (valor.Pipeline != "" || valor.Aprovacao != "") && antEm != nil {
-					valor.SituacaoEm = *antEm
-				}
-			}
-		} else if valor.Pipeline != "" || valor.Aprovacao != "" {
-			valor.SituacaoEm = s.agora()
-		}
-		if err := s.gravarCache(ctx, tx, FonteMR, url, valor, nil); err != nil {
+		var ant, antEm *string
+		err := tx.QueryRowContext(ctx, `SELECT valor, valor_em FROM cache WHERE fonte = ? AND chave = ?`, FonteMR, url).Scan(&ant, &antEm)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		var vAnt ValorMR
+		temAnt := ant != nil && json.Unmarshal([]byte(*ant), &vAnt) == nil
 		filtroDono, argsDono := condicaoDono(soProprias(ctx), "onda.dono_id")
+
+		// Proteção atômica contra consulta atrasada: um merge confirmado não regride.
+		cacheJaMesclada := temAnt && vAnt.Estado == "mesclada"
+		jaMesclada := cacheJaMesclada
+		if !jaMesclada && valor.Estado != "mesclada" {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM mr
+				JOIN us ON us.projeto = mr.projeto AND us.ref = mr.ref JOIN onda ON onda.id = us.onda_id
+				WHERE mr.url = ? AND mr.estado = 'mesclada'`+filtroDono+`)`, append([]any{url}, argsDono...)...).Scan(&jaMesclada); err != nil {
+				return err
+			}
+		}
+
+		if jaMesclada && valor.Estado != "mesclada" {
+			valor = ValorMR{Estado: "mesclada", WebURL: valor.WebURL}
+			if !cacheJaMesclada {
+				if err := s.gravarCache(ctx, tx, FonteMR, url, valor, nil); err != nil {
+					return err
+				}
+			}
+		} else {
+			if valor.SituacaoErro != nil {
+				// A consulta extra falhou: o estado é novo, pipeline e aprovação são os do último
+				// valor bom (se houve), com a falha ao lado.
+				valor.SituacaoErro.Em = s.agora()
+				if temAnt {
+					valor.Pipeline, valor.Aprovacao, valor.SituacaoEm = vAnt.Pipeline, vAnt.Aprovacao, vAnt.SituacaoEm
+					// Cache de binário anterior não tem situacao_em: os valores são do valor_em da linha.
+					if valor.SituacaoEm == "" && (valor.Pipeline != "" || valor.Aprovacao != "") && antEm != nil {
+						valor.SituacaoEm = *antEm
+					}
+				}
+			} else if valor.Pipeline != "" || valor.Aprovacao != "" {
+				valor.SituacaoEm = s.agora()
+			}
+			if err := s.gravarCache(ctx, tx, FonteMR, url, valor, nil); err != nil {
+				return err
+			}
+		}
+
 		rows, err := tx.QueryContext(ctx, `SELECT mr.id, mr.projeto, mr.ref, mr.estado, mr.precondicao, onda.id, onda.coordenador FROM mr
 			JOIN us ON us.projeto = mr.projeto AND us.ref = mr.ref JOIN onda ON onda.id = us.onda_id
 			WHERE mr.url = ? AND (mr.estado IS NULL OR mr.estado <> ?)`+filtroDono, append([]any{url, valor.Estado}, argsDono...)...)

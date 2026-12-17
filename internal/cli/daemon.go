@@ -20,6 +20,7 @@ import (
 	"github.com/BasisTI/orq/internal/limpeza"
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/pendencias"
+	"github.com/BasisTI/orq/internal/refs"
 	"github.com/spf13/cobra"
 )
 
@@ -35,19 +36,53 @@ func (a *App) enriquecedor(ctx context.Context) (*enriquecer.Enriquecedor, error
 func (a *App) atualizarCmd() *cobra.Command {
 	var fontes []string
 	var forcar bool
+	var usRef string
 	cmd := &cobra.Command{
-		Use:   "atualizar [--fonte herdr|mr|taiga] [--forcar]",
+		Use:   "atualizar [--fonte herdr|mr|taiga] [--forcar] [--us <ref>]",
 		Short: "Consulta Herdr, MRs e Taiga uma vez, grava o cache e confere os tokens de sidebar",
 		Long: `Consulta as fontes uma vez (todas, sem --fonte) e grava o cache que o snapshot mostra.
-Cada chave respeita o TTL da fonte (Herdr 5 s, MR 60 s, Taiga 5 min); --forcar ignora o TTL e a
-suspensão por erro de autenticação. Com o Herdr entre as fontes, confere também os tokens de
-sidebar (orq no pane do coordenador, orq_mrs no workspace). Valor de outro produtor nesses
-nomes não é adotado, sobrescrito nem limpo; aparece em avisos.`,
+Cada chave respeita o TTL da fonte (Herdr 5 s, MR 60 s, Taiga 5 min; MRs não terminais de ondas
+encerradas há até 24 h usam TTL de 15 min); --forcar ignora o TTL e a suspensão por erro de
+autenticação. Com o Herdr entre as fontes, confere também os tokens de sidebar (orq no pane do
+coordenador, orq_mrs no workspace). Valor de outro produtor nesses nomes não é adotado,
+sobrescrito nem limpo; aparece em avisos.
+
+Com --us <ref>, consulta apenas a US informada (mr e taiga por padrão; não aceita --fonte herdr),
+mesmo que a onda dela já esteja encerrada. O filtro delimita as consultas à forja; uma URL de MR
+compartilhada entre US próprias tem o estado propagado a todos os vínculos próprios dessa URL.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 			if err := enriquecer.ValidarFontes(fontes); err != nil {
 				return usoDe(err)
+			}
+			if usRef != "" {
+				for _, f := range fontes {
+					if f == central.FonteHerdr {
+						return usoErr("--us não se aplica à fonte herdr")
+					}
+				}
+				ref, err := refs.ParseUS(usRef)
+				if err != nil {
+					return usoDe(err)
+				}
+				e, err := a.enriquecedor(ctx)
+				if err != nil {
+					return err
+				}
+				coord, err := a.coordOpcional(ctx, e.St)
+				if err != nil {
+					return err
+				}
+				_, u, err := e.St.LocalizarUS(ctx, coord, ref)
+				if err != nil {
+					return err
+				}
+				r, err := e.AtualizarUS(ctx, u, enriquecer.Opcoes{Fontes: fontes, Forcar: forcar})
+				if err != nil {
+					return err
+				}
+				return a.emit(r, func(w io.Writer) error { return textoAtualizar(w, r) })
 			}
 			e, err := a.enriquecedor(ctx)
 			if err != nil {
@@ -67,8 +102,9 @@ nomes não é adotado, sobrescrito nem limpo; aparece em avisos.`,
 			return a.emit(r, func(w io.Writer) error { return textoAtualizar(w, r) })
 		},
 	}
-	cmd.Flags().StringSliceVar(&fontes, "fonte", nil, "fonte a consultar: herdr, mr ou taiga (repetível; padrão: todas)")
+	cmd.Flags().StringSliceVar(&fontes, "fonte", nil, "fonte a consultar: herdr, mr ou taiga (repetível; padrão: todas, ou mr,taiga com --us)")
 	cmd.Flags().BoolVar(&forcar, "forcar", false, "ignora o TTL e a suspensão por erro de autenticação")
+	cmd.Flags().StringVar(&usRef, "us", "", "atualiza apenas esta US (ex. orq/61 ou TG-61), mesmo com a onda encerrada")
 	return cmd
 }
 

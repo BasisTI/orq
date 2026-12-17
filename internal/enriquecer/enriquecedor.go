@@ -22,6 +22,13 @@ var TTLPadrao = map[string]time.Duration{
 // SuspensaoPadrao é quanto uma ferramenta fica sem ser chamada depois de erro de autenticação.
 const SuspensaoPadrao = 30 * time.Minute
 
+// JanelaEncerradasPadrao é por quanto tempo o daemon segue consultando MRs não terminais de ondas
+// recém-encerradas. TTLMREncerradaPadrao é o TTL longo usado nessas consultas.
+const (
+	JanelaEncerradasPadrao = 24 * time.Hour
+	TTLMREncerradaPadrao   = 15 * time.Minute
+)
+
 // Enriquecedor consulta as fontes e grava o cache.
 type Enriquecedor struct {
 	St api.Central
@@ -32,6 +39,12 @@ type Enriquecedor struct {
 	TTL map[string]time.Duration
 	// Suspensao é a pausa depois de erro de autenticação; zero usa SuspensaoPadrao.
 	Suspensao time.Duration
+	// JanelaEncerradas é quanto tempo após o encerramento da onda MRs não terminais seguem sendo
+	// consultadas pelo daemon; zero usa JanelaEncerradasPadrao.
+	JanelaEncerradas time.Duration
+	// TTLMREncerrada é o TTL das MRs não terminais de ondas encerradas dentro da janela; zero usa
+	// TTLMREncerradaPadrao.
+	TTLMREncerrada time.Duration
 }
 
 // Opcoes de uma atualização. Fontes vazio quer dizer todas.
@@ -74,13 +87,36 @@ func (e *Enriquecedor) ttl(fonte string) time.Duration {
 	return TTLPadrao[fonte]
 }
 
-// emDia diz se a última consulta da chave ainda vale pelo TTL.
+func (e *Enriquecedor) janelaEncerradas() time.Duration {
+	if e.JanelaEncerradas > 0 {
+		return e.JanelaEncerradas
+	}
+	return JanelaEncerradasPadrao
+}
+
+func (e *Enriquecedor) ttlMREncerrada() time.Duration {
+	if e.TTLMREncerrada > 0 {
+		return e.TTLMREncerrada
+	}
+	return TTLMREncerradaPadrao
+}
+
+// MRTerminal diz se o estado já conhecido da MR é terminal (mesclada ou fechada).
+func MRTerminal(m central.MR) bool {
+	return m.Estado != nil && (*m.Estado == "mesclada" || *m.Estado == "fechada")
+}
+
+// emDia diz se a última consulta da chave ainda vale pelo TTL da fonte.
 func (e *Enriquecedor) emDia(c central.Cache, ok bool, fonte string) bool {
+	return e.emDiaComTTL(c, ok, e.ttl(fonte))
+}
+
+func (e *Enriquecedor) emDiaComTTL(c central.Cache, ok bool, ttl time.Duration) bool {
 	if !ok {
 		return false
 	}
 	t, err := time.Parse(time.RFC3339, c.ConsultadoEm)
-	return err == nil && e.agora().Sub(t) < e.ttl(fonte)
+	return err == nil && e.agora().Sub(t) < ttl
 }
 
 // ValidarFontes confere os nomes de --fonte.
@@ -101,7 +137,8 @@ func (e *Enriquecedor) Atualizar(ctx context.Context, op Opcoes) (Resultado, err
 		fontes = central.Fontes
 	}
 	res := Resultado{Fontes: map[string]*ResultadoFonte{}}
-	snap, err := e.St.SnapshotProprio(ctx, false)
+	incluirEncerradas := contem(fontes, central.FonteMR)
+	snap, err := e.St.SnapshotProprio(ctx, incluirEncerradas)
 	if err != nil {
 		return res, err
 	}
@@ -174,6 +211,7 @@ func (e *Enriquecedor) suspensa(sus map[string]central.Erro, ferramenta string) 
 type consultaChave struct {
 	chave      string
 	ferramenta string
+	ttl        time.Duration // zero usa e.ttl(fonte)
 	consultar  func() (any, error)
 	gravar     func(valor any, erro *central.Erro) error
 }
@@ -193,7 +231,11 @@ func (e *Enriquecedor) consultarChaves(ctx context.Context, fonte string, cs []c
 		if ctx.Err() != nil {
 			return r, ctx.Err()
 		}
-		if l, ok := cache[c.chave]; !forcar && e.emDia(l, ok, fonte) {
+		ttl := c.ttl
+		if ttl <= 0 {
+			ttl = e.ttl(fonte)
+		}
+		if l, ok := cache[c.chave]; !forcar && e.emDiaComTTL(l, ok, ttl) {
 			r.EmDia++
 			continue
 		}
@@ -247,30 +289,149 @@ func gravarOuAnotar(r *ResultadoFonte, c consultaChave, valor any, erro *central
 	return err
 }
 
+func (e *Enriquecedor) consultaMR(ctx context.Context, url string, ttl time.Duration) consultaChave {
+	ferramenta := "gh"
+	if fj, err := forjaDe(url); err == nil {
+		ferramenta = fj.ferramenta
+	}
+	return consultaChave{
+		chave: url, ferramenta: ferramenta, ttl: ttl,
+		consultar: func() (any, error) { return e.F.ConsultarMR(ctx, url) },
+		gravar: func(v any, erro *central.Erro) error {
+			vm, _ := v.(central.ValorMR)
+			return e.St.GravarMR(ctx, url, vm, erro)
+		},
+	}
+}
+
+// URLsMRsNaoTerminais devolve as URLs deduplicadas, na ordem da onda, das MRs ainda não terminais.
+func URLsMRsNaoTerminais(o central.Onda) []string {
+	var urls []string
+	vistas := map[string]bool{}
+	for _, u := range o.US {
+		for _, m := range u.MRs {
+			if MRTerminal(m) || vistas[m.URL] {
+				continue
+			}
+			vistas[m.URL] = true
+			urls = append(urls, m.URL)
+		}
+	}
+	return urls
+}
+
+// AtualizarMRsURLs consulta as MRs das URLs dadas e grava o estado na Central.
+func (e *Enriquecedor) AtualizarMRsURLs(ctx context.Context, urls []string, forcar bool) (ResultadoFonte, error) {
+	var cs []consultaChave
+	vistas := map[string]bool{}
+	for _, u := range urls {
+		if u == "" || vistas[u] {
+			continue
+		}
+		vistas[u] = true
+		cs = append(cs, e.consultaMR(ctx, u, 0))
+	}
+	if len(cs) == 0 {
+		return ResultadoFonte{Erros: []ErroChave{}}, nil
+	}
+	r, err := e.consultarChaves(ctx, central.FonteMR, cs, forcar)
+	if r.Erros == nil {
+		r.Erros = []ErroChave{}
+	}
+	return r, err
+}
+
+// AtualizarMRsOnda consulta forçadamente as MRs não terminais de uma onda (usado antes de encerrar).
+func (e *Enriquecedor) AtualizarMRsOnda(ctx context.Context, o central.Onda) (ResultadoFonte, error) {
+	return e.AtualizarMRsURLs(ctx, URLsMRsNaoTerminais(o), true)
+}
+
+// AtualizarUS consulta as fontes pedidas (mr e/ou taiga; padrão ambas) apenas para a US dada,
+// mesmo que a onda dela esteja encerrada.
+func (e *Enriquecedor) AtualizarUS(ctx context.Context, u central.US, op Opcoes) (Resultado, error) {
+	fontes := op.Fontes
+	if len(fontes) == 0 {
+		fontes = []string{central.FonteMR, central.FonteTaiga}
+	}
+	res := Resultado{Fontes: map[string]*ResultadoFonte{}}
+	for _, f := range []string{central.FonteMR, central.FonteTaiga} {
+		if !contem(fontes, f) {
+			continue
+		}
+		var r ResultadoFonte
+		var err error
+		switch f {
+		case central.FonteMR:
+			urls := make([]string, 0, len(u.MRs))
+			for _, m := range u.MRs {
+				urls = append(urls, m.URL)
+			}
+			r, err = e.AtualizarMRsURLs(ctx, urls, op.Forcar)
+		case central.FonteTaiga:
+			chave, alvo := u.Chave, refs.US{Projeto: u.Projeto, Ref: u.Ref}
+			cs := []consultaChave{{
+				chave: chave, ferramenta: "taiga",
+				consultar: func() (any, error) { return e.F.ConsultarTaiga(ctx, alvo.Projeto, alvo.Ref) },
+				gravar: func(v any, erro *central.Erro) error {
+					if erro != nil {
+						return e.St.GravarCache(ctx, central.FonteTaiga, chave, nil, erro)
+					}
+					return e.St.GravarCache(ctx, central.FonteTaiga, chave, v, nil)
+				},
+			}}
+			r, err = e.consultarChaves(ctx, central.FonteTaiga, cs, op.Forcar)
+		}
+		if r.Erros == nil {
+			r.Erros = []ErroChave{}
+		}
+		res.Fontes[f] = &r
+		if err != nil {
+			return res, err
+		}
+	}
+	return res, nil
+}
+
 func (e *Enriquecedor) atualizarMRs(ctx context.Context, snap central.Snapshot, forcar bool) (ResultadoFonte, error) {
 	var cs []consultaChave
 	vistas := map[string]bool{}
+	// Primeiro as ondas abertas: URL compartilhada com onda encerrada prevalece com TTL normal.
 	for _, c := range snap.Coordenadores {
 		for _, o := range c.Ondas {
+			if o.EncerradaEm != nil {
+				continue
+			}
 			for _, u := range o.US {
 				for _, m := range u.MRs {
 					if vistas[m.URL] {
 						continue
 					}
 					vistas[m.URL] = true
-					url := m.URL
-					ferramenta := "gh"
-					if fj, err := forjaDe(url); err == nil {
-						ferramenta = fj.ferramenta
+					cs = append(cs, e.consultaMR(ctx, m.URL, 0))
+				}
+			}
+		}
+	}
+	// Depois as ondas encerradas recentemente: só MRs não terminais, com TTL longo.
+	agora := e.agora()
+	janela := e.janelaEncerradas()
+	ttlEnc := e.ttlMREncerrada()
+	for _, c := range snap.Coordenadores {
+		for _, o := range c.Ondas {
+			if o.EncerradaEm == nil {
+				continue
+			}
+			enc, err := time.Parse(time.RFC3339, *o.EncerradaEm)
+			if err != nil || agora.Sub(enc) > janela {
+				continue
+			}
+			for _, u := range o.US {
+				for _, m := range u.MRs {
+					if MRTerminal(m) || vistas[m.URL] {
+						continue
 					}
-					cs = append(cs, consultaChave{
-						chave: url, ferramenta: ferramenta,
-						consultar: func() (any, error) { return e.F.ConsultarMR(ctx, url) },
-						gravar: func(v any, erro *central.Erro) error {
-							vm, _ := v.(central.ValorMR)
-							return e.St.GravarMR(ctx, url, vm, erro)
-						},
-					})
+					vistas[m.URL] = true
+					cs = append(cs, e.consultaMR(ctx, m.URL, ttlEnc))
 				}
 			}
 		}
@@ -283,6 +444,9 @@ func (e *Enriquecedor) atualizarTaiga(ctx context.Context, snap central.Snapshot
 	vistas := map[string]bool{}
 	for _, c := range snap.Coordenadores {
 		for _, o := range c.Ondas {
+			if o.EncerradaEm != nil {
+				continue
+			}
 			for _, u := range o.US {
 				if vistas[u.Chave] {
 					continue

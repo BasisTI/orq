@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/enriquecer"
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
 	"github.com/spf13/cobra"
@@ -213,7 +214,7 @@ diário.`,
 
 	encerrar := &cobra.Command{
 		Use:   "encerrar <id>",
-		Short: "Encerra a onda; as US ficam como estão",
+		Short: "Consulta MRs não terminais e encerra a onda; as US ficam como estão",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -233,12 +234,64 @@ diário.`,
 			if coord != nil {
 				nome = coord.Nome
 			}
+			if err := st.ConferirOperacao(ctx, id); err != nil {
+				return err
+			}
+			antes, err := st.VerOnda(ctx, id)
+			if err != nil {
+				return err
+			}
+			enr := &enriquecer.Enriquecedor{St: st, F: enriquecer.Ferramentas{Env: a.Env}}
+			var mrsRes *enriquecer.ResultadoFonte
+			tentadas := map[string]bool{}
+			if antes.EncerradaEm == nil {
+				if urls := enriquecer.URLsMRsNaoTerminais(antes); len(urls) > 0 {
+					for _, u := range urls {
+						tentadas[u] = true
+					}
+					r, err := enr.AtualizarMRsURLs(ctx, urls, true)
+					if err != nil {
+						return err
+					}
+					mrsRes = &r
+				}
+			}
 			o, err := st.EncerrarOnda(ctx, nome, id)
 			if err != nil {
 				return err
 			}
+			// Reconciliação de vínculos tardios: MRs adicionadas entre VerOnda e EncerrarOnda.
+			var novas []string
+			for _, u := range enriquecer.URLsMRsNaoTerminais(o) {
+				if !tentadas[u] {
+					novas = append(novas, u)
+				}
+			}
+			if len(novas) > 0 {
+				r2, err2 := enr.AtualizarMRsURLs(ctx, novas, true)
+				if mrsRes == nil {
+					mrsRes = &enriquecer.ResultadoFonte{Erros: []enriquecer.ErroChave{}}
+				}
+				if err2 != nil {
+					e := output.AsError(err2)
+					for _, u := range novas {
+						mrsRes.Erros = append(mrsRes.Erros, enriquecer.ErroChave{
+							Chave: u,
+							Erro:  central.Erro{Codigo: e.Code, Mensagem: e.Cause},
+						})
+					}
+				} else {
+					mrsRes.Consultadas += r2.Consultadas
+					mrsRes.EmDia += r2.EmDia
+					mrsRes.Suspensas += r2.Suspensas
+					mrsRes.Erros = append(mrsRes.Erros, r2.Erros...)
+					if atual, errVer := st.VerOnda(ctx, id); errVer == nil {
+						o = atual
+					}
+				}
+			}
 			a.avisarPendenciasAbertas(ctx, st, o.ID, "")
-			return a.emitOnda(ctx, st, o, textoOndaResumo)
+			return a.emitOndaComMRs(ctx, st, o, mrsRes, textoOndaResumo)
 		},
 	}
 	var projetoAdd, apos string

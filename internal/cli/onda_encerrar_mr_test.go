@@ -1,0 +1,474 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/enriquecer"
+	"github.com/BasisTI/orq/internal/refs"
+)
+
+// forjasFalsas cria scripts gh, glab e taiga falsos que respondem conforme arquivos em resp/<bin>/
+// e registram cada chamada em log/<bin>.
+type forjasFalsas struct {
+	t   *testing.T
+	dir string
+}
+
+func novasForjasFalsas(t *testing.T, env map[string]string) *forjasFalsas {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"d='" + dir + "'\n" +
+		"n=$(basename \"$0\")\n" +
+		"printf '%s ' \"$@\" >> \"$d/log/$n\"; echo >> \"$d/log/$n\"\n" +
+		"k=$(printf '%s_' \"$@\" | LC_ALL=C tr -c 'A-Za-z0-9_.-' '_')\n" +
+		"if [ -f \"$d/resp/$n/$k.hook\" ]; then sh \"$d/resp/$n/$k.hook\"; fi\n" +
+		"if [ -f \"$d/resp/$n/$k.err\" ]; then cat \"$d/resp/$n/$k.err\" >&2; exit 1; fi\n" +
+		"if [ -f \"$d/resp/$n/$k.out\" ]; then cat \"$d/resp/$n/$k.out\"; exit 0; fi\n" +
+		"exit 0\n"
+	for _, n := range []string{"gh", "glab", "taiga"} {
+		for _, sub := range []string{"bin", "log", "resp/" + n} {
+			if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p := filepath.Join(dir, "bin", n)
+		if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		env[enriquecer.VariavelBin[n]] = p
+	}
+	return &forjasFalsas{t: t, dir: dir}
+}
+
+func chaveForja(args ...string) string {
+	var b strings.Builder
+	for _, a := range args {
+		b.WriteString(a + "_")
+	}
+	s := b.String()
+	var out strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.' || c == '-' {
+			out.WriteByte(c)
+		} else {
+			out.WriteByte('_')
+		}
+	}
+	return out.String()
+}
+
+func (f *forjasFalsas) responder(bin, body string, erro bool, args ...string) {
+	f.t.Helper()
+	base := filepath.Join(f.dir, "resp", bin, chaveForja(args...))
+	_ = os.Remove(base + ".out")
+	_ = os.Remove(base + ".err")
+	ext := ".out"
+	if erro {
+		ext = ".err"
+	}
+	if err := os.WriteFile(base+ext, []byte(body), 0o644); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *forjasFalsas) chamadas(bin string) []string {
+	f.t.Helper()
+	p := filepath.Join(f.dir, "log", bin)
+	b, err := os.ReadFile(p)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	_ = os.Remove(p)
+	return strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+}
+
+func getPublico(t *testing.T, url string) string {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s: status %d: %s", url, resp.StatusCode, string(b))
+	}
+	return string(b)
+}
+
+// R1.1: merge seguido de `orq onda encerrar` imediato (com cache fresco "pronta") grava
+// mr.estado antes de onda.encerrar e faz a página pública da spec passar de "aprovada" para "entregue".
+// Também valida que spec atual ou substituída mesclada isoladamente mantém "aprovada".
+func TestOndaEncerrarAtualizaMRsEAtualizaSpecPublica(t *testing.T) {
+	env := ambiente(t)
+	ff := novasForjasFalsas(t, env)
+	env["ORQ_WEB_PUBLICO_URL"] = env["ORQ_SERVIDOR_URL"]
+
+	const (
+		prSpecAnt = "https://github.com/BasisTI/orq/pull/60"
+		prSpec    = "https://github.com/BasisTI/orq/pull/61"
+		prCod     = "https://github.com/BasisTI/orq/pull/49"
+	)
+
+	ok(t, env, "coord", "registrar", "a", "--projeto", "orq")
+	ok(t, env, "onda", "criar", "o", "--nome", "teste", "--us", "61")
+	ok(t, env, "spec", "registrar", "61", "--caminho", "docs/specs/x/tg-61-a", "--mr", prSpecAnt)
+	ok(t, env, "spec", "registrar", "61", "--caminho", "docs/specs/x/tg-61-b", "--mr", prSpec, "--substituir")
+	ok(t, env, "mr", "add", "61", prCod)
+
+	var linkSaida LinkGeradoSaida
+	if err := json.Unmarshal([]byte(ok(t, env, "spec", "link", "gerar", "61", "--para", "cliente")), &linkSaida); err != nil {
+		t.Fatal(err)
+	}
+
+	// Grava conteúdo da spec no cache para a página pública ter conteúdo disponível.
+	st, err := central.Open(context.Background(), env["ORQ_DATABASE_URL"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.GravarVersaoSpec(context.Background(), refs.US{Projeto: "orq", Ref: 61}, "docs/specs/x/tg-61-b", prSpec, "sha1234", true,
+		[]central.ArquivoSpec{{Caminho: "docs/specs/x/tg-61-b/spec.md", Papel: central.PapelPasta, Conteudo: "# Spec 61\n", Tamanho: 10}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Specs (atual e anterior substituída) mescladas; PR do código "pronta" no cache (fresco).
+	ff.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/60")
+	ff.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/61")
+	ff.responder("gh", `{"state":"open","draft":false,"merged":false,"mergeable_state":"clean"}`, false, "api", "repos/BasisTI/orq/pulls/49")
+	ff.responder("gh", `{"statusCheckRollup":[],"reviewDecision":"APPROVED"}`, false, "pr", "view", "49", "-R", "BasisTI/orq", "--json", "statusCheckRollup,reviewDecision")
+	ok(t, env, "atualizar", "--fonte", "mr")
+	ff.chamadas("gh")
+
+	// Antes do merge do código, mesmo com ambas as MRs de spec mescladas, a rota pública mostra "aprovada" (não "entregue").
+	htmlAntes := getPublico(t, linkSaida.URL)
+	if !strings.Contains(htmlAntes, central.PublicoAprovada) || strings.Contains(htmlAntes, central.PublicoEntregue) {
+		t.Fatalf("rota pública antes do merge: esperava %q e não %q\n%s", central.PublicoAprovada, central.PublicoEntregue, htmlAntes)
+	}
+
+	// Merge ocorre na forja logo antes do encerramento (cache ainda dentro do TTL de 60s).
+	ff.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/49")
+
+	var encSaida struct {
+		central.Onda
+		MRsAtualizadas *enriquecer.ResultadoFonte `json:"mrs_atualizadas"`
+	}
+	if err := json.Unmarshal([]byte(ok(t, env, "onda", "encerrar", "1")), &encSaida); err != nil {
+		t.Fatal(err)
+	}
+	// Somente a MR não terminal (#49) foi consultada; #60 e #61 já eram mescladas.
+	if encSaida.MRsAtualizadas == nil || encSaida.MRsAtualizadas.Consultadas != 1 || len(encSaida.MRsAtualizadas.Erros) != 0 {
+		t.Fatalf("mrs_atualizadas = %+v", encSaida.MRsAtualizadas)
+	}
+	if got := ff.chamadas("gh"); len(got) != 1 || !strings.Contains(got[0], "pulls/49") {
+		t.Fatalf("chamadas gh no encerrar = %v, queria apenas pulls/49", got)
+	}
+
+	// Onda retornada traz MR #49 já mesclada.
+	var est49 string
+	for _, m := range encSaida.US[0].MRs {
+		if m.URL == prCod && m.Estado != nil {
+			est49 = *m.Estado
+		}
+	}
+	if est49 != "mesclada" {
+		t.Fatalf("estado da MR #49 na saída do encerrar = %q, queria mesclada", est49)
+	}
+
+	// Diário tem um único mr.estado -> mesclada para #49, ANTES de onda.encerrar.
+	var evs []central.Evento
+	if err := json.Unmarshal([]byte(ok(t, env, "diario", "--onda", "1")), &evs); err != nil {
+		t.Fatal(err)
+	}
+	mrMescladaIdx, encIdx, contMesclada := -1, -1, 0
+	for i, ev := range evs {
+		if ev.Tipo == "onda.encerrar" {
+			encIdx = i
+		}
+		if ev.Tipo == "mr.estado" && strings.Contains(string(ev.Detalhe), prCod) {
+			var d struct {
+				Para string `json:"para"`
+			}
+			_ = json.Unmarshal(ev.Detalhe, &d)
+			if d.Para == "mesclada" {
+				contMesclada++
+				mrMescladaIdx = i
+			}
+		}
+	}
+	if contMesclada != 1 || mrMescladaIdx < 0 || encIdx < 0 || mrMescladaIdx > encIdx {
+		t.Fatalf("diário = contMesclada=%d mrIdx=%d encIdx=%d", contMesclada, mrMescladaIdx, encIdx)
+	}
+
+	// Rota pública HTTP e Store.SpecPorHash agora mostram "entregue".
+	htmlDepois := getPublico(t, linkSaida.URL)
+	if !strings.Contains(htmlDepois, central.PublicoEntregue) {
+		t.Fatalf("rota pública após encerrar não mostra %q:\n%s", central.PublicoEntregue, htmlDepois)
+	}
+	codigo := strings.TrimPrefix(linkSaida.URL, env["ORQ_SERVIDOR_URL"]+"/s/")
+	sp, err := st.SpecPorHash(context.Background(), central.HashCodigoLink(codigo))
+	if err != nil || sp.Estado != central.PublicoEntregue {
+		t.Fatalf("SpecPorHash = %+v, %v", sp, err)
+	}
+
+	// Encerrar onda já encerrada retorna onda_encerrada sem consultar forja.
+	ff.chamadas("gh")
+	if r := rodar(t, env, "onda", "encerrar", "1"); r.code != 4 || !strings.Contains(r.err, "onda_encerrada") {
+		t.Fatalf("encerrar de novo = %+v", r)
+	}
+	if got := ff.chamadas("gh"); len(got) != 0 {
+		t.Fatalf("chamou forja em onda já encerrada: %v", got)
+	}
+}
+
+// R1.1 + R1.3: terminalidade no encerramento (sem chamadas à forja) e 401 misto sem bloquear encerramento.
+func TestOndaEncerrarTerminalidadeE401Misto(t *testing.T) {
+	env := ambiente(t)
+	ff := novasForjasFalsas(t, env)
+	ok(t, env, "coord", "registrar", "a", "--projeto", "orq")
+
+	// Onda 1: todas as MRs já terminais (mesclada e fechada) -> zero chamadas à forja.
+	ok(t, env, "onda", "criar", "o1", "--nome", "o1", "--us", "1")
+	ok(t, env, "mr", "add", "1", "https://github.com/BasisTI/orq/pull/1")
+	ok(t, env, "mr", "add", "1", "https://github.com/BasisTI/orq/pull/2")
+	ff.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/1")
+	ff.responder("gh", `{"state":"closed","draft":false,"merged":false,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/2")
+	ok(t, env, "atualizar", "--fonte", "mr")
+	ff.chamadas("gh")
+	out1 := ok(t, env, "onda", "encerrar", "1")
+	if strings.Contains(out1, "mrs_atualizadas") {
+		t.Fatalf("mrs_atualizadas devia ser omitido quando tudo já é terminal: %s", out1)
+	}
+	if got := ff.chamadas("gh"); len(got) != 0 {
+		t.Fatalf("consultou forja para MRs terminais: %v", got)
+	}
+
+	// Onda 2: 2 GitHub (401 no 1º suspende o 2º) + 1 GitLab (mesclada) -> encerra com aviso e contagem suspensa.
+	ok(t, env, "onda", "criar", "o2", "--nome", "o2", "--us", "2")
+	const (
+		gh1 = "https://github.com/BasisTI/orq/pull/20"
+		gh2 = "https://github.com/BasisTI/orq/pull/21"
+		gl1 = "https://gitlab.basis.com.br/basis/app/-/merge_requests/9"
+	)
+	ok(t, env, "mr", "add", "2", gh1)
+	ok(t, env, "mr", "add", "2", gh2)
+	ok(t, env, "mr", "add", "2", gl1)
+	ff.responder("gh", "HTTP 401: Bad credentials", true, "api", "repos/BasisTI/orq/pulls/20")
+	ff.responder("glab", `{"state":"merged","draft":false,"detailed_merge_status":"not_open","merged_at":"2026-12-17T10:00:00Z","web_url":"`+gl1+`"}`, false,
+		"api", "--hostname", "gitlab.basis.com.br", "projects/basis%2Fapp/merge_requests/9")
+
+	txt := ok(t, env, "--output", "text", "onda", "encerrar", "2")
+	if !strings.Contains(txt, "aviso: MR "+gh1) || !strings.Contains(txt, "1 MR(s) suspensa(s) por autenticação") {
+		t.Fatalf("saída texto sem aviso esperado:\n%s", txt)
+	}
+	var o2 central.Onda
+	if err := json.Unmarshal([]byte(ok(t, env, "onda", "ver", "2")), &o2); err != nil {
+		t.Fatal(err)
+	}
+	if o2.EncerradaEm == nil {
+		t.Fatal("onda 2 não foi encerrada")
+	}
+	var estGL string
+	for _, m := range o2.US[0].MRs {
+		if m.URL == gl1 && m.Estado != nil {
+			estGL = *m.Estado
+		}
+	}
+	if estGL != "mesclada" {
+		t.Fatalf("GL = %q, queria mesclada", estGL)
+	}
+}
+
+// R1.3: vínculo tardio adicionado entre VerOnda e EncerrarOnda é reconciliado na saída do encerrar.
+func TestOndaEncerrarReconciliaVinculoTardio(t *testing.T) {
+	env := ambiente(t)
+	ff := novasForjasFalsas(t, env)
+	ok(t, env, "coord", "registrar", "a", "--projeto", "orq")
+	ok(t, env, "onda", "criar", "o", "--nome", "o", "--us", "10")
+	const (
+		pr1 = "https://github.com/BasisTI/orq/pull/101"
+		pr2 = "https://github.com/BasisTI/orq/pull/102"
+	)
+	ok(t, env, "mr", "add", "10", pr1)
+	ff.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/101")
+	ff.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/102")
+
+	// Quando o encerrar consulta pr1, um gancho sincronizado adiciona pr2 na mesma US antes de EncerrarOnda.
+	entrou := filepath.Join(t.TempDir(), "entrou")
+	liberar := filepath.Join(t.TempDir(), "liberar")
+	hookPath := filepath.Join(ff.dir, "resp", "gh", chaveForja("api", "repos/BasisTI/orq/pulls/101")+".hook")
+	hookScript := ": > '" + entrou + "'\nwhile [ ! -f '" + liberar + "' ]; do sleep 0.01; done\n"
+	if err := os.WriteFile(hookPath, []byte(hookScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan string, 1)
+	go func() {
+		done <- ok(t, env, "onda", "encerrar", "1")
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(entrou); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timeout esperando hook de pr1")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Adiciona pr2 depois de VerOnda e antes de EncerrarOnda.
+	ok(t, env, "mr", "add", "10", pr2)
+	if err := os.WriteFile(liberar, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out := <-done
+	var o central.Onda
+	if err := json.Unmarshal([]byte(out), &o); err != nil {
+		t.Fatal(err)
+	}
+	estados := map[string]string{}
+	for _, m := range o.US[0].MRs {
+		if m.Estado != nil {
+			estados[m.URL] = *m.Estado
+		}
+	}
+	if estados[pr1] != "mesclada" || estados[pr2] != "mesclada" {
+		t.Fatalf("vínculo tardio não reconciliado: %+v", estados)
+	}
+}
+
+// R1.4: `orq atualizar --fonte mr --forcar --us <ref>` em onda encerrada, filtro estrito,
+// erro por chave com exit 0, URL compartilhada, referência ambígua, fechada reaberta,
+// idempotência e autorização por papéis.
+func TestAtualizarPorUSEncerrada(t *testing.T) {
+	env := ambiente(t)
+	ff := novasForjasFalsas(t, env)
+	ok(t, env, "coord", "registrar", "a", "--projeto", "orq")
+	ok(t, env, "onda", "criar", "o1", "--nome", "o1", "--us", "61,62")
+	const (
+		pr61 = "https://github.com/BasisTI/orq/pull/49"
+		pr62 = "https://github.com/BasisTI/orq/pull/50"
+	)
+	ok(t, env, "mr", "add", "61", pr61)
+	ok(t, env, "mr", "add", "62", pr62)
+
+	// Ambas inicialmente "pronta" / "fechada", depois encerra a onda.
+	ff.responder("gh", `{"state":"open","draft":false,"merged":false,"mergeable_state":"clean"}`, false, "api", "repos/BasisTI/orq/pulls/49")
+	ff.responder("gh", `{"statusCheckRollup":[],"reviewDecision":"APPROVED"}`, false, "pr", "view", "49", "-R", "BasisTI/orq", "--json", "statusCheckRollup,reviewDecision")
+	ff.responder("gh", `{"state":"closed","draft":false,"merged":false,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/50")
+	ok(t, env, "onda", "encerrar", "1")
+	ff.chamadas("gh")
+	ff.chamadas("taiga")
+
+	// --us com --fonte herdr falha com exit 2 (uso).
+	if r := rodar(t, env, "atualizar", "--fonte", "herdr", "--us", "orq/61"); r.code != 2 || !strings.Contains(r.err, `"uso"`) {
+		t.Fatalf("--us + herdr = %+v", r)
+	}
+
+	// Forja falha para pr61: saída 0 mas erro reportado por chave.
+	ff.responder("gh", "HTTP 502: Bad Gateway", true, "api", "repos/BasisTI/orq/pulls/49")
+	var rErro enriquecer.Resultado
+	if err := json.Unmarshal([]byte(ok(t, env, "atualizar", "--fonte", "mr", "--forcar", "--us", "orq/61")), &rErro); err != nil {
+		t.Fatal(err)
+	}
+	if len(rErro.Fontes["mr"].Erros) != 1 || rErro.Fontes["mr"].Erros[0].Chave != pr61 || rErro.Tokens != nil || rErro.Fontes["taiga"] != nil {
+		t.Fatalf("erro por chave = %+v", rErro)
+	}
+	if got := ff.chamadas("taiga"); len(got) != 0 {
+		t.Fatalf("chamou taiga com --fonte mr: %v", got)
+	}
+	if got := ff.chamadas("gh"); len(got) != 1 || !strings.Contains(got[0], "pulls/49") {
+		t.Fatalf("tocou outra URL além de pr61: %v", got)
+	}
+
+	// Agora forja responde "mesclada" para pr61; atualiza apenas pr61.
+	ff.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/49")
+	var rOK enriquecer.Resultado
+	if err := json.Unmarshal([]byte(ok(t, env, "atualizar", "--fonte", "mr", "--forcar", "--us", "orq/61")), &rOK); err != nil {
+		t.Fatal(err)
+	}
+	if rOK.Fontes["mr"].Consultadas != 1 || len(rOK.Fontes["mr"].Erros) != 0 {
+		t.Fatalf("rOK = %+v", rOK.Fontes["mr"])
+	}
+
+	// Repetir a correção não duplica evento mr.estado.
+	var evsAntes []central.Evento
+	_ = json.Unmarshal([]byte(ok(t, env, "diario", "--us", "orq/61")), &evsAntes)
+	ok(t, env, "atualizar", "--fonte", "mr", "--forcar", "--us", "orq/61")
+	var evsDepois []central.Evento
+	_ = json.Unmarshal([]byte(ok(t, env, "diario", "--us", "orq/61")), &evsDepois)
+	if len(evsDepois) != len(evsAntes) {
+		t.Fatalf("repetição gerou evento extra: %d -> %d", len(evsAntes), len(evsDepois))
+	}
+
+	// Recuperação de MR fechada reaberta por referência qualificada em onda encerrada.
+	ff.responder("gh", `{"state":"open","draft":false,"merged":false,"mergeable_state":"clean"}`, false, "api", "repos/BasisTI/orq/pulls/50")
+	ff.responder("gh", `{"statusCheckRollup":[],"reviewDecision":"APPROVED"}`, false, "pr", "view", "50", "-R", "BasisTI/orq", "--json", "statusCheckRollup,reviewDecision")
+	ok(t, env, "atualizar", "--fonte", "mr", "--forcar", "--us", "orq/62")
+	var o1 central.Onda
+	_ = json.Unmarshal([]byte(ok(t, env, "onda", "ver", "1")), &o1)
+	if o1.US[1].MRs[0].Estado == nil || *o1.US[1].MRs[0].Estado != "pronta" {
+		t.Fatalf("pr62 fechada reaberta = %+v", o1.US[1].MRs[0])
+	}
+
+	// URL compartilhada entre duas US próprias propaga para ambos os vínculos.
+	ok(t, env, "onda", "criar", "o2", "--nome", "o2", "--projeto", "outro", "--us", "61")
+	ok(t, env, "mr", "add", "outro/61", pr61)
+	ok(t, env, "atualizar", "--fonte", "mr", "--forcar", "--us", "orq/61")
+	var o2 central.Onda
+	_ = json.Unmarshal([]byte(ok(t, env, "onda", "ver", "2")), &o2)
+	if o2.US[0].MRs[0].Estado == nil || *o2.US[0].MRs[0].Estado != "mesclada" {
+		t.Fatalf("URL compartilhada não propagou: %+v", o2.US[0].MRs[0])
+	}
+
+	// Referência ambígua (61 existe em orq e em outro, sem coordenador para desempatar) -> exit 2 ref_ambigua.
+	semCoord := map[string]string{
+		"ORQ_SERVIDOR_URL": env["ORQ_SERVIDOR_URL"],
+		"ORQ_STATE_DIR":    env["ORQ_STATE_DIR"],
+		"ORQ_TRABALHO_DIR": env["ORQ_TRABALHO_DIR"],
+		"HERDR_PANE_ID":    "wZ:p99",
+	}
+	if r := rodar(t, semCoord, "atualizar", "--fonte", "mr", "--forcar", "--us", "61"); r.code != 2 || !strings.Contains(r.err, "ref_ambigua") {
+		t.Fatalf("ref ambígua = %+v", r)
+	}
+}
+
+// R1.4 + papéis: Gerente em onda alheia recebe somente_comunicacao sem acionar a forja.
+func TestPapeisEncerrarEAtualizarUSNaoChamamForja(t *testing.T) {
+	maquina := pessoas(t)
+	ana, gil := maquina("sub-ana", false), maquina("sub-gil", true)
+	ff := novasForjasFalsas(t, gil)
+
+	ok(t, ana, "coord", "registrar", "ca", "--projeto", "orq")
+	ok(t, ana, "onda", "criar", "da ana", "--nome", "daana", "--us", "61", "--coord", "ca")
+	ok(t, ana, "mr", "add", "orq/61", "https://github.com/BasisTI/orq/pull/49")
+
+	if r := rodar(t, gil, "onda", "encerrar", "1"); r.code != 4 || !strings.Contains(r.err, "somente_comunicacao") {
+		t.Fatalf("gerente encerrar = %+v", r)
+	}
+	if r := rodar(t, gil, "atualizar", "--fonte", "mr", "--forcar", "--us", "orq/61"); r.code != 4 || !strings.Contains(r.err, "somente_comunicacao") {
+		t.Fatalf("gerente atualizar --us = %+v", r)
+	}
+	if got := ff.chamadas("gh"); len(got) != 0 {
+		t.Fatalf("gerente disparou forja em onda alheia: %v", got)
+	}
+}
