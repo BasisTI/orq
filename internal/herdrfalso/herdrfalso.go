@@ -7,6 +7,7 @@ package herdrfalso
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -58,12 +59,45 @@ func (e *Estado) Salvar(dir string) error {
 	if err != nil {
 		return err
 	}
-	// Atômico: um teste lê o estado enquanto o daemon chama o herdr falso.
-	tmp := filepath.Join(dir, ".estado.json.tmp")
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	// Atômico: arquivo temporário único no mesmo diretório evita corrida de escrita e garante
+	// que leitores concorrentes sempre vejam um JSON completo.
+	f, err := os.CreateTemp(dir, ".estado.json.*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(dir, "estado.json"))
+	tmp := f.Name()
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, "estado.json")); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// Atualizar executa um ciclo ler-modificar-gravar sob trava exclusiva em dir.
+// Se fn devolver erro, a mutação é descartada sem alterar estado.json e a trava é liberada.
+func Atualizar(dir string, fn func(*Estado) error) error {
+	destravar, err := travarEstado(dir)
+	if err != nil {
+		return err
+	}
+	defer destravar()
+	e, err := Ler(dir)
+	if err != nil {
+		return err
+	}
+	if err := fn(e); err != nil {
+		return err
+	}
+	return e.Salvar(dir)
 }
 
 func Ler(dir string) (*Estado, error) {
@@ -226,280 +260,319 @@ func ratioDe(args []string) float64 {
 	return 0.5
 }
 
-// Main executa uma chamada do herdr falso; devolve o código de saída.
+var errSemSalvar = errors.New("descartar mutacao sem salvar")
+
+func acharAgente(e *Estado, alvo string) string {
+	var id string
+	for pid, p := range e.Panes {
+		if p.Status != "" && (pid == alvo || p.Nome == alvo) {
+			id = pid
+		}
+	}
+	return id
+}
+
 // Main executa uma chamada do herdr falso, com o estado e o log em dir; devolve o código de saída.
 func Main(args []string, dir string) int {
-	f, _ := os.OpenFile(filepath.Join(dir, "log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	fmt.Fprintln(f, strings.Join(args, "|")+"|")
-	f.Close()
-	e, err := Ler(dir)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 90
+	if f, err := os.OpenFile(filepath.Join(dir, "log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+		_, _ = f.WriteString(strings.Join(args, "|") + "|\n")
+		_ = f.Close()
 	}
 	erro := func(code, msg string) int {
 		b, _ := json.Marshal(map[string]any{"error": map[string]string{"code": code, "message": msg}})
 		fmt.Println(string(b))
 		return 1
 	}
-	res := func(v any) int {
-		if err := e.Salvar(dir); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 90
-		}
+	erroStderr := func(code, msg string) int {
+		b, _ := json.Marshal(map[string]any{"error": map[string]string{"code": code, "message": msg}})
+		fmt.Fprintln(os.Stderr, string(b))
+		return 1
+	}
+	responder := func(v any) int {
 		b, _ := json.Marshal(map[string]any{"result": v})
 		fmt.Println(string(b))
 		return 0
 	}
 	if len(args) < 2 {
-		return res(map[string]any{})
+		return responder(map[string]any{})
 	}
+	cmd := args[0] + " " + args[1]
 	rest := args[2:]
-	switch args[0] + " " + args[1] {
-	case "workspace list":
-		var ws []map[string]string
-		ids := make([]string, 0, len(e.Workspaces))
-		for id := range e.Workspaces {
-			ids = append(ids, id)
+
+	// Comandos somente leitura não adquirem trava nem gravam estado.json: Salvar atômico garante
+	// leitura consistente sem risco de sobrescrever mutações concorrentes.
+	switch cmd {
+	case "workspace list", "workspace focus", "pane list", "pane layout", "api snapshot", "agent get", "pane process-info":
+		e, err := Ler(dir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 90
 		}
-		sort.Strings(ids)
-		for _, id := range ids {
-			ws = append(ws, map[string]string{"workspace_id": id, "label": e.Workspaces[id]})
-		}
-		return res(map[string]any{"workspaces": ws})
-	case "workspace create":
-		e.Workspaces["wT"] = opcao(rest, "--label")
-		e.ProxPane = 1
-		aba := "wT:t1"
-		e.Abas[aba] = &No{Pane: "wT:p1"}
-		e.AbaWS[aba] = "wT"
-		e.ProxAba = 2
-		e.Panes["wT:p1"] = &Pane{}
-		return res(map[string]any{"workspace": map[string]string{"workspace_id": "wT"}, "tab": map[string]string{"tab_id": aba}, "root_pane": map[string]string{"pane_id": "wT:p1"}})
-	case "workspace focus":
-		return res(map[string]any{})
-	case "pane list":
-		ws := opcao(rest, "--workspace")
-		var abas []string
-		for aba := range e.Abas {
-			if e.AbaWS[aba] == ws {
-				abas = append(abas, aba)
+		switch cmd {
+		case "workspace list":
+			var ws []map[string]string
+			ids := make([]string, 0, len(e.Workspaces))
+			for id := range e.Workspaces {
+				ids = append(ids, id)
 			}
-		}
-		sort.Strings(abas)
-		lp := []map[string]string{}
-		for _, aba := range abas {
-			var ids []string
-			e.Abas[aba].Folhas(&ids)
+			sort.Strings(ids)
 			for _, id := range ids {
-				lp = append(lp, map[string]string{"pane_id": id, "label": e.Panes[id].Rotulo, "tab_id": aba})
+				ws = append(ws, map[string]string{"workspace_id": id, "label": e.Workspaces[id]})
 			}
-		}
-		return res(map[string]any{"panes": lp})
-	case "pane layout":
-		aba := e.AbaDe(opcao(rest, "--pane"))
-		if aba == "" {
-			return erro("pane_not_found", "pane")
-		}
-		return res(map[string]any{"layout": e.layout(aba), "type": "pane_layout"})
-	case "pane split":
-		alvo := rest[0]
-		aba := e.AbaDe(alvo)
-		if aba == "" {
-			return erro("pane_not_found", alvo)
-		}
-		novo := e.novoPane(e.AbaWS[aba])
-		Dividir(e.Abas[aba], alvo, novo, opcao(rest, "--direction"), ratioDe(rest))
-		e.Panes[novo] = &Pane{}
-		return res(map[string]any{"pane": map[string]string{"pane_id": novo}})
-	case "pane move":
-		pane := rest[0]
-		de := e.AbaDe(pane)
-		if de == "" {
-			return erro("pane_not_found", pane)
-		}
-		ws := e.AbaWS[de]
-		var destino string
-		if contem(rest, "--new-tab") {
-			e.ProxAba++
-			destino = fmt.Sprintf("%s:t%d", ws, e.ProxAba)
-		} else {
-			destino = opcao(rest, "--tab")
-			if destino == de {
-				return erro("same_tab", "o pane já está nessa aba")
-			}
-			if e.Abas[destino] == nil {
-				return erro("tab_not_found", destino)
-			}
-		}
-		e.Abas[de] = Retirar(e.Abas[de], pane)
-		if e.Abas[de] == nil {
-			delete(e.Abas, de)
-			delete(e.AbaWS, de)
-		}
-		if contem(rest, "--new-tab") {
-			e.Abas[destino] = &No{Pane: pane}
-			e.AbaWS[destino] = ws
-		} else {
-			alvo := opcao(rest, "--target-pane")
-			if alvo == "" {
-				var fs []string
-				e.Abas[destino].Folhas(&fs)
-				alvo = fs[0] // o pane focado: o primeiro
-			}
-			if !Dividir(e.Abas[destino], alvo, pane, opcao(rest, "--split"), ratioDe(rest)) {
-				return erro("target_not_found", alvo)
-			}
-		}
-		return res(map[string]any{"move_result": map[string]any{"changed": true, "pane": map[string]string{"pane_id": pane, "tab_id": destino}, "previous_pane_id": pane}})
-	case "pane resize":
-		pane := opcao(rest, "--pane")
-		aba := e.AbaDe(pane)
-		if aba == "" {
-			return erro("pane_not_found", pane)
-		}
-		quantia, _ := strconv.ParseFloat(opcao(rest, "--amount"), 64)
-		dir := opcao(rest, "--direction")
-		eixo := "right"
-		if dir == "up" || dir == "down" {
-			eixo = "down"
-		}
-		// O ancestral mais próximo no eixo: a recursão volta das folhas para a raiz, e o primeiro que casa é o mais próximo.
-		var no *No
-		var acha func(n *No) bool
-		acha = func(n *No) bool {
-			if n.Pane != "" {
-				return n.Pane == pane
-			}
-			if acha(n.A) || acha(n.B) {
-				if no == nil && n.Direcao == eixo {
-					no = n
+			return responder(map[string]any{"workspaces": ws})
+		case "workspace focus":
+			return responder(map[string]any{})
+		case "pane list":
+			ws := opcao(rest, "--workspace")
+			var abas []string
+			for aba := range e.Abas {
+				if e.AbaWS[aba] == ws {
+					abas = append(abas, aba)
 				}
-				return true
 			}
-			return false
-		}
-		acha(e.Abas[aba])
-		if no == nil {
-			return erro("cannot_resize", "sem divisão")
-		}
-		if dir == "up" || dir == "left" {
-			quantia = -quantia
-		}
-		no.Ratio = max(0.1, min(0.9, no.Ratio+quantia))
-		return res(map[string]any{})
-	case "pane close":
-		pane := rest[0]
-		aba := e.AbaDe(pane)
-		if aba == "" {
-			return erro("pane_not_found", pane)
-		}
-		ws := e.AbaWS[aba]
-		e.Abas[aba] = Retirar(e.Abas[aba], pane)
-		if e.Abas[aba] == nil {
-			delete(e.Abas, aba)
-			delete(e.AbaWS, aba)
-		}
-		delete(e.Panes, pane)
-		// Fechar o último pane do workspace remove o workspace (Herdr 0.9.3).
-		restam := false
-		for _, w := range e.AbaWS {
-			restam = restam || w == ws
-		}
-		if !restam {
-			delete(e.Workspaces, ws)
-		}
-		return res(map[string]any{})
-	case "pane rename":
-		e.Panes[rest[0]].Rotulo = rest[1]
-		return res(map[string]any{})
-	case "agent rename":
-		// Como o herdr: o alvo é o pane (ou o nome) de um agente; sem agente, agent_not_found.
-		for pid, p := range e.Panes {
-			if p.Status != "" && (pid == rest[0] || p.Nome == rest[0]) {
-				p.Nome = rest[1]
-				return res(map[string]any{})
+			sort.Strings(abas)
+			lp := []map[string]string{}
+			for _, aba := range abas {
+				var ids []string
+				e.Abas[aba].Folhas(&ids)
+				for _, id := range ids {
+					lp = append(lp, map[string]string{"pane_id": id, "label": e.Panes[id].Rotulo, "tab_id": aba})
+				}
 			}
-		}
-		b, _ := json.Marshal(map[string]any{"error": map[string]string{"code": "agent_not_found", "message": "agent target " + rest[0] + " not found"}})
-		fmt.Fprintln(os.Stderr, string(b))
-		return 1
-	case "api snapshot":
-		// Os panes (com o rótulo) e os agentes (os panes com Status), no formato de session.snapshot.
-		ids := make([]string, 0, len(e.Panes))
-		for id := range e.Panes {
-			ids = append(ids, id)
-		}
-		sort.Strings(ids)
-		panes, agentes := []map[string]any{}, []map[string]any{}
-		for _, id := range ids {
+			return responder(map[string]any{"panes": lp})
+		case "pane layout":
+			aba := e.AbaDe(opcao(rest, "--pane"))
+			if aba == "" {
+				return erro("pane_not_found", "pane")
+			}
+			return responder(map[string]any{"layout": e.layout(aba), "type": "pane_layout"})
+		case "api snapshot":
+			// Os panes (com o rótulo) e os agentes (os panes com Status), no formato de session.snapshot.
+			ids := make([]string, 0, len(e.Panes))
+			for id := range e.Panes {
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+			panes, agentes := []map[string]any{}, []map[string]any{}
+			for _, id := range ids {
+				p := e.Panes[id]
+				ws := ""
+				if aba := e.AbaDe(id); aba != "" {
+					ws = e.AbaWS[aba]
+				}
+				panes = append(panes, map[string]any{"pane_id": id, "workspace_id": ws, "tab_id": e.AbaDe(id), "label": p.Rotulo, "agent_status": "unknown"})
+				if p.Status != "" {
+					agentes = append(agentes, map[string]any{"pane_id": id, "workspace_id": ws, "agent": "claude", "name": p.Nome, "agent_status": p.Status})
+				}
+			}
+			wss := []map[string]any{}
+			for id := range e.Workspaces {
+				wss = append(wss, map[string]any{"workspace_id": id, "label": e.Workspaces[id]})
+			}
+			tabs := []map[string]any{}
+			for aba, ws := range e.AbaWS {
+				tabs = append(tabs, map[string]any{"tab_id": aba, "workspace_id": ws, "label": e.AbaRotulo[aba]})
+			}
+			return responder(map[string]any{"snapshot": map[string]any{"panes": panes, "agents": agentes, "workspaces": wss, "tabs": tabs}})
+		case "agent get":
+			alvo := rest[0]
+			id := acharAgente(e, alvo)
+			if id == "" {
+				// Como o herdr de verdade: o erro em JSON vai para o stderr, com saída 1.
+				return erroStderr("agent_not_found", "agent target "+alvo+" not found")
+			}
 			p := e.Panes[id]
-			ws := ""
-			if aba := e.AbaDe(id); aba != "" {
-				ws = e.AbaWS[aba]
+			return responder(map[string]any{"type": "agent_info", "agent": map[string]any{"pane_id": id, "name": p.Nome, "agent_status": p.Status}})
+		case "pane process-info":
+			pane := opcao(rest, "--pane")
+			p := e.Panes[pane]
+			if p == nil {
+				return erro("pane_not_found", pane)
 			}
-			panes = append(panes, map[string]any{"pane_id": id, "workspace_id": ws, "tab_id": e.AbaDe(id), "label": p.Rotulo, "agent_status": "unknown"})
-			if p.Status != "" {
-				agentes = append(agentes, map[string]any{"pane_id": id, "workspace_id": ws, "agent": "claude", "name": p.Nome, "agent_status": p.Status})
+			grupo, pid, argv := 10, 10, p.Argv
+			if len(argv) == 0 {
+				argv = []string{"/usr/bin/zsh"}
+			} else {
+				grupo, pid = 20, 20
 			}
+			return responder(map[string]any{"process_info": map[string]any{"shell_pid": 10, "foreground_process_group_id": grupo, "foreground_processes": []map[string]any{{"pid": pid, "argv": argv}}}})
 		}
-		wss := []map[string]any{}
-		for id := range e.Workspaces {
-			wss = append(wss, map[string]any{"workspace_id": id, "label": e.Workspaces[id]})
-		}
-		tabs := []map[string]any{}
-		for aba, ws := range e.AbaWS {
-			tabs = append(tabs, map[string]any{"tab_id": aba, "workspace_id": ws, "label": e.AbaRotulo[aba]})
-		}
-		return res(map[string]any{"snapshot": map[string]any{"panes": panes, "agents": agentes, "workspaces": wss, "tabs": tabs}})
-	case "pane run":
-		if !e.TUINaoSobe {
-			e.Panes[rest[0]].Argv = desaspar(rest[1])
-		}
-		return res(map[string]any{})
-	case "agent get", "agent prompt":
-		alvo := rest[0]
-		var id string
-		for pid, p := range e.Panes {
-			if p.Status != "" && (pid == alvo || p.Nome == alvo) {
-				id = pid
+	case "workspace create", "pane split", "pane move", "pane resize", "pane close", "pane rename", "agent rename", "pane run", "agent prompt":
+		var saida any
+		var errCode, errMsg string
+		var errEmStderr bool
+		err := Atualizar(dir, func(e *Estado) error {
+			falhar := func(code, msg string, emStderr bool) error {
+				errCode, errMsg, errEmStderr = code, msg, emStderr
+				return errSemSalvar
 			}
+			switch cmd {
+			case "workspace create":
+				e.Workspaces["wT"] = opcao(rest, "--label")
+				e.ProxPane = 1
+				aba := "wT:t1"
+				e.Abas[aba] = &No{Pane: "wT:p1"}
+				e.AbaWS[aba] = "wT"
+				e.ProxAba = 2
+				e.Panes["wT:p1"] = &Pane{}
+				saida = map[string]any{"workspace": map[string]string{"workspace_id": "wT"}, "tab": map[string]string{"tab_id": aba}, "root_pane": map[string]string{"pane_id": "wT:p1"}}
+			case "pane split":
+				alvo := rest[0]
+				aba := e.AbaDe(alvo)
+				if aba == "" {
+					return falhar("pane_not_found", alvo, false)
+				}
+				novo := e.novoPane(e.AbaWS[aba])
+				Dividir(e.Abas[aba], alvo, novo, opcao(rest, "--direction"), ratioDe(rest))
+				e.Panes[novo] = &Pane{}
+				saida = map[string]any{"pane": map[string]string{"pane_id": novo}}
+			case "pane move":
+				pane := rest[0]
+				de := e.AbaDe(pane)
+				if de == "" {
+					return falhar("pane_not_found", pane, false)
+				}
+				ws := e.AbaWS[de]
+				var destino string
+				if contem(rest, "--new-tab") {
+					e.ProxAba++
+					destino = fmt.Sprintf("%s:t%d", ws, e.ProxAba)
+				} else {
+					destino = opcao(rest, "--tab")
+					if destino == de {
+						return falhar("same_tab", "o pane já está nessa aba", false)
+					}
+					if e.Abas[destino] == nil {
+						return falhar("tab_not_found", destino, false)
+					}
+				}
+				e.Abas[de] = Retirar(e.Abas[de], pane)
+				if e.Abas[de] == nil {
+					delete(e.Abas, de)
+					delete(e.AbaWS, de)
+				}
+				if contem(rest, "--new-tab") {
+					e.Abas[destino] = &No{Pane: pane}
+					e.AbaWS[destino] = ws
+				} else {
+					alvo := opcao(rest, "--target-pane")
+					if alvo == "" {
+						var fs []string
+						e.Abas[destino].Folhas(&fs)
+						alvo = fs[0] // o pane focado: o primeiro
+					}
+					if !Dividir(e.Abas[destino], alvo, pane, opcao(rest, "--split"), ratioDe(rest)) {
+						return falhar("target_not_found", alvo, false)
+					}
+				}
+				saida = map[string]any{"move_result": map[string]any{"changed": true, "pane": map[string]string{"pane_id": pane, "tab_id": destino}, "previous_pane_id": pane}}
+			case "pane resize":
+				pane := opcao(rest, "--pane")
+				aba := e.AbaDe(pane)
+				if aba == "" {
+					return falhar("pane_not_found", pane, false)
+				}
+				quantia, _ := strconv.ParseFloat(opcao(rest, "--amount"), 64)
+				dirResize := opcao(rest, "--direction")
+				eixo := "right"
+				if dirResize == "up" || dirResize == "down" {
+					eixo = "down"
+				}
+				// O ancestral mais próximo no eixo: a recursão volta das folhas para a raiz, e o primeiro que casa é o mais próximo.
+				var no *No
+				var acha func(n *No) bool
+				acha = func(n *No) bool {
+					if n.Pane != "" {
+						return n.Pane == pane
+					}
+					if acha(n.A) || acha(n.B) {
+						if no == nil && n.Direcao == eixo {
+							no = n
+						}
+						return true
+					}
+					return false
+				}
+				acha(e.Abas[aba])
+				if no == nil {
+					return falhar("cannot_resize", "sem divisão", false)
+				}
+				if dirResize == "up" || dirResize == "left" {
+					quantia = -quantia
+				}
+				no.Ratio = max(0.1, min(0.9, no.Ratio+quantia))
+				saida = map[string]any{}
+			case "pane close":
+				pane := rest[0]
+				aba := e.AbaDe(pane)
+				if aba == "" {
+					return falhar("pane_not_found", pane, false)
+				}
+				ws := e.AbaWS[aba]
+				e.Abas[aba] = Retirar(e.Abas[aba], pane)
+				if e.Abas[aba] == nil {
+					delete(e.Abas, aba)
+					delete(e.AbaWS, aba)
+				}
+				delete(e.Panes, pane)
+				// Fechar o último pane do workspace remove o workspace (Herdr 0.9.3).
+				restam := false
+				for _, w := range e.AbaWS {
+					restam = restam || w == ws
+				}
+				if !restam {
+					delete(e.Workspaces, ws)
+				}
+				saida = map[string]any{}
+			case "pane rename":
+				e.Panes[rest[0]].Rotulo = rest[1]
+				saida = map[string]any{}
+			case "agent rename":
+				// Como o herdr: o alvo é o pane (ou o nome) de um agente; sem agente, agent_not_found.
+				for pid, p := range e.Panes {
+					if p.Status != "" && (pid == rest[0] || p.Nome == rest[0]) {
+						p.Nome = rest[1]
+						saida = map[string]any{}
+						return nil
+					}
+				}
+				return falhar("agent_not_found", "agent target "+rest[0]+" not found", true)
+			case "pane run":
+				if !e.TUINaoSobe {
+					e.Panes[rest[0]].Argv = desaspar(rest[1])
+				}
+				saida = map[string]any{}
+			case "agent prompt":
+				alvo := rest[0]
+				id := acharAgente(e, alvo)
+				if id == "" {
+					return falhar("agent_not_found", "agent target "+alvo+" not found", true)
+				}
+				p := e.Panes[id]
+				if p.Status == "blocked" {
+					return falhar("agent_blocked", "agent is blocked", true)
+				}
+				p.Prompts = append(p.Prompts, rest[1])
+				if !p.Fixo {
+					p.Status = "working"
+				}
+				saida = map[string]any{}
+			}
+			return nil
+		})
+		if errors.Is(err, errSemSalvar) {
+			if errEmStderr {
+				return erroStderr(errCode, errMsg)
+			}
+			return erro(errCode, errMsg)
 		}
-		if id == "" {
-			// Como o herdr de verdade: o erro em JSON vai para o stderr, com saída 1.
-			b, _ := json.Marshal(map[string]any{"error": map[string]string{"code": "agent_not_found", "message": "agent target " + alvo + " not found"}})
-			fmt.Fprintln(os.Stderr, string(b))
-			return 1
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 90
 		}
-		p := e.Panes[id]
-		if args[1] == "get" {
-			return res(map[string]any{"type": "agent_info", "agent": map[string]any{"pane_id": id, "name": p.Nome, "agent_status": p.Status}})
-		}
-		if p.Status == "blocked" {
-			b, _ := json.Marshal(map[string]any{"error": map[string]string{"code": "agent_blocked", "message": "agent is blocked"}})
-			fmt.Fprintln(os.Stderr, string(b))
-			return 1
-		}
-		p.Prompts = append(p.Prompts, rest[1])
-		if !p.Fixo {
-			p.Status = "working"
-		}
-		return res(map[string]any{})
-	case "pane process-info":
-		pane := opcao(rest, "--pane")
-		p := e.Panes[pane]
-		if p == nil {
-			return erro("pane_not_found", pane)
-		}
-		grupo, pid, argv := 10, 10, p.Argv
-		if len(argv) == 0 {
-			argv = []string{"/usr/bin/zsh"}
-		} else {
-			grupo, pid = 20, 20
-		}
-		return res(map[string]any{"process_info": map[string]any{"shell_pid": 10, "foreground_process_group_id": grupo, "foreground_processes": []map[string]any{{"pid": pid, "argv": argv}}}})
+		return responder(saida)
 	}
-	return res(map[string]any{})
+	return responder(map[string]any{})
 }
 
 func contem(args []string, nome string) bool {

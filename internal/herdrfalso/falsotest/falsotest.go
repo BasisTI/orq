@@ -75,17 +75,16 @@ func Novo(t *testing.T) *Falso {
 // Agente põe (ou troca) um agente no pane, com o status dado.
 func (f *Falso) Agente(pane, nome, status string) {
 	f.t.Helper()
-	e, err := herdrfalso.Ler(f.Dir)
+	err := herdrfalso.Atualizar(f.Dir, func(e *herdrfalso.Estado) error {
+		p := e.Panes[pane]
+		if p == nil {
+			p = &herdrfalso.Pane{}
+			e.Panes[pane] = p
+		}
+		p.Nome, p.Status = nome, status
+		return nil
+	})
 	if err != nil {
-		f.t.Fatal(err)
-	}
-	p := e.Panes[pane]
-	if p == nil {
-		p = &herdrfalso.Pane{}
-		e.Panes[pane] = p
-	}
-	p.Nome, p.Status = nome, status
-	if err := e.Salvar(f.Dir); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -93,13 +92,16 @@ func (f *Falso) Agente(pane, nome, status string) {
 // AgenteFixo é Agente, mas o status não muda quando o agente recebe um prompt.
 func (f *Falso) AgenteFixo(pane, nome, status string) {
 	f.t.Helper()
-	f.Agente(pane, nome, status)
-	e, err := herdrfalso.Ler(f.Dir)
+	err := herdrfalso.Atualizar(f.Dir, func(e *herdrfalso.Estado) error {
+		p := e.Panes[pane]
+		if p == nil {
+			p = &herdrfalso.Pane{}
+			e.Panes[pane] = p
+		}
+		p.Nome, p.Status, p.Fixo = nome, status, true
+		return nil
+	})
 	if err != nil {
-		f.t.Fatal(err)
-	}
-	e.Panes[pane].Fixo = true
-	if err := e.Salvar(f.Dir); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -107,12 +109,11 @@ func (f *Falso) AgenteFixo(pane, nome, status string) {
 // Remover tira o agente do pane (o coordenador some).
 func (f *Falso) Remover(pane string) {
 	f.t.Helper()
-	e, err := herdrfalso.Ler(f.Dir)
+	err := herdrfalso.Atualizar(f.Dir, func(e *herdrfalso.Estado) error {
+		delete(e.Panes, pane)
+		return nil
+	})
 	if err != nil {
-		f.t.Fatal(err)
-	}
-	delete(e.Panes, pane)
-	if err := e.Salvar(f.Dir); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -143,15 +144,14 @@ func (f *Falso) Chamadas() []string {
 // Rotulo põe o rótulo no pane (cria o pane se ele não existe), como `herdr pane rename`.
 func (f *Falso) Rotulo(pane, rotulo string) {
 	f.t.Helper()
-	e, err := herdrfalso.Ler(f.Dir)
+	err := herdrfalso.Atualizar(f.Dir, func(e *herdrfalso.Estado) error {
+		if e.Panes[pane] == nil {
+			e.Panes[pane] = &herdrfalso.Pane{}
+		}
+		e.Panes[pane].Rotulo = rotulo
+		return nil
+	})
 	if err != nil {
-		f.t.Fatal(err)
-	}
-	if e.Panes[pane] == nil {
-		e.Panes[pane] = &herdrfalso.Pane{}
-	}
-	e.Panes[pane].Rotulo = rotulo
-	if err := e.Salvar(f.Dir); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -174,23 +174,22 @@ func (f *Falso) RotuloENome(pane string) (rotulo, nome string) {
 // vazio deixa a tab sem nome.
 func (f *Falso) Local(pane, ws, wsRotulo, aba, abaRotulo string) {
 	f.t.Helper()
-	e, err := herdrfalso.Ler(f.Dir)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	if e.Panes[pane] == nil {
-		e.Panes[pane] = &herdrfalso.Pane{}
-	}
-	e.Workspaces[ws] = wsRotulo
-	e.Abas[aba] = &herdrfalso.No{Pane: pane}
-	e.AbaWS[aba] = ws
-	if abaRotulo != "" {
-		if e.AbaRotulo == nil {
-			e.AbaRotulo = map[string]string{}
+	err := herdrfalso.Atualizar(f.Dir, func(e *herdrfalso.Estado) error {
+		if e.Panes[pane] == nil {
+			e.Panes[pane] = &herdrfalso.Pane{}
 		}
-		e.AbaRotulo[aba] = abaRotulo
-	}
-	if err := e.Salvar(f.Dir); err != nil {
+		e.Workspaces[ws] = wsRotulo
+		e.Abas[aba] = &herdrfalso.No{Pane: pane}
+		e.AbaWS[aba] = ws
+		if abaRotulo != "" {
+			if e.AbaRotulo == nil {
+				e.AbaRotulo = map[string]string{}
+			}
+			e.AbaRotulo[aba] = abaRotulo
+		}
+		return nil
+	})
+	if err != nil {
 		f.t.Fatal(err)
 	}
 }
