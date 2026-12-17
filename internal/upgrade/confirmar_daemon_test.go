@@ -334,6 +334,76 @@ func TestConfirmarDaemonRespeitaPrazoECancelamentoSemSinalizar(t *testing.T) {
 		}
 	})
 
+	t.Run("atraso no despertar alem de 300ms recusa mesmo com linha valida", func(t *testing.T) {
+		c := novoCenarioConfirmacao(t)
+		v := c.verificadorBase()
+		leituras := 0
+		v.dormir = func(ctx context.Context, _ time.Duration) error {
+			c.agora = c.agora.Add(301 * time.Millisecond)
+			return ctx.Err()
+		}
+		v.lerProcLocks = func() ([]byte, error) {
+			leituras++
+			if leituras > 1 {
+				return []byte(c.linhaValida() + "\n"), nil
+			}
+			return nil, nil
+		}
+
+		err := (Ambiente{Dir: c.dir}).pararCom(context.Background(), c.pid, time.Second, v)
+		exigirDaemonAlheio(t, err, c.sinais)
+		if leituras != 1 {
+			t.Fatalf("leituras = %d, quero 1 (não deveria consultar após expirar)", leituras)
+		}
+	})
+
+	t.Run("leitura positiva que termina apos 300ms recusa sem sinalizar", func(t *testing.T) {
+		c := novoCenarioConfirmacao(t)
+		v := c.verificadorBase()
+		v.lerProcLocks = func() ([]byte, error) {
+			c.agora = c.agora.Add(301 * time.Millisecond)
+			return []byte(c.linhaValida() + "\n"), nil
+		}
+
+		err := (Ambiente{Dir: c.dir}).pararCom(context.Background(), c.pid, time.Second, v)
+		exigirDaemonAlheio(t, err, c.sinais)
+	})
+
+	t.Run("relogio real rejeita linha que so aparece depois do prazo", func(t *testing.T) {
+		c := novoCenarioConfirmacao(t)
+		v := c.verificadorBase()
+		v.espera = 80 * time.Millisecond
+		v.passo = 20 * time.Millisecond
+		v.agora = time.Now
+		v.dormir = dormirContexto
+		inicio := time.Now()
+		v.lerProcLocks = func() ([]byte, error) {
+			if time.Since(inicio) >= v.espera {
+				return []byte(c.linhaValida() + "\n"), nil
+			}
+			return nil, nil
+		}
+
+		err := (Ambiente{Dir: c.dir}).pararCom(context.Background(), c.pid, time.Second, v)
+		exigirDaemonAlheio(t, err, c.sinais)
+	})
+
+	t.Run("leitura positiva antes do limite autoriza o sinal", func(t *testing.T) {
+		c := novoCenarioConfirmacao(t)
+		v := c.verificadorBase()
+		v.lerProcLocks = func() ([]byte, error) {
+			c.agora = c.agora.Add(299 * time.Millisecond)
+			return []byte(c.linhaValida() + "\n"), nil
+		}
+
+		if err := (Ambiente{Dir: c.dir}).pararCom(context.Background(), c.pid, time.Second, v); err != nil {
+			t.Fatalf("pararCom: %v", err)
+		}
+		if len(c.sinais) != 1 || c.sinais[0] != c.pidInt {
+			t.Fatalf("sinais = %v, quero [%d]", c.sinais, c.pidInt)
+		}
+	})
+
 	t.Run("cancelamento durante a espera nao sinaliza", func(t *testing.T) {
 		c := novoCenarioConfirmacao(t)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -410,11 +480,8 @@ func TestSeguraTravaRealNoKernel(t *testing.T) {
 	}
 	v := verificadorPadrao()
 	pid := os.Getpid()
-	if !v.seguraTravaFDInfo(pid, dev, ino) {
-		t.Errorf("seguraTravaFDInfo(%d, %x, %d) = false para flock real", pid, dev, ino)
-	}
-	if !v.seguraTravaProcLocks(pid, dev, ino) {
-		t.Errorf("seguraTravaProcLocks(%d, %x, %d) = false para flock real", pid, dev, ino)
+	if !v.seguraTrava(pid, dev, ino) {
+		t.Errorf("seguraTrava(%d, %x, %d) = false para flock real", pid, dev, ino)
 	}
 	if v.seguraTrava(pid+1, dev, ino) {
 		t.Errorf("seguraTrava aceitou pid indevido %s", strconv.Itoa(pid+1))

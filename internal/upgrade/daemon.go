@@ -202,18 +202,27 @@ func (a Ambiente) confirmarDaemon(pid string) error {
 	return a.confirmarDaemonCom(context.Background(), pid, verificadorPadrao())
 }
 
+func recusaDaemonAlheio(dir, pid, motivo string) error {
+	return &output.Error{
+		Code:     "daemon_alheio",
+		Cause:    fmt.Sprintf("o pid %q da trava de %s não é o daemon do orq deste diretório de estado: %s", pid, dir, motivo),
+		Recovery: "nada foi sinalizado; confira com `ps` quem é esse processo e, se o daemon do orq morreu, apague o daemon.lock órfão e rode `orq upgrade` de novo",
+		Exit:     output.ExitConflict,
+	}
+}
+
 func (a Ambiente) confirmarDaemonCom(ctx context.Context, pid string, v verificadorDaemon) error {
+	v = v.comPadroes()
+	return a.confirmarDaemonAte(ctx, pid, v, v.agora().Add(v.espera))
+}
+
+func (a Ambiente) confirmarDaemonAte(ctx context.Context, pid string, v verificadorDaemon, prazo time.Time) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	v = v.comPadroes()
 	recusa := func(motivo string) error {
-		return &output.Error{
-			Code:     "daemon_alheio",
-			Cause:    fmt.Sprintf("o pid %q da trava de %s não é o daemon do orq deste diretório de estado: %s", pid, a.Dir, motivo),
-			Recovery: "nada foi sinalizado; confira com `ps` quem é esse processo e, se o daemon do orq morreu, apague o daemon.lock órfão e rode `orq upgrade` de novo",
-			Exit:     output.ExitConflict,
-		}
+		return recusaDaemonAlheio(a.Dir, pid, motivo)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -223,15 +232,17 @@ func (a Ambiente) confirmarDaemonCom(ctx context.Context, pid string, v verifica
 		return recusa("pid inválido")
 	}
 	arquivo := filepath.Join(a.Dir, enriquecer.ArquivoTravaDaemon)
-	prazo := v.agora().Add(v.espera)
 	var (
 		refDev uint64
 		refIno uint64
 		temRef bool
 	)
-	for {
+	for tentativa := 0; ; tentativa++ {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if tentativa > 0 && !v.agora().Before(prazo) {
+			return recusa("ele não é o dono da flock de " + enriquecer.ArquivoTravaDaemon)
 		}
 		if err := v.conferirIdentidade(a.Dir, pid, recusa); err != nil {
 			return err
@@ -251,6 +262,9 @@ func (a Ambiente) confirmarDaemonCom(ctx context.Context, pid string, v verifica
 		if v.seguraTrava(n, dev, ino) {
 			if err := ctx.Err(); err != nil {
 				return err
+			}
+			if v.agora().After(prazo) {
+				return recusa("ele não é o dono da flock de " + enriquecer.ArquivoTravaDaemon)
 			}
 			return nil
 		}
@@ -396,11 +410,15 @@ func (a Ambiente) pararCom(ctx context.Context, pid string, espera time.Duration
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := a.confirmarDaemonCom(ctx, pid, v); err != nil {
+	prazo := v.agora().Add(v.espera)
+	if err := a.confirmarDaemonAte(ctx, pid, v, prazo); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if v.agora().After(prazo) {
+		return recusaDaemonAlheio(a.Dir, pid, "ele não é o dono da flock de "+enriquecer.ArquivoTravaDaemon)
 	}
 	n, _ := strconv.Atoi(pid)
 	if err := v.sinalizar(n); err != nil {
