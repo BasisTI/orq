@@ -734,8 +734,36 @@ func TestMatrizBinariosReaisPublicados(t *testing.T) {
 				}
 
 				stateDir := t.TempDir()
-				out, err := exec.Command(b.caminho, "--output", "json", "coord", "list").CombinedOutput()
-				_ = out
+				// Registra máquina com pulso v14 ativo antes de executar o binário v9 real em `central abrir --sem-foco`
+				// (Caso A da R2): a consulta v9 recusada não pode derrubar a máquina online nem alterar o daemon v14!
+				chaveV9 := "0123456789abcdef0123456789abcdef"
+				cliV14Pulso, err := api.Novo(baseURL, api.Opcoes{
+					Credencial: credencialFixa(tok.Token),
+					Maquina:    central.MaquinaLocal{Chave: chaveV9, Hostname: "host-bin-v9"},
+					Componente: central.ComponenteDaemon,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = cliV14Pulso.Close() })
+				if _, err := cliV14Pulso.PulsarMaquina(ctx); err != nil {
+					t.Fatalf("pulso v14 pré-v9: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(stateDir, "maquina.id"), []byte(chaveV9+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				cmdCentralV9 := exec.Command(b.caminho, "--output", "json", "central", "abrir", "--sem-foco")
+				cmdCentralV9.Env = append(os.Environ(), api.VarServidor+"="+baseURL, "ORQ_TOKEN_MAQUINA="+tok.Token, "ORQ_STATE_DIR="+stateDir)
+				outCentralV9, errCentralV9 := cmdCentralV9.CombinedOutput()
+				if errCentralV9 == nil || !strings.Contains(string(outCentralV9), "cliente_desatualizado") {
+					t.Fatalf("bin v9 central abrir esperava cliente_desatualizado, err=%v out=%s", errCentralV9, string(outCentralV9))
+				}
+				msPosCentral, err := cliV14Pulso.ListarMaquinas(ctx)
+				if err != nil || len(msPosCentral) != 1 || !msPosCentral[0].Online || msPosCentral[0].Compatibilidade == nil || msPosCentral[0].Compatibilidade.Daemon == nil || msPosCentral[0].Compatibilidade.Daemon.Versao != api.Versao {
+					t.Fatalf("Caso A (bin v9 central abrir): derrubou ou alterou daemon v14 online: %+v err=%v", msPosCentral, err)
+				}
+
 				cmdCLI := exec.Command(b.caminho, "--output", "json", "coord", "list")
 				cmdCLI.Env = append(os.Environ(), api.VarServidor+"="+baseURL, "ORQ_TOKEN_MAQUINA="+tok.Token, "ORQ_STATE_DIR="+stateDir)
 				outCLI, errCLI := cmdCLI.CombinedOutput()

@@ -98,6 +98,6 @@ jobs:
           ORQ_TEST_BIN_V10: ${{ runner.temp }}/orq-compat/orq-v10
           ORQ_TEST_BIN_V13: ${{ runner.temp }}/orq-compat/orq-v13
         run: |
-          go test -race -v -run "TestJanelaMovel|TestMatrizVersoes|TestRecusaNaoAltera|TestRegressaoS1|TestRegressaoS2" ./internal/api
+          go test -race -v -run "TestJanelaMovel|TestMatrizVersoes|TestRecusaNaoAltera|TestRegressaoS1|TestRegressaoS2|TestRegressaoR3" ./internal/api
           go test -race -v -run "TestCompatibilidadeMaquinaNaWebESnapshot|TestMotivoOfflineAPIDesatualizadaETimeoutNaWeb|TestRegressaoS4" ./internal/web
           go test -race -v -run "TestAvisoAPIComLimitacaoDeFrequenciaSemPoluirJSON|TestRegressaoM1M2|TestTransicaoServidorComOndaAtivaERetomadaUnica|TestMatrizBinariosReaisPublicados" ./internal/cli

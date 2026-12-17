@@ -309,9 +309,10 @@ func TestRecusaNaoAlteraEstadoOperacional(t *testing.T) {
 		t.Fatalf("ListarMaquinas antes: %+v, %v", maqsAntes, err)
 	}
 
-	// CLI v9 e CLI v15 com hostname diferente ("host-alterado") e tokCLI (ultimo_uso == nil) fazem consulta.
+	// CLI v9 e CLI v15 com hostname diferente ("host-alterado") e tokCLI (ultimo_uso == nil) fazem consulta
+	// em método exclusivo da CLI (ListarMaquinas).
 	for _, ver := range []int{api.VersaoMinima - 1, api.Versao + 1} {
-		resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ListarCoords", ver, tokCLI.Token, "chave-isolada", "host-alterado", map[string]any{"args": []any{}})
+		resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ListarMaquinas", ver, tokCLI.Token, "chave-isolada", "host-alterado", map[string]any{"args": []any{}})
 		if resp.StatusCode != http.StatusConflict {
 			t.Fatalf("CLI v%d esperava 409, veio %d: %s", ver, resp.StatusCode, string(body))
 		}
@@ -393,12 +394,13 @@ func TestRegressaoS1ComponentesDaemonNaoApagamCLI(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("pulso v14 = %d: %s", resp.StatusCode, string(body))
 	}
-	// CLI v9 recebe 409 em ListarCoords.
-	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ListarCoords", api.VersaoMinima-1, tok.Token, "chave-s1", "host-s1", map[string]any{"args": []any{}})
+	// CLI v9 recebe 409 em método exclusivo da CLI (ListarOndas).
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ListarOndas", api.VersaoMinima-1, tok.Token, "chave-s1", "host-s1", map[string]any{"args": []any{central.FiltroOndas{}}})
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("CLI v9 = %d: %s", resp.StatusCode, string(body))
 	}
-	// Daemon executa RPCs de ciclo (sem cabeçalho X-Orq-Componente, simulando cliente legado, e também chamada ambígua).
+	// Daemon executa RPCs de ciclo (sem cabeçalho X-Orq-Componente, simulando cliente legado, incluindo
+	// chamadas compartilhadas como SnapshotProprio, ConferirEscrita v10+, ListarCoords e RegistrarExternosOnda).
 	for _, chamada := range []struct {
 		metodo string
 		args   []any
@@ -406,7 +408,7 @@ func TestRegressaoS1ComponentesDaemonNaoApagamCLI(t *testing.T) {
 		{"SnapshotProprio", []any{false}},
 		{"AvisosPendentes", []any{}},
 		{"ConferirEscrita", []any{}},
-		{"ReferenciaPane", []any{"w1:p1"}},
+		{"ListarCoords", []any{}},
 	} {
 		resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+chamada.metodo, api.Versao, tok.Token, "chave-s1", "host-s1", map[string]any{"args": chamada.args})
 		if resp.StatusCode != http.StatusOK {
@@ -516,5 +518,160 @@ func TestRegressaoS2RecusaMetodoSemEfeitosNaAutenticacao(t *testing.T) {
 	diarioDepois, err := st.Diario(ctx, nil, central.FiltroDiario{Limite: 500})
 	if err != nil || len(diarioDepois) != len(diarioAntes) {
 		t.Fatalf("S2: recusa de método gravou evento no diário: antes=%d depois=%d err=%v", len(diarioAntes), len(diarioDepois), err)
+	}
+}
+
+// TestRegressaoR3MatrizAtribuicaoComponenteECasosAeB cobre integralmente a classe atribuicao-componente
+// (R3.1–R3.3):
+//   - Caso A (R3.1): consulta compartilhada SnapshotProprio v9 recusada (como `orq central abrir` v9)
+//     NÃO derruba a máquina com pulso v14 ativo nem altera Daemon/CLI;
+//   - Caso B (R3.2): ciclo de nome do pane (RegistrarExternosOnda v10) e limpeza (ListarCoords v10)
+//     NÃO apagam a incompatibilidade previamente registrada da CLI v9;
+//   - Matriz R3.3: atribuição positiva estrita (compartilhados e desconhecidos retornam "" sem cabeçalho;
+//     X-Orq-Componente explícito sempre prevalece; ConferirEscrita v9 -> daemon e v10+ -> "").
+func TestRegressaoR3MatrizAtribuicaoComponenteECasosAeB(t *testing.T) {
+	// 1. Matriz de classificação de ComponenteDaRequisicao (R3.3).
+	novoReq := func(rota, versao, comp string) *http.Request {
+		r, _ := http.NewRequest(http.MethodPost, "http://orq"+rota, nil)
+		if versao != "" {
+			r.Header.Set(api.CabecalhoVersao, versao)
+		}
+		if comp != "" {
+			r.Header.Set(api.CabecalhoComponente, comp)
+		}
+		return r
+	}
+	// Compartilhados e desconhecidos SEM X-Orq-Componente -> "" (indeterminado).
+	compartilhados := []string{
+		"SnapshotProprio", "RegistrarExternosOnda", "RegistrarExternos", "ListarCoords",
+		"LocalizarUS", "PaneEsperadoDe", "Snapshot", "GravarCache", "GravarMR", "LerCache",
+		"Suspender", "Retomar", "Suspensoes", "RegistrarPendencia", "PendenciasImportadas",
+		"ConferirArquivoPendencia", "SpecDaUS", "ListarAssinaturasCI", "ListarSinaisCI",
+		"ConferirReserva", "MetodoDesconhecidoFuturo",
+	}
+	for _, m := range compartilhados {
+		if got := api.ComponenteDaRequisicao(novoReq(api.RotaRPC+m, "10", "")); got != "" {
+			t.Errorf("R3.3: método compartilhado/desconhecido %s sem cabeçalho devolveu %q, queria \"\"", m, got)
+		}
+		// Com X-Orq-Componente explícito, o cabeçalho sempre prevalece.
+		if got := api.ComponenteDaRequisicao(novoReq(api.RotaRPC+m, "14", central.ComponenteDaemon)); got != central.ComponenteDaemon {
+			t.Errorf("R3.3: %s com header daemon devolveu %q", m, got)
+		}
+		if got := api.ComponenteDaRequisicao(novoReq(api.RotaRPC+m, "14", central.ComponenteCLI)); got != central.ComponenteCLI {
+			t.Errorf("R3.3: %s com header cli devolveu %q", m, got)
+		}
+	}
+	// ConferirEscrita: v9 -> daemon; v10+ sem cabeçalho -> "".
+	if got := api.ComponenteDaRequisicao(novoReq(api.RotaRPC+"ConferirEscrita", "9", "")); got != central.ComponenteDaemon {
+		t.Errorf("R3.3: ConferirEscrita v9 sem cabeçalho = %q, queria daemon", got)
+	}
+	if got := api.ComponenteDaRequisicao(novoReq(api.RotaRPC+"ConferirEscrita", "10", "")); got != "" {
+		t.Errorf("R3.3: ConferirEscrita v10 sem cabeçalho = %q, queria \"\"", got)
+	}
+	// Exclusivos de daemon e CLI sem cabeçalho.
+	for _, m := range []string{"PulsarMaquina", "AvisosPendentes", "TokensPublicados", "PanesEsperados", "EncerrarOndaSePronta"} {
+		if got := api.ComponenteDaRequisicao(novoReq(api.RotaRPC+m, "10", "")); got != central.ComponenteDaemon {
+			t.Errorf("R3.3: exclusivo daemon %s = %q", m, got)
+		}
+	}
+	if got := api.ComponenteDaRequisicao(novoReq(api.RotaAcoes, "10", "")); got != central.ComponenteDaemon {
+		t.Errorf("R3.3: /daemon/acoes = %q", got)
+	}
+	for _, m := range []string{"ListarOndas", "VerOnda", "ListarMaquinas", "ReservarCapacidade", "AbrirPendencia", "SolicitarRetomada"} {
+		if got := api.ComponenteDaRequisicao(novoReq(api.RotaRPC+m, "10", "")); got != central.ComponenteCLI {
+			t.Errorf("R3.3: exclusivo cli %s = %q", m, got)
+		}
+	}
+
+	// 2. Caso A (R3.1) e Caso B (R3.2) contra servidor autenticado real + Postgres descartável.
+	ctx := context.Background()
+	banco := pgteste.Novo(t)
+	st, err := central.Open(ctx, banco)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.PoliticaAPI = api.PoliticaPadrao()
+	t.Cleanup(func() { _ = st.Close() })
+
+	srvURL, _ := apiteste.Autenticado(t, banco)
+	ana, err := st.GarantirUsuario(ctx, "ana", "Ana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := st.GerarTokenMaquina(central.ComUsuario(ctx, ana), ana.ID, "tok-r3")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Caso A (R3.1): pulso v14 aceito + SnapshotProprio v9 recusado -> máquina permanece online v14!
+	resp, body := chamarComCabecalhos(t, srvURL, api.RotaRPC+"PulsarMaquina", api.Versao, tok.Token, "chave-r3-a", "host-r3-a", map[string]any{"args": []any{}})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("Caso A pulso v14 = %d: %s", resp.StatusCode, string(body))
+	}
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"SnapshotProprio", 9, tok.Token, "chave-r3-a", "host-r3-a", map[string]any{"args": []any{false}})
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "cliente_desatualizado") {
+		t.Fatalf("Caso A SnapshotProprio v9 = %d: %s", resp.StatusCode, string(body))
+	}
+	msA, err := st.ListarMaquinas(central.ComUsuario(ctx, ana))
+	if err != nil || len(msA) != 1 {
+		t.Fatalf("Caso A ListarMaquinas: %+v, %v", msA, err)
+	}
+	if !msA[0].Online || msA[0].MotivoOffline != nil || msA[0].APICliente != nil {
+		t.Fatalf("Caso A: SnapshotProprio v9 recusado derrubou máquina online: %+v", msA[0])
+	}
+	if msA[0].Compatibilidade == nil || msA[0].Compatibilidade.Daemon == nil || msA[0].Compatibilidade.Daemon.Versao != api.Versao || msA[0].Compatibilidade.Daemon.Situacao != central.SituacaoAPIAtual {
+		t.Fatalf("Caso A: SnapshotProprio v9 alterou diagnóstico do daemon: %+v", msA[0].Compatibilidade)
+	}
+
+	// Caso B (R3.2): onda ativa, daemon v10 pulsa, CLI v9 recebe 409 em ListarOndas,
+	// depois daemon v10 executa RegistrarExternosOnda (ciclo de nomepane) e ListarCoords (limpeza) ->
+	// diagnóstico da CLI v9 permanece intacto!
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"PulsarMaquina", 10, tok.Token, "chave-r3-b", "host-r3-b", map[string]any{"args": []any{}})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("Caso B pulso v10 = %d: %s", resp.StatusCode, string(body))
+	}
+	mctxB := central.ComMaquina(central.ComUsuario(ctx, ana), central.MaquinaLocal{Chave: "chave-r3-b", Hostname: "host-r3-b"})
+	coordB, err := st.RegistrarCoord(mctxB, central.Registro{Nome: "coord-r3-b", Pane: "w1:p9", Workspace: "w1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ondaB, err := st.CriarOnda(mctxB, coordB, central.NovaOnda{
+		Titulo: "Onda R3 B",
+		Nome:   "onda-r3-b",
+		US:     []refs.US{{Projeto: "orq", Ref: 151}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// CLI v9 recusada em método exclusivo de CLI.
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ListarOndas", 9, tok.Token, "chave-r3-b", "host-r3-b", map[string]any{"args": []any{central.FiltroOndas{}}})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("Caso B CLI v9 = %d: %s", resp.StatusCode, string(body))
+	}
+	// Daemon v10 executa RegistrarExternosOnda (onda.pane_nome) e ListarCoords (sem X-Orq-Componente).
+	evNome := []central.EventoExterno{{Tipo: "onda.pane_nome", Detalhe: map[string]any{"coordenador": "coord-r3-b", "pane": "w1:p9", "para": "onda-r3-b"}}}
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"RegistrarExternosOnda", 10, tok.Token, "chave-r3-b", "host-r3-b", map[string]any{"args": []any{ondaB.ID, evNome}})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("Caso B RegistrarExternosOnda v10 = %d: %s", resp.StatusCode, string(body))
+	}
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ListarCoords", 10, tok.Token, "chave-r3-b", "host-r3-b", map[string]any{"args": []any{}})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("Caso B ListarCoords v10 = %d: %s", resp.StatusCode, string(body))
+	}
+	msB, err := st.ListarMaquinas(central.ComUsuario(ctx, ana))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mb central.Maquina
+	for _, x := range msB {
+		if x.Nome == "host-r3-b" {
+			mb = x
+		}
+	}
+	if !mb.Online || mb.Compatibilidade == nil || mb.Compatibilidade.Daemon == nil || mb.Compatibilidade.Daemon.Versao != 10 {
+		t.Fatalf("Caso B: estado do daemon v10 alterado: %+v", mb)
+	}
+	if mb.Compatibilidade.CLI == nil || mb.Compatibilidade.CLI.Versao != 9 || mb.Compatibilidade.CLI.Situacao != central.SituacaoAPIIncompativelCliente {
+		t.Fatalf("Caso B: ciclo de nomepane/limpeza do daemon v10 apagou diagnóstico da CLI v9: %+v", mb.Compatibilidade.CLI)
 	}
 }

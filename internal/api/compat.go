@@ -142,12 +142,13 @@ func ConferirMetodoNaVersao(versaoCliente int, metodo string) *output.Error {
 	}
 }
 
-// metodosDaemon lista os RPCs usados pelo daemon/enriquecedor em clientes legados (sem o cabeçalho
-// X-Orq-Componente), incluindo ConferirEscrita (primeira chamada do daemon na partida).
-var metodosDaemon = map[string]bool{
+// metodosDaemonExclusivos lista exclusivamente os RPCs chamados apenas pelo daemon em clientes
+// legados (sem o cabeçalho X-Orq-Componente). Métodos compartilhados com a CLI (ex.: SnapshotProprio,
+// RegistrarExternosOnda, RegistrarExternos, ListarCoords, LocalizarUS, PaneEsperadoDe, GravarCache,
+// LerCache, RegistrarPendencia, ListarAssinaturasCI, ListarSinaisCI) ficam fora de ambas as listas
+// e são tratados como indeterminados (""), nunca sobrescrevendo diagnóstico nem disponibilidade.
+var metodosDaemonExclusivos = map[string]bool{
 	"PulsarMaquina":               true,
-	"ConferirEscrita":             true,
-	"SnapshotProprio":             true,
 	"AvisosPendentes":             true,
 	"MarcarAvisada":               true,
 	"RegistrarFalhaAviso":         true,
@@ -163,40 +164,84 @@ var metodosDaemon = map[string]bool{
 	"TokensPublicados":            true,
 	"MarcarToken":                 true,
 	"DesmarcarToken":              true,
+	"LerSessaoHerdr":              true,
 	"PanesEsperados":              true,
-	"PaneEsperadoDe":              true,
-	"PendenciasImportadas":        true,
-	"ConferirArquivoPendencia":    true,
+	"EncerrarOndaSePronta":        true,
 	"AvisosCIPendentes":           true,
 	"MarcarAvisoCIEntregue":       true,
 	"RegistrarFalhaAvisoCI":       true,
 	"RegistrarObservacaoCI":       true,
 	"RegistrarSinalCI":            true,
 	"RegistrarChecksCI":           true,
-	"LerCache":                    true,
-	"GravarCache":                 true,
-	"GravarMR":                    true,
-	"Suspender":                   true,
-	"Retomar":                     true,
-	"Suspensoes":                  true,
-	"LerSessaoHerdr":              true,
+	"ListarChecksCI":              true,
 }
 
-// metodosAmbiguos lista RPCs usados tanto pela CLI quanto pelo daemon em clientes legados; sem o
-// cabeçalho X-Orq-Componente não podem atribuir diagnóstico nem apagar o do outro componente.
-var metodosAmbiguos = map[string]bool{
-	"ReferenciaPane":       true,
-	"ListarAssinaturasCI":  true,
-	"ListarSinaisCI":       true,
-	"ListarChecksCI":       true,
-	"SpecDaUS":             true,
-	"RegistrarPendencia":   true,
-	"EncerrarOndaSePronta": true,
+// metodosCLIExclusivos lista exclusivamente os RPCs chamados apenas pela CLI em clientes legados
+// (sem X-Orq-Componente). Qualquer método fora destas duas listas (compartilhado ou desconhecido)
+// retorna "" (indeterminado).
+var metodosCLIExclusivos = map[string]bool{
+	"RegistrarCoord":               true,
+	"ResolverCoord":                true,
+	"CriarOnda":                    true,
+	"AdicionarUS":                  true,
+	"VerOnda":                      true,
+	"OndaAberta":                   true,
+	"ListarOndas":                  true,
+	"EncerrarOnda":                 true,
+	"ConferirOperacao":             true,
+	"ProximaUS":                    true,
+	"AtualizarStatus":              true,
+	"DefinirEspera":                true,
+	"RegistrarRevisao":             true,
+	"RegistrarTelemetria":          true,
+	"ConsultarMetricas":            true,
+	"AdicionarMR":                  true,
+	"RemoverMR":                    true,
+	"DefinirPrecondicaoMR":         true,
+	"AbrirPendencia":               true,
+	"AbrirValidacao":               true,
+	"ResponderPendencia":           true,
+	"ResolverPendencia":            true,
+	"ListarPendencias":             true,
+	"VerPendencia":                 true,
+	"HistoricoRespostas":           true,
+	"VerMensagem":                  true,
+	"ListarMensagens":              true,
+	"ResponderMensagem":            true,
+	"RegistrarSpec":                true,
+	"LerSpec":                      true,
+	"GerarLink":                    true,
+	"ListarLinks":                  true,
+	"RevogarLink":                  true,
+	"ReferenciaPane":               true,
+	"ListarMaquinas":               true,
+	"RenomearMaquina":              true,
+	"ReservarCapacidade":           true,
+	"RenovarReserva":               true,
+	"LiberarReserva":               true,
+	"ListarReservas":               true,
+	"CapacidadeMaquina":            true,
+	"DefinirCapacidadeMaquina":     true,
+	"RegistrarDespacho":            true,
+	"RegistrarConferenciaDespacho": true,
+	"SolicitarRetomada":            true,
+	"AtualizarRetomada":            true,
+	"ListarRetomadas":              true,
+	"AbrirDecisaoReenvio":          true,
+	"RegistrarIntervencaoDespacho": true,
+	"AprovarPR":                    true,
+	"RegistrarAchadoRevisao":       true,
+	"RegistrarDecisaoClasse":       true,
+	"ConsultarRecorrencia":         true,
+	"AssinarCI":                    true,
+	"CancelarAssinaturaCI":         true,
+	"ConsultarMetricasCI":          true,
+	"Diario":                       true,
 }
 
-// ComponenteDaRequisicao classifica o pedido HTTP como "daemon", "cli" ou "" (ambíguo).
-// Clientes v14+ informam explicitamente via X-Orq-Componente; clientes legados são classificados
-// apenas quando a rota/método identifica inequivocamente o componente.
+// ComponenteDaRequisicao classifica o pedido HTTP como "daemon", "cli" ou "" (indeterminado).
+// Clientes v14+ informam explicitamente via X-Orq-Componente; clientes legados usam atribuição
+// positiva estrita apenas para rotas/métodos exclusivos de um único consumidor.
 func ComponenteDaRequisicao(r *http.Request) string {
 	switch strings.TrimSpace(r.Header.Get(CabecalhoComponente)) {
 	case central.ComponenteDaemon:
@@ -208,13 +253,18 @@ func ComponenteDaRequisicao(r *http.Request) string {
 		return central.ComponenteDaemon
 	}
 	if metodo, ok := strings.CutPrefix(r.URL.Path, RotaRPC); ok {
-		if metodosDaemon[metodo] {
+		if metodosDaemonExclusivos[metodo] {
 			return central.ComponenteDaemon
 		}
-		if metodosAmbiguos[metodo] {
+		// ConferirEscrita era exclusivo da partida do daemon até a v9; a partir da v10 (US #144)
+		// também é usado por `orq despacho validar --conferir-central`, tornando-se compartilhado.
+		if metodo == "ConferirEscrita" {
+			if v, err := strconv.Atoi(r.Header.Get(CabecalhoVersao)); err == nil && v > 0 && v < 10 {
+				return central.ComponenteDaemon
+			}
 			return ""
 		}
-		if Atende(metodo) {
+		if metodosCLIExclusivos[metodo] {
 			return central.ComponenteCLI
 		}
 	}

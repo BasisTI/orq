@@ -42,13 +42,14 @@ func TestCompatibilidadeMaquinaNaWebESnapshot(t *testing.T) {
 	// 2. CLI v14 consulta na mesma máquina: NÃO pode apagar o aviso do daemon v10!
 	wCLI := c.f.faz(req{
 		metodo:  http.MethodPost,
-		caminho: api.RotaRPC + "ListarCoords",
+		caminho: api.RotaRPC + "ListarMaquinas",
 		corpo:   `{"args":[]}`,
 		cab: map[string]string{
-			"Authorization":      "Bearer " + tok.Token,
-			api.CabecalhoVersao:  strconv.Itoa(api.Versao),
-			api.CabecalhoMaquina: "chave-analaptop",
-			api.CabecalhoHost:    "laptop",
+			"Authorization":         "Bearer " + tok.Token,
+			api.CabecalhoVersao:     strconv.Itoa(api.Versao),
+			api.CabecalhoComponente: central.ComponenteCLI,
+			api.CabecalhoMaquina:    "chave-analaptop",
+			api.CabecalhoHost:       "laptop",
 		},
 	})
 	if wCLI.Code != http.StatusOK {
@@ -83,7 +84,7 @@ func TestCompatibilidadeMaquinaNaWebESnapshot(t *testing.T) {
 	// 3. CLI v9 recusada na mesma máquina: máquina segue online, onda não fica offline.
 	wCLI9 := c.f.faz(req{
 		metodo:  http.MethodPost,
-		caminho: api.RotaRPC + "ListarCoords",
+		caminho: api.RotaRPC + "ListarMaquinas",
 		corpo:   `{"args":[]}`,
 		cab: map[string]string{
 			"Authorization":      "Bearer " + tok.Token,
@@ -173,13 +174,14 @@ func TestRegressaoS4AvisoDaemonPreservadoEmTimeout(t *testing.T) {
 	// Mesmo após uma CLI v14 atual consultar na máquina em timeout, o aviso do daemon v10 permanece.
 	wCLI := c.f.faz(req{
 		metodo:  http.MethodPost,
-		caminho: api.RotaRPC + "ListarCoords",
+		caminho: api.RotaRPC + "ListarMaquinas",
 		corpo:   `{"args":[]}`,
 		cab: map[string]string{
-			"Authorization":      "Bearer " + tok.Token,
-			api.CabecalhoVersao:  strconv.Itoa(api.Versao),
-			api.CabecalhoMaquina: "chave-analaptop",
-			api.CabecalhoHost:    "laptop",
+			"Authorization":         "Bearer " + tok.Token,
+			api.CabecalhoVersao:     strconv.Itoa(api.Versao),
+			api.CabecalhoComponente: central.ComponenteCLI,
+			api.CabecalhoMaquina:    "chave-analaptop",
+			api.CabecalhoHost:       "laptop",
 		},
 	})
 	if wCLI.Code != http.StatusOK {
