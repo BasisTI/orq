@@ -187,6 +187,9 @@ type Maquina struct {
 	// APICliente e APIServidor são preenchidos quando MotivoOffline é "api_desatualizada".
 	APICliente  *int `json:"api_cliente"`
 	APIServidor *int `json:"api_servidor"`
+	// Compatibilidade resume a versão da API observada por componente (daemon/CLI) frente à
+	// janela aceita pelo servidor, preservando api_cliente/api_servidor nulos quando online.
+	Compatibilidade *CompatibilidadeAPI `json:"compatibilidade_api,omitempty"`
 }
 
 // Pulso é a resposta a um heartbeat: a máquina e de quanto em quanto tempo mandar o próximo.
@@ -220,9 +223,10 @@ func (s *Store) online(ultimo *string) bool {
 
 // usEmMaquinaOffline diz se a onda da US executa numa máquina que está fora do ar.
 func (s *Store) usEmMaquinaOffline(ctx context.Context, q querier, projeto string, ref int) (bool, error) {
+	var maqID int64
 	var ultimo, erroEm *string
-	err := q.QueryRowContext(ctx, `SELECT m.ultimo_heartbeat, m.erro_api_em FROM us JOIN onda o ON o.id = us.onda_id JOIN maquina m ON m.id = o.maquina_id
-		WHERE us.projeto = ? AND us.ref = ?`, projeto, ref).Scan(&ultimo, &erroEm)
+	err := q.QueryRowContext(ctx, `SELECT m.id, m.ultimo_heartbeat, m.erro_api_em FROM us JOIN onda o ON o.id = us.onda_id JOIN maquina m ON m.id = o.maquina_id
+		WHERE us.projeto = ? AND us.ref = ?`, projeto, ref).Scan(&maqID, &ultimo, &erroEm)
 	if semLinha(err) {
 		return false, nil
 	}
@@ -231,6 +235,20 @@ func (s *Store) usEmMaquinaOffline(ctx context.Context, q querier, projeto strin
 	}
 	if erroEm != nil && (ultimo == nil || *erroEm >= *ultimo) {
 		return true, nil
+	}
+	if s.ultima >= 28 {
+		var diagSit, diagEm string
+		var diagSrv int
+		err = q.QueryRowContext(ctx, `SELECT situacao, versao_servidor, observado_em FROM maquina_api_diagnostico WHERE maquina_id = ? AND componente = ?`, maqID, ComponenteDaemon).
+			Scan(&diagSit, &diagSrv, &diagEm)
+		if err == nil && (diagSit == DiagnosticoClienteAntigo || diagSit == DiagnosticoServidorAntigo) {
+			vigente := s.PoliticaAPI == nil || s.PoliticaAPI.Atual <= 0 || diagSrv == s.PoliticaAPI.Atual
+			if vigente && (ultimo == nil || diagEm >= *ultimo) {
+				return true, nil
+			}
+		} else if err != nil && !semLinha(err) {
+			return false, err
+		}
 	}
 	return !s.online(ultimo), nil
 }
@@ -296,9 +314,27 @@ func (s *Store) PulsarMaquina(ctx context.Context) (Pulso, error) {
 		if err := adotarSemMaquina(ctx, tx, u.ID, id); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE maquina SET ultimo_heartbeat = ?, token_id = ?, hostname = ?, erro_api_versao = NULL, erro_api_servidor = NULL, erro_api_em = NULL WHERE id = ?`,
-			s.agora(), nuloInt(u.TokenID), nomeDeMaquina(m.Hostname), id); err != nil {
-			return err
+		agora := s.agora()
+		if s.ultima >= 28 {
+			var pulsoVersao any
+			var pulsoEm any
+			if v, ok := VersaoAPIDoContexto(ctx); ok {
+				pulsoVersao = v
+				pulsoEm = agora
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE maquina SET ultimo_heartbeat = ?, token_id = ?, hostname = ?, erro_api_versao = NULL, erro_api_servidor = NULL, erro_api_em = NULL,
+				api_pulso_versao = COALESCE(?, api_pulso_versao), api_pulso_em = COALESCE(?, api_pulso_em) WHERE id = ?`,
+				agora, nuloInt(u.TokenID), nomeDeMaquina(m.Hostname), pulsoVersao, pulsoEm, id); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM maquina_api_diagnostico WHERE maquina_id = ? AND componente = ?`, id, ComponenteDaemon); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `UPDATE maquina SET ultimo_heartbeat = ?, token_id = ?, hostname = ?, erro_api_versao = NULL, erro_api_servidor = NULL, erro_api_em = NULL WHERE id = ?`,
+				agora, nuloInt(u.TokenID), nomeDeMaquina(m.Hostname), id); err != nil {
+				return err
+			}
 		}
 		out, err = s.verMaquina(ctx, tx, id)
 		return err
@@ -337,38 +373,91 @@ func (s *Store) carregarMaquinas(ctx context.Context, q querier, clause string, 
 	if err != nil {
 		return nil, err
 	}
-	rows, err := q.QueryContext(ctx, `SELECT m.id, m.nome, m.hostname, u.id, u.nome, m.ultimo_heartbeat, m.criada_em, m.erro_api_versao, m.erro_api_servidor, m.erro_api_em
+	comCompat := s.ultima >= 28
+	sel := `SELECT m.id, m.nome, m.hostname, u.id, u.nome, m.ultimo_heartbeat, m.criada_em,
+		m.erro_api_versao, m.erro_api_servidor, m.erro_api_em`
+	if comCompat {
+		sel += `, m.api_pulso_versao, m.api_pulso_em`
+	}
+	rows, err := q.QueryContext(ctx, sel+`
 		FROM maquina m JOIN usuario u ON u.id = m.usuario_id `+clause+` ORDER BY u.nome, u.id, m.nome`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	ms := []Maquina{}
+	type itemBruto struct {
+		m            Maquina
+		erroCliente  *int
+		erroServidor *int
+		erroEm       *string
+		pulsoVersao  *int
+		pulsoEm      *string
+	}
+	var brutos []itemBruto
+	var ids []int64
 	for rows.Next() {
-		var m Maquina
-		var erroCliente, erroServidor *int
-		var erroEm *string
-		if err := rows.Scan(&m.ID, &m.Nome, &m.Hostname, &m.Dono.ID, &m.Dono.Nome, &m.UltimoHeartbeat, &m.CriadaEm, &erroCliente, &erroServidor, &erroEm); err != nil {
+		var b itemBruto
+		var scanErr error
+		if comCompat {
+			scanErr = rows.Scan(&b.m.ID, &b.m.Nome, &b.m.Hostname, &b.m.Dono.ID, &b.m.Dono.Nome, &b.m.UltimoHeartbeat, &b.m.CriadaEm,
+				&b.erroCliente, &b.erroServidor, &b.erroEm, &b.pulsoVersao, &b.pulsoEm)
+		} else {
+			scanErr = rows.Scan(&b.m.ID, &b.m.Nome, &b.m.Hostname, &b.m.Dono.ID, &b.m.Dono.Nome, &b.m.UltimoHeartbeat, &b.m.CriadaEm,
+				&b.erroCliente, &b.erroServidor, &b.erroEm)
+		}
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		brutos = append(brutos, b)
+		ids = append(ids, b.m.ID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var diagsPorMaq map[int64]map[string]linhaDiagnosticoAPI
+	if comCompat {
+		diagsPorMaq, err = s.carregarDiagnosticosAPI(ctx, q, ids)
+		if err != nil {
 			return nil, err
 		}
+	}
+	ms := make([]Maquina, 0, len(brutos))
+	for _, b := range brutos {
+		m := b.m
 		m.Esta = m.ID == esta
-		apiDesat := erroEm != nil && erroCliente != nil && erroServidor != nil &&
-			(m.UltimoHeartbeat == nil || *erroEm >= *m.UltimoHeartbeat)
+		diags := diagsPorMaq[m.ID]
+		var daemonIncompat *linhaDiagnosticoAPI
+		if d, ok := diags[ComponenteDaemon]; ok && (d.situacao == DiagnosticoClienteAntigo || d.situacao == DiagnosticoServidorAntigo) {
+			vigente := s.PoliticaAPI == nil || s.PoliticaAPI.Atual <= 0 || d.versaoServidor == s.PoliticaAPI.Atual
+			if vigente && (m.UltimoHeartbeat == nil || d.observadoEm >= *m.UltimoHeartbeat) {
+				copia := d
+				daemonIncompat = &copia
+			}
+		}
+		apiDesatLegado := b.erroEm != nil && b.erroCliente != nil && b.erroServidor != nil &&
+			(m.UltimoHeartbeat == nil || *b.erroEm >= *m.UltimoHeartbeat)
 		switch {
-		case apiDesat:
+		case daemonIncompat != nil:
+			vc, vs := daemonIncompat.versaoCliente, daemonIncompat.versaoServidor
 			m.Online = false
 			m.MotivoOffline = ptr(MotivoOfflineAPIDesatualizada)
-			m.APICliente = erroCliente
-			m.APIServidor = erroServidor
+			m.APICliente = &vc
+			m.APIServidor = &vs
+		case apiDesatLegado:
+			m.Online = false
+			m.MotivoOffline = ptr(MotivoOfflineAPIDesatualizada)
+			m.APICliente = b.erroCliente
+			m.APIServidor = b.erroServidor
 		case !s.online(m.UltimoHeartbeat):
 			m.Online = false
 			m.MotivoOffline = ptr(MotivoOfflineTimeout)
 		default:
 			m.Online = true
 		}
+		m.Compatibilidade = montarCompatibilidadeAPI(s.PoliticaAPI, b.pulsoVersao, b.pulsoEm, b.erroCliente, b.erroServidor, apiDesatLegado, diags, daemonIncompat)
 		ms = append(ms, m)
 	}
-	return ms, rows.Err()
+	return ms, nil
 }
 
 func (s *Store) verMaquina(ctx context.Context, q querier, id int64) (Maquina, error) {
@@ -464,7 +553,14 @@ func (s *Store) RenomearMaquina(ctx context.Context, id int64, nome string) (Maq
 }
 
 // derrubarMaquinas deixa offline as máquinas cujo último heartbeat veio com o token revogado.
-func derrubarMaquinas(ctx context.Context, tx *tx, token int64) error {
+func (s *Store) derrubarMaquinas(ctx context.Context, tx *tx, token int64) error {
+	if s.ultima >= 28 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM maquina_api_diagnostico WHERE maquina_id IN (SELECT id FROM maquina WHERE token_id = ?)`, token); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE maquina SET ultimo_heartbeat = NULL, token_id = NULL, erro_api_versao = NULL, erro_api_servidor = NULL, erro_api_em = NULL, api_pulso_versao = NULL, api_pulso_em = NULL WHERE token_id = ?`, token)
+		return err
+	}
 	_, err := tx.ExecContext(ctx, `UPDATE maquina SET ultimo_heartbeat = NULL, token_id = NULL, erro_api_versao = NULL, erro_api_servidor = NULL, erro_api_em = NULL WHERE token_id = ?`, token)
 	return err
 }

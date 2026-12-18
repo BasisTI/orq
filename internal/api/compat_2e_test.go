@@ -83,9 +83,9 @@ func TestCompatibilidadeRPCBloqueiaSemApagarEventos(t *testing.T) {
 		metodo     string
 		codigoQuer string
 	}{
-		{api.Versao - 2, "ReservarCapacidade", "cliente_desatualizado"},
-		{api.Versao - 1, "RegistrarTelemetria", "cliente_desatualizado"},
-		{api.Versao - 1, "ConsultarMetricas", "cliente_desatualizado"},
+		{api.VersaoMinima - 2, "ReservarCapacidade", "cliente_desatualizado"},
+		{api.VersaoMinima - 1, "RegistrarTelemetria", "cliente_desatualizado"},
+		{api.VersaoMinima - 1, "ConsultarMetricas", "cliente_desatualizado"},
 		{api.Versao + 1, "AtualizarStatus", "servidor_desatualizado"},
 	}
 
@@ -291,9 +291,13 @@ func TestAtualizacaoCoordenadaERollbackRPCComPreservacaoDeEventos(t *testing.T) 
 	(&api.Servidor{St: stNovo}).Rotas(muxNovo)
 	srvNovo := httptest.NewServer(muxNovo)
 
-	// Cliente v9 contra servidor v10 é recusado com cliente_desatualizado sem apagar nada.
-	if code, b := chamarRPCCustomVersao(t, srvNovo.URL, versaoAnterior, "ListarCoords", []any{}); code != http.StatusConflict || !strings.Contains(string(b), "cliente_desatualizado") {
-		t.Fatalf("cliente v9 contra servidor v10 deveria receber 409 cliente_desatualizado, veio %d %s", code, string(b))
+	// Cliente fora da janela (VersaoMinima - 1) contra servidor novo é recusado com
+	// cliente_desatualizado sem apagar nada; já versaoAnterior (dentro da janela) é aceito.
+	if code, b := chamarRPCCustomVersao(t, srvNovo.URL, api.VersaoMinima-1, "ListarCoords", []any{}); code != http.StatusConflict || !strings.Contains(string(b), "cliente_desatualizado") {
+		t.Fatalf("cliente fora da janela contra servidor atual deveria receber 409 cliente_desatualizado, veio %d %s", code, string(b))
+	}
+	if code, b := chamarRPCCustomVersao(t, srvNovo.URL, versaoAnterior, "ListarCoords", []any{}); code != http.StatusOK {
+		t.Fatalf("cliente v%d dentro da janela deveria receber 200, veio %d %s", versaoAnterior, code, string(b))
 	}
 
 	// Cliente v10 grava CI e consulta métricas via RPC v10.
