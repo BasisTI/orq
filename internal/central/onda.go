@@ -654,7 +654,7 @@ func (s *Store) EncerrarOnda(ctx context.Context, coord string, id int64) (Onda,
 		if encerrada != nil {
 			return conflito("onda_encerrada", fmt.Sprintf("a onda %d já foi encerrada em %s", id, *encerrada), "")
 		}
-		if err := s.reconciliarVinculosNulosDaOnda(ctx, tx, id, dono); err != nil {
+		if err := s.reconciliarMescladasNulasDaOnda(ctx, tx, id, dono); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE onda SET encerrada_em = ? WHERE id = ?`, s.agora(), id); err != nil {

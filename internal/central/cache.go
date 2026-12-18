@@ -410,43 +410,61 @@ func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *E
 	})
 }
 
-// reconciliarVinculosNulosDaOnda preenche, dentro da transação de encerramento da onda, os
-// vínculos da onda ainda sem estado (mr.estado IS NULL) cujo estado já está confirmado no cache
-// vigente, sem regravar o cache (preservando erros, valor_em e consultado_em).
-//
-// Um vínculo sem estado só é elegível quando:
-//   - já existe outro vínculo da mesma URL com estado preenchido nesta onda; ou
-//   - esta onda já registrou evento mr.estado para esta URL (cobre remoção e reinclusão); ou
-//   - o valor vigente no cache já é "mesclada" (terminal e irreversível).
-//
-// Assim, uma URL suspensa que só possui cache antigo não mesclado de outra onda permanece nula.
-func (s *Store) reconciliarVinculosNulosDaOnda(ctx context.Context, tx *tx, ondaID int64, coord string) error {
-	rows, err := tx.QueryContext(ctx, `SELECT mr.id, mr.projeto, mr.ref, mr.url, c.valor,
-		EXISTS (SELECT 1 FROM mr m2 JOIN us u2 ON u2.projeto = m2.projeto AND u2.ref = m2.ref
-			WHERE u2.onda_id = ? AND m2.url = mr.url AND m2.estado IS NOT NULL) AS outro_na_onda,
-		EXISTS (SELECT 1 FROM evento e
-			WHERE e.onda_id = ? AND e.tipo = 'mr.estado' AND e.detalhe::jsonb ->> 'url' = mr.url) AS ja_na_onda
+// ReconciliarMRsOnda preenche atomicamente os vínculos ainda sem estado (mr.estado IS NULL) da
+// onda para as URLs explicitamente confirmadas com êxito na execução atual, lendo o valor vigente
+// mais recente do cache sem regravar a tabela cache (preservando erros, valor_em e consultado_em).
+// É idempotente e respeita a posse da onda via operarOnda.
+func (s *Store) ReconciliarMRsOnda(ctx context.Context, ondaID int64, urls []string) error {
+	alvos := map[string]bool{}
+	for _, u := range urls {
+		if u != "" {
+			alvos[u] = true
+		}
+	}
+	if len(alvos) == 0 {
+		return nil
+	}
+	return s.escrever(ctx, func(tx *tx) error {
+		if err := operarOnda(ctx, tx, ondaID); err != nil {
+			return err
+		}
+		var dono string
+		if err := tx.QueryRowContext(ctx, `SELECT coordenador FROM onda WHERE id = ?`, ondaID).Scan(&dono); err != nil {
+			return err
+		}
+		return s.preencherVinculosNulosDaOnda(ctx, tx, ondaID, dono, alvos, false)
+	})
+}
+
+// reconciliarMescladasNulasDaOnda preenche, dentro da transação de encerramento da onda, apenas os
+// vínculos da onda ainda sem estado cujo cache vigente já confirma merge ("mesclada", estado
+// irreversível), sem regravar a tabela cache. Estados reversíveis nunca são promovidos por
+// histórico ou por outro vínculo.
+func (s *Store) reconciliarMescladasNulasDaOnda(ctx context.Context, tx *tx, ondaID int64, coord string) error {
+	return s.preencherVinculosNulosDaOnda(ctx, tx, ondaID, coord, nil, true)
+}
+
+func (s *Store) preencherVinculosNulosDaOnda(ctx context.Context, tx *tx, ondaID int64, coord string, urlsPermitidas map[string]bool, soMescladas bool) error {
+	rows, err := tx.QueryContext(ctx, `SELECT mr.id, mr.projeto, mr.ref, mr.url, c.valor
 		FROM mr
 		JOIN us ON us.projeto = mr.projeto AND us.ref = mr.ref
 		JOIN cache c ON c.fonte = ? AND c.chave = mr.url AND c.valor IS NOT NULL
 		WHERE us.onda_id = ? AND mr.estado IS NULL
-		ORDER BY mr.id`, ondaID, ondaID, FonteMR, ondaID)
+		ORDER BY mr.id`, FonteMR, ondaID)
 	if err != nil {
 		return err
 	}
 	type pend struct {
-		id          int64
-		projeto     string
-		ref         int
-		url         string
-		valor       string
-		outroNaOnda bool
-		jaNaOnda    bool
+		id      int64
+		projeto string
+		ref     int
+		url     string
+		valor   string
 	}
 	var ps []pend
 	for rows.Next() {
 		var p pend
-		if err := rows.Scan(&p.id, &p.projeto, &p.ref, &p.url, &p.valor, &p.outroNaOnda, &p.jaNaOnda); err != nil {
+		if err := rows.Scan(&p.id, &p.projeto, &p.ref, &p.url, &p.valor); err != nil {
 			rows.Close()
 			return err
 		}
@@ -456,11 +474,14 @@ func (s *Store) reconciliarVinculosNulosDaOnda(ctx context.Context, tx *tx, onda
 		return err
 	}
 	for _, p := range ps {
+		if urlsPermitidas != nil && !urlsPermitidas[p.url] {
+			continue
+		}
 		var vm ValorMR
 		if json.Unmarshal([]byte(p.valor), &vm) != nil || vm.Estado == "" {
 			continue
 		}
-		if !p.outroNaOnda && !p.jaNaOnda && vm.Estado != "mesclada" {
+		if soMescladas && vm.Estado != "mesclada" {
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE mr SET estado = ? WHERE id = ? AND estado IS NULL`, vm.Estado, p.id); err != nil {

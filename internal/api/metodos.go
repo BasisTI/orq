@@ -268,6 +268,10 @@ func (c *Cliente) GravarMR(ctx context.Context, url string, valor central.ValorM
 	return c.nenhum(ctx, "GravarMR", url, valor, erro)
 }
 
+func (c *Cliente) ReconciliarMRsOnda(ctx context.Context, ondaID int64, urls []string) error {
+	return c.nenhum(ctx, "ReconciliarMRsOnda", ondaID, urls)
+}
+
 func (c *Cliente) Suspender(ctx context.Context, ferramenta string, e central.Erro) error {
 	return c.nenhum(ctx, "Suspender", ferramenta, e)
 }

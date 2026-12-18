@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -885,6 +888,336 @@ func TestOndaEncerrarReconciliacaoPreservaErroEDatasDoCache(t *testing.T) {
 				if valorEmDepois != valorEmAntes || consultadoEmDepois != consultadoEmAntes || erroEmDepois != erroEmAntes {
 					t.Fatalf("reconciliação alterou datas do cache: antes=(%s,%s,%s) depois=(%s,%s,%s)",
 						valorEmAntes, consultadoEmAntes, erroEmAntes, valorEmDepois, consultadoEmDepois, erroEmDepois)
+				}
+			}
+		})
+	}
+}
+
+// R4 (regressão TestR3Reinclusao + outro vínculo ativo + reabertura concorrente + remoção antes da
+// consulta + confirmação da spec pública após recuperação global).
+func TestR4ReinclusaoEOutroVinculoComFalhaERecuperacaoGlobal(t *testing.T) {
+	for _, modo := range []string{"controle", "401", "502", "outro_vinculo_ativo_401", "outro_vinculo_ativo_502"} {
+		t.Run(modo, func(t *testing.T) {
+			env := ambiente(t)
+			ff := novasForjasFalsas(t, env)
+			env["ORQ_WEB_PUBLICO_URL"] = env["ORQ_SERVIDOR_URL"]
+
+			const (
+				pr50     = "https://github.com/BasisTI/orq/pull/50"
+				pr51     = "https://github.com/BasisTI/orq/pull/51"
+				prSpec61 = "https://github.com/BasisTI/orq/pull/61"
+				prSpec62 = "https://github.com/BasisTI/orq/pull/62"
+			)
+
+			ok(t, env, "coord", "registrar", "a", "--projeto", "orq")
+			ok(t, env, "onda", "criar", "o", "--nome", "o", "--us", "61,62")
+			ok(t, env, "spec", "registrar", "61", "--caminho", "docs/specs/x/tg-61-y", "--mr", prSpec61)
+			ok(t, env, "spec", "registrar", "62", "--caminho", "docs/specs/x/tg-62-y", "--mr", prSpec62)
+			ok(t, env, "mr", "add", "61", pr51)
+
+			var link61, link62 LinkGeradoSaida
+			if err := json.Unmarshal([]byte(ok(t, env, "spec", "link", "gerar", "61", "--para", "c1")), &link61); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal([]byte(ok(t, env, "spec", "link", "gerar", "62", "--para", "c2")), &link62); err != nil {
+				t.Fatal(err)
+			}
+
+			// Specs mescladas; pr51 inicialmente fechada sem merge na onda aberta.
+			ff.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/61")
+			ff.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/62")
+			ff.responder("gh", `{"state":"closed","draft":false,"merged":false,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/51")
+			ok(t, env, "atualizar", "--fonte", "mr", "--forcar")
+			ff.chamadas("gh")
+
+			outroAtivo := strings.HasPrefix(modo, "outro_vinculo_ativo_")
+			if outroAtivo {
+				// Outro vínculo de pr51 permanece ativo em 61 (fechada); 62 recebe vínculo novo (nulo).
+				ok(t, env, "mr", "add", "62", pr50)
+				ok(t, env, "mr", "add", "62", pr51)
+			} else {
+				// Remove pr51 de 61, adiciona pr50 e reinclui pr51 (novo vínculo nulo).
+				ok(t, env, "mr", "rm", "61", pr51)
+				ok(t, env, "mr", "add", "61", pr50)
+				ok(t, env, "mr", "add", "61", pr51)
+			}
+
+			// Forja passa a indicar merge de pr51; no encerramento simula sucesso, 401 ou 502.
+			ff.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/50")
+			ff.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/51")
+			switch modo {
+			case "401", "outro_vinculo_ativo_401":
+				ff.responder("gh", "HTTP 401: Bad credentials", true, "api", "repos/BasisTI/orq/pulls/50")
+			case "502", "outro_vinculo_ativo_502":
+				ff.responder("gh", "HTTP 502: Bad Gateway", true, "api", "repos/BasisTI/orq/pulls/51")
+			}
+
+			ok(t, env, "onda", "encerrar", "1")
+			ff.chamadas("gh")
+
+			var oEnc central.Onda
+			if err := json.Unmarshal([]byte(ok(t, env, "onda", "ver", "1")), &oEnc); err != nil {
+				t.Fatal(err)
+			}
+			alvoUS := "orq/61"
+			alvoLink := link61.URL
+			if outroAtivo {
+				alvoUS = "orq/62"
+				alvoLink = link62.URL
+			}
+			estadoAlvo := func(o central.Onda) *string {
+				for _, u := range o.US {
+					if u.Chave != alvoUS {
+						continue
+					}
+					for _, m := range u.MRs {
+						if m.URL == pr51 {
+							return m.Estado
+						}
+					}
+				}
+				return nil
+			}
+			if modo == "controle" {
+				if e := estadoAlvo(oEnc); e == nil || *e != "mesclada" {
+					t.Fatalf("controle encerramento: %s pr51 = %v, queria mesclada", alvoUS, e)
+				}
+				if html := getPublico(t, alvoLink); !strings.Contains(html, central.PublicoEntregue) {
+					t.Fatalf("controle: spec pública não mostra entregue")
+				}
+				return
+			}
+
+			// Sem confirmação atual para o vínculo novo, NÃO pode ter virado "fechada" pelo histórico!
+			if e := estadoAlvo(oEnc); e != nil {
+				t.Fatalf("%s após encerrar: %s pr51 = %q, queria <nil> (recuperável)", modo, alvoUS, *e)
+			}
+
+			// Restabelece a forja e executa atualização GLOBAL forçada dentro da janela de 24 h.
+			ff.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/50")
+			ff.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/51")
+			ok(t, env, "atualizar", "--fonte", "mr", "--forcar")
+
+			var oRec central.Onda
+			if err := json.Unmarshal([]byte(ok(t, env, "onda", "ver", "1")), &oRec); err != nil {
+				t.Fatal(err)
+			}
+			if e := estadoAlvo(oRec); e == nil || *e != "mesclada" {
+				t.Fatalf("%s após global forçada: %s pr51 = %v, queria mesclada", modo, alvoUS, e)
+			}
+			if html := getPublico(t, alvoLink); !strings.Contains(html, central.PublicoEntregue) {
+				t.Fatalf("%s após global forçada: spec pública não mostra entregue", modo)
+			}
+		})
+	}
+}
+
+// R4: reabertura concorrente antes da reconciliação (não regride o valor mais recente do cache)
+// e remoção de MR antes da consulta (não reaparece nem dispara reconciliação).
+func TestR4ReaberturaConcorrenteERemocaoAntesDaConsulta(t *testing.T) {
+	env := ambiente(t)
+	ff := novasForjasFalsas(t, env)
+	ok(t, env, "coord", "registrar", "a", "--projeto", "orq")
+	ok(t, env, "onda", "criar", "o", "--nome", "o", "--us", "61,62,63")
+	const (
+		pr49 = "https://github.com/BasisTI/orq/pull/49"
+		pr50 = "https://github.com/BasisTI/orq/pull/50"
+		pr52 = "https://github.com/BasisTI/orq/pull/52"
+	)
+	ok(t, env, "mr", "add", "61", pr49)
+	ok(t, env, "mr", "add", "63", pr50)
+	ok(t, env, "mr", "add", "61", pr52)
+	// Remove pr52 antes do encerramento (remoção antes da consulta).
+	ok(t, env, "mr", "rm", "61", pr52)
+
+	// Passada 1 lê pr49 como fechada, depois trava em pr50.
+	ff.responder("gh", `{"state":"closed","draft":false,"merged":false,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/49")
+	ff.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/50")
+
+	entrou := filepath.Join(t.TempDir(), "entrou")
+	liberar := filepath.Join(t.TempDir(), "liberar")
+	defer func() { _ = os.WriteFile(liberar, []byte("ok"), 0o644) }()
+	hookPath := filepath.Join(ff.dir, "resp", "gh", chaveForja("api", "repos/BasisTI/orq/pulls/50")+".hook")
+	if err := os.WriteFile(hookPath, []byte(": > '"+entrou+"'\nwhile [ ! -f '"+liberar+"' ]; do sleep 0.01; done\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan resultado, 1)
+	go func() {
+		done <- rodar(t, env, "onda", "encerrar", "1")
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(entrou); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timeout esperando hook de pr50")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Durante pr50: pr49 é reaberta na forja ("pronta") e consultada em orq/61; depois pr49 é ligada em orq/62 (nulo).
+	ff.responder("gh", `{"state":"open","draft":false,"merged":false,"mergeable_state":"clean"}`, false, "api", "repos/BasisTI/orq/pulls/49")
+	ff.responder("gh", `{"statusCheckRollup":[],"reviewDecision":"APPROVED"}`, false, "pr", "view", "49", "-R", "BasisTI/orq", "--json", "statusCheckRollup,reviewDecision")
+	ok(t, env, "atualizar", "--fonte", "mr", "--forcar", "--us", "orq/61")
+	ok(t, env, "mr", "add", "62", pr49)
+
+	if err := os.WriteFile(liberar, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var res resultado
+	select {
+	case res = <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timeout aguardando onda encerrar")
+	}
+	if res.code != 0 {
+		t.Fatalf("onda encerrar falhou: exit %d\n%s", res.code, res.err)
+	}
+
+	var oVer central.Onda
+	if err := json.Unmarshal([]byte(ok(t, env, "onda", "ver", "1")), &oVer); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range oVer.US {
+		for _, m := range u.MRs {
+			if m.URL == pr52 {
+				t.Fatalf("pr52 removida antes da consulta reapareceu em %s", u.Chave)
+			}
+			if m.URL == pr49 && (m.Estado == nil || *m.Estado != "pronta") {
+				t.Fatalf("%s pr49 = %v, queria pronta (sem regredir para fechada)", u.Chave, m.Estado)
+			}
+		}
+	}
+}
+
+// R4 complemento: compatibilidade com servidor v13 antigo que responde 404 servidor_desatualizado
+// para "ReconciliarMRsOnda" (mantém vínculo nulo recuperável sem ocultar outros erros genuínos).
+func TestR4FallbackServidorV13AntigoEControleDeOutrosErros(t *testing.T) {
+	casos := []struct {
+		nome       string
+		status     int
+		corpo      string
+		esperaErro string
+	}{
+		{
+			nome:       "v13_sem_metodo_aditivo",
+			status:     http.StatusNotFound,
+			corpo:      `{"error":{"code":"servidor_desatualizado","cause":"este servidor não tem o método \"ReconciliarMRsOnda\"","recovery":"atualize o orq do servidor e reinicie o orq servidor","exit":4}}`,
+			esperaErro: "",
+		},
+		{
+			nome:       "erro_genuino_banco",
+			status:     http.StatusInternalServerError,
+			corpo:      `{"error":{"code":"erro_interno","cause":"falha ao gravar no banco","exit":1}}`,
+			esperaErro: "erro_interno",
+		},
+	}
+	for _, tc := range casos {
+		t.Run(tc.nome, func(t *testing.T) {
+			env := ambiente(t)
+			ff := novasForjasFalsas(t, env)
+
+			alvo, err := url.Parse(env["ORQ_SERVIDOR_URL"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			proxy := httputil.NewSingleHostReverseProxy(alvo)
+			interceptado := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == "/api/v1/rpc/ReconciliarMRsOnda" {
+					interceptado++
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.corpo))
+					return
+				}
+				r.Host = alvo.Host
+				proxy.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			env["ORQ_SERVIDOR_URL"] = srv.URL
+
+			ok(t, env, "coord", "registrar", "a", "--projeto", "orq")
+			ok(t, env, "onda", "criar", "o", "--nome", "o", "--us", "61,62")
+			const (
+				pr49 = "https://github.com/BasisTI/orq/pull/49"
+				pr50 = "https://github.com/BasisTI/orq/pull/50"
+			)
+			ok(t, env, "mr", "add", "61", pr49)
+			ok(t, env, "mr", "add", "61", pr50)
+
+			// pr49 retorna fechada (reversível, exige ReconciliarMRsOnda para vínculo tardio); pr50 trava no hook.
+			ff.responder("gh", `{"state":"closed","draft":false,"merged":false,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/49")
+			ff.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/50")
+
+			entrou := filepath.Join(t.TempDir(), "entrou")
+			liberar := filepath.Join(t.TempDir(), "liberar")
+			defer func() { _ = os.WriteFile(liberar, []byte("ok"), 0o644) }()
+			hookPath := filepath.Join(ff.dir, "resp", "gh", chaveForja("api", "repos/BasisTI/orq/pulls/50")+".hook")
+			if err := os.WriteFile(hookPath, []byte(": > '"+entrou+"'\nwhile [ ! -f '"+liberar+"' ]; do sleep 0.01; done\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			done := make(chan resultado, 1)
+			go func() {
+				done <- rodar(t, env, "onda", "encerrar", "1")
+			}()
+
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				if _, err := os.Stat(entrou); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("timeout esperando hook de pr50")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			ok(t, env, "mr", "add", "62", pr49)
+			if err := os.WriteFile(liberar, []byte("ok"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			var res resultado
+			select {
+			case res = <-done:
+			case <-time.After(15 * time.Second):
+				t.Fatal("timeout aguardando onda encerrar")
+			}
+			if res.code != 0 {
+				t.Fatalf("onda encerrar falhou: exit %d\n%s", res.code, res.err)
+			}
+			if interceptado != 1 {
+				t.Fatalf("ReconciliarMRsOnda interceptado %d vezes, queria 1", interceptado)
+			}
+			var encSaida struct {
+				central.Onda
+				MRsAtualizadas *enriquecer.ResultadoFonte `json:"mrs_atualizadas"`
+			}
+			if err := json.Unmarshal([]byte(res.out), &encSaida); err != nil {
+				t.Fatal(err)
+			}
+			if tc.esperaErro == "" {
+				if encSaida.MRsAtualizadas != nil && len(encSaida.MRsAtualizadas.Erros) != 0 {
+					t.Fatalf("fallback v13 não devia registrar erro falso: %+v", encSaida.MRsAtualizadas.Erros)
+				}
+			} else {
+				if encSaida.MRsAtualizadas == nil || len(encSaida.MRsAtualizadas.Erros) != 1 || encSaida.MRsAtualizadas.Erros[0].Erro.Codigo != tc.esperaErro {
+					t.Fatalf("erro genuíno foi ocultado ou divergente: %+v", encSaida.MRsAtualizadas)
+				}
+			}
+			// Em ambos os casos o vínculo tardio em orq/62 permanece nulo (recuperável pela atualização global).
+			var oVer central.Onda
+			if err := json.Unmarshal([]byte(ok(t, env, "onda", "ver", "1")), &oVer); err != nil {
+				t.Fatal(err)
+			}
+			for _, u := range oVer.US {
+				if u.Chave == "orq/62" && u.MRs[0].Estado != nil {
+					t.Fatalf("orq/62 pr49 = %q, queria <nil>", *u.MRs[0].Estado)
 				}
 			}
 		})

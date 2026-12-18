@@ -132,3 +132,85 @@ func TestGravarMRPermiteReaberturaDeFechada(t *testing.T) {
 		t.Fatalf("reabertura de fechada: estado = %q, queria pronta", estado)
 	}
 }
+
+func TestReconciliarMRsOndaPreservaCacheEIdempotente(t *testing.T) {
+	ctx := context.Background()
+	s, co, u := ambienteLink(t)
+	o := onda(t, s, co, NovaOnda{Titulo: "o2", US: []refs.US{us(t, "61"), us(t, "62")}})
+	_ = u
+	urlA := "https://github.com/BasisTI/orq/pull/49"
+	urlB := "https://github.com/BasisTI/orq/pull/51"
+	if _, _, err := s.AdicionarMR(ctx, &co, us(t, "61"), urlA); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AdicionarMR(ctx, &co, us(t, "61"), urlB); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.GravarMR(ctx, urlA, ValorMR{Estado: "fechada"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.GravarMR(ctx, urlB, ValorMR{Estado: "fechada"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Novo vínculo para urlA e urlB em 62; erro 502 posterior no cache de urlA.
+	if _, _, err := s.AdicionarMR(ctx, &co, us(t, "62"), urlA); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AdicionarMR(ctx, &co, us(t, "62"), urlB); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.GravarMR(ctx, urlA, ValorMR{}, &Erro{Codigo: "falha_comando", Mensagem: "502"}); err != nil {
+		t.Fatal(err)
+	}
+	cacheAntes, err := s.LerCache(ctx, FonteMR)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Reconcilia somente urlA (urlB não teve sucesso na execução atual).
+	if err := s.ReconciliarMRsOnda(ctx, o.ID, []string{urlA}); err != nil {
+		t.Fatal(err)
+	}
+	// Repetição é idempotente.
+	if err := s.ReconciliarMRsOnda(ctx, o.ID, []string{urlA}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, u62, err := s.LocalizarUS(ctx, &co, us(t, "62"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ests := map[string]*string{}
+	for _, m := range u62.MRs {
+		ests[m.URL] = m.Estado
+	}
+	if ests[urlA] == nil || *ests[urlA] != "fechada" {
+		t.Fatalf("urlA = %v, queria fechada", ests[urlA])
+	}
+	if ests[urlB] != nil {
+		t.Fatalf("urlB não listada foi preenchida indevidamente: %q", *ests[urlB])
+	}
+	cacheDepois, err := s.LerCache(ctx, FonteMR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cacheDepois[urlA].Erro == nil || cacheDepois[urlA].Erro.Codigo != "falha_comando" ||
+		cacheDepois[urlA].ConsultadoEm != cacheAntes[urlA].ConsultadoEm {
+		t.Fatalf("cache alterado: antes=%+v depois=%+v", cacheAntes[urlA], cacheDepois[urlA])
+	}
+	// Evento mr.estado único em 62 para urlA.
+	u62Ref := us(t, "62")
+	evs, err := s.Diario(ctx, &co, FiltroDiario{US: &u62Ref})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cont := 0
+	for _, ev := range evs {
+		if ev.Tipo == "mr.estado" {
+			cont++
+		}
+	}
+	if cont != 1 {
+		t.Fatalf("eventos mr.estado em 62 = %d, queria 1", cont)
+	}
+}

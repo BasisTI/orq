@@ -258,24 +258,54 @@ diário.`,
 			if err != nil {
 				return err
 			}
-			// Reconciliação pós-encerramento: vínculos elegíveis de URLs já confirmadas foram
-			// preenchidos atomicamente em EncerrarOnda sem regravar o cache; aqui consultamos na
-			// forja apenas URLs inéditas adicionadas entre VerOnda e EncerrarOnda (separadas por
-			// URL de eventuais erros ou suspensões da passada 1).
-			var novas []string
+			// Reconciliação pós-encerramento:
+			// 1) URLs com ConsultaOK na passada 1 cujo vínculo ainda está nulo (vínculo tardio em
+			//    outra US ou reinclusão após sucesso) são preenchidas via ReconciliarMRsOnda sem
+			//    regravar o cache nem reconsultar a forja.
+			// 2) URLs inéditas (ausentes de estados1) são consultadas uma única vez na forja.
+			// 3) URLs com erro ou suspensão permanecem nulas para recuperação global na janela de 24 h.
+			var confirmadas, novas []string
+			vistasConfirmadas := map[string]bool{}
 			vistasNovas := map[string]bool{}
 			for _, u := range o.US {
 				for _, m := range u.MRs {
 					if enriquecer.MRTerminal(m) {
 						continue
 					}
-					if _, jaAvaliada := estados1[m.URL]; jaAvaliada {
+					est, jaAvaliada := estados1[m.URL]
+					if !jaAvaliada {
+						if !vistasNovas[m.URL] {
+							vistasNovas[m.URL] = true
+							novas = append(novas, m.URL)
+						}
 						continue
 					}
-					if !vistasNovas[m.URL] {
-						vistasNovas[m.URL] = true
-						novas = append(novas, m.URL)
+					if est == enriquecer.ConsultaOK && m.Estado == nil && !vistasConfirmadas[m.URL] {
+						vistasConfirmadas[m.URL] = true
+						confirmadas = append(confirmadas, m.URL)
 					}
+				}
+			}
+			recarregar := false
+			if len(confirmadas) > 0 {
+				if errRec := st.ReconciliarMRsOnda(ctx, id, confirmadas); errRec != nil {
+					// Servidor v13 anterior sem o método aditivo responde servidor_desatualizado
+					// para "ReconciliarMRsOnda": mantém o vínculo nulo (recuperável em 24 h).
+					// Qualquer outro erro genuíno é preservado e reportado na saída.
+					e := output.AsError(errRec)
+					if e.Code != "servidor_desatualizado" || !strings.Contains(e.Cause, `"ReconciliarMRsOnda"`) {
+						if mrsRes == nil {
+							mrsRes = &enriquecer.ResultadoFonte{Erros: []enriquecer.ErroChave{}}
+						}
+						for _, u := range confirmadas {
+							mrsRes.Erros = append(mrsRes.Erros, enriquecer.ErroChave{
+								Chave: u,
+								Erro:  central.Erro{Codigo: e.Code, Mensagem: e.Cause},
+							})
+						}
+					}
+				} else {
+					recarregar = true
 				}
 			}
 			if len(novas) > 0 {
@@ -296,9 +326,12 @@ diário.`,
 					mrsRes.EmDia += r2.EmDia
 					mrsRes.Suspensas += r2.Suspensas
 					mrsRes.Erros = append(mrsRes.Erros, r2.Erros...)
-					if atual, errVer := st.VerOnda(ctx, id); errVer == nil {
-						o = atual
-					}
+					recarregar = true
+				}
+			}
+			if recarregar {
+				if atual, errVer := st.VerOnda(ctx, id); errVer == nil {
+					o = atual
 				}
 			}
 			a.avisarPendenciasAbertas(ctx, st, o.ID, "")
