@@ -69,12 +69,12 @@ func TestRevisaoTelemetriaMetricasIdaEVoltaECompatibilidadeAPI(t *testing.T) {
 	}
 	igualJSON(t, "metricas", md, mr)
 
-	// Compatibilidade cliente/servidor tratada separadamente do banco:
-	// cliente API 6 em servidor API 7 -> cliente_desatualizado (409);
-	// cliente API 8 em servidor API 7 -> servidor_desatualizado (409).
+	// Compatibilidade cliente/servidor fora da janela móvel:
+	// cliente abaixo de VersaoMinima -> cliente_desatualizado (409);
+	// cliente acima de Versao -> servidor_desatualizado (409).
 	for ver, querCodigo := range map[int]string{
-		api.Versao - 1: "cliente_desatualizado",
-		api.Versao + 1: "servidor_desatualizado",
+		api.VersaoMinima - 1: "cliente_desatualizado",
+		api.Versao + 1:       "servidor_desatualizado",
 	} {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+api.RotaRPC+"ListarCoords", bytes.NewReader([]byte(`{"args":[]}`)))
 		if err != nil {

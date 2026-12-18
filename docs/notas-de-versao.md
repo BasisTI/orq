@@ -1,0 +1,58 @@
+# Notas de versão e compatibilidade de API
+
+Política de compatibilidade do protocolo RPC (`X-Orq-Api`), matriz de suporte e procedimento de atualização gradual do `orq` (US #151).
+
+## Distinção entre versão de protocolo, versão do binário e schema
+
+O `orq` separa três versões independentes:
+
+1. **Versão de protocolo da API (`api` / cabeçalho `X-Orq-Api`):** inteiro monotônico que governa o contrato HTTP/RPC entre CLI/daemon/TUI e o `orq servidor`. Só sobe quando muda assinatura, semântica ou tipo que cruza a API.
+2. **Versão do binário (`versao` CalVer `AAAA.MM.DD.N` e `commit`):** identifica o build/imagem publicados. Pode mudar em qualquer deploy sem alterar a versão de protocolo. Não infira a versão instalada em uma máquina a partir do histórico Git; consulte `orq version`, `GET /api/v1/versao` ou `/maquinas` na Central.
+3. **Versão do schema do banco (`schema`, `leitor_minimo`, `escritor_minimo`):** governa a compatibilidade entre o `orq servidor` e o PostgreSQL (`banco_meta`).
+
+## Política da janela móvel de suporte
+
+- O `orq servidor` mantém suporte à **versão atual de protocolo e a pelo menos duas versões publicadas anteriores em `main`**.
+- Na transição para a **API v14**, o histórico publicado em `main` apresenta o salto `v10 -> v13` (`v11` e `v12` existiram apenas em commits intermediários do PR #78 antes do squash-merge). Por isso, o piso inicial da v14 é **v10** (faixa contínua `v10–v14`), preservando os clientes publicados em **v10** e **v13** (e as intermediárias `v11`/`v12`).
+- Operações introduzidas em versões posteriores dentro da janela (por exemplo, métodos de retomada da v11, intervenção da v12 e decisão de reenvio da v13) são recusadas explicitamente com HTTP 409 `operacao_incompativel_versao` **antes de qualquer efeito** caso um cliente de versão anterior tente chamá-las, preservando todas as demais operações suportadas.
+- Fora da janela:
+  - Cliente abaixo do piso (`v < api_min`): HTTP 409 `cliente_desatualizado`, sem efeitos operacionais, orientando `orq upgrade`.
+  - Cliente acima da versão do servidor (`v > api`): HTTP 409 `servidor_desatualizado`, sem efeitos operacionais, orientando atualizar e reiniciar o `orq servidor`.
+  - `GET /api/v1/versao` permanece sempre acessível, mesmo fora da janela, informando `api`, `api_min`, `api_suportadas`, `api_publicadas`, `versao`, `commit`, `schema` e `banco`.
+
+## Matriz de suporte publicada
+
+| Versão do `orq servidor` | Faixa aceita (`X-Orq-Api`) | Versões publicadas cobertas (`main`) | Encerramento previsto | Limites externos recusados |
+|---|---|---|---|---|
+| **v14** (atual, schema 28) | `v10–v14` | `v10` (`43dabb8d`), `v13` (`3247ab2c`), `v14` | `v15` encerra `v10` (e `v11`/`v12`); `v16` encerra `v13` | `v9` (`afd775c7`, `cliente_desatualizado`) e `v15` (`servidor_desatualizado`) |
+| **v15** (próxima) | `v13–v15` | `v13`, `v14`, `v15` | `v16` encerra `v13`; `v17` encerra `v14` | `v10` (`cliente_desatualizado`) e `v16` (`servidor_desatualizado`) |
+| **v16** (seguinte) | `v14–v16` | `v14`, `v15`, `v16` | `v17` encerra `v14`; `v18` encerra `v15` | `v13` (`cliente_desatualizado`) e `v17` (`servidor_desatualizado`) |
+
+> **Nota sobre builds históricos vs artefatos distribuídos:** os commits de `main` acima (`afd775c7bb87f2b369dfe1b94b13a3a1a3b91b49` = v9, `43dabb8d20a2028d8c0e58cc533fd87fe93805ad` = v10, `3247ab2c7f7aee37725d16d7cb26cc05287854cb` = v13) identificam os builds históricos validados no CI (`compat-api`). A publicação de imagens de produção (`ghcr.io/basisti/orq:production-AAAA.MM.DD.N`) depende da conclusão verde do CI sobre o `HEAD` de `main`.
+
+## Procedimento de atualização gradual (sem interromper ondas em andamento)
+
+Com a janela móvel ativa a partir da v14, **não é mais necessário atualizar todas as máquinas simultaneamente**:
+
+1. **Atualizar o `orq servidor` primeiro:**
+   - Publique a nova imagem do `orq servidor` e aplique o rollout.
+   - As migrations aditivas (`0028_maquina_api_versao.sql`, `leitor-minimo 17`, `escritor-minimo 19`) rodam em transação única sob trava de escrita.
+   - Valide `GET /api/v1/saude` e `GET /api/v1/versao` (conferindo `api`, `api_min`, `api_suportadas` e `banco`).
+   - Máquinas já operando em `v10` ou `v13` continuam enviando heartbeats, recebendo avisos de pendência e operando ondas ativas sem interrupção.
+2. **Acompanhar avisos antecipados na Central (`/maquinas` e `orq maquina listar`):**
+   - Máquinas compatíveis em versão anterior aparecem **online** com o aviso de atualização recomendada indicando a versão do daemon e da CLI separadamente, a faixa aceita, a versão que encerrará o suporte e o comando `orq upgrade`.
+   - Clientes v14+ também emitem aviso com frequência limitada no `stderr` (sem alterar `stdout` JSON nem código de saída `0`) quando o servidor avançar para v15+.
+   - Máquinas que já estavam **fora da janela** (ex.: v9) aparecem como `offline · API v9 ≠ v14` com instrução para executar `orq upgrade` imediatamente.
+3. **Atualizar máquina por máquina antes do fim do suporte:**
+   - Em cada máquina, rode `orq upgrade` na janela mais conveniente (antes de o servidor avançar para a versão que encerra o suporte dela).
+   - Reabra eventuais panes `orq tui` listados em `tuis_para_reabrir`.
+
+## Ordem de reversão (rollback)
+
+Caso seja necessário reverter o `orq servidor` de v14 para v13 (ou v10):
+
+1. Como a migration `0028_maquina_api_versao.sql` mantém `leitor-minimo 17` e `escritor-minimo 19`, o banco migrado permanece legível e gravável por servidores v13/v10 sem desfazer a migration.
+2. **Atenção ao protocolo após rollback:** servidores anteriores à v14 (como v13 e v10) exigem **igualdade exata** de `X-Orq-Api`. Portanto, após reverter o servidor, alinhe **todas** as máquinas cujos clientes falem versão divergente da versão de destino antes de retomar:
+   - **Rollback do servidor para v13:** máquinas em `v14` (recusadas com `servidor_desatualizado`) e máquinas mantidas em `v10` pela janela (recusadas com `cliente_desatualizado`) devem rodar `orq upgrade --ref 3247ab2c7f7aee37725d16d7cb26cc05287854cb`.
+   - **Rollback do servidor para v10:** máquinas em `v14` ou `v13` (recusadas com `servidor_desatualizado`) devem rodar `orq upgrade --ref 43dabb8d20a2028d8c0e58cc533fd87fe93805ad`.
+3. Consulte o roteiro completo de operação e rollback em [atualizacao-coordenada.md](atualizacao-coordenada.md).

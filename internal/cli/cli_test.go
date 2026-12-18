@@ -9,6 +9,7 @@ import (
 	"github.com/BasisTI/orq/internal/apiteste"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,16 +19,27 @@ import (
 	"github.com/BasisTI/orq/internal/herdrfalso/falsotest"
 	"github.com/BasisTI/orq/internal/pgteste"
 	"github.com/BasisTI/orq/internal/semdaemon"
+	"github.com/BasisTI/orq/internal/web"
 )
 
 // TestMain também serve de processo auxiliar do teste de concorrência: com ORQ_TEST_HELPER,
 // o binário de teste vira um orq que repete os argumentos ORQ_TEST_REPETIR vezes.
 func TestMain(m *testing.M) {
+	aoLerConfigPlugin = semdaemon.RegistrarConfigPlugin
+	web.AoAbrirSocketUnix = semdaemon.RegistrarSocketWeb
 	if os.Getenv("ORQ_TEST_HELPER") == "1" {
+		if err := semdaemon.AtivarGuardaFilho(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 		os.Exit(processoAuxiliar())
 	}
 	// Com ORQ_TEST_MAIN, o binário de teste é o orq (o filho de orq daemon --detach).
 	if os.Getenv("ORQ_TEST_MAIN") == "1" {
+		if err := semdaemon.AtivarGuardaFilho(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 		os.Exit(Main(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, os.Getenv, false))
 	}
 	code := pgteste.Main(func() int { return semdaemon.Main(m) })
@@ -81,13 +93,31 @@ func ok(t *testing.T, env map[string]string, args ...string) string {
 }
 
 func ambiente(t *testing.T) map[string]string {
-	// ORQ_TRABALHO_DIR temporário: o daemon de um teste nunca olha a pasta de trabalho real.
+	// ORQ_TRABALHO_DIR, ORQ_TMP_DIR e diretórios de configuração temporários: nenhum teste nem
+	// daemon olha a pasta de trabalho ou o orq.env reais do usuário.
 	// O banco vem primeiro: o esquema só some depois dos Cleanup que param o daemon do teste.
 	banco := pgteste.Novo(t)
 	servidor := apiteste.Servidor(t, banco)
+	base := t.TempDir()
+	estado := filepath.Join(base, "estado")
+	trabalho := filepath.Join(base, "trabalho")
+	for _, d := range []string{estado, trabalho} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// ORQ_DATABASE_URL é do orq servidor e dos testes que abrem a store; os comandos falam com o
-	// servidor.
-	return map[string]string{"ORQ_DATABASE_URL": banco, "ORQ_SERVIDOR_URL": servidor, "ORQ_STATE_DIR": t.TempDir(), "HERDR_PANE_ID": "wB:p1", "ORQ_TRABALHO_DIR": t.TempDir()}
+	// servidor. HOME sob t.TempDir() isola o orq.env sem interferir em testes que removem
+	// HERDR_PLUGIN_CONFIG_DIR para exercitar o fallback pelo HOME.
+	return map[string]string{
+		"HOME":             filepath.Join(base, "home"),
+		"XDG_RUNTIME_DIR":  filepath.Join(base, "run"),
+		"ORQ_DATABASE_URL": banco,
+		"ORQ_SERVIDOR_URL": servidor,
+		"ORQ_STATE_DIR":    estado,
+		"HERDR_PANE_ID":    "wB:p1",
+		"ORQ_TRABALHO_DIR": trabalho,
+	}
 }
 
 func TestErroJSONTipado(t *testing.T) {
@@ -308,8 +338,14 @@ func TestConcorrenciaDoisProcessos(t *testing.T) {
 			defer wg.Done()
 			args, _ := json.Marshal(p.args)
 			cmd := exec.Command(os.Args[0], "-test.run=^$")
-			cmd.Env = append(os.Environ(), "ORQ_TEST_HELPER=1", "ORQ_TEST_REPETIR="+strconv.Itoa(n), "ORQ_TEST_ARGS="+string(args),
-				"ORQ_SERVIDOR_URL="+env["ORQ_SERVIDOR_URL"], "HERDR_PANE_ID=wB:p1")
+			cmd.Env = semdaemon.AmbienteIsolado(t.TempDir(), map[string]string{
+				"ORQ_TEST_HELPER":  "1",
+				"ORQ_TEST_REPETIR": strconv.Itoa(n),
+				"ORQ_TEST_ARGS":    string(args),
+				"ORQ_SERVIDOR_URL": env["ORQ_SERVIDOR_URL"],
+				"ORQ_STATE_DIR":    env["ORQ_STATE_DIR"],
+				"HERDR_PANE_ID":    "wB:p1",
+			})
 			saidas[i], erros[i] = cmd.CombinedOutput()
 		}()
 	}
@@ -372,8 +408,15 @@ func TestConcorrenciaTomDoProjeto(t *testing.T) {
 			defer wg.Done()
 			args, _ := json.Marshal(p)
 			cmd := exec.Command(os.Args[0], "-test.run=^$")
-			cmd.Env = append(os.Environ(), "ORQ_TEST_HELPER=1", "ORQ_TEST_REPETIR="+strconv.Itoa(n), "ORQ_TEST_ARGS="+string(args),
-				"ORQ_SERVIDOR_URL="+env["ORQ_SERVIDOR_URL"], "ORQ_COORD=", "HERDR_PANE_ID=")
+			cmd.Env = semdaemon.AmbienteIsolado(t.TempDir(), map[string]string{
+				"ORQ_TEST_HELPER":  "1",
+				"ORQ_TEST_REPETIR": strconv.Itoa(n),
+				"ORQ_TEST_ARGS":    string(args),
+				"ORQ_SERVIDOR_URL": env["ORQ_SERVIDOR_URL"],
+				"ORQ_STATE_DIR":    env["ORQ_STATE_DIR"],
+				"ORQ_COORD":        "",
+				"HERDR_PANE_ID":    "",
+			})
 			saidas[i], erros[i] = cmd.CombinedOutput()
 		}()
 	}

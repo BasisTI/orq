@@ -57,3 +57,47 @@ jobs:
       - name: contraste do tema
         run: npm run contraste
         working-directory: internal/web/frontend
+  compat-api:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: orq
+          POSTGRES_PASSWORD: orq
+          POSTGRES_DB: orq
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U orq -h 127.0.0.1"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      ORQ_TEST_DATABASE_URL: postgres://orq:orq@127.0.0.1:5432/orq?sslmode=disable
+      ORQ_TEST_EXIGIR_BINARIOS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: compilar binários históricos (v9, v10, v13)
+        run: |
+          mkdir -p "$RUNNER_TEMP/orq-compat"
+          for par in "v9:afd775c7bb87f2b369dfe1b94b13a3a1a3b91b49" "v10:43dabb8d20a2028d8c0e58cc533fd87fe93805ad" "v13:3247ab2c7f7aee37725d16d7cb26cc05287854cb"; do
+            nome="${par%%:*}"
+            sha="${par#*:}"
+            wt="$RUNNER_TEMP/wt-$nome"
+            git worktree add --detach "$wt" "$sha"
+            (cd "$wt" && go build -o "$RUNNER_TEMP/orq-compat/orq-$nome" ./cmd/orq)
+            git worktree remove --force "$wt"
+          done
+      - name: executar matriz de compatibilidade e transição
+        env:
+          ORQ_TEST_BIN_V9: ${{ runner.temp }}/orq-compat/orq-v9
+          ORQ_TEST_BIN_V10: ${{ runner.temp }}/orq-compat/orq-v10
+          ORQ_TEST_BIN_V13: ${{ runner.temp }}/orq-compat/orq-v13
+        run: |
+          go test -race -v -run "TestJanelaMovel|TestMatrizVersoes|TestRecusaNaoAltera|TestRegressaoS1|TestRegressaoS2|TestRegressaoR3" ./internal/api
+          go test -race -v -run "TestCompatibilidadeMaquinaNaWebESnapshot|TestMotivoOfflineAPIDesatualizadaETimeoutNaWeb|TestRegressaoS4" ./internal/web
+          go test -race -v -run "TestAvisoAPIComLimitacaoDeFrequenciaSemPoluirJSON|TestRegressaoM1M2|TestTransicaoServidorComOndaAtivaERetomadaUnica|TestMatrizBinariosReaisPublicados|TestRegressaoR4ViradaNoAtualizarComBinarioV9" ./internal/cli

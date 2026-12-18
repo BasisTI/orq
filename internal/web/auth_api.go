@@ -71,34 +71,87 @@ func (s *Servidor) autenticarBearer(r *http.Request) (central.Usuario, bool, err
 	return u, true, err
 }
 
-// registrarAPIDesatualizada anota o motivo na máquina quando um cliente autenticado fala uma
-// versão antiga da API. Falha de autenticação ou de escrita é ignorada: o cliente continua
-// recebendo cliente_desatualizado e nenhum token vai ao log.
-func (s *Servidor) registrarAPIDesatualizada(r *http.Request, versaoCliente int) {
+// autenticarBearerSomenteLeitura valida o Bearer da API sem escrever em usuario ou token_maquina.
+// Usada exclusivamente no diagnóstico de recusas por versão incompatível, garantindo ausência de
+// efeitos colaterais operacionais.
+func (s *Servidor) autenticarBearerSomenteLeitura(r *http.Request) (central.Usuario, bool, error) {
+	tipo, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+	token = strings.TrimSpace(token)
+	if !strings.EqualFold(tipo, "Bearer") || token == "" {
+		return central.Usuario{}, false, nil
+	}
+	if strings.HasPrefix(token, central.PrefixoTokenMaquina) {
+		u, err := s.St.ConsultarTokenMaquina(r.Context(), token)
+		return u, true, err
+	}
+	id, err := s.Auth.OIDC.ValidarAcesso(r.Context(), token)
+	if err != nil {
+		return central.Usuario{}, true, err
+	}
+	u, existe, err := s.St.ConsultarUsuario(r.Context(), id.ID)
+	if err != nil {
+		return central.Usuario{}, true, err
+	}
+	if !existe {
+		u = central.Usuario{ID: id.ID, Nome: id.Nome}
+	}
+	u.Gerente = id.Gerente
+	return u, true, nil
+}
+
+// registrarRecusaAPI anota o diagnóstico isolado na máquina quando um cliente autenticado fala
+// uma versão fora da janela suportada. Usa autenticação somente leitura e nunca altera hostname,
+// ultimo_heartbeat, ultimo_uso do token ou o cadastro do usuário; nenhum token vai ao log.
+func (s *Servidor) registrarRecusaAPI(r *http.Request, versaoCliente int, situacao string) {
 	if r.Header.Get(api.CabecalhoMaquina) == "" {
 		return
 	}
-	u, tem, err := s.autenticarBearer(r)
+	origem := api.ClassificarOrigem(r)
+	if !origem.PodeRegistrarRecusa() {
+		return
+	}
+	u, tem, err := s.autenticarBearerSomenteLeitura(r)
 	if !tem || err != nil {
 		return
 	}
 	ctx := api.ComMaquina(comQuem(r, u))
-	if err := s.St.RegistrarAPIDesatualizada(ctx, versaoCliente, api.Versao); err != nil && s.Log != nil {
-		s.Log("web: api: registrar api desatualizada: %s", output.AsError(err).Code)
+	if err := s.St.RegistrarDiagnosticoAPI(ctx, origem.Componente, situacao, versaoCliente, api.Versao); err != nil && s.Log != nil {
+		s.Log("web: api: registrar diagnostico api: %s", output.AsError(err).Code)
 	}
 }
 
 // autenticarAPI exige o Bearer: um token de máquina ou o token de acesso do Keycloak. O cookie de
 // sessão não vale aqui.
 func (s *Servidor) autenticarAPI(w http.ResponseWriter, r *http.Request, next http.Handler) {
-	// Um orq de outra versão da API precisa saber disso antes de saber que falta credencial: é o
+	// Um orq fora da janela da API precisa saber disso antes de saber que falta credencial: é o
 	// que leva o daemon antigo a sair pedindo o upgrade.
 	if strings.HasPrefix(r.URL.Path, api.RotaRPC) || r.URL.Path == api.RotaAcoes {
-		if v, antiga := api.VersaoAntiga(r); antiga {
-			s.registrarAPIDesatualizada(r, v)
+		if v, sit, fora := api.DiagnosticoRecusa(r); fora {
+			s.registrarRecusaAPI(r, v, sit)
 		}
 		if !api.ConferirVersao(w, r) {
 			return
+		}
+		// Validação de disponibilidade do método antes de qualquer escrita da autenticação
+		// (ultimo_uso de token de máquina ou GarantirUsuario), preservando a identificação via
+		// autenticação somente leitura.
+		if metodo, ok := strings.CutPrefix(r.URL.Path, api.RotaRPC); ok {
+			if versaoCliente, okVer := api.VersaoNegociada(r); okVer {
+				if errVer := api.ConferirMetodoNaVersao(versaoCliente, metodo); errVer != nil {
+					_, tem, err := s.autenticarBearerSomenteLeitura(r)
+					if !tem {
+						w.Header().Set("WWW-Authenticate", "Bearer")
+						api.EscreverErro(w, http.StatusUnauthorized, semCredencial("pedido sem credencial"))
+						return
+					}
+					if err != nil {
+						s.falhaAutenticacao(w, r, err)
+						return
+					}
+					api.EscreverErro(w, http.StatusConflict, errVer)
+					return
+				}
+			}
 		}
 	}
 	u, tem, err := s.autenticarBearer(r)

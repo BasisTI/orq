@@ -344,3 +344,104 @@ func TestAtualizarMRsOnda401Misto(t *testing.T) {
 		t.Fatalf("estados = %+v", estados)
 	}
 }
+
+// R6.2: integração entre o cache em memória compartilhado da #116 (cacheMR) e a consulta forçada
+// no encerramento / por US da #118: leitura normal compartilha o detalhe sem duplicar chamada à
+// forja; consulta forçada após leitura quente fura o cache em memória e captura o merge.
+func TestR6CacheMRCompartilhadoComLeituraSpecEForcar(t *testing.T) {
+	c := novoCenario(t)
+	ctx := context.Background()
+	co := c.coord("a", "w1:p1", "")
+	c.onda(co, "61")
+	o, err := c.st.OndaAberta(ctx, co.Nome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mrSpec := "https://github.com/BasisTI/orq/pull/61"
+	if _, err := c.st.RegistrarSpec(ctx, &co, refs.US{Projeto: "orq", Ref: 61}, "docs/specs/x/tg-61-y", mrSpec, false); err != nil {
+		t.Fatal(err)
+	}
+
+	c.responder("gh", `{"state":"open","draft":false,"merged":false,"mergeable_state":"clean","head":{"sha":"abc123","ref":"feat"},"base":{"ref":"main"}}`, false, "api", "repos/BasisTI/orq/pulls/61")
+	c.responder("gh", `{"statusCheckRollup":[],"reviewDecision":"APPROVED"}`, false, "pr", "view", "61", "-R", "BasisTI/orq", "--json", "statusCheckRollup,reviewDecision")
+
+	contarAPI := func(chamadas [][]string, pr string) int {
+		n := 0
+		for _, a := range chamadas {
+			if len(a) >= 2 && a[0] == "api" && strings.Contains(a[1], pr) {
+				n++
+			}
+		}
+		return n
+	}
+
+	// 1) Leitura de spec aquece cacheMR com forcar=false (1 chamada `gh api`).
+	d, err := c.e.obterDetalheMR(ctx, mrSpec, false, true)
+	if err != nil || d.Estado != "pronta" {
+		t.Fatalf("obterDetalheMR inicial = %+v, %v", d, err)
+	}
+	if n := contarAPI(c.chamadas("gh"), "pulls/61"); n != 1 {
+		t.Fatalf("chamadas api após aquecer cacheMR = %d, queria 1", n)
+	}
+
+	// 2) Enriquecedor de MR (forcar=false) compartilha cacheMR quente: zero nova chamada `gh api`.
+	r := c.atualizar(Opcoes{Fontes: []string{central.FonteMR}})
+	if r.Fontes[central.FonteMR].Consultadas != 1 || len(r.Fontes[central.FonteMR].Erros) != 0 {
+		t.Fatalf("atualizar normal = %+v", r.Fontes[central.FonteMR])
+	}
+	if n := contarAPI(c.chamadas("gh"), "pulls/61"); n != 0 {
+		t.Fatalf("enriquecedor furou cacheMR em leitura normal: %d chamadas api", n)
+	}
+
+	// 3) Forja muda para mesclada com cacheMR ainda quente; AtualizarMRsOnda (forcar=true) consulta ao vivo.
+	c.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown","head":{"sha":"abc123","ref":"feat"},"base":{"ref":"main"}}`, false, "api", "repos/BasisTI/orq/pulls/61")
+	oAtual, err := c.st.VerOnda(ctx, o.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rEnc, err := c.e.AtualizarMRsOnda(ctx, oAtual)
+	if err != nil || rEnc.Consultadas != 1 || len(rEnc.Erros) != 0 {
+		t.Fatalf("AtualizarMRsOnda = %+v, %v", rEnc, err)
+	}
+	if n := contarAPI(c.chamadas("gh"), "pulls/61"); n != 1 {
+		t.Fatalf("AtualizarMRsOnda não furou cacheMR quente: %d chamadas api, queria 1", n)
+	}
+	oFim, err := c.st.VerOnda(ctx, o.ID)
+	if err != nil || oFim.US[0].MRs[0].Estado == nil || *oFim.US[0].MRs[0].Estado != "mesclada" {
+		t.Fatalf("estado após AtualizarMRsOnda = %+v, %v", oFim.US[0].MRs, err)
+	}
+
+	// 4) AtualizarUS com forcar=true também propaga forcar para o cacheMR quente.
+	mrCod := "https://github.com/BasisTI/orq/pull/49"
+	c.mr(co, "61", mrCod)
+	c.responder("gh", `{"state":"open","draft":false,"merged":false,"mergeable_state":"clean"}`, false, "api", "repos/BasisTI/orq/pulls/49")
+	c.responder("gh", `{"statusCheckRollup":[],"reviewDecision":"APPROVED"}`, false, "pr", "view", "49", "-R", "BasisTI/orq", "--json", "statusCheckRollup,reviewDecision")
+	if _, err := c.e.obterDetalheMR(ctx, mrCod, false, false); err != nil {
+		t.Fatal(err)
+	}
+	c.chamadas("gh")
+	c.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/49")
+	_, u61, err := c.st.LocalizarUS(ctx, &co, refs.US{Projeto: "orq", Ref: 61})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.e.AtualizarUS(ctx, u61, Opcoes{Fontes: []string{central.FonteMR}, Forcar: true}); err != nil {
+		t.Fatal(err)
+	}
+	if n := contarAPI(c.chamadas("gh"), "pulls/49"); n != 1 {
+		t.Fatalf("AtualizarUS(forcar=true) não furou cacheMR quente: %d chamadas api, queria 1", n)
+	}
+	_, u61Fim, err := c.st.LocalizarUS(ctx, &co, refs.US{Projeto: "orq", Ref: 61})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var est49 string
+	for _, m := range u61Fim.MRs {
+		if m.URL == mrCod && m.Estado != nil {
+			est49 = *m.Estado
+		}
+	}
+	if est49 != "mesclada" {
+		t.Fatalf("mrCod após AtualizarUS(forcar=true) = %q, queria mesclada", est49)
+	}
+}

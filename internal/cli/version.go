@@ -30,6 +30,7 @@ type versaoInfo struct {
 	Commit string `json:"commit,omitempty"`
 	Schema int    `json:"schema"`
 	API    int    `json:"api"`
+	APIMin int    `json:"api_min,omitempty"`
 }
 
 // moduleVersion casa a versão de módulo que `go install …@versão` grava.
@@ -94,6 +95,7 @@ func montarVersaoInfo(versaoLD, commitLD string, info *debug.BuildInfo) versaoIn
 		Commit: commit,
 		Schema: central.Schema(),
 		API:    api.Versao,
+		APIMin: api.VersaoMinima,
 	}
 }
 

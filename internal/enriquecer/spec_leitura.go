@@ -2,7 +2,9 @@ package enriquecer
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/url"
 	"path"
@@ -60,19 +62,6 @@ func (f Ferramentas) SHADaBranch(ctx context.Context, rawURL, branch string) (st
 		return "", &Falha{Codigo: ErrRespostaInvalida, Mensagem: "a forja não disse o SHA da branch " + branch}
 	}
 	return sha, nil
-}
-
-// listarDir lista os arquivos e subpastas diretamente na pasta, no commit sha (sem descer).
-// Pasta que não existe no commit devolve lista vazia.
-func (f Ferramentas) listarDir(ctx context.Context, fj forja, sha, pasta string) ([]entradaDir, error) {
-	if fj.ferramenta == "glab" {
-		return f.arvoreGitLab(ctx, fj, pasta, sha, false)
-	}
-	id, ok, err := f.descerGitHub(ctx, fj, sha, pasta)
-	if err != nil || !ok {
-		return nil, err
-	}
-	return f.arvoreGitHub(ctx, fj, id, false)
 }
 
 // lerBlob lê o conteúdo de um blob pelo id que a listagem da árvore deu (não pelo caminho: o que
@@ -172,20 +161,144 @@ func (l *leitorSpec) ler(ctx context.Context, e entradaDir, caminho, papel strin
 	return conteudo, nil
 }
 
+// assinaturaArvoreSpec identifica o conteúdo relevante de uma spec sem baixar blobs: o tree ID da
+// pasta da US e o digest determinístico dos arquivos .md regulares diretamente na pasta do épico
+// (ignorando subpastas irmãs de outras US).
+type assinaturaArvoreSpec struct {
+	pastaID   string
+	epicoHash string
+}
+
+func (a assinaturaArvoreSpec) valida() bool {
+	return a.pastaID != ""
+}
+
+// digestMdDiretos calcula o SHA-256 ordenado dos arquivos .md regulares diretamente na pasta.
+// Devolve false se algum arquivo regular não trouxer ID confiável.
+func digestMdDiretos(es []entradaDir) (string, bool) {
+	var mds []entradaDir
+	for _, e := range es {
+		if e.regular() && strings.HasSuffix(e.Nome, ".md") && !strings.Contains(e.Nome, "/") {
+			if e.ID == "" {
+				return "", false
+			}
+			mds = append(mds, e)
+		}
+	}
+	sort.Slice(mds, func(i, j int) bool { return mds[i].Nome < mds[j].Nome })
+	h := sha256.New()
+	for _, e := range mds {
+		h.Write([]byte(e.Nome))
+		h.Write([]byte{0})
+		h.Write([]byte(e.ID))
+		h.Write([]byte{0})
+		h.Write([]byte(e.Modo))
+		h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil)), true
+}
+
+func erroPastaAusente(pasta, sha string) error {
+	return &Falha{Codigo: ErrPastaAusente, Mensagem: "a pasta " + pasta + " não existe, não tem arquivo .md ou é um arquivo em " + sha + ": confira o --caminho da spec"}
+}
+
 // LerSpecNoSHA lê a spec no commit sha pela API da forja, sem tocar o disco: os `.md` diretamente
 // na pasta da US, o README.md do épico (a pasta acima) e os `.md` diretamente na pasta do épico que
 // algum arquivo da US referencia por link relativo. Arquivo que não é regular (symlink), `.md` em
 // subpasta e o que um link normalizado leva para fora da pasta do épico ficam de fora. Pasta da
 // spec sem arquivo é a falha ErrPastaAusente.
 func (f Ferramentas) LerSpecNoSHA(ctx context.Context, rawURL, pasta, sha string) ([]central.ArquivoSpec, error) {
+	as, _, _, err := f.lerSpecSeMudou(ctx, rawURL, pasta, sha, assinaturaArvoreSpec{})
+	return as, err
+}
+
+// lerSpecSeMudou compara a assinatura da pasta da spec e dos `.md` diretos do épico com anterior
+// antes de listar a pasta da US ou baixar blobs. Com mudou == false, o conteúdo é idêntico ao de
+// anterior e nenhum blob foi baixado.
+func (f Ferramentas) lerSpecSeMudou(ctx context.Context, rawURL, pasta, sha string, anterior assinaturaArvoreSpec) ([]central.ArquivoSpec, assinaturaArvoreSpec, bool, error) {
 	fj, err := forjaDe(rawURL)
 	if err != nil {
-		return nil, err
+		return nil, assinaturaArvoreSpec{}, false, err
 	}
 	pasta = path.Clean(strings.Trim(pasta, "/"))
-	es, err := f.listarDir(ctx, fj, sha, pasta)
+	epico := path.Dir(pasta)
+	nomePasta := path.Base(pasta)
+
+	var ees []entradaDir
+	var pastaID string
+	var epicoHash string
+	confiavel := true
+
+	if epico == "." {
+		// Pasta diretamente na raiz: nunca passar "." para descerGitHub.
+		var raiz []entradaDir
+		if fj.ferramenta == "glab" {
+			raiz, err = f.arvoreGitLab(ctx, fj, "", sha, false)
+		} else {
+			raiz, err = f.arvoreGitHub(ctx, fj, sha, false)
+		}
+		if err != nil {
+			return nil, assinaturaArvoreSpec{}, false, err
+		}
+		for _, e := range raiz {
+			if e.Tipo == "tree" && e.Nome == nomePasta {
+				pastaID = e.ID
+				break
+			}
+		}
+		if fj.ferramenta == "gh" && pastaID == "" {
+			return nil, assinaturaArvoreSpec{}, false, erroPastaAusente(pasta, sha)
+		}
+	} else {
+		if fj.ferramenta == "glab" {
+			ees, err = f.arvoreGitLab(ctx, fj, epico, sha, false)
+			if err != nil {
+				return nil, assinaturaArvoreSpec{}, false, err
+			}
+			if len(ees) == 0 {
+				return nil, assinaturaArvoreSpec{}, false, erroPastaAusente(pasta, sha)
+			}
+		} else {
+			idEpico, ok, err := f.descerGitHub(ctx, fj, sha, epico)
+			if err != nil {
+				return nil, assinaturaArvoreSpec{}, false, err
+			}
+			if !ok {
+				return nil, assinaturaArvoreSpec{}, false, erroPastaAusente(pasta, sha)
+			}
+			ees, err = f.arvoreGitHub(ctx, fj, idEpico, false)
+			if err != nil {
+				return nil, assinaturaArvoreSpec{}, false, err
+			}
+		}
+		for _, e := range ees {
+			if e.Tipo == "tree" && e.Nome == nomePasta {
+				pastaID = e.ID
+				break
+			}
+		}
+		if fj.ferramenta == "gh" && pastaID == "" {
+			return nil, assinaturaArvoreSpec{}, false, erroPastaAusente(pasta, sha)
+		}
+		epicoHash, confiavel = digestMdDiretos(ees)
+	}
+
+	var atual assinaturaArvoreSpec
+	if confiavel && pastaID != "" {
+		atual = assinaturaArvoreSpec{pastaID: pastaID, epicoHash: epicoHash}
+	}
+	if anterior.valida() && atual.valida() && anterior == atual {
+		return nil, atual, false, nil
+	}
+
+	var es []entradaDir
+	if fj.ferramenta == "glab" {
+		es, err = f.arvoreGitLab(ctx, fj, pasta, sha, false)
+	} else {
+		es, err = f.arvoreGitHub(ctx, fj, pastaID, false)
+	}
 	if err != nil {
-		return nil, err
+		return nil, assinaturaArvoreSpec{}, false, err
 	}
 	var doc []entradaDir
 	for _, e := range es {
@@ -194,7 +307,7 @@ func (f Ferramentas) LerSpecNoSHA(ctx context.Context, rawURL, pasta, sha string
 		}
 	}
 	if len(doc) == 0 {
-		return nil, &Falha{Codigo: ErrPastaAusente, Mensagem: "a pasta " + pasta + " não existe, não tem arquivo .md ou é um arquivo em " + sha + ": confira o --caminho da spec"}
+		return nil, assinaturaArvoreSpec{}, false, erroPastaAusente(pasta, sha)
 	}
 	sort.SliceStable(doc, func(i, j int) bool {
 		a, b := ordemDaPasta(doc[i].Nome), ordemDaPasta(doc[j].Nome)
@@ -208,7 +321,7 @@ func (f Ferramentas) LerSpecNoSHA(ctx context.Context, rawURL, pasta, sha string
 	for _, e := range doc {
 		conteudo, err := l.ler(ctx, e, pasta+"/"+e.Nome, central.PapelPasta)
 		if err != nil {
-			return nil, err
+			return nil, assinaturaArvoreSpec{}, false, err
 		}
 		for _, d := range LinksRelativos([]byte(conteudo)) {
 			if p, ok := central.ResolverLinkSpec(pasta, d); ok {
@@ -216,13 +329,8 @@ func (f Ferramentas) LerSpecNoSHA(ctx context.Context, rawURL, pasta, sha string
 			}
 		}
 	}
-	epico := path.Dir(pasta)
 	if epico == "." {
-		return l.saida, nil
-	}
-	ees, err := f.listarDir(ctx, fj, sha, epico)
-	if err != nil {
-		return nil, err
+		return l.saida, atual, true, nil
 	}
 	regulares := map[string]entradaDir{}
 	for _, e := range ees {
@@ -238,8 +346,8 @@ func (f Ferramentas) LerSpecNoSHA(ctx context.Context, rawURL, pasta, sha string
 			continue
 		}
 		if _, err := l.ler(ctx, e, p, central.PapelEpico); err != nil {
-			return nil, err
+			return nil, assinaturaArvoreSpec{}, false, err
 		}
 	}
-	return l.saida, nil
+	return l.saida, atual, true, nil
 }

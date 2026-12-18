@@ -7,12 +7,12 @@ Roteiro operacional para viradas de versão do `orq` que sobem `api.Versao` (US 
 O `orq` separa duas compatibilidades:
 
 1. **Banco de dados (schema):** migrations aditivas declaram `-- orq:leitor-minimo` e `-- orq:escritor-minimo`. Por exemplo, as migrations `0021`, `0022` e `0023` mantêm `leitor-minimo 17` e `escritor-minimo 19`: um `orq servidor` anterior (ex.: schema 22 / API 8 ou schema 23 / API 9) continua abrindo e escrevendo no banco migrado sem corromper nem apagar eventos anteriores.
-2. **RPC HTTP (`X-Orq-Api`):** `api.ConferirVersao` exige igualdade exata entre a versão de API do cliente e a do servidor (`DisallowUnknownFields`), impedindo que campos novos sejam descartados em silêncio. Quando há divergência:
-   - cliente mais velho que o servidor recebe HTTP 409 `cliente_desatualizado`;
-   - cliente mais novo que o servidor recebe HTTP 409 `servidor_desatualizado`.
-   Em ambos os casos, a operação é bloqueada **antes** de qualquer escrita e **nenhum evento anterior é apagado**.
+2. **RPC HTTP (`X-Orq-Api`):** a partir da API v14 (US #151), `api.ConferirVersao` mantém uma **janela móvel de compatibilidade** (`[VersaoMinima..Versao]`, cobrindo a versão atual e pelo menos duas versões publicadas anteriores em `main`; na v14, `v10–v14`). Clientes dentro da janela continuam operando normalmente e recebem aviso antecipado na Central (`/maquinas`) e via cabeçalhos HTTP antes do encerramento do suporte. Quando há divergência **fora da janela**:
+   - cliente abaixo do piso (`v < VersaoMinima`) recebe HTTP 409 `cliente_desatualizado` (orientando `orq upgrade`);
+   - cliente acima do servidor (`v > Versao`) recebe HTTP 409 `servidor_desatualizado` (orientando atualizar e reiniciar o `orq servidor`).
+   Em ambos os casos, a operação é bloqueada **antes** de qualquer escrita operacional e **nenhum evento anterior é apagado**. Servidores anteriores à v14 ainda exigiam igualdade exata.
 
-Consequência prática: atualizar apenas o servidor (ou apenas a CLI/daemon) interrompe as chamadas RPC da ponta desatualizada até que ambos estejam na mesma `api.Versao`.
+Consequência prática: a partir da v14, atualizar o `orq servidor` não interrompe ondas em andamento em máquinas com CLI/daemon dentro da janela (`v10` ou `v13`), permitindo atualização gradual máquina por máquina (veja a matriz completa em [notas-de-versao.md](notas-de-versao.md)).
 
 ## Matriz de referência (2C → 2D → 2E)
 
@@ -21,6 +21,8 @@ Consequência prática: atualizar apenas o servidor (ou apenas a CLI/daemon) int
 | 2C (US #142) | 8 | 22 | 17 / 19 | Reservas de capacidade |
 | 2D (US #143) | 9 | 23 | 17 / 19 | Observação e aviso antecipado de CI |
 | 2E (US #144) | 10 | 24 | 17 / 19 | Métricas integradas (`espera_ci_s` por ciclo de origem, P50/P90 de ciclos completos, lacunas) e controle de despacho |
+| 2F (US #145) | 13 | 27 | 17 / 19 | Retomada idempotente, classes de causa por PR/achado e métricas de recorrência (v11/v12 intermediárias no PR #78) |
+| Janela móvel (US #151) | 14 (aceita `10..14`) | 28 | 17 / 19 | Janela móvel de compatibilidade de API, avisos antecipados e diagnóstico isolado por componente (`daemon`/`cli`) |
 
 ## Sequência de atualização coordenada
 

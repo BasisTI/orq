@@ -125,6 +125,30 @@ func adotarOndasSemDono(ctx context.Context, tx *tx, id string) error {
 	return err
 }
 
+// ConsultarUsuario lê o usuário sem criar nem atualizar o cadastro.
+func (s *Store) ConsultarUsuario(ctx context.Context, id string) (Usuario, bool, error) {
+	if err := idUsuarioValido(id); err != nil {
+		return Usuario{}, false, err
+	}
+	var nome string
+	var existe bool
+	err := s.ler(ctx, func(tx *tx) error {
+		err := tx.QueryRowContext(ctx, `SELECT nome FROM usuario WHERE id = ?`, id).Scan(&nome)
+		if semLinha(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		existe = true
+		return nil
+	})
+	if err != nil || !existe {
+		return Usuario{}, false, err
+	}
+	return Usuario{ID: id, Nome: nome}, true, nil
+}
+
 // GarantirUsuario cria o usuário visto pela primeira vez num token, ou troca o nome dele; sem
 // mudança não escreve.
 func (s *Store) GarantirUsuario(ctx context.Context, id, nome string) (Usuario, error) {
@@ -295,7 +319,7 @@ func (s *Store) RevogarTokenMaquina(ctx context.Context, usuarioID string, id in
 		if _, err := tx.ExecContext(ctx, `UPDATE token_maquina SET revogado_em = ? WHERE id = ?`, s.agora(), id); err != nil {
 			return err
 		}
-		if err := derrubarMaquinas(ctx, tx, id); err != nil {
+		if err := s.derrubarMaquinas(ctx, tx, id); err != nil {
 			return err
 		}
 		return s.registrar(ctx, tx, evento{tipo: "token_maquina.revogar", detalhe: map[string]any{"id": id, "usuario": usuarioID, "maquina": maquina}})
@@ -323,9 +347,14 @@ func (s *Store) ListarTokensMaquina(ctx context.Context, usuarioID string) ([]To
 	return ts, err
 }
 
-// AutenticarTokenMaquina devolve o dono do token, se ele não foi revogado, e marca o último uso
-// (no máximo uma vez por minuto, fora do diário).
-func (s *Store) AutenticarTokenMaquina(ctx context.Context, token string) (Usuario, error) {
+// ConsultarTokenMaquina valida o token de máquina sem atualizar ultimo_uso (somente leitura,
+// usado para diagnóstico em recusas sem efeitos colaterais).
+func (s *Store) ConsultarTokenMaquina(ctx context.Context, token string) (Usuario, error) {
+	u, _, err := s.lerTokenMaquina(ctx, token)
+	return u, err
+}
+
+func (s *Store) lerTokenMaquina(ctx context.Context, token string) (Usuario, *string, error) {
 	var u Usuario
 	var id int64
 	var ultimo *string
@@ -346,14 +375,24 @@ func (s *Store) AutenticarTokenMaquina(ctx context.Context, token string) (Usuar
 		return nil
 	})
 	if err != nil {
-		return Usuario{}, err
+		return Usuario{}, nil, err
 	}
 	u.TokenID = id
+	return u, ultimo, nil
+}
+
+// AutenticarTokenMaquina devolve o dono do token, se ele não foi revogado, e marca o último uso
+// (no máximo uma vez por minuto, fora do diário).
+func (s *Store) AutenticarTokenMaquina(ctx context.Context, token string) (Usuario, error) {
+	u, ultimo, err := s.lerTokenMaquina(ctx, token)
+	if err != nil {
+		return Usuario{}, err
+	}
 	limite := s.Now().Add(-intervaloUltimoUso).UTC().Format(time.RFC3339)
 	if ultimo == nil || *ultimo < limite {
 		// Um banco que não aceita escrita não pode derrubar a autenticação de quem só lê.
 		_ = s.escrever(ctx, func(tx *tx) error {
-			_, err := tx.ExecContext(ctx, `UPDATE token_maquina SET ultimo_uso = ? WHERE id = ? AND revogado_em IS NULL`, s.agora(), id)
+			_, err := tx.ExecContext(ctx, `UPDATE token_maquina SET ultimo_uso = ? WHERE id = ? AND revogado_em IS NULL`, s.agora(), u.TokenID)
 			return err
 		})
 	}

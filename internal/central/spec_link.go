@@ -297,6 +297,18 @@ func EstadoPublico(estadoSpec string, codigoEntregue bool) string {
 	return PublicoEmValidacao
 }
 
+// codigoUSMesclado diz se a US já tem alguma MR de código mesclada: qualquer MR ligada à US com
+// estado 'mesclada' que não seja a MR da spec atual nem qualquer MR já registrada como spec da US
+// (nos campos mr_url e anterior.mr_url de eventos spec.registrar).
+func codigoUSMesclado(ctx context.Context, q querier, projeto string, ref int, mrSpecURL string) (bool, error) {
+	var entregue bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM mr WHERE projeto = ? AND ref = ? AND estado = 'mesclada' AND url <> ?
+		AND url NOT IN (SELECT detalhe::jsonb ->> 'mr_url' FROM evento WHERE tipo = 'spec.registrar' AND projeto = ? AND ref = ? AND detalhe::jsonb ->> 'mr_url' IS NOT NULL)
+		AND url NOT IN (SELECT detalhe::jsonb #>> '{anterior,mr_url}' FROM evento WHERE tipo = 'spec.registrar' AND projeto = ? AND ref = ? AND detalhe::jsonb #>> '{anterior,mr_url}' IS NOT NULL))`,
+		projeto, ref, mrSpecURL, projeto, ref, projeto, ref).Scan(&entregue)
+	return entregue, err
+}
+
 // SpecPorHash devolve a spec do link de hash dado. Hash inexistente, link revogado e link expirado
 // dão o mesmo erro "não encontrado": quem chama não consegue distingui-los.
 func (s *Store) SpecPorHash(ctx context.Context, hash string) (SpecPublica, error) {
@@ -320,11 +332,8 @@ func (s *Store) SpecPorHash(ctx context.Context, hash string) (SpecPublica, erro
 		if sp == nil {
 			return naoEncontrado("link indisponível", "")
 		}
-		var entregue bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM mr WHERE projeto = ? AND ref = ? AND estado = 'mesclada' AND url <> ?
-			AND url NOT IN (SELECT detalhe::jsonb ->> 'mr_url' FROM evento WHERE tipo = 'spec.registrar' AND projeto = ? AND ref = ? AND detalhe::jsonb ->> 'mr_url' IS NOT NULL)
-			AND url NOT IN (SELECT detalhe::jsonb #>> '{anterior,mr_url}' FROM evento WHERE tipo = 'spec.registrar' AND projeto = ? AND ref = ? AND detalhe::jsonb #>> '{anterior,mr_url}' IS NOT NULL))`,
-			projeto, ref, sp.MRURL, projeto, ref, projeto, ref).Scan(&entregue); err != nil {
+		entregue, err := codigoUSMesclado(ctx, tx, projeto, ref, sp.MRURL)
+		if err != nil {
 			return err
 		}
 		out.Estado, out.Versao = EstadoPublico(sp.Estado, entregue), sp.Versao

@@ -45,6 +45,8 @@ type Enriquecedor struct {
 	// TTLMREncerrada é o TTL das MRs não terminais de ondas encerradas dentro da janela; zero usa
 	// TTLMREncerradaPadrao.
 	TTLMREncerrada time.Duration
+
+	cacheMR cacheDetalheMR
 }
 
 // Opcoes de uma atualização. Fontes vazio quer dizer todas.
@@ -315,14 +317,14 @@ func gravarOuAnotar(r *ResultadoFonte, c consultaChave, valor any, erro *central
 	return err
 }
 
-func (e *Enriquecedor) consultaMR(ctx context.Context, url string, ttl time.Duration) consultaChave {
+func (e *Enriquecedor) consultaMR(ctx context.Context, url string, ttl time.Duration, forcar bool) consultaChave {
 	ferramenta := "gh"
 	if fj, err := forjaDe(url); err == nil {
 		ferramenta = fj.ferramenta
 	}
 	return consultaChave{
 		chave: url, ferramenta: ferramenta, ttl: ttl,
-		consultar: func() (any, error) { return e.F.ConsultarMR(ctx, url) },
+		consultar: func() (any, error) { return e.consultarMR(ctx, url, forcar) },
 		gravar: func(v any, erro *central.Erro) error {
 			vm, _ := v.(central.ValorMR)
 			return e.St.GravarMR(ctx, url, vm, erro)
@@ -361,7 +363,7 @@ func (e *Enriquecedor) AtualizarMRsURLsDetalhe(ctx context.Context, urls []strin
 			continue
 		}
 		vistas[u] = true
-		cs = append(cs, e.consultaMR(ctx, u, 0))
+		cs = append(cs, e.consultaMR(ctx, u, 0, forcar))
 	}
 	if len(cs) == 0 {
 		return ResultadoFonte{Erros: []ErroChave{}}, map[string]EstadoConsulta{}, nil
@@ -439,7 +441,7 @@ func (e *Enriquecedor) atualizarMRs(ctx context.Context, snap central.Snapshot, 
 						continue
 					}
 					vistas[m.URL] = true
-					cs = append(cs, e.consultaMR(ctx, m.URL, 0))
+					cs = append(cs, e.consultaMR(ctx, m.URL, 0, forcar))
 				}
 			}
 		}
@@ -463,7 +465,7 @@ func (e *Enriquecedor) atualizarMRs(ctx context.Context, snap central.Snapshot, 
 						continue
 					}
 					vistas[m.URL] = true
-					cs = append(cs, e.consultaMR(ctx, m.URL, ttlEnc))
+					cs = append(cs, e.consultaMR(ctx, m.URL, ttlEnc, forcar))
 				}
 			}
 		}

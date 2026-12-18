@@ -53,6 +53,9 @@ const (
 // leituras por GET. A autenticação (auth_api.go), a conferência do Host e a recusa de POST de outra
 // origem são as da Central.
 func (s *Servidor) rotasAPI(mux *http.ServeMux) {
+	if s.St != nil && s.St.PoliticaAPI == nil {
+		s.St.PoliticaAPI = api.PoliticaPadrao()
+	}
 	(&api.Servidor{St: s.St, Parando: s.Parando, Log: s.Log}).Rotas(mux)
 	s.rotasLoginAPI(mux)
 	mux.HandleFunc("GET "+saudeAPI, func(w http.ResponseWriter, r *http.Request) {
@@ -68,7 +71,16 @@ func (s *Servidor) rotasAPI(mux *http.ServeMux) {
 			s.falhaAPI(w, err)
 			return
 		}
-		responderJSON(w, http.StatusOK, api.InfoServidor{Versao: s.API.Versao, Commit: s.API.Commit, API: api.Versao, Schema: central.Schema(), Banco: banco})
+		responderJSON(w, http.StatusOK, api.InfoServidor{
+			Versao:        s.API.Versao,
+			Commit:        s.API.Commit,
+			API:           api.Versao,
+			APIMin:        api.VersaoMinima,
+			APISuportadas: api.VersoesSuportadas(),
+			APIPublicadas: api.VersoesPublicadas(),
+			Schema:        central.Schema(),
+			Banco:         banco,
+		})
 	})
 	mux.HandleFunc("GET /api/v1/snapshot", func(w http.ResponseWriter, r *http.Request) {
 		snap, err := s.fonte().Snapshot(r.Context(), false)
