@@ -216,18 +216,29 @@ func detectarAjudaTokens(toks []string) bool {
 	if len(toks) < 2 {
 		return false
 	}
-	// S3: checa o nome-base real antes da normalização para "outro", evitando falso positivo em "echo --help".
 	base := strings.ToLower(filepath.Base(toks[0]))
-	switch base {
-	case "echo", "printf", "grep", "rg", "sed", "awk":
+	// S3: echo e printf tratam argumentos como texto literal (nunca consulta de ajuda).
+	if base == "echo" || base == "printf" {
 		return false
 	}
+	// S3: para grep/rg/sed/awk, distingue opções reais (--help/-h antes de --) de padrões
+	// literais após -- ou após flags que consomem padrão/arquivo (-e, -f, --regexp, --file).
+	ehBusca := base == "grep" || base == "rg" || base == "sed" || base == "awk"
+	pularProximo := false
 	for i := 1; i < len(toks); i++ {
 		t := toks[i]
+		if pularProximo {
+			pularProximo = false
+			continue
+		}
 		if t == "--" {
 			break
 		}
-		if t == "--help" || t == "-h" || (i == 1 && t == "help") {
+		if ehBusca && (t == "-e" || t == "-f" || t == "--regexp" || t == "--file" || t == "-m" || t == "-A" || t == "-B" || t == "-C") {
+			pularProximo = true
+			continue
+		}
+		if t == "--help" || t == "-h" || (!ehBusca && i == 1 && t == "help") {
 			return true
 		}
 	}
@@ -299,13 +310,13 @@ func ClassificarErroUso(ferramenta, subferramenta string, ehExecucaoTeste bool, 
 	if ehExecucaoTeste || pareceSaidaDeTeste(saida) {
 		return false
 	}
-	if subferramenta == "orq" {
-		if envelopeOrqUso(saida) {
-			return true
-		}
-		if exitCode != nil && *exitCode == 2 {
-			return true
-		}
+	// B4: envelope JSON estruturado {"error":{"code":"uso",...}} é sinal inequívoco mesmo em
+	// tool_result isolado quando a subferramenta ainda não foi mesclada.
+	if envelopeOrqUso(saida) {
+		return true
+	}
+	if subferramenta == "orq" && exitCode != nil && *exitCode == 2 {
+		return true
 	}
 	linhas := strings.Split(strings.TrimSpace(saida), "\n")
 	limite := min(len(linhas), 8)

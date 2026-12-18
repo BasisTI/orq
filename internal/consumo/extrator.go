@@ -284,6 +284,9 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 		alvoRaw             string
 		fragsVistos         map[string]bool
 		resultadoFinalVisto bool
+		finalChars          *int64
+		finalFimEm          *string
+		finalResultado      string
 		charsAcum           int64
 		temChars            bool
 		saidaAmostra        strings.Builder
@@ -486,6 +489,14 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 			}
 			fase, papel, modelo, esforco, familia, proj, ref, ciclo, rodada, _ := resolverMeta(iniPtr, lc.Fase, lc.Papel, lc.Modelo, lc.Esforco, lc.US, lc.Ciclo, lc.Rodada)
 
+			// B8: deduplica chamadas repetidas pelo mesmo call_id ANTES de contabilizar no inventário de turnos.
+			callKey := sessHash + ":" + lc.CallID
+			if lc.CallID != "" {
+				if _, dup := porCall[callKey]; dup {
+					continue
+				}
+			}
+
 			if lc.TurnID != "" {
 				tk := sessHash + ":" + lc.TurnID
 				it := callsPorTurno[tk]
@@ -514,13 +525,6 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 				it.ferramentas[ferr] = true
 				if proj != nil && ref != nil {
 					it.usDistintas[fmt.Sprintf("%s/%d", *proj, *ref)] = true
-				}
-			}
-
-			callKey := sessHash + ":" + lc.CallID
-			if lc.CallID != "" {
-				if _, dup := porCall[callKey]; dup {
-					continue
 				}
 			}
 			ev := central.EventoConsumoFerramenta{
@@ -588,6 +592,8 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 				}
 				saidaStr := strOrEmpty(lc.Saida)
 				erroUso := ClassificarErroUso(ferrRes, normalizarSubferramentaSegura(lc.Subferramenta), false, lc.ExitCode, lc.IsError, saidaStr)
+				jMan := opts.Manifesto.resolver(fimPtr)
+				papelExplicito := lc.Papel != "" || (jMan != nil && jMan.Papel != "")
 				ev := central.EventoConsumoFerramenta{
 					Projeto:           proj,
 					Ref:               ref,
@@ -611,6 +617,7 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 					Truncamento:       lc.Truncado,
 					IdentidadeAmbigua: lc.CallID == "",
 					ResultadoIsolado:  true,
+					PapelImplicito:    !papelExplicito,
 				}
 				if lc.CharsSaida != nil {
 					c := *lc.CharsSaida
@@ -623,17 +630,63 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 				continue
 			}
 
-			// B3: deduplicação de fragmentos (com fragmento_id) e do resultado final (sem fragmento_id).
+			// B3: deduplicação de fragmentos (com fragmento_id) e mesclagem/detecção de conflito em resultados finais (sem fragmento_id).
 			if lc.FragmentoID != "" {
 				if st.fragsVistos[lc.FragmentoID] {
 					continue
 				}
 				st.fragsVistos[lc.FragmentoID] = true
 			} else {
+				var novoChars *int64
+				if lc.CharsSaida != nil {
+					c := *lc.CharsSaida
+					novoChars = &c
+				} else if lc.Saida != nil {
+					c := int64(utf8.RuneCountInString(*lc.Saida))
+					novoChars = &c
+				}
+				var novoFim *string
+				if lc.FimEm != "" {
+					s := lc.FimEm
+					novoFim = &s
+				} else if lc.Timestamp != "" {
+					s := lc.Timestamp
+					novoFim = &s
+				}
 				if st.resultadoFinalVisto {
-					continue
+					// B3: conflito se ambos têm chars conhecidos e divergentes.
+					if st.finalChars != nil && novoChars != nil && *st.finalChars != *novoChars {
+						return central.LoteConsumo{}, &output.Error{
+							Code:     central.CodigoConflitoConsumo,
+							Cause:    "conflito ao reimportar resultado final: chars_resposta diverge do resultado já registrado na mesma chamada",
+							Recovery: "verifique os resultados duplicados no arquivo de sessão",
+							Exit:     output.ExitConflict,
+						}
+					}
+					if st.finalFimEm != nil && novoFim != nil && *st.finalFimEm != *novoFim {
+						return central.LoteConsumo{}, &output.Error{
+							Code:     central.CodigoConflitoConsumo,
+							Cause:    "conflito ao reimportar resultado final: fim_em diverge do resultado já registrado na mesma chamada",
+							Recovery: "verifique os resultados duplicados no arquivo de sessão",
+							Exit:     output.ExitConflict,
+						}
+					}
+					// Se tudo que veio já era conhecido, é replay puro (não soma novamente).
+					completingChars := st.finalChars == nil && novoChars != nil
+					completingFim := st.finalFimEm == nil && novoFim != nil
+					if !completingChars && !completingFim {
+						continue
+					}
 				}
 				st.resultadoFinalVisto = true
+				if st.finalChars == nil && novoChars != nil {
+					c := *novoChars
+					st.finalChars = &c
+				}
+				if st.finalFimEm == nil && novoFim != nil {
+					s := *novoFim
+					st.finalFimEm = &s
+				}
 			}
 
 			ev := &lote.Eventos[st.idx]
@@ -649,13 +702,21 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 				ev.DuracaoMS = &d
 			}
 			// B3: distingue ausência (Saida == nil && CharsSaida == nil => nil) de vazio explícito (Saida == "" => 0).
-			if lc.CharsSaida != nil {
-				st.charsAcum += *lc.CharsSaida
+			if lc.FragmentoID != "" {
+				if lc.CharsSaida != nil {
+					st.charsAcum += *lc.CharsSaida
+					st.temChars = true
+				} else if lc.Saida != nil {
+					st.charsAcum += int64(utf8.RuneCountInString(*lc.Saida))
+					st.temChars = true
+					if st.saidaAmostra.Len() < 8192 {
+						st.saidaAmostra.WriteString(*lc.Saida)
+					}
+				}
+			} else if st.finalChars != nil {
+				st.charsAcum = *st.finalChars
 				st.temChars = true
-			} else if lc.Saida != nil {
-				st.charsAcum += int64(utf8.RuneCountInString(*lc.Saida))
-				st.temChars = true
-				if st.saidaAmostra.Len() < 8192 {
+				if lc.Saida != nil && st.saidaAmostra.Len() < 8192 {
 					st.saidaAmostra.WriteString(*lc.Saida)
 				}
 			}
@@ -998,10 +1059,16 @@ func extrairClaude(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo, e
 		if lc.Type != "assistant" && lc.Type != "user" && lc.Type != "system" && lc.Type != "summary" {
 			continue
 		}
+		// S4: eventos opcionais (system/summary) sem conversa válida não validam o arquivo sozinhos;
+		// mensagens assistant/user vazias (sem role, content, id, model nem usage) são rejeitadas.
+		if lc.Type == "system" || lc.Type == "summary" {
+			continue
+		}
 		if lc.Message == nil {
-			if lc.Type == "system" || lc.Type == "summary" {
-				linhasReconhecidas++
-			}
+			continue
+		}
+		msgValida := lc.Message.Role != "" || lc.Message.ID != "" || lc.Message.Model != "" || lc.Message.Usage != nil || (len(lc.Message.Content) > 0 && string(lc.Message.Content) != "null")
+		if !msgValida {
 			continue
 		}
 		linhasReconhecidas++

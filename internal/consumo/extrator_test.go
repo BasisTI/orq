@@ -130,8 +130,8 @@ func TestMatriz2ClassificacaoErrosCitadosFragmentosERepeticao(t *testing.T) {
 		// 6. Erro de uso real do orq -> erro_uso=true
 		`{"evento":"tool_call","sessao_id":"s2","call_id":"c6","inicio_em":"2026-12-18T10:00:06Z","ferramenta":"shell","comando":"orq metricas --invalida"}`,
 		`{"evento":"tool_result","sessao_id":"s2","call_id":"c6","fim_em":"2026-12-18T10:00:07Z","exit_code":2,"is_error":true,"saida":"{\"error\":{\"code\":\"uso\",\"cause\":\"unknown flag: --invalida\"}}"}`,
-		// 7. grep citando "--help" -> consulta_ajuda=false
-		`{"evento":"tool_call","sessao_id":"s2","call_id":"c7","inicio_em":"2026-12-18T10:00:07Z","ferramenta":"shell","comando":"grep \"--help\" README.md"}`,
+		// 7. grep citando "--help" após -- -> consulta_ajuda=false
+		`{"evento":"tool_call","sessao_id":"s2","call_id":"c7","inicio_em":"2026-12-18T10:00:07Z","ferramenta":"shell","comando":"grep -- \"--help\" README.md"}`,
 		`{"evento":"tool_result","sessao_id":"s2","call_id":"c7","fim_em":"2026-12-18T10:00:08Z","exit_code":0,"saida":"--help"}`,
 	}, "\n")
 
