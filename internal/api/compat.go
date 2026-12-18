@@ -16,9 +16,10 @@ import (
 // existiram em commits intermediários do PR #78. Na v14, o piso é v10 (faixa contínua 10..14),
 // cobrindo v10 e v13 já publicadas e as intermediárias v11/v12. Na v15, o piso sobe para v13
 // (encerrando v10/v11/v12); na v16, sobe para v14 (encerrando v13).
-const VersaoMinima = 10
+// Na v15, o piso é v13 (faixa contínua 13..15), encerrando v10/v11/v12; na v16, sobe para v14 (encerrando v13).
+const VersaoMinima = 13
 
-var versoesPublicadasJanela = []int{10, 13, 14}
+var versoesPublicadasJanela = []int{13, 14, 15}
 
 // Cabeçalhos informativos de compatibilidade e aviso antecipado enviados nas respostas HTTP,
 // além do cabeçalho opcional X-Orq-Componente enviado por clientes v14+ ("daemon" ou "cli").
@@ -123,6 +124,8 @@ var versaoMinimaMetodo = map[string]int{
 	"ConsultarRecorrencia":         11,
 	"RegistrarIntervencaoDespacho": 12,
 	"AbrirDecisaoReenvio":          13,
+	"RegistrarConsumo":             15,
+	"ConsultarConsumo":             15,
 }
 
 // ConferirMetodoNaVersao devolve erro acionável (antes de qualquer efeito) quando um cliente
@@ -209,6 +212,8 @@ var metodosCLIExclusivos = map[string]bool{
 	"RegistrarRevisao":             true,
 	"RegistrarTelemetria":          true,
 	"ConsultarMetricas":            true,
+	"RegistrarConsumo":             true,
+	"ConsultarConsumo":             true,
 	"AdicionarMR":                  true,
 	"RemoverMR":                    true,
 	"DefinirPrecondicaoMR":         true,

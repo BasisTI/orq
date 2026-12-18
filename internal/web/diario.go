@@ -106,6 +106,7 @@ var titulosDoDiario = map[string]string{
 	"us.classe_escalada":      "Classe de defeitos escalada para decisão",
 	"us.classe_decisao":       "Decisão de classe de defeitos atualizada",
 	"us.intervencao_sessao":   "Sessão vigente da intervenção atualizada",
+	"onda.consumo_importado":  "Consumo do coordenador importado",
 }
 
 // vistaEvento monta o evento legível a partir do tipo e do detalhe cru do diário.
@@ -488,6 +489,11 @@ func (d detalheEvento) resumir(tipo string) {
 		d.campo("executor", "executor")
 		d.campo("revisor", "revisor")
 		d.campo("build pesado", "build_pesado")
+	case "onda.consumo_importado":
+		d.campo("harness", "harness")
+		d.campo("inseridos", "inseridos")
+		d.campo("completados", "completados")
+		d.campo("duplicados", "duplicados")
 	}
 }
 

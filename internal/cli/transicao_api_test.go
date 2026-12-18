@@ -38,6 +38,7 @@ var (
 	orqTestBinV9          = os.Getenv("ORQ_TEST_BIN_V9")
 	orqTestBinV10         = os.Getenv("ORQ_TEST_BIN_V10")
 	orqTestBinV13         = os.Getenv("ORQ_TEST_BIN_V13")
+	orqTestBinV14         = os.Getenv("ORQ_TEST_BIN_V14")
 	orqTestExigirBinarios = os.Getenv("ORQ_TEST_EXIGIR_BINARIOS")
 )
 
@@ -106,7 +107,7 @@ func TestAvisoAPIComLimitacaoDeFrequenciaSemPoluirJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(out1), &coords); err != nil {
 		t.Fatalf("stdout deixou de ser JSON válido: %v (%q)", err, out1)
 	}
-	if !strings.Contains(err1, "API v14") || !strings.Contains(err1, "v16 encerrará o suporte") || !strings.Contains(err1, "orq upgrade") {
+	if !strings.Contains(err1, fmt.Sprintf("API v%d", api.Versao)) || !strings.Contains(err1, "v16 encerrará o suporte") || !strings.Contains(err1, "orq upgrade") {
 		t.Fatalf("stderr sem aviso esperado: %q", err1)
 	}
 
@@ -643,8 +644,9 @@ func TestMatrizBinariosReaisPublicados(t *testing.T) {
 		aceito bool
 	}{
 		{"ORQ_TEST_BIN_V9", orqTestBinV9, 9, false},
-		{"ORQ_TEST_BIN_V10", orqTestBinV10, 10, true},
+		{"ORQ_TEST_BIN_V10", orqTestBinV10, 10, false},
 		{"ORQ_TEST_BIN_V13", orqTestBinV13, 13, true},
+		{"ORQ_TEST_BIN_V14", orqTestBinV14, 14, true},
 	}
 	var ativos []struct {
 		caminho string
@@ -657,7 +659,7 @@ func TestMatrizBinariosReaisPublicados(t *testing.T) {
 			if exigir {
 				t.Fatalf("variável obrigatória %s não definida", b.env)
 			}
-			t.Skip("defina ORQ_TEST_BIN_V9, ORQ_TEST_BIN_V10 e ORQ_TEST_BIN_V13 para executar matriz de binários reais")
+			t.Skip("defina ORQ_TEST_BIN_V9, ORQ_TEST_BIN_V10, ORQ_TEST_BIN_V13 e ORQ_TEST_BIN_V14 para executar matriz de binários reais")
 		}
 		if _, err := os.Stat(p); err != nil {
 			t.Fatalf("binário %s (%s) indisponível: %v", b.env, p, err)

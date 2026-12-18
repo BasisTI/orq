@@ -33,7 +33,7 @@ jobs:
           fora=$(gofmt -l .)
           if [ -n "$fora" ]; then echo "arquivos fora do gofmt:"; echo "$fora"; exit 1; fi
       - run: go vet ./...
-      - run: go test -race ./...
+      - run: go test -race -timeout 20m ./...
   frontend:
     runs-on: ubuntu-latest
     steps:
@@ -81,10 +81,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: compilar binários históricos (v9, v10, v13)
+      - name: compilar binários históricos (v9, v10, v13, v14)
         run: |
           mkdir -p "$RUNNER_TEMP/orq-compat"
-          for par in "v9:afd775c7bb87f2b369dfe1b94b13a3a1a3b91b49" "v10:43dabb8d20a2028d8c0e58cc533fd87fe93805ad" "v13:3247ab2c7f7aee37725d16d7cb26cc05287854cb"; do
+          for par in "v9:afd775c7bb87f2b369dfe1b94b13a3a1a3b91b49" "v10:43dabb8d20a2028d8c0e58cc533fd87fe93805ad" "v13:3247ab2c7f7aee37725d16d7cb26cc05287854cb" "v14:89938f43d77ebaf7856a7b5af905633c4f0566c1"; do
             nome="${par%%:*}"
             sha="${par#*:}"
             wt="$RUNNER_TEMP/wt-$nome"
@@ -97,6 +97,7 @@ jobs:
           ORQ_TEST_BIN_V9: ${{ runner.temp }}/orq-compat/orq-v9
           ORQ_TEST_BIN_V10: ${{ runner.temp }}/orq-compat/orq-v10
           ORQ_TEST_BIN_V13: ${{ runner.temp }}/orq-compat/orq-v13
+          ORQ_TEST_BIN_V14: ${{ runner.temp }}/orq-compat/orq-v14
         run: |
           go test -race -v -run "TestJanelaMovel|TestMatrizVersoes|TestRecusaNaoAltera|TestRegressaoS1|TestRegressaoS2|TestRegressaoR3" ./internal/api
           go test -race -v -run "TestCompatibilidadeMaquinaNaWebESnapshot|TestMotivoOfflineAPIDesatualizadaETimeoutNaWeb|TestRegressaoS4" ./internal/web

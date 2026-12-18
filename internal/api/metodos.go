@@ -108,6 +108,14 @@ func (c *Cliente) ConsultarMetricas(ctx context.Context, coord *central.Coordena
 	return um[central.RelatorioMetricas](ctx, c, "ConsultarMetricas", coord, f)
 }
 
+func (c *Cliente) RegistrarConsumo(ctx context.Context, coord *central.Coordenador, ondaID int64, lote central.LoteConsumo) (central.ResultadoRegistroConsumo, error) {
+	return um[central.ResultadoRegistroConsumo](ctx, c, "RegistrarConsumo", coord, ondaID, lote)
+}
+
+func (c *Cliente) ConsultarConsumo(ctx context.Context, coord *central.Coordenador, f central.FiltroConsumo) (central.RelatorioConsumo, error) {
+	return um[central.RelatorioConsumo](ctx, c, "ConsultarConsumo", coord, f)
+}
+
 func (c *Cliente) AdicionarMR(ctx context.Context, coord *central.Coordenador, ref refs.US, rawURL string) (central.MR, bool, error) {
 	return dois[central.MR, bool](ctx, c, "AdicionarMR", coord, ref, rawURL)
 }

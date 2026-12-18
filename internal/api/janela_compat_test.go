@@ -20,17 +20,17 @@ import (
 )
 
 func TestJanelaMovelECalculoEncerramento(t *testing.T) {
-	if api.Versao != 14 || api.VersaoMinima != 10 {
-		t.Fatalf("esperava v14 com piso v10, veio v%d (min v%d)", api.Versao, api.VersaoMinima)
+	if api.Versao != 15 || api.VersaoMinima != 13 {
+		t.Fatalf("esperava v15 com piso v13, veio v%d (min v%d)", api.Versao, api.VersaoMinima)
 	}
-	if !slices.Equal(api.VersoesSuportadas(), []int{10, 11, 12, 13, 14}) {
+	if !slices.Equal(api.VersoesSuportadas(), []int{13, 14, 15}) {
 		t.Fatalf("VersoesSuportadas = %v", api.VersoesSuportadas())
 	}
-	if !slices.Equal(api.VersoesPublicadas(), []int{10, 13, 14}) {
+	if !slices.Equal(api.VersoesPublicadas(), []int{13, 14, 15}) {
 		t.Fatalf("VersoesPublicadas = %v", api.VersoesPublicadas())
 	}
-	// Na v14: v10/v11/v12 encerram na v15; v13 encerra na v16; v14 e limites externos retornam 0.
-	casos := map[int]int{9: 0, 10: 15, 11: 15, 12: 15, 13: 16, 14: 0, 15: 0}
+	// Na v15: v10/v11/v12 saíram da janela; v13 encerra na v16; v14 encerra na v17; v15 e limites externos retornam 0.
+	casos := map[int]int{10: 0, 11: 0, 12: 0, 13: 16, 14: 17, 15: 0, 16: 0}
 	for cli, quer := range casos {
 		if got := api.EncerraEm(cli); got != quer {
 			t.Errorf("EncerraEm(%d) = %d, queria %d", cli, got, quer)
@@ -230,14 +230,28 @@ func TestMatrizVersoesLimitesECabecalhosAviso(t *testing.T) {
 		metodo string
 		args   []any
 	}{
-		{10, "SolicitarRetomada", []any{nil, usRef, central.PedidoRetomada{}}},
-		{11, "RegistrarIntervencaoDespacho", []any{nil, central.NovaIntervencaoDespacho{}}},
-		{12, "AbrirDecisaoReenvio", []any{nil, usRef, int64(1)}},
+		{13, "RegistrarConsumo", []any{nil, onda.ID, central.LoteConsumo{Harness: "canonico"}}},
+		{13, "ConsultarConsumo", []any{nil, central.FiltroConsumo{OndaID: onda.ID}}},
+		{14, "RegistrarConsumo", []any{nil, onda.ID, central.LoteConsumo{Harness: "canonico"}}},
+		{14, "ConsultarConsumo", []any{nil, central.FiltroConsumo{OndaID: onda.ID}}},
 	}
 	for _, cb := range casosBloq {
 		resp, body := chamarComCabecalhos(t, srvURL, api.RotaRPC+cb.metodo, cb.ver, tokAna.Token, "chave-matriz", "host-matriz", map[string]any{"args": cb.args})
 		if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "operacao_incompativel_versao") {
 			t.Fatalf("v%d %s esperava 409 operacao_incompativel_versao, veio %d: %s", cb.ver, cb.metodo, resp.StatusCode, string(body))
+		}
+	}
+	// Métodos existentes (ex.: ConsultarMetricas) seguem aceitos em v13 e v14, enquanto v10–v12 saem da janela.
+	for _, ver := range []int{13, 14} {
+		resp, body := chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarMetricas", ver, tokAna.Token, "chave-matriz", "host-matriz", map[string]any{"args": []any{nil, central.FiltroMetricas{OndaID: onda.ID}}})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("v%d ConsultarMetricas deveria seguir aceito, veio %d: %s", ver, resp.StatusCode, string(body))
+		}
+	}
+	for _, ver := range []int{10, 11, 12} {
+		resp, body := chamarComCabecalhos(t, srvURL, api.RotaRPC+"ListarCoords", ver, tokAna.Token, "chave-matriz", "host-matriz", map[string]any{"args": []any{}})
+		if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "cliente_desatualizado") {
+			t.Fatalf("v%d deveria ser recusada fora da janela (cliente_desatualizado), veio %d: %s", ver, resp.StatusCode, string(body))
 		}
 	}
 	diarioDepois, err := st.Diario(ctx, nil, central.FiltroDiario{Limite: 500})
@@ -433,7 +447,7 @@ func TestRegressaoS1ComponentesDaemonNaoApagamCLI(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("pulso b = %d: %s", resp.StatusCode, string(body))
 	}
-	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConferirEscrita", api.VersaoMinima-1, tok.Token, "chave-s1-b", "host-s1-b", map[string]any{"args": []any{}})
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConferirEscrita", 9, tok.Token, "chave-s1-b", "host-s1-b", map[string]any{"args": []any{}})
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("ConferirEscrita v9 = %d: %s", resp.StatusCode, string(body))
 	}
@@ -482,16 +496,16 @@ func TestRegressaoS2RecusaMetodoSemEfeitosNaAutenticacao(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	corpo := map[string]any{"args": []any{nil, refs.US{Projeto: "orq", Ref: 151}, central.PedidoRetomada{}}}
+	corpo := map[string]any{"args": []any{nil, central.FiltroConsumo{}}}
 
 	// 1. Sem credencial -> 401 nao_autenticado.
-	resp, body := chamarComCabecalhos(t, srvURL, api.RotaRPC+"SolicitarRetomada", 10, "", "", "", corpo)
+	resp, body := chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarConsumo", 13, "", "", "", corpo)
 	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(string(body), "nao_autenticado") {
 		t.Fatalf("sem credencial esperava 401 nao_autenticado, veio %d: %s", resp.StatusCode, string(body))
 	}
 
 	// 2. Token de máquina novo -> 409 operacao_incompativel_versao, ultimo_uso continua nil.
-	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"SolicitarRetomada", 10, tokNovo.Token, "chave-s2", "host-s2", corpo)
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarConsumo", 13, tokNovo.Token, "chave-s2", "host-s2", corpo)
 	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "operacao_incompativel_versao") {
 		t.Fatalf("token novo esperava 409 operacao_incompativel_versao, veio %d: %s", resp.StatusCode, string(body))
 	}
@@ -507,7 +521,7 @@ func TestRegressaoS2RecusaMetodoSemEfeitosNaAutenticacao(t *testing.T) {
 
 	// 3. Token OIDC com nome alterado -> 409 operacao_incompativel_versao, nome do usuário inalterado.
 	tokOIDC := prov.Acesso(oidcfalso.Usuario{ID: "ana", Nome: "Ana Alterada"})
-	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"SolicitarRetomada", 10, tokOIDC, "chave-s2", "host-s2", corpo)
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarConsumo", 13, tokOIDC, "chave-s2", "host-s2", corpo)
 	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "operacao_incompativel_versao") {
 		t.Fatalf("OIDC esperava 409 operacao_incompativel_versao, veio %d: %s", resp.StatusCode, string(body))
 	}
@@ -653,12 +667,12 @@ func TestRegressaoR3MatrizAtribuicaoComponenteECasosAeB(t *testing.T) {
 		t.Fatalf("Caso A/R4: recusa em método compartilhado alterou diagnóstico da CLI: %+v", msA[0].Compatibilidade)
 	}
 
-	// Caso B (R3.2): onda ativa, daemon v10 pulsa, CLI v9 recebe 409 em ListarOndas,
-	// depois daemon v10 executa RegistrarExternosOnda (ciclo de nomepane) e ListarCoords (limpeza) ->
-	// diagnóstico da CLI v9 permanece intacto!
-	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"PulsarMaquina", 10, tok.Token, "chave-r3-b", "host-r3-b", map[string]any{"args": []any{}})
+	// Caso B (R3.2): onda ativa, daemon v13 (piso da janela) pulsa, CLI v12 (fora da janela) recebe 409 em ListarOndas,
+	// depois daemon v13 executa RegistrarExternosOnda (ciclo de nomepane) e ListarCoords (limpeza) ->
+	// diagnóstico da CLI v12 permanece intacto!
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"PulsarMaquina", 13, tok.Token, "chave-r3-b", "host-r3-b", map[string]any{"args": []any{}})
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("Caso B pulso v10 = %d: %s", resp.StatusCode, string(body))
+		t.Fatalf("Caso B pulso v13 = %d: %s", resp.StatusCode, string(body))
 	}
 	mctxB := central.ComMaquina(central.ComUsuario(ctx, ana), central.MaquinaLocal{Chave: "chave-r3-b", Hostname: "host-r3-b"})
 	coordB, err := st.RegistrarCoord(mctxB, central.Registro{Nome: "coord-r3-b", Pane: "w1:p9", Workspace: "w1"})
@@ -673,20 +687,20 @@ func TestRegressaoR3MatrizAtribuicaoComponenteECasosAeB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// CLI v9 recusada em método exclusivo de CLI.
-	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ListarOndas", 9, tok.Token, "chave-r3-b", "host-r3-b", map[string]any{"args": []any{central.FiltroOndas{}}})
+	// CLI v12 recusada em método exclusivo de CLI.
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ListarOndas", 12, tok.Token, "chave-r3-b", "host-r3-b", map[string]any{"args": []any{central.FiltroOndas{}}})
 	if resp.StatusCode != http.StatusConflict {
-		t.Fatalf("Caso B CLI v9 = %d: %s", resp.StatusCode, string(body))
+		t.Fatalf("Caso B CLI v12 = %d: %s", resp.StatusCode, string(body))
 	}
-	// Daemon v10 executa RegistrarExternosOnda (onda.pane_nome) e ListarCoords (sem X-Orq-Componente).
+	// Daemon v13 executa RegistrarExternosOnda (onda.pane_nome) e ListarCoords (sem X-Orq-Componente).
 	evNome := []central.EventoExterno{{Tipo: "onda.pane_nome", Detalhe: map[string]any{"coordenador": "coord-r3-b", "pane": "w1:p9", "para": "onda-r3-b"}}}
-	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"RegistrarExternosOnda", 10, tok.Token, "chave-r3-b", "host-r3-b", map[string]any{"args": []any{ondaB.ID, evNome}})
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"RegistrarExternosOnda", 13, tok.Token, "chave-r3-b", "host-r3-b", map[string]any{"args": []any{ondaB.ID, evNome}})
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("Caso B RegistrarExternosOnda v10 = %d: %s", resp.StatusCode, string(body))
+		t.Fatalf("Caso B RegistrarExternosOnda v13 = %d: %s", resp.StatusCode, string(body))
 	}
-	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ListarCoords", 10, tok.Token, "chave-r3-b", "host-r3-b", map[string]any{"args": []any{}})
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ListarCoords", 13, tok.Token, "chave-r3-b", "host-r3-b", map[string]any{"args": []any{}})
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("Caso B ListarCoords v10 = %d: %s", resp.StatusCode, string(body))
+		t.Fatalf("Caso B ListarCoords v13 = %d: %s", resp.StatusCode, string(body))
 	}
 	msB, err := st.ListarMaquinas(central.ComUsuario(ctx, ana))
 	if err != nil {
@@ -698,10 +712,10 @@ func TestRegressaoR3MatrizAtribuicaoComponenteECasosAeB(t *testing.T) {
 			mb = x
 		}
 	}
-	if !mb.Online || mb.Compatibilidade == nil || mb.Compatibilidade.Daemon == nil || mb.Compatibilidade.Daemon.Versao != 10 {
-		t.Fatalf("Caso B: estado do daemon v10 alterado: %+v", mb)
+	if !mb.Online || mb.Compatibilidade == nil || mb.Compatibilidade.Daemon == nil || mb.Compatibilidade.Daemon.Versao != 13 {
+		t.Fatalf("Caso B: estado do daemon v13 alterado: %+v", mb)
 	}
-	if mb.Compatibilidade.CLI == nil || mb.Compatibilidade.CLI.Versao != 9 || mb.Compatibilidade.CLI.Situacao != central.SituacaoAPIIncompativelCliente {
-		t.Fatalf("Caso B: ciclo de nomepane/limpeza do daemon v10 apagou diagnóstico da CLI v9: %+v", mb.Compatibilidade.CLI)
+	if mb.Compatibilidade.CLI == nil || mb.Compatibilidade.CLI.Versao != 12 || mb.Compatibilidade.CLI.Situacao != central.SituacaoAPIIncompativelCliente {
+		t.Fatalf("Caso B: ciclo de nomepane/limpeza do daemon v13 apagou diagnóstico da CLI v12: %+v", mb.Compatibilidade.CLI)
 	}
 }
