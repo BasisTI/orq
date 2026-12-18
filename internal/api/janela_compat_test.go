@@ -541,45 +541,56 @@ func TestRegressaoR3MatrizAtribuicaoComponenteECasosAeB(t *testing.T) {
 		}
 		return r
 	}
-	// Compartilhados e desconhecidos SEM X-Orq-Componente -> "" (indeterminado).
+	// Compartilhados (incluindo PublicarTokens: LerSessaoHerdr, TokensPublicados, MarcarToken,
+	// DesmarcarToken) e desconhecidos SEM X-Orq-Componente -> "" (indeterminado, sem afetar disponibilidade).
 	compartilhados := []string{
 		"SnapshotProprio", "RegistrarExternosOnda", "RegistrarExternos", "ListarCoords",
-		"LocalizarUS", "PaneEsperadoDe", "Snapshot", "GravarCache", "GravarMR", "LerCache",
-		"Suspender", "Retomar", "Suspensoes", "RegistrarPendencia", "PendenciasImportadas",
-		"ConferirArquivoPendencia", "SpecDaUS", "ListarAssinaturasCI", "ListarSinaisCI",
-		"ConferirReserva", "MetodoDesconhecidoFuturo",
+		"LocalizarUS", "PaneEsperadoDe", "PanesEsperados", "Snapshot",
+		"GravarCache", "GravarMR", "LerCache", "Suspender", "Retomar", "Suspensoes",
+		"LerSessaoHerdr", "TokensPublicados", "MarcarToken", "DesmarcarToken",
+		"RegistrarPendencia", "PendenciasImportadas", "ConferirArquivoPendencia", "SpecDaUS",
+		"ListarAssinaturasCI", "ListarSinaisCI", "ConferirReserva", "MetodoDesconhecidoFuturo",
 	}
 	for _, m := range compartilhados {
-		if got := api.ComponenteDaRequisicao(novoReq(api.RotaRPC+m, "10", "")); got != "" {
-			t.Errorf("R3.3: método compartilhado/desconhecido %s sem cabeçalho devolveu %q, queria \"\"", m, got)
+		orig := api.ClassificarOrigem(novoReq(api.RotaRPC+m, "10", ""))
+		if orig.Componente != "" || orig.AfetaDisponibilidade || orig.PodeRegistrarRecusa() {
+			t.Errorf("R4: método compartilhado/desconhecido %s sem cabeçalho devolveu %+v", m, orig)
 		}
 		// Com X-Orq-Componente explícito, o cabeçalho sempre prevalece.
-		if got := api.ComponenteDaRequisicao(novoReq(api.RotaRPC+m, "14", central.ComponenteDaemon)); got != central.ComponenteDaemon {
-			t.Errorf("R3.3: %s com header daemon devolveu %q", m, got)
+		origD := api.ClassificarOrigem(novoReq(api.RotaRPC+m, "14", central.ComponenteDaemon))
+		if origD.Componente != central.ComponenteDaemon || !origD.Declarada || !origD.AfetaDisponibilidade {
+			t.Errorf("R4: %s com header daemon devolveu %+v", m, origD)
 		}
-		if got := api.ComponenteDaRequisicao(novoReq(api.RotaRPC+m, "14", central.ComponenteCLI)); got != central.ComponenteCLI {
-			t.Errorf("R3.3: %s com header cli devolveu %q", m, got)
-		}
-	}
-	// ConferirEscrita: v9 -> daemon; v10+ sem cabeçalho -> "".
-	if got := api.ComponenteDaRequisicao(novoReq(api.RotaRPC+"ConferirEscrita", "9", "")); got != central.ComponenteDaemon {
-		t.Errorf("R3.3: ConferirEscrita v9 sem cabeçalho = %q, queria daemon", got)
-	}
-	if got := api.ComponenteDaRequisicao(novoReq(api.RotaRPC+"ConferirEscrita", "10", "")); got != "" {
-		t.Errorf("R3.3: ConferirEscrita v10 sem cabeçalho = %q, queria \"\"", got)
-	}
-	// Exclusivos de daemon e CLI sem cabeçalho.
-	for _, m := range []string{"PulsarMaquina", "AvisosPendentes", "TokensPublicados", "PanesEsperados", "EncerrarOndaSePronta"} {
-		if got := api.ComponenteDaRequisicao(novoReq(api.RotaRPC+m, "10", "")); got != central.ComponenteDaemon {
-			t.Errorf("R3.3: exclusivo daemon %s = %q", m, got)
+		origC := api.ClassificarOrigem(novoReq(api.RotaRPC+m, "14", central.ComponenteCLI))
+		if origC.Componente != central.ComponenteCLI || !origC.Declarada || origC.AfetaDisponibilidade {
+			t.Errorf("R4: %s com header cli devolveu %+v", m, origC)
 		}
 	}
-	if got := api.ComponenteDaRequisicao(novoReq(api.RotaAcoes, "10", "")); got != central.ComponenteDaemon {
-		t.Errorf("R3.3: /daemon/acoes = %q", got)
+	// ConferirEscrita: v9 -> daemon (afeta disponibilidade); v10+ sem cabeçalho -> "".
+	if orig := api.ClassificarOrigem(novoReq(api.RotaRPC+"ConferirEscrita", "9", "")); orig.Componente != central.ComponenteDaemon || !orig.AfetaDisponibilidade {
+		t.Errorf("R4: ConferirEscrita v9 sem cabeçalho = %+v", orig)
+	}
+	if orig := api.ClassificarOrigem(novoReq(api.RotaRPC+"ConferirEscrita", "10", "")); orig.Componente != "" || orig.AfetaDisponibilidade {
+		t.Errorf("R4: ConferirEscrita v10 sem cabeçalho = %+v", orig)
+	}
+	// Sinais inequívocos de ciclo de vida do daemon: afetam disponibilidade.
+	for _, rota := range []string{api.RotaRPC + "PulsarMaquina", api.RotaAcoes} {
+		orig := api.ClassificarOrigem(novoReq(rota, "10", ""))
+		if orig.Componente != central.ComponenteDaemon || !orig.AfetaDisponibilidade || !orig.PodeRegistrarRecusa() {
+			t.Errorf("R4: sinal de vida do daemon %s = %+v", rota, orig)
+		}
+	}
+	// Métodos exclusivos internos do daemon: Componente=daemon, mas sem AfetaDisponibilidade.
+	for _, m := range []string{"AvisosPendentes", "EncerrarOndaSePronta", "SpecsParaConferir"} {
+		orig := api.ClassificarOrigem(novoReq(api.RotaRPC+m, "10", ""))
+		if orig.Componente != central.ComponenteDaemon || orig.AfetaDisponibilidade || orig.PodeRegistrarRecusa() {
+			t.Errorf("R4: exclusivo interno daemon %s = %+v", m, orig)
+		}
 	}
 	for _, m := range []string{"ListarOndas", "VerOnda", "ListarMaquinas", "ReservarCapacidade", "AbrirPendencia", "SolicitarRetomada"} {
-		if got := api.ComponenteDaRequisicao(novoReq(api.RotaRPC+m, "10", "")); got != central.ComponenteCLI {
-			t.Errorf("R3.3: exclusivo cli %s = %q", m, got)
+		orig := api.ClassificarOrigem(novoReq(api.RotaRPC+m, "10", ""))
+		if orig.Componente != central.ComponenteCLI || orig.AfetaDisponibilidade || !orig.PodeRegistrarRecusa() {
+			t.Errorf("R4: exclusivo cli %s = %+v", m, orig)
 		}
 	}
 
@@ -603,24 +614,43 @@ func TestRegressaoR3MatrizAtribuicaoComponenteECasosAeB(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Caso A (R3.1): pulso v14 aceito + SnapshotProprio v9 recusado -> máquina permanece online v14!
+	// Caso A (R3.1 + R4): pulso v14 aceito + CLI v14 + SnapshotProprio/LerSessaoHerdr/TokensPublicados/MarcarToken/DesmarcarToken v9 recusados
+	// -> máquina permanece online v14 e diagnósticos de daemon e CLI v14 preservados!
 	resp, body := chamarComCabecalhos(t, srvURL, api.RotaRPC+"PulsarMaquina", api.Versao, tok.Token, "chave-r3-a", "host-r3-a", map[string]any{"args": []any{}})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("Caso A pulso v14 = %d: %s", resp.StatusCode, string(body))
 	}
-	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"SnapshotProprio", 9, tok.Token, "chave-r3-a", "host-r3-a", map[string]any{"args": []any{false}})
-	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "cliente_desatualizado") {
-		t.Fatalf("Caso A SnapshotProprio v9 = %d: %s", resp.StatusCode, string(body))
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ListarMaquinas", api.Versao, tok.Token, "chave-r3-a", "host-r3-a", map[string]any{"args": []any{}})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("Caso A CLI v14 = %d: %s", resp.StatusCode, string(body))
+	}
+	for _, tc := range []struct {
+		metodo string
+		args   []any
+	}{
+		{"SnapshotProprio", []any{false}},
+		{"LerSessaoHerdr", []any{}},
+		{"TokensPublicados", []any{}},
+		{"MarcarToken", []any{central.Token{}}},
+		{"DesmarcarToken", []any{central.Token{}}},
+	} {
+		resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+tc.metodo, 9, tok.Token, "chave-r3-a", "host-r3-a", map[string]any{"args": tc.args})
+		if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "cliente_desatualizado") {
+			t.Fatalf("Caso A/R4 %s v9 = %d: %s", tc.metodo, resp.StatusCode, string(body))
+		}
 	}
 	msA, err := st.ListarMaquinas(central.ComUsuario(ctx, ana))
 	if err != nil || len(msA) != 1 {
 		t.Fatalf("Caso A ListarMaquinas: %+v, %v", msA, err)
 	}
 	if !msA[0].Online || msA[0].MotivoOffline != nil || msA[0].APICliente != nil {
-		t.Fatalf("Caso A: SnapshotProprio v9 recusado derrubou máquina online: %+v", msA[0])
+		t.Fatalf("Caso A/R4: recusa em método compartilhado derrubou máquina online: %+v", msA[0])
 	}
 	if msA[0].Compatibilidade == nil || msA[0].Compatibilidade.Daemon == nil || msA[0].Compatibilidade.Daemon.Versao != api.Versao || msA[0].Compatibilidade.Daemon.Situacao != central.SituacaoAPIAtual {
-		t.Fatalf("Caso A: SnapshotProprio v9 alterou diagnóstico do daemon: %+v", msA[0].Compatibilidade)
+		t.Fatalf("Caso A/R4: recusa em método compartilhado alterou diagnóstico do daemon: %+v", msA[0].Compatibilidade)
+	}
+	if msA[0].Compatibilidade.CLI == nil || msA[0].Compatibilidade.CLI.Versao != api.Versao || msA[0].Compatibilidade.CLI.Situacao != central.SituacaoAPIAtual {
+		t.Fatalf("Caso A/R4: recusa em método compartilhado alterou diagnóstico da CLI: %+v", msA[0].Compatibilidade)
 	}
 
 	// Caso B (R3.2): onda ativa, daemon v10 pulsa, CLI v9 recebe 409 em ListarOndas,

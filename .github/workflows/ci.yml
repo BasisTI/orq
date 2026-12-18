@@ -100,4 +100,4 @@ jobs:
         run: |
           go test -race -v -run "TestJanelaMovel|TestMatrizVersoes|TestRecusaNaoAltera|TestRegressaoS1|TestRegressaoS2|TestRegressaoR3" ./internal/api
           go test -race -v -run "TestCompatibilidadeMaquinaNaWebESnapshot|TestMotivoOfflineAPIDesatualizadaETimeoutNaWeb|TestRegressaoS4" ./internal/web
-          go test -race -v -run "TestAvisoAPIComLimitacaoDeFrequenciaSemPoluirJSON|TestRegressaoM1M2|TestTransicaoServidorComOndaAtivaERetomadaUnica|TestMatrizBinariosReaisPublicados" ./internal/cli
+          go test -race -v -run "TestAvisoAPIComLimitacaoDeFrequenciaSemPoluirJSON|TestRegressaoM1M2|TestTransicaoServidorComOndaAtivaERetomadaUnica|TestMatrizBinariosReaisPublicados|TestRegressaoR4ViradaNoAtualizarComBinarioV9" ./internal/cli

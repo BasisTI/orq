@@ -932,7 +932,234 @@ func TestMatrizBinariosReaisPublicados(t *testing.T) {
 			if err != nil || !strings.Contains(outMaq, `"online": true`) || !strings.Contains(outMaq, `"atualizacao_recomendada"`) {
 				t.Fatalf("maquina listar v14 após virada de daemon v%d inesperado: err=%v out=%s", b.apiEsp, err, outMaq)
 			}
+
+			// R4 (Origens): executa `orq atualizar --fonte herdr --forcar` da CLI histórica v10/v13
+			// passando por um proxy observador contra o servidor v14 e comprova que NENHUMA requisição
+			// emitida pela CLI histórica é classificada como "daemon" (incluindo PublicarTokens:
+			// LerSessaoHerdr, TokensPublicados, MarcarToken, DesmarcarToken).
+			var errOrigens []string
+			var muOrig sync.Mutex
+			obsProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, api.RotaRPC) || r.URL.Path == api.RotaAcoes {
+					orig := api.ClassificarOrigem(r)
+					if orig.Componente == central.ComponenteDaemon {
+						muOrig.Lock()
+						errOrigens = append(errOrigens, fmt.Sprintf("%s -> %+v", r.URL.Path, orig))
+						muOrig.Unlock()
+					}
+				}
+				req, err := http.NewRequestWithContext(r.Context(), r.Method, baseURL+r.URL.RequestURI(), r.Body)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				req.Header = r.Header.Clone()
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadGateway)
+					return
+				}
+				defer resp.Body.Close()
+				for k, vs := range resp.Header {
+					for _, v := range vs {
+						w.Header().Add(k, v)
+					}
+				}
+				w.WriteHeader(resp.StatusCode)
+				var buf bytes.Buffer
+				_, _ = buf.ReadFrom(resp.Body)
+				_, _ = w.Write(buf.Bytes())
+			}))
+			t.Cleanup(obsProxy.Close)
+
+			cmdAtu := exec.Command(b.caminho, "--output", "json", "atualizar", "--fonte", "herdr", "--forcar")
+			cmdAtu.Env = append(os.Environ(),
+				api.VarServidor+"="+obsProxy.URL,
+				"ORQ_TOKEN_MAQUINA="+tokOIDC,
+				"ORQ_STATE_DIR="+stateDir,
+				"ORQ_HERDR_BIN="+hg.env["ORQ_HERDR_BIN"],
+				"HERDR_BIN_PATH="+hg.env["ORQ_HERDR_BIN"],
+				"HOME="+hg.env["HOME"],
+			)
+			if outAtu, errAtu := cmdAtu.CombinedOutput(); errAtu != nil {
+				t.Fatalf("R4 atualizar v%d falhou: %v (%s)", b.apiEsp, errAtu, string(outAtu))
+			}
+			if len(errOrigens) > 0 {
+				t.Fatalf("R4: CLI histórica v%d (`atualizar`) teve RPC classificado como daemon: %v", b.apiEsp, errOrigens)
+			}
 		})
+	}
+}
+
+// TestRegressaoR4ViradaNoAtualizarComBinarioV9 reproduz fielmente o cenário R4/R3:
+// `orq-v9 atualizar --fonte herdr --forcar` rodando contra `orq-v9 servidor` tem o pedido
+// `LerSessaoHerdr` retido enquanto o servidor troca para `orq-v14 servidor` (mesmo Postgres e porta),
+// daemon v14 pulsa e CLI v14 consulta. Ao liberar `LerSessaoHerdr` v9 contra o servidor v14,
+// a CLI v9 recebe 409 cliente_desatualizado e a máquina permanece online com daemon e CLI v14 intactos.
+func TestRegressaoR4ViradaNoAtualizarComBinarioV9(t *testing.T) {
+	pV9 := strings.TrimSpace(orqTestBinV9)
+	if pV9 == "" {
+		if orqTestExigirBinarios == "1" {
+			t.Fatalf("ORQ_TEST_BIN_V9 obrigatória não definida")
+		}
+		t.Skip("defina ORQ_TEST_BIN_V9 para reproduzir virada no atualizar com binário v9 real")
+	}
+	binV14 := filepath.Join(t.TempDir(), "orq-v14")
+	if out, err := exec.Command("go", "build", "-o", binV14, "github.com/BasisTI/orq/cmd/orq").CombinedOutput(); err != nil {
+		t.Fatalf("compilar orq-v14: %v (%s)", err, string(out))
+	}
+
+	ctx := context.Background()
+	banco := pgteste.Novo(t)
+	prov := oidcfalso.Novo(t)
+	addr, _ := portaLivreLoopback(t)
+	baseURL := "http://" + addr
+
+	iniciarServidor := func(bin string) *exec.Cmd {
+		cmd := exec.Command(bin, "servidor", "--escuta", addr)
+		cmd.Env = append(os.Environ(),
+			central.VarBanco+"="+banco,
+			"ORQ_OIDC_EMISSOR="+prov.Emissor(),
+			"ORQ_OIDC_CLIENT_ID="+oidcfalso.ClientID,
+			"ORQ_OIDC_CLIENT_SEGREDO="+oidcfalso.Segredo,
+			"ORQ_URL_PUBLICA="+baseURL,
+			"ORQ_HEARTBEAT=1s",
+			"ORQ_OFFLINE_APOS=10s",
+		)
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start %s servidor: %v", bin, err)
+		}
+		esperarHTTP(t, baseURL+"/api/v1/saude", 15*time.Second)
+		return cmd
+	}
+
+	srvV9 := iniciarServidor(pV9)
+	pararV9 := func() { pararProcesso(srvV9) }
+	t.Cleanup(pararV9)
+
+	tokOIDC := prov.Acesso(oidcfalso.Usuario{ID: "ana", Nome: "Ana"})
+	hg := novoHerdrGrade(t)
+	stateDir := t.TempDir()
+	chaveMaq := "fedcba9876543210fedcba9876543210"
+	if err := os.WriteFile(filepath.Join(stateDir, "maquina.id"), []byte(chaveMaq+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Proxy que retém a chamada LerSessaoHerdr da CLI v9 até a virada para o servidor v14 concluir.
+	chegouLerSessao := make(chan struct{})
+	liberarLerSessao := make(chan struct{})
+	var onceChegou sync.Once
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == api.RotaRPC+"LerSessaoHerdr" {
+			onceChegou.Do(func() { close(chegouLerSessao) })
+			<-liberarLerSessao
+		}
+		req, err := http.NewRequestWithContext(r.Context(), r.Method, baseURL+r.URL.RequestURI(), r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		req.Header = r.Header.Clone()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vs := range resp.Header {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		_, _ = w.Write(buf.Bytes())
+	}))
+	t.Cleanup(proxy.Close)
+
+	// Dispara `orq-v9 atualizar --fonte herdr --forcar` contra o proxy.
+	resAtuCh := make(chan struct {
+		out string
+		err error
+	}, 1)
+	go func() {
+		cmd := exec.Command(pV9, "--output", "json", "atualizar", "--fonte", "herdr", "--forcar")
+		cmd.Env = append(os.Environ(),
+			api.VarServidor+"="+proxy.URL,
+			"ORQ_TOKEN_MAQUINA="+tokOIDC,
+			"ORQ_STATE_DIR="+stateDir,
+			"ORQ_HERDR_BIN="+hg.env["ORQ_HERDR_BIN"],
+			"HERDR_BIN_PATH="+hg.env["ORQ_HERDR_BIN"],
+			"HOME="+hg.env["HOME"],
+		)
+		out, err := cmd.CombinedOutput()
+		resAtuCh <- struct {
+			out string
+			err error
+		}{out: string(out), err: err}
+	}()
+
+	select {
+	case <-chegouLerSessao:
+	case r := <-resAtuCh:
+		t.Fatalf("orq-v9 atualizar terminou antes de LerSessaoHerdr: err=%v out=%s", r.err, r.out)
+	case <-time.After(15 * time.Second):
+		t.Fatalf("timeout aguardando LerSessaoHerdr de orq-v9 atualizar")
+	}
+
+	// Troca o servidor real v9 -> v14 na mesma porta e mesmo Postgres!
+	pararV9()
+	srvV14 := iniciarServidor(binV14)
+	t.Cleanup(func() { pararProcesso(srvV14) })
+
+	// Pulso de daemon v14 + consulta de CLI v14 na mesma máquina.
+	cliD14, err := api.Novo(baseURL, api.Opcoes{
+		Credencial: credencialFixa(tokOIDC),
+		Maquina:    central.MaquinaLocal{Chave: chaveMaq, Hostname: "host-virada"},
+		Componente: central.ComponenteDaemon,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cliD14.Close() })
+	if _, err := cliD14.PulsarMaquina(ctx); err != nil {
+		t.Fatalf("pulso daemon v14: %v", err)
+	}
+	cliC14, err := api.Novo(baseURL, api.Opcoes{
+		Credencial: credencialFixa(tokOIDC),
+		Maquina:    central.MaquinaLocal{Chave: chaveMaq, Hostname: "host-virada"},
+		Componente: central.ComponenteCLI,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cliC14.Close() })
+	if _, err := cliC14.ListarMaquinas(ctx); err != nil {
+		t.Fatalf("CLI v14 ListarMaquinas: %v", err)
+	}
+
+	// Libera o pedido LerSessaoHerdr retido da CLI v9 contra o servidor v14!
+	close(liberarLerSessao)
+	resAtu := <-resAtuCh
+	if resAtu.err == nil || !strings.Contains(resAtu.out, "cliente_desatualizado") {
+		t.Fatalf("orq-v9 atualizar esperava cliente_desatualizado pós-virada, err=%v out=%s", resAtu.err, resAtu.out)
+	}
+
+	// Confere que a máquina permanece online com daemon v14 e CLI v14 intactos!
+	ms, err := cliC14.ListarMaquinas(ctx)
+	if err != nil || len(ms) != 1 {
+		t.Fatalf("ListarMaquinas pós-virada: %+v err=%v", ms, err)
+	}
+	m := ms[0]
+	if !m.Online || m.MotivoOffline != nil || m.APICliente != nil {
+		t.Fatalf("R4 ViradaNoAtualizar: recusa de LerSessaoHerdr v9 derrubou máquina online: %+v", m)
+	}
+	if m.Compatibilidade == nil || m.Compatibilidade.Daemon == nil || m.Compatibilidade.Daemon.Versao != api.Versao || m.Compatibilidade.Daemon.Situacao != central.SituacaoAPIAtual {
+		t.Fatalf("R4 ViradaNoAtualizar: recusa alterou daemon v14: %+v", m.Compatibilidade)
+	}
+	if m.Compatibilidade.CLI == nil || m.Compatibilidade.CLI.Versao != api.Versao || m.Compatibilidade.CLI.Situacao != central.SituacaoAPIAtual {
+		t.Fatalf("R4 ViradaNoAtualizar: recusa alterou CLI v14: %+v", m.Compatibilidade)
 	}
 }
 

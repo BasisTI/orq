@@ -142,11 +142,30 @@ func ConferirMetodoNaVersao(versaoCliente int, metodo string) *output.Error {
 	}
 }
 
-// metodosDaemonExclusivos lista exclusivamente os RPCs chamados apenas pelo daemon em clientes
-// legados (sem o cabeçalho X-Orq-Componente). Métodos compartilhados com a CLI (ex.: SnapshotProprio,
-// RegistrarExternosOnda, RegistrarExternos, ListarCoords, LocalizarUS, PaneEsperadoDe, GravarCache,
-// LerCache, RegistrarPendencia, ListarAssinaturasCI, ListarSinaisCI) ficam fora de ambas as listas
-// e são tratados como indeterminados (""), nunca sobrescrevendo diagnóstico nem disponibilidade.
+// OrigemRequisicao separa a origem declarada (X-Orq-Componente em clientes v14+) da evidência
+// observável em clientes legados e do impacto permitido sobre a disponibilidade do daemon (R4).
+type OrigemRequisicao struct {
+	Componente           string
+	Declarada            bool
+	AfetaDisponibilidade bool
+}
+
+// PodeRegistrarRecusa informa se uma recusa desta origem pode atualizar maquina_api_diagnostico.
+// Recusas de CLI nunca afetam disponibilidade e sempre registram diagnóstico da CLI; recusas de
+// daemon só gravam diagnóstico (e derrubam disponibilidade) quando vêm de origem declarada ou de
+// sinal inequívoco de ciclo de vida do daemon (PulsarMaquina, /daemon/acoes ou ConferirEscrita v<10).
+func (o OrigemRequisicao) PodeRegistrarRecusa() bool {
+	if o.Componente == central.ComponenteCLI {
+		return true
+	}
+	return o.Componente == central.ComponenteDaemon && o.AfetaDisponibilidade
+}
+
+// metodosDaemonExclusivos lista exclusivamente os RPCs inalcançáveis direta ou indiretamente por
+// qualquer comando CLI em clientes legados (sem X-Orq-Componente). Métodos alcançados por rotinas
+// compartilhadas como PublicarTokens (LerSessaoHerdr, TokensPublicados, MarcarToken, DesmarcarToken),
+// Enriquecedor, NomePane, Limpador, Importador, `central abrir` e `despacho validar` (v10+) ficam
+// fora de ambas as listas e são tratados como indeterminados ("").
 var metodosDaemonExclusivos = map[string]bool{
 	"PulsarMaquina":               true,
 	"AvisosPendentes":             true,
@@ -161,11 +180,6 @@ var metodosDaemonExclusivos = map[string]bool{
 	"GravarVersaoSpec":            true,
 	"MarcarLeituraSpec":           true,
 	"GravarErroLeituraSpec":       true,
-	"TokensPublicados":            true,
-	"MarcarToken":                 true,
-	"DesmarcarToken":              true,
-	"LerSessaoHerdr":              true,
-	"PanesEsperados":              true,
 	"EncerrarOndaSePronta":        true,
 	"AvisosCIPendentes":           true,
 	"MarcarAvisoCIEntregue":       true,
@@ -239,36 +253,43 @@ var metodosCLIExclusivos = map[string]bool{
 	"Diario":                       true,
 }
 
-// ComponenteDaRequisicao classifica o pedido HTTP como "daemon", "cli" ou "" (indeterminado).
-// Clientes v14+ informam explicitamente via X-Orq-Componente; clientes legados usam atribuição
-// positiva estrita apenas para rotas/métodos exclusivos de um único consumidor.
-func ComponenteDaRequisicao(r *http.Request) string {
+// ClassificarOrigem classifica o pedido HTTP separando origem declarada (X-Orq-Componente),
+// evidência observável em clientes legados e permissão de impacto sobre a disponibilidade do daemon.
+func ClassificarOrigem(r *http.Request) OrigemRequisicao {
 	switch strings.TrimSpace(r.Header.Get(CabecalhoComponente)) {
 	case central.ComponenteDaemon:
-		return central.ComponenteDaemon
+		return OrigemRequisicao{Componente: central.ComponenteDaemon, Declarada: true, AfetaDisponibilidade: true}
 	case central.ComponenteCLI:
-		return central.ComponenteCLI
+		return OrigemRequisicao{Componente: central.ComponenteCLI, Declarada: true}
 	}
 	if r.URL.Path == RotaAcoes {
-		return central.ComponenteDaemon
+		return OrigemRequisicao{Componente: central.ComponenteDaemon, AfetaDisponibilidade: true}
 	}
 	if metodo, ok := strings.CutPrefix(r.URL.Path, RotaRPC); ok {
-		if metodosDaemonExclusivos[metodo] {
-			return central.ComponenteDaemon
+		if metodo == "PulsarMaquina" {
+			return OrigemRequisicao{Componente: central.ComponenteDaemon, AfetaDisponibilidade: true}
 		}
 		// ConferirEscrita era exclusivo da partida do daemon até a v9; a partir da v10 (US #144)
 		// também é usado por `orq despacho validar --conferir-central`, tornando-se compartilhado.
 		if metodo == "ConferirEscrita" {
 			if v, err := strconv.Atoi(r.Header.Get(CabecalhoVersao)); err == nil && v > 0 && v < 10 {
-				return central.ComponenteDaemon
+				return OrigemRequisicao{Componente: central.ComponenteDaemon, AfetaDisponibilidade: true}
 			}
-			return ""
+			return OrigemRequisicao{}
+		}
+		if metodosDaemonExclusivos[metodo] {
+			return OrigemRequisicao{Componente: central.ComponenteDaemon}
 		}
 		if metodosCLIExclusivos[metodo] {
-			return central.ComponenteCLI
+			return OrigemRequisicao{Componente: central.ComponenteCLI}
 		}
 	}
-	return ""
+	return OrigemRequisicao{}
+}
+
+// ComponenteDaRequisicao devolve o componente classificado ("daemon", "cli" ou "").
+func ComponenteDaRequisicao(r *http.Request) string {
+	return ClassificarOrigem(r).Componente
 }
 
 // DiagnosticoRecusa classifica uma versão fora da janela para diagnóstico isolado na Central.

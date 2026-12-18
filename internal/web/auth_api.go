@@ -106,8 +106,8 @@ func (s *Servidor) registrarRecusaAPI(r *http.Request, versaoCliente int, situac
 	if r.Header.Get(api.CabecalhoMaquina) == "" {
 		return
 	}
-	comp := api.ComponenteDaRequisicao(r)
-	if comp == "" {
+	origem := api.ClassificarOrigem(r)
+	if !origem.PodeRegistrarRecusa() {
 		return
 	}
 	u, tem, err := s.autenticarBearerSomenteLeitura(r)
@@ -115,7 +115,7 @@ func (s *Servidor) registrarRecusaAPI(r *http.Request, versaoCliente int, situac
 		return
 	}
 	ctx := api.ComMaquina(comQuem(r, u))
-	if err := s.St.RegistrarDiagnosticoAPI(ctx, comp, situacao, versaoCliente, api.Versao); err != nil && s.Log != nil {
+	if err := s.St.RegistrarDiagnosticoAPI(ctx, origem.Componente, situacao, versaoCliente, api.Versao); err != nil && s.Log != nil {
 		s.Log("web: api: registrar diagnostico api: %s", output.AsError(err).Code)
 	}
 }
