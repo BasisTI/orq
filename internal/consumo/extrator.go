@@ -385,7 +385,7 @@ type linhaCanonica struct {
 	Rodada        *int    `json:"rodada,omitempty"`
 	// Campos de turno / tokens
 	ModoTokens         string `json:"modo_tokens,omitempty"` // "delta" (padrão) ou "acumulado"
-	CacheIncluido      bool   `json:"cache_incluido,omitempty"`
+	CacheIncluido      *bool  `json:"cache_incluido,omitempty"`
 	Compartilhado      bool   `json:"compartilhado,omitempty"`
 	TemUsage           *bool  `json:"tem_usage,omitempty"`
 	TokensEntrada      *int64 `json:"tokens_entrada,omitempty"`
@@ -416,22 +416,23 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao, papelPadraoExplicito 
 
 	// B8: inventário de turnos por (sessao_hash, turn_id) independente da ordem das linhas no arquivo.
 	type infoTurnoCalls struct {
-		sessaoHash    string
-		turnID        string
-		harness       string
-		fase          string
-		papel         string
-		modelo        *string
-		esforco       *string
-		familia       *string
-		projeto       *string
-		ref           *int
-		ciclo         *int
-		ocorridoEm    *string
-		nCalls        int
-		ferramentas   map[string]bool
-		subferramenta *string
-		usDistintas   map[string]bool
+		sessaoHash     string
+		turnID         string
+		harness        string
+		fase           string
+		papel          string
+		papelImplicito bool
+		modelo         *string
+		esforco        *string
+		familia        *string
+		projeto        *string
+		ref            *int
+		ciclo          *int
+		ocorridoEm     *string
+		nCalls         int
+		ferramentas    map[string]bool
+		subferramenta  *string
+		usDistintas    map[string]bool
 	}
 	callsPorTurno := map[string]*infoTurnoCalls{}
 	ordemTurnosCalls := []string{}
@@ -613,8 +614,8 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao, papelPadraoExplicito 
 			jManCall := opts.Manifesto.resolver(iniPtr)
 			papelExplicitoCall := lc.Papel != "" || (jManCall != nil && jManCall.Papel != "") || papelPadraoExplicito
 
-			// P1/B8: helper para inventariar vínculo (chamada -> turno) deduplicando por call_id.
-			registrarVinculoTurno := func(turnID string, f string, sf *string, pr *string, rf *int, ci *int, fs, pp string, mod, esf, fam, oc *string) {
+			// P1/B8 + P3/B4: helper para inventariar vínculo (chamada -> turno) preservando papelImplicito e menor horário inferido.
+			registrarVinculoTurno := func(turnID string, f string, sf *string, pr *string, rf *int, ci *int, fs, pp string, ppImp bool, mod, esf, fam, oc *string) {
 				if turnID == "" {
 					return
 				}
@@ -622,24 +623,34 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao, papelPadraoExplicito 
 				it := callsPorTurno[tk]
 				if it == nil {
 					it = &infoTurnoCalls{
-						sessaoHash:    sessHash,
-						turnID:        turnID,
-						harness:       hEv,
-						fase:          fs,
-						papel:         pp,
-						modelo:        mod,
-						esforco:       esf,
-						familia:       fam,
-						projeto:       pr,
-						ref:           rf,
-						ciclo:         ci,
-						ocorridoEm:    oc,
-						ferramentas:   map[string]bool{},
-						subferramenta: sf,
-						usDistintas:   map[string]bool{},
+						sessaoHash:     sessHash,
+						turnID:         turnID,
+						harness:        hEv,
+						fase:           fs,
+						papel:          pp,
+						papelImplicito: ppImp,
+						modelo:         mod,
+						esforco:        esf,
+						familia:        fam,
+						projeto:        pr,
+						ref:            rf,
+						ciclo:          ci,
+						ocorridoEm:     oc,
+						ferramentas:    map[string]bool{},
+						subferramenta:  sf,
+						usDistintas:    map[string]bool{},
 					}
 					callsPorTurno[tk] = it
 					ordemTurnosCalls = append(ordemTurnosCalls, tk)
+				} else {
+					if it.papelImplicito && !ppImp {
+						it.papel = pp
+						it.papelImplicito = false
+					}
+					if oc != nil && (it.ocorridoEm == nil || *oc < *it.ocorridoEm) {
+						s := *oc
+						it.ocorridoEm = &s
+					}
 				}
 				it.nCalls++
 				it.ferramentas[f] = true
@@ -666,6 +677,12 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao, papelPadraoExplicito 
 						if evDup.PapelImplicito {
 							evDup.Papel = papel
 							evDup.PapelImplicito = false
+							if lc.TurnID != "" {
+								if it := callsPorTurno[sessHash+":"+lc.TurnID]; it != nil && it.papelImplicito {
+									it.papel = papel
+									it.papelImplicito = false
+								}
+							}
 						} else if evDup.Papel != papel {
 							return central.LoteConsumo{}, &output.Error{
 								Code:     central.CodigoConflitoConsumo,
@@ -679,7 +696,7 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao, papelPadraoExplicito 
 						novoCT := HashTextoOpaco("turno", lc.TurnID)
 						if evDup.ChaveTurno == nil {
 							evDup.ChaveTurno = &novoCT
-							registrarVinculoTurno(lc.TurnID, evDup.Ferramenta, evDup.Subferramenta, evDup.Projeto, evDup.Ref, evDup.Ciclo, evDup.Fase, evDup.Papel, evDup.Modelo, evDup.Esforco, evDup.Familia, evDup.InicioEm)
+							registrarVinculoTurno(lc.TurnID, evDup.Ferramenta, evDup.Subferramenta, evDup.Projeto, evDup.Ref, evDup.Ciclo, evDup.Fase, evDup.Papel, evDup.PapelImplicito, evDup.Modelo, evDup.Esforco, evDup.Familia, evDup.InicioEm)
 						} else if *evDup.ChaveTurno != novoCT {
 							return central.LoteConsumo{}, &output.Error{
 								Code:     central.CodigoConflitoConsumo,
@@ -697,7 +714,7 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao, papelPadraoExplicito 
 			if lc.TurnID != "" {
 				ct := HashTextoOpaco("turno", lc.TurnID)
 				chaveTurnoPtr = &ct
-				registrarVinculoTurno(lc.TurnID, ferr, subf, proj, ref, ciclo, fase, papel, modelo, esforco, familia, iniPtr)
+				registrarVinculoTurno(lc.TurnID, ferr, subf, proj, ref, ciclo, fase, papel, !papelExplicitoCall, modelo, esforco, familia, iniPtr)
 			}
 			ev := central.EventoConsumoFerramenta{
 				Projeto:           proj,
@@ -966,10 +983,12 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao, papelPadraoExplicito 
 				}
 				metaAtiva = st.finalMeta
 				if st.finalMeta.chars != nil {
-					if len(st.frags) > 0 && st.temChars && *st.finalMeta.chars != st.charsAcum {
+					// P6/B3: um arquivo pode trazer apenas parte dos fragmentos locais + o total final global;
+					// só há conflito local se os fragmentos já excederem o total final informado.
+					if len(st.frags) > 0 && st.temChars && *st.finalMeta.chars < st.charsAcum {
 						return central.LoteConsumo{}, &output.Error{
 							Code:     central.CodigoConflitoConsumo,
-							Cause:    "conflito ao reimportar resultado final: chars_resposta diverge da soma dos fragmentos",
+							Cause:    "conflito ao reimportar resultado final: soma dos fragmentos excede chars_resposta final",
 							Recovery: "verifique a consistência entre fragmentos e entrega final",
 							Exit:     output.ExitConflict,
 						}
@@ -1133,32 +1152,43 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao, papelPadraoExplicito 
 				}
 			}
 
+			jManTurn := opts.Manifesto.resolver(tsPtr)
+			papelTurnExplicito := lc.Papel != "" || (jManTurn != nil && jManTurn.Papel != "") || papelPadraoExplicito
+			cacheInc := false
+			cacheIncImplicito := true
+			if lc.CacheIncluido != nil {
+				cacheInc = *lc.CacheIncluido
+				cacheIncImplicito = false
+			}
 			novoTr := central.EventoConsumoTurno{
-				Projeto:            proj,
-				Ref:                ref,
-				Ciclo:              ciclo,
-				SessaoHash:         sessHash,
-				ChaveTurno:         chaveTurno,
-				Harness:            hEv,
-				Fase:               fase,
-				Papel:              papel,
-				EscopoTurno:        escopo,
-				Modelo:             modelo,
-				Esforco:            esforco,
-				Familia:            familia,
-				OcorridoEm:         tsPtr,
-				TemUsage:           temUsage,
-				ModoTokens:         modoTok,
-				ModoImplicito:      !modoExplicito,
-				CacheIncluido:      lc.CacheIncluido,
-				TokensEntrada:      inP,
-				TokensSaida:        outP,
-				TokensCacheLeitura: clP,
-				TokensCacheEscrita: ceP,
-				AcumEntrada:        acumIn,
-				AcumSaida:          acumOut,
-				AcumCacheLeitura:   acumCL,
-				AcumCacheEscrita:   acumCE,
+				Projeto:                proj,
+				Ref:                    ref,
+				Ciclo:                  ciclo,
+				SessaoHash:             sessHash,
+				ChaveTurno:             chaveTurno,
+				Harness:                hEv,
+				Fase:                   fase,
+				Papel:                  papel,
+				PapelImplicito:         !papelTurnExplicito,
+				EscopoTurno:            escopo,
+				Modelo:                 modelo,
+				Esforco:                esforco,
+				Familia:                familia,
+				OcorridoEm:             tsPtr,
+				OcorridoEmInferido:     tsPtr == nil,
+				TemUsage:               temUsage,
+				ModoTokens:             modoTok,
+				ModoImplicito:          !modoExplicito,
+				CacheIncluido:          cacheInc,
+				CacheIncluidoImplicito: cacheIncImplicito,
+				TokensEntrada:          inP,
+				TokensSaida:            outP,
+				TokensCacheLeitura:     clP,
+				TokensCacheEscrita:     ceP,
+				AcumEntrada:            acumIn,
+				AcumSaida:              acumOut,
+				AcumCacheLeitura:       acumCL,
+				AcumCacheEscrita:       acumCE,
 			}
 
 			if idxDup, dup := turnosIdx[tk]; dup {
@@ -1268,23 +1298,27 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao, papelPadraoExplicito 
 				}
 			}
 			lote.Turnos = append(lote.Turnos, central.EventoConsumoTurno{
-				Projeto:       proj,
-				Ref:           ref,
-				Ciclo:         ciclo,
-				SessaoHash:    it.sessaoHash,
-				ChaveTurno:    HashTextoOpaco("turno", it.turnID),
-				Harness:       it.harness,
-				Fase:          it.fase,
-				Papel:         it.papel,
-				EscopoTurno:   escopo,
-				Ferramenta:    ferrUnica,
-				Subferramenta: subfUnica,
-				Modelo:        it.modelo,
-				Esforco:       it.esforco,
-				Familia:       it.familia,
-				OcorridoEm:    it.ocorridoEm,
-				TemUsage:      false,
-				ModoTokens:    "delta",
+				Projeto:                proj,
+				Ref:                    ref,
+				Ciclo:                  ciclo,
+				SessaoHash:             it.sessaoHash,
+				ChaveTurno:             HashTextoOpaco("turno", it.turnID),
+				Harness:                it.harness,
+				Fase:                   it.fase,
+				Papel:                  it.papel,
+				PapelImplicito:         it.papelImplicito,
+				EscopoTurno:            escopo,
+				Ferramenta:             ferrUnica,
+				Subferramenta:          subfUnica,
+				Modelo:                 it.modelo,
+				Esforco:                it.esforco,
+				Familia:                it.familia,
+				OcorridoEm:             it.ocorridoEm,
+				OcorridoEmInferido:     true,
+				TemUsage:               false,
+				ModoTokens:             "delta",
+				ModoImplicito:          true,
+				CacheIncluidoImplicito: true,
 			})
 		}
 	}
@@ -1424,8 +1458,10 @@ func validarLinhaClaude(b []byte, numLinha int) (linhaClaude, []blocoClaude, boo
 						}
 					}
 				case "text":
+					// P9/S4: exige estritamente tipo JSON string (recusa null, número, objeto, lista, booleano ou ausente; aceita "").
+					rawTxt := strings.TrimSpace(string(bl.Text))
 					var txt string
-					if len(bl.Text) == 0 || json.Unmarshal(bl.Text, &txt) != nil {
+					if len(rawTxt) == 0 || rawTxt[0] != '"' || json.Unmarshal(bl.Text, &txt) != nil {
 						return lc, nil, false, &output.Error{
 							Code:     "formato_desconhecido",
 							Cause:    fmt.Sprintf("linha %d do formato claude contém bloco text com campo text inválido", numLinha),

@@ -213,9 +213,10 @@ func normalizarBinario(raw string) string {
 }
 
 // binariosShortHAjuda é o catálogo fechado de binários em que a opção curta -h significa ajuda (P8/S3).
-// Binários onde -h tem outro sentido ou não imprime ajuda (ex.: grep -h = --no-filename,
-// diff -h = opção histórica no-op, cat -h = inválida, ls/df/du -h = --human-readable,
-// ssh/psql/mysql -h = host) NÃO entram neste catálogo.
+// Semântica suportada: convenção POSIX/GNU coreutils (onde --help é ajuda universal; grep -h = --no-filename,
+// diff -h = no-op histórico, ls/df/du -h = --human-readable, ssh/psql/mysql -h = host, e GNU cat não aceita -h).
+// Nota: ambientes com uutils coreutils (ex.: Ubuntu 25.x /usr/bin/cat 0.10.0) aceitam cat -h como ajuda,
+// mas a classificação sintética portátil mantém apenas --help para cat.
 var binariosShortHAjuda = map[string]bool{
 	"orq": true, "herdr": true, "taiga": true, "gh": true, "glab": true,
 	"git": true, "go": true, "rg": true, "docker": true, "kubectl": true,
@@ -234,19 +235,13 @@ var binariosSemAjuda = map[string]bool{
 	"echo": true, "printf": true, "true": true, "false": true, "sleep": true, "test": true, "[": true,
 }
 
-// flagsComValorPorBinario lista opções que consomem o token seguinte como valor (P8/S3),
-// impedindo que valores literais como "git commit -m --help" sejam classificados como consulta de ajuda.
+// flagsComValorPorBinario lista opções globais por binário que consomem o token seguinte como valor (P8/S3).
 var flagsComValorPorBinario = map[string]map[string]bool{
-	"grep": {"-e": true, "-f": true, "--regexp": true, "--file": true, "-m": true, "-A": true, "-B": true, "-C": true},
-	"rg":   {"-e": true, "-f": true, "--regexp": true, "--file": true, "-m": true, "-A": true, "-B": true, "-C": true, "-g": true, "--glob": true, "-t": true, "--type": true, "-T": true, "--type-not": true},
-	"sed":  {"-e": true, "-f": true, "--expression": true, "--file": true},
-	"awk":  {"-f": true, "-F": true, "-v": true},
-	"git": {
-		"-m": true, "--message": true, "-F": true, "--file": true,
-		"-C": true, "-c": true, "--git-dir": true, "--work-tree": true,
-		"--author": true, "--date": true, "-b": true, "-B": true,
-		"-S": true, "-G": true, "-L": true, "-o": true, "--output": true,
-	},
+	"grep":    {"-e": true, "-f": true, "--regexp": true, "--file": true, "-m": true, "-A": true, "-B": true, "-C": true},
+	"rg":      {"-e": true, "-f": true, "--regexp": true, "--file": true, "-m": true, "-A": true, "-B": true, "-C": true, "-g": true, "--glob": true, "-t": true, "--type": true, "-T": true, "--type-not": true},
+	"sed":     {"-e": true, "-f": true, "--expression": true, "--file": true},
+	"awk":     {"-f": true, "-F": true, "-v": true},
+	"git":     {"-C": true, "-c": true, "--git-dir": true, "--work-tree": true, "--namespace": true},
 	"orq":     {"-m": true, "--message": true, "--titulo": true, "--nome": true, "-f": true, "--file": true, "-o": true, "--output": true},
 	"herdr":   {"-m": true, "--message": true, "--title": true, "-o": true, "--output": true},
 	"taiga":   {"-m": true, "--message": true, "--title": true, "--body": true, "-f": true, "--file": true},
@@ -254,6 +249,21 @@ var flagsComValorPorBinario = map[string]map[string]bool{
 	"glab":    {"-m": true, "--message": true, "-t": true, "--title": true, "-d": true, "--description": true},
 	"docker":  {"-f": true, "--file": true, "-e": true, "--env": true, "-v": true, "--volume": true, "-p": true, "--publish": true, "--name": true, "-l": true, "--label": true},
 	"kubectl": {"-f": true, "--filename": true, "-n": true, "--namespace": true, "-l": true, "--selector": true, "-o": true, "--output": true},
+}
+
+// flagsComValorPorSubcomando lista opções que consomem valor apenas em subcomandos específicos (P8/S3).
+// Ex.: em "git commit -m --help", -m consome a mensagem; em "git log -m -h", -m é booleano (diff-merges) e -h pede ajuda.
+var flagsComValorPorSubcomando = map[string]map[string]map[string]bool{
+	"git": {
+		"commit":   {"-m": true, "--message": true, "-F": true, "--file": true, "--author": true, "--date": true, "-c": true, "-C": true},
+		"tag":      {"-m": true, "--message": true, "-F": true, "--file": true},
+		"merge":    {"-m": true, "--message": true, "-F": true, "--file": true},
+		"notes":    {"-m": true, "--message": true, "-F": true, "--file": true},
+		"stash":    {"-m": true, "--message": true},
+		"checkout": {"-b": true, "-B": true},
+		"switch":   {"-c": true, "-C": true},
+		"log":      {"-n": true, "--max-count": true, "--author": true, "--grep": true, "-S": true, "-G": true, "-L": true, "--format": true, "--pretty": true},
+	},
 }
 
 func detectarAjudaTokens(toks []string) bool {
@@ -269,7 +279,10 @@ func detectarAjudaTokens(toks []string) bool {
 	}
 	aceitaShortH := binariosShortHAjuda[base]
 	aceitaSubHelp := binariosSubcomandoHelp[base]
-	flagsValor := flagsComValorPorBinario[base]
+	flagsValorGlob := flagsComValorPorBinario[base]
+	subMap := flagsComValorPorSubcomando[base]
+	var subcmd string
+	var flagsValorSub map[string]bool
 	pularProximo := false
 	for i := 1; i < len(toks); i++ {
 		t := toks[i]
@@ -280,7 +293,11 @@ func detectarAjudaTokens(toks []string) bool {
 		if t == "--" {
 			break
 		}
-		if flagsValor != nil && flagsValor[t] {
+		if flagsValorGlob != nil && flagsValorGlob[t] {
+			pularProximo = true
+			continue
+		}
+		if flagsValorSub != nil && flagsValorSub[t] {
 			pularProximo = true
 			continue
 		}
@@ -292,6 +309,10 @@ func detectarAjudaTokens(toks []string) bool {
 		}
 		if aceitaSubHelp && i == 1 && t == "help" {
 			return true
+		}
+		if subcmd == "" && subMap != nil && !strings.HasPrefix(t, "-") {
+			subcmd = strings.ToLower(t)
+			flagsValorSub = subMap[subcmd]
 		}
 	}
 	return false
