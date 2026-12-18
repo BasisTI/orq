@@ -190,3 +190,106 @@ func TestSpecsParaLer(t *testing.T) {
 		t.Fatalf("l = %+v", l)
 	}
 }
+
+func TestSpecsParaLerElegibilidade(t *testing.T) {
+	ctx := context.Background()
+	s, co := ambienteSpec(t)
+	u := refs.US{Projeto: "proj", Ref: 59}
+	mrSpec2 := "https://gitlab.basis.com.br/basis/orq/-/merge_requests/22"
+	mrCod1 := "https://github.com/BasisTI/orq/pull/101"
+	mrCod2 := "https://github.com/BasisTI/orq/pull/102"
+
+	if _, err := s.RegistrarSpec(ctx, &co, us(t, "59"), "docs/specs/x/tg-59-y", mrSpec, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.GravarVersaoSpec(ctx, u, "docs/specs/x/tg-59-y", mrSpec, "cab1", true, arquivosCache("v1")); err != nil {
+		t.Fatal(err)
+	}
+
+	// MR da spec fechada sem merge: sai da fila, mas a versão guardada permanece intacta.
+	if err := s.GravarMR(ctx, mrSpec, ValorMR{Estado: "fechada"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ls, err := s.SpecsParaLer(ctx); err != nil || len(ls) != 0 {
+		t.Fatalf("MR fechada devia sair da fila: %+v, %v", ls, err)
+	}
+	if sc, err := s.LerSpecCache(ctx, u, ""); err != nil || sc.Versao == nil || sc.Versao.SHA != "cab1" {
+		t.Fatalf("MR fechada não pode apagar versão guardada: %+v, %v", sc, err)
+	}
+
+	// Reabertura confirmada: volta para a fila.
+	if err := s.GravarMR(ctx, mrSpec, ValorMR{Estado: "aberta"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ls, err := s.SpecsParaLer(ctx); err != nil || len(ls) != 1 {
+		t.Fatalf("MR reaberta devia voltar à fila: %+v, %v", ls, err)
+	}
+
+	// MR da spec substituída (histórico com duas MRs de spec): a MR antiga mesclada não conta como código.
+	if _, err := s.RegistrarSpec(ctx, &co, us(t, "59"), "docs/specs/x/tg-59-v2", mrSpec2, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.GravarVersaoSpec(ctx, u, "docs/specs/x/tg-59-v2", mrSpec2, "cab2", true, arquivosCache("v2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.GravarMR(ctx, mrSpec, ValorMR{Estado: "mesclada"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.GravarMR(ctx, mrSpec2, ValorMR{Estado: "mesclada"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	ls, err := s.SpecsParaLer(ctx)
+	if err != nil || len(ls) != 1 || !ls[0].Mesclada {
+		t.Fatalf("MR da spec mesclada (mesmo com spec anterior mesclada) segue na fila: %+v, %v", ls, err)
+	}
+
+	// Duas MRs de código abertas: segue na fila.
+	if _, _, err := s.AdicionarMR(ctx, &co, us(t, "59"), mrCod1); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AdicionarMR(ctx, &co, us(t, "59"), mrCod2); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.GravarMR(ctx, mrCod1, ValorMR{Estado: "aberta"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.GravarMR(ctx, mrCod2, ValorMR{Estado: "pronta"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ls, err := s.SpecsParaLer(ctx); err != nil || len(ls) != 1 {
+		t.Fatalf("MRs de código ainda abertas: devia seguir na fila: %+v, %v", ls, err)
+	}
+
+	// Primeira de duas MRs de código mesclada: congela a spec sem apagar versões.
+	if err := s.GravarMR(ctx, mrCod1, ValorMR{Estado: "mesclada"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ls, err := s.SpecsParaLer(ctx); err != nil || len(ls) != 0 {
+		t.Fatalf("código mesclado devia sair da fila: %+v, %v", ls, err)
+	}
+	if sc, err := s.LerSpecCache(ctx, u, ""); err != nil || sc.Versao == nil || sc.Versao.SHA != "cab2" {
+		t.Fatalf("código mesclado não pode apagar versão guardada: %+v, %v", sc, err)
+	}
+}
+
+func TestSpecsParaLerFallbackCacheMRFechada(t *testing.T) {
+	ctx := context.Background()
+	s, co := ambienteSpec(t)
+	if _, err := s.RegistrarSpec(ctx, &co, us(t, "59"), "docs/specs/x/tg-59-y", mrSpec, false); err != nil {
+		t.Fatal(err)
+	}
+	// Simula estado conhecido apenas na tabela cache (mr.estado ainda nulo).
+	if err := s.GravarCache(ctx, FonteMR, mrSpec, ValorMR{Estado: "fechada"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ls, err := s.SpecsParaLer(ctx); err != nil || len(ls) != 0 {
+		t.Fatalf("fechada no cache de MR devia excluir da fila: %+v, %v", ls, err)
+	}
+	// Quando apenas o cache de MR conhece o merge, SpecsParaLer propaga Mesclada=true.
+	if err := s.GravarCache(ctx, FonteMR, mrSpec, ValorMR{Estado: "mesclada"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ls, err := s.SpecsParaLer(ctx); err != nil || len(ls) != 1 || !ls[0].Mesclada {
+		t.Fatalf("mesclada no cache de MR devia propagar Mesclada=true: %+v, %v", ls, err)
+	}
+}

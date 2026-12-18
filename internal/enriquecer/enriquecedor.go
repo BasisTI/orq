@@ -32,6 +32,8 @@ type Enriquecedor struct {
 	TTL map[string]time.Duration
 	// Suspensao é a pausa depois de erro de autenticação; zero usa SuspensaoPadrao.
 	Suspensao time.Duration
+
+	cacheMR cacheDetalheMR
 }
 
 // Opcoes de uma atualização. Fontes vazio quer dizer todas.
@@ -265,7 +267,7 @@ func (e *Enriquecedor) atualizarMRs(ctx context.Context, snap central.Snapshot, 
 					}
 					cs = append(cs, consultaChave{
 						chave: url, ferramenta: ferramenta,
-						consultar: func() (any, error) { return e.F.ConsultarMR(ctx, url) },
+						consultar: func() (any, error) { return e.consultarMR(ctx, url, forcar) },
 						gravar: func(v any, erro *central.Erro) error {
 							vm, _ := v.(central.ValorMR)
 							return e.St.GravarMR(ctx, url, vm, erro)
