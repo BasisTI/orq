@@ -49,7 +49,7 @@ Para validação determinística do extrator, da agregação e do comparador (se
 
 1. `cenario-despacho-v1` (`testdata/cenario_despacho.jsonl`): despacho inicial com chamada agrupada, script auxiliar com filhos confirmados e leitura repetida sem mudança.
 2. `cenario-revisao-v1` (`testdata/cenario_revisao.jsonl`): rodada de revisão com consulta de ajuda, erro de uso real, teste falho citando `"unknown flag"` (não classificado como erro de uso) e truncamento Unicode.
-3. `cenario-espera-v1` (`testdata/cenario_espera.jsonl`): espera explícita (`sleep`), sobreposição com atividade e duas esperas curtas disjuntas de 600 ms (somando 1.200 ms em precisão nativa).
+3. `cenario-espera-v1` (`testdata/cenario_espera.jsonl`): duas esperas explícitas disjuntas (`sleep`) de 600 ms (1.200 ms brutos em precisão nativa), uma atividade disjunta de 400 ms e uma segunda atividade de 400 ms sobrepondo 200 ms da segunda espera (800 ms ocupados, 200 ms sobrepostos e 1.000 ms líquidos).
 
 ## 5. Regras de comparação e inconclusividade
 

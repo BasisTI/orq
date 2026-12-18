@@ -25,15 +25,47 @@ var (
 	EsforcosConsumo    = []string{"low", "medium", "high", "max", "none", "outro"}
 	FamiliasConsumo    = []string{"claude", "gpt", "gemini", "deepseek", "glm", "kimi", "outro"}
 	EscoposTurno       = []string{"unico", "compartilhado"}
+	ModosTokensConsumo = []string{"delta", "acumulado"}
 )
 
-var subferramentasPermitidas = map[string]bool{
+// ModelosConsumoPermitidos é o catálogo fechado de identificadores de modelo aceitos na telemetria
+// de consumo (B2). Modelos desconhecidos ou com sufixos livres devem ser mapeados para "outro".
+var ModelosConsumoPermitidos = map[string]bool{
+	"claude-fable-5-2":     true,
+	"claude-sonnet-4-5":    true,
+	"claude-opus-4-5":      true,
+	"claude-haiku-4-5":     true,
+	"claude-3-7-sonnet":    true,
+	"claude-3-5-sonnet":    true,
+	"gpt-6.3-astra":        true,
+	"gpt-6.1-sol":          true,
+	"gpt-5.5":              true,
+	"gpt-5":                true,
+	"gpt-5-codex":          true,
+	"gpt-4.1":              true,
+	"gpt-4o":               true,
+	"gemini-4-neon":        true,
+	"gemini-4-neon-medium": true,
+	"gemini-3-pro":         true,
+	"gemini-2.5-pro":       true,
+	"gemini-2.5-flash":     true,
+	"deepseek-r1":          true,
+	"deepseek-v3":          true,
+	"glm-5":                true,
+	"kimi-k2":              true,
+	"outro":                true,
+}
+
+// SubferramentasConsumoPermitidas é o catálogo fechado de subferramentas (B2):
+// nenhum basename de script ou nome livre de servidor MCP é persistido.
+var SubferramentasConsumoPermitidas = map[string]bool{
 	"orq": true, "herdr": true, "taiga": true, "gh": true, "glab": true,
 	"git": true, "go": true, "npm": true, "node": true, "python": true,
 	"docker": true, "kubectl": true, "sleep": true, "grep": true, "rg": true,
 	"find": true, "cat": true, "ls": true, "sed": true, "awk": true,
 	"jq": true, "curl": true, "diff": true, "mv": true, "cp": true,
-	"rm": true, "mkdir": true, "bash": true, "sh": true, "outro": true,
+	"rm": true, "mkdir": true, "bash": true, "sh": true,
+	"script": true, "mcp": true, "outro": true,
 }
 
 const (
@@ -41,14 +73,16 @@ const (
 	LimiteEventosPorLoteConsumo = 2000
 	LimiteTurnosPorLoteConsumo  = 2000
 
+	// formatoInstanteFixo garante ordenação lexicográfica idêntica à cronológica (B6).
+	formatoInstanteFixo = "2006-01-02T15:04:05.000000000Z"
+
 	CodigoConflitoConsumo        = "conflito_consumo"
 	CodigoVinculoUSNaoComprovado = "vinculo_us_nao_comprovado"
 )
 
 var (
-	hashHex64Re     = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	slugControlado  = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,47}$`)
-	modeloConsumoRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{1,79}$`)
+	hashHex64Re    = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	slugControlado = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,47}$`)
 )
 
 // EventoConsumoFerramenta representa metadados sanitizados de uma invocação de ferramenta ou chamada interna de script.
@@ -83,6 +117,7 @@ type EventoConsumoFerramenta struct {
 	LeituraRepetidaSemMudanca bool    `json:"leitura_repetida_sem_mudanca"`
 	IdentidadeAmbigua         bool    `json:"identidade_ambigua"`
 	FilhoOrfao                bool    `json:"filho_orfao"`
+	ResultadoIsolado          bool    `json:"resultado_isolado,omitempty"`
 	CharsResposta             *int64  `json:"chars_resposta,omitempty"`
 }
 
@@ -97,16 +132,23 @@ type EventoConsumoTurno struct {
 	Fase               string  `json:"fase"`
 	Papel              string  `json:"papel"`
 	EscopoTurno        string  `json:"escopo_turno"`
+	Ferramenta         *string `json:"ferramenta,omitempty"`
+	Subferramenta      *string `json:"subferramenta,omitempty"`
 	Modelo             *string `json:"modelo,omitempty"`
 	Esforco            *string `json:"esforco,omitempty"`
 	Familia            *string `json:"familia,omitempty"`
 	OcorridoEm         *string `json:"ocorrido_em,omitempty"`
 	TemUsage           bool    `json:"tem_usage"`
+	ModoTokens         string  `json:"modo_tokens,omitempty"` // "delta" (padrão) ou "acumulado"
 	CacheIncluido      bool    `json:"cache_incluido"`
 	TokensEntrada      *int64  `json:"tokens_entrada,omitempty"`
 	TokensSaida        *int64  `json:"tokens_saida,omitempty"`
 	TokensCacheLeitura *int64  `json:"tokens_cache_leitura,omitempty"`
 	TokensCacheEscrita *int64  `json:"tokens_cache_escrita,omitempty"`
+	AcumEntrada        *int64  `json:"acum_entrada,omitempty"`
+	AcumSaida          *int64  `json:"acum_saida,omitempty"`
+	AcumCacheLeitura   *int64  `json:"acum_cache_leitura,omitempty"`
+	AcumCacheEscrita   *int64  `json:"acum_cache_escrita,omitempty"`
 }
 
 // LoteConsumo é o payload enviado por orq consumo importar para RegistrarConsumo.
@@ -301,7 +343,7 @@ type ComparacaoConsumo struct {
 	Indicadores             []IndicadorComparado `json:"indicadores"`
 }
 
-// --- Validação estrita de privacidade e enums ---
+// --- Validação estrita de privacidade e catálogos fechados (B2) ---
 
 func validarHashOpaco(campo, valor string) error {
 	if !hashHex64Re.MatchString(valor) {
@@ -321,15 +363,8 @@ func validarModeloConsumo(v *string) error {
 	if v == nil {
 		return nil
 	}
-	s := *v
-	if s == "outro" {
-		return nil
-	}
-	if !modeloConsumoRe.MatchString(s) {
-		return uso("modelo inválido", "use um identificador de modelo conhecido ou \"outro\"")
-	}
-	if _, ok := FamiliaDe(s); !ok {
-		return uso("modelo fora do catálogo de famílias conhecidas", "use um id de modelo de família conhecida (claude-, gpt-, gemini-, deepseek-, glm-, kimi-) ou \"outro\"")
+	if !ModelosConsumoPermitidos[*v] {
+		return uso("modelo fora do catálogo fechado", "use um modelo do catálogo conhecido ou \"outro\"")
 	}
 	return nil
 }
@@ -338,17 +373,10 @@ func validarSubferramenta(v *string) error {
 	if v == nil {
 		return nil
 	}
-	s := *v
-	if subferramentasPermitidas[s] {
-		return nil
+	if !SubferramentasConsumoPermitidas[*v] {
+		return uso("subferramenta fora do catálogo fechado", "use uma subferramenta conhecida, \"script\", \"mcp\" ou \"outro\"")
 	}
-	if rest, ok := strings.CutPrefix(s, "script:"); ok && slugControlado.MatchString(rest) {
-		return nil
-	}
-	if rest, ok := strings.CutPrefix(s, "mcp:"); ok && slugControlado.MatchString(rest) {
-		return nil
-	}
-	return uso("subferramenta fora da allowlist", "use uma subferramenta conhecida, script:<slug>, mcp:<slug> ou \"outro\"")
+	return nil
 }
 
 func normalizarInstantePrecisoOpt(campo string, v *string) (*string, error) {
@@ -363,7 +391,7 @@ func normalizarInstantePrecisoOpt(campo string, v *string) (*string, error) {
 	if err != nil {
 		return nil, uso(campo+" inválido", "use data/hora em RFC 3339 (UTC)")
 	}
-	u := t.UTC().Format(time.RFC3339Nano)
+	u := t.UTC().Format(formatoInstanteFixo)
 	return &u, nil
 }
 
@@ -460,7 +488,8 @@ func validarEventoConsumo(e *EventoConsumoFerramenta) error {
 			e.DuracaoMS = &d
 		}
 	}
-	if e.Subferramenta != nil && *e.Subferramenta == "sleep" {
+	// S3: só marca espera explícita automaticamente quando é um comando único de sleep (nunca em grupo misto como "sleep 2 && orq snapshot").
+	if !e.Agrupada && e.ComandosEscritos == 1 && e.Subferramenta != nil && *e.Subferramenta == "sleep" {
 		e.EsperaExplicita = true
 	}
 	return nil
@@ -484,6 +513,18 @@ func validarTurnoConsumo(t *EventoConsumoTurno) error {
 	}
 	if !contem(EscoposTurno, t.EscopoTurno) {
 		return uso("escopo_turno inválido", "use "+strings.Join(EscoposTurno, ", "))
+	}
+	if t.Ferramenta != nil && !contem(FerramentasConsumo, *t.Ferramenta) {
+		return uso("ferramenta inválida no turno", "use "+strings.Join(FerramentasConsumo, ", "))
+	}
+	if err := validarSubferramenta(t.Subferramenta); err != nil {
+		return err
+	}
+	if t.ModoTokens == "" {
+		t.ModoTokens = "delta"
+	}
+	if !contem(ModosTokensConsumo, t.ModoTokens) {
+		return uso("modo_tokens inválido", "use "+strings.Join(ModosTokensConsumo, ", "))
 	}
 	if err := validarModeloConsumo(t.Modelo); err != nil {
 		return err
@@ -523,6 +564,10 @@ func validarTurnoConsumo(t *EventoConsumoTurno) error {
 		"tokens_saida":         t.TokensSaida,
 		"tokens_cache_leitura": t.TokensCacheLeitura,
 		"tokens_cache_escrita": t.TokensCacheEscrita,
+		"acum_entrada":         t.AcumEntrada,
+		"acum_saida":           t.AcumSaida,
+		"acum_cache_leitura":   t.AcumCacheLeitura,
+		"acum_cache_escrita":   t.AcumCacheEscrita,
 	} {
 		if p != nil && *p < 0 {
 			return uso(nome+" negativo", "use 0 ou mais")
@@ -534,9 +579,7 @@ func validarTurnoConsumo(t *EventoConsumoTurno) error {
 	return nil
 }
 
-// comprovarVinculoUSOnda exige vínculo exato entre (ondaID, projeto, ref, ciclo):
-// ou a US está atualmente na ondaID com aquele ciclo, ou existe prova histórica autorizada
-// em telemetria_evento, revisao_rodada, despacho_controle ou retomada_tentativa naquela ondaID.
+// comprovarVinculoUSOnda exige vínculo exato entre (ondaID, projeto, ref, ciclo).
 func comprovarVinculoUSOnda(ctx context.Context, tx *tx, ondaID int64, projeto string, ref int, ciclo *int) (int, error) {
 	var ondaAtual int64
 	var cicloAtual int
@@ -565,7 +608,6 @@ func comprovarVinculoUSOnda(ctx context.Context, tx *tx, ondaID int64, projeto s
 			Exit:     output.ExitConflict,
 		}
 	}
-	// Procura prova histórica exata de (onda_id, projeto, ref, ciclo) na própria onda.
 	c := *ciclo
 	var achou bool
 	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
@@ -591,37 +633,7 @@ func comprovarVinculoUSOnda(ctx context.Context, tx *tx, ondaID int64, projeto s
 	return c, nil
 }
 
-// --- Mesclagem parcial idempotente (Matriz #3) ---
-
-func strPtrEq(a, b *string) bool {
-	if a == nil && b == nil {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	return *a == *b
-}
-
-func intPtrEq(a, b *int) bool {
-	if a == nil && b == nil {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	return *a == *b
-}
-
-func int64PtrEq(a, b *int64) bool {
-	if a == nil && b == nil {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	return *a == *b
-}
+// --- Mesclagem parcial idempotente (Matriz #3 + B4) ---
 
 func conflitoConsumo(campo string) error {
 	return &output.Error{
@@ -684,15 +696,36 @@ func mesclarEventoConsumo(atual, novo EventoConsumoFerramenta) (EventoConsumoFer
 	if atual.Papel != novo.Papel {
 		return atual, false, conflitoConsumo("papel")
 	}
-	if atual.Ferramenta != novo.Ferramenta {
-		return atual, false, conflitoConsumo("ferramenta")
-	}
-	if atual.ComandosEscritos != novo.ComandosEscritos {
-		return atual, false, conflitoConsumo("comandos_escritos")
-	}
-	eraParcial := atual.FimEm == nil || atual.Resultado == "desconhecido"
 	mudou := false
 	res := atual
+
+	// B4: se o novo registro é um tool_result isolado, preserva metadados de chamada já gravados;
+	// se o registro atual era um tool_result isolado e chegou o tool_call completo, completa os campos de chamada.
+	switch {
+	case novo.ResultadoIsolado && !atual.ResultadoIsolado:
+		// Mantém Ferramenta, Subferramenta, ComandosEscritos, Agrupada, CurtoCircuito, EsperaExplicita, ConsultaAjuda de atual.
+		if novo.Ferramenta != "outro" && novo.Ferramenta != atual.Ferramenta {
+			return atual, false, conflitoConsumo("ferramenta")
+		}
+	case atual.ResultadoIsolado && !novo.ResultadoIsolado:
+		res.Ferramenta = novo.Ferramenta
+		res.ComandosEscritos = novo.ComandosEscritos
+		res.Agrupada = novo.Agrupada
+		res.CurtoCircuito = novo.CurtoCircuito
+		res.EsperaExplicita = novo.EsperaExplicita
+		res.ConsultaAjuda = novo.ConsultaAjuda
+		res.ResultadoIsolado = false
+		mudou = true
+	default:
+		if atual.Ferramenta != novo.Ferramenta {
+			return atual, false, conflitoConsumo("ferramenta")
+		}
+		if atual.ComandosEscritos != novo.ComandosEscritos {
+			return atual, false, conflitoConsumo("comandos_escritos")
+		}
+	}
+
+	eraParcial := atual.FimEm == nil || atual.Resultado == "desconhecido"
 	var err error
 	if res.Projeto, err = mesclarStrOpt("projeto", atual.Projeto, novo.Projeto, &mudou); err != nil {
 		return atual, false, err
@@ -749,7 +782,23 @@ func mesclarEventoConsumo(atual, novo EventoConsumoFerramenta) (EventoConsumoFer
 			return atual, false, conflitoConsumo("resultado")
 		}
 	}
-	// Sinais derivados da resposta só podem avançar de false -> true ao completar uma chamada antes parcial.
+
+	// B4: valida e recalcula duração após completar inicio_em + fim_em.
+	if res.InicioEm != nil && res.FimEm != nil {
+		t1, err1 := time.Parse(time.RFC3339Nano, *res.InicioEm)
+		t2, err2 := time.Parse(time.RFC3339Nano, *res.FimEm)
+		if err1 == nil && err2 == nil {
+			if t2.Before(t1) {
+				return atual, false, uso("fim_em anterior a inicio_em ao completar chamada", "verifique os timestamps da invocação")
+			}
+			if res.DuracaoMS == nil {
+				d := t2.Sub(t1).Milliseconds()
+				res.DuracaoMS = &d
+				mudou = true
+			}
+		}
+	}
+
 	completarBool := func(campo string, cur, nw bool) (bool, error) {
 		if cur == nw {
 			return cur, nil
@@ -759,7 +808,6 @@ func mesclarEventoConsumo(atual, novo EventoConsumoFerramenta) (EventoConsumoFer
 			return true, nil
 		}
 		if cur && !nw && novo.FimEm == nil {
-			// Replay parcial mais antigo de uma chamada já completada: mantém o já conhecido.
 			return cur, nil
 		}
 		return cur, conflitoConsumo(campo)
@@ -787,11 +835,18 @@ func mesclarTurnoConsumo(atual, novo EventoConsumoTurno) (EventoConsumoTurno, bo
 	if atual.Papel != novo.Papel {
 		return atual, false, conflitoConsumo("turno.papel")
 	}
-	if atual.EscopoTurno != novo.EscopoTurno {
-		return atual, false, conflitoConsumo("turno.escopo_turno")
-	}
 	mudou := false
 	res := atual
+	if atual.EscopoTurno != novo.EscopoTurno {
+		if atual.EscopoTurno == "unico" && novo.EscopoTurno == "compartilhado" {
+			res.EscopoTurno = "compartilhado"
+			res.Ferramenta = nil
+			res.Subferramenta = nil
+			mudou = true
+		} else {
+			return atual, false, conflitoConsumo("turno.escopo_turno")
+		}
+	}
 	var err error
 	if res.Projeto, err = mesclarStrOpt("turno.projeto", atual.Projeto, novo.Projeto, &mudou); err != nil {
 		return atual, false, err
@@ -801,6 +856,14 @@ func mesclarTurnoConsumo(atual, novo EventoConsumoTurno) (EventoConsumoTurno, bo
 	}
 	if res.Ciclo, err = mesclarIntOpt("turno.ciclo", atual.Ciclo, novo.Ciclo, &mudou); err != nil {
 		return atual, false, err
+	}
+	if res.EscopoTurno == "unico" {
+		if res.Ferramenta, err = mesclarStrOpt("turno.ferramenta", atual.Ferramenta, novo.Ferramenta, &mudou); err != nil {
+			return atual, false, err
+		}
+		if res.Subferramenta, err = mesclarStrOpt("turno.subferramenta", atual.Subferramenta, novo.Subferramenta, &mudou); err != nil {
+			return atual, false, err
+		}
 	}
 	if res.Modelo, err = mesclarStrOpt("turno.modelo", atual.Modelo, novo.Modelo, &mudou); err != nil {
 		return atual, false, err
@@ -879,7 +942,8 @@ func (s *Store) RegistrarConsumo(ctx context.Context, coord *Coordenador, ondaID
 			return err
 		}
 		var coordOnda string
-		if err := tx.QueryRowContext(ctx, `SELECT coordenador FROM onda WHERE id = ?`, ondaID).Scan(&coordOnda); err != nil {
+		var donoOnda *string
+		if err := tx.QueryRowContext(ctx, `SELECT coordenador, dono_id FROM onda WHERE id = ?`, ondaID).Scan(&coordOnda, &donoOnda); err != nil {
 			return err
 		}
 		agora := s.agora()
@@ -906,7 +970,7 @@ func (s *Store) RegistrarConsumo(ctx context.Context, coord *Coordenador, ondaID
 			}
 		}
 
-		// 2. Verifica filhos de script contra pais já presentes no lote ou no banco.
+		// 2. Verifica filhos de script contra pais presentes no lote inteiro (S2) ou no banco.
 		chavesLote := map[string]bool{}
 		for _, e := range lote.Eventos {
 			if e.Origem == "coordenador" {
@@ -919,16 +983,33 @@ func (s *Store) RegistrarConsumo(ctx context.Context, coord *Coordenador, ondaID
 			if e.Origem == "script_interno" {
 				if e.PaiChave == nil {
 					e.FilhoOrfao = true
-				} else if !chavesLote[e.SessaoHash+":"+*e.PaiChave] {
+				} else if chavesLote[e.SessaoHash+":"+*e.PaiChave] {
+					e.FilhoOrfao = false
+				} else {
 					var temPai bool
 					if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM consumo_ferramenta WHERE onda_id = ? AND sessao_hash = ? AND chave_evento = ? AND origem = 'coordenador')`,
 						ondaID, e.SessaoHash, *e.PaiChave).Scan(&temPai); err != nil {
 						return err
 					}
-					if !temPai {
-						e.FilhoOrfao = true
-					}
+					e.FilhoOrfao = !temPai
 				}
+			}
+
+			// B5: impede reimportação da mesma (sessao_hash, chave_evento) em outra onda do mesmo dono.
+			var outraOnda int64
+			errDupOnda := tx.QueryRowContext(ctx, `SELECT c.onda_id FROM consumo_ferramenta c JOIN onda o ON o.id = c.onda_id
+				WHERE c.sessao_hash = ? AND c.chave_evento = ? AND c.onda_id <> ? AND o.dono_id IS NOT DISTINCT FROM ? LIMIT 1`,
+				e.SessaoHash, e.ChaveEvento, ondaID, donoOnda).Scan(&outraOnda)
+			if errDupOnda == nil {
+				return &output.Error{
+					Code:     CodigoConflitoConsumo,
+					Cause:    fmt.Sprintf("evento de consumo já registrado na onda #%d; reatribuição para a onda #%d recusada", outraOnda, ondaID),
+					Recovery: "reimporte na onda original para preservar a identidade única do evento",
+					Exit:     output.ExitConflict,
+				}
+			}
+			if !semLinha(errDupOnda) {
+				return errDupOnda
 			}
 
 			existente, idExistente, achou, err := lerEventoConsumoPorChave(ctx, tx, ondaID, e.SessaoHash, e.ChaveEvento)
@@ -941,16 +1022,24 @@ func (s *Store) RegistrarConsumo(ctx context.Context, coord *Coordenador, ondaID
 					 harness, origem, fase, papel, modelo, esforco, familia, ferramenta, subferramenta,
 					 inicio_em, fim_em, duracao_ms, resultado, comandos_escritos, agrupada, curto_circuito,
 					 espera_explicita, erro_uso, consulta_ajuda, truncamento, leitura_repetida_sem_mudanca,
-					 identidade_ambigua, filho_orfao, chars_resposta, registrado_em, atualizado_em)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					 identidade_ambigua, filho_orfao, resultado_isolado, chars_resposta, registrado_em, atualizado_em)
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 					ondaID, e.Projeto, e.Ref, e.Ciclo, e.Rodada, e.SessaoHash, e.ChaveEvento, e.PaiChave,
 					e.Harness, e.Origem, e.Fase, e.Papel, e.Modelo, e.Esforco, e.Familia, e.Ferramenta, e.Subferramenta,
 					e.InicioEm, e.FimEm, e.DuracaoMS, e.Resultado, e.ComandosEscritos, e.Agrupada, e.CurtoCircuito,
 					e.EsperaExplicita, e.ErroUso, e.ConsultaAjuda, e.Truncamento, e.LeituraRepetidaSemMudanca,
-					e.IdentidadeAmbigua, e.FilhoOrfao, e.CharsResposta, agora, agora); err != nil {
+					e.IdentidadeAmbigua, e.FilhoOrfao, e.ResultadoIsolado, e.CharsResposta, agora, agora); err != nil {
 					return err
 				}
 				res.Inseridos++
+				// S2: se um pai coordenador chegou depois de filhos gravados como órfãos, reconcilia o vínculo.
+				if e.Origem == "coordenador" {
+					if _, err := tx.ExecContext(ctx, `UPDATE consumo_ferramenta SET filho_orfao = FALSE, atualizado_em = ?
+						WHERE onda_id = ? AND sessao_hash = ? AND origem = 'script_interno' AND pai_chave = ? AND filho_orfao = TRUE`,
+						agora, ondaID, e.SessaoHash, e.ChaveEvento); err != nil {
+						return err
+					}
+				}
 				continue
 			}
 			mesclado, mudou, err := mesclarEventoConsumo(existente, e)
@@ -963,36 +1052,108 @@ func (s *Store) RegistrarConsumo(ctx context.Context, coord *Coordenador, ondaID
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE consumo_ferramenta
 				SET projeto = ?, ref = ?, ciclo = ?, rodada = ?, pai_chave = ?, fase = ?,
-				    modelo = ?, esforco = ?, familia = ?, subferramenta = ?,
+				    modelo = ?, esforco = ?, familia = ?, ferramenta = ?, subferramenta = ?,
 				    inicio_em = ?, fim_em = ?, duracao_ms = ?, resultado = ?,
+				    comandos_escritos = ?, agrupada = ?, curto_circuito = ?, espera_explicita = ?, consulta_ajuda = ?,
 				    erro_uso = ?, truncamento = ?, leitura_repetida_sem_mudanca = ?,
-				    filho_orfao = ?, chars_resposta = ?, atualizado_em = ?
+				    filho_orfao = ?, resultado_isolado = ?, chars_resposta = ?, atualizado_em = ?
 				WHERE id = ?`,
 				mesclado.Projeto, mesclado.Ref, mesclado.Ciclo, mesclado.Rodada, mesclado.PaiChave, mesclado.Fase,
-				mesclado.Modelo, mesclado.Esforco, mesclado.Familia, mesclado.Subferramenta,
+				mesclado.Modelo, mesclado.Esforco, mesclado.Familia, mesclado.Ferramenta, mesclado.Subferramenta,
 				mesclado.InicioEm, mesclado.FimEm, mesclado.DuracaoMS, mesclado.Resultado,
+				mesclado.ComandosEscritos, mesclado.Agrupada, mesclado.CurtoCircuito, mesclado.EsperaExplicita, mesclado.ConsultaAjuda,
 				mesclado.ErroUso, mesclado.Truncamento, mesclado.LeituraRepetidaSemMudanca,
-				mesclado.FilhoOrfao, mesclado.CharsResposta, agora, idExistente); err != nil {
+				mesclado.FilhoOrfao, mesclado.ResultadoIsolado, mesclado.CharsResposta, agora, idExistente); err != nil {
 				return err
 			}
 			res.Completados++
 		}
 
-		// 3. Insere/mescla turnos de tokens.
+		// 3. Insere/mescla turnos de tokens (com continuidade de contadores acumulados B9 e unicidade entre ondas B5).
+		type prevAcum struct {
+			in, out, cl, ce *int64
+			ok              bool
+		}
+		ultimoAcumPorSess := map[string]prevAcum{}
+
 		for _, t := range lote.Turnos {
+			var outraOnda int64
+			errDupOnda := tx.QueryRowContext(ctx, `SELECT t.onda_id FROM consumo_turno_tokens t JOIN onda o ON o.id = t.onda_id
+				WHERE t.sessao_hash = ? AND t.chave_turno = ? AND t.onda_id <> ? AND o.dono_id IS NOT DISTINCT FROM ? LIMIT 1`,
+				t.SessaoHash, t.ChaveTurno, ondaID, donoOnda).Scan(&outraOnda)
+			if errDupOnda == nil {
+				return &output.Error{
+					Code:     CodigoConflitoConsumo,
+					Cause:    fmt.Sprintf("turno de tokens já registrado na onda #%d; reatribuição para a onda #%d recusada", outraOnda, ondaID),
+					Recovery: "reimporte na onda original para preservar a identidade única do turno",
+					Exit:     output.ExitConflict,
+				}
+			}
+			if !semLinha(errDupOnda) {
+				return errDupOnda
+			}
+
 			existente, idExistente, achou, err := lerTurnoConsumoPorChave(ctx, tx, ondaID, t.SessaoHash, t.ChaveTurno)
 			if err != nil {
 				return err
 			}
 			if !achou {
+				// B9: continuidade de contadores acumulados entre importações sucessivas da mesma sessão.
+				if t.ModoTokens == "acumulado" && t.TemUsage {
+					pa, loaded := ultimoAcumPorSess[t.SessaoHash]
+					if !loaded {
+						var pIn, pOut, pCL, pCE *int64
+						errPrev := tx.QueryRowContext(ctx, `SELECT acum_entrada, acum_saida, acum_cache_leitura, acum_cache_escrita
+							FROM consumo_turno_tokens
+							WHERE onda_id = ? AND sessao_hash = ? AND modo_tokens = 'acumulado' AND tem_usage = TRUE
+							ORDER BY COALESCE(ocorrido_em, registrado_em) DESC, id DESC LIMIT 1`,
+							ondaID, t.SessaoHash).Scan(&pIn, &pOut, &pCL, &pCE)
+						if errPrev == nil {
+							pa = prevAcum{in: pIn, out: pOut, cl: pCL, ce: pCE, ok: true}
+						} else if !semLinha(errPrev) {
+							return errPrev
+						}
+					}
+					if pa.ok {
+						deltaAcum := func(acumCur, prev *int64) *int64 {
+							if acumCur == nil {
+								return nil
+							}
+							v := *acumCur
+							if prev == nil || v < *prev {
+								return &v // reinício de contador: sem negativo
+							}
+							d := v - *prev
+							return &d
+						}
+						if t.AcumEntrada != nil {
+							t.TokensEntrada = deltaAcum(t.AcumEntrada, pa.in)
+						}
+						if t.AcumSaida != nil {
+							t.TokensSaida = deltaAcum(t.AcumSaida, pa.out)
+						}
+						if t.AcumCacheLeitura != nil {
+							t.TokensCacheLeitura = deltaAcum(t.AcumCacheLeitura, pa.cl)
+						}
+						if t.AcumCacheEscrita != nil {
+							t.TokensCacheEscrita = deltaAcum(t.AcumCacheEscrita, pa.ce)
+						}
+					}
+					ultimoAcumPorSess[t.SessaoHash] = prevAcum{
+						in: t.AcumEntrada, out: t.AcumSaida, cl: t.AcumCacheLeitura, ce: t.AcumCacheEscrita, ok: true,
+					}
+				}
+
 				if _, err := tx.ExecContext(ctx, `INSERT INTO consumo_turno_tokens
 					(onda_id, projeto, ref, ciclo, sessao_hash, chave_turno, harness, fase, papel, escopo_turno,
-					 modelo, esforco, familia, ocorrido_em, tem_usage, cache_incluido,
-					 tokens_entrada, tokens_saida, tokens_cache_leitura, tokens_cache_escrita, registrado_em, atualizado_em)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					 ferramenta, subferramenta, modelo, esforco, familia, ocorrido_em, tem_usage, modo_tokens, cache_incluido,
+					 tokens_entrada, tokens_saida, tokens_cache_leitura, tokens_cache_escrita,
+					 acum_entrada, acum_saida, acum_cache_leitura, acum_cache_escrita, registrado_em, atualizado_em)
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 					ondaID, t.Projeto, t.Ref, t.Ciclo, t.SessaoHash, t.ChaveTurno, t.Harness, t.Fase, t.Papel, t.EscopoTurno,
-					t.Modelo, t.Esforco, t.Familia, t.OcorridoEm, t.TemUsage, t.CacheIncluido,
-					t.TokensEntrada, t.TokensSaida, t.TokensCacheLeitura, t.TokensCacheEscrita, agora, agora); err != nil {
+					t.Ferramenta, t.Subferramenta, t.Modelo, t.Esforco, t.Familia, t.OcorridoEm, t.TemUsage, t.ModoTokens, t.CacheIncluido,
+					t.TokensEntrada, t.TokensSaida, t.TokensCacheLeitura, t.TokensCacheEscrita,
+					t.AcumEntrada, t.AcumSaida, t.AcumCacheLeitura, t.AcumCacheEscrita, agora, agora); err != nil {
 					return err
 				}
 				res.TurnosInseridos++
@@ -1007,12 +1168,14 @@ func (s *Store) RegistrarConsumo(ctx context.Context, coord *Coordenador, ondaID
 				continue
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE consumo_turno_tokens
-				SET projeto = ?, ref = ?, ciclo = ?, fase = ?, modelo = ?, esforco = ?, familia = ?,
+				SET projeto = ?, ref = ?, ciclo = ?, fase = ?, escopo_turno = ?, ferramenta = ?, subferramenta = ?,
+				    modelo = ?, esforco = ?, familia = ?,
 				    ocorrido_em = ?, tem_usage = ?, cache_incluido = ?,
 				    tokens_entrada = ?, tokens_saida = ?, tokens_cache_leitura = ?, tokens_cache_escrita = ?,
 				    atualizado_em = ?
 				WHERE id = ?`,
-				mesclado.Projeto, mesclado.Ref, mesclado.Ciclo, mesclado.Fase, mesclado.Modelo, mesclado.Esforco, mesclado.Familia,
+				mesclado.Projeto, mesclado.Ref, mesclado.Ciclo, mesclado.Fase, mesclado.EscopoTurno, mesclado.Ferramenta, mesclado.Subferramenta,
+				mesclado.Modelo, mesclado.Esforco, mesclado.Familia,
 				mesclado.OcorridoEm, mesclado.TemUsage, mesclado.CacheIncluido,
 				mesclado.TokensEntrada, mesclado.TokensSaida, mesclado.TokensCacheLeitura, mesclado.TokensCacheEscrita,
 				agora, idExistente); err != nil {
@@ -1057,14 +1220,14 @@ func lerEventoConsumoPorChave(ctx context.Context, q querier, ondaID int64, sess
 		harness, origem, fase, papel, modelo, esforco, familia, ferramenta, subferramenta,
 		inicio_em, fim_em, duracao_ms, resultado, comandos_escritos, agrupada, curto_circuito,
 		espera_explicita, erro_uso, consulta_ajuda, truncamento, leitura_repetida_sem_mudanca,
-		identidade_ambigua, filho_orfao, chars_resposta
+		identidade_ambigua, filho_orfao, resultado_isolado, chars_resposta
 		FROM consumo_ferramenta WHERE onda_id = ? AND sessao_hash = ? AND chave_evento = ?`,
 		ondaID, sessaoHash, chave).Scan(
 		&id, &e.Projeto, &e.Ref, &e.Ciclo, &e.Rodada, &e.SessaoHash, &e.ChaveEvento, &e.PaiChave,
 		&e.Harness, &e.Origem, &e.Fase, &e.Papel, &e.Modelo, &e.Esforco, &e.Familia, &e.Ferramenta, &e.Subferramenta,
 		&e.InicioEm, &e.FimEm, &e.DuracaoMS, &e.Resultado, &e.ComandosEscritos, &e.Agrupada, &e.CurtoCircuito,
 		&e.EsperaExplicita, &e.ErroUso, &e.ConsultaAjuda, &e.Truncamento, &e.LeituraRepetidaSemMudanca,
-		&e.IdentidadeAmbigua, &e.FilhoOrfao, &e.CharsResposta)
+		&e.IdentidadeAmbigua, &e.FilhoOrfao, &e.ResultadoIsolado, &e.CharsResposta)
 	if err == sql.ErrNoRows {
 		return EventoConsumoFerramenta{}, 0, false, nil
 	}
@@ -1078,13 +1241,15 @@ func lerTurnoConsumoPorChave(ctx context.Context, q querier, ondaID int64, sessa
 	var id int64
 	var t EventoConsumoTurno
 	err := q.QueryRowContext(ctx, `SELECT id, projeto, ref, ciclo, sessao_hash, chave_turno,
-		harness, fase, papel, escopo_turno, modelo, esforco, familia, ocorrido_em,
-		tem_usage, cache_incluido, tokens_entrada, tokens_saida, tokens_cache_leitura, tokens_cache_escrita
+		harness, fase, papel, escopo_turno, ferramenta, subferramenta, modelo, esforco, familia, ocorrido_em,
+		tem_usage, modo_tokens, cache_incluido, tokens_entrada, tokens_saida, tokens_cache_leitura, tokens_cache_escrita,
+		acum_entrada, acum_saida, acum_cache_leitura, acum_cache_escrita
 		FROM consumo_turno_tokens WHERE onda_id = ? AND sessao_hash = ? AND chave_turno = ?`,
 		ondaID, sessaoHash, chave).Scan(
 		&id, &t.Projeto, &t.Ref, &t.Ciclo, &t.SessaoHash, &t.ChaveTurno,
-		&t.Harness, &t.Fase, &t.Papel, &t.EscopoTurno, &t.Modelo, &t.Esforco, &t.Familia, &t.OcorridoEm,
-		&t.TemUsage, &t.CacheIncluido, &t.TokensEntrada, &t.TokensSaida, &t.TokensCacheLeitura, &t.TokensCacheEscrita)
+		&t.Harness, &t.Fase, &t.Papel, &t.EscopoTurno, &t.Ferramenta, &t.Subferramenta, &t.Modelo, &t.Esforco, &t.Familia, &t.OcorridoEm,
+		&t.TemUsage, &t.ModoTokens, &t.CacheIncluido, &t.TokensEntrada, &t.TokensSaida, &t.TokensCacheLeitura, &t.TokensCacheEscrita,
+		&t.AcumEntrada, &t.AcumSaida, &t.AcumCacheLeitura, &t.AcumCacheEscrita)
 	if err == sql.ErrNoRows {
 		return EventoConsumoTurno{}, 0, false, nil
 	}
@@ -1206,10 +1371,10 @@ func recortarIntervalo(iv intervalo, deT, ateT *time.Time) (intervalo, bool) {
 	if fim.Before(ini) {
 		return intervalo{}, false
 	}
-	if deT != nil && fim.Before(*deT) {
+	if deT != nil && !fim.After(*deT) && fim.Before(*deT) {
 		return intervalo{}, false
 	}
-	if ateT != nil && ini.After(*ateT) {
+	if ateT != nil && !ini.Before(*ateT) {
 		return intervalo{}, false
 	}
 	if deT != nil && ini.Before(*deT) {
@@ -1232,6 +1397,8 @@ func msParaSegOpt(ms *int64) *int64 {
 	return &s
 }
 
+// parseLimitePeriodoConsumo retorna limite em formatoInstanteFixo e time.Time UTC.
+// Para YYYY-MM-DD em --ate, devolve o início do dia seguinte (exclusivo) para manter janela semiaberta [de, ate).
 func parseLimitePeriodoConsumo(nome, s string, fimDoDia bool) (string, *time.Time, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -1239,14 +1406,14 @@ func parseLimitePeriodoConsumo(nome, s string, fimDoDia bool) (string, *time.Tim
 	}
 	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
 		u := t.UTC()
-		return u.Format(time.RFC3339Nano), &u, nil
+		return u.Format(formatoInstanteFixo), &u, nil
 	}
 	if t, err := time.Parse("2006-01-02", s); err == nil {
 		if fimDoDia {
-			t = t.Add(24*time.Hour - time.Nanosecond)
+			t = t.Add(24 * time.Hour)
 		}
 		u := t.UTC()
-		return u.Format(time.RFC3339Nano), &u, nil
+		return u.Format(formatoInstanteFixo), &u, nil
 	}
 	return "", nil, uso(fmt.Sprintf("%s %q inválido", nome, s), "use YYYY-MM-DD ou RFC 3339 UTC")
 }
@@ -1306,6 +1473,7 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 		projeto, sha, familia string
 		ref, ciclo, rodada    int
 		papel                 string
+		conferido, diverg     bool
 		excecaoFamilia        bool
 	}
 	var controles []ctrlRev
@@ -1325,8 +1493,9 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 			alvoUS = &a
 		}
 		filtroDono, argsDono := condicaoDono(ctx, "o.dono_id")
+		donoRec, restritoRec := recorte(ctx)
 
-		// 1. Eventos de consumo de ferramentas (pré-agregados sem JOIN com achados/revisões).
+		// 1. Eventos de consumo de ferramentas (comparação temporal real via timestamptz B6).
 		var w []string
 		var a []any
 		if f.OndaID != 0 {
@@ -1357,10 +1526,10 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 			w, a = append(w, "c.subferramenta = ?"), append(a, f.Subferramenta)
 		}
 		if deStr != "" {
-			w, a = append(w, "COALESCE(c.fim_em, c.inicio_em, c.registrado_em) >= ?"), append(a, deStr)
+			w, a = append(w, "CAST(COALESCE(c.fim_em, c.inicio_em, c.registrado_em) AS timestamptz) >= CAST(? AS timestamptz)"), append(a, deStr)
 		}
 		if ateStr != "" {
-			w, a = append(w, "COALESCE(c.inicio_em, c.fim_em, c.registrado_em) <= ?"), append(a, ateStr)
+			w, a = append(w, "CAST(COALESCE(c.inicio_em, c.fim_em, c.registrado_em) AS timestamptz) < CAST(? AS timestamptz)"), append(a, ateStr)
 		}
 
 		q := `SELECT c.onda_id, o.autorizacao_ate,
@@ -1368,17 +1537,16 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 			c.harness, c.origem, c.fase, c.papel, c.modelo, c.esforco, c.familia, c.ferramenta, c.subferramenta,
 			c.inicio_em, c.fim_em, c.duracao_ms, c.resultado, c.comandos_escritos, c.agrupada, c.curto_circuito,
 			c.espera_explicita, c.erro_uso, c.consulta_ajuda, c.truncamento, c.leitura_repetida_sem_mudanca,
-			c.identidade_ambigua, c.filho_orfao, c.chars_resposta
+			c.identidade_ambigua, c.filho_orfao, c.resultado_isolado, c.chars_resposta
 			FROM consumo_ferramenta c
 			JOIN onda o ON o.id = c.onda_id
 			LEFT JOIN us u ON u.projeto = c.projeto AND u.ref = c.ref
 			LEFT JOIN onda ou ON ou.id = u.onda_id
 			WHERE 1=1` + filtroDono
 		argsQ := append([]any{}, argsDono...)
-		// Quando uma US foi transferida para outro dono, só permite ver a linha vinculada a ela se o usuário também vê a onda atual da US.
-		if dono, restrito := recorte(ctx); restrito {
+		if restritoRec {
 			q += ` AND (c.projeto IS NULL OR ou.dono_id = ?)`
-			argsQ = append(argsQ, dono)
+			argsQ = append(argsQ, donoRec)
 		}
 		if len(w) > 0 {
 			q += " AND " + strings.Join(w, " AND ")
@@ -1397,7 +1565,7 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 				&lc.ev.Harness, &lc.ev.Origem, &lc.ev.Fase, &lc.ev.Papel, &lc.ev.Modelo, &lc.ev.Esforco, &lc.ev.Familia, &lc.ev.Ferramenta, &lc.ev.Subferramenta,
 				&lc.ev.InicioEm, &lc.ev.FimEm, &lc.ev.DuracaoMS, &lc.ev.Resultado, &lc.ev.ComandosEscritos, &lc.ev.Agrupada, &lc.ev.CurtoCircuito,
 				&lc.ev.EsperaExplicita, &lc.ev.ErroUso, &lc.ev.ConsultaAjuda, &lc.ev.Truncamento, &lc.ev.LeituraRepetidaSemMudanca,
-				&lc.ev.IdentidadeAmbigua, &lc.ev.FilhoOrfao, &lc.ev.CharsResposta,
+				&lc.ev.IdentidadeAmbigua, &lc.ev.FilhoOrfao, &lc.ev.ResultadoIsolado, &lc.ev.CharsResposta,
 			); err != nil {
 				rows.Close()
 				return err
@@ -1411,7 +1579,7 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 			return err
 		}
 
-		// 1b. Atividade simultânea do coordenador na mesma onda (para subtrair sobreposição de outras US antes da quebra).
+		// 1b. Atividade simultânea do coordenador na mesma onda — B1: aplica o MESMO recorte de dono atual da US!
 		ondaSet := map[int64]bool{}
 		if f.OndaID != 0 {
 			ondaSet[f.OndaID] = true
@@ -1421,11 +1589,19 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 		}
 		if len(ondaSet) > 0 {
 			for oid := range ondaSet {
-				grows, err := tx.QueryContext(ctx, `SELECT c.inicio_em, c.fim_em
-					FROM consumo_ferramenta c JOIN onda o ON o.id = c.onda_id
+				qGlob := `SELECT c.inicio_em, c.fim_em
+					FROM consumo_ferramenta c
+					JOIN onda o ON o.id = c.onda_id
+					LEFT JOIN us u ON u.projeto = c.projeto AND u.ref = c.ref
+					LEFT JOIN onda ou ON ou.id = u.onda_id
 					WHERE c.onda_id = ? AND c.origem = 'coordenador' AND c.espera_explicita = FALSE
-					  AND c.inicio_em IS NOT NULL AND c.fim_em IS NOT NULL`+filtroDono,
-					append([]any{oid}, argsDono...)...)
+					  AND c.inicio_em IS NOT NULL AND c.fim_em IS NOT NULL` + filtroDono
+				argsGlob := append([]any{oid}, argsDono...)
+				if restritoRec {
+					qGlob += ` AND (c.projeto IS NULL OR ou.dono_id = ?)`
+					argsGlob = append(argsGlob, donoRec)
+				}
+				grows, err := tx.QueryContext(ctx, qGlob, argsGlob...)
 				if err != nil {
 					return err
 				}
@@ -1450,7 +1626,7 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 			}
 		}
 
-		// 2. Turnos de tokens (sem replicar por ferramenta).
+		// 2. Turnos de tokens (B6: timestamptz semiaberto; B8: filtro por ferramenta só inclui turnos unicos daquela ferramenta!).
 		var wt []string
 		var at []any
 		if f.OndaID != 0 {
@@ -1474,24 +1650,32 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 		if f.Familia != "" {
 			wt, at = append(wt, "t.familia = ?"), append(at, strings.ToLower(f.Familia))
 		}
+		if f.Ferramenta != "" {
+			wt, at = append(wt, "t.escopo_turno = 'unico' AND t.ferramenta = ?"), append(at, f.Ferramenta)
+		}
+		if f.Subferramenta != "" {
+			wt, at = append(wt, "t.escopo_turno = 'unico' AND t.subferramenta = ?"), append(at, f.Subferramenta)
+		}
 		if deStr != "" {
-			wt, at = append(wt, "COALESCE(t.ocorrido_em, t.registrado_em) >= ?"), append(at, deStr)
+			wt, at = append(wt, "CAST(COALESCE(t.ocorrido_em, t.registrado_em) AS timestamptz) >= CAST(? AS timestamptz)"), append(at, deStr)
 		}
 		if ateStr != "" {
-			wt, at = append(wt, "COALESCE(t.ocorrido_em, t.registrado_em) <= ?"), append(at, ateStr)
+			wt, at = append(wt, "CAST(COALESCE(t.ocorrido_em, t.registrado_em) AS timestamptz) < CAST(? AS timestamptz)"), append(at, ateStr)
 		}
 		qt := `SELECT t.projeto, t.ref, t.ciclo, t.sessao_hash, t.chave_turno,
-			t.harness, t.fase, t.papel, t.escopo_turno, t.modelo, t.esforco, t.familia, t.ocorrido_em,
-			t.tem_usage, t.cache_incluido, t.tokens_entrada, t.tokens_saida, t.tokens_cache_leitura, t.tokens_cache_escrita
+			t.harness, t.fase, t.papel, t.escopo_turno, t.ferramenta, t.subferramenta,
+			t.modelo, t.esforco, t.familia, t.ocorrido_em,
+			t.tem_usage, t.modo_tokens, t.cache_incluido,
+			t.tokens_entrada, t.tokens_saida, t.tokens_cache_leitura, t.tokens_cache_escrita
 			FROM consumo_turno_tokens t
 			JOIN onda o ON o.id = t.onda_id
 			LEFT JOIN us u ON u.projeto = t.projeto AND u.ref = t.ref
 			LEFT JOIN onda ou ON ou.id = u.onda_id
 			WHERE 1=1` + filtroDono
 		argsT := append([]any{}, argsDono...)
-		if dono, restrito := recorte(ctx); restrito {
+		if restritoRec {
 			qt += ` AND (t.projeto IS NULL OR ou.dono_id = ?)`
-			argsT = append(argsT, dono)
+			argsT = append(argsT, donoRec)
 		}
 		if len(wt) > 0 {
 			qt += " AND " + strings.Join(wt, " AND ")
@@ -1506,8 +1690,10 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 			var tr EventoConsumoTurno
 			if err := trows.Scan(
 				&tr.Projeto, &tr.Ref, &tr.Ciclo, &tr.SessaoHash, &tr.ChaveTurno,
-				&tr.Harness, &tr.Fase, &tr.Papel, &tr.EscopoTurno, &tr.Modelo, &tr.Esforco, &tr.Familia, &tr.OcorridoEm,
-				&tr.TemUsage, &tr.CacheIncluido, &tr.TokensEntrada, &tr.TokensSaida, &tr.TokensCacheLeitura, &tr.TokensCacheEscrita,
+				&tr.Harness, &tr.Fase, &tr.Papel, &tr.EscopoTurno, &tr.Ferramenta, &tr.Subferramenta,
+				&tr.Modelo, &tr.Esforco, &tr.Familia, &tr.OcorridoEm,
+				&tr.TemUsage, &tr.ModoTokens, &tr.CacheIncluido,
+				&tr.TokensEntrada, &tr.TokensSaida, &tr.TokensCacheLeitura, &tr.TokensCacheEscrita,
 			); err != nil {
 				trows.Close()
 				return err
@@ -1519,7 +1705,7 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 			return err
 		}
 
-		// 3. Telemetria (#87/#145): carrega sem cortar a janela para parear primeiro por (US, ciclo, rodada, ref) e cortar depois.
+		// 3. Telemetria (#87/#145): pareada por (onda_id, US, ciclo, rodada, referencia) antes de cortar janela (B7).
 		montarFiltroFonte := func(aliasOnda, aliasProj, aliasRef string) (string, []any) {
 			var wf []string
 			var af []any
@@ -1544,7 +1730,7 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 			FROM telemetria_evento t
 			JOIN us u ON u.projeto = t.projeto AND u.ref = t.ref
 			JOIN onda o ON o.id = u.onda_id
-			WHERE 1=1` + filtroDono + cTel + ` ORDER BY t.projeto, t.ref, t.ciclo, COALESCE(t.origem_em, t.observado_em), t.id`
+			WHERE 1=1` + filtroDono + cTel + ` ORDER BY t.onda_id, t.projeto, t.ref, t.ciclo, COALESCE(t.origem_em, t.observado_em), t.id`
 		telRows, err := tx.QueryContext(ctx, qTel, append(append([]any{}, argsDono...), aTel...)...)
 		if err != nil {
 			return err
@@ -1562,7 +1748,7 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 			return err
 		}
 
-		// 4. CI (#143/#144): observa intervalos congelados por us_ciclo e visibilidade atual.
+		// 4. CI (#143/#144).
 		cCI, aCI := montarFiltroFonte("COALESCE(ci.onda_id, a.onda_id, u.onda_id)", "u.projeto", "u.ref")
 		qCI := `SELECT DISTINCT ci.id, ci.us_ciclo,
 			COALESCE(ci.pipeline_criada_em, ci.primeira_observacao_em),
@@ -1609,7 +1795,7 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 			return err
 		}
 
-		// 5. Revisões, achados, retomadas e controles de despacho (#87, #144, #145) — cada um filtrado por visibilidade atual.
+		// 5. Revisões, achados, retomadas e controles de despacho (#87, #144, #145).
 		cRev, aRev := montarFiltroFonte("r.onda_id", "r.projeto", "r.ref")
 		qRev := `SELECT ` + s.colsRevisaoSQL("r.") + `
 			FROM revisao_rodada r JOIN us u ON u.projeto = r.projeto AND u.ref = r.ref JOIN onda o ON o.id = u.onda_id
@@ -1683,7 +1869,7 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 		if s.ultima >= 24 {
 			cCtrl, aCtrl := montarFiltroFonte("dc.onda_id", "dc.projeto", "dc.ref")
 			qCtrl := `SELECT dc.projeto, dc.ref, dc.ciclo, dc.rodada, dc.papel, dc.sha,
-				COALESCE(dc.familia_observada, dc.esperado_familia), dc.excecao_familia
+				COALESCE(dc.familia_observada, ''), dc.conferido, dc.divergencia, dc.excecao_familia
 				FROM despacho_controle dc JOIN us u ON u.projeto = dc.projeto AND u.ref = dc.ref JOIN onda o ON o.id = u.onda_id
 				WHERE 1=1` + filtroDono + cCtrl + ` ORDER BY dc.id`
 			crows, err := tx.QueryContext(ctx, qCtrl, append(append([]any{}, argsDono...), aCtrl...)...)
@@ -1692,7 +1878,7 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 			}
 			for crows.Next() {
 				var c ctrlRev
-				if err := crows.Scan(&c.projeto, &c.ref, &c.ciclo, &c.rodada, &c.papel, &c.sha, &c.familia, &c.excecaoFamilia); err != nil {
+				if err := crows.Scan(&c.projeto, &c.ref, &c.ciclo, &c.rodada, &c.papel, &c.sha, &c.familia, &c.conferido, &c.diverg, &c.excecaoFamilia); err != nil {
 					crows.Close()
 					return err
 				}
@@ -1812,7 +1998,6 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 			continue
 		}
 
-		// Origem == "coordenador"
 		out.Resumo.InvocacoesCoordenador++
 		out.Resumo.ComandosEscritosTotal += ev.ComandosEscritos
 		if ev.Agrupada {
@@ -1896,15 +2081,13 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 		out.Resumo.DuracaoFerramentaP90MS = p.P90S
 	}
 
-	// Pareamento de telemetria por (US, ciclo, rodada, referencia) antes de cortar na janela.
+	// Pareamento de telemetria por (onda_id, US, ciclo, rodada, referencia) antes de cortar janela (B7).
 	telIvs, paresAbertos := parearEsperasTelemetria(telEventos, deT, ateT)
 	ivEspera = append(ivEspera, telIvs...)
 	ivEspera = append(ivEspera, ciIntervalos...)
 	out.Resumo.Lacunas.ParesEsperaEmAberto = paresAbertos
 	out.Resumo.Lacunas.ObservacoesCISemCicloOrigem = obsCISemCiclo
 
-	// Tempo ocupado vs espera pela união de intervalos em precisão nativa.
-	// Subtrai atividade simultânea do coordenador (ivOcupadoGlobal quando presente, somada a ivOcupado).
 	atividadeParaSubtrair := append([]intervalo(nil), ivOcupado...)
 	atividadeParaSubtrair = append(atividadeParaSubtrair, ivOcupadoGlobal...)
 
@@ -1917,7 +2100,6 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 		liquidoIvs := subtrairIntervalos(ivEspera, atividadeParaSubtrair)
 		liqMS := duracaoIntervalosMS(liquidoIvs)
 		if liqMS == nil {
-			// Espera totalmente coberta por atividade vale 0 (distinto de nil/ausente!).
 			z := int64(0)
 			liqMS = &z
 		}
@@ -1987,7 +2169,6 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 		out.Resumo.Tokens.CacheEscrita = &tCacheE
 	}
 
-	// Cobertura percentual.
 	pct := func(num, den int) float64 {
 		if den <= 0 {
 			return 0
@@ -2023,7 +2204,7 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 		}
 	}
 
-	// Qualidade e cobertura de revisão independente por SHA e famílias (Matriz #9).
+	// Qualidade e cobertura de revisão independente por conjunto de SHAs únicos e famílias conferidas (B10).
 	out.Rodadas = len(revisoes)
 	type shaKey struct {
 		projeto string
@@ -2035,9 +2216,14 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 	execFamsPorSHA := map[shaKey]map[string]bool{}
 	revExigidas := map[shaKey]bool{}
 	revExcecao := map[shaKey]bool{}
+	revRealizadasSHAs := map[shaKey]bool{}
+	revIndepSHAs := map[shaKey]bool{}
+	revSemProvaSHAs := map[shaKey]bool{}
+
 	for _, c := range controles {
 		kCiclo := chaveCicloMetrica{c.projeto, c.ref, c.ciclo}
-		if c.papel == "implementacao" && c.familia != "" {
+		// B10: só considera família observada quando conferida sem divergência!
+		if c.papel == "implementacao" && c.conferido && !c.diverg && c.familia != "" {
 			if execFamsPorUSCiclo[kCiclo] == nil {
 				execFamsPorUSCiclo[kCiclo] = map[string]bool{}
 			}
@@ -2072,10 +2258,14 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 		sk := shaKey{r.Projeto, r.Ref, r.Ciclo, shaStr}
 		if shaStr != "" {
 			revExigidas[sk] = true
+			revRealizadasSHAs[sk] = true
+		} else {
+			// Revisão sem SHA não pode comprovar independência por SHA.
+			out.Resumo.Qualidade.RevisoesSemProvaIndep++
+			out.Resumo.Lacunas.RevisoesSemProvaIndep++
+			continue
 		}
-		out.Resumo.Qualidade.RevisoesRealizadas++
 		if revExcecao[sk] {
-			out.Resumo.Qualidade.RevisoesComExcecaoFamilia++
 			continue
 		}
 		revFam := ""
@@ -2086,22 +2276,23 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 		if len(execFams) == 0 {
 			execFams = execFamsPorUSCiclo[chaveCicloMetrica{r.Projeto, r.Ref, r.Ciclo}]
 		}
-		if shaStr == "" || revFam == "" || len(execFams) == 0 {
-			out.Resumo.Qualidade.RevisoesSemProvaIndep++
-			out.Resumo.Lacunas.RevisoesSemProvaIndep++
+		if revFam == "" || len(execFams) == 0 {
+			revSemProvaSHAs[sk] = true
 			continue
 		}
 		if !execFams[revFam] {
-			out.Resumo.Qualidade.RevisoesIndependentes++
-		} else {
-			out.Resumo.Qualidade.RevisoesSemProvaIndep++
-			out.Resumo.Lacunas.RevisoesSemProvaIndep++
+			revIndepSHAs[sk] = true
+			delete(revSemProvaSHAs, sk)
+		} else if !revIndepSHAs[sk] {
+			revSemProvaSHAs[sk] = true
 		}
 	}
 	out.Resumo.Qualidade.RevisoesExigidas = len(revExigidas)
-	if out.Resumo.Qualidade.RevisoesRealizadas > out.Resumo.Qualidade.RevisoesExigidas {
-		out.Resumo.Qualidade.RevisoesExigidas = out.Resumo.Qualidade.RevisoesRealizadas
-	}
+	out.Resumo.Qualidade.RevisoesRealizadas = len(revRealizadasSHAs)
+	out.Resumo.Qualidade.RevisoesIndependentes = len(revIndepSHAs)
+	out.Resumo.Qualidade.RevisoesComExcecaoFamilia = len(revExcecao)
+	out.Resumo.Qualidade.RevisoesSemProvaIndep += len(revSemProvaSHAs)
+	out.Resumo.Lacunas.RevisoesSemProvaIndep = out.Resumo.Qualidade.RevisoesSemProvaIndep
 	if out.Resumo.Qualidade.RevisoesExigidas > 0 {
 		v := pct(out.Resumo.Qualidade.RevisoesIndependentes, out.Resumo.Qualidade.RevisoesExigidas)
 		out.Resumo.Qualidade.CoberturaRevisaoIndepPct = &v
@@ -2114,9 +2305,13 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 			out.Resumo.Qualidade.FalsosAceites++
 		}
 	}
-	out.Resumo.Qualidade.QualidadeCompletaVerificav = out.Resumo.Qualidade.RevisoesSemAchados == 0 && out.Resumo.Qualidade.RevisoesSemProvaIndep == 0
+	// B10: qualidade só é completamente verificável quando existem revisões exigidas, todas realizadas,
+	// todas com achados informados e sem lacuna de prova de independência.
+	out.Resumo.Qualidade.QualidadeCompletaVerificav = out.Resumo.Qualidade.RevisoesExigidas > 0 &&
+		out.Resumo.Qualidade.RevisoesRealizadas >= out.Resumo.Qualidade.RevisoesExigidas &&
+		out.Resumo.Qualidade.RevisoesSemAchados == 0 &&
+		out.Resumo.Qualidade.RevisoesSemProvaIndep == 0
 
-	// Finaliza listas ordenadas.
 	finalizarQuebra := func(m map[string]*acumQuebra) []QuebraConsumo {
 		ks := make([]string, 0, len(m))
 		for k := range m {
@@ -2165,11 +2360,17 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 }
 
 // parearEsperasTelemetria pareia eventos de espera (bloqueio->retomada, despacho->relatorio_disponivel,
-// revisao_inicio->revisao_fim) por (US, ciclo, rodada, referencia) ANTES de cortar pela janela [deT, ateT].
+// revisao_inicio->revisao_fim) por (onda_id, US, ciclo, rodada, referencia) ANTES de cortar pela janela (B7).
 func parearEsperasTelemetria(evs []EventoTelemetria, deT, ateT *time.Time) ([]intervalo, int) {
-	grupos := map[chaveCicloMetrica][]EventoTelemetria{}
+	type chaveOndaCiclo struct {
+		ondaID  int64
+		projeto string
+		ref     int
+		ciclo   int
+	}
+	grupos := map[chaveOndaCiclo][]EventoTelemetria{}
 	for _, e := range evs {
-		k := chaveCicloMetrica{e.Projeto, e.Ref, e.Ciclo}
+		k := chaveOndaCiclo{e.OndaID, e.Projeto, e.Ref, e.Ciclo}
 		grupos[k] = append(grupos[k], e)
 	}
 	type aberto struct {
@@ -2248,7 +2449,7 @@ func parearEsperasTelemetria(evs []EventoTelemetria, deT, ateT *time.Time) ([]in
 	return out, abertosTotal
 }
 
-// --- Comparação por indicador com regra estrita de inconclusividade (Matriz #9) ---
+// --- Comparação por indicador com regra estrita de inconclusividade e equivalência (B10 / Matriz #9) ---
 
 func igualSliceStr(a, b []string) bool {
 	if len(a) != len(b) {
@@ -2266,8 +2467,8 @@ func igualSliceStr(a, b []string) bool {
 	return true
 }
 
-// CompararConsumo compara dois resumos de consumo por indicador, marcando como inconclusiva
-// qualquer base zero, incompleta, pendente de revalidação ou de recorte não equivalente.
+// CompararConsumo compara dois resumos de consumo por indicador, exigindo evidência equivalente
+// de escopo, US, fases, rodadas, autorização e qualidade (B10).
 func CompararConsumo(recAtual, recBase RecorteBaseConsumo, resAtual, resBase ResumoConsumo) ComparacaoConsumo {
 	comp := ComparacaoConsumo{
 		Atual:          recAtual,
@@ -2279,19 +2480,22 @@ func CompararConsumo(recAtual, recBase RecorteBaseConsumo, resAtual, resBase Res
 	if recAtual.Identificador != "" && recAtual.Identificador == recBase.Identificador {
 		motivos = append(motivos, "recorte atual e linha de base têm o mesmo identificador")
 	}
-	if recAtual.Escopo != "" && recBase.Escopo != "" && recAtual.Escopo != recBase.Escopo {
-		motivos = append(motivos, fmt.Sprintf("escopos incompatíveis: atual=%q vs base=%q", recAtual.Escopo, recBase.Escopo))
+	if recAtual.Escopo == "" || recBase.Escopo == "" || recAtual.Escopo != recBase.Escopo {
+		motivos = append(motivos, fmt.Sprintf("escopos incompatíveis ou ausentes: atual=%q vs base=%q", recAtual.Escopo, recBase.Escopo))
 	}
-	if recAtual.AutorizacaoAte != "" && recBase.AutorizacaoAte != "" && recAtual.AutorizacaoAte != recBase.AutorizacaoAte {
-		motivos = append(motivos, fmt.Sprintf("limite de autorização distinto: atual=%q vs base=%q", recAtual.AutorizacaoAte, recBase.AutorizacaoAte))
+	if recAtual.AutorizacaoAte != recBase.AutorizacaoAte || (recAtual.AutorizacaoAte == "" && recBase.AutorizacaoAte == "") {
+		if recAtual.AutorizacaoAte != recBase.AutorizacaoAte {
+			motivos = append(motivos, fmt.Sprintf("limite de autorização distinto: atual=%q vs base=%q", recAtual.AutorizacaoAte, recBase.AutorizacaoAte))
+		}
 	}
-	if len(recAtual.US) > 0 && len(recBase.US) > 0 && !igualSliceStr(recAtual.US, recBase.US) {
-		motivos = append(motivos, "conjunto de US divergente entre atual e linha de base")
+	// B10: exige equivalência inclusive quando um lado está vazio e o outro não!
+	if (len(recAtual.US) > 0 || len(recBase.US) > 0) && !igualSliceStr(recAtual.US, recBase.US) {
+		motivos = append(motivos, "conjunto de US divergente ou ausente em um dos lados")
 	}
-	if len(recAtual.Fases) > 0 && len(recBase.Fases) > 0 && !igualSliceStr(recAtual.Fases, recBase.Fases) {
-		motivos = append(motivos, "conjunto de fases divergente entre atual e linha de base")
+	if (len(recAtual.Fases) > 0 || len(recBase.Fases) > 0) && !igualSliceStr(recAtual.Fases, recBase.Fases) {
+		motivos = append(motivos, "conjunto de fases divergente ou ausente em um dos lados")
 	}
-	if recAtual.Rodadas > 0 && recBase.Rodadas > 0 && recAtual.Rodadas != recBase.Rodadas {
+	if recAtual.Rodadas != recBase.Rodadas {
 		motivos = append(motivos, fmt.Sprintf("quantidade de rodadas distinta: atual=%d vs base=%d", recAtual.Rodadas, recBase.Rodadas))
 	}
 	if recBase.RevalidacaoPendente {
@@ -2305,6 +2509,12 @@ func CompararConsumo(recAtual, recBase RecorteBaseConsumo, resAtual, resBase Res
 	}
 	if !recAtual.CoberturaMinimaOK {
 		motivos = append(motivos, "recorte atual com cobertura incompleta")
+	}
+	// B10: quando o recorte envolve rodadas de revisão, exige qualidade verificável e sem regressões/falsos aceites no controle.
+	if recBase.Rodadas > 0 || recAtual.Rodadas > 0 {
+		if !resAtual.Qualidade.QualidadeCompletaVerificav || !resBase.Qualidade.QualidadeCompletaVerificav {
+			motivos = append(motivos, "qualidade/cobertura de revisão independente não comprovada em ambos os lados")
+		}
 	}
 
 	comp.RecorteEquivalente = len(motivos) == 0

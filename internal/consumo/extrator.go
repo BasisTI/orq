@@ -99,7 +99,6 @@ func (m *Manifesto) resolver(ts *string) *JanelaManifesto {
 	tu := t.UTC()
 	for i := range m.Janelas {
 		j := &m.Janelas[i]
-		// Janela semiaberta [de, ate)
 		if !tu.Before(j.deT) && tu.Before(j.ateT) {
 			return j
 		}
@@ -167,7 +166,6 @@ func ExtrairDeReader(r io.Reader, opts OpcoesExtracao) (central.LoteConsumo, err
 		return central.LoteConsumo{}, err
 	}
 
-	// Processa log opcional de chamadas internas de scripts (discriminadas à parte).
 	if opts.ScriptLog != nil {
 		if err := anexarScriptLog(&lote, opts.ScriptLog, opts); err != nil {
 			return central.LoteConsumo{}, err
@@ -233,35 +231,35 @@ func detectarFormato(linhas [][]byte) (string, error) {
 // --- Extrator formato canônico ---
 
 type linhaCanonica struct {
-	Evento        string `json:"evento"` // "tool_call", "tool_result", "turn_usage", "script_call"
-	SessaoID      string `json:"sessao_id,omitempty"`
-	Harness       string `json:"harness,omitempty"`
-	CallID        string `json:"call_id,omitempty"`
-	PaiCallID     string `json:"pai_call_id,omitempty"`
-	TurnID        string `json:"turn_id,omitempty"`
-	FragmentoID   string `json:"fragmento_id,omitempty"`
-	Timestamp     string `json:"timestamp,omitempty"`
-	InicioEm      string `json:"inicio_em,omitempty"`
-	FimEm         string `json:"fim_em,omitempty"`
-	DuracaoMS     *int64 `json:"duracao_ms,omitempty"`
-	Ferramenta    string `json:"ferramenta,omitempty"`
-	Subferramenta string `json:"subferramenta,omitempty"`
-	Comando       string `json:"comando,omitempty"` // analisado só em memória, nunca persistido
-	Alvo          string `json:"alvo,omitempty"`    // usado só para hash em memória, nunca persistido
-	Saida         string `json:"saida,omitempty"`   // analisado só em memória, nunca persistido
-	CharsSaida    *int64 `json:"chars_saida,omitempty"`
-	ExitCode      *int   `json:"exit_code,omitempty"`
-	IsError       bool   `json:"is_error,omitempty"`
-	Timeout       bool   `json:"timeout,omitempty"`
-	Cancelada     bool   `json:"cancelada,omitempty"`
-	Truncado      bool   `json:"truncado,omitempty"`
-	Fase          string `json:"fase,omitempty"`
-	Papel         string `json:"papel,omitempty"`
-	Modelo        string `json:"modelo,omitempty"`
-	Esforco       string `json:"esforco,omitempty"`
-	US            string `json:"us,omitempty"`
-	Ciclo         *int   `json:"ciclo,omitempty"`
-	Rodada        *int   `json:"rodada,omitempty"`
+	Evento        string  `json:"evento"` // "tool_call", "tool_result", "turn_usage", "script_call"
+	SessaoID      string  `json:"sessao_id,omitempty"`
+	Harness       string  `json:"harness,omitempty"`
+	CallID        string  `json:"call_id,omitempty"`
+	PaiCallID     string  `json:"pai_call_id,omitempty"`
+	TurnID        string  `json:"turn_id,omitempty"`
+	FragmentoID   string  `json:"fragmento_id,omitempty"`
+	Timestamp     string  `json:"timestamp,omitempty"`
+	InicioEm      string  `json:"inicio_em,omitempty"`
+	FimEm         string  `json:"fim_em,omitempty"`
+	DuracaoMS     *int64  `json:"duracao_ms,omitempty"`
+	Ferramenta    string  `json:"ferramenta,omitempty"`
+	Subferramenta string  `json:"subferramenta,omitempty"`
+	Comando       string  `json:"comando,omitempty"` // analisado só em memória, nunca persistido
+	Alvo          string  `json:"alvo,omitempty"`    // usado só para hash em memória, nunca persistido
+	Saida         *string `json:"saida,omitempty"`   // B3: ponteiro distingue ausência (nil) de vazio explícito ("")
+	CharsSaida    *int64  `json:"chars_saida,omitempty"`
+	ExitCode      *int    `json:"exit_code,omitempty"`
+	IsError       bool    `json:"is_error,omitempty"`
+	Timeout       bool    `json:"timeout,omitempty"`
+	Cancelada     bool    `json:"cancelada,omitempty"`
+	Truncado      bool    `json:"truncado,omitempty"`
+	Fase          string  `json:"fase,omitempty"`
+	Papel         string  `json:"papel,omitempty"`
+	Modelo        string  `json:"modelo,omitempty"`
+	Esforco       string  `json:"esforco,omitempty"`
+	US            string  `json:"us,omitempty"`
+	Ciclo         *int    `json:"ciclo,omitempty"`
+	Rodada        *int    `json:"rodada,omitempty"`
 	// Campos de turno / tokens
 	ModoTokens         string `json:"modo_tokens,omitempty"` // "delta" (padrão) ou "acumulado"
 	CacheIncluido      bool   `json:"cache_incluido,omitempty"`
@@ -278,28 +276,49 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 	det := NovoDetectorRepeticao()
 
 	type estadoCall struct {
-		idx           int
-		ferramenta    string
-		subferramenta string
-		ehExecTeste   bool
-		ehSomenteLeit bool
-		alvoRaw       string
-		fragsVistos   map[string]bool
-		charsAcum     int64
-		temChars      bool
-		saidaAmostra  strings.Builder
-		temFim        bool
+		idx                 int
+		ferramenta          string
+		subferramenta       string
+		ehExecTeste         bool
+		ehSomenteLeit       bool
+		alvoRaw             string
+		fragsVistos         map[string]bool
+		resultadoFinalVisto bool
+		charsAcum           int64
+		temChars            bool
+		saidaAmostra        strings.Builder
 	}
 	porCall := map[string]*estadoCall{}
-	callsPorTurno := map[string]int{}
-	ordemCalls := []string{}
-	// Controle de tokens acumulados por sessão (suporta reinício de contador).
+
+	// B8: inventário de turnos por (sessao_hash, turn_id) independente da ordem das linhas no arquivo.
+	type infoTurnoCalls struct {
+		sessaoHash    string
+		turnID        string
+		harness       string
+		fase          string
+		papel         string
+		modelo        *string
+		esforco       *string
+		familia       *string
+		projeto       *string
+		ref           *int
+		ciclo         *int
+		ocorridoEm    *string
+		nCalls        int
+		ferramentas   map[string]bool
+		subferramenta *string
+		usDistintas   map[string]bool
+	}
+	callsPorTurno := map[string]*infoTurnoCalls{}
+	ordemTurnosCalls := []string{}
+
 	type acumSessao struct {
 		in, out, cl, ce int64
 		iniciado        bool
 	}
 	acumPorSessao := map[string]*acumSessao{}
-	turnosIdx := map[string]int{}
+	turnosIdx := map[string]int{}       // chave: sessaoHash + ":" + chaveTurno
+	turnosPorTurnID := map[string]int{} // chave: sessaoHash + ":" + turnID
 
 	sessaoFallback := opts.SessaoID
 	if sessaoFallback == "" && opts.Manifesto != nil && opts.Manifesto.SessaoID != "" {
@@ -367,15 +386,9 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 		}
 
 		if modStr != "" {
-			m := normalizarModeloSeguro(modStr)
+			m, f := normalizarModeloEFamiliaSeguros(modStr)
 			modelo = &m
-			if f, ok := central.FamiliaDe(m); ok {
-				ch := f.Chave
-				familia = &ch
-			} else if m == "outro" {
-				ch := "outro"
-				familia = &ch
-			}
+			familia = &f
 		}
 		if esfStr != "" {
 			esf := normalizarEsforcoSeguro(esfStr)
@@ -446,7 +459,6 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 				}
 			}
 
-			// Mutação confirmada ou incerta avança o epoch do detector de repetição.
 			if !ehLeit && !esperaExp {
 				det.RegistrarMutacao()
 			}
@@ -474,6 +486,43 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 			}
 			fase, papel, modelo, esforco, familia, proj, ref, ciclo, rodada, _ := resolverMeta(iniPtr, lc.Fase, lc.Papel, lc.Modelo, lc.Esforco, lc.US, lc.Ciclo, lc.Rodada)
 
+			if lc.TurnID != "" {
+				tk := sessHash + ":" + lc.TurnID
+				it := callsPorTurno[tk]
+				if it == nil {
+					it = &infoTurnoCalls{
+						sessaoHash:    sessHash,
+						turnID:        lc.TurnID,
+						harness:       hEv,
+						fase:          fase,
+						papel:         papel,
+						modelo:        modelo,
+						esforco:       esforco,
+						familia:       familia,
+						projeto:       proj,
+						ref:           ref,
+						ciclo:         ciclo,
+						ocorridoEm:    iniPtr,
+						ferramentas:   map[string]bool{},
+						subferramenta: subf,
+						usDistintas:   map[string]bool{},
+					}
+					callsPorTurno[tk] = it
+					ordemTurnosCalls = append(ordemTurnosCalls, tk)
+				}
+				it.nCalls++
+				it.ferramentas[ferr] = true
+				if proj != nil && ref != nil {
+					it.usDistintas[fmt.Sprintf("%s/%d", *proj, *ref)] = true
+				}
+			}
+
+			callKey := sessHash + ":" + lc.CallID
+			if lc.CallID != "" {
+				if _, dup := porCall[callKey]; dup {
+					continue
+				}
+			}
 			ev := central.EventoConsumoFerramenta{
 				Projeto:           proj,
 				Ref:               ref,
@@ -501,42 +550,25 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 				ConsultaAjuda:     ajuda,
 				IdentidadeAmbigua: ambigua,
 			}
-			if lc.TurnID != "" {
-				tk := sessHash + ":" + lc.TurnID
-				callsPorTurno[tk]++
-			}
-			callKey := sessHash + ":" + lc.CallID
-			if lc.CallID != "" {
-				if prev, dup := porCall[callKey]; dup {
-					// Mesmo call_id repetido no mesmo arquivo: não duplica evento.
-					_ = prev
-					continue
-				}
-			}
 			idx := len(lote.Eventos)
 			lote.Eventos = append(lote.Eventos, ev)
 			if lc.CallID != "" {
-				subStr := ""
-				if subf != nil {
-					subStr = *subf
-				}
 				porCall[callKey] = &estadoCall{
 					idx:           idx,
 					ferramenta:    ferr,
-					subferramenta: subStr,
+					subferramenta: strOrEmpty(subf),
 					ehExecTeste:   analise.EhExecucaoTeste,
 					ehSomenteLeit: ehLeit,
 					alvoRaw:       alvoRaw,
 					fragsVistos:   map[string]bool{},
 				}
-				ordemCalls = append(ordemCalls, callKey)
 			}
 
 		case "tool_result":
 			callKey := sessHash + ":" + lc.CallID
 			st, ok := porCall[callKey]
 			if !ok {
-				// Resultado sem tool_call correspondente no arquivo: registra com chave determinística.
+				// B4: resultado isolado (sem tool_call no mesmo arquivo) — preserva campos não informados na mesclagem!
 				chaveEv := HashTextoOpaco("coordenador", lc.CallID)
 				if lc.CallID == "" {
 					chaveEv = HashTextoOpaco("coordenador", "result_sem_id", fmt.Sprintf("%d", seq), lc.Timestamp)
@@ -550,6 +582,12 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 					fimPtr = &s
 				}
 				fase, papel, modelo, esforco, familia, proj, ref, ciclo, rodada, _ := resolverMeta(fimPtr, lc.Fase, lc.Papel, lc.Modelo, lc.Esforco, lc.US, lc.Ciclo, lc.Rodada)
+				ferrRes := "outro"
+				if lc.Ferramenta != "" {
+					ferrRes = normalizarFerramenta(lc.Ferramenta)
+				}
+				saidaStr := strOrEmpty(lc.Saida)
+				erroUso := ClassificarErroUso(ferrRes, normalizarSubferramentaSegura(lc.Subferramenta), false, lc.ExitCode, lc.IsError, saidaStr)
 				ev := central.EventoConsumoFerramenta{
 					Projeto:           proj,
 					Ref:               ref,
@@ -564,59 +602,61 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 					Modelo:            modelo,
 					Esforco:           esforco,
 					Familia:           familia,
-					Ferramenta:        normalizarFerramenta(lc.Ferramenta),
+					Ferramenta:        ferrRes,
 					FimEm:             fimPtr,
 					DuracaoMS:         lc.DuracaoMS,
-					Resultado:         classificarResultado(lc.ExitCode, lc.IsError, lc.Timeout, lc.Cancelada, false),
-					ComandosEscritos:  1,
+					Resultado:         classificarResultado(lc.ExitCode, lc.IsError, lc.Timeout, lc.Cancelada, erroUso),
+					ComandosEscritos:  0,
+					ErroUso:           erroUso,
 					Truncamento:       lc.Truncado,
 					IdentidadeAmbigua: lc.CallID == "",
+					ResultadoIsolado:  true,
 				}
 				if lc.CharsSaida != nil {
 					c := *lc.CharsSaida
 					ev.CharsResposta = &c
-				} else if lc.Saida != "" {
-					c := int64(utf8.RuneCountInString(lc.Saida))
+				} else if lc.Saida != nil {
+					c := int64(utf8.RuneCountInString(*lc.Saida))
 					ev.CharsResposta = &c
 				}
 				lote.Eventos = append(lote.Eventos, ev)
 				continue
 			}
 
-			// Deduplicação de fragmentos pelo fragmento_id.
+			// B3: deduplicação de fragmentos (com fragmento_id) e do resultado final (sem fragmento_id).
 			if lc.FragmentoID != "" {
 				if st.fragsVistos[lc.FragmentoID] {
 					continue
 				}
 				st.fragsVistos[lc.FragmentoID] = true
+			} else {
+				if st.resultadoFinalVisto {
+					continue
+				}
+				st.resultadoFinalVisto = true
 			}
+
 			ev := &lote.Eventos[st.idx]
 			if lc.FimEm != "" {
 				s := lc.FimEm
 				ev.FimEm = &s
-				st.temFim = true
 			} else if lc.Timestamp != "" {
 				s := lc.Timestamp
 				ev.FimEm = &s
-				st.temFim = true
 			}
 			if lc.DuracaoMS != nil {
 				d := *lc.DuracaoMS
 				ev.DuracaoMS = &d
 			}
+			// B3: distingue ausência (Saida == nil && CharsSaida == nil => nil) de vazio explícito (Saida == "" => 0).
 			if lc.CharsSaida != nil {
 				st.charsAcum += *lc.CharsSaida
 				st.temChars = true
-			} else if lc.Saida != "" || lc.FragmentoID == "" {
-				if lc.Saida != "" {
-					st.charsAcum += int64(utf8.RuneCountInString(lc.Saida))
-					st.temChars = true
-					if st.saidaAmostra.Len() < 8192 {
-						st.saidaAmostra.WriteString(lc.Saida)
-					}
-				} else if lc.FimEm != "" || lc.Timestamp != "" {
-					// Resposta explicitamente vazia entregue (0 chars, distinto de ausente).
-					st.temChars = true
+			} else if lc.Saida != nil {
+				st.charsAcum += int64(utf8.RuneCountInString(*lc.Saida))
+				st.temChars = true
+				if st.saidaAmostra.Len() < 8192 {
+					st.saidaAmostra.WriteString(*lc.Saida)
 				}
 			}
 			if st.temChars {
@@ -637,15 +677,9 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 
 		case "script_call":
 			var paiPtr *string
-			filhoOrfao := false
 			if lc.PaiCallID != "" {
 				ph := HashTextoOpaco("coordenador", lc.PaiCallID)
 				paiPtr = &ph
-				if _, achou := porCall[sessHash+":"+lc.PaiCallID]; !achou {
-					filhoOrfao = true
-				}
-			} else {
-				filhoOrfao = true
 			}
 			chaveEv := HashTextoOpaco("script_interno", lc.CallID)
 			if lc.CallID == "" {
@@ -673,11 +707,11 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 			if lc.CharsSaida != nil {
 				c := *lc.CharsSaida
 				charsPtr = &c
-			} else if lc.Saida != "" {
-				c := int64(utf8.RuneCountInString(lc.Saida))
+			} else if lc.Saida != nil {
+				c := int64(utf8.RuneCountInString(*lc.Saida))
 				charsPtr = &c
 			}
-			erroUso := ClassificarErroUso(normalizarFerramenta(lc.Ferramenta), strOrEmpty(subf), false, lc.ExitCode, lc.IsError, lc.Saida)
+			erroUso := ClassificarErroUso(normalizarFerramenta(lc.Ferramenta), strOrEmpty(subf), false, lc.ExitCode, lc.IsError, strOrEmpty(lc.Saida))
 			ev := central.EventoConsumoFerramenta{
 				Projeto:           proj,
 				Ref:               ref,
@@ -703,7 +737,7 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 				ErroUso:           erroUso,
 				Truncamento:       lc.Truncado,
 				IdentidadeAmbigua: lc.CallID == "",
-				FilhoOrfao:        filhoOrfao,
+				FilhoOrfao:        paiPtr == nil, // recalculado na passagem final (S2)
 				CharsResposta:     charsPtr,
 			}
 			lote.Eventos = append(lote.Eventos, ev)
@@ -716,7 +750,7 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 			chaveTurno := HashTextoOpaco("turno", turnKeyRaw)
 			tk := sessHash + ":" + chaveTurno
 			if _, dup := turnosIdx[tk]; dup {
-				continue // unidade faturada já registrada
+				continue
 			}
 			var tsPtr *string
 			if lc.Timestamp != "" {
@@ -725,20 +759,37 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 			}
 			fase, papel, modelo, esforco, familia, proj, ref, ciclo, _, compMan := resolverMeta(tsPtr, lc.Fase, lc.Papel, lc.Modelo, lc.Esforco, lc.US, lc.Ciclo, nil)
 			escopo := "unico"
-			if lc.Compartilhado || compMan || (lc.TurnID != "" && callsPorTurno[sessHash+":"+lc.TurnID] > 1) {
+			if lc.Compartilhado || compMan {
 				escopo = "compartilhado"
-				// Turno compartilhado não replica nem fixa US única quando compartilhado.
-				if lc.Compartilhado || compMan {
-					proj, ref, ciclo = nil, nil, nil
-				}
+				proj, ref, ciclo = nil, nil, nil
 			}
 
 			temUsage := lc.TokensEntrada != nil || lc.TokensSaida != nil || lc.TokensCacheLeitura != nil || lc.TokensCacheEscrita != nil
 			if lc.TemUsage != nil {
 				temUsage = *lc.TemUsage && temUsage
 			}
+			modoTok := "delta"
 			inP, outP, clP, ceP := lc.TokensEntrada, lc.TokensSaida, lc.TokensCacheLeitura, lc.TokensCacheEscrita
+			var acumIn, acumOut, acumCL, acumCE *int64
 			if temUsage && strings.ToLower(lc.ModoTokens) == "acumulado" {
+				modoTok = "acumulado"
+				// B9: guarda valores acumulados brutos para continuidade entre arquivos na Store.
+				if inP != nil {
+					v := *inP
+					acumIn = &v
+				}
+				if outP != nil {
+					v := *outP
+					acumOut = &v
+				}
+				if clP != nil {
+					v := *clP
+					acumCL = &v
+				}
+				if ceP != nil {
+					v := *ceP
+					acumCE = &v
+				}
 				ac := acumPorSessao[sessHash]
 				if ac == nil {
 					ac = &acumSessao{}
@@ -751,7 +802,6 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 					v := *cur
 					var d int64
 					if !ac.iniciado || v < *prev {
-						// Primeiro valor ou reinício de contador: usa o valor atual sem gerar negativo.
 						d = v
 					} else {
 						d = v - *prev
@@ -781,13 +831,22 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 				Familia:            familia,
 				OcorridoEm:         tsPtr,
 				TemUsage:           temUsage,
+				ModoTokens:         modoTok,
 				CacheIncluido:      lc.CacheIncluido,
 				TokensEntrada:      inP,
 				TokensSaida:        outP,
 				TokensCacheLeitura: clP,
 				TokensCacheEscrita: ceP,
+				AcumEntrada:        acumIn,
+				AcumSaida:          acumOut,
+				AcumCacheLeitura:   acumCL,
+				AcumCacheEscrita:   acumCE,
 			}
-			turnosIdx[tk] = len(lote.Turnos)
+			idxT := len(lote.Turnos)
+			turnosIdx[tk] = idxT
+			if lc.TurnID != "" {
+				turnosPorTurnID[sessHash+":"+lc.TurnID] = idxT
+			}
 			lote.Turnos = append(lote.Turnos, tr)
 
 		default:
@@ -800,10 +859,79 @@ func extrairCanonico(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo,
 		}
 	}
 
-	// Ajusta escopo_turno para "compartilhado" caso chamadas extras tenham chegado depois do turn_usage.
-	for _, tk := range ordemCalls {
-		_ = tk
+	// Passagem final de fechamento do lote:
+	// 1) S2: reconcilia filhos de script independentemente da ordem (filho antes do pai no mesmo arquivo).
+	paisNoLote := map[string]bool{}
+	for _, ev := range lote.Eventos {
+		if ev.Origem == "coordenador" {
+			paisNoLote[ev.SessaoHash+":"+ev.ChaveEvento] = true
+		}
 	}
+	for i := range lote.Eventos {
+		ev := &lote.Eventos[i]
+		if ev.Origem == "script_interno" {
+			ev.FilhoOrfao = ev.PaiChave == nil || !paisNoLote[ev.SessaoHash+":"+*ev.PaiChave]
+		}
+	}
+
+	// 2) B8: vincula chamadas a turnos (mesmo se turn_usage veio antes das chamadas) e sintetiza
+	// turnos sem usage para todo turn_id visto em tool_call sem linha turn_usage.
+	for _, tk := range ordemTurnosCalls {
+		it := callsPorTurno[tk]
+		compartilhado := it.nCalls > 1 || len(it.ferramentas) > 1 || len(it.usDistintas) > 1
+		var ferrUnica *string
+		var subfUnica *string
+		if !compartilhado && len(it.ferramentas) == 1 {
+			for f := range it.ferramentas {
+				ff := f
+				ferrUnica = &ff
+			}
+			subfUnica = it.subferramenta
+		}
+		if idxT, ok := turnosPorTurnID[tk]; ok {
+			tr := &lote.Turnos[idxT]
+			if compartilhado {
+				tr.EscopoTurno = "compartilhado"
+				tr.Ferramenta = nil
+				tr.Subferramenta = nil
+				if len(it.usDistintas) > 1 {
+					tr.Projeto, tr.Ref, tr.Ciclo = nil, nil, nil
+				}
+			} else if tr.EscopoTurno == "unico" {
+				tr.Ferramenta = ferrUnica
+				tr.Subferramenta = subfUnica
+			}
+		} else {
+			escopo := "unico"
+			proj, ref, ciclo := it.projeto, it.ref, it.ciclo
+			if compartilhado {
+				escopo = "compartilhado"
+				if len(it.usDistintas) > 1 {
+					proj, ref, ciclo = nil, nil, nil
+				}
+			}
+			lote.Turnos = append(lote.Turnos, central.EventoConsumoTurno{
+				Projeto:       proj,
+				Ref:           ref,
+				Ciclo:         ciclo,
+				SessaoHash:    it.sessaoHash,
+				ChaveTurno:    HashTextoOpaco("turno", it.turnID),
+				Harness:       it.harness,
+				Fase:          it.fase,
+				Papel:         it.papel,
+				EscopoTurno:   escopo,
+				Ferramenta:    ferrUnica,
+				Subferramenta: subfUnica,
+				Modelo:        it.modelo,
+				Esforco:       it.esforco,
+				Familia:       it.familia,
+				OcorridoEm:    it.ocorridoEm,
+				TemUsage:      false,
+				ModoTokens:    "delta",
+			})
+		}
+	}
+
 	return lote, nil
 }
 
@@ -860,15 +988,23 @@ func extrairClaude(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo, e
 		sessFallback = "sessao-claude"
 	}
 
+	linhasReconhecidas := 0
 	seq := 0
 	for li, b := range linhas {
 		var lc linhaClaude
 		if err := json.Unmarshal(b, &lc); err != nil {
 			return central.LoteConsumo{}, &output.Error{Code: "formato_desconhecido", Cause: fmt.Sprintf("linha %d inválida no formato claude", li+1), Recovery: "verifique o arquivo JSONL", Exit: output.ExitUsage}
 		}
-		if lc.Message == nil {
+		if lc.Type != "assistant" && lc.Type != "user" && lc.Type != "system" && lc.Type != "summary" {
 			continue
 		}
+		if lc.Message == nil {
+			if lc.Type == "system" || lc.Type == "summary" {
+				linhasReconhecidas++
+			}
+			continue
+		}
+		linhasReconhecidas++
 		seq++
 		sessID := lc.SessionID
 		if sessID == "" {
@@ -920,15 +1056,9 @@ func extrairClaude(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo, e
 		var modelo, esforco, familia, proj *string
 		var ref *int
 		if modStr != "" {
-			m := normalizarModeloSeguro(modStr)
+			m, f := normalizarModeloEFamiliaSeguros(modStr)
 			modelo = &m
-			if f, ok := central.FamiliaDe(m); ok {
-				ch := f.Chave
-				familia = &ch
-			} else {
-				ch := "outro"
-				familia = &ch
-			}
+			familia = &f
 		}
 		if esfStr != "" {
 			e := normalizarEsforcoSeguro(esfStr)
@@ -948,6 +1078,7 @@ func extrairClaude(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo, e
 
 		if lc.Type == "assistant" || lc.Message.Role == "assistant" {
 			nToolUse := 0
+			var unicaFerr, unicaSubf *string
 			for _, bl := range blocos {
 				if bl.Type != "tool_use" {
 					continue
@@ -986,11 +1117,17 @@ func extrairClaude(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo, e
 					}
 				} else if strings.HasPrefix(strings.ToLower(bl.Name), "mcp__") {
 					ferr = "mcp"
-					slug := sanitizarSlug(strings.TrimPrefix(strings.ToLower(bl.Name), "mcp__"))
-					if slug != "" {
-						s := "mcp:" + slug
-						subf = &s
-					}
+					s := "mcp"
+					subf = &s
+				}
+
+				if nToolUse == 1 {
+					ff := ferr
+					unicaFerr = &ff
+					unicaSubf = subf
+				} else {
+					unicaFerr = nil
+					unicaSubf = nil
 				}
 
 				if !ehLeit && !esperaExp {
@@ -1045,7 +1182,6 @@ func extrairClaude(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo, e
 				}
 			}
 
-			// Inventaria todo turno assistant (com ou sem usage), deduplicado por message.id.
 			msgID := lc.Message.ID
 			if msgID == "" {
 				msgID = fmt.Sprintf("msg_%d_%s", seq, lc.Timestamp)
@@ -1058,24 +1194,28 @@ func extrairClaude(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo, e
 				tProj, tRef, tCiclo := proj, ref, ciclo
 				if comp || nToolUse > 1 {
 					escopo = "compartilhado"
+					unicaFerr, unicaSubf = nil, nil
 					if comp {
 						tProj, tRef, tCiclo = nil, nil, nil
 					}
 				}
 				tr := central.EventoConsumoTurno{
-					Projeto:     tProj,
-					Ref:         tRef,
-					Ciclo:       tCiclo,
-					SessaoHash:  sessHash,
-					ChaveTurno:  chaveTurno,
-					Harness:     "claude",
-					Fase:        fase,
-					Papel:       papel,
-					EscopoTurno: escopo,
-					Modelo:      modelo,
-					Esforco:     esforco,
-					Familia:     familia,
-					OcorridoEm:  tsPtr,
+					Projeto:       tProj,
+					Ref:           tRef,
+					Ciclo:         tCiclo,
+					SessaoHash:    sessHash,
+					ChaveTurno:    chaveTurno,
+					Harness:       "claude",
+					Fase:          fase,
+					Papel:         papel,
+					EscopoTurno:   escopo,
+					Ferramenta:    unicaFerr,
+					Subferramenta: unicaSubf,
+					Modelo:        modelo,
+					Esforco:       esforco,
+					Familia:       familia,
+					OcorridoEm:    tsPtr,
+					ModoTokens:    "delta",
 				}
 				if u := lc.Message.Usage; u != nil {
 					if u.InputTokens != nil || u.OutputTokens != nil || u.CacheReadInputTokens != nil || u.CacheCreationInputTokens != nil {
@@ -1103,10 +1243,13 @@ func extrairClaude(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo, e
 				if tsPtr != nil {
 					ev.FimEm = tsPtr
 				}
-				texto := extrairTextoConteudoClaude(bl.Content)
-				chars := int64(utf8.RuneCountInString(texto))
-				ev.CharsResposta = &chars
-				if bl.Truncated || strings.Contains(texto, "[Output truncated") {
+				texto, temTexto := extrairTextoConteudoClaude(bl.Content)
+				if temTexto {
+					chars := int64(utf8.RuneCountInString(texto))
+					ev.CharsResposta = &chars
+				}
+				// S3: exige marcador estruturado do harness (bl.Truncated), nunca substring citada no conteúdo.
+				if bl.Truncated {
 					ev.Truncamento = true
 				}
 				erroUso := ClassificarErroUso(st.ferramenta, st.subferramenta, st.ehExecTeste, nil, bl.IsError, texto)
@@ -1120,16 +1263,25 @@ func extrairClaude(linhas [][]byte, opts OpcoesExtracao) (central.LoteConsumo, e
 			}
 		}
 	}
+	// S4: formato forçado sem nenhuma linha reconhecida deve ser recusado como formato_desconhecido.
+	if linhasReconhecidas == 0 {
+		return central.LoteConsumo{}, &output.Error{
+			Code:     "formato_desconhecido",
+			Cause:    "nenhuma linha reconhecida no formato claude",
+			Recovery: "forneça uma sessão Claude Code válida ou use --harness canonico",
+			Exit:     output.ExitUsage,
+		}
+	}
 	return lote, nil
 }
 
-func extrairTextoConteudoClaude(raw json.RawMessage) string {
-	if len(raw) == 0 {
-		return ""
+func extrairTextoConteudoClaude(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", false
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
-		return s
+		return s, true
 	}
 	var partes []struct {
 		Type string `json:"type"`
@@ -1142,9 +1294,9 @@ func extrairTextoConteudoClaude(raw json.RawMessage) string {
 				b.WriteString(p.Text)
 			}
 		}
-		return b.String()
+		return b.String(), true
 	}
-	return ""
+	return "", false
 }
 
 func anexarScriptLog(lote *central.LoteConsumo, r io.Reader, opts OpcoesExtracao) error {
@@ -1168,11 +1320,7 @@ func anexarScriptLog(lote *central.LoteConsumo, r io.Reader, opts OpcoesExtracao
 	for _, ev := range sub.Eventos {
 		ev.Origem = "script_interno"
 		ev.Harness = "script"
-		if ev.PaiChave == nil || !pais[ev.SessaoHash+":"+*ev.PaiChave] {
-			ev.FilhoOrfao = true
-		} else {
-			ev.FilhoOrfao = false
-		}
+		ev.FilhoOrfao = ev.PaiChave == nil || !pais[ev.SessaoHash+":"+*ev.PaiChave]
 		lote.Eventos = append(lote.Eventos, ev)
 	}
 	return nil
@@ -1207,7 +1355,7 @@ func ParticionarLote(lote central.LoteConsumo, maxEventos, maxTurnos int) []cent
 	return out
 }
 
-// --- Normalizadores estritos (enums fechados) ---
+// --- Normalizadores estritos (catálogos fechados B2) ---
 
 func normalizarFerramenta(raw string) string {
 	low := strings.ToLower(strings.TrimSpace(raw))
@@ -1240,28 +1388,33 @@ func normalizarFerramenta(raw string) string {
 
 func normalizarSubferramentaSegura(raw string) string {
 	low := strings.ToLower(strings.TrimSpace(raw))
-	if subferrAllowlist[low] {
+	if central.SubferramentasConsumoPermitidas[low] {
 		return low
 	}
-	if rest, ok := strings.CutPrefix(low, "script:"); ok {
-		if slug := sanitizarSlug(rest); slug != "" {
-			return "script:" + slug
-		}
+	if strings.HasPrefix(low, "script:") {
+		return "script"
 	}
-	if rest, ok := strings.CutPrefix(low, "mcp:"); ok {
-		if slug := sanitizarSlug(rest); slug != "" {
-			return "mcp:" + slug
-		}
+	if strings.HasPrefix(low, "mcp:") || strings.HasPrefix(low, "mcp__") {
+		return "mcp"
 	}
 	return "outro"
 }
 
-func normalizarModeloSeguro(raw string) string {
+func normalizarModeloEFamiliaSeguros(raw string) (modelo, familia string) {
 	s := strings.TrimSpace(raw)
-	if _, ok := central.FamiliaDe(s); ok {
-		return s
+	if central.ModelosConsumoPermitidos[s] {
+		modelo = s
+		if f, ok := central.FamiliaDe(s); ok {
+			familia = f.Chave
+		} else {
+			familia = "outro"
+		}
+		return
 	}
-	return "outro"
+	// B2: qualquer modelo desconhecido (ex.: gpt-marcador-sintetico) vira "outro".
+	modelo = "outro"
+	familia = "outro"
+	return
 }
 
 func normalizarEsforcoSeguro(raw string) string {
@@ -1284,8 +1437,6 @@ func classificarResultado(exitCode *int, isError, timeout, cancelada, erroUso bo
 		return "erro_uso"
 	case isError || (exitCode != nil && *exitCode != 0):
 		return "erro_execucao"
-	case exitCode != nil && *exitCode == 0:
-		return "ok"
 	default:
 		return "ok"
 	}

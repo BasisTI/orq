@@ -361,7 +361,7 @@
           "falsos_aceites": 0,
           "revisoes_com_achados": 0,
           "revisoes_sem_achados": 0,
-          "qualidade_completa_verificavel": true
+          "qualidade_completa_verificavel": false
         },
         "lacunas": {
           "eventos_sem_inicio": 0,
@@ -421,7 +421,7 @@
         "consultas_ajuda": 1,
         "truncamentos": 1,
         "leituras_repetidas_sem_mudanca": 0,
-        "duracao_ferramenta_p50_ms": 500,
+        "duracao_ferramenta_p50_ms": 250,
         "duracao_ferramenta_p90_ms": 1000,
         "tempo_ocupado_ms": 2000,
         "tempo_espera_bruto_ms": null,
@@ -435,7 +435,7 @@
           "total_turnos": 1,
           "turnos_com_usage": 0,
           "turnos_sem_usage": 1,
-          "turnos_compartilhados": 0,
+          "turnos_compartilhados": 1,
           "cobertura_tokens_pct": 0,
           "entrada": null,
           "entrada_liquida": null,
@@ -462,7 +462,7 @@
           "falsos_aceites": 0,
           "revisoes_com_achados": 0,
           "revisoes_sem_achados": 0,
-          "qualidade_completa_verificavel": true
+          "qualidade_completa_verificavel": false
         },
         "lacunas": {
           "eventos_sem_inicio": 0,
@@ -494,7 +494,7 @@
     },
     {
       "id": "cenario-espera-v1",
-      "descricao": "Cenário sintético repetível de espera com duas pausas de 600 ms (testdata/cenario_espera.jsonl)",
+      "descricao": "Cenário sintético repetível de espera com duas pausas de 600 ms e sobreposição parcial de 200 ms (testdata/cenario_espera.jsonl)",
       "origem_dados": "cenario_sintetico_repetivel",
       "recorte": {
         "identificador": "cenario-espera-v1",
@@ -506,26 +506,26 @@
         "cobertura_minima_ok": true
       },
       "resumo": {
-        "invocacoes_coordenador": 3,
+        "invocacoes_coordenador": 4,
         "invocacoes_agrupadas": 0,
-        "comandos_escritos_total": 3,
+        "comandos_escritos_total": 4,
         "invocacoes_curto_circuito": 0,
         "chamadas_internas_script": 0,
         "filhos_orfaos": 0,
-        "chars_resposta_total": 60,
+        "chars_resposta_total": 80,
         "por_resultado": {
-          "ok": 3
+          "ok": 4
         },
         "erros_uso": 0,
         "consultas_ajuda": 0,
         "truncamentos": 0,
         "leituras_repetidas_sem_mudanca": 0,
-        "duracao_ferramenta_p50_ms": 600,
+        "duracao_ferramenta_p50_ms": 400,
         "duracao_ferramenta_p90_ms": 600,
-        "tempo_ocupado_ms": 400,
+        "tempo_ocupado_ms": 800,
         "tempo_espera_bruto_ms": 1200,
-        "tempo_espera_liquido_ms": 1200,
-        "tempo_sobreposto_ms": 0,
+        "tempo_espera_liquido_ms": 1000,
+        "tempo_sobreposto_ms": 200,
         "tempo_ocupado_s": 0,
         "tempo_espera_bruto_s": 1,
         "tempo_espera_liquido_s": 1,
@@ -561,7 +561,7 @@
           "falsos_aceites": 0,
           "revisoes_com_achados": 0,
           "revisoes_sem_achados": 0,
-          "qualidade_completa_verificavel": true
+          "qualidade_completa_verificavel": false
         },
         "lacunas": {
           "eventos_sem_inicio": 0,

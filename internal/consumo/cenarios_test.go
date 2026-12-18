@@ -68,7 +68,7 @@ func TestMatriz9LinhaDeBaseVersionadaECenariosRepetiveis(t *testing.T) {
 	}{
 		{"cenario_despacho.jsonl", "cenario-despacho-v1", 3, 2, 0, 0, 0, 1},
 		{"cenario_revisao.jsonl", "cenario-revisao-v1", 4, 0, 1, 1, 1, 0},
-		{"cenario_espera.jsonl", "cenario-espera-v1", 3, 0, 0, 0, 0, 0},
+		{"cenario_espera.jsonl", "cenario-espera-v1", 4, 0, 0, 0, 0, 0},
 	}
 	for _, c := range cenarios {
 		f, err := os.Open(filepath.Join("testdata", c.arquivo))

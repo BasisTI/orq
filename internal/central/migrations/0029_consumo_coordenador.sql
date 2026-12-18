@@ -1,8 +1,8 @@
 -- Consumo de ferramentas do coordenador e linha de base operacional (US #146).
 -- Tabelas estritamente aditivas contendo apenas metadados permitidos e agregados
--- (enums fechados, contadores, timestamps e hashes opacos; zero texto livre, prompts,
--- comandos ou saídas brutas). Leitores de schema 17+ e escritores de schema 19+
--- seguem compatíveis com as tabelas anteriores.
+-- (enums fechados, contadores, timestamps UTC de formato fixo e hashes opacos;
+-- zero texto livre, prompts, comandos ou saídas brutas). Leitores de schema 17+ e
+-- escritores de schema 19+ seguem compatíveis com as tabelas anteriores.
 --
 -- orq:leitor-minimo 17
 -- orq:escritor-minimo 19
@@ -40,6 +40,7 @@ CREATE TABLE consumo_ferramenta (
   leitura_repetida_sem_mudanca BOOLEAN NOT NULL DEFAULT FALSE,
   identidade_ambigua           BOOLEAN NOT NULL DEFAULT FALSE,
   filho_orfao                  BOOLEAN NOT NULL DEFAULT FALSE,
+  resultado_isolado            BOOLEAN NOT NULL DEFAULT FALSE,
   chars_resposta               BIGINT CHECK (chars_resposta IS NULL OR chars_resposta >= 0),
   registrado_em                TEXT COLLATE "C" NOT NULL,
   atualizado_em                TEXT COLLATE "C" NOT NULL,
@@ -48,6 +49,7 @@ CREATE TABLE consumo_ferramenta (
 );
 
 CREATE INDEX consumo_ferramenta_onda_inicio ON consumo_ferramenta(onda_id, inicio_em);
+CREATE INDEX consumo_ferramenta_sessao_chave ON consumo_ferramenta(sessao_hash, chave_evento);
 CREATE INDEX consumo_ferramenta_us_ciclo ON consumo_ferramenta(projeto, ref, ciclo) WHERE projeto IS NOT NULL;
 CREATE INDEX consumo_ferramenta_ferramenta_fase ON consumo_ferramenta(ferramenta, fase);
 CREATE INDEX consumo_ferramenta_modelo ON consumo_ferramenta(modelo) WHERE modelo IS NOT NULL;
@@ -64,16 +66,23 @@ CREATE TABLE consumo_turno_tokens (
   fase                 TEXT COLLATE "C" NOT NULL CHECK (fase IN ('despacho', 'execucao', 'revisao', 'espera', 'acompanhamento', 'fechamento', 'nao_classificada')),
   papel                TEXT COLLATE "C" NOT NULL CHECK (papel IN ('coordenador', 'planejamento', 'implementacao', 'revisao')),
   escopo_turno         TEXT COLLATE "C" NOT NULL CHECK (escopo_turno IN ('unico', 'compartilhado')),
+  ferramenta           TEXT COLLATE "C" CHECK (ferramenta IS NULL OR ferramenta IN ('shell', 'read', 'edit', 'write', 'grep', 'glob', 'web', 'mcp', 'script', 'agent', 'outro')),
+  subferramenta        TEXT COLLATE "C",
   modelo               TEXT COLLATE "C",
   esforco              TEXT COLLATE "C" CHECK (esforco IS NULL OR esforco IN ('low', 'medium', 'high', 'max', 'none', 'outro')),
   familia              TEXT COLLATE "C" CHECK (familia IS NULL OR familia IN ('claude', 'gpt', 'gemini', 'deepseek', 'glm', 'kimi', 'outro')),
   ocorrido_em          TEXT COLLATE "C",
   tem_usage            BOOLEAN NOT NULL DEFAULT FALSE,
+  modo_tokens          TEXT COLLATE "C" NOT NULL DEFAULT 'delta' CHECK (modo_tokens IN ('delta', 'acumulado')),
   cache_incluido       BOOLEAN NOT NULL DEFAULT FALSE,
   tokens_entrada       BIGINT CHECK (tokens_entrada IS NULL OR tokens_entrada >= 0),
   tokens_saida         BIGINT CHECK (tokens_saida IS NULL OR tokens_saida >= 0),
   tokens_cache_leitura BIGINT CHECK (tokens_cache_leitura IS NULL OR tokens_cache_leitura >= 0),
   tokens_cache_escrita BIGINT CHECK (tokens_cache_escrita IS NULL OR tokens_cache_escrita >= 0),
+  acum_entrada         BIGINT CHECK (acum_entrada IS NULL OR acum_entrada >= 0),
+  acum_saida           BIGINT CHECK (acum_saida IS NULL OR acum_saida >= 0),
+  acum_cache_leitura   BIGINT CHECK (acum_cache_leitura IS NULL OR acum_cache_leitura >= 0),
+  acum_cache_escrita   BIGINT CHECK (acum_cache_escrita IS NULL OR acum_cache_escrita >= 0),
   registrado_em        TEXT COLLATE "C" NOT NULL,
   atualizado_em        TEXT COLLATE "C" NOT NULL,
   UNIQUE (onda_id, sessao_hash, chave_turno),
@@ -81,4 +90,5 @@ CREATE TABLE consumo_turno_tokens (
 );
 
 CREATE INDEX consumo_turno_onda_em ON consumo_turno_tokens(onda_id, ocorrido_em);
+CREATE INDEX consumo_turno_sessao_chave ON consumo_turno_tokens(sessao_hash, chave_turno);
 CREATE INDEX consumo_turno_us_ciclo ON consumo_turno_tokens(projeto, ref, ciclo) WHERE projeto IS NOT NULL;

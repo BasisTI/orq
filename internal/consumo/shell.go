@@ -3,8 +3,9 @@ package consumo
 import (
 	"encoding/json"
 	"path/filepath"
-	"regexp"
 	"strings"
+
+	"github.com/BasisTI/orq/internal/central"
 )
 
 // AnaliseShell resume os metadados sintáticos seguros extraídos de um comando shell em memória.
@@ -21,20 +22,8 @@ type AnaliseShell struct {
 	AlvoNormalizado  string
 }
 
-var (
-	subferrAllowlist = map[string]bool{
-		"orq": true, "herdr": true, "taiga": true, "gh": true, "glab": true,
-		"git": true, "go": true, "npm": true, "node": true, "python": true,
-		"docker": true, "kubectl": true, "sleep": true, "grep": true, "rg": true,
-		"find": true, "cat": true, "ls": true, "sed": true, "awk": true,
-		"jq": true, "curl": true, "diff": true, "mv": true, "cp": true,
-		"rm": true, "mkdir": true, "bash": true, "sh": true,
-	}
-	slugScriptRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,47}$`)
-)
-
 // AnalisarComandoShell faz análise léxica leve de comandos shell (sem executar nem usar eval),
-// respeitando aspas simples, aspas duplas, escapes e heredocs.
+// respeitando aspas simples, aspas duplas, escapes, comentários (#) e heredocs.
 func AnalisarComandoShell(cmd string) AnaliseShell {
 	res := AnaliseShell{Subferramenta: "outro"}
 	cmd = strings.TrimSpace(cmd)
@@ -42,7 +31,6 @@ func AnalisarComandoShell(cmd string) AnaliseShell {
 		return res
 	}
 
-	// Tokeniza em comandos simples separados por &&, ||, ;, | ou nova linha fora de aspas/heredoc.
 	type cmdSimples struct {
 		tokens []string
 	}
@@ -52,7 +40,6 @@ func AnalisarComandoShell(cmd string) AnaliseShell {
 	var emSimples, emDuplas, escape bool
 	var heredocDelim string
 	var aguardandoHeredoc bool
-	var inicioLinha = true
 
 	fecharTok := func() {
 		if tok.Len() > 0 {
@@ -82,7 +69,6 @@ func AnalisarComandoShell(cmd string) AnaliseShell {
 			}
 			continue
 		}
-		inicioLinha = true
 		for i := 0; i < len(linha); i++ {
 			ch := linha[i]
 			if escape {
@@ -108,9 +94,10 @@ func AnalisarComandoShell(cmd string) AnaliseShell {
 				}
 				continue
 			}
-			// Fora de aspas
-			if ch == '#' && inicioLinha && tok.Len() == 0 && len(atual) == 0 {
-				break // comentário de linha
+			// S3: fora de aspas, '#' no início de um token (início da linha ou após espaço/separador)
+			// inicia um comentário até o fim da linha.
+			if ch == '#' && tok.Len() == 0 {
+				break
 			}
 			if ch == '\\' {
 				escape = true
@@ -118,12 +105,10 @@ func AnalisarComandoShell(cmd string) AnaliseShell {
 			}
 			if ch == '\'' {
 				emSimples = true
-				inicioLinha = false
 				continue
 			}
 			if ch == '"' {
 				emDuplas = true
-				inicioLinha = false
 				continue
 			}
 			if ch == '<' && i+1 < len(linha) && linha[i+1] == '<' {
@@ -156,9 +141,7 @@ func AnalisarComandoShell(cmd string) AnaliseShell {
 				continue
 			}
 			tok.WriteByte(ch)
-			inicioLinha = false
 		}
-		// Fim de linha fora de aspas encerra comando (se não houver continuação com \)
 		if !emSimples && !emDuplas {
 			if li < len(linhas)-1 && escape {
 				escape = false
@@ -175,11 +158,9 @@ func AnalisarComandoShell(cmd string) AnaliseShell {
 	res.ComandosEscritos = len(comandos)
 	res.Agrupada = len(comandos) > 1
 
-	// Extrai binário principal, consulta de ajuda, espera explícita e natureza de leitura/teste.
 	todosSomenteLeitura := true
 	todosSleep := true
 	for idx, c := range comandos {
-		// Pula atribuições de variável no início (ex.: FOO=bar cmd)
 		start := 0
 		for start < len(c.tokens) && strings.Contains(c.tokens[start], "=") && !strings.HasPrefix(c.tokens[start], "-") {
 			start++
@@ -196,7 +177,7 @@ func AnalisarComandoShell(cmd string) AnaliseShell {
 		if bin != "sleep" {
 			todosSleep = false
 		}
-		if detectarAjudaTokens(bin, toks) {
+		if detectarAjudaTokens(toks) {
 			res.ConsultaAjuda = true
 		}
 		if detectarExecucaoTeste(bin, toks) {
@@ -214,48 +195,31 @@ func AnalisarComandoShell(cmd string) AnaliseShell {
 	return res
 }
 
+// normalizarBinario mapeia o executável estritamente para o catálogo fechado SubferramentasConsumoPermitidas (B2).
+// Nenhum basename de script local (ex.: ./marcador-sintetico.sh) é preservado.
 func normalizarBinario(raw string) string {
 	base := filepath.Base(raw)
 	low := strings.ToLower(base)
-	if subferrAllowlist[low] {
+	if central.SubferramentasConsumoPermitidas[low] {
 		return low
 	}
 	if strings.HasPrefix(low, "python3") {
 		return "python"
 	}
 	if strings.HasSuffix(low, ".sh") || strings.HasSuffix(low, ".py") || strings.HasPrefix(raw, "./") || strings.Contains(raw, "/scripts/") {
-		slug := sanitizarSlug(strings.TrimSuffix(strings.TrimSuffix(low, ".sh"), ".py"))
-		if slug != "" {
-			return "script:" + slug
-		}
+		return "script"
 	}
 	return "outro"
 }
 
-func sanitizarSlug(s string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(s) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_':
-			b.WriteRune(r)
-		case r == '.':
-			b.WriteByte('-')
-		}
-		if b.Len() >= 48 {
-			break
-		}
+func detectarAjudaTokens(toks []string) bool {
+	if len(toks) < 2 {
+		return false
 	}
-	out := strings.TrimLeft(b.String(), "-_")
-	if slugScriptRe.MatchString(out) {
-		return out
-	}
-	return ""
-}
-
-func detectarAjudaTokens(bin string, toks []string) bool {
-	// Comandos que recebem texto/padrão livre como argumento não viram consulta de ajuda
-	// por citarem "--help" (ex.: echo "--help", grep "--help" file).
-	if bin == "echo" || bin == "printf" || bin == "grep" || bin == "rg" || bin == "sed" || bin == "awk" {
+	// S3: checa o nome-base real antes da normalização para "outro", evitando falso positivo em "echo --help".
+	base := strings.ToLower(filepath.Base(toks[0]))
+	switch base {
+	case "echo", "printf", "grep", "rg", "sed", "awk":
 		return false
 	}
 	for i := 1; i < len(toks); i++ {
@@ -325,21 +289,16 @@ func comandoSomenteLeitura(bin string, toks []string) bool {
 // ClassificarErroUso distingue erros reais de uso/sintaxe atribuíveis ao comando executado
 // de mensagens citadas em saídas bem-sucedidas, leituras de arquivo ou testes falhos.
 func ClassificarErroUso(ferramenta, subferramenta string, ehExecucaoTeste bool, exitCode *int, isError bool, saida string) bool {
-	// Só há erro de uso real quando a invocação efetivamente falhou.
 	falhou := isError || (exitCode != nil && *exitCode != 0)
 	if !falhou {
 		return false
 	}
-	// Leituras e buscas de conteúdo nunca geram erro de uso por texto citado no arquivo.
 	if ferramenta == "read" || ferramenta == "grep" || ferramenta == "glob" {
 		return false
 	}
-	// Execução de testes falhos que citam "unknown flag" ou "syntax error" não é erro de uso do coordenador.
 	if ehExecucaoTeste || pareceSaidaDeTeste(saida) {
 		return false
 	}
-
-	// Envelope estruturado do orq: {"error":{"code":"uso",...}}
 	if subferramenta == "orq" {
 		if envelopeOrqUso(saida) {
 			return true
@@ -348,8 +307,6 @@ func ClassificarErroUso(ferramenta, subferramenta string, ehExecucaoTeste bool, 
 			return true
 		}
 	}
-
-	// Analisa somente as primeiras linhas de diagnóstico atribuíveis ao binário/shell.
 	linhas := strings.Split(strings.TrimSpace(saida), "\n")
 	limite := min(len(linhas), 8)
 	for i := 0; i < limite; i++ {
@@ -357,7 +314,6 @@ func ClassificarErroUso(ferramenta, subferramenta string, ehExecucaoTeste bool, 
 		if l == "" {
 			continue
 		}
-		// Ignora linhas de diff ou citações indentadas de código/teste.
 		if strings.HasPrefix(l, "+") || strings.HasPrefix(l, "-") || strings.HasPrefix(l, ">") {
 			continue
 		}

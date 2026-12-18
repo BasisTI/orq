@@ -45,7 +45,7 @@ func TestMatriz1ExtratorShellAgrupadoHeredocEScripts(t *testing.T) {
 		t.Fatalf("esperava 3 eventos (1 coordenador + 1 filho confirmado + 1 órfão), veio %d", len(lote.Eventos))
 	}
 	coord := lote.Eventos[0]
-	if coord.Origem != "coordenador" || coord.ComandosEscritos != 2 || !coord.CurtoCircuito || coord.Subferramenta == nil || *coord.Subferramenta != "script:despachar" {
+	if coord.Origem != "coordenador" || coord.ComandosEscritos != 2 || !coord.CurtoCircuito || coord.Subferramenta == nil || *coord.Subferramenta != "script" {
 		t.Fatalf("evento coordenador inesperado: %+v", coord)
 	}
 	if lote.Eventos[1].Origem != "script_interno" || lote.Eventos[1].FilhoOrfao {
