@@ -16,16 +16,17 @@ import (
 
 // Enums fechados e limites de privacidade para telemetria de consumo do coordenador (US #146).
 var (
-	HarnessesConsumo   = []string{"claude", "codex", "agy", "canonico", "script"}
-	OrigensConsumo     = []string{"coordenador", "script_interno"}
-	FasesConsumo       = []string{"despacho", "execucao", "revisao", "espera", "acompanhamento", "fechamento", "nao_classificada"}
-	PapeisConsumo      = []string{"coordenador", "planejamento", "implementacao", "revisao"}
-	FerramentasConsumo = []string{"shell", "read", "edit", "write", "grep", "glob", "web", "mcp", "script", "agent", "outro"}
-	ResultadosConsumo  = []string{"ok", "erro_execucao", "erro_uso", "timeout", "cancelada", "desconhecido"}
-	EsforcosConsumo    = []string{"low", "medium", "high", "max", "none", "outro"}
-	FamiliasConsumo    = []string{"claude", "gpt", "gemini", "deepseek", "glm", "kimi", "outro"}
-	EscoposTurno       = []string{"unico", "compartilhado"}
-	ModosTokensConsumo = []string{"delta", "acumulado"}
+	HarnessesConsumo     = []string{"claude", "codex", "agy", "canonico", "script"}
+	OrigensConsumo       = []string{"coordenador", "script_interno"}
+	FasesConsumo         = []string{"despacho", "execucao", "revisao", "espera", "acompanhamento", "fechamento", "nao_classificada"}
+	PapeisConsumo        = []string{"coordenador", "planejamento", "implementacao", "revisao"}
+	FerramentasConsumo   = []string{"shell", "read", "edit", "write", "grep", "glob", "web", "mcp", "script", "agent", "outro"}
+	ResultadosConsumo    = []string{"ok", "erro_execucao", "erro_uso", "timeout", "cancelada", "desconhecido"}
+	EsforcosConsumo      = []string{"low", "medium", "high", "max", "none", "outro"}
+	FamiliasConsumo      = []string{"claude", "gpt", "gemini", "deepseek", "glm", "kimi", "outro"}
+	EscoposTurno         = []string{"unico", "compartilhado"}
+	ModosTokensConsumo   = []string{"delta", "acumulado"}
+	SinaisErroUsoConsumo = []string{"nenhum", "envelope_uso", "texto_uso", "saida_teste"}
 )
 
 // ModelosConsumoPermitidos é o catálogo fechado de identificadores de modelo aceitos na telemetria
@@ -93,6 +94,7 @@ type EventoConsumoFerramenta struct {
 	Rodada                    *int    `json:"rodada,omitempty"`
 	SessaoHash                string  `json:"sessao_hash"`
 	ChaveEvento               string  `json:"chave_evento"`
+	ChaveTurno                *string `json:"chave_turno,omitempty"`
 	PaiChave                  *string `json:"pai_chave,omitempty"`
 	Harness                   string  `json:"harness"`
 	Origem                    string  `json:"origem"`
@@ -111,6 +113,9 @@ type EventoConsumoFerramenta struct {
 	Agrupada                  bool    `json:"agrupada"`
 	CurtoCircuito             bool    `json:"curto_circuito"`
 	EsperaExplicita           bool    `json:"espera_explicita"`
+	EhExecucaoTeste           bool    `json:"eh_execucao_teste,omitempty"`
+	CodigoSaida               *int    `json:"codigo_saida,omitempty"`
+	SinalErroUso              *string `json:"sinal_erro_uso,omitempty"`
 	ErroUso                   bool    `json:"erro_uso"`
 	ConsultaAjuda             bool    `json:"consulta_ajuda"`
 	Truncamento               bool    `json:"truncamento"`
@@ -472,6 +477,14 @@ func validarEventoConsumo(e *EventoConsumoFerramenta) error {
 	if e.CharsResposta != nil && *e.CharsResposta < 0 {
 		return uso("chars_resposta negativo", "use 0 ou mais")
 	}
+	if e.ChaveTurno != nil {
+		if err := validarHashOpaco("chave_turno", *e.ChaveTurno); err != nil {
+			return err
+		}
+	}
+	if e.SinalErroUso != nil && !contem(SinaisErroUsoConsumo, *e.SinalErroUso) {
+		return uso("sinal_erro_uso inválido", "use "+strings.Join(SinaisErroUsoConsumo, ", "))
+	}
 	var err error
 	if e.InicioEm, err = normalizarInstantePrecisoOpt("inicio_em", e.InicioEm); err != nil {
 		return err
@@ -688,6 +701,48 @@ func mesclarInt64Opt(campo string, atual, novo *int64, mudou *bool) (*int64, err
 	return atual, nil
 }
 
+// ClassificarErroUsoEstruturado aplica a regra fechada de erro de uso a partir de fatos
+// conciliados da chamada (ferramenta, subferramenta, ehExecucaoTeste) e da resposta
+// (codigoSaida, sinal), sem depender de texto bruto (P3/B4).
+func ClassificarErroUsoEstruturado(ferramenta, subferramenta string, ehExecucaoTeste bool, codigoSaida *int, sinal string) bool {
+	if ferramenta == "read" || ferramenta == "grep" || ferramenta == "glob" {
+		return false
+	}
+	if ehExecucaoTeste || sinal == "saida_teste" {
+		return false
+	}
+	if sinal == "envelope_uso" || sinal == "texto_uso" {
+		return true
+	}
+	if subferramenta == "orq" && codigoSaida != nil && *codigoSaida == 2 {
+		return true
+	}
+	return false
+}
+
+func reconciliarClassificacaoEvento(ev *EventoConsumoFerramenta) {
+	if ev.Resultado != "erro_execucao" && ev.Resultado != "erro_uso" {
+		return
+	}
+	if ev.SinalErroUso == nil && ev.CodigoSaida == nil {
+		return
+	}
+	subf := ""
+	if ev.Subferramenta != nil {
+		subf = *ev.Subferramenta
+	}
+	sinal := ""
+	if ev.SinalErroUso != nil {
+		sinal = *ev.SinalErroUso
+	}
+	ev.ErroUso = ClassificarErroUsoEstruturado(ev.Ferramenta, subf, ev.EhExecucaoTeste, ev.CodigoSaida, sinal)
+	if ev.ErroUso {
+		ev.Resultado = "erro_uso"
+	} else {
+		ev.Resultado = "erro_execucao"
+	}
+}
+
 func mesclarEventoConsumo(atual, novo EventoConsumoFerramenta) (EventoConsumoFerramenta, bool, error) {
 	if atual.Harness != novo.Harness {
 		return atual, false, conflitoConsumo("harness")
@@ -698,36 +753,40 @@ func mesclarEventoConsumo(atual, novo EventoConsumoFerramenta) (EventoConsumoFer
 	mudou := false
 	res := atual
 
-	// B4: resultado isolado sem papel explícito preserva o papel já gravado; papel explícito conflitante é recusado.
-	if atual.Papel != novo.Papel {
-		switch {
-		case novo.ResultadoIsolado && novo.PapelImplicito:
-			// preserva atual.Papel
-		case atual.ResultadoIsolado && !novo.ResultadoIsolado && atual.Papel == "coordenador":
-			res.Papel = novo.Papel
-			mudou = true
-		default:
-			return atual, false, conflitoConsumo("papel")
-		}
+	// P3/B4: presença e origem do papel são separadas do valor padrão.
+	// Um papel explícito vence uma ausência (implícito) nos dois sentidos; dois papéis explícitos
+	// divergentes geram conflito.
+	switch {
+	case atual.PapelImplicito && !novo.PapelImplicito:
+		res.Papel = novo.Papel
+		res.PapelImplicito = false
+		mudou = true
+	case !atual.PapelImplicito && novo.PapelImplicito:
+		// preserva atual.Papel explícito
+	case atual.Papel != novo.Papel:
+		return atual, false, conflitoConsumo("papel")
 	}
 
-	// B4: se o novo registro é um tool_result isolado, preserva metadados de chamada já gravados;
-	// se o registro atual era um tool_result isolado e chegou o tool_call completo, completa os campos de chamada.
+	// P3/B4: conciliação entre metadados da chamada (tool_call) e da resposta (tool_result).
+	houveConciliacaoChamadaResposta := false
 	switch {
 	case novo.ResultadoIsolado && !atual.ResultadoIsolado:
-		// Mantém Ferramenta, Subferramenta, ComandosEscritos, Agrupada, CurtoCircuito, EsperaExplicita, ConsultaAjuda de atual.
+		// Mantém Ferramenta, Subferramenta, ComandosEscritos, Agrupada, CurtoCircuito, EsperaExplicita, ConsultaAjuda, EhExecucaoTeste de atual.
 		if novo.Ferramenta != "outro" && novo.Ferramenta != atual.Ferramenta {
 			return atual, false, conflitoConsumo("ferramenta")
 		}
+		houveConciliacaoChamadaResposta = true
 	case atual.ResultadoIsolado && !novo.ResultadoIsolado:
 		res.Ferramenta = novo.Ferramenta
 		res.ComandosEscritos = novo.ComandosEscritos
 		res.Agrupada = novo.Agrupada
 		res.CurtoCircuito = novo.CurtoCircuito
 		res.EsperaExplicita = novo.EsperaExplicita
+		res.EhExecucaoTeste = novo.EhExecucaoTeste
 		res.ConsultaAjuda = novo.ConsultaAjuda
 		res.ResultadoIsolado = false
 		mudou = true
+		houveConciliacaoChamadaResposta = true
 	default:
 		if atual.Ferramenta != novo.Ferramenta {
 			return atual, false, conflitoConsumo("ferramenta")
@@ -749,6 +808,9 @@ func mesclarEventoConsumo(atual, novo EventoConsumoFerramenta) (EventoConsumoFer
 		return atual, false, err
 	}
 	if res.Rodada, err = mesclarIntOpt("rodada", atual.Rodada, novo.Rodada, &mudou); err != nil {
+		return atual, false, err
+	}
+	if res.ChaveTurno, err = mesclarStrOpt("chave_turno", atual.ChaveTurno, novo.ChaveTurno, &mudou); err != nil {
 		return atual, false, err
 	}
 	if res.PaiChave, err = mesclarStrOpt("pai_chave", atual.PaiChave, novo.PaiChave, &mudou); err != nil {
@@ -778,6 +840,12 @@ func mesclarEventoConsumo(atual, novo EventoConsumoFerramenta) (EventoConsumoFer
 	if res.CharsResposta, err = mesclarInt64Opt("chars_resposta", atual.CharsResposta, novo.CharsResposta, &mudou); err != nil {
 		return atual, false, err
 	}
+	if res.CodigoSaida, err = mesclarIntOpt("codigo_saida", atual.CodigoSaida, novo.CodigoSaida, &mudou); err != nil {
+		return atual, false, err
+	}
+	if res.SinalErroUso, err = mesclarStrOpt("sinal_erro_uso", atual.SinalErroUso, novo.SinalErroUso, &mudou); err != nil {
+		return atual, false, err
+	}
 	if atual.Fase != novo.Fase {
 		if atual.Fase == "nao_classificada" && novo.Fase != "nao_classificada" {
 			res.Fase = novo.Fase
@@ -787,9 +855,13 @@ func mesclarEventoConsumo(atual, novo EventoConsumoFerramenta) (EventoConsumoFer
 		}
 	}
 	if atual.Resultado != novo.Resultado {
+		ehParErro := (atual.Resultado == "erro_execucao" || atual.Resultado == "erro_uso") &&
+			(novo.Resultado == "erro_execucao" || novo.Resultado == "erro_uso")
 		if atual.Resultado == "desconhecido" && novo.Resultado != "desconhecido" {
 			res.Resultado = novo.Resultado
 			mudou = true
+		} else if ehParErro && houveConciliacaoChamadaResposta {
+			// Será reclassificado de forma determinística abaixo com os fatos conciliados.
 		} else if novo.Resultado != "desconhecido" {
 			return atual, false, conflitoConsumo("resultado")
 		}
@@ -824,14 +896,24 @@ func mesclarEventoConsumo(atual, novo EventoConsumoFerramenta) (EventoConsumoFer
 		}
 		return cur, conflitoConsumo(campo)
 	}
-	if res.ErroUso, err = completarBool("erro_uso", atual.ErroUso, novo.ErroUso); err != nil {
-		return atual, false, err
-	}
 	if res.Truncamento, err = completarBool("truncamento", atual.Truncamento, novo.Truncamento); err != nil {
 		return atual, false, err
 	}
 	if res.LeituraRepetidaSemMudanca, err = completarBool("leitura_repetida_sem_mudanca", atual.LeituraRepetidaSemMudanca, novo.LeituraRepetidaSemMudanca); err != nil {
 		return atual, false, err
+	}
+	// P3/B4: classifica erro_uso após conciliar chamada e resposta com sinais estruturados fechados.
+	if (res.Resultado == "erro_execucao" || res.Resultado == "erro_uso") && (res.SinalErroUso != nil || res.CodigoSaida != nil) {
+		antesErroUso := res.ErroUso
+		antesResultado := res.Resultado
+		reconciliarClassificacaoEvento(&res)
+		if res.ErroUso != antesErroUso || res.Resultado != antesResultado {
+			mudou = true
+		}
+	} else {
+		if res.ErroUso, err = completarBool("erro_uso", atual.ErroUso, novo.ErroUso); err != nil {
+			return atual, false, err
+		}
 	}
 	if atual.FilhoOrfao && !novo.FilhoOrfao && res.PaiChave != nil {
 		res.FilhoOrfao = false
@@ -847,7 +929,13 @@ func mesclarTurnoConsumo(atual, novo EventoConsumoTurno) (EventoConsumoTurno, bo
 	if atual.Papel != novo.Papel {
 		return atual, false, conflitoConsumo("turno.papel")
 	}
-	// B8: replay parcial antigo sem usage de um turno que já tem usage efetivo no banco: preserva intacto sem conflito.
+	// P2/B9: mudança explícita de modo (delta vs acumulado) no mesmo turno com usage é sempre conflito,
+	// mesmo que os números coincidam (ex.: delta 100 vs acumulado 100).
+	if atual.TemUsage && novo.TemUsage && atual.ModoTokens != novo.ModoTokens {
+		return atual, false, conflitoConsumo("turno.modo_tokens")
+	}
+	// P1/B8: replay parcial antigo sem usage de um turno que já tem usage efetivo no banco:
+	// o escopo e a ferramenta serão derivados dos vínculos persistentes em reconciliarEscopoTurno.
 	if atual.TemUsage && !novo.TemUsage {
 		if atual.EscopoTurno == "unico" && novo.EscopoTurno == "compartilhado" {
 			res := atual
@@ -870,8 +958,10 @@ func mesclarTurnoConsumo(atual, novo EventoConsumoTurno) (EventoConsumoTurno, bo
 			res.Ferramenta = nil
 			res.Subferramenta = nil
 			mudou = true
-		case atual.EscopoTurno == "compartilhado" && novo.EscopoTurno == "unico" && !novo.TemUsage:
-			// B8: replay parcial sem usage não rebaixa turno já conhecido como compartilhado.
+		case atual.EscopoTurno == "compartilhado" && novo.EscopoTurno == "unico":
+			// P1/B8: escopo_turno é derivado do conjunto persistido de vínculos; um lote parcial
+			// (com ou sem usage) que contém apenas uma das chamadas não rebaixa nem conflita com
+			// um turno já conhecido como compartilhado.
 		default:
 			return atual, false, conflitoConsumo("turno.escopo_turno")
 		}
@@ -887,11 +977,20 @@ func mesclarTurnoConsumo(atual, novo EventoConsumoTurno) (EventoConsumoTurno, bo
 		return atual, false, err
 	}
 	if res.EscopoTurno == "unico" {
-		if res.Ferramenta, err = mesclarStrOpt("turno.ferramenta", atual.Ferramenta, novo.Ferramenta, &mudou); err != nil {
-			return atual, false, err
-		}
-		if res.Subferramenta, err = mesclarStrOpt("turno.subferramenta", atual.Subferramenta, novo.Subferramenta, &mudou); err != nil {
-			return atual, false, err
+		// P1/B8: ferramenta e escopo do turno são derivados do conjunto de chamadas vinculadas;
+		// ferramentas distintas no mesmo turno (com ou sem usage) promovem o turno a compartilhado.
+		if atual.Ferramenta != nil && novo.Ferramenta != nil && *atual.Ferramenta != *novo.Ferramenta {
+			res.EscopoTurno = "compartilhado"
+			res.Ferramenta = nil
+			res.Subferramenta = nil
+			mudou = true
+		} else {
+			if res.Ferramenta, err = mesclarStrOpt("turno.ferramenta", atual.Ferramenta, novo.Ferramenta, &mudou); err != nil {
+				return atual, false, err
+			}
+			if res.Subferramenta, err = mesclarStrOpt("turno.subferramenta", atual.Subferramenta, novo.Subferramenta, &mudou); err != nil {
+				return atual, false, err
+			}
 		}
 	}
 	if res.Modelo, err = mesclarStrOpt("turno.modelo", atual.Modelo, novo.Modelo, &mudou); err != nil {
@@ -1041,8 +1140,17 @@ func (s *Store) RegistrarConsumo(ctx context.Context, coord *Coordenador, ondaID
 			}
 		}
 
+		type chaveTurnoSessao struct {
+			sessaoHash string
+			chaveTurno string
+		}
+		turnosParaReconciliar := map[chaveTurnoSessao]bool{}
+
 		for i := range lote.Eventos {
 			e := lote.Eventos[i]
+			if e.ChaveTurno != nil {
+				turnosParaReconciliar[chaveTurnoSessao{e.SessaoHash, *e.ChaveTurno}] = true
+			}
 			if e.Origem == "script_interno" {
 				if e.PaiChave == nil {
 					e.FilhoOrfao = true
@@ -1081,16 +1189,16 @@ func (s *Store) RegistrarConsumo(ctx context.Context, coord *Coordenador, ondaID
 			}
 			if !achou {
 				if _, err := tx.ExecContext(ctx, `INSERT INTO consumo_ferramenta
-					(onda_id, projeto, ref, ciclo, rodada, sessao_hash, chave_evento, pai_chave,
-					 harness, origem, fase, papel, modelo, esforco, familia, ferramenta, subferramenta,
+					(onda_id, projeto, ref, ciclo, rodada, sessao_hash, chave_evento, chave_turno, pai_chave,
+					 harness, origem, fase, papel, papel_implicito, modelo, esforco, familia, ferramenta, subferramenta,
 					 inicio_em, fim_em, duracao_ms, resultado, comandos_escritos, agrupada, curto_circuito,
-					 espera_explicita, erro_uso, consulta_ajuda, truncamento, leitura_repetida_sem_mudanca,
+					 espera_explicita, eh_execucao_teste, codigo_saida, sinal_erro_uso, erro_uso, consulta_ajuda, truncamento, leitura_repetida_sem_mudanca,
 					 identidade_ambigua, filho_orfao, resultado_isolado, chars_resposta, registrado_em, atualizado_em)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-					ondaID, e.Projeto, e.Ref, e.Ciclo, e.Rodada, e.SessaoHash, e.ChaveEvento, e.PaiChave,
-					e.Harness, e.Origem, e.Fase, e.Papel, e.Modelo, e.Esforco, e.Familia, e.Ferramenta, e.Subferramenta,
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					ondaID, e.Projeto, e.Ref, e.Ciclo, e.Rodada, e.SessaoHash, e.ChaveEvento, e.ChaveTurno, e.PaiChave,
+					e.Harness, e.Origem, e.Fase, e.Papel, e.PapelImplicito, e.Modelo, e.Esforco, e.Familia, e.Ferramenta, e.Subferramenta,
 					e.InicioEm, e.FimEm, e.DuracaoMS, e.Resultado, e.ComandosEscritos, e.Agrupada, e.CurtoCircuito,
-					e.EsperaExplicita, e.ErroUso, e.ConsultaAjuda, e.Truncamento, e.LeituraRepetidaSemMudanca,
+					e.EsperaExplicita, e.EhExecucaoTeste, e.CodigoSaida, e.SinalErroUso, e.ErroUso, e.ConsultaAjuda, e.Truncamento, e.LeituraRepetidaSemMudanca,
 					e.IdentidadeAmbigua, e.FilhoOrfao, e.ResultadoIsolado, e.CharsResposta, agora, agora); err != nil {
 					return err
 				}
@@ -1109,22 +1217,29 @@ func (s *Store) RegistrarConsumo(ctx context.Context, coord *Coordenador, ondaID
 			if err != nil {
 				return err
 			}
+			if mesclado.ChaveTurno != nil {
+				turnosParaReconciliar[chaveTurnoSessao{mesclado.SessaoHash, *mesclado.ChaveTurno}] = true
+			}
 			if !mudou {
 				res.Duplicados++
 				continue
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE consumo_ferramenta
-				SET projeto = ?, ref = ?, ciclo = ?, rodada = ?, pai_chave = ?, fase = ?,
+				SET projeto = ?, ref = ?, ciclo = ?, rodada = ?, chave_turno = ?, pai_chave = ?, fase = ?,
+				    papel = ?, papel_implicito = ?,
 				    modelo = ?, esforco = ?, familia = ?, ferramenta = ?, subferramenta = ?,
 				    inicio_em = ?, fim_em = ?, duracao_ms = ?, resultado = ?,
-				    comandos_escritos = ?, agrupada = ?, curto_circuito = ?, espera_explicita = ?, consulta_ajuda = ?,
+				    comandos_escritos = ?, agrupada = ?, curto_circuito = ?, espera_explicita = ?,
+				    eh_execucao_teste = ?, codigo_saida = ?, sinal_erro_uso = ?, consulta_ajuda = ?,
 				    erro_uso = ?, truncamento = ?, leitura_repetida_sem_mudanca = ?,
 				    filho_orfao = ?, resultado_isolado = ?, chars_resposta = ?, atualizado_em = ?
 				WHERE id = ?`,
-				mesclado.Projeto, mesclado.Ref, mesclado.Ciclo, mesclado.Rodada, mesclado.PaiChave, mesclado.Fase,
+				mesclado.Projeto, mesclado.Ref, mesclado.Ciclo, mesclado.Rodada, mesclado.ChaveTurno, mesclado.PaiChave, mesclado.Fase,
+				mesclado.Papel, mesclado.PapelImplicito,
 				mesclado.Modelo, mesclado.Esforco, mesclado.Familia, mesclado.Ferramenta, mesclado.Subferramenta,
 				mesclado.InicioEm, mesclado.FimEm, mesclado.DuracaoMS, mesclado.Resultado,
-				mesclado.ComandosEscritos, mesclado.Agrupada, mesclado.CurtoCircuito, mesclado.EsperaExplicita, mesclado.ConsultaAjuda,
+				mesclado.ComandosEscritos, mesclado.Agrupada, mesclado.CurtoCircuito, mesclado.EsperaExplicita,
+				mesclado.EhExecucaoTeste, mesclado.CodigoSaida, mesclado.SinalErroUso, mesclado.ConsultaAjuda,
 				mesclado.ErroUso, mesclado.Truncamento, mesclado.LeituraRepetidaSemMudanca,
 				mesclado.FilhoOrfao, mesclado.ResultadoIsolado, mesclado.CharsResposta, agora, idExistente); err != nil {
 				return err
@@ -1136,6 +1251,7 @@ func (s *Store) RegistrarConsumo(ctx context.Context, coord *Coordenador, ondaID
 		sessoesAcumParaRecalcular := map[string]bool{}
 
 		for _, t := range lote.Turnos {
+			turnosParaReconciliar[chaveTurnoSessao{t.SessaoHash, t.ChaveTurno}] = true
 			var outraOnda int64
 			errDupOnda := tx.QueryRowContext(ctx, `SELECT t.onda_id FROM consumo_turno_tokens t JOIN onda o ON o.id = t.onda_id
 				WHERE t.sessao_hash = ? AND t.chave_turno = ? AND t.onda_id <> ? AND o.dono_id IS NOT DISTINCT FROM ? LIMIT 1`,
@@ -1205,6 +1321,18 @@ func (s *Store) RegistrarConsumo(ctx context.Context, coord *Coordenador, ondaID
 			}
 		}
 
+		// 3a. P1/B8: deriva escopo e ferramenta de cada turno tocado a partir do conjunto persistido
+		// de chamadas distintas vinculadas a (onda_id, sessao_hash, chave_turno).
+		for tk := range turnosParaReconciliar {
+			mudouEscopo, err := reconciliarEscopoTurno(ctx, tx, ondaID, tk.sessaoHash, tk.chaveTurno, agora)
+			if err != nil {
+				return err
+			}
+			if mudouEscopo {
+				res.TurnosCompletados++
+			}
+		}
+
 		// B9: recalcula deltas em ordem temporal para toda sessão que recebeu/completou turnos acumulados,
 		// garantindo resultado determinístico sob ordem inversa, concorrência e complementação.
 		for sessHash := range sessoesAcumParaRecalcular {
@@ -1245,17 +1373,17 @@ func (s *Store) RegistrarConsumo(ctx context.Context, coord *Coordenador, ondaID
 func lerEventoConsumoPorChave(ctx context.Context, q querier, ondaID int64, sessaoHash, chave string) (EventoConsumoFerramenta, int64, bool, error) {
 	var id int64
 	var e EventoConsumoFerramenta
-	err := q.QueryRowContext(ctx, `SELECT id, projeto, ref, ciclo, rodada, sessao_hash, chave_evento, pai_chave,
-		harness, origem, fase, papel, modelo, esforco, familia, ferramenta, subferramenta,
+	err := q.QueryRowContext(ctx, `SELECT id, projeto, ref, ciclo, rodada, sessao_hash, chave_evento, chave_turno, pai_chave,
+		harness, origem, fase, papel, papel_implicito, modelo, esforco, familia, ferramenta, subferramenta,
 		inicio_em, fim_em, duracao_ms, resultado, comandos_escritos, agrupada, curto_circuito,
-		espera_explicita, erro_uso, consulta_ajuda, truncamento, leitura_repetida_sem_mudanca,
+		espera_explicita, eh_execucao_teste, codigo_saida, sinal_erro_uso, erro_uso, consulta_ajuda, truncamento, leitura_repetida_sem_mudanca,
 		identidade_ambigua, filho_orfao, resultado_isolado, chars_resposta
 		FROM consumo_ferramenta WHERE onda_id = ? AND sessao_hash = ? AND chave_evento = ?`,
 		ondaID, sessaoHash, chave).Scan(
-		&id, &e.Projeto, &e.Ref, &e.Ciclo, &e.Rodada, &e.SessaoHash, &e.ChaveEvento, &e.PaiChave,
-		&e.Harness, &e.Origem, &e.Fase, &e.Papel, &e.Modelo, &e.Esforco, &e.Familia, &e.Ferramenta, &e.Subferramenta,
+		&id, &e.Projeto, &e.Ref, &e.Ciclo, &e.Rodada, &e.SessaoHash, &e.ChaveEvento, &e.ChaveTurno, &e.PaiChave,
+		&e.Harness, &e.Origem, &e.Fase, &e.Papel, &e.PapelImplicito, &e.Modelo, &e.Esforco, &e.Familia, &e.Ferramenta, &e.Subferramenta,
 		&e.InicioEm, &e.FimEm, &e.DuracaoMS, &e.Resultado, &e.ComandosEscritos, &e.Agrupada, &e.CurtoCircuito,
-		&e.EsperaExplicita, &e.ErroUso, &e.ConsultaAjuda, &e.Truncamento, &e.LeituraRepetidaSemMudanca,
+		&e.EsperaExplicita, &e.EhExecucaoTeste, &e.CodigoSaida, &e.SinalErroUso, &e.ErroUso, &e.ConsultaAjuda, &e.Truncamento, &e.LeituraRepetidaSemMudanca,
 		&e.IdentidadeAmbigua, &e.FilhoOrfao, &e.ResultadoIsolado, &e.CharsResposta)
 	if err == sql.ErrNoRows {
 		return EventoConsumoFerramenta{}, 0, false, nil
@@ -1264,6 +1392,106 @@ func lerEventoConsumoPorChave(ctx context.Context, q querier, ondaID int64, sess
 		return EventoConsumoFerramenta{}, 0, false, err
 	}
 	return e, id, true, nil
+}
+
+// reconciliarEscopoTurno deriva escopo_turno, ferramenta, subferramenta e US de um turno a partir
+// do conjunto persistido de chamadas distintas vinculadas por (onda_id, sessao_hash, chave_turno) (P1/B8).
+func reconciliarEscopoTurno(ctx context.Context, tx *tx, ondaID int64, sessaoHash, chaveTurno, agora string) (bool, error) {
+	turno, idTurno, achou, err := lerTurnoConsumoPorChave(ctx, tx, ondaID, sessaoHash, chaveTurno)
+	if err != nil || !achou {
+		return false, err
+	}
+	type callVinculo struct {
+		ferramenta    string
+		subferramenta *string
+		projeto       *string
+		ref           *int
+		ciclo         *int
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT ferramenta, subferramenta, projeto, ref, ciclo
+		FROM consumo_ferramenta
+		WHERE onda_id = ? AND sessao_hash = ? AND chave_turno = ? AND origem = 'coordenador'`,
+		ondaID, sessaoHash, chaveTurno)
+	if err != nil {
+		return false, err
+	}
+	var calls []callVinculo
+	for rows.Next() {
+		var c callVinculo
+		if err := rows.Scan(&c.ferramenta, &c.subferramenta, &c.projeto, &c.ref, &c.ciclo); err != nil {
+			rows.Close()
+			return false, err
+		}
+		calls = append(calls, c)
+	}
+	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	if len(calls) == 0 {
+		return false, nil
+	}
+
+	usDistintas := map[string]bool{}
+	for _, c := range calls {
+		if c.projeto != nil && c.ref != nil {
+			usDistintas[fmt.Sprintf("%s/%d", *c.projeto, *c.ref)] = true
+		}
+	}
+
+	novoEscopo := turno.EscopoTurno
+	novaFerr := turno.Ferramenta
+	novaSubf := turno.Subferramenta
+	novoProj, novoRef, novoCiclo := turno.Projeto, turno.Ref, turno.Ciclo
+
+	if len(calls) > 1 || len(usDistintas) > 1 {
+		novoEscopo = "compartilhado"
+		novaFerr = nil
+		novaSubf = nil
+		if len(usDistintas) > 1 {
+			novoProj, novoRef, novoCiclo = nil, nil, nil
+		}
+	} else if turno.EscopoTurno == "unico" {
+		f := calls[0].ferramenta
+		novaFerr = &f
+		novaSubf = calls[0].subferramenta
+	}
+
+	eqStrPtr := func(a, b *string) bool {
+		if a == nil && b == nil {
+			return true
+		}
+		if a == nil || b == nil {
+			return false
+		}
+		return *a == *b
+	}
+	eqIntPtr := func(a, b *int) bool {
+		if a == nil && b == nil {
+			return true
+		}
+		if a == nil || b == nil {
+			return false
+		}
+		return *a == *b
+	}
+	if novoEscopo == turno.EscopoTurno &&
+		eqStrPtr(novaFerr, turno.Ferramenta) &&
+		eqStrPtr(novaSubf, turno.Subferramenta) &&
+		eqStrPtr(novoProj, turno.Projeto) &&
+		eqIntPtr(novoRef, turno.Ref) &&
+		eqIntPtr(novoCiclo, turno.Ciclo) {
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE consumo_turno_tokens
+		SET escopo_turno = ?, ferramenta = ?, subferramenta = ?, projeto = ?, ref = ?, ciclo = ?, atualizado_em = ?
+		WHERE id = ?`,
+		novoEscopo, novaFerr, novaSubf, novoProj, novoRef, novoCiclo, agora, idTurno); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func lerTurnoConsumoPorChave(ctx context.Context, q querier, ondaID int64, sessaoHash, chave string) (EventoConsumoTurno, int64, bool, error) {
@@ -1301,7 +1529,7 @@ func recalcularAcumuladosSessao(ctx context.Context, tx *tx, ondaID int64, sessa
 		acum_entrada, acum_saida, acum_cache_leitura, acum_cache_escrita
 		FROM consumo_turno_tokens
 		WHERE onda_id = ? AND sessao_hash = ? AND modo_tokens = 'acumulado' AND tem_usage = TRUE
-		ORDER BY COALESCE(ocorrido_em, '9999-12-31T23:59:59.999999999Z') ASC, chave_turno ASC, id ASC`,
+		ORDER BY COALESCE(ocorrido_em, '9999-12-31T23:59:59.999999999Z') ASC, chave_turno ASC`,
 		ondaID, sessaoHash)
 	if err != nil {
 		return err
@@ -1692,8 +1920,16 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 			return err
 		}
 
-		// 1a. B6: chamadas que iniciaram ANTES de --de mas atravessam a fronteira (fim_em > de)
-		// contribuem APENAS para a duração recortada (ocupado/espera), sem duplicar o contador discreto.
+		// 1a. P5/B6: forma primeiro a população visível de ondas e intervalos, incluindo os que
+		// atravessam --de (inicio_em < de && fim_em > de) sem começar na janela.
+		ondaSet := map[int64]bool{}
+		if f.OndaID != 0 {
+			ondaSet[f.OndaID] = true
+		}
+		for _, lc := range linhas {
+			ondaSet[lc.ondaID] = true
+		}
+
 		if deStr != "" {
 			var wCross []string
 			var aCross []any
@@ -1724,7 +1960,7 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 			if f.Subferramenta != "" {
 				wCross, aCross = append(wCross, "c.subferramenta = ?"), append(aCross, f.Subferramenta)
 			}
-			qCross := `SELECT c.inicio_em, c.fim_em, c.espera_explicita
+			qCross := `SELECT c.onda_id, c.inicio_em, c.fim_em, c.espera_explicita
 				FROM consumo_ferramenta c
 				JOIN onda o ON o.id = c.onda_id
 				LEFT JOIN us u ON u.projeto = c.projeto AND u.ref = c.ref
@@ -1746,9 +1982,10 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 				return err
 			}
 			for crows.Next() {
+				var oidCross int64
 				var iniS, fimS string
 				var esp bool
-				if err := crows.Scan(&iniS, &fimS, &esp); err != nil {
+				if err := crows.Scan(&oidCross, &iniS, &fimS, &esp); err != nil {
 					crows.Close()
 					return err
 				}
@@ -1756,6 +1993,7 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 				t2, err2 := time.Parse(time.RFC3339Nano, fimS)
 				if err1 == nil && err2 == nil {
 					if iv, ok := recortarIntervalo(intervalo{inicio: t1.UTC(), fim: t2.UTC()}, deT, ateT); ok {
+						ondaSet[oidCross] = true
 						if esp {
 							ivEsperaCross = append(ivEsperaCross, iv)
 						} else {
@@ -1770,14 +2008,7 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 			}
 		}
 
-		// 1b. Atividade simultânea do coordenador na mesma onda — B1: aplica o MESMO recorte de dono atual da US!
-		ondaSet := map[int64]bool{}
-		if f.OndaID != 0 {
-			ondaSet[f.OndaID] = true
-		}
-		for _, lc := range linhas {
-			ondaSet[lc.ondaID] = true
-		}
+		// 1b. Atividade simultânea do coordenador nas ondas visíveis (incluindo travessias) — B1/P5: aplica o MESMO recorte de dono atual da US!
 		if len(ondaSet) > 0 {
 			for oid := range ondaSet {
 				qGlob := `SELECT c.inicio_em, c.fim_em
@@ -2412,7 +2643,9 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 		}
 	}
 
-	// Qualidade e cobertura de revisão independente por conjunto de SHAs únicos e famílias conferidas (B10).
+	// Qualidade e cobertura de revisão independente por conjunto de SHAs únicos e famílias conferidas (P4/B10).
+	// Separa estritamente revisões exigidas (evidência de execução por SHA), realizadas e independentes comprovadas.
+	// Uma revisão NÃO prova a própria exigência e NÃO herda família executora de outro SHA do mesmo ciclo.
 	out.Rodadas = len(revisoes)
 	type shaKey struct {
 		projeto string
@@ -2420,7 +2653,6 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 		ciclo   int
 		sha     string
 	}
-	execFamsPorUSCiclo := map[chaveCicloMetrica]map[string]bool{}
 	execFamsPorSHA := map[shaKey]map[string]bool{}
 	revExigidas := map[shaKey]bool{}
 	revExcecao := map[shaKey]bool{}
@@ -2429,15 +2661,11 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 	revSemProvaSHAs := map[shaKey]bool{}
 
 	for _, c := range controles {
-		kCiclo := chaveCicloMetrica{c.projeto, c.ref, c.ciclo}
-		// B10: só considera família observada quando conferida sem divergência!
-		if c.papel == "implementacao" && c.conferido && !c.diverg && c.familia != "" {
-			if execFamsPorUSCiclo[kCiclo] == nil {
-				execFamsPorUSCiclo[kCiclo] = map[string]bool{}
-			}
-			execFamsPorUSCiclo[kCiclo][strings.ToLower(c.familia)] = true
-			if c.sha != "" {
-				sk := shaKey{c.projeto, c.ref, c.ciclo, strings.ToLower(c.sha)}
+		if c.papel == "implementacao" && c.sha != "" {
+			sk := shaKey{c.projeto, c.ref, c.ciclo, strings.ToLower(c.sha)}
+			revExigidas[sk] = true
+			// P4/B10: só considera família executora quando conferida sem divergência para aquele SHA exato.
+			if c.conferido && !c.diverg && c.familia != "" {
 				if execFamsPorSHA[sk] == nil {
 					execFamsPorSHA[sk] = map[string]bool{}
 				}
@@ -2446,7 +2674,6 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 		}
 		if c.papel == "revisao" && c.sha != "" {
 			sk := shaKey{c.projeto, c.ref, c.ciclo, strings.ToLower(c.sha)}
-			revExigidas[sk] = true
 			if c.excecaoFamilia {
 				revExcecao[sk] = true
 			}
@@ -2463,16 +2690,14 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 		if r.SHA != nil {
 			shaStr = strings.ToLower(*r.SHA)
 		}
-		sk := shaKey{r.Projeto, r.Ref, r.Ciclo, shaStr}
-		if shaStr != "" {
-			revExigidas[sk] = true
-			revRealizadasSHAs[sk] = true
-		} else {
+		if shaStr == "" {
 			// Revisão sem SHA não pode comprovar independência por SHA.
 			out.Resumo.Qualidade.RevisoesSemProvaIndep++
 			out.Resumo.Lacunas.RevisoesSemProvaIndep++
 			continue
 		}
+		sk := shaKey{r.Projeto, r.Ref, r.Ciclo, shaStr}
+		revRealizadasSHAs[sk] = true
 		if revExcecao[sk] {
 			continue
 		}
@@ -2480,10 +2705,8 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 		if r.Familia != nil {
 			revFam = strings.ToLower(*r.Familia)
 		}
+		// P4/B10: exige prova de execução vinculada exatamente ao SHA revisto (sem fallback para outro SHA do ciclo).
 		execFams := execFamsPorSHA[sk]
-		if len(execFams) == 0 {
-			execFams = execFamsPorUSCiclo[chaveCicloMetrica{r.Projeto, r.Ref, r.Ciclo}]
-		}
 		if revFam == "" || len(execFams) == 0 {
 			revSemProvaSHAs[sk] = true
 			continue
@@ -2501,7 +2724,9 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 	out.Resumo.Qualidade.RevisoesComExcecaoFamilia = len(revExcecao)
 	out.Resumo.Qualidade.RevisoesSemProvaIndep += len(revSemProvaSHAs)
 	out.Resumo.Lacunas.RevisoesSemProvaIndep = out.Resumo.Qualidade.RevisoesSemProvaIndep
-	if out.Resumo.Qualidade.RevisoesExigidas > 0 {
+	// P4/B10: sem evidência do SHA revisto (ou com qualquer revisão sem prova de independência),
+	// retorna lacuna explícita e percentual nulo.
+	if out.Resumo.Qualidade.RevisoesExigidas > 0 && out.Resumo.Qualidade.RevisoesSemProvaIndep == 0 {
 		v := pct(out.Resumo.Qualidade.RevisoesIndependentes, out.Resumo.Qualidade.RevisoesExigidas)
 		out.Resumo.Qualidade.CoberturaRevisaoIndepPct = &v
 	}
@@ -2513,10 +2738,17 @@ func (s *Store) ConsultarConsumo(ctx context.Context, coord *Coordenador, f Filt
 			out.Resumo.Qualidade.FalsosAceites++
 		}
 	}
-	// B10: qualidade só é completamente verificável quando existem revisões exigidas, todas realizadas,
-	// todas com achados informados e sem lacuna de prova de independência.
-	out.Resumo.Qualidade.QualidadeCompletaVerificav = out.Resumo.Qualidade.RevisoesExigidas > 0 &&
-		out.Resumo.Qualidade.RevisoesRealizadas >= out.Resumo.Qualidade.RevisoesExigidas &&
+	// P4/B10: qualidade só é completamente verificável quando existem revisões exigidas,
+	// TODAS as exigidas foram realizadas para o respectivo SHA, todas têm achados informados
+	// e não há nenhuma lacuna de prova de independência.
+	todasExigidasRealizadas := len(revExigidas) > 0
+	for sk := range revExigidas {
+		if !revRealizadasSHAs[sk] {
+			todasExigidasRealizadas = false
+			break
+		}
+	}
+	out.Resumo.Qualidade.QualidadeCompletaVerificav = todasExigidasRealizadas &&
 		out.Resumo.Qualidade.RevisoesSemAchados == 0 &&
 		out.Resumo.Qualidade.RevisoesSemProvaIndep == 0
 
@@ -2618,16 +2850,47 @@ func parearEsperasTelemetria(evs []EventoTelemetria, deT, ateT *time.Time) ([]in
 			}
 			return ""
 		}
-		fechar := func(ab *[]aberto, match func(aberto) bool, fim time.Time) {
+		// P7/B7: resolve pares sobre o conjunto de candidatos compatíveis.
+		// Quando a rodada de fechamento é omitida (r == 0), só admite vínculo unívoco;
+		// múltiplos candidatos compatíveis deixam os pares abertos (lacuna visível, sem escolha arbitrária).
+		fechar := func(ab *[]aberto, match func(aberto) bool, r int, fim time.Time) {
+			var candidatos []int
 			for i, a := range *ab {
 				if match(a) && !fim.Before(a.t) {
-					if iv, ok := recortarIntervalo(intervalo{inicio: a.t, fim: fim}, deT, ateT); ok {
-						out = append(out, iv)
-					}
-					*ab = append((*ab)[:i], (*ab)[i+1:]...)
-					return
+					candidatos = append(candidatos, i)
 				}
 			}
+			if len(candidatos) == 0 {
+				return
+			}
+			escolhido := -1
+			if r == 0 {
+				if len(candidatos) == 1 {
+					escolhido = candidatos[0]
+				}
+			} else {
+				var exatos, semRodada []int
+				for _, idx := range candidatos {
+					if (*ab)[idx].rodada == r {
+						exatos = append(exatos, idx)
+					} else if (*ab)[idx].rodada == 0 {
+						semRodada = append(semRodada, idx)
+					}
+				}
+				if len(exatos) > 0 {
+					escolhido = exatos[0]
+				} else if len(semRodada) == 1 {
+					escolhido = semRodada[0]
+				}
+			}
+			if escolhido < 0 {
+				return
+			}
+			a := (*ab)[escolhido]
+			if iv, ok := recortarIntervalo(intervalo{inicio: a.t, fim: fim}, deT, ateT); ok {
+				out = append(out, iv)
+			}
+			*ab = append((*ab)[:escolhido], (*ab)[escolhido+1:]...)
 		}
 		for _, x := range ord {
 			switch x.e.Tipo {
@@ -2638,24 +2901,24 @@ func parearEsperasTelemetria(evs []EventoTelemetria, deT, ateT *time.Time) ([]in
 			case "relatorio_disponivel":
 				if x.e.Papel == nil || *x.e.Papel != "revisao" {
 					r := rodDe(x.e)
-					fechar(&despAbertos, func(a aberto) bool { return r == 0 || a.rodada == 0 || a.rodada == r }, x.t)
+					fechar(&despAbertos, func(a aberto) bool { return r == 0 || a.rodada == 0 || a.rodada == r }, r, x.t)
 				}
 			case "revisao_inicio":
 				revAbertas = append(revAbertas, aberto{rodada: rodDe(x.e), t: x.t})
 			case "revisao_fim":
 				r := rodDe(x.e)
-				fechar(&revAbertas, func(a aberto) bool { return r == 0 || a.rodada == 0 || a.rodada == r }, x.t)
+				fechar(&revAbertas, func(a aberto) bool { return r == 0 || a.rodada == 0 || a.rodada == r }, r, x.t)
 			case "bloqueio":
 				bloqAbertos = append(bloqAbertos, aberto{rodada: rodDe(x.e), ref: refDe(x.e), t: x.t})
 			case "retomada":
 				rf := refDe(x.e)
 				r := rodDe(x.e)
-				// B7: exige compatibilidade de referência E de rodadas explícitas antes de fechar o par.
+				// P7/B7: exige compatibilidade de referência E de rodadas explícitas; rodada omitida exige candidato único.
 				fechar(&bloqAbertos, func(a aberto) bool {
 					refOK := (rf == "" && a.ref == "") || (rf != "" && a.ref == rf)
 					rodOK := r == 0 || a.rodada == 0 || a.rodada == r
 					return refOK && rodOK
-				}, x.t)
+				}, r, x.t)
 			}
 		}
 		abertosTotal += len(despAbertos) + len(revAbertas) + len(bloqAbertos)
@@ -2794,6 +3057,8 @@ func CompararConsumo(recAtual, recBase RecorteBaseConsumo, resAtual, resBase Res
 	motivoTokens := ""
 	if resAtual.Tokens.TurnosSemUsage > 0 || resBase.Tokens.TurnosSemUsage > 0 {
 		motivoTokens = "há turnos sem usage de tokens no recorte"
+	} else if resAtual.Lacunas.TurnosAcumuladoOrdemIncerta > 0 || resBase.Lacunas.TurnosAcumuladoOrdemIncerta > 0 {
+		motivoTokens = "há turnos acumulados com ordem temporal incerta (empate ou timestamp ausente)"
 	}
 
 	comp.Indicadores = []IndicadorComparado{

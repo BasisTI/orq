@@ -16,11 +16,13 @@ CREATE TABLE consumo_ferramenta (
   rodada                       BIGINT CHECK (rodada IS NULL OR rodada >= 1),
   sessao_hash                  TEXT COLLATE "C" NOT NULL,
   chave_evento                 TEXT COLLATE "C" NOT NULL,
+  chave_turno                  TEXT COLLATE "C",
   pai_chave                    TEXT COLLATE "C",
   harness                      TEXT COLLATE "C" NOT NULL CHECK (harness IN ('claude', 'codex', 'agy', 'canonico', 'script')),
   origem                       TEXT COLLATE "C" NOT NULL CHECK (origem IN ('coordenador', 'script_interno')),
   fase                         TEXT COLLATE "C" NOT NULL CHECK (fase IN ('despacho', 'execucao', 'revisao', 'espera', 'acompanhamento', 'fechamento', 'nao_classificada')),
   papel                        TEXT COLLATE "C" NOT NULL CHECK (papel IN ('coordenador', 'planejamento', 'implementacao', 'revisao')),
+  papel_implicito              BOOLEAN NOT NULL DEFAULT FALSE,
   modelo                       TEXT COLLATE "C",
   esforco                      TEXT COLLATE "C" CHECK (esforco IS NULL OR esforco IN ('low', 'medium', 'high', 'max', 'none', 'outro')),
   familia                      TEXT COLLATE "C" CHECK (familia IS NULL OR familia IN ('claude', 'gpt', 'gemini', 'deepseek', 'glm', 'kimi', 'outro')),
@@ -34,6 +36,9 @@ CREATE TABLE consumo_ferramenta (
   agrupada                     BOOLEAN NOT NULL DEFAULT FALSE,
   curto_circuito               BOOLEAN NOT NULL DEFAULT FALSE,
   espera_explicita             BOOLEAN NOT NULL DEFAULT FALSE,
+  eh_execucao_teste            BOOLEAN NOT NULL DEFAULT FALSE,
+  codigo_saida                 BIGINT,
+  sinal_erro_uso               TEXT COLLATE "C" CHECK (sinal_erro_uso IS NULL OR sinal_erro_uso IN ('nenhum', 'envelope_uso', 'texto_uso', 'saida_teste')),
   erro_uso                     BOOLEAN NOT NULL DEFAULT FALSE,
   consulta_ajuda               BOOLEAN NOT NULL DEFAULT FALSE,
   truncamento                  BOOLEAN NOT NULL DEFAULT FALSE,
@@ -50,6 +55,7 @@ CREATE TABLE consumo_ferramenta (
 
 CREATE INDEX consumo_ferramenta_onda_inicio ON consumo_ferramenta(onda_id, inicio_em);
 CREATE INDEX consumo_ferramenta_sessao_chave ON consumo_ferramenta(sessao_hash, chave_evento);
+CREATE INDEX consumo_ferramenta_turno ON consumo_ferramenta(onda_id, sessao_hash, chave_turno) WHERE chave_turno IS NOT NULL;
 CREATE INDEX consumo_ferramenta_us_ciclo ON consumo_ferramenta(projeto, ref, ciclo) WHERE projeto IS NOT NULL;
 CREATE INDEX consumo_ferramenta_ferramenta_fase ON consumo_ferramenta(ferramenta, fase);
 CREATE INDEX consumo_ferramenta_modelo ON consumo_ferramenta(modelo) WHERE modelo IS NOT NULL;

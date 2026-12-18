@@ -212,17 +212,40 @@ func normalizarBinario(raw string) string {
 	return "outro"
 }
 
+// binariosShortHAjuda é o catálogo fechado de binários em que a opção curta -h significa ajuda (P8/S3).
+// Binários onde -h tem outro sentido (ex.: grep -h = --no-filename, ls/df/du -h = --human-readable,
+// ssh/psql/mysql -h = host) NÃO entram neste catálogo.
+var binariosShortHAjuda = map[string]bool{
+	"orq": true, "herdr": true, "taiga": true, "gh": true, "glab": true,
+	"git": true, "go": true, "rg": true, "docker": true, "kubectl": true,
+	"jq": true, "python": true, "python3": true, "node": true, "npm": true,
+	"sed": true, "awk": true, "diff": true, "mkdir": true, "find": true, "cat": true,
+}
+
+// binariosSubcomandoHelp lista binários que aceitam o subcomando posicional "help" em posição 1.
+var binariosSubcomandoHelp = map[string]bool{
+	"orq": true, "herdr": true, "taiga": true, "gh": true, "glab": true,
+	"git": true, "go": true, "docker": true, "kubectl": true, "npm": true,
+}
+
+// binariosSemAjuda lista utilitários cujos argumentos são literais ou sem semântica de consulta de ajuda.
+var binariosSemAjuda = map[string]bool{
+	"echo": true, "printf": true, "true": true, "false": true, "sleep": true, "test": true, "[": true,
+}
+
 func detectarAjudaTokens(toks []string) bool {
 	if len(toks) < 2 {
 		return false
 	}
 	base := strings.ToLower(filepath.Base(toks[0]))
-	// S3: echo e printf tratam argumentos como texto literal (nunca consulta de ajuda).
-	if base == "echo" || base == "printf" {
+	if strings.HasPrefix(base, "python3") {
+		base = "python3"
+	}
+	if binariosSemAjuda[base] {
 		return false
 	}
-	// S3: para grep/rg/sed/awk, distingue opções reais (--help/-h antes de --) de padrões
-	// literais após -- ou após flags que consomem padrão/arquivo (-e, -f, --regexp, --file).
+	aceitaShortH := binariosShortHAjuda[base]
+	aceitaSubHelp := binariosSubcomandoHelp[base]
 	ehBusca := base == "grep" || base == "rg" || base == "sed" || base == "awk"
 	pularProximo := false
 	for i := 1; i < len(toks); i++ {
@@ -234,11 +257,17 @@ func detectarAjudaTokens(toks []string) bool {
 		if t == "--" {
 			break
 		}
-		if ehBusca && (t == "-e" || t == "-f" || t == "--regexp" || t == "--file" || t == "-m" || t == "-A" || t == "-B" || t == "-C") {
+		if ehBusca && (t == "-e" || t == "-f" || t == "--regexp" || t == "--file" || t == "-m" || t == "-A" || t == "-B" || t == "-C" || t == "-g" || t == "--glob" || t == "-t" || t == "--type" || t == "-T" || t == "--type-not") {
 			pularProximo = true
 			continue
 		}
-		if t == "--help" || t == "-h" || (!ehBusca && i == 1 && t == "help") {
+		if t == "--help" {
+			return true
+		}
+		if t == "-h" && aceitaShortH {
+			return true
+		}
+		if aceitaSubHelp && i == 1 && t == "help" {
 			return true
 		}
 	}
@@ -297,26 +326,14 @@ func comandoSomenteLeitura(bin string, toks []string) bool {
 	return false
 }
 
-// ClassificarErroUso distingue erros reais de uso/sintaxe atribuíveis ao comando executado
-// de mensagens citadas em saídas bem-sucedidas, leituras de arquivo ou testes falhos.
-func ClassificarErroUso(ferramenta, subferramenta string, ehExecucaoTeste bool, exitCode *int, isError bool, saida string) bool {
-	falhou := isError || (exitCode != nil && *exitCode != 0)
-	if !falhou {
-		return false
+// ExtrairSinalErroUso extrai apenas um sinal estruturado fechado a partir da saída da resposta
+// (nunca persiste texto bruto). Usado na reconciliação entre chamada e resposta (P3/B4).
+func ExtrairSinalErroUso(saida string) string {
+	if pareceSaidaDeTeste(saida) {
+		return "saida_teste"
 	}
-	if ferramenta == "read" || ferramenta == "grep" || ferramenta == "glob" {
-		return false
-	}
-	if ehExecucaoTeste || pareceSaidaDeTeste(saida) {
-		return false
-	}
-	// B4: envelope JSON estruturado {"error":{"code":"uso",...}} é sinal inequívoco mesmo em
-	// tool_result isolado quando a subferramenta ainda não foi mesclada.
 	if envelopeOrqUso(saida) {
-		return true
-	}
-	if subferramenta == "orq" && exitCode != nil && *exitCode == 2 {
-		return true
+		return "envelope_uso"
 	}
 	linhas := strings.Split(strings.TrimSpace(saida), "\n")
 	limite := min(len(linhas), 8)
@@ -330,10 +347,21 @@ func ClassificarErroUso(ferramenta, subferramenta string, ehExecucaoTeste bool, 
 		}
 		low := strings.ToLower(l)
 		if temPadraoUsoAtribuivel(low) {
-			return true
+			return "texto_uso"
 		}
 	}
-	return false
+	return "nenhum"
+}
+
+// ClassificarErroUso distingue erros reais de uso/sintaxe atribuíveis ao comando executado
+// de mensagens citadas em saídas bem-sucedidas, leituras de arquivo ou testes falhos.
+func ClassificarErroUso(ferramenta, subferramenta string, ehExecucaoTeste bool, exitCode *int, isError bool, saida string) bool {
+	falhou := isError || (exitCode != nil && *exitCode != 0)
+	if !falhou {
+		return false
+	}
+	sinal := ExtrairSinalErroUso(saida)
+	return central.ClassificarErroUsoEstruturado(ferramenta, subferramenta, ehExecucaoTeste, exitCode, sinal)
 }
 
 func envelopeOrqUso(saida string) bool {

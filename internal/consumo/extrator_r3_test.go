@@ -66,8 +66,10 @@ func TestRegressaoR3S3AjudaRgGrepVsPadroes(t *testing.T) {
 		quer bool
 	}{
 		{"rg --help", true},
+		{"rg -h", true},
 		{"grep --help", true},
-		{"grep -h", true},
+		{"grep -h padrao a.go b.go", false},
+		{"grep -h", false},
 		{"grep -e --help arquivo.go", false},
 		{"grep -- --help arquivo.go", false},
 		{"rg -- \"--help\" arquivo.go", false},
