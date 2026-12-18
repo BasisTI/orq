@@ -927,10 +927,42 @@ func TestMatrizBinariosReaisPublicados(t *testing.T) {
 				t.Fatalf("daemon v%d duplicou aviso da resposta: %d ocorrências (%+v)", b.apiEsp, nResp, hg.estado().Panes["w1:p1"].Prompts)
 			}
 
-			// Confere na v14 que a máquina do daemon histórico aparece online com aviso de atualização recomendada!
-			outMaq, err := rodar(binV14, "maquina", "listar")
-			if err != nil || !strings.Contains(outMaq, `"online": true`) || !strings.Contains(outMaq, `"atualizacao_recomendada"`) {
-				t.Fatalf("maquina listar v14 após virada de daemon v%d inesperado: err=%v out=%s", b.apiEsp, err, outMaq)
+			// Aguarda o primeiro pulso real (PulsarMaquina) do daemon histórico chegar ao servidor v14
+			// pós-migração 0028 (o aviso acima chega antes pelo canal /daemon/acoes, enquanto o
+			// heartbeat segue a cadência ORQ_HEARTBEAT=1s). Valida todos os campos estruturados sem
+			// enfraquecer a asserção nem recorrer a sleep fixo.
+			prazoPulsoV14 := time.Now().Add(10 * time.Second)
+			var ultimaSaidaMaq string
+			var ultimoErrMaq error
+			var pulsoConfirmado bool
+			for time.Now().Before(prazoPulsoV14) {
+				outMaq, errMaq := rodar(binV14, "maquina", "listar")
+				ultimaSaidaMaq, ultimoErrMaq = outMaq, errMaq
+				if errMaq == nil {
+					var ms []central.Maquina
+					if json.Unmarshal([]byte(outMaq), &ms) == nil && len(ms) == 1 {
+						m := ms[0]
+						if m.Online &&
+							m.APICliente == nil &&
+							m.APIServidor == nil &&
+							m.Compatibilidade != nil &&
+							m.Compatibilidade.FaixaMin == api.VersaoMinima &&
+							m.Compatibilidade.FaixaMax == api.Versao &&
+							m.Compatibilidade.Daemon != nil &&
+							m.Compatibilidade.Daemon.Versao == b.apiEsp &&
+							m.Compatibilidade.Daemon.Situacao == central.SituacaoAPIAtualizacaoRecomendada &&
+							m.Compatibilidade.Daemon.EncerraEm == api.EncerraEm(b.apiEsp) {
+							pulsoConfirmado = true
+							break
+						}
+					}
+				}
+				time.Sleep(150 * time.Millisecond)
+			}
+			if !pulsoConfirmado {
+				logBytes, _ := os.ReadFile(logPath)
+				t.Fatalf("primeiro pulso do daemon v%d não foi confirmado na v14 dentro do prazo: err=%v out=%s\ndaemon.log:\n%s",
+					b.apiEsp, ultimoErrMaq, ultimaSaidaMaq, string(logBytes))
 			}
 
 			// R4 (Origens): executa `orq atualizar --fonte herdr --forcar` da CLI histórica v10/v13
