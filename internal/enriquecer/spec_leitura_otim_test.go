@@ -580,8 +580,8 @@ func TestR14FalhaDeValidacaoIsoladaDaAtual(t *testing.T) {
 	if scV, err := c.st.LerSpecCache(ctx, u, shaV); err != nil || scV.Versao == nil || scV.Versao.Arquivos[0].Conteudo != "validação V recuperada" {
 		t.Fatalf("validação V não recuperou: %+v, %v", scV, err)
 	}
-	if len(svc.falhasVal) != 0 {
-		t.Fatalf("falhasVal devia estar vazio após recuperação: %+v", svc.falhasVal)
+	if len(svc.prazoSHA) != 0 || len(svc.diagVal) != 0 {
+		t.Fatalf("prazoSHA/diagVal deviam estar vazios após recuperação: prazo=%+v diag=%+v", svc.prazoSHA, svc.diagVal)
 	}
 
 	// Erro de autenticação em validação suspende a ferramenta imediatamente.
@@ -1072,5 +1072,191 @@ func TestR33ReaberturaNoMesmoSegundoEPreservacaoSilencio(t *testing.T) {
 		if ch := c.chamadas("gh"); len(ch) != 0 {
 			t.Fatalf("evidência pré-fechamento inalterada no mesmo segundo não devia invalidar silêncio: %v", ch)
 		}
+	}
+}
+
+// Regressão R4.1 (Sério 1 R3): prazo compartilhado por (registro, SHA) sobrevive à transição
+// validação -> ref atual (com TTL parcialmente consumido em 45 s) e ao caminho inverso para falhas
+// de árvore, blob e banco em 0/15/59/60 s, com recuperação aos 60 s e A preservado.
+func TestR4TransicaoValidacaoViraAtualEInverso(t *testing.T) {
+	ctx := context.Background()
+	modos := []string{"arvore", "blob", "banco"}
+	for _, modo := range modos {
+		t.Run("validacaoViraAtual_"+modo, func(t *testing.T) {
+			c, co, u := cenarioLeitura(t)
+			wrap := &storeErroGravacao{Central: c.e.St}
+			c.e.St = wrap
+			svc := &LeituraSpecs{E: c.e}
+
+			shaA := shaCabeca
+			shaB := "eeeeeeee55555555"
+			shaC := "ffffffff66666666"
+
+			// t = -45 s: lê A (aquece detalhe MR de A com 45 s já consumidos quando chegar t = 0).
+			cabecaGH(c.falsos, shaA)
+			spA, epA := arquivosSpec("versao A")
+			arvoreGH(c.falsos, shaA, spA, epA)
+			if err := svc.Ciclo(ctx); err != nil {
+				t.Fatal(err)
+			}
+			c.rel.passar(45 * time.Second)
+
+			// t = 0 s: abre validação em B (e distinta C); MR local ainda aponta A (45 s < 60 s).
+			if _, err := c.st.AbrirValidacao(ctx, &co, u, shaB, ""); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.st.AbrirValidacao(ctx, &co, u, shaC, ""); err != nil {
+				t.Fatal(err)
+			}
+			spB, epB := arquivosSpec("versao B")
+			arvoreGH(c.falsos, shaB, spB, epB)
+			spC, epC := arquivosSpec("versao C")
+			arvoreGH(c.falsos, shaC, spC, epC)
+
+			switch modo {
+			case "arvore":
+				c.responder("gh", "HTTP 502 Bad Gateway", true, "api", "repos/BasisTI/orq/git/trees/"+shaB)
+			case "blob":
+				c.responder("gh", "HTTP 502 Bad Gateway", true, "api", "repos/BasisTI/orq/git/blobs/b-"+shaB[:4]+"-spec.md")
+			case "banco":
+				wrap.falharSHA = shaB
+				wrap.falhar.Store(true)
+			}
+
+			c.chamadas("gh")
+			err0 := svc.Ciclo(ctx)
+			if modo == "banco" && err0 == nil {
+				t.Fatal("t=0 esperava erro de banco")
+			}
+			if modo != "banco" && err0 != nil {
+				t.Fatalf("t=0 esperava nil, veio %v", err0)
+			}
+			// C distinta foi lida normalmente; A segue publicada sem erro na ref atual.
+			if scC, err := c.st.LerSpecCache(ctx, u, shaC); err != nil || scC.Versao == nil || scC.Versao.Arquivos[0].Conteudo != "versao C" {
+				t.Fatalf("C devia ter sido lida em t=0: %+v, %v", scC, err)
+			}
+			if scA, err := c.st.LerSpecCache(ctx, u, ""); err != nil || scA.Versao == nil || scA.Versao.SHA != shaA || scA.Leitura.Erro != nil {
+				t.Fatalf("A devia permanecer publicada sem erro na ref: %+v, %v", scA, err)
+			}
+
+			// t = 15 s: TTL da MR vence (45+15=60 s) e MR passa a apontar B!
+			// Deve renovar a MR (mr=1), mas NÃO tentar árvore/blob/escrita de B nem estender prazo.
+			c.rel.passar(15 * time.Second)
+			cabecaGH(c.falsos, shaB)
+			c.chamadas("gh")
+			if err := svc.Ciclo(ctx); err != nil {
+				t.Fatalf("t=15s esperava nil (B pulado por prazo), veio %v", err)
+			}
+			ops15 := contarOperacoesGH(c.chamadas("gh"))
+			if ops15["mr"] != 1 || ops15["tree"] != 0 || ops15["blob"] != 0 {
+				t.Fatalf("t=15s esperava só mr=1 e 0 tree/blob para B em prazo, veio %v", ops15)
+			}
+
+			// t = 59 s: ainda em prazo -> 0 chamadas.
+			c.rel.passar(44 * time.Second)
+			if err := svc.Ciclo(ctx); err != nil {
+				t.Fatalf("t=59s esperava nil, veio %v", err)
+			}
+			if ch := c.chamadas("gh"); len(ch) != 0 {
+				t.Fatalf("t=59s esperava 0 chamadas, veio %v", ch)
+			}
+
+			// t = 60 s: recupera B (sem ter estendido prazo em t=15s)!
+			arvoreGH(c.falsos, shaB, spB, epB)
+			wrap.falhar.Store(false)
+			c.rel.passar(time.Second)
+			if err := svc.Ciclo(ctx); err != nil {
+				t.Fatalf("t=60s recuperação falhou: %v", err)
+			}
+			if scB, err := c.st.LerSpecCache(ctx, u, ""); err != nil || scB.Versao == nil || scB.Versao.SHA != shaB || scB.Leitura.Erro != nil {
+				t.Fatalf("t=60s B devia ter sido publicado: %+v, %v", scB, err)
+			}
+		})
+	}
+
+	// Caminho inverso (atualViraValidacao): falha em B na ref atual bloqueia B como validação até 60 s.
+	t.Run("atualViraValidacao", func(t *testing.T) {
+		c, co, u := cenarioLeitura(t)
+		svc := &LeituraSpecs{E: c.e}
+		shaA := shaCabeca
+		shaB := "eeeeeeee55555555"
+
+		cabecaGH(c.falsos, shaA)
+		spA, epA := arquivosSpec("versao A")
+		arvoreGH(c.falsos, shaA, spA, epA)
+		if err := svc.Ciclo(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Ref atual muda para B e falha na árvore em t=0s.
+		c.rel.passar(time.Minute)
+		cabecaGH(c.falsos, shaB)
+		c.responder("gh", "HTTP 502 Bad Gateway", true, "api", "repos/BasisTI/orq/git/trees/"+shaB)
+		if err := svc.Ciclo(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Validação aberta em B aos 15 s (mesmo com cabeça voltando ou parada): 0 chamadas para B.
+		if _, err := c.st.AbrirValidacao(ctx, &co, u, shaB, ""); err != nil {
+			t.Fatal(err)
+		}
+		c.chamadas("gh")
+		c.rel.passar(15 * time.Second)
+		if err := svc.Ciclo(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if ch := c.chamadas("gh"); len(ch) != 0 {
+			t.Fatalf("t=15s validação de B devia respeitar prazo criado pela ref atual: %v", ch)
+		}
+		// Aos 59 s: 0 chamadas.
+		c.rel.passar(44 * time.Second)
+		if err := svc.Ciclo(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if ch := c.chamadas("gh"); len(ch) != 0 {
+			t.Fatalf("t=59s esperava 0 chamadas: %v", ch)
+		}
+		// Aos 60 s: recupera B.
+		spB, epB := arquivosSpec("versao B ok")
+		arvoreGH(c.falsos, shaB, spB, epB)
+		c.rel.passar(time.Second)
+		if err := svc.Ciclo(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if scB, err := c.st.LerSpecCache(ctx, u, ""); err != nil || scB.Versao == nil || scB.Versao.SHA != shaB {
+			t.Fatalf("t=60s B devia ter recuperado: %+v, %v", scB, err)
+		}
+	})
+}
+
+// Regressão R4.2 (Menor 1 R3): falha de atualização externa em FonteMR (atualiza ConsultadoEm e
+// Erro preservando Valor e ValorEm antigos no mesmo segundo) não invalida o fechamento local.
+func TestR4FechamentoConsultaFalhouNaoInvalida(t *testing.T) {
+	ctx := context.Background()
+	c, _, _ := cenarioLeitura(t)
+	svc := &LeituraSpecs{E: c.e}
+
+	// FonteMR tem "aberta" no mesmo segundo ANTES do fechamento local.
+	c.rel.t = time.Date(2027, 1, 15, 8, 0, 0, 100_000_000, time.UTC)
+	if err := c.st.GravarMR(ctx, prSpec, central.ValorMR{Estado: "aberta"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	c.rel.passar(100 * time.Millisecond) // 08:00:00.200
+	c.responder("gh", js(map[string]any{"state": "closed", "merged": false, "head": map[string]any{"sha": shaCabeca, "ref": "tg-59"}, "base": map[string]any{"ref": "main"}}), false, "api", apiPR)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c.chamadas("gh")
+
+	// Consulta remota falha aos 15 s: atualiza ConsultadoEm e Erro, mantendo Valor/ValorEm antigos.
+	c.rel.passar(15 * time.Second)
+	if err := c.st.GravarMR(ctx, prSpec, central.ValorMR{}, &central.Erro{Codigo: "falha_comando", Mensagem: "HTTP 502"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ch := c.chamadas("gh"); len(ch) != 0 {
+		t.Fatalf("falha de atualização externa em FonteMR não devia invalidar fechamento local: %v", ch)
 	}
 }
