@@ -213,13 +213,14 @@ func normalizarBinario(raw string) string {
 }
 
 // binariosShortHAjuda é o catálogo fechado de binários em que a opção curta -h significa ajuda (P8/S3).
-// Binários onde -h tem outro sentido (ex.: grep -h = --no-filename, ls/df/du -h = --human-readable,
+// Binários onde -h tem outro sentido ou não imprime ajuda (ex.: grep -h = --no-filename,
+// diff -h = opção histórica no-op, cat -h = inválida, ls/df/du -h = --human-readable,
 // ssh/psql/mysql -h = host) NÃO entram neste catálogo.
 var binariosShortHAjuda = map[string]bool{
 	"orq": true, "herdr": true, "taiga": true, "gh": true, "glab": true,
 	"git": true, "go": true, "rg": true, "docker": true, "kubectl": true,
 	"jq": true, "python": true, "python3": true, "node": true, "npm": true,
-	"sed": true, "awk": true, "diff": true, "mkdir": true, "find": true, "cat": true,
+	"sed": true, "awk": true, "mkdir": true, "find": true,
 }
 
 // binariosSubcomandoHelp lista binários que aceitam o subcomando posicional "help" em posição 1.
@@ -231,6 +232,28 @@ var binariosSubcomandoHelp = map[string]bool{
 // binariosSemAjuda lista utilitários cujos argumentos são literais ou sem semântica de consulta de ajuda.
 var binariosSemAjuda = map[string]bool{
 	"echo": true, "printf": true, "true": true, "false": true, "sleep": true, "test": true, "[": true,
+}
+
+// flagsComValorPorBinario lista opções que consomem o token seguinte como valor (P8/S3),
+// impedindo que valores literais como "git commit -m --help" sejam classificados como consulta de ajuda.
+var flagsComValorPorBinario = map[string]map[string]bool{
+	"grep": {"-e": true, "-f": true, "--regexp": true, "--file": true, "-m": true, "-A": true, "-B": true, "-C": true},
+	"rg":   {"-e": true, "-f": true, "--regexp": true, "--file": true, "-m": true, "-A": true, "-B": true, "-C": true, "-g": true, "--glob": true, "-t": true, "--type": true, "-T": true, "--type-not": true},
+	"sed":  {"-e": true, "-f": true, "--expression": true, "--file": true},
+	"awk":  {"-f": true, "-F": true, "-v": true},
+	"git": {
+		"-m": true, "--message": true, "-F": true, "--file": true,
+		"-C": true, "-c": true, "--git-dir": true, "--work-tree": true,
+		"--author": true, "--date": true, "-b": true, "-B": true,
+		"-S": true, "-G": true, "-L": true, "-o": true, "--output": true,
+	},
+	"orq":     {"-m": true, "--message": true, "--titulo": true, "--nome": true, "-f": true, "--file": true, "-o": true, "--output": true},
+	"herdr":   {"-m": true, "--message": true, "--title": true, "-o": true, "--output": true},
+	"taiga":   {"-m": true, "--message": true, "--title": true, "--body": true, "-f": true, "--file": true},
+	"gh":      {"-m": true, "--message": true, "-t": true, "--title": true, "-b": true, "--body": true, "-F": true, "--body-file": true},
+	"glab":    {"-m": true, "--message": true, "-t": true, "--title": true, "-d": true, "--description": true},
+	"docker":  {"-f": true, "--file": true, "-e": true, "--env": true, "-v": true, "--volume": true, "-p": true, "--publish": true, "--name": true, "-l": true, "--label": true},
+	"kubectl": {"-f": true, "--filename": true, "-n": true, "--namespace": true, "-l": true, "--selector": true, "-o": true, "--output": true},
 }
 
 func detectarAjudaTokens(toks []string) bool {
@@ -246,7 +269,7 @@ func detectarAjudaTokens(toks []string) bool {
 	}
 	aceitaShortH := binariosShortHAjuda[base]
 	aceitaSubHelp := binariosSubcomandoHelp[base]
-	ehBusca := base == "grep" || base == "rg" || base == "sed" || base == "awk"
+	flagsValor := flagsComValorPorBinario[base]
 	pularProximo := false
 	for i := 1; i < len(toks); i++ {
 		t := toks[i]
@@ -257,7 +280,7 @@ func detectarAjudaTokens(toks []string) bool {
 		if t == "--" {
 			break
 		}
-		if ehBusca && (t == "-e" || t == "-f" || t == "--regexp" || t == "--file" || t == "-m" || t == "-A" || t == "-B" || t == "-C" || t == "-g" || t == "--glob" || t == "-t" || t == "--type" || t == "-T" || t == "--type-not") {
+		if flagsValor != nil && flagsValor[t] {
 			pularProximo = true
 			continue
 		}
