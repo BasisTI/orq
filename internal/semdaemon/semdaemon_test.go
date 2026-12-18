@@ -184,15 +184,18 @@ func TestRaizEPrivadaENova(t *testing.T) {
 	}
 }
 
-// O ambiente de teste não enxerga a máquina: HOME e XDG dentro da raiz privada (o orq.env real
-// fica fora do alcance) e nenhuma ORQ_*/HERDR_* herdada, como ORQ_WEB do daemon real.
+// O ambiente de teste não enxerga a máquina: HOME, XDG, plugin config e raízes ORQ dentro da raiz
+// privada (o orq.env real fica fora do alcance) e nenhuma ORQ_*/HERDR_* herdada, como ORQ_WEB.
 func TestIsolarAmbiente(t *testing.T) {
-	for _, k := range []string{"HOME", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "ORQ_WEB", "HERDR_SOCKET_PATH", "GOCACHE", "GOPATH"} {
+	for _, k := range []string{"HOME", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "HERDR_PLUGIN_CONFIG_DIR", "ORQ_WEB", "ORQ_TRABALHO_DIR", "ORQ_TMP_DIR", "HERDR_SOCKET_PATH", "GOCACHE", "GOPATH"} {
 		t.Setenv(k, os.Getenv(k)) // o t.Setenv restaura o valor de agora no fim
 	}
 	t.Setenv("ORQ_WEB", "unix:/run/user/1000/orq.sock")
 	t.Setenv("HERDR_SOCKET_PATH", "/real/herdr.sock")
 	t.Setenv("XDG_CONFIG_HOME", "/real/config")
+	t.Setenv("HERDR_PLUGIN_CONFIG_DIR", "/real/plugin")
+	t.Setenv("ORQ_TRABALHO_DIR", "/real/trabalho")
+	t.Setenv("ORQ_TMP_DIR", "/real/tmp")
 	t.Setenv("HOME", "/home/real")
 	raiz, err := novaRaiz()
 	if err != nil {
@@ -202,10 +205,153 @@ func TestIsolarAmbiente(t *testing.T) {
 	if err := isolarAmbiente(raiz); err != nil {
 		t.Fatal(err)
 	}
-	for k, quer := range map[string]string{"HOME": filepath.Join(raiz, "home"), "TMPDIR": raiz, "XDG_RUNTIME_DIR": filepath.Join(raiz, "run"),
-		"ORQ_WEB": "", "HERDR_SOCKET_PATH": "", "XDG_CONFIG_HOME": ""} {
+	for k, quer := range map[string]string{
+		"HOME":                    filepath.Join(raiz, "home"),
+		"TMPDIR":                  raiz,
+		"XDG_RUNTIME_DIR":         filepath.Join(raiz, "run"),
+		"XDG_CONFIG_HOME":         filepath.Join(raiz, "config"),
+		"HERDR_PLUGIN_CONFIG_DIR": filepath.Join(raiz, "config", "herdr", "plugins", "config", "orq"),
+		"ORQ_TRABALHO_DIR":        filepath.Join(raiz, "trabalho"),
+		"ORQ_TMP_DIR":             filepath.Join(raiz, "tmp"),
+		"ORQ_WEB":                 "",
+		"HERDR_SOCKET_PATH":       "",
+	} {
 		if got := os.Getenv(k); got != quer {
 			t.Errorf("%s = %q, queria %q", k, got, quer)
+		}
+	}
+	if escapes := ConferirIsolamento(raiz, os.Getenv); len(escapes) != 0 {
+		t.Fatalf("escapes após isolarAmbiente = %+v", escapes)
+	}
+}
+
+func TestAmbienteIsolado(t *testing.T) {
+	t.Setenv("ORQ_WEB", "unix:/run/user/1000/orq.sock")
+	t.Setenv("HERDR_SOCKET_PATH", "/real/herdr.sock")
+	t.Setenv("XDG_CONFIG_HOME", "/real/config")
+	raiz := raizPrivada(t)
+	envList := AmbienteIsolado(raiz, map[string]string{
+		"ORQ_STATE_DIR":  filepath.Join(raiz, "estado"),
+		"ORQ_TEST_MARCA": "preservada",
+	})
+	m := map[string]string{}
+	for _, kv := range envList {
+		k, v, _ := strings.Cut(kv, "=")
+		m[k] = v
+	}
+	for _, proibida := range []string{"ORQ_WEB", "HERDR_SOCKET_PATH"} {
+		if _, ok := m[proibida]; ok {
+			t.Errorf("herdou %s=%q", proibida, m[proibida])
+		}
+	}
+	if m["HOME"] != filepath.Join(raiz, "home") ||
+		m["XDG_CONFIG_HOME"] != filepath.Join(raiz, "config") ||
+		m["HERDR_PLUGIN_CONFIG_DIR"] != filepath.Join(raiz, "config", "herdr", "plugins", "config", "orq") ||
+		m["XDG_RUNTIME_DIR"] != filepath.Join(raiz, "run") ||
+		m["ORQ_TRABALHO_DIR"] != filepath.Join(raiz, "trabalho") ||
+		m["ORQ_TMP_DIR"] != filepath.Join(raiz, "tmp") ||
+		m["ORQ_STATE_DIR"] != filepath.Join(raiz, "estado") ||
+		m["ORQ_TEST_MARCA"] != "preservada" {
+		t.Fatalf("ambiente isolado inesperado: %+v", m)
+	}
+	if escapes := ConferirIsolamento(raiz, func(k string) string { return m[k] }); len(escapes) != 0 {
+		t.Fatalf("escapes = %+v", escapes)
+	}
+}
+
+func TestConferirIsolamento(t *testing.T) {
+	raiz := raizPrivada(t)
+	dentro := func(extra map[string]string) func(string) string {
+		m := map[string]string{
+			"HOME":                    filepath.Join(raiz, "home"),
+			"XDG_CONFIG_HOME":         filepath.Join(raiz, "config"),
+			"HERDR_PLUGIN_CONFIG_DIR": filepath.Join(raiz, "config", "herdr", "plugins", "config", "orq"),
+			"XDG_RUNTIME_DIR":         filepath.Join(raiz, "run"),
+			"ORQ_TRABALHO_DIR":        filepath.Join(raiz, "trabalho"),
+			"ORQ_TMP_DIR":             filepath.Join(raiz, "tmp"),
+		}
+		for k, v := range extra {
+			if v == "" {
+				delete(m, k)
+			} else {
+				m[k] = v
+			}
+		}
+		return func(k string) string { return m[k] }
+	}
+	if got := ConferirIsolamento(raiz, dentro(map[string]string{"ORQ_SERVIDOR_ESCUTA": "127.0.0.1:0"})); len(got) != 0 {
+		t.Fatalf("controle positivo falhou: %+v", got)
+	}
+	casos := []struct {
+		nome  string
+		extra map[string]string
+		tipo  string
+	}{
+		{"HERDR_PLUGIN_CONFIG_DIR fora", map[string]string{"HERDR_PLUGIN_CONFIG_DIR": "/tmp/fora/plugin"}, "config_plugin"},
+		{"XDG_CONFIG_HOME fora", map[string]string{"HERDR_PLUGIN_CONFIG_DIR": "", "XDG_CONFIG_HOME": "/tmp/fora/xdg"}, "config_plugin"},
+		{"HOME fora", map[string]string{"HERDR_PLUGIN_CONFIG_DIR": "", "XDG_CONFIG_HOME": "", "HOME": "/tmp/fora/home"}, "config_plugin"},
+		{"XDG_RUNTIME_DIR fora", map[string]string{"XDG_RUNTIME_DIR": "/run/user/1000"}, "socket_web"},
+		{"ORQ_WEB unix fora", map[string]string{"ORQ_WEB": "unix:/run/user/1000/orq.sock"}, "socket_web"},
+		{"ORQ_WEB_PUBLICO unix fora", map[string]string{"ORQ_WEB_PUBLICO": "unix:/tmp/fora.sock"}, "socket_web"},
+		{"ORQ_SERVIDOR_ESCUTA unix fora", map[string]string{"ORQ_SERVIDOR_ESCUTA": "unix:/tmp/fora.sock"}, "socket_web"},
+		{"ORQ_TRABALHO_DIR fora", map[string]string{"ORQ_TRABALHO_DIR": "/tmp/fora/trab"}, "ambiente"},
+		{"ORQ_TMP_DIR fora", map[string]string{"ORQ_TMP_DIR": "/tmp/fora/tmp"}, "ambiente"},
+	}
+	for _, c := range casos {
+		got := ConferirIsolamento(raiz, dentro(c.extra))
+		if len(got) == 0 || got[0].Tipo != c.tipo {
+			t.Errorf("%s: got = %+v, queria tipo %q", c.nome, got, c.tipo)
+		}
+	}
+}
+
+// A guarda em tempo de execução bloqueia e registra escapes na hora de uso mesmo se o ambiente
+// voltar ao normal antes do fim da suíte, inclusive quando o caminho novo passa por symlink interno.
+func TestGuardaEmTempoDeExecucao(t *testing.T) {
+	raiz := raizPrivada(t)
+	ativarGuarda(raiz)
+	defer desativarGuarda()
+
+	// Dentro da raiz: nada registrado e sem erro.
+	if err := RegistrarConfigPlugin(filepath.Join(raiz, "config", "herdr", "plugins", "config", "orq")); err != nil {
+		t.Fatalf("falso positivo config dentro da raiz: %v", err)
+	}
+	if err := RegistrarSocketWeb(filepath.Join(raiz, "run", "orq", "web.sock")); err != nil {
+		t.Fatalf("falso positivo socket dentro da raiz: %v", err)
+	}
+	if got := coletarEscapes(); len(got) != 0 {
+		t.Fatalf("falsos positivos dentro da raiz: %+v", got)
+	}
+
+	// Fora da raiz: bloqueado (erro não nulo) e registrado imediatamente.
+	externo := t.TempDir()
+	cfgFora := filepath.Join(externo, "orq")
+	sockFora := filepath.Join(externo, "web.sock")
+	if err := RegistrarConfigPlugin(cfgFora); err == nil {
+		t.Fatal("esperava bloqueio de config fora da raiz")
+	}
+	if err := RegistrarSocketWeb(sockFora); err == nil {
+		t.Fatal("esperava bloqueio de socket fora da raiz")
+	}
+
+	// Symlink interno apontando para pasta externa com arquivo final ainda inexistente.
+	atalho := filepath.Join(raiz, "atalho")
+	if err := os.Symlink(externo, atalho); err != nil {
+		t.Fatal(err)
+	}
+	sockViaLink := filepath.Join(atalho, "novo.sock")
+	if err := RegistrarSocketWeb(sockViaLink); err == nil {
+		t.Fatal("esperava bloqueio de socket novo sob symlink para fora da raiz")
+	}
+
+	got := coletarEscapes()
+	if len(got) != 3 {
+		t.Fatalf("escapes = %+v, queria 3", got)
+	}
+	rel := RelatorioIsolamento(got)
+	for _, quer := range []string{"FAIL:", cfgFora, sockFora, sockViaLink} {
+		if !strings.Contains(rel, quer) {
+			t.Fatalf("relatório sem %q: %q", quer, rel)
 		}
 	}
 }

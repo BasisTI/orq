@@ -27,6 +27,7 @@ import (
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/pgteste"
 	"github.com/BasisTI/orq/internal/semdaemon"
+	"github.com/BasisTI/orq/internal/web"
 )
 
 const (
@@ -43,6 +44,7 @@ var (
 )
 
 func TestMain(m *testing.M) {
+	web.AoAbrirSocketUnix = semdaemon.RegistrarSocketWeb
 	code := pgteste.Main(func() int { return semdaemon.Main(m) })
 	if binsDir != "" {
 		os.RemoveAll(binsDir)
@@ -60,7 +62,9 @@ func binarios(t *testing.T) (antigo, novo string) {
 		}
 		for nome, v := range map[string][2]string{"antigo": {versaoAntiga, commitAntigo}, "novo": {versaoNova, commitNovo}} {
 			ld := "-X github.com/BasisTI/orq/internal/cli.Version=" + v[0] + " -X github.com/BasisTI/orq/internal/cli.Commit=" + v[1]
-			out, err := exec.Command("go", "build", "-ldflags", ld, "-o", filepath.Join(binsDir, nome), "github.com/BasisTI/orq/cmd/orq").CombinedOutput()
+			cmd := exec.Command("go", "build", "-tags", "orq_teste_isolamento", "-ldflags", ld, "-o", filepath.Join(binsDir, nome), "github.com/BasisTI/orq/cmd/orq")
+			cmd.Env = semdaemon.AmbienteIsolado(binsDir, nil)
+			out, err := cmd.CombinedOutput()
 			if err != nil {
 				binsErr = &os.PathError{Op: "go build", Path: nome, Err: errString(err.Error() + ": " + string(out))}
 				return
@@ -186,13 +190,35 @@ func (c *casa) ambiente() Ambiente {
 
 func (c *casa) falha(nome string) { escrever(c.t, filepath.Join(c.raiz, "falha-"+nome), "", 0o644) }
 
+// envSubprocesso monta um ambiente isolado sob c.raiz para subprocessos de teste, sem herdar
+// ORQ_*, HERDR_* ou XDG_* do processo nem o orq.env do usuário.
+func (c *casa) envSubprocesso(extra map[string]string) []string {
+	m := map[string]string{
+		"ORQ_STATE_DIR":          c.estado,
+		"ORQ_SERVIDOR_URL":       c.servidor,
+		"ORQ_HERDR_BIN":          "/nao/existe/herdr",
+		"ORQ_GLAB_BIN":           "/nao/existe/glab",
+		"ORQ_GH_BIN":             "/nao/existe/gh",
+		"ORQ_TAIGA_BIN":          "/nao/existe/taiga",
+		"ORQ_GIT_BIN":            "/nao/existe/git",
+		"ORQ_DOCKER_BIN":         "/nao/existe/docker",
+		"ORQ_LIMPEZA_AUTOMATICA": "0",
+		"HERDR_SOCKET_PATH":      filepath.Join(c.raiz, "sem.sock"),
+	}
+	for k, v := range extra {
+		m[k] = v
+	}
+	return semdaemon.AmbienteIsolado(c.raiz, m)
+}
+
 // subirDaemon sobe um daemon do binário antigo, com um ambiente que o upgrade tem de preservar.
 func (c *casa) subirDaemon(bin string) string {
 	c.t.Helper()
+	if err := semdaemon.ConferirAmbienteAtual(); err != nil {
+		c.t.Fatal(err)
+	}
 	cmd := exec.Command(bin, "daemon", "--detach", "--output", "json", "--tick", "1h", "--intervalo-remoto", "2h")
-	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+c.estado, "ORQ_SERVIDOR_URL="+c.servidor, "ORQ_TEST_MARCA=preservada",
-		"ORQ_HERDR_BIN=/nao/existe/herdr", "ORQ_GLAB_BIN=/nao/existe/glab", "ORQ_GH_BIN=/nao/existe/gh", "ORQ_TAIGA_BIN=/nao/existe/taiga",
-		"HERDR_SOCKET_PATH="+filepath.Join(c.raiz, "sem.sock"))
+	cmd.Env = c.envSubprocesso(map[string]string{"ORQ_TEST_MARCA": "preservada"})
 	if out, err := cmd.CombinedOutput(); err != nil {
 		c.t.Fatalf("subir daemon: %v: %s", err, out)
 	}
@@ -230,6 +256,9 @@ func (c *casa) versao(bin string) Info {
 
 func (c *casa) executar(o Opcoes) (*Resultado, error) {
 	c.t.Helper()
+	if err := semdaemon.ConferirAmbienteAtual(); err != nil {
+		c.t.Fatal(err)
+	}
 	if o.Ref == "" {
 		o.Ref = "main"
 	}
@@ -696,8 +725,7 @@ func TestDaemonEsperaOServidorESaiQuandoFicaParaTras(t *testing.T) {
 	t.Cleanup(ts.Close)
 	var stderr saidaSegura
 	cmd := exec.Command(c.plugin, "daemon", "--tick", "200ms", "--intervalo-remoto", "1h")
-	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+c.estado, "ORQ_SERVIDOR_URL="+ts.URL, "ORQ_HERDR_BIN=/nao/existe/herdr",
-		"HERDR_SOCKET_PATH="+filepath.Join(c.raiz, "sem.sock"))
+	cmd.Env = c.envSubprocesso(map[string]string{"ORQ_SERVIDOR_URL": ts.URL})
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -801,7 +829,7 @@ func TestDetachFalhaQuandoODaemonNaoPodeEscrever(t *testing.T) {
 	alterarBanco(t, c.banco, "UPDATE banco_meta SET valor = '99' WHERE chave = 'escritor_minimo'", "UPDATE banco_meta SET valor = '99' WHERE chave = 'versao'")
 
 	cmd := exec.Command(c.plugin, "daemon", "--detach", "--output", "json")
-	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+c.estado, "ORQ_SERVIDOR_URL="+c.servidor, "ORQ_HERDR_BIN=/nao/existe/herdr", "HERDR_SOCKET_PATH="+filepath.Join(c.raiz, "sem.sock"))
+	cmd.Env = c.envSubprocesso(nil)
 	out, err := cmd.CombinedOutput()
 	ee, ok := err.(*exec.ExitError)
 	if !ok || ee.ExitCode() != 4 {
@@ -821,9 +849,7 @@ func TestDaemonNaoPassaOPipeDeProntidaoAosSubprocessos(t *testing.T) {
 	saida := filepath.Join(c.raiz, "fd3.txt")
 	escrever(t, filepath.Join(c.raiz, "herdr-fd"), "#!/bin/sh\nif [ -L /proc/$$/fd/3 ]; then echo aberto > '"+saida+"'; else echo fechado > '"+saida+"'; fi\nexit 1\n", 0o755)
 	cmd := exec.Command(c.plugin, "daemon", "--detach", "--output", "json", "--tick", "100ms", "--intervalo-remoto", "1h")
-	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+c.estado, "ORQ_SERVIDOR_URL="+c.servidor, "ORQ_HERDR_BIN="+filepath.Join(c.raiz, "herdr-fd"),
-		"ORQ_GLAB_BIN=/nao/existe/glab", "ORQ_GH_BIN=/nao/existe/gh", "ORQ_TAIGA_BIN=/nao/existe/taiga",
-		"HERDR_SOCKET_PATH="+filepath.Join(c.raiz, "sem.sock"))
+	cmd.Env = c.envSubprocesso(map[string]string{"ORQ_HERDR_BIN": filepath.Join(c.raiz, "herdr-fd")})
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("subir: %v: %s", err, out)
 	}

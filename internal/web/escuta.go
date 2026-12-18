@@ -78,11 +78,20 @@ func Abrir(spec string, env func(string) string) (*Escuta, error) {
 	return &Escuta{Listener: l, Loopback: loopback, Descricao: "http://" + l.Addr().String(), Porta: l.Addr().(*net.TCPAddr).Port}, nil
 }
 
+// AoAbrirSocketUnix, quando definido por testes, recebe o caminho do socket Unix antes do bind.
+// Se devolver erro, a abertura é interrompida antes de tocar no disco. Em produção é nil.
+var AoAbrirSocketUnix func(caminho string) error
+
 func abrirUnix(caminho string) (*Escuta, error) {
 	if !filepath.IsAbs(caminho) {
 		return nil, usoWeb(fmt.Sprintf("o socket %q precisa de caminho absoluto", caminho), "")
 	}
 	caminho = filepath.Clean(caminho)
+	if AoAbrirSocketUnix != nil {
+		if err := AoAbrirSocketUnix(caminho); err != nil {
+			return nil, err
+		}
+	}
 	if len(caminho) > MaxCaminhoSocket {
 		return nil, falhaAbrir(fmt.Sprintf("o caminho do socket tem %d bytes, mais que o limite de %d do socket Unix: %s", len(caminho), MaxCaminhoSocket, caminho),
 			"passe --web unix:<caminho curto> ou encurte $XDG_RUNTIME_DIR")

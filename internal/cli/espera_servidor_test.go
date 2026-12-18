@@ -36,7 +36,9 @@ func TestDaemonEsperaOServidorNaPartida(t *testing.T) {
 	for _, v := range enriquecer.VariavelBin {
 		env[v] = "/nao/existe/bin"
 	}
-	env["HERDR_SOCKET_PATH"] = filepath.Join(t.TempDir(), "sem.sock")
+	sockFalso := filepath.Join(t.TempDir(), "sem.sock")
+	env["HERDR_SOCKET_PATH"] = sockFalso
+	t.Setenv("HERDR_SOCKET_PATH", sockFalso)
 	endereco := portaLivre(t)
 	env["ORQ_SERVIDOR_URL"] = "http://" + endereco
 

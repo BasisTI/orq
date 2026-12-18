@@ -15,6 +15,7 @@ import (
 
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/pgteste"
+	"github.com/BasisTI/orq/internal/semdaemon"
 )
 
 // oidcTeste é a configuração de login de um orq servidor de teste que não chega a ir ao provedor.
@@ -29,10 +30,15 @@ func TestServidorSobeEEncerra(t *testing.T) {
 	}
 	env := ambiente(t)
 	cmd := exec.Command(os.Args[0], "servidor", "--escuta", "127.0.0.1:0")
-	cmd.Env = append(os.Environ(), "ORQ_TEST_MAIN=1", "ORQ_DATABASE_URL="+env["ORQ_DATABASE_URL"], "ORQ_STATE_DIR="+env["ORQ_STATE_DIR"])
-	for k, v := range oidcTeste {
-		cmd.Env = append(cmd.Env, k+"="+v)
+	extra := map[string]string{
+		"ORQ_TEST_MAIN":    "1",
+		"ORQ_DATABASE_URL": env["ORQ_DATABASE_URL"],
+		"ORQ_STATE_DIR":    env["ORQ_STATE_DIR"],
 	}
+	for k, v := range oidcTeste {
+		extra[k] = v
+	}
+	cmd.Env = semdaemon.AmbienteIsolado(t.TempDir(), extra)
 	errPipe, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatal(err)

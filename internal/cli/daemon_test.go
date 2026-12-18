@@ -111,7 +111,9 @@ func TestDaemonDetach(t *testing.T) {
 	for _, v := range enriquecer.VariavelBin {
 		env[v] = "/nao/existe/bin"
 	}
-	env["HERDR_SOCKET_PATH"] = filepath.Join(t.TempDir(), "sem.sock")
+	sockFalso := filepath.Join(t.TempDir(), "sem.sock")
+	env["HERDR_SOCKET_PATH"] = sockFalso
+	t.Setenv("HERDR_SOCKET_PATH", sockFalso)
 	var r ResultadoDetach
 	if err := json.Unmarshal([]byte(ok(t, env, "daemon", "--detach", "--tick", "1h")), &r); err != nil {
 		t.Fatal(err)
