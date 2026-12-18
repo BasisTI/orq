@@ -1223,3 +1223,141 @@ func TestR4FallbackServidorV13AntigoEControleDeOutrosErros(t *testing.T) {
 		})
 	}
 }
+
+// R5.1 + R5.2: origem por dono na reconciliação com dois donos distintos compartilhando a mesma URL
+// (só Ana, Bia sobrescrevendo com estado reversível, ordem invertida Bia antes de Ana, e Bia
+// confirmando merge irreversível).
+func TestR5DoisDonosOrigemEOrdemInvertida(t *testing.T) {
+	for _, modo := range []string{"so_ana", "bia_sobrescreve_fechada", "ordem_invertida_bia_antes", "bia_confirma_merge_irreversivel"} {
+		t.Run(modo, func(t *testing.T) {
+			maquina := pessoas(t)
+			ana, bia := maquina("sub-ana", false), maquina("sub-bia", false)
+			ffAna := novasForjasFalsas(t, ana)
+			ffBia := novasForjasFalsas(t, bia)
+
+			const (
+				pr49 = "https://github.com/BasisTI/orq/pull/49"
+				pr50 = "https://github.com/BasisTI/orq/pull/50"
+			)
+
+			ok(t, ana, "coord", "registrar", "ca", "--projeto", "orq")
+			ok(t, ana, "onda", "criar", "onda-ana", "--nome", "onda-ana", "--us", "61,62", "--coord", "ca")
+			ok(t, ana, "mr", "add", "orq/61", pr49, "--coord", "ca")
+			ok(t, ana, "mr", "add", "orq/61", pr50, "--coord", "ca")
+
+			ok(t, bia, "coord", "registrar", "cb", "--projeto", "orq")
+			ok(t, bia, "onda", "criar", "onda-bia", "--nome", "onda-bia", "--us", "63", "--coord", "cb")
+			ok(t, bia, "mr", "add", "orq/63", pr49, "--coord", "cb")
+
+			ffAna.responder("gh", `{"state":"open","draft":false,"merged":false,"mergeable_state":"clean"}`, false, "api", "repos/BasisTI/orq/pulls/49")
+			ffAna.responder("gh", `{"statusCheckRollup":[],"reviewDecision":"APPROVED"}`, false, "pr", "view", "49", "-R", "BasisTI/orq", "--json", "statusCheckRollup,reviewDecision")
+			ffAna.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/50")
+
+			if modo == "bia_confirma_merge_irreversivel" {
+				ffBia.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/49")
+			} else {
+				ffBia.responder("gh", `{"state":"closed","draft":false,"merged":false,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/49")
+			}
+
+			if modo == "ordem_invertida_bia_antes" {
+				ok(t, bia, "atualizar", "--fonte", "mr", "--forcar", "--us", "orq/63")
+			}
+
+			entrou := filepath.Join(t.TempDir(), "entrou")
+			liberar := filepath.Join(t.TempDir(), "liberar")
+			defer func() { _ = os.WriteFile(liberar, []byte("ok"), 0o644) }()
+			hookPath := filepath.Join(ffAna.dir, "resp", "gh", chaveForja("api", "repos/BasisTI/orq/pulls/50")+".hook")
+			if err := os.WriteFile(hookPath, []byte(": > '"+entrou+"'\nwhile [ ! -f '"+liberar+"' ]; do sleep 0.01; done\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			done := make(chan resultado, 1)
+			go func() {
+				done <- rodar(t, ana, "onda", "encerrar", "1", "--coord", "ca")
+			}()
+
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				if _, err := os.Stat(entrou); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("timeout esperando hook de pr50")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			ok(t, ana, "mr", "add", "orq/62", pr49, "--coord", "ca")
+			if modo == "bia_sobrescreve_fechada" || modo == "bia_confirma_merge_irreversivel" {
+				ok(t, bia, "atualizar", "--fonte", "mr", "--forcar", "--us", "orq/63")
+			}
+			if err := os.WriteFile(liberar, []byte("ok"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			var res resultado
+			select {
+			case res = <-done:
+			case <-time.After(15 * time.Second):
+				t.Fatal("timeout aguardando onda encerrar")
+			}
+			if res.code != 0 {
+				t.Fatalf("onda encerrar falhou: exit %d\n%s", res.code, res.err)
+			}
+
+			var oAna central.Onda
+			if err := json.Unmarshal([]byte(ok(t, ana, "onda", "ver", "1")), &oAna); err != nil {
+				t.Fatal(err)
+			}
+			estAna := map[string]*string{}
+			for _, u := range oAna.US {
+				for _, m := range u.MRs {
+					if m.URL == pr49 {
+						estAna[u.Chave] = m.Estado
+					}
+				}
+			}
+			var evs62 []central.Evento
+			if err := json.Unmarshal([]byte(ok(t, ana, "diario", "--us", "orq/62")), &evs62); err != nil {
+				t.Fatal(err)
+			}
+
+			switch modo {
+			case "so_ana", "ordem_invertida_bia_antes":
+				if estAna["orq/61"] == nil || *estAna["orq/61"] != "pronta" || estAna["orq/62"] == nil || *estAna["orq/62"] != "pronta" {
+					t.Fatalf("%s: estados Ana = %+v, queria pronta em ambas", modo, estAna)
+				}
+			case "bia_sobrescreve_fechada":
+				if estAna["orq/61"] == nil || *estAna["orq/61"] != "pronta" {
+					t.Fatalf("orq/61 de Ana = %v, queria pronta", estAna["orq/61"])
+				}
+				if estAna["orq/62"] != nil {
+					t.Fatalf("orq/62 de Ana recebeu estado de Bia: %q (queria <nil>)", *estAna["orq/62"])
+				}
+				for _, ev := range evs62 {
+					if ev.Tipo == "mr.estado" {
+						t.Fatalf("diário de orq/62 recebeu evento indevido de Bia: %s", string(ev.Detalhe))
+					}
+				}
+				// Recuperação global posterior de Ana captura o merge quando a forja confirma.
+				ffAna.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown"}`, false, "api", "repos/BasisTI/orq/pulls/49")
+				ok(t, ana, "atualizar", "--fonte", "mr", "--forcar")
+				var oRec central.Onda
+				if err := json.Unmarshal([]byte(ok(t, ana, "onda", "ver", "1")), &oRec); err != nil {
+					t.Fatal(err)
+				}
+				for _, u := range oRec.US {
+					for _, m := range u.MRs {
+						if m.URL == pr49 && (m.Estado == nil || *m.Estado != "mesclada") {
+							t.Fatalf("após recuperação global de Ana: %s pr49 = %v, queria mesclada", u.Chave, m.Estado)
+						}
+					}
+				}
+			case "bia_confirma_merge_irreversivel":
+				if estAna["orq/62"] == nil || *estAna["orq/62"] != "mesclada" {
+					t.Fatalf("merge irreversível não aplicado em orq/62: %v", estAna["orq/62"])
+				}
+			}
+		})
+	}
+}

@@ -155,7 +155,24 @@ func (s *Store) LerCache(ctx context.Context, fonte string) (map[string]Cache, e
 				out[""] = c
 			}
 		}
-		return recortarCache(ctx, tx, fonte, out)
+		if err := recortarCache(ctx, tx, fonte, out); err != nil {
+			return err
+		}
+		if fonte == FonteMR {
+			for k, c := range out {
+				if len(c.Valor) == 0 {
+					continue
+				}
+				var vm ValorMR
+				if json.Unmarshal(c.Valor, &vm) == nil {
+					if b, err := json.Marshal(vm); err == nil {
+						c.Valor = json.RawMessage(b)
+						out[k] = c
+					}
+				}
+			}
+		}
+		return nil
 	})
 	return out, err
 }
@@ -297,6 +314,13 @@ func (s *Store) gravarCache(ctx context.Context, tx *tx, fonte, chave string, va
 	return err
 }
 
+// valorMRCache é a forma persistida de ValorMR na coluna cache.valor, registrando qual dono
+// observou o valor sem alterar o contrato ValorMR que cruza a API.
+type valorMRCache struct {
+	ValorMR
+	DonoID string `json:"dono_id,omitempty"`
+}
+
 // GravarMR registra a consulta de uma MR e, sem erro, passa o estado para as linhas da MR. A
 // mudança de estado é da Central: cada US com a MR ganha um evento mr.estado.
 //
@@ -332,10 +356,15 @@ func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *E
 			}
 		}
 
+		donoID := ""
+		if u, ok := UsuarioDoContexto(ctx); ok {
+			donoID = u.ID
+		}
+
 		if jaMesclada && valor.Estado != "mesclada" {
 			valor = ValorMR{Estado: "mesclada", WebURL: valor.WebURL}
 			if !cacheJaMesclada {
-				if err := s.gravarCache(ctx, tx, FonteMR, url, valor, nil); err != nil {
+				if err := s.gravarCache(ctx, tx, FonteMR, url, valorMRCache{ValorMR: valor, DonoID: donoID}, nil); err != nil {
 					return err
 				}
 			}
@@ -354,7 +383,7 @@ func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *E
 			} else if valor.Pipeline != "" || valor.Aprovacao != "" {
 				valor.SituacaoEm = s.agora()
 			}
-			if err := s.gravarCache(ctx, tx, FonteMR, url, valor, nil); err != nil {
+			if err := s.gravarCache(ctx, tx, FonteMR, url, valorMRCache{ValorMR: valor, DonoID: donoID}, nil); err != nil {
 				return err
 			}
 		}
@@ -473,22 +502,28 @@ func (s *Store) preencherVinculosNulosDaOnda(ctx context.Context, tx *tx, ondaID
 	if err := rows.Close(); err != nil {
 		return err
 	}
+	quem, temUsuario := UsuarioDoContexto(ctx)
 	for _, p := range ps {
 		if urlsPermitidas != nil && !urlsPermitidas[p.url] {
 			continue
 		}
-		var vm ValorMR
-		if json.Unmarshal([]byte(p.valor), &vm) != nil || vm.Estado == "" {
+		var vc valorMRCache
+		if json.Unmarshal([]byte(p.valor), &vc) != nil || vc.Estado == "" {
 			continue
 		}
-		if soMescladas && vm.Estado != "mesclada" {
+		if soMescladas && vc.Estado != "mesclada" {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE mr SET estado = ? WHERE id = ? AND estado IS NULL`, vm.Estado, p.id); err != nil {
+		// Estado reversível no cache global só é aplicável quando comprovadamente observado pelo
+		// mesmo dono; se outro dono sobrescreveu o cache, preserva o vínculo nulo e recuperável.
+		if vc.Estado != "mesclada" && temUsuario && vc.DonoID != quem.ID {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE mr SET estado = ? WHERE id = ? AND estado IS NULL`, vc.Estado, p.id); err != nil {
 			return err
 		}
 		if err := s.registrar(ctx, tx, evento{coordenador: coord, ondaID: ondaID, projeto: p.projeto, ref: p.ref, tipo: "mr.estado",
-			detalhe: map[string]any{"url": p.url, "de": nil, "para": vm.Estado}}); err != nil {
+			detalhe: map[string]any{"url": p.url, "de": nil, "para": vc.Estado}}); err != nil {
 			return err
 		}
 	}

@@ -3,6 +3,7 @@ package central
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/BasisTI/orq/internal/refs"
@@ -212,5 +213,50 @@ func TestReconciliarMRsOndaPreservaCacheEIdempotente(t *testing.T) {
 	}
 	if cont != 1 {
 		t.Fatalf("eventos mr.estado em 62 = %d, queria 1", cont)
+	}
+}
+
+func TestLerCacheMRNaoExpoeDonoIDInterno(t *testing.T) {
+	s, _, _ := ambienteLink(t)
+	ctx := pessoa(t, s, "sub-ana", "ana", false)
+	co, err := s.RegistrarCoord(ctx, Registro{Nome: "coord-ana", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CriarOnda(ctx, co, NovaOnda{Titulo: "o-ana", Nome: "o-ana", US: []refs.US{us(t, "70")}}); err != nil {
+		t.Fatal(err)
+	}
+	mrURL := "https://github.com/BasisTI/orq/pull/70"
+	if _, _, err := s.AdicionarMR(ctx, &co, us(t, "70"), mrURL); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.GravarMR(ctx, mrURL, ValorMR{Estado: "pronta", Pipeline: "sucesso", Aprovacao: "aprovada"}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Na saída pública de LerCache, o JSON de ValorMR não contém o campo interno dono_id.
+	cache, err := s.LerCache(ctx, FonteMR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := string(cache[mrURL].Valor)
+	if raw == "" || strings.Contains(raw, "dono_id") || strings.Contains(raw, "sub-ana") {
+		t.Fatalf("LerCache expôs campo interno dono_id: %s", raw)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(cache[mrURL].Valor, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m["estado"] != "pronta" || m["pipeline"] != "sucesso" || m["aprovacao"] != "aprovada" {
+		t.Fatalf("campos públicos de ValorMR divergentes: %+v", m)
+	}
+
+	// Na persistência (tabela cache), dono_id está preservado para a reconciliação.
+	var persistido string
+	if err := (conexao{s.db}).QueryRowContext(context.Background(), `SELECT valor FROM cache WHERE fonte = ? AND chave = ?`, FonteMR, mrURL).Scan(&persistido); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(persistido, `"dono_id":"sub-ana"`) {
+		t.Fatalf("persistência sem dono_id: %s", persistido)
 	}
 }
