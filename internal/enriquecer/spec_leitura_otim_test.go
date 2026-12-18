@@ -443,12 +443,20 @@ func TestR13GitLabSemBlobsEPastaNaRaiz(t *testing.T) {
 
 type storeErroGravacao struct {
 	api.Central
-	falhar       atomic.Bool
-	falharSHA    string
-	falharMarcar atomic.Bool
-	mu           sync.Mutex
-	gravacoes    int
-	marcacoes    int
+	falhar         atomic.Bool
+	falharSHA      string
+	falharMarcar   atomic.Bool
+	falharLerCache atomic.Bool
+	mu             sync.Mutex
+	gravacoes      int
+	marcacoes      int
+}
+
+func (s *storeErroGravacao) LerCache(ctx context.Context, fonte string) (map[string]central.Cache, error) {
+	if s.falharLerCache.Load() {
+		return nil, errors.New("erro simulado em LerCache")
+	}
+	return s.Central.LerCache(ctx, fonte)
 }
 
 func (s *storeErroGravacao) GravarVersaoSpec(ctx context.Context, u refs.US, caminho, mrURL, sha string, atual bool, arquivos []central.ArquivoSpec) error {
@@ -1258,5 +1266,180 @@ func TestR4FechamentoConsultaFalhouNaoInvalida(t *testing.T) {
 	}
 	if ch := c.chamadas("gh"); len(ch) != 0 {
 		t.Fatalf("falha de atualização externa em FonteMR não devia invalidar fechamento local: %v", ch)
+	}
+}
+
+// Regressão R5.1 + R5.2 (Sério 1 R4): descoberta bem-sucedida da branch alvo em mescladaFria e
+// mescladaQuente vale 300 s mesmo quando o conteúdo de B falha (árvore, blob ou banco); aos 60 s
+// retoma B sem consultar a branch (sem duplicar para validação coincidente) e aos 300 s consulta a
+// branch novamente.
+func TestR51R52MescladaFriaEQuenteCadencia300sERetomada60s(t *testing.T) {
+	ctx := context.Background()
+	for _, estado := range []string{"fria", "quente"} {
+		for _, modo := range []string{"arvore", "blob", "banco"} {
+			t.Run(estado+"_"+modo, func(t *testing.T) {
+				c, co, u := cenarioLeitura(t)
+				wrap := &storeErroGravacao{Central: c.e.St}
+				c.e.St = wrap
+				svc := &LeituraSpecs{E: c.e}
+
+				shaA := shaCabeca
+				shaB := "eeeeeeee55555555"
+				shaC := "ffffffff66666666"
+				if err := c.st.GravarMR(ctx, prSpec, central.ValorMR{Estado: "mesclada"}, nil); err != nil {
+					t.Fatal(err)
+				}
+				c.responder("gh", js(map[string]any{"state": "closed", "merged": true, "head": map[string]any{"sha": shaA, "ref": "tg-59"}, "base": map[string]any{"ref": "main"}}), false, "api", apiPR)
+				spA, epA := arquivosSpec("versao A")
+				arvoreGH(c.falsos, shaA, spA, epA)
+
+				if estado == "quente" {
+					c.responder("gh", js(map[string]any{"commit": map[string]any{"sha": shaA}}), false, "api", "repos/BasisTI/orq/branches/main")
+					if err := svc.Ciclo(ctx); err != nil {
+						t.Fatal(err)
+					}
+					c.rel.passar(5 * time.Minute)
+				} else {
+					// Fria: A já publicada no banco, mas daemon recém-iniciado (sem alvoDescoberto).
+					if err := c.st.GravarVersaoSpec(ctx, u, pastaSpec, prSpec, shaA, true, []central.ArquivoSpec{{Caminho: pastaSpec + "/spec.md", Papel: central.PapelPasta, Conteudo: "versao A", Tamanho: 8}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				// Abre validação coincidente em B para provar que não duplica downloads.
+				if _, err := c.st.AbrirValidacao(ctx, &co, u, shaB, ""); err != nil {
+					t.Fatal(err)
+				}
+				c.responder("gh", js(map[string]any{"commit": map[string]any{"sha": shaB}}), false, "api", "repos/BasisTI/orq/branches/main")
+				spB, epB := arquivosSpec("versao B")
+				arvoreGH(c.falsos, shaB, spB, epB)
+				switch modo {
+				case "arvore":
+					c.responder("gh", "HTTP 502 Bad Gateway", true, "api", "repos/BasisTI/orq/git/trees/"+shaB)
+				case "blob":
+					c.responder("gh", "HTTP 502 Bad Gateway", true, "api", "repos/BasisTI/orq/git/blobs/b-"+shaB[:4]+"-spec.md")
+				case "banco":
+					wrap.falharSHA = shaB
+					wrap.falhar.Store(true)
+				}
+
+				c.chamadas("gh")
+				err0 := svc.Ciclo(ctx)
+				if modo == "banco" && err0 == nil {
+					t.Fatal("t=0 esperava erro de banco")
+				}
+				if modo != "banco" && err0 != nil {
+					t.Fatalf("t=0 esperava nil, veio %v", err0)
+				}
+				ops0 := contarOperacoesGH(c.chamadas("gh"))
+				if ops0["branch"] != 1 {
+					t.Fatalf("t=0 esperava 1 consulta à branch, veio %v", ops0)
+				}
+
+				// t = 15 s e t = 59 s: 0 chamadas (nem branch nem conteúdo).
+				for _, dt := range []time.Duration{15 * time.Second, 44 * time.Second} {
+					c.rel.passar(dt)
+					if err := svc.Ciclo(ctx); err != nil {
+						t.Fatalf("em espera esperava nil, veio %v", err)
+					}
+					if ch := c.chamadas("gh"); len(ch) != 0 {
+						t.Fatalf("antes de 60 s esperava 0 chamadas, veio %v", ch)
+					}
+				}
+
+				// t = 60 s: retoma conteúdo de B sem consultar a branch e publica B.
+				arvoreGH(c.falsos, shaB, spB, epB)
+				wrap.falhar.Store(false)
+				c.rel.passar(time.Second)
+				if err := svc.Ciclo(ctx); err != nil {
+					t.Fatalf("t=60s recuperação falhou: %v", err)
+				}
+				ops60 := contarOperacoesGH(c.chamadas("gh"))
+				if ops60["branch"] != 0 || ops60["blob"] == 0 {
+					t.Fatalf("t=60s esperava branch=0 e leitura de blobs de B, veio %v", ops60)
+				}
+				if sc, err := c.st.LerSpecCache(ctx, u, ""); err != nil || sc.Versao == nil || sc.Versao.SHA != shaB {
+					t.Fatalf("t=60s B devia estar publicado: %+v, %v", sc, err)
+				}
+
+				// t = 299 s (desde t=0): 0 chamadas.
+				c.rel.passar(239 * time.Second)
+				if err := svc.Ciclo(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if ch := c.chamadas("gh"); len(ch) != 0 {
+					t.Fatalf("t=299s esperava 0 chamadas, veio %v", ch)
+				}
+
+				// t = 300 s (desde t=0): nova consulta à branch detecta avanço para C.
+				c.responder("gh", js(map[string]any{"commit": map[string]any{"sha": shaC}}), false, "api", "repos/BasisTI/orq/branches/main")
+				spC, epC := arquivosSpec("versao C")
+				arvoreGH(c.falsos, shaC, spC, epC)
+				c.rel.passar(time.Second)
+				if err := svc.Ciclo(ctx); err != nil {
+					t.Fatal(err)
+				}
+				ops300 := contarOperacoesGH(c.chamadas("gh"))
+				if ops300["branch"] != 1 || ops300["blob"] == 0 {
+					t.Fatalf("t=300s esperava branch=1 e leitura de C, veio %v", ops300)
+				}
+				if sc, err := c.st.LerSpecCache(ctx, u, ""); err != nil || sc.Versao == nil || sc.Versao.SHA != shaC {
+					t.Fatalf("t=300s C devia estar publicado: %+v, %v", sc, err)
+				}
+			})
+		}
+	}
+}
+
+// Regressão R5.3 (Menor 1 R4): quando LerCache falha ao capturar o baseline no fechamento local,
+// a recuperação posterior devolvendo o mesmo valor bom do mesmo segundo não reabre a MR; evidência
+// posterior ou reentrada na fila seguem retomando a leitura.
+func TestR53BaselineIndisponivelNoFechamento(t *testing.T) {
+	ctx := context.Background()
+	c, _, u := cenarioLeitura(t)
+	wrap := &storeErroGravacao{Central: c.e.St}
+	c.e.St = wrap
+	svc := &LeituraSpecs{E: c.e}
+
+	// FonteMR tem "aberta" no mesmo segundo antes do fechamento local.
+	c.rel.t = time.Date(2027, 1, 15, 8, 0, 0, 100_000_000, time.UTC)
+	if err := c.st.GravarMR(ctx, prSpec, central.ValorMR{Estado: "aberta"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	c.rel.passar(100 * time.Millisecond) // 08:00:00.200
+	c.responder("gh", js(map[string]any{"state": "closed", "merged": false, "head": map[string]any{"sha": shaCabeca, "ref": "tg-59"}, "base": map[string]any{"ref": "main"}}), false, "api", apiPR)
+	// Falha transitória de LerCache no momento do fechamento local.
+	wrap.falharLerCache.Store(true)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c.chamadas("gh")
+
+	// Aos 15 s: LerCache volta devolvendo o mesmo valor bom anterior com metadados de erro -> 0 chamadas.
+	wrap.falharLerCache.Store(false)
+	c.rel.passar(15 * time.Second)
+	if err := c.st.GravarMR(ctx, prSpec, central.ValorMR{}, &central.Erro{Codigo: "falha_comando", Mensagem: "HTTP 502"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ch := c.chamadas("gh"); len(ch) != 0 {
+		t.Fatalf("baseline indisponível recuperado no mesmo segundo não devia reabrir: %v", ch)
+	}
+
+	// Controle positivo: reabertura posterior genuína (08:00:30Z) invalida e retoma leitura.
+	c.rel.passar(15 * time.Second)
+	if err := c.st.GravarMR(ctx, prSpec, central.ValorMR{Estado: "aberta"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	cabecaGH(c.falsos, shaCabeca)
+	sp, ep := arquivosSpec("reaberta pos baseline")
+	arvoreGH(c.falsos, shaCabeca, sp, ep)
+	if err := svc.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if sc, err := c.st.LerSpecCache(ctx, u, ""); err != nil || sc.Versao == nil || sc.Versao.Arquivos[0].Conteudo != "reaberta pos baseline" {
+		t.Fatalf("reabertura posterior devia retomar leitura: %+v, %v", sc, err)
 	}
 }

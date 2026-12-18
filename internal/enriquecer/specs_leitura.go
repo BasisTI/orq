@@ -45,15 +45,24 @@ type diagnosticoFalha struct {
 	mensagem string
 }
 
+// descobertaAlvo guarda o resultado da última consulta bem-sucedida à branch alvo de uma MR
+// mesclada, separado da tentativa de conteúdo e do SHA publicado em banco.
+type descobertaAlvo struct {
+	branch string
+	sha    string
+	lidoEm time.Time
+}
+
 // assinaturaCacheMR captura exclusivamente o último valor bom observável de uma URL em FonteMR no
-// instante em que um fechamento local foi memorizado. Metadados de tentativa/erro (consultado_em,
-// erro_*) ficam de fora para que uma falha de atualização externa nunca seja confundida com
-// reabertura.
+// instante em que um fechamento local foi memorizado. observado diferencia leitura bem-sucedida
+// (inclusive ausência comprovada) de falha transitória de LerCache. Metadados de tentativa/erro
+// (consultado_em, erro_*) ficam de fora para que uma falha externa nunca seja confundida com reabertura.
 type assinaturaCacheMR struct {
-	existe  bool
-	estado  string
-	valorEm string
-	valor   string
+	observado bool
+	existe    bool
+	estado    string
+	valorEm   string
+	valor     string
 }
 
 // LeituraSpecs é o ciclo do daemon que lê a spec registrada pela forja e guarda o conteúdo no cache
@@ -73,9 +82,10 @@ type LeituraSpecs struct {
 	ultimo    map[string]time.Time
 	refFalhou map[string]bool
 
-	// alvoConsultado guarda, por registro ativo, a hora da última leitura confirmada pela branch
-	// alvo de uma MR mesclada (inclusive quando o merge foi observado localmente antes da Store).
-	alvoConsultado map[chaveRegistroSpec]time.Time
+	// alvoDescoberto guarda, por registro ativo, o SHA e a hora da última consulta bem-sucedida à
+	// branch alvo de uma MR mesclada (inclusive quando o merge foi observado localmente antes da
+	// Store), preservando a cadência de 300 s independentemente de falhas de conteúdo.
+	alvoDescoberto map[chaveRegistroSpec]descobertaAlvo
 
 	// urlsAtivas guarda as URLs de MR presentes na última seleção da Store para invalidar fechamento
 	// local quando uma spec sai da fila e depois retorna reaberta.
@@ -212,9 +222,9 @@ func (l *LeituraSpecs) podarMemoria(specs []central.SpecParaLer, agora time.Time
 			delete(l.refFalhou, k)
 		}
 	}
-	for reg := range l.alvoConsultado {
+	for reg := range l.alvoDescoberto {
 		if _, ok := regsAtivos[reg]; !ok {
-			delete(l.alvoConsultado, reg)
+			delete(l.alvoDescoberto, reg)
 		}
 	}
 	for reg, ent := range l.cache {
@@ -241,21 +251,22 @@ func assinaturaDeCacheMR(cacheMR map[string]central.Cache, rawURL string) (assin
 		c, ok = cacheMR[normalizarURLMR(rawURL)]
 	}
 	if !ok || c.Valor == nil || c.ValorEm == nil {
-		return assinaturaCacheMR{}, time.Time{}, false
+		return assinaturaCacheMR{observado: true}, time.Time{}, false
 	}
 	var v central.ValorMR
 	if json.Unmarshal(c.Valor, &v) != nil {
-		return assinaturaCacheMR{}, time.Time{}, false
+		return assinaturaCacheMR{observado: true}, time.Time{}, false
 	}
 	tRemoto, err := time.Parse(time.RFC3339, *c.ValorEm)
 	if err != nil {
-		return assinaturaCacheMR{}, time.Time{}, false
+		return assinaturaCacheMR{observado: true}, time.Time{}, false
 	}
 	return assinaturaCacheMR{
-		existe:  true,
-		estado:  v.Estado,
-		valorEm: *c.ValorEm,
-		valor:   string(c.Valor),
+		observado: true,
+		existe:    true,
+		estado:    v.Estado,
+		valorEm:   *c.ValorEm,
+		valor:     string(c.Valor),
 	}, tRemoto, true
 }
 
@@ -264,12 +275,12 @@ func (l *LeituraSpecs) registrarBaselineFechada(ctx context.Context, rawURL stri
 	if l.fechadoBaseline == nil {
 		l.fechadoBaseline = map[string]assinaturaCacheMR{}
 	}
-	if _, ok := l.fechadoBaseline[chave]; ok {
+	if base, ok := l.fechadoBaseline[chave]; ok && base.observado {
 		return
 	}
 	cacheMR, err := l.E.St.LerCache(ctx, central.FonteMR)
 	if err != nil {
-		l.fechadoBaseline[chave] = assinaturaCacheMR{}
+		l.fechadoBaseline[chave] = assinaturaCacheMR{observado: false}
 		return
 	}
 	ass, _, _ := assinaturaDeCacheMR(cacheMR, rawURL)
@@ -279,8 +290,9 @@ func (l *LeituraSpecs) registrarBaselineFechada(ctx context.Context, rawURL stri
 // reconciliarFechadasLocais consulta o cache remoto de FonteMR somente quando existe alguma spec
 // na fila com fechamento memorizado localmente. Invalida o fechamento apenas diante de evidência
 // nova e inequívoca de reabertura no último valor bom (ValorEm estritamente posterior, ou mesmo
-// segundo com valor bom distinto do baseline capturado no fechamento — ignorando atualizações
-// exclusivas de ConsultadoEm/Erro).
+// segundo com valor bom distinto do baseline observado no fechamento — ignorando atualizações
+// exclusivas de ConsultadoEm/Erro). Quando a leitura inicial do baseline falhou, usa o primeiro
+// valor recuperado como referência sem reabrir no mesmo segundo.
 func (l *LeituraSpecs) reconciliarFechadasLocais(ctx context.Context, specs []central.SpecParaLer) error {
 	var pendentes []struct {
 		url       string
@@ -303,12 +315,23 @@ func (l *LeituraSpecs) reconciliarFechadasLocais(ctx context.Context, specs []ce
 	}
 	for _, p := range pendentes {
 		ass, tRemoto, ok := assinaturaDeCacheMR(cacheMR, p.url)
-		if !ok || ass.estado == "" || ass.estado == "fechada" {
-			continue
-		}
 		fechadoSeg := p.fechadoEm.UTC().Truncate(time.Second)
 		chave := normalizarURLMR(p.url)
 		base := l.fechadoBaseline[chave]
+		if !base.observado {
+			if l.fechadoBaseline == nil {
+				l.fechadoBaseline = map[string]assinaturaCacheMR{}
+			}
+			l.fechadoBaseline[chave] = ass
+			if ok && ass.estado != "" && ass.estado != "fechada" && tRemoto.After(fechadoSeg) {
+				l.E.invalidarFechadaMR(p.url)
+				delete(l.fechadoBaseline, chave)
+			}
+			continue
+		}
+		if !ok || ass.estado == "" || ass.estado == "fechada" {
+			continue
+		}
 		if tRemoto.After(fechadoSeg) || (tRemoto.Equal(fechadoSeg) && ass != base) {
 			l.E.invalidarFechadaMR(p.url)
 			delete(l.fechadoBaseline, chave)
@@ -337,8 +360,8 @@ func (l *LeituraSpecs) Ciclo(ctx context.Context) error {
 	if l.ultimo == nil {
 		l.ultimo, l.refFalhou = map[string]time.Time{}, map[string]bool{}
 	}
-	if l.alvoConsultado == nil {
-		l.alvoConsultado = map[chaveRegistroSpec]time.Time{}
+	if l.alvoDescoberto == nil {
+		l.alvoDescoberto = map[chaveRegistroSpec]descobertaAlvo{}
 	}
 	if l.prazoSHA == nil {
 		l.prazoSHA = map[chaveSHASpec]time.Time{}
@@ -363,16 +386,6 @@ func (l *LeituraSpecs) Ciclo(ctx context.Context) error {
 		if l.refFalhou[chave] {
 			if t, ok := l.ultimo[chave]; ok && agora.Sub(t) < EsperaAposFalha {
 				tentarAtual = false
-			}
-		} else if s.SHAAtual != "" && s.Erro == nil {
-			if tAlvo, ok := l.alvoConsultado[reg]; ok {
-				if agora.Sub(tAlvo) < IntervaloMesclada {
-					tentarAtual = false
-				}
-			} else if s.Mesclada {
-				if t, ok := l.ultimo[chave]; ok && agora.Sub(t) < IntervaloMesclada {
-					tentarAtual = false
-				}
 			}
 		}
 
@@ -427,9 +440,6 @@ func (l *LeituraSpecs) Ciclo(ctx context.Context) error {
 					continue
 				}
 				delete(l.fechadoBaseline, normalizarURLMR(s.MRURL))
-				if res.consultouAlvo {
-					l.alvoConsultado[reg] = agora
-				}
 				shaAtual = res.shaLido
 				cs := chaveSHASpec{reg: reg, sha: shaAtual}
 				delete(l.prazoSHA, cs)
@@ -489,7 +499,6 @@ type resultadoLeituraAtual struct {
 	shaLido        string
 	shaTentado     string
 	fechada        bool
-	consultouAlvo  bool
 	puladoPorPrazo bool
 	errRef         bool
 	errForja       error
@@ -497,8 +506,9 @@ type resultadoLeituraAtual struct {
 }
 
 // lerAtual resolve a ref atual da spec e, antes de buscar ou gravar conteúdo, consulta o prazo
-// compartilhado por (registro, SHA). Separa falhas de descoberta da ref (errRef), falhas de
-// conteúdo na forja (errForja) e erros de banco/API (errBanco).
+// compartilhado por (registro, SHA). Para MR mesclada, separa a descoberta da branch alvo
+// (válida por IntervaloMesclada = 300 s) da tentativa de conteúdo (prazo de 60 s). Separa falhas
+// de descoberta da ref (errRef), falhas de conteúdo na forja (errForja) e erros de banco/API (errBanco).
 func (l *LeituraSpecs) lerAtual(ctx context.Context, s central.SpecParaLer, reg chaveRegistroSpec, agora time.Time) resultadoLeituraAtual {
 	d, err := l.E.obterDetalheMR(ctx, s.MRURL, false, true)
 	if err != nil {
@@ -510,17 +520,21 @@ func (l *LeituraSpecs) lerAtual(ctx context.Context, s central.SpecParaLer, reg 
 	// O estado mesclada já confirmado pela Store prevalece sobre detalhe local antigo.
 	mesclada := s.Mesclada || d.Estado == "mesclada"
 	var sha string
-	consultouAlvo := false
 	if mesclada {
 		if d.Alvo == "" {
 			if d, err = l.E.obterDetalheMR(ctx, s.MRURL, true, false); err != nil {
 				return resultadoLeituraAtual{errRef: true, errForja: err}
 			}
 		}
-		if sha, err = l.E.F.SHADaBranch(ctx, s.MRURL, d.Alvo); err != nil {
-			return resultadoLeituraAtual{errRef: true, errForja: err}
+		if desc, ok := l.alvoDescoberto[reg]; ok && desc.branch == d.Alvo && agora.Sub(desc.lidoEm) < IntervaloMesclada {
+			sha = desc.sha
+		} else {
+			if sha, err = l.E.F.SHADaBranch(ctx, s.MRURL, d.Alvo); err != nil {
+				return resultadoLeituraAtual{errRef: true, errForja: err}
+			}
+			// Registra a descoberta bem-sucedida imediatamente, independente do resultado do conteúdo.
+			l.alvoDescoberto[reg] = descobertaAlvo{branch: d.Alvo, sha: sha, lidoEm: agora}
 		}
-		consultouAlvo = true
 	} else {
 		sha = d.Head
 	}
@@ -538,7 +552,7 @@ func (l *LeituraSpecs) lerAtual(ctx context.Context, s central.SpecParaLer, reg 
 			}
 			l.logf("spec %s: lida em %s", s.US.Chave(), shaCurto(sha))
 		}
-		return resultadoLeituraAtual{shaLido: sha, shaTentado: sha, consultouAlvo: consultouAlvo}
+		return resultadoLeituraAtual{shaLido: sha, shaTentado: sha}
 	}
 	if !l.podeTentarSHA(cs, agora) {
 		return resultadoLeituraAtual{shaTentado: sha, puladoPorPrazo: true}
@@ -561,7 +575,7 @@ func (l *LeituraSpecs) lerAtual(ctx context.Context, s central.SpecParaLer, reg 
 	// Só associa os arquivos ao novo SHA no cache local após a escrita na Central ser confirmada.
 	l.guardarCache(reg, sha, ass, arquivos, l.E.agora())
 	l.logf("spec %s: lida em %s", s.US.Chave(), shaCurto(sha))
-	return resultadoLeituraAtual{shaLido: sha, shaTentado: sha, consultouAlvo: consultouAlvo}
+	return resultadoLeituraAtual{shaLido: sha, shaTentado: sha}
 }
 
 // lerValidacao lê a versão de uma pendência de validação aberta no seu SHA específico.
