@@ -106,7 +106,7 @@ func TestAvisoAPIComLimitacaoDeFrequenciaSemPoluirJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(out1), &coords); err != nil {
 		t.Fatalf("stdout deixou de ser JSON válido: %v (%q)", err, out1)
 	}
-	if !strings.Contains(err1, "API v14") || !strings.Contains(err1, "v16 encerrará o suporte") || !strings.Contains(err1, "orq upgrade") {
+	if !strings.Contains(err1, fmt.Sprintf("API v%d", api.Versao)) || !strings.Contains(err1, "v16 encerrará o suporte") || !strings.Contains(err1, "orq upgrade") {
 		t.Fatalf("stderr sem aviso esperado: %q", err1)
 	}
 

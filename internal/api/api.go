@@ -18,8 +18,8 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // Versao é a versão da API. Suba quando um método mudar de assinatura ou de sentido, inclusive
 // quando um tipo que cruza a API ganhar campo: o servidor aceita a janela móvel [VersaoMinima..Versao]
 // (versão atual e pelo menos duas versões publicadas anteriores em main) e recusa fora dela.
-// (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142; v9 inclui observação e aviso de CI 2D / orq #143; v10 inclui métricas integradas 2E com espera de CI, P50/P90 e lacunas / orq #144; v11 inclui retomada idempotente, classes de causa por PR/achado e métricas de recorrência / orq #145; v12 inclui a intervenção só de consulta e a vigência do despacho na intervenção / orq #145 R12; v13 vincula a decisão à tentativa e fornece as opções do episódio; v14 introduz janela móvel de compatibilidade, aviso antecipado e diagnóstico por componente / orq #151.)
-const Versao = 14
+// (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142; v9 inclui observação e aviso de CI 2D / orq #143; v10 inclui métricas integradas 2E com espera de CI, P50/P90 e lacunas / orq #144; v11 inclui retomada idempotente, classes de causa por PR/achado e métricas de recorrência / orq #145; v12 inclui a intervenção só de consulta e a vigência do despacho na intervenção / orq #145 R12; v13 vincula a decisão à tentativa e fornece as opções do episódio; v14 introduz janela móvel de compatibilidade, aviso antecipado e diagnóstico por componente / orq #151; v15 inclui telemetria sanitizada e consulta de consumo de ferramentas do coordenador / orq #146.)
+const Versao = 15
 
 // Rotas e cabeçalho da API.
 const (
@@ -61,6 +61,8 @@ type Central interface {
 	RegistrarRevisao(ctx context.Context, coord *central.Coordenador, ref refs.US, n central.NovaRevisao) (central.ResultadoRegistroRevisao, error)
 	RegistrarTelemetria(ctx context.Context, coord *central.Coordenador, ref refs.US, n central.NovoEventoTelemetria) (central.ResultadoTelemetria, error)
 	ConsultarMetricas(ctx context.Context, coord *central.Coordenador, f central.FiltroMetricas) (central.RelatorioMetricas, error)
+	RegistrarConsumo(ctx context.Context, coord *central.Coordenador, ondaID int64, lote central.LoteConsumo) (central.ResultadoRegistroConsumo, error)
+	ConsultarConsumo(ctx context.Context, coord *central.Coordenador, f central.FiltroConsumo) (central.RelatorioConsumo, error)
 	AdicionarMR(ctx context.Context, coord *central.Coordenador, ref refs.US, rawURL string) (central.MR, bool, error)
 	RemoverMR(ctx context.Context, coord *central.Coordenador, ref refs.US, rawURL string) (central.MR, error)
 	DefinirPrecondicaoMR(ctx context.Context, coord *central.Coordenador, ref refs.US, rawURL, texto string) (central.MR, error)
@@ -177,7 +179,7 @@ var metodos = map[string]bool{
 	"RegistrarCoord": true, "ResolverCoord": false, "ListarCoords": false,
 	"CriarOnda": true, "AdicionarUS": true, "VerOnda": false, "OndaAberta": false, "ListarOndas": false,
 	"EncerrarOnda": true, "EncerrarOndaSePronta": true, "ProximaUS": false, "PanesEsperados": false, "PaneEsperadoDe": false,
-	"AtualizarStatus": true, "DefinirEspera": true, "RegistrarRevisao": true, "RegistrarTelemetria": true, "ConsultarMetricas": false, "AdicionarMR": true, "RemoverMR": true, "DefinirPrecondicaoMR": true, "LocalizarUS": false,
+	"AtualizarStatus": true, "DefinirEspera": true, "RegistrarRevisao": true, "RegistrarTelemetria": true, "ConsultarMetricas": false, "RegistrarConsumo": true, "ConsultarConsumo": false, "AdicionarMR": true, "RemoverMR": true, "DefinirPrecondicaoMR": true, "LocalizarUS": false,
 	"AbrirPendencia": true, "AbrirValidacao": true, "ResponderPendencia": true, "ResolverPendencia": true,
 	"ListarPendencias": false, "VerPendencia": false, "HistoricoRespostas": false, "RegistrarPendencia": true,
 	"PendenciasImportadas": false, "ConferirArquivoPendencia": true, "AvisosPendentes": false, "MarcarAvisada": true, "RegistrarFalhaAviso": true,

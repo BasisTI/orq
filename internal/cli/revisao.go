@@ -280,6 +280,7 @@ func (a *App) metricasCmd() *cobra.Command {
 	cmd.Flags().Int64Var(&onda, "onda", 0, "filtra pelo id da onda")
 	cmd.Flags().Int64Var(&compararOnda, "comparar-onda", 0, "compara com a onda de linha de base usando o mesmo recorte")
 	cmd.Flags().StringVar(&us, "us", "", "filtra por uma US")
+	cmd.AddCommand(a.metricasConsumoCmd())
 	return cmd
 }
 

@@ -300,6 +300,7 @@ var camposDoDiario = map[string][]string{
 	"us.classe_escalada":      {"ciclo", "rodada", "pr_url", "classe_causa", "sequencia", "escalada_codigo", "ocorrencias", "acao"},
 	"us.classe_decisao":       {"ciclo", "pr_url", "classe_causa", "sequencia", "escalada_codigo", "status", "pendencia_chave"},
 	"us.intervencao_sessao":   {"despacho_id", "pendencia_chave", "sessao_anterior", "sessao_vigente"},
+	"onda.consumo_importado":  {"harness", "inseridos", "completados", "duplicados", "turnos_inseridos", "turnos_completados"},
 }
 
 const detalheOmitido = "detalhe omitido"

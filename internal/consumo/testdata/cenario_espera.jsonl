@@ -1,0 +1,6 @@
+{"evento":"tool_call","sessao_id":"cen-esp-1","call_id":"e1","inicio_em":"2026-12-18T12:00:00.000Z","ferramenta":"shell","comando":"sleep 0.6","fase":"espera","papel":"coordenador","modelo":"gemini-4-neon","esforco":"medium","us":"orq/146","ciclo":1}
+{"evento":"tool_result","sessao_id":"cen-esp-1","call_id":"e1","fim_em":"2026-12-18T12:00:00.600Z","exit_code":0,"chars_saida":20}
+{"evento":"tool_call","sessao_id":"cen-esp-1","call_id":"e2","inicio_em":"2026-12-18T12:00:01.000Z","ferramenta":"shell","comando":"orq snapshot","fase":"espera","papel":"coordenador","modelo":"gemini-4-neon","esforco":"medium","us":"orq/146","ciclo":1}
+{"evento":"tool_result","sessao_id":"cen-esp-1","call_id":"e2","fim_em":"2026-12-18T12:00:01.400Z","exit_code":0,"chars_saida":20}
+{"evento":"tool_call","sessao_id":"cen-esp-1","call_id":"e3","inicio_em":"2026-12-18T12:00:02.000Z","ferramenta":"shell","comando":"sleep 0.6","fase":"espera","papel":"coordenador","modelo":"gemini-4-neon","esforco":"medium","us":"orq/146","ciclo":1}
+{"evento":"tool_result","sessao_id":"cen-esp-1","call_id":"e3","fim_em":"2026-12-18T12:00:02.600Z","exit_code":0,"chars_saida":20}
