@@ -107,6 +107,7 @@ type Central interface {
 	LerCache(ctx context.Context, fonte string) (map[string]central.Cache, error)
 	GravarCache(ctx context.Context, fonte, chave string, valor any, erro *central.Erro) error
 	GravarMR(ctx context.Context, url string, valor central.ValorMR, erro *central.Erro) error
+	ReconciliarMRsOnda(ctx context.Context, ondaID int64, urls []string) error
 	Suspender(ctx context.Context, ferramenta string, e central.Erro) error
 	Retomar(ctx context.Context, ferramenta string) error
 	Suspensoes(ctx context.Context) (map[string]central.Erro, error)
@@ -185,7 +186,7 @@ var metodos = map[string]bool{
 	"RegistrarSpec": true, "LerSpec": false, "SpecDaUS": false, "SpecsParaConferir": false, "GravarConferenciaSpec": true,
 	"SpecsParaLer": false, "GravarVersaoSpec": true, "MarcarLeituraSpec": true, "GravarErroLeituraSpec": true,
 	"GerarLink": true, "ListarLinks": false, "RevogarLink": true,
-	"LerCache": false, "GravarCache": true, "GravarMR": true, "Suspender": true, "Retomar": true, "Suspensoes": false,
+	"LerCache": false, "GravarCache": true, "GravarMR": true, "ReconciliarMRsOnda": true, "Suspender": true, "Retomar": true, "Suspensoes": false,
 	"TokensPublicados": false, "MarcarToken": true, "DesmarcarToken": true, "LerSessaoHerdr": false, "ReferenciaPane": false,
 	"PulsarMaquina": true, "ListarMaquinas": false, "RenomearMaquina": true,
 	"ReservarCapacidade": true, "RenovarReserva": true, "LiberarReserva": true, "ConferirReserva": false,

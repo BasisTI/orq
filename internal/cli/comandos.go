@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/enriquecer"
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
 	"github.com/spf13/cobra"
@@ -213,7 +214,7 @@ diário.`,
 
 	encerrar := &cobra.Command{
 		Use:   "encerrar <id>",
-		Short: "Encerra a onda; as US ficam como estão",
+		Short: "Consulta MRs não terminais e encerra a onda; as US ficam como estão",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -233,12 +234,108 @@ diário.`,
 			if coord != nil {
 				nome = coord.Nome
 			}
+			if err := st.ConferirOperacao(ctx, id); err != nil {
+				return err
+			}
+			antes, err := st.VerOnda(ctx, id)
+			if err != nil {
+				return err
+			}
+			enr := &enriquecer.Enriquecedor{St: st, F: enriquecer.Ferramentas{Env: a.Env}}
+			var mrsRes *enriquecer.ResultadoFonte
+			estados1 := map[string]enriquecer.EstadoConsulta{}
+			if antes.EncerradaEm == nil {
+				if urls := enriquecer.URLsMRsNaoTerminais(antes); len(urls) > 0 {
+					r, est, err := enr.AtualizarMRsURLsDetalhe(ctx, urls, true)
+					if err != nil {
+						return err
+					}
+					mrsRes = &r
+					estados1 = est
+				}
+			}
 			o, err := st.EncerrarOnda(ctx, nome, id)
 			if err != nil {
 				return err
 			}
+			// Reconciliação pós-encerramento:
+			// 1) URLs com ConsultaOK na passada 1 cujo vínculo ainda está nulo (vínculo tardio em
+			//    outra US ou reinclusão após sucesso) são preenchidas via ReconciliarMRsOnda sem
+			//    regravar o cache nem reconsultar a forja.
+			// 2) URLs inéditas (ausentes de estados1) são consultadas uma única vez na forja.
+			// 3) URLs com erro ou suspensão permanecem nulas para recuperação global na janela de 24 h.
+			var confirmadas, novas []string
+			vistasConfirmadas := map[string]bool{}
+			vistasNovas := map[string]bool{}
+			for _, u := range o.US {
+				for _, m := range u.MRs {
+					if enriquecer.MRTerminal(m) {
+						continue
+					}
+					est, jaAvaliada := estados1[m.URL]
+					if !jaAvaliada {
+						if !vistasNovas[m.URL] {
+							vistasNovas[m.URL] = true
+							novas = append(novas, m.URL)
+						}
+						continue
+					}
+					if est == enriquecer.ConsultaOK && m.Estado == nil && !vistasConfirmadas[m.URL] {
+						vistasConfirmadas[m.URL] = true
+						confirmadas = append(confirmadas, m.URL)
+					}
+				}
+			}
+			recarregar := false
+			if len(confirmadas) > 0 {
+				if errRec := st.ReconciliarMRsOnda(ctx, id, confirmadas); errRec != nil {
+					// Servidor v13 anterior sem o método aditivo responde servidor_desatualizado
+					// para "ReconciliarMRsOnda": mantém o vínculo nulo (recuperável em 24 h).
+					// Qualquer outro erro genuíno é preservado e reportado na saída.
+					e := output.AsError(errRec)
+					if e.Code != "servidor_desatualizado" || !strings.Contains(e.Cause, `"ReconciliarMRsOnda"`) {
+						if mrsRes == nil {
+							mrsRes = &enriquecer.ResultadoFonte{Erros: []enriquecer.ErroChave{}}
+						}
+						for _, u := range confirmadas {
+							mrsRes.Erros = append(mrsRes.Erros, enriquecer.ErroChave{
+								Chave: u,
+								Erro:  central.Erro{Codigo: e.Code, Mensagem: e.Cause},
+							})
+						}
+					}
+				} else {
+					recarregar = true
+				}
+			}
+			if len(novas) > 0 {
+				r2, _, err2 := enr.AtualizarMRsURLsDetalhe(ctx, novas, true)
+				if mrsRes == nil {
+					mrsRes = &enriquecer.ResultadoFonte{Erros: []enriquecer.ErroChave{}}
+				}
+				if err2 != nil {
+					e := output.AsError(err2)
+					for _, u := range novas {
+						mrsRes.Erros = append(mrsRes.Erros, enriquecer.ErroChave{
+							Chave: u,
+							Erro:  central.Erro{Codigo: e.Code, Mensagem: e.Cause},
+						})
+					}
+				} else {
+					mrsRes.Consultadas += r2.Consultadas
+					mrsRes.EmDia += r2.EmDia
+					mrsRes.Suspensas += r2.Suspensas
+					mrsRes.Erros = append(mrsRes.Erros, r2.Erros...)
+					recarregar = true
+				}
+			}
+			if recarregar {
+				if atual, errVer := st.VerOnda(ctx, id); errVer == nil {
+					o = atual
+				}
+			}
 			a.avisarPendenciasAbertas(ctx, st, o.ID, "")
-			return a.emitOnda(ctx, st, o, textoOndaResumo)
+			return a.emitOndaComMRs(ctx, st, o, mrsRes, textoOndaResumo)
 		},
 	}
 	var projetoAdd, apos string

@@ -155,7 +155,24 @@ func (s *Store) LerCache(ctx context.Context, fonte string) (map[string]Cache, e
 				out[""] = c
 			}
 		}
-		return recortarCache(ctx, tx, fonte, out)
+		if err := recortarCache(ctx, tx, fonte, out); err != nil {
+			return err
+		}
+		if fonte == FonteMR {
+			for k, c := range out {
+				if len(c.Valor) == 0 {
+					continue
+				}
+				var vm ValorMR
+				if json.Unmarshal(c.Valor, &vm) == nil {
+					if b, err := json.Marshal(vm); err == nil {
+						c.Valor = json.RawMessage(b)
+						out[k] = c
+					}
+				}
+			}
+		}
+		return nil
 	})
 	return out, err
 }
@@ -297,8 +314,19 @@ func (s *Store) gravarCache(ctx context.Context, tx *tx, fonte, chave string, va
 	return err
 }
 
+// valorMRCache é a forma persistida de ValorMR na coluna cache.valor, registrando qual dono
+// observou o valor sem alterar o contrato ValorMR que cruza a API.
+type valorMRCache struct {
+	ValorMR
+	DonoID string `json:"dono_id,omitempty"`
+}
+
 // GravarMR registra a consulta de uma MR e, sem erro, passa o estado para as linhas da MR. A
 // mudança de estado é da Central: cada US com a MR ganha um evento mr.estado.
+//
+// Uma vez que o merge da MR foi confirmado (no cache ou em algum vínculo), uma consulta atrasada
+// com estado não mesclado não regride o cache nem os vínculos; novos vínculos da mesma URL ainda
+// são preenchidos com "mesclada". Uma MR "fechada" pode ser reaberta normalmente.
 func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *Erro) error {
 	return s.escrever(ctx, func(tx *tx) error {
 		// O estado de uma MR é estado da onda: quem não a tem não o muda.
@@ -308,30 +336,58 @@ func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *E
 		if erro != nil {
 			return s.gravarCache(ctx, tx, FonteMR, url, nil, erro)
 		}
-		if valor.SituacaoErro != nil {
-			// A consulta extra falhou: o estado é novo, pipeline e aprovação são os do último
-			// valor bom (se houve), com a falha ao lado.
-			valor.SituacaoErro.Em = s.agora()
-			var ant, antEm *string
-			err := tx.QueryRowContext(ctx, `SELECT valor, valor_em FROM cache WHERE fonte = ? AND chave = ?`, FonteMR, url).Scan(&ant, &antEm)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-			var v ValorMR
-			if ant != nil && json.Unmarshal([]byte(*ant), &v) == nil {
-				valor.Pipeline, valor.Aprovacao, valor.SituacaoEm = v.Pipeline, v.Aprovacao, v.SituacaoEm
-				// Cache de binário anterior não tem situacao_em: os valores são do valor_em da linha.
-				if valor.SituacaoEm == "" && (valor.Pipeline != "" || valor.Aprovacao != "") && antEm != nil {
-					valor.SituacaoEm = *antEm
-				}
-			}
-		} else if valor.Pipeline != "" || valor.Aprovacao != "" {
-			valor.SituacaoEm = s.agora()
-		}
-		if err := s.gravarCache(ctx, tx, FonteMR, url, valor, nil); err != nil {
+		var ant, antEm *string
+		err := tx.QueryRowContext(ctx, `SELECT valor, valor_em FROM cache WHERE fonte = ? AND chave = ?`, FonteMR, url).Scan(&ant, &antEm)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		var vAnt ValorMR
+		temAnt := ant != nil && json.Unmarshal([]byte(*ant), &vAnt) == nil
 		filtroDono, argsDono := condicaoDono(soProprias(ctx), "onda.dono_id")
+
+		// Proteção atômica contra consulta atrasada: um merge confirmado não regride.
+		cacheJaMesclada := temAnt && vAnt.Estado == "mesclada"
+		jaMesclada := cacheJaMesclada
+		if !jaMesclada && valor.Estado != "mesclada" {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM mr
+				JOIN us ON us.projeto = mr.projeto AND us.ref = mr.ref JOIN onda ON onda.id = us.onda_id
+				WHERE mr.url = ? AND mr.estado = 'mesclada'`+filtroDono+`)`, append([]any{url}, argsDono...)...).Scan(&jaMesclada); err != nil {
+				return err
+			}
+		}
+
+		donoID := ""
+		if u, ok := UsuarioDoContexto(ctx); ok {
+			donoID = u.ID
+		}
+
+		if jaMesclada && valor.Estado != "mesclada" {
+			valor = ValorMR{Estado: "mesclada", WebURL: valor.WebURL}
+			if !cacheJaMesclada {
+				if err := s.gravarCache(ctx, tx, FonteMR, url, valorMRCache{ValorMR: valor, DonoID: donoID}, nil); err != nil {
+					return err
+				}
+			}
+		} else {
+			if valor.SituacaoErro != nil {
+				// A consulta extra falhou: o estado é novo, pipeline e aprovação são os do último
+				// valor bom (se houve), com a falha ao lado.
+				valor.SituacaoErro.Em = s.agora()
+				if temAnt {
+					valor.Pipeline, valor.Aprovacao, valor.SituacaoEm = vAnt.Pipeline, vAnt.Aprovacao, vAnt.SituacaoEm
+					// Cache de binário anterior não tem situacao_em: os valores são do valor_em da linha.
+					if valor.SituacaoEm == "" && (valor.Pipeline != "" || valor.Aprovacao != "") && antEm != nil {
+						valor.SituacaoEm = *antEm
+					}
+				}
+			} else if valor.Pipeline != "" || valor.Aprovacao != "" {
+				valor.SituacaoEm = s.agora()
+			}
+			if err := s.gravarCache(ctx, tx, FonteMR, url, valorMRCache{ValorMR: valor, DonoID: donoID}, nil); err != nil {
+				return err
+			}
+		}
+
 		rows, err := tx.QueryContext(ctx, `SELECT mr.id, mr.projeto, mr.ref, mr.estado, mr.precondicao, onda.id, onda.coordenador FROM mr
 			JOIN us ON us.projeto = mr.projeto AND us.ref = mr.ref JOIN onda ON onda.id = us.onda_id
 			WHERE mr.url = ? AND (mr.estado IS NULL OR mr.estado <> ?)`+filtroDono, append([]any{url, valor.Estado}, argsDono...)...)
@@ -381,6 +437,97 @@ func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *E
 		}
 		return nil
 	})
+}
+
+// ReconciliarMRsOnda preenche atomicamente os vínculos ainda sem estado (mr.estado IS NULL) da
+// onda para as URLs explicitamente confirmadas com êxito na execução atual, lendo o valor vigente
+// mais recente do cache sem regravar a tabela cache (preservando erros, valor_em e consultado_em).
+// É idempotente e respeita a posse da onda via operarOnda.
+func (s *Store) ReconciliarMRsOnda(ctx context.Context, ondaID int64, urls []string) error {
+	alvos := map[string]bool{}
+	for _, u := range urls {
+		if u != "" {
+			alvos[u] = true
+		}
+	}
+	if len(alvos) == 0 {
+		return nil
+	}
+	return s.escrever(ctx, func(tx *tx) error {
+		if err := operarOnda(ctx, tx, ondaID); err != nil {
+			return err
+		}
+		var dono string
+		if err := tx.QueryRowContext(ctx, `SELECT coordenador FROM onda WHERE id = ?`, ondaID).Scan(&dono); err != nil {
+			return err
+		}
+		return s.preencherVinculosNulosDaOnda(ctx, tx, ondaID, dono, alvos, false)
+	})
+}
+
+// reconciliarMescladasNulasDaOnda preenche, dentro da transação de encerramento da onda, apenas os
+// vínculos da onda ainda sem estado cujo cache vigente já confirma merge ("mesclada", estado
+// irreversível), sem regravar a tabela cache. Estados reversíveis nunca são promovidos por
+// histórico ou por outro vínculo.
+func (s *Store) reconciliarMescladasNulasDaOnda(ctx context.Context, tx *tx, ondaID int64, coord string) error {
+	return s.preencherVinculosNulosDaOnda(ctx, tx, ondaID, coord, nil, true)
+}
+
+func (s *Store) preencherVinculosNulosDaOnda(ctx context.Context, tx *tx, ondaID int64, coord string, urlsPermitidas map[string]bool, soMescladas bool) error {
+	rows, err := tx.QueryContext(ctx, `SELECT mr.id, mr.projeto, mr.ref, mr.url, c.valor
+		FROM mr
+		JOIN us ON us.projeto = mr.projeto AND us.ref = mr.ref
+		JOIN cache c ON c.fonte = ? AND c.chave = mr.url AND c.valor IS NOT NULL
+		WHERE us.onda_id = ? AND mr.estado IS NULL
+		ORDER BY mr.id`, FonteMR, ondaID)
+	if err != nil {
+		return err
+	}
+	type pend struct {
+		id      int64
+		projeto string
+		ref     int
+		url     string
+		valor   string
+	}
+	var ps []pend
+	for rows.Next() {
+		var p pend
+		if err := rows.Scan(&p.id, &p.projeto, &p.ref, &p.url, &p.valor); err != nil {
+			rows.Close()
+			return err
+		}
+		ps = append(ps, p)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	quem, temUsuario := UsuarioDoContexto(ctx)
+	for _, p := range ps {
+		if urlsPermitidas != nil && !urlsPermitidas[p.url] {
+			continue
+		}
+		var vc valorMRCache
+		if json.Unmarshal([]byte(p.valor), &vc) != nil || vc.Estado == "" {
+			continue
+		}
+		if soMescladas && vc.Estado != "mesclada" {
+			continue
+		}
+		// Estado reversível no cache global só é aplicável quando comprovadamente observado pelo
+		// mesmo dono; se outro dono sobrescreveu o cache, preserva o vínculo nulo e recuperável.
+		if vc.Estado != "mesclada" && temUsuario && vc.DonoID != quem.ID {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE mr SET estado = ? WHERE id = ? AND estado IS NULL`, vc.Estado, p.id); err != nil {
+			return err
+		}
+		if err := s.registrar(ctx, tx, evento{coordenador: coord, ondaID: ondaID, projeto: p.projeto, ref: p.ref, tipo: "mr.estado",
+			detalhe: map[string]any{"url": p.url, "de": nil, "para": vc.Estado}}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Suspender para as chamadas a uma ferramenta, na máquina que fala, depois de erro de
