@@ -174,14 +174,22 @@ func verificarGitSomenteLeitura(ctx context.Context, o Opcoes, add func(Item), a
 	shallow, _ := rodarGit("rev-parse", "--is-shallow-repository")
 	historicoIncompleto := shallow == "true"
 
-	// M1: detectar split-index (sharedindex.*) antes de qualquer comando que leia o índice,
-	// pois o Git faz freshen_shared_index (utime) em sharedindex.* ao lê-lo. Quando presente,
-	// omitimos a inspeção do índice e declaramos lacuna explícita de leitura pura.
+	// M1: detectar split-index (sharedindex.*) via os.ReadDir (caminho literal, seguro para
+	// metacaracteres como repo[147], *, ? e espaços) antes de qualquer comando que leia o índice.
 	if gitDir, errGD := rodarGit("rev-parse", "--git-dir"); errGD == nil && gitDir != "" {
 		if !filepath.IsAbs(gitDir) {
 			gitDir = filepath.Join(dir, gitDir)
 		}
-		if shared, _ := filepath.Glob(filepath.Join(gitDir, "sharedindex.*")); len(shared) > 0 {
+		temShared := false
+		if ents, errDir := os.ReadDir(gitDir); errDir == nil {
+			for _, ent := range ents {
+				if strings.HasPrefix(ent.Name(), "sharedindex.") {
+					temShared = true
+					break
+				}
+			}
+		}
+		if temShared {
 			add(Item{
 				Categoria:         "git",
 				Nome:              "git_arvore",
@@ -350,7 +358,7 @@ func verificarGitSomenteLeitura(ctx context.Context, o Opcoes, add func(Item), a
 	}
 }
 
-func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, contrato *central.ContratoDespacho, add func(Item), addLacuna func(string, string, string, string)) {
+func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, contrato *central.ContratoDespacho, herdrOK bool, add func(Item), addLacuna func(string, string, string, string)) {
 	// Ler snapshot real do Herdr via `herdr api snapshot` (envelope result.snapshot, #436).
 	outSnap, errSnap := o.Ferramentas.Rodar(ctx, "herdr", "api", "snapshot")
 	if errSnap != nil {
@@ -553,7 +561,23 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 		})
 		return
 	}
-	if wsAlvo != "" && pAlvo.WorkspaceID != wsAlvo {
+	// B1: exigir prova independente do destinatário (--workspace e --agente obrigatórios para envio_worker).
+	if wsAlvo == "" {
+		add(Item{
+			Categoria:         "identidade",
+			Nome:              "workspace_alvo",
+			Estado:            "nao_verificado",
+			Codigo:            "workspace_alvo_nao_informado",
+			Causa:             "--workspace esperado do alvo não foi informado; não é possível comprovar o workspace de destino",
+			Impacto:           "impede liberar envio_worker sem prova independente do workspace",
+			Correcao:          "passe --workspace <id> esperado do worker alvo",
+			OperacoesAfetadas: []string{OpEnvioWorker},
+			Origem:            "validacao_local",
+		})
+		addLacuna("identidade", "workspace_alvo", "workspace_alvo_nao_informado", "workspace esperado não informado")
+		return
+	}
+	if pAlvo.WorkspaceID != wsAlvo {
 		add(Item{
 			Categoria:         "identidade",
 			Nome:              "workspace_alvo",
@@ -568,7 +592,7 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 		})
 		return
 	}
-	// B1: exigir ocupante vivo (agente detectado com status conhecido) e nome compatível.
+	// B1: exigir ocupante vivo (agente detectado com status conhecido) e --agente esperado explícito.
 	if strings.TrimSpace(pAlvo.Agente) == "" || pAlvo.Status == "" || pAlvo.Status == "unknown" {
 		add(Item{
 			Categoria:         "identidade",
@@ -584,18 +608,33 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 		})
 		return
 	}
-	if o.AgenteAlvo != "" && pAlvo.Nome != o.AgenteAlvo {
+	if strings.TrimSpace(o.AgenteAlvo) == "" {
+		add(Item{
+			Categoria:         "identidade",
+			Nome:              "agente_alvo",
+			Estado:            "nao_verificado",
+			Codigo:            "agente_alvo_nao_informado",
+			Causa:             "--agente esperado do alvo não foi informado; risco de enviar para worker de outra US",
+			Impacto:           "impede liberar envio_worker sem prova independente do ocupante esperado",
+			Correcao:          "passe --agente <nome> esperado do worker alvo (ex.: tg-147_executor)",
+			OperacoesAfetadas: []string{OpEnvioWorker},
+			Origem:            "validacao_local",
+		})
+		addLacuna("identidade", "agente_alvo", "agente_alvo_nao_informado", "nome de agente esperado não informado")
+		return
+	}
+	if pAlvo.Nome != strings.TrimSpace(o.AgenteAlvo) {
 		add(Item{
 			Categoria:         "identidade",
 			Nome:              "agente_alvo",
 			Estado:            "erro",
 			Codigo:            "agente_alvo_divergente",
-			Causa:             fmt.Sprintf("pane %s hospeda o agente %q, diferente do alvo esperado %q", paneAlvo, pAlvo.Nome, o.AgenteAlvo),
+			Causa:             fmt.Sprintf("pane %s hospeda o agente %q, diferente do alvo esperado %q", paneAlvo, pAlvo.Nome, strings.TrimSpace(o.AgenteAlvo)),
 			Impacto:           "impede enviar prompt para o agente errado",
 			Correcao:          "confira o nome do agente no pane alvo",
 			OperacoesAfetadas: []string{OpEnvioWorker},
 			Origem:            "herdr_leitura",
-			Observado:         map[string]any{"pane_alvo": paneAlvo, "agente_esperado": o.AgenteAlvo, "agente_real": pAlvo.Nome},
+			Observado:         map[string]any{"pane_alvo": paneAlvo, "agente_esperado": strings.TrimSpace(o.AgenteAlvo), "agente_real": pAlvo.Nome},
 		})
 		return
 	}
@@ -692,9 +731,9 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 		},
 	})
 
-	// B2: somente DEPOIS de comprovar chamador, workspace, pane, ocupante e contrato é que
-	// exercitamos `herdr pane read`, devolvendo apenas metadados permitidos (zero texto livre).
-	if o.LerPaneTexto && identidadeOK {
+	// B2: somente DEPOIS de comprovar versão compatível do Herdr (>= 0.9.3), chamador, workspace,
+	// pane, ocupante e contrato é que exercitamos `herdr pane read`, devolvendo apenas metadados.
+	if o.LerPaneTexto && herdrOK && identidadeOK {
 		outRead, errRead := o.Ferramentas.Rodar(ctx, "herdr", "pane", "read", paneAlvo)
 		if errRead != nil {
 			add(Item{

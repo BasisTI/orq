@@ -438,3 +438,79 @@ func TestContextoRegressoesR2_B3_S1_S6_S7_M2(t *testing.T) {
 		t.Fatalf("M2: motivo composto excedeu LimiteTexto=12: %q", resM2.US[0].ProximaAcao.Motivo)
 	}
 }
+
+func TestContextoMatrizR3_S1_S2(t *testing.T) {
+	// S2: conflito entre SHAs completos prevalece sobre prefixo comum em qualquer ordem.
+	curto := "1234567"
+	compA := "1234567aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	compB := "1234567bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	if st := classificarSHA(SHAContextoMR{Pipeline: &curto, Despacho: &compA, Revisao: &compB}); st != "divergente" {
+		t.Fatalf("S2: prefixo curto não pode mascarar conflito entre despacho e revisão completos, deu %q", st)
+	}
+	if st := classificarSHA(SHAContextoMR{CabecaComprovada: &curto, Pipeline: &compB, Revisao: &compA}); st != "divergente" {
+		t.Fatalf("S2: ordem inversa com prefixo curto deveria dar divergente, deu %q", st)
+	}
+	if st := classificarSHA(SHAContextoMR{Pipeline: &curto, Despacho: &compA, Revisao: &compA}); st != "alinhado" {
+		t.Fatalf("S2 controle positivo deveria dar alinhado, deu %q", st)
+	}
+
+	// S1: evento de implementacao não comprova rev mesmo com u.Papel == nil;
+	// revisão anterior não comprova novo executor ativo na mesma rodada/ciclo.
+	s := novoStore(t)
+	ctx := ComMaquina(context.Background(), MaquinaLocal{Chave: "77777777777777777777777777777777", Hostname: "maq-s1"})
+	c, err := s.RegistrarCoord(ctx, Registro{Nome: "coord-s1", Pane: "w1:p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uRef := refs.US{Projeto: "orq", Ref: 601}
+	o, err := s.CriarOnda(ctx, c, NovaOnda{
+		Titulo: "Onda S1", Nome: "onda-s1", Ate: "mr-pronta", Ordem: "livre", US: []refs.US{uRef},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rod1 := 1
+	// US em rev SEM Papel explícito (u.Papel == nil) -> papel efetivo inferido = revisao.
+	if _, _, err := s.AtualizarStatus(ctx, &c, uRef, MudancaStatus{Status: "rev", Rodada: &rod1}); err != nil {
+		t.Fatal(err)
+	}
+	papelImpl := "implementacao"
+	if _, err := s.RegistrarTelemetria(ctx, &c, uRef, NovoEventoTelemetria{
+		Tipo: "relatorio_disponivel", Chave: "ev-impl-sem-papel-us", Rodada: &rod1, Papel: &papelImpl,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resRev, err := s.ConsultarContexto(ctx, &c, FiltroContexto{US: &uRef})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resRev.US[0].Relatorio.Status != "nao_registrado" {
+		t.Fatalf("S1: evento de implementacao não pode comprovar rev com u.Papel==nil: %+v", resRev.US[0].Relatorio)
+	}
+
+	// Revisão aprovada em SHA A + nova reserva de executor ativa na mesma rodada/ciclo -> relatório não é aprovada!
+	if _, err := s.RegistrarRevisao(ctx, &c, uRef, NovaRevisao{Rodada: 1, SHA: &compA, Resultado: "aprovada"}); err != nil {
+		t.Fatal(err)
+	}
+	// Controle positivo: sem executor novo ativo, revisão do ciclo/rodada aparece.
+	resPos, err := s.ConsultarContexto(ctx, &c, FiltroContexto{US: &uRef})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resPos.US[0].Relatorio.Status != "revisao_registrada" {
+		t.Fatalf("S1 controle positivo deveria mostrar revisao_registrada: %+v", resPos.US[0].Relatorio)
+	}
+	// Novo executor assume a US na mesma rodada -> revisão anterior vira histórica!
+	if _, err := s.ReservarCapacidade(ctx, &c, PedidoReserva{
+		OndaID: o.ID, US: &uRef, Classe: ClasseExecutor, Papel: "implementacao", Dono: c.Nome, ChaveIdempotente: "k-exec-novo", TTLMS: 300_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resNovoExec, err := s.ConsultarContexto(ctx, &c, FiltroContexto{US: &uRef})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resNovoExec.US[0].Relatorio.Status != "nao_registrado" {
+		t.Fatalf("S1: revisão anterior não pode comprovar novo executor ativo: %+v", resNovoExec.US[0].Relatorio)
+	}
+}

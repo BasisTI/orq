@@ -442,3 +442,172 @@ esac`)
 		}
 	}
 }
+
+func TestPreflightMatrizR3_B1_B2_B4_M1(t *testing.T) {
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	_ = os.MkdirAll(binDir, 0o755)
+	contratoBytes, _ := os.ReadFile(filepath.Join("testdata", "contrato_valido.json"))
+	marcadorRead := filepath.Join(tmp, "read_count")
+	versaoFile := filepath.Join(tmp, "herdr_ver")
+	_ = os.WriteFile(versaoFile, []byte("herdr 0.9.3\n"), 0o600)
+
+	// Snapshot com pane ocupado por executor de OUTRA US (tg-999_executor) mas mesmo modelo/harness!
+	snapOutro := filepath.Join(tmp, "snap_outro.json")
+	_ = os.WriteFile(snapOutro, []byte(`{
+		"result": { "snapshot": {
+			"workspaces": [{"workspace_id":"wA","label":"Assistente"}],
+			"panes": [{"pane_id":"wA:p9C","workspace_id":"wA","agent":"agy","agent_status":"idle","name":"tg-999_executor"}],
+			"agents": [{"pane_id":"wA:p9C","workspace_id":"wA","agent":"agy","agent_status":"idle","name":"tg-999_executor"}]
+		}}
+	}`), 0o600)
+
+	herdrBin := criarScriptFalso(t, binDir, "herdr", `
+case "$1 $2" in
+  "--version "*) cat "`+versaoFile+`" ;;
+  "api snapshot") cat "`+snapOutro+`" ;;
+  "pane read") echo 1 >> "`+marcadorRead+`" ; echo "texto-privado" ;;
+  *) exit 99 ;;
+esac`)
+	env := func(k string) string {
+		if k == "ORQ_HERDR_BIN" {
+			return herdrBin
+		}
+		if k == "ORQ_STATE_DIR" {
+			return filepath.Join(tmp, "state")
+		}
+		return ""
+	}
+
+	// B1 + B2: omissão isolada de --agente, omissão isolada de --workspace e omissão conjunta
+	// todas devem retornar exit 4 E zero chamadas físicas a `herdr pane read`!
+	for _, tc := range []struct {
+		nome, ws, ag string
+	}{
+		{"sem_agente", "wA", ""},
+		{"sem_workspace", "", "tg-999_executor"},
+		{"sem_ambos", "", ""},
+		{"agente_outra_us", "wA", "tg-147_executor"},
+	} {
+		_ = os.Remove(marcadorRead)
+		rel, err := Executar(context.Background(), Opcoes{
+			Env: env, Ferramentas: enriquecer.Ferramentas{Env: env},
+			ContratoDados: contratoBytes, PaneAlvo: "wA:p9C", WorkspaceAlvo: tc.ws, AgenteAlvo: tc.ag,
+			HarnessObs: "agy", ModeloObs: "gemini-4-neon-medium", EsforcoObs: "medium",
+			OrigemEvidencia: "sessao", LerPaneTexto: true, OperacaoAlvo: OpEnvioWorker,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rel.Operacoes[OpEnvioWorker].Estado == EstadoLiberada || rel.CodigoSaida() != output.ExitConflict {
+			t.Fatalf("B1 %s deveria recusar (exit 4), veio %+v", tc.nome, rel.Operacoes[OpEnvioWorker])
+		}
+		if _, err := os.Stat(marcadorRead); !os.IsNotExist(err) {
+			t.Fatalf("B2 %s: herdr pane read foi chamado apesar da recusa!", tc.nome)
+		}
+	}
+
+	// B2: Herdr 0.9.2 (abaixo do mínimo) + alvo completo -> exit 4 E zero chamadas a `herdr pane read`!
+	_ = os.WriteFile(versaoFile, []byte("herdr 0.9.2\n"), 0o600)
+	_ = os.Remove(marcadorRead)
+	relOld, err := Executar(context.Background(), Opcoes{
+		Env: env, Ferramentas: enriquecer.Ferramentas{Env: env},
+		ContratoDados: contratoBytes, PaneAlvo: "wA:p9C", WorkspaceAlvo: "wA", AgenteAlvo: "tg-999_executor",
+		HarnessObs: "agy", ModeloObs: "gemini-4-neon-medium", EsforcoObs: "medium",
+		OrigemEvidencia: "sessao", LerPaneTexto: true, OperacaoAlvo: OpEnvioWorker,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if relOld.Operacoes[OpEnvioWorker].Estado != EstadoBloqueada || relOld.CodigoSaida() != output.ExitConflict {
+		t.Fatalf("B2 Herdr 0.9.2 deveria bloquear (exit 4), veio %+v", relOld.Operacoes[OpEnvioWorker])
+	}
+	if _, err := os.Stat(marcadorRead); !os.IsNotExist(err) {
+		t.Fatalf("B2 Herdr 0.9.2: herdr pane read foi chamado mesmo com Herdr incompatível!")
+	}
+
+	// B4: servidor anunciando v16 com leitura pura, mas POST /api/v1/preflight/rpc/ConsultarContexto retorna 503 sem --onda -> exit 4!
+	srv503 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(api.CabecalhoPreflightLeitura, "1")
+		if r.URL.Path == api.RotaPreflightVersao {
+			if r.Header.Get("Authorization") == "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(api.InfoServidor{Versao: "teste", API: 16, APIMin: 14, Schema: 29})
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv503.Close()
+	env503 := func(k string) string {
+		switch k {
+		case api.VarServidor:
+			return srv503.URL
+		case "ORQ_TOKEN_MAQUINA":
+			return "orqm_tok_503"
+		case "ORQ_STATE_DIR":
+			return filepath.Join(tmp, "st503")
+		}
+		return ""
+	}
+	rel503, err := Executar(context.Background(), Opcoes{
+		Env: env503, Ferramentas: enriquecer.Ferramentas{Env: env503}, OperacaoAlvo: OpContextoCompacto,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel503.Operacoes[OpContextoCompacto].Estado != EstadoBloqueada || rel503.CodigoSaida() != output.ExitConflict {
+		t.Fatalf("B4 HTTP 503 sem --onda deveria bloquear contexto_compacto (exit 4), veio %+v", rel503.Operacoes[OpContextoCompacto])
+	}
+
+	// M1: diretório com metacaracteres de glob e espaço `repo[147] com espaco` + split-index!
+	gitReal, err := exec.LookPath("git")
+	if err == nil {
+		repo := filepath.Join(tmp, "repo[147] com espaco")
+		_ = os.MkdirAll(repo, 0o755)
+		rodar := func(args ...string) {
+			cmd := exec.Command(gitReal, append([]string{"-C", repo}, args...)...)
+			cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=T", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=T", "GIT_COMMITTER_EMAIL=t@t")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		rodar("init", "-b", "main")
+		_ = os.WriteFile(filepath.Join(repo, "a.txt"), []byte("1\n"), 0o644)
+		rodar("add", "a.txt")
+		rodar("commit", "-m", "init")
+		rodar("update-index", "--split-index")
+		ents, _ := os.ReadDir(filepath.Join(repo, ".git"))
+		mtimes := map[string]time.Time{}
+		for _, e := range ents {
+			if strings.HasPrefix(e.Name(), "sharedindex.") {
+				p := filepath.Join(repo, ".git", e.Name())
+				if st, err := os.Stat(p); err == nil {
+					mtimes[p] = st.ModTime()
+				}
+			}
+		}
+		if len(mtimes) == 0 {
+			t.Fatalf("esperava arquivo sharedindex.* em %s/.git", repo)
+		}
+		envGit := func(k string) string {
+			if k == "ORQ_GIT_BIN" {
+				return gitReal
+			}
+			return env(k)
+		}
+		relBr, _ := Executar(context.Background(), Opcoes{
+			Env: envGit, Ferramentas: enriquecer.Ferramentas{Env: envGit},
+			ContratoDados: contratoBytes, RepoDir: repo, BranchBase: "main", OperacaoAlvo: OpPreCriacaoWorker,
+		})
+		if relBr.Operacoes[OpPreCriacaoWorker].Estado != EstadoNaoVerificada || relBr.CodigoSaida() != output.ExitConflict {
+			t.Fatalf("M1 repo[147] com split-index deveria retornar nao_verificada (exit 4), veio %+v", relBr.Operacoes[OpPreCriacaoWorker])
+		}
+		for p, mt := range mtimes {
+			if st, err := os.Stat(p); err != nil || !st.ModTime().Equal(mt) {
+				t.Fatalf("M1: sharedindex %s teve mtime alterado!", p)
+			}
+		}
+	}
+}

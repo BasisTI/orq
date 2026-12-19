@@ -18,8 +18,9 @@ import (
 	"github.com/BasisTI/orq/internal/upgrade"
 )
 
-func verificarFerramentas(ctx context.Context, o Opcoes, add func(Item), addLacuna func(string, string, string, string)) {
-	checar := func(nome, minima string, ops []string, correcao string) {
+func verificarFerramentas(ctx context.Context, o Opcoes, add func(Item), addLacuna func(string, string, string, string)) bool {
+	herdrOK := false
+	checar := func(nome, minima string, ops []string, correcao string) bool {
 		res, err := o.Ferramentas.Resolver(nome)
 		if err != nil {
 			add(Item{
@@ -33,7 +34,7 @@ func verificarFerramentas(ctx context.Context, o Opcoes, add func(Item), addLacu
 				OperacoesAfetadas: ops,
 				Origem:            "resolucao_local",
 			})
-			return
+			return false
 		}
 		obs := map[string]any{"caminho": res.Caminho, "origem": res.Origem}
 		if minima != "" {
@@ -53,7 +54,7 @@ func verificarFerramentas(ctx context.Context, o Opcoes, add func(Item), addLacu
 					Observado:         obs,
 				})
 				addLacuna("ferramentas", nome+".versao", "versao_indeterminada", "não foi possível ler a versão de "+nome)
-				return
+				return false
 			}
 			obs["versao"] = ver
 			obs["minima"] = minima
@@ -70,7 +71,7 @@ func verificarFerramentas(ctx context.Context, o Opcoes, add func(Item), addLacu
 					Origem:            "subprocesso_leitura",
 					Observado:         obs,
 				})
-				return
+				return false
 			}
 		}
 		add(Item{
@@ -83,13 +84,15 @@ func verificarFerramentas(ctx context.Context, o Opcoes, add func(Item), addLacu
 			Origem:            "resolucao_local",
 			Observado:         obs,
 		})
+		return true
 	}
 
-	checar("herdr", MinHerdrVersion, []string{OpEnvioWorker}, "instale Herdr >= "+MinHerdrVersion+" ou defina ORQ_HERDR_BIN")
+	herdrOK = checar("herdr", MinHerdrVersion, []string{OpEnvioWorker}, "instale Herdr >= "+MinHerdrVersion+" ou defina ORQ_HERDR_BIN")
 	checar("git", "", []string{OpPreCriacaoWorker}, "instale git ou defina ORQ_GIT_BIN")
 	checar("glab", "", []string{OpForjaGitLab}, "instale glab ou defina ORQ_GLAB_BIN")
 	checar("gh", "", []string{OpForjaGitHub}, "instale gh ou defina ORQ_GH_BIN")
 	checar("taiga", "", []string{OpTaiga}, "instale taiga-cli ou defina ORQ_TAIGA_BIN")
+	return herdrOK
 }
 
 func sanitizarURLServidor(raw string) (string, bool) {
@@ -584,18 +587,19 @@ func verificarCentralSomenteLeitura(ctx context.Context, o Opcoes, add func(Item
 				})
 			}
 		} else if o.OperacaoAlvo == OpContextoCompacto {
-			// Sem --onda, confirma ao menos que o servidor suporta o método (recusa de uso/coord
-			// indica que o método existe; 404/servidor_desatualizado/operacao_incompativel indica ausência).
+			// B4: sem --onda, só libera contexto_compacto se o servidor responder `uso` (provando
+			// que o método ConsultarContexto executou e validou os argumentos); qualquer outro erro
+			// (503, 401, 404, 409, erro de rede ou resposta incompleta) bloqueia contexto_compacto.
 			if _, errCtx := cli.ConsultarContexto(ctx, nil, central.FiltroContexto{}); errCtx != nil {
 				e := output.AsError(errCtx)
-				if e.Code == "servidor_desatualizado" || e.Code == "operacao_incompativel_versao" || e.Code == "nao_encontrado" {
+				if e.Code != "uso" {
 					add(Item{
 						Categoria:         "central",
 						Nome:              "contexto_compacto",
 						Estado:            "erro",
 						Codigo:            e.Code,
 						Causa:             e.Cause,
-						Impacto:           "servidor não disponibiliza ConsultarContexto",
+						Impacto:           "não foi possível comprovar disponibilidade de ConsultarContexto no servidor",
 						Correcao:          e.Recovery,
 						OperacoesAfetadas: []string{OpContextoCompacto},
 						Origem:            "preflight_http",
@@ -740,6 +744,21 @@ func verificarReserva(ctx context.Context, o Opcoes, cli *api.Cliente, info *api
 			Causa:             e.Cause,
 			Impacto:           "impede verificar máquina e capacidade da onda",
 			Correcao:          e.Recovery,
+			OperacoesAfetadas: []string{OpReserva},
+			Origem:            "preflight_http",
+		})
+		return
+	}
+	// B4: onda encerrada não aceita reserva de capacidade na Store (onda_encerrada).
+	if onda.EncerradaEm != nil {
+		add(Item{
+			Categoria:         "reserva",
+			Nome:              "onda_reserva",
+			Estado:            "erro",
+			Codigo:            "onda_encerrada",
+			Causa:             fmt.Sprintf("onda #%d está encerrada em %s e não aceita novas reservas", o.OndaID, *onda.EncerradaEm),
+			Impacto:           "reserva_capacidade será recusada pela Store",
+			Correcao:          "informe uma onda aberta ou crie uma nova onda",
 			OperacoesAfetadas: []string{OpReserva},
 			Origem:            "preflight_http",
 		})

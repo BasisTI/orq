@@ -20,20 +20,171 @@ import (
 	"github.com/BasisTI/orq/internal/credencial"
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/pgteste"
+	"github.com/BasisTI/orq/internal/preflight"
 	"github.com/BasisTI/orq/internal/refs"
 )
 
-var orqMedicaoBinBase = os.Getenv("ORQ_TEST_BIN_V15")
+var (
+	orqMedicaoBinBase   = os.Getenv("ORQ_TEST_BIN_V15")
+	orqMedicaoExigirBin = os.Getenv("ORQ_TEST_EXIGIR_BINARIOS")
+	orqMedicaoSaidaDir  = os.Getenv("ORQ_MEDICAO_SAIDA_DIR")
+)
 
-// TestMedicaoComparavelAntesDepois147C9 executa a demonstração reproduzível C9 (S5):
-//   - usa binário real da base 3e3c44b6 (quando ORQ_TEST_BIN_V15 estiver definido) para o "antes"
-//     e o candidato atual para o "depois";
-//   - mantém máquina online, cache fresco, dois panes alvo reais (sem enchimento artificial),
-//     mesmas US, mesma autorização, mesma fase e revisão independente comprovada nos dois lados;
-//   - diferencia bytes, caracteres e tokens indisponíveis (sem inventar tokens constantes);
-//   - exige status == "conclusiva" da Store (CompararConsumo) antes de calcular percentuais;
-//   - inclui controle negativo de recorte inválido (deve resultar em "inconclusiva").
+type capturaMedicao struct {
+	Comando  string `json:"comando"`
+	Stdout   string `json:"stdout"`
+	Chars    int    `json:"chars"`
+	Bytes    int    `json:"bytes"`
+	ExitCode int    `json:"exit_code"`
+}
+
+// validarEquivalenciaMedicaoC9 garante que base e candidato capturaram exatamente os mesmos
+// fatos operacionais, ambos os panes alvo, fonte Herdr válida e base v15 verdadeira (S5).
+// Qualquer omissão de chamada, fato, pane, saída Herdr ou base invalida a comparação.
+func validarEquivalenciaMedicaoC9(baseOrigem string, antes, depois []capturaMedicao) error {
+	if strings.TrimSpace(baseOrigem) == "" {
+		return fmt.Errorf("base real ausente: não é permitido substituir base pelo candidato")
+	}
+	porCmd := func(xs []capturaMedicao) map[string]capturaMedicao {
+		m := map[string]capturaMedicao{}
+		for _, c := range xs {
+			m[c.Comando] = c
+		}
+		return m
+	}
+	mA := porCmd(antes)
+	for _, req := range []string{"orq onda ver", "orq onda proxima", "orq pend list", "orq reserva listar", "orq snapshot", "herdr api snapshot"} {
+		c, ok := mA[req]
+		if !ok || strings.TrimSpace(c.Stdout) == "" || c.ExitCode != 0 {
+			return fmt.Errorf("chamada obrigatória ausente ou vazia no 'antes': %s", req)
+		}
+	}
+	// Fatos obrigatórios no 'antes': autorização, duas US, pendência, reserva e dois panes no Herdr.
+	if !strings.Contains(mA["orq onda ver"].Stdout, `"autorizacao_ate": "mr-pronta"`) ||
+		!strings.Contains(mA["orq onda ver"].Stdout, `"orq/901"`) ||
+		!strings.Contains(mA["orq onda ver"].Stdout, `"orq/902"`) {
+		return fmt.Errorf("fatos de onda/US ausentes em 'orq onda ver'")
+	}
+	if !strings.Contains(mA["orq pend list"].Stdout, "orq/901#P1") {
+		return fmt.Errorf("pendência orq/901#P1 ausente em 'orq pend list'")
+	}
+	if !strings.Contains(mA["orq reserva listar"].Stdout, `"estado": "ativa"`) {
+		return fmt.Errorf("reserva ativa ausente em 'orq reserva listar'")
+	}
+	if !strings.Contains(mA["herdr api snapshot"].Stdout, `"result"`) ||
+		!strings.Contains(mA["herdr api snapshot"].Stdout, `"wA:p1"`) ||
+		!strings.Contains(mA["herdr api snapshot"].Stdout, `"wA:p9C"`) {
+		return fmt.Errorf("saída Herdr do 'antes' sem result.snapshot ou sem os dois panes alvo")
+	}
+
+	mD := porCmd(depois)
+	for _, req := range []string{"orq onda contexto", "orq despacho preflight"} {
+		c, ok := mD[req]
+		if !ok || strings.TrimSpace(c.Stdout) == "" || c.ExitCode != 0 {
+			return fmt.Errorf("chamada obrigatória ausente ou vazia no 'depois': %s", req)
+		}
+	}
+	var ctxDec central.ContextoOnda
+	if err := json.Unmarshal([]byte(mD["orq onda contexto"].Stdout), &ctxDec); err != nil {
+		return fmt.Errorf("JSON de 'orq onda contexto' inválido: %w", err)
+	}
+	if ctxDec.Versao != central.VersaoContexto || ctxDec.Onda.AutorizacaoAte != "mr-pronta" || len(ctxDec.US) != 2 ||
+		ctxDec.US[0].Chave != "orq/901" || ctxDec.US[1].Chave != "orq/902" ||
+		ctxDec.US[0].Pendencias.Abertas != 1 || ctxDec.US[0].Reservas.Agente == nil ||
+		!ctxDec.US[0].Atividade.Confirmada || ctxDec.Onda.CoordenadorPane == nil {
+		return fmt.Errorf("fatos essenciais divergentes ou incompletos em 'orq onda contexto'")
+	}
+	var preDec preflight.Relatorio
+	if err := json.Unmarshal([]byte(mD["orq despacho preflight"].Stdout), &preDec); err != nil {
+		return fmt.Errorf("JSON de 'orq despacho preflight' inválido: %w", err)
+	}
+	if preDec.Operacoes[preflight.OpReserva].Estado != preflight.EstadoLiberada {
+		return fmt.Errorf("preflight no 'depois' não liberou reserva_capacidade: %+v", preDec.Operacoes[preflight.OpReserva])
+	}
+	for _, it := range preDec.Itens {
+		if it.Codigo == "herdr_indisponivel" {
+			return fmt.Errorf("preflight no 'depois' reportou herdr_indisponivel (condição desigual frente à base)")
+		}
+	}
+	return nil
+}
+
+// TestQANegativoC9 comprova que retirar qualquer chamada, fato, pane, saída Herdr ou base
+// invalida a equivalência antes de computar qualquer percentual (S5).
+func TestQANegativoC9(t *testing.T) {
+	ctxValido, _ := json.Marshal(central.ContextoOnda{
+		Versao: central.VersaoContexto,
+		Onda:   central.OndaContexto{AutorizacaoAte: "mr-pronta", CoordenadorPane: ptrStr("Assistente/coord (wA:p1)")},
+		US: []central.USContexto{
+			{
+				Chave:      "orq/901",
+				Pendencias: central.PendenciasContexto{Abertas: 1},
+				Reservas:   central.ReservasUSContexto{Agente: &central.ReservaResumo{ID: 1}},
+				Atividade:  central.AtividadeContexto{Confirmada: true},
+			},
+			{Chave: "orq/902"},
+		},
+	})
+	preValido, _ := json.Marshal(preflight.Relatorio{
+		Versao:    preflight.VersaoPreflight,
+		Operacoes: map[string]preflight.EstadoOperacaoResumo{preflight.OpReserva: {Estado: preflight.EstadoLiberada}},
+	})
+	antesBase := []capturaMedicao{
+		{Comando: "orq onda ver", Stdout: `{"autorizacao_ate": "mr-pronta", "us": ["orq/901","orq/902"]}`, ExitCode: 0},
+		{Comando: "orq onda proxima", Stdout: `{"us": "orq/901"}`, ExitCode: 0},
+		{Comando: "orq pend list", Stdout: `[{"chave":"orq/901#P1"}]`, ExitCode: 0},
+		{Comando: "orq reserva listar", Stdout: `[{"estado": "ativa"}]`, ExitCode: 0},
+		{Comando: "orq snapshot", Stdout: `{"versao":1}`, ExitCode: 0},
+		{Comando: "herdr api snapshot", Stdout: `{"result":{"snapshot":{"panes":[{"pane_id":"wA:p1"},{"pane_id":"wA:p9C"}]}}}`, ExitCode: 0},
+	}
+	depoisBase := []capturaMedicao{
+		{Comando: "orq onda contexto", Stdout: string(ctxValido), ExitCode: 0},
+		{Comando: "orq despacho preflight", Stdout: string(preValido), ExitCode: 0},
+	}
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", antesBase, depoisBase); err != nil {
+		t.Fatalf("controle positivo de equivalência falhou: %v", err)
+	}
+	// 1. Sem base real.
+	if err := validarEquivalenciaMedicaoC9("", antesBase, depoisBase); err == nil {
+		t.Fatalf("deveria rejeitar base ausente")
+	}
+	// 2. Retirar onda proxima e snapshot + esvaziar Herdr (reprodução de TestQANegativoC9 da R2).
+	antesTrunc := []capturaMedicao{antesBase[0], antesBase[2], antesBase[3], {Comando: "herdr api snapshot", Stdout: ""}}
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", antesTrunc, depoisBase); err == nil {
+		t.Fatalf("deveria rejeitar remoção de onda proxima/snapshot e Herdr vazio")
+	}
+	// 3. Remover pane alvo wA:p9C do Herdr.
+	antesSemPane := append([]capturaMedicao(nil), antesBase...)
+	antesSemPane[5].Stdout = `{"result":{"snapshot":{"panes":[{"pane_id":"wA:p1"}]}}}`
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", antesSemPane, depoisBase); err == nil {
+		t.Fatalf("deveria rejeitar ausência de pane alvo wA:p9C no Herdr")
+	}
+	// 4. Preflight com herdr_indisponivel.
+	preIndisp, _ := json.Marshal(preflight.Relatorio{
+		Versao:    preflight.VersaoPreflight,
+		Operacoes: map[string]preflight.EstadoOperacaoResumo{preflight.OpReserva: {Estado: preflight.EstadoLiberada}},
+		Itens:     []preflight.Item{{Codigo: "herdr_indisponivel"}},
+	})
+	depoisIndisp := []capturaMedicao{depoisBase[0], {Comando: "orq despacho preflight", Stdout: string(preIndisp), ExitCode: 0}}
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", antesBase, depoisIndisp); err == nil {
+		t.Fatalf("deveria rejeitar herdr_indisponivel no preflight")
+	}
+}
+
+func ptrStr(s string) *string { return &s }
+
+// TestMedicaoComparavelAntesDepois147C9 executa a medição comparável S5 entre o binário real
+// da base 3e3c44b6 (ORQ_TEST_BIN_V15) e o candidato atual, usando o mesmo canal (stdout),
+// a mesma fonte Herdr real (subprocesso) e validação estrita de equivalência.
 func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
+	binBase := strings.TrimSpace(orqMedicaoBinBase)
+	if binBase == "" {
+		if orqMedicaoExigirBin == "1" {
+			t.Fatalf("ORQ_TEST_BIN_V15 obrigatória não definida (nunca substituir base pelo candidato)")
+		}
+		t.Skip("defina ORQ_TEST_BIN_V15 com o binário real da base 3e3c44b6 para executar a medição C9")
+	}
+
 	ctx := context.Background()
 	banco := pgteste.Novo(t)
 	st, err := central.Open(ctx, banco)
@@ -47,13 +198,12 @@ func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tok, err := st.GerarTokenMaquina(central.ComUsuario(ctx, ana), ana.ID, "tok-medicao-147-r2")
+	tok, err := st.GerarTokenMaquina(central.ComUsuario(ctx, ana), ana.ID, "tok-medicao-147-r3")
 	if err != nil {
 		t.Fatal(err)
 	}
-	maq := central.MaquinaLocal{Chave: "55555555555555555555555555555555", Hostname: "maq-medicao-r2"}
+	maq := central.MaquinaLocal{Chave: "55555555555555555555555555555555", Hostname: "maq-medicao-r3"}
 	ctxAna := central.ComMaquina(central.ComUsuario(ctx, ana), maq)
-	// Pulsa a máquina com relógio real para que ela esteja online durante toda a captura.
 	if _, err := st.PulsarMaquina(ctxAna); err != nil {
 		t.Fatal(err)
 	}
@@ -62,19 +212,17 @@ func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Snapshot realista de Herdr no formato oficial result.snapshot (arrays), sem enchimento artificial.
+	// Snapshot oficial result.snapshot (arrays) servido por um binário `herdr` falso real para AMBOS os lados.
 	panesCache := map[string]central.PaneHerdr{
 		"wA:p1":  {Status: "idle", Agente: "codex", Nome: "coord-medicao", Rotulo: "coord-medicao", WorkspaceID: "wA", TabID: "wA:t1"},
 		"wA:p9C": {Status: "working", Agente: "agy", Nome: "tg-901_executor", Rotulo: "TG-901_Executor", WorkspaceID: "wA", TabID: "wA:t2"},
 	}
 	wssCache := map[string]central.WorkspaceHerdr{"wA": {Rotulo: "Assistente"}}
-	var panesArr, agentsArr []map[string]any
-	panesArr = append(panesArr,
-		map[string]any{"pane_id": "wA:p1", "workspace_id": "wA", "tab_id": "wA:t1", "agent": "codex", "agent_status": "idle", "name": "coord-medicao", "label": "coord-medicao"},
-		map[string]any{"pane_id": "wA:p9C", "workspace_id": "wA", "tab_id": "wA:t2", "agent": "agy", "agent_status": "working", "name": "tg-901_executor", "label": "TG-901_Executor"},
-	)
-	agentsArr = append(agentsArr, panesArr...)
-	// Adiciona 18 panes realistas de outros workspaces (sem enchimento artificial).
+	panesArr := []map[string]any{
+		{"pane_id": "wA:p1", "workspace_id": "wA", "tab_id": "wA:t1", "agent": "codex", "agent_status": "idle", "name": "coord-medicao", "label": "coord-medicao"},
+		{"pane_id": "wA:p9C", "workspace_id": "wA", "tab_id": "wA:t2", "agent": "agy", "agent_status": "working", "name": "tg-901_executor", "label": "TG-901_Executor"},
+	}
+	agentsArr := append([]map[string]any(nil), panesArr...)
 	for i := 1; i <= 18; i++ {
 		ws := fmt.Sprintf("w%d", i%4+1)
 		wssCache[ws] = central.WorkspaceHerdr{Rotulo: fmt.Sprintf("Projeto-%d", i%4+1)}
@@ -85,6 +233,23 @@ func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
 	if err := st.GravarCache(ctxAna, central.FonteHerdr, "", central.SessaoHerdr{Panes: panesCache, Workspaces: wssCache}, nil); err != nil {
 		t.Fatal(err)
 	}
+
+	tmp := t.TempDir()
+	herdrSnapBytes, _ := json.Marshal(map[string]any{
+		"id": "cli:api:snapshot",
+		"result": map[string]any{
+			"snapshot": map[string]any{
+				"panes":      panesArr,
+				"agents":     agentsArr,
+				"workspaces": []map[string]any{{"workspace_id": "wA", "label": "Assistente"}},
+				"tabs":       []map[string]any{{"tab_id": "wA:t1", "label": "coord"}, {"tab_id": "wA:t2", "label": "workers"}},
+			},
+		},
+	})
+	snapFile := filepath.Join(tmp, "herdr_snapshot.json")
+	_ = os.WriteFile(snapFile, herdrSnapBytes, 0o600)
+	herdrBin := filepath.Join(tmp, "herdr")
+	_ = os.WriteFile(herdrBin, []byte("#!/bin/sh\ncase \"$1 $2\" in\n  \"--version \"*) echo \"herdr 0.9.3\" ;;\n  \"api snapshot\") cat \""+snapFile+"\" ;;\n  *) exit 99 ;;\nesac\n"), 0o755)
 
 	criarOndaEquivalente := func(nome string, chaveRes string, abrirPend bool, forcarCiclo bool, ciclo int) (central.Onda, central.Reserva) {
 		t.Helper()
@@ -99,9 +264,8 @@ func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
 		u1 := refs.US{Projeto: "orq", Ref: 901}
 		pane := "wA:p9C"
 		papel := "implementacao"
-		modExec := "gemini-4-neon-medium"
-		modRev := "gpt-6.3-astra"
-		famRev := "gpt"
+		modExec, modRev := "gemini-4-neon-medium", "gpt-6.3-astra"
+		famExec, famRev := "gemini", "gpt"
 		esf := "medium"
 		rod := 1
 		if _, _, err := st.AtualizarStatus(ctxAna, &coord, u1, central.MudancaStatus{
@@ -109,8 +273,7 @@ func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		mrURL := "https://github.com/BasisTI/orq/pull/901"
-		if _, _, err := st.AdicionarMR(ctxAna, &coord, u1, mrURL); err != nil {
+		if _, _, err := st.AdicionarMR(ctxAna, &coord, u1, "https://github.com/BasisTI/orq/pull/901"); err != nil {
 			t.Fatal(err)
 		}
 		if abrirPend {
@@ -118,7 +281,7 @@ func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		// Registra despacho e revisão independente comprovada (gemini != gpt) para QualidadeCompletaVerificavel=true.
+		// Qualidade controlada por fixture sintética (diferenciada de revisão humana real no relatório).
 		rsvRev, err := st.ReservarCapacidade(ctxAna, &coord, central.PedidoReserva{
 			OndaID: o.ID, US: &u1, Classe: central.ClasseRevisor, Papel: "revisao", Dono: coord.Nome, ChaveIdempotente: chaveRes + "-rev", TTLMS: 300_000,
 		})
@@ -126,54 +289,38 @@ func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
 			t.Fatal(err)
 		}
 		sha1 := "1111111111111111111111111111111111111111"
-		famExec := "gemini"
 		contratoRev := central.ContratoDespacho{
-			VersaoContrato:   central.VersaoContratoAtual,
-			Politica:         "separacao-familias-v1",
-			HashPolitica:     "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-			Status:           "selecionado",
-			Onda:             fmt.Sprint(o.ID),
-			Projeto:          "orq",
-			US:               "TG-901",
-			Papel:            "revisao",
-			Rodada:           1,
-			SHA:              sha1,
-			ExecutorFamilia:  &famExec,
-			ExecutorFamilias: []string{famExec},
-			EscopoAutorizacao: &central.EscopoAutorizacao{
-				Escopo: "mr-pronta", AliasesAutorizados: []string{"revisao-padrao"}, ModoAutonomo: true,
-			},
-			Escolhido: &central.ModeloContrato{Alias: "revisao-padrao", Harness: "codex", Modelo: modRev, Esforco: esf, Familia: famRev},
+			VersaoContrato: central.VersaoContratoAtual, Politica: "separacao-familias-v1",
+			HashPolitica: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			Status:       "selecionado", Onda: fmt.Sprint(o.ID), Projeto: "orq", US: "TG-901",
+			Papel: "revisao", Rodada: 1, SHA: sha1, ExecutorFamilia: &famExec, ExecutorFamilias: []string{famExec},
+			EscopoAutorizacao: &central.EscopoAutorizacao{Escopo: "mr-pronta", AliasesAutorizados: []string{"revisao-padrao"}, ModoAutonomo: true},
+			Escolhido:         &central.ModeloContrato{Alias: "revisao-padrao", Harness: "codex", Modelo: modRev, Esforco: esf, Familia: famRev},
 		}
-		paneRev := "wA:p9C"
-		if _, err := st.RenovarReserva(ctxAna, &coord, central.PedidoRenovacao{
-			ID: rsvRev.ID, Dono: coord.Nome, Geracao: rsvRev.Geracao, PaneID: &paneRev,
-		}); err != nil {
+		if _, err := st.RenovarReserva(ctxAna, &coord, central.PedidoRenovacao{ID: rsvRev.ID, Dono: coord.Nome, Geracao: rsvRev.Geracao, PaneID: &pane}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := st.RegistrarDespacho(ctxAna, &coord, rsvRev.ID, contratoRev, central.AlvoDespacho{}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := st.RegistrarConferenciaDespacho(ctxAna, &coord, rsvRev.ID, contratoRev, central.IdentidadeObservada{
-			PaneID: paneRev, Harness: "codex", Modelo: modRev, Esforco: esf, Familia: famRev,
+			PaneID: pane, Harness: "codex", Modelo: modRev, Esforco: esf, Familia: famRev,
 		}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := st.RegistrarRevisao(ctxAna, &coord, u1, central.NovaRevisao{
 			Ciclo: &ciclo, Rodada: 1, ReservaID: &rsvRev.ID, Geracao: &rsvRev.Geracao,
-			SHA: &sha1, Resultado: "aprovada", Modelo: &modRev, Esforco: &esf, Familia: &famRev,
-			Achados: &central.AchadosRevisao{},
+			SHA: &sha1, Resultado: "aprovada", Modelo: &modRev, Esforco: &esf, Familia: &famRev, Achados: &central.AchadosRevisao{},
 		}); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(1100 * time.Millisecond)
 		if _, err := st.LiberarReserva(ctxAna, &coord, central.PedidoLiberacao{
 			ID: rsvRev.ID, Dono: coord.Nome, Geracao: rsvRev.Geracao, Motivo: "fim-rev-setup",
-			PaneVerificado: &central.PaneVerificado{PaneID: paneRev, Status: "done", VerificadoEm: time.Now().UTC().Format(time.RFC3339Nano)},
+			PaneVerificado: &central.PaneVerificado{PaneID: pane, Status: "done", Geracao: rsvRev.Geracao, VerificadoEm: time.Now().UTC().Format(time.RFC3339)},
 		}); err != nil {
 			t.Fatal(err)
 		}
-		// Cria a reserva ativa de executor com despacho conferido no SHA para comprovar revExigidas e independência (gemini != gpt).
 		rsv, err := st.ReservarCapacidade(ctxAna, &coord, central.PedidoReserva{
 			OndaID: o.ID, US: &u1, Classe: central.ClasseExecutor, Papel: "implementacao", Dono: coord.Nome, ChaveIdempotente: chaveRes, TTLMS: 300_000,
 		})
@@ -181,20 +328,12 @@ func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
 			t.Fatal(err)
 		}
 		contratoExec := central.ContratoDespacho{
-			VersaoContrato: central.VersaoContratoAtual,
-			Politica:       "separacao-familias-v1",
-			HashPolitica:   "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-			Status:         "selecionado",
-			Onda:           fmt.Sprint(o.ID),
-			Projeto:        "orq",
-			US:             "TG-901",
-			Papel:          "implementacao",
-			Rodada:         1,
-			SHA:            sha1,
-			EscopoAutorizacao: &central.EscopoAutorizacao{
-				Escopo: "mr-pronta", AliasesAutorizados: []string{"implementacao-padrao"}, ModoAutonomo: true,
-			},
-			Escolhido: &central.ModeloContrato{Alias: "implementacao-padrao", Harness: "agy", Modelo: modExec, Esforco: esf, Familia: famExec},
+			VersaoContrato: central.VersaoContratoAtual, Politica: "separacao-familias-v1",
+			HashPolitica: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			Status:       "selecionado", Onda: fmt.Sprint(o.ID), Projeto: "orq", US: "TG-901",
+			Papel: "implementacao", Rodada: 1, SHA: sha1,
+			EscopoAutorizacao: &central.EscopoAutorizacao{Escopo: "mr-pronta", AliasesAutorizados: []string{"implementacao-padrao"}, ModoAutonomo: true},
+			Escolhido:         &central.ModeloContrato{Alias: "implementacao-padrao", Harness: "agy", Modelo: modExec, Esforco: esf, Familia: famExec},
 		}
 		if _, err := st.RegistrarDespacho(ctxAna, &coord, rsv.ID, contratoExec, central.AlvoDespacho{}); err != nil {
 			t.Fatal(err)
@@ -213,71 +352,60 @@ func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
 		api.VarServidor:            srvURL,
 		credencial.VarTokenMaquina: tok.Token,
 		"ORQ_STATE_DIR":            stateDir,
+		"ORQ_HERDR_BIN":            herdrBin,
 	}
 	env := func(k string) string { return envMap[k] }
 
-	rodarCandidato := func(args ...string) string {
+	// Mesmo canal (apenas stdout) tanto na base v15 quanto no candidato!
+	rodarSubproc := func(label, bin string, args ...string) capturaMedicao {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"HOME=" + os.Getenv("HOME"),
+			api.VarServidor + "=" + srvURL,
+			credencial.VarTokenMaquina + "=" + tok.Token,
+			"ORQ_STATE_DIR=" + stateDir,
+			"ORQ_HERDR_BIN=" + herdrBin,
+		}
+		var out, errOut bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &errOut
+		err := cmd.Run()
+		if err != nil {
+			t.Fatalf("%s (%s %v) falhou: %v\nstderr=%s", label, bin, args, err, errOut.String())
+		}
+		s := out.String()
+		return capturaMedicao{Comando: label, Stdout: s, Chars: utf8.RuneCountInString(s), Bytes: len(s), ExitCode: 0}
+	}
+	rodarCandidato := func(label string, args ...string) capturaMedicao {
 		t.Helper()
 		var out, errOut bytes.Buffer
 		code := cli.Main(args, strings.NewReader(""), &out, &errOut, env, false)
 		if code != output.ExitOK {
-			t.Fatalf("candidato orq %v falhou (exit %d): %s", args, code, errOut.String())
+			t.Fatalf("candidato %s (%v) falhou (exit %d): stderr=%s", label, args, code, errOut.String())
 		}
-		return out.String()
-	}
-	// Executa o binário real da base v15 (3e3c44b6) quando ORQ_TEST_BIN_V15 estiver presente.
-	binBase := strings.TrimSpace(orqMedicaoBinBase)
-	origemBase := "cli.Main(candidato-fallback)"
-	rodarBase := rodarCandidato
-	if binBase != "" {
-		origemBase = "binario_real_base_v15(" + binBase + ")"
-		rodarBase = func(args ...string) string {
-			t.Helper()
-			cmd := exec.Command(binBase, args...)
-			cmd.Env = []string{
-				"PATH=" + os.Getenv("PATH"),
-				"HOME=" + os.Getenv("HOME"),
-				api.VarServidor + "=" + srvURL,
-				credencial.VarTokenMaquina + "=" + tok.Token,
-				"ORQ_STATE_DIR=" + stateDir,
-			}
-			out, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("base v15 %v falhou: %v\n%s", args, err, string(out))
-			}
-			return string(out)
-		}
+		s := out.String()
+		return capturaMedicao{Comando: label, Stdout: s, Chars: utf8.RuneCountInString(s), Bytes: len(s), ExitCode: code}
 	}
 
-	// --- ONDA ANTES (base 3e3c44b6) ---
-	ondaAntes, rsvAntes := criarOndaEquivalente("med-c9-antes", "res-c9-antes", true, false, 1)
-	herdrSnapReal, _ := json.Marshal(map[string]any{
-		"id": "cli:api:snapshot",
-		"result": map[string]any{
-			"snapshot": map[string]any{
-				"panes":      panesArr,
-				"agents":     agentsArr,
-				"workspaces": []map[string]any{{"workspace_id": "wA", "label": "Assistente"}},
-				"tabs":       []map[string]any{{"tab_id": "wA:t1", "label": "coord"}, {"tab_id": "wA:t2", "label": "workers"}},
-			},
-		},
-	})
-	type capItem struct{ cmd, out string }
-	saidasAntes := []capItem{
-		{"orq onda ver", rodarBase("onda", "ver", fmt.Sprint(ondaAntes.ID), "--output", "json")},
-		{"orq onda proxima", rodarBase("onda", "proxima", fmt.Sprint(ondaAntes.ID), "--output", "json")},
-		{"orq pend list", rodarBase("pend", "list", "--abertas", "--onda", fmt.Sprint(ondaAntes.ID), "--output", "json")},
-		{"orq reserva listar", rodarBase("reserva", "listar", "--onda", fmt.Sprint(ondaAntes.ID), "--output", "json")},
-		{"orq snapshot", rodarBase("snapshot", "--output", "json")},
-		{"herdr api snapshot", string(herdrSnapReal)},
-	}
-	// Valida fatos no "antes"
-	if !strings.Contains(saidasAntes[0].out, `"autorizacao_ate": "mr-pronta"`) || !strings.Contains(saidasAntes[2].out, "orq/901#P1") {
-		t.Fatalf("fatos essenciais ausentes na captura 'antes'")
+	// --- ONDA ANTES (base real v15 + subprocesso real herdr api snapshot) ---
+	ondaAntes, rsvAntes := criarOndaEquivalente("med-r3-antes", "res-r3-antes", true, false, 1)
+	saidasAntes := []capturaMedicao{
+		rodarSubproc("orq onda ver", binBase, "onda", "ver", fmt.Sprint(ondaAntes.ID), "--output", "json"),
+		rodarSubproc("orq onda proxima", binBase, "onda", "proxima", fmt.Sprint(ondaAntes.ID), "--output", "json"),
+		rodarSubproc("orq pend list", binBase, "pend", "list", "--abertas", "--onda", fmt.Sprint(ondaAntes.ID), "--output", "json"),
+		rodarSubproc("orq reserva listar", binBase, "reserva", "listar", "--onda", fmt.Sprint(ondaAntes.ID), "--output", "json"),
+		rodarSubproc("orq snapshot", binBase, "snapshot", "--output", "json"),
+		rodarSubproc("herdr api snapshot", herdrBin, "api", "snapshot"),
 	}
 
-	tmp := t.TempDir()
-	gerarLote := func(prefixo string, ciclo int, chamadas []capItem) (string, string) {
+	saidaDir := tmp
+	if strings.TrimSpace(orqMedicaoSaidaDir) != "" {
+		saidaDir = strings.TrimSpace(orqMedicaoSaidaDir)
+		_ = os.MkdirAll(saidaDir, 0o755)
+	}
+	gerarLote := func(prefixo string, ciclo int, chamadas []capturaMedicao) (string, string) {
 		t.Helper()
 		t0 := time.Date(2026, 12, 18, 22, 10, 0, 0, time.UTC)
 		var linhas []string
@@ -287,36 +415,34 @@ func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
 			id := fmt.Sprintf("%s-call-%d", prefixo, i+1)
 			c1, _ := json.Marshal(map[string]any{
 				"evento": "tool_call", "sessao_id": "sess-" + prefixo, "call_id": id, "turn_id": prefixo + "-t1",
-				"inicio_em": ini, "ferramenta": "shell", "comando": ch.cmd,
+				"inicio_em": ini, "ferramenta": "shell", "comando": ch.Comando,
 				"fase": "despacho", "papel": "coordenador", "modelo": "gpt-6.3-astra", "esforco": "medium",
 				"us": "orq/901", "ciclo": ciclo, "rodada": 1,
 			})
 			c2, _ := json.Marshal(map[string]any{
 				"evento": "tool_result", "sessao_id": "sess-" + prefixo, "call_id": id,
-				"fim_em": fim, "exit_code": 0, "chars_saida": utf8.RuneCountInString(ch.out),
+				"fim_em": fim, "exit_code": ch.ExitCode, "chars_saida": ch.Chars,
 			})
 			linhas = append(linhas, string(c1), string(c2))
 		}
-		// S5: sem turn_usage sintético inventado — tokens são reportados como indisponíveis (cobertura 0%).
-		jp := filepath.Join(tmp, prefixo+".jsonl")
+		jp := filepath.Join(saidaDir, prefixo+".jsonl")
 		_ = os.WriteFile(jp, []byte(strings.Join(linhas, "\n")+"\n"), 0o600)
-		man, _ := json.Marshal(map[string]any{
+		man, _ := json.MarshalIndent(map[string]any{
 			"janelas": []map[string]any{{
 				"de":  t0.Add(-1 * time.Second).Format(time.RFC3339),
 				"ate": t0.Add(time.Duration(len(chamadas)*2+10) * time.Second).Format(time.RFC3339),
 				"us":  "orq/901", "ciclo": ciclo, "rodada": 1, "fase": "despacho",
 				"papel": "coordenador", "modelo": "gpt-6.3-astra", "esforco": "medium",
 			}},
-		})
-		mp := filepath.Join(tmp, prefixo+".manifesto.json")
+		}, "", "  ")
+		mp := filepath.Join(saidaDir, prefixo+".manifesto.json")
 		_ = os.WriteFile(mp, man, 0o600)
 		return jp, mp
 	}
 
 	jAntes, mAntes := gerarLote("antes", 1, saidasAntes)
-	rodarCandidato("consumo", "importar", "--onda", fmt.Sprint(ondaAntes.ID), "--arquivo", jAntes, "--harness", "canonico", "--manifesto", mAntes, "--output", "json")
+	rodarCandidato("consumo importar antes", "consumo", "importar", "--onda", fmt.Sprint(ondaAntes.ID), "--arquivo", jAntes, "--harness", "canonico", "--manifesto", mAntes, "--output", "json")
 
-	// Libera reserva, marca orq/901 como done e encerra ondaAntes para abrir ciclo 2 na ondaDepois.
 	time.Sleep(1100 * time.Millisecond)
 	if _, err := st.LiberarReserva(ctxAna, &coord, central.PedidoLiberacao{
 		ID: rsvAntes.ID, Dono: coord.Nome, Geracao: rsvAntes.Geracao, Motivo: "fim-med-antes",
@@ -331,47 +457,41 @@ func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// --- ONDA DEPOIS (candidato #147, ciclo 2) ---
-	ondaDepois, _ := criarOndaEquivalente("med-c9-depois", "res-c9-depois", false, true, 2)
-	// Renova cache Herdr e pulso para atividade fresca confirmada.
+	// --- ONDA DEPOIS (candidato #147 com a MESMA fonte Herdr válida) ---
+	ondaDepois, _ := criarOndaEquivalente("med-r3-depois", "res-r3-depois", false, true, 2)
 	if _, err := st.PulsarMaquina(ctxAna); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.GravarCache(ctxAna, central.FonteHerdr, "", central.SessaoHerdr{Panes: panesCache, Workspaces: wssCache}, nil); err != nil {
 		t.Fatal(err)
 	}
-
-	outCtx := rodarCandidato("onda", "contexto", fmt.Sprint(ondaDepois.ID), "--output", "json")
-	outPre := rodarCandidato("despacho", "preflight", "--operacao", "reserva_capacidade", "--onda", fmt.Sprint(ondaDepois.ID), "--ttl", "5m", "--output", "json")
-	saidasDepois := []capItem{
-		{"orq onda contexto", outCtx},
-		{"orq despacho preflight", outPre},
+	saidasDepois := []capturaMedicao{
+		rodarCandidato("orq onda contexto", "onda", "contexto", fmt.Sprint(ondaDepois.ID), "--output", "json"),
+		rodarCandidato("orq despacho preflight", "despacho", "preflight", "--operacao", "reserva_capacidade", "--onda", fmt.Sprint(ondaDepois.ID), "--ttl", "5m", "--output", "json"),
 	}
 
-	// Valida equivalência real dos fatos no "depois" (inclusive atividade confirmada e 2 panes).
-	var ctxDec central.ContextoOnda
-	if err := json.Unmarshal([]byte(outCtx), &ctxDec); err != nil {
-		t.Fatalf("JSON contexto inválido: %v", err)
-	}
-	if ctxDec.Onda.AutorizacaoAte != "mr-pronta" || len(ctxDec.US) != 2 || ctxDec.US[0].Pendencias.Abertas != 1 || ctxDec.US[0].Reservas.Agente == nil || !ctxDec.US[0].Atividade.Confirmada || ctxDec.Onda.CoordenadorPane == nil {
-		t.Fatalf("fatos essenciais divergentes no 'depois': %+v", ctxDec)
+	// Valida equivalência estrita dos fatos ANTES de importar/calcular qualquer percentual (S5)!
+	if err := validarEquivalenciaMedicaoC9(binBase, saidasAntes, saidasDepois); err != nil {
+		t.Fatalf("S5 equivalência falhou: %v", err)
 	}
 
 	jDepois, mDepois := gerarLote("depois", 2, saidasDepois)
-	rodarCandidato("consumo", "importar", "--onda", fmt.Sprint(ondaDepois.ID), "--arquivo", jDepois, "--harness", "canonico", "--manifesto", mDepois, "--output", "json")
+	rodarCandidato("consumo importar depois", "consumo", "importar", "--onda", fmt.Sprint(ondaDepois.ID), "--arquivo", jDepois, "--harness", "canonico", "--manifesto", mDepois, "--output", "json")
 
-	// Comparação oficial na Store (exigindo status == "conclusiva"!).
-	outCmp := rodarCandidato("metricas", "consumo", "--onda", fmt.Sprint(ondaDepois.ID), "--comparar-onda", fmt.Sprint(ondaAntes.ID), "--fase", "despacho", "--output", "json")
+	capCmp := rodarCandidato("metricas consumo", "metricas", "consumo", "--onda", fmt.Sprint(ondaDepois.ID), "--comparar-onda", fmt.Sprint(ondaAntes.ID), "--fase", "despacho", "--output", "json")
+	if strings.TrimSpace(orqMedicaoSaidaDir) != "" {
+		_ = os.WriteFile(filepath.Join(saidaDir, "comparacao.json"), []byte(capCmp.Stdout), 0o600)
+	}
 	var envCmp struct {
 		Atual      central.RelatorioConsumo  `json:"atual"`
 		Base       central.RelatorioConsumo  `json:"base"`
 		Comparacao central.ComparacaoConsumo `json:"comparacao"`
 	}
-	if err := json.Unmarshal([]byte(outCmp), &envCmp); err != nil {
-		t.Fatalf("JSON metricas consumo inválido: %v (%s)", err, outCmp)
+	if err := json.Unmarshal([]byte(capCmp.Stdout), &envCmp); err != nil {
+		t.Fatalf("JSON metricas consumo inválido: %v", err)
 	}
 	if !envCmp.Comparacao.RecorteEquivalente || !envCmp.Comparacao.QualidadeAtual.QualidadeCompletaVerificav || !envCmp.Comparacao.QualidadeBase.QualidadeCompletaVerificav {
-		t.Fatalf("S5: recorte e qualidade deveriam ser equivalentes e verificáveis: %+v", envCmp.Comparacao)
+		t.Fatalf("S5: recorte e qualidade simulada deveriam ser equivalentes e verificáveis: %+v", envCmp.Comparacao)
 	}
 	var charsStatus, chamadasStatus, tokStatus string
 	var charsVar, chamadasVar *float64
@@ -386,37 +506,30 @@ func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
 		}
 	}
 	if charsStatus != "conclusiva" || charsVar == nil || chamadasStatus != "conclusiva" || chamadasVar == nil {
-		t.Fatalf("S5: indicadores chars_resposta_total e invocacoes_coordenador devem ser conclusivos na Store: chars=%s chamadas=%s", charsStatus, chamadasStatus)
+		t.Fatalf("S5: indicadores chars e chamadas devem ser conclusivos na Store: chars=%s chamadas=%s", charsStatus, chamadasStatus)
 	}
 	if tokStatus != "inconclusiva" {
-		t.Fatalf("S5: sem usage real, tokens_entrada deve permanecer inconclusiva: %s", tokStatus)
+		t.Fatalf("S5: tokens_entrada deve permanecer inconclusiva sem usage real: %s", tokStatus)
 	}
-
-	// Reporta bytes e caracteres separadamente, além da variação conclusiva da Store (redução = -variacao_pct).
 	var bytesAntes, charsAntes, bytesDepois, charsDepois int
 	for _, s := range saidasAntes {
-		bytesAntes += len(s.out)
-		charsAntes += utf8.RuneCountInString(s.out)
+		bytesAntes += s.Bytes
+		charsAntes += s.Chars
 	}
 	for _, s := range saidasDepois {
-		bytesDepois += len(s.out)
-		charsDepois += utf8.RuneCountInString(s.out)
+		bytesDepois += s.Bytes
+		charsDepois += s.Chars
 	}
-	redChars := -*charsVar
-	redChamadas := -*chamadasVar
-	t.Logf("MEDIÇÃO C9 [%s] recorte_equivalente=true qualidade_ok=true status_geral=%s | chars antes=%d (bytes=%d) depois=%d (bytes=%d) variacao_store=%.2f%% reducao=%.2f%% | chamadas antes=%d depois=%d variacao_store=%.2f%% reducao=%.2f%% | tokens=indisponiveis(status=%s,cobertura=%.0f%%)",
-		origemBase, envCmp.Comparacao.Status, charsAntes, bytesAntes, charsDepois, bytesDepois, *charsVar, redChars,
-		len(saidasAntes), len(saidasDepois), *chamadasVar, redChamadas, tokStatus, envCmp.Atual.Resumo.Tokens.CoberturaTokensPct)
+	t.Logf("MEDIÇÃO C9 R3 [base_real=%s, canal=stdout, herdr=real, qualidade=simulada_fixture] recorte_equivalente=true | chars antes=%d (bytes=%d) depois=%d (bytes=%d) variacao_store=%.2f%% reducao=%.2f%% | chamadas antes=%d depois=%d variacao_store=%.2f%% reducao=%.2f%% | tokens=indisponiveis(status=%s,cobertura=%.0f%%)",
+		binBase, charsAntes, bytesAntes, charsDepois, bytesDepois, *charsVar, -*charsVar,
+		len(saidasAntes), len(saidasDepois), *chamadasVar, -*chamadasVar, tokStatus, envCmp.Atual.Resumo.Tokens.CoberturaTokensPct)
 
-	// Controle negativo obrigatório (S5): comparar com recorte de escopo diferente deve ser inconclusivo!
-	outNeg := rodarCandidato("metricas", "consumo", "--onda", fmt.Sprint(ondaDepois.ID), "--comparar-base", "../../docs/eficiencia/linha-de-base-v1.json", "--base-id", "onda-436-despacho-inicial", "--fase", "despacho", "--output", "json")
+	// Controle negativo na Store contra base histórica pendente.
+	capNeg := rodarCandidato("metricas consumo negativo", "metricas", "consumo", "--onda", fmt.Sprint(ondaDepois.ID), "--comparar-base", "../../docs/eficiencia/linha-de-base-v1.json", "--base-id", "onda-436-despacho-inicial", "--fase", "despacho", "--output", "json")
 	var envNeg struct {
 		Comparacao central.ComparacaoConsumo `json:"comparacao"`
 	}
-	if err := json.Unmarshal([]byte(outNeg), &envNeg); err != nil {
-		t.Fatalf("JSON controle negativo inválido: %v", err)
-	}
-	if envNeg.Comparacao.Status != "inconclusiva" {
-		t.Fatalf("S5 controle negativo: comparação contra base histórica pendente deveria ser inconclusiva, veio %q", envNeg.Comparacao.Status)
+	if err := json.Unmarshal([]byte(capNeg.Stdout), &envNeg); err != nil || envNeg.Comparacao.Status != "inconclusiva" {
+		t.Fatalf("S5 controle negativo histórico deveria ser inconclusiva: %+v", envNeg.Comparacao)
 	}
 }

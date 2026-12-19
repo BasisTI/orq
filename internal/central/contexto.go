@@ -1056,7 +1056,20 @@ func montarUSContexto(
 		}
 	}
 
-	// Relatório: vincula estritamente a (onda, ciclo, rodada e papel) atual (S1).
+	// Relatório: vincula estritamente a (onda, ciclo, rodada, papel efetivo, reserva/geração e SHA) atual (S1).
+	papelEfetivo := ""
+	if u.Papel != nil && strings.TrimSpace(*u.Papel) != "" {
+		papelEfetivo = strings.TrimSpace(*u.Papel)
+	} else {
+		switch u.Status {
+		case "plan":
+			papelEfetivo = "planejamento"
+		case "exec":
+			papelEfetivo = "implementacao"
+		case "rev":
+			papelEfetivo = "revisao"
+		}
+	}
 	rel := RelatorioContexto{
 		Status:         "nao_registrado",
 		ValidacaoLocal: "nao_verificada_pelo_servidor",
@@ -1071,6 +1084,25 @@ func montarUSContexto(
 			continue
 		}
 		if u.Rodada == nil || r.Rodada != *u.Rodada {
+			teveRevAnterior = true
+			continue
+		}
+		// S1: se há uma execução nova ativa (executor) ou revisor com outra reserva/geração,
+		// revisão anterior não comprova a tentativa vigente.
+		if resAgente != nil {
+			if resAgente.Classe == ClasseExecutor {
+				teveRevAnterior = true
+				continue
+			}
+			if resAgente.Classe == ClasseRevisor {
+				if r.ReservaID == nil || *r.ReservaID != resAgente.ID || r.Geracao == nil || *r.Geracao != resAgente.Geracao {
+					teveRevAnterior = true
+					continue
+				}
+			}
+		}
+		// S1: se há despacho vigente com SHA distinto do SHA da revisão, revisão é de tentativa anterior.
+		if despVigente != nil && despVigente.SHA != "" && r.SHA != nil && *r.SHA != "" && !mesmosSHA(*r.SHA, despVigente.SHA) {
 			teveRevAnterior = true
 			continue
 		}
@@ -1103,7 +1135,8 @@ func montarUSContexto(
 			teveEvAnterior = true
 			continue
 		}
-		if u.Papel != nil && (ev.Papel == nil || *ev.Papel != *u.Papel) {
+		// S1: exige correspondência de papel efetivo mesmo quando u.Papel está nulo (inferido de status).
+		if papelEfetivo != "" && (ev.Papel == nil || *ev.Papel != papelEfetivo) {
 			teveEvAnterior = true
 			continue
 		}
@@ -1340,7 +1373,8 @@ func montarUSContexto(
 }
 
 func classificarSHA(s SHAContextoMR) string {
-	// Compara TODAS as fontes comprovadas disponíveis (S2): cabeça, pipeline, despacho e revisão.
+	// Compara TODOS os pares de fontes comprovadas disponíveis (S2): conflito entre dois SHAs
+	// completos prevalece sobre qualquer prefixo comum, independente da ordem.
 	var comparaveis []string
 	add := func(v *string) {
 		if v == nil || strings.TrimSpace(*v) == "" {
@@ -1355,10 +1389,11 @@ func classificarSHA(s SHAContextoMR) string {
 	if len(comparaveis) < 2 {
 		return "desconhecido"
 	}
-	base := comparaveis[0]
-	for _, c := range comparaveis[1:] {
-		if !mesmosSHA(base, c) {
-			return "divergente"
+	for i := 0; i < len(comparaveis); i++ {
+		for j := i + 1; j < len(comparaveis); j++ {
+			if !mesmosSHA(comparaveis[i], comparaveis[j]) {
+				return "divergente"
+			}
 		}
 	}
 	return "alinhado"

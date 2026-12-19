@@ -249,4 +249,14 @@ func TestPreflightLeituraPuraPontaAPontaC4(t *testing.T) {
 	if codeDev != output.ExitConflict {
 		t.Fatalf("B4: desenvolvedor em onda alheia deveria receber exit 4 em contexto_compacto, recebeu %d: %s", codeDev, outDev.String())
 	}
+
+	// 6. B4 onda encerrada: mesmo para o dono, reserva_capacidade em onda encerrada sai 4 (onda_encerrada)!
+	if _, err := st.EncerrarOnda(central.ComUsuario(ctx, ana), coord.Nome, onda.ID); err != nil {
+		t.Fatal(err)
+	}
+	var outEnc, errEnc bytes.Buffer
+	codeEnc := cli.Main([]string{"despacho", "preflight", "--operacao", preflight.OpReserva, "--onda", "1", "--output", "json"}, strings.NewReader(""), &outEnc, &errEnc, env1, false)
+	if codeEnc != output.ExitConflict || !strings.Contains(outEnc.String(), "onda_encerrada") {
+		t.Fatalf("B4: reserva_capacidade em onda encerrada deveria sair 4 com onda_encerrada, saiu %d: %s", codeEnc, outEnc.String())
+	}
 }

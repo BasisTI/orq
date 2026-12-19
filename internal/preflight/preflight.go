@@ -339,7 +339,7 @@ func Executar(ctx context.Context, o Opcoes) (Relatorio, error) {
 	}
 
 	// 1. Configuração e ferramentas locais.
-	verificarFerramentas(ctx, o, addItem, addLacuna)
+	herdrOK := verificarFerramentas(ctx, o, addItem, addLacuna)
 	dirEstado := verificarConfigEAmbiente(o, addItem)
 
 	// 2. Servidor Central (exclusivamente via rota somente leitura /api/v1/preflight/*).
@@ -359,7 +359,7 @@ func Executar(ctx context.Context, o Opcoes) (Relatorio, error) {
 	// 4. Contrato, base Git somente leitura e identidade real do Herdr (#436).
 	contrato := verificarContrato(o, addItem, addLacuna)
 	verificarGitSomenteLeitura(ctx, o, addItem, addLacuna)
-	verificarHerdrEIdentidade(ctx, o, cliCentral, contrato, addItem, addLacuna)
+	verificarHerdrEIdentidade(ctx, o, cliCentral, contrato, herdrOK, addItem, addLacuna)
 
 	// Resumo final e nota de autorização.
 	if o.OperacaoAlvo != "" {
