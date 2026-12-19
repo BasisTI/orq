@@ -1,0 +1,4 @@
+[32m[ok][0m Sessão ativa — verificação de saída textual pura com Unicode (ação, revisão, eficiência)
+Authorization: Bearer segredo-falso-nao-vazar-123456
+ORQ_TOKEN_MAQUINA token=tok-falso-999 password=senha-falsa-777 https://user:pass@exemplo.local/api
+Linha muito longa para testar truncamento seguro sem quebrar runas multibyte: áéíóú çãõ ÁÉÍÓÚ ÇÃÕ áéíóú çãõ ÁÉÍÓÚ ÇÃÕ áéíóú çãõ

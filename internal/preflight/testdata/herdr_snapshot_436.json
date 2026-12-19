@@ -1,0 +1,25 @@
+{
+  "id": "cli:api:snapshot",
+  "result": {
+    "snapshot": {
+      "workspaces": [
+        { "workspace_id": "wA", "label": "Assistente", "tokens": { "orq_mrs": "orq#85" } },
+        { "workspace_id": "wB", "label": "OutroProjeto", "tokens": {} }
+      ],
+      "tabs": [
+        { "tab_id": "wA:t1", "label": "coordenador" },
+        { "tab_id": "wA:t2", "label": "orq-workers" }
+      ],
+      "panes": [
+        { "pane_id": "wA:p1", "workspace_id": "wA", "tab_id": "wA:t1", "agent": "codex", "agent_status": "idle", "name": "orq-eficiencia-operacional", "label": "orq-eficiencia-operacional" },
+        { "pane_id": "wA:p9C", "workspace_id": "wA", "tab_id": "wA:t2", "agent": "agy", "agent_status": "working", "name": "tg-147_executor", "label": "TG-147_Executor" },
+        { "pane_id": "wB:p2", "workspace_id": "wB", "tab_id": "wB:t1", "agent": "claude", "agent_status": "idle", "name": "outro-coord", "label": "outro-coord" }
+      ],
+      "agents": [
+        { "pane_id": "wA:p1", "workspace_id": "wA", "tab_id": "wA:t1", "agent": "codex", "agent_status": "idle", "name": "orq-eficiencia-operacional" },
+        { "pane_id": "wA:p9C", "workspace_id": "wA", "tab_id": "wA:t2", "agent": "agy", "agent_status": "working", "name": "tg-147_executor" },
+        { "pane_id": "wB:p2", "workspace_id": "wB", "tab_id": "wB:t1", "agent": "claude", "agent_status": "idle", "name": "outro-coord" }
+      ]
+    }
+  }
+}

@@ -62,6 +62,40 @@ func Nova(env func(string) string, servidor string) *Credencial {
 	return &Credencial{env: env, servidor: normalizar(servidor)}
 }
 
+// CredencialSomenteLeitura lê ORQ_TOKEN_MAQUINA ou login.json sem jamais criar login.lock,
+// acionar refresh token ou regravar login.json.
+type CredencialSomenteLeitura struct {
+	env      func(string) string
+	servidor string
+}
+
+// NovaSomenteLeitura devolve uma credencial estritamente somente leitura para o servidor.
+func NovaSomenteLeitura(env func(string) string, servidor string) *CredencialSomenteLeitura {
+	return &CredencialSomenteLeitura{env: env, servidor: normalizar(servidor)}
+}
+
+// Token implementa api.Credencial sem qualquer efeito colateral em disco ou rede.
+func (c *CredencialSomenteLeitura) Token(_ context.Context, recusado string) (string, error) {
+	if t := DeMaquina(c.env); t != "" {
+		if t == recusado {
+			return "", nil
+		}
+		return t, nil
+	}
+	dir, err := central.DirPadrao(c.env)
+	if err != nil {
+		return "", err
+	}
+	l, ok, err := Ler(dir)
+	if err != nil || !ok || l.Servidor != c.servidor {
+		return "", err
+	}
+	if serve(l, recusado, 0) {
+		return l.AccessToken, nil
+	}
+	return "", loginVencido()
+}
+
 func normalizar(s string) string { return strings.TrimRight(strings.TrimSpace(s), "/") }
 
 // DeMaquina é o token de máquina do ambiente, ou "".

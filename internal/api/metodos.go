@@ -80,6 +80,10 @@ func (c *Cliente) ProximaUS(ctx context.Context, id int64) (central.Proxima, err
 	return um[central.Proxima](ctx, c, "ProximaUS", id)
 }
 
+func (c *Cliente) ConsultarContexto(ctx context.Context, coord *central.Coordenador, f central.FiltroContexto) (central.ContextoOnda, error) {
+	return um[central.ContextoOnda](ctx, c, "ConsultarContexto", coord, f)
+}
+
 func (c *Cliente) PanesEsperados(ctx context.Context) ([]central.PaneEsperado, error) {
 	return um[[]central.PaneEsperado](ctx, c, "PanesEsperados")
 }

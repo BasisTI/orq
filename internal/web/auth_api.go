@@ -123,6 +123,45 @@ func (s *Servidor) registrarRecusaAPI(r *http.Request, versaoCliente int, situac
 // autenticarAPI exige o Bearer: um token de máquina ou o token de acesso do Keycloak. O cookie de
 // sessão não vale aqui.
 func (s *Servidor) autenticarAPI(w http.ResponseWriter, r *http.Request, next http.Handler) {
+	// Rotas exclusivas de pré-voo somente leitura (C4): anunciam capacidade via cabeçalho e usam
+	// exclusivamente autenticarBearerSomenteLeitura, sem registrar diagnóstico, ultimo_uso ou usuário.
+	if r.URL.Path == api.RotaPreflightVersao || strings.HasPrefix(r.URL.Path, api.RotaPreflightRPC) {
+		w.Header().Set(api.CabecalhoPreflightLeitura, "1")
+		if metodo, ok := strings.CutPrefix(r.URL.Path, api.RotaPreflightRPC); ok {
+			if !api.ConferirVersao(w, r) {
+				return
+			}
+			if versaoCliente, okVer := api.VersaoNegociada(r); okVer {
+				if errVer := api.ConferirMetodoNaVersao(versaoCliente, metodo); errVer != nil {
+					_, tem, err := s.autenticarBearerSomenteLeitura(r)
+					if !tem {
+						w.Header().Set("WWW-Authenticate", "Bearer")
+						api.EscreverErro(w, http.StatusUnauthorized, semCredencial("pedido sem credencial"))
+						return
+					}
+					if err != nil {
+						s.falhaAutenticacao(w, r, err)
+						return
+					}
+					api.EscreverErro(w, http.StatusConflict, errVer)
+					return
+				}
+			}
+		}
+		u, tem, err := s.autenticarBearerSomenteLeitura(r)
+		if !tem {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			api.EscreverErro(w, http.StatusUnauthorized, semCredencial("pedido sem credencial"))
+			return
+		}
+		if err != nil {
+			s.falhaAutenticacao(w, r, err)
+			return
+		}
+		next.ServeHTTP(w, comQuem(r, u))
+		return
+	}
+
 	// Um orq fora da janela da API precisa saber disso antes de saber que falta credencial: é o
 	// que leva o daemon antigo a sair pedindo o upgrade.
 	if strings.HasPrefix(r.URL.Path, api.RotaRPC) || r.URL.Path == api.RotaAcoes {
