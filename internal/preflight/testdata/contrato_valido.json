@@ -1,0 +1,26 @@
+{
+  "versao_contrato": "1.0",
+  "politica": "separacao-familias-v1",
+  "hash_politica": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "status": "selecionado",
+  "onda": "457",
+  "projeto": "orq",
+  "us": "TG-147",
+  "papel": "implementacao",
+  "rodada": 1,
+  "escopo_autorizacao": {
+    "escopo": "mr-pronta",
+    "aliases_autorizados": ["implementacao-padrao"],
+    "excecao_familia": false,
+    "modo_autonomo": true
+  },
+  "escolhido": {
+    "alias": "implementacao-padrao",
+    "harness": "agy",
+    "modelo": "gemini-4-neon-medium",
+    "esforco": "medium",
+    "familia": "gemini"
+  },
+  "propagar_para_outras_us": false,
+  "bloqueia_apenas_despacho_afetado": true
+}

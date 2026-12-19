@@ -49,6 +49,12 @@ type App struct {
 
 var errUsage = errors.New("uso incorreto")
 
+// errCodigoSaida permite devolver um código de saída específico sem reescrever erro em stderr
+// quando o comando já emitiu resultado estruturado em stdout (ex.: preflight com --operacao).
+type errCodigoSaida struct{ code int }
+
+func (e errCodigoSaida) Error() string { return fmt.Sprintf("exit %d", e.code) }
+
 func (a *App) root() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "orq",
@@ -114,6 +120,10 @@ func (a *App) Run(args []string) int {
 
 // finish escreve err no stderr e devolve o código de saída, nunca 0.
 func (a *App) finish(err error) int {
+	var cs errCodigoSaida
+	if errors.As(err, &cs) {
+		return cs.code
+	}
 	mode, merr := output.DetectMode(a.output, a.OutTTY)
 	if merr != nil {
 		mode = output.Text

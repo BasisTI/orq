@@ -35,20 +35,24 @@ type Opcoes struct {
 	// AoAvisarAPI é chamado quando o servidor devolve cabeçalhos de aviso antecipado de fim de
 	// suporte da versão de API deste cliente; nunca altera stdout nem o resultado da chamada.
 	AoAvisarAPI func(AvisoAPI)
+	// SomenteLeitura restringe o cliente às rotas exclusivas /api/v1/preflight/*, sem retry
+	// mutante em 401 e recusando qualquer método fora de PermitePreflight (C4).
+	SomenteLeitura bool
 }
 
 const prazoPadrao = 45 * time.Second
 
 // Cliente fala com um orq servidor.
 type Cliente struct {
-	base        string
-	endereco    string // o ORQ_SERVIDOR_URL, para as mensagens
-	credencial  Credencial
-	maquina     central.MaquinaLocal
-	prazo       time.Duration
-	http        *http.Client
-	componente  string
-	aoAvisarAPI func(AvisoAPI)
+	base           string
+	endereco       string // o ORQ_SERVIDOR_URL, para as mensagens
+	credencial     Credencial
+	maquina        central.MaquinaLocal
+	prazo          time.Duration
+	http           *http.Client
+	componente     string
+	aoAvisarAPI    func(AvisoAPI)
+	somenteLeitura bool
 }
 
 var _ Central = (*Cliente)(nil)
@@ -67,7 +71,7 @@ func Novo(endereco string, o Opcoes) (*Cliente, error) {
 	if endereco == "" {
 		return nil, urlInvalida(VarServidor + " não está definida")
 	}
-	c := &Cliente{endereco: endereco, credencial: o.Credencial, maquina: o.Maquina, prazo: o.Prazo, componente: o.Componente, aoAvisarAPI: o.AoAvisarAPI}
+	c := &Cliente{endereco: endereco, credencial: o.Credencial, maquina: o.Maquina, prazo: o.Prazo, componente: o.Componente, aoAvisarAPI: o.AoAvisarAPI, somenteLeitura: o.SomenteLeitura}
 	if c.prazo <= 0 {
 		c.prazo = prazoPadrao
 	}
@@ -209,6 +213,83 @@ func (c *Cliente) Info(ctx context.Context) (InfoServidor, error) {
 	return i, nil
 }
 
+// SuportaPreflightLeitura confere sem credencial se o servidor anuncia suporte à rota exclusiva
+// somente leitura (/api/v1/preflight/versao com cabeçalho X-Orq-Preflight-Leitura: 1).
+// Como não envia token, servidores antigos (< v16) não executam autenticação nem escrita alguma.
+func (c *Cliente) SuportaPreflightLeitura(ctx context.Context) (bool, error) {
+	pctx, cancelar := context.WithTimeout(ctx, c.prazo)
+	defer cancelar()
+	r, err := http.NewRequestWithContext(pctx, http.MethodGet, c.base+RotaPreflightVersao, nil)
+	if err != nil {
+		return false, err
+	}
+	res, err := c.http.Do(r)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, erroRede{c.indisponivel(semURL(err), false)}
+	}
+	defer res.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+	return res.Header.Get(CabecalhoPreflightLeitura) == "1", nil
+}
+
+// InfoPreflight consulta a versão do servidor exclusivamente pela rota somente leitura
+// (/api/v1/preflight/versao), negociando antes sem credencial para garantir zero escrita em
+// servidores antigos. Nunca aciona refresh nem retry mutante.
+func (c *Cliente) InfoPreflight(ctx context.Context) (InfoServidor, error) {
+	ok, err := c.SuportaPreflightLeitura(ctx)
+	if err != nil {
+		return InfoServidor{}, err
+	}
+	if !ok {
+		return InfoServidor{}, &output.Error{
+			Code:     "servidor_sem_leitura_pura",
+			Cause:    fmt.Sprintf("o servidor em %s não anuncia suporte à rota somente leitura do pré-voo; sondagem autenticada omitida para garantir zero escrita", c.endereco),
+			Recovery: "atualize o orq servidor para API v16 ou superior",
+			Exit:     output.ExitConflict,
+		}
+	}
+	var i InfoServidor
+	pctx, cancelar := context.WithTimeout(ctx, c.prazo)
+	defer cancelar()
+	r, err := http.NewRequestWithContext(pctx, http.MethodGet, c.base+RotaPreflightVersao, nil)
+	if err != nil {
+		return i, err
+	}
+	token, err := c.token(pctx, "")
+	if err != nil {
+		return i, err
+	}
+	autorizar(r, token)
+	res, err := c.http.Do(r)
+	if err != nil {
+		if ctx.Err() != nil {
+			return i, ctx.Err()
+		}
+		return i, erroRede{c.indisponivel(semURL(err), false)}
+	}
+	defer res.Body.Close()
+	dados, err := io.ReadAll(io.LimitReader(res.Body, 1<<16))
+	if err != nil {
+		if ctx.Err() != nil {
+			return i, ctx.Err()
+		}
+		return InfoServidor{}, erroRede{c.indisponivel(semURL(err), false)}
+	}
+	if res.StatusCode == http.StatusUnauthorized {
+		if e := erroDe(dados); e != nil {
+			return InfoServidor{}, e
+		}
+	}
+	if res.StatusCode != http.StatusOK || json.Unmarshal(dados, &i) != nil || i.Versao == "" {
+		return InfoServidor{}, c.indisponivel(fmt.Errorf("resposta %d de %s que não é de um orq servidor", res.StatusCode, RotaPreflightVersao), false)
+	}
+	i.URL = c.endereco
+	return i, nil
+}
+
 var errRespostaIlegivel = errors.New("resposta que não se entende")
 
 func (c *Cliente) token(ctx context.Context, recusado string) (string, error) {
@@ -233,7 +314,7 @@ func (c *Cliente) enviar(ctx context.Context, rota string, corpo any, escrita bo
 		return nil, err
 	}
 	dados, err := c.enviarCom(ctx, rota, corpo, escrita, prazo, token)
-	if token == "" || err == nil || output.AsError(err).Code != "nao_autenticado" {
+	if c.somenteLeitura || token == "" || err == nil || output.AsError(err).Code != "nao_autenticado" {
 		return dados, err
 	}
 	novo, errToken := c.token(ctx, token)
@@ -332,10 +413,22 @@ func semURL(err error) error {
 // chamar executa um método da Central no servidor e preenche os destinos com os resultados.
 func (c *Cliente) chamar(ctx context.Context, metodo string, destinos []any, args ...any) error {
 	escrita := metodos[metodo]
+	rota := RotaRPC + metodo
+	if c.somenteLeitura {
+		if escrita || !PermitePreflight(metodo) {
+			return &output.Error{
+				Code:     "operacao_nao_permitida_em_leitura",
+				Cause:    fmt.Sprintf("o método %s não é permitido no cliente somente leitura do pré-voo", metodo),
+				Recovery: "use apenas consultas de leitura no pré-voo",
+				Exit:     output.ExitConflict,
+			}
+		}
+		rota = RotaPreflightRPC + metodo
+	}
 	if args == nil {
 		args = []any{}
 	}
-	dados, err := c.enviar(ctx, RotaRPC+metodo, pedido[any]{Args: args}, escrita, c.prazo)
+	dados, err := c.enviar(ctx, rota, pedido[any]{Args: args}, escrita, c.prazo)
 	if err != nil {
 		return err
 	}

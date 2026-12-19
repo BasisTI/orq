@@ -24,9 +24,9 @@ O `orq` separa três versões independentes:
 
 | Versão do `orq servidor` | Faixa aceita (`X-Orq-Api`) | Versões publicadas cobertas (`main`) | Encerramento previsto | Limites externos recusados |
 |---|---|---|---|---|
-| **v14** (atual, schema 28) | `v10–v14` | `v10` (`43dabb8d`), `v13` (`3247ab2c`), `v14` | `v15` encerra `v10` (e `v11`/`v12`); `v16` encerra `v13` | `v9` (`afd775c7`, `cliente_desatualizado`) e `v15` (`servidor_desatualizado`) |
-| **v15** (próxima) | `v13–v15` | `v13`, `v14`, `v15` | `v16` encerra `v13`; `v17` encerra `v14` | `v10` (`cliente_desatualizado`) e `v16` (`servidor_desatualizado`) |
-| **v16** (seguinte) | `v14–v16` | `v14`, `v15`, `v16` | `v17` encerra `v14`; `v18` encerra `v15` | `v13` (`cliente_desatualizado`) e `v17` (`servidor_desatualizado`) |
+| **v14** (schema 28) | `v10–v14` | `v10` (`43dabb8d`), `v13` (`3247ab2c`), `v14` | `v15` encerra `v10` (e `v11`/`v12`); `v16` encerra `v13` | `v9` (`afd775c7`, `cliente_desatualizado`) e `v15` (`servidor_desatualizado`) |
+| **v15** (schema 29) | `v13–v15` | `v13`, `v14`, `v15` (`3e3c44b6`) | `v16` encerra `v13`; `v17` encerra `v14` | `v10` (`cliente_desatualizado`) e `v16` (`servidor_desatualizado`) |
+| **v16** (atual, schema 29) | `v14–v16` | `v14`, `v15` (`3e3c44b6`), `v16` | `v17` encerra `v14`; `v18` encerra `v15` | `v13` (`cliente_desatualizado`) e `v17` (`servidor_desatualizado`) |
 
 > **Nota sobre builds históricos vs artefatos distribuídos:** os commits de `main` acima (`afd775c7bb87f2b369dfe1b94b13a3a1a3b91b49` = v9, `43dabb8d20a2028d8c0e58cc533fd87fe93805ad` = v10, `3247ab2c7f7aee37725d16d7cb26cc05287854cb` = v13) identificam os builds históricos validados no CI (`compat-api`). A publicação de imagens de produção (`ghcr.io/basisti/orq:production-AAAA.MM.DD.N`) depende da conclusão verde do CI sobre o `HEAD` de `main`.
 
