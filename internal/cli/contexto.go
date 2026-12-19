@@ -174,8 +174,17 @@ func textoContexto(w io.Writer, c central.ContextoOnda) error {
 			ci := "-"
 			if m.CI.EstadoAceite != nil {
 				ci = *m.CI.EstadoAceite
+				if m.CI.Vencido {
+					ci += "!"
+				}
 			}
-			prs = append(prs, fmt.Sprintf("%s(%s,ci=%s,sha=%s)", m.Ref, est, ci, m.SHA.Status))
+			shaTxt := m.SHA.Status
+			if m.SHA.Pipeline != nil && len(*m.SHA.Pipeline) >= 7 {
+				shaTxt += ":" + (*m.SHA.Pipeline)[:7]
+			} else if m.SHA.Revisao != nil && len(*m.SHA.Revisao) >= 7 {
+				shaTxt += ":" + (*m.SHA.Revisao)[:7]
+			}
+			prs = append(prs, fmt.Sprintf("%s(%s,ci=%s,sha=%s)", m.Ref, est, ci, shaTxt))
 		}
 		prStr := "-"
 		if len(prs) > 0 {
@@ -185,9 +194,45 @@ func textoContexto(w io.Writer, c central.ContextoOnda) error {
 			}
 		}
 		pendStr := fmt.Sprintf("p=%d/%d/%d", u.Pendencias.Abertas, u.Pendencias.Respondidas, u.Pendencias.Resolvidas)
-		if _, err := fmt.Fprintf(w, "  %s [%s c%d %s] acao=%s | ag=%s at=%s | res=%s | rel=%s | pr=%s | %s\n",
-			u.Chave, u.Status, u.Ciclo, rd, u.ProximaAcao.Acao, ag, at, resStr, relStr, prStr, pendStr); err != nil {
+		depStr := ""
+		if len(u.DependeDe.Itens) > 0 {
+			depStr = " | dep=" + strings.Join(u.DependeDe.Itens, ",")
+			if u.DependeDe.Truncado {
+				depStr += fmt.Sprintf("+%d", u.DependeDe.Total-len(u.DependeDe.Itens))
+			}
+		}
+		if _, err := fmt.Fprintf(w, "  %s [%s c%d %s] acao=%s | ag=%s at=%s | res=%s | rel=%s | pr=%s | %s%s\n",
+			u.Chave, u.Status, u.Ciclo, rd, u.ProximaAcao.Acao, ag, at, resStr, relStr, prStr, pendStr, depStr); err != nil {
 			return err
+		}
+		if len(u.BloqueadaPor.Itens) > 0 {
+			if _, err := fmt.Fprintf(w, "    bloqueio: %s\n", strings.Join(u.BloqueadaPor.Itens, "; ")); err != nil {
+				return err
+			}
+		}
+		// Renderizar blocos detalhados quando solicitados em --detalhe (S6).
+		if len(c.Detalhes) > 0 {
+			for _, p := range u.Pendencias.Itens {
+				if p.Texto != "" {
+					if _, err := fmt.Fprintf(w, "    pend %s [%s/%s]: %s\n", p.Chave, p.Tipo, p.Estado, p.Texto); err != nil {
+						return err
+					}
+				}
+			}
+			for _, r := range u.Revisoes {
+				shaR := "-"
+				if r.SHA != nil && len(*r.SHA) >= 7 {
+					shaR = (*r.SHA)[:7]
+				}
+				if _, err := fmt.Fprintf(w, "    revisao c%d r%d: %s sha=%s\n", r.Ciclo, r.Rodada, r.Resultado, shaR); err != nil {
+					return err
+				}
+			}
+			if u.Spec != nil {
+				if _, err := fmt.Fprintf(w, "    spec: %s (%s)\n", u.Spec.Caminho, u.Spec.Estado); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	if c.TruncadoUS {

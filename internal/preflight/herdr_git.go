@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -130,9 +131,9 @@ func verificarGitSomenteLeitura(ctx context.Context, o Opcoes, add func(Item), a
 	}
 
 	rodarGit := func(args ...string) (string, error) {
-		// Estritamente somente leitura: sem optional locks, sem fsmonitor e sem untrackedCache,
-		// evitando que `git status` regrave .git/index em índices desatualizados (C6).
-		full := append([]string{"--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-C", dir}, args...)
+		// Estritamente somente leitura (C6/M1): sem optional locks, sem fsmonitor, sem
+		// untrackedCache e sem regravar split-index/sharedindex.
+		full := append([]string{"--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.splitIndex=false", "-C", dir}, args...)
 		out, err := o.Ferramentas.Rodar(ctx, "git", full...)
 		return strings.TrimSpace(string(out)), err
 	}
@@ -173,8 +174,35 @@ func verificarGitSomenteLeitura(ctx context.Context, o Opcoes, add func(Item), a
 	shallow, _ := rodarGit("rev-parse", "--is-shallow-repository")
 	historicoIncompleto := shallow == "true"
 
-	statusPorcelain, errSt := rodarGit("status", "--porcelain=v1", "--untracked-files=normal")
-	if errSt != nil {
+	// M1: detectar split-index (sharedindex.*) antes de qualquer comando que leia o índice,
+	// pois o Git faz freshen_shared_index (utime) em sharedindex.* ao lê-lo. Quando presente,
+	// omitimos a inspeção do índice e declaramos lacuna explícita de leitura pura.
+	if gitDir, errGD := rodarGit("rev-parse", "--git-dir"); errGD == nil && gitDir != "" {
+		if !filepath.IsAbs(gitDir) {
+			gitDir = filepath.Join(dir, gitDir)
+		}
+		if shared, _ := filepath.Glob(filepath.Join(gitDir, "sharedindex.*")); len(shared) > 0 {
+			add(Item{
+				Categoria:         "git",
+				Nome:              "git_arvore",
+				Estado:            "nao_verificado",
+				Codigo:            "git_split_index_sem_leitura_pura",
+				Causa:             "repositório usa split-index (sharedindex.*); inspeção do índice omitida para não alterar metadados",
+				Impacto:           "limpeza da árvore não comprovada em modo estritamente somente leitura",
+				Correcao:          "confira `git status` manualmente fora do pré-voo ou desative core.splitIndex",
+				OperacoesAfetadas: []string{OpPreCriacaoWorker},
+				Origem:            "git_leitura",
+				Observado:         map[string]any{"head_sha": headSHA, "branch": branchAtual, "split_index": true},
+			})
+			addLacuna("git", "git_arvore", "git_split_index_sem_leitura_pura", "repositório com split-index; leitura do índice omitida para preservar metadados")
+			return
+		}
+	}
+
+	// M1: usar diff-index + ls-files em vez de `git status` para nunca regravar .git/index!
+	diffOut, errDiff := rodarGit("diff-index", "--name-only", "HEAD")
+	untrackedOut, errUnt := rodarGit("ls-files", "--others", "--exclude-standard")
+	if errDiff != nil || errUnt != nil {
 		add(Item{
 			Categoria:         "git",
 			Nome:              "git_arvore",
@@ -186,10 +214,10 @@ func verificarGitSomenteLeitura(ctx context.Context, o Opcoes, add func(Item), a
 			OperacoesAfetadas: []string{OpPreCriacaoWorker},
 			Origem:            "git_leitura",
 		})
-		addLacuna("git", "git_arvore", "git_status_falhou", "git status somente leitura falhou")
+		addLacuna("git", "git_arvore", "git_status_falhou", "inspeção somente leitura da árvore Git falhou")
 		return
 	}
-	arvoreSuja := statusPorcelain != ""
+	arvoreSuja := diffOut != "" || untrackedOut != ""
 
 	obs := map[string]any{
 		"head_sha":             headSHA,
@@ -245,6 +273,23 @@ func verificarGitSomenteLeitura(ctx context.Context, o Opcoes, add func(Item), a
 	}
 
 	base := strings.TrimSpace(o.BranchBase)
+	if base == "" {
+		// B4: omitir --base não pode liberar pre_criacao_worker sem comparar a referência base.
+		add(Item{
+			Categoria:         "git",
+			Nome:              "git_base",
+			Estado:            "nao_verificado",
+			Codigo:            "git_base_nao_informada",
+			Causa:             "--base não informada; alinhamento com a branch base não verificado",
+			Impacto:           "pré-criação de worker não pode ser liberada sem conferir a referência base",
+			Correcao:          "informe --base <branch> para validar o alinhamento local",
+			OperacoesAfetadas: []string{OpPreCriacaoWorker},
+			Origem:            "git_leitura",
+			Observado:         obs,
+		})
+		addLacuna("git", "git_base", "git_base_nao_informada", "branch base não informada")
+		return
+	}
 	if base != "" {
 		baseSHA, errBase := rodarGit("rev-parse", "--verify", base+"^{commit}")
 		if errBase != nil || baseSHA == "" {
@@ -339,55 +384,72 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 		return
 	}
 
-	// Opcionalmente exercitar leitura textual pura de `herdr pane read` (C5/#436).
-	if o.LerPaneTexto && strings.TrimSpace(o.PaneAlvo) != "" {
-		outRead, errRead := o.Ferramentas.Rodar(ctx, "herdr", "pane", "read", strings.TrimSpace(o.PaneAlvo))
-		if errRead != nil {
-			add(Item{
-				Categoria:         "identidade",
-				Nome:              "herdr_pane_read",
-				Estado:            "aviso",
-				Codigo:            "herdr_pane_read_falhou",
-				Causa:             "não foi possível ler texto do pane via `herdr pane read`",
-				Impacto:           "leitura auxiliar do pane indisponível",
-				Correcao:          "confira se o pane existe no Herdr",
-				OperacoesAfetadas: []string{OpEnvioWorker},
-				Origem:            "herdr_leitura",
-			})
-		} else {
-			add(Item{
-				Categoria:         "identidade",
-				Nome:              "herdr_pane_read",
-				Estado:            "ok",
-				Codigo:            "herdr_pane_read_ok",
-				Causa:             "leitura textual do pane processada e sanitizada sem exigir JSON",
-				OperacoesAfetadas: []string{OpEnvioWorker},
-				Origem:            "herdr_leitura",
-				Observado:         SanitizarPaneRead(outRead, 80),
-			})
-		}
-	}
-
 	// Confrontar variáveis herdadas ($HERDR_PANE_ID, $HERDR_WORKSPACE_ID) com o snapshot real (#436).
 	envPane := strings.TrimSpace(o.Env("HERDR_PANE_ID"))
 	envWS := strings.TrimSpace(o.Env("HERDR_WORKSPACE_ID"))
 	paneAlvo := strings.TrimSpace(o.PaneAlvo)
 	wsAlvo := strings.TrimSpace(o.WorkspaceAlvo)
 
-	// Coordenador registrado na Central (se disponível em modo somente leitura).
+	// Coordenador registrado na Central (B1: não silenciar falha quando --coord foi informado).
 	var coordPaneReg string
 	var coordWSReg string
-	if cli != nil && strings.TrimSpace(o.CoordNome) != "" {
-		if coords, err := cli.ListarCoords(ctx); err == nil {
-			for _, c := range coords {
-				if c.Nome == strings.TrimSpace(o.CoordNome) {
-					if c.PaneID != nil {
-						coordPaneReg = *c.PaneID
+	identidadeOK := true
+	if strings.TrimSpace(o.CoordNome) != "" {
+		if cli == nil {
+			identidadeOK = false
+			add(Item{
+				Categoria:         "identidade",
+				Nome:              "coordenador_central",
+				Estado:            "nao_verificado",
+				Codigo:            "coordenador_nao_comprovado",
+				Causa:             fmt.Sprintf("não foi possível comprovar o coordenador %q na Central em modo somente leitura", o.CoordNome),
+				Impacto:           "identidade do coordenador chamador não verificada",
+				Correcao:          "garanta acesso somente leitura à Central ou confira o registro do coordenador",
+				OperacoesAfetadas: []string{OpEnvioWorker},
+				Origem:            "preflight_http",
+			})
+		} else {
+			coords, errCoords := cli.ListarCoords(ctx)
+			if errCoords != nil {
+				identidadeOK = false
+				add(Item{
+					Categoria:         "identidade",
+					Nome:              "coordenador_central",
+					Estado:            "nao_verificado",
+					Codigo:            "coordenador_nao_comprovado",
+					Causa:             fmt.Sprintf("falha ao consultar coordenador %q na Central", o.CoordNome),
+					Impacto:           "identidade do coordenador chamador não verificada",
+					Correcao:          "confira acesso à Central",
+					OperacoesAfetadas: []string{OpEnvioWorker},
+					Origem:            "preflight_http",
+				})
+			} else {
+				achouCoord := false
+				for _, c := range coords {
+					if c.Nome == strings.TrimSpace(o.CoordNome) {
+						achouCoord = true
+						if c.PaneID != nil {
+							coordPaneReg = *c.PaneID
+						}
+						if c.WorkspaceID != nil {
+							coordWSReg = *c.WorkspaceID
+						}
+						break
 					}
-					if c.WorkspaceID != nil {
-						coordWSReg = *c.WorkspaceID
-					}
-					break
+				}
+				if !achouCoord {
+					identidadeOK = false
+					add(Item{
+						Categoria:         "identidade",
+						Nome:              "coordenador_central",
+						Estado:            "erro",
+						Codigo:            "coordenador_nao_registrado",
+						Causa:             fmt.Sprintf("coordenador %q não está registrado na Central", o.CoordNome),
+						Impacto:           "identidade do chamador não comprovada",
+						Correcao:          "registre o coordenador com `orq coord registrar`",
+						OperacoesAfetadas: []string{OpEnvioWorker},
+						Origem:            "preflight_http",
+					})
 				}
 			}
 		}
@@ -397,6 +459,7 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 	if envPane != "" {
 		pEnv, existeEnv := sessao.Panes[envPane]
 		if !existeEnv {
+			identidadeOK = false
 			add(Item{
 				Categoria:         "identidade",
 				Nome:              "variaveis_herdadas",
@@ -411,6 +474,7 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 			})
 		} else {
 			if envWS != "" && pEnv.WorkspaceID != "" && pEnv.WorkspaceID != envWS {
+				identidadeOK = false
 				add(Item{
 					Categoria:         "identidade",
 					Nome:              "variaveis_herdadas",
@@ -425,6 +489,7 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 				})
 			}
 			if coordPaneReg != "" && envPane != coordPaneReg {
+				identidadeOK = false
 				add(Item{
 					Categoria:         "identidade",
 					Nome:              "coordenador_pane",
@@ -454,7 +519,7 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 		}
 	}
 
-	// Para envio_worker: exigir evidência do alvo real (pane, workspace, modelo/harness com origem).
+	// Para envio_worker: exigir evidência do alvo real (pane, workspace, ocupante vivo, modelo/harness com origem).
 	if paneAlvo == "" {
 		add(Item{
 			Categoria:         "identidade",
@@ -503,7 +568,23 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 		})
 		return
 	}
-	if o.AgenteAlvo != "" && pAlvo.Nome != "" && pAlvo.Nome != o.AgenteAlvo {
+	// B1: exigir ocupante vivo (agente detectado com status conhecido) e nome compatível.
+	if strings.TrimSpace(pAlvo.Agente) == "" || pAlvo.Status == "" || pAlvo.Status == "unknown" {
+		add(Item{
+			Categoria:         "identidade",
+			Nome:              "agente_alvo",
+			Estado:            "erro",
+			Codigo:            "agente_alvo_ausente",
+			Causa:             fmt.Sprintf("pane alvo %s está sem agente ativo detectado no Herdr (status=%q)", paneAlvo, pAlvo.Status),
+			Impacto:           "impede enviar prompt a um shell vazio ou agente encerrado",
+			Correcao:          "inicie o agente esperado no pane alvo antes do envio",
+			OperacoesAfetadas: []string{OpEnvioWorker},
+			Origem:            "herdr_leitura",
+			Observado:         map[string]any{"pane_alvo": paneAlvo, "status_real": pAlvo.Status},
+		})
+		return
+	}
+	if o.AgenteAlvo != "" && pAlvo.Nome != o.AgenteAlvo {
 		add(Item{
 			Categoria:         "identidade",
 			Nome:              "agente_alvo",
@@ -515,6 +596,22 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 			OperacoesAfetadas: []string{OpEnvioWorker},
 			Origem:            "herdr_leitura",
 			Observado:         map[string]any{"pane_alvo": paneAlvo, "agente_esperado": o.AgenteAlvo, "agente_real": pAlvo.Nome},
+		})
+		return
+	}
+	// B1: --harness informado não pode sobrepor harness real divergente observado no snapshot.
+	if strings.TrimSpace(o.HarnessObs) != "" && !strings.EqualFold(strings.TrimSpace(o.HarnessObs), strings.TrimSpace(pAlvo.Agente)) {
+		add(Item{
+			Categoria:         "identidade",
+			Nome:              "harness_alvo",
+			Estado:            "erro",
+			Codigo:            "harness_alvo_divergente",
+			Causa:             fmt.Sprintf("pane %s roda harness real %q no Herdr, divergente do informado %q", paneAlvo, pAlvo.Agente, strings.TrimSpace(o.HarnessObs)),
+			Impacto:           "impede enviar prompt para agente de harness diferente do esperado",
+			Correcao:          "confira o harness real no snapshot do Herdr antes do envio",
+			OperacoesAfetadas: []string{OpEnvioWorker},
+			Origem:            "herdr_leitura",
+			Observado:         map[string]any{"pane_alvo": paneAlvo, "harness_real": pAlvo.Agente, "harness_informado": strings.TrimSpace(o.HarnessObs)},
 		})
 		return
 	}
@@ -546,13 +643,10 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 		return
 	}
 
-	harnessObs := strings.TrimSpace(o.HarnessObs)
-	if harnessObs == "" {
-		harnessObs = pAlvo.Agente
-	}
+	// Usa sempre o harness real observado no snapshot do Herdr (nunca sobrescrito pela flag).
 	resConf, errConf := central.ConferirModeloObservado(*contrato, central.IdentidadeObservada{
 		PaneID:  paneAlvo,
-		Harness: harnessObs,
+		Harness: strings.TrimSpace(pAlvo.Agente),
 		Modelo:  strings.TrimSpace(o.ModeloObs),
 		Esforco: strings.TrimSpace(o.EsforcoObs),
 		Familia: strings.TrimSpace(o.FamiliaObs),
@@ -597,4 +691,34 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 			"origem_evidencia": SanitizarTexto(o.OrigemEvidencia, 40),
 		},
 	})
+
+	// B2: somente DEPOIS de comprovar chamador, workspace, pane, ocupante e contrato é que
+	// exercitamos `herdr pane read`, devolvendo apenas metadados permitidos (zero texto livre).
+	if o.LerPaneTexto && identidadeOK {
+		outRead, errRead := o.Ferramentas.Rodar(ctx, "herdr", "pane", "read", paneAlvo)
+		if errRead != nil {
+			add(Item{
+				Categoria:         "identidade",
+				Nome:              "herdr_pane_read",
+				Estado:            "aviso",
+				Codigo:            "herdr_pane_read_falhou",
+				Causa:             "não foi possível ler texto do pane via `herdr pane read`",
+				Impacto:           "leitura auxiliar do pane indisponível",
+				Correcao:          "confira se o pane existe no Herdr",
+				OperacoesAfetadas: []string{OpEnvioWorker},
+				Origem:            "herdr_leitura",
+			})
+		} else {
+			add(Item{
+				Categoria:         "identidade",
+				Nome:              "herdr_pane_read",
+				Estado:            "ok",
+				Codigo:            "herdr_pane_read_ok",
+				Causa:             "leitura textual do pane processada sem exigir JSON e sem expor texto livre",
+				OperacoesAfetadas: []string{OpEnvioWorker},
+				Origem:            "herdr_leitura",
+				Observado:         SanitizarPaneRead(outRead),
+			})
+		}
+	}
 }

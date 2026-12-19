@@ -194,4 +194,59 @@ func TestPreflightLeituraPuraPontaAPontaC4(t *testing.T) {
 	if codeTxt != output.ExitOK || !strings.Contains(outTxt.String(), "orq/147") {
 		t.Fatalf("us contexto text = %d; out=%s err=%s", codeTxt, outTxt.String(), errTxt.String())
 	}
+
+	// 5. B4 HTTP: Gerente em onda alheia -> reserva_capacidade sai 4 (somente_comunicacao);
+	//    Desenvolvedor em onda alheia -> contexto_compacto sai 4 (onda_nao_encontrada).
+	brunoGer, err := st.GarantirUsuario(ctx, "bruno-ger", "Bruno Gerente")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov.Gerente(brunoGer.ID, true)
+	tokGer := prov.Acesso(oidcfalso.Usuario{ID: brunoGer.ID, Nome: brunoGer.Nome})
+	dirGer := t.TempDir()
+	bGer, _ := json.Marshal(credencial.Login{
+		Servidor: srvURL, Usuario: central.Usuario{ID: brunoGer.ID, Nome: brunoGer.Nome, Gerente: true},
+		AccessToken: tokGer, Vence: time.Now().Add(time.Hour).UTC(),
+	})
+	_ = os.WriteFile(filepath.Join(dirGer, credencial.Arquivo), bGer, 0o600)
+	envGer := func(k string) string {
+		if k == api.VarServidor {
+			return srvURL
+		}
+		if k == "ORQ_STATE_DIR" {
+			return dirGer
+		}
+		return ""
+	}
+	var outGer, errGer bytes.Buffer
+	codeGer := cli.Main([]string{"despacho", "preflight", "--operacao", preflight.OpReserva, "--onda", "1", "--output", "json"}, strings.NewReader(""), &outGer, &errGer, envGer, false)
+	if codeGer != output.ExitConflict {
+		t.Fatalf("B4: gerente em onda alheia deveria receber exit 4 em reserva_capacidade, recebeu %d: %s", codeGer, outGer.String())
+	}
+
+	carlaDev, err := st.GarantirUsuario(ctx, "carla-dev", "Carla Dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokDev, err := st.GerarTokenMaquina(central.ComUsuario(ctx, carlaDev), carlaDev.ID, "tok-carla-dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	envDev := func(k string) string {
+		if k == api.VarServidor {
+			return srvURL
+		}
+		if k == credencial.VarTokenMaquina {
+			return tokDev.Token
+		}
+		if k == "ORQ_STATE_DIR" {
+			return filepath.Join(t.TempDir(), "st-dev")
+		}
+		return ""
+	}
+	var outDev, errDev bytes.Buffer
+	codeDev := cli.Main([]string{"despacho", "preflight", "--operacao", preflight.OpContextoCompacto, "--onda", "1", "--output", "json"}, strings.NewReader(""), &outDev, &errDev, envDev, false)
+	if codeDev != output.ExitConflict {
+		t.Fatalf("B4: desenvolvedor em onda alheia deveria receber exit 4 em contexto_compacto, recebeu %d: %s", codeDev, outDev.String())
+	}
 }

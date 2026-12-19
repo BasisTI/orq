@@ -253,14 +253,10 @@ func TestContextoConfiancaRelogioSHACIC3(t *testing.T) {
 		t.Fatalf("acima de 15s o cache Herdr deve estar vencido")
 	}
 
-	// Duas MRs com mudança de SHA em apenas uma + pipelines fora de ordem.
+	// 1 MR: vínculo unívoco com revisão do ciclo + pipelines fora de ordem escolhe SHA B mais recente.
 	agora = base
 	mr1 := "https://github.com/BasisTI/orq/pull/801"
-	mr2 := "https://github.com/BasisTI/orq/pull/802"
 	if _, _, err := s.AdicionarMR(ctx, &c, uRef, mr1); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := s.AdicionarMR(ctx, &c, uRef, mr2); err != nil {
 		t.Fatal(err)
 	}
 	shaA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -270,7 +266,6 @@ func TestContextoConfiancaRelogioSHACIC3(t *testing.T) {
 	}
 	tAnt := base.Add(-2 * time.Minute).Format(time.RFC3339)
 	tNov := base.Add(-1 * time.Minute).Format(time.RFC3339)
-	// Pipeline nova (SHA B) registrada ANTES da pipeline antiga (SHA A) — ordenação por instante real deve escolher SHA B!
 	if _, err := s.RegistrarObservacaoCI(ctx, ObservacaoCI{
 		Forja: ForjaGitHub, Instancia: "github.com", Projeto: "BasisTI/orq", MRIID: 801, MRURL: mr1,
 		SHA: shaB, PipelineID: 200, PipelineStatus: "running", EstadoAceite: EstadoAceitePendente, PipelineCriadaEm: &tNov,
@@ -289,22 +284,8 @@ func TestContextoConfiancaRelogioSHACIC3(t *testing.T) {
 		t.Fatal(err)
 	}
 	uOut := resSHA.US[0]
-	if len(uOut.PRs.Itens) != 2 {
-		t.Fatalf("esperava 2 PRs, veio %d", len(uOut.PRs.Itens))
-	}
-	var p1, p2 MRContexto
-	for _, m := range uOut.PRs.Itens {
-		if m.URL == mr1 {
-			p1 = m
-		} else {
-			p2 = m
-		}
-	}
-	if p1.SHA.Status != "divergente" || p1.SHA.Pipeline == nil || *p1.SHA.Pipeline != shaB {
-		t.Fatalf("PR 1 deveria apontar divergente no SHA B (pipeline mais recente), veio %+v", p1.SHA)
-	}
-	if p2.SHA.Status != "desconhecido" {
-		t.Fatalf("PR 2 sem CI deveria apontar SHA desconhecido, veio %+v", p2.SHA)
+	if len(uOut.PRs.Itens) != 1 || uOut.PRs.Itens[0].SHA.Status != "divergente" || uOut.PRs.Itens[0].SHA.Pipeline == nil || *uOut.PRs.Itens[0].SHA.Pipeline != shaB {
+		t.Fatalf("PR 1 deveria apontar divergente no SHA B, veio %+v", uOut.PRs.Itens)
 	}
 	if uOut.Relatorio.ValidacaoLocal != "nao_verificada_pelo_servidor" {
 		t.Fatalf("validação local do relatório deve ser explícita: %+v", uOut.Relatorio)
@@ -312,5 +293,148 @@ func TestContextoConfiancaRelogioSHACIC3(t *testing.T) {
 	if uOut.Agente.Conferencia != "indeterminado" {
 		t.Fatalf("sem controle de despacho vinculado, modelo observado deve ser indeterminado: %+v", uOut.Agente)
 	}
+
+	// S2: com 2 PRs na US, revisão da US não é copiada para PR2 sem vínculo explícito por PR.
+	mr2 := "https://github.com/BasisTI/orq/pull/802"
+	if _, _, err := s.AdicionarMR(ctx, &c, uRef, mr2); err != nil {
+		t.Fatal(err)
+	}
+	res2PR, err := s.ConsultarContexto(ctx, &c, FiltroContexto{US: &uRef})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range res2PR.US[0].PRs.Itens {
+		if m.SHA.Revisao != nil || m.SHA.Status != "desconhecido" {
+			t.Fatalf("S2: com 2 PRs sem vínculo por PR, revisão não pode ser copiada: %+v", m.SHA)
+		}
+	}
+	// S2: classificarSHA com pipeline=A, revisao=A, despacho=B deve dar divergente!
+	if st := classificarSHA(SHAContextoMR{Pipeline: &shaA, Revisao: &shaA, Despacho: &shaB}); st != "divergente" {
+		t.Fatalf("S2: pipeline=A revisao=A despacho=B deveria dar divergente, deu %q", st)
+	}
 	_ = fmt.Sprint(resSHA.Versao)
+}
+
+func TestContextoRegressoesR2_B3_S1_S6_S7_M2(t *testing.T) {
+	s := novoStore(t)
+	base := time.Date(2026, 12, 18, 22, 0, 0, 0, time.UTC)
+	agora := base
+	s.Now = func() time.Time { return agora }
+
+	ctx := ComMaquina(context.Background(), MaquinaLocal{Chave: "66666666666666666666666666666666", Hostname: "maq-r2"})
+	_, _ = s.PulsarMaquina(ctx)
+	c1, err := s.RegistrarCoord(ctx, Registro{Nome: "coord-r2-a", Pane: "w1:p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := s.RegistrarCoord(ctx, Registro{Nome: "coord-r2-b", Pane: "w1:p2", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uRef := refs.US{Projeto: "orq", Ref: 501}
+	o1, err := s.CriarOnda(ctx, c1, NovaOnda{
+		Titulo: "Onda R2-1", Nome: "onda-r2-1", Ate: "mr-pronta", Ordem: "livre", US: []refs.US{uRef},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// B3: US em wait com pane registrado, working fresco e sem reserva -> NÃO despachar!
+	pane := "w1:p9"
+	if _, _, err := s.AtualizarStatus(ctx, &c1, uRef, MudancaStatus{Status: "wait", Pane: &pane}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.GravarCache(ctx, FonteHerdr, "", SessaoHerdr{
+		Panes: map[string]PaneHerdr{"w1:p9": {Status: "working", Nome: "tg-501_exec", WorkspaceID: "w1"}},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	resB3, err := s.ConsultarContexto(ctx, &c2, FiltroContexto{OndaID: o1.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resB3.US[0].ProximaAcao.Acao == "despachar_implementacao" || resB3.ProximaAcaoOnda.Acao == "despachar_implementacao" {
+		t.Fatalf("B3: wait com pane working não pode recomendar despacho: us=%+v onda=%+v", resB3.US[0].ProximaAcao, resB3.ProximaAcaoOnda)
+	}
+
+	// S7: data futura no Herdr (60s à frente do relógio) -> Confirmada=false!
+	agora = base.Add(-60 * time.Second)
+	resS7, err := s.ConsultarContexto(ctx, &c1, FiltroContexto{OndaID: o1.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resS7.US[0].Atividade.Confirmada || resS7.US[0].Atividade.IdadeS != nil {
+		t.Fatalf("S7: data futura não pode confirmar atividade: %+v", resS7.US[0].Atividade)
+	}
+	agora = base
+
+	// S1: evidência de outra onda / outro papel não comprova tentativa atual.
+	papelRev := "revisao"
+	papelImpl := "implementacao"
+	rod1 := 1
+	if _, _, err := s.AtualizarStatus(ctx, &c1, uRef, MudancaStatus{Status: "rev", Pane: &pane, Papel: &papelRev, Rodada: &rod1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RegistrarTelemetria(ctx, &c1, uRef, NovoEventoTelemetria{
+		Tipo: "relatorio_disponivel", Chave: "ev-impl-r1", Rodada: &rod1, Papel: &papelImpl,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resPapel, err := s.ConsultarContexto(ctx, &c1, FiltroContexto{US: &uRef})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resPapel.US[0].Relatorio.Status != "nao_registrado" {
+		t.Fatalf("S1: evento de implementacao não pode comprovar revisao: %+v", resPapel.US[0].Relatorio)
+	}
+	sha1 := "1111111111111111111111111111111111111111"
+	if _, err := s.RegistrarRevisao(ctx, &c1, uRef, NovaRevisao{Rodada: 1, SHA: &sha1, Resultado: "aprovada"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EncerrarOnda(ctx, c1.Nome, o1.ID); err != nil {
+		t.Fatal(err)
+	}
+	o2, err := s.CriarOnda(ctx, c1, NovaOnda{
+		Titulo: "Onda R2-2", Nome: "onda-r2-2", Ate: "mr-pronta", Ordem: "livre", US: []refs.US{uRef},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resO2, err := s.ConsultarContexto(ctx, &c1, FiltroContexto{OndaID: o2.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resO2.US[0].Relatorio.Status != "nao_registrado" {
+		t.Fatalf("S1: revisão da onda 1 não pode comprovar tentativa da onda 2: %+v", resO2.US[0].Relatorio)
+	}
+
+	// S6: --detalhe ci expande mais de 3 PRs.
+	for i := 1; i <= 4; i++ {
+		if _, _, err := s.AdicionarMR(ctx, &c1, uRef, fmt.Sprintf("https://github.com/BasisTI/orq/pull/%d", 700+i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resCI, err := s.ConsultarContexto(ctx, &c1, FiltroContexto{US: &uRef, Detalhes: []string{"ci"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resCI.US[0].PRs.Itens) != 4 {
+		t.Fatalf("S6: --detalhe ci deveria expandir 4 PRs, veio %d", len(resCI.US[0].PRs.Itens))
+	}
+
+	// M2: motivo composto de espera respeita LimiteTexto em runas Unicode.
+	motivoLongo := strings.Repeat("ação", 30)
+	if _, _, err := s.AtualizarStatus(ctx, &c1, uRef, MudancaStatus{Status: "wait"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.DefinirEspera(ctx, &c1, uRef, &motivoLongo); err != nil {
+		t.Fatal(err)
+	}
+	resM2, err := s.ConsultarContexto(ctx, &c1, FiltroContexto{OndaID: o2.ID, LimiteTexto: 12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len([]rune(resM2.US[0].ProximaAcao.Motivo)) > 12 {
+		t.Fatalf("M2: motivo composto excedeu LimiteTexto=12: %q", resM2.US[0].ProximaAcao.Motivo)
+	}
 }

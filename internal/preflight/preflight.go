@@ -203,9 +203,9 @@ func SanitizarTexto(s string, maxRunas int) string {
 	return strings.TrimSpace(b.String())
 }
 
-// SanitizarPaneRead processa a saída textual pura de `herdr pane read` sem exigir JSON,
-// removendo ANSI, redigindo segredos e devolvendo apenas metadados seguros (C5/#436).
-func SanitizarPaneRead(raw []byte, maxRunasAmostra int) map[string]any {
+// SanitizarPaneRead processa a saída textual pura de `herdr pane read` sem exigir JSON
+// e devolve exclusivamente metadados permitidos, sem nunca expor amostras de texto livre (B2/#436).
+func SanitizarPaneRead(raw []byte) map[string]any {
 	s := string(raw)
 	linhas := 0
 	if len(s) > 0 {
@@ -216,7 +216,6 @@ func SanitizarPaneRead(raw []byte, maxRunasAmostra int) map[string]any {
 		"bytes":      len(raw),
 		"linhas":     linhas,
 		"utf8_valid": utf8.Valid(raw),
-		"amostra":    SanitizarTexto(s, maxRunasAmostra),
 	}
 }
 
@@ -339,9 +338,9 @@ func Executar(ctx context.Context, o Opcoes) (Relatorio, error) {
 		})
 	}
 
-	// 1. Configuração, ferramentas e versões locais (CLI, plugin, daemon).
+	// 1. Configuração e ferramentas locais.
 	verificarFerramentas(ctx, o, addItem, addLacuna)
-	verificarConfigEAmbiente(ctx, o, addItem, addLacuna)
+	dirEstado := verificarConfigEAmbiente(o, addItem)
 
 	// 2. Servidor Central (exclusivamente via rota somente leitura /api/v1/preflight/*).
 	cliCentral, infoServ := verificarCentralSomenteLeitura(ctx, o, addItem, addLacuna)
@@ -349,7 +348,12 @@ func Executar(ctx context.Context, o Opcoes) (Relatorio, error) {
 		defer cliCentral.Close()
 	}
 
-	// 3. Limites de reserva (TTL local 5s..1h, classe e fotografia de capacidade se disponível).
+	// 2.5. Versões locais (CLI, plugin e daemon vivo) confrontadas contra a janela efetiva do servidor (S3).
+	if dirEstado != "" {
+		verificarBinariosEDaemon(ctx, o, dirEstado, infoServ, addItem, addLacuna)
+	}
+
+	// 3. Limites de reserva (TTL local 5s..1h, classe, titularidade e fotografia de capacidade) (B4).
 	verificarReserva(ctx, o, cliCentral, infoServ, addItem, addLacuna)
 
 	// 4. Contrato, base Git somente leitura e identidade real do Herdr (#436).

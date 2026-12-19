@@ -110,7 +110,7 @@ func sanitizarURLServidor(raw string) (string, bool) {
 	return u.String(), true
 }
 
-func verificarConfigEAmbiente(ctx context.Context, o Opcoes, add func(Item), addLacuna func(string, string, string, string)) {
+func verificarConfigEAmbiente(o Opcoes, add func(Item)) string {
 	// Raízes e URL do servidor.
 	srvRaw := strings.TrimSpace(o.Env(api.VarServidor))
 	if srvRaw == "" {
@@ -166,7 +166,7 @@ func verificarConfigEAmbiente(ctx context.Context, o Opcoes, add func(Item), add
 			OperacoesAfetadas: []string{OpCacheAutomatico},
 			Origem:            "ambiente",
 		})
-		return
+		return ""
 	}
 	if _, err := limpeza.RaizesDe(o.Env); err != nil {
 		add(Item{
@@ -181,12 +181,40 @@ func verificarConfigEAmbiente(ctx context.Context, o Opcoes, add func(Item), add
 			Origem:            "ambiente",
 		})
 	}
-
-	// Versões locais: CLI, plugin e daemon vivo (C7).
-	verificarBinariosEDaemon(ctx, o, dirEstado, add, addLacuna)
+	// Conferir divergência entre processo e orq.env (S3).
+	if len(o.ArquivoEnv) > 0 {
+		for _, k := range []string{api.VarServidor, "ORQ_STATE_DIR", "ORQ_TRABALHO_DIR", "ORQ_TMP_DIR"} {
+			vp := strings.TrimSpace(o.EnvProcesso(k))
+			va := strings.TrimSpace(o.ArquivoEnv[k])
+			if vp != "" && va != "" && vp != va {
+				add(Item{
+					Categoria:         "configuracao",
+					Nome:              "divergencia_" + k,
+					Estado:            "aviso",
+					Codigo:            "config_processo_diverge_orq_env",
+					Causa:             fmt.Sprintf("%s do shell difere do valor em orq.env", k),
+					Impacto:           "daemon e coordenador podem operar sobre configurações diferentes",
+					Correcao:          "alinhe " + k + " no shell e no orq.env e reinicie o daemon",
+					OperacoesAfetadas: []string{OpCacheAutomatico},
+					Origem:            "ambiente",
+				})
+			}
+		}
+	}
+	return dirEstado
 }
 
-func verificarBinariosEDaemon(ctx context.Context, o Opcoes, dirEstado string, add func(Item), addLacuna func(string, string, string, string)) {
+func verificarBinariosEDaemon(ctx context.Context, o Opcoes, dirEstado string, infoServ *api.InfoServidor, add func(Item), addLacuna func(string, string, string, string)) {
+	janelaMin, janelaMax := o.VersaoCLI.APIMin, o.VersaoCLI.API
+	if infoServ != nil && infoServ.API > 0 {
+		janelaMax = infoServ.API
+		if infoServ.APIMin > 0 {
+			janelaMin = infoServ.APIMin
+		} else {
+			janelaMin = infoServ.API
+		}
+	}
+
 	add(Item{
 		Categoria:         "versoes",
 		Nome:              "cli",
@@ -203,7 +231,8 @@ func verificarBinariosEDaemon(ctx context.Context, o Opcoes, dirEstado string, a
 		},
 	})
 
-	// Conferir daemon ativo e validar identidade do PID vivo (evita PID reutilizado).
+	// Conferir daemon ativo e validar versão do PROCESSO VIVO via /proc/<pid>/exe (S3: nunca
+	// remover "(deleted)" para consultar o arquivo substituto!).
 	ativo, pid, errAtivo := enriquecer.DaemonAtivo(dirEstado)
 	if errAtivo != nil || !ativo {
 		add(Item{
@@ -241,12 +270,13 @@ func verificarBinariosEDaemon(ctx context.Context, o Opcoes, dirEstado string, a
 			if raiz == "" {
 				raiz = "/proc"
 			}
-			exe, errExe := os.Readlink(filepath.Join(raiz, pid, "exe"))
+			procExe := filepath.Join(raiz, pid, "exe")
+			exeAlvo, errExe := os.Readlink(procExe)
 			consultar := o.ConsultarBin
 			if consultar == nil {
 				consultar = upgrade.Consultar
 			}
-			if errExe != nil || exe == "" {
+			if errExe != nil || exeAlvo == "" {
 				add(Item{
 					Categoria:         "versoes",
 					Nome:              "daemon",
@@ -261,35 +291,57 @@ func verificarBinariosEDaemon(ctx context.Context, o Opcoes, dirEstado string, a
 				})
 				addLacuna("versoes", "daemon.versao", "daemon_binario_ilegivel", "executável do daemon não pôde ser lido")
 			} else {
-				exeLimpo := strings.TrimSuffix(exe, " (deleted)")
-				infoD, errInfo := consultar(ctx, exeLimpo)
+				// S3: consulta /proc/<pid>/exe diretamente (o inode do processo vivo), nunca o
+				// caminho substituído sem "(deleted)".
+				substituido := strings.HasSuffix(exeAlvo, " (deleted)")
+				infoD, errInfo := consultar(ctx, procExe)
 				if errInfo != nil {
+					estado := "nao_verificado"
+					cod := "daemon_versao_erro"
+					causa := fmt.Sprintf("não foi possível consultar a versão do processo vivo do daemon (pid %s)", pid)
+					if substituido {
+						estado = "erro"
+						cod = "daemon_binario_substituido"
+						causa = fmt.Sprintf("executável do daemon (pid %s) foi substituído em disco sem reiniciar e a versão viva não pôde ser comprovada", pid)
+					}
 					add(Item{
 						Categoria:         "versoes",
 						Nome:              "daemon",
-						Estado:            "nao_verificado",
-						Codigo:            "daemon_versao_erro",
-						Causa:             fmt.Sprintf("não foi possível consultar a versão do daemon (pid %s)", pid),
-						Impacto:           "compatibilidade de API do daemon não comprovada",
+						Estado:            estado,
+						Codigo:            cod,
+						Causa:             causa,
+						Impacto:           "compatibilidade de API do processo vivo do daemon não comprovada",
 						Correcao:          "reinicie o daemon com `orq upgrade`",
 						OperacoesAfetadas: []string{OpCacheAutomatico},
-						Origem:            "binario_daemon",
-						Observado:         map[string]any{"pid": pid, "binario": exeLimpo},
+						Origem:            "proc",
+						Observado:         map[string]any{"pid": pid, "substituido": substituido},
 					})
 				} else {
-					obs := map[string]any{"pid": pid, "versao": infoD.Versao, "commit": infoD.Commit, "api": infoD.API}
-					// Commit diferente por si só é aviso informativo; protocolo fora da janela é erro.
-					if infoD.API > 0 && (infoD.API < o.VersaoCLI.APIMin || infoD.API > o.VersaoCLI.API) {
+					obs := map[string]any{"pid": pid, "versao": infoD.Versao, "commit": infoD.Commit, "api": infoD.API, "substituido": substituido}
+					if infoD.API > 0 && (infoD.API < janelaMin || infoD.API > janelaMax) {
 						add(Item{
 							Categoria:         "versoes",
 							Nome:              "daemon",
 							Estado:            "erro",
 							Codigo:            "daemon_api_incompativel",
-							Causa:             fmt.Sprintf("daemon (pid %s) fala API v%d, incompatível com a janela da CLI (v%d–v%d)", pid, infoD.API, o.VersaoCLI.APIMin, o.VersaoCLI.API),
-							Impacto:           "atualização automática de cache e avisos podem falhar por protocolo incompatível",
+							Causa:             fmt.Sprintf("processo vivo do daemon (pid %s) fala API v%d, incompatível com a janela v%d–v%d", pid, infoD.API, janelaMin, janelaMax),
+							Impacto:           "atualização automática de cache e avisos falham por protocolo incompatível",
 							Correcao:          "atualize e reinicie o daemon com `orq upgrade`",
 							OperacoesAfetadas: []string{OpCacheAutomatico},
-							Origem:            "binario_daemon",
+							Origem:            "proc",
+							Observado:         obs,
+						})
+					} else if substituido {
+						add(Item{
+							Categoria:         "versoes",
+							Nome:              "daemon",
+							Estado:            "aviso",
+							Codigo:            "daemon_aguardando_reinicio",
+							Causa:             fmt.Sprintf("daemon (pid %s, API v%d compatível) roda binário substituído em disco; reinicie para assumir a versão nova", pid, infoD.API),
+							Impacto:           "protocolo ainda compatível, mas executando build anterior ao do disco",
+							Correcao:          "reinicie o daemon com `orq upgrade`",
+							OperacoesAfetadas: []string{OpCacheAutomatico},
+							Origem:            "proc",
 							Observado:         obs,
 						})
 					} else if o.VersaoCLI.Commit != "" && infoD.Commit != "" && !upgrade.MesmoCommit(o.VersaoCLI.Commit, infoD.Commit) {
@@ -302,7 +354,7 @@ func verificarBinariosEDaemon(ctx context.Context, o Opcoes, dirEstado string, a
 							Impacto:           "protocolo compatível; apenas divergência de build entre CLI e daemon",
 							Correcao:          "alinhe os binários com `orq upgrade` quando conveniente",
 							OperacoesAfetadas: []string{OpCacheAutomatico},
-							Origem:            "binario_daemon",
+							Origem:            "proc",
 							Observado:         obs,
 						})
 					} else {
@@ -313,7 +365,7 @@ func verificarBinariosEDaemon(ctx context.Context, o Opcoes, dirEstado string, a
 							Codigo:            "daemon_ok",
 							Causa:             fmt.Sprintf("daemon ativo (pid %s, orq %s · API v%d)", pid, infoD.Versao, infoD.API),
 							OperacoesAfetadas: []string{OpCacheAutomatico},
-							Origem:            "binario_daemon",
+							Origem:            "proc",
 							Observado:         obs,
 						})
 					}
@@ -322,8 +374,9 @@ func verificarBinariosEDaemon(ctx context.Context, o Opcoes, dirEstado string, a
 		}
 	}
 
-	// Conferir plugin do Herdr quando conhecido no ambiente.
+	// Conferir plugin do Herdr; emitir item explícito quando ausente (S3).
 	amb := upgrade.Ambiente{Env: o.Env, Dir: dirEstado, ProcRaiz: o.ProcRaiz}
+	achouPlugin := false
 	for _, b := range amb.Conhecidos(ctx) {
 		ehPlugin := false
 		for _, rot := range b.Rotulos {
@@ -335,6 +388,7 @@ func verificarBinariosEDaemon(ctx context.Context, o Opcoes, dirEstado string, a
 		if !ehPlugin {
 			continue
 		}
+		achouPlugin = true
 		if b.Erro != "" {
 			add(Item{
 				Categoria:         "versoes",
@@ -350,13 +404,13 @@ func verificarBinariosEDaemon(ctx context.Context, o Opcoes, dirEstado string, a
 			continue
 		}
 		obs := map[string]any{"versao": b.Versao, "commit": b.Commit, "api": b.API}
-		if b.API > 0 && (b.API < o.VersaoCLI.APIMin || b.API > o.VersaoCLI.API) {
+		if b.API > 0 && (b.API < janelaMin || b.API > janelaMax) {
 			add(Item{
 				Categoria:         "versoes",
 				Nome:              "plugin",
 				Estado:            "erro",
 				Codigo:            "plugin_api_incompativel",
-				Causa:             fmt.Sprintf("plugin Herdr fala API v%d, fora da janela v%d–v%d", b.API, o.VersaoCLI.APIMin, o.VersaoCLI.API),
+				Causa:             fmt.Sprintf("plugin Herdr fala API v%d, fora da janela v%d–v%d", b.API, janelaMin, janelaMax),
 				Impacto:           "o plugin do Herdr pode ser recusado pelo servidor",
 				Correcao:          "atualize o plugin com `orq upgrade`",
 				OperacoesAfetadas: []string{OpCacheAutomatico},
@@ -388,6 +442,19 @@ func verificarBinariosEDaemon(ctx context.Context, o Opcoes, dirEstado string, a
 				Observado:         obs,
 			})
 		}
+	}
+	if !achouPlugin {
+		add(Item{
+			Categoria:         "versoes",
+			Nome:              "plugin",
+			Estado:            "aviso",
+			Codigo:            "plugin_ausente",
+			Causa:             "binário do plugin Herdr não encontrado nesta máquina",
+			Impacto:           "ações do plugin do Herdr não estão instaladas",
+			Correcao:          "instale o plugin com `herdr plugin install` ou `orq upgrade` se desejado",
+			OperacoesAfetadas: []string{OpCacheAutomatico},
+			Origem:            "binario_plugin",
+		})
 	}
 }
 
@@ -499,6 +566,43 @@ func verificarCentralSomenteLeitura(ctx context.Context, o Opcoes, add func(Item
 			Origem:            "preflight_http",
 			Observado:         obs,
 		})
+		// B4: quando --onda ou --operacao contexto_compacto for pedido, comprovar que o método
+		// ConsultarContexto existe e o usuário tem acesso à onda alvo (sem liberar no escuro).
+		if o.OndaID > 0 {
+			if _, errCtx := cli.ConsultarContexto(ctx, nil, central.FiltroContexto{OndaID: o.OndaID, LimiteUS: 1}); errCtx != nil {
+				e := output.AsError(errCtx)
+				add(Item{
+					Categoria:         "central",
+					Nome:              "contexto_compacto",
+					Estado:            "erro",
+					Codigo:            e.Code,
+					Causa:             e.Cause,
+					Impacto:           "impede consultar contexto compacto da onda alvo",
+					Correcao:          e.Recovery,
+					OperacoesAfetadas: []string{OpContextoCompacto},
+					Origem:            "preflight_http",
+				})
+			}
+		} else if o.OperacaoAlvo == OpContextoCompacto {
+			// Sem --onda, confirma ao menos que o servidor suporta o método (recusa de uso/coord
+			// indica que o método existe; 404/servidor_desatualizado/operacao_incompativel indica ausência).
+			if _, errCtx := cli.ConsultarContexto(ctx, nil, central.FiltroContexto{}); errCtx != nil {
+				e := output.AsError(errCtx)
+				if e.Code == "servidor_desatualizado" || e.Code == "operacao_incompativel_versao" || e.Code == "nao_encontrado" {
+					add(Item{
+						Categoria:         "central",
+						Nome:              "contexto_compacto",
+						Estado:            "erro",
+						Codigo:            e.Code,
+						Causa:             e.Cause,
+						Impacto:           "servidor não disponibiliza ConsultarContexto",
+						Correcao:          e.Recovery,
+						OperacoesAfetadas: []string{OpContextoCompacto},
+						Origem:            "preflight_http",
+					})
+				}
+			}
+		}
 	}
 	return cli, &info
 }
@@ -575,10 +679,55 @@ func verificarReserva(ctx context.Context, o Opcoes, cli *api.Cliente, info *api
 		},
 	})
 
-	// Fotografia de capacidade da máquina quando servidor acessível e onda informada.
+	// B4: capacidade e titularidade são requisitos de reserva_capacidade — omitir --onda ou
+	// falhar na leitura de capacidade nunca libera reserva_capacidade!
 	if cli == nil || info == nil || o.OndaID <= 0 {
-		addLacuna("reserva", "capacidade_maquina", "capacidade_nao_consultada", "fotografia de vagas não consultada (requer servidor compatível e --onda); capacidade real é sempre revalidada ao reservar")
+		add(Item{
+			Categoria:         "reserva",
+			Nome:              "capacidade_maquina",
+			Estado:            "nao_verificado",
+			Codigo:            "capacidade_nao_consultada",
+			Causa:             "fotografia de vagas e titularidade não consultadas (requer servidor compatível e --onda)",
+			Impacto:           "reserva_capacidade não pode ser liberada sem comprovar titularidade e capacidade da onda",
+			Correcao:          "informe --onda <id> com servidor compatível para verificar capacidade",
+			OperacoesAfetadas: []string{OpReserva},
+			Origem:            "validacao_local",
+		})
+		addLacuna("reserva", "capacidade_maquina", "capacidade_nao_consultada", "fotografia de vagas não consultada (requer servidor compatível e --onda)")
 		return
+	}
+	// Conferir acesso e titularidade via ConsultarContexto (somente leitura) quando API >= 16.
+	if info.API >= 16 {
+		ctxOnda, errCtx := cli.ConsultarContexto(ctx, nil, central.FiltroContexto{OndaID: o.OndaID, LimiteUS: 1})
+		if errCtx != nil {
+			e := output.AsError(errCtx)
+			add(Item{
+				Categoria:         "reserva",
+				Nome:              "titularidade_onda",
+				Estado:            "erro",
+				Codigo:            e.Code,
+				Causa:             e.Cause,
+				Impacto:           "impede reservar capacidade sem acesso à onda",
+				Correcao:          e.Recovery,
+				OperacoesAfetadas: []string{OpReserva},
+				Origem:            "preflight_http",
+			})
+			return
+		}
+		if !ctxOnda.Permissoes.PodeOperar {
+			add(Item{
+				Categoria:         "reserva",
+				Nome:              "titularidade_onda",
+				Estado:            "erro",
+				Codigo:            central.CodigoSomenteComunicacao,
+				Causa:             fmt.Sprintf("onda #%d pertence a outra pessoa (somente comunicação); reserva de capacidade não permitida", o.OndaID),
+				Impacto:           "apenas o dono da onda pode reservar capacidade",
+				Correcao:          "opere apenas em ondas próprias ou peça ao dono da onda",
+				OperacoesAfetadas: []string{OpReserva},
+				Origem:            "preflight_http",
+			})
+			return
+		}
 	}
 	onda, err := cli.VerOnda(ctx, o.OndaID)
 	if err != nil {
@@ -597,12 +746,35 @@ func verificarReserva(ctx context.Context, o Opcoes, cli *api.Cliente, info *api
 		return
 	}
 	if onda.Maquina == nil {
+		add(Item{
+			Categoria:         "reserva",
+			Nome:              "capacidade_maquina",
+			Estado:            "nao_verificado",
+			Codigo:            "onda_sem_maquina",
+			Causa:             "onda sem máquina executora registrada",
+			Impacto:           "não é possível verificar capacidade sem máquina executora",
+			Correcao:          "confira a máquina registrada para a onda",
+			OperacoesAfetadas: []string{OpReserva},
+			Origem:            "preflight_http",
+		})
 		addLacuna("reserva", "capacidade_maquina", "onda_sem_maquina", "onda sem máquina executora registrada")
 		return
 	}
 	capM, err := cli.CapacidadeMaquina(ctx, onda.Maquina.ID)
 	if err != nil {
-		addLacuna("reserva", "capacidade_maquina", output.AsError(err).Code, "não foi possível ler fotografia de capacidade da máquina")
+		e := output.AsError(err)
+		add(Item{
+			Categoria:         "reserva",
+			Nome:              "capacidade_maquina",
+			Estado:            "nao_verificado",
+			Codigo:            e.Code,
+			Causa:             "não foi possível ler fotografia de capacidade da máquina: " + e.Cause,
+			Impacto:           "reserva_capacidade não pode ser liberada sem fotografia de capacidade",
+			Correcao:          e.Recovery,
+			OperacoesAfetadas: []string{OpReserva},
+			Origem:            "preflight_http",
+		})
+		addLacuna("reserva", "capacidade_maquina", e.Code, "não foi possível ler fotografia de capacidade da máquina")
 		return
 	}
 	livres := capM.Livres.Executor

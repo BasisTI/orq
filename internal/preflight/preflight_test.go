@@ -286,3 +286,159 @@ func TestPreflightGitSomenteLeituraC6(t *testing.T) {
 		t.Fatalf("árvore suja deveria bloquear pre_criacao_worker: %+v", relSujo.Operacoes[OpPreCriacaoWorker])
 	}
 }
+
+func TestPreflightRegressoesR2_B1_B2_B4_M1(t *testing.T) {
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	_ = os.MkdirAll(binDir, 0o755)
+	contratoBytes, _ := os.ReadFile(filepath.Join("testdata", "contrato_valido.json"))
+	marcadorRead := filepath.Join(tmp, "pane_read_chamado")
+
+	// B1 + B2: snapshot com harness trocado (codex no lugar de agy) e shell vazio;
+	// se `pane read` for chamado antes de validar identidade, grava marcadorRead!
+	snapTrocado := filepath.Join(tmp, "snap_trocado.json")
+	_ = os.WriteFile(snapTrocado, []byte(`{
+		"result": { "snapshot": {
+			"workspaces": [{"workspace_id":"wA","label":"Assistente"}],
+			"panes": [
+				{"pane_id":"wA:p9C","workspace_id":"wA","agent":"codex","agent_status":"idle","name":"tg-147_executor"},
+				{"pane_id":"wA:pEmpty","workspace_id":"wA","agent_status":"unknown"}
+			],
+			"agents": [
+				{"pane_id":"wA:p9C","workspace_id":"wA","agent":"codex","agent_status":"idle","name":"tg-147_executor"}
+			]
+		}}
+	}`), 0o600)
+	herdrBin := criarScriptFalso(t, binDir, "herdr", `
+case "$1 $2" in
+  "--version "*) echo "herdr 0.9.3" ;;
+  "api snapshot") cat "`+snapTrocado+`" ;;
+  "pane read") touch "`+marcadorRead+`" ; echo "conteudo-privado-nao-expor" ;;
+  *) exit 99 ;;
+esac`)
+	env := func(k string) string {
+		if k == "ORQ_HERDR_BIN" {
+			return herdrBin
+		}
+		if k == "ORQ_STATE_DIR" {
+			return filepath.Join(tmp, "state")
+		}
+		return ""
+	}
+
+	// B1 caso 1: harness trocado (codex vs --harness agy) -> exit 4 e pane read NÃO chamado!
+	relH, err := Executar(context.Background(), Opcoes{
+		Env: env, Ferramentas: enriquecer.Ferramentas{Env: env},
+		ContratoDados: contratoBytes, PaneAlvo: "wA:p9C", WorkspaceAlvo: "wA",
+		AgenteAlvo: "tg-147_executor", HarnessObs: "agy", ModeloObs: "gemini-4-neon-medium",
+		EsforcoObs: "medium", OrigemEvidencia: "sessao", LerPaneTexto: true, OperacaoAlvo: OpEnvioWorker,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if relH.Operacoes[OpEnvioWorker].Estado != EstadoBloqueada || relH.CodigoSaida() != output.ExitConflict {
+		t.Fatalf("B1: harness trocado deveria bloquear envio_worker (exit 4), veio %+v", relH.Operacoes[OpEnvioWorker])
+	}
+	if _, err := os.Stat(marcadorRead); !os.IsNotExist(err) {
+		t.Fatalf("B2: herdr pane read foi chamado mesmo com identidade rejeitada!")
+	}
+
+	// B1 caso 2: shell vazio sem agente/nome -> exit 4!
+	relV, err := Executar(context.Background(), Opcoes{
+		Env: env, Ferramentas: enriquecer.Ferramentas{Env: env},
+		ContratoDados: contratoBytes, PaneAlvo: "wA:pEmpty", WorkspaceAlvo: "wA",
+		AgenteAlvo: "tg-147_executor", HarnessObs: "agy", ModeloObs: "gemini-4-neon-medium",
+		EsforcoObs: "medium", OrigemEvidencia: "sessao", OperacaoAlvo: OpEnvioWorker,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if relV.Operacoes[OpEnvioWorker].Estado != EstadoBloqueada || relV.CodigoSaida() != output.ExitConflict {
+		t.Fatalf("B1: shell vazio deveria bloquear envio_worker (exit 4), veio %+v", relV.Operacoes[OpEnvioWorker])
+	}
+
+	// B2 caso sucesso: mesmo no sucesso, nenhum texto livre aparece no JSON!
+	snapOK := filepath.Join(tmp, "snap_ok.json")
+	_ = os.WriteFile(snapOK, []byte(`{
+		"result": { "snapshot": {
+			"workspaces": [{"workspace_id":"wA","label":"Assistente"}],
+			"panes": [{"pane_id":"wA:p9C","workspace_id":"wA","agent":"agy","agent_status":"idle","name":"tg-147_executor"}],
+			"agents": [{"pane_id":"wA:p9C","workspace_id":"wA","agent":"agy","agent_status":"idle","name":"tg-147_executor"}]
+		}}
+	}`), 0o600)
+	_ = os.Rename(snapOK, snapTrocado)
+	relOK, err := Executar(context.Background(), Opcoes{
+		Env: env, Ferramentas: enriquecer.Ferramentas{Env: env},
+		ContratoDados: contratoBytes, PaneAlvo: "wA:p9C", WorkspaceAlvo: "wA",
+		AgenteAlvo: "tg-147_executor", HarnessObs: "agy", ModeloObs: "gemini-4-neon-medium",
+		EsforcoObs: "medium", OrigemEvidencia: "sessao", LerPaneTexto: true, OperacaoAlvo: OpEnvioWorker,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if relOK.Operacoes[OpEnvioWorker].Estado != EstadoLiberada || relOK.CodigoSaida() != output.ExitOK {
+		t.Fatalf("B1/B2 controle positivo falhou: %+v itens=%+v", relOK.Operacoes[OpEnvioWorker], relOK.Itens)
+	}
+	bOK, _ := json.Marshal(relOK)
+	if strings.Contains(string(bOK), "conteudo-privado-nao-expor") || strings.Contains(string(bOK), `"amostra"`) {
+		t.Fatalf("B2: texto livre do pane vazou no sucesso: %s", string(bOK))
+	}
+
+	// B4: sem --onda reserva_capacidade sai 4 (nao_verificada); sem --base pre_criacao_worker sai 4 (nao_verificada).
+	relResSemOnda, _ := Executar(context.Background(), Opcoes{Env: env, Ferramentas: enriquecer.Ferramentas{Env: env}, OperacaoAlvo: OpReserva})
+	if relResSemOnda.Operacoes[OpReserva].Estado == EstadoLiberada || relResSemOnda.CodigoSaida() != output.ExitConflict {
+		t.Fatalf("B4: reserva_capacidade sem --onda não pode ser liberada: %+v", relResSemOnda.Operacoes[OpReserva])
+	}
+
+	// M1: split-index no Git preserva mtime de sharedindex.*!
+	gitReal, err := exec.LookPath("git")
+	if err == nil {
+		repo := t.TempDir()
+		rodar := func(args ...string) {
+			cmd := exec.Command(gitReal, append([]string{"-C", repo}, args...)...)
+			cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=T", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=T", "GIT_COMMITTER_EMAIL=t@t")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		rodar("init", "-b", "main")
+		_ = os.WriteFile(filepath.Join(repo, "x.txt"), []byte("1\n"), 0o644)
+		rodar("add", "x.txt")
+		rodar("commit", "-m", "init")
+		rodar("update-index", "--split-index")
+		sharedAntes, _ := filepath.Glob(filepath.Join(repo, ".git", "sharedindex.*"))
+		mtimes := map[string]time.Time{}
+		for _, f := range sharedAntes {
+			if st, err := os.Stat(f); err == nil {
+				mtimes[f] = st.ModTime()
+			}
+		}
+		envGit := func(k string) string {
+			if k == "ORQ_GIT_BIN" {
+				return gitReal
+			}
+			return env(k)
+		}
+		// B4: sem --base -> nao_verificada (exit 4).
+		relSemBase, _ := Executar(context.Background(), Opcoes{
+			Env: envGit, Ferramentas: enriquecer.Ferramentas{Env: envGit},
+			ContratoDados: contratoBytes, RepoDir: repo, OperacaoAlvo: OpPreCriacaoWorker,
+		})
+		if relSemBase.Operacoes[OpPreCriacaoWorker].Estado != EstadoNaoVerificada || relSemBase.CodigoSaida() != output.ExitConflict {
+			t.Fatalf("B4: sem --base deveria retornar nao_verificada (exit 4), veio %+v", relSemBase.Operacoes[OpPreCriacaoWorker])
+		}
+		// Com --base em repo com split-index: declara lacuna (nao_verificada, exit 4) e preserva mtime de sharedindex.*!
+		relSplit, _ := Executar(context.Background(), Opcoes{
+			Env: envGit, Ferramentas: enriquecer.Ferramentas{Env: envGit},
+			ContratoDados: contratoBytes, RepoDir: repo, BranchBase: "main", OperacaoAlvo: OpPreCriacaoWorker,
+		})
+		if relSplit.Operacoes[OpPreCriacaoWorker].Estado != EstadoNaoVerificada || relSplit.CodigoSaida() != output.ExitConflict {
+			t.Fatalf("M1 split-index deveria declarar lacuna nao_verificada (exit 4): %+v", relSplit.Operacoes[OpPreCriacaoWorker])
+		}
+		for f, mt := range mtimes {
+			if st, err := os.Stat(f); err != nil || !st.ModTime().Equal(mt) {
+				t.Fatalf("M1: split-index %s teve mtime alterado!", f)
+			}
+		}
+	}
+}

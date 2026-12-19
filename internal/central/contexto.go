@@ -959,24 +959,31 @@ func montarUSContexto(
 		}
 	}
 
-	// Despacho vigente vinculado a (onda, us, ciclo, rodada/reserva atual).
+	// Despacho vigente vinculado estritamente a (onda, us, ciclo, papel, rodada, reserva/geracao) (S1).
 	var despVigente *ControleDespacho
 	for i := range despachos {
 		d := despachos[i]
-		if d.Ciclo != u.Ciclo {
+		if d.OndaID != o.ID || d.Ciclo != u.Ciclo {
 			continue
 		}
-		if resAgente != nil && d.ReservaID == resAgente.ID && d.Geracao == resAgente.Geracao {
-			cp := d
-			despVigente = &cp
-			break
+		if u.Rodada != nil && d.Rodada != *u.Rodada {
+			continue
 		}
-		if resAgente == nil && u.Rodada != nil && d.Rodada == *u.Rodada {
-			if u.Papel == nil || d.Papel == *u.Papel {
+		if u.Papel != nil && d.Papel != *u.Papel {
+			continue
+		}
+		if resAgente != nil {
+			if d.ReservaID == resAgente.ID && d.Geracao == resAgente.Geracao {
 				cp := d
 				despVigente = &cp
 				break
 			}
+			continue
+		}
+		if u.Rodada != nil && u.Papel != nil && u.PaneID != nil && d.PaneObservado != nil && *d.PaneObservado == *u.PaneID {
+			cp := d
+			despVigente = &cp
+			break
 		}
 	}
 
@@ -1022,7 +1029,8 @@ func montarUSContexto(
 		})
 	}
 
-	// Atividade do Herdr (C3: máquina offline ou cache vencido invalida confirmação atual).
+	// Atividade do Herdr (C3/S7: máquina offline, cache vencido ou data sem idade válida invalida confirmação atual).
+	idadeValida := herdrFonte.IdadeS != nil
 	ativ := AtividadeContexto{
 		Origem:       herdrFonte.Origem,
 		AtualizadoEm: herdrFonte.AtualizadoEm,
@@ -1034,11 +1042,11 @@ func montarUSContexto(
 			if p, ok := sessaoHerdr.Panes[*u.PaneID]; ok {
 				st := p.Status
 				ativ.Status = &st
-				ativ.Confirmada = maquinaOnline && !herdrFonte.Vencido && st != "" && st != "unknown"
+				ativ.Confirmada = maquinaOnline && !herdrFonte.Vencido && idadeValida && st != "" && st != "unknown"
 			} else {
 				st := "ausente"
 				ativ.Status = &st
-				ativ.Confirmada = maquinaOnline && !herdrFonte.Vencido
+				ativ.Confirmada = maquinaOnline && !herdrFonte.Vencido && idadeValida
 			}
 		} else {
 			*lacunas = append(*lacunas, LacunaContexto{
@@ -1048,19 +1056,22 @@ func montarUSContexto(
 		}
 	}
 
-	// Relatório: separa telemetria relatorio_disponivel, revisão do ciclo/rodada atual e validação local (C3).
+	// Relatório: vincula estritamente a (onda, ciclo, rodada e papel) atual (S1).
 	rel := RelatorioContexto{
 		Status:         "nao_registrado",
 		ValidacaoLocal: "nao_verificada_pelo_servidor",
 		Origem:         "central",
 	}
 	var revCicloAtual *RevisaoRodada
+	teveRevAnterior := false
 	for i := len(u.Revisoes) - 1; i >= 0; i-- {
 		r := u.Revisoes[i]
-		if r.Ciclo != u.Ciclo {
+		if r.OndaID != o.ID || r.Ciclo != u.Ciclo {
+			teveRevAnterior = true
 			continue
 		}
-		if u.Rodada != nil && r.Rodada != *u.Rodada {
+		if u.Rodada == nil || r.Rodada != *u.Rodada {
+			teveRevAnterior = true
 			continue
 		}
 		cp := r
@@ -1078,12 +1089,22 @@ func montarUSContexto(
 		rel.RevisaoAchados = revCicloAtual.Achados
 		rel.RevisaoEm = &reg
 	}
+	teveEvAnterior := false
 	for i := len(u.Telemetria) - 1; i >= 0; i-- {
 		ev := u.Telemetria[i]
-		if ev.Tipo != "relatorio_disponivel" || ev.Ciclo != u.Ciclo {
+		if ev.Tipo != "relatorio_disponivel" {
 			continue
 		}
-		if u.Rodada != nil && (ev.Rodada == nil || *ev.Rodada != *u.Rodada) {
+		if ev.OndaID != o.ID || ev.Ciclo != u.Ciclo {
+			teveEvAnterior = true
+			continue
+		}
+		if u.Rodada == nil || ev.Rodada == nil || *ev.Rodada != *u.Rodada {
+			teveEvAnterior = true
+			continue
+		}
+		if u.Papel != nil && (ev.Papel == nil || *ev.Papel != *u.Papel) {
+			teveEvAnterior = true
 			continue
 		}
 		ts := ev.ObservadoEm
@@ -1098,20 +1119,36 @@ func montarUSContexto(
 		}
 		break
 	}
+	if rel.Status == "nao_registrado" && (teveRevAnterior || teveEvAnterior) {
+		*lacunas = append(*lacunas, LacunaContexto{
+			Escopo: u.Chave, Campo: "relatorio", Codigo: "evidencia_outra_tentativa",
+			Motivo: "existe revisão ou evento de outra onda, papel ou rodada; não comprova a tentativa atual",
+		})
+	}
 
-	// Revisão mais recente do ciclo atual (para comparação de SHA por PR).
+	// Revisão e despacho vinculados à onda e ciclo atuais (S1/S2).
+	// Quando há múltiplas PRs na US, SHA de revisão/despacho da US não possui vínculo por PR (S2).
 	var revSHACiclo *string
-	for i := len(u.Revisoes) - 1; i >= 0; i-- {
-		if u.Revisoes[i].Ciclo == u.Ciclo && u.Revisoes[i].SHA != nil && *u.Revisoes[i].SHA != "" {
-			s := *u.Revisoes[i].SHA
-			revSHACiclo = &s
-			break
+	if len(u.MRs) == 1 {
+		for i := len(u.Revisoes) - 1; i >= 0; i-- {
+			r := u.Revisoes[i]
+			if r.OndaID == o.ID && r.Ciclo == u.Ciclo && r.SHA != nil && *r.SHA != "" {
+				s := *r.SHA
+				revSHACiclo = &s
+				break
+			}
 		}
 	}
 	var despSHA *string
-	if despVigente != nil && despVigente.SHA != "" {
+	if len(u.MRs) == 1 && despVigente != nil && despVigente.SHA != "" {
 		s := despVigente.SHA
 		despSHA = &s
+	}
+	if len(u.MRs) > 1 {
+		*lacunas = append(*lacunas, LacunaContexto{
+			Escopo: u.Chave, Campo: "sha", Codigo: "sha_sem_vinculo_por_pr",
+			Motivo: "US possui múltiplas PRs; SHA de revisão/despacho da US não é atribuído sem vínculo explícito por PR",
+		})
 	}
 
 	// PRs/MRs com SHA e CI independentes por MR (C3).
@@ -1203,7 +1240,11 @@ func montarUSContexto(
 			CI:           ciCtx,
 		})
 	}
+	// Expansão de PRs quando --detalhe mr OU --detalhe ci for pedido (S6).
 	limMR := op.limitePara("mr")
+	if op.detalhes["ci"] && op.limitePara("ci") > limMR {
+		limMR = op.limitePara("ci")
+	}
 	prsCtx := ListaMRsContexto{Total: len(mrsOut), Itens: []MRContexto{}}
 	if len(mrsOut) > limMR {
 		prsCtx.Itens = mrsOut[:limMR]
@@ -1262,8 +1303,9 @@ func montarUSContexto(
 		bloqueios = append(bloqueios, "ordem estrita: em andamento "+strings.Join(usEmAndamento, ", "))
 	}
 
-	// Próxima ação elegível da US (C2 + C1 restrição de papel).
+	// Próxima ação elegível da US (C2 + B3 + M2 + C1 restrição de papel).
 	acaoUS := derivarProximaAcaoUS(u, o, perms, elegivel, motivoBloqueio, resAgente, ativ, pAbertas, pRespondidas, algumSHADivergente, encerramento)
+	acaoUS.Motivo = truncarRunas(acaoUS.Motivo, op.limiteTexto)
 
 	uc := USContexto{
 		Chave:        u.Chave,
@@ -1298,6 +1340,7 @@ func montarUSContexto(
 }
 
 func classificarSHA(s SHAContextoMR) string {
+	// Compara TODAS as fontes comprovadas disponíveis (S2): cabeça, pipeline, despacho e revisão.
 	var comparaveis []string
 	add := func(v *string) {
 		if v == nil || strings.TrimSpace(*v) == "" {
@@ -1307,15 +1350,9 @@ func classificarSHA(s SHAContextoMR) string {
 	}
 	add(s.CabecaComprovada)
 	add(s.Pipeline)
+	add(s.Despacho)
 	add(s.Revisao)
 	if len(comparaveis) < 2 {
-		// Se só temos pipeline e despacho, compara os dois.
-		if s.Pipeline != nil && s.Despacho != nil && *s.Pipeline != "" && *s.Despacho != "" {
-			if mesmosSHA(*s.Pipeline, *s.Despacho) {
-				return "alinhado"
-			}
-			return "divergente"
-		}
 		return "desconhecido"
 	}
 	base := comparaveis[0]
@@ -1398,6 +1435,22 @@ func derivarProximaAcaoUS(
 				Motivo: fmt.Sprintf("reserva #%d ativa (%s); não despachar em duplicidade", resAgente.ID, resAgente.Classe),
 			}, true)
 		}
+		// B3: US em wait com pane registrado e atividade em curso (ou pane ainda vinculado sem reserva)
+		// impede novo despacho até verificar/reconciliar a atividade.
+		if u.PaneID != nil && strings.TrimSpace(*u.PaneID) != "" {
+			if ativ.Confirmada && ativ.Status != nil && *ativ.Status == "working" {
+				return restringir(AcaoContexto{
+					Acao:   "reconciliar_atividade",
+					Motivo: fmt.Sprintf("pane %s está working no Herdr sem reserva ativa; reconcilie antes de despachar", *u.PaneID),
+				}, true)
+			}
+			if ativ.Status == nil || !ativ.Confirmada || (*ativ.Status != "ausente" && *ativ.Status != "done" && *ativ.Status != "idle") {
+				return restringir(AcaoContexto{
+					Acao:   "reconciliar_atividade",
+					Motivo: fmt.Sprintf("pane %s vinculado em wait sem confirmação de ociosidade; verifique antes de despachar", *u.PaneID),
+				}, true)
+			}
+		}
 		if !elegivel {
 			if motivoBloqueio != "" {
 				return AcaoContexto{Acao: "bloqueada_dependencia", Motivo: motivoBloqueio}
@@ -1457,7 +1510,7 @@ func derivarProximaAcaoOnda(o Onda, todas []USContexto, prox Proxima, encerramen
 		}
 	}
 	for _, uc := range todas {
-		if uc.ProximaAcao.Acao == "reconciliar_reserva" || uc.ProximaAcao.Acao == "revisar_novo_sha" {
+		if uc.ProximaAcao.Acao == "reconciliar_reserva" || uc.ProximaAcao.Acao == "reconciliar_atividade" || uc.ProximaAcao.Acao == "revisar_novo_sha" {
 			ch := uc.Chave
 			return AcaoContexto{Acao: uc.ProximaAcao.Acao, US: &ch, Motivo: uc.ProximaAcao.Motivo}
 		}
@@ -1465,6 +1518,13 @@ func derivarProximaAcaoOnda(o Onda, todas []USContexto, prox Proxima, encerramen
 	// Prioridade 2: primeira US realmente pronta para despacho (mesma decisão da US, zero duplicação!).
 	for _, uc := range todas {
 		if uc.ProximaAcao.Acao == "despachar_planejamento" || uc.ProximaAcao.Acao == "despachar_implementacao" {
+			ch := uc.Chave
+			return AcaoContexto{Acao: uc.ProximaAcao.Acao, US: &ch, Motivo: uc.ProximaAcao.Motivo}
+		}
+	}
+	// Prioridade 2.5 (M2): pendência aberta aguardando resposta humana quando nada mais está elegível.
+	for _, uc := range todas {
+		if uc.ProximaAcao.Acao == "responder_pendencia" {
 			ch := uc.Chave
 			return AcaoContexto{Acao: uc.ProximaAcao.Acao, US: &ch, Motivo: uc.ProximaAcao.Motivo}
 		}
