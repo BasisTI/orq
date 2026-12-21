@@ -303,6 +303,7 @@ var camposDoDiario = map[string][]string{
 	"us.classe_escalada_tecnica": {"ciclo", "rodada", "pr_url", "classe_causa", "escalada_codigo", "estagio", "modo", "classes", "responsavel", "proxima_acao"},
 	"us.classe_impedimento":      {"ciclo", "rodada", "pr_url", "classe_causa", "escalada_codigo", "modo", "classes", "impedimento", "responsavel", "proxima_acao"},
 	"us.classe_reconciliada":     {"op_id", "ciclo", "rodada", "pr_url", "motivo", "pendencias_encerradas"},
+	"us.classe_legada_auditada":  {"ciclo", "pr_url", "escalada_codigo", "classificacao", "evidencia"},
 	"pend.itens_responder":       {"id", "por", "itens", "faltantes"},
 	"us.intervencao_sessao":      {"despacho_id", "pendencia_chave", "sessao_anterior", "sessao_vigente"},
 	"onda.consumo_importado":     {"harness", "inseridos", "completados", "duplicados", "turnos_inseridos", "turnos_completados"},
