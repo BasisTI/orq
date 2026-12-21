@@ -959,9 +959,10 @@ func (s *Store) RegistrarAchadoRevisao(ctx context.Context, coord *Coordenador, 
 			if natGrav == NaturezaRecorrenciaTecnica {
 				estGrav = EstagioRedesenhoTecnico
 			}
-			// B8: apenas escaladas sem natureza explícita (cliente/skill legado) recebem origem_legada=TRUE;
-			// qualquer escolha humana explícita da v16 (--natureza decisao_humana ou --decisao-humana) tem origem_legada=FALSE.
-			origemLegada := n.Natureza == "" && !n.AbrirDecisaoImediata
+			// B8 (R4): origem_legada=TRUE é exclusiva de registros pré-existentes migrados do schema < 30
+			// pela migration 0030. Nenhum episódio novo criado na v16 recebe origem_legada=TRUE, mesmo
+			// quando --natureza é omitida (evita reclassificação indevida de histórico humano atual).
+			origemLegada := false
 			if _, err := tx.ExecContext(ctx, `INSERT INTO revisao_classe_decisao
 				(projeto, ref, onda_id, ciclo, pr_url, classe_causa, sequencia, escalada_codigo,
 				 primeira_rodada, primeira_em, escalada_rodada, escalada_em, evidencias, status, natureza, estagio, justificativa, origem_legada, criada_em, atualizada_em)

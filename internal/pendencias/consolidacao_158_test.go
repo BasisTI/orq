@@ -174,6 +174,9 @@ e
 		TipoEfeito:  central.TipoEfeitoRespostaItem,
 		Referencia:  pV2.Chave,
 		Versao:      pV2.RespostaVersao,
+		TipoAviso:   central.AvisoResposta,
+		PendNumero:  pV2.Numero,
+		ItensVersao: map[string]int{"item_b": 1},
 	}
 	if err := a.st.ConsumirAviso(ctx, chaveV2, "espera"); err != nil {
 		t.Fatal(err)

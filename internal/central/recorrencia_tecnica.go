@@ -22,6 +22,7 @@ type RedesenhoTecnico struct {
 	PRURL              string   `json:"pr_url"`
 	Classes            []string `json:"classes"`
 	ClassesEsperadas   []string `json:"classes_esperadas,omitempty"`
+	IncorporarTardia   bool     `json:"incorporar_tardia,omitempty"`
 	LoteID             string   `json:"lote_id"`
 	Causa              string   `json:"causa"`
 	RegraComportamento string   `json:"regra_comportamento"`
@@ -187,6 +188,80 @@ func coletarFamiliasExecutorasDeltaTx(ctx context.Context, tx *tx, projeto strin
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// validarParContraDespachoAutorizadoTx (B6/R4) confronta o executor e o revisor declarados no
+// redesenho técnico contra os contratos de despacho autorizados em despacho_controle da mesma US/ciclo,
+// aceitando também troca_executor comprovada registrada na Store.
+func validarParContraDespachoAutorizadoTx(ctx context.Context, tx *tx, projeto string, ref, ciclo, rodada int, prURL, execModelo, execFamilia, revModelo, revFamilia string) error {
+	var espMod, espFam string
+	var obsMod, obsFam sql.NullString
+	errExec := tx.QueryRowContext(ctx, `SELECT esperado_modelo, esperado_familia, modelo_observado, familia_observada
+		FROM despacho_controle
+		WHERE projeto = ? AND ref = ? AND ciclo = ? AND papel = 'implementacao' AND rodada <= ?
+		ORDER BY rodada DESC, id DESC LIMIT 1`,
+		projeto, ref, ciclo, rodada).Scan(&espMod, &espFam, &obsMod, &obsFam)
+	if errExec == nil {
+		casaContrato := strings.EqualFold(strings.TrimSpace(execModelo), strings.TrimSpace(espMod)) &&
+			strings.EqualFold(strings.TrimSpace(execFamilia), strings.TrimSpace(espFam))
+		if !casaContrato && obsMod.Valid && obsFam.Valid && strings.TrimSpace(obsMod.String) != "" {
+			casaContrato = strings.EqualFold(strings.TrimSpace(execModelo), strings.TrimSpace(obsMod.String)) &&
+				strings.EqualFold(strings.TrimSpace(execFamilia), strings.TrimSpace(obsFam.String))
+		}
+		if !casaContrato {
+			// Verifica se há troca_executor comprovada e autorizada para este executor na mesma PR/ciclo.
+			rowsT, errT := tx.QueryContext(ctx, `SELECT escalada_tecnica_json FROM revisao_classe_decisao
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND escalada_tecnica_json IS NOT NULL`,
+				projeto, ref, ciclo, prURL)
+			if errT == nil {
+				for rowsT.Next() {
+					var raw string
+					if rowsT.Scan(&raw) == nil {
+						var e EscaladaTecnica
+						if json.Unmarshal([]byte(raw), &e) == nil && e.Modo == EstagioTrocaExecutor {
+							if strings.EqualFold(strings.TrimSpace(execModelo), strings.TrimSpace(e.NovoExecutorModelo)) &&
+								strings.EqualFold(strings.TrimSpace(execFamilia), strings.TrimSpace(e.NovoExecutorFamilia)) {
+								casaContrato = true
+								break
+							}
+						}
+					}
+				}
+				rowsT.Close()
+			}
+		}
+		if !casaContrato {
+			return conflito("executor_nao_autorizado_no_despacho",
+				fmt.Sprintf("executor declarado %q (%s) diverge do contrato de despacho autorizado %q (%s) para %s/%d ciclo %d", execModelo, execFamilia, espMod, espFam, projeto, ref, ciclo),
+				"use o par do contrato de despacho autorizado ou registre troca_executor autorizada")
+		}
+	} else if !semLinha(errExec) {
+		return errExec
+	}
+
+	var revEspMod, revEspFam string
+	var revObsMod, revObsFam sql.NullString
+	errRev := tx.QueryRowContext(ctx, `SELECT esperado_modelo, esperado_familia, modelo_observado, familia_observada
+		FROM despacho_controle
+		WHERE projeto = ? AND ref = ? AND ciclo = ? AND papel = 'revisao' AND rodada = ?
+		ORDER BY id DESC LIMIT 1`,
+		projeto, ref, ciclo, rodada).Scan(&revEspMod, &revEspFam, &revObsMod, &revObsFam)
+	if errRev == nil {
+		casaRev := strings.EqualFold(strings.TrimSpace(revModelo), strings.TrimSpace(revEspMod)) &&
+			strings.EqualFold(strings.TrimSpace(revFamilia), strings.TrimSpace(revEspFam))
+		if !casaRev && revObsMod.Valid && revObsFam.Valid && strings.TrimSpace(revObsMod.String) != "" {
+			casaRev = strings.EqualFold(strings.TrimSpace(revModelo), strings.TrimSpace(revObsMod.String)) &&
+				strings.EqualFold(strings.TrimSpace(revFamilia), strings.TrimSpace(revObsFam.String))
+		}
+		if !casaRev {
+			return conflito("revisor_nao_autorizado_no_despacho",
+				fmt.Sprintf("revisor declarado %q (%s) diverge do contrato de revisão autorizado %q (%s) para %s/%d ciclo %d rodada %d", revModelo, revFamilia, revEspMod, revEspFam, projeto, ref, ciclo, rodada),
+				"use o revisor do contrato autorizado da rodada")
+		}
+	} else if !semLinha(errRev) {
+		return errRev
+	}
+	return nil
 }
 
 func validarFamiliasDistintas(executorFamilia, revisorFamilia string, familiasDelta []string) error {
@@ -360,6 +435,11 @@ func (s *Store) RegistrarRedesenhoTecnico(ctx context.Context, coord *Coordenado
 			}
 		}
 
+		// B6 (R4): confronta o par declarado contra os contratos de despacho autorizados na Store!
+		if errPar := validarParContraDespachoAutorizadoTx(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, p.PRURL, p.ExecutorModelo, p.ExecutorFamilia, p.RevisorModelo, p.RevisorFamilia); errPar != nil {
+			return errPar
+		}
+
 		// B6: confere famílias executoras reais do delta (histórico persistido em redesenhos/escaladas/despachos).
 		famsHist, errFam := coletarFamiliasExecutorasDeltaTx(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, p.PRURL)
 		if errFam != nil {
@@ -367,6 +447,63 @@ func (s *Store) RegistrarRedesenhoTecnico(ctx context.Context, coord *Coordenado
 		}
 		if errF := validarFamiliasDistintas(p.ExecutorFamilia, p.RevisorFamilia, append(append([]string{}, p.FamiliasDelta...), famsHist...)); errF != nil {
 			return errF
+		}
+
+		// B7 (R4): saída documentada para chegada tardia na mesma rodada (IncorporarTardia=true).
+		// Reutiliza o MESMO lote_redesenho_id existente da rodada sem criar segundo lote nem rodada fictícia,
+		// exigindo cobertura de TODAS as classes já no lote + todas as classes abertas em redesenho_tecnico.
+		var loteIncorporacao string
+		if p.IncorporarTardia {
+			var loteEx sql.NullString
+			errExLote := tx.QueryRowContext(ctx, `SELECT lote_redesenho_id FROM revisao_classe_decisao
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND rodada_redesenho = ?
+				LIMIT 1`, alvo.Projeto, alvo.Ref, ciclo, p.PRURL, p.Rodada).Scan(&loteEx)
+			if semLinha(errExLote) || !loteEx.Valid || strings.TrimSpace(loteEx.String) == "" {
+				return conflito("lote_redesenho_inexistente_na_rodada",
+					fmt.Sprintf("não existe redesenho técnico prévio na rodada %d da PR %s para incorporar classe tardia", p.Rodada, p.PRURL),
+					"registre o redesenho técnico normal sem --incorporar-tardia")
+			}
+			if errExLote != nil {
+				return errExLote
+			}
+			loteIncorporacao = loteEx.String
+			rowsExCl, errExCl := tx.QueryContext(ctx, `SELECT classe_causa FROM revisao_classe_decisao
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND lote_redesenho_id = ?
+				ORDER BY classe_causa`, alvo.Projeto, alvo.Ref, ciclo, p.PRURL, loteIncorporacao)
+			if errExCl != nil {
+				return errExCl
+			}
+			setPed := map[string]bool{}
+			for _, cl := range p.Classes {
+				setPed[cl] = true
+			}
+			var faltEx []string
+			for rowsExCl.Next() {
+				var cl string
+				if errS := rowsExCl.Scan(&cl); errS != nil {
+					rowsExCl.Close()
+					return errS
+				}
+				if !setPed[cl] {
+					faltEx = append(faltEx, cl)
+				}
+			}
+			rowsExCl.Close()
+			if errExCl := rowsExCl.Err(); errExCl != nil {
+				return errExCl
+			}
+			if len(faltEx) > 0 {
+				return conflito("conjunto_redesenho_incompleto",
+					fmt.Sprintf("incorporação tardia no lote %s precisa manter todas as classes já incluídas (faltando: %s)", loteIncorporacao, strings.Join(faltEx, ", ")),
+					"informe todas as classes do lote existente junto com as classes tardias")
+			}
+			p.LoteID = loteIncorporacao
+			out.LoteID = loteIncorporacao
+			pb, errM := json.Marshal(p)
+			if errM != nil {
+				return errM
+			}
+			payloadStr = string(pb)
 		}
 
 		// Valida todos os episódios e confere a rodada observada antes de gravar qualquer alteração (tudo ou nada).
@@ -402,7 +539,8 @@ func (s *Store) RegistrarRedesenhoTecnico(ctx context.Context, coord *Coordenado
 				continue
 			}
 			todosReplay = false
-			if d.Estagio != EstagioRedesenhoTecnico {
+			jaNoMesmoLote := p.IncorporarTardia && d.Estagio == EstagioRedesenhoRegistrado && d.LoteRedesenhoID != nil && *d.LoteRedesenhoID == loteIncorporacao
+			if d.Estagio != EstagioRedesenhoTecnico && !jaNoMesmoLote {
 				return conflito("estagio_incompativel", fmt.Sprintf("episódio %s (classe %q) está em estágio %q e não aceita registro de redesenho técnico", d.EscaladaCodigo, cl, d.Estagio), "")
 			}
 			var maxRod int
@@ -424,17 +562,19 @@ func (s *Store) RegistrarRedesenhoTecnico(ctx context.Context, coord *Coordenado
 		}
 
 		// B7: no máximo UMA transição efetiva de redesenho técnico por (projeto, ref, ciclo, pr_url, rodada).
-		// Chegada incremental de classe B após redesenho de A na mesma rodada é barrada!
-		var loteExistente sql.NullString
-		errJa := tx.QueryRowContext(ctx, `SELECT lote_redesenho_id FROM revisao_classe_decisao
-			WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND rodada_redesenho = ?
-			LIMIT 1`, alvo.Projeto, alvo.Ref, ciclo, p.PRURL, p.Rodada).Scan(&loteExistente)
-		if errJa == nil {
-			return conflito("transicao_tecnica_ja_registrada_na_rodada",
-				fmt.Sprintf("já existe redesenho técnico registrado na rodada %d da PR %s (lote %s); apenas uma transição técnica efetiva é permitida por rodada", p.Rodada, p.PRURL, loteExistente.String),
-				"feche toda a triagem da rodada antes do redesenho único ou aguarde a próxima rodada")
-		} else if !semLinha(errJa) {
-			return errJa
+		// Chegada incremental sem IncorporarTardia é barrada; com IncorporarTardia consolida no MESMO lote!
+		if !p.IncorporarTardia {
+			var loteExistente sql.NullString
+			errJa := tx.QueryRowContext(ctx, `SELECT lote_redesenho_id FROM revisao_classe_decisao
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND rodada_redesenho = ?
+				LIMIT 1`, alvo.Projeto, alvo.Ref, ciclo, p.PRURL, p.Rodada).Scan(&loteExistente)
+			if errJa == nil {
+				return conflito("transicao_tecnica_ja_registrada_na_rodada",
+					fmt.Sprintf("já existe redesenho técnico registrado na rodada %d da PR %s (lote %s); apenas uma transição técnica efetiva é permitida por rodada", p.Rodada, p.PRURL, loteExistente.String),
+					"feche a triagem completa antes do redesenho único ou use --incorporar-tardia com todas as classes para consolidar no mesmo lote")
+			} else if !semLinha(errJa) {
+				return errJa
+			}
 		}
 
 		agora := s.agora()

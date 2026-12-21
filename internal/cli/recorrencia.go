@@ -190,7 +190,8 @@ func (a *App) usClasseRedesenhoCmd() *cobra.Command {
 	var ciclo, rodada int
 	var prURL, loteID, causa, regra, mudanca, evidencias, validos, invalidos, regressoes string
 	var execMod, execFam, revMod, revFam string
-	var classes, familiasDelta []string
+	var classes, classesEsperadas, familiasDelta []string
+	var incorporarTardia bool
 	cmd := &cobra.Command{
 		Use:   "classe-redesenho <ref>",
 		Short: "Registra redesenho técnico conjunto para classes recorrentes da mesma PR",
@@ -204,6 +205,8 @@ func (a *App) usClasseRedesenhoCmd() *cobra.Command {
 				Rodada:             rodada,
 				PRURL:              prURL,
 				Classes:            classes,
+				ClassesEsperadas:   classesEsperadas,
+				IncorporarTardia:   incorporarTardia,
 				LoteID:             loteID,
 				Causa:              causa,
 				RegraComportamento: regra,
@@ -235,6 +238,8 @@ func (a *App) usClasseRedesenhoCmd() *cobra.Command {
 	cmd.Flags().IntVar(&rodada, "rodada", 0, "rodada do redesenho (obrigatório)")
 	cmd.Flags().StringVar(&prURL, "pr", "", "URL completa da PR ou MR (obrigatória)")
 	cmd.Flags().StringSliceVar(&classes, "classe", nil, "classes técnicas incluídas no redesenho (repetível)")
+	cmd.Flags().StringSliceVar(&classesEsperadas, "classes-esperadas", nil, "conjunto fechado esperado da triagem da rodada (repetível)")
+	cmd.Flags().BoolVar(&incorporarTardia, "incorporar-tardia", false, "incorpora classe técnica tardia da mesma rodada no mesmo lote de redesenho existente")
 	cmd.Flags().StringVar(&loteID, "lote-id", "", "identificador idempotente do redesenho")
 	cmd.Flags().StringVar(&causa, "causa", "", "causa raiz")
 	cmd.Flags().StringVar(&regra, "regra", "", "regra de comportamento / invariante")
@@ -254,7 +259,7 @@ func (a *App) usClasseRedesenhoCmd() *cobra.Command {
 func (a *App) usClasseEscalarCmd() *cobra.Command {
 	var ciclo, rodada int
 	var prURL, modo, resultado, novoMod, novoFam, revFam, impedimento, responsavel, proximaAcao string
-	var classes, familiasDelta []string
+	var classes, classesEsperadas, familiasDelta []string
 	cmd := &cobra.Command{
 		Use:   "classe-escalar <ref>",
 		Short: "Registra análise independente, troca autorizada de executor ou impedimento técnico",
@@ -268,6 +273,7 @@ func (a *App) usClasseEscalarCmd() *cobra.Command {
 				Rodada:              rodada,
 				PRURL:               prURL,
 				Classes:             classes,
+				ClassesEsperadas:    classesEsperadas,
 				Modo:                modo,
 				ResultadoAnalise:    resultado,
 				NovoExecutorModelo:  novoMod,
@@ -295,6 +301,7 @@ func (a *App) usClasseEscalarCmd() *cobra.Command {
 	cmd.Flags().IntVar(&rodada, "rodada", 0, "rodada da intervenção (obrigatório)")
 	cmd.Flags().StringVar(&prURL, "pr", "", "URL completa da PR ou MR (obrigatória)")
 	cmd.Flags().StringSliceVar(&classes, "classe", nil, "classes técnicas afetadas (repetível)")
+	cmd.Flags().StringSliceVar(&classesEsperadas, "classes-esperadas", nil, "conjunto fechado esperado da triagem da rodada (repetível)")
 	cmd.Flags().StringVar(&modo, "modo", "", "analise_independente, troca_executor ou impedido")
 	cmd.Flags().StringVar(&resultado, "resultado-analise", "", "resultado comprovado da análise técnica independente")
 	cmd.Flags().StringVar(&novoMod, "novo-executor-modelo", "", "modelo do novo executor autorizado")

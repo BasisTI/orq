@@ -581,6 +581,13 @@ func TestC5C6ReconciliacaoSeletivaLegadas147(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Simula proveniência real pré-v16 (migrada pela 0030: origem_legada = TRUE).
+	if err := s.escrever(ctx, func(tx *tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE revisao_classe_decisao SET origem_legada = TRUE WHERE projeto = ? AND ref = ?`, us.Projeto, us.Ref)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	// Pessoa responde P6 pela web/chat -> P6 JAMAIS pode ser reconciliada/encerrada!
 	if _, err := s.ResponderPendencia(ctx, &coord, refs.Pend{US: us, Numero: pends[5].Numero}, Resposta{Opcao: intPtr(1), Por: "cedric"}); err != nil {
@@ -1181,4 +1188,243 @@ func TestR3MatrizCompletaNoveClasses(t *testing.T) {
 	if err != nil || !pB8Depois.Aberta {
 		t.Fatalf("B8: escolha humana v16 deve permanecer aberta após recusa: %+v (%v)", pB8Depois, err)
 	}
+}
+
+// TestR4MatrizSeteClassesRedesenho cobre integralmente as 7 classes do redesenho conjunto R4:
+// P2/B8 (natureza omitida na R3 após R1/R2 humanas NÃO vira legada),
+// P3/B6 (vínculo ao contrato de despacho autorizado em despacho_controle),
+// P6/B7 (chegada tardia na mesma rodada consolidada no mesmo lote via IncorporarTardia sem impasse),
+// P4/B2 (confirmação sem reserva recusada sem avançar item),
+// P7/B5 (consumo sem versão e chave futura recusados sem suprimir v2),
+// P5/S4 (disputa exclusiva daemon vs espera na mesma reserva e após incerta).
+func TestR4MatrizSeteClassesRedesenho(t *testing.T) {
+	// --- P2/B8: humana em R1 e R2 + omissão na R3 NÃO é reconciliável como legada ---
+	t.Run("P2_B8_omissao_r3_apos_humanas", func(t *testing.T) {
+		s, ctx, coord, _, us := prepararAmbienteRetomada(t, 161)
+		pr := "https://github.com/BasisTI/orq/pull/301"
+		var esc string
+		for r := 1; r <= 3; r++ {
+			nat := NaturezaRecorrenciaHumana
+			if r == 3 {
+				nat = "" // omissão na 3ª rodada
+			}
+			res, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
+				Rodada: r, PRURL: pr, ClasseCausa: "escopo_r4", Severidade: "bloqueante", Variante: fmt.Sprintf("v%d", r),
+				Natureza: nat,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r == 3 {
+				esc = res.Avaliacao.DecisaoUnica.EscaladaCodigo
+				if res.Avaliacao.DecisaoUnica.OrigemLegada {
+					t.Fatal("B8/R4: episódio novo criado em v16 jamais pode receber origem_legada=true")
+				}
+			}
+		}
+		reg, err := s.RegistrarPendencia(ctx, NovaPendencia{
+			US: us, Tipo: "decisao", Titulo: "Humana (" + esc + ")", Autor: "coord",
+			Detalhe: pr + " " + esc + " escopo_r4", Opcoes: opcoesEpisodio("escopo_r4"), Slug: "humana-r4",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarDecisaoClasse(ctx, &coord, us, DecisaoClasse{
+			PRURL: pr, ClasseCausa: "escopo_r4", EscaladaCodigo: &esc, PendenciaChave: &reg.Pendencia.Chave,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ReconciliarClassesTecnicas(ctx, &coord, us, PedidoReconciliacaoTecnica{
+			OpID: "reconc-r4-humana", Rodada: 3, PRURL: pr, Motivo: "tentativa indevida",
+			Itens: []ItemReconciliacao{{EscaladaCodigo: esc, PendenciaChave: reg.Pendencia.Chave, RespostaVersaoEsperada: 0}},
+		}); err == nil || output.AsError(err).Code != "decisao_humana_genuina" {
+			t.Fatalf("B8/R4: esperava decisao_humana_genuina, veio %v", err)
+		}
+		p, err := s.VerPendencia(ctx, &coord, refs.Pend{US: us, Numero: reg.Pendencia.Numero})
+		if err != nil || !p.Aberta {
+			t.Fatalf("B8/R4: pendência humana deve permanecer aberta: %+v (%v)", p, err)
+		}
+	})
+
+	// --- P3/B6: despacho autorizado claude-sonnet-4 barra redesenho declarando gemini sem troca ---
+	t.Run("P3_B6_vinculo_despacho_autorizado", func(t *testing.T) {
+		s, ctx, coord, _, us := prepararAmbienteRetomada(t, 162)
+		pr := "https://github.com/BasisTI/orq/pull/302"
+		resCap, err := s.ReservarCapacidade(ctx, &coord, PedidoReserva{ChaveIdempotente: "res-b6-r4", OndaID: 1, US: &us, Classe: ClasseExecutor, Papel: "implementacao"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarDespacho(ctx, &coord, resCap.ID, ContratoDespacho{
+			VersaoContrato: "1.0", Politica: "separacao-familias-v1", HashPolitica: "sha256:abc",
+			Status: "selecionado", Acao: "selecionar", Onda: "1", Projeto: us.Projeto, US: us.Chave(),
+			Papel: "implementacao", Rodada: 3,
+			EscopoAutorizacao: &EscopoAutorizacao{Escopo: "mr-pronta"},
+			Escolhido:         &ModeloContrato{Alias: "claude-impl", Harness: "claude", Modelo: "claude-sonnet-4", Familia: "claude"},
+		}, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 3}); err != nil {
+			t.Fatal(err)
+		}
+		for r := 1; r <= 3; r++ {
+			if _, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
+				Rodada: r, PRURL: pr, ClasseCausa: "cls_b6", Severidade: "bloqueante", Variante: fmt.Sprintf("v%d", r),
+				Natureza: NaturezaRecorrenciaTecnica,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Declarar gemini sem troca comprovada quando despacho autorizou claude -> RECUSADO!
+		if _, err := s.RegistrarRedesenhoTecnico(ctx, &coord, us, RedesenhoTecnico{
+			Rodada: 3, PRURL: pr, Classes: []string{"cls_b6"},
+			Causa: "c", RegraComportamento: "r", MudancaProposta: "m", Evidencias: "e",
+			ControlesValidos: "v", ControlesInvalidos: "i", Regressoes: "reg",
+			ExecutorModelo: "gemini-4-neon-medium", ExecutorFamilia: "gemini",
+			RevisorModelo: "gpt-6.3-astra", RevisorFamilia: "gpt",
+		}); err == nil || output.AsError(err).Code != "executor_nao_autorizado_no_despacho" {
+			t.Fatalf("B6/R4: esperava executor_nao_autorizado_no_despacho, veio %v", err)
+		}
+		// Declarar o par autorizado (claude-sonnet-4 + gpt-6.3-astra) -> ACEITO!
+		if _, err := s.RegistrarRedesenhoTecnico(ctx, &coord, us, RedesenhoTecnico{
+			Rodada: 3, PRURL: pr, Classes: []string{"cls_b6"},
+			Causa: "c", RegraComportamento: "r", MudancaProposta: "m", Evidencias: "e",
+			ControlesValidos: "v", ControlesInvalidos: "i", Regressoes: "reg",
+			ExecutorModelo: "claude-sonnet-4", ExecutorFamilia: "claude",
+			RevisorModelo: "gpt-6.3-astra", RevisorFamilia: "gpt",
+		}); err != nil {
+			t.Fatalf("B6/R4: par autorizado deveria passar: %v", err)
+		}
+	})
+
+	// --- P6/B7: chegada tardia de B após A na mesma R3 consolidada no MESMO lote sem impasse ---
+	t.Run("P6_B7_entrega_tardia_sem_impasse", func(t *testing.T) {
+		s, ctx, coord, _, us := prepararAmbienteRetomada(t, 163)
+		pr := "https://github.com/BasisTI/orq/pull/303"
+		for r := 1; r <= 3; r++ {
+			if _, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
+				Rodada: r, PRURL: pr, ClasseCausa: "caso_a", Severidade: "bloqueante", Variante: fmt.Sprintf("a%d", r),
+				Natureza: NaturezaRecorrenciaTecnica,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		red1, err := s.RegistrarRedesenhoTecnico(ctx, &coord, us, RedesenhoTecnico{
+			Rodada: 3, PRURL: pr, Classes: []string{"caso_a"}, ClassesEsperadas: []string{"caso_a"},
+			Causa: "cA", RegraComportamento: "rA", MudancaProposta: "mA", Evidencias: "eA",
+			ControlesValidos: "vA", ControlesInvalidos: "iA", Regressoes: "regA",
+			ExecutorModelo: "gemini-4-neon-medium", ExecutorFamilia: "gemini",
+			RevisorModelo: "gpt-6.3-astra", RevisorFamilia: "gpt",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// B chega tardiamente na mesma R3!
+		for r := 1; r <= 3; r++ {
+			if _, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
+				Rodada: r, PRURL: pr, ClasseCausa: "caso_b", Severidade: "bloqueante", Variante: fmt.Sprintf("b%d", r),
+				Natureza: NaturezaRecorrenciaTecnica,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Segundo redesenho isolado [caso_b] sem IncorporarTardia continua barrado!
+		if _, err := s.RegistrarRedesenhoTecnico(ctx, &coord, us, RedesenhoTecnico{
+			Rodada: 3, PRURL: pr, Classes: []string{"caso_b"},
+			Causa: "cB", RegraComportamento: "rB", MudancaProposta: "mB", Evidencias: "eB",
+			ControlesValidos: "vB", ControlesInvalidos: "iB", Regressoes: "regB",
+			ExecutorModelo: "gemini-4-neon-medium", ExecutorFamilia: "gemini",
+			RevisorModelo: "gpt-6.3-astra", RevisorFamilia: "gpt",
+		}); err == nil || output.AsError(err).Code != "transicao_tecnica_ja_registrada_na_rodada" {
+			t.Fatalf("B7/R4: segundo lote isolado deveria falhar, veio %v", err)
+		}
+		// IncorporarTardia=true com conjunto completo [caso_a, caso_b] consolida no MESMO LoteID!
+		redInc, err := s.RegistrarRedesenhoTecnico(ctx, &coord, us, RedesenhoTecnico{
+			Rodada: 3, PRURL: pr, Classes: []string{"caso_a", "caso_b"}, ClassesEsperadas: []string{"caso_a", "caso_b"},
+			IncorporarTardia: true,
+			Causa:            "cAB", RegraComportamento: "rAB", MudancaProposta: "mAB", Evidencias: "eAB",
+			ControlesValidos: "vAB", ControlesInvalidos: "iAB", Regressoes: "regAB",
+			ExecutorModelo: "gemini-4-neon-medium", ExecutorFamilia: "gemini",
+			RevisorModelo: "gpt-6.3-astra", RevisorFamilia: "gpt",
+		})
+		if err != nil || redInc.Replay || redInc.LoteID != red1.LoteID || len(redInc.Episodios) != 2 {
+			t.Fatalf("B7/R4: incorporação tardia deveria consolidar no mesmo lote %s: %+v (%v)", red1.LoteID, redInc, err)
+		}
+		// Replay idêntico da incorporação devolve Replay=true!
+		redRep, err := s.RegistrarRedesenhoTecnico(ctx, &coord, us, RedesenhoTecnico{
+			Rodada: 3, PRURL: pr, Classes: []string{"caso_a", "caso_b"}, ClassesEsperadas: []string{"caso_a", "caso_b"},
+			IncorporarTardia: true,
+			Causa:            "cAB", RegraComportamento: "rAB", MudancaProposta: "mAB", Evidencias: "eAB",
+			ControlesValidos: "vAB", ControlesInvalidos: "iAB", Regressoes: "regAB",
+			ExecutorModelo: "gemini-4-neon-medium", ExecutorFamilia: "gemini",
+			RevisorModelo: "gpt-6.3-astra", RevisorFamilia: "gpt",
+		})
+		if err != nil || !redRep.Replay || redRep.LoteID != red1.LoteID {
+			t.Fatalf("B7/R4: replay da incorporação deveria retornar Replay=true no mesmo lote: %+v (%v)", redRep, err)
+		}
+	})
+
+	// --- P4/B2 + P7/B5 + P5/S4: confirmação sem reserva, chave futura, disputa daemon vs espera ---
+	t.Run("P4_P5_P7_avisos_reserva_versao_e_disputa", func(t *testing.T) {
+		s, ctx, coord, _, us := prepararAmbienteRetomada(t, 164)
+		reg, err := s.RegistrarPendencia(ctx, NovaPendencia{
+			US: us, Tipo: "decisao", Titulo: "Lote R4", Autor: "coord", Detalhe: "det", Slug: "lote-r4-av",
+			Lote:  &LotePendencia{PRURL: "https://github.com/BasisTI/orq/pull/304", Ciclo: 1, Rodada: 1},
+			Itens: []NovoItemPendencia{{Codigo: "a", Titulo: "A", Efeito: "e", Recomendacao: "r", Opcoes: opcoesEpisodio("a")}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pRef := refs.Pend{US: us, Numero: reg.Pendencia.Numero}
+		p1, err := s.ResponderItensPendencia(ctx, &coord, pRef, PedidoRespostaItens{
+			Por: "cedric", Itens: []RespostaItem{{Codigo: "a", Opcao: intPtr(1)}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chA1 := ChaveAvisoEntrega{
+			Chave:       ChaveDuravelAviso(Aviso{Tipo: AvisoResposta, Pendencia: p1, Coordenador: p1.Coordenador}),
+			OndaID:      p1.OndaID,
+			Projeto:     us.Projeto,
+			Ref:         us.Ref,
+			Coordenador: p1.Coordenador,
+			TipoEfeito:  TipoEfeitoRespostaItem,
+			Referencia:  p1.Chave,
+			Versao:      p1.RespostaVersao,
+			TipoAviso:   AvisoResposta,
+			PendNumero:  p1.Numero,
+			ItensVersao: map[string]int{"a": 1},
+		}
+		// P4/B2: confirmar SEM reserva prévia falha com reserva_inexistente e NÃO avança avisada_versao!
+		if err := s.ConfirmarEntregaAvisos(ctx, "daemon-B", []ChaveAvisoEntrega{chA1}, StatusAvisoEntregue, ""); err == nil || output.AsError(err).Code != "reserva_inexistente" {
+			t.Fatalf("B2/R4: confirmação sem reserva deveria falhar com reserva_inexistente, veio %v", err)
+		}
+		pCheck, _ := s.VerPendencia(ctx, &coord, pRef)
+		if pCheck.Itens[0].AvisadaVersao != 0 {
+			t.Fatalf("B2/R4: confirmação sem reserva avançou avisada_versao=%d", pCheck.Itens[0].AvisadaVersao)
+		}
+		// P7/B5: consumir versão futura a=2 estando em v1 falha com versao_inexistente!
+		chFutura := chA1
+		chFutura.Chave = "aviso:" + p1.Coordenador + ":resposta_item:" + p1.Chave + ":a:v2"
+		chFutura.ItensVersao = map[string]int{"a": 2}
+		if err := s.ConsumirAviso(ctx, chFutura, "espera"); err == nil || output.AsError(err).Code != "versao_inexistente" {
+			t.Fatalf("B5/R4: chave futura a=2 em v1 deveria falhar com versao_inexistente, veio %v", err)
+		}
+		// P7/B5: consumir resposta de lote SEM ItensVersao falha com uso!
+		chSemVer := chA1
+		chSemVer.ItensVersao = nil
+		if err := s.ConsumirAviso(ctx, chSemVer, "espera"); err == nil || output.AsError(err).Code != "uso" {
+			t.Fatalf("B5/R4: consumo sem versão deveria falhar com uso, veio %v", err)
+		}
+		// P5/S4: daemon-1 reserva A:v1 -> espera tenta consumir A:v1 -> recusado com aviso_reservado_em_curso!
+		if res, err := s.ReservarAvisos(ctx, "daemon-1", []ChaveAvisoEntrega{chA1}); err != nil || len(res) != 1 {
+			t.Fatalf("S4/R4 reserva: %v", err)
+		}
+		if err := s.ConsumirAviso(ctx, chA1, "espera"); err == nil || output.AsError(err).Code != "aviso_reservado_em_curso" {
+			t.Fatalf("S4/R4: espera não pode roubar reserva ativa do daemon (esperava aviso_reservado_em_curso, veio %v)", err)
+		}
+		// daemon-1 conclui entrega -> espera tenta novamente -> recusado com aviso_ja_reivindicado!
+		if err := s.ConfirmarEntregaAvisos(ctx, "daemon-1", []ChaveAvisoEntrega{chA1}, StatusAvisoEntregue, ""); err != nil {
+			t.Fatalf("S4/R4 confirmar entrega: %v", err)
+		}
+		if err := s.ConsumirAviso(ctx, chA1, "espera"); err == nil || output.AsError(err).Code != "aviso_ja_reivindicado" {
+			t.Fatalf("S4/R4: espera não pode reivindicar aviso já entregue (esperava aviso_ja_reivindicado, veio %v)", err)
+		}
+	})
 }
