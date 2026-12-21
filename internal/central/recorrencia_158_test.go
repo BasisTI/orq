@@ -1264,13 +1264,19 @@ func TestR4MatrizSeteClassesRedesenho(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.RegistrarDespacho(ctx, &coord, resCap.ID, ContratoDespacho{
+		cR3Impl := ContratoDespacho{
 			VersaoContrato: "1.0", Politica: "separacao-familias-v1", HashPolitica: "sha256:abc",
 			Status: "selecionado", Acao: "selecionar", Onda: "1", Projeto: us.Projeto, US: us.Chave(),
 			Papel: "implementacao", Rodada: 3,
 			EscopoAutorizacao: &EscopoAutorizacao{Escopo: "mr-pronta"},
 			Escolhido:         &ModeloContrato{Alias: "claude-impl", Harness: "claude", Modelo: "claude-sonnet-4", Familia: "claude"},
-		}, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 3}); err != nil {
+		}
+		if _, err := s.RegistrarDespacho(ctx, &coord, resCap.ID, cR3Impl, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 3}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarConferenciaDespacho(ctx, &coord, resCap.ID, cR3Impl, IdentidadeObservada{
+			PaneID: "wA:p9", Harness: "claude", Modelo: "claude-sonnet-4", Familia: "claude",
+		}); err != nil {
 			t.Fatal(err)
 		}
 		for r := 1; r <= 3; r++ {
@@ -1560,13 +1566,19 @@ func TestR5MatrizSeteVariantes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.RegistrarDespacho(ctx, &coord, resCap.ID, ContratoDespacho{
+		cR3Impl := ContratoDespacho{
 			VersaoContrato: "1.0", Politica: "separacao-familias-v1", HashPolitica: "sha256:abc",
 			Status: "selecionado", Acao: "selecionar", Onda: "1", Projeto: us.Projeto, US: us.Chave(),
 			Papel: "implementacao", Rodada: 3,
 			EscopoAutorizacao: &EscopoAutorizacao{Escopo: "mr-pronta"},
 			Escolhido:         &ModeloContrato{Alias: "claude-impl", Harness: "claude", Modelo: "claude-sonnet-4", Familia: "claude"},
-		}, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 3}); err != nil {
+		}
+		if _, err := s.RegistrarDespacho(ctx, &coord, resCap.ID, cR3Impl, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 3}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarConferenciaDespacho(ctx, &coord, resCap.ID, cR3Impl, IdentidadeObservada{
+			PaneID: "wA:p9", Harness: "claude", Modelo: "claude-sonnet-4", Familia: "claude",
+		}); err != nil {
 			t.Fatal(err)
 		}
 		for r := 1; r <= 3; r++ {
@@ -1610,13 +1622,19 @@ func TestR5MatrizSeteVariantes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.RegistrarDespacho(ctx, &coord, resCap2.ID, ContratoDespacho{
+		cR4P3 := ContratoDespacho{
 			VersaoContrato: "1.0", Politica: "separacao-familias-v1", HashPolitica: "sha256:abc",
 			Status: "selecionado", Acao: "selecionar", Onda: "1", Projeto: us.Projeto, US: us.Chave(),
 			Papel: "implementacao", Rodada: 4,
 			EscopoAutorizacao: &EscopoAutorizacao{Escopo: "mr-pronta"},
 			Escolhido:         &ModeloContrato{Alias: "implementacao-padrao", Harness: "agy", Modelo: "gemini-4-neon-medium", Familia: "gemini"},
-		}, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 4}); err != nil {
+		}
+		if _, err := s.RegistrarDespacho(ctx, &coord, resCap2.ID, cR4P3, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 4}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarConferenciaDespacho(ctx, &coord, resCap2.ID, cR4P3, IdentidadeObservada{
+			PaneID: "wA:p9", Harness: "agy", Modelo: "gemini-4-neon-medium", Familia: "gemini",
+		}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := s.RegistrarEscaladaTecnica(ctx, &coord, us, EscaladaTecnica{
@@ -1839,13 +1857,19 @@ func TestR6MatrizQuatroClasses(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.RegistrarDespacho(ctx, &coord, resR3.ID, ContratoDespacho{
+		cR3R6 := ContratoDespacho{
 			VersaoContrato: "1.0", Politica: "separacao-familias-v1", HashPolitica: "sha256:abc",
 			Status: "selecionado", Acao: "selecionar", Onda: "1", Projeto: us.Projeto, US: us.Chave(),
 			Papel: "implementacao", Rodada: 3,
 			EscopoAutorizacao: &EscopoAutorizacao{Escopo: "mr-pronta"},
 			Escolhido:         &ModeloContrato{Alias: "claude-impl", Harness: "claude", Modelo: "claude-sonnet-4", Familia: "claude"},
-		}, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 3}); err != nil {
+		}
+		if _, err := s.RegistrarDespacho(ctx, &coord, resR3.ID, cR3R6, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 3}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarConferenciaDespacho(ctx, &coord, resR3.ID, cR3R6, IdentidadeObservada{
+			PaneID: "wA:p9", Harness: "claude", Modelo: "claude-sonnet-4", Familia: "claude",
+		}); err != nil {
 			t.Fatal(err)
 		}
 		for r := 1; r <= 3; r++ {
@@ -1880,13 +1904,19 @@ func TestR6MatrizQuatroClasses(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.RegistrarDespacho(ctx, &coord, resR4.ID, ContratoDespacho{
+		cR4R6 := ContratoDespacho{
 			VersaoContrato: "1.0", Politica: "separacao-familias-v1", HashPolitica: "sha256:abc",
 			Status: "selecionado", Acao: "selecionar", Onda: "1", Projeto: us.Projeto, US: us.Chave(),
 			Papel: "implementacao", Rodada: 4,
 			EscopoAutorizacao: &EscopoAutorizacao{Escopo: "mr-pronta"},
 			Escolhido:         &ModeloContrato{Alias: "implementacao-padrao", Harness: "agy", Modelo: "gemini-4-neon-medium", Familia: "gemini"},
-		}, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 4}); err != nil {
+		}
+		if _, err := s.RegistrarDespacho(ctx, &coord, resR4.ID, cR4R6, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 4}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarConferenciaDespacho(ctx, &coord, resR4.ID, cR4R6, IdentidadeObservada{
+			PaneID: "wA:p9", Harness: "agy", Modelo: "gemini-4-neon-medium", Familia: "gemini",
+		}); err != nil {
 			t.Fatal(err)
 		}
 		// Solicitar troca para o próprio Claude da R3 (contrato substituído!) -> RECUSADO sem gastar tentativa!
@@ -2043,7 +2073,13 @@ func TestR7P8TrocaComDivergenciaERecuperacao(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.RegistrarDespacho(ctx, &coord, resR3.ID, contratoImpl(us, 3, "claude-impl", "claude", "claude-sonnet-4", "claude"), AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 3}); err != nil {
+		cR3 := contratoImpl(us, 3, "claude-impl", "claude", "claude-sonnet-4", "claude")
+		if _, err := s.RegistrarDespacho(ctx, &coord, resR3.ID, cR3, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 3}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarConferenciaDespacho(ctx, &coord, resR3.ID, cR3, IdentidadeObservada{
+			PaneID: "wA:p9", Harness: "claude", Modelo: "claude-sonnet-4", Familia: "claude",
+		}); err != nil {
 			t.Fatal(err)
 		}
 		for r := 1; r <= 3; r++ {
@@ -2148,7 +2184,13 @@ func TestR7P8TrocaComDivergenciaERecuperacao(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.RegistrarDespacho(ctx, &coord, resR3.ID, contratoImpl(us, 3, "claude-impl", "claude", "claude-sonnet-4", "claude"), AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 3}); err != nil {
+		cR3 := contratoImpl(us, 3, "claude-impl", "claude", "claude-sonnet-4", "claude")
+		if _, err := s.RegistrarDespacho(ctx, &coord, resR3.ID, cR3, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 3}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarConferenciaDespacho(ctx, &coord, resR3.ID, cR3, IdentidadeObservada{
+			PaneID: "wA:p9", Harness: "claude", Modelo: "claude-sonnet-4", Familia: "claude",
+		}); err != nil {
 			t.Fatal(err)
 		}
 		for _, cl := range []string{"cls_a", "cls_b"} {
@@ -2256,7 +2298,13 @@ func TestR7P8TrocaComDivergenciaERecuperacao(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.RegistrarDespacho(ctx, &coord, resR3.ID, contratoImpl(us, 3, "claude-impl", "claude", "claude-sonnet-4", "claude"), AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 3}); err != nil {
+		cR3 := contratoImpl(us, 3, "claude-impl", "claude", "claude-sonnet-4", "claude")
+		if _, err := s.RegistrarDespacho(ctx, &coord, resR3.ID, cR3, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 3}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarConferenciaDespacho(ctx, &coord, resR3.ID, cR3, IdentidadeObservada{
+			PaneID: "wA:p9", Harness: "claude", Modelo: "claude-sonnet-4", Familia: "claude",
+		}); err != nil {
 			t.Fatal(err)
 		}
 		for r := 1; r <= 3; r++ {
@@ -2290,7 +2338,13 @@ func TestR7P8TrocaComDivergenciaERecuperacao(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.RegistrarDespacho(ctx, &coord, resR4.ID, contratoImpl(us, 4, "implementacao-padrao", "agy", "gemini-4-neon-medium", "gemini"), AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 4}); err != nil {
+		cR4Lib := contratoImpl(us, 4, "implementacao-padrao", "agy", "gemini-4-neon-medium", "gemini")
+		if _, err := s.RegistrarDespacho(ctx, &coord, resR4.ID, cR4Lib, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 4}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarConferenciaDespacho(ctx, &coord, resR4.ID, cR4Lib, IdentidadeObservada{
+			PaneID: "wA:p9", Harness: "agy", Modelo: "gemini-4-neon-medium", Familia: "gemini",
+		}); err != nil {
 			t.Fatal(err)
 		}
 		// Controle de troca substituída (Claude R3) e fictícia (modelo sem contrato): recusados sem gastar tentativa!
@@ -2323,6 +2377,217 @@ func TestR7P8TrocaComDivergenciaERecuperacao(t *testing.T) {
 		})
 		if err != nil || len(resOk) != 1 || resOk[0].TentativasPosRedesenho != 1 {
 			t.Fatalf("R7 TestQALiberado: contrato R4 sem divergência deveria continuar aceito: %+v (%v)", resOk, err)
+		}
+	})
+}
+
+// TestR8P8ConferenciaPendenteERecuperacaoSubstituto reproduz na fronteira da Store o único
+// bloqueante da R7 (troca antecipada durante conferência pendente da reserva ativa), comprovando:
+//   - recusa com conferencia_pendente preservando estagio=analise_pendente e tentativas=0 (item e lote);
+//   - após conferência negativa e substituição por outro modelo (claude-opus-5-5) confirmado em nova
+//     reserva, tanto o caminho com pedido antecipado quanto o controle sem pedido antecipado chegam
+//     à mesma troca legítima com 1 tentativa por classe;
+//   - confirmação do mesmo modelo na reserva ativa libera a troca e replay idêntico preserva 1 tentativa;
+//   - zero pendências humanas geradas pela recorrência técnica.
+func TestR8P8ConferenciaPendenteERecuperacaoSubstituto(t *testing.T) {
+	contratoImpl := func(us refs.US, rodada int, alias, harness, modelo, familia string) ContratoDespacho {
+		return ContratoDespacho{
+			VersaoContrato: "1.0", Politica: "separacao-familias-v1", HashPolitica: "sha256:abc",
+			Status: "selecionado", Acao: "selecionar", Onda: "1", Projeto: us.Projeto, US: us.Chave(),
+			Papel: "implementacao", Rodada: rodada,
+			EscopoAutorizacao: &EscopoAutorizacao{Escopo: "mr-pronta"},
+			Escolhido:         &ModeloContrato{Alias: alias, Harness: harness, Modelo: modelo, Familia: familia},
+		}
+	}
+
+	rodarPar := func(t *testing.T, usNum int, comPedidoAntecipado bool) {
+		s, ctx, coord, _, us := prepararAmbienteRetomada(t, usNum)
+		relogio := time.Now().UTC().Add(5 * time.Second)
+		s.Now = func() time.Time { return relogio }
+		pr := fmt.Sprintf("https://github.com/BasisTI/orq/pull/%d", 700+usNum)
+
+		// R3: Sonnet confirmado + redesenho de [a, b].
+		res1, err := s.ReservarCapacidade(ctx, &coord, PedidoReserva{ChaveIdempotente: "r8-res-1", OndaID: 1, US: &us, Classe: ClasseExecutor, Papel: "implementacao"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cR3 := contratoImpl(us, 3, "claude-impl", "claude", "claude-sonnet-5-0", "claude")
+		if _, err := s.RegistrarDespacho(ctx, &coord, res1.ID, cR3, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 3}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarConferenciaDespacho(ctx, &coord, res1.ID, cR3, IdentidadeObservada{
+			PaneID: "wA:p9", Harness: "claude", Modelo: "claude-sonnet-5-0", Familia: "claude",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, cl := range []string{"a", "b"} {
+			for r := 1; r <= 3; r++ {
+				if _, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
+					Rodada: r, PRURL: pr, ClasseCausa: cl, Severidade: "bloqueante", Variante: fmt.Sprintf("%s%d", cl, r),
+					Natureza: NaturezaRecorrenciaTecnica,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if _, err := s.RegistrarRedesenhoTecnico(ctx, &coord, us, RedesenhoTecnico{
+			Rodada: 3, PRURL: pr, Classes: []string{"a", "b"},
+			Causa: "c", RegraComportamento: "r", MudancaProposta: "m", Evidencias: "e",
+			ControlesValidos: "v", ControlesInvalidos: "i", Regressoes: "reg",
+			ExecutorModelo: "claude-sonnet-5-0", ExecutorFamilia: "claude",
+			RevisorModelo: "gpt-6.3-astra", RevisorFamilia: "gpt",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, cl := range []string{"a", "b"} {
+			if _, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
+				Rodada: 4, PRURL: pr, ClasseCausa: cl, Severidade: "bloqueante", Variante: cl + "4",
+				Natureza: NaturezaRecorrenciaTecnica,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Libera reserva 1 e abre reserva 2 para Gemini R4 (apenas validar, SEM conferir ainda!).
+		relogio = relogio.Add(2 * time.Second)
+		if _, err := s.LiberarReserva(ctx, &coord, PedidoLiberacao{ID: res1.ID, Geracao: res1.Geracao, Motivo: "troca", PaneVerificado: &PaneVerificado{PaneID: "wA:p9", Status: "done", VerificadoEm: s.agora(), Geracao: res1.Geracao}}); err != nil {
+			t.Fatal(err)
+		}
+		res2, err := s.ReservarCapacidade(ctx, &coord, PedidoReserva{ChaveIdempotente: "r8-res-2", OndaID: 1, US: &us, Classe: ClasseExecutor, Papel: "implementacao"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cR4Gem := contratoImpl(us, 4, "implementacao-padrao", "agy", "gemini-4-neon-medium", "gemini")
+		if _, err := s.RegistrarDespacho(ctx, &coord, res2.ID, cR4Gem, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 4}); err != nil {
+			t.Fatal(err)
+		}
+		if comPedidoAntecipado {
+			if _, err := s.RegistrarEscaladaTecnica(ctx, &coord, us, EscaladaTecnica{
+				Rodada: 4, PRURL: pr, Classes: []string{"a", "b"}, Modo: EstagioTrocaExecutor,
+				NovoExecutorModelo: "gemini-4-neon-medium", NovoExecutorFamilia: "gemini",
+				RevisorFamilia: "gpt", FamiliasDelta: []string{"claude"},
+				Responsavel: "coord", ProximaAcao: "trocar",
+			}); err == nil || output.AsError(err).Code != "conferencia_pendente" {
+				t.Fatalf("R8: troca antecipada antes de conferir deveria falhar com conferencia_pendente, veio %v", err)
+			}
+		}
+		// Estado preservado em analise_pendente com 0 tentativas em ambas as classes!
+		relP, err := s.ConsultarRecorrencia(ctx, &coord, FiltroRecorrencia{US: &us, PRURL: pr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range relP.Decisoes {
+			if d.Estagio != EstagioAnalisePendente || d.TentativasPosRedesenho != 0 {
+				t.Fatalf("R8: estado antes da conferência deveria ser analise_pendente/0, veio %+v", d)
+			}
+		}
+		// Conferência negativa na reserva 2 (gemini-3-pro).
+		if _, err := s.RegistrarConferenciaDespacho(ctx, &coord, res2.ID, cR4Gem, IdentidadeObservada{
+			PaneID: "wA:p9", Harness: "agy", Modelo: "gemini-3-pro", Familia: "gemini",
+		}); err == nil || output.AsError(err).Code != "divergencia_modelo" {
+			t.Fatalf("R8: conferência negativa deveria falhar com divergencia_modelo, veio %v", err)
+		}
+		// Libera reserva 2 divergente e registra substituto DIFERENTE (claude-opus-5-5) na reserva 3.
+		relogio = relogio.Add(2 * time.Second)
+		if _, err := s.LiberarReserva(ctx, &coord, PedidoLiberacao{ID: res2.ID, Geracao: res2.Geracao, Motivo: "divergencia", PaneVerificado: &PaneVerificado{PaneID: "wA:p9", Status: "done", VerificadoEm: s.agora(), Geracao: res2.Geracao}}); err != nil {
+			t.Fatal(err)
+		}
+		res3, err := s.ReservarCapacidade(ctx, &coord, PedidoReserva{ChaveIdempotente: "r8-res-3", OndaID: 1, US: &us, Classe: ClasseExecutor, Papel: "implementacao"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cR4Opus := contratoImpl(us, 4, "claude-opus", "claude", "claude-opus-5-5", "claude")
+		if _, err := s.RegistrarDespacho(ctx, &coord, res3.ID, cR4Opus, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 4}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarConferenciaDespacho(ctx, &coord, res3.ID, cR4Opus, IdentidadeObservada{
+			PaneID: "wA:p9", Harness: "claude", Modelo: "claude-opus-5-5", Familia: "claude",
+		}); err != nil {
+			t.Fatalf("R8: conferência positiva do substituto falhou: %v", err)
+		}
+		// Troca legítima para o substituto claude-opus-5-5 passa UMA vez com 1 tentativa por classe!
+		pedTroca := EscaladaTecnica{
+			Rodada: 4, PRURL: pr, Classes: []string{"a", "b"}, Modo: EstagioTrocaExecutor,
+			NovoExecutorModelo: "claude-opus-5-5", NovoExecutorFamilia: "claude",
+			RevisorFamilia: "gpt", FamiliasDelta: []string{"claude", "gemini"},
+			Responsavel: "coord", ProximaAcao: "trocar opus",
+		}
+		resTroca, err := s.RegistrarEscaladaTecnica(ctx, &coord, us, pedTroca)
+		if err != nil || len(resTroca) != 2 {
+			t.Fatalf("R8 (antecipado=%v): troca legítima para claude-opus-5-5 deveria passar: %+v (%v)", comPedidoAntecipado, resTroca, err)
+		}
+		for _, ep := range resTroca {
+			if ep.Estagio != EstagioTrocaExecutor || ep.TentativasPosRedesenho != 1 {
+				t.Fatalf("R8: esperava troca_executor/1, veio %+v", ep)
+			}
+		}
+		// Replay idêntico preserva 1 tentativa; repetir Gemini anterior é recusado com troca_sem_contrato_autorizado.
+		resReplay, err := s.RegistrarEscaladaTecnica(ctx, &coord, us, pedTroca)
+		if err != nil || len(resReplay) != 2 || resReplay[0].TentativasPosRedesenho != 1 || resReplay[1].TentativasPosRedesenho != 1 {
+			t.Fatalf("R8: replay idêntico deveria manter 1 tentativa: %+v (%v)", resReplay, err)
+		}
+		if _, err := s.RegistrarEscaladaTecnica(ctx, &coord, us, EscaladaTecnica{
+			Rodada: 4, PRURL: pr, Classes: []string{"a", "b"}, Modo: EstagioTrocaExecutor,
+			NovoExecutorModelo: "gemini-4-neon-medium", NovoExecutorFamilia: "gemini",
+			RevisorFamilia: "gpt", FamiliasDelta: []string{"claude"},
+			Responsavel: "coord", ProximaAcao: "trocar",
+		}); err == nil || output.AsError(err).Code != "troca_sem_contrato_autorizado" {
+			t.Fatalf("R8: repetir Gemini substituído deveria falhar com troca_sem_contrato_autorizado, veio %v", err)
+		}
+		pends, err := s.ListarPendencias(ctx, FiltroPendencias{Projeto: us.Projeto})
+		if err != nil || len(pends) != 0 {
+			t.Fatalf("R8: recorrência técnica não deveria criar pendência humana: len=%d err=%v", len(pends), err)
+		}
+	}
+
+	t.Run("com_pedido_antecipado_recupera_substituto_diferente", func(t *testing.T) {
+		rodarPar(t, 176, true)
+	})
+	t.Run("controle_sem_pedido_antecipado_mesmo_resultado", func(t *testing.T) {
+		rodarPar(t, 177, false)
+	})
+	t.Run("item_unico_confirmacao_mesmo_modelo_apos_recusa_pendente", func(t *testing.T) {
+		s, ctx, coord, _, us := prepararAmbienteRetomada(t, 178)
+		relogio := time.Now().UTC().Add(5 * time.Second)
+		s.Now = func() time.Time { return relogio }
+		pr := "https://github.com/BasisTI/orq/pull/878"
+
+		res1, _ := s.ReservarCapacidade(ctx, &coord, PedidoReserva{ChaveIdempotente: "r8-u1", OndaID: 1, US: &us, Classe: ClasseExecutor, Papel: "implementacao"})
+		cR3 := contratoImpl(us, 3, "claude-impl", "claude", "claude-sonnet-4", "claude")
+		_, _ = s.RegistrarDespacho(ctx, &coord, res1.ID, cR3, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 3})
+		_, _ = s.RegistrarConferenciaDespacho(ctx, &coord, res1.ID, cR3, IdentidadeObservada{PaneID: "wA:p9", Harness: "claude", Modelo: "claude-sonnet-4", Familia: "claude"})
+		for r := 1; r <= 3; r++ {
+			_, _ = s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{Rodada: r, PRURL: pr, ClasseCausa: "solo", Severidade: "bloqueante", Variante: fmt.Sprintf("v%d", r), Natureza: NaturezaRecorrenciaTecnica})
+		}
+		_, _ = s.RegistrarRedesenhoTecnico(ctx, &coord, us, RedesenhoTecnico{
+			Rodada: 3, PRURL: pr, Classes: []string{"solo"}, Causa: "c", RegraComportamento: "r", MudancaProposta: "m", Evidencias: "e",
+			ControlesValidos: "v", ControlesInvalidos: "i", Regressoes: "reg",
+			ExecutorModelo: "claude-sonnet-4", ExecutorFamilia: "claude", RevisorModelo: "gpt-6.3-astra", RevisorFamilia: "gpt",
+		})
+		_, _ = s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{Rodada: 4, PRURL: pr, ClasseCausa: "solo", Severidade: "bloqueante", Variante: "v4", Natureza: NaturezaRecorrenciaTecnica})
+		relogio = relogio.Add(2 * time.Second)
+		_, _ = s.LiberarReserva(ctx, &coord, PedidoLiberacao{ID: res1.ID, Geracao: res1.Geracao, Motivo: "troca", PaneVerificado: &PaneVerificado{PaneID: "wA:p9", Status: "done", VerificadoEm: s.agora(), Geracao: res1.Geracao}})
+		res2, _ := s.ReservarCapacidade(ctx, &coord, PedidoReserva{ChaveIdempotente: "r8-u2", OndaID: 1, US: &us, Classe: ClasseExecutor, Papel: "implementacao"})
+		cR4 := contratoImpl(us, 4, "implementacao-padrao", "agy", "gemini-4-neon-medium", "gemini")
+		_, _ = s.RegistrarDespacho(ctx, &coord, res2.ID, cR4, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 4})
+		// Antes da conferência -> conferencia_pendente sem gastar tentativa.
+		if _, err := s.RegistrarEscaladaTecnica(ctx, &coord, us, EscaladaTecnica{
+			Rodada: 4, PRURL: pr, Classes: []string{"solo"}, Modo: EstagioTrocaExecutor,
+			NovoExecutorModelo: "gemini-4-neon-medium", NovoExecutorFamilia: "gemini",
+			RevisorFamilia: "gpt", FamiliasDelta: []string{"claude"}, Responsavel: "coord", ProximaAcao: "trocar",
+		}); err == nil || output.AsError(err).Code != "conferencia_pendente" {
+			t.Fatalf("R8 item único: esperava conferencia_pendente, veio %v", err)
+		}
+		// Confirma o MESMO modelo -> agora troca passa com 1 tentativa.
+		if _, err := s.RegistrarConferenciaDespacho(ctx, &coord, res2.ID, cR4, IdentidadeObservada{PaneID: "wA:p9", Harness: "agy", Modelo: "gemini-4-neon-medium", Familia: "gemini"}); err != nil {
+			t.Fatal(err)
+		}
+		resOk, err := s.RegistrarEscaladaTecnica(ctx, &coord, us, EscaladaTecnica{
+			Rodada: 4, PRURL: pr, Classes: []string{"solo"}, Modo: EstagioTrocaExecutor,
+			NovoExecutorModelo: "gemini-4-neon-medium", NovoExecutorFamilia: "gemini",
+			RevisorFamilia: "gpt", FamiliasDelta: []string{"claude"}, Responsavel: "coord", ProximaAcao: "trocar",
+		})
+		if err != nil || len(resOk) != 1 || resOk[0].Estagio != EstagioTrocaExecutor || resOk[0].TentativasPosRedesenho != 1 {
+			t.Fatalf("R8 item único: troca após confirmação do mesmo modelo deveria passar: %+v (%v)", resOk, err)
 		}
 	})
 }

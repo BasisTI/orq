@@ -931,9 +931,10 @@ func identidadeConferidaComPane(dc ControleDespacho, genAtiva int64) (modelo, es
 	return modelo, esforco, true
 }
 
-// verificarDivergenciaAbertaUS bloqueia operações quando há divergência de identidade/modelo
-// registrada e ainda não reconciliada para a US.
-func (s *Store) verificarDivergenciaAbertaUS(ctx context.Context, q querier, projeto string, ref int) error {
+// verificarBloqueioDivergenciaUS bloqueia operações de avanço quando há divergência de modelo/identidade
+// registrada e ainda não reconciliada para a US, ou quando existe reserva ativa com contrato vinculado
+// ainda sem conferência positiva.
+func (s *Store) verificarBloqueioDivergenciaUS(ctx context.Context, q querier, projeto string, ref int) error {
 	if s.ultima < 24 {
 		return nil
 	}
@@ -956,22 +957,9 @@ func (s *Store) verificarDivergenciaAbertaUS(ctx context.Context, q querier, pro
 	if !semLinha(err) {
 		return err
 	}
-	return nil
-}
-
-// verificarBloqueioDivergenciaUS bloqueia operações de avanço quando há divergência de modelo/identidade
-// registrada e ainda não reconciliada para a US, ou quando existe reserva ativa com contrato vinculado
-// ainda sem conferência positiva.
-func (s *Store) verificarBloqueioDivergenciaUS(ctx context.Context, q querier, projeto string, ref int) error {
-	if err := s.verificarDivergenciaAbertaUS(ctx, q, projeto, ref); err != nil {
-		return err
-	}
-	if s.ultima < 24 {
-		return nil
-	}
 	// Bloqueia avanço se houver reserva ativa da US com contrato vinculado ainda não conferido.
 	var resPendente int64
-	err := q.QueryRowContext(ctx, `
+	err = q.QueryRowContext(ctx, `
 		SELECT dc.reserva_id
 		FROM despacho_controle dc
 		JOIN reserva r ON r.id = dc.reserva_id
@@ -988,13 +976,13 @@ func (s *Store) verificarBloqueioDivergenciaUS(ctx context.Context, q querier, p
 
 // despachoEfetivamenteAutorizadoTx unifica a verificação de autorização de despacho na mesma
 // transação para intervenções técnicas (redesenho e troca de executor):
-//  1. bloqueia se houver divergência de identidade/modelo ainda aberta na US (mesma regra de
-//     verificarBloqueioDivergenciaUS);
+//  1. aplica integralmente verificarBloqueioDivergenciaUS (bloqueia tanto divergência aberta
+//     quanto reserva ativa com contrato ainda aguardando conferência positiva);
 //  2. seleciona apenas contrato sem divergência (divergencia = FALSE) para (projeto, ref, ciclo, papel)
 //     na rodada exata (rodadaExata=true) ou até a rodada (rodadaExata=false), usando exclusivamente
 //     (esperado_modelo, esperado_familia) como identidade autorizada.
 func (s *Store) despachoEfetivamenteAutorizadoTx(ctx context.Context, q querier, projeto string, ref, ciclo int, papel string, rodada int, rodadaExata bool) (ControleDespacho, bool, error) {
-	if err := s.verificarDivergenciaAbertaUS(ctx, q, projeto, ref); err != nil {
+	if err := s.verificarBloqueioDivergenciaUS(ctx, q, projeto, ref); err != nil {
 		return ControleDespacho{}, false, err
 	}
 	if s.ultima < 24 {
