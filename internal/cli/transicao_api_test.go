@@ -653,10 +653,10 @@ func TestMatrizBinariosReaisPublicados(t *testing.T) {
 		apiEsp int
 		aceito bool
 	}{
-		{"ORQ_TEST_BIN_V9", orqTestBinV9, 9, false},
-		{"ORQ_TEST_BIN_V10", orqTestBinV10, 10, false},
-		{"ORQ_TEST_BIN_V13", orqTestBinV13, 13, true},
-		{"ORQ_TEST_BIN_V14", orqTestBinV14, 14, true},
+		{"ORQ_TEST_BIN_V9", orqTestBinV9, 9, 9 >= api.VersaoMinima},
+		{"ORQ_TEST_BIN_V10", orqTestBinV10, 10, 10 >= api.VersaoMinima},
+		{"ORQ_TEST_BIN_V13", orqTestBinV13, 13, 13 >= api.VersaoMinima},
+		{"ORQ_TEST_BIN_V14", orqTestBinV14, 14, 14 >= api.VersaoMinima},
 	}
 	var ativos []struct {
 		caminho string
