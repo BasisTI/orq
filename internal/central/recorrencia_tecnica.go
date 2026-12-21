@@ -53,6 +53,7 @@ type EscaladaTecnica struct {
 	PRURL               string   `json:"pr_url"`
 	Classes             []string `json:"classes"`
 	ClassesEsperadas    []string `json:"classes_esperadas,omitempty"`
+	IncorporarTardia    bool     `json:"incorporar_tardia,omitempty"`
 	Modo                string   `json:"modo"` // analise_independente | troca_executor | impedido
 	ResultadoAnalise    string   `json:"resultado_analise,omitempty"`
 	NovoExecutorModelo  string   `json:"novo_executor_modelo,omitempty"`
@@ -81,6 +82,25 @@ type PedidoReconciliacaoTecnica struct {
 	PRURL  string              `json:"pr_url"`
 	Motivo string              `json:"motivo"`
 	Itens  []ItemReconciliacao `json:"itens"`
+}
+
+// Estados auditáveis de elegibilidade técnica de episódios legados migrados 29→30 (P2/B8 R5).
+const (
+	ElegibilidadeNaoAplicavel      = "nao_aplicavel"
+	ElegibilidadePendenteAuditoria = "pendente_auditoria"
+	ElegibilidadeTecnicaConfirmada = "tecnica_confirmada"
+	ElegibilidadeHumanaGenuina     = "humana_genuina"
+	ElegibilidadeAmbigua           = "ambigua"
+)
+
+// AuditoriaLegada registra a classificação técnica auditada de um episódio legado migrado
+// antes de qualquer tentativa de reconciliação seletiva (P2/B8 R5).
+type AuditoriaLegada struct {
+	Ciclo          *int   `json:"ciclo,omitempty"`
+	PRURL          string `json:"pr_url"`
+	EscaladaCodigo string `json:"escalada_codigo"`
+	Classificacao  string `json:"classificacao"` // tecnica_confirmada | humana_genuina | ambigua
+	Evidencia      string `json:"evidencia"`
 }
 
 // ResultadoReconciliacaoTecnica devolve o resultado persistido (e replayable por OpID).
@@ -190,9 +210,9 @@ func coletarFamiliasExecutorasDeltaTx(ctx context.Context, tx *tx, projeto strin
 	return out, nil
 }
 
-// validarParContraDespachoAutorizadoTx (B6/R4) confronta o executor e o revisor declarados no
-// redesenho técnico contra os contratos de despacho autorizados em despacho_controle da mesma US/ciclo,
-// aceitando também troca_executor comprovada registrada na Store.
+// validarParContraDespachoAutorizadoTx (B6/R4/R5) confronta o executor e o revisor declarados no
+// redesenho técnico EXCLUSIVAMENTE contra os contratos de despacho autorizados em despacho_controle
+// da mesma US/ciclo. Declarações autodeclaradas em escalada_tecnica_json NÃO autorizam executor.
 func validarParContraDespachoAutorizadoTx(ctx context.Context, tx *tx, projeto string, ref, ciclo, rodada int, prURL, execModelo, execFamilia, revModelo, revFamilia string) error {
 	var espMod, espFam string
 	var obsMod, obsFam sql.NullString
@@ -209,31 +229,9 @@ func validarParContraDespachoAutorizadoTx(ctx context.Context, tx *tx, projeto s
 				strings.EqualFold(strings.TrimSpace(execFamilia), strings.TrimSpace(obsFam.String))
 		}
 		if !casaContrato {
-			// Verifica se há troca_executor comprovada e autorizada para este executor na mesma PR/ciclo.
-			rowsT, errT := tx.QueryContext(ctx, `SELECT escalada_tecnica_json FROM revisao_classe_decisao
-				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND escalada_tecnica_json IS NOT NULL`,
-				projeto, ref, ciclo, prURL)
-			if errT == nil {
-				for rowsT.Next() {
-					var raw string
-					if rowsT.Scan(&raw) == nil {
-						var e EscaladaTecnica
-						if json.Unmarshal([]byte(raw), &e) == nil && e.Modo == EstagioTrocaExecutor {
-							if strings.EqualFold(strings.TrimSpace(execModelo), strings.TrimSpace(e.NovoExecutorModelo)) &&
-								strings.EqualFold(strings.TrimSpace(execFamilia), strings.TrimSpace(e.NovoExecutorFamilia)) {
-								casaContrato = true
-								break
-							}
-						}
-					}
-				}
-				rowsT.Close()
-			}
-		}
-		if !casaContrato {
 			return conflito("executor_nao_autorizado_no_despacho",
 				fmt.Sprintf("executor declarado %q (%s) diverge do contrato de despacho autorizado %q (%s) para %s/%d ciclo %d", execModelo, execFamilia, espMod, espFam, projeto, ref, ciclo),
-				"use o par do contrato de despacho autorizado ou registre troca_executor autorizada")
+				"use o par do contrato de despacho autorizado ou registre novo contrato de despacho via selecionar-alias.py")
 		}
 	} else if !semLinha(errExec) {
 		return errExec
@@ -290,6 +288,23 @@ func validarFamiliasDistintas(executorFamilia, revisorFamilia string, familiasDe
 		}
 	}
 	return nil
+}
+
+func normalizarListaFamilias(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	vistas := map[string]bool{}
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		f := strings.ToLower(strings.TrimSpace(raw))
+		if f != "" && !vistas[f] {
+			vistas[f] = true
+			out = append(out, f)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func normalizarListaClasses(in []string) ([]string, error) {
@@ -370,13 +385,18 @@ func (s *Store) RegistrarRedesenhoTecnico(ctx context.Context, coord *Coordenado
 		if errE != nil {
 			return ResultadoRedesenhoTecnico{}, errE
 		}
+		// P6 (R5): persiste a forma normalizada/ordenada para garantir replay independente da ordem!
+		p.ClassesEsperadas = espNorm
 		if strings.Join(espNorm, ",") != strings.Join(p.Classes, ",") {
 			return ResultadoRedesenhoTecnico{}, conflito("conjunto_triagem_divergente",
 				fmt.Sprintf("classes do redesenho (%s) divergem do conjunto esperado da triagem (%s)", strings.Join(p.Classes, ", "), strings.Join(espNorm, ", ")),
 				"feche a triagem com todas as classes esperadas antes de registrar o redesenho")
 		}
 	}
-	payloadBytes, err := json.Marshal(p)
+	p.FamiliasDelta = normalizarListaFamilias(p.FamiliasDelta)
+	pCanon := p
+	pCanon.IncorporarTardia = false
+	payloadBytes, err := json.Marshal(pCanon)
 	if err != nil {
 		return ResultadoRedesenhoTecnico{}, err
 	}
@@ -499,7 +519,9 @@ func (s *Store) RegistrarRedesenhoTecnico(ctx context.Context, coord *Coordenado
 			}
 			p.LoteID = loteIncorporacao
 			out.LoteID = loteIncorporacao
-			pb, errM := json.Marshal(p)
+			pCanon2 := p
+			pCanon2.IncorporarTardia = false
+			pb, errM := json.Marshal(pCanon2)
 			if errM != nil {
 				return errM
 			}
@@ -510,6 +532,7 @@ func (s *Store) RegistrarRedesenhoTecnico(ctx context.Context, coord *Coordenado
 		episodios := make([]RevisaoClasseDecisao, 0, len(p.Classes))
 		rodadasObs := make(map[int64]int, len(p.Classes))
 		todosReplay := true
+		novasNoLote := 0
 		for _, cl := range p.Classes {
 			row := tx.QueryRowContext(ctx, `SELECT `+colsDecisaoClasse+`
 				FROM revisao_classe_decisao
@@ -540,7 +563,9 @@ func (s *Store) RegistrarRedesenhoTecnico(ctx context.Context, coord *Coordenado
 			}
 			todosReplay = false
 			jaNoMesmoLote := p.IncorporarTardia && d.Estagio == EstagioRedesenhoRegistrado && d.LoteRedesenhoID != nil && *d.LoteRedesenhoID == loteIncorporacao
-			if d.Estagio != EstagioRedesenhoTecnico && !jaNoMesmoLote {
+			if d.Estagio == EstagioRedesenhoTecnico {
+				novasNoLote++
+			} else if !jaNoMesmoLote {
 				return conflito("estagio_incompativel", fmt.Sprintf("episódio %s (classe %q) está em estágio %q e não aceita registro de redesenho técnico", d.EscaladaCodigo, cl, d.Estagio), "")
 			}
 			var maxRod int
@@ -559,6 +584,12 @@ func (s *Store) RegistrarRedesenhoTecnico(ctx context.Context, coord *Coordenado
 			out.Replay = true
 			out.Episodios = episodios
 			return nil
+		}
+		// P6 (R5): incorporação tardia sem nenhuma classe nova e com conteúdo divergente é RECUSADA (preserva evidência anterior!).
+		if p.IncorporarTardia && novasNoLote == 0 {
+			return conflito("redesenho_divergente_sem_classe_nova",
+				fmt.Sprintf("lote %s já cobre todas as classes informadas (%s); não é permitido sobrescrever causa/evidências sem classe tardia nova", loteIncorporacao, strings.Join(p.Classes, ", ")),
+				"repita o payload idêntico para replay ou inclua uma nova classe técnica tardia")
 		}
 
 		// B7: no máximo UMA transição efetiva de redesenho técnico por (projeto, ref, ciclo, pr_url, rodada).
@@ -660,7 +691,22 @@ func (s *Store) RegistrarEscaladaTecnica(ctx context.Context, coord *Coordenador
 			return nil, uso("modo impedido exige --impedimento", "")
 		}
 	}
-	payloadBytes, err := json.Marshal(p)
+	if len(p.ClassesEsperadas) > 0 {
+		espNorm, errE := normalizarListaClasses(p.ClassesEsperadas)
+		if errE != nil {
+			return nil, errE
+		}
+		p.ClassesEsperadas = espNorm
+		if strings.Join(espNorm, ",") != strings.Join(p.Classes, ",") {
+			return nil, conflito("conjunto_triagem_divergente",
+				fmt.Sprintf("classes da escalada (%s) divergem do conjunto esperado (%s)", strings.Join(p.Classes, ", "), strings.Join(espNorm, ", ")),
+				"inclua todas as classes esperadas na transição técnica única")
+		}
+	}
+	p.FamiliasDelta = normalizarListaFamilias(p.FamiliasDelta)
+	pCanon := p
+	pCanon.IncorporarTardia = false
+	payloadBytes, err := json.Marshal(pCanon)
 	if err != nil {
 		return nil, err
 	}
@@ -681,6 +727,29 @@ func (s *Store) RegistrarEscaladaTecnica(ctx context.Context, coord *Coordenador
 			ciclo = *p.Ciclo
 		}
 
+		// P3 (B6/R5): troca_executor EXIGE contrato de despacho autorizado independente em despacho_controle
+		// para (projeto, ref, ciclo, papel='implementacao') com o novo modelo/família (nunca autodeclarado!).
+		if p.Modo == EstagioTrocaExecutor {
+			var okContrato int
+			errC := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM despacho_controle
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND papel = 'implementacao'
+				  AND (
+				    (LOWER(esperado_modelo) = LOWER(?) AND LOWER(esperado_familia) = LOWER(?))
+				    OR (LOWER(COALESCE(modelo_observado, '')) = LOWER(?) AND LOWER(COALESCE(familia_observada, '')) = LOWER(?))
+				  )`,
+				alvo.Projeto, alvo.Ref, ciclo,
+				strings.TrimSpace(p.NovoExecutorModelo), strings.TrimSpace(p.NovoExecutorFamilia),
+				strings.TrimSpace(p.NovoExecutorModelo), strings.TrimSpace(p.NovoExecutorFamilia)).Scan(&okContrato)
+			if errC != nil {
+				return errC
+			}
+			if okContrato == 0 {
+				return conflito("troca_sem_contrato_autorizado",
+					fmt.Sprintf("troca_executor para %q (%s) exige contrato de despacho autorizado em despacho_controle para %s ciclo %d", p.NovoExecutorModelo, p.NovoExecutorFamilia, alvo.Chave(), ciclo),
+					"gere e registre o contrato autorizado do novo executor via selecionar-alias.py antes de registrar troca_executor")
+			}
+		}
+
 		// B6: confronta famílias declaradas com o histórico real de TODOS os executores do delta na Store!
 		if p.Modo == EstagioAnaliseIndependente || p.Modo == EstagioTrocaExecutor {
 			famsHist, errFam := coletarFamiliasExecutorasDeltaTx(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, p.PRURL)
@@ -692,17 +761,46 @@ func (s *Store) RegistrarEscaladaTecnica(ctx context.Context, coord *Coordenador
 			}
 		}
 
-		// B7: em análise/troca, exige conjunto completo das classes abertas em analise_pendente da mesma PR/ciclo.
+		// B7 (R5): em análise/troca, exige conjunto completo das classes abertas em analise_pendente da mesma PR/ciclo
+		// e suporta IncorporarTardia para consolidar classe tardia na mesma rodada sem impasse!
 		if p.Modo != EstagioImpedido {
-			if len(p.ClassesEsperadas) > 0 {
-				espNorm, errE := normalizarListaClasses(p.ClassesEsperadas)
-				if errE != nil {
-					return errE
+			if p.IncorporarTardia {
+				rowsEx, errEx := tx.QueryContext(ctx, `SELECT classe_causa, estagio FROM revisao_classe_decisao
+					WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND rodada_escalada_tecnica = ?
+					ORDER BY classe_causa`, alvo.Projeto, alvo.Ref, ciclo, p.PRURL, p.Rodada)
+				if errEx != nil {
+					return errEx
 				}
-				if strings.Join(espNorm, ",") != strings.Join(p.Classes, ",") {
-					return conflito("conjunto_triagem_divergente",
-						fmt.Sprintf("classes da escalada (%s) divergem do conjunto esperado (%s)", strings.Join(p.Classes, ", "), strings.Join(espNorm, ", ")),
-						"inclua todas as classes esperadas na transição técnica única")
+				var existentes []string
+				setPed := map[string]bool{}
+				for _, cl := range p.Classes {
+					setPed[cl] = true
+				}
+				var faltEx []string
+				for rowsEx.Next() {
+					var cl, est string
+					if errS := rowsEx.Scan(&cl, &est); errS != nil {
+						rowsEx.Close()
+						return errS
+					}
+					if est != p.Modo {
+						rowsEx.Close()
+						return conflito("estagio_incompativel", fmt.Sprintf("escalada existente na rodada %d está em %q, incompatível com %q", p.Rodada, est, p.Modo), "")
+					}
+					existentes = append(existentes, cl)
+					if !setPed[cl] {
+						faltEx = append(faltEx, cl)
+					}
+				}
+				rowsEx.Close()
+				if errEx := rowsEx.Err(); errEx != nil {
+					return errEx
+				}
+				if len(existentes) == 0 {
+					return conflito("escalada_inexistente_na_rodada", fmt.Sprintf("não existe escalada técnica prévia na rodada %d da PR %s para incorporar classe tardia", p.Rodada, p.PRURL), "registre a escalada normal sem --incorporar-tardia")
+				}
+				if len(faltEx) > 0 {
+					return conflito("conjunto_escalada_incompleto", fmt.Sprintf("incorporação tardia na escalada da rodada %d precisa manter todas as classes já incluídas (faltando: %s)", p.Rodada, strings.Join(faltEx, ", ")), "")
 				}
 			}
 			rowsP, errP := tx.QueryContext(ctx, `SELECT classe_causa FROM revisao_classe_decisao
@@ -745,6 +843,7 @@ func (s *Store) RegistrarEscaladaTecnica(ctx context.Context, coord *Coordenador
 
 		episodios := make([]RevisaoClasseDecisao, 0, len(p.Classes))
 		todosReplay := true
+		novasNaEscalada := 0
 		for _, cl := range p.Classes {
 			row := tx.QueryRowContext(ctx, `SELECT `+colsDecisaoClasse+`
 				FROM revisao_classe_decisao
@@ -771,11 +870,14 @@ func (s *Store) RegistrarEscaladaTecnica(ctx context.Context, coord *Coordenador
 					return conflito("estagio_incompativel", fmt.Sprintf("episódio %s em estágio %q não pode transicionar para impedido", d.EscaladaCodigo, d.Estagio), "")
 				}
 			} else {
-				if d.Estagio != EstagioAnalisePendente {
+				jaNaMesmaRodada := p.IncorporarTardia && d.Estagio == p.Modo && d.RodadaEscaladaTecnica != nil && *d.RodadaEscaladaTecnica == p.Rodada
+				if d.Estagio == EstagioAnalisePendente {
+					if d.TentativasPosRedesenho >= 1 {
+						return conflito("limite_tentativas_pos_redesenho", fmt.Sprintf("episódio %s já consumiu a tentativa única após redesenho; registre impedimento", d.EscaladaCodigo), "")
+					}
+					novasNaEscalada++
+				} else if !jaNaMesmaRodada {
 					return conflito("estagio_incompativel", fmt.Sprintf("episódio %s está em %q (esperado analise_pendente)", d.EscaladaCodigo, d.Estagio), "")
-				}
-				if d.TentativasPosRedesenho >= 1 {
-					return conflito("limite_tentativas_pos_redesenho", fmt.Sprintf("episódio %s já consumiu a tentativa única após redesenho; registre impedimento", d.EscaladaCodigo), "")
 				}
 			}
 			episodios = append(episodios, d)
@@ -784,9 +886,14 @@ func (s *Store) RegistrarEscaladaTecnica(ctx context.Context, coord *Coordenador
 			out = episodios
 			return nil
 		}
+		if p.Modo != EstagioImpedido && p.IncorporarTardia && novasNaEscalada == 0 {
+			return conflito("escalada_divergente_sem_classe_nova",
+				fmt.Sprintf("escalada da rodada %d já cobre todas as classes informadas (%s); não é permitido sobrescrever evidência sem classe tardia nova", p.Rodada, strings.Join(p.Classes, ", ")),
+				"repita o payload idêntico para replay ou inclua uma nova classe técnica tardia")
+		}
 
 		// B7: no máximo UMA transição efetiva de escalada técnica por (projeto, ref, ciclo, pr_url, rodada).
-		if p.Modo != EstagioImpedido {
+		if p.Modo != EstagioImpedido && !p.IncorporarTardia {
 			var exEscID int64
 			errJa := tx.QueryRowContext(ctx, `SELECT id FROM revisao_classe_decisao
 				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND rodada_escalada_tecnica = ?
@@ -794,7 +901,7 @@ func (s *Store) RegistrarEscaladaTecnica(ctx context.Context, coord *Coordenador
 			if errJa == nil {
 				return conflito("transicao_tecnica_ja_registrada_na_rodada",
 					fmt.Sprintf("já existe escalada técnica registrada na rodada %d da PR %s; apenas uma transição efetiva é permitida por rodada", p.Rodada, p.PRURL),
-					"feche a triagem completa antes da escalada única ou registre impedimento")
+					"feche a triagem completa antes da escalada única ou use --incorporar-tardia para consolidar classe tardia")
 			} else if !semLinha(errJa) {
 				return errJa
 			}
@@ -825,11 +932,15 @@ func (s *Store) RegistrarEscaladaTecnica(ctx context.Context, coord *Coordenador
 					return err
 				}
 			} else {
+				incTent := 0
+				if d.Estagio == EstagioAnalisePendente {
+					incTent = 1
+				}
 				if _, err := tx.ExecContext(ctx, `UPDATE revisao_classe_decisao
-					SET estagio = ?, escalada_tecnica_json = ?, rodada_escalada_tecnica = ?, tentativas_pos_redesenho = tentativas_pos_redesenho + 1,
+					SET estagio = ?, escalada_tecnica_json = ?, rodada_escalada_tecnica = ?, tentativas_pos_redesenho = tentativas_pos_redesenho + ?,
 					    responsavel = ?, proxima_acao = ?, atualizada_em = ?
 					WHERE id = ?`,
-					p.Modo, payloadStr, rodRef, p.Responsavel, p.ProximaAcao, agora, d.ID); err != nil {
+					p.Modo, payloadStr, rodRef, incTent, p.Responsavel, p.ProximaAcao, agora, d.ID); err != nil {
 					return err
 				}
 			}
@@ -1001,10 +1112,16 @@ func (s *Store) ReconciliarClassesTecnicas(ctx context.Context, coord *Coordenad
 				}
 				return conflito("rodada_divergente", fmt.Sprintf("episódio %s foi escalado na rodada %d, divergente da rodada auditada %d", d.EscaladaCodigo, rodEsc, p.Rodada), "informe a rodada exata da escalada auditada")
 			}
-			// B8: exige proveniência legada comprovada (origem_legada = TRUE) e ausência de justificativa humana genuína.
-			// Ausência de texto NUNCA classifica uma escolha humana v16 como legada técnica!
+			// B8 (R4/R5): exige proveniência legada comprovada (origem_legada = TRUE),
+			// classificação técnica auditada por episódio (elegibilidade_tecnica = 'tecnica_confirmada'
+			// com evidência persistida) e ausência de justificativa humana genuína.
 			if !d.OrigemLegada {
-				return conflito("decisao_humana_genuina", fmt.Sprintf("episódio %s foi criado explicitamente como decisão humana na v16 (não é legado pré-v16) e não pode ser reconciliado como técnico", d.EscaladaCodigo), "preserve a decisão humana da pessoa")
+				return conflito("decisao_humana_genuina", fmt.Sprintf("episódio %s foi criado explicitamente na v16 (não é legado pré-v16) e não pode ser reconciliado como técnico", d.EscaladaCodigo), "preserve a decisão humana da pessoa")
+			}
+			if d.ElegibilidadeTecnica != ElegibilidadeTecnicaConfirmada || d.AuditoriaTecnicaEvidencia == nil || strings.TrimSpace(*d.AuditoriaTecnicaEvidencia) == "" {
+				return conflito("elegibilidade_tecnica_nao_auditada",
+					fmt.Sprintf("episódio legado %s está em %q e exige auditoria técnica confirmada com evidência antes da reconciliação", d.EscaladaCodigo, d.ElegibilidadeTecnica),
+					"audite e classifique explicitamente o episódio com orq us classe-auditar-legada antes de reconciliar")
 			}
 			if d.Justificativa != nil && strings.TrimSpace(*d.Justificativa) != "" {
 				return conflito("decisao_humana_genuina", fmt.Sprintf("episódio %s possui justificativa explícita de decisão humana genuína e não pode ser reconciliado como técnico", d.EscaladaCodigo), "preserve a decisão humana da pessoa")
@@ -1193,4 +1310,83 @@ func bloqueioPendenciaERecorrencia(ctx context.Context, tx *tx, projeto string, 
 		return ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "redesenho_ou_analise_pendente"}, true, nil
 	}
 	return ResultadoRetomada{}, false, nil
+}
+
+// AuditarLegadaTecnica registra a classificação técnica auditada de um episódio legado migrado
+// (origem_legada = TRUE) antes de qualquer reconciliação seletiva (P2/B8 R5).
+func (s *Store) AuditarLegadaTecnica(ctx context.Context, coord *Coordenador, ref refs.US, p AuditoriaLegada) (RevisaoClasseDecisao, error) {
+	if p.Ciclo != nil && *p.Ciclo < 1 {
+		return RevisaoClasseDecisao{}, uso("--ciclo precisa ser 1 ou mais", "")
+	}
+	var err error
+	if p.PRURL, err = normalizarPRURL(p.PRURL); err != nil {
+		return RevisaoClasseDecisao{}, err
+	}
+	escCod := strings.ToLower(strings.TrimSpace(p.EscaladaCodigo))
+	if escCod == "" {
+		return RevisaoClasseDecisao{}, uso("--escalada obrigatória", "")
+	}
+	cls := strings.ToLower(strings.TrimSpace(p.Classificacao))
+	if cls != ElegibilidadeTecnicaConfirmada && cls != ElegibilidadeHumanaGenuina && cls != ElegibilidadeAmbigua {
+		return RevisaoClasseDecisao{}, uso(fmt.Sprintf("--classificacao %q inválida", p.Classificacao), "use tecnica_confirmada, humana_genuina ou ambigua")
+	}
+	ev := strings.TrimSpace(p.Evidencia)
+	if ev == "" {
+		return RevisaoClasseDecisao{}, uso("--evidencia obrigatória para auditoria de elegibilidade legada", "")
+	}
+	var out RevisaoClasseDecisao
+	err = s.escrever(ctx, func(tx *tx) error {
+		alvo, err := operarUS(ctx, tx, ref, coord)
+		if err != nil {
+			return err
+		}
+		var cicloAtual int
+		if err := tx.QueryRowContext(ctx, `SELECT ciclo FROM us WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref).Scan(&cicloAtual); err != nil {
+			return err
+		}
+		ciclo := cicloAtual
+		if p.Ciclo != nil {
+			ciclo = *p.Ciclo
+		}
+		row := tx.QueryRowContext(ctx, `SELECT `+colsDecisaoClasse+`
+			FROM revisao_classe_decisao
+			WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND LOWER(escalada_codigo) = ?`,
+			alvo.Projeto, alvo.Ref, ciclo, p.PRURL, escCod)
+		d, errD := scanDecisaoClasse(row.Scan)
+		if errD == sql.ErrNoRows {
+			return naoEncontrado(fmt.Sprintf("episódio %q não encontrado em %s ciclo %d (%s)", p.EscaladaCodigo, alvo.Chave(), ciclo, p.PRURL), "")
+		}
+		if errD != nil {
+			return errD
+		}
+		if !d.OrigemLegada {
+			return conflito("episodio_nao_legado", fmt.Sprintf("episódio %s não é legado pré-v16 e não aceita auditoria legada", d.EscaladaCodigo), "")
+		}
+		if d.Status != StatusDecisaoClasseAberta {
+			return conflito("episodio_nao_aberto", fmt.Sprintf("episódio %s não está aberto (%s)", d.EscaladaCodigo, d.Status), "")
+		}
+		agora := s.agora()
+		if _, err := tx.ExecContext(ctx, `UPDATE revisao_classe_decisao
+			SET elegibilidade_tecnica = ?, auditoria_tecnica_evidencia = ?, atualizada_em = ?
+			WHERE id = ?`, cls, ev, agora, d.ID); err != nil {
+			return err
+		}
+		row2 := tx.QueryRowContext(ctx, `SELECT `+colsDecisaoClasse+` FROM revisao_classe_decisao WHERE id = ?`, d.ID)
+		out, err = scanDecisaoClasse(row2.Scan)
+		if err != nil {
+			return err
+		}
+		return s.registrar(ctx, tx, evento{
+			coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref,
+			tipo: "us.classe_legada_auditada",
+			detalhe: map[string]any{
+				"ciclo":           ciclo,
+				"pr_url":          p.PRURL,
+				"escalada_codigo": d.EscaladaCodigo,
+				"classificacao":   cls,
+				"evidencia":       ev,
+			},
+		})
+	})
+	return out, err
 }

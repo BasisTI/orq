@@ -37,15 +37,19 @@ ALTER TABLE revisao_classe_decisao
   ADD COLUMN pendencia_item_versao BIGINT,
   ADD COLUMN reconciliacao_op_id TEXT COLLATE "C",
   ADD COLUMN reconciliacao_motivo TEXT COLLATE "C",
-  ADD COLUMN origem_legada BOOLEAN NOT NULL DEFAULT FALSE;
+  ADD COLUMN origem_legada BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN elegibilidade_tecnica TEXT COLLATE "C" NOT NULL DEFAULT 'nao_aplicavel'
+    CHECK (elegibilidade_tecnica IN ('nao_aplicavel', 'pendente_auditoria', 'tecnica_confirmada', 'humana_genuina', 'ambigua')),
+  ADD COLUMN auditoria_tecnica_evidencia TEXT COLLATE "C";
 
 -- Deriva estágio legado e proveniência pré-v16 para episódios já existentes antes da migration 0030.
+-- Origem migrada NÃO demonstra elegibilidade técnica sozinha: toda legada aberta entra como pendente_auditoria.
 UPDATE revisao_classe_decisao
   SET estagio = 'resolvido'
   WHERE status = 'resolvida';
 
 UPDATE revisao_classe_decisao
-  SET origem_legada = TRUE
+  SET origem_legada = TRUE, elegibilidade_tecnica = 'pendente_auditoria'
   WHERE status = 'aberta';
 
 ALTER TABLE retomada_tentativa

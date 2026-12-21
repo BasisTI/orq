@@ -52,12 +52,23 @@ func (s *Store) RegistrarPendencia(ctx context.Context, n NovaPendencia) (Result
 	var numero int
 	var alvo usAlvo
 	err := s.escrever(ctx, func(tx *tx) error {
-		var hash, alterado *string
-		err := tx.QueryRowContext(ctx, `SELECT numero, arquivo_hash, arquivo_alterado FROM pendencia WHERE projeto = ? AND ref = ? AND slug = ?`, n.US.Projeto, n.US.Ref, n.Slug).
-			Scan(&numero, &hash, &alterado)
+		var hash, alterado, loteHashEx *string
+		var exEhLote bool
+		err := tx.QueryRowContext(ctx, `SELECT numero, arquivo_hash, arquivo_alterado, eh_lote, lote_fechamento_hash FROM pendencia WHERE projeto = ? AND ref = ? AND slug = ?`, n.US.Projeto, n.US.Ref, n.Slug).
+			Scan(&numero, &hash, &alterado, &exEhLote, &loteHashEx)
 		if err == nil {
 			if alvo, err = operarUS(ctx, tx, n.US, nil); err != nil {
 				return err
+			}
+			// P1 (R5): em reenvio pelo mesmo slug de um lote já registrado, conteúdo divergente falha com lote_divergente!
+			if exEhLote && n.Lote != nil && len(n.Itens) > 0 {
+				if errV := validarItensLote(n.Lote, n.Itens); errV != nil {
+					return errV
+				}
+				novoHash := calcularHashFechamentoLote(*n.Lote, n.Itens)
+				if loteHashEx != nil && *loteHashEx != novoHash {
+					return conflito("lote_divergente", fmt.Sprintf("lote consolidado %s/%d#P%d já registrado possui conteúdo divergente do arquivo atual", alvo.Projeto, alvo.Ref, numero), "reconcilie o fechamento da rodada antes de republicar")
+				}
 			}
 			res.Alterada, err = s.conferirArquivo(ctx, tx, alvo, numero, n.Slug, n.Arquivo, hash, alterado, n.Hash)
 			return err

@@ -260,6 +260,7 @@ func (a *App) usClasseEscalarCmd() *cobra.Command {
 	var ciclo, rodada int
 	var prURL, modo, resultado, novoMod, novoFam, revFam, impedimento, responsavel, proximaAcao string
 	var classes, classesEsperadas, familiasDelta []string
+	var incorporarTardia bool
 	cmd := &cobra.Command{
 		Use:   "classe-escalar <ref>",
 		Short: "Registra análise independente, troca autorizada de executor ou impedimento técnico",
@@ -274,6 +275,7 @@ func (a *App) usClasseEscalarCmd() *cobra.Command {
 				PRURL:               prURL,
 				Classes:             classes,
 				ClassesEsperadas:    classesEsperadas,
+				IncorporarTardia:    incorporarTardia,
 				Modo:                modo,
 				ResultadoAnalise:    resultado,
 				NovoExecutorModelo:  novoMod,
@@ -302,6 +304,7 @@ func (a *App) usClasseEscalarCmd() *cobra.Command {
 	cmd.Flags().StringVar(&prURL, "pr", "", "URL completa da PR ou MR (obrigatória)")
 	cmd.Flags().StringSliceVar(&classes, "classe", nil, "classes técnicas afetadas (repetível)")
 	cmd.Flags().StringSliceVar(&classesEsperadas, "classes-esperadas", nil, "conjunto fechado esperado da triagem da rodada (repetível)")
+	cmd.Flags().BoolVar(&incorporarTardia, "incorporar-tardia", false, "incorpora classe técnica tardia da mesma rodada na escalada técnica existente")
 	cmd.Flags().StringVar(&modo, "modo", "", "analise_independente, troca_executor ou impedido")
 	cmd.Flags().StringVar(&resultado, "resultado-analise", "", "resultado comprovado da análise técnica independente")
 	cmd.Flags().StringVar(&novoMod, "novo-executor-modelo", "", "modelo do novo executor autorizado")
@@ -311,6 +314,45 @@ func (a *App) usClasseEscalarCmd() *cobra.Command {
 	cmd.Flags().StringVar(&impedimento, "impedimento", "", "motivo do impedimento técnico")
 	cmd.Flags().StringVar(&responsavel, "responsavel", "", "responsável pelo próximo passo")
 	cmd.Flags().StringVar(&proximaAcao, "proxima-acao", "", "próxima ação objetiva")
+	return cmd
+}
+
+func (a *App) usClasseAuditarLegadaCmd() *cobra.Command {
+	var ciclo int
+	var prURL, escalada, classificacao, evidencia string
+	cmd := &cobra.Command{
+		Use:   "classe-auditar-legada <ref>",
+		Short: "Audita e classifica explicitamente a elegibilidade técnica de um episódio legado migrado",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, st, coord, ref, err := a.preparar(cmd, args[0])
+			if err != nil {
+				return err
+			}
+			p := central.AuditoriaLegada{
+				PRURL:          prURL,
+				EscaladaCodigo: escalada,
+				Classificacao:  classificacao,
+				Evidencia:      evidencia,
+			}
+			if cmd.Flags().Changed("ciclo") {
+				p.Ciclo = &ciclo
+			}
+			res, err := st.AuditarLegadaTecnica(ctx, coord, ref, p)
+			if err != nil {
+				return err
+			}
+			return a.emit(res, func(w io.Writer) error {
+				_, err := fmt.Fprintf(w, "escalada=%s elegibilidade=%s\n", res.EscaladaCodigo, res.ElegibilidadeTecnica)
+				return err
+			})
+		},
+	}
+	cmd.Flags().IntVar(&ciclo, "ciclo", 0, "ciclo da US (padrão: ciclo atual)")
+	cmd.Flags().StringVar(&prURL, "pr", "", "URL completa da PR ou MR (obrigatória)")
+	cmd.Flags().StringVar(&escalada, "escalada", "", "código da escalada legada (obrigatório)")
+	cmd.Flags().StringVar(&classificacao, "classificacao", "", "tecnica_confirmada, humana_genuina ou ambigua")
+	cmd.Flags().StringVar(&evidencia, "evidencia", "", "evidência auditada da classificação (obrigatória)")
 	return cmd
 }
 

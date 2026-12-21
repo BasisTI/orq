@@ -330,10 +330,12 @@ func (s *Servico) Avisar(ctx context.Context) error {
 		// Reserva exclusiva na Central antes do envio ao Herdr (evita duplicação entre dois emissores).
 		pedidos := make([]central.ChaveAvisoEntrega, len(g.avisos))
 		mapaAviso := make(map[string]central.Aviso, len(g.avisos))
+		mapaRef := make(map[string]central.Aviso, len(g.avisos))
 		for i, a := range g.avisos {
 			c := chaveDuravelDeAviso(a)
 			pedidos[i] = c
 			mapaAviso[c.Chave] = a
+			mapaRef[c.Referencia+"|"+c.TipoAviso] = a
 		}
 		reservadas, errRes := s.St.ReservarAvisos(ctx, emissor, pedidos)
 		usandoReservaDuravel := true
@@ -355,6 +357,8 @@ func (s *Servico) Avisar(ctx context.Context) error {
 		enviar := make([]central.Aviso, 0, len(reservadas))
 		for _, r := range reservadas {
 			if a, ok := mapaAviso[r.Chave]; ok {
+				enviar = append(enviar, a)
+			} else if a, ok := mapaRef[r.Referencia+"|"+r.TipoAviso]; ok {
 				enviar = append(enviar, a)
 			}
 		}

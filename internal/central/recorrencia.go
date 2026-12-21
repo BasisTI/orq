@@ -125,46 +125,48 @@ type AprovacaoPR struct {
 // RevisaoClasseDecisao registra um episódio imutável de escalada técnica ou decisão humana
 // quando uma classe recorre numa PR/ciclo (cada nova escalada recebe sequência e código únicos).
 type RevisaoClasseDecisao struct {
-	ID                     int64   `json:"id"`
-	Projeto                string  `json:"projeto"`
-	Ref                    int     `json:"ref"`
-	US                     string  `json:"us"`
-	OndaID                 int64   `json:"onda_id"`
-	Ciclo                  int     `json:"ciclo"`
-	PRURL                  string  `json:"pr_url"`
-	ClasseCausa            string  `json:"classe_causa"`
-	Sequencia              int     `json:"sequencia"`
-	EscaladaCodigo         string  `json:"escalada_codigo"`
-	PrimeiraRodada         int     `json:"primeira_rodada"`
-	PrimeiraEm             string  `json:"primeira_em"`
-	EscaladaRodada         *int    `json:"escalada_rodada,omitempty"`
-	EscaladaEm             *string `json:"escalada_em,omitempty"`
-	PendenciaNumero        *int    `json:"pendencia_numero,omitempty"`
-	PendenciaChave         *string `json:"pendencia_chave,omitempty"`
-	PendenciaItemCodigo    *string `json:"pendencia_item_codigo,omitempty"`
-	PendenciaItemVersao    *int    `json:"pendencia_item_versao,omitempty"`
-	Alternativas           *string `json:"alternativas,omitempty"`
-	Evidencias             *string `json:"evidencias,omitempty"`
-	Status                 string  `json:"status"`
-	Natureza               string  `json:"natureza,omitempty"`
-	Estagio                string  `json:"estagio,omitempty"`
-	Justificativa          *string `json:"justificativa,omitempty"`
-	LoteRedesenhoID        *string `json:"lote_redesenho_id,omitempty"`
-	RedesenhoJSON          *string `json:"redesenho_json,omitempty"`
-	RodadaRedesenho        *int    `json:"rodada_redesenho,omitempty"`
-	RodadaEscaladaTecnica  *int    `json:"rodada_escalada_tecnica,omitempty"`
-	EscaladaTecnicaJSON    *string `json:"escalada_tecnica_json,omitempty"`
-	TentativasPosRedesenho int     `json:"tentativas_pos_redesenho,omitempty"`
-	Impedimento            *string `json:"impedimento,omitempty"`
-	Responsavel            *string `json:"responsavel,omitempty"`
-	ProximaAcao            *string `json:"proxima_acao,omitempty"`
-	ReconciliacaoOpID      *string `json:"reconciliacao_op_id,omitempty"`
-	ReconciliacaoMotivo    *string `json:"reconciliacao_motivo,omitempty"`
-	OrigemLegada           bool    `json:"origem_legada,omitempty"`
-	RodadaDecisao          *int    `json:"rodada_decisao,omitempty"`
-	DecisaoEm              *string `json:"decisao_em,omitempty"`
-	CriadaEm               string  `json:"criada_em"`
-	AtualizadaEm           string  `json:"atualizada_em"`
+	ID                        int64   `json:"id"`
+	Projeto                   string  `json:"projeto"`
+	Ref                       int     `json:"ref"`
+	US                        string  `json:"us"`
+	OndaID                    int64   `json:"onda_id"`
+	Ciclo                     int     `json:"ciclo"`
+	PRURL                     string  `json:"pr_url"`
+	ClasseCausa               string  `json:"classe_causa"`
+	Sequencia                 int     `json:"sequencia"`
+	EscaladaCodigo            string  `json:"escalada_codigo"`
+	PrimeiraRodada            int     `json:"primeira_rodada"`
+	PrimeiraEm                string  `json:"primeira_em"`
+	EscaladaRodada            *int    `json:"escalada_rodada,omitempty"`
+	EscaladaEm                *string `json:"escalada_em,omitempty"`
+	PendenciaNumero           *int    `json:"pendencia_numero,omitempty"`
+	PendenciaChave            *string `json:"pendencia_chave,omitempty"`
+	PendenciaItemCodigo       *string `json:"pendencia_item_codigo,omitempty"`
+	PendenciaItemVersao       *int    `json:"pendencia_item_versao,omitempty"`
+	Alternativas              *string `json:"alternativas,omitempty"`
+	Evidencias                *string `json:"evidencias,omitempty"`
+	Status                    string  `json:"status"`
+	Natureza                  string  `json:"natureza,omitempty"`
+	Estagio                   string  `json:"estagio,omitempty"`
+	Justificativa             *string `json:"justificativa,omitempty"`
+	LoteRedesenhoID           *string `json:"lote_redesenho_id,omitempty"`
+	RedesenhoJSON             *string `json:"redesenho_json,omitempty"`
+	RodadaRedesenho           *int    `json:"rodada_redesenho,omitempty"`
+	RodadaEscaladaTecnica     *int    `json:"rodada_escalada_tecnica,omitempty"`
+	EscaladaTecnicaJSON       *string `json:"escalada_tecnica_json,omitempty"`
+	TentativasPosRedesenho    int     `json:"tentativas_pos_redesenho,omitempty"`
+	Impedimento               *string `json:"impedimento,omitempty"`
+	Responsavel               *string `json:"responsavel,omitempty"`
+	ProximaAcao               *string `json:"proxima_acao,omitempty"`
+	ReconciliacaoOpID         *string `json:"reconciliacao_op_id,omitempty"`
+	ReconciliacaoMotivo       *string `json:"reconciliacao_motivo,omitempty"`
+	OrigemLegada              bool    `json:"origem_legada,omitempty"`
+	ElegibilidadeTecnica      string  `json:"elegibilidade_tecnica,omitempty"`
+	AuditoriaTecnicaEvidencia *string `json:"auditoria_tecnica_evidencia,omitempty"`
+	RodadaDecisao             *int    `json:"rodada_decisao,omitempty"`
+	DecisaoEm                 *string `json:"decisao_em,omitempty"`
+	CriadaEm                  string  `json:"criada_em"`
+	AtualizadaEm              string  `json:"atualizada_em"`
 }
 
 // DecisaoClasse atualiza/vincula ou resolve a decisão única de um episódio de escalada.
@@ -359,7 +361,7 @@ const colsDecisaoClasse = `id, projeto, ref, onda_id, ciclo, pr_url, classe_caus
 	pendencia_numero, pendencia_chave, pendencia_item_codigo, pendencia_item_versao, alternativas, evidencias,
 	status, natureza, estagio, justificativa, lote_redesenho_id, redesenho_json, rodada_redesenho,
 	rodada_escalada_tecnica, escalada_tecnica_json, tentativas_pos_redesenho, impedimento, responsavel, proxima_acao,
-	reconciliacao_op_id, reconciliacao_motivo, origem_legada, rodada_decisao, decisao_em, criada_em, atualizada_em`
+	reconciliacao_op_id, reconciliacao_motivo, origem_legada, elegibilidade_tecnica, auditoria_tecnica_evidencia, rodada_decisao, decisao_em, criada_em, atualizada_em`
 
 func colsDecisaoClasseAlias(alias string) string {
 	partes := strings.Split(colsDecisaoClasse, ",")
@@ -377,7 +379,7 @@ func scanDecisaoClasse(scan func(dest ...any) error) (RevisaoClasseDecisao, erro
 		&d.PendenciaNumero, &d.PendenciaChave, &d.PendenciaItemCodigo, &d.PendenciaItemVersao, &d.Alternativas, &d.Evidencias,
 		&d.Status, &d.Natureza, &d.Estagio, &d.Justificativa, &d.LoteRedesenhoID, &d.RedesenhoJSON, &d.RodadaRedesenho,
 		&d.RodadaEscaladaTecnica, &d.EscaladaTecnicaJSON, &d.TentativasPosRedesenho, &d.Impedimento, &d.Responsavel, &d.ProximaAcao,
-		&d.ReconciliacaoOpID, &d.ReconciliacaoMotivo, &d.OrigemLegada, &d.RodadaDecisao, &d.DecisaoEm,
+		&d.ReconciliacaoOpID, &d.ReconciliacaoMotivo, &d.OrigemLegada, &d.ElegibilidadeTecnica, &d.AuditoriaTecnicaEvidencia, &d.RodadaDecisao, &d.DecisaoEm,
 		&d.CriadaEm, &d.AtualizadaEm,
 	); err != nil {
 		return RevisaoClasseDecisao{}, err

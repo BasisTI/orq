@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -103,9 +104,58 @@ func reservaExpirada(reservadaEm sql.NullString, agora string, ttl time.Duration
 	return tAgo.Sub(tRes) >= ttl
 }
 
+type chaveUnitaria struct {
+	chave  string
+	codigo string
+	versao int
+}
+
+// validarCoerenciaChaveAviso (P4/B2, P7/B5 R5) garante que Chave e ItensVersao/Versao sejam
+// 100% coerentes antes de qualquer leitura ou escrita em aviso_entrega, impedindo tanto
+// adulteração de mapa na confirmação quanto gravação de chave futura com mapa antigo.
+func validarCoerenciaChaveAviso(it ChaveAvisoEntrega) (string, []chaveUnitaria, error) {
+	if len(it.ItensVersao) > 0 {
+		cods := make([]string, 0, len(it.ItensVersao))
+		for cod, ver := range it.ItensVersao {
+			if strings.TrimSpace(cod) == "" || ver < 1 {
+				return "", nil, uso(fmt.Sprintf("item/versão inválido em itens_versao (%q=%d)", cod, ver), "")
+			}
+			cods = append(cods, cod)
+		}
+		sort.Strings(cods)
+		partes := make([]string, 0, len(cods))
+		units := make([]chaveUnitaria, 0, len(cods))
+		for _, cod := range cods {
+			ver := it.ItensVersao[cod]
+			partes = append(partes, fmt.Sprintf("%s:v%d", cod, ver))
+			units = append(units, chaveUnitaria{
+				chave:  fmt.Sprintf("aviso:%s:%s:%s:%s:v%d", it.Coordenador, TipoEfeitoRespostaItem, it.Referencia, cod, ver),
+				codigo: cod,
+				versao: ver,
+			})
+		}
+		canon := fmt.Sprintf("aviso:%s:%s:%s:%s", it.Coordenador, TipoEfeitoRespostaItem, it.Referencia, strings.Join(partes, ","))
+		if strings.TrimSpace(it.Chave) != "" && it.Chave != canon {
+			return "", nil, conflito("chave_aviso_divergente",
+				fmt.Sprintf("chave %q diverge do mapa itens_versao informado (esperada %q)", it.Chave, canon),
+				"derive a chave exatamente a partir das versões efetivamente observadas")
+		}
+		return canon, units, nil
+	}
+	if it.TipoEfeito == TipoEfeitoRespostaPendencia && it.Versao > 0 && strings.TrimSpace(it.Coordenador) != "" && strings.TrimSpace(it.Referencia) != "" {
+		canon := fmt.Sprintf("aviso:%s:%s:%s:v%d", it.Coordenador, TipoEfeitoRespostaPendencia, it.Referencia, it.Versao)
+		if strings.TrimSpace(it.Chave) != "" && strings.HasPrefix(it.Chave, "aviso:"+it.Coordenador+":"+TipoEfeitoRespostaPendencia+":") && it.Chave != canon {
+			return "", nil, conflito("chave_aviso_divergente",
+				fmt.Sprintf("chave %q diverge da versão %d informada (esperada %q)", it.Chave, it.Versao, canon),
+				"derive a chave exatamente a partir da versão observada")
+		}
+	}
+	return it.Chave, []chaveUnitaria{{chave: it.Chave, versao: it.Versao}}, nil
+}
+
 // ReservarAvisos reivindica exclusivamente no Postgres um lote de avisos antes do envio ao Herdr.
 // B2: isola estritamente por titular/US (nunca altera chave pertencente a outra US/onda).
-// S4: recupera automaticamente reserva abandonada após TTLReservaAvisoPadrao.
+// S4 (R5): para lotes, reserva cada (item, versão) individualmente para impedir colisão entre A e A+B.
 func (s *Store) ReservarAvisos(ctx context.Context, emissor string, itens []ChaveAvisoEntrega) ([]ChaveAvisoEntrega, error) {
 	emissor = strings.TrimSpace(emissor)
 	if emissor == "" {
@@ -124,50 +174,83 @@ func (s *Store) ReservarAvisos(ctx context.Context, emissor string, itens []Chav
 				maqID = &mid
 			}
 		}
-		for _, it := range itens {
-			alvo, err := operarUS(ctx, tx, refs.US{Projeto: it.Projeto, Ref: it.Ref}, nil)
-			if err != nil {
-				return err
-			}
+		reservarChave := func(alvo usAlvo, it ChaveAvisoEntrega, ch string, ver int) (bool, error) {
 			var stAtual, exProj string
 			var exRef int
 			var exOnda int64
 			var emAtual, resEm sql.NullString
-			errQ := tx.QueryRowContext(ctx, `SELECT status, emissor, reservada_em, projeto, ref, onda_id FROM aviso_entrega WHERE chave = ?`, it.Chave).
+			errQ := tx.QueryRowContext(ctx, `SELECT status, emissor, reservada_em, projeto, ref, onda_id FROM aviso_entrega WHERE chave = ?`, ch).
 				Scan(&stAtual, &emAtual, &resEm, &exProj, &exRef, &exOnda)
 			switch {
 			case errQ == sql.ErrNoRows:
 				if _, err := tx.ExecContext(ctx, `INSERT INTO aviso_entrega
 					(chave, onda_id, projeto, ref, coordenador, maquina_id, tipo_efeito, referencia, versao, status, emissor, reservada_em, atualizada_em)
 					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-					it.Chave, alvo.ondaID, alvo.Projeto, alvo.Ref, it.Coordenador, maqID, it.TipoEfeito, it.Referencia, it.Versao, StatusAvisoReservada, emissor, agora, agora); err != nil {
-					return err
+					ch, alvo.ondaID, alvo.Projeto, alvo.Ref, it.Coordenador, maqID, it.TipoEfeito, it.Referencia, ver, StatusAvisoReservada, emissor, agora, agora); err != nil {
+					return false, err
 				}
-				reservadas = append(reservadas, it)
+				return true, nil
 			case errQ != nil:
-				return errQ
+				return false, errQ
 			case exProj != alvo.Projeto || exRef != alvo.Ref || exOnda != alvo.ondaID:
-				// B2: chave pertence a outra US/titular — jamais ler ou alterar!
-				return naoEncontrado("chave de aviso pertence a outro escopo", "")
+				return false, naoEncontrado("chave de aviso pertence a outro escopo", "")
 			case stAtual == StatusAvisoPendente || stAtual == StatusAvisoFalhaPreEnvio:
 				if _, err := tx.ExecContext(ctx, `UPDATE aviso_entrega
 					SET status = ?, emissor = ?, reservada_em = ?, motivo_erro = NULL, atualizada_em = ?
 					WHERE chave = ? AND projeto = ? AND ref = ? AND onda_id = ?`,
-					StatusAvisoReservada, emissor, agora, agora, it.Chave, alvo.Projeto, alvo.Ref, alvo.ondaID); err != nil {
-					return err
+					StatusAvisoReservada, emissor, agora, agora, ch, alvo.Projeto, alvo.Ref, alvo.ondaID); err != nil {
+					return false, err
 				}
-				reservadas = append(reservadas, it)
+				return true, nil
 			case stAtual == StatusAvisoReservada && reservaExpirada(resEm, agora, TTLReservaAvisoPadrao):
 				// S4: expirar reserva NÃO comprova ausência de envio (pode ter caído entre aceite e recibo).
-				// Promove para incerta em vez de reenviar automaticamente sem reconciliação!
 				if _, err := tx.ExecContext(ctx, `UPDATE aviso_entrega
 					SET status = ?, motivo_erro = ?, atualizada_em = ?
 					WHERE chave = ? AND projeto = ? AND ref = ? AND onda_id = ?`,
-					StatusAvisoIncerta, "reserva_expirada_sem_recibo", agora, it.Chave, alvo.Projeto, alvo.Ref, alvo.ondaID); err != nil {
-					return err
+					StatusAvisoIncerta, "reserva_expirada_sem_recibo", agora, ch, alvo.Projeto, alvo.Ref, alvo.ondaID); err != nil {
+					return false, err
 				}
+				return false, nil
 			default:
-				// Já reservada ativa por outro emissor, entregue, incerta ou consumida: não duplica envio.
+				return false, nil
+			}
+		}
+		for _, it := range itens {
+			_, units, errVal := validarCoerenciaChaveAviso(it)
+			if errVal != nil {
+				return errVal
+			}
+			alvo, err := operarUS(ctx, tx, refs.US{Projeto: it.Projeto, Ref: it.Ref}, nil)
+			if err != nil {
+				return err
+			}
+			if len(it.ItensVersao) > 0 {
+				ganhos := map[string]int{}
+				var partes []string
+				for _, u := range units {
+					ok, errR := reservarChave(alvo, it, u.chave, u.versao)
+					if errR != nil {
+						return errR
+					}
+					if ok {
+						ganhos[u.codigo] = u.versao
+						partes = append(partes, fmt.Sprintf("%s:v%d", u.codigo, u.versao))
+					}
+				}
+				if len(ganhos) > 0 {
+					itGanho := it
+					itGanho.ItensVersao = ganhos
+					itGanho.Chave = fmt.Sprintf("aviso:%s:%s:%s:%s", it.Coordenador, TipoEfeitoRespostaItem, it.Referencia, strings.Join(partes, ","))
+					reservadas = append(reservadas, itGanho)
+				}
+			} else {
+				ok, errR := reservarChave(alvo, it, it.Chave, it.Versao)
+				if errR != nil {
+					return errR
+				}
+				if ok {
+					reservadas = append(reservadas, it)
+				}
 			}
 		}
 		return nil
@@ -175,7 +258,7 @@ func (s *Store) ReservarAvisos(ctx context.Context, emissor string, itens []Chav
 	return reservadas, err
 }
 
-// ConfirmarEntregaAvisos conclui uma reserva após a chamada de envio (exigindo mesmo escopo e emissor — B2).
+// ConfirmarEntregaAvisos conclui uma reserva após a chamada de envio (exigindo mesmo escopo, emissor e coerência chave/itens — B2/R5).
 func (s *Store) ConfirmarEntregaAvisos(ctx context.Context, emissor string, itens []ChaveAvisoEntrega, status, motivo string) error {
 	emissor = strings.TrimSpace(emissor)
 	if emissor == "" {
@@ -186,38 +269,31 @@ func (s *Store) ConfirmarEntregaAvisos(ctx context.Context, emissor string, iten
 	}
 	return s.escrever(ctx, func(tx *tx) error {
 		agora := s.agora()
-		for _, it := range itens {
-			alvo, err := operarUS(ctx, tx, refs.US{Projeto: it.Projeto, Ref: it.Ref}, nil)
-			if err != nil {
-				return err
-			}
-			// B2 (R4): exige reserva existente no mesmo escopo e pertencente ao emissor informado.
-			// Sem reserva ou sem transição condicional confirmada (RowsAffected == 1), NUNCA avança o item!
+		confirmarChave := func(alvo usAlvo, ch string) (bool, error) {
 			var exProj string
 			var exRef int
 			var exOnda int64
 			var exEmissor sql.NullString
 			var exStatus string
-			errQ := tx.QueryRowContext(ctx, `SELECT projeto, ref, onda_id, emissor, status FROM aviso_entrega WHERE chave = ?`, it.Chave).
+			errQ := tx.QueryRowContext(ctx, `SELECT projeto, ref, onda_id, emissor, status FROM aviso_entrega WHERE chave = ?`, ch).
 				Scan(&exProj, &exRef, &exOnda, &exEmissor, &exStatus)
 			if errQ == sql.ErrNoRows {
-				return conflito("reserva_inexistente", fmt.Sprintf("aviso %q não possui reserva ativa para confirmação", it.Chave), "reserve o aviso antes de confirmar entrega")
+				return false, conflito("reserva_inexistente", fmt.Sprintf("aviso %q não possui reserva ativa para confirmação", ch), "reserve o aviso antes de confirmar entrega")
 			}
 			if errQ != nil {
-				return errQ
+				return false, errQ
 			}
 			if exProj != alvo.Projeto || exRef != alvo.Ref || exOnda != alvo.ondaID {
-				return naoEncontrado("chave de aviso pertence a outro escopo", "")
+				return false, naoEncontrado("chave de aviso pertence a outro escopo", "")
 			}
 			if exStatus == status && exEmissor.Valid && exEmissor.String == emissor {
-				// Replay idempotente da mesma confirmação pelo mesmo emissor.
-				continue
+				return false, nil // replay idempotente
 			}
 			if !exEmissor.Valid || exEmissor.String == "" || exEmissor.String != emissor {
-				return conflito("emissor_divergente", fmt.Sprintf("aviso %q reservado por %q e não por %q", it.Chave, exEmissor.String, emissor), "")
+				return false, conflito("emissor_divergente", fmt.Sprintf("aviso %q reservado por %q e não por %q", ch, exEmissor.String, emissor), "")
 			}
 			if exStatus != StatusAvisoReservada {
-				return conflito("reserva_nao_ativa", fmt.Sprintf("aviso %q está em status %q (esperado %q)", it.Chave, exStatus, StatusAvisoReservada), "")
+				return false, conflito("reserva_nao_ativa", fmt.Sprintf("aviso %q está em status %q (esperado %q)", ch, exStatus, StatusAvisoReservada), "")
 			}
 			var entregueEm any
 			if status == StatusAvisoEntregue {
@@ -229,23 +305,47 @@ func (s *Store) ConfirmarEntregaAvisos(ctx context.Context, emissor string, iten
 				    motivo_erro = ?,
 				    atualizada_em = ?
 				WHERE chave = ? AND projeto = ? AND ref = ? AND onda_id = ? AND status = ? AND emissor = ?`,
-				status, entregueEm, nulo(motivo), agora, it.Chave, alvo.Projeto, alvo.Ref, alvo.ondaID, StatusAvisoReservada, emissor)
+				status, entregueEm, nulo(motivo), agora, ch, alvo.Projeto, alvo.Ref, alvo.ondaID, StatusAvisoReservada, emissor)
 			if err != nil {
-				return err
+				return false, err
 			}
 			aff, _ := resUpd.RowsAffected()
 			if aff != 1 {
-				return conflito("reserva_nao_ativa", fmt.Sprintf("transição condicional da reserva %q falhou", it.Chave), "")
+				return false, conflito("reserva_nao_ativa", fmt.Sprintf("transição condicional da reserva %q falhou", ch), "")
+			}
+			return true, nil
+		}
+		for _, it := range itens {
+			_, units, errVal := validarCoerenciaChaveAviso(it)
+			if errVal != nil {
+				return errVal
+			}
+			alvo, err := operarUS(ctx, tx, refs.US{Projeto: it.Projeto, Ref: it.Ref}, nil)
+			if err != nil {
+				return err
+			}
+			var confirmados []chaveUnitaria
+			for _, u := range units {
+				mudou, errC := confirmarChave(alvo, u.chave)
+				if errC != nil {
+					return errC
+				}
+				if mudou {
+					confirmados = append(confirmados, u)
+				}
+			}
+			if len(confirmados) == 0 {
+				continue
 			}
 			if status == StatusAvisoEntregue && it.PendNumero > 0 {
 				var res sql.Result
 				switch it.TipoAviso {
 				case AvisoResposta:
 					if len(it.ItensVersao) > 0 {
-						for cod, ver := range it.ItensVersao {
-							if _, err := tx.ExecContext(ctx, `UPDATE pendencia_item SET avisada_versao = ?
-								WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND item_codigo = ? AND resposta_versao = ?`,
-								ver, alvo.Projeto, alvo.Ref, it.PendNumero, cod, ver); err != nil {
+						for _, u := range confirmados {
+							if _, err := tx.ExecContext(ctx, `UPDATE pendencia_item SET avisada_versao = GREATEST(avisada_versao, ?)
+								WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND item_codigo = ? AND resposta_versao >= ?`,
+								u.versao, alvo.Projeto, alvo.Ref, it.PendNumero, u.codigo, u.versao); err != nil {
 								return err
 							}
 						}
@@ -300,13 +400,17 @@ func (s *Store) ConsumirAviso(ctx context.Context, it ChaveAvisoEntrega, por str
 		por = "coordenador"
 	}
 	return s.escrever(ctx, func(tx *tx) error {
+		_, units, errVal := validarCoerenciaChaveAviso(it)
+		if errVal != nil {
+			return errVal
+		}
 		alvo, err := operarUS(ctx, tx, refs.US{Projeto: it.Projeto, Ref: it.Ref}, nil)
 		if err != nil {
 			return err
 		}
 		agora := s.agora()
 
-		// B5 (R4): antes de gravar qualquer chave de resposta em aviso_entrega, valida que a
+		// B5 (R4/R5): antes de gravar qualquer chave de resposta em aviso_entrega, valida que a
 		// pendência e a versão lida EXISTEM de fato no banco (recusa ausência de versão e chave futura!).
 		ehResposta := it.TipoAviso == AvisoResposta || it.TipoEfeito == TipoEfeitoRespostaItem || it.TipoEfeito == TipoEfeitoRespostaPendencia
 		if ehResposta && it.PendNumero > 0 {
@@ -324,23 +428,20 @@ func (s *Store) ConsumirAviso(ctx context.Context, it ChaveAvisoEntrega, por str
 				if len(it.ItensVersao) == 0 {
 					return uso("consumo de resposta em lote exige itens_versao com a versão efetivamente lida", "informe --item <codigo>=<versao>")
 				}
-				for cod, ver := range it.ItensVersao {
-					if ver < 1 {
-						return uso(fmt.Sprintf("versão inválida %d para item %q (use >= 1)", ver, cod), "")
-					}
+				for _, u := range units {
 					var itRespVer int
 					errI := tx.QueryRowContext(ctx, `SELECT resposta_versao FROM pendencia_item
 						WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND item_codigo = ?`,
-						alvo.Projeto, alvo.Ref, it.PendNumero, cod).Scan(&itRespVer)
+						alvo.Projeto, alvo.Ref, it.PendNumero, u.codigo).Scan(&itRespVer)
 					if errI == sql.ErrNoRows {
-						return naoEncontrado(fmt.Sprintf("item %q não encontrado em %s/%d#P%d", cod, alvo.Projeto, alvo.Ref, it.PendNumero), "")
+						return naoEncontrado(fmt.Sprintf("item %q não encontrado em %s/%d#P%d", u.codigo, alvo.Projeto, alvo.Ref, it.PendNumero), "")
 					}
 					if errI != nil {
 						return errI
 					}
-					if ver > itRespVer {
+					if u.versao > itRespVer {
 						return conflito("versao_inexistente",
-							fmt.Sprintf("item %q de %s/%d#P%d está na versão %d; não é possível consumir versão futura %d", cod, alvo.Projeto, alvo.Ref, it.PendNumero, itRespVer, ver),
+							fmt.Sprintf("item %q de %s/%d#P%d está na versão %d; não é possível consumir versão futura %d", u.codigo, alvo.Projeto, alvo.Ref, it.PendNumero, itRespVer, u.versao),
 							"releia a pendência e consuma apenas versões já existentes")
 					}
 				}
@@ -356,54 +457,68 @@ func (s *Store) ConsumirAviso(ctx context.Context, it ChaveAvisoEntrega, por str
 			}
 		}
 
-		// S4 (R4): disputa exclusiva com o daemon na mesma linha de aviso_entrega.
-		// Reserva ativa de outro emissor NUNCA pode ser sobrescrita; consumidor automático ("espera")
-		// também não reivindica aviso já entregue, incerto ou consumido!
-		var exProj, exStatus string
-		var exRef int
-		var exOnda int64
-		var exEmissor, exResEm sql.NullString
-		errEx := tx.QueryRowContext(ctx, `SELECT projeto, ref, onda_id, status, emissor, reservada_em FROM aviso_entrega WHERE chave = ?`, it.Chave).
-			Scan(&exProj, &exRef, &exOnda, &exStatus, &exEmissor, &exResEm)
-		if errEx == nil {
-			if exProj != alvo.Projeto || exRef != alvo.Ref || exOnda != alvo.ondaID {
-				return naoEncontrado("chave de aviso pertence a outro titular/escopo", "")
-			}
-			if exStatus == StatusAvisoReservada && !reservaExpirada(exResEm, agora, TTLReservaAvisoPadrao) {
-				if !exEmissor.Valid || exEmissor.String != por {
-					return conflito("aviso_reservado_em_curso",
-						fmt.Sprintf("aviso %q já está reservado em curso por %q", it.Chave, exEmissor.String),
-						"aguarde a conclusão do emissor titular")
+		// S4 (R5): verifica TODAS as chaves unitárias ANTES de gravar qualquer consumo (tudo ou nada).
+		// Se A estiver reservada pelo daemon, consumir A+B ou A falha sem gravar nada!
+		type estadoExistente struct {
+			u      chaveUnitaria
+			existe bool
+		}
+		verificados := make([]estadoExistente, 0, len(units))
+		for _, u := range units {
+			var exProj, exStatus string
+			var exRef int
+			var exOnda int64
+			var exEmissor, exResEm sql.NullString
+			errEx := tx.QueryRowContext(ctx, `SELECT projeto, ref, onda_id, status, emissor, reservada_em FROM aviso_entrega WHERE chave = ?`, u.chave).
+				Scan(&exProj, &exRef, &exOnda, &exStatus, &exEmissor, &exResEm)
+			if errEx == nil {
+				if exProj != alvo.Projeto || exRef != alvo.Ref || exOnda != alvo.ondaID {
+					return naoEncontrado("chave de aviso pertence a outro titular/escopo", "")
 				}
-			}
-			if por == "espera" {
-				if exStatus == StatusAvisoReservada || exStatus == StatusAvisoEntregue || exStatus == StatusAvisoIncerta || exStatus == StatusAvisoConsumida {
-					return conflito("aviso_ja_reivindicado",
-						fmt.Sprintf("aviso %q já possui estado %q e não pode ser reivindicado novamente pela espera", it.Chave, exStatus),
-						"nenhuma ação necessária; o aviso já foi tratado ou está em curso/incerto")
+				if exStatus == StatusAvisoReservada && !reservaExpirada(exResEm, agora, TTLReservaAvisoPadrao) {
+					if !exEmissor.Valid || exEmissor.String != por {
+						return conflito("aviso_reservado_em_curso",
+							fmt.Sprintf("aviso %q já está reservado em curso por %q", u.chave, exEmissor.String),
+							"aguarde a conclusão do emissor titular")
+					}
 				}
-			}
-			if _, err = tx.ExecContext(ctx, `UPDATE aviso_entrega
-				SET status = ?, consumida_em = COALESCE(consumida_em, ?), consumida_por = COALESCE(consumida_por, ?), atualizada_em = ?
-				WHERE chave = ? AND projeto = ? AND ref = ? AND onda_id = ?`,
-				StatusAvisoConsumida, agora, por, agora, it.Chave, alvo.Projeto, alvo.Ref, alvo.ondaID); err != nil {
-				return err
-			}
-		} else if errEx != sql.ErrNoRows {
-			return errEx
-		} else {
-			var maqID *int64
-			if ml, _, ok := maquinaDoContexto(ctx); ok && ml.Chave != "" {
-				var mid int64
-				if errM := tx.QueryRowContext(ctx, `SELECT id FROM maquina WHERE chave = ? LIMIT 1`, ml.Chave).Scan(&mid); errM == nil && mid > 0 {
-					maqID = &mid
+				if por == "espera" {
+					if exStatus == StatusAvisoReservada || exStatus == StatusAvisoEntregue || exStatus == StatusAvisoIncerta || exStatus == StatusAvisoConsumida {
+						return conflito("aviso_ja_reivindicado",
+							fmt.Sprintf("aviso %q já possui estado %q e não pode ser reivindicado novamente pela espera", u.chave, exStatus),
+							"nenhuma ação necessária; o aviso já foi tratado ou está em curso/incerto")
+					}
 				}
+				verificados = append(verificados, estadoExistente{u: u, existe: true})
+			} else if errEx == sql.ErrNoRows {
+				verificados = append(verificados, estadoExistente{u: u, existe: false})
+			} else {
+				return errEx
 			}
-			if _, err = tx.ExecContext(ctx, `INSERT INTO aviso_entrega
-				(chave, onda_id, projeto, ref, coordenador, maquina_id, tipo_efeito, referencia, versao, status, consumida_em, consumida_por, atualizada_em)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				it.Chave, alvo.ondaID, alvo.Projeto, alvo.Ref, it.Coordenador, maqID, it.TipoEfeito, it.Referencia, it.Versao, StatusAvisoConsumida, agora, por, agora); err != nil {
-				return err
+		}
+
+		var maqID *int64
+		if ml, _, ok := maquinaDoContexto(ctx); ok && ml.Chave != "" {
+			var mid int64
+			if errM := tx.QueryRowContext(ctx, `SELECT id FROM maquina WHERE chave = ? LIMIT 1`, ml.Chave).Scan(&mid); errM == nil && mid > 0 {
+				maqID = &mid
+			}
+		}
+		for _, v := range verificados {
+			if v.existe {
+				if _, err = tx.ExecContext(ctx, `UPDATE aviso_entrega
+					SET status = ?, consumida_em = COALESCE(consumida_em, ?), consumida_por = COALESCE(consumida_por, ?), atualizada_em = ?
+					WHERE chave = ? AND projeto = ? AND ref = ? AND onda_id = ?`,
+					StatusAvisoConsumida, agora, por, agora, v.u.chave, alvo.Projeto, alvo.Ref, alvo.ondaID); err != nil {
+					return err
+				}
+			} else {
+				if _, err = tx.ExecContext(ctx, `INSERT INTO aviso_entrega
+					(chave, onda_id, projeto, ref, coordenador, maquina_id, tipo_efeito, referencia, versao, status, consumida_em, consumida_por, atualizada_em)
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					v.u.chave, alvo.ondaID, alvo.Projeto, alvo.Ref, it.Coordenador, maqID, it.TipoEfeito, it.Referencia, v.u.versao, StatusAvisoConsumida, agora, por, agora); err != nil {
+					return err
+				}
 			}
 		}
 

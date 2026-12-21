@@ -135,6 +135,7 @@ var versaoMinimaMetodo = map[string]int{
 	"RegistrarRedesenhoTecnico":    16,
 	"RegistrarEscaladaTecnica":     16,
 	"ReconciliarClassesTecnicas":   16,
+	"AuditarLegadaTecnica":         16,
 }
 
 // ConferirMetodoNaVersao devolve erro acionável (antes de qualquer efeito) quando um cliente

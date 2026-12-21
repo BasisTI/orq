@@ -529,3 +529,7 @@ func (c *Cliente) RegistrarEscaladaTecnica(ctx context.Context, coord *central.C
 func (c *Cliente) ReconciliarClassesTecnicas(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoReconciliacaoTecnica) (central.ResultadoReconciliacaoTecnica, error) {
 	return um[central.ResultadoReconciliacaoTecnica](ctx, c, "ReconciliarClassesTecnicas", coord, ref, p)
 }
+
+func (c *Cliente) AuditarLegadaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.AuditoriaLegada) (central.RevisaoClasseDecisao, error) {
+	return um[central.RevisaoClasseDecisao](ctx, c, "AuditarLegadaTecnica", coord, ref, p)
+}

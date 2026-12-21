@@ -109,6 +109,7 @@ var titulosDoDiario = map[string]string{
 	"us.classe_escalada_tecnica": "Escalada técnica pós-redesenho registrada",
 	"us.classe_impedimento":      "Impedimento técnico de recorrência registrado",
 	"us.classe_reconciliada":     "Classes técnicas legadas reconciliadas",
+	"us.classe_legada_auditada":  "Elegibilidade técnica de classe legada auditada",
 	"pend.itens_responder":       "Itens de pendência consolidada respondidos",
 	"us.intervencao_sessao":      "Sessão vigente da intervenção atualizada",
 	"onda.consumo_importado":     "Consumo do coordenador importado",
