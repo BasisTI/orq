@@ -18,8 +18,8 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // Versao é a versão da API. Suba quando um método mudar de assinatura ou de sentido, inclusive
 // quando um tipo que cruza a API ganhar campo: o servidor aceita a janela móvel [VersaoMinima..Versao]
 // (versão atual e pelo menos duas versões publicadas anteriores em main) e recusa fora dela.
-// (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142; v9 inclui observação e aviso de CI 2D / orq #143; v10 inclui métricas integradas 2E com espera de CI, P50/P90 e lacunas / orq #144; v11 inclui retomada idempotente, classes de causa por PR/achado e métricas de recorrência / orq #145; v12 inclui a intervenção só de consulta e a vigência do despacho na intervenção / orq #145 R12; v13 vincula a decisão à tentativa e fornece as opções do episódio; v14 introduz janela móvel de compatibilidade, aviso antecipado e diagnóstico por componente / orq #151; v15 inclui telemetria sanitizada e consulta de consumo de ferramentas do coordenador / orq #146.)
-const Versao = 15
+// (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142; v9 inclui observação e aviso de CI 2D / orq #143; v10 inclui métricas integradas 2E com espera de CI, P50/P90 e lacunas / orq #144; v11 inclui retomada idempotente, classes de causa por PR/achado e métricas de recorrência / orq #145; v12 inclui a intervenção só de consulta e a vigência do despacho na intervenção / orq #145 R12; v13 vincula a decisão à tentativa e fornece as opções do episódio; v14 introduz janela móvel de compatibilidade, aviso antecipado e diagnóstico por componente / orq #151; v15 inclui telemetria sanitizada e consulta de consumo de ferramentas do coordenador / orq #146; v16 inclui recorrências técnicas com redesenho/escalada/impedimento, pendências consolidadas com respostas por item, reconciliação seletiva e controle durável de avisos / orq #158.)
+const Versao = 16
 
 // Rotas e cabeçalho da API.
 const (
@@ -72,6 +72,7 @@ type Central interface {
 	AbrirPendencia(ctx context.Context, coord *central.Coordenador, ref refs.US, tipo, texto, pane string) (central.Pendencia, error)
 	AbrirValidacao(ctx context.Context, coord *central.Coordenador, ref refs.US, sha, pane string) (central.Pendencia, error)
 	ResponderPendencia(ctx context.Context, coord *central.Coordenador, p refs.Pend, r central.Resposta) (central.Pendencia, error)
+	ResponderItensPendencia(ctx context.Context, coord *central.Coordenador, p refs.Pend, req central.PedidoRespostaItens) (central.Pendencia, error)
 	ResolverPendencia(ctx context.Context, coord *central.Coordenador, p refs.Pend, resposta string) (central.Pendencia, error)
 	ListarPendencias(ctx context.Context, f central.FiltroPendencias) ([]central.Pendencia, error)
 	VerPendencia(ctx context.Context, coord *central.Coordenador, p refs.Pend) (central.Pendencia, error)
@@ -81,7 +82,12 @@ type Central interface {
 	ConferirArquivoPendencia(ctx context.Context, u refs.US, slug, arquivo, hash string) (bool, error)
 	AvisosPendentes(ctx context.Context) ([]central.Aviso, error)
 	MarcarAvisada(ctx context.Context, a central.Aviso) error
+	MarcarAvisadas(ctx context.Context, avisos []central.Aviso) error
 	RegistrarFalhaAviso(ctx context.Context, a central.Aviso, motivo string) error
+	ReservarAvisos(ctx context.Context, emissor string, itens []central.ChaveAvisoEntrega) ([]central.ChaveAvisoEntrega, error)
+	ConfirmarEntregaAvisos(ctx context.Context, emissor string, itens []central.ChaveAvisoEntrega, status, motivo string) error
+	ConsumirAviso(ctx context.Context, it central.ChaveAvisoEntrega, por string) error
+	ListarAvisosEntrega(ctx context.Context, ref *refs.US, status string) ([]central.AvisoEntrega, error)
 
 	// Mensagens ao coordenador.
 	VerMensagem(ctx context.Context, id int64) (central.Mensagem, error)
@@ -146,6 +152,9 @@ type Central interface {
 	AprovarPR(ctx context.Context, coord *central.Coordenador, ref refs.US, a central.AprovacaoPR) (central.PRAprovada, error)
 	RegistrarAchadoRevisao(ctx context.Context, coord *central.Coordenador, ref refs.US, n central.NovoAchadoRevisao) (central.ResultadoAchadoRevisao, error)
 	RegistrarDecisaoClasse(ctx context.Context, coord *central.Coordenador, ref refs.US, d central.DecisaoClasse) (central.RevisaoClasseDecisao, error)
+	RegistrarRedesenhoTecnico(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.RedesenhoTecnico) (central.ResultadoRedesenhoTecnico, error)
+	RegistrarEscaladaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.EscaladaTecnica) ([]central.RevisaoClasseDecisao, error)
+	ReconciliarClassesTecnicas(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoReconciliacaoTecnica) (central.ResultadoReconciliacaoTecnica, error)
 	ConsultarRecorrencia(ctx context.Context, coord *central.Coordenador, f central.FiltroRecorrencia) (central.RelatorioRecorrencia, error)
 
 	// Observação consolidada e aviso antecipado de CI (US #143).
@@ -180,9 +189,10 @@ var metodos = map[string]bool{
 	"CriarOnda": true, "AdicionarUS": true, "VerOnda": false, "OndaAberta": false, "ListarOndas": false,
 	"EncerrarOnda": true, "EncerrarOndaSePronta": true, "ProximaUS": false, "PanesEsperados": false, "PaneEsperadoDe": false,
 	"AtualizarStatus": true, "DefinirEspera": true, "RegistrarRevisao": true, "RegistrarTelemetria": true, "ConsultarMetricas": false, "RegistrarConsumo": true, "ConsultarConsumo": false, "AdicionarMR": true, "RemoverMR": true, "DefinirPrecondicaoMR": true, "LocalizarUS": false,
-	"AbrirPendencia": true, "AbrirValidacao": true, "ResponderPendencia": true, "ResolverPendencia": true,
+	"AbrirPendencia": true, "AbrirValidacao": true, "ResponderPendencia": true, "ResponderItensPendencia": true, "ResolverPendencia": true,
 	"ListarPendencias": false, "VerPendencia": false, "HistoricoRespostas": false, "RegistrarPendencia": true,
-	"PendenciasImportadas": false, "ConferirArquivoPendencia": true, "AvisosPendentes": false, "MarcarAvisada": true, "RegistrarFalhaAviso": true,
+	"PendenciasImportadas": false, "ConferirArquivoPendencia": true, "AvisosPendentes": false, "MarcarAvisada": true, "MarcarAvisadas": true, "RegistrarFalhaAviso": true,
+	"ReservarAvisos": true, "ConfirmarEntregaAvisos": true, "ConsumirAviso": true, "ListarAvisosEntrega": false,
 	"VerMensagem": false, "ListarMensagens": false, "ResponderMensagem": true, "MensagensParaAvisar": false,
 	"MarcarMensagemAvisada": true, "RegistrarFalhaAvisoMensagem": true,
 	"RegistrarSpec": true, "LerSpec": false, "SpecDaUS": false, "SpecsParaConferir": false, "GravarConferenciaSpec": true,
@@ -195,7 +205,7 @@ var metodos = map[string]bool{
 	"ListarReservas": false, "CapacidadeMaquina": false, "DefinirCapacidadeMaquina": true,
 	"RegistrarDespacho": true, "RegistrarConferenciaDespacho": true,
 	"SolicitarRetomada": true, "AtualizarRetomada": true, "ListarRetomadas": false, "RegistrarIntervencaoDespacho": true, "AbrirDecisaoReenvio": true,
-	"AprovarPR": true, "RegistrarAchadoRevisao": true, "RegistrarDecisaoClasse": true, "ConsultarRecorrencia": false,
+	"AprovarPR": true, "RegistrarAchadoRevisao": true, "RegistrarDecisaoClasse": true, "RegistrarRedesenhoTecnico": true, "RegistrarEscaladaTecnica": true, "ReconciliarClassesTecnicas": true, "ConsultarRecorrencia": false,
 	"AssinarCI": true, "CancelarAssinaturaCI": true, "ListarAssinaturasCI": false,
 	"RegistrarObservacaoCI": true, "RegistrarSinalCI": true, "AvisosCIPendentes": false,
 	"MarcarAvisoCIEntregue": true, "RegistrarFalhaAvisoCI": true, "ListarSinaisCI": false,

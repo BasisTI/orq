@@ -24,6 +24,9 @@ type NovaPendencia struct {
 	Hash    string // sha256 do arquivo, para notar que mudou depois do registro
 	// SHA é a cabeça da MR da spec que o importador leu na forja; só a validação o usa (e o exige).
 	SHA string
+	// Lote e Itens definem uma pendência consolidada com respostas individuais por item (US #158).
+	Lote  *LotePendencia      `json:"lote,omitempty"`
+	Itens []NovoItemPendencia `json:"itens,omitempty"`
 }
 
 // ResultadoRegistro diz o que RegistrarPendencia fez.
@@ -82,9 +85,69 @@ func (s *Store) RegistrarPendencia(ctx context.Context, n NovaPendencia) (Result
 			}
 			n.Titulo = TituloValidacao(alvo.Ref)
 		}
-		opcoes, err := ValidarOpcoes(n.Tipo, n.Opcoes)
-		if err != nil {
-			return err
+		ehLote := n.Lote != nil || len(n.Itens) > 0
+		var loteHash string
+		if ehLote {
+			if n.Tipo != "decisao" {
+				return uso("pendência em lote precisa ter tipo decisao", "")
+			}
+			if err := validarItensLote(n.Lote, n.Itens); err != nil {
+				return err
+			}
+			loteHash = calcularHashFechamentoLote(*n.Lote, n.Itens)
+			// Unicidade na Store por (projeto, ref, ciclo, pr_url, rodada), independente do slug.
+			var numEx int
+			var hashEx sql.NullString
+			errLote := tx.QueryRowContext(ctx, `SELECT numero, lote_fechamento_hash FROM pendencia
+				WHERE projeto = ? AND ref = ? AND eh_lote = TRUE AND lote_ciclo = ? AND lote_pr_url = ? AND lote_rodada = ?`,
+				alvo.Projeto, alvo.Ref, n.Lote.Ciclo, n.Lote.PRURL, n.Lote.Rodada).Scan(&numEx, &hashEx)
+			if errLote == nil {
+				if hashEx.Valid && hashEx.String == loteHash {
+					numero = numEx
+					res.Criada = false
+					return nil
+				}
+				return conflito("lote_divergente", fmt.Sprintf("já existe lote consolidado %s/%d#P%d para %s ciclo %d rodada %d com conjunto de itens diferente", alvo.Projeto, alvo.Ref, numEx, n.Lote.PRURL, n.Lote.Ciclo, n.Lote.Rodada), "reconcilie o fechamento da rodada antes de republicar")
+			} else if !semLinha(errLote) {
+				return errLote
+			}
+			// Valida TODOS os vínculos de escalada antes de qualquer escrita (nenhuma escrita parcial!).
+			for _, it := range n.Itens {
+				if it.EscaladaCodigo == nil || *it.EscaladaCodigo == "" {
+					continue
+				}
+				var escNat, escSt, escPR string
+				var escCiclo int
+				var escPendNum *int
+				errEsc := tx.QueryRowContext(ctx, `SELECT natureza, status, pr_url, ciclo, pendencia_numero
+					FROM revisao_classe_decisao
+					WHERE projeto = ? AND ref = ? AND LOWER(escalada_codigo) = ?`,
+					alvo.Projeto, alvo.Ref, *it.EscaladaCodigo).Scan(&escNat, &escSt, &escPR, &escCiclo, &escPendNum)
+				if semLinha(errEsc) {
+					return conflito("escopo_divergente", fmt.Sprintf("item %q referencia escalada %q inexistente na US %s", it.Codigo, *it.EscaladaCodigo, alvo.Chave()), "")
+				}
+				if errEsc != nil {
+					return errEsc
+				}
+				if escPR != n.Lote.PRURL || escCiclo != n.Lote.Ciclo {
+					return conflito("escopo_divergente", fmt.Sprintf("item %q referencia escalada %q de outro escopo (%s ciclo %d != %s ciclo %d)", it.Codigo, *it.EscaladaCodigo, escPR, escCiclo, n.Lote.PRURL, n.Lote.Ciclo), "")
+				}
+				if escNat != NaturezaRecorrenciaHumana || escSt != StatusDecisaoClasseAberta {
+					return conflito("episodio_nao_elegivel", fmt.Sprintf("item %q referencia escalada %q não elegível para decisão humana (natureza=%s, status=%s)", it.Codigo, *it.EscaladaCodigo, escNat, escSt), "")
+				}
+				if escPendNum != nil {
+					return conflito("vinculo_duplicado", fmt.Sprintf("escalada %q já vinculada à pendência #P%d", *it.EscaladaCodigo, *escPendNum), "")
+				}
+			}
+		}
+		var opcoes []Opcao
+		if !ehLote {
+			opcoes, err = ValidarOpcoes(n.Tipo, n.Opcoes)
+			if err != nil {
+				return err
+			}
+		} else {
+			opcoes = []Opcao{}
 		}
 		if err := linhaValida("titulo", n.Titulo, limiteTitulo, true); err != nil {
 			return err
@@ -102,10 +165,42 @@ func (s *Store) RegistrarPendencia(ctx context.Context, n NovaPendencia) (Result
 		if err := tx.QueryRowContext(ctx, `UPDATE us SET proxima_pendencia = proxima_pendencia + 1 WHERE projeto = ? AND ref = ? RETURNING proxima_pendencia - 1`, alvo.Projeto, alvo.Ref).Scan(&numero); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO pendencia (projeto, ref, numero, tipo, texto, aberta, aberta_em, detalhe, opcoes, slug, arquivo, arquivo_hash, autor, sha_validacao)
-			VALUES (?, ?, ?, ?, ?, TRUE, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			alvo.Projeto, alvo.Ref, numero, n.Tipo, n.Titulo, s.agora(), n.Detalhe, string(oj), n.Slug, n.Arquivo, n.Hash, n.Autor, nulo(n.SHA)); err != nil {
+		var lotePR, loteHashCol any
+		var loteCicloCol, loteRodadaCol any
+		if ehLote {
+			lotePR = n.Lote.PRURL
+			loteCicloCol = n.Lote.Ciclo
+			loteRodadaCol = n.Lote.Rodada
+			loteHashCol = loteHash
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO pendencia (projeto, ref, numero, tipo, texto, aberta, aberta_em, detalhe, opcoes, slug, arquivo, arquivo_hash, autor, sha_validacao, eh_lote, lote_pr_url, lote_ciclo, lote_rodada, lote_fechamento_hash)
+			VALUES (?, ?, ?, ?, ?, TRUE, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			alvo.Projeto, alvo.Ref, numero, n.Tipo, n.Titulo, s.agora(), n.Detalhe, string(oj), n.Slug, n.Arquivo, n.Hash, n.Autor, nulo(n.SHA), ehLote, lotePR, loteCicloCol, loteRodadaCol, loteHashCol); err != nil {
 			return err
+		}
+		if ehLote {
+			pendChave := fmt.Sprintf("%s/%d#P%d", alvo.Projeto, alvo.Ref, numero)
+			agora := s.agora()
+			for idx, it := range n.Itens {
+				itOp, err := json.Marshal(it.Opcoes)
+				if err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO pendencia_item
+					(projeto, ref, pendencia_numero, item_codigo, ordem, titulo, classe_causa, escalada_codigo, efeito, recomendacao, opcoes)
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					alvo.Projeto, alvo.Ref, numero, it.Codigo, idx+1, it.Titulo, it.ClasseCausa, it.EscaladaCodigo, strings.TrimSpace(it.Efeito), strings.TrimSpace(it.Recomendacao), string(itOp)); err != nil {
+					return err
+				}
+				if it.EscaladaCodigo != nil && *it.EscaladaCodigo != "" {
+					if _, err := tx.ExecContext(ctx, `UPDATE revisao_classe_decisao
+						SET pendencia_numero = ?, pendencia_chave = ?, pendencia_item_codigo = ?, atualizada_em = ?
+						WHERE projeto = ? AND ref = ? AND LOWER(escalada_codigo) = ?`,
+						numero, pendChave, it.Codigo, agora, alvo.Projeto, alvo.Ref, *it.EscaladaCodigo); err != nil {
+						return err
+					}
+				}
+			}
 		}
 		detalhe := map[string]any{"id": refs.PendID(alvo.Ref, numero), "tipo": n.Tipo, "texto": n.Titulo, "origem": "arquivo", "slug": n.Slug, "arquivo": n.Arquivo, "autor": n.Autor, "opcoes": len(opcoes)}
 		if n.SHA != "" {
@@ -232,22 +327,34 @@ func (s *Store) AvisosPendentes(ctx context.Context) ([]Aviso, error) {
 		if err != nil {
 			return err
 		}
-		ps, err := carregarPendenciasSQL(ctx, tx, false, `WHERE p.aberta AND (
-			(p.respondida_em IS NOT NULL AND p.avisada_em IS NULL) OR
-			(p.respondida_em IS NULL AND p.slug IS NOT NULL AND p.abertura_avisada_em IS NULL))`+filtro+`
+		// US #158: inclui respostas parciais de lotes (eh_lote AND resposta_versao > 0 AND avisada_em IS NULL)
+		// e exclui lotes quando o consumidor na API é incapaz (< v16), mantendo-os devidos na fila.
+		filtroLote := ""
+		if vAPI, ok := VersaoAPIDoContexto(ctx); ok && vAPI < 16 {
+			filtroLote = " AND NOT p.eh_lote"
+		}
+		ps, err := carregarPendenciasSQL(ctx, tx, false, `WHERE p.aberta`+filtroLote+` AND (
+			((p.respondida_em IS NOT NULL OR (p.eh_lote AND p.resposta_versao > 0)) AND p.avisada_em IS NULL) OR
+			(p.respondida_em IS NULL AND (NOT p.eh_lote OR p.resposta_versao = 0) AND p.slug IS NOT NULL AND p.abertura_avisada_em IS NULL))`+filtro+`
 			ORDER BY COALESCE(p.respondida_em, p.aberta_em), p.id`, args...)
 		if err != nil {
 			return err
 		}
 		for _, p := range ps {
 			a := Aviso{Tipo: AvisoAbertura, Pendencia: p, Coordenador: p.Coordenador}
-			if p.RespondidaEm != nil {
+			if p.RespondidaEm != nil || (p.EhLote && p.RespostaVersao > 0) {
 				a.Tipo = AvisoResposta
 				if p.RespostaOpcao != nil {
 					if o, ok := achar(p.Opcoes, *p.RespostaOpcao); ok {
 						a.Opcao = &o
 					}
 				}
+			}
+			// Ignora avisos já consumidos ou em estado incerto na tabela durável aviso_entrega.
+			var stDuravel string
+			errSt := tx.QueryRowContext(ctx, `SELECT status FROM aviso_entrega WHERE chave = ?`, ChaveDuravelAviso(a)).Scan(&stDuravel)
+			if errSt == nil && (stDuravel == StatusAvisoConsumida || stDuravel == StatusAvisoIncerta) {
+				continue
 			}
 			if a.Pane, err = paneDeAviso(ctx, tx, p.OndaID); err != nil {
 				return err
@@ -272,7 +379,7 @@ func (s *Store) MarcarAvisada(ctx context.Context, a Aviso) error {
 		var res sql.Result
 		switch a.Tipo {
 		case AvisoResposta:
-			res, err = tx.ExecContext(ctx, `UPDATE pendencia SET avisada_em = ?, aviso_falhou_em = NULL WHERE projeto = ? AND ref = ? AND numero = ? AND resposta_versao = ? AND respondida_em IS NOT NULL AND avisada_em IS NULL`,
+			res, err = tx.ExecContext(ctx, `UPDATE pendencia SET avisada_em = ?, aviso_falhou_em = NULL WHERE projeto = ? AND ref = ? AND numero = ? AND resposta_versao = ? AND (respondida_em IS NOT NULL OR (eh_lote AND resposta_versao > 0)) AND avisada_em IS NULL`,
 				s.agora(), alvo.Projeto, alvo.Ref, a.Pendencia.Numero, a.Pendencia.RespostaVersao)
 		default:
 			res, err = tx.ExecContext(ctx, `UPDATE pendencia SET abertura_avisada_em = ?, aviso_falhou_em = NULL WHERE projeto = ? AND ref = ? AND numero = ? AND resposta_versao = ? AND abertura_avisada_em IS NULL`,

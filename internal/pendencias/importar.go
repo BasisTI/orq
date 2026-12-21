@@ -269,7 +269,7 @@ func (i *Importador) processar(ctx context.Context, raiz *os.Root, l local, conh
 		}
 	}
 	res, err := i.St.RegistrarPendencia(ctx, central.NovaPendencia{US: l.us, Tipo: a.Tipo, Titulo: a.Titulo, Autor: a.Autor, Detalhe: a.Detalhe,
-		Opcoes: a.Opcoes, Slug: l.slug, Arquivo: l.path, Hash: hash, SHA: sha})
+		Opcoes: a.Opcoes, Lote: a.Lote, Itens: a.Itens, Slug: l.slug, Arquivo: l.path, Hash: hash, SHA: sha})
 	if err != nil {
 		if e := output.AsError(err); problemaDoArquivo(e) {
 			return i.recusar(raiz, l, r, &ErroArquivo{Problemas: []Problema{{Motivo: e.Cause + recoveryDe(e)}}}), nil

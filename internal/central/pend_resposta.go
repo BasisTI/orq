@@ -154,11 +154,11 @@ func (s *Store) ResponderPendencia(ctx context.Context, coord *Coordenador, p re
 			por = quem.ID
 		}
 		id := refs.PendID(alvo.Ref, p.Numero)
-		var aberta bool
+		var aberta, ehLote bool
 		var opcoesJSON, textoAntes, porAntes, emAntes *string
 		var opcaoAntes *int
-		err = tx.QueryRowContext(ctx, `SELECT aberta, opcoes, resposta, resposta_opcao, respondida_por, respondida_em FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
-			alvo.Projeto, alvo.Ref, p.Numero).Scan(&aberta, &opcoesJSON, &textoAntes, &opcaoAntes, &porAntes, &emAntes)
+		err = tx.QueryRowContext(ctx, `SELECT aberta, eh_lote, opcoes, resposta, resposta_opcao, respondida_por, respondida_em FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
+			alvo.Projeto, alvo.Ref, p.Numero).Scan(&aberta, &ehLote, &opcoesJSON, &textoAntes, &opcaoAntes, &porAntes, &emAntes)
 		if semLinha(err) {
 			return naoEncontrado(fmt.Sprintf("%s não existe em %s", id, alvo.Chave()), "veja as pendências com orq pend list")
 		}
@@ -167,6 +167,9 @@ func (s *Store) ResponderPendencia(ctx context.Context, coord *Coordenador, p re
 		}
 		if !aberta {
 			return conflito("pendencia_resolvida", id+" já foi resolvida; a resposta não muda mais", "")
+		}
+		if ehLote {
+			return conflito("pendencia_em_lote", id+" é uma pendência consolidada em lote e exige resposta por item", "use orq pend responder "+id+" --item <codigo>=<opcao>")
 		}
 		opcoes := decodificarOpcoes(opcoesJSON)
 		var escolhida Opcao

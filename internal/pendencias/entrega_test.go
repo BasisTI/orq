@@ -29,6 +29,13 @@ func (s *semEscrita) MarcarAvisada(ctx context.Context, a central.Aviso) error {
 	return s.Central.MarcarAvisada(ctx, a)
 }
 
+func (s *semEscrita) ConfirmarEntregaAvisos(ctx context.Context, emissor string, itens []central.ChaveAvisoEntrega, status, motivo string) error {
+	if s.falhando {
+		return s.erro()
+	}
+	return s.Central.ConfirmarEntregaAvisos(ctx, emissor, itens, status, motivo)
+}
+
 func (s *semEscrita) MarcarMensagemAvisada(ctx context.Context, id int64) error {
 	if s.falhando {
 		return s.erro()

@@ -220,7 +220,8 @@ func TestAvisadorNulo(t *testing.T) {
 	}
 }
 
-// No máximo um aviso por coordenador a cada ciclo: o seguinte espera o agente voltar a parado.
+// No máximo um aviso consolidado por coordenador a cada ciclo: múltiplas pendências elegíveis
+// saem juntas em 1 único prompt sem repetir ciclos extras (US #158).
 func TestUmAvisoPorCoordenadorPorCiclo(t *testing.T) {
 	a := novoAmbiente(t)
 	ctx := context.Background()
@@ -232,15 +233,16 @@ func TestUmAvisoPorCoordenadorPorCiclo(t *testing.T) {
 	if err := s.Ciclo(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if len(h.Prompts("wA:p1")) != 1 {
-		t.Fatalf("prompts = %q", h.Prompts("wA:p1"))
+	ps := h.Prompts("wA:p1")
+	if len(ps) != 1 || !strings.Contains(ps[0], "2 avisos de pendência") || !strings.Contains(ps[0], "P1") || !strings.Contains(ps[0], "P2") {
+		t.Fatalf("prompts = %q", ps)
 	}
 	h.Agente("wA:p1", "coord", "idle")
 	if err := s.Ciclo(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if ps := h.Prompts("wA:p1"); len(ps) != 2 || ps[0] == ps[1] {
-		t.Fatalf("prompts = %q", ps)
+	if ps2 := h.Prompts("wA:p1"); len(ps2) != 1 {
+		t.Fatalf("não deveria reenviar no segundo ciclo; prompts = %q", ps2)
 	}
 }
 

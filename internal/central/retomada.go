@@ -817,22 +817,10 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "coordenador_divergente_no_envio"}
 				return nil
 			}
-			var pendAberta int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pendencia WHERE projeto = ? AND ref = ? AND aberta = TRUE AND respondida_em IS NULL`,
-				alvo.Projeto, alvo.Ref).Scan(&pendAberta); err != nil {
+			if bloq, ok, err := bloqueioPendenciaERecorrencia(ctx, tx, alvo.Projeto, alvo.Ref, cicloAtual); err != nil {
 				return err
-			}
-			if pendAberta > 0 {
-				out = ResultadoRetomada{Autorizada: false, Acao: "aguardar_decisao", BloqueiaApenasUS: true, Impedimento: "pendencia_aberta"}
-				return nil
-			}
-			var decAberta int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM revisao_classe_decisao WHERE projeto = ? AND ref = ? AND ciclo = ? AND status = 'aberta'`,
-				alvo.Projeto, alvo.Ref, cicloAtual).Scan(&decAberta); err != nil {
-				return err
-			}
-			if decAberta > 0 {
-				out = ResultadoRetomada{Autorizada: false, Acao: "aguardar_decisao", BloqueiaApenasUS: true, Impedimento: "decisao_classe_aberta"}
+			} else if ok {
+				out = bloq
 				return nil
 			}
 			// O7 R12: o veto é conferido mais abaixo, contra o despacho vigente resolvido pela própria Central
@@ -1249,23 +1237,11 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			return nil
 		}
 
-		// 3. Espera por decisão humana: pendência aberta sem resposta OU decisão de classe aberta (O2).
-		var pendAberta int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pendencia WHERE projeto = ? AND ref = ? AND aberta = TRUE AND respondida_em IS NULL`,
-			alvo.Projeto, alvo.Ref).Scan(&pendAberta); err != nil {
+		// 3. Guarda centralizada: pendência aberta (simples ou item de lote) e recorrências abertas (US #158).
+		if bloq, ok, err := bloqueioPendenciaERecorrencia(ctx, tx, alvo.Projeto, alvo.Ref, cicloAtual); err != nil {
 			return err
-		}
-		if pendAberta > 0 {
-			out = ResultadoRetomada{Autorizada: false, Acao: "aguardar_decisao", BloqueiaApenasUS: true, Impedimento: "pendencia_aberta"}
-			return nil
-		}
-		var decAberta int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM revisao_classe_decisao WHERE projeto = ? AND ref = ? AND ciclo = ? AND status = 'aberta'`,
-			alvo.Projeto, alvo.Ref, cicloAtual).Scan(&decAberta); err != nil {
-			return err
-		}
-		if decAberta > 0 {
-			out = ResultadoRetomada{Autorizada: false, Acao: "aguardar_decisao", BloqueiaApenasUS: true, Impedimento: "decisao_classe_aberta"}
+		} else if ok {
+			out = bloq
 			return nil
 		}
 		// O7 R12: o veto humano é conferido logo após a validação do despacho vigente (passo 4), contra o

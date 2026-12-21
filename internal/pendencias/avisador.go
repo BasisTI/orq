@@ -115,6 +115,8 @@ type Servico struct {
 	Log func(format string, args ...any)
 	// DirEstado é onde os avisos entregues e ainda sem marca ficam em disco; vazio, só na memória.
 	DirEstado string
+	// Emissor identifica esta instância do daemon na reserva exclusiva de avisos (US #158).
+	Emissor string
 
 	ultimoErro string
 	// semMarca são os avisos já entregues cuja marcação ainda não passou (servidor sem escrever,
@@ -122,6 +124,13 @@ type Servico struct {
 	// também em DirEstado, para valer depois de um reinício.
 	semMarca map[string]bool
 	lido     bool
+}
+
+func (s *Servico) idEmissor() string {
+	if strings.TrimSpace(s.Emissor) != "" {
+		return strings.TrimSpace(s.Emissor)
+	}
+	return fmt.Sprintf("daemon-%d", os.Getpid())
 }
 
 // ArquivoEntregues guarda, no diretório de estado, os avisos entregues e ainda sem marca.
@@ -209,8 +218,38 @@ func (s *Servico) Ciclo(ctx context.Context) error {
 	return errors.Join(err1, err2)
 }
 
-// Avisar entrega os avisos devidos (pendências e mensagens ao coordenador). Manda no máximo um por
-// coordenador a cada ciclo: depois do primeiro, o agente vai a working e o próximo espera a vez.
+// chaveLocalAviso monta a chave do recibo local em avisos-entregues.json.
+func chaveLocalAviso(a central.Aviso) string {
+	return fmt.Sprintf("pendencia %s %s %s %d", a.Tipo, a.Pendencia.Chave, a.Pendencia.AbertaEm, a.Pendencia.RespostaVersao)
+}
+
+func chaveDuravelDeAviso(a central.Aviso) central.ChaveAvisoEntrega {
+	us := a.Pendencia.RefUS()
+	efeito := central.TipoEfeitoPerguntaInicial
+	if a.Tipo == central.AvisoResposta {
+		if a.Pendencia.EhLote {
+			efeito = central.TipoEfeitoRespostaItem
+		} else {
+			efeito = central.TipoEfeitoRespostaPendencia
+		}
+	}
+	return central.ChaveAvisoEntrega{
+		Chave:       central.ChaveDuravelAviso(a),
+		OndaID:      a.Pendencia.OndaID,
+		Projeto:     us.Projeto,
+		Ref:         us.Ref,
+		Coordenador: a.Coordenador,
+		TipoEfeito:  efeito,
+		Referencia:  a.Pendencia.Chave,
+		Versao:      a.Pendencia.RespostaVersao,
+		TipoAviso:   a.Tipo,
+		PendNumero:  a.Pendencia.Numero,
+	}
+}
+
+// Avisar entrega os avisos devidos (pendências e mensagens ao coordenador). Consolida em um
+// único prompt por coordenador todos os avisos elegíveis no ciclo, com reserva exclusiva
+// recuperável na Central antes do envio e recibo atômico local para tolerar falhas (US #158 C4).
 func (s *Servico) Avisar(ctx context.Context) error {
 	s.carregar()
 	atendidos := map[string]bool{}
@@ -223,53 +262,168 @@ func (s *Servico) Avisar(ctx context.Context) error {
 	if s.Imp != nil {
 		baseURL = s.Imp.BaseURL
 	}
+	emissor := s.idEmissor()
+
+	// 1. Primeiro conclui marcações pendentes de avisos já entregues (sem reenviar prompt).
+	// 2. Agrupa os avisos restantes por coordenador mantendo a ordem de aparição.
+	type grupoCoord struct {
+		coord  string
+		pane   string
+		avisos []central.Aviso
+	}
+	grupos := []*grupoCoord{}
+	idxGrupo := map[string]*grupoCoord{}
+
 	for _, a := range avisos {
 		if ctx.Err() != nil {
 			break
 		}
-		chave := fmt.Sprintf("pendencia %s %s %s %d", a.Tipo, a.Pendencia.Chave, a.Pendencia.AbertaEm, a.Pendencia.RespostaVersao)
+		chave := chaveLocalAviso(a)
 		if s.semMarca[chave] {
 			if err := s.marcar(chave, s.St.MarcarAvisada(ctx, a)); err != nil && primeiro == nil {
 				primeiro = err
+			} else if err == nil {
+				_ = s.St.ConfirmarEntregaAvisos(ctx, emissor, []central.ChaveAvisoEntrega{chaveDuravelDeAviso(a)}, central.StatusAvisoEntregue, "")
 			}
 			continue
 		}
-		if atendidos[a.Coordenador] {
+		g, ok := idxGrupo[a.Coordenador]
+		if !ok {
+			pane := ""
+			if a.Pane != nil {
+				pane = *a.Pane
+			}
+			g = &grupoCoord{coord: a.Coordenador, pane: pane}
+			idxGrupo[a.Coordenador] = g
+			grupos = append(grupos, g)
+		}
+		g.avisos = append(g.avisos, a)
+	}
+
+	for _, g := range grupos {
+		if ctx.Err() != nil {
+			break
+		}
+		if atendidos[g.coord] || len(g.avisos) == 0 {
 			continue
 		}
-		pane := ""
-		if a.Pane != nil {
-			pane = *a.Pane
+		// Reserva exclusiva na Central antes do envio ao Herdr (evita duplicação entre dois emissores).
+		pedidos := make([]central.ChaveAvisoEntrega, len(g.avisos))
+		mapaAviso := make(map[string]central.Aviso, len(g.avisos))
+		for i, a := range g.avisos {
+			c := chaveDuravelDeAviso(a)
+			pedidos[i] = c
+			mapaAviso[c.Chave] = a
 		}
-		err := s.Av.Avisar(ctx, Destino{Coordenador: a.Coordenador, Pane: pane}, TextoAviso(a, baseURL))
+		reservadas, errRes := s.St.ReservarAvisos(ctx, emissor, pedidos)
+		usandoReservaDuravel := true
+		if errRes != nil {
+			if output.AsError(errRes).Code == "operacao_incompativel_versao" {
+				// Compatibilidade graciosa com cliente/transporte em versão < 16 (avisos avulsos).
+				usandoReservaDuravel = false
+				reservadas = pedidos
+			} else {
+				if primeiro == nil {
+					primeiro = errRes
+				}
+				continue
+			}
+		}
+		if len(reservadas) == 0 {
+			continue
+		}
+		enviar := make([]central.Aviso, 0, len(reservadas))
+		for _, r := range reservadas {
+			if a, ok := mapaAviso[r.Chave]; ok {
+				enviar = append(enviar, a)
+			}
+		}
+		texto := TextoAvisoLote(enviar, baseURL)
+		err := s.Av.Avisar(ctx, Destino{Coordenador: g.coord, Pane: g.pane}, texto)
 		switch {
 		case err == nil:
 			s.ultimoErro = ""
-			atendidos[a.Coordenador] = true
-			s.entregue(chave)
-			if err := s.marcar(chave, s.St.MarcarAvisada(ctx, a)); err != nil && primeiro == nil {
-				primeiro = err
+			atendidos[g.coord] = true
+			// Grava recibo atômico local de TODO o lote antes de confirmar na Central.
+			for _, a := range enviar {
+				s.semMarca[chaveLocalAviso(a)] = true
 			}
-			s.logf("aviso %s de %s enviado a %s", a.Tipo, a.Pendencia.ID, a.Coordenador)
+			s.guardar()
+			var errConf error
+			if usandoReservaDuravel {
+				errConf = s.St.ConfirmarEntregaAvisos(ctx, emissor, reservadas, central.StatusAvisoEntregue, "")
+			} else {
+				for _, a := range enviar {
+					if e := s.St.MarcarAvisada(ctx, a); e != nil && errConf == nil {
+						errConf = e
+					}
+				}
+			}
+			if errConf != nil {
+				if primeiro == nil {
+					primeiro = errConf
+				}
+			} else {
+				for _, a := range enviar {
+					delete(s.semMarca, chaveLocalAviso(a))
+				}
+				s.guardar()
+			}
+			if len(enviar) == 1 {
+				s.logf("aviso %s de %s enviado a %s", enviar[0].Tipo, enviar[0].Pendencia.ID, g.coord)
+			} else {
+				s.logf("aviso consolidado de %d pendências enviado a %s", len(enviar), g.coord)
+			}
 		case errors.Is(err, ErrOcupado), errors.Is(err, ErrSemAvisador):
-			atendidos[a.Coordenador] = true
+			if usandoReservaDuravel {
+				_ = s.St.ConfirmarEntregaAvisos(ctx, emissor, reservadas, central.StatusAvisoFalhaPreEnvio, err.Error())
+			}
+			atendidos[g.coord] = true
 		case errors.Is(err, ErrSemCoordenador):
-			if err := s.St.RegistrarFalhaAviso(ctx, a, "agent_not_found"); err != nil && primeiro == nil {
-				primeiro = err
+			if usandoReservaDuravel {
+				_ = s.St.ConfirmarEntregaAvisos(ctx, emissor, reservadas, central.StatusAvisoFalhaPreEnvio, "agent_not_found")
+			}
+			for _, a := range enviar {
+				if err := s.St.RegistrarFalhaAviso(ctx, a, "agent_not_found"); err != nil && primeiro == nil {
+					primeiro = err
+				}
 			}
 		default:
-			// O mesmo erro a cada ciclo (herdr fora do ar, por exemplo) entra no log uma vez.
+			// Erro após possível aceite/envio incerto: registra como incerta (sem reenvio cego nem baixa silenciosa).
+			if usandoReservaDuravel {
+				_ = s.St.ConfirmarEntregaAvisos(ctx, emissor, reservadas, central.StatusAvisoIncerta, err.Error())
+			}
 			if msg := err.Error(); msg != s.ultimoErro {
 				s.ultimoErro = msg
-				s.logf("aviso %s de %s a %s: %v", a.Tipo, a.Pendencia.ID, a.Coordenador, err)
+				s.logf("aviso incerto (%d pendências) a %s: %v", len(enviar), g.coord, err)
 			}
-			atendidos[a.Coordenador] = true
+			atendidos[g.coord] = true
 		}
 	}
 	if err := s.avisarMensagens(ctx, atendidos); err != nil && primeiro == nil {
 		primeiro = err
 	}
 	return primeiro
+}
+
+// TextoAvisoLote monta 1 único aviso seguro quando há múltiplos avisos pendentes para o mesmo
+// coordenador; com apenas 1 aviso, preserva exatamente TextoAviso (avisos avulsos legítimos).
+func TextoAvisoLote(avisos []central.Aviso, base string) string {
+	if len(avisos) == 1 {
+		return TextoAviso(avisos[0], base)
+	}
+	partes := make([]string, 0, len(avisos))
+	for _, a := range avisos {
+		p := a.Pendencia
+		us := p.RefUS()
+		if a.Tipo == central.AvisoAbertura {
+			partes = append(partes, fmt.Sprintf("%s %s P%d aberta (%s)", us.Projeto, refs.Exibir(us.Ref), p.Numero, uma(p.Texto, 60)))
+		} else {
+			partes = append(partes, fmt.Sprintf("%s %s P%d respondida", us.Projeto, refs.Exibir(us.Ref), p.Numero))
+		}
+	}
+	resumo := strings.Join(partes, "; ")
+	return fmt.Sprintf("[orq] %d avisos de pendência: %s — confira com orq pend list --abertas", len(avisos), uma(resumo, 420))
 }
 
 // TextoAviso monta a linha que o coordenador recebe. O texto livre da pessoa nunca entra: o

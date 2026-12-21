@@ -12,8 +12,8 @@ import (
 
 func (a *App) usAchadoCmd() *cobra.Command {
 	var ciclo, rodada int
-	var prURL, classe, severidade, variante, sha, modelo, esforco, familia, evidencia string
-	var regressao, falsoAceite bool
+	var prURL, classe, severidade, variante, sha, modelo, esforco, familia, evidencia, natureza, justificativa string
+	var regressao, falsoAceite, decisaoImediata bool
 	cmd := &cobra.Command{
 		Use:   "achado <ref>",
 		Short: "Registra achado de revisão com classe de causa por PR e avalia escalada",
@@ -24,13 +24,15 @@ func (a *App) usAchadoCmd() *cobra.Command {
 				return err
 			}
 			n := central.NovoAchadoRevisao{
-				Rodada:      rodada,
-				PRURL:       prURL,
-				ClasseCausa: classe,
-				Severidade:  severidade,
-				Variante:    variante,
-				Regressao:   regressao,
-				FalsoAceite: falsoAceite,
+				Rodada:               rodada,
+				PRURL:                prURL,
+				ClasseCausa:          classe,
+				Severidade:           severidade,
+				Variante:             variante,
+				Regressao:            regressao,
+				FalsoAceite:          falsoAceite,
+				Natureza:             natureza,
+				AbrirDecisaoImediata: decisaoImediata,
 			}
 			if cmd.Flags().Changed("ciclo") {
 				n.Ciclo = &ciclo
@@ -50,15 +52,18 @@ func (a *App) usAchadoCmd() *cobra.Command {
 			if cmd.Flags().Changed("evidencia") {
 				n.Evidencia = &evidencia
 			}
+			if cmd.Flags().Changed("justificativa") {
+				n.Justificativa = &justificativa
+			}
 			res, err := st.RegistrarAchadoRevisao(ctx, coord, ref, n)
 			if err != nil {
 				return err
 			}
 			return a.emit(res, func(w io.Writer) error {
-				_, err := fmt.Fprintf(w, "%s c%d r%d classe=%s sev=%s ocorrencias=%d acao=%s\n",
+				_, err := fmt.Fprintf(w, "%s c%d r%d classe=%s sev=%s natureza=%s ocorrencias=%d acao=%s\n",
 					res.Achado.US, res.Achado.Ciclo, res.Achado.Rodada,
 					res.Achado.ClasseCausa, res.Achado.Severidade,
-					res.Avaliacao.OcorrenciasRodadas, res.Avaliacao.Acao)
+					res.Avaliacao.Natureza, res.Avaliacao.OcorrenciasRodadas, res.Avaliacao.Acao)
 				return err
 			})
 		},
@@ -76,6 +81,9 @@ func (a *App) usAchadoCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&regressao, "regressao", false, "marca o achado como regressão de caso anterior")
 	cmd.Flags().BoolVar(&falsoAceite, "falso-aceite", false, "marca o achado como falso aceite (ex.: defeito com CI verde)")
 	cmd.Flags().StringVar(&evidencia, "evidencia", "", "evidência curta (até 500 caracteres)")
+	cmd.Flags().StringVar(&natureza, "natureza", central.NaturezaRecorrenciaTecnica, "natureza da recorrência: tecnica ou decisao_humana")
+	cmd.Flags().StringVar(&justificativa, "justificativa", "", "justificativa verificável da classificação")
+	cmd.Flags().BoolVar(&decisaoImediata, "decisao-humana", false, "abre episódio de decisão humana imediatamente (exige --natureza decisao_humana)")
 	return cmd
 }
 
@@ -122,7 +130,7 @@ func (a *App) usPRAprovarCmd() *cobra.Command {
 
 func (a *App) usClasseDecisaoCmd() *cobra.Command {
 	var ciclo int
-	var prURL, classe, escalada, pendencia, alternativas, evidencias string
+	var prURL, classe, escalada, pendencia, item, alternativas, evidencias string
 	var resolver bool
 	cmd := &cobra.Command{
 		Use:   "classe-decisao <ref>",
@@ -142,6 +150,9 @@ func (a *App) usClasseDecisaoCmd() *cobra.Command {
 			}
 			if cmd.Flags().Changed("pendencia") {
 				d.PendenciaChave = &pendencia
+			}
+			if cmd.Flags().Changed("item") {
+				d.ItemCodigo = &item
 			}
 			if cmd.Flags().Changed("alternativas") {
 				d.Alternativas = &alternativas
@@ -164,9 +175,194 @@ func (a *App) usClasseDecisaoCmd() *cobra.Command {
 	cmd.Flags().StringVar(&classe, "classe", "", "slug da classe de causa (obrigatória)")
 	cmd.Flags().StringVar(&escalada, "escalada", "", "código único da escalada (opcional; padrão: mais recente)")
 	cmd.Flags().StringVar(&pendencia, "pendencia", "", "chave da pendência associada (ex.: orq/145#P1)")
+	cmd.Flags().StringVar(&item, "item", "", "código do item quando a pendência for um lote consolidado")
 	cmd.Flags().StringVar(&alternativas, "alternativas", "", "alternativas de desenho apresentadas")
 	cmd.Flags().StringVar(&evidencias, "evidencias", "", "evidências consolidadas da recorrência")
 	cmd.Flags().BoolVar(&resolver, "resolver", false, "marca a decisão como resolvida")
+	return cmd
+}
+
+func (a *App) usClasseRedesenhoCmd() *cobra.Command {
+	var ciclo, rodada int
+	var prURL, loteID, causa, regra, mudanca, evidencias, validos, invalidos, regressoes string
+	var execMod, execFam, revMod, revFam string
+	var classes, familiasDelta []string
+	cmd := &cobra.Command{
+		Use:   "classe-redesenho <ref>",
+		Short: "Registra redesenho técnico conjunto para classes recorrentes da mesma PR",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, st, coord, ref, err := a.preparar(cmd, args[0])
+			if err != nil {
+				return err
+			}
+			p := central.RedesenhoTecnico{
+				Rodada:             rodada,
+				PRURL:              prURL,
+				Classes:            classes,
+				LoteID:             loteID,
+				Causa:              causa,
+				RegraComportamento: regra,
+				MudancaProposta:    mudanca,
+				Evidencias:         evidencias,
+				ControlesValidos:   validos,
+				ControlesInvalidos: invalidos,
+				Regressoes:         regressoes,
+				ExecutorModelo:     execMod,
+				ExecutorFamilia:    execFam,
+				RevisorModelo:      revMod,
+				RevisorFamilia:     revFam,
+				FamiliasDelta:      familiasDelta,
+			}
+			if cmd.Flags().Changed("ciclo") {
+				p.Ciclo = &ciclo
+			}
+			res, err := st.RegistrarRedesenhoTecnico(ctx, coord, ref, p)
+			if err != nil {
+				return err
+			}
+			return a.emit(res, func(w io.Writer) error {
+				_, err := fmt.Fprintf(w, "redesenho=%s episodios=%d replay=%v\n", res.LoteID, len(res.Episodios), res.Replay)
+				return err
+			})
+		},
+	}
+	cmd.Flags().IntVar(&ciclo, "ciclo", 0, "ciclo da US (padrão: ciclo atual)")
+	cmd.Flags().IntVar(&rodada, "rodada", 0, "rodada do redesenho (obrigatório)")
+	cmd.Flags().StringVar(&prURL, "pr", "", "URL completa da PR ou MR (obrigatória)")
+	cmd.Flags().StringSliceVar(&classes, "classe", nil, "classes técnicas incluídas no redesenho (repetível)")
+	cmd.Flags().StringVar(&loteID, "lote-id", "", "identificador idempotente do redesenho")
+	cmd.Flags().StringVar(&causa, "causa", "", "causa raiz")
+	cmd.Flags().StringVar(&regra, "regra", "", "regra de comportamento / invariante")
+	cmd.Flags().StringVar(&mudanca, "mudanca", "", "mudança proposta")
+	cmd.Flags().StringVar(&evidencias, "evidencias", "", "evidências")
+	cmd.Flags().StringVar(&validos, "controles-validos", "", "controles válidos")
+	cmd.Flags().StringVar(&invalidos, "controles-invalidos", "", "controles inválidos")
+	cmd.Flags().StringVar(&regressoes, "regressoes", "", "regressões cobertas")
+	cmd.Flags().StringVar(&execMod, "executor-modelo", "", "modelo do executor")
+	cmd.Flags().StringVar(&execFam, "executor-familia", "", "família do executor")
+	cmd.Flags().StringVar(&revMod, "revisor-modelo", "", "modelo do revisor")
+	cmd.Flags().StringVar(&revFam, "revisor-familia", "", "família do revisor")
+	cmd.Flags().StringSliceVar(&familiasDelta, "familia-delta", nil, "todas as famílias executoras do delta")
+	return cmd
+}
+
+func (a *App) usClasseEscalarCmd() *cobra.Command {
+	var ciclo, rodada int
+	var prURL, modo, resultado, novoMod, novoFam, revFam, impedimento, responsavel, proximaAcao string
+	var classes, familiasDelta []string
+	cmd := &cobra.Command{
+		Use:   "classe-escalar <ref>",
+		Short: "Registra análise independente, troca autorizada de executor ou impedimento técnico",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, st, coord, ref, err := a.preparar(cmd, args[0])
+			if err != nil {
+				return err
+			}
+			p := central.EscaladaTecnica{
+				Rodada:              rodada,
+				PRURL:               prURL,
+				Classes:             classes,
+				Modo:                modo,
+				ResultadoAnalise:    resultado,
+				NovoExecutorModelo:  novoMod,
+				NovoExecutorFamilia: novoFam,
+				RevisorFamilia:      revFam,
+				FamiliasDelta:       familiasDelta,
+				Impedimento:         impedimento,
+				Responsavel:         responsavel,
+				ProximaAcao:         proximaAcao,
+			}
+			if cmd.Flags().Changed("ciclo") {
+				p.Ciclo = &ciclo
+			}
+			res, err := st.RegistrarEscaladaTecnica(ctx, coord, ref, p)
+			if err != nil {
+				return err
+			}
+			return a.emit(res, func(w io.Writer) error {
+				_, err := fmt.Fprintf(w, "modo=%s episodios=%d\n", modo, len(res))
+				return err
+			})
+		},
+	}
+	cmd.Flags().IntVar(&ciclo, "ciclo", 0, "ciclo da US (padrão: ciclo atual)")
+	cmd.Flags().IntVar(&rodada, "rodada", 0, "rodada da intervenção (obrigatório)")
+	cmd.Flags().StringVar(&prURL, "pr", "", "URL completa da PR ou MR (obrigatória)")
+	cmd.Flags().StringSliceVar(&classes, "classe", nil, "classes técnicas afetadas (repetível)")
+	cmd.Flags().StringVar(&modo, "modo", "", "analise_independente, troca_executor ou impedido")
+	cmd.Flags().StringVar(&resultado, "resultado-analise", "", "resultado comprovado da análise técnica independente")
+	cmd.Flags().StringVar(&novoMod, "novo-executor-modelo", "", "modelo do novo executor autorizado")
+	cmd.Flags().StringVar(&novoFam, "novo-executor-familia", "", "família do novo executor autorizado")
+	cmd.Flags().StringVar(&revFam, "revisor-familia", "", "família do revisor independente")
+	cmd.Flags().StringSliceVar(&familiasDelta, "familia-delta", nil, "todas as famílias executoras do delta")
+	cmd.Flags().StringVar(&impedimento, "impedimento", "", "motivo do impedimento técnico")
+	cmd.Flags().StringVar(&responsavel, "responsavel", "", "responsável pelo próximo passo")
+	cmd.Flags().StringVar(&proximaAcao, "proxima-acao", "", "próxima ação objetiva")
+	return cmd
+}
+
+func (a *App) usClasseReconciliarCmd() *cobra.Command {
+	var ciclo, rodada int
+	var opID, prURL, motivo string
+	var itensRaw []string
+	cmd := &cobra.Command{
+		Use:   "classe-reconciliar <ref>",
+		Short: "Reconcilia seletiva e atomicamente episódios técnicos legados sem resposta humana",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, st, coord, ref, err := a.preparar(cmd, args[0])
+			if err != nil {
+				return err
+			}
+			itens := make([]central.ItemReconciliacao, 0, len(itensRaw))
+			for _, raw := range itensRaw {
+				partes := strings.Split(raw, "=")
+				if len(partes) != 2 {
+					return usoDe(fmt.Errorf("--item %q inválido: use <escalada_codigo>=<pendencia_chave>[:<versao>]", raw))
+				}
+				pendPart := partes[1]
+				ver := 0
+				if idx := strings.LastIndex(pendPart, ":"); idx > 0 {
+					var errV error
+					if _, errV = fmt.Sscanf(pendPart[idx+1:], "%d", &ver); errV != nil {
+						return usoDe(fmt.Errorf("versão inválida em --item %q", raw))
+					}
+					pendPart = pendPart[:idx]
+				}
+				itens = append(itens, central.ItemReconciliacao{
+					EscaladaCodigo:         strings.TrimSpace(partes[0]),
+					PendenciaChave:         strings.TrimSpace(pendPart),
+					RespostaVersaoEsperada: ver,
+				})
+			}
+			p := central.PedidoReconciliacaoTecnica{
+				OpID:   opID,
+				Rodada: rodada,
+				PRURL:  prURL,
+				Motivo: motivo,
+				Itens:  itens,
+			}
+			if cmd.Flags().Changed("ciclo") {
+				p.Ciclo = &ciclo
+			}
+			res, err := st.ReconciliarClassesTecnicas(ctx, coord, ref, p)
+			if err != nil {
+				return err
+			}
+			return a.emit(res, func(w io.Writer) error {
+				_, err := fmt.Fprintf(w, "op=%s reconciliados=%d replay=%v\n", res.OpID, len(res.Reconciliados), res.Replay)
+				return err
+			})
+		},
+	}
+	cmd.Flags().StringVar(&opID, "op-id", "", "identificador idempotente da operação (obrigatório)")
+	cmd.Flags().IntVar(&ciclo, "ciclo", 0, "ciclo da US (padrão: ciclo atual)")
+	cmd.Flags().IntVar(&rodada, "rodada", 0, "rodada auditada (obrigatório)")
+	cmd.Flags().StringVar(&prURL, "pr", "", "URL completa da PR ou MR (obrigatória)")
+	cmd.Flags().StringVar(&motivo, "motivo", "", "motivo auditável da reconciliação (obrigatório)")
+	cmd.Flags().StringSliceVar(&itensRaw, "item", nil, "par <escalada_codigo>=<pendencia_chave>[:<versao_esperada>] (repetível)")
 	return cmd
 }
 

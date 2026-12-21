@@ -493,3 +493,39 @@ func (c *Cliente) ConsultarMetricasCI(ctx context.Context, f central.FiltroMetri
 func (c *Cliente) AbrirDecisaoReenvio(ctx context.Context, coord *central.Coordenador, ref refs.US, id int64) (central.Pendencia, error) {
 	return um[central.Pendencia](ctx, c, "AbrirDecisaoReenvio", coord, ref, id)
 }
+
+func (c *Cliente) ResponderItensPendencia(ctx context.Context, coord *central.Coordenador, p refs.Pend, req central.PedidoRespostaItens) (central.Pendencia, error) {
+	return um[central.Pendencia](ctx, c, "ResponderItensPendencia", coord, p, req)
+}
+
+func (c *Cliente) MarcarAvisadas(ctx context.Context, avisos []central.Aviso) error {
+	return c.nenhum(ctx, "MarcarAvisadas", avisos)
+}
+
+func (c *Cliente) ReservarAvisos(ctx context.Context, emissor string, itens []central.ChaveAvisoEntrega) ([]central.ChaveAvisoEntrega, error) {
+	return um[[]central.ChaveAvisoEntrega](ctx, c, "ReservarAvisos", emissor, itens)
+}
+
+func (c *Cliente) ConfirmarEntregaAvisos(ctx context.Context, emissor string, itens []central.ChaveAvisoEntrega, status, motivo string) error {
+	return c.nenhum(ctx, "ConfirmarEntregaAvisos", emissor, itens, status, motivo)
+}
+
+func (c *Cliente) ConsumirAviso(ctx context.Context, it central.ChaveAvisoEntrega, por string) error {
+	return c.nenhum(ctx, "ConsumirAviso", it, por)
+}
+
+func (c *Cliente) ListarAvisosEntrega(ctx context.Context, ref *refs.US, status string) ([]central.AvisoEntrega, error) {
+	return um[[]central.AvisoEntrega](ctx, c, "ListarAvisosEntrega", ref, status)
+}
+
+func (c *Cliente) RegistrarRedesenhoTecnico(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.RedesenhoTecnico) (central.ResultadoRedesenhoTecnico, error) {
+	return um[central.ResultadoRedesenhoTecnico](ctx, c, "RegistrarRedesenhoTecnico", coord, ref, p)
+}
+
+func (c *Cliente) RegistrarEscaladaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.EscaladaTecnica) ([]central.RevisaoClasseDecisao, error) {
+	return um[[]central.RevisaoClasseDecisao](ctx, c, "RegistrarEscaladaTecnica", coord, ref, p)
+}
+
+func (c *Cliente) ReconciliarClassesTecnicas(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoReconciliacaoTecnica) (central.ResultadoReconciliacaoTecnica, error) {
+	return um[central.ResultadoReconciliacaoTecnica](ctx, c, "ReconciliarClassesTecnicas", coord, ref, p)
+}

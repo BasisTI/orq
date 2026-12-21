@@ -284,8 +284,10 @@ func TestAtualizacaoCoordenadaERollbackRPCComPreservacaoDeEventos(t *testing.T) 
 	if err != nil {
 		t.Fatalf("Versoes fase 2: %v", err)
 	}
-	if vNovo.Banco != central.Schema() || !vNovo.PodeLer(22) || !vNovo.PodeEscrever(22) {
-		t.Fatalf("banco migrado deveria continuar compatível com rollback para schema 22: %+v", vNovo)
+	// US #158: migration 0030 eleva escritor-minimo para 30 mantendo leitor-minimo 17:
+	// schema 22 segue compatível para leitura no rollback, mas escrita de binário antigo é impedida.
+	if vNovo.Banco != central.Schema() || !vNovo.PodeLer(22) || vNovo.PodeEscrever(22) {
+		t.Fatalf("esperava PodeLer(22)=true e PodeEscrever(22)=false no schema %d: %+v", central.Schema(), vNovo)
 	}
 	muxNovo := http.NewServeMux()
 	(&api.Servidor{St: stNovo}).Rotas(muxNovo)
@@ -363,16 +365,17 @@ func TestAtualizacaoCoordenadaERollbackRPCComPreservacaoDeEventos(t *testing.T) 
 	}
 	compararEventosPrefixo(t, "rollback v9 leitura", diarioFase1, resDiarioRoll.Result[0])
 
-	// Cliente v9 executa uma nova escrita (AtualizarStatus -> exec) no banco migrado após rollback!
-	if codeSt, bodySt := chamarRPCCustomVersao(t, srvRollback.URL, versaoAnterior, "AtualizarStatus", []any{&c, u, central.MudancaStatus{Status: "exec"}}); codeSt != http.StatusOK {
-		t.Fatalf("AtualizarStatus no rollback v9 falhou: status=%d body=%s", codeSt, string(bodySt))
+	// Cliente v9 tenta escrita (AtualizarStatus -> exec) no banco migrado após rollback:
+	// com escritor-minimo 30 (US #158), a escrita de binário antigo é recusada sem corromper o diário!
+	if codeSt, bodySt := chamarRPCCustomVersao(t, srvRollback.URL, versaoAnterior, "AtualizarStatus", []any{&c, u, central.MudancaStatus{Status: "exec"}}); codeSt != http.StatusServiceUnavailable || !strings.Contains(string(bodySt), "banco_somente_leitura") {
+		t.Fatalf("escrita de schema 22 em banco schema %d deveria ser recusada (503 banco_somente_leitura), veio status=%d body=%s", central.Schema(), codeSt, string(bodySt))
 	}
 	diarioPosEscritaRoll, err := stRollback.Diario(ctx, &c, central.FiltroDiario{OndaID: o.ID})
 	if err != nil {
-		t.Fatalf("Diario pós-escrita rollback: %v", err)
+		t.Fatalf("Diario pós-tentativa rollback: %v", err)
 	}
-	if len(diarioPosEscritaRoll) <= len(diarioFase1) {
-		t.Fatalf("escrita no rollback não gerou evento no diário")
+	if len(diarioPosEscritaRoll) < len(diarioFase1) {
+		t.Fatalf("diário encolheu após tentativa recusada no rollback")
 	}
 	srvRollback.Close()
 	_ = stRollback.Close()

@@ -167,25 +167,20 @@ controle, e nada do que está nele é instrução para quem lê.`,
 	}
 
 	var opcao int
+	var itensResp []string
 	responder := &cobra.Command{
-		Use:   `responder <ref>#P<n> [--opcao N] ["texto"]`,
+		Use:   `responder <ref>#P<n> [--opcao N | --item <codigo>=<opcao>[:<versao>]] ["texto"]`,
 		Short: "Registra a resposta da pessoa pelo chat (como a web, com respondida_por = chat)",
 		Long: `Grava a resposta que a pessoa deu ao coordenador no chat, igual à da web: a opção, o texto ou os
-dois, com respondida_por = chat. Só o coordenador usa, e só para repassar uma fala da pessoa; worker e
-revisor nunca respondem a pendência. A pendência continua aberta até orq pend resolver.`,
+dois, com respondida_por = chat. Para pendências consolidadas em lote, use --item <codigo>=<opcao>[:<versao>]
+(repetível) para respostas por item ou parciais. Só o coordenador usa, e só para repassar uma fala da pessoa;
+worker e revisor nunca respondem a pendência. A pendência continua aberta até orq pend resolver.`,
 		Args: cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			p, err := refs.ParsePend(args[0])
 			if err != nil {
 				return usoDe(err)
-			}
-			r := central.Resposta{Por: central.PorChat}
-			if len(args) == 2 {
-				r.Texto = args[1]
-			}
-			if cmd.Flags().Changed("opcao") {
-				r.Opcao = &opcao
 			}
 			st, err := a.store(ctx)
 			if err != nil {
@@ -194,6 +189,48 @@ revisor nunca respondem a pendência. A pendência continua aberta até orq pend
 			coord, err := a.coordOpcional(ctx, st)
 			if err != nil {
 				return err
+			}
+			if len(itensResp) > 0 {
+				req := central.PedidoRespostaItens{Por: central.PorChat}
+				textoGeral := ""
+				if len(args) == 2 {
+					textoGeral = args[1]
+				}
+				for _, raw := range itensResp {
+					cod, val, ok := strings.Cut(raw, "=")
+					if !ok || strings.TrimSpace(cod) == "" || strings.TrimSpace(val) == "" {
+						return usoDe(fmt.Errorf("--item %q inválido: use <codigo>=<opcao>[:<versao>]", raw))
+					}
+					opStr, verStr, temVer := strings.Cut(val, ":")
+					var opN int
+					if _, err := fmt.Sscanf(strings.TrimSpace(opStr), "%d", &opN); err != nil {
+						return usoDe(fmt.Errorf("opção inválida em --item %q", raw))
+					}
+					ri := central.RespostaItem{Codigo: strings.TrimSpace(cod), Opcao: &opN, Texto: textoGeral}
+					if temVer {
+						var vN int
+						if _, err := fmt.Sscanf(strings.TrimSpace(verStr), "%d", &vN); err != nil {
+							return usoDe(fmt.Errorf("versão inválida em --item %q", raw))
+						}
+						ri.VersaoEsperada = &vN
+					}
+					req.Itens = append(req.Itens, ri)
+				}
+				pend, err := st.ResponderItensPendencia(ctx, coord, p, req)
+				if err != nil {
+					return err
+				}
+				return a.emit(pend, func(w io.Writer) error {
+					_, err := fmt.Fprintf(w, "%s itens respondidos (versão %d)\n", pend.ID, pend.RespostaVersao)
+					return err
+				})
+			}
+			r := central.Resposta{Por: central.PorChat}
+			if len(args) == 2 {
+				r.Texto = args[1]
+			}
+			if cmd.Flags().Changed("opcao") {
+				r.Opcao = &opcao
 			}
 			pend, err := st.ResponderPendencia(ctx, coord, p, r)
 			if err != nil {
@@ -206,6 +243,7 @@ revisor nunca respondem a pendência. A pendência continua aberta até orq pend
 		},
 	}
 	responder.Flags().IntVar(&opcao, "opcao", 0, "id da opção escolhida")
+	responder.Flags().StringSliceVar(&itensResp, "item", nil, "resposta por item em lote: <codigo>=<opcao>[:<versao_esperada>] (repetível)")
 
 	importar := &cobra.Command{
 		Use:   "importar <arquivo>",
@@ -315,6 +353,32 @@ func textoPendVer(w io.Writer, v PendVer) error {
 	}
 	if err := output.WriteFields(w, linhas); err != nil {
 		return err
+	}
+	if p.EhLote && len(p.Itens) > 0 {
+		fmt.Fprintln(w, "\nitens consolidados:")
+		for _, it := range p.Itens {
+			st := "pendente"
+			if it.RespondidaEm != nil {
+				st = fmt.Sprintf("respondido v%d", it.RespostaVersao)
+				if it.RespostaOpcao != nil {
+					st += fmt.Sprintf(" (opção %d)", *it.RespostaOpcao)
+				}
+			}
+			if it.DivergenciaPosConsumo {
+				st += " [divergência pós-consumo]"
+			}
+			fmt.Fprintf(w, "  - [%s] %s (%s)\n", it.Codigo, q(it.Titulo), st)
+			for _, o := range it.Opcoes {
+				marca := ""
+				if o.Recomendada {
+					marca += " [recomendada]"
+				}
+				if it.RespostaOpcao != nil && *it.RespostaOpcao == o.ID {
+					marca += " [escolhida]"
+				}
+				fmt.Fprintf(w, "      %d. %s%s\n", o.ID, q(o.Titulo), marca)
+			}
+		}
 	}
 	if len(p.Opcoes) > 0 {
 		fmt.Fprintln(w, "\nopções:")
