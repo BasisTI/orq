@@ -619,9 +619,6 @@ func (s *Store) RegistrarDespacho(ctx context.Context, coord *Coordenador, reser
 		if coord != nil {
 			autorNome = coord.Nome
 		}
-		if err := consumirItensLoteAbertos(ctx, tx, projeto, ref, agora); err != nil {
-			return err
-		}
 		return s.registrar(ctx, tx, evento{
 			coordenador: autorNome,
 			ondaID:      ondaID,

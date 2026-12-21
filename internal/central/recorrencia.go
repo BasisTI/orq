@@ -160,6 +160,7 @@ type RevisaoClasseDecisao struct {
 	ProximaAcao            *string `json:"proxima_acao,omitempty"`
 	ReconciliacaoOpID      *string `json:"reconciliacao_op_id,omitempty"`
 	ReconciliacaoMotivo    *string `json:"reconciliacao_motivo,omitempty"`
+	OrigemLegada           bool    `json:"origem_legada,omitempty"`
 	RodadaDecisao          *int    `json:"rodada_decisao,omitempty"`
 	DecisaoEm              *string `json:"decisao_em,omitempty"`
 	CriadaEm               string  `json:"criada_em"`
@@ -358,7 +359,7 @@ const colsDecisaoClasse = `id, projeto, ref, onda_id, ciclo, pr_url, classe_caus
 	pendencia_numero, pendencia_chave, pendencia_item_codigo, pendencia_item_versao, alternativas, evidencias,
 	status, natureza, estagio, justificativa, lote_redesenho_id, redesenho_json, rodada_redesenho,
 	rodada_escalada_tecnica, escalada_tecnica_json, tentativas_pos_redesenho, impedimento, responsavel, proxima_acao,
-	reconciliacao_op_id, reconciliacao_motivo, rodada_decisao, decisao_em, criada_em, atualizada_em`
+	reconciliacao_op_id, reconciliacao_motivo, origem_legada, rodada_decisao, decisao_em, criada_em, atualizada_em`
 
 func colsDecisaoClasseAlias(alias string) string {
 	partes := strings.Split(colsDecisaoClasse, ",")
@@ -376,7 +377,7 @@ func scanDecisaoClasse(scan func(dest ...any) error) (RevisaoClasseDecisao, erro
 		&d.PendenciaNumero, &d.PendenciaChave, &d.PendenciaItemCodigo, &d.PendenciaItemVersao, &d.Alternativas, &d.Evidencias,
 		&d.Status, &d.Natureza, &d.Estagio, &d.Justificativa, &d.LoteRedesenhoID, &d.RedesenhoJSON, &d.RodadaRedesenho,
 		&d.RodadaEscaladaTecnica, &d.EscaladaTecnicaJSON, &d.TentativasPosRedesenho, &d.Impedimento, &d.Responsavel, &d.ProximaAcao,
-		&d.ReconciliacaoOpID, &d.ReconciliacaoMotivo, &d.RodadaDecisao, &d.DecisaoEm,
+		&d.ReconciliacaoOpID, &d.ReconciliacaoMotivo, &d.OrigemLegada, &d.RodadaDecisao, &d.DecisaoEm,
 		&d.CriadaEm, &d.AtualizadaEm,
 	); err != nil {
 		return RevisaoClasseDecisao{}, err
@@ -958,14 +959,17 @@ func (s *Store) RegistrarAchadoRevisao(ctx context.Context, coord *Coordenador, 
 			if natGrav == NaturezaRecorrenciaTecnica {
 				estGrav = EstagioRedesenhoTecnico
 			}
+			// B8: apenas escaladas sem natureza explícita (cliente/skill legado) recebem origem_legada=TRUE;
+			// qualquer escolha humana explícita da v16 (--natureza decisao_humana ou --decisao-humana) tem origem_legada=FALSE.
+			origemLegada := n.Natureza == "" && !n.AbrirDecisaoImediata
 			if _, err := tx.ExecContext(ctx, `INSERT INTO revisao_classe_decisao
 				(projeto, ref, onda_id, ciclo, pr_url, classe_causa, sequencia, escalada_codigo,
-				 primeira_rodada, primeira_em, escalada_rodada, escalada_em, evidencias, status, natureza, estagio, justificativa, criada_em, atualizada_em)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				 primeira_rodada, primeira_em, escalada_rodada, escalada_em, evidencias, status, natureza, estagio, justificativa, origem_legada, criada_em, atualizada_em)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT (projeto, ref, ciclo, pr_url, classe_causa, sequencia) DO NOTHING`,
 				alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, n.PRURL, n.ClasseCausa, seq, escCodigo,
 				primRodada, primEm, n.Rodada, agora, evResumo,
-				StatusDecisaoClasseAberta, natGrav, estGrav, n.Justificativa, agora, agora); err != nil {
+				StatusDecisaoClasseAberta, natGrav, estGrav, n.Justificativa, origemLegada, agora, agora); err != nil {
 				return err
 			}
 			rowDec2 := tx.QueryRowContext(ctx, `SELECT `+colsDecisaoClasse+`

@@ -194,6 +194,9 @@ func Ler(conteudo []byte) (*Arquivo, error) {
 			}
 			if e := strings.TrimSpace(it.EscaladaCodigo); e != "" {
 				ni.EscaladaCodigo = &e
+				if ni.ClasseCausa == nil {
+					add(achar("itens:"), "item %q referencia escalada %q sem declarar classe_causa", ni.Codigo, e)
+				}
 			}
 			itens = append(itens, ni)
 		}

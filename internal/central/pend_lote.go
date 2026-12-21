@@ -377,18 +377,79 @@ func (s *Store) ResponderItensPendencia(ctx context.Context, coord *Coordenador,
 	return s.verPendencia(ctx, alvo.US, p.Numero)
 }
 
-// consumirItensLoteAbertos grava consumida_em e consumida_versao nos itens respondidos de lotes
-// abertos da US no momento em que um efeito externo real (despacho ou envio de retomada) é
-// consumado (US #158 B4). Antes disso, editar um item invalida a conclusão anterior sem bloquear.
-func consumirItensLoteAbertos(ctx context.Context, tx *tx, projeto string, ref int, agora string) error {
-	if !temColunaPendLote(ctx, tx) {
+type itemAutorizadoLote struct {
+	PendenciaNumero int    `json:"pendencia_numero"`
+	ItemCodigo      string `json:"item_codigo"`
+	Versao          int    `json:"versao"`
+}
+
+// capturarItensAutorizadosLote fotografa as versões exatas dos itens respondidos de lotes abertos
+// pertencentes ao escopo (projeto, ref, ciclo, pr_url, rodada) na fronteira de confirmação pré-envio
+// (US #158 B4), sem consumi-los ainda. Se o envio for recusado ou incerto, nada é consumido; se for
+// confirmado, somente essas versões exatas são consumidas e eventual edição concorrente vira divergência.
+func capturarItensAutorizadosLote(ctx context.Context, tx *tx, projeto string, ref, ciclo int, prURL *string, rodada int) (*string, error) {
+	if !temColunaPendLote(ctx, tx) || prURL == nil || strings.TrimSpace(*prURL) == "" || ciclo < 1 || rodada < 1 {
+		return nil, nil
+	}
+	prNorm, err := normalizarPRURL(*prURL)
+	if err != nil {
+		return nil, nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT i.pendencia_numero, i.item_codigo, i.resposta_versao
+		FROM pendencia_item i
+		JOIN pendencia p ON p.projeto = i.projeto AND p.ref = i.ref AND p.numero = i.pendencia_numero
+		WHERE i.projeto = ? AND i.ref = ? AND p.aberta = TRUE AND p.eh_lote = TRUE
+		  AND p.lote_ciclo = ? AND p.lote_pr_url = ? AND p.lote_rodada = ?
+		  AND i.respondida_em IS NOT NULL AND i.consumida_em IS NULL
+		ORDER BY i.pendencia_numero, i.ordem`,
+		projeto, ref, ciclo, prNorm, rodada)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var itens []itemAutorizadoLote
+	for rows.Next() {
+		var it itemAutorizadoLote
+		if err := rows.Scan(&it.PendenciaNumero, &it.ItemCodigo, &it.Versao); err != nil {
+			return nil, err
+		}
+		itens = append(itens, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(itens) == 0 {
+		return nil, nil
+	}
+	b, err := json.Marshal(itens)
+	if err != nil {
+		return nil, err
+	}
+	s := string(b)
+	return &s, nil
+}
+
+// consumirItensAutorizadosLote marca como consumidas EXCLUSIVAMENTE as versões autorizadas
+// no escopo comprovado quando a transmissão externa é confirmada (StatusRetomadaEnviada — B4).
+// Se algum item mudou de versão entre a autorização pré-envio e a confirmação do envio (edição
+// concorrente), grava consumida_versao = versão autorizada e marca divergencia_pos_consumo = TRUE.
+func consumirItensAutorizadosLote(ctx context.Context, tx *tx, projeto string, ref int, itensJSON *string, agora string) error {
+	if !temColunaPendLote(ctx, tx) || itensJSON == nil || strings.TrimSpace(*itensJSON) == "" {
 		return nil
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE pendencia_item i
-		SET consumida_em = COALESCE(i.consumida_em, ?), consumida_versao = COALESCE(i.consumida_versao, i.resposta_versao)
-		FROM pendencia p
-		WHERE p.projeto = i.projeto AND p.ref = i.ref AND p.numero = i.pendencia_numero
-		  AND i.projeto = ? AND i.ref = ? AND p.aberta = TRUE AND p.eh_lote = TRUE AND i.respondida_em IS NOT NULL`,
-		agora, projeto, ref)
-	return err
+	var itens []itemAutorizadoLote
+	if err := json.Unmarshal([]byte(*itensJSON), &itens); err != nil {
+		return err
+	}
+	for _, it := range itens {
+		if _, err := tx.ExecContext(ctx, `UPDATE pendencia_item
+			SET consumida_em = COALESCE(consumida_em, ?),
+			    consumida_versao = COALESCE(consumida_versao, ?),
+			    divergencia_pos_consumo = CASE WHEN resposta_versao > COALESCE(consumida_versao, ?) THEN TRUE ELSE divergencia_pos_consumo END
+			WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND item_codigo = ? AND respondida_em IS NOT NULL`,
+			agora, it.Versao, it.Versao, projeto, ref, it.PendenciaNumero, it.ItemCodigo); err != nil {
+			return err
+		}
+	}
+	return nil
 }

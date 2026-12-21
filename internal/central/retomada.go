@@ -950,14 +950,23 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 				return nil
 			}
 			// Transição exclusiva autorizada -> em_envio com token criptográfico de titularidade (O7 R6).
+			// B4: fotografa as versões autorizadas do lote deste escopo (PR/ciclo/rodada) sem consumi-las ainda.
 			tokEnvio, err := gerarTokenEnvio()
 			if err != nil {
 				return err
 			}
+			prEscopo := ex.PRURL
+			if prEscopo == nil || strings.TrimSpace(*prEscopo) == "" {
+				prEscopo = p.PRURL
+			}
+			itensAutJSON, err := capturarItensAutorizadosLote(ctx, tx, alvo.Projeto, alvo.Ref, ex.Ciclo, prEscopo, ex.Rodada)
+			if err != nil {
+				return err
+			}
 			resUpd, err := tx.ExecContext(ctx, `UPDATE retomada_tentativa
-				SET status = ?, token_envio = ?, atualizada_em = ?
+				SET status = ?, token_envio = ?, itens_autorizados_json = ?, atualizada_em = ?
 				WHERE id = ? AND status = ? AND concluida_em IS NULL`,
-				StatusRetomadaEmEnvio, tokEnvio, agora, ex.ID, StatusRetomadaAutorizada)
+				StatusRetomadaEmEnvio, tokEnvio, itensAutJSON, agora, ex.ID, StatusRetomadaAutorizada)
 			if err != nil {
 				return err
 			}
@@ -968,9 +977,6 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			}
 			emEnvio, _, err := lerRetomadaPorChave(ctx, tx, alvo.Projeto, alvo.Ref, p.Chave)
 			if err != nil {
-				return err
-			}
-			if err := consumirItensLoteAbertos(ctx, tx, alvo.Projeto, alvo.Ref, agora); err != nil {
 				return err
 			}
 			if err := s.registrar(ctx, tx, evento{
@@ -1772,6 +1778,19 @@ func (s *Store) AtualizarRetomada(ctx context.Context, coord *Coordenador, ref r
 			SET status = ?, impedimento = COALESCE(?, impedimento), atualizada_em = ?, concluida_em = COALESCE(?, concluida_em)
 			WHERE id = ?`, u.Status, u.Impedimento, agora, concluidaEm, ex.ID); err != nil {
 			return err
+		}
+		// B4: consome somente as versões autorizadas do lote do escopo quando o envio é comprovadamente confirmado!
+		if u.Status == StatusRetomadaEnviada {
+			var itensAut sql.NullString
+			if err := tx.QueryRowContext(ctx, `SELECT itens_autorizados_json FROM retomada_tentativa WHERE id = ?`, ex.ID).Scan(&itensAut); err != nil {
+				return err
+			}
+			if itensAut.Valid && itensAut.String != "" {
+				sAut := itensAut.String
+				if err := consumirItensAutorizadosLote(ctx, tx, alvo.Projeto, alvo.Ref, &sAut, agora); err != nil {
+					return err
+				}
+			}
 		}
 		novo, _, err := lerRetomadaPorChave(ctx, tx, alvo.Projeto, alvo.Ref, u.Chave)
 		if err != nil {

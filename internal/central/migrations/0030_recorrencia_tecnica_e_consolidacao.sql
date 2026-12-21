@@ -36,12 +36,20 @@ ALTER TABLE revisao_classe_decisao
   ADD COLUMN pendencia_item_codigo TEXT COLLATE "C",
   ADD COLUMN pendencia_item_versao BIGINT,
   ADD COLUMN reconciliacao_op_id TEXT COLLATE "C",
-  ADD COLUMN reconciliacao_motivo TEXT COLLATE "C";
+  ADD COLUMN reconciliacao_motivo TEXT COLLATE "C",
+  ADD COLUMN origem_legada BOOLEAN NOT NULL DEFAULT FALSE;
 
--- Deriva estágio legado a partir do status real para episódios já existentes.
+-- Deriva estágio legado e proveniência pré-v16 para episódios já existentes antes da migration 0030.
 UPDATE revisao_classe_decisao
   SET estagio = 'resolvido'
   WHERE status = 'resolvida';
+
+UPDATE revisao_classe_decisao
+  SET origem_legada = TRUE
+  WHERE status = 'aberta';
+
+ALTER TABLE retomada_tentativa
+  ADD COLUMN itens_autorizados_json TEXT COLLATE "C";
 
 DROP INDEX IF EXISTS revisao_classe_decisao_pendencia_unica;
 

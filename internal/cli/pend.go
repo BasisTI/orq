@@ -6,6 +6,7 @@ import (
 	"github.com/BasisTI/orq/internal/api"
 	"io"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -293,9 +294,11 @@ erro. É idempotente por slug + US. Usa o mesmo código do daemon.`,
 		},
 	}
 	var porConsumo, tipoConsumo string
+	var versaoConsumo int
+	var itensConsumo []string
 	consumirAviso := &cobra.Command{
 		Use:   "consumir-aviso <ref>#P<n>",
-		Short: "Registra consumo persistente do aviso vigente da pendência (compartilhado entre daemon, espera e chat)",
+		Short: "Registra consumo persistente da versão exata lida do aviso (compartilhado entre daemon, espera e chat)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -319,7 +322,6 @@ erro. É idempotente por slug + US. Usa o mesmo código do daemon.`,
 			if tipoConsumo == central.AvisoAbertura {
 				tipoAv = central.AvisoAbertura
 			}
-			av := central.Aviso{Tipo: tipoAv, Pendencia: pend, Coordenador: pend.Coordenador}
 			us := pend.RefUS()
 			efeito := central.TipoEfeitoRespostaPendencia
 			if tipoAv == central.AvisoAbertura {
@@ -327,17 +329,59 @@ erro. É idempotente por slug + US. Usa o mesmo código do daemon.`,
 			} else if pend.EhLote {
 				efeito = central.TipoEfeitoRespostaItem
 			}
+			versaoEf := pend.RespostaVersao
+			if versaoConsumo > 0 {
+				versaoEf = versaoConsumo
+			}
+			var itensVersao map[string]int
+			var chave string
+			if tipoAv == central.AvisoResposta && pend.EhLote {
+				itensVersao = map[string]int{}
+				if len(itensConsumo) > 0 {
+					// B5: usa EXCLUSIVAMENTE as versões lidas informadas pelo consumidor (jamais consome versão mais nova).
+					var cods []string
+					for _, raw := range itensConsumo {
+						cod, verStr, ok := strings.Cut(raw, "=")
+						cod = strings.TrimSpace(cod)
+						ver, errV := strconv.Atoi(strings.TrimSpace(verStr))
+						if !ok || cod == "" || errV != nil || ver < 1 {
+							return &output.Error{Code: "uso", Cause: fmt.Sprintf("valor inválido em --item %q (use <codigo>=<versao> com inteiro >= 1)", raw), Exit: output.ExitUsage}
+						}
+						if _, dup := itensVersao[cod]; !dup {
+							cods = append(cods, cod)
+						}
+						itensVersao[cod] = ver
+					}
+					sort.Strings(cods)
+					partes := make([]string, 0, len(cods))
+					for _, cod := range cods {
+						partes = append(partes, fmt.Sprintf("%s:v%d", cod, itensVersao[cod]))
+					}
+					chave = fmt.Sprintf("aviso:%s:%s:%s:%s", pend.Coordenador, efeito, pend.Chave, strings.Join(partes, ","))
+				} else {
+					for _, itP := range pend.Itens {
+						if itP.RespostaVersao > itP.AvisadaVersao {
+							itensVersao[itP.Codigo] = itP.RespostaVersao
+						}
+					}
+					av := central.Aviso{Tipo: tipoAv, Pendencia: pend, Coordenador: pend.Coordenador}
+					chave = central.ChaveDuravelAviso(av)
+				}
+			} else {
+				chave = fmt.Sprintf("aviso:%s:%s:%s:v%d", pend.Coordenador, efeito, pend.Chave, versaoEf)
+			}
 			it := central.ChaveAvisoEntrega{
-				Chave:       central.ChaveDuravelAviso(av),
+				Chave:       chave,
 				OndaID:      pend.OndaID,
 				Projeto:     us.Projeto,
 				Ref:         us.Ref,
 				Coordenador: pend.Coordenador,
 				TipoEfeito:  efeito,
 				Referencia:  pend.Chave,
-				Versao:      pend.RespostaVersao,
+				Versao:      versaoEf,
 				TipoAviso:   tipoAv,
 				PendNumero:  pend.Numero,
+				ItensVersao: itensVersao,
 			}
 			if err := st.ConsumirAviso(ctx, it, porConsumo); err != nil {
 				return err
@@ -350,6 +394,8 @@ erro. É idempotente por slug + US. Usa o mesmo código do daemon.`,
 	}
 	consumirAviso.Flags().StringVar(&porConsumo, "por", "coordenador", "consumidor que tratou o aviso (espera, coordenador, chat)")
 	consumirAviso.Flags().StringVar(&tipoConsumo, "tipo", central.AvisoResposta, "tipo de aviso: abertura ou resposta")
+	consumirAviso.Flags().IntVar(&versaoConsumo, "versao", 0, "versão exata observada da resposta (pendência simples)")
+	consumirAviso.Flags().StringSliceVar(&itensConsumo, "item", nil, "item e versão exata observada no lote (<codigo>=<versao>); pode repetir")
 
 	var statusAviso string
 	avisosEntrega := &cobra.Command{

@@ -147,7 +147,10 @@ func (s *Store) RegistrarPendencia(ctx context.Context, n NovaPendencia) (Result
 				if escPR != n.Lote.PRURL || escCiclo != n.Lote.Ciclo {
 					return conflito("escopo_divergente", fmt.Sprintf("item %q referencia escalada %q de outro escopo (%s ciclo %d != %s ciclo %d)", it.Codigo, *it.EscaladaCodigo, escPR, escCiclo, n.Lote.PRURL, n.Lote.Ciclo), "")
 				}
-				if it.ClasseCausa != nil && !strings.EqualFold(*it.ClasseCausa, escClasse) {
+				if it.ClasseCausa == nil || strings.TrimSpace(*it.ClasseCausa) == "" {
+					return conflito("escopo_divergente", fmt.Sprintf("item %q referencia escalada %q sem declarar classe_causa (esperada: %q)", it.Codigo, *it.EscaladaCodigo, escClasse), "informe classe_causa igual à classe da escalada")
+				}
+				if !strings.EqualFold(strings.TrimSpace(*it.ClasseCausa), escClasse) {
 					return conflito("escopo_divergente", fmt.Sprintf("item %q declara classe %q, mas escalada %q pertence à classe %q", it.Codigo, *it.ClasseCausa, *it.EscaladaCodigo, escClasse), "")
 				}
 				if escRodada != nil && *escRodada != n.Lote.Rodada {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/herdrfalso/falsotest"
@@ -187,4 +188,124 @@ e
 
 func FiltroPendenciasAbertas() central.FiltroPendencias {
 	return central.FiltroPendencias{Abertas: true}
+}
+
+// TestR3MatrizB2B5S4AvisosVersaoTTLRelogio cobre as variantes da R3 para B5 e S4:
+//  1. Corrida A:v1 -> A:v2 antes do consumo: consumir A:v1 preserva A:v2 visível e devida;
+//  2. Inclusão de B:v1 após consumo de A:v1 gera chave contendo apenas b:v1 (nunca a:v1,b:v1);
+//  3. Queda após aceite do Herdr e antes do recibo + expiração de TTL (> 2 min) + novo Servico:
+//     reserva expirada vira incerta (reserva_expirada_sem_recibo) e NÃO envia prompt duplicado!
+func TestR3MatrizB2B5S4AvisosVersaoTTLRelogio(t *testing.T) {
+	ctx := context.Background()
+	a := novoAmbiente(t)
+	relogio := time.Date(2026, 12, 21, 14, 0, 0, 0, time.UTC)
+	a.st.Now = func() time.Time { return relogio }
+
+	h := falsotest.Novo(t)
+	h.AgenteFixo("wA:p1", "coord", "idle")
+	us := refs.US{Projeto: "orq", Ref: 15}
+	if _, err := a.st.RegistrarPendencia(ctx, central.NovaPendencia{
+		US: us, Tipo: "decisao", Titulo: "Lote B5/S4", Autor: "coord", Detalhe: "det", Slug: "lote-b5-s4",
+		Lote: &central.LotePendencia{PRURL: "https://github.com/BasisTI/orq/pull/87", Ciclo: 1, Rodada: 3},
+		Itens: []central.NovoItemPendencia{
+			{Codigo: "a", Titulo: "A", Efeito: "e", Recomendacao: "r", Opcoes: []central.Opcao{{ID: 1, Titulo: "Op1"}, {ID: 2, Titulo: "Op2"}}},
+			{Codigo: "b", Titulo: "B", Efeito: "e", Recomendacao: "r", Opcoes: []central.Opcao{{ID: 1, Titulo: "Op1"}, {ID: 2, Titulo: "Op2"}}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	s1 := servicoCom(t, a, herdrAvisador(h))
+	s1.Emissor = "daemon-1"
+	if err := s1.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.Prompts("wA:p1")) != 1 {
+		t.Fatalf("abertura deveria gerar 1 prompt, veio %d", len(h.Prompts("wA:p1")))
+	}
+
+	op1, op2 := 1, 2
+	pRef := refs.Pend{US: us, Numero: 1}
+	// 1) A:v1 é respondida e observada pelo leitor.
+	pAv1, err := a.st.ResponderItensPendencia(ctx, nil, pRef, central.PedidoRespostaItens{
+		Por: "cedric", Itens: []central.RespostaItem{{Codigo: "a", Opcao: &op1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Antes do consumo de A:v1, chega edição legítima A:v2!
+	v1 := 1
+	if _, err := a.st.ResponderItensPendencia(ctx, nil, pRef, central.PedidoRespostaItens{
+		Por: "cedric", Itens: []central.RespostaItem{{Codigo: "a", Opcao: &op2, VersaoEsperada: &v1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Leitor consome EXCLUSIVAMENTE A:v1 (que foi a versão que leu).
+	if err := a.st.ConsumirAviso(ctx, central.ChaveAvisoEntrega{
+		Chave:       central.ChaveDuravelAviso(central.Aviso{Tipo: central.AvisoResposta, Pendencia: pAv1, Coordenador: pAv1.Coordenador}),
+		OndaID:      pAv1.OndaID,
+		Projeto:     us.Projeto,
+		Ref:         us.Ref,
+		Coordenador: pAv1.Coordenador,
+		TipoEfeito:  central.TipoEfeitoRespostaItem,
+		Referencia:  pAv1.Chave,
+		Versao:      pAv1.RespostaVersao,
+		TipoAviso:   central.AvisoResposta,
+		PendNumero:  pAv1.Numero,
+		ItensVersao: map[string]int{"a": 1},
+	}, "espera"); err != nil {
+		t.Fatal(err)
+	}
+	// B5: A:v2 NÃO pode ter sido consumida! Deve continuar na fila de avisos como a:v2.
+	filaA2, err := a.st.AvisosPendentes(ctx)
+	if err != nil || len(filaA2) != 1 {
+		t.Fatalf("B5: A:v2 deveria continuar devida após consumo de A:v1, fila=%+v err=%v", filaA2, err)
+	}
+	if ch := central.ChaveDuravelAviso(filaA2[0]); !strings.HasSuffix(ch, ":a:v2") {
+		t.Fatalf("B5: esperava chave terminando em :a:v2, veio %q", ch)
+	}
+
+	// 2) S4: simula reserva de A:v2 + aceite do Herdr + queda ANTES do recibo + expiração do TTL (3 min) + novo Servico!
+	chA2 := chaveDuravelDeAviso(filaA2[0])
+	if res, err := a.st.ReservarAvisos(ctx, "daemon-1", []central.ChaveAvisoEntrega{chA2}); err != nil || len(res) != 1 {
+		t.Fatalf("S4 reserva A:v2: %+v (%v)", res, err)
+	}
+	// Herdr aceita o prompt (total passa para 2), mas daemon-1 cai antes de ConfirmarEntregaAvisos!
+	if err := s1.Av.Avisar(ctx, Destino{Coordenador: "coord", Pane: "wA:p1"}, "prompt A:v2 aceito sem recibo"); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.Prompts("wA:p1")) != 2 {
+		t.Fatalf("esperava 2 prompts após aceite sem recibo, veio %d", len(h.Prompts("wA:p1")))
+	}
+	// Avança relógio em 3 minutos (> TTL 2 min) e inicia novo emissor daemon-2!
+	relogio = relogio.Add(3 * time.Minute)
+	s2 := servicoCom(t, a, herdrAvisador(h))
+	s2.Emissor = "daemon-2"
+	if err := s2.Ciclo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.Prompts("wA:p1")) != 2 {
+		t.Fatalf("S4: expiração de reserva após aceite sem recibo JAMAIS pode duplicar prompt (prompts=%d)", len(h.Prompts("wA:p1")))
+	}
+	incertos, err := a.st.ListarAvisosEntrega(ctx, &us, central.StatusAvisoIncerta)
+	if err != nil || len(incertos) != 1 || incertos[0].Chave != chA2.Chave {
+		t.Fatalf("S4: reserva expirada deveria ter virado StatusAvisoIncerta: %+v (%v)", incertos, err)
+	}
+
+	// 3) B5: consome A:v2 explicitamente e depois responde B:v1 -> a nova chave contém SOMENTE b:v1 (nunca a:v2,b:v1)!
+	if err := a.st.ConsumirAviso(ctx, chA2, "coordenador"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.st.ResponderItensPendencia(ctx, nil, pRef, central.PedidoRespostaItens{
+		Por: "cedric", Itens: []central.RespostaItem{{Codigo: "b", Opcao: &op1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	filaB1, err := a.st.AvisosPendentes(ctx)
+	if err != nil || len(filaB1) != 1 {
+		t.Fatalf("B5: esperava 1 aviso pendente para b:v1, veio %+v (%v)", filaB1, err)
+	}
+	if ch := central.ChaveDuravelAviso(filaB1[0]); !strings.HasSuffix(ch, ":b:v1") || strings.Contains(ch, "a:v") {
+		t.Fatalf("B5: item A já consumido não pode reaparecer agrupado com B (chave=%q)", ch)
+	}
 }
