@@ -210,54 +210,36 @@ func coletarFamiliasExecutorasDeltaTx(ctx context.Context, tx *tx, projeto strin
 	return out, nil
 }
 
-// validarParContraDespachoAutorizadoTx (B6/R4/R5) confronta o executor e o revisor declarados no
-// redesenho técnico EXCLUSIVAMENTE contra os contratos de despacho autorizados em despacho_controle
-// da mesma US/ciclo. Declarações autodeclaradas em escalada_tecnica_json NÃO autorizam executor.
-func validarParContraDespachoAutorizadoTx(ctx context.Context, tx *tx, projeto string, ref, ciclo, rodada int, prURL, execModelo, execFamilia, revModelo, revFamilia string) error {
-	var espMod, espFam string
-	var obsMod, obsFam sql.NullString
-	errExec := tx.QueryRowContext(ctx, `SELECT esperado_modelo, esperado_familia, modelo_observado, familia_observada
-		FROM despacho_controle
-		WHERE projeto = ? AND ref = ? AND ciclo = ? AND papel = 'implementacao' AND rodada <= ?
-		ORDER BY rodada DESC, id DESC LIMIT 1`,
-		projeto, ref, ciclo, rodada).Scan(&espMod, &espFam, &obsMod, &obsFam)
-	if errExec == nil {
-		casaContrato := strings.EqualFold(strings.TrimSpace(execModelo), strings.TrimSpace(espMod)) &&
-			strings.EqualFold(strings.TrimSpace(execFamilia), strings.TrimSpace(espFam))
-		if !casaContrato && obsMod.Valid && obsFam.Valid && strings.TrimSpace(obsMod.String) != "" {
-			casaContrato = strings.EqualFold(strings.TrimSpace(execModelo), strings.TrimSpace(obsMod.String)) &&
-				strings.EqualFold(strings.TrimSpace(execFamilia), strings.TrimSpace(obsFam.String))
-		}
-		if !casaContrato {
-			return conflito("executor_nao_autorizado_no_despacho",
-				fmt.Sprintf("executor declarado %q (%s) diverge do contrato de despacho autorizado %q (%s) para %s/%d ciclo %d", execModelo, execFamilia, espMod, espFam, projeto, ref, ciclo),
-				"use o par do contrato de despacho autorizado ou registre novo contrato de despacho via selecionar-alias.py")
-		}
-	} else if !semLinha(errExec) {
+// validarParContraDespachoAutorizadoTx (B6/R4/R5/R7) confronta o executor e o revisor declarados no
+// redesenho técnico EXCLUSIVAMENTE contra o despacho efetivamente autorizado em despacho_controle
+// da mesma US/ciclo, via regra unificada despachoEfetivamenteAutorizadoTx.
+func (s *Store) validarParContraDespachoAutorizadoTx(ctx context.Context, tx *tx, projeto string, ref, ciclo, rodada int, prURL, execModelo, execFamilia, revModelo, revFamilia string) error {
+	dcExec, achouExec, errExec := s.despachoEfetivamenteAutorizadoTx(ctx, tx, projeto, ref, ciclo, "implementacao", rodada, false)
+	if errExec != nil {
 		return errExec
 	}
-
-	var revEspMod, revEspFam string
-	var revObsMod, revObsFam sql.NullString
-	errRev := tx.QueryRowContext(ctx, `SELECT esperado_modelo, esperado_familia, modelo_observado, familia_observada
-		FROM despacho_controle
-		WHERE projeto = ? AND ref = ? AND ciclo = ? AND papel = 'revisao' AND rodada = ?
-		ORDER BY id DESC LIMIT 1`,
-		projeto, ref, ciclo, rodada).Scan(&revEspMod, &revEspFam, &revObsMod, &revObsFam)
-	if errRev == nil {
-		casaRev := strings.EqualFold(strings.TrimSpace(revModelo), strings.TrimSpace(revEspMod)) &&
-			strings.EqualFold(strings.TrimSpace(revFamilia), strings.TrimSpace(revEspFam))
-		if !casaRev && revObsMod.Valid && revObsFam.Valid && strings.TrimSpace(revObsMod.String) != "" {
-			casaRev = strings.EqualFold(strings.TrimSpace(revModelo), strings.TrimSpace(revObsMod.String)) &&
-				strings.EqualFold(strings.TrimSpace(revFamilia), strings.TrimSpace(revObsFam.String))
+	if achouExec {
+		casaContrato := strings.EqualFold(strings.TrimSpace(execModelo), strings.TrimSpace(dcExec.EsperadoModelo)) &&
+			strings.EqualFold(strings.TrimSpace(execFamilia), strings.TrimSpace(dcExec.EsperadoFamilia))
+		if !casaContrato {
+			return conflito("executor_nao_autorizado_no_despacho",
+				fmt.Sprintf("executor declarado %q (%s) diverge do contrato de despacho autorizado %q (%s) para %s/%d ciclo %d", execModelo, execFamilia, dcExec.EsperadoModelo, dcExec.EsperadoFamilia, projeto, ref, ciclo),
+				"use o par do contrato de despacho autorizado ou registre novo contrato de despacho via selecionar-alias.py")
 		}
+	}
+
+	dcRev, achouRev, errRev := s.despachoEfetivamenteAutorizadoTx(ctx, tx, projeto, ref, ciclo, "revisao", rodada, true)
+	if errRev != nil {
+		return errRev
+	}
+	if achouRev {
+		casaRev := strings.EqualFold(strings.TrimSpace(revModelo), strings.TrimSpace(dcRev.EsperadoModelo)) &&
+			strings.EqualFold(strings.TrimSpace(revFamilia), strings.TrimSpace(dcRev.EsperadoFamilia))
 		if !casaRev {
 			return conflito("revisor_nao_autorizado_no_despacho",
-				fmt.Sprintf("revisor declarado %q (%s) diverge do contrato de revisão autorizado %q (%s) para %s/%d ciclo %d rodada %d", revModelo, revFamilia, revEspMod, revEspFam, projeto, ref, ciclo, rodada),
+				fmt.Sprintf("revisor declarado %q (%s) diverge do contrato de revisão autorizado %q (%s) para %s/%d ciclo %d rodada %d", revModelo, revFamilia, dcRev.EsperadoModelo, dcRev.EsperadoFamilia, projeto, ref, ciclo, rodada),
 				"use o revisor do contrato autorizado da rodada")
 		}
-	} else if !semLinha(errRev) {
-		return errRev
 	}
 	return nil
 }
@@ -456,7 +438,7 @@ func (s *Store) RegistrarRedesenhoTecnico(ctx context.Context, coord *Coordenado
 		}
 
 		// B6 (R4): confronta o par declarado contra os contratos de despacho autorizados na Store!
-		if errPar := validarParContraDespachoAutorizadoTx(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, p.PRURL, p.ExecutorModelo, p.ExecutorFamilia, p.RevisorModelo, p.RevisorFamilia); errPar != nil {
+		if errPar := s.validarParContraDespachoAutorizadoTx(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, p.PRURL, p.ExecutorModelo, p.ExecutorFamilia, p.RevisorModelo, p.RevisorFamilia); errPar != nil {
 			return errPar
 		}
 
@@ -735,33 +717,25 @@ func (s *Store) RegistrarEscaladaTecnica(ctx context.Context, coord *Coordenador
 			ciclo = *p.Ciclo
 		}
 
-		// P3 (B6/R6): troca_executor EXIGE o contrato de despacho VIGENTE na rodada da intervenção
-		// em despacho_controle (recusa contrato de origem ou já substituído, mesmo no mesmo ciclo!).
+		// P3/P8 (B6/R6/R7): troca_executor usa a regra unificada de despacho efetivamente autorizado
+		// na rodada da intervenção: bloqueia qualquer divergência de identidade aberta na US (tanto
+		// para o modelo observado quanto para o esperado) antes de qualquer escrita, e confronta
+		// exclusivamente contra (esperado_modelo, esperado_familia) de despacho não divergente.
 		if p.Modo == EstagioTrocaExecutor {
-			var espMod, espFam string
-			var obsMod, obsFam sql.NullString
-			errVig := tx.QueryRowContext(ctx, `SELECT esperado_modelo, esperado_familia, modelo_observado, familia_observada
-				FROM despacho_controle
-				WHERE projeto = ? AND ref = ? AND ciclo = ? AND papel = 'implementacao' AND rodada = ?
-				ORDER BY id DESC LIMIT 1`,
-				alvo.Projeto, alvo.Ref, ciclo, p.Rodada).Scan(&espMod, &espFam, &obsMod, &obsFam)
-			if semLinha(errVig) {
+			dc, achou, errVig := s.despachoEfetivamenteAutorizadoTx(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, "implementacao", p.Rodada, true)
+			if errVig != nil {
+				return errVig
+			}
+			if !achou {
 				return conflito("troca_sem_contrato_autorizado",
 					fmt.Sprintf("troca_executor na rodada %d exige contrato de despacho vigente na rodada %d para %s ciclo %d", p.Rodada, p.Rodada, alvo.Chave(), ciclo),
 					"gere e registre o contrato de despacho vigente da nova rodada via selecionar-alias.py antes de registrar troca_executor")
 			}
-			if errVig != nil {
-				return errVig
-			}
-			casaVigente := strings.EqualFold(strings.TrimSpace(p.NovoExecutorModelo), strings.TrimSpace(espMod)) &&
-				strings.EqualFold(strings.TrimSpace(p.NovoExecutorFamilia), strings.TrimSpace(espFam))
-			if !casaVigente && obsMod.Valid && obsFam.Valid && strings.TrimSpace(obsMod.String) != "" {
-				casaVigente = strings.EqualFold(strings.TrimSpace(p.NovoExecutorModelo), strings.TrimSpace(obsMod.String)) &&
-					strings.EqualFold(strings.TrimSpace(p.NovoExecutorFamilia), strings.TrimSpace(obsFam.String))
-			}
+			casaVigente := strings.EqualFold(strings.TrimSpace(p.NovoExecutorModelo), strings.TrimSpace(dc.EsperadoModelo)) &&
+				strings.EqualFold(strings.TrimSpace(p.NovoExecutorFamilia), strings.TrimSpace(dc.EsperadoFamilia))
 			if !casaVigente {
 				return conflito("troca_sem_contrato_autorizado",
-					fmt.Sprintf("troca_executor declarou %q (%s), divergente do contrato vigente %q (%s) da rodada %d para %s ciclo %d", p.NovoExecutorModelo, p.NovoExecutorFamilia, espMod, espFam, p.Rodada, alvo.Chave(), ciclo),
+					fmt.Sprintf("troca_executor declarou %q (%s), divergente do contrato vigente %q (%s) da rodada %d para %s ciclo %d", p.NovoExecutorModelo, p.NovoExecutorFamilia, dc.EsperadoModelo, dc.EsperadoFamilia, p.Rodada, alvo.Chave(), ciclo),
 					"informe o executor do contrato de despacho vigente na rodada da intervenção")
 			}
 		}

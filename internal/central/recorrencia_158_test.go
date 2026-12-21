@@ -2017,6 +2017,316 @@ func TestR6MatrizQuatroClasses(t *testing.T) {
 	})
 }
 
+// TestR7P8TrocaComDivergenciaERecuperacao reproduz TestQADivergente e TestQAEsperadoBloqueado
+// (inclusive em lote), comprova a preservação da tentativa na recusa, a recuperação legítima após
+// reconciliação positiva (na mesma reserva ou em nova reserva da rodada), a preservação de
+// TestQALiberado e dos controles de troca substituída/fictícia, e que a recorrência técnica
+// não gera pendência humana.
+func TestR7P8TrocaComDivergenciaERecuperacao(t *testing.T) {
+	contratoImpl := func(us refs.US, rodada int, alias, harness, modelo, familia string) ContratoDespacho {
+		return ContratoDespacho{
+			VersaoContrato: "1.0", Politica: "separacao-familias-v1", HashPolitica: "sha256:abc",
+			Status: "selecionado", Acao: "selecionar", Onda: "1", Projeto: us.Projeto, US: us.Chave(),
+			Papel: "implementacao", Rodada: rodada,
+			EscopoAutorizacao: &EscopoAutorizacao{Escopo: "mr-pronta"},
+			Escolhido:         &ModeloContrato{Alias: alias, Harness: harness, Modelo: modelo, Familia: familia},
+		}
+	}
+
+	t.Run("TestQADivergente_e_recuperacao_mesma_reserva", func(t *testing.T) {
+		s, ctx, coord, _, us := prepararAmbienteRetomada(t, 172)
+		relogio := time.Now().UTC().Add(5 * time.Second)
+		s.Now = func() time.Time { return relogio }
+		pr := "https://github.com/BasisTI/orq/pull/601"
+
+		resR3, err := s.ReservarCapacidade(ctx, &coord, PedidoReserva{ChaveIdempotente: "r7-res-1", OndaID: 1, US: &us, Classe: ClasseExecutor, Papel: "implementacao"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarDespacho(ctx, &coord, resR3.ID, contratoImpl(us, 3, "claude-impl", "claude", "claude-sonnet-4", "claude"), AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 3}); err != nil {
+			t.Fatal(err)
+		}
+		for r := 1; r <= 3; r++ {
+			if _, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
+				Rodada: r, PRURL: pr, ClasseCausa: "cls_a", Severidade: "bloqueante", Variante: fmt.Sprintf("v%d", r),
+				Natureza: NaturezaRecorrenciaTecnica,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := s.RegistrarRedesenhoTecnico(ctx, &coord, us, RedesenhoTecnico{
+			Rodada: 3, PRURL: pr, Classes: []string{"cls_a"},
+			Causa: "c", RegraComportamento: "r", MudancaProposta: "m", Evidencias: "e",
+			ControlesValidos: "v", ControlesInvalidos: "i", Regressoes: "reg",
+			ExecutorModelo: "claude-sonnet-4", ExecutorFamilia: "claude",
+			RevisorModelo: "gpt-6.3-astra", RevisorFamilia: "gpt",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
+			Rodada: 4, PRURL: pr, ClasseCausa: "cls_a", Severidade: "bloqueante", Variante: "v4",
+			Natureza: NaturezaRecorrenciaTecnica,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		relogio = relogio.Add(2 * time.Second)
+		if _, err := s.LiberarReserva(ctx, &coord, PedidoLiberacao{ID: resR3.ID, Geracao: resR3.Geracao, Motivo: "troca", PaneVerificado: &PaneVerificado{PaneID: "wA:p9", Status: "done", VerificadoEm: s.agora(), Geracao: resR3.Geracao}}); err != nil {
+			t.Fatal(err)
+		}
+		resR4, err := s.ReservarCapacidade(ctx, &coord, PedidoReserva{ChaveIdempotente: "r7-res-2", OndaID: 1, US: &us, Classe: ClasseExecutor, Papel: "implementacao"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cR4 := contratoImpl(us, 4, "implementacao-padrao", "agy", "gemini-4-neon-medium", "gemini")
+		if _, err := s.RegistrarDespacho(ctx, &coord, resR4.ID, cR4, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 4}); err != nil {
+			t.Fatal(err)
+		}
+		// Conferência negativa: observou gemini-3-pro em vez de gemini-4-neon-medium.
+		if _, err := s.RegistrarConferenciaDespacho(ctx, &coord, resR4.ID, cR4, IdentidadeObservada{
+			PaneID: "wA:p10", Harness: "agy", Modelo: "gemini-3-pro", Familia: "gemini",
+		}); err == nil || output.AsError(err).Code != "divergencia_modelo" {
+			t.Fatalf("R7: esperava divergencia_modelo na conferência, veio %v", err)
+		}
+		// TestQADivergente: pedir troca_executor para o modelo observado divergente -> RECUSADO sem gastar tentativa!
+		if _, err := s.RegistrarEscaladaTecnica(ctx, &coord, us, EscaladaTecnica{
+			Rodada: 4, PRURL: pr, Classes: []string{"cls_a"}, Modo: EstagioTrocaExecutor,
+			NovoExecutorModelo: "gemini-3-pro", NovoExecutorFamilia: "gemini",
+			RevisorFamilia: "gpt", FamiliasDelta: []string{"claude"},
+			Responsavel: "coord", ProximaAcao: "trocar",
+		}); err == nil || output.AsError(err).Code != "divergencia_modelo" {
+			t.Fatalf("R7/TestQADivergente: esperava divergencia_modelo, veio %v", err)
+		}
+		// TestQAEsperadoBloqueado: pedir troca_executor para o modelo esperado com divergência aberta -> RECUSADO sem gastar tentativa!
+		if _, err := s.RegistrarEscaladaTecnica(ctx, &coord, us, EscaladaTecnica{
+			Rodada: 4, PRURL: pr, Classes: []string{"cls_a"}, Modo: EstagioTrocaExecutor,
+			NovoExecutorModelo: "gemini-4-neon-medium", NovoExecutorFamilia: "gemini",
+			RevisorFamilia: "gpt", FamiliasDelta: []string{"claude"},
+			Responsavel: "coord", ProximaAcao: "trocar",
+		}); err == nil || output.AsError(err).Code != "divergencia_modelo" {
+			t.Fatalf("R7/TestQAEsperadoBloqueado: esperava divergencia_modelo, veio %v", err)
+		}
+		// Estado e contagem persistidos preservados intactos!
+		relAntes, err := s.ConsultarRecorrencia(ctx, &coord, FiltroRecorrencia{US: &us, PRURL: pr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(relAntes.Decisoes) != 1 || relAntes.Decisoes[0].Estagio != EstagioAnalisePendente || relAntes.Decisoes[0].TentativasPosRedesenho != 0 {
+			t.Fatalf("R7: recusa deveria preservar estagio=analise_pendente e tentativas=0, veio %+v", relAntes.Decisoes)
+		}
+		// Reconciliação positiva na mesma reserva -> agora troca_executor legítima passa UMA vez!
+		if resConf, err := s.RegistrarConferenciaDespacho(ctx, &coord, resR4.ID, cR4, IdentidadeObservada{
+			PaneID: "wA:p10", Harness: "agy", Modelo: "gemini-4-neon-medium", Familia: "gemini",
+		}); err != nil || resConf.Divergencia || !resConf.Conferido {
+			t.Fatalf("R7: reconciliação positiva deveria passar: %+v (%v)", resConf, err)
+		}
+		resTroca, err := s.RegistrarEscaladaTecnica(ctx, &coord, us, EscaladaTecnica{
+			Rodada: 4, PRURL: pr, Classes: []string{"cls_a"}, Modo: EstagioTrocaExecutor,
+			NovoExecutorModelo: "gemini-4-neon-medium", NovoExecutorFamilia: "gemini",
+			RevisorFamilia: "gpt", FamiliasDelta: []string{"claude"},
+			Responsavel: "coord", ProximaAcao: "trocar",
+		})
+		if err != nil || len(resTroca) != 1 || resTroca[0].Estagio != EstagioTrocaExecutor || resTroca[0].TentativasPosRedesenho != 1 {
+			t.Fatalf("R7: troca legítima após reconciliação deveria passar com 1 tentativa: %+v (%v)", resTroca, err)
+		}
+		// Recorrência técnica e recuperação não abriram nenhuma pendência humana!
+		pends, err := s.ListarPendencias(ctx, FiltroPendencias{Projeto: us.Projeto})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pends) != 0 {
+			t.Fatalf("R7: recorrência técnica não deveria criar pendência humana, encontrou %d", len(pends))
+		}
+	})
+
+	t.Run("TestQAEsperadoBloqueado_em_lote_e_nova_reserva", func(t *testing.T) {
+		s, ctx, coord, _, us := prepararAmbienteRetomada(t, 173)
+		relogio := time.Now().UTC().Add(5 * time.Second)
+		s.Now = func() time.Time { return relogio }
+		pr := "https://github.com/BasisTI/orq/pull/602"
+
+		resR3, err := s.ReservarCapacidade(ctx, &coord, PedidoReserva{ChaveIdempotente: "r7-lote-1", OndaID: 1, US: &us, Classe: ClasseExecutor, Papel: "implementacao"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarDespacho(ctx, &coord, resR3.ID, contratoImpl(us, 3, "claude-impl", "claude", "claude-sonnet-4", "claude"), AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 3}); err != nil {
+			t.Fatal(err)
+		}
+		for _, cl := range []string{"cls_a", "cls_b"} {
+			for r := 1; r <= 3; r++ {
+				if _, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
+					Rodada: r, PRURL: pr, ClasseCausa: cl, Severidade: "bloqueante", Variante: fmt.Sprintf("%s%d", cl, r),
+					Natureza: NaturezaRecorrenciaTecnica,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if _, err := s.RegistrarRedesenhoTecnico(ctx, &coord, us, RedesenhoTecnico{
+			Rodada: 3, PRURL: pr, Classes: []string{"cls_a", "cls_b"},
+			Causa: "c", RegraComportamento: "r", MudancaProposta: "m", Evidencias: "e",
+			ControlesValidos: "v", ControlesInvalidos: "i", Regressoes: "reg",
+			ExecutorModelo: "claude-sonnet-4", ExecutorFamilia: "claude",
+			RevisorModelo: "gpt-6.3-astra", RevisorFamilia: "gpt",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, cl := range []string{"cls_a", "cls_b"} {
+			if _, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
+				Rodada: 4, PRURL: pr, ClasseCausa: cl, Severidade: "bloqueante", Variante: cl + "4",
+				Natureza: NaturezaRecorrenciaTecnica,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		relogio = relogio.Add(2 * time.Second)
+		if _, err := s.LiberarReserva(ctx, &coord, PedidoLiberacao{ID: resR3.ID, Geracao: resR3.Geracao, Motivo: "troca", PaneVerificado: &PaneVerificado{PaneID: "wA:p9", Status: "done", VerificadoEm: s.agora(), Geracao: resR3.Geracao}}); err != nil {
+			t.Fatal(err)
+		}
+		resR4a, err := s.ReservarCapacidade(ctx, &coord, PedidoReserva{ChaveIdempotente: "r7-lote-2", OndaID: 1, US: &us, Classe: ClasseExecutor, Papel: "implementacao"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cR4 := contratoImpl(us, 4, "implementacao-padrao", "agy", "gemini-4-neon-medium", "gemini")
+		if _, err := s.RegistrarDespacho(ctx, &coord, resR4a.ID, cR4, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 4}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarConferenciaDespacho(ctx, &coord, resR4a.ID, cR4, IdentidadeObservada{
+			PaneID: "wA:p11", Harness: "agy", Modelo: "gemini-3-pro", Familia: "gemini",
+		}); err == nil || output.AsError(err).Code != "divergencia_modelo" {
+			t.Fatalf("R7 lote: esperava divergencia_modelo, veio %v", err)
+		}
+		// Em lote [cls_a, cls_b], pedido do esperado bloqueia antes de qualquer efeito!
+		if _, err := s.RegistrarEscaladaTecnica(ctx, &coord, us, EscaladaTecnica{
+			Rodada: 4, PRURL: pr, Classes: []string{"cls_a", "cls_b"}, Modo: EstagioTrocaExecutor,
+			NovoExecutorModelo: "gemini-4-neon-medium", NovoExecutorFamilia: "gemini",
+			RevisorFamilia: "gpt", FamiliasDelta: []string{"claude"},
+			Responsavel: "coord", ProximaAcao: "trocar lote",
+		}); err == nil || output.AsError(err).Code != "divergencia_modelo" {
+			t.Fatalf("R7 lote: esperava divergencia_modelo, veio %v", err)
+		}
+		// Liberar reserva divergente e abrir nova reserva SEM conferir NÃO libera a troca!
+		relogio = relogio.Add(2 * time.Second)
+		if _, err := s.LiberarReserva(ctx, &coord, PedidoLiberacao{ID: resR4a.ID, Geracao: resR4a.Geracao, Motivo: "encerrar pane divergente", PaneVerificado: &PaneVerificado{PaneID: "wA:p9", Status: "done", VerificadoEm: s.agora(), Geracao: resR4a.Geracao}}); err != nil {
+			t.Fatal(err)
+		}
+		resR4b, err := s.ReservarCapacidade(ctx, &coord, PedidoReserva{ChaveIdempotente: "r7-lote-3", OndaID: 1, US: &us, Classe: ClasseExecutor, Papel: "implementacao"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarDespacho(ctx, &coord, resR4b.ID, cR4, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 4}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarEscaladaTecnica(ctx, &coord, us, EscaladaTecnica{
+			Rodada: 4, PRURL: pr, Classes: []string{"cls_a", "cls_b"}, Modo: EstagioTrocaExecutor,
+			NovoExecutorModelo: "gemini-4-neon-medium", NovoExecutorFamilia: "gemini",
+			RevisorFamilia: "gpt", FamiliasDelta: []string{"claude"},
+			Responsavel: "coord", ProximaAcao: "trocar lote",
+		}); err == nil || output.AsError(err).Code != "divergencia_modelo" {
+			t.Fatalf("R7 lote: nova reserva sem conferência positiva deveria continuar bloqueada por divergencia_modelo, veio %v", err)
+		}
+		// Conferência positiva na nova reserva reconcilia resolvido_em e libera o lote UMA vez!
+		if _, err := s.RegistrarConferenciaDespacho(ctx, &coord, resR4b.ID, cR4, IdentidadeObservada{
+			PaneID: "wA:p12", Harness: "agy", Modelo: "gemini-4-neon-medium", Familia: "gemini",
+		}); err != nil {
+			t.Fatalf("R7 lote: conferência positiva em nova reserva falhou: %v", err)
+		}
+		resLote, err := s.RegistrarEscaladaTecnica(ctx, &coord, us, EscaladaTecnica{
+			Rodada: 4, PRURL: pr, Classes: []string{"cls_a", "cls_b"}, Modo: EstagioTrocaExecutor,
+			NovoExecutorModelo: "gemini-4-neon-medium", NovoExecutorFamilia: "gemini",
+			RevisorFamilia: "gpt", FamiliasDelta: []string{"claude"},
+			Responsavel: "coord", ProximaAcao: "trocar lote",
+		})
+		if err != nil || len(resLote) != 2 {
+			t.Fatalf("R7 lote: troca após reconciliação positiva deveria passar: %+v (%v)", resLote, err)
+		}
+		for _, ep := range resLote {
+			if ep.Estagio != EstagioTrocaExecutor || ep.TentativasPosRedesenho != 1 {
+				t.Fatalf("R7 lote: cada classe deveria estar em troca_executor com 1 tentativa: %+v", ep)
+			}
+		}
+	})
+
+	t.Run("TestQALiberado_preservado_e_controles_substituida_ficticia", func(t *testing.T) {
+		s, ctx, coord, _, us := prepararAmbienteRetomada(t, 174)
+		relogio := time.Now().UTC().Add(5 * time.Second)
+		s.Now = func() time.Time { return relogio }
+		pr := "https://github.com/BasisTI/orq/pull/603"
+
+		resR3, err := s.ReservarCapacidade(ctx, &coord, PedidoReserva{ChaveIdempotente: "r7-lib-1", OndaID: 1, US: &us, Classe: ClasseExecutor, Papel: "implementacao"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarDespacho(ctx, &coord, resR3.ID, contratoImpl(us, 3, "claude-impl", "claude", "claude-sonnet-4", "claude"), AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 3}); err != nil {
+			t.Fatal(err)
+		}
+		for r := 1; r <= 3; r++ {
+			if _, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
+				Rodada: r, PRURL: pr, ClasseCausa: "cls_lib", Severidade: "bloqueante", Variante: fmt.Sprintf("v%d", r),
+				Natureza: NaturezaRecorrenciaTecnica,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := s.RegistrarRedesenhoTecnico(ctx, &coord, us, RedesenhoTecnico{
+			Rodada: 3, PRURL: pr, Classes: []string{"cls_lib"},
+			Causa: "c", RegraComportamento: "r", MudancaProposta: "m", Evidencias: "e",
+			ControlesValidos: "v", ControlesInvalidos: "i", Regressoes: "reg",
+			ExecutorModelo: "claude-sonnet-4", ExecutorFamilia: "claude",
+			RevisorModelo: "gpt-6.3-astra", RevisorFamilia: "gpt",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
+			Rodada: 4, PRURL: pr, ClasseCausa: "cls_lib", Severidade: "bloqueante", Variante: "v4",
+			Natureza: NaturezaRecorrenciaTecnica,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		relogio = relogio.Add(2 * time.Second)
+		if _, err := s.LiberarReserva(ctx, &coord, PedidoLiberacao{ID: resR3.ID, Geracao: resR3.Geracao, Motivo: "troca", PaneVerificado: &PaneVerificado{PaneID: "wA:p9", Status: "done", VerificadoEm: s.agora(), Geracao: resR3.Geracao}}); err != nil {
+			t.Fatal(err)
+		}
+		resR4, err := s.ReservarCapacidade(ctx, &coord, PedidoReserva{ChaveIdempotente: "r7-lib-2", OndaID: 1, US: &us, Classe: ClasseExecutor, Papel: "implementacao"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarDespacho(ctx, &coord, resR4.ID, contratoImpl(us, 4, "implementacao-padrao", "agy", "gemini-4-neon-medium", "gemini"), AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 4}); err != nil {
+			t.Fatal(err)
+		}
+		// Controle de troca substituída (Claude R3) e fictícia (modelo sem contrato): recusados sem gastar tentativa!
+		if _, err := s.RegistrarEscaladaTecnica(ctx, &coord, us, EscaladaTecnica{
+			Rodada: 4, PRURL: pr, Classes: []string{"cls_lib"}, Modo: EstagioTrocaExecutor,
+			NovoExecutorModelo: "claude-sonnet-4", NovoExecutorFamilia: "claude",
+			RevisorFamilia: "gpt", FamiliasDelta: []string{"claude"},
+			Responsavel: "coord", ProximaAcao: "trocar",
+		}); err == nil || output.AsError(err).Code != "troca_sem_contrato_autorizado" {
+			t.Fatalf("R7 controle substituída: esperava troca_sem_contrato_autorizado, veio %v", err)
+		}
+		if _, err := s.RegistrarEscaladaTecnica(ctx, &coord, us, EscaladaTecnica{
+			Rodada: 4, PRURL: pr, Classes: []string{"cls_lib"}, Modo: EstagioTrocaExecutor,
+			NovoExecutorModelo: "gemini-3-pro", NovoExecutorFamilia: "gemini",
+			RevisorFamilia: "gpt", FamiliasDelta: []string{"claude"},
+			Responsavel: "coord", ProximaAcao: "trocar",
+		}); err == nil || output.AsError(err).Code != "troca_sem_contrato_autorizado" {
+			t.Fatalf("R7 controle fictícia: esperava troca_sem_contrato_autorizado, veio %v", err)
+		}
+		// Liberação isolada da reserva R4 sem divergência continua preservada (TestQALiberado).
+		relogio = relogio.Add(2 * time.Second)
+		if _, err := s.LiberarReserva(ctx, &coord, PedidoLiberacao{ID: resR4.ID, Geracao: resR4.Geracao, Motivo: "concluido", PaneVerificado: &PaneVerificado{PaneID: "wA:p9", Status: "done", VerificadoEm: s.agora(), Geracao: resR4.Geracao}}); err != nil {
+			t.Fatal(err)
+		}
+		resOk, err := s.RegistrarEscaladaTecnica(ctx, &coord, us, EscaladaTecnica{
+			Rodada: 4, PRURL: pr, Classes: []string{"cls_lib"}, Modo: EstagioTrocaExecutor,
+			NovoExecutorModelo: "gemini-4-neon-medium", NovoExecutorFamilia: "gemini",
+			RevisorFamilia: "gpt", FamiliasDelta: []string{"claude"},
+			Responsavel: "coord", ProximaAcao: "trocar",
+		})
+		if err != nil || len(resOk) != 1 || resOk[0].TentativasPosRedesenho != 1 {
+			t.Fatalf("R7 TestQALiberado: contrato R4 sem divergência deveria continuar aceito: %+v (%v)", resOk, err)
+		}
+	})
+}
+
 func contains(s, sub string) bool {
 	return len(sub) == 0 || (len(s) >= len(sub) && indexStr(s, sub) >= 0)
 }

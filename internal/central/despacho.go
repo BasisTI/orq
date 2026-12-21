@@ -931,10 +931,9 @@ func identidadeConferidaComPane(dc ControleDespacho, genAtiva int64) (modelo, es
 	return modelo, esforco, true
 }
 
-// verificarBloqueioDivergenciaUS bloqueia operações de avanço quando há divergência de modelo/identidade
-// registrada e ainda não reconciliada para a US, ou quando existe reserva ativa com contrato vinculado
-// ainda sem conferência positiva.
-func (s *Store) verificarBloqueioDivergenciaUS(ctx context.Context, q querier, projeto string, ref int) error {
+// verificarDivergenciaAbertaUS bloqueia operações quando há divergência de identidade/modelo
+// registrada e ainda não reconciliada para a US.
+func (s *Store) verificarDivergenciaAbertaUS(ctx context.Context, q querier, projeto string, ref int) error {
 	if s.ultima < 24 {
 		return nil
 	}
@@ -957,9 +956,22 @@ func (s *Store) verificarBloqueioDivergenciaUS(ctx context.Context, q querier, p
 	if !semLinha(err) {
 		return err
 	}
+	return nil
+}
+
+// verificarBloqueioDivergenciaUS bloqueia operações de avanço quando há divergência de modelo/identidade
+// registrada e ainda não reconciliada para a US, ou quando existe reserva ativa com contrato vinculado
+// ainda sem conferência positiva.
+func (s *Store) verificarBloqueioDivergenciaUS(ctx context.Context, q querier, projeto string, ref int) error {
+	if err := s.verificarDivergenciaAbertaUS(ctx, q, projeto, ref); err != nil {
+		return err
+	}
+	if s.ultima < 24 {
+		return nil
+	}
 	// Bloqueia avanço se houver reserva ativa da US com contrato vinculado ainda não conferido.
 	var resPendente int64
-	err = q.QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 		SELECT dc.reserva_id
 		FROM despacho_controle dc
 		JOIN reserva r ON r.id = dc.reserva_id
@@ -972,6 +984,50 @@ func (s *Store) verificarBloqueioDivergenciaUS(ctx context.Context, q querier, p
 		return err
 	}
 	return nil
+}
+
+// despachoEfetivamenteAutorizadoTx unifica a verificação de autorização de despacho na mesma
+// transação para intervenções técnicas (redesenho e troca de executor):
+//  1. bloqueia se houver divergência de identidade/modelo ainda aberta na US (mesma regra de
+//     verificarBloqueioDivergenciaUS);
+//  2. seleciona apenas contrato sem divergência (divergencia = FALSE) para (projeto, ref, ciclo, papel)
+//     na rodada exata (rodadaExata=true) ou até a rodada (rodadaExata=false), usando exclusivamente
+//     (esperado_modelo, esperado_familia) como identidade autorizada.
+func (s *Store) despachoEfetivamenteAutorizadoTx(ctx context.Context, q querier, projeto string, ref, ciclo int, papel string, rodada int, rodadaExata bool) (ControleDespacho, bool, error) {
+	if err := s.verificarDivergenciaAbertaUS(ctx, q, projeto, ref); err != nil {
+		return ControleDespacho{}, false, err
+	}
+	if s.ultima < 24 {
+		return ControleDespacho{}, false, nil
+	}
+	condRod := "rodada <= ?"
+	if rodadaExata {
+		condRod = "rodada = ?"
+	}
+	var d ControleDespacho
+	err := q.QueryRowContext(ctx, `
+		SELECT id, reserva_id, geracao, onda_id, projeto, ref, ciclo, papel, rodada, sha,
+			politica, hash_politica, escopo, excecao_familia,
+			esperado_harness, esperado_modelo, esperado_esforco, esperado_familia,
+			conferido, divergencia, pane_observado, modelo_observado, esforco_observado, motivo, resolvido_em,
+			criado_em, atualizado_em
+		FROM despacho_controle
+		WHERE projeto = ? AND ref = ? AND ciclo = ? AND papel = ? AND `+condRod+` AND divergencia = FALSE
+		ORDER BY rodada DESC, id DESC LIMIT 1`,
+		projeto, ref, ciclo, papel, rodada).Scan(
+		&d.ID, &d.ReservaID, &d.Geracao, &d.OndaID, &d.Projeto, &d.Ref, &d.Ciclo, &d.Papel, &d.Rodada, &d.SHA,
+		&d.Politica, &d.HashPolitica, &d.Escopo, &d.ExcecaoFamilia,
+		&d.EsperadoHarness, &d.EsperadoModelo, &d.EsperadoEsforco, &d.EsperadoFamilia,
+		&d.Conferido, &d.Divergencia, &d.PaneObservado, &d.ModeloObservado, &d.EsforcoObservado, &d.Motivo, &d.ResolvidoEm,
+		&d.CriadoEm, &d.AtualizadoEm,
+	)
+	if semLinha(err) {
+		return ControleDespacho{}, false, nil
+	}
+	if err != nil {
+		return ControleDespacho{}, false, err
+	}
+	return d, true, nil
 }
 
 // validarIdentidadeEfetivaControle confere separadamente modelo, família e esforço declarados contra
