@@ -1823,3 +1823,209 @@ func TestR5MatrizSeteVariantes(t *testing.T) {
 		}
 	})
 }
+
+// TestR6MatrizQuatroClasses cobre integralmente as variantes R6 de P3 (contrato substituído vs vigente
+// em ambas as ordens) e P6 (preservação da evidência original de A e resultado de análise original de A
+// ao ampliar com --incorporar-tardia para B).
+func TestR6MatrizQuatroClasses(t *testing.T) {
+	// --- P3: contrato de origem/substituído (Claude R3) recusado mesmo com Gemini R4 vigente;
+	//         sem gastar tentativa; depois Gemini R4 passa! ---
+	t.Run("P3_B6_contrato_substituido_recusado_e_vigente_aceito", func(t *testing.T) {
+		s, ctx, coord, _, us := prepararAmbienteRetomada(t, 170)
+		relogio := time.Now().UTC().Add(5 * time.Second)
+		s.Now = func() time.Time { return relogio }
+		pr := "https://github.com/BasisTI/orq/pull/501"
+		resR3, err := s.ReservarCapacidade(ctx, &coord, PedidoReserva{ChaveIdempotente: "res-r6-p3-1", OndaID: 1, US: &us, Classe: ClasseExecutor, Papel: "implementacao"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarDespacho(ctx, &coord, resR3.ID, ContratoDespacho{
+			VersaoContrato: "1.0", Politica: "separacao-familias-v1", HashPolitica: "sha256:abc",
+			Status: "selecionado", Acao: "selecionar", Onda: "1", Projeto: us.Projeto, US: us.Chave(),
+			Papel: "implementacao", Rodada: 3,
+			EscopoAutorizacao: &EscopoAutorizacao{Escopo: "mr-pronta"},
+			Escolhido:         &ModeloContrato{Alias: "claude-impl", Harness: "claude", Modelo: "claude-sonnet-4", Familia: "claude"},
+		}, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 3}); err != nil {
+			t.Fatal(err)
+		}
+		for r := 1; r <= 3; r++ {
+			if _, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
+				Rodada: r, PRURL: pr, ClasseCausa: "cls_p3", Severidade: "bloqueante", Variante: fmt.Sprintf("v%d", r),
+				Natureza: NaturezaRecorrenciaTecnica,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := s.RegistrarRedesenhoTecnico(ctx, &coord, us, RedesenhoTecnico{
+			Rodada: 3, PRURL: pr, Classes: []string{"cls_p3"},
+			Causa: "c", RegraComportamento: "r", MudancaProposta: "m", Evidencias: "e",
+			ControlesValidos: "v", ControlesInvalidos: "i", Regressoes: "reg",
+			ExecutorModelo: "claude-sonnet-4", ExecutorFamilia: "claude",
+			RevisorModelo: "gpt-6.3-astra", RevisorFamilia: "gpt",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
+			Rodada: 4, PRURL: pr, ClasseCausa: "cls_p3", Severidade: "bloqueante", Variante: "v4",
+			Natureza: NaturezaRecorrenciaTecnica,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Libera R3 e registra contrato VIGENTE R4 para Gemini!
+		relogio = relogio.Add(2 * time.Second)
+		if _, err := s.LiberarReserva(ctx, &coord, PedidoLiberacao{ID: resR3.ID, Geracao: resR3.Geracao, Motivo: "troca", PaneVerificado: &PaneVerificado{PaneID: "wA:p9", Status: "done", VerificadoEm: s.agora(), Geracao: resR3.Geracao}}); err != nil {
+			t.Fatal(err)
+		}
+		resR4, err := s.ReservarCapacidade(ctx, &coord, PedidoReserva{ChaveIdempotente: "res-r6-p3-2", OndaID: 1, US: &us, Classe: ClasseExecutor, Papel: "implementacao"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarDespacho(ctx, &coord, resR4.ID, ContratoDespacho{
+			VersaoContrato: "1.0", Politica: "separacao-familias-v1", HashPolitica: "sha256:abc",
+			Status: "selecionado", Acao: "selecionar", Onda: "1", Projeto: us.Projeto, US: us.Chave(),
+			Papel: "implementacao", Rodada: 4,
+			EscopoAutorizacao: &EscopoAutorizacao{Escopo: "mr-pronta"},
+			Escolhido:         &ModeloContrato{Alias: "implementacao-padrao", Harness: "agy", Modelo: "gemini-4-neon-medium", Familia: "gemini"},
+		}, AlvoDespacho{Onda: "1", Projeto: us.Projeto, US: us.Chave(), Papel: "implementacao", Rodada: 4}); err != nil {
+			t.Fatal(err)
+		}
+		// Solicitar troca para o próprio Claude da R3 (contrato substituído!) -> RECUSADO sem gastar tentativa!
+		if _, err := s.RegistrarEscaladaTecnica(ctx, &coord, us, EscaladaTecnica{
+			Rodada: 4, PRURL: pr, Classes: []string{"cls_p3"}, Modo: EstagioTrocaExecutor,
+			NovoExecutorModelo: "claude-sonnet-4", NovoExecutorFamilia: "claude",
+			RevisorFamilia: "gpt", FamiliasDelta: []string{"claude"},
+			Responsavel: "coord", ProximaAcao: "trocar",
+		}); err == nil || output.AsError(err).Code != "troca_sem_contrato_autorizado" {
+			t.Fatalf("P3/R6: contrato substituído Claude R3 deveria ser recusado com troca_sem_contrato_autorizado, veio %v", err)
+		}
+		// Em seguida, solicitar troca para Gemini R4 (vigente) -> ACEITO (tentativa não foi gasta)!
+		if resTroca, err := s.RegistrarEscaladaTecnica(ctx, &coord, us, EscaladaTecnica{
+			Rodada: 4, PRURL: pr, Classes: []string{"cls_p3"}, Modo: EstagioTrocaExecutor,
+			NovoExecutorModelo: "gemini-4-neon-medium", NovoExecutorFamilia: "gemini",
+			RevisorFamilia: "gpt", FamiliasDelta: []string{"claude"},
+			Responsavel: "coord", ProximaAcao: "trocar",
+		}); err != nil || len(resTroca) != 1 || resTroca[0].TentativasPosRedesenho != 1 {
+			t.Fatalf("P3/R6: troca para contrato vigente Gemini R4 deveria passar com 1 tentativa: %+v (%v)", resTroca, err)
+		}
+	})
+
+	// --- P6: ampliar com IncorporarTardia PRESERVA evidência original de A no redesenho e
+	//         resultado original de A na análise independente! ---
+	t.Run("P6_B7_preserva_evidencia_e_resultado_anterior", func(t *testing.T) {
+		s, ctx, coord, _, us := prepararAmbienteRetomada(t, 171)
+		pr := "https://github.com/BasisTI/orq/pull/502"
+		for r := 1; r <= 3; r++ {
+			if _, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
+				Rodada: r, PRURL: pr, ClasseCausa: "caso_a", Severidade: "bloqueante", Variante: fmt.Sprintf("a%d", r),
+				Natureza: NaturezaRecorrenciaTecnica,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		redA, err := s.RegistrarRedesenhoTecnico(ctx, &coord, us, RedesenhoTecnico{
+			Rodada: 3, PRURL: pr, Classes: []string{"caso_a"}, ClassesEsperadas: []string{"caso_a"},
+			Causa: "cA", RegraComportamento: "rA", MudancaProposta: "mA", Evidencias: "originalA",
+			ControlesValidos: "vA", ControlesInvalidos: "iA", Regressoes: "regA",
+			ExecutorModelo: "gemini-4-neon-medium", ExecutorFamilia: "gemini",
+			RevisorModelo: "gpt-6.3-astra", RevisorFamilia: "gpt",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for r := 1; r <= 3; r++ {
+			if _, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
+				Rodada: r, PRURL: pr, ClasseCausa: "caso_b", Severidade: "bloqueante", Variante: fmt.Sprintf("b%d", r),
+				Natureza: NaturezaRecorrenciaTecnica,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		redAB, err := s.RegistrarRedesenhoTecnico(ctx, &coord, us, RedesenhoTecnico{
+			Rodada: 3, PRURL: pr, Classes: []string{"caso_a", "caso_b"}, ClassesEsperadas: []string{"caso_a", "caso_b"},
+			IncorporarTardia: true,
+			Causa:            "cB", RegraComportamento: "rB", MudancaProposta: "mB", Evidencias: "apenasB",
+			ControlesValidos: "vB", ControlesInvalidos: "iB", Regressoes: "regB",
+			ExecutorModelo: "gemini-4-neon-medium", ExecutorFamilia: "gemini",
+			RevisorModelo: "gpt-6.3-astra", RevisorFamilia: "gpt",
+		})
+		if err != nil || redAB.Replay || redAB.LoteID != redA.LoteID {
+			t.Fatalf("P6/R6 incorporação redesenho falhou: %+v (%v)", redAB, err)
+		}
+		// Confere nos dados persistidos que A PRESERVOU "originalA" e B gravou "apenasB"!
+		relR, err := s.ConsultarRecorrencia(ctx, &coord, FiltroRecorrencia{US: &us, PRURL: pr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, dec := range relR.Decisoes {
+			if dec.ClasseCausa == "caso_a" && (dec.RedesenhoJSON == nil || !contains(*dec.RedesenhoJSON, "originalA")) {
+				t.Fatalf("P6/R6: caso_a perdeu evidência originalA após incorporação de B: %v", dec.RedesenhoJSON)
+			}
+			if dec.ClasseCausa == "caso_b" && (dec.RedesenhoJSON == nil || !contains(*dec.RedesenhoJSON, "apenasB")) {
+				t.Fatalf("P6/R6: caso_b deveria ter gravado apenasB: %v", dec.RedesenhoJSON)
+			}
+		}
+		// Replay com ordem invertida [caso_b, caso_a] devolve Replay=true!
+		redRep, err := s.RegistrarRedesenhoTecnico(ctx, &coord, us, RedesenhoTecnico{
+			Rodada: 3, PRURL: pr, Classes: []string{"caso_b", "caso_a"}, ClassesEsperadas: []string{"caso_b", "caso_a"},
+			IncorporarTardia: true,
+			Causa:            "cB", RegraComportamento: "rB", MudancaProposta: "mB", Evidencias: "apenasB",
+			ControlesValidos: "vB", ControlesInvalidos: "iB", Regressoes: "regB",
+			ExecutorModelo: "gemini-4-neon-medium", ExecutorFamilia: "gemini",
+			RevisorModelo: "gpt-6.3-astra", RevisorFamilia: "gpt",
+		})
+		if err != nil || !redRep.Replay {
+			t.Fatalf("P6/R6 replay após preservação deveria retornar Replay=true: %+v (%v)", redRep, err)
+		}
+		// Repete o mesmo controle na análise independente R4!
+		if _, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
+			Rodada: 4, PRURL: pr, ClasseCausa: "caso_a", Severidade: "bloqueante", Variante: "a4", Natureza: NaturezaRecorrenciaTecnica,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarEscaladaTecnica(ctx, &coord, us, EscaladaTecnica{
+			Rodada: 4, PRURL: pr, Classes: []string{"caso_a"}, Modo: EstagioAnaliseIndependente,
+			ResultadoAnalise: "originalA", RevisorFamilia: "gpt", FamiliasDelta: []string{"gemini"},
+			Responsavel: "coord", ProximaAcao: "corrigir",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
+			Rodada: 4, PRURL: pr, ClasseCausa: "caso_b", Severidade: "bloqueante", Variante: "b4", Natureza: NaturezaRecorrenciaTecnica,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegistrarEscaladaTecnica(ctx, &coord, us, EscaladaTecnica{
+			Rodada: 4, PRURL: pr, Classes: []string{"caso_a", "caso_b"}, ClassesEsperadas: []string{"caso_a", "caso_b"},
+			IncorporarTardia: true, Modo: EstagioAnaliseIndependente,
+			ResultadoAnalise: "apenasB", RevisorFamilia: "gpt", FamiliasDelta: []string{"gemini"},
+			Responsavel: "coord", ProximaAcao: "corrigir",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		relA, err := s.ConsultarRecorrencia(ctx, &coord, FiltroRecorrencia{US: &us, PRURL: pr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, dec := range relA.Decisoes {
+			if dec.ClasseCausa == "caso_a" && (dec.EscaladaTecnicaJSON == nil || !contains(*dec.EscaladaTecnicaJSON, "originalA")) {
+				t.Fatalf("P6/R6: caso_a perdeu ResultadoAnalise originalA após incorporação de B: %v", dec.EscaladaTecnicaJSON)
+			}
+			if dec.ClasseCausa == "caso_b" && (dec.EscaladaTecnicaJSON == nil || !contains(*dec.EscaladaTecnicaJSON, "apenasB")) {
+				t.Fatalf("P6/R6: caso_b deveria ter gravado apenasB: %v", dec.EscaladaTecnicaJSON)
+			}
+		}
+	})
+}
+
+func contains(s, sub string) bool {
+	return len(sub) == 0 || (len(s) >= len(sub) && indexStr(s, sub) >= 0)
+}
+
+func indexStr(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}

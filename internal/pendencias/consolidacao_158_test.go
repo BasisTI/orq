@@ -312,3 +312,26 @@ func TestR3MatrizB2B5S4AvisosVersaoTTLRelogio(t *testing.T) {
 		t.Fatalf("B5: item A já consumido não pode reaparecer agrupado com B (chave=%q)", ch)
 	}
 }
+
+// TestR6P1RepeticaoDivergenteAposDeduplicacao garante que Importar mantém ConteudoDivergente=true
+// em TODA repetição divergente de um slug já registrado, mesmo após o evento de alteração já ter
+// sido deduplicado (reg.Alterado == hash).
+func TestR6P1RepeticaoDivergenteAposDeduplicacao(t *testing.T) {
+	ctx := context.Background()
+	a := novoAmbiente(t)
+	arq := a.grava(worker+"lote-p1-r6.md", "---\ntipo: decisao\ntitulo: Escopo\nautor: coord\nlote:\n  pr_url: https://github.com/BasisTI/orq/pull/87\n  ciclo: 1\n  rodada: 6\nitens:\n  - codigo: a\n    titulo: Escopo\n    efeito: e1\n    recomendacao: r1\n    opcoes:\n      - id: 1\n        titulo: Op1\n        descricao: d1\n        recomendada: true\n      - id: 2\n        titulo: Op2\n        descricao: d2\n---\n## Contexto\nc\n## Pergunta\np\n## Recomendação\nr\n## O que fica bloqueado\nb\n## Evidências\ne\n")
+	r1, err := a.imp.Importar(ctx, arq)
+	if err != nil || r1.Estado != EstadoRegistrada || r1.ConteudoDivergente {
+		t.Fatalf("1ª importação falhou: %+v (%v)", r1, err)
+	}
+	// Sobrescreve com conteúdo divergente "Alterada" e importa DUAS vezes!
+	a.grava(worker+"lote-p1-r6.md", "---\ntipo: decisao\ntitulo: Alterada\nautor: coord\nlote:\n  pr_url: https://github.com/BasisTI/orq/pull/87\n  ciclo: 1\n  rodada: 6\nitens:\n  - codigo: a\n    titulo: Alterada\n    efeito: e2\n    recomendacao: r1\n    opcoes:\n      - id: 1\n        titulo: Op1\n        descricao: d1\n        recomendada: true\n      - id: 2\n        titulo: Op2\n        descricao: d2\n---\n## Contexto\nc\n## Pergunta\np\n## Recomendação\nr\n## O que fica bloqueado\nb\n## Evidências\ne\n")
+	rDiv1, err := a.imp.Importar(ctx, arq)
+	if err != nil || !rDiv1.Alterado || !rDiv1.ConteudoDivergente {
+		t.Fatalf("1ª divergência deveria marcar Alterado=true e ConteudoDivergente=true: %+v (%v)", rDiv1, err)
+	}
+	rDiv2, err := a.imp.Importar(ctx, arq)
+	if err != nil || rDiv2.Alterado || !rDiv2.ConteudoDivergente {
+		t.Fatalf("2ª divergência deveria deduplicar Alterado=false mas MANTER ConteudoDivergente=true: %+v (%v)", rDiv2, err)
+	}
+}

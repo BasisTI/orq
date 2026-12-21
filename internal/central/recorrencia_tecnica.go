@@ -532,6 +532,7 @@ func (s *Store) RegistrarRedesenhoTecnico(ctx context.Context, coord *Coordenado
 		episodios := make([]RevisaoClasseDecisao, 0, len(p.Classes))
 		rodadasObs := make(map[int64]int, len(p.Classes))
 		todosReplay := true
+		algumMatchPayload := false
 		novasNoLote := 0
 		for _, cl := range p.Classes {
 			row := tx.QueryRowContext(ctx, `SELECT `+colsDecisaoClasse+`
@@ -558,6 +559,7 @@ func (s *Store) RegistrarRedesenhoTecnico(ctx context.Context, coord *Coordenado
 				return conflito("episodio_nao_aberto", fmt.Sprintf("episódio %s (classe %q) não está aberto (%s)", d.EscaladaCodigo, cl, d.Status), "")
 			}
 			if d.Estagio == EstagioRedesenhoRegistrado && d.LoteRedesenhoID != nil && *d.LoteRedesenhoID == p.LoteID && d.RedesenhoJSON != nil && *d.RedesenhoJSON == payloadStr {
+				algumMatchPayload = true
 				episodios = append(episodios, d)
 				continue
 			}
@@ -580,12 +582,12 @@ func (s *Store) RegistrarRedesenhoTecnico(ctx context.Context, coord *Coordenado
 			rodadasObs[d.ID] = maxRod
 			episodios = append(episodios, d)
 		}
-		if todosReplay && len(episodios) > 0 {
+		if (todosReplay || (p.IncorporarTardia && novasNoLote == 0 && algumMatchPayload)) && len(episodios) > 0 {
 			out.Replay = true
 			out.Episodios = episodios
 			return nil
 		}
-		// P6 (R5): incorporação tardia sem nenhuma classe nova e com conteúdo divergente é RECUSADA (preserva evidência anterior!).
+		// P6 (R5/R6): incorporação tardia sem nenhuma classe nova e com conteúdo divergente é RECUSADA (preserva evidência anterior!).
 		if p.IncorporarTardia && novasNoLote == 0 {
 			return conflito("redesenho_divergente_sem_classe_nova",
 				fmt.Sprintf("lote %s já cobre todas as classes informadas (%s); não é permitido sobrescrever causa/evidências sem classe tardia nova", loteIncorporacao, strings.Join(p.Classes, ", ")),
@@ -611,6 +613,12 @@ func (s *Store) RegistrarRedesenhoTecnico(ctx context.Context, coord *Coordenado
 		agora := s.agora()
 		atualizados := make([]RevisaoClasseDecisao, 0, len(episodios))
 		for _, d := range episodios {
+			// P6 (R6): ao ampliar com IncorporarTardia, PRESERVA o redesenho_json original das classes
+			// já registradas no lote (jamais sobrescreve evidência anterior de A com complemento de B)!
+			if p.IncorporarTardia && d.Estagio == EstagioRedesenhoRegistrado && d.LoteRedesenhoID != nil && *d.LoteRedesenhoID == loteIncorporacao {
+				atualizados = append(atualizados, d)
+				continue
+			}
 			rodRef := rodadasObs[d.ID]
 			if _, err := tx.ExecContext(ctx, `UPDATE revisao_classe_decisao
 				SET estagio = ?, lote_redesenho_id = ?, redesenho_json = ?, rodada_redesenho = ?, atualizada_em = ?
@@ -727,26 +735,34 @@ func (s *Store) RegistrarEscaladaTecnica(ctx context.Context, coord *Coordenador
 			ciclo = *p.Ciclo
 		}
 
-		// P3 (B6/R5): troca_executor EXIGE contrato de despacho autorizado independente em despacho_controle
-		// para (projeto, ref, ciclo, papel='implementacao') com o novo modelo/família (nunca autodeclarado!).
+		// P3 (B6/R6): troca_executor EXIGE o contrato de despacho VIGENTE na rodada da intervenção
+		// em despacho_controle (recusa contrato de origem ou já substituído, mesmo no mesmo ciclo!).
 		if p.Modo == EstagioTrocaExecutor {
-			var okContrato int
-			errC := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM despacho_controle
-				WHERE projeto = ? AND ref = ? AND ciclo = ? AND papel = 'implementacao'
-				  AND (
-				    (LOWER(esperado_modelo) = LOWER(?) AND LOWER(esperado_familia) = LOWER(?))
-				    OR (LOWER(COALESCE(modelo_observado, '')) = LOWER(?) AND LOWER(COALESCE(familia_observada, '')) = LOWER(?))
-				  )`,
-				alvo.Projeto, alvo.Ref, ciclo,
-				strings.TrimSpace(p.NovoExecutorModelo), strings.TrimSpace(p.NovoExecutorFamilia),
-				strings.TrimSpace(p.NovoExecutorModelo), strings.TrimSpace(p.NovoExecutorFamilia)).Scan(&okContrato)
-			if errC != nil {
-				return errC
-			}
-			if okContrato == 0 {
+			var espMod, espFam string
+			var obsMod, obsFam sql.NullString
+			errVig := tx.QueryRowContext(ctx, `SELECT esperado_modelo, esperado_familia, modelo_observado, familia_observada
+				FROM despacho_controle
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND papel = 'implementacao' AND rodada = ?
+				ORDER BY id DESC LIMIT 1`,
+				alvo.Projeto, alvo.Ref, ciclo, p.Rodada).Scan(&espMod, &espFam, &obsMod, &obsFam)
+			if semLinha(errVig) {
 				return conflito("troca_sem_contrato_autorizado",
-					fmt.Sprintf("troca_executor para %q (%s) exige contrato de despacho autorizado em despacho_controle para %s ciclo %d", p.NovoExecutorModelo, p.NovoExecutorFamilia, alvo.Chave(), ciclo),
-					"gere e registre o contrato autorizado do novo executor via selecionar-alias.py antes de registrar troca_executor")
+					fmt.Sprintf("troca_executor na rodada %d exige contrato de despacho vigente na rodada %d para %s ciclo %d", p.Rodada, p.Rodada, alvo.Chave(), ciclo),
+					"gere e registre o contrato de despacho vigente da nova rodada via selecionar-alias.py antes de registrar troca_executor")
+			}
+			if errVig != nil {
+				return errVig
+			}
+			casaVigente := strings.EqualFold(strings.TrimSpace(p.NovoExecutorModelo), strings.TrimSpace(espMod)) &&
+				strings.EqualFold(strings.TrimSpace(p.NovoExecutorFamilia), strings.TrimSpace(espFam))
+			if !casaVigente && obsMod.Valid && obsFam.Valid && strings.TrimSpace(obsMod.String) != "" {
+				casaVigente = strings.EqualFold(strings.TrimSpace(p.NovoExecutorModelo), strings.TrimSpace(obsMod.String)) &&
+					strings.EqualFold(strings.TrimSpace(p.NovoExecutorFamilia), strings.TrimSpace(obsFam.String))
+			}
+			if !casaVigente {
+				return conflito("troca_sem_contrato_autorizado",
+					fmt.Sprintf("troca_executor declarou %q (%s), divergente do contrato vigente %q (%s) da rodada %d para %s ciclo %d", p.NovoExecutorModelo, p.NovoExecutorFamilia, espMod, espFam, p.Rodada, alvo.Chave(), ciclo),
+					"informe o executor do contrato de despacho vigente na rodada da intervenção")
 			}
 		}
 
@@ -843,6 +859,7 @@ func (s *Store) RegistrarEscaladaTecnica(ctx context.Context, coord *Coordenador
 
 		episodios := make([]RevisaoClasseDecisao, 0, len(p.Classes))
 		todosReplay := true
+		algumMatchPayload := false
 		novasNaEscalada := 0
 		for _, cl := range p.Classes {
 			row := tx.QueryRowContext(ctx, `SELECT `+colsDecisaoClasse+`
@@ -860,7 +877,20 @@ func (s *Store) RegistrarEscaladaTecnica(ctx context.Context, coord *Coordenador
 			if d.Natureza != NaturezaRecorrenciaTecnica || d.Status != StatusDecisaoClasseAberta {
 				return conflito("episodio_incompativel", fmt.Sprintf("episódio %s não é técnico aberto", d.EscaladaCodigo), "")
 			}
+			// P3 (B6/R6): troca_executor JAMAIS pode apontar para o próprio executor de origem do redesenho!
+			if p.Modo == EstagioTrocaExecutor && d.RedesenhoJSON != nil && strings.TrimSpace(*d.RedesenhoJSON) != "" {
+				var rOrig RedesenhoTecnico
+				if json.Unmarshal([]byte(*d.RedesenhoJSON), &rOrig) == nil {
+					if strings.EqualFold(strings.TrimSpace(rOrig.ExecutorModelo), strings.TrimSpace(p.NovoExecutorModelo)) &&
+						strings.EqualFold(strings.TrimSpace(rOrig.ExecutorFamilia), strings.TrimSpace(p.NovoExecutorFamilia)) {
+						return conflito("troca_para_mesmo_executor",
+							fmt.Sprintf("troca_executor declarou o mesmo executor de origem %q (%s) do redesenho da classe %q", rOrig.ExecutorModelo, rOrig.ExecutorFamilia, d.ClasseCausa),
+							"selecione e registre contrato vigente de novo executor distinto antes de registrar troca_executor")
+					}
+				}
+			}
 			if d.Estagio == p.Modo && d.EscaladaTecnicaJSON != nil && *d.EscaladaTecnicaJSON == payloadStr {
+				algumMatchPayload = true
 				episodios = append(episodios, d)
 				continue
 			}
@@ -882,7 +912,7 @@ func (s *Store) RegistrarEscaladaTecnica(ctx context.Context, coord *Coordenador
 			}
 			episodios = append(episodios, d)
 		}
-		if todosReplay && len(episodios) > 0 {
+		if (todosReplay || (p.Modo != EstagioImpedido && p.IncorporarTardia && novasNaEscalada == 0 && algumMatchPayload)) && len(episodios) > 0 {
 			out = episodios
 			return nil
 		}
@@ -932,15 +962,17 @@ func (s *Store) RegistrarEscaladaTecnica(ctx context.Context, coord *Coordenador
 					return err
 				}
 			} else {
-				incTent := 0
-				if d.Estagio == EstagioAnalisePendente {
-					incTent = 1
+				// P6 (R6): ao ampliar com IncorporarTardia, PRESERVA o resultado da análise anterior das
+				// classes já escaladas na rodada (jamais sobrescreve resultado anterior de A com complemento de B)!
+				if p.IncorporarTardia && d.Estagio == p.Modo && d.RodadaEscaladaTecnica != nil && *d.RodadaEscaladaTecnica == p.Rodada {
+					out = append(out, d)
+					continue
 				}
 				if _, err := tx.ExecContext(ctx, `UPDATE revisao_classe_decisao
-					SET estagio = ?, escalada_tecnica_json = ?, rodada_escalada_tecnica = ?, tentativas_pos_redesenho = tentativas_pos_redesenho + ?,
+					SET estagio = ?, escalada_tecnica_json = ?, rodada_escalada_tecnica = ?, tentativas_pos_redesenho = tentativas_pos_redesenho + 1,
 					    responsavel = ?, proxima_acao = ?, atualizada_em = ?
 					WHERE id = ?`,
-					p.Modo, payloadStr, rodRef, incTent, p.Responsavel, p.ProximaAcao, agora, d.ID); err != nil {
+					p.Modo, payloadStr, rodRef, p.Responsavel, p.ProximaAcao, agora, d.ID); err != nil {
 					return err
 				}
 			}

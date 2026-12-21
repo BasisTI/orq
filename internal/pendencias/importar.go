@@ -41,8 +41,11 @@ type Resultado struct {
 	Chave   string `json:"chave,omitempty"`
 	URL     string `json:"url,omitempty"`
 	// Alterado: o arquivo mudou depois do registro (pend.arquivo_alterado gravado agora).
-	Alterado bool   `json:"alterado,omitempty"`
-	Erro     string `json:"erro,omitempty"`
+	Alterado bool `json:"alterado,omitempty"`
+	// ConteudoDivergente: verdadeiro sempre que o hash atual difere do hash efetivamente
+	// registrado na Central, inclusive em repetições após o evento já ter sido deduplicado (P1/R6).
+	ConteudoDivergente bool   `json:"conteudo_divergente,omitempty"`
+	Erro               string `json:"erro,omitempty"`
 }
 
 // Registrada é o conteúdo de <slug>.registrada.json, o que o worker lê para citar a pendência.
@@ -244,6 +247,9 @@ func (i *Importador) processar(ctx context.Context, raiz *os.Root, l local, conh
 				i.logf("pendência %s: o arquivo %s mudou depois do registro; a pendência não muda", refs.PendID(l.us.Ref, reg.Numero), l.path)
 			}
 		}
+		// P1 (R6): compara SEMPRE contra o hash efetivamente registrado (reg.Hash); reg.Alterado
+		// serve apenas para deduplicar o evento no diário, nunca para ocultar divergência repetida!
+		r.ConteudoDivergente = reg.Hash != "" && hash != reg.Hash
 		return i.concluir(raiz, l, r, l.us, reg.Numero, EstadoJaRegistrada)
 	}
 	a, err := Ler(conteudo)
