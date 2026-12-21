@@ -39,6 +39,7 @@ type ItemPendencia struct {
 	RespondidaEm          *string `json:"respondida_em,omitempty"`
 	RespondidaPor         *string `json:"respondida_por,omitempty"`
 	RespostaVersao        int     `json:"resposta_versao"`
+	AvisadaVersao         int     `json:"avisada_versao,omitempty"`
 	ConsumidaEm           *string `json:"consumida_em,omitempty"`
 	ConsumidaVersao       *int    `json:"consumida_versao,omitempty"`
 	DivergenciaPosConsumo bool    `json:"divergencia_pos_consumo,omitempty"`
@@ -148,7 +149,7 @@ func carregarItensPendencias(ctx context.Context, q querier, ps []Pendencia) err
 		}
 		us := ps[i].RefUS()
 		rows, err := q.QueryContext(ctx, `SELECT item_codigo, ordem, titulo, classe_causa, escalada_codigo, efeito, recomendacao, opcoes,
-			resposta_opcao, resposta_texto, respondida_em, respondida_por, resposta_versao, consumida_em, consumida_versao, divergencia_pos_consumo
+			resposta_opcao, resposta_texto, respondida_em, respondida_por, resposta_versao, avisada_versao, consumida_em, consumida_versao, divergencia_pos_consumo
 			FROM pendencia_item
 			WHERE projeto = ? AND ref = ? AND pendencia_numero = ?
 			ORDER BY ordem, id`, us.Projeto, us.Ref, ps[i].Numero)
@@ -160,7 +161,7 @@ func carregarItensPendencias(ctx context.Context, q querier, ps []Pendencia) err
 			var it ItemPendencia
 			var opJSON string
 			if err := rows.Scan(&it.Codigo, &it.Ordem, &it.Titulo, &it.ClasseCausa, &it.EscaladaCodigo, &it.Efeito, &it.Recomendacao, &opJSON,
-				&it.RespostaOpcao, &it.RespostaTexto, &it.RespondidaEm, &it.RespondidaPor, &it.RespostaVersao, &it.ConsumidaEm, &it.ConsumidaVersao, &it.DivergenciaPosConsumo); err != nil {
+				&it.RespostaOpcao, &it.RespostaTexto, &it.RespondidaEm, &it.RespondidaPor, &it.RespostaVersao, &it.AvisadaVersao, &it.ConsumidaEm, &it.ConsumidaVersao, &it.DivergenciaPosConsumo); err != nil {
 				rows.Close()
 				return err
 			}
@@ -238,20 +239,17 @@ func (s *Store) ResponderItensPendencia(ctx context.Context, coord *Coordenador,
 			}
 			var opJSON string
 			var opAntes *int
-			var txtAntes, respEmAntes, consEm *string
+			var txtAntes, respEmAntes, respPorAntes, consEm *string
 			var verAntes int
 			var consVer *int
-			errIt := tx.QueryRowContext(ctx, `SELECT opcoes, resposta_opcao, resposta_texto, respondida_em, resposta_versao, consumida_em, consumida_versao
+			errIt := tx.QueryRowContext(ctx, `SELECT opcoes, resposta_opcao, resposta_texto, respondida_em, respondida_por, resposta_versao, consumida_em, consumida_versao
 				FROM pendencia_item WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND item_codigo = ?`,
-				alvo.Projeto, alvo.Ref, p.Numero, cod).Scan(&opJSON, &opAntes, &txtAntes, &respEmAntes, &verAntes, &consEm, &consVer)
+				alvo.Projeto, alvo.Ref, p.Numero, cod).Scan(&opJSON, &opAntes, &txtAntes, &respEmAntes, &respPorAntes, &verAntes, &consEm, &consVer)
 			if semLinha(errIt) {
 				return naoEncontrado(fmt.Sprintf("item %q não existe em %s", cod, id), "")
 			}
 			if errIt != nil {
 				return errIt
-			}
-			if ri.VersaoEsperada != nil && verAntes != *ri.VersaoEsperada {
-				return conflito("edicao_obsoleta", fmt.Sprintf("item %q de %s está na versão %d (esperada %d)", cod, id, verAntes, *ri.VersaoEsperada), "releia a pendência antes de editar")
 			}
 			opcoes := decodificarOpcoes(&opJSON)
 			var escolhida Opcao
@@ -267,29 +265,46 @@ func (s *Store) ResponderItensPendencia(ctx context.Context, coord *Coordenador,
 				return uso(fmt.Sprintf("%s item %q exige texto de resposta", id, cod), "")
 			}
 
-			// Repetição idêntica preserva versão (sem reemitir aviso).
+			// S3: checa igualdade idêntica ANTES de rejeitar versão — retry idêntico (inclusive
+			// com VersaoEsperada = verAntes-1 após sucesso) preserva versão sem falhar!
 			mesmaOp := (opAntes == nil && ri.Opcao == nil) || (opAntes != nil && ri.Opcao != nil && *opAntes == *ri.Opcao)
 			txtAntesStr := ""
 			if txtAntes != nil {
 				txtAntesStr = *txtAntes
 			}
 			if respEmAntes != nil && mesmaOp && txtAntesStr == texto {
-				continue
+				if ri.VersaoEsperada == nil || *ri.VersaoEsperada == verAntes || *ri.VersaoEsperada == verAntes-1 {
+					continue
+				}
+			}
+			// S3: exige versão esperada explícita ao editar item já respondido (protege contra sobrescrita cega).
+			if verAntes > 0 && ri.VersaoEsperada == nil {
+				return conflito("versao_obrigatoria_na_edicao", fmt.Sprintf("item %q de %s já está na versão %d; informe a versão esperada ao alterar", cod, id, verAntes), "releia a pendência e passe --item "+cod+"=<opcao>:"+fmt.Sprint(verAntes))
+			}
+			if ri.VersaoEsperada != nil && verAntes != *ri.VersaoEsperada {
+				return conflito("edicao_obsoleta", fmt.Sprintf("item %q de %s está na versão %d (esperada %d)", cod, id, verAntes, *ri.VersaoEsperada), "releia a pendência antes de editar")
 			}
 
 			mudouAlgum = true
 			novaVer := verAntes + 1
 			divPosConsumo := consEm != nil
+			avisadaVer := 0
+			if porEfetivo == PorChat {
+				// B5: PorChat marca como avisado SOMENTE este item, nunca os demais itens pendentes!
+				avisadaVer = novaVer
+			}
 			if _, err := tx.ExecContext(ctx, `UPDATE pendencia_item
-				SET resposta_opcao = ?, resposta_texto = ?, respondida_em = ?, respondida_por = ?, resposta_versao = ?, divergencia_pos_consumo = CASE WHEN consumida_em IS NOT NULL THEN TRUE ELSE divergencia_pos_consumo END
+				SET resposta_opcao = ?, resposta_texto = ?, respondida_em = ?, respondida_por = ?, resposta_versao = ?,
+				    avisada_versao = CASE WHEN ? > 0 THEN ? ELSE avisada_versao END,
+				    divergencia_pos_consumo = CASE WHEN consumida_em IS NOT NULL THEN TRUE ELSE divergencia_pos_consumo END
 				WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND item_codigo = ?`,
-				ri.Opcao, nulo(texto), agora, porEfetivo, novaVer, alvo.Projeto, alvo.Ref, p.Numero, cod); err != nil {
+				ri.Opcao, nulo(texto), agora, porEfetivo, novaVer, avisadaVer, avisadaVer, alvo.Projeto, alvo.Ref, p.Numero, cod); err != nil {
 				return err
 			}
-			// Mudança real ANTES do consumo invalida eventual conclusão anterior do episódio vinculado.
+			// B4: mudança real ANTES do despacho/consumo invalida eventual conclusão anterior do episódio vinculado.
 			if !divPosConsumo {
 				if _, err := tx.ExecContext(ctx, `UPDATE revisao_classe_decisao
-					SET status = ?, estagio = ?, decisao_em = NULL, rodada_decisao = NULL, atualizada_em = ?
+					SET status = ?, estagio = ?, decisao_em = NULL, rodada_decisao = NULL, pendencia_item_versao = NULL, atualizada_em = ?
 					WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND pendencia_item_codigo = ? AND status = ?`,
 					StatusDecisaoClasseAberta, EstagioAguardandoDecisao, agora, alvo.Projeto, alvo.Ref, p.Numero, cod, StatusDecisaoClasseResolvida); err != nil {
 					return err
@@ -299,8 +314,18 @@ func (s *Store) ResponderItensPendencia(ctx context.Context, coord *Coordenador,
 				"item":                    cod,
 				"opcao":                   ri.Opcao,
 				"titulo_opcao":            escolhida.Titulo,
+				"texto":                   nulo(texto),
 				"versao":                  novaVer,
 				"divergencia_pos_consumo": divPosConsumo,
+			}
+			if respEmAntes != nil {
+				entry["anterior"] = map[string]any{
+					"opcao":  opAntes,
+					"texto":  txtAntes,
+					"por":    respPorAntes,
+					"em":     respEmAntes,
+					"versao": verAntes,
+				}
 			}
 			alteradosLog = append(alteradosLog, entry)
 		}
@@ -309,11 +334,16 @@ func (s *Store) ResponderItensPendencia(ctx context.Context, coord *Coordenador,
 			return nil
 		}
 
-		// Verifica se TODOS os itens agora têm resposta (só então preenche pendencia.respondida_em).
-		var faltantes int
+		// Verifica se TODOS os itens agora têm resposta e se ainda há algum item pendente de aviso.
+		var faltantes, pendentesAviso int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pendencia_item
 			WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND respondida_em IS NULL`,
 			alvo.Projeto, alvo.Ref, p.Numero).Scan(&faltantes); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pendencia_item
+			WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND resposta_versao > avisada_versao`,
+			alvo.Projeto, alvo.Ref, p.Numero).Scan(&pendentesAviso); err != nil {
 			return err
 		}
 		var respondidaEmPai any
@@ -321,7 +351,7 @@ func (s *Store) ResponderItensPendencia(ctx context.Context, coord *Coordenador,
 			respondidaEmPai = agora
 		}
 		var avisada any
-		if porEfetivo == PorChat {
+		if pendentesAviso == 0 {
 			avisada = agora
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE pendencia
@@ -345,4 +375,20 @@ func (s *Store) ResponderItensPendencia(ctx context.Context, coord *Coordenador,
 		return Pendencia{}, err
 	}
 	return s.verPendencia(ctx, alvo.US, p.Numero)
+}
+
+// consumirItensLoteAbertos grava consumida_em e consumida_versao nos itens respondidos de lotes
+// abertos da US no momento em que um efeito externo real (despacho ou envio de retomada) é
+// consumado (US #158 B4). Antes disso, editar um item invalida a conclusão anterior sem bloquear.
+func consumirItensLoteAbertos(ctx context.Context, tx *tx, projeto string, ref int, agora string) error {
+	if !temColunaPendLote(ctx, tx) {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE pendencia_item i
+		SET consumida_em = COALESCE(i.consumida_em, ?), consumida_versao = COALESCE(i.consumida_versao, i.resposta_versao)
+		FROM pendencia p
+		WHERE p.projeto = i.projeto AND p.ref = i.ref AND p.numero = i.pendencia_numero
+		  AND i.projeto = ? AND i.ref = ? AND p.aberta = TRUE AND p.eh_lote = TRUE AND i.respondida_em IS NOT NULL`,
+		agora, projeto, ref)
+	return err
 }

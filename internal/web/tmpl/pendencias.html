@@ -12,11 +12,18 @@
 {{end}}{{end}}
 
 {{define "form-resp"}}<form class="resposta" method="post" action="{{.Acao}}"{{if .HX}} hx-post="{{.Acao}}"{{if .ComComp}} hx-include="#comp"{{end}} hx-sync="closest #principal:queue all" hx-request='{"timeout":20000}' hx-target="closest .pend" hx-swap="outerHTML"{{end}}>
-{{if .P.Opcoes}}<fieldset class="opcoes"><legend>{{if .Trocar}}Sua nova escolha{{else}}Sua escolha{{end}}</legend>
+{{if .P.EhLote}}<input type="hidden" name="lote" value="1">
+{{range $it := .P.Itens}}<fieldset class="opcoes" data-item="{{$it.Codigo}}"><legend>{{$it.Titulo}} ({{$it.Codigo}}){{if $it.RespondidaEm}} · respondido v{{$it.RespostaVersao}}{{else}} · pendente{{end}}{{if $it.DivergenciaPosConsumo}} · divergência pós-consumo{{end}}</legend>
+<p class="opcao-desc"><strong>Efeito:</strong> {{$it.Efeito}} · <strong>Recomendação:</strong> {{$it.Recomendacao}}</p>
+<input type="hidden" name="ver_{{$it.Codigo}}" value="{{$it.RespostaVersao}}">
+{{range $it.Opcoes}}<label class="opcao"><input type="radio" class="radio radio-primary radio-sm" name="item_{{$it.Codigo}}" value="{{.ID}}"{{if eqOpt $it.RespostaOpcao .ID}} checked{{end}}><span class="opcao-texto"><span class="opcao-titulo">{{.ID}} · {{.Titulo}}{{if .Recomendada}} <span class="selo selo-recomendada">{{template "ic" "check"}}recomendada</span>{{end}}</span>{{if .Descricao}}<span class="opcao-desc">{{.Descricao}}</span>{{end}}</span></label>
+{{end}}<label class="campo"><span class="campo-rot">Comentário de {{$it.Codigo}} (opcional)</span>
+<input type="text" name="texto_{{$it.Codigo}}" class="input input-bordered w-full" value="{{derefStr $it.RespostaTexto}}" placeholder="Observação opcional para este item"></label></fieldset>
+{{end}}{{else}}{{if .P.Opcoes}}<fieldset class="opcoes"><legend>{{if .Trocar}}Sua nova escolha{{else}}Sua escolha{{end}}</legend>
 {{range .P.Opcoes}}<label class="opcao"><input type="radio" class="radio radio-primary radio-sm" name="opcao" value="{{.ID}}"{{if eq .ID $.AtualOpcao}} checked{{end}} required><span class="opcao-texto"><span class="opcao-titulo">{{.ID}} · {{.Titulo}}{{if .Recomendada}} <span class="selo selo-recomendada">{{template "ic" "check"}}recomendada</span>{{end}}</span>{{if .Descricao}}<span class="opcao-desc">{{.Descricao}}</span>{{end}}</span></label>
 {{end}}</fieldset>{{end}}
 <label class="campo"><span class="campo-rot">{{if .P.Opcoes}}Comentário (opcional){{else}}Resposta{{end}}</span>
-<textarea name="texto" class="textarea textarea-bordered w-full" rows="4" maxlength="{{.LimiteTexto}}"{{if not .P.Opcoes}} required{{end}} placeholder="{{if .P.Opcoes}}Algo que o coordenador deva saber{{else}}Sua resposta ao coordenador{{end}}">{{.TextoAtual}}</textarea></label>
+<textarea name="texto" class="textarea textarea-bordered w-full" rows="4" maxlength="{{.LimiteTexto}}"{{if not .P.Opcoes}} required{{end}} placeholder="{{if .P.Opcoes}}Algo que o coordenador deva saber{{else}}Sua resposta ao coordenador{{end}}">{{.TextoAtual}}</textarea></label>{{end}}
 <div class="erro" role="alert"></div>
 <div class="acoes"><button type="submit" class="btn btn-primary">Enviar resposta</button>{{if and .HX .Trocar}}<button type="button" class="btn" hx-get="{{.CorpoHref}}" hx-params="none" hx-target="closest .pend-corpo" hx-swap="innerHTML">Cancelar</button>{{end}}{{if and .HX .TemSpec .Spec.LinkAtual}}<a class="link-direto" href="{{.Spec.LinkAtual}}">{{template "ic" "arquivo"}}Ver spec</a>{{end}}{{if .HX}}<a class="link-direto" href="{{.Href}}">{{template "ic" "ligacao"}}Link direto</a>{{end}}</div>
 </form>{{end}}

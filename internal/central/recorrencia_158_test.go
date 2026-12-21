@@ -168,7 +168,8 @@ func TestC1C6Lotes146E147TecnicosSemPerguntaHumana(t *testing.T) {
 		Rodada: 3, PRURL: pr147, Classes: classes6,
 		Causa: "c", RegraComportamento: "r", MudancaProposta: "m", Evidencias: "e",
 		ControlesValidos: "v", ControlesInvalidos: "i", Regressoes: "reg",
-		ExecutorFamilia: "gemini", RevisorFamilia: "gemini",
+		ExecutorModelo: "gemini-4-neon-medium", ExecutorFamilia: "gemini",
+		RevisorModelo: "gemini-4-pro", RevisorFamilia: "gemini",
 	}); err == nil || output.AsError(err).Code != "familia_conflitante" {
 		t.Fatalf("esperava familia_conflitante, veio %v", err)
 	}
@@ -179,7 +180,8 @@ func TestC1C6Lotes146E147TecnicosSemPerguntaHumana(t *testing.T) {
 		Causa: "regras divergentes por caminho", RegraComportamento: "fonte única na Store",
 		MudancaProposta: "unificar transação", Evidencias: "r1..r3",
 		ControlesValidos: "caso feliz + lote", ControlesInvalidos: "escopo alheio", Regressoes: "r1..r3",
-		ExecutorFamilia: "gemini", RevisorFamilia: "gpt",
+		ExecutorModelo: "gemini-4-neon-medium", ExecutorFamilia: "gemini",
+		RevisorModelo: "gpt-6.3-astra", RevisorFamilia: "gpt",
 	}
 	resRed1, err := s.RegistrarRedesenhoTecnico(ctx, &coord, us147, redReq)
 	if err != nil || resRed1.Replay || len(resRed1.Episodios) != 6 {
@@ -226,11 +228,13 @@ func TestC2C6PersistenciaEscaladaImpedimentoEGuardasRetomada(t *testing.T) {
 		t.Fatalf("esperava bloqueio redesenho_ou_analise_pendente, veio %+v (%v)", retBloq, err)
 	}
 
-	// Registra redesenho em R3.
+	// Registra redesenho em R3 (com identidade completa do par autorizado — B6).
 	if _, err := s.RegistrarRedesenhoTecnico(ctx, &coord, us, RedesenhoTecnico{
 		Rodada: 3, PRURL: pr, Classes: []string{"corrida_lock"}, LoteID: "red-c2-r3",
 		Causa: "trava parcial", RegraComportamento: "trava única", MudancaProposta: "advisory lock",
 		Evidencias: "r1..r3", ControlesValidos: "ok", ControlesInvalidos: "concorrência", Regressoes: "r1..r3",
+		ExecutorModelo: "gemini-4-neon-medium", ExecutorFamilia: "gemini",
+		RevisorModelo: "gpt-6.3-astra", RevisorFamilia: "gpt",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -444,12 +448,46 @@ func TestC3C6RodadaMistaLoteConsolidadoRespostasPorItemEIsolamento(t *testing.T)
 		t.Fatalf("item_c sem resposta deveria falhar com %s, veio %v", CodigoDecisaoSemResposta, err)
 	}
 
-	// Alteração de item_a APÓS consumo preserva fato e marca divergencia_pos_consumo!
+	// B4 (Momento 1 — ANTES do despacho): alterar item_a enquanto item_c ainda está pendente
+	// NÃO marca divergencia_pos_consumo; invalida a resolução anterior e reabre o episódio para nova apreciação!
+	pEditAntes, err := s.ResponderItensPendencia(ctx, &coord, pRef, PedidoRespostaItens{
+		Por: PorChat, Itens: []RespostaItem{{Codigo: "item_a", Opcao: intPtr(2), VersaoEsperada: intPtr(1)}},
+	})
+	if err != nil || pEditAntes.Itens[0].DivergenciaPosConsumo || pEditAntes.Itens[0].ConsumidaEm != nil {
+		t.Fatalf("B4 antes do despacho: edição deveria invalidar conclusão sem divergencia_pos_consumo: %+v (%v)", pEditAntes.Itens[0], err)
+	}
+	relReab, err := s.ConsultarRecorrencia(ctx, &coord, FiltroRecorrencia{US: &us, PRURL: pr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dec := range relReab.Decisoes {
+		if dec.ClasseCausa == "escopo_a" && dec.Status != StatusDecisaoClasseAberta {
+			t.Fatalf("B4: edição antes do despacho deveria ter reaberto episódio escopo_a, status=%s", dec.Status)
+		}
+	}
+
+	// Nova resolução de escopo_a com versão 2 e simulação de efeito consumado (despacho real -> B4 Momento 2).
+	if _, err := s.RegistrarDecisaoClasse(ctx, &coord, us, DecisaoClasse{
+		PRURL: pr, ClasseCausa: "escopo_a", PendenciaChave: &reg1.Pendencia.Chave, ItemCodigo: strPtr("item_a"), Resolver: true,
+	}); err != nil {
+		t.Fatalf("re-resolução de escopo_a após edição pré-despacho falhou: %v", err)
+	}
+	if err := s.escrever(ctx, func(tx *tx) error {
+		return consumirItensLoteAbertos(ctx, tx, us.Projeto, us.Ref, s.agora())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// B4 (Momento 2 — DEPOIS do despacho real): alterar item_a preserva consumida_em e marca divergencia_pos_consumo!
 	pDiv, err := s.ResponderItensPendencia(ctx, &coord, pRef, PedidoRespostaItens{
-		Por: PorChat, Itens: []RespostaItem{{Codigo: "item_a", Opcao: intPtr(2)}},
+		Por: PorChat, Itens: []RespostaItem{{Codigo: "item_a", Opcao: intPtr(1), VersaoEsperada: intPtr(2)}},
 	})
 	if err != nil || !pDiv.Itens[0].DivergenciaPosConsumo || pDiv.Itens[0].ConsumidaEm == nil {
-		t.Fatalf("esperava divergencia_pos_consumo=true preservando consumida_em: %+v (%v)", pDiv.Itens[0], err)
+		t.Fatalf("B4 pós-despacho: esperava divergencia_pos_consumo=true preservando consumida_em: %+v (%v)", pDiv.Itens[0], err)
+	}
+	// S3: HistoricoRespostas deve listar as respostas dos itens do lote!
+	hist, err := s.HistoricoRespostas(ctx, pRef)
+	if err != nil || len(hist) < 3 {
+		t.Fatalf("S3: esperava >= 3 entradas no HistoricoRespostas do lote, veio %d (%v)", len(hist), err)
 	}
 }
 
@@ -538,11 +576,237 @@ func TestC5C6ReconciliacaoSeletivaLegadas147(t *testing.T) {
 		t.Fatalf("P6 respondida pela pessoa foi alterada indevidamente: %+v (%v)", p6, err)
 	}
 
-	// Replay idempotente por OpID (simula commit com retorno perdido).
+	// Replay idempotente por OpID (B8: replay NUNCA sinaliza novo encaminhamento!).
 	resReplay, err := s.ReconciliarClassesTecnicas(ctx, &coord, us, PedidoReconciliacaoTecnica{
 		OpID: "reconc-147-r3", Rodada: 3, PRURL: pr, Motivo: "US #158: consolidação técnica", Itens: itens5,
 	})
-	if err != nil || !resReplay.Replay || len(resReplay.Reconciliados) != 5 {
-		t.Fatalf("replay por OpID falhou: %+v (%v)", resReplay, err)
+	if err != nil || !resReplay.Replay || resReplay.EncaminharRedesenho || len(resReplay.Reconciliados) != 5 {
+		t.Fatalf("replay por OpID falhou (esperava Replay=true e EncaminharRedesenho=false): %+v (%v)", resReplay, err)
+	}
+}
+
+// TestR2RegressoesB1aB8eS3S4 cobre explicitamente cada achado bloqueante e sério da revisão R1 na Store.
+func TestR2RegressoesB1aB8eS3S4(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, pgteste.Novo(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	ana, err := s.GarantirUsuario(ctx, "ana", "Ana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bia, err := s.GarantirUsuario(ctx, "bia", "Bia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gil, err := s.GarantirUsuario(ctx, "gil", "Gil")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gil.Gerente = true
+	ctxAna := ComUsuario(ctx, ana)
+	ctxBia := ComUsuario(ctx, bia)
+	ctxGil := ComUsuario(ctx, gil)
+
+	cAna, err := s.RegistrarCoord(ctxAna, Registro{Nome: "coord-ana", Pane: "w1:p1", Workspace: "w1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cBia, err := s.RegistrarCoord(ctxBia, Registro{Nome: "coord-bia", Pane: "w2:p1", Workspace: "w2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	usA := refs.US{Projeto: "alfa", Ref: 1}
+	usB := refs.US{Projeto: "beta", Ref: 2}
+	ondaA, err := s.CriarOnda(ctxAna, cAna, NovaOnda{Titulo: "Onda Ana", Nome: "onda-ana", Ate: "mr-pronta", US: []refs.US{usA}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ondaB, err := s.CriarOnda(ctxBia, cBia, NovaOnda{Titulo: "Onda Bia", Nome: "onda-bia", Ate: "mr-pronta", US: []refs.US{usB}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// B1: item sem classe/escalada de outra PR (113) NÃO resolve episódio da PR 112; ciclo divergente falha no registro.
+	pr112 := "https://github.com/BasisTI/orq/pull/112"
+	pr113 := "https://github.com/BasisTI/orq/pull/113"
+	if _, err := s.RegistrarAchadoRevisao(ctxAna, &cAna, usA, NovoAchadoRevisao{
+		Rodada: 3, PRURL: pr112, ClasseCausa: "caso_c", Severidade: "bloqueante", Variante: "v1",
+		Natureza: NaturezaRecorrenciaHumana, Justificativa: strPtr("escolha"), AbrirDecisaoImediata: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RegistrarPendencia(ctxAna, NovaPendencia{
+		US: usA, Tipo: "decisao", Titulo: "Lote ciclo 2", Autor: "coord", Detalhe: "d", Slug: "lote-c2",
+		Lote:  &LotePendencia{PRURL: pr113, Ciclo: 2, Rodada: 7},
+		Itens: []NovoItemPendencia{{Codigo: "x", Titulo: "X", Efeito: "e", Recomendacao: "r", Opcoes: opcoesEpisodio("caso_c")}},
+	}); err == nil || output.AsError(err).Code != "escopo_divergente" {
+		t.Fatalf("B1: lote de ciclo divergente deveria falhar com escopo_divergente, veio %v", err)
+	}
+	reg113, err := s.RegistrarPendencia(ctxAna, NovaPendencia{
+		US: usA, Tipo: "decisao", Titulo: "Lote PR 113", Autor: "coord", Detalhe: "d", Slug: "lote-113",
+		Lote:  &LotePendencia{PRURL: pr113, Ciclo: 1, Rodada: 7},
+		Itens: []NovoItemPendencia{{Codigo: "sem_vinc", Titulo: "Sem vínculo", Efeito: "e", Recomendacao: "r", Opcoes: opcoesEpisodio("caso_c")}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ResponderItensPendencia(ctxAna, &cAna, refs.Pend{US: usA, Numero: reg113.Pendencia.Numero}, PedidoRespostaItens{
+		Por: PorChat, Itens: []RespostaItem{{Codigo: "sem_vinc", Opcao: intPtr(1)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RegistrarDecisaoClasse(ctxAna, &cAna, usA, DecisaoClasse{
+		PRURL: pr112, ClasseCausa: "caso_c", PendenciaChave: &reg113.Pendencia.Chave, ItemCodigo: strPtr("sem_vinc"), Resolver: true,
+	}); err == nil || output.AsError(err).Code != CodigoPendenciaNaoCorrespondente {
+		t.Fatalf("B1: item de outra PR / sem vínculo não pode resolver caso_c, veio %v", err)
+	}
+
+	// B2 + S4: isolamento de entrega entre titulares Ana e Bia + ListarAvisosEntrega filtrado.
+	chaveColisao := "aviso:colisao:titular:v1"
+	resAna, err := s.ReservarAvisos(ctxAna, "emissor-ana", []ChaveAvisoEntrega{{
+		Chave: chaveColisao, OndaID: ondaA.ID, Projeto: usA.Projeto, Ref: usA.Ref, Coordenador: cAna.Nome,
+		TipoEfeito: TipoEfeitoPerguntaInicial, Referencia: "alfa/1#P1", Versao: 0,
+	}})
+	if err != nil || len(resAna) != 1 {
+		t.Fatalf("B2: reserva Ana falhou: %+v %v", resAna, err)
+	}
+	if err := s.ConsumirAviso(ctxBia, ChaveAvisoEntrega{
+		Chave: chaveColisao, OndaID: ondaB.ID, Projeto: usB.Projeto, Ref: usB.Ref, Coordenador: cBia.Nome,
+		TipoEfeito: TipoEfeitoPerguntaInicial, Referencia: "beta/2#P1", Versao: 0,
+	}, "bia"); err == nil {
+		t.Fatal("B2: Bia não pode consumir chave reservada por Ana")
+	}
+	// S4: ListarAvisosEntrega com filtro US + status deve funcionar sem erro de bind!
+	listaAna, err := s.ListarAvisosEntrega(ctxAna, &usA, StatusAvisoReservada)
+	if err != nil || len(listaAna) != 1 || listaAna[0].Status != StatusAvisoReservada {
+		t.Fatalf("B2/S4: entrega de Ana deveria permanecer reservada e listável, veio %+v (%v)", listaAna, err)
+	}
+
+	// B3 + B5 + S3: lote com 2 itens (Gil responde A pela web, Ana responde B por chat com veto) ->
+	// aviso de A permanece na fila (B5), fechamento global com veto falha (B3), retry idêntico passa e edição sem versão falha (S3).
+	regLote, err := s.RegistrarPendencia(ctxAna, NovaPendencia{
+		US: usA, Tipo: "decisao", Titulo: "Lote B3/B5", Autor: "coord", Detalhe: "d", Slug: "lote-b3-b5",
+		Lote: &LotePendencia{PRURL: pr113, Ciclo: 1, Rodada: 8},
+		Itens: []NovoItemPendencia{
+			{Codigo: "a", Titulo: "Item A", Efeito: "e", Recomendacao: "r", Opcoes: opcoesReenvio()},
+			{Codigo: "b", Titulo: "Item B", Efeito: "e", Recomendacao: "r", Opcoes: opcoesReenvio()},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pLote := refs.Pend{US: usA, Numero: regLote.Pendencia.Numero}
+	// Gil (gerente) responde A=1 -> aviso pendente para A!
+	if _, err := s.ResponderItensPendencia(ctxGil, nil, pLote, PedidoRespostaItens{
+		Por: gil.ID, Itens: []RespostaItem{{Codigo: "a", Opcao: intPtr(1), VersaoEsperada: intPtr(0)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// S3: retry idêntico A=1:0 após sucesso NÃO falha!
+	if _, err := s.ResponderItensPendencia(ctxGil, nil, pLote, PedidoRespostaItens{
+		Por: gil.ID, Itens: []RespostaItem{{Codigo: "a", Opcao: intPtr(1), VersaoEsperada: intPtr(0)}},
+	}); err != nil {
+		t.Fatalf("S3: retry idêntico A=1:0 deveria passar, veio %v", err)
+	}
+	// S3: alteração de A sem VersaoEsperada falha com versao_obrigatoria_na_edicao!
+	if _, err := s.ResponderItensPendencia(ctxGil, nil, pLote, PedidoRespostaItens{
+		Por: gil.ID, Itens: []RespostaItem{{Codigo: "a", Opcao: intPtr(2)}},
+	}); err == nil || output.AsError(err).Code != "versao_obrigatoria_na_edicao" {
+		t.Fatalf("S3: edição sem versão deveria falhar com versao_obrigatoria_na_edicao, veio %v", err)
+	}
+	// B5: Ana responde B=2 (veto) via PorChat -> NÃO suprime aviso pendente de A!
+	if _, err := s.ResponderItensPendencia(ctxAna, &cAna, pLote, PedidoRespostaItens{
+		Por: PorChat, Itens: []RespostaItem{{Codigo: "b", Opcao: intPtr(2), VersaoEsperada: intPtr(0)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	avs, err := s.AvisosPendentes(ctxAna)
+	if err != nil {
+		t.Fatal(err)
+	}
+	achouAvisoA := false
+	for _, av := range avs {
+		if av.Pendencia.Numero == pLote.Numero && av.Tipo == AvisoResposta {
+			achouAvisoA = true
+		}
+	}
+	if !achouAvisoA {
+		t.Fatalf("B5: PorChat em B suprimiu aviso pendente de A! avisos=%+v", avs)
+	}
+	// B3: tentar fechar globalmente o lote com item B vetado falha com lote_vetado_ou_adiado!
+	if _, err := s.ResolverPendencia(ctxAna, &cAna, pLote, "fechar"); err == nil || output.AsError(err).Code != "lote_vetado_ou_adiado" {
+		t.Fatalf("B3: ResolverPendencia deveria recusar lote com veto, veio %v", err)
+	}
+
+	// B6 + B7: duas classes técnicas atingem R3 juntas -> redesenho fracionado falha, rodada futura falha, sem famílias falha!
+	prB7 := "https://github.com/BasisTI/orq/pull/177"
+	for r := 1; r <= 3; r++ {
+		for _, cl := range []string{"cls_a", "cls_b"} {
+			if _, err := s.RegistrarAchadoRevisao(ctxBia, &cBia, usB, NovoAchadoRevisao{
+				Rodada: r, PRURL: prB7, ClasseCausa: cl, Severidade: "bloqueante", Variante: fmt.Sprintf("v%d", r),
+				Natureza: NaturezaRecorrenciaTecnica,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := s.RegistrarRedesenhoTecnico(ctxBia, &cBia, usB, RedesenhoTecnico{
+		Rodada: 3, PRURL: prB7, Classes: []string{"cls_a"},
+		Causa: "c", RegraComportamento: "r", MudancaProposta: "m", Evidencias: "e",
+		ControlesValidos: "v", ControlesInvalidos: "i", Regressoes: "reg",
+		ExecutorModelo: "m1", ExecutorFamilia: "gemini", RevisorModelo: "m2", RevisorFamilia: "gpt",
+	}); err == nil || output.AsError(err).Code != "conjunto_redesenho_incompleto" {
+		t.Fatalf("B7: redesenho fracionado deveria falhar com conjunto_redesenho_incompleto, veio %v", err)
+	}
+	if _, err := s.RegistrarRedesenhoTecnico(ctxBia, &cBia, usB, RedesenhoTecnico{
+		Rodada: 4, PRURL: prB7, Classes: []string{"cls_a", "cls_b"},
+		Causa: "c", RegraComportamento: "r", MudancaProposta: "m", Evidencias: "e",
+		ControlesValidos: "v", ControlesInvalidos: "i", Regressoes: "reg",
+		ExecutorModelo: "m1", ExecutorFamilia: "gemini", RevisorModelo: "m2", RevisorFamilia: "gpt",
+	}); err == nil || output.AsError(err).Code != "rodada_divergente" {
+		t.Fatalf("B7: redesenho com rodada futura R4 deveria falhar com rodada_divergente, veio %v", err)
+	}
+	if _, err := s.RegistrarRedesenhoTecnico(ctxBia, &cBia, usB, RedesenhoTecnico{
+		Rodada: 3, PRURL: prB7, Classes: []string{"cls_a", "cls_b"},
+		Causa: "c", RegraComportamento: "r", MudancaProposta: "m", Evidencias: "e",
+		ControlesValidos: "v", ControlesInvalidos: "i", Regressoes: "reg",
+	}); err == nil {
+		t.Fatal("B6: redesenho sem famílias/modelos deveria falhar")
+	}
+
+	// B8: reconciliação com rodada 99 sobre escalada R3 aborta sem efeitos!
+	var escLeg string
+	for r := 1; r <= 3; r++ {
+		res, err := s.RegistrarAchadoRevisao(ctxBia, &cBia, usB, NovoAchadoRevisao{
+			Rodada: r, PRURL: pr112, ClasseCausa: "leg_b8", Severidade: "bloqueante", Variante: fmt.Sprintf("v%d", r),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r == 3 {
+			escLeg = res.Avaliacao.DecisaoUnica.EscaladaCodigo
+		}
+	}
+	regLeg, err := s.RegistrarPendencia(ctxBia, NovaPendencia{
+		US: usB, Tipo: "decisao", Titulo: "Legada (" + escLeg + ")", Autor: "coord", Detalhe: pr112 + " " + escLeg + " leg_b8",
+		Opcoes: opcoesEpisodio("leg_b8"), Slug: "leg-b8",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RegistrarDecisaoClasse(ctxBia, &cBia, usB, DecisaoClasse{
+		PRURL: pr112, ClasseCausa: "leg_b8", EscaladaCodigo: &escLeg, PendenciaChave: &regLeg.Pendencia.Chave,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReconciliarClassesTecnicas(ctxBia, &cBia, usB, PedidoReconciliacaoTecnica{
+		OpID: "reconc-rod99", Rodada: 99, PRURL: pr112, Motivo: "rodada errada",
+		Itens: []ItemReconciliacao{{EscaladaCodigo: escLeg, PendenciaChave: regLeg.Pendencia.Chave, RespostaVersaoEsperada: 0}},
+	}); err == nil || output.AsError(err).Code != "rodada_divergente" {
+		t.Fatalf("B8: reconciliação com rodada 99 deveria falhar com rodada_divergente, veio %v", err)
 	}
 }

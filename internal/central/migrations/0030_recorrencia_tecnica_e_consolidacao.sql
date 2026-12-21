@@ -84,6 +84,7 @@ CREATE TABLE pendencia_item (
   respondida_em           TEXT COLLATE "C",
   respondida_por          TEXT COLLATE "C",
   resposta_versao         BIGINT NOT NULL DEFAULT 0 CHECK (resposta_versao >= 0),
+  avisada_versao          BIGINT NOT NULL DEFAULT 0 CHECK (avisada_versao >= 0),
   consumida_em            TEXT COLLATE "C",
   consumida_versao        BIGINT,
   divergencia_pos_consumo BOOLEAN NOT NULL DEFAULT FALSE,

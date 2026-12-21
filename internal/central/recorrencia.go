@@ -1159,12 +1159,23 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 			return err
 		}
 
-		// O2: se a escalada já está resolvida e repetem --resolver (replay idêntico), retorna intacto
-		// sem recalcular MAX(rodada) nem avançar rodada_decisao!
+		// O2 + B4: se a escalada já está resolvida e repetem --resolver (replay idêntico), retorna intacto
+		// somente se o item/pendência não mudou de versão.
 		if d.Resolver && ex.Status == StatusDecisaoClasseResolvida {
 			if d.PendenciaChave == nil || (ex.PendenciaChave != nil && strings.EqualFold(*d.PendenciaChave, *ex.PendenciaChave)) {
-				out = ex
-				return nil
+				mesmaVerItem := true
+				if ex.PendenciaNumero != nil && ex.PendenciaItemCodigo != nil && ex.PendenciaItemVersao != nil {
+					var vAtual int
+					if errV := tx.QueryRowContext(ctx, `SELECT resposta_versao FROM pendencia_item
+						WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND item_codigo = ?`,
+						alvo.Projeto, alvo.Ref, *ex.PendenciaNumero, *ex.PendenciaItemCodigo).Scan(&vAtual); errV == nil && vAtual != *ex.PendenciaItemVersao {
+						mesmaVerItem = false
+					}
+				}
+				if mesmaVerItem {
+					out = ex
+					return nil
+				}
 			}
 		}
 
@@ -1181,8 +1192,8 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 			itemEfetivo = &ic
 		}
 		var pendTipo, pendTexto, pendAbertaEm string
-		var pendDetalhe, pendSlug, pendRespondidaEm, pendResolvidaEm, pendResposta, pendOpcoes sql.NullString
-		var pendRespOpcao sql.NullInt64
+		var pendDetalhe, pendSlug, pendRespondidaEm, pendResolvidaEm, pendResposta, pendOpcoes, pendLotePR sql.NullString
+		var pendRespOpcao, pendLoteCiclo sql.NullInt64
 		var pendAberta, pendEhLote bool
 		var pendValidada bool
 		var pendChaveNorm string
@@ -1196,8 +1207,8 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 			if (pRef.US.Projeto != "" && pRef.US.Projeto != alvo.Projeto) || pRef.US.Ref != alvo.Ref {
 				return uso(fmt.Sprintf("pendência %q não pertence à US %s", *pendEfetiva, alvo.Chave()), "informe uma pendência desta US")
 			}
-			errQ := tx.QueryRowContext(ctx, `SELECT tipo, texto, detalhe, slug, aberta, aberta_em, resposta, resposta_opcao, opcoes, respondida_em, resolvida_em, eh_lote FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
-				alvo.Projeto, alvo.Ref, pRef.Numero).Scan(&pendTipo, &pendTexto, &pendDetalhe, &pendSlug, &pendAberta, &pendAbertaEm, &pendResposta, &pendRespOpcao, &pendOpcoes, &pendRespondidaEm, &pendResolvidaEm, &pendEhLote)
+			errQ := tx.QueryRowContext(ctx, `SELECT tipo, texto, detalhe, slug, aberta, aberta_em, resposta, resposta_opcao, opcoes, respondida_em, resolvida_em, eh_lote, lote_pr_url, lote_ciclo FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
+				alvo.Projeto, alvo.Ref, pRef.Numero).Scan(&pendTipo, &pendTexto, &pendDetalhe, &pendSlug, &pendAberta, &pendAbertaEm, &pendResposta, &pendRespOpcao, &pendOpcoes, &pendRespondidaEm, &pendResolvidaEm, &pendEhLote, &pendLotePR, &pendLoteCiclo)
 			if errQ == sql.ErrNoRows {
 				return naoEncontrado(fmt.Sprintf("pendência %s não encontrada na US %s", *pendEfetiva, alvo.Chave()), "abra ou importe a pendência antes de vinculá-la à decisão")
 			}
@@ -1266,18 +1277,27 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 				if errIt != nil {
 					return errIt
 				}
-				if itemEsc.Valid && strings.TrimSpace(itemEsc.String) != "" && !strings.EqualFold(strings.TrimSpace(itemEsc.String), ex.EscaladaCodigo) {
+				// B1: exige escopo exato do lote (PR e ciclo) e vínculo explícito não vazio de escalada e classe!
+				if !pendLotePR.Valid || pendLotePR.String != d.PRURL || !pendLoteCiclo.Valid || int(pendLoteCiclo.Int64) != ciclo {
 					return &output.Error{
 						Code:     CodigoPendenciaNaoCorrespondente,
-						Cause:    fmt.Sprintf("item %q da pendência %s referencia outra escalada (%s) e não %s", *itemEfetivo, pendChaveNorm, itemEsc.String, ex.EscaladaCodigo),
+						Cause:    fmt.Sprintf("lote %s pertence a outro escopo (PR %q ciclo %d != PR %q ciclo %d)", pendChaveNorm, pendLotePR.String, pendLoteCiclo.Int64, d.PRURL, ciclo),
+						Recovery: "vincule um item do lote da mesma PR e ciclo do episódio",
+						Exit:     output.ExitConflict,
+					}
+				}
+				if !itemEsc.Valid || strings.TrimSpace(itemEsc.String) == "" || !strings.EqualFold(strings.TrimSpace(itemEsc.String), ex.EscaladaCodigo) {
+					return &output.Error{
+						Code:     CodigoPendenciaNaoCorrespondente,
+						Cause:    fmt.Sprintf("item %q da pendência %s não está vinculado explicitamente à escalada %s (encontrado: %q)", *itemEfetivo, pendChaveNorm, ex.EscaladaCodigo, itemEsc.String),
 						Recovery: "use o item gerado para a escalada " + ex.EscaladaCodigo,
 						Exit:     output.ExitConflict,
 					}
 				}
-				if itemClasse.Valid && strings.TrimSpace(itemClasse.String) != "" && !strings.EqualFold(strings.TrimSpace(itemClasse.String), d.ClasseCausa) {
+				if !itemClasse.Valid || strings.TrimSpace(itemClasse.String) == "" || !strings.EqualFold(strings.TrimSpace(itemClasse.String), d.ClasseCausa) {
 					return &output.Error{
 						Code:     CodigoPendenciaNaoCorrespondente,
-						Cause:    fmt.Sprintf("item %q da pendência %s pertence à classe %q e não %q", *itemEfetivo, pendChaveNorm, itemClasse.String, d.ClasseCausa),
+						Cause:    fmt.Sprintf("item %q da pendência %s não está vinculado explicitamente à classe %q (encontrado: %q)", *itemEfetivo, pendChaveNorm, d.ClasseCausa, itemClasse.String),
 						Recovery: "use o item da classe " + d.ClasseCausa,
 						Exit:     output.ExitConflict,
 					}
@@ -1484,14 +1504,8 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 				return err
 			}
 			rodadaDecisao = maxRod
-			if pendEhLote && pendNumero != nil && itemEfetivo != nil && pendItemVersao != nil {
-				if _, err := tx.ExecContext(ctx, `UPDATE pendencia_item
-					SET consumida_em = COALESCE(consumida_em, ?), consumida_versao = COALESCE(consumida_versao, ?)
-					WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND item_codigo = ?`,
-					agora, *pendItemVersao, alvo.Projeto, alvo.Ref, *pendNumero, *itemEfetivo); err != nil {
-					return err
-				}
-			}
+			// B4: não grava consumida_em aqui; o consumo só ocorre quando há despacho/retomada real,
+			// permitindo edição e reabertura do episódio antes de qualquer efeito externo!
 		}
 		var pendGravar any = d.PendenciaChave
 		if pendChaveNorm != "" {

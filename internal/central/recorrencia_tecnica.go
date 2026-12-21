@@ -174,6 +174,11 @@ func (s *Store) RegistrarRedesenhoTecnico(ctx context.Context, coord *Coordenado
 			return ResultadoRedesenhoTecnico{}, uso(fmt.Sprintf("campo obrigatório %q vazio no redesenho técnico", nome), "preencha causa, regra_comportamento, mudanca_proposta, evidencias, controles_validos, controles_invalidos e regressoes")
 		}
 	}
+	// B6: exige identidade verificável do par autorizado (executor e revisor de famílias distintas).
+	if strings.TrimSpace(p.ExecutorModelo) == "" || strings.TrimSpace(p.ExecutorFamilia) == "" ||
+		strings.TrimSpace(p.RevisorModelo) == "" || strings.TrimSpace(p.RevisorFamilia) == "" {
+		return ResultadoRedesenhoTecnico{}, uso("redesenho técnico exige executor_modelo, executor_familia, revisor_modelo e revisor_familia do par autorizado", "")
+	}
 	if err := validarFamiliasDistintas(p.ExecutorFamilia, p.RevisorFamilia, p.FamiliasDelta); err != nil {
 		return ResultadoRedesenhoTecnico{}, err
 	}
@@ -199,8 +204,64 @@ func (s *Store) RegistrarRedesenhoTecnico(ctx context.Context, coord *Coordenado
 			ciclo = *p.Ciclo
 		}
 
-		// Valida todos os episódios antes de gravar qualquer alteração (tudo ou nada).
+		// B7: exige fechamento conjunto de TODAS as classes técnicas abertas em redesenho_tecnico
+		// da mesma (US, ciclo, PR) e valida que p.Rodada não é futura nem divergente da observada!
+		rowsConj, errConj := tx.QueryContext(ctx, `SELECT classe_causa FROM revisao_classe_decisao
+			WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND status = 'aberta' AND natureza = 'tecnica' AND estagio = ?
+			ORDER BY classe_causa`, alvo.Projeto, alvo.Ref, ciclo, p.PRURL, EstagioRedesenhoTecnico)
+		if errConj != nil {
+			return errConj
+		}
+		var esperadas []string
+		for rowsConj.Next() {
+			var cl string
+			if errS := rowsConj.Scan(&cl); errS != nil {
+				rowsConj.Close()
+				return errS
+			}
+			esperadas = append(esperadas, cl)
+		}
+		rowsConj.Close()
+		if errConj := rowsConj.Err(); errConj != nil {
+			return errConj
+		}
+		if len(esperadas) > 0 {
+			setPed := map[string]bool{}
+			for _, cl := range p.Classes {
+				setPed[cl] = true
+			}
+			var faltando []string
+			for _, cl := range esperadas {
+				if !setPed[cl] {
+					faltando = append(faltando, cl)
+				}
+			}
+			if len(faltando) > 0 {
+				return conflito("conjunto_redesenho_incompleto", fmt.Sprintf("redesenho técnico precisa cobrir todas as classes técnicas em aberto na PR %s (faltando: %s)", p.PRURL, strings.Join(faltando, ", ")), "inclua todas as classes técnicas pendentes no mesmo redesenho conjunto")
+			}
+		}
+
+		// B6: confere também famílias executoras já registradas em revisao_achado da mesma PR/ciclo.
+		rowsFam, errFam := tx.QueryContext(ctx, `SELECT DISTINCT familia FROM revisao_achado
+			WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND familia IS NOT NULL AND familia <> ''`,
+			alvo.Projeto, alvo.Ref, ciclo, p.PRURL)
+		if errFam == nil {
+			var famsObs []string
+			for rowsFam.Next() {
+				var f string
+				if rowsFam.Scan(&f) == nil {
+					famsObs = append(famsObs, f)
+				}
+			}
+			rowsFam.Close()
+			if errF := validarFamiliasDistintas(p.ExecutorFamilia, p.RevisorFamilia, append(p.FamiliasDelta, famsObs...)); errF != nil {
+				return errF
+			}
+		}
+
+		// Valida todos os episódios e confere a rodada observada antes de gravar qualquer alteração (tudo ou nada).
 		episodios := make([]RevisaoClasseDecisao, 0, len(p.Classes))
+		rodadasObs := make(map[int64]int, len(p.Classes))
 		todosReplay := true
 		for _, cl := range p.Classes {
 			row := tx.QueryRowContext(ctx, `SELECT `+colsDecisaoClasse+`
@@ -234,6 +295,16 @@ func (s *Store) RegistrarRedesenhoTecnico(ctx context.Context, coord *Coordenado
 			if d.Estagio != EstagioRedesenhoTecnico {
 				return conflito("estagio_incompativel", fmt.Sprintf("episódio %s (classe %q) está em estágio %q e não aceita registro de redesenho técnico", d.EscaladaCodigo, cl, d.Estagio), "")
 			}
+			var maxRod int
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(rodada), 0) FROM revisao_achado
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND classe_causa = ?`,
+				alvo.Projeto, alvo.Ref, ciclo, p.PRURL, d.ClasseCausa).Scan(&maxRod); err != nil {
+				return err
+			}
+			if maxRod == 0 || p.Rodada != maxRod {
+				return conflito("rodada_divergente", fmt.Sprintf("redesenho da classe %q declarou rodada %d, mas a rodada observada nos achados é %d", cl, p.Rodada, maxRod), "informe exatamente a rodada observada na Central")
+			}
+			rodadasObs[d.ID] = maxRod
 			episodios = append(episodios, d)
 		}
 		if todosReplay && len(episodios) > 0 {
@@ -245,16 +316,7 @@ func (s *Store) RegistrarRedesenhoTecnico(ctx context.Context, coord *Coordenado
 		agora := s.agora()
 		atualizados := make([]RevisaoClasseDecisao, 0, len(episodios))
 		for _, d := range episodios {
-			var maxRod int
-			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(rodada), ?) FROM revisao_achado
-				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND classe_causa = ?`,
-				p.Rodada, alvo.Projeto, alvo.Ref, ciclo, p.PRURL, d.ClasseCausa).Scan(&maxRod); err != nil {
-				return err
-			}
-			rodRef := p.Rodada
-			if maxRod > rodRef {
-				rodRef = maxRod
-			}
+			rodRef := rodadasObs[d.ID]
 			if _, err := tx.ExecContext(ctx, `UPDATE revisao_classe_decisao
 				SET estagio = ?, lote_redesenho_id = ?, redesenho_json = ?, rodada_redesenho = ?, atualizada_em = ?
 				WHERE id = ?`,
@@ -312,12 +374,16 @@ func (s *Store) RegistrarEscaladaTecnica(ctx context.Context, coord *Coordenador
 		if strings.TrimSpace(p.ResultadoAnalise) == "" {
 			return nil, uso("analise_independente exige --resultado-analise comprovado", "")
 		}
+		// B6: exige identidade verificável do analista independente e do revisor (famílias distintas).
+		if strings.TrimSpace(p.RevisorFamilia) == "" || len(p.FamiliasDelta) == 0 {
+			return nil, uso("analise_independente exige --revisor-familia e --familia-delta para comprovar independência de família", "")
+		}
 		if err := validarFamiliasDistintas(p.NovoExecutorFamilia, p.RevisorFamilia, p.FamiliasDelta); err != nil {
 			return nil, err
 		}
 	case EstagioTrocaExecutor:
-		if strings.TrimSpace(p.NovoExecutorModelo) == "" || strings.TrimSpace(p.NovoExecutorFamilia) == "" {
-			return nil, uso("troca_executor exige --novo-executor-modelo e --novo-executor-familia", "")
+		if strings.TrimSpace(p.NovoExecutorModelo) == "" || strings.TrimSpace(p.NovoExecutorFamilia) == "" || strings.TrimSpace(p.RevisorFamilia) == "" {
+			return nil, uso("troca_executor exige --novo-executor-modelo, --novo-executor-familia e --revisor-familia", "")
 		}
 		if err := validarFamiliasDistintas(p.NovoExecutorFamilia, p.RevisorFamilia, p.FamiliasDelta); err != nil {
 			return nil, err
@@ -390,18 +456,23 @@ func (s *Store) RegistrarEscaladaTecnica(ctx context.Context, coord *Coordenador
 			return nil
 		}
 
-		agora := s.agora()
+		// B7: valida rodada observada e evita rodada futura artificial na escalada técnica.
+		rodadasObs := make(map[int64]int, len(episodios))
 		for _, d := range episodios {
 			var maxRod int
-			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(rodada), ?) FROM revisao_achado
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(rodada), 0) FROM revisao_achado
 				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND classe_causa = ?`,
-				p.Rodada, alvo.Projeto, alvo.Ref, ciclo, p.PRURL, d.ClasseCausa).Scan(&maxRod); err != nil {
+				alvo.Projeto, alvo.Ref, ciclo, p.PRURL, d.ClasseCausa).Scan(&maxRod); err != nil {
 				return err
 			}
-			rodRef := p.Rodada
-			if maxRod > rodRef {
-				rodRef = maxRod
+			if maxRod == 0 || p.Rodada != maxRod {
+				return conflito("rodada_divergente", fmt.Sprintf("escalada da classe %q declarou rodada %d, mas a rodada observada nos achados é %d", d.ClasseCausa, p.Rodada, maxRod), "informe exatamente a rodada observada na Central")
 			}
+			rodadasObs[d.ID] = maxRod
+		}
+		agora := s.agora()
+		for _, d := range episodios {
+			rodRef := rodadasObs[d.ID]
 			if p.Modo == EstagioImpedido {
 				if _, err := tx.ExecContext(ctx, `UPDATE revisao_classe_decisao
 					SET estagio = ?, escalada_tecnica_json = ?, impedimento = ?, responsavel = ?, proxima_acao = ?, atualizada_em = ?
@@ -477,14 +548,6 @@ func (s *Store) ReconciliarClassesTecnicas(ctx context.Context, coord *Coordenad
 	itensOrd := make([]ItemReconciliacao, len(p.Itens))
 	copy(itensOrd, p.Itens)
 	sort.Slice(itensOrd, func(i, j int) bool { return itensOrd[i].EscaladaCodigo < itensOrd[j].EscaladaCodigo })
-	hashBytes, _ := json.Marshal(struct {
-		PR     string
-		Rodada int
-		Motivo string
-		Itens  []ItemReconciliacao
-	}{p.PRURL, p.Rodada, p.Motivo, itensOrd})
-	sum := sha256.Sum256(hashBytes)
-	payloadHash := hex.EncodeToString(sum[:])
 
 	var out ResultadoReconciliacaoTecnica
 	err = s.escrever(ctx, func(tx *tx) error {
@@ -501,7 +564,20 @@ func (s *Store) ReconciliarClassesTecnicas(ctx context.Context, coord *Coordenad
 			ciclo = *p.Ciclo
 		}
 
-		// Idempotência por OpID para retry após commit incerto.
+		// B8: hash inclui projeto, ref e ciclo além de PR, rodada, motivo e itens.
+		hashBytes, _ := json.Marshal(struct {
+			Projeto string
+			Ref     int
+			Ciclo   int
+			PR      string
+			Rodada  int
+			Motivo  string
+			Itens   []ItemReconciliacao
+		}{alvo.Projeto, alvo.Ref, ciclo, p.PRURL, p.Rodada, p.Motivo, itensOrd})
+		sum := sha256.Sum256(hashBytes)
+		payloadHash := hex.EncodeToString(sum[:])
+
+		// Idempotência por OpID para retry após commit incerto (B8: replay NUNCA sinaliza novo encaminhamento!).
 		var hashEx, resEx string
 		errOp := tx.QueryRowContext(ctx, `SELECT payload_hash, resultado_json FROM reconciliacao_lote WHERE op_id = ?`, p.OpID).Scan(&hashEx, &resEx)
 		if errOp == nil {
@@ -512,6 +588,7 @@ func (s *Store) ReconciliarClassesTecnicas(ctx context.Context, coord *Coordenad
 				return errU
 			}
 			out.Replay = true
+			out.EncaminharRedesenho = false
 			return nil
 		} else if errOp != sql.ErrNoRows {
 			return errOp
@@ -562,6 +639,17 @@ func (s *Store) ReconciliarClassesTecnicas(ctx context.Context, coord *Coordenad
 			}
 			if d.Status != StatusDecisaoClasseAberta || d.Natureza != NaturezaRecorrenciaHumana {
 				return conflito("episodio_nao_elegivel", fmt.Sprintf("episódio %s não é legado aberto de decisão humana (status=%s, natureza=%s)", d.EscaladaCodigo, d.Status, d.Natureza), "")
+			}
+			// B8: confere rodada da escalada e recusa episódios classificados explicitamente como decisão humana genuína (justificativa != nil).
+			if d.EscaladaRodada == nil || *d.EscaladaRodada != p.Rodada {
+				rodEsc := 0
+				if d.EscaladaRodada != nil {
+					rodEsc = *d.EscaladaRodada
+				}
+				return conflito("rodada_divergente", fmt.Sprintf("episódio %s foi escalado na rodada %d, divergente da rodada auditada %d", d.EscaladaCodigo, rodEsc, p.Rodada), "informe a rodada exata da escalada auditada")
+			}
+			if d.Justificativa != nil && strings.TrimSpace(*d.Justificativa) != "" {
+				return conflito("decisao_humana_genuina", fmt.Sprintf("episódio %s possui justificativa explícita de decisão humana genuína e não pode ser reconciliado como técnico", d.EscaladaCodigo), "preserve a decisão humana da pessoa")
 			}
 			if d.PendenciaNumero == nil || *d.PendenciaNumero != pRef.Numero || d.PendenciaItemCodigo != nil {
 				return conflito("vinculo_ambiguo", fmt.Sprintf("episódio %s não está vinculado exclusivamente à pendência simples #P%d", d.EscaladaCodigo, pRef.Numero), "")
@@ -686,6 +774,38 @@ func bloqueioPendenciaERecorrencia(ctx context.Context, tx *tx, projeto string, 
 	}
 	if itemPendente > 0 {
 		return ResultadoRetomada{Autorizada: false, Acao: "aguardar_decisao", BloqueiaApenasUS: true, Impedimento: "pendencia_aberta"}, true, nil
+	}
+	// B3: item de lote respondido com veto ou adiamento também mantém a retomada bloqueada!
+	rowsVet, errVet := tx.QueryContext(ctx, `SELECT i.opcoes, i.resposta_opcao, i.resposta_texto FROM pendencia_item i
+		JOIN pendencia p ON p.projeto = i.projeto AND p.ref = i.ref AND p.numero = i.pendencia_numero
+		WHERE i.projeto = ? AND i.ref = ? AND p.aberta = TRUE AND p.eh_lote = TRUE AND i.respondida_em IS NOT NULL`,
+		projeto, ref)
+	if errVet != nil {
+		return ResultadoRetomada{}, false, errVet
+	}
+	vetadoOuAdiado := false
+	for rowsVet.Next() {
+		var opJSON string
+		var opResp sql.NullInt64
+		var txtResp sql.NullString
+		if errS := rowsVet.Scan(&opJSON, &opResp, &txtResp); errS != nil {
+			rowsVet.Close()
+			return ResultadoRetomada{}, false, errS
+		}
+		veta, _ := efeitoVetoDaEscolha(txtResp, opResp, sql.NullString{String: opJSON, Valid: true})
+		o, ehOp, existe, _ := escolhaHumana(txtResp, opResp, sql.NullString{String: opJSON, Valid: true})
+		adiado := ehOp && existe && classificarOpcao(o, "").Efeito == EfeitoNenhum
+		if veta || adiado {
+			vetadoOuAdiado = true
+			break
+		}
+	}
+	rowsVet.Close()
+	if errVet := rowsVet.Err(); errVet != nil {
+		return ResultadoRetomada{}, false, errVet
+	}
+	if vetadoOuAdiado {
+		return ResultadoRetomada{Autorizada: false, Acao: "aguardar_decisao", BloqueiaApenasUS: true, Impedimento: "decisao_vetada_ou_adiada"}, true, nil
 	}
 	var decHumanaAberta int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM revisao_classe_decisao

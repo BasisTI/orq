@@ -31,8 +31,12 @@ func (a *App) usAchadoCmd() *cobra.Command {
 				Variante:             variante,
 				Regressao:            regressao,
 				FalsoAceite:          falsoAceite,
-				Natureza:             natureza,
 				AbrirDecisaoImediata: decisaoImediata,
+			}
+			if cmd.Flags().Changed("natureza") {
+				n.Natureza = natureza
+			} else if decisaoImediata {
+				n.Natureza = central.NaturezaRecorrenciaHumana
 			}
 			if cmd.Flags().Changed("ciclo") {
 				n.Ciclo = &ciclo
@@ -81,7 +85,7 @@ func (a *App) usAchadoCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&regressao, "regressao", false, "marca o achado como regressão de caso anterior")
 	cmd.Flags().BoolVar(&falsoAceite, "falso-aceite", false, "marca o achado como falso aceite (ex.: defeito com CI verde)")
 	cmd.Flags().StringVar(&evidencia, "evidencia", "", "evidência curta (até 500 caracteres)")
-	cmd.Flags().StringVar(&natureza, "natureza", central.NaturezaRecorrenciaTecnica, "natureza da recorrência: tecnica ou decisao_humana")
+	cmd.Flags().StringVar(&natureza, "natureza", "", "natureza da recorrência: tecnica ou decisao_humana (v16)")
 	cmd.Flags().StringVar(&justificativa, "justificativa", "", "justificativa verificável da classificação")
 	cmd.Flags().BoolVar(&decisaoImediata, "decisao-humana", false, "abre episódio de decisão humana imediatamente (exige --natureza decisao_humana)")
 	return cmd

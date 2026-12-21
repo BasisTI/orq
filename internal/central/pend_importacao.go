@@ -94,6 +94,14 @@ func (s *Store) RegistrarPendencia(ctx context.Context, n NovaPendencia) (Result
 			if err := validarItensLote(n.Lote, n.Itens); err != nil {
 				return err
 			}
+			// B1: ciclo do lote precisa corresponder ao ciclo atual da US.
+			var cicloAtual int
+			if err := tx.QueryRowContext(ctx, `SELECT ciclo FROM us WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref).Scan(&cicloAtual); err != nil {
+				return err
+			}
+			if n.Lote.Ciclo != cicloAtual {
+				return conflito("escopo_divergente", fmt.Sprintf("lote declara ciclo %d, mas a US %s está no ciclo %d", n.Lote.Ciclo, alvo.Chave(), cicloAtual), "corrija lote.ciclo para o ciclo atual da US")
+			}
 			loteHash = calcularHashFechamentoLote(*n.Lote, n.Itens)
 			// Unicidade na Store por (projeto, ref, ciclo, pr_url, rodada), independente do slug.
 			var numEx int
@@ -111,18 +119,25 @@ func (s *Store) RegistrarPendencia(ctx context.Context, n NovaPendencia) (Result
 			} else if !semLinha(errLote) {
 				return errLote
 			}
-			// Valida TODOS os vínculos de escalada antes de qualquer escrita (nenhuma escrita parcial!).
+			// B1: valida TODOS os vínculos de escalada antes de qualquer escrita (sem duplicata no lote,
+			// conferindo PR, ciclo, classe e rodada da escalada).
+			escaladasVistas := map[string]bool{}
 			for _, it := range n.Itens {
 				if it.EscaladaCodigo == nil || *it.EscaladaCodigo == "" {
 					continue
 				}
-				var escNat, escSt, escPR string
+				if escaladasVistas[*it.EscaladaCodigo] {
+					return conflito("vinculo_duplicado", fmt.Sprintf("escalada %q referenciada mais de uma vez no mesmo lote", *it.EscaladaCodigo), "")
+				}
+				escaladasVistas[*it.EscaladaCodigo] = true
+				var escNat, escSt, escPR, escClasse string
 				var escCiclo int
+				var escRodada *int
 				var escPendNum *int
-				errEsc := tx.QueryRowContext(ctx, `SELECT natureza, status, pr_url, ciclo, pendencia_numero
+				errEsc := tx.QueryRowContext(ctx, `SELECT natureza, status, pr_url, ciclo, classe_causa, escalada_rodada, pendencia_numero
 					FROM revisao_classe_decisao
 					WHERE projeto = ? AND ref = ? AND LOWER(escalada_codigo) = ?`,
-					alvo.Projeto, alvo.Ref, *it.EscaladaCodigo).Scan(&escNat, &escSt, &escPR, &escCiclo, &escPendNum)
+					alvo.Projeto, alvo.Ref, *it.EscaladaCodigo).Scan(&escNat, &escSt, &escPR, &escCiclo, &escClasse, &escRodada, &escPendNum)
 				if semLinha(errEsc) {
 					return conflito("escopo_divergente", fmt.Sprintf("item %q referencia escalada %q inexistente na US %s", it.Codigo, *it.EscaladaCodigo, alvo.Chave()), "")
 				}
@@ -131,6 +146,12 @@ func (s *Store) RegistrarPendencia(ctx context.Context, n NovaPendencia) (Result
 				}
 				if escPR != n.Lote.PRURL || escCiclo != n.Lote.Ciclo {
 					return conflito("escopo_divergente", fmt.Sprintf("item %q referencia escalada %q de outro escopo (%s ciclo %d != %s ciclo %d)", it.Codigo, *it.EscaladaCodigo, escPR, escCiclo, n.Lote.PRURL, n.Lote.Ciclo), "")
+				}
+				if it.ClasseCausa != nil && !strings.EqualFold(*it.ClasseCausa, escClasse) {
+					return conflito("escopo_divergente", fmt.Sprintf("item %q declara classe %q, mas escalada %q pertence à classe %q", it.Codigo, *it.ClasseCausa, *it.EscaladaCodigo, escClasse), "")
+				}
+				if escRodada != nil && *escRodada != n.Lote.Rodada {
+					return conflito("escopo_divergente", fmt.Sprintf("item %q referencia escalada %q da rodada %d, divergente da rodada %d do lote", it.Codigo, *it.EscaladaCodigo, *escRodada, n.Lote.Rodada), "")
 				}
 				if escNat != NaturezaRecorrenciaHumana || escSt != StatusDecisaoClasseAberta {
 					return conflito("episodio_nao_elegivel", fmt.Sprintf("item %q referencia escalada %q não elegível para decisão humana (natureza=%s, status=%s)", it.Codigo, *it.EscaladaCodigo, escNat, escSt), "")
@@ -327,22 +348,33 @@ func (s *Store) AvisosPendentes(ctx context.Context) ([]Aviso, error) {
 		if err != nil {
 			return err
 		}
-		// US #158: inclui respostas parciais de lotes (eh_lote AND resposta_versao > 0 AND avisada_em IS NULL)
-		// e exclui lotes quando o consumidor na API é incapaz (< v16), mantendo-os devidos na fila.
+		// US #158 (B5): para lotes, detecta qualquer item com resposta_versao > avisada_versao,
+		// garantindo que PorChat em outro item nunca suprima aviso pendente de resposta externa.
+		// Exclui lotes quando o consumidor na API é incapaz (< v16), mantendo-os devidos na fila.
 		filtroLote := ""
 		if vAPI, ok := VersaoAPIDoContexto(ctx); ok && vAPI < 16 {
 			filtroLote = " AND NOT p.eh_lote"
 		}
 		ps, err := carregarPendenciasSQL(ctx, tx, false, `WHERE p.aberta`+filtroLote+` AND (
-			((p.respondida_em IS NOT NULL OR (p.eh_lote AND p.resposta_versao > 0)) AND p.avisada_em IS NULL) OR
-			(p.respondida_em IS NULL AND (NOT p.eh_lote OR p.resposta_versao = 0) AND p.slug IS NOT NULL AND p.abertura_avisada_em IS NULL))`+filtro+`
+			(NOT p.eh_lote AND p.respondida_em IS NOT NULL AND p.avisada_em IS NULL) OR
+			(p.eh_lote AND EXISTS (SELECT 1 FROM pendencia_item i WHERE i.projeto = p.projeto AND i.ref = p.ref AND i.pendencia_numero = p.numero AND i.resposta_versao > i.avisada_versao)) OR
+			(p.respondida_em IS NULL AND (NOT p.eh_lote OR NOT EXISTS (SELECT 1 FROM pendencia_item i WHERE i.projeto = p.projeto AND i.ref = p.ref AND i.pendencia_numero = p.numero AND i.resposta_versao > i.avisada_versao)) AND p.slug IS NOT NULL AND p.abertura_avisada_em IS NULL))`+filtro+`
 			ORDER BY COALESCE(p.respondida_em, p.aberta_em), p.id`, args...)
 		if err != nil {
 			return err
 		}
 		for _, p := range ps {
 			a := Aviso{Tipo: AvisoAbertura, Pendencia: p, Coordenador: p.Coordenador}
-			if p.RespondidaEm != nil || (p.EhLote && p.RespostaVersao > 0) {
+			temItemNovo := false
+			if p.EhLote {
+				for _, it := range p.Itens {
+					if it.RespostaVersao > it.AvisadaVersao {
+						temItemNovo = true
+						break
+					}
+				}
+			}
+			if (!p.EhLote && p.RespondidaEm != nil) || temItemNovo {
 				a.Tipo = AvisoResposta
 				if p.RespostaOpcao != nil {
 					if o, ok := achar(p.Opcoes, *p.RespostaOpcao); ok {
@@ -379,8 +411,33 @@ func (s *Store) MarcarAvisada(ctx context.Context, a Aviso) error {
 		var res sql.Result
 		switch a.Tipo {
 		case AvisoResposta:
-			res, err = tx.ExecContext(ctx, `UPDATE pendencia SET avisada_em = ?, aviso_falhou_em = NULL WHERE projeto = ? AND ref = ? AND numero = ? AND resposta_versao = ? AND (respondida_em IS NOT NULL OR (eh_lote AND resposta_versao > 0)) AND avisada_em IS NULL`,
-				s.agora(), alvo.Projeto, alvo.Ref, a.Pendencia.Numero, a.Pendencia.RespostaVersao)
+			if a.Pendencia.EhLote {
+				for _, it := range a.Pendencia.Itens {
+					if it.RespostaVersao > it.AvisadaVersao {
+						if _, err := tx.ExecContext(ctx, `UPDATE pendencia_item SET avisada_versao = ?
+							WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND item_codigo = ? AND resposta_versao = ?`,
+							it.RespostaVersao, alvo.Projeto, alvo.Ref, a.Pendencia.Numero, it.Codigo, it.RespostaVersao); err != nil {
+							return err
+						}
+					}
+				}
+				var pendentesAviso int
+				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pendencia_item
+					WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND resposta_versao > avisada_versao`,
+					alvo.Projeto, alvo.Ref, a.Pendencia.Numero).Scan(&pendentesAviso); err != nil {
+					return err
+				}
+				if pendentesAviso == 0 {
+					res, err = tx.ExecContext(ctx, `UPDATE pendencia SET avisada_em = ?, aviso_falhou_em = NULL
+						WHERE projeto = ? AND ref = ? AND numero = ? AND resposta_versao = ? AND avisada_em IS NULL`,
+						s.agora(), alvo.Projeto, alvo.Ref, a.Pendencia.Numero, a.Pendencia.RespostaVersao)
+				} else {
+					return nil
+				}
+			} else {
+				res, err = tx.ExecContext(ctx, `UPDATE pendencia SET avisada_em = ?, aviso_falhou_em = NULL WHERE projeto = ? AND ref = ? AND numero = ? AND resposta_versao = ? AND respondida_em IS NOT NULL AND avisada_em IS NULL`,
+					s.agora(), alvo.Projeto, alvo.Ref, a.Pendencia.Numero, a.Pendencia.RespostaVersao)
+			}
 		default:
 			res, err = tx.ExecContext(ctx, `UPDATE pendencia SET abertura_avisada_em = ?, aviso_falhou_em = NULL WHERE projeto = ? AND ref = ? AND numero = ? AND resposta_versao = ? AND abertura_avisada_em IS NULL`,
 				s.agora(), alvo.Projeto, alvo.Ref, a.Pendencia.Numero, a.Pendencia.RespostaVersao)

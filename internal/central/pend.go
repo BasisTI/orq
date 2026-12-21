@@ -2,6 +2,7 @@ package central
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -151,14 +152,53 @@ func (s *Store) ResolverPendencia(ctx context.Context, coord *Coordenador, p ref
 			return conflito("pendencia_resolvida", id+" já foi resolvida"+quando, "")
 		}
 		if ehLote {
-			var pendentes int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pendencia_item
-				WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND (respondida_em IS NULL OR divergencia_pos_consumo = TRUE)`,
-				alvo.Projeto, alvo.Ref, p.Numero).Scan(&pendentes); err != nil {
-				return err
+			// B3: recusa fechamento global do lote enquanto houver item sem resposta, divergência
+			// pós-consumo, veto/adiamento ou episódio de classe ainda aberto vinculado ao lote.
+			rowsIt, errIt := tx.QueryContext(ctx, `SELECT item_codigo, opcoes, resposta_opcao, resposta_texto, respondida_em, divergencia_pos_consumo
+				FROM pendencia_item WHERE projeto = ? AND ref = ? AND pendencia_numero = ?`,
+				alvo.Projeto, alvo.Ref, p.Numero)
+			if errIt != nil {
+				return errIt
+			}
+			var pendentes, vetados int
+			for rowsIt.Next() {
+				var cod, opJSON string
+				var opResp sql.NullInt64
+				var txtResp, respEm sql.NullString
+				var div bool
+				if errS := rowsIt.Scan(&cod, &opJSON, &opResp, &txtResp, &respEm, &div); errS != nil {
+					rowsIt.Close()
+					return errS
+				}
+				if !respEm.Valid || div {
+					pendentes++
+					continue
+				}
+				veta, _ := efeitoVetoDaEscolha(txtResp, opResp, sql.NullString{String: opJSON, Valid: true})
+				o, ehOp, existe, _ := escolhaHumana(txtResp, opResp, sql.NullString{String: opJSON, Valid: true})
+				adiado := ehOp && existe && classificarOpcao(o, "").Efeito == EfeitoNenhum
+				if veta || adiado {
+					vetados++
+				}
+			}
+			rowsIt.Close()
+			if errS := rowsIt.Err(); errS != nil {
+				return errS
 			}
 			if pendentes > 0 {
 				return conflito("lote_incompleto", fmt.Sprintf("%s é um lote consolidado com %d item(ns) sem resposta ou em divergência pós-consumo", id, pendentes), "responda todos os itens pendentes com orq pend responder --item antes de resolver")
+			}
+			if vetados > 0 {
+				return conflito("lote_vetado_ou_adiado", fmt.Sprintf("%s possui %d item(ns) com veto ou adiamento e não pode ser encerrado globalmente como concluído", id, vetados), "trate ou reavalie os itens vetados/adiados antes de encerrar")
+			}
+			var epAbertos int
+			if errEp := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM revisao_classe_decisao
+				WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND status = 'aberta'`,
+				alvo.Projeto, alvo.Ref, p.Numero).Scan(&epAbertos); errEp != nil {
+				return errEp
+			}
+			if epAbertos > 0 {
+				return conflito("episodios_lote_abertos", fmt.Sprintf("%s ainda possui %d episódio(s) de classe em aberto vinculados ao lote", id, epAbertos), "resolva cada episódio vinculado com orq us classe-decisao --item antes de encerrar o lote")
 			}
 		}
 		if resposta == "" {
@@ -231,7 +271,7 @@ func (f FiltroPendencias) onde(ctx context.Context) (string, []any) {
 	case f.Resolvidas:
 		where = append(where, "NOT p.aberta")
 	case f.Respondidas:
-		where = append(where, "p.aberta AND p.respondida_em IS NOT NULL")
+		where = append(where, "p.aberta AND (p.respondida_em IS NOT NULL OR (p.eh_lote AND EXISTS (SELECT 1 FROM pendencia_item i WHERE i.projeto = p.projeto AND i.ref = p.ref AND i.pendencia_numero = p.numero AND i.respondida_em IS NOT NULL)))")
 	case f.Abertas:
 		where = append(where, "p.aberta")
 	}

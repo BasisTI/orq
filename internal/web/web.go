@@ -79,6 +79,10 @@ func (s *Servidor) Handler() http.Handler {
 			"tipo":           rotuloTipo,
 			"estadoPend":     seloEstadoPend,
 			"versaoServidor": s.versaoServidor,
+			"eqOpt": func(p *int, id int) bool {
+				return p != nil && *p == id
+			},
+			"derefStr": derefStr,
 		}).ParseFS(modelosFS, "tmpl/*.html"))
 	}
 	mux := http.NewServeMux()
@@ -269,6 +273,8 @@ func (s *Servidor) falha(w http.ResponseWriter, r *http.Request, err error, volt
 		s.erro(w, r, http.StatusConflict, "Já resolvida", e.Cause, voltar)
 	case e.Code == "onda_encerrada":
 		s.erro(w, r, http.StatusConflict, "Onda encerrada", e.Cause, voltar)
+	case e.Exit == output.ExitConflict:
+		s.erro(w, r, http.StatusConflict, "Conflito ao registrar", e.Cause, voltar)
 	case e.Exit == output.ExitUsage:
 		s.erro(w, r, http.StatusBadRequest, "Resposta recusada", e.Cause, voltar)
 	case e.Code == "banco_somente_leitura" || e.Code == "versao_do_banco" || e.Code == "banco_ocupado" || e.Code == "banco_indisponivel":
@@ -526,6 +532,55 @@ func (s *Servidor) responder(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.erro(w, r, http.StatusBadRequest, "Formulário inválido", "Não consegui ler o formulário.", voltar)
+		return
+	}
+	atual, err := s.St.VerPendencia(r.Context(), nil, ref)
+	if err != nil {
+		s.falha(w, r, err, voltar)
+		return
+	}
+	if atual.EhLote {
+		req := central.PedidoRespostaItens{Por: idDe(r)}
+		for _, it := range atual.Itens {
+			vOp := strings.TrimSpace(r.PostForm.Get("item_" + it.Codigo))
+			if vOp == "" {
+				continue
+			}
+			opN, errOp := strconv.Atoi(vOp)
+			if errOp != nil || opN < 1 {
+				s.erro(w, r, http.StatusBadRequest, "Opção inválida", fmt.Sprintf("Escolha uma opção válida para o item %s.", it.Codigo), voltar)
+				return
+			}
+			txtItem := r.PostForm.Get("texto_" + it.Codigo)
+			if len(txtItem) > LimiteTexto {
+				s.erro(w, r, http.StatusRequestEntityTooLarge, "Resposta grande demais", fmt.Sprintf("O texto do item %s passa de %d KiB.", it.Codigo, LimiteTexto>>10), voltar)
+				return
+			}
+			ri := central.RespostaItem{Codigo: it.Codigo, Opcao: &opN, Texto: txtItem}
+			if vVer := strings.TrimSpace(r.PostForm.Get("ver_" + it.Codigo)); vVer != "" {
+				verN, errV := strconv.Atoi(vVer)
+				if errV != nil || verN < 0 {
+					s.erro(w, r, http.StatusBadRequest, "Versão inválida", "Recarregue a página antes de responder.", voltar)
+					return
+				}
+				ri.VersaoEsperada = &verN
+			}
+			req.Itens = append(req.Itens, ri)
+		}
+		if len(req.Itens) == 0 {
+			s.erro(w, r, http.StatusBadRequest, "Resposta vazia", "Escolha a opção de ao menos um item antes de enviar.", voltar)
+			return
+		}
+		p, err := s.St.ResponderItensPendencia(r.Context(), nil, ref, req)
+		if err != nil {
+			s.falha(w, r, err, voltar)
+			return
+		}
+		if !ehFragmento(r) {
+			http.Redirect(w, r, voltar+"?registrada=1", http.StatusSeeOther)
+			return
+		}
+		s.respostaFragmento(w, r, p)
 		return
 	}
 	resp := central.Resposta{Texto: r.PostForm.Get("texto"), Por: idDe(r)}

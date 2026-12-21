@@ -6,6 +6,7 @@ import (
 	"github.com/BasisTI/orq/internal/api"
 	"io"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/BasisTI/orq/internal/central"
@@ -202,15 +203,15 @@ worker e revisor nunca respondem a pendência. A pendência continua aberta até
 						return usoDe(fmt.Errorf("--item %q inválido: use <codigo>=<opcao>[:<versao>]", raw))
 					}
 					opStr, verStr, temVer := strings.Cut(val, ":")
-					var opN int
-					if _, err := fmt.Sscanf(strings.TrimSpace(opStr), "%d", &opN); err != nil {
-						return usoDe(fmt.Errorf("opção inválida em --item %q", raw))
+					opN, errOp := strconv.Atoi(strings.TrimSpace(opStr))
+					if errOp != nil || opN < 1 {
+						return usoDe(fmt.Errorf("opção inválida em --item %q (use inteiro >= 1)", raw))
 					}
 					ri := central.RespostaItem{Codigo: strings.TrimSpace(cod), Opcao: &opN, Texto: textoGeral}
 					if temVer {
-						var vN int
-						if _, err := fmt.Sscanf(strings.TrimSpace(verStr), "%d", &vN); err != nil {
-							return usoDe(fmt.Errorf("versão inválida em --item %q", raw))
+						vN, errV := strconv.Atoi(strings.TrimSpace(verStr))
+						if errV != nil || vN < 0 {
+							return usoDe(fmt.Errorf("versão inválida em --item %q (use inteiro >= 0)", raw))
 						}
 						ri.VersaoEsperada = &vN
 					}
@@ -291,7 +292,101 @@ erro. É idempotente por slug + US. Usa o mesmo código do daemon.`,
 			return nil
 		},
 	}
-	cmd.AddCommand(add, ver, responder, resolver, list, importar)
+	var porConsumo, tipoConsumo string
+	consumirAviso := &cobra.Command{
+		Use:   "consumir-aviso <ref>#P<n>",
+		Short: "Registra consumo persistente do aviso vigente da pendência (compartilhado entre daemon, espera e chat)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			p, err := refs.ParsePend(args[0])
+			if err != nil {
+				return usoDe(err)
+			}
+			st, err := a.store(ctx)
+			if err != nil {
+				return err
+			}
+			coord, err := a.coordOpcional(ctx, st)
+			if err != nil {
+				return err
+			}
+			pend, err := st.VerPendencia(ctx, coord, p)
+			if err != nil {
+				return err
+			}
+			tipoAv := central.AvisoResposta
+			if tipoConsumo == central.AvisoAbertura {
+				tipoAv = central.AvisoAbertura
+			}
+			av := central.Aviso{Tipo: tipoAv, Pendencia: pend, Coordenador: pend.Coordenador}
+			us := pend.RefUS()
+			efeito := central.TipoEfeitoRespostaPendencia
+			if tipoAv == central.AvisoAbertura {
+				efeito = central.TipoEfeitoPerguntaInicial
+			} else if pend.EhLote {
+				efeito = central.TipoEfeitoRespostaItem
+			}
+			it := central.ChaveAvisoEntrega{
+				Chave:       central.ChaveDuravelAviso(av),
+				OndaID:      pend.OndaID,
+				Projeto:     us.Projeto,
+				Ref:         us.Ref,
+				Coordenador: pend.Coordenador,
+				TipoEfeito:  efeito,
+				Referencia:  pend.Chave,
+				Versao:      pend.RespostaVersao,
+				TipoAviso:   tipoAv,
+				PendNumero:  pend.Numero,
+			}
+			if err := st.ConsumirAviso(ctx, it, porConsumo); err != nil {
+				return err
+			}
+			return a.emit(it, func(w io.Writer) error {
+				_, err := fmt.Fprintf(w, "consumido %s (%s)\n", it.Chave, porConsumo)
+				return err
+			})
+		},
+	}
+	consumirAviso.Flags().StringVar(&porConsumo, "por", "coordenador", "consumidor que tratou o aviso (espera, coordenador, chat)")
+	consumirAviso.Flags().StringVar(&tipoConsumo, "tipo", central.AvisoResposta, "tipo de aviso: abertura ou resposta")
+
+	var statusAviso string
+	avisosEntrega := &cobra.Command{
+		Use:   "avisos-entrega [<ref>]",
+		Short: "Lista registros duráveis de entrega/consumo de avisos (incluindo incertos)",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			st, err := a.store(ctx)
+			if err != nil {
+				return err
+			}
+			var refPtr *refs.US
+			if len(args) == 1 {
+				u, err := refs.ParseUS(args[0])
+				if err != nil {
+					return usoDe(err)
+				}
+				refPtr = &u
+			}
+			lista, err := st.ListarAvisosEntrega(ctx, refPtr, statusAviso)
+			if err != nil {
+				return err
+			}
+			return a.emit(lista, func(w io.Writer) error {
+				for _, it := range lista {
+					if _, err := fmt.Fprintf(w, "%s  %s  %s  v%d\n", it.Status, it.Referencia, it.TipoEfeito, it.Versao); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		},
+	}
+	avisosEntrega.Flags().StringVar(&statusAviso, "status", "", "filtra por status (pendente, reservada, entregue, incerta, consumida, falha_pre_envio)")
+
+	cmd.AddCommand(add, ver, responder, resolver, list, importar, consumirAviso, avisosEntrega)
 	return cmd
 }
 

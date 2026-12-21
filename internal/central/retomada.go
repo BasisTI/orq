@@ -970,6 +970,9 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			if err != nil {
 				return err
 			}
+			if err := consumirItensLoteAbertos(ctx, tx, alvo.Projeto, alvo.Ref, agora); err != nil {
+				return err
+			}
 			if err := s.registrar(ctx, tx, evento{
 				coordenador: coordAutor, ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref,
 				tipo: "us.retomada_em_envio", detalhe: detalheRetomada(emEnvio),

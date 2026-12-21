@@ -27,6 +27,8 @@ var (
 	ErrSemCoordenador = errors.New("coordenador não encontrado")
 	// ErrSemAvisador: não há meio de avisar; o aviso fica devido, sem evento.
 	ErrSemAvisador = errors.New("sem avisador")
+	// ErrPreEnvio: falha comprovadamente anterior ao envio do prompt (ex.: herdr agent get); libera reserva (S4).
+	ErrPreEnvio = errors.New("falha antes do envio")
 )
 
 // Destino é o coordenador que recebe o aviso.
@@ -56,7 +58,11 @@ func (h Herdr) Avisar(ctx context.Context, d Destino, texto string) error {
 	}
 	out, err := h.F.Rodar(ctx, "herdr", "agent", "get", d.Pane)
 	if err != nil {
-		return traduzirHerdr(err)
+		errT := traduzirHerdr(err)
+		if errors.Is(errT, ErrSemCoordenador) || errors.Is(errT, ErrOcupado) {
+			return errT
+		}
+		return fmt.Errorf("%w: %v", ErrPreEnvio, errT)
 	}
 	var r struct {
 		Result struct {
@@ -69,10 +75,14 @@ func (h Herdr) Avisar(ctx context.Context, d Destino, texto string) error {
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(out, &r); err != nil {
-		return fmt.Errorf("herdr agent get: resposta inválida: %w", err)
+		return fmt.Errorf("%w: herdr agent get: resposta inválida: %v", ErrPreEnvio, err)
 	}
 	if r.Error != nil {
-		return traduzirCodigo(r.Error.Code, "herdr agent get")
+		errT := traduzirCodigo(r.Error.Code, "herdr agent get")
+		if errors.Is(errT, ErrSemCoordenador) || errors.Is(errT, ErrOcupado) {
+			return errT
+		}
+		return fmt.Errorf("%w: %v", ErrPreEnvio, errT)
 	}
 	if s := r.Result.Agent.Status; s != "idle" && s != "done" {
 		return ErrOcupado
@@ -233,6 +243,15 @@ func chaveDuravelDeAviso(a central.Aviso) central.ChaveAvisoEntrega {
 			efeito = central.TipoEfeitoRespostaPendencia
 		}
 	}
+	var itensVer map[string]int
+	if a.Tipo == central.AvisoResposta && a.Pendencia.EhLote {
+		itensVer = map[string]int{}
+		for _, it := range a.Pendencia.Itens {
+			if it.RespostaVersao > it.AvisadaVersao {
+				itensVer[it.Codigo] = it.RespostaVersao
+			}
+		}
+	}
 	return central.ChaveAvisoEntrega{
 		Chave:       central.ChaveDuravelAviso(a),
 		OndaID:      a.Pendencia.OndaID,
@@ -244,6 +263,7 @@ func chaveDuravelDeAviso(a central.Aviso) central.ChaveAvisoEntrega {
 		Versao:      a.Pendencia.RespostaVersao,
 		TipoAviso:   a.Tipo,
 		PendNumero:  a.Pendencia.Numero,
+		ItensVersao: itensVer,
 	}
 }
 
@@ -374,7 +394,7 @@ func (s *Servico) Avisar(ctx context.Context) error {
 			} else {
 				s.logf("aviso consolidado de %d pendências enviado a %s", len(enviar), g.coord)
 			}
-		case errors.Is(err, ErrOcupado), errors.Is(err, ErrSemAvisador):
+		case errors.Is(err, ErrOcupado), errors.Is(err, ErrSemAvisador), errors.Is(err, ErrPreEnvio):
 			if usandoReservaDuravel {
 				_ = s.St.ConfirmarEntregaAvisos(ctx, emissor, reservadas, central.StatusAvisoFalhaPreEnvio, err.Error())
 			}
