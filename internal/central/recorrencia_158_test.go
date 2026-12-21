@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/pgteste"
@@ -1552,6 +1553,8 @@ func TestR5MatrizSeteVariantes(t *testing.T) {
 	// --- P3: troca_executor sem contrato autorizado em despacho_controle falha sem gastar tentativa ---
 	t.Run("P3_B6_troca_sem_contrato_autorizado", func(t *testing.T) {
 		s, ctx, coord, _, us := prepararAmbienteRetomada(t, 167)
+		relogio := time.Now().UTC().Add(5 * time.Second)
+		s.Now = func() time.Time { return relogio }
 		pr := "https://github.com/BasisTI/orq/pull/403"
 		resCap, err := s.ReservarCapacidade(ctx, &coord, PedidoReserva{ChaveIdempotente: "res-p3-r5", OndaID: 1, US: &us, Classe: ClasseExecutor, Papel: "implementacao"})
 		if err != nil {
@@ -1599,6 +1602,7 @@ func TestR5MatrizSeteVariantes(t *testing.T) {
 			t.Fatalf("P3/R5: troca sem contrato deveria falhar com troca_sem_contrato_autorizado, veio %v", err)
 		}
 		// Registra contrato autorizado de implementação R4 para gemini -> agora troca_executor passa!
+		relogio = relogio.Add(2 * time.Second)
 		if _, err := s.LiberarReserva(ctx, &coord, PedidoLiberacao{ID: resCap.ID, Geracao: resCap.Geracao, Motivo: "troca autorizada", PaneVerificado: &PaneVerificado{PaneID: "wA:p9", Status: "done", VerificadoEm: s.agora(), Geracao: resCap.Geracao}}); err != nil {
 			t.Fatal(err)
 		}
