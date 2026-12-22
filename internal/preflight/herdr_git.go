@@ -497,6 +497,49 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 						OperacoesAfetadas: []string{OpEnvioWorker},
 						Origem:            "preflight_http",
 					})
+				} else if strings.TrimSpace(coordPaneReg) == "" {
+					// B1/B2 (R5): a Central preserva o nome do coordenador antigo com pane_id=NULL
+					// após outro coordenador assumir o pane; nunca preencher vínculo ausente pelo ambiente herdado.
+					identidadeOK = false
+					add(Item{
+						Categoria:         "identidade",
+						Nome:              "coordenador_central",
+						Estado:            "erro",
+						Codigo:            "coordenador_sem_pane_vinculado",
+						Causa:             fmt.Sprintf("coordenador %q não possui pane vinculado ativo na Central (vínculo removido ou transferido)", o.CoordNome),
+						Impacto:           "impede comprovar a titularidade do chamador para envio ou leitura de pane",
+						Correcao:          "reassuma o pane com `orq coord registrar` ou use o coordenador titular atual",
+						OperacoesAfetadas: []string{OpEnvioWorker},
+						Origem:            "preflight_http",
+					})
+				} else if pCoordReal, okCoordReal := bruto.panes[coordPaneReg]; !okCoordReal {
+					identidadeOK = false
+					add(Item{
+						Categoria:         "identidade",
+						Nome:              "coordenador_pane",
+						Estado:            "erro",
+						Codigo:            "coordenador_pane_inexistente",
+						Causa:             fmt.Sprintf("pane registrado (%s) do coordenador %q não existe na lista real `panes` do Herdr", coordPaneReg, o.CoordNome),
+						Impacto:           "impede comprovar a existência real do chamador no Herdr",
+						Correcao:          "atualize o registro do coordenador com `orq coord registrar`",
+						OperacoesAfetadas: []string{OpEnvioWorker},
+						Origem:            "herdr_e_central",
+						Observado:         map[string]any{"coordenador_pane": coordPaneReg},
+					})
+				} else if strings.TrimSpace(coordWSReg) != "" && strings.TrimSpace(pCoordReal.WorkspaceID) != "" && pCoordReal.WorkspaceID != coordWSReg {
+					identidadeOK = false
+					add(Item{
+						Categoria:         "identidade",
+						Nome:              "coordenador_workspace",
+						Estado:            "erro",
+						Codigo:            "coordenador_workspace_divergente",
+						Causa:             fmt.Sprintf("workspace real (%s) do pane do coordenador %q difere do registrado (%s)", pCoordReal.WorkspaceID, o.CoordNome, coordWSReg),
+						Impacto:           "identidade do coordenador chamador contradiz o workspace registrado",
+						Correcao:          "confira o workspace do coordenador registrado com `orq coord registrar`",
+						OperacoesAfetadas: []string{OpEnvioWorker},
+						Origem:            "herdr_e_central",
+						Observado:         map[string]any{"workspace_real": pCoordReal.WorkspaceID, "coordenador_workspace": coordWSReg},
+					})
 				}
 			}
 		}
@@ -713,7 +756,7 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 		addLacuna("identidade", "agente_alvo", "agente_alvo_nao_informado", "nome de agente esperado não informado")
 		return
 	}
-	if pAlvo.Nome != strings.TrimSpace(o.AgenteAlvo) {
+	if pAlvo.Nome != strings.TrimSpace(o.AgenteAlvo) || (pReal.Name != nil && strings.TrimSpace(*pReal.Name) != "" && strings.TrimSpace(*pReal.Name) != strings.TrimSpace(o.AgenteAlvo)) {
 		add(Item{
 			Categoria:         "identidade",
 			Nome:              "agente_alvo",
@@ -728,8 +771,8 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 		})
 		return
 	}
-	// B1: --harness informado não pode sobrepor harness real divergente observado no snapshot.
-	if strings.TrimSpace(o.HarnessObs) != "" && !strings.EqualFold(strings.TrimSpace(o.HarnessObs), strings.TrimSpace(pAlvo.Agente)) {
+	// B1: --harness informado não pode sobrepor harness real divergente observado no snapshot (`panes` ou `agents`).
+	if strings.TrimSpace(o.HarnessObs) != "" && (!strings.EqualFold(strings.TrimSpace(o.HarnessObs), strings.TrimSpace(pAlvo.Agente)) || (pReal.Agent != nil && strings.TrimSpace(*pReal.Agent) != "" && !strings.EqualFold(strings.TrimSpace(o.HarnessObs), strings.TrimSpace(*pReal.Agent)))) {
 		add(Item{
 			Categoria:         "identidade",
 			Nome:              "harness_alvo",
@@ -855,6 +898,8 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 type rawPaneHerdr struct {
 	PaneID      string  `json:"pane_id"`
 	WorkspaceID string  `json:"workspace_id"`
+	Agent       *string `json:"agent"`
+	Name        *string `json:"name"`
 	AgentStatus *string `json:"agent_status"`
 }
 

@@ -621,3 +621,108 @@ func TestContextoMatrizR4_S1(t *testing.T) {
 		t.Fatalf("S1 R4: revisão sem SHA com despacho vigente de SHA conhecido não pode dar revisao_registrada: %+v", resRevSemSHA.US[0].Relatorio)
 	}
 }
+
+// TestContextoMatrizR5_S1 cobre as três variantes R5 sem usar sleep:
+// 1) empate exato no mesmo segundo entre relatorio_disponivel anterior e ReservarCapacidade -> nao_registrado;
+// 2) relatorio_disponivel com SHA divergente do despacho vigente -> nao_registrado;
+// 3) relatorio_disponivel com origem futura (além do relógio da Store) -> nao_registrado;
+// 4) controle positivo: relatorio_disponivel gravado APÓS ReservarCapacidade (mesmo no mesmo segundo!) com SHA compatível -> evento_registrado.
+func TestContextoMatrizR5_S1(t *testing.T) {
+	s := novoStore(t)
+	// Congela o relógio da Store num único segundo exato para forçar empate intra-segundo sem sleep!
+	fixo := time.Date(2026, 12, 22, 3, 14, 30, 0, time.UTC)
+	s.Now = func() time.Time { return fixo }
+
+	ctx := ComMaquina(context.Background(), MaquinaLocal{Chave: "99999999999999999999999999999999", Hostname: "maq-s1-r5"})
+	c, err := s.RegistrarCoord(ctx, Registro{Nome: "coord-s1-r5", Pane: "w1:p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uRef := refs.US{Projeto: "orq", Ref: 603}
+	o, err := s.CriarOnda(ctx, c, NovaOnda{
+		Titulo: "Onda S1 R5", Nome: "onda-s1-r5", Ate: "mr-pronta", Ordem: "livre", US: []refs.US{uRef},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rod1 := 1
+	papelImpl := "implementacao"
+	if _, _, err := s.AtualizarStatus(ctx, &c, uRef, MudancaStatus{Status: "exec", Papel: &papelImpl, Rodada: &rod1}); err != nil {
+		t.Fatal(err)
+	}
+	// 1. Evento gravado imediatamente ANTES da reserva no MESMO segundo (2026-12-22T03:14:30Z).
+	if _, err := s.RegistrarTelemetria(ctx, &c, uRef, NovoEventoTelemetria{
+		Tipo: "relatorio_disponivel", Chave: "ev-empate-antes", Rodada: &rod1, Papel: &papelImpl,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rsv, err := s.ReservarCapacidade(ctx, &c, PedidoReserva{
+		OndaID: o.ID, US: &uRef, Classe: ClasseExecutor, Papel: papelImpl, Dono: c.Nome, ChaveIdempotente: "k-r5-exec", TTLMS: 300_000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shaDesp := "1111111111111111111111111111111111111111"
+	contrato := ContratoDespacho{
+		VersaoContrato: VersaoContratoAtual, Politica: "separacao-familias-v1",
+		HashPolitica: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		Status:       "selecionado", Onda: fmt.Sprint(o.ID), Projeto: "orq", US: "TG-603",
+		Papel: papelImpl, Rodada: 1, SHA: shaDesp,
+		EscopoAutorizacao: &EscopoAutorizacao{Escopo: "mr-pronta", AliasesAutorizados: []string{"implementacao-padrao"}, ModoAutonomo: true},
+		Escolhido:         &ModeloContrato{Alias: "implementacao-padrao", Harness: "agy", Modelo: "gemini-4-neon-medium", Esforco: "medium", Familia: "gemini"},
+	}
+	if _, err := s.RegistrarDespacho(ctx, &c, rsv.ID, contrato, AlvoDespacho{}); err != nil {
+		t.Fatal(err)
+	}
+	resEmpateAntes, err := s.ConsultarContexto(ctx, &c, FiltroContexto{US: &uRef})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resEmpateAntes.US[0].Relatorio.Status != "nao_registrado" {
+		t.Fatalf("S1 R5 empate no mesmo segundo (evento antes da reserva) deveria dar nao_registrado: %+v", resEmpateAntes.US[0].Relatorio)
+	}
+
+	// 2. Evento gravado depois da reserva, mas com SHA divergente (222... vs 111...) -> nao_registrado!
+	shaOutro := "2222222222222222222222222222222222222222"
+	if _, err := s.RegistrarTelemetria(ctx, &c, uRef, NovoEventoTelemetria{
+		Tipo: "relatorio_disponivel", Chave: "ev-sha-divergente", Rodada: &rod1, Papel: &papelImpl, SHA: &shaOutro,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resSHADiv, err := s.ConsultarContexto(ctx, &c, FiltroContexto{US: &uRef})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resSHADiv.US[0].Relatorio.Status != "nao_registrado" {
+		t.Fatalf("S1 R5 SHA divergente deveria dar nao_registrado: %+v", resSHADiv.US[0].Relatorio)
+	}
+
+	// 3. Evento gravado depois da reserva, mas com origem futura (+1h) -> nao_registrado!
+	origemFutura := fixo.Add(1 * time.Hour).Format(time.RFC3339)
+	if _, err := s.RegistrarTelemetria(ctx, &c, uRef, NovoEventoTelemetria{
+		Tipo: "relatorio_disponivel", Chave: "ev-origem-futura", Rodada: &rod1, Papel: &papelImpl, OrigemEm: &origemFutura,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resFuturo, err := s.ConsultarContexto(ctx, &c, FiltroContexto{US: &uRef})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resFuturo.US[0].Relatorio.Status != "nao_registrado" {
+		t.Fatalf("S1 R5 origem futura deveria dar nao_registrado: %+v", resFuturo.US[0].Relatorio)
+	}
+
+	// 4. Controle positivo: evento gravado DEPOIS da reserva no mesmo segundo, com SHA compatível -> evento_registrado!
+	if _, err := s.RegistrarTelemetria(ctx, &c, uRef, NovoEventoTelemetria{
+		Tipo: "relatorio_disponivel", Chave: "ev-valido-mesmo-segundo", Rodada: &rod1, Papel: &papelImpl, SHA: &shaDesp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resPos, err := s.ConsultarContexto(ctx, &c, FiltroContexto{US: &uRef})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resPos.US[0].Relatorio.Status != "evento_registrado" {
+		t.Fatalf("S1 R5 controle positivo (mesmo segundo após reserva, SHA compatível) deveria dar evento_registrado: %+v", resPos.US[0].Relatorio)
+	}
+}

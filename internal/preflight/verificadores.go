@@ -570,8 +570,29 @@ func verificarCentralSomenteLeitura(ctx context.Context, o Opcoes, add func(Item
 			Observado:         obs,
 		})
 		// B4: quando --onda ou --operacao contexto_compacto for pedido, comprovar que o método
-		// ConsultarContexto existe, devolve payload tipado válido (nunca 200 com {} ou null) e
-		// o usuário tem acesso à onda alvo (sem liberar no escuro).
+		// ConsultarContexto existe, devolve payload tipado válido (nunca 200 com {}, null ou
+		// resposta parcial sem escopo/permissões/metadados da onda) e o usuário tem acesso à onda alvo.
+		validarRespostaContexto := func(ctxRes central.ContextoOnda, ondaEsperada int64) string {
+			if ctxRes.Versao != central.VersaoContexto {
+				return fmt.Sprintf("versao=%d inválida (esperada %d)", ctxRes.Versao, central.VersaoContexto)
+			}
+			if ctxRes.Escopo != "onda" {
+				return fmt.Sprintf("escopo=%q incompatível com consulta de onda", ctxRes.Escopo)
+			}
+			if strings.TrimSpace(ctxRes.GeradoEm) == "" {
+				return "gerado_em ausente na resposta de ConsultarContexto"
+			}
+			if ctxRes.Onda.ID <= 0 || (ondaEsperada > 0 && ctxRes.Onda.ID != ondaEsperada) {
+				return fmt.Sprintf("onda.id=%d divergente do alvo %d", ctxRes.Onda.ID, ondaEsperada)
+			}
+			if strings.TrimSpace(ctxRes.Onda.Nome) == "" || strings.TrimSpace(ctxRes.Onda.AutorizacaoAte) == "" {
+				return "metadados obrigatórios da onda (nome/autorizacao_ate) ausentes"
+			}
+			if strings.TrimSpace(ctxRes.Permissoes.PapelUsuario) == "" {
+				return "permissoes.papel_usuario ausente na resposta de ConsultarContexto"
+			}
+			return ""
+		}
 		if o.OndaID > 0 {
 			ctxRes, errCtx := cli.ConsultarContexto(ctx, nil, central.FiltroContexto{OndaID: o.OndaID, LimiteUS: 1})
 			if errCtx != nil {
@@ -587,13 +608,13 @@ func verificarCentralSomenteLeitura(ctx context.Context, o Opcoes, add func(Item
 					OperacoesAfetadas: []string{OpContextoCompacto},
 					Origem:            "preflight_http",
 				})
-			} else if ctxRes.Versao != central.VersaoContexto || ctxRes.Escopo != "onda" || ctxRes.Onda.ID != o.OndaID {
+			} else if motivo := validarRespostaContexto(ctxRes, o.OndaID); motivo != "" {
 				add(Item{
 					Categoria:         "central",
 					Nome:              "contexto_compacto",
 					Estado:            "nao_verificado",
 					Codigo:            "resposta_incompleta",
-					Causa:             fmt.Sprintf("resposta de ConsultarContexto incompleta ou divergente da onda %d (versao=%d, escopo=%q)", o.OndaID, ctxRes.Versao, ctxRes.Escopo),
+					Causa:             fmt.Sprintf("resposta de ConsultarContexto incompleta para a onda %d: %s", o.OndaID, motivo),
 					Impacto:           "impede liberar contexto_compacto sem prova tipada válida do alvo",
 					Correcao:          "confira a integridade da resposta RPC de ConsultarContexto ou use contingência compatível",
 					OperacoesAfetadas: []string{OpContextoCompacto},
@@ -603,7 +624,7 @@ func verificarCentralSomenteLeitura(ctx context.Context, o Opcoes, add func(Item
 		} else if o.OperacaoAlvo == OpContextoCompacto {
 			// B4: sem --onda, só libera contexto_compacto se o servidor responder erro `uso`
 			// (provando que ConsultarContexto executou e validou parâmetros) OU payload tipado
-			// completo e válido. HTTP 200 com {"result":[{}]} ou {"result":[null]} bloqueia (exit 4).
+			// completo e válido. HTTP 200 com {}, null ou resposta parcial bloqueia (exit 4).
 			ctxRes, errCtx := cli.ConsultarContexto(ctx, nil, central.FiltroContexto{})
 			if errCtx != nil {
 				e := output.AsError(errCtx)
@@ -620,14 +641,14 @@ func verificarCentralSomenteLeitura(ctx context.Context, o Opcoes, add func(Item
 						Origem:            "preflight_http",
 					})
 				}
-			} else if ctxRes.Versao != central.VersaoContexto || ctxRes.Onda.ID <= 0 {
+			} else if motivo := validarRespostaContexto(ctxRes, 0); motivo != "" {
 				add(Item{
 					Categoria:         "central",
 					Nome:              "contexto_compacto",
 					Estado:            "nao_verificado",
 					Codigo:            "resposta_incompleta",
-					Causa:             fmt.Sprintf("resposta de ConsultarContexto sem versão/alvo válidos (versao=%d, escopo=%q)", ctxRes.Versao, ctxRes.Escopo),
-					Impacto:           "impede liberar contexto_compacto com resposta vazia ou incompleta",
+					Causa:             fmt.Sprintf("resposta de ConsultarContexto incompleta sem --onda: %s", motivo),
+					Impacto:           "impede liberar contexto_compacto com resposta vazia ou parcial",
 					Correcao:          "confira a integridade da resposta RPC de ConsultarContexto ou use contingência compatível",
 					OperacoesAfetadas: []string{OpContextoCompacto},
 					Origem:            "preflight_http",

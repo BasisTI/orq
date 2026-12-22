@@ -623,13 +623,17 @@ func (s *Store) ConsultarContexto(ctx context.Context, coord *Coordenador, f Fil
 			}
 		}
 		encerramento := EncerramentoDe(o)
+		ordemDiario, err := carregarOrdemDiarioOnda(ctx, tx, o.ID)
+		if err != nil {
+			return err
+		}
 
 		// Montar todas as US na ordem da onda antes de recortar.
 		todasUS := make([]USContexto, 0, len(o.US))
 		for _, u := range o.US {
 			uc := montarUSContexto(u, o, op, agora, perms, sessaoHerdr, herdrFonte, maquinaOnline,
 				reservasPorUS[u.Chave], despachosPorUS[u.Chave], ciPorMR, sinaisPorObs,
-				elegivelSet[u.Chave], bloqueioPorUS[u.ID], usEmAndamento, encerramento, &lacunas)
+				elegivelSet[u.Chave], bloqueioPorUS[u.ID], usEmAndamento, encerramento, ordemDiario, &lacunas)
 			todasUS = append(todasUS, uc)
 		}
 
@@ -739,6 +743,54 @@ func carregarReservasAtivasOnda(ctx context.Context, q querier, ondaID int64, ag
 		}
 		ch := refs.US{Projeto: projeto, Ref: ref}.Chave()
 		out[ch] = append(out[ch], r)
+	}
+	return out, rows.Err()
+}
+
+type ordemDiarioOnda struct {
+	reservas   map[int64]int64
+	telemetria map[string]int64
+}
+
+func carregarOrdemDiarioOnda(ctx context.Context, q querier, ondaID int64) (ordemDiarioOnda, error) {
+	out := ordemDiarioOnda{
+		reservas:   map[int64]int64{},
+		telemetria: map[string]int64{},
+	}
+	rows, err := q.QueryContext(ctx, `SELECT id, COALESCE(projeto, ''), COALESCE(ref, 0), tipo, COALESCE(detalhe, '')
+		FROM evento WHERE onda_id = ? AND tipo IN ('reserva.criar', 'us.telemetria') ORDER BY id ASC`, ondaID)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var projeto, tipo, detalhe string
+		var ref int
+		if err := rows.Scan(&id, &projeto, &ref, &tipo, &detalhe); err != nil {
+			return out, err
+		}
+		if detalhe == "" {
+			continue
+		}
+		switch tipo {
+		case "reserva.criar":
+			var d struct {
+				ID int64 `json:"id"`
+			}
+			if json.Unmarshal([]byte(detalhe), &d) == nil && d.ID > 0 {
+				out.reservas[d.ID] = id
+			}
+		case "us.telemetria":
+			var d struct {
+				Tipo  string `json:"tipo"`
+				Chave string `json:"chave"`
+			}
+			if json.Unmarshal([]byte(detalhe), &d) == nil && d.Tipo == "relatorio_disponivel" && d.Chave != "" && projeto != "" && ref > 0 {
+				usChave := refs.US{Projeto: projeto, Ref: ref}.Chave()
+				out.telemetria[usChave+"\x00"+d.Chave] = id
+			}
+		}
 	}
 	return out, rows.Err()
 }
@@ -927,6 +979,7 @@ func montarUSContexto(
 	motivoBloqueio string,
 	usEmAndamento []string,
 	encerramento *Encerramento,
+	ordem ordemDiarioOnda,
 	lacunas *[]LacunaContexto,
 ) USContexto {
 	// Reservas: separar agente (executor/revisor) de build_pesado.
@@ -1144,18 +1197,42 @@ func montarUSContexto(
 			teveEvAnterior = true
 			continue
 		}
+		// S1 (R5): se há despacho vigente com SHA conhecido e o evento traz SHA divergente, recusar.
+		if despVigente != nil && despVigente.SHA != "" && ev.SHA != nil && strings.TrimSpace(*ev.SHA) != "" && !mesmosSHA(*ev.SHA, despVigente.SHA) {
+			teveEvAnterior = true
+			continue
+		}
 		ts := ev.ObservadoEm
 		if ev.OrigemEm != nil {
 			ts = *ev.OrigemEm
 		}
-		// S1: exige origem temporal dentro da tentativa atual quando há reserva vigente.
-		// Evento anterior à criação da reserva atual (ou sem data válida) não comprova a nova tentativa.
+		tEv, okEv := parseInstante(ts)
+		// S1 (R5): origem ausente, inválida ou no futuro em relação ao relógio da Store não comprova a tentativa atual.
+		if !okEv || tEv.After(agora) {
+			teveEvAnterior = true
+			continue
+		}
+		// S1 (R5): separa prova de tentativa de mera coincidência temporal (empate no segundo).
+		// Usa a ordem causal monotônica do diário (reserva.criar vs us.telemetria) junto ao instante.
 		if resAgente != nil && resAgente.CriadaEm != "" {
 			tRes, okRes := parseInstante(resAgente.CriadaEm)
-			tEv, okEv := parseInstante(ts)
-			if okRes && (!okEv || tEv.Before(tRes)) {
+			evSeq, okEvSeq := ordem.telemetria[u.Chave+"\x00"+ev.Chave]
+			resSeq, okResSeq := ordem.reservas[resAgente.ID]
+			if okEvSeq && okResSeq && evSeq <= resSeq {
+				// Evento gravado no diário antes (ou na mesma posição) da criação da reserva atual.
 				teveEvAnterior = true
 				continue
+			}
+			if okRes {
+				if tEv.Before(tRes) {
+					teveEvAnterior = true
+					continue
+				}
+				if tEv.Equal(tRes) && !(okEvSeq && okResSeq && evSeq > resSeq) {
+					// Empate no mesmo segundo sem prova causal de que o evento ocorreu após a reserva.
+					teveEvAnterior = true
+					continue
+				}
 			}
 		}
 		ch := ev.Chave

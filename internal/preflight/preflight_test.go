@@ -862,3 +862,184 @@ func TestPreflightMatrizR4_B1_B2_B4_M1(t *testing.T) {
 		}
 	}
 }
+
+// TestPreflightMatrizR5_B1_B2_B4 cobre integralmente as variantes R5:
+//   - B1/B2: coordenador que perdeu o vínculo (pane_id=nil após transferência de titular) -> exit 4 e ZERO leituras físicas;
+//     novo titular vinculado -> exit 0 e 1 leitura física quando --ler-pane; divergência de nome/harness em `panes` -> exit 4 e 0 leituras.
+//   - B4: respostas parciais construídas (`versao=1,onda.id=1` sem escopo/nome/permissoes; `escopo=us,onda.id=99`; `escopo=onda,onda.id=1` sem permissoes)
+//     bloqueiam com exit 4; resposta legítima completa sem US (`us:[]`) com acesso limitado libera com exit 0.
+func TestPreflightMatrizR5_B1_B2_B4(t *testing.T) {
+	tmp := t.TempDir()
+	contratoBytes, _ := json.Marshal(central.ContratoDespacho{
+		VersaoContrato: central.VersaoContratoAtual, Politica: "separacao-familias-v1",
+		HashPolitica: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		Status:       "selecionado", Onda: "457", Projeto: "orq", US: "TG-147", Papel: "implementacao", Rodada: 5,
+		EscopoAutorizacao: &central.EscopoAutorizacao{Escopo: "mr-pronta", AliasesAutorizados: []string{"implementacao-padrao"}, ModoAutonomo: true},
+		Escolhido:         &central.ModeloContrato{Alias: "implementacao-padrao", Harness: "agy", Modelo: "gemini-4-neon-medium", Esforco: "medium", Familia: "gemini"},
+	})
+
+	// Servidor mock com coord-antigo (pane_id=nil, transferido) e coord-novo (pane_id=wA:p1, ws=wA).
+	paneCoord := "wA:p1"
+	wsCoord := "wA"
+	srvCoord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(api.CabecalhoPreflightLeitura, "1")
+		if r.URL.Path == api.RotaPreflightVersao {
+			if r.Header.Get("Authorization") == "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(api.InfoServidor{Versao: "teste", API: api.Versao, APIMin: api.VersaoMinima, Schema: 30})
+			return
+		}
+		if r.URL.Path == api.RotaPreflightRPC+"ListarCoords" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": []any{[]central.Coordenador{
+				{Nome: "coord-antigo", PaneID: nil, WorkspaceID: nil},
+				{Nome: "coord-novo", PaneID: &paneCoord, WorkspaceID: &wsCoord},
+			}}})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"result":[{}]}`))
+	}))
+	defer srvCoord.Close()
+
+	rodarEnvio := func(nome, coordNome string, lerPane bool, snap map[string]any) (Relatorio, int) {
+		t.Helper()
+		dirV := filepath.Join(tmp, nome)
+		_ = os.MkdirAll(dirV, 0o755)
+		snapFile := filepath.Join(dirV, "snap.json")
+		readLog := filepath.Join(dirV, "reads.log")
+		b, _ := json.Marshal(map[string]any{"id": "cli:api:snapshot", "result": map[string]any{"snapshot": snap}})
+		_ = os.WriteFile(snapFile, b, 0o600)
+		herdrBin := filepath.Join(dirV, "herdr")
+		script := fmt.Sprintf("#!/bin/sh\ncase \"$1 $2\" in\n  \"--version \"*) echo \"herdr 0.9.3\" ;;\n  \"api snapshot\") cat \"%s\" ;;\n  \"pane read\") echo read >> \"%s\"; echo \"ok\" ;;\n  *) exit 99 ;;\nesac\n", snapFile, readLog)
+		_ = os.WriteFile(herdrBin, []byte(script), 0o755)
+		env := func(k string) string {
+			switch k {
+			case "ORQ_HERDR_BIN":
+				return herdrBin
+			case api.VarServidor:
+				return srvCoord.URL
+			case "ORQ_TOKEN_MAQUINA":
+				return "orqm_tok_r5"
+			case "ORQ_STATE_DIR":
+				return filepath.Join(dirV, "st")
+			case "HERDR_PANE_ID":
+				return "wA:p1"
+			case "HERDR_WORKSPACE_ID":
+				return "wA"
+			}
+			return ""
+		}
+		rel, err := Executar(context.Background(), Opcoes{
+			Env: env, Ferramentas: enriquecer.Ferramentas{Env: env},
+			ContratoDados: contratoBytes, CoordNome: coordNome,
+			PaneAlvo: "wA:p9C", WorkspaceAlvo: "wA", AgenteAlvo: "tg-147_executor",
+			HarnessObs: "agy", ModeloObs: "gemini-4-neon-medium", EsforcoObs: "medium",
+			OrigemEvidencia: "sessao", LerPaneTexto: lerPane, OperacaoAlvo: OpEnvioWorker,
+		})
+		if err != nil {
+			t.Fatalf("%s: Executar erro: %v", nome, err)
+		}
+		reads := 0
+		if raw, err := os.ReadFile(readLog); err == nil {
+			for _, ln := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+				if ln != "" {
+					reads++
+				}
+			}
+		}
+		return rel, reads
+	}
+
+	snapPadrao := map[string]any{
+		"panes": []map[string]any{
+			{"pane_id": "wA:p1", "workspace_id": "wA", "agent": "codex", "agent_status": "idle", "name": "coord-novo"},
+			{"pane_id": "wA:p9C", "workspace_id": "wA", "agent": "agy", "agent_status": "idle", "name": "tg-147_executor"},
+		},
+		"agents": []map[string]any{
+			{"pane_id": "wA:p1", "workspace_id": "wA", "agent": "codex", "agent_status": "idle", "name": "coord-novo"},
+			{"pane_id": "wA:p9C", "workspace_id": "wA", "agent": "agy", "agent_status": "idle", "name": "tg-147_executor"},
+		},
+	}
+
+	// B1/B2-1: antigo titular sem vínculo (`pane_id=nil`) -> exit 4 e ZERO leituras físicas!
+	relAnt, readsAnt := rodarEnvio("r5-coord-transferido", "coord-antigo", true, snapPadrao)
+	if relAnt.CodigoSaida() != output.ExitConflict || readsAnt != 0 {
+		t.Fatalf("B1/B2 R5 antigo titular sem vínculo: esperava exit 4 e 0 reads, veio exit=%d reads=%d op=%+v", relAnt.CodigoSaida(), readsAnt, relAnt.Operacoes[OpEnvioWorker])
+	}
+	// B1/B2-2: novo titular vinculado -> exit 0 e 1 leitura física com --ler-pane (e 0 sem --ler-pane)!
+	relNovo, readsNovo := rodarEnvio("r5-coord-novo-ler", "coord-novo", true, snapPadrao)
+	if relNovo.CodigoSaida() != output.ExitOK || readsNovo != 1 {
+		t.Fatalf("B1/B2 R5 novo titular com --ler-pane: esperava exit 0 e 1 read, veio exit=%d reads=%d op=%+v", relNovo.CodigoSaida(), readsNovo, relNovo.Operacoes[OpEnvioWorker])
+	}
+	relNovoSem, readsNovoSem := rodarEnvio("r5-coord-novo-sem-ler", "coord-novo", false, snapPadrao)
+	if relNovoSem.CodigoSaida() != output.ExitOK || readsNovoSem != 0 {
+		t.Fatalf("B1/B2 R5 novo titular sem --ler-pane: esperava exit 0 e 0 reads, veio exit=%d reads=%d", relNovoSem.CodigoSaida(), readsNovoSem)
+	}
+	// B1/B2-3: divergência de nome em `panes` mascarada por `agents` -> exit 4 e 0 leituras!
+	snapDivPane := map[string]any{
+		"panes": []map[string]any{
+			{"pane_id": "wA:p1", "workspace_id": "wA", "agent": "codex", "agent_status": "idle", "name": "coord-novo"},
+			{"pane_id": "wA:p9C", "workspace_id": "wA", "agent": "agy", "agent_status": "idle", "name": "tg-999_executor"},
+		},
+		"agents": []map[string]any{
+			{"pane_id": "wA:p1", "workspace_id": "wA", "agent": "codex", "agent_status": "idle", "name": "coord-novo"},
+			{"pane_id": "wA:p9C", "workspace_id": "wA", "agent": "agy", "agent_status": "idle", "name": "tg-147_executor"},
+		},
+	}
+	relDivP, readsDivP := rodarEnvio("r5-pane-nome-div", "coord-novo", true, snapDivPane)
+	if relDivP.CodigoSaida() != output.ExitConflict || readsDivP != 0 {
+		t.Fatalf("B1/B2 R5 nome divergente em panes: esperava exit 4 e 0 reads, veio exit=%d reads=%d", relDivP.CodigoSaida(), readsDivP)
+	}
+
+	// B4 (typed.log): respostas parciais construídas bloqueiam (exit 4), e resposta legítima sem US libera (exit 0).
+	casosB4 := []struct {
+		nome     string
+		body     string
+		ondaID   int64
+		esperado int
+	}{
+		{"sem-escopo-sem-onda", `{"result":[{"versao":1,"onda":{"id":1}}]}`, 0, output.ExitConflict},
+		{"escopo-us-sem-onda", `{"result":[{"versao":1,"escopo":"us","onda":{"id":99}}]}`, 0, output.ExitConflict},
+		{"parcial-com-onda", `{"result":[{"versao":1,"escopo":"onda","onda":{"id":1}}]}`, 1, output.ExitConflict},
+		{"legitima-sem-us-limitada", `{"result":[{"versao":1,"escopo":"onda","gerado_em":"2026-12-22T00:00:00Z","onda":{"id":1,"nome":"onda-1","autorizacao_ate":"mr-pronta"},"permissoes":{"papel_usuario":"gerente","pode_operar":false,"somente_comunicacao":true},"us":[]}]}`, 1, output.ExitOK},
+	}
+	for _, tc := range casosB4 {
+		srvB4 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set(api.CabecalhoPreflightLeitura, "1")
+			if r.URL.Path == api.RotaPreflightVersao {
+				if r.Header.Get("Authorization") == "" {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(api.InfoServidor{Versao: "teste", API: api.Versao, APIMin: api.VersaoMinima, Schema: 30})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(tc.body))
+		}))
+		envB4 := func(k string) string {
+			switch k {
+			case api.VarServidor:
+				return srvB4.URL
+			case "ORQ_TOKEN_MAQUINA":
+				return "orqm_tok_b4_r5"
+			case "ORQ_STATE_DIR":
+				return filepath.Join(tmp, "st-b4-r5-"+tc.nome)
+			}
+			return ""
+		}
+		rel, err := Executar(context.Background(), Opcoes{
+			Env: envB4, Ferramentas: enriquecer.Ferramentas{Env: envB4},
+			OndaID: tc.ondaID, OperacaoAlvo: OpContextoCompacto,
+		})
+		srvB4.Close()
+		if err != nil {
+			t.Fatalf("B4 R5 %s: %v", tc.nome, err)
+		}
+		if rel.CodigoSaida() != tc.esperado {
+			t.Fatalf("B4 R5 %s: esperava exit %d, veio exit %d op=%+v", tc.nome, tc.esperado, rel.CodigoSaida(), rel.Operacoes[OpContextoCompacto])
+		}
+	}
+}
