@@ -140,8 +140,8 @@ type ReservaResumo struct {
 	PaneID         *string `json:"pane_id"`
 	Worktree       *string `json:"worktree,omitempty"`
 	VenceEm        string  `json:"vence_em"`
+	CriadaEm       string  `json:"criada_em,omitempty"`
 	ExpiradaRetida bool    `json:"expirada_retida"`
-	CriadaEm       string  `json:"-"`
 }
 
 // ReservasUSContexto separa reserva de agente (executor/revisor) de build pesado complementar.
