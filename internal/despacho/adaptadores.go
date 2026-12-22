@@ -1,0 +1,714 @@
+// Package despacho orquestra, de forma síncrona, idempotente e recuperável, os comandos de
+// plano, despacho e transição entre implementação e revisão (US #148).
+// Toda autoridade de estado, geração e exclusividade reside na Store PostgreSQL via api.Central;
+// nenhuma transação de banco permanece aberta durante subprocessos locais.
+package despacho
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/enriquecer"
+	"github.com/BasisTI/orq/internal/output"
+)
+
+// HerdrSnapshot resume a fotografia somente leitura retornada por `herdr api snapshot`.
+type HerdrSnapshot struct {
+	Workspaces []HerdrWorkspace `json:"workspaces"`
+	Tabs       []HerdrTab       `json:"tabs"`
+	Panes      []HerdrPane      `json:"panes"`
+	Agents     []HerdrAgent     `json:"agents"`
+}
+
+type HerdrWorkspace struct {
+	ID    string `json:"workspace_id"`
+	Label string `json:"label"`
+}
+
+type HerdrTab struct {
+	ID          string `json:"tab_id"`
+	WorkspaceID string `json:"workspace_id"`
+	Label       string `json:"label"`
+}
+
+type HerdrPane struct {
+	ID          string `json:"pane_id"`
+	WorkspaceID string `json:"workspace_id"`
+	TabID       string `json:"tab_id"`
+	Label       string `json:"label"`
+	CWD         string `json:"cwd"`
+}
+
+type HerdrAgent struct {
+	Name        string `json:"name"`
+	PaneID      string `json:"pane_id"`
+	WorkspaceID string `json:"workspace_id"`
+	Kind        string `json:"agent"`
+	Status      string `json:"agent_status"`
+	SessionID   string `json:"session_id"`
+}
+
+// EstadoAgenteHerdr é a saída estruturada de `herdr-workers.sh estado <agente>`.
+type EstadoAgenteHerdr struct {
+	Sinal  string `json:"sinal"`
+	Resumo string `json:"resumo"`
+	Agente string `json:"agente"`
+	Estado string `json:"estado"`
+	Pane   string `json:"pane"`
+	Sessao string `json:"sessao"`
+}
+
+// FilhosAgenteHerdr é a saída estruturada de `herdr-workers.sh filhos <agente>`.
+type FilhosAgenteHerdr struct {
+	Sinal  string          `json:"sinal"`
+	Resumo string          `json:"resumo"`
+	Agente string          `json:"agente"`
+	Pane   string          `json:"pane"`
+	Filhos []ProcessoFilho `json:"filhos"`
+}
+
+type ProcessoFilho struct {
+	PID  int    `json:"pid"`
+	Nome string `json:"nome"`
+}
+
+// ResultadoStartHerdr é a saída estruturada de `herdr-workers.sh start`.
+type ResultadoStartHerdr struct {
+	Sinal      string `json:"sinal"`
+	Resumo     string `json:"resumo"`
+	Resultados []struct {
+		Nome     string `json:"nome"`
+		Pane     string `json:"pane"`
+		OK       bool   `json:"ok"`
+		Codigo   string `json:"codigo"`
+		Mensagem string `json:"mensagem"`
+	} `json:"resultados"`
+}
+
+// ResultadoPromptHerdr é a saída estruturada de `herdr-workers.sh prompt`.
+type ResultadoPromptHerdr struct {
+	Sinal  string `json:"sinal"`
+	Resumo string `json:"resumo"`
+	Agente string `json:"agente"`
+	Estado string `json:"estado"`
+	Sessao string `json:"sessao"`
+	Codigo string `json:"codigo"`
+}
+
+// WorktreeInfo descreve um worktree Git verificado ou criado preservando trabalho local.
+type WorktreeInfo struct {
+	Repo        string `json:"repo"`
+	Worktree    string `json:"worktree"`
+	Branch      string `json:"branch"`
+	HeadSHA     string `json:"head_sha"`
+	Reutilizado bool   `json:"reutilizado"`
+	Limpo       bool   `json:"limpo"`
+}
+
+// PedidoSeletor encapsula os argumentos do ponto único `selecionar-alias.py`.
+type PedidoSeletor struct {
+	ConfigPath       string
+	Papel            string
+	Onda             string
+	Projeto          string
+	US               string
+	Rodada           int
+	Base             string
+	SHA              string
+	Risco            string
+	ExecutorModelos  []string
+	ExecutorFamilias []string
+	CotasEsgotadas   []string
+	Indisponiveis    []string
+	SomenteLeitura   bool
+	SaidaPath        string
+}
+
+// RelatorioValidado combina a validação de `validar-relatorio.py` com a leitura estável do arquivo.
+type RelatorioValidado struct {
+	Valido        bool                    `json:"valido"`
+	Arquivo       string                  `json:"arquivo"`
+	HashSHA256    string                  `json:"hash_sha256"`
+	Rodada        int                     `json:"rodada"`
+	PRURL         string                  `json:"pr_url"`
+	SHA           string                  `json:"sha"`
+	VersaoEntrega int                     `json:"versao_entrega"`
+	Veredito      string                  `json:"veredito"` // entregue | aprovada | devolvida | bloqueada | falhou
+	Achados       *central.AchadosRevisao `json:"achados,omitempty"`
+	CausaRetorno  string                  `json:"causa_retorno,omitempty"`
+	Motivo        string                  `json:"motivo,omitempty"`
+	ObservadoEm   string                  `json:"observado_em"`
+}
+
+// EstadoPRForja representa o estado atual da PR/MR conferido na forja (ou observação fresca).
+type EstadoPRForja struct {
+	PRURL       string `json:"pr_url"`
+	HeadSHA     string `json:"head_sha"`
+	BaseBranch  string `json:"base_branch"`
+	Draft       bool   `json:"draft"`
+	Estado      string `json:"estado"` // open | merged | closed
+	CIVerde     bool   `json:"ci_verde"`
+	CISHA       string `json:"ci_sha"`
+	SonarOK     bool   `json:"sonar_ok"`
+	ExigeSonar  bool   `json:"exige_sonar"`
+	ObservadoEm string `json:"observado_em"`
+	Erro        string `json:"erro,omitempty"`
+}
+
+// Interfaces de adaptadores locais (testáveis por injeção de fakes isolados).
+
+type HerdrAdapter interface {
+	Snapshot(ctx context.Context) (HerdrSnapshot, error)
+	CriarTab(ctx context.Context, workspaceID, cwd, label string, env map[string]string) (tabID, paneID string, err error)
+	DividirPane(ctx context.Context, paneID, direction, cwd string, env map[string]string) (novoPaneID string, err error)
+	RenomearPane(ctx context.Context, paneID, rotulo string) error
+	LerPaneVisivel(ctx context.Context, agente string) (string, error)
+	SuportaSessao(ctx context.Context) (bool, error)
+	StartAgente(ctx context.Context, kind, nome, pane string, args []string) (ResultadoStartHerdr, error)
+	EstadoAgente(ctx context.Context, agente string) (EstadoAgenteHerdr, error)
+	FilhosAgente(ctx context.Context, agente string) (FilhosAgenteHerdr, error)
+	EnviarPrompt(ctx context.Context, agente, texto, sessaoID string, timeoutMS int) (ResultadoPromptHerdr, error)
+}
+
+type GitAdapter interface {
+	HeadAtual(ctx context.Context, dir string) (sha, branch string, err error)
+	PrepararWorktree(ctx context.Context, repo, worktree, branch, base string) (WorktreeInfo, error)
+	ConfiarHooksCodex(ctx context.Context, worktree string) error
+}
+
+type SeletorAdapter interface {
+	Selecionar(ctx context.Context, req PedidoSeletor) (central.ContratoDespacho, []byte, error)
+}
+
+type ValidadorRelatorioAdapter interface {
+	Validar(ctx context.Context, arquivo, repo, prURL, sha string, rodada int, inicioEpoch int64) (RelatorioValidado, error)
+}
+
+type ForjaAdapter interface {
+	ConsultarPR(ctx context.Context, prURL string) (EstadoPRForja, error)
+	TirarDraft(ctx context.Context, prURL, shaEsperado string) error
+}
+
+// Adaptadores reúne as dependências locais da CLI para despacho e transição.
+type Adaptadores struct {
+	Herdr     HerdrAdapter
+	Git       GitAdapter
+	Seletor   SeletorAdapter
+	Validador ValidadorRelatorioAdapter
+	Forja     ForjaAdapter
+	Now       func() time.Time
+}
+
+func (a Adaptadores) agora() time.Time {
+	if a.Now != nil {
+		return a.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// DetectarModeloDegradadoNoPane detecta sinais de menu de limite ou troca silenciosa de modelo no Codex/pane.
+var reDegradacaoCodex = regexp.MustCompile(`(?i)(Switch to gpt-6-luna|GPT-6-Luna|Approaching rate limits)`)
+
+func DetectarModeloDegradadoNoPane(textoVisivel string) (bool, string) {
+	if m := reDegradacaoCodex.FindString(textoVisivel); m != "" {
+		return true, fmt.Sprintf("pane exibe alerta ou modelo degradado (%s)", m)
+	}
+	return false, ""
+}
+
+// --- Implementações de produção via caminho absoluto ---
+
+type ExecHerdr struct {
+	Ferramentas   enriquecer.Ferramentas
+	WorkersScript string
+}
+
+func (e ExecHerdr) herdrBin() (string, error) {
+	p, err := e.Ferramentas.Caminho("herdr")
+	if err != nil {
+		return "", &output.Error{Code: "herdr_indisponivel", Cause: err.Error(), Recovery: "verifique a instalação do herdr", Exit: output.ExitConflict}
+	}
+	return p, nil
+}
+
+func (e ExecHerdr) scriptWorkers() (string, error) {
+	p := strings.TrimSpace(e.WorkersScript)
+	if p == "" || !filepath.IsAbs(p) {
+		return "", &output.Error{Code: "script_indisponivel", Cause: "caminho absoluto de herdr-workers.sh não informado", Recovery: "informe --herdr-workers ou ORQ_SKILL_DIR", Exit: output.ExitUsage}
+	}
+	if _, err := os.Stat(p); err != nil {
+		return "", &output.Error{Code: "script_indisponivel", Cause: fmt.Sprintf("herdr-workers.sh não encontrado em %q", p), Exit: output.ExitConflict}
+	}
+	return p, nil
+}
+
+func (e ExecHerdr) Snapshot(ctx context.Context) (HerdrSnapshot, error) {
+	bin, err := e.herdrBin()
+	if err != nil {
+		return HerdrSnapshot{}, err
+	}
+	out, err := exec.CommandContext(ctx, bin, "api", "snapshot").Output()
+	if err != nil {
+		return HerdrSnapshot{}, fmt.Errorf("herdr api snapshot falhou: %w", err)
+	}
+	var env struct {
+		Result struct {
+			Snapshot HerdrSnapshot `json:"snapshot"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(out, &env); err != nil {
+		return HerdrSnapshot{}, fmt.Errorf("herdr api snapshot retornou JSON inválido: %w", err)
+	}
+	return env.Result.Snapshot, nil
+}
+
+func (e ExecHerdr) CriarTab(ctx context.Context, workspaceID, cwd, label string, env map[string]string) (string, string, error) {
+	bin, err := e.herdrBin()
+	if err != nil {
+		return "", "", err
+	}
+	args := []string{"tab", "create", "--workspace", workspaceID, "--cwd", cwd, "--label", label, "--no-focus"}
+	for k, v := range env {
+		args = append(args, "--env", k+"="+v)
+	}
+	out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput()
+	if err != nil {
+		return "", "", fmt.Errorf("herdr tab create falhou: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	var resp struct {
+		Result struct {
+			TabID  string `json:"tab_id"`
+			PaneID string `json:"pane_id"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return "", "", fmt.Errorf("herdr tab create JSON inválido: %w", err)
+	}
+	return resp.Result.TabID, resp.Result.PaneID, nil
+}
+
+func (e ExecHerdr) DividirPane(ctx context.Context, paneID, direction, cwd string, env map[string]string) (string, error) {
+	bin, err := e.herdrBin()
+	if err != nil {
+		return "", err
+	}
+	if direction == "" {
+		direction = "right"
+	}
+	args := []string{"pane", "split", "--pane", paneID, "--direction", direction, "--cwd", cwd, "--no-focus"}
+	for k, v := range env {
+		args = append(args, "--env", k+"="+v)
+	}
+	out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("herdr pane split falhou: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	var resp struct {
+		Result struct {
+			PaneID string `json:"pane_id"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return "", fmt.Errorf("herdr pane split JSON inválido: %w", err)
+	}
+	return resp.Result.PaneID, nil
+}
+
+func (e ExecHerdr) RenomearPane(ctx context.Context, paneID, rotulo string) error {
+	bin, err := e.herdrBin()
+	if err != nil {
+		return err
+	}
+	out, err := exec.CommandContext(ctx, bin, "pane", "rename", paneID, rotulo).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("herdr pane rename falhou: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (e ExecHerdr) LerPaneVisivel(ctx context.Context, agente string) (string, error) {
+	bin, err := e.herdrBin()
+	if err != nil {
+		return "", err
+	}
+	out, err := exec.CommandContext(ctx, bin, "agent", "read", agente, "--source", "visible").CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("herdr agent read falhou: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return string(out), nil
+}
+
+func ultimaLinhaJSON(b []byte) []byte {
+	linhas := bytes.Split(bytes.TrimSpace(b), []byte("\n"))
+	for i := len(linhas) - 1; i >= 0; i-- {
+		l := bytes.TrimSpace(linhas[i])
+		if len(l) > 0 && l[0] == '{' {
+			return l
+		}
+	}
+	return bytes.TrimSpace(b)
+}
+
+func (e ExecHerdr) SuportaSessao(ctx context.Context) (bool, error) {
+	sc, err := e.scriptWorkers()
+	if err != nil {
+		return false, err
+	}
+	out, _ := exec.CommandContext(ctx, sc, "suporta-sessao").CombinedOutput()
+	var resp struct {
+		SuportaSessao bool `json:"suporta_sessao"`
+	}
+	if err := json.Unmarshal(ultimaLinhaJSON(out), &resp); err != nil {
+		return false, nil
+	}
+	return resp.SuportaSessao, nil
+}
+
+func (e ExecHerdr) StartAgente(ctx context.Context, kind, nome, pane string, args []string) (ResultadoStartHerdr, error) {
+	sc, err := e.scriptWorkers()
+	if err != nil {
+		return ResultadoStartHerdr{}, err
+	}
+	cmdArgs := []string{"start", "--kind", kind, nome + "=" + pane}
+	if len(args) > 0 {
+		cmdArgs = append(cmdArgs, "--")
+		cmdArgs = append(cmdArgs, args...)
+	}
+	out, err := exec.CommandContext(ctx, sc, cmdArgs...).CombinedOutput()
+	var res ResultadoStartHerdr
+	_ = json.Unmarshal(ultimaLinhaJSON(out), &res)
+	if err != nil && res.Sinal == "" {
+		return res, fmt.Errorf("herdr-workers.sh start falhou: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return res, nil
+}
+
+func (e ExecHerdr) EstadoAgente(ctx context.Context, agente string) (EstadoAgenteHerdr, error) {
+	sc, err := e.scriptWorkers()
+	if err != nil {
+		return EstadoAgenteHerdr{}, err
+	}
+	out, _ := exec.CommandContext(ctx, sc, "estado", agente).CombinedOutput()
+	var res EstadoAgenteHerdr
+	if err := json.Unmarshal(ultimaLinhaJSON(out), &res); err != nil {
+		return res, fmt.Errorf("herdr-workers.sh estado retornou saída ilegível: %w", err)
+	}
+	return res, nil
+}
+
+func (e ExecHerdr) FilhosAgente(ctx context.Context, agente string) (FilhosAgenteHerdr, error) {
+	sc, err := e.scriptWorkers()
+	if err != nil {
+		return FilhosAgenteHerdr{}, err
+	}
+	out, _ := exec.CommandContext(ctx, sc, "filhos", agente).CombinedOutput()
+	var res FilhosAgenteHerdr
+	if err := json.Unmarshal(ultimaLinhaJSON(out), &res); err != nil {
+		return res, fmt.Errorf("herdr-workers.sh filhos retornou saída ilegível: %w", err)
+	}
+	return res, nil
+}
+
+func (e ExecHerdr) EnviarPrompt(ctx context.Context, agente, texto, sessaoID string, timeoutMS int) (ResultadoPromptHerdr, error) {
+	sc, err := e.scriptWorkers()
+	if err != nil {
+		return ResultadoPromptHerdr{}, err
+	}
+	args := []string{"prompt", agente, texto}
+	if timeoutMS > 0 {
+		args = append(args, "--timeout", strconv.Itoa(timeoutMS))
+	}
+	if strings.TrimSpace(sessaoID) != "" {
+		args = append(args, "--sessao", strings.TrimSpace(sessaoID))
+	}
+	out, err := exec.CommandContext(ctx, sc, args...).CombinedOutput()
+	var res ResultadoPromptHerdr
+	if uerr := json.Unmarshal(ultimaLinhaJSON(out), &res); uerr != nil {
+		return res, fmt.Errorf("herdr-workers.sh prompt retornou saída ilegível: %w (%v)", uerr, err)
+	}
+	return res, nil
+}
+
+// ExecGit executa Git por caminho absoluto com leitura pura e preservação de worktrees existentes.
+type ExecGit struct {
+	Ferramentas      enriquecer.Ferramentas
+	CodexHooksScript string
+}
+
+func (g ExecGit) gitBin() (string, error) {
+	p, err := g.Ferramentas.Caminho("git")
+	if err != nil {
+		return "", &output.Error{Code: "git_indisponivel", Cause: err.Error(), Exit: output.ExitConflict}
+	}
+	return p, nil
+}
+
+func (g ExecGit) HeadAtual(ctx context.Context, dir string) (string, string, error) {
+	bin, err := g.gitBin()
+	if err != nil {
+		return "", "", err
+	}
+	shaB, err := exec.CommandContext(ctx, bin, "--no-optional-locks", "-C", dir, "rev-parse", "HEAD").Output()
+	if err != nil {
+		return "", "", fmt.Errorf("git rev-parse HEAD falhou: %w", err)
+	}
+	brB, _ := exec.CommandContext(ctx, bin, "--no-optional-locks", "-C", dir, "symbolic-ref", "--quiet", "--short", "HEAD").Output()
+	return strings.TrimSpace(string(shaB)), strings.TrimSpace(string(brB)), nil
+}
+
+func (g ExecGit) PrepararWorktree(ctx context.Context, repo, worktree, branch, base string) (WorktreeInfo, error) {
+	bin, err := g.gitBin()
+	if err != nil {
+		return WorktreeInfo{}, err
+	}
+	// Se o worktree já existe, NUNCA destrói trabalho local: valida e reutiliza.
+	if st, err := os.Stat(worktree); err == nil && st.IsDir() {
+		sha, br, herr := g.HeadAtual(ctx, worktree)
+		if herr != nil {
+			return WorktreeInfo{}, fmt.Errorf("worktree existente %q inválido: %w", worktree, herr)
+		}
+		if branch != "" && br != "" && br != branch {
+			return WorktreeInfo{}, &output.Error{
+				Code:     "worktree_branch_divergente",
+				Cause:    fmt.Sprintf("worktree %q está na branch %q, esperado %q", worktree, br, branch),
+				Recovery: "verifique o worktree existente sem sobrescrever trabalho local",
+				Exit:     output.ExitConflict,
+			}
+		}
+		return WorktreeInfo{
+			Repo:        repo,
+			Worktree:    worktree,
+			Branch:      br,
+			HeadSHA:     sha,
+			Reutilizado: true,
+		}, nil
+	}
+	if base == "" {
+		base = "HEAD"
+	}
+	out, err := exec.CommandContext(ctx, bin, "-C", repo, "worktree", "add", "-b", branch, worktree, base).CombinedOutput()
+	if err != nil {
+		// Se a branch já existe localmente, reutiliza-a sem resetar.
+		out2, err2 := exec.CommandContext(ctx, bin, "-C", repo, "worktree", "add", worktree, branch).CombinedOutput()
+		if err2 != nil {
+			return WorktreeInfo{}, fmt.Errorf("git worktree add falhou: %w (%s / %s)", err2, strings.TrimSpace(string(out)), strings.TrimSpace(string(out2)))
+		}
+	}
+	sha, br, err := g.HeadAtual(ctx, worktree)
+	if err != nil {
+		return WorktreeInfo{}, err
+	}
+	return WorktreeInfo{
+		Repo:        repo,
+		Worktree:    worktree,
+		Branch:      br,
+		HeadSHA:     sha,
+		Reutilizado: false,
+		Limpo:       true,
+	}, nil
+}
+
+func (g ExecGit) ConfiarHooksCodex(ctx context.Context, worktree string) error {
+	sc := strings.TrimSpace(g.CodexHooksScript)
+	if sc == "" {
+		return nil
+	}
+	if !filepath.IsAbs(sc) {
+		return &output.Error{Code: "script_indisponivel", Cause: "caminho de codex-confiar-hooks.sh deve ser absoluto", Exit: output.ExitUsage}
+	}
+	out, err := exec.CommandContext(ctx, sc, worktree).CombinedOutput()
+	if err != nil {
+		return &output.Error{
+			Code:     "codex_hooks_recusados",
+			Cause:    fmt.Sprintf("codex-confiar-hooks.sh recusou o worktree %q: %s", worktree, strings.TrimSpace(string(out))),
+			Recovery: "confira .codex/hooks.json no checkout principal",
+			Exit:     output.ExitConflict,
+		}
+	}
+	return nil
+}
+
+// ExecSeletor invoca `selecionar-alias.py` como ponto único de resolução de configuração.
+type ExecSeletor struct {
+	ScriptPath string
+}
+
+func (s ExecSeletor) Selecionar(ctx context.Context, req PedidoSeletor) (central.ContratoDespacho, []byte, error) {
+	sc := strings.TrimSpace(s.ScriptPath)
+	if sc == "" || !filepath.IsAbs(sc) {
+		return central.ContratoDespacho{}, nil, &output.Error{Code: "script_indisponivel", Cause: "caminho absoluto de selecionar-alias.py não informado", Exit: output.ExitUsage}
+	}
+	args := []string{"--config", req.ConfigPath, "--papel", req.Papel}
+	if req.Onda != "" {
+		args = append(args, "--onda", req.Onda)
+	}
+	if req.Projeto != "" {
+		args = append(args, "--projeto", req.Projeto)
+	}
+	if req.US != "" {
+		args = append(args, "--us", req.US)
+	}
+	if req.Rodada > 0 {
+		args = append(args, "--rodada", strconv.Itoa(req.Rodada))
+	}
+	if req.Base != "" {
+		args = append(args, "--base", req.Base)
+	}
+	if req.SHA != "" {
+		args = append(args, "--sha", req.SHA)
+	}
+	if req.Risco != "" {
+		args = append(args, "--risco", req.Risco)
+	}
+	for _, m := range req.ExecutorModelos {
+		args = append(args, "--executor-modelo", m)
+	}
+	for _, f := range req.ExecutorFamilias {
+		args = append(args, "--executor-familia", f)
+	}
+	for _, c := range req.CotasEsgotadas {
+		args = append(args, "--cota-esgotada", c)
+	}
+	for _, ind := range req.Indisponiveis {
+		args = append(args, "--indisponivel", ind)
+	}
+	if !req.SomenteLeitura && strings.TrimSpace(req.SaidaPath) != "" {
+		args = append(args, "--saida", strings.TrimSpace(req.SaidaPath))
+	}
+	out, err := exec.CommandContext(ctx, sc, args...).CombinedOutput()
+	raw := ultimaLinhaJSON(out)
+	if len(raw) == 0 || raw[0] != '{' {
+		return central.ContratoDespacho{}, nil, fmt.Errorf("selecionar-alias.py não retornou JSON válido: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	c, perr := central.ParseContratoDespacho(raw)
+	if perr != nil {
+		return central.ContratoDespacho{}, raw, perr
+	}
+	return c, raw, nil
+}
+
+// ExecValidadorRelatorio valida o relatório usando `validar-relatorio.py` sobre uma cópia estável em memória.
+type ExecValidadorRelatorio struct {
+	ScriptPath string
+}
+
+var (
+	reVereditoRel = regexp.MustCompile(`(?im)^\s*[-*]?\s*(?:\*\*)?(?:veredito|resultado)(?:\*\*)?\s*[:=-]\s*([a-zA-ZÀ-ÿ_-]+)`)
+	reCausaRel    = regexp.MustCompile(`(?im)^\s*[-*]?\s*(?:\*\*)?causa(?:\s+de\s+retorno)?(?:\*\*)?\s*[:=-]\s*([a-zA-Z0-9_-]+)`)
+	reAchadosRel  = regexp.MustCompile(`(?im)^\s*[-*]?\s*(?:\*\*)?achados(?:\*\*)?\s*[:=-]\s*(.+)$`)
+)
+
+func (v ExecValidadorRelatorio) Validar(ctx context.Context, arquivo, repo, prURL, sha string, rodada int, inicioEpoch int64) (RelatorioValidado, error) {
+	dados, err := os.ReadFile(arquivo)
+	if err != nil {
+		return RelatorioValidado{}, &output.Error{Code: "relatorio_ausente", Cause: fmt.Sprintf("não li relatório %q: %v", arquivo, err), Exit: output.ExitConflict}
+	}
+	sum := sha256.Sum256(dados)
+	hashHex := hex.EncodeToString(sum[:])
+
+	sc := strings.TrimSpace(v.ScriptPath)
+	if sc == "" || !filepath.IsAbs(sc) {
+		return RelatorioValidado{}, &output.Error{Code: "script_indisponivel", Cause: "caminho absoluto de validar-relatorio.py não informado", Exit: output.ExitUsage}
+	}
+	args := []string{"--arquivo", arquivo}
+	if repo != "" {
+		args = append(args, "--repo", repo)
+	}
+	if prURL != "" {
+		args = append(args, "--pr", prURL)
+	}
+	if sha != "" {
+		args = append(args, "--sha", sha)
+	}
+	if rodada > 0 {
+		args = append(args, "--rodada", strconv.Itoa(rodada))
+	}
+	if inicioEpoch > 0 {
+		args = append(args, "--inicio-epoch", strconv.FormatInt(inicioEpoch, 10))
+	}
+	out, runErr := exec.CommandContext(ctx, sc, args...).CombinedOutput()
+	var parsed struct {
+		Valido        bool   `json:"valido"`
+		Rodada        int    `json:"rodada"`
+		SHA           string `json:"sha"`
+		VersaoEntrega int    `json:"versao_entrega"`
+		Motivo        string `json:"motivo"`
+	}
+	if uerr := json.Unmarshal(ultimaLinhaJSON(out), &parsed); uerr != nil {
+		return RelatorioValidado{}, &output.Error{Code: "relatorio_invalido", Cause: fmt.Sprintf("validar-relatorio.py retornou saída ilegível: %v", uerr), Exit: output.ExitConflict}
+	}
+	// Reconfere que o arquivo não foi substituído entre leitura e validação!
+	dadosDepois, err2 := os.ReadFile(arquivo)
+	if err2 != nil {
+		return RelatorioValidado{}, &output.Error{Code: "relatorio_alterado", Cause: "relatório desapareceu durante a validação", Exit: output.ExitConflict}
+	}
+	sumDepois := sha256.Sum256(dadosDepois)
+	if sumDepois != sum {
+		return RelatorioValidado{}, &output.Error{Code: "relatorio_alterado", Cause: "relatório foi substituído durante a validação", Exit: output.ExitConflict}
+	}
+
+	res := RelatorioValidado{
+		Valido:        parsed.Valido && runErr == nil,
+		Arquivo:       arquivo,
+		HashSHA256:    hashHex,
+		Rodada:        parsed.Rodada,
+		PRURL:         prURL,
+		SHA:           parsed.SHA,
+		VersaoEntrega: max(1, parsed.VersaoEntrega),
+		Motivo:        parsed.Motivo,
+		ObservadoEm:   time.Now().UTC().Format(time.RFC3339),
+	}
+	if res.SHA == "" {
+		res.SHA = sha
+	}
+	if res.Rodada == 0 {
+		res.Rodada = rodada
+	}
+	texto := string(dados)
+	if m := reVereditoRel.FindStringSubmatch(texto); len(m) == 2 {
+		res.Veredito = strings.ToLower(strings.TrimSpace(m[1]))
+	}
+	if m := reCausaRel.FindStringSubmatch(texto); len(m) == 2 {
+		res.CausaRetorno = strings.ToLower(strings.TrimSpace(m[1]))
+	}
+	if m := reAchadosRel.FindStringSubmatch(texto); len(m) == 2 {
+		if ach, aerr := central.ParseAchados(strings.TrimSpace(m[1])); aerr == nil {
+			res.Achados = ach
+		}
+	}
+	if !res.Valido {
+		mot := res.Motivo
+		if mot == "" {
+			mot = "relatório recusado por validar-relatorio.py"
+		}
+		return res, &output.Error{Code: "relatorio_invalido", Cause: mot, Exit: output.ExitConflict}
+	}
+	return res, nil
+}
+
+// Helper para erros estruturados de conflito no pacote despacho.
+func erroConflito(codigo, causa, recovery string) error {
+	return &output.Error{Code: codigo, Cause: causa, Recovery: recovery, Exit: output.ExitConflict}
+}
+
+func erroUso(causa, recovery string) error {
+	return &output.Error{Code: "uso", Cause: causa, Recovery: recovery, Exit: output.ExitUsage}
+}
+
+func eConflito(err error, codigo string) bool {
+	var oe *output.Error
+	return errors.As(err, &oe) && oe.Code == codigo
+}

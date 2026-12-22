@@ -16,7 +16,14 @@ func (a *App) despachoCmd() *cobra.Command {
 		Use:   "despacho",
 		Short: "Valida contrato de seleção e confere identidade e modelo real no despacho",
 	}
-	cmd.AddCommand(a.despachoValidarCmd(), a.despachoConferirCmd(), a.despachoPreflightCmd())
+	cmd.AddCommand(
+		a.despachoValidarCmd(),
+		a.despachoConferirCmd(),
+		a.despachoPreflightCmd(),
+		a.despachoPlanoCmd(),
+		a.despachoExecutarCmd(),
+		a.despachoTransicaoCmd(),
+	)
 	return cmd
 }
 

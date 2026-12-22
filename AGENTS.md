@@ -21,6 +21,7 @@ O CI (`.github/workflows/ci.yml`) roda os três no job `unit`, com o Postgres co
 
 - `cmd/orq`: `main`.
 - `internal/cli`: comandos cobra e saída em texto.
+- `internal/despacho`: orquestração síncrona, idempotente e recuperável de despacho e transições (US #148: `orq despacho plano|executar|transicao`), com adaptadores testáveis para `herdr-workers.sh`, `selecionar-alias.py`, `validar-relatorio.py`, Git e forja. Doc em `docs/despacho-e-transicoes.md`.
 - `internal/central`: store PostgreSQL, migrations embutidas (`migrations/NNNN_*.sql`, versão em `banco_meta`) e regras (status, onda, próxima US, pendências), mais o cache dos enriquecedores (`cache.go`).
 - `internal/pgteste`: o Postgres dos testes (só `_test.go` importam). O pacote que abre banco chama `pgteste.Main` no `TestMain`, e o teste usa `pgteste.Novo(t)` antes de registrar o Cleanup que para um daemon.
 - `orq servidor` (`internal/cli/servidor.go`, `internal/web/unificado.go`): a Central, a página pública e a API num endereço só, com login OIDC obrigatório. Só ele abre o banco (`App.banco`); CLI, daemon e TUI usam a API (`App.store`, `ORQ_SERVIDOR_URL`).

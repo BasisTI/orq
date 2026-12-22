@@ -1464,6 +1464,11 @@ func (s *Store) LiberarReserva(ctx context.Context, coord *Coordenador, p Pedido
 		agora := s.Now().UTC()
 		agoraStr := agora.Format(time.RFC3339)
 
+		// Protege contra liberação de reserva cujo despacho está em envio ou com entrega incerta (US #148).
+		if err := s.verificarReservaSemEnvioPendente(ctx, tx, r.ID); err != nil {
+			return err
+		}
+
 		// Só liberar capacidade realmente ociosa: TODOS os panes relevantes (na reserva e na US)
 		// precisam estar comprovadamente ociosos com observação fresca e posterior ao vínculo.
 		resRec, err := s.verificarOciosidadeReserva(ctx, tx, r, verificados, agora)
