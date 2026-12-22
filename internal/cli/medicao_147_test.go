@@ -53,11 +53,104 @@ func validarVersaoBaseC9(apiVersao int, commit string) error {
 	return nil
 }
 
+type alvoHerdrC9 struct {
+	PaneID      string
+	WorkspaceID string
+	Nome        string
+	Agente      string
+}
+
+type entradaHerdrC9 struct {
+	PaneID      string `json:"pane_id"`
+	WorkspaceID string `json:"workspace_id"`
+	Name        string `json:"name"`
+	Agent       string `json:"agent"`
+	AgentStatus string `json:"agent_status"`
+}
+
+func statusVivoC9(st string) bool {
+	switch strings.ToLower(strings.TrimSpace(st)) {
+	case "idle", "done", "working", "running", "waiting":
+		return true
+	default:
+		return false
+	}
+}
+
+// validarSnapshotHerdrC9 valida estruturalmente (independentemente da ordem nos arrays) que o
+// snapshot efetivamente servido pelo Herdr contém o envelope result.snapshot válido e ambos os
+// alvos reais (coordenador e worker) com pane_id, workspace_id, nome, harness e status vivo
+// coerentes entre `panes` e `agents`. Devolve o total real de panes observados.
+func validarSnapshotHerdrC9(origem, raw string, alvos ...alvoHerdrC9) (int, error) {
+	if strings.TrimSpace(raw) == "" {
+		return 0, fmt.Errorf("snapshot Herdr efetivamente servido (%s) ausente ou vazio", origem)
+	}
+	var env struct {
+		Error  any `json:"error"`
+		Result *struct {
+			Snapshot *struct {
+				Panes  []entradaHerdrC9 `json:"panes"`
+				Agents []entradaHerdrC9 `json:"agents"`
+			} `json:"snapshot"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(raw), &env); err != nil {
+		return 0, fmt.Errorf("snapshot Herdr (%s) não é JSON válido: %w", origem, err)
+	}
+	if env.Error != nil || env.Result == nil || env.Result.Snapshot == nil {
+		return 0, fmt.Errorf("snapshot Herdr (%s) sem envelope result.snapshot válido", origem)
+	}
+	panesByID := make(map[string]entradaHerdrC9, len(env.Result.Snapshot.Panes))
+	for _, p := range env.Result.Snapshot.Panes {
+		if p.PaneID != "" {
+			panesByID[p.PaneID] = p
+		}
+	}
+	agentsByID := make(map[string]entradaHerdrC9, len(env.Result.Snapshot.Agents))
+	for _, a := range env.Result.Snapshot.Agents {
+		if a.PaneID != "" {
+			agentsByID[a.PaneID] = a
+		}
+	}
+	for _, alvo := range alvos {
+		p, okP := panesByID[alvo.PaneID]
+		if !okP {
+			return 0, fmt.Errorf("snapshot Herdr (%s) perdeu alvo obrigatório %s em panes", origem, alvo.PaneID)
+		}
+		if p.WorkspaceID != alvo.WorkspaceID {
+			return 0, fmt.Errorf("snapshot Herdr (%s) alvo %s com workspace_id=%q (esperado %q)", origem, alvo.PaneID, p.WorkspaceID, alvo.WorkspaceID)
+		}
+		if p.Name != alvo.Nome {
+			return 0, fmt.Errorf("snapshot Herdr (%s) alvo %s com name=%q (esperado %q)", origem, alvo.PaneID, p.Name, alvo.Nome)
+		}
+		if p.Agent != alvo.Agente {
+			return 0, fmt.Errorf("snapshot Herdr (%s) alvo %s com agent=%q (esperado %q)", origem, alvo.PaneID, p.Agent, alvo.Agente)
+		}
+		if !statusVivoC9(p.AgentStatus) {
+			return 0, fmt.Errorf("snapshot Herdr (%s) alvo %s sem status vivo verificável (status=%q)", origem, alvo.PaneID, p.AgentStatus)
+		}
+		if a, okA := agentsByID[alvo.PaneID]; okA {
+			if a.WorkspaceID != "" && a.WorkspaceID != alvo.WorkspaceID {
+				return 0, fmt.Errorf("snapshot Herdr (%s) alvo %s com workspace_id=%q divergente em agents (esperado %q)", origem, alvo.PaneID, a.WorkspaceID, alvo.WorkspaceID)
+			}
+			if a.Name != "" && a.Name != alvo.Nome {
+				return 0, fmt.Errorf("snapshot Herdr (%s) alvo %s com name=%q divergente em agents (esperado %q)", origem, alvo.PaneID, a.Name, alvo.Nome)
+			}
+			if a.Agent != "" && a.Agent != alvo.Agente {
+				return 0, fmt.Errorf("snapshot Herdr (%s) alvo %s com agent=%q divergente em agents (esperado %q)", origem, alvo.PaneID, a.Agent, alvo.Agente)
+			}
+			if a.AgentStatus != "" && !statusVivoC9(a.AgentStatus) {
+				return 0, fmt.Errorf("snapshot Herdr (%s) alvo %s inativo em agents (status=%q)", origem, alvo.PaneID, a.AgentStatus)
+			}
+		}
+	}
+	return len(panesByID), nil
+}
+
 // validarEquivalenciaMedicaoC9 garante que base e candidato capturaram exatamente os mesmos
-// fatos operacionais, ambos os panes alvo, fonte Herdr efetivamente válida e base v15 verdadeira (S5).
-// Qualquer omissão de chamada, fato, pane, saída vazia `{}`/`{"us":null}`/`{"coordenadores":null}`,
-// erro de snapshot Herdr no preflight ou base inválida invalida a comparação.
-func validarEquivalenciaMedicaoC9(baseOrigem string, baseAPI int, baseCommit string, antes, depois []capturaMedicao) error {
+// fatos operacionais, ambos os alvos reais (coordenador e worker) no snapshot Herdr efetivamente
+// servido a cada lado, coerência com o contexto e base v15 verdadeira (S5).
+func validarEquivalenciaMedicaoC9(baseOrigem string, baseAPI int, baseCommit string, antes, depois []capturaMedicao, herdrCandidatoRaw string) error {
 	if strings.TrimSpace(baseOrigem) == "" {
 		return fmt.Errorf("base real ausente: não é permitido substituir base pelo candidato")
 	}
@@ -117,11 +210,6 @@ func validarEquivalenciaMedicaoC9(baseOrigem string, baseAPI int, baseCommit str
 	if !strings.Contains(mA["orq reserva listar"].Stdout, `"estado": "ativa"`) {
 		return fmt.Errorf("reserva ativa ausente em 'orq reserva listar'")
 	}
-	if !strings.Contains(mA["herdr api snapshot"].Stdout, `"result"`) ||
-		!strings.Contains(mA["herdr api snapshot"].Stdout, `"wA:p1"`) ||
-		!strings.Contains(mA["herdr api snapshot"].Stdout, `"wA:p9C"`) {
-		return fmt.Errorf("saída Herdr do 'antes' sem result.snapshot ou sem os dois panes alvo")
-	}
 
 	mD := porCmd(depois)
 	for _, req := range []string{"orq onda contexto", "orq despacho preflight"} {
@@ -140,6 +228,29 @@ func validarEquivalenciaMedicaoC9(baseOrigem string, baseAPI int, baseCommit str
 		!ctxDec.US[0].Atividade.Confirmada || ctxDec.Onda.CoordenadorPane == nil {
 		return fmt.Errorf("fatos essenciais divergentes ou incompletos em 'orq onda contexto'")
 	}
+	// Deriva os dois alvos reais (coordenador e worker) a partir do contexto e confere presença e
+	// coerência de pane, workspace, nome, harness e status vivo no snapshot Herdr efetivamente servido
+	// à base E no snapshot Herdr efetivamente servido ao candidato (S5 R6: impede perda/troca de alvos).
+	if ctxDec.US[0].Agente.PaneID == nil || strings.TrimSpace(*ctxDec.US[0].Agente.PaneID) == "" {
+		return fmt.Errorf("pane do worker ausente no contexto de orq/901")
+	}
+	workerPaneID := strings.TrimSpace(*ctxDec.US[0].Agente.PaneID)
+	coordPaneID := "wA:p1"
+	if !strings.Contains(*ctxDec.Onda.CoordenadorPane, coordPaneID) {
+		return fmt.Errorf("coordenador_pane no contexto (%q) não referencia %s", *ctxDec.Onda.CoordenadorPane, coordPaneID)
+	}
+	alvosEsperados := []alvoHerdrC9{
+		{PaneID: coordPaneID, WorkspaceID: "wA", Nome: "coord-medicao", Agente: "codex"},
+		{PaneID: workerPaneID, WorkspaceID: "wA", Nome: "tg-901_executor", Agente: "agy"},
+	}
+	if _, err := validarSnapshotHerdrC9("base", mA["herdr api snapshot"].Stdout, alvosEsperados...); err != nil {
+		return err
+	}
+	panesServidosDepois, err := validarSnapshotHerdrC9("candidato", herdrCandidatoRaw, alvosEsperados...)
+	if err != nil {
+		return err
+	}
+
 	var preDec preflight.Relatorio
 	if err := json.Unmarshal([]byte(mD["orq despacho preflight"].Stdout), &preDec); err != nil {
 		return fmt.Errorf("JSON de 'orq despacho preflight' inválido: %w", err)
@@ -147,9 +258,8 @@ func validarEquivalenciaMedicaoC9(baseOrigem string, baseAPI int, baseCommit str
 	if preDec.Operacoes[preflight.OpReserva].Estado != preflight.EstadoLiberada {
 		return fmt.Errorf("preflight no 'depois' não liberou reserva_capacidade: %+v", preDec.Operacoes[preflight.OpReserva])
 	}
-	// S5 (R5): não basta a ferramenta `herdr` existir — o snapshot real do Herdr precisa ter
-	// sido lido sem erro (`herdr_indisponivel`, `herdr_snapshot_invalido`, `herdr_incompativel`)
-	// e com evidência efetiva de panes no snapshot (>= 2).
+	// S5 (R5/R6): exigir leitura efetiva do snapshot Herdr sem erro e com contagem coerente com
+	// o snapshot efetivamente servido ao pré-voo.
 	temSnapshotHerdrValido := false
 	for _, it := range preDec.Itens {
 		if it.Codigo == "herdr_indisponivel" || it.Codigo == "herdr_snapshot_invalido" || it.Codigo == "herdr_incompativel" {
@@ -159,7 +269,7 @@ func validarEquivalenciaMedicaoC9(baseOrigem string, baseAPI int, baseCommit str
 			return fmt.Errorf("preflight no 'depois' falhou leitura do Herdr (%s): condição desigual frente à base", it.Codigo)
 		}
 		if it.Nome == "alvo_envio" && it.Observado != nil {
-			if n, ok := it.Observado["panes_no_snapshot"].(float64); ok && n >= 2 {
+			if n, ok := it.Observado["panes_no_snapshot"].(float64); ok && int(n) == panesServidosDepois && int(n) >= len(alvosEsperados) {
 				temSnapshotHerdrValido = true
 			}
 		}
@@ -170,21 +280,22 @@ func validarEquivalenciaMedicaoC9(baseOrigem string, baseAPI int, baseCommit str
 		}
 	}
 	if !temSnapshotHerdrValido {
-		return fmt.Errorf("preflight no 'depois' sem evidência efetiva de snapshot Herdr válido (panes_no_snapshot >= 2)")
+		return fmt.Errorf("preflight no 'depois' sem evidência efetiva de snapshot Herdr coerente com os %d panes servidos", panesServidosDepois)
 	}
 	return nil
 }
 
-// TestQANegativoC9 comprova que retirar qualquer chamada, fato, pane, saída Herdr, versão/commit da base,
-// substituir por `{}`/`{"us":null}`/`{"coordenadores":null}` ou falhar snapshot Herdr no preflight
-// invalida a equivalência antes de computar qualquer percentual (S5).
+// TestQANegativoC9 comprova que retirar qualquer chamada, fato, alvo (coordenador ou worker),
+// substituir IDs conservando a quantidade, cache desatualizado, snapshot Herdr ausente/inválido,
+// versão/commit da base ou saídas nulas invalida a equivalência antes de computar qualquer percentual (S5).
 func TestQANegativoC9(t *testing.T) {
 	ctxValido, _ := json.Marshal(central.ContextoOnda{
 		Versao: central.VersaoContexto,
-		Onda:   central.OndaContexto{AutorizacaoAte: "mr-pronta", CoordenadorPane: ptrStr("Assistente/coord (wA:p1)")},
+		Onda:   central.OndaContexto{AutorizacaoAte: "mr-pronta", CoordenadorPane: ptrStr("Assistente/coord-medicao (wA:p1)")},
 		US: []central.USContexto{
 			{
 				Chave:      "orq/901",
+				Agente:     central.AgenteContexto{PaneID: ptrStr("wA:p9C")},
 				Pendencias: central.PendenciasContexto{Abertas: 1},
 				Reservas:   central.ReservasUSContexto{Agente: &central.ReservaResumo{ID: 1}},
 				Atividade:  central.AtividadeContexto{Confirmada: true},
@@ -192,12 +303,15 @@ func TestQANegativoC9(t *testing.T) {
 			{Chave: "orq/902"},
 		},
 	})
+	snapValido := `{"result":{"snapshot":{"panes":[{"pane_id":"wA:p1","workspace_id":"wA","name":"coord-medicao","agent":"codex","agent_status":"idle"},{"pane_id":"wA:p9C","workspace_id":"wA","name":"tg-901_executor","agent":"agy","agent_status":"working"},{"pane_id":"w2:p1","workspace_id":"w2","name":"worker-1","agent":"claude","agent_status":"idle"}],"agents":[{"pane_id":"wA:p1","workspace_id":"wA","name":"coord-medicao","agent":"codex","agent_status":"idle"},{"pane_id":"wA:p9C","workspace_id":"wA","name":"tg-901_executor","agent":"agy","agent_status":"working"}]}}}`
+	// Ordem permutada dos arrays panes/agents (controle positivo de independência de ordem).
+	snapPermutado := `{"result":{"snapshot":{"panes":[{"pane_id":"w2:p1","workspace_id":"w2","name":"worker-1","agent":"claude","agent_status":"idle"},{"pane_id":"wA:p9C","workspace_id":"wA","name":"tg-901_executor","agent":"agy","agent_status":"working"},{"pane_id":"wA:p1","workspace_id":"wA","name":"coord-medicao","agent":"codex","agent_status":"idle"}],"agents":[{"pane_id":"wA:p9C","workspace_id":"wA","name":"tg-901_executor","agent":"agy","agent_status":"working"},{"pane_id":"wA:p1","workspace_id":"wA","name":"coord-medicao","agent":"codex","agent_status":"idle"}]}}}`
 	preValido, _ := json.Marshal(preflight.Relatorio{
 		Versao:    preflight.VersaoPreflight,
 		Operacoes: map[string]preflight.EstadoOperacaoResumo{preflight.OpReserva: {Estado: preflight.EstadoLiberada}},
 		Itens: []preflight.Item{
 			{Categoria: "ferramentas", Nome: "herdr", Estado: "ok"},
-			{Categoria: "identidade", Nome: "alvo_envio", Estado: "nao_verificado", Observado: map[string]any{"panes_no_snapshot": 20}},
+			{Categoria: "identidade", Nome: "alvo_envio", Estado: "nao_verificado", Observado: map[string]any{"panes_no_snapshot": 3}},
 		},
 	})
 	antesBase := []capturaMedicao{
@@ -206,48 +320,74 @@ func TestQANegativoC9(t *testing.T) {
 		{Comando: "orq pend list", Stdout: `[{"chave":"orq/901#P1"}]`, ExitCode: 0},
 		{Comando: "orq reserva listar", Stdout: `[{"estado": "ativa"}]`, ExitCode: 0},
 		{Comando: "orq snapshot", Stdout: `{"versao":1,"coordenadores":[{"nome":"coord"}]}`, ExitCode: 0},
-		{Comando: "herdr api snapshot", Stdout: `{"result":{"snapshot":{"panes":[{"pane_id":"wA:p1"},{"pane_id":"wA:p9C"}]}}}`, ExitCode: 0},
+		{Comando: "herdr api snapshot", Stdout: snapValido, ExitCode: 0},
 	}
 	depoisBase := []capturaMedicao{
 		{Comando: "orq onda contexto", Stdout: string(ctxValido), ExitCode: 0},
 		{Comando: "orq despacho preflight", Stdout: string(preValido), ExitCode: 0},
 	}
-	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, "3e3c44b64a1025f3879fb9ee3db88e8bed235761", antesBase, depoisBase); err != nil {
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, "3e3c44b64a1025f3879fb9ee3db88e8bed235761", antesBase, depoisBase, snapValido); err != nil {
 		t.Fatalf("controle positivo de equivalência falhou: %v", err)
 	}
+	// Controle positivo com ordem permutada nos arrays panes e agents.
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, "3e3c44b64a1025f3879fb9ee3db88e8bed235761", antesBase, depoisBase, snapPermutado); err != nil {
+		t.Fatalf("controle positivo com ordem permutada falhou: %v", err)
+	}
 	// 1. Sem base real, API != 15 ou commit divergente de 3e3c44b6.
-	if err := validarEquivalenciaMedicaoC9("", 15, "", antesBase, depoisBase); err == nil {
+	if err := validarEquivalenciaMedicaoC9("", 15, "", antesBase, depoisBase, snapValido); err == nil {
 		t.Fatalf("deveria rejeitar base ausente")
 	}
-	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v17", api.Versao, "", antesBase, depoisBase); err == nil {
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v17", api.Versao, "", antesBase, depoisBase, snapValido); err == nil {
 		t.Fatalf("deveria rejeitar binário base com API %d != 15", api.Versao)
 	}
-	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15-outro", 15, "deadbeef", antesBase, depoisBase); err == nil {
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15-outro", 15, "deadbeef", antesBase, depoisBase, snapValido); err == nil {
 		t.Fatalf("deveria rejeitar commit divergente de 3e3c44b6")
 	}
 	// 2. Retirar onda proxima e snapshot + esvaziar Herdr.
 	antesTrunc := []capturaMedicao{antesBase[0], antesBase[2], antesBase[3], {Comando: "herdr api snapshot", Stdout: ""}}
-	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, "", antesTrunc, depoisBase); err == nil {
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, "", antesTrunc, depoisBase, snapValido); err == nil {
 		t.Fatalf("deveria rejeitar remoção de onda proxima/snapshot e Herdr vazio")
 	}
-	// 3. Substituir onda proxima por `{"us":null}` e snapshot por `{"coordenadores":null}` (contraprova R4!).
+	// 3. Substituir onda proxima por `{"us":null}` e snapshot por `{"coordenadores":null}`.
 	antesNull := append([]capturaMedicao(nil), antesBase...)
 	antesNull[1].Stdout = `{"us":null}`
-	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, "", antesNull, depoisBase); err == nil {
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, "", antesNull, depoisBase, snapValido); err == nil {
 		t.Fatalf("deveria rejeitar onda proxima com {\"us\":null} sem motivo+bloqueadas")
 	}
 	antesSnapNull := append([]capturaMedicao(nil), antesBase...)
 	antesSnapNull[4].Stdout = `{"versao":1,"coordenadores":null}`
-	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, "", antesSnapNull, depoisBase); err == nil {
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, "", antesSnapNull, depoisBase, snapValido); err == nil {
 		t.Fatalf("deveria rejeitar snapshot com coordenadores:null")
 	}
-	// 4. Remover pane alvo wA:p9C do Herdr.
+	// 4. Perda do worker wA:p9C na base ou no candidato (sonda one.go R5: cache ainda confirma, fonte perde wA:p9C!).
+	snapSemWorker := `{"result":{"snapshot":{"panes":[{"pane_id":"wA:p1","workspace_id":"wA","name":"coord-medicao","agent":"codex","agent_status":"idle"},{"pane_id":"w2:p1","workspace_id":"w2","name":"worker-1","agent":"claude","agent_status":"idle"}],"agents":[{"pane_id":"wA:p1","workspace_id":"wA","name":"coord-medicao","agent":"codex","agent_status":"idle"}]}}}`
 	antesSemPane := append([]capturaMedicao(nil), antesBase...)
-	antesSemPane[5].Stdout = `{"result":{"snapshot":{"panes":[{"pane_id":"wA:p1"}]}}}`
-	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, "", antesSemPane, depoisBase); err == nil {
-		t.Fatalf("deveria rejeitar ausência de pane alvo wA:p9C no Herdr")
+	antesSemPane[5].Stdout = snapSemWorker
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, "", antesSemPane, depoisBase, snapValido); err == nil || !strings.Contains(err.Error(), "wA:p9C") {
+		t.Fatalf("deveria rejeitar ausência de wA:p9C na base mencionando wA:p9C, veio: %v", err)
 	}
-	// 5. Preflight com herdr ok na ferramenta MAS herdr_snapshot_invalido (contraprova hf.log R4!).
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, "", antesBase, depoisBase, snapSemWorker); err == nil || !strings.Contains(err.Error(), "wA:p9C") {
+		t.Fatalf("S5 R6 (one.go): deveria rejeitar perda de wA:p9C no candidato mencionando wA:p9C, veio: %v", err)
+	}
+	// 5. Substituição dos dois IDs conservando a mesma quantidade de panes (sonda missing.go R5!).
+	snapIDsTrocados := strings.NewReplacer("wA:p9C", "wA:p99", `"wA:p1"`, `"wA:p7"`).Replace(snapValido)
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, "", antesBase, depoisBase, snapIDsTrocados); err == nil || !strings.Contains(err.Error(), "wA:p1") {
+		t.Fatalf("S5 R6 (missing.go): deveria rejeitar troca de IDs mantendo total, veio: %v", err)
+	}
+	// 6. Cache desatualizado: mesmo pane_id wA:p9C, mas agente trocado ou status offline ou workspace divergente.
+	snapWorkerOffline := strings.ReplaceAll(snapValido, `"agent_status":"working"`, `"agent_status":"offline"`)
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, "", antesBase, depoisBase, snapWorkerOffline); err == nil || !strings.Contains(err.Error(), "status vivo") {
+		t.Fatalf("S5 R6: deveria rejeitar worker offline no snapshot servido ao candidato, veio: %v", err)
+	}
+	snapWorkerOutroAgente := strings.ReplaceAll(snapValido, `"tg-901_executor"`, `"tg-999_outro"`)
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, "", antesBase, depoisBase, snapWorkerOutroAgente); err == nil || !strings.Contains(err.Error(), "tg-901_executor") {
+		t.Fatalf("S5 R6: deveria rejeitar troca de nome do agente no mesmo pane_id, veio: %v", err)
+	}
+	// 7. Fonte Herdr do candidato ausente (chamada faltou — nunca suprir com captura anterior).
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, "", antesBase, depoisBase, ""); err == nil || !strings.Contains(err.Error(), "ausente") {
+		t.Fatalf("S5 R6: deveria rejeitar ausência de captura Herdr do candidato, veio: %v", err)
+	}
+	// 8. Preflight com herdr ok na ferramenta MAS herdr_snapshot_invalido (contraprova hf.log R4).
 	preSnapInv, _ := json.Marshal(preflight.Relatorio{
 		Versao:    preflight.VersaoPreflight,
 		Operacoes: map[string]preflight.EstadoOperacaoResumo{preflight.OpReserva: {Estado: preflight.EstadoLiberada}},
@@ -256,16 +396,16 @@ func TestQANegativoC9(t *testing.T) {
 			{Categoria: "identidade", Nome: "herdr_snapshot", Estado: "erro", Codigo: "herdr_snapshot_invalido", Origem: "herdr_leitura"},
 		},
 	})
-	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, "", antesBase, []capturaMedicao{depoisBase[0], {Comando: "orq despacho preflight", Stdout: string(preSnapInv), ExitCode: 0}}); err == nil {
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, "", antesBase, []capturaMedicao{depoisBase[0], {Comando: "orq despacho preflight", Stdout: string(preSnapInv), ExitCode: 0}}, snapValido); err == nil {
 		t.Fatalf("deveria rejeitar preflight com herdr_snapshot_invalido mesmo com ferramenta herdr ok")
 	}
-	// 6. Preflight sem evidência de snapshot Herdr.
+	// 9. Preflight sem evidência de snapshot Herdr.
 	preSemSnap, _ := json.Marshal(preflight.Relatorio{
 		Versao:    preflight.VersaoPreflight,
 		Operacoes: map[string]preflight.EstadoOperacaoResumo{preflight.OpReserva: {Estado: preflight.EstadoLiberada}},
 		Itens:     []preflight.Item{{Categoria: "ferramentas", Nome: "herdr", Estado: "ok"}},
 	})
-	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, "", antesBase, []capturaMedicao{depoisBase[0], {Comando: "orq despacho preflight", Stdout: string(preSemSnap), ExitCode: 0}}); err == nil {
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, "", antesBase, []capturaMedicao{depoisBase[0], {Comando: "orq despacho preflight", Stdout: string(preSemSnap), ExitCode: 0}}, snapValido); err == nil {
 		t.Fatalf("deveria rejeitar preflight sem evidência de leitura de snapshot Herdr")
 	}
 }
@@ -368,9 +508,12 @@ func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
 		},
 	})
 	snapFile := filepath.Join(tmp, "herdr_snapshot.json")
+	herdrCaptureFile := filepath.Join(tmp, "herdr_last_served.json")
 	_ = os.WriteFile(snapFile, herdrSnapBytes, 0o600)
 	herdrBin := filepath.Join(tmp, "herdr")
-	_ = os.WriteFile(herdrBin, []byte("#!/bin/sh\ncase \"$1 $2\" in\n  \"--version \"*) echo \"herdr 0.9.3\" ;;\n  \"api snapshot\") cat \""+snapFile+"\" ;;\n  *) exit 99 ;;\nesac\n"), 0o755)
+	// O Herdr falso grava em herdrCaptureFile uma cópia byte-a-byte exata do snapshot efetivamente
+	// servido naquela invocação (via tee), sem acrescentar chamadas do coordenador nem alterar stdout.
+	_ = os.WriteFile(herdrBin, []byte("#!/bin/sh\ncase \"$1 $2\" in\n  \"--version \"*) echo \"herdr 0.9.3\" ;;\n  \"api snapshot\") cat \""+snapFile+"\" | tee \""+herdrCaptureFile+"\" ;;\n  *) exit 99 ;;\nesac\n"), 0o755)
 
 	criarOndaEquivalente := func(nome string, chaveRes string, abrirPend bool, forcarCiclo bool, ciclo int) (central.Onda, central.Reserva) {
 		t.Helper()
@@ -586,13 +729,17 @@ func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
 	if err := st.GravarCache(ctxAna, central.FonteHerdr, "", central.SessaoHerdr{Panes: panesCache, Workspaces: wssCache}, nil); err != nil {
 		t.Fatal(err)
 	}
+	// Remove qualquer captura auxiliar anterior antes do candidato para impedir reuso caso a consulta falte!
+	_ = os.Remove(herdrCaptureFile)
 	saidasDepois := []capturaMedicao{
 		rodarCandidato("orq onda contexto", "onda", "contexto", fmt.Sprint(ondaDepois.ID), "--output", "json"),
 		rodarCandidato("orq despacho preflight", "despacho", "preflight", "--operacao", "reserva_capacidade", "--onda", fmt.Sprint(ondaDepois.ID), "--ttl", "5m", "--output", "json"),
 	}
+	herdrServidoDepoisBytes, _ := os.ReadFile(herdrCaptureFile)
+	herdrServidoDepois := string(herdrServidoDepoisBytes)
 
-	// Valida equivalência estrita dos fatos e versão/commit v15 real ANTES de importar/calcular qualquer percentual (S5)!
-	if err := validarEquivalenciaMedicaoC9(binBase, baseInfo.API, baseInfo.Commit, saidasAntes, saidasDepois); err != nil {
+	// Valida equivalência estrita dos fatos, dos dois alvos reais no Herdr servido a cada lado e da base v15 ANTES de importar/calcular (S5)!
+	if err := validarEquivalenciaMedicaoC9(binBase, baseInfo.API, baseInfo.Commit, saidasAntes, saidasDepois, herdrServidoDepois); err != nil {
 		t.Fatalf("S5 equivalência falhou: %v", err)
 	}
 	if strings.TrimSpace(orqMedicaoSaidaDir) != "" {
@@ -606,6 +753,7 @@ func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
 		}
 		salvarCapturas("capturas-antes", saidasAntes)
 		salvarCapturas("capturas-depois", saidasDepois)
+		_ = os.WriteFile(filepath.Join(saidaDir, "capturas-depois", "herdr_snapshot_servido_aux.json"), []byte(herdrServidoDepois), 0o600)
 		provBytes, _ := json.MarshalIndent(map[string]any{
 			"base_bin":                   binBase,
 			"base_sha256":                baseSHA256,
@@ -667,7 +815,7 @@ func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
 		bytesDepois += s.Bytes
 		charsDepois += s.Chars
 	}
-	t.Logf("MEDIÇÃO C9 R5 [base_real=%s(api=%d,commit=%s,sha256=%s), candidato_api=%d, us=2(orq/901,orq/902), panes_alvo=2/%d, canal=stdout, herdr=real, qualidade=simulada_fixture] recorte_equivalente=true | chars antes=%d (bytes=%d) depois=%d (bytes=%d) variacao_store=%.2f%% reducao=%.2f%% | chamadas antes=%d depois=%d variacao_store=%.2f%% reducao=%.2f%% | tokens=indisponiveis(status=%s,cobertura=%.0f%%)",
+	t.Logf("MEDIÇÃO C9 R6 [base_real=%s(api=%d,commit=%s,sha256=%s), candidato_api=%d, us=2(orq/901,orq/902), panes_alvo=2/%d, canal=stdout, herdr=real, qualidade=simulada_fixture] recorte_equivalente=true | chars antes=%d (bytes=%d) depois=%d (bytes=%d) variacao_store=%.2f%% reducao=%.2f%% | chamadas antes=%d depois=%d variacao_store=%.2f%% reducao=%.2f%% | tokens=indisponiveis(status=%s,cobertura=%.0f%%)",
 		binBase, baseInfo.API, baseInfo.Commit, baseSHA256[:12], api.Versao, len(panesArr), charsAntes, bytesAntes, charsDepois, bytesDepois, *charsVar, -*charsVar,
 		len(saidasAntes), len(saidasDepois), *chamadasVar, -*chamadasVar, tokStatus, envCmp.Atual.Resumo.Tokens.CoberturaTokensPct)
 
