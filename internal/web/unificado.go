@@ -65,7 +65,7 @@ func (s *Servidor) rotasAPI(mux *http.ServeMux) {
 		}
 		responderJSON(w, status, map[string]bool{"ok": status == http.StatusOK})
 	})
-	mux.HandleFunc("GET "+api.RotaVersao, func(w http.ResponseWriter, r *http.Request) {
+	responderVersao := func(w http.ResponseWriter, r *http.Request) {
 		banco, err := s.St.Versoes(r.Context())
 		if err != nil {
 			s.falhaAPI(w, err)
@@ -81,6 +81,11 @@ func (s *Servidor) rotasAPI(mux *http.ServeMux) {
 			Schema:        central.Schema(),
 			Banco:         banco,
 		})
+	}
+	mux.HandleFunc("GET "+api.RotaVersao, responderVersao)
+	mux.HandleFunc("GET "+api.RotaPreflightVersao, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(api.CabecalhoPreflightLeitura, "1")
+		responderVersao(w, r)
 	})
 	mux.HandleFunc("GET /api/v1/snapshot", func(w http.ResponseWriter, r *http.Request) {
 		snap, err := s.fonte().Snapshot(r.Context(), false)

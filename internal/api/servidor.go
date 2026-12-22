@@ -29,9 +29,10 @@ type Servidor struct {
 // intervaloAcoes é a cadência com que uma espera aberta olha o diário.
 const intervaloAcoes = 300 * time.Millisecond
 
-// Rotas registra a API de escrita e o canal do daemon.
+// Rotas registra a API de escrita, o canal do daemon e a rota exclusiva somente leitura do pré-voo.
 func (s *Servidor) Rotas(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+RotaRPC+"{metodo}", s.rpc)
+	mux.HandleFunc("POST "+RotaPreflightRPC+"{metodo}", s.rpcPreflight)
 	mux.HandleFunc("POST "+RotaAcoes, s.acoes)
 }
 
@@ -100,13 +101,36 @@ func (s *Servidor) anotarAPIDesatualizada(r *http.Request) {
 }
 
 func (s *Servidor) rpc(w http.ResponseWriter, r *http.Request) {
-	s.anotarAPIDesatualizada(r)
+	s.executarRPC(w, r, false)
+}
+
+// rpcPreflight atende exclusivamente métodos somente leitura da lista fechada PermitePreflight,
+// sem registrar diagnóstico de API nem em sucesso nem em recusa (C4).
+func (s *Servidor) rpcPreflight(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set(CabecalhoPreflightLeitura, "1")
+	s.executarRPC(w, r, true)
+}
+
+func (s *Servidor) executarRPC(w http.ResponseWriter, r *http.Request, preflight bool) {
+	if !preflight {
+		s.anotarAPIDesatualizada(r)
+	}
 	if !ConferirVersao(w, r) {
 		return
 	}
 	versaoCliente, _ := VersaoNegociada(r)
 	nome := r.PathValue("metodo")
-	if !Atende(nome) {
+	if preflight {
+		if !PermitePreflight(nome) {
+			EscreverErro(w, http.StatusForbidden, &output.Error{
+				Code:     "operacao_nao_permitida_em_leitura",
+				Cause:    fmt.Sprintf("o método %s não é permitido na rota somente leitura do pré-voo", strconv.Quote(nome)),
+				Recovery: "use apenas consultas de leitura no pré-voo",
+				Exit:     output.ExitConflict,
+			})
+			return
+		}
+	} else if !Atende(nome) {
 		EscreverErro(w, http.StatusNotFound, servidorDesatualizado("este servidor não tem o método "+strconv.Quote(nome)))
 		return
 	}
@@ -159,7 +183,7 @@ func (s *Servidor) rpc(w http.ResponseWriter, r *http.Request) {
 		}
 		out = out[:n-1]
 	}
-	if s.St != nil && ComponenteDaRequisicao(r) == central.ComponenteCLI {
+	if !preflight && s.St != nil && ComponenteDaRequisicao(r) == central.ComponenteCLI {
 		_ = s.St.RegistrarDiagnosticoAPI(ctx, central.ComponenteCLI, central.DiagnosticoCompativel, versaoCliente, Versao)
 	}
 	res := make([]any, len(out))

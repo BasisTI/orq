@@ -51,6 +51,38 @@ func Maquina(env func(string) string) (central.MaquinaLocal, error) {
 	return central.MaquinaLocal{Chave: chave, Hostname: host}, nil
 }
 
+// MaquinaSomenteLeitura lê a chave da máquina de maquina.id quando ela já existe, sem criar
+// diretório nem arquivo. Quando maquina.id não existe, devolve ok=false sem erro.
+func MaquinaSomenteLeitura(env func(string) string) (central.MaquinaLocal, bool, error) {
+	dir, err := central.DirPadrao(env)
+	if err != nil {
+		return central.MaquinaLocal{}, false, err
+	}
+	caminho := filepath.Join(dir, ArquivoMaquina)
+	b, err := os.ReadFile(caminho)
+	if errors.Is(err, fs.ErrNotExist) {
+		return central.MaquinaLocal{}, false, nil
+	}
+	if err != nil {
+		return central.MaquinaLocal{}, false, &output.Error{
+			Code: "estado_indisponivel", Cause: "não li " + caminho + ": " + err.Error(),
+			Recovery: "confira as permissões de " + caminho, Exit: output.ExitUnexpected,
+		}
+	}
+	chave, ok := chaveDe(b)
+	if !ok {
+		return central.MaquinaLocal{}, false, &output.Error{
+			Code: "estado_indisponivel", Cause: caminho + " não traz uma chave de máquina",
+			Recovery: "confira o diretório de estado (ORQ_STATE_DIR)", Exit: output.ExitUnexpected,
+		}
+	}
+	host, err := os.Hostname()
+	if err != nil {
+		host = ""
+	}
+	return central.MaquinaLocal{Chave: chave, Hostname: host}, true, nil
+}
+
 func chaveDe(b []byte) (string, bool) {
 	chave := strings.TrimSpace(string(b))
 	x, err := hex.DecodeString(chave)
