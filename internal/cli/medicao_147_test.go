@@ -38,12 +38,25 @@ type capturaMedicao struct {
 	ExitCode int    `json:"exit_code"`
 }
 
+// validarVersaoBaseC9 garante que o binário da base C9 histórica (#146, 3e3c44b6) fala
+// exatamente API v15 (rejeitando substituição acidental por binário v16/v17 candidato).
+func validarVersaoBaseC9(apiVersao int) error {
+	if apiVersao != 15 {
+		return fmt.Errorf("binário base C9 inválido: reportou API v%d, esperava API v15 (base histórica 3e3c44b6)", apiVersao)
+	}
+	return nil
+}
+
 // validarEquivalenciaMedicaoC9 garante que base e candidato capturaram exatamente os mesmos
 // fatos operacionais, ambos os panes alvo, fonte Herdr válida e base v15 verdadeira (S5).
-// Qualquer omissão de chamada, fato, pane, saída Herdr ou base invalida a comparação.
-func validarEquivalenciaMedicaoC9(baseOrigem string, antes, depois []capturaMedicao) error {
+// Qualquer omissão de chamada, fato, pane, saída vazia `{}`, preflight sem Herdr ou base inválida
+// invalida a comparação.
+func validarEquivalenciaMedicaoC9(baseOrigem string, baseAPI int, antes, depois []capturaMedicao) error {
 	if strings.TrimSpace(baseOrigem) == "" {
 		return fmt.Errorf("base real ausente: não é permitido substituir base pelo candidato")
+	}
+	if err := validarVersaoBaseC9(baseAPI); err != nil {
+		return err
 	}
 	porCmd := func(xs []capturaMedicao) map[string]capturaMedicao {
 		m := map[string]capturaMedicao{}
@@ -59,7 +72,23 @@ func validarEquivalenciaMedicaoC9(baseOrigem string, antes, depois []capturaMedi
 			return fmt.Errorf("chamada obrigatória ausente ou vazia no 'antes': %s", req)
 		}
 	}
-	// Fatos obrigatórios no 'antes': autorização, duas US, pendência, reserva e dois panes no Herdr.
+	// Fatos obrigatórios no 'antes': nunca aceitar posições vazias `{}` em `onda proxima` ou `snapshot`.
+	var proxDec map[string]any
+	if err := json.Unmarshal([]byte(mA["orq onda proxima"].Stdout), &proxDec); err != nil || len(proxDec) == 0 {
+		return fmt.Errorf("saída de 'orq onda proxima' vazia ou inválida")
+	}
+	if _, temUS := proxDec["us"]; !temUS {
+		if _, temMot := proxDec["motivo"]; !temMot {
+			return fmt.Errorf("saída de 'orq onda proxima' sem fato operacional ('us' ou 'motivo')")
+		}
+	}
+	var snapDec map[string]any
+	if err := json.Unmarshal([]byte(mA["orq snapshot"].Stdout), &snapDec); err != nil || len(snapDec) == 0 {
+		return fmt.Errorf("saída de 'orq snapshot' vazia ou inválida")
+	}
+	if _, temCoords := snapDec["coordenadores"]; !temCoords {
+		return fmt.Errorf("saída de 'orq snapshot' sem campo 'coordenadores'")
+	}
 	if !strings.Contains(mA["orq onda ver"].Stdout, `"autorizacao_ate": "mr-pronta"`) ||
 		!strings.Contains(mA["orq onda ver"].Stdout, `"orq/901"`) ||
 		!strings.Contains(mA["orq onda ver"].Stdout, `"orq/902"`) {
@@ -101,16 +130,24 @@ func validarEquivalenciaMedicaoC9(baseOrigem string, antes, depois []capturaMedi
 	if preDec.Operacoes[preflight.OpReserva].Estado != preflight.EstadoLiberada {
 		return fmt.Errorf("preflight no 'depois' não liberou reserva_capacidade: %+v", preDec.Operacoes[preflight.OpReserva])
 	}
+	temHerdrOK := false
 	for _, it := range preDec.Itens {
 		if it.Codigo == "herdr_indisponivel" {
 			return fmt.Errorf("preflight no 'depois' reportou herdr_indisponivel (condição desigual frente à base)")
 		}
+		if (it.Nome == "herdr" && it.Estado == "ok") || (it.Categoria == "identidade" && it.Origem == "herdr_leitura") || (it.Nome == "alvo_envio" && it.Observado != nil) {
+			temHerdrOK = true
+		}
+	}
+	if !temHerdrOK {
+		return fmt.Errorf("preflight no 'depois' sem itens Herdr/identidade efetivos (condição desigual frente à base)")
 	}
 	return nil
 }
 
-// TestQANegativoC9 comprova que retirar qualquer chamada, fato, pane, saída Herdr ou base
-// invalida a equivalência antes de computar qualquer percentual (S5).
+// TestQANegativoC9 comprova que retirar qualquer chamada, fato, pane, saída Herdr, versão da base,
+// substituir por `{}` ou omitir itens Herdr no preflight invalida a equivalência antes de computar
+// qualquer percentual (S5).
 func TestQANegativoC9(t *testing.T) {
 	ctxValido, _ := json.Marshal(central.ContextoOnda{
 		Versao: central.VersaoContexto,
@@ -128,46 +165,63 @@ func TestQANegativoC9(t *testing.T) {
 	preValido, _ := json.Marshal(preflight.Relatorio{
 		Versao:    preflight.VersaoPreflight,
 		Operacoes: map[string]preflight.EstadoOperacaoResumo{preflight.OpReserva: {Estado: preflight.EstadoLiberada}},
+		Itens:     []preflight.Item{{Categoria: "ferramentas", Nome: "herdr", Estado: "ok"}},
 	})
 	antesBase := []capturaMedicao{
 		{Comando: "orq onda ver", Stdout: `{"autorizacao_ate": "mr-pronta", "us": ["orq/901","orq/902"]}`, ExitCode: 0},
 		{Comando: "orq onda proxima", Stdout: `{"us": "orq/901"}`, ExitCode: 0},
 		{Comando: "orq pend list", Stdout: `[{"chave":"orq/901#P1"}]`, ExitCode: 0},
 		{Comando: "orq reserva listar", Stdout: `[{"estado": "ativa"}]`, ExitCode: 0},
-		{Comando: "orq snapshot", Stdout: `{"versao":1}`, ExitCode: 0},
+		{Comando: "orq snapshot", Stdout: `{"versao":1,"coordenadores":[{"nome":"coord"}]}`, ExitCode: 0},
 		{Comando: "herdr api snapshot", Stdout: `{"result":{"snapshot":{"panes":[{"pane_id":"wA:p1"},{"pane_id":"wA:p9C"}]}}}`, ExitCode: 0},
 	}
 	depoisBase := []capturaMedicao{
 		{Comando: "orq onda contexto", Stdout: string(ctxValido), ExitCode: 0},
 		{Comando: "orq despacho preflight", Stdout: string(preValido), ExitCode: 0},
 	}
-	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", antesBase, depoisBase); err != nil {
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, antesBase, depoisBase); err != nil {
 		t.Fatalf("controle positivo de equivalência falhou: %v", err)
 	}
-	// 1. Sem base real.
-	if err := validarEquivalenciaMedicaoC9("", antesBase, depoisBase); err == nil {
+	// 1. Sem base real ou binário base com API != 15 (ex.: candidato API 16/17).
+	if err := validarEquivalenciaMedicaoC9("", 15, antesBase, depoisBase); err == nil {
 		t.Fatalf("deveria rejeitar base ausente")
+	}
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v17", api.Versao, antesBase, depoisBase); err == nil {
+		t.Fatalf("deveria rejeitar binário base com API %d != 15", api.Versao)
 	}
 	// 2. Retirar onda proxima e snapshot + esvaziar Herdr (reprodução de TestQANegativoC9 da R2).
 	antesTrunc := []capturaMedicao{antesBase[0], antesBase[2], antesBase[3], {Comando: "herdr api snapshot", Stdout: ""}}
-	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", antesTrunc, depoisBase); err == nil {
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, antesTrunc, depoisBase); err == nil {
 		t.Fatalf("deveria rejeitar remoção de onda proxima/snapshot e Herdr vazio")
 	}
-	// 3. Remover pane alvo wA:p9C do Herdr.
+	// 3. Substituir onda proxima e snapshot por `{}` (2 chars, contraprova R3).
+	antesVazio := append([]capturaMedicao(nil), antesBase...)
+	antesVazio[1].Stdout = "{}"
+	antesVazio[4].Stdout = "{}"
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, antesVazio, depoisBase); err == nil {
+		t.Fatalf("deveria rejeitar substituição de onda proxima/snapshot por {}")
+	}
+	// 4. Remover pane alvo wA:p9C do Herdr.
 	antesSemPane := append([]capturaMedicao(nil), antesBase...)
 	antesSemPane[5].Stdout = `{"result":{"snapshot":{"panes":[{"pane_id":"wA:p1"}]}}}`
-	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", antesSemPane, depoisBase); err == nil {
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, antesSemPane, depoisBase); err == nil {
 		t.Fatalf("deveria rejeitar ausência de pane alvo wA:p9C no Herdr")
 	}
-	// 4. Preflight com herdr_indisponivel.
+	// 5. Preflight com herdr_indisponivel ou sem itens Herdr (contraprova R3).
 	preIndisp, _ := json.Marshal(preflight.Relatorio{
 		Versao:    preflight.VersaoPreflight,
 		Operacoes: map[string]preflight.EstadoOperacaoResumo{preflight.OpReserva: {Estado: preflight.EstadoLiberada}},
 		Itens:     []preflight.Item{{Codigo: "herdr_indisponivel"}},
 	})
-	depoisIndisp := []capturaMedicao{depoisBase[0], {Comando: "orq despacho preflight", Stdout: string(preIndisp), ExitCode: 0}}
-	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", antesBase, depoisIndisp); err == nil {
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, antesBase, []capturaMedicao{depoisBase[0], {Comando: "orq despacho preflight", Stdout: string(preIndisp), ExitCode: 0}}); err == nil {
 		t.Fatalf("deveria rejeitar herdr_indisponivel no preflight")
+	}
+	preSemHerdr, _ := json.Marshal(preflight.Relatorio{
+		Versao:    preflight.VersaoPreflight,
+		Operacoes: map[string]preflight.EstadoOperacaoResumo{preflight.OpReserva: {Estado: preflight.EstadoLiberada}},
+	})
+	if err := validarEquivalenciaMedicaoC9("/tmp/orq-v15", 15, antesBase, []capturaMedicao{depoisBase[0], {Comando: "orq despacho preflight", Stdout: string(preSemHerdr), ExitCode: 0}}); err == nil {
+		t.Fatalf("deveria rejeitar preflight sem itens Herdr")
 	}
 }
 
@@ -183,6 +237,22 @@ func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
 			t.Fatalf("ORQ_TEST_BIN_V15 obrigatória não definida (nunca substituir base pelo candidato)")
 		}
 		t.Skip("defina ORQ_TEST_BIN_V15 com o binário real da base 3e3c44b6 para executar a medição C9")
+	}
+	// S5: provar a versão/API real do binário base antes de medir (nunca aceitar candidato API 16/17 como base v15!).
+	verOut, errVer := exec.Command(binBase, "--output", "json", "version").CombinedOutput()
+	if errVer != nil {
+		t.Fatalf("S5: não foi possível consultar versão do binário base %s: %v (%s)", binBase, errVer, string(verOut))
+	}
+	var baseInfo struct {
+		API    int    `json:"api"`
+		Commit string `json:"commit"`
+		Schema int    `json:"schema"`
+	}
+	if err := json.Unmarshal(verOut, &baseInfo); err != nil {
+		t.Fatalf("S5: saída version do binário base inválida: %v (%s)", err, string(verOut))
+	}
+	if err := validarVersaoBaseC9(baseInfo.API); err != nil {
+		t.Fatalf("S5: %v (saída=%s)", err, string(verOut))
 	}
 
 	ctx := context.Background()
@@ -470,9 +540,32 @@ func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
 		rodarCandidato("orq despacho preflight", "despacho", "preflight", "--operacao", "reserva_capacidade", "--onda", fmt.Sprint(ondaDepois.ID), "--ttl", "5m", "--output", "json"),
 	}
 
-	// Valida equivalência estrita dos fatos ANTES de importar/calcular qualquer percentual (S5)!
-	if err := validarEquivalenciaMedicaoC9(binBase, saidasAntes, saidasDepois); err != nil {
+	// Valida equivalência estrita dos fatos e versão v15 real ANTES de importar/calcular qualquer percentual (S5)!
+	if err := validarEquivalenciaMedicaoC9(binBase, baseInfo.API, saidasAntes, saidasDepois); err != nil {
 		t.Fatalf("S5 equivalência falhou: %v", err)
+	}
+	if strings.TrimSpace(orqMedicaoSaidaDir) != "" {
+		salvarCapturas := func(sub string, xs []capturaMedicao) {
+			dirCap := filepath.Join(saidaDir, sub)
+			_ = os.MkdirAll(dirCap, 0o755)
+			for i, c := range xs {
+				slug := strings.NewReplacer(" ", "_", "/", "_").Replace(c.Comando)
+				_ = os.WriteFile(filepath.Join(dirCap, fmt.Sprintf("%02d_%s.json", i+1, slug)), []byte(c.Stdout), 0o600)
+			}
+		}
+		salvarCapturas("capturas-antes", saidasAntes)
+		salvarCapturas("capturas-depois", saidasDepois)
+		provBytes, _ := json.MarshalIndent(map[string]any{
+			"base_bin":                   binBase,
+			"base_api":                   baseInfo.API,
+			"base_commit":                baseInfo.Commit,
+			"candidato_api":              api.Versao,
+			"us_fixture":                 []string{"orq/901", "orq/902"},
+			"panes_alvo":                 []string{"wA:p1", "wA:p9C"},
+			"panes_total_herdr":          len(panesArr),
+			"qualidade_simulada_fixture": true,
+		}, "", "  ")
+		_ = os.WriteFile(filepath.Join(saidaDir, "proveniencia.json"), provBytes, 0o600)
 	}
 
 	jDepois, mDepois := gerarLote("depois", 2, saidasDepois)
@@ -520,8 +613,8 @@ func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
 		bytesDepois += s.Bytes
 		charsDepois += s.Chars
 	}
-	t.Logf("MEDIÇÃO C9 R3 [base_real=%s, canal=stdout, herdr=real, qualidade=simulada_fixture] recorte_equivalente=true | chars antes=%d (bytes=%d) depois=%d (bytes=%d) variacao_store=%.2f%% reducao=%.2f%% | chamadas antes=%d depois=%d variacao_store=%.2f%% reducao=%.2f%% | tokens=indisponiveis(status=%s,cobertura=%.0f%%)",
-		binBase, charsAntes, bytesAntes, charsDepois, bytesDepois, *charsVar, -*charsVar,
+	t.Logf("MEDIÇÃO C9 R4 [base_real=%s(api=%d), candidato_api=%d, us=2(orq/901,orq/902), panes_alvo=2/%d, canal=stdout, herdr=real, qualidade=simulada_fixture] recorte_equivalente=true | chars antes=%d (bytes=%d) depois=%d (bytes=%d) variacao_store=%.2f%% reducao=%.2f%% | chamadas antes=%d depois=%d variacao_store=%.2f%% reducao=%.2f%% | tokens=indisponiveis(status=%s,cobertura=%.0f%%)",
+		binBase, baseInfo.API, api.Versao, len(panesArr), charsAntes, bytesAntes, charsDepois, bytesDepois, *charsVar, -*charsVar,
 		len(saidasAntes), len(saidasDepois), *chamadasVar, -*chamadasVar, tokStatus, envCmp.Atual.Resumo.Tokens.CoberturaTokensPct)
 
 	// Controle negativo na Store contra base histórica pendente.

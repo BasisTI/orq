@@ -141,6 +141,7 @@ type ReservaResumo struct {
 	Worktree       *string `json:"worktree,omitempty"`
 	VenceEm        string  `json:"vence_em"`
 	ExpiradaRetida bool    `json:"expirada_retida"`
+	CriadaEm       string  `json:"-"`
 }
 
 // ReservasUSContexto separa reserva de agente (executor/revisor) de build pesado complementar.
@@ -720,7 +721,7 @@ func carregarCacheUnico(ctx context.Context, q querier, fonte, chave string) (*C
 
 func carregarReservasAtivasOnda(ctx context.Context, q querier, ondaID int64, agora time.Time) (map[string][]ReservaResumo, error) {
 	out := map[string][]ReservaResumo{}
-	rows, err := q.QueryContext(ctx, `SELECT id, projeto, ref, classe, estado, dono, geracao, pane_id, worktree, vence_em
+	rows, err := q.QueryContext(ctx, `SELECT id, projeto, ref, classe, estado, dono, geracao, pane_id, worktree, vence_em, criada_em
 		FROM reserva WHERE onda_id = ? AND estado = ? ORDER BY geracao DESC, id DESC`, ondaID, ReservaAtiva)
 	if err != nil {
 		return nil, err
@@ -730,7 +731,7 @@ func carregarReservasAtivasOnda(ctx context.Context, q querier, ondaID int64, ag
 		var r ReservaResumo
 		var projeto string
 		var ref int
-		if err := rows.Scan(&r.ID, &projeto, &ref, &r.Classe, &r.Estado, &r.Dono, &r.Geracao, &r.PaneID, &r.Worktree, &r.VenceEm); err != nil {
+		if err := rows.Scan(&r.ID, &projeto, &ref, &r.Classe, &r.Estado, &r.Dono, &r.Geracao, &r.PaneID, &r.Worktree, &r.VenceEm, &r.CriadaEm); err != nil {
 			return nil, err
 		}
 		if t, ok := parseInstante(r.VenceEm); ok && !t.After(agora) {
@@ -1101,10 +1102,13 @@ func montarUSContexto(
 				}
 			}
 		}
-		// S1: se há despacho vigente com SHA distinto do SHA da revisão, revisão é de tentativa anterior.
-		if despVigente != nil && despVigente.SHA != "" && r.SHA != nil && *r.SHA != "" && !mesmosSHA(*r.SHA, despVigente.SHA) {
-			teveRevAnterior = true
-			continue
+		// S1: se há despacho vigente com SHA conhecido, a revisão exige SHA correspondente
+		// (revisão sem SHA ou com SHA distinto não comprova a entrega vigente).
+		if despVigente != nil && despVigente.SHA != "" {
+			if r.SHA == nil || strings.TrimSpace(*r.SHA) == "" || !mesmosSHA(*r.SHA, despVigente.SHA) {
+				teveRevAnterior = true
+				continue
+			}
 		}
 		cp := r
 		revCicloAtual = &cp
@@ -1143,6 +1147,16 @@ func montarUSContexto(
 		ts := ev.ObservadoEm
 		if ev.OrigemEm != nil {
 			ts = *ev.OrigemEm
+		}
+		// S1: exige origem temporal dentro da tentativa atual quando há reserva vigente.
+		// Evento anterior à criação da reserva atual (ou sem data válida) não comprova a nova tentativa.
+		if resAgente != nil && resAgente.CriadaEm != "" {
+			tRes, okRes := parseInstante(resAgente.CriadaEm)
+			tEv, okEv := parseInstante(ts)
+			if okRes && (!okEv || tEv.Before(tRes)) {
+				teveEvAnterior = true
+				continue
+			}
 		}
 		ch := ev.Chave
 		rel.EventoRegistradoEm = &ts

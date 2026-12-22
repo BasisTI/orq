@@ -514,3 +514,110 @@ func TestContextoMatrizR3_S1_S2(t *testing.T) {
 		t.Fatalf("S1: revisão anterior não pode comprovar novo executor ativo: %+v", resNovoExec.US[0].Relatorio)
 	}
 }
+
+// TestContextoMatrizR4_S1 cobre as duas variantes adicionadas na revisão R3:
+//  1. relatorio_disponivel anterior à criação da nova reserva do executor (mesma rodada/ciclo/papel)
+//     não pode validar `evento_registrado` (deve retornar `nao_registrado` com lacuna);
+//  2. revisão sem SHA quando há despacho vigente com SHA conhecido não pode validar `revisao_registrada`.
+func TestContextoMatrizR4_S1(t *testing.T) {
+	s := novoStore(t)
+	ctx := ComMaquina(context.Background(), MaquinaLocal{Chave: "88888888888888888888888888888888", Hostname: "maq-s1-r4"})
+	c, err := s.RegistrarCoord(ctx, Registro{Nome: "coord-s1-r4", Pane: "w1:p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uRef := refs.US{Projeto: "orq", Ref: 602}
+	o, err := s.CriarOnda(ctx, c, NovaOnda{
+		Titulo: "Onda S1 R4", Nome: "onda-s1-r4", Ate: "mr-pronta", Ordem: "livre", US: []refs.US{uRef},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rod1 := 1
+	papelImpl := "implementacao"
+	if _, _, err := s.AtualizarStatus(ctx, &c, uRef, MudancaStatus{Status: "exec", Papel: &papelImpl, Rodada: &rod1}); err != nil {
+		t.Fatal(err)
+	}
+	// 1. Registra relatorio_disponivel ANTES da criação da nova reserva de executor (relógio da Store).
+	if _, err := s.RegistrarTelemetria(ctx, &c, uRef, NovoEventoTelemetria{
+		Tipo: "relatorio_disponivel", Chave: "ev-antigo-mesma-rodada", Rodada: &rod1, Papel: &papelImpl,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rsvExec, err := s.ReservarCapacidade(ctx, &c, PedidoReserva{
+		OndaID: o.ID, US: &uRef, Classe: ClasseExecutor, Papel: papelImpl, Dono: c.Nome, ChaveIdempotente: "k-r4-exec", TTLMS: 300_000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resAntes, err := s.ConsultarContexto(ctx, &c, FiltroContexto{US: &uRef})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resAntes.US[0].Relatorio.Status != "nao_registrado" {
+		t.Fatalf("S1 R4: evento anterior à reserva vigente não pode dar evento_registrado: %+v", resAntes.US[0].Relatorio)
+	}
+	// Controle positivo: evento posterior à reserva vigente comprova a tentativa atual!
+	if _, err := s.RegistrarTelemetria(ctx, &c, uRef, NovoEventoTelemetria{
+		Tipo: "relatorio_disponivel", Chave: "ev-atual-mesma-rodada", Rodada: &rod1, Papel: &papelImpl,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resPos, err := s.ConsultarContexto(ctx, &c, FiltroContexto{US: &uRef})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resPos.US[0].Relatorio.Status != "evento_registrado" {
+		t.Fatalf("S1 R4 controle positivo deveria dar evento_registrado: %+v", resPos.US[0].Relatorio)
+	}
+
+	// 2. Despacho vigente com SHA conhecido + revisão SEM SHA -> não pode dar revisao_registrada!
+	shaVigente := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	famExec := "gemini"
+	contrato := ContratoDespacho{
+		VersaoContrato: VersaoContratoAtual, Politica: "separacao-familias-v1",
+		HashPolitica: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		Status:       "selecionado", Onda: fmt.Sprint(o.ID), Projeto: "orq", US: "TG-602",
+		Papel: "revisao", Rodada: 1, SHA: shaVigente, ExecutorFamilia: &famExec, ExecutorFamilias: []string{famExec},
+		EscopoAutorizacao: &EscopoAutorizacao{Escopo: "mr-pronta", AliasesAutorizados: []string{"revisao-padrao"}, ModoAutonomo: true},
+		Escolhido:         &ModeloContrato{Alias: "revisao-padrao", Harness: "codex", Modelo: "gpt-6.3-astra", Esforco: "medium", Familia: "gpt"},
+	}
+	if _, err := s.LiberarReserva(ctx, &c, PedidoLiberacao{ID: rsvExec.ID, Dono: c.Nome, Geracao: rsvExec.Geracao, Motivo: "troca-rev"}); err != nil {
+		t.Fatal(err)
+	}
+	papelRev := "revisao"
+	if _, _, err := s.AtualizarStatus(ctx, &c, uRef, MudancaStatus{Status: "rev", Papel: &papelRev, Rodada: &rod1}); err != nil {
+		t.Fatal(err)
+	}
+	rsvRev, err := s.ReservarCapacidade(ctx, &c, PedidoReserva{
+		OndaID: o.ID, US: &uRef, Classe: ClasseRevisor, Papel: papelRev, Dono: c.Nome, ChaveIdempotente: "k-r4-rev", TTLMS: 300_000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	paneRev := "w1:p2"
+	if _, err := s.RenovarReserva(ctx, &c, PedidoRenovacao{ID: rsvRev.ID, Dono: c.Nome, Geracao: rsvRev.Geracao, PaneID: &paneRev}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RegistrarDespacho(ctx, &c, rsvRev.ID, contrato, AlvoDespacho{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RegistrarConferenciaDespacho(ctx, &c, rsvRev.ID, contrato, IdentidadeObservada{
+		PaneID: "w1:p2", Harness: "codex", Modelo: "gpt-6.3-astra", Esforco: "medium", Familia: "gpt",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Registra revisão devolvida com mesma reserva/geração mas SEM SHA (SHA == nil)!
+	if _, err := s.RegistrarRevisao(ctx, &c, uRef, NovaRevisao{
+		Rodada: 1, ReservaID: &rsvRev.ID, Geracao: &rsvRev.Geracao, Resultado: "devolvida",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resRevSemSHA, err := s.ConsultarContexto(ctx, &c, FiltroContexto{US: &uRef})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resRevSemSHA.US[0].Relatorio.Status != "nao_registrado" {
+		t.Fatalf("S1 R4: revisão sem SHA com despacho vigente de SHA conhecido não pode dar revisao_registrada: %+v", resRevSemSHA.US[0].Relatorio)
+	}
+}

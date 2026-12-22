@@ -2,6 +2,7 @@ package preflight
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -174,12 +175,49 @@ func verificarGitSomenteLeitura(ctx context.Context, o Opcoes, add func(Item), a
 	shallow, _ := rodarGit("rev-parse", "--is-shallow-repository")
 	historicoIncompleto := shallow == "true"
 
-	// M1: detectar split-index (sharedindex.*) via os.ReadDir (caminho literal, seguro para
-	// metacaracteres como repo[147], *, ? e espaços) antes de qualquer comando que leia o índice.
+	// M1: detectar split-index (sharedindex.*) e clone parcial/promisor (extensions.partialclone,
+	// remote.*.promisor, remote.*.partialclonefilter ou *.promisor em objects/pack) via caminho
+	// literal ANTES de qualquer comando que leia o índice ou possa disparar busca implícita de objetos.
 	if gitDir, errGD := rodarGit("rev-parse", "--git-dir"); errGD == nil && gitDir != "" {
 		if !filepath.IsAbs(gitDir) {
 			gitDir = filepath.Join(dir, gitDir)
 		}
+		temParcial := false
+		if extPC, errPC := rodarGit("config", "--get", "extensions.partialclone"); errPC == nil && strings.TrimSpace(extPC) != "" {
+			temParcial = true
+		}
+		if !temParcial {
+			if remPC, errRPC := rodarGit("config", "--get-regexp", `^remote\..*\.(promisor|partialclonefilter)$`); errRPC == nil && strings.TrimSpace(remPC) != "" {
+				temParcial = true
+			}
+		}
+		if !temParcial {
+			if entsPack, errPack := os.ReadDir(filepath.Join(gitDir, "objects", "pack")); errPack == nil {
+				for _, ent := range entsPack {
+					if strings.HasSuffix(ent.Name(), ".promisor") {
+						temParcial = true
+						break
+					}
+				}
+			}
+		}
+		if temParcial {
+			add(Item{
+				Categoria:         "git",
+				Nome:              "git_arvore",
+				Estado:            "nao_verificado",
+				Codigo:            "git_clone_parcial_sem_leitura_pura",
+				Causa:             "repositório é clone parcial (promisor); inspeção de objetos/índice omitida para não disparar busca implícita nem gravar packs",
+				Impacto:           "limpeza da árvore e histórico não comprovados em modo estritamente somente leitura",
+				Correcao:          "use clone completo local ou confira a árvore fora do pré-voo somente leitura",
+				OperacoesAfetadas: []string{OpPreCriacaoWorker},
+				Origem:            "git_leitura",
+				Observado:         map[string]any{"head_sha": headSHA, "branch": branchAtual, "clone_parcial": true},
+			})
+			addLacuna("git", "git_arvore", "git_clone_parcial_sem_leitura_pura", "clone parcial/promisor; leitura de árvore omitida para evitar busca implícita de objetos")
+			return
+		}
+
 		temShared := false
 		if ents, errDir := os.ReadDir(gitDir); errDir == nil {
 			for _, ent := range ents {
@@ -391,6 +429,7 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 		})
 		return
 	}
+	bruto := inspecionarSnapshotBrutoHerdr(outSnap)
 
 	// Confrontar variáveis herdadas ($HERDR_PANE_ID, $HERDR_WORKSPACE_ID) com o snapshot real (#436).
 	envPane := strings.TrimSpace(o.Env("HERDR_PANE_ID"))
@@ -512,16 +551,18 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 				})
 			}
 			if coordWSReg != "" && pEnv.WorkspaceID != "" && pEnv.WorkspaceID != coordWSReg {
+				identidadeOK = false
 				add(Item{
 					Categoria:         "identidade",
 					Nome:              "coordenador_workspace",
-					Estado:            "aviso",
+					Estado:            "erro",
 					Codigo:            "coordenador_workspace_divergente",
 					Causa:             fmt.Sprintf("workspace real do pane (%s) difere do workspace registrado no coordenador (%s)", pEnv.WorkspaceID, coordWSReg),
-					Impacto:           "verifique se está no workspace correto antes de lançar workers",
-					Correcao:          "confira o workspace do coordenador registrado",
+					Impacto:           "identidade do coordenador chamador contradiz o workspace registrado",
+					Correcao:          "confira o workspace do coordenador registrado com `orq coord registrar`",
 					OperacoesAfetadas: []string{OpEnvioWorker},
 					Origem:            "herdr_e_central",
+					Observado:         map[string]any{"workspace_real": pEnv.WorkspaceID, "coordenador_workspace": coordWSReg},
 				})
 			}
 		}
@@ -545,19 +586,68 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 		return
 	}
 
+	pReal, existePaneReal := bruto.panes[paneAlvo]
 	pAlvo, okAlvo := sessao.Panes[paneAlvo]
-	if !okAlvo {
+	if !existePaneReal || !okAlvo {
 		add(Item{
 			Categoria:         "identidade",
 			Nome:              "pane_alvo",
 			Estado:            "erro",
 			Codigo:            "pane_alvo_inexistente",
-			Causa:             fmt.Sprintf("pane alvo %s não existe no snapshot real do Herdr", paneAlvo),
-			Impacto:           "impede enviar prompt para um pane inexistente",
+			Causa:             fmt.Sprintf("pane alvo %s não existe na lista real `panes` do snapshot do Herdr (nunca sintetizado apenas por `agents`)", paneAlvo),
+			Impacto:           "impede enviar prompt ou ler texto de um pane inexistente no snapshot real",
 			Correcao:          "confira o pane criado no Herdr antes do envio",
 			OperacoesAfetadas: []string{OpEnvioWorker},
 			Origem:            "herdr_leitura",
-			Observado:         map[string]any{"pane_alvo": paneAlvo},
+			Observado:         map[string]any{"pane_alvo": paneAlvo, "em_panes": existePaneReal},
+		})
+		return
+	}
+	// B1/B2: exigir concordância estrita entre `panes` e `agents` (workspace_id e status).
+	for _, ag := range bruto.agentesPorPane[paneAlvo] {
+		if strings.TrimSpace(ag.WorkspaceID) != "" && strings.TrimSpace(pReal.WorkspaceID) != "" && ag.WorkspaceID != pReal.WorkspaceID {
+			add(Item{
+				Categoria:         "identidade",
+				Nome:              "workspace_alvo",
+				Estado:            "erro",
+				Codigo:            "workspace_agente_divergente",
+				Causa:             fmt.Sprintf("snapshot contraditório para pane %s: `panes` reporta workspace %s, mas `agents` reporta %s", paneAlvo, pReal.WorkspaceID, ag.WorkspaceID),
+				Impacto:           "identidade contraditória entre `panes` e `agents` bloqueia envio e leitura do pane",
+				Correcao:          "reconcilie o estado do Herdr antes de enviar trabalho ao pane alvo",
+				OperacoesAfetadas: []string{OpEnvioWorker},
+				Origem:            "herdr_leitura",
+				Observado:         map[string]any{"pane_alvo": paneAlvo, "workspace_pane": pReal.WorkspaceID, "workspace_agent": ag.WorkspaceID},
+			})
+			return
+		}
+		if ag.AgentStatus != nil && !statusAgenteVivo(*ag.AgentStatus) {
+			add(Item{
+				Categoria:         "identidade",
+				Nome:              "agente_alvo",
+				Estado:            "erro",
+				Codigo:            "agente_alvo_inativo",
+				Causa:             fmt.Sprintf("agente no pane %s não está em estado vivo verificável (`agents` reporta status=%q)", paneAlvo, *ag.AgentStatus),
+				Impacto:           "impede enviar prompt ou ler texto de agente offline/inativo",
+				Correcao:          "confira se o agente está ativo no pane alvo antes do envio",
+				OperacoesAfetadas: []string{OpEnvioWorker},
+				Origem:            "herdr_leitura",
+				Observado:         map[string]any{"pane_alvo": paneAlvo, "status_agent": *ag.AgentStatus},
+			})
+			return
+		}
+	}
+	if pReal.AgentStatus != nil && !statusAgenteVivo(*pReal.AgentStatus) {
+		add(Item{
+			Categoria:         "identidade",
+			Nome:              "agente_alvo",
+			Estado:            "erro",
+			Codigo:            "agente_alvo_inativo",
+			Causa:             fmt.Sprintf("pane %s não está em estado vivo verificável (`panes` reporta status=%q)", paneAlvo, *pReal.AgentStatus),
+			Impacto:           "impede enviar prompt ou ler texto de pane com agente offline/inativo",
+			Correcao:          "confira se o agente está ativo no pane alvo antes do envio",
+			OperacoesAfetadas: []string{OpEnvioWorker},
+			Origem:            "herdr_leitura",
+			Observado:         map[string]any{"pane_alvo": paneAlvo, "status_pane": *pReal.AgentStatus},
 		})
 		return
 	}
@@ -577,30 +667,30 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 		addLacuna("identidade", "workspace_alvo", "workspace_alvo_nao_informado", "workspace esperado não informado")
 		return
 	}
-	if pAlvo.WorkspaceID != wsAlvo {
+	if pAlvo.WorkspaceID != wsAlvo || pReal.WorkspaceID != wsAlvo {
 		add(Item{
 			Categoria:         "identidade",
 			Nome:              "workspace_alvo",
 			Estado:            "erro",
 			Codigo:            "workspace_alvo_divergente",
-			Causa:             fmt.Sprintf("pane alvo %s está no workspace %s, diferente do esperado %s", paneAlvo, pAlvo.WorkspaceID, wsAlvo),
+			Causa:             fmt.Sprintf("pane alvo %s está no workspace %s, diferente do esperado %s", paneAlvo, pReal.WorkspaceID, wsAlvo),
 			Impacto:           "impede enviar prompt ao workspace errado",
 			Correcao:          "confira o workspace real do pane alvo",
 			OperacoesAfetadas: []string{OpEnvioWorker},
 			Origem:            "herdr_leitura",
-			Observado:         map[string]any{"pane_alvo": paneAlvo, "workspace_esperado": wsAlvo, "workspace_real": pAlvo.WorkspaceID},
+			Observado:         map[string]any{"pane_alvo": paneAlvo, "workspace_esperado": wsAlvo, "workspace_real": pReal.WorkspaceID},
 		})
 		return
 	}
-	// B1: exigir ocupante vivo (agente detectado com status conhecido) e --agente esperado explícito.
-	if strings.TrimSpace(pAlvo.Agente) == "" || pAlvo.Status == "" || pAlvo.Status == "unknown" {
+	// B1: exigir ocupante vivo (agente detectado com status vivo verificável) e --agente esperado explícito.
+	if strings.TrimSpace(pAlvo.Agente) == "" || !statusAgenteVivo(pAlvo.Status) {
 		add(Item{
 			Categoria:         "identidade",
 			Nome:              "agente_alvo",
 			Estado:            "erro",
 			Codigo:            "agente_alvo_ausente",
-			Causa:             fmt.Sprintf("pane alvo %s está sem agente ativo detectado no Herdr (status=%q)", paneAlvo, pAlvo.Status),
-			Impacto:           "impede enviar prompt a um shell vazio ou agente encerrado",
+			Causa:             fmt.Sprintf("pane alvo %s está sem agente vivo verificável no Herdr (status=%q)", paneAlvo, pAlvo.Status),
+			Impacto:           "impede enviar prompt a um shell vazio ou agente offline/encerrado",
 			Correcao:          "inicie o agente esperado no pane alvo antes do envio",
 			OperacoesAfetadas: []string{OpEnvioWorker},
 			Origem:            "herdr_leitura",
@@ -759,5 +849,62 @@ func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, 
 				Observado:         SanitizarPaneRead(outRead),
 			})
 		}
+	}
+}
+
+type rawPaneHerdr struct {
+	PaneID      string  `json:"pane_id"`
+	WorkspaceID string  `json:"workspace_id"`
+	AgentStatus *string `json:"agent_status"`
+}
+
+type rawAgentHerdr struct {
+	PaneID      string  `json:"pane_id"`
+	WorkspaceID string  `json:"workspace_id"`
+	AgentStatus *string `json:"agent_status"`
+}
+
+type snapshotBrutoHerdr struct {
+	panes          map[string]rawPaneHerdr
+	agentesPorPane map[string][]rawAgentHerdr
+}
+
+func inspecionarSnapshotBrutoHerdr(b []byte) snapshotBrutoHerdr {
+	out := snapshotBrutoHerdr{
+		panes:          map[string]rawPaneHerdr{},
+		agentesPorPane: map[string][]rawAgentHerdr{},
+	}
+	var env struct {
+		Result *struct {
+			Snapshot *struct {
+				Panes  []rawPaneHerdr  `json:"panes"`
+				Agents []rawAgentHerdr `json:"agents"`
+			} `json:"snapshot"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(b, &env); err != nil || env.Result == nil || env.Result.Snapshot == nil {
+		return out
+	}
+	for _, p := range env.Result.Snapshot.Panes {
+		if p.PaneID != "" {
+			out.panes[p.PaneID] = p
+		}
+	}
+	for _, a := range env.Result.Snapshot.Agents {
+		if a.PaneID != "" {
+			out.agentesPorPane[a.PaneID] = append(out.agentesPorPane[a.PaneID], a)
+		}
+	}
+	return out
+}
+
+// statusAgenteVivo aceita apenas estados vivos verificáveis do agente no Herdr,
+// rejeitando vazio, unknown, offline, stopped, exited, dead, error ou similares (B1/B2).
+func statusAgenteVivo(st string) bool {
+	switch strings.ToLower(strings.TrimSpace(st)) {
+	case "idle", "done", "working", "running", "waiting":
+		return true
+	default:
+		return false
 	}
 }

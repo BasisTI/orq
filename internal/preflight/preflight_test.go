@@ -3,6 +3,7 @@ package preflight
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/BasisTI/orq/internal/api"
+	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/enriquecer"
 	"github.com/BasisTI/orq/internal/output"
 )
@@ -608,6 +610,255 @@ esac`)
 			if st, err := os.Stat(p); err != nil || !st.ModTime().Equal(mt) {
 				t.Fatalf("M1: sharedindex %s teve mtime alterado!", p)
 			}
+		}
+	}
+}
+
+// TestPreflightMatrizR4_B1_B2_B4_M1 cobre todas as variantes adicionadas na revisão R3:
+//   - B1/B2: workspace divergente entre `panes` e `agents`, pane ausente de `panes` (só em `agents`),
+//     status `offline`, `--coord` com workspace conflitante -> todos exit 4 e ZERO chamadas a `herdr pane read`;
+//     controle positivo com `--ler-pane` faz exatamente 1 leitura física.
+//   - B4: HTTP 200 com `{"result":[{}]}` e `{"result":[null]}` em `contexto_compacto` com e sem `--onda` -> exit 4.
+//   - M1: clone parcial local (`file://`, `--filter=tree:0 --no-checkout`) -> exit 4 com lacuna
+//     `git_clone_parcial_sem_leitura_pura` e contagem de packs estritamente inalterada (`1 -> 1`).
+func TestPreflightMatrizR4_B1_B2_B4_M1(t *testing.T) {
+	tmp := t.TempDir()
+	contratoBytes, _ := json.Marshal(central.ContratoDespacho{
+		VersaoContrato: central.VersaoContratoAtual, Politica: "separacao-familias-v1",
+		HashPolitica: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		Status:       "selecionado", Onda: "457", Projeto: "orq", US: "TG-147", Papel: "implementacao", Rodada: 4,
+		EscopoAutorizacao: &central.EscopoAutorizacao{Escopo: "mr-pronta", AliasesAutorizados: []string{"implementacao-padrao"}, ModoAutonomo: true},
+		Escolhido:         &central.ModeloContrato{Alias: "implementacao-padrao", Harness: "agy", Modelo: "gemini-4-neon-medium", Esforco: "medium", Familia: "gemini"},
+	})
+
+	rodarVarianteHerdr := func(nome string, snap map[string]any, coordNome string, srvURL string, envExtras map[string]string) (Relatorio, int) {
+		t.Helper()
+		dirV := filepath.Join(tmp, nome)
+		_ = os.MkdirAll(dirV, 0o755)
+		snapFile := filepath.Join(dirV, "snap.json")
+		readLog := filepath.Join(dirV, "reads.log")
+		b, _ := json.Marshal(map[string]any{"id": "cli:api:snapshot", "result": map[string]any{"snapshot": snap}})
+		_ = os.WriteFile(snapFile, b, 0o600)
+		herdrBin := filepath.Join(dirV, "herdr")
+		script := fmt.Sprintf("#!/bin/sh\ncase \"$1 $2\" in\n  \"--version \"*) echo \"herdr 0.9.3\" ;;\n  \"api snapshot\") cat \"%s\" ;;\n  \"pane read\") echo read >> \"%s\"; echo \"ok\" ;;\n  *) exit 99 ;;\nesac\n", snapFile, readLog)
+		_ = os.WriteFile(herdrBin, []byte(script), 0o755)
+		env := func(k string) string {
+			if k == "ORQ_HERDR_BIN" {
+				return herdrBin
+			}
+			if k == api.VarServidor && srvURL != "" {
+				return srvURL
+			}
+			if k == "ORQ_TOKEN_MAQUINA" && srvURL != "" {
+				return "orqm_tok_r4"
+			}
+			if k == "ORQ_STATE_DIR" {
+				return filepath.Join(dirV, "st")
+			}
+			if v, ok := envExtras[k]; ok {
+				return v
+			}
+			return ""
+		}
+		rel, err := Executar(context.Background(), Opcoes{
+			Env: env, Ferramentas: enriquecer.Ferramentas{Env: env},
+			ContratoDados: contratoBytes, CoordNome: coordNome,
+			PaneAlvo: "wA:p9C", WorkspaceAlvo: "wA", AgenteAlvo: "tg-147_executor",
+			HarnessObs: "agy", ModeloObs: "gemini-4-neon-medium", EsforcoObs: "medium",
+			OrigemEvidencia: "sessao", LerPaneTexto: true, OperacaoAlvo: OpEnvioWorker,
+		})
+		if err != nil {
+			t.Fatalf("%s: Executar erro: %v", nome, err)
+		}
+		reads := 0
+		if raw, err := os.ReadFile(readLog); err == nil {
+			for _, ln := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+				if ln != "" {
+					reads++
+				}
+			}
+		}
+		return rel, reads
+	}
+
+	// B1/B2-1: workspace_id do agente (wB) diverge do pane (wA) -> exit 4 e 0 leituras físicas!
+	relWS, readsWS := rodarVarianteHerdr("b1-ws-conflito", map[string]any{
+		"panes":  []map[string]any{{"pane_id": "wA:p9C", "workspace_id": "wA", "agent": "agy", "agent_status": "idle", "name": "tg-147_executor"}},
+		"agents": []map[string]any{{"pane_id": "wA:p9C", "workspace_id": "wB", "agent": "agy", "agent_status": "idle", "name": "tg-147_executor"}},
+	}, "", "", nil)
+	if relWS.CodigoSaida() != output.ExitConflict || readsWS != 0 {
+		t.Fatalf("B1/B2 workspace conflitante: esperava exit 4 e 0 reads, veio exit=%d reads=%d op=%+v", relWS.CodigoSaida(), readsWS, relWS.Operacoes[OpEnvioWorker])
+	}
+
+	// B1/B2-2: pane ausente de `panes` (presente apenas em `agents`) -> exit 4 e 0 leituras físicas!
+	relAus, readsAus := rodarVarianteHerdr("b1-pane-ausente", map[string]any{
+		"panes":  []map[string]any{},
+		"agents": []map[string]any{{"pane_id": "wA:p9C", "workspace_id": "wA", "agent": "agy", "agent_status": "idle", "name": "tg-147_executor"}},
+	}, "", "", nil)
+	if relAus.CodigoSaida() != output.ExitConflict || readsAus != 0 {
+		t.Fatalf("B1/B2 pane ausente em panes: esperava exit 4 e 0 reads, veio exit=%d reads=%d op=%+v", relAus.CodigoSaida(), readsAus, relAus.Operacoes[OpEnvioWorker])
+	}
+
+	// B1/B2-3: status `offline` em panes e agents -> exit 4 e 0 leituras físicas!
+	relOff, readsOff := rodarVarianteHerdr("b1-offline", map[string]any{
+		"panes":  []map[string]any{{"pane_id": "wA:p9C", "workspace_id": "wA", "agent": "agy", "agent_status": "offline", "name": "tg-147_executor"}},
+		"agents": []map[string]any{{"pane_id": "wA:p9C", "workspace_id": "wA", "agent": "agy", "agent_status": "offline", "name": "tg-147_executor"}},
+	}, "", "", nil)
+	if relOff.CodigoSaida() != output.ExitConflict || readsOff != 0 {
+		t.Fatalf("B1/B2 status offline: esperava exit 4 e 0 reads, veio exit=%d reads=%d op=%+v", relOff.CodigoSaida(), readsOff, relOff.Operacoes[OpEnvioWorker])
+	}
+
+	// B1/B2-4: --coord com workspace registrado conflitante -> exit 4 e 0 leituras físicas!
+	srvCoord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(api.CabecalhoPreflightLeitura, "1")
+		if r.URL.Path == api.RotaPreflightVersao {
+			if r.Header.Get("Authorization") == "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(api.InfoServidor{Versao: "teste", API: api.Versao, APIMin: api.VersaoMinima, Schema: 30})
+			return
+		}
+		if r.URL.Path == api.RotaPreflightRPC+"ListarCoords" {
+			wsOutro := "wZ"
+			paneC := "wA:p1"
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": []any{[]central.Coordenador{{Nome: "coord-x", PaneID: &paneC, WorkspaceID: &wsOutro}}}})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"result":[{}]}`))
+	}))
+	defer srvCoord.Close()
+	relCoord, readsCoord := rodarVarianteHerdr("b1-coord-ws", map[string]any{
+		"panes": []map[string]any{
+			{"pane_id": "wA:p1", "workspace_id": "wA", "agent": "codex", "agent_status": "idle", "name": "coord-x"},
+			{"pane_id": "wA:p9C", "workspace_id": "wA", "agent": "agy", "agent_status": "idle", "name": "tg-147_executor"},
+		},
+		"agents": []map[string]any{
+			{"pane_id": "wA:p1", "workspace_id": "wA", "agent": "codex", "agent_status": "idle", "name": "coord-x"},
+			{"pane_id": "wA:p9C", "workspace_id": "wA", "agent": "agy", "agent_status": "idle", "name": "tg-147_executor"},
+		},
+	}, "coord-x", srvCoord.URL, map[string]string{"HERDR_PANE_ID": "wA:p1", "HERDR_WORKSPACE_ID": "wA"})
+	if relCoord.CodigoSaida() != output.ExitConflict || readsCoord != 0 {
+		t.Fatalf("B1/B2 coord workspace conflitante: esperava exit 4 e 0 reads, veio exit=%d reads=%d op=%+v", relCoord.CodigoSaida(), readsCoord, relCoord.Operacoes[OpEnvioWorker])
+	}
+
+	// Controle positivo B1/B2: tudo coerente com --ler-pane -> exit 0 e exatamente 1 leitura física!
+	relPos, readsPos := rodarVarianteHerdr("b1-positivo", map[string]any{
+		"panes":  []map[string]any{{"pane_id": "wA:p9C", "workspace_id": "wA", "agent": "agy", "agent_status": "idle", "name": "tg-147_executor"}},
+		"agents": []map[string]any{{"pane_id": "wA:p9C", "workspace_id": "wA", "agent": "agy", "agent_status": "idle", "name": "tg-147_executor"}},
+	}, "", "", nil)
+	if relPos.CodigoSaida() != output.ExitOK || readsPos != 1 {
+		t.Fatalf("B1/B2 controle positivo: esperava exit 0 e 1 read, veio exit=%d reads=%d op=%+v", relPos.CodigoSaida(), readsPos, relPos.Operacoes[OpEnvioWorker])
+	}
+
+	// B4: HTTP 200 com `{"result":[{}]}` e `{"result":[null]}` em ConsultarContexto (com e sem --onda) -> exit 4!
+	for _, payload := range []struct {
+		nome string
+		body string
+	}{
+		{"objeto-vazio", `{"result":[{}]}`},
+		{"null", `{"result":[null]}`},
+		{"onda-errada", `{"result":[{"versao":1,"escopo":"onda","onda":{"id":999}}]}`},
+	} {
+		srvIncomp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set(api.CabecalhoPreflightLeitura, "1")
+			if r.URL.Path == api.RotaPreflightVersao {
+				if r.Header.Get("Authorization") == "" {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(api.InfoServidor{Versao: "teste", API: api.Versao, APIMin: api.VersaoMinima, Schema: 30})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(payload.body))
+		}))
+		for _, ondaID := range []int64{0, 1} {
+			if payload.nome == "onda-errada" && ondaID == 0 {
+				continue
+			}
+			envB4 := func(k string) string {
+				switch k {
+				case api.VarServidor:
+					return srvIncomp.URL
+				case "ORQ_TOKEN_MAQUINA":
+					return "orqm_tok_b4"
+				case "ORQ_STATE_DIR":
+					return filepath.Join(tmp, "st-b4-"+payload.nome)
+				}
+				return ""
+			}
+			relB4, err := Executar(context.Background(), Opcoes{
+				Env: envB4, Ferramentas: enriquecer.Ferramentas{Env: envB4},
+				OndaID: ondaID, OperacaoAlvo: OpContextoCompacto,
+			})
+			if err != nil {
+				t.Fatalf("B4 %s onda=%d: %v", payload.nome, ondaID, err)
+			}
+			if relB4.CodigoSaida() != output.ExitConflict {
+				t.Fatalf("B4 %s onda=%d deveria bloquear com exit 4, veio exit=%d op=%+v", payload.nome, ondaID, relB4.CodigoSaida(), relB4.Operacoes[OpContextoCompacto])
+			}
+		}
+		srvIncomp.Close()
+	}
+
+	// M1: clone parcial local (file://, --filter=tree:0 --no-checkout) -> exit 4 sem criar segundo pack!
+	gitReal, err := exec.LookPath("git")
+	if err == nil {
+		origem := filepath.Join(tmp, "origem.git")
+		trabalho := filepath.Join(tmp, "trabalho")
+		parcial := filepath.Join(tmp, "clone-parcial")
+		rodarGitEm := func(dir string, args ...string) {
+			cmd := exec.Command(gitReal, append([]string{"-C", dir}, args...)...)
+			cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=T", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=T", "GIT_COMMITTER_EMAIL=t@t")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v em %s: %v\n%s", args, dir, err, out)
+			}
+		}
+		_ = os.MkdirAll(origem, 0o755)
+		rodarGitEm(origem, "init", "--bare", "-b", "main")
+		rodarGitEm(origem, "config", "uploadpack.allowFilter", "true")
+		_ = os.MkdirAll(trabalho, 0o755)
+		rodarGitEm(trabalho, "init", "-b", "main")
+		_ = os.WriteFile(filepath.Join(trabalho, "a.txt"), []byte("conteudo\n"), 0o644)
+		rodarGitEm(trabalho, "add", "a.txt")
+		rodarGitEm(trabalho, "commit", "-m", "init")
+		rodarGitEm(trabalho, "remote", "add", "origin", "file://"+origem)
+		rodarGitEm(trabalho, "push", "-q", "origin", "main")
+		if out, err := exec.Command(gitReal, "clone", "-q", "--filter=tree:0", "--no-checkout", "file://"+origem, parcial).CombinedOutput(); err != nil {
+			t.Fatalf("clone parcial: %v\n%s", err, out)
+		}
+		contarPacks := func() int {
+			ents, _ := os.ReadDir(filepath.Join(parcial, ".git", "objects", "pack"))
+			n := 0
+			for _, e := range ents {
+				if strings.HasSuffix(e.Name(), ".pack") {
+					n++
+				}
+			}
+			return n
+		}
+		packsAntes := contarPacks()
+		envGit := func(k string) string {
+			if k == "ORQ_GIT_BIN" {
+				return gitReal
+			}
+			return ""
+		}
+		relPC, err := Executar(context.Background(), Opcoes{
+			Env: envGit, Ferramentas: enriquecer.Ferramentas{Env: envGit},
+			ContratoDados: contratoBytes, RepoDir: parcial, BranchBase: "main", OperacaoAlvo: OpPreCriacaoWorker,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		packsDepois := contarPacks()
+		if relPC.Operacoes[OpPreCriacaoWorker].Estado != EstadoNaoVerificada || relPC.CodigoSaida() != output.ExitConflict {
+			t.Fatalf("M1 clone parcial deveria retornar nao_verificada (exit 4), veio %+v", relPC.Operacoes[OpPreCriacaoWorker])
+		}
+		if packsDepois != packsAntes {
+			t.Fatalf("M1 clone parcial disparou busca implícita de objetos: packs antes=%d depois=%d", packsAntes, packsDepois)
 		}
 	}
 }
