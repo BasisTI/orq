@@ -16,12 +16,26 @@ import (
 	"github.com/BasisTI/orq/internal/refs"
 )
 
-// Ações de escalada por classe de causa na revisão (US #145).
+// Ações de escalada por classe de causa na revisão (US #145, US #158).
 const (
 	AcaoClasseCorrigirCaso           = "corrigir_caso"
 	AcaoClasseCorrigirComMatriz      = "corrigir_classe_com_matriz"
 	AcaoClasseInterromperEDecidir    = "interromper_e_decidir"
 	AcaoClasseDecisaoResolvida       = "decisao_resolvida"
+	AcaoClasseRedesenharTecnico      = "redesenhar_tecnico"
+	AcaoClasseEscalarTecnico         = "escalar_tecnico"
+	AcaoClasseBloquearImpedimento    = "bloquear_impedimento"
+	NaturezaRecorrenciaTecnica       = "tecnica"
+	NaturezaRecorrenciaHumana        = "decisao_humana"
+	EstagioAguardandoDecisao         = "aguardando_decisao"
+	EstagioRedesenhoTecnico          = "redesenho_tecnico"
+	EstagioRedesenhoRegistrado       = "redesenho_registrado"
+	EstagioAnalisePendente           = "analise_pendente"
+	EstagioAnaliseIndependente       = "analise_independente"
+	EstagioTrocaExecutor             = "troca_executor"
+	EstagioImpedido                  = "impedido"
+	EstagioResolvido                 = "resolvido"
+	EstagioEncerradoAdmin            = "encerrado_administrativo"
 	CodigoPRJaAprovadaMesmoSHA       = "pr_ja_aprovada_mesmo_sha"
 	CodigoDecisaoSemResposta         = "decisao_sem_resposta_humana"
 	CodigoPendenciaNaoCorrespondente = "pendencia_nao_correspondente"
@@ -62,19 +76,22 @@ type AchadoRevisao struct {
 
 // NovoAchadoRevisao são os dados de entrada para RegistrarAchadoRevisao.
 type NovoAchadoRevisao struct {
-	Ciclo       *int    `json:"ciclo,omitempty"`
-	Rodada      int     `json:"rodada"`
-	PRURL       string  `json:"pr_url"`
-	ClasseCausa string  `json:"classe_causa"`
-	Severidade  string  `json:"severidade"`
-	Variante    string  `json:"variante"`
-	SHA         *string `json:"sha,omitempty"`
-	Modelo      *string `json:"modelo,omitempty"`
-	Esforco     *string `json:"esforco,omitempty"`
-	Familia     *string `json:"familia,omitempty"`
-	Regressao   bool    `json:"regressao,omitempty"`
-	FalsoAceite bool    `json:"falso_aceite,omitempty"`
-	Evidencia   *string `json:"evidencia,omitempty"`
+	Ciclo                *int    `json:"ciclo,omitempty"`
+	Rodada               int     `json:"rodada"`
+	PRURL                string  `json:"pr_url"`
+	ClasseCausa          string  `json:"classe_causa"`
+	Severidade           string  `json:"severidade"`
+	Variante             string  `json:"variante"`
+	SHA                  *string `json:"sha,omitempty"`
+	Modelo               *string `json:"modelo,omitempty"`
+	Esforco              *string `json:"esforco,omitempty"`
+	Familia              *string `json:"familia,omitempty"`
+	Regressao            bool    `json:"regressao,omitempty"`
+	FalsoAceite          bool    `json:"falso_aceite,omitempty"`
+	Evidencia            *string `json:"evidencia,omitempty"`
+	Natureza             string  `json:"natureza,omitempty"`
+	Justificativa        *string `json:"justificativa,omitempty"`
+	AbrirDecisaoImediata bool    `json:"abrir_decisao_imediata,omitempty"`
 }
 
 // PRAprovada registra a aprovação vigente de uma PR específica em um SHA e versão específicos.
@@ -105,32 +122,51 @@ type AprovacaoPR struct {
 	Modelo *string `json:"modelo,omitempty"`
 }
 
-// RevisaoClasseDecisao registra um episódio imutável de escalada/decisão humana quando uma classe
-// atinge a 3ª ocorrência numa PR/ciclo (cada nova escalada recebe sequência e código únicos).
+// RevisaoClasseDecisao registra um episódio imutável de escalada técnica ou decisão humana
+// quando uma classe recorre numa PR/ciclo (cada nova escalada recebe sequência e código únicos).
 type RevisaoClasseDecisao struct {
-	ID              int64   `json:"id"`
-	Projeto         string  `json:"projeto"`
-	Ref             int     `json:"ref"`
-	US              string  `json:"us"`
-	OndaID          int64   `json:"onda_id"`
-	Ciclo           int     `json:"ciclo"`
-	PRURL           string  `json:"pr_url"`
-	ClasseCausa     string  `json:"classe_causa"`
-	Sequencia       int     `json:"sequencia"`
-	EscaladaCodigo  string  `json:"escalada_codigo"`
-	PrimeiraRodada  int     `json:"primeira_rodada"`
-	PrimeiraEm      string  `json:"primeira_em"`
-	EscaladaRodada  *int    `json:"escalada_rodada,omitempty"`
-	EscaladaEm      *string `json:"escalada_em,omitempty"`
-	PendenciaNumero *int    `json:"pendencia_numero,omitempty"`
-	PendenciaChave  *string `json:"pendencia_chave,omitempty"`
-	Alternativas    *string `json:"alternativas,omitempty"`
-	Evidencias      *string `json:"evidencias,omitempty"`
-	Status          string  `json:"status"`
-	RodadaDecisao   *int    `json:"rodada_decisao,omitempty"`
-	DecisaoEm       *string `json:"decisao_em,omitempty"`
-	CriadaEm        string  `json:"criada_em"`
-	AtualizadaEm    string  `json:"atualizada_em"`
+	ID                        int64   `json:"id"`
+	Projeto                   string  `json:"projeto"`
+	Ref                       int     `json:"ref"`
+	US                        string  `json:"us"`
+	OndaID                    int64   `json:"onda_id"`
+	Ciclo                     int     `json:"ciclo"`
+	PRURL                     string  `json:"pr_url"`
+	ClasseCausa               string  `json:"classe_causa"`
+	Sequencia                 int     `json:"sequencia"`
+	EscaladaCodigo            string  `json:"escalada_codigo"`
+	PrimeiraRodada            int     `json:"primeira_rodada"`
+	PrimeiraEm                string  `json:"primeira_em"`
+	EscaladaRodada            *int    `json:"escalada_rodada,omitempty"`
+	EscaladaEm                *string `json:"escalada_em,omitempty"`
+	PendenciaNumero           *int    `json:"pendencia_numero,omitempty"`
+	PendenciaChave            *string `json:"pendencia_chave,omitempty"`
+	PendenciaItemCodigo       *string `json:"pendencia_item_codigo,omitempty"`
+	PendenciaItemVersao       *int    `json:"pendencia_item_versao,omitempty"`
+	Alternativas              *string `json:"alternativas,omitempty"`
+	Evidencias                *string `json:"evidencias,omitempty"`
+	Status                    string  `json:"status"`
+	Natureza                  string  `json:"natureza,omitempty"`
+	Estagio                   string  `json:"estagio,omitempty"`
+	Justificativa             *string `json:"justificativa,omitempty"`
+	LoteRedesenhoID           *string `json:"lote_redesenho_id,omitempty"`
+	RedesenhoJSON             *string `json:"redesenho_json,omitempty"`
+	RodadaRedesenho           *int    `json:"rodada_redesenho,omitempty"`
+	RodadaEscaladaTecnica     *int    `json:"rodada_escalada_tecnica,omitempty"`
+	EscaladaTecnicaJSON       *string `json:"escalada_tecnica_json,omitempty"`
+	TentativasPosRedesenho    int     `json:"tentativas_pos_redesenho,omitempty"`
+	Impedimento               *string `json:"impedimento,omitempty"`
+	Responsavel               *string `json:"responsavel,omitempty"`
+	ProximaAcao               *string `json:"proxima_acao,omitempty"`
+	ReconciliacaoOpID         *string `json:"reconciliacao_op_id,omitempty"`
+	ReconciliacaoMotivo       *string `json:"reconciliacao_motivo,omitempty"`
+	OrigemLegada              bool    `json:"origem_legada,omitempty"`
+	ElegibilidadeTecnica      string  `json:"elegibilidade_tecnica,omitempty"`
+	AuditoriaTecnicaEvidencia *string `json:"auditoria_tecnica_evidencia,omitempty"`
+	RodadaDecisao             *int    `json:"rodada_decisao,omitempty"`
+	DecisaoEm                 *string `json:"decisao_em,omitempty"`
+	CriadaEm                  string  `json:"criada_em"`
+	AtualizadaEm              string  `json:"atualizada_em"`
 }
 
 // DecisaoClasse atualiza/vincula ou resolve a decisão única de um episódio de escalada.
@@ -140,6 +176,7 @@ type DecisaoClasse struct {
 	ClasseCausa    string  `json:"classe_causa"`
 	EscaladaCodigo *string `json:"escalada_codigo,omitempty"`
 	PendenciaChave *string `json:"pendencia_chave,omitempty"`
+	ItemCodigo     *string `json:"item_codigo,omitempty"`
 	Alternativas   *string `json:"alternativas,omitempty"`
 	Evidencias     *string `json:"evidencias,omitempty"`
 	Resolver       bool    `json:"resolver,omitempty"`
@@ -151,6 +188,8 @@ type AvaliacaoClasse struct {
 	Opcoes              []Opcao               `json:"opcoes,omitempty"`
 	PRURL               string                `json:"pr_url"`
 	ClasseCausa         string                `json:"classe_causa"`
+	Natureza            string                `json:"natureza,omitempty"`
+	Estagio             string                `json:"estagio,omitempty"`
 	OcorrenciasRodadas  int                   `json:"ocorrencias_rodadas"`
 	TotalAchados        int                   `json:"total_achados"`
 	Regressoes          int                   `json:"regressoes"`
@@ -160,6 +199,7 @@ type AvaliacaoClasse struct {
 	ModelosEnvolvidos   []string              `json:"modelos_envolvidos"`
 	Acao                string                `json:"acao"`
 	ExigeMatriz         bool                  `json:"exige_matriz"`
+	ExigeRedesenho      bool                  `json:"exige_redesenho,omitempty"`
 	ExigeDecisao        bool                  `json:"exige_decisao"`
 	DecisaoUnica        *RevisaoClasseDecisao `json:"decisao_unica,omitempty"`
 }
@@ -261,6 +301,19 @@ func validarNovoAchado(n *NovoAchadoRevisao) error {
 	if n.Evidencia, err = normalizarTextoCurto("--evidencia", n.Evidencia, LimiteEvidenciaAchado); err != nil {
 		return err
 	}
+	if n.Natureza != "" {
+		nat := strings.ToLower(strings.TrimSpace(n.Natureza))
+		if nat != NaturezaRecorrenciaTecnica && nat != NaturezaRecorrenciaHumana {
+			return uso(fmt.Sprintf("--natureza %q inválida", n.Natureza), "use tecnica ou decisao_humana")
+		}
+		n.Natureza = nat
+	}
+	if n.Justificativa, err = normalizarTextoCurto("--justificativa", n.Justificativa, LimiteEvidenciaAchado); err != nil {
+		return err
+	}
+	if n.AbrirDecisaoImediata && n.Natureza != NaturezaRecorrenciaHumana {
+		return uso("--decisao-humana imediata exige --natureza decisao_humana", "")
+	}
 	return nil
 }
 
@@ -305,15 +358,28 @@ func scanPRAprovada(scan func(dest ...any) error) (PRAprovada, error) {
 
 const colsDecisaoClasse = `id, projeto, ref, onda_id, ciclo, pr_url, classe_causa,
 	sequencia, escalada_codigo, primeira_rodada, primeira_em, escalada_rodada, escalada_em,
-	pendencia_numero, pendencia_chave, alternativas, evidencias,
-	status, rodada_decisao, decisao_em, criada_em, atualizada_em`
+	pendencia_numero, pendencia_chave, pendencia_item_codigo, pendencia_item_versao, alternativas, evidencias,
+	status, natureza, estagio, justificativa, lote_redesenho_id, redesenho_json, rodada_redesenho,
+	rodada_escalada_tecnica, escalada_tecnica_json, tentativas_pos_redesenho, impedimento, responsavel, proxima_acao,
+	reconciliacao_op_id, reconciliacao_motivo, origem_legada, elegibilidade_tecnica, auditoria_tecnica_evidencia, rodada_decisao, decisao_em, criada_em, atualizada_em`
+
+func colsDecisaoClasseAlias(alias string) string {
+	partes := strings.Split(colsDecisaoClasse, ",")
+	for i, p := range partes {
+		partes[i] = alias + "." + strings.TrimSpace(p)
+	}
+	return strings.Join(partes, ", ")
+}
 
 func scanDecisaoClasse(scan func(dest ...any) error) (RevisaoClasseDecisao, error) {
 	var d RevisaoClasseDecisao
 	if err := scan(
 		&d.ID, &d.Projeto, &d.Ref, &d.OndaID, &d.Ciclo, &d.PRURL, &d.ClasseCausa,
 		&d.Sequencia, &d.EscaladaCodigo, &d.PrimeiraRodada, &d.PrimeiraEm, &d.EscaladaRodada, &d.EscaladaEm,
-		&d.PendenciaNumero, &d.PendenciaChave, &d.Alternativas, &d.Evidencias, &d.Status, &d.RodadaDecisao, &d.DecisaoEm,
+		&d.PendenciaNumero, &d.PendenciaChave, &d.PendenciaItemCodigo, &d.PendenciaItemVersao, &d.Alternativas, &d.Evidencias,
+		&d.Status, &d.Natureza, &d.Estagio, &d.Justificativa, &d.LoteRedesenhoID, &d.RedesenhoJSON, &d.RodadaRedesenho,
+		&d.RodadaEscaladaTecnica, &d.EscaladaTecnicaJSON, &d.TentativasPosRedesenho, &d.Impedimento, &d.Responsavel, &d.ProximaAcao,
+		&d.ReconciliacaoOpID, &d.ReconciliacaoMotivo, &d.OrigemLegada, &d.ElegibilidadeTecnica, &d.AuditoriaTecnicaEvidencia, &d.RodadaDecisao, &d.DecisaoEm,
 		&d.CriadaEm, &d.AtualizadaEm,
 	); err != nil {
 		return RevisaoClasseDecisao{}, err
@@ -381,13 +447,17 @@ func corpusCasaPR(corpus, prURL string) (casaAlvo bool, mencionaOutraPR bool) {
 	return casaAlvo, mencionaOutraPR
 }
 
-func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *RevisaoClasseDecisao) AvaliacaoClasse {
+func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *RevisaoClasseDecisao, naturezaPedido string, abrirImediata bool) AvaliacaoClasse {
 	rodadasSet := map[int]bool{}
 	modelosSet := map[string]bool{}
 	variantes := []string{}
 	var regressoes, falsosAceites int
+	maxRodada := 0
 	for _, a := range achados {
 		rodadasSet[a.Rodada] = true
+		if a.Rodada > maxRodada {
+			maxRodada = a.Rodada
+		}
 		if a.Regressao {
 			regressoes++
 		}
@@ -410,10 +480,26 @@ func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *
 	}
 	sort.Strings(modelos)
 
+	// Natureza efetiva: episódio aberto existente NUNCA muda de natureza por omissão ou replay.
+	natureza := naturezaPedido
+	if dec != nil && dec.Status == StatusDecisaoClasseAberta && dec.Natureza != "" {
+		natureza = dec.Natureza
+	}
+	if natureza == "" {
+		if dec != nil && dec.Natureza != "" {
+			natureza = dec.Natureza
+		} else {
+			natureza = NaturezaRecorrenciaHumana
+		}
+	}
+
 	oc := len(rodadas)
 	acao := AcaoClasseCorrigirCaso
+	estagio := ""
 	exigeMatriz := false
+	exigeRedesenho := false
 	exigeDecisao := false
+
 	if dec != nil && dec.Status == StatusDecisaoClasseResolvida && dec.RodadaDecisao != nil {
 		// O2: distingue bloqueio aberto de desenho já decidido, preservando histórico total.
 		ocApos := 0
@@ -425,24 +511,76 @@ func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *
 		switch {
 		case ocApos == 0:
 			acao = AcaoClasseDecisaoResolvida
-		case ocApos == 1:
+			estagio = EstagioResolvido
+		case ocApos == 1 && !abrirImediata:
 			acao = AcaoClasseCorrigirCaso
-		case ocApos == 2:
+		case ocApos == 2 && !abrirImediata:
 			acao = AcaoClasseCorrigirComMatriz
 			exigeMatriz = true
 		default:
-			acao = AcaoClasseInterromperEDecidir
-			exigeDecisao = true
+			if natureza == NaturezaRecorrenciaTecnica {
+				acao = AcaoClasseRedesenharTecnico
+				estagio = EstagioRedesenhoTecnico
+				exigeRedesenho = true
+			} else {
+				acao = AcaoClasseInterromperEDecidir
+				estagio = EstagioAguardandoDecisao
+				exigeDecisao = true
+			}
 		}
 	} else if dec != nil && dec.Status == StatusDecisaoClasseAberta {
+		if dec.Natureza == NaturezaRecorrenciaTecnica {
+			estagio = dec.Estagio
+			switch dec.Estagio {
+			case EstagioRedesenhoTecnico:
+				acao = AcaoClasseRedesenharTecnico
+				exigeRedesenho = true
+			case EstagioRedesenhoRegistrado:
+				if dec.RodadaRedesenho != nil && maxRodada > *dec.RodadaRedesenho {
+					acao = AcaoClasseEscalarTecnico
+					estagio = EstagioAnalisePendente
+				} else {
+					acao = AcaoClasseCorrigirComMatriz
+					exigeMatriz = true
+				}
+			case EstagioAnalisePendente:
+				acao = AcaoClasseEscalarTecnico
+			case EstagioAnaliseIndependente, EstagioTrocaExecutor:
+				if dec.RodadaEscaladaTecnica != nil && maxRodada > *dec.RodadaEscaladaTecnica {
+					acao = AcaoClasseBloquearImpedimento
+					estagio = EstagioImpedido
+				} else {
+					acao = AcaoClasseCorrigirComMatriz
+					exigeMatriz = true
+				}
+			case EstagioImpedido:
+				acao = AcaoClasseBloquearImpedimento
+			default:
+				acao = AcaoClasseRedesenharTecnico
+				exigeRedesenho = true
+			}
+		} else {
+			acao = AcaoClasseInterromperEDecidir
+			estagio = EstagioAguardandoDecisao
+			exigeDecisao = true
+		}
+	} else if abrirImediata && natureza == NaturezaRecorrenciaHumana {
 		acao = AcaoClasseInterromperEDecidir
+		estagio = EstagioAguardandoDecisao
 		exigeDecisao = true
 	} else if oc == 2 {
 		acao = AcaoClasseCorrigirComMatriz
 		exigeMatriz = true
 	} else if oc >= 3 {
-		acao = AcaoClasseInterromperEDecidir
-		exigeDecisao = true
+		if natureza == NaturezaRecorrenciaTecnica {
+			acao = AcaoClasseRedesenharTecnico
+			estagio = EstagioRedesenhoTecnico
+			exigeRedesenho = true
+		} else {
+			acao = AcaoClasseInterromperEDecidir
+			estagio = EstagioAguardandoDecisao
+			exigeDecisao = true
+		}
 	}
 	var opcoes []Opcao
 	if exigeDecisao {
@@ -452,6 +590,8 @@ func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *
 		Opcoes:              opcoes,
 		PRURL:               prURL,
 		ClasseCausa:         classe,
+		Natureza:            natureza,
+		Estagio:             estagio,
 		OcorrenciasRodadas:  oc,
 		TotalAchados:        len(achados),
 		Regressoes:          regressoes,
@@ -461,6 +601,7 @@ func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *
 		ModelosEnvolvidos:   modelos,
 		Acao:                acao,
 		ExigeMatriz:         exigeMatriz,
+		ExigeRedesenho:      exigeRedesenho,
 		ExigeDecisao:        exigeDecisao,
 		DecisaoUnica:        dec,
 	}
@@ -789,13 +930,12 @@ func (s *Store) RegistrarAchadoRevisao(ctx context.Context, coord *Coordenador, 
 			return errD
 		}
 
-		aval := avaliarClasseDeAchados(n.PRURL, n.ClasseCausa, todos, decPtr)
+		aval := avaliarClasseDeAchados(n.PRURL, n.ClasseCausa, todos, decPtr, n.Natureza, n.AbrirDecisaoImediata)
 
-		// O2 + O9 + S5 (Opção 1A): cada escalada (3ª ocorrência) cria um EPISÓDIO PRÓPRIO E IMUTÁVEL
-		// com sequencia e escalada_codigo únicos! Quando uma decisão anterior já foi resolvida e
-		// ocorrem 3 novas rodadas após rodada_decisao (ex.: R4–R6), o episódio anterior fica preservado
-		// intacto (histórico e métricas) e um NOVO episódio (sequencia+1) é aberto!
-		if aval.ExigeDecisao && (decPtr == nil || decPtr.Status == StatusDecisaoClasseResolvida) && len(todos) > 0 {
+		// O2 + O9 + S5 + US #158: cria episódio imutável tanto para decisão humana quanto
+		// explicitamente para recorrência técnica (3ª ocorrência -> redesenho_tecnico).
+		precisaNovoEpisodio := (aval.ExigeDecisao || aval.ExigeRedesenho) && (decPtr == nil || decPtr.Status == StatusDecisaoClasseResolvida) && len(todos) > 0
+		if precisaNovoEpisodio {
 			seq := 1
 			primRodada := todos[0].Rodada
 			primEm := todos[0].RegistradoEm
@@ -816,14 +956,23 @@ func (s *Store) RegistrarAchadoRevisao(ctx context.Context, coord *Coordenador, 
 			if utf8.RuneCountInString(evResumo) > LimiteEvidenciaAchado {
 				evResumo = string([]rune(evResumo)[:LimiteEvidenciaAchado])
 			}
+			natGrav := aval.Natureza
+			estGrav := EstagioAguardandoDecisao
+			if natGrav == NaturezaRecorrenciaTecnica {
+				estGrav = EstagioRedesenhoTecnico
+			}
+			// B8 (R4): origem_legada=TRUE é exclusiva de registros pré-existentes migrados do schema < 30
+			// pela migration 0030. Nenhum episódio novo criado na v16 recebe origem_legada=TRUE, mesmo
+			// quando --natureza é omitida (evita reclassificação indevida de histórico humano atual).
+			origemLegada := false
 			if _, err := tx.ExecContext(ctx, `INSERT INTO revisao_classe_decisao
 				(projeto, ref, onda_id, ciclo, pr_url, classe_causa, sequencia, escalada_codigo,
-				 primeira_rodada, primeira_em, escalada_rodada, escalada_em, evidencias, status, criada_em, atualizada_em)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				 primeira_rodada, primeira_em, escalada_rodada, escalada_em, evidencias, status, natureza, estagio, justificativa, origem_legada, criada_em, atualizada_em)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT (projeto, ref, ciclo, pr_url, classe_causa, sequencia) DO NOTHING`,
 				alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, n.PRURL, n.ClasseCausa, seq, escCodigo,
 				primRodada, primEm, n.Rodada, agora, evResumo,
-				StatusDecisaoClasseAberta, agora, agora); err != nil {
+				StatusDecisaoClasseAberta, natGrav, estGrav, n.Justificativa, origemLegada, agora, agora); err != nil {
 				return err
 			}
 			rowDec2 := tx.QueryRowContext(ctx, `SELECT `+colsDecisaoClasse+`
@@ -845,11 +994,76 @@ func (s *Store) RegistrarAchadoRevisao(ctx context.Context, coord *Coordenador, 
 					"classe_causa":    n.ClasseCausa,
 					"sequencia":       seq,
 					"escalada_codigo": escCodigo,
+					"natureza":        natGrav,
+					"estagio":         estGrav,
 					"ocorrencias":     aval.OcorrenciasRodadas,
 					"acao":            aval.Acao,
 				},
 			}); err != nil {
 				return err
+			}
+		} else if decPtr != nil && decPtr.Status == StatusDecisaoClasseAberta && decPtr.Natureza == NaturezaRecorrenciaTecnica && criado {
+			// US #158: persistência em rodada posterior ao redesenho ou à única intervenção técnica
+			// avança estágio de forma monotônica (mesma rodada ou replay nunca avançam estágio).
+			if decPtr.Estagio == EstagioRedesenhoRegistrado && decPtr.RodadaRedesenho != nil && n.Rodada > *decPtr.RodadaRedesenho {
+				if _, err := tx.ExecContext(ctx, `UPDATE revisao_classe_decisao
+					SET estagio = ?, atualizada_em = ? WHERE id = ?`,
+					EstagioAnalisePendente, agora, decPtr.ID); err != nil {
+					return err
+				}
+				decPtr.Estagio = EstagioAnalisePendente
+				decPtr.AtualizadaEm = agora
+				aval.DecisaoUnica = decPtr
+				aval.Estagio = EstagioAnalisePendente
+				aval.Acao = AcaoClasseEscalarTecnico
+				if err := s.registrar(ctx, tx, evento{
+					coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref,
+					tipo: "us.classe_escalada_tecnica",
+					detalhe: map[string]any{
+						"ciclo":           ciclo,
+						"rodada":          n.Rodada,
+						"pr_url":          n.PRURL,
+						"classe_causa":    n.ClasseCausa,
+						"escalada_codigo": decPtr.EscaladaCodigo,
+						"estagio":         EstagioAnalisePendente,
+					},
+				}); err != nil {
+					return err
+				}
+			} else if (decPtr.Estagio == EstagioAnaliseIndependente || decPtr.Estagio == EstagioTrocaExecutor) &&
+				decPtr.RodadaEscaladaTecnica != nil && n.Rodada > *decPtr.RodadaEscaladaTecnica {
+				imp := "persistencia_pos_redesenho_e_intervencao"
+				resp := "coordenador"
+				prox := "revisar impedimento tecnico ou abrir decisao humana consolidada de escopo/autorizacao"
+				if _, err := tx.ExecContext(ctx, `UPDATE revisao_classe_decisao
+					SET estagio = ?, impedimento = ?, responsavel = ?, proxima_acao = ?, atualizada_em = ? WHERE id = ?`,
+					EstagioImpedido, imp, resp, prox, agora, decPtr.ID); err != nil {
+					return err
+				}
+				decPtr.Estagio = EstagioImpedido
+				decPtr.Impedimento = &imp
+				decPtr.Responsavel = &resp
+				decPtr.ProximaAcao = &prox
+				decPtr.AtualizadaEm = agora
+				aval.DecisaoUnica = decPtr
+				aval.Estagio = EstagioImpedido
+				aval.Acao = AcaoClasseBloquearImpedimento
+				if err := s.registrar(ctx, tx, evento{
+					coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref,
+					tipo: "us.classe_impedimento",
+					detalhe: map[string]any{
+						"ciclo":           ciclo,
+						"rodada":          n.Rodada,
+						"pr_url":          n.PRURL,
+						"classe_causa":    n.ClasseCausa,
+						"escalada_codigo": decPtr.EscaladaCodigo,
+						"impedimento":     imp,
+						"responsavel":     resp,
+						"proxima_acao":    prox,
+					},
+				}); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -952,12 +1166,23 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 			return err
 		}
 
-		// O2: se a escalada já está resolvida e repetem --resolver (replay idêntico), retorna intacto
-		// sem recalcular MAX(rodada) nem avançar rodada_decisao!
+		// O2 + B4: se a escalada já está resolvida e repetem --resolver (replay idêntico), retorna intacto
+		// somente se o item/pendência não mudou de versão.
 		if d.Resolver && ex.Status == StatusDecisaoClasseResolvida {
 			if d.PendenciaChave == nil || (ex.PendenciaChave != nil && strings.EqualFold(*d.PendenciaChave, *ex.PendenciaChave)) {
-				out = ex
-				return nil
+				mesmaVerItem := true
+				if ex.PendenciaNumero != nil && ex.PendenciaItemCodigo != nil && ex.PendenciaItemVersao != nil {
+					var vAtual int
+					if errV := tx.QueryRowContext(ctx, `SELECT resposta_versao FROM pendencia_item
+						WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND item_codigo = ?`,
+						alvo.Projeto, alvo.Ref, *ex.PendenciaNumero, *ex.PendenciaItemCodigo).Scan(&vAtual); errV == nil && vAtual != *ex.PendenciaItemVersao {
+						mesmaVerItem = false
+					}
+				}
+				if mesmaVerItem {
+					out = ex
+					return nil
+				}
 			}
 		}
 
@@ -968,13 +1193,19 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 		if d.PendenciaChave != nil {
 			pendEfetiva = d.PendenciaChave
 		}
+		itemEfetivo := ex.PendenciaItemCodigo
+		if d.ItemCodigo != nil && strings.TrimSpace(*d.ItemCodigo) != "" {
+			ic := strings.TrimSpace(*d.ItemCodigo)
+			itemEfetivo = &ic
+		}
 		var pendTipo, pendTexto, pendAbertaEm string
-		var pendDetalhe, pendSlug, pendRespondidaEm, pendResolvidaEm, pendResposta, pendOpcoes sql.NullString
-		var pendRespOpcao sql.NullInt64
-		var pendAberta bool
+		var pendDetalhe, pendSlug, pendRespondidaEm, pendResolvidaEm, pendResposta, pendOpcoes, pendLotePR sql.NullString
+		var pendRespOpcao, pendLoteCiclo sql.NullInt64
+		var pendAberta, pendEhLote bool
 		var pendValidada bool
 		var pendChaveNorm string
 		var pendNumero *int
+		var pendItemVersao *int
 		if pendEfetiva != nil && *pendEfetiva != "" {
 			pRef, errP := refs.ParsePend(*pendEfetiva)
 			if errP != nil {
@@ -983,8 +1214,8 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 			if (pRef.US.Projeto != "" && pRef.US.Projeto != alvo.Projeto) || pRef.US.Ref != alvo.Ref {
 				return uso(fmt.Sprintf("pendência %q não pertence à US %s", *pendEfetiva, alvo.Chave()), "informe uma pendência desta US")
 			}
-			errQ := tx.QueryRowContext(ctx, `SELECT tipo, texto, detalhe, slug, aberta, aberta_em, resposta, resposta_opcao, opcoes, respondida_em, resolvida_em FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
-				alvo.Projeto, alvo.Ref, pRef.Numero).Scan(&pendTipo, &pendTexto, &pendDetalhe, &pendSlug, &pendAberta, &pendAbertaEm, &pendResposta, &pendRespOpcao, &pendOpcoes, &pendRespondidaEm, &pendResolvidaEm)
+			errQ := tx.QueryRowContext(ctx, `SELECT tipo, texto, detalhe, slug, aberta, aberta_em, resposta, resposta_opcao, opcoes, respondida_em, resolvida_em, eh_lote, lote_pr_url, lote_ciclo FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
+				alvo.Projeto, alvo.Ref, pRef.Numero).Scan(&pendTipo, &pendTexto, &pendDetalhe, &pendSlug, &pendAberta, &pendAbertaEm, &pendResposta, &pendRespOpcao, &pendOpcoes, &pendRespondidaEm, &pendResolvidaEm, &pendEhLote, &pendLotePR, &pendLoteCiclo)
 			if errQ == sql.ErrNoRows {
 				return naoEncontrado(fmt.Sprintf("pendência %s não encontrada na US %s", *pendEfetiva, alvo.Chave()), "abra ou importe a pendência antes de vinculá-la à decisão")
 			}
@@ -1002,152 +1233,245 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 					Exit:     output.ExitConflict,
 				}
 			}
-			// O2: comparação EXATA por pendencia_numero (BIGINT) contra todas as outras escaladas
-			// (outra classe, outra PR ou episódio anterior da mesma classe). Zero LIKE!
-			var outraClasse, outraPR, outraEsc string
-			errOut := tx.QueryRowContext(ctx, `SELECT classe_causa, pr_url, escalada_codigo FROM revisao_classe_decisao
-				WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND id <> ?
-				LIMIT 1`,
-				alvo.Projeto, alvo.Ref, pRef.Numero, ex.ID).Scan(&outraClasse, &outraPR, &outraEsc)
-			if errOut == nil {
+			// US #158: nunca misturar vínculo simples em lote nem vínculo por item em pendência simples.
+			if pendEhLote && (itemEfetivo == nil || *itemEfetivo == "") {
 				return &output.Error{
 					Code:     CodigoPendenciaNaoCorrespondente,
-					Cause:    fmt.Sprintf("pendência %s já está associada à escalada %s (classe %q, PR %s)", pendChaveNorm, outraEsc, outraClasse, outraPR),
-					Recovery: "abra e responda uma pendência específica desta escalada, classe e PR",
-					Exit:     output.ExitConflict,
-				}
-			} else if errOut != sql.ErrNoRows {
-				return errOut
-			}
-
-			// O2 R7: ordem temporal obrigatória — pendência aberta ou respondida ANTES da escalada
-			// (ex.: resposta anterior ao 1º achado ou P2 da R3 usada no episódio 2 da R6) JAMAIS resolve!
-			marcoEscalada := ex.CriadaEm
-			if ex.EscaladaEm != nil && *ex.EscaladaEm != "" {
-				marcoEscalada = *ex.EscaladaEm
-			}
-			if pendAbertaEm != "" && marcoEscalada != "" && pendAbertaEm < marcoEscalada {
-				return &output.Error{
-					Code:     CodigoPendenciaNaoCorrespondente,
-					Cause:    fmt.Sprintf("pendência %s foi aberta antes da escalada %s (%s < %s)", pendChaveNorm, ex.EscaladaCodigo, pendAbertaEm, marcoEscalada),
-					Recovery: "abra e responda uma pendência após a abertura da escalada " + ex.EscaladaCodigo,
+					Cause:    fmt.Sprintf("pendência %s é um lote consolidado e exige --item <codigo> específico para a classe %q", pendChaveNorm, d.ClasseCausa),
+					Recovery: "informe --item <codigo> correspondente à escalada " + ex.EscaladaCodigo,
 					Exit:     output.ExitConflict,
 				}
 			}
-			if pendRespondidaEm.Valid && pendRespondidaEm.String != "" && marcoEscalada != "" && pendRespondidaEm.String < marcoEscalada {
+			if !pendEhLote && itemEfetivo != nil && *itemEfetivo != "" {
 				return &output.Error{
 					Code:     CodigoPendenciaNaoCorrespondente,
-					Cause:    fmt.Sprintf("pendência %s foi respondida antes da escalada %s (%s < %s)", pendChaveNorm, ex.EscaladaCodigo, pendRespondidaEm.String, marcoEscalada),
-					Recovery: "obtenha uma resposta humana após a abertura da escalada " + ex.EscaladaCodigo,
+					Cause:    fmt.Sprintf("pendência %s é simples (não consolidada) e não aceita --item %q", pendChaveNorm, *itemEfetivo),
+					Recovery: "remova --item ou vincule uma pendência consolidada",
 					Exit:     output.ExitConflict,
 				}
 			}
-			// O2 R7: desempate monotônico no mesmo segundo via evento.id (impede pendência aberta/respondida
-			// antes da escalada no mesmo segundo de relógio, como contrato/anterior).
-			var escEvID, pendAddEvID, pendRespEvID int64
-			_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM evento
-				WHERE projeto = ? AND ref = ? AND tipo = 'us.classe_escalada' AND detalhe LIKE ?`,
-				alvo.Projeto, alvo.Ref, "%\"escalada_codigo\":\""+ex.EscaladaCodigo+"\"%").Scan(&escEvID)
-			if escEvID > 0 {
-				padPendID := "%\"id\":\"" + refs.PendID(alvo.Ref, pRef.Numero) + "\"%"
-				_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM evento
-					WHERE projeto = ? AND ref = ? AND tipo = 'pend.add' AND detalhe LIKE ?`,
-					alvo.Projeto, alvo.Ref, padPendID).Scan(&pendAddEvID)
-				if pendAddEvID > 0 && pendAddEvID < escEvID {
+			if pendEhLote {
+				// Exclusividade por (pendencia_numero, pendencia_item_codigo).
+				var outraClasse, outraPR, outraEsc string
+				errOut := tx.QueryRowContext(ctx, `SELECT classe_causa, pr_url, escalada_codigo FROM revisao_classe_decisao
+					WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND pendencia_item_codigo = ? AND id <> ?
+					LIMIT 1`,
+					alvo.Projeto, alvo.Ref, pRef.Numero, *itemEfetivo, ex.ID).Scan(&outraClasse, &outraPR, &outraEsc)
+				if errOut == nil {
 					return &output.Error{
 						Code:     CodigoPendenciaNaoCorrespondente,
-						Cause:    fmt.Sprintf("pendência %s foi aberta antes da escalada %s (evento %d < %d)", pendChaveNorm, ex.EscaladaCodigo, pendAddEvID, escEvID),
+						Cause:    fmt.Sprintf("item %q da pendência %s já está associado à escalada %s (classe %q, PR %s)", *itemEfetivo, pendChaveNorm, outraEsc, outraClasse, outraPR),
+						Recovery: "use o item específico desta escalada, classe e PR",
+						Exit:     output.ExitConflict,
+					}
+				} else if errOut != sql.ErrNoRows {
+					return errOut
+				}
+				var itemClasse, itemEsc sql.NullString
+				var itemVersao int
+				var itemDivergencia bool
+				errIt := tx.QueryRowContext(ctx, `SELECT classe_causa, escalada_codigo, opcoes, resposta_opcao, resposta_texto, respondida_em, resposta_versao, divergencia_pos_consumo
+					FROM pendencia_item WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND item_codigo = ?`,
+					alvo.Projeto, alvo.Ref, pRef.Numero, *itemEfetivo).Scan(&itemClasse, &itemEsc, &pendOpcoes, &pendRespOpcao, &pendResposta, &pendRespondidaEm, &itemVersao, &itemDivergencia)
+				if errIt == sql.ErrNoRows {
+					return &output.Error{
+						Code:     CodigoPendenciaNaoCorrespondente,
+						Cause:    fmt.Sprintf("item %q não existe na pendência consolidada %s", *itemEfetivo, pendChaveNorm),
+						Recovery: "informe o código exato do item da pendência " + pendChaveNorm,
+						Exit:     output.ExitConflict,
+					}
+				}
+				if errIt != nil {
+					return errIt
+				}
+				// B1: exige escopo exato do lote (PR e ciclo) e vínculo explícito não vazio de escalada e classe!
+				if !pendLotePR.Valid || pendLotePR.String != d.PRURL || !pendLoteCiclo.Valid || int(pendLoteCiclo.Int64) != ciclo {
+					return &output.Error{
+						Code:     CodigoPendenciaNaoCorrespondente,
+						Cause:    fmt.Sprintf("lote %s pertence a outro escopo (PR %q ciclo %d != PR %q ciclo %d)", pendChaveNorm, pendLotePR.String, pendLoteCiclo.Int64, d.PRURL, ciclo),
+						Recovery: "vincule um item do lote da mesma PR e ciclo do episódio",
+						Exit:     output.ExitConflict,
+					}
+				}
+				if !itemEsc.Valid || strings.TrimSpace(itemEsc.String) == "" || !strings.EqualFold(strings.TrimSpace(itemEsc.String), ex.EscaladaCodigo) {
+					return &output.Error{
+						Code:     CodigoPendenciaNaoCorrespondente,
+						Cause:    fmt.Sprintf("item %q da pendência %s não está vinculado explicitamente à escalada %s (encontrado: %q)", *itemEfetivo, pendChaveNorm, ex.EscaladaCodigo, itemEsc.String),
+						Recovery: "use o item gerado para a escalada " + ex.EscaladaCodigo,
+						Exit:     output.ExitConflict,
+					}
+				}
+				if !itemClasse.Valid || strings.TrimSpace(itemClasse.String) == "" || !strings.EqualFold(strings.TrimSpace(itemClasse.String), d.ClasseCausa) {
+					return &output.Error{
+						Code:     CodigoPendenciaNaoCorrespondente,
+						Cause:    fmt.Sprintf("item %q da pendência %s não está vinculado explicitamente à classe %q (encontrado: %q)", *itemEfetivo, pendChaveNorm, d.ClasseCausa, itemClasse.String),
+						Recovery: "use o item da classe " + d.ClasseCausa,
+						Exit:     output.ExitConflict,
+					}
+				}
+				if itemDivergencia {
+					return &output.Error{
+						Code:     "divergencia_pos_consumo",
+						Cause:    fmt.Sprintf("item %q da pendência %s teve alteração após consumo e está bloqueado para análise", *itemEfetivo, pendChaveNorm),
+						Recovery: "revise o histórico de respostas do item antes de avançar",
+						Exit:     output.ExitConflict,
+					}
+				}
+				vCopy := itemVersao
+				pendItemVersao = &vCopy
+				pendValidada = true
+			} else {
+				// O2: comparação EXATA por pendencia_numero (BIGINT) contra todas as outras escaladas
+				// (outra classe, outra PR ou episódio anterior da mesma classe). Zero LIKE!
+				var outraClasse, outraPR, outraEsc string
+				errOut := tx.QueryRowContext(ctx, `SELECT classe_causa, pr_url, escalada_codigo FROM revisao_classe_decisao
+					WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND id <> ?
+					LIMIT 1`,
+					alvo.Projeto, alvo.Ref, pRef.Numero, ex.ID).Scan(&outraClasse, &outraPR, &outraEsc)
+				if errOut == nil {
+					return &output.Error{
+						Code:     CodigoPendenciaNaoCorrespondente,
+						Cause:    fmt.Sprintf("pendência %s já está associada à escalada %s (classe %q, PR %s)", pendChaveNorm, outraEsc, outraClasse, outraPR),
+						Recovery: "abra e responda uma pendência específica desta escalada, classe e PR",
+						Exit:     output.ExitConflict,
+					}
+				} else if errOut != sql.ErrNoRows {
+					return errOut
+				}
+
+				// O2 R7: ordem temporal obrigatória — pendência aberta ou respondida ANTES da escalada
+				// (ex.: resposta anterior ao 1º achado ou P2 da R3 usada no episódio 2 da R6) JAMAIS resolve!
+				marcoEscalada := ex.CriadaEm
+				if ex.EscaladaEm != nil && *ex.EscaladaEm != "" {
+					marcoEscalada = *ex.EscaladaEm
+				}
+				if pendAbertaEm != "" && marcoEscalada != "" && pendAbertaEm < marcoEscalada {
+					return &output.Error{
+						Code:     CodigoPendenciaNaoCorrespondente,
+						Cause:    fmt.Sprintf("pendência %s foi aberta antes da escalada %s (%s < %s)", pendChaveNorm, ex.EscaladaCodigo, pendAbertaEm, marcoEscalada),
 						Recovery: "abra e responda uma pendência após a abertura da escalada " + ex.EscaladaCodigo,
 						Exit:     output.ExitConflict,
 					}
 				}
-				_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM evento
-					WHERE projeto = ? AND ref = ? AND tipo IN ('pend.responder', 'pend.resolver') AND detalhe LIKE ?`,
-					alvo.Projeto, alvo.Ref, padPendID).Scan(&pendRespEvID)
-				if pendRespEvID > 0 && pendRespEvID < escEvID {
+				if pendRespondidaEm.Valid && pendRespondidaEm.String != "" && marcoEscalada != "" && pendRespondidaEm.String < marcoEscalada {
 					return &output.Error{
 						Code:     CodigoPendenciaNaoCorrespondente,
-						Cause:    fmt.Sprintf("pendência %s foi respondida antes da escalada %s (evento %d < %d)", pendChaveNorm, ex.EscaladaCodigo, pendRespEvID, escEvID),
+						Cause:    fmt.Sprintf("pendência %s foi respondida antes da escalada %s (%s < %s)", pendChaveNorm, ex.EscaladaCodigo, pendRespondidaEm.String, marcoEscalada),
 						Recovery: "obtenha uma resposta humana após a abertura da escalada " + ex.EscaladaCodigo,
 						Exit:     output.ExitConflict,
 					}
 				}
-			}
-
-			// O2: valida vínculo exato com a escalada/PR alvo.
-			jaVinculada := ex.PendenciaNumero != nil && *ex.PendenciaNumero == pRef.Numero
-			if !jaVinculada {
-				corpus := pendTexto + "\n" + pendDetalhe.String + "\n" + pendSlug.String
-				corpusLower := strings.ToLower(corpus)
-				codigosNoCorpus := reCodigoEscalada.FindAllString(corpusLower, -1)
-				casaEscalada := false
-				if len(codigosNoCorpus) > 0 {
-					for _, c := range codigosNoCorpus {
-						if strings.EqualFold(c, ex.EscaladaCodigo) {
-							casaEscalada = true
-							break
-						}
-					}
-					if !casaEscalada {
+				// O2 R7: desempate monotônico no mesmo segundo via evento.id (impede pendência aberta/respondida
+				// antes da escalada no mesmo segundo de relógio, como contrato/anterior).
+				var escEvID, pendAddEvID, pendRespEvID int64
+				_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM evento
+					WHERE projeto = ? AND ref = ? AND tipo = 'us.classe_escalada' AND detalhe LIKE ?`,
+					alvo.Projeto, alvo.Ref, "%\"escalada_codigo\":\""+ex.EscaladaCodigo+"\"%").Scan(&escEvID)
+				if escEvID > 0 {
+					padPendID := "%\"id\":\"" + refs.PendID(alvo.Ref, pRef.Numero) + "\"%"
+					_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM evento
+						WHERE projeto = ? AND ref = ? AND tipo = 'pend.add' AND detalhe LIKE ?`,
+						alvo.Projeto, alvo.Ref, padPendID).Scan(&pendAddEvID)
+					if pendAddEvID > 0 && pendAddEvID < escEvID {
 						return &output.Error{
 							Code:     CodigoPendenciaNaoCorrespondente,
-							Cause:    fmt.Sprintf("pendência %s referencia outra escalada (%s) e não %s", pendChaveNorm, codigosNoCorpus[0], ex.EscaladaCodigo),
-							Recovery: "use a pendência gerada para o código de escalada " + ex.EscaladaCodigo,
+							Cause:    fmt.Sprintf("pendência %s foi aberta antes da escalada %s (evento %d < %d)", pendChaveNorm, ex.EscaladaCodigo, pendAddEvID, escEvID),
+							Recovery: "abra e responda uma pendência após a abertura da escalada " + ex.EscaladaCodigo,
+							Exit:     output.ExitConflict,
+						}
+					}
+					_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM evento
+						WHERE projeto = ? AND ref = ? AND tipo IN ('pend.responder', 'pend.resolver') AND detalhe LIKE ?`,
+						alvo.Projeto, alvo.Ref, padPendID).Scan(&pendRespEvID)
+					if pendRespEvID > 0 && pendRespEvID < escEvID {
+						return &output.Error{
+							Code:     CodigoPendenciaNaoCorrespondente,
+							Cause:    fmt.Sprintf("pendência %s foi respondida antes da escalada %s (evento %d < %d)", pendChaveNorm, ex.EscaladaCodigo, pendRespEvID, escEvID),
+							Recovery: "obtenha uma resposta humana após a abertura da escalada " + ex.EscaladaCodigo,
 							Exit:     output.ExitConflict,
 						}
 					}
 				}
-				// O2 R8: elimina a exceção do primeiro episódio — EXIGE o código exato da escalada em TODOS os episódios (>= 1)!
-				if !casaEscalada {
-					return &output.Error{
-						Code:     CodigoPendenciaNaoCorrespondente,
-						Cause:    fmt.Sprintf("pendência %s não contém o código exato da escalada %s (episódio %d)", pendChaveNorm, ex.EscaladaCodigo, ex.Sequencia),
-						Recovery: "importe e responda a pendência gerada para " + ex.EscaladaCodigo,
-						Exit:     output.ExitConflict,
+
+				// O2: valida vínculo exato com a escalada/PR alvo.
+				jaVinculada := ex.PendenciaNumero != nil && *ex.PendenciaNumero == pRef.Numero
+				if !jaVinculada {
+					corpus := pendTexto + "\n" + pendDetalhe.String + "\n" + pendSlug.String
+					corpusLower := strings.ToLower(corpus)
+					codigosNoCorpus := reCodigoEscalada.FindAllString(corpusLower, -1)
+					casaEscalada := false
+					if len(codigosNoCorpus) > 0 {
+						for _, c := range codigosNoCorpus {
+							if strings.EqualFold(c, ex.EscaladaCodigo) {
+								casaEscalada = true
+								break
+							}
+						}
+						if !casaEscalada {
+							return &output.Error{
+								Code:     CodigoPendenciaNaoCorrespondente,
+								Cause:    fmt.Sprintf("pendência %s referencia outra escalada (%s) e não %s", pendChaveNorm, codigosNoCorpus[0], ex.EscaladaCodigo),
+								Recovery: "use a pendência gerada para o código de escalada " + ex.EscaladaCodigo,
+								Exit:     output.ExitConflict,
+							}
+						}
+					}
+					// O2 R8: elimina a exceção do primeiro episódio — EXIGE o código exato da escalada em TODOS os episódios (>= 1)!
+					if !casaEscalada {
+						return &output.Error{
+							Code:     CodigoPendenciaNaoCorrespondente,
+							Cause:    fmt.Sprintf("pendência %s não contém o código exato da escalada %s (episódio %d)", pendChaveNorm, ex.EscaladaCodigo, ex.Sequencia),
+							Recovery: "importe e responda a pendência gerada para " + ex.EscaladaCodigo,
+							Exit:     output.ExitConflict,
+						}
+					}
+					casaPR, mencionaOutraPR := corpusCasaPR(corpus, d.PRURL)
+					if mencionaOutraPR && !casaPR {
+						return &output.Error{
+							Code:     CodigoPendenciaNaoCorrespondente,
+							Cause:    fmt.Sprintf("pendência %s pertence a outra PR e não à PR alvo %s", pendChaveNorm, d.PRURL),
+							Recovery: "use a pendência específica da PR " + d.PRURL,
+							Exit:     output.ExitConflict,
+						}
+					}
+					// Se há múltiplas PRs distintas com a mesma classe nesta US/ciclo, exige identificação explícita da PR ou escalada!
+					var qtdPRsClasse int
+					if err := tx.QueryRowContext(ctx, `SELECT COUNT(DISTINCT pr_url) FROM revisao_achado
+						WHERE projeto = ? AND ref = ? AND ciclo = ? AND classe_causa = ?`,
+						alvo.Projeto, alvo.Ref, ciclo, d.ClasseCausa).Scan(&qtdPRsClasse); err != nil {
+						return err
+					}
+					// O2 R6: identificador exato da classe (com fronteiras de palavra — "alfa" NÃO casa "alfabeto"!).
+					casaClasse := contemIdentificadorExato(corpus, d.ClasseCausa)
+					// O2 R5: a URL da PR sozinha NUNCA satisfaz o vínculo sem o código da escalada ou a classe alvo!
+					// (Impede que "Redesenhar beta em <URL>" resolva a escalada da classe "alfa".)
+					if !casaEscalada && !casaClasse {
+						return &output.Error{
+							Code:     CodigoPendenciaNaoCorrespondente,
+							Cause:    fmt.Sprintf("pendência %s não menciona o código da escalada %s nem a classe %q", pendChaveNorm, ex.EscaladaCodigo, d.ClasseCausa),
+							Recovery: "abra a pendência citando o código da escalada (" + ex.EscaladaCodigo + ") e a classe " + d.ClasseCausa + " antes de vinculá-la",
+							Exit:     output.ExitConflict,
+						}
+					}
+					if qtdPRsClasse > 1 && !casaEscalada && !casaPR {
+						return &output.Error{
+							Code:     CodigoPendenciaNaoCorrespondente,
+							Cause:    fmt.Sprintf("pendência %s não identifica explicitamente a PR %s nem a escalada %s (há %d PRs com a classe %q)", pendChaveNorm, d.PRURL, ex.EscaladaCodigo, qtdPRsClasse, d.ClasseCausa),
+							Recovery: "cite o código da escalada (" + ex.EscaladaCodigo + ") ou a PR alvo na pendência",
+							Exit:     output.ExitConflict,
+						}
 					}
 				}
-				casaPR, mencionaOutraPR := corpusCasaPR(corpus, d.PRURL)
-				if mencionaOutraPR && !casaPR {
-					return &output.Error{
-						Code:     CodigoPendenciaNaoCorrespondente,
-						Cause:    fmt.Sprintf("pendência %s pertence a outra PR e não à PR alvo %s", pendChaveNorm, d.PRURL),
-						Recovery: "use a pendência específica da PR " + d.PRURL,
-						Exit:     output.ExitConflict,
-					}
-				}
-				// Se há múltiplas PRs distintas com a mesma classe nesta US/ciclo, exige identificação explícita da PR ou escalada!
-				var qtdPRsClasse int
-				if err := tx.QueryRowContext(ctx, `SELECT COUNT(DISTINCT pr_url) FROM revisao_achado
-					WHERE projeto = ? AND ref = ? AND ciclo = ? AND classe_causa = ?`,
-					alvo.Projeto, alvo.Ref, ciclo, d.ClasseCausa).Scan(&qtdPRsClasse); err != nil {
-					return err
-				}
-				// O2 R6: identificador exato da classe (com fronteiras de palavra — "alfa" NÃO casa "alfabeto"!).
-				casaClasse := contemIdentificadorExato(corpus, d.ClasseCausa)
-				// O2 R5: a URL da PR sozinha NUNCA satisfaz o vínculo sem o código da escalada ou a classe alvo!
-				// (Impede que "Redesenhar beta em <URL>" resolva a escalada da classe "alfa".)
-				if !casaEscalada && !casaClasse {
-					return &output.Error{
-						Code:     CodigoPendenciaNaoCorrespondente,
-						Cause:    fmt.Sprintf("pendência %s não menciona o código da escalada %s nem a classe %q", pendChaveNorm, ex.EscaladaCodigo, d.ClasseCausa),
-						Recovery: "abra a pendência citando o código da escalada (" + ex.EscaladaCodigo + ") e a classe " + d.ClasseCausa + " antes de vinculá-la",
-						Exit:     output.ExitConflict,
-					}
-				}
-				if qtdPRsClasse > 1 && !casaEscalada && !casaPR {
-					return &output.Error{
-						Code:     CodigoPendenciaNaoCorrespondente,
-						Cause:    fmt.Sprintf("pendência %s não identifica explicitamente a PR %s nem a escalada %s (há %d PRs com a classe %q)", pendChaveNorm, d.PRURL, ex.EscaladaCodigo, qtdPRsClasse, d.ClasseCausa),
-						Recovery: "cite o código da escalada (" + ex.EscaladaCodigo + ") ou a PR alvo na pendência",
-						Exit:     output.ExitConflict,
-					}
-				}
+				pendValidada = true
 			}
-			pendValidada = true
 		}
 
 		agora := s.agora()
 		novoStatus := ex.Status
+		novoEstagio := ex.Estagio
+		if novoEstagio == "" {
+			novoEstagio = EstagioAguardandoDecisao
+		}
 		var decisaoEm any = ex.DecisaoEm
 		var rodadaDecisao any = ex.RodadaDecisao
 		if d.Resolver {
@@ -1171,6 +1495,7 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 				}
 			}
 			novoStatus = StatusDecisaoClasseResolvida
+			novoEstagio = EstagioResolvido
 			if ex.DecisaoEm == nil {
 				if pendRespondidaEm.Valid && strings.TrimSpace(pendRespondidaEm.String) != "" {
 					decisaoEm = pendRespondidaEm.String
@@ -1186,6 +1511,8 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 				return err
 			}
 			rodadaDecisao = maxRod
+			// B4: não grava consumida_em aqui; o consumo só ocorre quando há despacho/retomada real,
+			// permitindo edição e reabertura do episódio antes de qualquer efeito externo!
 		}
 		var pendGravar any = d.PendenciaChave
 		if pendChaveNorm != "" {
@@ -1194,14 +1521,17 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 		if _, err := tx.ExecContext(ctx, `UPDATE revisao_classe_decisao
 			SET pendencia_numero = COALESCE(?, pendencia_numero),
 			    pendencia_chave = COALESCE(?, pendencia_chave),
+			    pendencia_item_codigo = COALESCE(?, pendencia_item_codigo),
+			    pendencia_item_versao = COALESCE(?, pendencia_item_versao),
 			    alternativas = COALESCE(?, alternativas),
 			    evidencias = COALESCE(?, evidencias),
 			    status = ?,
+			    estagio = ?,
 			    rodada_decisao = ?,
 			    decisao_em = ?,
 			    atualizada_em = ?
 			WHERE id = ?`,
-			pendNumero, pendGravar, d.Alternativas, d.Evidencias, novoStatus, rodadaDecisao, decisaoEm, agora, ex.ID); err != nil {
+			pendNumero, pendGravar, itemEfetivo, pendItemVersao, d.Alternativas, d.Evidencias, novoStatus, novoEstagio, rodadaDecisao, decisaoEm, agora, ex.ID); err != nil {
 			return err
 		}
 		row2 := tx.QueryRowContext(ctx, `SELECT `+colsDecisaoClasse+`
@@ -1330,10 +1660,7 @@ func (s *Store) ConsultarRecorrencia(ctx context.Context, coord *Coordenador, f 
 
 		// 3. Decisões (todos os episódios preservados em ordem; decMap aponta para o episódio mais recente)
 		whereD, argsD := montarFiltro("d")
-		rowsD, err := tx.QueryContext(ctx, `SELECT d.id, d.projeto, d.ref, d.onda_id, d.ciclo, d.pr_url, d.classe_causa,
-			d.sequencia, d.escalada_codigo, d.primeira_rodada, d.primeira_em, d.escalada_rodada, d.escalada_em,
-			d.pendencia_numero, d.pendencia_chave, d.alternativas, d.evidencias,
-			d.status, d.rodada_decisao, d.decisao_em, d.criada_em, d.atualizada_em
+		rowsD, err := tx.QueryContext(ctx, `SELECT `+colsDecisaoClasseAlias("d")+`
 			FROM revisao_classe_decisao d
 			JOIN onda o ON o.id = d.onda_id
 			WHERE `+whereD+`
@@ -1379,7 +1706,7 @@ func (s *Store) ConsultarRecorrencia(ctx context.Context, coord *Coordenador, f 
 				cp := d
 				dec = &cp
 			}
-			out.Avaliacoes = append(out.Avaliacoes, avaliarClasseDeAchados(k.pr, k.classe, grupos[k], dec))
+			out.Avaliacoes = append(out.Avaliacoes, avaliarClasseDeAchados(k.pr, k.classe, grupos[k], dec, "", false))
 		}
 		return nil
 	})

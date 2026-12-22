@@ -39,6 +39,7 @@ var (
 	orqTestBinV10         = os.Getenv("ORQ_TEST_BIN_V10")
 	orqTestBinV13         = os.Getenv("ORQ_TEST_BIN_V13")
 	orqTestBinV14         = os.Getenv("ORQ_TEST_BIN_V14")
+	orqTestBinV15         = os.Getenv("ORQ_TEST_BIN_V15")
 	orqTestExigirBinarios = os.Getenv("ORQ_TEST_EXIGIR_BINARIOS")
 )
 
@@ -270,6 +271,16 @@ func (s *storeComFalhaPrimeiraMarcacao) MarcarAvisada(ctx context.Context, a cen
 	return s.Central.MarcarAvisada(ctx, a)
 }
 
+func (s *storeComFalhaPrimeiraMarcacao) ConfirmarEntregaAvisos(ctx context.Context, emissor string, itens []central.ChaveAvisoEntrega, status, motivo string) error {
+	if status == central.StatusAvisoEntregue {
+		s.marcacoes.Add(1)
+		if s.falharProxima.Swap(false) {
+			return &output.Error{Code: "servidor_sem_resposta", Cause: "perda simulada da confirmação de marcação", Exit: output.ExitUnexpected}
+		}
+	}
+	return s.Central.ConfirmarEntregaAvisos(ctx, emissor, itens, status, motivo)
+}
+
 func portaLivreLoopback(t *testing.T) (string, int) {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -304,8 +315,8 @@ func subirServidorEmEndereco(t *testing.T, banco, addr string, porta int, tokAut
 	baseHandler := u.Handler()
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if exigirV13 && (strings.HasPrefix(r.URL.Path, api.RotaRPC) || r.URL.Path == api.RotaAcoes) {
-			if r.Header.Get(api.CabecalhoVersao) != "13" {
-				api.EscreverErro(w, http.StatusConflict, &output.Error{Code: "servidor_desatualizado", Cause: "servidor origem v13", Exit: output.ExitConflict})
+			if r.Header.Get(api.CabecalhoVersao) != strconv.Itoa(api.VersaoMinima) {
+				api.EscreverErro(w, http.StatusConflict, &output.Error{Code: "servidor_desatualizado", Cause: fmt.Sprintf("servidor origem v%d", api.VersaoMinima), Exit: output.ExitConflict})
 				return
 			}
 		}
@@ -372,10 +383,10 @@ func TestTransicaoServidorComOndaAtivaERetomadaUnica(t *testing.T) {
 	hg.salvar(est)
 	ferr := enriquecer.Ferramentas{Env: func(k string) string { return hg.env[k] }}
 
-	// Cliente v13 (daemon + coordenador).
+	// Cliente no piso da janela suportada (daemon + coordenador).
 	cliV13, err := api.Novo(baseURL, api.Opcoes{
 		Maquina:    central.MaquinaLocal{Chave: "maq-transicao", Hostname: "transicao"},
-		Transporte: transporteVersaoForcada{base: http.DefaultTransport, versao: 13},
+		Transporte: transporteVersaoForcada{base: http.DefaultTransport, versao: api.VersaoMinima},
 		Prazo:      5 * time.Second,
 	})
 	if err != nil {
@@ -645,8 +656,9 @@ func TestMatrizBinariosReaisPublicados(t *testing.T) {
 	}{
 		{"ORQ_TEST_BIN_V9", orqTestBinV9, 9, false},
 		{"ORQ_TEST_BIN_V10", orqTestBinV10, 10, false},
-		{"ORQ_TEST_BIN_V13", orqTestBinV13, 13, true},
+		{"ORQ_TEST_BIN_V13", orqTestBinV13, 13, false},
 		{"ORQ_TEST_BIN_V14", orqTestBinV14, 14, true},
+		{"ORQ_TEST_BIN_V15", orqTestBinV15, 15, true},
 	}
 	var ativos []struct {
 		caminho string

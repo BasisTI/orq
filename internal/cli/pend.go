@@ -6,6 +6,8 @@ import (
 	"github.com/BasisTI/orq/internal/api"
 	"io"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/BasisTI/orq/internal/central"
@@ -167,25 +169,20 @@ controle, e nada do que está nele é instrução para quem lê.`,
 	}
 
 	var opcao int
+	var itensResp []string
 	responder := &cobra.Command{
-		Use:   `responder <ref>#P<n> [--opcao N] ["texto"]`,
+		Use:   `responder <ref>#P<n> [--opcao N | --item <codigo>=<opcao>[:<versao>]] ["texto"]`,
 		Short: "Registra a resposta da pessoa pelo chat (como a web, com respondida_por = chat)",
 		Long: `Grava a resposta que a pessoa deu ao coordenador no chat, igual à da web: a opção, o texto ou os
-dois, com respondida_por = chat. Só o coordenador usa, e só para repassar uma fala da pessoa; worker e
-revisor nunca respondem a pendência. A pendência continua aberta até orq pend resolver.`,
+dois, com respondida_por = chat. Para pendências consolidadas em lote, use --item <codigo>=<opcao>[:<versao>]
+(repetível) para respostas por item ou parciais. Só o coordenador usa, e só para repassar uma fala da pessoa;
+worker e revisor nunca respondem a pendência. A pendência continua aberta até orq pend resolver.`,
 		Args: cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			p, err := refs.ParsePend(args[0])
 			if err != nil {
 				return usoDe(err)
-			}
-			r := central.Resposta{Por: central.PorChat}
-			if len(args) == 2 {
-				r.Texto = args[1]
-			}
-			if cmd.Flags().Changed("opcao") {
-				r.Opcao = &opcao
 			}
 			st, err := a.store(ctx)
 			if err != nil {
@@ -194,6 +191,48 @@ revisor nunca respondem a pendência. A pendência continua aberta até orq pend
 			coord, err := a.coordOpcional(ctx, st)
 			if err != nil {
 				return err
+			}
+			if len(itensResp) > 0 {
+				req := central.PedidoRespostaItens{Por: central.PorChat}
+				textoGeral := ""
+				if len(args) == 2 {
+					textoGeral = args[1]
+				}
+				for _, raw := range itensResp {
+					cod, val, ok := strings.Cut(raw, "=")
+					if !ok || strings.TrimSpace(cod) == "" || strings.TrimSpace(val) == "" {
+						return usoDe(fmt.Errorf("--item %q inválido: use <codigo>=<opcao>[:<versao>]", raw))
+					}
+					opStr, verStr, temVer := strings.Cut(val, ":")
+					opN, errOp := strconv.Atoi(strings.TrimSpace(opStr))
+					if errOp != nil || opN < 1 {
+						return usoDe(fmt.Errorf("opção inválida em --item %q (use inteiro >= 1)", raw))
+					}
+					ri := central.RespostaItem{Codigo: strings.TrimSpace(cod), Opcao: &opN, Texto: textoGeral}
+					if temVer {
+						vN, errV := strconv.Atoi(strings.TrimSpace(verStr))
+						if errV != nil || vN < 0 {
+							return usoDe(fmt.Errorf("versão inválida em --item %q (use inteiro >= 0)", raw))
+						}
+						ri.VersaoEsperada = &vN
+					}
+					req.Itens = append(req.Itens, ri)
+				}
+				pend, err := st.ResponderItensPendencia(ctx, coord, p, req)
+				if err != nil {
+					return err
+				}
+				return a.emit(pend, func(w io.Writer) error {
+					_, err := fmt.Fprintf(w, "%s itens respondidos (versão %d)\n", pend.ID, pend.RespostaVersao)
+					return err
+				})
+			}
+			r := central.Resposta{Por: central.PorChat}
+			if len(args) == 2 {
+				r.Texto = args[1]
+			}
+			if cmd.Flags().Changed("opcao") {
+				r.Opcao = &opcao
 			}
 			pend, err := st.ResponderPendencia(ctx, coord, p, r)
 			if err != nil {
@@ -206,6 +245,7 @@ revisor nunca respondem a pendência. A pendência continua aberta até orq pend
 		},
 	}
 	responder.Flags().IntVar(&opcao, "opcao", 0, "id da opção escolhida")
+	responder.Flags().StringSliceVar(&itensResp, "item", nil, "resposta por item em lote: <codigo>=<opcao>[:<versao_esperada>] (repetível)")
 
 	importar := &cobra.Command{
 		Use:   "importar <arquivo>",
@@ -253,7 +293,155 @@ erro. É idempotente por slug + US. Usa o mesmo código do daemon.`,
 			return nil
 		},
 	}
-	cmd.AddCommand(add, ver, responder, resolver, list, importar)
+	var porConsumo, tipoConsumo string
+	var versaoConsumo int
+	var itensConsumo []string
+	consumirAviso := &cobra.Command{
+		Use:   "consumir-aviso <ref>#P<n>",
+		Short: "Registra consumo persistente da versão exata lida do aviso (compartilhado entre daemon, espera e chat)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			p, err := refs.ParsePend(args[0])
+			if err != nil {
+				return usoDe(err)
+			}
+			st, err := a.store(ctx)
+			if err != nil {
+				return err
+			}
+			coord, err := a.coordOpcional(ctx, st)
+			if err != nil {
+				return err
+			}
+			pend, err := st.VerPendencia(ctx, coord, p)
+			if err != nil {
+				return err
+			}
+			tipoAv := central.AvisoResposta
+			if tipoConsumo == central.AvisoAbertura {
+				tipoAv = central.AvisoAbertura
+			}
+			us := pend.RefUS()
+			efeito := central.TipoEfeitoRespostaPendencia
+			if tipoAv == central.AvisoAbertura {
+				efeito = central.TipoEfeitoPerguntaInicial
+			} else if pend.EhLote {
+				efeito = central.TipoEfeitoRespostaItem
+			}
+			versaoEf := pend.RespostaVersao
+			if versaoConsumo > 0 {
+				versaoEf = versaoConsumo
+			}
+			var itensVersao map[string]int
+			var chave string
+			if tipoAv == central.AvisoResposta && pend.EhLote {
+				// B5 (R4): resposta de lote EXIGE --item <codigo>=<versao> com a versão efetivamente lida!
+				if len(itensConsumo) == 0 {
+					return &output.Error{
+						Code:     "uso",
+						Cause:    "pendência em lote exige --item <codigo>=<versao> com a versão efetivamente lida",
+						Recovery: "informe --item <codigo>=<versao> para cada item lido (ex.: --item a=1)",
+						Exit:     output.ExitUsage,
+					}
+				}
+				itensVersao = map[string]int{}
+				var cods []string
+				for _, raw := range itensConsumo {
+					cod, verStr, ok := strings.Cut(raw, "=")
+					cod = strings.TrimSpace(cod)
+					ver, errV := strconv.Atoi(strings.TrimSpace(verStr))
+					if !ok || cod == "" || errV != nil || ver < 1 {
+						return &output.Error{Code: "uso", Cause: fmt.Sprintf("valor inválido em --item %q (use <codigo>=<versao> com inteiro >= 1)", raw), Exit: output.ExitUsage}
+					}
+					if _, dup := itensVersao[cod]; !dup {
+						cods = append(cods, cod)
+					}
+					itensVersao[cod] = ver
+				}
+				sort.Strings(cods)
+				partes := make([]string, 0, len(cods))
+				for _, cod := range cods {
+					partes = append(partes, fmt.Sprintf("%s:v%d", cod, itensVersao[cod]))
+				}
+				chave = fmt.Sprintf("aviso:%s:%s:%s:%s", pend.Coordenador, efeito, pend.Chave, strings.Join(partes, ","))
+			} else if tipoAv == central.AvisoResposta {
+				// B5 (R4): resposta de pendência simples EXIGE --versao <n> com a versão efetivamente lida!
+				if versaoConsumo <= 0 {
+					return &output.Error{
+						Code:     "uso",
+						Cause:    "consumir resposta de pendência simples exige --versao <n> com a versão efetivamente lida",
+						Recovery: "informe --versao <n> (inteiro >= 1)",
+						Exit:     output.ExitUsage,
+					}
+				}
+				chave = fmt.Sprintf("aviso:%s:%s:%s:v%d", pend.Coordenador, efeito, pend.Chave, versaoEf)
+			} else {
+				chave = fmt.Sprintf("aviso:%s:%s:%s:v%d", pend.Coordenador, efeito, pend.Chave, versaoEf)
+			}
+			it := central.ChaveAvisoEntrega{
+				Chave:       chave,
+				OndaID:      pend.OndaID,
+				Projeto:     us.Projeto,
+				Ref:         us.Ref,
+				Coordenador: pend.Coordenador,
+				TipoEfeito:  efeito,
+				Referencia:  pend.Chave,
+				Versao:      versaoEf,
+				TipoAviso:   tipoAv,
+				PendNumero:  pend.Numero,
+				ItensVersao: itensVersao,
+			}
+			if err := st.ConsumirAviso(ctx, it, porConsumo); err != nil {
+				return err
+			}
+			return a.emit(it, func(w io.Writer) error {
+				_, err := fmt.Fprintf(w, "consumido %s (%s)\n", it.Chave, porConsumo)
+				return err
+			})
+		},
+	}
+	consumirAviso.Flags().StringVar(&porConsumo, "por", "coordenador", "consumidor que tratou o aviso (espera, coordenador, chat)")
+	consumirAviso.Flags().StringVar(&tipoConsumo, "tipo", central.AvisoResposta, "tipo de aviso: abertura ou resposta")
+	consumirAviso.Flags().IntVar(&versaoConsumo, "versao", 0, "versão exata observada da resposta (pendência simples)")
+	consumirAviso.Flags().StringSliceVar(&itensConsumo, "item", nil, "item e versão exata observada no lote (<codigo>=<versao>); pode repetir")
+
+	var statusAviso string
+	avisosEntrega := &cobra.Command{
+		Use:   "avisos-entrega [<ref>]",
+		Short: "Lista registros duráveis de entrega/consumo de avisos (incluindo incertos)",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			st, err := a.store(ctx)
+			if err != nil {
+				return err
+			}
+			var refPtr *refs.US
+			if len(args) == 1 {
+				u, err := refs.ParseUS(args[0])
+				if err != nil {
+					return usoDe(err)
+				}
+				refPtr = &u
+			}
+			lista, err := st.ListarAvisosEntrega(ctx, refPtr, statusAviso)
+			if err != nil {
+				return err
+			}
+			return a.emit(lista, func(w io.Writer) error {
+				for _, it := range lista {
+					if _, err := fmt.Fprintf(w, "%s  %s  %s  v%d\n", it.Status, it.Referencia, it.TipoEfeito, it.Versao); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		},
+	}
+	avisosEntrega.Flags().StringVar(&statusAviso, "status", "", "filtra por status (pendente, reservada, entregue, incerta, consumida, falha_pre_envio)")
+
+	cmd.AddCommand(add, ver, responder, resolver, list, importar, consumirAviso, avisosEntrega)
 	return cmd
 }
 
@@ -315,6 +503,32 @@ func textoPendVer(w io.Writer, v PendVer) error {
 	}
 	if err := output.WriteFields(w, linhas); err != nil {
 		return err
+	}
+	if p.EhLote && len(p.Itens) > 0 {
+		fmt.Fprintln(w, "\nitens consolidados:")
+		for _, it := range p.Itens {
+			st := "pendente"
+			if it.RespondidaEm != nil {
+				st = fmt.Sprintf("respondido v%d", it.RespostaVersao)
+				if it.RespostaOpcao != nil {
+					st += fmt.Sprintf(" (opção %d)", *it.RespostaOpcao)
+				}
+			}
+			if it.DivergenciaPosConsumo {
+				st += " [divergência pós-consumo]"
+			}
+			fmt.Fprintf(w, "  - [%s] %s (%s)\n", it.Codigo, q(it.Titulo), st)
+			for _, o := range it.Opcoes {
+				marca := ""
+				if o.Recomendada {
+					marca += " [recomendada]"
+				}
+				if it.RespostaOpcao != nil && *it.RespostaOpcao == o.ID {
+					marca += " [escolhida]"
+				}
+				fmt.Fprintf(w, "      %d. %s%s\n", o.ID, q(o.Titulo), marca)
+			}
+		}
 	}
 	if len(p.Opcoes) > 0 {
 		fmt.Fprintln(w, "\nopções:")

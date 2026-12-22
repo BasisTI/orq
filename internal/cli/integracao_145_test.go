@@ -109,7 +109,7 @@ func TestIntegracaoCLI145RetomadaRecorrenciaMetricas(t *testing.T) {
 	if !strings.Contains(ach2Out, "corrigir_classe_com_matriz") {
 		t.Fatalf("esperava corrigir_classe_com_matriz na 2ª ocorrência: %s", ach2Out)
 	}
-	ach3Out := mustOK("us", "achado", "orq/143", "--rodada", "5", "--pr", prOrq, "--classe", "aceite_indevido_ci", "--severidade", "bloqueante", "--variante", "reinicio", "--regressao", "--falso-aceite")
+	ach3Out := mustOK("us", "achado", "orq/143", "--rodada", "5", "--pr", prOrq, "--classe", "aceite_indevido_ci", "--severidade", "bloqueante", "--variante", "reinicio", "--natureza", "decisao_humana", "--regressao", "--falso-aceite")
 	if !strings.Contains(ach3Out, "interromper_e_decidir") {
 		t.Fatalf("esperava interromper_e_decidir na 3ª ocorrência: %s", ach3Out)
 	}

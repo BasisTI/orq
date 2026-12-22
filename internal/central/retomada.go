@@ -817,22 +817,10 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "coordenador_divergente_no_envio"}
 				return nil
 			}
-			var pendAberta int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pendencia WHERE projeto = ? AND ref = ? AND aberta = TRUE AND respondida_em IS NULL`,
-				alvo.Projeto, alvo.Ref).Scan(&pendAberta); err != nil {
+			if bloq, ok, err := bloqueioPendenciaERecorrencia(ctx, tx, alvo.Projeto, alvo.Ref, cicloAtual); err != nil {
 				return err
-			}
-			if pendAberta > 0 {
-				out = ResultadoRetomada{Autorizada: false, Acao: "aguardar_decisao", BloqueiaApenasUS: true, Impedimento: "pendencia_aberta"}
-				return nil
-			}
-			var decAberta int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM revisao_classe_decisao WHERE projeto = ? AND ref = ? AND ciclo = ? AND status = 'aberta'`,
-				alvo.Projeto, alvo.Ref, cicloAtual).Scan(&decAberta); err != nil {
-				return err
-			}
-			if decAberta > 0 {
-				out = ResultadoRetomada{Autorizada: false, Acao: "aguardar_decisao", BloqueiaApenasUS: true, Impedimento: "decisao_classe_aberta"}
+			} else if ok {
+				out = bloq
 				return nil
 			}
 			// O7 R12: o veto é conferido mais abaixo, contra o despacho vigente resolvido pela própria Central
@@ -962,14 +950,23 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 				return nil
 			}
 			// Transição exclusiva autorizada -> em_envio com token criptográfico de titularidade (O7 R6).
+			// B4: fotografa as versões autorizadas do lote deste escopo (PR/ciclo/rodada) sem consumi-las ainda.
 			tokEnvio, err := gerarTokenEnvio()
 			if err != nil {
 				return err
 			}
+			prEscopo := ex.PRURL
+			if prEscopo == nil || strings.TrimSpace(*prEscopo) == "" {
+				prEscopo = p.PRURL
+			}
+			itensAutJSON, err := capturarItensAutorizadosLote(ctx, tx, alvo.Projeto, alvo.Ref, ex.Ciclo, prEscopo, ex.Rodada)
+			if err != nil {
+				return err
+			}
 			resUpd, err := tx.ExecContext(ctx, `UPDATE retomada_tentativa
-				SET status = ?, token_envio = ?, atualizada_em = ?
+				SET status = ?, token_envio = ?, itens_autorizados_json = ?, atualizada_em = ?
 				WHERE id = ? AND status = ? AND concluida_em IS NULL`,
-				StatusRetomadaEmEnvio, tokEnvio, agora, ex.ID, StatusRetomadaAutorizada)
+				StatusRetomadaEmEnvio, tokEnvio, itensAutJSON, agora, ex.ID, StatusRetomadaAutorizada)
 			if err != nil {
 				return err
 			}
@@ -1249,23 +1246,11 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			return nil
 		}
 
-		// 3. Espera por decisão humana: pendência aberta sem resposta OU decisão de classe aberta (O2).
-		var pendAberta int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pendencia WHERE projeto = ? AND ref = ? AND aberta = TRUE AND respondida_em IS NULL`,
-			alvo.Projeto, alvo.Ref).Scan(&pendAberta); err != nil {
+		// 3. Guarda centralizada: pendência aberta (simples ou item de lote) e recorrências abertas (US #158).
+		if bloq, ok, err := bloqueioPendenciaERecorrencia(ctx, tx, alvo.Projeto, alvo.Ref, cicloAtual); err != nil {
 			return err
-		}
-		if pendAberta > 0 {
-			out = ResultadoRetomada{Autorizada: false, Acao: "aguardar_decisao", BloqueiaApenasUS: true, Impedimento: "pendencia_aberta"}
-			return nil
-		}
-		var decAberta int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM revisao_classe_decisao WHERE projeto = ? AND ref = ? AND ciclo = ? AND status = 'aberta'`,
-			alvo.Projeto, alvo.Ref, cicloAtual).Scan(&decAberta); err != nil {
-			return err
-		}
-		if decAberta > 0 {
-			out = ResultadoRetomada{Autorizada: false, Acao: "aguardar_decisao", BloqueiaApenasUS: true, Impedimento: "decisao_classe_aberta"}
+		} else if ok {
+			out = bloq
 			return nil
 		}
 		// O7 R12: o veto humano é conferido logo após a validação do despacho vigente (passo 4), contra o
@@ -1793,6 +1778,19 @@ func (s *Store) AtualizarRetomada(ctx context.Context, coord *Coordenador, ref r
 			SET status = ?, impedimento = COALESCE(?, impedimento), atualizada_em = ?, concluida_em = COALESCE(?, concluida_em)
 			WHERE id = ?`, u.Status, u.Impedimento, agora, concluidaEm, ex.ID); err != nil {
 			return err
+		}
+		// B4: consome somente as versões autorizadas do lote do escopo quando o envio é comprovadamente confirmado!
+		if u.Status == StatusRetomadaEnviada {
+			var itensAut sql.NullString
+			if err := tx.QueryRowContext(ctx, `SELECT itens_autorizados_json FROM retomada_tentativa WHERE id = ?`, ex.ID).Scan(&itensAut); err != nil {
+				return err
+			}
+			if itensAut.Valid && itensAut.String != "" {
+				sAut := itensAut.String
+				if err := consumirItensAutorizadosLote(ctx, tx, alvo.Projeto, alvo.Ref, &sAut, agora); err != nil {
+					return err
+				}
+			}
 		}
 		novo, _, err := lerRetomadaPorChave(ctx, tx, alvo.Projeto, alvo.Ref, u.Chave)
 		if err != nil {
