@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -114,8 +115,9 @@ type ladoC9 struct {
 
 // equivalenciaC9 é a representação estruturada comparada entre base e candidato.
 type equivalenciaC9 struct {
-	Base      ladoC9 `json:"base"`
-	Candidato ladoC9 `json:"candidato"`
+	Base      ladoC9              `json:"base"`
+	Candidato ladoC9              `json:"candidato"`
+	FatosUS   fatosOperacionaisC9 `json:"fatos_us"`
 }
 
 func statusVivoC9(st string) bool {
@@ -599,6 +601,11 @@ func equivalenciaMedicaoC9(baseOrigem string, baseAPI int, baseCommit string, an
 	if err := compararAlvosC9("base x candidato", "executor", eq.Base.Executor, eq.Candidato.Executor, "base", "candidato", camposAlvoC9); err != nil {
 		return eq, err
 	}
+	// Fatos operacionais das US (fase, papel, rodada, despacho previsto, reserva, autorização e
+	// cardinalidade) conferidos contra o cenário esperado e entre as fontes comparáveis (S5 R7).
+	if eq.FatosUS, err = conferirFatosOperacionaisC9(cenarioEsperadoC9, eq, mA["orq onda ver"].Stdout, mA["orq snapshot"].Stdout, mA["orq reserva listar"].Stdout, ctxDec); err != nil {
+		return eq, err
+	}
 	panesServidosDepois := eq.Candidato.PanesHerdr
 
 	var preDec preflight.Relatorio
@@ -635,9 +642,496 @@ func equivalenciaMedicaoC9(baseOrigem string, baseAPI int, baseCommit string, an
 	return eq, nil
 }
 
-// fixtureC9 monta capturas sintéticas coerentes entre a base (`orq onda ver`, `orq snapshot` e
-// `herdr api snapshot`) e o candidato (`orq onda contexto` e o Herdr servido), com coordenador e
-// executor identificados por inteiro. Cada caso negativo muda um único fato.
+// usCenarioC9 descreve uma US do cenário esperado da medição C9. Vazio significa "sem valor"
+// (US em espera sem agente, sem papel, sem rodada e sem despacho previsto).
+type usCenarioC9 struct {
+	Chave             string
+	Status            string // fase operacional na Central
+	Papel             string
+	Rodada            string
+	CicloBase         string // ciclo próprio da onda de ensaio da base
+	CicloCandidato    string // ciclo próprio da onda de ensaio do candidato (Forcar novo ciclo)
+	Pane              string
+	DependeDe         string // chaves ordenadas, separadas por vírgula
+	PendenciasAbertas string
+	Modelo            string // despacho previsto: modelo e esforço escolhidos
+	Esforco           string
+	ReservaClasse     string // reserva ativa do despacho previsto
+}
+
+// cenarioC9 é a descrição única do cenário esperado, declarada independentemente das saídas.
+// Cada fonte (base: `orq onda ver`, `orq snapshot`, `orq reserva listar`; candidato: `orq onda
+// contexto`) é conferida contra ela, e as fontes comparáveis precisam concordar entre si.
+// Diferenças legítimas, explícitas: IDs gerados (onda, reserva, despacho, geração), o ciclo próprio
+// de cada onda de ensaio, a US em espera sem agente e as fontes exclusivas de cada versão (a base
+// v15 expõe modelo_executor e papel_atual da reserva; o candidato expõe a conferência do despacho).
+// O status do Herdr (working) não comprova fase nem papel na Central.
+type cenarioC9 struct {
+	Autorizacao string
+	Ordem       string
+	Coordenador string
+	Coord       alvoC9
+	Executor    alvoC9
+	US          []usCenarioC9
+}
+
+var cenarioEsperadoC9 = cenarioC9{
+	Autorizacao: "mr-pronta",
+	Ordem:       "livre",
+	Coordenador: "coord-medicao",
+	Coord:       alvoC9{PaneID: "wA:p1", WorkspaceID: "wA", Nome: "coord-medicao", Harness: "codex", Status: "idle", Referencia: "Assistente/coord-medicao (wA:p1)"},
+	Executor:    alvoC9{PaneID: "wA:p9C", WorkspaceID: "wA", Nome: "tg-901_executor", Harness: "agy", Status: "working", Referencia: "Assistente/TG-901_Executor (wA:p9C)"},
+	US: []usCenarioC9{
+		{Chave: "orq/901", Status: "exec", Papel: "implementacao", Rodada: "1", CicloBase: "1", CicloCandidato: "2", Pane: "wA:p9C",
+			PendenciasAbertas: "1", Modelo: "gemini-4-neon-medium", Esforco: "medium", ReservaClasse: "executor"},
+		{Chave: "orq/902", Status: "wait", CicloBase: "1", CicloCandidato: "1", DependeDe: "orq/901", PendenciasAbertas: "0"},
+	},
+}
+
+// fatosUSC9 são os fatos operacionais de uma US numa fonte. "" é ausência ou null.
+type fatosUSC9 struct {
+	Chave             string `json:"chave"`
+	Status            string `json:"status"`
+	Papel             string `json:"papel"`
+	Rodada            string `json:"rodada"`
+	Ciclo             string `json:"ciclo"`
+	Pane              string `json:"pane"`
+	DependeDe         string `json:"depende_de"`
+	PendenciasAbertas string `json:"pendencias_abertas"`
+	Modelo            string `json:"modelo"`
+	Esforco           string `json:"esforco"`
+	ReservaClasse     string `json:"reserva_classe"`
+}
+
+// camposUSComparaveisC9 são os campos que todas as fontes expõem e que precisam concordar entre
+// elas. O ciclo fica fora (próprio de cada onda de ensaio) e é conferido só contra o cenário.
+var camposUSComparaveisC9 = []string{"status", "papel", "rodada", "pane", "depende_de", "pendencias_abertas", "modelo", "esforco"}
+
+func (f fatosUSC9) campo(nome string) string {
+	switch nome {
+	case "status":
+		return f.Status
+	case "papel":
+		return f.Papel
+	case "rodada":
+		return f.Rodada
+	case "ciclo":
+		return f.Ciclo
+	case "pane":
+		return f.Pane
+	case "depende_de":
+		return f.DependeDe
+	case "pendencias_abertas":
+		return f.PendenciasAbertas
+	case "modelo":
+		return f.Modelo
+	case "esforco":
+		return f.Esforco
+	case "reserva_classe":
+		return f.ReservaClasse
+	}
+	panic("campo de US C9 desconhecido: " + nome)
+}
+
+func (u usCenarioC9) campo(nome string, candidato bool) string {
+	switch nome {
+	case "status":
+		return u.Status
+	case "papel":
+		return u.Papel
+	case "rodada":
+		return u.Rodada
+	case "ciclo":
+		if candidato {
+			return u.CicloCandidato
+		}
+		return u.CicloBase
+	case "pane":
+		return u.Pane
+	case "depende_de":
+		return u.DependeDe
+	case "pendencias_abertas":
+		return u.PendenciasAbertas
+	case "modelo":
+		return u.Modelo
+	case "esforco":
+		return u.Esforco
+	case "reserva_classe":
+		return u.ReservaClasse
+	}
+	panic("campo de cenário C9 desconhecido: " + nome)
+}
+
+// fonteUSC9 é o recorte de uma fonte: autorização e ordem da onda e as US por chave.
+type fonteUSC9 struct {
+	Nome        string      `json:"fonte"`
+	Candidato   bool        `json:"candidato"`
+	Autorizacao string      `json:"autorizacao"`
+	Ordem       string      `json:"ordem"`
+	US          []fatosUSC9 `json:"us"`
+	campos      []string
+}
+
+// fatosOperacionaisC9 é o registro estruturado dos fatos de US de todas as fontes.
+type fatosOperacionaisC9 struct {
+	OndaVer    fonteUSC9 `json:"onda_ver"`
+	Snapshot   fonteUSC9 `json:"snapshot"`
+	Reservas   fonteUSC9 `json:"reserva_listar"`
+	Contexto   fonteUSC9 `json:"onda_contexto"`
+	Despacho   string    `json:"despacho_candidato"`
+	OndaBase   int64     `json:"onda_base"`
+	OndaCandid int64     `json:"onda_candidato"`
+}
+
+func txtC9(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+func intC9(n *int) string {
+	if n == nil {
+		return ""
+	}
+	return fmt.Sprint(*n)
+}
+
+func listaC9(xs []string) string {
+	ys := append([]string(nil), xs...)
+	sort.Strings(ys)
+	return strings.Join(ys, ",")
+}
+
+// usFonteBaseC9 é o formato de US comum a `orq onda ver` e às ondas de `orq snapshot` v15.
+type usFonteBaseC9 struct {
+	Chave           string   `json:"chave"`
+	Status          string   `json:"status"`
+	Ciclo           *int     `json:"ciclo"`
+	PaneID          *string  `json:"pane_id"`
+	Papel           *string  `json:"papel"`
+	Rodada          *int     `json:"rodada"`
+	Modelo          *string  `json:"modelo"`
+	Esforco         *string  `json:"esforco"`
+	ModeloExecutor  *string  `json:"modelo_executor"`
+	EsforcoExecutor *string  `json:"esforco_executor"`
+	DependeDe       []string `json:"depende_de"`
+	Pendencias      []struct {
+		Aberta bool `json:"aberta"`
+	} `json:"pendencias"`
+}
+
+// fatosDeUSBaseC9 converte a US da base. O modelo e o esforço do despacho previsto aparecem em
+// dois campos da v15 (escolhido e do executor): divergência entre eles é evidência conflitante.
+func fatosDeUSBaseC9(fonte string, u usFonteBaseC9) (fatosUSC9, error) {
+	abertas := 0
+	for _, p := range u.Pendencias {
+		if p.Aberta {
+			abertas++
+		}
+	}
+	if txtC9(u.Modelo) != txtC9(u.ModeloExecutor) || txtC9(u.Esforco) != txtC9(u.EsforcoExecutor) {
+		return fatosUSC9{}, fmt.Errorf("base: %s em %s com modelo/esforço %q/%q e do executor %q/%q: evidência conflitante", u.Chave, fonte, txtC9(u.Modelo), txtC9(u.Esforco), txtC9(u.ModeloExecutor), txtC9(u.EsforcoExecutor))
+	}
+	return fatosUSC9{
+		Chave: u.Chave, Status: u.Status, Papel: txtC9(u.Papel), Rodada: intC9(u.Rodada), Ciclo: intC9(u.Ciclo),
+		Pane: txtC9(u.PaneID), DependeDe: listaC9(u.DependeDe), PendenciasAbertas: fmt.Sprint(abertas),
+		Modelo: txtC9(u.Modelo), Esforco: txtC9(u.Esforco),
+	}, nil
+}
+
+// fatosOperacionaisBaseC9 extrai os fatos de US de `orq onda ver`, `orq snapshot` (a onda de mesmo
+// id do coordenador da onda) e `orq reserva listar` da base.
+func fatosOperacionaisBaseC9(ondaVerRaw, snapshotRaw, reservasRaw string) (ov, sn, rs fonteUSC9, ondaID int64, err error) {
+	var ver struct {
+		ID          int64           `json:"id"`
+		Coordenador string          `json:"coordenador"`
+		Autorizacao string          `json:"autorizacao_ate"`
+		Ordem       string          `json:"ordem"`
+		US          []usFonteBaseC9 `json:"us"`
+	}
+	if err = json.Unmarshal([]byte(ondaVerRaw), &ver); err != nil || ver.US == nil {
+		return ov, sn, rs, 0, fmt.Errorf("base: 'orq onda ver' sem lista de US: evidência insuficiente")
+	}
+	ov = fonteUSC9{Nome: "'orq onda ver'", Autorizacao: ver.Autorizacao, Ordem: ver.Ordem, campos: append([]string{"ciclo"}, camposUSComparaveisC9...)}
+	for _, u := range ver.US {
+		f, e := fatosDeUSBaseC9(ov.Nome, u)
+		if e != nil {
+			return ov, sn, rs, 0, e
+		}
+		ov.US = append(ov.US, f)
+	}
+	var snap struct {
+		Coordenadores []struct {
+			Nome  string `json:"nome"`
+			Ondas []struct {
+				ID          int64           `json:"id"`
+				Autorizacao string          `json:"autorizacao_ate"`
+				Ordem       string          `json:"ordem"`
+				US          []usFonteBaseC9 `json:"us"`
+			} `json:"ondas"`
+		} `json:"coordenadores"`
+	}
+	if err = json.Unmarshal([]byte(snapshotRaw), &snap); err != nil {
+		return ov, sn, rs, 0, fmt.Errorf("base: 'orq snapshot' inválido: %w", err)
+	}
+	sn = fonteUSC9{Nome: "'orq snapshot'", campos: ov.campos}
+	achou := 0
+	for _, c := range snap.Coordenadores {
+		if c.Nome != ver.Coordenador {
+			continue
+		}
+		for _, o := range c.Ondas {
+			if o.ID != ver.ID {
+				continue
+			}
+			achou++
+			sn.Autorizacao, sn.Ordem = o.Autorizacao, o.Ordem
+			for _, u := range o.US {
+				f, e := fatosDeUSBaseC9(sn.Nome, u)
+				if e != nil {
+					return ov, sn, rs, 0, e
+				}
+				sn.US = append(sn.US, f)
+			}
+		}
+	}
+	if achou != 1 {
+		return ov, sn, rs, 0, fmt.Errorf("base: onda %d do coordenador %q aparece %d vezes em 'orq snapshot': evidência insuficiente ou ambígua", ver.ID, ver.Coordenador, achou)
+	}
+	var reservas []struct {
+		OndaID     int64   `json:"onda_id"`
+		ChaveUS    *string `json:"chave_us"`
+		Classe     string  `json:"classe"`
+		Papel      *string `json:"papel"`
+		PapelAtual *string `json:"papel_atual"`
+		Estado     string  `json:"estado"`
+	}
+	if err = json.Unmarshal([]byte(reservasRaw), &reservas); err != nil {
+		return ov, sn, rs, 0, fmt.Errorf("base: 'orq reserva listar' inválido: %w", err)
+	}
+	// A reserva ativa mostra o papel previsto do despacho (papel) e o papel atual da US (papel_atual).
+	rs = fonteUSC9{Nome: "'orq reserva listar'", Autorizacao: ver.Autorizacao, Ordem: ver.Ordem, campos: []string{"papel", "reserva_classe"}}
+	for _, r := range reservas {
+		if r.Estado != "ativa" {
+			continue
+		}
+		if r.OndaID != ver.ID || r.ChaveUS == nil {
+			return ov, sn, rs, 0, fmt.Errorf("base: reserva ativa fora da onda %d ou sem US em 'orq reserva listar': evidência ambígua", ver.ID)
+		}
+		if txtC9(r.Papel) != txtC9(r.PapelAtual) {
+			return ov, sn, rs, 0, fmt.Errorf("base: reserva de %s com papel previsto %q e papel atual %q em 'orq reserva listar': evidência conflitante", *r.ChaveUS, txtC9(r.Papel), txtC9(r.PapelAtual))
+		}
+		rs.US = append(rs.US, fatosUSC9{Chave: *r.ChaveUS, Papel: txtC9(r.Papel), ReservaClasse: r.Classe})
+	}
+	return ov, sn, rs, ver.ID, nil
+}
+
+// fatosOperacionaisCandidatoC9 extrai os fatos de US de `orq onda contexto` e a evidência do
+// despacho previsto, exclusiva do candidato (despacho vigente conferido com modelo observado).
+func fatosOperacionaisCandidatoC9(ctx central.ContextoOnda) (fonteUSC9, map[string]central.AgenteContexto) {
+	fc := fonteUSC9{Nome: "'orq onda contexto'", Candidato: true, Autorizacao: ctx.Onda.AutorizacaoAte, Ordem: ctx.Onda.Ordem,
+		campos: append([]string{"ciclo", "reserva_classe"}, camposUSComparaveisC9...)}
+	agentes := map[string]central.AgenteContexto{}
+	for _, u := range ctx.US {
+		reserva := ""
+		if u.Reservas.Agente != nil && u.Reservas.Agente.Estado == "ativa" {
+			reserva = u.Reservas.Agente.Classe
+		}
+		fc.US = append(fc.US, fatosUSC9{
+			Chave: u.Chave, Status: u.Status, Papel: txtC9(u.Agente.Papel), Rodada: intC9(u.Rodada), Ciclo: fmt.Sprint(u.Ciclo),
+			Pane: txtC9(u.Agente.PaneID), DependeDe: listaC9(u.DependeDe.Itens), PendenciasAbertas: fmt.Sprint(u.Pendencias.Abertas),
+			Modelo: txtC9(u.Agente.ModeloEscolhido), Esforco: txtC9(u.Agente.EsforcoEscolhido), ReservaClasse: reserva,
+		})
+		agentes[u.Chave] = u.Agente
+	}
+	return fc, agentes
+}
+
+// indexarUSC9 exige chaves únicas e não vazias na fonte.
+func indexarUSC9(f fonteUSC9) (map[string]fatosUSC9, error) {
+	m := map[string]fatosUSC9{}
+	for _, u := range f.US {
+		if u.Chave == "" {
+			return nil, fmt.Errorf("US sem chave em %s: evidência ambígua", f.Nome)
+		}
+		if _, dup := m[u.Chave]; dup {
+			return nil, fmt.Errorf("US %s repetida em %s: evidência ambígua", u.Chave, f.Nome)
+		}
+		m[u.Chave] = u
+	}
+	return m, nil
+}
+
+// compararFontesUSC9 exige acordo entre duas fontes nos campos comparáveis às duas. Para a fonte
+// de reservas, só as US com reserva ativa entram (a US em espera sem agente não tem reserva).
+func compararFontesUSC9(onde string, a, b fonteUSC9) error {
+	ia, err := indexarUSC9(a)
+	if err != nil {
+		return fmt.Errorf("%s: %w", onde, err)
+	}
+	ib, err := indexarUSC9(b)
+	if err != nil {
+		return fmt.Errorf("%s: %w", onde, err)
+	}
+	if a.Autorizacao != b.Autorizacao || a.Ordem != b.Ordem {
+		return fmt.Errorf("%s: autorização/ordem %q/%q em %s e %q/%q em %s: fatos divergentes", onde, a.Autorizacao, a.Ordem, a.Nome, b.Autorizacao, b.Ordem, b.Nome)
+	}
+	campos := []string{}
+	for _, c := range a.campos {
+		if c == "ciclo" {
+			continue
+		}
+		for _, d := range b.campos {
+			if c == d {
+				campos = append(campos, c)
+			}
+		}
+	}
+	chaves := []string{}
+	for k := range ia {
+		chaves = append(chaves, k)
+	}
+	soReservas := a.Nome == "'orq reserva listar'" || b.Nome == "'orq reserva listar'"
+	for k := range ib {
+		if _, ok := ia[k]; !ok {
+			chaves = append(chaves, k)
+		}
+	}
+	sort.Strings(chaves)
+	for _, k := range chaves {
+		ua, okA := ia[k]
+		ub, okB := ib[k]
+		if !okA || !okB {
+			if soReservas {
+				continue // ausência na lista de reservas é conferida contra o cenário
+			}
+			return fmt.Errorf("%s: US %s presente só em %s: cardinalidade divergente", onde, k, map[bool]string{true: a.Nome, false: b.Nome}[okA])
+		}
+		for _, c := range campos {
+			if va, vb := ua.campo(c), ub.campo(c); va != vb {
+				return fmt.Errorf("%s: %s com %s=%q em %s e %q em %s: fatos divergentes", onde, k, c, va, a.Nome, vb, b.Nome)
+			}
+		}
+	}
+	return nil
+}
+
+// conferirCenarioUSC9 confere uma fonte contra o cenário esperado: mesmas chaves, sem ausência,
+// duplicação ou US extra, e cada campo que a fonte expõe igual ao esperado.
+func conferirCenarioUSC9(f fonteUSC9, cen cenarioC9) error {
+	idx, err := indexarUSC9(f)
+	if err != nil {
+		return fmt.Errorf("cenário: %w", err)
+	}
+	if f.Autorizacao != cen.Autorizacao || f.Ordem != cen.Ordem {
+		return fmt.Errorf("cenário: autorização/ordem %q/%q em %s, esperado %q/%q: desvio do cenário esperado", f.Autorizacao, f.Ordem, f.Nome, cen.Autorizacao, cen.Ordem)
+	}
+	esperadas := map[string]bool{}
+	for _, u := range cen.US {
+		reservas := f.Nome == "'orq reserva listar'"
+		if reservas && u.ReservaClasse == "" {
+			if _, ok := idx[u.Chave]; ok {
+				return fmt.Errorf("cenário: %s com reserva ativa em %s, esperado sem reserva: desvio do cenário esperado", u.Chave, f.Nome)
+			}
+			continue
+		}
+		esperadas[u.Chave] = true
+		got, ok := idx[u.Chave]
+		if !ok {
+			return fmt.Errorf("cenário: %s ausente em %s: evidência insuficiente", u.Chave, f.Nome)
+		}
+		for _, c := range f.campos {
+			want, v := u.campo(c, f.Candidato), got.campo(c)
+			if v == want {
+				continue
+			}
+			if v == "" {
+				return fmt.Errorf("cenário: %s sem %s em %s, esperado %q: evidência insuficiente", u.Chave, c, f.Nome, want)
+			}
+			return fmt.Errorf("cenário: %s com %s=%q em %s, esperado %q: desvio do cenário esperado", u.Chave, c, v, f.Nome, want)
+		}
+	}
+	for k := range idx {
+		if !esperadas[k] {
+			return fmt.Errorf("cenário: US %s inesperada em %s: cardinalidade divergente", k, f.Nome)
+		}
+	}
+	return nil
+}
+
+// conferirDespachoCandidatoC9 confere a evidência exclusiva do candidato: a US com despacho
+// previsto tem despacho vigente conferido e modelo/esforço observados iguais aos previstos; a US
+// sem despacho previsto não tem agente.
+func conferirDespachoCandidatoC9(agentes map[string]central.AgenteContexto, cen cenarioC9) error {
+	for _, u := range cen.US {
+		a := agentes[u.Chave]
+		if u.Modelo == "" {
+			if a.PaneID != nil || a.Papel != nil || a.DespachoID != nil {
+				return fmt.Errorf("candidato: %s sem despacho previsto mas com agente no contexto: desvio do cenário esperado", u.Chave)
+			}
+			continue
+		}
+		if a.Conferencia != "conferido" || a.DespachoID == nil || txtC9(a.ModeloObservado) != u.Modelo || txtC9(a.EsforcoObservado) != u.Esforco {
+			return fmt.Errorf("candidato: %s sem evidência do despacho previsto (conferencia=%q, despacho=%v, observado=%q/%q, esperado %q/%q): evidência insuficiente", u.Chave, a.Conferencia, a.DespachoID != nil, txtC9(a.ModeloObservado), txtC9(a.EsforcoObservado), u.Modelo, u.Esforco)
+		}
+	}
+	return nil
+}
+
+// conferirFatosOperacionaisC9 extrai os fatos de US das quatro fontes, exige acordo entre as
+// comparáveis (base interna e base x candidato) e confere cada fonte e os alvos contra o cenário.
+func conferirFatosOperacionaisC9(cen cenarioC9, eq equivalenciaC9, ondaVerRaw, snapshotRaw, reservasRaw string, ctx central.ContextoOnda) (fatosOperacionaisC9, error) {
+	var fo fatosOperacionaisC9
+	var err error
+	if fo.OndaVer, fo.Snapshot, fo.Reservas, fo.OndaBase, err = fatosOperacionaisBaseC9(ondaVerRaw, snapshotRaw, reservasRaw); err != nil {
+		return fo, err
+	}
+	var agentes map[string]central.AgenteContexto
+	fo.Contexto, agentes = fatosOperacionaisCandidatoC9(ctx)
+	fo.OndaCandid = ctx.Onda.ID
+	if fo.OndaBase == fo.OndaCandid {
+		return fo, fmt.Errorf("base x candidato: mesma onda %d nos dois lados: ondas de ensaio não isoladas", fo.OndaBase)
+	}
+	for _, par := range []struct {
+		onde string
+		a, b fonteUSC9
+	}{
+		{"base", fo.OndaVer, fo.Snapshot},
+		{"base", fo.OndaVer, fo.Reservas},
+		{"base x candidato", fo.OndaVer, fo.Contexto},
+		{"base x candidato", fo.Snapshot, fo.Contexto},
+		{"base x candidato", fo.Reservas, fo.Contexto},
+	} {
+		if err := compararFontesUSC9(par.onde, par.a, par.b); err != nil {
+			return fo, err
+		}
+	}
+	for _, f := range []fonteUSC9{fo.OndaVer, fo.Snapshot, fo.Reservas, fo.Contexto} {
+		if err := conferirCenarioUSC9(f, cen); err != nil {
+			return fo, err
+		}
+	}
+	if err := conferirDespachoCandidatoC9(agentes, cen); err != nil {
+		return fo, err
+	}
+	fo.Despacho = "conferido"
+	if eq.Base.Coordenador != cen.Coordenador {
+		return fo, fmt.Errorf("cenário: coordenador da onda %q nos dois lados, esperado %q: desvio do cenário esperado", eq.Base.Coordenador, cen.Coordenador)
+	}
+	if err := compararAlvosC9("cenário", "coordenador", cen.Coord, eq.Base.Coord, "cenário", "base e candidato", camposAlvoC9); err != nil {
+		return fo, err
+	}
+	if err := compararAlvosC9("cenário", "executor", cen.Executor, eq.Base.Executor, "cenário", "base e candidato", camposAlvoC9); err != nil {
+		return fo, err
+	}
+	return fo, nil
+}
+
+// fixtureC9 monta capturas sintéticas coerentes entre a base (`orq onda ver`, `orq snapshot`,
+// `orq reserva listar` e `herdr api snapshot`) e o candidato (`orq onda contexto` e o Herdr
+// servido), com coordenador, executor e os fatos de US do cenário esperado. Cada caso negativo
+// muda um único fato (ou o mesmo fato em todas as fontes, para o desvio comum aos dois lados).
 type fixtureC9 struct {
 	CoordNome        string
 	BaseCoordPane    string
@@ -655,6 +1149,11 @@ type fixtureC9 struct {
 	CtxExecStatus    *string
 	CtxConfirmada    bool
 	CtxVencido       bool
+	// Ganchos R8: alteram a lista de US (ou de reservas) de uma fonte antes de serializar.
+	MudarOndaVer  func(us []map[string]any) []map[string]any
+	MudarSnapshot func(us []map[string]any) []map[string]any
+	MudarReservas func(rs []map[string]any) []map[string]any
+	MudarContexto func(c *central.ContextoOnda)
 }
 
 var (
@@ -703,52 +1202,93 @@ func herdrSnapC9(panes, agents []entradaHerdrC9, inverter bool) string {
 	return string(b)
 }
 
+// usBaseC9 é a lista de US da base v15 no formato de `orq onda ver` (e das ondas de `orq snapshot`).
+func usBaseC9(pane901 string) []map[string]any {
+	return []map[string]any{
+		{"chave": "orq/901", "status": "exec", "ciclo": 1, "pane_id": pane901, "papel": "implementacao", "rodada": 1,
+			"modelo": "gemini-4-neon-medium", "esforco": "medium", "modelo_executor": "gemini-4-neon-medium", "esforco_executor": "medium",
+			"modelo_revisor": "gpt-6.3-astra", "depende_de": []string{}, "pendencias": []any{map[string]any{"chave": "orq/901#P1", "aberta": true}}},
+		{"chave": "orq/902", "status": "wait", "ciclo": 1, "pane_id": nil, "papel": nil, "rodada": nil,
+			"modelo": nil, "esforco": nil, "modelo_executor": nil, "esforco_executor": nil, "depende_de": []string{"orq/901"}, "pendencias": []any{}},
+	}
+}
+
 func (f fixtureC9) antes(herdrBase string) []capturaMedicao {
 	herdrCLI := func(st, ag, nome, ref string) map[string]any {
 		return map[string]any{"status": st, "agente": ag, "nome": nome, "workspace_id": "wA", "referencia": ref, "erro": nil}
 	}
+	usSnap := usBaseC9(f.BaseExecPane)
+	for _, u := range usSnap {
+		u["herdr"] = nil
+		if u["chave"] == "orq/901" {
+			u["herdr"] = herdrCLI(f.BaseExecStatus, "agy", "tg-901_executor", f.BaseExecRef)
+		}
+	}
+	if f.MudarSnapshot != nil {
+		usSnap = f.MudarSnapshot(usSnap)
+	}
 	coord := map[string]any{
 		"nome": f.CoordNome, "pane_id": f.BaseCoordPane, "workspace_id": "wA",
 		"herdr": herdrCLI(f.BaseCoordStatus, "codex", "coord-medicao", f.BaseCoordRef),
-		"ondas": []any{map[string]any{"id": 1, "us": []any{
-			map[string]any{"chave": "orq/901", "pane_id": f.BaseExecPane, "herdr": herdrCLI(f.BaseExecStatus, "agy", "tg-901_executor", f.BaseExecRef)},
-			map[string]any{"chave": "orq/902", "pane_id": nil, "herdr": nil},
-		}}},
+		"ondas": []any{map[string]any{"id": 1, "autorizacao_ate": "mr-pronta", "ordem": "livre", "us": usSnap}},
 	}
 	coords := []any{coord}
 	if f.BaseCoordRepetir {
 		coords = append(coords, coord)
 	}
 	snap, _ := json.MarshalIndent(map[string]any{"versao": 1, "coordenadores": coords}, "", "  ")
+	usVer := usBaseC9(f.BaseOndaVerPane)
+	if f.MudarOndaVer != nil {
+		usVer = f.MudarOndaVer(usVer)
+	}
 	ondaVer, _ := json.MarshalIndent(map[string]any{
-		"id": 1, "coordenador": f.CoordNome, "autorizacao_ate": "mr-pronta",
-		"us": []any{map[string]any{"chave": "orq/901", "pane_id": f.BaseOndaVerPane}, map[string]any{"chave": "orq/902", "pane_id": nil}},
+		"id": 1, "coordenador": f.CoordNome, "autorizacao_ate": "mr-pronta", "ordem": "livre", "us": usVer,
 	}, "", "  ")
+	rs := []map[string]any{
+		{"id": 2, "onda_id": 1, "chave_us": "orq/901", "classe": "executor", "papel": "implementacao", "papel_atual": "implementacao", "estado": "ativa"},
+		{"id": 1, "onda_id": 1, "chave_us": "orq/901", "classe": "revisor", "papel": "revisao", "papel_atual": "implementacao", "estado": "liberada"},
+	}
+	if f.MudarReservas != nil {
+		rs = f.MudarReservas(rs)
+	}
+	reservas, _ := json.MarshalIndent(rs, "", "  ")
 	return []capturaMedicao{
 		{Comando: "orq onda ver", Stdout: string(ondaVer), ExitCode: 0},
 		{Comando: "orq onda proxima", Stdout: `{"us": null, "motivo": "aguardando", "bloqueadas": [{"us":"orq/902"}]}`, ExitCode: 0},
 		{Comando: "orq pend list", Stdout: `[{"chave":"orq/901#P1"}]`, ExitCode: 0},
-		{Comando: "orq reserva listar", Stdout: `[{"estado": "ativa"}]`, ExitCode: 0},
+		{Comando: "orq reserva listar", Stdout: string(reservas), ExitCode: 0},
 		{Comando: "orq snapshot", Stdout: string(snap), ExitCode: 0},
 		{Comando: "herdr api snapshot", Stdout: herdrBase, ExitCode: 0},
 	}
 }
 
-func (f fixtureC9) depois(panesNoSnapshot int) []capturaMedicao {
-	ctx, _ := json.Marshal(central.ContextoOnda{
+func (f fixtureC9) contexto() central.ContextoOnda {
+	um, desp := 1, int64(7)
+	papel, modelo, esforco := "implementacao", "gemini-4-neon-medium", "medium"
+	c := central.ContextoOnda{
 		Versao: central.VersaoContexto,
-		Onda:   central.OndaContexto{AutorizacaoAte: "mr-pronta", Coordenador: f.CtxCoordNome, CoordenadorPane: f.CtxCoordPane},
+		Onda:   central.OndaContexto{ID: 2, AutorizacaoAte: "mr-pronta", Ordem: "livre", Coordenador: f.CtxCoordNome, CoordenadorPane: f.CtxCoordPane},
 		US: []central.USContexto{
 			{
-				Chave:      "orq/901",
-				Agente:     central.AgenteContexto{PaneID: f.CtxExecPane, Referencia: f.CtxExecRef},
+				Chave: "orq/901", Status: "exec", Ciclo: 2, Rodada: &um,
+				Agente: central.AgenteContexto{PaneID: f.CtxExecPane, Referencia: f.CtxExecRef, Papel: &papel,
+					ModeloEscolhido: &modelo, EsforcoEscolhido: &esforco, ModeloObservado: &modelo, EsforcoObservado: &esforco,
+					Conferencia: "conferido", DespachoID: &desp},
 				Pendencias: central.PendenciasContexto{Abertas: 1},
-				Reservas:   central.ReservasUSContexto{Agente: &central.ReservaResumo{ID: 1}},
+				Reservas:   central.ReservasUSContexto{Agente: &central.ReservaResumo{ID: 4, Classe: "executor", Estado: "ativa"}},
 				Atividade:  central.AtividadeContexto{Status: f.CtxExecStatus, Confirmada: f.CtxConfirmada, Vencido: f.CtxVencido, Origem: "cache_herdr"},
 			},
-			{Chave: "orq/902"},
+			{Chave: "orq/902", Status: "wait", Ciclo: 1, DependeDe: central.ListaTextoLimitada{Itens: []string{"orq/901"}}, Agente: central.AgenteContexto{Conferencia: "indeterminado"}},
 		},
-	})
+	}
+	if f.MudarContexto != nil {
+		f.MudarContexto(&c)
+	}
+	return c
+}
+
+func (f fixtureC9) depois(panesNoSnapshot int) []capturaMedicao {
+	ctx, _ := json.Marshal(f.contexto())
 	pre, _ := json.Marshal(preflight.Relatorio{
 		Versao:    preflight.VersaoPreflight,
 		Operacoes: map[string]preflight.EstadoOperacaoResumo{preflight.OpReserva: {Estado: preflight.EstadoLiberada}},
@@ -951,6 +1491,200 @@ func TestEquivalenciaC9AlvosR7(t *testing.T) {
 			}
 			if err == nil {
 				t.Fatalf("deveria recusar a equivalência; fatos aceitos: %+v", eq)
+			}
+			for _, s := range c.recusaContem {
+				if !strings.Contains(err.Error(), s) {
+					t.Fatalf("recusa pelo motivo errado: queria %q em %q", s, err.Error())
+				}
+			}
+		})
+	}
+}
+
+// TestEquivalenciaC9FatosR8 registra as regressões do S5 da R7 (fase e papel do candidato
+// divergentes aceitos porque só os alvos do Herdr eram comparados) e confere cada fonte de US
+// contra o cenário esperado: fase, papel, rodada, ciclo, pane, dependências, pendências, despacho
+// previsto, reserva, autorização e cardinalidade, alterados numa fonte só ou em todas.
+func TestEquivalenciaC9FatosR8(t *testing.T) {
+	const baseBin, baseCommit = "/tmp/orq-v15", "3e3c44b64a1025f3879fb9ee3db88e8bed235761"
+	type ausente struct{}
+	em := func(chave, campo string, v any) func([]map[string]any) []map[string]any {
+		return func(us []map[string]any) []map[string]any {
+			for _, u := range us {
+				if u["chave"] == chave || u["chave_us"] == chave && u["estado"] == "ativa" {
+					if _, apagar := v.(ausente); apagar {
+						delete(u, campo)
+					} else {
+						u[campo] = v
+					}
+				}
+			}
+			return us
+		}
+	}
+	varios := func(fs ...func([]map[string]any) []map[string]any) func([]map[string]any) []map[string]any {
+		return func(us []map[string]any) []map[string]any {
+			for _, f := range fs {
+				us = f(us)
+			}
+			return us
+		}
+	}
+	inverter := func(us []map[string]any) []map[string]any {
+		for i, j := 0, len(us)-1; i < j; i, j = i+1, j-1 {
+			us[i], us[j] = us[j], us[i]
+		}
+		return us
+	}
+	duplicar901 := func(us []map[string]any) []map[string]any { return append(us, us[0]) }
+	tirar902 := func(us []map[string]any) []map[string]any { return us[:1] }
+	extra903 := func(us []map[string]any) []map[string]any {
+		return append(us, map[string]any{"chave": "orq/903", "status": "wait", "ciclo": 1, "depende_de": []string{}, "pendencias": []any{}})
+	}
+	ctxUS := func(mudar func(u *central.USContexto)) func(*central.ContextoOnda) {
+		return func(c *central.ContextoOnda) { mudar(&c.US[0]) }
+	}
+	papelRev := ptrStr("revisao")
+	dois := 2
+	// estímulos phase e initrole da R7, como o candidato os devolveu (conferência indeterminada).
+	phase := ctxUS(func(u *central.USContexto) {
+		u.Status, u.Agente.Papel, u.Agente.Conferencia, u.Agente.ModeloObservado, u.Agente.EsforcoObservado = "rev", papelRev, "indeterminado", nil, nil
+	})
+	initrole := ctxUS(func(u *central.USContexto) {
+		u.Agente.Papel, u.Agente.Conferencia, u.Agente.ModeloObservado, u.Agente.EsforcoObservado = papelRev, "indeterminado", nil, nil
+	})
+	todosBase := func(f *fixtureC9, campo string, v any) {
+		f.MudarOndaVer, f.MudarSnapshot = em("orq/901", campo, v), em("orq/901", campo, v)
+	}
+	snapValido := herdrSnapC9([]entradaHerdrC9{coordHerdrC9, execHerdrC9, outroHerdrC9}, agentsC9(coordHerdrC9, execHerdrC9), false)
+	casos := []struct {
+		nome         string
+		mudar        func(*fixtureC9)
+		herdrBase    string
+		herdrCand    string
+		recusaContem []string
+	}{
+		{nome: "positivo nominal", mudar: func(*fixtureC9) {}},
+		{nome: "positivo listas de US e reservas invertidas", mudar: func(f *fixtureC9) {
+			f.MudarOndaVer, f.MudarSnapshot, f.MudarReservas = inverter, inverter, inverter
+			f.MudarContexto = func(c *central.ContextoOnda) {} // ordem do contexto é conferida pelo controle essencial
+		}},
+		// Estímulos da R7.
+		{nome: "phase candidato rev e revisao", mudar: func(f *fixtureC9) { f.MudarContexto = phase }, recusaContem: []string{"base x candidato: orq/901 com status=\"exec\" em 'orq onda ver' e \"rev\" em 'orq onda contexto'"}},
+		{nome: "initrole candidato exec e revisao", mudar: func(f *fixtureC9) { f.MudarContexto = initrole }, recusaContem: []string{"base x candidato: orq/901 com papel=\"implementacao\" em 'orq onda ver' e \"revisao\" em 'orq onda contexto'"}},
+		// Fase alterada numa fonte só.
+		{nome: "fase só em onda ver", mudar: func(f *fixtureC9) { f.MudarOndaVer = em("orq/901", "status", "rev") }, recusaContem: []string{"base: orq/901 com status=\"rev\" em 'orq onda ver' e \"exec\" em 'orq snapshot'"}},
+		{nome: "fase só em snapshot", mudar: func(f *fixtureC9) { f.MudarSnapshot = em("orq/901", "status", "rev") }, recusaContem: []string{"base: orq/901 com status=\"exec\" em 'orq onda ver' e \"rev\" em 'orq snapshot'"}},
+		{nome: "fase só no contexto", mudar: func(f *fixtureC9) { f.MudarContexto = ctxUS(func(u *central.USContexto) { u.Status = "rev" }) }, recusaContem: []string{"status=\"exec\" em 'orq onda ver' e \"rev\" em 'orq onda contexto'"}},
+		// Papel alterado numa fonte só.
+		{nome: "papel só em onda ver", mudar: func(f *fixtureC9) { f.MudarOndaVer = em("orq/901", "papel", "revisao") }, recusaContem: []string{"base: orq/901 com papel=\"revisao\" em 'orq onda ver' e \"implementacao\" em 'orq snapshot'"}},
+		{nome: "papel só em snapshot", mudar: func(f *fixtureC9) { f.MudarSnapshot = em("orq/901", "papel", "revisao") }, recusaContem: []string{"base: orq/901 com papel=\"implementacao\" em 'orq onda ver' e \"revisao\" em 'orq snapshot'"}},
+		{nome: "papel só no contexto", mudar: func(f *fixtureC9) { f.MudarContexto = ctxUS(func(u *central.USContexto) { u.Agente.Papel = papelRev }) }, recusaContem: []string{"papel=\"implementacao\" em 'orq onda ver' e \"revisao\" em 'orq onda contexto'"}},
+		{nome: "papel só na reserva da base", mudar: func(f *fixtureC9) {
+			f.MudarReservas = varios(em("orq/901", "papel", "revisao"), em("orq/901", "papel_atual", "revisao"))
+		}, recusaContem: []string{"base: orq/901 com papel=\"implementacao\" em 'orq onda ver' e \"revisao\" em 'orq reserva listar'"}},
+		{nome: "papel previsto e atual divergentes na reserva", mudar: func(f *fixtureC9) { f.MudarReservas = em("orq/901", "papel_atual", "revisao") }, recusaContem: []string{"papel previsto \"implementacao\" e papel atual \"revisao\""}},
+		// Rodada, ciclo e demais fatos numa fonte só.
+		{nome: "rodada só no contexto", mudar: func(f *fixtureC9) { f.MudarContexto = ctxUS(func(u *central.USContexto) { u.Rodada = &dois }) }, recusaContem: []string{"rodada=\"1\" em 'orq onda ver' e \"2\" em 'orq onda contexto'"}},
+		{nome: "rodada só em snapshot", mudar: func(f *fixtureC9) { f.MudarSnapshot = em("orq/901", "rodada", 2) }, recusaContem: []string{"rodada=\"1\" em 'orq onda ver' e \"2\" em 'orq snapshot'"}},
+		{nome: "ciclo da base fora do cenário", mudar: func(f *fixtureC9) { todosBase(f, "ciclo", 2) }, recusaContem: []string{"cenário: orq/901 com ciclo=\"2\" em 'orq onda ver', esperado \"1\""}},
+		{nome: "ciclo do candidato fora do cenário", mudar: func(f *fixtureC9) { f.MudarContexto = ctxUS(func(u *central.USContexto) { u.Ciclo = 1 }) }, recusaContem: []string{"cenário: orq/901 com ciclo=\"1\" em 'orq onda contexto', esperado \"2\""}},
+		{nome: "dependência perdida no snapshot", mudar: func(f *fixtureC9) { f.MudarSnapshot = em("orq/902", "depende_de", []string{}) }, recusaContem: []string{"orq/902 com depende_de=\"orq/901\" em 'orq onda ver' e \"\" em 'orq snapshot'"}},
+		{nome: "pendência fechada em onda ver", mudar: func(f *fixtureC9) {
+			f.MudarOndaVer = em("orq/901", "pendencias", []any{map[string]any{"aberta": false}})
+		}, recusaContem: []string{"pendencias_abertas=\"0\" em 'orq onda ver'"}},
+		{nome: "US em espera com agente no contexto", mudar: func(f *fixtureC9) {
+			f.MudarContexto = func(c *central.ContextoOnda) { c.US[1].Agente.PaneID = ptrStr("w2:p1") }
+		}, recusaContem: []string{"orq/902 com pane=\"\" em 'orq onda ver' e \"w2:p1\" em 'orq onda contexto'"}},
+		{nome: "modelo escolhido e do executor divergentes na base", mudar: func(f *fixtureC9) { f.MudarSnapshot = em("orq/901", "modelo_executor", "outro") }, recusaContem: []string{"evidência conflitante"}},
+		{nome: "modelo escolhido divergente no contexto", mudar: func(f *fixtureC9) {
+			f.MudarContexto = ctxUS(func(u *central.USContexto) { u.Agente.ModeloEscolhido = ptrStr("claude-opus") })
+		}, recusaContem: []string{"modelo=\"gemini-4-neon-medium\" em 'orq onda ver' e \"claude-opus\" em 'orq onda contexto'"}},
+		{nome: "autorização só no contexto", mudar: func(f *fixtureC9) { f.MudarContexto = func(c *central.ContextoOnda) { c.Onda.Ordem = "estrita" } }, recusaContem: []string{"autorização/ordem \"mr-pronta\"/\"livre\" em 'orq onda ver' e \"mr-pronta\"/\"estrita\" em 'orq onda contexto'"}},
+		// Despacho previsto: evidência exclusiva do candidato.
+		{nome: "despacho indeterminado no candidato", mudar: func(f *fixtureC9) {
+			f.MudarContexto = ctxUS(func(u *central.USContexto) { u.Agente.Conferencia = "indeterminado" })
+		}, recusaContem: []string{"sem evidência do despacho previsto"}},
+		{nome: "despacho sem modelo observado", mudar: func(f *fixtureC9) {
+			f.MudarContexto = ctxUS(func(u *central.USContexto) { u.Agente.ModeloObservado = nil })
+		}, recusaContem: []string{"sem evidência do despacho previsto"}},
+		{nome: "despacho sem id", mudar: func(f *fixtureC9) { f.MudarContexto = ctxUS(func(u *central.USContexto) { u.Agente.DespachoID = nil }) }, recusaContem: []string{"sem evidência do despacho previsto"}},
+		{nome: "reserva ausente no candidato", mudar: func(f *fixtureC9) {
+			f.MudarContexto = ctxUS(func(u *central.USContexto) { u.Reservas.Agente.Estado = "liberada" })
+		}, recusaContem: []string{"reserva_classe=\"executor\" em 'orq reserva listar' e \"\" em 'orq onda contexto'"}},
+		{nome: "reserva ausente na base", mudar: func(f *fixtureC9) { f.MudarReservas = em("orq/901", "estado", "liberada") }, recusaContem: []string{"ausente em 'orq reserva listar'"}},
+		{nome: "reserva ativa indevida na US em espera", mudar: func(f *fixtureC9) {
+			f.MudarReservas = func(rs []map[string]any) []map[string]any {
+				return append(rs, map[string]any{"id": 3, "onda_id": 1, "chave_us": "orq/902", "classe": "executor", "papel": nil, "papel_atual": nil, "estado": "ativa"})
+			}
+		}, recusaContem: []string{"orq/902 com reserva_classe=\"executor\" em 'orq reserva listar' e \"\" em 'orq onda contexto'"}},
+		// Ausência e cardinalidade.
+		{nome: "papel ausente em onda ver", mudar: func(f *fixtureC9) { f.MudarOndaVer = em("orq/901", "papel", ausente{}) }, recusaContem: []string{"papel=\"\" em 'orq onda ver' e \"implementacao\" em 'orq snapshot'"}},
+		{nome: "papel ausente no contexto", mudar: func(f *fixtureC9) { f.MudarContexto = ctxUS(func(u *central.USContexto) { u.Agente.Papel = nil }) }, recusaContem: []string{"papel=\"implementacao\" em 'orq onda ver' e \"\" em 'orq onda contexto'"}},
+		{nome: "US em espera ausente no snapshot", mudar: func(f *fixtureC9) { f.MudarSnapshot = tirar902 }, recusaContem: []string{"US orq/902 presente só em 'orq onda ver'"}},
+		{nome: "US repetida no snapshot", mudar: func(f *fixtureC9) { f.MudarSnapshot = duplicar901 }, recusaContem: []string{"orq/901 repetida"}},
+		{nome: "mesma onda nos dois lados", mudar: func(f *fixtureC9) { f.MudarContexto = func(c *central.ContextoOnda) { c.Onda.ID = 1 } }, recusaContem: []string{"ondas de ensaio não isoladas"}},
+		// Desvios comuns aos dois lados: as fontes concordam entre si, mas não com o cenário.
+		{nome: "fase rev em todas as fontes", mudar: func(f *fixtureC9) {
+			todosBase(f, "status", "rev")
+			f.MudarContexto = ctxUS(func(u *central.USContexto) { u.Status = "rev" })
+		}, recusaContem: []string{"cenário: orq/901 com status=\"rev\" em 'orq onda ver', esperado \"exec\": desvio do cenário esperado"}},
+		{nome: "papel revisao em todas as fontes", mudar: func(f *fixtureC9) {
+			todosBase(f, "papel", "revisao")
+			f.MudarReservas = varios(em("orq/901", "papel", "revisao"), em("orq/901", "papel_atual", "revisao"))
+			f.MudarContexto = ctxUS(func(u *central.USContexto) { u.Agente.Papel = papelRev })
+		}, recusaContem: []string{"cenário: orq/901 com papel=\"revisao\" em 'orq onda ver', esperado \"implementacao\""}},
+		{nome: "rodada 2 em todas as fontes", mudar: func(f *fixtureC9) {
+			todosBase(f, "rodada", 2)
+			f.MudarContexto = ctxUS(func(u *central.USContexto) { u.Rodada = &dois })
+		}, recusaContem: []string{"cenário: orq/901 com rodada=\"2\" em 'orq onda ver', esperado \"1\""}},
+		{nome: "papel ausente em todas as fontes", mudar: func(f *fixtureC9) {
+			todosBase(f, "papel", ausente{})
+			f.MudarReservas = varios(em("orq/901", "papel", ausente{}), em("orq/901", "papel_atual", ausente{}))
+			f.MudarContexto = ctxUS(func(u *central.USContexto) { u.Agente.Papel = nil })
+		}, recusaContem: []string{"cenário: orq/901 sem papel em 'orq onda ver', esperado \"implementacao\": evidência insuficiente"}},
+		{nome: "US extra em todas as fontes da base", mudar: func(f *fixtureC9) { f.MudarOndaVer, f.MudarSnapshot = extra903, extra903 }, recusaContem: []string{"US orq/903 presente só em 'orq onda ver'"}},
+		{nome: "modelo previsto trocado em todas as fontes", mudar: func(f *fixtureC9) {
+			todosBase(f, "modelo", "claude-opus")
+			f.MudarOndaVer = varios(em("orq/901", "modelo", "claude-opus"), em("orq/901", "modelo_executor", "claude-opus"))
+			f.MudarSnapshot = f.MudarOndaVer
+			f.MudarContexto = ctxUS(func(u *central.USContexto) {
+				u.Agente.ModeloEscolhido, u.Agente.ModeloObservado = ptrStr("claude-opus"), ptrStr("claude-opus")
+			})
+		}, recusaContem: []string{"cenário: orq/901 com modelo=\"claude-opus\" em 'orq onda ver', esperado \"gemini-4-neon-medium\""}},
+		{nome: "coordenador wA:p10 coerente nos dois lados", mudar: func(f *fixtureC9) {
+			f.BaseCoordPane, f.BaseCoordRef = "wA:p10", "Assistente/coord-medicao (wA:p10)"
+			f.CtxCoordPane = ptrStr("Assistente/coord-medicao (wA:p10)")
+		}, herdrBase: "p10", herdrCand: "p10", recusaContem: []string{"cenário: coordenador com pane_id=\"wA:p1\" em cenário e \"wA:p10\" em base e candidato"}},
+		{nome: "executor done coerente nos dois lados", mudar: func(f *fixtureC9) {
+			f.BaseExecStatus, f.CtxExecStatus = "done", ptrStr("done")
+		}, herdrBase: "done", herdrCand: "done", recusaContem: []string{"cenário: executor com status=\"working\" em cenário e \"done\" em base e candidato"}},
+	}
+	coordP10 := coordHerdrC9
+	coordP10.PaneID = "wA:p10"
+	execDone := execHerdrC9
+	execDone.AgentStatus = "done"
+	variantes := map[string]string{
+		"":     snapValido,
+		"p10":  herdrSnapC9([]entradaHerdrC9{coordP10, execHerdrC9, outroHerdrC9}, agentsC9(coordP10, execHerdrC9), false),
+		"done": herdrSnapC9([]entradaHerdrC9{coordHerdrC9, execDone, outroHerdrC9}, agentsC9(coordHerdrC9, execDone), false),
+	}
+	for _, c := range casos {
+		t.Run(c.nome, func(t *testing.T) {
+			f := fixtureC9Valida()
+			c.mudar(&f)
+			eq, err := equivalenciaMedicaoC9(baseBin, 15, baseCommit, f.antes(variantes[c.herdrBase]), f.depois(3), variantes[c.herdrCand])
+			if len(c.recusaContem) == 0 {
+				if err != nil {
+					t.Fatalf("controle positivo recusado: %v", err)
+				}
+				if eq.FatosUS.Despacho != "conferido" || len(eq.FatosUS.Contexto.US) != 2 || eq.FatosUS.OndaBase == eq.FatosUS.OndaCandid {
+					t.Fatalf("controle positivo sem fatos de US registrados: %+v", eq.FatosUS)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("deveria recusar a equivalência; fatos aceitos: %+v", eq.FatosUS)
 			}
 			for _, s := range c.recusaContem {
 				if !strings.Contains(err.Error(), s) {
@@ -1391,7 +2125,7 @@ func TestMedicaoComparavelAntesDepois147C9(t *testing.T) {
 		bytesDepois += s.Bytes
 		charsDepois += s.Chars
 	}
-	t.Logf("MEDIÇÃO C9 R7 [base_real=%s(api=%d,commit=%s,sha256=%s), candidato_api=%d, us=2(orq/901,orq/902), panes_alvo=2/%d, canal=stdout, herdr=real, qualidade=simulada_fixture] recorte_equivalente=true | chars antes=%d (bytes=%d) depois=%d (bytes=%d) variacao_store=%.2f%% reducao=%.2f%% | chamadas antes=%d depois=%d variacao_store=%.2f%% reducao=%.2f%% | tokens=indisponiveis(status=%s,cobertura=%.0f%%)",
+	t.Logf("MEDIÇÃO C9 R8 [base_real=%s(api=%d,commit=%s,sha256=%s), candidato_api=%d, us=2(orq/901,orq/902), panes_alvo=2/%d, canal=stdout, herdr=real, qualidade=simulada_fixture] recorte_equivalente=true | chars antes=%d (bytes=%d) depois=%d (bytes=%d) variacao_store=%.2f%% reducao=%.2f%% | chamadas antes=%d depois=%d variacao_store=%.2f%% reducao=%.2f%% | tokens=indisponiveis(status=%s,cobertura=%.0f%%)",
 		binBase, baseInfo.API, baseInfo.Commit, baseSHA256[:12], api.Versao, len(panesArr), charsAntes, bytesAntes, charsDepois, bytesDepois, *charsVar, -*charsVar,
 		len(saidasAntes), len(saidasDepois), *chamadasVar, -*chamadasVar, tokStatus, envCmp.Atual.Resumo.Tokens.CoberturaTokensPct)
 
