@@ -2,6 +2,7 @@ package central
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -55,6 +56,11 @@ type Pendencia struct {
 	SHAValidacao *string `json:"sha_validacao,omitempty"`
 	// SemCoordenador: respondida e o aviso ao coordenador falhou porque ele não existe mais.
 	SemCoordenador bool `json:"sem_coordenador"`
+	// EhLote indica pendência consolidada com respostas por item (US #158).
+	EhLote                  bool            `json:"eh_lote,omitempty"`
+	Lote                    *LotePendencia  `json:"lote,omitempty"`
+	Itens                   []ItemPendencia `json:"itens,omitempty"`
+	EncerramentoAdminMotivo *string         `json:"encerramento_admin_motivo,omitempty"`
 }
 
 // RefUS é a US da pendência, com o projeto.
@@ -127,11 +133,11 @@ func (s *Store) ResolverPendencia(ctx context.Context, coord *Coordenador, p ref
 			return err
 		}
 		id := refs.PendID(alvo.Ref, p.Numero)
-		var aberta bool
+		var aberta, ehLote bool
 		var resolvida, atual, opcoesJSON *string
 		var opcao *int
-		err = tx.QueryRowContext(ctx, `SELECT aberta, resolvida_em, resposta, resposta_opcao, opcoes FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`, alvo.Projeto, alvo.Ref, p.Numero).
-			Scan(&aberta, &resolvida, &atual, &opcao, &opcoesJSON)
+		err = tx.QueryRowContext(ctx, `SELECT aberta, eh_lote, resolvida_em, resposta, resposta_opcao, opcoes FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`, alvo.Projeto, alvo.Ref, p.Numero).
+			Scan(&aberta, &ehLote, &resolvida, &atual, &opcao, &opcoesJSON)
 		if semLinha(err) {
 			return naoEncontrado(fmt.Sprintf("%s não existe em %s", id, alvo.Chave()), "veja as pendências com orq pend list")
 		}
@@ -144,6 +150,56 @@ func (s *Store) ResolverPendencia(ctx context.Context, coord *Coordenador, p ref
 				quando = " em " + *resolvida
 			}
 			return conflito("pendencia_resolvida", id+" já foi resolvida"+quando, "")
+		}
+		if ehLote {
+			// B3: recusa fechamento global do lote enquanto houver item sem resposta, divergência
+			// pós-consumo, veto/adiamento ou episódio de classe ainda aberto vinculado ao lote.
+			rowsIt, errIt := tx.QueryContext(ctx, `SELECT item_codigo, opcoes, resposta_opcao, resposta_texto, respondida_em, divergencia_pos_consumo
+				FROM pendencia_item WHERE projeto = ? AND ref = ? AND pendencia_numero = ?`,
+				alvo.Projeto, alvo.Ref, p.Numero)
+			if errIt != nil {
+				return errIt
+			}
+			var pendentes, vetados int
+			for rowsIt.Next() {
+				var cod, opJSON string
+				var opResp sql.NullInt64
+				var txtResp, respEm sql.NullString
+				var div bool
+				if errS := rowsIt.Scan(&cod, &opJSON, &opResp, &txtResp, &respEm, &div); errS != nil {
+					rowsIt.Close()
+					return errS
+				}
+				if !respEm.Valid || div {
+					pendentes++
+					continue
+				}
+				veta, _ := efeitoVetoDaEscolha(txtResp, opResp, sql.NullString{String: opJSON, Valid: true})
+				o, ehOp, existe, _ := escolhaHumana(txtResp, opResp, sql.NullString{String: opJSON, Valid: true})
+				adiado := ehOp && existe && classificarOpcao(o, "").Efeito == EfeitoNenhum
+				if veta || adiado {
+					vetados++
+				}
+			}
+			rowsIt.Close()
+			if errS := rowsIt.Err(); errS != nil {
+				return errS
+			}
+			if pendentes > 0 {
+				return conflito("lote_incompleto", fmt.Sprintf("%s é um lote consolidado com %d item(ns) sem resposta ou em divergência pós-consumo", id, pendentes), "responda todos os itens pendentes com orq pend responder --item antes de resolver")
+			}
+			if vetados > 0 {
+				return conflito("lote_vetado_ou_adiado", fmt.Sprintf("%s possui %d item(ns) com veto ou adiamento e não pode ser encerrado globalmente como concluído", id, vetados), "trate ou reavalie os itens vetados/adiados antes de encerrar")
+			}
+			var epAbertos int
+			if errEp := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM revisao_classe_decisao
+				WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND status = 'aberta'`,
+				alvo.Projeto, alvo.Ref, p.Numero).Scan(&epAbertos); errEp != nil {
+				return errEp
+			}
+			if epAbertos > 0 {
+				return conflito("episodios_lote_abertos", fmt.Sprintf("%s ainda possui %d episódio(s) de classe em aberto vinculados ao lote", id, epAbertos), "resolva cada episódio vinculado com orq us classe-decisao --item antes de encerrar o lote")
+			}
 		}
 		if resposta == "" {
 			resposta = respostaRegistrada(atual, opcao, opcoesJSON)
@@ -215,7 +271,7 @@ func (f FiltroPendencias) onde(ctx context.Context) (string, []any) {
 	case f.Resolvidas:
 		where = append(where, "NOT p.aberta")
 	case f.Respondidas:
-		where = append(where, "p.aberta AND p.respondida_em IS NOT NULL")
+		where = append(where, "p.aberta AND (p.respondida_em IS NOT NULL OR (p.eh_lote AND EXISTS (SELECT 1 FROM pendencia_item i WHERE i.projeto = p.projeto AND i.ref = p.ref AND i.pendencia_numero = p.numero AND i.respondida_em IS NOT NULL)))")
 	case f.Abertas:
 		where = append(where, "p.aberta")
 	}
@@ -308,6 +364,18 @@ func carregarPendencias(ctx context.Context, q querier, clause string, args ...a
 	return carregarPendenciasSQL(ctx, q, false, clause+" ORDER BY p.aberta_em, p.id", args...)
 }
 
+// temColunaPendLote consulta pg_catalog para manter leitura compatível com bancos em schema < 30.
+func temColunaPendLote(ctx context.Context, q querier) bool {
+	var existe bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM pg_catalog.pg_attribute a
+		JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = current_schema() AND c.relname = 'pendencia' AND a.attname = 'eh_lote' AND NOT a.attisdropped
+	)`).Scan(&existe)
+	return err == nil && existe
+}
+
 // carregarPendenciasSQL lê as pendências do WHERE (e do que vier depois dele) em clause. O
 // detalhe, que chega a 64 KiB por pendência, só vem quando pedido.
 func carregarPendenciasSQL(ctx context.Context, q querier, comDetalhe bool, clause string, args ...any) ([]Pendencia, error) {
@@ -315,8 +383,14 @@ func carregarPendenciasSQL(ctx context.Context, q querier, comDetalhe bool, clau
 	if comDetalhe {
 		detalhe = "p.detalhe"
 	}
+	colsLote := "FALSE, NULL, NULL, NULL, NULL"
+	comLote := temColunaPendLote(ctx, q)
+	if comLote {
+		colsLote = "p.eh_lote, p.lote_pr_url, p.lote_ciclo, p.lote_rodada, p.encerramento_admin_motivo"
+	}
 	rows, err := q.QueryContext(ctx, `SELECT p.projeto, p.ref, p.numero, p.tipo, p.texto, p.pane_origem, p.aberta, p.resposta, p.aberta_em, p.resolvida_em, us.onda_id, onda.coordenador,
-		p.detalhe IS NOT NULL, `+detalhe+`, p.opcoes, p.slug, p.arquivo, p.autor, p.resposta_opcao, p.respondida_em, p.respondida_por, p.avisada_em, p.resposta_versao, p.arquivo_alterado IS NOT NULL, p.aviso_falhou_em IS NOT NULL, p.sha_validacao, usuario.nome
+		p.detalhe IS NOT NULL, `+detalhe+`, p.opcoes, p.slug, p.arquivo, p.autor, p.resposta_opcao, p.respondida_em, p.respondida_por, p.avisada_em, p.resposta_versao, p.arquivo_alterado IS NOT NULL, p.aviso_falhou_em IS NOT NULL, p.sha_validacao, usuario.nome,
+		`+colsLote+`
 		FROM pendencia p JOIN us ON us.projeto = p.projeto AND us.ref = p.ref JOIN onda ON onda.id = us.onda_id LEFT JOIN usuario ON usuario.id = p.respondida_por `+clause, args...)
 	if err != nil {
 		return nil, err
@@ -328,9 +402,15 @@ func carregarPendenciasSQL(ctx context.Context, q querier, comDetalhe bool, clau
 		var u refs.US
 		var opcoes *string
 		var falhou bool
+		var lotePR *string
+		var loteCiclo, loteRodada *int
 		if err := rows.Scan(&u.Projeto, &u.Ref, &p.Numero, &p.Tipo, &p.Texto, &p.PaneOrigem, &p.Aberta, &p.Resposta, &p.AbertaEm, &p.ResolvidaEm, &p.OndaID, &p.Coordenador,
-			&p.TemDetalhe, &p.Detalhe, &opcoes, &p.Slug, &p.Arquivo, &p.Autor, &p.RespostaOpcao, &p.RespondidaEm, &p.RespondidaPor, &p.AvisadaEm, &p.RespostaVersao, &p.ArquivoAlterado, &falhou, &p.SHAValidacao, &p.RespondidaPorNome); err != nil {
+			&p.TemDetalhe, &p.Detalhe, &opcoes, &p.Slug, &p.Arquivo, &p.Autor, &p.RespostaOpcao, &p.RespondidaEm, &p.RespondidaPor, &p.AvisadaEm, &p.RespostaVersao, &p.ArquivoAlterado, &falhou, &p.SHAValidacao, &p.RespondidaPorNome,
+			&p.EhLote, &lotePR, &loteCiclo, &loteRodada, &p.EncerramentoAdminMotivo); err != nil {
 			return nil, err
+		}
+		if p.EhLote && lotePR != nil && loteCiclo != nil && loteRodada != nil {
+			p.Lote = &LotePendencia{PRURL: *lotePR, Ciclo: *loteCiclo, Rodada: *loteRodada}
 		}
 		p.ID, p.US = refs.PendID(u.Ref, p.Numero), u.Chave()
 		p.Chave = p.US + "#P" + strconv.Itoa(p.Numero)
@@ -346,5 +426,14 @@ func carregarPendenciasSQL(ctx context.Context, q querier, comDetalhe bool, clau
 		}
 		ps = append(ps, p)
 	}
-	return ps, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	if comLote {
+		if err := carregarItensPendencias(ctx, q, ps); err != nil {
+			return nil, err
+		}
+	}
+	return ps, nil
 }

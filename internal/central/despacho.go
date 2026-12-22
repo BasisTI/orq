@@ -974,6 +974,50 @@ func (s *Store) verificarBloqueioDivergenciaUS(ctx context.Context, q querier, p
 	return nil
 }
 
+// despachoEfetivamenteAutorizadoTx unifica a verificação de autorização de despacho na mesma
+// transação para intervenções técnicas (redesenho e troca de executor):
+//  1. aplica integralmente verificarBloqueioDivergenciaUS (bloqueia tanto divergência aberta
+//     quanto reserva ativa com contrato ainda aguardando conferência positiva);
+//  2. seleciona apenas contrato sem divergência (divergencia = FALSE) para (projeto, ref, ciclo, papel)
+//     na rodada exata (rodadaExata=true) ou até a rodada (rodadaExata=false), usando exclusivamente
+//     (esperado_modelo, esperado_familia) como identidade autorizada.
+func (s *Store) despachoEfetivamenteAutorizadoTx(ctx context.Context, q querier, projeto string, ref, ciclo int, papel string, rodada int, rodadaExata bool) (ControleDespacho, bool, error) {
+	if err := s.verificarBloqueioDivergenciaUS(ctx, q, projeto, ref); err != nil {
+		return ControleDespacho{}, false, err
+	}
+	if s.ultima < 24 {
+		return ControleDespacho{}, false, nil
+	}
+	condRod := "rodada <= ?"
+	if rodadaExata {
+		condRod = "rodada = ?"
+	}
+	var d ControleDespacho
+	err := q.QueryRowContext(ctx, `
+		SELECT id, reserva_id, geracao, onda_id, projeto, ref, ciclo, papel, rodada, sha,
+			politica, hash_politica, escopo, excecao_familia,
+			esperado_harness, esperado_modelo, esperado_esforco, esperado_familia,
+			conferido, divergencia, pane_observado, modelo_observado, esforco_observado, motivo, resolvido_em,
+			criado_em, atualizado_em
+		FROM despacho_controle
+		WHERE projeto = ? AND ref = ? AND ciclo = ? AND papel = ? AND `+condRod+` AND divergencia = FALSE
+		ORDER BY rodada DESC, id DESC LIMIT 1`,
+		projeto, ref, ciclo, papel, rodada).Scan(
+		&d.ID, &d.ReservaID, &d.Geracao, &d.OndaID, &d.Projeto, &d.Ref, &d.Ciclo, &d.Papel, &d.Rodada, &d.SHA,
+		&d.Politica, &d.HashPolitica, &d.Escopo, &d.ExcecaoFamilia,
+		&d.EsperadoHarness, &d.EsperadoModelo, &d.EsperadoEsforco, &d.EsperadoFamilia,
+		&d.Conferido, &d.Divergencia, &d.PaneObservado, &d.ModeloObservado, &d.EsforcoObservado, &d.Motivo, &d.ResolvidoEm,
+		&d.CriadoEm, &d.AtualizadoEm,
+	)
+	if semLinha(err) {
+		return ControleDespacho{}, false, nil
+	}
+	if err != nil {
+		return ControleDespacho{}, false, err
+	}
+	return d, true, nil
+}
+
 // validarIdentidadeEfetivaControle confere separadamente modelo, família e esforço declarados contra
 // a conferência confirmada da tentativa (dc). Com preencher (conferência com pane), completa os
 // campos omitidos a partir dela; sem preencher (conferência sem pane), só recusa o que contradiz a

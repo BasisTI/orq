@@ -545,15 +545,15 @@ func verificarCentralSomenteLeitura(ctx context.Context, o Opcoes, add func(Item
 		return nil, &info
 	}
 
-	if info.API < 16 {
+	if info.API < 17 {
 		add(Item{
 			Categoria:         "versoes",
 			Nome:              "contexto_compacto_api",
 			Estado:            "erro",
 			Codigo:            "operacao_incompativel_versao",
-			Causa:             fmt.Sprintf("ConsultarContexto exige servidor API v16+; servidor atual fala API v%d", info.API),
+			Causa:             fmt.Sprintf("ConsultarContexto exige servidor API v17+; servidor atual fala API v%d", info.API),
 			Impacto:           "consulta compacta indisponível; operações antigas na janela seguem compatíveis",
-			Correcao:          "atualize o orq servidor para API v16 ou use contingência compatível",
+			Correcao:          "atualize o orq servidor para API v17 ou use contingência compatível",
 			OperacoesAfetadas: []string{OpContextoCompacto},
 			Origem:            "preflight_http",
 			Observado:         obs,
@@ -700,8 +700,8 @@ func verificarReserva(ctx context.Context, o Opcoes, cli *api.Cliente, info *api
 		addLacuna("reserva", "capacidade_maquina", "capacidade_nao_consultada", "fotografia de vagas não consultada (requer servidor compatível e --onda)")
 		return
 	}
-	// Conferir acesso e titularidade via ConsultarContexto (somente leitura) quando API >= 16.
-	if info.API >= 16 {
+	// Conferir acesso e titularidade via ConsultarContexto (somente leitura) quando API >= 17.
+	if info.API >= 17 {
 		ctxOnda, errCtx := cli.ConsultarContexto(ctx, nil, central.FiltroContexto{OndaID: o.OndaID, LimiteUS: 1})
 		if errCtx != nil {
 			e := output.AsError(errCtx)

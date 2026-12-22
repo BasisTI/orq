@@ -730,10 +730,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			}
 
 			cDec, aDec := montarExtra("d", "criada_em")
-			qDec := `SELECT d.id, d.projeto, d.ref, d.onda_id, d.ciclo, d.pr_url, d.classe_causa,
-				d.sequencia, d.escalada_codigo, d.primeira_rodada, d.primeira_em, d.escalada_rodada, d.escalada_em,
-				d.pendencia_numero, d.pendencia_chave, d.alternativas, d.evidencias,
-				d.status, d.rodada_decisao, d.decisao_em, d.criada_em, d.atualizada_em
+			qDec := `SELECT ` + colsDecisaoClasseAlias("d") + `
 				FROM revisao_classe_decisao d JOIN us u ON u.projeto = d.projeto AND u.ref = d.ref JOIN onda o ON o.id = u.onda_id WHERE 1=1` + filtroDono + cDec + ` ORDER BY d.id`
 			drows, err := tx.QueryContext(ctx, qDec, append(append([]any{}, argsDono...), aDec...)...)
 			if err != nil {
@@ -1080,6 +1077,10 @@ func agregarPorClasse(achados []AchadoRevisao, decisoes []RevisaoClasseDecisao) 
 	for _, d := range decisoes {
 		a := obter(d.PRURL, d.ClasseCausa)
 		episodiosPorClasse[chave{d.PRURL, d.ClasseCausa}]++
+		// US #158: não contabilizar redesenho técnico nem encerramento administrativo como decisão humana.
+		if d.Natureza == NaturezaRecorrenciaTecnica || d.Estagio == EstagioEncerradoAdmin {
+			continue
+		}
 		if d.Status == StatusDecisaoClasseResolvida {
 			a.m.DecisoesDesenho++
 		}

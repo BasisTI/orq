@@ -154,11 +154,11 @@ func (s *Store) ResponderPendencia(ctx context.Context, coord *Coordenador, p re
 			por = quem.ID
 		}
 		id := refs.PendID(alvo.Ref, p.Numero)
-		var aberta bool
+		var aberta, ehLote bool
 		var opcoesJSON, textoAntes, porAntes, emAntes *string
 		var opcaoAntes *int
-		err = tx.QueryRowContext(ctx, `SELECT aberta, opcoes, resposta, resposta_opcao, respondida_por, respondida_em FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
-			alvo.Projeto, alvo.Ref, p.Numero).Scan(&aberta, &opcoesJSON, &textoAntes, &opcaoAntes, &porAntes, &emAntes)
+		err = tx.QueryRowContext(ctx, `SELECT aberta, eh_lote, opcoes, resposta, resposta_opcao, respondida_por, respondida_em FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
+			alvo.Projeto, alvo.Ref, p.Numero).Scan(&aberta, &ehLote, &opcoesJSON, &textoAntes, &opcaoAntes, &porAntes, &emAntes)
 		if semLinha(err) {
 			return naoEncontrado(fmt.Sprintf("%s não existe em %s", id, alvo.Chave()), "veja as pendências com orq pend list")
 		}
@@ -167,6 +167,9 @@ func (s *Store) ResponderPendencia(ctx context.Context, coord *Coordenador, p re
 		}
 		if !aberta {
 			return conflito("pendencia_resolvida", id+" já foi resolvida; a resposta não muda mais", "")
+		}
+		if ehLote {
+			return conflito("pendencia_em_lote", id+" é uma pendência consolidada em lote e exige resposta por item", "use orq pend responder "+id+" --item <codigo>=<opcao>")
 		}
 		opcoes := decodificarOpcoes(opcoesJSON)
 		var escolhida Opcao
@@ -240,16 +243,40 @@ func (s *Store) HistoricoRespostas(ctx context.Context, p refs.Pend) ([]Resposta
 		if err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT ts, detalhe FROM evento WHERE projeto = ? AND ref = ? AND tipo = 'pend.responder' AND detalhe::jsonb ->> 'id' = ? ORDER BY id`,
+		rows, err := tx.QueryContext(ctx, `SELECT ts, tipo, detalhe FROM evento WHERE projeto = ? AND ref = ? AND tipo IN ('pend.responder', 'pend.itens_responder') AND detalhe::jsonb ->> 'id' = ? ORDER BY id`,
 			alvo.Projeto, alvo.Ref, refs.PendID(alvo.Ref, p.Numero))
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var ts, d string
-			if err := rows.Scan(&ts, &d); err != nil {
+			var ts, tipoEv, d string
+			if err := rows.Scan(&ts, &tipoEv, &d); err != nil {
 				return err
+			}
+			if tipoEv == "pend.itens_responder" {
+				var e struct {
+					Por   string `json:"por"`
+					Itens []struct {
+						Item        string  `json:"item"`
+						Opcao       *int    `json:"opcao"`
+						TituloOpcao *string `json:"titulo_opcao"`
+						Texto       *string `json:"texto"`
+						Versao      int     `json:"versao"`
+					} `json:"itens"`
+				}
+				if err := json.Unmarshal([]byte(d), &e); err != nil {
+					continue
+				}
+				for _, it := range e.Itens {
+					txt := fmt.Sprintf("[%s v%d]", it.Item, it.Versao)
+					if it.Texto != nil && *it.Texto != "" {
+						txt += " " + *it.Texto
+					}
+					txtCopy := txt
+					hist = append(hist, RespostaRegistrada{Em: ts, Por: e.Por, Opcao: it.Opcao, TituloOpcao: it.TituloOpcao, Texto: &txtCopy})
+				}
+				continue
 			}
 			var e struct {
 				Por         string  `json:"por"`

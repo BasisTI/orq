@@ -26,6 +26,8 @@ const LimiteArquivo = central.LimiteDetalhe + folgaFrontmatter
 type Arquivo struct {
 	Tipo, Titulo, Autor string
 	Opcoes              []central.Opcao
+	Lote                *central.LotePendencia
+	Itens               []central.NovoItemPendencia
 	// Detalhe é o markdown depois do frontmatter, com as seções do modelo.
 	Detalhe string
 }
@@ -58,17 +60,33 @@ func recusa(linha int, formato string, args ...any) *ErroArquivo {
 	return &ErroArquivo{Problemas: []Problema{{Linha: linha, Motivo: fmt.Sprintf(formato, args...)}}}
 }
 
+type frontmatterOpcao struct {
+	ID          int    `yaml:"id"`
+	Titulo      string `yaml:"titulo"`
+	Descricao   string `yaml:"descricao"`
+	Recomendada bool   `yaml:"recomendada"`
+	Acao        string `yaml:"acao,omitempty"`
+}
+
 type frontmatter struct {
-	Tipo   string `yaml:"tipo"`
-	Titulo string `yaml:"titulo"`
-	Autor  string `yaml:"autor"`
-	Opcoes []struct {
-		ID          int    `yaml:"id"`
-		Titulo      string `yaml:"titulo"`
-		Descricao   string `yaml:"descricao"`
-		Recomendada bool   `yaml:"recomendada"`
-		Acao        string `yaml:"acao,omitempty"`
-	} `yaml:"opcoes"`
+	Tipo   string             `yaml:"tipo"`
+	Titulo string             `yaml:"titulo"`
+	Autor  string             `yaml:"autor"`
+	Opcoes []frontmatterOpcao `yaml:"opcoes"`
+	Lote   *struct {
+		PRURL  string `yaml:"pr_url"`
+		Ciclo  int    `yaml:"ciclo"`
+		Rodada int    `yaml:"rodada"`
+	} `yaml:"lote,omitempty"`
+	Itens []struct {
+		Codigo         string             `yaml:"codigo"`
+		Titulo         string             `yaml:"titulo"`
+		ClasseCausa    string             `yaml:"classe_causa,omitempty"`
+		EscaladaCodigo string             `yaml:"escalada_codigo,omitempty"`
+		Efeito         string             `yaml:"efeito"`
+		Recomendacao   string             `yaml:"recomendacao"`
+		Opcoes         []frontmatterOpcao `yaml:"opcoes"`
+	} `yaml:"itens,omitempty"`
 }
 
 // secoes são as seções que todo arquivo traz, na forma normalizada (veja chaveSecao).
@@ -144,7 +162,45 @@ func Ler(conteudo []byte) (*Arquivo, error) {
 	for i, o := range fm.Opcoes {
 		opcoes[i] = central.Opcao{ID: o.ID, Titulo: o.Titulo, Descricao: o.Descricao, Recomendada: o.Recomendada, Acao: strings.TrimSpace(o.Acao)}
 	}
-	if contem(central.TiposPendencia, fm.Tipo) {
+	var lote *central.LotePendencia
+	var itens []central.NovoItemPendencia
+	ehLote := fm.Lote != nil || len(fm.Itens) > 0
+	if ehLote {
+		if fm.Tipo != "decisao" {
+			add(achar("tipo:"), "pendência em lote precisa ter tipo decisao")
+		}
+		if fm.Lote == nil {
+			add(achar("itens:"), "pendência em lote exige seção `lote` com pr_url, ciclo e rodada")
+		} else {
+			lote = &central.LotePendencia{PRURL: strings.TrimSpace(fm.Lote.PRURL), Ciclo: fm.Lote.Ciclo, Rodada: fm.Lote.Rodada}
+		}
+		if len(fm.Itens) == 0 {
+			add(achar("lote:"), "pendência em lote exige ao menos um item em `itens`")
+		}
+		for _, it := range fm.Itens {
+			itOps := make([]central.Opcao, len(it.Opcoes))
+			for j, o := range it.Opcoes {
+				itOps[j] = central.Opcao{ID: o.ID, Titulo: o.Titulo, Descricao: o.Descricao, Recomendada: o.Recomendada, Acao: strings.TrimSpace(o.Acao)}
+			}
+			ni := central.NovoItemPendencia{
+				Codigo:       strings.TrimSpace(it.Codigo),
+				Titulo:       strings.TrimSpace(it.Titulo),
+				Efeito:       strings.TrimSpace(it.Efeito),
+				Recomendacao: strings.TrimSpace(it.Recomendacao),
+				Opcoes:       itOps,
+			}
+			if c := strings.TrimSpace(it.ClasseCausa); c != "" {
+				ni.ClasseCausa = &c
+			}
+			if e := strings.TrimSpace(it.EscaladaCodigo); e != "" {
+				ni.EscaladaCodigo = &e
+				if ni.ClasseCausa == nil {
+					add(achar("itens:"), "item %q referencia escalada %q sem declarar classe_causa", ni.Codigo, e)
+				}
+			}
+			itens = append(itens, ni)
+		}
+	} else if contem(central.TiposPendencia, fm.Tipo) {
 		if _, err := central.ValidarOpcoes(fm.Tipo, opcoes); err != nil {
 			add(achar("opcoes:"), "%s", output.AsError(err).Cause)
 		}
@@ -160,7 +216,7 @@ func Ler(conteudo []byte) (*Arquivo, error) {
 	if len(ps) > 0 {
 		return nil, &ErroArquivo{Problemas: ps}
 	}
-	return &Arquivo{Tipo: fm.Tipo, Titulo: strings.TrimSpace(fm.Titulo), Autor: strings.TrimSpace(fm.Autor), Opcoes: opcoes, Detalhe: strings.TrimSpace(corpo) + "\n"}, nil
+	return &Arquivo{Tipo: fm.Tipo, Titulo: strings.TrimSpace(fm.Titulo), Autor: strings.TrimSpace(fm.Autor), Opcoes: opcoes, Lote: lote, Itens: itens, Detalhe: strings.TrimSpace(corpo) + "\n"}, nil
 }
 
 func contem(xs []string, x string) bool {

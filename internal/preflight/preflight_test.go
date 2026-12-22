@@ -534,7 +534,7 @@ esac`)
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(api.InfoServidor{Versao: "teste", API: 16, APIMin: 14, Schema: 29})
+			_ = json.NewEncoder(w).Encode(api.InfoServidor{Versao: "teste", API: api.Versao, APIMin: api.VersaoMinima, Schema: 30})
 			return
 		}
 		w.WriteHeader(http.StatusServiceUnavailable)

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/pgteste"
 	"github.com/BasisTI/orq/internal/refs"
 )
@@ -355,28 +356,32 @@ func TestMetricas2E_CILegadaMigracaoRollbackEOrigemIncerta(t *testing.T) {
 	}
 	_ = st24.Close()
 
-	// Fase 3: rollback para schema 23, reabrir US 144 (ciclo 2) e gravar nova CI no schema 23 (trigger congela ciclo 2!).
+	// Fase 3: rollback para schema 23 -> leitura funciona (leitor-minimo 17), mas escrita de binário antigo é
+	// recusada com banco_somente_leitura (escritor-minimo 30, US #158), preservando o ciclo 1 intacto.
 	stRoll, err := OpenCom(ctx, url, Opcoes{Migracoes: migrationsAteVersao(t, 23)})
 	if err != nil {
 		t.Fatalf("OpenCom rollback schema 23: %v", err)
 	}
-	if _, _, err := stRoll.AtualizarStatus(ctx, &c, u144, MudancaStatus{Status: "exec", Forcar: true}); err != nil {
-		t.Fatalf("144 reabrir no rollback: %v", err)
-	}
-	if _, err := stRoll.db.ExecContext(ctx, `
-		INSERT INTO ci_observacao (dono_id, maquina_id, forja, instancia, projeto, mr_iid, mr_url, sha, pipeline_id, pipeline_status, estado_aceite, pipeline_criada_em, pipeline_finalizada_em, primeira_observacao_em, atualizada_em)
-		VALUES ('', 0, 'github', 'github.com', 'BasisTI/orq', 144, $1, 'cccccccccccccccccccccccccccccccccccccccc', 3, 'success', 'aceita', '2026-12-13T12:00:00Z', '2026-12-13T12:01:00Z', '2026-12-13T12:00:00Z', '2026-12-13T12:01:00Z')`,
-		mr144); err != nil {
-		t.Fatalf("insert ci_observacao pós-rollback: %v", err)
+	if _, _, err := stRoll.AtualizarStatus(ctx, &c, u144, MudancaStatus{Status: "exec", Forcar: true}); err == nil || output.AsError(err).Code != "banco_somente_leitura" {
+		t.Fatalf("escrita no rollback schema 23 deveria falhar com banco_somente_leitura, veio %v", err)
 	}
 	_ = stRoll.Close()
 
-	// Fase 4: reabrir na v10 (schema 24) -> ciclo 1 mantém 150s e ciclo 2 tem 60s!
+	// Fase 4: reabrir na versão atual (schema 30), reabrir US 144 (ciclo 2) e gravar nova CI -> ciclo 1 mantém 150s e ciclo 2 tem 60s!
 	stFinal, err := Open(ctx, url)
 	if err != nil {
 		t.Fatalf("Open final: %v", err)
 	}
 	t.Cleanup(func() { _ = stFinal.Close() })
+	if _, _, err := stFinal.AtualizarStatus(ctx, &c, u144, MudancaStatus{Status: "exec", Forcar: true}); err != nil {
+		t.Fatalf("144 reabrir ciclo 2: %v", err)
+	}
+	if _, err := stFinal.db.ExecContext(ctx, `
+		INSERT INTO ci_observacao (dono_id, maquina_id, forja, instancia, projeto, mr_iid, mr_url, sha, pipeline_id, pipeline_status, estado_aceite, pipeline_criada_em, pipeline_finalizada_em, primeira_observacao_em, atualizada_em)
+		VALUES ('', 0, 'github', 'github.com', 'BasisTI/orq', 144, $1, 'cccccccccccccccccccccccccccccccccccccccc', 3, 'success', 'aceita', '2026-12-13T12:00:00Z', '2026-12-13T12:01:00Z', '2026-12-13T12:00:00Z', '2026-12-13T12:01:00Z')`,
+		mr144); err != nil {
+		t.Fatalf("insert ci_observacao ciclo 2: %v", err)
+	}
 	relFinal, err := stFinal.ConsultarMetricas(ctx, &c, FiltroMetricas{OndaID: o.ID})
 	if err != nil {
 		t.Fatalf("ConsultarMetricas final: %v", err)
