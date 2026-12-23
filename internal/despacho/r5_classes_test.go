@@ -2,6 +2,7 @@ package despacho_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -693,4 +694,294 @@ func TestR6B3PrimeiraDivergenciaSemVinculoGravado(t *testing.T) {
 		t.Fatalf("esperava um envio a A, veio %v", enviadas)
 	}
 	conferir("recuperação", "A", central.DespachoEnviado)
+}
+
+type storeBarreiraR7 struct {
+	*central.Store
+	etapaAlvo       string
+	modo            string // antes | antes_offline_total | depois | paralelo | outro
+	falharConcluir  bool
+	chegou, liberar chan struct{}
+	acionou         bool
+}
+
+func (w *storeBarreiraR7) AtualizarDespachoExecucao(ctx context.Context, c *central.Coordenador, u refs.US, a central.AtualizacaoDespachoExecucao) (central.DespachoExecucao, error) {
+	if a.EtapaAtual == w.etapaAlvo && !w.acionou {
+		w.acionou = true
+		switch w.modo {
+		case "antes", "antes_offline_total":
+			return central.DespachoExecucao{}, fmt.Errorf("offline antes de %s", w.etapaAlvo)
+		case "depois":
+			d, err := w.Store.AtualizarDespachoExecucao(ctx, c, u, a)
+			if err != nil {
+				return d, err
+			}
+			return d, fmt.Errorf("resposta perdida após commit em %s", w.etapaAlvo)
+		case "paralelo", "outro":
+			close(w.chegou)
+			<-w.liberar
+		}
+	}
+	return w.Store.AtualizarDespachoExecucao(ctx, c, u, a)
+}
+
+func (w *storeBarreiraR7) ConcluirEfeitoDespacho(ctx context.Context, c *central.Coordenador, p central.PedidoEfeitoDespacho) (central.EfeitoDespachoLock, error) {
+	if w.falharConcluir && w.acionou {
+		return central.EfeitoDespachoLock{}, fmt.Errorf("rede offline ao concluir efeito %s", p.Chave)
+	}
+	return w.Store.ConcluirEfeitoDespacho(ctx, c, p)
+}
+
+// B3 (R7): provas determinísticas com barreiras de falha antes do commit, resposta perdida após
+// commit, concorrência do mesmo titular, titular alheio, recuperação legítima de A e replay sem
+// duplicação — tanto em conferencia_identidade quanto diretamente em vinculo_sessao e na Store.
+func TestR7B3PersistenciaEConcorrenciaVinculoSessao(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+
+	// Parte 1: falha/barreira na etapa conferencia_identidade (reprodução da sonda R6) —
+	// o vínculo A já foi gravado em vinculo_sessao antes de EstadoAgente, e execLock serializa
+	// instâncias concorrentes do mesmo titular.
+	for _, modo := range []string{"antes", "depois", "paralelo", "outro"} {
+		t.Run("conferencia_identidade/"+modo, func(t *testing.T) {
+			ctx, st, c, o, u, r, _ := setupR5(t)
+			h := &fakeHerdr{suportaSessao: true, textoVisivel: "model: gpt-6.3-astra", snapshot: despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}}}
+			ad := despacho.Adaptadores{Herdr: h, Git: &fakeGit{headSHA: sha, branch: "TG-148"}}
+			opts := despacho.OpcoesExecutar{US: u, OndaID: o.ID, Rodada: 1, Papel: "revisao", SHA: sha,
+				Contrato:    contratoPadrao(u, "revisao", 1, sha, "codex", "gpt-6.3-astra", "gpt", "medium", []string{"gemini"}),
+				WorkspaceID: "wA", AgenteNome: "tg-148_revisor", PromptTexto: "Revise", RaizesLimpeza: r, TitularExecucao: "fixo"}
+			opts.RepoDir = t.TempDir()
+			opts.WorktreeDir = filepath.Join(opts.RepoDir, "wt")
+			opts.Branch = "TG-148"
+			var enviadas []string
+			h.promptResp = func(a, _, s string) (despacho.ResultadoPromptHerdr, error) {
+				enviadas = append(enviadas, s)
+				return despacho.ResultadoPromptHerdr{Sinal: "entregue", Agente: a, Estado: "working", Sessao: s}, nil
+			}
+			definir := func(snap, est string) {
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				h.snapshot.Agents = []despacho.HerdrAgent{{Name: "tg-148_revisor", PaneID: "wA:p9", WorkspaceID: "wA", Kind: "codex", Status: "idle", SessionID: snap}}
+				h.snapshot.Panes = []despacho.HerdrPane{{ID: "wA:p9", WorkspaceID: "wA", CWD: opts.WorktreeDir}}
+				h.estadoPorAg = map[string]despacho.EstadoAgenteHerdr{"tg-148_revisor": {Sinal: "idle", Agente: "tg-148_revisor", Estado: "idle", Pane: "wA:p9", Sessao: est}}
+			}
+			definir("A", "B")
+			w := &storeBarreiraR7{Store: st, etapaAlvo: "conferencia_identidade", modo: modo, chegou: make(chan struct{}), liberar: make(chan struct{})}
+			fim := make(chan error, 1)
+			go func() { _, err := despacho.ExecutarDespacho(ctx, w, &c, ad, opts); fim <- err }()
+			if modo == "paralelo" || modo == "outro" {
+				select {
+				case <-w.chegou:
+				case <-time.After(10 * time.Second):
+					t.Fatal("barreira não atingida")
+				}
+				definir("B", "B")
+				p := opts
+				if modo == "outro" {
+					p.TitularExecucao = "outro"
+				}
+				_, errConc := despacho.ExecutarDespacho(ctx, st, &c, ad, p)
+				if errConc == nil {
+					t.Fatalf("chamada concorrente (%s) não foi recusada", modo)
+				}
+				if modo == "outro" && !strings.Contains(errConc.Error(), "titular_divergente") {
+					t.Fatalf("outro titular: esperava titular_divergente, veio %v", errConc)
+				}
+				if modo == "paralelo" && !strings.Contains(errConc.Error(), "efeito_em_andamento") {
+					t.Fatalf("mesmo titular paralelo: esperava efeito_em_andamento, veio %v", errConc)
+				}
+				if h.prompts.Load() != 0 {
+					t.Fatalf("concorrente enviou prompt a B: %v", enviadas)
+				}
+				close(w.liberar)
+			}
+			if err1 := <-fim; err1 == nil || !strings.Contains(err1.Error(), "sessao_alterada") {
+				t.Fatalf("primeira chamada: esperava sessao_alterada, veio %v", err1)
+			}
+			if s, _ := sessaoGravadaR5(t, ctx, st, &c, u); s != "A" {
+				t.Fatalf("vínculo na Store deveria ser A, veio %q", s)
+			}
+			// Retomadas com B/B: recusadas, zero prompts.
+			definir("B", "B")
+			for i := 0; i < 2; i++ {
+				if _, err := despacho.ExecutarDespacho(ctx, st, &c, ad, opts); err == nil || !strings.Contains(err.Error(), "sessao_alterada") {
+					t.Fatalf("retoma B #%d: esperava sessao_alterada, veio %v", i, err)
+				}
+				if h.prompts.Load() != 0 {
+					t.Fatalf("retoma B #%d enviou prompt: %v", i, enviadas)
+				}
+			}
+			// Recuperação legítima de A + replay sem duplicação.
+			definir("A", "A")
+			for i := 0; i < 2; i++ {
+				res, err := despacho.ExecutarDespacho(ctx, st, &c, ad, opts)
+				if err != nil || !res.PromptEnviado {
+					t.Fatalf("retoma A #%d: %+v err=%v", i, res, err)
+				}
+			}
+			if len(enviadas) != 1 || enviadas[0] != "A" {
+				t.Fatalf("esperava um único envio a A, veio %v", enviadas)
+			}
+			if s, est := sessaoGravadaR5(t, ctx, st, &c, u); s != "A" || est != central.DespachoEnviado {
+				t.Fatalf("estado final: sessão=%q estado=%s", s, est)
+			}
+		})
+	}
+
+	// Parte 2: falha/barreira DIRETAMENTE na etapa vinculo_sessao (write-ahead).
+	for _, modo := range []string{"antes", "antes_offline_total", "depois", "paralelo", "outro"} {
+		t.Run("vinculo_sessao/"+modo, func(t *testing.T) {
+			ctx, st, c, o, u, r, _ := setupR5(t)
+			agora := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+			st.Now = func() time.Time { return agora }
+			h := &fakeHerdr{suportaSessao: true, textoVisivel: "model: gpt-6.3-astra", snapshot: despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}}}
+			ad := despacho.Adaptadores{Herdr: h, Git: &fakeGit{headSHA: sha, branch: "TG-148"}}
+			opts := despacho.OpcoesExecutar{US: u, OndaID: o.ID, Rodada: 1, Papel: "revisao", SHA: sha,
+				Contrato:    contratoPadrao(u, "revisao", 1, sha, "codex", "gpt-6.3-astra", "gpt", "medium", []string{"gemini"}),
+				WorkspaceID: "wA", AgenteNome: "tg-148_revisor", PromptTexto: "Revise", RaizesLimpeza: r, TitularExecucao: "fixo"}
+			opts.RepoDir = t.TempDir()
+			opts.WorktreeDir = filepath.Join(opts.RepoDir, "wt")
+			opts.Branch = "TG-148"
+			var enviadas []string
+			h.promptResp = func(a, _, s string) (despacho.ResultadoPromptHerdr, error) {
+				enviadas = append(enviadas, s)
+				return despacho.ResultadoPromptHerdr{Sinal: "entregue", Agente: a, Estado: "working", Sessao: s}, nil
+			}
+			definir := func(snap, est string) {
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				h.snapshot.Agents = []despacho.HerdrAgent{{Name: "tg-148_revisor", PaneID: "wA:p9", WorkspaceID: "wA", Kind: "codex", Status: "idle", SessionID: snap}}
+				h.snapshot.Panes = []despacho.HerdrPane{{ID: "wA:p9", WorkspaceID: "wA", CWD: opts.WorktreeDir}}
+				h.estadoPorAg = map[string]despacho.EstadoAgenteHerdr{"tg-148_revisor": {Sinal: "idle", Agente: "tg-148_revisor", Estado: "idle", Pane: "wA:p9", Sessao: est}}
+			}
+			definir("A", "B")
+			w := &storeBarreiraR7{
+				Store: st, etapaAlvo: "vinculo_sessao", modo: modo,
+				falharConcluir: modo == "antes_offline_total",
+				chegou:         make(chan struct{}), liberar: make(chan struct{}),
+			}
+			fim := make(chan error, 1)
+			go func() { _, err := despacho.ExecutarDespacho(ctx, w, &c, ad, opts); fim <- err }()
+			if modo == "paralelo" || modo == "outro" {
+				select {
+				case <-w.chegou:
+				case <-time.After(10 * time.Second):
+					t.Fatal("barreira vinculo_sessao não atingida")
+				}
+				definir("B", "B")
+				p := opts
+				if modo == "outro" {
+					p.TitularExecucao = "outro"
+				}
+				_, errConc := despacho.ExecutarDespacho(ctx, st, &c, ad, p)
+				if errConc == nil {
+					t.Fatalf("concorrente (%s) em vinculo_sessao foi aceito", modo)
+				}
+				if h.prompts.Load() != 0 {
+					t.Fatalf("concorrente (%s) enviou prompt a B: %v", modo, enviadas)
+				}
+				close(w.liberar)
+			}
+			err1 := <-fim
+			if err1 == nil {
+				t.Fatalf("primeira chamada (%s) deveria falhar", modo)
+			}
+
+			definir("B", "B")
+			switch modo {
+			case "antes", "antes_offline_total":
+				// Falha ANTES do commit do vínculo: Store não tem sessão, mas lock write-ahead impede
+				// adoção de B tanto imediatamente quanto após vencimento do TTL do lock!
+				if s, _ := sessaoGravadaR5(t, ctx, st, &c, u); s != "" {
+					t.Fatalf("falha antes do commit não deveria gravar sessão, veio %q", s)
+				}
+				for i := 0; i < 2; i++ {
+					if _, err := despacho.ExecutarDespacho(ctx, st, &c, ad, opts); err == nil {
+						t.Fatalf("retomada B #%d após falha antes do commit aceita", i)
+					}
+				}
+				if modo == "antes_offline_total" {
+					// Avança o relógio além do TTL de 60s do efeito lock (mantendo reserva válida de 5m).
+					agora = agora.Add(90 * time.Second)
+					if _, err := despacho.ExecutarDespacho(ctx, st, &c, ad, opts); err == nil || !strings.Contains(err.Error(), "vinculo_sessao_incerto") {
+						t.Fatalf("após expiração do lock offline, esperava vinculo_sessao_incerto, veio %v", err)
+					}
+				}
+				if len(enviadas) != 0 || h.prompts.Load() != 0 {
+					t.Fatalf("envio indevido a B após falha pré-commit: %v", enviadas)
+				}
+			case "depois", "paralelo", "outro":
+				// Commit chegou à Store (A gravada): B/B é recusada e A/A recupera legitimamente uma vez.
+				if s, _ := sessaoGravadaR5(t, ctx, st, &c, u); s != "A" {
+					t.Fatalf("%s: vínculo na Store deveria ser A, veio %q", modo, s)
+				}
+				for i := 0; i < 2; i++ {
+					if _, err := despacho.ExecutarDespacho(ctx, st, &c, ad, opts); err == nil || !strings.Contains(err.Error(), "sessao_alterada") {
+						t.Fatalf("%s retoma B #%d: esperava sessao_alterada, veio %v", modo, i, err)
+					}
+				}
+				if len(enviadas) != 0 {
+					t.Fatalf("%s enviou a B: %v", modo, enviadas)
+				}
+				definir("A", "A")
+				for i := 0; i < 2; i++ {
+					res, err := despacho.ExecutarDespacho(ctx, st, &c, ad, opts)
+					if err != nil || !res.PromptEnviado {
+						t.Fatalf("%s retoma A #%d: %+v err=%v", modo, i, res, err)
+					}
+				}
+				if len(enviadas) != 1 || enviadas[0] != "A" {
+					t.Fatalf("%s esperava 1 envio a A, veio %v", modo, enviadas)
+				}
+				if s, est := sessaoGravadaR5(t, ctx, st, &c, u); s != "A" || est != central.DespachoEnviado {
+					t.Fatalf("%s estado final: sessão=%q estado=%s", modo, s, est)
+				}
+			}
+		})
+	}
+
+	// Parte 3: defesa em profundidade na própria Store — após gravar sessão A, nenhuma RPC
+	// (AtualizarDespachoExecucao ou ReivindicarEnvioDespacho) consegue substituir por B.
+	t.Run("store_imutabilidade_vinculo", func(t *testing.T) {
+		ctx, st, c, o, u, r, _ := setupR5(t)
+		h := &fakeHerdr{suportaSessao: true, snapshot: despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}}}
+		ad := despacho.Adaptadores{Herdr: h, Git: &fakeGit{headSHA: sha, branch: "TG-148"}}
+		opts := despacho.OpcoesExecutar{US: u, OndaID: o.ID, Rodada: 1, Papel: "revisao", SHA: sha,
+			Contrato:    contratoPadrao(u, "revisao", 1, sha, "codex", "gpt-6.3-astra", "gpt", "medium", []string{"gemini"}),
+			WorkspaceID: "wA", AgenteNome: "tg-148_revisor", PromptTexto: "Revise", RaizesLimpeza: r, TitularExecucao: "fixo"}
+		opts.RepoDir = t.TempDir()
+		opts.WorktreeDir = filepath.Join(opts.RepoDir, "wt")
+		opts.Branch = "TG-148"
+		h.snapshot.Agents = []despacho.HerdrAgent{{Name: "tg-148_revisor", PaneID: "wA:p9", WorkspaceID: "wA", Kind: "codex", Status: "idle", SessionID: "A"}}
+		h.snapshot.Panes = []despacho.HerdrPane{{ID: "wA:p9", WorkspaceID: "wA", CWD: opts.WorktreeDir}}
+		h.estadoPorAg = map[string]despacho.EstadoAgenteHerdr{"tg-148_revisor": {Sinal: "idle", Agente: "tg-148_revisor", Estado: "idle", Pane: "wA:p9", Sessao: "A"}}
+		// Para por modelo_nao_observado já com vínculo A gravado.
+		if _, err := despacho.ExecutarDespacho(ctx, st, &c, ad, opts); err == nil || !strings.Contains(err.Error(), "modelo_nao_observado") {
+			t.Fatalf("esperava modelo_nao_observado, veio %v", err)
+		}
+		ds, err := st.ConsultarDespachoExecucao(ctx, &c, central.FiltroDespachoExecucao{US: &u})
+		if err != nil || len(ds) != 1 || ds[0].SessaoID == nil || *ds[0].SessaoID != "A" {
+			t.Fatalf("despacho esperado com sessão A: %+v err=%v", ds, err)
+		}
+		d := ds[0]
+		sessB := "B"
+		if _, err := st.AtualizarDespachoExecucao(ctx, &c, u, central.AtualizacaoDespachoExecucao{
+			ID: d.ID, TitularExecucao: "fixo", ReservaGeracao: *d.ReservaGeracao,
+			EtapaAtual: central.DespachoProntoParaEnvio, Estado: central.DespachoProntoParaEnvio,
+			SessaoID: &sessB,
+		}); err == nil || !strings.Contains(err.Error(), "sessao_alterada") {
+			t.Fatalf("Store aceitou trocar sessão A para B em AtualizarDespachoExecucao: %v", err)
+		}
+		if _, err := st.AtualizarDespachoExecucao(ctx, &c, u, central.AtualizacaoDespachoExecucao{
+			ID: d.ID, TitularExecucao: "fixo", ReservaGeracao: *d.ReservaGeracao,
+			EtapaAtual: central.DespachoProntoParaEnvio, Estado: central.DespachoProntoParaEnvio,
+		}); err != nil {
+			t.Fatalf("marcar pronto_para_envio mantendo A: %v", err)
+		}
+		if _, err := st.ReivindicarEnvioDespacho(ctx, &c, u, central.PedidoEnvioDespacho{
+			ID: d.ID, TitularExecucao: "fixo", ReservaGeracao: *d.ReservaGeracao,
+			PaneID: "wA:p9", AgenteNome: "tg-148_revisor", SessaoID: "B", SHA: sha,
+		}); err == nil || !strings.Contains(err.Error(), "sessao_alterada") {
+			t.Fatalf("Store aceitou reivindicar envio com sessão B: %v", err)
+		}
+	})
 }

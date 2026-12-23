@@ -1312,6 +1312,18 @@ func (s *Store) AtualizarDespachoExecucao(ctx context.Context, coord *Coordenado
 		if a.Estado == DespachoEmEnvio || a.Estado == DespachoEnviado {
 			return uso("use ReivindicarEnvioDespacho e ConfirmarEnvioDespacho para transições de envio", "")
 		}
+		// B3 (R7): uma vez gravado o vínculo durável da tentativa (sessão/pane), nenhuma atualização
+		// genérica pode substituí-lo por outro destino; mudança legítima exige nova tentativa.
+		if d.SessaoID != nil && *d.SessaoID != "" && a.SessaoID != nil && strings.TrimSpace(*a.SessaoID) != "" && strings.TrimSpace(*a.SessaoID) != *d.SessaoID {
+			return conflito("sessao_alterada",
+				fmt.Sprintf("despacho %d já está vinculado à sessão %q; sessão %q recusada", d.ID, *d.SessaoID, strings.TrimSpace(*a.SessaoID)),
+				"reconcilie a sessão original ou abra nova tentativa")
+		}
+		if d.PaneID != nil && *d.PaneID != "" && a.PaneID != nil && strings.TrimSpace(*a.PaneID) != "" && strings.TrimSpace(*a.PaneID) != *d.PaneID {
+			return conflito("pane_divergente",
+				fmt.Sprintf("despacho %d já está vinculado ao pane %q; pane %q recusado", d.ID, *d.PaneID, strings.TrimSpace(*a.PaneID)),
+				"reconcilie o pane original ou abra nova tentativa")
+		}
 		novoEstado := d.Estado
 		if strings.TrimSpace(a.Estado) != "" {
 			novoEstado = strings.TrimSpace(a.Estado)
@@ -1435,6 +1447,19 @@ func (s *Store) ReivindicarEnvioDespacho(ctx context.Context, coord *Coordenador
 		// Revalida SHA se o despacho está vinculado a um SHA.
 		if d.SHA != "" && strings.TrimSpace(p.SHA) != "" && !strings.EqualFold(d.SHA, strings.TrimSpace(p.SHA)) {
 			return conflito("sha_alterado", fmt.Sprintf("SHA atual %s diverge do SHA do despacho %s", p.SHA, d.SHA), "regenere o contrato para o novo SHA")
+		}
+		// B3 (R7): na reivindicação de envio, exige correspondência exata com o vínculo durável de sessão e pane.
+		if d.SessaoID != nil && *d.SessaoID != "" {
+			if strings.TrimSpace(p.SessaoID) == "" || strings.TrimSpace(p.SessaoID) != *d.SessaoID {
+				return conflito("sessao_alterada",
+					fmt.Sprintf("despacho %d exige sessão vinculada %q, recebido %q", d.ID, *d.SessaoID, strings.TrimSpace(p.SessaoID)),
+					"reconcilie a sessão original ou abra nova tentativa")
+			}
+		}
+		if d.PaneID != nil && *d.PaneID != "" && strings.TrimSpace(p.PaneID) != *d.PaneID {
+			return conflito("pane_divergente",
+				fmt.Sprintf("despacho %d exige pane vinculado %q, recebido %q", d.ID, *d.PaneID, strings.TrimSpace(p.PaneID)),
+				"reconcilie o pane original ou abra nova tentativa")
 		}
 		// Revalida reserva vigente e fencing.
 		if d.ReservaID == nil || d.ReservaGeracao == nil {
