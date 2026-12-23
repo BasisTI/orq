@@ -1117,19 +1117,19 @@ func (s *Store) ReivindicarEfeitoDespacho(ctx context.Context, coord *Coordenado
 					fmt.Sprintf("efeito %q está incerto sob titular %q; reconcilie antes de assumir", chave, ex.Titular),
 					"observe o estado real do recurso e informe reconciliação explícita")
 			}
-			if ex.Estado == EfeitoEmAndamento && ex.Titular != titular && ex.VenceEm > agoraStr {
+			if ex.Estado == EfeitoEmAndamento && ex.VenceEm > agoraStr {
 				return conflito("efeito_em_andamento",
 					fmt.Sprintf("efeito %q já está em andamento sob titular %q até %s", chave, ex.Titular, ex.VenceEm),
 					"aguarde a conclusão ou expiração do efeito concorrente")
 			}
-			if ex.Estado == EfeitoEmAndamento && ex.Titular != titular && ex.VenceEm <= agoraStr && !p.Reconciliar {
-				// Expirou sem concluir: marca incerto e exige reconciliação antes de transferir titularidade.
+			if ex.Estado == EfeitoEmAndamento && ex.VenceEm <= agoraStr && !p.Reconciliar {
+				// Expirou sem concluir: marca incerto e exige reconciliação antes de retomar ou transferir titularidade.
 				if _, err := tx.ExecContext(ctx, `UPDATE despacho_efeito_lock SET estado = ?, atualizado_em = ? WHERE chave = ?`,
 					EfeitoIncerto, agoraStr, chave); err != nil {
 					return err
 				}
 				return conflito("efeito_incerto_pendente_reconciliacao",
-					fmt.Sprintf("efeito %q de %q expirou em %s sem confirmação; reconcilie antes de transferir titularidade", chave, ex.Titular, ex.VenceEm),
+					fmt.Sprintf("efeito %q de %q expirou em %s sem confirmação; reconcilie antes de retomar", chave, ex.Titular, ex.VenceEm),
 					"inspecione o recurso real antes de assumir com reconciliação")
 			}
 			if _, err := tx.ExecContext(ctx, `
@@ -2291,7 +2291,8 @@ func (s *Store) validarAutoridadeEfeito(ctx context.Context, tx *tx, coord *Coor
 	if p.DespachoID != nil && *p.DespachoID > 0 {
 		var ondaID int64
 		var resID sql.NullInt64
-		if err := tx.QueryRowContext(ctx, `SELECT onda_id, reserva_id FROM despacho_execucao WHERE id = ?`, *p.DespachoID).Scan(&ondaID, &resID); err != nil {
+		var titularExec string
+		if err := tx.QueryRowContext(ctx, `SELECT onda_id, reserva_id, titular_execucao FROM despacho_execucao WHERE id = ?`, *p.DespachoID).Scan(&ondaID, &resID, &titularExec); err != nil {
 			if semLinha(err) {
 				return naoEncontrado("despacho não encontrado", "")
 			}
@@ -2302,6 +2303,11 @@ func (s *Store) validarAutoridadeEfeito(ctx context.Context, tx *tx, coord *Coor
 		}
 		if _, err := validarMaquinaDaOnda(ctx, tx, ondaID); err != nil {
 			return err
+		}
+		if titularExec != "" && strings.TrimSpace(p.Titular) != titularExec {
+			return conflito("titular_divergente",
+				fmt.Sprintf("efeito vinculado ao despacho %d pertence ao titular %q, não a %q", *p.DespachoID, titularExec, strings.TrimSpace(p.Titular)),
+				"somente o titular da execução pode operar efeitos vinculados a ela")
 		}
 		if !p.Liberar && resID.Valid && resID.Int64 > 0 {
 			r, err := reservaPorID(ctx, tx, resID.Int64)

@@ -447,3 +447,61 @@ func TestTransicaoDuasPRsERegistroRevisaoComReservaVigente(t *testing.T) {
 		t.Fatalf("esperava 2 transições distintas (PR A e PR B), veio %d (err=%v)", len(lista), err)
 	}
 }
+
+// TestB2TravaExclusivaMesmoTitularETitularAlheio garante que:
+//   - titular alheio não adquire efeito vinculado à execução de outro titular antes do vencimento;
+//   - duas aquisições simultâneas (ou repetidas) do MESMO titular sobre efeito em andamento só concedem uma;
+//   - somente após concluir/liberar o mesmo titular pode adquirir novamente.
+func TestB2TravaExclusivaMesmoTitularETitularAlheio(t *testing.T) {
+	st := abrirBancoDespachoFluxo(t)
+	ctx := context.Background()
+	coord, onda, u := prepararOndaDespachoFluxo(t, st, "mr-pronta")
+
+	res, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+		OndaID: onda.ID, US: &u, Classe: central.ClasseExecutor, Papel: "implementacao",
+		Dono: coord.Nome, ChaveIdempotente: "res-b2-trava", TTLMS: 300000,
+	})
+	if err != nil {
+		t.Fatalf("ReservarCapacidade: %v", err)
+	}
+	r1, err := st.IniciarDespachoExecucao(ctx, &coord, u, central.PedidoIniciarDespacho{
+		Rodada: 1, Papel: "implementacao", Tentativa: 1, TitularExecucao: "coord-148:pid1",
+		ReservaID: res.ID, ReservaGeracao: res.Geracao, EscopoContrato: "mr-pronta",
+		PoliticaHash: "sha256:1111", PacoteHash: "pkg1", ModeloEsperado: "gemini-4-neon-medium", FamiliaEsperada: "gemini",
+	})
+	if err != nil {
+		t.Fatalf("IniciarDespachoExecucao: %v", err)
+	}
+
+	// 1. Titular alheio tentando adquirir efeito vinculado ao despacho de pid1 antes do vencimento -> RECUSADO!
+	if _, err := st.ReivindicarEfeitoDespacho(ctx, &coord, central.PedidoEfeitoDespacho{
+		Chave: "aba-lock:0:wA:1", Titular: "outro-titular", DespachoID: &r1.Execucao.ID, TTLSegundos: 60,
+	}); err == nil || !strings.Contains(err.Error(), "titular_divergente") {
+		t.Fatalf("B2: esperava titular_divergente para titular alheio, veio: %v", err)
+	}
+
+	// 2. Titular vinculado adquire recursos-lock uma vez; segunda aquisição do MESMO titular -> RECUSADA!
+	lk1, err := st.ReivindicarEfeitoDespacho(ctx, &coord, central.PedidoEfeitoDespacho{
+		Chave: "recursos-lock:orq/148", Titular: "coord-148:pid1", DespachoID: &r1.Execucao.ID, US: &u, TTLSegundos: 60,
+	})
+	if err != nil || lk1.Estado != central.EfeitoEmAndamento {
+		t.Fatalf("primeira aquisição deveria passar: %+v err=%v", lk1, err)
+	}
+	if _, err := st.ReivindicarEfeitoDespacho(ctx, &coord, central.PedidoEfeitoDespacho{
+		Chave: "recursos-lock:orq/148", Titular: "coord-148:pid1", DespachoID: &r1.Execucao.ID, US: &u, TTLSegundos: 60,
+	}); err == nil || !strings.Contains(err.Error(), "efeito_em_andamento") {
+		t.Fatalf("B2: esperava recusa de segunda aquisição simultânea pelo mesmo titular, veio: %v", err)
+	}
+
+	// 3. Após liberar, o titular pode adquirir novamente.
+	if _, err := st.ConcluirEfeitoDespacho(ctx, &coord, central.PedidoEfeitoDespacho{
+		Chave: "recursos-lock:orq/148", Titular: "coord-148:pid1", DespachoID: &r1.Execucao.ID, US: &u, Liberar: true,
+	}); err != nil {
+		t.Fatalf("ConcluirEfeitoDespacho(Liberar): %v", err)
+	}
+	if lk2, err := st.ReivindicarEfeitoDespacho(ctx, &coord, central.PedidoEfeitoDespacho{
+		Chave: "recursos-lock:orq/148", Titular: "coord-148:pid1", DespachoID: &r1.Execucao.ID, US: &u, TTLSegundos: 60,
+	}); err != nil || lk2.Estado != central.EfeitoEmAndamento {
+		t.Fatalf("aquisição após liberação deveria passar: %+v err=%v", lk2, err)
+	}
+}

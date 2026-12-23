@@ -439,10 +439,13 @@ func (e ExecHerdr) EstadoAgente(ctx context.Context, agente string) (EstadoAgent
 	if err != nil {
 		return EstadoAgenteHerdr{}, err
 	}
-	out, _ := exec.CommandContext(ctx, sc, "estado", agente).CombinedOutput()
+	out, cmdErr := exec.CommandContext(ctx, sc, "estado", agente).CombinedOutput()
 	var res EstadoAgenteHerdr
 	if err := json.Unmarshal(ultimaLinhaJSON(out), &res); err != nil {
-		return res, fmt.Errorf("herdr-workers.sh estado retornou saída ilegível: %w", err)
+		return res, fmt.Errorf("herdr-workers.sh estado retornou saída ilegível: %w (%v)", err, cmdErr)
+	}
+	if cmdErr != nil || res.Sinal == "erro" || res.Estado == "erro" {
+		return res, fmt.Errorf("herdr-workers.sh estado falhou (sinal=%q estado=%q): %v", res.Sinal, res.Estado, cmdErr)
 	}
 	return res, nil
 }
@@ -452,10 +455,13 @@ func (e ExecHerdr) FilhosAgente(ctx context.Context, agente string) (FilhosAgent
 	if err != nil {
 		return FilhosAgenteHerdr{}, err
 	}
-	out, _ := exec.CommandContext(ctx, sc, "filhos", agente).CombinedOutput()
+	out, cmdErr := exec.CommandContext(ctx, sc, "filhos", agente).CombinedOutput()
 	var res FilhosAgenteHerdr
 	if err := json.Unmarshal(ultimaLinhaJSON(out), &res); err != nil {
-		return res, fmt.Errorf("herdr-workers.sh filhos retornou saída ilegível: %w", err)
+		return res, fmt.Errorf("herdr-workers.sh filhos retornou saída ilegível: %w (%v)", err, cmdErr)
+	}
+	if cmdErr != nil || res.Sinal == "erro" || (res.Sinal != "" && res.Sinal != "sem_filhos" && res.Sinal != "com_filhos") {
+		return res, fmt.Errorf("herdr-workers.sh filhos falhou (sinal=%q): %v", res.Sinal, cmdErr)
 	}
 	return res, nil
 }
@@ -830,20 +836,37 @@ func (f ExecForja) ConsultarPR(ctx context.Context, prURL string) (EstadoPRForja
 		if err := json.Unmarshal(out, &ghResp); err != nil {
 			return EstadoPRForja{}, erroConflito("forja_invalida", fmt.Sprintf("gh pr view JSON inválido: %v", err), "")
 		}
+		// B7: exige ao menos um check pertinente com SUCCESS e nenhum check pendente, falho ou cancelado.
+		// Apenas SKIPPED ou NEUTRAL sem nenhum SUCCESS NÃO comprova CI verde!
 		ciVerde := len(ghResp.StatusCheckRollup) > 0
+		sucessos := 0
 		for _, c := range ghResp.StatusCheckRollup {
 			st := strings.ToUpper(strings.TrimSpace(c.Status))
 			conc := strings.ToUpper(strings.TrimSpace(c.Conclusion))
 			cState := strings.ToUpper(strings.TrimSpace(c.State))
 			if cState != "" {
-				if cState != "SUCCESS" {
+				if cState == "SUCCESS" {
+					sucessos++
+				} else {
 					ciVerde = false
 				}
 				continue
 			}
-			if st != "COMPLETED" || (conc != "SUCCESS" && conc != "SKIPPED" && conc != "NEUTRAL") {
+			if st != "COMPLETED" {
+				ciVerde = false
+				continue
+			}
+			switch conc {
+			case "SUCCESS":
+				sucessos++
+			case "SKIPPED", "NEUTRAL":
+				// Permitido apenas quando acompanhado por ao menos um check SUCCESS.
+			default:
 				ciVerde = false
 			}
+		}
+		if sucessos == 0 {
+			ciVerde = false
 		}
 		head := strings.ToLower(strings.TrimSpace(ghResp.HeadRefOid))
 		return EstadoPRForja{
@@ -902,13 +925,18 @@ func (f ExecForja) ConsultarPR(ctx context.Context, prURL string) (EstadoPRForja
 }
 
 func (f ExecForja) TirarDraft(ctx context.Context, prURL, shaEsperado string) error {
-	// Reconfere head na forja ANTES de retirar Draft (B7).
+	// B7: Reconfere head, estado aberto e CI íntegra no SHA atual ANTES de retirar Draft!
 	antes, err := f.ConsultarPR(ctx, prURL)
 	if err != nil {
 		return err
 	}
 	if antes.Estado != "open" || !strings.EqualFold(antes.HeadSHA, shaEsperado) {
 		return erroConflito("sha_alterado", fmt.Sprintf("PR %s está %s no SHA %s (esperado open/%s)", prURL, antes.Estado, antes.HeadSHA, shaEsperado), "")
+	}
+	if !antes.CIVerde || !strings.EqualFold(antes.CISHA, shaEsperado) || (antes.ExigeSonar && !antes.SonarOK) {
+		return erroConflito("ci_nao_verde_para_retirar_draft",
+			fmt.Sprintf("CI da PR %s não está verde no SHA %s (ci_verde=%v ci_sha=%s)", prURL, shaEsperado, antes.CIVerde, antes.CISHA),
+			"aguarde CI verde no SHA atual antes de retirar Draft")
 	}
 	if strings.Contains(strings.ToLower(prURL), "github.com") {
 		bin, err := f.Ferramentas.Caminho("gh")

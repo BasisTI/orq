@@ -236,7 +236,7 @@ func PlanejarTransicao(ctx context.Context, st api.Central, coord *central.Coord
 	}
 
 	var relHash, veredito string
-	versao := max(1, opts.VersaoEntrega)
+	versao := opts.VersaoEntrega
 	if strings.TrimSpace(opts.RelatorioArquivo) != "" {
 		if ad.Validador == nil {
 			addBloq("validador_indisponivel", "validador de relatório não configurado", "")
@@ -249,12 +249,27 @@ func PlanejarTransicao(ctx context.Context, st api.Central, coord *central.Coord
 				relHash = rel.HashSHA256
 				veredito = rel.Veredito
 				if rel.VersaoEntrega > 0 {
-					versao = rel.VersaoEntrega
+					if versao > 0 && versao != rel.VersaoEntrega {
+						addBloq("versao_divergente", fmt.Sprintf("versão informada (%d) diverge da versão do relatório (%d)", versao, rel.VersaoEntrega), "omita --versao ou alinhe com o relatório")
+					} else {
+						versao = rel.VersaoEntrega
+					}
+				}
+				if strings.EqualFold(strings.TrimSpace(opts.OrigemEtapa), "revisao") {
+					if strings.TrimSpace(rel.Veredito) == "" {
+						addBloq("veredito_ausente_no_relatorio", "relatório de revisão sem veredito explícito", "registre o veredito no relatório antes de avançar")
+					}
+					if rel.Achados == nil {
+						addBloq("achados_ausentes_no_relatorio", "relatório de revisão sem contagem explícita de achados", "registre os achados (inclusive 0) no relatório")
+					}
 				}
 			}
 		}
 	} else {
 		addBloq("relatorio_ausente", "caminho do relatório não informado", "informe --relatorio")
+	}
+	if versao < 1 {
+		versao = 1
 	}
 
 	pl, err := st.PlanejarTransicao(ctx, coord, opts.US, central.PedidoPlanoTransicao{

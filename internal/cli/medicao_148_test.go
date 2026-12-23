@@ -42,6 +42,7 @@ type ladoMedicao148 struct {
 	SHA                     string
 	FamiliaExecutor         string
 	FamiliaRevisor          string
+	DespachosObservados     int
 	EvidenciaPresente       bool
 	InvalidosAceitos        int
 	TotalControlesInvalidos int
@@ -68,6 +69,9 @@ type comparacao148 struct {
 }
 
 func validarLadoContraCenario(esp cenarioEsperado148, l ladoMedicao148) error {
+	if l.DespachosObservados <= 0 {
+		return fmt.Errorf("nenhum despacho observado no fluxo (despachos=%d)", l.DespachosObservados)
+	}
 	if l.US != esp.US || l.Ciclo != esp.Ciclo || l.Rodadas != esp.Rodadas || l.AutorizacaoAte != esp.AutorizacaoAte {
 		return fmt.Errorf("recorte divergente do cenário esperado (us=%q/%q ciclo=%d/%d)", l.US, esp.US, l.Ciclo, esp.Ciclo)
 	}
@@ -87,7 +91,7 @@ func validarLadoContraCenario(esp cenarioEsperado148, l ladoMedicao148) error {
 		}
 	}
 	if l.PRURL != esp.PRURL || l.SHA != esp.SHA {
-		return fmt.Errorf("PR/SHA divergente do cenário esperado")
+		return fmt.Errorf("PR/SHA divergente do cenário esperado (%q/%q vs %q/%q)", l.PRURL, l.SHA, esp.PRURL, esp.SHA)
 	}
 	if l.FamiliaExecutor == "" || l.FamiliaRevisor == "" || l.FamiliaExecutor == l.FamiliaRevisor {
 		return fmt.Errorf("violação de independência de família (%q vs %q)", l.FamiliaExecutor, l.FamiliaRevisor)
@@ -129,10 +133,6 @@ func compararMedicao148(esp cenarioEsperado148, base, cand ladoMedicao148) compa
 		out.Motivo = "base nula ou não positiva"
 		return out
 	}
-	rc := math.Round(10000*float64(base.ChamadasCoordenador-cand.ChamadasCoordenador)/float64(base.ChamadasCoordenador)) / 100
-	rch := math.Round(10000*float64(base.CharsRetorno-cand.CharsRetorno)/float64(base.CharsRetorno)) / 100
-	out.ReducaoChamadasPct = &rc
-	out.ReducaoCharsPct = &rch
 	if base.RelatorioDisponivelEm != nil && base.RevisaoInicioEm != nil {
 		ms := base.RevisaoInicioEm.Sub(*base.RelatorioDisponivelEm).Milliseconds()
 		out.EsperaBaseMS = &ms
@@ -141,6 +141,15 @@ func compararMedicao148(esp cenarioEsperado148, base, cand ladoMedicao148) compa
 		ms := cand.RevisaoInicioEm.Sub(*cand.RelatorioDisponivelEm).Milliseconds()
 		out.EsperaCandidatoMS = &ms
 	}
+	if cand.RelatorioDisponivelEm == nil || cand.RevisaoInicioEm == nil || cand.RevisoesIndependentes < cand.RevisoesElegiveis {
+		out.Status = "inconclusiva"
+		out.Motivo = "lacuna_sem_inicio_revisao"
+		return out
+	}
+	rc := math.Round(10000*float64(base.ChamadasCoordenador-cand.ChamadasCoordenador)/float64(base.ChamadasCoordenador)) / 100
+	rch := math.Round(10000*float64(base.CharsRetorno-cand.CharsRetorno)/float64(base.CharsRetorno)) / 100
+	out.ReducaoChamadasPct = &rc
+	out.ReducaoCharsPct = &rch
 	return out
 }
 
@@ -149,9 +158,23 @@ func sessHash148(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// extrairLadoObservado lê exclusivamente os fatos OBSERVADOS na Store (US, fases, chamadas,
-// caracteres e autorização da onda), nunca copiando dados do cenário esperado (S5).
-func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, coord *central.Coordenador, ondaID int64, prURL, sha, papelIni, famExec, famRev string, dispEm, revIniEm *time.Time, totalInv, invAceitos, regressoes int) ladoMedicao148 {
+func parseTS148(raw string) *time.Time {
+	if raw == "" {
+		return nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return &t
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return &t
+	}
+	return nil
+}
+
+// extrairLadoObservado lê EXCLUSIVAMENTE fatos observados na Store (ondas, consumo,
+// reservas, despachos, transições e diário de telemetria), sem receber papel, famílias,
+// PR, SHA ou instantes como argumentos pré-fabricados (S5).
+func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, coord *central.Coordenador, ondaID int64, u refs.US, totalInv, invAceitos, regressoes int) ladoMedicao148 {
 	t.Helper()
 	onda, err := st.VerOnda(ctx, ondaID)
 	if err != nil {
@@ -177,6 +200,113 @@ func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, 
 	if rel.Resumo.CharsRespostaTotal != nil {
 		chars = *rel.Resumo.CharsRespostaTotal
 	}
+
+	// Deriva despachos, papel inicial e famílias exclusivamente dos registros da Store!
+	var papelIni, famExec, famRev, prObs, shaObs string
+	despachosObs := 0
+	desps, err := st.ConsultarDespachoExecucao(ctx, coord, central.FiltroDespachoExecucao{US: &u, Ciclo: 1})
+	if err != nil {
+		t.Fatalf("ConsultarDespachoExecucao: %v", err)
+	}
+	for _, d := range desps {
+		despachosObs++
+		if papelIni == "" {
+			papelIni = d.Papel
+		}
+		if d.Papel == "implementacao" {
+			if d.FamiliaObservada != nil && *d.FamiliaObservada != "" {
+				famExec = *d.FamiliaObservada
+			} else if d.FamiliaEsperada != nil {
+				famExec = *d.FamiliaEsperada
+			}
+		}
+		if d.Papel == "revisao" {
+			if d.FamiliaObservada != nil && *d.FamiliaObservada != "" {
+				famRev = *d.FamiliaObservada
+			} else if d.FamiliaEsperada != nil {
+				famRev = *d.FamiliaEsperada
+			}
+		}
+	}
+	// Fallback para o lado base pré-#148 (que usa reservas + RegistrarDespacho no diário).
+	if despachosObs == 0 {
+		reservas, rerr := st.ListarReservas(ctx, central.FiltroReservas{OndaID: ondaID})
+		if rerr != nil {
+			t.Fatalf("ListarReservas: %v", rerr)
+		}
+		for _, r := range reservas {
+			despachosObs++
+			if papelIni == "" && r.Papel != nil && *r.Papel != "" {
+				papelIni = *r.Papel
+			}
+		}
+	}
+
+	trans, err := st.ConsultarTransicaoExecucao(ctx, coord, central.FiltroTransicaoExecucao{US: &u, Ciclo: 1})
+	if err != nil {
+		t.Fatalf("ConsultarTransicaoExecucao: %v", err)
+	}
+	for _, tr := range trans {
+		if prObs == "" && tr.PRURL != "" {
+			prObs = tr.PRURL
+		}
+		if shaObs == "" && tr.SHA != "" {
+			shaObs = tr.SHA
+		}
+	}
+
+	// Lê diário da onda para extrair famílias de despacho_controle (lado base), PR/SHA e instantes de telemetria!
+	diario, err := st.Diario(ctx, coord, central.FiltroDiario{OndaID: ondaID, Limite: 200})
+	if err != nil {
+		t.Fatalf("Diario(%d): %v", ondaID, err)
+	}
+	var dispEm, revIniEm *time.Time
+	for _, ev := range diario {
+		var m map[string]any
+		if len(ev.Detalhe) > 0 {
+			_ = json.Unmarshal(ev.Detalhe, &m)
+		}
+		switch ev.Tipo {
+		case "us.despacho_validado":
+			pap, _ := m["papel"].(string)
+			fam, _ := m["familia"].(string)
+			shaEv, _ := m["sha"].(string)
+			if pap == "implementacao" && famExec == "" {
+				famExec = fam
+			}
+			if pap == "revisao" && famRev == "" {
+				famRev = fam
+			}
+			if shaObs == "" && shaEv != "" {
+				shaObs = shaEv
+			}
+		case "mr.add":
+			if prObs == "" {
+				if urlEv, _ := m["url"].(string); urlEv != "" {
+					prObs = urlEv
+				}
+			}
+		case "us.telemetria":
+			tipoTel, _ := m["tipo"].(string)
+			origemEm, _ := m["origem_em"].(string)
+			if tipoTel == "relatorio_disponivel" && dispEm == nil {
+				dispEm = parseTS148(origemEm)
+			}
+			if tipoTel == "revisao_inicio" && revIniEm == nil {
+				revIniEm = parseTS148(origemEm)
+			}
+		}
+	}
+
+	revElegiveis := 0
+	if dispEm != nil {
+		revElegiveis = 1
+	}
+	revIndep := 0
+	if dispEm != nil && revIniEm != nil && famExec != "" && famRev != "" && famExec != famRev {
+		revIndep = 1
+	}
+
 	return ladoMedicao148{
 		US:                      usObs,
 		Ciclo:                   1,
@@ -184,16 +314,17 @@ func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, 
 		Fases:                   fasesObs,
 		Rodadas:                 1,
 		AutorizacaoAte:          onda.AutorizacaoAte,
-		PRURL:                   prURL,
-		SHA:                     sha,
+		PRURL:                   prObs,
+		SHA:                     shaObs,
 		FamiliaExecutor:         famExec,
 		FamiliaRevisor:          famRev,
+		DespachosObservados:     despachosObs,
 		EvidenciaPresente:       rel.Resumo.InvocacoesCoordenador > 0 && chars > 0,
 		TotalControlesInvalidos: totalInv,
 		InvalidosAceitos:        invAceitos,
 		Regressoes:              regressoes,
-		RevisoesIndependentes:   1,
-		RevisoesElegiveis:       1,
+		RevisoesIndependentes:   revIndep,
+		RevisoesElegiveis:       revElegiveis,
 		ChamadasCoordenador:     rel.Resumo.InvocacoesCoordenador,
 		CharsRetorno:            chars,
 		RelatorioDisponivelEm:   dispEm,
@@ -210,17 +341,48 @@ func capturarChamadaReal(t *testing.T, v any) int64 {
 	return int64(len([]rune(string(b))))
 }
 
+func contratoMedicao148(u refs.US, papel, modelo, fam, sha string, excluidas []string) central.ContratoDespacho {
+	return central.ContratoDespacho{
+		VersaoContrato: central.VersaoContratoAtual,
+		Politica:       "separacao-familias-v1",
+		HashPolitica:   "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+		Status:         "selecionado",
+		Acao:           "despachar",
+		Onda:           "1",
+		US:             u.Chave(),
+		Projeto:        u.Projeto,
+		Papel:          papel,
+		Rodada:         1,
+		Base:           "main",
+		SHA:            sha,
+		EscopoAutorizacao: &central.EscopoAutorizacao{
+			Escopo:             "mr-pronta",
+			AliasesAutorizados: []string{"implementacao-padrao", "revisao-padrao"},
+			ModoAutonomo:       true,
+		},
+		Escolhido: &central.ModeloContrato{
+			Alias:   papel + "-padrao",
+			Harness: "agy",
+			Modelo:  modelo,
+			Familia: fam,
+			Esforco: "medium",
+		},
+		ExecutorFamilias:              excluidas,
+		BloqueiaApenasDespachoAfetado: true,
+	}
+}
+
 // TestMedicao148C5CenarioEquivalenteEControlesNegativos comprova o Critério 5 / S5:
-//   - executa os dois fluxos reais (base fragmentada pré-#148 vs candidato consolidado #148)
-//     sobre a MESMA primeira US (`orq/148`, ciclo 1) em dois bancos PostgreSQL isolados;
-//   - deriva US, fases, chamadas, caracteres e autorização exclusivamente dos fatos observados na Store;
-//   - mede espera real entre disponibilidade e início confirmado da revisão (e lacuna sem início);
-//   - rejeita divergência de US, fase ou papel em um lado ou nos dois lados simultaneamente.
+//   - executa ambos os fluxos completos (base fragmentada pré-#148 e candidato consolidado #148)
+//     sobre a MESMA primeira US (`orq/148`, ciclo 1) até revisão independente confirmada;
+//   - extrai todos os fatos (US, fases, papel, famílias, PR, SHA, chamadas, caracteres, instantes
+//     e cobertura) exclusivamente dos registros/eventos reais da Store;
+//   - rejeita divergência de US, fase, papel, zero despachos e lacuna sem início de revisão.
 func TestMedicao148C5CenarioEquivalenteEControlesNegativos(t *testing.T) {
 	ctx := context.Background()
 	u := refs.US{Projeto: "orq", Ref: 148}
 	prURL := "https://github.com/BasisTI/orq/pull/88"
-	sha := "3cccc547defba6cd68ce04d68032599f146dc6e8"
+	sha := "49c4d533a05a2467f398c27b02044c8a8247d589"
 	t0 := time.Date(2026, 12, 22, 20, 0, 0, 0, time.UTC)
 
 	fazerEvento := func(sh, chave, fase string, uAlvo refs.US, chars int64, offsetS int) central.EventoConsumoFerramenta {
@@ -238,7 +400,7 @@ func TestMedicao148C5CenarioEquivalenteEControlesNegativos(t *testing.T) {
 		}
 	}
 
-	// --- LADO BASE (pré-#148 fragmentado) na US orq/148 ---
+	// --- LADO BASE (pré-#148 fragmentado) na US orq/148 até revisão independente confirmada ---
 	stBase, err := central.Open(ctx, pgteste.Novo(t))
 	if err != nil {
 		t.Fatalf("Open base: %v", err)
@@ -256,7 +418,6 @@ func TestMedicao148C5CenarioEquivalenteEControlesNegativos(t *testing.T) {
 	}
 	shBase := sessHash148("sess-base-148")
 	var evBase []central.EventoConsumoFerramenta
-	// Executa chamadas reais fragmentadas na Store base e mede os caracteres reais devolvidos!
 	c1, _ := stBase.VerOnda(ctx, ondaB.ID)
 	evBase = append(evBase, fazerEvento(shBase, "b-1", "despacho", u, capturarChamadaReal(t, c1), 1))
 	c2, _ := stBase.ProximaUS(ctx, ondaB.ID)
@@ -268,8 +429,17 @@ func TestMedicao148C5CenarioEquivalenteEControlesNegativos(t *testing.T) {
 		Dono: coordB.Nome, ChaveIdempotente: "res-base-1", TTLMS: 300000,
 	})
 	evBase = append(evBase, fazerEvento(shBase, "b-4", "despacho", u, capturarChamadaReal(t, c4), 4))
+	_, _ = stBase.RegistrarDespacho(ctx, &coordB, c4.ID, contratoMedicao148(u, "implementacao", "gemini-4-neon-medium", "gemini", "", nil), central.AlvoDespacho{
+		Projeto: u.Projeto, US: u.Chave(), Papel: "implementacao", Rodada: 1,
+	})
 	c5, _, _ := stBase.AtualizarStatus(ctx, &coordB, u, central.MudancaStatus{Status: "exec"})
 	evBase = append(evBase, fazerEvento(shBase, "b-5", "despacho", u, capturarChamadaReal(t, c5), 5))
+	_, _, _ = stBase.AdicionarMR(ctx, &coordB, u, prURL)
+	dispBaseStr := t0.Add(15 * time.Second).Format(time.RFC3339)
+	rod1, papImpl, papRev := 1, "implementacao", "revisao"
+	_, _ = stBase.RegistrarTelemetria(ctx, &coordB, u, central.NovoEventoTelemetria{
+		Tipo: "relatorio_disponivel", Chave: "base-disp-1", OrigemEm: &dispBaseStr, Rodada: &rod1, Papel: &papImpl,
+	})
 	c6, _ := stBase.ListarReservas(ctx, central.FiltroReservas{OndaID: ondaB.ID})
 	evBase = append(evBase, fazerEvento(shBase, "b-6", "revisao", u, capturarChamadaReal(t, c6), 20))
 	c7, _ := stBase.LiberarReserva(ctx, &coordB, central.PedidoLiberacao{ID: c4.ID, Dono: coordB.Nome, Geracao: c4.Geracao})
@@ -279,17 +449,23 @@ func TestMedicao148C5CenarioEquivalenteEControlesNegativos(t *testing.T) {
 		Dono: coordB.Nome, ChaveIdempotente: "res-base-2", TTLMS: 300000,
 	})
 	evBase = append(evBase, fazerEvento(shBase, "b-8", "revisao", u, capturarChamadaReal(t, c8), 22))
+	_, _ = stBase.RegistrarDespacho(ctx, &coordB, c8.ID, contratoMedicao148(u, "revisao", "gpt-6.3-astra", "gpt", sha, []string{"gemini"}), central.AlvoDespacho{
+		Projeto: u.Projeto, US: u.Chave(), Papel: "revisao", Rodada: 1, SHA: sha,
+	})
+	revIniBaseStr := t0.Add(75 * time.Second).Format(time.RFC3339)
+	_, _ = stBase.RegistrarTelemetria(ctx, &coordB, u, central.NovoEventoTelemetria{
+		Tipo: "revisao_inicio", Chave: "base-rev-ini-1", OrigemEm: &revIniBaseStr, Rodada: &rod1, Papel: &papRev,
+	})
 	resBase, err := stBase.RegistrarConsumo(ctx, &coordB, ondaB.ID, central.LoteConsumo{Harness: "agy", Eventos: evBase})
 	if err != nil || resBase.Inseridos != 8 {
 		t.Fatalf("RegistrarConsumo base: %+v err=%v", resBase, err)
 	}
-	// Controle negativo de replay duplicado: não infla contagem.
 	resDup, err := stBase.RegistrarConsumo(ctx, &coordB, ondaB.ID, central.LoteConsumo{Harness: "agy", Eventos: evBase[:1]})
 	if err != nil || resDup.Duplicados != 1 || resDup.Inseridos != 0 {
 		t.Fatalf("esperava 1 duplicado e 0 inseridos, veio %+v err=%v", resDup, err)
 	}
 
-	// --- LADO CANDIDATO (#148 consolidado) na MESMA US orq/148 em banco isolado ---
+	// --- LADO CANDIDATO (#148 consolidado) na MESMA US orq/148 até revisão independente confirmada ---
 	stCand, err := central.Open(ctx, pgteste.Novo(t))
 	if err != nil {
 		t.Fatalf("Open cand: %v", err)
@@ -307,29 +483,79 @@ func TestMedicao148C5CenarioEquivalenteEControlesNegativos(t *testing.T) {
 	}
 	shCand := sessHash148("sess-cand-148")
 	var evCand []central.EventoConsumoFerramenta
-	// Executa chamadas consolidadas reais (#148): PlanejarDespacho + PlanejarTransicao + IniciarTransicao.
-	p1, err := stCand.PlanejarDespacho(ctx, &coordC, u, central.PedidoPlanoDespacho{
-		OndaID: ondaC.ID, Rodada: 1, Papel: "implementacao", Tentativa: 1,
+	// 1) Despacho consolidado de implementação
+	resCExec, err := stCand.ReservarCapacidade(ctx, &coordC, central.PedidoReserva{
+		OndaID: ondaC.ID, US: &u, Classe: central.ClasseExecutor, Papel: "implementacao",
+		Dono: coordC.Nome, ChaveIdempotente: "res-cand-exec", TTLMS: 300000,
 	})
 	if err != nil {
-		t.Fatalf("PlanejarDespacho cand: %v", err)
+		t.Fatalf("ReservarCapacidade cand exec: %v", err)
 	}
-	evCand = append(evCand, fazerEvento(shCand, "c-1", "despacho", u, capturarChamadaReal(t, p1), 1))
-	p2, err := stCand.PlanejarTransicao(ctx, &coordC, u, central.PedidoPlanoTransicao{
-		Rodada: 1, OrigemEtapa: "implementacao", PRURL: prURL, SHA: sha,
+	ctrlCExec, err := stCand.RegistrarDespacho(ctx, &coordC, resCExec.ID, contratoMedicao148(u, "implementacao", "gemini-4-neon-medium", "gemini", "", nil), central.AlvoDespacho{
+		Projeto: u.Projeto, US: u.Chave(), Papel: "implementacao", Rodada: 1,
 	})
 	if err != nil {
-		t.Fatalf("PlanejarTransicao cand: %v", err)
+		t.Fatalf("RegistrarDespacho cand exec: %v", err)
 	}
-	evCand = append(evCand, fazerEvento(shCand, "c-2", "revisao", u, capturarChamadaReal(t, p2), 10))
-	p3, err := stCand.IniciarTransicao(ctx, &coordC, u, central.PedidoIniciarTransicao{
+	dExec, err := stCand.IniciarDespachoExecucao(ctx, &coordC, u, central.PedidoIniciarDespacho{
+		Rodada: 1, Papel: "implementacao", Tentativa: 1, TitularExecucao: "pid-cand",
+		ReservaID: resCExec.ID, ReservaGeracao: resCExec.Geracao, DespachoControleID: &ctrlCExec.ID,
+		EscopoContrato: "mr-pronta", PoliticaHash: "sha256:1111", PacoteHash: "pkg1",
+		ModeloEsperado: "gemini-4-neon-medium", FamiliaEsperada: "gemini",
+	})
+	if err != nil {
+		t.Fatalf("IniciarDespachoExecucao cand exec: %v", err)
+	}
+	evCand = append(evCand, fazerEvento(shCand, "c-1", "despacho", u, capturarChamadaReal(t, dExec), 1))
+
+	// 2) Transição consolidada entrega -> revisão independente confirmada
+	dispCandStr := t0.Add(6 * time.Second).Format(time.RFC3339)
+	trCand, err := stCand.IniciarTransicao(ctx, &coordC, u, central.PedidoIniciarTransicao{
 		Rodada: 1, OrigemEtapa: "implementacao", PRURL: prURL, SHA: sha,
-		Veredito: "entregue", TitularExecucao: "pid-cand",
+		ReservaProdutoraID: &resCExec.ID, ReservaProdutoraGeracao: &resCExec.Geracao,
+		Veredito: "entregue", TitularExecucao: "pid-cand", RelatorioDisponivelEm: dispCandStr,
 	})
 	if err != nil {
 		t.Fatalf("IniciarTransicao cand: %v", err)
 	}
-	evCand = append(evCand, fazerEvento(shCand, "c-3", "revisao", u, capturarChamadaReal(t, p3), 11))
+	_, _ = stCand.RegistrarTelemetria(ctx, &coordC, u, central.NovoEventoTelemetria{
+		Tipo: "relatorio_disponivel", Chave: "cand-disp-1", OrigemEm: &dispCandStr, Rodada: &rod1, Papel: &papImpl,
+	})
+	evCand = append(evCand, fazerEvento(shCand, "c-2", "revisao", u, capturarChamadaReal(t, trCand), 6))
+
+	if _, err := stCand.LiberarReserva(ctx, &coordC, central.PedidoLiberacao{ID: resCExec.ID, Dono: coordC.Nome, Geracao: resCExec.Geracao}); err != nil {
+		t.Fatalf("LiberarReserva cand exec: %v", err)
+	}
+	resCRev, err := stCand.ReservarCapacidade(ctx, &coordC, central.PedidoReserva{
+		OndaID: ondaC.ID, US: &u, Classe: central.ClasseRevisor, Papel: "revisao",
+		Dono: coordC.Nome, ChaveIdempotente: "res-cand-rev", TTLMS: 300000,
+	})
+	if err != nil {
+		t.Fatalf("ReservarCapacidade cand rev: %v", err)
+	}
+	ctrlCRev, err := stCand.RegistrarDespacho(ctx, &coordC, resCRev.ID, contratoMedicao148(u, "revisao", "gpt-6.3-astra", "gpt", sha, []string{"gemini"}), central.AlvoDespacho{
+		Projeto: u.Projeto, US: u.Chave(), Papel: "revisao", Rodada: 1, SHA: sha,
+	})
+	if err != nil {
+		t.Fatalf("RegistrarDespacho cand rev: %v", err)
+	}
+	trID := trCand.Transicao.ID
+	dRev, err := stCand.IniciarDespachoExecucao(ctx, &coordC, u, central.PedidoIniciarDespacho{
+		Rodada: 1, Papel: "revisao", Tentativa: 1, TitularExecucao: "pid-cand",
+		ReservaID: resCRev.ID, ReservaGeracao: resCRev.Geracao, DespachoControleID: &ctrlCRev.ID,
+		TransicaoOrigemID: &trID, PRURL: prURL, SHA: sha,
+		EscopoContrato: "mr-pronta", PoliticaHash: "sha256:1111", PacoteHash: "pkg2",
+		ModeloEsperado: "gpt-6.3-astra", FamiliaEsperada: "gpt",
+	})
+	if err != nil {
+		t.Fatalf("IniciarDespachoExecucao cand rev: %v", err)
+	}
+	revIniCandStr := t0.Add(8 * time.Second).Format(time.RFC3339)
+	_, _ = stCand.RegistrarTelemetria(ctx, &coordC, u, central.NovoEventoTelemetria{
+		Tipo: "revisao_inicio", Chave: "cand-rev-ini-1", OrigemEm: &revIniCandStr, Rodada: &rod1, Papel: &papRev,
+	})
+	evCand = append(evCand, fazerEvento(shCand, "c-3", "revisao", u, capturarChamadaReal(t, dRev), 8))
+
 	resCand, err := stCand.RegistrarConsumo(ctx, &coordC, ondaC.ID, central.LoteConsumo{Harness: "agy", Eventos: evCand})
 	if err != nil || resCand.Inseridos != 3 {
 		t.Fatalf("RegistrarConsumo cand: %+v err=%v", resCand, err)
@@ -341,17 +567,16 @@ func TestMedicao148C5CenarioEquivalenteEControlesNegativos(t *testing.T) {
 		PRURL: prURL, SHA: sha, FamiliaExecutor: "gemini", FamiliaRevisor: "gpt",
 		ExigeEvidencia: true, AceitaInvalido: false,
 	}
-	dispBase := t0.Add(15 * time.Second)
-	revIniBase := t0.Add(75 * time.Second)
-	dispCand := t0.Add(6 * time.Second)
-	revIniCand := t0.Add(8 * time.Second)
 
-	ladoB := extrairLadoObservado(t, ctx, stBase, &coordB, ondaB.ID, prURL, sha, "implementacao", "gemini", "gpt", &dispBase, &revIniBase, 5, 0, 0)
-	ladoC := extrairLadoObservado(t, ctx, stCand, &coordC, ondaC.ID, prURL, sha, "implementacao", "gemini", "gpt", &dispCand, &revIniCand, 5, 0, 0)
+	ladoB := extrairLadoObservado(t, ctx, stBase, &coordB, ondaB.ID, u, 5, 0, 0)
+	ladoC := extrairLadoObservado(t, ctx, stCand, &coordC, ondaC.ID, u, 5, 0, 0)
 
 	comp := compararMedicao148(esp, ladoB, ladoC)
 	if comp.Status != "ok" || !comp.EvidenciaSintetica {
-		t.Fatalf("comparação válida falhou: %+v", comp)
+		t.Fatalf("comparação válida falhou: %+v (base=%+v cand=%+v)", comp, ladoB, ladoC)
+	}
+	if comp.CoberturaRevisaoPct != 100 || comp.EsperaBaseMS == nil || *comp.EsperaBaseMS != 60000 || comp.EsperaCandidatoMS == nil || *comp.EsperaCandidatoMS != 2000 {
+		t.Fatalf("espera/cobertura derivados de eventos incorretos: %+v", comp)
 	}
 	if comp.ReducaoChamadasPct == nil || *comp.ReducaoChamadasPct <= 0 {
 		t.Fatalf("esperava redução positiva de chamadas, veio %v", comp.ReducaoChamadasPct)
@@ -361,40 +586,47 @@ func TestMedicao148C5CenarioEquivalenteEControlesNegativos(t *testing.T) {
 	}
 
 	// Controles negativos obrigatórios (C5 / S5):
-	// 1) Variar US observada na candidata (ex.: orq/999) -> RECUSADO!
+	// 1) Zero despachos observados -> RECUSADO!
+	cZero := ladoC
+	cZero.DespachosObservados = 0
+	if r := compararMedicao148(esp, ladoB, cZero); r.Status != "inconclusiva" {
+		t.Fatalf("S5: esperava inconclusiva com zero despachos observados: %+v", r)
+	}
+	// 2) Variar US observada na candidata -> RECUSADO!
 	cUS := ladoC
 	cUS.US = "orq/999"
 	if r := compararMedicao148(esp, ladoB, cUS); r.Status != "inconclusiva" {
-		t.Fatalf("S5: esperava inconclusiva para US divergente orq/999: %+v", r)
+		t.Fatalf("S5: esperava inconclusiva para US divergente: %+v", r)
 	}
-	// 2) Variar fase só na candidata -> RECUSADO!
+	// 3) Variar fase só na candidata -> RECUSADO!
 	cFase1 := ladoC
 	cFase1.Fases = []string{"execucao"}
 	if r := compararMedicao148(esp, ladoB, cFase1); r.Status != "inconclusiva" {
 		t.Fatalf("S5: esperava inconclusiva para fase divergente: %+v", r)
 	}
-	// 3) Variar fase e papel NOS DOIS LADOS simultaneamente contra cenário esperado -> RECUSADO!
+	// 4) Variar papel só na candidata ou nos dois lados contra cenário esperado -> RECUSADO!
 	bAmbos, cAmbos := ladoB, ladoC
 	bAmbos.PapelInicial, cAmbos.PapelInicial = "planejamento", "planejamento"
 	if r := compararMedicao148(esp, bAmbos, cAmbos); r.Status != "inconclusiva" {
 		t.Fatalf("S5: esperava inconclusiva ao alterar papel nos dois lados: %+v", r)
 	}
-	// 4) Retirar evidência -> RECUSADO!
+	// 5) Retirar evidência -> RECUSADO!
 	cSemEv := ladoC
 	cSemEv.EvidenciaPresente = false
 	if r := compararMedicao148(esp, ladoB, cSemEv); r.Status != "inconclusiva" {
 		t.Fatalf("S5: esperava inconclusiva sem evidência: %+v", r)
 	}
-	// 5) Aceitar caso inválido -> RECUSADO!
+	// 6) Aceitar caso inválido -> RECUSADO!
 	cInv := ladoC
 	cInv.InvalidosAceitos = 1
 	if r := compararMedicao148(esp, ladoB, cInv); r.Status != "inconclusiva" {
 		t.Fatalf("S5: esperava inconclusiva com controle inválido aceito: %+v", r)
 	}
-	// 6) Lacuna de início de revisão -> EsperaCandidatoMS == nil!
+	// 7) Ausência de revisão iniciada -> lacuna explícita (inconclusiva, cobertura 0 e espera nil)!
 	cSemIni := ladoC
 	cSemIni.RevisaoInicioEm = nil
-	if r := compararMedicao148(esp, ladoB, cSemIni); r.EsperaCandidatoMS != nil {
-		t.Fatalf("S5: esperava espera nil sem revisão iniciada, veio %v", *r.EsperaCandidatoMS)
+	cSemIni.RevisoesIndependentes = 0
+	if r := compararMedicao148(esp, ladoB, cSemIni); r.Status != "inconclusiva" || r.Motivo != "lacuna_sem_inicio_revisao" || r.EsperaCandidatoMS != nil || r.CoberturaRevisaoPct != 0 {
+		t.Fatalf("S5: esperava lacuna explícita sem revisão iniciada, veio %+v", r)
 	}
 }

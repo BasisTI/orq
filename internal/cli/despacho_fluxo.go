@@ -313,10 +313,10 @@ func (a *App) despachoExecutarCmd() *cobra.Command {
 }
 
 func (a *App) despachoTransicaoCmd() *cobra.Command {
-	var plano, modoAutonomo, tirarDraft, precondicaoPendente bool
+	var plano, modoAutonomo, tirarDraft, precondicaoPendente, manterReserva bool
 	var ondaID, resID, resGen, inicioEpoch int64
 	var ciclo, rodada, versao, promptTimeoutMS int
-	var origem, prURL, sha, relatorio, ondaNome, veredito, achadosStr, causaRetorno string
+	var origem, prURL, sha, relatorio, ondaNome, veredito, achadosStr, causaRetorno, analiseIndep string
 	var agenteProd, paneProd, modeloProd, esforcoProd, familiaProd, titular string
 	var configOrq, repoDir, worktreeDir, branch, base, workspace, glabDirSuc, pacoteSuc, promptSuc string
 	var herdrWorkers, seletor, validador, codexHooks, achadosArquivo string
@@ -422,6 +422,7 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 				InicioEpoch:             inicioEpoch,
 				ReservaProdutoraID:      resIDPtr,
 				ReservaProdutoraGeracao: resGenPtr,
+				ManterReservaProdutora:  manterReserva,
 				AgenteProdutor:          agenteProd,
 				PaneProdutor:            paneProd,
 				ModeloProdutor:          modeloProd,
@@ -431,6 +432,7 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 				AchadosContagem:         ach,
 				CausaRetorno:            causaRetorno,
 				AchadosLista:            achLista,
+				AnaliseIndependente:     analiseIndep,
 				TitularExecucao:         titular,
 				ConfigOrquestrador:      configOrq,
 				RepoDir:                 repoDir,
@@ -468,7 +470,7 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 	cmd.Flags().StringVar(&ondaNome, "onda-nome", "", "nome curto da onda")
 	cmd.Flags().IntVar(&ciclo, "ciclo", 0, "ciclo da US")
 	cmd.Flags().IntVar(&rodada, "rodada", 1, "rodada da entrega/revisão")
-	cmd.Flags().IntVar(&versao, "versao", 1, "versão da entrega")
+	cmd.Flags().IntVar(&versao, "versao", 0, "versão da entrega (0 = adotar versão lida do relatório)")
 	cmd.Flags().StringVar(&origem, "origem", "implementacao", "etapa de origem: implementacao ou revisao")
 	cmd.Flags().StringVar(&prURL, "pr", "", "URL completa da PR/MR (obrigatória)")
 	cmd.Flags().StringVar(&sha, "sha", "", "SHA completo da entrega/revisão (obrigatório)")
@@ -476,6 +478,7 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 	cmd.Flags().Int64Var(&inicioEpoch, "inicio-epoch", 0, "epoch Unix do início da rodada para validar frescor do relatório")
 	cmd.Flags().Int64Var(&resID, "reserva", 0, "id da reserva produtora vigente")
 	cmd.Flags().Int64Var(&resGen, "geracao", 0, "geração da reserva produtora vigente")
+	cmd.Flags().BoolVar(&manterReserva, "manter-reserva", false, "mantém a reserva produtora vigente ao registrar uma PR intermediária da rodada (S3)")
 	cmd.Flags().StringVar(&agenteProd, "agente-produtor", "", "nome do agente produtor no Herdr")
 	cmd.Flags().StringVar(&paneProd, "pane-produtor", "", "pane_id do produtor")
 	cmd.Flags().StringVar(&modeloProd, "modelo-produtor", "", "modelo efetivo do produtor")
@@ -485,6 +488,7 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 	cmd.Flags().StringVar(&achadosStr, "achados", "", "contagem explícita de achados (bloqueante=N,serio=N,menor=N ou 0)")
 	cmd.Flags().StringVar(&achadosArquivo, "achados-arquivo", "", "arquivo JSON com lista estruturada de achados por PR/classe (S4)")
 	cmd.Flags().StringArrayVar(&achadosItens, "achado-item", nil, "achado estruturado em JSON por PR/classe (repetível)")
+	cmd.Flags().StringVar(&analiseIndep, "analise-independente", "", "resultado comprovado da análise independente (causa, efeito e controles) para 1ª troca técnica (S4)")
 	cmd.Flags().StringVar(&causaRetorno, "causa-retorno", "", "causa de retorno controlada")
 	cmd.Flags().StringVar(&titular, "titular", "", "identificador do titular da execução")
 	cmd.Flags().StringVar(&configOrq, "config-orquestrador", "", "caminho do orquestrador.toml")

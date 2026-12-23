@@ -50,6 +50,7 @@ type OpcoesTransicao struct {
 	AchadosContagem         *central.AchadosRevisao
 	CausaRetorno            string
 	AchadosLista            []AchadoEstruturado
+	AnaliseIndependente     string // S4: análise independente comprovada (causa, efeito e controles) para 1ª troca técnica
 	TitularExecucao         string
 	// Opções para despacho do sucessor (revisão independente ou correção r+1)
 	ConfigOrquestrador      string
@@ -171,7 +172,7 @@ func ExecutarTransicao(ctx context.Context, st api.Central, coord *central.Coord
 			"revalide a entrega/revisão no SHA atual da PR")
 	}
 
-	// 3. Valida coerência entre relatório e flags (B5: flags NUNCA sobrescrevem relatório contraditório!).
+	// 3. Valida coerência e completude do relatório (B5: parecer de revisão deve ser completo e vinculado ao produtor!).
 	verRel := strings.ToLower(strings.TrimSpace(rel.Veredito))
 	verFlag := strings.ToLower(strings.TrimSpace(opts.VereditoExplicito))
 	if verRel != "" && verFlag != "" && verRel != verFlag {
@@ -180,10 +181,10 @@ func ExecutarTransicao(ctx context.Context, st api.Central, coord *central.Coord
 			"nunca substitua o parecer do relatório por flags")
 	}
 	veredito := verRel
-	if veredito == "" {
-		veredito = verFlag
-	}
 	if origem == "implementacao" {
+		if veredito == "" {
+			veredito = verFlag
+		}
 		if veredito == "bloqueada" || veredito == "falhou" || veredito == "devolvida" {
 			return ResultadoTransicaoLocal{Relatorio: rel}, erroConflito("entrega_nao_elegivel_revisao",
 				fmt.Sprintf("relatório de implementação declara veredito %q e não pode ser encaminhado à revisão", veredito),
@@ -193,10 +194,28 @@ func ExecutarTransicao(ctx context.Context, st api.Central, coord *central.Coord
 			veredito = "entregue"
 		}
 	}
-	if origem == "revisao" && veredito != "aprovada" && veredito != "devolvida" && veredito != "bloqueada" && veredito != "falhou" {
-		return ResultadoTransicaoLocal{Relatorio: rel}, erroConflito("veredito_ausente_ou_invalido",
-			fmt.Sprintf("relatório de revisão sem veredito explícito válido (%q); relatório válido sozinho não aprova", veredito),
-			"informe veredito explícito (aprovada, devolvida, bloqueada ou falhou)")
+	if origem == "revisao" {
+		// B5: flags NUNCA suprem veredito ou achados ausentes no parecer de revisão!
+		if verRel == "" {
+			return ResultadoTransicaoLocal{Relatorio: rel}, erroConflito("veredito_ausente_no_relatorio",
+				"relatório de revisão não declara veredito explícito; flags não podem suprir parecer incompleto",
+				"grave o veredito explícito no relatório do revisor antes de registrar a revisão")
+		}
+		if veredito != "aprovada" && veredito != "devolvida" && veredito != "bloqueada" && veredito != "falhou" {
+			return ResultadoTransicaoLocal{Relatorio: rel}, erroConflito("veredito_ausente_ou_invalido",
+				fmt.Sprintf("relatório de revisão sem veredito explícito válido (%q); relatório válido sozinho não aprova", veredito),
+				"informe veredito explícito (aprovada, devolvida, bloqueada ou falhou)")
+		}
+		if rel.Achados == nil {
+			return ResultadoTransicaoLocal{Relatorio: rel}, erroConflito("achados_ausentes_no_relatorio",
+				"relatório de revisão não declara contagem explícita de achados (inclusive 0); flags não podem suprir parecer incompleto",
+				"grave os achados explícitos no relatório do revisor")
+		}
+		if opts.ReservaProdutoraID == nil || *opts.ReservaProdutoraID <= 0 {
+			return ResultadoTransicaoLocal{Relatorio: rel}, erroConflito("reserva_produtora_ausente",
+				"transição de revisão exige reserva produtora vinculada à tentativa",
+				"informe --reserva e --geracao da tentativa que produziu o parecer")
+		}
 	}
 
 	if rel.Achados != nil && opts.AchadosContagem != nil && *rel.Achados != *opts.AchadosContagem {
@@ -205,13 +224,8 @@ func ExecutarTransicao(ctx context.Context, st api.Central, coord *central.Coord
 			"preserve a contagem real do parecer")
 	}
 	achCont := rel.Achados
-	if achCont == nil {
+	if achCont == nil && origem != "revisao" {
 		achCont = opts.AchadosContagem
-	}
-	if origem == "revisao" && achCont == nil {
-		return ResultadoTransicaoLocal{Relatorio: rel}, erroConflito("achados_ausentes",
-			"relatório de revisão deve informar contagem explícita de achados (inclusive 0)",
-			"informe --achados 0 ou bloqueante=N,serio=N,menor=N")
 	}
 
 	coordNome := ""
@@ -222,9 +236,18 @@ func ExecutarTransicao(ctx context.Context, st api.Central, coord *central.Coord
 	if titular == "" {
 		titular = novoTitular(coordNome)
 	}
-	versao := max(1, opts.VersaoEntrega)
-	if rel.VersaoEntrega > 0 && opts.VersaoEntrega == 0 {
+	// B5: preserva a versão real do relatório (ex.: v3) e recusa divergência com --versao explícita.
+	if rel.VersaoEntrega > 0 && opts.VersaoEntrega > 0 && rel.VersaoEntrega != opts.VersaoEntrega {
+		return ResultadoTransicaoLocal{Relatorio: rel}, erroConflito("versao_divergente",
+			fmt.Sprintf("versão informada (%d) diverge da versão do relatório (%d)", opts.VersaoEntrega, rel.VersaoEntrega),
+			"omita --versao ou alinhe com a versão do relatório")
+	}
+	versao := opts.VersaoEntrega
+	if rel.VersaoEntrega > 0 {
 		versao = rel.VersaoEntrega
+	}
+	if versao < 1 {
+		versao = 1
 	}
 
 	// Monta NovaRevisao para persistência ATÔMICA em IniciarTransicao ENQUANTO a reserva está vigente!
@@ -303,37 +326,45 @@ func ExecutarTransicao(ctx context.Context, st api.Central, coord *central.Coord
 		ReservaLiberada: tr.ReservaLiberada,
 	}
 
-	// 5. Registra telemetria de disponibilidade/fim ANTES de tentar sucessor (C4.1 / C5).
+	// 5. Registra telemetria de disponibilidade/fim ANTES de tentar sucessor (C4.1 / C5 / B8).
+	// B8: erro na telemetria NÃO é descartado — replay recupera o marco preservando o horário original!
 	rod := opts.Rodada
 	if origem == "implementacao" {
 		pap := "implementacao"
-		_, _ = st.RegistrarTelemetria(ctx, coord, opts.US, central.NovoEventoTelemetria{
+		if _, terr := st.RegistrarTelemetria(ctx, coord, opts.US, central.NovoEventoTelemetria{
 			Tipo:       "relatorio_disponivel",
 			Chave:      "relatorio_disponivel:" + tr.ChaveIdempotente,
 			OrigemEm:   strPtrLocal(rel.ObservadoEm),
 			Rodada:     &rod,
 			Papel:      &pap,
 			Observacao: strPtrLocal("orq_despacho_transicao"),
-		})
+		}); terr != nil {
+			return out, terr
+		}
 	} else {
 		pap := "revisao"
-		_, _ = st.RegistrarTelemetria(ctx, coord, opts.US, central.NovoEventoTelemetria{
+		if _, terr := st.RegistrarTelemetria(ctx, coord, opts.US, central.NovoEventoTelemetria{
 			Tipo:       "revisao_fim",
 			Chave:      "revisao_fim:" + tr.ChaveIdempotente,
 			OrigemEm:   strPtrLocal(rel.ObservadoEm),
 			Rodada:     &rod,
 			Papel:      &pap,
 			Observacao: strPtrLocal("orq_despacho_transicao"),
-		})
+		}); terr != nil {
+			return out, terr
+		}
 	}
 
-	// 6. B6: Libera a reserva produtora SOMENTE com prova fresca de ociosidade via Herdr (EstadoAgente + FilhosAgente)!
-	// Executa ANTES de qualquer retorno antecipado para que replay retome liberação pendente (TestQAAtivo).
+	// 6. B6: Libera a reserva produtora SOMENTE com prova fresca e bem-sucedida de ociosidade via Herdr!
+	// Sinal "erro" ou pane divergente impedem liberação; replay retoma após confirmação válida (TestQAAtivo/TestQASemOcioExtra).
 	if !opts.ManterReservaProdutora && !tr.ReservaLiberada && opts.ReservaProdutoraID != nil && *opts.ReservaProdutoraID > 0 {
 		if ad.Herdr != nil && strings.TrimSpace(opts.AgenteProdutor) != "" {
 			est, eerr := ad.Herdr.EstadoAgente(ctx, opts.AgenteProdutor)
 			filhos, ferr := ad.Herdr.FilhosAgente(ctx, opts.AgenteProdutor)
-			ocioso := eerr == nil && ferr == nil &&
+			paneBate := opts.PaneProdutor == "" || est.Pane == "" || est.Pane == opts.PaneProdutor
+			sinalEstOK := est.Sinal == "" || est.Sinal != "erro"
+			sinalFilhosOK := filhos.Sinal == "" || filhos.Sinal == "sem_filhos"
+			ocioso := eerr == nil && ferr == nil && paneBate && sinalEstOK && sinalFilhosOK &&
 				(est.Estado == "done" || est.Estado == "idle" || est.Estado == "sumiu") &&
 				len(filhos.Filhos) == 0
 			if ocioso {
@@ -404,7 +435,13 @@ func retomarPosAprovacao(ctx context.Context, st api.Central, coord *central.Coo
 		}
 	}
 	draftRemovido := tr.DraftRemovido || !prForja.Draft
-	if prForja.Draft && opts.AutorizacaoTirarDraft && !opts.PrecondicaoPendente && ad.Forja != nil {
+	ciValidaNoEfeito := prForja.Erro == "" && prForja.Estado == "open" &&
+		observacaoCIFresca(prForja.ObservadoEm, ad.agora()) &&
+		prForja.CIVerde && validarSHA40(prForja.CISHA) &&
+		strings.EqualFold(prForja.CISHA, shaAlvo) &&
+		(!prForja.ExigeSonar || prForja.SonarOK)
+	// B7: reconfere CI fresca e verde no SHA atual ANTES de retirar Draft, inclusive na retomada!
+	if prForja.Draft && opts.AutorizacaoTirarDraft && !opts.PrecondicaoPendente && ad.Forja != nil && ciValidaNoEfeito {
 		if terr := ad.Forja.TirarDraft(ctx, prCanon, shaAlvo); terr == nil {
 			if prPos, ferr := ad.Forja.ConsultarPR(ctx, prCanon); ferr == nil && !prPos.Draft && strings.EqualFold(prPos.HeadSHA, shaAlvo) {
 				draftRemovido = true
@@ -413,7 +450,11 @@ func retomarPosAprovacao(ctx context.Context, st api.Central, coord *central.Coo
 	}
 	mot := "aprovada_com_ci_no_sha_merge_humano_obrigatorio"
 	if !draftRemovido {
-		mot = "aprovada_em_draft_aguardando_retirada"
+		if !ciValidaNoEfeito {
+			mot = "aguardando_ci_no_sha_atual"
+		} else {
+			mot = "aprovada_em_draft_aguardando_retirada"
+		}
 	}
 	trUpd, uerr := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
 		ID: tr.ID, TitularExecucao: titular, Estado: central.TransicaoAguardandoMergeHumano,
@@ -437,23 +478,50 @@ func escopoDaOnda(ctx context.Context, st api.Central, ondaID int64) string {
 }
 
 func conduzirEntregaParaRevisao(ctx context.Context, st api.Central, coord *central.Coordenador, ad Adaptadores, opts OpcoesTransicao, tr central.TransicaoExecucao, out ResultadoTransicaoLocal, prCanon, shaAlvo, titular string) (ResultadoTransicaoLocal, error) {
-	// B8: se já existe despacho sucessor vinculado, verifica se ele realmente foi enviado;
-	// se ficou em falha_parcial/reservado/preparando, retoma o mesmo sucessor!
+	// B8: localiza sucessor já vinculado (por DespachoSucessorID ou por TransicaoOrigemID == tr.ID).
+	// Se já foi enviado, retoma a gravação idempotente de revisao_inicio (com a hora original) e conclui a transição na Store!
 	titularSucessor := titular
-	if tr.DespachoSucessorID != nil && *tr.DespachoSucessorID > 0 {
-		if lista, err := st.ConsultarDespachoExecucao(ctx, coord, central.FiltroDespachoExecucao{
-			US: &opts.US, Ciclo: tr.Ciclo, Rodada: opts.Rodada, Papel: "revisao",
-		}); err == nil {
-			for _, d := range lista {
-				if d.ID == *tr.DespachoSucessorID {
-					if d.Estado == central.DespachoEnviado || d.Estado == central.DespachoConcluido {
-						out.EstadoFinal = central.TransicaoConcluida
-						return out, nil
-					}
-					titularSucessor = d.TitularExecucao
-					break
-				}
+	if lista, err := st.ConsultarDespachoExecucao(ctx, coord, central.FiltroDespachoExecucao{
+		US: &opts.US, Ciclo: tr.Ciclo, Rodada: opts.Rodada, Papel: "revisao",
+	}); err == nil {
+		for _, d := range lista {
+			ehSucessor := (tr.DespachoSucessorID != nil && d.ID == *tr.DespachoSucessorID) ||
+				(d.TransicaoOrigemID != nil && *d.TransicaoOrigemID == tr.ID)
+			if !ehSucessor {
+				continue
 			}
+			if d.Estado == central.DespachoEnviado || d.Estado == central.DespachoConcluido {
+				origemEm := d.AtualizadoEm
+				if d.EnviadoEm != nil && strings.TrimSpace(*d.EnviadoEm) != "" {
+					origemEm = *d.EnviadoEm
+				}
+				dest := "revisao"
+				rod := opts.Rodada
+				pap := "revisao"
+				if _, terr := st.RegistrarTelemetria(ctx, coord, opts.US, central.NovoEventoTelemetria{
+					Tipo:       "revisao_inicio",
+					Chave:      "revisao_inicio:" + tr.ChaveIdempotente,
+					OrigemEm:   strPtrLocal(origemEm),
+					Rodada:     &rod,
+					Papel:      &pap,
+					Observacao: strPtrLocal("orq_despacho_transicao"),
+				}); terr != nil {
+					return out, terr
+				}
+				sucID := d.ID
+				trUpd, uerr := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
+					ID: tr.ID, TitularExecucao: titular, DestinoEtapa: &dest,
+					Estado: central.TransicaoConcluida, DespachoSucessorID: &sucID,
+				})
+				if uerr != nil {
+					return out, uerr
+				}
+				out.Transicao = trUpd
+				out.EstadoFinal = trUpd.Estado
+				return out, nil
+			}
+			titularSucessor = d.TitularExecucao
+			break
 		}
 	}
 	if ad.Seletor == nil {
@@ -610,12 +678,23 @@ func conduzirEntregaParaRevisao(ctx context.Context, st api.Central, coord *cent
 	out.Sucessor = &sucRes
 	sucID := sucRes.Execucao.ID
 	dest := "revisao"
+	// Vincula o sucessor na transição antes de gravar telemetria para facilitar retomada se a telemetria falhar (B8).
+	if trVinc, verr := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
+		ID: tr.ID, TitularExecucao: titular, DestinoEtapa: &dest, DespachoSucessorID: &sucID,
+	}); verr == nil {
+		tr = trVinc
+		out.Transicao = trVinc
+	}
+	origemEm := ad.agora().Format(time.RFC3339)
+	if sucRes.Execucao.EnviadoEm != nil && strings.TrimSpace(*sucRes.Execucao.EnviadoEm) != "" {
+		origemEm = *sucRes.Execucao.EnviadoEm
+	}
 	rod := opts.Rodada
 	pap := "revisao"
 	if _, terr := st.RegistrarTelemetria(ctx, coord, opts.US, central.NovoEventoTelemetria{
 		Tipo:       "revisao_inicio",
 		Chave:      "revisao_inicio:" + tr.ChaveIdempotente,
-		OrigemEm:   strPtrLocal(ad.agora().Format(time.RFC3339)),
+		OrigemEm:   strPtrLocal(origemEm),
 		Rodada:     &rod,
 		Papel:      &pap,
 		Observacao: strPtrLocal("orq_despacho_transicao"),
@@ -654,10 +733,12 @@ func observacaoCIFresca(obsEm string, agora time.Time) bool {
 
 func conduzirPosRevisao(ctx context.Context, st api.Central, coord *central.Coordenador, ad Adaptadores, opts OpcoesTransicao, tr central.TransicaoExecucao, out ResultadoTransicaoLocal, estadoPR *EstadoPRForja, prCanon, shaAlvo, veredito string, achCont *central.AchadosRevisao, titular string) (ResultadoTransicaoLocal, error) {
 	// 1. S4: Registra achados estruturados separando claramente natureza técnica de decisão humana!
+	// Inclui "corrigir_caso" (retornado pela Store) na tabela de prioridade para não silenciar ação técnica em caso misto.
 	acaoTecnica := ""
 	temDecisaoHumana := false
 	prioridadeTecnica := map[string]int{
 		"corrigir":                   1,
+		"corrigir_caso":              1,
 		"corrigir_classe_com_matriz": 2,
 		"redesenhar_tecnico":         3,
 		"escalar_tecnico":            4,
@@ -706,6 +787,25 @@ func conduzirPosRevisao(ctx context.Context, st api.Central, coord *central.Coor
 		}
 		if prioridadeTecnica[rAch.Avaliacao.Acao] > prioridadeTecnica[acaoTecnica] {
 			acaoTecnica = rAch.Avaliacao.Acao
+		}
+	}
+	// S4: na retomada após registro prévio da intervenção técnica (analise_independente/troca_executor na mesma rodada),
+	// preserva o roteamento para a tentativa única sem repetir orçamento nem rebaixar para corrigir_classe_com_matriz.
+	intervencaoRegistrada := false
+	if veredito != "aprovada" {
+		if rec, rerr := st.ConsultarRecorrencia(ctx, coord, central.FiltroRecorrencia{
+			US: &opts.US, Ciclo: tr.Ciclo, PRURL: prCanon,
+		}); rerr == nil {
+			for _, dec := range rec.Decisoes {
+				if (dec.Estagio == central.EstagioAnaliseIndependente || dec.Estagio == central.EstagioTrocaExecutor) &&
+					dec.RodadaEscaladaTecnica != nil && *dec.RodadaEscaladaTecnica == opts.Rodada {
+					intervencaoRegistrada = true
+					classesEscaladas = append(classesEscaladas, dec.ClasseCausa)
+				}
+			}
+		}
+		if intervencaoRegistrada && acaoTecnica != "bloquear_impedimento" {
+			acaoTecnica = "escalar_tecnico"
 		}
 	}
 	out.AcaoRecorrencia = acaoTecnica
@@ -815,7 +915,7 @@ func conduzirPosRevisao(ctx context.Context, st api.Central, coord *central.Coor
 		return out, nil
 	case "escalar_tecnico":
 		// S4: Primeira troca técnica automática de executor preservando famílias de TODOS os executores + revisor!
-		return conduzirPrimeiraTrocaTecnica(ctx, st, coord, ad, opts, tr, out, prCanon, shaAlvo, classesEscaladas, titular)
+		return conduzirPrimeiraTrocaTecnica(ctx, st, coord, ad, opts, tr, out, prCanon, shaAlvo, classesEscaladas, intervencaoRegistrada, titular)
 	}
 
 	// Devolução normal (1ª ou 2ª ocorrência): dispara correção r+1 se autorizado e seletor configurado.
@@ -897,10 +997,11 @@ func conduzirPosRevisao(ctx context.Context, st api.Central, coord *central.Coor
 }
 
 // conduzirPrimeiraTrocaTecnica executa a política de primeira troca técnica de executor (S4):
-// seleciona substituto com --risco recorrencia-tecnica excluindo famílias usadas, pré-valida existência
-// de revisor de família distinta de TODOS os executores (anteriores + substituto), registra a intervenção
-// técnica na Central (analise_independente na rodada do achado) e despacha a tentativa única.
-func conduzirPrimeiraTrocaTecnica(ctx context.Context, st api.Central, coord *central.Coordenador, ad Adaptadores, opts OpcoesTransicao, tr central.TransicaoExecucao, out ResultadoTransicaoLocal, prCanon, shaAlvo string, classes []string, titular string) (ResultadoTransicaoLocal, error) {
+// exige análise independente comprovada (causa, efeito e controles; nunca fabricada), seleciona substituto
+// com --risco recorrencia-tecnica excluindo famílias usadas, pré-valida existência de revisor de família
+// distinta de TODOS os executores (anteriores + substituto), registra ou reutiliza a intervenção técnica
+// na Central e despacha a tentativa única.
+func conduzirPrimeiraTrocaTecnica(ctx context.Context, st api.Central, coord *central.Coordenador, ad Adaptadores, opts OpcoesTransicao, tr central.TransicaoExecucao, out ResultadoTransicaoLocal, prCanon, shaAlvo string, classes []string, intervencaoRegistrada bool, titular string) (ResultadoTransicaoLocal, error) {
 	if ad.Seletor == nil || opts.ConfigOrquestrador == "" {
 		mot := "escalada_tecnica_sem_seletor"
 		trUpd, _ := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
@@ -910,6 +1011,23 @@ func conduzirPrimeiraTrocaTecnica(ctx context.Context, st api.Central, coord *ce
 		out.EstadoFinal = trUpd.Estado
 		out.Motivo = mot
 		return out, nil
+	}
+	// S4: exige análise independente comprovada antes de registrar intervenção (nunca fabrica texto genérico!).
+	analise := strings.TrimSpace(opts.AnaliseIndependente)
+	if !intervencaoRegistrada && analise == "" {
+		mot := "analise_independente_ausente"
+		trUpd, uerr := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
+			ID: tr.ID, TitularExecucao: titular, Estado: central.TransicaoAguardandoRedesenho, Motivo: &mot,
+		})
+		if uerr != nil {
+			return out, uerr
+		}
+		out.Transicao = trUpd
+		out.EstadoFinal = trUpd.Estado
+		out.Motivo = mot
+		return out, erroConflito(mot,
+			"primeira troca técnica exige análise independente comprovada (causa, efeito e controles) via --analise-independente",
+			"forneça o resultado comprovado da análise independente antes de registrar a escalada técnica")
 	}
 	execModelos := append([]string(nil), opts.ExecutoresDeltaModelos...)
 	execFamilias := append([]string(nil), opts.ExecutoresDeltaFamilias...)
@@ -985,8 +1103,8 @@ func conduzirPrimeiraTrocaTecnica(ctx context.Context, st api.Central, coord *ce
 		return out, nil
 	}
 
-	// Registra intervenção na Central na rodada do achado como analise_independente (conforme references/central.md:77-83).
-	if len(classes) > 0 {
+	// Registra intervenção na Central somente se ainda não foi registrada nesta rodada (evita repetir orçamento no replay).
+	if !intervencaoRegistrada && len(classes) > 0 {
 		coordNome := "coordenador"
 		if coord != nil && coord.Nome != "" {
 			coordNome = coord.Nome
@@ -1000,7 +1118,7 @@ func conduzirPrimeiraTrocaTecnica(ctx context.Context, st api.Central, coord *ce
 			Modo:             "analise_independente",
 			Responsavel:      coordNome,
 			ProximaAcao:      fmt.Sprintf("primeira troca tecnica para %s (%s) na rodada %d", contratoSub.Escolhido.Modelo, contratoSub.Escolhido.Familia, opts.Rodada+1),
-			ResultadoAnalise: fmt.Sprintf("revisao independente comprovou persistencia na rodada %d; substituto %s/%s com revisor %s/%s", opts.Rodada, contratoSub.Escolhido.Modelo, contratoSub.Escolhido.Familia, contratoRevCheck.Escolhido.Modelo, contratoRevCheck.Escolhido.Familia),
+			ResultadoAnalise: analise,
 			RevisorFamilia:   contratoRevCheck.Escolhido.Familia,
 			FamiliasDelta:    todasFamilias,
 		})

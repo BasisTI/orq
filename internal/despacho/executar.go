@@ -344,6 +344,25 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 			if err != nil {
 				return res, err
 			}
+		} else if opts.SHA != "" && opts.WorktreeDir != "" {
+			// S1: no replay, reconferir o HEAD atual do worktree antes de enviar, sem sobrescrever trabalho local!
+			headAtual, _, herr := ad.Git.HeadAtual(ctx, opts.WorktreeDir)
+			if herr != nil {
+				mot := fmt.Sprintf("não foi possível reconferir HEAD local do worktree no replay: %v", herr)
+				_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+					ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+					EtapaAtual: "worktree", Estado: central.DespachoFalhaParcial, MotivoErro: &mot,
+				})
+				return res, erroConflito("sha_local_divergente", mot, "verifique o worktree antes de retomar o despacho")
+			}
+			if !strings.EqualFold(strings.TrimSpace(headAtual), opts.SHA) {
+				mot := fmt.Sprintf("HEAD local do worktree (%s) diverge do SHA alvo (%s) na retomada", headAtual, opts.SHA)
+				_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+					ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+					EtapaAtual: "worktree", Estado: central.DespachoFalhaParcial, MotivoErro: &mot,
+				})
+				return res, erroConflito("sha_local_divergente", mot, "alinhe o worktree ao SHA alvo sem destruir trabalho local")
+			}
 		}
 	}
 
@@ -577,9 +596,9 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	if estAg.Estado == "working" || estAg.Estado == "blocked" {
 		return res, erroConflito("agente_ocupado", fmt.Sprintf("agente %q está %s antes do envio", agenteNome, estAg.Estado), "")
 	}
-	if filhos, ferr := ad.Herdr.FilhosAgente(ctx, agenteNome); ferr != nil {
-		return res, erroConflito("filhos_indeterminados", fmt.Sprintf("não foi possível verificar processos filhos de %q: %v", agenteNome, ferr), "")
-	} else if len(filhos.Filhos) > 0 {
+	if filhos, ferr := ad.Herdr.FilhosAgente(ctx, agenteNome); ferr != nil || filhos.Sinal == "erro" || (filhos.Sinal != "" && filhos.Sinal != "sem_filhos" && filhos.Sinal != "com_filhos") {
+		return res, erroConflito("filhos_indeterminados", fmt.Sprintf("não foi possível verificar processos filhos de %q (sinal=%q): %v", agenteNome, filhos.Sinal, ferr), "")
+	} else if len(filhos.Filhos) > 0 || filhos.Sinal == "com_filhos" {
 		return res, erroConflito("agente_com_filhos_ativos", fmt.Sprintf("agente %q tem %d processo(s) filho(s) ativo(s) antes do envio", agenteNome, len(filhos.Filhos)), "")
 	}
 	if estAg.Pane != "" {
@@ -606,10 +625,25 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		}
 	}
 
-	// B3: NUNCA copia o modelo esperado! Exige observação positiva independente (flag explícita ou texto do pane).
-	modObs := strings.TrimSpace(opts.ModeloObservado)
-	if modObs == "" && verr == nil {
-		modObs = ExtrairModeloDoPane(vis)
+	// B3: NUNCA copia o modelo esperado e SEMPRE extrai o modelo do pane quando legível para recusar fontes contraditórias!
+	modFlag := strings.TrimSpace(opts.ModeloObservado)
+	modPane := ""
+	if verr == nil {
+		modPane = strings.TrimSpace(ExtrairModeloDoPane(vis))
+	}
+	if modFlag != "" && modPane != "" && !strings.EqualFold(modFlag, modPane) {
+		mot := fmt.Sprintf("modelo declarado %q contradiz o modelo observado no pane %q", modFlag, modPane)
+		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+			EtapaAtual: "conferencia_modelo", Estado: central.DespachoFalhaParcial,
+			PaneID: &paneID, AgenteNome: &agenteNome, SessaoID: &sessaoID,
+			ModeloObservado: &modPane, MotivoErro: &mot,
+		})
+		return res, erroConflito("modelo_contraditorio", mot, "feche o pane ou alinhe o modelo real ao contrato antes de enviar")
+	}
+	modObs := modFlag
+	if modObs == "" {
+		modObs = modPane
 	}
 	if modObs == "" {
 		mot := "modelo efetivo não comprovado por observação independente no pane"
