@@ -1475,14 +1475,47 @@ func (s *Store) ReivindicarEnvioDespacho(ctx context.Context, coord *Coordenador
 		if err != nil {
 			return err
 		}
+		// S4: recupera o snapshot versionado dos itens de pendência autorizados na transição origem
+		// (ou captura na rodada da transição origem / despacho atual) para consumir EXCLUSIVAMENTE essas versões após confirmação!
+		var itensAutJSON *string
+		if d.TransicaoOrigemID != nil && *d.TransicaoOrigemID > 0 {
+			var snap sql.NullString
+			if errSnap := tx.QueryRowContext(ctx, `SELECT resultado_json FROM despacho_efeito_lock WHERE chave = ?`,
+				fmt.Sprintf("itens-lote:tr:%d", *d.TransicaoOrigemID)).Scan(&snap); errSnap == nil && snap.Valid && strings.TrimSpace(snap.String) != "" {
+				s := strings.TrimSpace(snap.String)
+				itensAutJSON = &s
+			}
+			if itensAutJSON == nil {
+				var trRod int
+				var trPR string
+				if errTr := tx.QueryRowContext(ctx, `SELECT rodada, pr_url FROM transicao_execucao WHERE id = ?`, *d.TransicaoOrigemID).Scan(&trRod, &trPR); errTr == nil && trRod > 0 && strings.TrimSpace(trPR) != "" {
+					itensAutJSON, err = capturarItensAutorizadosLote(ctx, tx, alvo.Projeto, alvo.Ref, d.Ciclo, &trPR, trRod)
+					if err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if itensAutJSON == nil {
+			var prPtr *string
+			if strings.TrimSpace(d.PRURL) != "" {
+				prCopy := strings.TrimSpace(d.PRURL)
+				prPtr = &prCopy
+			}
+			itensAutJSON, err = capturarItensAutorizadosLote(ctx, tx, alvo.Projeto, alvo.Ref, d.Ciclo, prPtr, d.Rodada)
+			if err != nil {
+				return err
+			}
+		}
 		agora := s.agora()
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE despacho_execucao
 			SET estado = ?, etapa_atual = ?, pane_id = ?, agente_nome = ?, sessao_id = COALESCE(?, sessao_id),
+			    evidencia_entrega = COALESCE(?, evidencia_entrega),
 			    token_envio = ?, atualizado_em = ?
 			WHERE id = ?`,
 			DespachoEmEnvio, DespachoEmEnvio, strings.TrimSpace(p.PaneID), strings.TrimSpace(p.AgenteNome),
-			nullSeVazio(p.SessaoID), tok, agora, d.ID); err != nil {
+			nullSeVazio(p.SessaoID), itensAutJSON, tok, agora, d.ID); err != nil {
 			return err
 		}
 		// Token nunca vai ao diário!
@@ -1594,6 +1627,12 @@ func (s *Store) ConfirmarEnvioDespacho(ctx context.Context, coord *Coordenador, 
 			novoEstado, novoEstado, evid, nullSeVazio(p.Motivo),
 			nullSeVazio(p.SessaoObservada), tokNovo, enviadoEm, agora, d.ID); err != nil {
 			return err
+		}
+		// S4: após confirmação do envio, consome exclusivamente os itens/versões autorizados no pré-envio!
+		if novoEstado == DespachoEnviado && d.EvidenciaEntrega != nil && strings.HasPrefix(strings.TrimSpace(*d.EvidenciaEntrega), "[") {
+			if err := consumirItensAutorizadosLote(ctx, tx, alvo.Projeto, alvo.Ref, d.EvidenciaEntrega, agora); err != nil {
+				return err
+			}
 		}
 		det := map[string]any{
 			"id":        d.ID,
@@ -1984,17 +2023,58 @@ func (s *Store) IniciarTransicao(ctx context.Context, coord *Coordenador, ref re
 				outraPRNaRodada = true
 			}
 			if outraPRNaRodada {
-				// Valida que a reserva produtora de revisão segue ativa/válida antes de aceitar a 2ª PR da rodada.
-				if p.ReservaProdutoraID != nil && *p.ReservaProdutoraID > 0 {
-					rProd, rerr := reservaPorID(ctx, tx, *p.ReservaProdutoraID)
-					if rerr != nil {
-						return rerr
+				// B5: aplica a MESMA validação de produtor (reserva ativa, geração, pane e despacho_controle conferido)
+				// também para a 2ª PR da rodada, recusando modelo/família/esforço divergentes antes de persistir ou aprovar!
+				if p.ReservaProdutoraID == nil || *p.ReservaProdutoraID <= 0 {
+					return erroContrato("tentativa_obrigatoria",
+						fmt.Sprintf("entrega da rodada %d (%s) exige reserva produtora vinculada", p.Rodada, p.RegistrarRevisao.Resultado),
+						"informe --reserva e --geracao da tentativa vigente")
+				}
+				rProd, rerr := reservaPorID(ctx, tx, *p.ReservaProdutoraID)
+				if rerr != nil {
+					return rerr
+				}
+				if rProd.Estado != ReservaAtiva {
+					return conflito("tentativa_encerrada", fmt.Sprintf("reserva de revisão %d já está %s", rProd.ID, rProd.Estado), "")
+				}
+				if rProd.VenceEm <= s.agora() {
+					return conflito(CodigoReservaExpirada, fmt.Sprintf("reserva de revisão %d venceu em %s", rProd.ID, rProd.VenceEm), "")
+				}
+				if err := s.verificarTentativaAtivaNaoDivergente(ctx, tx, alvo.Projeto, alvo.Ref, p.RegistrarRevisao.ReservaID, p.RegistrarRevisao.Geracao, p.RegistrarRevisao.Pane); err != nil {
+					return err
+				}
+				if s.ultima >= 24 {
+					dc, errDC := lerControleDespachoTx(ctx, tx, rProd.ID)
+					if errDC != nil && !semLinha(errDC) {
+						return errDC
 					}
-					if rProd.Estado != ReservaAtiva {
-						return conflito("tentativa_encerrada", fmt.Sprintf("reserva de revisão %d já está %s", rProd.ID, rProd.Estado), "")
-					}
-					if rProd.VenceEm <= s.agora() {
-						return conflito(CodigoReservaExpirada, fmt.Sprintf("reserva de revisão %d venceu em %s", rProd.ID, rProd.VenceEm), "")
+					if errDC == nil {
+						if dc.Ciclo != ciclo || dc.Rodada != p.Rodada || dc.OndaID != alvo.ondaID {
+							return erroContrato("tentativa_encerrada",
+								fmt.Sprintf("entrega da rodada %d (ciclo %d) diverge do controle da reserva %d (rodada %d, ciclo %d)", p.Rodada, ciclo, rProd.ID, dc.Rodada, dc.Ciclo), "")
+						}
+						if p.RegistrarRevisao.Pane != nil && strings.TrimSpace(*p.RegistrarRevisao.Pane) != "" && dc.PaneObservado != nil && strings.TrimSpace(*dc.PaneObservado) != "" &&
+							strings.TrimSpace(*p.RegistrarRevisao.Pane) != strings.TrimSpace(*dc.PaneObservado) {
+							return erroContrato("tentativa_encerrada",
+								fmt.Sprintf("entrega do pane %q diverge do pane conferido %q na reserva %d", strings.TrimSpace(*p.RegistrarRevisao.Pane), strings.TrimSpace(*dc.PaneObservado), rProd.ID), "")
+						}
+						confirmada, comPane := evidenciaDaTentativa(dc, rProd.Geracao)
+						if p.RegistrarRevisao.Resultado == "aprovada" {
+							if err := s.verificarBloqueioDivergenciaUS(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
+								return err
+							}
+							if dc.Divergencia || !dc.Conferido || dc.Geracao != rProd.Geracao {
+								return erroContrato("divergencia_modelo", fmt.Sprintf("reserva ativa de revisão %d sem conferência positiva válida", rProd.ID), "confira a identidade real antes de aprovar")
+							}
+							if !comPane {
+								return erroContrato("conferencia_pendente", fmt.Sprintf("aprovação na reserva %d exige pane de execução comprovado na reserva e na conferência", rProd.ID), "")
+							}
+						}
+						if confirmada || p.RegistrarRevisao.Resultado == "aprovada" {
+							if _, _, _, errID := validarIdentidadeEfetivaControle(dc, p.RegistrarRevisao.Modelo, p.RegistrarRevisao.Esforco, p.RegistrarRevisao.Familia, fmt.Sprintf("na revisão (%s)", p.RegistrarRevisao.Resultado), comPane); errID != nil {
+								return errID
+							}
+						}
 					}
 				}
 			} else {
@@ -2041,6 +2121,23 @@ func (s *Store) IniciarTransicao(ctx context.Context, coord *Coordenador, ref re
 		).Scan(&novoID)
 		if err != nil {
 			return err
+		}
+		// S3: consolida revisao_rodada de forma independente da ordem (AB == BA) a partir de todas as PRs da rodada!
+		if origem == "revisao" && p.RegistrarRevisao != nil {
+			if err := s.consolidarRevisaoRodadaMultiPR(ctx, tx, alvo, ciclo, p.Rodada, agora); err != nil {
+				return err
+			}
+		}
+		// S4: fotografa as versões respondidas de lotes de pendência abertos nesta (US, ciclo, PR, rodada)
+		// para que o sucessor vinculado consuma exclusivamente as versões aplicadas (sinalizando edição posterior).
+		if origem == "revisao" {
+			if itensTr, errIt := capturarItensAutorizadosLote(ctx, tx, alvo.Projeto, alvo.Ref, ciclo, &prURL, p.Rodada); errIt == nil && itensTr != nil {
+				_, _ = tx.ExecContext(ctx, `
+					INSERT INTO despacho_efeito_lock (chave, titular, estado, resultado_json, vence_em, atualizado_em)
+					VALUES (?, ?, ?, ?, ?, ?)
+					ON CONFLICT (chave) DO NOTHING`,
+					fmt.Sprintf("itens-lote:tr:%d", novoID), titular, EfeitoConcluido, *itensTr, agora, agora)
+			}
 		}
 		if err := s.registrar(ctx, tx, evento{
 			coordenador: dono,
@@ -2375,4 +2472,105 @@ func (s *Store) validarAutoridadeEfeito(ctx context.Context, tx *tx, coord *Coor
 	return conflito("autoridade_efeito_ausente",
 		fmt.Sprintf("efeito %q exige despacho_id, onda_id ou US autorizada para validação de operação", ch),
 		"informe despacho_id, onda_id ou US na reivindicação do efeito")
+}
+
+// consolidarRevisaoRodadaMultiPR reduz de forma independente da ordem (AB == BA) os resultados e achados
+// de todas as PRs distintas registradas em transicao_execucao para a mesma (US, ciclo, rodada), atualizando
+// o resumo em revisao_rodada sem duplicar contagens nem aprovar rodada com bloqueante (S3).
+func (s *Store) consolidarRevisaoRodadaMultiPR(ctx context.Context, tx *tx, alvo usAlvo, ciclo, rodada int, agora string) error {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, pr_url, versao_entrega, veredito, achados_json
+		FROM transicao_execucao
+		WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ? AND origem_etapa = 'revisao'
+		ORDER BY id ASC`, alvo.Projeto, alvo.Ref, ciclo, rodada)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	type itemPR struct {
+		id      int64
+		versao  int
+		vered   string
+		achJSON string
+	}
+	porPR := map[string]itemPR{}
+	for rows.Next() {
+		var it itemPR
+		var pr string
+		var ach sql.NullString
+		if err := rows.Scan(&it.id, &pr, &it.versao, &it.vered, &ach); err != nil {
+			return err
+		}
+		if ach.Valid {
+			it.achJSON = ach.String
+		}
+		if prev, ok := porPR[pr]; !ok || it.versao > prev.versao || (it.versao == prev.versao && it.id > prev.id) {
+			porPR[pr] = it
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(porPR) < 2 {
+		return nil
+	}
+
+	prio := map[string]int{
+		"aprovada":  1,
+		"devolvida": 2,
+		"bloqueada": 3,
+		"falhou":    4,
+	}
+	resAgg := "aprovada"
+	var totalB, totalS, totalM int
+	informados := false
+	for _, it := range porPR {
+		v := strings.ToLower(strings.TrimSpace(it.vered))
+		if prio[v] > prio[resAgg] {
+			resAgg = v
+		}
+		if it.achJSON != "" {
+			var parsed struct {
+				Contagem   *AchadosRevisao `json:"contagem"`
+				Bloqueante *int            `json:"bloqueante"`
+				Serio      *int            `json:"serio"`
+				Menor      *int            `json:"menor"`
+			}
+			if json.Unmarshal([]byte(it.achJSON), &parsed) == nil {
+				if parsed.Contagem != nil {
+					informados = true
+					totalB += parsed.Contagem.Bloqueante
+					totalS += parsed.Contagem.Serio
+					totalM += parsed.Contagem.Menor
+				} else if parsed.Bloqueante != nil || parsed.Serio != nil || parsed.Menor != nil {
+					informados = true
+					if parsed.Bloqueante != nil {
+						totalB += *parsed.Bloqueante
+					}
+					if parsed.Serio != nil {
+						totalS += *parsed.Serio
+					}
+					if parsed.Menor != nil {
+						totalM += *parsed.Menor
+					}
+				}
+			}
+		}
+	}
+	if (totalB > 0 || totalS > 0) && resAgg == "aprovada" {
+		resAgg = "devolvida"
+	}
+	if s.ultima >= 24 {
+		if _, err := tx.ExecContext(ctx, `SELECT set_config('orq.escritor_revisao_2e', 'on', true)`); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx, `
+		UPDATE revisao_rodada
+		SET resultado = ?, achados_informados = ?, achados_bloqueante = ?, achados_serio = ?, achados_menor = ?, atualizada_em = ?
+		WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ?`,
+		resAgg, informados, totalB, totalS, totalM, agora,
+		alvo.Projeto, alvo.Ref, ciclo, rodada)
+	return err
 }

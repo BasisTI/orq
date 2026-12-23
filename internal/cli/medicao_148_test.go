@@ -172,9 +172,11 @@ func parseTS148(raw string) *time.Time {
 }
 
 // extrairLadoObservado lê EXCLUSIVAMENTE fatos observados na Store (ondas, consumo,
-// reservas, despachos, transições e diário de telemetria), sem receber papel, famílias,
+// despachos confirmados, transições e diário de telemetria), sem receber papel, famílias,
 // PR, SHA ou instantes como argumentos pré-fabricados (S5).
-func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, coord *central.Coordenador, ondaID int64, u refs.US, totalInv, invAceitos, regressoes int) ladoMedicao148 {
+// No lado candidato (modoCandidato=true), conta APENAS despachos com envio confirmado
+// (Estado enviado/concluido e EnviadoEm != nil), NUNCA inferindo despacho a partir de reservas!
+func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, coord *central.Coordenador, ondaID int64, u refs.US, modoCandidato bool, totalInv, invAceitos, regressoes int) ladoMedicao148 {
 	t.Helper()
 	onda, err := st.VerOnda(ctx, ondaID)
 	if err != nil {
@@ -201,14 +203,20 @@ func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, 
 		chars = *rel.Resumo.CharsRespostaTotal
 	}
 
-	// Deriva despachos, papel inicial e famílias exclusivamente dos registros da Store!
+	// Deriva despachos confirmados, papel inicial e famílias exclusivamente dos registros da Store!
 	var papelIni, famExec, famRev, prObs, shaObs string
 	despachosObs := 0
+	revConfirmadaNoEnvio := false
 	desps, err := st.ConsultarDespachoExecucao(ctx, coord, central.FiltroDespachoExecucao{US: &u, Ciclo: 1})
 	if err != nil {
 		t.Fatalf("ConsultarDespachoExecucao: %v", err)
 	}
 	for _, d := range desps {
+		if modoCandidato {
+			if (d.Estado != central.DespachoEnviado && d.Estado != central.DespachoConcluido) || d.EnviadoEm == nil || *d.EnviadoEm == "" {
+				continue
+			}
+		}
 		despachosObs++
 		if papelIni == "" {
 			papelIni = d.Papel
@@ -221,6 +229,7 @@ func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, 
 			}
 		}
 		if d.Papel == "revisao" {
+			revConfirmadaNoEnvio = true
 			if d.FamiliaObservada != nil && *d.FamiliaObservada != "" {
 				famRev = *d.FamiliaObservada
 			} else if d.FamiliaEsperada != nil {
@@ -228,8 +237,8 @@ func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, 
 			}
 		}
 	}
-	// Fallback para o lado base pré-#148 (que usa reservas + RegistrarDespacho no diário).
-	if despachosObs == 0 {
+	// Somente no lado base pré-#148 (que não possui despacho_execucao) lê reservas + despacho_validado.
+	if !modoCandidato && despachosObs == 0 {
 		reservas, rerr := st.ListarReservas(ctx, central.FiltroReservas{OndaID: ondaID})
 		if rerr != nil {
 			t.Fatalf("ListarReservas: %v", rerr)
@@ -240,6 +249,7 @@ func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, 
 				papelIni = *r.Papel
 			}
 		}
+		revConfirmadaNoEnvio = true
 	}
 
 	trans, err := st.ConsultarTransicaoExecucao(ctx, coord, central.FiltroTransicaoExecucao{US: &u, Ciclo: 1})
@@ -303,7 +313,7 @@ func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, 
 		revElegiveis = 1
 	}
 	revIndep := 0
-	if dispEm != nil && revIniEm != nil && famExec != "" && famRev != "" && famExec != famRev {
+	if dispEm != nil && revIniEm != nil && revConfirmadaNoEnvio && famExec != "" && famRev != "" && famExec != famRev {
 		revIndep = 1
 	}
 
@@ -491,11 +501,17 @@ func TestMedicao148C5CenarioEquivalenteEControlesNegativos(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReservarCapacidade cand exec: %v", err)
 	}
-	ctrlCExec, err := stCand.RegistrarDespacho(ctx, &coordC, resCExec.ID, contratoMedicao148(u, "implementacao", "gemini-4-neon-medium", "gemini", "", nil), central.AlvoDespacho{
+	cExecContrato := contratoMedicao148(u, "implementacao", "gemini-4-neon-medium", "gemini", "", nil)
+	ctrlCExec, err := stCand.RegistrarDespacho(ctx, &coordC, resCExec.ID, cExecContrato, central.AlvoDespacho{
 		Projeto: u.Projeto, US: u.Chave(), Papel: "implementacao", Rodada: 1,
 	})
 	if err != nil {
 		t.Fatalf("RegistrarDespacho cand exec: %v", err)
+	}
+	if _, err := stCand.RegistrarConferenciaDespacho(ctx, &coordC, resCExec.ID, cExecContrato, central.IdentidadeObservada{
+		PaneID: "wA:p9R", Harness: "agy", Modelo: "gemini-4-neon-medium", Esforco: "medium", Familia: "gemini",
+	}); err != nil {
+		t.Fatalf("RegistrarConferenciaDespacho cand exec: %v", err)
 	}
 	dExec, err := stCand.IniciarDespachoExecucao(ctx, &coordC, u, central.PedidoIniciarDespacho{
 		Rodada: 1, Papel: "implementacao", Tentativa: 1, TitularExecucao: "pid-cand",
@@ -506,7 +522,26 @@ func TestMedicao148C5CenarioEquivalenteEControlesNegativos(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IniciarDespachoExecucao cand exec: %v", err)
 	}
-	evCand = append(evCand, fazerEvento(shCand, "c-1", "despacho", u, capturarChamadaReal(t, dExec), 1))
+	if _, err := stCand.AtualizarDespachoExecucao(ctx, &coordC, u, central.AtualizacaoDespachoExecucao{
+		ID: dExec.Execucao.ID, TitularExecucao: "pid-cand", ReservaGeracao: resCExec.Geracao,
+		EtapaAtual: central.DespachoProntoParaEnvio, Estado: central.DespachoProntoParaEnvio,
+	}); err != nil {
+		t.Fatalf("AtualizarDespachoExecucao cand exec: %v", err)
+	}
+	envExec, err := stCand.ReivindicarEnvioDespacho(ctx, &coordC, u, central.PedidoEnvioDespacho{
+		ID: dExec.Execucao.ID, TitularExecucao: "pid-cand", ReservaGeracao: resCExec.Geracao,
+		PaneID: "wA:p9R", AgenteNome: "tg-148_executor", SessaoID: "sess-exec-1",
+	})
+	if err != nil {
+		t.Fatalf("ReivindicarEnvioDespacho cand exec: %v", err)
+	}
+	dExecConf, err := stCand.ConfirmarEnvioDespacho(ctx, &coordC, u, central.PedidoConfirmacaoEnvioDespacho{
+		ID: dExec.Execucao.ID, TitularExecucao: "pid-cand", TokenEnvio: envExec.TokenEnvio, Resultado: "entregue",
+	})
+	if err != nil {
+		t.Fatalf("ConfirmarEnvioDespacho cand exec: %v", err)
+	}
+	evCand = append(evCand, fazerEvento(shCand, "c-1", "despacho", u, capturarChamadaReal(t, dExecConf), 1))
 
 	// 2) Transição consolidada entrega -> revisão independente confirmada
 	dispCandStr := t0.Add(6 * time.Second).Format(time.RFC3339)
@@ -533,11 +568,17 @@ func TestMedicao148C5CenarioEquivalenteEControlesNegativos(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReservarCapacidade cand rev: %v", err)
 	}
-	ctrlCRev, err := stCand.RegistrarDespacho(ctx, &coordC, resCRev.ID, contratoMedicao148(u, "revisao", "gpt-6.3-astra", "gpt", sha, []string{"gemini"}), central.AlvoDespacho{
+	cRevContrato := contratoMedicao148(u, "revisao", "gpt-6.3-astra", "gpt", sha, []string{"gemini"})
+	ctrlCRev, err := stCand.RegistrarDespacho(ctx, &coordC, resCRev.ID, cRevContrato, central.AlvoDespacho{
 		Projeto: u.Projeto, US: u.Chave(), Papel: "revisao", Rodada: 1, SHA: sha,
 	})
 	if err != nil {
 		t.Fatalf("RegistrarDespacho cand rev: %v", err)
+	}
+	if _, err := stCand.RegistrarConferenciaDespacho(ctx, &coordC, resCRev.ID, cRevContrato, central.IdentidadeObservada{
+		PaneID: "wA:p9T", Harness: "agy", Modelo: "gpt-6.3-astra", Esforco: "medium", Familia: "gpt",
+	}); err != nil {
+		t.Fatalf("RegistrarConferenciaDespacho cand rev: %v", err)
 	}
 	trID := trCand.Transicao.ID
 	dRev, err := stCand.IniciarDespachoExecucao(ctx, &coordC, u, central.PedidoIniciarDespacho{
@@ -550,11 +591,30 @@ func TestMedicao148C5CenarioEquivalenteEControlesNegativos(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IniciarDespachoExecucao cand rev: %v", err)
 	}
+	if _, err := stCand.AtualizarDespachoExecucao(ctx, &coordC, u, central.AtualizacaoDespachoExecucao{
+		ID: dRev.Execucao.ID, TitularExecucao: "pid-cand", ReservaGeracao: resCRev.Geracao,
+		EtapaAtual: central.DespachoProntoParaEnvio, Estado: central.DespachoProntoParaEnvio,
+	}); err != nil {
+		t.Fatalf("AtualizarDespachoExecucao cand rev: %v", err)
+	}
+	envRev, err := stCand.ReivindicarEnvioDespacho(ctx, &coordC, u, central.PedidoEnvioDespacho{
+		ID: dRev.Execucao.ID, TitularExecucao: "pid-cand", ReservaGeracao: resCRev.Geracao,
+		PaneID: "wA:p9T", AgenteNome: "tg-148_revisor", SessaoID: "sess-rev-1",
+	})
+	if err != nil {
+		t.Fatalf("ReivindicarEnvioDespacho cand rev: %v", err)
+	}
+	dRevConf, err := stCand.ConfirmarEnvioDespacho(ctx, &coordC, u, central.PedidoConfirmacaoEnvioDespacho{
+		ID: dRev.Execucao.ID, TitularExecucao: "pid-cand", TokenEnvio: envRev.TokenEnvio, Resultado: "entregue",
+	})
+	if err != nil {
+		t.Fatalf("ConfirmarEnvioDespacho cand rev: %v", err)
+	}
 	revIniCandStr := t0.Add(8 * time.Second).Format(time.RFC3339)
 	_, _ = stCand.RegistrarTelemetria(ctx, &coordC, u, central.NovoEventoTelemetria{
 		Tipo: "revisao_inicio", Chave: "cand-rev-ini-1", OrigemEm: &revIniCandStr, Rodada: &rod1, Papel: &papRev,
 	})
-	evCand = append(evCand, fazerEvento(shCand, "c-3", "revisao", u, capturarChamadaReal(t, dRev), 8))
+	evCand = append(evCand, fazerEvento(shCand, "c-3", "revisao", u, capturarChamadaReal(t, dRevConf), 8))
 
 	resCand, err := stCand.RegistrarConsumo(ctx, &coordC, ondaC.ID, central.LoteConsumo{Harness: "agy", Eventos: evCand})
 	if err != nil || resCand.Inseridos != 3 {
@@ -568,8 +628,8 @@ func TestMedicao148C5CenarioEquivalenteEControlesNegativos(t *testing.T) {
 		ExigeEvidencia: true, AceitaInvalido: false,
 	}
 
-	ladoB := extrairLadoObservado(t, ctx, stBase, &coordB, ondaB.ID, u, 5, 0, 0)
-	ladoC := extrairLadoObservado(t, ctx, stCand, &coordC, ondaC.ID, u, 5, 0, 0)
+	ladoB := extrairLadoObservado(t, ctx, stBase, &coordB, ondaB.ID, u, false, 5, 0, 0)
+	ladoC := extrairLadoObservado(t, ctx, stCand, &coordC, ondaC.ID, u, true, 5, 0, 0)
 
 	comp := compararMedicao148(esp, ladoB, ladoC)
 	if comp.Status != "ok" || !comp.EvidenciaSintetica {
@@ -628,5 +688,25 @@ func TestMedicao148C5CenarioEquivalenteEControlesNegativos(t *testing.T) {
 	cSemIni.RevisoesIndependentes = 0
 	if r := compararMedicao148(esp, ladoB, cSemIni); r.Status != "inconclusiva" || r.Motivo != "lacuna_sem_inicio_revisao" || r.EsperaCandidatoMS != nil || r.CoberturaRevisaoPct != 0 {
 		t.Fatalf("S5: esperava lacuna explícita sem revisão iniciada, veio %+v", r)
+	}
+
+	// 8) Candidato com reservas mas ZERO despachos com envio confirmado -> RECUSADO (sem fallback para reservas)!
+	stZero, err := central.Open(ctx, pgteste.Novo(t))
+	if err != nil {
+		t.Fatalf("Open zero: %v", err)
+	}
+	t.Cleanup(func() { _ = stZero.Close() })
+	coordZ, _ := stZero.RegistrarCoord(ctx, central.Registro{Nome: "coord-148", Pane: "wA:p1"})
+	ondaZ, _ := stZero.CriarOnda(ctx, coordZ, central.NovaOnda{Nome: "onda-zero", Titulo: "Zero", Ate: "mr-pronta", US: []refs.US{u}})
+	_, _ = stZero.ReservarCapacidade(ctx, &coordZ, central.PedidoReserva{
+		OndaID: ondaZ.ID, US: &u, Classe: central.ClasseExecutor, Papel: "implementacao",
+		Dono: coordZ.Nome, ChaveIdempotente: "res-zero-1", TTLMS: 300000,
+	})
+	ladoZ := extrairLadoObservado(t, ctx, stZero, &coordZ, ondaZ.ID, u, true, 5, 0, 0)
+	if ladoZ.DespachosObservados != 0 || ladoZ.RevisoesIndependentes != 0 {
+		t.Fatalf("S5: reservas sem envio confirmado não podem contar como despachos no candidato: %+v", ladoZ)
+	}
+	if r := compararMedicao148(esp, ladoB, ladoZ); r.Status != "inconclusiva" || r.CoberturaRevisaoPct != 0 {
+		t.Fatalf("S5: candidato com zero envios confirmados deve ser inconclusivo com cobertura 0: %+v", r)
 	}
 }

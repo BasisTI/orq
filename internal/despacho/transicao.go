@@ -327,14 +327,22 @@ func ExecutarTransicao(ctx context.Context, st api.Central, coord *central.Coord
 	}
 
 	// 5. Registra telemetria de disponibilidade/fim ANTES de tentar sucessor (C4.1 / C5 / B8).
-	// B8: erro na telemetria NÃO é descartado — replay recupera o marco preservando o horário original!
+	// B8: usa SEMPRE a origem durável salva na transição (tr.RelatorioDisponivelEm) para que republicação
+	// dos mesmos bytes com mtime posterior não desloque a espera real da #436!
+	origemMarco := ""
+	if tr.RelatorioDisponivelEm != nil {
+		origemMarco = strings.TrimSpace(*tr.RelatorioDisponivelEm)
+	}
+	if origemMarco == "" {
+		origemMarco = rel.ObservadoEm
+	}
 	rod := opts.Rodada
 	if origem == "implementacao" {
 		pap := "implementacao"
 		if _, terr := st.RegistrarTelemetria(ctx, coord, opts.US, central.NovoEventoTelemetria{
 			Tipo:       "relatorio_disponivel",
 			Chave:      "relatorio_disponivel:" + tr.ChaveIdempotente,
-			OrigemEm:   strPtrLocal(rel.ObservadoEm),
+			OrigemEm:   strPtrLocal(origemMarco),
 			Rodada:     &rod,
 			Papel:      &pap,
 			Observacao: strPtrLocal("orq_despacho_transicao"),
@@ -346,7 +354,7 @@ func ExecutarTransicao(ctx context.Context, st api.Central, coord *central.Coord
 		if _, terr := st.RegistrarTelemetria(ctx, coord, opts.US, central.NovoEventoTelemetria{
 			Tipo:       "revisao_fim",
 			Chave:      "revisao_fim:" + tr.ChaveIdempotente,
-			OrigemEm:   strPtrLocal(rel.ObservadoEm),
+			OrigemEm:   strPtrLocal(origemMarco),
 			Rodada:     &rod,
 			Papel:      &pap,
 			Observacao: strPtrLocal("orq_despacho_transicao"),
@@ -355,18 +363,15 @@ func ExecutarTransicao(ctx context.Context, st api.Central, coord *central.Coord
 		}
 	}
 
-	// 6. B6: Libera a reserva produtora SOMENTE com prova fresca e bem-sucedida de ociosidade via Herdr!
-	// Sinal "erro" ou pane divergente impedem liberação; replay retoma após confirmação válida (TestQAAtivo/TestQASemOcioExtra).
+	// 6. B6: Libera a reserva produtora SOMENTE com prova fresca, bem-sucedida e do MESMO agente/pane via Herdr!
 	if !opts.ManterReservaProdutora && !tr.ReservaLiberada && opts.ReservaProdutoraID != nil && *opts.ReservaProdutoraID > 0 {
 		if ad.Herdr != nil && strings.TrimSpace(opts.AgenteProdutor) != "" {
 			est, eerr := ad.Herdr.EstadoAgente(ctx, opts.AgenteProdutor)
 			filhos, ferr := ad.Herdr.FilhosAgente(ctx, opts.AgenteProdutor)
-			paneBate := opts.PaneProdutor == "" || est.Pane == "" || est.Pane == opts.PaneProdutor
-			sinalEstOK := est.Sinal == "" || est.Sinal != "erro"
-			sinalFilhosOK := filhos.Sinal == "" || filhos.Sinal == "sem_filhos"
-			ocioso := eerr == nil && ferr == nil && paneBate && sinalEstOK && sinalFilhosOK &&
-				(est.Estado == "done" || est.Estado == "idle" || est.Estado == "sumiu") &&
-				len(filhos.Filhos) == 0
+			ocioso := false
+			if eerr == nil && ferr == nil {
+				ocioso, _ = validarOciosidadeProdutor(est, filhos, opts.AgenteProdutor, opts.PaneProdutor, "")
+			}
 			if ocioso {
 				var paneVerif *central.PaneVerificado
 				paneAlvo := est.Pane
@@ -427,34 +432,80 @@ func ExecutarTransicao(ctx context.Context, st api.Central, coord *central.Coord
 	return conduzirPosRevisao(ctx, st, coord, ad, opts, tr, out, &prForja, prCanon, shaAlvo, veredito, achCont, titular)
 }
 
+// confirmarCIAtualNaForja reconsulta a forja imediatamente antes de um efeito (aprovação, projeção
+// em recursos.json ou retirada de Draft), garantindo PR aberta, head SHA integral, CI fresca verde e Sonar OK (B7).
+func confirmarCIAtualNaForja(ctx context.Context, ad Adaptadores, prCanon, shaAlvo string) (EstadoPRForja, bool, string) {
+	if ad.Forja == nil {
+		return EstadoPRForja{}, false, "forja_indisponivel_para_ci"
+	}
+	prAtual, ferr := ad.Forja.ConsultarPR(ctx, prCanon)
+	if ferr != nil {
+		return prAtual, false, "forja_indisponivel_para_ci"
+	}
+	if prAtual.Erro != "" {
+		return prAtual, false, "forja_indisponivel_para_ci"
+	}
+	if prAtual.PRURL != "" && !strings.EqualFold(canonicalizarPRLocal(prAtual.PRURL), prCanon) {
+		return prAtual, false, "pr_divergente_forja"
+	}
+	if prAtual.Estado != "open" {
+		return prAtual, false, "pr_nao_aberta"
+	}
+	if !validarSHA40(prAtual.HeadSHA) || !strings.EqualFold(prAtual.HeadSHA, shaAlvo) {
+		return prAtual, false, "sha_alterado"
+	}
+	if !observacaoCIFresca(prAtual.ObservadoEm, ad.agora()) {
+		return prAtual, false, "ci_observacao_vencida_ou_ausente"
+	}
+	if !validarSHA40(prAtual.CISHA) || !strings.EqualFold(prAtual.CISHA, shaAlvo) {
+		return prAtual, false, "ci_de_outro_sha"
+	}
+	if !prAtual.CIVerde || (prAtual.ExigeSonar && !prAtual.SonarOK) {
+		return prAtual, false, "aguardando_ci_no_sha_atual"
+	}
+	return prAtual, true, ""
+}
+
 func retomarPosAprovacao(ctx context.Context, st api.Central, coord *central.Coordenador, ad Adaptadores, opts OpcoesTransicao, tr central.TransicaoExecucao, out ResultadoTransicaoLocal, prForja EstadoPRForja, prCanon, shaAlvo, titular string) (ResultadoTransicaoLocal, error) {
 	proj := tr.AprovacaoProjetada
+	ciOK := true
+	motCI := ""
+	// B7: revalida CI atual na forja imediatamente ANTES de projetar em recursos.json (inclusive em replay)!
 	if !proj && opts.RaizesLimpeza.Trabalho != "" && opts.RaizesLimpeza.Tmp != "" {
-		if gerr := atualizarRecursosPreservando(opts.RaizesLimpeza, opts.US, nil, "", prCanon, shaAlvo); gerr == nil {
-			proj = true
+		prAtual, okProj, motProj := confirmarCIAtualNaForja(ctx, ad, prCanon, shaAlvo)
+		if okProj {
+			prForja = prAtual
+			if gerr := atualizarRecursosPreservando(opts.RaizesLimpeza, opts.US, nil, "", prCanon, shaAlvo); gerr == nil {
+				proj = true
+			}
+		} else {
+			ciOK = false
+			motCI = motProj
 		}
 	}
 	draftRemovido := tr.DraftRemovido || !prForja.Draft
-	ciValidaNoEfeito := prForja.Erro == "" && prForja.Estado == "open" &&
-		observacaoCIFresca(prForja.ObservadoEm, ad.agora()) &&
-		prForja.CIVerde && validarSHA40(prForja.CISHA) &&
-		strings.EqualFold(prForja.CISHA, shaAlvo) &&
-		(!prForja.ExigeSonar || prForja.SonarOK)
-	// B7: reconfere CI fresca e verde no SHA atual ANTES de retirar Draft, inclusive na retomada!
-	if prForja.Draft && opts.AutorizacaoTirarDraft && !opts.PrecondicaoPendente && ad.Forja != nil && ciValidaNoEfeito {
-		if terr := ad.Forja.TirarDraft(ctx, prCanon, shaAlvo); terr == nil {
-			if prPos, ferr := ad.Forja.ConsultarPR(ctx, prCanon); ferr == nil && !prPos.Draft && strings.EqualFold(prPos.HeadSHA, shaAlvo) {
+	// B7: revalida CI atual na forja imediatamente ANTES de retirar Draft (inclusive em replay)!
+	if prForja.Draft && opts.AutorizacaoTirarDraft && !opts.PrecondicaoPendente && ad.Forja != nil {
+		prAtual, okDraft, motDraft := confirmarCIAtualNaForja(ctx, ad, prCanon, shaAlvo)
+		if okDraft {
+			prForja = prAtual
+			if !prForja.Draft {
 				draftRemovido = true
+			} else if terr := ad.Forja.TirarDraft(ctx, prCanon, shaAlvo); terr == nil {
+				if prPos, ferr := ad.Forja.ConsultarPR(ctx, prCanon); ferr == nil && !prPos.Draft && strings.EqualFold(prPos.HeadSHA, shaAlvo) {
+					draftRemovido = true
+				}
 			}
+		} else {
+			ciOK = false
+			motCI = motDraft
 		}
 	}
 	mot := "aprovada_com_ci_no_sha_merge_humano_obrigatorio"
-	if !draftRemovido {
-		if !ciValidaNoEfeito {
-			mot = "aguardando_ci_no_sha_atual"
-		} else {
-			mot = "aprovada_em_draft_aguardando_retirada"
-		}
+	if !ciOK && motCI != "" {
+		mot = motCI
+	} else if !draftRemovido {
+		mot = "aprovada_em_draft_aguardando_retirada"
 	}
 	trUpd, uerr := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
 		ID: tr.ID, TitularExecucao: titular, Estado: central.TransicaoAguardandoMergeHumano,
@@ -789,22 +840,43 @@ func conduzirPosRevisao(ctx context.Context, st api.Central, coord *central.Coor
 			acaoTecnica = rAch.Avaliacao.Acao
 		}
 	}
-	// S4: na retomada após registro prévio da intervenção técnica (analise_independente/troca_executor na mesma rodada),
-	// preserva o roteamento para a tentativa única sem repetir orçamento nem rebaixar para corrigir_classe_com_matriz.
+	// S4: reconsulta o conjunto atualizado de episódios e avaliações (inclusive classes tardias e impedimentos!)
+	// antes de reutilizar uma intervenção técnica registrada na rodada.
 	intervencaoRegistrada := false
+	bloqueioTardio := ""
 	if veredito != "aprovada" {
 		if rec, rerr := st.ConsultarRecorrencia(ctx, coord, central.FiltroRecorrencia{
 			US: &opts.US, Ciclo: tr.Ciclo, PRURL: prCanon,
 		}); rerr == nil {
+			classesInterv := map[string]bool{}
 			for _, dec := range rec.Decisoes {
 				if (dec.Estagio == central.EstagioAnaliseIndependente || dec.Estagio == central.EstagioTrocaExecutor) &&
 					dec.RodadaEscaladaTecnica != nil && *dec.RodadaEscaladaTecnica == opts.Rodada {
 					intervencaoRegistrada = true
+					classesInterv[dec.ClasseCausa] = true
 					classesEscaladas = append(classesEscaladas, dec.ClasseCausa)
+				} else if dec.Estagio == central.EstagioImpedido {
+					bloqueioTardio = "bloquear_impedimento"
+				} else if dec.Estagio == central.EstagioRedesenhoTecnico && bloqueioTardio == "" {
+					bloqueioTardio = "redesenhar_tecnico"
+				}
+			}
+			for _, av := range rec.Avaliacoes {
+				if av.Natureza == central.NaturezaRecorrenciaHumana {
+					continue
+				}
+				if av.Acao == "bloquear_impedimento" {
+					bloqueioTardio = "bloquear_impedimento"
+				} else if av.Acao == "redesenhar_tecnico" && !classesInterv[av.ClasseCausa] && bloqueioTardio == "" {
+					bloqueioTardio = "redesenhar_tecnico"
 				}
 			}
 		}
-		if intervencaoRegistrada && acaoTecnica != "bloquear_impedimento" {
+		if bloqueioTardio == "bloquear_impedimento" {
+			acaoTecnica = "bloquear_impedimento"
+		} else if bloqueioTardio == "redesenhar_tecnico" {
+			acaoTecnica = "redesenhar_tecnico"
+		} else if intervencaoRegistrada && acaoTecnica != "bloquear_impedimento" {
 			acaoTecnica = "escalar_tecnico"
 		}
 	}
@@ -822,28 +894,18 @@ func conduzirPosRevisao(ctx context.Context, st api.Central, coord *central.Coor
 			out.EstadoFinal = trUpd.Estado
 			return out, erroConflito(mot, "revisão aprovada não pode ter achados Bloqueante ou Sério", "")
 		}
-		// B7: exige observação fresca (<= PrazoVencidoCI), PR aberta, CI verde no SHA integral atual e Sonar OK!
-		ciFresca := estadoPR != nil && observacaoCIFresca(estadoPR.ObservadoEm, ad.agora())
-		if estadoPR == nil || estadoPR.Erro != "" || estadoPR.Estado != "open" ||
-			!ciFresca || !estadoPR.CIVerde || !validarSHA40(estadoPR.CISHA) ||
-			!strings.EqualFold(estadoPR.CISHA, shaAlvo) || (estadoPR.ExigeSonar && !estadoPR.SonarOK) {
-			mot := "aguardando_ci_no_sha_atual"
-			if estadoPR != nil && estadoPR.Erro != "" {
-				mot = "forja_indisponivel_para_ci"
-			} else if estadoPR != nil && !ciFresca {
-				mot = "ci_observacao_vencida_ou_ausente"
-			} else if estadoPR != nil && estadoPR.CISHA != "" && !strings.EqualFold(estadoPR.CISHA, shaAlvo) {
-				mot = "ci_de_outro_sha"
-			}
+		// B7: reconsulta a forja IMEDIATAMENTE ANTES de AprovarPR (nunca confia na fotografia anterior à telemetria)!
+		prAtual, ciOK, motCI := confirmarCIAtualNaForja(ctx, ad, prCanon, shaAlvo)
+		if !ciOK {
 			trUpd, uerr := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
-				ID: tr.ID, TitularExecucao: titular, Estado: central.TransicaoAguardandoCI, Motivo: &mot,
+				ID: tr.ID, TitularExecucao: titular, Estado: central.TransicaoAguardandoCI, Motivo: &motCI,
 			})
 			if uerr != nil {
 				return out, uerr
 			}
 			out.Transicao = trUpd
 			out.EstadoFinal = trUpd.Estado
-			out.Motivo = mot
+			out.Motivo = motCI
 			return out, nil
 		}
 		// Aprova PR na Central e verifica ReplayIgnorado ANTES de projetar em recursos.json ou tirar Draft (B7)!
@@ -870,7 +932,7 @@ func conduzirPosRevisao(ctx context.Context, st api.Central, coord *central.Coor
 			return out, erroConflito(mot, "aprovação retornou replay ignorado ou SHA divergente; projeção e retirada de Draft bloqueadas", "")
 		}
 		out.AprovacaoPR = &ap
-		return retomarPosAprovacao(ctx, st, coord, ad, opts, tr, out, *estadoPR, prCanon, shaAlvo, titular)
+		return retomarPosAprovacao(ctx, st, coord, ad, opts, tr, out, prAtual, prCanon, shaAlvo, titular)
 	}
 
 	// 3. Caso DEVOLVIDA / BLOQUEADA / FALHOU: encaminha conforme decisão da Central.
@@ -1012,22 +1074,26 @@ func conduzirPrimeiraTrocaTecnica(ctx context.Context, st api.Central, coord *ce
 		out.Motivo = mot
 		return out, nil
 	}
-	// S4: exige análise independente comprovada antes de registrar intervenção (nunca fabrica texto genérico!).
+	// S4: exige análise independente comprovada com causa, efeito e controles verificáveis (recusa textos genéricos como "ok")!
 	analise := strings.TrimSpace(opts.AnaliseIndependente)
-	if !intervencaoRegistrada && analise == "" {
-		mot := "analise_independente_ausente"
-		trUpd, uerr := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
-			ID: tr.ID, TitularExecucao: titular, Estado: central.TransicaoAguardandoRedesenho, Motivo: &mot,
-		})
-		if uerr != nil {
-			return out, uerr
+	if !intervencaoRegistrada {
+		if errAn := validarAnaliseIndependente(analise); errAn != nil {
+			mot := "analise_independente_ausente"
+			if analise != "" {
+				mot = "analise_independente_incompleta"
+			}
+			trUpd, uerr := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
+				ID: tr.ID, TitularExecucao: titular, Estado: central.TransicaoAguardandoRedesenho, Motivo: &mot,
+			})
+			if uerr != nil {
+				return out, uerr
+			}
+			out.Transicao = trUpd
+			out.EstadoFinal = trUpd.Estado
+			out.Motivo = mot
+			return out, erroConflito(mot, errAn.Error(),
+				"forneça análise independente estruturada com causa, efeito e controles verificáveis via --analise-independente")
 		}
-		out.Transicao = trUpd
-		out.EstadoFinal = trUpd.Estado
-		out.Motivo = mot
-		return out, erroConflito(mot,
-			"primeira troca técnica exige análise independente comprovada (causa, efeito e controles) via --analise-independente",
-			"forneça o resultado comprovado da análise independente antes de registrar a escalada técnica")
 	}
 	execModelos := append([]string(nil), opts.ExecutoresDeltaModelos...)
 	execFamilias := append([]string(nil), opts.ExecutoresDeltaFamilias...)
@@ -1190,4 +1256,20 @@ func conduzirPrimeiraTrocaTecnica(ctx context.Context, st api.Central, coord *ce
 	out.Transicao = trUpd
 	out.EstadoFinal = trUpd.Estado
 	return out, nil
+}
+
+// validarAnaliseIndependente exige análise independente estruturada contendo causa, efeito e controles
+// verificáveis (conforme references/central.md:77-83), recusando entradas vazias ou genéricas como "ok" (S4).
+func validarAnaliseIndependente(texto string) error {
+	t := strings.ToLower(strings.TrimSpace(texto))
+	if t == "" {
+		return fmt.Errorf("primeira troca técnica exige análise independente comprovada (causa, efeito e controles) via --analise-independente")
+	}
+	temCausa := strings.Contains(t, "causa")
+	temEfeito := strings.Contains(t, "efeito") || strings.Contains(t, "impacto")
+	temControle := strings.Contains(t, "controle") || strings.Contains(t, "regress") || strings.Contains(t, "prova")
+	if len([]rune(t)) < 24 || !temCausa || !temEfeito || !temControle {
+		return fmt.Errorf("análise independente incompleta ou genérica: informe explicitamente causa, efeito e controles verificáveis")
+	}
+	return nil
 }

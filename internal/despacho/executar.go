@@ -588,24 +588,60 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		}
 	}
 
-	// 8. Lê estado/sessão real, filhos em background e texto visível do pane para conferir modelo efetivo (B3).
+	// 8. Lê estado/sessão real, filhos em background e texto visível do pane para conferir identidade e modelo (B3/B6).
+	paneSnapshot := paneID
+	sessaoSnapshot := sessaoID
 	estAg, eerr := ad.Herdr.EstadoAgente(ctx, agenteNome)
 	if eerr != nil || estAg.Estado == "sumiu" || estAg.Estado == "erro" {
 		return res, erroConflito("agente_indisponivel", fmt.Sprintf("agente %q indisponível após start (%s)", agenteNome, estAg.Estado), "")
 	}
+	if estAg.Agente != "" && estAg.Agente != agenteNome {
+		return res, erroConflito("agente_divergente", fmt.Sprintf("estado retornou agente %q, esperado %q", estAg.Agente, agenteNome), "")
+	}
 	if estAg.Estado == "working" || estAg.Estado == "blocked" {
 		return res, erroConflito("agente_ocupado", fmt.Sprintf("agente %q está %s antes do envio", agenteNome, estAg.Estado), "")
 	}
-	if filhos, ferr := ad.Herdr.FilhosAgente(ctx, agenteNome); ferr != nil || filhos.Sinal == "erro" || (filhos.Sinal != "" && filhos.Sinal != "sem_filhos" && filhos.Sinal != "com_filhos") {
-		return res, erroConflito("filhos_indeterminados", fmt.Sprintf("não foi possível verificar processos filhos de %q (sinal=%q): %v", agenteNome, filhos.Sinal, ferr), "")
-	} else if len(filhos.Filhos) > 0 || filhos.Sinal == "com_filhos" {
-		return res, erroConflito("agente_com_filhos_ativos", fmt.Sprintf("agente %q tem %d processo(s) filho(s) ativo(s) antes do envio", agenteNome, len(filhos.Filhos)), "")
+	// B3: se o agente já existia no snapshot ou em execução anterior, pane e sessão NÃO podem ter mudado silenciosamente!
+	if paneSnapshot != "" && estAg.Pane != "" && estAg.Pane != paneSnapshot {
+		mot := fmt.Sprintf("pane do agente %q mudou de %q para %q antes do envio", agenteNome, paneSnapshot, estAg.Pane)
+		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+			EtapaAtual: "conferencia_identidade", Estado: central.DespachoFalhaParcial,
+			PaneID: &estAg.Pane, AgenteNome: &agenteNome, MotivoErro: &mot,
+		})
+		return res, erroConflito("pane_divergente", mot, "reconcilie o pane real antes de enviar")
+	}
+	if sessaoSnapshot != "" && estAg.Sessao != "" && estAg.Sessao != sessaoSnapshot {
+		mot := fmt.Sprintf("sessão do agente %q no pane %q mudou de %q para %q antes do envio", agenteNome, paneSnapshot, sessaoSnapshot, estAg.Sessao)
+		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+			EtapaAtual: "conferencia_identidade", Estado: central.DespachoFalhaParcial,
+			PaneID: &paneSnapshot, AgenteNome: &agenteNome, SessaoID: &estAg.Sessao, MotivoErro: &mot,
+		})
+		return res, erroConflito("sessao_alterada", mot, "reconcilie a troca de sessão antes de enviar")
+	}
+	if ex.SessaoID != nil && *ex.SessaoID != "" && estAg.Sessao != "" && estAg.Sessao != *ex.SessaoID {
+		mot := fmt.Sprintf("sessão do agente %q mudou de %q para %q na retomada", agenteNome, *ex.SessaoID, estAg.Sessao)
+		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+			EtapaAtual: "conferencia_identidade", Estado: central.DespachoFalhaParcial,
+			PaneID: &paneID, AgenteNome: &agenteNome, SessaoID: &estAg.Sessao, MotivoErro: &mot,
+		})
+		return res, erroConflito("sessao_alterada", mot, "reconcilie a troca de sessão antes de enviar")
 	}
 	if estAg.Pane != "" {
 		paneID = estAg.Pane
 	}
 	if estAg.Sessao != "" {
 		sessaoID = estAg.Sessao
+	}
+	// B6: filhos devem pertencer ao MESMO agente e MESMO pane antes do envio!
+	if filhos, ferr := ad.Herdr.FilhosAgente(ctx, agenteNome); ferr != nil || filhos.Sinal == "erro" || (filhos.Sinal != "" && filhos.Sinal != "sem_filhos" && filhos.Sinal != "com_filhos") {
+		return res, erroConflito("filhos_indeterminados", fmt.Sprintf("não foi possível verificar processos filhos de %q (sinal=%q): %v", agenteNome, filhos.Sinal, ferr), "")
+	} else if len(filhos.Filhos) > 0 || filhos.Sinal == "com_filhos" {
+		return res, erroConflito("agente_com_filhos_ativos", fmt.Sprintf("agente %q tem %d processo(s) filho(s) ativo(s) antes do envio", agenteNome, len(filhos.Filhos)), "")
+	} else if (filhos.Agente != "" && filhos.Agente != agenteNome) || (filhos.Pane != "" && paneID != "" && filhos.Pane != paneID) {
+		return res, erroConflito("filhos_pane_divergente", fmt.Sprintf("leitura de filhos veio de agente=%q pane=%q, esperado agente=%q pane=%q", filhos.Agente, filhos.Pane, agenteNome, paneID), "")
 	}
 
 	vis, verr := ad.Herdr.LerPaneVisivel(ctx, agenteNome)
@@ -695,6 +731,33 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 			PaneID: &paneID, AgenteNome: &agenteNome, MotivoErro: &mot,
 		})
 		return res, erroConflito("sessao_ausente", mot, "confira a sessão do agente antes de enviar")
+	}
+
+	// S1: revalida a integridade imutável do arquivo de pacote imediatamente antes de reivindicar envio!
+	if strings.TrimSpace(opts.PacoteCaminho) != "" && pacoteHash != "" {
+		bAtual, rerr := os.ReadFile(opts.PacoteCaminho)
+		if rerr != nil {
+			mot := fmt.Sprintf("arquivo de pacote %q tornou-se ilegível antes do envio: %v", opts.PacoteCaminho, rerr)
+			_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+				ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+				EtapaAtual: "conferencia_pacote", Estado: central.DespachoFalhaParcial, MotivoErro: &mot,
+			})
+			return res, erroConflito("pacote_alterado", mot, "revalide o pacote antes de enviar")
+		}
+		sumAtual := sha256.Sum256(bAtual)
+		hashAtual := hex.EncodeToString(sumAtual[:])
+		hashEsperado := pacoteHash
+		if ex.PacoteHash != nil && *ex.PacoteHash != "" {
+			hashEsperado = *ex.PacoteHash
+		}
+		if hashAtual != hashEsperado {
+			mot := fmt.Sprintf("conteúdo do pacote %q mudou antes do envio (esperado %s, atual %s)", opts.PacoteCaminho, hashEsperado, hashAtual)
+			_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+				ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+				EtapaAtual: "conferencia_pacote", Estado: central.DespachoFalhaParcial, MotivoErro: &mot,
+			})
+			return res, erroConflito("pacote_alterado", mot, "mantenha o pacote imutável ou crie nova tentativa")
+		}
 	}
 
 	ex, err = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{

@@ -790,16 +790,69 @@ func eConflito(err error, codigo string) bool {
 	return errors.As(err, &oe) && oe.Code == codigo
 }
 
-// ExtrairModeloDoPane procura um identificador de modelo conhecido no texto visível do pane (B3).
-// Nunca infere pelo alias nem copia o modelo esperado.
+// ExtrairModeloDoPane procura o modelo ATIVO inequívoco no texto visível do pane (B3).
+// Nunca infere pelo alias, nunca copia o modelo esperado e não confunde histórico anterior com o modelo ativo:
+// - prioriza a ÚLTIMA linha com rótulo explícito (model:/modelo:/active model:/modelo ativo:);
+// - sem rótulo explícito, só aceita se houver um único modelo distinto no texto (múltiplos modelos sem rótulo = ambíguo -> "").
 var reModeloConhecidoPane = regexp.MustCompile(`(?i)\b(gemini-[0-9a-z._-]+|gpt-[0-9a-z._-]+|claude-[0-9a-z._-]+|deepseek-[0-9a-z._-]+|glm-[0-9a-z._-]+)\b`)
+var reModeloAtivoExplicito = regexp.MustCompile(`(?im)(?:^|[\s|•\-])(?:active\s+model|modelo\s+ativo|model|modelo)\s*[:=]\s*(gemini-[0-9a-z._-]+|gpt-[0-9a-z._-]+|claude-[0-9a-z._-]+|deepseek-[0-9a-z._-]+|glm-[0-9a-z._-]+)\b`)
 
 func ExtrairModeloDoPane(textoVisivel string) string {
-	m := reModeloConhecidoPane.FindStringSubmatch(textoVisivel)
-	if len(m) < 2 {
+	expl := reModeloAtivoExplicito.FindAllStringSubmatch(textoVisivel, -1)
+	if len(expl) > 0 {
+		return strings.ToLower(strings.TrimSpace(expl[len(expl)-1][1]))
+	}
+	todos := reModeloConhecidoPane.FindAllStringSubmatch(textoVisivel, -1)
+	if len(todos) == 0 {
 		return ""
 	}
-	return strings.ToLower(strings.TrimSpace(m[1]))
+	primeiro := strings.ToLower(strings.TrimSpace(todos[0][1]))
+	for _, m := range todos[1:] {
+		if strings.ToLower(strings.TrimSpace(m[1])) != primeiro {
+			return ""
+		}
+	}
+	return primeiro
+}
+
+// validarOciosidadeProdutor verifica de forma unificada (B6) se as observações de estado e filhos
+// pertencem ao MESMO agente, MESMO pane e MESMA sessão (quando informados), sem erro e sem filhos ativos.
+func validarOciosidadeProdutor(est EstadoAgenteHerdr, filhos FilhosAgenteHerdr, agenteEsperado, paneEsperado, sessaoEsperada string) (bool, string) {
+	if est.Sinal == "erro" || est.Estado == "erro" {
+		return false, "estado_com_erro"
+	}
+	if est.Estado != "done" && est.Estado != "idle" && est.Estado != "sumiu" {
+		return false, "agente_nao_ocioso"
+	}
+	if filhos.Sinal == "erro" || (filhos.Sinal != "" && filhos.Sinal != "sem_filhos") {
+		return false, "filhos_sinal_invalido"
+	}
+	if len(filhos.Filhos) > 0 {
+		return false, "agente_com_filhos_ativos"
+	}
+	if agenteEsperado != "" {
+		if est.Agente != "" && est.Agente != agenteEsperado {
+			return false, "estado_agente_divergente"
+		}
+		if filhos.Agente != "" && filhos.Agente != agenteEsperado {
+			return false, "filhos_agente_divergente"
+		}
+	}
+	if est.Pane != "" && filhos.Pane != "" && est.Pane != filhos.Pane {
+		return false, "filhos_pane_divergente"
+	}
+	if paneEsperado != "" {
+		if est.Pane != "" && est.Pane != paneEsperado {
+			return false, "estado_pane_divergente"
+		}
+		if filhos.Pane != "" && filhos.Pane != paneEsperado {
+			return false, "filhos_pane_divergente"
+		}
+	}
+	if sessaoEsperada != "" && est.Sessao != "" && est.Sessao != sessaoEsperada {
+		return false, "sessao_divergente"
+	}
+	return true, ""
 }
 
 // ExecForja consulta PR/MR e retira Draft via gh/glab por caminho absoluto (B7).
