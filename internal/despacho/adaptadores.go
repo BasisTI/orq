@@ -849,8 +849,16 @@ func validarOciosidadeProdutor(est EstadoAgenteHerdr, filhos FilhosAgenteHerdr, 
 			return false, "filhos_pane_divergente"
 		}
 	}
-	if sessaoEsperada != "" && est.Sessao != "" && est.Sessao != sessaoEsperada {
-		return false, "sessao_divergente"
+	// B6 (R5): com sessão vinculada à tentativa produtora, a observação precisa repeti-la. Sessão
+	// diferente ou ausente não comprova o término da original (só "sumiu" sem sessão relatada
+	// comprova que o agente da tentativa encerrou).
+	if sessaoEsperada != "" {
+		if est.Sessao != "" && est.Sessao != sessaoEsperada {
+			return false, "sessao_divergente"
+		}
+		if est.Sessao == "" && est.Estado != "sumiu" {
+			return false, "sessao_nao_confirmada"
+		}
 	}
 	return true, ""
 }

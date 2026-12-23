@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -204,7 +205,7 @@ func (a *App) despachoExecutarCmd() *cobra.Command {
 	var herdrWorkers, codexHooks string
 	var ttl time.Duration
 	var exigePrevia, previaAprovada bool
-	var argsAgente []string
+	var argsAgente, itensAplicadosExec []string
 
 	cmd := &cobra.Command{
 		Use:   "executar <ref>",
@@ -232,6 +233,10 @@ func (a *App) despachoExecutarCmd() *cobra.Command {
 			var cicloPtr *int
 			if cmd.Flags().Changed("ciclo") {
 				cicloPtr = &ciclo
+			}
+			itensSel, err := parseItensAplicados(itensAplicadosExec)
+			if err != nil {
+				return err
 			}
 			ad := a.resolverAdaptadoresDespacho(herdrWorkers, "", "", codexHooks)
 			res, err := despacho.ExecutarDespacho(ctx, st, coord, ad, despacho.OpcoesExecutar{
@@ -267,6 +272,7 @@ func (a *App) despachoExecutarCmd() *cobra.Command {
 				FamiliaObservada: familiaObs,
 				ExigePrevia:      exigePrevia,
 				PreviaAprovada:   previaAprovada,
+				ItensAplicados:   itensSel,
 			})
 			if err != nil {
 				return err
@@ -309,6 +315,7 @@ func (a *App) despachoExecutarCmd() *cobra.Command {
 	cmd.Flags().StringVar(&codexHooks, "codex-hooks", "", "caminho absoluto de codex-confiar-hooks.sh")
 	cmd.Flags().BoolVar(&exigePrevia, "exige-previa", false, "indica que a US exige etapa prévia consolidada")
 	cmd.Flags().BoolVar(&previaAprovada, "previa-aprovada", false, "indica que a etapa prévia foi consolidada")
+	cmd.Flags().StringArrayVar(&itensAplicadosExec, "item-aplicado", nil, "item de lote aplicado por este envio como codigo:versao ou pendencia/codigo:versao (repetível; S4)")
 	return cmd
 }
 
@@ -320,7 +327,7 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 	var agenteProd, paneProd, modeloProd, esforcoProd, familiaProd, titular string
 	var configOrq, repoDir, worktreeDir, branch, base, workspace, glabDirSuc, pacoteSuc, promptSuc string
 	var herdrWorkers, seletor, validador, codexHooks, achadosArquivo string
-	var execModelos, execFamilias, cotasEsgotadas, indisponiveis, achadosItens []string
+	var execModelos, execFamilias, cotasEsgotadas, indisponiveis, achadosItens, itensAplicadosTr []string
 	var ttl time.Duration
 
 	cmd := &cobra.Command{
@@ -401,6 +408,10 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 				}
 				achLista = append(achLista, it)
 			}
+			itensSelTr, err := parseItensAplicados(itensAplicadosTr)
+			if err != nil {
+				return err
+			}
 			var resIDPtr, resGenPtr *int64
 			if resID > 0 {
 				resIDPtr = &resID
@@ -433,6 +444,7 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 				CausaRetorno:            causaRetorno,
 				AchadosLista:            achLista,
 				AnaliseIndependente:     analiseIndep,
+				ItensAplicados:          itensSelTr,
 				TitularExecucao:         titular,
 				ConfigOrquestrador:      configOrq,
 				RepoDir:                 repoDir,
@@ -488,6 +500,7 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 	cmd.Flags().StringVar(&achadosStr, "achados", "", "contagem explícita de achados (bloqueante=N,serio=N,menor=N ou 0)")
 	cmd.Flags().StringVar(&achadosArquivo, "achados-arquivo", "", "arquivo JSON com lista estruturada de achados por PR/classe (S4)")
 	cmd.Flags().StringArrayVar(&achadosItens, "achado-item", nil, "achado estruturado em JSON por PR/classe (repetível)")
+	cmd.Flags().StringArrayVar(&itensAplicadosTr, "item-aplicado", nil, "item de lote aplicado pelo envio ao sucessor como codigo:versao ou pendencia/codigo:versao (repetível; S4)")
 	cmd.Flags().StringVar(&analiseIndep, "analise-independente", "", "resultado comprovado da análise independente (causa, efeito e controles) para 1ª troca técnica (S4)")
 	cmd.Flags().StringVar(&causaRetorno, "causa-retorno", "", "causa de retorno controlada")
 	cmd.Flags().StringVar(&titular, "titular", "", "identificador do titular da execução")
@@ -514,4 +527,31 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 	cmd.Flags().StringVar(&validador, "validador-relatorio", "", "caminho absoluto de validar-relatorio.py")
 	cmd.Flags().StringVar(&codexHooks, "codex-hooks", "", "caminho absoluto de codex-confiar-hooks.sh")
 	return cmd
+}
+
+// parseItensAplicados lê a seleção explícita de itens de lote (S4): "codigo:versao" ou
+// "pendencia/codigo:versao". A seleção nunca é inferida do texto do prompt.
+func parseItensAplicados(brutos []string) ([]central.ItemAplicadoLote, error) {
+	var out []central.ItemAplicadoLote
+	for _, b := range brutos {
+		b = strings.TrimSpace(b)
+		i := strings.LastIndex(b, ":")
+		if i <= 0 || i == len(b)-1 {
+			return nil, usoErr("--item-aplicado %q inválido: use codigo:versao", b)
+		}
+		v, err := strconv.Atoi(b[i+1:])
+		if err != nil || v < 1 {
+			return nil, usoErr("--item-aplicado %q com versão inválida", b)
+		}
+		it := central.ItemAplicadoLote{Codigo: b[:i], Versao: v}
+		if j := strings.Index(it.Codigo, "/"); j > 0 {
+			n, err := strconv.Atoi(it.Codigo[:j])
+			if err != nil || n < 1 {
+				return nil, usoErr("--item-aplicado %q com pendência inválida", b)
+			}
+			it.PendenciaNumero, it.Codigo = n, it.Codigo[j+1:]
+		}
+		out = append(out, it)
+	}
+	return out, nil
 }

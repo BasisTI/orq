@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -208,6 +209,18 @@ type PedidoEnvioDespacho struct {
 	AgenteNome      string `json:"agente_nome"`
 	SessaoID        string `json:"sessao_id,omitempty"`
 	SHA             string `json:"sha,omitempty"`
+	// ItensAplicados é o subconjunto explícito de itens de lote que este envio aplica, cada um com a
+	// versão exata da resposta (S4). Só eles são consumidos após a confirmação; sem seleção explícita
+	// nenhum item é consumido (a seleção nunca é inferida do texto do prompt).
+	ItensAplicados []ItemAplicadoLote `json:"itens_aplicados,omitempty"`
+}
+
+// ItemAplicadoLote identifica um item de lote de pendência aplicado por um efeito, com a versão
+// imutável da resposta escolhida. PendenciaNumero é opcional quando o código é único no escopo.
+type ItemAplicadoLote struct {
+	Codigo          string `json:"codigo"`
+	Versao          int    `json:"versao"`
+	PendenciaNumero int    `json:"pendencia_numero,omitempty"`
 }
 
 // ResultadoEnvioDespacho entrega o TokenEnvio exclusivamente ao titular vencedor da reivindicação.
@@ -1507,6 +1520,13 @@ func (s *Store) ReivindicarEnvioDespacho(ctx context.Context, coord *Coordenador
 				return err
 			}
 		}
+		// S4 (R5): reduz o conjunto autorizado ao subconjunto explicitamente selecionado, conferindo
+		// código e versão antes de qualquer transmissão. Item fora do escopo ou com versão diferente
+		// recusa o envio; sem seleção, o envio não consome nenhum item.
+		itensAutJSON, err = selecionarItensAplicados(itensAutJSON, p.ItensAplicados)
+		if err != nil {
+			return err
+		}
 		agora := s.agora()
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE despacho_execucao
@@ -1638,6 +1658,12 @@ func (s *Store) ConfirmarEnvioDespacho(ctx context.Context, coord *Coordenador, 
 			"id":        d.ID,
 			"resultado": resTipo,
 			"estado":    novoEstado,
+		}
+		if novoEstado == DespachoEnviado && d.EvidenciaEntrega != nil && strings.HasPrefix(strings.TrimSpace(*d.EvidenciaEntrega), "[") {
+			var aplicados []itemAutorizadoLote
+			if json.Unmarshal([]byte(*d.EvidenciaEntrega), &aplicados) == nil {
+				det["itens_aplicados"] = aplicados
+			}
 		}
 		if strings.TrimSpace(p.Motivo) != "" {
 			det["motivo"] = strings.TrimSpace(p.Motivo)
@@ -1988,6 +2014,22 @@ func (s *Store) IniciarTransicao(ctx context.Context, coord *Coordenador, ref re
 					fmt.Sprintf("geração informada %d diverge da geração %d da reserva produtora %d", *p.ReservaProdutoraGeracao, rProd.Geracao, rProd.ID), "")
 			}
 		}
+		// B5 (R5): a identidade declarada do produtor é conferida contra o vínculo comprovado da tentativa
+		// (despacho_controle da reserva produtora) ANTES de qualquer escrita e em todos os caminhos:
+		// primeira PR, segunda PR da rodada e replay pela chave idempotente. O hash da transição não
+		// cobre o modelo; sem esta conferência o replay aceitaria um produtor divergente.
+		if p.RegistrarRevisao != nil && p.ReservaProdutoraID != nil && *p.ReservaProdutoraID > 0 && s.ultima >= 24 {
+			dcProd, errDC := lerControleDespachoTx(ctx, tx, *p.ReservaProdutoraID)
+			if errDC != nil && !semLinha(errDC) {
+				return errDC
+			}
+			if errDC == nil && dcProd.Conferido && !dcProd.Divergencia {
+				if _, _, _, errID := validarIdentidadeEfetivaControle(dcProd, p.RegistrarRevisao.Modelo, p.RegistrarRevisao.Esforco, p.RegistrarRevisao.Familia,
+					fmt.Sprintf("na revisão (%s) da tentativa vinculada à reserva %d", p.RegistrarRevisao.Resultado, dcProd.ReservaID), false); errID != nil {
+					return errID
+				}
+			}
+		}
 		chave := strings.TrimSpace(p.ChaveIdempotente)
 		if chave == "" {
 			chave = ChaveTransicaoExecucao(alvo.ondaID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, origem, prURL, sha, p.VersaoEntrega)
@@ -2006,6 +2048,24 @@ func (s *Store) IniciarTransicao(ctx context.Context, coord *Coordenador, ref re
 		}
 		if !semLinha(errEx) {
 			return errEx
+		}
+		// B5 (R5): uma PR só tem um SHA elegível por versão de entrega. Novo head na mesma versão é
+		// recusado antes de gravar revisão, transição ou liberar a reserva; exige nova versão da entrega.
+		if origem == "revisao" {
+			var shaAnterior string
+			errSHA := tx.QueryRowContext(ctx, `
+				SELECT sha FROM transicao_execucao
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ? AND origem_etapa = 'revisao'
+				  AND pr_url = ? AND versao_entrega = ? AND sha <> ?
+				ORDER BY id ASC LIMIT 1`, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, prURL, p.VersaoEntrega, sha).Scan(&shaAnterior)
+			if errSHA == nil {
+				return conflito("sha_divergente_mesma_versao",
+					fmt.Sprintf("PR %s já tem parecer na versão %d da rodada %d para o SHA %s; o SHA %s exige nova versão da entrega", prURL, p.VersaoEntrega, p.Rodada, shaAnterior, sha),
+					"registre a nova entrega com versão maior antes do parecer do novo SHA")
+			}
+			if !semLinha(errSHA) {
+				return errSHA
+			}
 		}
 
 		// 2. Se for origem=revisao com RegistrarRevisao, persiste revisão atomicamente ENQUANTO a reserva está vigente!
@@ -2115,7 +2175,7 @@ func (s *Store) IniciarTransicao(ctx context.Context, coord *Coordenador, ref re
 			RETURNING id`,
 			chave, hash, alvo.ondaID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada,
 			origem, strings.TrimSpace(p.DestinoEtapa), prURL, sha, p.VersaoEntrega, papelProd,
-			p.ReservaProdutoraID, p.ReservaProdutoraGeracao, strings.ToLower(strings.TrimSpace(p.Veredito)), nullSeVazio(p.AchadosJSON),
+			p.ReservaProdutoraID, p.ReservaProdutoraGeracao, strings.ToLower(strings.TrimSpace(p.Veredito)), nullSeVazio(achadosComProcedencia(p.AchadosJSON, p.RegistrarRevisao)),
 			nullSeVazio(p.RelatorioCaminho), nullSeVazio(p.RelatorioHash), dispEm, revID,
 			dono, maqID, titular, TransicaoEmAndamento, agora, agora,
 		).Scan(&novoID)
@@ -2474,12 +2534,36 @@ func (s *Store) validarAutoridadeEfeito(ctx context.Context, tx *tx, coord *Coor
 		"informe despacho_id, onda_id ou US na reivindicação do efeito")
 }
 
+// achadosComProcedencia acrescenta ao achados_json da transição de revisão a causa de retorno
+// declarada para aquela PR (S3), para que o resumo multi-PR derive a procedência do conjunto validado
+// sem depender da linha que a primeira PR gravou em revisao_rodada.
+func achadosComProcedencia(achJSON string, rev *NovaRevisao) string {
+	if rev == nil || rev.CausaRetorno == nil || strings.TrimSpace(*rev.CausaRetorno) == "" {
+		return achJSON
+	}
+	m := map[string]any{}
+	if strings.TrimSpace(achJSON) != "" {
+		if err := json.Unmarshal([]byte(achJSON), &m); err != nil {
+			return achJSON
+		}
+	}
+	m["causa_retorno"] = strings.TrimSpace(*rev.CausaRetorno)
+	b, err := json.Marshal(m)
+	if err != nil {
+		return achJSON
+	}
+	return string(b)
+}
+
 // consolidarRevisaoRodadaMultiPR reduz de forma independente da ordem (AB == BA) os resultados e achados
 // de todas as PRs distintas registradas em transicao_execucao para a mesma (US, ciclo, rodada), atualizando
-// o resumo em revisao_rodada sem duplicar contagens nem aprovar rodada com bloqueante (S3).
+// o resumo em revisao_rodada sem duplicar contagens nem aprovar rodada com bloqueante (S3). A procedência
+// (SHA e causa) vem da PR decisiva do conjunto — maior severidade de veredito, depois mais bloqueantes e
+// sérios, depois a menor URL —, nunca da primeira linha gravada; o detalhe de cada PR segue em
+// transicao_execucao.
 func (s *Store) consolidarRevisaoRodadaMultiPR(ctx context.Context, tx *tx, alvo usAlvo, ciclo, rodada int, agora string) error {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, pr_url, versao_entrega, veredito, achados_json
+		SELECT id, pr_url, sha, versao_entrega, veredito, achados_json
 		FROM transicao_execucao
 		WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ? AND origem_etapa = 'revisao'
 		ORDER BY id ASC`, alvo.Projeto, alvo.Ref, ciclo, rodada)
@@ -2490,23 +2574,26 @@ func (s *Store) consolidarRevisaoRodadaMultiPR(ctx context.Context, tx *tx, alvo
 
 	type itemPR struct {
 		id      int64
+		pr      string
+		sha     string
 		versao  int
 		vered   string
 		achJSON string
+		b, sr   int
+		causa   string
 	}
 	porPR := map[string]itemPR{}
 	for rows.Next() {
 		var it itemPR
-		var pr string
 		var ach sql.NullString
-		if err := rows.Scan(&it.id, &pr, &it.versao, &it.vered, &ach); err != nil {
+		if err := rows.Scan(&it.id, &it.pr, &it.sha, &it.versao, &it.vered, &ach); err != nil {
 			return err
 		}
 		if ach.Valid {
 			it.achJSON = ach.String
 		}
-		if prev, ok := porPR[pr]; !ok || it.versao > prev.versao || (it.versao == prev.versao && it.id > prev.id) {
-			porPR[pr] = it
+		if prev, ok := porPR[it.pr]; !ok || it.versao > prev.versao || (it.versao == prev.versao && it.id > prev.id) {
+			porPR[it.pr] = it
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -2525,31 +2612,38 @@ func (s *Store) consolidarRevisaoRodadaMultiPR(ctx context.Context, tx *tx, alvo
 	resAgg := "aprovada"
 	var totalB, totalS, totalM int
 	informados := false
+	itens := make([]itemPR, 0, len(porPR))
 	for _, it := range porPR {
 		v := strings.ToLower(strings.TrimSpace(it.vered))
+		it.vered = v
 		if prio[v] > prio[resAgg] {
 			resAgg = v
 		}
 		if it.achJSON != "" {
 			var parsed struct {
-				Contagem   *AchadosRevisao `json:"contagem"`
-				Bloqueante *int            `json:"bloqueante"`
-				Serio      *int            `json:"serio"`
-				Menor      *int            `json:"menor"`
+				Contagem     *AchadosRevisao `json:"contagem"`
+				Bloqueante   *int            `json:"bloqueante"`
+				Serio        *int            `json:"serio"`
+				Menor        *int            `json:"menor"`
+				CausaRetorno string          `json:"causa_retorno"`
 			}
 			if json.Unmarshal([]byte(it.achJSON), &parsed) == nil {
+				it.causa = strings.TrimSpace(parsed.CausaRetorno)
 				if parsed.Contagem != nil {
 					informados = true
 					totalB += parsed.Contagem.Bloqueante
 					totalS += parsed.Contagem.Serio
 					totalM += parsed.Contagem.Menor
+					it.b, it.sr = parsed.Contagem.Bloqueante, parsed.Contagem.Serio
 				} else if parsed.Bloqueante != nil || parsed.Serio != nil || parsed.Menor != nil {
 					informados = true
 					if parsed.Bloqueante != nil {
 						totalB += *parsed.Bloqueante
+						it.b = *parsed.Bloqueante
 					}
 					if parsed.Serio != nil {
 						totalS += *parsed.Serio
+						it.sr = *parsed.Serio
 					}
 					if parsed.Menor != nil {
 						totalM += *parsed.Menor
@@ -2557,9 +2651,28 @@ func (s *Store) consolidarRevisaoRodadaMultiPR(ctx context.Context, tx *tx, alvo
 				}
 			}
 		}
+		itens = append(itens, it)
 	}
 	if (totalB > 0 || totalS > 0) && resAgg == "aprovada" {
 		resAgg = "devolvida"
+	}
+	sort.Slice(itens, func(i, j int) bool {
+		a, b := itens[i], itens[j]
+		if prio[a.vered] != prio[b.vered] {
+			return prio[a.vered] > prio[b.vered]
+		}
+		if a.b != b.b {
+			return a.b > b.b
+		}
+		if a.sr != b.sr {
+			return a.sr > b.sr
+		}
+		return a.pr < b.pr
+	})
+	decisiva := itens[0]
+	var causaAgg any
+	if resAgg != "aprovada" && decisiva.causa != "" {
+		causaAgg = decisiva.causa
 	}
 	if s.ultima >= 24 {
 		if _, err := tx.ExecContext(ctx, `SELECT set_config('orq.escritor_revisao_2e', 'on', true)`); err != nil {
@@ -2568,9 +2681,9 @@ func (s *Store) consolidarRevisaoRodadaMultiPR(ctx context.Context, tx *tx, alvo
 	}
 	_, err = tx.ExecContext(ctx, `
 		UPDATE revisao_rodada
-		SET resultado = ?, achados_informados = ?, achados_bloqueante = ?, achados_serio = ?, achados_menor = ?, atualizada_em = ?
+		SET resultado = ?, sha = ?, causa_retorno = ?, achados_informados = ?, achados_bloqueante = ?, achados_serio = ?, achados_menor = ?, atualizada_em = ?
 		WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ?`,
-		resAgg, informados, totalB, totalS, totalM, agora,
+		resAgg, decisiva.sha, causaAgg, informados, totalB, totalS, totalM, agora,
 		alvo.Projeto, alvo.Ref, ciclo, rodada)
 	return err
 }

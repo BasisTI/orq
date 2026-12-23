@@ -55,6 +55,8 @@ type OpcoesExecutar struct {
 	FamiliaObservada  string
 	ExigePrevia       bool
 	PreviaAprovada    bool
+	// ItensAplicados é a seleção explícita (código e versão) dos itens de lote que este envio aplica (S4).
+	ItensAplicados []central.ItemAplicadoLote
 }
 
 // ResultadoExecucao resume o desfecho verificável de `orq despacho executar`.
@@ -601,33 +603,43 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	if estAg.Estado == "working" || estAg.Estado == "blocked" {
 		return res, erroConflito("agente_ocupado", fmt.Sprintf("agente %q está %s antes do envio", agenteNome, estAg.Estado), "")
 	}
-	// B3: se o agente já existia no snapshot ou em execução anterior, pane e sessão NÃO podem ter mudado silenciosamente!
-	if paneSnapshot != "" && estAg.Pane != "" && estAg.Pane != paneSnapshot {
-		mot := fmt.Sprintf("pane do agente %q mudou de %q para %q antes do envio", agenteNome, paneSnapshot, estAg.Pane)
+	// B3 (R5): a recusa por identidade divergente NUNCA grava o pane ou a sessão observados como vínculo
+	// da tentativa. Só o motivo (evidência) é persistido; o vínculo autorizado (ex.PaneID/ex.SessaoID)
+	// permanece como referência da próxima chamada, de modo que a divergente seja recusada de novo até
+	// uma reconciliação ou sucessão explícita (nova tentativa).
+	recusarIdentidade := func(codigo, mot, rec string) (ResultadoExecucao, error) {
 		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
 			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
 			EtapaAtual: "conferencia_identidade", Estado: central.DespachoFalhaParcial,
-			PaneID: &estAg.Pane, AgenteNome: &agenteNome, MotivoErro: &mot,
+			MotivoErro: &mot,
 		})
-		return res, erroConflito("pane_divergente", mot, "reconcilie o pane real antes de enviar")
+		return res, erroConflito(codigo, mot, rec)
 	}
-	if sessaoSnapshot != "" && estAg.Sessao != "" && estAg.Sessao != sessaoSnapshot {
-		mot := fmt.Sprintf("sessão do agente %q no pane %q mudou de %q para %q antes do envio", agenteNome, paneSnapshot, sessaoSnapshot, estAg.Sessao)
-		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
-			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
-			EtapaAtual: "conferencia_identidade", Estado: central.DespachoFalhaParcial,
-			PaneID: &paneSnapshot, AgenteNome: &agenteNome, SessaoID: &estAg.Sessao, MotivoErro: &mot,
-		})
-		return res, erroConflito("sessao_alterada", mot, "reconcilie a troca de sessão antes de enviar")
+	if ex.PaneID != nil && *ex.PaneID != "" && estAg.Pane != "" && estAg.Pane != *ex.PaneID {
+		return recusarIdentidade("pane_divergente",
+			fmt.Sprintf("pane do agente %q mudou de %q (vínculo da tentativa) para %q na retomada", agenteNome, *ex.PaneID, estAg.Pane),
+			"reconcilie o pane real ou abra nova tentativa antes de enviar")
+	}
+	if paneSnapshot != "" && estAg.Pane != "" && estAg.Pane != paneSnapshot {
+		return recusarIdentidade("pane_divergente",
+			fmt.Sprintf("pane do agente %q mudou de %q para %q antes do envio", agenteNome, paneSnapshot, estAg.Pane),
+			"reconcilie o pane real antes de enviar")
 	}
 	if ex.SessaoID != nil && *ex.SessaoID != "" && estAg.Sessao != "" && estAg.Sessao != *ex.SessaoID {
-		mot := fmt.Sprintf("sessão do agente %q mudou de %q para %q na retomada", agenteNome, *ex.SessaoID, estAg.Sessao)
-		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
-			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
-			EtapaAtual: "conferencia_identidade", Estado: central.DespachoFalhaParcial,
-			PaneID: &paneID, AgenteNome: &agenteNome, SessaoID: &estAg.Sessao, MotivoErro: &mot,
-		})
-		return res, erroConflito("sessao_alterada", mot, "reconcilie a troca de sessão antes de enviar")
+		return recusarIdentidade("sessao_alterada",
+			fmt.Sprintf("sessão do agente %q mudou de %q para %q na retomada", agenteNome, *ex.SessaoID, estAg.Sessao),
+			"reconcilie a troca de sessão ou abra nova tentativa antes de enviar")
+	}
+	if sessaoSnapshot != "" && estAg.Sessao != "" && estAg.Sessao != sessaoSnapshot {
+		return recusarIdentidade("sessao_alterada",
+			fmt.Sprintf("sessão do agente %q no pane %q mudou de %q para %q antes do envio", agenteNome, paneSnapshot, sessaoSnapshot, estAg.Sessao),
+			"reconcilie a troca de sessão antes de enviar")
+	}
+	// B3 (R5): com vínculo de sessão gravado, a observação de estado precisa repeti-lo (ausência não comprova).
+	if ex.SessaoID != nil && *ex.SessaoID != "" && strings.TrimSpace(estAg.Sessao) == "" {
+		return recusarIdentidade("sessao_nao_confirmada",
+			fmt.Sprintf("sessão do agente %q não foi observada na retomada (vínculo %q)", agenteNome, *ex.SessaoID),
+			"confira a sessão do agente antes de enviar")
 	}
 	if estAg.Pane != "" {
 		paneID = estAg.Pane
@@ -733,6 +745,24 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		return res, erroConflito("sessao_ausente", mot, "confira a sessão do agente antes de enviar")
 	}
 
+	// S1 (R5): reconfere o checkout imediatamente antes de reivindicar o envio. A conferência da etapa de
+	// worktree acontece antes das leituras do pane; uma troca de HEAD intercalada nessas leituras precisa
+	// impedir o envio sem tocar no trabalho local.
+	if opts.SHA != "" && strings.TrimSpace(opts.WorktreeDir) != "" && ad.Git != nil {
+		headEnvio, _, herr := ad.Git.HeadAtual(ctx, opts.WorktreeDir)
+		if herr != nil || !strings.EqualFold(strings.TrimSpace(headEnvio), opts.SHA) {
+			mot := fmt.Sprintf("HEAD local do worktree (%s) diverge do SHA alvo (%s) no envio", strings.TrimSpace(headEnvio), opts.SHA)
+			if herr != nil {
+				mot = fmt.Sprintf("não foi possível reconferir HEAD local do worktree no envio: %v", herr)
+			}
+			_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+				ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+				EtapaAtual: "conferencia_checkout", Estado: central.DespachoFalhaParcial, MotivoErro: &mot,
+			})
+			return res, erroConflito("sha_local_divergente", mot, "alinhe o worktree ao SHA alvo sem destruir trabalho local")
+		}
+	}
+
 	// S1: revalida a integridade imutável do arquivo de pacote imediatamente antes de reivindicar envio!
 	if strings.TrimSpace(opts.PacoteCaminho) != "" && pacoteHash != "" {
 		bAtual, rerr := os.ReadFile(opts.PacoteCaminho)
@@ -779,6 +809,7 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		AgenteNome:      agenteNome,
 		SessaoID:        sessaoID,
 		SHA:             opts.SHA,
+		ItensAplicados:  opts.ItensAplicados,
 	})
 	if rerr != nil {
 		return res, rerr

@@ -50,7 +50,8 @@ type OpcoesTransicao struct {
 	AchadosContagem         *central.AchadosRevisao
 	CausaRetorno            string
 	AchadosLista            []AchadoEstruturado
-	AnaliseIndependente     string // S4: análise independente comprovada (causa, efeito e controles) para 1ª troca técnica
+	AnaliseIndependente     string                     // S4: análise independente comprovada (causa, efeito e controles) para 1ª troca técnica
+	ItensAplicados          []central.ItemAplicadoLote // S4: itens de lote (código e versão) que o envio ao sucessor aplica
 	TitularExecucao         string
 	// Opções para despacho do sucessor (revisão independente ou correção r+1)
 	ConfigOrquestrador      string
@@ -365,18 +366,38 @@ func ExecutarTransicao(ctx context.Context, st api.Central, coord *central.Coord
 
 	// 6. B6: Libera a reserva produtora SOMENTE com prova fresca, bem-sucedida e do MESMO agente/pane via Herdr!
 	if !opts.ManterReservaProdutora && !tr.ReservaLiberada && opts.ReservaProdutoraID != nil && *opts.ReservaProdutoraID > 0 {
-		if ad.Herdr != nil && strings.TrimSpace(opts.AgenteProdutor) != "" {
-			est, eerr := ad.Herdr.EstadoAgente(ctx, opts.AgenteProdutor)
-			filhos, ferr := ad.Herdr.FilhosAgente(ctx, opts.AgenteProdutor)
+		// B6 (R5): a ociosidade só vale para a sessão vinculada à tentativa produtora. Recupera o vínculo
+		// (agente, pane e sessão) do despacho_execucao da reserva produtora e exige que a observação o repita.
+		vinc, vincErr := vinculoProdutor(ctx, st, coord, opts.US, origem, opts.Rodada, *opts.ReservaProdutoraID)
+		agenteProd := strings.TrimSpace(opts.AgenteProdutor)
+		paneProd := strings.TrimSpace(opts.PaneProdutor)
+		vinculoOK := vincErr == nil
+		if vinculoOK && vinc.encontrado {
+			if vinc.agente != "" {
+				if agenteProd != "" && agenteProd != vinc.agente {
+					vinculoOK = false
+				}
+				agenteProd = vinc.agente
+			}
+			if vinc.pane != "" {
+				if paneProd != "" && paneProd != vinc.pane {
+					vinculoOK = false
+				}
+				paneProd = vinc.pane
+			}
+		}
+		if vinculoOK && ad.Herdr != nil && agenteProd != "" {
+			est, eerr := ad.Herdr.EstadoAgente(ctx, agenteProd)
+			filhos, ferr := ad.Herdr.FilhosAgente(ctx, agenteProd)
 			ocioso := false
 			if eerr == nil && ferr == nil {
-				ocioso, _ = validarOciosidadeProdutor(est, filhos, opts.AgenteProdutor, opts.PaneProdutor, "")
+				ocioso, _ = validarOciosidadeProdutor(est, filhos, agenteProd, paneProd, vinc.sessao)
 			}
 			if ocioso {
 				var paneVerif *central.PaneVerificado
 				paneAlvo := est.Pane
 				if paneAlvo == "" {
-					paneAlvo = opts.PaneProdutor
+					paneAlvo = paneProd
 				}
 				if paneAlvo != "" {
 					paneVerif = &central.PaneVerificado{
@@ -430,6 +451,40 @@ func ExecutarTransicao(ctx context.Context, st api.Central, coord *central.Coord
 
 	// --- Caminho B: Resultado da Revisão -> Aprovação / Correção / Recorrência / Decisão ---
 	return conduzirPosRevisao(ctx, st, coord, ad, opts, tr, out, &prForja, prCanon, shaAlvo, veredito, achCont, titular)
+}
+
+type vinculoTentativaProdutora struct {
+	encontrado bool
+	agente     string
+	pane       string
+	sessao     string
+}
+
+// vinculoProdutor recupera o vínculo comprovado (agente, pane e sessão) da tentativa que produziu o
+// relatório, pelo despacho_execucao ligado à reserva produtora (B6). Sem despacho registrado (fluxo
+// legado), devolve encontrado=false e a liberação segue as observações informadas.
+func vinculoProdutor(ctx context.Context, st api.Central, coord *central.Coordenador, u refs.US, papel string, rodada int, reservaID int64) (vinculoTentativaProdutora, error) {
+	lista, err := st.ConsultarDespachoExecucao(ctx, coord, central.FiltroDespachoExecucao{US: &u, Rodada: rodada, Papel: papel})
+	if err != nil {
+		return vinculoTentativaProdutora{}, err
+	}
+	for _, d := range lista {
+		if d.ReservaID == nil || *d.ReservaID != reservaID {
+			continue
+		}
+		v := vinculoTentativaProdutora{encontrado: true}
+		if d.AgenteNome != nil {
+			v.agente = strings.TrimSpace(*d.AgenteNome)
+		}
+		if d.PaneID != nil {
+			v.pane = strings.TrimSpace(*d.PaneID)
+		}
+		if d.SessaoID != nil {
+			v.sessao = strings.TrimSpace(*d.SessaoID)
+		}
+		return v, nil
+	}
+	return vinculoTentativaProdutora{}, nil
 }
 
 // confirmarCIAtualNaForja reconsulta a forja imediatamente antes de um efeito (aprovação, projeção
@@ -695,6 +750,7 @@ func conduzirEntregaParaRevisao(ctx context.Context, st api.Central, coord *cent
 		ModeloObservado:   opts.ModeloObservadoSucessor,
 		RaizesLimpeza:     opts.RaizesLimpeza,
 		GlabConfigDir:     opts.GlabConfigDirSucessor,
+		ItensAplicados:    opts.ItensAplicados,
 	})
 	if derr != nil {
 		if eConflito(derr, central.CodigoCapacidadeEsgotada) || eConflito(derr, central.CodigoWorktreeOcupado) {
@@ -1027,6 +1083,7 @@ func conduzirPosRevisao(ctx context.Context, st api.Central, coord *central.Coor
 				ModeloObservado:   opts.ModeloObservadoSucessor,
 				RaizesLimpeza:     opts.RaizesLimpeza,
 				GlabConfigDir:     opts.GlabConfigDirSucessor,
+				ItensAplicados:    opts.ItensAplicados,
 			})
 			if derr == nil && sucRes.PromptEnviado {
 				out.Sucessor = &sucRes
@@ -1239,6 +1296,7 @@ func conduzirPrimeiraTrocaTecnica(ctx context.Context, st api.Central, coord *ce
 		ModeloObservado:   opts.ModeloObservadoSucessor,
 		RaizesLimpeza:     opts.RaizesLimpeza,
 		GlabConfigDir:     opts.GlabConfigDirSucessor,
+		ItensAplicados:    opts.ItensAplicados,
 	})
 	if derr != nil {
 		return out, derr

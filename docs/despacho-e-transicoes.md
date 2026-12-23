@@ -34,6 +34,15 @@ Este documento descreve os contratos de despacho recuperável (`orq despacho pla
 - **Aprovação, CI e merge humano em `main`:** exige parecer válido no SHA atual, zero Bloqueante/Sério aberto e CI verde (e Sonar OK quando aplicável) no mesmo SHA integral. Projeta `--aprovado <url>=<sha>` em `recursos.json` somente após confirmação da Central, tira Draft apenas quando autorizado e sem pré-condição pendente, e **sempre conclui em `aguardando_merge_humano` para `main`** (merge humano preservado por invariante).
 - **Recorrência técnica e decisões humanas (#145/#158):** respeita a decisão única da Central (`corrigir`, `corrigir_classe_com_matriz`, `redesenhar_tecnico`, `escalar_tecnico`, `decisao_humana`, `bloquear_impedimento`), sem contador paralelo.
 
+### Vínculo da tentativa em cada efeito
+
+- **Identidade no envio:** a recusa por sessão ou pane divergente (`sessao_alterada`, `pane_divergente`, `sessao_nao_confirmada`) grava só o motivo; o vínculo autorizado (`pane_id`, `sessao_id`) fica intacto e a sessão substituta continua recusada na retomada, até reconciliação ou nova tentativa.
+- **Checkout no envio:** o HEAD do worktree é reconferido imediatamente antes de `ReivindicarEnvioDespacho`, depois das leituras do pane; HEAD diferente do SHA alvo para em `falha_parcial` (`sha_local_divergente`) sem tocar no trabalho local.
+- **Ociosidade do produtor:** a liberação da vaga recupera agente, pane e sessão do `despacho_execucao` da reserva produtora e exige que estado e filhos repitam esse vínculo. Sessão diferente ou ausente retém a vaga (e, por ela, o sucessor).
+- **Produtor em todas as PRs e no replay:** `IniciarTransicao` confere modelo, esforço e família declarados contra a conferência da reserva produtora antes de qualquer escrita, inclusive quando a chave idempotente já existe e na 2ª PR da rodada. Um novo SHA da mesma PR na mesma versão é recusado (`sha_divergente_mesma_versao`) antes de gravar.
+- **Resumo multi-PR:** `revisao_rodada` recebe resultado, contagens, SHA e causa da PR decisiva (maior severidade do veredito, depois mais bloqueantes e sérios, depois a menor URL), igual em qualquer ordem. A causa declarada por PR fica em `achados_json.causa_retorno` da transição.
+- **Itens aplicados:** o envio declara o subconjunto de itens de lote que aplica (`--item-aplicado <codigo>:<versao>`, `PedidoEnvioDespacho.ItensAplicados`). A Store confere código e versão contra os itens respondidos e pendentes do escopo antes de transmitir e, após a confirmação, consome só esses (versão editada depois vira `divergencia_pos_consumo`). Sem seleção, nada é consumido. O `despacho.enviado` do diário guarda os itens aplicados.
+
 ## 4. Recuperação em caso de falha parcial ou efeito incerto
 
 1. **Falha parcial antes de `em_envio` (`falha_parcial`):** corrija a causa (ex.: Herdr indisponível, modelo divergente) e reexecute `orq despacho executar` com os mesmos parâmetros. Worktree, commits locais, pacote e `recursos.json` já criados são preservados.
