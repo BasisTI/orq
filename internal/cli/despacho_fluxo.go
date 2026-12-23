@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -77,6 +78,7 @@ func (a *App) resolverAdaptadoresDespacho(herdrWorkers, seletor, validador, code
 		Git:       despacho.ExecGit{Ferramentas: ferr, CodexHooksScript: codexHooks},
 		Seletor:   despacho.ExecSeletor{ScriptPath: seletor},
 		Validador: despacho.ExecValidadorRelatorio{ScriptPath: validador},
+		Forja:     despacho.ExecForja{Ferramentas: ferr},
 	}
 }
 
@@ -317,8 +319,8 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 	var origem, prURL, sha, relatorio, ondaNome, veredito, achadosStr, causaRetorno string
 	var agenteProd, paneProd, modeloProd, esforcoProd, familiaProd, titular string
 	var configOrq, repoDir, worktreeDir, branch, base, workspace, glabDirSuc, pacoteSuc, promptSuc string
-	var herdrWorkers, seletor, validador, codexHooks string
-	var execModelos, execFamilias, cotasEsgotadas, indisponiveis []string
+	var herdrWorkers, seletor, validador, codexHooks, achadosArquivo string
+	var execModelos, execFamilias, cotasEsgotadas, indisponiveis, achadosItens []string
 	var ttl time.Duration
 
 	cmd := &cobra.Command{
@@ -382,6 +384,23 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 					return err
 				}
 			}
+			var achLista []despacho.AchadoEstruturado
+			if strings.TrimSpace(achadosArquivo) != "" {
+				rawAch, rerr := os.ReadFile(achadosArquivo)
+				if rerr != nil {
+					return usoErr("não li --achados-arquivo %q: %v", achadosArquivo, rerr)
+				}
+				if uerr := json.Unmarshal(rawAch, &achLista); uerr != nil {
+					return usoErr("--achados-arquivo JSON inválido: %v", uerr)
+				}
+			}
+			for _, rawItem := range achadosItens {
+				var it despacho.AchadoEstruturado
+				if uerr := json.Unmarshal([]byte(rawItem), &it); uerr != nil {
+					return usoErr("--achado-item JSON inválido: %v", uerr)
+				}
+				achLista = append(achLista, it)
+			}
 			var resIDPtr, resGenPtr *int64
 			if resID > 0 {
 				resIDPtr = &resID
@@ -411,6 +430,7 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 				VereditoExplicito:       veredito,
 				AchadosContagem:         ach,
 				CausaRetorno:            causaRetorno,
+				AchadosLista:            achLista,
 				TitularExecucao:         titular,
 				ConfigOrquestrador:      configOrq,
 				RepoDir:                 repoDir,
@@ -463,6 +483,8 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 	cmd.Flags().StringVar(&familiaProd, "familia-produtor", "", "família efetiva do produtor")
 	cmd.Flags().StringVar(&veredito, "veredito", "", "veredito explícito (aprovada, devolvida, bloqueada, falhou)")
 	cmd.Flags().StringVar(&achadosStr, "achados", "", "contagem explícita de achados (bloqueante=N,serio=N,menor=N ou 0)")
+	cmd.Flags().StringVar(&achadosArquivo, "achados-arquivo", "", "arquivo JSON com lista estruturada de achados por PR/classe (S4)")
+	cmd.Flags().StringArrayVar(&achadosItens, "achado-item", nil, "achado estruturado em JSON por PR/classe (repetível)")
 	cmd.Flags().StringVar(&causaRetorno, "causa-retorno", "", "causa de retorno controlada")
 	cmd.Flags().StringVar(&titular, "titular", "", "identificador do titular da execução")
 	cmd.Flags().StringVar(&configOrq, "config-orquestrador", "", "caminho do orquestrador.toml")

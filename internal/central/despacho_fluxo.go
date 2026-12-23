@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -179,6 +180,7 @@ type AtualizacaoDespachoExecucao struct {
 	ID               int64   `json:"id"`
 	TitularExecucao  string  `json:"titular_execucao"`
 	ReservaGeracao   int64   `json:"reserva_geracao"`
+	EstadoEsperado   string  `json:"estado_esperado,omitempty"`
 	EtapaAtual       string  `json:"etapa_atual,omitempty"`
 	Estado           string  `json:"estado,omitempty"`
 	EfeitoPendente   *string `json:"efeito_pendente,omitempty"`
@@ -227,13 +229,16 @@ type PedidoConfirmacaoEnvioDespacho struct {
 
 // PedidoEfeitoDespacho reivindica ou conclui exclusividade de um efeito local (aba, recursos.json, etapa).
 type PedidoEfeitoDespacho struct {
-	Chave         string `json:"chave"`
-	Titular       string `json:"titular"`
-	DespachoID    *int64 `json:"despacho_id,omitempty"`
-	TTLSegundos   int    `json:"ttl_segundos,omitempty"`
-	Estado        string `json:"estado,omitempty"` // concluido | incerto
-	ResultadoJSON string `json:"resultado_json,omitempty"`
-	Reconciliar   bool   `json:"reconciliar,omitempty"`
+	Chave         string   `json:"chave"`
+	Titular       string   `json:"titular"`
+	DespachoID    *int64   `json:"despacho_id,omitempty"`
+	OndaID        int64    `json:"onda_id,omitempty"`
+	US            *refs.US `json:"us,omitempty"`
+	TTLSegundos   int      `json:"ttl_segundos,omitempty"`
+	Estado        string   `json:"estado,omitempty"` // concluido | incerto
+	ResultadoJSON string   `json:"resultado_json,omitempty"`
+	Reconciliar   bool     `json:"reconciliar,omitempty"`
+	Liberar       bool     `json:"liberar,omitempty"`
 }
 
 // EfeitoDespachoLock representa o estado persistido de um efeito local serializado.
@@ -828,6 +833,9 @@ func (s *Store) IniciarDespachoExecucao(ctx context.Context, coord *Coordenador,
 		}
 		ciclo := cicloUS
 		if p.Ciclo != nil && *p.Ciclo >= 1 {
+			if *p.Ciclo != cicloUS {
+				return conflito("ciclo_divergente", fmt.Sprintf("ciclo %d diverge do ciclo atual %d de %s", *p.Ciclo, cicloUS, alvo.Chave()), "use o ciclo atual da US")
+			}
 			ciclo = *p.Ciclo
 		}
 		escopoEfetivo := ondaAut
@@ -918,6 +926,40 @@ func (s *Store) IniciarDespachoExecucao(ctx context.Context, coord *Coordenador,
 		}
 		if r.VenceEm <= s.agora() {
 			return conflito(CodigoReservaExpirada, fmt.Sprintf("reserva %d venceu em %s", r.ID, r.VenceEm), "")
+		}
+		// B2: exige despacho_controle válido pertencente à reserva/US/papel/rodada quando informado,
+		// e valida vínculo da transição de origem quando informado.
+		if p.DespachoControleID != nil && *p.DespachoControleID > 0 {
+			var dcResID int64
+			var dcProj, dcPapel string
+			var dcRef, dcRodada int
+			errDC := tx.QueryRowContext(ctx, `SELECT reserva_id, projeto, ref, papel, rodada FROM despacho_controle WHERE id = ?`, *p.DespachoControleID).
+				Scan(&dcResID, &dcProj, &dcRef, &dcPapel, &dcRodada)
+			if errDC != nil {
+				if semLinha(errDC) {
+					return conflito("controle_despacho_ausente", fmt.Sprintf("despacho_controle %d não encontrado", *p.DespachoControleID), "")
+				}
+				return errDC
+			}
+			if dcResID != r.ID || dcProj != alvo.Projeto || dcRef != alvo.Ref || dcPapel != papel || dcRodada != p.Rodada {
+				return conflito("controle_despacho_divergente", "despacho_controle não corresponde à reserva, US, papel ou rodada", "")
+			}
+		}
+		if p.TransicaoOrigemID != nil && *p.TransicaoOrigemID > 0 {
+			var trOnda int64
+			var trProj string
+			var trRef, trCiclo int
+			errTr := tx.QueryRowContext(ctx, `SELECT onda_id, projeto, ref, ciclo FROM transicao_execucao WHERE id = ?`, *p.TransicaoOrigemID).
+				Scan(&trOnda, &trProj, &trRef, &trCiclo)
+			if errTr != nil {
+				if semLinha(errTr) {
+					return conflito("transicao_origem_ausente", fmt.Sprintf("transição de origem %d não encontrada", *p.TransicaoOrigemID), "")
+				}
+				return errTr
+			}
+			if trOnda != alvo.ondaID || trProj != alvo.Projeto || trRef != alvo.Ref || trCiclo != ciclo {
+				return conflito("transicao_origem_divergente", "transição de origem não pertence à mesma onda/US/ciclo", "")
+			}
 		}
 
 		// 4. Sucessão explícita (quando solicitada) antes de inserir nova tentativa ativa.
@@ -1044,20 +1086,9 @@ func (s *Store) ReivindicarEfeitoDespacho(ctx context.Context, coord *Coordenado
 	}
 	var out EfeitoDespachoLock
 	err := s.escrever(ctx, func(tx *tx) error {
-		if p.DespachoID != nil && *p.DespachoID > 0 {
-			var ondaID int64
-			if err := tx.QueryRowContext(ctx, `SELECT onda_id FROM despacho_execucao WHERE id = ?`, *p.DespachoID).Scan(&ondaID); err != nil {
-				if semLinha(err) {
-					return naoEncontrado("despacho não encontrado", "")
-				}
-				return err
-			}
-			if err := operarOnda(ctx, tx, ondaID); err != nil {
-				return err
-			}
-			if _, err := validarMaquinaDaOnda(ctx, tx, ondaID); err != nil {
-				return err
-			}
+		// B2: exige autoridade operacional em TODOS os caminhos (mesmo sem DespachoID).
+		if err := s.validarAutoridadeEfeito(ctx, tx, coord, p); err != nil {
+			return err
 		}
 		agora := s.Now().UTC()
 		agoraStr := agora.Format(time.RFC3339)
@@ -1168,12 +1199,31 @@ func (s *Store) ConcluirEfeitoDespacho(ctx context.Context, coord *Coordenador, 
 				if err := operarOnda(ctx, tx, ondaID); err != nil {
 					return err
 				}
+				if _, err := validarMaquinaDaOnda(ctx, tx, ondaID); err != nil {
+					return err
+				}
+			}
+		} else {
+			if err := s.validarAutoridadeEfeito(ctx, tx, coord, p); err != nil {
+				return err
 			}
 		}
 		if atualTitular != titular {
 			return conflito("titular_divergente", fmt.Sprintf("efeito %q pertence ao titular %q, não a %q", chave, atualTitular, titular), "")
 		}
 		agoraStr := s.agora()
+		if p.Liberar {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM despacho_efeito_lock WHERE chave = ?`, chave); err != nil {
+				return err
+			}
+			out = EfeitoDespachoLock{
+				Chave:        chave,
+				Titular:      titular,
+				Estado:       EfeitoConcluido,
+				AtualizadoEm: agoraStr,
+			}
+			return nil
+		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE despacho_efeito_lock
 			SET estado = ?, resultado_json = ?, atualizado_em = ?
@@ -1226,8 +1276,24 @@ func (s *Store) AtualizarDespachoExecucao(ctx context.Context, coord *Coordenado
 		if a.ReservaGeracao > 0 && d.ReservaGeracao != nil && *d.ReservaGeracao != a.ReservaGeracao {
 			return conflito(CodigoReservaFencing, fmt.Sprintf("geração %d diverge da vigente %d", a.ReservaGeracao, *d.ReservaGeracao), "")
 		}
-		if d.Estado == DespachoEnviado || d.Estado == DespachoConcluido || d.Estado == DespachoSuperado || d.Estado == DespachoCancelado {
-			return conflito("despacho_encerrado", fmt.Sprintf("despacho %d já está em %s", d.ID, d.Estado), "")
+		if d.Estado == DespachoEmEnvio || d.Estado == DespachoEntregaIncerta ||
+			d.Estado == DespachoEnviado || d.Estado == DespachoConcluido ||
+			d.Estado == DespachoSuperado || d.Estado == DespachoCancelado {
+			return conflito("despacho_encerrado", fmt.Sprintf("despacho %d está em %s e não aceita atualização genérica", d.ID, d.Estado), "")
+		}
+		if strings.TrimSpace(a.EstadoEsperado) != "" && d.Estado != strings.TrimSpace(a.EstadoEsperado) {
+			return conflito("estado_despacho_divergente", fmt.Sprintf("despacho %d está em %s, esperado %s", d.ID, d.Estado, a.EstadoEsperado), "")
+		}
+		// B2: valida reserva vigente ao avançar preparo.
+		if d.ReservaID != nil {
+			if r, rerr := reservaPorID(ctx, tx, *d.ReservaID); rerr == nil {
+				if r.Estado != ReservaAtiva {
+					return conflito(CodigoReservaEncerrada, fmt.Sprintf("reserva %d está %s", r.ID, r.Estado), "")
+				}
+				if r.VenceEm <= s.agora() {
+					return conflito(CodigoReservaExpirada, fmt.Sprintf("reserva %d venceu em %s", r.ID, r.VenceEm), "")
+				}
+			}
 		}
 		// Não permite saltar para em_envio/enviado por esta rota genérica (exige ReivindicarEnvioDespacho).
 		if a.Estado == DespachoEmEnvio || a.Estado == DespachoEnviado {
@@ -1334,8 +1400,24 @@ func (s *Store) ReivindicarEnvioDespacho(ctx context.Context, coord *Coordenador
 		if d.Estado == DespachoEnviado || d.Estado == DespachoConcluido {
 			return conflito("envio_ja_confirmado", fmt.Sprintf("despacho %d já foi enviado (%s)", d.ID, d.Estado), "")
 		}
-		if d.Estado != DespachoProntoParaEnvio && d.Estado != DespachoPreparando && d.Estado != DespachoReservado {
-			return conflito("despacho_nao_elegivel_envio", fmt.Sprintf("despacho %d está em %s", d.ID, d.Estado), "")
+		if d.Estado != DespachoProntoParaEnvio {
+			return conflito("despacho_nao_elegivel_envio", fmt.Sprintf("despacho %d está em %s; exige pronto_para_envio", d.ID, d.Estado), "")
+		}
+		// B1/B2: exige despacho_controle conferido vinculado antes de qualquer envio!
+		if d.DespachoControleID == nil {
+			return conflito("modelo_nao_conferido", "despacho sem controle de modelo vinculado; confira identidade e modelo antes de enviar", "")
+		}
+		// B3: verifica ausência de entrega superveniente para a mesma (US, ciclo, rodada, versão).
+		if d.Papel == "implementacao" {
+			var jaEntregue bool
+			if err := tx.QueryRowContext(ctx, `
+				SELECT EXISTS(SELECT 1 FROM entrega_rodada WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ? AND versao >= ?)`,
+				alvo.Projeto, alvo.Ref, d.Ciclo, d.Rodada, d.VersaoEntrega).Scan(&jaEntregue); err != nil {
+				return err
+			}
+			if jaEntregue {
+				return conflito("entrega_superveniente", "já existe entrega registrada para esta rodada; envio cancelado", "")
+			}
 		}
 		// Revalida SHA se o despacho está vinculado a um SHA.
 		if d.SHA != "" && strings.TrimSpace(p.SHA) != "" && !strings.EqualFold(d.SHA, strings.TrimSpace(p.SHA)) {
@@ -1695,9 +1777,12 @@ func (s *Store) PlanejarTransicao(ctx context.Context, coord *Coordenador, ref r
 		return PlanoTransicao{}, uso(fmt.Sprintf("origem_etapa %q inválida", p.OrigemEtapa), "use implementacao ou revisao")
 	}
 	prURL := strings.TrimSpace(p.PRURL)
+	if canon, cerr := canonicalizarURLPR(prURL); cerr == nil {
+		prURL = canon
+	}
 	sha := strings.ToLower(strings.TrimSpace(p.SHA))
-	if prURL == "" || len(sha) < 7 {
-		return PlanoTransicao{}, uso("pr_url e sha completo são obrigatórios", "")
+	if prURL == "" || !ehSHAIntegral(sha) {
+		return PlanoTransicao{}, uso("pr_url e sha integral (40 hex) são obrigatórios", "")
 	}
 	if p.VersaoEntrega < 1 {
 		p.VersaoEntrega = 1
@@ -1796,9 +1881,12 @@ func (s *Store) IniciarTransicao(ctx context.Context, coord *Coordenador, ref re
 		return ResultadoTransicao{}, uso(fmt.Sprintf("origem_etapa %q inválida", p.OrigemEtapa), "use implementacao ou revisao")
 	}
 	prURL := strings.TrimSpace(p.PRURL)
+	if canon, cerr := canonicalizarURLPR(prURL); cerr == nil {
+		prURL = canon
+	}
 	sha := strings.ToLower(strings.TrimSpace(p.SHA))
-	if prURL == "" || len(sha) < 7 {
-		return ResultadoTransicao{}, uso("pr_url e sha são obrigatórios", "")
+	if prURL == "" || !ehSHAIntegral(sha) {
+		return ResultadoTransicao{}, uso("pr_url e sha integral (40 hex) são obrigatórios", "")
 	}
 	titular := strings.TrimSpace(p.TitularExecucao)
 	if titular == "" {
@@ -1842,7 +1930,24 @@ func (s *Store) IniciarTransicao(ctx context.Context, coord *Coordenador, ref re
 		}
 		ciclo := cicloUS
 		if p.Ciclo != nil && *p.Ciclo >= 1 {
+			if *p.Ciclo != cicloUS {
+				return conflito("ciclo_divergente", fmt.Sprintf("ciclo %d diverge do ciclo atual %d de %s", *p.Ciclo, cicloUS, alvo.Chave()), "")
+			}
 			ciclo = *p.Ciclo
+		}
+		// B2/B5: valida reserva e geração produtora ANTES de gravar qualquer transição!
+		if p.ReservaProdutoraID != nil && *p.ReservaProdutoraID > 0 {
+			rProd, rerr := reservaPorID(ctx, tx, *p.ReservaProdutoraID)
+			if rerr != nil {
+				return rerr
+			}
+			if rProd.Projeto != alvo.Projeto || rProd.Ref != alvo.Ref || rProd.OndaID != alvo.ondaID {
+				return conflito("reserva_vinculo_divergente", "reserva produtora não pertence à US/onda alvo", "")
+			}
+			if p.ReservaProdutoraGeracao != nil && *p.ReservaProdutoraGeracao > 0 && rProd.Geracao != *p.ReservaProdutoraGeracao {
+				return conflito(CodigoReservaFencing,
+					fmt.Sprintf("geração informada %d diverge da geração %d da reserva produtora %d", *p.ReservaProdutoraGeracao, rProd.Geracao, rProd.ID), "")
+			}
 		}
 		chave := strings.TrimSpace(p.ChaveIdempotente)
 		if chave == "" {
@@ -1865,16 +1970,42 @@ func (s *Store) IniciarTransicao(ctx context.Context, coord *Coordenador, ref re
 		}
 
 		// 2. Se for origem=revisao com RegistrarRevisao, persiste revisão atomicamente ENQUANTO a reserva está vigente!
+		// S3: quando já existe decisão registrada para OUTRA PR na mesma (US, ciclo, rodada),
+		// preserva a decisão por PR em transicao_execucao sem sobrescrever nem exigir --corrigir-historico.
 		var revID *int64
 		var revRes *ResultadoRegistroRevisao
 		if p.RegistrarRevisao != nil {
-			rr, err := s.registrarRevisaoTx(ctx, tx, coord, alvo, ciclo, nullStrPtr(modRev), nullStrPtr(esfRev), *p.RegistrarRevisao)
-			if err != nil {
-				return err
+			outraPRNaRodada := false
+			var prExistente string
+			if errPR := tx.QueryRowContext(ctx, `
+				SELECT pr_url FROM transicao_execucao
+				WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ? AND origem_etapa = 'revisao' AND pr_url <> ?
+				LIMIT 1`, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, prURL).Scan(&prExistente); errPR == nil && prExistente != "" {
+				outraPRNaRodada = true
 			}
-			id := rr.Revisao.ID
-			revID = &id
-			revRes = &rr
+			if outraPRNaRodada {
+				// Valida que a reserva produtora de revisão segue ativa/válida antes de aceitar a 2ª PR da rodada.
+				if p.ReservaProdutoraID != nil && *p.ReservaProdutoraID > 0 {
+					rProd, rerr := reservaPorID(ctx, tx, *p.ReservaProdutoraID)
+					if rerr != nil {
+						return rerr
+					}
+					if rProd.Estado != ReservaAtiva {
+						return conflito("tentativa_encerrada", fmt.Sprintf("reserva de revisão %d já está %s", rProd.ID, rProd.Estado), "")
+					}
+					if rProd.VenceEm <= s.agora() {
+						return conflito(CodigoReservaExpirada, fmt.Sprintf("reserva de revisão %d venceu em %s", rProd.ID, rProd.VenceEm), "")
+					}
+				}
+			} else {
+				rr, err := s.registrarRevisaoTx(ctx, tx, coord, alvo, ciclo, nullStrPtr(modRev), nullStrPtr(esfRev), *p.RegistrarRevisao)
+				if err != nil {
+					return err
+				}
+				id := rr.Revisao.ID
+				revID = &id
+				revRes = &rr
+			}
 		}
 
 		// 3. Registra entrega_rodada (idempotente) quando origem=implementacao.
@@ -2131,4 +2262,111 @@ func (s *Store) verificarSemDespachoIncerto(ctx context.Context, tx *tx, projeto
 		return nil
 	}
 	return err
+}
+
+func ehSHAIntegral(sha string) bool {
+	if len(sha) != 40 {
+		return false
+	}
+	for i := 0; i < len(sha); i++ {
+		c := sha[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalizarURLPR(raw string) (string, error) {
+	mr, err := refs.ParseMR(strings.TrimSpace(raw))
+	if err != nil {
+		return strings.TrimSpace(raw), err
+	}
+	return mr.URL, nil
+}
+
+// validarAutoridadeEfeito exige autoridade operacional (operarOnda/operarUS + máquina + reserva vigente)
+// em TODOS os caminhos de ReivindicarEfeitoDespacho e ConcluirEfeitoDespacho (B2).
+func (s *Store) validarAutoridadeEfeito(ctx context.Context, tx *tx, coord *Coordenador, p PedidoEfeitoDespacho) error {
+	if p.DespachoID != nil && *p.DespachoID > 0 {
+		var ondaID int64
+		var resID sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT onda_id, reserva_id FROM despacho_execucao WHERE id = ?`, *p.DespachoID).Scan(&ondaID, &resID); err != nil {
+			if semLinha(err) {
+				return naoEncontrado("despacho não encontrado", "")
+			}
+			return err
+		}
+		if err := operarOnda(ctx, tx, ondaID); err != nil {
+			return err
+		}
+		if _, err := validarMaquinaDaOnda(ctx, tx, ondaID); err != nil {
+			return err
+		}
+		if !p.Liberar && resID.Valid && resID.Int64 > 0 {
+			r, err := reservaPorID(ctx, tx, resID.Int64)
+			if err != nil {
+				return err
+			}
+			if r.Estado != ReservaAtiva {
+				return conflito(CodigoReservaEncerrada, fmt.Sprintf("reserva %d está %s", r.ID, r.Estado), "")
+			}
+			if r.VenceEm <= s.agora() {
+				return conflito(CodigoReservaExpirada, fmt.Sprintf("reserva %d venceu em %s", r.ID, r.VenceEm), "")
+			}
+		}
+		return nil
+	}
+	if p.US != nil {
+		alvo, err := operarUS(ctx, tx, *p.US, coord)
+		if err != nil {
+			return err
+		}
+		_, err = validarMaquinaDaOnda(ctx, tx, alvo.ondaID)
+		return err
+	}
+	if p.OndaID > 0 {
+		if err := operarOnda(ctx, tx, p.OndaID); err != nil {
+			return err
+		}
+		_, err := validarMaquinaDaOnda(ctx, tx, p.OndaID)
+		return err
+	}
+	// Deriva alvo da chave estruturada quando possível (recursos:<proj>/<ref>, aba:<maq>:<ws>:<onda>).
+	ch := strings.TrimSpace(p.Chave)
+	if rest, ok := strings.CutPrefix(ch, "recursos:"); ok {
+		if u, err := refs.ParseUS(rest); err == nil {
+			alvo, err := operarUS(ctx, tx, u, coord)
+			if err != nil {
+				return err
+			}
+			_, err = validarMaquinaDaOnda(ctx, tx, alvo.ondaID)
+			return err
+		}
+	}
+	if rest, ok := strings.CutPrefix(ch, "recursos-lock:"); ok {
+		if u, err := refs.ParseUS(rest); err == nil {
+			alvo, err := operarUS(ctx, tx, u, coord)
+			if err != nil {
+				return err
+			}
+			_, err = validarMaquinaDaOnda(ctx, tx, alvo.ondaID)
+			return err
+		}
+	}
+	if strings.HasPrefix(ch, "aba:") || strings.HasPrefix(ch, "aba-lock:") {
+		partes := strings.Split(ch, ":")
+		if len(partes) >= 4 {
+			if oid, err := strconv.ParseInt(partes[len(partes)-1], 10, 64); err == nil && oid > 0 {
+				if err := operarOnda(ctx, tx, oid); err != nil {
+					return err
+				}
+				_, err = validarMaquinaDaOnda(ctx, tx, oid)
+				return err
+			}
+		}
+	}
+	return conflito("autoridade_efeito_ausente",
+		fmt.Sprintf("efeito %q exige despacho_id, onda_id ou US autorizada para validação de operação", ch),
+		"informe despacho_id, onda_id ou US na reivindicação do efeito")
 }

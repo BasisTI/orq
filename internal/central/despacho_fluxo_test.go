@@ -101,7 +101,7 @@ func TestDespachoIdempotenciaFencingEnvioEProtecaoRPCsAntigas(t *testing.T) {
 	ctx := context.Background()
 	coord, onda, u := prepararOndaDespachoFluxo(t, st, "mr-pronta")
 
-	// Reserva ativa.
+	// Reserva ativa + controle conferido (#144, B1/B2).
 	res, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
 		OndaID:           onda.ID,
 		US:               &u,
@@ -114,20 +114,60 @@ func TestDespachoIdempotenciaFencingEnvioEProtecaoRPCsAntigas(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReservarCapacidade: %v", err)
 	}
+	contratoExec := central.ContratoDespacho{
+		VersaoContrato: central.VersaoContratoAtual,
+		Politica:       "separacao-familias-v1",
+		HashPolitica:   "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+		Status:         "selecionado",
+		Onda:           "1",
+		Projeto:        u.Projeto,
+		US:             u.Chave(),
+		Papel:          "implementacao",
+		Rodada:         1,
+		EscopoAutorizacao: &central.EscopoAutorizacao{
+			Escopo:             "mr-pronta",
+			AliasesAutorizados: []string{"implementacao-padrao"},
+			ModoAutonomo:       true,
+		},
+		Escolhido: &central.ModeloContrato{
+			Harness: "agy",
+			Modelo:  "gemini-4-neon-medium",
+			Familia: "gemini",
+		},
+		BloqueiaApenasDespachoAfetado: true,
+	}
+	ctrl, err := st.RegistrarDespacho(ctx, &coord, res.ID, contratoExec, central.AlvoDespacho{Projeto: u.Projeto, US: u.Chave(), Papel: "implementacao", Rodada: 1})
+	if err != nil {
+		t.Fatalf("RegistrarDespacho: %v", err)
+	}
+	if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, res.ID, contratoExec, central.IdentidadeObservada{PaneID: "wA:p9R", Harness: "agy", Modelo: "gemini-4-neon-medium", Familia: "gemini"}); err != nil {
+		t.Fatalf("RegistrarConferenciaDespacho: %v", err)
+	}
+
+	// B2: ciclo divergente (ciclo 2 em US ainda no ciclo 1) é recusado!
+	cicloErrado := 2
+	if _, err := st.IniciarDespachoExecucao(ctx, &coord, u, central.PedidoIniciarDespacho{
+		Ciclo: &cicloErrado, Rodada: 1, Papel: "implementacao", Tentativa: 1,
+		TitularExecucao: "coord-148:pid1", ReservaID: res.ID, ReservaGeracao: res.Geracao,
+		DespachoControleID: &ctrl.ID, EscopoContrato: "mr-pronta",
+	}); err == nil || !strings.Contains(err.Error(), "ciclo") {
+		t.Fatalf("esperava recusa de ciclo divergente, veio: %v", err)
+	}
 
 	// Inicia despacho.
 	ped := central.PedidoIniciarDespacho{
-		Rodada:          1,
-		Papel:           "implementacao",
-		Tentativa:       1,
-		TitularExecucao: "coord-148:pid1",
-		ReservaID:       res.ID,
-		ReservaGeracao:  res.Geracao,
-		EscopoContrato:  "mr-pronta",
-		PoliticaHash:    "abc123",
-		PacoteHash:      "pkg1",
-		ModeloEsperado:  "gemini-4-neon-medium",
-		FamiliaEsperada: "gemini",
+		Rodada:             1,
+		Papel:              "implementacao",
+		Tentativa:          1,
+		TitularExecucao:    "coord-148:pid1",
+		ReservaID:          res.ID,
+		ReservaGeracao:     res.Geracao,
+		DespachoControleID: &ctrl.ID,
+		EscopoContrato:     "mr-pronta",
+		PoliticaHash:       "abc123",
+		PacoteHash:         "pkg1",
+		ModeloEsperado:     "gemini-4-neon-medium",
+		FamiliaEsperada:    "gemini",
 	}
 	r1, err := st.IniciarDespachoExecucao(ctx, &coord, u, ped)
 	if err != nil {
@@ -135,6 +175,20 @@ func TestDespachoIdempotenciaFencingEnvioEProtecaoRPCsAntigas(t *testing.T) {
 	}
 	if r1.Reaproveitada {
 		t.Fatalf("primeira chamada não deve ser reaproveitada")
+	}
+
+	// Avança para pronto_para_envio antes de reivindicar envio (B1: envio de reservado é recusado!).
+	if _, err := st.ReivindicarEnvioDespacho(ctx, &coord, u, central.PedidoEnvioDespacho{
+		ID: r1.Execucao.ID, TitularExecucao: "coord-148:pid1", ReservaGeracao: res.Geracao,
+		PaneID: "wA:p9R", AgenteNome: "tg-148_executor", SessaoID: "sess-a",
+	}); err == nil {
+		t.Fatalf("esperava recusa de envio a partir de reservado (sem pronto_para_envio)")
+	}
+	if _, err := st.AtualizarDespachoExecucao(ctx, &coord, u, central.AtualizacaoDespachoExecucao{
+		ID: r1.Execucao.ID, TitularExecucao: "coord-148:pid1", ReservaGeracao: res.Geracao,
+		EtapaAtual: central.DespachoProntoParaEnvio, Estado: central.DespachoProntoParaEnvio,
+	}); err != nil {
+		t.Fatalf("AtualizarDespachoExecucao(pronto_para_envio): %v", err)
 	}
 
 	// Replay idêntico -> reaproveitado.
@@ -200,6 +254,14 @@ func TestDespachoIdempotenciaFencingEnvioEProtecaoRPCsAntigas(t *testing.T) {
 		SessaoID:        "sess-a",
 	}); err == nil {
 		t.Fatalf("esperava recusa de segunda reivindicação de envio")
+	}
+
+	// B1: regressão de em_envio -> pronto_para_envio por atualização genérica é PROIBIDA!
+	if _, err := st.AtualizarDespachoExecucao(ctx, &coord, u, central.AtualizacaoDespachoExecucao{
+		ID: r1.Execucao.ID, TitularExecucao: "coord-148:pid1", ReservaGeracao: res.Geracao,
+		EtapaAtual: central.DespachoProntoParaEnvio, Estado: central.DespachoProntoParaEnvio,
+	}); err == nil {
+		t.Fatalf("esperava recusa de regressão de em_envio para pronto_para_envio")
 	}
 
 	// Proteção de RPCs antigas: LiberarReserva é recusada enquanto em_envio/entrega_incerta!
@@ -347,7 +409,7 @@ func TestTransicaoDuasPRsERegistroRevisaoComReservaVigente(t *testing.T) {
 		t.Fatalf("esperava revisão gravada atomicamente na transição A")
 	}
 
-	// PR B na mesma US/rodada: preservada separadamente em transicao_execucao sem sobrescrever PR A (C3.1).
+	// PR B na mesma US/rodada com RegistrarRevisao preenchido: preservada separadamente sem colidir com PR A (S3).
 	trB, err := st.IniciarTransicao(ctx, &coord, u, central.PedidoIniciarTransicao{
 		Rodada:                  1,
 		OrigemEtapa:             "revisao",
@@ -360,6 +422,18 @@ func TestTransicaoDuasPRsERegistroRevisaoComReservaVigente(t *testing.T) {
 		AchadosJSON:             `{"bloqueante":1,"causa":"` + causa + `"}`,
 		RelatorioHash:           "hash-b",
 		TitularExecucao:         "coord-148:pid1",
+		RegistrarRevisao: &central.NovaRevisao{
+			Rodada:       1,
+			Resultado:    "devolvida",
+			SHA:          &shaB,
+			Modelo:       &mod,
+			Esforco:      &esf,
+			Familia:      &fam,
+			Achados:      bloqAch,
+			CausaRetorno: &causa,
+			ReservaID:    &res.ID,
+			Geracao:      &res.Geracao,
+		},
 	})
 	if err != nil {
 		t.Fatalf("IniciarTransicao PR B: %v", err)
@@ -367,7 +441,6 @@ func TestTransicaoDuasPRsERegistroRevisaoComReservaVigente(t *testing.T) {
 	if trB.Transicao.ID == trA.Transicao.ID {
 		t.Fatalf("PR B não pode sobrescrever PR A")
 	}
-	_ = bloqAch
 
 	lista, err := st.ConsultarTransicaoExecucao(ctx, &coord, central.FiltroTransicaoExecucao{US: &u, Rodada: 1})
 	if err != nil || len(lista) != 2 {

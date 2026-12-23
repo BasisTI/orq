@@ -337,7 +337,7 @@ func TestLacuna436EntregaR1ParaRevisaoUnica(t *testing.T) {
 		RepoDir:  filepath.Dir(wt), WorktreeDir: wt, Branch: "TG-148", BranchBase: "main",
 		WorkspaceID: "wA", AgenteNome: "tg-148_executor", PaneRotulo: "TG-148_Executor",
 		PacoteCaminho: filepath.Join(raizes.PastaTrabalho(u), "pacote-r1.md"), PacoteConteudo: "pacote r1",
-		PromptTexto: "Execute R1", RaizesLimpeza: raizes,
+		PromptTexto: "Execute R1", ModeloObservado: "gemini-4-neon-medium", RaizesLimpeza: raizes,
 	})
 	if err != nil || !execRes.PromptEnviado {
 		t.Fatalf("ExecutarDespacho executor: %+v err=%v", execRes, err)
@@ -362,7 +362,7 @@ func TestLacuna436EntregaR1ParaRevisaoUnica(t *testing.T) {
 		AgenteProdutor: "tg-148_executor", ModeloProdutor: "gemini-4-neon-medium", FamiliaProdutor: "gemini",
 		ConfigOrquestrador: "/tmp/orq.toml", RepoDir: filepath.Dir(wt), WorktreeDir: wt, Branch: "TG-148",
 		BranchBase: "main", WorkspaceID: "wA", RaizesLimpeza: raizes,
-		PromptSucessorTexto: "Revise R1",
+		PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: "gpt-6.3-astra",
 	}
 	tr1, err := despacho.ExecutarTransicao(ctx, st, &coord, ad, trOpts)
 	if err != nil {
@@ -373,6 +373,11 @@ func TestLacuna436EntregaR1ParaRevisaoUnica(t *testing.T) {
 	}
 	if prompts := herdr.prompts.Load(); prompts != 2 {
 		t.Fatalf("esperava exatamente 2 prompts (1 executor + 1 revisor), teve %d", prompts)
+	}
+	// S1: ambos os agentes (executor E revisor) devem constar em recursos.json!
+	recUS, err := limpeza.LerRecursos(raizes.Arquivo(u), u)
+	if err != nil || len(recUS.Panes) < 2 {
+		t.Fatalf("S1: esperava executor e revisor em recursos.json, veio %+v err=%v", recUS, err)
 	}
 
 	// 3. Reaplicação da transição NÃO duplica o início da revisão!
@@ -437,7 +442,8 @@ func TestTimeoutComWorkingReconciliaESessaoDivergenteRecusaPreEnvio(t *testing.T
 	res, err := despacho.ExecutarDespacho(ctx, st, &coord, ad, despacho.OpcoesExecutar{
 		US: u, OndaID: onda.ID, OndaNome: "eficiencia-148", Rodada: 1, Papel: "implementacao", Tentativa: 1,
 		Contrato:    contratoPadrao(u, "implementacao", 1, "", "agy", "gemini-4-neon-medium", "gemini", "", nil),
-		WorkspaceID: "wA", AgenteNome: "tg-148_executor", PromptTexto: "Execute", RaizesLimpeza: raizes,
+		WorkspaceID: "wA", AgenteNome: "tg-148_executor", PromptTexto: "Execute",
+		ModeloObservado: "gemini-4-neon-medium", RaizesLimpeza: raizes,
 	})
 	if err != nil || res.EstadoFinal != central.DespachoEnviado || !res.PromptEnviado {
 		t.Fatalf("esperava reconciliação de timeout com working como enviado: %+v err=%v", res, err)
@@ -489,7 +495,7 @@ func TestAprovacaoExigeCINoSHAAtualEPreservaMergeHumanoMain(t *testing.T) {
 	forja := &fakeForja{
 		pr: despacho.EstadoPRForja{
 			PRURL: prURL, HeadSHA: sha, BaseBranch: "main", Draft: true, Estado: "open",
-			CIVerde: false, CISHA: sha,
+			CIVerde: false, CISHA: sha, ObservadoEm: time.Now().UTC().Format(time.RFC3339),
 		},
 	}
 	ad := despacho.Adaptadores{Herdr: herdr, Validador: val, Forja: forja}
@@ -525,5 +531,146 @@ func TestAprovacaoExigeCINoSHAAtualEPreservaMergeHumanoMain(t *testing.T) {
 	rec, err := limpeza.LerRecursos(raizes.Arquivo(u), u)
 	if err != nil || rec.Aprovados[prURL] != sha {
 		t.Fatalf("esperava aprovação projetada em recursos.json, veio %+v err=%v", rec, err)
+	}
+}
+
+// B1 + B3: Sem observação independente de modelo ou sem suporte a sessão bloqueia envio;
+// dois titulares concorrentes nunca produzem 2 prompts.
+func TestB1B3ExclusividadeConcorrenteModeloSemCopiaESessaoObrigatoria(t *testing.T) {
+	ctx, st, coord, onda, u, raizes := setupTesteFluxo(t)
+	sha := "dddddddddddddddddddddddddddddddddddddddd"
+
+	// 1. Sem ModeloObservado e sem modelo no pane visível -> bloqueia (B3, não copia esperado).
+	herdrSemMod := &fakeHerdr{
+		suportaSessao: true,
+		textoVisivel:  "ready>",
+		snapshot:      despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}},
+	}
+	ad1 := despacho.Adaptadores{Herdr: herdrSemMod, Git: &fakeGit{headSHA: sha, branch: "TG-148"}}
+	_, err := despacho.ExecutarDespacho(ctx, st, &coord, ad1, despacho.OpcoesExecutar{
+		US: u, OndaID: onda.ID, Rodada: 1, Papel: "implementacao", Tentativa: 1, TitularExecucao: "pid-1",
+		Contrato:    contratoPadrao(u, "implementacao", 1, "", "agy", "gemini-4-neon-medium", "gemini", "", nil),
+		WorkspaceID: "wA", AgenteNome: "tg-148_executor", PromptTexto: "Go", RaizesLimpeza: raizes,
+	})
+	if err == nil || herdrSemMod.prompts.Load() != 0 {
+		t.Fatalf("B3: esperava recusa sem observação independente de modelo, err=%v prompts=%d", err, herdrSemMod.prompts.Load())
+	}
+
+	// 2. Sem suporte a sessão (--session-id ausente) -> bloqueia sem enviar prompt (B3).
+	herdrSemSess := &fakeHerdr{
+		suportaSessao: false,
+		textoVisivel:  "model: gemini-4-neon-medium",
+		snapshot:      despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}},
+	}
+	ad2 := despacho.Adaptadores{Herdr: herdrSemSess, Git: &fakeGit{headSHA: sha, branch: "TG-148"}}
+	_, err = despacho.ExecutarDespacho(ctx, st, &coord, ad2, despacho.OpcoesExecutar{
+		US: u, OndaID: onda.ID, Rodada: 1, Papel: "implementacao", Tentativa: 1, TitularExecucao: "pid-1",
+		Contrato:    contratoPadrao(u, "implementacao", 1, "", "agy", "gemini-4-neon-medium", "gemini", "", nil),
+		WorkspaceID: "wA", AgenteNome: "tg-148_executor", PromptTexto: "Go", RaizesLimpeza: raizes,
+	})
+	if err == nil || herdrSemSess.prompts.Load() != 0 {
+		t.Fatalf("B3: esperava recusa sem suporte a sessão, err=%v prompts=%d", err, herdrSemSess.prompts.Load())
+	}
+
+	// 3. Dois titulares concorrentes (pid-1 e pid-2): exatamente 1 envio (B1)!
+	herdrConc := &fakeHerdr{
+		suportaSessao: true,
+		textoVisivel:  "model: gemini-4-neon-medium",
+		snapshot:      despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}},
+	}
+	adConc := despacho.Adaptadores{Herdr: herdrConc, Git: &fakeGit{headSHA: sha, branch: "TG-148"}}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for _, tit := range []string{"pid-1", "pid-2"} {
+		go func(tID string) {
+			defer wg.Done()
+			_, _ = despacho.ExecutarDespacho(ctx, st, &coord, adConc, despacho.OpcoesExecutar{
+				US: u, OndaID: onda.ID, Rodada: 1, Papel: "implementacao", Tentativa: 1, TitularExecucao: tID,
+				Contrato:    contratoPadrao(u, "implementacao", 1, "", "agy", "gemini-4-neon-medium", "gemini", "", nil),
+				WorkspaceID: "wA", AgenteNome: "tg-148_executor", PromptTexto: "Go", RaizesLimpeza: raizes,
+			})
+		}(tit)
+	}
+	wg.Wait()
+	if got := herdrConc.prompts.Load(); got != 1 {
+		t.Fatalf("B1: esperava exatamente 1 prompt sob concorrência de 2 titulares, teve %d", got)
+	}
+}
+
+// B5 + B6 + B7 + B8: Contradição de flags recusada, observação CI antiga recusada,
+// ausência de ociosidade não libera reserva e falha parcial no sucessor é retomada até enviar.
+func TestB5B6B7B8ContradicaoForjaVelhaOciosidadeERetomadaSucessor(t *testing.T) {
+	ctx, st, coord, onda, u, raizes := setupTesteFluxo(t)
+	sha := "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	prURL := "https://github.com/BasisTI/orq/pull/90"
+
+	forjaVelha := &fakeForja{
+		pr: despacho.EstadoPRForja{
+			PRURL: prURL, HeadSHA: sha, BaseBranch: "main", Draft: true, Estado: "open",
+			CIVerde: true, CISHA: sha, ObservadoEm: "2025-01-01T00:00:00Z", // vencida!
+		},
+	}
+	valContrad := &fakeValidador{
+		res: despacho.RelatorioValidado{
+			HashSHA256: "h-c", Rodada: 1, PRURL: prURL, SHA: sha, VersaoEntrega: 1,
+			Veredito: "devolvida", Achados: &central.AchadosRevisao{Bloqueante: 1},
+		},
+	}
+	herdr := &fakeHerdr{
+		suportaSessao: true,
+		snapshot:      despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}},
+	}
+	ad := despacho.Adaptadores{Herdr: herdr, Validador: valContrad, Forja: forjaVelha}
+
+	// B5: flag --veredito=aprovada contradizendo relatório "devolvida" deve falhar!
+	_, err := despacho.ExecutarTransicao(ctx, st, &coord, ad, despacho.OpcoesTransicao{
+		US: u, OndaID: onda.ID, Rodada: 1, OrigemEtapa: "revisao", PRURL: prURL, SHA: sha,
+		RelatorioArquivo: "/tmp/rev.md", VereditoExplicito: "aprovada", AchadosContagem: &central.AchadosRevisao{},
+	})
+	if err == nil {
+		t.Fatalf("B5: esperava recusa de flag contradizendo relatório")
+	}
+
+	// B7: observação CI de 2025 (vencida) NÃO pode aprovar nem retirar Draft!
+	res, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+		OndaID: onda.ID, US: &u, Classe: central.ClasseRevisor, Papel: "revisao",
+		Dono: coord.Nome, ChaveIdempotente: "res-148-b7",
+		TTLMS: int64((5 * time.Minute) / time.Millisecond),
+	})
+	if err != nil {
+		t.Fatalf("ReservarCapacidade: %v", err)
+	}
+	paneRev := "wA:p9T"
+	_, _ = st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{ID: res.ID, Dono: coord.Nome, Geracao: res.Geracao, PaneID: &paneRev})
+	cRev := contratoPadrao(u, "revisao", 1, sha, "codex", "gpt-6.3-astra", "gpt", "medium", []string{"gemini"})
+	_, _ = st.RegistrarDespacho(ctx, &coord, res.ID, cRev, central.AlvoDespacho{Projeto: u.Projeto, US: u.Chave(), Papel: "revisao", Rodada: 1, SHA: sha})
+	_, _ = st.RegistrarConferenciaDespacho(ctx, &coord, res.ID, cRev, central.IdentidadeObservada{PaneID: paneRev, Harness: "codex", Modelo: "gpt-6.3-astra", Esforco: "medium", Familia: "gpt"})
+
+	valAprov := &fakeValidador{
+		res: despacho.RelatorioValidado{
+			HashSHA256: "h-ok", Rodada: 1, PRURL: prURL, SHA: sha, VersaoEntrega: 1,
+			Veredito: "aprovada", Achados: &central.AchadosRevisao{},
+		},
+	}
+	// B6: agente ainda working -> NÃO libera reserva (mesmo com PaneProdutor preenchido)!
+	herdr.estadoPorAg = map[string]despacho.EstadoAgenteHerdr{
+		"tg-148_revisor": {Sinal: "working", Agente: "tg-148_revisor", Estado: "working", Pane: paneRev, Sessao: "s1"},
+	}
+	adVelha := despacho.Adaptadores{Herdr: herdr, Validador: valAprov, Forja: forjaVelha}
+	trVelha, err := despacho.ExecutarTransicao(ctx, st, &coord, adVelha, despacho.OpcoesTransicao{
+		US: u, OndaID: onda.ID, Rodada: 1, OrigemEtapa: "revisao", PRURL: prURL, SHA: sha,
+		RelatorioArquivo: "/tmp/rev.md", ReservaProdutoraID: &res.ID, ReservaProdutoraGeracao: &res.Geracao,
+		AgenteProdutor: "tg-148_revisor", PaneProdutor: paneRev,
+		ModeloProdutor: "gpt-6.3-astra", EsforcoProdutor: "medium", FamiliaProdutor: "gpt",
+		RaizesLimpeza: raizes, AutorizacaoTirarDraft: true,
+	})
+	if err != nil {
+		t.Fatalf("ExecutarTransicao CI velha: %v", err)
+	}
+	if trVelha.EstadoFinal != central.TransicaoAguardandoCI || trVelha.AprovacaoPR != nil || forjaVelha.draftCalls.Load() != 0 {
+		t.Fatalf("B7: observação CI vencida não pode aprovar nem retirar Draft: %+v", trVelha)
+	}
+	if trVelha.ReservaLiberada {
+		t.Fatalf("B6: reserva não pode ser liberada com agente working")
 	}
 }

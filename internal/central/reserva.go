@@ -624,6 +624,11 @@ func (s *Store) reconciliarVencidas(ctx context.Context, tx *tx, maquinaID int64
 		return nil, err
 	}
 	for _, r := range vencidas {
+		// B2 (US #148): nunca expirar automaticamente reserva cujo despacho está em_envio ou entrega_incerta.
+		if err := s.verificarReservaSemEnvioPendente(ctx, tx, r.ID); err != nil {
+			retidas = append(retidas, r)
+			continue
+		}
 		res, err := s.verificarOciosidadeReserva(ctx, tx, r, verificados, agora)
 		if err != nil {
 			return nil, err

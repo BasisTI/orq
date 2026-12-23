@@ -120,21 +120,26 @@ type WorktreeInfo struct {
 
 // PedidoSeletor encapsula os argumentos do ponto único `selecionar-alias.py`.
 type PedidoSeletor struct {
-	ConfigPath       string
-	Papel            string
-	Onda             string
-	Projeto          string
-	US               string
-	Rodada           int
-	Base             string
-	SHA              string
-	Risco            string
-	ExecutorModelos  []string
-	ExecutorFamilias []string
-	CotasEsgotadas   []string
-	Indisponiveis    []string
-	SomenteLeitura   bool
-	SaidaPath        string
+	ConfigPath        string
+	Papel             string
+	Complexidade      string
+	Onda              string
+	Projeto           string
+	US                string
+	Rodada            int
+	Base              string
+	SHA               string
+	Risco             string
+	EscopoAutorizacao string
+	EscolhaAvulsa     string
+	Autorizados       string
+	RevisorAtivo      string
+	ExecutorModelos   []string
+	ExecutorFamilias  []string
+	CotasEsgotadas    []string
+	Indisponiveis     []string
+	SomenteLeitura    bool
+	SaidaPath         string
 }
 
 // RelatorioValidado combina a validação de `validar-relatorio.py` com a leitura estável do arquivo.
@@ -292,12 +297,35 @@ func (e ExecHerdr) CriarTab(ctx context.Context, workspaceID, cwd, label string,
 		Result struct {
 			TabID  string `json:"tab_id"`
 			PaneID string `json:"pane_id"`
+			Tab    struct {
+				TabID string `json:"tab_id"`
+			} `json:"tab"`
+			Pane struct {
+				PaneID string `json:"pane_id"`
+			} `json:"pane"`
+			RootPane struct {
+				PaneID string `json:"pane_id"`
+			} `json:"root_pane"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(out, &resp); err != nil {
 		return "", "", fmt.Errorf("herdr tab create JSON inválido: %w", err)
 	}
-	return resp.Result.TabID, resp.Result.PaneID, nil
+	tabID := strings.TrimSpace(resp.Result.TabID)
+	if tabID == "" {
+		tabID = strings.TrimSpace(resp.Result.Tab.TabID)
+	}
+	paneID := strings.TrimSpace(resp.Result.PaneID)
+	if paneID == "" {
+		paneID = strings.TrimSpace(resp.Result.Pane.PaneID)
+	}
+	if paneID == "" {
+		paneID = strings.TrimSpace(resp.Result.RootPane.PaneID)
+	}
+	if tabID == "" || paneID == "" {
+		return "", "", fmt.Errorf("herdr tab create não retornou tab_id/pane_id válidos (%s)", strings.TrimSpace(string(out)))
+	}
+	return tabID, paneID, nil
 }
 
 func (e ExecHerdr) DividirPane(ctx context.Context, paneID, direction, cwd string, env map[string]string) (string, error) {
@@ -319,12 +347,22 @@ func (e ExecHerdr) DividirPane(ctx context.Context, paneID, direction, cwd strin
 	var resp struct {
 		Result struct {
 			PaneID string `json:"pane_id"`
+			Pane   struct {
+				PaneID string `json:"pane_id"`
+			} `json:"pane"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(out, &resp); err != nil {
 		return "", fmt.Errorf("herdr pane split JSON inválido: %w", err)
 	}
-	return resp.Result.PaneID, nil
+	novo := strings.TrimSpace(resp.Result.PaneID)
+	if novo == "" {
+		novo = strings.TrimSpace(resp.Result.Pane.PaneID)
+	}
+	if novo == "" {
+		return "", fmt.Errorf("herdr pane split não retornou pane_id válido (%s)", strings.TrimSpace(string(out)))
+	}
+	return novo, nil
 }
 
 func (e ExecHerdr) RenomearPane(ctx context.Context, paneID, rotulo string) error {
@@ -573,6 +611,21 @@ func (s ExecSeletor) Selecionar(ctx context.Context, req PedidoSeletor) (central
 	if req.Risco != "" {
 		args = append(args, "--risco", req.Risco)
 	}
+	if req.Complexidade != "" {
+		args = append(args, "--complexidade", req.Complexidade)
+	}
+	if strings.TrimSpace(req.EscopoAutorizacao) != "" {
+		args = append(args, "--escopo-autorizacao", strings.TrimSpace(req.EscopoAutorizacao))
+	}
+	if strings.TrimSpace(req.EscolhaAvulsa) != "" {
+		args = append(args, "--escolha-avulsa", strings.TrimSpace(req.EscolhaAvulsa))
+	}
+	if strings.TrimSpace(req.Autorizados) != "" {
+		args = append(args, "--autorizados", strings.TrimSpace(req.Autorizados))
+	}
+	if strings.TrimSpace(req.RevisorAtivo) != "" {
+		args = append(args, "--revisor-ativo", strings.TrimSpace(req.RevisorAtivo))
+	}
 	for _, m := range req.ExecutorModelos {
 		args = append(args, "--executor-modelo", m)
 	}
@@ -612,6 +665,10 @@ var (
 )
 
 func (v ExecValidadorRelatorio) Validar(ctx context.Context, arquivo, repo, prURL, sha string, rodada int, inicioEpoch int64) (RelatorioValidado, error) {
+	infoArq, statErr := os.Stat(arquivo)
+	if statErr != nil {
+		return RelatorioValidado{}, &output.Error{Code: "relatorio_ausente", Cause: fmt.Sprintf("não acessei relatório %q: %v", arquivo, statErr), Exit: output.ExitConflict}
+	}
 	dados, err := os.ReadFile(arquivo)
 	if err != nil {
 		return RelatorioValidado{}, &output.Error{Code: "relatorio_ausente", Cause: fmt.Sprintf("não li relatório %q: %v", arquivo, err), Exit: output.ExitConflict}
@@ -641,11 +698,14 @@ func (v ExecValidadorRelatorio) Validar(ctx context.Context, arquivo, repo, prUR
 	}
 	out, runErr := exec.CommandContext(ctx, sc, args...).CombinedOutput()
 	var parsed struct {
-		Valido        bool   `json:"valido"`
-		Rodada        int    `json:"rodada"`
-		SHA           string `json:"sha"`
-		VersaoEntrega int    `json:"versao_entrega"`
-		Motivo        string `json:"motivo"`
+		Valido           bool   `json:"valido"`
+		Rodada           int    `json:"rodada"`
+		RodadaEncontrada int    `json:"rodada_encontrada"`
+		SHA              string `json:"sha"`
+		SHAEncontrado    string `json:"sha_encontrado"`
+		VersaoEntrega    int    `json:"versao_entrega"`
+		VersaoEncontrada int    `json:"versao_encontrada"`
+		Motivo           string `json:"motivo"`
 	}
 	if uerr := json.Unmarshal(ultimaLinhaJSON(out), &parsed); uerr != nil {
 		return RelatorioValidado{}, &output.Error{Code: "relatorio_invalido", Cause: fmt.Sprintf("validar-relatorio.py retornou saída ilegível: %v", uerr), Exit: output.ExitConflict}
@@ -660,22 +720,33 @@ func (v ExecValidadorRelatorio) Validar(ctx context.Context, arquivo, repo, prUR
 		return RelatorioValidado{}, &output.Error{Code: "relatorio_alterado", Cause: "relatório foi substituído durante a validação", Exit: output.ExitConflict}
 	}
 
+	rodObs := parsed.RodadaEncontrada
+	if rodObs <= 0 {
+		rodObs = parsed.Rodada
+	}
+	shaObs := strings.ToLower(strings.TrimSpace(parsed.SHAEncontrado))
+	if shaObs == "" {
+		shaObs = strings.ToLower(strings.TrimSpace(parsed.SHA))
+	}
+	verObs := parsed.VersaoEncontrada
+	if verObs <= 0 {
+		verObs = parsed.VersaoEntrega
+	}
+	if verObs <= 0 {
+		verObs = 1
+	}
+
 	res := RelatorioValidado{
 		Valido:        parsed.Valido && runErr == nil,
 		Arquivo:       arquivo,
 		HashSHA256:    hashHex,
-		Rodada:        parsed.Rodada,
+		Rodada:        rodObs,
 		PRURL:         prURL,
-		SHA:           parsed.SHA,
-		VersaoEntrega: max(1, parsed.VersaoEntrega),
+		SHA:           shaObs,
+		VersaoEntrega: verObs,
 		Motivo:        parsed.Motivo,
-		ObservadoEm:   time.Now().UTC().Format(time.RFC3339),
-	}
-	if res.SHA == "" {
-		res.SHA = sha
-	}
-	if res.Rodada == 0 {
-		res.Rodada = rodada
+		// S5: usa o mtime real do arquivo (disponibilidade real), nunca time.Now() na leitura.
+		ObservadoEm: infoArq.ModTime().UTC().Format(time.RFC3339),
 	}
 	texto := string(dados)
 	if m := reVereditoRel.FindStringSubmatch(texto); len(m) == 2 {
@@ -711,4 +782,150 @@ func erroUso(causa, recovery string) error {
 func eConflito(err error, codigo string) bool {
 	var oe *output.Error
 	return errors.As(err, &oe) && oe.Code == codigo
+}
+
+// ExtrairModeloDoPane procura um identificador de modelo conhecido no texto visível do pane (B3).
+// Nunca infere pelo alias nem copia o modelo esperado.
+var reModeloConhecidoPane = regexp.MustCompile(`(?i)\b(gemini-[0-9a-z._-]+|gpt-[0-9a-z._-]+|claude-[0-9a-z._-]+|deepseek-[0-9a-z._-]+|glm-[0-9a-z._-]+)\b`)
+
+func ExtrairModeloDoPane(textoVisivel string) string {
+	m := reModeloConhecidoPane.FindStringSubmatch(textoVisivel)
+	if len(m) < 2 {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(m[1]))
+}
+
+// ExecForja consulta PR/MR e retira Draft via gh/glab por caminho absoluto (B7).
+// Nunca executa merge em main.
+type ExecForja struct {
+	Ferramentas enriquecer.Ferramentas
+}
+
+func (f ExecForja) ConsultarPR(ctx context.Context, prURL string) (EstadoPRForja, error) {
+	u := strings.TrimSpace(prURL)
+	if u == "" {
+		return EstadoPRForja{}, erroUso("pr_url vazia", "")
+	}
+	if strings.Contains(strings.ToLower(u), "github.com") {
+		bin, err := f.Ferramentas.Caminho("gh")
+		if err != nil {
+			return EstadoPRForja{}, erroConflito("forja_indisponivel", err.Error(), "verifique gh no ambiente")
+		}
+		out, err := exec.CommandContext(ctx, bin, "pr", "view", u, "--json", "headRefOid,baseRefName,isDraft,state,statusCheckRollup").CombinedOutput()
+		if err != nil {
+			return EstadoPRForja{}, erroConflito("forja_indisponivel", fmt.Sprintf("gh pr view falhou: %v (%s)", err, strings.TrimSpace(string(out))), "")
+		}
+		var ghResp struct {
+			HeadRefOid        string `json:"headRefOid"`
+			BaseRefName       string `json:"baseRefName"`
+			IsDraft           bool   `json:"isDraft"`
+			State             string `json:"state"`
+			StatusCheckRollup []struct {
+				Status     string `json:"status"`
+				Conclusion string `json:"conclusion"`
+				State      string `json:"state"`
+			} `json:"statusCheckRollup"`
+		}
+		if err := json.Unmarshal(out, &ghResp); err != nil {
+			return EstadoPRForja{}, erroConflito("forja_invalida", fmt.Sprintf("gh pr view JSON inválido: %v", err), "")
+		}
+		ciVerde := len(ghResp.StatusCheckRollup) > 0
+		for _, c := range ghResp.StatusCheckRollup {
+			st := strings.ToUpper(strings.TrimSpace(c.Status))
+			conc := strings.ToUpper(strings.TrimSpace(c.Conclusion))
+			cState := strings.ToUpper(strings.TrimSpace(c.State))
+			if cState != "" {
+				if cState != "SUCCESS" {
+					ciVerde = false
+				}
+				continue
+			}
+			if st != "COMPLETED" || (conc != "SUCCESS" && conc != "SKIPPED" && conc != "NEUTRAL") {
+				ciVerde = false
+			}
+		}
+		head := strings.ToLower(strings.TrimSpace(ghResp.HeadRefOid))
+		return EstadoPRForja{
+			PRURL:       u,
+			HeadSHA:     head,
+			BaseBranch:  strings.TrimSpace(ghResp.BaseRefName),
+			Draft:       ghResp.IsDraft,
+			Estado:      strings.ToLower(strings.TrimSpace(ghResp.State)),
+			CIVerde:     ciVerde,
+			CISHA:       head,
+			ObservadoEm: time.Now().UTC().Format(time.RFC3339),
+		}, nil
+	}
+	bin, err := f.Ferramentas.Caminho("glab")
+	if err != nil {
+		return EstadoPRForja{}, erroConflito("forja_indisponivel", err.Error(), "verifique glab no ambiente")
+	}
+	out, err := exec.CommandContext(ctx, bin, "mr", "view", u, "--output", "json").CombinedOutput()
+	if err != nil {
+		return EstadoPRForja{}, erroConflito("forja_indisponivel", fmt.Sprintf("glab mr view falhou: %v (%s)", err, strings.TrimSpace(string(out))), "")
+	}
+	var glResp struct {
+		SHA          string `json:"sha"`
+		TargetBranch string `json:"target_branch"`
+		Draft        bool   `json:"draft"`
+		State        string `json:"state"`
+		HeadPipeline *struct {
+			SHA    string `json:"sha"`
+			Status string `json:"status"`
+		} `json:"head_pipeline"`
+	}
+	if err := json.Unmarshal(out, &glResp); err != nil {
+		return EstadoPRForja{}, erroConflito("forja_invalida", fmt.Sprintf("glab mr view JSON inválido: %v", err), "")
+	}
+	head := strings.ToLower(strings.TrimSpace(glResp.SHA))
+	ciSHA := ""
+	ciVerde := false
+	if glResp.HeadPipeline != nil {
+		ciSHA = strings.ToLower(strings.TrimSpace(glResp.HeadPipeline.SHA))
+		ciVerde = strings.EqualFold(glResp.HeadPipeline.Status, "success") && strings.EqualFold(ciSHA, head)
+	}
+	est := strings.ToLower(strings.TrimSpace(glResp.State))
+	if est == "opened" {
+		est = "open"
+	}
+	return EstadoPRForja{
+		PRURL:       u,
+		HeadSHA:     head,
+		BaseBranch:  strings.TrimSpace(glResp.TargetBranch),
+		Draft:       glResp.Draft,
+		Estado:      est,
+		CIVerde:     ciVerde,
+		CISHA:       ciSHA,
+		ObservadoEm: time.Now().UTC().Format(time.RFC3339),
+	}, nil
+}
+
+func (f ExecForja) TirarDraft(ctx context.Context, prURL, shaEsperado string) error {
+	// Reconfere head na forja ANTES de retirar Draft (B7).
+	antes, err := f.ConsultarPR(ctx, prURL)
+	if err != nil {
+		return err
+	}
+	if antes.Estado != "open" || !strings.EqualFold(antes.HeadSHA, shaEsperado) {
+		return erroConflito("sha_alterado", fmt.Sprintf("PR %s está %s no SHA %s (esperado open/%s)", prURL, antes.Estado, antes.HeadSHA, shaEsperado), "")
+	}
+	if strings.Contains(strings.ToLower(prURL), "github.com") {
+		bin, err := f.Ferramentas.Caminho("gh")
+		if err != nil {
+			return erroConflito("forja_indisponivel", err.Error(), "")
+		}
+		if out, err := exec.CommandContext(ctx, bin, "pr", "ready", prURL).CombinedOutput(); err != nil {
+			return erroConflito("retirar_draft_falhou", fmt.Sprintf("gh pr ready falhou: %v (%s)", err, strings.TrimSpace(string(out))), "")
+		}
+		return nil
+	}
+	bin, err := f.Ferramentas.Caminho("glab")
+	if err != nil {
+		return erroConflito("forja_indisponivel", err.Error(), "")
+	}
+	if out, err := exec.CommandContext(ctx, bin, "mr", "update", prURL, "--ready").CombinedOutput(); err != nil {
+		return erroConflito("retirar_draft_falhou", fmt.Sprintf("glab mr update --ready falhou: %v (%s)", err, strings.TrimSpace(string(out))), "")
+	}
+	return nil
 }

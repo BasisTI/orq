@@ -76,46 +76,15 @@ func PlanejarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		out.Bloqueios = append(out.Bloqueios, central.BloqueioFluxo{Codigo: cod, Causa: causa, Recovery: rec})
 	}
 
-	// 1. Contrato (fornecido ou resolvido pelo seletor em modo estritamente somente leitura).
-	contrato := opts.Contrato
-	if contrato == nil && opts.PedidoSeletor != nil {
-		if ad.Seletor == nil {
-			addBloq("seletor_indisponivel", "adaptador de seleção não configurado", "informe --contrato ou --seletor")
-		} else {
-			req := *opts.PedidoSeletor
-			req.SomenteLeitura = true
-			req.SaidaPath = ""
-			c, _, err := ad.Seletor.Selecionar(ctx, req)
-			if err != nil {
-				addBloq("seletor_falhou", fmt.Sprintf("selecionar-alias.py falhou: %v", err), "corrija a configuração ou escolha de aliases")
-			} else {
-				contrato = &c
-			}
+	// 1. Consulta somente leitura na Central (PlanejarDespacho) para obter autorizacao_onda antes do seletor (B4).
+	var escContratoPrev string
+	var polHashPrev string
+	if opts.Contrato != nil {
+		polHashPrev = opts.Contrato.HashPolitica
+		if opts.Contrato.EscopoAutorizacao != nil {
+			escContratoPrev = opts.Contrato.EscopoAutorizacao.Escopo
 		}
 	}
-	out.Contrato = contrato
-
-	var polHash, escContrato string
-	if contrato != nil {
-		polHash = contrato.HashPolitica
-		if contrato.EscopoAutorizacao != nil {
-			escContrato = contrato.EscopoAutorizacao.Escopo
-		}
-		if _, err := central.ValidarContratoDespacho(*contrato, central.AlvoDespacho{
-			Projeto: opts.US.Projeto,
-			US:      opts.US.Chave(),
-			Papel:   opts.Papel,
-			Rodada:  opts.Rodada,
-			SHA:     opts.SHA,
-		}); err != nil {
-			addBloq("contrato_invalido", err.Error(), "regenere o contrato via selecionar-alias.py")
-		}
-	} else {
-		out.Lacunas = append(out.Lacunas, "contrato_nao_fornecido")
-		addBloq("contrato_ausente", "nenhum contrato de execução validado", "informe --contrato ou --config-orquestrador")
-	}
-
-	// 2. Consulta somente leitura na Central (PlanejarDespacho).
 	pl, err := st.PlanejarDespacho(ctx, coord, opts.US, central.PedidoPlanoDespacho{
 		OndaID:         opts.OndaID,
 		Ciclo:          opts.Ciclo,
@@ -125,8 +94,8 @@ func PlanejarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		VersaoEntrega:  opts.VersaoEntrega,
 		PRURL:          opts.PRURL,
 		SHA:            opts.SHA,
-		PoliticaHash:   polHash,
-		EscopoContrato: escContrato,
+		PoliticaHash:   polHashPrev,
+		EscopoContrato: escContratoPrev,
 		PacoteHash:     opts.PacoteHash,
 		ExigePrevia:    opts.ExigePrevia,
 		PreviaAprovada: opts.PreviaAprovada,
@@ -138,6 +107,48 @@ func PlanejarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	if !pl.Elegivel {
 		out.Elegivel = false
 		out.Bloqueios = append(out.Bloqueios, pl.Bloqueios...)
+	}
+
+	// 2. Contrato (fornecido ou resolvido pelo seletor em modo estritamente somente leitura com escopo da onda).
+	contrato := opts.Contrato
+	if contrato == nil && opts.PedidoSeletor != nil {
+		if ad.Seletor == nil {
+			addBloq("seletor_indisponivel", "adaptador de seleção não configurado", "informe --contrato ou --seletor")
+		} else {
+			req := *opts.PedidoSeletor
+			req.SomenteLeitura = true
+			req.SaidaPath = ""
+			if req.Onda == "" && pl.OndaID > 0 {
+				req.Onda = fmt.Sprintf("%d", pl.OndaID)
+			}
+			if req.EscopoAutorizacao == "" && pl.AutorizacaoOnda != "" {
+				req.EscopoAutorizacao = pl.AutorizacaoOnda
+			}
+			c, _, serr := ad.Seletor.Selecionar(ctx, req)
+			if serr != nil {
+				addBloq("seletor_falhou", fmt.Sprintf("selecionar-alias.py falhou: %v", serr), "corrija a configuração ou escolha de aliases")
+			} else {
+				contrato = &c
+			}
+		}
+	}
+	out.Contrato = contrato
+
+	if contrato != nil {
+		if _, err := central.ValidarContratoDespacho(*contrato, central.AlvoDespacho{
+			Onda:    fmt.Sprintf("%d", pl.OndaID),
+			Projeto: opts.US.Projeto,
+			US:      opts.US.Chave(),
+			Papel:   opts.Papel,
+			Rodada:  opts.Rodada,
+			SHA:     opts.SHA,
+			AteOnda: pl.AutorizacaoOnda,
+		}); err != nil {
+			addBloq("contrato_invalido", err.Error(), "regenere o contrato via selecionar-alias.py")
+		}
+	} else {
+		out.Lacunas = append(out.Lacunas, "contrato_nao_fornecido")
+		addBloq("contrato_ausente", "nenhum contrato de execução validado", "informe --contrato ou --config-orquestrador")
 	}
 
 	// 3. Leitura pura de Git (se repo/worktree informado).
@@ -265,15 +276,23 @@ func PlanejarTransicao(ctx context.Context, st api.Central, coord *central.Coord
 		out.Bloqueios = append(out.Bloqueios, pl.Bloqueios...)
 	}
 
-	if ad.Forja != nil && strings.TrimSpace(opts.PRURL) != "" {
-		stPR, ferr := ad.Forja.ConsultarPR(ctx, opts.PRURL)
-		if ferr != nil {
+	if strings.TrimSpace(opts.PRURL) != "" {
+		if ad.Forja == nil {
 			out.Lacunas = append(out.Lacunas, "forja_indisponivel")
-			addBloq("forja_indisponivel", ferr.Error(), "verifique acesso à forja")
+			addBloq("forja_indisponivel", "adaptador de forja não configurado para confirmar head e estado da PR", "configure gh/glab ou injete adaptador de forja")
 		} else {
-			out.Forja = &stPR
-			if opts.SHA != "" && stPR.HeadSHA != "" && !strings.EqualFold(opts.SHA, stPR.HeadSHA) {
-				addBloq("sha_alterado", fmt.Sprintf("head atual da PR é %s, diferente do relatório %s", stPR.HeadSHA, opts.SHA), "revalide no SHA atual da PR")
+			stPR, ferr := ad.Forja.ConsultarPR(ctx, opts.PRURL)
+			if ferr != nil {
+				out.Lacunas = append(out.Lacunas, "forja_indisponivel")
+				addBloq("forja_indisponivel", ferr.Error(), "verifique acesso à forja")
+			} else {
+				out.Forja = &stPR
+				if stPR.Estado != "" && stPR.Estado != "open" {
+					addBloq("pr_nao_aberta", fmt.Sprintf("PR %s está %s", opts.PRURL, stPR.Estado), "")
+				}
+				if stPR.HeadSHA == "" || (opts.SHA != "" && !strings.EqualFold(opts.SHA, stPR.HeadSHA)) {
+					addBloq("sha_alterado", fmt.Sprintf("head atual da PR é %s, diferente do relatório %s", stPR.HeadSHA, opts.SHA), "revalide no SHA atual da PR")
+				}
 			}
 		}
 	}
