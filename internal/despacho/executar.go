@@ -607,12 +607,31 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	// da tentativa. Só o motivo (evidência) é persistido; o vínculo autorizado (ex.PaneID/ex.SessaoID)
 	// permanece como referência da próxima chamada, de modo que a divergente seja recusada de novo até
 	// uma reconciliação ou sucessão explícita (nova tentativa).
+	// B3 (R6): quando a execução ainda não tem vínculo gravado, a primeira observação (o agente
+	// reutilizado no snapshot, com pane e sessão) passa a ser o vínculo durável já na primeira recusa.
+	// Assim a repetição, um reinício ou outro titular não aceitam a sessão divergente só porque as
+	// leituras seguintes concordam com ela: a sessão inicial é exigida até reconciliação explícita
+	// (nova tentativa) ou até que ela mesma volte.
 	recusarIdentidade := func(codigo, mot, rec string) (ResultadoExecucao, error) {
-		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+		atu := central.AtualizacaoDespachoExecucao{
 			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
 			EtapaAtual: "conferencia_identidade", Estado: central.DespachoFalhaParcial,
 			MotivoErro: &mot,
-		})
+		}
+		if (ex.SessaoID == nil || *ex.SessaoID == "") && sessaoSnapshot != "" {
+			sInicial := sessaoSnapshot
+			atu.SessaoID = &sInicial
+			atu.AgenteNome = &agenteNome
+			if (ex.PaneID == nil || *ex.PaneID == "") && paneSnapshot != "" {
+				pInicial := paneSnapshot
+				atu.PaneID = &pInicial
+			}
+		}
+		if _, uerr := st.AtualizarDespachoExecucao(ctx, coord, opts.US, atu); uerr != nil && atu.SessaoID != nil {
+			// Sem gravar o vínculo inicial não há como garantir a recusa na repetição: a falha
+			// também impede o envio, e o erro devolvido diz isso.
+			return res, erroConflito(codigo, mot+"; vínculo inicial não gravado: "+uerr.Error(), rec)
+		}
 		return res, erroConflito(codigo, mot, rec)
 	}
 	if ex.PaneID != nil && *ex.PaneID != "" && estAg.Pane != "" && estAg.Pane != *ex.PaneID {

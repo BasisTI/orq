@@ -623,3 +623,74 @@ func TestR5S4ConsumoSoDosItensSelecionados(t *testing.T) {
 		t.Fatalf("diário sem o subconjunto aplicado no despacho.enviado")
 	}
 }
+
+// B3 (R6): a primeira divergência A/B acontece antes de existir sessão gravada (o snapshot mostra
+// A e o estado já mostra B). A sessão inicial A vira o vínculo durável na própria recusa: as
+// repetições com B em todas as leituras, um reinício e outro titular não entregam a B; só a volta
+// de A recebe um único envio.
+func TestR6B3PrimeiraDivergenciaSemVinculoGravado(t *testing.T) {
+	ctx, st, c, o, u, r, _ := setupR5(t)
+	sha := strings.Repeat("a", 40)
+	h := &fakeHerdr{suportaSessao: true, textoVisivel: "model: gpt-6.3-astra", snapshot: despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}}}
+	ad := despacho.Adaptadores{Herdr: h, Git: &fakeGit{headSHA: sha, branch: "TG-148"}}
+	opts := despacho.OpcoesExecutar{US: u, OndaID: o.ID, Rodada: 1, Papel: "revisao", SHA: sha,
+		Contrato:    contratoPadrao(u, "revisao", 1, sha, "codex", "gpt-6.3-astra", "gpt", "medium", []string{"gemini"}),
+		WorkspaceID: "wA", AgenteNome: "tg-148_revisor", PromptTexto: "Revise", RaizesLimpeza: r, TitularExecucao: "fixo"}
+	opts.RepoDir = t.TempDir()
+	opts.WorktreeDir = filepath.Join(opts.RepoDir, "wt")
+	opts.Branch = "TG-148"
+	ler := func(snap, est string) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.snapshot.Agents = []despacho.HerdrAgent{{Name: "tg-148_revisor", PaneID: "wA:p9", WorkspaceID: "wA", Kind: "codex", Status: "idle", SessionID: snap}}
+		h.snapshot.Panes = []despacho.HerdrPane{{ID: "wA:p9", WorkspaceID: "wA", CWD: opts.WorktreeDir}}
+		h.estadoPorAg = map[string]despacho.EstadoAgenteHerdr{"tg-148_revisor": {Sinal: "idle", Agente: "tg-148_revisor", Estado: "idle", Pane: "wA:p9", Sessao: est}}
+	}
+	var enviadas []string
+	h.promptResp = func(a, _, s string) (despacho.ResultadoPromptHerdr, error) {
+		enviadas = append(enviadas, s)
+		return despacho.ResultadoPromptHerdr{Sinal: "entregue", Agente: a, Estado: "working", Sessao: s}, nil
+	}
+	conferir := func(etapa, querSessao, querEstado string) {
+		t.Helper()
+		s, e := sessaoGravadaR5(t, ctx, st, &c, u)
+		if s != querSessao || e != querEstado {
+			t.Fatalf("%s: Store sessão %q estado %s; esperava %q %s", etapa, s, e, querSessao, querEstado)
+		}
+	}
+	// 1ª chamada: snapshot A, estado B, nenhuma sessão gravada ainda.
+	ler("A", "B")
+	if _, err := despacho.ExecutarDespacho(ctx, st, &c, ad, opts); err == nil || !strings.Contains(err.Error(), "sessao_alterada") {
+		t.Fatalf("primeira divergência: esperava sessao_alterada, veio %v", err)
+	}
+	conferir("primeira divergência", "A", central.DespachoFalhaParcial)
+	// Repetições (equivalentes a reinício do processo com o mesmo titular) com B nas duas leituras.
+	ler("B", "B")
+	for i := 0; i < 2; i++ {
+		if _, err := despacho.ExecutarDespacho(ctx, st, &c, ad, opts); err == nil || !strings.Contains(err.Error(), "sessao_alterada") {
+			t.Fatalf("repetição %d: esperava sessao_alterada, veio %v", i, err)
+		}
+		conferir("repetição", "A", central.DespachoFalhaParcial)
+	}
+	// Concorrência: outro titular não assume a tentativa nem envia.
+	outro := opts
+	outro.TitularExecucao = "outro"
+	if _, err := despacho.ExecutarDespacho(ctx, st, &c, ad, outro); err == nil {
+		t.Fatalf("outro titular aceito")
+	}
+	if len(enviadas) != 0 || h.prompts.Load() != 0 {
+		t.Fatalf("envio à sessão substituta: %v", enviadas)
+	}
+	// Recuperação legítima: A volta; um envio a A, replay sem reenvio.
+	ler("A", "A")
+	for i := 0; i < 2; i++ {
+		res, err := despacho.ExecutarDespacho(ctx, st, &c, ad, opts)
+		if err != nil || !res.PromptEnviado {
+			t.Fatalf("recuperação %d: %+v err=%v", i, res, err)
+		}
+	}
+	if len(enviadas) != 1 || enviadas[0] != "A" {
+		t.Fatalf("esperava um envio a A, veio %v", enviadas)
+	}
+	conferir("recuperação", "A", central.DespachoEnviado)
+}
