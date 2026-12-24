@@ -741,7 +741,10 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 				}
 			}
 		}
-		envPane := map[string]string{}
+		envPane := map[string]string{
+			"AI_MEMORY_SESSION_ORIGIN": "automation",
+			"AI_MEMORY_AUTO_HANDOFF":   "off",
+		}
 		if opts.RaizesLimpeza.Tmp != "" {
 			envPane["TMPDIR"] = opts.RaizesLimpeza.PastaTmp(opts.US)
 		}
