@@ -1,0 +1,43 @@
+workspace = "basis"
+project = "orq"
+
+[recall]
+extra_scopes = "basis/skills, basis/taiga-cli, basis/argocd-apps"
+
+[briefing]
+inject_on_session_start = "true"
+max_chars = 4000
+include_extra_scopes = "true"
+
+[capture]
+ignore_paths = [
+  "**/*vault*",
+  "*vault*",
+  "**/*secret*",
+  "*secret*",
+  "**/*credential*",
+  "*credential*",
+  "**/*password*",
+  "*password*",
+  "**/.env*",
+  ".env*",
+  "**/*.key",
+  "*.key",
+  "**/*.pem",
+  "*.pem",
+  "**/*.p12",
+  "*.p12",
+  "**/*.jks",
+  "*.jks",
+  "**/id_rsa*",
+  "id_rsa*",
+  "**/id_ed25519*",
+  "id_ed25519*",
+  "**/kubeconfig*",
+  "kubeconfig*",
+  "**/.kube/**",
+  "**/.netrc",
+  ".netrc",
+  "**/.pgpass",
+  ".pgpass",
+]
