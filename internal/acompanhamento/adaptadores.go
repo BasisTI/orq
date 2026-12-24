@@ -38,6 +38,7 @@ type ResultadoValidacaoRelatorio struct {
 	AchadosBloqueantes *int   `json:"achados_bloqueantes,omitempty"`
 	AchadosSerios      *int   `json:"achados_serios,omitempty"`
 	AchadosMenores     *int   `json:"achados_menores,omitempty"`
+	CausaRetorno       string `json:"causa_retorno,omitempty"`
 }
 
 // PedidoValidacaoRelatorio define os critérios estritos de validação de um relatório.
@@ -134,6 +135,12 @@ func (v ValidadorScriptRelatorio) Validar(ctx context.Context, req PedidoValidac
 	}
 	if errC := tmpArq.Close(); errC != nil {
 		return ResultadoValidacaoRelatorio{}, errC
+	}
+	// Menor R4: a captura preserva a data do original, para que a antiguidade (--inicio-epoch)
+	// seja conferida contra a disponibilidade real do relatório e não contra o instante da cópia.
+	if errT := os.Chtimes(tmpPath, info.ModTime(), info.ModTime()); errT != nil {
+		_ = os.Remove(tmpPath)
+		return ResultadoValidacaoRelatorio{}, errT
 	}
 	_ = os.Chmod(tmpPath, 0o400)
 	defer func() {
@@ -234,42 +241,39 @@ func (v ValidadorScriptRelatorio) Validar(ctx context.Context, req PedidoValidac
 		}
 	}
 	if res.Valido && req.Papel == "revisao" {
-		// S2: extrai veredito canônico compartilhado com a Store e contagens a partir da captura imutável
-		// já validada (rawAntes == rawDepois == rawTmpDepois, sem releitura posterior).
-		ver, bloq, ser, men, invalidoOuAmbiguo := extrairVereditoEAchadosRelatorio(string(rawAntes))
-		if invalidoOuAmbiguo {
+		// S2 (R5): o parecer vem do mesmo extrator que o validador da #148 usa na transição
+		// (central.ExtrairParecerRevisao), sobre a captura imutável já validada. Veredito e
+		// contagens que chegam ao coordenador são exatamente os que a transição aplica.
+		parecer := central.ExtrairParecerRevisao(string(rawAntes))
+		switch {
+		case parecer.Erro != "":
 			res.Valido = false
-			res.Motivo = "revisao_veredito_invalido_ou_ambiguo"
-		} else {
-			if strings.TrimSpace(res.Veredito) == "" && ver != "" {
-				res.Veredito = ver
-			} else if strings.TrimSpace(res.Veredito) != "" {
-				if norm, ok := central.NormalizarVereditoRevisao(res.Veredito); ok {
-					res.Veredito = norm
-				} else {
-					res.Valido = false
-					res.Motivo = "revisao_veredito_invalido"
-				}
-			}
-			if res.AchadosBloqueantes == nil && bloq != nil {
-				res.AchadosBloqueantes = bloq
-			}
-			if res.AchadosSerios == nil && ser != nil {
-				res.AchadosSerios = ser
-			}
-			if res.AchadosMenores == nil && men != nil {
-				res.AchadosMenores = men
+			res.Motivo = "revisao_" + parecer.Erro
+		case strings.TrimSpace(res.Veredito) != "":
+			// O validador externo também declarou veredito: precisa coincidir com o parecer.
+			if norm, ok := central.NormalizarVereditoRevisao(res.Veredito); !ok || norm != parecer.Veredito {
+				res.Valido = false
+				res.Motivo = "revisao_veredito_divergente_do_validador"
 			}
 		}
 		if res.Valido {
-			verCanon, ok := central.NormalizarVereditoRevisao(res.Veredito)
-			if !ok || res.AchadosBloqueantes == nil || res.AchadosSerios == nil {
+			divergeContagem := func(externo *int, extraido int) bool { return externo != nil && *externo != extraido }
+			if divergeContagem(res.AchadosBloqueantes, parecer.Achados.Bloqueante) || divergeContagem(res.AchadosSerios, parecer.Achados.Serio) ||
+				(parecer.MenorInformado && divergeContagem(res.AchadosMenores, parecer.Achados.Menor)) {
 				res.Valido = false
-				res.Motivo = "revisao_sem_veredito_ou_contagens"
-			} else if verCanon == "aprovada" && (*res.AchadosBloqueantes > 0 || *res.AchadosSerios > 0) {
-				res.Valido = false
-				res.Motivo = "revisao_aprovada_contradiz_achados_impeditivos"
+				res.Motivo = "revisao_contagens_divergentes_do_validador"
 			}
+		}
+		if res.Valido {
+			b, s := parecer.Achados.Bloqueante, parecer.Achados.Serio
+			res.Veredito = parecer.Veredito
+			res.AchadosBloqueantes = &b
+			res.AchadosSerios = &s
+			if parecer.MenorInformado {
+				m := parecer.Achados.Menor
+				res.AchadosMenores = &m
+			}
+			res.CausaRetorno = parecer.Causa
 		}
 	}
 	if !res.Valido && res.Motivo == "" {
@@ -466,11 +470,8 @@ func ehSHA40Hex(s string) bool {
 }
 
 var (
-	// S2: aceita texto simples e Markdown com `:` antes ou depois de `**`/`__`/`*` e captura chave e valor completo.
-	reVereditoRel = regexp.MustCompile(`(?im)^\s*(?:[-*]\s*)?(?:(?:\*\*|__|\*)?\s*(veredito|resultado)\s*(?:\*\*|__|\*)?\s*[:—-]|(?:\*\*|__|\*)\s*(veredito|resultado)\s*[:—-]\s*(?:\*\*|__|\*))\s*(.+?)\s*$`)
-	reAchadosRel  = regexp.MustCompile(`(?i)bloqueante\s*=\s*(\d+)\s*[,; ]+\s*serio\s*=\s*(\d+)(?:\s*[,; ]+\s*menor\s*=\s*(\d+))?`)
-	reRodadaRel   = regexp.MustCompile(`(?im)^\s*(?:[-*]\s*)?(?:\*\*)?rodada(?:\*\*)?\s*[:—-]\s*(\d+)\b`)
-	rePRURLRel    = regexp.MustCompile(`https?://[^\s|)>]+/(?:pull|merge_requests)/\d+`)
+	reRodadaRel = regexp.MustCompile(`(?im)^\s*(?:[-*]\s*)?(?:\*\*)?rodada(?:\*\*)?\s*[:—-]\s*(\d+)\b`)
+	rePRURLRel  = regexp.MustCompile(`https?://[^\s|)>]+/(?:pull|merge_requests)/\d+`)
 )
 
 func extrairPRURLRelatorio(conteudo, prEsperada string) string {
@@ -486,57 +487,6 @@ func extrairPRURLRelatorio(conteudo, prEsperada string) string {
 		}
 	}
 	return strings.TrimSpace(urls[0])
-}
-
-func extrairVereditoEAchadosRelatorio(conteudo string) (veredito string, bloq, ser, men *int, invalidoOuAmbiguo bool) {
-	var vereditoValido string
-	var temLinha bool
-	for _, m := range reVereditoRel.FindAllStringSubmatch(conteudo, -1) {
-		if len(m) < 4 {
-			continue
-		}
-		chave := strings.ToLower(strings.TrimSpace(m[1]))
-		if chave == "" {
-			chave = strings.ToLower(strings.TrimSpace(m[2]))
-		}
-		valor := m[3]
-		temLinha = true
-		norm, ok := central.NormalizarVereditoRevisao(valor)
-		if !ok {
-			// S2: qualquer linha explícita "Veredito:" com valor truncado/inválido (ex.: "Veredito: com")
-			// invalida a extração mesmo se existir outra linha "Resultado: aprovada".
-			if chave == "veredito" {
-				invalidoOuAmbiguo = true
-			}
-			continue
-		}
-		if vereditoValido == "" {
-			vereditoValido = norm
-		} else if vereditoValido != norm {
-			ehAprov1 := vereditoValido == "aprovada"
-			ehAprov2 := norm == "aprovada"
-			if ehAprov1 != ehAprov2 {
-				invalidoOuAmbiguo = true
-			}
-		}
-	}
-	if temLinha && !invalidoOuAmbiguo {
-		veredito = vereditoValido
-	}
-	if m := reAchadosRel.FindStringSubmatch(conteudo); len(m) >= 3 {
-		if b, err := strconv.Atoi(m[1]); err == nil {
-			bloq = &b
-		}
-		if s, err := strconv.Atoi(m[2]); err == nil {
-			ser = &s
-		}
-		if len(m) >= 4 && m[3] != "" {
-			if mn, err := strconv.Atoi(m[3]); err == nil {
-				men = &mn
-			}
-		}
-	}
-	return veredito, bloq, ser, men, invalidoOuAmbiguo
 }
 
 // corroborarProcessosNaoShell consulta `herdr pane process-info --pane <pane>` + `ps -eo pid=,ppid=,comm=`

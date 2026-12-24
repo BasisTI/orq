@@ -154,6 +154,7 @@ type RelatorioValidado struct {
 	Veredito      string                  `json:"veredito"` // entregue | aprovada | devolvida | bloqueada | falhou
 	Achados       *central.AchadosRevisao `json:"achados,omitempty"`
 	CausaRetorno  string                  `json:"causa_retorno,omitempty"`
+	ParecerErro   string                  `json:"parecer_erro,omitempty"` // defeito do parecer de revisão (central.ExtrairParecerRevisao)
 	Motivo        string                  `json:"motivo,omitempty"`
 	ObservadoEm   string                  `json:"observado_em"`
 }
@@ -765,6 +766,22 @@ func (v ExecValidadorRelatorio) Validar(ctx context.Context, arquivo, repo, prUR
 		if ach, aerr := central.ParseAchados(strings.TrimSpace(m[1])); aerr == nil {
 			res.Achados = ach
 		}
+	}
+	// S2 (R5 da #149): o parecer de revisão vem do mesmo extrator que o acompanhamento usa
+	// (central.ExtrairParecerRevisao). "Veredito: com achados" chega como devolvida, com todas as
+	// linhas de contagem conferidas entre si. Sem nenhum veredito de revisão (relatório de
+	// implementação, "Resultado: entregue"), mantém a leitura acima; qualquer outro defeito do
+	// parecer fica em ParecerErro e a transição de revisão o recusa.
+	switch parecer := central.ExtrairParecerRevisao(texto); parecer.Erro {
+	case "":
+		res.Veredito = parecer.Veredito
+		res.Achados = parecer.Achados
+		if parecer.Causa != "" {
+			res.CausaRetorno = parecer.Causa
+		}
+	case "veredito_ausente":
+	default:
+		res.ParecerErro = parecer.Erro
 	}
 	if !res.Valido {
 		mot := res.Motivo

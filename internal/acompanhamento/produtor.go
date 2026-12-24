@@ -191,16 +191,30 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 			})
 			if err == nil && vr.Existe {
 				if vr.Valido {
-					// B6: dupla conferência de identidade DEPOIS da leitura atômica do relatório quando
-					// o alvo possui vínculo de sessão/pane esperado.
+					// B6: dupla conferência de identidade DEPOIS da leitura atômica do relatório.
+					// A leitura de identidade é sempre repetida, mesmo sem sessão/pane esperados,
+					// para recusar troca de sessão/pane entre as duas extremidades da leitura e
+					// nunca converter a sessão esperada em sessão observada.
 					sessaoObservada := estAntes.SessaoID
-					if herdrConsultado && (alvo.SessaoEsperada != "" || alvo.PaneEsperado != "") {
+					if herdrConsultado {
 						estRelDepois, errDep := p.Herdr.Estado(ctx, alvo.Agente)
 						cont.Herdr += estRelDepois.ChamadasHerdr
-						if errDep != nil ||
-							(alvo.PaneEsperado != "" && estRelDepois.PaneID != "" && estRelDepois.PaneID != alvo.PaneEsperado) ||
-							(alvo.SessaoEsperada != "" && estRelDepois.SessaoID != alvo.SessaoEsperada) ||
-							(estAntes.SessaoID != "" && estRelDepois.SessaoID != estAntes.SessaoID) {
+						motivoDiv := ""
+						switch {
+						case errDep != nil || estRelDepois.Estado == "erro":
+							motivoDiv = "herdr_estado_falhou_apos_relatorio"
+						case estRelDepois.Estado == "sumiu":
+							motivoDiv = "agente_sumiu_durante_leitura_relatorio"
+						case alvo.PaneEsperado != "" && estRelDepois.PaneID != alvo.PaneEsperado:
+							motivoDiv = "pane_trocado_durante_leitura_relatorio"
+						case alvo.SessaoEsperada != "" && estRelDepois.SessaoID != alvo.SessaoEsperada:
+							motivoDiv = "sessao_trocada_durante_leitura_relatorio"
+						case estAntes.SessaoID != estRelDepois.SessaoID:
+							motivoDiv = "sessao_trocada_durante_leitura_relatorio"
+						case estAntes.PaneID != estRelDepois.PaneID:
+							motivoDiv = "pane_trocado_durante_leitura_relatorio"
+						}
+						if motivoDiv != "" {
 							st.EstadoObservado = central.ObsEstadoDesconhecido
 							_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
 								OndaID:         alvo.OndaID,
@@ -215,7 +229,7 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 								Evidencia: central.EvidenciaObservacaoLocal{
 									Fonte:        central.FonteHerdr,
 									EstadoAgente: estRelDepois.Estado,
-									MotivoCodigo: "sessao_trocada_durante_leitura_relatorio",
+									MotivoCodigo: motivoDiv,
 									OcorrenciaID: fmt.Sprintf("rel-vinc-%d", agora.Unix()/60),
 								},
 								EstadoLocal: &st,

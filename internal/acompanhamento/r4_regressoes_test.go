@@ -21,7 +21,7 @@ import (
 // Regressões permanentes R4 (S2, B6, B5, S1)
 // ============================================================================
 
-// S2 — Representação canônica compartilhada (`com_achados`) funciona ponta a ponta
+// S2 — Representação canônica compartilhada (`devolvida`) funciona ponta a ponta
 // (extração -> ingestão na Store -> feed), rejeita `"Veredito: com"` mesmo com `"Resultado: aprovada"`,
 // e protege contra troca/restauração do arquivo durante a execução do validador externo.
 func TestRegressaoR4_S2_DevolvidaComAchadosECapturaImutavel(t *testing.T) {
@@ -54,7 +54,7 @@ sys.exit(0 if ok else 1)
 `, sha40A)), 0o755)
 	val := acompanhamento.ValidadorScriptRelatorio{PythonBin: "/usr/bin/python3", Script: stubOK}
 
-	// 1. Devolução com "Veredito: com achados" + serio=1 deve chegar ao feed como relatorio_entregue com "com_achados".
+	// 1. Devolução com "Veredito: com achados" + serio=1 deve chegar ao feed como relatorio_entregue com "devolvida".
 	relDev := filepath.Join(tmpDir, "devolvida.md")
 	_ = os.WriteFile(relDev, []byte(fmt.Sprintf("# Rev\nRodada: 1\nVeredito: com achados\n- Achados: bloqueante=0, serio=1, menor=0\n| orq | %s | %s |\n", pr, sha40A)), 0o600)
 	prod := acompanhamento.Produtor{St: st, Validador: val, Herdr: &fakeHerdrObs{}}
@@ -68,12 +68,12 @@ sys.exit(0 if ok else 1)
 	feed, _ := st.ConsultarAcompanhamento(ctx, &coord, central.PedidoConsultaAcompanhamento{OndaID: onda.ID})
 	achouDev := false
 	for _, ev := range feed.Eventos {
-		if ev.Tipo == central.TipoEventoRelatorioEntregue && ev.Evidencia["relatorio_veredito"] == "com_achados" {
+		if ev.Tipo == central.TipoEventoRelatorioEntregue && ev.Evidencia["relatorio_veredito"] == "devolvida" {
 			achouDev = true
 		}
 	}
 	if !achouDev {
-		t.Fatalf("S2: devolução com_achados não chegou ao feed: %+v", feed.Eventos)
+		t.Fatalf("S2: devolução 'com achados' não chegou ao feed como devolvida: %+v", feed.Eventos)
 	}
 
 	// 2. "Veredito: com" seguido de "Resultado: aprovada" DEVE ser rejeitado (sem falso aceite).

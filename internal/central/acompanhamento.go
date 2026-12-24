@@ -567,29 +567,129 @@ func usoAcomp(causa string) error {
 	return uso(causa, "revise os parâmetros do acompanhamento")
 }
 
-// NormalizarVereditoRevisao converte e valida o veredito de um relatório de revisão para a
-// representação canônica compartilhada entre extrator, adaptador, Store e consumo (S2).
-// Rejeita valores truncados (ex.: "com"), livres ou fora do conjunto fechado do contrato.
-func NormalizarVereditoRevisao(bruto string) (string, bool) {
-	s := strings.TrimSpace(bruto)
-	s = strings.Trim(s, "*_`\"' ")
-	s = strings.TrimRight(s, ".;,")
-	s = strings.Trim(s, "*_`\"' ")
-	s = strings.ToLower(strings.Join(strings.Fields(s), " "))
-	switch s {
-	case "aprovada", "aprovado":
-		return "aprovada", true
-	case "com achados", "com_achados", "com-achados":
-		return "com_achados", true
-	case "devolvida", "devolvido":
-		return "devolvida", true
-	case "bloqueada", "bloqueado":
-		return "bloqueada", true
-	case "reprovada", "reprovado":
-		return "reprovada", true
-	default:
-		return "", false
+// CodigoReservaNaoAtiva é o conflito de uma entrega cuja reserva já foi liberada ou expirou (B6 R5).
+const CodigoReservaNaoAtiva = "reserva_nao_ativa"
+
+// MotivoResultadoDivergenteTentativa marca o relatório que substituiu, na mesma tentativa, a
+// entrega já registrada (B6 R5). Gera relatorio_invalido para inspeção, nunca nova transição.
+const MotivoResultadoDivergenteTentativa = "resultado_divergente_na_tentativa"
+
+// CodigoRelatorioDivergeVigente é o conflito da transição que tenta aplicar um relatório diferente
+// do resultado vigente registrado pelo acompanhamento para a mesma tentativa (B6 R5).
+const CodigoRelatorioDivergeVigente = "relatorio_diverge_do_resultado_vigente"
+
+// validarRelatorioVigenteTentativaTx garante, dentro da transação da transição, que o relatório
+// aplicado corresponde ao resultado vigente já registrado pelo acompanhamento para a mesma
+// tentativa (reserva/geração, versão, rodada, PR e SHA). Sem evento vigente para a tentativa,
+// preserva o fluxo sem produtor local; havendo evento, hash, veredito e contagens precisam bater.
+func validarRelatorioVigenteTentativaTx(ctx context.Context, tx *tx, ondaID int64, projeto string, ref, ciclo, rodada, versao int, prURL, sha, relatorioHash, veredito string, reservaID, geracao *int64, achados *AchadosRevisao) error {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT seq, evidencia_json FROM acompanhamento_evento
+		WHERE onda_id = ? AND projeto = ? AND ref = ? AND ciclo = ? AND rodada = ?
+		  AND tipo = ?
+		ORDER BY seq ASC`, ondaID, projeto, ref, ciclo, rodada, TipoEventoRelatorioEntregue)
+	if err != nil {
+		return err
 	}
+	defer rows.Close()
+	num := func(m map[string]any, k string) (int64, bool) {
+		switch v := m[k].(type) {
+		case float64:
+			return int64(v), true
+		case int64:
+			return v, true
+		case int:
+			return int64(v), true
+		case json.Number:
+			n, err := v.Int64()
+			return n, err == nil
+		}
+		return 0, false
+	}
+	str := func(m map[string]any, k string) string {
+		s, _ := m[k].(string)
+		return strings.TrimSpace(s)
+	}
+	alvoRes := int64(0)
+	if reservaID != nil && *reservaID > 0 {
+		alvoRes = *reservaID
+	}
+	alvoGer := int64(0)
+	if geracao != nil && *geracao > 0 {
+		alvoGer = *geracao
+	}
+	for rows.Next() {
+		var seq int64
+		var raw string
+		if err := rows.Scan(&seq, &raw); err != nil {
+			return err
+		}
+		ev := map[string]any{}
+		if json.Unmarshal([]byte(raw), &ev) != nil {
+			continue
+		}
+		if str(ev, "relatorio_papel") != "revisao" {
+			continue
+		}
+		r, okRes := num(ev, "reserva_id")
+		if !okRes || r <= 0 || alvoRes <= 0 || r != alvoRes {
+			continue
+		}
+		if g, okGer := num(ev, "reserva_geracao"); okGer && g > 0 {
+			if alvoGer > 0 && g != alvoGer {
+				continue
+			}
+		} else if alvoGer > 0 {
+			continue
+		}
+		if v, okVer := num(ev, "versao_entrega"); okVer && v > 0 && int(v) != versao {
+			continue
+		}
+		if evPR := str(ev, "pr_url"); evPR != "" && !strings.EqualFold(evPR, strings.TrimSpace(prURL)) {
+			continue
+		}
+		if evSHA := str(ev, "sha_alvo"); evSHA != "" && !strings.EqualFold(evSHA, strings.TrimSpace(sha)) {
+			continue
+		}
+		// Evento vigente da mesma tentativa/PR/SHA/versão encontrado: exige o mesmo resultado.
+		hashVigente := str(ev, "relatorio_hash")
+		if strings.TrimSpace(relatorioHash) == "" || !strings.EqualFold(hashVigente, strings.TrimSpace(relatorioHash)) {
+			return conflito(CodigoRelatorioDivergeVigente,
+				fmt.Sprintf("relatório (hash %q) diverge do resultado vigente registrado pelo acompanhamento (hash %q) para a tentativa da reserva %d", strings.TrimSpace(relatorioHash), hashVigente, r),
+				"aplique exatamente o resultado vigente da tentativa ou abra nova entrega")
+		}
+		if vEv := strings.ToLower(str(ev, "relatorio_veredito")); vEv != "" && !strings.EqualFold(vEv, strings.TrimSpace(veredito)) {
+			return conflito(CodigoRelatorioDivergeVigente,
+				fmt.Sprintf("veredito %q diverge do resultado vigente %q registrado pelo acompanhamento para a tentativa", veredito, vEv),
+				"aplique exatamente o resultado vigente da tentativa")
+		}
+		if achados != nil {
+			if b, ok := num(ev, "achados_bloqueantes"); ok && int(b) != achados.Bloqueante {
+				return conflito(CodigoRelatorioDivergeVigente,
+					fmt.Sprintf("contagem de bloqueantes %d diverge do resultado vigente %d registrado pelo acompanhamento", achados.Bloqueante, b),
+					"preserve as contagens vigentes do parecer")
+			}
+			if s, ok := num(ev, "achados_serios"); ok && int(s) != achados.Serio {
+				return conflito(CodigoRelatorioDivergeVigente,
+					fmt.Sprintf("contagem de sérios %d diverge do resultado vigente %d registrado pelo acompanhamento", achados.Serio, s),
+					"preserve as contagens vigentes do parecer")
+			}
+			if m, ok := num(ev, "achados_menores"); ok && int(m) != achados.Menor {
+				return conflito(CodigoRelatorioDivergeVigente,
+					fmt.Sprintf("contagem de menores %d diverge do resultado vigente %d registrado pelo acompanhamento", achados.Menor, m),
+					"preserve as contagens vigentes do parecer")
+			}
+		}
+	}
+	return rows.Err()
+}
+
+// NormalizarVereditoRevisao converte e valida o veredito de um relatório de revisão para a
+// representação canônica compartilhada entre extrator, adaptador, Store e a transição da #148
+// (S2 R5): aprovada, devolvida, bloqueada ou falhou. "com achados" e "reprovada" chegam como
+// devolvida, que é o resultado que a transição aplica. Rejeita valores truncados (ex.: "com").
+func NormalizarVereditoRevisao(bruto string) (string, bool) {
+	return VereditoTransicaoRevisao(bruto)
 }
 
 func sanitizarEvidenciaLocal(ev EvidenciaObservacaoLocal) (map[string]any, error) {
@@ -609,7 +709,7 @@ func sanitizarEvidenciaLocal(ev EvidenciaObservacaoLocal) (map[string]any, error
 	if ev.RelatorioVeredito != "" {
 		v, ok := NormalizarVereditoRevisao(ev.RelatorioVeredito)
 		if !ok {
-			return nil, usoAcomp(fmt.Sprintf("relatorio_veredito %q inválido; use veredito canônico (aprovada, com_achados, devolvida, bloqueada, reprovada)", ev.RelatorioVeredito))
+			return nil, usoAcomp(fmt.Sprintf("relatorio_veredito %q inválido; use veredito canônico (aprovada, devolvida, bloqueada, falhou)", ev.RelatorioVeredito))
 		}
 		// S2: aprovação com achados bloqueantes ou sérios > 0 é contradição proibida.
 		if v == "aprovada" && ((ev.AchadosBloqueantes != nil && *ev.AchadosBloqueantes > 0) || (ev.AchadosSerios != nil && *ev.AchadosSerios > 0)) {
@@ -738,13 +838,21 @@ func acaoParaObservacaoLocal(tipo string, ev EvidenciaObservacaoLocal) string {
 	}
 }
 
-func chaveDedupObservacaoLocal(ondaID int64, projeto string, ref, ciclo, rodada int, reservaID, reservaGeracao int64, tipo string, ev EvidenciaObservacaoLocal) string {
+func chaveDedupObservacaoLocal(ondaID int64, projeto string, ref, ciclo, rodada int, reservaID, reservaGeracao, despachoID int64, tipo string, ev EvidenciaObservacaoLocal) string {
 	usParte := ""
 	if projeto != "" && ref > 0 {
 		usParte = fmt.Sprintf("%s/%d", projeto, ref)
 	}
 	switch tipo {
 	case TipoEventoRelatorioEntregue:
+		// B6 (R5): a entrega vinculada a uma tentativa é única por tentativa (sem hash nem SHA na
+		// chave). Sem vínculo de tentativa a entrega não é acionável e mantém a chave por conteúdo.
+		switch {
+		case despachoID > 0:
+			return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:%s:tent:d%d:v%d", ondaID, usParte, ciclo, rodada, ev.RelatorioPapel, tipo, despachoID, ev.VersaoEntrega)
+		case reservaID > 0:
+			return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:%s:tent:res%d:g%d:v%d", ondaID, usParte, ciclo, rodada, ev.RelatorioPapel, tipo, reservaID, reservaGeracao, ev.VersaoEntrega)
+		}
 		return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:%s:%s:%s", ondaID, usParte, ciclo, rodada, ev.RelatorioPapel, tipo, ev.SHAAlvo, ev.RelatorioHash)
 	case TipoEventoRelatorioInvalido:
 		return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:%s:%s", ondaID, usParte, ciclo, rodada, tipo, ev.RelatorioHash, ev.MotivoCodigo)
@@ -900,6 +1008,25 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 					fmt.Sprintf("papel %q diverge do papel %q da reserva %d", obs.Papel, resPapel, obs.ReservaID),
 					"use o papel vinculado à reserva")
 			}
+			// B6 (R5): a entrega só vale enquanto a tentativa está viva. Reserva liberada ou
+			// expirada é conferida aqui, na mesma transação que grava o evento, e não na descoberta
+			// dos alvos (que pode ter acontecido antes da liberação).
+			if obs.Tipo == TipoEventoRelatorioEntregue {
+				rAtual, errR := reservaPorID(ctx, tx, obs.ReservaID)
+				if errR != nil {
+					return errR
+				}
+				if rAtual.Estado != ReservaAtiva {
+					return conflito(CodigoReservaNaoAtiva,
+						fmt.Sprintf("reserva %d da tentativa está %s; a entrega não pode mais gerar decisão", obs.ReservaID, rAtual.Estado),
+						"reconcilie a tentativa vigente antes de aceitar a entrega")
+				}
+				if rAtual.VenceEm <= s.agora() {
+					return conflito(CodigoReservaNaoAtiva,
+						fmt.Sprintf("reserva %d da tentativa venceu em %s; a entrega não pode mais gerar decisão", obs.ReservaID, rAtual.VenceEm),
+						"renove a reserva ou obtenha uma nova tentativa antes de aceitar a entrega")
+				}
+			}
 			evMap["reserva_id"] = obs.ReservaID
 			evMap["reserva_geracao"] = resGer
 			temVinculoReserva = true
@@ -939,6 +1066,12 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 				return conflito("rodada_despacho_divergente",
 					fmt.Sprintf("rodada %d diverge da rodada %d do despacho %d", obs.Rodada, despRodada, obs.DespachoID),
 					"valide o relatório contra a rodada real do despacho")
+			}
+			if obs.Tipo == TipoEventoRelatorioEntregue && despVersaoEntrega > 0 && obs.Evidencia.VersaoEntrega <= 0 {
+				// B6 (R5): com despacho vinculado, a versão da entrega faz parte da identidade da tentativa.
+				return conflito("versao_entrega_obrigatoria_do_despacho",
+					fmt.Sprintf("despacho %d exige confirmação da versao_entrega %d", obs.DespachoID, despVersaoEntrega),
+					"valide o relatório contra a versão de entrega do despacho")
 			}
 			if obs.Tipo == TipoEventoRelatorioEntregue && despVersaoEntrega > 0 && obs.Evidencia.VersaoEntrega > 0 && obs.Evidencia.VersaoEntrega != despVersaoEntrega {
 				return conflito("versao_entrega_divergente",
@@ -1084,7 +1217,7 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 			}
 		}
 
-		chave := chaveDedupObservacaoLocal(obs.OndaID, proj, refNum, ciclo, obs.Rodada, obs.ReservaID, obs.ReservaGeracao, obs.Tipo, obs.Evidencia)
+		chave := chaveDedupObservacaoLocal(obs.OndaID, proj, refNum, ciclo, obs.Rodada, obs.ReservaID, obs.ReservaGeracao, obs.DespachoID, obs.Tipo, obs.Evidencia)
 		acao := acaoParaObservacaoLocal(obs.Tipo, obs.Evidencia)
 		// B6: nunca sugerir executar_transicao sem vínculo de tentativa comprovado (despacho ou reserva+geração).
 		if obs.Tipo == TipoEventoRelatorioEntregue && !temVinculoDespacho && !temVinculoReserva {
@@ -1104,6 +1237,46 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 			ocorridoEm:   obs.OcorridoEm,
 			maquinaID:    maqEfetiva,
 		})
+		if err != nil {
+			return err
+		}
+		// B6 (R5): um resultado vigente por tentativa. A chave da entrega identifica a tentativa
+		// (despacho ou reserva+geração, papel e versão) sem o hash do arquivo; um relatório
+		// substituído na mesma tentativa colide com a entrega vigente e vira relatorio_invalido para
+		// inspeção, nunca uma segunda recomendação de transição. Replays do mesmo conteúdo seguem
+		// idempotentes; replays do conteúdo substituído deduplicam pelo hash novo.
+		if !novo && obs.Tipo == TipoEventoRelatorioEntregue && (temVinculoDespacho || temVinculoReserva) {
+			hashVigente, _ := out.Evidencia["relatorio_hash"].(string)
+			if hashNovo, _ := evMap["relatorio_hash"].(string); hashNovo != "" && !strings.EqualFold(hashNovo, hashVigente) {
+				evInv := map[string]any{
+					"relatorio_hash":         hashNovo,
+					"relatorio_hash_vigente": hashVigente,
+					"relatorio_papel":        obs.Papel,
+					"motivo_codigo":          MotivoResultadoDivergenteTentativa,
+					"evento_vigente_uid":     out.EventoUID,
+				}
+				for _, k := range []string{"reserva_id", "reserva_geracao", "despacho_id", "sha_alvo", "pr_url", "versao_entrega"} {
+					if v, ok := evMap[k]; ok {
+						evInv[k] = v
+					}
+				}
+				evidInv := EvidenciaObservacaoLocal{RelatorioHash: hashNovo, MotivoCodigo: MotivoResultadoDivergenteTentativa}
+				out, novo, err = s.emitirEventoAcompanhamentoTx(ctx, tx, novoEventoAcomp{
+					chaveDedup:   chaveDedupObservacaoLocal(obs.OndaID, proj, refNum, ciclo, obs.Rodada, obs.ReservaID, obs.ReservaGeracao, obs.DespachoID, TipoEventoRelatorioInvalido, evidInv),
+					ondaID:       obs.OndaID,
+					projeto:      proj,
+					ref:          refNum,
+					ciclo:        ciclo,
+					rodada:       obs.Rodada,
+					tipo:         TipoEventoRelatorioInvalido,
+					origemTipo:   OrigemAcompObsLocal,
+					evidencia:    evInv,
+					acaoPossivel: AcaoInspecionarRelatorioInv,
+					ocorridoEm:   obs.OcorridoEm,
+					maquinaID:    maqEfetiva,
+				})
+			}
+		}
 		return err
 	})
 	if err == nil && novo {

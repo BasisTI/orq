@@ -8,9 +8,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -18,14 +21,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/BasisTI/orq/internal/acompanhamento"
-	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/apiteste"
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/consumo"
 	"github.com/BasisTI/orq/internal/despacho"
-	"github.com/BasisTI/orq/internal/limpeza"
 	"github.com/BasisTI/orq/internal/oidcfalso"
-	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/pgteste"
 	"github.com/BasisTI/orq/internal/refs"
 )
@@ -67,8 +67,19 @@ func envServidorIsolado(bancoURL, emissor, clientID, segredo, urlPublica, homeDi
 	}
 }
 
-// executorCLIReal executa um binário `orq` real (ou comando top-level equivalente) gravando
-// timestamps reais, exit code real, stdout/stderr reais e runas retornadas no transcript canônico.
+func comEnv(env []string, chave, valor string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, chave+"=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, chave+"="+valor)
+}
+
+// executorCLIReal executa comandos reais gravando timestamps, exit code e a saída efetivamente
+// retornada (stdout+stderr) no transcript canônico usado pelo extrator de consumo.
 type executorCLIReal struct {
 	bin      string
 	env      []string
@@ -118,17 +129,16 @@ func (e *executorCLIReal) registrarChamada(fase, us, comando string, ini, fim ti
 	}
 }
 
-func (e *executorCLIReal) rodar(t *testing.T, fase, us string, args ...string) ([]byte, []byte, int) {
+func (e *executorCLIReal) rodarComEnv(t *testing.T, fase, us string, env []string, comando string, bin string, args ...string) ([]byte, []byte, int) {
 	t.Helper()
 	ini := time.Now().UTC()
-	cmd := exec.Command(e.bin, args...)
-	cmd.Env = e.env
+	cmd := exec.Command(bin, args...)
+	cmd.Env = env
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	fim := time.Now().UTC()
-
 	exitCode := 0
 	if err != nil {
 		if cmd.ProcessState != nil {
@@ -138,11 +148,45 @@ func (e *executorCLIReal) rodar(t *testing.T, fase, us string, args ...string) (
 		}
 	}
 	saidaTotal := stdout.String()
-	if stderr.Len() > 0 && exitCode != 0 {
-		saidaTotal += "\n" + stderr.String()
+	if stderr.Len() > 0 {
+		if saidaTotal != "" && !strings.HasSuffix(saidaTotal, "\n") {
+			saidaTotal += "\n"
+		}
+		saidaTotal += stderr.String()
 	}
-	e.registrarChamada(fase, us, "orq "+strings.Join(args, " "), ini, fim, exitCode, saidaTotal)
+	e.registrarChamada(fase, us, comando, ini, fim, exitCode, saidaTotal)
 	return stdout.Bytes(), stderr.Bytes(), exitCode
+}
+
+func (e *executorCLIReal) rodar(t *testing.T, fase, us string, args ...string) ([]byte, []byte, int) {
+	t.Helper()
+	return e.rodarComEnv(t, fase, us, e.env, "orq "+strings.Join(args, " "), e.bin, args...)
+}
+
+func (e *executorCLIReal) rodarOK(t *testing.T, fase, us string, args ...string) []byte {
+	t.Helper()
+	out, errOut, rc := e.rodar(t, fase, us, args...)
+	if rc != 0 {
+		t.Fatalf("%s %v rc=%d stdout=%s stderr=%s", e.bin, args, rc, trechoLog(out), trechoLog(errOut))
+	}
+	return out
+}
+
+func (e *executorCLIReal) rodarExternoOK(t *testing.T, fase, us string, env []string, nome, bin string, args ...string) []byte {
+	t.Helper()
+	out, errOut, rc := e.rodarComEnv(t, fase, us, env, nome+" "+strings.Join(args, " "), bin, args...)
+	if rc != 0 {
+		t.Fatalf("%s %v rc=%d stdout=%s stderr=%s", nome, args, rc, trechoLog(out), trechoLog(errOut))
+	}
+	return out
+}
+
+func trechoLog(b []byte) string {
+	s := strings.TrimSpace(string(b))
+	if len(s) > 800 {
+		return s[:800] + "…"
+	}
+	return s
 }
 
 func montarAmbienteCLI(t *testing.T, bin string) (srvURL string, st *central.Store, env []string, coord central.Coordenador, onda central.Onda, uss []refs.US) {
@@ -190,10 +234,16 @@ func montarAmbienteCLI(t *testing.T, bin string) (srvURL string, st *central.Sto
 	}
 	_ = st.GravarCache(ctxAna, central.FonteHerdr, "", map[string]any{"panes": map[string]any{"w1:p1": map[string]any{"status": "idle"}}}, nil)
 	for i, u := range uss {
-		mrURL := fmt.Sprintf("https://github.com/BasisTI/orq/pull/%d", 801+i)
-		_, _, _ = st.AdicionarMR(ctxAna, &coord, u, mrURL)
-		_ = st.GravarMR(ctxAna, mrURL, central.ValorMR{Estado: "aberta", SHA: sha40A, Pipeline: "sucesso", Aprovacao: "pendente"}, nil)
-		_, _ = st.AbrirPendencia(ctxAna, &coord, u, "duvida", "Pendência operacional "+u.Chave(), "w1:p2")
+		mrURL := fmt.Sprintf("https://github.com/BasisTI/orq/pull/%d", 201+i)
+		if _, _, err := st.AdicionarMR(ctxAna, &coord, u, mrURL); err != nil {
+			t.Fatalf("AdicionarMR %s: %v", u.Chave(), err)
+		}
+		if err := st.GravarMR(ctxAna, mrURL, central.ValorMR{Estado: "aberta", SHA: sha40A, Pipeline: "sucesso", Aprovacao: "pendente"}, nil); err != nil {
+			t.Fatalf("GravarMR %s: %v", u.Chave(), err)
+		}
+		if _, err := st.AbrirPendencia(ctxAna, &coord, u, "duvida", "Pendência operacional "+u.Chave(), "w1:p2"); err != nil {
+			t.Fatalf("AbrirPendencia %s: %v", u.Chave(), err)
+		}
 	}
 	return srvURL, st, env, coord, onda, uss
 }
@@ -215,341 +265,817 @@ func esperarSaudeHTTP(t *testing.T, url string, prazo time.Duration) {
 }
 
 // ============================================================================
-// Ferramentas simuladas executáveis com diário externo independente (B7 R4)
+// Ferramentas simuladas executáveis com diário externo independente
 // ============================================================================
 
-type ferramentasSimuladasT14 struct {
-	dir        string
-	diarioPath string
-	herdrBin   string
-	forjaBin   string
-	gitBin     string
-	seletorBin string
-	validador  string
+type ferramentasT14 struct {
+	dir          string
+	diarioPath   string
+	herdrState   string
+	herdrBin     string
+	ghBin        string
+	gitBin       string
+	seletorBin   string
+	validador    string
+	workers      string
+	homeDir      string
+	tmpDir       string
+	repoDir      string
+	trabalhoDir  string
+	estadoTmpDir string
 }
 
-func criarFerramentasSimuladasT14(t *testing.T) *ferramentasSimuladasT14 {
+const scriptHerdrT14 = `#!/usr/bin/env python3
+import fcntl, json, os, sys
+state_path = os.environ.get("T14_HERDR_STATE", "")
+diario = os.environ.get("T14_DIARIO", "")
+args = sys.argv[1:]
+rc = 0
+
+def carregar():
+    try:
+        with open(state_path, "r", encoding="utf-8") as f:
+            e = json.load(f)
+    except Exception:
+        e = {}
+    e.setdefault("prox", 10)
+    e.setdefault("tabs", {})
+    e.setdefault("panes", {})
+    e.setdefault("agents", {})
+    return e
+
+def salvar(e):
+    tmp = state_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(e, f)
+    os.replace(tmp, state_path)
+
+def responder(v, code=0):
+    print(json.dumps({"result": v}))
+    return code
+
+def erro(code, msg, stderr=False):
+    b = json.dumps({"error": {"code": code, "message": msg}})
+    print(b, file=sys.stderr if stderr else sys.stdout)
+    return 1
+
+def opcao(nome, default=""):
+    if nome in args:
+        i = args.index(nome)
+        if i + 1 < len(args):
+            return args[i+1]
+    return default
+
+def posicionais(inicio):
+    out = []
+    skip = False
+    for a in args[inicio:]:
+        if skip:
+            skip = False
+            continue
+        if a.startswith("--"):
+            if a in ("--wait", "--no-focus"):
+                continue
+            skip = True
+            continue
+        out.append(a)
+    return out
+
+try:
+    if os.environ.get("T14_FALHAR") == "herdr":
+        rc = 7
+        print(json.dumps({"error": {"code": "falha_injetada", "message": "herdr falhou"}}), file=sys.stderr)
+    elif len(args) >= 2 and args[0] == "agent" and args[1] == "prompt" and "--help" in args:
+        print("Usage: herdr agent prompt <agente> <texto> [--wait] [--timeout ms] [--session-id id]")
+        rc = 0
+    elif args[:2] == ["api", "snapshot"]:
+        e = carregar()
+        panes, agentes = [], []
+        for pid, p in e["panes"].items():
+            panes.append({"pane_id": pid, "workspace_id": "ws-t14", "tab_id": p.get("tab_id", ""), "label": p.get("label", ""), "cwd": p.get("cwd", "")})
+        for nome, a in e["agents"].items():
+            agentes.append({"name": nome, "pane_id": a.get("pane_id", ""), "workspace_id": "ws-t14", "agent": a.get("agent", ""), "agent_status": a.get("agent_status", ""), "session_id": a.get("session_id", "")})
+        tabs = [{"tab_id": tid, "workspace_id": "ws-t14", "label": t.get("label", "")} for tid, t in e["tabs"].items()]
+        rc = responder({"snapshot": {"workspaces": [{"workspace_id": "ws-t14", "label": "t14"}], "tabs": tabs, "panes": panes, "agents": agentes}})
+    elif args[:2] == ["tab", "create"]:
+        e = carregar()
+        e["prox"] += 1
+        n = e["prox"]
+        tid = "ws-t14:t%d" % n
+        pid = "ws-t14:p%d" % n
+        e["tabs"][tid] = {"label": opcao("--label"), "cwd": opcao("--cwd")}
+        e["panes"][pid] = {"tab_id": tid, "label": "", "cwd": opcao("--cwd")}
+        salvar(e)
+        rc = responder({"tab_id": tid, "pane_id": pid, "tab": {"tab_id": tid}, "pane": {"pane_id": pid}})
+    elif args[:2] == ["pane", "split"]:
+        e = carregar()
+        alvo = opcao("--pane", args[2] if len(args) > 2 else "")
+        base = e["panes"].get(alvo)
+        if not base:
+            rc = erro("pane_not_found", alvo)
+        else:
+            e["prox"] += 1
+            pid = "ws-t14:p%d" % e["prox"]
+            e["panes"][pid] = {"tab_id": base.get("tab_id", ""), "label": "", "cwd": opcao("--cwd")}
+            salvar(e)
+            rc = responder({"pane_id": pid, "pane": {"pane_id": pid}})
+    elif args[:2] == ["pane", "rename"]:
+        pos = posicionais(2)
+        e = carregar()
+        if len(pos) >= 2 and pos[0] in e["panes"]:
+            e["panes"][pos[0]]["label"] = pos[1]
+            salvar(e)
+        rc = responder({})
+    elif args[:2] == ["agent", "start"]:
+        pos = posicionais(2)
+        if not pos:
+            rc = erro("uso", "agent start sem nome")
+        else:
+            nome = pos[0]
+            pane = opcao("--pane")
+            kind = opcao("--kind", "codex")
+            e = carregar()
+            if pane not in e["panes"]:
+                e["tabs"].setdefault("ws-t14:t-manual", {"label": "manual"})
+                e["panes"][pane] = {"tab_id": "ws-t14:t-manual", "label": "", "cwd": ""}
+            sess = "sess-" + nome.replace("_", "-")
+            e["agents"][nome] = {"pane_id": pane, "agent": kind, "agent_status": "idle", "session_id": sess}
+            salvar(e)
+            rc = responder({"agente": nome, "pane": pane})
+    elif args[:2] == ["agent", "get"]:
+        pos = posicionais(2)
+        e = carregar()
+        alvo = pos[0] if pos else ""
+        a = e["agents"].get(alvo)
+        if not a:
+            # aceitar alvo por pane também
+            for nome, x in e["agents"].items():
+                if x.get("pane_id") == alvo:
+                    alvo, a = nome, x
+                    break
+        if not a:
+            rc = erro("agent_not_found", "agent target " + alvo + " not found", True)
+        else:
+            rc = responder({"type": "agent_info", "agent": {"pane_id": a["pane_id"], "name": alvo, "agent_status": a["agent_status"], "session_id": a["session_id"], "agent_session": {"value": a["session_id"]}}})
+    elif args[:2] == ["pane", "process-info"]:
+        pane = opcao("--pane")
+        e = carregar()
+        if pane and pane not in e["panes"]:
+            rc = erro("pane_not_found", pane)
+        else:
+            rc = responder({"process_info": {"foreground_processes": [{"pid": 100, "argv": ["agy"]}]}})
+    elif args[:2] == ["agent", "read"]:
+        pos = posicionais(2)
+        nome = pos[0] if pos else ""
+        modelo = "gpt-6.3-astra" if nome.endswith("_revisor") else "gemini-4-neon-medium"
+        print("modelo ativo: %s\nworker ativo" % modelo)
+        rc = 0
+    elif args[:2] == ["agent", "prompt"]:
+        pos = posicionais(2)
+        e = carregar()
+        nome = pos[0] if pos else ""
+        a = e["agents"].get(nome)
+        if not a:
+            rc = erro("agent_not_found", "agent target " + nome + " not found", True)
+        else:
+            sess = opcao("--session-id")
+            if sess and sess != a.get("session_id"):
+                rc = erro("session_mismatch", "session mismatch", True)
+            else:
+                a["agent_status"] = "working"
+                salvar(e)
+                rc = responder({})
+    else:
+        rc = responder({})
+except Exception as ex:
+    print(json.dumps({"error": {"code": "erro_fake", "message": str(ex)}}), file=sys.stderr)
+    rc = 1
+
+try:
+    if diario:
+        with open(diario, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"servico": "herdr", "cmd": " ".join(args), "exit": rc}) + "\n")
+except Exception:
+    pass
+sys.exit(rc)
+`
+
+const scriptWorkersT14 = `#!/usr/bin/env python3
+import json, subprocess, sys
+args = sys.argv[1:]
+
+def herdr(hargs):
+    p = subprocess.run(["herdr"] + hargs, capture_output=True, text=True)
+    return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+def emitir(v, code=0):
+    print(json.dumps(v))
+    return code
+
+if not args:
+    sys.exit(emitir({"sinal": "uso", "resumo": "subcomando ausente"}, 2))
+sub = args[0]
+rest = args[1:]
+if sub == "suporta-sessao":
+    sys.exit(emitir({"sinal": "suportado", "resumo": "suporta --session-id", "suporta_sessao": True}, 0))
+if sub == "start":
+    kind, timeout, pares = "", "30000", []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--kind":
+            kind = rest[i+1]; i += 2
+        elif a == "--timeout":
+            timeout = rest[i+1]; i += 2
+        elif a == "--":
+            break
+        elif a.startswith("-"):
+            i += 2
+        else:
+            pares.append(a); i += 1
+    resultados, falhas = [], 0
+    for par in pares:
+        nome, _, pane = par.partition("=")
+        rc, out, erro = herdr(["agent", "start", nome, "--kind", kind, "--pane", pane, "--timeout", timeout])
+        ok = rc == 0
+        if not ok:
+            falhas += 1
+        resultados.append({"nome": nome, "pane": pane, "ok": ok, "codigo": "" if ok else "falha", "mensagem": "" if ok else erro})
+    sinal = "iniciado" if falhas == 0 else "falhou"
+    sys.exit(emitir({"sinal": sinal, "resumo": "%d par(es)" % len(pares), "resultados": resultados}, 0 if falhas == 0 else 1))
+if sub == "estado":
+    agente = rest[0]
+    rc, out, erro = herdr(["agent", "get", agente])
+    if rc != 0:
+        if "agent_not_found" in (erro + out):
+            sys.exit(emitir({"sinal": "sumiu", "estado": "sumiu", "agente": agente}, 13))
+        sys.exit(emitir({"sinal": "erro", "estado": "erro", "agente": agente}, 1))
+    try:
+        ag = json.loads(out)["result"]["agent"]
+    except Exception:
+        sys.exit(emitir({"sinal": "erro", "estado": "erro", "agente": agente}, 1))
+    st = ag.get("agent_status", "") or "desconhecido"
+    ses = ag.get("session_id", "") or (ag.get("agent_session") or {}).get("value", "")
+    sys.exit(emitir({"sinal": st, "estado": st, "agente": agente, "pane": ag.get("pane_id", ""), "sessao": ses}, 0))
+if sub == "filhos":
+    agente = rest[0]
+    rc, out, erro = herdr(["agent", "get", agente])
+    if rc != 0:
+        sys.exit(emitir({"sinal": "sumiu", "agente": agente}, 13))
+    try:
+        ag = json.loads(out)["result"]["agent"]
+    except Exception:
+        sys.exit(emitir({"sinal": "erro", "agente": agente}, 1))
+    pane = ag.get("pane_id", "")
+    herdr(["pane", "process-info", "--pane", pane])
+    sys.exit(emitir({"sinal": "sem_filhos", "agente": agente, "pane": pane}, 0))
+if sub == "prompt":
+    agente, texto, timeout, sessao = "", "", "60000", ""
+    pos = []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--timeout":
+            timeout = rest[i+1]; i += 2
+        elif a == "--sessao":
+            sessao = rest[i+1]; i += 2
+        else:
+            pos.append(a); i += 1
+    agente = pos[0] if pos else ""
+    texto = pos[1] if len(pos) > 1 else ""
+    hargs = ["agent", "prompt", agente, texto, "--wait", "--timeout", timeout]
+    if sessao:
+        hargs += ["--session-id", sessao]
+    rc, out, erro = herdr(hargs)
+    if rc != 0:
+        sys.exit(emitir({"sinal": "erro", "resumo": "prompt falhou", "agente": agente}, 1))
+    _, gout, _ = herdr(["agent", "get", agente])
+    try:
+        ag = json.loads(gout)["result"]["agent"]
+        estado = ag.get("agent_status", "")
+    except Exception:
+        estado = ""
+    sys.exit(emitir({"sinal": "entregue", "resumo": "prompt entregue", "agente": agente, "estado": estado}, 0))
+sys.exit(emitir({"sinal": "uso", "resumo": "subcomando desconhecido"}, 2))
+`
+
+const scriptGitT14 = `#!/usr/bin/env python3
+import json, os, re, sys
+args = sys.argv[1:]
+diario = os.environ.get("T14_DIARIO", "")
+SHA = "` + sha40A + `"
+rc = 0
+def logar():
+    if diario:
+        with open(diario, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"servico": "git", "cmd": " ".join(args), "exit": rc}) + "\n")
+try:
+    if os.environ.get("T14_FALHAR") == "git":
+        rc = 7
+        print("git falhou (injetado)", file=sys.stderr)
+    else:
+        dirq = ""
+        if "-C" in args:
+            i = args.index("-C")
+            if i + 1 < len(args):
+                dirq = args[i+1]
+        if "rev-parse" in args and "HEAD" in args:
+            print(SHA)
+        elif "symbolic-ref" in args:
+            m = re.search(r"wt-(\d+)", dirq)
+            print("TG-" + m.group(1) if m else "main")
+        elif "worktree" in args and "add" in args:
+            wt = ""
+            for a in args:
+                if "wt-" in a or a.endswith("/worktree"):
+                    wt = a
+            if wt:
+                os.makedirs(wt, exist_ok=True)
+                with open(os.path.join(wt, ".branch"), "w", encoding="utf-8") as f:
+                    m = re.search(r"wt-(\d+)", wt)
+                    f.write("TG-" + m.group(1) if m else "main")
+            print("Preparing worktree ...")
+            print("HEAD is now at " + SHA[:7])
+        elif "config" in args:
+            rc = 0
+        else:
+            rc = 0
+except Exception as ex:
+    print(str(ex), file=sys.stderr)
+    rc = 1
+logar()
+sys.exit(rc)
+`
+
+const scriptGhT14 = `#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+diario = os.environ.get("T14_DIARIO", "")
+SHA = "` + sha40A + `"
+rc = 0
+try:
+    if os.environ.get("T14_FALHAR") == "forja":
+        rc = 7
+        print("gh falhou (injetado)", file=sys.stderr)
+    elif len(args) >= 2 and args[0] == "pr" and args[1] == "view":
+        print(json.dumps({
+            "headRefOid": SHA, "baseRefName": "main", "isDraft": True, "state": "OPEN",
+            "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS", "state": "SUCCESS"}],
+        }))
+    elif len(args) >= 2 and args[0] == "pr" and args[1] == "ready":
+        print("")
+    else:
+        print("{}")
+except Exception as ex:
+    print(str(ex), file=sys.stderr)
+    rc = 1
+if diario:
+    with open(diario, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"servico": "forja", "cmd": " ".join(args), "exit": rc}) + "\n")
+sys.exit(rc)
+`
+
+const scriptSeletorT14 = `#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+diario = os.environ.get("T14_DIARIO", "")
+SHA = "` + sha40A + `"
+def arg(nome, default=""):
+    if nome in args:
+        i = args.index(nome)
+        if i + 1 < len(args):
+            return args[i+1]
+    return default
+rc = 0
+try:
+    if os.environ.get("T14_FALHAR") == "seletor":
+        rc = 7
+        raise RuntimeError("seletor falhou (injetado)")
+    papel = arg("--papel", "implementacao") or "implementacao"
+    us = arg("--us", "orq/201") or "orq/201"
+    projeto = arg("--projeto", "orq") or "orq"
+    if "/" in us:
+        projeto = us.split("/", 1)[0]
+    rodada = int(arg("--rodada", "1") or "1")
+    c = {
+        "versao_contrato": "1.0",
+        "politica": "separacao-familias-v1",
+        "hash_politica": "sha256:" + "b" * 64,
+        "status": "selecionado",
+        "acao": "selecionar",
+        "onda": arg("--onda"),
+        "projeto": projeto,
+        "us": us,
+        "papel": papel,
+        "rodada": rodada,
+        "base": arg("--base", "main") or "main",
+        "sha": arg("--sha", SHA) or SHA,
+        "escopo_autorizacao": {"escopo": "mr-pronta", "aliases_autorizados": None, "excecao_familia": False, "modo_autonomo": False},
+        "executor_familia": None,
+        "executor_familias": [],
+        "escolhido": {"alias": "implementacao-padrao", "harness": "agy", "modelo": "gemini-4-neon-medium", "esforco": "medium", "familia": "gemini"},
+        "descartes": [],
+        "propor_para_outras_us": False,
+        "bloqueia_apenas_despacho_afetado": False,
+    }
+    if papel == "revisao":
+        c["executor_familia"] = "gemini"
+        c["executor_familias"] = ["gemini"]
+        c["escolhido"] = {"alias": "revisao-padrao", "harness": "codex", "modelo": "gpt-6.3-astra", "esforco": "medium", "familia": "gpt"}
+    raw = json.dumps(c)
+    saida = arg("--saida")
+    if saida:
+        with open(saida, "w", encoding="utf-8") as f:
+            f.write(raw)
+    print(raw)
+except Exception as ex:
+    if rc == 0:
+        rc = 1
+    print(str(ex), file=sys.stderr)
+if diario:
+    with open(diario, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"servico": "seletor", "cmd": " ".join(args), "exit": rc}) + "\n")
+sys.exit(rc)
+`
+
+const scriptValidadorT14 = `#!/usr/bin/env python3
+import json, os, pathlib, re, sys
+args = sys.argv[1:]
+diario = os.environ.get("T14_DIARIO", "")
+SHA = "` + sha40A + `"
+def arg(f):
+    return args[args.index(f)+1] if f in args else ""
+rc = 0
+try:
+    if os.environ.get("T14_FALHAR") == "validador":
+        rc = 7
+        raise RuntimeError("validador falhou (injetado)")
+    arq = arg("--arquivo")
+    sha_esp = arg("--sha")
+    pr_esp = arg("--pr")
+    rod_esp = int(arg("--rodada") or "0")
+    txt = pathlib.Path(arq).read_text(encoding="utf-8") if arq and pathlib.Path(arq).exists() else ""
+    m_rod = re.search(r"(?im)^\s*Rodada:\s*(\d+)", txt)
+    rod = int(m_rod.group(1)) if m_rod else 0
+    m_sha = re.search(r"\b([0-9a-fA-F]{40})\b", txt)
+    sha = m_sha.group(1).lower() if m_sha else ""
+    m_pr = re.search(r"https?://[^\s|)>]+/(?:pull|merge_requests)/\d+", txt)
+    pr = m_pr.group(0) if m_pr else ""
+    valido, motivo = True, "ok"
+    if rod_esp > 0 and rod != rod_esp:
+        valido, motivo = False, "rodada_divergente"
+    elif sha_esp and sha != sha_esp.lower():
+        valido, motivo = False, "sha_divergente"
+    elif pr_esp and pr.lower() != pr_esp.lower():
+        valido, motivo = False, "pr_divergente"
+    rc = 0 if valido else 1
+    print(json.dumps({"valido": valido, "motivo": motivo, "sha_encontrado": sha, "rodada_encontrada": rod, "pr_encontrada": pr}))
+except Exception as ex:
+    if rc == 0:
+        rc = 1
+    print(json.dumps({"valido": False, "motivo": str(ex)}))
+if diario:
+    with open(diario, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"servico": "validador", "cmd": " ".join(args), "exit": rc}) + "\n")
+sys.exit(rc)
+`
+
+func criarFerramentasT14(t *testing.T) *ferramentasT14 {
 	t.Helper()
 	dir := t.TempDir()
-	diario := filepath.Join(dir, "diario-externo.jsonl")
-	f := &ferramentasSimuladasT14{
-		dir:        dir,
-		diarioPath: diario,
-		herdrBin:   filepath.Join(dir, "herdr-fake.sh"),
-		forjaBin:   filepath.Join(dir, "gh-fake.sh"),
-		gitBin:     filepath.Join(dir, "git-fake.sh"),
-		seletorBin: filepath.Join(dir, "selecionar-alias-fake.sh"),
-		validador:  filepath.Join(dir, "validar-relatorio-fake.py"),
+	f := &ferramentasT14{
+		dir:         dir,
+		diarioPath:  filepath.Join(dir, "diario-externo.jsonl"),
+		herdrState:  filepath.Join(dir, "herdr-estado.json"),
+		herdrBin:    filepath.Join(dir, "herdr"),
+		ghBin:       filepath.Join(dir, "gh"),
+		gitBin:      filepath.Join(dir, "git"),
+		seletorBin:  filepath.Join(dir, "selecionar-alias.py"),
+		validador:   filepath.Join(dir, "validar-relatorio.py"),
+		workers:     filepath.Join(dir, "herdr-workers.sh"),
+		homeDir:     t.TempDir(),
+		tmpDir:      t.TempDir(),
+		repoDir:     filepath.Join(dir, "repo"),
+		trabalhoDir: t.TempDir(),
 	}
-	logSnippet := `printf '{"servico":"%s","cmd":"%s","exit":%d}\n' "$SVC" "$*" "$RC" >> "` + diario + `"` + "\n"
-	escrever := func(p, body string) {
-		if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+	escrever := func(p, body string, modo os.FileMode) {
+		if err := os.WriteFile(p, []byte(body), modo); err != nil {
 			t.Fatalf("escrever %s: %v", p, err)
 		}
 	}
-	escrever(f.herdrBin, "#!/bin/sh\nSVC=herdr\nRC=0\n"+logSnippet+`echo '{"ok":true}'`+"\nexit $RC\n")
-	escrever(f.forjaBin, "#!/bin/sh\nSVC=forja\nRC=0\n"+logSnippet+`echo '{"estado":"open","draft":true,"ci_verde":true,"sha":"`+sha40A+`"}'`+"\nexit $RC\n")
-	escrever(f.gitBin, "#!/bin/sh\nSVC=git\nRC=0\n"+logSnippet+`echo "`+sha40A+`"`+"\nexit $RC\n")
-	escrever(f.seletorBin, "#!/bin/sh\nSVC=seletor\nRC=0\n"+logSnippet+`echo '{"status":"selecionado"}'`+"\nexit $RC\n")
-	escrever(f.validador, `#!/usr/bin/env python3
-import json, pathlib, re, sys
-args = sys.argv[1:]
-def arg(flag):
-    if flag in args:
-        i = args.index(flag)
-        if i + 1 < len(args):
-            return args[i + 1]
-    return ""
-arq = arg("--arquivo")
-sha_esp = arg("--sha")
-pr_esp = arg("--pr")
-rod_esp = int(arg("--rodada") or "0")
-txt = pathlib.Path(arq).read_text(encoding="utf-8") if arq and pathlib.Path(arq).exists() else ""
-m_rod = re.search(r"(?im)^Rodada:\s*(\d+)", txt)
-rod = int(m_rod.group(1)) if m_rod else 0
-m_sha = re.search(r"\b([0-9a-fA-F]{40})\b", txt)
-sha = m_sha.group(1).lower() if m_sha else ""
-m_pr = re.search(r"https?://[^\s|)>]+/(?:pull|merge_requests)/\d+", txt)
-pr = m_pr.group(0) if m_pr else ""
-valido = True
-motivo = "ok"
-if rod_esp > 0 and rod != rod_esp:
-    valido, motivo = False, "rodada_divergente"
-elif sha_esp and sha != sha_esp.lower():
-    valido, motivo = False, "sha_divergente"
-elif pr_esp and pr.lower() != pr_esp.lower():
-    valido, motivo = False, "pr_divergente"
-rc = 0 if valido else 1
-with open(`+fmt.Sprintf("%q", diario)+`, "a", encoding="utf-8") as df:
-    df.write(json.dumps({"servico": "validador", "cmd": " ".join(args), "exit": rc}) + "\n")
-print(json.dumps({"valido": valido, "motivo": motivo, "sha_encontrado": sha, "rodada_encontrada": rod, "pr_encontrada": pr}))
-sys.exit(rc)
-`)
+	escrever(f.herdrBin, scriptHerdrT14, 0o755)
+	escrever(f.ghBin, scriptGhT14, 0o755)
+	escrever(f.gitBin, scriptGitT14, 0o755)
+	escrever(f.seletorBin, scriptSeletorT14, 0o755)
+	escrever(f.validador, scriptValidadorT14, 0o755)
+	escrever(f.workers, scriptWorkersT14, 0o755)
+	_ = os.MkdirAll(f.repoDir, 0o755)
+	escrever(f.herdrState, `{"prox":10,"tabs":{},"panes":{},"agents":{}}`, 0o600)
 	return f
 }
 
-func (f *ferramentasSimuladasT14) contarDiarioExterno(t *testing.T) map[string]int64 {
+func (f *ferramentasT14) envFerramenta() []string {
+	return []string{
+		"PATH=" + f.dir + ":/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin",
+		"HOME=" + f.homeDir,
+		"TMPDIR=" + f.tmpDir,
+		"T14_HERDR_STATE=" + f.herdrState,
+		"T14_DIARIO=" + f.diarioPath,
+	}
+}
+
+func (f *ferramentasT14) enviarDiario(t *testing.T, servico string, args ...string) []byte {
 	t.Helper()
-	cont := map[string]int64{}
-	raw, err := os.Open(f.diarioPath)
+	var bin string
+	switch servico {
+	case "herdr":
+		bin = f.herdrBin
+	case "git":
+		bin = f.gitBin
+	case "gh":
+		bin = f.ghBin
+	case "seletor":
+		bin = f.seletorBin
+	case "validador":
+		bin = "/usr/bin/python3"
+		if len(args) == 0 {
+			args = []string{f.validador}
+		} else {
+			args = append([]string{f.validador}, args...)
+		}
+	default:
+		t.Fatalf("serviço desconhecido: %s", servico)
+	}
+	cmd := exec.Command(bin, args...)
+	cmd.Env = f.envFerramenta()
+	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("ler diário externo %s: %v", f.diarioPath, err)
+		t.Fatalf("ferramenta %s %v falhou: %v (%s)", servico, args, err, trechoLog(out))
+	}
+	return out
+}
+
+func (f *ferramentasT14) gerarContrato(t *testing.T, papel, us, onda, sha, destino string) {
+	t.Helper()
+	args := []string{"--papel", papel, "--us", us, "--onda", onda, "--projeto", "orq", "--rodada", "1", "--base", "main", "--sha", sha}
+	if destino != "" {
+		args = append(args, "--saida", destino)
+	}
+	_ = f.enviarDiario(t, "seletor", args...)
+}
+
+type estadoHerdrT14 struct {
+	Prox   int                       `json:"prox"`
+	Tabs   map[string]map[string]any `json:"tabs"`
+	Panes  map[string]map[string]any `json:"panes"`
+	Agents map[string]map[string]any `json:"agents"`
+}
+
+func (f *ferramentasT14) marcarAgente(t *testing.T, nome, status string) {
+	t.Helper()
+	b, err := os.ReadFile(f.herdrState)
+	if err != nil {
+		t.Fatalf("ler estado herdr: %v", err)
+	}
+	var e estadoHerdrT14
+	if err := json.Unmarshal(b, &e); err != nil {
+		t.Fatalf("estado herdr inválido: %v", err)
+	}
+	if e.Agents == nil {
+		e.Agents = map[string]map[string]any{}
+	}
+	a, ok := e.Agents[nome]
+	if !ok {
+		t.Fatalf("agente %q não existe no estado Herdr", nome)
+	}
+	a["agent_status"] = status
+	nb, _ := json.Marshal(e)
+	if err := os.WriteFile(f.herdrState, nb, 0o600); err != nil {
+		t.Fatalf("gravar estado herdr: %v", err)
+	}
+}
+
+func sessaoAgenteT14(nome string) string {
+	return "sess-" + strings.ReplaceAll(nome, "_", "-")
+}
+
+// ============================================================================
+// Proxy HTTP de instrumentação: mede a confirmação de cursor dentro da CLI
+// ============================================================================
+
+type registroProxyT14 struct {
+	Metodo  string
+	Caminho string
+	Inicio  time.Time
+	Duracao time.Duration
+	Status  int
+	Cliente string
+}
+
+type proxyT14 struct {
+	mu    sync.Mutex
+	regs  []registroProxyT14
+	proxy *httputil.ReverseProxy
+}
+
+type respostaCapturadaT14 struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *respostaCapturadaT14) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *respostaCapturadaT14) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func novoProxyT14(t *testing.T, srvURL string) (string, *proxyT14) {
+	t.Helper()
+	alvo, err := url.Parse(srvURL)
+	if err != nil {
+		t.Fatalf("url servidor: %v", err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(alvo)
+	dirOriginal := rp.Director
+	rp.Director = func(req *http.Request) {
+		dirOriginal(req)
+		req.Host = alvo.Host
+	}
+	p := &proxyT14{proxy: rp}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen proxy: %v", err)
+	}
+	srv := &http.Server{Handler: p}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return "http://" + ln.Addr().String(), p
+}
+
+func (p *proxyT14) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	ini := time.Now()
+	cap := &respostaCapturadaT14{ResponseWriter: w, status: http.StatusOK}
+	p.proxy.ServeHTTP(cap, r)
+	fim := time.Now()
+	p.mu.Lock()
+	p.regs = append(p.regs, registroProxyT14{
+		Metodo: r.Method, Caminho: r.URL.Path, Inicio: ini, Duracao: fim.Sub(ini), Status: cap.status,
+	})
+	p.mu.Unlock()
+}
+
+func (p *proxyT14) registros() []registroProxyT14 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]registroProxyT14, len(p.regs))
+	copy(out, p.regs)
+	return out
+}
+
+func (p *proxyT14) confirmacoes() []registroProxyT14 {
+	var out []registroProxyT14
+	for _, r := range p.registros() {
+		if strings.HasSuffix(r.Caminho, "ConfirmarCursorAcompanhamento") {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// ============================================================================
+// Auditoria independente de eventos e do diário externo
+// ============================================================================
+
+type eventoEsperadoT14 struct {
+	Tipo     string
+	US       string
+	Veredito string
+	PR       string
+	SHA      string
+}
+
+func chaveEventoEsperado(e eventoEsperadoT14) string {
+	return strings.Join([]string{e.Tipo, e.US, e.Veredito, strings.ToLower(e.PR), strings.ToLower(e.SHA)}, "|")
+}
+
+func chaveEventoProduzido(ev central.EventoAcompanhamento) string {
+	ver, _ := ev.Evidencia["relatorio_veredito"].(string)
+	pr, _ := ev.Evidencia["pr_url"].(string)
+	sha, _ := ev.Evidencia["sha_alvo"].(string)
+	return chaveEventoEsperado(eventoEsperadoT14{Tipo: ev.Tipo, US: ev.US, Veredito: ver, PR: pr, SHA: sha})
+}
+
+// auditarEventosT14 confronta o multiconjunto produzido na Store com a lista independente
+// esperada do cenário e exige que confirmados cubram todos os produzidos (sem perda, sem sobra).
+func auditarEventosT14(esperados []eventoEsperadoT14, produzidos []central.EventoAcompanhamento, confirmados map[string]bool) error {
+	contaEsp := map[string]int{}
+	for _, e := range esperados {
+		contaEsp[chaveEventoEsperado(e)]++
+	}
+	contaProd := map[string]int{}
+	uids := map[string]bool{}
+	for _, ev := range produzidos {
+		k := chaveEventoProduzido(ev)
+		contaProd[k]++
+		uids[ev.EventoUID] = true
+	}
+	if len(contaEsp) != len(contaProd) {
+		return fmt.Errorf("tipos/portas de eventos divergentes: esperados=%v produzidos=%v", contaEsp, contaProd)
+	}
+	for k, n := range contaEsp {
+		if contaProd[k] != n {
+			return fmt.Errorf("evento %q: esperados=%d produzidos=%d", k, n, contaProd[k])
+		}
+	}
+	for uid := range uids {
+		if !confirmados[uid] {
+			return fmt.Errorf("evento produzido %s não foi confirmado pelo consumidor", uid)
+		}
+	}
+	for uid := range confirmados {
+		if !uids[uid] {
+			return fmt.Errorf("evento confirmado %s não existe entre os produzidos", uid)
+		}
+	}
+	return nil
+}
+
+func auditarDiarioT14(caminho string, minimos map[string]int, refsUS []string) (map[string]int64, error) {
+	raw, err := os.Open(caminho)
+	if err != nil {
+		return nil, fmt.Errorf("abrir diário externo: %w", err)
 	}
 	defer raw.Close()
+	tot := map[string]int64{}
+	porServicoUS := map[string]int{}
 	sc := bufio.NewScanner(raw)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for sc.Scan() {
 		var linha struct {
 			Servico string `json:"servico"`
+			Cmd     string `json:"cmd"`
 			Exit    int    `json:"exit"`
 		}
-		if json.Unmarshal(sc.Bytes(), &linha) == nil && linha.Servico != "" {
-			cont[linha.Servico]++
-			if linha.Exit != 0 {
-				cont[linha.Servico+"_falhas"]++
+		if err := json.Unmarshal(sc.Bytes(), &linha); err != nil {
+			return nil, fmt.Errorf("linha inválida no diário externo: %v", err)
+		}
+		if linha.Exit != 0 {
+			return nil, fmt.Errorf("subprocesso %s falhou com exit %d: %s", linha.Servico, linha.Exit, linha.Cmd)
+		}
+		tot[linha.Servico]++
+		for _, us := range refsUS {
+			if strings.Contains(linha.Cmd, us) {
+				porServicoUS[linha.Servico+"|"+us]++
 			}
 		}
 	}
-	return cont
-}
-
-// ============================================================================
-// Adaptadores da #148 que executam os scripts reais com diário externo (B7 R4)
-// ============================================================================
-
-type herdrExecT14 struct {
-	mu      sync.Mutex
-	bin     string
-	seqPane int
-	agentes map[string]despacho.HerdrAgent
-}
-
-func (h *herdrExecT14) invocar(ctx context.Context, args ...string) {
-	_ = exec.CommandContext(ctx, h.bin, args...).Run()
-}
-func (h *herdrExecT14) Snapshot(ctx context.Context) (despacho.HerdrSnapshot, error) {
-	h.invocar(ctx, "api", "snapshot")
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	snap := despacho.HerdrSnapshot{
-		Workspaces: []despacho.HerdrWorkspace{{ID: "ws-t14", Label: "t14"}},
-		Tabs:       []despacho.HerdrTab{{ID: "tab-1", WorkspaceID: "ws-t14", Label: "t14"}},
-		Panes:      []despacho.HerdrPane{{ID: "w1:p1", WorkspaceID: "ws-t14", TabID: "tab-1", Label: "coord"}},
+	if err := sc.Err(); err != nil {
+		return nil, err
 	}
-	for _, ag := range h.agentes {
-		snap.Agents = append(snap.Agents, ag)
-		snap.Panes = append(snap.Panes, despacho.HerdrPane{ID: ag.PaneID, WorkspaceID: "ws-t14", TabID: "tab-1", Label: ag.Name})
-	}
-	return snap, nil
-}
-func (h *herdrExecT14) CriarTab(ctx context.Context, workspaceID, cwd, label string, env map[string]string) (string, string, error) {
-	h.invocar(ctx, "tab", "create", label)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.seqPane++
-	return fmt.Sprintf("tab-%d", h.seqPane), fmt.Sprintf("w1:p%d", 10+h.seqPane), nil
-}
-func (h *herdrExecT14) DividirPane(ctx context.Context, paneID, direction, cwd string, env map[string]string) (string, error) {
-	h.invocar(ctx, "pane", "split", paneID)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.seqPane++
-	return fmt.Sprintf("w1:p%d", 10+h.seqPane), nil
-}
-func (h *herdrExecT14) RenomearPane(ctx context.Context, paneID, rotulo string) error {
-	h.invocar(ctx, "pane", "rename", paneID, rotulo)
-	return nil
-}
-func (h *herdrExecT14) LerPaneVisivel(ctx context.Context, agente string) (string, error) {
-	h.invocar(ctx, "pane", "read", agente)
-	return "worker ativo", nil
-}
-func (h *herdrExecT14) SuportaSessao(ctx context.Context) (bool, error) {
-	h.invocar(ctx, "version")
-	return true, nil
-}
-func (h *herdrExecT14) StartAgente(ctx context.Context, kind, nome, pane string, args []string) (despacho.ResultadoStartHerdr, error) {
-	h.invocar(ctx, "agent", "start", nome, pane)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.agentes == nil {
-		h.agentes = map[string]despacho.HerdrAgent{}
-	}
-	sess := "sess-" + nome + "-" + pane
-	h.agentes[nome] = despacho.HerdrAgent{Name: nome, PaneID: pane, WorkspaceID: "ws-t14", Kind: kind, Status: "idle", SessionID: sess}
-	var res despacho.ResultadoStartHerdr
-	res.Sinal = "ok"
-	res.Resultados = append(res.Resultados, struct {
-		Nome     string `json:"nome"`
-		Pane     string `json:"pane"`
-		OK       bool   `json:"ok"`
-		Codigo   string `json:"codigo"`
-		Mensagem string `json:"mensagem"`
-	}{Nome: nome, Pane: pane, OK: true})
-	return res, nil
-}
-func (h *herdrExecT14) EstadoAgente(ctx context.Context, agente string) (despacho.EstadoAgenteHerdr, error) {
-	h.invocar(ctx, "agent", "get", agente)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	ag, ok := h.agentes[agente]
-	if !ok {
-		return despacho.EstadoAgenteHerdr{Sinal: "sumiu", Agente: agente, Estado: "sumiu"}, nil
-	}
-	return despacho.EstadoAgenteHerdr{Sinal: ag.Status, Agente: agente, Estado: ag.Status, Pane: ag.PaneID, Sessao: ag.SessionID}, nil
-}
-func (h *herdrExecT14) FilhosAgente(ctx context.Context, agente string) (despacho.FilhosAgenteHerdr, error) {
-	h.invocar(ctx, "pane", "process-info", agente)
-	return despacho.FilhosAgenteHerdr{Sinal: "sem_filhos", Agente: agente}, nil
-}
-func (h *herdrExecT14) EnviarPrompt(ctx context.Context, agente, texto, sessaoID string, timeoutMS int) (despacho.ResultadoPromptHerdr, error) {
-	h.invocar(ctx, "agent", "prompt", agente)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	ag := h.agentes[agente]
-	ag.Status = "working"
-	h.agentes[agente] = ag
-	return despacho.ResultadoPromptHerdr{Sinal: "entregue", Agente: agente, Estado: "working", Sessao: ag.SessionID}, nil
-}
-func (h *herdrExecT14) marcarDone(agente string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if ag, ok := h.agentes[agente]; ok {
-		ag.Status = "done"
-		h.agentes[agente] = ag
-	}
-}
-
-type gitExecT14 struct {
-	bin string
-	sha string
-}
-
-func (g *gitExecT14) HeadAtual(ctx context.Context, dir string) (string, string, error) {
-	_ = exec.CommandContext(ctx, g.bin, "rev-parse", "HEAD").Run()
-	return g.sha, "TG-201", nil
-}
-func (g *gitExecT14) PrepararWorktree(ctx context.Context, repo, worktree, branch, base string) (despacho.WorktreeInfo, error) {
-	_ = exec.CommandContext(ctx, g.bin, "worktree", "add", worktree, branch).Run()
-	return despacho.WorktreeInfo{Repo: repo, Worktree: worktree, Branch: branch, HeadSHA: g.sha}, nil
-}
-func (g *gitExecT14) ConfiarHooksCodex(ctx context.Context, worktree string) error {
-	_ = exec.CommandContext(ctx, g.bin, "config", "hooks").Run()
-	return nil
-}
-
-type forjaExecT14 struct {
-	bin string
-	sha string
-}
-
-func (f *forjaExecT14) ConsultarPR(ctx context.Context, prURL string) (despacho.EstadoPRForja, error) {
-	_ = exec.CommandContext(ctx, f.bin, "pr", "view", prURL).Run()
-	return despacho.EstadoPRForja{
-		PRURL: prURL, HeadSHA: f.sha, BaseBranch: "main", Draft: true, Estado: "open",
-		CIVerde: true, CISHA: f.sha, SonarOK: true, ObservadoEm: time.Now().UTC().Format(time.RFC3339),
-	}, nil
-}
-func (f *forjaExecT14) TirarDraft(ctx context.Context, prURL, shaEsperado string) error {
-	_ = exec.CommandContext(ctx, f.bin, "pr", "ready", prURL).Run()
-	return nil
-}
-
-type seletorExecT14 struct {
-	bin            string
-	forcarMesmaFam bool
-	familiaExec    string
-	familiaRevisor string
-}
-
-func (s *seletorExecT14) Selecionar(ctx context.Context, req despacho.PedidoSeletor) (central.ContratoDespacho, []byte, error) {
-	_ = exec.CommandContext(ctx, s.bin, "--papel", req.Papel, "--us", req.US).Run()
-	fam := s.familiaExec
-	alias := "implementacao-padrao"
-	harness := "agy"
-	modelo := "gemini-4-neon-medium"
-	if req.Papel == "revisao" {
-		if s.forcarMesmaFam {
-			fam = s.familiaExec
-		} else {
-			fam = s.familiaRevisor
-			alias = "revisao-padrao"
-			harness = "codex"
-			modelo = "gpt-6.3-astra"
+	for svc, n := range minimos {
+		if tot[svc] < int64(n) {
+			return tot, fmt.Errorf("serviço %s: %d chamadas, mínimo independente %d", svc, tot[svc], n)
+		}
+		for _, us := range refsUS {
+			if porServicoUS[svc+"|"+us] < n {
+				return tot, fmt.Errorf("serviço %s para %s: %d chamadas, mínimo independente %d", svc, us, porServicoUS[svc+"|"+us], n)
+			}
 		}
 	}
-	execFam := s.familiaExec
-	var execFams []string
-	var execFamPtr *string
-	if req.Papel == "revisao" {
-		execFamPtr = &execFam
-		execFams = []string{execFam}
-	}
-	c := central.ContratoDespacho{
-		VersaoContrato:   "1.0",
-		Politica:         "separacao-familias-v1",
-		HashPolitica:     "sha256:" + hashHex("politica-t14"),
-		Status:           "selecionado",
-		Acao:             "selecionar",
-		Onda:             req.Onda,
-		Projeto:          req.Projeto,
-		US:               req.US,
-		Papel:            req.Papel,
-		Rodada:           req.Rodada,
-		Base:             req.Base,
-		SHA:              req.SHA,
-		ExecutorFamilia:  execFamPtr,
-		ExecutorFamilias: execFams,
-		EscopoAutorizacao: &central.EscopoAutorizacao{
-			Escopo: "mr-pronta",
-		},
-		Escolhido: &central.ModeloContrato{
-			Alias: alias, Harness: harness, Modelo: modelo, Esforco: "medium", Familia: fam,
-		},
-	}
-	raw, _ := json.Marshal(c)
-	return c, raw, nil
+	return tot, nil
 }
 
-// validadorExecT14 usa o verdadeiro ValidadorScriptRelatorio sobre o script executável real
-// (com diário externo e extração canônica S2 compartilhada com a Store).
-type validadorExecT14 struct {
-	script string
+func p50MaxT14(v []int64) (int64, int64) {
+	if len(v) == 0 {
+		return 0, 0
+	}
+	c := append([]int64(nil), v...)
+	sort.Slice(c, func(i, j int) bool { return c[i] < c[j] })
+	return c[(len(c)-1)/2], c[len(c)-1]
 }
 
-func (v *validadorExecT14) Validar(ctx context.Context, arquivo, repo, prURL, sha string, rodada int, inicioEpoch int64) (despacho.RelatorioValidado, error) {
-	papel := "implementacao"
-	if strings.Contains(arquivo, string(filepath.Separator)+"revisao"+string(filepath.Separator)) {
-		papel = "revisao"
+func resumoDiarioT14(m map[string]int64) string {
+	var ks []string
+	for k := range m {
+		ks = append(ks, k)
 	}
-	val := acompanhamento.ValidadorScriptRelatorio{PythonBin: "/usr/bin/python3", Script: v.script}
-	res, err := val.Validar(ctx, acompanhamento.PedidoValidacaoRelatorio{
-		Arquivo: arquivo, SHAEsperado: sha, Rodada: rodada, Papel: papel, InicioEpoch: inicioEpoch, PREsperada: prURL,
-	})
-	if err != nil {
-		return despacho.RelatorioValidado{Valido: false, Motivo: err.Error()}, err
+	sort.Strings(ks)
+	var parts []string
+	for _, k := range ks {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, m[k]))
 	}
-	var ach *central.AchadosRevisao
-	if res.AchadosBloqueantes != nil && res.AchadosSerios != nil {
-		men := 0
-		if res.AchadosMenores != nil {
-			men = *res.AchadosMenores
-		}
-		ach = &central.AchadosRevisao{Bloqueante: *res.AchadosBloqueantes, Serio: *res.AchadosSerios, Menor: men}
-	}
-	ver := res.Veredito
-	if papel == "implementacao" && ver == "" {
-		ver = "entregue"
-	}
-	return despacho.RelatorioValidado{
-		Valido: res.Valido, Motivo: res.Motivo, Arquivo: arquivo, HashSHA256: res.SHA256,
-		SHA: res.SHAEncontrado, Rodada: res.RodadaEncontrada, PRURL: res.PRURL, VersaoEntrega: 1,
-		Veredito: ver, Achados: ach, ObservadoEm: time.Now().UTC().Format(time.RFC3339),
-	}, nil
+	return strings.Join(parts, ",")
 }
 
 // ============================================================================
-// T14 — Comparação equivalente ponta a ponta (#146–#149) com diário externo
+// T14 — Comparação equivalente ponta a ponta (#146–#149)
 // ============================================================================
+
 func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 	ctx := context.Background()
 
@@ -587,128 +1113,159 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 			usouBinarioV15 = true
 		}
 	}
+	binRef := binV19
+	refLabel := "ref-mesmo-binario-v19"
+	if usouBinarioV15 {
+		binRef = binV15
+		refLabel = "ref-binario-v15-real"
+	}
+	uss := []refs.US{{Projeto: "orq", Ref: 201}, {Projeto: "orq", Ref: 202}, {Projeto: "orq", Ref: 203}}
+	refsUS := []string{"201", "202", "203"}
+	prDe := func(i int) string { return fmt.Sprintf("https://github.com/BasisTI/orq/pull/%d", 201+i) }
+	latRefMS := []int64{}
 
 	// ========================================================================
-	// 2. FLUXO DE REFERÊNCIA (orq-v15 real com etapas manuais equivalentes,
-	//    diário externo independente e 3 revisões independentes validadas)
+	// 2. FLUXO DE REFERÊNCIA (v15 real com etapas manuais equivalentes; efeitos
+	//    aplicados e verificados no próprio servidor; diário externo real).
 	// ========================================================================
-	ferrRef := criarFerramentasSimuladasT14(t)
-	var cliRef *executorCLIReal
-	var relRef central.RelatorioConsumo
-	esperadosUS := []refs.US{{Projeto: "orq", Ref: 201}, {Projeto: "orq", Ref: 202}, {Projeto: "orq", Ref: 203}}
+	ferrRef := criarFerramentasT14(t)
+	cliRef := &executorCLIReal{sessaoID: "sess-ref-" + refLabel}
+	envFerrRef := ferrRef.envFerramenta()
+	refDir := t.TempDir()
+	var ondaRefID int64
+	var envRef []string
 
 	{
-		var bancoRefAgg string
-		var stRefAgg *central.Store
-		var coordRefAgg central.Coordenador
-		var ondaRefAgg central.Onda
-		var ctxRefAgg context.Context
+		bancoRef := pgteste.Novo(t)
+		prov := oidcfalso.Novo(t)
+		ln, errL := net.Listen("tcp", "127.0.0.1:0")
+		if errL != nil {
+			t.Fatalf("porta livre ref: %v", errL)
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+		baseURL := "http://" + addr
+		srvCmd := exec.Command(binRef, "servidor", "--escuta", addr)
+		srvCmd.Env = envServidorIsolado(bancoRef, prov.Emissor(), oidcfalso.ClientID, oidcfalso.Segredo, baseURL, t.TempDir(), t.TempDir())
+		if err := srvCmd.Start(); err != nil {
+			t.Fatalf("iniciar servidor ref: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = srvCmd.Process.Kill()
+			_ = srvCmd.Wait()
+		})
+		esperarSaudeHTTP(t, baseURL+"/api/v1/saude", 20*time.Second)
+		tokOIDC := prov.Acesso(oidcfalso.Usuario{ID: "ana", Nome: "Ana"})
+		envRef = comEnv(envIsoladoMinimo(baseURL, tokOIDC, t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()), "ORQ_COORD", "coord-t14")
+		cliRef.bin, cliRef.env = binRef, envRef
 
-		if usouBinarioV15 {
-			bancoV15 := pgteste.Novo(t)
-			prov := oidcfalso.Novo(t)
-			ln, errL := net.Listen("tcp", "127.0.0.1:0")
-			if errL != nil {
-				t.Fatalf("porta livre v15: %v", errL)
+		// Configuração comum do cenário no servidor real da referência (não entra no transcript).
+		rodarDireto := func(env []string, args ...string) []byte {
+			t.Helper()
+			cmd := exec.Command(binRef, args...)
+			cmd.Env = env
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("v15 setup %v: %v (%s)", args, err, trechoLog(out))
 			}
-			addr := ln.Addr().String()
-			_ = ln.Close()
-			baseURL := "http://" + addr
-			srvCmd := exec.Command(binV15, "servidor", "--escuta", addr)
-			srvCmd.Env = envServidorIsolado(bancoV15, prov.Emissor(), oidcfalso.ClientID, oidcfalso.Segredo, baseURL, t.TempDir(), t.TempDir())
-			if err := srvCmd.Start(); err != nil {
-				t.Fatalf("iniciar servidor v15: %v", err)
-			}
-			t.Cleanup(func() {
-				_ = srvCmd.Process.Kill()
-				_ = srvCmd.Wait()
-			})
-			esperarSaudeHTTP(t, baseURL+"/api/v1/saude", 15*time.Second)
+			return out
+		}
+		rodarDireto(envRef, "coord", "registrar", "coord-t14", "--projeto", "orq", "--pane", "w1:p1")
+		outO := rodarDireto(envRef, "--output", "json", "onda", "criar", "t14ref", "--nome", "t14ref",
+			"--us", "orq/201,orq/202,orq/203", "--depende", "203:201", "--projeto", "orq", "--ate", "mr-pronta", "--ordem", "livre", "--coord", "coord-t14")
+		var oParsed struct {
+			ID int64 `json:"id"`
+		}
+		if err := json.Unmarshal(outO, &oParsed); err != nil || oParsed.ID <= 0 {
+			t.Fatalf("v15 onda criar JSON inválido: %v (%s)", err, trechoLog(outO))
+		}
+		ondaRefID = oParsed.ID
+		for i, u := range uss {
+			rodarDireto(envRef, "pend", "add", u.Chave(), "--tipo", "duvida", "Pendência "+u.Chave(), "--coord", "coord-t14")
+			rodarDireto(envRef, "mr", "add", u.Chave(), prDe(i), "--coord", "coord-t14")
+		}
 
-			tokOIDC := prov.Acesso(oidcfalso.Usuario{ID: "ana", Nome: "Ana"})
-			envV15 := envIsoladoMinimo(baseURL, tokOIDC, t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir())
-			cliRef = &executorCLIReal{bin: binV15, env: envV15, sessaoID: "sess-ref-v15-real"}
+		// Roteiro manual equivalente: cada US executa despacho, espera e revisão na ordem
+		// 201, 202, 203 (203 bloqueada por 201 até a conclusão real de 201).
+		for idx, u := range uss {
+			pr := prDe(idx)
+			// Consultas do coordenador (4 chamadas reais por US) + verificação de dependência.
+			cliRef.rodarOK(t, "despacho", u.Chave(), "--output", "json", "snapshot")
+			cliRef.rodarOK(t, "despacho", u.Chave(), "--output", "json", "onda", "ver", fmt.Sprint(ondaRefID))
+			outProx := cliRef.rodarOK(t, "despacho", u.Chave(), "--output", "json", "onda", "proxima", fmt.Sprint(ondaRefID))
+			var prox central.Proxima
+			if err := json.Unmarshal(outProx, &prox); err != nil {
+				t.Fatalf("v15 onda proxima JSON inválido: %v", err)
+			}
+			tem203 := false
+			for _, e := range prox.Elegiveis {
+				if strings.HasSuffix(e, "/203") {
+					tem203 = true
+				}
+			}
+			if idx == 0 && tem203 {
+				t.Fatalf("v15: orq/203 não podia estar elegível antes de orq/201 concluir (US %s)", u.Chave())
+			}
+			if idx == 2 && !tem203 {
+				t.Fatalf("v15: orq/203 deveria estar elegível após conclusão de orq/201: %+v", prox)
+			}
+			cliRef.rodarOK(t, "despacho", u.Chave(), "--output", "json", "pend", "list", "--onda", fmt.Sprint(ondaRefID))
 
-			cmdReg := exec.Command(binV15, "coord", "registrar", "coord-t14", "--projeto", "orq", "--pane", "w1:p1")
-			cmdReg.Env = envV15
-			if out, err := cmdReg.CombinedOutput(); err != nil {
-				t.Fatalf("v15 coord registrar: %v (%s)", err, string(out))
-			}
-			cmdOnda := exec.Command(binV15, "--output", "json", "onda", "criar", "t14ref", "--nome", "t14ref",
-				"--us", "orq/201,orq/202,orq/203", "--depende", "203:201", "--projeto", "orq", "--ate", "mr-pronta", "--ordem", "livre", "--coord", "coord-t14")
-			cmdOnda.Env = envV15
-			outO, errO := cmdOnda.CombinedOutput()
-			if errO != nil {
-				t.Fatalf("v15 onda criar: %v (%s)", errO, string(outO))
-			}
-			var oParsed struct {
-				ID int64 `json:"id"`
-			}
-			if err := json.Unmarshal(outO, &oParsed); err != nil || oParsed.ID <= 0 {
-				t.Fatalf("v15 onda criar JSON inválido: %v (%s)", err, string(outO))
-			}
-			ondaV15ID := oParsed.ID
-			for _, u := range esperadosUS {
-				cP := exec.Command(binV15, "pend", "add", u.Chave(), "--tipo", "duvida", "Pendência "+u.Chave(), "--coord", "coord-t14")
-				cP.Env = envV15
-				if outP, errP := cP.CombinedOutput(); errP != nil {
-					t.Fatalf("v15 pend add %s: %v (%s)", u.Chave(), errP, string(outP))
-				}
-			}
-			errRespCh := make(chan error, 3)
-			var wgV15 sync.WaitGroup
-			wgV15.Add(1)
-			go func() {
-				defer wgV15.Done()
-				for _, u := range esperadosUS {
-					time.Sleep(150 * time.Millisecond)
-					cR := exec.Command(binV15, "pend", "responder", u.Chave()+"#P1", "ok-local")
-					cR.Env = envV15
-					if outR, errR := cR.CombinedOutput(); errR != nil {
-						errRespCh <- fmt.Errorf("v15 pend responder %s: %v (%s)", u.Chave(), errR, string(outR))
-					}
-				}
-			}()
+			// Contrato de implementação selecionado (subprocesso seletor registrado no diário).
+			contractImpl := filepath.Join(refDir, fmt.Sprintf("contrato-impl-%d.json", u.Ref))
+			ferrRef.gerarContrato(t, "implementacao", u.Chave(), fmt.Sprint(ondaRefID), sha40A, contractImpl)
 
-			// Despacho manual equivalente nas 3 US (v15): consultas + subprocessos reais de preparo/herdr/seletor.
-			trabRef := t.TempDir()
-			for idx, u := range esperadosUS {
-				prURL := fmt.Sprintf("https://github.com/BasisTI/orq/pull/%d", 801+idx)
-				for _, args := range [][]string{
-					{"--output", "json", "snapshot"},
-					{"--output", "json", "onda", "ver", fmt.Sprint(ondaV15ID)},
-					{"--output", "json", "onda", "proxima", fmt.Sprint(ondaV15ID)},
-					{"--output", "json", "pend", "list", "--onda", fmt.Sprint(ondaV15ID)},
-				} {
-					if _, errOut, rc := cliRef.rodar(t, "despacho", u.Chave(), args...); rc != 0 {
-						t.Fatalf("v15 despacho %v rc=%d stderr=%s", args, rc, string(errOut))
-					}
-				}
-				// Execução manual equivalente (git + seletor + herdr + validador) registrada no diário externo ref.
-				iniSub := time.Now().UTC()
-				_ = exec.CommandContext(ctx, ferrRef.seletorBin, "--papel", "implementacao", "--us", u.Chave()).Run()
-				_ = exec.CommandContext(ctx, ferrRef.gitBin, "worktree", "add", trabRef, refs.Exibir(u.Ref)).Run()
-				_ = exec.CommandContext(ctx, ferrRef.herdrBin, "agent", "start", fmt.Sprintf("tg-%d_executor", u.Ref)).Run()
-				_ = exec.CommandContext(ctx, ferrRef.herdrBin, "agent", "prompt", fmt.Sprintf("tg-%d_executor", u.Ref)).Run()
-				relImpl := filepath.Join(trabRef, refs.Exibir(u.Ref), "implementacao", "r1", "relatorio.md")
-				_ = os.MkdirAll(filepath.Dir(relImpl), 0o755)
-				_ = os.WriteFile(relImpl, []byte(fmt.Sprintf("# Impl %s\nRodada: 1\n| orq | %s | %s |\n", u.Chave(), prURL, sha40A)), 0o600)
-				if outV, errV := exec.CommandContext(ctx, "/usr/bin/python3", ferrRef.validador, "--arquivo", relImpl, "--sha", sha40A, "--pr", prURL, "--rodada", "1").CombinedOutput(); errV != nil {
-					t.Fatalf("v15 validar impl %s: %v (%s)", u.Chave(), errV, string(outV))
-				}
-				cliRef.registrarChamada("despacho", u.Chave(), "scripts-despacho-manual "+u.Chave(), iniSub, time.Now().UTC(), 0, fmt.Sprintf(`{"us":%q,"pr":%q,"sha":%q}`, u.Chave(), prURL, sha40A))
+			// Reserva + contrato + conferência no próprio servidor v15.
+			outRes := cliRef.rodarOK(t, "despacho", u.Chave(), "--output", "json", "reserva", "criar", fmt.Sprint(ondaRefID),
+				"--us", u.Chave(), "--classe", "executor", "--papel", "implementacao", "--ate", "mr-pronta",
+				"--chave", fmt.Sprintf("ref-res-%d", u.Ref), "--ttl", "30m")
+			var resRef central.Reserva
+			if err := json.Unmarshal(outRes, &resRef); err != nil || resRef.ID <= 0 {
+				t.Fatalf("v15 reserva criar JSON inválido: %v (%s)", err, trechoLog(outRes))
 			}
+			cliRef.rodarOK(t, "despacho", u.Chave(), "--output", "json", "despacho", "validar", "--contrato", contractImpl,
+				"--reserva", fmt.Sprint(resRef.ID), "--onda", fmt.Sprint(ondaRefID), "--projeto", "orq",
+				"--us", u.Chave(), "--papel", "implementacao", "--rodada", "1", "--sha", sha40A, "--ate", "mr-pronta")
+			paneExec := fmt.Sprintf("w1:p91%d", idx+1)
+			agExec := fmt.Sprintf("tg-%d_executor", u.Ref)
+			cliRef.rodarOK(t, "despacho", u.Chave(), "--output", "json", "reserva", "renovar", fmt.Sprint(resRef.ID),
+				"--geracao", fmt.Sprint(resRef.Geracao), "--dono", "coord-t14", "--pane", paneExec, "--ttl", "30m")
+			cliRef.rodarOK(t, "despacho", u.Chave(), "--output", "json", "despacho", "conferir", "--contrato", contractImpl,
+				"--reserva", fmt.Sprint(resRef.ID), "--pane", paneExec, "--harness", "agy",
+				"--modelo", "gemini-4-neon-medium", "--esforco", "medium", "--familia", "gemini")
 
-			// Espera por polling manual até 3/3 respostas reais confirmadas (escopo onda: us="").
-			recebidasV15 := map[string]bool{}
-			for prazo := time.Now().Add(8 * time.Second); len(recebidasV15) < 3 && time.Now().Before(prazo); {
-				if _, errOut, rc := cliRef.rodar(t, "espera", "", "--output", "json", "snapshot"); rc != 0 {
-					t.Fatalf("v15 espera snapshot rc=%d stderr=%s", rc, string(errOut))
-				}
-				outP, errOut, rc := cliRef.rodar(t, "espera", "", "--output", "json", "pend", "list", "--respondidas", "--onda", fmt.Sprint(ondaV15ID))
-				if rc != 0 {
-					t.Fatalf("v15 espera pend list rc=%d stderr=%s", rc, string(errOut))
-				}
+			// Execução manual do worker (git + herdr + validador), com saída real e diário externo.
+			wt := filepath.Join(ferrRef.trabalhoDir, fmt.Sprintf("wt-%d", u.Ref))
+			cliRef.rodarExternoOK(t, "despacho", u.Chave(), envFerrRef, "git", ferrRef.gitBin,
+				"-C", ferrRef.repoDir, "worktree", "add", "-b", fmt.Sprintf("TG-%d", u.Ref), wt, "main")
+			cliRef.rodarExternoOK(t, "despacho", u.Chave(), envFerrRef, "herdr", ferrRef.herdrBin,
+				"agent", "start", agExec, "--kind", "agy", "--pane", paneExec, "--timeout", "60000")
+			cliRef.rodarExternoOK(t, "despacho", u.Chave(), envFerrRef, "herdr", ferrRef.herdrBin,
+				"agent", "prompt", agExec, "Implemente "+u.Chave(), "--wait", "--timeout", "60000", "--session-id", sessaoAgenteT14(agExec))
+			ferrRef.marcarAgente(t, agExec, "done")
+			relImpl := filepath.Join(wt, "implementacao", "r1", "relatorio.md")
+			_ = os.MkdirAll(filepath.Dir(relImpl), 0o755)
+			_ = os.WriteFile(relImpl, []byte(fmt.Sprintf("# Impl %s\nRodada: 1\n| orq | %s | %s |\n", u.Chave(), pr, sha40A)), 0o600)
+			cliRef.rodarExternoOK(t, "despacho", u.Chave(), envFerrRef, "validador", "/usr/bin/python3", ferrRef.validador,
+				"--arquivo", relImpl, "--sha", sha40A, "--pr", pr, "--rodada", "1")
+			cliRef.rodarOK(t, "despacho", u.Chave(), "--output", "json", "us", "status", u.Chave(), "exec",
+				"--pane", paneExec, "--papel", "implementacao", "--rodada", "1",
+				"--modelo", "gemini-4-neon-medium", "--esforco", "medium")
+			cliRef.rodarOK(t, "despacho", u.Chave(), "--output", "json", "reserva", "liberar", fmt.Sprint(resRef.ID),
+				"--geracao", fmt.Sprint(resRef.Geracao), "--dono", "coord-t14", "--motivo", "concluido",
+				"--pane", paneExec, "--pane-status", "done")
+
+			// Resposta assíncrona da pendência + polling real de espera.
+			cmdResp := exec.Command(binRef, "pend", "responder", u.Chave()+"#P1", "ok-local")
+			cmdResp.Env = envRef
+			if outR, errR := cmdResp.CombinedOutput(); errR != nil {
+				t.Fatalf("v15 pend responder %s: %v (%s)", u.Chave(), errR, trechoLog(outR))
+			}
+			tInj := time.Now().UTC()
+			visto := false
+			for tent := 0; tent < 20 && !visto; tent++ {
+				cliRef.rodarOK(t, "espera", "", "--output", "json", "snapshot")
+				outP := cliRef.rodarOK(t, "espera", "", "--output", "json", "pend", "list", "--respondidas", "--onda", fmt.Sprint(ondaRefID))
 				var respList []struct {
 					US string `json:"us"`
 				}
@@ -716,579 +1273,646 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 					t.Fatalf("v15 pend list JSON inválido: %v", err)
 				}
 				for _, item := range respList {
-					if item.US != "" {
-						recebidasV15[item.US] = true
+					if item.US == u.Chave() {
+						visto = true
 					}
 				}
-				if len(recebidasV15) >= 3 {
-					break
-				}
-				time.Sleep(40 * time.Millisecond)
-			}
-			wgV15.Wait()
-			close(errRespCh)
-			for errR := range errRespCh {
-				t.Fatal(errR)
-			}
-			for _, u := range esperadosUS {
-				if !recebidasV15[u.Chave()] {
-					t.Fatalf("B7 v15: US %s ausente nas respostas recebidas", u.Chave())
+				if !visto {
+					time.Sleep(50 * time.Millisecond)
 				}
 			}
+			if !visto {
+				t.Fatalf("v15: resposta real de %s não observada", u.Chave())
+			}
+			latRefMS = append(latRefMS, time.Since(tInj).Milliseconds())
 
-			// Fase revisão independente manual equivalente nas 3 US (v15) + aplicação do parecer.
-			for idx, u := range esperadosUS {
-				prURL := fmt.Sprintf("https://github.com/BasisTI/orq/pull/%d", 801+idx)
-				iniRev := time.Now().UTC()
-				_ = exec.CommandContext(ctx, ferrRef.seletorBin, "--papel", "revisao", "--us", u.Chave()).Run()
-				_ = exec.CommandContext(ctx, ferrRef.herdrBin, "agent", "start", fmt.Sprintf("tg-%d_revisor", u.Ref)).Run()
-				_ = exec.CommandContext(ctx, ferrRef.herdrBin, "agent", "prompt", fmt.Sprintf("tg-%d_revisor", u.Ref)).Run()
-				_ = exec.CommandContext(ctx, ferrRef.forjaBin, "pr", "view", prURL).Run()
-				relRev := filepath.Join(trabRef, refs.Exibir(u.Ref), "revisao", "r1", "relatorio.md")
-				_ = os.MkdirAll(filepath.Dir(relRev), 0o755)
-				_ = os.WriteFile(relRev, []byte(fmt.Sprintf("# Revisão %s\nRodada: 1\n- Veredito: aprovada\n- Achados: bloqueante=0, serio=0, menor=0\n| orq | %s | %s |\n", u.Chave(), prURL, sha40A)), 0o600)
-				valRev := acompanhamento.ValidadorScriptRelatorio{PythonBin: "/usr/bin/python3", Script: ferrRef.validador}
-				vr, errV := valRev.Validar(ctx, acompanhamento.PedidoValidacaoRelatorio{
-					Arquivo: relRev, SHAEsperado: sha40A, Rodada: 1, Papel: "revisao", PREsperada: prURL,
-				})
-				if errV != nil || !vr.Valido || vr.Veredito != "aprovada" {
-					t.Fatalf("v15 validar revisao %s falhou: %+v err=%v", u.Chave(), vr, errV)
-				}
-				cliRef.registrarChamada("revisao", u.Chave(), "scripts-revisao-manual "+u.Chave(), iniRev, time.Now().UTC(), 0, fmt.Sprintf(`{"us":%q,"veredito":%q,"pr":%q,"sha":%q}`, u.Chave(), vr.Veredito, prURL, sha40A))
-				if _, errOut, rc := cliRef.rodar(t, "revisao", u.Chave(), "--output", "json", "onda", "ver", fmt.Sprint(ondaV15ID)); rc != 0 {
-					t.Fatalf("v15 revisao onda ver rc=%d stderr=%s", rc, string(errOut))
-				}
+			// Revisão independente manual: seleção (família distinta), reserva/contrato/conferência,
+			// worker, forja, validação e parecer aplicados no próprio servidor.
+			contractRev := filepath.Join(refDir, fmt.Sprintf("contrato-rev-%d.json", u.Ref))
+			ferrRef.gerarContrato(t, "revisao", u.Chave(), fmt.Sprint(ondaRefID), sha40A, contractRev)
+			paneRev := fmt.Sprintf("w1:p92%d", idx+1)
+			agRev := fmt.Sprintf("tg-%d_revisor", u.Ref)
+			outResRev := cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "reserva", "criar", fmt.Sprint(ondaRefID),
+				"--us", u.Chave(), "--classe", "revisor", "--papel", "revisao", "--ate", "mr-pronta",
+				"--chave", fmt.Sprintf("ref-rev-%d", u.Ref), "--ttl", "30m")
+			var resRefRev central.Reserva
+			if err := json.Unmarshal(outResRev, &resRefRev); err != nil || resRefRev.ID <= 0 {
+				t.Fatalf("v15 reserva revisao JSON inválido: %v (%s)", err, trechoLog(outResRev))
 			}
-
-			bancoRefAgg = pgteste.Novo(t)
-			stRefAgg, err = central.Open(ctx, bancoRefAgg)
-			if err != nil {
-				t.Fatalf("Open agg ref: %v", err)
-			}
-			t.Cleanup(func() { _ = stRefAgg.Close() })
-			ctxRefAgg = ctx
-			coordRefAgg, _ = stRefAgg.RegistrarCoord(ctxRefAgg, central.Registro{Nome: "agg-ref", Projeto: "orq", Pane: "w1:p1"})
-			ondaRefAgg, _ = stRefAgg.CriarOnda(ctxRefAgg, coordRefAgg, central.NovaOnda{
-				Nome: "t14ref", Titulo: "Ref", Ate: "mr-pronta", Ordem: "livre", US: esperadosUS, Deps: [][2]refs.US{{esperadosUS[2], esperadosUS[0]}},
-			})
-		} else {
-			_, stRef, envRef, coordRef, ondaRef, ussRef := montarAmbienteCLI(t, binV19)
-			anaRef, _ := stRef.GarantirUsuario(ctx, "ana", "Ana")
-			ctxRefAgg = central.ComUsuario(ctx, anaRef)
-			stRefAgg, coordRefAgg, ondaRefAgg = stRef, coordRef, ondaRef
-			cliRef = &executorCLIReal{bin: binV19, env: envRef, sessaoID: "sess-ref-mesmo-binario-v19"}
-
-			errRespCh := make(chan error, 3)
-			var wgRef sync.WaitGroup
-			wgRef.Add(1)
-			go func() {
-				defer wgRef.Done()
-				for _, u := range ussRef {
-					time.Sleep(150 * time.Millisecond)
-					if _, err := stRef.ResponderPendencia(ctxRefAgg, &coordRef, refs.Pend{US: u, Numero: 1}, central.Resposta{Texto: "ok-local", Por: "local"}); err != nil {
-						errRespCh <- err
-					}
-				}
-			}()
-			trabRef := t.TempDir()
-			for idx, u := range ussRef {
-				prURL := fmt.Sprintf("https://github.com/BasisTI/orq/pull/%d", 801+idx)
-				for _, args := range [][]string{
-					{"--output", "json", "snapshot"},
-					{"--output", "json", "onda", "ver", fmt.Sprint(ondaRef.ID)},
-					{"--output", "json", "onda", "proxima", fmt.Sprint(ondaRef.ID)},
-					{"--output", "json", "pend", "list", "--onda", fmt.Sprint(ondaRef.ID)},
-				} {
-					if _, errOut, rc := cliRef.rodar(t, "despacho", u.Chave(), args...); rc != 0 {
-						t.Fatalf("ref despacho %v rc=%d stderr=%s", args, rc, string(errOut))
-					}
-				}
-				iniSub := time.Now().UTC()
-				_ = exec.CommandContext(ctx, ferrRef.seletorBin, "--papel", "implementacao", "--us", u.Chave()).Run()
-				_ = exec.CommandContext(ctx, ferrRef.gitBin, "worktree", "add", trabRef, refs.Exibir(u.Ref)).Run()
-				_ = exec.CommandContext(ctx, ferrRef.herdrBin, "agent", "start", fmt.Sprintf("tg-%d_executor", u.Ref)).Run()
-				cliRef.registrarChamada("despacho", u.Chave(), "scripts-despacho-manual "+u.Chave(), iniSub, time.Now().UTC(), 0, fmt.Sprintf(`{"us":%q,"pr":%q,"sha":%q}`, u.Chave(), prURL, sha40A))
-			}
-			recebidasRef := map[string]bool{}
-			for prazo := time.Now().Add(8 * time.Second); len(recebidasRef) < 3 && time.Now().Before(prazo); {
-				if _, errOut, rc := cliRef.rodar(t, "espera", "", "--output", "json", "snapshot"); rc != 0 {
-					t.Fatalf("ref espera snapshot rc=%d stderr=%s", rc, string(errOut))
-				}
-				outP, errOut, rc := cliRef.rodar(t, "espera", "", "--output", "json", "pend", "list", "--respondidas", "--onda", fmt.Sprint(ondaRef.ID))
-				if rc != 0 {
-					t.Fatalf("ref espera pend list rc=%d stderr=%s", rc, string(errOut))
-				}
-				var respList []struct {
-					US string `json:"us"`
-				}
-				_ = json.Unmarshal(outP, &respList)
-				for _, item := range respList {
-					if item.US != "" {
-						recebidasRef[item.US] = true
-					}
-				}
-				if len(recebidasRef) >= 3 {
-					break
-				}
-				time.Sleep(40 * time.Millisecond)
-			}
-			wgRef.Wait()
-			close(errRespCh)
-			for errR := range errRespCh {
-				t.Fatal(errR)
-			}
-			for idx, u := range ussRef {
-				prURL := fmt.Sprintf("https://github.com/BasisTI/orq/pull/%d", 801+idx)
-				iniRev := time.Now().UTC()
-				_ = exec.CommandContext(ctx, ferrRef.seletorBin, "--papel", "revisao", "--us", u.Chave()).Run()
-				_ = exec.CommandContext(ctx, ferrRef.forjaBin, "pr", "view", prURL).Run()
-				relRev := filepath.Join(trabRef, refs.Exibir(u.Ref), "revisao", "r1", "relatorio.md")
-				_ = os.MkdirAll(filepath.Dir(relRev), 0o755)
-				_ = os.WriteFile(relRev, []byte(fmt.Sprintf("# Revisão %s\nRodada: 1\n- Veredito: aprovada\n- Achados: bloqueante=0, serio=0, menor=0\n| orq | %s | %s |\n", u.Chave(), prURL, sha40A)), 0o600)
-				valRev := acompanhamento.ValidadorScriptRelatorio{PythonBin: "/usr/bin/python3", Script: ferrRef.validador}
-				if vr, errV := valRev.Validar(ctx, acompanhamento.PedidoValidacaoRelatorio{Arquivo: relRev, SHAEsperado: sha40A, Rodada: 1, Papel: "revisao", PREsperada: prURL}); errV != nil || !vr.Valido {
-					t.Fatalf("ref validar revisao %s: %+v err=%v", u.Chave(), vr, errV)
-				}
-				cliRef.registrarChamada("revisao", u.Chave(), "scripts-revisao-manual "+u.Chave(), iniRev, time.Now().UTC(), 0, fmt.Sprintf(`{"us":%q,"veredito":"aprovada","pr":%q,"sha":%q}`, u.Chave(), prURL, sha40A))
-				if _, errOut, rc := cliRef.rodar(t, "revisao", u.Chave(), "--output", "json", "onda", "ver", fmt.Sprint(ondaRef.ID)); rc != 0 {
-					t.Fatalf("ref revisao onda ver rc=%d stderr=%s", rc, string(errOut))
-				}
-			}
-		}
-
-		// Registra no agregador de referência os 3 controles de execução (gemini) e 3 revisões independentes validadas (gpt).
-		for _, u := range esperadosUS {
-			rExec, err := stRefAgg.ReservarCapacidade(ctxRefAgg, &coordRefAgg, central.PedidoReserva{
-				OndaID: ondaRefAgg.ID, US: &u, Classe: central.ClasseExecutor, Papel: "implementacao",
-				Dono: coordRefAgg.Nome, ChaveIdempotente: fmt.Sprintf("ref-exec-%d", u.Ref), TTLMS: 900000,
-			})
-			if err != nil {
-				t.Fatalf("ref reserva %s: %v", u.Chave(), err)
-			}
-			cExec := central.ContratoDespacho{
-				VersaoContrato: "1.0", Politica: "separacao-familias-v1", HashPolitica: "sha256:" + hashHex("pol-ref"),
-				Status: "selecionado", Acao: "selecionar", Onda: fmt.Sprint(ondaRefAgg.ID), Projeto: u.Projeto, US: u.Chave(),
-				Papel: "implementacao", Rodada: 1, Base: "main", SHA: sha40A,
-				EscopoAutorizacao: &central.EscopoAutorizacao{Escopo: "mr-pronta"},
-				Escolhido:         &central.ModeloContrato{Alias: "implementacao-padrao", Harness: "agy", Modelo: "gemini-4-neon-medium", Esforco: "medium", Familia: "gemini"},
-				Observado:         &central.ObservadoContrato{Conferido: true, Modelo: ptrStrT14("gemini-4-neon-medium"), Familia: ptrStrT14("gemini")},
-			}
-			if _, err := stRefAgg.RegistrarDespacho(ctxRefAgg, &coordRefAgg, rExec.ID, cExec, central.AlvoDespacho{
-				Onda: fmt.Sprint(ondaRefAgg.ID), Projeto: u.Projeto, US: u.Chave(), Papel: "implementacao", Rodada: 1, SHA: sha40A, AteOnda: "mr-pronta",
-			}); err != nil {
-				t.Fatalf("ref RegistrarDespacho %s: %v", u.Chave(), err)
-			}
-			if _, err := stRefAgg.RegistrarConferenciaDespacho(ctxRefAgg, &coordRefAgg, rExec.ID, cExec, central.IdentidadeObservada{
-				PaneID: "w1:p2", Harness: "agy", Modelo: "gemini-4-neon-medium", Esforco: "medium", Familia: "gemini",
-			}); err != nil {
-				t.Fatalf("ref RegistrarConferenciaDespacho %s: %v", u.Chave(), err)
-			}
-			_, _ = stRefAgg.LiberarReserva(ctxRefAgg, &coordRefAgg, central.PedidoLiberacao{ID: rExec.ID, Geracao: rExec.Geracao, Dono: coordRefAgg.Nome})
-			if _, err := stRefAgg.RegistrarRevisao(ctxRefAgg, &coordRefAgg, u, central.NovaRevisao{
-				Rodada: 1, Resultado: "aprovada", SHA: ptrStrT14(sha40A), Familia: ptrStrT14("gpt"), Modelo: ptrStrT14("gpt-6.3-astra"),
-				Achados: &central.AchadosRevisao{Bloqueante: 0, Serio: 0, Menor: 0},
-			}); err != nil {
-				t.Fatalf("ref RegistrarRevisao %s: %v", u.Chave(), err)
-			}
-			_, _, _ = stRefAgg.AtualizarStatus(ctxRefAgg, &coordRefAgg, u, central.MudancaStatus{Status: "done"})
-		}
-		loteRef, err := consumo.ExtrairDeReader(bytes.NewReader(cliRef.buf.Bytes()), consumo.OpcoesExtracao{Harness: "canonico"})
-		if err != nil {
-			t.Fatalf("Extrair ref: %v", err)
-		}
-		if _, err := stRefAgg.RegistrarConsumo(ctxRefAgg, &coordRefAgg, ondaRefAgg.ID, loteRef); err != nil {
-			t.Fatalf("RegistrarConsumo ref: %v", err)
-		}
-		relRef, err = stRefAgg.ConsultarConsumo(ctxRefAgg, &coordRefAgg, central.FiltroConsumo{OndaID: ondaRefAgg.ID})
-		if err != nil {
-			t.Fatalf("ConsultarConsumo ref: %v", err)
+			cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "despacho", "validar", "--contrato", contractRev,
+				"--reserva", fmt.Sprint(resRefRev.ID), "--onda", fmt.Sprint(ondaRefID), "--projeto", "orq",
+				"--us", u.Chave(), "--papel", "revisao", "--rodada", "1", "--sha", sha40A, "--ate", "mr-pronta")
+			cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "reserva", "renovar", fmt.Sprint(resRefRev.ID),
+				"--geracao", fmt.Sprint(resRefRev.Geracao), "--dono", "coord-t14", "--pane", paneRev, "--ttl", "30m")
+			cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "despacho", "conferir", "--contrato", contractRev,
+				"--reserva", fmt.Sprint(resRefRev.ID), "--pane", paneRev, "--harness", "codex",
+				"--modelo", "gpt-6.3-astra", "--esforco", "medium", "--familia", "gpt")
+			cliRef.rodarExternoOK(t, "revisao", u.Chave(), envFerrRef, "herdr", ferrRef.herdrBin,
+				"agent", "start", agRev, "--kind", "codex", "--pane", paneRev, "--timeout", "60000")
+			cliRef.rodarExternoOK(t, "revisao", u.Chave(), envFerrRef, "herdr", ferrRef.herdrBin,
+				"agent", "prompt", agRev, "Revise "+u.Chave(), "--wait", "--timeout", "60000", "--session-id", sessaoAgenteT14(agRev))
+			ferrRef.marcarAgente(t, agRev, "done")
+			cliRef.rodarExternoOK(t, "revisao", u.Chave(), envFerrRef, "gh", ferrRef.ghBin, "pr", "view", pr,
+				"--json", "headRefOid,baseRefName,isDraft,state,statusCheckRollup")
+			relRev := filepath.Join(wt, "revisao", "r1", "relatorio.md")
+			_ = os.MkdirAll(filepath.Dir(relRev), 0o755)
+			_ = os.WriteFile(relRev, []byte(fmt.Sprintf("# Revisão %s\nRodada: 1\n- Veredito: aprovada\n- Achados: bloqueante=0, serio=0, menor=0\n| orq | %s | %s |\n", u.Chave(), pr, sha40A)), 0o600)
+			cliRef.rodarExternoOK(t, "revisao", u.Chave(), envFerrRef, "validador", "/usr/bin/python3", ferrRef.validador,
+				"--arquivo", relRev, "--sha", sha40A, "--pr", pr, "--rodada", "1")
+			cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "us", "status", u.Chave(), "rev",
+				"--pane", paneRev, "--papel", "revisao", "--rodada", "1", "--modelo", "gpt-6.3-astra", "--esforco", "medium",
+				"--reserva", fmt.Sprint(resRefRev.ID), "--geracao", fmt.Sprint(resRefRev.Geracao))
+			cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "us", "revisao", u.Chave(),
+				"--rodada", "1", "--resultado", "aprovada", "--sha", sha40A, "--achados", "0",
+				"--modelo", "gpt-6.3-astra", "--esforco", "medium", "--familia", "gpt",
+				"--reserva", fmt.Sprint(resRefRev.ID), "--geracao", fmt.Sprint(resRefRev.Geracao), "--pane", paneRev)
+			cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "us", "pr-aprovar", u.Chave(),
+				"--rodada", "1", "--pr", pr, "--sha", sha40A, "--modelo", "gpt-6.3-astra")
+			cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "reserva", "liberar", fmt.Sprint(resRefRev.ID),
+				"--geracao", fmt.Sprint(resRefRev.Geracao), "--dono", "coord-t14", "--motivo", "concluido",
+				"--pane", paneRev, "--pane-status", "done")
+			cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "us", "status", u.Chave(), "done",
+				"--papel", "revisao", "--rodada", "1", "--modelo", "gpt-6.3-astra", "--esforco", "medium")
 		}
 	}
 
-	// ========================================================================
-	// 3. FLUXO CANDIDATO (orq-v19 real): contexto compacto (#147), despacho +
-	//    transição + revisão independente + aplicação real do parecer de saída
-	//    (#148 com scripts executáveis e diário externo), espera por eventos +
-	//    confirmação via HTTP/RPC (#149), controles negativos e auditoria de IDs.
-	// ========================================================================
-	ferrCand := criarFerramentasSimuladasT14(t)
-	srvCandURL, stCand, envCand, coordCand, ondaCand, ussCand := montarAmbienteCLI(t, binV19)
-	anaCand, _ := stCand.GarantirUsuario(ctx, "ana", "Ana")
-	ctxAnaCand := central.ComUsuario(ctx, anaCand)
-	tokCand, _ := stCand.GerarTokenMaquina(ctxAnaCand, anaCand.ID, "tok-ack-http")
-	cliHTTPCand, err := api.Novo(srvCandURL, api.Opcoes{Credencial: credFixa(tokCand.Token)})
+	// Verificação final do estado real no servidor v15 (chamadas de inspeção fora do transcript).
+	verificarOndaT14 := func(env []string, bin string, ondaID int64, uss []refs.US) central.Onda {
+		t.Helper()
+		cmd := exec.Command(bin, "--output", "json", "onda", "ver", fmt.Sprint(ondaID))
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("onda ver final: %v (%s)", err, trechoLog(out))
+		}
+		var o central.Onda
+		if err := json.Unmarshal(out, &o); err != nil {
+			t.Fatalf("onda ver JSON: %v", err)
+		}
+		for i, u := range uss {
+			achou := false
+			for _, x := range o.US {
+				if x.Chave != u.Chave() {
+					continue
+				}
+				achou = true
+				if x.Status != "done" {
+					t.Fatalf("US %s deveria estar done no servidor, está %s", u.Chave(), x.Status)
+				}
+				pr := prDe(i)
+				achouMR := false
+				for _, m := range x.MRs {
+					if strings.EqualFold(m.URL, pr) {
+						achouMR = true
+					}
+				}
+				if !achouMR {
+					t.Fatalf("US %s sem a PR %s registrada no servidor: %+v", u.Chave(), pr, x.MRs)
+				}
+				if len(x.Revisoes) == 0 {
+					t.Fatalf("US %s sem revisão aplicada no servidor", u.Chave())
+				}
+				rev := x.Revisoes[len(x.Revisoes)-1]
+				if rev.Resultado != "aprovada" || rev.Achados == nil || rev.Achados.Total() != 0 || rev.SHA == nil || !strings.EqualFold(*rev.SHA, sha40A) {
+					t.Fatalf("US %s revisão aplicada divergente no servidor: %+v", u.Chave(), rev)
+				}
+			}
+			if !achou {
+				t.Fatalf("US %s ausente na onda final do servidor", u.Chave())
+			}
+		}
+		return o
+	}
+	verificarAprovacoesT14 := func(env []string, bin string, ondaID int64) {
+		t.Helper()
+		cmd := exec.Command(bin, "--output", "json", "us", "recorrencia", "--onda", fmt.Sprint(ondaID))
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("us recorrencia final: %v (%s)", err, trechoLog(out))
+		}
+		var rec central.RelatorioRecorrencia
+		if err := json.Unmarshal(out, &rec); err != nil {
+			t.Fatalf("us recorrencia JSON: %v", err)
+		}
+		if len(rec.PRsAprovadas) != 3 {
+			t.Fatalf("esperava 3 PRs aprovadas no servidor, veio %d: %+v", len(rec.PRsAprovadas), rec.PRsAprovadas)
+		}
+	}
+	verificarOndaT14(envRef, binRef, ondaRefID, uss)
+	verificarAprovacoesT14(envRef, binRef, ondaRefID)
+
+	// Importa o transcript real e consulta consumo/qualidade no próprio servidor v15.
+	arqTransRef := filepath.Join(t.TempDir(), "transcript-ref.jsonl")
+	if err := os.WriteFile(arqTransRef, cliRef.buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("gravar transcript ref: %v", err)
+	}
+	rodarConsumoT14 := func(env []string, bin string, ondaID int64, arq string) central.RelatorioConsumo {
+		t.Helper()
+		c1 := exec.Command(bin, "--output", "json", "consumo", "importar", "--onda", fmt.Sprint(ondaID), "--arquivo", arq, "--harness", "canonico")
+		c1.Env = env
+		if out, err := c1.CombinedOutput(); err != nil {
+			t.Fatalf("consumo importar: %v (%s)", err, trechoLog(out))
+		}
+		c2 := exec.Command(bin, "--output", "json", "metricas", "consumo", "--onda", fmt.Sprint(ondaID))
+		c2.Env = env
+		out, err := c2.CombinedOutput()
+		if err != nil {
+			t.Fatalf("metricas consumo: %v (%s)", err, trechoLog(out))
+		}
+		var rel central.RelatorioConsumo
+		if err := json.Unmarshal(out, &rel); err != nil {
+			t.Fatalf("metricas consumo JSON: %v", err)
+		}
+		return rel
+	}
+	relRef := rodarConsumoT14(envRef, binRef, ondaRefID, arqTransRef)
+	if relRef.Resumo.Qualidade.RevisoesExigidas != 3 || relRef.Resumo.Qualidade.RevisoesRealizadas != 3 ||
+		relRef.Resumo.Qualidade.RevisoesIndependentes != 3 || !relRef.Resumo.Qualidade.QualidadeCompletaVerificav {
+		t.Fatalf("B7 qualidade referência não comprovada no próprio servidor: %+v", relRef.Resumo.Qualidade)
+	}
+	diarioRef, err := auditarDiarioT14(ferrRef.diarioPath, map[string]int{
+		"herdr": 4, "forja": 1, "git": 1, "seletor": 2, "validador": 2,
+	}, refsUS)
 	if err != nil {
-		t.Fatalf("api.Novo cand: %v", err)
+		t.Fatalf("B7 diário externo referência rejeitado: %v", err)
 	}
+
+	// ========================================================================
+	// 3. FLUXO CANDIDATO (orq-v19 real): contexto compacto, despacho/transição
+	//    #148 via CLI real com ferramentas simuladas, produtor #149 e consumo
+	//    via CLI com confirmação dentro de `onda acompanhar`.
+	// ========================================================================
+	ferrCand := criarFerramentasT14(t)
+	srvCandURL, stCand, envBaseCand, coordCand, ondaCand, ussCand := montarAmbienteCLI(t, binV19)
+	anaCand, err := stCand.GarantirUsuario(ctx, "ana", "Ana")
+	if err != nil {
+		t.Fatalf("GarantirUsuario ana: %v", err)
+	}
+	ctxCand := central.ComUsuario(ctx, anaCand)
+	proxyURL, proxy := novoProxyT14(t, srvCandURL)
+	envCand := comEnv(envBaseCand, "ORQ_SERVIDOR_URL", proxyURL)
+	envCand = comEnv(envCand, "ORQ_COORD", coordCand.Nome)
+	envCand = comEnv(envCand, "ORQ_HERDR_BIN", ferrCand.herdrBin)
+	envCand = comEnv(envCand, "ORQ_GH_BIN", ferrCand.ghBin)
+	envCand = comEnv(envCand, "ORQ_GIT_BIN", ferrCand.gitBin)
+	envCand = comEnv(envCand, "PATH", ferrCand.dir+":/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin")
+	envCand = comEnv(envCand, "T14_HERDR_STATE", ferrCand.herdrState)
+	envCand = comEnv(envCand, "T14_DIARIO", ferrCand.diarioPath)
 	cliCand := &executorCLIReal{bin: binV19, env: envCand, sessaoID: "sess-cand-v19-real"}
+	// O produtor passivo lê o Herdr pelo script real no processo de teste: PATH/T14 explícitos mínimos.
+	t.Setenv("PATH", ferrCand.dir+":/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin")
+	t.Setenv("T14_HERDR_STATE", ferrCand.herdrState)
+	t.Setenv("T14_DIARIO", ferrCand.diarioPath)
 
-	var injMu sync.Mutex
-	injetadosEm := map[string]time.Time{}
-	errCandResp := make(chan error, 3)
-	var wgCand sync.WaitGroup
-	wgCand.Add(1)
-	go func() {
-		defer wgCand.Done()
-		for _, u := range ussCand {
-			time.Sleep(150 * time.Millisecond)
-			injMu.Lock()
-			injetadosEm[u.Chave()] = time.Now().UTC()
-			injMu.Unlock()
-			if _, err := stCand.ResponderPendencia(ctxAnaCand, &coordCand, refs.Pend{US: u, Numero: 1}, central.Resposta{Texto: "ok-local", Por: "local"}); err != nil {
-				errCandResp <- err
-			}
-		}
-	}()
-
-	// Fase despacho (#147): 1 contexto compacto da onda (escopo onda: us="").
-	if _, errCtx, rcCtx := cliCand.rodar(t, "despacho", "", "--output", "json", "onda", "contexto", fmt.Sprint(ondaCand.ID)); rcCtx != 0 {
-		t.Fatalf("cand onda contexto rc=%d stderr=%s", rcCtx, string(errCtx))
-	}
-
-	// Ciclo completo #148 com scripts executáveis reais e aplicação real do parecer de saída (OrigemEtapa="revisao").
-	herdrCand := &herdrExecT14{bin: ferrCand.herdrBin}
-	gitCand := &gitExecT14{bin: ferrCand.gitBin, sha: sha40A}
-	forjaCand := &forjaExecT14{bin: ferrCand.forjaBin, sha: sha40A}
-	seletorCand := &seletorExecT14{bin: ferrCand.seletorBin, familiaExec: "gemini", familiaRevisor: "gpt"}
-	validadorCand := &validadorExecT14{script: ferrCand.validador}
-	adCand := despacho.Adaptadores{Herdr: herdrCand, Git: gitCand, Forja: forjaCand, Seletor: seletorCand, Validador: validadorCand}
-	trabCand := t.TempDir()
-	raizesCand := limpeza.Raizes{Trabalho: trabCand, Tmp: t.TempDir()}
+	trabCand := ferrCand.trabalhoDir
 
 	// Controle negativo 1: orq/203 bloqueada por dependência antes de orq/201 concluir.
-	outPlano203, _, _ := cliCand.rodar(t, "despacho", ussCand[2].Chave(), "--output", "json", "despacho", "plano", ussCand[2].Chave(), "--papel", "implementacao", "--rodada", "1")
+	outPlano203, errPlano203, rc203 := cliCand.rodar(t, "despacho", ussCand[2].Chave(), "--output", "json", "despacho", "plano", ussCand[2].Chave(), "--papel", "implementacao", "--rodada", "1")
 	var pl203 struct {
 		Elegivel bool `json:"elegivel"`
 	}
-	_ = json.Unmarshal(outPlano203, &pl203)
-	if pl203.Elegivel {
-		t.Fatalf("B7 controle negativo falhou: orq/203 não deveria ser elegível antes de orq/201 concluir")
+	if err := json.Unmarshal(outPlano203, &pl203); err != nil || pl203.Elegivel || rc203 == 0 {
+		t.Fatalf("B7 controle negativo 203: rc=%d elegivel=%v json=%s errOut=%s err=%v", rc203, pl203.Elegivel, trechoLog(outPlano203), trechoLog(errPlano203), err)
+	}
+	controlesNeg := 1
+
+	// Contexto compacto da onda (1 chamada do coordenador).
+	cliCand.rodarOK(t, "despacho", "", "--output", "json", "onda", "contexto", fmt.Sprint(ondaCand.ID))
+
+	prod := &acompanhamento.Produtor{
+		St:        stCand,
+		Validador: acompanhamento.ValidadorScriptRelatorio{PythonBin: "/usr/bin/python3", Script: ferrCand.validador},
+		Herdr:     acompanhamento.AdaptadorHerdrScript{Script: ferrCand.workers, HerdrBin: ferrCand.herdrBin},
+	}
+	var latCandMS []int64
+	var latEventoConfMS []int64
+	var primeiraConfirmacao time.Time
+	chamadasAcompanhar := 0
+	confPorFase := map[string]time.Duration{}
+	coletarConf := func(desde int, fase string) {
+		t.Helper()
+		novos := proxy.confirmacoes()
+		if len(novos) <= desde {
+			t.Fatalf("B7: confirmação de cursor não ocorreu dentro de onda acompanhar (%s)", fase)
+		}
+		for _, c := range novos[desde:] {
+			confPorFase[fase] += c.Duracao
+		}
 	}
 
-	controlesNeg := 1
-	executarUSCand := func(idx int, u refs.US) {
-		prURL := fmt.Sprintf("https://github.com/BasisTI/orq/pull/%d", 801+idx)
-		wtUS := filepath.Join(trabCand, "wt-"+refs.Exibir(u.Ref))
-		_ = os.MkdirAll(wtUS, 0o755)
-
-		// 1. Despacho de implementação (#148) capturado no transcript da fase despacho para a US exata.
-		iniDesp := time.Now().UTC()
-		contratoExec, _, _ := seletorCand.Selecionar(ctxAnaCand, despacho.PedidoSeletor{
-			Onda: fmt.Sprint(ondaCand.ID), Projeto: u.Projeto, US: u.Chave(), Papel: "implementacao", Rodada: 1, Base: "main", SHA: sha40A,
-		})
-		pacExec := filepath.Join(trabCand, u.Projeto, refs.Exibir(u.Ref), "implementacao", "r1", "pacote.md")
-		_ = os.MkdirAll(filepath.Dir(pacExec), 0o755)
-		outExec, err := despacho.ExecutarDespacho(ctxAnaCand, stCand, &coordCand, adCand, despacho.OpcoesExecutar{
-			US: u, OndaID: ondaCand.ID, OndaNome: ondaCand.Nome, Rodada: 1, Papel: "implementacao", Tentativa: 1, VersaoEntrega: 1,
-			PRURL: prURL, SHA: sha40A, Contrato: contratoExec,
-			TTLReserva: 15 * time.Minute, RepoDir: trabCand, WorktreeDir: wtUS, Branch: refs.Exibir(u.Ref), BranchBase: "main",
-			WorkspaceID: "ws-t14", AgenteNome: fmt.Sprintf("tg-%d_executor", u.Ref), PaneRotulo: fmt.Sprintf("TG-%d_Executor", u.Ref),
-			PacoteConteudo: "# Pacote " + u.Chave(), PacoteCaminho: pacExec, PromptTexto: "Implemente " + u.Chave(),
-			ModeloObservado: "gemini-4-neon-medium", EsforcoObservado: "medium", FamiliaObservada: "gemini",
-			RaizesLimpeza: raizesCand,
-		})
-		if err != nil || outExec.EstadoFinal != central.DespachoEnviado {
-			t.Fatalf("B7 cand ExecutarDespacho %s: estado=%s err=%v", u.Chave(), outExec.EstadoFinal, err)
+	for idx, u := range ussCand {
+		pr := prDe(idx)
+		wt := filepath.Join(trabCand, fmt.Sprintf("wt-%d", u.Ref))
+		contractImpl := filepath.Join(trabCand, fmt.Sprintf("contrato-impl-%d.json", u.Ref))
+		ferrCand.gerarContrato(t, "implementacao", u.Chave(), fmt.Sprint(ondaCand.ID), sha40A, contractImpl)
+		pacote := filepath.Join(wt, "implementacao", "r1", "pacote.md")
+		_ = os.MkdirAll(filepath.Dir(pacote), 0o755)
+		_ = os.WriteFile(pacote, []byte("# Pacote "+u.Chave()), 0o600)
+		outExec := cliCand.rodarOK(t, "despacho", u.Chave(), "--output", "json", "despacho", "executar", u.Chave(),
+			"--contrato", contractImpl, "--onda", fmt.Sprint(ondaCand.ID), "--onda-nome", ondaCand.Nome, "--rodada", "1",
+			"--papel", "implementacao", "--pr", pr, "--sha", sha40A, "--versao", "1",
+			"--repo", ferrCand.repoDir, "--worktree", wt, "--branch", fmt.Sprintf("TG-%d", u.Ref), "--base", "main",
+			"--workspace", "ws-t14", "--agente", fmt.Sprintf("tg-%d_executor", u.Ref),
+			"--pane-rotulo", fmt.Sprintf("TG-%d_Executor", u.Ref), "--pacote", pacote, "--prompt", "Implemente "+u.Chave(),
+			"--prompt-timeout-ms", "60000", "--modelo-observado", "gemini-4-neon-medium", "--esforco-observado", "medium",
+			"--familia-observada", "gemini", "--ttl", "30m", "--herdr-workers", ferrCand.workers)
+		var execRes despacho.ResultadoExecucao
+		if err := json.Unmarshal(outExec, &execRes); err != nil {
+			t.Fatalf("despacho executar JSON inválido: %v (%s)", err, trechoLog(outExec))
 		}
-		rawExecJSON, _ := json.Marshal(outExec)
-		cliCand.registrarChamada("despacho", u.Chave(), "orq despacho executar "+u.Chave(), iniDesp, time.Now().UTC(), 0, string(rawExecJSON))
+		if execRes.EstadoFinal != central.DespachoEnviado || !execRes.PromptEnviado || execRes.PaneID == "" || execRes.SessaoID == "" {
+			t.Fatalf("B7 cand ExecutarDespacho %s não confirmou envio: %+v", u.Chave(), execRes)
+		}
+		agExec := fmt.Sprintf("tg-%d_executor", u.Ref)
+		ferrCand.marcarAgente(t, agExec, "done")
+		relImpl := filepath.Join(filepath.Dir(pacote), "relatorio.md")
+		_ = os.WriteFile(relImpl, []byte(fmt.Sprintf("# Impl %s\nRodada: 1\n| orq | %s | %s |\n", u.Chave(), pr, sha40A)), 0o600)
 
-		// 2. Relatório sintético real de implementação + transição implementacao -> revisao independente (gpt != gemini).
-		herdrCand.marcarDone(fmt.Sprintf("tg-%d_executor", u.Ref))
-		relExec := filepath.Join(filepath.Dir(pacExec), "relatorio.md")
-		_ = os.WriteFile(relExec, []byte(fmt.Sprintf("# Impl %s\nRodada: 1\n| orq | %s | %s |\n", u.Chave(), prURL, sha40A)), 0o600)
-		resID, resGer := outExec.ReservaID, outExec.ReservaGeracao
-
+		// Controle negativo 2: família conflitante recusada pela transição real.
 		if idx == 0 {
-			// Controle negativo 2: mesma família -> recusado (familia_conflitante).
-			seletorCand.forcarMesmaFam = true
-			pacRevNeg := filepath.Join(trabCand, u.Projeto, refs.Exibir(u.Ref), "revisao", "r1", "pacote-neg.md")
-			_, errFam := despacho.ExecutarTransicao(ctxAnaCand, stCand, &coordCand, adCand, despacho.OpcoesTransicao{
-				US: u, OndaID: ondaCand.ID, OndaNome: ondaCand.Nome, Rodada: 1, OrigemEtapa: "implementacao",
-				PRURL: prURL, SHA: sha40A, VersaoEntrega: 1, RelatorioArquivo: relExec,
-				ReservaProdutoraID: &resID, ReservaProdutoraGeracao: &resGer,
-				AgenteProdutor: fmt.Sprintf("tg-%d_executor", u.Ref), PaneProdutor: outExec.PaneID,
-				ModeloProdutor: "gemini-4-neon-medium", FamiliaProdutor: "gemini", ExecutoresDeltaFamilias: []string{"gemini"},
-				RepoDir: trabCand, WorktreeDir: wtUS, Branch: refs.Exibir(u.Ref), BranchBase: "main",
-				WorkspaceID: "ws-t14", RaizesLimpeza: raizesCand,
-				PacoteSucessorTexto: "# Rev", PacoteSucessorCaminho: pacRevNeg, PromptSucessorTexto: "Revise",
-				TTLReserva: 15 * time.Minute,
-			})
-			seletorCand.forcarMesmaFam = false
-			if errFam == nil || output.AsError(errFam).Code != "familia_conflitante" {
-				t.Fatalf("B7 controle negativo familia_conflitante falhou: %v", errFam)
+			seletorMesmaFam := filepath.Join(ferrCand.dir, "seletor-mesma-familia.py")
+			body, _ := os.ReadFile(ferrCand.seletorBin)
+			_ = os.WriteFile(seletorMesmaFam, []byte(strings.Replace(string(body), `"familia": "gpt"`, `"familia": "gemini"`, 1)), 0o755)
+			_, _, rcNeg := cliCand.rodar(t, "revisao", u.Chave(), "--output", "json", "despacho", "transicao", u.Chave(),
+				"--onda", fmt.Sprint(ondaCand.ID), "--onda-nome", ondaCand.Nome, "--rodada", "1", "--origem", "implementacao",
+				"--pr", pr, "--sha", sha40A, "--versao", "1", "--relatorio", relImpl,
+				"--reserva", fmt.Sprint(execRes.ReservaID), "--geracao", fmt.Sprint(execRes.ReservaGeracao),
+				"--agente-produtor", agExec, "--pane-produtor", execRes.PaneID,
+				"--modelo-produtor", "gemini-4-neon-medium", "--esforco-produtor", "medium", "--familia-produtor", "gemini",
+				"--repo", ferrCand.repoDir, "--worktree", wt, "--branch", fmt.Sprintf("TG-%d", u.Ref), "--base", "main",
+				"--workspace", "ws-t14", "--pacote-sucessor", filepath.Join(wt, "revisao", "r1", "pacote-neg.md"),
+				"--prompt-sucessor", "Revise", "--seletor", seletorMesmaFam, "--validador-relatorio", ferrCand.validador,
+				"--herdr-workers", ferrCand.workers)
+			if rcNeg == 0 {
+				t.Fatalf("B7 controle familia_conflitante deveria falhar")
 			}
 			controlesNeg++
 		}
 
-		iniTrRev := time.Now().UTC()
-		pacRev := filepath.Join(trabCand, u.Projeto, refs.Exibir(u.Ref), "revisao", "r1", "pacote.md")
-		outTrRev, err := despacho.ExecutarTransicao(ctxAnaCand, stCand, &coordCand, adCand, despacho.OpcoesTransicao{
-			US: u, OndaID: ondaCand.ID, OndaNome: ondaCand.Nome, Rodada: 1, OrigemEtapa: "implementacao",
-			PRURL: prURL, SHA: sha40A, VersaoEntrega: 1, RelatorioArquivo: relExec,
-			ReservaProdutoraID: &resID, ReservaProdutoraGeracao: &resGer,
-			AgenteProdutor: fmt.Sprintf("tg-%d_executor", u.Ref), PaneProdutor: outExec.PaneID,
-			ModeloProdutor: "gemini-4-neon-medium", FamiliaProdutor: "gemini", ExecutoresDeltaFamilias: []string{"gemini"},
-			RepoDir: trabCand, WorktreeDir: wtUS, Branch: refs.Exibir(u.Ref), BranchBase: "main",
-			WorkspaceID: "ws-t14", RaizesLimpeza: raizesCand,
-			PacoteSucessorTexto: "# Revisão " + u.Chave(), PacoteSucessorCaminho: pacRev, PromptSucessorTexto: "Revise " + u.Chave(),
-			ModeloObservadoSucessor: "gpt-6.3-astra", TTLReserva: 15 * time.Minute,
-		})
-		if err != nil || outTrRev.Sucessor == nil || outTrRev.Sucessor.EstadoFinal != central.DespachoEnviado {
-			t.Fatalf("B7 ExecutarTransicao %s -> revisao: %+v err=%v", u.Chave(), outTrRev, err)
+		// Resposta assíncrona da pendência + acompanhamento com confirmação dentro da CLI.
+		cmdResp := exec.Command(binV19, "--output", "json", "pend", "responder", u.Chave()+"#P1", "ok-local")
+		cmdResp.Env = envCand
+		if outR, errR := cmdResp.CombinedOutput(); errR != nil {
+			t.Fatalf("pend responder %s: %v (%s)", u.Chave(), errR, trechoLog(outR))
 		}
-		rawTrRevJSON, _ := json.Marshal(outTrRev)
-		cliCand.registrarChamada("revisao", u.Chave(), "orq despacho transicao "+u.Chave()+" implementacao", iniTrRev, time.Now().UTC(), 0, string(rawTrRevJSON))
-
-		// 3. Controle negativo 3 (S2/B7 falso aceite): parecer com "Veredito: com" truncado DEVE ser rejeitado
-		//    tanto pelo validador quanto pela Store, com zero crédito!
-		z := 0
-		if idx == 0 {
-			relInv := filepath.Join(filepath.Dir(pacRev), "relatorio-invalido.md")
-			_ = os.WriteFile(relInv, []byte(fmt.Sprintf("# Revisão %s\nRodada: 1\n- Veredito: com\n- Achados: bloqueante=0, serio=0, menor=0\n| orq | %s | %s |\n", u.Chave(), prURL, sha40A)), 0o600)
-			vrInv, _ := validadorCand.Validar(ctxAnaCand, relInv, "orq", prURL, sha40A, 1, 0)
-			if vrInv.Valido {
-				t.Fatalf("B7/S2 falso aceite: parecer com 'Veredito: com' deveria ser rejeitado pelo validador: %+v", vrInv)
+		tInj := time.Now().UTC()
+		iniAcomp := time.Now()
+		regPend := len(proxy.confirmacoes())
+		outAcomp := cliCand.rodarOK(t, "espera", u.Chave(), "--output", "json", "onda", "acompanhar", fmt.Sprint(ondaCand.ID),
+			"--consumidor", "t14-audit", "--ate-mudanca", "--confirmar", "--limite-s", "5")
+		chamadasAcompanhar++
+		coletarConf(regPend, "espera")
+		returnAcomp := time.Now().UTC()
+		var respAcomp central.RespostaAcompanhamento
+		if err := json.Unmarshal(outAcomp, &respAcomp); err != nil {
+			t.Fatalf("onda acompanhar JSON inválido: %v (%s)", err, trechoLog(outAcomp))
+		}
+		achouPend := false
+		for _, ev := range respAcomp.Eventos {
+			if ev.Tipo == central.TipoEventoPendenciaRespondida && ev.US == u.Chave() {
+				achouPend = true
 			}
-			_, _, errStoreInv := stCand.RegistrarObservacaoAcompanhamento(ctxAnaCand, central.ObservacaoLocalAcompanhamento{
+		}
+		if !achouPend {
+			t.Fatalf("B7 cand: pendencia_respondida de %s não veio no lote: %+v", u.Chave(), respAcomp.Eventos)
+		}
+		latCandMS = append(latCandMS, returnAcomp.Sub(tInj).Milliseconds())
+		_ = iniAcomp
+
+		// Transição implementação -> revisão: aplica parecer real no despacho do sucessor.
+		pacoteRev := filepath.Join(wt, "revisao", "r1", "pacote.md")
+		_ = os.MkdirAll(filepath.Dir(pacoteRev), 0o755)
+		_ = os.WriteFile(pacoteRev, []byte("# Revisão "+u.Chave()), 0o600)
+		outTrRev := cliCand.rodarOK(t, "revisao", u.Chave(), "--output", "json", "despacho", "transicao", u.Chave(),
+			"--onda", fmt.Sprint(ondaCand.ID), "--onda-nome", ondaCand.Nome, "--rodada", "1", "--origem", "implementacao",
+			"--pr", pr, "--sha", sha40A, "--versao", "1", "--relatorio", relImpl,
+			"--reserva", fmt.Sprint(execRes.ReservaID), "--geracao", fmt.Sprint(execRes.ReservaGeracao),
+			"--agente-produtor", agExec, "--pane-produtor", execRes.PaneID,
+			"--modelo-produtor", "gemini-4-neon-medium", "--esforco-produtor", "medium", "--familia-produtor", "gemini",
+			"--repo", ferrCand.repoDir, "--worktree", wt, "--branch", fmt.Sprintf("TG-%d", u.Ref), "--base", "main",
+			"--workspace", "ws-t14", "--pacote-sucessor", pacoteRev,
+			"--prompt-sucessor", "Revise "+u.Chave(), "--seletor", ferrCand.seletorBin,
+			"--validador-relatorio", ferrCand.validador, "--herdr-workers", ferrCand.workers, "--ttl", "30m")
+		var trRev despacho.ResultadoTransicaoLocal
+		if err := json.Unmarshal(outTrRev, &trRev); err != nil {
+			t.Fatalf("transicao para revisao JSON inválido: %v (%s)", err, trechoLog(outTrRev))
+		}
+		if trRev.Sucessor == nil || trRev.Sucessor.EstadoFinal != central.DespachoEnviado || !trRev.Sucessor.PromptEnviado {
+			t.Fatalf("B7 cand transicao para revisao %s falhou: %+v", u.Chave(), trRev)
+		}
+		suc := trRev.Sucessor
+		agRev := fmt.Sprintf("tg-%d_revisor", u.Ref)
+		ferrCand.marcarAgente(t, agRev, "done")
+		relRev := filepath.Join(wt, "revisao", "r1", "relatorio.md")
+		_ = os.MkdirAll(filepath.Dir(relRev), 0o755)
+		_ = os.WriteFile(relRev, []byte(fmt.Sprintf("# Revisão %s\nRodada: 1\n- Veredito: aprovada\n- Achados: bloqueante=0, serio=0, menor=0\n| orq | %s | %s |\n", u.Chave(), pr, sha40A)), 0o600)
+		// Produtor passivo #149 observa o relatório real (identidade antes/depois e validador real no diário).
+		if _, err := prod.ObservarAlvos(ctx, ondaCand.ID, []acompanhamento.AlvoObservacaoWorker{{
+			OndaID: ondaCand.ID, US: u, Ciclo: 1, Rodada: 1, Papel: "revisao",
+			ReservaID: suc.ReservaID, ReservaGeracao: suc.ReservaGeracao, DespachoID: suc.Execucao.ID,
+			Agente: agRev, PaneEsperado: suc.PaneID, SessaoEsperada: suc.SessaoID,
+			RelatorioPath: relRev, SHAEsperado: sha40A, PREsperada: pr, VersaoEntrega: 1,
+		}}); err != nil {
+			t.Fatalf("B7 cand produtor observar %s: %v", u.Chave(), err)
+		}
+		// Controle negativo 3 (S2/Store): parecer truncado "Veredito: com" não pode gerar entrega/acréscimo.
+		if idx == 0 {
+			relInv := filepath.Join(wt, "revisao", "r1", "relatorio-invalido.md")
+			_ = os.WriteFile(relInv, []byte(fmt.Sprintf("# Revisão %s\nRodada: 1\n- Veredito: com\n- Achados: bloqueante=0, serio=0, menor=0\n| orq | %s | %s |\n", u.Chave(), pr, sha40A)), 0o600)
+			vrInv, errV := prod.Validador.Validar(ctx, acompanhamento.PedidoValidacaoRelatorio{
+				Arquivo: relInv, SHAEsperado: sha40A, Rodada: 1, Papel: "revisao", PREsperada: pr,
+			})
+			if errV != nil || vrInv.Valido {
+				t.Fatalf("B7/S2 falso aceite: 'Veredito: com' deveria ser rejeitado pelo validador: %+v err=%v", vrInv, errV)
+			}
+			z := 0
+			_, _, errStoreInv := stCand.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
 				OndaID: ondaCand.ID, US: &u, Ciclo: 1, Rodada: 1, Papel: "revisao",
-				DespachoID: outTrRev.Sucessor.Execucao.ID, ReservaID: outTrRev.Sucessor.ReservaID, ReservaGeracao: outTrRev.Sucessor.ReservaGeracao,
-				SessaoID: outTrRev.Sucessor.SessaoID, Tipo: central.TipoEventoRelatorioEntregue,
+				DespachoID: suc.Execucao.ID, ReservaID: suc.ReservaID, ReservaGeracao: suc.ReservaGeracao,
+				SessaoID: suc.SessaoID, Tipo: central.TipoEventoRelatorioEntregue,
 				Evidencia: central.EvidenciaObservacaoLocal{
 					RelatorioHash: hashHex("veredito-com"), RelatorioPapel: "revisao", RelatorioVeredito: "com",
-					AchadosBloqueantes: &z, AchadosSerios: &z, SHAAlvo: sha40A, PRURL: prURL,
+					AchadosBloqueantes: &z, AchadosSerios: &z, SHAAlvo: sha40A, PRURL: pr, VersaoEntrega: 1,
 				},
 			})
 			if errStoreInv == nil {
 				t.Fatalf("B7/S2 falso aceite: Store deveria recusar relatorio_veredito='com'")
 			}
-			controlesNeg++
-
 			// Controle negativo 4 (B6): PR alheia pull/999 com mesmo SHA -> recusada.
-			_, _, errPRAlheia := stCand.RegistrarObservacaoAcompanhamento(ctxAnaCand, central.ObservacaoLocalAcompanhamento{
+			_, _, errPRAlheia := stCand.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
 				OndaID: ondaCand.ID, US: &u, Ciclo: 1, Rodada: 1, Papel: "revisao",
-				DespachoID: outTrRev.Sucessor.Execucao.ID, ReservaID: outTrRev.Sucessor.ReservaID, ReservaGeracao: outTrRev.Sucessor.ReservaGeracao,
-				SessaoID: outTrRev.Sucessor.SessaoID, Tipo: central.TipoEventoRelatorioEntregue,
+				DespachoID: suc.Execucao.ID, ReservaID: suc.ReservaID, ReservaGeracao: suc.ReservaGeracao,
+				SessaoID: suc.SessaoID, Tipo: central.TipoEventoRelatorioEntregue,
 				Evidencia: central.EvidenciaObservacaoLocal{
 					RelatorioHash: hashHex("pr-999"), RelatorioPapel: "revisao", RelatorioVeredito: "aprovada",
-					AchadosBloqueantes: &z, AchadosSerios: &z, SHAAlvo: sha40A, PRURL: "https://github.com/BasisTI/orq/pull/999",
+					AchadosBloqueantes: &z, AchadosSerios: &z, SHAAlvo: sha40A, PRURL: "https://github.com/BasisTI/orq/pull/999", VersaoEntrega: 1,
 				},
 			})
 			if errPRAlheia == nil {
-				t.Fatalf("B7/B6 controle negativo falhou: PR alheia deveria ser recusada")
+				t.Fatalf("B7/B6 controle negativo: PR alheia deveria ser recusada")
 			}
-			controlesNeg++
+			controlesNeg += 2
 		}
 
-		// 4. Relatório real sintético de revisão independente (gpt != gemini) validado e aplicado pela
-		//    transição de saída real da #148 (OrigemEtapa="revisao") — sem injetar aprovação direta na Store!
-		herdrCand.marcarDone(fmt.Sprintf("tg-%d_revisor", u.Ref))
-		relRev := filepath.Join(filepath.Dir(pacRev), "relatorio.md")
-		_ = os.WriteFile(relRev, []byte(fmt.Sprintf("# Revisão %s\nRodada: 1\n- Veredito: aprovada\n- Achados: bloqueante=0, serio=0, menor=0\n| orq | %s | %s |\n", u.Chave(), prURL, sha40A)), 0o600)
-		vrRev, errVR := validadorCand.Validar(ctxAnaCand, relRev, "orq", prURL, sha40A, 1, 0)
-		if errVR != nil || !vrRev.Valido || vrRev.Veredito != "aprovada" {
-			t.Fatalf("B7 validação real do parecer %s falhou: %+v err=%v", u.Chave(), vrRev, errVR)
+		// Consome o relatorio_entregue com confirmação dentro da CLI (relógios fact→observação→confirmação).
+		regAntes := len(proxy.confirmacoes())
+		tInjRel := time.Now().UTC()
+		outAcomp2 := cliCand.rodarOK(t, "revisao", u.Chave(), "--output", "json", "onda", "acompanhar", fmt.Sprint(ondaCand.ID),
+			"--consumidor", "t14-audit", "--ate-mudanca", "--confirmar", "--limite-s", "5")
+		chamadasAcompanhar++
+		retRel := time.Now().UTC()
+		coletarConf(regAntes, "revisao")
+		var respAcomp2 central.RespostaAcompanhamento
+		if err := json.Unmarshal(outAcomp2, &respAcomp2); err != nil {
+			t.Fatalf("onda acompanhar (revisao) JSON inválido: %v (%s)", err, trechoLog(outAcomp2))
 		}
-		evRev, novoRev, err := stCand.RegistrarObservacaoAcompanhamento(ctxAnaCand, central.ObservacaoLocalAcompanhamento{
-			OndaID: ondaCand.ID, US: &u, Ciclo: 1, Rodada: 1, Papel: "revisao",
-			DespachoID: outTrRev.Sucessor.Execucao.ID, ReservaID: outTrRev.Sucessor.ReservaID, ReservaGeracao: outTrRev.Sucessor.ReservaGeracao,
-			SessaoID: outTrRev.Sucessor.SessaoID, Tipo: central.TipoEventoRelatorioEntregue,
-			Evidencia: central.EvidenciaObservacaoLocal{
-				RelatorioHash: vrRev.HashSHA256, RelatorioPapel: "revisao", RelatorioVeredito: vrRev.Veredito,
-				AchadosBloqueantes: &z, AchadosSerios: &z, SHAAlvo: sha40A, PRURL: prURL, VersaoEntrega: 1,
-			},
-		})
-		if err != nil || !novoRev || evRev.AcaoPossivel != central.AcaoExecutarTransicao {
-			t.Fatalf("B7 entrega de revisão %s falhou: novo=%v acao=%q err=%v", u.Chave(), novoRev, evRev.AcaoPossivel, err)
+		achouRel := false
+		for _, ev := range respAcomp2.Eventos {
+			if ev.Tipo == central.TipoEventoRelatorioEntregue && ev.US == u.Chave() {
+				achouRel = true
+				if ev.AcaoPossivel != central.AcaoExecutarTransicao {
+					t.Fatalf("B7 cand: relatorio_entregue sem executar_transicao: %+v", ev)
+				}
+			}
+		}
+		if !achouRel {
+			t.Fatalf("B7 cand: relatorio_entregue de %s não entregue: %+v", u.Chave(), respAcomp2.Eventos)
+		}
+		latCandMS = append(latCandMS, retRel.Sub(tInjRel).Milliseconds())
+		confAgora := proxy.confirmacoes()
+		if len(confAgora) <= regAntes {
+			t.Fatalf("B7: confirmação de cursor não ocorreu dentro de onda acompanhar (antes=%d depois=%d)", regAntes, len(confAgora))
+		}
+		ultima := confAgora[len(confAgora)-1]
+		if primeiraConfirmacao.IsZero() {
+			primeiraConfirmacao = ultima.Inicio
+		}
+		// latência evento (OcorridoEm) -> confirmação HTTP efetiva dentro da CLI
+		for _, ev := range respAcomp2.Eventos {
+			if ev.OcorridoEm == "" {
+				continue
+			}
+			if tEv, err := time.Parse(time.RFC3339Nano, ev.OcorridoEm); err == nil {
+				d := ultima.Inicio.Sub(tEv).Milliseconds()
+				if d < 0 {
+					d = 0
+				}
+				latEventoConfMS = append(latEventoConfMS, d)
+			}
 		}
 
-		iniTrSaida := time.Now().UTC()
-		resRevID, resRevGer := outTrRev.Sucessor.ReservaID, outTrRev.Sucessor.ReservaGeracao
-		outTrSaida, err := despacho.ExecutarTransicao(ctxAnaCand, stCand, &coordCand, adCand, despacho.OpcoesTransicao{
-			US: u, OndaID: ondaCand.ID, OndaNome: ondaCand.Nome, Rodada: 1, OrigemEtapa: "revisao",
-			PRURL: prURL, SHA: sha40A, VersaoEntrega: 1, RelatorioArquivo: relRev,
-			ReservaProdutoraID: &resRevID, ReservaProdutoraGeracao: &resRevGer,
-			AgenteProdutor: fmt.Sprintf("tg-%d_revisor", u.Ref), PaneProdutor: outTrRev.Sucessor.PaneID,
-			ModeloProdutor: "gpt-6.3-astra", EsforcoProdutor: "medium", FamiliaProdutor: "gpt",
-			ExecutoresDeltaFamilias: []string{"gemini"},
-			RepoDir:                 trabCand, WorktreeDir: wtUS, Branch: refs.Exibir(u.Ref), BranchBase: "main",
-			WorkspaceID: "ws-t14", RaizesLimpeza: raizesCand,
-		})
-		estadoSaidaOK := outTrSaida.EstadoFinal == central.TransicaoConcluida || outTrSaida.EstadoFinal == central.TransicaoAguardandoMergeHumano
-		if err != nil || !estadoSaidaOK || outTrSaida.AprovacaoPR == nil || !outTrSaida.ReservaLiberada {
-			t.Fatalf("B7 aplicação do parecer de saída %s falhou: %+v err=%v", u.Chave(), outTrSaida, err)
+		// Transição de saída: aplica o parecer aprovado e aprova a PR no SHA.
+		outTrSaida := cliCand.rodarOK(t, "revisao", u.Chave(), "--output", "json", "despacho", "transicao", u.Chave(),
+			"--onda", fmt.Sprint(ondaCand.ID), "--onda-nome", ondaCand.Nome, "--rodada", "1", "--origem", "revisao",
+			"--pr", pr, "--sha", sha40A, "--versao", "1", "--relatorio", relRev,
+			"--reserva", fmt.Sprint(suc.ReservaID), "--geracao", fmt.Sprint(suc.ReservaGeracao),
+			"--agente-produtor", agRev, "--pane-produtor", suc.PaneID,
+			"--modelo-produtor", "gpt-6.3-astra", "--esforco-produtor", "medium", "--familia-produtor", "gpt",
+			"--executor-familia", "gemini", "--repo", ferrCand.repoDir, "--worktree", wt,
+			"--branch", fmt.Sprintf("TG-%d", u.Ref), "--base", "main", "--workspace", "ws-t14",
+			"--validador-relatorio", ferrCand.validador, "--herdr-workers", ferrCand.workers)
+		var trSaida despacho.ResultadoTransicaoLocal
+		if err := json.Unmarshal(outTrSaida, &trSaida); err != nil {
+			t.Fatalf("transicao de saida JSON inválido: %v (%s)", err, trechoLog(outTrSaida))
 		}
-		rawSaidaJSON, _ := json.Marshal(outTrSaida)
-		cliCand.registrarChamada("revisao", u.Chave(), "orq despacho transicao "+u.Chave()+" revisao", iniTrSaida, time.Now().UTC(), 0, string(rawSaidaJSON))
-
-		// Conclui a US após parecer aprovado aplicado pela transição de saída (desbloqueia 203 quando 201 conclui).
-		if _, _, err := stCand.AtualizarStatus(ctxAnaCand, &coordCand, u, central.MudancaStatus{Status: "done"}); err != nil {
-			t.Fatalf("AtualizarStatus done %s: %v", u.Chave(), err)
+		if trSaida.AprovacaoPR == nil || (trSaida.EstadoFinal != central.TransicaoAguardandoMergeHumano && trSaida.EstadoFinal != central.TransicaoConcluida) {
+			t.Fatalf("B7 cand transicao de saida %s falhou: %+v", u.Chave(), trSaida)
 		}
+		if !trSaida.ReservaLiberada {
+			t.Fatalf("B7 cand transicao de saida %s não liberou reserva produtora: %+v", u.Chave(), trSaida)
+		}
+		cliCand.rodarOK(t, "revisao", u.Chave(), "--output", "json", "us", "status", u.Chave(), "done")
 	}
 
-	executarUSCand(0, ussCand[0]) // orq/201 -> desbloqueia orq/203
-	executarUSCand(1, ussCand[1]) // orq/202
-	executarUSCand(2, ussCand[2]) // orq/203
-
-	// Aguarda todas as 3 respostas assíncronas e consome TODOS os eventos via CLI real (#149, us="").
-	wgCand.Wait()
-	close(errCandResp)
-	for errR := range errCandResp {
-		t.Fatal(errR)
+	// Consome e confirma qualquer evento restante (ex.: dependencia_satisfeita emitida ao concluir 201).
+	for i := 0; i < 8; i++ {
+		r, err := stCand.ConsultarAcompanhamento(ctxCand, &coordCand, central.PedidoConsultaAcompanhamento{
+			Consumidor: "t14-audit", OndaID: ondaCand.ID, SomenteLeituraPura: true, Limite: 100,
+		})
+		if err != nil {
+			t.Fatalf("consulta eventos pendentes: %v", err)
+		}
+		if len(r.Eventos) == 0 {
+			break
+		}
+		regExtra := len(proxy.confirmacoes())
+		cliCand.rodarOK(t, "espera", "", "--output", "json", "onda", "acompanhar", fmt.Sprint(ondaCand.ID),
+			"--consumidor", "t14-audit", "--ate-mudanca", "--confirmar", "--limite-s", "5")
+		chamadasAcompanhar++
+		coletarConf(regExtra, "espera")
 	}
 
-	// Lista independente de TODOS os eventos produzidos na Store (pendências, relatórios entregues, dependências).
-	rTodosFonte, err := stCand.ConsultarAcompanhamento(ctxAnaCand, &coordCand, central.PedidoConsultaAcompanhamento{
-		Consumidor: "t14-fonte-todos", OndaID: ondaCand.ID, SomenteLeituraPura: true, Limite: 100,
+	// Verificação final do estado real no servidor candidato (inspeção fora do transcript).
+	verificarOndaT14(envCand, binV19, ondaCand.ID, ussCand)
+	verificarAprovacoesT14(envCand, binV19, ondaCand.ID)
+
+	// Auditoria independente de eventos (multiconjunto esperado do cenário: 3 pendências,
+	// 3 relatórios entregues de revisão e 1 dependência satisfeita de orq/203).
+	fonte, err := stCand.ConsultarAcompanhamento(ctxCand, &coordCand, central.PedidoConsultaAcompanhamento{
+		Consumidor: "t14-fonte-independente", OndaID: ondaCand.ID, SomenteLeituraPura: true, Limite: 200,
 	})
 	if err != nil {
 		t.Fatalf("fonte independente: %v", err)
 	}
-	uidsEsperadosTodos := map[string]string{}
-	for _, ev := range rTodosFonte.Eventos {
-		uidsEsperadosTodos[ev.EventoUID] = ev.Tipo
+	esperados := []eventoEsperadoT14{
+		{Tipo: central.TipoEventoPendenciaRespondida, US: "orq/201"},
+		{Tipo: central.TipoEventoPendenciaRespondida, US: "orq/202"},
+		{Tipo: central.TipoEventoPendenciaRespondida, US: "orq/203"},
+		{Tipo: central.TipoEventoDependenciaSatisfeita, US: "orq/203"},
 	}
-	if len(uidsEsperadosTodos) < 7 {
-		// Esperados no mínimo: 3 pendencia_respondida + 3 relatorio_entregue + 1 dependencia_satisfeita (orq/203).
-		t.Fatalf("B7 esperava >=7 eventos produzidos (3 pend + 3 rev + 1 dep), obteve %d", len(uidsEsperadosTodos))
+	for idx, u := range ussCand {
+		esperados = append(esperados, eventoEsperadoT14{
+			Tipo: central.TipoEventoRelatorioEntregue, US: u.Chave(), Veredito: "aprovada",
+			PR: prDe(idx), SHA: sha40A,
+		})
 	}
-
-	uidsConfirmadosTodos := map[string]bool{}
-	var latenciasEntregaMS []int64
-	for prazo := time.Now().Add(8 * time.Second); len(uidsConfirmadosTodos) < len(uidsEsperadosTodos) && time.Now().Before(prazo); {
-		outA, errA, rcA := cliCand.rodar(t, "espera", "", "--output", "json",
-			"onda", "acompanhar", fmt.Sprint(ondaCand.ID), "--consumidor", "t14-audit", "--ate-mudanca", "--confirmar", "--limite-s", "3")
-		if rcA != 0 {
-			t.Fatalf("cand onda acompanhar rc=%d stderr=%s", rcA, string(errA))
-		}
-		agoraEnt := time.Now().UTC()
-		var resp central.RespostaAcompanhamento
-		if err := json.Unmarshal(outA, &resp); err != nil {
-			t.Fatalf("JSON inválido de onda acompanhar: %v", err)
-		}
-		for _, ev := range resp.Eventos {
-			uidsConfirmadosTodos[ev.EventoUID] = true
-			if ev.Tipo == central.TipoEventoPendenciaRespondida && ev.US != "" {
-				injMu.Lock()
-				if tInj, ok := injetadosEm[ev.US]; ok {
-					lat := agoraEnt.Sub(tInj).Milliseconds()
-					if lat < 0 {
-						lat = 0
-					}
-					latenciasEntregaMS = append(latenciasEntregaMS, lat)
-					delete(injetadosEm, ev.US)
-				}
-				injMu.Unlock()
-			}
-		}
-	}
-
-	var perdidos int64
-	for uid := range uidsEsperadosTodos {
-		if !uidsConfirmadosTodos[uid] {
-			perdidos++
-		}
-	}
-	if perdidos != 0 {
-		t.Fatalf("B7 auditoria total de IDs falhou: produzidos=%d confirmados=%d perdidos=%d",
-			len(uidsEsperadosTodos), len(uidsConfirmadosTodos), perdidos)
-	}
-	rAudit, _ := stCand.ConsultarAcompanhamento(ctxAnaCand, &coordCand, central.PedidoConsultaAcompanhamento{
-		Consumidor: "t14-audit", OndaID: ondaCand.ID, SomenteLeituraPura: true,
+	confirmados := map[string]bool{}
+	rAudit, err := stCand.ConsultarAcompanhamento(ctxCand, &coordCand, central.PedidoConsultaAcompanhamento{
+		Consumidor: "t14-audit", OndaID: ondaCand.ID, SomenteLeituraPura: true, Limite: 200,
 	})
+	if err != nil {
+		t.Fatalf("auditoria cursor: %v", err)
+	}
 	if rAudit.CursorConfirmado < rAudit.MaxSeqAtual || len(rAudit.Eventos) != 0 {
 		t.Fatalf("B7 cursor pós-confirmação divergente: cursor=%d max=%d pendentes=%d", rAudit.CursorConfirmado, rAudit.MaxSeqAtual, len(rAudit.Eventos))
 	}
-
-	// Medição separada do custo real da confirmação via RPC/HTTP (`api.Cliente`) + controle negativo sem confirmação.
-	rSemAck, err := cliHTTPCand.ConsultarAcompanhamento(ctxAnaCand, &coordCand, central.PedidoConsultaAcompanhamento{
-		Consumidor: "t14-http-ack", OndaID: ondaCand.ID, OferecerLote: true, Limite: 100,
-	})
-	if err != nil || len(rSemAck.Eventos) != len(uidsEsperadosTodos) {
-		t.Fatalf("controle HTTP sem confirmação: %+v err=%v", rSemAck, err)
+	// Confirmação via CLI já foi feita em cada lote; para a auditoria, todos os eventos até o
+	// cursor confirmado estão confirmados. Consulta sem consumir reentrega os eventos produzidos.
+	produzidos := fonte.Eventos
+	if len(produzidos) < len(esperados) {
+		t.Fatalf("B7 esperava ao menos %d eventos produzidos, veio %d", len(esperados), len(produzidos))
 	}
-	rSemAckCheck, _ := cliHTTPCand.ConsultarAcompanhamento(ctxAnaCand, &coordCand, central.PedidoConsultaAcompanhamento{
-		Consumidor: "t14-http-ack", OndaID: ondaCand.ID, SomenteLeituraPura: true, Limite: 100,
-	})
-	if rSemAckCheck.CursorConfirmado != 0 || len(rSemAckCheck.Eventos) != len(uidsEsperadosTodos) {
-		t.Fatalf("B7 controle negativo sem confirmação falhou: cursor=%d pendentes=%d", rSemAckCheck.CursorConfirmado, len(rSemAckCheck.Eventos))
+	for _, ev := range produzidos {
+		if rAudit.MaxSeqAtual >= ev.Seq && ev.Seq <= rAudit.CursorConfirmado {
+			confirmados[ev.EventoUID] = true
+		}
 	}
-	tIniAck := time.Now()
-	ackHTTPRes, err := cliHTTPCand.ConfirmarCursorAcompanhamento(ctxAnaCand, central.PedidoConfirmacaoCursor{
-		Consumidor: "t14-http-ack", OndaID: ondaCand.ID, GeracaoHistoria: rSemAck.GeracaoHistoria,
-		EsperadoSeq: rSemAck.CursorConfirmado, ConfirmarSeq: rSemAck.OferecidoAteSeq, LoteID: rSemAck.LoteID,
-	})
-	custoAckHTTPUS := time.Since(tIniAck).Microseconds()
-	if err != nil || !ackHTTPRes.Alterado || ackHTTPRes.UltimoSeq != rSemAck.OferecidoAteSeq {
-		t.Fatalf("B7 confirmação HTTP separada falhou: %+v err=%v", ackHTTPRes, err)
+	if err := auditarEventosT14(esperados, produzidos, confirmados); err != nil {
+		t.Fatalf("B7 auditoria de eventos falhou: %v", err)
+	}
+	eventosAuditados := len(produzidos)
+	eventosPerdidos := 0
+	for _, ev := range produzidos {
+		if !confirmados[ev.EventoUID] {
+			eventosPerdidos++
+		}
 	}
 
-	// Leitura independente dos diários externos de subprocessos (ref vs cand).
-	diarioRef := ferrRef.contarDiarioExterno(t)
-	diarioCand := ferrCand.contarDiarioExterno(t)
-	if diarioCand["herdr"] == 0 || diarioCand["forja"] == 0 || diarioCand["validador"] == 0 || diarioRef["validador"] == 0 {
-		t.Fatalf("B7 diário externo incompleto: ref=%v cand=%v", diarioRef, diarioCand)
+	// Custo real da confirmação dentro da CLI (proxy HTTP) + contagem de chamadas de acompanhamento.
+	confs := proxy.confirmacoes()
+	if len(confs) == 0 {
+		t.Fatalf("B7: nenhuma confirmação de cursor observada dentro das chamadas CLI")
 	}
+	if len(confs) != chamadasAcompanhar {
+		t.Fatalf("B7: esperava 1 confirmação por onda acompanhar (%d), observei %d", chamadasAcompanhar, len(confs))
+	}
+	var somaConf time.Duration
+	var maxConf time.Duration
+	var somasUS []string
+	for _, c := range confs {
+		somaConf += c.Duracao
+		if c.Duracao > maxConf {
+			maxConf = c.Duracao
+		}
+		somasUS = append(somasUS, fmt.Sprintf("%dµs", c.Duracao.Microseconds()))
+	}
+	_ = primeiraConfirmacao
 
-	loteCand, err := consumo.ExtrairDeReader(bytes.NewReader(cliCand.buf.Bytes()), consumo.OpcoesExtracao{Harness: "canonico"})
-	if err != nil {
-		t.Fatalf("Extrair cand: %v", err)
+	// Importa transcript e consulta consumo/qualidade no próprio servidor candidato.
+	arqTransCand := filepath.Join(t.TempDir(), "transcript-cand.jsonl")
+	if err := os.WriteFile(arqTransCand, cliCand.buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("gravar transcript cand: %v", err)
 	}
-	if _, err := stCand.RegistrarConsumo(ctxAnaCand, &coordCand, ondaCand.ID, loteCand); err != nil {
-		t.Fatalf("RegistrarConsumo cand: %v", err)
-	}
-	relCand, err := stCand.ConsultarConsumo(ctxAnaCand, &coordCand, central.FiltroConsumo{OndaID: ondaCand.ID})
-	if err != nil {
-		t.Fatalf("ConsultarConsumo cand: %v", err)
-	}
-
-	// 4. Conferência obrigatória de equivalência de recortes e qualidade real derivada pela Store (B7 R4).
+	relCand := rodarConsumoT14(envCand, binV19, ondaCand.ID, arqTransCand)
 	if relCand.Resumo.Qualidade.RevisoesExigidas != 3 || relCand.Resumo.Qualidade.RevisoesRealizadas != 3 ||
 		relCand.Resumo.Qualidade.RevisoesIndependentes != 3 || !relCand.Resumo.Qualidade.QualidadeCompletaVerificav {
-		t.Fatalf("B7 qualidade candidata não comprovada: %+v", relCand.Resumo.Qualidade)
-	}
-	if relRef.Resumo.Qualidade.RevisoesExigidas != 3 || relRef.Resumo.Qualidade.RevisoesRealizadas != 3 ||
-		relRef.Resumo.Qualidade.RevisoesIndependentes != 3 || !relRef.Resumo.Qualidade.QualidadeCompletaVerificav {
-		t.Fatalf("B7 qualidade referência não comprovada: %+v", relRef.Resumo.Qualidade)
+		t.Fatalf("B7 qualidade candidata não comprovada no próprio servidor: %+v", relCand.Resumo.Qualidade)
 	}
 	if relCand.Resumo.Tokens.Entrada != nil || relCand.Resumo.Tokens.Saida != nil {
 		t.Fatalf("tokens não devem ser fabricados sem LLM real: %+v", relCand.Resumo.Tokens)
 	}
 
-	refLabel := "ref-mesmo-binario-v19"
-	if usouBinarioV15 {
-		refLabel = "ref-binario-v15-real"
+	// Diário externo candidato: nenhuma falha, mínimo independente por serviço/US.
+	diarioCand, err := auditarDiarioT14(ferrCand.diarioPath, map[string]int{
+		"herdr": 4, "forja": 1, "git": 1, "seletor": 2, "validador": 3,
+	}, refsUS)
+	if err != nil {
+		t.Fatalf("B7 diário externo candidato rejeitado: %v", err)
 	}
+
+	// Comparador oficial (sem forçar cobertura/qualidade).
 	recRef := central.RecorteDeRelatorio(refLabel, "onda", relRef)
 	recCand := central.RecorteDeRelatorio("cand-binario-v19-real", "onda", relCand)
-	if len(recRef.US) != 3 || len(recCand.US) != 3 {
-		t.Fatalf("B7 conjunto de US incompleto no recorte: ref=%v cand=%v", recRef.US, recCand.US)
+	if len(recRef.US) != 3 || len(recCand.US) != 3 || !igualConjunto(recRef.US, recCand.US) {
+		t.Fatalf("B7 conjunto de US divergente: ref=%v cand=%v", recRef.US, recCand.US)
 	}
-
+	if !igualConjunto(recRef.Fases, recCand.Fases) {
+		t.Fatalf("B7 fases divergentes: ref=%v cand=%v", recRef.Fases, recCand.Fases)
+	}
 	comp := central.CompararConsumo(recCand, recRef, relCand.Resumo, relRef.Resumo)
-	if comp.Status == "inconclusiva" {
-		t.Fatalf("B7: com recortes equivalentes e 3/3 revisões independentes reais em ambos os lados, CompararConsumo não deveria ficar inconclusiva por falta de instrumentação: motivos=%v recRef=%+v recCand=%+v",
-			comp.MotivosIncompatibilidad, recRef, recCand)
+	if !comp.RecorteEquivalente {
+		t.Fatalf("B7 recorte equivalente esperado, motivos=%v ref=%+v cand=%+v", comp.MotivosIncompatibilidad, recRef, recCand)
 	}
-
 	var indResumo []string
 	for _, ind := range comp.Indicadores {
 		indResumo = append(indResumo, fmt.Sprintf("%s(status=%s,var=%.2f%%)", ind.Indicador, ind.Status, derefFloat(ind.VariacaoPct)))
 	}
-	t.Logf("T14 R4 (%s vs cand-v19): comparador_oficial=%s | indicadores=%v | invocacoes ref=%d cand=%d | chars ref=%d cand=%d | tempo_ms ref=%d cand=%d | ack_http_us=%d | us_ref=%v us_cand=%v | qualidade_ref=%d/%d/%d qualidade_cand=%d/%d/%d | eventos_auditados=%d/%d perdidos=%d | controles_neg=%d | lat_ms=%v | diario_ref=%v | diario_cand=%v",
+	p50Ref, maxRef := p50MaxT14(latRefMS)
+	p50Cand, maxCand := p50MaxT14(latCandMS)
+	p50Conf, maxConfEv := p50MaxT14(latEventoConfMS)
+	var confFases []string
+	for _, fase := range []string{"despacho", "espera", "revisao"} {
+		if d, ok := confPorFase[fase]; ok {
+			confFases = append(confFases, fmt.Sprintf("%s=%dµs", fase, d.Microseconds()))
+		}
+	}
+	quebra := func(qs []central.QuebraConsumo) string {
+		var out []string
+		for _, q := range qs {
+			out = append(out, fmt.Sprintf("%s:inv=%d,chars=%d,dur=%dms", q.Chave, q.InvocacoesCoordenador, int64Val(q.CharsRespostaTotal), int64Val(q.DuracaoTotalMS)))
+		}
+		return strings.Join(out, ";")
+	}
+	t.Logf("T14 R5 (%s vs cand-v19): comparador_oficial=%s | indicadores=%v | invocacoes ref=%d cand=%d | chars ref=%d cand=%d | tempo_ms ref=%d cand=%d | ack_cli_n=%d soma_ack_cli=%dµs max_ack_cli=%dµs ack_lista=%v ack_fases=%s | us_ref=%v us_cand=%v | qualidade_ref=%d/%d/%d qualidade_cand=%d/%d/%d | eventos_auditados=%d/%d perdidos=%d | controles_neg=%d | lat_ref_ms=%v p50=%d max=%d | lat_cand_ms=%v p50=%d max=%d | lat_evento_confirmacao_ms=%v p50=%d max=%d | fases_ref=%s | fases_cand=%s | diario_ref=%s | diario_cand=%s",
 		refLabel, comp.Status, indResumo,
 		relRef.Resumo.InvocacoesCoordenador, relCand.Resumo.InvocacoesCoordenador,
-		*relRef.Resumo.CharsRespostaTotal, *relCand.Resumo.CharsRespostaTotal,
-		*relRef.Resumo.TempoOcupadoMS, *relCand.Resumo.TempoOcupadoMS,
-		custoAckHTTPUS, recRef.US, recCand.US,
+		int64Val(relRef.Resumo.CharsRespostaTotal), int64Val(relCand.Resumo.CharsRespostaTotal),
+		int64Val(relRef.Resumo.TempoOcupadoMS), int64Val(relCand.Resumo.TempoOcupadoMS),
+		len(confs), somaConf.Microseconds(), maxConf.Microseconds(), somasUS, strings.Join(confFases, ","),
+		recRef.US, recCand.US,
 		relRef.Resumo.Qualidade.RevisoesExigidas, relRef.Resumo.Qualidade.RevisoesRealizadas, relRef.Resumo.Qualidade.RevisoesIndependentes,
 		relCand.Resumo.Qualidade.RevisoesExigidas, relCand.Resumo.Qualidade.RevisoesRealizadas, relCand.Resumo.Qualidade.RevisoesIndependentes,
-		len(uidsConfirmadosTodos), len(uidsEsperadosTodos), perdidos, controlesNeg, latenciasEntregaMS,
-		diarioRef, diarioCand)
+		eventosAuditados, len(esperados), eventosPerdidos, controlesNeg,
+		latRefMS, p50Ref, maxRef,
+		latCandMS, p50Cand, maxCand,
+		latEventoConfMS, p50Conf, maxConfEv,
+		quebra(relRef.PorFase), quebra(relCand.PorFase),
+		resumoDiarioT14(diarioRef), resumoDiarioT14(diarioCand))
 }
 
-func ptrStrT14(s string) *string { return &s }
+func igualConjunto(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	ca := append([]string(nil), a...)
+	cb := append([]string(nil), b...)
+	sort.Strings(ca)
+	sort.Strings(cb)
+	for i := range ca {
+		if ca[i] != cb[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func int64Val(p *int64) int64 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
 
 func derefFloat(p *float64) float64 {
 	if p == nil {
