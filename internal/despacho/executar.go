@@ -801,7 +801,26 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		}
 	}
 
+	// B3 (R8/R9): fixa o vínculo controlado na Store ANTES de RenovarReserva e de StartAgente/EstadoAgente.
+	// Se o snapshot válido já identificou A no painel esperado, preserva (painel esperado + A) antes
+	// de qualquer chamada subsequente para que falhas em RenovarReserva (antes da escrita ou após o
+	// commit) nunca liberem o lock nem permitam adoção de sessão substituta na retomada.
+	// Caso ainda não haja sessão no snapshot, fixa somente o painel esperado (sem sessão) e mantém a
+	// restrição até observar a primeira sessão válida nesse mesmo painel esperado.
+	if agenteVivo && sessaoSnapshot != "" && segurandoVinculoLock {
+		if perr := persistirVinculoSessao(tabEsperada, paneEsperado, sessaoSnapshot); perr != nil {
+			return res, perr
+		}
+	} else if paneEsperado != "" {
+		if perr := persistirVinculoPane(tabEsperada, paneEsperado); perr != nil {
+			liberarVinculoSemObservacao()
+			return res, perr
+		}
+	}
+
 	// Fixa o painel esperado na reserva via RenovarReserva (mantendo fencing).
+	// Quando a sessão do snapshot já foi vinculada acima, segurandoVinculoLock já é false e
+	// liberarVinculoSemObservacao() não altera o lock concluído nem apaga o vínculo gravado.
 	if paneEsperado != "" {
 		if _, rerr := st.RenovarReserva(ctx, coord, central.PedidoRenovacao{
 			ID:      reserva.ID,
@@ -812,21 +831,6 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		}); rerr != nil {
 			liberarVinculoSemObservacao()
 			return res, rerr
-		}
-	}
-
-	// B3 (R8): fixa o vínculo controlado na Store antes de avançar para StartAgente/EstadoAgente.
-	// Se o snapshot válido já identificou A no painel esperado, preserva (painel esperado + A) agora.
-	// Caso contrário, fixa somente o painel esperado (sem sessão) e mantém a restrição até observar
-	// a primeira sessão válida nesse mesmo painel esperado.
-	if agenteVivo && sessaoSnapshot != "" && segurandoVinculoLock {
-		if perr := persistirVinculoSessao(tabEsperada, paneEsperado, sessaoSnapshot); perr != nil {
-			return res, perr
-		}
-	} else if paneEsperado != "" {
-		if perr := persistirVinculoPane(tabEsperada, paneEsperado); perr != nil {
-			liberarVinculoSemObservacao()
-			return res, perr
 		}
 	}
 

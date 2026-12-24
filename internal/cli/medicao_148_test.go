@@ -223,9 +223,9 @@ func validarLadoContraCenario(esp cenarioEsperado148, l ladoMedicao148) error {
 				return fmt.Errorf("entrega creditada %q fora do cenário (us=%q/%q ciclo=%d/%d rodada=%d)",
 					cr.RefInterna, cr.US, esp.US, cr.Ciclo, esp.Ciclo, cr.Rodada)
 			}
-			if cr.Agente == "" || cr.Sessao == "" || papelDoAgente148(cr.Agente) != cr.Papel {
-				return fmt.Errorf("entrega creditada %q com destino inválido (agente=%q sessao=%q papel=%q)",
-					cr.RefInterna, cr.Agente, cr.Sessao, cr.Papel)
+			if cr.Agente == "" || cr.Pane == "" || cr.Sessao == "" || papelDoAgente148(cr.Agente) != cr.Papel {
+				return fmt.Errorf("entrega creditada %q com destino inválido (agente=%q pane=%q sessao=%q papel=%q)",
+					cr.RefInterna, cr.Agente, cr.Pane, cr.Sessao, cr.Papel)
 			}
 			if agEsp := nomeAgenteEsperado148(esp.US, cr.Papel); agEsp != "" && cr.Agente != agEsp {
 				return fmt.Errorf("entrega creditada %q pertence a outro agente (%q != %q)",
@@ -489,7 +489,17 @@ type transporte148 struct {
 	estado   map[string]despacho.EstadoAgenteHerdr
 	modelo   map[string]string
 	envios   []envioTransporte148
+	inicios  []inicioTransporte148
 	panes    int
+}
+
+// inicioTransporte148 registra de forma imutável cada agente iniciado no transporte de teste
+// (agente, pane e sessão inicial) independentemente de mutações posteriores em h.estado ou recibos.
+type inicioTransporte148 struct {
+	Agente string
+	Pane   string
+	Sessao string
+	Em     time.Time
 }
 
 // adaptadorTransporteOp148 passa a referência imutável de operação por chamada ao transporte de
@@ -565,6 +575,12 @@ func (h *transporte148) StartAgente(_ context.Context, kind, nome, pane string, 
 	sess := "sess-" + nome
 	h.snapshot.Agents = append(h.snapshot.Agents, despacho.HerdrAgent{Name: nome, PaneID: pane, WorkspaceID: "wA", Kind: kind, Status: "idle", SessionID: sess})
 	h.estado[nome] = despacho.EstadoAgenteHerdr{Sinal: "idle", Agente: nome, Estado: "idle", Pane: pane, Sessao: sess}
+	h.inicios = append(h.inicios, inicioTransporte148{
+		Agente: nome,
+		Pane:   pane,
+		Sessao: sess,
+		Em:     time.Now().UTC(),
+	})
 	return despacho.ResultadoStartHerdr{Sinal: "iniciado"}, nil
 }
 
@@ -631,6 +647,24 @@ func (h *transporte148) enviosCopia() []envioTransporte148 {
 	return append([]envioTransporte148(nil), h.envios...)
 }
 
+func (h *transporte148) iniciosCopia() []inicioTransporte148 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := append([]inicioTransporte148(nil), h.inicios...)
+	if len(out) == 0 && len(h.snapshot.Agents) > 0 {
+		for _, ag := range h.snapshot.Agents {
+			if ag.Name != "" && ag.PaneID != "" && ag.SessionID != "" {
+				out = append(out, inicioTransporte148{
+					Agente: ag.Name,
+					Pane:   ag.PaneID,
+					Sessao: ag.SessionID,
+				})
+			}
+		}
+	}
+	return out
+}
+
 func (h *transporte148) totalEnvios() int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -661,22 +695,23 @@ func (s seletor148) Selecionar(context.Context, despacho.PedidoSeletor) (central
 // --- Extração independente e casamento exato por operação (S5 R8) ---
 
 type opStoreMedicao148 struct {
-	Fluxo            string // "base" | "consolidado"
-	RefInterna       string // base: "reserva:<id>:g<ger>" ; consolidado: "despacho:<chave_idempotente>"
-	RefReservaCurta  string // base: "reserva:<id>"
-	ChaveIdempotente string // consolidado
-	ReservaID        int64
-	ReservaGeracao   int64
-	OndaID           int64
-	US               string
-	Ciclo            int
-	Papel            string
-	Rodada           int
-	Tentativa        int
-	PaneEsperado     string
-	AgenteEsperado   string
-	SessaoEsperada   string
-	ConfirmadaStore  bool
+	Fluxo                string // "base" | "consolidado"
+	RefInterna           string // base: "reserva:<id>:g<ger>" ; consolidado: "despacho:<chave_idempotente>"
+	RefReservaCurta      string // base: "reserva:<id>"
+	ChaveIdempotente     string // consolidado
+	ReservaID            int64
+	ReservaGeracao       int64
+	OndaID               int64
+	US                   string
+	Ciclo                int
+	Papel                string
+	Rodada               int
+	Tentativa            int
+	PaneEsperado         string
+	AgenteEsperado       string
+	SessaoEsperada       string
+	ConfirmadaStore      bool
+	DestinoInconsistente bool
 }
 
 type marcoDespachoMedicao148 struct {
@@ -736,6 +771,9 @@ func reciboCasaOperacao148(rec envioTransporte148, op opStoreMedicao148) bool {
 	if rec.Operacao == nil || !rec.Operacao.valida() {
 		return false
 	}
+	if op.DestinoInconsistente {
+		return false
+	}
 	r := *rec.Operacao
 	if r.Fluxo != op.Fluxo || r.RefInterna != op.RefInterna {
 		return false
@@ -749,19 +787,17 @@ func reciboCasaOperacao148(rec envioTransporte148, op opStoreMedicao148) bool {
 	if r.OndaID != op.OndaID || r.US != op.US || r.Ciclo != op.Ciclo || r.Papel != op.Papel || r.Rodada != op.Rodada || r.Tentativa != op.Tentativa {
 		return false
 	}
-	if rec.Agente == "" || rec.Sessao == "" {
+	if rec.Agente == "" || rec.Pane == "" || rec.Sessao == "" {
 		return false
 	}
 	if papelDoAgente148(rec.Agente) != op.Papel {
 		return false
 	}
-	if op.AgenteEsperado != "" && rec.Agente != op.AgenteEsperado {
+	// R9 (S5): exige prova independente de agente, painel e sessão esperados (fail-closed quando ausentes).
+	if op.AgenteEsperado == "" || op.PaneEsperado == "" || op.SessaoEsperada == "" {
 		return false
 	}
-	if op.PaneEsperado != "" && rec.Pane != op.PaneEsperado {
-		return false
-	}
-	if op.SessaoEsperada != "" && rec.Sessao != op.SessaoEsperada {
+	if rec.Agente != op.AgenteEsperado || rec.Pane != op.PaneEsperado || rec.Sessao != op.SessaoEsperada {
 		return false
 	}
 	return true
@@ -942,7 +978,29 @@ func casarRegistrosMedicao148(ops []opStoreMedicao148, recibos []envioTransporte
 	return out
 }
 
-func extrairOperacoesStore148(ondaID int64, desps []central.DespachoExecucao, reservas []central.Reserva, diario []central.Evento) []opStoreMedicao148 {
+func resolverSessaoEsperadaBase148(inicios []inicioTransporte148, agente, pane string) (sessao string, ok, ambiguo bool) {
+	if agente == "" || pane == "" {
+		return "", false, false
+	}
+	distintas := map[string]struct{}{}
+	for _, ini := range inicios {
+		if ini.Agente == agente && ini.Pane == pane && ini.Sessao != "" {
+			distintas[ini.Sessao] = struct{}{}
+		}
+	}
+	if len(distintas) == 0 {
+		return "", false, false
+	}
+	if len(distintas) > 1 {
+		return "", false, true
+	}
+	for s := range distintas {
+		return s, true, false
+	}
+	return "", false, false
+}
+
+func extrairOperacoesStore148(ondaID int64, desps []central.DespachoExecucao, reservas []central.Reserva, diario []central.Evento, inicios ...inicioTransporte148) []opStoreMedicao148 {
 	if len(desps) > 0 {
 		out := make([]opStoreMedicao148, 0, len(desps))
 		for _, d := range desps {
@@ -967,7 +1025,8 @@ func extrairOperacoesStore148(ondaID int64, desps []central.DespachoExecucao, re
 	}
 
 	// Fluxo fragmentado (base): deriva operações exclusivamente de reservas + despacho_validado +
-	// despacho_conferido/divergencia, SEM ler marcos de telemetria e independente da ordem do diário.
+	// despacho_conferido/divergencia + sessões iniciais independentes, SEM ler marcos de telemetria
+	// e independente da ordem do diário ou de reservas sem pane_id vinculado.
 	resPorID := map[int64]central.Reserva{}
 	for _, r := range reservas {
 		resPorID[r.ID] = r
@@ -976,13 +1035,15 @@ func extrairOperacoesStore148(ondaID int64, desps []central.DespachoExecucao, re
 	sort.Slice(evsOrdenados, func(i, j int) bool { return evsOrdenados[i].ID < evsOrdenados[j].ID })
 
 	type opBaseInfo struct {
-		resID     int64
-		geracao   int64
-		us        string
-		papel     string
-		rodada    int
-		conferida bool
-		pane      string
+		resID         int64
+		geracao       int64
+		us            string
+		papel         string
+		rodada        int
+		conferida     bool
+		paneReserva   string
+		paneConferido string
+		inconsistente bool
 	}
 	porRes := map[int64]*opBaseInfo{}
 	for _, ev := range evsOrdenados {
@@ -1014,18 +1075,26 @@ func extrairOperacoesStore148(ondaID int64, desps []central.DespachoExecucao, re
 				usKey = evUS
 			}
 			porRes[resID] = &opBaseInfo{
-				resID:   resID,
-				geracao: ger,
-				us:      usKey,
-				papel:   pap,
-				rodada:  rod,
-				pane:    derefStr148(r.PaneID),
+				resID:       resID,
+				geracao:     ger,
+				us:          usKey,
+				papel:       pap,
+				rodada:      rod,
+				paneReserva: strings.TrimSpace(derefStr148(r.PaneID)),
 			}
 		case "us.despacho_conferido":
 			resID := int64DoJSON148(m["reserva_id"])
 			div, _ := m["divergencia"].(bool)
+			paneEv, _ := m["pane"].(string)
+			paneEv = strings.TrimSpace(paneEv)
 			if op, ok := porRes[resID]; ok {
 				op.conferida = !div
+				if paneEv != "" {
+					if op.paneConferido != "" && op.paneConferido != paneEv {
+						op.inconsistente = true
+					}
+					op.paneConferido = paneEv
+				}
 			}
 		case "us.despacho_divergencia":
 			resID := int64DoJSON148(m["reserva_id"])
@@ -1046,21 +1115,36 @@ func extrairOperacoesStore148(ondaID int64, desps []central.DespachoExecucao, re
 	for _, op := range lista {
 		grupo := fmt.Sprintf("%s:c1:r%d:%s", op.us, op.rodada, op.papel)
 		tentPorGrupo[grupo]++
+		paneEsp := op.paneConferido
+		incons := op.inconsistente
+		if op.paneReserva != "" && op.paneConferido != "" && op.paneReserva != op.paneConferido {
+			incons = true
+		}
+		if paneEsp == "" {
+			paneEsp = op.paneReserva
+		}
+		agEsp := nomeAgenteEsperado148(op.us, op.papel)
+		sessEsp, _, sessAmb := resolverSessaoEsperadaBase148(inicios, agEsp, paneEsp)
+		if sessAmb {
+			incons = true
+		}
 		out = append(out, opStoreMedicao148{
-			Fluxo:           "base",
-			RefInterna:      fmt.Sprintf("reserva:%d:g%d", op.resID, op.geracao),
-			RefReservaCurta: fmt.Sprintf("reserva:%d", op.resID),
-			ReservaID:       op.resID,
-			ReservaGeracao:  op.geracao,
-			OndaID:          ondaID,
-			US:              op.us,
-			Ciclo:           1,
-			Papel:           op.papel,
-			Rodada:          op.rodada,
-			Tentativa:       tentPorGrupo[grupo],
-			PaneEsperado:    op.pane,
-			AgenteEsperado:  nomeAgenteEsperado148(op.us, op.papel),
-			ConfirmadaStore: op.conferida,
+			Fluxo:                "base",
+			RefInterna:           fmt.Sprintf("reserva:%d:g%d", op.resID, op.geracao),
+			RefReservaCurta:      fmt.Sprintf("reserva:%d", op.resID),
+			ReservaID:            op.resID,
+			ReservaGeracao:       op.geracao,
+			OndaID:               ondaID,
+			US:                   op.us,
+			Ciclo:                1,
+			Papel:                op.papel,
+			Rodada:               op.rodada,
+			Tentativa:            tentPorGrupo[grupo],
+			PaneEsperado:         paneEsp,
+			AgenteEsperado:       agEsp,
+			SessaoEsperada:       sessEsp,
+			ConfirmadaStore:      op.conferida && !incons,
+			DestinoInconsistente: incons,
 		})
 	}
 	return out
@@ -1136,9 +1220,11 @@ func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, 
 	}
 
 	var enviosTransp []envioTransporte148
+	var iniciosTransp []inicioTransporte148
 	enviosTranspPorPapel := map[string]int{}
 	if e.transporte != nil {
 		enviosTransp = e.transporte.enviosCopia()
+		iniciosTransp = e.transporte.iniciosCopia()
 		for _, env := range enviosTransp {
 			if p := papelDoAgente148(env.Agente); p != "" {
 				enviosTranspPorPapel[p]++
@@ -1173,7 +1259,7 @@ func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, 
 	}
 	sort.Slice(diario, func(i, j int) bool { return diario[i].ID < diario[j].ID })
 
-	opsStore := extrairOperacoesStore148(ondaID, desps, reservas, diario)
+	opsStore := extrairOperacoesStore148(ondaID, desps, reservas, diario, iniciosTransp...)
 	marcosDespacho := extrairMarcosDespacho148(diario)
 	cas := casarRegistrosMedicao148(opsStore, enviosTransp, marcosDespacho)
 
@@ -2720,12 +2806,13 @@ func TestMedicao148R8ReciboIndependenteECenariosParecer(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ops := extrairOperacoesStore148(lado.f.onda.ID, desps, res, diario)
+			inicios := lado.f.transp.iniciosCopia()
+			ops := extrairOperacoesStore148(lado.f.onda.ID, desps, res, diario, inicios...)
 			recs := lado.f.transp.enviosCopia()
 			mcs := extrairMarcosDespacho148(diario)
 
 			orig := casarRegistrosMedicao148(ops, recs, mcs)
-			invOps := extrairOperacoesStore148(lado.f.onda.ID, inverterSlice148(desps), inverterSlice148(res), inverterSlice148(diario))
+			invOps := extrairOperacoesStore148(lado.f.onda.ID, inverterSlice148(desps), inverterSlice148(res), inverterSlice148(diario), inverterSlice148(inicios)...)
 			invMcs := extrairMarcosDespacho148(inverterSlice148(diario))
 			invRecs := inverterSlice148(recs)
 			perm := casarRegistrosMedicao148(inverterSlice148(invOps), invRecs, inverterSlice148(invMcs))
@@ -2838,6 +2925,274 @@ func TestMedicao148R8ReciboIndependenteECenariosParecer(t *testing.T) {
 		}
 		if len(lb.EntregasCreditadas) != 2 || len(lc.EntregasCreditadas) != 2 {
 			t.Fatalf("esperava 2 entregas creditadas em cada fluxo: base=%+v cand=%+v", lb.EntregasCreditadas, lc.EntregasCreditadas)
+		}
+	})
+}
+
+// TestMedicao148R9DestinoIndependenteReservaIncompletaESessao cobre os achados S5 da revisão R8:
+// painel e sessão esperados precisam ser comprovados independentemente do recibo e mesmo quando a
+// reserva na base fragmentada não tem pane_id vinculado; divergências em qualquer um dos dois fluxos
+// invalidam o ensaio com cobertura 0 e reduções nulas, enquanto os controles válidos permanecem ok.
+func TestMedicao148R9DestinoIndependenteReservaIncompletaESessao(t *testing.T) {
+	ctx := context.Background()
+	u := refs.US{Projeto: "orq", Ref: 148}
+	esp := cenario148()
+
+	exigirInconclusiva := func(t *testing.T, nome string, comp comparacao148) {
+		t.Helper()
+		if comp.Status != "inconclusiva" || comp.CoberturaRevisaoPct != 0 || comp.ReducaoChamadasPct != nil || comp.ReducaoCharsPct != nil {
+			t.Fatalf("%s: esperava inconclusiva com cobertura=0 e reduções nulas, veio %+v", nome, comp)
+		}
+	}
+
+	fcNom := executarFluxoCandidato148(t, ctx, u, opcoesFluxoCandidato148{})
+	ladoCNom := extrairLadoObservado(t, ctx, fcNom.st, &fcNom.coord, fcNom.onda.ID, u, fcNom.ensaio)
+	fbNom := executarFluxoBase148(t, ctx, u, opcoesFluxoBase148{})
+	ladoBNom := extrairLadoObservado(t, ctx, fbNom.st, &fbNom.coord, fbNom.onda.ID, u, fbNom.ensaio)
+
+	// Fluxo base completo (reserva do revisor sem PaneID vinculado) com injeção entre conferência e envio.
+	executarBaseComInjecao := func(t *testing.T, alvoPapel, novoPane, novaSessao string, vincularPaneExecReserva bool) fluxo148 {
+		t.Helper()
+		st, coord, onda := novaStore148(t, ctx, "onda-148-r9-base", u)
+		e := novoEnsaio148(t, "base-r9")
+		h := novoTransporte148(map[string]string{"tg-148_executor": modExec148, "tg-148_revisor": modRev148})
+		e.transporte = h
+		f := fluxo148{st: st, coord: coord, onda: onda, ensaio: e, transp: h}
+		rod1 := 1
+		papelPtr := func(p string) *string { return &p }
+		refRes := func(id, ger int64) *string {
+			s := fmt.Sprintf("reserva:%d:g%d", id, ger)
+			return &s
+		}
+
+		resExec := exigirReserva148(t, e, "despacho", "reserva executor", func() (any, error) {
+			return st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+				OndaID: onda.ID, US: &u, Classe: central.ClasseExecutor, Papel: "implementacao",
+				Dono: coord.Nome, ChaveIdempotente: "res-r9-exec", TTLMS: 300000,
+			})
+		})
+		cExec := contratoMedicao148(u, "implementacao", modExec148, "gemini", "", nil)
+		if _, err := e.chamar("despacho", "contrato executor", func() (any, error) {
+			return st.RegistrarDespacho(ctx, &coord, resExec.ID, cExec, central.AlvoDespacho{Projeto: u.Projeto, US: u.Chave(), Papel: "implementacao", Rodada: 1})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.chamar("despacho", "herdr start executor", func() (any, error) {
+			return h.StartAgente(ctx, "agy", "tg-148_executor", "wA:p9R", nil)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if vincularPaneExecReserva {
+			paneExec := "wA:p9R"
+			if _, err := e.chamar("despacho", "reserva vincular pane executor", func() (any, error) {
+				return st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{ID: resExec.ID, Dono: coord.Nome, Geracao: resExec.Geracao, PaneID: &paneExec, TTLMS: 300000})
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := e.chamar("despacho", "conferencia executor", func() (any, error) {
+			return st.RegistrarConferenciaDespacho(ctx, &coord, resExec.ID, cExec, central.IdentidadeObservada{
+				PaneID: "wA:p9R", Harness: "agy", Modelo: modExec148, Esforco: "medium", Familia: "gemini",
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if alvoPapel == "implementacao" {
+			h.mu.Lock()
+			z := h.estado["tg-148_executor"]
+			if novoPane != "" {
+				z.Pane = novoPane
+			}
+			if novaSessao != "" {
+				z.Sessao = novaSessao
+			}
+			h.estado["tg-148_executor"] = z
+			h.mu.Unlock()
+		}
+		hExec := h.paraOperacao(novaRefOperacaoBase148(onda.ID, u, 1, rod1, "implementacao", 1, resExec.ID, resExec.Geracao))
+		estExec, _ := hExec.EstadoAgente(ctx, "tg-148_executor")
+		if _, err := e.chamar("despacho", "prompt executor", func() (any, error) {
+			return hExec.EnviarPrompt(ctx, "tg-148_executor", "prompt exec", estExec.Sessao, 60000)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		emExec := time.Now().UTC().Format(time.RFC3339Nano)
+		if _, err := e.chamar("despacho", "telemetria despacho implementacao", func() (any, error) {
+			return st.RegistrarTelemetria(ctx, &coord, u, central.NovoEventoTelemetria{
+				Tipo: "despacho", Chave: "base-despacho-implementacao:t1", OrigemEm: &emExec, Rodada: &rod1, Papel: papelPtr("implementacao"), Referencia: refRes(resExec.ID, resExec.Geracao),
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := st.AdicionarMR(ctx, &coord, u, prMedicao148); err != nil {
+			t.Fatal(err)
+		}
+		e.controle("liberar_geracao_errada", func() error {
+			_, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{ID: resExec.ID, Dono: coord.Nome, Geracao: resExec.Geracao + 5})
+			return err
+		})
+		h.concluir("tg-148_executor")
+		disp := time.Now().UTC().Format(time.RFC3339Nano)
+		if _, err := e.chamar("revisao", "telemetria relatorio_disponivel", func() (any, error) {
+			return st.RegistrarTelemetria(ctx, &coord, u, central.NovoEventoTelemetria{
+				Tipo: "relatorio_disponivel", Chave: "base-r9-disp-1", OrigemEm: &disp, Rodada: &rod1, Papel: papelPtr("implementacao"),
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		libPed := central.PedidoLiberacao{ID: resExec.ID, Dono: coord.Nome, Geracao: resExec.Geracao}
+		if vincularPaneExecReserva {
+			estExecPos, _ := h.EstadoAgente(ctx, "tg-148_executor")
+			libPed.PaneVerificado = &central.PaneVerificado{PaneID: estExecPos.Pane, Status: estExecPos.Estado, VerificadoEm: time.Now().UTC().Format(time.RFC3339Nano)}
+		}
+		if _, err := st.LiberarReserva(ctx, &coord, libPed); err != nil {
+			t.Fatal(err)
+		}
+
+		resRev := exigirReserva148(t, e, "revisao", "reserva revisor", func() (any, error) {
+			return st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+				OndaID: onda.ID, US: &u, Classe: central.ClasseRevisor, Papel: "revisao",
+				Dono: coord.Nome, ChaveIdempotente: "res-r9-rev", TTLMS: 300000,
+			})
+		})
+		cRev := contratoMedicao148(u, "revisao", modRev148, "gpt", shaMedicao148, []string{"gemini"})
+		if _, err := st.RegistrarDespacho(ctx, &coord, resRev.ID, cRev, central.AlvoDespacho{Projeto: u.Projeto, US: u.Chave(), Papel: "revisao", Rodada: 1, SHA: shaMedicao148}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.StartAgente(ctx, "agy", "tg-148_revisor", "wA:p9T", nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, resRev.ID, cRev, central.IdentidadeObservada{
+			PaneID: "wA:p9T", Harness: "agy", Modelo: modRev148, Esforco: "medium", Familia: "gpt",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if alvoPapel == "revisao" {
+			h.mu.Lock()
+			z := h.estado["tg-148_revisor"]
+			if novoPane != "" {
+				z.Pane = novoPane
+			}
+			if novaSessao != "" {
+				z.Sessao = novaSessao
+			}
+			h.estado["tg-148_revisor"] = z
+			h.mu.Unlock()
+		}
+		hRev := h.paraOperacao(novaRefOperacaoBase148(onda.ID, u, 1, rod1, "revisao", 1, resRev.ID, resRev.Geracao))
+		estRev, _ := hRev.EstadoAgente(ctx, "tg-148_revisor")
+		if _, err := e.chamar("revisao", "prompt revisor", func() (any, error) {
+			return hRev.EnviarPrompt(ctx, "tg-148_revisor", "prompt rev", estRev.Sessao, 60000)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		emRev := time.Now().UTC().Format(time.RFC3339Nano)
+		if _, err := st.RegistrarTelemetria(ctx, &coord, u, central.NovoEventoTelemetria{
+			Tipo: "despacho", Chave: "base-despacho-revisao:t1", OrigemEm: &emRev, Rodada: &rod1, Papel: papelPtr("revisao"), Referencia: refRes(resRev.ID, resRev.Geracao),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.RegistrarTelemetria(ctx, &coord, u, central.NovoEventoTelemetria{
+			Tipo: "revisao_inicio", Chave: "base-r9-rev-ini-1", OrigemEm: &emRev, Rodada: &rod1, Papel: papelPtr("revisao"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		e.registrarConsumo(ctx, st, &coord, onda.ID, u)
+		return f
+	}
+
+	casosBase := []struct {
+		nome         string
+		papel        string
+		novoPane     string
+		novaSessao   string
+		vincularExec bool
+		esperadoOK   bool
+	}{
+		{"base_revisor_controle_valido", "", "", "", true, true},
+		{"base_revisor_painel_divergente", "revisao", "wA:p99", "", true, false},
+		{"base_revisor_sessao_divergente", "revisao", "", "nova", true, false},
+		{"base_revisor_painel_e_sessao_divergentes", "revisao", "wA:p99", "nova", true, false},
+		{"base_executor_sem_pane_reserva_controle_valido", "", "", "", false, true},
+		{"base_executor_sem_pane_reserva_painel_divergente", "implementacao", "wA:p99", "", false, false},
+		{"base_executor_sem_pane_reserva_sessao_divergente", "implementacao", "", "substituta", false, false},
+	}
+	for _, tc := range casosBase {
+		t.Run(tc.nome, func(t *testing.T) {
+			f := executarBaseComInjecao(t, tc.papel, tc.novoPane, tc.novaSessao, tc.vincularExec)
+			l := extrairLadoObservado(t, ctx, f.st, &f.coord, f.onda.ID, u, f.ensaio)
+			comp := compararMedicao148(esp, l, ladoCNom)
+			if tc.esperadoOK {
+				if comp.Status != "ok" || comp.CoberturaRevisaoPct != 100 || l.DespachosObservados != 2 || len(l.EntregasCreditadas) != 2 {
+					t.Fatalf("%s esperava ok: lado=%+v comp=%+v", tc.nome, l, comp)
+				}
+				if l.EntregasCreditadas[0].Pane != "wA:p9R" || l.EntregasCreditadas[1].Pane != "wA:p9T" {
+					t.Fatalf("%s panes creditados inesperados: %+v", tc.nome, l.EntregasCreditadas)
+				}
+			} else {
+				exigirInconclusiva(t, tc.nome, comp)
+				if l.RecibosOrfaos < 1 {
+					t.Fatalf("%s esperava recibo órfão/incompatível, veio %+v", tc.nome, l)
+				}
+			}
+		})
+	}
+
+	// Fluxo consolidado: controle válido e divergências independentes de painel, sessão e destino ausente.
+	t.Run("consolidado_destino_independente", func(t *testing.T) {
+		desps, err := fcNom.st.ConsultarDespachoExecucao(ctx, &fcNom.coord, central.FiltroDespachoExecucao{OndaID: fcNom.onda.ID, US: &u})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := fcNom.st.ListarReservas(ctx, central.FiltroReservas{OndaID: fcNom.onda.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		diario, err := fcNom.st.Diario(ctx, &fcNom.coord, central.FiltroDiario{OndaID: fcNom.onda.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		opsBase := extrairOperacoesStore148(fcNom.onda.ID, desps, res, diario)
+		recsBase := fcNom.transp.enviosCopia()
+		mcsBase := extrairMarcosDespacho148(diario)
+
+		// Controle válido.
+		casOK := casarRegistrosMedicao148(opsBase, recsBase, mcsBase)
+		if casOK.DespachosObservados != 2 || casOK.EnviosNaoCasados != 0 {
+			t.Fatalf("consolidado controle válido falhou: %+v", casOK)
+		}
+		if comp := compararMedicao148(esp, ladoBNom, ladoCNom); comp.Status != "ok" || comp.CoberturaRevisaoPct != 100 {
+			t.Fatalf("comparação consolidada controle válido falhou: %+v", comp)
+		}
+
+		// Recibo com painel divergente no consolidado.
+		recsPane := append([]envioTransporte148(nil), recsBase...)
+		recsPane[1].Pane = "wA:p99"
+		casPane := casarRegistrosMedicao148(opsBase, recsPane, mcsBase)
+		if casPane.RecibosOrfaos != 1 || casPane.DespachosObservados != 1 {
+			t.Fatalf("consolidado painel divergente deveria recusar recibo: %+v", casPane)
+		}
+
+		// Recibo com sessão divergente no consolidado.
+		recsSess := append([]envioTransporte148(nil), recsBase...)
+		recsSess[1].Sessao = "sess-substituta"
+		casSess := casarRegistrosMedicao148(opsBase, recsSess, mcsBase)
+		if casSess.RecibosOrfaos != 1 || casSess.DespachosObservados != 1 {
+			t.Fatalf("consolidado sessão divergente deveria recusar recibo: %+v", casSess)
+		}
+
+		// Fail-closed quando a operação na Store omite painel ou sessão esperados.
+		opsSemPane := append([]opStoreMedicao148(nil), opsBase...)
+		opsSemPane[1].PaneEsperado = ""
+		casSemPane := casarRegistrosMedicao148(opsSemPane, recsBase, mcsBase)
+		if casSemPane.RecibosOrfaos != 1 || casSemPane.DespachosObservados != 1 {
+			t.Fatalf("consolidado sem pane esperado deveria falhar fechado: %+v", casSemPane)
+		}
+		opsSemSess := append([]opStoreMedicao148(nil), opsBase...)
+		opsSemSess[1].SessaoEsperada = ""
+		casSemSess := casarRegistrosMedicao148(opsSemSess, recsBase, mcsBase)
+		if casSemSess.RecibosOrfaos != 1 || casSemSess.DespachosObservados != 1 {
+			t.Fatalf("consolidado sem sessão esperada deveria falhar fechado: %+v", casSemSess)
 		}
 	})
 }
