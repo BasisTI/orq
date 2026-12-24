@@ -112,10 +112,12 @@ func (v ValidadorScriptRelatorio) Validar(ctx context.Context, req PedidoValidac
 		return ResultadoValidacaoRelatorio{Existe: true, Valido: false, Motivo: "sha_esperado_nao_integral"}, nil
 	}
 
-	hashAntes, err := hashArquivoSHA256(req.Arquivo)
+	rawAntes, err := os.ReadFile(req.Arquivo)
 	if err != nil {
 		return ResultadoValidacaoRelatorio{}, err
 	}
+	hAntes := sha256.Sum256(rawAntes)
+	hashAntes := hex.EncodeToString(hAntes[:])
 
 	if strings.TrimSpace(v.Script) == "" || !filepath.IsAbs(v.Script) {
 		return ResultadoValidacaoRelatorio{}, errors.New("script validar-relatorio.py requer caminho absoluto confiável")
@@ -144,11 +146,13 @@ func (v ValidadorScriptRelatorio) Validar(ctx context.Context, req PedidoValidac
 	cmd.Stderr = &out
 	runErr := cmd.Run()
 
-	hashDepois, err := hashArquivoSHA256(req.Arquivo)
+	rawDepois, err := os.ReadFile(req.Arquivo)
 	if err != nil {
 		return ResultadoValidacaoRelatorio{}, err
 	}
-	if hashAntes != hashDepois {
+	hDepois := sha256.Sum256(rawDepois)
+	hashDepois := hex.EncodeToString(hDepois[:])
+	if hashAntes != hashDepois || !bytes.Equal(rawAntes, rawDepois) {
 		return ResultadoValidacaoRelatorio{
 			Existe: true,
 			Valido: false,
@@ -189,28 +193,38 @@ func (v ValidadorScriptRelatorio) Validar(ctx context.Context, req PedidoValidac
 		}
 	}
 	if res.Valido && req.Papel == "revisao" {
-		// S2: o validar-relatorio.py instalado não inclui veredito/achados no JSON de sucesso;
-		// extrai diretamente do conteúdo estável verificado (mesmo SHA-256 antes e depois).
-		if strings.TrimSpace(res.Veredito) == "" || res.AchadosBloqueantes == nil || res.AchadosSerios == nil {
-			if raw, errR := os.ReadFile(req.Arquivo); errR == nil {
-				ver, bloq, ser, men := extrairVereditoEAchadosRelatorio(string(raw))
-				if strings.TrimSpace(res.Veredito) == "" && ver != "" {
-					res.Veredito = ver
-				}
-				if res.AchadosBloqueantes == nil && bloq != nil {
-					res.AchadosBloqueantes = bloq
-				}
-				if res.AchadosSerios == nil && ser != nil {
-					res.AchadosSerios = ser
-				}
-				if res.AchadosMenores == nil && men != nil {
-					res.AchadosMenores = men
+		// S2: extrai veredito completo e contagens a partir da captura imutável já validada
+		// (rawAntes == rawDepois, sem releitura posterior) e valida o conjunto aceito pelo contrato.
+		ver, bloq, ser, men, ambiguo := extrairVereditoEAchadosRelatorio(string(rawAntes))
+		if ambiguo {
+			res.Valido = false
+			res.Motivo = "revisao_veredito_ambiguo"
+		} else {
+			if strings.TrimSpace(res.Veredito) == "" && ver != "" {
+				res.Veredito = ver
+			} else if strings.TrimSpace(res.Veredito) != "" {
+				if norm, ok := normalizarVereditoRevisao(res.Veredito); ok {
+					res.Veredito = norm
+				} else {
+					res.Valido = false
+					res.Motivo = "revisao_veredito_invalido"
 				}
 			}
+			if res.AchadosBloqueantes == nil && bloq != nil {
+				res.AchadosBloqueantes = bloq
+			}
+			if res.AchadosSerios == nil && ser != nil {
+				res.AchadosSerios = ser
+			}
+			if res.AchadosMenores == nil && men != nil {
+				res.AchadosMenores = men
+			}
 		}
-		if strings.TrimSpace(res.Veredito) == "" || res.AchadosBloqueantes == nil || res.AchadosSerios == nil {
-			res.Valido = false
-			res.Motivo = "revisao_sem_veredito_ou_contagens"
+		if res.Valido {
+			if _, ok := normalizarVereditoRevisao(res.Veredito); !ok || res.AchadosBloqueantes == nil || res.AchadosSerios == nil {
+				res.Valido = false
+				res.Motivo = "revisao_sem_veredito_ou_contagens"
+			}
 		}
 	}
 	if !res.Valido && res.Motivo == "" {
@@ -325,18 +339,25 @@ func (a AdaptadorHerdrScript) Filhos(ctx context.Context, agente string) (Leitur
 		// S1: herdr-workers.sh filhos filtra apenas shells (bash/zsh/sh/dash/fish).
 		// Corrobora processos descendentes ativos sem shell (ex.: agy -> go -> compile) via PID real.
 		if res.PaneID != "" {
-			if statusProc, qtdProc, chamadasExtra := corroborarProcessosNaoShell(ctx, a.HerdrBin, res.PaneID); statusProc != "" {
-				res.ChamadasHerdr += chamadasExtra
-				if statusProc == "com_filhos" {
-					res.Status = "com_filhos"
-					res.QtdFilhos = qtdProc
-					res.IncluiNaoShel = true
-					return res, nil
-				}
-				if statusProc == "raizes_ausentes" {
-					res.Status = "raizes_ausentes"
-					return res, nil
-				}
+			statusProc, qtdProc, chamadasExtra, errProc := corroborarProcessosNaoShell(ctx, a.HerdrBin, res.PaneID)
+			res.ChamadasHerdr += chamadasExtra
+			if errProc != nil {
+				// S1: falha na consulta complementar NUNCA pode autorizar classificação `sem_filhos`/`worker_parado`.
+				res.Status = "erro"
+				return res, errProc
+			}
+			switch statusProc {
+			case "com_filhos":
+				res.Status = "com_filhos"
+				res.QtdFilhos = qtdProc
+				res.IncluiNaoShel = true
+				return res, nil
+			case "raizes_ausentes":
+				res.Status = "raizes_ausentes"
+				return res, nil
+			case "sem_filhos":
+				res.Status = "sem_filhos"
+				return res, nil
 			}
 		}
 		res.Status = "sem_filhos"
@@ -400,13 +421,57 @@ func ehSHA40Hex(s string) bool {
 }
 
 var (
-	reVereditoRel = regexp.MustCompile(`(?im)^\s*(?:-\s*)?(?:\*\*)?(?:veredito|resultado)(?:\*\*)?\s*[:—-]\s*([a-zA-Z0-9_-]+)`)
+	// S2: aceita texto simples e Markdown com `:` antes ou depois de `**`/`__`/`*` e captura o valor completo da linha.
+	reVereditoRel = regexp.MustCompile(`(?im)^\s*(?:[-*]\s*)?(?:(?:\*\*|__|\*)?\s*(?:veredito|resultado)\s*(?:\*\*|__|\*)?\s*[:—-]|(?:\*\*|__|\*)\s*(?:veredito|resultado)\s*[:—-]\s*(?:\*\*|__|\*))\s*(.+?)\s*$`)
 	reAchadosRel  = regexp.MustCompile(`(?i)bloqueante\s*=\s*(\d+)\s*[,; ]+\s*serio\s*=\s*(\d+)(?:\s*[,; ]+\s*menor\s*=\s*(\d+))?`)
 )
 
-func extrairVereditoEAchadosRelatorio(conteudo string) (veredito string, bloq, ser, men *int) {
-	if m := reVereditoRel.FindStringSubmatch(conteudo); len(m) >= 2 {
-		veredito = strings.ToLower(strings.TrimSpace(m[1]))
+func normalizarVereditoRevisao(bruto string) (string, bool) {
+	s := strings.TrimSpace(bruto)
+	s = strings.Trim(s, "*_`\"' ")
+	s = strings.TrimRight(s, ".;,")
+	s = strings.Trim(s, "*_`\"' ")
+	s = strings.ToLower(strings.Join(strings.Fields(s), " "))
+	switch s {
+	case "aprovada", "aprovado":
+		return s, true
+	case "com achados", "com_achados":
+		return "com achados", true
+	case "bloqueada", "bloqueado", "reprovada", "reprovado", "devolvida", "devolvido":
+		return s, true
+	default:
+		return "", false
+	}
+}
+
+func extrairVereditoEAchadosRelatorio(conteudo string) (veredito string, bloq, ser, men *int, ambiguo bool) {
+	var vereditoValido string
+	var temLinhaVeredito bool
+	for _, m := range reVereditoRel.FindAllStringSubmatch(conteudo, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		temLinhaVeredito = true
+		norm, ok := normalizarVereditoRevisao(m[1])
+		if !ok {
+			// Ignora linhas como "Resultado: devolvida" apenas se já existir Veredito? Não:
+			// "Resultado: em andamento" é inválido se for o único ou se conflitar.
+			continue
+		}
+		if vereditoValido == "" {
+			vereditoValido = norm
+		} else if vereditoValido != norm {
+			// "Veredito: com achados" acompanhado de "Resultado: devolvida" é o formato padrão
+			// do relatório de revisão (não é conflito); só é ambíguo se misturar aprovada com não-aprovada.
+			ehAprov1 := vereditoValido == "aprovada" || vereditoValido == "aprovado"
+			ehAprov2 := norm == "aprovada" || norm == "aprovado"
+			if ehAprov1 != ehAprov2 {
+				ambiguo = true
+			}
+		}
+	}
+	if temLinhaVeredito {
+		veredito = vereditoValido
 	}
 	if m := reAchadosRel.FindStringSubmatch(conteudo); len(m) >= 3 {
 		if b, err := strconv.Atoi(m[1]); err == nil {
@@ -421,27 +486,36 @@ func extrairVereditoEAchadosRelatorio(conteudo string) (veredito string, bloq, s
 			}
 		}
 	}
-	return veredito, bloq, ser, men
+	return veredito, bloq, ser, men, ambiguo
 }
 
-// corroborarProcessosNaoShell consulta `herdr pane process-info <pane>` + `ps -eo pid=,ppid=,comm=`
-// para detectar processos ativos descendentes das raízes do pane que não rodam sob shell (S1: ex.
-// `agy -> go -> compile`), ignorando apenas utilitários/servidores ociosos conhecidos (node/python MCP).
-func corroborarProcessosNaoShell(ctx context.Context, herdrBin, paneID string) (status string, qtd int, chamadasHerdr int64) {
+// corroborarProcessosNaoShell consulta `herdr pane process-info --pane <pane>` + `ps -eo pid=,ppid=,comm=`
+// conforme o contrato real do Herdr (herdr-workers.sh:310) para detectar processos ativos descendentes
+// das raízes do pane que não rodam sob shell (S1: ex. `agy -> go -> compile`).
+// Qualquer erro na consulta complementar retorna erro explícito para preservar `estado_desconhecido`.
+func corroborarProcessosNaoShell(ctx context.Context, herdrBin, paneID string) (status string, qtd int, chamadasHerdr int64, err error) {
 	if herdrBin == "" {
-		var err error
 		herdrBin, err = exec.LookPath("herdr")
 		if err != nil {
-			return "", 0, 0
+			return "", 0, 0, nil
 		}
 	}
-	outInfo, err := exec.CommandContext(ctx, herdrBin, "pane", "process-info", paneID).Output()
-	if err != nil {
-		return "", 0, 1
-	}
+	outInfo, errCmd := exec.CommandContext(ctx, herdrBin, "pane", "process-info", "--pane", paneID).Output()
 	chamadasHerdr = 1
+	if errCmd != nil {
+		return "erro", 0, chamadasHerdr, fmt.Errorf("herdr pane process-info --pane %s falhou: %w", paneID, errCmd)
+	}
 	var pi struct {
 		Result struct {
+			ProcessInfo struct {
+				ForegroundProcesses []struct {
+					PID int `json:"pid"`
+				} `json:"foreground_processes"`
+				Process struct {
+					PID int `json:"pid"`
+				} `json:"process"`
+				PID int `json:"pid"`
+			} `json:"process_info"`
 			ForegroundProcesses []struct {
 				PID int `json:"pid"`
 			} `json:"foreground_processes"`
@@ -450,10 +524,21 @@ func corroborarProcessosNaoShell(ctx context.Context, herdrBin, paneID string) (
 			} `json:"process"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal(outInfo, &pi); err != nil {
-		return "", 0, chamadasHerdr
+	if errJ := json.Unmarshal(outInfo, &pi); errJ != nil {
+		return "erro", 0, chamadasHerdr, fmt.Errorf("JSON inválido de herdr pane process-info: %w", errJ)
 	}
 	raizes := map[int]bool{}
+	for _, p := range pi.Result.ProcessInfo.ForegroundProcesses {
+		if p.PID > 0 {
+			raizes[p.PID] = true
+		}
+	}
+	if pi.Result.ProcessInfo.Process.PID > 0 {
+		raizes[pi.Result.ProcessInfo.Process.PID] = true
+	}
+	if pi.Result.ProcessInfo.PID > 0 {
+		raizes[pi.Result.ProcessInfo.PID] = true
+	}
 	for _, p := range pi.Result.ForegroundProcesses {
 		if p.PID > 0 {
 			raizes[p.PID] = true
@@ -463,13 +548,13 @@ func corroborarProcessosNaoShell(ctx context.Context, herdrBin, paneID string) (
 		raizes[pi.Result.Process.PID] = true
 	}
 	if len(raizes) == 0 {
-		return "raizes_ausentes", 0, chamadasHerdr
+		return "raizes_ausentes", 0, chamadasHerdr, nil
 	}
-	outPS, err := exec.CommandContext(ctx, "ps", "-eo", "pid=,ppid=,comm=").Output()
-	if err != nil {
-		return "", 0, chamadasHerdr
+	outPS, errPS := exec.CommandContext(ctx, "ps", "-eo", "pid=,ppid=,comm=").Output()
+	if errPS != nil {
+		return "erro", 0, chamadasHerdr, fmt.Errorf("ps falhou na corroboração de processos: %w", errPS)
 	}
-	return classificarArvorePS(raizes, string(outPS)), countDescendentesAtivos(raizes, string(outPS)), chamadasHerdr
+	return classificarArvorePS(raizes, string(outPS)), countDescendentesAtivos(raizes, string(outPS)), chamadasHerdr, nil
 }
 
 // classificarArvorePS e countDescendentesAtivos analisam a saída de `ps -eo pid=,ppid=,comm=`

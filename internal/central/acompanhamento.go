@@ -211,6 +211,7 @@ type ObservacaoLocalAcompanhamento struct {
 	ReservaID      int64                    `json:"reserva_id,omitempty"`
 	ReservaGeracao int64                    `json:"reserva_geracao,omitempty"`
 	DespachoID     int64                    `json:"despacho_id,omitempty"`
+	SessaoID       string                   `json:"sessao_id,omitempty"`
 	Tipo           string                   `json:"tipo"`
 	OcorridoEm     string                   `json:"ocorrido_em,omitempty"`
 	Evidencia      EvidenciaObservacaoLocal `json:"evidencia"`
@@ -829,8 +830,21 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 			}
 		}
 
+		// B6: revisão entregue exige vínculo explícito com tentativa autorizada (despacho ou reserva+geração).
+		if obs.Tipo == TipoEventoRelatorioEntregue && obs.Papel == "revisao" && obs.DespachoID <= 0 && obs.ReservaID <= 0 {
+			return conflito("tentativa_obrigatoria",
+				"relatorio_entregue de revisão exige vínculo com despacho ou reserva ativa da tentativa",
+				"informe despacho_id ou reserva_id e reserva_geracao correspondentes à tentativa")
+		}
+
 		// Valida reserva, geração e vínculo com despacho_execucao quando informados.
+		temVinculoReserva := false
 		if obs.ReservaID > 0 {
+			if obs.Tipo == TipoEventoRelatorioEntregue && obs.ReservaGeracao <= 0 {
+				return conflito("geracao_reserva_obrigatoria",
+					fmt.Sprintf("relatorio_entregue com reserva %d exige reserva_geracao > 0", obs.ReservaID),
+					"informe a geração atual da reserva")
+			}
 			var resProj string
 			var resRef int
 			var resOnda int64
@@ -859,13 +873,16 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 			}
 			evMap["reserva_id"] = obs.ReservaID
 			evMap["reserva_geracao"] = resGer
+			temVinculoReserva = true
 		}
+		temVinculoDespacho := false
 		if obs.DespachoID > 0 {
-			var despOnda int64
-			var despProj, despSHA string
-			var despRef int
-			err := tx.QueryRowContext(ctx, `SELECT onda_id, projeto, ref, sha FROM despacho_execucao WHERE id = ?`, obs.DespachoID).Scan(
-				&despOnda, &despProj, &despRef, &despSHA)
+			var despOnda, despReservaID int64
+			var despProj, despPapel, despSHA, despPRURL, despSessaoID string
+			var despRef, despRodada int
+			err := tx.QueryRowContext(ctx, `SELECT onda_id, projeto, ref, COALESCE(papel, ''), rodada, COALESCE(sha, ''), COALESCE(pr_url, ''), COALESCE(reserva_id, 0), COALESCE(sessao_id, '')
+				FROM despacho_execucao WHERE id = ?`, obs.DespachoID).Scan(
+				&despOnda, &despProj, &despRef, &despPapel, &despRodada, &despSHA, &despPRURL, &despReservaID, &despSessaoID)
 			if errors.Is(err, sql.ErrNoRows) {
 				return conflito("despacho_inexistente", fmt.Sprintf("despacho %d não encontrado", obs.DespachoID), "verifique o despacho vinculado")
 			}
@@ -875,33 +892,97 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 			if despOnda != obs.OndaID || (proj != "" && (despProj != proj || despRef != refNum)) {
 				return conflito("despacho_divergente", "despacho não pertence à onda/US informada", "reconcilie o despacho")
 			}
+			if despPapel != "" && obs.Papel != "" && despPapel != obs.Papel {
+				return conflito("papel_despacho_divergente",
+					fmt.Sprintf("papel %q diverge do papel %q do despacho %d", obs.Papel, despPapel, obs.DespachoID),
+					"use o papel vinculado ao despacho")
+			}
+			if despRodada > 0 && obs.Rodada > 0 && despRodada != obs.Rodada {
+				return conflito("rodada_despacho_divergente",
+					fmt.Sprintf("rodada %d diverge da rodada %d do despacho %d", obs.Rodada, despRodada, obs.DespachoID),
+					"valide o relatório contra a rodada real do despacho")
+			}
+			if despReservaID > 0 && obs.ReservaID > 0 && despReservaID != obs.ReservaID {
+				return conflito("reserva_despacho_divergente",
+					fmt.Sprintf("reserva %d diverge da reserva %d do despacho %d", obs.ReservaID, despReservaID, obs.DespachoID),
+					"reconcilie a reserva do despacho")
+			}
+			if despSessaoID != "" {
+				sessObs := strings.TrimSpace(obs.SessaoID)
+				if obs.Tipo == TipoEventoRelatorioEntregue && sessObs == "" {
+					return conflito("sessao_obrigatoria_do_despacho",
+						fmt.Sprintf("despacho %d exige confirmação da sessão vinculada", obs.DespachoID),
+						"informe a sessão observada do worker para validar a entrega")
+				}
+				if sessObs != "" && sessObs != despSessaoID {
+					return conflito("sessao_divergente_do_despacho",
+						fmt.Sprintf("sessão informada diverge da sessão vinculada ao despacho %d", obs.DespachoID),
+						"reconcilie a sessão atual antes de registrar a entrega")
+				}
+			}
+			if obs.Tipo == TipoEventoRelatorioEntregue && despPRURL != "" && strings.TrimSpace(obs.Evidencia.PRURL) != "" &&
+				!strings.EqualFold(strings.TrimSpace(despPRURL), strings.TrimSpace(obs.Evidencia.PRURL)) {
+				return conflito("pr_divergente_do_despacho",
+					fmt.Sprintf("pr_url %s diverge da PR %s do despacho %d", obs.Evidencia.PRURL, despPRURL, obs.DespachoID),
+					"valide o relatório contra a PR canônica do despacho")
+			}
 			if obs.Tipo == TipoEventoRelatorioEntregue && despSHA != "" && !strings.EqualFold(despSHA, obs.Evidencia.SHAAlvo) {
 				return conflito("sha_divergente_do_despacho",
 					fmt.Sprintf("sha_alvo %s diverge do SHA %s do despacho %d", obs.Evidencia.SHAAlvo, despSHA, obs.DespachoID),
 					"valide o relatório contra o SHA real do despacho")
 			}
 			evMap["despacho_id"] = obs.DespachoID
+			temVinculoDespacho = true
 		}
-		// B6: em relatorio_entregue, se a US possui MR com cabeça confirmada no cache, o SHA alvo deve corresponder.
+		// B6: em relatorio_entregue, validar PR canônica e SHA contra as MRs conhecidas da US.
 		if obs.Tipo == TipoEventoRelatorioEntregue && proj != "" && refNum > 0 && obs.Evidencia.SHAAlvo != "" {
-			rowsMR, errMR := tx.QueryContext(ctx, `SELECT COALESCE(c.valor, '') FROM mr m
+			rowsMR, errMR := tx.QueryContext(ctx, `SELECT m.url, COALESCE(c.valor, '') FROM mr m
 				LEFT JOIN cache c ON c.fonte = ? AND c.chave = m.url
 				WHERE m.projeto = ? AND m.ref = ?`, FonteMR, proj, refNum)
 			if errMR != nil {
 				return errMR
 			}
+			type mrConhecida struct {
+				url string
+				sha string
+			}
+			var mrs []mrConhecida
 			var shasMR []string
 			for rowsMR.Next() {
-				var raw string
-				if rowsMR.Scan(&raw) == nil && raw != "" {
-					var vc valorMRCache
-					if json.Unmarshal([]byte(raw), &vc) == nil && vc.SHA != "" {
-						shasMR = append(shasMR, strings.ToLower(vc.SHA))
+				var murl, raw string
+				if rowsMR.Scan(&murl, &raw) == nil {
+					item := mrConhecida{url: strings.TrimSpace(murl)}
+					if raw != "" {
+						var vc valorMRCache
+						if json.Unmarshal([]byte(raw), &vc) == nil && vc.SHA != "" {
+							item.sha = strings.ToLower(vc.SHA)
+							shasMR = append(shasMR, item.sha)
+						}
 					}
+					mrs = append(mrs, item)
 				}
 			}
 			rowsMR.Close()
-			if len(shasMR) > 0 {
+			prInf := strings.TrimSpace(obs.Evidencia.PRURL)
+			if prInf != "" {
+				var mrBateu *mrConhecida
+				for i := range mrs {
+					if strings.EqualFold(mrs[i].url, prInf) {
+						mrBateu = &mrs[i]
+						break
+					}
+				}
+				if mrBateu == nil {
+					return conflito("pr_divergente_da_mr",
+						fmt.Sprintf("pr_url %s não corresponde a nenhuma PR/MR registrada da US %s/%d", prInf, proj, refNum),
+						"valide o relatório contra a PR canônica registrada da US")
+				}
+				if mrBateu.sha != "" && !strings.EqualFold(mrBateu.sha, obs.Evidencia.SHAAlvo) {
+					return conflito("sha_divergente_da_mr",
+						fmt.Sprintf("sha_alvo %s diverge da cabeça %s da PR %s", obs.Evidencia.SHAAlvo, mrBateu.sha, mrBateu.url),
+						"revalide o relatório contra o SHA atual da PR/MR")
+				}
+			} else if len(shasMR) > 0 {
 				bateu := false
 				for _, sMR := range shasMR {
 					if strings.EqualFold(sMR, obs.Evidencia.SHAAlvo) {
@@ -926,6 +1007,10 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 
 		chave := chaveDedupObservacaoLocal(obs.OndaID, proj, refNum, ciclo, obs.Rodada, obs.ReservaID, obs.ReservaGeracao, obs.Tipo, obs.Evidencia)
 		acao := acaoParaObservacaoLocal(obs.Tipo, obs.Evidencia)
+		// B6: nunca sugerir executar_transicao sem vínculo de tentativa comprovado (despacho ou reserva+geração).
+		if obs.Tipo == TipoEventoRelatorioEntregue && !temVinculoDespacho && !temVinculoReserva {
+			acao = ""
+		}
 		out, novo, err = s.emitirEventoAcompanhamentoTx(ctx, tx, novoEventoAcomp{
 			chaveDedup:   chave,
 			ondaID:       obs.OndaID,
@@ -1282,14 +1367,19 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 			return err
 		}
 
-		// Exclusividade opcional por titular quando solicitada no mesmo consumidor.
-		if req.Exclusivo && podeMutarCursor && perm.PodeOperar && strings.TrimSpace(req.Titular) != "" && cursorExiste {
-			if titularAtivo != "" && titularAtivo != req.Titular && titularVence != "" {
-				if tv, errT := time.Parse(time.RFC3339, titularVence); errT == nil && tv.After(s.relogio()) {
-					return conflito("cursor_em_uso",
-						fmt.Sprintf("cursor do consumidor %q está sob titularidade ativa até %s", consumidor, titularVence),
-						"aguarde o fim do lote atual ou use outro identificador de consumidor")
-				}
+		// B2: titularidade exclusiva vigente bloqueia QUALQUER oferta mutante (exclusiva ou comum,
+		// com outro titular ou sem titular) para nunca substituir o lote nem esvaziar o titular ativo.
+		leaseTitularAtivo := false
+		if cursorExiste && titularAtivo != "" && titularVence != "" {
+			if tv, errT := time.Parse(time.RFC3339, titularVence); errT == nil && tv.After(s.relogio()) {
+				leaseTitularAtivo = true
+			}
+		}
+		if leaseTitularAtivo && podeMutarCursor && perm.PodeOperar && (req.Exclusivo || req.OferecerLote) {
+			if strings.TrimSpace(req.Titular) != titularAtivo {
+				return conflito("cursor_em_uso",
+					fmt.Sprintf("cursor do consumidor %q está sob titularidade ativa até %s", consumidor, titularVence),
+					"aguarde o fim do lote atual ou use outro identificador de consumidor")
 			}
 		}
 
@@ -1396,6 +1486,10 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 			if req.Exclusivo && strings.TrimSpace(req.Titular) != "" {
 				novoTitular = strings.TrimSpace(req.Titular)
 				novoVence = s.relogio().Add(LeaseTitularCursorPadrao).UTC().Format(time.RFC3339)
+			} else if leaseTitularAtivo && strings.TrimSpace(req.Titular) == titularAtivo {
+				// B2: preserva titularidade vigente quando o próprio titular relê o lote.
+				novoTitular = titularAtivo
+				novoVence = titularVence
 			}
 			if !cursorExiste {
 				_, err = tx.ExecContext(ctx, `INSERT INTO acompanhamento_cursor

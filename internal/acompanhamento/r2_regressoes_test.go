@@ -240,12 +240,50 @@ func TestRegressaoB5_ProdutorCicloNoDaemonReal(t *testing.T) {
 		estados: []acompanhamento.LeituraEstadoAgente{{Estado: "sumiu", PaneID: "w1:p9", SessaoID: "s1", ChamadasHerdr: 1}},
 	}
 	prod := &acompanhamento.Produtor{St: srv.Cliente, Herdr: herdr}
-	// Simula o laço do daemon chamando Produtor.Ciclo(ctx).
+	// 1. Sem PaneID/despacho/recursos, identidade é inferida: sumiu gera estado_desconhecido (nunca falso pane_sumido, B5).
 	if err := prod.Ciclo(ctx); err != nil {
-		t.Fatalf("Produtor.Ciclo: %v", err)
+		t.Fatalf("Produtor.Ciclo (inferido): %v", err)
 	}
-	// Confere que o evento pane_sumido chegou ao feed via API e que as métricas internas foram gravadas.
-	r, err := srv.Cliente.ConsultarAcompanhamento(ctx, &coord, central.PedidoConsultaAcompanhamento{Consumidor: "b5", OndaID: onda.ID})
+	rIndet, err := srv.Cliente.ConsultarAcompanhamento(ctx, &coord, central.PedidoConsultaAcompanhamento{Consumidor: "b5-indet", OndaID: onda.ID})
+	if err != nil {
+		t.Fatalf("ConsultarAcompanhamento indet: %v", err)
+	}
+	achouIndet := false
+	for _, ev := range rIndet.Eventos {
+		if ev.Tipo == central.TipoEventoPaneSumido {
+			t.Fatalf("B5: não deveria declarar pane_sumido quando identidade foi inferida sem pane/despacho/recursos: %+v", ev)
+		}
+		if ev.Tipo == central.TipoEventoEstadoDesconhecido {
+			achouIndet = true
+		}
+	}
+	if !achouIndet {
+		t.Fatalf("B5: esperava estado_desconhecido para agente inferido ausente: %+v", rIndet.Eventos)
+	}
+
+	// 2. Com PaneID confirmado na reserva, sumiu publica pane_sumido real no feed e alimenta métricas.
+	u2 := refs.US{Projeto: "orq", Ref: 150}
+	onda2, _ := srv.Cliente.CriarOnda(ctx, coord, central.NovaOnda{
+		Nome: "b5b", Titulo: "B5B", Ate: "mr-pronta", Ordem: "livre", US: []refs.US{u2},
+	})
+	res2, err := srv.Cliente.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+		OndaID: onda2.ID, US: &u2, Classe: central.ClasseExecutor, Papel: "implementacao",
+		Dono: coord.Nome, ChaveIdempotente: "b5-r2", TTLMS: (15 * time.Minute).Milliseconds(),
+	})
+	if err != nil {
+		t.Fatalf("ReservarCapacidade 2: %v", err)
+	}
+	paneConf := "w1:p9"
+	if _, err := srv.Cliente.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+		ID: res2.ID, Geracao: res2.Geracao, Dono: coord.Nome, PaneID: &paneConf, TTLMS: (15 * time.Minute).Milliseconds(),
+	}); err != nil {
+		t.Fatalf("RenovarReserva pane: %v", err)
+	}
+	herdr.estados = []acompanhamento.LeituraEstadoAgente{{Estado: "sumiu", PaneID: "w1:p9", SessaoID: "s1", ChamadasHerdr: 1}}
+	if err := prod.Ciclo(ctx); err != nil {
+		t.Fatalf("Produtor.Ciclo (confirmado): %v", err)
+	}
+	r, err := srv.Cliente.ConsultarAcompanhamento(ctx, &coord, central.PedidoConsultaAcompanhamento{Consumidor: "b5", OndaID: onda2.ID})
 	if err != nil {
 		t.Fatalf("ConsultarAcompanhamento: %v", err)
 	}
@@ -256,9 +294,9 @@ func TestRegressaoB5_ProdutorCicloNoDaemonReal(t *testing.T) {
 		}
 	}
 	if !achou {
-		t.Fatalf("B5: Produtor.Ciclo deveria ter publicado pane_sumido no feed: %+v", r.Eventos)
+		t.Fatalf("B5: Produtor.Ciclo deveria ter publicado pane_sumido no feed com pane confirmado: %+v", r.Eventos)
 	}
-	met, err := srv.Cliente.ConsultarMetricasAcompanhamento(ctx, central.FiltroMetricasAcompanhamento{OndaID: onda.ID})
+	met, err := srv.Cliente.ConsultarMetricasAcompanhamento(ctx, central.FiltroMetricasAcompanhamento{OndaID: onda2.ID})
 	if err != nil || met.ChamadasHerdr < 1 {
 		t.Fatalf("B5: métricas internas não alimentadas por Produtor.Ciclo: %+v err=%v", met, err)
 	}

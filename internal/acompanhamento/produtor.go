@@ -22,6 +22,7 @@ type AlvoObservacaoWorker struct {
 	ReservaGeracao int64
 	DespachoID     int64
 	Agente         string
+	AgenteInferido bool // true quando derivado por convenção sem despacho/recursos/pane confirmados (B5)
 	PaneEsperado   string
 	SessaoEsperada string
 	RelatorioPath  string
@@ -66,6 +67,7 @@ type Produtor struct {
 	Validador    ValidadorRelatorio
 	ClassifAgy   ClassificadorAgyPassivo
 	Config       ConfigProdutor
+	TrabalhoDir  string // raiz de trabalho (ORQ_TRABALHO_DIR) para resolver recursos.json e relatórios sem PacoteCaminho (B5)
 	Now          func() time.Time
 	PendAbertaUS func(ctx context.Context, ondaID int64, us refs.US) (bool, error)
 }
@@ -120,7 +122,8 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 			})
 			if err == nil && vr.Existe {
 				if vr.Valido {
-					tardia := st.EstadoObservado == central.ObsEstadoPosBackgroundGraca ||
+					tardia := st.EstadoObservado == central.ObsEstadoBackgroundAtivo ||
+						st.EstadoObservado == central.ObsEstadoPosBackgroundGraca ||
 						st.EstadoObservado == central.ObsEstadoParado ||
 						st.EstadoObservado == central.ObsEstadoOcioso
 					if tardia && st.AlertaSuperadoEm == nil {
@@ -141,6 +144,7 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 						ReservaID:      alvo.ReservaID,
 						ReservaGeracao: alvo.ReservaGeracao,
 						DespachoID:     alvo.DespachoID,
+						SessaoID:       alvo.SessaoEsperada,
 						Tipo:           central.TipoEventoRelatorioEntregue,
 						OcorridoEm:     agoraStr,
 						Evidencia: central.EvidenciaObservacaoLocal{
@@ -248,6 +252,30 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 
 		switch estAntes.Estado {
 		case "sumiu":
+			// B5: quando o nome do agente foi inferido sem despacho/recursos/pane confirmados
+			// e nunca foi observado ativo, não declarar pane_sumido; preservar estado_desconhecido.
+			if alvo.AgenteInferido && !ok {
+				st.EstadoObservado = central.ObsEstadoDesconhecido
+				_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
+					OndaID:         alvo.OndaID,
+					US:             &alvo.US,
+					Ciclo:          alvo.Ciclo,
+					Rodada:         alvo.Rodada,
+					Papel:          alvo.Papel,
+					ReservaID:      alvo.ReservaID,
+					ReservaGeracao: alvo.ReservaGeracao,
+					Tipo:           central.TipoEventoEstadoDesconhecido,
+					OcorridoEm:     agoraStr,
+					Evidencia: central.EvidenciaObservacaoLocal{
+						Fonte:        central.FonteHerdr,
+						EstadoAgente: "sumiu",
+						MotivoCodigo: "identidade_agente_indeterminada",
+						OcorrenciaID: fmt.Sprintf("indet-%d", alvo.ReservaID),
+					},
+					EstadoLocal: &st,
+				})
+				continue
+			}
 			st.EstadoObservado = central.ObsEstadoPaneSumido
 			_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
 				OndaID:         alvo.OndaID,

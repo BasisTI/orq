@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/limpeza"
 	"github.com/BasisTI/orq/internal/refs"
 )
 
@@ -153,11 +154,72 @@ func (p *Produtor) descobrirAlvosOnda(ctx context.Context, o central.Onda) ([]Al
 				alvo.RelatorioPath = filepath.Join(filepath.Dir(*desp.PacoteCaminho), "relatorio.md")
 			}
 		}
+		if alvo.Agente == "" && p.TrabalhoDir != "" {
+			// B5: consulta recursos.json da US para resolver nomes personalizados registrados.
+			if nomeRec := resolverAgenteEmRecursos(p.TrabalhoDir, u, papel); nomeRec != "" {
+				alvo.Agente = nomeRec
+			}
+		}
 		if alvo.Agente == "" {
-			// Fallback conservador de nome de agente quando não houve despacho_execucao da #148.
-			alvo.Agente = fmt.Sprintf("tg-%d_%s", r.Ref, papel)
+			// B5: usa a convenção real da #148 (executor/revisor/planejador), nunca o nome literal do papel.
+			alvo.Agente = agenteConvencionalPorPapel(r.Ref, papel)
+			if alvo.PaneEsperado == "" {
+				alvo.AgenteInferido = true
+			}
+		}
+		if alvo.RelatorioPath == "" && p.TrabalhoDir != "" {
+			// B5: fallback determinístico do caminho do relatório na pasta de trabalho quando não há PacoteCaminho.
+			alvo.RelatorioPath = caminhoRelatorioPadrao(p.TrabalhoDir, u, papel, alvo.Rodada)
 		}
 		alvos = append(alvos, alvo)
 	}
 	return alvos, nil
+}
+
+func sufixoAgentePorPapel(papel string) string {
+	switch strings.ToLower(strings.TrimSpace(papel)) {
+	case "revisao", "revisor":
+		return "revisor"
+	case "planejamento", "planejador":
+		return "planejador"
+	default:
+		return "executor"
+	}
+}
+
+func agenteConvencionalPorPapel(ref int, papel string) string {
+	return fmt.Sprintf("tg-%d_%s", ref, sufixoAgentePorPapel(papel))
+}
+
+func resolverAgenteEmRecursos(trabalhoDir string, u refs.US, papel string) string {
+	rz := limpeza.Raizes{Trabalho: trabalhoDir, Tmp: "/tmp/orq"}
+	rec, err := limpeza.LerRecursos(rz.Arquivo(u), u)
+	if err != nil || rec == nil || len(rec.Panes) == 0 {
+		return ""
+	}
+	suf := "_" + sufixoAgentePorPapel(papel)
+	for _, p := range rec.Panes {
+		if strings.HasSuffix(strings.ToLower(strings.TrimSpace(p)), suf) {
+			return strings.TrimSpace(p)
+		}
+	}
+	// Se houver apenas um pane registrado na US para esta tentativa, usa-o (nome personalizado).
+	if len(rec.Panes) == 1 {
+		return strings.TrimSpace(rec.Panes[0])
+	}
+	return ""
+}
+
+func caminhoRelatorioPadrao(trabalhoDir string, u refs.US, papel string, rodada int) string {
+	if rodada <= 0 {
+		rodada = 1
+	}
+	sub := "implementacao"
+	switch strings.ToLower(strings.TrimSpace(papel)) {
+	case "revisao", "revisor":
+		sub = "revisao"
+	case "planejamento", "planejador":
+		sub = "planejamento"
+	}
+	return filepath.Join(trabalhoDir, u.Projeto, refs.Exibir(u.Ref), sub, fmt.Sprintf("r%d", rodada), "relatorio.md")
 }

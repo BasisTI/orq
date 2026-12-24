@@ -262,6 +262,9 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 			d.ObservadorCI = &enriquecer.ObservadorCI{St: e.St, F: e.F, Log: func(format string, args ...any) { logw("ci: "+format, args...) }}
 			// B5: acopla o produtor passivo de acompanhamento ao daemon real.
 			prodAcomp := &acompanhamento.Produtor{St: e.St}
+			if rz, errRz := limpeza.RaizesDe(a.Env); errRz == nil {
+				prodAcomp.TrabalhoDir = rz.Trabalho
+			}
 			if scHerdr := a.Env("ORQ_HERDR_WORKERS_SCRIPT"); scHerdr != "" {
 				prodAcomp.Herdr = acompanhamento.AdaptadorHerdrScript{Script: scHerdr, HerdrBin: a.Env("ORQ_HERDR_BIN")}
 			}
