@@ -47,6 +47,80 @@ type cenarioEsperado148 struct {
 	DespachosPorPapel map[string]int
 }
 
+// refOperacaoMedicao148 identifica uma operação de despacho antes do transporte, de forma
+// independente do marco de telemetria, sem estado global e sem depender da ordem.
+// Na base nasce da reserva e geração; no consolidado nasce do despacho e chave idempotente.
+type refOperacaoMedicao148 struct {
+	Fluxo            string // "base" | "consolidado"
+	RefInterna       string // base: "reserva:<id>:g<ger>" ; consolidado: "despacho:<chave_idempotente>"
+	ChaveIdempotente string // consolidado: central.ChaveDespachoExecucao(...)
+	ReservaID        int64  // base: reserva.ID
+	ReservaGeracao   int64  // base: reserva.Geracao
+	OndaID           int64
+	US               string
+	Ciclo            int
+	Papel            string
+	Rodada           int
+	Tentativa        int
+}
+
+func (r refOperacaoMedicao148) valida() bool {
+	return (r.Fluxo == "base" || r.Fluxo == "consolidado") &&
+		strings.TrimSpace(r.RefInterna) != "" &&
+		r.OndaID > 0 && strings.TrimSpace(r.US) != "" &&
+		r.Ciclo >= 1 && strings.TrimSpace(r.Papel) != "" &&
+		r.Rodada >= 1 && r.Tentativa >= 1 &&
+		((r.Fluxo == "base" && r.ReservaID > 0 && r.ReservaGeracao >= 1) ||
+			(r.Fluxo == "consolidado" && strings.TrimSpace(r.ChaveIdempotente) != ""))
+}
+
+func novaRefOperacaoBase148(ondaID int64, u refs.US, ciclo, rodada int, papel string, tentativa int, reservaID, geracao int64) refOperacaoMedicao148 {
+	return refOperacaoMedicao148{
+		Fluxo:          "base",
+		RefInterna:     fmt.Sprintf("reserva:%d:g%d", reservaID, geracao),
+		ReservaID:      reservaID,
+		ReservaGeracao: geracao,
+		OndaID:         ondaID,
+		US:             u.Chave(),
+		Ciclo:          ciclo,
+		Papel:          papel,
+		Rodada:         rodada,
+		Tentativa:      tentativa,
+	}
+}
+
+func novaRefOperacaoConsolidada148(ondaID int64, u refs.US, ciclo, rodada int, papel string, tentativa int) refOperacaoMedicao148 {
+	chave := central.ChaveDespachoExecucao(ondaID, u.Projeto, u.Ref, ciclo, rodada, papel, tentativa)
+	return refOperacaoMedicao148{
+		Fluxo:            "consolidado",
+		RefInterna:       "despacho:" + chave,
+		ChaveIdempotente: chave,
+		OndaID:           ondaID,
+		US:               u.Chave(),
+		Ciclo:            ciclo,
+		Papel:            papel,
+		Rodada:           rodada,
+		Tentativa:        tentativa,
+	}
+}
+
+// entregaCreditada148 registra a identidade exata de cada operação efetivamente creditada
+// após correspondência única entre Store, recibo independente do transporte e marco.
+type entregaCreditada148 struct {
+	RefInterna string
+	Fluxo      string
+	OndaID     int64
+	US         string
+	Ciclo      int
+	Papel      string
+	Rodada     int
+	Tentativa  int
+	Agente     string
+	Pane       string
+	Sessao     string
+	ChaveMarco string
+}
+
 type ladoMedicao148 struct {
 	US                       string
 	Ciclo                    int
@@ -58,12 +132,22 @@ type ladoMedicao148 struct {
 	SHA                      string
 	FamiliaExecutor          string
 	FamiliaRevisor           string
-	DespachosObservados      int            // operações confirmadas (Store + transporte + marco com identidade exata)
-	EnviosRevisao            int            // entregas confirmadas ao revisor
-	DespachosPorPapel        map[string]int // entregas confirmadas por papel (marco casado com a operação/transporte)
-	EnviosTransporte         int            // total bruto de envios aceitos pelo transporte
-	EnviosTransportePorPapel map[string]int // envios aceitos pelo transporte por papel
-	EnviosNaoCasados         int            // entregas excedentes no transporte, operações sem marco ou sem transporte
+	DespachosObservados      int                   // operações confirmadas (Store + recibo independente + marco com identidade exata)
+	EnviosRevisao            int                   // entregas confirmadas ao revisor
+	DespachosPorPapel        map[string]int        // entregas confirmadas por papel
+	EntregasCreditadas       []entregaCreditada148 // referências exatas creditadas (além do total)
+	EnviosTransporte         int                   // total bruto de envios aceitos pelo transporte
+	EnviosTransportePorPapel map[string]int        // envios aceitos pelo transporte por papel
+	MarcosDespachoBrutos     int                   // total bruto de marcos de telemetria tipo=despacho
+	MarcosOrfaos             int                   // marcos sem operação+recibo correspondente
+	RecibosOrfaos            int                   // recibos sem operação compatível ou sem referência de operação
+	OperacoesSemMarco        int                   // operações com recibo aceito mas sem marco correspondente
+	OperacoesSemRecibo       int                   // operações confirmadas na Store sem recibo no transporte
+	Duplicidades             int                   // operações com múltiplos recibos ou múltiplos marcos
+	AtribuicoesAmbiguas      int                   // recibo ou marco compatível com mais de uma operação
+	OperacoesInvalidas       int                   // operação não conferida/não confirmada com recibo ou marco
+	EnviosNaoCasados         int                   // soma de todas as anomalias de casamento
+	MotivosInvalidacao       []string              // motivos detalhados preservados para diagnóstico
 	EvidenciaPresente        bool
 	InvalidosAceitos         int
 	TotalControlesInvalidos  int
@@ -101,9 +185,53 @@ func validarLadoContraCenario(esp cenarioEsperado148, l ladoMedicao148) error {
 	if soma != l.DespachosObservados || l.EnviosRevisao != l.DespachosPorPapel["revisao"] {
 		return fmt.Errorf("totais incoerentes (despachos=%d, por papel=%v, envios ao revisor=%d)", l.DespachosObservados, l.DespachosPorPapel, l.EnviosRevisao)
 	}
+	if l.MarcosOrfaos > 0 {
+		return fmt.Errorf("marco órfão sem entrega correspondente (marcos_orfaos=%d, marcos_brutos=%d, despachos=%d)",
+			l.MarcosOrfaos, l.MarcosDespachoBrutos, l.DespachosObservados)
+	}
+	if l.RecibosOrfaos > 0 {
+		return fmt.Errorf("recibo órfão ou com identidade/destino incompatível (recibos_orfaos=%d, transporte=%d, despachos=%d)",
+			l.RecibosOrfaos, l.EnviosTransporte, l.DespachosObservados)
+	}
+	if l.OperacoesSemMarco > 0 {
+		return fmt.Errorf("operação com envio no transporte sem marco correspondente (operacoes_sem_marco=%d, transporte=%d, despachos=%d)",
+			l.OperacoesSemMarco, l.EnviosTransporte, l.DespachosObservados)
+	}
+	if l.OperacoesSemRecibo > 0 {
+		return fmt.Errorf("operação confirmada na Store sem recibo no transporte (operacoes_sem_recibo=%d)", l.OperacoesSemRecibo)
+	}
+	if l.Duplicidades > 0 {
+		return fmt.Errorf("duplicidade de recibo ou marco na mesma operação (duplicidades=%d, transporte=%d, marcos=%d)",
+			l.Duplicidades, l.EnviosTransporte, l.MarcosDespachoBrutos)
+	}
+	if l.AtribuicoesAmbiguas > 0 {
+		return fmt.Errorf("atribuição ambígua entre operação, recibo e marco (ambiguas=%d)", l.AtribuicoesAmbiguas)
+	}
+	if l.OperacoesInvalidas > 0 {
+		return fmt.Errorf("operação não confirmada/conferida recebeu evidência de entrega (invalidas=%d)", l.OperacoesInvalidas)
+	}
 	if l.EnviosNaoCasados > 0 {
 		return fmt.Errorf("entregas confirmadas sem casamento exato com marco/operação (nao_casados=%d, transporte=%d, despachos=%d)",
 			l.EnviosNaoCasados, l.EnviosTransporte, l.DespachosObservados)
+	}
+	if len(l.EntregasCreditadas) > 0 {
+		if len(l.EntregasCreditadas) != l.DespachosObservados {
+			return fmt.Errorf("entregas creditadas (%d) divergem dos despachos observados (%d)", len(l.EntregasCreditadas), l.DespachosObservados)
+		}
+		for _, cr := range l.EntregasCreditadas {
+			if cr.US != esp.US || cr.Ciclo != esp.Ciclo || cr.Rodada < 1 || cr.Rodada > esp.Rodadas {
+				return fmt.Errorf("entrega creditada %q fora do cenário (us=%q/%q ciclo=%d/%d rodada=%d)",
+					cr.RefInterna, cr.US, esp.US, cr.Ciclo, esp.Ciclo, cr.Rodada)
+			}
+			if cr.Agente == "" || cr.Sessao == "" || papelDoAgente148(cr.Agente) != cr.Papel {
+				return fmt.Errorf("entrega creditada %q com destino inválido (agente=%q sessao=%q papel=%q)",
+					cr.RefInterna, cr.Agente, cr.Sessao, cr.Papel)
+			}
+			if agEsp := nomeAgenteEsperado148(esp.US, cr.Papel); agEsp != "" && cr.Agente != agEsp {
+				return fmt.Errorf("entrega creditada %q pertence a outro agente (%q != %q)",
+					cr.RefInterna, cr.Agente, agEsp)
+			}
+		}
 	}
 	if l.EnviosTransporte != l.DespachosObservados {
 		return fmt.Errorf("total do transporte (%d) diverge dos despachos casados (%d)", l.EnviosTransporte, l.DespachosObservados)
@@ -348,9 +476,11 @@ func (e *ensaio148) registrarConsumo(ctx context.Context, st *central.Store, coo
 // --- Transporte Herdr simulado (o mesmo nos dois fluxos) ---
 
 type envioTransporte148 struct {
-	Agente string
-	Sessao string
-	Em     time.Time
+	Operacao *refOperacaoMedicao148 // referência de operação passada na chamada (nil = recibo órfão)
+	Agente   string
+	Pane     string
+	Sessao   string
+	Em       time.Time
 }
 
 type transporte148 struct {
@@ -360,6 +490,22 @@ type transporte148 struct {
 	modelo   map[string]string
 	envios   []envioTransporte148
 	panes    int
+}
+
+// adaptadorTransporteOp148 passa a referência imutável de operação por chamada ao transporte de
+// teste, sem estado global, sem ler marcos e sem alterar o protocolo nem as chamadas do coordenador.
+type adaptadorTransporteOp148 struct {
+	*transporte148
+	op refOperacaoMedicao148
+}
+
+func (h *transporte148) paraOperacao(op refOperacaoMedicao148) *adaptadorTransporteOp148 {
+	return &adaptadorTransporteOp148{transporte148: h, op: op}
+}
+
+func (a *adaptadorTransporteOp148) EnviarPrompt(ctx context.Context, agente, texto, sessao string, timeoutMS int) (despacho.ResultadoPromptHerdr, error) {
+	opCopy := a.op
+	return a.transporte148.enviarComOperacao(ctx, &opCopy, agente, texto, sessao, timeoutMS)
 }
 
 func novoTransporte148(modelos map[string]string) *transporte148 {
@@ -439,7 +585,12 @@ func (h *transporte148) FilhosAgente(_ context.Context, agente string) (despacho
 }
 
 // EnviarPrompt confirma a entrega só para a sessão vigente do agente e registra o instante real.
-func (h *transporte148) EnviarPrompt(_ context.Context, agente, _, sessao string, _ int) (despacho.ResultadoPromptHerdr, error) {
+// Chamada direta sem adaptador por operação registra recibo sem referência de operação (recibo órfão).
+func (h *transporte148) EnviarPrompt(ctx context.Context, agente, texto, sessao string, timeoutMS int) (despacho.ResultadoPromptHerdr, error) {
+	return h.enviarComOperacao(ctx, nil, agente, texto, sessao, timeoutMS)
+}
+
+func (h *transporte148) enviarComOperacao(_ context.Context, op *refOperacaoMedicao148, agente, _, sessao string, _ int) (despacho.ResultadoPromptHerdr, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	e, ok := h.estado[agente]
@@ -451,7 +602,18 @@ func (h *transporte148) EnviarPrompt(_ context.Context, agente, _, sessao string
 	}
 	e.Estado, e.Sinal = "working", "working"
 	h.estado[agente] = e
-	h.envios = append(h.envios, envioTransporte148{Agente: agente, Sessao: sessao, Em: time.Now().UTC()})
+	var opReg *refOperacaoMedicao148
+	if op != nil {
+		cp := *op
+		opReg = &cp
+	}
+	h.envios = append(h.envios, envioTransporte148{
+		Operacao: opReg,
+		Agente:   agente,
+		Pane:     e.Pane,
+		Sessao:   sessao,
+		Em:       time.Now().UTC(),
+	})
 	return despacho.ResultadoPromptHerdr{Sinal: "entregue", Agente: agente, Estado: "working", Sessao: sessao}, nil
 }
 
@@ -496,12 +658,456 @@ func (s seletor148) Selecionar(context.Context, despacho.PedidoSeletor) (central
 	return s.c, nil, nil
 }
 
-// --- Extração idêntica para os dois lados ---
+// --- Extração independente e casamento exato por operação (S5 R8) ---
 
-// extrairLadoObservado lê exclusivamente fatos da Store: consumo registrado (chamadas, retorno e
-// duração medidos), marcos de telemetria do diário, contratos validados e despachos. Um despacho só
-// conta com o marco "despacho" (gravado após a confirmação do transporte) e, quando a Store tem
-// despacho_execucao daquele papel, com envio confirmado nele. Reservas nunca contam.
+type opStoreMedicao148 struct {
+	Fluxo            string // "base" | "consolidado"
+	RefInterna       string // base: "reserva:<id>:g<ger>" ; consolidado: "despacho:<chave_idempotente>"
+	RefReservaCurta  string // base: "reserva:<id>"
+	ChaveIdempotente string // consolidado
+	ReservaID        int64
+	ReservaGeracao   int64
+	OndaID           int64
+	US               string
+	Ciclo            int
+	Papel            string
+	Rodada           int
+	Tentativa        int
+	PaneEsperado     string
+	AgenteEsperado   string
+	SessaoEsperada   string
+	ConfirmadaStore  bool
+}
+
+type marcoDespachoMedicao148 struct {
+	EventoID   int64
+	US         string
+	Ciclo      int
+	Papel      string
+	Rodada     int
+	Tentativa  int
+	TemTent    bool
+	Chave      string
+	Referencia string
+	OrigemEm   *time.Time
+}
+
+type resultadoCasamentoMedicao148 struct {
+	DespachosObservados int
+	EnviosRevisao       int
+	DespachosPorPapel   map[string]int
+	EntregasCreditadas  []entregaCreditada148
+	PapelInicial        string
+	MarcosOrfaos        int
+	RecibosOrfaos       int
+	OperacoesSemMarco   int
+	OperacoesSemRecibo  int
+	Duplicidades        int
+	AtribuicoesAmbiguas int
+	OperacoesInvalidas  int
+	EnviosNaoCasados    int
+	MotivosInvalidacao  []string
+}
+
+func derefStr148(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+func nomeAgenteEsperado148(usKey, papel string) string {
+	i := strings.LastIndex(usKey, "/")
+	if i < 0 || i+1 >= len(usKey) {
+		return ""
+	}
+	refStr := usKey[i+1:]
+	switch papel {
+	case "implementacao":
+		return "tg-" + refStr + "_executor"
+	case "revisao":
+		return "tg-" + refStr + "_revisor"
+	default:
+		return ""
+	}
+}
+
+func reciboCasaOperacao148(rec envioTransporte148, op opStoreMedicao148) bool {
+	if rec.Operacao == nil || !rec.Operacao.valida() {
+		return false
+	}
+	r := *rec.Operacao
+	if r.Fluxo != op.Fluxo || r.RefInterna != op.RefInterna {
+		return false
+	}
+	if op.Fluxo == "consolidado" && r.ChaveIdempotente != op.ChaveIdempotente {
+		return false
+	}
+	if op.Fluxo == "base" && (r.ReservaID != op.ReservaID || r.ReservaGeracao != op.ReservaGeracao) {
+		return false
+	}
+	if r.OndaID != op.OndaID || r.US != op.US || r.Ciclo != op.Ciclo || r.Papel != op.Papel || r.Rodada != op.Rodada || r.Tentativa != op.Tentativa {
+		return false
+	}
+	if rec.Agente == "" || rec.Sessao == "" {
+		return false
+	}
+	if papelDoAgente148(rec.Agente) != op.Papel {
+		return false
+	}
+	if op.AgenteEsperado != "" && rec.Agente != op.AgenteEsperado {
+		return false
+	}
+	if op.PaneEsperado != "" && rec.Pane != op.PaneEsperado {
+		return false
+	}
+	if op.SessaoEsperada != "" && rec.Sessao != op.SessaoEsperada {
+		return false
+	}
+	return true
+}
+
+func marcoCasaOperacao148(mc marcoDespachoMedicao148, op opStoreMedicao148) bool {
+	if !mc.TemTent || mc.Papel == "" || mc.Rodada <= 0 || mc.US == "" {
+		return false
+	}
+	ciclo := mc.Ciclo
+	if ciclo == 0 {
+		ciclo = 1
+	}
+	if mc.US != op.US || ciclo != op.Ciclo || mc.Papel != op.Papel || mc.Rodada != op.Rodada || mc.Tentativa != op.Tentativa {
+		return false
+	}
+	if op.Fluxo == "consolidado" {
+		return mc.Chave == op.RefInterna
+	}
+	if mc.Referencia != "" {
+		return mc.Referencia == op.RefInterna || mc.Referencia == op.RefReservaCurta
+	}
+	return true
+}
+
+// casarRegistrosMedicao148 confere separadamente as operações da Store, os recibos independentes
+// do transporte e os marcos de telemetria, exigindo correspondência única e exata (incluindo
+// destino) sem depender da ordem dos slices recebidos.
+func casarRegistrosMedicao148(ops []opStoreMedicao148, recibos []envioTransporte148, marcos []marcoDespachoMedicao148) resultadoCasamentoMedicao148 {
+	out := resultadoCasamentoMedicao148{
+		DespachosPorPapel: map[string]int{},
+	}
+	addMotivo := func(m string) {
+		out.MotivosInvalidacao = append(out.MotivosInvalidacao, m)
+	}
+
+	recibosPorOp := make([][]envioTransporte148, len(ops))
+	for _, rec := range recibos {
+		var matches []int
+		for i, op := range ops {
+			if reciboCasaOperacao148(rec, op) {
+				matches = append(matches, i)
+			}
+		}
+		switch len(matches) {
+		case 0:
+			out.RecibosOrfaos++
+			ref := "<sem_operacao>"
+			if rec.Operacao != nil {
+				ref = rec.Operacao.RefInterna
+			}
+			addMotivo(fmt.Sprintf("recibo_orfao:%s:agente=%s", ref, rec.Agente))
+		case 1:
+			recibosPorOp[matches[0]] = append(recibosPorOp[matches[0]], rec)
+		default:
+			out.AtribuicoesAmbiguas++
+			addMotivo(fmt.Sprintf("recibo_ambiguo:agente=%s:matches=%d", rec.Agente, len(matches)))
+		}
+	}
+
+	marcosPorOp := make([][]marcoDespachoMedicao148, len(ops))
+	for _, mc := range marcos {
+		var matches []int
+		for i, op := range ops {
+			if marcoCasaOperacao148(mc, op) {
+				matches = append(matches, i)
+			}
+		}
+		switch len(matches) {
+		case 0:
+			out.MarcosOrfaos++
+			addMotivo(fmt.Sprintf("marco_orfao:%s", mc.Chave))
+		case 1:
+			marcosPorOp[matches[0]] = append(marcosPorOp[matches[0]], mc)
+		default:
+			out.AtribuicoesAmbiguas++
+			addMotivo(fmt.Sprintf("marco_ambiguo:%s:matches=%d", mc.Chave, len(matches)))
+		}
+	}
+
+	type creditadaComTempo struct {
+		entrega entregaCreditada148
+		recEm   time.Time
+		evID    int64
+	}
+	var creditadas []creditadaComTempo
+
+	for i, op := range ops {
+		recs := recibosPorOp[i]
+		mcs := marcosPorOp[i]
+		switch {
+		case len(recs) == 0 && len(mcs) == 0:
+			if op.Fluxo == "consolidado" && op.ConfirmadaStore {
+				out.OperacoesSemRecibo++
+				addMotivo(fmt.Sprintf("operacao_sem_recibo:%s", op.RefInterna))
+			}
+			// Operação abortada sem envio e sem marco não conta e não invalida.
+		case len(recs) > 1 || len(mcs) > 1:
+			out.Duplicidades++
+			addMotivo(fmt.Sprintf("duplicidade:%s:recibos=%d:marcos=%d", op.RefInterna, len(recs), len(mcs)))
+		case len(recs) == 0 && len(mcs) == 1:
+			out.MarcosOrfaos++
+			addMotivo(fmt.Sprintf("marco_sem_recibo:%s:%s", op.RefInterna, mcs[0].Chave))
+		case len(recs) == 1 && len(mcs) == 0:
+			out.OperacoesSemMarco++
+			addMotivo(fmt.Sprintf("recibo_sem_marco:%s", op.RefInterna))
+		default:
+			if !op.ConfirmadaStore {
+				out.OperacoesInvalidas++
+				addMotivo(fmt.Sprintf("operacao_nao_confirmada:%s", op.RefInterna))
+				continue
+			}
+			rec := recs[0]
+			mc := mcs[0]
+			ent := entregaCreditada148{
+				RefInterna: op.RefInterna,
+				Fluxo:      op.Fluxo,
+				OndaID:     op.OndaID,
+				US:         op.US,
+				Ciclo:      op.Ciclo,
+				Papel:      op.Papel,
+				Rodada:     op.Rodada,
+				Tentativa:  op.Tentativa,
+				Agente:     rec.Agente,
+				Pane:       rec.Pane,
+				Sessao:     rec.Sessao,
+				ChaveMarco: mc.Chave,
+			}
+			creditadas = append(creditadas, creditadaComTempo{entrega: ent, recEm: rec.Em, evID: mc.EventoID})
+			out.DespachosPorPapel[op.Papel]++
+			out.DespachosObservados++
+			if op.Papel == "revisao" {
+				out.EnviosRevisao++
+			}
+		}
+	}
+
+	// Papel inicial derivado de forma independente da ordem de coleta: pelo instante efetivo do recibo
+	// (desempate por ID do evento e referência interna).
+	if len(creditadas) > 0 {
+		primeiro := creditadas[0]
+		for _, c := range creditadas[1:] {
+			if c.recEm.Before(primeiro.recEm) ||
+				(c.recEm.Equal(primeiro.recEm) && c.evID < primeiro.evID) ||
+				(c.recEm.Equal(primeiro.recEm) && c.evID == primeiro.evID && c.entrega.RefInterna < primeiro.entrega.RefInterna) {
+				primeiro = c
+			}
+		}
+		out.PapelInicial = primeiro.entrega.Papel
+	}
+
+	out.EntregasCreditadas = make([]entregaCreditada148, 0, len(creditadas))
+	for _, c := range creditadas {
+		out.EntregasCreditadas = append(out.EntregasCreditadas, c.entrega)
+	}
+	sort.Slice(out.EntregasCreditadas, func(i, j int) bool {
+		a, b := out.EntregasCreditadas[i], out.EntregasCreditadas[j]
+		if a.US != b.US {
+			return a.US < b.US
+		}
+		if a.Ciclo != b.Ciclo {
+			return a.Ciclo < b.Ciclo
+		}
+		if a.Rodada != b.Rodada {
+			return a.Rodada < b.Rodada
+		}
+		if a.Papel != b.Papel {
+			return a.Papel < b.Papel
+		}
+		if a.Tentativa != b.Tentativa {
+			return a.Tentativa < b.Tentativa
+		}
+		return a.RefInterna < b.RefInterna
+	})
+	sort.Strings(out.MotivosInvalidacao)
+	out.EnviosNaoCasados = out.MarcosOrfaos + out.RecibosOrfaos + out.OperacoesSemMarco +
+		out.OperacoesSemRecibo + out.Duplicidades + out.AtribuicoesAmbiguas + out.OperacoesInvalidas
+	return out
+}
+
+func extrairOperacoesStore148(ondaID int64, desps []central.DespachoExecucao, reservas []central.Reserva, diario []central.Evento) []opStoreMedicao148 {
+	if len(desps) > 0 {
+		out := make([]opStoreMedicao148, 0, len(desps))
+		for _, d := range desps {
+			confirmada := (d.Estado == central.DespachoEnviado || d.Estado == central.DespachoConcluido) && d.EnviadoEm != nil && *d.EnviadoEm != ""
+			out = append(out, opStoreMedicao148{
+				Fluxo:            "consolidado",
+				RefInterna:       "despacho:" + d.ChaveIdempotente,
+				ChaveIdempotente: d.ChaveIdempotente,
+				OndaID:           d.OndaID,
+				US:               d.US,
+				Ciclo:            d.Ciclo,
+				Papel:            d.Papel,
+				Rodada:           d.Rodada,
+				Tentativa:        d.Tentativa,
+				PaneEsperado:     derefStr148(d.PaneID),
+				AgenteEsperado:   derefStr148(d.AgenteNome),
+				SessaoEsperada:   derefStr148(d.SessaoID),
+				ConfirmadaStore:  confirmada,
+			})
+		}
+		return out
+	}
+
+	// Fluxo fragmentado (base): deriva operações exclusivamente de reservas + despacho_validado +
+	// despacho_conferido/divergencia, SEM ler marcos de telemetria e independente da ordem do diário.
+	resPorID := map[int64]central.Reserva{}
+	for _, r := range reservas {
+		resPorID[r.ID] = r
+	}
+	evsOrdenados := append([]central.Evento(nil), diario...)
+	sort.Slice(evsOrdenados, func(i, j int) bool { return evsOrdenados[i].ID < evsOrdenados[j].ID })
+
+	type opBaseInfo struct {
+		resID     int64
+		geracao   int64
+		us        string
+		papel     string
+		rodada    int
+		conferida bool
+		pane      string
+	}
+	porRes := map[int64]*opBaseInfo{}
+	for _, ev := range evsOrdenados {
+		var m map[string]any
+		if len(ev.Detalhe) > 0 {
+			_ = json.Unmarshal(ev.Detalhe, &m)
+		}
+		switch ev.Tipo {
+		case "us.despacho_validado":
+			resID := int64DoJSON148(m["reserva_id"])
+			pap, _ := m["papel"].(string)
+			rod := intDoJSON148(m["rodada"])
+			if resID <= 0 || pap == "" || rod <= 0 {
+				continue
+			}
+			if _, ja := porRes[resID]; ja {
+				continue
+			}
+			r := resPorID[resID]
+			ger := r.Geracao
+			if ger <= 0 {
+				ger = int64DoJSON148(m["geracao"])
+			}
+			if ger <= 0 {
+				ger = 1
+			}
+			usKey := r.ChaveUS
+			if evUS := derefStr148(ev.US); evUS != "" {
+				usKey = evUS
+			}
+			porRes[resID] = &opBaseInfo{
+				resID:   resID,
+				geracao: ger,
+				us:      usKey,
+				papel:   pap,
+				rodada:  rod,
+				pane:    derefStr148(r.PaneID),
+			}
+		case "us.despacho_conferido":
+			resID := int64DoJSON148(m["reserva_id"])
+			div, _ := m["divergencia"].(bool)
+			if op, ok := porRes[resID]; ok {
+				op.conferida = !div
+			}
+		case "us.despacho_divergencia":
+			resID := int64DoJSON148(m["reserva_id"])
+			if op, ok := porRes[resID]; ok {
+				op.conferida = false
+			}
+		}
+	}
+
+	lista := make([]*opBaseInfo, 0, len(porRes))
+	for _, op := range porRes {
+		lista = append(lista, op)
+	}
+	sort.Slice(lista, func(i, j int) bool { return lista[i].resID < lista[j].resID })
+
+	tentPorGrupo := map[string]int{}
+	out := make([]opStoreMedicao148, 0, len(lista))
+	for _, op := range lista {
+		grupo := fmt.Sprintf("%s:c1:r%d:%s", op.us, op.rodada, op.papel)
+		tentPorGrupo[grupo]++
+		out = append(out, opStoreMedicao148{
+			Fluxo:           "base",
+			RefInterna:      fmt.Sprintf("reserva:%d:g%d", op.resID, op.geracao),
+			RefReservaCurta: fmt.Sprintf("reserva:%d", op.resID),
+			ReservaID:       op.resID,
+			ReservaGeracao:  op.geracao,
+			OndaID:          ondaID,
+			US:              op.us,
+			Ciclo:           1,
+			Papel:           op.papel,
+			Rodada:          op.rodada,
+			Tentativa:       tentPorGrupo[grupo],
+			PaneEsperado:    op.pane,
+			AgenteEsperado:  nomeAgenteEsperado148(op.us, op.papel),
+			ConfirmadaStore: op.conferida,
+		})
+	}
+	return out
+}
+
+func extrairMarcosDespacho148(diario []central.Evento) []marcoDespachoMedicao148 {
+	var out []marcoDespachoMedicao148
+	for _, ev := range diario {
+		if ev.Tipo != "us.telemetria" {
+			continue
+		}
+		var m map[string]any
+		if len(ev.Detalhe) > 0 {
+			_ = json.Unmarshal(ev.Detalhe, &m)
+		}
+		if tipoTel, _ := m["tipo"].(string); tipoTel != "despacho" {
+			continue
+		}
+		chave, _ := m["chave"].(string)
+		pap, _ := m["papel"].(string)
+		refEv, _ := m["referencia"].(string)
+		origemEm, _ := m["origem_em"].(string)
+		rod := intDoJSON148(m["rodada"])
+		cicloEv := intDoJSON148(m["ciclo"])
+		if cicloEv == 0 {
+			cicloEv = 1
+		}
+		tent, okTent := tentativaExplicitaDaChave148(chave)
+		usKey := derefStr148(ev.US)
+		out = append(out, marcoDespachoMedicao148{
+			EventoID:   ev.ID,
+			US:         usKey,
+			Ciclo:      cicloEv,
+			Papel:      pap,
+			Rodada:     rod,
+			Tentativa:  tent,
+			TemTent:    okTent,
+			Chave:      chave,
+			Referencia: refEv,
+			OrigemEm:   parseTS148(origemEm),
+		})
+	}
+	return out
+}
+
+// extrairLadoObservado lê exclusivamente fatos da Store e os recibos independentes do transporte.
+// Confere separadamente operações da Store, recibos e marcos sem inferência por ordem ou marco.
 func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, coord *central.Coordenador, ondaID int64, u refs.US, e *ensaio148) ladoMedicao148 {
 	t.Helper()
 	onda, err := st.VerOnda(ctx, ondaID)
@@ -529,7 +1135,6 @@ func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, 
 		chars = *rel.Resumo.CharsRespostaTotal
 	}
 
-	// Confirmações independentes do transporte (bruto, sem ocultar envios excedentes).
 	var enviosTransp []envioTransporte148
 	enviosTranspPorPapel := map[string]int{}
 	if e.transporte != nil {
@@ -540,9 +1145,13 @@ func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, 
 			}
 		}
 	}
-	desps, err := st.ConsultarDespachoExecucao(ctx, coord, central.FiltroDespachoExecucao{US: &u, Ciclo: 1})
+	desps, err := st.ConsultarDespachoExecucao(ctx, coord, central.FiltroDespachoExecucao{OndaID: ondaID})
 	if err != nil {
 		t.Fatalf("ConsultarDespachoExecucao: %v", err)
+	}
+	reservas, err := st.ListarReservas(ctx, central.FiltroReservas{OndaID: ondaID})
+	if err != nil {
+		t.Fatalf("ListarReservas: %v", err)
 	}
 	trans, err := st.ConsultarTransicaoExecucao(ctx, coord, central.FiltroTransicaoExecucao{US: &u, Ciclo: 1})
 	if err != nil {
@@ -564,172 +1173,11 @@ func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, 
 	}
 	sort.Slice(diario, func(i, j int) bool { return diario[i].ID < diario[j].ID })
 
-	// S5 (R7): relaciona cada entrega confirmada do transporte à identidade da operação na Store
-	// (chave/referência, papel, rodada e tentativa) nos dois fluxos, revelando excedentes e ausências.
-	type operacaoConfirmada148 struct {
-		ChaveOperacao string // candidato: "despacho:" + d.ChaveIdempotente; base: ""
-		Referencia    string // base: "reserva:<id>"
-		Papel         string
-		Rodada        int
-		Tentativa     int
-		Casada        bool
-	}
-	var opsConfirmadas []operacaoConfirmada148
-	usadoTransp := make([]bool, len(enviosTransp))
-	entregasSemTransporte := 0
-
-	if len(desps) > 0 {
-		// Fluxo consolidado: cada despacho_execucao enviado precisa de envio correspondente no
-		// transporte (mesmo agente e mesma sessão) e casa pelo identificador exato da operação.
-		sort.Slice(desps, func(i, j int) bool { return desps[i].ID < desps[j].ID })
-		for _, d := range desps {
-			if (d.Estado != central.DespachoEnviado && d.Estado != central.DespachoConcluido) || d.EnviadoEm == nil || *d.EnviadoEm == "" {
-				continue
-			}
-			achou := -1
-			for i, env := range enviosTransp {
-				if usadoTransp[i] {
-					continue
-				}
-				if papelDoAgente148(env.Agente) != d.Papel {
-					continue
-				}
-				if d.AgenteNome != nil && *d.AgenteNome != "" && env.Agente != *d.AgenteNome {
-					continue
-				}
-				if d.SessaoID != nil && *d.SessaoID != "" && env.Sessao != *d.SessaoID {
-					continue
-				}
-				achou = i
-				break
-			}
-			if achou < 0 {
-				entregasSemTransporte++
-				continue
-			}
-			usadoTransp[achou] = true
-			opsConfirmadas = append(opsConfirmadas, operacaoConfirmada148{
-				ChaveOperacao: "despacho:" + d.ChaveIdempotente,
-				Papel:         d.Papel,
-				Rodada:        d.Rodada,
-				Tentativa:     d.Tentativa,
-			})
-		}
-	} else {
-		// Fluxo fragmentado (base): deriva as operações validadas e conferidas do diário da Store
-		// por (reserva_id, papel, rodada, tentativa) e casa cada uma 1-para-1 com o transporte.
-		type opBase148 struct {
-			ReservaID int64
-			EvID      int64
-			Papel     string
-			Rodada    int
-			Tentativa int
-			Conferida bool
-			Abortada  bool
-		}
-		var opsBase []*opBase148
-		opPorReserva := map[int64]*opBase148{}
-		tentPorPapelRod := map[string]int{}
-		marcosDespachoVistos := map[string]int{}
-		for _, ev := range diario {
-			var m map[string]any
-			if len(ev.Detalhe) > 0 {
-				_ = json.Unmarshal(ev.Detalhe, &m)
-			}
-			switch ev.Tipo {
-			case "us.despacho_validado":
-				resID := int64DoJSON148(m["reserva_id"])
-				pap, _ := m["papel"].(string)
-				rod := intDoJSON148(m["rodada"])
-				if resID <= 0 || pap == "" || rod <= 0 {
-					continue
-				}
-				if _, ja := opPorReserva[resID]; ja {
-					continue
-				}
-				k := fmt.Sprintf("%s:r%d", pap, rod)
-				// Se houve operação anterior para o mesmo (papel, rodada) já liberada sem marco
-				// de despacho antes de abrir esta nova reserva, ela foi abortada sem envio.
-				for _, ant := range opsBase {
-					if ant.Papel == pap && ant.Rodada == rod && !ant.Abortada {
-						if marcosDespachoVistos[fmt.Sprintf("%s:r%d:t%d", pap, rod, ant.Tentativa)] == 0 && ant.Conferida {
-							// Só marca abortada se já foi liberada antes desta nova operação.
-							if liberadaAntesDe148(diario, ant.ReservaID, ev.ID) {
-								ant.Abortada = true
-							}
-						}
-					}
-				}
-				tentPorPapelRod[k]++
-				op := &opBase148{
-					ReservaID: resID,
-					EvID:      ev.ID,
-					Papel:     pap,
-					Rodada:    rod,
-					Tentativa: tentPorPapelRod[k],
-				}
-				opsBase = append(opsBase, op)
-				opPorReserva[resID] = op
-			case "us.despacho_conferido":
-				resID := int64DoJSON148(m["reserva_id"])
-				div, _ := m["divergencia"].(bool)
-				if op, ok := opPorReserva[resID]; ok {
-					op.Conferida = !div
-				}
-			case "us.despacho_divergencia":
-				resID := int64DoJSON148(m["reserva_id"])
-				if op, ok := opPorReserva[resID]; ok {
-					op.Conferida = false
-				}
-			case "us.telemetria":
-				if tipoTel, _ := m["tipo"].(string); tipoTel == "despacho" {
-					pap, _ := m["papel"].(string)
-					rod := intDoJSON148(m["rodada"])
-					if tent, okT := tentativaExplicitaDaChave148(m["chave"]); okT && pap != "" && rod > 0 {
-						marcosDespachoVistos[fmt.Sprintf("%s:r%d:t%d", pap, rod, tent)]++
-					}
-				}
-			}
-		}
-		for _, op := range opsBase {
-			if !op.Conferida || op.Abortada {
-				continue
-			}
-			achou := -1
-			for i, env := range enviosTransp {
-				if usadoTransp[i] {
-					continue
-				}
-				if papelDoAgente148(env.Agente) != op.Papel {
-					continue
-				}
-				achou = i
-				break
-			}
-			if achou < 0 {
-				continue
-			}
-			usadoTransp[achou] = true
-			opsConfirmadas = append(opsConfirmadas, operacaoConfirmada148{
-				Referencia: fmt.Sprintf("reserva:%d", op.ReservaID),
-				Papel:      op.Papel,
-				Rodada:     op.Rodada,
-				Tentativa:  op.Tentativa,
-			})
-		}
-	}
-
-	enviosExcedentes := 0
-	for _, usado := range usadoTransp {
-		if !usado {
-			enviosExcedentes++
-		}
-	}
+	opsStore := extrairOperacoesStore148(ondaID, desps, reservas, diario)
+	marcosDespacho := extrairMarcosDespacho148(diario)
+	cas := casarRegistrosMedicao148(opsStore, enviosTransp, marcosDespacho)
 
 	familiaPorPapel := map[string]string{}
-	var papelIni string
-	despachosObs, enviosRev := 0, 0
-	contadosPorPapel := map[string]int{}
 	var dispEm, revIniEm *time.Time
 	for _, ev := range diario {
 		var m map[string]any
@@ -756,52 +1204,12 @@ func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, 
 		case "us.telemetria":
 			tipoTel, _ := m["tipo"].(string)
 			origemEm, _ := m["origem_em"].(string)
-			pap, _ := m["papel"].(string)
-			chave, _ := m["chave"].(string)
 			rod := intDoJSON148(m["rodada"])
 			cicloEv := intDoJSON148(m["ciclo"])
-			refEv, _ := m["referencia"].(string)
 			if cicloEv != 0 && cicloEv != 1 {
 				continue
 			}
 			switch tipoTel {
-			case "despacho":
-				tent, okTent := tentativaExplicitaDaChave148(chave)
-				if pap == "" || rod <= 0 || !okTent {
-					continue
-				}
-				// S5 (R7): casa 1-para-1 pela identidade da operação (chave no consolidado;
-				// papel + rodada + tentativa + referência quando presente na base).
-				casou := -1
-				for i := range opsConfirmadas {
-					op := &opsConfirmadas[i]
-					if op.Casada {
-						continue
-					}
-					if op.Papel != pap || op.Rodada != rod || op.Tentativa != tent {
-						continue
-					}
-					if op.ChaveOperacao != "" && op.ChaveOperacao != chave {
-						continue
-					}
-					if op.ChaveOperacao == "" && refEv != "" && op.Referencia != "" && refEv != op.Referencia {
-						continue
-					}
-					casou = i
-					break
-				}
-				if casou < 0 {
-					continue
-				}
-				opsConfirmadas[casou].Casada = true
-				contadosPorPapel[pap]++
-				despachosObs++
-				if papelIni == "" {
-					papelIni = pap
-				}
-				if pap == "revisao" {
-					enviosRev++
-				}
 			case "relatorio_disponivel":
 				if dispEm == nil && (rod == 0 || rod == 1) {
 					dispEm = parseTS148(origemEm)
@@ -813,19 +1221,12 @@ func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, 
 			}
 		}
 	}
-	opsSemMarco := 0
-	for _, op := range opsConfirmadas {
-		if !op.Casada {
-			opsSemMarco++
-		}
-	}
-	enviosNaoCasados := enviosExcedentes + opsSemMarco + entregasSemTransporte
 
 	famExec, famRev := "", ""
-	if contadosPorPapel["implementacao"] > 0 {
+	if cas.DespachosPorPapel["implementacao"] > 0 {
 		famExec = familiaPorPapel["implementacao"]
 	}
-	if contadosPorPapel["revisao"] > 0 {
+	if cas.DespachosPorPapel["revisao"] > 0 {
 		famRev = familiaPorPapel["revisao"]
 	}
 	revElegiveis := 0
@@ -833,13 +1234,13 @@ func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, 
 		revElegiveis = 1
 	}
 	revIndep := 0
-	if dispEm != nil && revIniEm != nil && !revIniEm.Before(*dispEm) && enviosRev > 0 && famExec != "" && famRev != "" && famExec != famRev {
+	if cas.EnviosNaoCasados == 0 && dispEm != nil && revIniEm != nil && !revIniEm.Before(*dispEm) && cas.EnviosRevisao > 0 && famExec != "" && famRev != "" && famExec != famRev {
 		revIndep = 1
 	}
 	return ladoMedicao148{
 		US:                       usObs,
 		Ciclo:                    1,
-		PapelInicial:             papelIni,
+		PapelInicial:             cas.PapelInicial,
 		Fases:                    fasesObs,
 		Rodadas:                  1,
 		AutorizacaoAte:           onda.AutorizacaoAte,
@@ -847,12 +1248,22 @@ func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, 
 		SHA:                      shaObs,
 		FamiliaExecutor:          famExec,
 		FamiliaRevisor:           famRev,
-		DespachosObservados:      despachosObs,
-		EnviosRevisao:            enviosRev,
-		DespachosPorPapel:        contadosPorPapel,
+		DespachosObservados:      cas.DespachosObservados,
+		EnviosRevisao:            cas.EnviosRevisao,
+		DespachosPorPapel:        cas.DespachosPorPapel,
+		EntregasCreditadas:       cas.EntregasCreditadas,
 		EnviosTransporte:         len(enviosTransp),
 		EnviosTransportePorPapel: enviosTranspPorPapel,
-		EnviosNaoCasados:         enviosNaoCasados,
+		MarcosDespachoBrutos:     len(marcosDespacho),
+		MarcosOrfaos:             cas.MarcosOrfaos,
+		RecibosOrfaos:            cas.RecibosOrfaos,
+		OperacoesSemMarco:        cas.OperacoesSemMarco,
+		OperacoesSemRecibo:       cas.OperacoesSemRecibo,
+		Duplicidades:             cas.Duplicidades,
+		AtribuicoesAmbiguas:      cas.AtribuicoesAmbiguas,
+		OperacoesInvalidas:       cas.OperacoesInvalidas,
+		EnviosNaoCasados:         cas.EnviosNaoCasados,
+		MotivosInvalidacao:       cas.MotivosInvalidacao,
 		EvidenciaPresente:        rel.Resumo.InvocacoesCoordenador > 0 && chars > 0,
 		TotalControlesInvalidos:  len(e.controles),
 		InvalidosAceitos:         len(e.aceitos),
@@ -1039,19 +1450,19 @@ func executarFluxoBase148(t *testing.T, ctx context.Context, u refs.US, op opcoe
 		return v
 	}
 	papel := func(p string) *string { return &p }
-	refReserva := func(id int64) *string {
+	refReserva := func(id, ger int64) *string {
 		if id <= 0 {
 			return nil
 		}
-		s := fmt.Sprintf("reserva:%d", id)
+		s := fmt.Sprintf("reserva:%d:g%d", id, ger)
 		return &s
 	}
-	enviar := func(fase, agente, pap string, resID int64) {
+	enviar := func(fase, agente, pap string, resID, resGer int64) {
 		if op.marcosSemTransporte {
 			em := time.Now().UTC().Format(time.RFC3339Nano)
 			exigir(e.chamar(fase, "telemetria despacho "+pap, func() (any, error) {
 				return st.RegistrarTelemetria(ctx, &coord, u, central.NovoEventoTelemetria{
-					Tipo: "despacho", Chave: "base-despacho-" + pap + ":t1", OrigemEm: &em, Rodada: &rod1, Papel: papel(pap), Referencia: refReserva(resID),
+					Tipo: "despacho", Chave: "base-despacho-" + pap + ":t1", OrigemEm: &em, Rodada: &rod1, Papel: papel(pap), Referencia: refReserva(resID, resGer),
 				})
 			}))
 			if pap == "revisao" {
@@ -1063,9 +1474,11 @@ func executarFluxoBase148(t *testing.T, ctx context.Context, u refs.US, op opcoe
 			}
 			return
 		}
-		est := exigir(e.chamar(fase, "herdr estado "+agente, func() (any, error) { return h.EstadoAgente(ctx, agente) })).(despacho.EstadoAgenteHerdr)
+		refOp := novaRefOperacaoBase148(onda.ID, u, 1, rod1, pap, 1, resID, resGer)
+		hOp := h.paraOperacao(refOp)
+		est := exigir(e.chamar(fase, "herdr estado "+agente, func() (any, error) { return hOp.EstadoAgente(ctx, agente) })).(despacho.EstadoAgenteHerdr)
 		pr := exigir(e.chamar(fase, "herdr prompt "+agente, func() (any, error) {
-			return h.EnviarPrompt(ctx, agente, "prompt", est.Sessao, 60000)
+			return hOp.EnviarPrompt(ctx, agente, "prompt", est.Sessao, 60000)
 		})).(despacho.ResultadoPromptHerdr)
 		if pr.Sinal != "entregue" {
 			return
@@ -1073,7 +1486,7 @@ func executarFluxoBase148(t *testing.T, ctx context.Context, u refs.US, op opcoe
 		em := time.Now().UTC().Format(time.RFC3339Nano)
 		exigir(e.chamar(fase, "telemetria despacho "+pap, func() (any, error) {
 			return st.RegistrarTelemetria(ctx, &coord, u, central.NovoEventoTelemetria{
-				Tipo: "despacho", Chave: "base-despacho-" + pap + ":t1", OrigemEm: &em, Rodada: &rod1, Papel: papel(pap), Referencia: refReserva(resID),
+				Tipo: "despacho", Chave: "base-despacho-" + pap + ":t1", OrigemEm: &em, Rodada: &rod1, Papel: papel(pap), Referencia: refReserva(resID, resGer),
 			})
 		}))
 		if pap == "revisao" && !op.semInicioRevisao {
@@ -1111,7 +1524,7 @@ func executarFluxoBase148(t *testing.T, ctx context.Context, u refs.US, op opcoe
 				PaneID: "wA:p9R", Harness: "agy", Modelo: modExec148, Esforco: "medium", Familia: "gemini",
 			})
 		}))
-		enviar("despacho", "tg-148_executor", "implementacao", resExec.ID)
+		enviar("despacho", "tg-148_executor", "implementacao", resExec.ID, resExec.Geracao)
 	}
 	exigir(e.chamar("despacho", "status exec", func() (any, error) {
 		us, _, err := st.AtualizarStatus(ctx, &coord, u, central.MudancaStatus{Status: "exec"})
@@ -1180,7 +1593,7 @@ func executarFluxoBase148(t *testing.T, ctx context.Context, u refs.US, op opcoe
 				PaneID: "wA:p9T", Harness: "agy", Modelo: modRev148, Esforco: "medium", Familia: "gpt",
 			})
 		}))
-		enviar("revisao", "tg-148_revisor", "revisao", resRev.ID)
+		enviar("revisao", "tg-148_revisor", "revisao", resRev.ID, resRev.Geracao)
 	}
 	e.registrarConsumo(ctx, st, &coord, onda.ID, u)
 	return f
@@ -1225,7 +1638,8 @@ func executarFluxoCandidato148(t *testing.T, ctx context.Context, u refs.US, op 
 		e.registrarConsumoSeHouver(ctx, st, &coord, onda.ID, u)
 		return f
 	}
-	ad := despacho.Adaptadores{Herdr: h}
+	refExec := novaRefOperacaoConsolidada148(onda.ID, u, 1, 1, "implementacao", 1)
+	ad := despacho.Adaptadores{Herdr: h.paraOperacao(refExec)}
 	v, err := e.chamar("despacho", "orq despacho executar", func() (any, error) {
 		return despacho.ExecutarDespacho(ctx, st, &coord, ad, despacho.OpcoesExecutar{
 			US: u, OndaID: onda.ID, OndaNome: "eficiencia-148", Rodada: 1, Papel: "implementacao", Tentativa: 1,
@@ -1243,8 +1657,9 @@ func executarFluxoCandidato148(t *testing.T, ctx context.Context, u refs.US, op 
 	}
 	h.concluir("tg-148_executor")
 	disp := time.Now().UTC().Format(time.RFC3339Nano)
+	refRev := novaRefOperacaoConsolidada148(onda.ID, u, 1, 1, "revisao", 1)
 	adTr := despacho.Adaptadores{
-		Herdr: h,
+		Herdr: h.paraOperacao(refRev),
 		Validador: validador148{rel: despacho.RelatorioValidado{
 			Valido: true, HashSHA256: "hash-rel-148", Rodada: 1, PRURL: prMedicao148, SHA: shaMedicao148,
 			VersaoEntrega: 1, Veredito: "entregue", ObservadoEm: disp,
@@ -1460,26 +1875,27 @@ func TestMedicao148C5CenarioEquivalenteEControlesNegativos(t *testing.T) {
 		t.Fatalf("S5: alteração simétrica das entregas aceita: %+v", r)
 	}
 
-	// Marco extra no fluxo fragmentado, sem novo envio pelo transporte: continua 2 despachos.
+	// Marco órfão no fluxo fragmentado, sem envio correspondente pelo transporte: preserva o total
+	// bruto de entregas válidas (2), registra marco órfão e invalida a comparação sem cobertura/reduções (S5 R8).
 	rodX, papX := 1, "revisao"
 	emX := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := fb.st.RegistrarTelemetria(ctx, &fb.coord, u, central.NovoEventoTelemetria{Tipo: "despacho", Chave: "marco-extra", OrigemEm: &emX, Rodada: &rodX, Papel: &papX}); err != nil {
 		t.Fatalf("marco extra: %v", err)
 	}
 	ladoBExtra := extrairLadoObservado(t, ctx, fb.st, &fb.coord, fb.onda.ID, u, fb.ensaio)
-	if fb.transp.totalEnvios() != 2 || ladoBExtra.DespachosObservados != 2 || ladoBExtra.EnviosRevisao != 1 {
-		t.Fatalf("S5: marco extra sem transporte contado: %+v (transporte=%d)", ladoBExtra, fb.transp.totalEnvios())
+	if fb.transp.totalEnvios() != 2 || ladoBExtra.DespachosObservados != 2 || ladoBExtra.EnviosRevisao != 1 || ladoBExtra.MarcosOrfaos != 1 {
+		t.Fatalf("S5: marco órfão deveria preservar 2 válidas e sinalizar 1 marco órfão: %+v (transporte=%d)", ladoBExtra, fb.transp.totalEnvios())
 	}
-	// Marco de segunda tentativa sem envio: também não conta.
+	if r := compararMedicao148(esp, ladoBExtra, ladoC); r.Status != "inconclusiva" || r.CoberturaRevisaoPct != 0 || r.ReducaoChamadasPct != nil || r.ReducaoCharsPct != nil {
+		t.Fatalf("S5: marco órfão deve invalidar comparação sem cobertura/reduções, veio %+v", r)
+	}
+	// Marco de segunda tentativa sem envio: também não conta como entrega e soma aos marcos órfãos.
 	emY := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := fb.st.RegistrarTelemetria(ctx, &fb.coord, u, central.NovoEventoTelemetria{Tipo: "despacho", Chave: "marco-extra:t2", OrigemEm: &emY, Rodada: &rodX, Papel: &papX}); err != nil {
 		t.Fatalf("marco t2: %v", err)
 	}
-	if l := extrairLadoObservado(t, ctx, fb.st, &fb.coord, fb.onda.ID, u, fb.ensaio); l.DespachosObservados != 2 || l.EnviosRevisao != 1 {
-		t.Fatalf("S5: marco de tentativa sem envio contado: %+v", l)
-	}
-	if r := compararMedicao148(esp, ladoBExtra, ladoC); r.Status != "ok" {
-		t.Fatalf("S5: controle válido após marco extra deveria seguir ok: %+v", r)
+	if l := extrairLadoObservado(t, ctx, fb.st, &fb.coord, fb.onda.ID, u, fb.ensaio); l.DespachosObservados != 2 || l.EnviosRevisao != 1 || l.MarcosOrfaos != 2 {
+		t.Fatalf("S5: marco de tentativa sem envio contado ou não sinalizado como órfão: %+v", l)
 	}
 
 	// Eventos avulsos (marcos sem estado nem prompt): zero despachos, sem cobertura nem reduções.
@@ -1605,7 +2021,8 @@ func TestMedicao148R7CasamentoIdentidadeOperacao(t *testing.T) {
 		h := novoTransporte148(map[string]string{"tg-148_executor": modExec148, "tg-148_revisor": modRev148})
 		e.transporte = h
 		f := fluxo148{st: st, coord: coord, onda: onda, ensaio: e, transp: h}
-		ad := despacho.Adaptadores{Herdr: h}
+		refExecT2 := novaRefOperacaoConsolidada148(onda.ID, u, 1, 1, "implementacao", 2)
+		ad := despacho.Adaptadores{Herdr: h.paraOperacao(refExecT2)}
 		var stAlvo any = st
 		if suprimirMarcoExec {
 			stAlvo = &storeSemMarcoDespachoR7{Store: st, suprimirPapel: "implementacao"}
@@ -1642,8 +2059,9 @@ func TestMedicao148R7CasamentoIdentidadeOperacao(t *testing.T) {
 			}
 		}
 		disp := time.Now().UTC().Format(time.RFC3339Nano)
+		refRevT2 := novaRefOperacaoConsolidada148(onda.ID, u, 1, 1, "revisao", 1)
 		adTr := despacho.Adaptadores{
-			Herdr: h,
+			Herdr: h.paraOperacao(refRevT2),
 			Validador: validador148{rel: despacho.RelatorioValidado{
 				Valido: true, HashSHA256: "hash-rel-148-t2", Rodada: 1, PRURL: prMedicao148, SHA: shaMedicao148,
 				VersaoEntrega: 1, Veredito: "entregue", ObservadoEm: disp,
@@ -1683,19 +2101,25 @@ func TestMedicao148R7CasamentoIdentidadeOperacao(t *testing.T) {
 		return f
 	}
 
-	for _, avulso := range []bool{false, true} {
-		fcT2 := executarCandT2(false, avulso)
-		lT2 := extrairLadoObservado(t, ctx, fcT2.st, &fcT2.coord, fcT2.onda.ID, u, fcT2.ensaio)
-		r := compararMedicao148(esp, ladoBNormal, lT2)
-		if lT2.DespachosObservados != 2 || lT2.DespachosPorPapel["implementacao"] != 1 || lT2.DespachosPorPapel["revisao"] != 1 || lT2.EnviosNaoCasados != 0 || r.Status != "ok" || r.CoberturaRevisaoPct != 100 {
-			t.Fatalf("cand t2 (avulso=%v): esperava 2 despachos casados e ok, veio lado=%+v comp=%+v", avulso, lT2, r)
-		}
+	// Sem marco órfão: t2 é creditada exatamente e a comparação é válida.
+	fcT2 := executarCandT2(false, false)
+	lT2 := extrairLadoObservado(t, ctx, fcT2.st, &fcT2.coord, fcT2.onda.ID, u, fcT2.ensaio)
+	r := compararMedicao148(esp, ladoBNormal, lT2)
+	if lT2.DespachosObservados != 2 || lT2.DespachosPorPapel["implementacao"] != 1 || lT2.DespachosPorPapel["revisao"] != 1 || lT2.EnviosNaoCasados != 0 || r.Status != "ok" || r.CoberturaRevisaoPct != 100 {
+		t.Fatalf("cand t2 sem avulso: esperava 2 despachos casados e ok, veio lado=%+v comp=%+v", lT2, r)
 	}
+	// Com marco órfão avulso:t1 (sem entrega t1): S5 (R8) exige invalidar a comparação sem cobertura/reduções!
+	fcT2Av := executarCandT2(false, true)
+	lT2Av := extrairLadoObservado(t, ctx, fcT2Av.st, &fcT2Av.coord, fcT2Av.onda.ID, u, fcT2Av.ensaio)
+	if lT2Av.DespachosObservados != 2 || lT2Av.MarcosOrfaos != 1 {
+		t.Fatalf("cand t2 com marco órfão avulso:t1: esperava 2 válidas e 1 marco órfão, veio %+v", lT2Av)
+	}
+	exigirInconclusivaSemMetricas("cand_t2_com_marco_orfao_t1", compararMedicao148(esp, ladoBNormal, lT2Av))
 
 	// 2. Candidato t2 SEM marco de t2, mas COM marco avulso t1: o marco avulso t1 NÃO substitui t2!
 	fcSemMarcoT2 := executarCandT2(true, true)
 	lSemMarcoT2 := extrairLadoObservado(t, ctx, fcSemMarcoT2.st, &fcSemMarcoT2.coord, fcSemMarcoT2.onda.ID, u, fcSemMarcoT2.ensaio)
-	if lSemMarcoT2.DespachosPorPapel["implementacao"] != 0 || lSemMarcoT2.EnviosNaoCasados != 1 {
+	if lSemMarcoT2.DespachosPorPapel["implementacao"] != 0 || lSemMarcoT2.MarcosOrfaos != 1 || lSemMarcoT2.OperacoesSemMarco != 1 {
 		t.Fatalf("marco avulso t1 substituiu entrega t2 no candidato: %+v", lSemMarcoT2)
 	}
 	exigirInconclusivaSemMetricas("cand_t2_sem_marco_com_avulso_t1", compararMedicao148(esp, ladoBNormal, lSemMarcoT2))
@@ -1753,14 +2177,15 @@ func TestMedicao148R7CasamentoIdentidadeOperacao(t *testing.T) {
 			t.Fatal(err)
 		}
 		estExec, _ := h.EstadoAgente(ctx, "tg-148_executor")
+		hExec := h.paraOperacao(novaRefOperacaoBase148(onda.ID, u, 1, 1, "implementacao", 2, res2.ID, res2.Geracao))
 		if _, err := e.chamar("despacho", "prompt executor t2", func() (any, error) {
-			return h.EnviarPrompt(ctx, "tg-148_executor", "prompt t2", estExec.Sessao, 60000)
+			return hExec.EnviarPrompt(ctx, "tg-148_executor", "prompt t2", estExec.Sessao, 60000)
 		}); err != nil {
 			t.Fatal(err)
 		}
 		if chaveMarcoExec != "" {
 			em := time.Now().UTC().Format(time.RFC3339Nano)
-			ref2 := fmt.Sprintf("reserva:%d", res2.ID)
+			ref2 := fmt.Sprintf("reserva:%d:g%d", res2.ID, res2.Geracao)
 			if _, err := e.chamar("despacho", "telemetria despacho exec", func() (any, error) {
 				return st.RegistrarTelemetria(ctx, &coord, u, central.NovoEventoTelemetria{
 					Tipo: "despacho", Chave: chaveMarcoExec, OrigemEm: &em, Rodada: &rodMarcoExec, Papel: papel("implementacao"), Referencia: &ref2,
@@ -1785,7 +2210,10 @@ func TestMedicao148R7CasamentoIdentidadeOperacao(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{ID: res2.ID, Dono: coord.Nome, Geracao: res2.Geracao}); err != nil {
+		if _, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
+			ID: res2.ID, Dono: coord.Nome, Geracao: res2.Geracao,
+			PaneVerificado: &central.PaneVerificado{PaneID: "wA:p9R", Status: "done", VerificadoEm: time.Now().UTC().Format(time.RFC3339Nano)},
+		}); err != nil {
 			t.Fatal(err)
 		}
 		resRev := exigirReserva148(t, e, "revisao", "reserva revisor", func() (any, error) {
@@ -1805,13 +2233,14 @@ func TestMedicao148R7CasamentoIdentidadeOperacao(t *testing.T) {
 			t.Fatal(err)
 		}
 		estRev, _ := h.EstadoAgente(ctx, "tg-148_revisor")
+		hRev := h.paraOperacao(novaRefOperacaoBase148(onda.ID, u, 1, 1, "revisao", 1, resRev.ID, resRev.Geracao))
 		if _, err := e.chamar("revisao", "prompt revisor", func() (any, error) {
-			return h.EnviarPrompt(ctx, "tg-148_revisor", "prompt rev", estRev.Sessao, 60000)
+			return hRev.EnviarPrompt(ctx, "tg-148_revisor", "prompt rev", estRev.Sessao, 60000)
 		}); err != nil {
 			t.Fatal(err)
 		}
 		emRev := time.Now().UTC().Format(time.RFC3339Nano)
-		refRev := fmt.Sprintf("reserva:%d", resRev.ID)
+		refRev := fmt.Sprintf("reserva:%d:g%d", resRev.ID, resRev.Geracao)
 		if _, err := st.RegistrarTelemetria(ctx, &coord, u, central.NovoEventoTelemetria{
 			Tipo: "despacho", Chave: "base-despacho-revisao:t1", OrigemEm: &emRev, Rodada: &rod1, Papel: papel("revisao"), Referencia: &refRev,
 		}); err != nil {
@@ -1831,22 +2260,29 @@ func TestMedicao148R7CasamentoIdentidadeOperacao(t *testing.T) {
 	if r := compararMedicao148(esp, lBaseT2OK, ladoCNormal); r.Status != "ok" || r.CoberturaRevisaoPct != 100 {
 		t.Fatalf("base t2 válida falhou: lado=%+v comp=%+v", lBaseT2OK, r)
 	}
-	// Duplicação de marco com mesma chave e com chave distinta para a mesma operação t2 não infla contagem.
+	// Repetição idempotente com a mesma chave preserva exatamente 1 entrega e comparação válida.
 	rod1Dup, papDup := 1, "implementacao"
 	emDup := time.Now().UTC().Format(time.RFC3339Nano)
 	if v, err := fbT2OK.st.RegistrarTelemetria(ctx, &fbT2OK.coord, u, central.NovoEventoTelemetria{
 		Tipo: "despacho", Chave: "base-despacho-implementacao:t2", OrigemEm: &emDup, Rodada: &rod1Dup, Papel: &papDup,
 	}); err != nil || v.Criado {
-		t.Fatalf("duplicação mesma chave deveria ser idempotente (Criado=false): %+v err=%v", v, err)
+		t.Fatalf("repetição idempotente mesma chave deveria retornar Criado=false: %+v err=%v", v, err)
 	}
+	lIdemp := extrairLadoObservado(t, ctx, fbT2OK.st, &fbT2OK.coord, fbT2OK.onda.ID, u, fbT2OK.ensaio)
+	if r := compararMedicao148(esp, lIdemp, ladoCNormal); r.Status != "ok" || lIdemp.DespachosObservados != 2 || lIdemp.Duplicidades != 0 {
+		t.Fatalf("repetição idempotente quebrou comparação: lado=%+v comp=%+v", lIdemp, r)
+	}
+	// Duplicidade (segundo marco com outra chave para a mesma operação t2) invalida a comparação (S5 R8).
 	if _, err := fbT2OK.st.RegistrarTelemetria(ctx, &fbT2OK.coord, u, central.NovoEventoTelemetria{
 		Tipo: "despacho", Chave: "duplicata-outra-chave:t2", OrigemEm: &emDup, Rodada: &rod1Dup, Papel: &papDup,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if lDup := extrairLadoObservado(t, ctx, fbT2OK.st, &fbT2OK.coord, fbT2OK.onda.ID, u, fbT2OK.ensaio); lDup.DespachosObservados != 2 || lDup.DespachosPorPapel["implementacao"] != 1 {
-		t.Fatalf("duplicação de marco inflou contagem: %+v", lDup)
+	lDup := extrairLadoObservado(t, ctx, fbT2OK.st, &fbT2OK.coord, fbT2OK.onda.ID, u, fbT2OK.ensaio)
+	if lDup.Duplicidades != 1 || lDup.DespachosPorPapel["implementacao"] != 0 {
+		t.Fatalf("duplicidade de marco deveria invalidar operação t2: %+v", lDup)
 	}
+	exigirInconclusivaSemMetricas("duplicidade_marco_outra_chave", compararMedicao148(esp, lDup, ladoCNormal))
 
 	// Base t2 com marco ausente, com marco t1 errado, ou com rodada 2 errada -> inconclusiva sem cobertura/reduções.
 	for nome, cfg := range map[string]struct {
@@ -1860,7 +2296,7 @@ func TestMedicao148R7CasamentoIdentidadeOperacao(t *testing.T) {
 	} {
 		fbBad := executarBaseT2(cfg.chave, cfg.rod)
 		lBad := extrairLadoObservado(t, ctx, fbBad.st, &fbBad.coord, fbBad.onda.ID, u, fbBad.ensaio)
-		if lBad.DespachosPorPapel["implementacao"] != 0 || lBad.EnviosNaoCasados != 1 {
+		if lBad.DespachosPorPapel["implementacao"] != 0 || lBad.EnviosNaoCasados < 1 {
 			t.Fatalf("base t2/%s deveria recusar casamento: %+v", nome, lBad)
 		}
 		exigirInconclusivaSemMetricas("base_t2_"+nome, compararMedicao148(esp, lBad, ladoCNormal))
@@ -1883,4 +2319,525 @@ func TestMedicao148R7CasamentoIdentidadeOperacao(t *testing.T) {
 	lCEx := extrairLadoObservado(t, ctx, fcEx.st, &fcEx.coord, fcEx.onda.ID, u, fcEx.ensaio)
 	exigirInconclusivaSemMetricas("envio_extra_so_candidato", compararMedicao148(esp, ladoBNormal, lCEx))
 	exigirInconclusivaSemMetricas("envio_extra_ambos", compararMedicao148(esp, lBEx, lCEx))
+}
+
+func inverterSlice148[T any](in []T) []T {
+	out := make([]T, len(in))
+	for i := range in {
+		out[len(in)-1-i] = in[i]
+	}
+	return out
+}
+
+// TestMedicao148R8ReciboIndependenteECenariosParecer cobre os quatro últimos cenários do parecer
+// pós-R7 (S5): crédito cruzado proibido, reutilização da mesma sessão em t2 com invariância à
+// permutação da coleta, outro agente/outra US/duplicidade/erro simétrico e repetição idempotente.
+func TestMedicao148R8ReciboIndependenteECenariosParecer(t *testing.T) {
+	ctx := context.Background()
+	u := refs.US{Projeto: "orq", Ref: 148}
+	esp := cenario148()
+
+	fbNormal := executarFluxoBase148(t, ctx, u, opcoesFluxoBase148{})
+	fcNormal := executarFluxoCandidato148(t, ctx, u, opcoesFluxoCandidato148{})
+	ladoBNormal := extrairLadoObservado(t, ctx, fbNormal.st, &fbNormal.coord, fbNormal.onda.ID, u, fbNormal.ensaio)
+	ladoCNormal := extrairLadoObservado(t, ctx, fcNormal.st, &fcNormal.coord, fcNormal.onda.ID, u, fcNormal.ensaio)
+
+	exigirInconclusiva := func(nome string, r comparacao148) {
+		t.Helper()
+		if r.Status != "inconclusiva" || r.CoberturaRevisaoPct != 0 || r.ReducaoChamadasPct != nil || r.ReducaoCharsPct != nil || r.EsperaBaseMS != nil || r.EsperaCandidatoMS != nil {
+			t.Fatalf("%s: esperava inconclusiva sem cobertura/reduções/esperas, veio %+v", nome, r)
+		}
+	}
+
+	// Montador do fluxo base com t1 e t2 na MESMA sessão (tg-148_executor / sess-tg-148_executor).
+	montarBaseMesmaSessao := func(t *testing.T, marcoT1, marcoT2, duplicarMarcoT2, duplicarReciboT2 bool, agenteEnvioT2 string, usOpT2 *refs.US) (fluxo148, refOperacaoMedicao148) {
+		t.Helper()
+		st, coord, onda := novaStore148(t, ctx, "onda-148-r8-base", u)
+		e := novoEnsaio148(t, "r8-base")
+		h := novoTransporte148(map[string]string{"tg-148_executor": modExec148, "tg-148_revisor": modRev148, "tg-999_executor": modExec148})
+		e.transporte = h
+		f := fluxo148{st: st, coord: coord, onda: onda, ensaio: e, transp: h}
+		rod1 := 1
+		papel := func(p string) *string { return &p }
+
+		// Inicia agente uma única vez para que t1 e t2 compartilhem exatamente a mesma sessão.
+		if _, err := h.StartAgente(ctx, "agy", "tg-148_executor", "wA:p9R", nil); err != nil {
+			t.Fatal(err)
+		}
+		// Tentativa 1: reserva + contrato + conferência, SEM envio no transporte.
+		res1 := exigirReserva148(t, e, "despacho", "reserva t1", func() (any, error) {
+			return st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+				OndaID: onda.ID, US: &u, Classe: central.ClasseExecutor, Papel: "implementacao",
+				Dono: coord.Nome, ChaveIdempotente: "res-r8-t1", TTLMS: 300000,
+			})
+		})
+		paneExec := "wA:p9R"
+		if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{ID: res1.ID, Dono: coord.Nome, Geracao: res1.Geracao, PaneID: &paneExec, TTLMS: 300000}); err != nil {
+			t.Fatal(err)
+		}
+		cExec := contratoMedicao148(u, "implementacao", modExec148, "gemini", "", nil)
+		if _, err := st.RegistrarDespacho(ctx, &coord, res1.ID, cExec, central.AlvoDespacho{Projeto: u.Projeto, US: u.Chave(), Papel: "implementacao", Rodada: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, res1.ID, cExec, central.IdentidadeObservada{PaneID: "wA:p9R", Harness: "agy", Modelo: modExec148, Esforco: "medium", Familia: "gemini"}); err != nil {
+			t.Fatal(err)
+		}
+		if marcoT1 {
+			em := time.Now().UTC().Format(time.RFC3339Nano)
+			ref1 := fmt.Sprintf("reserva:%d:g%d", res1.ID, res1.Geracao)
+			if _, err := st.RegistrarTelemetria(ctx, &coord, u, central.NovoEventoTelemetria{
+				Tipo: "despacho", Chave: "base-despacho-implementacao:t1", OrigemEm: &em, Rodada: &rod1, Papel: papel("implementacao"), Referencia: &ref1,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
+			ID: res1.ID, Dono: coord.Nome, Geracao: res1.Geracao,
+			PaneVerificado: &central.PaneVerificado{PaneID: "wA:p9R", Status: "idle", VerificadoEm: time.Now().UTC().Format(time.RFC3339Nano)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Tentativa 2 na MESMA sessão (ou com outro agente/US nos controles negativos).
+		res2 := exigirReserva148(t, e, "despacho", "reserva t2", func() (any, error) {
+			return st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+				OndaID: onda.ID, US: &u, Classe: central.ClasseExecutor, Papel: "implementacao",
+				Dono: coord.Nome, ChaveIdempotente: "res-r8-t2", TTLMS: 300000,
+			})
+		})
+		if _, err := st.RenovarReserva(ctx, &coord, central.PedidoRenovacao{ID: res2.ID, Dono: coord.Nome, Geracao: res2.Geracao, PaneID: &paneExec, TTLMS: 300000}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.RegistrarDespacho(ctx, &coord, res2.ID, cExec, central.AlvoDespacho{Projeto: u.Projeto, US: u.Chave(), Papel: "implementacao", Rodada: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, res2.ID, cExec, central.IdentidadeObservada{PaneID: "wA:p9R", Harness: "agy", Modelo: modExec148, Esforco: "medium", Familia: "gemini"}); err != nil {
+			t.Fatal(err)
+		}
+		uOp := u
+		if usOpT2 != nil {
+			uOp = *usOpT2
+		}
+		refOpT2 := novaRefOperacaoBase148(onda.ID, uOp, 1, 1, "implementacao", 2, res2.ID, res2.Geracao)
+		ag := agenteEnvioT2
+		if ag == "" {
+			ag = "tg-148_executor"
+		}
+		if ag != "tg-148_executor" {
+			_, _ = h.StartAgente(ctx, "agy", ag, "wA:p99", nil)
+		}
+		estExec, _ := h.EstadoAgente(ctx, ag)
+		hExec := h.paraOperacao(refOpT2)
+		if _, err := e.chamar("despacho", "prompt t2", func() (any, error) {
+			return hExec.EnviarPrompt(ctx, ag, "prompt t2", estExec.Sessao, 60000)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if duplicarReciboT2 {
+			h.concluir(ag)
+			if _, err := hExec.EnviarPrompt(ctx, ag, "prompt t2 dup", estExec.Sessao, 60000); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if marcoT2 {
+			em := time.Now().UTC().Format(time.RFC3339Nano)
+			ref2 := fmt.Sprintf("reserva:%d:g%d", res2.ID, res2.Geracao)
+			if _, err := st.RegistrarTelemetria(ctx, &coord, u, central.NovoEventoTelemetria{
+				Tipo: "despacho", Chave: "base-despacho-implementacao:t2", OrigemEm: &em, Rodada: &rod1, Papel: papel("implementacao"), Referencia: &ref2,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if duplicarMarcoT2 {
+				if _, err := st.RegistrarTelemetria(ctx, &coord, u, central.NovoEventoTelemetria{
+					Tipo: "despacho", Chave: "base-despacho-implementacao-dup:t2", OrigemEm: &em, Rodada: &rod1, Papel: papel("implementacao"), Referencia: &ref2,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if _, _, err := st.AdicionarMR(ctx, &coord, u, prMedicao148); err != nil {
+			t.Fatal(err)
+		}
+		e.controle("liberar_geracao_errada", func() error {
+			_, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{ID: res2.ID, Dono: coord.Nome, Geracao: res2.Geracao + 5})
+			return err
+		})
+		h.concluir("tg-148_executor")
+		disp := time.Now().UTC().Format(time.RFC3339Nano)
+		if _, err := st.RegistrarTelemetria(ctx, &coord, u, central.NovoEventoTelemetria{
+			Tipo: "relatorio_disponivel", Chave: "base-r8-disp-1", OrigemEm: &disp, Rodada: &rod1, Papel: papel("implementacao"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
+			ID: res2.ID, Dono: coord.Nome, Geracao: res2.Geracao,
+			PaneVerificado: &central.PaneVerificado{PaneID: "wA:p9R", Status: "done", VerificadoEm: time.Now().UTC().Format(time.RFC3339Nano)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		resRev := exigirReserva148(t, e, "revisao", "reserva rev", func() (any, error) {
+			return st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+				OndaID: onda.ID, US: &u, Classe: central.ClasseRevisor, Papel: "revisao",
+				Dono: coord.Nome, ChaveIdempotente: "res-r8-rev", TTLMS: 300000,
+			})
+		})
+		cRev := contratoMedicao148(u, "revisao", modRev148, "gpt", shaMedicao148, []string{"gemini"})
+		if _, err := st.RegistrarDespacho(ctx, &coord, resRev.ID, cRev, central.AlvoDespacho{Projeto: u.Projeto, US: u.Chave(), Papel: "revisao", Rodada: 1, SHA: shaMedicao148}); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = h.StartAgente(ctx, "agy", "tg-148_revisor", "wA:p9T", nil)
+		if _, err := st.RegistrarConferenciaDespacho(ctx, &coord, resRev.ID, cRev, central.IdentidadeObservada{PaneID: "wA:p9T", Harness: "agy", Modelo: modRev148, Esforco: "medium", Familia: "gpt"}); err != nil {
+			t.Fatal(err)
+		}
+		estRev, _ := h.EstadoAgente(ctx, "tg-148_revisor")
+		hRev := h.paraOperacao(novaRefOperacaoBase148(onda.ID, u, 1, 1, "revisao", 1, resRev.ID, resRev.Geracao))
+		if _, err := e.chamar("revisao", "prompt rev", func() (any, error) {
+			return hRev.EnviarPrompt(ctx, "tg-148_revisor", "prompt rev", estRev.Sessao, 60000)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		emRev := time.Now().UTC().Format(time.RFC3339Nano)
+		refRev := fmt.Sprintf("reserva:%d:g%d", resRev.ID, resRev.Geracao)
+		if _, err := st.RegistrarTelemetria(ctx, &coord, u, central.NovoEventoTelemetria{
+			Tipo: "despacho", Chave: "base-despacho-revisao:t1", OrigemEm: &emRev, Rodada: &rod1, Papel: papel("revisao"), Referencia: &refRev,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.RegistrarTelemetria(ctx, &coord, u, central.NovoEventoTelemetria{
+			Tipo: "revisao_inicio", Chave: "base-r8-rev-ini-1", OrigemEm: &emRev, Rodada: &rod1, Papel: papel("revisao"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		e.registrarConsumo(ctx, st, &coord, onda.ID, u)
+		return f, refOpT2
+	}
+
+	// Montador do fluxo consolidado com t1 abortada (sem envio) e t2 completa na MESMA sessão.
+	montarCandMesmaSessao := func(t *testing.T, marcoT1, suprimirMarcoT2, duplicarMarcoT2, duplicarReciboT2 bool, agenteEnvioT2 string, usOpT2 *refs.US) (fluxo148, refOperacaoMedicao148) {
+		t.Helper()
+		st, coord, onda := novaStore148(t, ctx, "onda-148-r8-cand", u)
+		e := novoEnsaio148(t, "r8-cand")
+		h := novoTransporte148(map[string]string{"tg-148_executor": modExec148, "tg-148_revisor": modRev148, "tg-999_executor": modExec148})
+		e.transporte = h
+		f := fluxo148{st: st, coord: coord, onda: onda, ensaio: e, transp: h}
+		rod1 := 1
+		papel := func(p string) *string { return &p }
+
+		// Agente pré-existente na mesma sessão que t1 (abortada) e t2 (enviada) observam.
+		if _, err := h.StartAgente(ctx, "agy", "tg-148_executor", "wA:p9R", nil); err != nil {
+			t.Fatal(err)
+		}
+		// Tentativa 1 abortada antes de enviar (modelo não observado -> falha_parcial, 0 envios).
+		h.modelo["tg-148_executor"] = ""
+		refOpT1 := novaRefOperacaoConsolidada148(onda.ID, u, 1, 1, "implementacao", 1)
+		if _, err := despacho.ExecutarDespacho(ctx, st, &coord, despacho.Adaptadores{Herdr: h.paraOperacao(refOpT1)}, despacho.OpcoesExecutar{
+			US: u, OndaID: onda.ID, OndaNome: "eficiencia-148", Rodada: 1, Papel: "implementacao", Tentativa: 1,
+			Contrato:    contratoMedicao148(u, "implementacao", modExec148, "gemini", "", nil),
+			WorkspaceID: "wA", AgenteNome: "tg-148_executor", PromptTexto: "Execute R1 t1", TitularExecucao: "pid-r8-t1",
+		}); err == nil {
+			t.Fatalf("esperava t1 abortar por modelo_nao_observado")
+		}
+		ds1, err := st.ConsultarDespachoExecucao(ctx, &coord, central.FiltroDespachoExecucao{US: &u, Papel: "implementacao"})
+		if err != nil || len(ds1) != 1 || ds1[0].EnviadoEm != nil {
+			t.Fatalf("esperava t1 abortada sem envio: %+v err=%v", ds1, err)
+		}
+		// Libera a reserva ociosa de t1 para abrir t2 na MESMA sessão (sucessão explícita).
+		if _, err := st.LiberarReserva(ctx, &coord, central.PedidoLiberacao{
+			ID: *ds1[0].ReservaID, Dono: coord.Nome, Geracao: *ds1[0].ReservaGeracao,
+			PaneVerificado: &central.PaneVerificado{PaneID: "wA:p9R", Status: "idle", VerificadoEm: time.Now().UTC().Format(time.RFC3339Nano)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if marcoT1 {
+			em := time.Now().UTC().Format(time.RFC3339Nano)
+			if _, err := st.RegistrarTelemetria(ctx, &coord, u, central.NovoEventoTelemetria{
+				Tipo: "despacho", Chave: refOpT1.RefInterna, OrigemEm: &em, Rodada: &rod1, Papel: papel("implementacao"),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		h.modelo["tg-148_executor"] = modExec148
+		uOp := u
+		if usOpT2 != nil {
+			uOp = *usOpT2
+		}
+		refOpT2 := novaRefOperacaoConsolidada148(onda.ID, uOp, 1, 1, "implementacao", 2)
+		agT2 := agenteEnvioT2
+		if agT2 == "" {
+			agT2 = "tg-148_executor"
+		}
+		hT2 := h.paraOperacao(refOpT2)
+		adExec := despacho.Adaptadores{Herdr: hT2}
+		v, err := e.chamar("despacho", "orq despacho executar", func() (any, error) {
+			supID := ds1[0].ID
+			optsExec := despacho.OpcoesExecutar{
+				US: u, OndaID: onda.ID, OndaNome: "eficiencia-148", Rodada: 1, Papel: "implementacao", Tentativa: 2,
+				SuperarAnteriorID: &supID,
+				Contrato:          contratoMedicao148(u, "implementacao", modExec148, "gemini", "", nil),
+				WorkspaceID:       "wA", AgenteNome: agT2, PromptTexto: "Execute R1 t2", TitularExecucao: "pid-r8-t2",
+			}
+			if suprimirMarcoT2 {
+				return despacho.ExecutarDespacho(ctx, &storeSemMarcoDespachoR7{Store: st, suprimirPapel: "implementacao"}, &coord, adExec, optsExec)
+			}
+			return despacho.ExecutarDespacho(ctx, st, &coord, adExec, optsExec)
+		})
+		if err != nil {
+			t.Fatalf("cand r8 t2 executar: %v", err)
+		}
+		execRes := v.(despacho.ResultadoExecucao)
+		if duplicarReciboT2 {
+			h.concluir(agT2)
+			est, _ := h.EstadoAgente(ctx, agT2)
+			if _, err := hT2.EnviarPrompt(ctx, agT2, "dup", est.Sessao, 60000); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if duplicarMarcoT2 {
+			em := time.Now().UTC().Format(time.RFC3339Nano)
+			// Segunda chave distinta ou outro evento de despacho duplicado na mesma tentativa.
+			if _, err := st.RegistrarTelemetria(ctx, &coord, u, central.NovoEventoTelemetria{
+				Tipo: "despacho", Chave: "despacho-dup:t2", OrigemEm: &em, Rodada: &rod1, Papel: papel("implementacao"),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h.concluir(agT2)
+		disp := time.Now().UTC().Format(time.RFC3339Nano)
+		refRev := novaRefOperacaoConsolidada148(onda.ID, u, 1, 1, "revisao", 1)
+		adTr := despacho.Adaptadores{
+			Herdr: h.paraOperacao(refRev),
+			Validador: validador148{rel: despacho.RelatorioValidado{
+				Valido: true, HashSHA256: "hash-rel-148-r8", Rodada: 1, PRURL: prMedicao148, SHA: shaMedicao148,
+				VersaoEntrega: 1, Veredito: "entregue", ObservadoEm: disp,
+			}},
+			Forja:   forja148{pr: despacho.EstadoPRForja{PRURL: prMedicao148, HeadSHA: shaMedicao148, BaseBranch: "main", Draft: true, Estado: "open"}},
+			Seletor: seletor148{c: contratoMedicao148(u, "revisao", modRev148, "gpt", shaMedicao148, []string{"gemini"})},
+		}
+		trOpts := despacho.OpcoesTransicao{
+			US: u, OndaID: onda.ID, OndaNome: "eficiencia-148", Rodada: 1, OrigemEtapa: "implementacao",
+			PRURL: prMedicao148, SHA: shaMedicao148, RelatorioArquivo: "relatorio.md",
+			ReservaProdutoraID: &execRes.ReservaID, ReservaProdutoraGeracao: &execRes.ReservaGeracao,
+			AgenteProdutor: agT2, ModeloProdutor: modExec148, FamiliaProdutor: "gemini",
+			ConfigOrquestrador: "orquestrador.toml", BranchBase: "main", WorkspaceID: "wA",
+			PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: modRev148, TitularExecucao: "pid-r8-t2",
+		}
+		e.controle("transicao_geracao_errada", func() error {
+			o := trOpts
+			g := execRes.ReservaGeracao + 7
+			o.ReservaProdutoraGeracao = &g
+			_, err := despacho.ExecutarTransicao(ctx, st, &coord, adTr, o)
+			return err
+		})
+		if _, err := e.chamar("revisao", "orq despacho transicao", func() (any, error) {
+			return despacho.ExecutarTransicao(ctx, st, &coord, adTr, trOpts)
+		}); err != nil {
+			t.Fatalf("cand r8 transicao: %v", err)
+		}
+		e.registrarConsumo(ctx, st, &coord, onda.ID, u)
+		return f, refOpT2
+	}
+
+	// Cenário 5: t1 sem envio e com marco, t2 com envio e sem marco -> inconclusiva, sem crédito cruzado e sem reduções (base, consolidado e simétrico).
+	t.Run("cenario5_t1_marco_sem_envio_t2_envio_sem_marco", func(t *testing.T) {
+		fb, _ := montarBaseMesmaSessao(t, true, false, false, false, "", nil)
+		lb := extrairLadoObservado(t, ctx, fb.st, &fb.coord, fb.onda.ID, u, fb.ensaio)
+		if lb.DespachosPorPapel["implementacao"] != 0 || lb.MarcosOrfaos != 1 || lb.OperacoesSemMarco != 1 {
+			t.Fatalf("base cenario 5: esperava 0 impl, 1 marco órfão, 1 op sem marco; veio %+v", lb)
+		}
+		for _, cr := range lb.EntregasCreditadas {
+			if cr.Papel == "implementacao" {
+				t.Fatalf("base cenario 5 concedeu crédito cruzado indevido: %+v", cr)
+			}
+		}
+		exigirInconclusiva("cenario5_base", compararMedicao148(esp, lb, ladoCNormal))
+
+		fc, _ := montarCandMesmaSessao(t, true, true, false, false, "", nil)
+		lc := extrairLadoObservado(t, ctx, fc.st, &fc.coord, fc.onda.ID, u, fc.ensaio)
+		if lc.DespachosPorPapel["implementacao"] != 0 || lc.MarcosOrfaos != 1 || lc.OperacoesSemMarco != 1 {
+			t.Fatalf("cand cenario 5: esperava 0 impl, 1 marco órfão, 1 op sem marco; veio %+v", lc)
+		}
+		for _, cr := range lc.EntregasCreditadas {
+			if cr.Papel == "implementacao" {
+				t.Fatalf("cand cenario 5 concedeu crédito cruzado indevido: %+v", cr)
+			}
+		}
+		exigirInconclusiva("cenario5_cand", compararMedicao148(esp, ladoBNormal, lc))
+		// Erro simétrico nos dois lados também deve invalidar!
+		exigirInconclusiva("cenario5_simetrico", compararMedicao148(esp, lb, lc))
+	})
+
+	// Cenário 6: t1 abortada sem marco e t2 completa na MESMA sessão -> 1 entrega atribuída exatamente a t2;
+	// inverter a ordem da coleta (operações, recibos e marcos) preserva o resultado integralmente.
+	t.Run("cenario6_t1_abortada_t2_mesma_sessao_e_permutacao", func(t *testing.T) {
+		fb, refBaseT2 := montarBaseMesmaSessao(t, false, true, false, false, "", nil)
+		fc, refCandT2 := montarCandMesmaSessao(t, false, false, false, false, "", nil)
+		lb := extrairLadoObservado(t, ctx, fb.st, &fb.coord, fb.onda.ID, u, fb.ensaio)
+		lc := extrairLadoObservado(t, ctx, fc.st, &fc.coord, fc.onda.ID, u, fc.ensaio)
+
+		verificarT2Creditada := func(nome string, l ladoMedicao148, refEsperada refOperacaoMedicao148) {
+			t.Helper()
+			if l.DespachosObservados != 2 || l.DespachosPorPapel["implementacao"] != 1 || l.DespachosPorPapel["revisao"] != 1 || l.EnviosNaoCasados != 0 {
+				t.Fatalf("%s: totais inesperados %+v", nome, l)
+			}
+			achouT2 := false
+			for _, cr := range l.EntregasCreditadas {
+				if cr.Papel == "implementacao" {
+					if cr.Tentativa != 2 || cr.RefInterna != refEsperada.RefInterna || cr.Agente != "tg-148_executor" || cr.Sessao != "sess-tg-148_executor" {
+						t.Fatalf("%s: entrega de implementação creditada errada: %+v (esperado ref=%q t=2)", nome, cr, refEsperada.RefInterna)
+					}
+					achouT2 = true
+				}
+			}
+			if !achouT2 {
+				t.Fatalf("%s: t2 não encontrada nas entregas creditadas %+v", nome, l.EntregasCreditadas)
+			}
+		}
+		verificarT2Creditada("base_mesma_sessao", lb, refBaseT2)
+		verificarT2Creditada("cand_mesma_sessao", lc, refCandT2)
+		// Equivalência semântica mesmo com identificadores internos diferentes (reserva:... vs despacho:...).
+		if refBaseT2.RefInterna == refCandT2.RefInterna {
+			t.Fatalf("esperava identificadores internos distintos entre base e consolidado")
+		}
+		if comp := compararMedicao148(esp, lb, lc); comp.Status != "ok" || comp.CoberturaRevisaoPct != 100 {
+			t.Fatalf("cenario 6 comparação válida falhou: %+v", comp)
+		}
+
+		// Permutação: inverter a ordem de operações da Store, recibos e marcos preserva exatamente o resultado!
+		for _, lado := range []struct {
+			nome string
+			f    fluxo148
+		}{{"base", fb}, {"consolidado", fc}} {
+			desps, err := lado.f.st.ConsultarDespachoExecucao(ctx, &lado.f.coord, central.FiltroDespachoExecucao{OndaID: lado.f.onda.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := lado.f.st.ListarReservas(ctx, central.FiltroReservas{OndaID: lado.f.onda.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			diario, err := lado.f.st.Diario(ctx, &lado.f.coord, central.FiltroDiario{OndaID: lado.f.onda.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ops := extrairOperacoesStore148(lado.f.onda.ID, desps, res, diario)
+			recs := lado.f.transp.enviosCopia()
+			mcs := extrairMarcosDespacho148(diario)
+
+			orig := casarRegistrosMedicao148(ops, recs, mcs)
+			invOps := extrairOperacoesStore148(lado.f.onda.ID, inverterSlice148(desps), inverterSlice148(res), inverterSlice148(diario))
+			invMcs := extrairMarcosDespacho148(inverterSlice148(diario))
+			invRecs := inverterSlice148(recs)
+			perm := casarRegistrosMedicao148(inverterSlice148(invOps), invRecs, inverterSlice148(invMcs))
+
+			origJSON, _ := json.Marshal(orig)
+			permJSON, _ := json.Marshal(perm)
+			if string(origJSON) != string(permJSON) {
+				t.Fatalf("%s permutação alterou resultado:\norig=%s\nperm=%s", lado.nome, origJSON, permJSON)
+			}
+		}
+	})
+
+	// Cenário 7: outro agente com mesmo papel, outra US, duplicidade, recibo órfão e erro simétrico -> inconclusiva em ambos os fluxos.
+	t.Run("cenario7_outro_agente_outra_us_duplicidade_e_erro_simetrico", func(t *testing.T) {
+		// 7a. Outro agente com mesmo papel (tg-999_executor) na base, no consolidado e simetricamente.
+		fbOutro, _ := montarBaseMesmaSessao(t, false, true, false, false, "tg-999_executor", nil)
+		lbOutro := extrairLadoObservado(t, ctx, fbOutro.st, &fbOutro.coord, fbOutro.onda.ID, u, fbOutro.ensaio)
+		if lbOutro.RecibosOrfaos == 0 || lbOutro.DespachosPorPapel["implementacao"] != 0 {
+			t.Fatalf("base outro agente deveria recusar recibo: %+v", lbOutro)
+		}
+		exigirInconclusiva("outro_agente_base", compararMedicao148(esp, lbOutro, ladoCNormal))
+
+		// No consolidado, tanto um despacho direcionado a tg-999_executor quanto um recibo do
+		// transporte com agente divergente tg-999_executor invalidam a comparação em orq/148.
+		fcOutro, _ := montarCandMesmaSessao(t, false, false, false, false, "tg-999_executor", nil)
+		lcOutroAg := extrairLadoObservado(t, ctx, fcOutro.st, &fcOutro.coord, fcOutro.onda.ID, u, fcOutro.ensaio)
+		exigirInconclusiva("outro_agente_cand_despacho", compararMedicao148(esp, ladoBNormal, lcOutroAg))
+		exigirInconclusiva("outro_agente_simetrico_despacho", compararMedicao148(esp, lbOutro, lcOutroAg))
+
+		fcOutroRec := executarFluxoCandidato148(t, ctx, u, opcoesFluxoCandidato148{})
+		fcOutroRec.transp.mu.Lock()
+		fcOutroRec.transp.envios[0].Agente = "tg-999_executor"
+		fcOutroRec.transp.mu.Unlock()
+		lcOutro := extrairLadoObservado(t, ctx, fcOutroRec.st, &fcOutroRec.coord, fcOutroRec.onda.ID, u, fcOutroRec.ensaio)
+		if lcOutro.RecibosOrfaos == 0 || lcOutro.DespachosPorPapel["implementacao"] != 0 {
+			t.Fatalf("cand outro agente deveria recusar recibo: %+v", lcOutro)
+		}
+		exigirInconclusiva("outro_agente_cand", compararMedicao148(esp, ladoBNormal, lcOutro))
+		exigirInconclusiva("outro_agente_simetrico", compararMedicao148(esp, lbOutro, lcOutro))
+
+		// 7b. Outra US na referência de operação do recibo (orq/999) em ambos os fluxos e simetricamente.
+		u999 := refs.US{Projeto: "orq", Ref: 999}
+		fbUS, _ := montarBaseMesmaSessao(t, false, true, false, false, "", &u999)
+		lbUS := extrairLadoObservado(t, ctx, fbUS.st, &fbUS.coord, fbUS.onda.ID, u, fbUS.ensaio)
+		exigirInconclusiva("outra_us_base", compararMedicao148(esp, lbUS, ladoCNormal))
+
+		fcUS, _ := montarCandMesmaSessao(t, false, false, false, false, "", &u999)
+		lcUS := extrairLadoObservado(t, ctx, fcUS.st, &fcUS.coord, fcUS.onda.ID, u, fcUS.ensaio)
+		exigirInconclusiva("outra_us_cand", compararMedicao148(esp, ladoBNormal, lcUS))
+		exigirInconclusiva("outra_us_simetrico", compararMedicao148(esp, lbUS, lcUS))
+
+		// 7c. Duplicidade de recibo e de marco em ambos os fluxos e simetricamente.
+		fbDupRec, _ := montarBaseMesmaSessao(t, false, true, false, true, "", nil)
+		lbDupRec := extrairLadoObservado(t, ctx, fbDupRec.st, &fbDupRec.coord, fbDupRec.onda.ID, u, fbDupRec.ensaio)
+		if lbDupRec.Duplicidades != 1 {
+			t.Fatalf("base duplicidade recibo: esperava 1, veio %+v", lbDupRec)
+		}
+		exigirInconclusiva("dup_recibo_base", compararMedicao148(esp, lbDupRec, ladoCNormal))
+
+		fcDupRec, _ := montarCandMesmaSessao(t, false, false, false, true, "", nil)
+		lcDupRec := extrairLadoObservado(t, ctx, fcDupRec.st, &fcDupRec.coord, fcDupRec.onda.ID, u, fcDupRec.ensaio)
+		if lcDupRec.Duplicidades != 1 {
+			t.Fatalf("cand duplicidade recibo: esperava 1, veio %+v", lcDupRec)
+		}
+		exigirInconclusiva("dup_recibo_cand", compararMedicao148(esp, ladoBNormal, lcDupRec))
+		exigirInconclusiva("dup_recibo_simetrico", compararMedicao148(esp, lbDupRec, lcDupRec))
+
+		fbDupMc, _ := montarBaseMesmaSessao(t, false, true, true, false, "", nil)
+		lbDupMc := extrairLadoObservado(t, ctx, fbDupMc.st, &fbDupMc.coord, fbDupMc.onda.ID, u, fbDupMc.ensaio)
+		if lbDupMc.Duplicidades != 1 {
+			t.Fatalf("base duplicidade marco: esperava 1, veio %+v", lbDupMc)
+		}
+		exigirInconclusiva("dup_marco_base", compararMedicao148(esp, lbDupMc, ladoCNormal))
+
+		fcDupMc, _ := montarCandMesmaSessao(t, false, false, true, false, "", nil)
+		lcDupMc := extrairLadoObservado(t, ctx, fcDupMc.st, &fcDupMc.coord, fcDupMc.onda.ID, u, fcDupMc.ensaio)
+		if lcDupMc.MarcosOrfaos != 1 {
+			t.Fatalf("cand marco extra/duplicado: esperava 1 marco órfão, veio %+v", lcDupMc)
+		}
+		exigirInconclusiva("dup_marco_cand", compararMedicao148(esp, ladoBNormal, lcDupMc))
+		exigirInconclusiva("dup_marco_simetrico", compararMedicao148(esp, lbDupMc, lcDupMc))
+	})
+
+	// Cenário 8: mesma entrada idempotente repetida e cenário válido completo -> uma entrega por
+	// operação, comparação válida e contagens preservadas.
+	t.Run("cenario8_idempotencia_repetida_e_cenario_valido", func(t *testing.T) {
+		fb := executarFluxoBase148(t, ctx, u, opcoesFluxoBase148{})
+		fc := executarFluxoCandidato148(t, ctx, u, opcoesFluxoCandidato148{})
+		// Repete a mesma entrada idempotente nos dois fluxos:
+		rod1, papExec, papRev := 1, "implementacao", "revisao"
+		em := time.Now().UTC().Format(time.RFC3339Nano)
+		if v, err := fb.st.RegistrarTelemetria(ctx, &fb.coord, u, central.NovoEventoTelemetria{
+			Tipo: "despacho", Chave: "base-despacho-implementacao:t1", OrigemEm: &em, Rodada: &rod1, Papel: &papExec,
+		}); err != nil || v.Criado {
+			t.Fatalf("replay idempotente marco base exec: %+v err=%v", v, err)
+		}
+		if v, err := fb.st.RegistrarTelemetria(ctx, &fb.coord, u, central.NovoEventoTelemetria{
+			Tipo: "despacho", Chave: "base-despacho-revisao:t1", OrigemEm: &em, Rodada: &rod1, Papel: &papRev,
+		}); err != nil || v.Criado {
+			t.Fatalf("replay idempotente marco base rev: %+v err=%v", v, err)
+		}
+		if err := fc.replay(); err != nil {
+			t.Fatalf("replay idempotente candidato: %v", err)
+		}
+		lb := extrairLadoObservado(t, ctx, fb.st, &fb.coord, fb.onda.ID, u, fb.ensaio)
+		lc := extrairLadoObservado(t, ctx, fc.st, &fc.coord, fc.onda.ID, u, fc.ensaio)
+		comp := compararMedicao148(esp, lb, lc)
+		if comp.Status != "ok" || comp.CoberturaRevisaoPct != 100 || lb.DespachosObservados != 2 || lc.DespachosObservados != 2 || lb.EnviosNaoCasados != 0 || lc.EnviosNaoCasados != 0 {
+			t.Fatalf("cenario 8 falhou: base=%+v cand=%+v comp=%+v", lb, lc, comp)
+		}
+		if len(lb.EntregasCreditadas) != 2 || len(lc.EntregasCreditadas) != 2 {
+			t.Fatalf("esperava 2 entregas creditadas em cada fluxo: base=%+v cand=%+v", lb.EntregasCreditadas, lc.EntregasCreditadas)
+		}
+	})
 }
