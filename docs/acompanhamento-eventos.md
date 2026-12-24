@@ -27,4 +27,7 @@ Este documento descreve os contratos de acompanhamento por eventos com cursor pe
 
 - **Protocolo:** API **v19** com janela móvel `[17..19]` (`v16` encerra na `v19`; `v17` encerra na `v20`; `v18` encerra na `v21`).
 - **Barreira em RPC e rota dedicada:** tanto os RPCs v19 quanto `POST /api/v1/acompanhamento/eventos` recusam clientes v17/v18 com HTTP 409 `operacao_incompativel_versao` usando autenticação somente leitura (sem atualizar `ultimo_uso`, `GarantirUsuario` nem diário).
-- **Schema e rollback:** `0032_acompanhamento_eventos.sql` declara `leitor-minimo 17` e `escritor-minimo 32`. Em rollback para servidor v18 (schema 31) sobre banco já migrado para 32, a Store abre somente em leitura (`banco_somente_leitura`), garantindo que nenhuma escrita escape do feed de eventos. Rotas cuja autenticação escreve (`ultimo_uso`) ficam indisponíveis para escrita durante o rollback, devendo-se retornar ao binário v19 (schema 32) para retomar operações com reconciliação.
+- **Schema e rollback:** `0032_acompanhamento_eventos.sql` declara `leitor-minimo 17` e `escritor-minimo 32`. Em rollback para servidor v18 (schema 31) sobre banco já migrado para 32:
+  - um processo `orq servidor` v18 **já aberto** antes da migração mantém leituras compatíveis na Store e recusa qualquer escrita com `banco_somente_leitura`;
+  - um **novo processo** `orq servidor` v18 recusa iniciar (`exit 4`, `banco_somente_leitura`), pois `internal/cli/servidor.go` exige capacidade de escrita no arranque;
+  - rotas cuja autenticação escreve (`ultimo_uso`) ficam indisponíveis para escrita durante o rollback, devendo-se retornar ao binário v19 (schema 32) para retomar operações com reconciliação.

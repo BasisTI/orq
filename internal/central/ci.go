@@ -951,7 +951,7 @@ func (s *Store) registrarObservacaoCITx(ctx context.Context, tx *tx, donoID stri
 	if err != nil {
 		return ObservacaoCI{}, err
 	}
-	if err := s.emitirResultadoCITx(ctx, tx, salva, false); err != nil {
+	if err := s.emitirResultadoCITx(ctx, tx, donoID, maquinaID, salva, false, usProjOrigem, usRefOrigem, usCicloOrigem, ondaIDOrigem); err != nil {
 		return ObservacaoCI{}, err
 	}
 	return salva, nil
@@ -1164,7 +1164,7 @@ func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, boo
 			return err
 		}
 		criado = true
-		if err := s.emitirResultadoCITx(ctx, tx, obs, true); err != nil {
+		if err := s.emitirResultadoCITx(ctx, tx, donoID, maquinaID, obs, true, sql.NullString{}, sql.NullInt64{}, sql.NullInt64{}, sql.NullInt64{}); err != nil {
 			return err
 		}
 

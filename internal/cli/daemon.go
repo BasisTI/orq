@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/BasisTI/orq/internal/acompanhamento"
 	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/credencial"
@@ -259,6 +260,18 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 			d.LeituraSpecs = &enriquecer.LeituraSpecs{E: e, Log: func(format string, args ...any) { logw(format, args...) }}
 			d.Nomes = &enriquecer.Nomes{St: e.St, F: e.F, Log: func(format string, args ...any) { logw(format, args...) }}
 			d.ObservadorCI = &enriquecer.ObservadorCI{St: e.St, F: e.F, Log: func(format string, args ...any) { logw("ci: "+format, args...) }}
+			// B5: acopla o produtor passivo de acompanhamento ao daemon real.
+			prodAcomp := &acompanhamento.Produtor{St: e.St}
+			if scHerdr := a.Env("ORQ_HERDR_WORKERS_SCRIPT"); scHerdr != "" {
+				prodAcomp.Herdr = acompanhamento.AdaptadorHerdrScript{Script: scHerdr, HerdrBin: a.Env("ORQ_HERDR_BIN")}
+			}
+			if scVal := a.Env("ORQ_VALIDAR_RELATORIO_SCRIPT"); scVal != "" {
+				prodAcomp.Validador = acompanhamento.ValidadorScriptRelatorio{Script: scVal}
+			}
+			if scVigia := a.Env("ORQ_VIGIA_AGY_SCRIPT"); scVigia != "" {
+				prodAcomp.ClassifAgy = acompanhamento.AdaptadorVigiaAgyPassivo{Script: scVigia}
+			}
+			d.Acompanhamento = prodAcomp
 			if limpeza.LigadaPeloAmbiente(a.Env) {
 				l, err := a.limpador(ctx)
 				if err != nil {

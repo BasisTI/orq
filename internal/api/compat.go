@@ -160,7 +160,6 @@ var versaoMinimaMetodo = map[string]int{
 	"ConfirmarCursorAcompanhamento":         19,
 	"RegistrarMetricaAcompanhamento":        19,
 	"ConsultarMetricasAcompanhamento":       19,
-	"RenovarHistoriaAcompanhamento":         19,
 }
 
 // versaoMinimaRota delimita rotas HTTP dedicadas (fora de /rpc/) que exigem versão mínima

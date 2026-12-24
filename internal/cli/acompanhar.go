@@ -89,6 +89,9 @@ func (a *App) cmdAcompanhar(porUS bool) *cobra.Command {
 			}
 			if !continuo {
 				ateMudanca = true
+			} else if !cmd.Flags().Changed("ate-mudanca") {
+				// M2: --continuo sozinho desliga --ate-mudanca para permanecer em fluxo até --limite-s.
+				ateMudanca = false
 			}
 
 			fonte := adaptadorFonteCLI{st: st, cliente: st}
@@ -110,9 +113,12 @@ func (a *App) cmdAcompanhar(porUS bool) *cobra.Command {
 				ConfirmarAuto:    confirmarAuto && !somenteLeitura,
 			}
 
-			var onLote func(central.RespostaAcompanhamento) error
-			if continuo {
-				onLote = func(resp central.RespostaAcompanhamento) error {
+			// B1: onLote é SEMPRE fornecido (modo comum e modo contínuo) para que a saída
+			// seja efetivamente gravada e verificada ANTES de ConfirmarCursorAcompanhamento.
+			// Se stdout falhar (ex.: /dev/full), Acompanhar retorna erro sem confirmar cursor.
+			emitido := false
+			onLote := func(resp central.RespostaAcompanhamento) error {
+				if continuo {
 					if a.mode() == output.JSON {
 						b, err := json.Marshal(resp)
 						if err != nil {
@@ -123,13 +129,22 @@ func (a *App) cmdAcompanhar(porUS bool) *cobra.Command {
 					}
 					return textoAcompanhamento(a.Out, resp)
 				}
+				// No modo comum (--ate-mudanca), só emite quando há saída terminal do comando
+				// (mudança relevante, reconciliação ou fonte degradada), antes de confirmar cursor.
+				if len(resp.Eventos) > 0 || resp.ReconciliacaoNecessaria || resp.EstadoEspera != central.EsperaNormal {
+					if err := a.emit(resp, func(w io.Writer) error { return textoAcompanhamento(w, resp) }); err != nil {
+						return err
+					}
+					emitido = true
+				}
+				return nil
 			}
 
 			res, err := acompanhamento.Acompanhar(ctx, fonte, opts, onLote)
 			if err != nil {
 				return err
 			}
-			if continuo {
+			if continuo || emitido {
 				return nil
 			}
 			return a.emit(res.UltimaResposta, func(w io.Writer) error { return textoAcompanhamento(w, res.UltimaResposta) })
@@ -151,21 +166,29 @@ func (a *App) cmdAcompanhar(porUS bool) *cobra.Command {
 }
 
 func textoAcompanhamento(w io.Writer, r central.RespostaAcompanhamento) error {
-	fmt.Fprintf(w, "Acompanhamento onda #%d (%s) — estado: %s | cursor: %d -> %d (max %d)\n",
-		r.OndaID, r.EscopoTipo, r.EstadoEspera, r.CursorConfirmado, r.OferecidoAteSeq, r.MaxSeqAtual)
+	if _, err := fmt.Fprintf(w, "Acompanhamento onda #%d (%s) — estado: %s | cursor: %d -> %d (max %d)\n",
+		r.OndaID, r.EscopoTipo, r.EstadoEspera, r.CursorConfirmado, r.OferecidoAteSeq, r.MaxSeqAtual); err != nil {
+		return err
+	}
 	if r.ReconciliacaoNecessaria {
-		fmt.Fprintf(w, "  reconciliação necessária (%s, lacuna=%v)\n", r.MotivoReconciliacao, r.LacunaHistorico)
+		if _, err := fmt.Fprintf(w, "  reconciliação necessária (%s, lacuna=%v)\n", r.MotivoReconciliacao, r.LacunaHistorico); err != nil {
+			return err
+		}
 	}
 	for _, ev := range r.Eventos {
 		obsTag := ""
 		if ev.Obsoleto {
 			obsTag = " [obsoleto:" + ev.MotivoObsoleto + "]"
 		}
-		fmt.Fprintf(w, "  #%d [%s] %s %s -> %s%s\n", ev.Seq, ev.Tipo, ev.US, ev.OcorridoEm, ev.AcaoPossivel, obsTag)
+		if _, err := fmt.Fprintf(w, "  #%d [%s] %s %s -> %s%s\n", ev.Seq, ev.Tipo, ev.US, ev.OcorridoEm, ev.AcaoPossivel, obsTag); err != nil {
+			return err
+		}
 	}
 	for _, sf := range r.SaudeFontes {
 		if sf.Status != "saudavel" {
-			fmt.Fprintf(w, "  fonte %s (%s): %s %s\n", sf.Fonte, sf.US, sf.Status, sf.CodigoErro)
+			if _, err := fmt.Fprintf(w, "  fonte %s (%s): %s %s\n", sf.Fonte, sf.US, sf.Status, sf.CodigoErro); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

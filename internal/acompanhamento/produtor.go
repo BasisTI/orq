@@ -322,13 +322,36 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 			continue
 
 		case "working":
+			estavaDegradado := st.EstadoObservado == central.ObsEstadoDesconhecido || st.EstadoObservado == central.ObsEstadoFonteIndisponivel
 			st.EstadoObservado = central.ObsEstadoWorking
 			st.ComFilhos = false
 			st.ParadoDesde = nil
 			st.PosBGDesde = nil
 			st.FimTestesEm = nil
 			st.FalhasFilhos = 0
-			_ = p.St.SalvarEstadoObservacaoAcompanhamento(ctx, st)
+			if estavaDegradado {
+				// S5: ao recuperar atividade após estado_desconhecido/fonte_indisponivel, emite fonte_recuperada.
+				_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
+					OndaID:         alvo.OndaID,
+					US:             &alvo.US,
+					Ciclo:          alvo.Ciclo,
+					Rodada:         alvo.Rodada,
+					Papel:          alvo.Papel,
+					ReservaID:      alvo.ReservaID,
+					ReservaGeracao: alvo.ReservaGeracao,
+					Tipo:           central.TipoEventoFonteRecuperada,
+					OcorridoEm:     agoraStr,
+					Evidencia: central.EvidenciaObservacaoLocal{
+						Fonte:        central.FonteHerdr,
+						EstadoAgente: "working",
+						MotivoCodigo: "worker_retomou_atividade",
+						OcorrenciaID: fmt.Sprintf("rec-%d", agora.UnixNano()),
+					},
+					EstadoLocal: &st,
+				})
+			} else {
+				_ = p.St.SalvarEstadoObservacaoAcompanhamento(ctx, st)
+			}
 			continue
 		}
 
@@ -349,10 +372,16 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 		estDepois, errDep := p.Herdr.Estado(ctx, alvo.Agente)
 		cont.Herdr += estDepois.ChamadasHerdr
 
-		// Se a sessão ou pane mudou entre antes e depois da leitura de filhos, manter estado_desconhecido.
-		if errDep != nil || (estAntes.SessaoID != "" && estDepois.SessaoID != "" && estAntes.SessaoID != estDepois.SessaoID) ||
+		// S1: se a sessão/pane mudou OU ficou ausente na segunda leitura (quando esperada), manter estado_desconhecido.
+		sessaoAusenteDepois := (alvo.SessaoEsperada != "" || estAntes.SessaoID != "") && estDepois.SessaoID == ""
+		if errDep != nil || sessaoAusenteDepois ||
+			(estAntes.SessaoID != "" && estDepois.SessaoID != "" && estAntes.SessaoID != estDepois.SessaoID) ||
 			(estAntes.PaneID != "" && estDepois.PaneID != "" && estAntes.PaneID != estDepois.PaneID) {
 			st.EstadoObservado = central.ObsEstadoDesconhecido
+			motivoSess := "sessao_trocada_durante_leitura_filhos"
+			if sessaoAusenteDepois {
+				motivoSess = "sessao_ausente_na_segunda_leitura"
+			}
 			_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
 				OndaID:         alvo.OndaID,
 				US:             &alvo.US,
@@ -366,7 +395,7 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 				Evidencia: central.EvidenciaObservacaoLocal{
 					Fonte:        central.FonteHerdr,
 					EstadoAgente: estDepois.Estado,
-					MotivoCodigo: "sessao_trocada_durante_leitura_filhos",
+					MotivoCodigo: motivoSess,
 					OcorrenciaID: fmt.Sprintf("sessao-troca-%d", agora.Unix()/60),
 				},
 				EstadoLocal: &st,

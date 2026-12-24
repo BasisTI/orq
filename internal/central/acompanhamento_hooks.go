@@ -132,45 +132,93 @@ func (s *Store) emitirSHAAlteradoMRTx(ctx context.Context, tx *tx, ondaID int64,
 	return err
 }
 
-// emitirResultadoCITx emite ci_resultado integrado ao observador de CI (#143).
-// Nunca produz aprovação automática: CI aceita sugere apenas verificar_precondicoes_com_parecer.
-func (s *Store) emitirResultadoCITx(ctx context.Context, tx *tx, obs ObservacaoCI, sinalAntecipado bool) error {
+// emitirResultadoCITx emite ci_resultado integrado ao observador de CI (#143), restrito ao
+// escopo autorizado (dono_id, maquina_id) e preservando a origem histórica (US, ciclo, onda) da #144.
+// Nunca propaga observação de um usuário para a onda de outro usuário sem assinatura autorizada,
+// e nunca produz aprovação automática.
+func (s *Store) emitirResultadoCITx(ctx context.Context, tx *tx, donoID string, maquinaID int64, obs ObservacaoCI, sinalAntecipado bool, usProjOrigem sql.NullString, usRefOrigem, usCicloOrigem, ondaIDOrigem sql.NullInt64) error {
 	if obs.MRURL == "" || obs.SHA == "" {
 		return nil
 	}
-	// Resolve ondas/US associadas a esta MR.
-	rows, err := tx.QueryContext(ctx, `SELECT u.onda_id, u.projeto, u.ref, u.ciclo
-		FROM mr m JOIN us u ON u.projeto = m.projeto AND u.ref = m.ref
-		WHERE m.url = ?`, obs.MRURL)
-	if err != nil {
-		return err
+	if !sinalAntecipado && obs.EstadoAceite == EstadoAceitePendente {
+		return nil
 	}
+
 	type alvoUS struct {
 		ondaID  int64
 		projeto string
 		ref     int
 		ciclo   int
 	}
+	vistos := map[string]bool{}
 	var alvos []alvoUS
+	adicionar := func(a alvoUS) {
+		if a.ondaID <= 0 || a.projeto == "" || a.ref <= 0 {
+			return
+		}
+		if a.ciclo <= 0 {
+			a.ciclo = 1
+		}
+		k := fmt.Sprintf("%d:%s/%d:%d", a.ondaID, a.projeto, a.ref, a.ciclo)
+		if !vistos[k] {
+			vistos[k] = true
+			alvos = append(alvos, a)
+		}
+	}
+
+	// 1. Prioriza assinaturas ativas estritamente no mesmo (dono_id, maquina_id) da observação.
+	rows, err := tx.QueryContext(ctx, `
+		SELECT COALESCE(a.onda_id, u.onda_id), u.projeto, u.ref, u.ciclo
+		FROM ci_assinatura a
+		JOIN us u ON u.projeto = a.us_projeto AND u.ref = a.us_ref
+		JOIN onda o ON o.id = COALESCE(a.onda_id, u.onda_id)
+		WHERE a.ativa = TRUE AND a.dono_id = ? AND a.maquina_id = ?
+		  AND a.forja = ? AND a.instancia = ? AND a.projeto = ? AND a.mr_iid = ?
+		  AND (? = '' OR COALESCE(o.dono_id, '') = ?)`,
+		donoID, maquinaID, obs.Forja, obs.Instancia, obs.Projeto, obs.MRIID, donoID, donoID)
+	if err != nil {
+		return err
+	}
 	for rows.Next() {
 		var a alvoUS
 		if err := rows.Scan(&a.ondaID, &a.projeto, &a.ref, &a.ciclo); err != nil {
 			rows.Close()
 			return err
 		}
-		alvos = append(alvos, a)
+		// Preserva ciclo histórico congelado (#144) quando coincide com a US de origem.
+		if usProjOrigem.Valid && usRefOrigem.Valid && usCicloOrigem.Valid &&
+			a.projeto == usProjOrigem.String && a.ref == int(usRefOrigem.Int64) && usCicloOrigem.Int64 > 0 {
+			a.ciclo = int(usCicloOrigem.Int64)
+		}
+		adicionar(a)
 	}
 	if err := rows.Close(); err != nil {
 		return err
+	}
+
+	// 2. Fallback apenas para a origem histórica resolvida da própria observação, desde que
+	// pertença ao mesmo dono_id (nunca vaza para ondas de outros usuários).
+	if len(alvos) == 0 && usProjOrigem.Valid && usRefOrigem.Valid && ondaIDOrigem.Valid {
+		var ondaDono sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT dono_id FROM onda WHERE id = ?`, ondaIDOrigem.Int64).Scan(&ondaDono); err == nil {
+			if donoID == "" || (ondaDono.Valid && ondaDono.String == donoID) {
+				cicloOrig := 1
+				if usCicloOrigem.Valid && usCicloOrigem.Int64 > 0 {
+					cicloOrig = int(usCicloOrigem.Int64)
+				}
+				adicionar(alvoUS{
+					ondaID:  ondaIDOrigem.Int64,
+					projeto: usProjOrigem.String,
+					ref:     int(usRefOrigem.Int64),
+					ciclo:   cicloOrig,
+				})
+			}
+		}
 	}
 	if len(alvos) == 0 {
 		return nil
 	}
 
-	// Só emite em estados significativos (sinal antecipado ou estado de aceite terminal/relevante).
-	if !sinalAntecipado && obs.EstadoAceite == EstadoAceitePendente {
-		return nil
-	}
 	acao := AcaoTratarFalhaCI
 	if obs.EstadoAceite == EstadoAceiteAceita && !sinalAntecipado {
 		acao = AcaoVerificarPrecondicoes
@@ -180,7 +228,7 @@ func (s *Store) emitirResultadoCITx(ctx context.Context, tx *tx, obs ObservacaoC
 		if sinalAntecipado {
 			tag = TipoSinalFalhaObrigatoria
 		}
-		chave := fmt.Sprintf("central:ci:%d:%s/%d:%s:%s:p%d:%s", a.ondaID, a.projeto, a.ref, obs.MRURL, strings.ToLower(obs.SHA), obs.PipelineID, tag)
+		chave := fmt.Sprintf("central:ci:%d:%s/%d:c%d:%s:%s:p%d:%s", a.ondaID, a.projeto, a.ref, a.ciclo, obs.MRURL, strings.ToLower(obs.SHA), obs.PipelineID, tag)
 		_, _, err := s.emitirEventoAcompanhamentoTx(ctx, tx, novoEventoAcomp{
 			chaveDedup: chave,
 			ondaID:     a.ondaID,
@@ -199,6 +247,7 @@ func (s *Store) emitirResultadoCITx(ctx context.Context, tx *tx, obs ObservacaoC
 				"sinal_antecipado":     sinalAntecipado,
 			},
 			acaoPossivel: acao,
+			maquinaID:    maquinaID,
 		})
 		if err != nil {
 			return err
@@ -208,8 +257,9 @@ func (s *Store) emitirResultadoCITx(ctx context.Context, tx *tx, obs ObservacaoC
 }
 
 // emitirDependenciasSatisfeitasTx recalcula elegibilidade pela regra oficial da Central (proxima)
-// quando uma US muda de status (ex.: para done) e emite dependencia_satisfeita apenas para US
-// que têm dependências declaradas e agora estão efetivamente elegíveis.
+// quando uma US muda para done e emite dependencia_satisfeita SOMENTE para US que passaram
+// efetivamente de bloqueadas para elegíveis (S3), nunca repetindo quando uma US independente
+// (fora de depende_de) conclui posteriormente.
 func (s *Store) emitirDependenciasSatisfeitasTx(ctx context.Context, tx *tx, ondaID int64, usConcluida refs.US) error {
 	ondas, err := s.carregarOndas(ctx, tx, "WHERE id = ?", ondaID)
 	if err != nil || len(ondas) == 0 {
@@ -224,14 +274,29 @@ func (s *Store) emitirDependenciasSatisfeitasTx(ctx context.Context, tx *tx, ond
 	for _, e := range prox.Elegiveis {
 		elegiveisSet[e] = true
 	}
+	chaveConcluida := usConcluida.Chave()
 	for _, u := range o.US {
-		if len(u.DependeDe) == 0 || (!elegiveisSet[u.ID] && !elegiveisSet[u.Chave]) {
+		if !elegiveisSet[u.ID] && !elegiveisSet[u.Chave] {
 			continue
 		}
-		// Confirma que a US concluída está entre as dependências (ou liberou a ordem estrita).
-		var cicloUS int
-		_ = tx.QueryRowContext(ctx, `SELECT ciclo FROM us WHERE projeto = ? AND ref = ?`, u.Projeto, u.Ref).Scan(&cicloUS)
-		chave := fmt.Sprintf("central:dep:%d:%s/%d:c%d:por:%s", ondaID, u.Projeto, u.Ref, cicloUS, usConcluida.Chave())
+		dependeDireto := false
+		for _, dep := range u.DependeDe {
+			if dep == chaveConcluida {
+				dependeDireto = true
+				break
+			}
+		}
+		// Em ordem livre, só desbloqueia quem efetivamente dependia de usConcluida.
+		// Em ordem estrita, a conclusão da anterior também libera a próxima US em wait.
+		if !dependeDireto && o.Ordem != "estrita" {
+			continue
+		}
+		if len(u.DependeDe) == 0 && o.Ordem != "estrita" {
+			continue
+		}
+		cicloUS := cicloDaUSTx(ctx, tx, u.Projeto, u.Ref)
+		// Chave estável por (onda, US, ciclo) impede reemissão duplicada no mesmo ciclo.
+		chave := fmt.Sprintf("central:dep:%d:%s/%d:c%d", ondaID, u.Projeto, u.Ref, cicloUS)
 		_, _, err := s.emitirEventoAcompanhamentoTx(ctx, tx, novoEventoAcomp{
 			chaveDedup: chave,
 			ondaID:     ondaID,
@@ -241,7 +306,7 @@ func (s *Store) emitirDependenciasSatisfeitasTx(ctx context.Context, tx *tx, ond
 			tipo:       TipoEventoDependenciaSatisfeita,
 			origemTipo: OrigemAcompCentral,
 			evidencia: map[string]any{
-				"us_concluida": usConcluida.Chave(),
+				"us_concluida": chaveConcluida,
 				"depende_de":   u.DependeDe,
 				"ordem":        o.Ordem,
 			},

@@ -1,10 +1,17 @@
 # Validação integrada das metas de eficiência operacional (#146–#149)
 
-Este relatório consolida a medição comparável das quatro entregas da onda de eficiência operacional (**#146**, **#147**, **#148** e **#149**) contra a linha de base da primeira entrega (**#146**, commit `3e3c44b64a1025f3879fb9ee3db88e8bed235761`), reproduzível por `TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS` em `internal/acompanhamento/medicao_t14_test.go`.
+Este documento registra a medição executada em `TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS` (`internal/acompanhamento/medicao_t14_test.go`) e o estado honesto de comprovação das metas conjuntas da onda (**-50% em caracteres operacionais retornados** e **-30% em chamadas de ferramentas do coordenador**) frente à linha de base da #146 (`3e3c44b64a1025f3879fb9ee3db88e8bed235761`).
 
-## 1. Preservação da linha de base histórica da #146
+## 1. Estado das metas conjuntas (Critério 4)
 
-As entradas históricas em `docs/eficiencia/linha-de-base-v1.json` permanecem intactas e marcadas com `revalidacao_pendente = true` e `cobertura_minima_ok = false`. Conforme `central.CompararConsumo`, qualquer comparação direta contra elas permanece **`inconclusiva`** com `variacao_pct = null`:
+**Situação atual: `inconclusiva` (metas conjuntas ainda não comprovadas de ponta a ponta).**
+
+Motivos objetivos registrados sem relaxamento de `central.CompararConsumo`:
+1. **Base histórica da #146 pendente:** as entradas históricas em `docs/eficiencia/linha-de-base-v1.json` (`onda-434-inicial`, `onda-435-inicial`, `onda-436-despacho-inicial`) permanecem com `revalidacao_pendente = true` e `cobertura_minima_ok = false`, resultando obrigatoriamente em comparação `inconclusiva` (`variacao_pct = null`).
+2. **Ausência de revisão independente real por agentes LLM no teste automatizado:** o cenário automatizado executa binários e servidores HTTP reais (`orq-v15` vs `orq-v19`) em bancos PostgreSQL descartáveis isolados, mas não executa agentes LLM reais realizando implementação, despacho/transição completos em git/forja reais e revisão independente de código por famílias distintas. Sem preencher qualidade sintética a priori, `QualidadeCompletaVerificav` permanece `false` e `central.CompararConsumo` classifica a comparação como **`inconclusiva`**.
+3. **Tokens não mensurados sem LLM:** em execução CLI pura sem turno de modelo, `tokens_entrada` e `tokens_saida` permanecem `null` (`inconclusiva`).
+
+## 2. Preservação da linha de base histórica da #146
 
 | ID histórico (#146) | Escopo | Invocações | Caracteres | Situação na comparação |
 |---|---|---:|---:|---|
@@ -12,29 +19,23 @@ As entradas históricas em `docs/eficiencia/linha-de-base-v1.json` permanecem in
 | `onda-435-inicial` | `onda` | 201 | 320.269 | `inconclusiva` (`revalidacao_pendente = true`, cobertura incompleta) |
 | `onda-436-despacho-inicial` | `despacho` | 34 | 196.260 | `inconclusiva` (escopo exclusivo `despacho`, `revalidacao_pendente = true`) |
 
-Os três cenários sintéticos de controle da #146 (`cenario-despacho-v1`: 3/400, `cenario-revisao-v1`: 4/240, `cenario-espera-v1`: 4/80) continuam validados em `internal/consumo/cenarios_test.go` sem alteração.
+Os três cenários sintéticos de controle da #146 (`cenario-despacho-v1`: 3/400, `cenario-revisao-v1`: 4/240, `cenario-espera-v1`: 4/80) permanecem validados sem alteração em `internal/consumo/cenarios_test.go`.
 
-## 2. Comparação executada via CLI real + `orq servidor` HTTP real (3 US)
+## 3. Medição automatizada controlada com binários distintos (`orq-v15` vs `orq-v19`)
 
-Ambos os fluxos executam o binário real `orq` via `exec.Command` contra instâncias isoladas de `orq servidor` HTTP e bancos PostgreSQL descartáveis, com tempos reais de relógio de parede (`time.Now`), stdout/stderr e exit codes reais, confirmação de cursor contabilizada no custo do candidato (`--confirmar`), e qualidade derivada exclusivamente das ações de reserva, conferência de despacho (`gemini`) e revisão independente (`gpt`) executadas dentro do próprio cenário (mesmas 3 US: `orq/201` e `orq/202` independentes, `orq/203` dependente de `orq/201`; mesmas fases `despacho`, `espera`, `revisao`; mesmo limite `mr-pronta`; mesma carga assíncrona real de 3 pendências respondidas):
+Execução com `ORQ_TEST_BIN_V15` apontando para o binário real da #146 (`3e3c44b64a1025f3879fb9ee3db88e8bed235761`) contra `orq-v19` em servidores HTTP e bancos PostgreSQL isolados, sobre carga assíncrona real de 3 US (`orq/201`, `orq/202` independentes e `orq/203` dependente de `orq/201`):
 
-| Indicador | Referência (CLI pré-#146) | Integrado (#146–#149) | Delta | Redução (antes de arredondar) | Meta | Situação |
-|---|---:|---:|---:|---:|---:|---|
-| `invocacoes_coordenador` | 30 | 15 | -15 | **50,00%** | >= 30% | **Cumprida** (`conclusiva`) |
-| `chars_resposta_total` | 144.775 | 24.133 | -120.642 | **83,33%** | >= 50% | **Cumprida** (`conclusiva`) |
-| `tempo_ocupado_ms` (real) | 1.272 ms | 725 ms | -547 ms | **43,00%** | — | Medido em relógio real (`conclusiva`) |
-| `tokens_entrada` / `tokens_saida` | `null` | `null` | `null` | — | Separado | `inconclusiva` (execução CLI sem LLM; não fabricado) |
-| `cobertura_revisao_independente` | 100% (3/3) | 100% (3/3) | 0 | — | 100% | **Cumprida** (`qualidade_completa_verificavel = true`) |
-| `regressoes` | 0 | 0 | 0 | — | 0 | **Cumprida** |
-| `falsos_aceites` | 0 | 0 | 0 | — | 0 | **Cumprida** (T13: 0 inválidos aceitos) |
+| Indicador (roteiro controlado CLI+HTTP) | Referência (`orq-v15` real) | Candidato (`orq-v19` real) | Variação aritmética observada | Veredito oficial (`CompararConsumo`) |
+|---|---:|---:|---:|---|
+| `invocacoes_coordenador` | 142 | 4 | -97,18% | **`inconclusiva`** (sem revisão independente real) |
+| `chars_resposta_total` | 278.492 | 15.185 | -94,55% | **`inconclusiva`** (sem revisão independente real) |
+| `tempo_ocupado_ms` (relógio real) | 2.631 ms | 1.241 ms | -52,83% | **`inconclusiva`** |
+| `tokens_entrada` / `tokens_saida` | `null` | `null` | — | **`inconclusiva`** (CLI sem LLM) |
+| `qualidade_completa_verificavel` | `false` | `false` | — | **`inconclusiva`** (não preenchida a priori) |
 
-## 3. Métricas internas e auditoria de eventos (#149)
+- **Auditoria de entrega e confirmação:** 3/3 ocorrências injetadas entregues com `evento_uid` conferido, `cursor_confirmado = 3/3` e `0` eventos pendentes na releitura pós-confirmação (`eventos_perdidos = 0`).
+- **Custos internos e latência:** `chamadas_herdr = 1`, amostras individuais de latência de entrega `[72 ms, 930 ms, 772 ms]`.
 
-- **Chamadas internas observadas:** `chamadas_herdr = 1` (produtor real sobre `fakeHerdrObs`), `eventos_emitidos = 3`, `eventos_perdidos = 0` (comparados contra lista independente de 3 ocorrências injetadas com timestamps reais).
-- **Latência de entrega observada (amostra real da execução):** `[597 ms, 405 ms, 247 ms]` (não congelada como constante em asserções).
+## 4. O que falta para comprovar as metas conjuntas
 
-## 4. Limites da extrapolação e desvios
-
-- **Tokens:** em execução automatizada da CLI sem modelo LLM em volta, não há `turn_usage` real; portanto `tokens_entrada` e `tokens_saida` permanecem `null` (`inconclusiva`), sem estimativa sintética.
-- **Fontes externas:** o servidor HTTP, a CLI, o PostgreSQL e a temporização assíncrona são reais; Herdr e forjas externas permanecem simulados para isolamento de teste.
-- **Base histórica:** nenhum ganho sobre `#434`, `#435` ou `#436` é reivindicado enquanto suas entradas permanecerem marcadas com `revalidacao_pendente = true`.
+Executar uma onda real equivalente (ou par de sessões reais com agentes LLM distintos em implementação e revisão, despacho e transição da #148 e acompanhamento da #149) capturando transcripts reais pelo extrator da #146 (`orq consumo importar`) com `cobertura_minima_ok = true`, `qualidade_completa_verificavel = true` e `tokens` reais.

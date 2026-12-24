@@ -625,7 +625,3 @@ func (c *Cliente) RegistrarMetricaAcompanhamento(ctx context.Context, m central.
 func (c *Cliente) ConsultarMetricasAcompanhamento(ctx context.Context, f central.FiltroMetricasAcompanhamento) (central.ResumoMetricasAcompanhamento, error) {
 	return um[central.ResumoMetricasAcompanhamento](ctx, c, "ConsultarMetricasAcompanhamento", f)
 }
-
-func (c *Cliente) RenovarHistoriaAcompanhamento(ctx context.Context) (string, error) {
-	return um[string](ctx, c, "RenovarHistoriaAcompanhamento")
-}

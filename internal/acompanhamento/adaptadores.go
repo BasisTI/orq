@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -188,6 +189,25 @@ func (v ValidadorScriptRelatorio) Validar(ctx context.Context, req PedidoValidac
 		}
 	}
 	if res.Valido && req.Papel == "revisao" {
+		// S2: o validar-relatorio.py instalado não inclui veredito/achados no JSON de sucesso;
+		// extrai diretamente do conteúdo estável verificado (mesmo SHA-256 antes e depois).
+		if strings.TrimSpace(res.Veredito) == "" || res.AchadosBloqueantes == nil || res.AchadosSerios == nil {
+			if raw, errR := os.ReadFile(req.Arquivo); errR == nil {
+				ver, bloq, ser, men := extrairVereditoEAchadosRelatorio(string(raw))
+				if strings.TrimSpace(res.Veredito) == "" && ver != "" {
+					res.Veredito = ver
+				}
+				if res.AchadosBloqueantes == nil && bloq != nil {
+					res.AchadosBloqueantes = bloq
+				}
+				if res.AchadosSerios == nil && ser != nil {
+					res.AchadosSerios = ser
+				}
+				if res.AchadosMenores == nil && men != nil {
+					res.AchadosMenores = men
+				}
+			}
+		}
 		if strings.TrimSpace(res.Veredito) == "" || res.AchadosBloqueantes == nil || res.AchadosSerios == nil {
 			res.Valido = false
 			res.Motivo = "revisao_sem_veredito_ou_contagens"
@@ -202,8 +222,12 @@ func (v ValidadorScriptRelatorio) Validar(ctx context.Context, req PedidoValidac
 // AdaptadorHerdrScript invoca herdr-workers.sh exclusivamente em modo leitura (`estado` e `filhos`).
 // Contabiliza chamadas reais: `estado` = 1 chamada Herdr (`agent get`); `filhos` bem-sucedido =
 // 2 chamadas Herdr (`agent get` + `pane process-info`), conforme instrumento do parecer.
+// Quando HerdrBin está preenchido (ou disponível) e `herdr-workers.sh filhos` retorna `sem_filhos`,
+// corrobora a árvore real por PID (`herdr pane process-info` + `ps`) para detectar processos ativos
+// sem shell intermediário (ex.: `agy -> go -> compile`, S1).
 type AdaptadorHerdrScript struct {
-	Script string
+	Script   string
+	HerdrBin string
 }
 
 func (a AdaptadorHerdrScript) Estado(ctx context.Context, agente string) (LeituraEstadoAgente, error) {
@@ -298,6 +322,23 @@ func (a AdaptadorHerdrScript) Filhos(ctx context.Context, agente string) (Leitur
 		res.Status = "com_filhos"
 		return res, nil
 	case 0:
+		// S1: herdr-workers.sh filhos filtra apenas shells (bash/zsh/sh/dash/fish).
+		// Corrobora processos descendentes ativos sem shell (ex.: agy -> go -> compile) via PID real.
+		if res.PaneID != "" {
+			if statusProc, qtdProc, chamadasExtra := corroborarProcessosNaoShell(ctx, a.HerdrBin, res.PaneID); statusProc != "" {
+				res.ChamadasHerdr += chamadasExtra
+				if statusProc == "com_filhos" {
+					res.Status = "com_filhos"
+					res.QtdFilhos = qtdProc
+					res.IncluiNaoShel = true
+					return res, nil
+				}
+				if statusProc == "raizes_ausentes" {
+					res.Status = "raizes_ausentes"
+					return res, nil
+				}
+			}
+		}
 		res.Status = "sem_filhos"
 		return res, nil
 	case 13:
@@ -356,6 +397,136 @@ func ehSHA40Hex(s string) bool {
 		}
 	}
 	return true
+}
+
+var (
+	reVereditoRel = regexp.MustCompile(`(?im)^\s*(?:-\s*)?(?:\*\*)?(?:veredito|resultado)(?:\*\*)?\s*[:—-]\s*([a-zA-Z0-9_-]+)`)
+	reAchadosRel  = regexp.MustCompile(`(?i)bloqueante\s*=\s*(\d+)\s*[,; ]+\s*serio\s*=\s*(\d+)(?:\s*[,; ]+\s*menor\s*=\s*(\d+))?`)
+)
+
+func extrairVereditoEAchadosRelatorio(conteudo string) (veredito string, bloq, ser, men *int) {
+	if m := reVereditoRel.FindStringSubmatch(conteudo); len(m) >= 2 {
+		veredito = strings.ToLower(strings.TrimSpace(m[1]))
+	}
+	if m := reAchadosRel.FindStringSubmatch(conteudo); len(m) >= 3 {
+		if b, err := strconv.Atoi(m[1]); err == nil {
+			bloq = &b
+		}
+		if s, err := strconv.Atoi(m[2]); err == nil {
+			ser = &s
+		}
+		if len(m) >= 4 && m[3] != "" {
+			if mn, err := strconv.Atoi(m[3]); err == nil {
+				men = &mn
+			}
+		}
+	}
+	return veredito, bloq, ser, men
+}
+
+// corroborarProcessosNaoShell consulta `herdr pane process-info <pane>` + `ps -eo pid=,ppid=,comm=`
+// para detectar processos ativos descendentes das raízes do pane que não rodam sob shell (S1: ex.
+// `agy -> go -> compile`), ignorando apenas utilitários/servidores ociosos conhecidos (node/python MCP).
+func corroborarProcessosNaoShell(ctx context.Context, herdrBin, paneID string) (status string, qtd int, chamadasHerdr int64) {
+	if herdrBin == "" {
+		var err error
+		herdrBin, err = exec.LookPath("herdr")
+		if err != nil {
+			return "", 0, 0
+		}
+	}
+	outInfo, err := exec.CommandContext(ctx, herdrBin, "pane", "process-info", paneID).Output()
+	if err != nil {
+		return "", 0, 1
+	}
+	chamadasHerdr = 1
+	var pi struct {
+		Result struct {
+			ForegroundProcesses []struct {
+				PID int `json:"pid"`
+			} `json:"foreground_processes"`
+			Process struct {
+				PID int `json:"pid"`
+			} `json:"process"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(outInfo, &pi); err != nil {
+		return "", 0, chamadasHerdr
+	}
+	raizes := map[int]bool{}
+	for _, p := range pi.Result.ForegroundProcesses {
+		if p.PID > 0 {
+			raizes[p.PID] = true
+		}
+	}
+	if pi.Result.Process.PID > 0 {
+		raizes[pi.Result.Process.PID] = true
+	}
+	if len(raizes) == 0 {
+		return "raizes_ausentes", 0, chamadasHerdr
+	}
+	outPS, err := exec.CommandContext(ctx, "ps", "-eo", "pid=,ppid=,comm=").Output()
+	if err != nil {
+		return "", 0, chamadasHerdr
+	}
+	return classificarArvorePS(raizes, string(outPS)), countDescendentesAtivos(raizes, string(outPS)), chamadasHerdr
+}
+
+// classificarArvorePS e countDescendentesAtivos analisam a saída de `ps -eo pid=,ppid=,comm=`
+// por PID/PPID (nunca pgrep -f), identificando descendentes ativos mesmo sem shell intermediário.
+func classificarArvorePS(raizes map[int]bool, psOut string) string {
+	if len(raizes) == 0 {
+		return "raizes_ausentes"
+	}
+	if countDescendentesAtivos(raizes, psOut) > 0 {
+		return "com_filhos"
+	}
+	return "sem_filhos"
+}
+
+func countDescendentesAtivos(raizes map[int]bool, psOut string) int {
+	type proc struct {
+		pid, ppid int
+		comm      string
+	}
+	filhosDe := map[int][]proc{}
+	for _, line := range strings.Split(psOut, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 3 {
+			continue
+		}
+		pid, err1 := strconv.Atoi(f[0])
+		ppid, err2 := strconv.Atoi(f[1])
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		filhosDe[ppid] = append(filhosDe[ppid], proc{pid: pid, ppid: ppid, comm: strings.ToLower(f[2])})
+	}
+	visitados := map[int]bool{}
+	fila := make([]int, 0, len(raizes))
+	for r := range raizes {
+		visitados[r] = true
+		fila = append(fila, r)
+	}
+	ativos := 0
+	for len(fila) > 0 {
+		cur := fila[0]
+		fila = fila[1:]
+		for _, ch := range filhosDe[cur] {
+			if visitados[ch.pid] {
+				continue
+			}
+			visitados[ch.pid] = true
+			fila = append(fila, ch.pid)
+			// Ignora apenas processos auxiliares/MCP ociosos; qualquer build/teste/compilador/shell conta como ativo.
+			switch ch.comm {
+			case "node", "python", "python3", "mcp", "sleep":
+			default:
+				ativos++
+			}
+		}
+	}
+	return ativos
 }
 
 // ContadoresChamadas acumula custos reais de observação para registro em acompanhamento_metrica.

@@ -202,7 +202,6 @@ type Central interface {
 	ConfirmarCursorAcompanhamento(ctx context.Context, req central.PedidoConfirmacaoCursor) (central.ResultadoConfirmacaoCursor, error)
 	RegistrarMetricaAcompanhamento(ctx context.Context, m central.AmostraMetricaAcompanhamento) (bool, error)
 	ConsultarMetricasAcompanhamento(ctx context.Context, f central.FiltroMetricasAcompanhamento) (central.ResumoMetricasAcompanhamento, error)
-	RenovarHistoriaAcompanhamento(ctx context.Context) (string, error)
 
 	// Estado geral.
 	Snapshot(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
@@ -251,8 +250,7 @@ var metodos = map[string]bool{
 	"ListarEstadosObservacaoAcompanhamento": false, "VerificarReservasAcompanhamento": true,
 	"ConsultarAcompanhamento": false, "ConfirmarCursorAcompanhamento": true,
 	"RegistrarMetricaAcompanhamento": true, "ConsultarMetricasAcompanhamento": false,
-	"RenovarHistoriaAcompanhamento": true,
-	"Snapshot":                      false, "SnapshotProprio": false, "ConferirOperacao": false, "Diario": false, "RegistrarExternos": true, "RegistrarExternosOnda": true, "ConferirEscrita": false,
+	"Snapshot": false, "SnapshotProprio": false, "ConferirOperacao": false, "Diario": false, "RegistrarExternos": true, "RegistrarExternosOnda": true, "ConferirEscrita": false,
 }
 
 // Atende diz se o servidor atende o método.

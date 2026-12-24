@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -440,9 +441,14 @@ func obterHistoriaLeituraTx(ctx context.Context, tx *tx) (string, error) {
 }
 
 // RenovarHistoriaAcompanhamento renova o marcador de história da tabela acompanhamento_historia.
-// Deve ser chamado após restauração de backup ou reimportação para garantir que cursores antigos
-// detectem troca de história mesmo quando max_seq restaurado for maior que o cursor anterior.
+// Restrito ao procedimento administrativo local de restauração (sem usuário remoto no contexto;
+// nunca exposto como RPC para usuários comuns — B3).
 func (s *Store) RenovarHistoriaAcompanhamento(ctx context.Context) (string, error) {
+	if _, autenticado := UsuarioDoContexto(ctx); autenticado {
+		return "", conflito("operacao_administrativa_restrita",
+			"renovar história de acompanhamento é exclusivo do procedimento administrativo local de restauração",
+			"execute a renovação somente no servidor/processo administrativo de restauração")
+	}
 	var nova string
 	err := s.escrever(ctx, func(tx *tx) error {
 		agora := s.agora()
@@ -740,10 +746,26 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 		return EventoAcompanhamento{}, false, err
 	}
 	if obs.Tipo == TipoEventoRelatorioEntregue {
+		if obs.US == nil || obs.US.Projeto == "" || obs.US.Ref <= 0 || obs.Rodada < 1 {
+			return EventoAcompanhamento{}, false, usoAcomp("relatorio_entregue exige US e rodada >= 1")
+		}
+		papelEfetivo := strings.TrimSpace(obs.Papel)
+		if papelEfetivo == "" {
+			papelEfetivo = strings.TrimSpace(obs.Evidencia.RelatorioPapel)
+		}
+		if papelEfetivo != "planejamento" && papelEfetivo != "implementacao" && papelEfetivo != "revisao" {
+			return EventoAcompanhamento{}, false, usoAcomp("relatorio_entregue exige papel válido (planejamento, implementacao ou revisao)")
+		}
+		if obs.Evidencia.RelatorioPapel != "" && obs.Evidencia.RelatorioPapel != papelEfetivo {
+			return EventoAcompanhamento{}, false, usoAcomp("relatorio_papel diverge do papel da observação")
+		}
+		obs.Papel = papelEfetivo
+		obs.Evidencia.RelatorioPapel = papelEfetivo
+		evMap["relatorio_papel"] = papelEfetivo
 		if obs.Evidencia.RelatorioHash == "" || obs.Evidencia.SHAAlvo == "" {
 			return EventoAcompanhamento{}, false, usoAcomp("relatorio_entregue exige relatorio_hash (SHA-256) e sha_alvo (40 hex)")
 		}
-		if obs.Evidencia.RelatorioPapel == "revisao" && (obs.Evidencia.RelatorioVeredito == "" || obs.Evidencia.AchadosBloqueantes == nil || obs.Evidencia.AchadosSerios == nil) {
+		if papelEfetivo == "revisao" && (obs.Evidencia.RelatorioVeredito == "" || obs.Evidencia.AchadosBloqueantes == nil || obs.Evidencia.AchadosSerios == nil) {
 			return EventoAcompanhamento{}, false, usoAcomp("relatorio_entregue de revisão exige veredito e contagens explícitas de achados")
 		}
 	}
@@ -774,6 +796,13 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 					"execute o observador na máquina vinculada à onda")
 			}
 		} else if ondaMaq.Valid && ondaMaq.Int64 > 0 {
+			// B6: quando há usuário autenticado e a onda pertence a uma máquina específica,
+			// omitir a identidade de máquina não pode contornar a validação de afinidade.
+			if _, temUsu := UsuarioDoContexto(ctx); temUsu {
+				return conflito("maquina_obrigatoria",
+					fmt.Sprintf("onda #%d pertence à máquina %d; informe a identidade da máquina", obs.OndaID, ondaMaq.Int64),
+					"envie a observação a partir da máquina vinculada à onda")
+			}
 			maqEfetiva = ondaMaq.Int64
 		}
 
@@ -833,10 +862,10 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 		}
 		if obs.DespachoID > 0 {
 			var despOnda int64
-			var despProj string
+			var despProj, despSHA string
 			var despRef int
-			err := tx.QueryRowContext(ctx, `SELECT onda_id, projeto, ref FROM despacho_execucao WHERE id = ?`, obs.DespachoID).Scan(
-				&despOnda, &despProj, &despRef)
+			err := tx.QueryRowContext(ctx, `SELECT onda_id, projeto, ref, sha FROM despacho_execucao WHERE id = ?`, obs.DespachoID).Scan(
+				&despOnda, &despProj, &despRef, &despSHA)
 			if errors.Is(err, sql.ErrNoRows) {
 				return conflito("despacho_inexistente", fmt.Sprintf("despacho %d não encontrado", obs.DespachoID), "verifique o despacho vinculado")
 			}
@@ -846,7 +875,46 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 			if despOnda != obs.OndaID || (proj != "" && (despProj != proj || despRef != refNum)) {
 				return conflito("despacho_divergente", "despacho não pertence à onda/US informada", "reconcilie o despacho")
 			}
+			if obs.Tipo == TipoEventoRelatorioEntregue && despSHA != "" && !strings.EqualFold(despSHA, obs.Evidencia.SHAAlvo) {
+				return conflito("sha_divergente_do_despacho",
+					fmt.Sprintf("sha_alvo %s diverge do SHA %s do despacho %d", obs.Evidencia.SHAAlvo, despSHA, obs.DespachoID),
+					"valide o relatório contra o SHA real do despacho")
+			}
 			evMap["despacho_id"] = obs.DespachoID
+		}
+		// B6: em relatorio_entregue, se a US possui MR com cabeça confirmada no cache, o SHA alvo deve corresponder.
+		if obs.Tipo == TipoEventoRelatorioEntregue && proj != "" && refNum > 0 && obs.Evidencia.SHAAlvo != "" {
+			rowsMR, errMR := tx.QueryContext(ctx, `SELECT COALESCE(c.valor, '') FROM mr m
+				LEFT JOIN cache c ON c.fonte = ? AND c.chave = m.url
+				WHERE m.projeto = ? AND m.ref = ?`, FonteMR, proj, refNum)
+			if errMR != nil {
+				return errMR
+			}
+			var shasMR []string
+			for rowsMR.Next() {
+				var raw string
+				if rowsMR.Scan(&raw) == nil && raw != "" {
+					var vc valorMRCache
+					if json.Unmarshal([]byte(raw), &vc) == nil && vc.SHA != "" {
+						shasMR = append(shasMR, strings.ToLower(vc.SHA))
+					}
+				}
+			}
+			rowsMR.Close()
+			if len(shasMR) > 0 {
+				bateu := false
+				for _, sMR := range shasMR {
+					if strings.EqualFold(sMR, obs.Evidencia.SHAAlvo) {
+						bateu = true
+						break
+					}
+				}
+				if !bateu {
+					return conflito("sha_divergente_da_mr",
+						fmt.Sprintf("sha_alvo %s não corresponde a nenhuma cabeça de MR conhecida da US (%s)", obs.Evidencia.SHAAlvo, strings.Join(shasMR, ",")),
+						"revalide o relatório contra o SHA atual da PR/MR")
+				}
+			}
 		}
 
 		// Persiste estado local por tentativa (para sobreviver a reinício durante janela de graça).
@@ -910,7 +978,7 @@ func (s *Store) gravarEstadoObservacaoTx(ctx context.Context, tx *tx, maquinaID,
 }
 
 // SalvarEstadoObservacaoAcompanhamento persiste apenas o estado de observação por tentativa
-// (sem emitir evento novo), permitindo retomar contadores e janela de graça após reinício.
+// (sem emitir evento novo), validando onda, US, ciclo, máquina vinculada e reserva/geração (B6).
 func (s *Store) SalvarEstadoObservacaoAcompanhamento(ctx context.Context, st EstadoObservacaoLocal) error {
 	if st.OndaID <= 0 || st.Projeto == "" || st.Ref <= 0 || st.Ciclo < 1 || st.Rodada < 1 || st.Papel == "" {
 		return usoAcomp("estado de observação exige onda_id, projeto, ref, ciclo, rodada e papel")
@@ -919,9 +987,47 @@ func (s *Store) SalvarEstadoObservacaoAcompanhamento(ctx context.Context, st Est
 		if err := operarOnda(ctx, tx, st.OndaID); err != nil {
 			return err
 		}
+		var ondaMaq sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT maquina_id FROM onda WHERE id = ?`, st.OndaID).Scan(&ondaMaq); err != nil {
+			return err
+		}
+		maqCtxID, err := maquinaLida(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if maqCtxID == semRegistro {
+			return conflito("maquina_nao_registrada", "máquina do contexto ainda não está registrada", "registre a máquina ou rode o daemon")
+		}
 		maqID := st.MaquinaID
-		if mID, err := maquinaLida(ctx, tx); err == nil && mID > 0 {
-			maqID = mID
+		if maqCtxID > 0 {
+			if ondaMaq.Valid && ondaMaq.Int64 > 0 && ondaMaq.Int64 != maqCtxID {
+				return conflito("maquina_divergente", "onda pertence a outra máquina", "execute na máquina vinculada à onda")
+			}
+			maqID = maqCtxID
+		} else if ondaMaq.Valid && ondaMaq.Int64 > 0 {
+			if _, temUsu := UsuarioDoContexto(ctx); temUsu {
+				return conflito("maquina_obrigatoria", "onda vinculada a máquina exige identidade de máquina", "envie com X-Orq-Maquina")
+			}
+			maqID = ondaMaq.Int64
+		}
+		alvo, err := operarUS(ctx, tx, refs.US{Projeto: st.Projeto, Ref: st.Ref}, nil)
+		if err != nil {
+			return err
+		}
+		if alvo.ondaID != st.OndaID {
+			return conflito("us_fora_da_onda", "US não pertence à onda informada", "informe a onda correta")
+		}
+		if cicloAtual := cicloDaUSTx(ctx, tx, alvo.Projeto, alvo.Ref); st.Ciclo != cicloAtual {
+			return conflito("ciclo_divergente", fmt.Sprintf("ciclo %d diverge do ciclo atual %d", st.Ciclo, cicloAtual), "reconcilie o ciclo")
+		}
+		if st.ReservaID > 0 {
+			var resOnda, resGer int64
+			if err := tx.QueryRowContext(ctx, `SELECT onda_id, geracao FROM reserva WHERE id = ?`, st.ReservaID).Scan(&resOnda, &resGer); err != nil {
+				return conflito("reserva_inexistente", "reserva informada não existe", "verifique a reserva ativa")
+			}
+			if resOnda != st.OndaID || (st.ReservaGeracao > 0 && st.ReservaGeracao != resGer) {
+				return conflito("reserva_divergente", "reserva ou geração diverge da onda", "reconcilie a reserva")
+			}
 		}
 		return s.gravarEstadoObservacaoTx(ctx, tx, maqID, st.OndaID, st.Projeto, st.Ref, st.Ciclo, st)
 	})
@@ -1091,15 +1197,26 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 		limite = LimiteEventosAcompanhamentoMax
 	}
 
-	// Se o chamador pediu verificação de reservas antes de ler (ex.: limiar cruzado sem escrita),
-	// faz a checagem apenas quando tem permissão de operação e não está em leitura pura.
-	if req.VerificarReservas && !req.SomenteLeituraPura && req.OndaID > 0 {
-		margem := time.Duration(req.MargemReservaS) * time.Second
-		if margem <= 0 {
-			margem = MargemReservaVencerPadrao
+	// S4: resolve ondaID inclusive quando o chamador filtrou por --us sem --onda, antes de
+	// verificar reservas próximas de vencer/vencidas.
+	if req.VerificarReservas && !req.SomenteLeituraPura {
+		ondaRes := req.OndaID
+		if ondaRes <= 0 && req.US != nil && req.US.Projeto != "" && req.US.Ref > 0 {
+			_ = s.ler(ctx, func(tx *tx) error {
+				if alvo, err := resolverUS(ctx, tx, *req.US, coord); err == nil {
+					ondaRes = alvo.ondaID
+				}
+				return nil
+			})
 		}
-		// Ignora erro de permissão de escrita para Gerente em onda alheia (Gerente segue em leitura).
-		_, _ = s.VerificarReservasAcompanhamento(ctx, req.OndaID, margem)
+		if ondaRes > 0 {
+			margem := time.Duration(req.MargemReservaS) * time.Second
+			if margem <= 0 {
+				margem = MargemReservaVencerPadrao
+			}
+			// Ignora erro de permissão de escrita para Gerente em onda alheia (Gerente segue em leitura).
+			_, _ = s.VerificarReservasAcompanhamento(ctx, ondaRes, margem)
+		}
 	}
 
 	var resp RespostaAcompanhamento
@@ -1266,6 +1383,12 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 		}
 		loteID := offeredLote
 		if req.OferecerLote && podeMutarCursor && perm.PodeOperar {
+			// B2: não permite oferecer lote confirmável pulando eventos entre cursorSeq e desde.
+			if !reconciliar && req.DesdeSeq != nil && *req.DesdeSeq > cursorSeq {
+				return conflito("lacuna_nao_confirmavel",
+					fmt.Sprintf("desde_seq %d pula eventos após o cursor confirmado %d; não é permitido oferecer lote com lacuna", *req.DesdeSeq, cursorSeq),
+					"consulte a partir do cursor atual sem pular eventos ou use --somente-leitura")
+			}
 			loteID = gerarLoteID()
 			agora := s.agora()
 			novoTitular := ""
@@ -1277,20 +1400,21 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 			if !cursorExiste {
 				_, err = tx.ExecContext(ctx, `INSERT INTO acompanhamento_cursor
 					(usuario_id, consumidor, escopo_tipo, onda_id, projeto, ref, ciclo, maquina_id, geracao_historia,
-					 ultimo_seq, oferecido_ate_seq, oferecido_lote_id, titular_ativo, titular_vence_em, geracao, atualizado_em)
-					VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 1, ?)`,
+					 ultimo_seq, oferecido_desde_seq, oferecido_ate_seq, oferecido_lote_id, titular_ativo, titular_vence_em, geracao, atualizado_em)
+					VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
 					usuarioID, consumidor, escopo, ondaID, proj, refNum, ciclo, hist,
-					0, oferecidoAte, loteID, novoTitular, novoVence, agora)
+					0, desde, oferecidoAte, loteID, novoTitular, novoVence, agora)
 			} else {
 				novoUltimo := cursorSeq
 				if reconciliar && (motivoRec == "historia_alterada" || motivoRec == "cursor_acima_do_maximo") {
 					novoUltimo = 0
 				}
+				// B2: vincula exatamente [oferecido_desde_seq, oferecido_ate_seq] à oferta atual (sem GREATEST!).
 				_, err = tx.ExecContext(ctx, `UPDATE acompanhamento_cursor
-					SET geracao_historia = ?, ultimo_seq = ?, oferecido_ate_seq = GREATEST(oferecido_ate_seq, ?),
+					SET geracao_historia = ?, ultimo_seq = ?, oferecido_desde_seq = ?, oferecido_ate_seq = ?,
 					    oferecido_lote_id = ?, titular_ativo = ?, titular_vence_em = ?, atualizado_em = ?
 					WHERE usuario_id = ? AND consumidor = ? AND escopo_tipo = ? AND onda_id = ? AND projeto = ? AND ref = ? AND ciclo = ? AND maquina_id = 0`,
-					hist, novoUltimo, oferecidoAte, loteID, novoTitular, novoVence, agora,
+					hist, novoUltimo, desde, oferecidoAte, loteID, novoTitular, novoVence, agora,
 					usuarioID, consumidor, escopo, ondaID, proj, refNum, ciclo)
 				if reconciliar && (motivoRec == "historia_alterada" || motivoRec == "cursor_acima_do_maximo") {
 					cursorSeq = 0
@@ -1420,13 +1544,45 @@ func (s *Store) marcarEventosObsoletosTx(ctx context.Context, tx *tx, ondaID int
 
 	geracaoReserva := map[int64]int64{}
 	liberadaReserva := map[int64]bool{}
-	if rows, err := tx.QueryContext(ctx, `SELECT id, geracao, liberada_em IS NOT NULL FROM reserva WHERE onda_id = ?`, ondaID); err == nil {
+	venceReserva := map[int64]string{}
+	if rows, err := tx.QueryContext(ctx, `SELECT id, geracao, liberada_em IS NOT NULL, vence_em FROM reserva WHERE onda_id = ?`, ondaID); err == nil {
 		for rows.Next() {
 			var id, ger int64
 			var lib bool
-			if rows.Scan(&id, &ger, &lib) == nil {
+			var vem string
+			if rows.Scan(&id, &ger, &lib, &vem) == nil {
 				geracaoReserva[id] = ger
 				liberadaReserva[id] = lib
+				venceReserva[id] = vem
+			}
+		}
+		rows.Close()
+	}
+
+	// S1: carrega o maior seq de relatorio_entregue e estados de atividade/superação por (US, ciclo, rodada).
+	maxSeqEntrega := map[string]int64{}
+	if rows, err := tx.QueryContext(ctx, `SELECT projeto, ref, ciclo, rodada, MAX(seq) FROM acompanhamento_evento
+		WHERE onda_id = ? AND tipo = ? GROUP BY projeto, ref, ciclo, rodada`, ondaID, TipoEventoRelatorioEntregue); err == nil {
+		for rows.Next() {
+			var p string
+			var r, c, rod int
+			var mseq int64
+			if rows.Scan(&p, &r, &c, &rod, &mseq) == nil {
+				maxSeqEntrega[fmt.Sprintf("%s/%d:c%d:r%d", p, r, c, rod)] = mseq
+			}
+		}
+		rows.Close()
+	}
+	estadoObsWorkingOuSuperado := map[string]string{}
+	if rows, err := tx.QueryContext(ctx, `SELECT projeto, ref, ciclo, rodada, estado_observado, COALESCE(alerta_superado_em, atualizado_em)
+		FROM acompanhamento_observacao_estado WHERE onda_id = ?`, ondaID); err == nil {
+		for rows.Next() {
+			var p, est, em string
+			var r, c, rod int
+			if rows.Scan(&p, &r, &c, &rod, &est, &em) == nil {
+				if est == ObsEstadoWorking || est == ObsEstadoEntregaTardia {
+					estadoObsWorkingOuSuperado[fmt.Sprintf("%s/%d:c%d:r%d", p, r, c, rod)] = em
+				}
 			}
 		}
 		rows.Close()
@@ -1469,6 +1625,29 @@ func (s *Store) marcarEventosObsoletosTx(ctx context.Context, tx *tx, ondaID int
 						ev.MotivoObsoleto = "geracao_reserva_superada"
 						ev.AcaoPossivel = AcaoIgnorarObsoleto
 					}
+				}
+				// S4: se a reserva foi renovada na mesma geração (vence_em atual > vence_em do alerta), invalida o alerta antigo.
+				if !ev.Obsoleto {
+					if vEv, _ := ev.Evidencia["vence_em"].(string); vEv != "" {
+						if vAt, okV := venceReserva[rid]; okV && vAt != "" && vAt > vEv {
+							ev.Obsoleto = true
+							ev.MotivoObsoleto = "reserva_renovada"
+							ev.AcaoPossivel = AcaoIgnorarObsoleto
+						}
+					}
+				}
+			}
+		case TipoEventoWorkerParado, TipoEventoFimBackground:
+			if ev.US != "" && ev.Ciclo > 0 && ev.Rodada > 0 {
+				k := fmt.Sprintf("%s:c%d:r%d", ev.US, ev.Ciclo, ev.Rodada)
+				if mseq, ok := maxSeqEntrega[k]; ok && mseq > ev.Seq {
+					ev.Obsoleto = true
+					ev.MotivoObsoleto = "superado_por_relatorio_entregue"
+					ev.AcaoPossivel = AcaoIgnorarObsoleto
+				} else if emSup, ok := estadoObsWorkingOuSuperado[k]; ok && emSup >= ev.RegistradoEm {
+					ev.Obsoleto = true
+					ev.MotivoObsoleto = "superado_por_atividade_ou_entrega"
+					ev.AcaoPossivel = AcaoIgnorarObsoleto
 				}
 			}
 		case TipoEventoRelatorioEntregue, TipoEventoRelatorioInvalido:
@@ -1543,12 +1722,12 @@ func (s *Store) avaliarSaudeFontesTx(ctx context.Context, tx *tx, ondaID int64, 
 		}
 	}
 
-	// 2. Cache Herdr da máquina da onda.
+	// 2. Cache Herdr da máquina da onda (S5: cache.go grava a chave decimal strconv.FormatInt(maqID, 10)).
 	var herdrVal, herdrEm, herdrErroCod, herdrErroMsg sql.NullString
 	var herdrErr error
 	if maqID.Valid && maqID.Int64 > 0 {
 		herdrErr = tx.QueryRowContext(ctx, `SELECT valor, valor_em, erro_codigo, erro_mensagem FROM cache WHERE fonte = ? AND chave = ?`,
-			FonteHerdr, fmt.Sprintf("maquina:%d", maqID.Int64)).Scan(&herdrVal, &herdrEm, &herdrErroCod, &herdrErroMsg)
+			FonteHerdr, strconv.FormatInt(maqID.Int64, 10)).Scan(&herdrVal, &herdrEm, &herdrErroCod, &herdrErroMsg)
 		if errors.Is(herdrErr, sql.ErrNoRows) {
 			herdrErr = tx.QueryRowContext(ctx, `SELECT valor, valor_em, erro_codigo, erro_mensagem FROM cache WHERE fonte = ? AND chave = ''`, FonteHerdr).Scan(&herdrVal, &herdrEm, &herdrErroCod, &herdrErroMsg)
 		}
@@ -1624,11 +1803,17 @@ func (s *Store) avaliarSaudeFontesTx(ctx context.Context, tx *tx, ondaID int64, 
 	}
 
 	// 4. Último estado de fonte_indisponivel / estado_desconhecido registrado no feed sem recuperação posterior.
-	if rows, err := tx.QueryContext(ctx, `SELECT tipo, projeto, ref, evidencia_json, registrado_em
+	// S5: isola por US quando a consulta é por US (não vaza indisponibilidade de outra US no recorte).
+	qSaude := `SELECT tipo, projeto, ref, evidencia_json, registrado_em
 		FROM acompanhamento_evento
-		WHERE onda_id = ? AND tipo IN (?, ?, ?)
-		ORDER BY seq DESC LIMIT 20`,
-		ondaID, TipoEventoFonteIndisponivel, TipoEventoFonteRecuperada, TipoEventoEstadoDesconhecido); err == nil {
+		WHERE onda_id = ? AND tipo IN (?, ?, ?)`
+	argsSaude := []any{ondaID, TipoEventoFonteIndisponivel, TipoEventoFonteRecuperada, TipoEventoEstadoDesconhecido}
+	if proj != "" && refNum > 0 {
+		qSaude += ` AND ((projeto = ? AND ref = ?) OR (projeto = '' AND ref = 0))`
+		argsSaude = append(argsSaude, proj, refNum)
+	}
+	qSaude += ` ORDER BY seq DESC LIMIT 50`
+	if rows, err := tx.QueryContext(ctx, qSaude, argsSaude...); err == nil {
 		vistos := map[string]bool{}
 		for rows.Next() {
 			var tp, ep, evJSON, regEm string
@@ -1783,13 +1968,13 @@ func (s *Store) ConfirmarCursorAcompanhamento(ctx context.Context, req PedidoCon
 		}
 		usuarioID := usuarioChaveCursor(ctx)
 
-		var id, ultimoSeq, offeredSeq, gerCursor int64
+		var id, ultimoSeq, offeredDesde, offeredSeq, gerCursor int64
 		var offeredLote, titularAtivo, titularVence string
-		err = tx.QueryRowContext(ctx, `SELECT id, ultimo_seq, oferecido_ate_seq, oferecido_lote_id, titular_ativo, titular_vence_em, geracao
+		err = tx.QueryRowContext(ctx, `SELECT id, ultimo_seq, oferecido_desde_seq, oferecido_ate_seq, oferecido_lote_id, titular_ativo, titular_vence_em, geracao
 			FROM acompanhamento_cursor
 			WHERE usuario_id = ? AND consumidor = ? AND escopo_tipo = ? AND onda_id = ? AND projeto = ? AND ref = ? AND ciclo = ? AND maquina_id = 0`,
 			usuarioID, consumidor, escopo, ondaID, proj, refNum, ciclo).Scan(
-			&id, &ultimoSeq, &offeredSeq, &offeredLote, &titularAtivo, &titularVence, &gerCursor)
+			&id, &ultimoSeq, &offeredDesde, &offeredSeq, &offeredLote, &titularAtivo, &titularVence, &gerCursor)
 		if errors.Is(err, sql.ErrNoRows) {
 			return conflito("cursor_nao_oferecido",
 				"não há lote oferecido para este consumidor e escopo",
@@ -1799,16 +1984,26 @@ func (s *Store) ConfirmarCursorAcompanhamento(ctx context.Context, req PedidoCon
 			return err
 		}
 
-		if titularAtivo != "" && req.Titular != "" && titularAtivo != req.Titular && titularVence != "" {
+		// B2: se há titular exclusivo vigente, exige correspondência exata (omitir titular é recusado).
+		if titularAtivo != "" && titularVence != "" {
 			if tv, errT := time.Parse(time.RFC3339, titularVence); errT == nil && tv.After(s.relogio()) {
-				return conflito("cursor_titular_divergente",
-					"outro titular detém o lote ativo deste cursor",
-					"releia o acompanhamento antes de confirmar")
+				if strings.TrimSpace(req.Titular) != titularAtivo {
+					return conflito("cursor_titular_divergente",
+						"outro titular detém o lote ativo deste cursor (informe o titular correspondente)",
+						"releia o acompanhamento antes de confirmar")
+				}
 			}
 		}
 
+		// B2: exige lote_id explícito compatível com a oferta efetiva.
+		if offeredLote != "" && strings.TrimSpace(req.LoteID) != offeredLote {
+			return conflito("lote_divergente",
+				fmt.Sprintf("lote %q diverge do lote oferecido %q", req.LoteID, offeredLote),
+				"releia o acompanhamento e informe o lote_id da oferta atual")
+		}
+
 		// Repetição exata é inerte (idempotente).
-		if req.ConfirmarSeq == ultimoSeq && (req.LoteID == "" || req.LoteID == offeredLote) {
+		if req.ConfirmarSeq == ultimoSeq {
 			res = ResultadoConfirmacaoCursor{
 				Alterado:        false,
 				GeracaoHistoria: histAtual,
@@ -1819,6 +2014,11 @@ func (s *Store) ConfirmarCursorAcompanhamento(ctx context.Context, req PedidoCon
 			return nil
 		}
 
+		if offeredDesde > ultimoSeq {
+			return conflito("lacuna_nao_confirmavel",
+				fmt.Sprintf("a oferta iniciou em %d acima do cursor confirmado %d", offeredDesde, ultimoSeq),
+				"releia o acompanhamento a partir do cursor confirmado")
+		}
 		if req.ConfirmarSeq > offeredSeq {
 			return conflito("cursor_acima_do_oferecido",
 				fmt.Sprintf("não é permitido confirmar seq %d acima do limite oferecido %d", req.ConfirmarSeq, offeredSeq),
@@ -1833,11 +2033,6 @@ func (s *Store) ConfirmarCursorAcompanhamento(ctx context.Context, req PedidoCon
 			return conflito("cursor_conflito",
 				fmt.Sprintf("cursor esperado %d diverge do cursor atual %d", req.EsperadoSeq, ultimoSeq),
 				"releia o acompanhamento antes de confirmar")
-		}
-		if req.LoteID != "" && offeredLote != "" && req.LoteID != offeredLote {
-			return conflito("lote_divergente",
-				fmt.Sprintf("lote %q diverge do lote oferecido %q", req.LoteID, offeredLote),
-				"releia o acompanhamento para obter um lote atual")
 		}
 
 		novaGer := gerCursor + 1
