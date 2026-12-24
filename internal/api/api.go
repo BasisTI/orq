@@ -152,6 +152,7 @@ type Central interface {
 	IniciarDespachoExecucao(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoIniciarDespacho) (central.ResultadoDespachoExecucao, error)
 	ReivindicarEfeitoDespacho(ctx context.Context, coord *central.Coordenador, p central.PedidoEfeitoDespacho) (central.EfeitoDespachoLock, error)
 	ConcluirEfeitoDespacho(ctx context.Context, coord *central.Coordenador, p central.PedidoEfeitoDespacho) (central.EfeitoDespachoLock, error)
+	VincularDestinoDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoVinculoDestinoDespacho) (central.DespachoExecucao, error)
 	AtualizarDespachoExecucao(ctx context.Context, coord *central.Coordenador, ref refs.US, a central.AtualizacaoDespachoExecucao) (central.DespachoExecucao, error)
 	ReivindicarEnvioDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoEnvioDespacho) (central.ResultadoEnvioDespacho, error)
 	ConfirmarEnvioDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoConfirmacaoEnvioDespacho) (central.DespachoExecucao, error)
@@ -224,7 +225,7 @@ var metodos = map[string]bool{
 	"ReservarCapacidade": true, "RenovarReserva": true, "LiberarReserva": true, "ConferirReserva": false,
 	"ListarReservas": false, "CapacidadeMaquina": false, "DefinirCapacidadeMaquina": true,
 	"RegistrarDespacho": true, "RegistrarConferenciaDespacho": true,
-	"PlanejarDespacho": false, "IniciarDespachoExecucao": true, "ReivindicarEfeitoDespacho": true, "ConcluirEfeitoDespacho": true,
+	"PlanejarDespacho": false, "IniciarDespachoExecucao": true, "ReivindicarEfeitoDespacho": true, "ConcluirEfeitoDespacho": true, "VincularDestinoDespacho": true,
 	"AtualizarDespachoExecucao": true, "ReivindicarEnvioDespacho": true, "ConfirmarEnvioDespacho": true, "AbrirDecisaoReenvioDespacho": true,
 	"ConsultarDespachoExecucao": false, "PlanejarTransicao": false, "IniciarTransicao": true, "AtualizarTransicao": true, "ConsultarTransicaoExecucao": false,
 	"SolicitarRetomada": true, "AtualizarRetomada": true, "ListarRetomadas": false, "RegistrarIntervencaoDespacho": true, "AbrirDecisaoReenvio": true,

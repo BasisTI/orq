@@ -449,29 +449,64 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	}
 
 	// 6. Preparação de tab e pane sem foco no workspace real (S1/B8: mutex efêmero serializando a aba + reconciliação)
-	// e vinculação write-ahead da sessão inicial (B3 R7).
-	paneID := ""
-	if ex.PaneID != nil {
-		paneID = *ex.PaneID
-	}
-	sessaoID := ""
-	if ex.SessaoID != nil {
-		sessaoID = *ex.SessaoID
-	}
+	// e separação estrita entre painel esperado e sessão observada com vínculo controlado na Store (B3 R8).
+	workspaceEsperado := strings.TrimSpace(opts.WorkspaceID)
 	agenteNome := strings.TrimSpace(opts.AgenteNome)
 	if agenteNome == "" && ex.AgenteNome != nil {
 		agenteNome = *ex.AgenteNome
 	}
+	// B3 (R8): valida integridade dos vínculos persistidos na execução e na reserva antes de observar o Herdr.
+	for _, campo := range []struct {
+		nome string
+		val  *string
+	}{
+		{"workspace_id", ex.WorkspaceID},
+		{"tab_id", ex.TabID},
+		{"pane_id", ex.PaneID},
+		{"agente_nome", ex.AgenteNome},
+		{"sessao_id", ex.SessaoID},
+	} {
+		if campo.val != nil && (strings.TrimSpace(*campo.val) == "" || *campo.val != strings.TrimSpace(*campo.val)) {
+			return res, erroConflito("destino_inconsistente",
+				fmt.Sprintf("despacho %d possui %s inválido persistido (%q); adoção automática bloqueada", ex.ID, campo.nome, *campo.val),
+				"reconcilie o estado inconsistente ou abra nova tentativa")
+		}
+	}
+	if reserva.PaneID != nil && *reserva.PaneID != "" && ex.PaneID != nil && *ex.PaneID != "" && *reserva.PaneID != *ex.PaneID {
+		return res, erroConflito("destino_inconsistente",
+			fmt.Sprintf("reserva %d está vinculada ao pane %q, mas despacho %d está vinculado ao pane %q", reserva.ID, *reserva.PaneID, ex.ID, *ex.PaneID),
+			"reconcilie a contradição de pane ou abra nova tentativa")
+	}
+	if ex.WorkspaceID != nil && *ex.WorkspaceID != "" && workspaceEsperado != *ex.WorkspaceID {
+		return res, erroConflito("workspace_divergente",
+			fmt.Sprintf("despacho %d está vinculado ao workspace %q, recebido %q", ex.ID, *ex.WorkspaceID, workspaceEsperado),
+			"use o workspace vinculado à tentativa ou abra nova tentativa")
+	}
+	if ex.AgenteNome != nil && *ex.AgenteNome != "" && agenteNome != *ex.AgenteNome {
+		return res, erroConflito("agente_divergente",
+			fmt.Sprintf("despacho %d está vinculado ao agente %q, recebido %q", ex.ID, *ex.AgenteNome, agenteNome),
+			"use o agente vinculado à tentativa ou abra nova tentativa")
+	}
 
-	// B3 (R7): quando a tentativa ainda não possui vínculo de sessão persistido na Store, abre um
-	// lock write-ahead (vinculo_sessao) ANTES de observar o Herdr. Se a persistência do vínculo
-	// inicial falhar antes do commit na Store (ou o processo cair no meio), vinculo_sessao fica
-	// incerto/em andamento e nenhuma retomada sem vínculo gravado pode adotar outra sessão. Se o
-	// commit chegou à Store mas a resposta se perdeu, a retomada já encontra ex.SessaoID preenchido,
-	// recusa qualquer substituta e recupera legitimamente a sessão original.
+	paneEsperado := ""
+	if ex.PaneID != nil {
+		paneEsperado = *ex.PaneID
+	} else if reserva.PaneID != nil && *reserva.PaneID != "" {
+		paneEsperado = *reserva.PaneID
+	}
+	sessaoVinculada := ""
+	if ex.SessaoID != nil {
+		sessaoVinculada = *ex.SessaoID
+	}
+
+	// B3 (R7/R8): quando a tentativa ainda não possui vínculo de sessão persistido na Store, abre
+	// o lock write-ahead (vinculo_sessao) ANTES de observar o Herdr. Efeito vinculo_sessao já
+	// concluído sem ex.SessaoID indica estado inconsistente e bloqueia adoção automática de outra
+	// sessão. Falha antes do commit mantém vinculo_sessao incerto/em andamento; perda da resposta
+	// após commit já encontra ex.SessaoID preenchido na releitura da Store.
 	vinculoLock := fmt.Sprintf("despacho:%d:vinculo_sessao", ex.ID)
 	segurandoVinculoLock := false
-	if ex.SessaoID == nil || *ex.SessaoID == "" {
+	if sessaoVinculada == "" {
 		lkVinc, vErr := st.ReivindicarEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
 			Chave:      vinculoLock,
 			Titular:    titularAtivo,
@@ -482,9 +517,12 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 				fmt.Sprintf("vinculação inicial de sessão do despacho %d não foi confirmada na Store (%v); envio bloqueado", ex.ID, vErr),
 				"reconcilie a sessão real do agente ou abra nova tentativa explícita")
 		}
-		if !lkVinc.JaConcluido {
-			segurandoVinculoLock = true
+		if lkVinc.JaConcluido {
+			return res, erroConflito("vinculo_sessao_inconsistente",
+				fmt.Sprintf("efeito %q está concluído sem sessão vinculada no despacho %d; adoção automática bloqueada", vinculoLock, ex.ID),
+				"reconcilie o estado inconsistente ou abra nova tentativa explícita")
 		}
+		segurandoVinculoLock = true
 	}
 	liberarVinculoSemObservacao := func() {
 		if !segurandoVinculoLock {
@@ -498,26 +536,68 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 			Liberar:    true,
 		})
 	}
-	persistirVinculoInicial := func(paneVinc, sessVinc string) error {
-		if !segurandoVinculoLock || strings.TrimSpace(sessVinc) == "" {
+	// B3 (R8): a recusa por identidade divergente grava apenas diagnóstico (falha_parcial + motivo)
+	// sem alterar campos de destino na Store.
+	recusarIdentidade := func(codigo, mot, rec string) (ResultadoExecucao, error) {
+		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+			EtapaAtual: "conferencia_identidade", Estado: central.DespachoFalhaParcial,
+			MotivoErro: &mot,
+		})
+		return res, erroConflito(codigo, mot, rec)
+	}
+	persistirVinculoPane := func(tabVinc, paneVinc string) error {
+		if paneVinc == "" {
 			return nil
 		}
-		pCopy := strings.TrimSpace(paneVinc)
-		sCopy := strings.TrimSpace(sessVinc)
-		agCopy := agenteNome
-		wsCopy := opts.WorkspaceID
-		atu := central.AtualizacaoDespachoExecucao{
+		wsCopy := workspaceEsperado
+		pCopy := paneVinc
+		ped := central.PedidoVinculoDestinoDespacho{
 			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
-			EtapaAtual: "vinculo_sessao", Estado: central.DespachoPreparando,
-			WorkspaceID: &wsCopy, AgenteNome: &agCopy, SessaoID: &sCopy,
+			EtapaAtual: "vinculo_pane", WorkspaceID: &wsCopy, PaneID: &pCopy,
 		}
-		if pCopy != "" {
-			atu.PaneID = &pCopy
+		if tabVinc != "" {
+			tCopy := tabVinc
+			ped.TabID = &tCopy
 		}
-		exVinc, uerr := st.AtualizarDespachoExecucao(ctx, coord, opts.US, atu)
+		if agenteNome != "" {
+			agCopy := agenteNome
+			ped.AgenteNome = &agCopy
+		}
+		exVinc, uerr := st.VincularDestinoDespacho(ctx, coord, opts.US, ped)
 		if uerr != nil {
-			// Marca incerto na Store (se também falhar por rede offline, o lock segue em_andamento
-			// até expirar e converte-se em incerto). Nunca libera sem confirmação do vínculo!
+			return uerr
+		}
+		ex = exVinc
+		if ex.PaneID != nil && *ex.PaneID != "" {
+			paneEsperado = *ex.PaneID
+		}
+		return nil
+	}
+	persistirVinculoSessao := func(tabVinc, paneVinc, sessVinc string) error {
+		if !segurandoVinculoLock {
+			return nil
+		}
+		wsCopy := workspaceEsperado
+		pCopy := paneVinc
+		sCopy := sessVinc
+		ped := central.PedidoVinculoDestinoDespacho{
+			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+			EtapaAtual: "vinculo_sessao", WorkspaceID: &wsCopy, PaneID: &pCopy, SessaoID: &sCopy,
+		}
+		if tabVinc != "" {
+			tCopy := tabVinc
+			ped.TabID = &tCopy
+		}
+		if agenteNome != "" {
+			agCopy := agenteNome
+			ped.AgenteNome = &agCopy
+		}
+		exVinc, uerr := st.VincularDestinoDespacho(ctx, coord, opts.US, ped)
+		if uerr != nil {
+			// Falha de persistência sem prova do commit: mantém vinculo_sessao incerto (nunca libera).
+			// Se o commit ocorreu e só a resposta se perdeu, a releitura da Store na retomada já
+			// encontrará ex.SessaoID preenchido e recuperará o destino original com segurança.
 			segurandoVinculoLock = false
 			_, _ = st.ConcluirEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
 				Chave:      vinculoLock,
@@ -530,6 +610,12 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 				"confira o vínculo na Store antes de retomar ou abra nova tentativa")
 		}
 		ex = exVinc
+		if ex.PaneID != nil && *ex.PaneID != "" {
+			paneEsperado = *ex.PaneID
+		}
+		if ex.SessaoID != nil && *ex.SessaoID != "" {
+			sessaoVinculada = *ex.SessaoID
+		}
 		segurandoVinculoLock = false
 		_, _ = st.ConcluirEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
 			Chave:      vinculoLock,
@@ -540,7 +626,7 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		return nil
 	}
 
-	abaLock := fmt.Sprintf("aba-lock:%d:%s:%d", ex.MaquinaID, opts.WorkspaceID, ex.OndaID)
+	abaLock := fmt.Sprintf("aba-lock:%d:%s:%d", ex.MaquinaID, workspaceEsperado, ex.OndaID)
 	_, lerr := st.ReivindicarEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
 		Chave:      abaLock,
 		Titular:    titularAtivo,
@@ -584,15 +670,18 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		return res, serr
 	}
 
-	// B3: na reutilização de agente existente, exige nome + workspace + kind + CWD + não working/blocked!
+	// B3: na reutilização de agente existente, exige nome + workspace + kind + CWD + não working/blocked
+	// e compara contra o painel esperado já vinculado, sem nunca substituí-lo por pane divergente.
 	kindEsperado := kindDoHarness(opts.Contrato.Escolhido.Harness)
 	paneCWD := map[string]string{}
 	for _, p := range snap.Panes {
 		paneCWD[p.ID] = p.CWD
 	}
 	agenteVivo := false
+	tabEsperada := ""
+	sessaoSnapshot := ""
 	for _, ag := range snap.Agents {
-		if ag.Name == agenteNome && ag.WorkspaceID == opts.WorkspaceID {
+		if ag.Name == agenteNome && ag.WorkspaceID == workspaceEsperado {
 			if ag.Kind != "" && kindDoHarness(ag.Kind) != kindEsperado {
 				liberarAba(false)
 				liberarVinculoSemObservacao()
@@ -611,21 +700,35 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 				return res, erroConflito("agente_ocupado",
 					fmt.Sprintf("agente %q já está %s no pane %s", agenteNome, ag.Status, ag.PaneID), "")
 			}
-			paneID = ag.PaneID
-			sessaoID = ag.SessionID
+			if strings.TrimSpace(ag.PaneID) == "" || ag.PaneID != strings.TrimSpace(ag.PaneID) {
+				liberarAba(false)
+				liberarVinculoSemObservacao()
+				return recusarIdentidade("pane_divergente",
+					fmt.Sprintf("snapshot trouxe pane inválido %q para o agente %q", ag.PaneID, agenteNome),
+					"confira o pane real do agente antes de enviar")
+			}
+			if paneEsperado != "" && ag.PaneID != paneEsperado {
+				liberarAba(false)
+				liberarVinculoSemObservacao()
+				return recusarIdentidade("pane_divergente",
+					fmt.Sprintf("pane do agente %q mudou de %q (vínculo da tentativa) para %q na retomada", agenteNome, paneEsperado, ag.PaneID),
+					"reconcilie o pane real ou abra nova tentativa antes de enviar")
+			}
+			paneEsperado = ag.PaneID
+			sessaoSnapshot = ag.SessionID
 			agenteVivo = true
 			break
 		}
 	}
 
-	if paneID == "" {
+	if paneEsperado == "" {
 		tabLabel := opts.OndaNome + "-workers"
 		if opts.OndaNome == "" {
 			tabLabel = fmt.Sprintf("onda-%d-workers", ex.OndaID)
 		}
 		var tabID, paneExistenteNaTab string
 		for _, tb := range snap.Tabs {
-			if tb.WorkspaceID == opts.WorkspaceID && tb.Label == tabLabel {
+			if tb.WorkspaceID == workspaceEsperado && tb.Label == tabLabel {
 				tabID = tb.ID
 				break
 			}
@@ -647,7 +750,7 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		}
 		if paneExistenteNaTab == "" {
 			var cerr error
-			tabID, paneID, cerr = ad.Herdr.CriarTab(ctx, opts.WorkspaceID, opts.WorktreeDir, tabLabel, envPane)
+			tabID, paneEsperado, cerr = ad.Herdr.CriarTab(ctx, workspaceEsperado, opts.WorktreeDir, tabLabel, envPane)
 			if cerr != nil {
 				liberarAba(true)
 				liberarVinculoSemObservacao()
@@ -664,7 +767,7 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 				dir = "down"
 			}
 			var perr error
-			paneID, perr = ad.Herdr.DividirPane(ctx, paneExistenteNaTab, dir, opts.WorktreeDir, envPane)
+			paneEsperado, perr = ad.Herdr.DividirPane(ctx, paneExistenteNaTab, dir, opts.WorktreeDir, envPane)
 			if perr != nil {
 				liberarAba(true)
 				liberarVinculoSemObservacao()
@@ -677,38 +780,34 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 			}
 		}
 		if opts.PaneRotulo != "" {
-			_ = ad.Herdr.RenomearPane(ctx, paneID, opts.PaneRotulo)
+			_ = ad.Herdr.RenomearPane(ctx, paneEsperado, opts.PaneRotulo)
 		}
-		_ = tabID
+		tabEsperada = tabID
 	}
 	liberarAba(false)
 
-	// B3 (R7): se o agente já existia com sessão no snapshot e a execução ainda não tinha vínculo
-	// gravado, persiste esse vínculo inicial AGORA (antes de consultar EstadoAgente ou prosseguir).
-	if agenteVivo && sessaoID != "" && segurandoVinculoLock {
-		if perr := persistirVinculoInicial(paneID, sessaoID); perr != nil {
-			return res, perr
+	// B3 (R8): valida sessão do snapshot contra o vínculo já persistido antes de qualquer outra ação.
+	if agenteVivo && sessaoSnapshot != "" {
+		if strings.TrimSpace(sessaoSnapshot) == "" || sessaoSnapshot != strings.TrimSpace(sessaoSnapshot) {
+			liberarVinculoSemObservacao()
+			return recusarIdentidade("destino_invalido",
+				fmt.Sprintf("snapshot trouxe sessão inválida %q para o agente %q", sessaoSnapshot, agenteNome),
+				"confira a sessão real do agente antes de enviar")
+		}
+		if sessaoVinculada != "" && sessaoSnapshot != sessaoVinculada {
+			return recusarIdentidade("sessao_alterada",
+				fmt.Sprintf("sessão do agente %q mudou de %q para %q na retomada", agenteNome, sessaoVinculada, sessaoSnapshot),
+				"reconcilie a troca de sessão ou abra nova tentativa antes de enviar")
 		}
 	}
 
-	// B3: se a execução já tinha pane vinculado e o snapshot trouxe outro pane, recusa antes de
-	// renovar a reserva com o pane divergente.
-	if ex.PaneID != nil && *ex.PaneID != "" && paneID != "" && paneID != *ex.PaneID {
-		mot := fmt.Sprintf("pane do agente %q mudou de %q (vínculo da tentativa) para %q na retomada", agenteNome, *ex.PaneID, paneID)
-		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
-			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
-			EtapaAtual: "conferencia_identidade", Estado: central.DespachoFalhaParcial, MotivoErro: &mot,
-		})
-		return res, erroConflito("pane_divergente", mot, "reconcilie o pane real ou abra nova tentativa antes de enviar")
-	}
-
-	// Vincula pane_id à reserva via RenovarReserva (mantendo fencing).
-	if paneID != "" {
+	// Fixa o painel esperado na reserva via RenovarReserva (mantendo fencing).
+	if paneEsperado != "" {
 		if _, rerr := st.RenovarReserva(ctx, coord, central.PedidoRenovacao{
 			ID:      reserva.ID,
 			Dono:    coordNome,
 			Geracao: reserva.Geracao,
-			PaneID:  &paneID,
+			PaneID:  &paneEsperado,
 			TTLMS:   opts.TTLReserva.Milliseconds(),
 		}); rerr != nil {
 			liberarVinculoSemObservacao()
@@ -716,23 +815,36 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		}
 	}
 
+	// B3 (R8): fixa o vínculo controlado na Store antes de avançar para StartAgente/EstadoAgente.
+	// Se o snapshot válido já identificou A no painel esperado, preserva (painel esperado + A) agora.
+	// Caso contrário, fixa somente o painel esperado (sem sessão) e mantém a restrição até observar
+	// a primeira sessão válida nesse mesmo painel esperado.
+	if agenteVivo && sessaoSnapshot != "" && segurandoVinculoLock {
+		if perr := persistirVinculoSessao(tabEsperada, paneEsperado, sessaoSnapshot); perr != nil {
+			return res, perr
+		}
+	} else if paneEsperado != "" {
+		if perr := persistirVinculoPane(tabEsperada, paneEsperado); perr != nil {
+			liberarVinculoSemObservacao()
+			return res, perr
+		}
+	}
+
 	// 7. Inicia o agente via herdr-workers.sh start se ainda não está vivo.
-	if !agenteVivo && paneID != "" && agenteNome != "" {
-		stRes, stErr := ad.Herdr.StartAgente(ctx, kindEsperado, agenteNome, paneID, opts.ArgsAgente)
+	if !agenteVivo && paneEsperado != "" && agenteNome != "" {
+		stRes, stErr := ad.Herdr.StartAgente(ctx, kindEsperado, agenteNome, paneEsperado, opts.ArgsAgente)
 		if stErr != nil || stRes.Sinal == "falhou" || stRes.Sinal == "uso" {
 			liberarVinculoSemObservacao()
 			mot := fmt.Sprintf("herdr-workers.sh start falhou: %s (%v)", stRes.Resumo, stErr)
 			_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
 				ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
-				EtapaAtual: "start_agente", Estado: central.DespachoFalhaParcial, PaneID: &paneID, MotivoErro: &mot,
+				EtapaAtual: "start_agente", Estado: central.DespachoFalhaParcial, MotivoErro: &mot,
 			})
 			return res, erroConflito("start_agente_falhou", mot, "verifique o pane e tente novamente")
 		}
 	}
 
 	// 8. Lê estado/sessão real, filhos em background e texto visível do pane para conferir identidade e modelo (B3/B6).
-	paneSnapshot := paneID
-	sessaoSnapshot := sessaoID
 	estAg, eerr := ad.Herdr.EstadoAgente(ctx, agenteNome)
 	if eerr != nil || estAg.Estado == "sumiu" || estAg.Estado == "erro" {
 		liberarVinculoSemObservacao()
@@ -740,74 +852,67 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	}
 	if estAg.Agente != "" && estAg.Agente != agenteNome {
 		liberarVinculoSemObservacao()
-		return res, erroConflito("agente_divergente", fmt.Sprintf("estado retornou agente %q, esperado %q", estAg.Agente, agenteNome), "")
+		return recusarIdentidade("agente_divergente",
+			fmt.Sprintf("estado retornou agente %q, esperado %q", estAg.Agente, agenteNome),
+			"confira a identidade do agente antes de enviar")
 	}
 	if estAg.Estado == "working" || estAg.Estado == "blocked" {
 		liberarVinculoSemObservacao()
 		return res, erroConflito("agente_ocupado", fmt.Sprintf("agente %q está %s antes do envio", agenteNome, estAg.Estado), "")
 	}
-	// B3 (R7): para agente recém-iniciado (ou snapshot sem session_id), grava o vínculo inicial
-	// observado na primeira leitura de estado antes de avançar para modelo/envio.
-	if segurandoVinculoLock {
-		if strings.TrimSpace(estAg.Sessao) != "" {
-			paneVinc := paneSnapshot
-			if estAg.Pane != "" {
-				paneVinc = estAg.Pane
-			}
-			if perr := persistirVinculoInicial(paneVinc, estAg.Sessao); perr != nil {
-				return res, perr
-			}
-		} else {
-			liberarVinculoSemObservacao()
-		}
-	}
-	// B3 (R5/R7): a recusa por identidade divergente NUNCA grava o pane ou a sessão divergentes
-	// como vínculo da tentativa. O vínculo inicial já foi persistido antes de EstadoAgente em
-	// vinculo_sessao; aqui só se registra o motivo da recusa, preservando ex.PaneID/ex.SessaoID.
-	recusarIdentidade := func(codigo, mot, rec string) (ResultadoExecucao, error) {
-		atu := central.AtualizacaoDespachoExecucao{
-			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
-			EtapaAtual: "conferencia_identidade", Estado: central.DespachoFalhaParcial,
-			MotivoErro: &mot,
-		}
-		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, atu)
-		return res, erroConflito(codigo, mot, rec)
-	}
-	if ex.PaneID != nil && *ex.PaneID != "" && estAg.Pane != "" && estAg.Pane != *ex.PaneID {
+	// B3 (R8): valida o painel observado contra o painel esperado ANTES de persistir qualquer sessão.
+	// Uma leitura de outro painel só produz diagnóstico (falha_parcial); nunca substitui o painel
+	// esperado nem fornece sua sessão, e permite nova leitura do painel esperado quando rejeitada
+	// antes da persistência.
+	if paneEsperado != "" && estAg.Pane != "" && estAg.Pane != paneEsperado {
+		liberarVinculoSemObservacao()
 		return recusarIdentidade("pane_divergente",
-			fmt.Sprintf("pane do agente %q mudou de %q (vínculo da tentativa) para %q na retomada", agenteNome, *ex.PaneID, estAg.Pane),
-			"reconcilie o pane real ou abra nova tentativa antes de enviar")
-	}
-	if paneSnapshot != "" && estAg.Pane != "" && estAg.Pane != paneSnapshot {
-		return recusarIdentidade("pane_divergente",
-			fmt.Sprintf("pane do agente %q mudou de %q para %q antes do envio", agenteNome, paneSnapshot, estAg.Pane),
+			fmt.Sprintf("pane do agente %q mudou de %q para %q antes do envio", agenteNome, paneEsperado, estAg.Pane),
 			"reconcilie o pane real antes de enviar")
 	}
-	if ex.SessaoID != nil && *ex.SessaoID != "" && sessaoSnapshot != "" && sessaoSnapshot != *ex.SessaoID {
-		return recusarIdentidade("sessao_alterada",
-			fmt.Sprintf("sessão do agente %q mudou de %q para %q na retomada", agenteNome, *ex.SessaoID, sessaoSnapshot),
-			"reconcilie a troca de sessão ou abra nova tentativa antes de enviar")
+	if paneEsperado != "" && estAg.Pane == "" && segurandoVinculoLock {
+		liberarVinculoSemObservacao()
+		return recusarIdentidade("pane_nao_confirmado",
+			fmt.Sprintf("leitura de estado do agente %q omitiu o pane esperado %q antes de vincular sessão", agenteNome, paneEsperado),
+			"confira o pane real do agente antes de enviar")
 	}
-	if ex.SessaoID != nil && *ex.SessaoID != "" && estAg.Sessao != "" && estAg.Sessao != *ex.SessaoID {
-		return recusarIdentidade("sessao_alterada",
-			fmt.Sprintf("sessão do agente %q mudou de %q para %q na retomada", agenteNome, *ex.SessaoID, estAg.Sessao),
-			"reconcilie a troca de sessão ou abra nova tentativa antes de enviar")
+	// B3 (R5/R8): valida a sessão observada contra o vínculo durável e contra o snapshot antes de prosseguir.
+	if sessaoVinculada != "" {
+		if strings.TrimSpace(estAg.Sessao) == "" {
+			return recusarIdentidade("sessao_nao_confirmada",
+				fmt.Sprintf("sessão do agente %q não foi observada na retomada (vínculo %q)", agenteNome, sessaoVinculada),
+				"confira a sessão do agente antes de enviar")
+		}
+		if estAg.Sessao != sessaoVinculada {
+			return recusarIdentidade("sessao_alterada",
+				fmt.Sprintf("sessão do agente %q mudou de %q para %q na retomada", agenteNome, sessaoVinculada, estAg.Sessao),
+				"reconcilie a troca de sessão ou abra nova tentativa antes de enviar")
+		}
 	}
 	if sessaoSnapshot != "" && estAg.Sessao != "" && estAg.Sessao != sessaoSnapshot {
 		return recusarIdentidade("sessao_alterada",
-			fmt.Sprintf("sessão do agente %q no pane %q mudou de %q para %q antes do envio", agenteNome, paneSnapshot, sessaoSnapshot, estAg.Sessao),
+			fmt.Sprintf("sessão do agente %q no pane %q mudou de %q para %q antes do envio", agenteNome, paneEsperado, sessaoSnapshot, estAg.Sessao),
 			"reconcilie a troca de sessão antes de enviar")
 	}
-	// B3 (R5): com vínculo de sessão gravado, a observação de estado precisa repeti-lo (ausência não comprova).
-	if ex.SessaoID != nil && *ex.SessaoID != "" && strings.TrimSpace(estAg.Sessao) == "" {
-		return recusarIdentidade("sessao_nao_confirmada",
-			fmt.Sprintf("sessão do agente %q não foi observada na retomada (vínculo %q)", agenteNome, *ex.SessaoID),
-			"confira a sessão do agente antes de enviar")
+	// B3 (R8): se ainda não havia sessão vinculada, admite a primeira sessão não vazia SOMENTE no
+	// painel esperado já validado e com representação exata, persistindo-a via VincularDestinoDespacho.
+	if segurandoVinculoLock {
+		if strings.TrimSpace(estAg.Sessao) == "" {
+			liberarVinculoSemObservacao()
+		} else if estAg.Sessao != strings.TrimSpace(estAg.Sessao) {
+			liberarVinculoSemObservacao()
+			return recusarIdentidade("destino_invalido",
+				fmt.Sprintf("estado retornou sessão com espaços inválidos %q para o agente %q", estAg.Sessao, agenteNome),
+				"confira a sessão real do agente antes de enviar")
+		} else {
+			if perr := persistirVinculoSessao(tabEsperada, paneEsperado, estAg.Sessao); perr != nil {
+				return res, perr
+			}
+		}
 	}
-	if estAg.Pane != "" {
-		paneID = estAg.Pane
-	}
-	if estAg.Sessao != "" {
+	paneID := paneEsperado
+	sessaoID := sessaoVinculada
+	if sessaoID == "" && estAg.Sessao != "" {
 		sessaoID = estAg.Sessao
 	}
 	// B6: filhos devem pertencer ao MESMO agente e MESMO pane antes do envio!
@@ -830,7 +935,7 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 			_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
 				ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
 				EtapaAtual: "conferencia_modelo", Estado: central.DespachoFalhaParcial,
-				PaneID: &paneID, AgenteNome: &agenteNome, SessaoID: &sessaoID, MotivoErro: &motDeg,
+				MotivoErro: &motDeg,
 			})
 			return res, erroConflito("modelo_divergente", motDeg, "feche o menu ou relance no modelo do contrato")
 		}
@@ -847,7 +952,6 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
 			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
 			EtapaAtual: "conferencia_modelo", Estado: central.DespachoFalhaParcial,
-			PaneID: &paneID, AgenteNome: &agenteNome, SessaoID: &sessaoID,
 			ModeloObservado: &modPane, MotivoErro: &mot,
 		})
 		return res, erroConflito("modelo_contraditorio", mot, "feche o pane ou alinhe o modelo real ao contrato antes de enviar")
@@ -861,7 +965,7 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
 			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
 			EtapaAtual: "conferencia_modelo", Estado: central.DespachoFalhaParcial,
-			PaneID: &paneID, AgenteNome: &agenteNome, SessaoID: &sessaoID, MotivoErro: &mot,
+			MotivoErro: &mot,
 		})
 		return res, erroConflito("modelo_nao_observado", mot, "informe --modelo-observado ou confira a saída visível do pane")
 	}
@@ -881,7 +985,6 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
 			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
 			EtapaAtual: "conferencia_modelo", Estado: central.DespachoFalhaParcial,
-			PaneID: &paneID, AgenteNome: &agenteNome, SessaoID: &sessaoID,
 			ModeloObservado: &modObs, MotivoErro: &mot,
 		})
 		return res, cerr
@@ -894,7 +997,7 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
 			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
 			EtapaAtual: "suporte_sessao", Estado: central.DespachoFalhaParcial,
-			PaneID: &paneID, AgenteNome: &agenteNome, SessaoID: &sessaoID, MotivoErro: &mot,
+			MotivoErro: &mot,
 		})
 		return res, erroConflito("transporte_sem_garantia_sessao", mot, "atualize o Herdr ou aplique intervenção vinculada ao despacho")
 	}
@@ -903,7 +1006,7 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
 			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
 			EtapaAtual: "sessao_vigente", Estado: central.DespachoFalhaParcial,
-			PaneID: &paneID, AgenteNome: &agenteNome, MotivoErro: &mot,
+			MotivoErro: &mot,
 		})
 		return res, erroConflito("sessao_ausente", mot, "confira a sessão do agente antes de enviar")
 	}
@@ -956,7 +1059,6 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	ex, err = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
 		ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
 		EtapaAtual: central.DespachoProntoParaEnvio, Estado: central.DespachoProntoParaEnvio,
-		WorkspaceID: &opts.WorkspaceID, PaneID: &paneID, AgenteNome: &agenteNome, SessaoID: &sessaoID,
 		ModeloObservado: &modObs,
 	})
 	if err != nil {
@@ -985,25 +1087,41 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		confRes = "nao_confirmado"
 		confMot = prErr.Error()
 	case prRes.Sinal == "entregue":
-		confRes = "entregue"
-		confEvid = "entregue:" + prRes.Estado
-		confSessao = sessaoID
+		confSessao = prRes.Sessao
+		if confSessao == "" {
+			confSessao = sessaoID
+		}
+		if confSessao != sessaoID || (prRes.Agente != "" && prRes.Agente != agenteNome) {
+			confRes = "nao_confirmado"
+			confEvid = fmt.Sprintf("entregue_evidencia_divergente:agente=%q,sessao=%q", prRes.Agente, prRes.Sessao)
+			confMot = fmt.Sprintf("confirmação do transporte divergiu do destino vinculado (agente=%q esperado=%q, sessao=%q esperada=%q); entrega marcada como incerta", prRes.Agente, agenteNome, confSessao, sessaoID)
+		} else {
+			confRes = "entregue"
+			confEvid = "entregue:" + prRes.Estado
+		}
 	case prRes.Sinal == "entregue_timeout":
-		// B3: timeout só confirma se a segunda leitura provar working E a MESMA sessão não vazia!
+		// B3 (R8): timeout só confirma se a segunda leitura provar working, mesmo agente/pane e MESMA sessão não vazia!
 		estPos, eposErr := ad.Herdr.EstadoAgente(ctx, agenteNome)
-		if eposErr == nil && estPos.Estado == "working" && estPos.Sessao != "" && estPos.Sessao == sessaoID {
+		if eposErr == nil && estPos.Estado == "working" &&
+			(estPos.Agente == "" || estPos.Agente == agenteNome) &&
+			(estPos.Pane == "" || estPos.Pane == paneID) &&
+			estPos.Sessao != "" && estPos.Sessao == sessaoID {
 			confRes = "entregue_timeout"
 			confEvid = "timeout_com_agente_working_mesma_sessao:" + estPos.Sessao
 			confSessao = estPos.Sessao
 		} else {
 			confRes = "nao_confirmado"
-			confMot = fmt.Sprintf("timeout sem prova de mesma sessão/working (estado=%s, sessao=%q, esperada=%q)", estPos.Estado, estPos.Sessao, sessaoID)
+			confSessao = estPos.Sessao
+			confEvid = fmt.Sprintf("timeout_divergente:estado=%s,pane=%q,sessao=%q", estPos.Estado, estPos.Pane, estPos.Sessao)
+			confMot = fmt.Sprintf("timeout sem prova de mesma sessão/pane/working (estado=%s, pane=%q, esperado=%q, sessao=%q, esperada=%q)", estPos.Estado, estPos.Pane, paneID, estPos.Sessao, sessaoID)
 		}
 	case prRes.Sinal == "recusado_sessao_divergente" || prRes.Sinal == "recusado_bloqueado" || prRes.Sinal == "transporte_sem_garantia_sessao" || prRes.Sinal == "sumiu":
 		confRes = "recusado_pre_envio"
+		confSessao = prRes.Sessao
 		confMot = fmt.Sprintf("%s: %s", prRes.Sinal, prRes.Resumo)
 	default:
 		confRes = "nao_confirmado"
+		confSessao = prRes.Sessao
 		confMot = fmt.Sprintf("%s: %s", prRes.Sinal, prRes.Resumo)
 	}
 

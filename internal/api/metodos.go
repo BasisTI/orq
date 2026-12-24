@@ -554,6 +554,10 @@ func (c *Cliente) ConcluirEfeitoDespacho(ctx context.Context, coord *central.Coo
 	return um[central.EfeitoDespachoLock](ctx, c, "ConcluirEfeitoDespacho", coord, p)
 }
 
+func (c *Cliente) VincularDestinoDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoVinculoDestinoDespacho) (central.DespachoExecucao, error) {
+	return um[central.DespachoExecucao](ctx, c, "VincularDestinoDespacho", coord, ref, p)
+}
+
 func (c *Cliente) AtualizarDespachoExecucao(ctx context.Context, coord *central.Coordenador, ref refs.US, a central.AtualizacaoDespachoExecucao) (central.DespachoExecucao, error) {
 	return um[central.DespachoExecucao](ctx, c, "AtualizarDespachoExecucao", coord, ref, a)
 }

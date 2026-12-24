@@ -725,6 +725,26 @@ func (w *storeBarreiraR7) AtualizarDespachoExecucao(ctx context.Context, c *cent
 	return w.Store.AtualizarDespachoExecucao(ctx, c, u, a)
 }
 
+func (w *storeBarreiraR7) VincularDestinoDespacho(ctx context.Context, c *central.Coordenador, u refs.US, p central.PedidoVinculoDestinoDespacho) (central.DespachoExecucao, error) {
+	if p.EtapaAtual == w.etapaAlvo && !w.acionou {
+		w.acionou = true
+		switch w.modo {
+		case "antes", "antes_offline_total":
+			return central.DespachoExecucao{}, fmt.Errorf("offline antes de %s", w.etapaAlvo)
+		case "depois":
+			d, err := w.Store.VincularDestinoDespacho(ctx, c, u, p)
+			if err != nil {
+				return d, err
+			}
+			return d, fmt.Errorf("resposta perdida após commit em %s", w.etapaAlvo)
+		case "paralelo", "outro":
+			close(w.chegou)
+			<-w.liberar
+		}
+	}
+	return w.Store.VincularDestinoDespacho(ctx, c, u, p)
+}
+
 func (w *storeBarreiraR7) ConcluirEfeitoDespacho(ctx context.Context, c *central.Coordenador, p central.PedidoEfeitoDespacho) (central.EfeitoDespachoLock, error) {
 	if w.falharConcluir && w.acionou {
 		return central.EfeitoDespachoLock{}, fmt.Errorf("rede offline ao concluir efeito %s", p.Chave)

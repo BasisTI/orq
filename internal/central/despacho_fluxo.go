@@ -177,6 +177,8 @@ type ResultadoDespachoExecucao struct {
 }
 
 // AtualizacaoDespachoExecucao persiste o avanço de etapa de uma tentativa sob fencing.
+// Atualizações comuns de etapa ou erro não alteram destino; para compatibilidade com clientes
+// antigos, campos de destino só são aceitos quando repetem exatamente o vínculo já gravado.
 type AtualizacaoDespachoExecucao struct {
 	ID               int64   `json:"id"`
 	TitularExecucao  string  `json:"titular_execucao"`
@@ -198,6 +200,22 @@ type AtualizacaoDespachoExecucao struct {
 	PacoteCaminho    *string `json:"pacote_caminho,omitempty"`
 	PacoteHash       *string `json:"pacote_hash,omitempty"`
 	MotivoErro       *string `json:"motivo_erro,omitempty"`
+}
+
+// PedidoVinculoDestinoDespacho fixa de forma controlada e imutável o destino da tentativa
+// (workspace, tab, painel esperado, agente e sessão) sob titular, reserva vigente e geração.
+// Repetir o mesmo valor é idempotente; omissão preserva o valor existente; vazio explícito,
+// espaços e alteração de identidade são recusados.
+type PedidoVinculoDestinoDespacho struct {
+	ID              int64   `json:"id"`
+	TitularExecucao string  `json:"titular_execucao"`
+	ReservaGeracao  int64   `json:"reserva_geracao"`
+	EtapaAtual      string  `json:"etapa_atual,omitempty"`
+	WorkspaceID     *string `json:"workspace_id,omitempty"`
+	TabID           *string `json:"tab_id,omitempty"`
+	PaneID          *string `json:"pane_id,omitempty"`
+	AgenteNome      *string `json:"agente_nome,omitempty"`
+	SessaoID        *string `json:"sessao_id,omitempty"`
 }
 
 // PedidoEnvioDespacho solicita o token exclusivo de envio antes de chamar herdr-workers.sh prompt.
@@ -1262,10 +1280,317 @@ func (s *Store) ConcluirEfeitoDespacho(ctx context.Context, coord *Coordenador, 
 	return out, err
 }
 
+func validarCampoDestinoOpcional(campo string, v *string) error {
+	if v == nil {
+		return nil
+	}
+	return validarCampoDestinoObrigatorio(campo, *v)
+}
+
+func validarCampoDestinoObrigatorio(campo, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return conflito("destino_invalido",
+			fmt.Sprintf("%s não pode ser vazio ou conter apenas espaços", campo),
+			"informe um valor válido ou omita o campo")
+	}
+	if raw != trimmed {
+		return conflito("destino_invalido",
+			fmt.Sprintf("%s não pode conter espaços nas bordas (%q)", campo, raw),
+			"informe exatamente a identidade sem espaços extras")
+	}
+	if strings.ContainsRune(raw, '\x00') {
+		return conflito("destino_invalido",
+			fmt.Sprintf("%s contém caractere inválido", campo),
+			"informe um identificador válido")
+	}
+	return nil
+}
+
+func validarDestinoPersistidoIntegro(d DespachoExecucao, r *Reserva) error {
+	campos := []struct {
+		nome string
+		val  *string
+	}{
+		{"workspace_id", d.WorkspaceID},
+		{"tab_id", d.TabID},
+		{"pane_id", d.PaneID},
+		{"agente_nome", d.AgenteNome},
+		{"sessao_id", d.SessaoID},
+	}
+	for _, c := range campos {
+		if c.val != nil {
+			trimmed := strings.TrimSpace(*c.val)
+			if trimmed == "" || *c.val != trimmed {
+				return conflito("destino_inconsistente",
+					fmt.Sprintf("despacho %d possui %s inválido persistido (%q); adoção automática bloqueada", d.ID, c.nome, *c.val),
+					"reconcilie o estado inconsistente ou abra nova tentativa")
+			}
+		}
+	}
+	if r != nil && r.PaneID != nil && *r.PaneID != "" && d.PaneID != nil && *d.PaneID != "" && *r.PaneID != *d.PaneID {
+		return conflito("destino_inconsistente",
+			fmt.Sprintf("reserva %d está vinculada ao pane %q, mas despacho %d está vinculado ao pane %q", r.ID, *r.PaneID, d.ID, *d.PaneID),
+			"reconcilie a contradição de pane ou abra nova tentativa")
+	}
+	return nil
+}
+
+func verificarLockVinculoSemSessao(ctx context.Context, tx *tx, d DespachoExecucao, titular string, bloquearEmAndamento bool) error {
+	if d.SessaoID != nil && *d.SessaoID != "" {
+		return nil
+	}
+	var est, tit string
+	chave := fmt.Sprintf("despacho:%d:vinculo_sessao", d.ID)
+	err := tx.QueryRowContext(ctx, `SELECT estado, titular FROM despacho_efeito_lock WHERE chave = ?`, chave).Scan(&est, &tit)
+	if semLinha(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	switch est {
+	case EfeitoConcluido:
+		return conflito("vinculo_sessao_inconsistente",
+			fmt.Sprintf("efeito %q está concluído sem sessão vinculada no despacho %d; adoção automática bloqueada", chave, d.ID),
+			"reconcilie o estado inconsistente ou abra nova tentativa")
+	case EfeitoIncerto:
+		return conflito("vinculo_sessao_incerto",
+			fmt.Sprintf("efeito %q está incerto sem sessão confirmada no despacho %d; adoção automática bloqueada", chave, d.ID),
+			"reconcilie a sessão real do agente ou abra nova tentativa")
+	case EfeitoEmAndamento:
+		if bloquearEmAndamento {
+			return conflito("vinculo_sessao_incerto",
+				fmt.Sprintf("efeito %q ainda está em andamento sem sessão vinculada no despacho %d", chave, d.ID),
+				"aguarde a conclusão do vínculo ou reconcilie antes de enviar")
+		}
+		if titular != "" && tit != titular {
+			return conflito("titular_divergente",
+				fmt.Sprintf("efeito %q pertence ao titular %q, não a %q", chave, tit, titular), "")
+		}
+	}
+	return nil
+}
+
+func codigoDivergenciaDestino(campo string) string {
+	switch campo {
+	case "sessao_id":
+		return "sessao_alterada"
+	case "pane_id":
+		return "pane_divergente"
+	case "agente_nome":
+		return "agente_divergente"
+	case "workspace_id":
+		return "workspace_divergente"
+	case "tab_id":
+		return "tab_divergente"
+	default:
+		return "destino_divergente"
+	}
+}
+
+// VincularDestinoDespacho fixa de forma controlada e imutável o destino da tentativa (painel esperado,
+// workspace, tab, agente e sessão) em transação curta condicionada à execução, ao titular, à reserva
+// vigente e à geração. Repetir o mesmo valor é idempotente; omissão mantém o valor existente; vazio
+// explícito, espaços e alteração de identidade são recusados.
+func (s *Store) VincularDestinoDespacho(ctx context.Context, coord *Coordenador, ref refs.US, p PedidoVinculoDestinoDespacho) (DespachoExecucao, error) {
+	titular := strings.TrimSpace(p.TitularExecucao)
+	if p.ID <= 0 || titular == "" {
+		return DespachoExecucao{}, uso("id e titular_execucao são obrigatórios", "")
+	}
+	if p.ReservaGeracao < 1 {
+		return DespachoExecucao{}, uso("reserva_geracao válida é obrigatória para vincular destino", "")
+	}
+	for _, c := range []struct {
+		nome string
+		val  *string
+	}{
+		{"workspace_id", p.WorkspaceID},
+		{"tab_id", p.TabID},
+		{"pane_id", p.PaneID},
+		{"agente_nome", p.AgenteNome},
+		{"sessao_id", p.SessaoID},
+	} {
+		if err := validarCampoDestinoOpcional(c.nome, c.val); err != nil {
+			return DespachoExecucao{}, err
+		}
+	}
+
+	var out DespachoExecucao
+	err := s.escrever(ctx, func(tx *tx) error {
+		alvo, err := operarUS(ctx, tx, ref, coord)
+		if err != nil {
+			return err
+		}
+		if _, err := validarMaquinaDaOnda(ctx, tx, alvo.ondaID); err != nil {
+			return err
+		}
+		d, err := lerDespachoExecucaoRow(tx.QueryRowContext(ctx, `SELECT `+colsDespachoExecucao+` FROM despacho_execucao WHERE id = ? AND projeto = ? AND ref = ?`, p.ID, alvo.Projeto, alvo.Ref))
+		if err != nil {
+			if semLinha(err) {
+				return naoEncontrado("despacho não encontrado", "")
+			}
+			return err
+		}
+		if d.TitularExecucao != titular {
+			return conflito("titular_divergente", fmt.Sprintf("despacho %d pertence ao titular %q", d.ID, d.TitularExecucao), "")
+		}
+		if d.Estado == DespachoEmEnvio || d.Estado == DespachoEntregaIncerta ||
+			d.Estado == DespachoEnviado || d.Estado == DespachoConcluido ||
+			d.Estado == DespachoSuperado || d.Estado == DespachoCancelado {
+			return conflito("despacho_encerrado", fmt.Sprintf("despacho %d está em %s e não aceita vínculo de destino", d.ID, d.Estado), "")
+		}
+		if d.ReservaID == nil || d.ReservaGeracao == nil {
+			return conflito("reserva_ausente", "despacho sem reserva vinculada", "")
+		}
+		if *d.ReservaGeracao != p.ReservaGeracao {
+			return conflito(CodigoReservaFencing, fmt.Sprintf("geração %d diverge da vigente %d", p.ReservaGeracao, *d.ReservaGeracao), "")
+		}
+		r, err := reservaPorID(ctx, tx, *d.ReservaID)
+		if err != nil {
+			return err
+		}
+		dono := autor(coord, alvo)
+		if r.Dono != dono || r.Geracao != *d.ReservaGeracao {
+			return conflito(CodigoReservaFencing, fmt.Sprintf("reserva %d não pertence mais a %s (geração %d)", r.ID, dono, *d.ReservaGeracao), "")
+		}
+		if r.Estado != ReservaAtiva {
+			return conflito(CodigoReservaEncerrada, fmt.Sprintf("reserva %d está %s", r.ID, r.Estado), "")
+		}
+		if r.VenceEm <= s.agora() {
+			return conflito(CodigoReservaExpirada, fmt.Sprintf("reserva %d venceu em %s", r.ID, r.VenceEm), "")
+		}
+		if err := validarDestinoPersistidoIntegro(d, &r); err != nil {
+			return err
+		}
+		if p.SessaoID != nil && d.SessaoID == nil {
+			if err := verificarLockVinculoSemSessao(ctx, tx, d, titular, false); err != nil {
+				return err
+			}
+		}
+
+		// Confere contra o pane já vinculado à reserva.
+		if r.PaneID != nil && *r.PaneID != "" && p.PaneID != nil && *p.PaneID != *r.PaneID {
+			return conflito("pane_divergente",
+				fmt.Sprintf("reserva %d já está vinculada ao pane %q; pane %q recusado", r.ID, *r.PaneID, *p.PaneID),
+				"use o painel esperado da reserva ou abra nova tentativa")
+		}
+
+		// Compara cada campo fornecido com o vínculo já gravado (imutável; repetição exata é idempotente).
+		pares := []struct {
+			nome  string
+			atual *string
+			novo  *string
+		}{
+			{"workspace_id", d.WorkspaceID, p.WorkspaceID},
+			{"tab_id", d.TabID, p.TabID},
+			{"pane_id", d.PaneID, p.PaneID},
+			{"agente_nome", d.AgenteNome, p.AgenteNome},
+			{"sessao_id", d.SessaoID, p.SessaoID},
+		}
+		mudou := false
+		for _, par := range pares {
+			if par.novo == nil {
+				continue
+			}
+			if par.atual != nil {
+				if *par.novo != *par.atual {
+					return conflito(codigoDivergenciaDestino(par.nome),
+						fmt.Sprintf("despacho %d já está vinculado a %s %q; valor %q recusado", d.ID, par.nome, *par.atual, *par.novo),
+						"reconcilie o destino original ou abra nova tentativa")
+				}
+				continue
+			}
+			mudou = true
+		}
+
+		// Sessão só pode ser vinculada quando há painel esperado conhecido e compatível.
+		paneGravar := p.PaneID
+		if d.PaneID == nil && paneGravar == nil && r.PaneID != nil && *r.PaneID != "" {
+			v := *r.PaneID
+			paneGravar = &v
+			mudou = true
+		}
+		if p.SessaoID != nil && d.PaneID == nil && paneGravar == nil {
+			return conflito("pane_ausente",
+				fmt.Sprintf("despacho %d não pode vincular sessão %q sem painel esperado", d.ID, *p.SessaoID),
+				"fixe o painel esperado antes de vincular a sessão")
+		}
+
+		if !mudou {
+			out = d
+			return nil
+		}
+
+		novoEstado := d.Estado
+		if novoEstado == DespachoReservado {
+			novoEstado = DespachoPreparando
+		}
+		novaEtapa := strings.TrimSpace(p.EtapaAtual)
+		if novaEtapa == "" {
+			if p.SessaoID != nil && d.SessaoID == nil {
+				novaEtapa = "vinculo_sessao"
+			} else {
+				novaEtapa = "vinculo_destino"
+			}
+		}
+		agora := s.agora()
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE despacho_execucao SET
+				etapa_atual = ?, estado = ?,
+				workspace_id = COALESCE(workspace_id, ?),
+				tab_id = COALESCE(tab_id, ?),
+				pane_id = COALESCE(pane_id, ?),
+				agente_nome = COALESCE(agente_nome, ?),
+				sessao_id = COALESCE(sessao_id, ?),
+				atualizado_em = ?
+			WHERE id = ?`,
+			novaEtapa, novoEstado,
+			p.WorkspaceID, p.TabID, paneGravar, p.AgenteNome, p.SessaoID,
+			agora, d.ID,
+		); err != nil {
+			return err
+		}
+		if err := s.registrar(ctx, tx, evento{
+			coordenador: dono,
+			ondaID:      alvo.ondaID,
+			projeto:     alvo.Projeto,
+			ref:         alvo.Ref,
+			tipo:        "despacho.etapa",
+			detalhe: map[string]any{
+				"id":     d.ID,
+				"etapa":  novaEtapa,
+				"estado": novoEstado,
+			},
+		}); err != nil {
+			return err
+		}
+		out, err = lerDespachoExecucaoRow(tx.QueryRowContext(ctx, `SELECT `+colsDespachoExecucao+` FROM despacho_execucao WHERE id = ?`, d.ID))
+		return err
+	})
+	return out, err
+}
+
 // AtualizarDespachoExecucao atualiza metadados e etapa de preparação sob verificação de titular e geração.
+// Não cria nem altera vínculo de destino (workspace, tab, pane, agente, sessão); durante compatibilidade
+// com clientes antigos, aceita apenas omissão ou repetição exata dos campos já vinculados.
 func (s *Store) AtualizarDespachoExecucao(ctx context.Context, coord *Coordenador, ref refs.US, a AtualizacaoDespachoExecucao) (DespachoExecucao, error) {
 	if a.ID <= 0 || strings.TrimSpace(a.TitularExecucao) == "" {
 		return DespachoExecucao{}, uso("id e titular_execucao são obrigatórios", "")
+	}
+	for _, c := range []struct {
+		nome string
+		val  *string
+	}{
+		{"workspace_id", a.WorkspaceID},
+		{"tab_id", a.TabID},
+		{"pane_id", a.PaneID},
+		{"agente_nome", a.AgenteNome},
+		{"sessao_id", a.SessaoID},
+	} {
+		if err := validarCampoDestinoOpcional(c.nome, c.val); err != nil {
+			return DespachoExecucao{}, err
+		}
 	}
 	var out DespachoExecucao
 	err := s.escrever(ctx, func(tx *tx) error {
@@ -1298,6 +1623,7 @@ func (s *Store) AtualizarDespachoExecucao(ctx context.Context, coord *Coordenado
 			return conflito("estado_despacho_divergente", fmt.Sprintf("despacho %d está em %s, esperado %s", d.ID, d.Estado, a.EstadoEsperado), "")
 		}
 		// B2: valida reserva vigente ao avançar preparo.
+		var resPtr *Reserva
 		if d.ReservaID != nil {
 			if r, rerr := reservaPorID(ctx, tx, *d.ReservaID); rerr == nil {
 				if r.Estado != ReservaAtiva {
@@ -1306,27 +1632,53 @@ func (s *Store) AtualizarDespachoExecucao(ctx context.Context, coord *Coordenado
 				if r.VenceEm <= s.agora() {
 					return conflito(CodigoReservaExpirada, fmt.Sprintf("reserva %d venceu em %s", r.ID, r.VenceEm), "")
 				}
+				rCopy := r
+				resPtr = &rCopy
 			}
 		}
 		// Não permite saltar para em_envio/enviado por esta rota genérica (exige ReivindicarEnvioDespacho).
 		if a.Estado == DespachoEmEnvio || a.Estado == DespachoEnviado {
 			return uso("use ReivindicarEnvioDespacho e ConfirmarEnvioDespacho para transições de envio", "")
 		}
-		// B3 (R7): uma vez gravado o vínculo durável da tentativa (sessão/pane), nenhuma atualização
-		// genérica pode substituí-lo por outro destino; mudança legítima exige nova tentativa.
-		if d.SessaoID != nil && *d.SessaoID != "" && a.SessaoID != nil && strings.TrimSpace(*a.SessaoID) != "" && strings.TrimSpace(*a.SessaoID) != *d.SessaoID {
-			return conflito("sessao_alterada",
-				fmt.Sprintf("despacho %d já está vinculado à sessão %q; sessão %q recusada", d.ID, *d.SessaoID, strings.TrimSpace(*a.SessaoID)),
-				"reconcilie a sessão original ou abra nova tentativa")
-		}
-		if d.PaneID != nil && *d.PaneID != "" && a.PaneID != nil && strings.TrimSpace(*a.PaneID) != "" && strings.TrimSpace(*a.PaneID) != *d.PaneID {
-			return conflito("pane_divergente",
-				fmt.Sprintf("despacho %d já está vinculado ao pane %q; pane %q recusado", d.ID, *d.PaneID, strings.TrimSpace(*a.PaneID)),
-				"reconcilie o pane original ou abra nova tentativa")
+		// B3 (R8): atualizações comuns de etapa ou erro não criam nem alteram destino.
+		// Durante compatibilidade com clientes antigos, aceita apenas omissão ou repetição exata
+		// dos campos já vinculados; qualquer valor novo, divergente, vazio ou com espaços é recusado.
+		for _, par := range []struct {
+			nome  string
+			atual *string
+			novo  *string
+		}{
+			{"workspace_id", d.WorkspaceID, a.WorkspaceID},
+			{"tab_id", d.TabID, a.TabID},
+			{"pane_id", d.PaneID, a.PaneID},
+			{"agente_nome", d.AgenteNome, a.AgenteNome},
+			{"sessao_id", d.SessaoID, a.SessaoID},
+		} {
+			if par.novo == nil {
+				continue
+			}
+			if par.atual == nil || *par.atual == "" {
+				return conflito("destino_somente_via_vinculo",
+					fmt.Sprintf("atualização genérica não pode definir %s %q no despacho %d", par.nome, *par.novo, d.ID),
+					"use VincularDestinoDespacho para registrar o vínculo do destino")
+			}
+			if *par.novo != *par.atual {
+				return conflito(codigoDivergenciaDestino(par.nome),
+					fmt.Sprintf("despacho %d já está vinculado a %s %q; valor %q recusado", d.ID, par.nome, *par.atual, *par.novo),
+					"reconcilie o destino original ou abra nova tentativa")
+			}
 		}
 		novoEstado := d.Estado
 		if strings.TrimSpace(a.Estado) != "" {
 			novoEstado = strings.TrimSpace(a.Estado)
+		}
+		if novoEstado == DespachoProntoParaEnvio {
+			if err := validarDestinoPersistidoIntegro(d, resPtr); err != nil {
+				return err
+			}
+			if err := verificarLockVinculoSemSessao(ctx, tx, d, d.TitularExecucao, true); err != nil {
+				return err
+			}
 		}
 		novaEtapa := d.EtapaAtual
 		if strings.TrimSpace(a.EtapaAtual) != "" {
@@ -1344,11 +1696,6 @@ func (s *Store) AtualizarDespachoExecucao(ctx context.Context, coord *Coordenado
 				etapa_atual = ?, estado = ?, efeito_pendente = ?,
 				worktree = COALESCE(?, worktree),
 				branch = COALESCE(?, branch),
-				workspace_id = COALESCE(?, workspace_id),
-				tab_id = COALESCE(?, tab_id),
-				pane_id = COALESCE(?, pane_id),
-				agente_nome = COALESCE(?, agente_nome),
-				sessao_id = COALESCE(?, sessao_id),
 				modelo_observado = COALESCE(?, modelo_observado),
 				familia_observada = COALESCE(?, familia_observada),
 				pacote_caminho = COALESCE(?, pacote_caminho),
@@ -1357,7 +1704,7 @@ func (s *Store) AtualizarDespachoExecucao(ctx context.Context, coord *Coordenado
 				atualizado_em = ?
 			WHERE id = ?`,
 			novaEtapa, novoEstado, efeito,
-			a.Worktree, a.Branch, a.WorkspaceID, a.TabID, a.PaneID, a.AgenteNome, a.SessaoID,
+			a.Worktree, a.Branch,
 			a.ModeloObservado, a.FamiliaObservada, a.PacoteCaminho, a.PacoteHash, a.MotivoErro,
 			agora, d.ID,
 		); err != nil {
@@ -1397,8 +1744,14 @@ func (s *Store) ReivindicarEnvioDespacho(ctx context.Context, coord *Coordenador
 	if p.ID <= 0 || strings.TrimSpace(p.TitularExecucao) == "" {
 		return ResultadoEnvioDespacho{}, uso("id e titular_execucao são obrigatórios", "")
 	}
-	if strings.TrimSpace(p.PaneID) == "" || strings.TrimSpace(p.AgenteNome) == "" {
-		return ResultadoEnvioDespacho{}, uso("pane_id e agente_nome são obrigatórios para envio", "")
+	if err := validarCampoDestinoObrigatorio("pane_id", p.PaneID); err != nil {
+		return ResultadoEnvioDespacho{}, err
+	}
+	if err := validarCampoDestinoObrigatorio("agente_nome", p.AgenteNome); err != nil {
+		return ResultadoEnvioDespacho{}, err
+	}
+	if err := validarCampoDestinoObrigatorio("sessao_id", p.SessaoID); err != nil {
+		return ResultadoEnvioDespacho{}, err
 	}
 	var out ResultadoEnvioDespacho
 	err := s.escrever(ctx, func(tx *tx) error {
@@ -1448,19 +1801,6 @@ func (s *Store) ReivindicarEnvioDespacho(ctx context.Context, coord *Coordenador
 		if d.SHA != "" && strings.TrimSpace(p.SHA) != "" && !strings.EqualFold(d.SHA, strings.TrimSpace(p.SHA)) {
 			return conflito("sha_alterado", fmt.Sprintf("SHA atual %s diverge do SHA do despacho %s", p.SHA, d.SHA), "regenere o contrato para o novo SHA")
 		}
-		// B3 (R7): na reivindicação de envio, exige correspondência exata com o vínculo durável de sessão e pane.
-		if d.SessaoID != nil && *d.SessaoID != "" {
-			if strings.TrimSpace(p.SessaoID) == "" || strings.TrimSpace(p.SessaoID) != *d.SessaoID {
-				return conflito("sessao_alterada",
-					fmt.Sprintf("despacho %d exige sessão vinculada %q, recebido %q", d.ID, *d.SessaoID, strings.TrimSpace(p.SessaoID)),
-					"reconcilie a sessão original ou abra nova tentativa")
-			}
-		}
-		if d.PaneID != nil && *d.PaneID != "" && strings.TrimSpace(p.PaneID) != *d.PaneID {
-			return conflito("pane_divergente",
-				fmt.Sprintf("despacho %d exige pane vinculado %q, recebido %q", d.ID, *d.PaneID, strings.TrimSpace(p.PaneID)),
-				"reconcilie o pane original ou abra nova tentativa")
-		}
 		// Revalida reserva vigente e fencing.
 		if d.ReservaID == nil || d.ReservaGeracao == nil {
 			return conflito("reserva_ausente", "despacho sem reserva vinculada", "")
@@ -1481,6 +1821,33 @@ func (s *Store) ReivindicarEnvioDespacho(ctx context.Context, coord *Coordenador
 		}
 		if r.VenceEm <= s.agora() {
 			return conflito(CodigoReservaExpirada, fmt.Sprintf("reserva %d venceu em %s", r.ID, r.VenceEm), "")
+		}
+		// B3 (R8): valida integridade do estado persistido, efeito de vínculo e identidade completa.
+		if err := validarDestinoPersistidoIntegro(d, &r); err != nil {
+			return err
+		}
+		if err := verificarLockVinculoSemSessao(ctx, tx, d, d.TitularExecucao, true); err != nil {
+			return err
+		}
+		if r.PaneID != nil && *r.PaneID != "" && p.PaneID != *r.PaneID {
+			return conflito("pane_divergente",
+				fmt.Sprintf("reserva %d exige pane vinculado %q, recebido %q", r.ID, *r.PaneID, p.PaneID),
+				"reconcilie o pane original ou abra nova tentativa")
+		}
+		if d.PaneID != nil && p.PaneID != *d.PaneID {
+			return conflito("pane_divergente",
+				fmt.Sprintf("despacho %d exige pane vinculado %q, recebido %q", d.ID, *d.PaneID, p.PaneID),
+				"reconcilie o pane original ou abra nova tentativa")
+		}
+		if d.AgenteNome != nil && p.AgenteNome != *d.AgenteNome {
+			return conflito("agente_divergente",
+				fmt.Sprintf("despacho %d exige agente vinculado %q, recebido %q", d.ID, *d.AgenteNome, p.AgenteNome),
+				"reconcilie o agente original ou abra nova tentativa")
+		}
+		if d.SessaoID != nil && p.SessaoID != *d.SessaoID {
+			return conflito("sessao_alterada",
+				fmt.Sprintf("despacho %d exige sessão vinculada %q, recebido %q", d.ID, *d.SessaoID, p.SessaoID),
+				"reconcilie a sessão original ou abra nova tentativa")
 		}
 		// Se há despacho_controle vinculado, exige modelo conferido e sem divergência.
 		if d.DespachoControleID != nil {
@@ -1555,12 +1922,15 @@ func (s *Store) ReivindicarEnvioDespacho(ctx context.Context, coord *Coordenador
 		agora := s.agora()
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE despacho_execucao
-			SET estado = ?, etapa_atual = ?, pane_id = ?, agente_nome = ?, sessao_id = COALESCE(?, sessao_id),
+			SET estado = ?, etapa_atual = ?,
+			    pane_id = COALESCE(pane_id, ?),
+			    agente_nome = COALESCE(agente_nome, ?),
+			    sessao_id = COALESCE(sessao_id, ?),
 			    evidencia_entrega = COALESCE(?, evidencia_entrega),
 			    token_envio = ?, atualizado_em = ?
 			WHERE id = ?`,
-			DespachoEmEnvio, DespachoEmEnvio, strings.TrimSpace(p.PaneID), strings.TrimSpace(p.AgenteNome),
-			nullSeVazio(p.SessaoID), itensAutJSON, tok, agora, d.ID); err != nil {
+			DespachoEmEnvio, DespachoEmEnvio, p.PaneID, p.AgenteNome,
+			p.SessaoID, itensAutJSON, tok, agora, d.ID); err != nil {
 			return err
 		}
 		// Token nunca vai ao diário!
@@ -1614,38 +1984,85 @@ func (s *Store) ConfirmarEnvioDespacho(ctx context.Context, coord *Coordenador, 
 			}
 			return err
 		}
+		obsRaw := p.SessaoObservada
+		obsTrim := strings.TrimSpace(obsRaw)
+		obsInformada := obsRaw != ""
+		obsMalformada := obsInformada && (obsTrim == "" || obsRaw != obsTrim)
+		obsDiverge := obsMalformada || (obsInformada && (d.SessaoID == nil || *d.SessaoID == "" || obsTrim != *d.SessaoID))
+
 		if d.Estado == DespachoEnviado && (resTipo == "entregue" || resTipo == "entregue_timeout" || resTipo == "reconciliado") {
-			// Idempotente se já confirmado.
+			if obsDiverge {
+				return conflito("sessao_alterada",
+					fmt.Sprintf("despacho %d já confirmado na sessão %q; confirmação com sessão %q recusada", d.ID, derefStr(d.SessaoID), obsRaw),
+					"preserve o destino original já confirmado")
+			}
+			// Idempotente se já confirmado com a mesma sessão (ou sem divergência).
 			out = d
 			return nil
 		}
 		if d.Estado != DespachoEmEnvio && d.Estado != DespachoEntregaIncerta {
 			return conflito("despacho_estado_invalido", fmt.Sprintf("despacho %d está em %s, esperado em_envio ou entrega_incerta", d.ID, d.Estado), "")
 		}
+		if d.Estado == DespachoEntregaIncerta && resTipo == "recusado_pre_envio" {
+			return conflito("entrega_incerta_exige_reconciliacao",
+				fmt.Sprintf("despacho %d está em entrega_incerta; não pode retroceder para recusado_pre_envio", d.ID),
+				"reconcilie a entrega existente ou abra decisão vinculada ao despacho")
+		}
 		var tokAtual sql.NullString
 		if err := tx.QueryRowContext(ctx, `SELECT token_envio FROM despacho_execucao WHERE id = ?`, d.ID).Scan(&tokAtual); err != nil {
 			return err
 		}
-		// Em em_envio exige o token exclusivo do vencedor (exceto reconciliação explícita de entrega_incerta).
+		// Em em_envio exige titular vencedor e o token exclusivo do vencedor (exceto reconciliação explícita de entrega_incerta).
 		if resTipo != "reconciliado" {
+			if d.TitularExecucao != strings.TrimSpace(p.TitularExecucao) {
+				return conflito("titular_divergente", fmt.Sprintf("despacho %d pertence ao titular %q", d.ID, d.TitularExecucao), "")
+			}
 			if !tokAtual.Valid || tokAtual.String == "" || strings.TrimSpace(p.TokenEnvio) != tokAtual.String {
 				return conflito("token_envio_invalido", "token_envio ausente ou divergente do vencedor", "")
 			}
-		} else if strings.TrimSpace(p.Evidencia) == "" {
-			return uso("reconciliação exige evidencia atribuível à tentativa", "")
+		} else {
+			if strings.TrimSpace(p.Evidencia) == "" {
+				return uso("reconciliação exige evidencia atribuível à tentativa", "")
+			}
+			if obsDiverge {
+				return conflito("sessao_alterada",
+					fmt.Sprintf("reconciliação do despacho %d recusada: sessão observada %q diverge do destino vinculado %q", d.ID, obsRaw, derefStr(d.SessaoID)),
+					"mantenha entrega_incerta até reconciliar com a sessão original ou abrir nova tentativa")
+			}
 		}
 
 		agora := s.agora()
 		var novoEstado, tipoEv string
 		var enviadoEm any
 		var limparToken bool
+		evid := strings.TrimSpace(p.Evidencia)
+		motivo := strings.TrimSpace(p.Motivo)
 		switch resTipo {
 		case "entregue", "entregue_timeout", "reconciliado":
-			novoEstado = DespachoEnviado
-			enviadoEm = agora
-			tipoEv = "despacho.enviado"
-			if resTipo == "reconciliado" {
-				tipoEv = "despacho.reconciliado"
+			if obsDiverge {
+				// B3 (R8): após possível transmissão, evidência divergente nunca sobrescreve o destino
+				// original nem promove a enviado; registra a evidência separadamente e sinaliza entrega incerta.
+				novoEstado = DespachoEntregaIncerta
+				tipoEv = "despacho.entrega_incerta"
+				evidDiv := fmt.Sprintf("confirmacao_divergente:sessao_observada=%q,sessao_vinculada=%q", obsRaw, derefStr(d.SessaoID))
+				if evid != "" {
+					evid = evid + ";" + evidDiv
+				} else {
+					evid = evidDiv
+				}
+				motDiv := fmt.Sprintf("sessao_confirmacao_divergente: confirmação %s trouxe sessão %q divergente do destino vinculado %q", resTipo, obsRaw, derefStr(d.SessaoID))
+				if motivo != "" {
+					motivo = motivo + "; " + motDiv
+				} else {
+					motivo = motDiv
+				}
+			} else {
+				novoEstado = DespachoEnviado
+				enviadoEm = agora
+				tipoEv = "despacho.enviado"
+				if resTipo == "reconciliado" {
+					tipoEv = "despacho.reconciliado"
+				}
 			}
 		case "recusado_pre_envio":
 			novoEstado = DespachoFalhaParcial
@@ -1659,18 +2076,20 @@ func (s *Store) ConfirmarEnvioDespacho(ctx context.Context, coord *Coordenador, 
 		if limparToken {
 			tokNovo = nil
 		}
-		evid := strings.TrimSpace(p.Evidencia)
 		if evid == "" {
 			evid = resTipo
 		}
+		if obsInformada && !strings.Contains(evid, "sessao_observada=") {
+			evid = fmt.Sprintf("%s;sessao_observada=%q", evid, obsRaw)
+		}
+		// B3 (R8): a confirmação registra a evidência separadamente e NUNCA muta sessao_id/pane_id.
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE despacho_execucao
 			SET estado = ?, etapa_atual = ?, evidencia_entrega = ?, motivo_erro = ?,
-			    sessao_id = COALESCE(?, sessao_id), token_envio = ?,
-			    enviado_em = COALESCE(?, enviado_em), atualizado_em = ?
+			    token_envio = ?, enviado_em = COALESCE(?, enviado_em), atualizado_em = ?
 			WHERE id = ?`,
-			novoEstado, novoEstado, evid, nullSeVazio(p.Motivo),
-			nullSeVazio(p.SessaoObservada), tokNovo, enviadoEm, agora, d.ID); err != nil {
+			novoEstado, novoEstado, evid, nullSeVazio(motivo),
+			tokNovo, enviadoEm, agora, d.ID); err != nil {
 			return err
 		}
 		// S4: após confirmação do envio, consome exclusivamente os itens/versões autorizados no pré-envio!
@@ -1690,8 +2109,8 @@ func (s *Store) ConfirmarEnvioDespacho(ctx context.Context, coord *Coordenador, 
 				det["itens_aplicados"] = aplicados
 			}
 		}
-		if strings.TrimSpace(p.Motivo) != "" {
-			det["motivo"] = strings.TrimSpace(p.Motivo)
+		if motivo != "" {
+			det["motivo"] = motivo
 		}
 		if err := s.registrar(ctx, tx, evento{
 			coordenador: autor(coord, alvo),
