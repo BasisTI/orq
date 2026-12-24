@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -286,8 +287,13 @@ func (e ExecHerdr) CriarTab(ctx context.Context, workspaceID, cwd, label string,
 		return "", "", err
 	}
 	args := []string{"tab", "create", "--workspace", workspaceID, "--cwd", cwd, "--label", label, "--no-focus"}
-	for k, v := range env {
-		args = append(args, "--env", k+"="+v)
+	chaves := make([]string, 0, len(env))
+	for k := range env {
+		chaves = append(chaves, k)
+	}
+	sort.Strings(chaves)
+	for _, k := range chaves {
+		args = append(args, "--env", k+"="+env[k])
 	}
 	out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput()
 	if err != nil {
@@ -337,8 +343,13 @@ func (e ExecHerdr) DividirPane(ctx context.Context, paneID, direction, cwd strin
 		direction = "right"
 	}
 	args := []string{"pane", "split", "--pane", paneID, "--direction", direction, "--cwd", cwd, "--no-focus"}
-	for k, v := range env {
-		args = append(args, "--env", k+"="+v)
+	chaves := make([]string, 0, len(env))
+	for k := range env {
+		chaves = append(chaves, k)
+	}
+	sort.Strings(chaves)
+	for _, k := range chaves {
+		args = append(args, "--env", k+"="+env[k])
 	}
 	out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput()
 	if err != nil {

@@ -38,6 +38,8 @@ type fakeHerdr struct {
 	panesDivididos atomic.Int32
 	starts         atomic.Int32
 	prompts        atomic.Int32
+	envsTab        []map[string]string
+	envsSplit      []map[string]string
 	falharCriarTab error
 }
 
@@ -47,12 +49,17 @@ func (f *fakeHerdr) Snapshot(_ context.Context) (despacho.HerdrSnapshot, error) 
 	return f.snapshot, nil
 }
 
-func (f *fakeHerdr) CriarTab(_ context.Context, workspaceID, cwd, label string, _ map[string]string) (string, string, error) {
+func (f *fakeHerdr) CriarTab(_ context.Context, workspaceID, cwd, label string, env map[string]string) (string, string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.falharCriarTab != nil {
 		return "", "", f.falharCriarTab
 	}
+	copia := make(map[string]string, len(env))
+	for k, v := range env {
+		copia[k] = v
+	}
+	f.envsTab = append(f.envsTab, copia)
 	n := f.tabsCriadas.Add(1)
 	tabID := fmt.Sprintf("wA:t%d", n)
 	paneID := fmt.Sprintf("wA:p%d", n*10)
@@ -61,9 +68,14 @@ func (f *fakeHerdr) CriarTab(_ context.Context, workspaceID, cwd, label string, 
 	return tabID, paneID, nil
 }
 
-func (f *fakeHerdr) DividirPane(_ context.Context, paneID, _, cwd string, _ map[string]string) (string, error) {
+func (f *fakeHerdr) DividirPane(_ context.Context, paneID, _, cwd string, env map[string]string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	copia := make(map[string]string, len(env))
+	for k, v := range env {
+		copia[k] = v
+	}
+	f.envsSplit = append(f.envsSplit, copia)
 	n := f.panesDivididos.Add(1)
 	novo := fmt.Sprintf("wA:pS%d", n)
 	var ws, tab string
@@ -344,6 +356,9 @@ func TestLacuna436EntregaR1ParaRevisaoUnica(t *testing.T) {
 	if err != nil || !execRes.PromptEnviado {
 		t.Fatalf("ExecutarDespacho executor: %+v err=%v", execRes, err)
 	}
+	if len(herdr.envsTab) != 1 || herdr.envsTab[0]["AI_MEMORY_SESSION_ORIGIN"] != "automation" || herdr.envsTab[0]["AI_MEMORY_AUTO_HANDOFF"] != "off" {
+		t.Fatalf("CriarTab não repassou AI_MEMORY_* esperados: %+v", herdr.envsTab)
+	}
 	if _, err := os.Stat(localFile); err != nil {
 		t.Fatalf("trabalho local preexistente foi removido: %v", err)
 	}
@@ -375,6 +390,9 @@ func TestLacuna436EntregaR1ParaRevisaoUnica(t *testing.T) {
 	}
 	if prompts := herdr.prompts.Load(); prompts != 2 {
 		t.Fatalf("esperava exatamente 2 prompts (1 executor + 1 revisor), teve %d", prompts)
+	}
+	if len(herdr.envsSplit) != 1 || herdr.envsSplit[0]["AI_MEMORY_SESSION_ORIGIN"] != "automation" || herdr.envsSplit[0]["AI_MEMORY_AUTO_HANDOFF"] != "off" {
+		t.Fatalf("DividirPane não repassou AI_MEMORY_* esperados: %+v", herdr.envsSplit)
 	}
 	// S1: ambos os agentes (executor E revisor) devem constar em recursos.json!
 	recUS, err := limpeza.LerRecursos(raizes.Arquivo(u), u)

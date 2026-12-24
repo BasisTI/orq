@@ -45,7 +45,7 @@ func TestRecursosGravarELimparRecusaComMRAberta(t *testing.T) {
 	if err := json.Unmarshal([]byte(saida), &g); err != nil {
 		t.Fatal(err)
 	}
-	if g.Env["TMPDIR"] != filepath.Join(env["ORQ_TMP_DIR"], "orq", "TG-13") || g.Rotulos["orq.us"] != "orq/13" || g.Rotulos["orq.onda"] != "1" {
+	if g.Env["TMPDIR"] != filepath.Join(env["ORQ_TMP_DIR"], "orq", "TG-13") || g.Env["AI_MEMORY_SESSION_ORIGIN"] != "automation" || g.Env["AI_MEMORY_AUTO_HANDOFF"] != "off" || g.Rotulos["orq.us"] != "orq/13" || g.Rotulos["orq.onda"] != "1" {
 		t.Fatalf("saída = %+v", g)
 	}
 	if len(g.Avisos) != 1 || !strings.Contains(g.Avisos[0], "RYUK") {

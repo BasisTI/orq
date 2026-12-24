@@ -336,7 +336,11 @@ grave-o com orq recursos gravar.`,
 func (a *App) emitRecursos(l *limpeza.Limpador, loc central.Localizacao, rec *limpeza.Recursos, arquivo string, extras ...string) error {
 	out := RecursosGravados{
 		Arquivo: arquivo, Recursos: rec,
-		Env:     map[string]string{"TMPDIR": l.Raizes.PastaTmp(loc.US)},
+		Env: map[string]string{
+			"TMPDIR":                   l.Raizes.PastaTmp(loc.US),
+			"AI_MEMORY_SESSION_ORIGIN": "automation",
+			"AI_MEMORY_AUTO_HANDOFF":   "off",
+		},
 		Rotulos: map[string]string{limpeza.RotuloChaveUS: limpeza.RotuloUS(loc.US), limpeza.RotuloChaveOnda: strconv.FormatInt(loc.OndaID, 10)},
 		Avisos:  append(avisosRyuk(a.Env), extras...),
 	}
@@ -346,7 +350,7 @@ func (a *App) emitRecursos(l *limpeza.Limpador, loc central.Localizacao, rec *li
 			fmt.Fprintf(w, "  repo %s  worktree %s  branch %s\n", q(r.Repo), q(r.Worktree), q(r.Branch))
 		}
 		fmt.Fprintf(w, "  panes: %s\n", q(strings.Join(rec.Panes, ", ")))
-		fmt.Fprintf(w, "  TMPDIR=%s\n  rótulos Docker: %s=%s  %s=%s\n", q(out.Env["TMPDIR"]), limpeza.RotuloChaveUS, out.Rotulos[limpeza.RotuloChaveUS], limpeza.RotuloChaveOnda, out.Rotulos[limpeza.RotuloChaveOnda])
+		fmt.Fprintf(w, "  TMPDIR=%s  AI_MEMORY_SESSION_ORIGIN=%s  AI_MEMORY_AUTO_HANDOFF=%s\n  rótulos Docker: %s=%s  %s=%s\n", q(out.Env["TMPDIR"]), out.Env["AI_MEMORY_SESSION_ORIGIN"], out.Env["AI_MEMORY_AUTO_HANDOFF"], limpeza.RotuloChaveUS, out.Rotulos[limpeza.RotuloChaveUS], limpeza.RotuloChaveOnda, out.Rotulos[limpeza.RotuloChaveOnda])
 		for _, av := range out.Avisos {
 			fmt.Fprintf(w, "  aviso: %s\n", q(av))
 		}
