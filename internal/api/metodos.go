@@ -537,3 +537,59 @@ func (c *Cliente) ReconciliarClassesTecnicas(ctx context.Context, coord *central
 func (c *Cliente) AuditarLegadaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.AuditoriaLegada) (central.RevisaoClasseDecisao, error) {
 	return um[central.RevisaoClasseDecisao](ctx, c, "AuditarLegadaTecnica", coord, ref, p)
 }
+
+func (c *Cliente) PlanejarDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoPlanoDespacho) (central.PlanoDespacho, error) {
+	return um[central.PlanoDespacho](ctx, c, "PlanejarDespacho", coord, ref, p)
+}
+
+func (c *Cliente) IniciarDespachoExecucao(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoIniciarDespacho) (central.ResultadoDespachoExecucao, error) {
+	return um[central.ResultadoDespachoExecucao](ctx, c, "IniciarDespachoExecucao", coord, ref, p)
+}
+
+func (c *Cliente) ReivindicarEfeitoDespacho(ctx context.Context, coord *central.Coordenador, p central.PedidoEfeitoDespacho) (central.EfeitoDespachoLock, error) {
+	return um[central.EfeitoDespachoLock](ctx, c, "ReivindicarEfeitoDespacho", coord, p)
+}
+
+func (c *Cliente) ConcluirEfeitoDespacho(ctx context.Context, coord *central.Coordenador, p central.PedidoEfeitoDespacho) (central.EfeitoDespachoLock, error) {
+	return um[central.EfeitoDespachoLock](ctx, c, "ConcluirEfeitoDespacho", coord, p)
+}
+
+func (c *Cliente) VincularDestinoDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoVinculoDestinoDespacho) (central.DespachoExecucao, error) {
+	return um[central.DespachoExecucao](ctx, c, "VincularDestinoDespacho", coord, ref, p)
+}
+
+func (c *Cliente) AtualizarDespachoExecucao(ctx context.Context, coord *central.Coordenador, ref refs.US, a central.AtualizacaoDespachoExecucao) (central.DespachoExecucao, error) {
+	return um[central.DespachoExecucao](ctx, c, "AtualizarDespachoExecucao", coord, ref, a)
+}
+
+func (c *Cliente) ReivindicarEnvioDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoEnvioDespacho) (central.ResultadoEnvioDespacho, error) {
+	return um[central.ResultadoEnvioDespacho](ctx, c, "ReivindicarEnvioDespacho", coord, ref, p)
+}
+
+func (c *Cliente) ConfirmarEnvioDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoConfirmacaoEnvioDespacho) (central.DespachoExecucao, error) {
+	return um[central.DespachoExecucao](ctx, c, "ConfirmarEnvioDespacho", coord, ref, p)
+}
+
+func (c *Cliente) AbrirDecisaoReenvioDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, despachoID int64) (central.Pendencia, error) {
+	return um[central.Pendencia](ctx, c, "AbrirDecisaoReenvioDespacho", coord, ref, despachoID)
+}
+
+func (c *Cliente) ConsultarDespachoExecucao(ctx context.Context, coord *central.Coordenador, f central.FiltroDespachoExecucao) ([]central.DespachoExecucao, error) {
+	return um[[]central.DespachoExecucao](ctx, c, "ConsultarDespachoExecucao", coord, f)
+}
+
+func (c *Cliente) PlanejarTransicao(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoPlanoTransicao) (central.PlanoTransicao, error) {
+	return um[central.PlanoTransicao](ctx, c, "PlanejarTransicao", coord, ref, p)
+}
+
+func (c *Cliente) IniciarTransicao(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoIniciarTransicao) (central.ResultadoTransicao, error) {
+	return um[central.ResultadoTransicao](ctx, c, "IniciarTransicao", coord, ref, p)
+}
+
+func (c *Cliente) AtualizarTransicao(ctx context.Context, coord *central.Coordenador, ref refs.US, a central.AtualizacaoTransicao) (central.TransicaoExecucao, error) {
+	return um[central.TransicaoExecucao](ctx, c, "AtualizarTransicao", coord, ref, a)
+}
+
+func (c *Cliente) ConsultarTransicaoExecucao(ctx context.Context, coord *central.Coordenador, f central.FiltroTransicaoExecucao) ([]central.TransicaoExecucao, error) {
+	return um[[]central.TransicaoExecucao](ctx, c, "ConsultarTransicaoExecucao", coord, f)
+}

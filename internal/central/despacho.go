@@ -799,22 +799,26 @@ func (s *Store) conferirDespachoTx(
 	if res.Divergencia {
 		tipoEv = "us.despacho_divergencia"
 	}
+	detConf := map[string]any{
+		"reserva_id":       reservaID,
+		"geracao":          geracao,
+		"papel":            val.Papel,
+		"rodada":           val.Rodada,
+		"esperado_modelo":  res.EsperadoModelo,
+		"observado_modelo": res.ObservadoModelo,
+		"divergencia":      res.Divergencia,
+		"motivo":           res.Motivo,
+	}
+	if p := strings.TrimSpace(res.PaneID); p != "" {
+		detConf["pane"] = p
+	}
 	if err := s.registrar(ctx, tx, evento{
 		coordenador: autorNome,
 		ondaID:      ondaID,
 		projeto:     projeto,
 		ref:         ref,
 		tipo:        tipoEv,
-		detalhe: map[string]any{
-			"reserva_id":       reservaID,
-			"geracao":          geracao,
-			"papel":            val.Papel,
-			"rodada":           val.Rodada,
-			"esperado_modelo":  res.EsperadoModelo,
-			"observado_modelo": res.ObservadoModelo,
-			"divergencia":      res.Divergencia,
-			"motivo":           res.Motivo,
-		},
+		detalhe:     detConf,
 	}); err != nil {
 		return ResultadoConferenciaModelo{}, nil, err
 	}

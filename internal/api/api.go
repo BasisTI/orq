@@ -18,8 +18,8 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // Versao é a versão da API. Suba quando um método mudar de assinatura ou de sentido, inclusive
 // quando um tipo que cruza a API ganhar campo: o servidor aceita a janela móvel [VersaoMinima..Versao]
 // (versão atual e pelo menos duas versões publicadas anteriores em main) e recusa fora dela.
-// (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142; v9 inclui observação e aviso de CI 2D / orq #143; v10 inclui métricas integradas 2E com espera de CI, P50/P90 e lacunas / orq #144; v11 inclui retomada idempotente, classes de causa por PR/achado e métricas de recorrência / orq #145; v12 inclui a intervenção só de consulta e a vigência do despacho na intervenção / orq #145 R12; v13 vincula a decisão à tentativa e fornece as opções do episódio; v14 introduz janela móvel de compatibilidade, aviso antecipado e diagnóstico por componente / orq #151; v15 inclui telemetria sanitizada e consulta de consumo de ferramentas do coordenador / orq #146; v16 inclui recorrências técnicas com redesenho/escalada/impedimento, pendências consolidadas com respostas por item, reconciliação seletiva e controle durável de avisos / orq #158; v17 inclui contexto compacto da onda/US e rotas exclusivas somente leitura do pré-voo / orq #147.)
-const Versao = 17
+// (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142; v9 inclui observação e aviso de CI 2D / orq #143; v10 inclui métricas integradas 2E com espera de CI, P50/P90 e lacunas / orq #144; v11 inclui retomada idempotente, classes de causa por PR/achado e métricas de recorrência / orq #145; v12 inclui a intervenção só de consulta e a vigência do despacho na intervenção / orq #145 R12; v13 vincula a decisão à tentativa e fornece as opções do episódio; v14 introduz janela móvel de compatibilidade, aviso antecipado e diagnóstico por componente / orq #151; v15 inclui telemetria sanitizada e consulta de consumo de ferramentas do coordenador / orq #146; v16 inclui recorrências técnicas com redesenho/escalada/impedimento, pendências consolidadas com respostas por item, reconciliação seletiva e controle durável de avisos / orq #158; v17 inclui contexto compacto da onda/US e rotas exclusivas somente leitura do pré-voo / orq #147; v18 inclui automação recuperável de despacho e transições entre implementação e revisão / orq #148.)
+const Versao = 18
 
 // Rotas e cabeçalho da API.
 const (
@@ -147,6 +147,22 @@ type Central interface {
 	RegistrarDespacho(ctx context.Context, coord *central.Coordenador, reservaID int64, c central.ContratoDespacho, alvo central.AlvoDespacho) (central.ControleDespacho, error)
 	RegistrarConferenciaDespacho(ctx context.Context, coord *central.Coordenador, reservaID int64, c central.ContratoDespacho, obs central.IdentidadeObservada) (central.ResultadoConferenciaModelo, error)
 
+	// Fluxo recuperável de despacho e transições (US #148).
+	PlanejarDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoPlanoDespacho) (central.PlanoDespacho, error)
+	IniciarDespachoExecucao(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoIniciarDespacho) (central.ResultadoDespachoExecucao, error)
+	ReivindicarEfeitoDespacho(ctx context.Context, coord *central.Coordenador, p central.PedidoEfeitoDespacho) (central.EfeitoDespachoLock, error)
+	ConcluirEfeitoDespacho(ctx context.Context, coord *central.Coordenador, p central.PedidoEfeitoDespacho) (central.EfeitoDespachoLock, error)
+	VincularDestinoDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoVinculoDestinoDespacho) (central.DespachoExecucao, error)
+	AtualizarDespachoExecucao(ctx context.Context, coord *central.Coordenador, ref refs.US, a central.AtualizacaoDespachoExecucao) (central.DespachoExecucao, error)
+	ReivindicarEnvioDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoEnvioDespacho) (central.ResultadoEnvioDespacho, error)
+	ConfirmarEnvioDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoConfirmacaoEnvioDespacho) (central.DespachoExecucao, error)
+	AbrirDecisaoReenvioDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, despachoID int64) (central.Pendencia, error)
+	ConsultarDespachoExecucao(ctx context.Context, coord *central.Coordenador, f central.FiltroDespachoExecucao) ([]central.DespachoExecucao, error)
+	PlanejarTransicao(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoPlanoTransicao) (central.PlanoTransicao, error)
+	IniciarTransicao(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoIniciarTransicao) (central.ResultadoTransicao, error)
+	AtualizarTransicao(ctx context.Context, coord *central.Coordenador, ref refs.US, a central.AtualizacaoTransicao) (central.TransicaoExecucao, error)
+	ConsultarTransicaoExecucao(ctx context.Context, coord *central.Coordenador, f central.FiltroTransicaoExecucao) ([]central.TransicaoExecucao, error)
+
 	// Retomada idempotente e recorrência por classe de causa/PR (US #145).
 	SolicitarRetomada(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoRetomada) (central.ResultadoRetomada, error)
 	AtualizarRetomada(ctx context.Context, coord *central.Coordenador, ref refs.US, u central.AtualizacaoRetomada) (central.RetomadaTentativa, error)
@@ -209,6 +225,9 @@ var metodos = map[string]bool{
 	"ReservarCapacidade": true, "RenovarReserva": true, "LiberarReserva": true, "ConferirReserva": false,
 	"ListarReservas": false, "CapacidadeMaquina": false, "DefinirCapacidadeMaquina": true,
 	"RegistrarDespacho": true, "RegistrarConferenciaDespacho": true,
+	"PlanejarDespacho": false, "IniciarDespachoExecucao": true, "ReivindicarEfeitoDespacho": true, "ConcluirEfeitoDespacho": true, "VincularDestinoDespacho": true,
+	"AtualizarDespachoExecucao": true, "ReivindicarEnvioDespacho": true, "ConfirmarEnvioDespacho": true, "AbrirDecisaoReenvioDespacho": true,
+	"ConsultarDespachoExecucao": false, "PlanejarTransicao": false, "IniciarTransicao": true, "AtualizarTransicao": true, "ConsultarTransicaoExecucao": false,
 	"SolicitarRetomada": true, "AtualizarRetomada": true, "ListarRetomadas": false, "RegistrarIntervencaoDespacho": true, "AbrirDecisaoReenvio": true,
 	"AprovarPR": true, "RegistrarAchadoRevisao": true, "RegistrarDecisaoClasse": true, "RegistrarRedesenhoTecnico": true, "RegistrarEscaladaTecnica": true, "ReconciliarClassesTecnicas": true, "AuditarLegadaTecnica": true, "ConsultarRecorrencia": false,
 	"AssinarCI": true, "CancelarAssinaturaCI": true, "ListarAssinaturasCI": false,
@@ -228,15 +247,19 @@ func Atende(metodo string) bool {
 // metodosPreflight é a lista fechada de métodos exclusivamente de leitura aceitos na rota
 // /api/v1/preflight/rpc/{metodo}, garantindo zero efeito colateral operacional (C4).
 var metodosPreflight = map[string]bool{
-	"ListarCoords":      true,
-	"ResolverCoord":     true,
-	"VerOnda":           true,
-	"OndaAberta":        true,
-	"ListarOndas":       true,
-	"CapacidadeMaquina": true,
-	"ListarReservas":    true,
-	"ConsultarContexto": true,
-	"ListarMaquinas":    true,
+	"ListarCoords":               true,
+	"ResolverCoord":              true,
+	"VerOnda":                    true,
+	"OndaAberta":                 true,
+	"ListarOndas":                true,
+	"CapacidadeMaquina":          true,
+	"ListarReservas":             true,
+	"ConsultarContexto":          true,
+	"ListarMaquinas":             true,
+	"PlanejarDespacho":           true,
+	"PlanejarTransicao":          true,
+	"ConsultarDespachoExecucao":  true,
+	"ConsultarTransicaoExecucao": true,
 }
 
 // PermitePreflight diz se metodo pode ser executado pela rota exclusiva de pré-voo somente leitura.

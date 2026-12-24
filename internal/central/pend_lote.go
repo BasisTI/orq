@@ -453,3 +453,64 @@ func consumirItensAutorizadosLote(ctx context.Context, tx *tx, projeto string, r
 	}
 	return nil
 }
+
+// selecionarItensAplicados reduz o conjunto de itens respondidos e pendentes do escopo (candidatos)
+// ao subconjunto explicitamente selecionado pelo efeito (S4). Cada item selecionado precisa existir
+// entre os candidatos com a mesma versão de resposta; caso contrário o efeito é recusado antes da
+// transmissão. Sem seleção devolve a lista vazia: nada será consumido na confirmação.
+func selecionarItensAplicados(candidatosJSON *string, selecao []ItemAplicadoLote) (*string, error) {
+	vazio := "[]"
+	if len(selecao) == 0 {
+		if candidatosJSON == nil {
+			return nil, nil
+		}
+		return &vazio, nil
+	}
+	var candidatos []itemAutorizadoLote
+	if candidatosJSON != nil && strings.TrimSpace(*candidatosJSON) != "" {
+		if err := json.Unmarshal([]byte(*candidatosJSON), &candidatos); err != nil {
+			return nil, err
+		}
+	}
+	vistos := map[string]bool{}
+	escolhidos := make([]itemAutorizadoLote, 0, len(selecao))
+	for _, sel := range selecao {
+		cod := strings.TrimSpace(sel.Codigo)
+		if cod == "" || sel.Versao < 1 {
+			return nil, uso(fmt.Sprintf("item aplicado inválido (codigo=%q versao=%d)", sel.Codigo, sel.Versao), "informe codigo:versao com versão 1 ou mais")
+		}
+		chave := fmt.Sprintf("%d/%s", sel.PendenciaNumero, cod)
+		if vistos[chave] {
+			return nil, uso(fmt.Sprintf("item aplicado %q repetido na seleção", cod), "")
+		}
+		vistos[chave] = true
+		achou := -1
+		for i, c := range candidatos {
+			if c.ItemCodigo != cod || (sel.PendenciaNumero > 0 && c.PendenciaNumero != sel.PendenciaNumero) {
+				continue
+			}
+			if achou >= 0 {
+				return nil, conflito("item_aplicado_ambiguo",
+					fmt.Sprintf("item %q aparece em mais de um lote do escopo", cod), "informe também o número da pendência")
+			}
+			achou = i
+		}
+		if achou < 0 {
+			return nil, conflito("item_aplicado_fora_do_escopo",
+				fmt.Sprintf("item %q não está respondido e pendente no lote da rodada", cod),
+				"aplique apenas itens respondidos e ainda não consumidos")
+		}
+		if candidatos[achou].Versao != sel.Versao {
+			return nil, conflito("item_aplicado_versao_divergente",
+				fmt.Sprintf("item %q está na versão %d, seleção declara a versão %d", cod, candidatos[achou].Versao, sel.Versao),
+				"refaça a seleção com a versão atual da resposta")
+		}
+		escolhidos = append(escolhidos, candidatos[achou])
+	}
+	b, err := json.Marshal(escolhidos)
+	if err != nil {
+		return nil, err
+	}
+	out := string(b)
+	return &out, nil
+}

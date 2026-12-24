@@ -799,6 +799,15 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 		agora := s.agora()
 		coordAutor := autor(coord, alvo)
 		papelDespacho := papelEsperadoDoDespacho(statusUS, papelUS)
+		if !p.SomenteReconciliar && !p.RelatorioValido {
+			cicloCheck := cicloAtual
+			if p.Ciclo != nil && *p.Ciclo >= 1 {
+				cicloCheck = *p.Ciclo
+			}
+			if err := s.verificarSemDespachoIncerto(ctx, tx, alvo.Projeto, alvo.Ref, cicloCheck, p.Rodada); err != nil {
+				return err
+			}
+		}
 
 		// O1 + O7 + S2: modo ConfirmarPreEnvio revalida atomicamente o vínculo CONGELADO na tentativa
 		// (despacho, papel, reserva, geração, pane, rodada, SHA) e realiza a transição EXCLUSIVA

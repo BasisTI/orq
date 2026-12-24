@@ -16,11 +16,11 @@ import (
 // existiram em commits intermediários do PR #78. Na v14, o piso é v10 (faixa contínua 10..14),
 // cobrindo v10 e v13 já publicadas e as intermediárias v11/v12. Na v15, o piso sobe para v13
 // (encerrando v10/v11/v12); na v16, sobe para v14 (encerrando v13).
-// Na v16, o piso era v14 (faixa contínua 14..16), encerrando v13; na v17, sobe para v15 (faixa
-// contínua 15..17), encerrando v14 e cobrindo as versões publicadas 15, 16 e 17.
-const VersaoMinima = 15
+// Na v17, o piso era v15 (faixa 15..17), encerrando v14; na v18, sobe para v16 (faixa
+// contínua 16..18), encerrando v15 e cobrindo as versões publicadas 16, 17 e 18.
+const VersaoMinima = 16
 
-var versoesPublicadasJanela = []int{15, 16, 17}
+var versoesPublicadasJanela = []int{16, 17, 18}
 
 // Cabeçalhos informativos de compatibilidade e aviso antecipado enviados nas respostas HTTP,
 // além do cabeçalho opcional X-Orq-Componente enviado por clientes v14+ ("daemon" ou "cli").
@@ -138,6 +138,20 @@ var versaoMinimaMetodo = map[string]int{
 	"ReconciliarClassesTecnicas":   16,
 	"AuditarLegadaTecnica":         16,
 	"ConsultarContexto":            17,
+	"PlanejarDespacho":             18,
+	"IniciarDespachoExecucao":      18,
+	"ReivindicarEfeitoDespacho":    18,
+	"ConcluirEfeitoDespacho":       18,
+	"VincularDestinoDespacho":      18,
+	"AtualizarDespachoExecucao":    18,
+	"ReivindicarEnvioDespacho":     18,
+	"ConfirmarEnvioDespacho":       18,
+	"AbrirDecisaoReenvioDespacho":  18,
+	"ConsultarDespachoExecucao":    18,
+	"PlanejarTransicao":            18,
+	"IniciarTransicao":             18,
+	"AtualizarTransicao":           18,
+	"ConsultarTransicaoExecucao":   18,
 }
 
 // ConferirMetodoNaVersao devolve erro acionável (antes de qualquer efeito) quando um cliente
@@ -259,6 +273,20 @@ var metodosCLIExclusivos = map[string]bool{
 	"DefinirCapacidadeMaquina":     true,
 	"RegistrarDespacho":            true,
 	"RegistrarConferenciaDespacho": true,
+	"PlanejarDespacho":             true,
+	"IniciarDespachoExecucao":      true,
+	"ReivindicarEfeitoDespacho":    true,
+	"ConcluirEfeitoDespacho":       true,
+	"VincularDestinoDespacho":      true,
+	"AtualizarDespachoExecucao":    true,
+	"ReivindicarEnvioDespacho":     true,
+	"ConfirmarEnvioDespacho":       true,
+	"AbrirDecisaoReenvioDespacho":  true,
+	"ConsultarDespachoExecucao":    true,
+	"PlanejarTransicao":            true,
+	"IniciarTransicao":             true,
+	"AtualizarTransicao":           true,
+	"ConsultarTransicaoExecucao":   true,
 	"SolicitarRetomada":            true,
 	"AtualizarRetomada":            true,
 	"ListarRetomadas":              true,
