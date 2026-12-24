@@ -29,11 +29,12 @@ type Servidor struct {
 // intervaloAcoes é a cadência com que uma espera aberta olha o diário.
 const intervaloAcoes = 300 * time.Millisecond
 
-// Rotas registra a API de escrita, o canal do daemon e a rota exclusiva somente leitura do pré-voo.
+// Rotas registra a API de escrita, o canal do daemon, a espera de acompanhamento e a rota exclusiva somente leitura do pré-voo.
 func (s *Servidor) Rotas(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+RotaRPC+"{metodo}", s.rpc)
 	mux.HandleFunc("POST "+RotaPreflightRPC+"{metodo}", s.rpcPreflight)
 	mux.HandleFunc("POST "+RotaAcoes, s.acoes)
+	mux.HandleFunc("POST "+RotaAcompanhamento, s.acompanhamento)
 }
 
 func (s *Servidor) logf(format string, args ...any) {
@@ -237,6 +238,73 @@ func (s *Servidor) acoes(w http.ResponseWriter, r *http.Request) {
 		}
 		EscreverCabecalhosVersao(w, versaoCliente)
 		responder(w, a)
+		return
+	}
+}
+
+// acompanhamento atende POST /api/v1/acompanhamento/eventos (API v19+) com long-polling sem reter
+// conexão nem transação do banco durante a espera. Inscreve-se no notificador em memória antes da
+// primeira leitura (evitando corrida entre leitura e inscrição) e mantém fallback curto de 1 s para
+// suportar múltiplas instâncias do servidor ou sinal perdido.
+func (s *Servidor) acompanhamento(w http.ResponseWriter, r *http.Request) {
+	s.anotarAPIDesatualizada(r)
+	if !ConferirVersao(w, r) {
+		return
+	}
+	versaoCliente, _ := VersaoNegociada(r)
+	if errVer := ConferirRotaNaVersao(versaoCliente, RotaAcompanhamento); errVer != nil {
+		EscreverErro(w, http.StatusConflict, errVer)
+		return
+	}
+	var p PedidoAcompanhamentoHTTP
+	if err := Decodificar(http.MaxBytesReader(w, r.Body, 1<<20), &p); err != nil {
+		EscreverErro(w, http.StatusBadRequest, &output.Error{Code: "uso", Cause: "pedido de acompanhamento inválido", Exit: output.ExitUsage})
+		return
+	}
+	espera := time.Duration(p.EsperaMS) * time.Millisecond
+	if espera <= 0 || espera > EsperaMaxima {
+		espera = EsperaMaxima
+	}
+	ctx := central.ComVersaoAPI(comMaquina(r), versaoCliente)
+	// Inscrição ANTES da primeira leitura evita perder evento gravado entre leitura e espera.
+	notif, cancelarNotif := s.St.InscreverAcompanhamento()
+	defer cancelarNotif()
+
+	prazo := time.NewTimer(espera)
+	defer prazo.Stop()
+	// Fallback de segurança para múltiplas instâncias do servidor (sem reter conexão no intervalo).
+	fallback := time.NewTicker(time.Second)
+	defer fallback.Stop()
+
+	for {
+		resp, err := s.St.ConsultarAcompanhamento(ctx, p.Coord, p.Pedido)
+		if err != nil {
+			s.Falha(w, ctx, "acompanhamento", err)
+			return
+		}
+		if len(resp.Eventos) > 0 || resp.ReconciliacaoNecessaria || resp.EstadoEspera != central.EsperaNormal {
+			EscreverCabecalhosVersao(w, versaoCliente)
+			responder(w, resp)
+			return
+		}
+		select {
+		case <-notif:
+			continue
+		case <-fallback.C:
+			continue
+		case <-prazo.C:
+		case <-s.Parando:
+		case <-r.Context().Done():
+			return
+		}
+		// Última conferência curta antes de devolver espera_normal.
+		resp, err = s.St.ConsultarAcompanhamento(ctx, p.Coord, p.Pedido)
+		if err != nil {
+			s.Falha(w, ctx, "acompanhamento", err)
+			return
+		}
+		EscreverCabecalhosVersao(w, versaoCliente)
+		responder(w, resp)
 		return
 	}
 }

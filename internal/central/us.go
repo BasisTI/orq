@@ -563,6 +563,11 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 				alterada = true
 			}
 		}
+		if alterada && m.Status == "done" {
+			if err := s.emitirDependenciasSatisfeitasTx(ctx, tx, alvo.ondaID, alvo.US); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	if err != nil {

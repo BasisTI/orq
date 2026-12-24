@@ -593,3 +593,39 @@ func (c *Cliente) AtualizarTransicao(ctx context.Context, coord *central.Coorden
 func (c *Cliente) ConsultarTransicaoExecucao(ctx context.Context, coord *central.Coordenador, f central.FiltroTransicaoExecucao) ([]central.TransicaoExecucao, error) {
 	return um[[]central.TransicaoExecucao](ctx, c, "ConsultarTransicaoExecucao", coord, f)
 }
+
+func (c *Cliente) RegistrarObservacaoAcompanhamento(ctx context.Context, obs central.ObservacaoLocalAcompanhamento) (central.EventoAcompanhamento, bool, error) {
+	return dois[central.EventoAcompanhamento, bool](ctx, c, "RegistrarObservacaoAcompanhamento", obs)
+}
+
+func (c *Cliente) SalvarEstadoObservacaoAcompanhamento(ctx context.Context, st central.EstadoObservacaoLocal) error {
+	return c.nenhum(ctx, "SalvarEstadoObservacaoAcompanhamento", st)
+}
+
+func (c *Cliente) ListarEstadosObservacaoAcompanhamento(ctx context.Context, ondaID int64) ([]central.EstadoObservacaoLocal, error) {
+	return um[[]central.EstadoObservacaoLocal](ctx, c, "ListarEstadosObservacaoAcompanhamento", ondaID)
+}
+
+func (c *Cliente) VerificarReservasAcompanhamento(ctx context.Context, ondaID int64, margem time.Duration) ([]central.EventoAcompanhamento, error) {
+	return um[[]central.EventoAcompanhamento](ctx, c, "VerificarReservasAcompanhamento", ondaID, margem)
+}
+
+func (c *Cliente) ConsultarAcompanhamento(ctx context.Context, coord *central.Coordenador, req central.PedidoConsultaAcompanhamento) (central.RespostaAcompanhamento, error) {
+	return um[central.RespostaAcompanhamento](ctx, c, "ConsultarAcompanhamento", coord, req)
+}
+
+func (c *Cliente) ConfirmarCursorAcompanhamento(ctx context.Context, req central.PedidoConfirmacaoCursor) (central.ResultadoConfirmacaoCursor, error) {
+	return um[central.ResultadoConfirmacaoCursor](ctx, c, "ConfirmarCursorAcompanhamento", req)
+}
+
+func (c *Cliente) RegistrarMetricaAcompanhamento(ctx context.Context, m central.AmostraMetricaAcompanhamento) (bool, error) {
+	return um[bool](ctx, c, "RegistrarMetricaAcompanhamento", m)
+}
+
+func (c *Cliente) ConsultarMetricasAcompanhamento(ctx context.Context, f central.FiltroMetricasAcompanhamento) (central.ResumoMetricasAcompanhamento, error) {
+	return um[central.ResumoMetricasAcompanhamento](ctx, c, "ConsultarMetricasAcompanhamento", f)
+}
+
+func (c *Cliente) RenovarHistoriaAcompanhamento(ctx context.Context) (string, error) {
+	return um[string](ctx, c, "RenovarHistoriaAcompanhamento")
+}

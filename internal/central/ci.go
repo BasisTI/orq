@@ -947,7 +947,14 @@ func (s *Store) registrarObservacaoCITx(ctx context.Context, tx *tx, donoID stri
 	if err != nil {
 		return ObservacaoCI{}, err
 	}
-	return scanObservacaoCI(tx.QueryRowContext(ctx, colsObservacaoCI+` WHERE id = ?`, id))
+	salva, err := scanObservacaoCI(tx.QueryRowContext(ctx, colsObservacaoCI+` WHERE id = ?`, id))
+	if err != nil {
+		return ObservacaoCI{}, err
+	}
+	if err := s.emitirResultadoCITx(ctx, tx, salva, false); err != nil {
+		return ObservacaoCI{}, err
+	}
+	return salva, nil
 }
 
 const colsSinalCI = `SELECT id, observacao_id, forja, instancia, projeto, COALESCE(project_id, ''), mr_iid, mr_url,
@@ -1157,6 +1164,9 @@ func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, boo
 			return err
 		}
 		criado = true
+		if err := s.emitirResultadoCITx(ctx, tx, obs, true); err != nil {
+			return err
+		}
 
 		if err := reconciliarEntregasSinalTx(ctx, tx, id, donoID, maquinaID, sig.Forja, sig.Instancia, sig.Projeto, sig.MRIID, sig.Job); err != nil {
 			return err

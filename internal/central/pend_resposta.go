@@ -191,8 +191,9 @@ func (s *Store) ResponderPendencia(ctx context.Context, coord *Coordenador, p re
 		if por == PorChat {
 			avisada = agora
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE pendencia SET resposta = ?, resposta_opcao = ?, respondida_em = ?, respondida_por = ?, avisada_em = ?, aviso_falhou_em = NULL, resposta_versao = resposta_versao + 1
-			WHERE projeto = ? AND ref = ? AND numero = ?`, nulo(r.Texto), r.Opcao, agora, por, avisada, alvo.Projeto, alvo.Ref, p.Numero); err != nil {
+		var novaVersao int
+		if err := tx.QueryRowContext(ctx, `UPDATE pendencia SET resposta = ?, resposta_opcao = ?, respondida_em = ?, respondida_por = ?, avisada_em = ?, aviso_falhou_em = NULL, resposta_versao = resposta_versao + 1
+			WHERE projeto = ? AND ref = ? AND numero = ? RETURNING resposta_versao`, nulo(r.Texto), r.Opcao, agora, por, avisada, alvo.Projeto, alvo.Ref, p.Numero).Scan(&novaVersao); err != nil {
 			return err
 		}
 		d := map[string]any{"id": id, "por": por, "opcao": r.Opcao, "texto": nulo(r.Texto)}
@@ -208,7 +209,10 @@ func (s *Store) ResponderPendencia(ctx context.Context, coord *Coordenador, p re
 		if emAntes != nil {
 			d["anterior"] = map[string]any{"opcao": opcaoAntes, "texto": textoAntes, "por": porAntes, "em": emAntes}
 		}
-		return s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "pend.responder", detalhe: d})
+		if err := s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "pend.responder", detalhe: d}); err != nil {
+			return err
+		}
+		return s.emitirPendenciaRespondidaTx(ctx, tx, alvo.ondaID, alvo.Projeto, alvo.Ref, cicloDaUSTx(ctx, tx, alvo.Projeto, alvo.Ref), p.Numero, false, novaVersao, nil, por)
 	})
 	if err != nil {
 		return Pendencia{}, err

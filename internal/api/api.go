@@ -19,12 +19,13 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // quando um tipo que cruza a API ganhar campo: o servidor aceita a janela móvel [VersaoMinima..Versao]
 // (versão atual e pelo menos duas versões publicadas anteriores em main) e recusa fora dela.
 // (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142; v9 inclui observação e aviso de CI 2D / orq #143; v10 inclui métricas integradas 2E com espera de CI, P50/P90 e lacunas / orq #144; v11 inclui retomada idempotente, classes de causa por PR/achado e métricas de recorrência / orq #145; v12 inclui a intervenção só de consulta e a vigência do despacho na intervenção / orq #145 R12; v13 vincula a decisão à tentativa e fornece as opções do episódio; v14 introduz janela móvel de compatibilidade, aviso antecipado e diagnóstico por componente / orq #151; v15 inclui telemetria sanitizada e consulta de consumo de ferramentas do coordenador / orq #146; v16 inclui recorrências técnicas com redesenho/escalada/impedimento, pendências consolidadas com respostas por item, reconciliação seletiva e controle durável de avisos / orq #158; v17 inclui contexto compacto da onda/US e rotas exclusivas somente leitura do pré-voo / orq #147; v18 inclui automação recuperável de despacho e transições entre implementação e revisão / orq #148.)
-const Versao = 18
+const Versao = 19
 
 // Rotas e cabeçalho da API.
 const (
 	RotaRPC                   = "/api/v1/rpc/"
 	RotaAcoes                 = "/api/v1/daemon/acoes"
+	RotaAcompanhamento        = "/api/v1/acompanhamento/eventos"
 	RotaVersao                = "/api/v1/versao"
 	RotaPreflightVersao       = "/api/v1/preflight/versao"
 	RotaPreflightRPC          = "/api/v1/preflight/rpc/"
@@ -192,6 +193,17 @@ type Central interface {
 	ListarChecksCI(ctx context.Context, f central.FiltroSinaisCI) ([]central.CheckCI, error)
 	ConsultarMetricasCI(ctx context.Context, f central.FiltroMetricasCI) (central.RelatorioMetricasCI, error)
 
+	// Acompanhamento orientado a eventos (US #149).
+	RegistrarObservacaoAcompanhamento(ctx context.Context, obs central.ObservacaoLocalAcompanhamento) (central.EventoAcompanhamento, bool, error)
+	SalvarEstadoObservacaoAcompanhamento(ctx context.Context, st central.EstadoObservacaoLocal) error
+	ListarEstadosObservacaoAcompanhamento(ctx context.Context, ondaID int64) ([]central.EstadoObservacaoLocal, error)
+	VerificarReservasAcompanhamento(ctx context.Context, ondaID int64, margem time.Duration) ([]central.EventoAcompanhamento, error)
+	ConsultarAcompanhamento(ctx context.Context, coord *central.Coordenador, req central.PedidoConsultaAcompanhamento) (central.RespostaAcompanhamento, error)
+	ConfirmarCursorAcompanhamento(ctx context.Context, req central.PedidoConfirmacaoCursor) (central.ResultadoConfirmacaoCursor, error)
+	RegistrarMetricaAcompanhamento(ctx context.Context, m central.AmostraMetricaAcompanhamento) (bool, error)
+	ConsultarMetricasAcompanhamento(ctx context.Context, f central.FiltroMetricasAcompanhamento) (central.ResumoMetricasAcompanhamento, error)
+	RenovarHistoriaAcompanhamento(ctx context.Context) (string, error)
+
 	// Estado geral.
 	Snapshot(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
 	SnapshotProprio(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
@@ -234,8 +246,13 @@ var metodos = map[string]bool{
 	"RegistrarObservacaoCI": true, "RegistrarSinalCI": true, "AvisosCIPendentes": false,
 	"MarcarAvisoCIEntregue": true, "RegistrarFalhaAvisoCI": true, "ListarSinaisCI": false,
 	"RegistrarChecksCI": true, "ListarChecksCI": false,
-	"ConsultarMetricasCI": false,
-	"Snapshot":            false, "SnapshotProprio": false, "ConferirOperacao": false, "Diario": false, "RegistrarExternos": true, "RegistrarExternosOnda": true, "ConferirEscrita": false,
+	"ConsultarMetricasCI":               false,
+	"RegistrarObservacaoAcompanhamento": true, "SalvarEstadoObservacaoAcompanhamento": true,
+	"ListarEstadosObservacaoAcompanhamento": false, "VerificarReservasAcompanhamento": true,
+	"ConsultarAcompanhamento": false, "ConfirmarCursorAcompanhamento": true,
+	"RegistrarMetricaAcompanhamento": true, "ConsultarMetricasAcompanhamento": false,
+	"RenovarHistoriaAcompanhamento": true,
+	"Snapshot":                      false, "SnapshotProprio": false, "ConferirOperacao": false, "Diario": false, "RegistrarExternos": true, "RegistrarExternosOnda": true, "ConferirEscrita": false,
 }
 
 // Atende diz se o servidor atende o método.

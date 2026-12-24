@@ -51,6 +51,7 @@ type Store struct {
 	// PoliticaAPI descreve a janela de versões de API atendida pelo servidor (US #151).
 	// Nil desativa o enriquecimento de faixa/encerramento (ex.: testes unitários diretos da store).
 	PoliticaAPI *PoliticaAPI
+	acompNotif  notificadorAcompanhamento
 }
 
 // DirPadrao resolve o diretório de estado (a trava e o log do daemon): $ORQ_STATE_DIR, depois
@@ -203,10 +204,17 @@ func (s *Store) travado(ctx context.Context, fn func(t *tx) error) error {
 	if _, err := st.ExecContext(ctx, preparo); err != nil {
 		return traduzir(err, inicio)
 	}
-	if err := fn(&tx{conexao{st}}); err != nil {
+	t := &tx{conexao: conexao{st}}
+	if err := fn(t); err != nil {
 		return traduzir(err, inicio)
 	}
-	return traduzir(st.Commit(), inicio)
+	if err := traduzir(st.Commit(), inicio); err != nil {
+		return err
+	}
+	if t.acordarAcomp {
+		s.acompNotif.acordar()
+	}
+	return nil
 }
 
 // escrever roda fn numa transação de escrita, com a trava já tomada.
@@ -238,7 +246,7 @@ func (s *Store) lendo(ctx context.Context, fn func(tx *tx) error) error {
 		return traduzir(err, inicio)
 	}
 	defer func() { _ = st.Rollback() }()
-	return traduzir(fn(&tx{conexao{st}}), inicio)
+	return traduzir(fn(&tx{conexao: conexao{st}}), inicio)
 }
 
 func (s *Store) agora() string { return s.Now().UTC().Format(time.RFC3339) }

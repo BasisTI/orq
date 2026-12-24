@@ -16,11 +16,11 @@ import (
 // existiram em commits intermediários do PR #78. Na v14, o piso é v10 (faixa contínua 10..14),
 // cobrindo v10 e v13 já publicadas e as intermediárias v11/v12. Na v15, o piso sobe para v13
 // (encerrando v10/v11/v12); na v16, sobe para v14 (encerrando v13).
-// Na v17, o piso era v15 (faixa 15..17), encerrando v14; na v18, sobe para v16 (faixa
-// contínua 16..18), encerrando v15 e cobrindo as versões publicadas 16, 17 e 18.
-const VersaoMinima = 16
+// Na v18, o piso era v16 (faixa 16..18), encerrando v15; na v19, sobe para v17 (faixa
+// contínua 17..19), encerrando v16 e cobrindo as versões publicadas 17, 18 e 19.
+const VersaoMinima = 17
 
-var versoesPublicadasJanela = []int{16, 17, 18}
+var versoesPublicadasJanela = []int{17, 18, 19}
 
 // Cabeçalhos informativos de compatibilidade e aviso antecipado enviados nas respostas HTTP,
 // além do cabeçalho opcional X-Orq-Componente enviado por clientes v14+ ("daemon" ou "cli").
@@ -116,42 +116,73 @@ func EncerraEmCom(atual, minima, cliente int, publicadas []int) int {
 // Qualquer tentativa de um cliente anterior é recusada antes de qualquer efeito, preservando as
 // demais operações suportadas pela versão dele.
 var versaoMinimaMetodo = map[string]int{
-	"SolicitarRetomada":            11,
-	"AtualizarRetomada":            11,
-	"ListarRetomadas":              11,
-	"AprovarPR":                    11,
-	"RegistrarAchadoRevisao":       11,
-	"RegistrarDecisaoClasse":       11,
-	"ConsultarRecorrencia":         11,
-	"RegistrarIntervencaoDespacho": 12,
-	"AbrirDecisaoReenvio":          13,
-	"RegistrarConsumo":             15,
-	"ConsultarConsumo":             15,
-	"ResponderItensPendencia":      16,
-	"MarcarAvisadas":               16,
-	"ReservarAvisos":               16,
-	"ConfirmarEntregaAvisos":       16,
-	"ConsumirAviso":                16,
-	"ListarAvisosEntrega":          16,
-	"RegistrarRedesenhoTecnico":    16,
-	"RegistrarEscaladaTecnica":     16,
-	"ReconciliarClassesTecnicas":   16,
-	"AuditarLegadaTecnica":         16,
-	"ConsultarContexto":            17,
-	"PlanejarDespacho":             18,
-	"IniciarDespachoExecucao":      18,
-	"ReivindicarEfeitoDespacho":    18,
-	"ConcluirEfeitoDespacho":       18,
-	"VincularDestinoDespacho":      18,
-	"AtualizarDespachoExecucao":    18,
-	"ReivindicarEnvioDespacho":     18,
-	"ConfirmarEnvioDespacho":       18,
-	"AbrirDecisaoReenvioDespacho":  18,
-	"ConsultarDespachoExecucao":    18,
-	"PlanejarTransicao":            18,
-	"IniciarTransicao":             18,
-	"AtualizarTransicao":           18,
-	"ConsultarTransicaoExecucao":   18,
+	"SolicitarRetomada":                     11,
+	"AtualizarRetomada":                     11,
+	"ListarRetomadas":                       11,
+	"AprovarPR":                             11,
+	"RegistrarAchadoRevisao":                11,
+	"RegistrarDecisaoClasse":                11,
+	"ConsultarRecorrencia":                  11,
+	"RegistrarIntervencaoDespacho":          12,
+	"AbrirDecisaoReenvio":                   13,
+	"RegistrarConsumo":                      15,
+	"ConsultarConsumo":                      15,
+	"ResponderItensPendencia":               16,
+	"MarcarAvisadas":                        16,
+	"ReservarAvisos":                        16,
+	"ConfirmarEntregaAvisos":                16,
+	"ConsumirAviso":                         16,
+	"ListarAvisosEntrega":                   16,
+	"RegistrarRedesenhoTecnico":             16,
+	"RegistrarEscaladaTecnica":              16,
+	"ReconciliarClassesTecnicas":            16,
+	"AuditarLegadaTecnica":                  16,
+	"ConsultarContexto":                     17,
+	"PlanejarDespacho":                      18,
+	"IniciarDespachoExecucao":               18,
+	"ReivindicarEfeitoDespacho":             18,
+	"ConcluirEfeitoDespacho":                18,
+	"VincularDestinoDespacho":               18,
+	"AtualizarDespachoExecucao":             18,
+	"ReivindicarEnvioDespacho":              18,
+	"ConfirmarEnvioDespacho":                18,
+	"AbrirDecisaoReenvioDespacho":           18,
+	"ConsultarDespachoExecucao":             18,
+	"PlanejarTransicao":                     18,
+	"IniciarTransicao":                      18,
+	"AtualizarTransicao":                    18,
+	"ConsultarTransicaoExecucao":            18,
+	"RegistrarObservacaoAcompanhamento":     19,
+	"SalvarEstadoObservacaoAcompanhamento":  19,
+	"ListarEstadosObservacaoAcompanhamento": 19,
+	"VerificarReservasAcompanhamento":       19,
+	"ConsultarAcompanhamento":               19,
+	"ConfirmarCursorAcompanhamento":         19,
+	"RegistrarMetricaAcompanhamento":        19,
+	"ConsultarMetricasAcompanhamento":       19,
+	"RenovarHistoriaAcompanhamento":         19,
+}
+
+// versaoMinimaRota delimita rotas HTTP dedicadas (fora de /rpc/) que exigem versão mínima
+// específica dentro da janela móvel, impedindo acesso ou mutação na autenticação por clientes
+// antigos compatíveis na janela (Sério 3, US #149).
+var versaoMinimaRota = map[string]int{
+	RotaAcompanhamento: 19,
+}
+
+// ConferirRotaNaVersao valida se a rota HTTP dedicada está disponível para versaoCliente.
+func ConferirRotaNaVersao(versaoCliente int, rota string) *output.Error {
+	minV, ok := versaoMinimaRota[rota]
+	if !ok || versaoCliente >= minV {
+		return nil
+	}
+	return &output.Error{
+		Code: "operacao_incompativel_versao",
+		Cause: fmt.Sprintf("a rota %s exige a API v%d ou superior e este cliente fala a API v%d; as demais operações da API v%d seguem disponíveis",
+			rota, minV, versaoCliente, versaoCliente),
+		Recovery: "atualize este orq com orq upgrade",
+		Exit:     output.ExitConflict,
+	}
 }
 
 // ConferirMetodoNaVersao devolve erro acionável (antes de qualquer efeito) quando um cliente
@@ -196,30 +227,33 @@ func (o OrigemRequisicao) PodeRegistrarRecusa() bool {
 // Enriquecedor, NomePane, Limpador, Importador, `central abrir` e `despacho validar` (v10+) ficam
 // fora de ambas as listas e são tratados como indeterminados ("").
 var metodosDaemonExclusivos = map[string]bool{
-	"PulsarMaquina":               true,
-	"AvisosPendentes":             true,
-	"MarcarAvisada":               true,
-	"MarcarAvisadas":              true,
-	"ReservarAvisos":              true,
-	"ConfirmarEntregaAvisos":      true,
-	"RegistrarFalhaAviso":         true,
-	"MensagensParaAvisar":         true,
-	"MarcarMensagemAvisada":       true,
-	"RegistrarFalhaAvisoMensagem": true,
-	"SpecsParaConferir":           true,
-	"GravarConferenciaSpec":       true,
-	"SpecsParaLer":                true,
-	"GravarVersaoSpec":            true,
-	"MarcarLeituraSpec":           true,
-	"GravarErroLeituraSpec":       true,
-	"EncerrarOndaSePronta":        true,
-	"AvisosCIPendentes":           true,
-	"MarcarAvisoCIEntregue":       true,
-	"RegistrarFalhaAvisoCI":       true,
-	"RegistrarObservacaoCI":       true,
-	"RegistrarSinalCI":            true,
-	"RegistrarChecksCI":           true,
-	"ListarChecksCI":              true,
+	"PulsarMaquina":                         true,
+	"AvisosPendentes":                       true,
+	"MarcarAvisada":                         true,
+	"MarcarAvisadas":                        true,
+	"ReservarAvisos":                        true,
+	"ConfirmarEntregaAvisos":                true,
+	"RegistrarFalhaAviso":                   true,
+	"MensagensParaAvisar":                   true,
+	"MarcarMensagemAvisada":                 true,
+	"RegistrarFalhaAvisoMensagem":           true,
+	"SpecsParaConferir":                     true,
+	"GravarConferenciaSpec":                 true,
+	"RegistrarObservacaoAcompanhamento":     true,
+	"SalvarEstadoObservacaoAcompanhamento":  true,
+	"ListarEstadosObservacaoAcompanhamento": true,
+	"SpecsParaLer":                          true,
+	"GravarVersaoSpec":                      true,
+	"MarcarLeituraSpec":                     true,
+	"GravarErroLeituraSpec":                 true,
+	"EncerrarOndaSePronta":                  true,
+	"AvisosCIPendentes":                     true,
+	"MarcarAvisoCIEntregue":                 true,
+	"RegistrarFalhaAvisoCI":                 true,
+	"RegistrarObservacaoCI":                 true,
+	"RegistrarSinalCI":                      true,
+	"RegistrarChecksCI":                     true,
+	"ListarChecksCI":                        true,
 }
 
 // metodosCLIExclusivos lista exclusivamente os RPCs chamados apenas pela CLI em clientes legados

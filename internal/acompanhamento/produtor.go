@@ -1,0 +1,564 @@
+package acompanhamento
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/BasisTI/orq/internal/api"
+	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/refs"
+)
+
+// AlvoObservacaoWorker descreve um worker/tentativa monitorado passivamente pelo produtor local.
+type AlvoObservacaoWorker struct {
+	OndaID         int64
+	US             refs.US
+	Ciclo          int
+	Rodada         int
+	Papel          string
+	ReservaID      int64
+	ReservaGeracao int64
+	DespachoID     int64
+	Agente         string
+	PaneEsperado   string
+	SessaoEsperada string
+	RelatorioPath  string
+	SHAEsperado    string
+	PREsperada     string
+	InicioEpoch    int64
+	VersaoEntrega  int
+	ComandoAgyTela string // opcional: se blocked em agy, comando de 1 linha lido passivamente
+}
+
+// ConfigProdutor define tolerâncias e limites do produtor passivo de acompanhamento.
+type ConfigProdutor struct {
+	ParadoS        time.Duration // padrão 600s
+	BackgroundS    time.Duration // padrão 3600s
+	PosBackgroundS time.Duration // janela de graça pós-background para absorver escrita atômica tardia
+	FalhasMax      int           // padrão 5
+	MargemReserva  time.Duration // padrão 5m
+}
+
+func (c ConfigProdutor) normalizar() ConfigProdutor {
+	if c.ParadoS <= 0 {
+		c.ParadoS = 600 * time.Second
+	}
+	if c.BackgroundS <= 0 {
+		c.BackgroundS = 3600 * time.Second
+	}
+	if c.FalhasMax <= 0 {
+		c.FalhasMax = 5
+	}
+	if c.MargemReserva <= 0 {
+		c.MargemReserva = central.MargemReservaVencerPadrao
+	}
+	return c
+}
+
+// Produtor observa workers locais de forma estritamente passiva (zero teclas, zero prompts,
+// zero consumo de aviso, zero liberação de reserva), persiste estado por tentativa na Store para
+// sobreviver a reinícios (inclusive na janela de graça) e registra métricas internas.
+type Produtor struct {
+	St           api.Central
+	Herdr        ObservadorHerdr
+	Validador    ValidadorRelatorio
+	ClassifAgy   ClassificadorAgyPassivo
+	Config       ConfigProdutor
+	Now          func() time.Time
+	PendAbertaUS func(ctx context.Context, ondaID int64, us refs.US) (bool, error)
+}
+
+func chaveEstadoLocal(a AlvoObservacaoWorker) string {
+	return fmt.Sprintf("o%d:%s:c%d:r%d:%s:res%d:g%d", a.OndaID, a.US.Chave(), a.Ciclo, a.Rodada, a.Papel, a.ReservaID, a.ReservaGeracao)
+}
+
+// ObservarAlvos executa uma passada passiva sobre os alvos informados, reconstruindo estado
+// persistido da Store (sobrevivendo a reinício do daemon) e contabilizando chamadas internas.
+func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []AlvoObservacaoWorker) (ContadoresChamadas, error) {
+	cfg := p.Config.normalizar()
+	agora := AgoraUTC(p.Now)
+	agoraStr := agora.Format(time.RFC3339)
+	var cont ContadoresChamadas
+
+	// Reconstroi estado persistido na Store (sobrevive a reinício durante janela de graça).
+	estadosMap := map[string]central.EstadoObservacaoLocal{}
+	if persistidos, err := p.St.ListarEstadosObservacaoAcompanhamento(ctx, ondaID); err == nil {
+		for _, st := range persistidos {
+			k := fmt.Sprintf("o%d:%s:c%d:r%d:%s:res%d:g%d", st.OndaID, refs.US{Projeto: st.Projeto, Ref: st.Ref}.Chave(), st.Ciclo, st.Rodada, st.Papel, st.ReservaID, st.ReservaGeracao)
+			estadosMap[k] = st
+		}
+	}
+
+	for _, alvo := range alvos {
+		k := chaveEstadoLocal(alvo)
+		st, ok := estadosMap[k]
+		if !ok {
+			st = central.EstadoObservacaoLocal{
+				OndaID:          alvo.OndaID,
+				Projeto:         alvo.US.Projeto,
+				Ref:             alvo.US.Ref,
+				Ciclo:           alvo.Ciclo,
+				Rodada:          alvo.Rodada,
+				Papel:           alvo.Papel,
+				ReservaID:       alvo.ReservaID,
+				ReservaGeracao:  alvo.ReservaGeracao,
+				EstadoObservado: central.ObsEstadoWorking,
+			}
+		}
+
+		// 1. Conferência atômica de relatório local (precede tudo; absorve entrega tardia após done/alerta).
+		if p.Validador != nil && strings.TrimSpace(alvo.RelatorioPath) != "" {
+			vr, err := p.Validador.Validar(ctx, PedidoValidacaoRelatorio{
+				Arquivo:     alvo.RelatorioPath,
+				SHAEsperado: alvo.SHAEsperado,
+				Rodada:      alvo.Rodada,
+				Papel:       alvo.Papel,
+				InicioEpoch: alvo.InicioEpoch,
+				PREsperada:  alvo.PREsperada,
+			})
+			if err == nil && vr.Existe {
+				if vr.Valido {
+					tardia := st.EstadoObservado == central.ObsEstadoPosBackgroundGraca ||
+						st.EstadoObservado == central.ObsEstadoParado ||
+						st.EstadoObservado == central.ObsEstadoOcioso
+					if tardia && st.AlertaSuperadoEm == nil {
+						s := agoraStr
+						st.AlertaSuperadoEm = &s
+					}
+					st.EstadoObservado = central.ObsEstadoEntregaTardia
+					h := vr.SHA256
+					st.RelatorioHash = &h
+					st.ParadoDesde = nil
+					st.PosBGDesde = nil
+					_, _, errReg := p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
+						OndaID:         alvo.OndaID,
+						US:             &alvo.US,
+						Ciclo:          alvo.Ciclo,
+						Rodada:         alvo.Rodada,
+						Papel:          alvo.Papel,
+						ReservaID:      alvo.ReservaID,
+						ReservaGeracao: alvo.ReservaGeracao,
+						DespachoID:     alvo.DespachoID,
+						Tipo:           central.TipoEventoRelatorioEntregue,
+						OcorridoEm:     agoraStr,
+						Evidencia: central.EvidenciaObservacaoLocal{
+							RelatorioHash:      vr.SHA256,
+							RelatorioPapel:     alvo.Papel,
+							RelatorioVeredito:  vr.Veredito,
+							AchadosBloqueantes: vr.AchadosBloqueantes,
+							AchadosSerios:      vr.AchadosSerios,
+							AchadosMenores:     vr.AchadosMenores,
+							SHAAlvo:            vr.SHAEncontrado,
+							PRURL:              vr.PRURL,
+							VersaoEntrega:      alvo.VersaoEntrega,
+							EntregaTardia:      tardia,
+						},
+						EstadoLocal: &st,
+					})
+					if errReg != nil {
+						return cont, errReg
+					}
+					continue
+				} else if vr.Motivo != "arquivo_temporario_ignorado" && vr.Motivo != "ausente" && vr.Motivo != "vazio_ou_nao_regular" {
+					// Relatório inválido: emite aviso mas nunca libera revisão.
+					_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
+						OndaID:         alvo.OndaID,
+						US:             &alvo.US,
+						Ciclo:          alvo.Ciclo,
+						Rodada:         alvo.Rodada,
+						Papel:          alvo.Papel,
+						ReservaID:      alvo.ReservaID,
+						ReservaGeracao: alvo.ReservaGeracao,
+						DespachoID:     alvo.DespachoID,
+						Tipo:           central.TipoEventoRelatorioInvalido,
+						OcorridoEm:     agoraStr,
+						Evidencia: central.EvidenciaObservacaoLocal{
+							RelatorioHash:  vr.SHA256,
+							RelatorioPapel: alvo.Papel,
+							MotivoCodigo:   vr.Motivo,
+						},
+					})
+				}
+			}
+		}
+
+		// 2. Consulta passiva do estado do agente no Herdr (antes da leitura de filhos).
+		if p.Herdr == nil || strings.TrimSpace(alvo.Agente) == "" {
+			continue
+		}
+		estAntes, errEst := p.Herdr.Estado(ctx, alvo.Agente)
+		cont.Herdr += estAntes.ChamadasHerdr
+		if errEst != nil || estAntes.Estado == "erro" {
+			st.FalhasEstado++
+			st.EstadoObservado = central.ObsEstadoDesconhecido
+			if st.FalhasEstado >= cfg.FalhasMax {
+				st.EstadoObservado = central.ObsEstadoFonteIndisponivel
+				f := st.FalhasEstado
+				_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
+					OndaID:         alvo.OndaID,
+					US:             &alvo.US,
+					Ciclo:          alvo.Ciclo,
+					Rodada:         alvo.Rodada,
+					Papel:          alvo.Papel,
+					ReservaID:      alvo.ReservaID,
+					ReservaGeracao: alvo.ReservaGeracao,
+					Tipo:           central.TipoEventoFonteIndisponivel,
+					OcorridoEm:     agoraStr,
+					Evidencia: central.EvidenciaObservacaoLocal{
+						Fonte:              central.FonteHerdr,
+						MotivoCodigo:       "herdr_estado_falhou",
+						FalhasConsecutivas: &f,
+						OcorrenciaID:       fmt.Sprintf("herdr-est-%d", st.FalhasEstado/cfg.FalhasMax),
+					},
+					EstadoLocal: &st,
+				})
+			} else {
+				_ = p.St.SalvarEstadoObservacaoAcompanhamento(ctx, st)
+			}
+			continue
+		}
+		st.FalhasEstado = 0
+
+		// Verifica vínculo esperado de pane/sessão antes de classificar.
+		if (alvo.PaneEsperado != "" && estAntes.PaneID != "" && estAntes.PaneID != alvo.PaneEsperado) ||
+			(alvo.SessaoEsperada != "" && estAntes.SessaoID != "" && estAntes.SessaoID != alvo.SessaoEsperada) {
+			st.EstadoObservado = central.ObsEstadoDesconhecido
+			_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
+				OndaID:         alvo.OndaID,
+				US:             &alvo.US,
+				Ciclo:          alvo.Ciclo,
+				Rodada:         alvo.Rodada,
+				Papel:          alvo.Papel,
+				ReservaID:      alvo.ReservaID,
+				ReservaGeracao: alvo.ReservaGeracao,
+				Tipo:           central.TipoEventoEstadoDesconhecido,
+				OcorridoEm:     agoraStr,
+				Evidencia: central.EvidenciaObservacaoLocal{
+					Fonte:        central.FonteHerdr,
+					EstadoAgente: estAntes.Estado,
+					MotivoCodigo: "vinculo_sessao_ou_pane_divergente",
+					OcorrenciaID: fmt.Sprintf("vinc-%d", agora.Unix()/60),
+				},
+				EstadoLocal: &st,
+			})
+			continue
+		}
+
+		switch estAntes.Estado {
+		case "sumiu":
+			st.EstadoObservado = central.ObsEstadoPaneSumido
+			_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
+				OndaID:         alvo.OndaID,
+				US:             &alvo.US,
+				Ciclo:          alvo.Ciclo,
+				Rodada:         alvo.Rodada,
+				Papel:          alvo.Papel,
+				ReservaID:      alvo.ReservaID,
+				ReservaGeracao: alvo.ReservaGeracao,
+				Tipo:           central.TipoEventoPaneSumido,
+				OcorridoEm:     agoraStr,
+				Evidencia: central.EvidenciaObservacaoLocal{
+					EstadoAgente: "sumiu",
+					MotivoCodigo: "agent_not_found",
+					OcorrenciaID: "pane-sumido",
+				},
+				EstadoLocal: &st,
+			})
+			continue
+
+		case "blocked":
+			st.EstadoObservado = central.ObsEstadoBloqueado
+			classif := ""
+			if p.ClassifAgy != nil && strings.TrimSpace(alvo.ComandoAgyTela) != "" {
+				// Classificação estritamente passiva (nunca envia Enter nem aprova).
+				if cl, errCl := p.ClassifAgy.Classificar(ctx, alvo.ComandoAgyTela); errCl == nil {
+					classif = cl
+				} else {
+					classif = "desconhecido"
+				}
+			}
+			_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
+				OndaID:         alvo.OndaID,
+				US:             &alvo.US,
+				Ciclo:          alvo.Ciclo,
+				Rodada:         alvo.Rodada,
+				Papel:          alvo.Papel,
+				ReservaID:      alvo.ReservaID,
+				ReservaGeracao: alvo.ReservaGeracao,
+				Tipo:           central.TipoEventoWorkerBloqueado,
+				OcorridoEm:     agoraStr,
+				Evidencia: central.EvidenciaObservacaoLocal{
+					EstadoAgente:     "blocked",
+					ClassificacaoAgy: classif,
+					MotivoCodigo:     "worker_blocked",
+					OcorrenciaID:     fmt.Sprintf("blocked-%s", classif),
+				},
+				EstadoLocal: &st,
+			})
+			continue
+
+		case "desconhecido":
+			st.EstadoObservado = central.ObsEstadoDesconhecido
+			_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
+				OndaID:         alvo.OndaID,
+				US:             &alvo.US,
+				Ciclo:          alvo.Ciclo,
+				Rodada:         alvo.Rodada,
+				Papel:          alvo.Papel,
+				ReservaID:      alvo.ReservaID,
+				ReservaGeracao: alvo.ReservaGeracao,
+				Tipo:           central.TipoEventoEstadoDesconhecido,
+				OcorridoEm:     agoraStr,
+				Evidencia: central.EvidenciaObservacaoLocal{
+					Fonte:        central.FonteHerdr,
+					EstadoAgente: "desconhecido",
+					MotivoCodigo: "agent_status_nao_classificado",
+					OcorrenciaID: fmt.Sprintf("status-desc-%d", agora.Unix()/60),
+				},
+				EstadoLocal: &st,
+			})
+			continue
+
+		case "working":
+			st.EstadoObservado = central.ObsEstadoWorking
+			st.ComFilhos = false
+			st.ParadoDesde = nil
+			st.PosBGDesde = nil
+			st.FimTestesEm = nil
+			st.FalhasFilhos = 0
+			_ = p.St.SalvarEstadoObservacaoAcompanhamento(ctx, st)
+			continue
+		}
+
+		// 3. idle / done: pendência humana aberta para a US classifica como espera_decisao (espera_normal).
+		if p.PendAbertaUS != nil {
+			if aberta, errP := p.PendAbertaUS(ctx, alvo.OndaID, alvo.US); errP == nil && aberta {
+				st.EstadoObservado = central.ObsEstadoEsperaDecisao
+				st.ParadoDesde = nil
+				st.PosBGDesde = nil
+				_ = p.St.SalvarEstadoObservacaoAcompanhamento(ctx, st)
+				continue
+			}
+		}
+
+		// 4. idle / done sem pendência aberta: inspecionar filhos com dupla conferência de vínculo (antes e depois).
+		filhos, errFilhos := p.Herdr.Filhos(ctx, alvo.Agente)
+		cont.Herdr += filhos.ChamadasHerdr
+		estDepois, errDep := p.Herdr.Estado(ctx, alvo.Agente)
+		cont.Herdr += estDepois.ChamadasHerdr
+
+		// Se a sessão ou pane mudou entre antes e depois da leitura de filhos, manter estado_desconhecido.
+		if errDep != nil || (estAntes.SessaoID != "" && estDepois.SessaoID != "" && estAntes.SessaoID != estDepois.SessaoID) ||
+			(estAntes.PaneID != "" && estDepois.PaneID != "" && estAntes.PaneID != estDepois.PaneID) {
+			st.EstadoObservado = central.ObsEstadoDesconhecido
+			_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
+				OndaID:         alvo.OndaID,
+				US:             &alvo.US,
+				Ciclo:          alvo.Ciclo,
+				Rodada:         alvo.Rodada,
+				Papel:          alvo.Papel,
+				ReservaID:      alvo.ReservaID,
+				ReservaGeracao: alvo.ReservaGeracao,
+				Tipo:           central.TipoEventoEstadoDesconhecido,
+				OcorridoEm:     agoraStr,
+				Evidencia: central.EvidenciaObservacaoLocal{
+					Fonte:        central.FonteHerdr,
+					EstadoAgente: estDepois.Estado,
+					MotivoCodigo: "sessao_trocada_durante_leitura_filhos",
+					OcorrenciaID: fmt.Sprintf("sessao-troca-%d", agora.Unix()/60),
+				},
+				EstadoLocal: &st,
+			})
+			continue
+		}
+
+		// Falha de leitura de filhos ou raízes ausentes NUNCA prova fim de background (S2/S6 + parecer Sério 1).
+		if errFilhos != nil || filhos.Status == "erro" || filhos.Status == "raizes_ausentes" {
+			st.FalhasFilhos++
+			st.EstadoObservado = central.ObsEstadoDesconhecido
+			motivo := "herdr_filhos_falhou"
+			if filhos.Status == "raizes_ausentes" {
+				motivo = "raizes_processo_ausentes"
+			}
+			if st.FalhasFilhos >= cfg.FalhasMax {
+				st.EstadoObservado = central.ObsEstadoFonteIndisponivel
+				f := st.FalhasFilhos
+				_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
+					OndaID:         alvo.OndaID,
+					US:             &alvo.US,
+					Ciclo:          alvo.Ciclo,
+					Rodada:         alvo.Rodada,
+					Papel:          alvo.Papel,
+					ReservaID:      alvo.ReservaID,
+					ReservaGeracao: alvo.ReservaGeracao,
+					Tipo:           central.TipoEventoFonteIndisponivel,
+					OcorridoEm:     agoraStr,
+					Evidencia: central.EvidenciaObservacaoLocal{
+						Fonte:              central.FonteHerdr,
+						EstadoAgente:       estDepois.Estado,
+						MotivoCodigo:       motivo,
+						FalhasConsecutivas: &f,
+						OcorrenciaID:       fmt.Sprintf("filhos-falha-%d", st.FalhasFilhos/cfg.FalhasMax),
+					},
+					EstadoLocal: &st,
+				})
+			} else {
+				f := st.FalhasFilhos
+				_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
+					OndaID:         alvo.OndaID,
+					US:             &alvo.US,
+					Ciclo:          alvo.Ciclo,
+					Rodada:         alvo.Rodada,
+					Papel:          alvo.Papel,
+					ReservaID:      alvo.ReservaID,
+					ReservaGeracao: alvo.ReservaGeracao,
+					Tipo:           central.TipoEventoEstadoDesconhecido,
+					OcorridoEm:     agoraStr,
+					Evidencia: central.EvidenciaObservacaoLocal{
+						Fonte:              central.FonteHerdr,
+						EstadoAgente:       estDepois.Estado,
+						MotivoCodigo:       motivo,
+						FalhasConsecutivas: &f,
+						OcorrenciaID:       fmt.Sprintf("filhos-inc-%d", st.FalhasFilhos),
+					},
+					EstadoLocal: &st,
+				})
+			}
+			continue
+		}
+
+		st.FalhasFilhos = 0
+		bgAtivo := filhos.Status == "com_filhos"
+		if bgAtivo {
+			// Com processo ativo (inclusive agy done com shell ou processo direto): espera_normal até teto BackgroundS.
+			if !st.ComFilhos || st.ParadoDesde == nil {
+				s := agoraStr
+				st.ParadoDesde = &s
+			}
+			st.ComFilhos = true
+			st.PosBGDesde = nil
+			st.FimTestesEm = nil
+			st.EstadoObservado = central.ObsEstadoBackgroundAtivo
+			if tDesde, errT := time.Parse(time.RFC3339, *st.ParadoDesde); errT == nil && agora.Sub(tDesde) >= cfg.BackgroundS {
+				dur := int64(agora.Sub(tDesde).Seconds())
+				cf := true
+				qf := filhos.QtdFilhos
+				_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
+					OndaID:         alvo.OndaID,
+					US:             &alvo.US,
+					Ciclo:          alvo.Ciclo,
+					Rodada:         alvo.Rodada,
+					Papel:          alvo.Papel,
+					ReservaID:      alvo.ReservaID,
+					ReservaGeracao: alvo.ReservaGeracao,
+					Tipo:           central.TipoEventoWorkerParado,
+					OcorridoEm:     agoraStr,
+					Evidencia: central.EvidenciaObservacaoLocal{
+						EstadoAgente:   estDepois.Estado,
+						ComFilhos:      &cf,
+						QtdFilhos:      &qf,
+						DuracaoParadoS: &dur,
+						MotivoCodigo:   "teto_background_excedido",
+						OcorrenciaID:   fmt.Sprintf("bg-teto-%d", tDesde.Unix()),
+					},
+					EstadoLocal: &st,
+				})
+			} else {
+				_ = p.St.SalvarEstadoObservacaoAcompanhamento(ctx, st)
+			}
+			continue
+		}
+
+		// Transição comprovada com_filhos -> sem_filhos (ou já em janela de graça após reinício).
+		if st.ComFilhos || st.PosBGDesde != nil {
+			if st.PosBGDesde == nil {
+				s := agoraStr
+				st.PosBGDesde = &s
+				st.FimTestesEm = &s
+			}
+			st.ComFilhos = false
+			st.EstadoObservado = central.ObsEstadoPosBackgroundGraca
+			tPos, errT := time.Parse(time.RFC3339, *st.PosBGDesde)
+			if errT == nil && agora.Sub(tPos) >= cfg.PosBackgroundS {
+				fimT := *st.FimTestesEm
+				cf := false
+				_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
+					OndaID:         alvo.OndaID,
+					US:             &alvo.US,
+					Ciclo:          alvo.Ciclo,
+					Rodada:         alvo.Rodada,
+					Papel:          alvo.Papel,
+					ReservaID:      alvo.ReservaID,
+					ReservaGeracao: alvo.ReservaGeracao,
+					Tipo:           central.TipoEventoFimBackground,
+					OcorridoEm:     agoraStr,
+					Evidencia: central.EvidenciaObservacaoLocal{
+						EstadoAgente: estDepois.Estado,
+						ComFilhos:    &cf,
+						FimTestesEm:  fimT,
+						MotivoCodigo: "pos_background_sem_relatorio",
+					},
+					EstadoLocal: &st,
+				})
+			} else {
+				_ = p.St.SalvarEstadoObservacaoAcompanhamento(ctx, st)
+			}
+			continue
+		}
+
+		// Sem filhos: conta tolerância ParadoS antes de emitir worker_parado.
+		if st.ParadoDesde == nil {
+			s := agoraStr
+			st.ParadoDesde = &s
+			st.EstadoObservado = central.ObsEstadoOcioso
+			_ = p.St.SalvarEstadoObservacaoAcompanhamento(ctx, st)
+			continue
+		}
+		if tDesde, errT := time.Parse(time.RFC3339, *st.ParadoDesde); errT == nil && agora.Sub(tDesde) >= cfg.ParadoS {
+			dur := int64(agora.Sub(tDesde).Seconds())
+			cf := false
+			st.EstadoObservado = central.ObsEstadoParado
+			_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
+				OndaID:         alvo.OndaID,
+				US:             &alvo.US,
+				Ciclo:          alvo.Ciclo,
+				Rodada:         alvo.Rodada,
+				Papel:          alvo.Papel,
+				ReservaID:      alvo.ReservaID,
+				ReservaGeracao: alvo.ReservaGeracao,
+				Tipo:           central.TipoEventoWorkerParado,
+				OcorridoEm:     agoraStr,
+				Evidencia: central.EvidenciaObservacaoLocal{
+					EstadoAgente:   estDepois.Estado,
+					ComFilhos:      &cf,
+					DuracaoParadoS: &dur,
+					MotivoCodigo:   "ocioso_sem_relatorio",
+					OcorrenciaID:   fmt.Sprintf("parado-%d", tDesde.Unix()),
+				},
+				EstadoLocal: &st,
+			})
+		} else {
+			st.EstadoObservado = central.ObsEstadoOcioso
+			_ = p.St.SalvarEstadoObservacaoAcompanhamento(ctx, st)
+		}
+	}
+
+	// Verifica reservas próximas de vencer na onda (sem nunca liberar por relógio).
+	_, _ = p.St.VerificarReservasAcompanhamento(ctx, ondaID, cfg.MargemReserva)
+
+	// Registra amostra deduplicada de custos internos do ciclo.
+	if cont.Herdr > 0 || cont.ForjaGitHub > 0 || cont.ForjaGitLab > 0 || cont.CacheEmDia > 0 {
+		_, _ = p.St.RegistrarMetricaAcompanhamento(ctx, central.AmostraMetricaAcompanhamento{
+			ChaveAmostra:        fmt.Sprintf("prod:o%d:%d", ondaID, agora.UnixNano()),
+			OndaID:              ondaID,
+			Origem:              "daemon",
+			ChamadasForjaGitHub: cont.ForjaGitHub,
+			ChamadasForjaGitLab: cont.ForjaGitLab,
+			ChamadasHerdr:       cont.Herdr,
+			ChamadasCacheEmDia:  cont.CacheEmDia,
+		})
+	}
+	return cont, nil
+}
