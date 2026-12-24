@@ -110,7 +110,76 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 			}
 		}
 
-		// 1. Conferência atômica de relatório local (precede tudo; absorve entrega tardia após done/alerta).
+		// 1. Quando há Herdr configurado, verifica a identidade efetiva do agente ANTES da leitura
+		// atômica do relatório (B6: divergência de sessão/pane bloqueia recomendação de transição e
+		// jamais converte SessaoEsperada em sessão observada).
+		var estAntes LeituraEstadoAgente
+		herdrConsultado := false
+		if p.Herdr != nil && strings.TrimSpace(alvo.Agente) != "" {
+			var errEst error
+			estAntes, errEst = p.Herdr.Estado(ctx, alvo.Agente)
+			cont.Herdr += estAntes.ChamadasHerdr
+			herdrConsultado = true
+			if errEst != nil || estAntes.Estado == "erro" {
+				st.FalhasEstado++
+				st.EstadoObservado = central.ObsEstadoDesconhecido
+				if st.FalhasEstado >= cfg.FalhasMax {
+					st.EstadoObservado = central.ObsEstadoFonteIndisponivel
+					f := st.FalhasEstado
+					_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
+						OndaID:         alvo.OndaID,
+						US:             &alvo.US,
+						Ciclo:          alvo.Ciclo,
+						Rodada:         alvo.Rodada,
+						Papel:          alvo.Papel,
+						ReservaID:      alvo.ReservaID,
+						ReservaGeracao: alvo.ReservaGeracao,
+						Tipo:           central.TipoEventoFonteIndisponivel,
+						OcorridoEm:     agoraStr,
+						Evidencia: central.EvidenciaObservacaoLocal{
+							Fonte:              central.FonteHerdr,
+							MotivoCodigo:       "herdr_estado_falhou",
+							FalhasConsecutivas: &f,
+							OcorrenciaID:       fmt.Sprintf("herdr-est-%d", st.FalhasEstado/cfg.FalhasMax),
+						},
+						EstadoLocal: &st,
+					})
+				} else {
+					_ = p.St.SalvarEstadoObservacaoAcompanhamento(ctx, st)
+				}
+				continue
+			}
+			st.FalhasEstado = 0
+
+			// B6: verifica vínculo esperado de pane/sessão ANTES de aceitar qualquer relatório ou transição.
+			paneDivergente := alvo.PaneEsperado != "" && estAntes.PaneID != "" && estAntes.PaneID != alvo.PaneEsperado
+			sessaoDivergente := alvo.SessaoEsperada != "" && estAntes.SessaoID != "" && estAntes.SessaoID != alvo.SessaoEsperada
+			sessaoAusenteQuandoEsperada := alvo.SessaoEsperada != "" && estAntes.Estado != "sumiu" && estAntes.SessaoID == ""
+			if paneDivergente || sessaoDivergente || sessaoAusenteQuandoEsperada {
+				st.EstadoObservado = central.ObsEstadoDesconhecido
+				_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
+					OndaID:         alvo.OndaID,
+					US:             &alvo.US,
+					Ciclo:          alvo.Ciclo,
+					Rodada:         alvo.Rodada,
+					Papel:          alvo.Papel,
+					ReservaID:      alvo.ReservaID,
+					ReservaGeracao: alvo.ReservaGeracao,
+					Tipo:           central.TipoEventoEstadoDesconhecido,
+					OcorridoEm:     agoraStr,
+					Evidencia: central.EvidenciaObservacaoLocal{
+						Fonte:        central.FonteHerdr,
+						EstadoAgente: estAntes.Estado,
+						MotivoCodigo: "vinculo_sessao_ou_pane_divergente",
+						OcorrenciaID: fmt.Sprintf("vinc-%d", agora.Unix()/60),
+					},
+					EstadoLocal: &st,
+				})
+				continue
+			}
+		}
+
+		// 2. Conferência atômica de relatório local (somente após vínculo efetivo conferido).
 		if p.Validador != nil && strings.TrimSpace(alvo.RelatorioPath) != "" {
 			vr, err := p.Validador.Validar(ctx, PedidoValidacaoRelatorio{
 				Arquivo:     alvo.RelatorioPath,
@@ -122,6 +191,39 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 			})
 			if err == nil && vr.Existe {
 				if vr.Valido {
+					// B6: dupla conferência de identidade DEPOIS da leitura atômica do relatório quando
+					// o alvo possui vínculo de sessão/pane esperado.
+					sessaoObservada := estAntes.SessaoID
+					if herdrConsultado && (alvo.SessaoEsperada != "" || alvo.PaneEsperado != "") {
+						estRelDepois, errDep := p.Herdr.Estado(ctx, alvo.Agente)
+						cont.Herdr += estRelDepois.ChamadasHerdr
+						if errDep != nil ||
+							(alvo.PaneEsperado != "" && estRelDepois.PaneID != "" && estRelDepois.PaneID != alvo.PaneEsperado) ||
+							(alvo.SessaoEsperada != "" && estRelDepois.SessaoID != alvo.SessaoEsperada) ||
+							(estAntes.SessaoID != "" && estRelDepois.SessaoID != estAntes.SessaoID) {
+							st.EstadoObservado = central.ObsEstadoDesconhecido
+							_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
+								OndaID:         alvo.OndaID,
+								US:             &alvo.US,
+								Ciclo:          alvo.Ciclo,
+								Rodada:         alvo.Rodada,
+								Papel:          alvo.Papel,
+								ReservaID:      alvo.ReservaID,
+								ReservaGeracao: alvo.ReservaGeracao,
+								Tipo:           central.TipoEventoEstadoDesconhecido,
+								OcorridoEm:     agoraStr,
+								Evidencia: central.EvidenciaObservacaoLocal{
+									Fonte:        central.FonteHerdr,
+									EstadoAgente: estRelDepois.Estado,
+									MotivoCodigo: "sessao_trocada_durante_leitura_relatorio",
+									OcorrenciaID: fmt.Sprintf("rel-vinc-%d", agora.Unix()/60),
+								},
+								EstadoLocal: &st,
+							})
+							continue
+						}
+						sessaoObservada = estRelDepois.SessaoID
+					}
 					tardia := st.EstadoObservado == central.ObsEstadoBackgroundAtivo ||
 						st.EstadoObservado == central.ObsEstadoPosBackgroundGraca ||
 						st.EstadoObservado == central.ObsEstadoParado ||
@@ -144,7 +246,7 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 						ReservaID:      alvo.ReservaID,
 						ReservaGeracao: alvo.ReservaGeracao,
 						DespachoID:     alvo.DespachoID,
-						SessaoID:       alvo.SessaoEsperada,
+						SessaoID:       sessaoObservada,
 						Tipo:           central.TipoEventoRelatorioEntregue,
 						OcorridoEm:     agoraStr,
 						Evidencia: central.EvidenciaObservacaoLocal{
@@ -188,73 +290,19 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 			}
 		}
 
-		// 2. Consulta passiva do estado do agente no Herdr (antes da leitura de filhos).
-		if p.Herdr == nil || strings.TrimSpace(alvo.Agente) == "" {
-			continue
-		}
-		estAntes, errEst := p.Herdr.Estado(ctx, alvo.Agente)
-		cont.Herdr += estAntes.ChamadasHerdr
-		if errEst != nil || estAntes.Estado == "erro" {
-			st.FalhasEstado++
-			st.EstadoObservado = central.ObsEstadoDesconhecido
-			if st.FalhasEstado >= cfg.FalhasMax {
-				st.EstadoObservado = central.ObsEstadoFonteIndisponivel
-				f := st.FalhasEstado
-				_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
-					OndaID:         alvo.OndaID,
-					US:             &alvo.US,
-					Ciclo:          alvo.Ciclo,
-					Rodada:         alvo.Rodada,
-					Papel:          alvo.Papel,
-					ReservaID:      alvo.ReservaID,
-					ReservaGeracao: alvo.ReservaGeracao,
-					Tipo:           central.TipoEventoFonteIndisponivel,
-					OcorridoEm:     agoraStr,
-					Evidencia: central.EvidenciaObservacaoLocal{
-						Fonte:              central.FonteHerdr,
-						MotivoCodigo:       "herdr_estado_falhou",
-						FalhasConsecutivas: &f,
-						OcorrenciaID:       fmt.Sprintf("herdr-est-%d", st.FalhasEstado/cfg.FalhasMax),
-					},
-					EstadoLocal: &st,
-				})
-			} else {
-				_ = p.St.SalvarEstadoObservacaoAcompanhamento(ctx, st)
-			}
-			continue
-		}
-		st.FalhasEstado = 0
-
-		// Verifica vínculo esperado de pane/sessão antes de classificar.
-		if (alvo.PaneEsperado != "" && estAntes.PaneID != "" && estAntes.PaneID != alvo.PaneEsperado) ||
-			(alvo.SessaoEsperada != "" && estAntes.SessaoID != "" && estAntes.SessaoID != alvo.SessaoEsperada) {
-			st.EstadoObservado = central.ObsEstadoDesconhecido
-			_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
-				OndaID:         alvo.OndaID,
-				US:             &alvo.US,
-				Ciclo:          alvo.Ciclo,
-				Rodada:         alvo.Rodada,
-				Papel:          alvo.Papel,
-				ReservaID:      alvo.ReservaID,
-				ReservaGeracao: alvo.ReservaGeracao,
-				Tipo:           central.TipoEventoEstadoDesconhecido,
-				OcorridoEm:     agoraStr,
-				Evidencia: central.EvidenciaObservacaoLocal{
-					Fonte:        central.FonteHerdr,
-					EstadoAgente: estAntes.Estado,
-					MotivoCodigo: "vinculo_sessao_ou_pane_divergente",
-					OcorrenciaID: fmt.Sprintf("vinc-%d", agora.Unix()/60),
-				},
-				EstadoLocal: &st,
-			})
+		if !herdrConsultado {
 			continue
 		}
 
 		switch estAntes.Estado {
 		case "sumiu":
-			// B5: quando o nome do agente foi inferido sem despacho/recursos/pane confirmados
-			// e nunca foi observado ativo, não declarar pane_sumido; preservar estado_desconhecido.
-			if alvo.AgenteInferido && !ok {
+			// B5: desaparecimento exige existência anterior comprovada ou identidade confirmada.
+			// Um estado salvo anteriormente como `estado_desconhecido` NÃO prova que o agente existiu!
+			existenciaAnteriorComprovada := ok &&
+				st.EstadoObservado != "" &&
+				st.EstadoObservado != central.ObsEstadoDesconhecido &&
+				st.EstadoObservado != central.ObsEstadoFonteIndisponivel
+			if alvo.AgenteInferido && !existenciaAnteriorComprovada {
 				st.EstadoObservado = central.ObsEstadoDesconhecido
 				_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
 					OndaID:         alvo.OndaID,

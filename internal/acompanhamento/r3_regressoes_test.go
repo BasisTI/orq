@@ -397,9 +397,9 @@ func TestRegressaoR3_S2_VereditoCompletoMarkdownEImutavel(t *testing.T) {
 		veredito string
 	}{
 		{"Veredito: aprovada", true, "aprovada"},
-		{"Veredito: com achados", true, "com achados"},
+		{"Veredito: com achados", true, "com_achados"},
 		{"- **Veredito:** aprovada", true, "aprovada"},
-		{"- **Veredito**: com achados", true, "com achados"},
+		{"- **Veredito**: com achados", true, "com_achados"},
 		{"Resultado: em andamento", false, ""},
 		{"", false, ""},
 	}

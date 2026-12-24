@@ -21,6 +21,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/BasisTI/orq/internal/central"
 )
 
 // ResultadoValidacaoRelatorio resume a validação passiva e atômica de um relatório local.
@@ -119,6 +121,26 @@ func (v ValidadorScriptRelatorio) Validar(ctx context.Context, req PedidoValidac
 	hAntes := sha256.Sum256(rawAntes)
 	hashAntes := hex.EncodeToString(hAntes[:])
 
+	// S2: captura única congelada em arquivo temporário imutável para que o validador externo
+	// inspecione exatamente os mesmos bytes de rawAntes (imune a troca/restauração concorrente).
+	tmpArq, errTmp := os.CreateTemp("", "orq-rel-captura-*.md")
+	if errTmp != nil {
+		return ResultadoValidacaoRelatorio{}, errTmp
+	}
+	tmpPath := tmpArq.Name()
+	if _, errW := tmpArq.Write(rawAntes); errW != nil {
+		_ = tmpArq.Close()
+		return ResultadoValidacaoRelatorio{}, errW
+	}
+	if errC := tmpArq.Close(); errC != nil {
+		return ResultadoValidacaoRelatorio{}, errC
+	}
+	_ = os.Chmod(tmpPath, 0o400)
+	defer func() {
+		_ = os.Chmod(tmpPath, 0o600)
+		_ = os.Remove(tmpPath)
+	}()
+
 	if strings.TrimSpace(v.Script) == "" || !filepath.IsAbs(v.Script) {
 		return ResultadoValidacaoRelatorio{}, errors.New("script validar-relatorio.py requer caminho absoluto confiável")
 	}
@@ -126,7 +148,7 @@ func (v ValidadorScriptRelatorio) Validar(ctx context.Context, req PedidoValidac
 	if py == "" {
 		py = "/usr/bin/python3"
 	}
-	args := []string{v.Script, "--arquivo", req.Arquivo}
+	args := []string{v.Script, "--arquivo", tmpPath}
 	if req.SHAEsperado != "" {
 		args = append(args, "--sha", req.SHAEsperado)
 	}
@@ -146,13 +168,18 @@ func (v ValidadorScriptRelatorio) Validar(ctx context.Context, req PedidoValidac
 	cmd.Stderr = &out
 	runErr := cmd.Run()
 
+	// Confere integridade tanto do arquivo original quanto da cópia congelada após a validação.
 	rawDepois, err := os.ReadFile(req.Arquivo)
 	if err != nil {
 		return ResultadoValidacaoRelatorio{}, err
 	}
+	rawTmpDepois, errTmpDepois := os.ReadFile(tmpPath)
+	if errTmpDepois != nil {
+		return ResultadoValidacaoRelatorio{}, errTmpDepois
+	}
 	hDepois := sha256.Sum256(rawDepois)
 	hashDepois := hex.EncodeToString(hDepois[:])
-	if hashAntes != hashDepois || !bytes.Equal(rawAntes, rawDepois) {
+	if hashAntes != hashDepois || !bytes.Equal(rawAntes, rawDepois) || !bytes.Equal(rawAntes, rawTmpDepois) {
 		return ResultadoValidacaoRelatorio{
 			Existe: true,
 			Valido: false,
@@ -186,24 +213,38 @@ func (v ValidadorScriptRelatorio) Validar(ctx context.Context, req PedidoValidac
 		AchadosSerios:      parsed.AchadosSerios,
 		AchadosMenores:     parsed.AchadosMenores,
 	}
+	if res.Valido && req.Rodada > 0 {
+		if mRod := reRodadaRel.FindStringSubmatch(string(rawAntes)); len(mRod) >= 2 {
+			if rodBytes, errR := strconv.Atoi(mRod[1]); errR == nil && rodBytes != req.Rodada {
+				res.Valido = false
+				res.Motivo = "rodada_divergente_na_captura_imutavel"
+			}
+		}
+	}
 	if res.Valido && req.SHAEsperado != "" {
-		if !ehSHA40Hex(res.SHAEncontrado) || !strings.EqualFold(res.SHAEncontrado, req.SHAEsperado) {
+		if !ehSHA40Hex(res.SHAEncontrado) || !strings.EqualFold(res.SHAEncontrado, req.SHAEsperado) ||
+			!strings.Contains(strings.ToLower(string(rawAntes)), strings.ToLower(req.SHAEsperado)) {
 			res.Valido = false
 			res.Motivo = "sha_encontrado_nao_integral_ou_divergente"
 		}
 	}
+	if res.Valido && strings.TrimSpace(res.PRURL) == "" {
+		if prExtraida := extrairPRURLRelatorio(string(rawAntes), req.PREsperada); prExtraida != "" {
+			res.PRURL = prExtraida
+		}
+	}
 	if res.Valido && req.Papel == "revisao" {
-		// S2: extrai veredito completo e contagens a partir da captura imutável já validada
-		// (rawAntes == rawDepois, sem releitura posterior) e valida o conjunto aceito pelo contrato.
-		ver, bloq, ser, men, ambiguo := extrairVereditoEAchadosRelatorio(string(rawAntes))
-		if ambiguo {
+		// S2: extrai veredito canônico compartilhado com a Store e contagens a partir da captura imutável
+		// já validada (rawAntes == rawDepois == rawTmpDepois, sem releitura posterior).
+		ver, bloq, ser, men, invalidoOuAmbiguo := extrairVereditoEAchadosRelatorio(string(rawAntes))
+		if invalidoOuAmbiguo {
 			res.Valido = false
-			res.Motivo = "revisao_veredito_ambiguo"
+			res.Motivo = "revisao_veredito_invalido_ou_ambiguo"
 		} else {
 			if strings.TrimSpace(res.Veredito) == "" && ver != "" {
 				res.Veredito = ver
 			} else if strings.TrimSpace(res.Veredito) != "" {
-				if norm, ok := normalizarVereditoRevisao(res.Veredito); ok {
+				if norm, ok := central.NormalizarVereditoRevisao(res.Veredito); ok {
 					res.Veredito = norm
 				} else {
 					res.Valido = false
@@ -221,9 +262,13 @@ func (v ValidadorScriptRelatorio) Validar(ctx context.Context, req PedidoValidac
 			}
 		}
 		if res.Valido {
-			if _, ok := normalizarVereditoRevisao(res.Veredito); !ok || res.AchadosBloqueantes == nil || res.AchadosSerios == nil {
+			verCanon, ok := central.NormalizarVereditoRevisao(res.Veredito)
+			if !ok || res.AchadosBloqueantes == nil || res.AchadosSerios == nil {
 				res.Valido = false
 				res.Motivo = "revisao_sem_veredito_ou_contagens"
+			} else if verCanon == "aprovada" && (*res.AchadosBloqueantes > 0 || *res.AchadosSerios > 0) {
+				res.Valido = false
+				res.Motivo = "revisao_aprovada_contradiz_achados_impeditivos"
 			}
 		}
 	}
@@ -421,56 +466,61 @@ func ehSHA40Hex(s string) bool {
 }
 
 var (
-	// S2: aceita texto simples e Markdown com `:` antes ou depois de `**`/`__`/`*` e captura o valor completo da linha.
-	reVereditoRel = regexp.MustCompile(`(?im)^\s*(?:[-*]\s*)?(?:(?:\*\*|__|\*)?\s*(?:veredito|resultado)\s*(?:\*\*|__|\*)?\s*[:—-]|(?:\*\*|__|\*)\s*(?:veredito|resultado)\s*[:—-]\s*(?:\*\*|__|\*))\s*(.+?)\s*$`)
+	// S2: aceita texto simples e Markdown com `:` antes ou depois de `**`/`__`/`*` e captura chave e valor completo.
+	reVereditoRel = regexp.MustCompile(`(?im)^\s*(?:[-*]\s*)?(?:(?:\*\*|__|\*)?\s*(veredito|resultado)\s*(?:\*\*|__|\*)?\s*[:—-]|(?:\*\*|__|\*)\s*(veredito|resultado)\s*[:—-]\s*(?:\*\*|__|\*))\s*(.+?)\s*$`)
 	reAchadosRel  = regexp.MustCompile(`(?i)bloqueante\s*=\s*(\d+)\s*[,; ]+\s*serio\s*=\s*(\d+)(?:\s*[,; ]+\s*menor\s*=\s*(\d+))?`)
+	reRodadaRel   = regexp.MustCompile(`(?im)^\s*(?:[-*]\s*)?(?:\*\*)?rodada(?:\*\*)?\s*[:—-]\s*(\d+)\b`)
+	rePRURLRel    = regexp.MustCompile(`https?://[^\s|)>]+/(?:pull|merge_requests)/\d+`)
 )
 
-func normalizarVereditoRevisao(bruto string) (string, bool) {
-	s := strings.TrimSpace(bruto)
-	s = strings.Trim(s, "*_`\"' ")
-	s = strings.TrimRight(s, ".;,")
-	s = strings.Trim(s, "*_`\"' ")
-	s = strings.ToLower(strings.Join(strings.Fields(s), " "))
-	switch s {
-	case "aprovada", "aprovado":
-		return s, true
-	case "com achados", "com_achados":
-		return "com achados", true
-	case "bloqueada", "bloqueado", "reprovada", "reprovado", "devolvida", "devolvido":
-		return s, true
-	default:
-		return "", false
+func extrairPRURLRelatorio(conteudo, prEsperada string) string {
+	urls := rePRURLRel.FindAllString(conteudo, -1)
+	if len(urls) == 0 {
+		return ""
 	}
+	if prEsperada != "" {
+		for _, u := range urls {
+			if strings.EqualFold(strings.TrimSpace(u), strings.TrimSpace(prEsperada)) {
+				return strings.TrimSpace(u)
+			}
+		}
+	}
+	return strings.TrimSpace(urls[0])
 }
 
-func extrairVereditoEAchadosRelatorio(conteudo string) (veredito string, bloq, ser, men *int, ambiguo bool) {
+func extrairVereditoEAchadosRelatorio(conteudo string) (veredito string, bloq, ser, men *int, invalidoOuAmbiguo bool) {
 	var vereditoValido string
-	var temLinhaVeredito bool
+	var temLinha bool
 	for _, m := range reVereditoRel.FindAllStringSubmatch(conteudo, -1) {
-		if len(m) < 2 {
+		if len(m) < 4 {
 			continue
 		}
-		temLinhaVeredito = true
-		norm, ok := normalizarVereditoRevisao(m[1])
+		chave := strings.ToLower(strings.TrimSpace(m[1]))
+		if chave == "" {
+			chave = strings.ToLower(strings.TrimSpace(m[2]))
+		}
+		valor := m[3]
+		temLinha = true
+		norm, ok := central.NormalizarVereditoRevisao(valor)
 		if !ok {
-			// Ignora linhas como "Resultado: devolvida" apenas se já existir Veredito? Não:
-			// "Resultado: em andamento" é inválido se for o único ou se conflitar.
+			// S2: qualquer linha explícita "Veredito:" com valor truncado/inválido (ex.: "Veredito: com")
+			// invalida a extração mesmo se existir outra linha "Resultado: aprovada".
+			if chave == "veredito" {
+				invalidoOuAmbiguo = true
+			}
 			continue
 		}
 		if vereditoValido == "" {
 			vereditoValido = norm
 		} else if vereditoValido != norm {
-			// "Veredito: com achados" acompanhado de "Resultado: devolvida" é o formato padrão
-			// do relatório de revisão (não é conflito); só é ambíguo se misturar aprovada com não-aprovada.
-			ehAprov1 := vereditoValido == "aprovada" || vereditoValido == "aprovado"
-			ehAprov2 := norm == "aprovada" || norm == "aprovado"
+			ehAprov1 := vereditoValido == "aprovada"
+			ehAprov2 := norm == "aprovada"
 			if ehAprov1 != ehAprov2 {
-				ambiguo = true
+				invalidoOuAmbiguo = true
 			}
 		}
 	}
-	if temLinhaVeredito {
+	if temLinha && !invalidoOuAmbiguo {
 		veredito = vereditoValido
 	}
 	if m := reAchadosRel.FindStringSubmatch(conteudo); len(m) >= 3 {
@@ -486,7 +536,7 @@ func extrairVereditoEAchadosRelatorio(conteudo string) (veredito string, bloq, s
 			}
 		}
 	}
-	return veredito, bloq, ser, men, ambiguo
+	return veredito, bloq, ser, men, invalidoOuAmbiguo
 }
 
 // corroborarProcessosNaoShell consulta `herdr pane process-info --pane <pane>` + `ps -eo pid=,ppid=,comm=`
@@ -558,23 +608,35 @@ func corroborarProcessosNaoShell(ctx context.Context, herdrBin, paneID string) (
 }
 
 // classificarArvorePS e countDescendentesAtivos analisam a saída de `ps -eo pid=,ppid=,comm=`
-// por PID/PPID (nunca pgrep -f), identificando descendentes ativos mesmo sem shell intermediário.
+// por PID/PPID (nunca pgrep -f), exigindo que ao menos uma raiz informada pelo Herdr esteja
+// presente na amostra de `ps` (S1: raiz ausente em `ps` retorna `raizes_ausentes`, nunca `sem_filhos`),
+// e classificando descendentes sem descartar `node`/`python` apenas pelo nome (S1).
 func classificarArvorePS(raizes map[int]bool, psOut string) string {
 	if len(raizes) == 0 {
 		return "raizes_ausentes"
 	}
-	if countDescendentesAtivos(raizes, psOut) > 0 {
+	raizesEncontradas, ativos := analisarArvorePS(raizes, psOut)
+	if !raizesEncontradas {
+		return "raizes_ausentes"
+	}
+	if ativos > 0 {
 		return "com_filhos"
 	}
 	return "sem_filhos"
 }
 
 func countDescendentesAtivos(raizes map[int]bool, psOut string) int {
+	_, ativos := analisarArvorePS(raizes, psOut)
+	return ativos
+}
+
+func analisarArvorePS(raizes map[int]bool, psOut string) (raizesEncontradas bool, ativos int) {
 	type proc struct {
 		pid, ppid int
 		comm      string
 	}
 	filhosDe := map[int][]proc{}
+	pidsPresentes := map[int]bool{}
 	for _, line := range strings.Split(psOut, "\n") {
 		f := strings.Fields(line)
 		if len(f) < 3 {
@@ -585,15 +647,21 @@ func countDescendentesAtivos(raizes map[int]bool, psOut string) int {
 		if err1 != nil || err2 != nil {
 			continue
 		}
+		pidsPresentes[pid] = true
 		filhosDe[ppid] = append(filhosDe[ppid], proc{pid: pid, ppid: ppid, comm: strings.ToLower(f[2])})
 	}
 	visitados := map[int]bool{}
 	fila := make([]int, 0, len(raizes))
 	for r := range raizes {
-		visitados[r] = true
-		fila = append(fila, r)
+		if pidsPresentes[r] {
+			raizesEncontradas = true
+			visitados[r] = true
+			fila = append(fila, r)
+		}
 	}
-	ativos := 0
+	if !raizesEncontradas {
+		return false, 0
+	}
 	for len(fila) > 0 {
 		cur := fila[0]
 		fila = fila[1:]
@@ -603,15 +671,12 @@ func countDescendentesAtivos(raizes map[int]bool, psOut string) int {
 			}
 			visitados[ch.pid] = true
 			fila = append(fila, ch.pid)
-			// Ignora apenas processos auxiliares/MCP ociosos; qualquer build/teste/compilador/shell conta como ativo.
-			switch ch.comm {
-			case "node", "python", "python3", "mcp", "sleep":
-			default:
-				ativos++
-			}
+			// S1: não descartar processos como `node` ou `python` pelo nome (ferramentas de build/testes
+			// do frontend/backend rodam sob eles); qualquer filho direto sob o pane conta como ativo.
+			ativos++
 		}
 	}
-	return ativos
+	return true, ativos
 }
 
 // ContadoresChamadas acumula custos reais de observação para registro em acompanhamento_metrica.

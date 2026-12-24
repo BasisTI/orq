@@ -567,6 +567,31 @@ func usoAcomp(causa string) error {
 	return uso(causa, "revise os parâmetros do acompanhamento")
 }
 
+// NormalizarVereditoRevisao converte e valida o veredito de um relatório de revisão para a
+// representação canônica compartilhada entre extrator, adaptador, Store e consumo (S2).
+// Rejeita valores truncados (ex.: "com"), livres ou fora do conjunto fechado do contrato.
+func NormalizarVereditoRevisao(bruto string) (string, bool) {
+	s := strings.TrimSpace(bruto)
+	s = strings.Trim(s, "*_`\"' ")
+	s = strings.TrimRight(s, ".;,")
+	s = strings.Trim(s, "*_`\"' ")
+	s = strings.ToLower(strings.Join(strings.Fields(s), " "))
+	switch s {
+	case "aprovada", "aprovado":
+		return "aprovada", true
+	case "com achados", "com_achados", "com-achados":
+		return "com_achados", true
+	case "devolvida", "devolvido":
+		return "devolvida", true
+	case "bloqueada", "bloqueado":
+		return "bloqueada", true
+	case "reprovada", "reprovado":
+		return "reprovada", true
+	default:
+		return "", false
+	}
+}
+
 func sanitizarEvidenciaLocal(ev EvidenciaObservacaoLocal) (map[string]any, error) {
 	m := map[string]any{}
 	if ev.RelatorioHash != "" {
@@ -582,9 +607,13 @@ func sanitizarEvidenciaLocal(ev EvidenciaObservacaoLocal) (map[string]any, error
 		m["relatorio_papel"] = ev.RelatorioPapel
 	}
 	if ev.RelatorioVeredito != "" {
-		v := strings.TrimSpace(ev.RelatorioVeredito)
-		if len(v) > 40 || strings.ContainsAny(v, "\n\r\t /\\") {
-			return nil, usoAcomp("relatorio_veredito deve ser um código curto sem espaços")
+		v, ok := NormalizarVereditoRevisao(ev.RelatorioVeredito)
+		if !ok {
+			return nil, usoAcomp(fmt.Sprintf("relatorio_veredito %q inválido; use veredito canônico (aprovada, com_achados, devolvida, bloqueada, reprovada)", ev.RelatorioVeredito))
+		}
+		// S2: aprovação com achados bloqueantes ou sérios > 0 é contradição proibida.
+		if v == "aprovada" && ((ev.AchadosBloqueantes != nil && *ev.AchadosBloqueantes > 0) || (ev.AchadosSerios != nil && *ev.AchadosSerios > 0)) {
+			return nil, usoAcomp("relatorio_veredito 'aprovada' contradiz achados bloqueantes/sérios > 0")
 		}
 		m["relatorio_veredito"] = v
 	}
@@ -874,15 +903,24 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 			evMap["reserva_id"] = obs.ReservaID
 			evMap["reserva_geracao"] = resGer
 			temVinculoReserva = true
+
+			// B6: se não informou DespachoID mas a reserva pertence a um despacho_execucao,
+			// vincula automaticamente para impedir bypass de rodada, versão de entrega, PR ou sessão.
+			if obs.DespachoID <= 0 && obs.Tipo == TipoEventoRelatorioEntregue {
+				var despVincID int64
+				if errDV := tx.QueryRowContext(ctx, `SELECT id FROM despacho_execucao WHERE reserva_id = ? ORDER BY id DESC LIMIT 1`, obs.ReservaID).Scan(&despVincID); errDV == nil && despVincID > 0 {
+					obs.DespachoID = despVincID
+				}
+			}
 		}
 		temVinculoDespacho := false
 		if obs.DespachoID > 0 {
-			var despOnda, despReservaID int64
+			var despOnda, despReservaID, despReservaGer int64
 			var despProj, despPapel, despSHA, despPRURL, despSessaoID string
-			var despRef, despRodada int
-			err := tx.QueryRowContext(ctx, `SELECT onda_id, projeto, ref, COALESCE(papel, ''), rodada, COALESCE(sha, ''), COALESCE(pr_url, ''), COALESCE(reserva_id, 0), COALESCE(sessao_id, '')
+			var despRef, despRodada, despVersaoEntrega int
+			err := tx.QueryRowContext(ctx, `SELECT onda_id, projeto, ref, COALESCE(papel, ''), rodada, COALESCE(versao_entrega, 1), COALESCE(sha, ''), COALESCE(pr_url, ''), COALESCE(reserva_id, 0), COALESCE(reserva_geracao, 0), COALESCE(sessao_id, '')
 				FROM despacho_execucao WHERE id = ?`, obs.DespachoID).Scan(
-				&despOnda, &despProj, &despRef, &despPapel, &despRodada, &despSHA, &despPRURL, &despReservaID, &despSessaoID)
+				&despOnda, &despProj, &despRef, &despPapel, &despRodada, &despVersaoEntrega, &despSHA, &despPRURL, &despReservaID, &despReservaGer, &despSessaoID)
 			if errors.Is(err, sql.ErrNoRows) {
 				return conflito("despacho_inexistente", fmt.Sprintf("despacho %d não encontrado", obs.DespachoID), "verifique o despacho vinculado")
 			}
@@ -902,10 +940,32 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 					fmt.Sprintf("rodada %d diverge da rodada %d do despacho %d", obs.Rodada, despRodada, obs.DespachoID),
 					"valide o relatório contra a rodada real do despacho")
 			}
-			if despReservaID > 0 && obs.ReservaID > 0 && despReservaID != obs.ReservaID {
-				return conflito("reserva_despacho_divergente",
-					fmt.Sprintf("reserva %d diverge da reserva %d do despacho %d", obs.ReservaID, despReservaID, obs.DespachoID),
-					"reconcilie a reserva do despacho")
+			if obs.Tipo == TipoEventoRelatorioEntregue && despVersaoEntrega > 0 && obs.Evidencia.VersaoEntrega > 0 && obs.Evidencia.VersaoEntrega != despVersaoEntrega {
+				return conflito("versao_entrega_divergente",
+					fmt.Sprintf("versao_entrega %d diverge da versão %d do despacho %d", obs.Evidencia.VersaoEntrega, despVersaoEntrega, obs.DespachoID),
+					"valide o relatório contra a versão de entrega do despacho")
+			}
+			if despReservaID > 0 {
+				if obs.Tipo == TipoEventoRelatorioEntregue && (obs.ReservaID <= 0 || obs.ReservaGeracao <= 0) {
+					return conflito("reserva_obrigatoria_do_despacho",
+						fmt.Sprintf("despacho %d exige confirmação de reserva_id (%d) e reserva_geracao", obs.DespachoID, despReservaID),
+						"informe a reserva e a geração vinculadas ao despacho")
+				}
+				if obs.ReservaID > 0 && despReservaID != obs.ReservaID {
+					return conflito("reserva_despacho_divergente",
+						fmt.Sprintf("reserva %d diverge da reserva %d do despacho %d", obs.ReservaID, despReservaID, obs.DespachoID),
+						"reconcilie a reserva do despacho")
+				}
+				if obs.Tipo == TipoEventoRelatorioEntregue && despReservaGer > 0 && obs.ReservaGeracao > 0 && obs.ReservaGeracao != despReservaGer {
+					// Confere também contra a geração atual da tabela reserva (já validada se obs.ReservaID > 0);
+					// se a reserva não foi renovada, exige coerência com o despacho.
+					var gerAtual int64
+					if tx.QueryRowContext(ctx, `SELECT geracao FROM reserva WHERE id = ?`, despReservaID).Scan(&gerAtual) == nil && obs.ReservaGeracao != gerAtual {
+						return conflito("geracao_reserva_divergente",
+							fmt.Sprintf("geração %d diverge da geração atual %d da reserva %d", obs.ReservaGeracao, gerAtual, despReservaID),
+							"reconcilie a geração atual da reserva")
+					}
+				}
 			}
 			if despSessaoID != "" {
 				sessObs := strings.TrimSpace(obs.SessaoID)
@@ -920,11 +980,17 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 						"reconcilie a sessão atual antes de registrar a entrega")
 				}
 			}
-			if obs.Tipo == TipoEventoRelatorioEntregue && despPRURL != "" && strings.TrimSpace(obs.Evidencia.PRURL) != "" &&
-				!strings.EqualFold(strings.TrimSpace(despPRURL), strings.TrimSpace(obs.Evidencia.PRURL)) {
-				return conflito("pr_divergente_do_despacho",
-					fmt.Sprintf("pr_url %s diverge da PR %s do despacho %d", obs.Evidencia.PRURL, despPRURL, obs.DespachoID),
-					"valide o relatório contra a PR canônica do despacho")
+			if obs.Tipo == TipoEventoRelatorioEntregue && despPRURL != "" {
+				if strings.TrimSpace(obs.Evidencia.PRURL) == "" {
+					return conflito("pr_obrigatoria_do_despacho",
+						fmt.Sprintf("despacho %d exige confirmação da PR canônica %s", obs.DespachoID, despPRURL),
+						"valide o relatório contra a PR canônica do despacho")
+				}
+				if !strings.EqualFold(strings.TrimSpace(despPRURL), strings.TrimSpace(obs.Evidencia.PRURL)) {
+					return conflito("pr_divergente_do_despacho",
+						fmt.Sprintf("pr_url %s diverge da PR %s do despacho %d", obs.Evidencia.PRURL, despPRURL, obs.DespachoID),
+						"valide o relatório contra a PR canônica do despacho")
+				}
 			}
 			if obs.Tipo == TipoEventoRelatorioEntregue && despSHA != "" && !strings.EqualFold(despSHA, obs.Evidencia.SHAAlvo) {
 				return conflito("sha_divergente_do_despacho",
@@ -933,6 +999,19 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 			}
 			evMap["despacho_id"] = obs.DespachoID
 			temVinculoDespacho = true
+		}
+		// B6: sem despacho vinculado, revisão com rodada > 1 ou versao_entrega > 1 exige despacho correspondente.
+		if obs.Tipo == TipoEventoRelatorioEntregue && !temVinculoDespacho && obs.Papel == "revisao" {
+			if obs.Rodada > 1 {
+				return conflito("rodada_sem_despacho",
+					fmt.Sprintf("rodada %d de revisão sem despacho correspondente não é autorizada", obs.Rodada),
+					"informe o despacho vinculado à rodada")
+			}
+			if obs.Evidencia.VersaoEntrega > 1 {
+				return conflito("versao_entrega_sem_despacho",
+					fmt.Sprintf("versao_entrega %d sem despacho correspondente não é autorizada", obs.Evidencia.VersaoEntrega),
+					"informe o despacho vinculado à versão de entrega")
+			}
 		}
 		// B6: em relatorio_entregue, validar PR canônica e SHA contra as MRs conhecidas da US.
 		if obs.Tipo == TipoEventoRelatorioEntregue && proj != "" && refNum > 0 && obs.Evidencia.SHAAlvo != "" {
