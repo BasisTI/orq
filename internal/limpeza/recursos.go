@@ -124,15 +124,21 @@ func (r *Recursos) Validar(u refs.US) error {
 	if r.Projeto != u.Projeto || r.Ref != u.Ref {
 		return fmt.Errorf("recursos.json é de %s/%d, não de %s", r.Projeto, r.Ref, u.Chave())
 	}
+	vistosWT := map[string]bool{}
 	for i, p := range r.Repos {
 		if p.Papel != "" && p.Papel != PapelRevisao {
 			return fmt.Errorf("repos[%d].papel %q inválido (use vazio ou %q)", i, p.Papel, PapelRevisao)
 		}
 		for nome, v := range map[string]string{"repo": p.Repo, "worktree": p.Worktree} {
-			if !filepath.IsAbs(v) || strings.ContainsFunc(v, output.UnsafeRune) {
+			if !filepath.IsAbs(v) || strings.ContainsFunc(v, output.UnsafeRune) || contemPontoPonto(v) {
 				return fmt.Errorf("repos[%d].%s %q não é um caminho absoluto", i, nome, v)
 			}
 		}
+		wtLimpo := filepath.Clean(p.Worktree)
+		if vistosWT[wtLimpo] {
+			return fmt.Errorf("repos[%d].worktree %q duplicado no recursos.json", i, p.Worktree)
+		}
+		vistosWT[wtLimpo] = true
 		if p.Papel != PapelRevisao || p.Branch != "" {
 			if !branchRe.MatchString(p.Branch) || strings.Contains(p.Branch, "..") || strings.HasSuffix(p.Branch, ".lock") || strings.HasSuffix(p.Branch, "/") {
 				return fmt.Errorf("repos[%d].branch %q inválida", i, p.Branch)
@@ -237,6 +243,17 @@ func (r *Recursos) Gravar(raizes Raizes, u refs.US) (string, error) {
 
 func erroLimpeza(code, cause, recovery string, exit int) error {
 	return &output.Error{Code: code, Cause: cause, Recovery: recovery, Exit: exit}
+}
+
+// contemPontoPonto diz se o caminho bruto traz o segmento ".." (antes de filepath.Clean), que
+// pode divergir semanticamente quando há link simbólico antes dele.
+func contemPontoPonto(p string) bool {
+	for _, parte := range strings.Split(filepath.ToSlash(p), "/") {
+		if parte == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // dentro diz se alvo está dentro de base (já resolvidos), sem ser a própria base.

@@ -34,8 +34,9 @@ type Item struct {
 	Estado string `json:"estado"`
 	Motivo string `json:"motivo,omitempty"`
 
-	deps []*Item
-	exec func(ctx context.Context) error
+	caminho string
+	deps    []*Item
+	exec    func(ctx context.Context) error
 }
 
 // preservar é o erro de um exec que, na hora de agir, achou motivo para não remover.
@@ -291,14 +292,31 @@ func (l *Limpador) planejar(ctx context.Context, u refs.US, rec *Recursos, mrs m
 			itens = append(itens, i)
 		}
 	}
-	tmp := l.itemPasta("pasta_tmp", l.Raizes.Tmp, l.Raizes.PastaTmp(u), rec.Tmp, u)
-	tmp.deps = panes
+	tmp := l.itemPasta("pasta_tmp", l.Raizes.Tmp, l.Raizes.PastaTmp(u), rec.Tmp, u, rec)
+	tmp.deps = append([]*Item(nil), panes...)
+	pastaTmpResolv, _ := resolver(l.Raizes.PastaTmp(u))
+	if pastaTmpResolv != "" {
+		for _, it := range itens {
+			if it.Tipo == "worktree" && it.caminho != "" {
+				if rp, err := resolver(it.caminho); err == nil && (rp == pastaTmpResolv || dentro(pastaTmpResolv, rp)) {
+					tmp.deps = append(tmp.deps, it)
+				}
+			}
+		}
+		for _, it := range soltos {
+			if it.caminho != "" {
+				if rp, err := resolver(it.caminho); err == nil && (rp == pastaTmpResolv || dentro(pastaTmpResolv, rp)) {
+					tmp.deps = append(tmp.deps, it)
+				}
+			}
+		}
+	}
 	itens = append(itens, tmp)
 	for _, i := range l.planejarDocker(ctx, "orq.us", RotuloUS(u)) {
 		i.deps = append(i.deps, panes...)
 		itens = append(itens, i)
 	}
-	trabalho := l.itemPasta("pasta_trabalho", l.Raizes.Trabalho, l.Raizes.PastaTrabalho(u), rec.Trabalho, u)
+	trabalho := l.itemPasta("pasta_trabalho", l.Raizes.Trabalho, l.Raizes.PastaTrabalho(u), rec.Trabalho, u, rec)
 	if len(rec.Repos) == 0 && !forcar && trabalho.Estado == Remover {
 		// Sem repo registrado não há como saber se sobrou worktree ou branch da US: o
 		// recursos.json e os relatórios ficam.
@@ -399,7 +417,7 @@ func (l *Limpador) executar(ctx context.Context, itens []*Item, guarda func(cont
 
 // itemPasta planeja a remoção de uma pasta derivada da raiz. declarado é o que o recursos.json
 // diz; diferente do derivado, a pasta é preservada.
-func (l *Limpador) itemPasta(tipo, raiz, caminho, declarado string, u refs.US) *Item {
+func (l *Limpador) itemPasta(tipo, raiz, caminho, declarado string, u refs.US, rec *Recursos) *Item {
 	it := &Item{Tipo: tipo, Alvo: caminho}
 	if declarado != "" && filepath.Clean(declarado) != caminho {
 		it.Estado, it.Motivo = Preservado, fmt.Sprintf("o recursos.json declara %s, fora do caminho derivado da raiz", declarado)
@@ -413,9 +431,12 @@ func (l *Limpador) itemPasta(tipo, raiz, caminho, declarado string, u refs.US) *
 		it.Estado = Ausente
 	default:
 		it.Estado = Remover
-		it.exec = func(context.Context) error {
+		it.exec = func(ctx context.Context) error {
 			// Confere de novo na hora: o plano pode ter ficado velho.
 			if _, motivo := pastaSegura(raiz, caminho, u); motivo != "" {
+				return preservar(motivo)
+			}
+			if motivo := l.worktreeDentroDe(ctx, caminho, rec); motivo != "" {
 				return preservar(motivo)
 			}
 			return removerArvore(caminho)

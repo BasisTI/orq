@@ -226,17 +226,24 @@ o TMPDIR do worker (--env no herdr tab create) e os rótulos Docker (orq.us e or
 				}
 				r := limpeza.Repo{Repo: filepath.Clean(repo), Worktree: filepath.Clean(wtPath), Branch: branch, Remoto: remoto, Papel: papel}
 				trocou := false
-				for i := range rec.Repos {
-					if rec.Repos[i].Worktree == r.Worktree {
-						if rec.Repos[i].Branch != r.Branch {
-							avisos = append(avisos, "o worktree "+r.Worktree+" era da branch "+rec.Repos[i].Branch+": na rodada de correção prefira um caminho novo (sufixo da rodada), para uma limpeza velha nunca apontar para o checkout novo")
+				novos := make([]limpeza.Repo, 0, len(rec.Repos)+1)
+				for _, existente := range rec.Repos {
+					if filepath.Clean(existente.Worktree) == r.Worktree {
+						if !trocou {
+							if existente.Branch != r.Branch {
+								avisos = append(avisos, "o worktree "+r.Worktree+" era da branch "+existente.Branch+": na rodada de correção prefira um caminho novo (sufixo da rodada), para uma limpeza velha nunca apontar para o checkout novo")
+							}
+							novos = append(novos, r)
+							trocou = true
 						}
-						rec.Repos[i], trocou = r, true
+						continue
 					}
+					novos = append(novos, existente)
 				}
 				if !trocou {
-					rec.Repos = append(rec.Repos, r)
+					novos = append(novos, r)
 				}
+				rec.Repos = novos
 			}
 			for _, p := range panes {
 				if !contemStr(rec.Panes, p) {
