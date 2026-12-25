@@ -2910,3 +2910,91 @@ func TestCicloSymlinkNaOrdenacaoWorktreesTerminaEPreserva(t *testing.T) {
 		t.Fatalf("item do symlink = %+v", linkItem)
 	}
 }
+
+// R90-26: troca do diretório do worktree por symlink para um checkout externo durante as
+// consultas Git finais (status ou symbolic-ref, após inspecionarDescendentesGit) é barrada
+// pela reconfirmação física imediatamente antes de `git worktree remove`, em ambos os papéis.
+func TestTrocaPorSymlinkDuranteConsultasGitFinaisPreservaExterno(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, papel := range []string{"revisao_detached", "padrao"} {
+		for _, subcmd := range []string{"status", "symbolic-ref"} {
+			t.Run(papel+"/"+subcmd, func(t *testing.T) {
+				c := novo(t)
+				c.mergeNaMain(false, false)
+				alvoWT := c.wt
+				externo := filepath.Join(c.dir, "externo", "wt")
+				movido := filepath.Join(c.dir, "movido", "wt")
+				git(t, c.repo, "worktree", "add", "-q", "--detach", externo, c.tip)
+				if papel == "revisao_detached" {
+					alvoWT = filepath.Join(c.trabalho(), "revisao", "r1", "wt")
+					git(t, c.repo, "worktree", "add", "-q", "--detach", alvoWT, c.tip)
+					rec := &Recursos{
+						Repos: []Repo{
+							{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+							{Repo: c.repo, Worktree: alvoWT, Papel: PapelRevisao},
+						},
+						Aprovados: map[string]string{c.url: c.tip},
+					}
+					if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.MkdirAll(filepath.Dir(movido), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				gatilho := filepath.Join(c.dir, "disparar-troca")
+				feito := filepath.Join(c.dir, "troca-feita")
+				fakeGit := filepath.Join(c.dir, "bin", "git-troca-"+subcmd)
+				script := fmt.Sprintf(`#!/bin/sh
+if [ -f '%s' ] && [ ! -f '%s' ]; then
+  case " $* " in
+    *" %s "*)
+      '%s' "$@"
+      rc=$?
+      : > '%s'
+      '%s' -C '%s' worktree move '%s' '%s'
+      ln -s '%s' '%s'
+      exit $rc
+      ;;
+  esac
+fi
+exec '%s' "$@"
+`, gatilho, feito, subcmd, realGit, feito, realGit, c.repo, alvoWT, movido, externo, alvoWT, realGit)
+				if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				c.env[enriquecer.VariavelBin["git"]] = fakeGit
+				c.l.antesDoItem = func(i *Item) {
+					if i.Tipo == "worktree" && i.Alvo == alvoWT {
+						escrever(t, gatilho, "1")
+					}
+				}
+				c.herdr(map[string]string{})
+
+				r := c.limpar(false)
+				if !existe(feito) {
+					t.Fatalf("gatilho de troca durante %s não disparou", subcmd)
+				}
+				if r.Completa || !existe(externo) || !existe(movido) || !existe(c.trabalho()) {
+					t.Fatalf("troca durante %s apagou checkout externo ou pasta: %s", subcmd, estados(r))
+				}
+				lista := git(t, c.repo, "worktree", "list", "--porcelain")
+				if !strings.Contains(lista, externo) {
+					t.Fatalf("checkout externo sumiu do git worktree list:\n%s", lista)
+				}
+				var alvoItem *Item
+				for _, it := range c.estadoDe(r, "worktree") {
+					if it.Alvo == alvoWT {
+						alvoItem = it
+					}
+				}
+				if alvoItem == nil || alvoItem.Estado != Preservado || !strings.Contains(alvoItem.Motivo, "link simbólico") {
+					t.Fatalf("item do worktree = %+v", alvoItem)
+				}
+			})
+		}
+	}
+}
