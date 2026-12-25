@@ -77,12 +77,16 @@ func (r Raizes) Arquivo(u refs.US) string {
 // RotuloUS é o valor do rótulo Docker orq.us: <projeto>/<ref>.
 func RotuloUS(u refs.US) string { return u.Projeto + "/" + strconv.Itoa(u.Ref) }
 
+// PapelRevisao marca um worktree de revisão do coordenador (detached ou em branch local -rev).
+const PapelRevisao = "revisao"
+
 // Repo é um repositório em que a US tem worktree e branch.
 type Repo struct {
-	Repo     string `json:"repo"`     // checkout principal
-	Worktree string `json:"worktree"` // worktree da US
-	Branch   string `json:"branch"`
+	Repo     string `json:"repo"`             // checkout principal
+	Worktree string `json:"worktree"`         // worktree da US
+	Branch   string `json:"branch,omitempty"` // vazia em worktree de revisão detached
 	Remoto   string `json:"remoto,omitempty"` // padrão origin
+	Papel    string `json:"papel,omitempty"`  // "" (padrão) ou "revisao"
 }
 
 // Recursos é o que o coordenador criou para a US.
@@ -121,13 +125,18 @@ func (r *Recursos) Validar(u refs.US) error {
 		return fmt.Errorf("recursos.json é de %s/%d, não de %s", r.Projeto, r.Ref, u.Chave())
 	}
 	for i, p := range r.Repos {
+		if p.Papel != "" && p.Papel != PapelRevisao {
+			return fmt.Errorf("repos[%d].papel %q inválido (use vazio ou %q)", i, p.Papel, PapelRevisao)
+		}
 		for nome, v := range map[string]string{"repo": p.Repo, "worktree": p.Worktree} {
 			if !filepath.IsAbs(v) || strings.ContainsFunc(v, output.UnsafeRune) {
 				return fmt.Errorf("repos[%d].%s %q não é um caminho absoluto", i, nome, v)
 			}
 		}
-		if !branchRe.MatchString(p.Branch) || strings.Contains(p.Branch, "..") || strings.HasSuffix(p.Branch, ".lock") || strings.HasSuffix(p.Branch, "/") {
-			return fmt.Errorf("repos[%d].branch %q inválida", i, p.Branch)
+		if p.Papel != PapelRevisao || p.Branch != "" {
+			if !branchRe.MatchString(p.Branch) || strings.Contains(p.Branch, "..") || strings.HasSuffix(p.Branch, ".lock") || strings.HasSuffix(p.Branch, "/") {
+				return fmt.Errorf("repos[%d].branch %q inválida", i, p.Branch)
+			}
 		}
 		if p.Remoto != "" && !nomeRe.MatchString(p.Remoto) {
 			return fmt.Errorf("repos[%d].remoto %q inválido", i, p.Remoto)
@@ -236,16 +245,34 @@ func dentro(base, alvo string) bool {
 	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// resolver devolve o caminho com os symlinks resolvidos, mesmo quando o último trecho ainda não
-// existe (resolve o pai).
+// resolver devolve o caminho com os symlinks resolvidos, mesmo quando o último trecho (ou
+// ancestrais dele, como revisao/r1/wt já removido) não existe: sobe até o primeiro ancestral
+// existente e recompõe o sufixo limpo.
 func resolver(p string) (string, error) {
 	p = filepath.Clean(p)
 	if r, err := filepath.EvalSymlinks(p); err == nil {
 		return r, nil
 	}
-	pai, err := filepath.EvalSymlinks(filepath.Dir(p))
-	if err != nil {
-		return "", err
+	var faltantes []string
+	atual := p
+	for {
+		pai := filepath.Dir(atual)
+		if pai == atual {
+			return "", os.ErrNotExist
+		}
+		faltantes = append(faltantes, filepath.Base(atual))
+		r, err := filepath.EvalSymlinks(pai)
+		if err == nil {
+			partes := make([]string, 0, len(faltantes)+1)
+			partes = append(partes, r)
+			for i := len(faltantes) - 1; i >= 0; i-- {
+				partes = append(partes, faltantes[i])
+			}
+			return filepath.Join(partes...), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		atual = pai
 	}
-	return filepath.Join(pai, filepath.Base(p)), nil
 }

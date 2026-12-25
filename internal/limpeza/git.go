@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/BasisTI/orq/internal/enriquecer"
@@ -23,53 +24,74 @@ func (l *Limpador) git(ctx context.Context, dir string, args ...string) (string,
 
 func mensagem(err error) string { return enriquecer.ComoFalha(err).Mensagem }
 
-// planejarRepo monta os três itens de um repositório: worktree, branch local e branch remota.
-// Cada um só sai Remover se o conteúdo da branch já está na branch de destino (ou é o head
-// mesclado da MR); senão fica Preservado, com o motivo.
+// planejarRepo monta os itens de um repositório: worktree, branch local e (no papel padrão)
+// branch remota. Primeiro confere existência física/git para tratar como Ausente o que já não
+// existe, antes de exigir branch de origem de MR; cada item existente só sai Remover se o
+// conteúdo já está integrado, senão fica Preservado com o motivo.
 func (l *Limpador) planejarRepo(ctx context.Context, r Repo, mrs map[string]enriquecer.DetalheMR) []*Item {
+	if r.Papel == PapelRevisao {
+		return l.planejarRepoRevisao(ctx, r, mrs)
+	}
 	wt := &Item{Tipo: "worktree", Alvo: r.Worktree}
 	bl := &Item{Tipo: "branch_local", Alvo: r.Repo + " " + r.Branch}
 	br := &Item{Tipo: "branch_remota", Alvo: remotoDe(r) + "/" + r.Branch + " em " + r.Repo}
+	bl.deps = []*Item{wt}
 	todos := []*Item{wt, bl, br}
-	preservarTodos := func(motivo string) []*Item {
+	preservarPendentes := func(motivo string) []*Item {
 		for _, i := range todos {
-			i.Estado, i.Motivo = Preservado, motivo
+			if i.Estado == "" {
+				i.Estado, i.Motivo = Preservado, motivo
+			}
 		}
 		return todos
 	}
+	if _, err := l.git(ctx, r.Repo, "rev-parse", "--git-dir"); err != nil {
+		return preservarPendentes("repositório " + r.Repo + " inacessível: " + mensagem(err))
+	}
+
+	// Existência de worktree e branch local antes de qualquer conferência de MR ou remoto.
+	alvo := l.classificarExistenciaWorktree(ctx, wt, r)
+	tipLocal, errLocal := l.git(ctx, r.Repo, "rev-parse", "--verify", "-q", "refs/heads/"+r.Branch+"^{commit}")
+	if errLocal != nil {
+		bl.Estado = Ausente
+	}
+
+	remoto := remotoDe(r)
+	if _, err := l.git(ctx, r.Repo, "fetch", "--prune", remoto); err != nil {
+		return preservarPendentes("não consegui atualizar o remoto " + remoto + ": " + mensagem(err))
+	}
+	tipRemoto, errRemoto := l.git(ctx, r.Repo, "rev-parse", "--verify", "-q", "refs/remotes/"+remoto+"/"+r.Branch+"^{commit}")
+	if errRemoto != nil {
+		br.Estado = Ausente
+	}
+
+	// Se tudo já está ausente ou preservado, não há nada a conferir contra MR.
+	if wt.Estado != "" && bl.Estado != "" && br.Estado != "" {
+		return todos
+	}
+
 	mr, ok := mrs[r.Branch]
 	if !ok {
-		return preservarTodos(fmt.Sprintf("nenhuma MR mesclada da US tem a branch %s como origem", r.Branch))
+		return preservarPendentes(fmt.Sprintf("nenhuma MR mesclada da US tem a branch %s como origem", r.Branch))
 	}
 	if branchesProtegidas[r.Branch] || r.Branch == mr.Alvo {
-		return preservarTodos("branch protegida: " + r.Branch)
-	}
-	remoto := remotoDe(r)
-	if _, err := l.git(ctx, r.Repo, "rev-parse", "--git-dir"); err != nil {
-		return preservarTodos("repositório " + r.Repo + " inacessível: " + mensagem(err))
-	}
-	if _, err := l.git(ctx, r.Repo, "fetch", "--prune", remoto); err != nil {
-		return preservarTodos("não consegui atualizar o remoto " + remoto + ": " + mensagem(err))
+		return preservarPendentes("branch protegida: " + r.Branch)
 	}
 	base := remoto + "/" + mr.Alvo
 	if _, err := l.git(ctx, r.Repo, "rev-parse", "--verify", "-q", "refs/remotes/"+base+"^{commit}"); err != nil {
-		return preservarTodos(base + " não existe no repositório")
+		return preservarPendentes(base + " não existe no repositório")
 	}
 
-	// Worktree.
-	l.planejarWorktree(ctx, wt, r, mr, base)
-	// Branch local.
-	bl.deps = []*Item{wt}
-	switch tip, err := l.git(ctx, r.Repo, "rev-parse", "--verify", "-q", "refs/heads/"+r.Branch+"^{commit}"); {
-	case err != nil:
-		bl.Estado = Ausente
-	default:
-		if ok, motivo := l.integrado(ctx, r.Repo, tip, base, mr.Head); !ok {
+	if wt.Estado == "" {
+		l.planejarWorktreeExistente(ctx, wt, r, alvo, mr, base)
+	}
+	if bl.Estado == "" {
+		if ok, motivo := l.integrado(ctx, r.Repo, tipLocal, base, mr.Head); !ok {
 			bl.Estado, bl.Motivo = Preservado, motivo
 		} else {
 			bl.Estado = Remover
 			bl.exec = func(ctx context.Context) error {
-				if atual, err := l.git(ctx, r.Repo, "rev-parse", "--verify", "-q", "refs/heads/"+r.Branch+"^{commit}"); err != nil || atual != tip {
+				if atual, err := l.git(ctx, r.Repo, "rev-parse", "--verify", "-q", "refs/heads/"+r.Branch+"^{commit}"); err != nil || atual != tipLocal {
 					return preservar("a branch local mudou depois do plano")
 				}
 				_, err := l.git(ctx, r.Repo, "branch", "-D", r.Branch)
@@ -77,18 +99,14 @@ func (l *Limpador) planejarRepo(ctx context.Context, r Repo, mrs map[string]enri
 			}
 		}
 	}
-	// Branch remota.
-	switch tip, err := l.git(ctx, r.Repo, "rev-parse", "--verify", "-q", "refs/remotes/"+remoto+"/"+r.Branch+"^{commit}"); {
-	case err != nil:
-		br.Estado = Ausente
-	default:
-		if ok, motivo := l.integrado(ctx, r.Repo, tip, base, mr.Head); !ok {
+	if br.Estado == "" {
+		if ok, motivo := l.integrado(ctx, r.Repo, tipRemoto, base, mr.Head); !ok {
 			br.Estado, br.Motivo = Preservado, "remota: "+motivo
 		} else {
 			br.Estado = Remover
 			br.exec = func(ctx context.Context) error {
 				// A trava de escrita do push só apaga se o remoto ainda está no commit conferido.
-				_, err := l.git(ctx, r.Repo, "push", "--force-with-lease=refs/heads/"+r.Branch+":"+tip, remoto, "--delete", r.Branch)
+				_, err := l.git(ctx, r.Repo, "push", "--force-with-lease=refs/heads/"+r.Branch+":"+tipRemoto, remoto, "--delete", r.Branch)
 				return err
 			}
 		}
@@ -96,18 +114,89 @@ func (l *Limpador) planejarRepo(ctx context.Context, r Repo, mrs map[string]enri
 	return todos
 }
 
-func remotoDe(r Repo) string {
-	if r.Remoto != "" {
-		return r.Remoto
+// planejarRepoRevisao planeja a limpeza de um worktree de revisão do coordenador (detached ou em
+// branch local -rev), sem exigir que a branch seja origem de MR: basta estar limpo e com o HEAD
+// contido em alguma MR mesclada da US. Nunca apaga branch remota.
+func (l *Limpador) planejarRepoRevisao(ctx context.Context, r Repo, mrs map[string]enriquecer.DetalheMR) []*Item {
+	wt := &Item{Tipo: "worktree", Alvo: r.Worktree}
+	todos := []*Item{wt}
+	var bl *Item
+	if r.Branch != "" {
+		bl = &Item{Tipo: "branch_local", Alvo: r.Repo + " " + r.Branch}
+		bl.deps = []*Item{wt}
+		todos = append(todos, bl)
 	}
-	return "origin"
+	preservarPendentes := func(motivo string) []*Item {
+		for _, i := range todos {
+			if i.Estado == "" {
+				i.Estado, i.Motivo = Preservado, motivo
+			}
+		}
+		return todos
+	}
+	if _, err := l.git(ctx, r.Repo, "rev-parse", "--git-dir"); err != nil {
+		return preservarPendentes("repositório " + r.Repo + " inacessível: " + mensagem(err))
+	}
+
+	alvo := l.classificarExistenciaWorktree(ctx, wt, r)
+	var tipLocal string
+	if bl != nil {
+		var errLocal error
+		tipLocal, errLocal = l.git(ctx, r.Repo, "rev-parse", "--verify", "-q", "refs/heads/"+r.Branch+"^{commit}")
+		if errLocal != nil {
+			bl.Estado = Ausente
+		}
+	}
+
+	if wt.Estado != "" && (bl == nil || bl.Estado != "") {
+		return todos
+	}
+	if r.Branch != "" && (branchesProtegidas[r.Branch] || ehAlvoDeMR(r.Branch, mrs)) {
+		return preservarPendentes("branch protegida: " + r.Branch)
+	}
+
+	remoto := remotoDe(r)
+	if _, err := l.git(ctx, r.Repo, "fetch", "--prune", remoto); err != nil {
+		return preservarPendentes("não consegui atualizar o remoto " + remoto + ": " + mensagem(err))
+	}
+
+	if wt.Estado == "" {
+		l.planejarWorktreeRevisaoExistente(ctx, wt, r, alvo, remoto, mrs)
+	}
+	if bl != nil && bl.Estado == "" {
+		if ok, motivo := l.contidoEmMR(ctx, r.Repo, remoto, tipLocal, mrs); !ok {
+			bl.Estado, bl.Motivo = Preservado, motivo
+		} else {
+			bl.Estado = Remover
+			bl.exec = func(ctx context.Context) error {
+				if atual, err := l.git(ctx, r.Repo, "rev-parse", "--verify", "-q", "refs/heads/"+r.Branch+"^{commit}"); err != nil || atual != tipLocal {
+					return preservar("a branch local mudou depois do plano")
+				}
+				_, err := l.git(ctx, r.Repo, "branch", "-D", r.Branch)
+				return err
+			}
+		}
+	}
+	return todos
 }
 
-func (l *Limpador) planejarWorktree(ctx context.Context, it *Item, r Repo, mr enriquecer.DetalheMR, base string) {
+func ehAlvoDeMR(branch string, mrs map[string]enriquecer.DetalheMR) bool {
+	for _, mr := range mrs {
+		if mr.Alvo == branch {
+			return true
+		}
+	}
+	return false
+}
+
+// classificarExistenciaWorktree decide se o worktree já está Ausente ou se deve ser Preservado
+// por condição estrutural (checkout principal, não registrado, pasta sumiu mas registrado).
+// Retorna o caminho resolvido quando o worktree existe e segue para conferência de conteúdo.
+func (l *Limpador) classificarExistenciaWorktree(ctx context.Context, it *Item, r Repo) string {
 	lista, err := l.git(ctx, r.Repo, "worktree", "list", "--porcelain")
 	if err != nil {
 		it.Estado, it.Motivo = Preservado, "não consegui listar os worktrees: "+mensagem(err)
-		return
+		return ""
 	}
 	var registrados []string
 	for _, linha := range strings.Split(lista, "\n") {
@@ -120,7 +209,7 @@ func (l *Limpador) planejarWorktree(ctx context.Context, it *Item, r Repo, mr en
 	alvo, err := resolver(r.Worktree)
 	if err != nil {
 		it.Estado, it.Motivo = Preservado, "não consegui resolver o caminho: "+err.Error()
-		return
+		return ""
 	}
 	registrado := -1
 	for i, p := range registrados {
@@ -132,22 +221,31 @@ func (l *Limpador) planejarWorktree(ctx context.Context, it *Item, r Repo, mr en
 	switch {
 	case registrado == 0:
 		it.Estado, it.Motivo = Preservado, "é o checkout principal do repositório"
-		return
+		return ""
 	case errors.Is(errStat, os.ErrNotExist) && registrado < 0:
 		it.Estado = Ausente
-		return
+		return ""
 	case registrado < 0:
 		it.Estado, it.Motivo = Preservado, "não é um worktree registrado de "+r.Repo
-		return
+		return ""
 	case errStat != nil:
 		it.Estado, it.Motivo = Preservado, "a pasta sumiu mas o worktree segue registrado (git worktree prune)"
-		return
+		return ""
 	}
+	return alvo
+}
+
+func (l *Limpador) contemCwd(alvo string) bool {
 	cwd := l.Cwd
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
-	if rc, err := filepath.EvalSymlinks(cwd); err == nil && (rc == alvo || dentro(alvo, rc)) {
+	rc, err := filepath.EvalSymlinks(cwd)
+	return err == nil && (rc == alvo || dentro(alvo, rc))
+}
+
+func (l *Limpador) planejarWorktreeExistente(ctx context.Context, it *Item, r Repo, alvo string, mr enriquecer.DetalheMR, base string) {
+	if l.contemCwd(alvo) {
 		it.Estado, it.Motivo = Preservado, "o processo roda dentro do worktree"
 		return
 	}
@@ -193,6 +291,102 @@ func (l *Limpador) planejarWorktree(ctx context.Context, it *Item, r Repo, mr en
 		}
 		return nil
 	}
+}
+
+func (l *Limpador) planejarWorktreeRevisaoExistente(ctx context.Context, it *Item, r Repo, alvo, remoto string, mrs map[string]enriquecer.DetalheMR) {
+	if l.contemCwd(alvo) {
+		it.Estado, it.Motivo = Preservado, "o processo roda dentro do worktree"
+		return
+	}
+	if r.Branch == "" {
+		if b, err := l.git(ctx, alvo, "symbolic-ref", "--short", "-q", "HEAD"); err == nil {
+			it.Estado, it.Motivo = Preservado, fmt.Sprintf("o worktree de revisão está na branch %q, esperado detached HEAD", b)
+			return
+		}
+	} else {
+		if atual, err := l.git(ctx, alvo, "symbolic-ref", "--short", "-q", "HEAD"); err != nil || atual != r.Branch {
+			it.Estado, it.Motivo = Preservado, fmt.Sprintf("o worktree está em %q, não em %s", atual, r.Branch)
+			return
+		}
+	}
+	st, err := l.git(ctx, alvo, "status", "--porcelain")
+	if err != nil {
+		it.Estado, it.Motivo = Preservado, "não consegui ler o status: "+mensagem(err)
+		return
+	}
+	if st != "" {
+		it.Estado, it.Motivo = Preservado, fmt.Sprintf("árvore suja (%d entrada(s) por commitar)", len(strings.Split(st, "\n")))
+		return
+	}
+	tip, err := l.git(ctx, alvo, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		it.Estado, it.Motivo = Preservado, "não consegui ler o HEAD: "+mensagem(err)
+		return
+	}
+	if ok, motivo := l.contidoEmMR(ctx, r.Repo, remoto, tip, mrs); !ok {
+		it.Estado, it.Motivo = Preservado, motivo
+		return
+	}
+	it.Estado = Remover
+	it.exec = func(ctx context.Context) error {
+		if r.Branch == "" {
+			if b, err := l.git(ctx, alvo, "symbolic-ref", "--short", "-q", "HEAD"); err == nil {
+				return preservar(fmt.Sprintf("o worktree de revisão agora está na branch %q, esperado detached HEAD", b))
+			}
+		} else {
+			if b, err := l.git(ctx, alvo, "symbolic-ref", "--short", "-q", "HEAD"); err != nil || b != r.Branch {
+				return preservar(fmt.Sprintf("o worktree agora está em %q, não em %s", b, r.Branch))
+			}
+		}
+		if h, err := l.git(ctx, alvo, "rev-parse", "--verify", "HEAD^{commit}"); err != nil || h != tip {
+			return preservar("o HEAD do worktree mudou depois do plano")
+		}
+		if st, err := l.git(ctx, alvo, "status", "--porcelain"); err != nil || st != "" {
+			return preservar("o worktree não está mais limpo")
+		}
+		_, err := l.git(ctx, r.Repo, "worktree", "remove", alvo)
+		if err != nil {
+			return preservar("git worktree remove recusou: " + mensagem(err))
+		}
+		return nil
+	}
+}
+
+// contidoEmMR diz se sha está contido em alguma MR mesclada da US: é o head mesclado dela,
+// é ancestral desse head no repositório local, ou está integrado na branch de destino dela.
+func (l *Limpador) contidoEmMR(ctx context.Context, repo, remoto, sha string, mrs map[string]enriquecer.DetalheMR) (bool, string) {
+	chaves := make([]string, 0, len(mrs))
+	for k := range mrs {
+		chaves = append(chaves, k)
+	}
+	sort.Strings(chaves)
+	for _, k := range chaves {
+		mr := mrs[k]
+		if mr.Head != "" && sha == mr.Head {
+			return true, ""
+		}
+		if mr.Head != "" {
+			if _, err := l.git(ctx, repo, "merge-base", "--is-ancestor", sha, mr.Head); err == nil {
+				return true, ""
+			}
+		}
+		if mr.Alvo != "" {
+			base := remoto + "/" + mr.Alvo
+			if _, err := l.git(ctx, repo, "rev-parse", "--verify", "-q", "refs/remotes/"+base+"^{commit}"); err == nil {
+				if ok, _ := l.integrado(ctx, repo, sha, base, mr.Head); ok {
+					return true, ""
+				}
+			}
+		}
+	}
+	return false, fmt.Sprintf("o commit %s não está contido em nenhuma MR mesclada da US", abreviar(sha))
+}
+
+func remotoDe(r Repo) string {
+	if r.Remoto != "" {
+		return r.Remoto
+	}
+	return "origin"
 }
 
 // integrado diz se o que a branch tem em sha já está na branch de destino: sha é o head
