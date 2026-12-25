@@ -47,13 +47,17 @@ type SinkProcesso struct {
 	instancia  string
 	stdout     io.Writer
 
-	obs         ObservadorHC
-	enderecoHC  string
-	coreIDHC    string
-	baselineHC  TerminalInfo
-	obsAtivo    bool
-	fecharPTYMu sync.Once
-	descMu      sync.Mutex
+	obs            ObservadorHC
+	enderecoHC     string
+	coreIDHC       string
+	baselineHC     TerminalInfo
+	obsAtivo       bool
+	fecharSlaveMu  sync.Once
+	fecharMasterMu sync.Once
+	descMu         sync.Mutex
+	bytesFim       int
+	bytesFimErr    error
+	bytesFimOK     bool
 
 	mu       sync.Mutex
 	encerrad bool
@@ -226,12 +230,44 @@ func IniciarSinkProcesso(op OpcoesReceptorProcesso) (*SinkProcesso, error) {
 	}
 	go func() {
 		errW := sp.cmd.Wait()
+		// R6/B4: captura o snapshot final de bytesNaoLidos ANTES de fechar o slave e fecha o
+		// slave imediatamente para o leitor de ptyMaster drenar a saída e receber EOF/EIO.
+		sp.snapshotFimECloseSlave()
 		sp.mu.Lock()
 		sp.encerrad = true
 		sp.errFim = errW
 		sp.mu.Unlock()
 	}()
 	return sp, nil
+}
+
+// snapshotFimECloseSlave registra a fila de entrada no instante do término do filho e fecha o
+// slave do PTY (idempotente), liberando EOF/EIO no master sem depender de Fechar() (B4 R6).
+func (s *SinkProcesso) snapshotFimECloseSlave() {
+	s.descMu.Lock()
+	defer s.descMu.Unlock()
+	if !s.bytesFimOK {
+		switch {
+		case s.usaPTY:
+			if s.ptySlave == nil {
+				s.bytesFimErr = errors.New("slave PTY indisponível no término do processo filho")
+			} else {
+				s.bytesFim, s.bytesFimErr = bytesNaoLidosFD(s.ptySlave.Fd())
+			}
+		case s.stdinFile != nil:
+			s.bytesFim, s.bytesFimErr = bytesNaoLidosFD(s.stdinFile.Fd())
+		default:
+			s.bytesFimErr = errors.New("entrada do processo filho não inspecionável no término")
+		}
+		s.bytesFimOK = true
+	}
+	if s.usaPTY {
+		s.fecharSlaveMu.Do(func() {
+			if s.ptySlave != nil {
+				_ = s.ptySlave.Close()
+			}
+		})
+	}
 }
 
 func (s *SinkProcesso) sinalizarSaida() {
@@ -285,6 +321,9 @@ func (s *SinkProcesso) encerrarEpoca() {
 func (s *SinkProcesso) bytesNaoLidos() (int, error) {
 	s.descMu.Lock()
 	defer s.descMu.Unlock()
+	if s.bytesFimOK {
+		return s.bytesFim, s.bytesFimErr
+	}
 	if s.usaPTY {
 		if s.ptySlave == nil {
 			return 0, errors.New("slave PTY indisponível para inspeção da entrada")
@@ -642,7 +681,6 @@ func (s *SinkProcesso) EntregarAoAgente(ctx context.Context, chaveOperacao, inst
 		return s.provaDireta(linhaEnviada)
 	}
 
-	var encerradoEm time.Time
 	for {
 		if prova := conferirProva(); prova != "" {
 			return s.evidencia(instanciaID, chaveOperacao, prova), nil
@@ -659,16 +697,9 @@ func (s *SinkProcesso) EntregarAoAgente(ctx context.Context, chaveOperacao, inst
 			eof := s.saidaEOF
 			s.outMu.Unlock()
 			if eof {
-				if prova := conferirProva(); prova != "" {
-					return s.evidencia(instanciaID, chaveOperacao, prova), nil
-				}
-				return "", fmt.Errorf("%w: processo filho encerrou sem prova atribuível para %s", ErrEntregaIncerta, chaveOperacao)
-			}
-			// O slave do PTY permanece aberto para inspeção (FIONREAD); após o filho encerrar,
-			// dá uma janela curta para drenar a saída final e concluir sem esperar o timeout.
-			if encerradoEm.IsZero() {
-				encerradoEm = time.Now()
-			} else if time.Since(encerradoEm) >= 50*time.Millisecond {
+				// R6/B4: ptySlave já foi fechado no término do filho; avalia a prova final
+				// (inclusive observador hc com snapshot final de FIONREAD) e conclui sem
+				// esperar o restante do timeoutAck.
 				if prova := conferirProva(); prova != "" {
 					return s.evidencia(instanciaID, chaveOperacao, prova), nil
 				}
@@ -691,11 +722,13 @@ func (s *SinkProcesso) Fechar() error {
 	if s.usaPTY && s.ptyMaster != nil {
 		s.descMu.Lock()
 		defer s.descMu.Unlock()
-		var err error
-		s.fecharPTYMu.Do(func() {
+		s.fecharSlaveMu.Do(func() {
 			if s.ptySlave != nil {
 				_ = s.ptySlave.Close()
 			}
+		})
+		var err error
+		s.fecharMasterMu.Do(func() {
 			err = s.ptyMaster.Close()
 		})
 		return err

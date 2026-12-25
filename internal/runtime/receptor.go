@@ -79,6 +79,7 @@ type Receptor struct {
 	recibos map[string]EstadoRecibo
 	ln      net.Listener
 	done    chan struct{}
+	connsWG sync.WaitGroup
 }
 
 // GerarInstanciaID cria um identificador aleatório opaco para o receptor da instância.
@@ -129,13 +130,15 @@ func (r *Receptor) Iniciar() error {
 	return nil
 }
 
-// Fechar encerra o listener do receptor e remove o arquivo de socket (preservando o log de recibos).
+// Fechar encerra o listener do receptor, aguarda as conexões ativas concluírem recibo e resposta
+// JSON e só então remove o arquivo de socket (preservando o log de recibos) (B4 R6).
 func (r *Receptor) Fechar() error {
 	if r.ln == nil {
 		return nil
 	}
 	err := r.ln.Close()
 	<-r.done
+	r.connsWG.Wait()
 	_ = os.Remove(r.SocketPath)
 	return err
 }
@@ -147,7 +150,11 @@ func (r *Receptor) servir() {
 		if err != nil {
 			return
 		}
-		go r.tratarConexao(conn)
+		r.connsWG.Add(1)
+		go func(c net.Conn) {
+			defer r.connsWG.Done()
+			r.tratarConexao(c)
+		}(conn)
 	}
 }
 

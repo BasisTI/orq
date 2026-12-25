@@ -61,7 +61,6 @@ func (a *App) runtimeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer sink.Fechar()
 			rcp := &runtime.Receptor{
 				InstanciaID:        instanciaID,
 				VinculoInstanciaID: vinculoID,
@@ -70,21 +69,24 @@ func (a *App) runtimeCmd() *cobra.Command {
 				Sink:               sink,
 			}
 			if err := rcp.Iniciar(); err != nil {
+				_ = sink.Fechar()
 				return err
 			}
-			defer rcp.Fechar()
 			fmt.Fprintf(a.Err, "orq runtime receptor ativo: instancia=%s socket=%s pid_filho=%d\n", instanciaID, rcp.SocketPath, sink.PID())
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			done := make(chan error, 1)
 			go func() { done <- sink.Aguardar() }()
+			var errSaida error
 			select {
 			case <-ctx.Done():
-				return nil
-			case err := <-done:
-				return err
+			case errSaida = <-done:
 			}
+			// B4 R6: conclui conexões/recibos/respostas JSON em voo antes de encerrar o sink/CLI.
+			_ = rcp.Fechar()
+			_ = sink.Fechar()
+			return errSaida
 		},
 	}
 	receptorCmd.Flags().StringVar(&instanciaID, "instancia", "", "identificador único da instância do receptor (padrão: gerado)")
