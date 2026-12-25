@@ -2474,6 +2474,24 @@ func (s *Store) IniciarTransicao(ctx context.Context, coord *Coordenador, ref re
 				}
 			}
 		}
+		// B6 (R5): se o acompanhamento já registrou resultado vigente para esta tentativa
+		// (reserva/geração, versão, rodada, PR e SHA), a transição só pode aplicar exatamente
+		// esse relatório (mesmo hash, veredito e contagens); substituição do arquivo depois da
+		// observação não pode creditar um parecer diferente.
+		if s.ultima >= 32 && origem == "revisao" && p.RegistrarRevisao != nil {
+			resVig := p.RegistrarRevisao.ReservaID
+			if resVig == nil || *resVig <= 0 {
+				resVig = p.ReservaProdutoraID
+			}
+			gerVig := p.RegistrarRevisao.Geracao
+			if gerVig == nil || *gerVig <= 0 {
+				gerVig = p.ReservaProdutoraGeracao
+			}
+			if errRV := validarRelatorioVigenteTentativaTx(ctx, tx, alvo.ondaID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, p.VersaoEntrega,
+				prURL, sha, p.RelatorioHash, p.RegistrarRevisao.Resultado, resVig, gerVig, p.RegistrarRevisao.Achados); errRV != nil {
+				return errRV
+			}
+		}
 		chave := strings.TrimSpace(p.ChaveIdempotente)
 		if chave == "" {
 			chave = ChaveTransicaoExecucao(alvo.ondaID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, origem, prURL, sha, p.VersaoEntrega)

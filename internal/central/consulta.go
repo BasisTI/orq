@@ -31,7 +31,10 @@ func (c conexao) ExecContext(ctx context.Context, q string, args ...any) (sql.Re
 }
 
 // tx é uma transação do Store.
-type tx struct{ conexao }
+type tx struct {
+	conexao
+	acordarAcomp bool
+}
 
 // posicional troca cada ? fora de literal entre aspas simples e de comentário de linha pelo
 // parâmetro numerado do Postgres. Sem ?, o texto volta como veio (é o caso das migrations).

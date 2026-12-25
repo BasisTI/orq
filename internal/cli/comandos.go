@@ -440,7 +440,7 @@ diário.`,
 	adicionar.Flags().StringVar(&projetoAdd, "projeto", "", "slug do projeto Taiga das US sem projeto (padrão: o do coordenador)")
 	adicionar.Flags().StringVar(&apos, "apos", "", "põe as US logo depois desta, que já está na onda (padrão: no fim)")
 
-	cmd.AddCommand(criar, adicionar, ver, list, proxima, a.ondaContextoCmd(), encerrar)
+	cmd.AddCommand(criar, adicionar, ver, list, proxima, a.ondaContextoCmd(), a.ondaAcompanharCmd(), encerrar)
 	return cmd
 }
 
@@ -608,7 +608,7 @@ func (a *App) usCmd() *cobra.Command {
 		},
 	}
 	espera.Flags().BoolVar(&limpar, "limpar", false, "remove o motivo da espera")
-	cmd.AddCommand(espera, a.usContextoCmd(), a.usRevisaoCmd(), a.usEventoCmd(), a.usRetomadaCmd(), a.usAchadoCmd(), a.usPRAprovarCmd(), a.usClasseDecisaoCmd(), a.usClasseRedesenhoCmd(), a.usClasseEscalarCmd(), a.usClasseAuditarLegadaCmd(), a.usClasseReconciliarCmd(), a.usRecorrenciaCmd())
+	cmd.AddCommand(espera, a.usContextoCmd(), a.usAcompanharCmd(), a.usRevisaoCmd(), a.usEventoCmd(), a.usRetomadaCmd(), a.usAchadoCmd(), a.usPRAprovarCmd(), a.usClasseDecisaoCmd(), a.usClasseRedesenhoCmd(), a.usClasseEscalarCmd(), a.usClasseAuditarLegadaCmd(), a.usClasseReconciliarCmd(), a.usRecorrenciaCmd())
 	return cmd
 }
 

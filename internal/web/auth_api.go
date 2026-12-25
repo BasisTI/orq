@@ -164,32 +164,36 @@ func (s *Servidor) autenticarAPI(w http.ResponseWriter, r *http.Request, next ht
 
 	// Um orq fora da janela da API precisa saber disso antes de saber que falta credencial: é o
 	// que leva o daemon antigo a sair pedindo o upgrade.
-	if strings.HasPrefix(r.URL.Path, api.RotaRPC) || r.URL.Path == api.RotaAcoes {
+	if strings.HasPrefix(r.URL.Path, api.RotaRPC) || r.URL.Path == api.RotaAcoes || r.URL.Path == api.RotaAcompanhamento {
 		if v, sit, fora := api.DiagnosticoRecusa(r); fora {
 			s.registrarRecusaAPI(r, v, sit)
 		}
 		if !api.ConferirVersao(w, r) {
 			return
 		}
-		// Validação de disponibilidade do método antes de qualquer escrita da autenticação
-		// (ultimo_uso de token de máquina ou GarantirUsuario), preservando a identificação via
-		// autenticação somente leitura.
-		if metodo, ok := strings.CutPrefix(r.URL.Path, api.RotaRPC); ok {
-			if versaoCliente, okVer := api.VersaoNegociada(r); okVer {
-				if errVer := api.ConferirMetodoNaVersao(versaoCliente, metodo); errVer != nil {
-					_, tem, err := s.autenticarBearerSomenteLeitura(r)
-					if !tem {
-						w.Header().Set("WWW-Authenticate", "Bearer")
-						api.EscreverErro(w, http.StatusUnauthorized, semCredencial("pedido sem credencial"))
-						return
-					}
-					if err != nil {
-						s.falhaAutenticacao(w, r, err)
-						return
-					}
-					api.EscreverErro(w, http.StatusConflict, errVer)
+		// Validação de disponibilidade do método ou rota dedicada antes de qualquer escrita da
+		// autenticação (ultimo_uso de token de máquina ou GarantirUsuario), preservando a
+		// identificação via autenticação somente leitura.
+		if versaoCliente, okVer := api.VersaoNegociada(r); okVer {
+			var errVer *output.Error
+			if metodo, ok := strings.CutPrefix(r.URL.Path, api.RotaRPC); ok {
+				errVer = api.ConferirMetodoNaVersao(versaoCliente, metodo)
+			} else {
+				errVer = api.ConferirRotaNaVersao(versaoCliente, r.URL.Path)
+			}
+			if errVer != nil {
+				_, tem, err := s.autenticarBearerSomenteLeitura(r)
+				if !tem {
+					w.Header().Set("WWW-Authenticate", "Bearer")
+					api.EscreverErro(w, http.StatusUnauthorized, semCredencial("pedido sem credencial"))
 					return
 				}
+				if err != nil {
+					s.falhaAutenticacao(w, r, err)
+					return
+				}
+				api.EscreverErro(w, http.StatusConflict, errVer)
+				return
 			}
 		}
 	}

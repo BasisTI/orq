@@ -445,3 +445,32 @@ func (c *Cliente) chamar(ctx context.Context, metodo string, destinos []any, arg
 	}
 	return nil
 }
+
+// PedidoAcompanhamentoHTTP é o corpo de POST /api/v1/acompanhamento/eventos.
+type PedidoAcompanhamentoHTTP struct {
+	Coord    *central.Coordenador                 `json:"coord,omitempty"`
+	Pedido   central.PedidoConsultaAcompanhamento `json:"pedido"`
+	EsperaMS int64                                `json:"espera_ms,omitempty"`
+}
+
+// EsperarAcompanhamento abre uma espera longa (limitada a EsperaMaxima) na rota dedicada de
+// acompanhamento orientado a eventos (API v19+).
+func (c *Cliente) EsperarAcompanhamento(ctx context.Context, coord *central.Coordenador, req central.PedidoConsultaAcompanhamento, espera time.Duration) (central.RespostaAcompanhamento, error) {
+	if espera <= 0 || espera > EsperaMaxima {
+		espera = EsperaMaxima
+	}
+	prazo := espera + c.prazo
+	dados, err := c.enviar(ctx, RotaAcompanhamento, PedidoAcompanhamentoHTTP{
+		Coord:    coord,
+		Pedido:   req,
+		EsperaMS: espera.Milliseconds(),
+	}, false, prazo)
+	if err != nil {
+		return central.RespostaAcompanhamento{}, err
+	}
+	var out central.RespostaAcompanhamento
+	if err := json.Unmarshal(dados, &out); err != nil {
+		return central.RespostaAcompanhamento{}, c.semResposta(fmt.Errorf("resposta de acompanhamento que não se entende: %v", err), false)
+	}
+	return out, nil
+}

@@ -144,7 +144,7 @@ func (s *Store) panesEsperados(ctx context.Context, q querier, coord string) ([]
 		}
 		filtro, extra = filtro+daqui, append(extra, a...)
 		cols := `id, nome, titulo, runtime, canal_runtime, core_id, vinculo_instancia_id`
-		if s.ultima < 32 {
+		if s.ultima < 33 {
 			cols = `id, nome, titulo, 'herdr', '', '', NULL::BIGINT`
 		}
 		err = q.QueryRowContext(ctx, `SELECT `+cols+` FROM onda WHERE coordenador = ? AND encerrada_em IS NULL`+filtro+` ORDER BY id DESC LIMIT 1`, append([]any{c.Nome}, extra...)...).Scan(&id, &nome, &titulo, &rt, &canal, &coreID, &vinculoID)
@@ -313,7 +313,7 @@ func (s *Store) CriarOnda(ctx context.Context, coord Coordenador, n NovaOnda) (O
 		canalOnda := coordAtual.CanalRuntime
 		coreOnda := coordAtual.CoreID
 		vinculoOnda := coordAtual.VinculoInstanciaID
-		if s.ultima < 32 {
+		if s.ultima < 33 {
 			if err := tx.QueryRowContext(ctx, `INSERT INTO onda (coordenador, titulo, nome, autorizacao_ate, ordem, modelo, esforco, criada_em, dono_id, maquina_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
 				coord.Nome, titulo, nulo(nome), ate, ordem, modelo, esforco, agora, nulo(quem.ID), nuloInt(maquina)).Scan(&id); err != nil {
 				return err
@@ -930,7 +930,7 @@ func (s *Store) carregarOndas(ctx context.Context, q querier, clause string, arg
 		return nil, err
 	}
 	colsOnda := `o.runtime, o.canal_runtime, o.core_id, o.vinculo_instancia_id`
-	if s.ultima < 32 {
+	if s.ultima < 33 {
 		colsOnda = `'herdr', '', '', NULL::BIGINT`
 	}
 	rows, err := q.QueryContext(ctx, `SELECT o.id, o.coordenador, o.titulo, o.nome, o.autorizacao_ate, o.ordem,

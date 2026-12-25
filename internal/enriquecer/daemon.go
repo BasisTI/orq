@@ -51,6 +51,9 @@ type Daemon struct {
 	// fluxo único por (forja, projeto, MR, SHA, pipeline), emite sinais antecipados sem repetir
 	// após reinício e registra métricas de CI. Falha vai para o log.
 	ObservadorCI interface{ Ciclo(context.Context) error }
+	// Acompanhamento, se não nulo, roda a cada Tick: observa workers locais passivamente e
+	// registra eventos/estados/métricas de acompanhamento (US #149). Falha vai para o log.
+	Acompanhamento interface{ Ciclo(context.Context) error }
 	// Canal, se não nulo, é a conexão que o daemon mantém aberta com o servidor: quando chega uma
 	// ação, o ciclo dela roda na hora, sem esperar o tempo.
 	Canal Canal
@@ -133,6 +136,13 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 		go func() {
 			defer wg.Done()
 			d.specs(ctx, "ci", d.ObservadorCI)
+		}()
+	}
+	if d.Acompanhamento != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.acompanhamento(ctx, tick)
 		}()
 	}
 	if d.Canal != nil {
@@ -445,6 +455,25 @@ func (d *Daemon) assinatura(ctx context.Context, panes <-chan []string, sinaliza
 			return
 		case atual = <-panes:
 		case <-time.After(espera):
+		}
+	}
+}
+
+func (d *Daemon) acompanhamento(ctx context.Context, tick time.Duration) {
+	t := time.NewTicker(tick)
+	defer t.Stop()
+	for {
+		if !d.suspenso() {
+			if err := d.Acompanhamento.Ciclo(ctx); err != nil && ctx.Err() == nil {
+				d.logf("acompanhamento", "acompanhamento: %v", err)
+			} else if err == nil {
+				d.logf("acompanhamento", "")
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
 		}
 	}
 }

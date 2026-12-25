@@ -354,13 +354,14 @@ func (s *Store) ResponderItensPendencia(ctx context.Context, coord *Coordenador,
 		if pendentesAviso == 0 {
 			avisada = agora
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE pendencia
+		var novaVersaoPai int
+		if err := tx.QueryRowContext(ctx, `UPDATE pendencia
 			SET respondida_em = COALESCE(?, respondida_em), respondida_por = ?, avisada_em = ?, aviso_falhou_em = NULL, resposta_versao = resposta_versao + 1
-			WHERE projeto = ? AND ref = ? AND numero = ?`,
-			respondidaEmPai, porEfetivo, avisada, alvo.Projeto, alvo.Ref, p.Numero); err != nil {
+			WHERE projeto = ? AND ref = ? AND numero = ? RETURNING resposta_versao`,
+			respondidaEmPai, porEfetivo, avisada, alvo.Projeto, alvo.Ref, p.Numero).Scan(&novaVersaoPai); err != nil {
 			return err
 		}
-		return s.registrar(ctx, tx, evento{
+		if err := s.registrar(ctx, tx, evento{
 			coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref,
 			tipo: "pend.itens_responder",
 			detalhe: map[string]any{
@@ -369,7 +370,18 @@ func (s *Store) ResponderItensPendencia(ctx context.Context, coord *Coordenador,
 				"itens":     alteradosLog,
 				"faltantes": faltantes,
 			},
-		})
+		}); err != nil {
+			return err
+		}
+		itensVer := map[string]int{}
+		for _, ent := range alteradosLog {
+			cod, _ := ent["item"].(string)
+			ver, _ := ent["versao"].(int)
+			if cod != "" && ver > 0 {
+				itensVer[cod] = ver
+			}
+		}
+		return s.emitirPendenciaRespondidaTx(ctx, tx, alvo.ondaID, alvo.Projeto, alvo.Ref, cicloDaUSTx(ctx, tx, alvo.Projeto, alvo.Ref), p.Numero, true, novaVersaoPai, itensVer, porEfetivo)
 	})
 	if err != nil {
 		return Pendencia{}, err

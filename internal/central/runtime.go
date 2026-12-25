@@ -17,7 +17,7 @@ const (
 
 // VersaoAPIDesktop é a menor versão de API que conhece o domínio de sessão e o
 // vínculo imutável de instância do Herdr Desktop (US #159).
-const VersaoAPIDesktop = 19
+const VersaoAPIDesktop = 20
 
 // VinculoInstancia é uma versão imutável do vínculo do coordenador no momento do registro.
 // Toda onda criada fixa VinculoInstanciaID, e todas as reservas posteriores (despacho,

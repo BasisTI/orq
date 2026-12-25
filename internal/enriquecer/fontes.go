@@ -157,7 +157,7 @@ func (f Ferramentas) ConsultarMR(ctx context.Context, rawURL string) (central.Va
 			situacaoErro = comoFalha(errSit).cache()
 		}
 	}
-	return central.ValorMR{Estado: d.Estado, WebURL: d.WebURL, Pipeline: d.Pipeline, Aprovacao: d.Aprovacao, SituacaoErro: situacaoErro}, nil
+	return central.ValorMR{Estado: d.Estado, WebURL: d.WebURL, SHA: d.Head, Pipeline: d.Pipeline, Aprovacao: d.Aprovacao, SituacaoErro: situacaoErro}, nil
 }
 
 // situacaoGitHub lê o pipeline (statusCheckRollup) e a aprovação (reviewDecision) do PR.

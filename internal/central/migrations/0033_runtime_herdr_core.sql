@@ -5,7 +5,7 @@
 -- criem ondas sem vinculo_instancia_id ou colidam na unicidade legada de pane_id.
 --
 -- orq:leitor-minimo 17
--- orq:escritor-minimo 32
+-- orq:escritor-minimo 33
 
 -- Versões imutáveis do vínculo de instância do coordenador (A1 / R2 #1).
 -- Cada renovação do cadastro do coordenador cria uma nova linha; ondas abertas
