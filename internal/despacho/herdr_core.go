@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/runtime"
@@ -337,6 +338,22 @@ func (e *ExecHerdrCore) StartAgente(ctx context.Context, kind, nome, _ string, a
 		}
 		if fp := term.FingerprintJSON(); fp != "" {
 			e.Vinculo.InstanciaFingerprint = fp
+		}
+	}
+	// No fluxo real o wrapper `orq runtime receptor` sobe em paralelo ao retorno de
+	// terminal.run; aguarda brevemente o socket exclusivo existir para que o envio no mesmo
+	// ExecutarDespacho alcance o receptor real da tentativa (B3 R4).
+	if instReceptor != "" && e.Core != nil && strings.TrimSpace(e.Core.DirEstado) != "" {
+		sock := runtime.CaminhoSocketReceptor(e.Core.DirEstado, instReceptor)
+		limite := time.Now().Add(3 * time.Second)
+		for {
+			if st, errS := os.Stat(sock); errS == nil && st.Mode()&os.ModeSocket != 0 {
+				break
+			}
+			if ctx.Err() != nil || time.Now().After(limite) {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
 		}
 	}
 	cpTerm := term
