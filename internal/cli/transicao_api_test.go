@@ -43,6 +43,7 @@ var (
 	orqTestBinV16         = os.Getenv("ORQ_TEST_BIN_V16")
 	orqTestBinV17         = os.Getenv("ORQ_TEST_BIN_V17")
 	orqTestBinV18         = os.Getenv("ORQ_TEST_BIN_V18")
+	orqTestBinV19         = os.Getenv("ORQ_TEST_BIN_V19")
 	orqTestExigirBinarios = os.Getenv("ORQ_TEST_EXIGIR_BINARIOS")
 )
 
@@ -663,8 +664,9 @@ func TestMatrizBinariosReaisPublicados(t *testing.T) {
 		{"ORQ_TEST_BIN_V14", orqTestBinV14, 14, false},
 		{"ORQ_TEST_BIN_V15", orqTestBinV15, 15, false},
 		{"ORQ_TEST_BIN_V16", orqTestBinV16, 16, false},
-		{"ORQ_TEST_BIN_V17", orqTestBinV17, 17, true},
+		{"ORQ_TEST_BIN_V17", orqTestBinV17, 17, false},
 		{"ORQ_TEST_BIN_V18", orqTestBinV18, 18, true},
+		{"ORQ_TEST_BIN_V19", orqTestBinV19, 19, true},
 	}
 	var ativos []struct {
 		caminho string
@@ -1232,11 +1234,12 @@ func TestCLIV17AvisoAPISemCorromperJSONStdout(t *testing.T) {
 	ctx := context.Background()
 	for _, caso := range []struct {
 		nome     string
-		binSrv   string // vazio = servidor in-process atual (v19)
+		binCLI   string
+		binSrv   string // vazio = servidor in-process atual (v20)
 		espAviso string
 	}{
-		{nome: "cli_v17_contra_srv_v18", binSrv: binV18, espAviso: "fala a v18"},
-		{nome: "cli_v17_contra_srv_v19", binSrv: "", espAviso: "fala a v19"},
+		{nome: "cli_v17_contra_srv_v18", binCLI: binV17, binSrv: binV18, espAviso: "fala a v18"},
+		{nome: "cli_v18_contra_srv_v20", binCLI: binV18, binSrv: "", espAviso: "fala a v20"},
 	} {
 		t.Run(caso.nome, func(t *testing.T) {
 			banco := pgteste.Novo(t)
@@ -1279,7 +1282,7 @@ func TestCLIV17AvisoAPISemCorromperJSONStdout(t *testing.T) {
 			}
 
 			stateDir := t.TempDir()
-			cmd := exec.Command(binV17, "--output", "json", "onda", "list")
+			cmd := exec.Command(caso.binCLI, "--output", "json", "onda", "list")
 			cmd.Env = append(os.Environ(),
 				api.VarServidor+"="+baseURL,
 				"ORQ_TOKEN_MAQUINA="+token,
