@@ -122,3 +122,80 @@ func TestRecursosGravarAprovadoSemRepoAvisa(t *testing.T) {
 		t.Fatalf("avisos = %v", g.Avisos)
 	}
 }
+
+func TestRecursosGravarWorktreeRevisao(t *testing.T) {
+	env := ambiente(t)
+	env["ORQ_TRABALHO_DIR"] = filepath.Join(t.TempDir(), "trabalho")
+	env["ORQ_TMP_DIR"] = filepath.Join(t.TempDir(), "tmp")
+	env["HOME"] = t.TempDir()
+	ok(t, env, "coord", "registrar", "c", "--projeto", "orq")
+	ok(t, env, "onda", "criar", "o", "--nome", "teste", "--us", "13", "--ate", "merge")
+
+	repo := t.TempDir()
+	wtDetached := filepath.Join(t.TempDir(), "wt-rev-detached")
+	wtRev := filepath.Join(t.TempDir(), "wt-rev-branch")
+
+	// Combinações inválidas saem com exit 2.
+	if r := rodar(t, env, "recursos", "gravar", "13", "--repo", repo, "--worktree", wtDetached, "--worktree-revisao", wtRev, "--branch", "TG-13"); r.code != 2 {
+		t.Fatalf("--worktree e --worktree-revisao juntos: exit %d %s", r.code, r.err)
+	}
+	if r := rodar(t, env, "recursos", "gravar", "13", "--worktree-revisao", wtDetached); r.code != 2 {
+		t.Fatalf("--worktree-revisao sem --repo: exit %d %s", r.code, r.err)
+	}
+
+	// Detached (sem --branch).
+	var g RecursosGravados
+	if err := json.Unmarshal([]byte(ok(t, env, "recursos", "gravar", "13", "--repo", repo, "--worktree-revisao", wtDetached)), &g); err != nil {
+		t.Fatal(err)
+	}
+	if len(g.Recursos.Repos) != 1 || g.Recursos.Repos[0].Papel != limpeza.PapelRevisao || g.Recursos.Repos[0].Branch != "" || g.Recursos.Repos[0].Worktree != wtDetached {
+		t.Fatalf("detached = %+v", g.Recursos.Repos)
+	}
+
+	// Branch local -rev.
+	if err := json.Unmarshal([]byte(ok(t, env, "recursos", "gravar", "13", "--repo", repo, "--worktree-revisao", wtRev, "--branch", "TG-13-rev")), &g); err != nil {
+		t.Fatal(err)
+	}
+	if len(g.Recursos.Repos) != 2 || g.Recursos.Repos[1].Papel != limpeza.PapelRevisao || g.Recursos.Repos[1].Branch != "TG-13-rev" {
+		t.Fatalf("branch -rev = %+v", g.Recursos.Repos)
+	}
+
+	// Saída em texto exibe (detached) e (revisão).
+	txt := ok(t, env, "recursos", "ver", "13", "--output", "text")
+	if !strings.Contains(txt, "(detached)") || !strings.Contains(txt, "(revisão)") || !strings.Contains(txt, "TG-13-rev") {
+		t.Fatalf("texto = %s", txt)
+	}
+}
+
+// R90-21: a CLI recusa segmento ".." e symlinks no caminho bruto antes de normalizar.
+func TestRecursosGravarRecusaTraversalESymlinkBruto(t *testing.T) {
+	env := ambiente(t)
+	env["ORQ_TRABALHO_DIR"] = filepath.Join(t.TempDir(), "trabalho")
+	env["ORQ_TMP_DIR"] = filepath.Join(t.TempDir(), "tmp")
+	env["HOME"] = t.TempDir()
+	ok(t, env, "coord", "registrar", "c", "--projeto", "orq")
+	ok(t, env, "onda", "criar", "o", "--nome", "teste", "--us", "13", "--ate", "merge")
+
+	base := t.TempDir()
+	repo := filepath.Join(base, "repo")
+	dest := filepath.Join(base, "dest", "sub")
+	link := filepath.Join(base, "link")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dest, link); err != nil {
+		t.Fatal(err)
+	}
+	if r := rodar(t, env, "recursos", "gravar", "13", "--repo", repo, "--worktree-revisao", link+"/../wt"); r.code != 2 {
+		t.Fatalf("--worktree-revisao com .. deveria falhar com exit 2: %d %s", r.code, r.err)
+	}
+	if r := rodar(t, env, "recursos", "gravar", "13", "--repo", repo, "--worktree", link+"/../wt", "--branch", "TG-13"); r.code != 2 {
+		t.Fatalf("--worktree com .. deveria falhar com exit 2: %d %s", r.code, r.err)
+	}
+	if r := rodar(t, env, "recursos", "gravar", "13", "--repo", repo, "--worktree-revisao", link); r.code != 2 {
+		t.Fatalf("--worktree-revisao symlink direto deveria falhar com exit 2: %d %s", r.code, r.err)
+	}
+}

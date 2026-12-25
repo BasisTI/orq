@@ -1776,3 +1776,1225 @@ func TestAgenteVoltaDuranteConsultaAoTaigaPreserva(t *testing.T) {
 		t.Fatalf("fechou pane com agente trabalhando: %v", got)
 	}
 }
+
+// compararDryRunComExecucao confere a paridade entre --dry-run e a execução real: mesmos tipos,
+// alvos e motivos, com Remover virando Removido e Ausente/Preservado inalterados.
+func compararDryRunComExecucao(t *testing.T, dry, exec Resultado) {
+	t.Helper()
+	if len(dry.Itens) != len(exec.Itens) {
+		t.Fatalf("quantidade de itens divergiu: dry=%d (%s) exec=%d (%s)", len(dry.Itens), estados(dry), len(exec.Itens), estados(exec))
+	}
+	for i := range dry.Itens {
+		d, e := dry.Itens[i], exec.Itens[i]
+		if d.Tipo != e.Tipo || d.Alvo != e.Alvo {
+			t.Fatalf("item %d divergiu: dry=%+v exec=%+v", i, d, e)
+		}
+		esperado := d.Estado
+		if esperado == Remover {
+			esperado = Removido
+		}
+		if e.Estado != esperado || d.Motivo != e.Motivo {
+			t.Fatalf("item %d (%s %s): dry=(%s, %q) exec=(%s, %q)", i, d.Tipo, d.Alvo, d.Estado, d.Motivo, e.Estado, e.Motivo)
+		}
+	}
+}
+
+// R90-01 e R90-07: worktree registrado (inclusive com diretórios pais apagados) e branches local
+// e remota já removidos saem como ausente mesmo sem MR com aquela branch de origem, e a pasta de
+// trabalho sai normalmente.
+func TestWorktreeEBranchesAusentesSemMRRemovemPastaTrabalho(t *testing.T) {
+	c := novo(t)
+	c.mergeNaMain(false, false)
+	// Cria worktree em subpasta de revisão na branch TG-13-rev e depois remove tudo (como na TG-374).
+	revWT := filepath.Join(c.trabalho(), "revisao", "r1", "wt")
+	git(t, c.repo, "worktree", "add", "-q", "-b", "TG-13-rev", revWT, c.tip)
+	rec := &Recursos{
+		Repos: []Repo{
+			{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+			{Repo: c.repo, Worktree: revWT, Branch: "TG-13-rev"},
+		},
+		Panes:     []string{"tg-13_executor"},
+		Aprovados: map[string]string{c.url: c.tip},
+	}
+	if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+		t.Fatal(err)
+	}
+	git(t, c.repo, "worktree", "remove", revWT)
+	if err := os.RemoveAll(filepath.Join(c.trabalho(), "revisao")); err != nil {
+		t.Fatal(err)
+	}
+	git(t, c.repo, "branch", "-D", "TG-13-rev")
+	// Remove também o worktree principal e suas branches para testar pasta removida quando só resta ausente.
+	git(t, c.repo, "worktree", "remove", c.wt)
+	git(t, c.repo, "branch", "-D", "TG-13")
+	git(t, c.repo, "push", "-q", "origin", "--delete", "TG-13")
+	c.herdr(map[string]string{})
+
+	dry := c.limpar(true)
+	if !existe(c.trabalho()) {
+		t.Fatal("dry-run removeu a pasta de trabalho")
+	}
+	exec := c.limpar(false)
+	compararDryRunComExecucao(t, dry, exec)
+
+	if !exec.Completa || !exec.Agiu {
+		t.Fatalf("esperava completa=true agiu=true, got %+v (%s)", exec, estados(exec))
+	}
+	if existe(c.trabalho()) {
+		t.Fatal("pasta de trabalho deveria ter sido removida")
+	}
+	for _, tipo := range []string{"worktree", "branch_local", "branch_remota"} {
+		itens := c.estadoDe(exec, tipo)
+		if len(itens) != 2 {
+			t.Fatalf("%s: esperava 2 itens, got %+v", tipo, itens)
+		}
+		for _, it := range itens {
+			if it.Estado != Ausente {
+				t.Errorf("%s %s: esperava ausente, got %s (%s)", tipo, it.Alvo, it.Estado, it.Motivo)
+			}
+		}
+	}
+	// Itens ausentes não geram evento no diário.
+	es, err := c.st.Diario(context.Background(), nil, central.FiltroDiario{US: &c.u, Limite: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range es {
+		if e.Tipo == "limpar.preservado" || e.Tipo == "limpar.falhou" {
+			t.Errorf("evento inesperado no diário: %+v", e)
+		}
+	}
+}
+
+// R90-02 e R90-07: worktree já ausente sai ausente, mas branch local ainda existente sem MR
+// continua preservada e segura a pasta de trabalho.
+func TestWorktreeAusenteMasBranchLocalSemMRPreserva(t *testing.T) {
+	c := novo(t)
+	c.mergeNaMain(false, false)
+	revWT := filepath.Join(c.dir, "repos", "orq.TG-13-rev")
+	git(t, c.repo, "worktree", "add", "-q", "-b", "TG-13-rev", revWT, c.tip)
+	rec := &Recursos{
+		Repos:     []Repo{{Repo: c.repo, Worktree: revWT, Branch: "TG-13-rev"}},
+		Aprovados: map[string]string{c.url: c.tip},
+	}
+	if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+		t.Fatal(err)
+	}
+	git(t, c.repo, "worktree", "remove", revWT)
+	// Remove o worktree original TG-13 para não aparecer como worktree_nao_registrado.
+	git(t, c.repo, "worktree", "remove", c.wt)
+	c.herdr(map[string]string{})
+
+	dry := c.limpar(true)
+	exec := c.limpar(false)
+	compararDryRunComExecucao(t, dry, exec)
+
+	if exec.Completa || !existe(c.trabalho()) {
+		t.Fatalf("esperava incompleta e pasta preservada: %s", estados(exec))
+	}
+	if got := c.estadoDe(exec, "worktree"); len(got) != 1 || got[0].Estado != Ausente {
+		t.Fatalf("worktree = %+v", got)
+	}
+	if got := c.estadoDe(exec, "branch_local"); len(got) != 1 || got[0].Estado != Preservado || !strings.Contains(got[0].Motivo, "nenhuma MR mesclada") {
+		t.Fatalf("branch_local = %+v", got)
+	}
+	if got := c.estadoDe(exec, "branch_remota"); len(got) != 1 || got[0].Estado != Ausente {
+		t.Fatalf("branch_remota = %+v", got)
+	}
+	if got := c.estadoDe(exec, "pasta_trabalho"); len(got) != 1 || got[0].Estado != Preservado {
+		t.Fatalf("pasta_trabalho = %+v", got)
+	}
+}
+
+// R90-03: worktree prunable (pasta apagada mas ainda no git worktree list) e worktree existente
+// com árvore suja continuam preservados.
+func TestWorktreePrunableEExistenteInvalidoContinuamPreservados(t *testing.T) {
+	t.Run("prunable", func(t *testing.T) {
+		c := novo(t)
+		c.mergeNaMain(false, false)
+		c.herdr(map[string]string{})
+		if err := os.RemoveAll(c.wt); err != nil {
+			t.Fatal(err)
+		}
+		r := c.limpar(false)
+		if r.Completa || !existe(c.trabalho()) {
+			t.Fatalf("esperava preservado: %s", estados(r))
+		}
+		if got := c.estadoDe(r, "worktree"); len(got) != 1 || got[0].Estado != Preservado || !strings.Contains(got[0].Motivo, "git worktree prune") {
+			t.Fatalf("worktree = %+v", got)
+		}
+	})
+	t.Run("arvore_suja", func(t *testing.T) {
+		c := novo(t)
+		c.mergeNaMain(false, false)
+		c.herdr(map[string]string{})
+		escrever(t, filepath.Join(c.wt, "nao-commitado.txt"), "sujo\n")
+		r := c.limpar(false)
+		if r.Completa || !existe(c.wt) || !existe(c.trabalho()) {
+			t.Fatalf("esperava preservado: %s", estados(r))
+		}
+		if got := c.estadoDe(r, "worktree"); len(got) != 1 || got[0].Estado != Preservado || !strings.Contains(got[0].Motivo, "árvore suja") {
+			t.Fatalf("worktree = %+v", got)
+		}
+	})
+}
+
+// R90-04: repositório inacessível preserva tudo; falha de fetch preserva branch_remota mas
+// mantém worktree e branch_local já ausentes como ausente.
+func TestRepoInacessivelEFetchFalhaNaoInventamAusente(t *testing.T) {
+	t.Run("repo_inacessivel", func(t *testing.T) {
+		c := novo(t)
+		c.mergeNaMain(false, false)
+		c.herdr(map[string]string{})
+		rec := &Recursos{
+			Repos:     []Repo{{Repo: filepath.Join(c.dir, "nao-existe"), Worktree: c.wt, Branch: "TG-13"}},
+			Aprovados: map[string]string{c.url: c.tip},
+		}
+		if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+			t.Fatal(err)
+		}
+		r := c.limpar(false)
+		if r.Completa {
+			t.Fatalf("esperava incompleta: %s", estados(r))
+		}
+		for _, tipo := range []string{"worktree", "branch_local", "branch_remota"} {
+			if got := c.estadoDe(r, tipo); len(got) != 1 || got[0].Estado != Preservado || !strings.Contains(got[0].Motivo, "inacessível") {
+				t.Errorf("%s = %+v", tipo, got)
+			}
+		}
+	})
+	t.Run("fetch_falha_mantem_ausentes_locais", func(t *testing.T) {
+		c := novo(t)
+		c.mergeNaMain(false, false)
+		c.herdr(map[string]string{})
+		git(t, c.repo, "worktree", "remove", c.wt)
+		git(t, c.repo, "branch", "-D", "TG-13")
+		git(t, c.repo, "remote", "set-url", "origin", filepath.Join(c.dir, "remoto-sumiu.git"))
+		r := c.limpar(false)
+		if r.Completa || !existe(c.trabalho()) {
+			t.Fatalf("esperava incompleta: %s", estados(r))
+		}
+		if got := c.estadoDe(r, "worktree"); len(got) != 1 || got[0].Estado != Ausente {
+			t.Errorf("worktree = %+v", got)
+		}
+		if got := c.estadoDe(r, "branch_local"); len(got) != 1 || got[0].Estado != Ausente {
+			t.Errorf("branch_local = %+v", got)
+		}
+		if got := c.estadoDe(r, "branch_remota"); len(got) != 1 || got[0].Estado != Preservado || !strings.Contains(got[0].Motivo, "atualizar o remoto") {
+			t.Errorf("branch_remota = %+v", got)
+		}
+	})
+}
+
+// R90-05 e R90-07: worktree de revisão detached (papel="revisao", branch="").
+func TestWorktreeRevisaoDetached(t *testing.T) {
+	t.Run("head_mesclado_limpo", func(t *testing.T) {
+		c := novo(t)
+		c.mergeNaMain(false, false)
+		revWT := filepath.Join(c.trabalho(), "revisao", "r1", "wt")
+		git(t, c.repo, "worktree", "add", "-q", "--detach", revWT, c.tip)
+		rec := &Recursos{
+			Repos: []Repo{
+				{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+				{Repo: c.repo, Worktree: revWT, Papel: PapelRevisao},
+			},
+			Panes:     []string{"tg-13_executor"},
+			Aprovados: map[string]string{c.url: c.tip},
+		}
+		if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+			t.Fatal(err)
+		}
+		dry := c.limpar(true)
+		if !existe(revWT) || !existe(c.trabalho()) {
+			t.Fatal("dry-run removeu recursos")
+		}
+		exec := c.limpar(false)
+		compararDryRunComExecucao(t, dry, exec)
+		if !exec.Completa || existe(revWT) || existe(c.wt) || existe(c.trabalho()) {
+			t.Fatalf("esperava limpeza completa: %s", estados(exec))
+		}
+		if got := c.estadoDe(exec, "branch_local"); len(got) != 1 {
+			t.Fatalf("worktree detached não deve gerar branch_local: %+v", got)
+		}
+		if got := c.estadoDe(exec, "branch_remota"); len(got) != 1 {
+			t.Fatalf("worktree de revisão não deve gerar branch_remota: %+v", got)
+		}
+	})
+
+	t.Run("ancestral_do_head_mesclado", func(t *testing.T) {
+		c := novo(t)
+		commitR1 := c.tip
+		escrever(t, filepath.Join(c.wt, "c.txt"), "c\n")
+		git(t, c.wt, "add", ".")
+		git(t, c.wt, "commit", "-q", "-m", "r2")
+		git(t, c.wt, "push", "-q", "origin", "TG-13")
+		c.tip = git(t, c.wt, "rev-parse", "HEAD")
+		c.mr("closed", true, c.tip)
+		c.mergeNaMain(false, false)
+
+		revWT := filepath.Join(c.trabalho(), "revisao", "r1", "wt")
+		git(t, c.repo, "worktree", "add", "-q", "--detach", revWT, commitR1)
+		rec := &Recursos{
+			Repos: []Repo{
+				{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+				{Repo: c.repo, Worktree: revWT, Papel: PapelRevisao},
+			},
+			Aprovados: map[string]string{c.url: c.tip},
+		}
+		if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+			t.Fatal(err)
+		}
+		c.herdr(map[string]string{})
+		r := c.limpar(false)
+		if !r.Completa || existe(revWT) || existe(c.trabalho()) {
+			t.Fatalf("esperava remoção do worktree de revisão em commit ancestral: %s", estados(r))
+		}
+	})
+
+	t.Run("preservado_quando_branch_nomeada_sujo_ou_nao_integrado", func(t *testing.T) {
+		for _, caso := range []string{"branch_nomeada", "sujo", "nao_integrado"} {
+			t.Run(caso, func(t *testing.T) {
+				c := novo(t)
+				c.mergeNaMain(false, false)
+				revWT := filepath.Join(c.dir, "repos", "orq.rev-"+caso)
+				switch caso {
+				case "branch_nomeada":
+					git(t, c.repo, "worktree", "add", "-q", "-b", "outra-branch", revWT, c.tip)
+				case "sujo":
+					git(t, c.repo, "worktree", "add", "-q", "--detach", revWT, c.tip)
+					escrever(t, filepath.Join(revWT, "extra.txt"), "sujo\n")
+				case "nao_integrado":
+					git(t, c.repo, "worktree", "add", "-q", "--detach", revWT, c.tip)
+					escrever(t, filepath.Join(revWT, "novo.txt"), "nao integrado\n")
+					git(t, revWT, "add", ".")
+					git(t, revWT, "commit", "-q", "-m", "commit local")
+				}
+				rec := &Recursos{
+					Repos: []Repo{
+						{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+						{Repo: c.repo, Worktree: revWT, Papel: PapelRevisao},
+					},
+					Aprovados: map[string]string{c.url: c.tip},
+				}
+				if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+					t.Fatal(err)
+				}
+				c.herdr(map[string]string{})
+				r := c.limpar(false)
+				if r.Completa || !existe(revWT) || !existe(c.trabalho()) {
+					t.Fatalf("caso %s deveria preservar: %s", caso, estados(r))
+				}
+			})
+		}
+	})
+
+	t.Run("ja_ausente", func(t *testing.T) {
+		c := novo(t)
+		c.mergeNaMain(false, false)
+		revWT := filepath.Join(c.trabalho(), "revisao", "r1", "wt")
+		rec := &Recursos{
+			Repos: []Repo{
+				{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+				{Repo: c.repo, Worktree: revWT, Papel: PapelRevisao},
+			},
+			Aprovados: map[string]string{c.url: c.tip},
+		}
+		if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+			t.Fatal(err)
+		}
+		c.herdr(map[string]string{})
+		r := c.limpar(false)
+		if !r.Completa || existe(c.trabalho()) {
+			t.Fatalf("esperava completa: %s", estados(r))
+		}
+		wts := c.estadoDe(r, "worktree")
+		if len(wts) != 2 || wts[1].Estado != Ausente {
+			t.Fatalf("worktrees = %+v", wts)
+		}
+	})
+}
+
+// R90-06 e R90-07: worktree de revisão em branch local -rev (papel="revisao", branch="TG-13-rev").
+func TestWorktreeRevisaoBranchRev(t *testing.T) {
+	t.Run("limpo_e_integrado", func(t *testing.T) {
+		c := novo(t)
+		c.mergeNaMain(false, false)
+		revWT := filepath.Join(c.trabalho(), "revisao", "r1", "wt")
+		git(t, c.repo, "worktree", "add", "-q", "-b", "TG-13-rev", revWT, c.tip)
+		rec := &Recursos{
+			Repos: []Repo{
+				{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+				{Repo: c.repo, Worktree: revWT, Branch: "TG-13-rev", Papel: PapelRevisao},
+			},
+			Panes:     []string{"tg-13_executor"},
+			Aprovados: map[string]string{c.url: c.tip},
+		}
+		if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+			t.Fatal(err)
+		}
+		// Pane rodando dentro do worktree de revisão continua reconhecido por foraDoWorktree.
+		c.cwdPane = revWT
+		c.herdr(map[string]string{"wA:p2": "idle"})
+
+		dry := c.limpar(true)
+		exec := c.limpar(false)
+		compararDryRunComExecucao(t, dry, exec)
+
+		if !exec.Completa || existe(revWT) || existe(c.trabalho()) {
+			t.Fatalf("esperava limpeza completa: %s", estados(exec))
+		}
+		if got := c.estadoDe(exec, "worktree_nao_registrado"); len(got) != 0 {
+			t.Fatalf("não deveria reportar worktree_nao_registrado: %+v", got)
+		}
+		if got := c.estadoDe(exec, "branch_remota"); len(got) != 1 {
+			t.Fatalf("worktree de revisão não deve gerar branch_remota: %+v", got)
+		}
+		if out, err := exec.Itens[0], execCommandGit(c.repo, "rev-parse", "--verify", "-q", "refs/heads/TG-13-rev"); err == nil {
+			t.Fatalf("branch TG-13-rev não foi apagada (item0=%+v)", out)
+		}
+	})
+
+	t.Run("ja_ausente", func(t *testing.T) {
+		c := novo(t)
+		c.mergeNaMain(false, false)
+		revWT := filepath.Join(c.trabalho(), "revisao", "r1", "wt")
+		rec := &Recursos{
+			Repos: []Repo{
+				{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+				{Repo: c.repo, Worktree: revWT, Branch: "TG-13-rev", Papel: PapelRevisao},
+			},
+			Aprovados: map[string]string{c.url: c.tip},
+		}
+		if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+			t.Fatal(err)
+		}
+		c.herdr(map[string]string{})
+		r := c.limpar(false)
+		if !r.Completa || existe(c.trabalho()) {
+			t.Fatalf("esperava completa: %s", estados(r))
+		}
+		if got := c.estadoDe(r, "worktree"); len(got) != 2 || got[1].Estado != Ausente {
+			t.Fatalf("worktrees = %+v", got)
+		}
+		if got := c.estadoDe(r, "branch_local"); len(got) != 2 || got[1].Estado != Ausente {
+			t.Fatalf("branches = %+v", got)
+		}
+	})
+
+	t.Run("branch_protegida_preservada", func(t *testing.T) {
+		c := novo(t)
+		c.mergeNaMain(false, false)
+		revWT := filepath.Join(c.dir, "repos", "orq.rev-main")
+		rec := &Recursos{
+			Repos: []Repo{
+				{Repo: c.repo, Worktree: revWT, Branch: "main", Papel: PapelRevisao},
+			},
+			Aprovados: map[string]string{c.url: c.tip},
+		}
+		if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+			t.Fatal(err)
+		}
+		git(t, c.repo, "worktree", "remove", c.wt)
+		c.herdr(map[string]string{})
+		r := c.limpar(false)
+		if r.Completa || !existe(c.trabalho()) {
+			t.Fatalf("branch protegida deveria preservar: %s", estados(r))
+		}
+		if got := c.estadoDe(r, "branch_local"); len(got) != 1 || got[0].Estado != Preservado || !strings.Contains(got[0].Motivo, "branch protegida") {
+			t.Fatalf("branch_local = %+v", got)
+		}
+	})
+}
+
+func execCommandGit(dir string, args ...string) error {
+	return exec.Command("git", append([]string{"-C", dir}, args...)...).Run()
+}
+
+// R90-09: worktree detached movido dentro de pasta_trabalho ou recriado entre plano e execução
+// preserva pasta_trabalho e não apaga arquivos não commitados.
+func TestWorktreeAninhadoMovidoOuRecriadoPreservaPastaTrabalho(t *testing.T) {
+	t.Run("detached_movido_na_pasta_trabalho", func(t *testing.T) {
+		c := novo(t)
+		c.mergeNaMain(false, false)
+		r1 := filepath.Join(c.trabalho(), "revisao", "r1", "wt")
+		r2 := filepath.Join(c.trabalho(), "revisao", "r2")
+		git(t, c.repo, "worktree", "add", "-q", "--detach", r1, c.tip)
+		rec := &Recursos{
+			Repos: []Repo{
+				{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+				{Repo: c.repo, Worktree: r1, Papel: PapelRevisao},
+			},
+			Aprovados: map[string]string{c.url: c.tip},
+		}
+		if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+			t.Fatal(err)
+		}
+		git(t, c.repo, "worktree", "move", r1, r2)
+		escrever(t, filepath.Join(r2, "novo.txt"), "alteracao\n")
+		c.herdr(map[string]string{})
+
+		dry := c.limpar(true)
+		execRes := c.limpar(false)
+		compararDryRunComExecucao(t, dry, execRes)
+		if execRes.Completa || !existe(filepath.Join(r2, "novo.txt")) || !existe(c.trabalho()) {
+			t.Fatalf("deveria preservar r2 e pasta_trabalho: %s", estados(execRes))
+		}
+		if got := c.estadoDe(execRes, "worktree_nao_registrado"); len(got) != 1 {
+			t.Fatalf("esperava worktree_nao_registrado para r2 detached: %+v", got)
+		}
+	})
+
+	t.Run("recriado_entre_plano_e_exec", func(t *testing.T) {
+		c := novo(t)
+		c.mergeNaMain(false, false)
+		revWT := filepath.Join(c.trabalho(), "revisao", "r1", "wt")
+		rec := &Recursos{
+			Repos: []Repo{
+				{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+				{Repo: c.repo, Worktree: revWT, Papel: PapelRevisao},
+			},
+			Aprovados: map[string]string{c.url: c.tip},
+		}
+		if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+			t.Fatal(err)
+		}
+		c.herdr(map[string]string{})
+		c.l.antesDoItem = func(i *Item) {
+			if i.Tipo == "pasta_trabalho" {
+				git(t, c.repo, "worktree", "add", "-q", "--detach", revWT, c.tip)
+				escrever(t, filepath.Join(revWT, "novo.txt"), "recriado\n")
+			}
+		}
+		r := c.limpar(false)
+		if r.Completa || !existe(filepath.Join(revWT, "novo.txt")) || !existe(c.trabalho()) {
+			t.Fatalf("revalidação deveria preservar pasta_trabalho: %s", estados(r))
+		}
+		if got := c.estadoDe(r, "pasta_trabalho"); len(got) != 1 || got[0].Estado != Preservado {
+			t.Fatalf("pasta_trabalho = %+v", got)
+		}
+	})
+}
+
+// R90-10: pasta_tmp não pode apagar worktree preservado contido dentro de $TMPDIR da US.
+func TestPastaTmpPreservadaQuandoContemWorktreePreservado(t *testing.T) {
+	c := novo(t)
+	c.mergeNaMain(false, false)
+	tmpWT := filepath.Join(c.l.Raizes.PastaTmp(c.u), "wt")
+	git(t, c.repo, "worktree", "add", "-q", "--detach", tmpWT, c.tip)
+	escrever(t, filepath.Join(tmpWT, "novo.txt"), "sujo\n")
+	rec := &Recursos{
+		Repos: []Repo{
+			{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+			{Repo: c.repo, Worktree: tmpWT, Papel: PapelRevisao},
+		},
+		Aprovados: map[string]string{c.url: c.tip},
+	}
+	if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+		t.Fatal(err)
+	}
+	c.herdr(map[string]string{})
+
+	dry := c.limpar(true)
+	execRes := c.limpar(false)
+	compararDryRunComExecucao(t, dry, execRes)
+	if execRes.Completa || !existe(filepath.Join(tmpWT, "novo.txt")) {
+		t.Fatalf("pasta_tmp apagou worktree sujo: %s", estados(execRes))
+	}
+	if got := c.estadoDe(execRes, "pasta_tmp"); len(got) != 1 || got[0].Estado != Preservado {
+		t.Fatalf("pasta_tmp = %+v", got)
+	}
+}
+
+// R90-11: status.showUntrackedFiles=no no repo não pode ocultar arquivos não rastreados.
+func TestStatusUntrackedIgnoraShowUntrackedFilesNo(t *testing.T) {
+	c := novo(t)
+	c.mergeNaMain(false, false)
+	git(t, c.repo, "config", "status.showUntrackedFiles", "no")
+	revWT := filepath.Join(c.trabalho(), "revisao", "r1", "wt")
+	git(t, c.repo, "worktree", "add", "-q", "--detach", revWT, c.tip)
+	escrever(t, filepath.Join(revWT, "novo.txt"), "untracked\n")
+	rec := &Recursos{
+		Repos: []Repo{
+			{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+			{Repo: c.repo, Worktree: revWT, Papel: PapelRevisao},
+		},
+		Aprovados: map[string]string{c.url: c.tip},
+	}
+	if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+		t.Fatal(err)
+	}
+	c.herdr(map[string]string{})
+
+	dry := c.limpar(true)
+	execRes := c.limpar(false)
+	compararDryRunComExecucao(t, dry, execRes)
+	if execRes.Completa || !existe(filepath.Join(revWT, "novo.txt")) {
+		t.Fatalf("arquivo não rastreado foi apagado: %s", estados(execRes))
+	}
+	wts := c.estadoDe(execRes, "worktree")
+	if len(wts) != 2 || wts[1].Estado != Preservado || !strings.Contains(wts[1].Motivo, "árvore suja") {
+		t.Fatalf("worktrees = %+v", wts)
+	}
+}
+
+// R90-12: symlink direto, symlink em ancestral e segmento ".." não redirecionam a remoção.
+func TestWorktreeSymlinkOuTraversalPreservado(t *testing.T) {
+	t.Run("symlink_direto", func(t *testing.T) {
+		c := novo(t)
+		c.mergeNaMain(false, false)
+		externo := filepath.Join(c.dir, "externo", "wt")
+		git(t, c.repo, "worktree", "add", "-q", "--detach", externo, c.tip)
+		linkWT := filepath.Join(c.trabalho(), "revisao", "r1", "wt")
+		if err := os.MkdirAll(filepath.Dir(linkWT), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(externo, linkWT); err != nil {
+			t.Fatal(err)
+		}
+		rec := &Recursos{
+			Repos: []Repo{
+				{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+				{Repo: c.repo, Worktree: linkWT, Papel: PapelRevisao},
+			},
+			Aprovados: map[string]string{c.url: c.tip},
+		}
+		if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+			t.Fatal(err)
+		}
+		c.herdr(map[string]string{})
+		r := c.limpar(false)
+		if r.Completa || !existe(externo) {
+			t.Fatalf("symlink removeu worktree externo: %s", estados(r))
+		}
+		wts := c.estadoDe(r, "worktree")
+		if len(wts) != 2 || wts[1].Estado != Preservado || !strings.Contains(wts[1].Motivo, "link simbólico") {
+			t.Fatalf("worktrees = %+v", wts)
+		}
+	})
+
+	t.Run("symlink_ancestral", func(t *testing.T) {
+		c := novo(t)
+		c.mergeNaMain(false, false)
+		externoDir := filepath.Join(c.dir, "externo")
+		externoWT := filepath.Join(externoDir, "wt")
+		git(t, c.repo, "worktree", "add", "-q", "--detach", externoWT, c.tip)
+		linkDir := filepath.Join(c.trabalho(), "revisao", "link")
+		if err := os.MkdirAll(filepath.Dir(linkDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(externoDir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		rec := &Recursos{
+			Repos: []Repo{
+				{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+				{Repo: c.repo, Worktree: filepath.Join(linkDir, "wt"), Papel: PapelRevisao},
+			},
+			Aprovados: map[string]string{c.url: c.tip},
+		}
+		if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+			t.Fatal(err)
+		}
+		c.herdr(map[string]string{})
+		r := c.limpar(false)
+		if r.Completa || !existe(externoWT) {
+			t.Fatalf("symlink ancestral removeu worktree externo: %s", estados(r))
+		}
+	})
+
+	t.Run("caminho_com_ponto_ponto_recusado", func(t *testing.T) {
+		c := novo(t)
+		rec := &Recursos{
+			Versao:  VersaoRecursos,
+			Projeto: c.u.Projeto,
+			Ref:     c.u.Ref,
+			Repos:   []Repo{{Repo: c.repo, Worktree: c.trabalho() + "/link/../r", Papel: PapelRevisao}},
+		}
+		if err := rec.Validar(c.u); err == nil {
+			t.Fatal("esperava erro de validação para caminho com '..'")
+		}
+	})
+}
+
+// R90-13: ref local existente mas sem permissão (chmod 000) não vira ausente.
+func TestRefLocalSemPermissaoPreservada(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignora chmod 000")
+	}
+	c := novo(t)
+	c.mergeNaMain(false, false)
+	revWT := filepath.Join(c.dir, "repos", "orq.TG-13-rev")
+	git(t, c.repo, "worktree", "add", "-q", "-b", "TG-13-rev", revWT, c.tip)
+	git(t, c.repo, "worktree", "remove", revWT)
+	git(t, c.repo, "worktree", "remove", c.wt)
+	rec := &Recursos{
+		Repos:     []Repo{{Repo: c.repo, Worktree: revWT, Branch: "TG-13-rev", Papel: PapelRevisao}},
+		Aprovados: map[string]string{c.url: c.tip},
+	}
+	if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+		t.Fatal(err)
+	}
+	refFile := filepath.Join(c.repo, ".git", "refs", "heads", "TG-13-rev")
+	if err := os.Chmod(refFile, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(refFile, 0o644) })
+	c.herdr(map[string]string{})
+
+	r := c.limpar(false)
+	if r.Completa || !existe(c.trabalho()) {
+		t.Fatalf("ref ilegível não pode virar ausente: %s", estados(r))
+	}
+	if got := c.estadoDe(r, "branch_local"); len(got) != 1 || got[0].Estado != Preservado {
+		t.Fatalf("branch_local = %+v", got)
+	}
+}
+
+// R90-14: clone com refspec parcial (single-branch) não trata branch remota existente como ausente.
+func TestRefspecParcialNaoTrataBranchRemotaExistenteComoAusente(t *testing.T) {
+	c := novo(t)
+	c.mergeNaMain(false, false)
+	revWT := filepath.Join(c.dir, "repos", "orq.TG-13-rev")
+	git(t, c.repo, "worktree", "add", "-q", "-b", "TG-13-rev", revWT, c.tip)
+	git(t, revWT, "push", "-q", "origin", "TG-13-rev")
+	git(t, c.repo, "worktree", "remove", revWT)
+	git(t, c.repo, "branch", "-D", "TG-13-rev")
+	git(t, c.repo, "update-ref", "-d", "refs/remotes/origin/TG-13-rev")
+	git(t, c.repo, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+	git(t, c.repo, "worktree", "remove", c.wt)
+	rec := &Recursos{
+		Repos:     []Repo{{Repo: c.repo, Worktree: revWT, Branch: "TG-13-rev"}},
+		Aprovados: map[string]string{c.url: c.tip},
+	}
+	if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+		t.Fatal(err)
+	}
+	c.herdr(map[string]string{})
+
+	r := c.limpar(false)
+	if r.Completa || !existe(c.trabalho()) {
+		t.Fatalf("branch remota existente sob refspec parcial não pode virar ausente: %s", estados(r))
+	}
+	if got := c.estadoDe(r, "branch_remota"); len(got) != 1 || got[0].Estado != Preservado {
+		t.Fatalf("branch_remota = %+v", got)
+	}
+}
+
+// R90-15: falha operacional em symbolic-ref (exit 128 genérico) não confirma detached HEAD.
+func TestErroOperacionalSymbolicRefNaoConfirmaDetached(t *testing.T) {
+	c := novo(t)
+	c.mergeNaMain(false, false)
+	revWT := filepath.Join(c.dir, "repos", "orq.rev-outra")
+	git(t, c.repo, "worktree", "add", "-q", "-b", "outra", revWT, c.tip)
+	rec := &Recursos{
+		Repos: []Repo{
+			{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+			{Repo: c.repo, Worktree: revWT, Papel: PapelRevisao},
+		},
+		Aprovados: map[string]string{c.url: c.tip},
+	}
+	if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+		t.Fatal(err)
+	}
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeGit := filepath.Join(c.dir, "bin", "git-falha-symref")
+	script := "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"symbolic-ref\" ]; then\n    echo 'fatal: falha operacional simulada' >&2\n    exit 128\n  fi\ndone\nexec '" + realGit + "' \"$@\"\n"
+	if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c.env[enriquecer.VariavelBin["git"]] = fakeGit
+	c.herdr(map[string]string{})
+
+	r := c.limpar(false)
+	if r.Completa || !existe(revWT) || !existe(c.trabalho()) {
+		t.Fatalf("erro em symbolic-ref não pode confirmar detached: %s", estados(r))
+	}
+	wts := c.estadoDe(r, "worktree")
+	if len(wts) != 2 || wts[1].Estado != Preservado || !strings.Contains(wts[1].Motivo, "não consegui conferir o HEAD") {
+		t.Fatalf("worktrees = %+v", wts)
+	}
+}
+
+// R90-16: worktree travado no git (git worktree lock) aparece preservado já no --dry-run.
+func TestWorktreeTravadoPreservadoJaNoDryRun(t *testing.T) {
+	c := novo(t)
+	c.mergeNaMain(false, false)
+	git(t, c.repo, "worktree", "lock", c.wt)
+	c.herdr(map[string]string{})
+
+	dry := c.limpar(true)
+	execRes := c.limpar(false)
+	compararDryRunComExecucao(t, dry, execRes)
+	if execRes.Completa || !existe(c.wt) || !existe(c.trabalho()) {
+		t.Fatalf("worktree travado deveria ficar preservado: %s", estados(execRes))
+	}
+	if got := c.estadoDe(execRes, "worktree"); len(got) != 1 || got[0].Estado != Preservado || !strings.Contains(got[0].Motivo, "travado no git") {
+		t.Fatalf("worktree = %+v", got)
+	}
+}
+
+// R90-17: entradas duplicadas do mesmo worktree no recursos.json são recusadas na validação,
+// mantendo paridade entre --dry-run e execução real.
+func TestWorktreeDuplicadoRecusadoNaValidacao(t *testing.T) {
+	c := novo(t)
+	c.mergeNaMain(false, false)
+	raw, err := json.MarshalIndent(&Recursos{
+		Versao:   VersaoRecursos,
+		Projeto:  c.u.Projeto,
+		Ref:      c.u.Ref,
+		Trabalho: c.trabalho(),
+		Tmp:      c.l.Raizes.PastaTmp(c.u),
+		Repos: []Repo{
+			{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+			{Repo: c.repo, Worktree: c.wt + "/", Branch: "TG-13"},
+		},
+		Aprovados: map[string]string{c.url: c.tip},
+	}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(c.l.Raizes.Arquivo(c.u), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c.herdr(map[string]string{})
+
+	dry := c.limpar(true)
+	execRes := c.limpar(false)
+	if dry.Recusa == "" || dry.Recusa != execRes.Recusa || !strings.Contains(execRes.Recusa, "duplicado") {
+		t.Fatalf("esperava recusa por duplicata em dry e exec: dry=%q exec=%q", dry.Recusa, execRes.Recusa)
+	}
+	if !existe(c.wt) || !existe(c.trabalho()) {
+		t.Fatal("recusa por duplicata removeu recursos")
+	}
+}
+
+// R90-18: worktree filho ignorado por .gitignore/info/exclude dentro de worktree pai preserva
+// o worktree pai (tanto no plano quanto na execução) e não apaga arquivos não commitados.
+func TestWorktreePaiPreservadoComFilhoIgnoradoPorGitignore(t *testing.T) {
+	c := novo(t)
+	c.mergeNaMain(false, false)
+	paiWT := filepath.Join(c.trabalho(), "revisao", "r1", "wt")
+	git(t, c.repo, "worktree", "add", "-q", "--detach", paiWT, c.tip)
+	excludePath := filepath.Join(c.repo, ".git", "info", "exclude")
+	escrever(t, excludePath, "bin/\n")
+	filhoWT := filepath.Join(paiWT, "bin", "revisao")
+	git(t, c.repo, "worktree", "add", "-q", "--detach", filhoWT, c.tip)
+	escrever(t, filepath.Join(filhoWT, "novo.txt"), "alteracao\n")
+
+	rec := &Recursos{
+		Repos: []Repo{
+			{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+			{Repo: c.repo, Worktree: paiWT, Papel: PapelRevisao},
+		},
+		Aprovados: map[string]string{c.url: c.tip},
+	}
+	if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+		t.Fatal(err)
+	}
+	c.herdr(map[string]string{})
+
+	dry := c.limpar(true)
+	execRes := c.limpar(false)
+	compararDryRunComExecucao(t, dry, execRes)
+	if execRes.Completa || !existe(filepath.Join(filhoWT, "novo.txt")) || !existe(paiWT) || !existe(c.trabalho()) {
+		t.Fatalf("worktree pai apagou filho ignorado por .gitignore: %s", estados(execRes))
+	}
+	var paiItem *Item
+	for _, it := range c.estadoDe(execRes, "worktree") {
+		if it.Alvo == paiWT {
+			paiItem = it
+		}
+	}
+	if paiItem == nil || paiItem.Estado != Preservado {
+		t.Fatalf("worktree pai deveria estar preservado: %+v", paiItem)
+	}
+}
+
+// R90-19: diretório com permissão 000 sob $TMPDIR ou pasta_trabalho falha fechado (Preservado)
+// no plano e na execução, sem descartar dependência nem executar removerArvore/chmod.
+func TestPermissaoNegadaEmPastaTmpETrabalhoPreservaArvore(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignora chmod 000")
+	}
+	t.Run("tmpdir_modo_000", func(t *testing.T) {
+		c := novo(t)
+		c.mergeNaMain(false, false)
+		restrito := filepath.Join(c.l.Raizes.PastaTmp(c.u), "restrito")
+		wt := filepath.Join(restrito, "r1", "wt")
+		git(t, c.repo, "worktree", "add", "-q", "--detach", wt, c.tip)
+		escrever(t, filepath.Join(wt, "novo.txt"), "protegido\n")
+		rec := &Recursos{
+			Repos: []Repo{
+				{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+				{Repo: c.repo, Worktree: wt, Papel: PapelRevisao},
+			},
+			Aprovados: map[string]string{c.url: c.tip},
+		}
+		if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(restrito, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(restrito, 0o755) })
+		c.herdr(map[string]string{})
+
+		dry := c.limpar(true)
+		execRes := c.limpar(false)
+		compararDryRunComExecucao(t, dry, execRes)
+		if execRes.Completa {
+			t.Fatalf("esperava preservação diante de chmod 000: %s", estados(execRes))
+		}
+		if got := c.estadoDe(execRes, "pasta_tmp"); len(got) != 1 || got[0].Estado != Preservado {
+			t.Fatalf("pasta_tmp = %+v", got)
+		}
+		if err := os.Chmod(restrito, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if !existe(filepath.Join(wt, "novo.txt")) {
+			t.Fatal("arquivo sob diretório 000 foi apagado")
+		}
+	})
+
+	t.Run("trabalho_modo_000", func(t *testing.T) {
+		c := novo(t)
+		c.mergeNaMain(false, false)
+		restrito := filepath.Join(c.trabalho(), "restrito")
+		escrever(t, filepath.Join(restrito, "segredo.txt"), "protegido\n")
+		if err := os.Chmod(restrito, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(restrito, 0o755) })
+		c.herdr(map[string]string{})
+
+		dry := c.limpar(true)
+		execRes := c.limpar(false)
+		compararDryRunComExecucao(t, dry, execRes)
+		if execRes.Completa {
+			t.Fatalf("pasta_trabalho com subpasta 000 deveria preservar: %s", estados(execRes))
+		}
+		if got := c.estadoDe(execRes, "pasta_trabalho"); len(got) != 1 || got[0].Estado != Preservado {
+			t.Fatalf("pasta_trabalho = %+v", got)
+		}
+		if err := os.Chmod(restrito, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if !existe(filepath.Join(restrito, "segredo.txt")) {
+			t.Fatal("arquivo sob pasta_trabalho 000 foi apagado")
+		}
+	})
+}
+
+// R90-20: trocar worktree por symlink para outro checkout no mesmo SHA entre plano e execução
+// é bloqueado pela reconfirmação de identidade física (TOCTOU) e preserva o checkout externo.
+func TestTrocaPorSymlinkEntrePlanoEExecPreservaCheckoutExterno(t *testing.T) {
+	c := novo(t)
+	c.mergeNaMain(false, false)
+	revWT := filepath.Join(c.trabalho(), "revisao", "r1", "wt")
+	externo := filepath.Join(c.dir, "externo", "wt")
+	movido := filepath.Join(c.dir, "movido", "wt")
+	git(t, c.repo, "worktree", "add", "-q", "--detach", revWT, c.tip)
+	git(t, c.repo, "worktree", "add", "-q", "--detach", externo, c.tip)
+	rec := &Recursos{
+		Repos: []Repo{
+			{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+			{Repo: c.repo, Worktree: revWT, Papel: PapelRevisao},
+		},
+		Aprovados: map[string]string{c.url: c.tip},
+	}
+	if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+		t.Fatal(err)
+	}
+	c.herdr(map[string]string{})
+	trocado := false
+	c.l.antesDoItem = func(i *Item) {
+		if i.Tipo == "worktree" && i.Alvo == revWT && !trocado {
+			trocado = true
+			if err := os.MkdirAll(filepath.Dir(movido), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			git(t, c.repo, "worktree", "move", revWT, movido)
+			if err := os.Symlink(externo, revWT); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	r := c.limpar(false)
+	if r.Completa || !existe(externo) {
+		t.Fatalf("troca por symlink apagou checkout externo: %s", estados(r))
+	}
+	var revItem *Item
+	for _, it := range c.estadoDe(r, "worktree") {
+		if it.Alvo == revWT {
+			revItem = it
+		}
+	}
+	if revItem == nil || revItem.Estado != Preservado || !strings.Contains(revItem.Motivo, "link simbólico") {
+		t.Fatalf("item de revisão = %+v", revItem)
+	}
+}
+
+// R90-22: repositório Git independente (git init) em $TMPDIR/resto já aparece preservado no
+// --dry-run (paridade exata com a execução real).
+func TestRepoIndependenteEmTmpPreservadoJaNoDryRun(t *testing.T) {
+	c := novo(t)
+	c.mergeNaMain(false, false)
+	resto := filepath.Join(c.l.Raizes.PastaTmp(c.u), "resto")
+	git(t, c.dir, "init", "-q", "-b", "main", resto)
+	c.herdr(map[string]string{})
+
+	dry := c.limpar(true)
+	execRes := c.limpar(false)
+	compararDryRunComExecucao(t, dry, execRes)
+	if execRes.Completa || !existe(resto) || !existe(c.trabalho()) {
+		t.Fatalf("repo independente em TMPDIR deveria preservar no dry-run e exec: %s", estados(execRes))
+	}
+	if got := c.estadoDe(dry, "pasta_tmp"); len(got) != 1 || got[0].Estado != Preservado || !strings.Contains(got[0].Motivo, "checkout git ativo") {
+		t.Fatalf("dry pasta_tmp = %+v", got)
+	}
+}
+
+// R90-23: branch descendente (TG-13-rev/teste) não é confundida com a ref exata TG-13-rev.
+func TestPrefixoDeBranchNaoConfundeComRefExata(t *testing.T) {
+	c := novo(t)
+	c.mergeNaMain(false, false)
+	git(t, c.repo, "branch", "TG-13-rev/teste", c.tip)
+	git(t, c.repo, "worktree", "remove", c.wt)
+	git(t, c.repo, "branch", "-D", "TG-13")
+	git(t, c.repo, "push", "-q", "origin", "--delete", "TG-13")
+	revWT := filepath.Join(c.trabalho(), "revisao", "r1", "wt")
+	rec := &Recursos{
+		Repos:     []Repo{{Repo: c.repo, Worktree: revWT, Branch: "TG-13-rev", Papel: PapelRevisao}},
+		Aprovados: map[string]string{c.url: c.tip},
+	}
+	if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+		t.Fatal(err)
+	}
+	c.herdr(map[string]string{})
+
+	dry := c.limpar(true)
+	execRes := c.limpar(false)
+	compararDryRunComExecucao(t, dry, execRes)
+	if !execRes.Completa || existe(c.trabalho()) {
+		t.Fatalf("esperava branch_local ausente e pasta removida: %s", estados(execRes))
+	}
+	if got := c.estadoDe(execRes, "branch_local"); len(got) != 1 || got[0].Estado != Ausente {
+		t.Fatalf("branch_local = %+v", got)
+	}
+	if err := execCommandGit(c.repo, "rev-parse", "--verify", "-q", "refs/heads/TG-13-rev/teste"); err != nil {
+		t.Fatalf("branch TG-13-rev/teste deveria continuar intacta: %v", err)
+	}
+}
+
+// R90-24: commit local concorrente realizado durante inspecionarDescendentesGit (no exec do
+// worktree, tanto no papel revisao detached quanto no papel padrão) é detectado pela revalidação
+// final e preserva o worktree e o novo commit.
+func TestCommitDuranteInspecaoDescendentesPreservaWorktree(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, papel := range []string{"revisao_detached", "padrao"} {
+		t.Run(papel, func(t *testing.T) {
+			c := novo(t)
+			c.mergeNaMain(false, false)
+			alvoWT := c.wt
+			if papel == "revisao_detached" {
+				alvoWT = filepath.Join(c.trabalho(), "revisao", "r1", "wt")
+				git(t, c.repo, "worktree", "add", "-q", "--detach", alvoWT, c.tip)
+				rec := &Recursos{
+					Repos: []Repo{
+						{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+						{Repo: c.repo, Worktree: alvoWT, Papel: PapelRevisao},
+					},
+					Aprovados: map[string]string{c.url: c.tip},
+				}
+				if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gatilho := filepath.Join(c.dir, "disparar-commit")
+			feito := filepath.Join(c.dir, "commit-feito")
+			fakeGit := filepath.Join(c.dir, "bin", "git-commit-na-inspecao")
+			script := fmt.Sprintf(`#!/bin/sh
+if [ -f '%s' ] && [ ! -f '%s' ]; then
+  case " $* " in
+    *" worktree list --porcelain "*)
+      : > '%s'
+      printf 'novo\n' > '%s/concorrente.txt'
+      '%s' -C '%s' add concorrente.txt
+      '%s' -C '%s' commit -q -m 'commit concorrente'
+      ;;
+  esac
+fi
+exec '%s' "$@"
+`, gatilho, feito, feito, alvoWT, realGit, alvoWT, realGit, alvoWT, realGit)
+			if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			c.env[enriquecer.VariavelBin["git"]] = fakeGit
+			c.l.antesDoItem = func(i *Item) {
+				if i.Tipo == "worktree" && i.Alvo == alvoWT {
+					escrever(t, gatilho, "1")
+				}
+			}
+			c.herdr(map[string]string{})
+
+			r := c.limpar(false)
+			if !existe(feito) {
+				t.Fatal("gatilho de commit concorrente não disparou durante a inspeção")
+			}
+			if r.Completa || !existe(alvoWT) || !existe(filepath.Join(alvoWT, "concorrente.txt")) {
+				t.Fatalf("commit concorrente durante inspeção deveria preservar o worktree: %s", estados(r))
+			}
+			var alvoItem *Item
+			for _, it := range c.estadoDe(r, "worktree") {
+				if it.Alvo == alvoWT {
+					alvoItem = it
+				}
+			}
+			if alvoItem == nil || alvoItem.Estado != Preservado || !strings.Contains(alvoItem.Motivo, "HEAD do worktree mudou") {
+				t.Fatalf("item do worktree = %+v", alvoItem)
+			}
+		})
+	}
+}
+
+// R90-25: relação contraditória/cíclica entre pai e filho (filho substituído por symlink para o
+// ancestral do pai) termina imediatamente na ordenação e preserva o link no dry-run e na execução.
+func TestCicloSymlinkNaOrdenacaoWorktreesTerminaEPreserva(t *testing.T) {
+	c := novo(t)
+	c.mergeNaMain(false, false)
+	r1 := filepath.Join(c.trabalho(), "revisao", "r1")
+	paiWT := filepath.Join(r1, "wt")
+	filhoWT := filepath.Join(paiWT, "bin", "revisao")
+	movido := filepath.Join(c.dir, "movido", "revisao")
+	git(t, c.repo, "worktree", "add", "-q", "--detach", paiWT, c.tip)
+	git(t, c.repo, "worktree", "add", "-q", "--detach", filhoWT, c.tip)
+	rec := &Recursos{
+		Repos: []Repo{
+			{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+			{Repo: c.repo, Worktree: paiWT, Papel: PapelRevisao},
+			{Repo: c.repo, Worktree: filhoWT, Papel: PapelRevisao},
+		},
+		Aprovados: map[string]string{c.url: c.tip},
+	}
+	if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(movido), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git(t, c.repo, "worktree", "move", filhoWT, movido)
+	if err := os.Symlink(r1, filhoWT); err != nil {
+		t.Fatal(err)
+	}
+	c.herdr(map[string]string{})
+
+	dry := c.limpar(true)
+	execRes := c.limpar(false)
+	compararDryRunComExecucao(t, dry, execRes)
+	if execRes.Completa || !existe(paiWT) || !existe(movido) || !existe(c.trabalho()) {
+		t.Fatalf("ciclo de symlink deveria terminar e preservar: %s", estados(execRes))
+	}
+	var linkItem *Item
+	for _, it := range c.estadoDe(execRes, "worktree") {
+		if it.Alvo == filhoWT {
+			linkItem = it
+		}
+	}
+	if linkItem == nil || linkItem.Estado != Preservado || !strings.Contains(linkItem.Motivo, "link simbólico") {
+		t.Fatalf("item do symlink = %+v", linkItem)
+	}
+}
+
+// R90-26: troca do diretório do worktree por symlink para um checkout externo durante as
+// consultas Git finais (status ou symbolic-ref, após inspecionarDescendentesGit) é barrada
+// pela reconfirmação física imediatamente antes de `git worktree remove`, em ambos os papéis.
+func TestTrocaPorSymlinkDuranteConsultasGitFinaisPreservaExterno(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, papel := range []string{"revisao_detached", "padrao"} {
+		for _, subcmd := range []string{"status", "symbolic-ref"} {
+			t.Run(papel+"/"+subcmd, func(t *testing.T) {
+				c := novo(t)
+				c.mergeNaMain(false, false)
+				alvoWT := c.wt
+				externo := filepath.Join(c.dir, "externo", "wt")
+				movido := filepath.Join(c.dir, "movido", "wt")
+				git(t, c.repo, "worktree", "add", "-q", "--detach", externo, c.tip)
+				if papel == "revisao_detached" {
+					alvoWT = filepath.Join(c.trabalho(), "revisao", "r1", "wt")
+					git(t, c.repo, "worktree", "add", "-q", "--detach", alvoWT, c.tip)
+					rec := &Recursos{
+						Repos: []Repo{
+							{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+							{Repo: c.repo, Worktree: alvoWT, Papel: PapelRevisao},
+						},
+						Aprovados: map[string]string{c.url: c.tip},
+					}
+					if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.MkdirAll(filepath.Dir(movido), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				gatilho := filepath.Join(c.dir, "disparar-troca")
+				feito := filepath.Join(c.dir, "troca-feita")
+				fakeGit := filepath.Join(c.dir, "bin", "git-troca-"+subcmd)
+				script := fmt.Sprintf(`#!/bin/sh
+if [ -f '%s' ] && [ ! -f '%s' ]; then
+  case " $* " in
+    *" %s "*)
+      '%s' "$@"
+      rc=$?
+      : > '%s'
+      '%s' -C '%s' worktree move '%s' '%s'
+      ln -s '%s' '%s'
+      exit $rc
+      ;;
+  esac
+fi
+exec '%s' "$@"
+`, gatilho, feito, subcmd, realGit, feito, realGit, c.repo, alvoWT, movido, externo, alvoWT, realGit)
+				if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				c.env[enriquecer.VariavelBin["git"]] = fakeGit
+				c.l.antesDoItem = func(i *Item) {
+					if i.Tipo == "worktree" && i.Alvo == alvoWT {
+						escrever(t, gatilho, "1")
+					}
+				}
+				c.herdr(map[string]string{})
+
+				r := c.limpar(false)
+				if !existe(feito) {
+					t.Fatalf("gatilho de troca durante %s não disparou", subcmd)
+				}
+				if r.Completa || !existe(externo) || !existe(movido) || !existe(c.trabalho()) {
+					t.Fatalf("troca durante %s apagou checkout externo ou pasta: %s", subcmd, estados(r))
+				}
+				lista := git(t, c.repo, "worktree", "list", "--porcelain")
+				if !strings.Contains(lista, externo) {
+					t.Fatalf("checkout externo sumiu do git worktree list:\n%s", lista)
+				}
+				var alvoItem *Item
+				for _, it := range c.estadoDe(r, "worktree") {
+					if it.Alvo == alvoWT {
+						alvoItem = it
+					}
+				}
+				if alvoItem == nil || alvoItem.Estado != Preservado || !strings.Contains(alvoItem.Motivo, "link simbólico") {
+					t.Fatalf("item do worktree = %+v", alvoItem)
+				}
+			})
+		}
+	}
+}
