@@ -52,7 +52,7 @@ func (s *Servidor) projeto(w http.ResponseWriter, r *http.Request) {
 
 func (s *Servidor) mostrarCentral(w http.ResponseWriter, r *http.Request, slug string) {
 	// O snapshot é lido uma vez e serve a página inteira (spec §2.1).
-	snap, err := s.fonte().Snapshot(r.Context(), false)
+	sw, err := s.fonte().SnapshotWeb(r.Context(), false)
 	if err != nil {
 		s.falha(w, r, err, "/")
 		return
@@ -61,7 +61,7 @@ func (s *Servidor) mostrarCentral(w http.ResponseWriter, r *http.Request, slug s
 	if slug == "" {
 		f.Usuario = r.URL.Query().Get("usuario")
 	}
-	c := vistaCentral(snap, s.agora(), f)
+	c := vistaCentralComPanes(sw.Snapshot, sw.PanesCoord, s.agora(), f)
 	// Valor impossível na URL: a lista abre sem ele, como nos filtros das pendências.
 	if c.Normalizado {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -72,7 +72,7 @@ func (s *Servidor) mostrarCentral(w http.ResponseWriter, r *http.Request, slug s
 		return
 	}
 	s.pagina(w, http.StatusOK, "central", centralPagina{
-		base:    base{Titulo: c.H1, Usuario: usuarioDe(r), Cheia: true, Maquinas: topoMaquinas(snap.Maquinas, f.Gerente)},
+		base:    base{Titulo: c.H1, Usuario: usuarioDe(r), Cheia: true, Maquinas: topoMaquinas(sw.Maquinas, f.Gerente)},
 		Central: c,
 		Abas:    c.Abas,
 	})
@@ -162,7 +162,7 @@ func conjunto(s string) map[string]bool {
 // os alvos que a página tem continuam sendo atualizados no lugar, e a resposta traz o aviso "A
 // lista mudou. Atualizar".
 func (s *Servidor) vivo(w http.ResponseWriter, r *http.Request) {
-	snap, err := s.fonte().Snapshot(r.Context(), false)
+	sw, err := s.fonte().SnapshotWeb(r.Context(), false)
 	if err != nil {
 		// hx-swap="none": o erro não troca nada na página; o próximo ciclo tenta de novo.
 		if s.Log != nil {
@@ -174,15 +174,15 @@ func (s *Servidor) vivo(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	aba := abaDe(r.Header.Get("HX-Current-URL"))
 	if aba.Tipo == abaDePend {
-		s.vivoPendencias(w, snap, q, aba, ehGerente(r), idDe(r))
+		s.vivoPendencias(w, sw.Snapshot, q, aba, ehGerente(r), idDe(r))
 		return
 	}
-	c := vistaCentral(snap, s.agora(), filtroDaAba(aba, r))
+	c := vistaCentralComPanes(sw.Snapshot, sw.PanesCoord, s.agora(), filtroDaAba(aba, r))
 	igual := q.Get("v") == c.Hash
 	ondas, us, abas := conjunto(q.Get("o")), conjunto(q.Get("u")), conjunto(q.Get("a"))
 	tem := pendDaPagina(q["pi"])
 	c.Situacao.Oob, c.FontesOob = true, true
-	c.TopoOob = topoMaquinas(snap.Maquinas, ehGerente(r))
+	c.TopoOob = topoMaquinas(sw.Maquinas, ehGerente(r))
 	c.TopoOob.Oob = true
 	var as []Aba
 	for _, a := range c.Abas {
