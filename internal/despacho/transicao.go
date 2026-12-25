@@ -176,6 +176,19 @@ func ExecutarTransicao(ctx context.Context, st api.Central, coord *central.Coord
 	// 3. Valida coerência e completude do relatório (B5: parecer de revisão deve ser completo e vinculado ao produtor!).
 	verRel := strings.ToLower(strings.TrimSpace(rel.Veredito))
 	verFlag := strings.ToLower(strings.TrimSpace(opts.VereditoExplicito))
+	if origem == "revisao" {
+		// S2 (R5 da #149): parecer de revisão defeituoso (veredito truncado, ambíguo, contagens
+		// divergentes) nunca é aplicado; flag e relatório são comparados na forma da transição
+		// ("com_achados" e "devolvida" são o mesmo resultado).
+		if rel.ParecerErro != "" {
+			return ResultadoTransicaoLocal{Relatorio: rel}, erroConflito("parecer_revisao_invalido",
+				fmt.Sprintf("parecer de revisão inaplicável: %s", rel.ParecerErro),
+				"corrija o relatório do revisor (veredito único e contagens coerentes) antes da transição")
+		}
+		if v, ok := central.VereditoTransicaoRevisao(verFlag); ok {
+			verFlag = v
+		}
+	}
 	if verRel != "" && verFlag != "" && verRel != verFlag {
 		return ResultadoTransicaoLocal{Relatorio: rel}, erroConflito("relatorio_contraditorio",
 			fmt.Sprintf("flag --veredito=%q contradiz o veredito %q declarado no relatório", verFlag, verRel),

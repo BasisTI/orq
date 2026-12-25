@@ -105,6 +105,9 @@ func (s SessaoHerdr) Referencia(id string) string {
 type ValorMR struct {
 	Estado string `json:"estado"`
 	WebURL string `json:"web_url,omitempty"`
+	// SHA é o commit de cabeça observado da MR/PR (opcional; permite detectar troca de SHA
+	// inclusive em Draft sem pipeline).
+	SHA string `json:"sha,omitempty"`
 	// Pipeline (sucesso|falhou|rodando|pendente|sem) e Aprovacao (aprovada|pendente|nao_exigida)
 	// ficam vazios quando a forja não os deu: o snapshot os traz como nulos (desconhecidos).
 	Pipeline  string `json:"pipeline,omitempty"`
@@ -423,6 +426,10 @@ func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *E
 				detalhe: map[string]any{"url": url, "de": m.de, "para": valor.Estado}}); err != nil {
 				return err
 			}
+			cicloM := cicloDaUSTx(ctx, tx, m.projeto, m.ref)
+			if err := s.emitirMudancaEstadoMRTx(ctx, tx, m.onda, m.projeto, m.ref, cicloM, url, m.de, valor.Estado, valor.SHA); err != nil {
+				return err
+			}
 			// A pré-condição vale para aquele Draft: ao sair dele, o texto sai junto, para não
 			// reaparecer se a MR voltar a Draft por outro motivo. Só uma consulta boa chega aqui.
 			if m.de != nil && *m.de == "draft" && valor.Estado != "draft" && m.precond != nil && *m.precond != "" {
@@ -431,6 +438,38 @@ func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *E
 				}
 				if err := s.registrar(ctx, tx, evento{coordenador: m.coord, ondaID: m.onda, projeto: m.projeto, ref: m.ref, tipo: "mr.precondicao",
 					detalhe: map[string]any{"url": url, "de": *m.precond, "para": ""}}); err != nil {
+					return err
+				}
+			}
+		}
+		// Emite sha_alterado quando a cabeça da MR mudou (inclusive em Draft sem pipeline).
+		if temAnt && valor.SHA != "" && vAnt.SHA != "" && !strings.EqualFold(vAnt.SHA, valor.SHA) {
+			rowsSHA, err := tx.QueryContext(ctx, `SELECT mr.projeto, mr.ref, onda.id FROM mr
+				JOIN us ON us.projeto = mr.projeto AND us.ref = mr.ref JOIN onda ON onda.id = us.onda_id
+				WHERE mr.url = ?`+filtroDono, append([]any{url}, argsDono...)...)
+			if err != nil {
+				return err
+			}
+			type alvoSHA struct {
+				proj string
+				ref  int
+				onda int64
+			}
+			var alvosSHA []alvoSHA
+			for rowsSHA.Next() {
+				var a alvoSHA
+				if err := rowsSHA.Scan(&a.proj, &a.ref, &a.onda); err != nil {
+					rowsSHA.Close()
+					return err
+				}
+				alvosSHA = append(alvosSHA, a)
+			}
+			if err := rowsSHA.Close(); err != nil {
+				return err
+			}
+			for _, a := range alvosSHA {
+				cicloA := cicloDaUSTx(ctx, tx, a.proj, a.ref)
+				if err := s.emitirSHAAlteradoMRTx(ctx, tx, a.onda, a.proj, a.ref, cicloA, url, vAnt.SHA, valor.SHA); err != nil {
 					return err
 				}
 			}
@@ -524,6 +563,10 @@ func (s *Store) preencherVinculosNulosDaOnda(ctx context.Context, tx *tx, ondaID
 		}
 		if err := s.registrar(ctx, tx, evento{coordenador: coord, ondaID: ondaID, projeto: p.projeto, ref: p.ref, tipo: "mr.estado",
 			detalhe: map[string]any{"url": p.url, "de": nil, "para": vc.Estado}}); err != nil {
+			return err
+		}
+		cicloP := cicloDaUSTx(ctx, tx, p.projeto, p.ref)
+		if err := s.emitirMudancaEstadoMRTx(ctx, tx, ondaID, p.projeto, p.ref, cicloP, p.url, nil, vc.Estado, vc.SHA); err != nil {
 			return err
 		}
 	}
