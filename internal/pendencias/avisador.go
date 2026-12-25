@@ -337,6 +337,10 @@ func (s *Servico) reconciliarIncertas(ctx context.Context, emissor string) error
 	}
 	avisos, err := s.St.AvisosIncertosParaReconciliar(ctx)
 	if err != nil {
+		// Compatibilidade graciosa com servidor/cliente API < v20 (método novo): sem lista.
+		if output.AsError(err).Code == "operacao_incompativel_versao" {
+			return nil
+		}
 		return err
 	}
 	type grupoInc struct {

@@ -1823,6 +1823,10 @@ func motivoReciboCI(av central.AvisoCI, reciboID string) string {
 func (o *ObservadorCI) reconciliarAvisosCIIncertos(ctx context.Context) error {
 	incertos, err := o.St.AvisosCIIncertosParaReconciliar(ctx)
 	if err != nil {
+		// Compatibilidade graciosa com servidor/cliente API < v20 (método novo): sem lista.
+		if output.AsError(err).Code == "operacao_incompativel_versao" {
+			return nil
+		}
 		return err
 	}
 	emissorCI := "daemon-ci"
