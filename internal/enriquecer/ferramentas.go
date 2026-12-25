@@ -37,6 +37,7 @@ const (
 // VariavelBin é a variável que aponta o caminho absoluto de cada ferramenta.
 var VariavelBin = map[string]string{
 	"herdr":  "ORQ_HERDR_BIN",
+	"hc":     "ORQ_HC_BIN",
 	"glab":   "ORQ_GLAB_BIN",
 	"gh":     "ORQ_GH_BIN",
 	"taiga":  "ORQ_TAIGA_BIN",

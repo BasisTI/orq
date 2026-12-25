@@ -4,7 +4,7 @@ Central de US para o orquestrador multiagente: CLI `orq` e plugin do [Herdr](htt
 
 Desenho e entregas: projeto `orq` no Taiga (https://agile.basis.com.br/project/orq).
 
-Esta versão traz o estado da Central num PostgreSQL, o servidor central (`orq servidor`), os comandos de registro, o daemon que consulta o Herdr, as forjas (GitLab e GitHub) e o Taiga e publica o resumo na sidebar do Herdr, o TUI (`orq tui`), o workspace Central (`orq central abrir`) e o plugin do Herdr.
+Esta versão traz o estado da Central num PostgreSQL, o servidor central (`orq servidor`), os comandos de registro, o daemon que consulta o Herdr (legado e Herdr Desktop via `herdr-core`/`hc >= 0.1.23` — veja [`docs/herdr-desktop.md`](docs/herdr-desktop.md)), as forjas (GitLab e GitHub) e o Taiga e publica o resumo na sidebar do Herdr, o TUI (`orq tui`), o workspace Central (`orq central abrir`) e o plugin do Herdr.
 
 ## Instalação, atualização e diagnóstico
 

@@ -165,8 +165,11 @@ type ObservadorCI struct {
 	// Entregar envia um aviso antecipado a um assinante. Quando nil, usa entrega padrão via Herdr
 	// (quando o assinante possui PaneID).
 	Entregar func(ctx context.Context, av central.AvisoCI) error
-	Now      func() time.Time
-	Log      func(format string, args ...any)
+	// ConsultarRecibo, quando não nil, consulta o receptor dedicado para recuperar recibo final
+	// confirmado de uma reserva que expirou para 'incerta' sem repetir o envio (S12).
+	ConsultarRecibo func(ctx context.Context, av central.AvisoCI) (reciboID string, ok bool, err error)
+	Now             func() time.Time
+	Log             func(format string, args ...any)
 }
 
 type chaveAlvoCI struct {
@@ -1668,6 +1671,15 @@ func (o *ObservadorCI) revalidarMR(ctx context.Context, alvo AlvoCI, antes MRCI,
 }
 
 func (o *ObservadorCI) entregarAvisosPendentes(ctx context.Context, confirmados map[chaveAlvoCI]estadoConfirmadoAlvo) error {
+	var primeiro error
+	// S12: a cada ciclo, reconcilia avisos duráveis em 'incerta' consultando o receptor
+	// dedicado (inclusive após ErrCIIncerto ou receptor temporariamente offline), promovendo
+	// para 'entregue' somente com recibo válido e com 0 novos envios.
+	if o.ConsultarRecibo != nil {
+		if err := o.reconciliarAvisosCIIncertos(ctx); err != nil && primeiro == nil {
+			primeiro = err
+		}
+	}
 	avisos, err := o.St.AvisosCIPendentes(ctx)
 	if err != nil {
 		return err
@@ -1678,7 +1690,6 @@ func (o *ObservadorCI) entregarAvisosPendentes(ctx context.Context, confirmados 
 		pipelineID int64
 	}
 	substituidosGH := map[chaveEscopoGH]map[int64]bool{}
-	var primeiro error
 	for _, av := range avisos {
 		if ctx.Err() != nil {
 			break
@@ -1735,19 +1746,117 @@ func (o *ObservadorCI) entregarAvisosPendentes(ctx context.Context, confirmados 
 			// Resposta incerta (ex.: confirmação vazia [], sem failure_reason ou check omitido): suspende e NÃO cancela (S2/B2/R21).
 			continue
 		}
+		// Reserva exclusiva na Central antes do envio do aviso de CI (A1 + A2 + R2 #1/#2).
+		chaveCI := central.ChaveAvisoCI{
+			SinalID:            av.Sinal.ID,
+			Assinante:          av.Assinante,
+			VinculoInstanciaID: av.VinculoInstanciaID,
+		}
+		emissorCI := "daemon-ci"
+		usandoReservaCI := true
+		reservadasCI, errResCI := o.St.ReservarAvisosCI(ctx, emissorCI, []central.ChaveAvisoCI{chaveCI})
+		if errResCI != nil {
+			if output.AsError(errResCI).Code == "operacao_incompativel_versao" {
+				usandoReservaCI = false
+				reservadasCI = []central.ChaveAvisoCI{chaveCI}
+			} else {
+				if primeiro == nil {
+					primeiro = errResCI
+				}
+				continue
+			}
+		}
+		if len(reservadasCI) == 0 {
+			// S12: reserva pode ter expirado para 'incerta'; consulta o receptor dedicado antes de desistir
+			// para promover para 'entregue' mediante prova de recibo sem reenviar ao agente.
+			if usandoReservaCI && o.ConsultarRecibo != nil {
+				if reciboID, ok, errRec := o.ConsultarRecibo(ctx, av); errRec == nil && ok && strings.TrimSpace(reciboID) != "" {
+					_ = o.St.ConfirmarEntregaAvisoCI(ctx, emissorCI, chaveCI, central.StatusAvisoEntregue, motivoReciboCI(av, reciboID))
+				}
+			}
+			continue
+		}
 		entregar := o.Entregar
 		if entregar == nil {
 			entregar = o.entregarViaHerdr
 		}
 		if err := entregar(ctx, av); err != nil {
-			_ = o.St.RegistrarFalhaAvisoCI(ctx, av.Sinal.ID, av.Assinante, err.Error())
+			if usandoReservaCI {
+				// B6: somente erro tipado ErrCIPreEnvio libera como falha_pre_envio;
+				// qualquer incerteza ou erro de transporte mantém incerta sem re-reservar.
+				stConf := central.StatusAvisoIncerta
+				if errors.Is(err, ErrCIPreEnvio) {
+					stConf = central.StatusAvisoFalhaPreEnvio
+				}
+				_ = o.St.ConfirmarEntregaAvisoCI(ctx, emissorCI, chaveCI, stConf, err.Error())
+			} else {
+				_ = o.St.RegistrarFalhaAvisoCI(ctx, av.Sinal.ID, av.Assinante, err.Error())
+			}
 			if primeiro == nil {
 				primeiro = err
 			}
 			continue
 		}
-		if err := o.St.MarcarAvisoCIEntregue(ctx, av.Sinal.ID, av.Assinante); err != nil && primeiro == nil {
+		if usandoReservaCI {
+			if err := o.St.ConfirmarEntregaAvisoCI(ctx, emissorCI, chaveCI, central.StatusAvisoEntregue, ""); err != nil && primeiro == nil {
+				primeiro = err
+			}
+		} else if err := o.St.MarcarAvisoCIEntregue(ctx, av.Sinal.ID, av.Assinante); err != nil && primeiro == nil {
 			primeiro = err
+		}
+	}
+	return primeiro
+}
+
+// motivoReciboCI monta o motivo de promoção incerta->entregue com o recibo e a instância do
+// receptor dedicado (S12/B5).
+func motivoReciboCI(av central.AvisoCI, reciboID string) string {
+	id := strings.TrimSpace(reciboID)
+	if av.Vinculo != nil && strings.TrimSpace(av.Vinculo.InstanciaReceptorID) != "" {
+		return "recibo:" + id + ":" + strings.TrimSpace(av.Vinculo.InstanciaReceptorID)
+	}
+	return "recibo:" + id
+}
+
+// reconciliarAvisosCIIncertos consulta recibos no receptor dedicado para avisos de CI em
+// 'incerta', promovendo via ConfirmarEntregaAvisoCI sem reenviar nada (S12).
+func (o *ObservadorCI) reconciliarAvisosCIIncertos(ctx context.Context) error {
+	incertos, err := o.St.AvisosCIIncertosParaReconciliar(ctx)
+	if err != nil {
+		// Compatibilidade graciosa com servidor/cliente API < v20 (método novo): sem lista.
+		if output.AsError(err).Code == "operacao_incompativel_versao" {
+			return nil
+		}
+		return err
+	}
+	emissorCI := "daemon-ci"
+	var primeiro error
+	for _, av := range incertos {
+		if ctx.Err() != nil {
+			break
+		}
+		reciboID, ok, errRec := o.ConsultarRecibo(ctx, av)
+		if errRec != nil {
+			o.logf("ci reconciliação incerta sinal=%d/%s: %v", av.Sinal.ID, av.Assinante, errRec)
+			if primeiro == nil {
+				primeiro = errRec
+			}
+			continue
+		}
+		reciboID = strings.TrimSpace(reciboID)
+		if !ok || reciboID == "" {
+			continue
+		}
+		chaveCI := central.ChaveAvisoCI{
+			SinalID:            av.Sinal.ID,
+			Assinante:          av.Assinante,
+			VinculoInstanciaID: av.VinculoInstanciaID,
+		}
+		if errConf := o.St.ConfirmarEntregaAvisoCI(ctx, emissorCI, chaveCI, central.StatusAvisoEntregue, motivoReciboCI(av, reciboID)); errConf != nil {
+			o.logf("ci reconciliação incerta sinal=%d/%s falhou: %v", av.Sinal.ID, av.Assinante, errConf)
+			if primeiro == nil {
+				primeiro = errConf
+			}
 		}
 	}
 	return primeiro
@@ -1774,13 +1883,24 @@ func TextoAvisoCI(av central.AvisoCI) string {
 	}, linha)
 }
 
+// Erros tipados de entrega de CI (B6: nunca classificar incerteza como falha pré-envio por substring).
+var (
+	ErrCIPreEnvio = errors.New("falha pré-envio de aviso de CI")
+	ErrCIIncerto  = errors.New("entrega incerta de aviso de CI")
+)
+
 func (o *ObservadorCI) entregarViaHerdr(ctx context.Context, av central.AvisoCI) error {
+	if av.Vinculo != nil && av.Vinculo.Runtime == central.RuntimeHerdrCore {
+		// No herdr-core, o envio exige o canal exclusivo do receptor dedicado (A1/A2);
+		// nunca degrada para herdr legado nem terminal.send cego.
+		return fmt.Errorf("%w: aviso CI em onda herdr-core bloqueado sem receptor dedicado configurado", ErrCIPreEnvio)
+	}
 	if strings.TrimSpace(av.PaneID) == "" {
 		return nil // assinante sem pane do Herdr consome via CLI/API `orq ci sinais`
 	}
 	out, err := o.F.Rodar(ctx, "herdr", "agent", "get", av.PaneID)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrCIPreEnvio, err)
 	}
 	var r struct {
 		Result struct {
@@ -1790,11 +1910,13 @@ func (o *ObservadorCI) entregarViaHerdr(ctx context.Context, av central.AvisoCI)
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(out, &r); err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrCIPreEnvio, err)
 	}
 	if st := r.Result.Agent.Status; st != "idle" && st != "done" {
-		return fmt.Errorf("assinante %s ocupado (%s)", av.Assinante, st)
+		return fmt.Errorf("%w: assinante %s ocupado (%s)", ErrCIPreEnvio, av.Assinante, st)
 	}
-	_, err = o.F.Rodar(ctx, "herdr", "agent", "prompt", av.PaneID, TextoAvisoCI(av))
-	return err
+	if _, err = o.F.Rodar(ctx, "herdr", "agent", "prompt", av.PaneID, TextoAvisoCI(av)); err != nil {
+		return fmt.Errorf("%w: %v", ErrCIIncerto, err)
+	}
+	return nil
 }

@@ -38,6 +38,7 @@ type AvisoMensagem struct {
 	Mensagem    Mensagem
 	Coordenador string
 	Pane        *string
+	Vinculo     *VinculoInstancia `json:"vinculo,omitempty"`
 }
 
 // FiltroMensagens restringe ListarMensagens e `orq msg list`.
@@ -217,7 +218,7 @@ func (s *Store) MensagensParaAvisar(ctx context.Context) ([]AvisoMensagem, error
 		}
 		for _, m := range ms {
 			a := AvisoMensagem{Mensagem: m, Coordenador: m.Coordenador}
-			if a.Pane, err = paneDeAviso(ctx, tx, m.OndaID); err != nil {
+			if a.Pane, a.Vinculo, err = paneEVinculoDeAviso(ctx, tx, m.OndaID); err != nil {
 				return err
 			}
 			avisos = append(avisos, a)

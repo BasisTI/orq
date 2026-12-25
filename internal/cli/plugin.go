@@ -244,11 +244,16 @@ func (a *App) doctor(ctx context.Context, config string) Doctor {
 
 	a.doctorAmbiente(add)
 	f := enriquecer.Ferramentas{Env: a.Env, OrigemVar: a.origemVar, Timeout: 10 * time.Second}
+	perfilDesktop := ehPerfilDesktop(a.Env)
 	for _, n := range ferramentasDoctor {
 		r, err := f.Resolver(n)
 		switch {
 		case err == nil:
 			it := Item{Bloco: "dependencias", Nome: "binario " + n, Estado: "ok", Detalhe: r.Caminho, Origem: r.Origem}
+			d.Itens = append(d.Itens, it)
+		case perfilDesktop && (n == "herdr" || n == "go"):
+			// S14: no perfil Desktop (herdr-core), herdr legado e Go são opcionais e nunca marcam erro.
+			it := Item{Bloco: "dependencias", Nome: "binario " + n, Estado: "aviso", Detalhe: "opcional no perfil Desktop (" + err.Error() + ")"}
 			d.Itens = append(d.Itens, it)
 		case n == "herdr" || n == "go" || n == "git":
 			it := Item{
@@ -344,6 +349,10 @@ func (a *App) doctor(ctx context.Context, config string) Doctor {
 		a.doctorDaemonEShell(add, dir)
 		doctorSuspensao(add, dir)
 	}
+	// S14: anexa o bloco Desktop tanto em `orq doctor` quanto em `orq plugin doctor`.
+	for _, it := range a.diagnosticarDesktop(ctx) {
+		addSaude(it.Nome, it.Estado, it.Detalhe, it.Erro)
+	}
 	var pl struct {
 		Plugins []struct {
 			ID      string `json:"plugin_id"`
@@ -351,7 +360,9 @@ func (a *App) doctor(ctx context.Context, config string) Doctor {
 			Root    string `json:"plugin_root"`
 		} `json:"plugins"`
 	}
-	if err := herdrJSON(ctx, f, &pl, "plugin", "list", "--json"); err != nil {
+	if perfilDesktop {
+		addSaude("plugin", "ok", "opcional no perfil Herdr Desktop (herdr-core)", nil)
+	} else if err := herdrJSON(ctx, f, &pl, "plugin", "list", "--json"); err != nil {
 		addSaude("plugin", "erro", err.Error(), &output.Error{
 			Code:     "herdr_plugin_list_falhou",
 			Cause:    err.Error(),
@@ -382,67 +393,71 @@ func (a *App) doctor(ctx context.Context, config string) Doctor {
 			})
 		}
 	}
-	b, err := os.ReadFile(config)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		addSaude("config", "erro", config+" não existe: orq plugin configurar", &output.Error{
-			Code:     "config_ausente",
-			Cause:    config + " não existe",
-			Recovery: "orq plugin configurar",
-		})
-	case err != nil:
-		addSaude("config", "erro", err.Error(), &output.Error{
-			Code:     "config_ilegivel",
-			Cause:    err.Error(),
-			Recovery: "confira as permissões de " + config,
-		})
-	default:
-		s, err := herdrcfg.Ler(b)
-		if err != nil {
-			addSaude("config", "erro", err.Error(), &output.Error{
-				Code:     "config_invalida",
-				Cause:    err.Error(),
-				Recovery: "corrija a sintaxe de " + config + " e rode `herdr config check`",
+	if perfilDesktop {
+		addSaude("config", "ok", "config.toml da TUI opcional no perfil Herdr Desktop", nil)
+	} else {
+		b, err := os.ReadFile(config)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			addSaude("config", "erro", config+" não existe: orq plugin configurar", &output.Error{
+				Code:     "config_ausente",
+				Cause:    config + " não existe",
+				Recovery: "orq plugin configurar",
 			})
-			break
-		}
-		linha := func(nome string, tem bool, token string) {
-			if tem {
-				addSaude(nome, "ok", token+" em "+config, nil)
+		case err != nil:
+			addSaude("config", "erro", err.Error(), &output.Error{
+				Code:     "config_ilegivel",
+				Cause:    err.Error(),
+				Recovery: "confira as permissões de " + config,
+			})
+		default:
+			s, err := herdrcfg.Ler(b)
+			if err != nil {
+				addSaude("config", "erro", err.Error(), &output.Error{
+					Code:     "config_invalida",
+					Cause:    err.Error(),
+					Recovery: "corrija a sintaxe de " + config + " e rode `herdr config check`",
+				})
+				break
+			}
+			linha := func(nome string, tem bool, token string) {
+				if tem {
+					addSaude(nome, "ok", token+" em "+config, nil)
+				} else {
+					addSaude(nome, "erro", "falta "+token+": orq plugin configurar", &output.Error{
+						Code:     "sidebar_sem_token",
+						Cause:    "falta " + token + " em " + config,
+						Recovery: "orq plugin configurar",
+					})
+				}
+			}
+			linha("sidebar agentes", s.LinhaAgentes, herdrcfg.TokenAgentes)
+			linha("sidebar espaços", s.LinhaEspacos, herdrcfg.TokenEspacos)
+			if t, ok := s.Teclas[herdrcfg.AcaoPopup]; ok {
+				addSaude("tecla popup-todos", "ok", t, nil)
 			} else {
-				addSaude(nome, "erro", "falta "+token+": orq plugin configurar", &output.Error{
-					Code:     "sidebar_sem_token",
-					Cause:    "falta " + token + " em " + config,
+				addSaude("tecla popup-todos", "erro", "sem tecla para "+herdrcfg.AcaoPopup+": orq plugin configurar", &output.Error{
+					Code:     "tecla_ausente",
+					Cause:    "sem tecla configurada para " + herdrcfg.AcaoPopup,
 					Recovery: "orq plugin configurar",
 				})
 			}
-		}
-		linha("sidebar agentes", s.LinhaAgentes, herdrcfg.TokenAgentes)
-		linha("sidebar espaços", s.LinhaEspacos, herdrcfg.TokenEspacos)
-		if t, ok := s.Teclas[herdrcfg.AcaoPopup]; ok {
-			addSaude("tecla popup-todos", "ok", t, nil)
-		} else {
-			addSaude("tecla popup-todos", "erro", "sem tecla para "+herdrcfg.AcaoPopup+": orq plugin configurar", &output.Error{
-				Code:     "tecla_ausente",
-				Cause:    "sem tecla configurada para " + herdrcfg.AcaoPopup,
-				Recovery: "orq plugin configurar",
-			})
-		}
-		if t, ok := s.Teclas[herdrcfg.AcaoCentral]; ok {
-			addSaude("tecla abrir-central", "ok", t, nil)
-		} else {
-			addSaude("tecla abrir-central", "aviso", "sem tecla para "+herdrcfg.AcaoCentral, &output.Error{
-				Code:     "tecla_central_ausente",
-				Cause:    "sem tecla configurada para " + herdrcfg.AcaoCentral,
-				Recovery: "orq plugin configurar",
-			})
-		}
-		for _, av := range s.Avisos {
-			addSaude("sidebar", "aviso", av, &output.Error{
-				Code:     "sidebar_aviso",
-				Cause:    av,
-				Recovery: "revise [ui.sidebar] em " + config,
-			})
+			if t, ok := s.Teclas[herdrcfg.AcaoCentral]; ok {
+				addSaude("tecla abrir-central", "ok", t, nil)
+			} else {
+				addSaude("tecla abrir-central", "aviso", "sem tecla para "+herdrcfg.AcaoCentral, &output.Error{
+					Code:     "tecla_central_ausente",
+					Cause:    "sem tecla configurada para " + herdrcfg.AcaoCentral,
+					Recovery: "orq plugin configurar",
+				})
+			}
+			for _, av := range s.Avisos {
+				addSaude("sidebar", "aviso", av, &output.Error{
+					Code:     "sidebar_aviso",
+					Cause:    av,
+					Recovery: "revise [ui.sidebar] em " + config,
+				})
+			}
 		}
 	}
 	if dir != "" {

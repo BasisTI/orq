@@ -13,6 +13,7 @@ import (
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/enriquecer"
 	"github.com/BasisTI/orq/internal/output"
+	orqrt "github.com/BasisTI/orq/internal/runtime"
 )
 
 func verificarContrato(o Opcoes, add func(Item), addLacuna func(string, string, string, string)) *central.ContratoDespacho {
@@ -397,42 +398,78 @@ func verificarGitSomenteLeitura(ctx context.Context, o Opcoes, add func(Item), a
 }
 
 func verificarHerdrEIdentidade(ctx context.Context, o Opcoes, cli *api.Cliente, contrato *central.ContratoDespacho, herdrOK bool, add func(Item), addLacuna func(string, string, string, string)) {
-	// Ler snapshot real do Herdr via `herdr api snapshot` (envelope result.snapshot, #436).
-	outSnap, errSnap := o.Ferramentas.Rodar(ctx, "herdr", "api", "snapshot")
-	if errSnap != nil {
-		add(Item{
-			Categoria:         "identidade",
-			Nome:              "herdr_snapshot",
-			Estado:            "erro",
-			Codigo:            "herdr_indisponivel",
-			Causa:             "não foi possível consultar `herdr api snapshot`",
-			Impacto:           "impede comprovar workspace, pane e agente reais no Herdr",
-			Correcao:          "confira se o Herdr está ativo e acessível via socket",
-			OperacoesAfetadas: []string{OpEnvioWorker},
-			Origem:            "herdr_leitura",
-		})
-		return
-	}
-	sessao, errParse := enriquecer.ParseSessaoHerdr(outSnap)
-	if errParse != nil {
-		add(Item{
-			Categoria:         "identidade",
-			Nome:              "herdr_snapshot",
-			Estado:            "erro",
-			Codigo:            "herdr_snapshot_invalido",
-			Causa:             "resposta de `herdr api snapshot` sem envelope result.snapshot válido",
-			Impacto:           "impede identificar panes e workspaces reais do Herdr",
-			Correcao:          "confira a versão do Herdr (>= " + MinHerdrVersion + ") e a integridade do servidor Herdr",
-			OperacoesAfetadas: []string{OpEnvioWorker},
-			Origem:            "herdr_leitura",
-			Observado:         map[string]any{"bytes_brutos": len(outSnap)},
-		})
-		return
+	// B3: no perfil Desktop (herdr-core), lê snapshot via hc connect sem exigir `herdr api snapshot`.
+	rtExplicito := strings.TrimSpace(o.Env("ORQ_RUNTIME"))
+	_, errHerdrBin := o.Ferramentas.Resolver("herdr")
+	_, errHCBin := o.Ferramentas.Resolver("hc")
+	ehDesktop := rtExplicito == central.RuntimeHerdrCore || strings.TrimSpace(o.Env("HC_TERMINAL_ID")) != "" || (rtExplicito == "" && errHCBin == nil && errHerdrBin != nil)
+
+	var sessao central.SessaoHerdr
+	var outSnap []byte
+	if ehDesktop {
+		hc := &orqrt.HerdrCore{
+			Ferramentas: o.Ferramentas,
+			Sessao:      strings.TrimSpace(o.Env("HC_SESSION")),
+		}
+		var errHC error
+		sessao, errHC = hc.Snapshot(ctx)
+		if errHC != nil {
+			add(Item{
+				Categoria:         "identidade",
+				Nome:              "herdr_snapshot",
+				Estado:            "erro",
+				Codigo:            "hc_indisponivel",
+				Causa:             fmt.Sprintf("não foi possível consultar snapshot do herdr-core (hc): %v", errHC),
+				Impacto:           "impede comprovar core_id e terminais reais no herdr-core",
+				Correcao:          "confira se o servidor hc está ativo e acessível em HC_SESSION",
+				OperacoesAfetadas: []string{OpEnvioWorker},
+				Origem:            "herdr_core_leitura",
+			})
+			return
+		}
+	} else {
+		// Ler snapshot real do Herdr via `herdr api snapshot` (envelope result.snapshot, #436).
+		var errSnap error
+		outSnap, errSnap = o.Ferramentas.Rodar(ctx, "herdr", "api", "snapshot")
+		if errSnap != nil {
+			add(Item{
+				Categoria:         "identidade",
+				Nome:              "herdr_snapshot",
+				Estado:            "erro",
+				Codigo:            "herdr_indisponivel",
+				Causa:             "não foi possível consultar `herdr api snapshot`",
+				Impacto:           "impede comprovar workspace, pane e agente reais no Herdr",
+				Correcao:          "confira se o Herdr está ativo e acessível via socket",
+				OperacoesAfetadas: []string{OpEnvioWorker},
+				Origem:            "herdr_leitura",
+			})
+			return
+		}
+		var errParse error
+		sessao, errParse = enriquecer.ParseSessaoHerdr(outSnap)
+		if errParse != nil {
+			add(Item{
+				Categoria:         "identidade",
+				Nome:              "herdr_snapshot",
+				Estado:            "erro",
+				Codigo:            "herdr_snapshot_invalido",
+				Causa:             "resposta de `herdr api snapshot` sem envelope result.snapshot válido",
+				Impacto:           "impede identificar panes e workspaces reais do Herdr",
+				Correcao:          "confira a versão do Herdr (>= " + MinHerdrVersion + ") e a integridade do servidor Herdr",
+				OperacoesAfetadas: []string{OpEnvioWorker},
+				Origem:            "herdr_leitura",
+				Observado:         map[string]any{"bytes_brutos": len(outSnap)},
+			})
+			return
+		}
 	}
 	bruto := inspecionarSnapshotBrutoHerdr(outSnap)
 
-	// Confrontar variáveis herdadas ($HERDR_PANE_ID, $HERDR_WORKSPACE_ID) com o snapshot real (#436).
+	// Confrontar variáveis herdadas ($HERDR_PANE_ID / $HC_TERMINAL_ID, $HERDR_WORKSPACE_ID) com o snapshot real (#436 / B3).
 	envPane := strings.TrimSpace(o.Env("HERDR_PANE_ID"))
+	if ehDesktop && envPane == "" {
+		envPane = strings.TrimSpace(o.Env("HC_TERMINAL_ID"))
+	}
 	envWS := strings.TrimSpace(o.Env("HERDR_WORKSPACE_ID"))
 	paneAlvo := strings.TrimSpace(o.PaneAlvo)
 	wsAlvo := strings.TrimSpace(o.WorkspaceAlvo)

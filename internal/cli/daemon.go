@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -22,6 +23,8 @@ import (
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/pendencias"
 	"github.com/BasisTI/orq/internal/refs"
+	"github.com/BasisTI/orq/internal/runtime"
+	"github.com/BasisTI/orq/internal/upgrade"
 	"github.com/spf13/cobra"
 )
 
@@ -31,7 +34,15 @@ func (a *App) enriquecedor(ctx context.Context) (*enriquecer.Enriquecedor, error
 	if err != nil {
 		return nil, err
 	}
-	return &enriquecer.Enriquecedor{St: st, F: enriquecer.Ferramentas{Env: a.Env}}, nil
+	f := enriquecer.Ferramentas{Env: a.Env}
+	return &enriquecer.Enriquecedor{
+		St: st,
+		F:  f,
+		ConsultarDesktop: func(c context.Context, canal string) (central.SessaoHerdr, error) {
+			hc := &runtime.HerdrCore{Ferramentas: f, Sessao: canal}
+			return hc.Snapshot(c)
+		},
+	}, nil
 }
 
 func (a *App) atualizarCmd() *cobra.Command {
@@ -250,16 +261,94 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 				return err
 			}
 			d := &enriquecer.Daemon{E: e, Socket: enriquecer.CaminhoSocket(a.Env), Tick: tick, IntervaloRemoto: remoto, Log: a.Err, Canal: a.st, Pulso: a.st, DirEstado: dir}
+			// S9: assinatura dinâmica de eventos herdr-core por canal_runtime distinto de todas as ondas/coordenadores ativos.
+			if _, errHC := e.F.Caminho("hc"); errHC == nil {
+				d.EventosDesktopCanal = func(ectx context.Context, canal string, aoEvento func()) error {
+					hc := &runtime.HerdrCore{Ferramentas: e.F, Sessao: canal, DirEstado: dir}
+					for {
+						if ectx.Err() != nil {
+							return ectx.Err()
+						}
+						ch, err := hc.AssinarEventos(ectx)
+						if err != nil {
+							select {
+							case <-ectx.Done():
+								return ectx.Err()
+							case <-time.After(5 * time.Second):
+								continue
+							}
+						}
+						for ev := range ch {
+							if ev.Kind == "snapshot" || ev.Kind == "terminal" || ev.Missed {
+								aoEvento()
+							}
+						}
+						select {
+						case <-ectx.Done():
+							return ectx.Err()
+						case <-time.After(5 * time.Second):
+						}
+					}
+				}
+			}
 			imp, err := a.importador(e.St)
 			if err != nil {
 				return err
 			}
 			imp.BaseURL, imp.Forja, imp.Log = urlWeb, e.F, func(format string, args ...any) { logw("pendências: "+format, args...) }
-			d.Pendencias = &pendencias.Servico{St: e.St, Imp: imp, Av: pendencias.Herdr{F: e.F}, DirEstado: dir, Log: func(format string, args ...any) { logw("pendências: "+format, args...) }}
+			avRoteado := pendencias.Roteado{Legado: pendencias.Herdr{F: e.F}, DirEstado: dir}
+			d.Pendencias = &pendencias.Servico{St: e.St, Imp: imp, Av: avRoteado, DirEstado: dir, Log: func(format string, args ...any) { logw("pendências: "+format, args...) }}
 			d.Specs = &enriquecer.ConferenciaSpecs{E: e, Log: func(format string, args ...any) { logw(format, args...) }}
 			d.LeituraSpecs = &enriquecer.LeituraSpecs{E: e, Log: func(format string, args ...any) { logw(format, args...) }}
 			d.Nomes = &enriquecer.Nomes{St: e.St, F: e.F, Log: func(format string, args ...any) { logw(format, args...) }}
-			d.ObservadorCI = &enriquecer.ObservadorCI{St: e.St, F: e.F, Log: func(format string, args ...any) { logw("ci: "+format, args...) }}
+			obsCI := &enriquecer.ObservadorCI{St: e.St, F: e.F, Log: func(format string, args ...any) { logw("ci: "+format, args...) }}
+			obsCI.ConsultarRecibo = func(ctx context.Context, av central.AvisoCI) (string, bool, error) {
+				if av.Vinculo == nil || av.Vinculo.Runtime != central.RuntimeHerdrCore || av.Vinculo.InstanciaReceptorID == "" {
+					return "", false, nil
+				}
+				chave := fmt.Sprintf("ci:%d:%s", av.Sinal.ID, av.Assinante)
+				sock := runtime.CaminhoSocketReceptor(dir, av.Vinculo.InstanciaReceptorID)
+				recibos, err := runtime.ConsultarRecibosReceptor(ctx, sock, av.Vinculo.InstanciaReceptorID, av.Vinculo.ID, []string{chave})
+				if err != nil {
+					return "", false, err
+				}
+				if rec, ok := recibos[chave]; ok && rec.Estado == runtime.EntregaEntregue && strings.TrimSpace(rec.ReciboID) != "" && strings.TrimSpace(rec.InstanciaID) == strings.TrimSpace(av.Vinculo.InstanciaReceptorID) {
+					return rec.ReciboID, true, nil
+				}
+				return "", false, nil
+			}
+			obsCI.Entregar = func(ctx context.Context, av central.AvisoCI) error {
+				if av.Vinculo != nil && av.Vinculo.Runtime == central.RuntimeHerdrCore {
+					hc := &runtime.HerdrCore{Ferramentas: e.F, Sessao: av.Vinculo.CanalRuntime, DirEstado: dir}
+					res, err := hc.Entregar(ctx, runtime.PedidoEntrega{
+						ChaveOperacao: fmt.Sprintf("ci:%d:%s", av.Sinal.ID, av.Assinante),
+						TipoOperacao:  "aviso_ci",
+						Vinculo:       av.Vinculo,
+						Texto:         enriquecer.TextoAvisoCI(av),
+					})
+					switch res.Estado {
+					case runtime.EntregaEntregue:
+						return nil
+					case runtime.EntregaFalhaPre, runtime.EntregaIndisponivel:
+						if err != nil {
+							return fmt.Errorf("%w: %v", enriquecer.ErrCIPreEnvio, err)
+						}
+						return fmt.Errorf("%w: %s", enriquecer.ErrCIPreEnvio, res.Motivo)
+					default:
+						// B6: EntregaIncerta ou erro após escrita no socket NUNCA vira pré-envio.
+						if err != nil {
+							return fmt.Errorf("%w: %v", enriquecer.ErrCIIncerto, err)
+						}
+						return fmt.Errorf("%w: %s", enriquecer.ErrCIIncerto, res.Motivo)
+					}
+				}
+				err := avRoteado.Legado.Avisar(ctx, pendencias.Destino{Coordenador: av.Coordenador, Pane: av.PaneID}, enriquecer.TextoAvisoCI(av))
+				if errors.Is(err, pendencias.ErrOcupado) || errors.Is(err, pendencias.ErrPreEnvio) || errors.Is(err, pendencias.ErrSemCoordenador) || errors.Is(err, pendencias.ErrSemAvisador) {
+					return fmt.Errorf("%w: %v", enriquecer.ErrCIPreEnvio, err)
+				}
+				return err
+			}
+			d.ObservadorCI = obsCI
 			// B5: acopla o produtor passivo de acompanhamento ao daemon real.
 			prodAcomp := &acompanhamento.Produtor{St: e.St}
 			if rz, errRz := limpeza.RaizesDe(a.Env); errRz == nil {
@@ -303,6 +392,42 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 	cmd.Flags().DurationVar(&esperaServidor, "espera-servidor", 0, "na partida, quanto esperar por um orq servidor que ainda não responde (0 não espera)")
 	cmd.Flags().IntVar(&prontoFD, "pronto-fd", 0, "uso interno do --detach: descritor em que avisar que o servidor respondeu")
 	_ = cmd.Flags().MarkHidden("pronto-fd")
+	cmd.AddCommand(&cobra.Command{
+		Use:   "instalar-servico",
+		Short: "Grava a unidade systemd --user do orq daemon (em primeiro plano, lendo ~/.config/orq/orq.env)",
+		Args:  cobra.NoArgs,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			caminho := upgrade.CaminhoUnidadeSystemd(a.Env)
+			if caminho == "" {
+				return usoErr("HOME ou XDG_CONFIG_HOME não definido para gravar a unidade systemd --user")
+			}
+			exe, err := os.Executable()
+			if err != nil {
+				return err
+			}
+			envFile := ""
+			if dirXDG := DirConfigXDG(a.Env); dirXDG != "" {
+				envFile = filepath.Join(dirXDG, ArquivoAmbientePlugin)
+			}
+			conteudo := upgrade.RenderizarUnidadeSystemd(exe, envFile)
+			if err := os.MkdirAll(filepath.Dir(caminho), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(caminho, []byte(conteudo), 0o644); err != nil {
+				return err
+			}
+			res := map[string]string{
+				"unidade":  caminho,
+				"binario":  exe,
+				"env_file": envFile,
+				"proximo":  "systemctl --user daemon-reload && systemctl --user enable --now orq-daemon.service",
+			}
+			return a.emit(res, func(w io.Writer) error {
+				_, err := fmt.Fprintf(w, "unidade gravada em %s\nproximo passo: %s\n", caminho, res["proximo"])
+				return err
+			})
+		},
+	})
 	return cmd
 }
 
@@ -366,7 +491,7 @@ func (a *App) desacoplarDaemon(ctx context.Context, dir string, tick, remoto, es
 	// O filho recebe o ambiente do processo e, por cima, o ORQ_* que esta execução resolveu
 	// (inclusive o do orq.env do plugin), com o diretório de estado fixado.
 	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+dir)
-	for _, k := range []string{api.VarServidor, "ORQ_HERDR_BIN", "ORQ_GLAB_BIN", "ORQ_GH_BIN", "ORQ_TAIGA_BIN", "ORQ_GIT_BIN", "ORQ_DOCKER_BIN", "ORQ_TRABALHO_DIR", "ORQ_TMP_DIR", "ORQ_LIMPEZA_AUTOMATICA", "ORQ_WEB_URL", credencial.VarTokenMaquina} {
+	for _, k := range []string{api.VarServidor, "ORQ_HERDR_BIN", "ORQ_HC_BIN", "HC_SESSION", "ORQ_RUNTIME", "ORQ_GLAB_BIN", "ORQ_GH_BIN", "ORQ_TAIGA_BIN", "ORQ_GIT_BIN", "ORQ_DOCKER_BIN", "ORQ_TRABALHO_DIR", "ORQ_TMP_DIR", "ORQ_LIMPEZA_AUTOMATICA", "ORQ_WEB_URL", credencial.VarTokenMaquina} {
 		if v := a.Env(k); v != "" {
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}

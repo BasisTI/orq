@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -36,15 +37,19 @@ type Cache struct {
 	Erro         *Erro
 }
 
-// SessaoHerdr é o valor em cache do Herdr: os panes e workspaces que existiam na consulta.
+// SessaoHerdr é o valor em cache do Herdr (legado ou herdr-core): os panes/terminais e
+// workspaces que existiam na consulta. Nunca carrega argv, telas ou ambiente bruto (A4).
 type SessaoHerdr struct {
-	Panes      map[string]PaneHerdr      `json:"panes"`
-	Workspaces map[string]WorkspaceHerdr `json:"workspaces"`
-	Tabs       map[string]TabHerdr       `json:"tabs,omitempty"`
+	Runtime      string                    `json:"runtime,omitempty"`
+	CanalRuntime string                    `json:"canal_runtime,omitempty"`
+	CoreID       string                    `json:"core_id,omitempty"`
+	Panes        map[string]PaneHerdr      `json:"panes"`
+	Workspaces   map[string]WorkspaceHerdr `json:"workspaces"`
+	Tabs         map[string]TabHerdr       `json:"tabs,omitempty"`
 }
 
-// PaneHerdr é o que o orq guarda de um pane. Status é o agent_status do Herdr (unknown num
-// pane sem agente).
+// PaneHerdr é o que o orq guarda de um pane ou terminal herdr-core. Status é o agent_status do
+// Herdr (ou o status OSC 7501 normalizado no herdr-core; unknown num pane sem agente).
 type PaneHerdr struct {
 	Status string `json:"status"`
 	Agente string `json:"agente,omitempty"`
@@ -54,6 +59,16 @@ type PaneHerdr struct {
 	WorkspaceID string            `json:"workspace_id"`
 	TabID       string            `json:"tab_id,omitempty"`
 	Tokens      map[string]string `json:"tokens,omitempty"`
+	// Campos de observação segura do herdr-core (sem argv, tela ou env bruto).
+	PID        int64             `json:"pid,omitempty"`
+	CreatedMs  int64             `json:"created_ms,omitempty"`
+	State      string            `json:"state,omitempty"`  // live | finished
+	Reason     string            `json:"reason,omitempty"` // spawn_pending | exited | killed | holder_lost ...
+	Foreground string            `json:"foreground,omitempty"`
+	Reported   bool              `json:"reported,omitempty"`
+	Turn       int64             `json:"turn,omitempty"`
+	Keep       bool              `json:"keep,omitempty"`
+	Labels     map[string]string `json:"labels,omitempty"`
 	// Cwd e CwdPrimeiroPlano são os diretórios do pane no Herdr. Só a limpeza lê (na consulta
 	// ao vivo); ficam fora do JSON do cache e do snapshot.
 	Cwd              string `json:"-"`
@@ -151,12 +166,21 @@ func (s *Store) LerCache(ctx context.Context, fonte string) (map[string]Cache, e
 			if err != nil {
 				return err
 			}
-			c, ok := out[chaveHerdr(m)]
-			out = map[string]Cache{}
-			if ok {
+			filtrado := map[string]Cache{}
+			if c, ok := out[chaveHerdr(m)]; ok {
 				c.Chave = ""
-				out[""] = c
+				filtrado[""] = c
 			}
+			// B7: devolve também as sessões particionadas da própria máquina (isoladas por máquina).
+			prefixo := "sessao:" + strconv.FormatInt(m, 10) + ":"
+			for k, c := range out {
+				if resto, ok := strings.CutPrefix(k, prefixo); ok {
+					ch := "sessao:" + resto
+					c.Chave = ch
+					filtrado[ch] = c
+				}
+			}
+			out = filtrado
 		}
 		if err := recortarCache(ctx, tx, fonte, out); err != nil {
 			return err
@@ -282,19 +306,84 @@ func (s *Store) GravarCache(ctx context.Context, fonte, chave string, valor any,
 		if err := autorizarCache(ctx, tx, fonte, chave); err != nil {
 			return err
 		}
-		// A sessão do Herdr é de cada máquina: quem a grava é ela.
-		if _, quem := UsuarioDoContexto(ctx); fonte == FonteHerdr && quem {
-			if chave != "" {
-				return uso("a sessão do Herdr não tem chave", "")
+		// A sessão do Herdr (ou herdr-core) é particionada por (maquina_id, dominio_sessao):
+		// quem a grava é a própria máquina.
+		if fonte == FonteHerdr {
+			if strings.HasPrefix(chave, "sessao:") {
+				partes := strings.SplitN(strings.TrimPrefix(chave, "sessao:"), ":", 3)
+				if len(partes) != 3 {
+					return uso("chave de sessão de cache inválida", "use sessao:<runtime>:<canal>:<core_id>")
+				}
+				rt, err := NormalizarRuntime(partes[0])
+				if err != nil || rt == "" {
+					return uso("runtime inválido na chave de cache", "")
+				}
+				if rt == RuntimeHerdrCore {
+					if err := exigirAPIDesktop(ctx, "GravarCache"); err != nil {
+						return err
+					}
+				}
+				m := int64(0)
+				if _, quem := UsuarioDoContexto(ctx); quem {
+					m, err = s.maquinaID(ctx, tx)
+					if err != nil {
+						return err
+					}
+				}
+				chave = ChaveCacheSessao(m, rt, partes[1], partes[2])
+			} else if _, quem := UsuarioDoContexto(ctx); quem {
+				if chave != "" {
+					return uso("a sessão do Herdr não tem chave", "")
+				}
+				m, err := s.maquinaID(ctx, tx)
+				if err != nil {
+					return err
+				}
+				chave = chaveHerdr(m)
 			}
-			m, err := s.maquinaID(ctx, tx)
-			if err != nil {
-				return err
+			if erro == nil && valor != nil {
+				limpo, err := validarESanitizarSessaoCache(valor)
+				if err != nil {
+					return err
+				}
+				valor = limpo
 			}
-			chave = chaveHerdr(m)
 		}
 		return s.gravarCache(ctx, tx, fonte, chave, valor, erro)
 	})
+}
+
+// validarESanitizarSessaoCache garante que o cache da fonte herdr nunca armazene endereços
+// remotos alheios (machine/t7) nem rótulos com segredos/argv/telas/env (A4).
+func validarESanitizarSessaoCache(valor any) (any, error) {
+	b, err := json.Marshal(valor)
+	if err != nil {
+		return nil, err
+	}
+	var s SessaoHerdr
+	if err := json.Unmarshal(b, &s); err != nil {
+		return valor, nil
+	}
+	for id, p := range s.Panes {
+		if strings.Contains(id, "/") {
+			return nil, uso("endereço remoto alheio não permitido no cache local: "+id, "filtre apenas terminais locais da máquina da onda")
+		}
+		if len(p.Labels) > 0 {
+			filtrados := make(map[string]string, len(p.Labels))
+			for k, v := range p.Labels {
+				kl := strings.ToLower(k)
+				if strings.Contains(kl, "token") || strings.Contains(kl, "secret") || strings.Contains(kl, "password") || strings.Contains(kl, "env") || strings.Contains(kl, "argv") {
+					continue
+				}
+				filtrados[k] = v
+			}
+			p.Labels = filtrados
+		}
+		p.Cwd = ""
+		p.CwdPrimeiroPlano = ""
+		s.Panes[id] = p
+	}
+	return s, nil
 }
 
 func (s *Store) gravarCache(ctx context.Context, tx *tx, fonte, chave string, valor any, erro *Erro) error {
@@ -746,8 +835,8 @@ func lerHerdr(ctx context.Context, q querier) (herdrCache, error) {
 	return herdrDe(cs, m), nil
 }
 
-func herdrDe(cs map[string]Cache, maquina int64) herdrCache {
-	c, ok := cs[chaveHerdr(maquina)]
+func herdrDeChave(cs map[string]Cache, chave string) herdrCache {
+	c, ok := cs[chave]
 	if !ok {
 		return herdrCache{}
 	}
@@ -761,30 +850,62 @@ func herdrDe(cs map[string]Cache, maquina int64) herdrCache {
 	return h
 }
 
-// herdrPorMaquina lê o cache do Herdr uma vez por leitura e entrega a sessão de cada máquina.
+func herdrDe(cs map[string]Cache, maquina int64) herdrCache {
+	return herdrDeChave(cs, chaveHerdr(maquina))
+}
+
+// herdrPorMaquina lê o cache do Herdr uma vez por leitura e entrega a sessão de cada máquina/domínio.
 type herdrPorMaquina struct {
-	q      querier
-	linhas map[string]Cache
-	lidas  map[int64]herdrCache
+	q           querier
+	linhas      map[string]Cache
+	lidas       map[int64]herdrCache
+	lidasSessao map[string]herdrCache
 }
 
 func novoHerdrPorMaquina(q querier) *herdrPorMaquina {
-	return &herdrPorMaquina{q: q, lidas: map[int64]herdrCache{}}
+	return &herdrPorMaquina{q: q, lidas: map[int64]herdrCache{}, lidasSessao: map[string]herdrCache{}}
+}
+
+func (p *herdrPorMaquina) carregarLinhas(ctx context.Context) error {
+	if p.linhas != nil {
+		return nil
+	}
+	cs, err := lerCache(ctx, p.q, FonteHerdr)
+	if err != nil {
+		return err
+	}
+	p.linhas = cs
+	return nil
 }
 
 func (p *herdrPorMaquina) de(ctx context.Context, maquina int64) (herdrCache, error) {
 	if h, ok := p.lidas[maquina]; ok {
 		return h, nil
 	}
-	if p.linhas == nil {
-		cs, err := lerCache(ctx, p.q, FonteHerdr)
-		if err != nil {
-			return herdrCache{}, err
-		}
-		p.linhas = cs
+	if err := p.carregarLinhas(ctx); err != nil {
+		return herdrCache{}, err
 	}
 	p.lidas[maquina] = herdrDe(p.linhas, maquina)
 	return p.lidas[maquina], nil
+}
+
+func (p *herdrPorMaquina) deSessao(ctx context.Context, maquina int64, runtime, canal, coreID string) (herdrCache, error) {
+	ch := ChaveCacheSessao(maquina, runtime, canal, coreID)
+	if h, ok := p.lidasSessao[ch]; ok {
+		return h, nil
+	}
+	if err := p.carregarLinhas(ctx); err != nil {
+		return herdrCache{}, err
+	}
+	h := herdrDeChave(p.linhas, ch)
+	// Delta de B7: no Herdr legado (runtime vazio ou "herdr"), o coletor grava sob a chave padrão
+	// da máquina mesmo quando HERDR_SOCKET_PATH/HERDR_SESSION foi registrado em canal_runtime.
+	// Em herdr-core nunca há fallback: o isolamento por sessão (canal + core_id) é estrito.
+	if h.linha == nil && (runtime == "" || runtime == RuntimeHerdr) {
+		h = herdrDe(p.linhas, maquina)
+	}
+	p.lidasSessao[ch] = h
+	return h, nil
 }
 
 // maquinaDoCoord é a máquina do registro mais recente do coordenador (0 sem máquina).
@@ -932,10 +1053,22 @@ func (s *Store) carregarFontes(ctx context.Context, q querier) (map[string]Fonte
 		if c, ok := cs[chaveHerdr(m)]; ok {
 			herdr.ConsultadoEm, herdr.AtualizadoEm = maisNovo(herdr.ConsultadoEm, &c.ConsultadoEm), maisNovo(herdr.AtualizadoEm, c.ValorEm)
 		}
+		prefixo := "sessao:" + strconv.FormatInt(m, 10) + ":"
+		for k, c := range cs {
+			if strings.HasPrefix(k, prefixo) {
+				herdr.ConsultadoEm, herdr.AtualizadoEm = maisNovo(herdr.ConsultadoEm, &c.ConsultadoEm), maisNovo(herdr.AtualizadoEm, c.ValorEm)
+			}
+		}
 	}
 	for _, m := range erros {
 		if c, ok := cs[chaveHerdr(m)]; ok && herdr.Erro == nil {
 			herdr.Erro = c.Erro
+		}
+		prefixo := "sessao:" + strconv.FormatInt(m, 10) + ":"
+		for k, c := range cs {
+			if strings.HasPrefix(k, prefixo) && herdr.Erro == nil && c.Erro != nil {
+				herdr.Erro = c.Erro
+			}
 		}
 	}
 	out[FonteHerdr] = herdr

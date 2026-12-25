@@ -65,7 +65,7 @@ func (s *Store) snapshot(ctx context.Context, incluirEncerradas, comPanesCoord b
 		sw.PanesCoord = map[int64]PaneCoordApresentacao{}
 	}
 	err := s.ler(ctx, func(tx *tx) error {
-		cs, err := listarCoords(ctx, tx)
+		cs, err := s.listarCoords(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -93,7 +93,7 @@ func (s *Store) snapshot(ctx context.Context, incluirEncerradas, comPanesCoord b
 					return err
 				}
 			}
-			h, err := herdr.de(ctx, maquina)
+			h, err := herdr.deSessao(ctx, maquina, c.Runtime, c.CanalRuntime, c.CoreID)
 			if err != nil {
 				return err
 			}
@@ -103,11 +103,16 @@ func (s *Store) snapshot(ctx context.Context, incluirEncerradas, comPanesCoord b
 					if os[i].Maquina != nil {
 						maqOnda = os[i].Maquina.ID
 					}
-					ho, err := herdr.de(ctx, maqOnda)
+					ho, err := herdr.deSessao(ctx, maqOnda, os[i].Runtime, os[i].CanalRuntime, os[i].CoreID)
 					if err != nil {
 						return err
 					}
-					if p := ho.paneCoordApresentacao(panesOnda[os[i].ID], os[i].Maquina != nil && !os[i].Maquina.Online); p != nil {
+					paneAlvo := panesOnda[os[i].ID]
+					if os[i].Runtime == RuntimeHerdrCore && os[i].VinculoInstancia != nil && os[i].VinculoInstancia.PaneID != "" {
+						p := os[i].VinculoInstancia.PaneID
+						paneAlvo = &p
+					}
+					if p := ho.paneCoordApresentacao(paneAlvo, os[i].Maquina != nil && !os[i].Maquina.Online); p != nil {
 						sw.PanesCoord[os[i].ID] = *p
 					}
 				}

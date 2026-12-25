@@ -16,11 +16,11 @@ import (
 // existiram em commits intermediários do PR #78. Na v14, o piso é v10 (faixa contínua 10..14),
 // cobrindo v10 e v13 já publicadas e as intermediárias v11/v12. Na v15, o piso sobe para v13
 // (encerrando v10/v11/v12); na v16, sobe para v14 (encerrando v13).
-// Na v18, o piso era v16 (faixa 16..18), encerrando v15; na v19, sobe para v17 (faixa
-// contínua 17..19), encerrando v16 e cobrindo as versões publicadas 17, 18 e 19.
-const VersaoMinima = 17
+// Na v19, o piso era v17 (faixa 17..19), encerrando v16; na v20, sobe para v18 (faixa
+// contínua 18..20), encerrando v17 e cobrindo as versões publicadas 18, 19 e 20 (US #159).
+const VersaoMinima = 18
 
-var versoesPublicadasJanela = []int{17, 18, 19}
+var versoesPublicadasJanela = []int{18, 19, 20}
 
 // Cabeçalhos informativos de compatibilidade e aviso antecipado enviados nas respostas HTTP,
 // além do cabeçalho opcional X-Orq-Componente enviado por clientes v14+ ("daemon" ou "cli").
@@ -160,6 +160,11 @@ var versaoMinimaMetodo = map[string]int{
 	"ConfirmarCursorAcompanhamento":         19,
 	"RegistrarMetricaAcompanhamento":        19,
 	"ConsultarMetricasAcompanhamento":       19,
+	"ConsultarVinculoInstancia":             20,
+	"ReservarAvisosCI":                      20,
+	"ConfirmarEntregaAvisoCI":               20,
+	"AvisosIncertosParaReconciliar":         20,
+	"AvisosCIIncertosParaReconciliar":       20,
 }
 
 // versaoMinimaRota delimita rotas HTTP dedicadas (fora de /rpc/) que exigem versão mínima
@@ -228,6 +233,7 @@ func (o OrigemRequisicao) PodeRegistrarRecusa() bool {
 var metodosDaemonExclusivos = map[string]bool{
 	"PulsarMaquina":                         true,
 	"AvisosPendentes":                       true,
+	"AvisosIncertosParaReconciliar":         true,
 	"MarcarAvisada":                         true,
 	"MarcarAvisadas":                        true,
 	"ReservarAvisos":                        true,
@@ -247,6 +253,9 @@ var metodosDaemonExclusivos = map[string]bool{
 	"GravarErroLeituraSpec":                 true,
 	"EncerrarOndaSePronta":                  true,
 	"AvisosCIPendentes":                     true,
+	"AvisosCIIncertosParaReconciliar":       true,
+	"ReservarAvisosCI":                      true,
+	"ConfirmarEntregaAvisoCI":               true,
 	"MarcarAvisoCIEntregue":                 true,
 	"RegistrarFalhaAvisoCI":                 true,
 	"RegistrarObservacaoCI":                 true,

@@ -810,7 +810,15 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	// commit) nunca liberem o lock nem permitam adoção de sessão substituta na retomada.
 	// Caso ainda não haja sessão no snapshot, fixa somente o painel esperado (sem sessão) e mantém a
 	// restrição até observar a primeira sessão válida nesse mesmo painel esperado.
-	if agenteVivo && sessaoSnapshot != "" && segurandoVinculoLock {
+	// B3 (R4): no herdr-core o Endereço devolvido por CriarTab é apenas marcador sintético
+	// ("headless:<core>"). Nunca persiste nem renova o marcador sintético: o endereço real
+	// (ex.: "t1") só existe depois de StartAgente e será adotado uma única vez lá.
+	_, ehHerdrCore := ad.Herdr.(*ExecHerdrCore)
+	paneSintetico := strings.HasPrefix(paneEsperado, "headless")
+	adiarVinculoPane := !agenteVivo && (paneSintetico || ehHerdrCore)
+	if adiarVinculoPane {
+		// aguarda StartAgente para persistir o pane real
+	} else if agenteVivo && sessaoSnapshot != "" && segurandoVinculoLock {
 		if perr := persistirVinculoSessao(tabEsperada, paneEsperado, sessaoSnapshot); perr != nil {
 			return res, perr
 		}
@@ -824,7 +832,7 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	// Fixa o painel esperado na reserva via RenovarReserva (mantendo fencing).
 	// Quando a sessão do snapshot já foi vinculada acima, segurandoVinculoLock já é false e
 	// liberarVinculoSemObservacao() não altera o lock concluído nem apaga o vínculo gravado.
-	if paneEsperado != "" {
+	if paneEsperado != "" && !adiarVinculoPane {
 		if _, rerr := st.RenovarReserva(ctx, coord, central.PedidoRenovacao{
 			ID:      reserva.ID,
 			Dono:    coordNome,
@@ -837,7 +845,30 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		}
 	}
 
-	// 7. Inicia o agente via herdr-workers.sh start se ainda não está vivo.
+	// 7. Inicia o agente via herdr-workers.sh start (ou terminal.run headless no herdr-core) se ainda não está vivo.
+	if hcAd, okHC := ad.Herdr.(*ExecHerdrCore); okHC {
+		if hcAd.LabelsBase == nil {
+			hcAd.LabelsBase = map[string]string{}
+		}
+		if hcAd.LabelsBase["orq.tentativa_id"] == "" {
+			hcAd.LabelsBase["orq.tentativa_id"] = fmt.Sprintf("desp-%d-r%d-t%d", ex.ID, opts.Rodada, opts.Tentativa)
+		}
+		if hcAd.LabelsBase["orq.onda"] == "" && opts.OndaID > 0 {
+			hcAd.LabelsBase["orq.onda"] = fmt.Sprintf("%d", opts.OndaID)
+		}
+		if hcAd.LabelsBase["orq.us"] == "" && opts.US.Chave() != "" {
+			hcAd.LabelsBase["orq.us"] = opts.US.Chave()
+		}
+		if hcAd.LabelsBase["orq.papel"] == "" && opts.Papel != "" {
+			hcAd.LabelsBase["orq.papel"] = opts.Papel
+		}
+		if hcAd.LabelsBase["orq.rodada"] == "" && opts.Rodada > 0 {
+			hcAd.LabelsBase["orq.rodada"] = fmt.Sprintf("%d", opts.Rodada)
+		}
+		if hcAd.ChaveEnvio == "" {
+			hcAd.ChaveEnvio = fmt.Sprintf("despacho:%d:%s:%s:r%d:t%d", ex.ID, opts.US.Chave(), opts.Papel, opts.Rodada, opts.Tentativa)
+		}
+	}
 	if !agenteVivo && paneEsperado != "" && agenteNome != "" {
 		stRes, stErr := ad.Herdr.StartAgente(ctx, kindEsperado, agenteNome, paneEsperado, opts.ArgsAgente)
 		if stErr != nil || stRes.Sinal == "falhou" || stRes.Sinal == "uso" {
@@ -848,6 +879,46 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 				EtapaAtual: "start_agente", Estado: central.DespachoFalhaParcial, MotivoErro: &mot,
 			})
 			return res, erroConflito("start_agente_falhou", mot, "verifique o pane e tente novamente")
+		}
+		// B3 (R4): no herdr-core, adota e persiste o endereço real (ex.: t1) retornado por StartAgente
+		// em vez de manter o marcador sintético "headless:...". Persiste/renova UMA única vez já com o
+		// endereço real (zero pane_divergente) e mantém o vínculo do receptor real da tentativa.
+		if ehHerdrCore || paneSintetico {
+			realPane := ""
+			if len(stRes.Resultados) > 0 {
+				realPane = strings.TrimSpace(stRes.Resultados[0].Pane)
+			}
+			if realPane == "" || strings.HasPrefix(realPane, "headless") {
+				if hcAd, ok := ad.Herdr.(*ExecHerdrCore); ok && hcAd.Vinculo != nil {
+					if p := strings.TrimSpace(hcAd.Vinculo.PaneID); p != "" && !strings.HasPrefix(p, "headless") {
+						realPane = p
+					}
+				}
+			}
+			if realPane == "" || strings.HasPrefix(realPane, "headless") {
+				liberarVinculoSemObservacao()
+				mot := fmt.Sprintf("StartAgente não retornou endereço real de pane para herdr-core (obtido %q)", realPane)
+				_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+					ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+					EtapaAtual: "start_agente", Estado: central.DespachoFalhaParcial, MotivoErro: &mot,
+				})
+				return res, erroConflito("start_agente_sem_pane", mot, "verifique o terminal real no Herdr Desktop")
+			}
+			paneEsperado = realPane
+			if perr := persistirVinculoPane(tabEsperada, paneEsperado); perr != nil {
+				liberarVinculoSemObservacao()
+				return res, perr
+			}
+			if _, rerr := st.RenovarReserva(ctx, coord, central.PedidoRenovacao{
+				ID:      reserva.ID,
+				Dono:    coordNome,
+				Geracao: reserva.Geracao,
+				PaneID:  &paneEsperado,
+				TTLMS:   opts.TTLReserva.Milliseconds(),
+			}); rerr != nil {
+				liberarVinculoSemObservacao()
+				return res, rerr
+			}
 		}
 	}
 
@@ -1095,10 +1166,11 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		confMot = prErr.Error()
 	case prRes.Sinal == "entregue":
 		confSessao = prRes.Sessao
-		if confSessao == "" {
+		_, ehHerdrCore := ad.Herdr.(*ExecHerdrCore)
+		if confSessao == "" && !ehHerdrCore {
 			confSessao = sessaoID
 		}
-		if confSessao != sessaoID || (prRes.Agente != "" && prRes.Agente != agenteNome) {
+		if confSessao == "" || confSessao != sessaoID || (prRes.Agente != "" && prRes.Agente != agenteNome) {
 			confRes = "nao_confirmado"
 			confEvid = fmt.Sprintf("entregue_evidencia_divergente:agente=%q,sessao=%q", prRes.Agente, prRes.Sessao)
 			confMot = fmt.Sprintf("confirmação do transporte divergiu do destino vinculado (agente=%q esperado=%q, sessao=%q esperada=%q); entrega marcada como incerta", prRes.Agente, agenteNome, confSessao, sessaoID)

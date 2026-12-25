@@ -40,7 +40,12 @@ func (s *Servico) avisarMensagens(ctx context.Context, atendidos map[string]bool
 		if a.Pane != nil {
 			pane = *a.Pane
 		}
-		err := s.Av.Avisar(ctx, Destino{Coordenador: a.Coordenador, Pane: pane}, TextoAvisoMensagem(a.Mensagem))
+		err := s.Av.Avisar(ctx, Destino{
+			Coordenador:   a.Coordenador,
+			Pane:          pane,
+			Vinculo:       a.Vinculo,
+			ChaveOperacao: fmt.Sprintf("msg:%d:%s", a.Mensagem.ID, a.Mensagem.EnviadaEm),
+		}, TextoAvisoMensagem(a.Mensagem))
 		switch {
 		case err == nil:
 			s.ultimoErro = ""

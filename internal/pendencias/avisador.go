@@ -17,6 +17,7 @@ import (
 	"github.com/BasisTI/orq/internal/enriquecer"
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
+	"github.com/BasisTI/orq/internal/runtime"
 )
 
 // Erros que um Avisador devolve para o ciclo decidir o que fazer com o aviso.
@@ -31,10 +32,64 @@ var (
 	ErrPreEnvio = errors.New("falha antes do envio")
 )
 
-// Destino é o coordenador que recebe o aviso.
+// Destino é o coordenador que recebe o aviso, carregando o vínculo imutável de instância
+// fixado na criação da onda (A1 / R2 #1).
 type Destino struct {
-	Coordenador string
-	Pane        string // pane do Herdr; vazio se o coordenador não tem pane registrado
+	Coordenador   string
+	Pane          string // pane do Herdr ou address no herdr-core
+	Vinculo       *central.VinculoInstancia
+	ChaveOperacao string                // chave idempotente durável da operação/lote
+	ChavesItens   []string              // S12: chaves unitárias por item/versão (resiliente a reagrupamento A+B -> A+C)
+	Itens         []runtime.ItemEntrega // S12: texto individual por item para não reenviar itens já entregues
+}
+
+// Roteado encaminha o aviso conforme o runtime fixado na onda:
+//   - herdr-core: entrega segura exclusiva via receptor dedicado por instância (bloqueia sem receptor);
+//   - herdr legado: herdr agent get + herdr agent prompt.
+type Roteado struct {
+	Legado    Herdr
+	DirEstado string
+	Desktop   *runtime.HerdrCore // opcional; se nil, instancia a partir de Legado.F e DirEstado
+}
+
+func (r Roteado) Avisar(ctx context.Context, d Destino, texto string) error {
+	if d.Vinculo != nil && d.Vinculo.Runtime == central.RuntimeHerdrCore {
+		hc := r.Desktop
+		if hc == nil {
+			hc = &runtime.HerdrCore{
+				Ferramentas: r.Legado.F,
+				Sessao:      d.Vinculo.CanalRuntime,
+				DirEstado:   r.DirEstado,
+			}
+		}
+		chave := strings.TrimSpace(d.ChaveOperacao)
+		if chave == "" {
+			chave = fmt.Sprintf("aviso:%s:%d:%s", d.Coordenador, d.Vinculo.ID, texto)
+		}
+		res, err := hc.Entregar(ctx, runtime.PedidoEntrega{
+			ChaveOperacao: chave,
+			ChavesItens:   d.ChavesItens,
+			Itens:         d.Itens,
+			TipoOperacao:  "aviso_pendencia",
+			Vinculo:       d.Vinculo,
+			Texto:         texto,
+		})
+		switch res.Estado {
+		case runtime.EntregaEntregue:
+			return nil
+		case runtime.EntregaFalhaPre, runtime.EntregaIndisponivel:
+			if err != nil {
+				return fmt.Errorf("%w: %v", ErrPreEnvio, err)
+			}
+			return fmt.Errorf("%w: %s", ErrPreEnvio, res.Motivo)
+		default:
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: %s", runtime.ErrEntregaIncerta, res.Motivo)
+		}
+	}
+	return r.Legado.Avisar(ctx, d, texto)
 }
 
 // Avisador entrega um texto de uma linha ao coordenador. O acoplamento com o Herdr fica só aqui:
@@ -252,19 +307,121 @@ func chaveDuravelDeAviso(a central.Aviso) central.ChaveAvisoEntrega {
 			}
 		}
 	}
-	return central.ChaveAvisoEntrega{
-		Chave:       central.ChaveDuravelAviso(a),
-		OndaID:      a.Pendencia.OndaID,
-		Projeto:     us.Projeto,
-		Ref:         us.Ref,
-		Coordenador: a.Coordenador,
-		TipoEfeito:  efeito,
-		Referencia:  a.Pendencia.Chave,
-		Versao:      a.Pendencia.RespostaVersao,
-		TipoAviso:   a.Tipo,
-		PendNumero:  a.Pendencia.Numero,
-		ItensVersao: itensVer,
+	var vinculoID *int64
+	if a.Vinculo != nil && a.Vinculo.ID > 0 {
+		id := a.Vinculo.ID
+		vinculoID = &id
 	}
+	return central.ChaveAvisoEntrega{
+		Chave:              central.ChaveDuravelAviso(a),
+		OndaID:             a.Pendencia.OndaID,
+		Projeto:            us.Projeto,
+		Ref:                us.Ref,
+		Coordenador:        a.Coordenador,
+		VinculoInstanciaID: vinculoID,
+		TipoEfeito:         efeito,
+		Referencia:         a.Pendencia.Chave,
+		Versao:             a.Pendencia.RespostaVersao,
+		TipoAviso:          a.Tipo,
+		PendNumero:         a.Pendencia.Numero,
+		ItensVersao:        itensVer,
+	}
+}
+
+// reconciliarIncertas busca os avisos duráveis em 'incerta' no escopo Desktop e consulta o
+// receptor dedicado de cada vínculo, promovendo para 'entregue' somente com recibo válido
+// (Estado=='entregue', ReciboID não vazio e InstanciaID coincidente), sem reenviar texto (S12).
+func (s *Servico) reconciliarIncertas(ctx context.Context, emissor string) error {
+	if s.DirEstado == "" {
+		return nil
+	}
+	avisos, err := s.St.AvisosIncertosParaReconciliar(ctx)
+	if err != nil {
+		// Compatibilidade graciosa com servidor/cliente API < v20 (método novo): sem lista.
+		if output.AsError(err).Code == "operacao_incompativel_versao" {
+			return nil
+		}
+		return err
+	}
+	type grupoInc struct {
+		vinculo *central.VinculoInstancia
+		avisos  []central.Aviso
+	}
+	grupos := map[string]*grupoInc{}
+	var ordem []string
+	for _, a := range avisos {
+		if a.Vinculo == nil || a.Vinculo.Runtime != central.RuntimeHerdrCore || strings.TrimSpace(a.Vinculo.InstanciaReceptorID) == "" {
+			continue
+		}
+		k := fmt.Sprintf("v%d:%s", a.Vinculo.ID, a.Vinculo.InstanciaReceptorID)
+		g, ok := grupos[k]
+		if !ok {
+			g = &grupoInc{vinculo: a.Vinculo}
+			grupos[k] = g
+			ordem = append(ordem, k)
+		}
+		g.avisos = append(g.avisos, a)
+	}
+	for _, k := range ordem {
+		if ctx.Err() != nil {
+			break
+		}
+		g := grupos[k]
+		inst := g.vinculo.InstanciaReceptorID
+		sock := runtime.CaminhoSocketReceptor(s.DirEstado, inst)
+		// Monta o mapa de todas as chaves unitárias a consultar e a relação por aviso.
+		chavesPorAviso := make([][]string, len(g.avisos))
+		var todas []string
+		vistas := map[string]bool{}
+		for i, a := range g.avisos {
+			p := chaveDuravelDeAviso(a)
+			var chaves []string
+			if len(p.ItensVersao) > 0 {
+				for cod, ver := range p.ItensVersao {
+					chaves = append(chaves, fmt.Sprintf("aviso:%s:%s:%s:%s:v%d", p.Coordenador, central.TipoEfeitoRespostaItem, p.Referencia, cod, ver))
+				}
+			} else {
+				chaves = append(chaves, p.Chave)
+			}
+			chavesPorAviso[i] = chaves
+			for _, ch := range chaves {
+				if !vistas[ch] {
+					vistas[ch] = true
+					todas = append(todas, ch)
+				}
+			}
+		}
+		if len(todas) == 0 {
+			continue
+		}
+		recibos, errRec := runtime.ConsultarRecibosReceptor(ctx, sock, inst, g.vinculo.ID, todas)
+		if errRec != nil {
+			// Receptor fora do ar neste ciclo: mantém 'incerta' e tenta no próximo.
+			continue
+		}
+		for i, a := range g.avisos {
+			reciboID := ""
+			todosOK := len(chavesPorAviso[i]) > 0
+			for _, ch := range chavesPorAviso[i] {
+				rec, ok := recibos[ch]
+				if !ok || rec.Estado != runtime.EntregaEntregue || strings.TrimSpace(rec.ReciboID) == "" || strings.TrimSpace(rec.InstanciaID) != inst {
+					todosOK = false
+					break
+				}
+				if reciboID == "" {
+					reciboID = strings.TrimSpace(rec.ReciboID)
+				}
+			}
+			if !todosOK || reciboID == "" {
+				continue
+			}
+			p := chaveDuravelDeAviso(a)
+			if errConf := s.St.ConfirmarEntregaAvisos(ctx, emissor, []central.ChaveAvisoEntrega{p}, central.StatusAvisoEntregue, "recibo:"+reciboID); errConf != nil {
+				s.logf("reconciliação de aviso incerto %s falhou: %v", p.Chave, errConf)
+			}
+		}
+	}
+	return nil
 }
 
 // Avisar entrega os avisos devidos (pendências e mensagens ao coordenador). Consolida em um
@@ -284,12 +441,20 @@ func (s *Servico) Avisar(ctx context.Context) error {
 	}
 	emissor := s.idEmissor()
 
+	// S12: antes do ciclo normal, reconciliação SOMENTE-LEITURA de avisos em 'incerta':
+	// consulta recibos no receptor dedicado e promove para 'entregue' sem jamais reenviar texto.
+	if errRec := s.reconciliarIncertas(ctx, emissor); errRec != nil && primeiro == nil {
+		primeiro = errRec
+	}
+
 	// 1. Primeiro conclui marcações pendentes de avisos já entregues (sem reenviar prompt).
-	// 2. Agrupa os avisos restantes por coordenador mantendo a ordem de aparição.
+	// 2. Agrupa os avisos restantes por (coordenador, vinculo_instancia_id) mantendo a ordem de aparição.
 	type grupoCoord struct {
-		coord  string
-		pane   string
-		avisos []central.Aviso
+		chaveGrupo string
+		coord      string
+		pane       string
+		vinculo    *central.VinculoInstancia
+		avisos     []central.Aviso
 	}
 	grupos := []*grupoCoord{}
 	idxGrupo := map[string]*grupoCoord{}
@@ -307,14 +472,18 @@ func (s *Servico) Avisar(ctx context.Context) error {
 			}
 			continue
 		}
-		g, ok := idxGrupo[a.Coordenador]
+		chaveGrupo := a.Coordenador
+		if a.Vinculo != nil && a.Vinculo.ID > 0 {
+			chaveGrupo = fmt.Sprintf("%s#v%d", a.Coordenador, a.Vinculo.ID)
+		}
+		g, ok := idxGrupo[chaveGrupo]
 		if !ok {
 			pane := ""
 			if a.Pane != nil {
 				pane = *a.Pane
 			}
-			g = &grupoCoord{coord: a.Coordenador, pane: pane}
-			idxGrupo[a.Coordenador] = g
+			g = &grupoCoord{chaveGrupo: chaveGrupo, coord: a.Coordenador, pane: pane, vinculo: a.Vinculo}
+			idxGrupo[chaveGrupo] = g
 			grupos = append(grupos, g)
 		}
 		g.avisos = append(g.avisos, a)
@@ -351,19 +520,107 @@ func (s *Servico) Avisar(ctx context.Context) error {
 				continue
 			}
 		}
+		// S12: se algum pedido não foi reservado (ex.: reserva anterior expirou para 'incerta'),
+		// consulta recibos no receptor dedicado da instância para promover confirmados sem reenviar.
+		if usandoReservaDuravel && len(reservadas) < len(pedidos) && g.vinculo != nil && g.vinculo.Runtime == central.RuntimeHerdrCore && g.vinculo.InstanciaReceptorID != "" && s.DirEstado != "" {
+			resSet := map[string]bool{}
+			for _, r := range reservadas {
+				resSet[r.Chave] = true
+			}
+			var naoReservados []central.ChaveAvisoEntrega
+			var chavesConsulta []string
+			for _, p := range pedidos {
+				if resSet[p.Chave] {
+					continue
+				}
+				naoReservados = append(naoReservados, p)
+				if len(p.ItensVersao) > 0 {
+					for cod, ver := range p.ItensVersao {
+						chavesConsulta = append(chavesConsulta, fmt.Sprintf("aviso:%s:%s:%s:%s:v%d", p.Coordenador, central.TipoEfeitoRespostaItem, p.Referencia, cod, ver))
+					}
+				} else {
+					chavesConsulta = append(chavesConsulta, p.Chave)
+				}
+			}
+			if len(chavesConsulta) > 0 {
+				sock := runtime.CaminhoSocketReceptor(s.DirEstado, g.vinculo.InstanciaReceptorID)
+				if recibos, errRec := runtime.ConsultarRecibosReceptor(ctx, sock, g.vinculo.InstanciaReceptorID, g.vinculo.ID, chavesConsulta); errRec == nil {
+					for _, p := range naoReservados {
+						reciboID := ""
+						if len(p.ItensVersao) > 0 {
+							todosOK := true
+							for cod, ver := range p.ItensVersao {
+								k := fmt.Sprintf("aviso:%s:%s:%s:%s:v%d", p.Coordenador, central.TipoEfeitoRespostaItem, p.Referencia, cod, ver)
+								rec, ok := recibos[k]
+								if !ok || rec.Estado != runtime.EntregaEntregue || rec.ReciboID == "" || rec.InstanciaID != g.vinculo.InstanciaReceptorID {
+									todosOK = false
+									break
+								}
+								reciboID = rec.ReciboID
+							}
+							if !todosOK {
+								reciboID = ""
+							}
+						} else if rec, ok := recibos[p.Chave]; ok && rec.Estado == runtime.EntregaEntregue && rec.ReciboID != "" && rec.InstanciaID == g.vinculo.InstanciaReceptorID {
+							reciboID = rec.ReciboID
+						}
+						if reciboID != "" {
+							_ = s.St.ConfirmarEntregaAvisos(ctx, emissor, []central.ChaveAvisoEntrega{p}, central.StatusAvisoEntregue, "recibo:"+reciboID)
+						}
+					}
+				}
+			}
+		}
 		if len(reservadas) == 0 {
 			continue
 		}
 		enviar := make([]central.Aviso, 0, len(reservadas))
+		itensEntrega := make([]runtime.ItemEntrega, 0, len(reservadas))
 		for _, r := range reservadas {
+			var av central.Aviso
+			var achou bool
 			if a, ok := mapaAviso[r.Chave]; ok {
-				enviar = append(enviar, a)
+				av, achou = a, true
 			} else if a, ok := mapaRef[r.Referencia+"|"+r.TipoAviso]; ok {
-				enviar = append(enviar, a)
+				av, achou = a, true
+			}
+			if !achou {
+				continue
+			}
+			enviar = append(enviar, av)
+			txtItem := TextoAvisoLote([]central.Aviso{av}, baseURL)
+			if len(r.ItensVersao) > 0 {
+				for cod, ver := range r.ItensVersao {
+					k := fmt.Sprintf("aviso:%s:%s:%s:%s:v%d", r.Coordenador, central.TipoEfeitoRespostaItem, r.Referencia, cod, ver)
+					itensEntrega = append(itensEntrega, runtime.ItemEntrega{Chave: k, Texto: txtItem})
+				}
+			} else {
+				itensEntrega = append(itensEntrega, runtime.ItemEntrega{Chave: r.Chave, Texto: txtItem})
 			}
 		}
 		texto := TextoAvisoLote(enviar, baseURL)
-		err := s.Av.Avisar(ctx, Destino{Coordenador: g.coord, Pane: g.pane}, texto)
+		chavesLote := make([]string, 0, len(reservadas))
+		chavesItens := make([]string, 0, len(reservadas))
+		for _, r := range reservadas {
+			chavesLote = append(chavesLote, r.Chave)
+			if len(r.ItensVersao) > 0 {
+				for cod, ver := range r.ItensVersao {
+					chavesItens = append(chavesItens, fmt.Sprintf("aviso:%s:%s:%s:%s:v%d", r.Coordenador, central.TipoEfeitoRespostaItem, r.Referencia, cod, ver))
+				}
+			} else {
+				chavesItens = append(chavesItens, r.Chave)
+			}
+		}
+		sort.Strings(chavesLote)
+		sort.Strings(chavesItens)
+		err := s.Av.Avisar(ctx, Destino{
+			Coordenador:   g.coord,
+			Pane:          g.pane,
+			Vinculo:       g.vinculo,
+			ChaveOperacao: strings.Join(chavesLote, "|"),
+			ChavesItens:   chavesItens,
+			Itens:         itensEntrega,
+		}, texto)
 		switch {
 		case err == nil:
 			s.ultimoErro = ""

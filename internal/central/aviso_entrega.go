@@ -35,38 +35,65 @@ const TTLReservaAvisoPadrao = 2 * time.Minute
 
 // ChaveAvisoEntrega descreve a identidade durável de um efeito a entregar/consumir.
 type ChaveAvisoEntrega struct {
-	Chave       string         `json:"chave"`
-	OndaID      int64          `json:"onda_id"`
-	Projeto     string         `json:"projeto"`
-	Ref         int            `json:"ref"`
-	Coordenador string         `json:"coordenador"`
-	TipoEfeito  string         `json:"tipo_efeito"`
-	Referencia  string         `json:"referencia"`
-	Versao      int            `json:"versao"`
-	TipoAviso   string         `json:"tipo_aviso,omitempty"` // abertura | resposta
-	PendNumero  int            `json:"pend_numero,omitempty"`
-	ItensVersao map[string]int `json:"itens_versao,omitempty"` // B5: item_codigo -> resposta_versao entregue
+	Chave              string         `json:"chave"`
+	OndaID             int64          `json:"onda_id"`
+	Projeto            string         `json:"projeto"`
+	Ref                int            `json:"ref"`
+	Coordenador        string         `json:"coordenador"`
+	VinculoInstanciaID *int64         `json:"vinculo_instancia_id,omitempty"`
+	TipoEfeito         string         `json:"tipo_efeito"`
+	Referencia         string         `json:"referencia"`
+	Versao             int            `json:"versao"`
+	TipoAviso          string         `json:"tipo_aviso,omitempty"` // abertura | resposta
+	PendNumero         int            `json:"pend_numero,omitempty"`
+	ItensVersao        map[string]int `json:"itens_versao,omitempty"` // B5: item_codigo -> resposta_versao entregue
 }
 
 // AvisoEntrega é o registro persistido na tabela aviso_entrega.
 type AvisoEntrega struct {
-	Chave        string  `json:"chave"`
-	OndaID       int64   `json:"onda_id"`
-	Projeto      string  `json:"projeto"`
-	Ref          int     `json:"ref"`
-	Coordenador  string  `json:"coordenador"`
-	MaquinaID    *int64  `json:"maquina_id,omitempty"`
-	TipoEfeito   string  `json:"tipo_efeito"`
-	Referencia   string  `json:"referencia"`
-	Versao       int     `json:"versao"`
-	Status       string  `json:"status"`
-	Emissor      *string `json:"emissor,omitempty"`
-	ReservadaEm  *string `json:"reservada_em,omitempty"`
-	EntregueEm   *string `json:"entregue_em,omitempty"`
-	ConsumidaEm  *string `json:"consumida_em,omitempty"`
-	ConsumidaPor *string `json:"consumida_por,omitempty"`
-	MotivoErro   *string `json:"motivo_erro,omitempty"`
-	AtualizadaEm string  `json:"atualizada_em"`
+	Chave              string  `json:"chave"`
+	OndaID             int64   `json:"onda_id"`
+	Projeto            string  `json:"projeto"`
+	Ref                int     `json:"ref"`
+	Coordenador        string  `json:"coordenador"`
+	MaquinaID          *int64  `json:"maquina_id,omitempty"`
+	VinculoInstanciaID *int64  `json:"vinculo_instancia_id,omitempty"`
+	TipoEfeito         string  `json:"tipo_efeito"`
+	Referencia         string  `json:"referencia"`
+	Versao             int     `json:"versao"`
+	Status             string  `json:"status"`
+	Emissor            *string `json:"emissor,omitempty"`
+	ReservadaEm        *string `json:"reservada_em,omitempty"`
+	EntregueEm         *string `json:"entregue_em,omitempty"`
+	ConsumidaEm        *string `json:"consumida_em,omitempty"`
+	ConsumidaPor       *string `json:"consumida_por,omitempty"`
+	MotivoErro         *string `json:"motivo_erro,omitempty"`
+	AtualizadaEm       string  `json:"atualizada_em"`
+}
+
+// motivoPromocaoReciboValido valida a prova de recibo usada para promover 'incerta' -> 'entregue'
+// ("recibo:<ReciboID>" ou "recibo:<ReciboID>:<InstanciaID>"), recusando vazio, só espaços,
+// segmentos vazios e caracteres de controle/espaço (B5).
+func motivoPromocaoReciboValido(motivo string) bool {
+	m := strings.TrimSpace(motivo)
+	if !strings.HasPrefix(m, "recibo:") {
+		return false
+	}
+	id := strings.TrimPrefix(m, "recibo:")
+	if id == "" || strings.TrimSpace(id) != id || strings.ContainsAny(id, " \t\r\n") {
+		return false
+	}
+	for _, parte := range strings.Split(id, ":") {
+		if strings.TrimSpace(parte) == "" {
+			return false
+		}
+		for _, r := range parte {
+			if r < 0x20 || r == 0x7f {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // ChaveDuravelAviso constrói a chave estável por destinatário, tipo de efeito, referência e versão
@@ -174,7 +201,7 @@ func (s *Store) ReservarAvisos(ctx context.Context, emissor string, itens []Chav
 				maqID = &mid
 			}
 		}
-		reservarChave := func(alvo usAlvo, it ChaveAvisoEntrega, ch string, ver int) (bool, error) {
+		reservarChave := func(alvo usAlvo, it ChaveAvisoEntrega, ch string, ver int, vinculoOnda *int64) (bool, error) {
 			var stAtual, exProj string
 			var exRef int
 			var exOnda int64
@@ -184,9 +211,9 @@ func (s *Store) ReservarAvisos(ctx context.Context, emissor string, itens []Chav
 			switch {
 			case errQ == sql.ErrNoRows:
 				if _, err := tx.ExecContext(ctx, `INSERT INTO aviso_entrega
-					(chave, onda_id, projeto, ref, coordenador, maquina_id, tipo_efeito, referencia, versao, status, emissor, reservada_em, atualizada_em)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-					ch, alvo.ondaID, alvo.Projeto, alvo.Ref, it.Coordenador, maqID, it.TipoEfeito, it.Referencia, ver, StatusAvisoReservada, emissor, agora, agora); err != nil {
+					(chave, onda_id, projeto, ref, coordenador, maquina_id, vinculo_instancia_id, tipo_efeito, referencia, versao, status, emissor, reservada_em, atualizada_em)
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					ch, alvo.ondaID, alvo.Projeto, alvo.Ref, it.Coordenador, maqID, vinculoOnda, it.TipoEfeito, it.Referencia, ver, StatusAvisoReservada, emissor, agora, agora); err != nil {
 					return false, err
 				}
 				return true, nil
@@ -196,9 +223,9 @@ func (s *Store) ReservarAvisos(ctx context.Context, emissor string, itens []Chav
 				return false, naoEncontrado("chave de aviso pertence a outro escopo", "")
 			case stAtual == StatusAvisoPendente || stAtual == StatusAvisoFalhaPreEnvio:
 				if _, err := tx.ExecContext(ctx, `UPDATE aviso_entrega
-					SET status = ?, emissor = ?, reservada_em = ?, motivo_erro = NULL, atualizada_em = ?
+					SET status = ?, emissor = ?, reservada_em = ?, vinculo_instancia_id = COALESCE(vinculo_instancia_id, ?), motivo_erro = NULL, atualizada_em = ?
 					WHERE chave = ? AND projeto = ? AND ref = ? AND onda_id = ?`,
-					StatusAvisoReservada, emissor, agora, agora, ch, alvo.Projeto, alvo.Ref, alvo.ondaID); err != nil {
+					StatusAvisoReservada, emissor, agora, vinculoOnda, agora, ch, alvo.Projeto, alvo.Ref, alvo.ondaID); err != nil {
 					return false, err
 				}
 				return true, nil
@@ -224,11 +251,28 @@ func (s *Store) ReservarAvisos(ctx context.Context, emissor string, itens []Chav
 			if err != nil {
 				return err
 			}
+			// Deriva estritamente o vínculo imutável e o runtime fixados na criação da onda (A1 / R2 #1).
+			var rtOnda string
+			var vinculoOnda *int64
+			if err := tx.QueryRowContext(ctx, `SELECT runtime, vinculo_instancia_id FROM onda WHERE id = ?`, alvo.ondaID).Scan(&rtOnda, &vinculoOnda); err != nil {
+				return err
+			}
+			if rtOnda == RuntimeHerdrCore {
+				if err := exigirAPIDesktop(ctx, "ReservarAvisos"); err != nil {
+					return err
+				}
+			}
+			if it.VinculoInstanciaID != nil && vinculoOnda != nil && *it.VinculoInstanciaID != *vinculoOnda {
+				return conflito("vinculo_instancia_divergente",
+					fmt.Sprintf("vínculo de instância %d diverge do vínculo fixado na onda %d (%d)", *it.VinculoInstanciaID, alvo.ondaID, *vinculoOnda),
+					"derive a reserva do vínculo imutável fixado na criação da onda")
+			}
+			it.VinculoInstanciaID = vinculoOnda
 			if len(it.ItensVersao) > 0 {
 				ganhos := map[string]int{}
 				var partes []string
 				for _, u := range units {
-					ok, errR := reservarChave(alvo, it, u.chave, u.versao)
+					ok, errR := reservarChave(alvo, it, u.chave, u.versao, vinculoOnda)
 					if errR != nil {
 						return errR
 					}
@@ -244,7 +288,7 @@ func (s *Store) ReservarAvisos(ctx context.Context, emissor string, itens []Chav
 					reservadas = append(reservadas, itGanho)
 				}
 			} else {
-				ok, errR := reservarChave(alvo, it, it.Chave, it.Versao)
+				ok, errR := reservarChave(alvo, it, it.Chave, it.Versao, vinculoOnda)
 				if errR != nil {
 					return errR
 				}
@@ -288,6 +332,28 @@ func (s *Store) ConfirmarEntregaAvisos(ctx context.Context, emissor string, iten
 			}
 			if exStatus == status && exEmissor.Valid && exEmissor.String == emissor {
 				return false, nil // replay idempotente
+			}
+			// S12: promoção explícita de 'incerta' -> 'entregue' mediante prova de recibo recuperado
+			// no receptor dedicado após queda/reinício (sem reenviar).
+			if exStatus == StatusAvisoIncerta && status == StatusAvisoEntregue && strings.HasPrefix(strings.TrimSpace(motivo), "recibo:") {
+				if !motivoPromocaoReciboValido(motivo) {
+					return false, conflito("recibo_invalido",
+						fmt.Sprintf("recibo vazio ou malformado no motivo %q para o aviso %q", motivo, ch),
+						"informe o identificador do recibo após recibo:")
+				}
+				resUpd, err := tx.ExecContext(ctx, `UPDATE aviso_entrega
+					SET status = ?,
+					    emissor = ?,
+					    entregue_em = COALESCE(?, entregue_em),
+					    motivo_erro = NULL,
+					    atualizada_em = ?
+					WHERE chave = ? AND projeto = ? AND ref = ? AND onda_id = ? AND status = ?`,
+					StatusAvisoEntregue, emissor, agora, agora, ch, alvo.Projeto, alvo.Ref, alvo.ondaID, StatusAvisoIncerta)
+				if err != nil {
+					return false, err
+				}
+				aff, _ := resUpd.RowsAffected()
+				return aff == 1, nil
 			}
 			if !exEmissor.Valid || exEmissor.String == "" || exEmissor.String != emissor {
 				return false, conflito("emissor_divergente", fmt.Sprintf("aviso %q reservado por %q e não por %q", ch, exEmissor.String, emissor), "")

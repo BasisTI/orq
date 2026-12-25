@@ -684,14 +684,24 @@ func seloDe(v *string, tabela map[string]Selo) Selo {
 // seloVencido é o selo de dado que passou do prazo da fonte.
 var seloVencido = Selo{Cls: "aviso", Texto: "vencido", Icone: "relogio", Title: "o cache passou do prazo da fonte"}
 
-// agenteDe traduz o estado do pane. Sem pane (Herdr nulo) é "sem agente"; pane conhecido e
-// Herdr que nunca respondeu (status nulo) é "sem resposta".
+// agenteDe traduz o estado do pane/terminal diferenciando explicitamente:
+//   - sem pane associado ("sem agente");
+//   - runtime indisponível (h.Erro != nil);
+//   - terminal ausente (*h.Status == "ausente");
+//   - dado vencido (a.Vencido == true).
 func agenteDe(h *central.Herdr, agora time.Time) AgenteVista {
 	if h == nil {
 		return AgenteVista{Texto: "sem agente", Cls: "apagado", Title: "estado do agente: sem pane"}
 	}
 	if h.Status == nil {
-		return AgenteVista{Texto: "sem resposta", Cls: "apagado", Title: "estado do agente: o Herdr não respondeu"}
+		if h.Erro != nil {
+			return AgenteVista{
+				Texto: "indisponível",
+				Cls:   "erro",
+				Title: "runtime indisponível: " + h.Erro.Codigo,
+			}
+		}
+		return AgenteVista{Texto: "sem resposta", Cls: "apagado", Title: "estado do agente: o runtime não respondeu"}
 	}
 	a, ok := agentes[*h.Status]
 	if !ok {
@@ -699,6 +709,10 @@ func agenteDe(h *central.Herdr, agora time.Time) AgenteVista {
 	}
 	a.Title = "estado do agente: " + *h.Status
 	a.Vencido = central.Vencido(central.FonteHerdr, h.AtualizadoEm, agora)
+	if h.Erro != nil {
+		a.Vencido = true
+		a.Title = "runtime indisponível (" + h.Erro.Codigo + "); último estado conhecido: " + *h.Status
+	}
 	return a
 }
 

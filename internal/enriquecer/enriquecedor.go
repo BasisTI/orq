@@ -45,6 +45,9 @@ type Enriquecedor struct {
 	// TTLMREncerrada é o TTL das MRs não terminais de ondas encerradas dentro da janela; zero usa
 	// TTLMREncerradaPadrao.
 	TTLMREncerrada time.Duration
+	// ConsultarDesktop consulta o snapshot de uma sessão herdr-core (hc connect) sem criar
+	// ciclo de import com internal/runtime (S9 / A6).
+	ConsultarDesktop func(ctx context.Context, canal string) (central.SessaoHerdr, error)
 
 	cacheMR cacheDetalheMR
 }
@@ -186,6 +189,67 @@ func (e *Enriquecedor) AtualizarHerdr(ctx context.Context) (ResultadoFonte, erro
 
 func (e *Enriquecedor) atualizarHerdr(ctx context.Context, forcar bool) (ResultadoFonte, error) {
 	var r ResultadoFonte
+	type domDesktop struct {
+		canal  string
+		coreID string
+	}
+	sessoesDesktop := map[domDesktop]bool{}
+	temLegado := false
+
+	if snap, err := e.St.SnapshotProprio(ctx, false); err == nil {
+		for _, c := range snap.Coordenadores {
+			if c.Runtime == central.RuntimeHerdrCore {
+				sessoesDesktop[domDesktop{canal: c.CanalRuntime, coreID: c.CoreID}] = true
+			} else if c.PaneID != nil && *c.PaneID != "" {
+				temLegado = true
+			}
+			for _, o := range c.Ondas {
+				if o.Runtime == central.RuntimeHerdrCore {
+					sessoesDesktop[domDesktop{canal: o.CanalRuntime, coreID: o.CoreID}] = true
+				} else {
+					temLegado = true
+				}
+			}
+		}
+	}
+
+	// S9: coleta todas as sessões Desktop (herdr-core) gravando no cache particionado por domínio.
+	if e.ConsultarDesktop != nil && len(sessoesDesktop) > 0 {
+		for dom := range sessoesDesktop {
+			r.Consultadas++
+			sess, err := e.ConsultarDesktop(ctx, dom.canal)
+			coreID := dom.coreID
+			if err == nil && coreID == "" {
+				coreID = sess.CoreID
+			}
+			chave := "sessao:" + central.RuntimeHerdrCore + ":" + dom.canal + ":" + coreID
+			if err != nil {
+				ce := comoFalha(err).cache()
+				r.Erros = append(r.Erros, ErroChave{Chave: chave, Erro: *ce})
+				_ = e.St.GravarCache(ctx, central.FonteHerdr, chave, nil, ce)
+				continue
+			}
+			// Delta de S9: valida que o core_id retornado pelo hc corresponde estritamente ao core_id
+			// esperado na chave do cache. Se divergir (ex.: core reiniciou A -> B), interrompe a
+			// atualização de A e grava erro explícito em vez de poluir A com terminais de B.
+			if dom.coreID != "" && strings.TrimSpace(sess.CoreID) != dom.coreID {
+				ce := &central.Erro{
+					Codigo:   "core_id_divergente",
+					Mensagem: fmt.Sprintf("core_id divergente no canal %q: esperado %s, obtido %s", dom.canal, dom.coreID, strings.TrimSpace(sess.CoreID)),
+				}
+				r.Erros = append(r.Erros, ErroChave{Chave: chave, Erro: *ce})
+				_ = e.St.GravarCache(ctx, central.FonteHerdr, chave, nil, ce)
+				continue
+			}
+			if gerr := e.St.GravarCache(ctx, central.FonteHerdr, chave, sess, nil); gerr != nil {
+				return r, gerr
+			}
+		}
+		if !temLegado {
+			return r, nil
+		}
+	}
+
 	if !forcar {
 		cs, err := e.St.LerCache(ctx, central.FonteHerdr)
 		if err != nil {

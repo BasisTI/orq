@@ -12,15 +12,16 @@ import (
 	"github.com/BasisTI/orq/internal/enriquecer"
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
+	"github.com/BasisTI/orq/internal/runtime"
 	"github.com/spf13/cobra"
 )
 
 func (a *App) coordCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "coord", Short: "Registra e lista coordenadores"}
-	var pane, workspace, projeto, modelo, esforco string
+	var pane, workspace, projeto, modelo, esforco, rtFlag, canalFlag, coreIDFlag, receptorFlag string
 	registrar := &cobra.Command{
 		Use:   "registrar <nome>",
-		Short: "Registra o coordenador (o pane padrão é $HERDR_PANE_ID)",
+		Short: "Registra o coordenador (detecta $HC_TERMINAL_ID ou $HERDR_PANE_ID)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -28,8 +29,45 @@ func (a *App) coordCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			hcTerm := strings.TrimSpace(a.Env("HC_TERMINAL_ID"))
+			herdrPane := strings.TrimSpace(a.Env("HERDR_PANE_ID"))
+			if !cmd.Flags().Changed("runtime") && !cmd.Flags().Changed("pane") && hcTerm != "" && herdrPane != "" {
+				return &output.Error{
+					Code:     "sessao_ambigua",
+					Cause:    fmt.Sprintf("variáveis conflitantes no ambiente: HC_TERMINAL_ID=%q e HERDR_PANE_ID=%q simultâneos", hcTerm, herdrPane),
+					Recovery: "limpe a variável herdada do outro runtime ou passe --runtime e --pane explicitamente",
+					Exit:     output.ExitUsage,
+				}
+			}
+			if !cmd.Flags().Changed("runtime") {
+				if hcTerm != "" {
+					rtFlag = central.RuntimeHerdrCore
+				} else if rEnv := strings.TrimSpace(a.Env("ORQ_RUNTIME")); rEnv != "" {
+					rtFlag = rEnv
+				}
+			}
 			if !cmd.Flags().Changed("pane") {
-				pane = a.Env("HERDR_PANE_ID")
+				if rtFlag == central.RuntimeHerdrCore || (rtFlag == "" && hcTerm != "") {
+					pane = hcTerm
+				} else {
+					pane = herdrPane
+				}
+			}
+			if !cmd.Flags().Changed("canal") {
+				if rtFlag == central.RuntimeHerdrCore {
+					canalFlag = strings.TrimSpace(a.Env("HC_SESSION"))
+				} else if s := strings.TrimSpace(a.Env("HERDR_SOCKET_PATH")); s != "" {
+					canalFlag = s
+				} else if s := strings.TrimSpace(a.Env("HERDR_SESSION")); s != "" {
+					canalFlag = s
+				}
+			}
+			if rtFlag == central.RuntimeHerdrCore && coreIDFlag == "" {
+				f := enriquecer.Ferramentas{Env: a.Env}
+				hc := &runtime.HerdrCore{Ferramentas: f, Sessao: canalFlag}
+				if info, ierr := hc.CoreInfo(ctx); ierr == nil && info.CoreID != "" {
+					coreIDFlag = info.CoreID
+				}
 			}
 			if cmd.Flags().Changed("modelo") && strings.TrimSpace(modelo) == "" {
 				return usoErr("--modelo inválido")
@@ -37,18 +75,33 @@ func (a *App) coordCmd() *cobra.Command {
 			if cmd.Flags().Changed("esforco") && strings.TrimSpace(esforco) == "" {
 				return usoErr("--esforco inválido")
 			}
-			c, err := st.RegistrarCoord(ctx, central.Registro{Nome: args[0], Pane: pane, Workspace: workspace, Projeto: projeto, Modelo: modelo, Esforco: esforco})
+			c, err := st.RegistrarCoord(ctx, central.Registro{
+				Nome:                args[0],
+				Pane:                pane,
+				Workspace:           workspace,
+				Projeto:             projeto,
+				Modelo:              modelo,
+				Esforco:             esforco,
+				Runtime:             rtFlag,
+				CanalRuntime:        canalFlag,
+				CoreID:              coreIDFlag,
+				InstanciaReceptorID: receptorFlag,
+			})
 			if err != nil {
 				return err
 			}
 			return a.emit(c, func(w io.Writer) error { return textoCoord(w, c, refPane(ctx, st, c)) })
 		},
 	}
-	registrar.Flags().StringVar(&pane, "pane", "", "pane do Herdr do coordenador (padrão: $HERDR_PANE_ID)")
+	registrar.Flags().StringVar(&pane, "pane", "", "pane/terminal do coordenador (padrão: $HC_TERMINAL_ID ou $HERDR_PANE_ID)")
 	registrar.Flags().StringVar(&workspace, "workspace", "", "workspace do Herdr")
 	registrar.Flags().StringVar(&projeto, "projeto", "", "slug do projeto Taiga padrão, usado em TG-<n> sem projeto")
 	registrar.Flags().StringVar(&modelo, "modelo", "", "id do modelo do coordenador, ex. claude-opus-4-6")
 	registrar.Flags().StringVar(&esforco, "esforco", "", "esforço do coordenador, ex. high")
+	registrar.Flags().StringVar(&rtFlag, "runtime", "", "runtime do coordenador: herdr ou herdr-core")
+	registrar.Flags().StringVar(&canalFlag, "canal", "", "sessão/socket canônica do runtime (ex.: HC_SESSION)")
+	registrar.Flags().StringVar(&coreIDFlag, "core-id", "", "identificador CoreInfo.id do herdr-core")
+	registrar.Flags().StringVar(&receptorFlag, "receptor", "", "instancia_receptor_id autorizada para entrega segura")
 	list := &cobra.Command{
 		Use:   "list",
 		Short: "Lista os coordenadores",
