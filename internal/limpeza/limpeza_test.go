@@ -2788,3 +2788,125 @@ func TestPrefixoDeBranchNaoConfundeComRefExata(t *testing.T) {
 		t.Fatalf("branch TG-13-rev/teste deveria continuar intacta: %v", err)
 	}
 }
+
+// R90-24: commit local concorrente realizado durante inspecionarDescendentesGit (no exec do
+// worktree, tanto no papel revisao detached quanto no papel padrão) é detectado pela revalidação
+// final e preserva o worktree e o novo commit.
+func TestCommitDuranteInspecaoDescendentesPreservaWorktree(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, papel := range []string{"revisao_detached", "padrao"} {
+		t.Run(papel, func(t *testing.T) {
+			c := novo(t)
+			c.mergeNaMain(false, false)
+			alvoWT := c.wt
+			if papel == "revisao_detached" {
+				alvoWT = filepath.Join(c.trabalho(), "revisao", "r1", "wt")
+				git(t, c.repo, "worktree", "add", "-q", "--detach", alvoWT, c.tip)
+				rec := &Recursos{
+					Repos: []Repo{
+						{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+						{Repo: c.repo, Worktree: alvoWT, Papel: PapelRevisao},
+					},
+					Aprovados: map[string]string{c.url: c.tip},
+				}
+				if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gatilho := filepath.Join(c.dir, "disparar-commit")
+			feito := filepath.Join(c.dir, "commit-feito")
+			fakeGit := filepath.Join(c.dir, "bin", "git-commit-na-inspecao")
+			script := fmt.Sprintf(`#!/bin/sh
+if [ -f '%s' ] && [ ! -f '%s' ]; then
+  case " $* " in
+    *" worktree list --porcelain "*)
+      : > '%s'
+      printf 'novo\n' > '%s/concorrente.txt'
+      '%s' -C '%s' add concorrente.txt
+      '%s' -C '%s' commit -q -m 'commit concorrente'
+      ;;
+  esac
+fi
+exec '%s' "$@"
+`, gatilho, feito, feito, alvoWT, realGit, alvoWT, realGit, alvoWT, realGit)
+			if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			c.env[enriquecer.VariavelBin["git"]] = fakeGit
+			c.l.antesDoItem = func(i *Item) {
+				if i.Tipo == "worktree" && i.Alvo == alvoWT {
+					escrever(t, gatilho, "1")
+				}
+			}
+			c.herdr(map[string]string{})
+
+			r := c.limpar(false)
+			if !existe(feito) {
+				t.Fatal("gatilho de commit concorrente não disparou durante a inspeção")
+			}
+			if r.Completa || !existe(alvoWT) || !existe(filepath.Join(alvoWT, "concorrente.txt")) {
+				t.Fatalf("commit concorrente durante inspeção deveria preservar o worktree: %s", estados(r))
+			}
+			var alvoItem *Item
+			for _, it := range c.estadoDe(r, "worktree") {
+				if it.Alvo == alvoWT {
+					alvoItem = it
+				}
+			}
+			if alvoItem == nil || alvoItem.Estado != Preservado || !strings.Contains(alvoItem.Motivo, "HEAD do worktree mudou") {
+				t.Fatalf("item do worktree = %+v", alvoItem)
+			}
+		})
+	}
+}
+
+// R90-25: relação contraditória/cíclica entre pai e filho (filho substituído por symlink para o
+// ancestral do pai) termina imediatamente na ordenação e preserva o link no dry-run e na execução.
+func TestCicloSymlinkNaOrdenacaoWorktreesTerminaEPreserva(t *testing.T) {
+	c := novo(t)
+	c.mergeNaMain(false, false)
+	r1 := filepath.Join(c.trabalho(), "revisao", "r1")
+	paiWT := filepath.Join(r1, "wt")
+	filhoWT := filepath.Join(paiWT, "bin", "revisao")
+	movido := filepath.Join(c.dir, "movido", "revisao")
+	git(t, c.repo, "worktree", "add", "-q", "--detach", paiWT, c.tip)
+	git(t, c.repo, "worktree", "add", "-q", "--detach", filhoWT, c.tip)
+	rec := &Recursos{
+		Repos: []Repo{
+			{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+			{Repo: c.repo, Worktree: paiWT, Papel: PapelRevisao},
+			{Repo: c.repo, Worktree: filhoWT, Papel: PapelRevisao},
+		},
+		Aprovados: map[string]string{c.url: c.tip},
+	}
+	if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(movido), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git(t, c.repo, "worktree", "move", filhoWT, movido)
+	if err := os.Symlink(r1, filhoWT); err != nil {
+		t.Fatal(err)
+	}
+	c.herdr(map[string]string{})
+
+	dry := c.limpar(true)
+	execRes := c.limpar(false)
+	compararDryRunComExecucao(t, dry, execRes)
+	if execRes.Completa || !existe(paiWT) || !existe(movido) || !existe(c.trabalho()) {
+		t.Fatalf("ciclo de symlink deveria terminar e preservar: %s", estados(execRes))
+	}
+	var linkItem *Item
+	for _, it := range c.estadoDe(execRes, "worktree") {
+		if it.Alvo == filhoWT {
+			linkItem = it
+		}
+	}
+	if linkItem == nil || linkItem.Estado != Preservado || !strings.Contains(linkItem.Motivo, "link simbólico") {
+		t.Fatalf("item do symlink = %+v", linkItem)
+	}
+}

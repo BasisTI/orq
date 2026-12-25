@@ -457,8 +457,14 @@ func (l *Limpador) planejarWorktreeExistente(ctx context.Context, it *Item, r Re
 	}
 	it.Estado = Remover
 	it.exec = func(ctx context.Context) error {
-		// Reconfere a identidade física e git do worktree na hora: o plano pode ter ficado velho
-		// (symlink trocado, worktree movido ou numa branch nova com a US reaberta).
+		// Confere identidade física antes da inspeção custosa de descendentes e revalida
+		// identidade física, branch, HEAD e limpeza logo depois dela (antes de remover).
+		if err := l.reconfirmarIdentidadeWorktree(r, alvo, infoPlano); err != nil {
+			return err
+		}
+		if motivo := l.inspecionarDescendentesGit(ctx, alvo, rec, nil, true); motivo != "" {
+			return preservar(motivo)
+		}
 		if err := l.reconfirmarIdentidadeWorktree(r, alvo, infoPlano); err != nil {
 			return err
 		}
@@ -470,12 +476,6 @@ func (l *Limpador) planejarWorktreeExistente(ctx context.Context, it *Item, r Re
 		}
 		if st, err := l.git(ctx, alvo, "status", "--porcelain", "--untracked-files=all"); err != nil || st != "" {
 			return preservar("o worktree não está mais limpo")
-		}
-		if motivo := l.inspecionarDescendentesGit(ctx, alvo, rec, nil, true); motivo != "" {
-			return preservar(motivo)
-		}
-		if err := l.reconfirmarIdentidadeWorktree(r, alvo, infoPlano); err != nil {
-			return err
 		}
 		// Sem --force: o git recusa se a árvore sujou desde a conferência.
 		_, err := l.git(ctx, r.Repo, "worktree", "remove", alvo)
@@ -530,6 +530,12 @@ func (l *Limpador) planejarWorktreeRevisaoExistente(ctx context.Context, it *Ite
 		if err := l.reconfirmarIdentidadeWorktree(r, alvo, infoPlano); err != nil {
 			return err
 		}
+		if motivo := l.inspecionarDescendentesGit(ctx, alvo, rec, nil, true); motivo != "" {
+			return preservar(motivo)
+		}
+		if err := l.reconfirmarIdentidadeWorktree(r, alvo, infoPlano); err != nil {
+			return err
+		}
 		b, det, errHead := l.estadoHeadWorktree(ctx, alvo)
 		if errHead != nil {
 			return preservar(errHead.Error())
@@ -548,12 +554,6 @@ func (l *Limpador) planejarWorktreeRevisaoExistente(ctx context.Context, it *Ite
 		}
 		if st, err := l.git(ctx, alvo, "status", "--porcelain", "--untracked-files=all"); err != nil || st != "" {
 			return preservar("o worktree não está mais limpo")
-		}
-		if motivo := l.inspecionarDescendentesGit(ctx, alvo, rec, nil, true); motivo != "" {
-			return preservar(motivo)
-		}
-		if err := l.reconfirmarIdentidadeWorktree(r, alvo, infoPlano); err != nil {
-			return err
 		}
 		_, err := l.git(ctx, r.Repo, "worktree", "remove", alvo)
 		if err != nil {

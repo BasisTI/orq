@@ -377,25 +377,52 @@ func (l *Limpador) planejar(ctx context.Context, u refs.US, rec *Recursos, mrs m
 	return itens
 }
 
-// ordenarReposFilhosAntes preserva a ordem original de repos, garantindo apenas que qualquer
-// worktree estritamente contido dentro de outro apareça antes do pai no plano e na execução.
+// ordenarReposFilhosAntes preserva a ordem original de repos, garantindo que qualquer worktree
+// estritamente contido dentro de outro apareça antes do pai no plano e na execução. Usa
+// ordenação topológica limitada (Kahn) e ignora relações contraditórias/cíclicas (por ex.,
+// quando um link simbólico inverte pai e filho), mantendo a ordem original desses nós para que
+// classificarExistenciaWorktree os preserve sem nunca travar.
 func ordenarReposFilhosAntes(repos []Repo) []Repo {
-	out := append([]Repo(nil), repos...)
-	for mudou := true; mudou; {
-		mudou = false
-		for i := 0; i < len(out); i++ {
-			for j := i + 1; j < len(out); j++ {
-				if estritamenteDentro(out[i].Worktree, out[j].Worktree) {
-					filho := out[j]
-					copy(out[i+1:j+1], out[i:j])
-					out[i] = filho
-					mudou = true
-					break
-				}
+	n := len(repos)
+	if n <= 1 {
+		return append([]Repo(nil), repos...)
+	}
+	adj := make([][]int, n)
+	indeg := make([]int, n)
+	for i := 0; i < n; i++ {
+		for j := 0; j < n; j++ {
+			if i == j {
+				continue
 			}
-			if mudou {
+			if estritamenteDentro(repos[i].Worktree, repos[j].Worktree) && !estritamenteDentro(repos[j].Worktree, repos[i].Worktree) {
+				adj[j] = append(adj[j], i)
+				indeg[i]++
+			}
+		}
+	}
+	usado := make([]bool, n)
+	out := make([]Repo, 0, n)
+	for len(out) < n {
+		escolhido := -1
+		for i := 0; i < n; i++ {
+			if !usado[i] && indeg[i] == 0 {
+				escolhido = i
 				break
 			}
+		}
+		if escolhido < 0 {
+			for i := 0; i < n; i++ {
+				if !usado[i] {
+					out = append(out, repos[i])
+					usado[i] = true
+				}
+			}
+			break
+		}
+		usado[escolhido] = true
+		out = append(out, repos[escolhido])
+		for _, pai := range adj[escolhido] {
+			indeg[pai]--
 		}
 	}
 	return out
