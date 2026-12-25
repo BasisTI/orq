@@ -845,13 +845,18 @@ func chaveDedupObservacaoLocal(ondaID int64, projeto string, ref, ciclo, rodada 
 	}
 	switch tipo {
 	case TipoEventoRelatorioEntregue:
-		// B6 (R5): a entrega vinculada a uma tentativa é única por tentativa (sem hash nem SHA na
-		// chave). Sem vínculo de tentativa a entrega não é acionável e mantém a chave por conteúdo.
+		// B6 (R5/R6): a entrega vinculada a uma tentativa é única por tentativa (sem hash nem SHA na
+		// chave). Sem despacho vinculado, versão omitida (0) e versão 1 representam a mesma entrega
+		// inicial da tentativa. Sem vínculo de tentativa a entrega não é acionável e mantém a chave por conteúdo.
+		versao := ev.VersaoEntrega
+		if versao <= 0 {
+			versao = 1
+		}
 		switch {
 		case despachoID > 0:
-			return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:%s:tent:d%d:v%d", ondaID, usParte, ciclo, rodada, ev.RelatorioPapel, tipo, despachoID, ev.VersaoEntrega)
+			return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:%s:tent:d%d:v%d", ondaID, usParte, ciclo, rodada, ev.RelatorioPapel, tipo, despachoID, versao)
 		case reservaID > 0:
-			return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:%s:tent:res%d:g%d:v%d", ondaID, usParte, ciclo, rodada, ev.RelatorioPapel, tipo, reservaID, reservaGeracao, ev.VersaoEntrega)
+			return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:%s:tent:res%d:g%d:v%d", ondaID, usParte, ciclo, rodada, ev.RelatorioPapel, tipo, reservaID, reservaGeracao, versao)
 		}
 		return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:%s:%s:%s", ondaID, usParte, ciclo, rodada, ev.RelatorioPapel, tipo, ev.SHAAlvo, ev.RelatorioHash)
 	case TipoEventoRelatorioInvalido:
@@ -1145,6 +1150,12 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 					fmt.Sprintf("versao_entrega %d sem despacho correspondente não é autorizada", obs.Evidencia.VersaoEntrega),
 					"informe o despacho vinculado à versão de entrega")
 			}
+		}
+		// B6 (R6): sem despacho vinculado, versão omitida (0) e versão 1 na mesma reserva têm a
+		// mesma identidade inicial, impedindo segunda recomendação vigente e mantendo replays idempotentes.
+		if obs.Tipo == TipoEventoRelatorioEntregue && !temVinculoDespacho && obs.Evidencia.VersaoEntrega <= 0 {
+			obs.Evidencia.VersaoEntrega = 1
+			evMap["versao_entrega"] = 1
 		}
 		// B6: em relatorio_entregue, validar PR canônica e SHA contra as MRs conhecidas da US.
 		if obs.Tipo == TipoEventoRelatorioEntregue && proj != "" && refNum > 0 && obs.Evidencia.SHAAlvo != "" {

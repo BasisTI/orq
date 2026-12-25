@@ -1005,7 +1005,62 @@ func auditarEventosT14(esperados []eventoEsperadoT14, produzidos []central.Event
 	return nil
 }
 
-func auditarDiarioT14(caminho string, minimos map[string]int, refsUS []string) (map[string]int64, error) {
+// auditarEventosRecebidosT14 (B7 R6) confronta três fontes independentes:
+// 1. expectativas independentes do cenário (esperados),
+// 2. eventos produzidos na Store (produzidos) com Seq <= cursorConfirmado, e
+// 3. eventos efetivamente recebidos na saída JSON da CLI `onda acompanhar --confirmar` (recebidosCLI).
+// Recusa perda, duplicação, EventoUID ausente/divergente ou divergência de conteúdo.
+func auditarEventosRecebidosT14(esperados []eventoEsperadoT14, produzidos, recebidosCLI []central.EventoAcompanhamento, cursorConfirmado int64) error {
+	prodPorUID := map[string]central.EventoAcompanhamento{}
+	for _, ev := range produzidos {
+		if ev.EventoUID == "" {
+			return fmt.Errorf("evento produzido sem EventoUID: %+v", ev)
+		}
+		if ev.Seq > cursorConfirmado {
+			return fmt.Errorf("evento produzido %s (seq=%d) não foi coberto pelo cursor confirmado (%d)", ev.EventoUID, ev.Seq, cursorConfirmado)
+		}
+		prodPorUID[ev.EventoUID] = ev
+	}
+	recebidosPorUID := map[string]bool{}
+	for _, ev := range recebidosCLI {
+		if strings.TrimSpace(ev.EventoUID) == "" {
+			return fmt.Errorf("evento recebido na CLI sem EventoUID: %+v", ev)
+		}
+		if recebidosPorUID[ev.EventoUID] {
+			return fmt.Errorf("evento duplicado na saída da CLI: EventoUID %s recebido mais de uma vez", ev.EventoUID)
+		}
+		prod, existe := prodPorUID[ev.EventoUID]
+		if !existe {
+			return fmt.Errorf("EventoUID %s recebido na saída da CLI não existe entre os eventos produzidos", ev.EventoUID)
+		}
+		if chaveEventoProduzido(ev) != chaveEventoProduzido(prod) {
+			return fmt.Errorf("EventoUID %s recebido na CLI diverge do produzido: recebido=%q produzido=%q", ev.EventoUID, chaveEventoProduzido(ev), chaveEventoProduzido(prod))
+		}
+		recebidosPorUID[ev.EventoUID] = true
+	}
+	return auditarEventosT14(esperados, produzidos, recebidosPorUID)
+}
+
+type regraOperacaoDiarioT14 struct {
+	Nome       string
+	Servico    string
+	Substrings []string
+	MinPorUS   int
+}
+
+func regrasOperacaoT14() []regraOperacaoDiarioT14 {
+	return []regraOperacaoDiarioT14{
+		{Nome: "herdr_agent_start", Servico: "herdr", Substrings: []string{"agent", "start"}, MinPorUS: 2},
+		{Nome: "herdr_agent_prompt", Servico: "herdr", Substrings: []string{"agent", "prompt"}, MinPorUS: 2},
+		{Nome: "forja_pr_view", Servico: "forja", Substrings: []string{"pr", "view"}, MinPorUS: 1},
+		{Nome: "seletor_implementacao", Servico: "seletor", Substrings: []string{"--papel", "implementacao"}, MinPorUS: 1},
+		{Nome: "seletor_revisao", Servico: "seletor", Substrings: []string{"--papel", "revisao"}, MinPorUS: 1},
+		{Nome: "validador_arquivo", Servico: "validador", Substrings: []string{"--arquivo"}, MinPorUS: 2},
+		{Nome: "git_operacao", Servico: "git", Substrings: nil, MinPorUS: 1},
+	}
+}
+
+func auditarDiarioT14(caminho string, minimos map[string]int, refsUS []string, operacoes ...regraOperacaoDiarioT14) (map[string]int64, error) {
 	raw, err := os.Open(caminho)
 	if err != nil {
 		return nil, fmt.Errorf("abrir diário externo: %w", err)
@@ -1013,9 +1068,13 @@ func auditarDiarioT14(caminho string, minimos map[string]int, refsUS []string) (
 	defer raw.Close()
 	tot := map[string]int64{}
 	porServicoUS := map[string]int{}
+	porOperacaoUS := map[string]int{}
 	sc := bufio.NewScanner(raw)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for sc.Scan() {
+		if strings.TrimSpace(sc.Text()) == "" {
+			continue
+		}
 		var linha struct {
 			Servico string `json:"servico"`
 			Cmd     string `json:"cmd"`
@@ -1031,6 +1090,21 @@ func auditarDiarioT14(caminho string, minimos map[string]int, refsUS []string) (
 		for _, us := range refsUS {
 			if strings.Contains(linha.Cmd, us) {
 				porServicoUS[linha.Servico+"|"+us]++
+				for _, op := range operacoes {
+					if op.Servico != linha.Servico {
+						continue
+					}
+					bateu := true
+					for _, sub := range op.Substrings {
+						if !strings.Contains(linha.Cmd, sub) {
+							bateu = false
+							break
+						}
+					}
+					if bateu {
+						porOperacaoUS[op.Nome+"|"+us]++
+					}
+				}
 			}
 		}
 	}
@@ -1047,7 +1121,103 @@ func auditarDiarioT14(caminho string, minimos map[string]int, refsUS []string) (
 			}
 		}
 	}
+	for _, op := range operacoes {
+		for _, us := range refsUS {
+			if porOperacaoUS[op.Nome+"|"+us] < op.MinPorUS {
+				return tot, fmt.Errorf("operação %s (%s %v) para %s: %d chamadas, mínimo independente %d", op.Nome, op.Servico, op.Substrings, us, porOperacaoUS[op.Nome+"|"+us], op.MinPorUS)
+			}
+		}
+	}
 	return tot, nil
+}
+
+func lerContratoT14(caminho string) (central.ContratoDespacho, error) {
+	b, err := os.ReadFile(caminho)
+	if err != nil {
+		return central.ContratoDespacho{}, fmt.Errorf("ler contrato %s: %w", caminho, err)
+	}
+	c, err := central.ParseContratoDespacho(b)
+	if err != nil {
+		return central.ContratoDespacho{}, fmt.Errorf("parse contrato %s: %w", caminho, err)
+	}
+	if c.Escolhido == nil {
+		return central.ContratoDespacho{}, fmt.Errorf("contrato %s sem modelo escolhido", caminho)
+	}
+	return c, nil
+}
+
+// aplicarRevisaoRefT14 (B7 R6) deriva todas as ações de revisão da referência (orq-v15)
+// a partir do parecer canônico validado no arquivo relRev e da identidade conferida do contrato,
+// sem aprovação fixa. Parecer inválido recusa sem gravar revisão/aprovação; devolução grava
+// devolvida com as contagens reais sem aprovar PR nem marcar done.
+func aplicarRevisaoRefT14(
+	t *testing.T,
+	cliRef *executorCLIReal,
+	envFerrRef []string,
+	ferrRef *ferramentasT14,
+	u refs.US,
+	pr, sha, relRev, contractRev string,
+	resRefRev central.Reserva,
+	paneRev string,
+) (central.ParecerRevisao, bool, error) {
+	t.Helper()
+	contrato, err := lerContratoT14(contractRev)
+	if err != nil {
+		return central.ParecerRevisao{}, false, err
+	}
+	if contrato.ExecutorFamilia != nil && strings.EqualFold(*contrato.ExecutorFamilia, contrato.Escolhido.Familia) {
+		return central.ParecerRevisao{}, false, fmt.Errorf("familia_conflitante: executor=%s revisor=%s", *contrato.ExecutorFamilia, contrato.Escolhido.Familia)
+	}
+	dadosAntes, err := os.ReadFile(relRev)
+	if err != nil {
+		return central.ParecerRevisao{}, false, fmt.Errorf("ler relatório de revisão %s: %w", relRev, err)
+	}
+	outVal, errVal, rcVal := cliRef.rodarComEnv(t, "revisao", u.Chave(), envFerrRef,
+		"validador "+strings.Join([]string{ferrRef.validador, "--arquivo", relRev, "--sha", sha, "--pr", pr, "--rodada", "1"}, " "),
+		"/usr/bin/python3", ferrRef.validador, "--arquivo", relRev, "--sha", sha, "--pr", pr, "--rodada", "1")
+	if rcVal != 0 {
+		return central.ParecerRevisao{}, false, fmt.Errorf("validador recusou relatório (rc=%d): stdout=%s stderr=%s", rcVal, trechoLog(outVal), trechoLog(errVal))
+	}
+	dadosDepois, err := os.ReadFile(relRev)
+	if err != nil || string(dadosAntes) != string(dadosDepois) {
+		return central.ParecerRevisao{}, false, fmt.Errorf("relatório alterado durante validação")
+	}
+	parecer := central.ExtrairParecerRevisao(string(dadosAntes))
+	if parecer.Erro != "" || parecer.Achados == nil {
+		motivo := parecer.Erro
+		if motivo == "" {
+			motivo = "achados_ausentes"
+		}
+		return parecer, false, fmt.Errorf("parecer_revisao_invalido: %s", motivo)
+	}
+	modelo := contrato.Escolhido.Modelo
+	esforco := contrato.Escolhido.Esforco
+	familia := contrato.Escolhido.Familia
+	achStr := fmt.Sprintf("bloqueante=%d,serio=%d,menor=%d", parecer.Achados.Bloqueante, parecer.Achados.Serio, parecer.Achados.Menor)
+
+	cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "us", "status", u.Chave(), "rev",
+		"--pane", paneRev, "--papel", "revisao", "--rodada", "1", "--modelo", modelo, "--esforco", esforco,
+		"--reserva", fmt.Sprint(resRefRev.ID), "--geracao", fmt.Sprint(resRefRev.Geracao))
+	cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "us", "revisao", u.Chave(),
+		"--rodada", "1", "--resultado", parecer.Veredito, "--sha", sha, "--achados", achStr,
+		"--modelo", modelo, "--esforco", esforco, "--familia", familia,
+		"--reserva", fmt.Sprint(resRefRev.ID), "--geracao", fmt.Sprint(resRefRev.Geracao), "--pane", paneRev)
+
+	if parecer.Veredito == "aprovada" && parecer.Achados.Bloqueante == 0 && parecer.Achados.Serio == 0 {
+		cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "us", "pr-aprovar", u.Chave(),
+			"--rodada", "1", "--pr", pr, "--sha", sha, "--modelo", modelo)
+		cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "reserva", "liberar", fmt.Sprint(resRefRev.ID),
+			"--geracao", fmt.Sprint(resRefRev.Geracao), "--dono", resRefRev.Dono, "--motivo", "concluido",
+			"--pane", paneRev, "--pane-status", "done")
+		cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "us", "status", u.Chave(), "done",
+			"--papel", "revisao", "--rodada", "1", "--modelo", modelo, "--esforco", esforco)
+		return parecer, true, nil
+	}
+
+	cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "reserva", "liberar", fmt.Sprint(resRefRev.ID),
+		"--geracao", fmt.Sprint(resRefRev.Geracao), "--dono", resRefRev.Dono, "--motivo", "concluido",
+		"--pane", paneRev, "--pane-status", "done")
+	return parecer, false, nil
 }
 
 func p50MaxT14(v []int64) (int64, int64) {
@@ -1214,8 +1384,12 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 			// Contrato de implementação selecionado (subprocesso seletor registrado no diário).
 			contractImpl := filepath.Join(refDir, fmt.Sprintf("contrato-impl-%d.json", u.Ref))
 			ferrRef.gerarContrato(t, "implementacao", u.Chave(), fmt.Sprint(ondaRefID), sha40A, contractImpl)
+			cImpl, err := lerContratoT14(contractImpl)
+			if err != nil {
+				t.Fatalf("v15 contrato impl %s: %v", u.Chave(), err)
+			}
 
-			// Reserva + contrato + conferência no próprio servidor v15.
+			// Reserva + contrato + conferência no próprio servidor v15 (identidade derivada do contrato).
 			outRes := cliRef.rodarOK(t, "despacho", u.Chave(), "--output", "json", "reserva", "criar", fmt.Sprint(ondaRefID),
 				"--us", u.Chave(), "--classe", "executor", "--papel", "implementacao", "--ate", "mr-pronta",
 				"--chave", fmt.Sprintf("ref-res-%d", u.Ref), "--ttl", "30m")
@@ -1231,15 +1405,15 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 			cliRef.rodarOK(t, "despacho", u.Chave(), "--output", "json", "reserva", "renovar", fmt.Sprint(resRef.ID),
 				"--geracao", fmt.Sprint(resRef.Geracao), "--dono", "coord-t14", "--pane", paneExec, "--ttl", "30m")
 			cliRef.rodarOK(t, "despacho", u.Chave(), "--output", "json", "despacho", "conferir", "--contrato", contractImpl,
-				"--reserva", fmt.Sprint(resRef.ID), "--pane", paneExec, "--harness", "agy",
-				"--modelo", "gemini-4-neon-medium", "--esforco", "medium", "--familia", "gemini")
+				"--reserva", fmt.Sprint(resRef.ID), "--pane", paneExec, "--harness", cImpl.Escolhido.Harness,
+				"--modelo", cImpl.Escolhido.Modelo, "--esforco", cImpl.Escolhido.Esforco, "--familia", cImpl.Escolhido.Familia)
 
 			// Execução manual do worker (git + herdr + validador), com saída real e diário externo.
 			wt := filepath.Join(ferrRef.trabalhoDir, fmt.Sprintf("wt-%d", u.Ref))
 			cliRef.rodarExternoOK(t, "despacho", u.Chave(), envFerrRef, "git", ferrRef.gitBin,
 				"-C", ferrRef.repoDir, "worktree", "add", "-b", fmt.Sprintf("TG-%d", u.Ref), wt, "main")
 			cliRef.rodarExternoOK(t, "despacho", u.Chave(), envFerrRef, "herdr", ferrRef.herdrBin,
-				"agent", "start", agExec, "--kind", "agy", "--pane", paneExec, "--timeout", "60000")
+				"agent", "start", agExec, "--kind", cImpl.Escolhido.Harness, "--pane", paneExec, "--timeout", "60000")
 			cliRef.rodarExternoOK(t, "despacho", u.Chave(), envFerrRef, "herdr", ferrRef.herdrBin,
 				"agent", "prompt", agExec, "Implemente "+u.Chave(), "--wait", "--timeout", "60000", "--session-id", sessaoAgenteT14(agExec))
 			ferrRef.marcarAgente(t, agExec, "done")
@@ -1250,7 +1424,7 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 				"--arquivo", relImpl, "--sha", sha40A, "--pr", pr, "--rodada", "1")
 			cliRef.rodarOK(t, "despacho", u.Chave(), "--output", "json", "us", "status", u.Chave(), "exec",
 				"--pane", paneExec, "--papel", "implementacao", "--rodada", "1",
-				"--modelo", "gemini-4-neon-medium", "--esforco", "medium")
+				"--modelo", cImpl.Escolhido.Modelo, "--esforco", cImpl.Escolhido.Esforco)
 			cliRef.rodarOK(t, "despacho", u.Chave(), "--output", "json", "reserva", "liberar", fmt.Sprint(resRef.ID),
 				"--geracao", fmt.Sprint(resRef.Geracao), "--dono", "coord-t14", "--motivo", "concluido",
 				"--pane", paneExec, "--pane-status", "done")
@@ -1287,9 +1461,13 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 			latRefMS = append(latRefMS, time.Since(tInj).Milliseconds())
 
 			// Revisão independente manual: seleção (família distinta), reserva/contrato/conferência,
-			// worker, forja, validação e parecer aplicados no próprio servidor.
+			// worker, forja, validação e parecer derivados do arquivo e da identidade conferida.
 			contractRev := filepath.Join(refDir, fmt.Sprintf("contrato-rev-%d.json", u.Ref))
 			ferrRef.gerarContrato(t, "revisao", u.Chave(), fmt.Sprint(ondaRefID), sha40A, contractRev)
+			cRev, err := lerContratoT14(contractRev)
+			if err != nil {
+				t.Fatalf("v15 contrato rev %s: %v", u.Chave(), err)
+			}
 			paneRev := fmt.Sprintf("w1:p92%d", idx+1)
 			agRev := fmt.Sprintf("tg-%d_revisor", u.Ref)
 			outResRev := cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "reserva", "criar", fmt.Sprint(ondaRefID),
@@ -1305,10 +1483,10 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 			cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "reserva", "renovar", fmt.Sprint(resRefRev.ID),
 				"--geracao", fmt.Sprint(resRefRev.Geracao), "--dono", "coord-t14", "--pane", paneRev, "--ttl", "30m")
 			cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "despacho", "conferir", "--contrato", contractRev,
-				"--reserva", fmt.Sprint(resRefRev.ID), "--pane", paneRev, "--harness", "codex",
-				"--modelo", "gpt-6.3-astra", "--esforco", "medium", "--familia", "gpt")
+				"--reserva", fmt.Sprint(resRefRev.ID), "--pane", paneRev, "--harness", cRev.Escolhido.Harness,
+				"--modelo", cRev.Escolhido.Modelo, "--esforco", cRev.Escolhido.Esforco, "--familia", cRev.Escolhido.Familia)
 			cliRef.rodarExternoOK(t, "revisao", u.Chave(), envFerrRef, "herdr", ferrRef.herdrBin,
-				"agent", "start", agRev, "--kind", "codex", "--pane", paneRev, "--timeout", "60000")
+				"agent", "start", agRev, "--kind", cRev.Escolhido.Harness, "--pane", paneRev, "--timeout", "60000")
 			cliRef.rodarExternoOK(t, "revisao", u.Chave(), envFerrRef, "herdr", ferrRef.herdrBin,
 				"agent", "prompt", agRev, "Revise "+u.Chave(), "--wait", "--timeout", "60000", "--session-id", sessaoAgenteT14(agRev))
 			ferrRef.marcarAgente(t, agRev, "done")
@@ -1317,22 +1495,13 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 			relRev := filepath.Join(wt, "revisao", "r1", "relatorio.md")
 			_ = os.MkdirAll(filepath.Dir(relRev), 0o755)
 			_ = os.WriteFile(relRev, []byte(fmt.Sprintf("# Revisão %s\nRodada: 1\n- Veredito: aprovada\n- Achados: bloqueante=0, serio=0, menor=0\n| orq | %s | %s |\n", u.Chave(), pr, sha40A)), 0o600)
-			cliRef.rodarExternoOK(t, "revisao", u.Chave(), envFerrRef, "validador", "/usr/bin/python3", ferrRef.validador,
-				"--arquivo", relRev, "--sha", sha40A, "--pr", pr, "--rodada", "1")
-			cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "us", "status", u.Chave(), "rev",
-				"--pane", paneRev, "--papel", "revisao", "--rodada", "1", "--modelo", "gpt-6.3-astra", "--esforco", "medium",
-				"--reserva", fmt.Sprint(resRefRev.ID), "--geracao", fmt.Sprint(resRefRev.Geracao))
-			cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "us", "revisao", u.Chave(),
-				"--rodada", "1", "--resultado", "aprovada", "--sha", sha40A, "--achados", "0",
-				"--modelo", "gpt-6.3-astra", "--esforco", "medium", "--familia", "gpt",
-				"--reserva", fmt.Sprint(resRefRev.ID), "--geracao", fmt.Sprint(resRefRev.Geracao), "--pane", paneRev)
-			cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "us", "pr-aprovar", u.Chave(),
-				"--rodada", "1", "--pr", pr, "--sha", sha40A, "--modelo", "gpt-6.3-astra")
-			cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "reserva", "liberar", fmt.Sprint(resRefRev.ID),
-				"--geracao", fmt.Sprint(resRefRev.Geracao), "--dono", "coord-t14", "--motivo", "concluido",
-				"--pane", paneRev, "--pane-status", "done")
-			cliRef.rodarOK(t, "revisao", u.Chave(), "--output", "json", "us", "status", u.Chave(), "done",
-				"--papel", "revisao", "--rodada", "1", "--modelo", "gpt-6.3-astra", "--esforco", "medium")
+			parecerRef, aprovRef, errRevRef := aplicarRevisaoRefT14(t, cliRef, envFerrRef, ferrRef, u, pr, sha40A, relRev, contractRev, resRefRev, paneRev)
+			if errRevRef != nil {
+				t.Fatalf("B7 v15 revisão de %s recusada (sem crédito): %v", u.Chave(), errRevRef)
+			}
+			if !aprovRef {
+				t.Fatalf("B7 v15 revisão de %s não aprovou a PR (veredito=%s achados=%+v); cenário de conclusão interrompido sem crédito de aprovação", u.Chave(), parecerRef.Veredito, parecerRef.Achados)
+			}
 		}
 	}
 
@@ -1433,7 +1602,7 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 	}
 	diarioRef, err := auditarDiarioT14(ferrRef.diarioPath, map[string]int{
 		"herdr": 4, "forja": 1, "git": 1, "seletor": 2, "validador": 2,
-	}, refsUS)
+	}, refsUS, regrasOperacaoT14()...)
 	if err != nil {
 		t.Fatalf("B7 diário externo referência rejeitado: %v", err)
 	}
@@ -1487,9 +1656,33 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 	}
 	var latCandMS []int64
 	var latEventoConfMS []int64
+	var recebidosCLI []central.EventoAcompanhamento
 	var primeiraConfirmacao time.Time
 	chamadasAcompanhar := 0
 	confPorFase := map[string]time.Duration{}
+	registrarLatenciaConfirmacao := func(eventos []central.EventoAcompanhamento, regAntes int) {
+		confAgora := proxy.confirmacoes()
+		if len(confAgora) <= regAntes {
+			return
+		}
+		ultima := confAgora[len(confAgora)-1]
+		fimConf := ultima.Inicio.Add(ultima.Duracao)
+		if primeiraConfirmacao.IsZero() {
+			primeiraConfirmacao = ultima.Inicio
+		}
+		for _, ev := range eventos {
+			if ev.OcorridoEm == "" {
+				continue
+			}
+			if tEv, err := time.Parse(time.RFC3339Nano, ev.OcorridoEm); err == nil {
+				d := fimConf.Sub(tEv).Milliseconds()
+				if d < 0 {
+					d = 0
+				}
+				latEventoConfMS = append(latEventoConfMS, d)
+			}
+		}
+	}
 	coletarConf := func(desde int, fase string) {
 		t.Helper()
 		novos := proxy.confirmacoes()
@@ -1506,6 +1699,10 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 		wt := filepath.Join(trabCand, fmt.Sprintf("wt-%d", u.Ref))
 		contractImpl := filepath.Join(trabCand, fmt.Sprintf("contrato-impl-%d.json", u.Ref))
 		ferrCand.gerarContrato(t, "implementacao", u.Chave(), fmt.Sprint(ondaCand.ID), sha40A, contractImpl)
+		cImplCand, err := lerContratoT14(contractImpl)
+		if err != nil {
+			t.Fatalf("cand contrato impl %s: %v", u.Chave(), err)
+		}
 		pacote := filepath.Join(wt, "implementacao", "r1", "pacote.md")
 		_ = os.MkdirAll(filepath.Dir(pacote), 0o755)
 		_ = os.WriteFile(pacote, []byte("# Pacote "+u.Chave()), 0o600)
@@ -1515,8 +1712,8 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 			"--repo", ferrCand.repoDir, "--worktree", wt, "--branch", fmt.Sprintf("TG-%d", u.Ref), "--base", "main",
 			"--workspace", "ws-t14", "--agente", fmt.Sprintf("tg-%d_executor", u.Ref),
 			"--pane-rotulo", fmt.Sprintf("TG-%d_Executor", u.Ref), "--pacote", pacote, "--prompt", "Implemente "+u.Chave(),
-			"--prompt-timeout-ms", "60000", "--modelo-observado", "gemini-4-neon-medium", "--esforco-observado", "medium",
-			"--familia-observada", "gemini", "--ttl", "30m", "--herdr-workers", ferrCand.workers)
+			"--prompt-timeout-ms", "60000", "--modelo-observado", cImplCand.Escolhido.Modelo, "--esforco-observado", cImplCand.Escolhido.Esforco,
+			"--familia-observada", cImplCand.Escolhido.Familia, "--ttl", "30m", "--herdr-workers", ferrCand.workers)
 		var execRes despacho.ResultadoExecucao
 		if err := json.Unmarshal(outExec, &execRes); err != nil {
 			t.Fatalf("despacho executar JSON inválido: %v (%s)", err, trechoLog(outExec))
@@ -1568,6 +1765,8 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 		if err := json.Unmarshal(outAcomp, &respAcomp); err != nil {
 			t.Fatalf("onda acompanhar JSON inválido: %v (%s)", err, trechoLog(outAcomp))
 		}
+		recebidosCLI = append(recebidosCLI, respAcomp.Eventos...)
+		registrarLatenciaConfirmacao(respAcomp.Eventos, regPend)
 		achouPend := false
 		for _, ev := range respAcomp.Eventos {
 			if ev.Tipo == central.TipoEventoPendenciaRespondida && ev.US == u.Chave() {
@@ -1589,7 +1788,7 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 			"--pr", pr, "--sha", sha40A, "--versao", "1", "--relatorio", relImpl,
 			"--reserva", fmt.Sprint(execRes.ReservaID), "--geracao", fmt.Sprint(execRes.ReservaGeracao),
 			"--agente-produtor", agExec, "--pane-produtor", execRes.PaneID,
-			"--modelo-produtor", "gemini-4-neon-medium", "--esforco-produtor", "medium", "--familia-produtor", "gemini",
+			"--modelo-produtor", cImplCand.Escolhido.Modelo, "--esforco-produtor", cImplCand.Escolhido.Esforco, "--familia-produtor", cImplCand.Escolhido.Familia,
 			"--repo", ferrCand.repoDir, "--worktree", wt, "--branch", fmt.Sprintf("TG-%d", u.Ref), "--base", "main",
 			"--workspace", "ws-t14", "--pacote-sucessor", pacoteRev,
 			"--prompt-sucessor", "Revise "+u.Chave(), "--seletor", ferrCand.seletorBin,
@@ -1667,6 +1866,7 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 		if err := json.Unmarshal(outAcomp2, &respAcomp2); err != nil {
 			t.Fatalf("onda acompanhar (revisao) JSON inválido: %v (%s)", err, trechoLog(outAcomp2))
 		}
+		recebidosCLI = append(recebidosCLI, respAcomp2.Eventos...)
 		achouRel := false
 		for _, ev := range respAcomp2.Eventos {
 			if ev.Tipo == central.TipoEventoRelatorioEntregue && ev.US == u.Chave() {
@@ -1684,32 +1884,30 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 		if len(confAgora) <= regAntes {
 			t.Fatalf("B7: confirmação de cursor não ocorreu dentro de onda acompanhar (antes=%d depois=%d)", regAntes, len(confAgora))
 		}
-		ultima := confAgora[len(confAgora)-1]
-		if primeiraConfirmacao.IsZero() {
-			primeiraConfirmacao = ultima.Inicio
-		}
-		// latência evento (OcorridoEm) -> confirmação HTTP efetiva dentro da CLI
-		for _, ev := range respAcomp2.Eventos {
-			if ev.OcorridoEm == "" {
-				continue
-			}
-			if tEv, err := time.Parse(time.RFC3339Nano, ev.OcorridoEm); err == nil {
-				d := ultima.Inicio.Sub(tEv).Milliseconds()
-				if d < 0 {
-					d = 0
-				}
-				latEventoConfMS = append(latEventoConfMS, d)
-			}
-		}
+		registrarLatenciaConfirmacao(respAcomp2.Eventos, regAntes)
 
-		// Transição de saída: aplica o parecer aprovado e aprova a PR no SHA.
+		// Transição de saída: identidade derivada do sucessor conferido e parecer do relatório real.
+		strPtr := func(p *string) string {
+			if p == nil {
+				return ""
+			}
+			return *p
+		}
+		modRev := strPtr(suc.Execucao.ModeloObservado)
+		famRev := strPtr(suc.Execucao.FamiliaObservada)
+		if famRev == "" {
+			famRev = strPtr(suc.Execucao.FamiliaEsperada)
+		}
+		if modRev == "" || famRev == "" {
+			t.Fatalf("B7 cand sucessor sem identidade conferida: %+v", suc.Execucao)
+		}
 		outTrSaida := cliCand.rodarOK(t, "revisao", u.Chave(), "--output", "json", "despacho", "transicao", u.Chave(),
 			"--onda", fmt.Sprint(ondaCand.ID), "--onda-nome", ondaCand.Nome, "--rodada", "1", "--origem", "revisao",
 			"--pr", pr, "--sha", sha40A, "--versao", "1", "--relatorio", relRev,
 			"--reserva", fmt.Sprint(suc.ReservaID), "--geracao", fmt.Sprint(suc.ReservaGeracao),
 			"--agente-produtor", agRev, "--pane-produtor", suc.PaneID,
-			"--modelo-produtor", "gpt-6.3-astra", "--esforco-produtor", "medium", "--familia-produtor", "gpt",
-			"--executor-familia", "gemini", "--repo", ferrCand.repoDir, "--worktree", wt,
+			"--modelo-produtor", modRev, "--familia-produtor", famRev,
+			"--executor-familia", cImplCand.Escolhido.Familia, "--repo", ferrCand.repoDir, "--worktree", wt,
 			"--branch", fmt.Sprintf("TG-%d", u.Ref), "--base", "main", "--workspace", "ws-t14",
 			"--validador-relatorio", ferrCand.validador, "--herdr-workers", ferrCand.workers)
 		var trSaida despacho.ResultadoTransicaoLocal
@@ -1737,10 +1935,16 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 			break
 		}
 		regExtra := len(proxy.confirmacoes())
-		cliCand.rodarOK(t, "espera", "", "--output", "json", "onda", "acompanhar", fmt.Sprint(ondaCand.ID),
+		outExtra := cliCand.rodarOK(t, "espera", "", "--output", "json", "onda", "acompanhar", fmt.Sprint(ondaCand.ID),
 			"--consumidor", "t14-audit", "--ate-mudanca", "--confirmar", "--limite-s", "5")
 		chamadasAcompanhar++
 		coletarConf(regExtra, "espera")
+		var respExtra central.RespostaAcompanhamento
+		if err := json.Unmarshal(outExtra, &respExtra); err != nil {
+			t.Fatalf("onda acompanhar (dreno) JSON inválido: %v (%s)", err, trechoLog(outExtra))
+		}
+		recebidosCLI = append(recebidosCLI, respExtra.Eventos...)
+		registrarLatenciaConfirmacao(respExtra.Eventos, regExtra)
 	}
 
 	// Verificação final do estado real no servidor candidato (inspeção fora do transcript).
@@ -1767,7 +1971,6 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 			PR: prDe(idx), SHA: sha40A,
 		})
 	}
-	confirmados := map[string]bool{}
 	rAudit, err := stCand.ConsultarAcompanhamento(ctxCand, &coordCand, central.PedidoConsultaAcompanhamento{
 		Consumidor: "t14-audit", OndaID: ondaCand.ID, SomenteLeituraPura: true, Limite: 200,
 	})
@@ -1777,27 +1980,18 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 	if rAudit.CursorConfirmado < rAudit.MaxSeqAtual || len(rAudit.Eventos) != 0 {
 		t.Fatalf("B7 cursor pós-confirmação divergente: cursor=%d max=%d pendentes=%d", rAudit.CursorConfirmado, rAudit.MaxSeqAtual, len(rAudit.Eventos))
 	}
-	// Confirmação via CLI já foi feita em cada lote; para a auditoria, todos os eventos até o
-	// cursor confirmado estão confirmados. Consulta sem consumir reentrega os eventos produzidos.
+	// B7 (R6): audita os EventoUID efetivamente recebidos na saída JSON da CLI contra a fonte
+	// independente na Store, o cursor confirmado e as expectativas independentes (sem perda,
+	// sem duplicação e sem troca de UID).
 	produzidos := fonte.Eventos
 	if len(produzidos) < len(esperados) {
 		t.Fatalf("B7 esperava ao menos %d eventos produzidos, veio %d", len(esperados), len(produzidos))
 	}
-	for _, ev := range produzidos {
-		if rAudit.MaxSeqAtual >= ev.Seq && ev.Seq <= rAudit.CursorConfirmado {
-			confirmados[ev.EventoUID] = true
-		}
+	if err := auditarEventosRecebidosT14(esperados, produzidos, recebidosCLI, rAudit.CursorConfirmado); err != nil {
+		t.Fatalf("B7 auditoria de eventos recebidos/confirmados falhou: %v", err)
 	}
-	if err := auditarEventosT14(esperados, produzidos, confirmados); err != nil {
-		t.Fatalf("B7 auditoria de eventos falhou: %v", err)
-	}
-	eventosAuditados := len(produzidos)
+	eventosAuditados := len(recebidosCLI)
 	eventosPerdidos := 0
-	for _, ev := range produzidos {
-		if !confirmados[ev.EventoUID] {
-			eventosPerdidos++
-		}
-	}
 
 	// Custo real da confirmação dentro da CLI (proxy HTTP) + contagem de chamadas de acompanhamento.
 	confs := proxy.confirmacoes()
@@ -1833,10 +2027,10 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 		t.Fatalf("tokens não devem ser fabricados sem LLM real: %+v", relCand.Resumo.Tokens)
 	}
 
-	// Diário externo candidato: nenhuma falha, mínimo independente por serviço/US.
+	// Diário externo candidato: nenhuma falha, mínimo independente por serviço/US e por operação/comando.
 	diarioCand, err := auditarDiarioT14(ferrCand.diarioPath, map[string]int{
 		"herdr": 4, "forja": 1, "git": 1, "seletor": 2, "validador": 3,
-	}, refsUS)
+	}, refsUS, regrasOperacaoT14()...)
 	if err != nil {
 		t.Fatalf("B7 diário externo candidato rejeitado: %v", err)
 	}
@@ -1874,7 +2068,7 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 		}
 		return strings.Join(out, ";")
 	}
-	t.Logf("T14 R5 (%s vs cand-v19): comparador_oficial=%s | indicadores=%v | invocacoes ref=%d cand=%d | chars ref=%d cand=%d | tempo_ms ref=%d cand=%d | ack_cli_n=%d soma_ack_cli=%dµs max_ack_cli=%dµs ack_lista=%v ack_fases=%s | us_ref=%v us_cand=%v | qualidade_ref=%d/%d/%d qualidade_cand=%d/%d/%d | eventos_auditados=%d/%d perdidos=%d | controles_neg=%d | lat_ref_ms=%v p50=%d max=%d | lat_cand_ms=%v p50=%d max=%d | lat_evento_confirmacao_ms=%v p50=%d max=%d | fases_ref=%s | fases_cand=%s | diario_ref=%s | diario_cand=%s",
+	t.Logf("T14 R6 (%s vs cand-v19): comparador_oficial=%s | indicadores=%v | invocacoes ref=%d cand=%d | chars ref=%d cand=%d | tempo_ms ref=%d cand=%d | ack_cli_n=%d soma_ack_cli=%dµs max_ack_cli=%dµs ack_lista=%v ack_fases=%s | us_ref=%v us_cand=%v | qualidade_ref=%d/%d/%d qualidade_cand=%d/%d/%d | eventos_auditados=%d/%d perdidos=%d | controles_neg=%d | lat_ref_ms=%v p50=%d max=%d | lat_cand_ms=%v p50=%d max=%d | lat_evento_confirmacao_ms=%v p50=%d max=%d | fases_ref=%s | fases_cand=%s | diario_ref=%s | diario_cand=%s",
 		refLabel, comp.Status, indResumo,
 		relRef.Resumo.InvocacoesCoordenador, relCand.Resumo.InvocacoesCoordenador,
 		int64Val(relRef.Resumo.CharsRespostaTotal), int64Val(relCand.Resumo.CharsRespostaTotal),

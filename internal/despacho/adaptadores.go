@@ -767,11 +767,13 @@ func (v ExecValidadorRelatorio) Validar(ctx context.Context, arquivo, repo, prUR
 			res.Achados = ach
 		}
 	}
-	// S2 (R5 da #149): o parecer de revisão vem do mesmo extrator que o acompanhamento usa
+	// S2 (R5/R6 da #149): o parecer de revisão vem do mesmo extrator que o acompanhamento usa
 	// (central.ExtrairParecerRevisao). "Veredito: com achados" chega como devolvida, com todas as
-	// linhas de contagem conferidas entre si. Sem nenhum veredito de revisão (relatório de
-	// implementação, "Resultado: entregue"), mantém a leitura acima; qualquer outro defeito do
-	// parecer fica em ParecerErro e a transição de revisão o recusa.
+	// linhas de contagem conferidas entre si. Qualquer defeito do parecer — inclusive
+	// "veredito_ausente" (ex.: "Resultado: aprovada parcialmente" sem veredito canônico) — fica em
+	// ParecerErro e a transição de revisão o recusa, mesmo com flag --veredito explícita.
+	// Demais etapas (implementacao, "Resultado: entregue") ignoram ParecerErro e mantêm a leitura
+	// alternativa acima.
 	switch parecer := central.ExtrairParecerRevisao(texto); parecer.Erro {
 	case "":
 		res.Veredito = parecer.Veredito
@@ -779,7 +781,6 @@ func (v ExecValidadorRelatorio) Validar(ctx context.Context, arquivo, repo, prUR
 		if parecer.Causa != "" {
 			res.CausaRetorno = parecer.Causa
 		}
-	case "veredito_ausente":
 	default:
 		res.ParecerErro = parecer.Erro
 	}
