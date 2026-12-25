@@ -46,18 +46,55 @@ func comAmbientePlugin(env func(string) string) func(string) string {
 // na hora da leitura do orq.env. Se devolver erro, a leitura é interrompida. Em produção é nil.
 var aoLerConfigPlugin func(dir string) error
 
-// ambientePlugin é comAmbientePlugin que também devolve as chaves lidas do arquivo.
-func ambientePlugin(env func(string) string) (func(string) string, map[string]string) {
-	dir := DirConfigPlugin(env)
-	if dir == "" {
-		return env, nil
+// DirConfigXDG devolve o diretório XDG próprio do orq ($XDG_CONFIG_HOME/orq ou ~/.config/orq),
+// usado como fonte preferencial de orq.env no Herdr Desktop (D3 + A7).
+func DirConfigXDG(env func(string) string) string {
+	if x := env("XDG_CONFIG_HOME"); x != "" && filepath.IsAbs(x) {
+		return filepath.Join(x, "orq")
 	}
-	if aoLerConfigPlugin != nil {
-		if err := aoLerConfigPlugin(dir); err != nil {
-			return env, nil
+	if home := env("HOME"); home != "" {
+		return filepath.Join(home, ".config", "orq")
+	}
+	return ""
+}
+
+// ambientePlugin resolve a precedência estrita de orq.env (A7 + D3):
+//
+//	variáveis do processo > $XDG_CONFIG_HOME/orq/orq.env (~/.config/orq/orq.env) > orq.env legado do plugin.
+//
+// Impede mistura silenciosa de perfis: se o arquivo XDG define ORQ_SERVIDOR_URL (ou ORQ_TOKEN_MAQUINA),
+// não herda o par correspondente do arquivo legado do plugin.
+func ambientePlugin(env func(string) string) (func(string) string, map[string]string) {
+	extra := map[string]string{}
+	dirXDG := DirConfigXDG(env)
+	var xdgVars map[string]string
+	if dirXDG != "" {
+		xdgVars = lerAmbientePlugin(filepath.Join(dirXDG, ArquivoAmbientePlugin))
+	}
+	dirLegado := DirConfigPlugin(env)
+	var legadoVars map[string]string
+	if dirLegado != "" {
+		if aoLerConfigPlugin != nil {
+			if err := aoLerConfigPlugin(dirLegado); err != nil {
+				dirLegado = ""
+			}
+		}
+		if dirLegado != "" {
+			legadoVars = lerAmbientePlugin(filepath.Join(dirLegado, ArquivoAmbientePlugin))
 		}
 	}
-	extra := lerAmbientePlugin(filepath.Join(dir, ArquivoAmbientePlugin))
+	// Evita mistura silenciosa entre credencial (ORQ_TOKEN_MAQUINA) e URL (ORQ_SERVIDOR_URL)
+	// de perfis diferentes quando o arquivo XDG já define um deles (A7).
+	xdgDefinePerfil := xdgVars["ORQ_SERVIDOR_URL"] != "" || xdgVars["ORQ_TOKEN_MAQUINA"] != ""
+	for k, v := range legadoVars {
+		if xdgDefinePerfil && (k == "ORQ_SERVIDOR_URL" || k == "ORQ_TOKEN_MAQUINA") {
+			continue
+		}
+		extra[k] = v
+	}
+	for k, v := range xdgVars {
+		extra[k] = v
+	}
 	if len(extra) == 0 {
 		return env, nil
 	}

@@ -41,7 +41,7 @@ func (s *Store) SnapshotProprio(ctx context.Context, incluirEncerradas bool) (Sn
 func (s *Store) Snapshot(ctx context.Context, incluirEncerradas bool) (Snapshot, error) {
 	snap := Snapshot{Versao: VersaoSnapshot, GeradoEm: s.agora(), Coordenadores: []CoordSnapshot{}, Projetos: []ProjetoTom{}, Maquinas: []Maquina{}}
 	err := s.ler(ctx, func(tx *tx) error {
-		cs, err := listarCoords(ctx, tx)
+		cs, err := s.listarCoords(ctx, tx)
 		if err != nil {
 			return err
 		}

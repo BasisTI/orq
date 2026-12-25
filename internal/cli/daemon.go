@@ -21,6 +21,7 @@ import (
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/pendencias"
 	"github.com/BasisTI/orq/internal/refs"
+	"github.com/BasisTI/orq/internal/runtime"
 	"github.com/spf13/cobra"
 )
 
@@ -254,11 +255,32 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 				return err
 			}
 			imp.BaseURL, imp.Forja, imp.Log = urlWeb, e.F, func(format string, args ...any) { logw("pendências: "+format, args...) }
-			d.Pendencias = &pendencias.Servico{St: e.St, Imp: imp, Av: pendencias.Herdr{F: e.F}, DirEstado: dir, Log: func(format string, args ...any) { logw("pendências: "+format, args...) }}
+			avRoteado := pendencias.Roteado{Legado: pendencias.Herdr{F: e.F}, DirEstado: dir}
+			d.Pendencias = &pendencias.Servico{St: e.St, Imp: imp, Av: avRoteado, DirEstado: dir, Log: func(format string, args ...any) { logw("pendências: "+format, args...) }}
 			d.Specs = &enriquecer.ConferenciaSpecs{E: e, Log: func(format string, args ...any) { logw(format, args...) }}
 			d.LeituraSpecs = &enriquecer.LeituraSpecs{E: e, Log: func(format string, args ...any) { logw(format, args...) }}
 			d.Nomes = &enriquecer.Nomes{St: e.St, F: e.F, Log: func(format string, args ...any) { logw(format, args...) }}
-			d.ObservadorCI = &enriquecer.ObservadorCI{St: e.St, F: e.F, Log: func(format string, args ...any) { logw("ci: "+format, args...) }}
+			obsCI := &enriquecer.ObservadorCI{St: e.St, F: e.F, Log: func(format string, args ...any) { logw("ci: "+format, args...) }}
+			obsCI.Entregar = func(ctx context.Context, av central.AvisoCI) error {
+				if av.Vinculo != nil && av.Vinculo.Runtime == central.RuntimeHerdrCore {
+					hc := &runtime.HerdrCore{Ferramentas: e.F, Sessao: av.Vinculo.CanalRuntime, DirEstado: dir}
+					res, err := hc.Entregar(ctx, runtime.PedidoEntrega{
+						ChaveOperacao: fmt.Sprintf("ci:%d:%s", av.Sinal.ID, av.Assinante),
+						TipoOperacao:  "aviso_ci",
+						Vinculo:       av.Vinculo,
+						Texto:         enriquecer.TextoAvisoCI(av),
+					})
+					if res.Estado == runtime.EntregaEntregue {
+						return nil
+					}
+					if err != nil {
+						return fmt.Errorf("pré-envio: %w", err)
+					}
+					return fmt.Errorf("pré-envio: %s", res.Motivo)
+				}
+				return avRoteado.Legado.Avisar(ctx, pendencias.Destino{Coordenador: av.Coordenador, Pane: av.PaneID}, enriquecer.TextoAvisoCI(av))
+			}
+			d.ObservadorCI = obsCI
 			if limpeza.LigadaPeloAmbiente(a.Env) {
 				l, err := a.limpador(ctx)
 				if err != nil {
@@ -350,7 +372,7 @@ func (a *App) desacoplarDaemon(ctx context.Context, dir string, tick, remoto, es
 	// O filho recebe o ambiente do processo e, por cima, o ORQ_* que esta execução resolveu
 	// (inclusive o do orq.env do plugin), com o diretório de estado fixado.
 	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+dir)
-	for _, k := range []string{api.VarServidor, "ORQ_HERDR_BIN", "ORQ_GLAB_BIN", "ORQ_GH_BIN", "ORQ_TAIGA_BIN", "ORQ_GIT_BIN", "ORQ_DOCKER_BIN", "ORQ_TRABALHO_DIR", "ORQ_TMP_DIR", "ORQ_LIMPEZA_AUTOMATICA", "ORQ_WEB_URL", credencial.VarTokenMaquina} {
+	for _, k := range []string{api.VarServidor, "ORQ_HERDR_BIN", "ORQ_HC_BIN", "HC_SESSION", "ORQ_RUNTIME", "ORQ_GLAB_BIN", "ORQ_GH_BIN", "ORQ_TAIGA_BIN", "ORQ_GIT_BIN", "ORQ_DOCKER_BIN", "ORQ_TRABALHO_DIR", "ORQ_TMP_DIR", "ORQ_LIMPEZA_AUTOMATICA", "ORQ_WEB_URL", credencial.VarTokenMaquina} {
 		if v := a.Env(k); v != "" {
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}

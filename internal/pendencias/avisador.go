@@ -17,6 +17,7 @@ import (
 	"github.com/BasisTI/orq/internal/enriquecer"
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
+	"github.com/BasisTI/orq/internal/runtime"
 )
 
 // Erros que um Avisador devolve para o ciclo decidir o que fazer com o aviso.
@@ -31,10 +32,60 @@ var (
 	ErrPreEnvio = errors.New("falha antes do envio")
 )
 
-// Destino é o coordenador que recebe o aviso.
+// Destino é o coordenador que recebe o aviso, carregando o vínculo imutável de instância
+// fixado na criação da onda (A1 / R2 #1).
 type Destino struct {
-	Coordenador string
-	Pane        string // pane do Herdr; vazio se o coordenador não tem pane registrado
+	Coordenador   string
+	Pane          string // pane do Herdr ou address no herdr-core
+	Vinculo       *central.VinculoInstancia
+	ChaveOperacao string // chave idempotente durável da operação/lote
+}
+
+// Roteado encaminha o aviso conforme o runtime fixado na onda:
+//   - herdr-core: entrega segura exclusiva via receptor dedicado por instância (bloqueia sem receptor);
+//   - herdr legado: herdr agent get + herdr agent prompt.
+type Roteado struct {
+	Legado    Herdr
+	DirEstado string
+	Desktop   *runtime.HerdrCore // opcional; se nil, instancia a partir de Legado.F e DirEstado
+}
+
+func (r Roteado) Avisar(ctx context.Context, d Destino, texto string) error {
+	if d.Vinculo != nil && d.Vinculo.Runtime == central.RuntimeHerdrCore {
+		hc := r.Desktop
+		if hc == nil {
+			hc = &runtime.HerdrCore{
+				Ferramentas: r.Legado.F,
+				Sessao:      d.Vinculo.CanalRuntime,
+				DirEstado:   r.DirEstado,
+			}
+		}
+		chave := strings.TrimSpace(d.ChaveOperacao)
+		if chave == "" {
+			chave = fmt.Sprintf("aviso:%s:%d:%s", d.Coordenador, d.Vinculo.ID, texto)
+		}
+		res, err := hc.Entregar(ctx, runtime.PedidoEntrega{
+			ChaveOperacao: chave,
+			TipoOperacao:  "aviso_pendencia",
+			Vinculo:       d.Vinculo,
+			Texto:         texto,
+		})
+		switch res.Estado {
+		case runtime.EntregaEntregue:
+			return nil
+		case runtime.EntregaFalhaPre, runtime.EntregaIndisponivel:
+			if err != nil {
+				return fmt.Errorf("%w: %v", ErrPreEnvio, err)
+			}
+			return fmt.Errorf("%w: %s", ErrPreEnvio, res.Motivo)
+		default:
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: %s", runtime.ErrEntregaIncerta, res.Motivo)
+		}
+	}
+	return r.Legado.Avisar(ctx, d, texto)
 }
 
 // Avisador entrega um texto de uma linha ao coordenador. O acoplamento com o Herdr fica só aqui:
@@ -252,18 +303,24 @@ func chaveDuravelDeAviso(a central.Aviso) central.ChaveAvisoEntrega {
 			}
 		}
 	}
+	var vinculoID *int64
+	if a.Vinculo != nil && a.Vinculo.ID > 0 {
+		id := a.Vinculo.ID
+		vinculoID = &id
+	}
 	return central.ChaveAvisoEntrega{
-		Chave:       central.ChaveDuravelAviso(a),
-		OndaID:      a.Pendencia.OndaID,
-		Projeto:     us.Projeto,
-		Ref:         us.Ref,
-		Coordenador: a.Coordenador,
-		TipoEfeito:  efeito,
-		Referencia:  a.Pendencia.Chave,
-		Versao:      a.Pendencia.RespostaVersao,
-		TipoAviso:   a.Tipo,
-		PendNumero:  a.Pendencia.Numero,
-		ItensVersao: itensVer,
+		Chave:              central.ChaveDuravelAviso(a),
+		OndaID:             a.Pendencia.OndaID,
+		Projeto:            us.Projeto,
+		Ref:                us.Ref,
+		Coordenador:        a.Coordenador,
+		VinculoInstanciaID: vinculoID,
+		TipoEfeito:         efeito,
+		Referencia:         a.Pendencia.Chave,
+		Versao:             a.Pendencia.RespostaVersao,
+		TipoAviso:          a.Tipo,
+		PendNumero:         a.Pendencia.Numero,
+		ItensVersao:        itensVer,
 	}
 }
 
@@ -285,11 +342,13 @@ func (s *Servico) Avisar(ctx context.Context) error {
 	emissor := s.idEmissor()
 
 	// 1. Primeiro conclui marcações pendentes de avisos já entregues (sem reenviar prompt).
-	// 2. Agrupa os avisos restantes por coordenador mantendo a ordem de aparição.
+	// 2. Agrupa os avisos restantes por (coordenador, vinculo_instancia_id) mantendo a ordem de aparição.
 	type grupoCoord struct {
-		coord  string
-		pane   string
-		avisos []central.Aviso
+		chaveGrupo string
+		coord      string
+		pane       string
+		vinculo    *central.VinculoInstancia
+		avisos     []central.Aviso
 	}
 	grupos := []*grupoCoord{}
 	idxGrupo := map[string]*grupoCoord{}
@@ -307,14 +366,18 @@ func (s *Servico) Avisar(ctx context.Context) error {
 			}
 			continue
 		}
-		g, ok := idxGrupo[a.Coordenador]
+		chaveGrupo := a.Coordenador
+		if a.Vinculo != nil && a.Vinculo.ID > 0 {
+			chaveGrupo = fmt.Sprintf("%s#v%d", a.Coordenador, a.Vinculo.ID)
+		}
+		g, ok := idxGrupo[chaveGrupo]
 		if !ok {
 			pane := ""
 			if a.Pane != nil {
 				pane = *a.Pane
 			}
-			g = &grupoCoord{coord: a.Coordenador, pane: pane}
-			idxGrupo[a.Coordenador] = g
+			g = &grupoCoord{chaveGrupo: chaveGrupo, coord: a.Coordenador, pane: pane, vinculo: a.Vinculo}
+			idxGrupo[chaveGrupo] = g
 			grupos = append(grupos, g)
 		}
 		g.avisos = append(g.avisos, a)
@@ -363,7 +426,17 @@ func (s *Servico) Avisar(ctx context.Context) error {
 			}
 		}
 		texto := TextoAvisoLote(enviar, baseURL)
-		err := s.Av.Avisar(ctx, Destino{Coordenador: g.coord, Pane: g.pane}, texto)
+		chavesLote := make([]string, 0, len(reservadas))
+		for _, r := range reservadas {
+			chavesLote = append(chavesLote, r.Chave)
+		}
+		sort.Strings(chavesLote)
+		err := s.Av.Avisar(ctx, Destino{
+			Coordenador:   g.coord,
+			Pane:          g.pane,
+			Vinculo:       g.vinculo,
+			ChaveOperacao: strings.Join(chavesLote, "|"),
+		}, texto)
 		switch {
 		case err == nil:
 			s.ultimoErro = ""

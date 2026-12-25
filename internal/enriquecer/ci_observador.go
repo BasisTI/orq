@@ -1735,18 +1735,53 @@ func (o *ObservadorCI) entregarAvisosPendentes(ctx context.Context, confirmados 
 			// Resposta incerta (ex.: confirmação vazia [], sem failure_reason ou check omitido): suspende e NÃO cancela (S2/B2/R21).
 			continue
 		}
+		// Reserva exclusiva na Central antes do envio do aviso de CI (A1 + A2 + R2 #1/#2).
+		chaveCI := central.ChaveAvisoCI{
+			SinalID:            av.Sinal.ID,
+			Assinante:          av.Assinante,
+			VinculoInstanciaID: av.VinculoInstanciaID,
+		}
+		emissorCI := "daemon-ci"
+		usandoReservaCI := true
+		reservadasCI, errResCI := o.St.ReservarAvisosCI(ctx, emissorCI, []central.ChaveAvisoCI{chaveCI})
+		if errResCI != nil {
+			if output.AsError(errResCI).Code == "operacao_incompativel_versao" {
+				usandoReservaCI = false
+				reservadasCI = []central.ChaveAvisoCI{chaveCI}
+			} else {
+				if primeiro == nil {
+					primeiro = errResCI
+				}
+				continue
+			}
+		}
+		if len(reservadasCI) == 0 {
+			continue
+		}
 		entregar := o.Entregar
 		if entregar == nil {
 			entregar = o.entregarViaHerdr
 		}
 		if err := entregar(ctx, av); err != nil {
-			_ = o.St.RegistrarFalhaAvisoCI(ctx, av.Sinal.ID, av.Assinante, err.Error())
+			if usandoReservaCI {
+				stConf := central.StatusAvisoIncerta
+				if strings.Contains(err.Error(), "ocupado") || strings.Contains(err.Error(), "sem receptor") || strings.Contains(err.Error(), "pré-envio") || strings.Contains(err.Error(), "pre_envio") {
+					stConf = central.StatusAvisoFalhaPreEnvio
+				}
+				_ = o.St.ConfirmarEntregaAvisoCI(ctx, emissorCI, chaveCI, stConf, err.Error())
+			} else {
+				_ = o.St.RegistrarFalhaAvisoCI(ctx, av.Sinal.ID, av.Assinante, err.Error())
+			}
 			if primeiro == nil {
 				primeiro = err
 			}
 			continue
 		}
-		if err := o.St.MarcarAvisoCIEntregue(ctx, av.Sinal.ID, av.Assinante); err != nil && primeiro == nil {
+		if usandoReservaCI {
+			if err := o.St.ConfirmarEntregaAvisoCI(ctx, emissorCI, chaveCI, central.StatusAvisoEntregue, ""); err != nil && primeiro == nil {
+				primeiro = err
+			}
+		} else if err := o.St.MarcarAvisoCIEntregue(ctx, av.Sinal.ID, av.Assinante); err != nil && primeiro == nil {
 			primeiro = err
 		}
 	}
@@ -1775,6 +1810,11 @@ func TextoAvisoCI(av central.AvisoCI) string {
 }
 
 func (o *ObservadorCI) entregarViaHerdr(ctx context.Context, av central.AvisoCI) error {
+	if av.Vinculo != nil && av.Vinculo.Runtime == central.RuntimeHerdrCore {
+		// No herdr-core, o envio exige o canal exclusivo do receptor dedicado (A1/A2);
+		// nunca degrada para herdr legado nem terminal.send cego.
+		return fmt.Errorf("pré-envio: aviso CI em onda herdr-core bloqueado sem receptor dedicado configurado")
+	}
 	if strings.TrimSpace(av.PaneID) == "" {
 		return nil // assinante sem pane do Herdr consome via CLI/API `orq ci sinais`
 	}

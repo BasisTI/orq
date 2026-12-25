@@ -104,6 +104,10 @@ func (f Ferramentas) SincronizarNomePane(ctx context.Context, st api.Central, co
 	if err != nil || p == nil || p.Nome == "" {
 		return nil, err
 	}
+	if p.Runtime == central.RuntimeHerdrCore {
+		// No herdr-core o renomeio é opcional via label (sem exigir binário herdr legado).
+		return nil, nil
+	}
 	r := f.RenomearPane(ctx, p.Pane, p.Nome, true, true)
 	r.Coordenador, r.OndaID = p.Coordenador, p.OndaID
 	if err := st.RegistrarExternosOnda(ctx, p.OndaID, []central.EventoExterno{r.Evento()}); err != nil {
@@ -133,7 +137,7 @@ func (n *Nomes) Ciclo(ctx context.Context) error {
 	}
 	var esperados []central.PaneEsperado
 	for _, p := range ps {
-		if p.Nome != "" {
+		if p.Nome != "" && p.Runtime != central.RuntimeHerdrCore {
 			esperados = append(esperados, p)
 		}
 	}

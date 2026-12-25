@@ -12,9 +12,9 @@ import (
 )
 
 func (a *App) upgradeCmd() *cobra.Command {
-	var ref string
+	var ref, canal string
 	cmd := &cobra.Command{
-		Use:   "upgrade [--ref main]",
+		Use:   "upgrade [--ref main] [--canal release|plugin|go]",
 		Short: "Atualiza o orq do go install e o do plugin do Herdr, reinicia o daemon e confere as versões",
 		Long: `Atualiza de uma vez os binários do orq desta máquina e o daemon:
 
@@ -47,6 +47,9 @@ novo não sobe contra o servidor antigo: reinicie o servidor e rode orq upgrade 
 servidor do Herdr.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := upgrade.ValidarCanal(canal); err != nil {
+				return usoDe(err)
+			}
 			dir, err := central.DirPadrao(a.Env)
 			if err != nil {
 				return err
@@ -66,6 +69,7 @@ servidor do Herdr.`,
 		},
 	}
 	cmd.Flags().StringVar(&ref, "ref", upgrade.RefPadrao, "branch, tag ou commit do BasisTI/orq a instalar")
+	cmd.Flags().StringVar(&canal, "canal", "", "canal explícito de atualização: release, plugin ou go")
 	return cmd
 }
 

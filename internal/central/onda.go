@@ -43,9 +43,16 @@ type Onda struct {
 	Dono *Usuario `json:"dono"`
 	// Maquina é onde a onda executa: a de criação. Nula só em onda anterior às máquinas. Com ela
 	// offline, o que a onda mostra está vencido.
-	Maquina   *Maquina   `json:"maquina"`
-	US        []US       `json:"us"`
-	Mensagens []Mensagem `json:"mensagens"`
+	Maquina *Maquina `json:"maquina"`
+	// Runtime, CanalRuntime, CoreID e VinculoInstanciaID são travados na criação da onda
+	// (A1 / R2 #1 / D2) e nunca mudam mesmo se o coordenador renovar o cadastro depois.
+	Runtime            string            `json:"runtime,omitempty"`
+	CanalRuntime       string            `json:"canal_runtime,omitempty"`
+	CoreID             string            `json:"core_id,omitempty"`
+	VinculoInstanciaID *int64            `json:"vinculo_instancia_id,omitempty"`
+	VinculoInstancia   *VinculoInstancia `json:"vinculo_instancia,omitempty"`
+	US                 []US              `json:"us"`
+	Mensagens          []Mensagem        `json:"mensagens"`
 }
 
 // NovaOnda são os dados de `orq onda criar`.
@@ -79,10 +86,14 @@ func nomeDoTitulo(titulo string) string {
 // mais recente dele. Nome vazio quer dizer que essa onda não tem nome (onda antiga com título
 // sem nome válido) e o orq não renomeia o pane. Sem onda aberta, o coordenador não aparece.
 type PaneEsperado struct {
-	Coordenador string
-	Pane        string
-	OndaID      int64
-	Nome        string
+	Coordenador        string
+	Pane               string
+	OndaID             int64
+	Nome               string
+	Runtime            string `json:"runtime,omitempty"`
+	CanalRuntime       string `json:"canal_runtime,omitempty"`
+	CoreID             string `json:"core_id,omitempty"`
+	VinculoInstanciaID *int64 `json:"vinculo_instancia_id,omitempty"`
 }
 
 // PanesEsperados devolve, por coordenador registrado com pane e com onda aberta, o nome que o
@@ -91,7 +102,7 @@ func (s *Store) PanesEsperados(ctx context.Context) ([]PaneEsperado, error) {
 	var out []PaneEsperado
 	err := s.ler(ctx, func(tx *tx) error {
 		var err error
-		out, err = panesEsperados(soProprias(ctx), tx, "")
+		out, err = s.panesEsperados(soProprias(ctx), tx, "")
 		return err
 	})
 	return out, err
@@ -103,7 +114,7 @@ func (s *Store) PaneEsperadoDe(ctx context.Context, coord string) (*PaneEsperado
 	var out []PaneEsperado
 	err := s.ler(ctx, func(tx *tx) error {
 		var err error
-		out, err = panesEsperados(soProprias(ctx), tx, coord)
+		out, err = s.panesEsperados(soProprias(ctx), tx, coord)
 		return err
 	})
 	if err != nil || len(out) == 0 {
@@ -112,8 +123,8 @@ func (s *Store) PaneEsperadoDe(ctx context.Context, coord string) (*PaneEsperado
 	return &out[0], nil
 }
 
-func panesEsperados(ctx context.Context, q querier, coord string) ([]PaneEsperado, error) {
-	cs, err := listarCoords(ctx, q)
+func (s *Store) panesEsperados(ctx context.Context, q querier, coord string) ([]PaneEsperado, error) {
+	cs, err := s.listarCoords(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -124,21 +135,41 @@ func panesEsperados(ctx context.Context, q querier, coord string) ([]PaneEsperad
 		}
 		var id int64
 		var nome *string
-		var titulo string
+		var titulo, rt, canal, coreID string
+		var vinculoID *int64
 		filtro, extra := condicaoDono(ctx, "dono_id")
 		daqui, a, err := condicaoMaquina(ctx, q, "maquina_id")
 		if err != nil {
 			return nil, err
 		}
 		filtro, extra = filtro+daqui, append(extra, a...)
-		err = q.QueryRowContext(ctx, `SELECT id, nome, titulo FROM onda WHERE coordenador = ? AND encerrada_em IS NULL`+filtro+` ORDER BY id DESC LIMIT 1`, append([]any{c.Nome}, extra...)...).Scan(&id, &nome, &titulo)
+		cols := `id, nome, titulo, runtime, canal_runtime, core_id, vinculo_instancia_id`
+		if s.ultima < 32 {
+			cols = `id, nome, titulo, 'herdr', '', '', NULL::BIGINT`
+		}
+		err = q.QueryRowContext(ctx, `SELECT `+cols+` FROM onda WHERE coordenador = ? AND encerrada_em IS NULL`+filtro+` ORDER BY id DESC LIMIT 1`, append([]any{c.Nome}, extra...)...).Scan(&id, &nome, &titulo, &rt, &canal, &coreID, &vinculoID)
 		if semLinha(err) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, PaneEsperado{Coordenador: c.Nome, Pane: *c.PaneID, OndaID: id, Nome: nomeEfetivo(nome, titulo)})
+		pane := *c.PaneID
+		if vinculoID != nil && *vinculoID > 0 {
+			if v, errV := carregarVinculoInstancia(ctx, q, *vinculoID); errV == nil && v != nil && v.PaneID != "" {
+				pane = v.PaneID
+			}
+		}
+		out = append(out, PaneEsperado{
+			Coordenador:        c.Nome,
+			Pane:               pane,
+			OndaID:             id,
+			Nome:               nomeEfetivo(nome, titulo),
+			Runtime:            rt,
+			CanalRuntime:       canal,
+			CoreID:             coreID,
+			VinculoInstanciaID: vinculoID,
+		})
 	}
 	return out, nil
 }
@@ -265,9 +296,33 @@ func (s *Store) CriarOnda(ctx context.Context, coord Coordenador, n NovaOnda) (O
 				esforco = n.Esforco
 			}
 		}
-		if err := tx.QueryRowContext(ctx, `INSERT INTO onda (coordenador, titulo, nome, autorizacao_ate, ordem, modelo, esforco, criada_em, dono_id, maquina_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-			coord.Nome, titulo, nulo(nome), ate, ordem, modelo, esforco, agora, nulo(quem.ID), nuloInt(maquina)).Scan(&id); err != nil {
+		// Fixa o runtime e a chave interna imutável do vínculo de instância na criação da onda (A1 / R2 #1).
+		coordAtual, err := s.coordPorNome(ctx, tx, coord.Nome)
+		if err != nil && !semLinha(err) {
 			return err
+		}
+		rtOnda := coordAtual.Runtime
+		if rtOnda == "" {
+			rtOnda = valorOu(coord.Runtime, RuntimeHerdr)
+		}
+		if rtOnda == RuntimeHerdrCore {
+			if err := exigirAPIDesktop(ctx, "CriarOnda"); err != nil {
+				return err
+			}
+		}
+		canalOnda := coordAtual.CanalRuntime
+		coreOnda := coordAtual.CoreID
+		vinculoOnda := coordAtual.VinculoInstanciaID
+		if s.ultima < 32 {
+			if err := tx.QueryRowContext(ctx, `INSERT INTO onda (coordenador, titulo, nome, autorizacao_ate, ordem, modelo, esforco, criada_em, dono_id, maquina_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+				coord.Nome, titulo, nulo(nome), ate, ordem, modelo, esforco, agora, nulo(quem.ID), nuloInt(maquina)).Scan(&id); err != nil {
+				return err
+			}
+		} else {
+			if err := tx.QueryRowContext(ctx, `INSERT INTO onda (coordenador, titulo, nome, autorizacao_ate, ordem, modelo, esforco, criada_em, dono_id, maquina_id, runtime, canal_runtime, core_id, vinculo_instancia_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+				coord.Nome, titulo, nulo(nome), ate, ordem, modelo, esforco, agora, nulo(quem.ID), nuloInt(maquina), rtOnda, canalOnda, coreOnda, vinculoOnda).Scan(&id); err != nil {
+				return err
+			}
 		}
 		chaves := make([]string, len(lista))
 		movidas := []string{}
@@ -408,7 +463,7 @@ func (s *Store) AdicionarUS(ctx context.Context, coord *Coordenador, id int64, n
 		if projeto == "" {
 			c := coord
 			if c == nil || c.ProjetoPadrao == nil {
-				d, err := coordPorNome(ctx, tx, dono)
+				d, err := s.coordPorNome(ctx, tx, dono)
 				if err != nil {
 					return err
 				}
@@ -874,9 +929,13 @@ func (s *Store) carregarOndas(ctx context.Context, q querier, clause string, arg
 	if err != nil {
 		return nil, err
 	}
+	colsOnda := `o.runtime, o.canal_runtime, o.core_id, o.vinculo_instancia_id`
+	if s.ultima < 32 {
+		colsOnda = `'herdr', '', '', NULL::BIGINT`
+	}
 	rows, err := q.QueryContext(ctx, `SELECT o.id, o.coordenador, o.titulo, o.nome, o.autorizacao_ate, o.ordem,
 		COALESCE(o.modelo, c.modelo), CASE WHEN o.modelo IS NOT NULL THEN o.esforco ELSE c.esforco END,
-		o.criada_em, o.encerrada_em, u.id, u.nome, o.maquina_id
+		o.criada_em, o.encerrada_em, u.id, u.nome, o.maquina_id, `+colsOnda+`
 		FROM (SELECT * FROM onda `+clause+`) o
 		LEFT JOIN coordenador c ON c.nome = o.coordenador
 		LEFT JOIN usuario u ON u.id = o.dono_id WHERE TRUE`+filtro+` ORDER BY o.id`, append(args, extra...)...)
@@ -888,7 +947,7 @@ func (s *Store) carregarOndas(ctx context.Context, q querier, clause string, arg
 		var o Onda
 		var nome, donoID, donoNome *string
 		var maquina *int64
-		if err := rows.Scan(&o.ID, &o.Coordenador, &o.Titulo, &nome, &o.AutorizacaoAte, &o.Ordem, &o.Modelo, &o.Esforco, &o.CriadaEm, &o.EncerradaEm, &donoID, &donoNome, &maquina); err != nil {
+		if err := rows.Scan(&o.ID, &o.Coordenador, &o.Titulo, &nome, &o.AutorizacaoAte, &o.Ordem, &o.Modelo, &o.Esforco, &o.CriadaEm, &o.EncerradaEm, &donoID, &donoNome, &maquina, &o.Runtime, &o.CanalRuntime, &o.CoreID, &o.VinculoInstanciaID); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -913,6 +972,13 @@ func (s *Store) carregarOndas(ctx context.Context, q querier, clause string, arg
 		return nil, err
 	}
 	for i := range os {
+		if os[i].VinculoInstanciaID != nil && *os[i].VinculoInstanciaID > 0 {
+			v, errV := carregarVinculoInstancia(ctx, q, *os[i].VinculoInstanciaID)
+			if errV != nil {
+				return nil, errV
+			}
+			os[i].VinculoInstancia = v
+		}
 		us, err := s.carregarUS(ctx, q, `WHERE onda_id = ?`, os[i].ID)
 		if err != nil {
 			return nil, err

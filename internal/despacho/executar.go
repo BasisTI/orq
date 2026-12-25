@@ -1095,10 +1095,11 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		confMot = prErr.Error()
 	case prRes.Sinal == "entregue":
 		confSessao = prRes.Sessao
-		if confSessao == "" {
+		_, ehHerdrCore := ad.Herdr.(*ExecHerdrCore)
+		if confSessao == "" && !ehHerdrCore {
 			confSessao = sessaoID
 		}
-		if confSessao != sessaoID || (prRes.Agente != "" && prRes.Agente != agenteNome) {
+		if confSessao == "" || confSessao != sessaoID || (prRes.Agente != "" && prRes.Agente != agenteNome) {
 			confRes = "nao_confirmado"
 			confEvid = fmt.Sprintf("entregue_evidencia_divergente:agente=%q,sessao=%q", prRes.Agente, prRes.Sessao)
 			confMot = fmt.Sprintf("confirmação do transporte divergiu do destino vinculado (agente=%q esperado=%q, sessao=%q esperada=%q); entrega marcada como incerta", prRes.Agente, agenteNome, confSessao, sessaoID)

@@ -348,6 +348,8 @@ type Aviso struct {
 	// Coordenador é o dono da onda; Pane é o pane dele no Herdr (nulo se não está registrado).
 	Coordenador string
 	Pane        *string
+	// Vinculo é a versão imutável do vínculo de instância fixada na criação da onda (A1 / R2 #1).
+	Vinculo *VinculoInstancia `json:"vinculo,omitempty"`
 	// Opcao é a opção escolhida na resposta (nula se a resposta é só texto).
 	Opcao *Opcao
 }
@@ -402,7 +404,7 @@ func (s *Store) AvisosPendentes(ctx context.Context) ([]Aviso, error) {
 			if errSt == nil && (stDuravel == StatusAvisoConsumida || stDuravel == StatusAvisoIncerta) {
 				continue
 			}
-			if a.Pane, err = paneDeAviso(ctx, tx, p.OndaID); err != nil {
+			if a.Pane, a.Vinculo, err = paneEVinculoDeAviso(ctx, tx, p.OndaID); err != nil {
 				return err
 			}
 			avisos = append(avisos, a)

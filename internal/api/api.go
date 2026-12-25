@@ -19,7 +19,8 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // quando um tipo que cruza a API ganhar campo: o servidor aceita a janela móvel [VersaoMinima..Versao]
 // (versão atual e pelo menos duas versões publicadas anteriores em main) e recusa fora dela.
 // (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142; v9 inclui observação e aviso de CI 2D / orq #143; v10 inclui métricas integradas 2E com espera de CI, P50/P90 e lacunas / orq #144; v11 inclui retomada idempotente, classes de causa por PR/achado e métricas de recorrência / orq #145; v12 inclui a intervenção só de consulta e a vigência do despacho na intervenção / orq #145 R12; v13 vincula a decisão à tentativa e fornece as opções do episódio; v14 introduz janela móvel de compatibilidade, aviso antecipado e diagnóstico por componente / orq #151; v15 inclui telemetria sanitizada e consulta de consumo de ferramentas do coordenador / orq #146; v16 inclui recorrências técnicas com redesenho/escalada/impedimento, pendências consolidadas com respostas por item, reconciliação seletiva e controle durável de avisos / orq #158; v17 inclui contexto compacto da onda/US e rotas exclusivas somente leitura do pré-voo / orq #147; v18 inclui automação recuperável de despacho e transições entre implementação e revisão / orq #148.)
-const Versao = 18
+// ... v18 inclui automação recuperável de despacho e transições entre implementação e revisão / orq #148; v19 inclui suporte ao Herdr Desktop (herdr-core/hc), domínio canônico de sessão, vínculo imutável de instância fixado na criação da onda e entrega segura de avisos e CI / orq #159.)
+const Versao = 19
 
 // Rotas e cabeçalho da API.
 const (
@@ -46,6 +47,7 @@ type Central interface {
 	RegistrarCoord(ctx context.Context, r central.Registro) (central.Coordenador, error)
 	ResolverCoord(ctx context.Context, r central.Resolucao) (central.Coordenador, error)
 	ListarCoords(ctx context.Context) ([]central.Coordenador, error)
+	ConsultarVinculoInstancia(ctx context.Context, id int64) (*central.VinculoInstancia, error)
 
 	// Ondas, US e MRs.
 	CriarOnda(ctx context.Context, coord central.Coordenador, n central.NovaOnda) (central.Onda, error)
@@ -185,6 +187,8 @@ type Central interface {
 	RegistrarObservacaoCI(ctx context.Context, obs central.ObservacaoCI) (central.ObservacaoCI, error)
 	RegistrarSinalCI(ctx context.Context, s central.SinalCI) (central.SinalCI, bool, error)
 	AvisosCIPendentes(ctx context.Context) ([]central.AvisoCI, error)
+	ReservarAvisosCI(ctx context.Context, emissor string, itens []central.ChaveAvisoCI) ([]central.ChaveAvisoCI, error)
+	ConfirmarEntregaAvisoCI(ctx context.Context, emissor string, it central.ChaveAvisoCI, status, motivo string) error
 	MarcarAvisoCIEntregue(ctx context.Context, sinalID int64, assinante string) error
 	RegistrarFalhaAvisoCI(ctx context.Context, sinalID int64, assinante, motivo string) error
 	ListarSinaisCI(ctx context.Context, f central.FiltroSinaisCI) ([]central.SinalCI, error)
@@ -206,7 +210,7 @@ var _ Central = (*central.Store)(nil)
 // metodos são os que o servidor atende; o valor diz se o método escreve (e então uma resposta
 // perdida não prova que nada foi gravado). Fora desta tabela nada da store sai pela rede.
 var metodos = map[string]bool{
-	"RegistrarCoord": true, "ResolverCoord": false, "ListarCoords": false,
+	"RegistrarCoord": true, "ResolverCoord": false, "ListarCoords": false, "ConsultarVinculoInstancia": false,
 	"CriarOnda": true, "AdicionarUS": true, "VerOnda": false, "OndaAberta": false, "ListarOndas": false,
 	"EncerrarOnda": true, "EncerrarOndaSePronta": true, "ProximaUS": false, "ConsultarContexto": false, "PanesEsperados": false, "PaneEsperadoDe": false,
 	"AtualizarStatus": true, "DefinirEspera": true, "RegistrarRevisao": true, "RegistrarTelemetria": true, "ConsultarMetricas": false, "RegistrarConsumo": true, "ConsultarConsumo": false, "AdicionarMR": true, "RemoverMR": true, "DefinirPrecondicaoMR": true, "LocalizarUS": false,
@@ -232,6 +236,7 @@ var metodos = map[string]bool{
 	"AprovarPR": true, "RegistrarAchadoRevisao": true, "RegistrarDecisaoClasse": true, "RegistrarRedesenhoTecnico": true, "RegistrarEscaladaTecnica": true, "ReconciliarClassesTecnicas": true, "AuditarLegadaTecnica": true, "ConsultarRecorrencia": false,
 	"AssinarCI": true, "CancelarAssinaturaCI": true, "ListarAssinaturasCI": false,
 	"RegistrarObservacaoCI": true, "RegistrarSinalCI": true, "AvisosCIPendentes": false,
+	"ReservarAvisosCI": true, "ConfirmarEntregaAvisoCI": true,
 	"MarcarAvisoCIEntregue": true, "RegistrarFalhaAvisoCI": true, "ListarSinaisCI": false,
 	"RegistrarChecksCI": true, "ListarChecksCI": false,
 	"ConsultarMetricasCI": false,
@@ -249,6 +254,7 @@ func Atende(metodo string) bool {
 var metodosPreflight = map[string]bool{
 	"ListarCoords":               true,
 	"ResolverCoord":              true,
+	"ConsultarVinculoInstancia":  true,
 	"VerOnda":                    true,
 	"OndaAberta":                 true,
 	"ListarOndas":                true,
