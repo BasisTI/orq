@@ -144,28 +144,38 @@ func IniciarSinkProcesso(op OpcoesReceptorProcesso) (*SinkProcesso, error) {
 		if len(op.Env) > 0 {
 			cmd.Env = append(os.Environ(), op.Env...)
 		}
-		stdin, err := cmd.StdinPipe()
+		stdinR, stdinW, err := os.Pipe()
 		if err != nil {
 			return nil, err
 		}
-		stdout, err := cmd.StdoutPipe()
+		stdoutR, stdoutW, err := os.Pipe()
 		if err != nil {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
 			return nil, err
 		}
+		cmd.Stdin = stdinR
+		cmd.Stdout = stdoutW
 		if op.Stderr != nil {
 			cmd.Stderr = op.Stderr
 		}
-		if err := cmd.Start(); err == nil {
-			sp.cmd = cmd
-			sp.stdin = stdin
-			if f, ok := stdin.(*os.File); ok {
-				sp.stdinFile = f
-			}
-			saida = stdout
-			go sp.lerLinhasAck(saida)
-		} else if err != nil {
+		if err := cmd.Start(); err != nil {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+			_ = stdoutR.Close()
+			_ = stdoutW.Close()
 			return nil, err
 		}
+		_ = stdinR.Close()
+		_ = stdoutW.Close()
+		sp.cmd = cmd
+		sp.stdin = stdinW
+		sp.stdinFile = stdinW
+		saida = stdoutR
+		go func() {
+			defer stdoutR.Close()
+			sp.lerLinhasAck(stdoutR)
+		}()
 	} else {
 		// Modo agente real: tenta PTY real primeiro (essencial para agentes interativos).
 		started := false
@@ -205,28 +215,41 @@ func IniciarSinkProcesso(op OpcoesReceptorProcesso) (*SinkProcesso, error) {
 			if len(op.Env) > 0 {
 				cmd.Env = append(os.Environ(), op.Env...)
 			}
-			stdin, err := cmd.StdinPipe()
+			stdinR, stdinW, err := os.Pipe()
 			if err != nil {
 				return nil, err
 			}
-			stdout, err := cmd.StdoutPipe()
+			stdoutR, stdoutW, err := os.Pipe()
 			if err != nil {
+				_ = stdinR.Close()
+				_ = stdinW.Close()
 				return nil, err
 			}
+			cmd.Stdin = stdinR
+			cmd.Stdout = stdoutW
 			if op.Stderr != nil {
 				cmd.Stderr = op.Stderr
 			}
 			if err := cmd.Start(); err != nil {
+				_ = stdinR.Close()
+				_ = stdinW.Close()
+				_ = stdoutR.Close()
+				_ = stdoutW.Close()
 				return nil, err
 			}
+			_ = stdinR.Close()
+			_ = stdoutW.Close()
 			sp.cmd = cmd
-			sp.stdin = stdin
-			if f, ok := stdin.(*os.File); ok {
-				sp.stdinFile = f
-			}
-			saida = stdout
+			sp.stdin = stdinW
+			sp.stdinFile = stdinW
+			saida = stdoutR
 		}
-		go sp.lerBruto(saida)
+		go func() {
+			if f, ok := saida.(*os.File); ok && !sp.usaPTY {
+				defer f.Close()
+			}
+			sp.lerBruto(saida)
+		}()
 	}
 	go func() {
 		errW := sp.cmd.Wait()
