@@ -312,7 +312,7 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 				if err != nil {
 					return "", false, err
 				}
-				if rec, ok := recibos[chave]; ok && rec.Estado == runtime.EntregaEntregue && rec.ReciboID != "" {
+				if rec, ok := recibos[chave]; ok && rec.Estado == runtime.EntregaEntregue && strings.TrimSpace(rec.ReciboID) != "" && strings.TrimSpace(rec.InstanciaID) == strings.TrimSpace(av.Vinculo.InstanciaReceptorID) {
 					return rec.ReciboID, true, nil
 				}
 				return "", false, nil

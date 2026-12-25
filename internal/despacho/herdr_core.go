@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"strings"
 
 	"github.com/BasisTI/orq/internal/central"
@@ -30,6 +31,10 @@ type ExecHerdrCore struct {
 	OrqBin       string // caminho do binário orq para encapsular worker com `orq runtime receptor` (B3/B4)
 	UsarReceptor bool   // quando true (e OrqBin+DirEstado presentes), lança worker sob `orq runtime receptor`
 	PrefixoAck   string // prefixo de ACK atribuível passado a `orq runtime receptor --prefixo-ack`
+
+	// ultimoTerminal guarda o último terminal resolvido para este worker, permitindo reconstituir
+	// o vínculo do receptor na retomada por uma nova instância de ExecHerdrCore (B3 R4).
+	ultimoTerminal *runtime.TerminalInfo
 }
 
 var _ HerdrAdapter = (*ExecHerdrCore)(nil)
@@ -120,9 +125,89 @@ func (e *ExecHerdrCore) LerPaneVisivel(ctx context.Context, agente string) (stri
 	return e.Core.LerSaida(ctx, addr, 100)
 }
 
-func (e *ExecHerdrCore) SuportaSessao(_ context.Context) (bool, error) {
+func (e *ExecHerdrCore) SuportaSessao(ctx context.Context) (bool, error) {
 	// Só tem garantia de sessão quando há receptor dedicado configurado (A1).
+	// Na retomada por uma nova instância (seletor do CLI), reconstrói o vínculo do receptor
+	// a partir do terminal vivo (label orq.receptor_id + socket exclusivo validado) (B3 R4).
+	if e.Vinculo == nil || strings.TrimSpace(e.Vinculo.InstanciaReceptorID) == "" {
+		if e.ultimoTerminal != nil {
+			e.tentarRecuperarVinculo(ctx, *e.ultimoTerminal)
+		} else if tent := strings.TrimSpace(e.LabelsBase["orq.tentativa_id"]); tent != "" && e.Core != nil {
+			if t, err := e.resolverTerminal(ctx, tent); err == nil {
+				e.tentarRecuperarVinculo(ctx, t)
+			}
+		}
+	}
 	return e.Vinculo != nil && strings.TrimSpace(e.Vinculo.InstanciaReceptorID) != "", nil
+}
+
+// tentarRecuperarVinculo valida o label orq.receptor_id do terminal contra o socket exclusivo
+// existente no DirEstado e contra core_id/pane_id/instância, reconstituindo e.Vinculo (B3 R4).
+// Em qualquer divergência ou ausência de receptor válido, limpa e.Vinculo (recusa de envio).
+func (e *ExecHerdrCore) tentarRecuperarVinculo(ctx context.Context, t runtime.TerminalInfo) bool {
+	if e.Core == nil {
+		e.Vinculo = nil
+		return false
+	}
+	inst := strings.TrimSpace(t.Labels["orq.receptor_id"])
+	if inst == "" || strings.ContainsAny(inst, `/\`) || inst == "." || inst == ".." || strings.TrimSpace(e.Core.DirEstado) == "" {
+		e.Vinculo = nil
+		return false
+	}
+	sock := runtime.CaminhoSocketReceptor(e.Core.DirEstado, inst)
+	st, err := os.Stat(sock)
+	if err != nil || st.Mode()&os.ModeSocket == 0 {
+		e.Vinculo = nil
+		return false
+	}
+	info, err := e.Core.CoreInfo(ctx)
+	if err != nil || strings.TrimSpace(info.CoreID) == "" {
+		e.Vinculo = nil
+		return false
+	}
+	if coreLabel := strings.TrimSpace(t.Labels["orq.core_id"]); coreLabel != "" && coreLabel != info.CoreID {
+		e.Vinculo = nil
+		return false
+	}
+	v := e.Vinculo
+	if v != nil {
+		if cur := strings.TrimSpace(v.CoreID); cur != "" && cur != info.CoreID {
+			e.Vinculo = nil
+			return false
+		}
+		if cur := strings.TrimSpace(v.PaneID); cur != "" && cur != t.Address {
+			e.Vinculo = nil
+			return false
+		}
+		if cur := strings.TrimSpace(v.InstanciaReceptorID); cur != "" && cur != inst {
+			e.Vinculo = nil
+			return false
+		}
+	} else {
+		v = &central.VinculoInstancia{Runtime: central.RuntimeHerdrCore, CanalRuntime: e.Core.Sessao}
+	}
+	if v.Runtime == "" {
+		v.Runtime = central.RuntimeHerdrCore
+	}
+	if v.CanalRuntime == "" {
+		v.CanalRuntime = e.Core.Sessao
+	}
+	v.CoreID = info.CoreID
+	v.PaneID = t.Address
+	v.InstanciaReceptorID = inst
+	v.InstanciaFingerprint = t.FingerprintJSON()
+	e.Vinculo = v
+	return true
+}
+
+// registrarTerminalResolvido guarda o terminal observado e recupera o vínculo do receptor
+// apenas quando ainda não há vínculo ativo (retomada), validando socket e core_id/pane (B3 R4).
+func (e *ExecHerdrCore) registrarTerminalResolvido(ctx context.Context, t runtime.TerminalInfo) {
+	cp := t
+	e.ultimoTerminal = &cp
+	if e.Vinculo == nil || strings.TrimSpace(e.Vinculo.InstanciaReceptorID) == "" {
+		e.tentarRecuperarVinculo(ctx, t)
+	}
 }
 
 // StartAgente lança o worker headless via RPC terminal.run com env (#162) e flags A3.
@@ -135,6 +220,21 @@ func (e *ExecHerdrCore) StartAgente(ctx context.Context, kind, nome, _ string, a
 		"AI_MEMORY_AUTO_HANDOFF":   "off",
 	}
 	maps.Copy(env, e.EnvWorker)
+
+	coreID := ""
+	if e.Core != nil {
+		if info, errI := e.Core.CoreInfo(ctx); errI == nil {
+			coreID = strings.TrimSpace(info.CoreID)
+		}
+	}
+	instReceptor := ""
+	if e.UsarReceptor && strings.TrimSpace(e.OrqBin) != "" && e.Core != nil && strings.TrimSpace(e.Core.DirEstado) != "" {
+		if e.Vinculo != nil && strings.TrimSpace(e.Vinculo.InstanciaReceptorID) != "" {
+			instReceptor = strings.TrimSpace(e.Vinculo.InstanciaReceptorID)
+		} else {
+			instReceptor = runtime.GerarInstanciaID()
+		}
+	}
 
 	labels := map[string]string{}
 	maps.Copy(labels, e.LabelsBase)
@@ -153,14 +253,15 @@ func (e *ExecHerdrCore) StartAgente(ctx context.Context, kind, nome, _ string, a
 		}
 		e.LabelsBase["orq.tentativa_id"] = tentativaID
 	}
+	// B3 (R4): labels atribuíveis do worker/receptor (sem segredo nem token_envio).
+	if instReceptor != "" {
+		labels["orq.receptor_id"] = instReceptor
+	}
+	if coreID != "" {
+		labels["orq.core_id"] = coreID
+	}
 
-	instReceptor := ""
-	if e.UsarReceptor && strings.TrimSpace(e.OrqBin) != "" && e.Core != nil && strings.TrimSpace(e.Core.DirEstado) != "" {
-		if e.Vinculo != nil && strings.TrimSpace(e.Vinculo.InstanciaReceptorID) != "" {
-			instReceptor = strings.TrimSpace(e.Vinculo.InstanciaReceptorID)
-		} else {
-			instReceptor = runtime.GerarInstanciaID()
-		}
+	if instReceptor != "" {
 		wrapper := []string{
 			e.OrqBin, "runtime", "receptor",
 			"--instancia", instReceptor,
@@ -222,7 +323,9 @@ func (e *ExecHerdrCore) StartAgente(ctx context.Context, kind, nome, _ string, a
 			}
 		}
 		if e.Vinculo.CoreID == "" {
-			if info, errI := e.Core.CoreInfo(ctx); errI == nil {
+			if coreID != "" {
+				e.Vinculo.CoreID = coreID
+			} else if info, errI := e.Core.CoreInfo(ctx); errI == nil {
 				e.Vinculo.CoreID = info.CoreID
 			}
 		}
@@ -236,6 +339,8 @@ func (e *ExecHerdrCore) StartAgente(ctx context.Context, kind, nome, _ string, a
 			e.Vinculo.InstanciaFingerprint = fp
 		}
 	}
+	cpTerm := term
+	e.ultimoTerminal = &cpTerm
 
 	out := ResultadoStartHerdr{
 		Sinal:  "iniciado",
@@ -260,6 +365,7 @@ func (e *ExecHerdrCore) EstadoAgente(ctx context.Context, agente string) (Estado
 	if err != nil {
 		return EstadoAgenteHerdr{}, err
 	}
+	e.registrarTerminalResolvido(ctx, t)
 	estado := "working"
 	if t.OciosoComprovado() {
 		if t.State == "finished" {
@@ -286,10 +392,11 @@ func (e *ExecHerdrCore) FilhosAgente(ctx context.Context, agente string) (Filhos
 	if err != nil {
 		return FilhosAgenteHerdr{}, err
 	}
-	out := FilhosAgenteHerdr{Sinal: "ok", Agente: agente, Pane: t.Address}
+	out := FilhosAgenteHerdr{Sinal: "sem_filhos", Agente: agente, Pane: t.Address}
 	// No hc, filhos de terminal não cobrem necessariamente tarefas internas do agente:
 	// se não estiver comprovadamente ocioso/finalizado, sinaliza atividade inconclusiva (A5).
 	if !t.OciosoComprovado() {
+		out.Sinal = "com_filhos"
 		out.Filhos = []ProcessoFilho{{PID: int(t.PID), Nome: "atividade_inconclusiva"}}
 	}
 	return out, nil
@@ -299,11 +406,13 @@ func (e *ExecHerdrCore) FilhosAgente(ctx context.Context, agente string) (Filhos
 // Sem receptor, recusa pré-envio com "transporte_sem_garantia_sessao" sem nunca chamar terminal.send.
 func (e *ExecHerdrCore) EnviarPrompt(ctx context.Context, agente, texto, sessaoID string, _ int) (ResultadoPromptHerdr, error) {
 	if e.Vinculo == nil || strings.TrimSpace(e.Vinculo.InstanciaReceptorID) == "" {
-		return ResultadoPromptHerdr{
-			Sinal:  "transporte_sem_garantia_sessao",
-			Agente: agente,
-			Resumo: "envio bloqueado no herdr-core: instância sem receptor dedicado (A1)",
-		}, runtime.ErrSemReceptor
+		if ok, _ := e.SuportaSessao(ctx); !ok {
+			return ResultadoPromptHerdr{
+				Sinal:  "transporte_sem_garantia_sessao",
+				Agente: agente,
+				Resumo: "envio bloqueado no herdr-core: instância sem receptor dedicado (A1)",
+			}, runtime.ErrSemReceptor
+		}
 	}
 	chave := strings.TrimSpace(e.ChaveEnvio)
 	if chave == "" {
@@ -366,18 +475,26 @@ func ehAddressHC(s string) bool {
 	return true
 }
 
-func (e *ExecHerdrCore) resolverAddress(ctx context.Context, agente string) (string, error) {
+func (e *ExecHerdrCore) resolverTerminal(ctx context.Context, agente string) (runtime.TerminalInfo, error) {
 	if ehAddressHC(agente) {
-		return agente, nil
+		return e.Core.ObterTerminal(ctx, agente)
 	}
 	terms, err := e.Core.ListarTerminais(ctx, true)
 	if err != nil {
-		return "", err
+		return runtime.TerminalInfo{}, err
 	}
 	for _, t := range terms {
-		if t.Labels["orq.agente"] == agente || t.Name == agente || t.Address == agente {
-			return t.Address, nil
+		if t.Labels["orq.agente"] == agente || t.Labels["orq.tentativa_id"] == agente || t.Name == agente || t.Address == agente {
+			return t, nil
 		}
 	}
-	return "", fmt.Errorf("%w: agente %s", runtime.ErrNaoEncontrado, agente)
+	return runtime.TerminalInfo{}, fmt.Errorf("%w: agente %s", runtime.ErrNaoEncontrado, agente)
+}
+
+func (e *ExecHerdrCore) resolverAddress(ctx context.Context, agente string) (string, error) {
+	t, err := e.resolverTerminal(ctx, agente)
+	if err != nil {
+		return "", err
+	}
+	return t.Address, nil
 }

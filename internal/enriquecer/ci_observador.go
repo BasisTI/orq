@@ -1671,6 +1671,15 @@ func (o *ObservadorCI) revalidarMR(ctx context.Context, alvo AlvoCI, antes MRCI,
 }
 
 func (o *ObservadorCI) entregarAvisosPendentes(ctx context.Context, confirmados map[chaveAlvoCI]estadoConfirmadoAlvo) error {
+	var primeiro error
+	// S12: a cada ciclo, reconcilia avisos duráveis em 'incerta' consultando o receptor
+	// dedicado (inclusive após ErrCIIncerto ou receptor temporariamente offline), promovendo
+	// para 'entregue' somente com recibo válido e com 0 novos envios.
+	if o.ConsultarRecibo != nil {
+		if err := o.reconciliarAvisosCIIncertos(ctx); err != nil && primeiro == nil {
+			primeiro = err
+		}
+	}
 	avisos, err := o.St.AvisosCIPendentes(ctx)
 	if err != nil {
 		return err
@@ -1681,7 +1690,6 @@ func (o *ObservadorCI) entregarAvisosPendentes(ctx context.Context, confirmados 
 		pipelineID int64
 	}
 	substituidosGH := map[chaveEscopoGH]map[int64]bool{}
-	var primeiro error
 	for _, av := range avisos {
 		if ctx.Err() != nil {
 			break
@@ -1763,7 +1771,7 @@ func (o *ObservadorCI) entregarAvisosPendentes(ctx context.Context, confirmados 
 			// para promover para 'entregue' mediante prova de recibo sem reenviar ao agente.
 			if usandoReservaCI && o.ConsultarRecibo != nil {
 				if reciboID, ok, errRec := o.ConsultarRecibo(ctx, av); errRec == nil && ok && strings.TrimSpace(reciboID) != "" {
-					_ = o.St.ConfirmarEntregaAvisoCI(ctx, emissorCI, chaveCI, central.StatusAvisoEntregue, "recibo:"+strings.TrimSpace(reciboID))
+					_ = o.St.ConfirmarEntregaAvisoCI(ctx, emissorCI, chaveCI, central.StatusAvisoEntregue, motivoReciboCI(av, reciboID))
 				}
 			}
 			continue
@@ -1795,6 +1803,56 @@ func (o *ObservadorCI) entregarAvisosPendentes(ctx context.Context, confirmados 
 			}
 		} else if err := o.St.MarcarAvisoCIEntregue(ctx, av.Sinal.ID, av.Assinante); err != nil && primeiro == nil {
 			primeiro = err
+		}
+	}
+	return primeiro
+}
+
+// motivoReciboCI monta o motivo de promoção incerta->entregue com o recibo e a instância do
+// receptor dedicado (S12/B5).
+func motivoReciboCI(av central.AvisoCI, reciboID string) string {
+	id := strings.TrimSpace(reciboID)
+	if av.Vinculo != nil && strings.TrimSpace(av.Vinculo.InstanciaReceptorID) != "" {
+		return "recibo:" + id + ":" + strings.TrimSpace(av.Vinculo.InstanciaReceptorID)
+	}
+	return "recibo:" + id
+}
+
+// reconciliarAvisosCIIncertos consulta recibos no receptor dedicado para avisos de CI em
+// 'incerta', promovendo via ConfirmarEntregaAvisoCI sem reenviar nada (S12).
+func (o *ObservadorCI) reconciliarAvisosCIIncertos(ctx context.Context) error {
+	incertos, err := o.St.AvisosCIIncertosParaReconciliar(ctx)
+	if err != nil {
+		return err
+	}
+	emissorCI := "daemon-ci"
+	var primeiro error
+	for _, av := range incertos {
+		if ctx.Err() != nil {
+			break
+		}
+		reciboID, ok, errRec := o.ConsultarRecibo(ctx, av)
+		if errRec != nil {
+			o.logf("ci reconciliação incerta sinal=%d/%s: %v", av.Sinal.ID, av.Assinante, errRec)
+			if primeiro == nil {
+				primeiro = errRec
+			}
+			continue
+		}
+		reciboID = strings.TrimSpace(reciboID)
+		if !ok || reciboID == "" {
+			continue
+		}
+		chaveCI := central.ChaveAvisoCI{
+			SinalID:            av.Sinal.ID,
+			Assinante:          av.Assinante,
+			VinculoInstanciaID: av.VinculoInstanciaID,
+		}
+		if errConf := o.St.ConfirmarEntregaAvisoCI(ctx, emissorCI, chaveCI, central.StatusAvisoEntregue, motivoReciboCI(av, reciboID)); errConf != nil {
+			o.logf("ci reconciliação incerta sinal=%d/%s falhou: %v", av.Sinal.ID, av.Assinante, errConf)
+			if primeiro == nil {
+				primeiro = errConf
+			}
 		}
 	}
 	return primeiro

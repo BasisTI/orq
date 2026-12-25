@@ -163,6 +163,8 @@ var versaoMinimaMetodo = map[string]int{
 	"ConsultarVinculoInstancia":             20,
 	"ReservarAvisosCI":                      20,
 	"ConfirmarEntregaAvisoCI":               20,
+	"AvisosIncertosParaReconciliar":         20,
+	"AvisosCIIncertosParaReconciliar":       20,
 }
 
 // versaoMinimaRota delimita rotas HTTP dedicadas (fora de /rpc/) que exigem versão mínima
@@ -231,6 +233,7 @@ func (o OrigemRequisicao) PodeRegistrarRecusa() bool {
 var metodosDaemonExclusivos = map[string]bool{
 	"PulsarMaquina":                         true,
 	"AvisosPendentes":                       true,
+	"AvisosIncertosParaReconciliar":         true,
 	"MarcarAvisada":                         true,
 	"MarcarAvisadas":                        true,
 	"ReservarAvisos":                        true,
@@ -250,6 +253,7 @@ var metodosDaemonExclusivos = map[string]bool{
 	"GravarErroLeituraSpec":                 true,
 	"EncerrarOndaSePronta":                  true,
 	"AvisosCIPendentes":                     true,
+	"AvisosCIIncertosParaReconciliar":       true,
 	"ReservarAvisosCI":                      true,
 	"ConfirmarEntregaAvisoCI":               true,
 	"MarcarAvisoCIEntregue":                 true,

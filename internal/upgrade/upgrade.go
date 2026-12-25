@@ -2,6 +2,7 @@ package upgrade
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -96,6 +97,66 @@ func (r *Resultado) falhou() bool {
 		}
 	}
 	return false
+}
+
+// interpretarSaidaVersion extrai versão e commit da saída exata de `orq version`, aceitando
+// tanto o JSON (saída fora de terminal) quanto o texto "orq <versao> (<commit>)". A comparação
+// de versão é por igualdade exata do token, nunca por substring (S13).
+func interpretarSaidaVersion(saida string) (Info, error) {
+	saida = strings.TrimSpace(saida)
+	if saida == "" {
+		return Info{}, errors.New("saída de version vazia")
+	}
+	if strings.HasPrefix(saida, "{") {
+		var info Info
+		if err := json.Unmarshal([]byte(saida), &info); err == nil && strings.TrimSpace(info.Versao) != "" {
+			info.Versao = strings.TrimSpace(info.Versao)
+			info.Commit = strings.TrimSpace(info.Commit)
+			if info.Commit == "" {
+				info.Commit = CommitDe(info.Versao)
+			}
+			return info, nil
+		}
+	}
+	campos := strings.Fields(saida)
+	if len(campos) == 0 {
+		return Info{}, errors.New("saída de version vazia")
+	}
+	info := Info{}
+	inicio := 0
+	if campos[0] == "orq" {
+		if len(campos) < 2 {
+			return Info{}, fmt.Errorf("saída de version sem versão: %q", saida)
+		}
+		info.Versao = campos[1]
+		inicio = 2
+	} else {
+		info.Versao = campos[0]
+		inicio = 1
+	}
+	info.Commit = CommitDe(info.Versao)
+	if info.Commit == "" {
+		for _, c := range campos[inicio:] {
+			t := strings.Trim(c, "()[]{},;")
+			if ehCommitHex(t) {
+				info.Commit = strings.ToLower(t)
+				break
+			}
+		}
+	}
+	return info, nil
+}
+
+func ehCommitHex(s string) bool {
+	if len(s) < 7 || len(s) > 40 {
+		return false
+	}
+	for _, r := range s {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') && (r < 'A' || r > 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidarRef recusa um ref que o go install ou o Herdr leriam como opção ou que não é um nome
@@ -207,12 +268,35 @@ func Executar(ctx context.Context, a Ambiente, o Opcoes) (*Resultado, error) {
 				return fmt.Errorf("falha ao executar %s version: %w (%s)", bin, verr, strings.TrimSpace(string(out)))
 			}
 			saida := strings.TrimSpace(string(out))
-			if !strings.Contains(saida, versaoEsperada) {
-				return fmt.Errorf("versão divergente após troca: esperado %q na saída de version, obtido %q", versaoEsperada, saida)
+			info, perr := interpretarSaidaVersion(saida)
+			if perr != nil || info.Versao != versaoEsperada {
+				return fmt.Errorf("versão divergente após troca: esperado %q exato na saída de version, obtido %q", versaoEsperada, saida)
+			}
+			binarioNovo := &Binario{
+				Caminho: dest,
+				Rotulos: []string{RotuloRelease},
+				Versao:  info.Versao,
+				Commit:  info.Commit,
+				Schema:  info.Schema,
+				API:     info.API,
+			}
+			if info.Commit != "" {
+				r.Referencia = info.Commit
 			}
 			if o.ReiniciarDaemonFn != nil {
 				if derr := o.ReiniciarDaemonFn(ctx, bin); derr != nil {
 					return fmt.Errorf("reinício/saúde do daemon falhou após troca: %w", derr)
+				}
+				r.etapa("daemon", estadoOK, "reiniciado e saudável")
+				return nil
+			}
+			// S13: o reinício real do daemon também ocorre DENTRO da troca atômica; se ele
+			// falhar (etapa daemon = falhou), o erro restaura .prev no destino.
+			antesDaemon := len(r.Etapas)
+			a.reiniciarDaemon(ctx, r, o, []*Binario{binarioNovo})
+			for _, e := range r.Etapas[antesDaemon:] {
+				if e.Nome == "daemon" && e.Estado == estadoFalha {
+					return fmt.Errorf("reinício/saúde do daemon falhou após troca: %s", e.Detalhe)
 				}
 			}
 			return nil
@@ -222,11 +306,6 @@ func Executar(ctx context.Context, a Ambiente, o Opcoes) (*Resultado, error) {
 			return r, &output.Error{Code: "upgrade_incompleto", Cause: err.Error(), Exit: output.ExitConflict}
 		}
 		r.etapa("release", estadoOK, dest+" ("+tag+")")
-		if o.ReiniciarDaemonFn == nil {
-			a.reiniciarDaemon(ctx, r, o, []*Binario{{Caminho: dest}})
-		} else {
-			r.etapa("daemon", estadoOK, "reiniciado e saudável")
-		}
 		a.conferirServidor(ctx, r)
 		r.OK = !r.falhou()
 		if !r.OK {
@@ -501,7 +580,7 @@ func (a Ambiente) reiniciarDaemon(ctx context.Context, r *Resultado, o Opcoes, b
 	// startup do Herdr usa), e por último o que rodava antes.
 	var candidatos []string
 	vistos := map[*Binario]bool{}
-	for _, rot := range []string{RotuloPlugin, RotuloGoInstall, RotuloPATH} {
+	for _, rot := range []string{RotuloRelease, RotuloPlugin, RotuloGoInstall, RotuloPATH} {
 		for _, b := range bs {
 			if b.tem(rot) && !vistos[b] && b.Erro == "" && MesmoCommit(b.Commit, r.Referencia) {
 				vistos[b] = true

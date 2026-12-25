@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,23 +11,57 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
+// ObservadorHC é a fonte opcional de prova de consumo via estado real do terminal no
+// Herdr Desktop (hc 0.1.23). *HerdrCore a implementa.
+type ObservadorHC interface {
+	CoreInfo(ctx context.Context) (InfoCore, error)
+	ObterTerminal(ctx context.Context, addr string) (TerminalInfo, error)
+}
+
 // SinkProcesso entrega instruções reais a um processo filho (worker ou coordenador)
-// conectado via stdin dedicado, verificando que o processo pertence à instância autorizada
-// e devolvendo evidência atribuível à operação e ao PID/instância final (B4 / A1 / A2).
+// conectado via stdin dedicado (PTY real com fallback para pipes), verificando que o processo
+// pertence à instância autorizada e devolvendo evidência atribuível à operação e ao
+// PID/instância final (B4 / A1 / A2).
+type eventoAck struct {
+	epoca uint64
+	valor string
+}
+
 type SinkProcesso struct {
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
-	ackCh      chan string
+	ptyMaster  *os.File
+	usaPTY     bool
+	ecoPTY     bool
+	ackCh      chan eventoAck
+	saidaCh    chan struct{}
 	usaAck     bool
+	prefixoAck string
 	timeoutAck time.Duration
 	instancia  string
+	stdout     io.Writer
+
+	obs         ObservadorHC
+	enderecoHC  string
+	coreIDHC    string
+	baselineHC  TerminalInfo
+	obsAtivo    bool
+	fecharPTYMu sync.Once
 
 	mu       sync.Mutex
 	encerrad bool
 	errFim   error
+
+	outMu     sync.Mutex
+	outSeq    uint64
+	outEpoca  uint64
+	coletando bool
+	outPos    []byte
+	saidaEOF  bool
 }
 
 // OpcoesReceptorProcesso configura o bootstrap real de um worker ou coordenador sob receptor.
@@ -40,80 +75,240 @@ type OpcoesReceptorProcesso struct {
 	Env                []string
 	Stdout             io.Writer
 	Stderr             io.Writer
-	// PrefixoAck, quando não vazio, exige que o processo filho imprima uma linha iniciada
-	// por "<PrefixoAck><chave>" em stdout para confirmar recebimento (usado em provas reais).
-	// Quando vazio, confirma entrega após escrita completa + flush no stdin do processo vivo.
+	// PrefixoAck, quando não vazio, exige que o processo filho imprima uma linha com exatamente
+	// "<PrefixoAck><chaveOperacao>" em stdout emitida ESTRITAMENTE após a escrita (protocolo).
+	// Quando vazio, confirma entrega por prova atribuível pós-escrita: observador hc (quando
+	// configurado) ou saída efetiva do processo filho após ler a instrução (modo agente real).
 	PrefixoAck string
 	TimeoutAck time.Duration
+	// ObservadorHC e EnderecoHC, quando presentes, vinculam a prova ao terminal exato do hc
+	// (core_id + address + pid + created_ms).
+	ObservadorHC ObservadorHC
+	EnderecoHC   string
+	Ctx          context.Context
 }
 
-// IniciarSinkProcesso inicia o processo filho real e conecta o pipe de entrada exclusivo.
+// IniciarSinkProcesso inicia o processo filho real e conecta a entrada exclusiva.
+// No modo agente real (sem PrefixoAck) usa PTY real quando disponível (com fallback seguro
+// para pipes monitorados); no modo protocolo usa pipes com leitura contínua de stdout.
 func IniciarSinkProcesso(op OpcoesReceptorProcesso) (*SinkProcesso, error) {
 	if len(op.Argv) == 0 {
 		return nil, errors.New("comando do processo filho obrigatório")
-	}
-	cmd := exec.Command(op.Argv[0], op.Argv[1:]...)
-	if op.Cwd != "" {
-		cmd.Dir = op.Cwd
-	}
-	if len(op.Env) > 0 {
-		cmd.Env = append(os.Environ(), op.Env...)
-	}
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, err
 	}
 	timeoutAck := op.TimeoutAck
 	if timeoutAck <= 0 {
 		timeoutAck = 10 * time.Second
 	}
 	sp := &SinkProcesso{
-		cmd:        cmd,
-		stdin:      stdin,
 		instancia:  op.InstanciaID,
 		usaAck:     op.PrefixoAck != "",
+		prefixoAck: op.PrefixoAck,
 		timeoutAck: timeoutAck,
-		ackCh:      make(chan string, 32),
+		ackCh:      make(chan eventoAck, 32),
+		saidaCh:    make(chan struct{}, 1),
+		stdout:     op.Stdout,
 	}
-	if op.PrefixoAck != "" {
+	// Observador hc opcional: captura a identidade termal (core_id/pid/created_ms) antes do envio.
+	if op.ObservadorHC != nil && strings.TrimSpace(op.EnderecoHC) != "" {
+		ctx := op.Ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if info, err := op.ObservadorHC.CoreInfo(ctx); err == nil && strings.TrimSpace(info.CoreID) != "" {
+			if term, err := op.ObservadorHC.ObterTerminal(ctx, strings.TrimSpace(op.EnderecoHC)); err == nil {
+				sp.obs = op.ObservadorHC
+				sp.enderecoHC = strings.TrimSpace(op.EnderecoHC)
+				sp.coreIDHC = strings.TrimSpace(info.CoreID)
+				sp.baselineHC = term
+				sp.obsAtivo = true
+			}
+		}
+	}
+
+	var saida io.Reader
+	if sp.usaAck {
+		cmd := exec.Command(op.Argv[0], op.Argv[1:]...)
+		if op.Cwd != "" {
+			cmd.Dir = op.Cwd
+		}
+		if len(op.Env) > 0 {
+			cmd.Env = append(os.Environ(), op.Env...)
+		}
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			return nil, err
+		}
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			return nil, err
 		}
-		go func() {
-			defer close(sp.ackCh)
-			sc := bufio.NewScanner(stdout)
-			sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-			for sc.Scan() {
-				linha := sc.Text()
-				if op.Stdout != nil {
-					_, _ = fmt.Fprintln(op.Stdout, linha)
-				}
-				if strings.HasPrefix(linha, op.PrefixoAck) {
-					select {
-					case sp.ackCh <- strings.TrimPrefix(linha, op.PrefixoAck):
-					default:
-					}
-				}
+		if op.Stderr != nil {
+			cmd.Stderr = op.Stderr
+		}
+		if err := cmd.Start(); err != nil {
+			return nil, err
+		}
+		sp.cmd = cmd
+		sp.stdin = stdin
+		saida = stdout
+		go sp.lerLinhasAck(saida)
+	} else {
+		// Modo agente real: tenta PTY real primeiro (essencial para agentes interativos).
+		started := false
+		master, slave, errPTY := abrirPTY()
+		if errPTY == nil {
+			sp.usaPTY = true
+			sp.ecoPTY = desativarEcoPTY(slave) != nil
+			cmd := exec.Command(op.Argv[0], op.Argv[1:]...)
+			if op.Cwd != "" {
+				cmd.Dir = op.Cwd
 			}
-		}()
-	} else if op.Stdout != nil {
-		cmd.Stdout = op.Stdout
-	}
-	if op.Stderr != nil {
-		cmd.Stderr = op.Stderr
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, err
+			if len(op.Env) > 0 {
+				cmd.Env = append(os.Environ(), op.Env...)
+			}
+			cmd.Stdin = slave
+			cmd.Stdout = slave
+			cmd.Stderr = slave
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
+			if err := cmd.Start(); err == nil {
+				_ = slave.Close()
+				sp.cmd = cmd
+				sp.ptyMaster = master
+				saida = master
+				started = true
+			} else {
+				_ = slave.Close()
+				_ = master.Close()
+				sp.usaPTY = false
+			}
+		}
+		if !started {
+			// Fallback seguro quando não há PTY: pipes monitorados com leitura contínua.
+			cmd := exec.Command(op.Argv[0], op.Argv[1:]...)
+			if op.Cwd != "" {
+				cmd.Dir = op.Cwd
+			}
+			if len(op.Env) > 0 {
+				cmd.Env = append(os.Environ(), op.Env...)
+			}
+			stdin, err := cmd.StdinPipe()
+			if err != nil {
+				return nil, err
+			}
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				return nil, err
+			}
+			if op.Stderr != nil {
+				cmd.Stderr = op.Stderr
+			}
+			if err := cmd.Start(); err != nil {
+				return nil, err
+			}
+			sp.cmd = cmd
+			sp.stdin = stdin
+			saida = stdout
+		}
+		go sp.lerBruto(saida)
 	}
 	go func() {
-		errW := cmd.Wait()
+		errW := sp.cmd.Wait()
 		sp.mu.Lock()
 		sp.encerrad = true
 		sp.errFim = errW
 		sp.mu.Unlock()
 	}()
 	return sp, nil
+}
+
+func (s *SinkProcesso) sinalizarSaida() {
+	select {
+	case s.saidaCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *SinkProcesso) processarSaida(b []byte) uint64 {
+	if len(b) == 0 {
+		return 0
+	}
+	s.outMu.Lock()
+	s.outSeq++
+	epoca := s.outEpoca
+	if s.coletando {
+		s.outPos = append(s.outPos, b...)
+	}
+	s.outMu.Unlock()
+	s.sinalizarSaida()
+	return epoca
+}
+
+// novaEpoca incrementa o contador monotônico de época de saída sob outMu e devolve a época
+// corrente; eventos lidos antes dela têm época anterior e nunca confirmam a operação (B4).
+func (s *SinkProcesso) novaEpoca() uint64 {
+	s.outMu.Lock()
+	defer s.outMu.Unlock()
+	s.outEpoca++
+	s.outSeq++
+	s.coletando = true
+	s.outPos = nil
+	return s.outEpoca
+}
+
+func (s *SinkProcesso) finalizarSaida() {
+	s.outMu.Lock()
+	s.saidaEOF = true
+	s.outMu.Unlock()
+	s.sinalizarSaida()
+}
+
+// lerLinhasAck lê stdout linha a linha no modo protocolo, encaminha a saída e publica
+// linhas com prefixo no canal de ACK.
+func (s *SinkProcesso) lerLinhasAck(r io.Reader) {
+	defer func() {
+		close(s.ackCh)
+		s.finalizarSaida()
+	}()
+	rd := bufio.NewReader(r)
+	for {
+		linha, err := rd.ReadString('\n')
+		if len(linha) > 0 {
+			if s.stdout != nil {
+				_, _ = io.WriteString(s.stdout, linha)
+			}
+			epoca := s.processarSaida([]byte(linha))
+			semNL := strings.TrimRight(linha, "\r\n")
+			if strings.HasPrefix(semNL, s.prefixoAck) {
+				val := strings.TrimPrefix(semNL, s.prefixoAck)
+				select {
+				case s.ackCh <- eventoAck{epoca: epoca, valor: val}:
+				default:
+				}
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// lerBruto lê continuamente a saída do processo filho (PTY ou pipe) em chunks brutos.
+func (s *SinkProcesso) lerBruto(r io.Reader) {
+	defer s.finalizarSaida()
+	buf := make([]byte, 4096)
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			chunk := append([]byte(nil), buf[:n]...)
+			if s.stdout != nil {
+				_, _ = s.stdout.Write(chunk)
+			}
+			s.processarSaida(chunk)
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 // PID devolve o PID real do processo filho.
@@ -124,57 +319,314 @@ func (s *SinkProcesso) PID() int {
 	return s.cmd.Process.Pid
 }
 
-// EntregarAoAgente escreve a instrução ao processo filho vivo e retorna evidência atribuível
-// ao PID e à instância final (B4).
-func (s *SinkProcesso) EntregarAoAgente(ctx context.Context, chaveOperacao, instanciaID, texto string) (string, error) {
+func (s *SinkProcesso) encerradoAgora() (bool, error) {
 	s.mu.Lock()
-	if s.encerrad {
-		errF := s.errFim
-		s.mu.Unlock()
-		return "", fmt.Errorf("%w: processo filho encerrado (%v)", ErrPreEnvio, errF)
-	}
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	return s.encerrad, s.errFim
+}
 
-	if instanciaID != s.instancia {
-		return "", fmt.Errorf("%w: instância divergente no sink (%s != %s)", ErrPreEnvio, instanciaID, s.instancia)
-	}
-	linha := texto
-	if !strings.HasSuffix(linha, "\n") {
-		linha += "\n"
-	}
-	if _, err := io.WriteString(s.stdin, linha); err != nil {
-		return "", fmt.Errorf("falha ao escrever no processo filho: %w", err)
-	}
-	// B4: nunca confirmar entrega ("entregue") apenas por escrever no stdin pipe sem prova
-	// atribuível de leitura e confirmação exata pelo consumidor final.
-	if !s.usaAck {
-		return "", fmt.Errorf("%w: processo filho sem protocolo de confirmação atribuível (--prefixo-ack obrigatório para confirmar entrega)", ErrEntregaIncerta)
-	}
-	timer := time.NewTimer(s.timeoutAck)
-	defer timer.Stop()
+func (s *SinkProcesso) seqSaida() uint64 {
+	s.outMu.Lock()
+	defer s.outMu.Unlock()
+	return s.outSeq
+}
+
+// drenarSaidaPreEnvio observa uma janela mínima antes da escrita e descarta/estabiliza toda a
+// saída anterior; em seguida liga a coleta pós-escrita (marca d'água). Saída emitida antes da
+// escrita nunca confirma uma operação futura (B4).
+func (s *SinkProcesso) drenarSaidaPreEnvio(ctx context.Context) {
+	const (
+		janelaMin = 120 * time.Millisecond
+		quiet     = 50 * time.Millisecond
+		maxDreno  = 800 * time.Millisecond
+	)
+	inicio := time.Now()
+	ultima := inicio
 	for {
+		seqAntes := s.seqSaida()
+		t := time.NewTimer(5 * time.Millisecond)
 		select {
 		case <-ctx.Done():
-			return "", fmt.Errorf("%w: %v", ErrEntregaIncerta, ctx.Err())
-		case <-timer.C:
-			return "", fmt.Errorf("%w: timeout aguardando confirmação exata do processo filho para %s", ErrEntregaIncerta, chaveOperacao)
-		case ack, ok := <-s.ackCh:
+			t.Stop()
+			goto fim
+		case <-s.saidaCh:
+			t.Stop()
+		case <-t.C:
+		}
+		agora := time.Now()
+		if s.seqSaida() != seqAntes {
+			ultima = agora
+		}
+		if agora.Sub(inicio) >= maxDreno {
+			break
+		}
+		if agora.Sub(inicio) >= janelaMin && agora.Sub(ultima) >= quiet {
+			break
+		}
+	}
+fim:
+	s.novaEpoca()
+}
+
+// drenarAckPreEnvio descarta qualquer ACK já emitido antes da escrita (incluindo saída emitida
+// imediatamente ao iniciar o filho), com janela mínima e período de silêncio (B4).
+func (s *SinkProcesso) drenarAckPreEnvio(ctx context.Context) {
+	const (
+		janelaMin = 120 * time.Millisecond
+		quiet     = 50 * time.Millisecond
+		maxDreno  = 800 * time.Millisecond
+	)
+	inicio := time.Now()
+	ultima := inicio
+	for {
+		t := time.NewTimer(5 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case _, ok := <-s.ackCh:
+			t.Stop()
 			if !ok {
-				return "", fmt.Errorf("%w: processo filho encerrou stdout sem confirmar %s", ErrEntregaIncerta, chaveOperacao)
+				return
 			}
-			ackLimpo := strings.TrimSpace(ack)
-			// B4: exige igualdade estrita com a chave da operação; rejeita vazio, "ok" genérico e substring.
-			if ackLimpo != "" && ackLimpo == chaveOperacao {
-				return fmt.Sprintf("pid=%d:inst=%s:chave=%s:ack=%s", s.PID(), instanciaID, chaveOperacao, ackLimpo), nil
-			}
+			ultima = time.Now()
+			continue
+		case <-t.C:
+		}
+		agora := time.Now()
+		if agora.Sub(inicio) >= maxDreno {
+			return
+		}
+		if agora.Sub(inicio) >= janelaMin && agora.Sub(ultima) >= quiet {
+			return
 		}
 	}
 }
 
-// Fechar encerra o stdin do processo filho.
+// observarHC consulta o terminal exato do observador (core_id + address + pid + created_ms).
+// Divergência de identidade resulta em erro (ErrPreEnvio na checagem prévia).
+func (s *SinkProcesso) observarHC(ctx context.Context) (TerminalInfo, bool, error) {
+	if !s.obsAtivo || s.obs == nil {
+		return TerminalInfo{}, false, nil
+	}
+	info, err := s.obs.CoreInfo(ctx)
+	if err != nil {
+		return TerminalInfo{}, false, nil
+	}
+	if s.coreIDHC != "" && strings.TrimSpace(info.CoreID) != "" && strings.TrimSpace(info.CoreID) != s.coreIDHC {
+		return TerminalInfo{}, false, fmt.Errorf("%w: core_id do observador divergiu (esperado %s, atual %s)", ErrPreEnvio, s.coreIDHC, info.CoreID)
+	}
+	cur, err := s.obs.ObterTerminal(ctx, s.enderecoHC)
+	if err != nil {
+		return TerminalInfo{}, false, nil
+	}
+	if cur.PID != s.baselineHC.PID || cur.CreatedMs != s.baselineHC.CreatedMs {
+		return cur, false, fmt.Errorf("%w: identidade do terminal %s divergiu (pid/created_ms mudaram)", ErrPreEnvio, s.enderecoHC)
+	}
+	return cur, true, nil
+}
+
+func (s *SinkProcesso) evidencia(instanciaID, chaveOperacao, prova string) string {
+	return fmt.Sprintf("pid=%d:inst=%s:chave=%s:prova=%s", s.PID(), instanciaID, chaveOperacao, prova)
+}
+
+// provaDireta verifica consumo pós-escrita no processo filho: saída efetiva produzida
+// estritamente após a escrita (ignorando eco puro do PTY, quando presente).
+func (s *SinkProcesso) provaDireta(linhaEnviada []byte) string {
+	if s.usaAck {
+		return ""
+	}
+	s.outMu.Lock()
+	defer s.outMu.Unlock()
+	if !s.coletando || len(s.outPos) == 0 {
+		return ""
+	}
+	conteudo := s.outPos
+	if s.ecoPTY {
+		conteudo = removerEco(conteudo, linhaEnviada)
+	}
+	if len(bytes.TrimSpace(conteudo)) == 0 {
+		return ""
+	}
+	return "consumo_pos_escrita"
+}
+
+func removerEco(conteudo, linhaEnviada []byte) []byte {
+	semNL := bytes.TrimRight(linhaEnviada, "\r\n")
+	if len(semNL) == 0 {
+		return conteudo
+	}
+	saida := append([]byte(nil), conteudo...)
+	for {
+		i := bytes.Index(saida, semNL)
+		if i < 0 {
+			break
+		}
+		saida = append(saida[:i], saida[i+len(semNL):]...)
+	}
+	return saida
+}
+
+func (s *SinkProcesso) escreverLinha(texto string) ([]byte, error) {
+	linha := texto
+	if !strings.HasSuffix(linha, "\n") {
+		linha += "\n"
+	}
+	var w io.Writer = s.stdin
+	if s.usaPTY && s.ptyMaster != nil {
+		w = s.ptyMaster
+	}
+	if w == nil {
+		return nil, errors.New("entrada do processo filho indisponível")
+	}
+	if _, err := io.WriteString(w, linha); err != nil {
+		return nil, err
+	}
+	return []byte(linha), nil
+}
+
+// EntregarAoAgente escreve a instrução ao processo filho vivo e retorna evidência atribuível
+// ao PID e à instância final somente após prova pós-escrita (B4).
+func (s *SinkProcesso) EntregarAoAgente(ctx context.Context, chaveOperacao, instanciaID, texto string) (string, error) {
+	if instanciaID != s.instancia {
+		return "", fmt.Errorf("%w: instância divergente no sink (%s != %s)", ErrPreEnvio, instanciaID, s.instancia)
+	}
+	if encerrado, errF := s.encerradoAgora(); encerrado {
+		return "", fmt.Errorf("%w: processo filho encerrado antes da escrita (%v)", ErrPreEnvio, errF)
+	}
+
+	// Observador hc opcional: valida identidade exata ANTES da escrita.
+	var hcPre TerminalInfo
+	if cur, ativo, err := s.observarHC(ctx); err != nil {
+		return "", err
+	} else if ativo {
+		hcPre = cur
+	} else if s.obsAtivo {
+		hcPre = s.baselineHC
+	}
+
+	if s.usaAck {
+		s.drenarAckPreEnvio(ctx)
+		if encerrado, errF := s.encerradoAgora(); encerrado {
+			return "", fmt.Errorf("%w: processo filho encerrado antes da escrita (%v)", ErrPreEnvio, errF)
+		}
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("%w: %v", ErrEntregaIncerta, ctx.Err())
+		}
+		epocaAck := s.novaEpoca()
+		if _, err := s.escreverLinha(texto); err != nil {
+			if encerrado, _ := s.encerradoAgora(); encerrado {
+				return "", fmt.Errorf("%w: falha ao escrever após encerramento do processo filho: %v", ErrPreEnvio, err)
+			}
+			return "", fmt.Errorf("%w: falha ao escrever no processo filho: %v", ErrEntregaIncerta, err)
+		}
+		timer := time.NewTimer(s.timeoutAck)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return "", fmt.Errorf("%w: %v", ErrEntregaIncerta, ctx.Err())
+			case <-timer.C:
+				return "", fmt.Errorf("%w: timeout aguardando confirmação exata do processo filho para %s", ErrEntregaIncerta, chaveOperacao)
+			case ev, ok := <-s.ackCh:
+				if !ok {
+					return "", fmt.Errorf("%w: processo filho encerrou stdout sem confirmar %s", ErrEntregaIncerta, chaveOperacao)
+				}
+				if ev.epoca != epocaAck {
+					continue // emitido antes da escrita (época anterior)
+				}
+				// B4: exige igualdade estrita com a chave da operação; rejeita vazio, "ok"
+				// genérico, substring e qualquer linha emitida antes da escrita (drenada).
+				if ev.valor != "" && ev.valor == chaveOperacao {
+					return s.evidencia(instanciaID, chaveOperacao, "ack"), nil
+				}
+			}
+		}
+	}
+
+	// Modo agente real / padrão: drena saída prévia, marca d'água e só confirma com prova
+	// observada estritamente após a escrita.
+	s.drenarSaidaPreEnvio(ctx)
+	if encerrado, errF := s.encerradoAgora(); encerrado {
+		return "", fmt.Errorf("%w: processo filho encerrado antes da escrita (%v)", ErrPreEnvio, errF)
+	}
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("%w: %v", ErrEntregaIncerta, ctx.Err())
+	}
+	linhaEnviada, err := s.escreverLinha(texto)
+	if err != nil {
+		if encerrado, _ := s.encerradoAgora(); encerrado {
+			return "", fmt.Errorf("%w: falha ao escrever após encerramento do processo filho: %v", ErrPreEnvio, err)
+		}
+		return "", fmt.Errorf("%w: falha ao escrever no processo filho: %v", ErrEntregaIncerta, err)
+	}
+	timer := time.NewTimer(s.timeoutAck)
+	defer timer.Stop()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+
+	conferirProva := func() string {
+		if prova := s.provaDireta(linhaEnviada); prova != "" {
+			return prova
+		}
+		if s.obsAtivo {
+			cur, _, errObs := s.observarHC(ctx)
+			if errObs == nil {
+				// (a) observador hc: transição para working reportada ou incremento de turn
+				// estritamente posteriores à escrita, no mesmo terminal exato.
+				if cur.Reported && cur.Status == "working" && !(hcPre.Reported && hcPre.Status == "working") {
+					return "hc_working"
+				}
+				if cur.Turn > hcPre.Turn {
+					return "hc_turn"
+				}
+			}
+		}
+		return ""
+	}
+
+	for {
+		if prova := conferirProva(); prova != "" {
+			return s.evidencia(instanciaID, chaveOperacao, prova), nil
+		}
+		// Divergência de identidade observada após a escrita é sempre incerta (nunca
+		// reenvio automático).
+		if s.obsAtivo {
+			if _, _, errObs := s.observarHC(ctx); errObs != nil {
+				return "", fmt.Errorf("%w: %v", ErrEntregaIncerta, errObs)
+			}
+		}
+		if encerrado, _ := s.encerradoAgora(); encerrado {
+			s.outMu.Lock()
+			eof := s.saidaEOF
+			s.outMu.Unlock()
+			if eof {
+				if prova := conferirProva(); prova != "" {
+					return s.evidencia(instanciaID, chaveOperacao, prova), nil
+				}
+				return "", fmt.Errorf("%w: processo filho encerrou sem prova atribuível para %s", ErrEntregaIncerta, chaveOperacao)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return "", fmt.Errorf("%w: %v", ErrEntregaIncerta, ctx.Err())
+		case <-timer.C:
+			return "", fmt.Errorf("%w: timeout aguardando prova pós-escrita de consumo para %s", ErrEntregaIncerta, chaveOperacao)
+		case <-s.saidaCh:
+		case <-ticker.C:
+		}
+	}
+}
+
+// Fechar encerra a entrada do processo filho (stdin ou mestre do PTY).
 func (s *SinkProcesso) Fechar() error {
+	if s.usaPTY && s.ptyMaster != nil {
+		var err error
+		s.fecharPTYMu.Do(func() { err = s.ptyMaster.Close() })
+		return err
+	}
 	if s.stdin != nil {
-		_ = s.stdin.Close()
+		return s.stdin.Close()
 	}
 	return nil
 }

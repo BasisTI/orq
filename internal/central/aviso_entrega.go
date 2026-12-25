@@ -71,6 +71,31 @@ type AvisoEntrega struct {
 	AtualizadaEm       string  `json:"atualizada_em"`
 }
 
+// motivoPromocaoReciboValido valida a prova de recibo usada para promover 'incerta' -> 'entregue'
+// ("recibo:<ReciboID>" ou "recibo:<ReciboID>:<InstanciaID>"), recusando vazio, só espaços,
+// segmentos vazios e caracteres de controle/espaço (B5).
+func motivoPromocaoReciboValido(motivo string) bool {
+	m := strings.TrimSpace(motivo)
+	if !strings.HasPrefix(m, "recibo:") {
+		return false
+	}
+	id := strings.TrimPrefix(m, "recibo:")
+	if id == "" || strings.TrimSpace(id) != id || strings.ContainsAny(id, " \t\r\n") {
+		return false
+	}
+	for _, parte := range strings.Split(id, ":") {
+		if strings.TrimSpace(parte) == "" {
+			return false
+		}
+		for _, r := range parte {
+			if r < 0x20 || r == 0x7f {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // ChaveDuravelAviso constrói a chave estável por destinatário, tipo de efeito, referência e versão
 // (incluindo versão por item em lotes — B5).
 func ChaveDuravelAviso(a Aviso) string {
@@ -309,8 +334,13 @@ func (s *Store) ConfirmarEntregaAvisos(ctx context.Context, emissor string, iten
 				return false, nil // replay idempotente
 			}
 			// S12: promoção explícita de 'incerta' -> 'entregue' mediante prova de recibo recuperado
-			// no receptor dedicado após queda/reinício (sem reenviar efeito).
+			// no receptor dedicado após queda/reinício (sem reenviar).
 			if exStatus == StatusAvisoIncerta && status == StatusAvisoEntregue && strings.HasPrefix(strings.TrimSpace(motivo), "recibo:") {
+				if !motivoPromocaoReciboValido(motivo) {
+					return false, conflito("recibo_invalido",
+						fmt.Sprintf("recibo vazio ou malformado no motivo %q para o aviso %q", motivo, ch),
+						"informe o identificador do recibo após recibo:")
+				}
 				resUpd, err := tx.ExecContext(ctx, `UPDATE aviso_entrega
 					SET status = ?,
 					    emissor = ?,

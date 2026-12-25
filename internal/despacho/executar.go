@@ -810,7 +810,15 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	// commit) nunca liberem o lock nem permitam adoção de sessão substituta na retomada.
 	// Caso ainda não haja sessão no snapshot, fixa somente o painel esperado (sem sessão) e mantém a
 	// restrição até observar a primeira sessão válida nesse mesmo painel esperado.
-	if agenteVivo && sessaoSnapshot != "" && segurandoVinculoLock {
+	// B3 (R4): no herdr-core o Endereço devolvido por CriarTab é apenas marcador sintético
+	// ("headless:<core>"). Nunca persiste nem renova o marcador sintético: o endereço real
+	// (ex.: "t1") só existe depois de StartAgente e será adotado uma única vez lá.
+	_, ehHerdrCore := ad.Herdr.(*ExecHerdrCore)
+	paneSintetico := strings.HasPrefix(paneEsperado, "headless")
+	adiarVinculoPane := !agenteVivo && (paneSintetico || ehHerdrCore)
+	if adiarVinculoPane {
+		// aguarda StartAgente para persistir o pane real
+	} else if agenteVivo && sessaoSnapshot != "" && segurandoVinculoLock {
 		if perr := persistirVinculoSessao(tabEsperada, paneEsperado, sessaoSnapshot); perr != nil {
 			return res, perr
 		}
@@ -824,7 +832,7 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	// Fixa o painel esperado na reserva via RenovarReserva (mantendo fencing).
 	// Quando a sessão do snapshot já foi vinculada acima, segurandoVinculoLock já é false e
 	// liberarVinculoSemObservacao() não altera o lock concluído nem apaga o vínculo gravado.
-	if paneEsperado != "" {
+	if paneEsperado != "" && !adiarVinculoPane {
 		if _, rerr := st.RenovarReserva(ctx, coord, central.PedidoRenovacao{
 			ID:      reserva.ID,
 			Dono:    coordNome,
@@ -872,25 +880,44 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 			})
 			return res, erroConflito("start_agente_falhou", mot, "verifique o pane e tente novamente")
 		}
-		// B3: no herdr-core headless, adota e persiste o endereço real (ex.: t1) retornado por StartAgente
-		// em vez de manter o marcador sintético "headless:...".
-		if strings.HasPrefix(paneEsperado, "headless") && len(stRes.Resultados) > 0 {
-			if realPane := strings.TrimSpace(stRes.Resultados[0].Pane); realPane != "" && !strings.HasPrefix(realPane, "headless") {
-				paneEsperado = realPane
-				if perr := persistirVinculoPane(tabEsperada, paneEsperado); perr != nil {
-					liberarVinculoSemObservacao()
-					return res, perr
+		// B3 (R4): no herdr-core, adota e persiste o endereço real (ex.: t1) retornado por StartAgente
+		// em vez de manter o marcador sintético "headless:...". Persiste/renova UMA única vez já com o
+		// endereço real (zero pane_divergente) e mantém o vínculo do receptor real da tentativa.
+		if ehHerdrCore || paneSintetico {
+			realPane := ""
+			if len(stRes.Resultados) > 0 {
+				realPane = strings.TrimSpace(stRes.Resultados[0].Pane)
+			}
+			if realPane == "" || strings.HasPrefix(realPane, "headless") {
+				if hcAd, ok := ad.Herdr.(*ExecHerdrCore); ok && hcAd.Vinculo != nil {
+					if p := strings.TrimSpace(hcAd.Vinculo.PaneID); p != "" && !strings.HasPrefix(p, "headless") {
+						realPane = p
+					}
 				}
-				if _, rerr := st.RenovarReserva(ctx, coord, central.PedidoRenovacao{
-					ID:      reserva.ID,
-					Dono:    coordNome,
-					Geracao: reserva.Geracao,
-					PaneID:  &paneEsperado,
-					TTLMS:   opts.TTLReserva.Milliseconds(),
-				}); rerr != nil {
-					liberarVinculoSemObservacao()
-					return res, rerr
-				}
+			}
+			if realPane == "" || strings.HasPrefix(realPane, "headless") {
+				liberarVinculoSemObservacao()
+				mot := fmt.Sprintf("StartAgente não retornou endereço real de pane para herdr-core (obtido %q)", realPane)
+				_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+					ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+					EtapaAtual: "start_agente", Estado: central.DespachoFalhaParcial, MotivoErro: &mot,
+				})
+				return res, erroConflito("start_agente_sem_pane", mot, "verifique o terminal real no Herdr Desktop")
+			}
+			paneEsperado = realPane
+			if perr := persistirVinculoPane(tabEsperada, paneEsperado); perr != nil {
+				liberarVinculoSemObservacao()
+				return res, perr
+			}
+			if _, rerr := st.RenovarReserva(ctx, coord, central.PedidoRenovacao{
+				ID:      reserva.ID,
+				Dono:    coordNome,
+				Geracao: reserva.Geracao,
+				PaneID:  &paneEsperado,
+				TTLMS:   opts.TTLReserva.Milliseconds(),
+			}); rerr != nil {
+				liberarVinculoSemObservacao()
+				return res, rerr
 			}
 		}
 	}

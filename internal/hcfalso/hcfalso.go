@@ -92,6 +92,11 @@ type Servidor struct {
 	SendCalls           int
 	KillCalls           int
 	RmCalls             int
+	// RunStatus/RunReported/RunTela configuram os terminais criados por terminal.run
+	// (ex.: simular OSC 7501 idle reportado logo após o start em testes do despacho).
+	RunStatus   string
+	RunReported bool
+	RunTela     string
 }
 
 // Novo cria um servidor hc falso com valores compatíveis com hc 0.1.23.
@@ -404,6 +409,9 @@ func (s *Servidor) tratar(metodo string, raw json.RawMessage) (any, map[string]a
 			Cwd:           p.Cwd,
 			Argv:          append([]string(nil), p.Argv...),
 			Env:           maps.Clone(p.Env),
+			StatusState:   s.RunStatus,
+			Reported:      s.RunReported,
+			Tela:          s.RunTela,
 		}
 		s.terminais[addr] = t
 		if s.PerderRespostaRun {

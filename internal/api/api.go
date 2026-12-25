@@ -87,6 +87,7 @@ type Central interface {
 	PendenciasImportadas(ctx context.Context) (map[central.ChaveSlug]central.Importada, error)
 	ConferirArquivoPendencia(ctx context.Context, u refs.US, slug, arquivo, hash string) (bool, error)
 	AvisosPendentes(ctx context.Context) ([]central.Aviso, error)
+	AvisosIncertosParaReconciliar(ctx context.Context) ([]central.Aviso, error)
 	MarcarAvisada(ctx context.Context, a central.Aviso) error
 	MarcarAvisadas(ctx context.Context, avisos []central.Aviso) error
 	RegistrarFalhaAviso(ctx context.Context, a central.Aviso, motivo string) error
@@ -187,6 +188,7 @@ type Central interface {
 	RegistrarObservacaoCI(ctx context.Context, obs central.ObservacaoCI) (central.ObservacaoCI, error)
 	RegistrarSinalCI(ctx context.Context, s central.SinalCI) (central.SinalCI, bool, error)
 	AvisosCIPendentes(ctx context.Context) ([]central.AvisoCI, error)
+	AvisosCIIncertosParaReconciliar(ctx context.Context) ([]central.AvisoCI, error)
 	ReservarAvisosCI(ctx context.Context, emissor string, itens []central.ChaveAvisoCI) ([]central.ChaveAvisoCI, error)
 	ConfirmarEntregaAvisoCI(ctx context.Context, emissor string, it central.ChaveAvisoCI, status, motivo string) error
 	MarcarAvisoCIEntregue(ctx context.Context, sinalID int64, assinante string) error
@@ -226,7 +228,7 @@ var metodos = map[string]bool{
 	"AtualizarStatus": true, "DefinirEspera": true, "RegistrarRevisao": true, "RegistrarTelemetria": true, "ConsultarMetricas": false, "RegistrarConsumo": true, "ConsultarConsumo": false, "AdicionarMR": true, "RemoverMR": true, "DefinirPrecondicaoMR": true, "LocalizarUS": false,
 	"AbrirPendencia": true, "AbrirValidacao": true, "ResponderPendencia": true, "ResponderItensPendencia": true, "ResolverPendencia": true,
 	"ListarPendencias": false, "VerPendencia": false, "HistoricoRespostas": false, "RegistrarPendencia": true,
-	"PendenciasImportadas": false, "ConferirArquivoPendencia": true, "AvisosPendentes": false, "MarcarAvisada": true, "MarcarAvisadas": true, "RegistrarFalhaAviso": true,
+	"PendenciasImportadas": false, "ConferirArquivoPendencia": true, "AvisosPendentes": false, "AvisosIncertosParaReconciliar": false, "MarcarAvisada": true, "MarcarAvisadas": true, "RegistrarFalhaAviso": true,
 	"ReservarAvisos": true, "ConfirmarEntregaAvisos": true, "ConsumirAviso": true, "ListarAvisosEntrega": false,
 	"VerMensagem": false, "ListarMensagens": false, "ResponderMensagem": true, "MensagensParaAvisar": false,
 	"MarcarMensagemAvisada": true, "RegistrarFalhaAvisoMensagem": true,
@@ -245,7 +247,7 @@ var metodos = map[string]bool{
 	"SolicitarRetomada": true, "AtualizarRetomada": true, "ListarRetomadas": false, "RegistrarIntervencaoDespacho": true, "AbrirDecisaoReenvio": true,
 	"AprovarPR": true, "RegistrarAchadoRevisao": true, "RegistrarDecisaoClasse": true, "RegistrarRedesenhoTecnico": true, "RegistrarEscaladaTecnica": true, "ReconciliarClassesTecnicas": true, "AuditarLegadaTecnica": true, "ConsultarRecorrencia": false,
 	"AssinarCI": true, "CancelarAssinaturaCI": true, "ListarAssinaturasCI": false,
-	"RegistrarObservacaoCI": true, "RegistrarSinalCI": true, "AvisosCIPendentes": false,
+	"RegistrarObservacaoCI": true, "RegistrarSinalCI": true, "AvisosCIPendentes": false, "AvisosCIIncertosParaReconciliar": false,
 	"ReservarAvisosCI": true, "ConfirmarEntregaAvisoCI": true,
 	"MarcarAvisoCIEntregue": true, "RegistrarFalhaAvisoCI": true, "ListarSinaisCI": false,
 	"RegistrarChecksCI": true, "ListarChecksCI": false,

@@ -358,6 +358,17 @@ type Aviso struct {
 // aberta e ainda sem resposta que o coordenador não recebeu, e resposta (nova ou trocada) que
 // ele não recebeu.
 func (s *Store) AvisosPendentes(ctx context.Context) ([]Aviso, error) {
+	return s.avisosDuraveis(ctx, false)
+}
+
+// AvisosIncertosParaReconciliar lista exclusivamente avisos cujo registro durável em
+// aviso_entrega está em estado 'incerta'. Essa listagem serve APENAS para reconciliação
+// somente-leitura de recibo no receptor dedicado (nunca reenvio de texto) (S12).
+func (s *Store) AvisosIncertosParaReconciliar(ctx context.Context) ([]Aviso, error) {
+	return s.avisosDuraveis(ctx, true)
+}
+
+func (s *Store) avisosDuraveis(ctx context.Context, somenteIncerta bool) ([]Aviso, error) {
 	var avisos []Aviso
 	err := s.ler(ctx, func(tx *tx) error {
 		filtro, args, err := condicaoDaqui(ctx, tx, "onda")
@@ -399,9 +410,14 @@ func (s *Store) AvisosPendentes(ctx context.Context) ([]Aviso, error) {
 				}
 			}
 			// Ignora avisos já consumidos ou em estado incerto na tabela durável aviso_entrega.
+			// Na listagem de reconciliação, inclui APENAS os duráveis em 'incerta'.
 			var stDuravel string
 			errSt := tx.QueryRowContext(ctx, `SELECT status FROM aviso_entrega WHERE chave = ?`, ChaveDuravelAviso(a)).Scan(&stDuravel)
-			if errSt == nil && (stDuravel == StatusAvisoConsumida || stDuravel == StatusAvisoIncerta) {
+			if somenteIncerta {
+				if errSt != nil || stDuravel != StatusAvisoIncerta {
+					continue
+				}
+			} else if errSt == nil && (stDuravel == StatusAvisoConsumida || stDuravel == StatusAvisoIncerta) {
 				continue
 			}
 			if a.Pane, a.Vinculo, err = paneEVinculoDeAviso(ctx, tx, p.OndaID); err != nil {

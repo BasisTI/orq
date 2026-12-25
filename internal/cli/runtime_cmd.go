@@ -4,9 +4,12 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/enriquecer"
 	"github.com/BasisTI/orq/internal/runtime"
 	"github.com/spf13/cobra"
 )
@@ -18,7 +21,7 @@ func (a *App) runtimeCmd() *cobra.Command {
 		Use:   "runtime",
 		Short: "Operações de runtime e receptor dedicado por instância (Herdr Desktop)",
 	}
-	var instanciaID, dirEstado, prefixoAck string
+	var instanciaID, dirEstado, prefixoAck, hcAddress string
 	var vinculoID int64
 	receptorCmd := &cobra.Command{
 		Use:   "receptor --instancia <id> [--vinculo <id>] [--dir-estado <dir>] -- <comando> [args...]",
@@ -35,7 +38,7 @@ func (a *App) runtimeCmd() *cobra.Command {
 					return err
 				}
 			}
-			sink, err := runtime.IniciarSinkProcesso(runtime.OpcoesReceptorProcesso{
+			op := runtime.OpcoesReceptorProcesso{
 				InstanciaID:        instanciaID,
 				VinculoInstanciaID: vinculoID,
 				DirEstado:          dirEstado,
@@ -43,7 +46,18 @@ func (a *App) runtimeCmd() *cobra.Command {
 				Stdout:             a.Out,
 				Stderr:             a.Err,
 				PrefixoAck:         prefixoAck,
-			})
+				Ctx:                cmd.Context(),
+			}
+			if end := strings.TrimSpace(hcAddress); end != "" {
+				obs := &runtime.HerdrCore{
+					Ferramentas: enriquecer.Ferramentas{Env: a.Env, Timeout: 5 * time.Second},
+					Sessao:      strings.TrimSpace(a.Env("HC_SESSION")),
+					DirEstado:   dirEstado,
+				}
+				op.EnderecoHC = end
+				op.ObservadorHC = obs
+			}
+			sink, err := runtime.IniciarSinkProcesso(op)
 			if err != nil {
 				return err
 			}
@@ -75,7 +89,8 @@ func (a *App) runtimeCmd() *cobra.Command {
 	receptorCmd.Flags().StringVar(&instanciaID, "instancia", "", "identificador único da instância do receptor (padrão: gerado)")
 	receptorCmd.Flags().Int64Var(&vinculoID, "vinculo", 0, "vinculo_instancia_id autorizado")
 	receptorCmd.Flags().StringVar(&dirEstado, "dir-estado", "", "diretório de estado do orq (padrão: ORQ_STATE_DIR)")
-	receptorCmd.Flags().StringVar(&prefixoAck, "prefixo-ack", "", "prefixo de linha em stdout seguido da chave exata da operação para confirmar recebimento (sem este protocolo o receptor retorna incerta)")
+	receptorCmd.Flags().StringVar(&prefixoAck, "prefixo-ack", "", "prefixo de linha em stdout seguido da chave exata da operação para confirmar recebimento (sem prefixo, confirma por saída efetiva pós-escrita ou observador hc)")
+	receptorCmd.Flags().StringVar(&hcAddress, "hc-address", strings.TrimSpace(a.Env("HC_TERMINAL_ID")), "endereço do terminal no hc para observador de consumo pós-escrita (padrão: $HC_TERMINAL_ID)")
 	cmd.AddCommand(receptorCmd)
 	return cmd
 }

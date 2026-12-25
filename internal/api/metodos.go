@@ -184,6 +184,10 @@ func (c *Cliente) AvisosPendentes(ctx context.Context) ([]central.Aviso, error) 
 	return um[[]central.Aviso](ctx, c, "AvisosPendentes")
 }
 
+func (c *Cliente) AvisosIncertosParaReconciliar(ctx context.Context) ([]central.Aviso, error) {
+	return um[[]central.Aviso](ctx, c, "AvisosIncertosParaReconciliar")
+}
+
 func (c *Cliente) MarcarAvisada(ctx context.Context, a central.Aviso) error {
 	return c.nenhum(ctx, "MarcarAvisada", a)
 }
@@ -472,6 +476,10 @@ func (c *Cliente) RegistrarSinalCI(ctx context.Context, s central.SinalCI) (cent
 
 func (c *Cliente) AvisosCIPendentes(ctx context.Context) ([]central.AvisoCI, error) {
 	return um[[]central.AvisoCI](ctx, c, "AvisosCIPendentes")
+}
+
+func (c *Cliente) AvisosCIIncertosParaReconciliar(ctx context.Context) ([]central.AvisoCI, error) {
+	return um[[]central.AvisoCI](ctx, c, "AvisosCIIncertosParaReconciliar")
 }
 
 func (c *Cliente) ReservarAvisosCI(ctx context.Context, emissor string, itens []central.ChaveAvisoCI) ([]central.ChaveAvisoCI, error) {

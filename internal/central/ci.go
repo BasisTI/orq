@@ -1221,8 +1221,19 @@ func (s *Store) RegistrarSinalCI(ctx context.Context, sig SinalCI) (SinalCI, boo
 }
 
 // AvisosCIPendentes lista os avisos antecipados de CI ainda não entregues nem cancelados para
-// assinantes ativos no escopo (dono_id, maquina_id) corrente.
+// assinantes ativos no escopo (dono_id, maquina_id) corrente (excluindo 'incerta').
 func (s *Store) AvisosCIPendentes(ctx context.Context) ([]AvisoCI, error) {
+	return s.avisosCIFiltrados(ctx, false)
+}
+
+// AvisosCIIncertosParaReconciliar lista exclusivamente avisos de CI cujo registro durável
+// está em 'incerta', para reconciliação somente-leitura de recibo no receptor dedicado
+// (nunca reenvio automático) (S12).
+func (s *Store) AvisosCIIncertosParaReconciliar(ctx context.Context) ([]AvisoCI, error) {
+	return s.avisosCIFiltrados(ctx, true)
+}
+
+func (s *Store) avisosCIFiltrados(ctx context.Context, somenteIncerta bool) ([]AvisoCI, error) {
 	out := []AvisoCI{}
 	err := s.ler(ctx, func(tx *tx) error {
 		qctx := soProprias(ctx)
@@ -1232,8 +1243,14 @@ func (s *Store) AvisosCIPendentes(ctx context.Context) ([]AvisoCI, error) {
 		}
 		var where []string
 		var args []any
-		where = append(where, "e.entregue_em IS NULL", "e.cancelada_em IS NULL", "e.status NOT IN ('entregue', 'incerta')", "a.ativa = TRUE", "o.estado_aceite <> ?", "s.maquina_id = ?")
+		where = append(where, "e.entregue_em IS NULL", "e.cancelada_em IS NULL", "a.ativa = TRUE", "o.estado_aceite <> ?", "s.maquina_id = ?")
 		args = append(args, EstadoAceiteObsoleta, m)
+		if somenteIncerta {
+			where = append(where, "e.status = ?")
+			args = append(args, StatusAvisoIncerta)
+		} else {
+			where = append(where, "e.status NOT IN ('entregue', 'incerta')")
+		}
 		filtroDono, argsDono := condicaoDono(qctx, "s.dono_id")
 		sqlStr := `SELECT s.id, s.observacao_id, s.forja, s.instancia, s.projeto, COALESCE(s.project_id, ''), s.mr_iid, s.mr_url,
 			s.pipeline_id, s.pipeline_status, s.pipeline_source, s.sha, s.job, s.produtor, s.external_id, s.job_id, s.tentativa, s.status,
@@ -1397,6 +1414,11 @@ func (s *Store) ConfirmarEntregaAvisoCI(ctx context.Context, emissor string, it 
 		// S12: promoção explícita de 'incerta' -> 'entregue' mediante prova de recibo recuperado
 		// do receptor dedicado após queda/reinício (sem reenviar).
 		if exStatus == StatusAvisoIncerta && status == StatusAvisoEntregue && strings.HasPrefix(strings.TrimSpace(motivo), "recibo:") {
+			if !motivoPromocaoReciboValido(motivo) {
+				return conflito("recibo_invalido",
+					fmt.Sprintf("recibo vazio ou malformado no motivo %q para o aviso de CI (%d/%s)", motivo, it.SinalID, it.Assinante),
+					"informe o identificador do recibo após recibo:")
+			}
 			agora := s.agora()
 			_, err := tx.ExecContext(ctx, `UPDATE ci_aviso_entrega
 				SET status = ?, emissor = ?, entregue_em = COALESCE(entregue_em, ?), falha_em = NULL, falha_motivo = NULL, atualizada_em = ?
