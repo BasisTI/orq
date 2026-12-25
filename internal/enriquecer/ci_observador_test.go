@@ -753,9 +753,11 @@ func TestObservadorCIRegressoesR2(t *testing.T) {
 
 				// Fase 1: destino ocupado -> sinal 501 gravado mas fica pendente.
 				obs1 := &enriquecer.ObservadorCI{
-					St:       st,
-					Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
-					Entregar: func(context.Context, central.AvisoCI) error { return fmt.Errorf("ocupado") },
+					St:     st,
+					Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+					Entregar: func(context.Context, central.AvisoCI) error {
+						return fmt.Errorf("%w: ocupado", enriquecer.ErrCIPreEnvio)
+					},
 				}
 				_ = obs1.Ciclo(ctx)
 
@@ -1003,9 +1005,11 @@ fi
 
 				// Ciclo 1: destino ocupado -> sinal 501 gravado e fica pendente.
 				obs1 := &enriquecer.ObservadorCI{
-					St:       st,
-					Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
-					Entregar: func(context.Context, central.AvisoCI) error { return fmt.Errorf("ocupado") },
+					St:     st,
+					Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+					Entregar: func(context.Context, central.AvisoCI) error {
+						return fmt.Errorf("%w: ocupado", enriquecer.ErrCIPreEnvio)
+					},
 				}
 				_ = obs1.Ciclo(ctx)
 
@@ -1133,9 +1137,11 @@ func TestObservadorCIRegressoesR4(t *testing.T) {
 
 		// Ciclo 1: destino ocupado -> grava 501 pendente.
 		obs1 := &enriquecer.ObservadorCI{
-			St:       st,
-			Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
-			Entregar: func(context.Context, central.AvisoCI) error { return fmt.Errorf("ocupado") },
+			St:     st,
+			Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+			Entregar: func(context.Context, central.AvisoCI) error {
+				return fmt.Errorf("%w: ocupado", enriquecer.ErrCIPreEnvio)
+			},
 		}
 		_ = obs1.Ciclo(ctx)
 
@@ -3871,9 +3877,11 @@ func TestObservadorCIRegressoesR21(t *testing.T) {
 
 				// Ciclo 0: 501 failure + 503 success juntos; receptor ocupado -> 1 sinal, 2 pendentes.
 				obs0 := &enriquecer.ObservadorCI{
-					St:       st,
-					Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
-					Entregar: func(context.Context, central.AvisoCI) error { return fmt.Errorf("ocupado") },
+					St:     st,
+					Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+					Entregar: func(context.Context, central.AvisoCI) error {
+						return fmt.Errorf("%w: ocupado", enriquecer.ErrCIPreEnvio)
+					},
 				}
 				_ = obs0.Ciclo(ctx)
 				pend0, _ := st.AvisosCIPendentes(ctx)
@@ -3971,9 +3979,11 @@ func TestObservadorCIRegressoesR21(t *testing.T) {
 
 				// Ciclo 0: receptor ocupado -> 2 pendentes
 				obs0 := &enriquecer.ObservadorCI{
-					St:       st,
-					Leitor:   &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
-					Entregar: func(context.Context, central.AvisoCI) error { return fmt.Errorf("ocupado") },
+					St:     st,
+					Leitor: &enriquecer.LeitorCIHTTP{BaseURL: srv.URL, Client: srv.Client()},
+					Entregar: func(context.Context, central.AvisoCI) error {
+						return fmt.Errorf("%w: ocupado", enriquecer.ErrCIPreEnvio)
+					},
 				}
 				_ = obs0.Ciclo(ctx)
 				pend0, _ := st.AvisosCIPendentes(ctx)

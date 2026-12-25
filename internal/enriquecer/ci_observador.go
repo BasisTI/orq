@@ -1828,7 +1828,7 @@ func (o *ObservadorCI) entregarViaHerdr(ctx context.Context, av central.AvisoCI)
 	}
 	out, err := o.F.Rodar(ctx, "herdr", "agent", "get", av.PaneID)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrCIPreEnvio, err)
 	}
 	var r struct {
 		Result struct {
@@ -1838,11 +1838,13 @@ func (o *ObservadorCI) entregarViaHerdr(ctx context.Context, av central.AvisoCI)
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(out, &r); err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrCIPreEnvio, err)
 	}
 	if st := r.Result.Agent.Status; st != "idle" && st != "done" {
-		return fmt.Errorf("assinante %s ocupado (%s)", av.Assinante, st)
+		return fmt.Errorf("%w: assinante %s ocupado (%s)", ErrCIPreEnvio, av.Assinante, st)
 	}
-	_, err = o.F.Rodar(ctx, "herdr", "agent", "prompt", av.PaneID, TextoAvisoCI(av))
-	return err
+	if _, err = o.F.Rodar(ctx, "herdr", "agent", "prompt", av.PaneID, TextoAvisoCI(av)); err != nil {
+		return fmt.Errorf("%w: %v", ErrCIIncerto, err)
+	}
+	return nil
 }
