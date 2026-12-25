@@ -29,9 +29,9 @@ func mensagem(err error) string { return enriquecer.ComoFalha(err).Mensagem }
 // branch remota. Primeiro confere existência física/git para tratar como Ausente o que já não
 // existe, antes de exigir branch de origem de MR; cada item existente só sai Remover se o
 // conteúdo já está integrado, senão fica Preservado com o motivo.
-func (l *Limpador) planejarRepo(ctx context.Context, r Repo, mrs map[string]enriquecer.DetalheMR) []*Item {
+func (l *Limpador) planejarRepo(ctx context.Context, r Repo, rec *Recursos, mrs map[string]enriquecer.DetalheMR) []*Item {
 	if r.Papel == PapelRevisao {
-		return l.planejarRepoRevisao(ctx, r, mrs)
+		return l.planejarRepoRevisao(ctx, r, rec, mrs)
 	}
 	wt := &Item{Tipo: "worktree", Alvo: r.Worktree, caminho: r.Worktree}
 	bl := &Item{Tipo: "branch_local", Alvo: r.Repo + " " + r.Branch}
@@ -51,7 +51,7 @@ func (l *Limpador) planejarRepo(ctx context.Context, r Repo, mrs map[string]enri
 	}
 
 	// Existência de worktree e branch local antes de qualquer conferência de MR ou remoto.
-	alvo := l.classificarExistenciaWorktree(ctx, wt, r)
+	alvo, infoPlano := l.classificarExistenciaWorktree(ctx, wt, r)
 	tipLocal, existeLocal, errLocal := l.lerRefLocal(ctx, r.Repo, "refs/heads/"+r.Branch)
 	switch {
 	case errLocal != nil:
@@ -90,7 +90,7 @@ func (l *Limpador) planejarRepo(ctx context.Context, r Repo, mrs map[string]enri
 	}
 
 	if wt.Estado == "" {
-		l.planejarWorktreeExistente(ctx, wt, r, alvo, mr, base)
+		l.planejarWorktreeExistente(ctx, wt, r, rec, alvo, infoPlano, mr, base)
 	}
 	if bl.Estado == "" {
 		if ok, motivo := l.integrado(ctx, r.Repo, tipLocal, base, mr.Head); !ok {
@@ -124,7 +124,7 @@ func (l *Limpador) planejarRepo(ctx context.Context, r Repo, mrs map[string]enri
 // planejarRepoRevisao planeja a limpeza de um worktree de revisão do coordenador (detached ou em
 // branch local -rev), sem exigir que a branch seja origem de MR: basta estar limpo e com o HEAD
 // contido em alguma MR mesclada da US. Nunca apaga branch remota.
-func (l *Limpador) planejarRepoRevisao(ctx context.Context, r Repo, mrs map[string]enriquecer.DetalheMR) []*Item {
+func (l *Limpador) planejarRepoRevisao(ctx context.Context, r Repo, rec *Recursos, mrs map[string]enriquecer.DetalheMR) []*Item {
 	wt := &Item{Tipo: "worktree", Alvo: r.Worktree, caminho: r.Worktree}
 	todos := []*Item{wt}
 	var bl *Item
@@ -145,7 +145,7 @@ func (l *Limpador) planejarRepoRevisao(ctx context.Context, r Repo, mrs map[stri
 		return preservarPendentes("repositório " + r.Repo + " inacessível: " + mensagem(err))
 	}
 
-	alvo := l.classificarExistenciaWorktree(ctx, wt, r)
+	alvo, infoPlano := l.classificarExistenciaWorktree(ctx, wt, r)
 	var tipLocal string
 	if bl != nil {
 		var existeLocal bool
@@ -172,7 +172,7 @@ func (l *Limpador) planejarRepoRevisao(ctx context.Context, r Repo, mrs map[stri
 	}
 
 	if wt.Estado == "" {
-		l.planejarWorktreeRevisaoExistente(ctx, wt, r, alvo, remoto, mrs)
+		l.planejarWorktreeRevisaoExistente(ctx, wt, r, rec, alvo, infoPlano, remoto, mrs)
 	}
 	if bl != nil && bl.Estado == "" {
 		if ok, motivo := l.contidoEmMR(ctx, r.Repo, remoto, tipLocal, mrs); !ok {
@@ -234,17 +234,21 @@ func (l *Limpador) listarWorktrees(ctx context.Context, repo string) ([]worktree
 
 // lerRefLocal distingue ref realmente ausente de erro operacional/permissão (ex.: arquivo da ref
 // em modo 000 ou diretório .git/refs inacessível): só retorna existe=false quando o git responde
-// sem erro e o arquivo loose/packed-refs não apresenta erro de leitura.
+// sem erro, nenhuma ref exata corresponde (ignorando descendentes como TG-13-rev/teste) e o
+// arquivo loose (não diretório) / packed-refs não apresenta erro de leitura.
 func (l *Limpador) lerRefLocal(ctx context.Context, repo, ref string) (sha string, existe bool, err error) {
 	if tip, errRev := l.git(ctx, repo, "rev-parse", "--verify", "-q", ref+"^{commit}"); errRev == nil && tip != "" {
 		return tip, true, nil
 	}
-	out, errForEach := l.git(ctx, repo, "for-each-ref", "--format=%(objectname)", ref)
+	out, errForEach := l.git(ctx, repo, "for-each-ref", "--format=%(refname) %(objectname)", ref)
 	if errForEach != nil {
 		return "", false, fmt.Errorf("não consegui consultar %s: %s", ref, mensagem(errForEach))
 	}
-	if out != "" {
-		return "", false, fmt.Errorf("a ref local %s existe mas não pôde ser resolvida como commit", ref)
+	for _, linha := range strings.Split(out, "\n") {
+		campos := strings.Fields(linha)
+		if len(campos) >= 2 && campos[0] == ref {
+			return "", false, fmt.Errorf("a ref local %s existe mas não pôde ser resolvida como commit", ref)
+		}
 	}
 	commonDir, errDir := l.git(ctx, repo, "rev-parse", "--git-common-dir")
 	if errDir != nil {
@@ -254,8 +258,10 @@ func (l *Limpador) lerRefLocal(ctx context.Context, repo, ref string) (sha strin
 		commonDir = filepath.Join(repo, commonDir)
 	}
 	refPath := filepath.Join(commonDir, filepath.FromSlash(ref))
-	if _, errStat := os.Lstat(refPath); errStat == nil {
-		return "", false, fmt.Errorf("a ref local %s existe no repositório mas não pôde ser lida", ref)
+	if st, errStat := os.Lstat(refPath); errStat == nil {
+		if !st.IsDir() {
+			return "", false, fmt.Errorf("a ref local %s existe no repositório mas não pôde ser lida", ref)
+		}
 	} else if !errors.Is(errStat, os.ErrNotExist) {
 		return "", false, fmt.Errorf("não consegui verificar %s: %v", ref, errStat)
 	}
@@ -288,10 +294,10 @@ func (l *Limpador) lerRefRemota(ctx context.Context, repo, remoto, branch string
 	return "", false, nil
 }
 
-// temSymlinkProprio diz se há um link simbólico em algum componente de caminho abaixo do prefixo
+// TemSymlinkProprio diz se há um link simbólico em algum componente de caminho abaixo do prefixo
 // comum com repo (protege contra redirecionamento para outro checkout sem rejeitar symlinks de
 // raiz do sistema compartilhados, como /var -> /private/var).
-func temSymlinkProprio(repo, caminho string) bool {
+func TemSymlinkProprio(repo, caminho string) bool {
 	rLimpo := filepath.Clean(repo)
 	cLimpo := filepath.Clean(caminho)
 	rp := strings.Split(filepath.ToSlash(rLimpo), "/")
@@ -318,31 +324,31 @@ func temSymlinkProprio(repo, caminho string) bool {
 
 // classificarExistenciaWorktree decide se o worktree já está Ausente ou se deve ser Preservado
 // por condição estrutural (symlink, checkout principal, não registrado, pasta sumiu mas
-// registrado, travado no git). Retorna o caminho resolvido quando o worktree existe e segue para
-// conferência de conteúdo.
-func (l *Limpador) classificarExistenciaWorktree(ctx context.Context, it *Item, r Repo) string {
-	if contemPontoPonto(r.Worktree) {
+// registrado, travado no git). Retorna o caminho resolvido e o FileInfo do plano quando o
+// worktree existe e segue para conferência de conteúdo.
+func (l *Limpador) classificarExistenciaWorktree(ctx context.Context, it *Item, r Repo) (string, os.FileInfo) {
+	if ContemPontoPonto(r.Worktree) {
 		it.Estado, it.Motivo = Preservado, "caminho do worktree contém '..'"
-		return ""
+		return "", nil
 	}
 	st, errStat := os.Lstat(r.Worktree)
 	if errStat == nil && st.Mode()&os.ModeSymlink != 0 {
 		it.Estado, it.Motivo = Preservado, r.Worktree+" é um link simbólico"
-		return ""
+		return "", nil
 	}
-	if errStat == nil && temSymlinkProprio(r.Repo, r.Worktree) {
+	if errStat == nil && TemSymlinkProprio(r.Repo, r.Worktree) {
 		it.Estado, it.Motivo = Preservado, r.Worktree+" contém link simbólico no caminho"
-		return ""
+		return "", nil
 	}
 	wts, err := l.listarWorktrees(ctx, r.Repo)
 	if err != nil {
 		it.Estado, it.Motivo = Preservado, "não consegui listar os worktrees: "+mensagem(err)
-		return ""
+		return "", nil
 	}
 	alvo, err := resolver(r.Worktree)
 	if err != nil {
 		it.Estado, it.Motivo = Preservado, "não consegui resolver o caminho: "+err.Error()
-		return ""
+		return "", nil
 	}
 	registrado := -1
 	for i, w := range wts {
@@ -353,21 +359,48 @@ func (l *Limpador) classificarExistenciaWorktree(ctx context.Context, it *Item, 
 	switch {
 	case registrado == 0:
 		it.Estado, it.Motivo = Preservado, "é o checkout principal do repositório"
-		return ""
+		return "", nil
 	case errors.Is(errStat, os.ErrNotExist) && registrado < 0:
 		it.Estado = Ausente
-		return ""
+		return "", nil
 	case registrado < 0:
 		it.Estado, it.Motivo = Preservado, "não é um worktree registrado de "+r.Repo
-		return ""
+		return "", nil
 	case errStat != nil:
 		it.Estado, it.Motivo = Preservado, "a pasta sumiu mas o worktree segue registrado (git worktree prune)"
-		return ""
+		return "", nil
 	case wts[registrado].locked:
 		it.Estado, it.Motivo = Preservado, "worktree travado no git (git worktree unlock)"
-		return ""
+		return "", nil
 	}
-	return alvo
+	return alvo, st
+}
+
+// reconfirmarIdentidadeWorktree protege contra TOCTOU entre plano e execução: revalida ausência
+// de "..", Lstat não symlink, ausência de symlink intermediário, mesmo inode/dispositivo
+// (os.SameFile) e mesmo caminho real resolvido antes de ler HEAD/status ou remover o worktree.
+func (l *Limpador) reconfirmarIdentidadeWorktree(r Repo, alvoEsperado string, infoPlano os.FileInfo) error {
+	if ContemPontoPonto(r.Worktree) {
+		return preservar("caminho do worktree contém '..'")
+	}
+	st, err := os.Lstat(r.Worktree)
+	if err != nil {
+		return preservar("o worktree desapareceu ou ficou inacessível depois do plano: " + err.Error())
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return preservar(r.Worktree + " passou a ser um link simbólico depois do plano")
+	}
+	if TemSymlinkProprio(r.Repo, r.Worktree) {
+		return preservar(r.Worktree + " passou a conter link simbólico no caminho depois do plano")
+	}
+	if infoPlano != nil && !os.SameFile(infoPlano, st) {
+		return preservar("o diretório do worktree mudou depois do plano")
+	}
+	alvoAtual, err := filepath.EvalSymlinks(r.Worktree)
+	if err != nil || alvoAtual != alvoEsperado {
+		return preservar("o destino real do worktree mudou depois do plano")
+	}
+	return nil
 }
 
 // estadoHeadWorktree lê o estado do HEAD de um worktree. Só confirma detached=true quando o
@@ -395,7 +428,7 @@ func (l *Limpador) contemCwd(alvo string) bool {
 	return err == nil && (rc == alvo || dentro(alvo, rc))
 }
 
-func (l *Limpador) planejarWorktreeExistente(ctx context.Context, it *Item, r Repo, alvo string, mr enriquecer.DetalheMR, base string) {
+func (l *Limpador) planejarWorktreeExistente(ctx context.Context, it *Item, r Repo, rec *Recursos, alvo string, infoPlano os.FileInfo, mr enriquecer.DetalheMR, base string) {
 	if l.contemCwd(alvo) {
 		it.Estado, it.Motivo = Preservado, "o processo roda dentro do worktree"
 		return
@@ -424,8 +457,11 @@ func (l *Limpador) planejarWorktreeExistente(ctx context.Context, it *Item, r Re
 	}
 	it.Estado = Remover
 	it.exec = func(ctx context.Context) error {
-		// Reconfere a identidade do worktree na hora: o plano pode ter ficado velho (o worktree
-		// pode estar numa branch nova, com a US reaberta).
+		// Reconfere a identidade física e git do worktree na hora: o plano pode ter ficado velho
+		// (symlink trocado, worktree movido ou numa branch nova com a US reaberta).
+		if err := l.reconfirmarIdentidadeWorktree(r, alvo, infoPlano); err != nil {
+			return err
+		}
 		if b, err := l.git(ctx, alvo, "symbolic-ref", "--short", "-q", "HEAD"); err != nil || b != r.Branch {
 			return preservar(fmt.Sprintf("o worktree agora está em %q, não em %s", b, r.Branch))
 		}
@@ -434,6 +470,12 @@ func (l *Limpador) planejarWorktreeExistente(ctx context.Context, it *Item, r Re
 		}
 		if st, err := l.git(ctx, alvo, "status", "--porcelain", "--untracked-files=all"); err != nil || st != "" {
 			return preservar("o worktree não está mais limpo")
+		}
+		if motivo := l.inspecionarDescendentesGit(ctx, alvo, rec, nil, true); motivo != "" {
+			return preservar(motivo)
+		}
+		if err := l.reconfirmarIdentidadeWorktree(r, alvo, infoPlano); err != nil {
+			return err
 		}
 		// Sem --force: o git recusa se a árvore sujou desde a conferência.
 		_, err := l.git(ctx, r.Repo, "worktree", "remove", alvo)
@@ -444,7 +486,7 @@ func (l *Limpador) planejarWorktreeExistente(ctx context.Context, it *Item, r Re
 	}
 }
 
-func (l *Limpador) planejarWorktreeRevisaoExistente(ctx context.Context, it *Item, r Repo, alvo, remoto string, mrs map[string]enriquecer.DetalheMR) {
+func (l *Limpador) planejarWorktreeRevisaoExistente(ctx context.Context, it *Item, r Repo, rec *Recursos, alvo string, infoPlano os.FileInfo, remoto string, mrs map[string]enriquecer.DetalheMR) {
 	if l.contemCwd(alvo) {
 		it.Estado, it.Motivo = Preservado, "o processo roda dentro do worktree"
 		return
@@ -485,6 +527,9 @@ func (l *Limpador) planejarWorktreeRevisaoExistente(ctx context.Context, it *Ite
 	}
 	it.Estado = Remover
 	it.exec = func(ctx context.Context) error {
+		if err := l.reconfirmarIdentidadeWorktree(r, alvo, infoPlano); err != nil {
+			return err
+		}
 		b, det, errHead := l.estadoHeadWorktree(ctx, alvo)
 		if errHead != nil {
 			return preservar(errHead.Error())
@@ -503,6 +548,12 @@ func (l *Limpador) planejarWorktreeRevisaoExistente(ctx context.Context, it *Ite
 		}
 		if st, err := l.git(ctx, alvo, "status", "--porcelain", "--untracked-files=all"); err != nil || st != "" {
 			return preservar("o worktree não está mais limpo")
+		}
+		if motivo := l.inspecionarDescendentesGit(ctx, alvo, rec, nil, true); motivo != "" {
+			return preservar(motivo)
+		}
+		if err := l.reconfirmarIdentidadeWorktree(r, alvo, infoPlano); err != nil {
+			return err
 		}
 		_, err := l.git(ctx, r.Repo, "worktree", "remove", alvo)
 		if err != nil {
@@ -644,16 +695,22 @@ func (l *Limpador) planejarWorktreesNaoRegistrados(ctx context.Context, u refs.U
 	return itens
 }
 
-// worktreeDentroDe revalida, logo antes de remover pasta_trabalho ou pasta_tmp, se ainda existe
-// qualquer worktree Git (registrado ou não, detached ou em branch, inclusive movido ou recriado
-// entre o plano e a execução) dentro de caminho. Devolve o motivo de preservação ou "".
-func (l *Limpador) worktreeDentroDe(ctx context.Context, caminho string, rec *Recursos) string {
-	pastaResolv, err := filepath.EvalSymlinks(caminho)
+// inspecionarDescendentesGit verifica, de forma fail-closed (qualquer erro de permissão ou de
+// listagem preserva), se existe qualquer worktree ou checkout Git dentro de caminho:
+//   - via `git worktree list` em todos os repositórios registrados em rec.Repos;
+//   - via varredura física `filepath.WalkDir` procurando qualquer entrada `.git` (inclusive em
+//     subdiretórios ignorados por .gitignore/.git/info/exclude, detached ou de outro repo).
+//
+// ignorar contém caminhos resolvidos de worktrees já planejados como Remover (usado no plano;
+// na execução passa-se nil, pois os dependentes já foram removidos). permitirGitNaRaiz é true
+// quando caminho é o próprio worktree sendo removido (ignora apenas o `.git` da própria raiz).
+func (l *Limpador) inspecionarDescendentesGit(ctx context.Context, caminho string, rec *Recursos, ignorar map[string]bool, permitirGitNaRaiz bool) string {
+	raizResolv, err := filepath.EvalSymlinks(caminho)
 	if errors.Is(err, os.ErrNotExist) {
 		return ""
 	}
 	if err != nil {
-		return "não consegui resolver " + caminho + " antes de remover: " + err.Error()
+		return "não consegui inspecionar " + caminho + ": " + err.Error()
 	}
 	if rec != nil {
 		vistos := map[string]bool{}
@@ -664,35 +721,57 @@ func (l *Limpador) worktreeDentroDe(ctx context.Context, caminho string, rec *Re
 			vistos[r.Repo] = true
 			wts, err := l.listarWorktrees(ctx, r.Repo)
 			if err != nil {
-				return fmt.Sprintf("não consegui revalidar worktrees de %s antes de remover %s: %s", r.Repo, caminho, mensagem(err))
+				return fmt.Sprintf("não consegui conferir worktrees de %s antes de remover %s: %s", r.Repo, caminho, mensagem(err))
 			}
 			for _, w := range wts {
-				if w.resolv == "" {
+				if w.resolv == "" || ignorar[w.resolv] {
 					continue
 				}
-				if w.resolv == pastaResolv || dentro(pastaResolv, w.resolv) {
-					if _, errStat := os.Lstat(w.caminho); errStat == nil {
-						return fmt.Sprintf("contém worktree ativo em %s", w.caminho)
-					}
+				contido := dentro(raizResolv, w.resolv)
+				if !permitirGitNaRaiz && w.resolv == raizResolv {
+					contido = true
+				}
+				if !contido {
+					continue
+				}
+				if _, errStat := os.Lstat(w.caminho); errStat == nil || !errors.Is(errStat, os.ErrNotExist) {
+					return fmt.Sprintf("contém worktree ativo em %s", w.caminho)
 				}
 			}
 		}
 	}
-	var gitEncontrado string
-	_ = filepath.WalkDir(pastaResolv, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || gitEncontrado != "" {
+	var motivo string
+	_ = filepath.WalkDir(raizResolv, func(p string, d fs.DirEntry, err error) error {
+		if motivo != "" {
+			return filepath.SkipAll
+		}
+		if err != nil {
+			motivo = fmt.Sprintf("não consegui inspecionar %s: %v", p, err)
+			return filepath.SkipAll
+		}
+		if p == raizResolv {
 			return nil
 		}
-		if d.Name() == ".git" && d.Type()&os.ModeSymlink == 0 {
-			gitEncontrado = filepath.Dir(p)
+		if d.Name() == ".git" {
+			checkoutDir := filepath.Dir(p)
+			if permitirGitNaRaiz && checkoutDir == raizResolv {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if ignorar[checkoutDir] {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			motivo = fmt.Sprintf("contém checkout git ativo em %s", checkoutDir)
 			return filepath.SkipAll
 		}
 		return nil
 	})
-	if gitEncontrado != "" {
-		return fmt.Sprintf("contém checkout git ativo em %s", gitEncontrado)
-	}
-	return ""
+	return motivo
 }
 
 func mustResolver(p string) string {

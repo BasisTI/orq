@@ -286,29 +286,76 @@ func (l *Limpador) planejar(ctx context.Context, u refs.US, rec *Recursos, mrs m
 	// Soltos só aparecem; o worktree solto segura a pasta de trabalho (abaixo), o pane solto não.
 	soltos := l.planejarWorktreesNaoRegistrados(ctx, u, rec)
 	panesSoltos := l.listarPanesSoltos(ctx, u, rec)
-	for _, r := range rec.Repos {
-		for _, i := range l.planejarRepo(ctx, r, mrs) {
+	// Garante que qualquer worktree filho registrado apareça antes do worktree pai no plano e na
+	// execução, preservando a ordem original de rec.Repos para entradas independentes.
+	reposOrd := ordenarReposFilhosAntes(rec.Repos)
+	var worktrees []*Item
+	for _, r := range reposOrd {
+		for _, i := range l.planejarRepo(ctx, r, rec, mrs) {
 			i.deps = append(i.deps, panes...)
+			if i.Tipo == "worktree" {
+				worktrees = append(worktrees, i)
+			}
 			itens = append(itens, i)
 		}
 	}
-	tmp := l.itemPasta("pasta_tmp", l.Raizes.Tmp, l.Raizes.PastaTmp(u), rec.Tmp, u, rec)
-	tmp.deps = append([]*Item(nil), panes...)
-	pastaTmpResolv, _ := resolver(l.Raizes.PastaTmp(u))
-	if pastaTmpResolv != "" {
-		for _, it := range itens {
-			if it.Tipo == "worktree" && it.caminho != "" {
-				if rp, err := resolver(it.caminho); err == nil && (rp == pastaTmpResolv || dentro(pastaTmpResolv, rp)) {
-					tmp.deps = append(tmp.deps, it)
-				}
+	// Worktree pai depende de qualquer worktree (registrado ou não registrado) contido nele.
+	for _, pai := range worktrees {
+		if pai.caminho == "" {
+			continue
+		}
+		for _, filho := range worktrees {
+			if filho == pai || filho.caminho == "" {
+				continue
+			}
+			if caminhoContidoOuIncerto(pai.caminho, filho.caminho, false) {
+				pai.deps = append(pai.deps, filho)
 			}
 		}
-		for _, it := range soltos {
-			if it.caminho != "" {
-				if rp, err := resolver(it.caminho); err == nil && (rp == pastaTmpResolv || dentro(pastaTmpResolv, rp)) {
-					tmp.deps = append(tmp.deps, it)
-				}
+		for _, solto := range soltos {
+			if solto.caminho != "" && caminhoContidoOuIncerto(pai.caminho, solto.caminho, false) {
+				pai.deps = append(pai.deps, solto)
 			}
+		}
+	}
+	// Propaga antes de montar removerWT para que worktrees já bloqueados por pane ou filho não
+	// sejam ignorados durante a inspeção de descendentes.
+	propagar(itens)
+	// Conjunto de worktrees já planejados como Remover (ignorados apenas durante a inspeção de
+	// plano dos pais/pastas, pois serão removidos antes via deps).
+	removerWT := map[string]bool{}
+	for _, wt := range worktrees {
+		if wt.Estado == Remover && wt.caminho != "" {
+			if rp, err := resolver(wt.caminho); err == nil {
+				removerWT[rp] = true
+			}
+		}
+	}
+	// Inspeciona descendentes Git e erros de acesso já no plano para cada worktree em Remover
+	// (cobre worktree filho ignorado por .gitignore ou diretório sem permissão dentro do pai).
+	for _, wt := range worktrees {
+		if wt.Estado != Remover || wt.caminho == "" {
+			continue
+		}
+		if motivo := l.inspecionarDescendentesGit(ctx, wt.caminho, rec, removerWT, true); motivo != "" {
+			wt.Estado, wt.Motivo = Preservado, motivo
+			if rp, err := resolver(wt.caminho); err == nil {
+				delete(removerWT, rp)
+			}
+		}
+	}
+
+	tmp := l.itemPasta(ctx, "pasta_tmp", l.Raizes.Tmp, l.Raizes.PastaTmp(u), rec.Tmp, u, rec, removerWT)
+	tmp.deps = append([]*Item(nil), panes...)
+	pastaTmp := l.Raizes.PastaTmp(u)
+	for _, it := range worktrees {
+		if it.caminho != "" && caminhoContidoOuIncerto(pastaTmp, it.caminho, true) {
+			tmp.deps = append(tmp.deps, it)
+		}
+	}
+	for _, it := range soltos {
+		if it.caminho != "" && caminhoContidoOuIncerto(pastaTmp, it.caminho, true) {
+			tmp.deps = append(tmp.deps, it)
 		}
 	}
 	itens = append(itens, tmp)
@@ -316,7 +363,7 @@ func (l *Limpador) planejar(ctx context.Context, u refs.US, rec *Recursos, mrs m
 		i.deps = append(i.deps, panes...)
 		itens = append(itens, i)
 	}
-	trabalho := l.itemPasta("pasta_trabalho", l.Raizes.Trabalho, l.Raizes.PastaTrabalho(u), rec.Trabalho, u, rec)
+	trabalho := l.itemPasta(ctx, "pasta_trabalho", l.Raizes.Trabalho, l.Raizes.PastaTrabalho(u), rec.Trabalho, u, rec, removerWT)
 	if len(rec.Repos) == 0 && !forcar && trabalho.Estado == Remover {
 		// Sem repo registrado não há como saber se sobrou worktree ou branch da US: o
 		// recursos.json e os relatórios ficam.
@@ -328,6 +375,63 @@ func (l *Limpador) planejar(ctx context.Context, u refs.US, rec *Recursos, mrs m
 	itens = append(itens, trabalho)
 	propagar(itens)
 	return itens
+}
+
+// ordenarReposFilhosAntes preserva a ordem original de repos, garantindo apenas que qualquer
+// worktree estritamente contido dentro de outro apareça antes do pai no plano e na execução.
+func ordenarReposFilhosAntes(repos []Repo) []Repo {
+	out := append([]Repo(nil), repos...)
+	for mudou := true; mudou; {
+		mudou = false
+		for i := 0; i < len(out); i++ {
+			for j := i + 1; j < len(out); j++ {
+				if estritamenteDentro(out[i].Worktree, out[j].Worktree) {
+					filho := out[j]
+					copy(out[i+1:j+1], out[i:j])
+					out[i] = filho
+					mudou = true
+					break
+				}
+			}
+			if mudou {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func estritamenteDentro(base, alvo string) bool {
+	if dentro(filepath.Clean(base), filepath.Clean(alvo)) {
+		return true
+	}
+	br, errB := resolver(base)
+	ar, errA := resolver(alvo)
+	return errB == nil && errA == nil && dentro(br, ar)
+}
+
+// caminhoContidoOuIncerto diz se alvo está dentro de base (ou igual a base quando incluirIgual).
+// Nunca descarta dependência por erro de resolução (ex.: permission denied em subpasta 000):
+// compara tanto o caminho resolvido quanto o caminho limpo, e falha fechado quando há erro
+// diferente de os.ErrNotExist ao resolver.
+func caminhoContidoOuIncerto(base, alvo string, incluirIgual bool) bool {
+	baseLimpa := filepath.Clean(base)
+	alvoLimpo := filepath.Clean(alvo)
+	if (incluirIgual && alvoLimpo == baseLimpa) || dentro(baseLimpa, alvoLimpo) {
+		return true
+	}
+	br, errB := resolver(base)
+	ar, errA := resolver(alvo)
+	if errB != nil && !errors.Is(errB, os.ErrNotExist) {
+		return true
+	}
+	if errA != nil && !errors.Is(errA, os.ErrNotExist) {
+		return true
+	}
+	if br != "" && ar != "" && ((incluirIgual && ar == br) || dentro(br, ar)) {
+		return true
+	}
+	return false
 }
 
 // propagar marca como Preservado, já no plano, o item que depende de outro preservado: o
@@ -416,14 +520,18 @@ func (l *Limpador) executar(ctx context.Context, itens []*Item, guarda func(cont
 }
 
 // itemPasta planeja a remoção de uma pasta derivada da raiz. declarado é o que o recursos.json
-// diz; diferente do derivado, a pasta é preservada.
-func (l *Limpador) itemPasta(tipo, raiz, caminho, declarado string, u refs.US, rec *Recursos) *Item {
+// diz; diferente do derivado, a pasta é preservada. Também inspeciona descendentes Git e erros
+// de acesso já no plano (paridade com --dry-run) e revalida no exec.
+func (l *Limpador) itemPasta(ctx context.Context, tipo, raiz, caminho, declarado string, u refs.US, rec *Recursos, removerWT map[string]bool) *Item {
 	it := &Item{Tipo: tipo, Alvo: caminho}
 	if declarado != "" && filepath.Clean(declarado) != caminho {
 		it.Estado, it.Motivo = Preservado, fmt.Sprintf("o recursos.json declara %s, fora do caminho derivado da raiz", declarado)
 		return it
 	}
 	existe, motivo := pastaSegura(raiz, caminho, u)
+	if motivo == "" && existe {
+		motivo = l.inspecionarDescendentesGit(ctx, caminho, rec, removerWT, false)
+	}
 	switch {
 	case motivo != "":
 		it.Estado, it.Motivo = Preservado, motivo
@@ -436,7 +544,7 @@ func (l *Limpador) itemPasta(tipo, raiz, caminho, declarado string, u refs.US, r
 			if _, motivo := pastaSegura(raiz, caminho, u); motivo != "" {
 				return preservar(motivo)
 			}
-			if motivo := l.worktreeDentroDe(ctx, caminho, rec); motivo != "" {
+			if motivo := l.inspecionarDescendentesGit(ctx, caminho, rec, nil, false); motivo != "" {
 				return preservar(motivo)
 			}
 			return removerArvore(caminho)

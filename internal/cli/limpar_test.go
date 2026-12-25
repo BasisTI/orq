@@ -166,3 +166,36 @@ func TestRecursosGravarWorktreeRevisao(t *testing.T) {
 		t.Fatalf("texto = %s", txt)
 	}
 }
+
+// R90-21: a CLI recusa segmento ".." e symlinks no caminho bruto antes de normalizar.
+func TestRecursosGravarRecusaTraversalESymlinkBruto(t *testing.T) {
+	env := ambiente(t)
+	env["ORQ_TRABALHO_DIR"] = filepath.Join(t.TempDir(), "trabalho")
+	env["ORQ_TMP_DIR"] = filepath.Join(t.TempDir(), "tmp")
+	env["HOME"] = t.TempDir()
+	ok(t, env, "coord", "registrar", "c", "--projeto", "orq")
+	ok(t, env, "onda", "criar", "o", "--nome", "teste", "--us", "13", "--ate", "merge")
+
+	base := t.TempDir()
+	repo := filepath.Join(base, "repo")
+	dest := filepath.Join(base, "dest", "sub")
+	link := filepath.Join(base, "link")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dest, link); err != nil {
+		t.Fatal(err)
+	}
+	if r := rodar(t, env, "recursos", "gravar", "13", "--repo", repo, "--worktree-revisao", link+"/../wt"); r.code != 2 {
+		t.Fatalf("--worktree-revisao com .. deveria falhar com exit 2: %d %s", r.code, r.err)
+	}
+	if r := rodar(t, env, "recursos", "gravar", "13", "--repo", repo, "--worktree", link+"/../wt", "--branch", "TG-13"); r.code != 2 {
+		t.Fatalf("--worktree com .. deveria falhar com exit 2: %d %s", r.code, r.err)
+	}
+	if r := rodar(t, env, "recursos", "gravar", "13", "--repo", repo, "--worktree-revisao", link); r.code != 2 {
+		t.Fatalf("--worktree-revisao symlink direto deveria falhar com exit 2: %d %s", r.code, r.err)
+	}
+}

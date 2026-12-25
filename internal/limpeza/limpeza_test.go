@@ -2570,3 +2570,221 @@ func TestWorktreeDuplicadoRecusadoNaValidacao(t *testing.T) {
 		t.Fatal("recusa por duplicata removeu recursos")
 	}
 }
+
+// R90-18: worktree filho ignorado por .gitignore/info/exclude dentro de worktree pai preserva
+// o worktree pai (tanto no plano quanto na execução) e não apaga arquivos não commitados.
+func TestWorktreePaiPreservadoComFilhoIgnoradoPorGitignore(t *testing.T) {
+	c := novo(t)
+	c.mergeNaMain(false, false)
+	paiWT := filepath.Join(c.trabalho(), "revisao", "r1", "wt")
+	git(t, c.repo, "worktree", "add", "-q", "--detach", paiWT, c.tip)
+	excludePath := filepath.Join(c.repo, ".git", "info", "exclude")
+	escrever(t, excludePath, "bin/\n")
+	filhoWT := filepath.Join(paiWT, "bin", "revisao")
+	git(t, c.repo, "worktree", "add", "-q", "--detach", filhoWT, c.tip)
+	escrever(t, filepath.Join(filhoWT, "novo.txt"), "alteracao\n")
+
+	rec := &Recursos{
+		Repos: []Repo{
+			{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+			{Repo: c.repo, Worktree: paiWT, Papel: PapelRevisao},
+		},
+		Aprovados: map[string]string{c.url: c.tip},
+	}
+	if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+		t.Fatal(err)
+	}
+	c.herdr(map[string]string{})
+
+	dry := c.limpar(true)
+	execRes := c.limpar(false)
+	compararDryRunComExecucao(t, dry, execRes)
+	if execRes.Completa || !existe(filepath.Join(filhoWT, "novo.txt")) || !existe(paiWT) || !existe(c.trabalho()) {
+		t.Fatalf("worktree pai apagou filho ignorado por .gitignore: %s", estados(execRes))
+	}
+	var paiItem *Item
+	for _, it := range c.estadoDe(execRes, "worktree") {
+		if it.Alvo == paiWT {
+			paiItem = it
+		}
+	}
+	if paiItem == nil || paiItem.Estado != Preservado {
+		t.Fatalf("worktree pai deveria estar preservado: %+v", paiItem)
+	}
+}
+
+// R90-19: diretório com permissão 000 sob $TMPDIR ou pasta_trabalho falha fechado (Preservado)
+// no plano e na execução, sem descartar dependência nem executar removerArvore/chmod.
+func TestPermissaoNegadaEmPastaTmpETrabalhoPreservaArvore(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignora chmod 000")
+	}
+	t.Run("tmpdir_modo_000", func(t *testing.T) {
+		c := novo(t)
+		c.mergeNaMain(false, false)
+		restrito := filepath.Join(c.l.Raizes.PastaTmp(c.u), "restrito")
+		wt := filepath.Join(restrito, "r1", "wt")
+		git(t, c.repo, "worktree", "add", "-q", "--detach", wt, c.tip)
+		escrever(t, filepath.Join(wt, "novo.txt"), "protegido\n")
+		rec := &Recursos{
+			Repos: []Repo{
+				{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+				{Repo: c.repo, Worktree: wt, Papel: PapelRevisao},
+			},
+			Aprovados: map[string]string{c.url: c.tip},
+		}
+		if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(restrito, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(restrito, 0o755) })
+		c.herdr(map[string]string{})
+
+		dry := c.limpar(true)
+		execRes := c.limpar(false)
+		compararDryRunComExecucao(t, dry, execRes)
+		if execRes.Completa {
+			t.Fatalf("esperava preservação diante de chmod 000: %s", estados(execRes))
+		}
+		if got := c.estadoDe(execRes, "pasta_tmp"); len(got) != 1 || got[0].Estado != Preservado {
+			t.Fatalf("pasta_tmp = %+v", got)
+		}
+		if err := os.Chmod(restrito, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if !existe(filepath.Join(wt, "novo.txt")) {
+			t.Fatal("arquivo sob diretório 000 foi apagado")
+		}
+	})
+
+	t.Run("trabalho_modo_000", func(t *testing.T) {
+		c := novo(t)
+		c.mergeNaMain(false, false)
+		restrito := filepath.Join(c.trabalho(), "restrito")
+		escrever(t, filepath.Join(restrito, "segredo.txt"), "protegido\n")
+		if err := os.Chmod(restrito, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(restrito, 0o755) })
+		c.herdr(map[string]string{})
+
+		dry := c.limpar(true)
+		execRes := c.limpar(false)
+		compararDryRunComExecucao(t, dry, execRes)
+		if execRes.Completa {
+			t.Fatalf("pasta_trabalho com subpasta 000 deveria preservar: %s", estados(execRes))
+		}
+		if got := c.estadoDe(execRes, "pasta_trabalho"); len(got) != 1 || got[0].Estado != Preservado {
+			t.Fatalf("pasta_trabalho = %+v", got)
+		}
+		if err := os.Chmod(restrito, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if !existe(filepath.Join(restrito, "segredo.txt")) {
+			t.Fatal("arquivo sob pasta_trabalho 000 foi apagado")
+		}
+	})
+}
+
+// R90-20: trocar worktree por symlink para outro checkout no mesmo SHA entre plano e execução
+// é bloqueado pela reconfirmação de identidade física (TOCTOU) e preserva o checkout externo.
+func TestTrocaPorSymlinkEntrePlanoEExecPreservaCheckoutExterno(t *testing.T) {
+	c := novo(t)
+	c.mergeNaMain(false, false)
+	revWT := filepath.Join(c.trabalho(), "revisao", "r1", "wt")
+	externo := filepath.Join(c.dir, "externo", "wt")
+	movido := filepath.Join(c.dir, "movido", "wt")
+	git(t, c.repo, "worktree", "add", "-q", "--detach", revWT, c.tip)
+	git(t, c.repo, "worktree", "add", "-q", "--detach", externo, c.tip)
+	rec := &Recursos{
+		Repos: []Repo{
+			{Repo: c.repo, Worktree: c.wt, Branch: "TG-13"},
+			{Repo: c.repo, Worktree: revWT, Papel: PapelRevisao},
+		},
+		Aprovados: map[string]string{c.url: c.tip},
+	}
+	if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+		t.Fatal(err)
+	}
+	c.herdr(map[string]string{})
+	trocado := false
+	c.l.antesDoItem = func(i *Item) {
+		if i.Tipo == "worktree" && i.Alvo == revWT && !trocado {
+			trocado = true
+			if err := os.MkdirAll(filepath.Dir(movido), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			git(t, c.repo, "worktree", "move", revWT, movido)
+			if err := os.Symlink(externo, revWT); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	r := c.limpar(false)
+	if r.Completa || !existe(externo) {
+		t.Fatalf("troca por symlink apagou checkout externo: %s", estados(r))
+	}
+	var revItem *Item
+	for _, it := range c.estadoDe(r, "worktree") {
+		if it.Alvo == revWT {
+			revItem = it
+		}
+	}
+	if revItem == nil || revItem.Estado != Preservado || !strings.Contains(revItem.Motivo, "link simbólico") {
+		t.Fatalf("item de revisão = %+v", revItem)
+	}
+}
+
+// R90-22: repositório Git independente (git init) em $TMPDIR/resto já aparece preservado no
+// --dry-run (paridade exata com a execução real).
+func TestRepoIndependenteEmTmpPreservadoJaNoDryRun(t *testing.T) {
+	c := novo(t)
+	c.mergeNaMain(false, false)
+	resto := filepath.Join(c.l.Raizes.PastaTmp(c.u), "resto")
+	git(t, c.dir, "init", "-q", "-b", "main", resto)
+	c.herdr(map[string]string{})
+
+	dry := c.limpar(true)
+	execRes := c.limpar(false)
+	compararDryRunComExecucao(t, dry, execRes)
+	if execRes.Completa || !existe(resto) || !existe(c.trabalho()) {
+		t.Fatalf("repo independente em TMPDIR deveria preservar no dry-run e exec: %s", estados(execRes))
+	}
+	if got := c.estadoDe(dry, "pasta_tmp"); len(got) != 1 || got[0].Estado != Preservado || !strings.Contains(got[0].Motivo, "checkout git ativo") {
+		t.Fatalf("dry pasta_tmp = %+v", got)
+	}
+}
+
+// R90-23: branch descendente (TG-13-rev/teste) não é confundida com a ref exata TG-13-rev.
+func TestPrefixoDeBranchNaoConfundeComRefExata(t *testing.T) {
+	c := novo(t)
+	c.mergeNaMain(false, false)
+	git(t, c.repo, "branch", "TG-13-rev/teste", c.tip)
+	git(t, c.repo, "worktree", "remove", c.wt)
+	git(t, c.repo, "branch", "-D", "TG-13")
+	git(t, c.repo, "push", "-q", "origin", "--delete", "TG-13")
+	revWT := filepath.Join(c.trabalho(), "revisao", "r1", "wt")
+	rec := &Recursos{
+		Repos:     []Repo{{Repo: c.repo, Worktree: revWT, Branch: "TG-13-rev", Papel: PapelRevisao}},
+		Aprovados: map[string]string{c.url: c.tip},
+	}
+	if _, err := rec.Gravar(c.l.Raizes, c.u); err != nil {
+		t.Fatal(err)
+	}
+	c.herdr(map[string]string{})
+
+	dry := c.limpar(true)
+	execRes := c.limpar(false)
+	compararDryRunComExecucao(t, dry, execRes)
+	if !execRes.Completa || existe(c.trabalho()) {
+		t.Fatalf("esperava branch_local ausente e pasta removida: %s", estados(execRes))
+	}
+	if got := c.estadoDe(execRes, "branch_local"); len(got) != 1 || got[0].Estado != Ausente {
+		t.Fatalf("branch_local = %+v", got)
+	}
+	if err := execCommandGit(c.repo, "rev-parse", "--verify", "-q", "refs/heads/TG-13-rev/teste"); err != nil {
+		t.Fatalf("branch TG-13-rev/teste deveria continuar intacta: %v", err)
+	}
+}

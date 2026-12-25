@@ -220,11 +220,23 @@ o TMPDIR do worker (--env no herdr tab create) e os rótulos Docker (orq.us e or
 				return usoErr("--repo, --worktree e --branch vão juntos")
 			}
 			if repo != "" {
-				wtPath, papel := worktree, ""
+				wtRaw, papel := worktree, ""
 				if worktreeRevisao != "" {
-					wtPath, papel = worktreeRevisao, limpeza.PapelRevisao
+					wtRaw, papel = worktreeRevisao, limpeza.PapelRevisao
 				}
-				r := limpeza.Repo{Repo: filepath.Clean(repo), Worktree: filepath.Clean(wtPath), Branch: branch, Remoto: remoto, Papel: papel}
+				if limpeza.ContemPontoPonto(repo) {
+					return usoErr("--repo %q não pode conter '..'", repo)
+				}
+				if limpeza.ContemPontoPonto(wtRaw) {
+					return usoErr("caminho do worktree %q não pode conter '..'", wtRaw)
+				}
+				if st, err := os.Lstat(wtRaw); err == nil && st.Mode()&os.ModeSymlink != 0 {
+					return usoErr("caminho do worktree %q é um link simbólico", wtRaw)
+				}
+				if limpeza.TemSymlinkProprio(repo, wtRaw) {
+					return usoErr("caminho do worktree %q contém link simbólico", wtRaw)
+				}
+				r := limpeza.Repo{Repo: filepath.Clean(repo), Worktree: filepath.Clean(wtRaw), Branch: branch, Remoto: remoto, Papel: papel}
 				trocou := false
 				novos := make([]limpeza.Repo, 0, len(rec.Repos)+1)
 				for _, existente := range rec.Repos {

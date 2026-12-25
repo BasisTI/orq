@@ -130,7 +130,7 @@ func (r *Recursos) Validar(u refs.US) error {
 			return fmt.Errorf("repos[%d].papel %q inválido (use vazio ou %q)", i, p.Papel, PapelRevisao)
 		}
 		for nome, v := range map[string]string{"repo": p.Repo, "worktree": p.Worktree} {
-			if !filepath.IsAbs(v) || strings.ContainsFunc(v, output.UnsafeRune) || contemPontoPonto(v) {
+			if !filepath.IsAbs(v) || strings.ContainsFunc(v, output.UnsafeRune) || ContemPontoPonto(v) {
 				return fmt.Errorf("repos[%d].%s %q não é um caminho absoluto", i, nome, v)
 			}
 		}
@@ -245,9 +245,9 @@ func erroLimpeza(code, cause, recovery string, exit int) error {
 	return &output.Error{Code: code, Cause: cause, Recovery: recovery, Exit: exit}
 }
 
-// contemPontoPonto diz se o caminho bruto traz o segmento ".." (antes de filepath.Clean), que
+// ContemPontoPonto diz se o caminho bruto traz o segmento ".." (antes de filepath.Clean), que
 // pode divergir semanticamente quando há link simbólico antes dele.
-func contemPontoPonto(p string) bool {
+func ContemPontoPonto(p string) bool {
 	for _, parte := range strings.Split(filepath.ToSlash(p), "/") {
 		if parte == ".." {
 			return true
