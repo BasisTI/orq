@@ -550,13 +550,12 @@ type evidenciaRodadaCumprida struct {
 	RodadaAprovacao  int
 }
 
-func instantePosterior(evTS, respTS string) bool {
-	evT, err1 := time.Parse(time.RFC3339Nano, strings.TrimSpace(evTS))
-	respT, err2 := time.Parse(time.RFC3339Nano, strings.TrimSpace(respTS))
-	if err1 != nil || err2 != nil {
-		return false
+func parseInstanteLote(ts string) (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(ts))
+	if err != nil {
+		return time.Time{}, false
 	}
-	return evT.After(respT)
+	return t.UTC(), true
 }
 
 // autorizacaoHistoricaRodada reconhece exclusivamente a opção histórica sem ação canônica
@@ -677,7 +676,77 @@ func (s *Store) verificarEvidenciaRodadaCumprida(ctx context.Context, tx *tx, al
 		}
 	}
 
-	// Aprovação vigente dessa PR em rodada >= N, após a resposta.
+	respT, okResp := parseInstanteLote(respondidaEm)
+	if !okResp {
+		return evidenciaRodadaCumprida{}, false, nil
+	}
+	agoraT := s.Now().UTC().Truncate(time.Second)
+	if respT.After(agoraT) {
+		return evidenciaRodadaCumprida{}, false, nil
+	}
+
+	// Revisão concluída (aprovada ou devolvida) exatamente na rodada N, após a resposta e não no futuro.
+	var revResultado, revRegistradaEm string
+	errRev := tx.QueryRowContext(ctx, `SELECT resultado, registrada_em
+		FROM revisao_rodada
+		WHERE projeto = ? AND ref = ? AND onda_id = ? AND ciclo = ? AND rodada = ?
+		  AND resultado IN ('aprovada', 'devolvida')`,
+		alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, rodadaAlvo).Scan(&revResultado, &revRegistradaEm)
+	if semLinha(errRev) {
+		return evidenciaRodadaCumprida{}, false, nil
+	}
+	if errRev != nil {
+		return evidenciaRodadaCumprida{}, false, errRev
+	}
+	revT, okRev := parseInstanteLote(revRegistradaEm)
+	if !okRev || !revT.After(respT) || revT.After(agoraT) {
+		return evidenciaRodadaCumprida{}, false, nil
+	}
+
+	// Despacho de implementação exatamente na rodada N com cronologia coerente:
+	// resposta < despacho <= revisão <= agora, e (quando houver origem_em) resposta < origem <= observação <= agora.
+	rowsDesp, err := tx.QueryContext(ctx, `SELECT origem_em, observado_em
+		FROM telemetria_evento
+		WHERE projeto = ? AND ref = ? AND onda_id = ? AND ciclo = ? AND rodada = ?
+		  AND tipo = 'despacho' AND papel = 'implementacao'`,
+		alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, rodadaAlvo)
+	if err != nil {
+		return evidenciaRodadaCumprida{}, false, err
+	}
+	temDespacho := false
+	for rowsDesp.Next() {
+		var origemEm sql.NullString
+		var obsEm string
+		if err := rowsDesp.Scan(&origemEm, &obsEm); err != nil {
+			rowsDesp.Close()
+			return evidenciaRodadaCumprida{}, false, err
+		}
+		obsT, okObs := parseInstanteLote(obsEm)
+		if !okObs || !obsT.After(respT) || obsT.After(agoraT) {
+			continue
+		}
+		despT := obsT
+		if origemEm.Valid && strings.TrimSpace(origemEm.String) != "" {
+			origT, okOrig := parseInstanteLote(origemEm.String)
+			if !okOrig || !origT.After(respT) || origT.After(obsT) || origT.After(agoraT) {
+				continue
+			}
+			despT = origT
+		}
+		if !despT.After(revT) {
+			temDespacho = true
+			break
+		}
+	}
+	rowsDesp.Close()
+	if err := rowsDesp.Err(); err != nil {
+		return evidenciaRodadaCumprida{}, false, err
+	}
+	if !temDespacho {
+		return evidenciaRodadaCumprida{}, false, nil
+	}
+
+	// Aprovação vigente dessa PR em rodada >= N, coerente com a resposta, a revisão de N e não no futuro.
 	rowsAp, err := tx.QueryContext(ctx, `SELECT pr_url, rodada, aprovada_em
 		FROM revisao_pr_aprovacao
 		WHERE projeto = ? AND ref = ? AND onda_id = ? AND ciclo = ?`,
@@ -695,7 +764,8 @@ func (s *Store) verificarEvidenciaRodadaCumprida(ctx context.Context, tx *tx, al
 			return evidenciaRodadaCumprida{}, false, err
 		}
 		rowNorm, errNorm := normalizarPRURL(prRow)
-		if errNorm == nil && rowNorm == prNorm && rod >= rodadaAlvo && instantePosterior(apEm, respondidaEm) {
+		apT, okAp := parseInstanteLote(apEm)
+		if errNorm == nil && rowNorm == prNorm && rod >= rodadaAlvo && okAp && apT.After(respT) && !apT.Before(revT) && !apT.After(agoraT) {
 			aprovada = true
 			rodadaAprov = rod
 		}
@@ -705,57 +775,6 @@ func (s *Store) verificarEvidenciaRodadaCumprida(ctx context.Context, tx *tx, al
 		return evidenciaRodadaCumprida{}, false, err
 	}
 	if !aprovada {
-		return evidenciaRodadaCumprida{}, false, nil
-	}
-
-	// Despacho de implementação exatamente na rodada N, após a resposta.
-	rowsDesp, err := tx.QueryContext(ctx, `SELECT origem_em, observado_em
-		FROM telemetria_evento
-		WHERE projeto = ? AND ref = ? AND onda_id = ? AND ciclo = ? AND rodada = ?
-		  AND tipo = 'despacho' AND papel = 'implementacao'`,
-		alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, rodadaAlvo)
-	if err != nil {
-		return evidenciaRodadaCumprida{}, false, err
-	}
-	temDespacho := false
-	for rowsDesp.Next() {
-		var origemEm sql.NullString
-		var obsEm string
-		if err := rowsDesp.Scan(&origemEm, &obsEm); err != nil {
-			rowsDesp.Close()
-			return evidenciaRodadaCumprida{}, false, err
-		}
-		ts := obsEm
-		if origemEm.Valid && strings.TrimSpace(origemEm.String) != "" {
-			ts = origemEm.String
-		}
-		if instantePosterior(ts, respondidaEm) {
-			temDespacho = true
-			break
-		}
-	}
-	rowsDesp.Close()
-	if err := rowsDesp.Err(); err != nil {
-		return evidenciaRodadaCumprida{}, false, err
-	}
-	if !temDespacho {
-		return evidenciaRodadaCumprida{}, false, nil
-	}
-
-	// Revisão concluída (aprovada ou devolvida) exatamente na rodada N, após a resposta.
-	var revResultado, revRegistradaEm string
-	errRev := tx.QueryRowContext(ctx, `SELECT resultado, registrada_em
-		FROM revisao_rodada
-		WHERE projeto = ? AND ref = ? AND onda_id = ? AND ciclo = ? AND rodada = ?
-		  AND resultado IN ('aprovada', 'devolvida')`,
-		alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, rodadaAlvo).Scan(&revResultado, &revRegistradaEm)
-	if semLinha(errRev) {
-		return evidenciaRodadaCumprida{}, false, nil
-	}
-	if errRev != nil {
-		return evidenciaRodadaCumprida{}, false, errRev
-	}
-	if !instantePosterior(revRegistradaEm, respondidaEm) {
 		return evidenciaRodadaCumprida{}, false, nil
 	}
 

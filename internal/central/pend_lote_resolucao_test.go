@@ -180,7 +180,7 @@ func TestLoteHistoricoResolucaoFormatosReais(t *testing.T) {
 	if nDesp != 0 || nRet != 0 || nTrans != 0 {
 		t.Fatalf("resolver não pode criar despacho/retomada/transição: desp=%d ret=%d trans=%d", nDesp, nRet, nTrans)
 	}
-	// Evento pend.resolver gravado com motivo mínimo.
+	// Evento pend.resolver gravado apenas com identificador e motivo controlado (sem duplicar resposta do pai nem texto livre).
 	var detJSON string
 	if err := c147.st.db.QueryRowContext(c147.ctx, `SELECT detalhe FROM evento WHERE projeto='orq' AND ref=147 AND tipo='pend.resolver' ORDER BY id DESC LIMIT 1`).Scan(&detJSON); err != nil {
 		t.Fatalf("evento pend.resolver ausente: %v", err)
@@ -191,6 +191,9 @@ func TestLoteHistoricoResolucaoFormatosReais(t *testing.T) {
 	}
 	if det["encerramento_admin_motivo"] == nil || !strings.Contains(fmt.Sprint(det["encerramento_admin_motivo"]), "r8: R8 aprovada") {
 		t.Fatalf("evento pend.resolver sem motivo administrativo esperado: %s", detJSON)
+	}
+	if _, temResp := det["resposta"]; temResp || strings.Contains(detJSON, "nota-pai-original") || strings.Contains(detJSON, "texto-ignorado-na-baixa") {
+		t.Fatalf("evento administrativo não pode copiar texto livre do pai nem --resposta: %s", detJSON)
 	}
 
 	// Formato real 2: estilo TG-148#P1 (lote R5, r6, "Autorizar somente a R6", R6 devolvida, aprovação vigente R9, PR #88).
@@ -204,6 +207,34 @@ func TestLoteHistoricoResolucaoFormatosReais(t *testing.T) {
 	}
 	if res148.Resposta != nil {
 		t.Fatalf("resposta do pai nula deveria permanecer nula, veio %q", *res148.Resposta)
+	}
+
+	// Precisão em segundos: despacho, revisão, aprovação e baixa no mesmo segundo (estritamente após a resposta).
+	cMesmoSeg := prepararLoteHistorico(t, 149, "https://github.com/BasisTI/orq/pull/89", 7, 8, "aprovada", 8)
+	mesmoSeg := cMesmoSeg.tResp.Add(1 * time.Second).UTC().Format(time.RFC3339)
+	cMesmoSeg.st.Now = func() time.Time { return cMesmoSeg.tResp.Add(1 * time.Second) }
+	if _, err := cMesmoSeg.st.db.ExecContext(cMesmoSeg.ctx, `UPDATE telemetria_evento SET origem_em = $1, observado_em = $1 WHERE projeto='orq' AND ref=149`, mesmoSeg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cMesmoSeg.st.db.ExecContext(cMesmoSeg.ctx, `UPDATE revisao_rodada SET registrada_em = $1 WHERE projeto='orq' AND ref=149`, mesmoSeg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cMesmoSeg.st.db.ExecContext(cMesmoSeg.ctx, `UPDATE revisao_pr_aprovacao SET aprovada_em = $1 WHERE projeto='orq' AND ref=149`, mesmoSeg); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := cMesmoSeg.st.ResolverPendencia(cMesmoSeg.ctx, &cMesmoSeg.coord, cMesmoSeg.pend, ""); err != nil || res.Aberta {
+		t.Fatalf("mesmo segundo coerente após resposta deveria passar, veio err=%v aberta=%v", err, res.Aberta)
+	}
+
+	// Telemetria observada com atraso coerente (resp < origem <= revisão < observação <= baixa).
+	cAtraso := prepararLoteHistorico(t, 150, "https://github.com/BasisTI/orq/pull/90", 7, 8, "aprovada", 8)
+	origAntesRev := cAtraso.tResp.Add(5 * time.Minute).UTC().Format(time.RFC3339)
+	obsDepoisRev := cAtraso.tResp.Add(25 * time.Minute).UTC().Format(time.RFC3339)
+	if _, err := cAtraso.st.db.ExecContext(cAtraso.ctx, `UPDATE telemetria_evento SET origem_em = $1, observado_em = $2 WHERE projeto='orq' AND ref=150`, origAntesRev, obsDepoisRev); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := cAtraso.st.ResolverPendencia(cAtraso.ctx, &cAtraso.coord, cAtraso.pend, ""); err != nil || res.Aberta {
+		t.Fatalf("telemetria observada com atraso e origem coerente deveria passar, veio err=%v aberta=%v", err, res.Aberta)
 	}
 }
 
@@ -474,6 +505,67 @@ func TestLoteHistoricoEvidenciaCumulativaControlesNegativos(t *testing.T) {
 			nome: "PR vinculada diferente da PR do lote",
 			mutar: func(t *testing.T, c cenarioLoteHistorico) {
 				if _, err := c.st.db.ExecContext(c.ctx, `UPDATE mr SET url = 'https://github.com/BasisTI/orq/pull/999' WHERE projeto='orq' AND ref=$1`, c.us.Ref); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantCode: "lote_autorizacao_sem_evidencia",
+		},
+		{
+			nome: "despacho com origem no futuro",
+			mutar: func(t *testing.T, c cenarioLoteHistorico) {
+				futuro := c.tResp.Add(24 * time.Hour).UTC().Format(time.RFC3339)
+				if _, err := c.st.db.ExecContext(c.ctx, `UPDATE telemetria_evento SET origem_em = $1 WHERE projeto='orq' AND ref=$2`, futuro, c.us.Ref); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantCode: "lote_autorizacao_sem_evidencia",
+		},
+		{
+			nome: "despacho invertido posterior a revisao",
+			mutar: func(t *testing.T, c cenarioLoteHistorico) {
+				depoisRev := c.tResp.Add(20 * time.Minute).UTC().Format(time.RFC3339)
+				if _, err := c.st.db.ExecContext(c.ctx, `UPDATE telemetria_evento SET origem_em = $1, observado_em = $1 WHERE projeto='orq' AND ref=$2`, depoisRev, c.us.Ref); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantCode: "lote_autorizacao_sem_evidencia",
+		},
+		{
+			nome: "despacho com origem posterior a observacao",
+			mutar: func(t *testing.T, c cenarioLoteHistorico) {
+				orig := c.tResp.Add(10 * time.Minute).UTC().Format(time.RFC3339)
+				obs := c.tResp.Add(5 * time.Minute).UTC().Format(time.RFC3339)
+				if _, err := c.st.db.ExecContext(c.ctx, `UPDATE telemetria_evento SET origem_em = $1, observado_em = $2 WHERE projeto='orq' AND ref=$3`, orig, obs, c.us.Ref); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantCode: "lote_autorizacao_sem_evidencia",
+		},
+		{
+			nome: "revisao no futuro na hora da baixa",
+			mutar: func(t *testing.T, c cenarioLoteHistorico) {
+				futuro := c.tResp.Add(2 * time.Hour).UTC().Format(time.RFC3339)
+				if _, err := c.st.db.ExecContext(c.ctx, `UPDATE revisao_rodada SET registrada_em = $1 WHERE projeto='orq' AND ref=$2`, futuro, c.us.Ref); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantCode: "lote_autorizacao_sem_evidencia",
+		},
+		{
+			nome: "aprovacao anterior a revisao de N",
+			mutar: func(t *testing.T, c cenarioLoteHistorico) {
+				antesRev := c.tResp.Add(10 * time.Minute).UTC().Format(time.RFC3339)
+				if _, err := c.st.db.ExecContext(c.ctx, `UPDATE revisao_pr_aprovacao SET aprovada_em = $1 WHERE projeto='orq' AND ref=$2`, antesRev, c.us.Ref); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantCode: "lote_autorizacao_sem_evidencia",
+		},
+		{
+			nome: "aprovacao no futuro na hora da baixa",
+			mutar: func(t *testing.T, c cenarioLoteHistorico) {
+				futuro := c.tResp.Add(2 * time.Hour).UTC().Format(time.RFC3339)
+				if _, err := c.st.db.ExecContext(c.ctx, `UPDATE revisao_pr_aprovacao SET aprovada_em = $1 WHERE projeto='orq' AND ref=$2`, futuro, c.us.Ref); err != nil {
 					t.Fatal(err)
 				}
 			},

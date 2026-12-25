@@ -240,7 +240,7 @@ func (s *Store) ResolverPendencia(ctx context.Context, coord *Coordenador, p ref
 				return err
 			}
 			return s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "pend.resolver",
-				detalhe: map[string]any{"id": id, "resposta": atual, "encerramento_admin_motivo": motivoAdmin}})
+				detalhe: map[string]any{"id": id, "encerramento_admin_motivo": motivoAdmin}})
 		}
 		if resposta == "" {
 			resposta = respostaRegistrada(atual, opcao, opcoesJSON)
