@@ -136,8 +136,10 @@ func (s *Store) ResolverPendencia(ctx context.Context, coord *Coordenador, p ref
 		var aberta, ehLote bool
 		var resolvida, atual, opcoesJSON *string
 		var opcao *int
-		err = tx.QueryRowContext(ctx, `SELECT aberta, eh_lote, resolvida_em, resposta, resposta_opcao, opcoes FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`, alvo.Projeto, alvo.Ref, p.Numero).
-			Scan(&aberta, &ehLote, &resolvida, &atual, &opcao, &opcoesJSON)
+		var lotePRURL sql.NullString
+		var loteCiclo, loteRodada sql.NullInt64
+		err = tx.QueryRowContext(ctx, `SELECT aberta, eh_lote, resolvida_em, resposta, resposta_opcao, opcoes, lote_pr_url, lote_ciclo, lote_rodada FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`, alvo.Projeto, alvo.Ref, p.Numero).
+			Scan(&aberta, &ehLote, &resolvida, &atual, &opcao, &opcoesJSON, &lotePRURL, &loteCiclo, &loteRodada)
 		if semLinha(err) {
 			return naoEncontrado(fmt.Sprintf("%s não existe em %s", id, alvo.Chave()), "veja as pendências com orq pend list")
 		}
@@ -151,45 +153,74 @@ func (s *Store) ResolverPendencia(ctx context.Context, coord *Coordenador, p ref
 			}
 			return conflito("pendencia_resolvida", id+" já foi resolvida"+quando, "")
 		}
+		var baixasAdmin []evidenciaRodadaCumprida
 		if ehLote {
-			// B3: recusa fechamento global do lote enquanto houver item sem resposta, divergência
-			// pós-consumo, veto/adiamento ou episódio de classe ainda aberto vinculado ao lote.
+			// B3 + TG-164: avalia todos os itens do lote antes de decidir, separando pendência,
+			// veto/adiamento real, escolha inconclusiva e autorização histórica já cumprida.
 			rowsIt, errIt := tx.QueryContext(ctx, `SELECT item_codigo, opcoes, resposta_opcao, resposta_texto, respondida_em, divergencia_pos_consumo
-				FROM pendencia_item WHERE projeto = ? AND ref = ? AND pendencia_numero = ?`,
+				FROM pendencia_item WHERE projeto = ? AND ref = ? AND pendencia_numero = ? ORDER BY ordem, id`,
 				alvo.Projeto, alvo.Ref, p.Numero)
 			if errIt != nil {
 				return errIt
 			}
-			var pendentes, vetados int
+			type itemLido struct {
+				cod    string
+				opJSON string
+				opResp sql.NullInt64
+				txt    sql.NullString
+				respEm sql.NullString
+				div    bool
+			}
+			var itens []itemLido
 			for rowsIt.Next() {
-				var cod, opJSON string
-				var opResp sql.NullInt64
-				var txtResp, respEm sql.NullString
-				var div bool
-				if errS := rowsIt.Scan(&cod, &opJSON, &opResp, &txtResp, &respEm, &div); errS != nil {
+				var it itemLido
+				if errS := rowsIt.Scan(&it.cod, &it.opJSON, &it.opResp, &it.txt, &it.respEm, &it.div); errS != nil {
 					rowsIt.Close()
 					return errS
 				}
-				if !respEm.Valid || div {
-					pendentes++
-					continue
-				}
-				veta, _ := efeitoVetoDaEscolha(txtResp, opResp, sql.NullString{String: opJSON, Valid: true})
-				o, ehOp, existe, _ := escolhaHumana(txtResp, opResp, sql.NullString{String: opJSON, Valid: true})
-				adiado := ehOp && existe && classificarOpcao(o, "").Efeito == EfeitoNenhum
-				if veta || adiado {
-					vetados++
-				}
+				itens = append(itens, it)
 			}
 			rowsIt.Close()
 			if errS := rowsIt.Err(); errS != nil {
 				return errS
+			}
+			loteRod := 0
+			if loteRodada.Valid {
+				loteRod = int(loteRodada.Int64)
+			}
+			var pendentes, vetados, inconclusivos, semEvidencia int
+			for _, it := range itens {
+				cls, rodadaAlvo := classificarItemParaResolucao(it.cod, it.opJSON, it.opResp, it.txt, it.respEm, it.div, loteRod)
+				switch cls {
+				case itemResolucaoPendente:
+					pendentes++
+				case itemResolucaoVetadoOuAdiado:
+					vetados++
+				case itemResolucaoInconclusivo:
+					inconclusivos++
+				case itemResolucaoAutorizacaoHistorica:
+					ev, okEv, errEv := s.verificarEvidenciaRodadaCumprida(ctx, tx, alvo, lotePRURL, loteCiclo, rodadaAlvo, it.respEm.String)
+					if errEv != nil {
+						return errEv
+					}
+					if !okEv {
+						semEvidencia++
+					} else {
+						baixasAdmin = append(baixasAdmin, ev)
+					}
+				}
 			}
 			if pendentes > 0 {
 				return conflito("lote_incompleto", fmt.Sprintf("%s é um lote consolidado com %d item(ns) sem resposta ou em divergência pós-consumo", id, pendentes), "responda todos os itens pendentes com orq pend responder --item antes de resolver")
 			}
 			if vetados > 0 {
 				return conflito("lote_vetado_ou_adiado", fmt.Sprintf("%s possui %d item(ns) com veto ou adiamento e não pode ser encerrado globalmente como concluído", id, vetados), "trate ou reavalie os itens vetados/adiados antes de encerrar")
+			}
+			if inconclusivos > 0 {
+				return conflito("lote_escolha_inconclusiva", fmt.Sprintf("%s possui %d item(ns) com escolha inconclusiva ou inconsistente e não pode ser encerrado", id, inconclusivos), "verifique as opções e respostas do lote antes de encerrar")
+			}
+			if semEvidencia > 0 {
+				return conflito("lote_autorizacao_sem_evidencia", fmt.Sprintf("%s possui %d item(ns) com autorização histórica de rodada sem evidência completa de conclusão no contexto", id, semEvidencia), "confirme que a US está done no mesmo ciclo, com PR única vinculada, despacho de implementação, revisão concluída na rodada e aprovação vigente após a resposta")
 			}
 			var epAbertos int
 			if errEp := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM revisao_classe_decisao
@@ -200,6 +231,16 @@ func (s *Store) ResolverPendencia(ctx context.Context, coord *Coordenador, p ref
 			if epAbertos > 0 {
 				return conflito("episodios_lote_abertos", fmt.Sprintf("%s ainda possui %d episódio(s) de classe em aberto vinculados ao lote", id, epAbertos), "resolva cada episódio vinculado com orq us classe-decisao --item antes de encerrar o lote")
 			}
+		}
+		if len(baixasAdmin) > 0 {
+			motivoAdmin := formatarMotivoBaixaHistorica(baixasAdmin)
+			// Baixa administrativa: fecha a pendência sem alterar nenhuma coluna de resposta (inclusive do pai).
+			if _, err := tx.ExecContext(ctx, `UPDATE pendencia SET aberta = FALSE, resolvida_em = ?, encerramento_admin_motivo = ? WHERE projeto = ? AND ref = ? AND numero = ?`,
+				s.agora(), motivoAdmin, alvo.Projeto, alvo.Ref, p.Numero); err != nil {
+				return err
+			}
+			return s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "pend.resolver",
+				detalhe: map[string]any{"id": id, "encerramento_admin_motivo": motivoAdmin}})
 		}
 		if resposta == "" {
 			resposta = respostaRegistrada(atual, opcao, opcoesJSON)

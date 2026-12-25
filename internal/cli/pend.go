@@ -70,7 +70,12 @@ Sem spec registrada é erro de uso; com a forja fora do ar, erro na hora.`,
 	resolver := &cobra.Command{
 		Use:   "resolver <ref>#P<n>",
 		Short: "Resolve a pendência; sem --resposta, vale a que a pessoa registrou",
-		Args:  cobra.ExactArgs(1),
+		Long: `Resolve a pendência sem despachar nem conceder novas autorizações. Para lotes históricos respondidos sem
+ação canônica ("Autorizar somente a R<N>", código r<N>, com N = rodada do lote + 1), permite baixa
+administrativa auditável apenas quando há evidência cumulativa no mesmo contexto (US done no ciclo atual,
+PR única vinculada, despacho de implementação e revisão concluída em R<N> e aprovação vigente em R<N> ou
+posterior, tudo após a resposta), preservando integralmente as respostas e o histórico.`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			p, err := refs.ParsePend(args[0])
@@ -490,6 +495,9 @@ func textoPendVer(w io.Writer, v PendVer) error {
 	}
 	if p.SHAValidacao != nil {
 		linhas = append(linhas, output.Field{Key: "sha da validação", Value: *p.SHAValidacao})
+	}
+	if p.EncerramentoAdminMotivo != nil {
+		linhas = append(linhas, output.Field{Key: "encerramento administrativo", Value: *p.EncerramentoAdminMotivo})
 	}
 	if v.PaneOrigemRef != "" {
 		linhas = append(linhas, output.Field{Key: "pane de origem", Value: v.PaneOrigemRef})
