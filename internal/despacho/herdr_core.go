@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"strings"
 	"time"
 
@@ -127,9 +126,8 @@ func (e *ExecHerdrCore) LerPaneVisivel(ctx context.Context, agente string) (stri
 }
 
 func (e *ExecHerdrCore) SuportaSessao(ctx context.Context) (bool, error) {
-	// Só tem garantia de sessão quando há receptor dedicado configurado (A1).
-	// Na retomada por uma nova instância (seletor do CLI), reconstrói o vínculo do receptor
-	// a partir do terminal vivo (label orq.receptor_id + socket exclusivo validado) (B3 R4).
+	// Só tem garantia de sessão quando há receptor dedicado VIVO (A1): a sonda real no socket
+	// exclusivo é sempre executada, mesmo com e.Vinculo já preenchido (B3 R4/R5).
 	if e.Vinculo == nil || strings.TrimSpace(e.Vinculo.InstanciaReceptorID) == "" {
 		if e.ultimoTerminal != nil {
 			e.tentarRecuperarVinculo(ctx, *e.ultimoTerminal)
@@ -139,12 +137,35 @@ func (e *ExecHerdrCore) SuportaSessao(ctx context.Context) (bool, error) {
 			}
 		}
 	}
-	return e.Vinculo != nil && strings.TrimSpace(e.Vinculo.InstanciaReceptorID) != "", nil
+	if e.Vinculo == nil || strings.TrimSpace(e.Vinculo.InstanciaReceptorID) == "" {
+		return false, nil
+	}
+	if e.Core == nil || strings.TrimSpace(e.Core.DirEstado) == "" {
+		e.Vinculo = nil
+		return false, nil
+	}
+	if e.ultimoTerminal != nil && strings.TrimSpace(e.Vinculo.PaneID) != "" &&
+		strings.TrimSpace(e.ultimoTerminal.Address) != "" && e.ultimoTerminal.Address != e.Vinculo.PaneID {
+		e.Vinculo = nil
+		return false, nil
+	}
+	tentativa := ""
+	if e.ultimoTerminal != nil {
+		tentativa = strings.TrimSpace(e.ultimoTerminal.Labels["orq.tentativa_id"])
+	}
+	if tentativa == "" && e.LabelsBase != nil {
+		tentativa = strings.TrimSpace(e.LabelsBase["orq.tentativa_id"])
+	}
+	if err := runtime.SondarReceptorTentativa(ctx, e.Core.DirEstado, e.Vinculo.InstanciaReceptorID, tentativa); err != nil {
+		e.Vinculo = nil
+		return false, nil
+	}
+	return true, nil
 }
 
-// tentarRecuperarVinculo valida o label orq.receptor_id do terminal contra o socket exclusivo
-// existente no DirEstado e contra core_id/pane_id/instância, reconstituindo e.Vinculo (B3 R4).
-// Em qualquer divergência ou ausência de receptor válido, limpa e.Vinculo (recusa de envio).
+// tentarRecuperarVinculo valida o label orq.receptor_id do terminal com uma sonda viva no socket
+// exclusivo no DirEstado (consulta real, nunca apenas stat) e contra core_id/pane_id/instância,
+// reconstituindo e.Vinculo. Em ausência de resposta ou divergência, limpa e.Vinculo (B3 R4/R5).
 func (e *ExecHerdrCore) tentarRecuperarVinculo(ctx context.Context, t runtime.TerminalInfo) bool {
 	if e.Core == nil {
 		e.Vinculo = nil
@@ -155,9 +176,7 @@ func (e *ExecHerdrCore) tentarRecuperarVinculo(ctx context.Context, t runtime.Te
 		e.Vinculo = nil
 		return false
 	}
-	sock := runtime.CaminhoSocketReceptor(e.Core.DirEstado, inst)
-	st, err := os.Stat(sock)
-	if err != nil || st.Mode()&os.ModeSocket == 0 {
+	if err := runtime.SondarReceptorTentativa(ctx, e.Core.DirEstado, inst, strings.TrimSpace(t.Labels["orq.tentativa_id"])); err != nil {
 		e.Vinculo = nil
 		return false
 	}
@@ -268,6 +287,9 @@ func (e *ExecHerdrCore) StartAgente(ctx context.Context, kind, nome, _ string, a
 			"--instancia", instReceptor,
 			"--dir-estado", e.Core.DirEstado,
 		}
+		if tent := strings.TrimSpace(tentativaID); tent != "" {
+			wrapper = append(wrapper, "--tentativa-id", tent)
+		}
 		if e.Vinculo != nil && e.Vinculo.ID > 0 {
 			wrapper = append(wrapper, "--vinculo", fmt.Sprintf("%d", e.Vinculo.ID))
 		}
@@ -315,39 +337,16 @@ func (e *ExecHerdrCore) StartAgente(ctx context.Context, kind, nome, _ string, a
 		return ResultadoStartHerdr{}, fmt.Errorf("terminal %s em spawn_pending sem conclusão (reserva retida)", term.Address)
 	}
 
-	// B3: vincula o endereço real do terminal headless (ex.: t1) e o receptor da tentativa.
-	if instReceptor != "" || e.Vinculo != nil {
-		if e.Vinculo == nil {
-			e.Vinculo = &central.VinculoInstancia{
-				Runtime:      central.RuntimeHerdrCore,
-				CanalRuntime: e.Core.Sessao,
-			}
-		}
-		if e.Vinculo.CoreID == "" {
-			if coreID != "" {
-				e.Vinculo.CoreID = coreID
-			} else if info, errI := e.Core.CoreInfo(ctx); errI == nil {
-				e.Vinculo.CoreID = info.CoreID
-			}
-		}
-		if term.Address != "" {
-			e.Vinculo.PaneID = term.Address
-		}
-		if instReceptor != "" {
-			e.Vinculo.InstanciaReceptorID = instReceptor
-		}
-		if fp := term.FingerprintJSON(); fp != "" {
-			e.Vinculo.InstanciaFingerprint = fp
-		}
-	}
-	// No fluxo real o wrapper `orq runtime receptor` sobe em paralelo ao retorno de
-	// terminal.run; aguarda brevemente o socket exclusivo existir para que o envio no mesmo
-	// ExecutarDespacho alcance o receptor real da tentativa (B3 R4).
-	if instReceptor != "" && e.Core != nil && strings.TrimSpace(e.Core.DirEstado) != "" {
-		sock := runtime.CaminhoSocketReceptor(e.Core.DirEstado, instReceptor)
+	// B3 (R5): o vínculo com o receptor só é preenchido quando a sonda viva confirma que o
+	// socket exclusivo responde pela instância (e tentativa quando conhecida). Se o prazo vencer
+	// sem resposta viva, e.Vinculo permanece nil e o start retorna erro claro.
+	vinculoPre := e.Vinculo
+	if instReceptor != "" {
+		vivo := false
 		limite := time.Now().Add(3 * time.Second)
 		for {
-			if st, errS := os.Stat(sock); errS == nil && st.Mode()&os.ModeSocket != 0 {
+			if errSonda := runtime.SondarReceptorTentativa(ctx, e.Core.DirEstado, instReceptor, tentativaID); errSonda == nil {
+				vivo = true
 				break
 			}
 			if ctx.Err() != nil || time.Now().After(limite) {
@@ -355,6 +354,42 @@ func (e *ExecHerdrCore) StartAgente(ctx context.Context, kind, nome, _ string, a
 			}
 			time.Sleep(25 * time.Millisecond)
 		}
+		if !vivo {
+			e.Vinculo = nil
+			return ResultadoStartHerdr{}, fmt.Errorf("receptor dedicado da instância %s indisponível após start headless (socket não respondeu à sonda viva)", instReceptor)
+		}
+	}
+	if instReceptor != "" || vinculoPre != nil {
+		v := vinculoPre
+		if v == nil {
+			v = &central.VinculoInstancia{
+				Runtime:      central.RuntimeHerdrCore,
+				CanalRuntime: e.Core.Sessao,
+			}
+		}
+		if v.Runtime == "" {
+			v.Runtime = central.RuntimeHerdrCore
+		}
+		if v.CanalRuntime == "" {
+			v.CanalRuntime = e.Core.Sessao
+		}
+		if v.CoreID == "" {
+			if coreID != "" {
+				v.CoreID = coreID
+			} else if info, errI := e.Core.CoreInfo(ctx); errI == nil {
+				v.CoreID = info.CoreID
+			}
+		}
+		if term.Address != "" {
+			v.PaneID = term.Address
+		}
+		if instReceptor != "" {
+			v.InstanciaReceptorID = instReceptor
+		}
+		if fp := term.FingerprintJSON(); fp != "" {
+			v.InstanciaFingerprint = fp
+		}
+		e.Vinculo = v
 	}
 	cpTerm := term
 	e.ultimoTerminal = &cpTerm
@@ -422,14 +457,12 @@ func (e *ExecHerdrCore) FilhosAgente(ctx context.Context, agente string) (Filhos
 // EnviarPrompt entrega exclusivamente pelo canal exclusivo do receptor dedicado (A1 + A2).
 // Sem receptor, recusa pré-envio com "transporte_sem_garantia_sessao" sem nunca chamar terminal.send.
 func (e *ExecHerdrCore) EnviarPrompt(ctx context.Context, agente, texto, sessaoID string, _ int) (ResultadoPromptHerdr, error) {
-	if e.Vinculo == nil || strings.TrimSpace(e.Vinculo.InstanciaReceptorID) == "" {
-		if ok, _ := e.SuportaSessao(ctx); !ok {
-			return ResultadoPromptHerdr{
-				Sinal:  "transporte_sem_garantia_sessao",
-				Agente: agente,
-				Resumo: "envio bloqueado no herdr-core: instância sem receptor dedicado (A1)",
-			}, runtime.ErrSemReceptor
-		}
+	if ok, _ := e.SuportaSessao(ctx); !ok {
+		return ResultadoPromptHerdr{
+			Sinal:  "transporte_sem_garantia_sessao",
+			Agente: agente,
+			Resumo: "envio bloqueado no herdr-core: instância sem receptor dedicado (A1)",
+		}, runtime.ErrSemReceptor
 	}
 	chave := strings.TrimSpace(e.ChaveEnvio)
 	if chave == "" {

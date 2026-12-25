@@ -53,3 +53,17 @@ func desativarEcoPTY(escravo *os.File) error {
 	}
 	return nil
 }
+
+// bytesNaoLidosFD consulta FIONREAD/TIOCINQ: no slave do PTY e no pipe Linux devolve
+// exatamente os bytes escritos que o filho ainda não leu no descritor de entrada (9 -> 0).
+func bytesNaoLidosFD(fd uintptr) (int, error) {
+	const ioctlFIONREAD = 0x541b // TIOCINQ/FIONREAD no Linux
+	var n int32
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, ioctlFIONREAD, uintptr(unsafe.Pointer(&n))); errno != 0 {
+		return 0, errno
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("FIONREAD retornou valor negativo (%d)", n)
+	}
+	return int(n), nil
+}

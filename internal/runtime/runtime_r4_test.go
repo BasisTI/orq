@@ -303,7 +303,7 @@ func TestR4_B4_ObservadorHCPositiveETrocaOuSemTransicao(t *testing.T) {
 		sink, err := runtime.IniciarSinkProcesso(runtime.OpcoesReceptorProcesso{
 			InstanciaID:  inst,
 			DirEstado:    dir,
-			Argv:         []string{"sh", "-c", "sleep 5"},
+			Argv:         []string{"sh", "-c", "IFS= read -r l; sleep 5"},
 			TimeoutAck:   3 * time.Second,
 			ObservadorHC: obs,
 			EnderecoHC:   "t7",
@@ -364,7 +364,7 @@ func TestR4_B4_ObservadorHCPositiveETrocaOuSemTransicao(t *testing.T) {
 		sink, err := runtime.IniciarSinkProcesso(runtime.OpcoesReceptorProcesso{
 			InstanciaID:  inst,
 			DirEstado:    dir,
-			Argv:         []string{"sh", "-c", "sleep 5"},
+			Argv:         []string{"sh", "-c", "IFS= read -r l; sleep 5"},
 			TimeoutAck:   300 * time.Millisecond,
 			ObservadorHC: obs,
 			EnderecoHC:   "t7",

@@ -46,6 +46,7 @@ type RequisicaoReceptor struct {
 	Itens               []ItemEntrega `json:"itens,omitempty"`        // S12: texto individual por item
 	TipoOperacao        string        `json:"tipo_operacao"`
 	Texto               string        `json:"texto"`
+	TentativaID         string        `json:"tentativa_id,omitempty"` // sonda de coerência opcional com orq.tentativa_id
 }
 
 // RespostaReceptor é devolvida pelo receptor no canal exclusivo.
@@ -66,6 +67,7 @@ type RespostaReceptor struct {
 type Receptor struct {
 	InstanciaID        string
 	VinculoInstanciaID int64
+	TentativaID        string // opcional: orq.tentativa_id esperado quando informado na sonda
 	DirEstado          string
 	SocketPath         string
 	Sink               SinkAgente
@@ -183,6 +185,13 @@ func (r *Receptor) Processar(ctx context.Context, req RequisicaoReceptor) Respos
 		return RespostaReceptor{
 			Estado: EntregaFalhaPre,
 			Motivo: fmt.Sprintf("vinculo_instancia_divergente: esperado %d, recebido %d", r.VinculoInstanciaID, req.VinculoInstanciaID),
+		}
+	}
+	if strings.TrimSpace(r.TentativaID) != "" && strings.TrimSpace(req.TentativaID) != "" &&
+		strings.TrimSpace(req.TentativaID) != strings.TrimSpace(r.TentativaID) {
+		return RespostaReceptor{
+			Estado: EntregaFalhaPre,
+			Motivo: fmt.Sprintf("tentativa_divergente: esperado %s, recebido %s", strings.TrimSpace(r.TentativaID), strings.TrimSpace(req.TentativaID)),
 		}
 	}
 
@@ -428,6 +437,56 @@ func EnviarParaReceptor(ctx context.Context, socketPath string, req RequisicaoRe
 		return RespostaReceptor{Estado: EntregaIncerta, Motivo: "resposta inválida do receptor: " + err.Error()}, ErrEntregaIncerta
 	}
 	return resp, nil
+}
+
+// SondarReceptor faz uma sonda viva real no socket Unix exclusivo do receptor da instância
+// (net.Dial com prazo de 500ms + ação leve "consultar" confirmando estado=="ok" e a mesma
+// instância), para nunca aceitar um arquivo .sock morto/órfão como receptor disponível (B3 R5).
+func SondarReceptor(ctx context.Context, dirEstado, instanciaID string) error {
+	return SondarReceptorTentativa(ctx, dirEstado, instanciaID, "")
+}
+
+// SondarReceptorTentativa é SondarReceptor com verificação opcional de coerência de
+// orq.tentativa_id quando o receptor a conhece (B3 R5).
+func SondarReceptorTentativa(ctx context.Context, dirEstado, instanciaID, tentativaID string) error {
+	inst := strings.TrimSpace(instanciaID)
+	if inst == "" || strings.TrimSpace(dirEstado) == "" {
+		return fmt.Errorf("%w: instância ou diretório de estado ausente na sonda", ErrSemReceptor)
+	}
+	sock := CaminhoSocketReceptor(dirEstado, inst)
+	dctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	var d net.Dialer
+	conn, err := d.DialContext(dctx, "unix", sock)
+	if err != nil {
+		return fmt.Errorf("%w: sonda do receptor %s: %v", ErrSemReceptor, inst, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+	req := RequisicaoReceptor{
+		Acao:                "consultar",
+		InstanciaReceptorID: inst,
+		ChaveOperacao:       "sonda",
+		ChavesItens:         []string{"sonda"},
+		TipoOperacao:        "sonda",
+		TentativaID:         strings.TrimSpace(tentativaID),
+	}
+	if err := escreverJSONLinha(conn, req); err != nil {
+		return fmt.Errorf("%w: sonda de %s falhou ao escrever: %v", ErrSemReceptor, inst, err)
+	}
+	sc := bufio.NewScanner(conn)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	if !sc.Scan() {
+		return fmt.Errorf("%w: sonda de %s sem resposta do receptor", ErrSemReceptor, inst)
+	}
+	var resp RespostaReceptor
+	if err := json.Unmarshal(sc.Bytes(), &resp); err != nil {
+		return fmt.Errorf("%w: sonda de %s com resposta inválida: %v", ErrSemReceptor, inst, err)
+	}
+	if resp.Estado != "ok" {
+		return fmt.Errorf("%w: sonda de %s recusada pelo receptor: estado=%q motivo=%q", ErrSemReceptor, inst, resp.Estado, resp.Motivo)
+	}
+	return nil
 }
 
 // ConsultarRecibosReceptor consulta os recibos persistidos no receptor dedicado por item/versão

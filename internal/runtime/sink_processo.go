@@ -34,7 +34,9 @@ type eventoAck struct {
 type SinkProcesso struct {
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
+	stdinFile  *os.File
 	ptyMaster  *os.File
+	ptySlave   *os.File
 	usaPTY     bool
 	ecoPTY     bool
 	ackCh      chan eventoAck
@@ -51,6 +53,7 @@ type SinkProcesso struct {
 	baselineHC  TerminalInfo
 	obsAtivo    bool
 	fecharPTYMu sync.Once
+	descMu      sync.Mutex
 
 	mu       sync.Mutex
 	encerrad bool
@@ -63,6 +66,9 @@ type SinkProcesso struct {
 	outPos    []byte
 	saidaEOF  bool
 }
+
+// maxOutPosBytes limita o acumulador de saída pós-escrita durante a coleta ativa (Delta B4 R5).
+const maxOutPosBytes = 64 * 1024
 
 // OpcoesReceptorProcesso configura o bootstrap real de um worker ou coordenador sob receptor.
 type OpcoesReceptorProcesso struct {
@@ -145,13 +151,17 @@ func IniciarSinkProcesso(op OpcoesReceptorProcesso) (*SinkProcesso, error) {
 		if op.Stderr != nil {
 			cmd.Stderr = op.Stderr
 		}
-		if err := cmd.Start(); err != nil {
+		if err := cmd.Start(); err == nil {
+			sp.cmd = cmd
+			sp.stdin = stdin
+			if f, ok := stdin.(*os.File); ok {
+				sp.stdinFile = f
+			}
+			saida = stdout
+			go sp.lerLinhasAck(saida)
+		} else if err != nil {
 			return nil, err
 		}
-		sp.cmd = cmd
-		sp.stdin = stdin
-		saida = stdout
-		go sp.lerLinhasAck(saida)
 	} else {
 		// Modo agente real: tenta PTY real primeiro (essencial para agentes interativos).
 		started := false
@@ -171,9 +181,9 @@ func IniciarSinkProcesso(op OpcoesReceptorProcesso) (*SinkProcesso, error) {
 			cmd.Stderr = slave
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 			if err := cmd.Start(); err == nil {
-				_ = slave.Close()
 				sp.cmd = cmd
 				sp.ptyMaster = master
+				sp.ptySlave = slave // mantido para FIONREAD; fechado em Fechar/cleanup
 				saida = master
 				started = true
 			} else {
@@ -207,6 +217,9 @@ func IniciarSinkProcesso(op OpcoesReceptorProcesso) (*SinkProcesso, error) {
 			}
 			sp.cmd = cmd
 			sp.stdin = stdin
+			if f, ok := stdin.(*os.File); ok {
+				sp.stdinFile = f
+			}
 			saida = stdout
 		}
 		go sp.lerBruto(saida)
@@ -235,7 +248,11 @@ func (s *SinkProcesso) processarSaida(b []byte) uint64 {
 	s.outMu.Lock()
 	s.outSeq++
 	epoca := s.outEpoca
-	if s.coletando {
+	if s.coletando && len(s.outPos) < maxOutPosBytes {
+		restante := maxOutPosBytes - len(s.outPos)
+		if len(b) > restante {
+			b = b[:restante]
+		}
 		s.outPos = append(s.outPos, b...)
 	}
 	s.outMu.Unlock()
@@ -253,6 +270,31 @@ func (s *SinkProcesso) novaEpoca() uint64 {
 	s.coletando = true
 	s.outPos = nil
 	return s.outEpoca
+}
+
+// encerrarEpoca desliga a coleta e libera o buffer de saída ao término da operação (Delta B4 R5).
+func (s *SinkProcesso) encerrarEpoca() {
+	s.outMu.Lock()
+	s.coletando = false
+	s.outPos = nil
+	s.outMu.Unlock()
+}
+
+// bytesNaoLidos consulta o kernel (FIONREAD/TIOCINQ) sobre os bytes ainda não lidos na entrada
+// do processo filho (slave do PTY ou pipe de stdin). Erro ou >0 impede confirmação direta (B4 R5).
+func (s *SinkProcesso) bytesNaoLidos() (int, error) {
+	s.descMu.Lock()
+	defer s.descMu.Unlock()
+	if s.usaPTY {
+		if s.ptySlave == nil {
+			return 0, errors.New("slave PTY indisponível para inspeção da entrada")
+		}
+		return bytesNaoLidosFD(s.ptySlave.Fd())
+	}
+	if s.stdinFile == nil {
+		return 0, errors.New("entrada do processo filho não inspecionável")
+	}
+	return bytesNaoLidosFD(s.stdinFile.Fd())
 }
 
 func (s *SinkProcesso) finalizarSaida() {
@@ -430,22 +472,29 @@ func (s *SinkProcesso) evidencia(instanciaID, chaveOperacao, prova string) strin
 	return fmt.Sprintf("pid=%d:inst=%s:chave=%s:prova=%s", s.PID(), instanciaID, chaveOperacao, prova)
 }
 
-// provaDireta verifica consumo pós-escrita no processo filho: saída efetiva produzida
-// estritamente após a escrita (ignorando eco puro do PTY, quando presente).
+// provaDireta verifica consumo pós-escrita no processo filho: exige que a mensagem tenha sido
+// efetivamente lida (FIONREAD/TIOCINQ == 0) e que haja saída efetiva posterior à escrita
+// (ignorando eco puro do PTY, quando presente). Com observador hc ativo nunca confirma: a prova
+// atribuível vem do observador (B4 R5).
 func (s *SinkProcesso) provaDireta(linhaEnviada []byte) string {
-	if s.usaAck {
+	if s.usaAck || s.obsAtivo {
 		return ""
 	}
 	s.outMu.Lock()
-	defer s.outMu.Unlock()
 	if !s.coletando || len(s.outPos) == 0 {
+		s.outMu.Unlock()
 		return ""
 	}
-	conteudo := s.outPos
+	conteudo := append([]byte(nil), s.outPos...)
+	s.outMu.Unlock()
 	if s.ecoPTY {
 		conteudo = removerEco(conteudo, linhaEnviada)
 	}
 	if len(bytes.TrimSpace(conteudo)) == 0 {
+		return ""
+	}
+	n, err := s.bytesNaoLidos()
+	if err != nil || n != 0 {
 		return ""
 	}
 	return "consumo_pos_escrita"
@@ -488,6 +537,7 @@ func (s *SinkProcesso) escreverLinha(texto string) ([]byte, error) {
 // EntregarAoAgente escreve a instrução ao processo filho vivo e retorna evidência atribuível
 // ao PID e à instância final somente após prova pós-escrita (B4).
 func (s *SinkProcesso) EntregarAoAgente(ctx context.Context, chaveOperacao, instanciaID, texto string) (string, error) {
+	defer s.encerrarEpoca()
 	if instanciaID != s.instancia {
 		return "", fmt.Errorf("%w: instância divergente no sink (%s != %s)", ErrPreEnvio, instanciaID, s.instancia)
 	}
@@ -566,25 +616,33 @@ func (s *SinkProcesso) EntregarAoAgente(ctx context.Context, chaveOperacao, inst
 	defer ticker.Stop()
 
 	conferirProva := func() string {
-		if prova := s.provaDireta(linhaEnviada); prova != "" {
+		if s.obsAtivo {
+			// Prioridade absoluta do observador hc: saída bruta isolada nunca confirma.
+			cur, _, errObs := s.observarHC(ctx)
+			if errObs != nil {
+				return ""
+			}
+			// (a) observador hc: transição para working reportada ou incremento de turn
+			// estritamente posteriores à escrita, no mesmo terminal exato.
+			prova := ""
+			if cur.Reported && cur.Status == "working" && !(hcPre.Reported && hcPre.Status == "working") {
+				prova = "hc_working"
+			} else if cur.Turn > hcPre.Turn {
+				prova = "hc_turn"
+			}
+			if prova == "" {
+				return ""
+			}
+			// Exige também fila de entrada drenada quando inspecionável.
+			if n, err := s.bytesNaoLidos(); err != nil || n != 0 {
+				return ""
+			}
 			return prova
 		}
-		if s.obsAtivo {
-			cur, _, errObs := s.observarHC(ctx)
-			if errObs == nil {
-				// (a) observador hc: transição para working reportada ou incremento de turn
-				// estritamente posteriores à escrita, no mesmo terminal exato.
-				if cur.Reported && cur.Status == "working" && !(hcPre.Reported && hcPre.Status == "working") {
-					return "hc_working"
-				}
-				if cur.Turn > hcPre.Turn {
-					return "hc_turn"
-				}
-			}
-		}
-		return ""
+		return s.provaDireta(linhaEnviada)
 	}
 
+	var encerradoEm time.Time
 	for {
 		if prova := conferirProva(); prova != "" {
 			return s.evidencia(instanciaID, chaveOperacao, prova), nil
@@ -606,6 +664,16 @@ func (s *SinkProcesso) EntregarAoAgente(ctx context.Context, chaveOperacao, inst
 				}
 				return "", fmt.Errorf("%w: processo filho encerrou sem prova atribuível para %s", ErrEntregaIncerta, chaveOperacao)
 			}
+			// O slave do PTY permanece aberto para inspeção (FIONREAD); após o filho encerrar,
+			// dá uma janela curta para drenar a saída final e concluir sem esperar o timeout.
+			if encerradoEm.IsZero() {
+				encerradoEm = time.Now()
+			} else if time.Since(encerradoEm) >= 50*time.Millisecond {
+				if prova := conferirProva(); prova != "" {
+					return s.evidencia(instanciaID, chaveOperacao, prova), nil
+				}
+				return "", fmt.Errorf("%w: processo filho encerrou sem prova atribuível para %s", ErrEntregaIncerta, chaveOperacao)
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -618,14 +686,23 @@ func (s *SinkProcesso) EntregarAoAgente(ctx context.Context, chaveOperacao, inst
 	}
 }
 
-// Fechar encerra a entrada do processo filho (stdin ou mestre do PTY).
+// Fechar encerra a entrada do processo filho (stdin ou mestre/escravo do PTY).
 func (s *SinkProcesso) Fechar() error {
 	if s.usaPTY && s.ptyMaster != nil {
+		s.descMu.Lock()
+		defer s.descMu.Unlock()
 		var err error
-		s.fecharPTYMu.Do(func() { err = s.ptyMaster.Close() })
+		s.fecharPTYMu.Do(func() {
+			if s.ptySlave != nil {
+				_ = s.ptySlave.Close()
+			}
+			err = s.ptyMaster.Close()
+		})
 		return err
 	}
 	if s.stdin != nil {
+		s.descMu.Lock()
+		defer s.descMu.Unlock()
 		return s.stdin.Close()
 	}
 	return nil

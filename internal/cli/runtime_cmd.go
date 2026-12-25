@@ -21,7 +21,7 @@ func (a *App) runtimeCmd() *cobra.Command {
 		Use:   "runtime",
 		Short: "Operações de runtime e receptor dedicado por instância (Herdr Desktop)",
 	}
-	var instanciaID, dirEstado, prefixoAck, hcAddress string
+	var instanciaID, dirEstado, prefixoAck, hcAddress, tentativaID string
 	var vinculoID int64
 	receptorCmd := &cobra.Command{
 		Use:   "receptor --instancia <id> [--vinculo <id>] [--dir-estado <dir>] -- <comando> [args...]",
@@ -65,6 +65,7 @@ func (a *App) runtimeCmd() *cobra.Command {
 			rcp := &runtime.Receptor{
 				InstanciaID:        instanciaID,
 				VinculoInstanciaID: vinculoID,
+				TentativaID:        strings.TrimSpace(tentativaID),
 				DirEstado:          dirEstado,
 				Sink:               sink,
 			}
@@ -88,6 +89,7 @@ func (a *App) runtimeCmd() *cobra.Command {
 	}
 	receptorCmd.Flags().StringVar(&instanciaID, "instancia", "", "identificador único da instância do receptor (padrão: gerado)")
 	receptorCmd.Flags().Int64Var(&vinculoID, "vinculo", 0, "vinculo_instancia_id autorizado")
+	receptorCmd.Flags().StringVar(&tentativaID, "tentativa-id", "", "orq.tentativa_id esperado (validado na sonda viva de coerência)")
 	receptorCmd.Flags().StringVar(&dirEstado, "dir-estado", "", "diretório de estado do orq (padrão: ORQ_STATE_DIR)")
 	receptorCmd.Flags().StringVar(&prefixoAck, "prefixo-ack", "", "prefixo de linha em stdout seguido da chave exata da operação para confirmar recebimento (sem prefixo, confirma por saída efetiva pós-escrita ou observador hc)")
 	receptorCmd.Flags().StringVar(&hcAddress, "hc-address", strings.TrimSpace(a.Env("HC_TERMINAL_ID")), "endereço do terminal no hc para observador de consumo pós-escrita (padrão: $HC_TERMINAL_ID)")
