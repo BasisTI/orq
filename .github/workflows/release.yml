@@ -27,6 +27,8 @@ jobs:
             goarch: arm64
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -44,7 +46,7 @@ jobs:
           COMMIT="$(git rev-parse HEAD)"
           mkdir -p dist
           go build -trimpath \
-            -ldflags "-s -w -X github.com/BasisTI/orq/internal/cli.versao=${TAG} -X github.com/BasisTI/orq/internal/cli.commit=${COMMIT}" \
+            -ldflags "-s -w -X github.com/BasisTI/orq/internal/cli.Version=${TAG} -X github.com/BasisTI/orq/internal/cli.Commit=${COMMIT}" \
             -o "dist/orq_${TAG}_${GOOS}_${GOARCH}" \
             ./cmd/orq
       - uses: actions/upload-artifact@v4

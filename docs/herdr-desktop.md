@@ -39,7 +39,15 @@ RestartSec=5s
 WantedBy=default.target
 ```
 
-Habilite persistência após logout (`loginctl enable-linger $USER`) e verifique com `orq doctor`.
+Habilite persistência após logout (`loginctl enable-linger $USER`), gere a unidade automaticamente com `orq daemon instalar-servico` e verifique com `orq doctor`.
+
+### Receptor dedicado por instância (`orq runtime receptor`)
+
+No `herdr-core`, envios automáticos exigem um receptor dedicado rodando sobre socket Unix exclusivo (`0600`):
+
+```bash
+orq runtime receptor --instancia <id> [--vinculo <vinculo_instancia_id>] -- <comando-do-agente> [args...]
+```
 
 ## Atualização e reversão
 

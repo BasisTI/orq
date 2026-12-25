@@ -54,7 +54,7 @@ servidor do Herdr.`,
 			if err != nil {
 				return err
 			}
-			o := upgrade.Opcoes{Ref: ref}
+			o := upgrade.Opcoes{Ref: ref, Canal: canal}
 			if a.mode() == output.Text {
 				o.Log = func(format string, args ...any) { fmt.Fprintf(a.Err, "orq upgrade: "+format+"\n", args...) }
 			}

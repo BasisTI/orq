@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -23,6 +24,7 @@ import (
 	"github.com/BasisTI/orq/internal/pendencias"
 	"github.com/BasisTI/orq/internal/refs"
 	"github.com/BasisTI/orq/internal/runtime"
+	"github.com/BasisTI/orq/internal/upgrade"
 	"github.com/spf13/cobra"
 )
 
@@ -32,7 +34,15 @@ func (a *App) enriquecedor(ctx context.Context) (*enriquecer.Enriquecedor, error
 	if err != nil {
 		return nil, err
 	}
-	return &enriquecer.Enriquecedor{St: st, F: enriquecer.Ferramentas{Env: a.Env}}, nil
+	f := enriquecer.Ferramentas{Env: a.Env}
+	return &enriquecer.Enriquecedor{
+		St: st,
+		F:  f,
+		ConsultarDesktop: func(c context.Context, canal string) (central.SessaoHerdr, error) {
+			hc := &runtime.HerdrCore{Ferramentas: f, Sessao: canal}
+			return hc.Snapshot(c)
+		},
+	}, nil
 }
 
 func (a *App) atualizarCmd() *cobra.Command {
@@ -251,6 +261,36 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 				return err
 			}
 			d := &enriquecer.Daemon{E: e, Socket: enriquecer.CaminhoSocket(a.Env), Tick: tick, IntervaloRemoto: remoto, Log: a.Err, Canal: a.st, Pulso: a.st, DirEstado: dir}
+			// S9: assinatura única de eventos herdr-core (hc events.subscribe) reconciliando snapshot.
+			if _, errHC := e.F.Caminho("hc"); errHC == nil {
+				d.EventosDesktop = func(ectx context.Context, aoEvento func()) error {
+					hc := &runtime.HerdrCore{Ferramentas: e.F, Sessao: strings.TrimSpace(a.Env("HC_SESSION")), DirEstado: dir}
+					for {
+						if ectx.Err() != nil {
+							return ectx.Err()
+						}
+						ch, err := hc.AssinarEventos(ectx)
+						if err != nil {
+							select {
+							case <-ectx.Done():
+								return ectx.Err()
+							case <-time.After(5 * time.Second):
+								continue
+							}
+						}
+						for ev := range ch {
+							if ev.Kind == "snapshot" || ev.Kind == "terminal" || ev.Missed {
+								aoEvento()
+							}
+						}
+						select {
+						case <-ectx.Done():
+							return ectx.Err()
+						case <-time.After(5 * time.Second):
+						}
+					}
+				}
+			}
 			imp, err := a.importador(e.St)
 			if err != nil {
 				return err
@@ -271,15 +311,27 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 						Vinculo:       av.Vinculo,
 						Texto:         enriquecer.TextoAvisoCI(av),
 					})
-					if res.Estado == runtime.EntregaEntregue {
+					switch res.Estado {
+					case runtime.EntregaEntregue:
 						return nil
+					case runtime.EntregaFalhaPre, runtime.EntregaIndisponivel:
+						if err != nil {
+							return fmt.Errorf("%w: %v", enriquecer.ErrCIPreEnvio, err)
+						}
+						return fmt.Errorf("%w: %s", enriquecer.ErrCIPreEnvio, res.Motivo)
+					default:
+						// B6: EntregaIncerta ou erro após escrita no socket NUNCA vira pré-envio.
+						if err != nil {
+							return fmt.Errorf("%w: %v", enriquecer.ErrCIIncerto, err)
+						}
+						return fmt.Errorf("%w: %s", enriquecer.ErrCIIncerto, res.Motivo)
 					}
-					if err != nil {
-						return fmt.Errorf("pré-envio: %w", err)
-					}
-					return fmt.Errorf("pré-envio: %s", res.Motivo)
 				}
-				return avRoteado.Legado.Avisar(ctx, pendencias.Destino{Coordenador: av.Coordenador, Pane: av.PaneID}, enriquecer.TextoAvisoCI(av))
+				err := avRoteado.Legado.Avisar(ctx, pendencias.Destino{Coordenador: av.Coordenador, Pane: av.PaneID}, enriquecer.TextoAvisoCI(av))
+				if errors.Is(err, pendencias.ErrOcupado) || errors.Is(err, pendencias.ErrPreEnvio) || errors.Is(err, pendencias.ErrSemCoordenador) || errors.Is(err, pendencias.ErrSemAvisador) {
+					return fmt.Errorf("%w: %v", enriquecer.ErrCIPreEnvio, err)
+				}
+				return err
 			}
 			d.ObservadorCI = obsCI
 			// B5: acopla o produtor passivo de acompanhamento ao daemon real.
@@ -325,6 +377,42 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 	cmd.Flags().DurationVar(&esperaServidor, "espera-servidor", 0, "na partida, quanto esperar por um orq servidor que ainda não responde (0 não espera)")
 	cmd.Flags().IntVar(&prontoFD, "pronto-fd", 0, "uso interno do --detach: descritor em que avisar que o servidor respondeu")
 	_ = cmd.Flags().MarkHidden("pronto-fd")
+	cmd.AddCommand(&cobra.Command{
+		Use:   "instalar-servico",
+		Short: "Grava a unidade systemd --user do orq daemon (em primeiro plano, lendo ~/.config/orq/orq.env)",
+		Args:  cobra.NoArgs,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			caminho := upgrade.CaminhoUnidadeSystemd(a.Env)
+			if caminho == "" {
+				return usoErr("HOME ou XDG_CONFIG_HOME não definido para gravar a unidade systemd --user")
+			}
+			exe, err := os.Executable()
+			if err != nil {
+				return err
+			}
+			envFile := ""
+			if dirXDG := DirConfigXDG(a.Env); dirXDG != "" {
+				envFile = filepath.Join(dirXDG, ArquivoAmbientePlugin)
+			}
+			conteudo := upgrade.RenderizarUnidadeSystemd(exe, envFile)
+			if err := os.MkdirAll(filepath.Dir(caminho), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(caminho, []byte(conteudo), 0o644); err != nil {
+				return err
+			}
+			res := map[string]string{
+				"unidade":  caminho,
+				"binario":  exe,
+				"env_file": envFile,
+				"proximo":  "systemctl --user daemon-reload && systemctl --user enable --now orq-daemon.service",
+			}
+			return a.emit(res, func(w io.Writer) error {
+				_, err := fmt.Fprintf(w, "unidade gravada em %s\nproximo passo: %s\n", caminho, res["proximo"])
+				return err
+			})
+		},
+	})
 	return cmd
 }
 

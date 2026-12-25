@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -165,12 +166,21 @@ func (s *Store) LerCache(ctx context.Context, fonte string) (map[string]Cache, e
 			if err != nil {
 				return err
 			}
-			c, ok := out[chaveHerdr(m)]
-			out = map[string]Cache{}
-			if ok {
+			filtrado := map[string]Cache{}
+			if c, ok := out[chaveHerdr(m)]; ok {
 				c.Chave = ""
-				out[""] = c
+				filtrado[""] = c
 			}
+			// B7: devolve também as sessões particionadas da própria máquina (isoladas por máquina).
+			prefixo := "sessao:" + strconv.FormatInt(m, 10) + ":"
+			for k, c := range out {
+				if resto, ok := strings.CutPrefix(k, prefixo); ok {
+					ch := "sessao:" + resto
+					c.Chave = ch
+					filtrado[ch] = c
+				}
+			}
+			out = filtrado
 		}
 		if err := recortarCache(ctx, tx, fonte, out); err != nil {
 			return err
@@ -1037,10 +1047,22 @@ func (s *Store) carregarFontes(ctx context.Context, q querier) (map[string]Fonte
 		if c, ok := cs[chaveHerdr(m)]; ok {
 			herdr.ConsultadoEm, herdr.AtualizadoEm = maisNovo(herdr.ConsultadoEm, &c.ConsultadoEm), maisNovo(herdr.AtualizadoEm, c.ValorEm)
 		}
+		prefixo := "sessao:" + strconv.FormatInt(m, 10) + ":"
+		for k, c := range cs {
+			if strings.HasPrefix(k, prefixo) {
+				herdr.ConsultadoEm, herdr.AtualizadoEm = maisNovo(herdr.ConsultadoEm, &c.ConsultadoEm), maisNovo(herdr.AtualizadoEm, c.ValorEm)
+			}
+		}
 	}
 	for _, m := range erros {
 		if c, ok := cs[chaveHerdr(m)]; ok && herdr.Erro == nil {
 			herdr.Erro = c.Erro
+		}
+		prefixo := "sessao:" + strconv.FormatInt(m, 10) + ":"
+		for k, c := range cs {
+			if strings.HasPrefix(k, prefixo) && herdr.Erro == nil && c.Erro != nil {
+				herdr.Erro = c.Erro
+			}
 		}
 	}
 	out[FonteHerdr] = herdr

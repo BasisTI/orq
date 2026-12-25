@@ -90,7 +90,7 @@ func (a *App) root() *cobra.Command {
 			})
 		},
 	})
-	root.AddCommand(a.coordCmd(), a.ondaCmd(), a.usCmd(), a.mrCmd(), a.ciCmd(), a.specCmd(), a.pendCmd(), a.msgCmd(), a.snapshotCmd(), a.diarioCmd(), a.metricasCmd(), a.consumoCmd(), a.atualizarCmd(), a.daemonCmd(), a.tuiCmd(), a.focarCmd(), a.centralCmd(), a.doctorCmd(), a.pluginCmd(), a.limparCmd(), a.recursosCmd(), a.reservaCmd(), a.despachoCmd(), a.upgradeCmd(), a.servidorCmd(), a.loginCmd(), a.logoutCmd(), a.maquinaCmd())
+	root.AddCommand(a.coordCmd(), a.ondaCmd(), a.usCmd(), a.mrCmd(), a.ciCmd(), a.specCmd(), a.pendCmd(), a.msgCmd(), a.snapshotCmd(), a.diarioCmd(), a.metricasCmd(), a.consumoCmd(), a.atualizarCmd(), a.daemonCmd(), a.tuiCmd(), a.focarCmd(), a.centralCmd(), a.doctorCmd(), a.runtimeCmd(), a.pluginCmd(), a.limparCmd(), a.recursosCmd(), a.reservaCmd(), a.despachoCmd(), a.upgradeCmd(), a.servidorCmd(), a.loginCmd(), a.logoutCmd(), a.maquinaCmd())
 	return root
 }
 
@@ -229,19 +229,47 @@ func (a *App) banco(ctx context.Context) (*central.Store, error) {
 	return central.Open(ctx, url)
 }
 
-func (a *App) resolucao() central.Resolucao {
-	return central.Resolucao{Flag: a.flagCoord, EnvCoord: a.Env("ORQ_COORD"), EnvPane: a.Env("HERDR_PANE_ID")}
+func (a *App) resolucao() (central.Resolucao, error) {
+	r := central.Resolucao{Flag: a.flagCoord, EnvCoord: a.Env("ORQ_COORD")}
+	if r.Flag != "" || r.EnvCoord != "" {
+		return r, nil
+	}
+	hcTerm := strings.TrimSpace(a.Env("HC_TERMINAL_ID"))
+	herdrPane := strings.TrimSpace(a.Env("HERDR_PANE_ID"))
+	if hcTerm != "" && herdrPane != "" {
+		return central.Resolucao{}, &output.Error{
+			Code:     "sessao_ambigua",
+			Cause:    fmt.Sprintf("variáveis conflitantes no ambiente: HC_TERMINAL_ID=%q e HERDR_PANE_ID=%q simultâneos", hcTerm, herdrPane),
+			Recovery: "limpe a variável herdada do outro runtime ou passe --coord explicitamente",
+			Exit:     output.ExitUsage,
+		}
+	}
+	if hcTerm != "" {
+		r.EnvPane = hcTerm
+		r.EnvRuntime = central.RuntimeHerdrCore
+		r.EnvCanal = strings.TrimSpace(a.Env("HC_SESSION"))
+		return r, nil
+	}
+	r.EnvPane = herdrPane
+	return r, nil
 }
 
 // coordAtual exige o coordenador corrente.
 func (a *App) coordAtual(ctx context.Context, st api.Central) (central.Coordenador, error) {
-	return st.ResolverCoord(ctx, a.resolucao())
+	r, err := a.resolucao()
+	if err != nil {
+		return central.Coordenador{}, err
+	}
+	return st.ResolverCoord(ctx, r)
 }
 
 // coordOpcional resolve o coordenador quando dá. Nome pedido (--coord ou $ORQ_COORD) que não
 // existe é erro; pane sem coordenador registrado só quer dizer que não há coordenador corrente.
 func (a *App) coordOpcional(ctx context.Context, st api.Central) (*central.Coordenador, error) {
-	r := a.resolucao()
+	r, err := a.resolucao()
+	if err != nil {
+		return nil, err
+	}
 	c, err := st.ResolverCoord(ctx, r)
 	if err == nil {
 		return &c, nil

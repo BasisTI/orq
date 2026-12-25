@@ -17,6 +17,7 @@ import (
 
 // doctorCmd promove `orq doctor` como comando de primeiro nível (D9), mantendo
 // `orq plugin doctor` como alias compatível para o ambiente legado.
+// O bloco Desktop é anexado dentro de a.doctor(ctx, config), garantindo paridade entre ambos (S14).
 func (a *App) doctorCmd() *cobra.Command {
 	var config string
 	cmd := &cobra.Command{
@@ -24,33 +25,7 @@ func (a *App) doctorCmd() *cobra.Command {
 		Short: "Diagnóstico completo do orq: runtime (herdr-core/herdr), saúde, versões, systemd e dependências",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			ctx := cmd.Context()
-			d := a.doctor(ctx, config)
-			// Anexa o bloco de diagnóstico Desktop (hc >= 0.1.23, hello + server.status,
-			// orq.env XDG 0600, systemd --user e ambiguidade de runtime — A7 + R2 #3).
-			itensDesktop := a.diagnosticarDesktop(ctx)
-			for _, it := range itensDesktop {
-				it.Bloco = "saude"
-				d.Saude.Itens = append(d.Saude.Itens, it)
-				d.Itens = append(d.Itens, it)
-				if it.Estado == "erro" {
-					d.Saude.OK = false
-					d.OK = false
-				}
-				if it.Estado != "ok" {
-					p := Problema{Bloco: "saude", Item: it.Nome, Estado: it.Estado, Code: strings.ReplaceAll(it.Nome, " ", "_"), Cause: it.Detalhe}
-					if it.Erro != nil {
-						if it.Erro.Code != "" {
-							p.Code = it.Erro.Code
-						}
-						if it.Erro.Cause != "" {
-							p.Cause = it.Erro.Cause
-						}
-						p.Recovery = it.Erro.Recovery
-					}
-					d.Problemas = append(d.Problemas, p)
-				}
-			}
+			d := a.doctor(cmd.Context(), config)
 			if err := a.emit(d, func(w io.Writer) error { return textoDoctor(w, d) }); err != nil {
 				return err
 			}
@@ -67,6 +42,28 @@ func (a *App) doctorCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&config, "config", "", "caminho do config.toml do Herdr legado (opcional)")
 	return cmd
+}
+
+// ehPerfilDesktop diz se o ambiente atual opera em modo Herdr Desktop (herdr-core),
+// caso em que plugin TUI, herdr legado, sidebar, teclas e Go são opcionais (D9 + S14).
+func ehPerfilDesktop(env func(string) string) bool {
+	if env == nil {
+		return false
+	}
+	rt := strings.TrimSpace(env("ORQ_RUNTIME"))
+	if rt == "herdr-core" {
+		return true
+	}
+	if rt == "herdr" {
+		return false
+	}
+	if strings.TrimSpace(env("HC_TERMINAL_ID")) != "" || strings.TrimSpace(env("HC_SESSION")) != "" {
+		return true
+	}
+	f := enriquecer.Ferramentas{Env: env}
+	_, errHerdr := f.Resolver("herdr")
+	_, errHC := f.Resolver("hc")
+	return errHC == nil && errHerdr != nil
 }
 
 // diagnosticarDesktop confere a integração com o Herdr Desktop (hc >= 0.1.23),
@@ -181,14 +178,10 @@ func DiagnosticarDesktopCom(ctx context.Context, env func(string) string, hcCust
 		}
 	}
 
-	// 4. Serviço systemd --user (A7).
+	// 4. Serviço systemd --user (A7 + S14: exige sessão de usuário E unit instalada para OK).
 	ds := upgrade.DiagnosticarSystemd(env)
-	if ds.SessaoUsuarioOK {
-		det := "sessão systemd --user ativa"
-		if ds.UnidadeExiste {
-			det += " · unidade " + ds.UnidadeCaminho
-		}
-		itens = append(itens, Item{Nome: "systemd user", Estado: "ok", Detalhe: det})
+	if ds.SessaoUsuarioOK && ds.UnidadeExiste {
+		itens = append(itens, Item{Nome: "systemd user", Estado: "ok", Detalhe: "sessão systemd --user ativa · unidade " + ds.UnidadeCaminho})
 	} else {
 		itens = append(itens, Item{
 			Nome:    "systemd user",

@@ -336,7 +336,7 @@ func TestLancamentoHeadlessA3A5ELimpezaSegura(t *testing.T) {
 		t.Fatalf("esperava recusa com keep=true, veio %v", err)
 	}
 
-	// Caso válido: terminal próprio com keep=false e core_id confirmado -> kill -> finished -> rm.
+	// Caso válido: terminal próprio ocioso comprovado (idle + reported=true) com keep=false e core_id confirmado -> kill -> finished -> rm.
 	term2, err := ad.ExecutarHeadless(ctx, runtime.OpcoesRun{
 		Argv:          []string{"true"},
 		Labels:        map[string]string{"orq.tentativa_id": "tent-limpar"},
@@ -348,6 +348,10 @@ func TestLancamentoHeadlessA3A5ELimpezaSegura(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	srv.AdicionarTerminal(hcfalso.Terminal{
+		Address: term2.Address, PID: term2.PID, CreatedMs: term2.CreatedMs, State: "live",
+		StatusState: "idle", Reported: true, Keep: false, Labels: term2.Labels,
+	})
 	if err := ad.RemoverTerminalSeguro(ctx, term2, "core-a5"); err != nil {
 		t.Fatalf("RemoverTerminalSeguro válido falhou: %v", err)
 	}
@@ -453,15 +457,17 @@ func TestEnsaioRealIsoladoHC0123(t *testing.T) {
 	}
 	t.Logf("hc real isolado: core_id=%s version=%s pid=%d uptime_ms=%d", info.CoreID, info.Version, info.PID, info.UptimeMs)
 
-	// 2. Lança terminal headless via RPC terminal.run propagando env #162 e flags A3.
+	// 2. Lança terminal headless via RPC terminal.run propagando env #162 (incluindo GLAB_CONFIG_DIR) e flags A3.
 	marker := filepath.Join(base, "env-out.txt")
+	glabDir := filepath.Join(base, "glab-cfg")
 	term, err := ad.ExecutarHeadless(ctx, runtime.OpcoesRun{
-		Argv: []string{"sh", "-c", "printf '%s|%s|%s' \"$AI_MEMORY_SESSION_ORIGIN\" \"$AI_MEMORY_AUTO_HANDOFF\" \"$TMPDIR\" > " + marker + "; sleep 10"},
+		Argv: []string{"sh", "-c", "printf '%s|%s|%s|%s' \"$AI_MEMORY_SESSION_ORIGIN\" \"$AI_MEMORY_AUTO_HANDOFF\" \"$TMPDIR\" \"$GLAB_CONFIG_DIR\" > " + marker},
 		Cwd:  base,
 		Env: map[string]string{
 			"AI_MEMORY_SESSION_ORIGIN": "automation",
 			"AI_MEMORY_AUTO_HANDOFF":   "off",
 			"TMPDIR":                   base,
+			"GLAB_CONFIG_DIR":          glabDir,
 		},
 		Labels: map[string]string{
 			"orq.tentativa_id": "ensaio-real-1",
@@ -484,7 +490,7 @@ func TestEnsaioRealIsoladoHC0123(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	esperado := "automation|off|" + base
+	esperado := "automation|off|" + base + "|" + glabDir
 	if string(conteudo) != esperado {
 		t.Fatalf("env real propagado = %q, esperava %q", string(conteudo), esperado)
 	}
@@ -495,7 +501,15 @@ func TestEnsaioRealIsoladoHC0123(t *testing.T) {
 		t.Fatalf("ReconciliarPorTentativa real = %+v, err=%v", cands, err)
 	}
 
-	// 4. Remove o terminal com segurança (kill -> finished -> rm na mesma conexão com core_id confirmado).
+	// Aguarda o processo terminar (state == "finished") para remoção segura comprovadamente ociosa.
+	for i := 0; i < 40; i++ {
+		if cur, errG := ad.ObterTerminal(ctx, term.Address); errG == nil && cur.State == "finished" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// 4. Remove o terminal com segurança (finished -> rm na mesma conexão com core_id confirmado).
 	if err := ad.RemoverTerminalSeguro(ctx, term, info.CoreID); err != nil {
 		t.Fatalf("RemoverTerminalSeguro real falhou: %v", err)
 	}

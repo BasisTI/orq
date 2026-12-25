@@ -26,6 +26,7 @@ const VersaoAPIDesktop = 20
 type VinculoInstancia struct {
 	ID                   int64   `json:"id"`
 	Coordenador          string  `json:"coordenador"`
+	DonoID               string  `json:"dono_id,omitempty"`
 	MaquinaID            int64   `json:"maquina_id"`
 	Runtime              string  `json:"runtime"`
 	CanalRuntime         string  `json:"canal_runtime"`
@@ -99,9 +100,9 @@ func carregarVinculoInstancia(ctx context.Context, q querier, id int64) (*Vincul
 		return nil, nil
 	}
 	var v VinculoInstancia
-	err := q.QueryRowContext(ctx, `SELECT id, coordenador, maquina_id, runtime, canal_runtime, core_id, pane_id, workspace_id, instancia_receptor_id, instancia_fingerprint, criado_em
+	err := q.QueryRowContext(ctx, `SELECT id, coordenador, dono_id, maquina_id, runtime, canal_runtime, core_id, pane_id, workspace_id, instancia_receptor_id, instancia_fingerprint, criado_em
 		FROM coordenador_vinculo_instancia WHERE id = ?`, id).
-		Scan(&v.ID, &v.Coordenador, &v.MaquinaID, &v.Runtime, &v.CanalRuntime, &v.CoreID, &v.PaneID, &v.WorkspaceID, &v.InstanciaReceptorID, &v.InstanciaFingerprint, &v.CriadoEm)
+		Scan(&v.ID, &v.Coordenador, &v.DonoID, &v.MaquinaID, &v.Runtime, &v.CanalRuntime, &v.CoreID, &v.PaneID, &v.WorkspaceID, &v.InstanciaReceptorID, &v.InstanciaFingerprint, &v.CriadoEm)
 	if semLinha(err) {
 		return nil, nil
 	}
@@ -111,8 +112,9 @@ func carregarVinculoInstancia(ctx context.Context, q querier, id int64) (*Vincul
 	return &v, nil
 }
 
-// ConsultarVinculoInstancia devolve a versão imutável de vínculo pelo id, respeitando
-// visibilidade do dono/máquina.
+// ConsultarVinculoInstancia devolve a versão imutável de vínculo pelo id, validando
+// estritamente o titular (dono_id) e a máquina originais gravados no vínculo histórico (B1).
+// Um segundo usuário que reutilize o nome do coordenador nunca lê vínculos históricos do anterior.
 func (s *Store) ConsultarVinculoInstancia(ctx context.Context, id int64) (*VinculoInstancia, error) {
 	if id <= 0 {
 		return nil, uso("vinculo_instancia_id obrigatório", "")
@@ -126,12 +128,15 @@ func (s *Store) ConsultarVinculoInstancia(ctx context.Context, id int64) (*Vincu
 		if v == nil {
 			return naoEncontrado(fmt.Sprintf("vínculo de instância %d não encontrado", id), "")
 		}
-		// Confere se o usuário enxerga o coordenador ou alguma onda ligada a este vínculo.
-		if _, err := s.coordVisivel(ctx, tx, "nome", v.Coordenador); err != nil {
-			if semLinha(err) {
+		if u, ok := UsuarioDoContexto(ctx); ok && !u.Gerente {
+			if v.DonoID == "" || v.DonoID != u.ID {
 				return naoEncontrado(fmt.Sprintf("vínculo de instância %d não encontrado", id), "")
 			}
-			return err
+		}
+		if agindo(ctx) {
+			if m, errM := maquinaLida(ctx, tx); errM == nil && m > 0 && v.MaquinaID > 0 && v.MaquinaID != m {
+				return naoEncontrado(fmt.Sprintf("vínculo de instância %d não encontrado", id), "")
+			}
 		}
 		out = v
 		return nil
@@ -143,9 +148,9 @@ func (s *Store) ConsultarVinculoInstancia(ctx context.Context, id int64) (*Vincu
 func (s *Store) criarVinculoInstancia(ctx context.Context, tx *tx, v VinculoInstancia) (int64, error) {
 	var id int64
 	err := tx.QueryRowContext(ctx, `INSERT INTO coordenador_vinculo_instancia
-		(coordenador, maquina_id, runtime, canal_runtime, core_id, pane_id, workspace_id, instancia_receptor_id, instancia_fingerprint, criado_em)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-		v.Coordenador, v.MaquinaID, v.Runtime, v.CanalRuntime, v.CoreID, v.PaneID, v.WorkspaceID, v.InstanciaReceptorID, v.InstanciaFingerprint, s.agora()).Scan(&id)
+		(coordenador, dono_id, maquina_id, runtime, canal_runtime, core_id, pane_id, workspace_id, instancia_receptor_id, instancia_fingerprint, criado_em)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+		v.Coordenador, v.DonoID, v.MaquinaID, v.Runtime, v.CanalRuntime, v.CoreID, v.PaneID, v.WorkspaceID, v.InstanciaReceptorID, v.InstanciaFingerprint, s.agora()).Scan(&id)
 	return id, err
 }
 

@@ -271,13 +271,10 @@ type hcTerminalRaw struct {
 
 func (t hcTerminalRaw) paraInfo() TerminalInfo {
 	st := ""
-	reported := t.Reported
 	if t.Status != nil {
 		st = t.Status.State
-		if st != "" {
-			reported = true
-		}
 	}
+	// B2: preserva fielmente t.Reported do protocolo hc 0.1.23 (nunca sobrescrever false para true).
 	return TerminalInfo{
 		Address:       t.Address,
 		Name:          t.Name,
@@ -289,7 +286,7 @@ func (t hcTerminalRaw) paraInfo() TerminalInfo {
 		Identity:      t.Identity,
 		Labels:        t.Labels,
 		Status:        st,
-		Reported:      reported,
+		Reported:      t.Reported,
 		Turn:          t.Turn,
 		Parent:        t.Parent,
 		DieWithParent: t.DieWithParent,
@@ -587,9 +584,11 @@ func (h *HerdrCore) Entregar(ctx context.Context, ped PedidoEntrega) (ResultadoE
 
 	sock := CaminhoSocketReceptor(h.DirEstado, ped.Vinculo.InstanciaReceptorID)
 	resp, err := EnviarParaReceptor(ctx, sock, RequisicaoReceptor{
+		Acao:                "entregar",
 		InstanciaReceptorID: ped.Vinculo.InstanciaReceptorID,
 		VinculoInstanciaID:  ped.Vinculo.ID,
 		ChaveOperacao:       ped.ChaveOperacao,
+		ChavesItens:         ped.ChavesItens,
 		TipoOperacao:        ped.TipoOperacao,
 		Texto:               ped.Texto,
 	})
@@ -646,6 +645,13 @@ func (h *HerdrCore) RemoverTerminalSeguro(ctx context.Context, expected Terminal
 		if atual.Labels[k] != v {
 			return fmt.Errorf("%w: label %s de %s divergiu; preservado", ErrInstanciaDiverge, k, expected.Address)
 		}
+	}
+
+	// B2: revalida ociosidade/ausência de atividade imediatamente antes de terminal.kill
+	// na mesma conexão, preservando caso o terminal tenha voltado a working após o plano.
+	if !atual.OciosoComprovado() {
+		return fmt.Errorf("%w: terminal %s está ativo ou inconclusivo (state=%s status=%q reported=%v); preservado",
+			ErrAtividadeInconclus, expected.Address, atual.State, atual.Status, atual.Reported)
 	}
 
 	// Se ainda vivo, mata e aguarda state == "finished" antes de chamar terminal.rm (A5).

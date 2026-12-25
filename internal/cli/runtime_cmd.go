@@ -1,0 +1,81 @@
+package cli
+
+import (
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/runtime"
+	"github.com/spf13/cobra"
+)
+
+// runtimeCmd expõe o subcomando `orq runtime receptor`, usado no bootstrap de workers
+// (via terminal.run) e disponível para coordenadores no Herdr Desktop (B4 / A1 / A2).
+func (a *App) runtimeCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "runtime",
+		Short: "Operações de runtime e receptor dedicado por instância (Herdr Desktop)",
+	}
+	var instanciaID, dirEstado, prefixoAck string
+	var vinculoID int64
+	receptorCmd := &cobra.Command{
+		Use:   "receptor --instancia <id> [--vinculo <id>] [--dir-estado <dir>] -- <comando> [args...]",
+		Short: "Inicia o receptor dedicado por instância sobre socket Unix exclusivo e encapsula o agente filho",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if instanciaID == "" {
+				instanciaID = runtime.GerarInstanciaID()
+			}
+			if dirEstado == "" {
+				var err error
+				dirEstado, err = central.DirPadrao(a.Env)
+				if err != nil {
+					return err
+				}
+			}
+			sink, err := runtime.IniciarSinkProcesso(runtime.OpcoesReceptorProcesso{
+				InstanciaID:        instanciaID,
+				VinculoInstanciaID: vinculoID,
+				DirEstado:          dirEstado,
+				Argv:               args,
+				Stdout:             a.Out,
+				Stderr:             a.Err,
+				PrefixoAck:         prefixoAck,
+			})
+			if err != nil {
+				return err
+			}
+			defer sink.Fechar()
+			rcp := &runtime.Receptor{
+				InstanciaID:        instanciaID,
+				VinculoInstanciaID: vinculoID,
+				DirEstado:          dirEstado,
+				Sink:               sink,
+			}
+			if err := rcp.Iniciar(); err != nil {
+				return err
+			}
+			defer rcp.Fechar()
+			fmt.Fprintf(a.Err, "orq runtime receptor ativo: instancia=%s socket=%s pid_filho=%d\n", instanciaID, rcp.SocketPath, sink.PID())
+
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			done := make(chan error, 1)
+			go func() { done <- sink.Aguardar() }()
+			select {
+			case <-ctx.Done():
+				return nil
+			case err := <-done:
+				return err
+			}
+		},
+	}
+	receptorCmd.Flags().StringVar(&instanciaID, "instancia", "", "identificador único da instância do receptor (padrão: gerado)")
+	receptorCmd.Flags().Int64Var(&vinculoID, "vinculo", 0, "vinculo_instancia_id autorizado")
+	receptorCmd.Flags().StringVar(&dirEstado, "dir-estado", "", "diretório de estado do orq (padrão: ORQ_STATE_DIR)")
+	receptorCmd.Flags().StringVar(&prefixoAck, "prefixo-ack", "", "prefixo de linha em stdout que confirma recebimento no agente filho")
+	cmd.AddCommand(receptorCmd)
+	return cmd
+}

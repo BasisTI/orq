@@ -143,7 +143,8 @@ const (
 // PedidoEntrega é uma entrega vinculada a uma instância autorizada e chave idempotente durável.
 type PedidoEntrega struct {
 	ChaveOperacao string                    `json:"chave_operacao"`
-	TipoOperacao  string                    `json:"tipo_operacao"` // despacho | aviso_pendencia | aviso_ci
+	ChavesItens   []string                  `json:"chaves_itens,omitempty"` // S12: deduplicação unitária por item/versão
+	TipoOperacao  string                    `json:"tipo_operacao"`          // despacho | aviso_pendencia | aviso_ci | mensagem
 	Vinculo       *central.VinculoInstancia `json:"vinculo"`
 	Texto         string                    `json:"texto"`
 }

@@ -513,6 +513,16 @@ func (s *Store) AssinarCI(ctx context.Context, coord *Coordenador, a AssinaturaC
 					return err
 				}
 			}
+		} else if coordNome != "" {
+			// S11: `ci assinar` sem --us herda o vínculo imutável e o runtime do coordenador registrado.
+			if cCoord, errC := s.coordPorNome(ctx, tx, coordNome); errC == nil {
+				if cCoord.Runtime == RuntimeHerdrCore {
+					if err := exigirAPIDesktop(ctx, "AssinarCI"); err != nil {
+						return err
+					}
+				}
+				vinculoID = cCoord.VinculoInstanciaID
+			}
 		}
 
 		agora := s.agora()
@@ -999,32 +1009,40 @@ func scanSinalCI(r scanner) (SinalCI, error) {
 // escopo (dono_id, maquina_id), sem jamais duplicar nem reabrir entregas já existentes (S1).
 func reconciliarEntregasSinalTx(ctx context.Context, tx *tx, sinalID int64, donoID string, maquinaID int64, forja, instancia, projeto string, mrIID int, job string) error {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT assinante, COALESCE(jobs_obrigatorios, '')
-		FROM ci_assinatura
-		WHERE ativa = TRUE AND dono_id = ? AND maquina_id = ? AND forja = ? AND instancia = ? AND projeto = ? AND mr_iid = ?
-		ORDER BY id`,
+		SELECT a.assinante, COALESCE(a.jobs_obrigatorios, ''), COALESCE(a.vinculo_instancia_id, w.vinculo_instancia_id)
+		FROM ci_assinatura a
+		LEFT JOIN onda w ON w.id = a.onda_id
+		WHERE a.ativa = TRUE AND a.dono_id = ? AND a.maquina_id = ? AND a.forja = ? AND a.instancia = ? AND a.projeto = ? AND a.mr_iid = ?
+		ORDER BY a.id`,
 		donoID, maquinaID, forja, instancia, projeto, mrIID)
 	if err != nil {
 		return err
 	}
-	var assinantes []string
+	type assVinculo struct {
+		ass       string
+		vinculoID *int64
+	}
+	var assinantes []assVinculo
 	for rows.Next() {
 		var ass, jobs string
-		if err := rows.Scan(&ass, &jobs); err != nil {
+		var vid *int64
+		if err := rows.Scan(&ass, &jobs, &vid); err != nil {
 			rows.Close()
 			return err
 		}
 		if jobCoincideFiltroCSV(jobs, job) {
-			assinantes = append(assinantes, ass)
+			assinantes = append(assinantes, assVinculo{ass: ass, vinculoID: vid})
 		}
 	}
 	if err := rows.Close(); err != nil {
 		return err
 	}
-	for _, ass := range assinantes {
+	for _, av := range assinantes {
+		// S11: grava vinculo_instancia_id na linha do aviso gerado, preservando a identidade
+		// mesmo se a assinatura for atualizada depois para outra onda.
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO ci_aviso_entrega (sinal_id, assinante) VALUES (?, ?)
-			ON CONFLICT (sinal_id, assinante) DO NOTHING`, sinalID, ass); err != nil {
+			INSERT INTO ci_aviso_entrega (sinal_id, assinante, vinculo_instancia_id) VALUES (?, ?, ?)
+			ON CONFLICT (sinal_id, assinante) DO NOTHING`, sinalID, av.ass, av.vinculoID); err != nil {
 			return err
 		}
 	}
@@ -1220,7 +1238,7 @@ func (s *Store) AvisosCIPendentes(ctx context.Context) ([]AvisoCI, error) {
 		sqlStr := `SELECT s.id, s.observacao_id, s.forja, s.instancia, s.projeto, COALESCE(s.project_id, ''), s.mr_iid, s.mr_url,
 			s.pipeline_id, s.pipeline_status, s.pipeline_source, s.sha, s.job, s.produtor, s.external_id, s.job_id, s.tentativa, s.status,
 			s.failure_reason, s.allow_failure, COALESCE(s.web_url, ''), s.iniciado_em, s.finalizado_em, s.conflito_identidade, s.diagnostico_antecipado, s.aceite, s.detectado_em,
-			e.assinante, COALESCE(a.coordenador, ''), COALESCE(a.pane_id, ''), a.onda_id, COALESCE(w.vinculo_instancia_id, a.vinculo_instancia_id)
+			e.assinante, COALESCE(a.coordenador, ''), COALESCE(a.pane_id, ''), a.onda_id, COALESCE(e.vinculo_instancia_id, a.vinculo_instancia_id, w.vinculo_instancia_id)
 			FROM ci_aviso_entrega e
 			JOIN ci_sinal s ON s.id = e.sinal_id
 			JOIN ci_observacao o ON o.id = s.observacao_id
@@ -1369,8 +1387,17 @@ func (s *Store) ConfirmarEntregaAvisoCI(ctx context.Context, emissor string, it 
 			}
 			return err
 		}
-		if exEmissor.Valid && exEmissor.String != "" && exEmissor.String != emissor {
-			return conflito("emissor_divergente", "reserva de aviso de CI pertence a outro emissor", "")
+		// B5: exige reserva ativa válida e titularidade estrita do emissor (recusa baixa sem reserva ou por outro emissor).
+		if exStatus == StatusAvisoEntregue && status == StatusAvisoEntregue && exEmissor.Valid && exEmissor.String == emissor {
+			return nil
+		}
+		if exStatus != StatusAvisoReservada {
+			return conflito("sem_reserva_ativa",
+				fmt.Sprintf("aviso de CI (%d/%s) está em estado %q e não possui reserva ativa para confirmação", it.SinalID, it.Assinante, exStatus),
+				"reserve o aviso via ReservarAvisosCI antes de confirmar entrega")
+		}
+		if !exEmissor.Valid || strings.TrimSpace(exEmissor.String) == "" || exEmissor.String != emissor {
+			return conflito("emissor_divergente", "reserva de aviso de CI não pertence a este emissor", "")
 		}
 		agora := s.agora()
 		switch status {

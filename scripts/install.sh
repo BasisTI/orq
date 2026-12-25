@@ -57,8 +57,25 @@ fi
 
 mkdir -p "$(dirname "$DEST")"
 chmod 0755 "${TMP}/${ASSET}"
-mv -f "${TMP}/${ASSET}" "${DEST}.new"
+cp "${TMP}/${ASSET}" "${DEST}.new"
+chmod 0755 "${DEST}.new"
+HAD_PREV=0
+if [ -f "$DEST" ]; then
+  cp "$DEST" "${DEST}.prev"
+  HAD_PREV=1
+fi
 mv -f "${DEST}.new" "$DEST"
+
+if ! "$DEST" version >/dev/null 2>&1; then
+  echo "falha na prova de execução de ${DEST}; restaurando binário anterior" >&2
+  if [ "$HAD_PREV" = "1" ]; then
+    mv -f "${DEST}.prev" "$DEST"
+  else
+    rm -f "$DEST"
+  fi
+  exit 1
+fi
+rm -f "${DEST}.prev"
 
 CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/orq"
 mkdir -p "$CFG_DIR"

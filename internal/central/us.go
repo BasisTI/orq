@@ -72,12 +72,19 @@ func (s *Store) carregarUS(ctx context.Context, q querier, clause string, args .
 	herdr := novoHerdrPorMaquina(q)
 	for i := range us {
 		u := &us[i]
-		// O pane é da máquina em que a onda executa.
+		// O pane é da máquina e do domínio de sessão em que a onda executa (B7).
 		var maquina int64
-		if err := q.QueryRowContext(ctx, `SELECT COALESCE(maquina_id, 0) FROM onda WHERE id = ?`, u.OndaID).Scan(&maquina); err != nil {
-			return nil, err
+		var rt, canal, coreID string
+		if s.ultima < 33 {
+			if err := q.QueryRowContext(ctx, `SELECT COALESCE(maquina_id, 0) FROM onda WHERE id = ?`, u.OndaID).Scan(&maquina); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := q.QueryRowContext(ctx, `SELECT COALESCE(maquina_id, 0), runtime, canal_runtime, core_id FROM onda WHERE id = ?`, u.OndaID).Scan(&maquina, &rt, &canal, &coreID); err != nil {
+				return nil, err
+			}
 		}
-		h, err := herdr.de(ctx, maquina)
+		h, err := herdr.deSessao(ctx, maquina, rt, canal, coreID)
 		if err != nil {
 			return nil, err
 		}

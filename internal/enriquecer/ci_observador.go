@@ -1764,8 +1764,10 @@ func (o *ObservadorCI) entregarAvisosPendentes(ctx context.Context, confirmados 
 		}
 		if err := entregar(ctx, av); err != nil {
 			if usandoReservaCI {
+				// B6: somente erro tipado ErrCIPreEnvio libera como falha_pre_envio;
+				// qualquer incerteza ou erro de transporte mantém incerta sem re-reservar.
 				stConf := central.StatusAvisoIncerta
-				if strings.Contains(err.Error(), "ocupado") || strings.Contains(err.Error(), "sem receptor") || strings.Contains(err.Error(), "pré-envio") || strings.Contains(err.Error(), "pre_envio") {
+				if errors.Is(err, ErrCIPreEnvio) {
 					stConf = central.StatusAvisoFalhaPreEnvio
 				}
 				_ = o.St.ConfirmarEntregaAvisoCI(ctx, emissorCI, chaveCI, stConf, err.Error())
@@ -1809,11 +1811,17 @@ func TextoAvisoCI(av central.AvisoCI) string {
 	}, linha)
 }
 
+// Erros tipados de entrega de CI (B6: nunca classificar incerteza como falha pré-envio por substring).
+var (
+	ErrCIPreEnvio = errors.New("falha pré-envio de aviso de CI")
+	ErrCIIncerto  = errors.New("entrega incerta de aviso de CI")
+)
+
 func (o *ObservadorCI) entregarViaHerdr(ctx context.Context, av central.AvisoCI) error {
 	if av.Vinculo != nil && av.Vinculo.Runtime == central.RuntimeHerdrCore {
 		// No herdr-core, o envio exige o canal exclusivo do receptor dedicado (A1/A2);
 		// nunca degrada para herdr legado nem terminal.send cego.
-		return fmt.Errorf("pré-envio: aviso CI em onda herdr-core bloqueado sem receptor dedicado configurado")
+		return fmt.Errorf("%w: aviso CI em onda herdr-core bloqueado sem receptor dedicado configurado", ErrCIPreEnvio)
 	}
 	if strings.TrimSpace(av.PaneID) == "" {
 		return nil // assinante sem pane do Herdr consome via CLI/API `orq ci sinais`

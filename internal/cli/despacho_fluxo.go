@@ -19,6 +19,7 @@ import (
 	"github.com/BasisTI/orq/internal/limpeza"
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
+	"github.com/BasisTI/orq/internal/runtime"
 	"github.com/spf13/cobra"
 )
 
@@ -60,6 +61,12 @@ func (a *App) storeSomenteLeitura(ctx context.Context) (api.Central, error) {
 }
 
 func (a *App) resolverAdaptadoresDespacho(herdrWorkers, seletor, validador, codexHooks string) despacho.Adaptadores {
+	return a.resolverAdaptadoresDespachoParaOnda(context.Background(), nil, nil, 0, herdrWorkers, seletor, validador, codexHooks)
+}
+
+// resolverAdaptadoresDespachoParaOnda resolve o runtime da onda/coordenador antes de
+// plano/executar/transicao e seleciona ExecHerdrCore para ondas herdr-core (B3 / A1 / A3 / A5).
+func (a *App) resolverAdaptadoresDespachoParaOnda(ctx context.Context, st api.Central, coord *central.Coordenador, ondaID int64, herdrWorkers, seletor, validador, codexHooks string) despacho.Adaptadores {
 	skillDir := strings.TrimSpace(a.Env("ORQ_SKILL_DIR"))
 	if herdrWorkers == "" && skillDir != "" {
 		herdrWorkers = filepath.Join(skillDir, "scripts", "herdr-workers.sh")
@@ -74,8 +81,59 @@ func (a *App) resolverAdaptadoresDespacho(herdrWorkers, seletor, validador, code
 		codexHooks = filepath.Join(skillDir, "scripts", "codex-confiar-hooks.sh")
 	}
 	ferr := enriquecer.Ferramentas{Env: a.Env, Timeout: 15 * time.Second}
+	var herdrAd despacho.HerdrAdapter = despacho.ExecHerdr{Ferramentas: ferr, WorkersScript: herdrWorkers}
+
+	rtResolvido := ""
+	canalResolvido := strings.TrimSpace(a.Env("HC_SESSION"))
+	var vinculo *central.VinculoInstancia
+	if st != nil {
+		if ondaID > 0 {
+			if o, err := st.VerOnda(ctx, ondaID); err == nil {
+				rtResolvido = o.Runtime
+				if o.CanalRuntime != "" {
+					canalResolvido = o.CanalRuntime
+				}
+				vinculo = o.VinculoInstancia
+			}
+		}
+		if rtResolvido == "" && coord != nil && coord.Nome != "" {
+			if cs, err := st.ListarCoords(ctx); err == nil {
+				for _, c := range cs {
+					if c.Nome == coord.Nome {
+						rtResolvido = c.Runtime
+						if c.CanalRuntime != "" {
+							canalResolvido = c.CanalRuntime
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+	if rtResolvido == "" {
+		_, errHerdr := ferr.Caminho("herdr")
+		_, errHC := ferr.Caminho("hc")
+		if id, err := runtime.DetectarAmbiente(a.Env, errHerdr == nil, errHC == nil); err == nil {
+			rtResolvido = id.Runtime
+			if id.Canal != "" {
+				canalResolvido = id.Canal
+			}
+		}
+	}
+	if rtResolvido == central.RuntimeHerdrCore {
+		dirEstado, _ := central.DirPadrao(a.Env)
+		herdrAd = &despacho.ExecHerdrCore{
+			Core: &runtime.HerdrCore{
+				Ferramentas: ferr,
+				Sessao:      canalResolvido,
+				DirEstado:   dirEstado,
+			},
+			Vinculo: vinculo,
+		}
+	}
+
 	return despacho.Adaptadores{
-		Herdr:     despacho.ExecHerdr{Ferramentas: ferr, WorkersScript: herdrWorkers},
+		Herdr:     herdrAd,
 		Git:       despacho.ExecGit{Ferramentas: ferr, CodexHooksScript: codexHooks},
 		Seletor:   despacho.ExecSeletor{ScriptPath: seletor},
 		Validador: despacho.ExecValidadorRelatorio{ScriptPath: validador},
@@ -138,8 +196,9 @@ func (a *App) despachoPlanoCmd() *cobra.Command {
 			if cmd.Flags().Changed("ciclo") {
 				cicloPtr = &ciclo
 			}
-			ad := a.resolverAdaptadoresDespacho(herdrWorkers, seletor, "", "")
-			res, err := despacho.PlanejarDespacho(cmd.Context(), st, a.coordSomenteLeitura(st), ad, despacho.OpcoesPlanoDespacho{
+			coordSL := a.coordSomenteLeitura(st)
+			ad := a.resolverAdaptadoresDespachoParaOnda(cmd.Context(), st, coordSL, ondaID, herdrWorkers, seletor, "", "")
+			res, err := despacho.PlanejarDespacho(cmd.Context(), st, coordSL, ad, despacho.OpcoesPlanoDespacho{
 				US:             ref,
 				OndaID:         ondaID,
 				Ciclo:          cicloPtr,
@@ -238,7 +297,7 @@ func (a *App) despachoExecutarCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			ad := a.resolverAdaptadoresDespacho(herdrWorkers, "", "", codexHooks)
+			ad := a.resolverAdaptadoresDespachoParaOnda(ctx, st, coord, ondaID, herdrWorkers, "", "", codexHooks)
 			res, err := despacho.ExecutarDespacho(ctx, st, coord, ad, despacho.OpcoesExecutar{
 				US:               ref,
 				OndaID:           ondaID,
@@ -343,13 +402,14 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 			if cmd.Flags().Changed("ciclo") {
 				cicloPtr = &ciclo
 			}
-			ad := a.resolverAdaptadoresDespacho(herdrWorkers, seletor, validador, codexHooks)
 			if plano {
 				st, err := a.storeSomenteLeitura(cmd.Context())
 				if err != nil {
 					return err
 				}
-				res, err := despacho.PlanejarTransicao(cmd.Context(), st, a.coordSomenteLeitura(st), ad, despacho.OpcoesPlanoTransicao{
+				coordSL := a.coordSomenteLeitura(st)
+				ad := a.resolverAdaptadoresDespachoParaOnda(cmd.Context(), st, coordSL, 0, herdrWorkers, seletor, validador, codexHooks)
+				res, err := despacho.PlanejarTransicao(cmd.Context(), st, coordSL, ad, despacho.OpcoesPlanoTransicao{
 					US:               ref,
 					Ciclo:            cicloPtr,
 					Rodada:           rodada,
@@ -380,6 +440,7 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			ad := a.resolverAdaptadoresDespachoParaOnda(ctx, st, coord, 0, herdrWorkers, seletor, validador, codexHooks)
 			raizes, err := limpeza.RaizesDe(a.Env)
 			if err != nil {
 				return err

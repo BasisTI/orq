@@ -78,5 +78,9 @@ func DiagnosticarSystemd(env func(string) string) DiagnosticoSystemd {
 		return d
 	}
 	d.SessaoUsuarioOK = true
+	if !d.UnidadeExiste {
+		d.Causa = "unidade " + NomeUnidadeSystemd + " não instalada em " + d.UnidadeCaminho
+		d.Correcao = "instale a unidade com `orq daemon instalar-servico`"
+	}
 	return d
 }

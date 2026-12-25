@@ -38,19 +38,22 @@ type EstadoRecibo struct {
 
 // RequisicaoReceptor trafega pelo canal exclusivo Unix socket do receptor da instância.
 type RequisicaoReceptor struct {
-	InstanciaReceptorID string `json:"instancia_receptor_id"`
-	VinculoInstanciaID  int64  `json:"vinculo_instancia_id,omitempty"`
-	ChaveOperacao       string `json:"chave_operacao"`
-	TipoOperacao        string `json:"tipo_operacao"`
-	Texto               string `json:"texto"`
+	Acao                string   `json:"acao,omitempty"` // entregar (padrão) | consultar
+	InstanciaReceptorID string   `json:"instancia_receptor_id"`
+	VinculoInstanciaID  int64    `json:"vinculo_instancia_id,omitempty"`
+	ChaveOperacao       string   `json:"chave_operacao"`
+	ChavesItens         []string `json:"chaves_itens,omitempty"` // S12: deduplicação por item/versão
+	TipoOperacao        string   `json:"tipo_operacao"`
+	Texto               string   `json:"texto"`
 }
 
 // RespostaReceptor é devolvida pelo receptor no canal exclusivo.
 type RespostaReceptor struct {
-	Estado    string `json:"estado"` // entregue | falha_pre_envio | incerta
-	ReciboID  string `json:"recibo_id,omitempty"`
-	Evidencia string `json:"evidencia,omitempty"`
-	Motivo    string `json:"motivo,omitempty"`
+	Estado    string                  `json:"estado"` // entregue | falha_pre_envio | incerta | ok
+	ReciboID  string                  `json:"recibo_id,omitempty"`
+	Evidencia string                  `json:"evidencia,omitempty"`
+	Motivo    string                  `json:"motivo,omitempty"`
+	Recibos   map[string]EstadoRecibo `json:"recibos,omitempty"` // preenchido em acao="consultar"
 }
 
 // Receptor é o servidor de canal exclusivo vinculado a uma única instância autorizada
@@ -181,45 +184,86 @@ func (r *Receptor) Processar(ctx context.Context, req RequisicaoReceptor) Respos
 			Motivo: fmt.Sprintf("vinculo_instancia_divergente: esperado %d, recebido %d", r.VinculoInstanciaID, req.VinculoInstanciaID),
 		}
 	}
-	chave := strings.TrimSpace(req.ChaveOperacao)
-	if chave == "" {
-		return RespostaReceptor{Estado: EntregaFalhaPre, Motivo: "chave_operacao obrigatória"}
+
+	// S12: consulta de recibos persistidos sem executar efeito.
+	if req.Acao == "consultar" {
+		chaves := req.ChavesItens
+		if len(chaves) == 0 && strings.TrimSpace(req.ChaveOperacao) != "" {
+			chaves = []string{strings.TrimSpace(req.ChaveOperacao)}
+		}
+		achados := make(map[string]EstadoRecibo, len(chaves))
+		for _, ch := range chaves {
+			if ex, ok := r.recibos[ch]; ok {
+				achados[ch] = ex
+			}
+		}
+		return RespostaReceptor{Estado: "ok", Recibos: achados}
 	}
 
-	// Etapa 2: deduplicação durável e recuperação de recibo persistido (A2 / R2 #2).
-	if ex, ok := r.recibos[chave]; ok {
-		switch ex.Estado {
-		case EntregaEntregue:
-			// Queda após recebimento no agente final e antes da confirmação na Central:
-			// devolve o recibo persistido sem repetir o efeito no agente final!
-			return RespostaReceptor{
-				Estado:    EntregaEntregue,
-				ReciboID:  ex.ReciboID,
-				Evidencia: ex.Evidencia,
+	// Lista de chaves unitárias a deduplicar (por item/versão quando reagrupado — S12).
+	chaves := make([]string, 0, len(req.ChavesItens)+1)
+	for _, c := range req.ChavesItens {
+		if c = strings.TrimSpace(c); c != "" {
+			chaves = append(chaves, c)
+		}
+	}
+	if len(chaves) == 0 {
+		ch := strings.TrimSpace(req.ChaveOperacao)
+		if ch == "" {
+			return RespostaReceptor{Estado: EntregaFalhaPre, Motivo: "chave_operacao obrigatória"}
+		}
+		chaves = []string{ch}
+	}
+
+	// Etapa 2: deduplicação durável por item/versão e recuperação de recibo persistido (A2 / S12).
+	var pendentes []string
+	var primeiroRecibo EstadoRecibo
+	for _, ch := range chaves {
+		if ex, ok := r.recibos[ch]; ok {
+			switch ex.Estado {
+			case EntregaEntregue:
+				if primeiroRecibo.ReciboID == "" {
+					primeiroRecibo = ex
+				}
+				continue
+			case "pendente", EntregaIncerta:
+				// Admissão pendente sem recibo ou efeito incerto: NUNCA confirma nem repete.
+				return RespostaReceptor{
+					Estado: EntregaIncerta,
+					Motivo: "operação já admitida anteriormente sem recibo final atribuível: " + ch,
+				}
+			case EntregaFalhaPre:
+				pendentes = append(pendentes, ch)
 			}
-		case "pendente", EntregaIncerta:
-			// Admissão pendente sem recibo ou efeito incerto: NUNCA confirma nem repete.
-			return RespostaReceptor{
-				Estado: EntregaIncerta,
-				Motivo: "operação já admitida anteriormente sem recibo final atribuível",
-			}
-		case EntregaFalhaPre:
-			// Falha comprovadamente pré-envio pode ser retentada.
+		} else {
+			pendentes = append(pendentes, ch)
+		}
+	}
+	if len(pendentes) == 0 {
+		// Todos os itens já possuem recibo final persistido: devolve sem repetir efeito!
+		return RespostaReceptor{
+			Estado:    EntregaEntregue,
+			ReciboID:  primeiroRecibo.ReciboID,
+			Evidencia: primeiroRecibo.Evidencia,
 		}
 	}
 
-	// Grava admissão durável com estado "pendente" ANTES de liberar ao agente final.
+	// Grava admissão durável com estado "pendente" para cada item ANTES de liberar ao agente final.
 	// Esta gravação NÃO confirma entrega à Central.
-	admissao := EstadoRecibo{
-		ChaveOperacao: chave,
-		TipoOperacao:  req.TipoOperacao,
-		Estado:        "pendente",
-		InstanciaID:   r.InstanciaID,
-		AtualizadoEm:  time.Now().UTC().Format(time.RFC3339Nano),
+	agora := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, ch := range pendentes {
+		r.recibos[ch] = EstadoRecibo{
+			ChaveOperacao: ch,
+			TipoOperacao:  req.TipoOperacao,
+			Estado:        "pendente",
+			InstanciaID:   r.InstanciaID,
+			AtualizadoEm:  agora,
+		}
 	}
-	r.recibos[chave] = admissao
 	if err := r.salvarRecibos(); err != nil {
-		delete(r.recibos, chave)
+		for _, ch := range pendentes {
+			delete(r.recibos, ch)
+		}
 		return RespostaReceptor{Estado: EntregaFalhaPre, Motivo: "falha ao persistir admissão durável: " + err.Error()}
 	}
 
@@ -232,40 +276,55 @@ func (r *Receptor) Processar(ctx context.Context, req RequisicaoReceptor) Respos
 	}
 
 	// Etapa 3: liberação única ao agente final e confirmação final apenas com evidência atribuível.
-	evidencia, err := r.Sink.EntregarAoAgente(ctx, chave, r.InstanciaID, req.Texto)
+	chaveSink := strings.Join(pendentes, "|")
+	evidencia, err := r.Sink.EntregarAoAgente(ctx, chaveSink, r.InstanciaID, req.Texto)
 	if err != nil {
+		estado := EntregaIncerta
 		if errors.Is(err, ErrPreEnvio) {
-			admissao.Estado = EntregaFalhaPre
-			admissao.Motivo = err.Error()
-			admissao.AtualizadoEm = time.Now().UTC().Format(time.RFC3339Nano)
-			r.recibos[chave] = admissao
-			_ = r.salvarRecibos()
-			return RespostaReceptor{Estado: EntregaFalhaPre, Motivo: err.Error()}
+			estado = EntregaFalhaPre
 		}
-		admissao.Estado = EntregaIncerta
-		admissao.Motivo = err.Error()
-		admissao.AtualizadoEm = time.Now().UTC().Format(time.RFC3339Nano)
-		r.recibos[chave] = admissao
+		ts := time.Now().UTC().Format(time.RFC3339Nano)
+		for _, ch := range pendentes {
+			rec := r.recibos[ch]
+			rec.Estado = estado
+			rec.Motivo = err.Error()
+			rec.AtualizadoEm = ts
+			r.recibos[ch] = rec
+		}
 		_ = r.salvarRecibos()
-		return RespostaReceptor{Estado: EntregaIncerta, Motivo: err.Error()}
+		return RespostaReceptor{Estado: estado, Motivo: err.Error()}
 	}
 	if strings.TrimSpace(evidencia) == "" {
-		admissao.Estado = EntregaIncerta
-		admissao.Motivo = "agente final não devolveu evidência atribuível à operação e à instância"
-		admissao.AtualizadoEm = time.Now().UTC().Format(time.RFC3339Nano)
-		r.recibos[chave] = admissao
+		motivo := "agente final não devolveu evidência atribuível à operação e à instância"
+		ts := time.Now().UTC().Format(time.RFC3339Nano)
+		for _, ch := range pendentes {
+			rec := r.recibos[ch]
+			rec.Estado = EntregaIncerta
+			rec.Motivo = motivo
+			rec.AtualizadoEm = ts
+			r.recibos[ch] = rec
+		}
 		_ = r.salvarRecibos()
-		return RespostaReceptor{Estado: EntregaIncerta, Motivo: admissao.Motivo}
+		return RespostaReceptor{Estado: EntregaIncerta, Motivo: motivo}
 	}
 
-	// Recibo final persistido após evidência atribuível.
+	// Recibo final persistido por item/versão após evidência atribuível; nunca ignorar erro de disco (S12).
 	reciboID := fmt.Sprintf("rec-%s-%d", r.InstanciaID, time.Now().UnixNano())
-	admissao.Estado = EntregaEntregue
-	admissao.ReciboID = reciboID
-	admissao.Evidencia = evidencia
-	admissao.AtualizadoEm = time.Now().UTC().Format(time.RFC3339Nano)
-	r.recibos[chave] = admissao
-	_ = r.salvarRecibos()
+	ts := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, ch := range pendentes {
+		rec := r.recibos[ch]
+		rec.Estado = EntregaEntregue
+		rec.ReciboID = reciboID
+		rec.Evidencia = evidencia
+		rec.AtualizadoEm = ts
+		r.recibos[ch] = rec
+	}
+	if err := r.salvarRecibos(); err != nil {
+		return RespostaReceptor{
+			Estado: EntregaIncerta,
+			Motivo: "falha ao persistir recibo final em disco (sem confirmar): " + err.Error(),
+		}
+	}
 
 	return RespostaReceptor{
 		Estado:    EntregaEntregue,
@@ -344,6 +403,21 @@ func EnviarParaReceptor(ctx context.Context, socketPath string, req RequisicaoRe
 		return RespostaReceptor{Estado: EntregaIncerta, Motivo: "resposta inválida do receptor: " + err.Error()}, ErrEntregaIncerta
 	}
 	return resp, nil
+}
+
+// ConsultarRecibosReceptor consulta os recibos persistidos no receptor dedicado por item/versão
+// sem executar nenhum efeito no agente final (S12: reconciliação após queda).
+func ConsultarRecibosReceptor(ctx context.Context, socketPath, instanciaID string, vinculoID int64, chaves []string) (map[string]EstadoRecibo, error) {
+	resp, err := EnviarParaReceptor(ctx, socketPath, RequisicaoReceptor{
+		Acao:                "consultar",
+		InstanciaReceptorID: instanciaID,
+		VinculoInstanciaID:  vinculoID,
+		ChavesItens:         chaves,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.Recibos, nil
 }
 
 func escreverJSONLinha(w net.Conn, v any) error {

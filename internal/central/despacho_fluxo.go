@@ -1036,21 +1036,48 @@ func (s *Store) IniciarDespachoExecucao(ctx context.Context, coord *Coordenador,
 		}
 
 		var novoID int64
-		err = tx.QueryRowContext(ctx, `
-			INSERT INTO despacho_execucao (
-				chave_idempotente, conteudo_hash, onda_id, projeto, ref, ciclo, rodada, papel, tentativa,
-				coordenador, maquina_id, titular_execucao, reserva_id, reserva_geracao,
-				despacho_controle_id, transicao_origem_id, versao_entrega, pr_url, sha,
-				politica_hash, escopo_efetivo, modelo_esperado, familia_esperada,
-				pacote_caminho, pacote_hash, etapa_atual, estado, criado_em, atualizado_em
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			RETURNING id`,
-			chave, hash, alvo.ondaID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, papel, p.Tentativa,
-			dono, maqID, titular, p.ReservaID, p.ReservaGeracao,
-			p.DespachoControleID, p.TransicaoOrigemID, p.VersaoEntrega, strings.TrimSpace(p.PRURL), strings.ToLower(strings.TrimSpace(p.SHA)),
-			strings.TrimSpace(p.PoliticaHash), escopoEfetivo, nullSeVazio(p.ModeloEsperado), nullSeVazio(p.FamiliaEsperada),
-			nullSeVazio(p.PacoteCaminho), nullSeVazio(p.PacoteHash), DespachoReservado, DespachoReservado, agora, agora,
-		).Scan(&novoID)
+		if s.ultima >= 33 {
+			var rtOnda, canalOnda, coreOnda string
+			var vinculoOnda *int64
+			_ = tx.QueryRowContext(ctx, `SELECT runtime, canal_runtime, core_id, vinculo_instancia_id FROM onda WHERE id = ?`, alvo.ondaID).
+				Scan(&rtOnda, &canalOnda, &coreOnda, &vinculoOnda)
+			if rtOnda == "" {
+				rtOnda = RuntimeHerdr
+			}
+			err = tx.QueryRowContext(ctx, `
+				INSERT INTO despacho_execucao (
+					chave_idempotente, conteudo_hash, onda_id, projeto, ref, ciclo, rodada, papel, tentativa,
+					coordenador, maquina_id, titular_execucao, reserva_id, reserva_geracao,
+					despacho_controle_id, transicao_origem_id, versao_entrega, pr_url, sha,
+					politica_hash, escopo_efetivo, modelo_esperado, familia_esperada,
+					pacote_caminho, pacote_hash, etapa_atual, estado, criado_em, atualizado_em,
+					runtime, canal_runtime, core_id, vinculo_instancia_id
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				RETURNING id`,
+				chave, hash, alvo.ondaID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, papel, p.Tentativa,
+				dono, maqID, titular, p.ReservaID, p.ReservaGeracao,
+				p.DespachoControleID, p.TransicaoOrigemID, p.VersaoEntrega, strings.TrimSpace(p.PRURL), strings.ToLower(strings.TrimSpace(p.SHA)),
+				strings.TrimSpace(p.PoliticaHash), escopoEfetivo, nullSeVazio(p.ModeloEsperado), nullSeVazio(p.FamiliaEsperada),
+				nullSeVazio(p.PacoteCaminho), nullSeVazio(p.PacoteHash), DespachoReservado, DespachoReservado, agora, agora,
+				rtOnda, canalOnda, coreOnda, vinculoOnda,
+			).Scan(&novoID)
+		} else {
+			err = tx.QueryRowContext(ctx, `
+				INSERT INTO despacho_execucao (
+					chave_idempotente, conteudo_hash, onda_id, projeto, ref, ciclo, rodada, papel, tentativa,
+					coordenador, maquina_id, titular_execucao, reserva_id, reserva_geracao,
+					despacho_controle_id, transicao_origem_id, versao_entrega, pr_url, sha,
+					politica_hash, escopo_efetivo, modelo_esperado, familia_esperada,
+					pacote_caminho, pacote_hash, etapa_atual, estado, criado_em, atualizado_em
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				RETURNING id`,
+				chave, hash, alvo.ondaID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, papel, p.Tentativa,
+				dono, maqID, titular, p.ReservaID, p.ReservaGeracao,
+				p.DespachoControleID, p.TransicaoOrigemID, p.VersaoEntrega, strings.TrimSpace(p.PRURL), strings.ToLower(strings.TrimSpace(p.SHA)),
+				strings.TrimSpace(p.PoliticaHash), escopoEfetivo, nullSeVazio(p.ModeloEsperado), nullSeVazio(p.FamiliaEsperada),
+				nullSeVazio(p.PacoteCaminho), nullSeVazio(p.PacoteHash), DespachoReservado, DespachoReservado, agora, agora,
+			).Scan(&novoID)
+		}
 		if err != nil {
 			return err
 		}

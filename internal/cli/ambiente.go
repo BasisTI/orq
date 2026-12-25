@@ -83,16 +83,23 @@ func ambientePlugin(env func(string) string) (func(string) string, map[string]st
 			legadoVars = lerAmbientePlugin(filepath.Join(dirLegado, ArquivoAmbientePlugin))
 		}
 	}
+	urlProc := strings.TrimSpace(env("ORQ_SERVIDOR_URL"))
 	// Evita mistura silenciosa entre credencial (ORQ_TOKEN_MAQUINA) e URL (ORQ_SERVIDOR_URL)
-	// de perfis diferentes quando o arquivo XDG já define um deles (A7).
+	// de perfis diferentes entre processo, XDG e plugin legado (A7 + B8).
 	xdgDefinePerfil := xdgVars["ORQ_SERVIDOR_URL"] != "" || xdgVars["ORQ_TOKEN_MAQUINA"] != ""
 	for k, v := range legadoVars {
 		if xdgDefinePerfil && (k == "ORQ_SERVIDOR_URL" || k == "ORQ_TOKEN_MAQUINA") {
 			continue
 		}
+		if k == "ORQ_TOKEN_MAQUINA" && urlProc != "" && legadoVars["ORQ_SERVIDOR_URL"] != "" && strings.TrimSpace(legadoVars["ORQ_SERVIDOR_URL"]) != urlProc {
+			continue
+		}
 		extra[k] = v
 	}
 	for k, v := range xdgVars {
+		if k == "ORQ_TOKEN_MAQUINA" && urlProc != "" && xdgVars["ORQ_SERVIDOR_URL"] != "" && strings.TrimSpace(xdgVars["ORQ_SERVIDOR_URL"]) != urlProc {
+			continue
+		}
 		extra[k] = v
 	}
 	if len(extra) == 0 {
@@ -125,7 +132,7 @@ func lerAmbientePlugin(path string) map[string]string {
 		l = strings.TrimPrefix(l, "export ")
 		k, v, ok := strings.Cut(l, "=")
 		k = strings.TrimSpace(k)
-		if !ok || !strings.HasPrefix(k, "ORQ_") {
+		if !ok || (!strings.HasPrefix(k, "ORQ_") && k != "HC_SESSION") {
 			continue
 		}
 		v = strings.TrimSpace(v)

@@ -207,13 +207,24 @@ func (s *Store) vincularCoord(ctx context.Context, tx *tx, nome string, r Regist
 	if r.CoreID != "" || (temAnterior && rtEfetivo != rtAtual) {
 		coreEfetivo = r.CoreID
 	}
+	// S10: ao mudar endereço, core, canal ou runtime sem informar --receptor, NUNCA herdar
+	// instancia_receptor_id nem instancia_fingerprint do vínculo anterior (preserva vínculo antigo
+	// intacto para ondas abertas e cria vínculo limpo para o novo destino).
+	mudouDestino := (temAnterior && rtEfetivo != rtAtual) ||
+		(r.Pane != "" && (paneAtual == nil || *paneAtual != r.Pane)) ||
+		(r.CoreID != "" && r.CoreID != coreAtual) ||
+		(r.CanalRuntime != "" && r.CanalRuntime != canalAtual)
 	receptorEfetivo := receptorAtual
-	if r.InstanciaReceptorID != "" || (temAnterior && rtEfetivo != rtAtual) {
+	if r.InstanciaReceptorID != "" {
 		receptorEfetivo = r.InstanciaReceptorID
+	} else if mudouDestino {
+		receptorEfetivo = ""
 	}
 	fpEfetivo := fpAtual
-	if r.InstanciaFingerprint != "" || (temAnterior && rtEfetivo != rtAtual) {
+	if r.InstanciaFingerprint != "" {
 		fpEfetivo = r.InstanciaFingerprint
+	} else if mudouDestino {
+		fpEfetivo = ""
 	}
 	paneEfetivo := paneAtual
 	if r.Pane != "" {
@@ -308,6 +319,7 @@ func (s *Store) vincularCoord(ctx context.Context, tx *tx, nome string, r Regist
 	if mudouVinculo && (paneStr != "" || rtEfetivo == RuntimeHerdrCore || receptorEfetivo != "" || coreEfetivo != "") {
 		novoID, err := s.criarVinculoInstancia(ctx, tx, VinculoInstancia{
 			Coordenador:          nome,
+			DonoID:               quem.ID,
 			MaquinaID:            m,
 			Runtime:              rtEfetivo,
 			CanalRuntime:         canalEfetivo,

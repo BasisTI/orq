@@ -38,7 +38,8 @@ type Destino struct {
 	Coordenador   string
 	Pane          string // pane do Herdr ou address no herdr-core
 	Vinculo       *central.VinculoInstancia
-	ChaveOperacao string // chave idempotente durável da operação/lote
+	ChaveOperacao string   // chave idempotente durável da operação/lote
+	ChavesItens   []string // S12: chaves unitárias por item/versão (resiliente a reagrupamento A+B -> A+C)
 }
 
 // Roteado encaminha o aviso conforme o runtime fixado na onda:
@@ -66,6 +67,7 @@ func (r Roteado) Avisar(ctx context.Context, d Destino, texto string) error {
 		}
 		res, err := hc.Entregar(ctx, runtime.PedidoEntrega{
 			ChaveOperacao: chave,
+			ChavesItens:   d.ChavesItens,
 			TipoOperacao:  "aviso_pendencia",
 			Vinculo:       d.Vinculo,
 			Texto:         texto,
@@ -427,15 +429,25 @@ func (s *Servico) Avisar(ctx context.Context) error {
 		}
 		texto := TextoAvisoLote(enviar, baseURL)
 		chavesLote := make([]string, 0, len(reservadas))
+		chavesItens := make([]string, 0, len(reservadas))
 		for _, r := range reservadas {
 			chavesLote = append(chavesLote, r.Chave)
+			if len(r.ItensVersao) > 0 {
+				for cod, ver := range r.ItensVersao {
+					chavesItens = append(chavesItens, fmt.Sprintf("aviso:%s:%s:%s:%s:v%d", r.Coordenador, central.TipoEfeitoRespostaItem, r.Referencia, cod, ver))
+				}
+			} else {
+				chavesItens = append(chavesItens, r.Chave)
+			}
 		}
 		sort.Strings(chavesLote)
+		sort.Strings(chavesItens)
 		err := s.Av.Avisar(ctx, Destino{
 			Coordenador:   g.coord,
 			Pane:          g.pane,
 			Vinculo:       g.vinculo,
 			ChaveOperacao: strings.Join(chavesLote, "|"),
+			ChavesItens:   chavesItens,
 		}, texto)
 		switch {
 		case err == nil:

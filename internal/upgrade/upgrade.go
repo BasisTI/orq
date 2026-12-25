@@ -29,7 +29,12 @@ const (
 
 // Opcoes ajusta uma execução do upgrade.
 type Opcoes struct {
-	Ref string
+	Ref   string
+	Canal string // S13: canal explícito ("release", "plugin", "go" ou vazio)
+	// ReleaseBaseURL permite sobrepor a URL base da release (usado em testes).
+	ReleaseBaseURL string
+	// DestinoRelease sobrepõe o destino do binário no canal release (padrão ~/.local/bin/orq).
+	DestinoRelease string
 	// Log recebe o andamento, uma linha por etapa; pode ser nil.
 	Log func(format string, args ...any)
 	// EsperaParada é quanto esperar o daemon antigo soltar a trava; zero usa 30 s.
@@ -125,6 +130,9 @@ func Executar(ctx context.Context, a Ambiente, o Opcoes) (*Resultado, error) {
 	if err := ValidarRef(o.Ref); err != nil {
 		return nil, &output.Error{Code: "uso", Cause: err.Error(), Exit: output.ExitUsage}
 	}
+	if err := ValidarCanal(o.Canal); err != nil {
+		return nil, &output.Error{Code: "uso", Cause: err.Error(), Exit: output.ExitUsage}
+	}
 	if o.Log == nil {
 		o.Log = func(string, ...any) {}
 	}
@@ -141,9 +149,50 @@ func Executar(ctx context.Context, a Ambiente, o Opcoes) (*Resultado, error) {
 	hoje := temRotulo(antes, RotuloGoInstall)
 	plugin, errPlugin := a.pluginRaiz(ctx)
 
+	// S13: canal explícito "release" usa exclusivamente GitHub Releases (checksum + troca atômica + reversão).
+	if o.Canal == CanalRelease {
+		baseURL := strings.TrimSpace(o.ReleaseBaseURL)
+		if baseURL == "" {
+			baseURL = fmt.Sprintf("https://github.com/%s/releases/download/%s", RepoPlugin, o.Ref)
+		}
+		dest := strings.TrimSpace(o.DestinoRelease)
+		if dest == "" {
+			home := a.Env("HOME")
+			if home == "" {
+				return nil, &output.Error{Code: "uso", Cause: "HOME não definido para instalar binário de release", Exit: output.ExitUsage}
+			}
+			dest = filepath.Join(home, ".local", "bin", "orq")
+		}
+		tmpDir, err := os.MkdirTemp("", "orq-release-")
+		if err != nil {
+			r.etapa("release", estadoFalha, err.Error())
+			return r, err
+		}
+		defer os.RemoveAll(tmpDir)
+		o.Log("baixando release %s de %s", o.Ref, baseURL)
+		novoBin, err := BaixarEValidarRelease(ctx, OpcoesRelease{BaseURL: baseURL, Versao: o.Ref}, tmpDir)
+		if err != nil {
+			r.etapa("release", estadoFalha, err.Error())
+			return r, &output.Error{Code: "upgrade_incompleto", Cause: err.Error(), Exit: output.ExitConflict}
+		}
+		err = TrocarBinarioAtomico(dest, novoBin, func(bin string) error {
+			cmd := exec.CommandContext(ctx, bin, "version")
+			return cmd.Run()
+		})
+		if err != nil {
+			r.etapa("release", estadoFalha, err.Error())
+			return r, &output.Error{Code: "upgrade_incompleto", Cause: err.Error(), Exit: output.ExitConflict}
+		}
+		r.etapa("release", estadoOK, dest+" ("+o.Ref+")")
+		r.OK = true
+		return r, nil
+	}
+
 	var instalados []string // rótulos dos que o upgrade atualizou
-	// go install
+	// go install (pulado quando --canal plugin)
 	switch {
+	case o.Canal == CanalPlugin:
+		r.etapa("go install", estadoPulou, "canal explícito=plugin")
 	case !hoje:
 		r.etapa("go install", estadoPulou, "não há orq do go install distinto do do plugin")
 	default:
@@ -155,9 +204,11 @@ func Executar(ctx context.Context, a Ambiente, o Opcoes) (*Resultado, error) {
 			instalados = append(instalados, RotuloGoInstall)
 		}
 	}
-	// plugin
+	// plugin (pulado quando --canal go)
 	var pluginAtual string
 	switch {
+	case o.Canal == CanalGo:
+		r.etapa("plugin", estadoPulou, "canal explícito=go")
 	case errors.Is(errPlugin, errNaoInstalado):
 		r.etapa("plugin", estadoPulou, errPlugin.Error())
 	case errPlugin != nil:

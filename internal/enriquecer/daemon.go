@@ -61,6 +61,9 @@ type Daemon struct {
 	Pulso Pulso
 	// DirEstado, se não vazio, recebe a marca de envios suspensos (ArquivoSuspensao).
 	DirEstado string
+	// EventosDesktop, se não nulo, mantém assinatura única por canal herdr-core (hc events.subscribe),
+	// reconciliando snapshot ao receber eventos ou missed (S9 / A6, separado do cursor da #149).
+	EventosDesktop func(ctx context.Context, aoEvento func()) error
 
 	semEnvios atomic.Bool
 
@@ -168,6 +171,13 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 		go func() {
 			defer wg.Done()
 			d.assinatura(ctx, panes, sinalizar)
+		}()
+	}
+	if d.EventosDesktop != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = d.EventosDesktop(ctx, sinalizar)
 		}()
 	}
 	d.logf("início", "orq daemon no ar (tick %s, socket %s, limpeza automática %s, pendências %s)", tick, valorOu(d.Socket, "desligado"), map[bool]string{true: "ligada", false: "desligada"}[d.Limpeza != nil], map[bool]string{true: "ligadas", false: "desligadas"}[d.Pendencias != nil])
