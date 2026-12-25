@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -80,6 +81,12 @@ type Receptor struct {
 	ln      net.Listener
 	done    chan struct{}
 	connsWG sync.WaitGroup
+
+	connsMu sync.Mutex
+	ociosas map[net.Conn]struct{}
+
+	lockFile *os.File
+	sockInfo os.FileInfo
 }
 
 // GerarInstanciaID cria um identificador aleatório opaco para o receptor da instância.
@@ -99,6 +106,8 @@ func (r *Receptor) caminhoLog() string {
 }
 
 // Iniciar abre o socket Unix exclusivo (0600), carrega recibos persistidos e passa a atender.
+// Toma antes um flock exclusivo não bloqueante da instância para impedir sobreposição de um
+// sucessor com o mesmo ID enquanto este receptor ainda drena (B4 R6/R7).
 func (r *Receptor) Iniciar() error {
 	if strings.TrimSpace(r.InstanciaID) == "" {
 		return errors.New("instancia_id obrigatório no receptor")
@@ -115,31 +124,81 @@ func (r *Receptor) Iniciar() error {
 	if err := os.MkdirAll(filepath.Dir(r.SocketPath), 0o700); err != nil {
 		return err
 	}
-	if err := r.carregarRecibos(); err != nil {
+	lockPath := r.SocketPath + ".lock"
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("abrir trava de posse do receptor %s: %w", lockPath, err)
+	}
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lf.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return fmt.Errorf("receptor já ativo para instância %s (%s)", r.InstanciaID, lockPath)
+		}
+		return fmt.Errorf("travar posse do receptor %s: %w", lockPath, err)
+	}
+	r.lockFile = lf
+	falhar := func(err error) error {
+		r.liberarLock()
 		return err
 	}
+	if err := r.carregarRecibos(); err != nil {
+		return falhar(err)
+	}
+	// Somente sob posse exclusiva remove eventual socket órfão anterior.
 	_ = os.Remove(r.SocketPath)
 	ln, err := net.Listen("unix", r.SocketPath)
 	if err != nil {
-		return err
+		return falhar(err)
+	}
+	if ul, ok := ln.(*net.UnixListener); ok {
+		// O caminho do socket deve permanecer no disco durante todo o dreno de Fechar().
+		ul.SetUnlinkOnClose(false)
 	}
 	_ = os.Chmod(r.SocketPath, 0o600)
+	r.sockInfo, _ = os.Lstat(r.SocketPath)
 	r.ln = ln
 	r.done = make(chan struct{})
+	r.connsMu.Lock()
+	if r.ociosas == nil {
+		r.ociosas = map[net.Conn]struct{}{}
+	}
+	r.connsMu.Unlock()
 	go r.servir()
 	return nil
 }
 
-// Fechar encerra o listener do receptor, aguarda as conexões ativas concluírem recibo e resposta
-// JSON e só então remove o arquivo de socket (preservando o log de recibos) (B4 R6).
+func (r *Receptor) liberarLock() {
+	if r.lockFile == nil {
+		return
+	}
+	_ = syscall.Flock(int(r.lockFile.Fd()), syscall.LOCK_UN)
+	_ = r.lockFile.Close()
+	r.lockFile = nil
+}
+
+// Fechar encerra o listener (preservando o caminho do socket), interrompe conexões ociosas sem
+// pedido, aguarda as conexões ativas concluírem recibo e resposta JSON, remove o socket apenas
+// se ainda for o mesmo inode que este receptor criou e libera o flock de posse por último
+// (preservando o log de recibos) (B4 R6/R7).
 func (r *Receptor) Fechar() error {
 	if r.ln == nil {
 		return nil
 	}
 	err := r.ln.Close()
 	<-r.done
+	r.connsMu.Lock()
+	for c := range r.ociosas {
+		_ = c.SetReadDeadline(time.Now())
+	}
+	r.connsMu.Unlock()
 	r.connsWG.Wait()
-	_ = os.Remove(r.SocketPath)
+	if r.sockInfo != nil {
+		if cur, lerr := os.Lstat(r.SocketPath); lerr == nil && os.SameFile(cur, r.sockInfo) {
+			_ = os.Remove(r.SocketPath)
+		}
+	}
+	r.liberarLock()
+	r.ln = nil
 	return err
 }
 
@@ -150,7 +209,16 @@ func (r *Receptor) servir() {
 		if err != nil {
 			return
 		}
+		// Deadline inicial definido antes de marcar como ociosa, para que Fechar possa
+		// interromper a espera do primeiro pedido sem corrida com o SetDeadline da conexão.
+		_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
 		r.connsWG.Add(1)
+		r.connsMu.Lock()
+		if r.ociosas == nil {
+			r.ociosas = map[net.Conn]struct{}{}
+		}
+		r.ociosas[conn] = struct{}{}
+		r.connsMu.Unlock()
 		go func(c net.Conn) {
 			defer r.connsWG.Done()
 			r.tratarConexao(c)
@@ -158,14 +226,22 @@ func (r *Receptor) servir() {
 	}
 }
 
+func (r *Receptor) removerOciosa(conn net.Conn) {
+	r.connsMu.Lock()
+	delete(r.ociosas, conn)
+	r.connsMu.Unlock()
+}
+
 func (r *Receptor) tratarConexao(conn net.Conn) {
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	defer r.removerOciosa(conn)
 	sc := bufio.NewScanner(conn)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	if !sc.Scan() {
 		return
 	}
+	// Primeira linha recebida: a conexão deixa de ser "ociosa sem pedido" e pode drenar.
+	r.removerOciosa(conn)
 	var req RequisicaoReceptor
 	if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
 		_ = escreverJSONLinha(conn, RespostaReceptor{Estado: EntregaFalhaPre, Motivo: "requisição inválida"})
