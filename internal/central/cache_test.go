@@ -140,3 +140,42 @@ func TestSessaoHerdrReferencia(t *testing.T) {
 		}
 	}
 }
+
+func TestPaneCoordApresentacao(t *testing.T) {
+	sessao := &SessaoHerdr{
+		Workspaces: map[string]WorkspaceHerdr{"w1": {Rotulo: "Assistente"}},
+		Tabs:       map[string]TabHerdr{"w1:t1": {Rotulo: "aba"}},
+		Panes: map[string]PaneHerdr{
+			"w1:p1": {Status: "idle", Agente: "claude", Nome: "agente", Rotulo: "  roadmap-2e  ", WorkspaceID: "w1", TabID: "w1:t1"},
+			"w1:p2": {Status: "idle", Agente: "claude", Nome: "agente", Rotulo: "", WorkspaceID: "w1", TabID: "w1:t1"},
+			"w1:p3": {Status: "idle", Agente: "claude", Nome: "agente", Rotulo: "   \t ", WorkspaceID: "w1", TabID: "w1:t1"},
+		},
+	}
+	hOK := herdrCache{linha: &Cache{}, sessao: sessao}
+	if got := hOK.paneCoordApresentacao(ptr("w1:p1"), false); got.Indisponivel || got.Rotulo != "roadmap-2e" {
+		t.Fatalf("p1 = %+v, quer rotulo roadmap-2e", got)
+	}
+	if got := hOK.paneCoordApresentacao(ptr("w1:p2"), false); !got.Indisponivel || got.Rotulo != "" || got.Motivo != "sem_rotulo" {
+		t.Fatalf("p2 sem rotulo = %+v", got)
+	}
+	if got := hOK.paneCoordApresentacao(ptr("w1:p3"), false); !got.Indisponivel || got.Rotulo != "" || got.Motivo != "sem_rotulo" {
+		t.Fatalf("p3 so espacos = %+v", got)
+	}
+	if got := hOK.paneCoordApresentacao(ptr("w1:p9"), false); !got.Indisponivel || got.Motivo != "pane_ausente" {
+		t.Fatalf("p9 ausente = %+v", got)
+	}
+	if got := hOK.paneCoordApresentacao(nil, false); !got.Indisponivel || got.Motivo != "sem_pane" {
+		t.Fatalf("nil = %+v", got)
+	}
+	if got := hOK.paneCoordApresentacao(ptr("w1:p1"), true); !got.Indisponivel || got.Motivo != "maquina_offline" {
+		t.Fatalf("offline = %+v", got)
+	}
+	hErro := herdrCache{linha: &Cache{Erro: &Erro{Codigo: "falha_comando"}}, sessao: sessao}
+	if got := hErro.paneCoordApresentacao(ptr("w1:p1"), false); !got.Indisponivel || got.Rotulo != "" || got.Motivo != "erro_herdr" {
+		t.Fatalf("com erro = %+v", got)
+	}
+	hSem := herdrCache{}
+	if got := hSem.paneCoordApresentacao(ptr("w1:p1"), false); !got.Indisponivel || got.Motivo != "sem_sessao" {
+		t.Fatalf("sem sessao = %+v", got)
+	}
+}

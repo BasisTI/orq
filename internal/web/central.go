@@ -60,6 +60,7 @@ type ondaVista struct {
 	Href, Titulo, Ate    string
 	Ordem, Dono, donoID  string
 	Maquina              *MaqVista
+	PaneCoord            PaneCoordVista
 	Concluida, Encerrada bool
 	Feitas               int
 	US                   []usVista
@@ -92,13 +93,17 @@ var rotuloAte = map[string]string{"plano": "plano", "mr-pronta": "MR pronta", "m
 
 // vistaCoords converte o snapshot no que a página mostra. Do Herdr sai só o estado do agente:
 // nome, pane e workspace ficam de fora.
-func (s *Servidor) vistaCoords(snap central.Snapshot) []coordVista {
+func (s *Servidor) vistaCoords(snap central.Snapshot, panes map[int64]central.PaneCoordApresentacao) []coordVista {
 	out := make([]coordVista, 0, len(snap.Coordenadores))
 	for _, c := range snap.Coordenadores {
 		cv := coordVista{Nome: c.Nome, Ondas: []ondaVista{}}
 		cv.Agente, cv.AgenteVencido = s.agente(c.Herdr)
 		for _, o := range c.Ondas {
-			ov := ondaVista{Dono: nomeDono(o.Dono), donoID: nomeDonoID(o.Dono), Maquina: maqDaOnda(o), ID: o.ID, Href: "/onda/" + strconv.FormatInt(o.ID, 10), Titulo: o.Titulo, Ate: rotuloAte[o.AutorizacaoAte], Ordem: o.Ordem, Encerrada: o.EncerradaEm != nil}
+			var proj *central.PaneCoordApresentacao
+			if p, ok := panes[o.ID]; ok {
+				proj = &p
+			}
+			ov := ondaVista{Dono: nomeDono(o.Dono), donoID: nomeDonoID(o.Dono), Maquina: maqDaOnda(o), PaneCoord: paneCoordDe(o, proj), ID: o.ID, Href: "/onda/" + strconv.FormatInt(o.ID, 10), Titulo: o.Titulo, Ate: rotuloAte[o.AutorizacaoAte], Ordem: o.Ordem, Encerrada: o.EncerradaEm != nil}
 			if ov.Ate == "" {
 				ov.Ate = o.AutorizacaoAte
 			}
@@ -166,14 +171,14 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	snap, err := s.fonte().Snapshot(ctx, true)
+	sw, err := s.fonte().SnapshotWeb(ctx, true)
 	if err != nil {
 		s.falha(w, r, err, "/")
 		return
 	}
 	var alvo *ondaVista
 	var coord string
-	for _, cv := range s.vistaCoords(snap) {
+	for _, cv := range s.vistaCoords(sw.Snapshot, sw.PanesCoord) {
 		for _, o := range cv.Ondas {
 			if o.ID == id {
 				o := o

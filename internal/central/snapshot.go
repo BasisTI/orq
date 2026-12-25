@@ -31,6 +31,14 @@ type CoordSnapshot struct {
 	Ondas []Onda `json:"ondas"`
 }
 
+// SnapshotWeb é a leitura consolidada exclusiva do servidor web, na mesma transação do Snapshot:
+// devolve o Snapshot público intacto junto com a projeção local de apresentação dos panes dos
+// coordenadores por onda (indexada por onda.ID). Não cruza a API nem altera o JSON.
+type SnapshotWeb struct {
+	Snapshot
+	PanesCoord map[int64]PaneCoordApresentacao
+}
+
 // SnapshotProprio é o Snapshot só das ondas de quem pede, mesmo sendo Gerente: é o do daemon e
 // de tudo que age na máquina.
 func (s *Store) SnapshotProprio(ctx context.Context, incluirEncerradas bool) (Snapshot, error) {
@@ -39,7 +47,23 @@ func (s *Store) SnapshotProprio(ctx context.Context, incluirEncerradas bool) (Sn
 
 // Snapshot lê o que quem pede vê, numa transação só. Por padrão traz só as ondas abertas.
 func (s *Store) Snapshot(ctx context.Context, incluirEncerradas bool) (Snapshot, error) {
-	snap := Snapshot{Versao: VersaoSnapshot, GeradoEm: s.agora(), Coordenadores: []CoordSnapshot{}, Projetos: []ProjetoTom{}, Maquinas: []Maquina{}}
+	sw, err := s.snapshot(ctx, incluirEncerradas, false)
+	return sw.Snapshot, err
+}
+
+// SnapshotWeb lê o Snapshot e a projeção local de rótulos dos panes dos coordenadores na mesma
+// transação de leitura, sem consultas por cartão e sem alterar o contrato JSON do Snapshot.
+func (s *Store) SnapshotWeb(ctx context.Context, incluirEncerradas bool) (SnapshotWeb, error) {
+	return s.snapshot(ctx, incluirEncerradas, true)
+}
+
+func (s *Store) snapshot(ctx context.Context, incluirEncerradas, comPanesCoord bool) (SnapshotWeb, error) {
+	sw := SnapshotWeb{
+		Snapshot: Snapshot{Versao: VersaoSnapshot, GeradoEm: s.agora(), Coordenadores: []CoordSnapshot{}, Projetos: []ProjetoTom{}, Maquinas: []Maquina{}},
+	}
+	if comPanesCoord {
+		sw.PanesCoord = map[int64]PaneCoordApresentacao{}
+	}
 	err := s.ler(ctx, func(tx *tx) error {
 		cs, err := listarCoords(ctx, tx)
 		if err != nil {
@@ -55,7 +79,7 @@ func (s *Store) Snapshot(ctx context.Context, incluirEncerradas bool) (Snapshot,
 			if !incluirEncerradas {
 				clause += ` AND encerrada_em IS NULL`
 			}
-			os, err := s.carregarOndas(ctx, tx, clause, c.Nome)
+			os, panesOnda, err := s.carregarOndasComPanesCoord(ctx, tx, clause, c.Nome)
 			if err != nil {
 				return err
 			}
@@ -73,9 +97,24 @@ func (s *Store) Snapshot(ctx context.Context, incluirEncerradas bool) (Snapshot,
 			if err != nil {
 				return err
 			}
-			snap.Coordenadores = append(snap.Coordenadores, CoordSnapshot{Coordenador: c, Herdr: h.pane(c.PaneID), Ondas: os})
+			if comPanesCoord {
+				for i := range os {
+					var maqOnda int64
+					if os[i].Maquina != nil {
+						maqOnda = os[i].Maquina.ID
+					}
+					ho, err := herdr.de(ctx, maqOnda)
+					if err != nil {
+						return err
+					}
+					if p := ho.paneCoordApresentacao(panesOnda[os[i].ID], os[i].Maquina != nil && !os[i].Maquina.Online); p != nil {
+						sw.PanesCoord[os[i].ID] = *p
+					}
+				}
+			}
+			sw.Coordenadores = append(sw.Coordenadores, CoordSnapshot{Coordenador: c, Herdr: h.pane(c.PaneID), Ondas: os})
 		}
-		if snap.Projetos, err = carregarTons(ctx, tx); err != nil {
+		if sw.Projetos, err = carregarTons(ctx, tx); err != nil {
 			return err
 		}
 		filtro, args := condicaoDono(ctx, "onda.dono_id")
@@ -83,16 +122,16 @@ func (s *Store) Snapshot(ctx context.Context, incluirEncerradas bool) (Snapshot,
 		if err != nil {
 			return err
 		}
-		if snap.PendenciasAbertas, err = carregarPendencias(ctx, tx, `WHERE p.aberta`+filtro+f, append(args, a...)...); err != nil {
+		if sw.PendenciasAbertas, err = carregarPendencias(ctx, tx, `WHERE p.aberta`+filtro+f, append(args, a...)...); err != nil {
 			return err
 		}
-		if snap.Maquinas, err = s.maquinasVisiveis(ctx, tx); err != nil {
+		if sw.Maquinas, err = s.maquinasVisiveis(ctx, tx); err != nil {
 			return err
 		}
-		snap.Fontes, err = s.carregarFontes(ctx, tx)
+		sw.Fontes, err = s.carregarFontes(ctx, tx)
 		return err
 	})
-	return snap, err
+	return sw, err
 }
 
 // Evento é uma linha do diário.

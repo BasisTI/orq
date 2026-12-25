@@ -277,7 +277,8 @@ func (s *Servidor) respostaFragmento(w http.ResponseWriter, r *http.Request, p c
 		d.Aviso = "Resposta trocada: " + p.ID + ". O coordenador é avisado."
 	}
 	aba := abaDe(r.Header.Get("HX-Current-URL"))
-	snap, err := s.fonte().Snapshot(r.Context(), false)
+	sw, err := s.fonte().SnapshotWeb(r.Context(), false)
+	snap := sw.Snapshot
 	switch {
 	case err != nil:
 		if aba.Tipo == abaDePend {
@@ -288,7 +289,7 @@ func (s *Servidor) respostaFragmento(w http.ResponseWriter, r *http.Request, p c
 		}
 	case aba.Tipo == abaDeTodos || aba.Tipo == abaDeProjeto:
 		// Contagem do servidor, idempotente: serve também à troca de resposta.
-		c := vistaCentral(snap, agora, filtroDaAba(aba, r))
+		c := vistaCentralComPanes(sw.Snapshot, sw.PanesCoord, agora, filtroDaAba(aba, r))
 		d.AbaPend = abaPendencias(c.Abas)
 		c.Situacao.Oob = true
 		d.Situacao = &c.Situacao

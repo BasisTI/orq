@@ -850,6 +850,36 @@ func (h herdrCache) pane(id *string) *Herdr {
 	return out
 }
 
+// paneCoordApresentacao projeta o rótulo real do pane do coordenador no Herdr (`PaneHerdr.Rotulo`)
+// exclusivamente para apresentação na web. Nunca recorre a `Nome` (agente), rótulo de aba ou
+// `Referencia`, e trata erro de coleta ou máquina offline como indisponível.
+func (h herdrCache) paneCoordApresentacao(id *string, maquinaOffline bool) *PaneCoordApresentacao {
+	if maquinaOffline {
+		return &PaneCoordApresentacao{Indisponivel: true, Motivo: "maquina_offline"}
+	}
+	if id == nil || *id == "" {
+		return &PaneCoordApresentacao{Indisponivel: true, Motivo: "sem_pane"}
+	}
+	if h.linha == nil {
+		return &PaneCoordApresentacao{Indisponivel: true, Motivo: "sem_sessao"}
+	}
+	if h.linha.Erro != nil {
+		return &PaneCoordApresentacao{Indisponivel: true, Motivo: "erro_herdr"}
+	}
+	if h.sessao == nil {
+		return &PaneCoordApresentacao{Indisponivel: true, Motivo: "sem_sessao"}
+	}
+	p, ok := h.sessao.Panes[*id]
+	if !ok {
+		return &PaneCoordApresentacao{Indisponivel: true, Motivo: "pane_ausente"}
+	}
+	rotulo := strings.TrimSpace(p.Rotulo)
+	if rotulo == "" {
+		return &PaneCoordApresentacao{Indisponivel: true, Motivo: "sem_rotulo"}
+	}
+	return &PaneCoordApresentacao{Rotulo: rotulo}
+}
+
 func carregarTaiga(ctx context.Context, q querier, chave string) (Taiga, error) {
 	var t Taiga
 	var valor, codigo, mensagem, em *string
