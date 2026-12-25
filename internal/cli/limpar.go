@@ -165,17 +165,18 @@ type RecursosGravados struct {
 
 func (a *App) recursosCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "recursos", Short: "Grava e mostra os recursos que o coordenador criou para a US"}
-	var repo, worktree, branch, remoto string
+	var repo, worktree, worktreeRevisao, branch, remoto string
 	var panes, aprovados []string
 	var avisos []string
 	gravar := &cobra.Command{
-		Use:   "gravar <ref> [--repo R --worktree W --branch B] [--pane NOME]… [--aprovado URL=SHA]…",
+		Use:   "gravar <ref> [--repo R (--worktree W --branch B | --worktree-revisao W [--branch B])] [--pane NOME]… [--aprovado URL=SHA]…",
 		Short: "Grava (ou completa) o recursos.json da US na pasta de trabalho",
 		Long: `Grava ~/tmp/orquestrador/<projeto>/TG-<ref>/recursos.json: os repositórios com worktree e branch
-(--repo, --worktree e --branch vão juntos; o mesmo worktree de novo atualiza a entrada), os nomes
-de agente dos panes (--pane, repetível) e o head aprovado de cada MR (--aprovado URL=SHA). Chamadas
-seguintes completam o arquivo. A saída traz o TMPDIR do worker (--env no herdr tab create) e os
-rótulos Docker (orq.us e orq.onda).`,
+(--repo, --worktree e --branch vão juntos; para worktree de revisão do coordenador use --repo e
+--worktree-revisao, com --branch opcional para branch local -rev ou omitida para detached HEAD;
+o mesmo worktree de novo atualiza a entrada), os nomes de agente dos panes (--pane, repetível) e o
+head aprovado de cada MR (--aprovado URL=SHA). Chamadas seguintes completam o arquivo. A saída traz
+o TMPDIR do worker (--env no herdr tab create) e os rótulos Docker (orq.us e orq.onda).`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -208,23 +209,53 @@ rótulos Docker (orq.us e orq.onda).`,
 			if err != nil {
 				return &output.Error{Code: "recursos_invalido", Cause: err.Error(), Recovery: "corrija ou apague o arquivo", Exit: output.ExitConflict}
 			}
-			if (repo != "" || worktree != "" || branch != "") && (repo == "" || worktree == "" || branch == "") {
+			if worktree != "" && worktreeRevisao != "" {
+				return usoErr("use --worktree ou --worktree-revisao, não os dois")
+			}
+			if worktreeRevisao != "" {
+				if repo == "" {
+					return usoErr("--worktree-revisao exige --repo")
+				}
+			} else if (repo != "" || worktree != "" || branch != "") && (repo == "" || worktree == "" || branch == "") {
 				return usoErr("--repo, --worktree e --branch vão juntos")
 			}
 			if repo != "" {
-				r := limpeza.Repo{Repo: filepath.Clean(repo), Worktree: filepath.Clean(worktree), Branch: branch, Remoto: remoto}
+				wtRaw, papel := worktree, ""
+				if worktreeRevisao != "" {
+					wtRaw, papel = worktreeRevisao, limpeza.PapelRevisao
+				}
+				if limpeza.ContemPontoPonto(repo) {
+					return usoErr("--repo %q não pode conter '..'", repo)
+				}
+				if limpeza.ContemPontoPonto(wtRaw) {
+					return usoErr("caminho do worktree %q não pode conter '..'", wtRaw)
+				}
+				if st, err := os.Lstat(wtRaw); err == nil && st.Mode()&os.ModeSymlink != 0 {
+					return usoErr("caminho do worktree %q é um link simbólico", wtRaw)
+				}
+				if limpeza.TemSymlinkProprio(repo, wtRaw) {
+					return usoErr("caminho do worktree %q contém link simbólico", wtRaw)
+				}
+				r := limpeza.Repo{Repo: filepath.Clean(repo), Worktree: filepath.Clean(wtRaw), Branch: branch, Remoto: remoto, Papel: papel}
 				trocou := false
-				for i := range rec.Repos {
-					if rec.Repos[i].Worktree == r.Worktree {
-						if rec.Repos[i].Branch != r.Branch {
-							avisos = append(avisos, "o worktree "+r.Worktree+" era da branch "+rec.Repos[i].Branch+": na rodada de correção prefira um caminho novo (sufixo da rodada), para uma limpeza velha nunca apontar para o checkout novo")
+				novos := make([]limpeza.Repo, 0, len(rec.Repos)+1)
+				for _, existente := range rec.Repos {
+					if filepath.Clean(existente.Worktree) == r.Worktree {
+						if !trocou {
+							if existente.Branch != r.Branch {
+								avisos = append(avisos, "o worktree "+r.Worktree+" era da branch "+existente.Branch+": na rodada de correção prefira um caminho novo (sufixo da rodada), para uma limpeza velha nunca apontar para o checkout novo")
+							}
+							novos = append(novos, r)
+							trocou = true
 						}
-						rec.Repos[i], trocou = r, true
+						continue
 					}
+					novos = append(novos, existente)
 				}
 				if !trocou {
-					rec.Repos = append(rec.Repos, r)
+					novos = append(novos, r)
 				}
+				rec.Repos = novos
 			}
 			for _, p := range panes {
 				if !contemStr(rec.Panes, p) {
@@ -258,7 +289,8 @@ rótulos Docker (orq.us e orq.onda).`,
 	}
 	gravar.Flags().StringVar(&repo, "repo", "", "checkout principal do repositório")
 	gravar.Flags().StringVar(&worktree, "worktree", "", "worktree da US nesse repositório")
-	gravar.Flags().StringVar(&branch, "branch", "", "branch da US")
+	gravar.Flags().StringVar(&worktreeRevisao, "worktree-revisao", "", "worktree de revisão do coordenador nesse repositório (detached ou com --branch)")
+	gravar.Flags().StringVar(&branch, "branch", "", "branch da US (opcional com --worktree-revisao)")
 	gravar.Flags().StringVar(&remoto, "remoto", "", "remoto git (padrão origin)")
 	gravar.Flags().StringSliceVar(&panes, "pane", nil, "nome de agente de um pane da US (repetível)")
 	gravar.Flags().StringSliceVar(&aprovados, "aprovado", nil, "head aprovado de uma MR, URL=SHA (repetível)")
@@ -347,7 +379,15 @@ func (a *App) emitRecursos(l *limpeza.Limpador, loc central.Localizacao, rec *li
 	return a.emit(out, func(w io.Writer) error {
 		fmt.Fprintf(w, "recursos de %s em %s\n", q(loc.US.Chave()), q(arquivo))
 		for _, r := range rec.Repos {
-			fmt.Fprintf(w, "  repo %s  worktree %s  branch %s\n", q(r.Repo), q(r.Worktree), q(r.Branch))
+			papel := ""
+			if r.Papel == limpeza.PapelRevisao {
+				papel = " (revisão)"
+			}
+			br := r.Branch
+			if br == "" {
+				br = "(detached)"
+			}
+			fmt.Fprintf(w, "  repo %s  worktree %s  branch %s%s\n", q(r.Repo), q(r.Worktree), q(br), papel)
 		}
 		fmt.Fprintf(w, "  panes: %s\n", q(strings.Join(rec.Panes, ", ")))
 		fmt.Fprintf(w, "  TMPDIR=%s  AI_MEMORY_SESSION_ORIGIN=%s  AI_MEMORY_AUTO_HANDOFF=%s\n  rótulos Docker: %s=%s  %s=%s\n", q(out.Env["TMPDIR"]), out.Env["AI_MEMORY_SESSION_ORIGIN"], out.Env["AI_MEMORY_AUTO_HANDOFF"], limpeza.RotuloChaveUS, out.Rotulos[limpeza.RotuloChaveUS], limpeza.RotuloChaveOnda, out.Rotulos[limpeza.RotuloChaveOnda])
