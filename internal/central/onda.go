@@ -55,6 +55,21 @@ type Onda struct {
 	Mensagens          []Mensagem        `json:"mensagens"`
 }
 
+// PaneCoordApresentacao descreve o estado do rótulo real do pane do coordenador de uma onda para
+// apresentação na web. É retornado apenas na projeção local SnapshotWeb; não cruza a API nem
+// altera o JSON do snapshot.
+type PaneCoordApresentacao struct {
+	// Rotulo é o rótulo efetivo do pane no Herdr (`label` em `herdr api snapshot`), aparado;
+	// vazio quando indisponível, ausente, sem rótulo, com erro de coleta ou sem vínculo com a
+	// máquina da onda.
+	Rotulo string
+	// Indisponivel é verdadeiro quando não há rótulo real utilizável para o pane desta onda.
+	Indisponivel bool
+	// Motivo detalha a indisponibilidade: "sem_pane", "sem_sessao", "erro_herdr",
+	// "maquina_offline", "pane_ausente", "sem_rotulo".
+	Motivo string
+}
+
 // NovaOnda são os dados de `orq onda criar`.
 type NovaOnda struct {
 	Titulo  string
@@ -918,16 +933,21 @@ func proxima(o Onda) Proxima {
 }
 
 func (s *Store) carregarOndas(ctx context.Context, q querier, clause string, args ...any) ([]Onda, error) {
+	os, _, err := s.carregarOndasComPanesCoord(ctx, q, clause, args...)
+	return os, err
+}
+
+func (s *Store) carregarOndasComPanesCoord(ctx context.Context, q querier, clause string, args ...any) ([]Onda, map[int64]*string, error) {
 	// O recorte de quem pede vale em toda leitura de ondas.
 	filtro, extra := condicaoDono(ctx, "o.dono_id")
 	daqui, a, err := condicaoMaquina(ctx, q, "o.maquina_id")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	filtro, extra = filtro+daqui, append(extra, a...)
 	maquinas, err := s.carregarMaquinas(ctx, q, "")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	colsOnda := `o.runtime, o.canal_runtime, o.core_id, o.vinculo_instancia_id`
 	if s.ultima < 33 {
@@ -935,23 +955,34 @@ func (s *Store) carregarOndas(ctx context.Context, q querier, clause string, arg
 	}
 	rows, err := q.QueryContext(ctx, `SELECT o.id, o.coordenador, o.titulo, o.nome, o.autorizacao_ate, o.ordem,
 		COALESCE(o.modelo, c.modelo), CASE WHEN o.modelo IS NOT NULL THEN o.esforco ELSE c.esforco END,
-		o.criada_em, o.encerrada_em, u.id, u.nome, o.maquina_id, `+colsOnda+`
+		o.criada_em, o.encerrada_em, u.id, u.nome, o.maquina_id, `+colsOnda+`,
+		CASE
+			WHEN c.registrado_por IS NOT NULL AND o.dono_id IS NOT NULL AND c.registrado_por <> o.dono_id THEN NULL
+			WHEN o.maquina_id IS NOT NULL THEN CASE
+				WHEN cm.maquina_id IS NOT NULL THEN cm.pane_id
+				WHEN c.maquina_id IS NULL THEN c.pane_id
+			END
+			WHEN c.maquina_id IS NULL THEN c.pane_id
+		END
 		FROM (SELECT * FROM onda `+clause+`) o
 		LEFT JOIN coordenador c ON c.nome = o.coordenador
+		LEFT JOIN coordenador_maquina cm ON cm.coordenador = c.nome AND cm.maquina_id = o.maquina_id
 		LEFT JOIN usuario u ON u.id = o.dono_id WHERE TRUE`+filtro+` ORDER BY o.id`, append(args, extra...)...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	os := []Onda{}
+	panes := map[int64]*string{}
 	for rows.Next() {
 		var o Onda
-		var nome, donoID, donoNome *string
+		var nome, donoID, donoNome, paneCoord *string
 		var maquina *int64
-		if err := rows.Scan(&o.ID, &o.Coordenador, &o.Titulo, &nome, &o.AutorizacaoAte, &o.Ordem, &o.Modelo, &o.Esforco, &o.CriadaEm, &o.EncerradaEm, &donoID, &donoNome, &maquina, &o.Runtime, &o.CanalRuntime, &o.CoreID, &o.VinculoInstanciaID); err != nil {
+		if err := rows.Scan(&o.ID, &o.Coordenador, &o.Titulo, &nome, &o.AutorizacaoAte, &o.Ordem, &o.Modelo, &o.Esforco, &o.CriadaEm, &o.EncerradaEm, &donoID, &donoNome, &maquina, &o.Runtime, &o.CanalRuntime, &o.CoreID, &o.VinculoInstanciaID, &paneCoord); err != nil {
 			rows.Close()
-			return nil, err
+			return nil, nil, err
 		}
 		o.Nome = nomeEfetivo(nome, o.Titulo)
+		panes[o.ID] = paneCoord
 		if maquina != nil {
 			for _, m := range maquinas {
 				if m.ID == *maquina {
@@ -966,31 +997,31 @@ func (s *Store) carregarOndas(ctx context.Context, q querier, clause string, arg
 		os = append(os, o)
 	}
 	if err := rows.Close(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for i := range os {
 		if os[i].VinculoInstanciaID != nil && *os[i].VinculoInstanciaID > 0 {
 			v, errV := carregarVinculoInstancia(ctx, q, *os[i].VinculoInstanciaID)
 			if errV != nil {
-				return nil, errV
+				return nil, nil, errV
 			}
 			os[i].VinculoInstancia = v
 		}
 		us, err := s.carregarUS(ctx, q, `WHERE onda_id = ?`, os[i].ID)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		os[i].US = us
 		ms, err := carregarMensagens(ctx, q, `WHERE m.onda_id = ? ORDER BY m.id DESC`, os[i].ID)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		os[i].Mensagens = ms
 	}
-	return os, nil
+	return os, panes, nil
 }
 
 func valorOu(s, padrao string) string {

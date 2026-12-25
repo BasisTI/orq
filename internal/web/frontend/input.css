@@ -396,7 +396,10 @@ details[open] > summary .chev { rotate: 90deg; }
   .onda-nome { -webkit-line-clamp: 2; }
   .onda-topo-dir { margin-left: auto; }
 }
-.coord { display: inline-flex; align-items: center; gap: .3rem; font-weight: 700; font-size: .92rem; color: var(--color-secondary); overflow-wrap: anywhere; }
+.coord { display: inline-flex; align-items: center; gap: .3rem; font-weight: 700; font-size: .92rem; color: var(--color-secondary); overflow-wrap: anywhere; max-width: 100%; }
+.coord-det { display: inline-flex; align-items: center; gap: .3rem; font-weight: 700; color: var(--color-secondary); overflow-wrap: anywhere; max-width: 100%; }
+.coord-meta { display: inline-flex; align-items: baseline; gap: .25rem; font-size: .8rem; color: var(--suave); overflow-wrap: anywhere; max-width: 100%; }
+.coord-indisp { font-size: .74rem; }
 .projs { display: inline-flex; gap: .35rem; flex-wrap: wrap; min-width: 0; max-width: 100%; }
 /* progresso: <progress> nativo (a CSP não aceita style=) */
 .prog-bar { width: 100%; height: .48rem; background: #DFE6EE; border: 1px solid #C8D3DF; border-radius: 9999px; color: #0A6E9E; }

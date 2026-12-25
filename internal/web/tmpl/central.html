@@ -62,7 +62,7 @@
 <span class="onda-principal">
 {{template "chev"}}
 <span class="onda-titulo" title="{{.Titulo}}"><span class="onda-nome">{{.Titulo}}</span></span>
-<span class="onda-coord"><span class="coord">{{template "ic" "user"}}{{.Coordenador}}</span>{{if .Modelo.Texto}}<span class="onda-modelo">{{template "modelo" .Modelo}}</span>{{end}}</span>
+<span class="onda-coord"><span class="coord"{{if .PaneCoord.PrincipalTit}} title="{{.PaneCoord.PrincipalTit}}"{{end}}>{{template "ic" "user"}}{{.PaneCoord.Principal}}</span>{{if .PaneCoord.Indisponivel}}<span class="selo selo-tracejado coord-indisp" title="{{.PaneCoord.IndispTitle}}">{{.PaneCoord.IndispTexto}}</span>{{end}}{{if .PaneCoord.NomeOnda}}<span class="coord-meta" title="nome desta onda (distinto do rótulo atual do pane)"><span class="rot">onda</span> {{.PaneCoord.NomeOnda}}</span>{{end}}{{if .Modelo.Texto}}<span class="onda-modelo">{{template "modelo" .Modelo}}</span>{{end}}</span>
 <span class="prog" title="US prontas / total"><span class="prog-topo"><b>{{.Feitas}}/{{.Total}} US</b><span class="prog-pct">{{.ProgPct}}%</span></span><progress class="progress prog-bar{{if .ProgCls}} {{.ProgCls}}{{end}}" value="{{.Feitas}}" max="{{.MaxProg}}" aria-label="{{.Feitas}} de {{.Total}} US prontas"></progress></span>
 <span class="onda-sinais">{{range .Sinais}}{{template "sel" .}}{{end}}</span>
 </span>

@@ -281,6 +281,72 @@ func vistaMsgs(ms []central.Mensagem) []MsgVista {
 	return out
 }
 
+// PaneCoordVista é a identificação do pane do coordenador exibida no cartão e no detalhe da onda.
+// Principal vai ao lado do ícone de pessoa (rótulo real do pane no Herdr, ou fallback quando
+// indisponível); NomeOnda só aparece quando difere do rótulo atual do pane (coordenador
+// compartilhado ou onda encerrada); Coordenador é a chave estável, exibida separadamente no
+// detalhe quando difere de Principal.
+type PaneCoordVista struct {
+	Principal    string
+	PrincipalTit string
+	NomeOnda     string
+	Coordenador  string
+	Indisponivel bool
+	IndispTexto  string
+	IndispTitle  string
+}
+
+func paneCoordDe(o central.Onda, proj *central.PaneCoordApresentacao) PaneCoordVista {
+	chave := o.Coordenador
+	nomeOnda := strings.TrimSpace(o.Nome)
+	if proj != nil && !proj.Indisponivel && proj.Rotulo != "" {
+		v := PaneCoordVista{
+			Principal:    proj.Rotulo,
+			PrincipalTit: "pane no Herdr: " + proj.Rotulo,
+		}
+		if nomeOnda != "" && nomeOnda != proj.Rotulo {
+			v.NomeOnda = nomeOnda
+		}
+		if chave != "" && chave != proj.Rotulo {
+			v.Coordenador = chave
+			v.PrincipalTit += " · coordenador: " + chave
+		}
+		return v
+	}
+	motivo := "sem_sessao"
+	if proj != nil && proj.Motivo != "" {
+		motivo = proj.Motivo
+	}
+	v := PaneCoordVista{Indisponivel: true, IndispTexto: "pane indisponível"}
+	switch motivo {
+	case "sem_rotulo":
+		v.IndispTexto = "sem rótulo"
+		v.IndispTitle = "pane do coordenador sem rótulo no Herdr"
+	case "pane_ausente":
+		v.IndispTitle = "pane do coordenador ausente no Herdr"
+	case "erro_herdr":
+		v.IndispTitle = "erro ao consultar o Herdr; rótulo atual indisponível"
+	case "maquina_offline":
+		v.IndispTitle = "máquina da onda offline; rótulo atual indisponível"
+	case "sem_pane":
+		v.IndispTitle = "coordenador sem pane registrado na máquina desta onda"
+	default:
+		v.IndispTitle = "sem sessão do Herdr em cache"
+	}
+	if nomeOnda != "" {
+		v.Principal = nomeOnda
+		v.PrincipalTit = "nome da onda (rótulo do pane indisponível)"
+		if chave != "" && chave != nomeOnda {
+			v.Coordenador = chave
+			v.PrincipalTit += " · coordenador: " + chave
+		}
+	} else {
+		v.Principal = chave
+		v.PrincipalTit = "coordenador (onda sem nome e rótulo do pane indisponível)"
+	}
+	return v
+}
+
 // OndaVista é a barra e o corpo de uma onda.
 type OndaVista struct {
 	// Dono é o nome do usuário dono da onda; vazio quando toda onda da lista é de quem pede.
@@ -292,6 +358,7 @@ type OndaVista struct {
 	Anchor, BarraID                      string
 	Titulo                               string
 	Coordenador                          string
+	PaneCoord                            PaneCoordVista
 	Modelo                               ModeloVista
 	Projetos                             []ProjetoTag
 	Limite                               string // "até mr-pronta · estrita"
@@ -407,6 +474,10 @@ func plural(n int, um, varios string) string {
 
 // vistaCentral monta a Central (aba Todos ou a de um projeto) do snapshot.
 func vistaCentral(snap central.Snapshot, agora time.Time, f Filtro) Central {
+	return vistaCentralComPanes(snap, nil, agora, f)
+}
+
+func vistaCentralComPanes(snap central.Snapshot, panes map[int64]central.PaneCoordApresentacao, agora time.Time, f Filtro) Central {
 	ativa := abaTodos
 	if f.Projeto != "" {
 		ativa = abaProjeto + f.Projeto
@@ -432,7 +503,11 @@ func vistaCentral(snap central.Snapshot, agora time.Time, f Filtro) Central {
 			if o.EncerradaEm != nil || f.Usuario != "" && !doDono(o, f.Usuario) {
 				continue
 			}
-			ov := vistaOnda(o, esperam[o.ID], tons, agora)
+			var proj *central.PaneCoordApresentacao
+			if p, ok := panes[o.ID]; ok {
+				proj = &p
+			}
+			ov := vistaOnda(o, proj, esperam[o.ID], tons, agora)
 			if f.Projeto != "" && !temProjeto(ov, f.Projeto) {
 				continue
 			}
@@ -661,13 +736,14 @@ func frescorEm(agora time.Time, fonte string, atualizadoEm *string, erro *centra
 	return f
 }
 
-func vistaOnda(o central.Onda, esperam int, tons map[string]int, agora time.Time) OndaVista {
+func vistaOnda(o central.Onda, proj *central.PaneCoordApresentacao, esperam int, tons map[string]int, agora time.Time) OndaVista {
 	id := strconv.FormatInt(o.ID, 10)
 	ov := OndaVista{
 		Dono: nomeDono(o.Dono), donoID: nomeDonoID(o.Dono), Maquina: maqDaOnda(o),
 		ID: o.ID, Anchor: "onda-" + id, BarraID: "onda-" + id + "-barra", Titulo: o.Titulo, Coordenador: o.Coordenador,
-		Modelo: modeloDePar(o.Modelo, o.Esforco),
-		Limite: "até " + o.AutorizacaoAte + " · " + o.Ordem, Href: "/onda/" + id, Total: len(o.US), Esperam: esperam,
+		PaneCoord: paneCoordDe(o, proj),
+		Modelo:    modeloDePar(o.Modelo, o.Esforco),
+		Limite:    "até " + o.AutorizacaoAte + " · " + o.Ordem, Href: "/onda/" + id, Total: len(o.US), Esperam: esperam,
 		Msgs: vistaMsgs(o.Mensagens), MsgsQtd: len(o.Mensagens), LimiteMsg: LimiteTexto,
 	}
 	ov.Criada = hora.DataRFC(o.CriadaEm)
