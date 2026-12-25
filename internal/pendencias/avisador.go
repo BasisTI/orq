@@ -38,8 +38,9 @@ type Destino struct {
 	Coordenador   string
 	Pane          string // pane do Herdr ou address no herdr-core
 	Vinculo       *central.VinculoInstancia
-	ChaveOperacao string   // chave idempotente durável da operação/lote
-	ChavesItens   []string // S12: chaves unitárias por item/versão (resiliente a reagrupamento A+B -> A+C)
+	ChaveOperacao string                // chave idempotente durável da operação/lote
+	ChavesItens   []string              // S12: chaves unitárias por item/versão (resiliente a reagrupamento A+B -> A+C)
+	Itens         []runtime.ItemEntrega // S12: texto individual por item para não reenviar itens já entregues
 }
 
 // Roteado encaminha o aviso conforme o runtime fixado na onda:
@@ -68,6 +69,7 @@ func (r Roteado) Avisar(ctx context.Context, d Destino, texto string) error {
 		res, err := hc.Entregar(ctx, runtime.PedidoEntrega{
 			ChaveOperacao: chave,
 			ChavesItens:   d.ChavesItens,
+			Itens:         d.Itens,
 			TipoOperacao:  "aviso_pendencia",
 			Vinculo:       d.Vinculo,
 			Texto:         texto,
@@ -416,15 +418,82 @@ func (s *Servico) Avisar(ctx context.Context) error {
 				continue
 			}
 		}
+		// S12: se algum pedido não foi reservado (ex.: reserva anterior expirou para 'incerta'),
+		// consulta recibos no receptor dedicado da instância para promover confirmados sem reenviar.
+		if usandoReservaDuravel && len(reservadas) < len(pedidos) && g.vinculo != nil && g.vinculo.Runtime == central.RuntimeHerdrCore && g.vinculo.InstanciaReceptorID != "" && s.DirEstado != "" {
+			resSet := map[string]bool{}
+			for _, r := range reservadas {
+				resSet[r.Chave] = true
+			}
+			var naoReservados []central.ChaveAvisoEntrega
+			var chavesConsulta []string
+			for _, p := range pedidos {
+				if resSet[p.Chave] {
+					continue
+				}
+				naoReservados = append(naoReservados, p)
+				if len(p.ItensVersao) > 0 {
+					for cod, ver := range p.ItensVersao {
+						chavesConsulta = append(chavesConsulta, fmt.Sprintf("aviso:%s:%s:%s:%s:v%d", p.Coordenador, central.TipoEfeitoRespostaItem, p.Referencia, cod, ver))
+					}
+				} else {
+					chavesConsulta = append(chavesConsulta, p.Chave)
+				}
+			}
+			if len(chavesConsulta) > 0 {
+				sock := runtime.CaminhoSocketReceptor(s.DirEstado, g.vinculo.InstanciaReceptorID)
+				if recibos, errRec := runtime.ConsultarRecibosReceptor(ctx, sock, g.vinculo.InstanciaReceptorID, g.vinculo.ID, chavesConsulta); errRec == nil {
+					for _, p := range naoReservados {
+						reciboID := ""
+						if len(p.ItensVersao) > 0 {
+							todosOK := true
+							for cod, ver := range p.ItensVersao {
+								k := fmt.Sprintf("aviso:%s:%s:%s:%s:v%d", p.Coordenador, central.TipoEfeitoRespostaItem, p.Referencia, cod, ver)
+								rec, ok := recibos[k]
+								if !ok || rec.Estado != runtime.EntregaEntregue || rec.ReciboID == "" {
+									todosOK = false
+									break
+								}
+								reciboID = rec.ReciboID
+							}
+							if !todosOK {
+								reciboID = ""
+							}
+						} else if rec, ok := recibos[p.Chave]; ok && rec.Estado == runtime.EntregaEntregue && rec.ReciboID != "" {
+							reciboID = rec.ReciboID
+						}
+						if reciboID != "" {
+							_ = s.St.ConfirmarEntregaAvisos(ctx, emissor, []central.ChaveAvisoEntrega{p}, central.StatusAvisoEntregue, "recibo:"+reciboID)
+						}
+					}
+				}
+			}
+		}
 		if len(reservadas) == 0 {
 			continue
 		}
 		enviar := make([]central.Aviso, 0, len(reservadas))
+		itensEntrega := make([]runtime.ItemEntrega, 0, len(reservadas))
 		for _, r := range reservadas {
+			var av central.Aviso
+			var achou bool
 			if a, ok := mapaAviso[r.Chave]; ok {
-				enviar = append(enviar, a)
+				av, achou = a, true
 			} else if a, ok := mapaRef[r.Referencia+"|"+r.TipoAviso]; ok {
-				enviar = append(enviar, a)
+				av, achou = a, true
+			}
+			if !achou {
+				continue
+			}
+			enviar = append(enviar, av)
+			txtItem := TextoAvisoLote([]central.Aviso{av}, baseURL)
+			if len(r.ItensVersao) > 0 {
+				for cod, ver := range r.ItensVersao {
+					k := fmt.Sprintf("aviso:%s:%s:%s:%s:v%d", r.Coordenador, central.TipoEfeitoRespostaItem, r.Referencia, cod, ver)
+					itensEntrega = append(itensEntrega, runtime.ItemEntrega{Chave: k, Texto: txtItem})
+				}
+			} else {
+				itensEntrega = append(itensEntrega, runtime.ItemEntrega{Chave: r.Chave, Texto: txtItem})
 			}
 		}
 		texto := TextoAvisoLote(enviar, baseURL)
@@ -448,6 +517,7 @@ func (s *Servico) Avisar(ctx context.Context) error {
 			Vinculo:       g.vinculo,
 			ChaveOperacao: strings.Join(chavesLote, "|"),
 			ChavesItens:   chavesItens,
+			Itens:         itensEntrega,
 		}, texto)
 		switch {
 		case err == nil:

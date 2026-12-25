@@ -64,6 +64,9 @@ type Daemon struct {
 	// EventosDesktop, se não nulo, mantém assinatura única por canal herdr-core (hc events.subscribe),
 	// reconciliando snapshot ao receber eventos ou missed (S9 / A6, separado do cursor da #149).
 	EventosDesktop func(ctx context.Context, aoEvento func()) error
+	// EventosDesktopCanal, se não nulo, é chamado dinamicamente com uma goroutine por canal_runtime
+	// distinto das ondas/coordenadores herdr-core ativos nesta máquina (S9).
+	EventosDesktopCanal func(ctx context.Context, canal string, aoEvento func()) error
 
 	semEnvios atomic.Bool
 
@@ -180,11 +183,21 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 			_ = d.EventosDesktop(ctx, sinalizar)
 		}()
 	}
+	canaisDesktop := make(chan []string, 1)
+	if d.EventosDesktopCanal != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.assinaturaDesktop(ctx, canaisDesktop, sinalizar)
+		}()
+	}
 	d.logf("início", "orq daemon no ar (tick %s, socket %s, limpeza automática %s, pendências %s)", tick, valorOu(d.Socket, "desligado"), map[bool]string{true: "ligada", false: "desligada"}[d.Limpeza != nil], map[bool]string{true: "ligadas", false: "desligadas"}[d.Pendencias != nil])
 	t := time.NewTicker(tick)
 	defer t.Stop()
 	var assinados []string
+	var canaisAssinados []string
 	enviou := false
+	enviouCanais := false
 	var falha error
 	for falha == nil {
 		ps, err := d.ciclo(ctx)
@@ -204,6 +217,16 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 		} else {
 			d.retomar()
 			d.logf("ciclo", "")
+		}
+		if d.EventosDesktopCanal != nil {
+			if cs, errC := d.canaisDesktopAssinaveis(ctx); errC == nil && (!enviouCanais || !slices.Equal(cs, canaisAssinados)) {
+				canaisAssinados, enviouCanais = cs, true
+				select {
+				case <-canaisDesktop:
+				default:
+				}
+				canaisDesktop <- cs
+			}
 		}
 		if ps != nil && (!enviou || !slices.Equal(ps, assinados)) {
 			assinados, enviou = ps, true
@@ -534,4 +557,70 @@ func valorDur(d, padrao time.Duration) time.Duration {
 		return padrao
 	}
 	return d
+}
+
+// canaisDesktopAssinaveis devolve os canais distintos (canal_runtime) de coordenadores e ondas
+// herdr-core ativos nesta máquina, em ordem determinística (S9).
+func (d *Daemon) canaisDesktopAssinaveis(ctx context.Context) ([]string, error) {
+	snap, err := d.E.St.SnapshotProprio(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	set := map[string]bool{}
+	for _, c := range snap.Coordenadores {
+		if c.Runtime == central.RuntimeHerdrCore {
+			set[strings.TrimSpace(c.CanalRuntime)] = true
+		}
+		for _, o := range c.Ondas {
+			if o.Runtime == central.RuntimeHerdrCore {
+				set[strings.TrimSpace(o.CanalRuntime)] = true
+			}
+		}
+	}
+	out := make([]string, 0, len(set))
+	for ch := range set {
+		out = append(out, ch)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// assinaturaDesktop mantém uma assinatura ativa (EventosDesktopCanal) por canal_runtime distinto,
+// acompanhando inclusões de novas ondas/canais e cancelando canais que deixaram de estar ativos (S9).
+func (d *Daemon) assinaturaDesktop(ctx context.Context, canais <-chan []string, sinalizar func()) {
+	ativos := map[string]context.CancelFunc{}
+	var wg sync.WaitGroup
+	defer func() {
+		for _, cancel := range ativos {
+			cancel()
+		}
+		wg.Wait()
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case lista := <-canais:
+			desejados := map[string]bool{}
+			for _, ch := range lista {
+				desejados[ch] = true
+				if _, ja := ativos[ch]; !ja {
+					subCtx, cancel := context.WithCancel(ctx)
+					ativos[ch] = cancel
+					canal := ch
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						_ = d.EventosDesktopCanal(subCtx, canal, sinalizar)
+					}()
+				}
+			}
+			for ch, cancel := range ativos {
+				if !desejados[ch] {
+					cancel()
+					delete(ativos, ch)
+				}
+			}
+		}
+	}
 }

@@ -75,7 +75,7 @@ func (a *App) runtimeCmd() *cobra.Command {
 	receptorCmd.Flags().StringVar(&instanciaID, "instancia", "", "identificador único da instância do receptor (padrão: gerado)")
 	receptorCmd.Flags().Int64Var(&vinculoID, "vinculo", 0, "vinculo_instancia_id autorizado")
 	receptorCmd.Flags().StringVar(&dirEstado, "dir-estado", "", "diretório de estado do orq (padrão: ORQ_STATE_DIR)")
-	receptorCmd.Flags().StringVar(&prefixoAck, "prefixo-ack", "", "prefixo de linha em stdout que confirma recebimento no agente filho")
+	receptorCmd.Flags().StringVar(&prefixoAck, "prefixo-ack", "", "prefixo de linha em stdout seguido da chave exata da operação para confirmar recebimento (sem este protocolo o receptor retorna incerta)")
 	cmd.AddCommand(receptorCmd)
 	return cmd
 }

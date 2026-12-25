@@ -85,6 +85,7 @@ func (a *App) resolverAdaptadoresDespachoParaOnda(ctx context.Context, st api.Ce
 
 	rtResolvido := ""
 	canalResolvido := strings.TrimSpace(a.Env("HC_SESSION"))
+	parentPane := strings.TrimSpace(a.Env("HC_TERMINAL_ID"))
 	var vinculo *central.VinculoInstancia
 	if st != nil {
 		if ondaID > 0 {
@@ -93,7 +94,39 @@ func (a *App) resolverAdaptadoresDespachoParaOnda(ctx context.Context, st api.Ce
 				if o.CanalRuntime != "" {
 					canalResolvido = o.CanalRuntime
 				}
-				vinculo = o.VinculoInstancia
+				if o.VinculoInstancia != nil && o.VinculoInstancia.PaneID != "" {
+					parentPane = o.VinculoInstancia.PaneID
+				}
+			}
+		} else if coord != nil && coord.Nome != "" {
+			// B3: na transição sem --onda, resolve o domínio da onda aberta mais recente do coordenador.
+			if snap, err := st.SnapshotProprio(ctx, false); err == nil {
+				for _, c := range snap.Coordenadores {
+					if c.Nome != coord.Nome {
+						continue
+					}
+					if len(c.Ondas) > 0 {
+						o := c.Ondas[0]
+						ondaID = o.ID
+						rtResolvido = o.Runtime
+						if o.CanalRuntime != "" {
+							canalResolvido = o.CanalRuntime
+						}
+						if o.VinculoInstancia != nil && o.VinculoInstancia.PaneID != "" {
+							parentPane = o.VinculoInstancia.PaneID
+						}
+					}
+					if rtResolvido == "" {
+						rtResolvido = c.Runtime
+					}
+					if canalResolvido == "" && c.CanalRuntime != "" {
+						canalResolvido = c.CanalRuntime
+					}
+					if parentPane == "" && c.PaneID != nil {
+						parentPane = *c.PaneID
+					}
+					break
+				}
 			}
 		}
 		if rtResolvido == "" && coord != nil && coord.Nome != "" {
@@ -103,6 +136,9 @@ func (a *App) resolverAdaptadoresDespachoParaOnda(ctx context.Context, st api.Ce
 						rtResolvido = c.Runtime
 						if c.CanalRuntime != "" {
 							canalResolvido = c.CanalRuntime
+						}
+						if parentPane == "" && c.PaneID != nil {
+							parentPane = *c.PaneID
 						}
 						break
 					}
@@ -122,13 +158,23 @@ func (a *App) resolverAdaptadoresDespachoParaOnda(ctx context.Context, st api.Ce
 	}
 	if rtResolvido == central.RuntimeHerdrCore {
 		dirEstado, _ := central.DirPadrao(a.Env)
+		orqBin, _ := os.Executable()
+		labelsBase := map[string]string{}
+		if ondaID > 0 {
+			labelsBase["orq.onda"] = fmt.Sprintf("%d", ondaID)
+		}
 		herdrAd = &despacho.ExecHerdrCore{
 			Core: &runtime.HerdrCore{
 				Ferramentas: ferr,
 				Sessao:      canalResolvido,
 				DirEstado:   dirEstado,
 			},
-			Vinculo: vinculo,
+			Parent:       parentPane,
+			LabelsBase:   labelsBase,
+			Vinculo:      vinculo,
+			OrqBin:       orqBin,
+			UsarReceptor: orqBin != "" && dirEstado != "",
+			PrefixoAck:   strings.TrimSpace(a.Env("ORQ_RECEPTOR_PREFIXO_ACK")),
 		}
 	}
 

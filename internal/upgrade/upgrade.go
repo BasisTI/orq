@@ -33,8 +33,12 @@ type Opcoes struct {
 	Canal string // S13: canal explícito ("release", "plugin", "go" ou vazio)
 	// ReleaseBaseURL permite sobrepor a URL base da release (usado em testes).
 	ReleaseBaseURL string
+	// ReleaseAPIURL permite sobrepor a URL base da API GitHub para resolver latest (usado em testes).
+	ReleaseAPIURL string
 	// DestinoRelease sobrepõe o destino do binário no canal release (padrão ~/.local/bin/orq).
 	DestinoRelease string
+	// ReiniciarDaemonFn, quando não nil, substitui o reinício/prova de saúde do daemon no canal release (testes).
+	ReiniciarDaemonFn func(ctx context.Context, bin string) error
 	// Log recebe o andamento, uma linha por etapa; pode ser nil.
 	Log func(format string, args ...any)
 	// EsperaParada é quanto esperar o daemon antigo soltar a trava; zero usa 30 s.
@@ -127,8 +131,13 @@ func (a Ambiente) goBin() (string, error) {
 // Executar atualiza os binários, reinicia o daemon e confere as versões. Devolve sempre o
 // resultado; o erro, quando há, descreve o que ficou para trás.
 func Executar(ctx context.Context, a Ambiente, o Opcoes) (*Resultado, error) {
-	if err := ValidarRef(o.Ref); err != nil {
-		return nil, &output.Error{Code: "uso", Cause: err.Error(), Exit: output.ExitUsage}
+	if o.Ref == "" && o.Canal != CanalRelease {
+		o.Ref = RefPadrao
+	}
+	if o.Ref != "" {
+		if err := ValidarRef(o.Ref); err != nil {
+			return nil, &output.Error{Code: "uso", Cause: err.Error(), Exit: output.ExitUsage}
+		}
 	}
 	if err := ValidarCanal(o.Canal); err != nil {
 		return nil, &output.Error{Code: "uso", Cause: err.Error(), Exit: output.ExitUsage}
@@ -149,11 +158,27 @@ func Executar(ctx context.Context, a Ambiente, o Opcoes) (*Resultado, error) {
 	hoje := temRotulo(antes, RotuloGoInstall)
 	plugin, errPlugin := a.pluginRaiz(ctx)
 
-	// S13: canal explícito "release" usa exclusivamente GitHub Releases (checksum + troca atômica + reversão).
+	// S13: canal explícito "release" usa exclusivamente GitHub Releases (tag v*, checksum,
+	// troca atômica com prova da versão esperada, reinício do daemon e reversão automática em falha).
 	if o.Canal == CanalRelease {
+		tag := strings.TrimSpace(o.Ref)
+		if tag == "" || tag == RefPadrao {
+			var errTag error
+			tag, errTag = ResolverUltimaTagRelease(ctx, o.ReleaseAPIURL, RepoPlugin, nil)
+			if errTag != nil {
+				r.etapa("release", estadoFalha, errTag.Error())
+				return r, &output.Error{Code: "upgrade_incompleto", Cause: errTag.Error(), Exit: output.ExitConflict}
+			}
+		}
+		if !strings.HasPrefix(tag, "v") {
+			msg := fmt.Sprintf("referência %q inválida para canal release (esperada tag v*)", tag)
+			r.etapa("release", estadoFalha, msg)
+			return r, &output.Error{Code: "upgrade_incompleto", Cause: msg, Exit: output.ExitConflict}
+		}
+		r.Ref = tag
 		baseURL := strings.TrimSpace(o.ReleaseBaseURL)
 		if baseURL == "" {
-			baseURL = fmt.Sprintf("https://github.com/%s/releases/download/%s", RepoPlugin, o.Ref)
+			baseURL = fmt.Sprintf("https://github.com/%s/releases/download/%s", RepoPlugin, tag)
 		}
 		dest := strings.TrimSpace(o.DestinoRelease)
 		if dest == "" {
@@ -169,22 +194,44 @@ func Executar(ctx context.Context, a Ambiente, o Opcoes) (*Resultado, error) {
 			return r, err
 		}
 		defer os.RemoveAll(tmpDir)
-		o.Log("baixando release %s de %s", o.Ref, baseURL)
-		novoBin, err := BaixarEValidarRelease(ctx, OpcoesRelease{BaseURL: baseURL, Versao: o.Ref}, tmpDir)
+		o.Log("baixando release %s de %s", tag, baseURL)
+		novoBin, err := BaixarEValidarRelease(ctx, OpcoesRelease{BaseURL: baseURL, Versao: tag}, tmpDir)
 		if err != nil {
 			r.etapa("release", estadoFalha, err.Error())
 			return r, &output.Error{Code: "upgrade_incompleto", Cause: err.Error(), Exit: output.ExitConflict}
 		}
+		versaoEsperada := strings.TrimPrefix(tag, "v")
 		err = TrocarBinarioAtomico(dest, novoBin, func(bin string) error {
-			cmd := exec.CommandContext(ctx, bin, "version")
-			return cmd.Run()
+			out, verr := exec.CommandContext(ctx, bin, "version").CombinedOutput()
+			if verr != nil {
+				return fmt.Errorf("falha ao executar %s version: %w (%s)", bin, verr, strings.TrimSpace(string(out)))
+			}
+			saida := strings.TrimSpace(string(out))
+			if !strings.Contains(saida, versaoEsperada) {
+				return fmt.Errorf("versão divergente após troca: esperado %q na saída de version, obtido %q", versaoEsperada, saida)
+			}
+			if o.ReiniciarDaemonFn != nil {
+				if derr := o.ReiniciarDaemonFn(ctx, bin); derr != nil {
+					return fmt.Errorf("reinício/saúde do daemon falhou após troca: %w", derr)
+				}
+			}
+			return nil
 		})
 		if err != nil {
 			r.etapa("release", estadoFalha, err.Error())
 			return r, &output.Error{Code: "upgrade_incompleto", Cause: err.Error(), Exit: output.ExitConflict}
 		}
-		r.etapa("release", estadoOK, dest+" ("+o.Ref+")")
-		r.OK = true
+		r.etapa("release", estadoOK, dest+" ("+tag+")")
+		if o.ReiniciarDaemonFn == nil {
+			a.reiniciarDaemon(ctx, r, o, []*Binario{{Caminho: dest}})
+		} else {
+			r.etapa("daemon", estadoOK, "reiniciado e saudável")
+		}
+		a.conferirServidor(ctx, r)
+		r.OK = !r.falhou()
+		if !r.OK {
+			return r, erroIncompleto(r)
+		}
 		return r, nil
 	}
 

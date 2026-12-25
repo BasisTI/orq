@@ -71,7 +71,7 @@ func TestR2_B4_ReceptorComProcessoFilhoReal(t *testing.T) {
 	sink, err := runtime.IniciarSinkProcesso(runtime.OpcoesReceptorProcesso{
 		InstanciaID: instID,
 		DirEstado:   dirEstado,
-		Argv:        []string{"sh", "-c", "while IFS= read -r l; do printf '%s\\n' \"$l\" >> " + outFile + "; printf 'ACK:ok\\n'; done"},
+		Argv:        []string{"sh", "-c", "while IFS= read -r l; do k=\"${l%% *}\"; printf '%s\\n' \"$l\" >> " + outFile + "; printf 'ACK:%s\\n' \"$k\"; done"},
 		PrefixoAck:  "ACK:",
 	})
 	if err != nil {
@@ -98,7 +98,7 @@ func TestR2_B4_ReceptorComProcessoFilhoReal(t *testing.T) {
 		ChaveOperacao:       "aviso:coord:p1:v1",
 		ChavesItens:         []string{"itemA:v1"},
 		TipoOperacao:        "aviso_pendencia",
-		Texto:               "instrucao-real-1",
+		Texto:               "itemA:v1 instrucao-real-1",
 	})
 	if err != nil || resp1.Estado != runtime.EntregaEntregue || !strings.Contains(resp1.Evidencia, "pid=") {
 		t.Fatalf("B4 entrega real falhou: resp=%+v err=%v", resp1, err)
@@ -112,7 +112,7 @@ func TestR2_B4_ReceptorComProcessoFilhoReal(t *testing.T) {
 		ChaveOperacao:       "aviso:coord:p1:v1",
 		ChavesItens:         []string{"itemA:v1"},
 		TipoOperacao:        "aviso_pendencia",
-		Texto:               "instrucao-real-1",
+		Texto:               "itemA:v1 instrucao-real-1",
 	})
 	if err != nil || resp2.Estado != runtime.EntregaEntregue || resp2.ReciboID != resp1.ReciboID {
 		t.Fatalf("retry falhou: resp=%+v err=%v", resp2, err)
@@ -130,7 +130,7 @@ func TestR2_B4_ReceptorComProcessoFilhoReal(t *testing.T) {
 		ChaveOperacao:       "lote-reagrupado-AC",
 		ChavesItens:         []string{"itemA:v1", "itemC:v1"},
 		TipoOperacao:        "aviso_pendencia",
-		Texto:               "instrucao-real-C",
+		Texto:               "itemC:v1 instrucao-real-C",
 	})
 	if err != nil || respAC.Estado != runtime.EntregaEntregue {
 		t.Fatalf("S12 lote reagrupado A+C falhou: %+v err=%v", respAC, err)
@@ -142,7 +142,7 @@ func TestR2_B4_ReceptorComProcessoFilhoReal(t *testing.T) {
 		t.Fatal(err)
 	}
 	linhas := strings.Split(strings.TrimSpace(string(raw)), "\n")
-	if len(linhas) != 2 || linhas[0] != "instrucao-real-1" || linhas[1] != "instrucao-real-C" {
+	if len(linhas) != 2 || linhas[0] != "itemA:v1 instrucao-real-1" || linhas[1] != "itemC:v1 instrucao-real-C" {
 		t.Fatalf("contagem real no processo filho divergiu: %q", string(raw))
 	}
 }

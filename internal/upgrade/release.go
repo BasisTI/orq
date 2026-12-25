@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -39,6 +40,36 @@ type OpcoesRelease struct {
 	OS      string // padrão: runtime.GOOS
 	Arch    string // padrão: runtime.GOARCH (amd64 | arm64)
 	Cliente *http.Client
+}
+
+// ResolverUltimaTagRelease consulta a API de releases (/repos/<repo>/releases/latest) e devolve
+// a última tag publicada iniciada por "v" (S13: nunca montar releases/download/main).
+func ResolverUltimaTagRelease(ctx context.Context, apiBaseURL, repo string, cli *http.Client) (string, error) {
+	if strings.TrimSpace(apiBaseURL) == "" {
+		apiBaseURL = "https://api.github.com"
+	}
+	if strings.TrimSpace(repo) == "" {
+		repo = RepoPlugin
+	}
+	if cli == nil {
+		cli = http.DefaultClient
+	}
+	url := strings.TrimRight(apiBaseURL, "/") + "/repos/" + strings.Trim(repo, "/") + "/releases/latest"
+	body, err := baixarTexto(ctx, cli, url)
+	if err != nil {
+		return "", fmt.Errorf("consultar última release em %s: %w", url, err)
+	}
+	var resp struct {
+		TagName string `json:"tag_name"`
+	}
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		return "", fmt.Errorf("resposta inválida de %s: %w", url, err)
+	}
+	tag := strings.TrimSpace(resp.TagName)
+	if tag == "" || !strings.HasPrefix(tag, "v") {
+		return "", fmt.Errorf("tag de release inválida %q (esperado prefixo v*)", tag)
+	}
+	return tag, nil
 }
 
 // ValidarPlataformaRelease garante que o alvo é suportado pelas releases (linux/amd64 ou linux/arm64).

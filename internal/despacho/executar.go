@@ -837,7 +837,30 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		}
 	}
 
-	// 7. Inicia o agente via herdr-workers.sh start se ainda não está vivo.
+	// 7. Inicia o agente via herdr-workers.sh start (ou terminal.run headless no herdr-core) se ainda não está vivo.
+	if hcAd, okHC := ad.Herdr.(*ExecHerdrCore); okHC {
+		if hcAd.LabelsBase == nil {
+			hcAd.LabelsBase = map[string]string{}
+		}
+		if hcAd.LabelsBase["orq.tentativa_id"] == "" {
+			hcAd.LabelsBase["orq.tentativa_id"] = fmt.Sprintf("desp-%d-r%d-t%d", ex.ID, opts.Rodada, opts.Tentativa)
+		}
+		if hcAd.LabelsBase["orq.onda"] == "" && opts.OndaID > 0 {
+			hcAd.LabelsBase["orq.onda"] = fmt.Sprintf("%d", opts.OndaID)
+		}
+		if hcAd.LabelsBase["orq.us"] == "" && opts.US.Chave() != "" {
+			hcAd.LabelsBase["orq.us"] = opts.US.Chave()
+		}
+		if hcAd.LabelsBase["orq.papel"] == "" && opts.Papel != "" {
+			hcAd.LabelsBase["orq.papel"] = opts.Papel
+		}
+		if hcAd.LabelsBase["orq.rodada"] == "" && opts.Rodada > 0 {
+			hcAd.LabelsBase["orq.rodada"] = fmt.Sprintf("%d", opts.Rodada)
+		}
+		if hcAd.ChaveEnvio == "" {
+			hcAd.ChaveEnvio = fmt.Sprintf("despacho:%d:%s:%s:r%d:t%d", ex.ID, opts.US.Chave(), opts.Papel, opts.Rodada, opts.Tentativa)
+		}
+	}
 	if !agenteVivo && paneEsperado != "" && agenteNome != "" {
 		stRes, stErr := ad.Herdr.StartAgente(ctx, kindEsperado, agenteNome, paneEsperado, opts.ArgsAgente)
 		if stErr != nil || stRes.Sinal == "falhou" || stRes.Sinal == "uso" {
@@ -848,6 +871,27 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 				EtapaAtual: "start_agente", Estado: central.DespachoFalhaParcial, MotivoErro: &mot,
 			})
 			return res, erroConflito("start_agente_falhou", mot, "verifique o pane e tente novamente")
+		}
+		// B3: no herdr-core headless, adota e persiste o endereço real (ex.: t1) retornado por StartAgente
+		// em vez de manter o marcador sintético "headless:...".
+		if strings.HasPrefix(paneEsperado, "headless") && len(stRes.Resultados) > 0 {
+			if realPane := strings.TrimSpace(stRes.Resultados[0].Pane); realPane != "" && !strings.HasPrefix(realPane, "headless") {
+				paneEsperado = realPane
+				if perr := persistirVinculoPane(tabEsperada, paneEsperado); perr != nil {
+					liberarVinculoSemObservacao()
+					return res, perr
+				}
+				if _, rerr := st.RenovarReserva(ctx, coord, central.PedidoRenovacao{
+					ID:      reserva.ID,
+					Dono:    coordNome,
+					Geracao: reserva.Geracao,
+					PaneID:  &paneEsperado,
+					TTLMS:   opts.TTLReserva.Milliseconds(),
+				}); rerr != nil {
+					liberarVinculoSemObservacao()
+					return res, rerr
+				}
+			}
 		}
 	}
 

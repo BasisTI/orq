@@ -14,7 +14,9 @@ import (
 	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/credencial"
+	"github.com/BasisTI/orq/internal/enriquecer"
 	"github.com/BasisTI/orq/internal/output"
+	orqrt "github.com/BasisTI/orq/internal/runtime"
 	"github.com/BasisTI/orq/internal/web"
 	"github.com/spf13/cobra"
 )
@@ -248,6 +250,19 @@ func (a *App) resolucao() (central.Resolucao, error) {
 		r.EnvPane = hcTerm
 		r.EnvRuntime = central.RuntimeHerdrCore
 		r.EnvCanal = strings.TrimSpace(a.Env("HC_SESSION"))
+		if cid := strings.TrimSpace(a.Env("ORQ_CORE_ID")); cid != "" {
+			r.EnvCoreID = cid
+		} else {
+			ferr := enriquecer.Ferramentas{Env: a.Env, Timeout: 2 * time.Second}
+			if _, errHC := ferr.Caminho("hc"); errHC == nil {
+				ctxInfo, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				hc := &orqrt.HerdrCore{Ferramentas: ferr, Sessao: r.EnvCanal}
+				if info, err := hc.CoreInfo(ctxInfo); err == nil && strings.TrimSpace(info.CoreID) != "" {
+					r.EnvCoreID = strings.TrimSpace(info.CoreID)
+				}
+			}
+		}
 		return r, nil
 	}
 	r.EnvPane = herdrPane

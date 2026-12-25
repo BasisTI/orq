@@ -589,6 +589,7 @@ func (h *HerdrCore) Entregar(ctx context.Context, ped PedidoEntrega) (ResultadoE
 		VinculoInstanciaID:  ped.Vinculo.ID,
 		ChaveOperacao:       ped.ChaveOperacao,
 		ChavesItens:         ped.ChavesItens,
+		Itens:               ped.Itens,
 		TipoOperacao:        ped.TipoOperacao,
 		Texto:               ped.Texto,
 	})

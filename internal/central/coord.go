@@ -2,6 +2,7 @@ package central
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strconv"
 	"strings"
@@ -583,7 +584,31 @@ func (s *Store) coordVisivelPorSessao(ctx context.Context, q querier, pane, runt
 		}
 	}
 	args = append(args, extra...)
-	return scanCoord(q.QueryRowContext(ctx, `SELECT `+s.colsCoordSQL()+` FROM `+tabela+` WHERE `+where+filtro+` ORDER BY nome LIMIT 1`, args...))
+	rows, err := q.QueryContext(ctx, `SELECT `+s.colsCoordSQL()+` FROM `+tabela+` WHERE `+where+filtro+` ORDER BY nome LIMIT 2`, args...)
+	if err != nil {
+		return Coordenador{}, err
+	}
+	defer rows.Close()
+	var achados []Coordenador
+	for rows.Next() {
+		c, err := scanCoord(rows)
+		if err != nil {
+			return Coordenador{}, err
+		}
+		achados = append(achados, c)
+	}
+	if err := rows.Err(); err != nil {
+		return Coordenador{}, err
+	}
+	if len(achados) == 0 {
+		return Coordenador{}, sql.ErrNoRows
+	}
+	if len(achados) > 1 {
+		return Coordenador{}, conflito("sessao_ambigua",
+			fmt.Sprintf("mais de um coordenador corresponde ao terminal %q (runtime=%q, canal=%q, core_id=%q)", pane, runtime, canal, coreID),
+			"passe --coord explicitamente ou resolva o core_id ativo da sessão")
+	}
+	return achados[0], nil
 }
 
 type scanner interface{ Scan(...any) error }

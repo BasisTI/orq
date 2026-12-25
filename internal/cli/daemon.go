@@ -261,10 +261,10 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 				return err
 			}
 			d := &enriquecer.Daemon{E: e, Socket: enriquecer.CaminhoSocket(a.Env), Tick: tick, IntervaloRemoto: remoto, Log: a.Err, Canal: a.st, Pulso: a.st, DirEstado: dir}
-			// S9: assinatura única de eventos herdr-core (hc events.subscribe) reconciliando snapshot.
+			// S9: assinatura dinâmica de eventos herdr-core por canal_runtime distinto de todas as ondas/coordenadores ativos.
 			if _, errHC := e.F.Caminho("hc"); errHC == nil {
-				d.EventosDesktop = func(ectx context.Context, aoEvento func()) error {
-					hc := &runtime.HerdrCore{Ferramentas: e.F, Sessao: strings.TrimSpace(a.Env("HC_SESSION")), DirEstado: dir}
+				d.EventosDesktopCanal = func(ectx context.Context, canal string, aoEvento func()) error {
+					hc := &runtime.HerdrCore{Ferramentas: e.F, Sessao: canal, DirEstado: dir}
 					for {
 						if ectx.Err() != nil {
 							return ectx.Err()
@@ -302,6 +302,21 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 			d.LeituraSpecs = &enriquecer.LeituraSpecs{E: e, Log: func(format string, args ...any) { logw(format, args...) }}
 			d.Nomes = &enriquecer.Nomes{St: e.St, F: e.F, Log: func(format string, args ...any) { logw(format, args...) }}
 			obsCI := &enriquecer.ObservadorCI{St: e.St, F: e.F, Log: func(format string, args ...any) { logw("ci: "+format, args...) }}
+			obsCI.ConsultarRecibo = func(ctx context.Context, av central.AvisoCI) (string, bool, error) {
+				if av.Vinculo == nil || av.Vinculo.Runtime != central.RuntimeHerdrCore || av.Vinculo.InstanciaReceptorID == "" {
+					return "", false, nil
+				}
+				chave := fmt.Sprintf("ci:%d:%s", av.Sinal.ID, av.Assinante)
+				sock := runtime.CaminhoSocketReceptor(dir, av.Vinculo.InstanciaReceptorID)
+				recibos, err := runtime.ConsultarRecibosReceptor(ctx, sock, av.Vinculo.InstanciaReceptorID, av.Vinculo.ID, []string{chave})
+				if err != nil {
+					return "", false, err
+				}
+				if rec, ok := recibos[chave]; ok && rec.Estado == runtime.EntregaEntregue && rec.ReciboID != "" {
+					return rec.ReciboID, true, nil
+				}
+				return "", false, nil
+			}
 			obsCI.Entregar = func(ctx context.Context, av central.AvisoCI) error {
 				if av.Vinculo != nil && av.Vinculo.Runtime == central.RuntimeHerdrCore {
 					hc := &runtime.HerdrCore{Ferramentas: e.F, Sessao: av.Vinculo.CanalRuntime, DirEstado: dir}

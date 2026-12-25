@@ -244,11 +244,16 @@ func (a *App) doctor(ctx context.Context, config string) Doctor {
 
 	a.doctorAmbiente(add)
 	f := enriquecer.Ferramentas{Env: a.Env, OrigemVar: a.origemVar, Timeout: 10 * time.Second}
+	perfilDesktop := ehPerfilDesktop(a.Env)
 	for _, n := range ferramentasDoctor {
 		r, err := f.Resolver(n)
 		switch {
 		case err == nil:
 			it := Item{Bloco: "dependencias", Nome: "binario " + n, Estado: "ok", Detalhe: r.Caminho, Origem: r.Origem}
+			d.Itens = append(d.Itens, it)
+		case perfilDesktop && (n == "herdr" || n == "go"):
+			// S14: no perfil Desktop (herdr-core), herdr legado e Go são opcionais e nunca marcam erro.
+			it := Item{Bloco: "dependencias", Nome: "binario " + n, Estado: "aviso", Detalhe: "opcional no perfil Desktop (" + err.Error() + ")"}
 			d.Itens = append(d.Itens, it)
 		case n == "herdr" || n == "go" || n == "git":
 			it := Item{
@@ -344,7 +349,6 @@ func (a *App) doctor(ctx context.Context, config string) Doctor {
 		a.doctorDaemonEShell(add, dir)
 		doctorSuspensao(add, dir)
 	}
-	perfilDesktop := ehPerfilDesktop(a.Env)
 	// S14: anexa o bloco Desktop tanto em `orq doctor` quanto em `orq plugin doctor`.
 	for _, it := range a.diagnosticarDesktop(ctx) {
 		addSaude(it.Nome, it.Estado, it.Detalhe, it.Erro)

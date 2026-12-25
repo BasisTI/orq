@@ -229,6 +229,18 @@ func (e *Enriquecedor) atualizarHerdr(ctx context.Context, forcar bool) (Resulta
 				_ = e.St.GravarCache(ctx, central.FonteHerdr, chave, nil, ce)
 				continue
 			}
+			// Delta de S9: valida que o core_id retornado pelo hc corresponde estritamente ao core_id
+			// esperado na chave do cache. Se divergir (ex.: core reiniciou A -> B), interrompe a
+			// atualização de A e grava erro explícito em vez de poluir A com terminais de B.
+			if dom.coreID != "" && strings.TrimSpace(sess.CoreID) != dom.coreID {
+				ce := &central.Erro{
+					Codigo:   "core_id_divergente",
+					Mensagem: fmt.Sprintf("core_id divergente no canal %q: esperado %s, obtido %s", dom.canal, dom.coreID, strings.TrimSpace(sess.CoreID)),
+				}
+				r.Erros = append(r.Erros, ErroChave{Chave: chave, Erro: *ce})
+				_ = e.St.GravarCache(ctx, central.FonteHerdr, chave, nil, ce)
+				continue
+			}
 			if gerr := e.St.GravarCache(ctx, central.FonteHerdr, chave, sess, nil); gerr != nil {
 				return r, gerr
 			}

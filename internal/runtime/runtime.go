@@ -140,10 +140,18 @@ const (
 	EntregaIndisponivel = "indisponivel"
 )
 
+// ItemEntrega associa a chave durável de um item/versão ao seu texto individual, permitindo
+// deduplicar lotes reagrupados (A+B -> A+C) encaminhando ao agente final somente os itens inéditos (S12).
+type ItemEntrega struct {
+	Chave string `json:"chave"`
+	Texto string `json:"texto"`
+}
+
 // PedidoEntrega é uma entrega vinculada a uma instância autorizada e chave idempotente durável.
 type PedidoEntrega struct {
 	ChaveOperacao string                    `json:"chave_operacao"`
 	ChavesItens   []string                  `json:"chaves_itens,omitempty"` // S12: deduplicação unitária por item/versão
+	Itens         []ItemEntrega             `json:"itens,omitempty"`        // S12: texto por item para lotes reagrupados
 	TipoOperacao  string                    `json:"tipo_operacao"`          // despacho | aviso_pendencia | aviso_ci | mensagem
 	Vinculo       *central.VinculoInstancia `json:"vinculo"`
 	Texto         string                    `json:"texto"`

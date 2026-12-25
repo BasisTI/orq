@@ -898,6 +898,12 @@ func (p *herdrPorMaquina) deSessao(ctx context.Context, maquina int64, runtime, 
 		return herdrCache{}, err
 	}
 	h := herdrDeChave(p.linhas, ch)
+	// Delta de B7: no Herdr legado (runtime vazio ou "herdr"), o coletor grava sob a chave padrão
+	// da máquina mesmo quando HERDR_SOCKET_PATH/HERDR_SESSION foi registrado em canal_runtime.
+	// Em herdr-core nunca há fallback: o isolamento por sessão (canal + core_id) é estrito.
+	if h.linha == nil && (runtime == "" || runtime == RuntimeHerdr) {
+		h = herdrDe(p.linhas, maquina)
+	}
 	p.lidasSessao[ch] = h
 	return h, nil
 }

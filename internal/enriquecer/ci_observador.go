@@ -165,8 +165,11 @@ type ObservadorCI struct {
 	// Entregar envia um aviso antecipado a um assinante. Quando nil, usa entrega padrão via Herdr
 	// (quando o assinante possui PaneID).
 	Entregar func(ctx context.Context, av central.AvisoCI) error
-	Now      func() time.Time
-	Log      func(format string, args ...any)
+	// ConsultarRecibo, quando não nil, consulta o receptor dedicado para recuperar recibo final
+	// confirmado de uma reserva que expirou para 'incerta' sem repetir o envio (S12).
+	ConsultarRecibo func(ctx context.Context, av central.AvisoCI) (reciboID string, ok bool, err error)
+	Now             func() time.Time
+	Log             func(format string, args ...any)
 }
 
 type chaveAlvoCI struct {
@@ -1756,6 +1759,13 @@ func (o *ObservadorCI) entregarAvisosPendentes(ctx context.Context, confirmados 
 			}
 		}
 		if len(reservadasCI) == 0 {
+			// S12: reserva pode ter expirado para 'incerta'; consulta o receptor dedicado antes de desistir
+			// para promover para 'entregue' mediante prova de recibo sem reenviar ao agente.
+			if usandoReservaCI && o.ConsultarRecibo != nil {
+				if reciboID, ok, errRec := o.ConsultarRecibo(ctx, av); errRec == nil && ok && strings.TrimSpace(reciboID) != "" {
+					_ = o.St.ConfirmarEntregaAvisoCI(ctx, emissorCI, chaveCI, central.StatusAvisoEntregue, "recibo:"+strings.TrimSpace(reciboID))
+				}
+			}
 			continue
 		}
 		entregar := o.Entregar

@@ -38,13 +38,14 @@ type EstadoRecibo struct {
 
 // RequisicaoReceptor trafega pelo canal exclusivo Unix socket do receptor da instância.
 type RequisicaoReceptor struct {
-	Acao                string   `json:"acao,omitempty"` // entregar (padrão) | consultar
-	InstanciaReceptorID string   `json:"instancia_receptor_id"`
-	VinculoInstanciaID  int64    `json:"vinculo_instancia_id,omitempty"`
-	ChaveOperacao       string   `json:"chave_operacao"`
-	ChavesItens         []string `json:"chaves_itens,omitempty"` // S12: deduplicação por item/versão
-	TipoOperacao        string   `json:"tipo_operacao"`
-	Texto               string   `json:"texto"`
+	Acao                string        `json:"acao,omitempty"` // entregar (padrão) | consultar
+	InstanciaReceptorID string        `json:"instancia_receptor_id"`
+	VinculoInstanciaID  int64         `json:"vinculo_instancia_id,omitempty"`
+	ChaveOperacao       string        `json:"chave_operacao"`
+	ChavesItens         []string      `json:"chaves_itens,omitempty"` // S12: deduplicação por item/versão
+	Itens               []ItemEntrega `json:"itens,omitempty"`        // S12: texto individual por item
+	TipoOperacao        string        `json:"tipo_operacao"`
+	Texto               string        `json:"texto"`
 }
 
 // RespostaReceptor é devolvida pelo receptor no canal exclusivo.
@@ -200,11 +201,24 @@ func (r *Receptor) Processar(ctx context.Context, req RequisicaoReceptor) Respos
 		return RespostaReceptor{Estado: "ok", Recibos: achados}
 	}
 
-	// Lista de chaves unitárias a deduplicar (por item/versão quando reagrupado — S12).
-	chaves := make([]string, 0, len(req.ChavesItens)+1)
-	for _, c := range req.ChavesItens {
-		if c = strings.TrimSpace(c); c != "" {
+	// Lista de chaves unitárias e mapa opcional de texto por item (S12: lotes reagrupados A+B -> A+C).
+	chaves := make([]string, 0, len(req.Itens)+len(req.ChavesItens)+1)
+	textoPorChave := make(map[string]string, len(req.Itens))
+	for _, it := range req.Itens {
+		c := strings.TrimSpace(it.Chave)
+		if c == "" {
+			continue
+		}
+		if _, dup := textoPorChave[c]; !dup {
 			chaves = append(chaves, c)
+		}
+		textoPorChave[c] = it.Texto
+	}
+	if len(chaves) == 0 {
+		for _, c := range req.ChavesItens {
+			if c = strings.TrimSpace(c); c != "" {
+				chaves = append(chaves, c)
+			}
 		}
 	}
 	if len(chaves) == 0 {
@@ -248,6 +262,17 @@ func (r *Receptor) Processar(ctx context.Context, req RequisicaoReceptor) Respos
 		}
 	}
 
+	// S12: se o lote foi reagrupado e trouxe texto por item, envia ao consumidor final
+	// EXCLUSIVAMENTE o texto dos itens ainda não entregues (nunca reenvia req.Texto com itens já entregues).
+	textoEntrega := req.Texto
+	if len(textoPorChave) > 0 {
+		partes := make([]string, 0, len(pendentes))
+		for _, ch := range pendentes {
+			partes = append(partes, textoPorChave[ch])
+		}
+		textoEntrega = strings.Join(partes, "\n")
+	}
+
 	// Grava admissão durável com estado "pendente" para cada item ANTES de liberar ao agente final.
 	// Esta gravação NÃO confirma entrega à Central.
 	agora := time.Now().UTC().Format(time.RFC3339Nano)
@@ -277,7 +302,7 @@ func (r *Receptor) Processar(ctx context.Context, req RequisicaoReceptor) Respos
 
 	// Etapa 3: liberação única ao agente final e confirmação final apenas com evidência atribuível.
 	chaveSink := strings.Join(pendentes, "|")
-	evidencia, err := r.Sink.EntregarAoAgente(ctx, chaveSink, r.InstanciaID, req.Texto)
+	evidencia, err := r.Sink.EntregarAoAgente(ctx, chaveSink, r.InstanciaID, textoEntrega)
 	if err != nil {
 		estado := EntregaIncerta
 		if errors.Is(err, ErrPreEnvio) {

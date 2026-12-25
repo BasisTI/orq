@@ -20,13 +20,16 @@ import (
 //   - Trata status OSC 7501 ausente (reported=false) como inconclusivo (A5);
 //   - Entrega prompts apenas via receptor dedicado com canal exclusivo (A1 + A2).
 type ExecHerdrCore struct {
-	Core       *runtime.HerdrCore
-	EnvWorker  map[string]string // AI_MEMORY_SESSION_ORIGIN, AI_MEMORY_AUTO_HANDOFF, TMPDIR, GLAB_CONFIG_DIR
-	LabelsBase map[string]string // orq.tentativa_id, orq.onda, orq.us, orq.papel, orq.rodada
-	Cwd        string
-	Parent     string
-	Vinculo    *central.VinculoInstancia // receptor da instância do worker, quando ativo
-	ChaveEnvio string
+	Core         *runtime.HerdrCore
+	EnvWorker    map[string]string // AI_MEMORY_SESSION_ORIGIN, AI_MEMORY_AUTO_HANDOFF, TMPDIR, GLAB_CONFIG_DIR
+	LabelsBase   map[string]string // orq.tentativa_id, orq.onda, orq.us, orq.papel, orq.rodada
+	Cwd          string
+	Parent       string
+	Vinculo      *central.VinculoInstancia // receptor da instância do worker, quando ativo
+	ChaveEnvio   string
+	OrqBin       string // caminho do binário orq para encapsular worker com `orq runtime receptor` (B3/B4)
+	UsarReceptor bool   // quando true (e OrqBin+DirEstado presentes), lança worker sob `orq runtime receptor`
+	PrefixoAck   string // prefixo de ACK atribuível passado a `orq runtime receptor --prefixo-ack`
 }
 
 var _ HerdrAdapter = (*ExecHerdrCore)(nil)
@@ -138,7 +141,40 @@ func (e *ExecHerdrCore) StartAgente(ctx context.Context, kind, nome, _ string, a
 	if nome != "" {
 		labels["orq.agente"] = nome
 	}
-	tentativaID := labels["orq.tentativa_id"]
+	tentativaID := strings.TrimSpace(labels["orq.tentativa_id"])
+	if tentativaID == "" {
+		tentativaID = strings.TrimSpace(e.ChaveEnvio)
+		if tentativaID == "" {
+			tentativaID = "tent-" + runtime.GerarInstanciaID()
+		}
+		labels["orq.tentativa_id"] = tentativaID
+		if e.LabelsBase == nil {
+			e.LabelsBase = map[string]string{}
+		}
+		e.LabelsBase["orq.tentativa_id"] = tentativaID
+	}
+
+	instReceptor := ""
+	if e.UsarReceptor && strings.TrimSpace(e.OrqBin) != "" && e.Core != nil && strings.TrimSpace(e.Core.DirEstado) != "" {
+		if e.Vinculo != nil && strings.TrimSpace(e.Vinculo.InstanciaReceptorID) != "" {
+			instReceptor = strings.TrimSpace(e.Vinculo.InstanciaReceptorID)
+		} else {
+			instReceptor = runtime.GerarInstanciaID()
+		}
+		wrapper := []string{
+			e.OrqBin, "runtime", "receptor",
+			"--instancia", instReceptor,
+			"--dir-estado", e.Core.DirEstado,
+		}
+		if e.Vinculo != nil && e.Vinculo.ID > 0 {
+			wrapper = append(wrapper, "--vinculo", fmt.Sprintf("%d", e.Vinculo.ID))
+		}
+		if strings.TrimSpace(e.PrefixoAck) != "" {
+			wrapper = append(wrapper, "--prefixo-ack", e.PrefixoAck)
+		}
+		wrapper = append(wrapper, "--")
+		argv = append(wrapper, argv...)
+	}
 
 	term, err := e.Core.ExecutarHeadless(ctx, runtime.OpcoesRun{
 		Argv:          argv,
@@ -175,6 +211,30 @@ func (e *ExecHerdrCore) StartAgente(ctx context.Context, kind, nome, _ string, a
 	}
 	if term.Reason == "spawn_pending" {
 		return ResultadoStartHerdr{}, fmt.Errorf("terminal %s em spawn_pending sem conclusão (reserva retida)", term.Address)
+	}
+
+	// B3: vincula o endereço real do terminal headless (ex.: t1) e o receptor da tentativa.
+	if instReceptor != "" || e.Vinculo != nil {
+		if e.Vinculo == nil {
+			e.Vinculo = &central.VinculoInstancia{
+				Runtime:      central.RuntimeHerdrCore,
+				CanalRuntime: e.Core.Sessao,
+			}
+		}
+		if e.Vinculo.CoreID == "" {
+			if info, errI := e.Core.CoreInfo(ctx); errI == nil {
+				e.Vinculo.CoreID = info.CoreID
+			}
+		}
+		if term.Address != "" {
+			e.Vinculo.PaneID = term.Address
+		}
+		if instReceptor != "" {
+			e.Vinculo.InstanciaReceptorID = instReceptor
+		}
+		if fp := term.FingerprintJSON(); fp != "" {
+			e.Vinculo.InstanciaFingerprint = fp
+		}
 	}
 
 	out := ResultadoStartHerdr{
@@ -292,8 +352,22 @@ func (e *ExecHerdrCore) EnviarPrompt(ctx context.Context, agente, texto, sessaoI
 	}
 }
 
+// ehAddressHC verifica se s é estritamente um endereço de terminal do hc (^t[0-9]+$),
+// evitando confundir nomes de agentes como "tg-159_revisor" com endereços de terminal (B3).
+func ehAddressHC(s string) bool {
+	if len(s) < 2 || s[0] != 't' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func (e *ExecHerdrCore) resolverAddress(ctx context.Context, agente string) (string, error) {
-	if strings.HasPrefix(agente, "t") && !strings.Contains(agente, "/") {
+	if ehAddressHC(agente) {
 		return agente, nil
 	}
 	terms, err := e.Core.ListarTerminais(ctx, true)

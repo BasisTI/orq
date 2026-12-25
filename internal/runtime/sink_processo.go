@@ -17,11 +17,12 @@ import (
 // conectado via stdin dedicado, verificando que o processo pertence à instância autorizada
 // e devolvendo evidência atribuível à operação e ao PID/instância final (B4 / A1 / A2).
 type SinkProcesso struct {
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	ackCh     chan string
-	usaAck    bool
-	instancia string
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	ackCh      chan string
+	usaAck     bool
+	timeoutAck time.Duration
+	instancia  string
 
 	mu       sync.Mutex
 	encerrad bool
@@ -62,12 +63,17 @@ func IniciarSinkProcesso(op OpcoesReceptorProcesso) (*SinkProcesso, error) {
 	if err != nil {
 		return nil, err
 	}
+	timeoutAck := op.TimeoutAck
+	if timeoutAck <= 0 {
+		timeoutAck = 10 * time.Second
+	}
 	sp := &SinkProcesso{
-		cmd:       cmd,
-		stdin:     stdin,
-		instancia: op.InstanciaID,
-		usaAck:    op.PrefixoAck != "",
-		ackCh:     make(chan string, 32),
+		cmd:        cmd,
+		stdin:      stdin,
+		instancia:  op.InstanciaID,
+		usaAck:     op.PrefixoAck != "",
+		timeoutAck: timeoutAck,
+		ackCh:      make(chan string, 32),
 	}
 	if op.PrefixoAck != "" {
 		stdout, err := cmd.StdoutPipe()
@@ -75,6 +81,7 @@ func IniciarSinkProcesso(op OpcoesReceptorProcesso) (*SinkProcesso, error) {
 			return nil, err
 		}
 		go func() {
+			defer close(sp.ackCh)
 			sc := bufio.NewScanner(stdout)
 			sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 			for sc.Scan() {
@@ -138,24 +145,30 @@ func (s *SinkProcesso) EntregarAoAgente(ctx context.Context, chaveOperacao, inst
 	if _, err := io.WriteString(s.stdin, linha); err != nil {
 		return "", fmt.Errorf("falha ao escrever no processo filho: %w", err)
 	}
-	if s.usaAck {
-		timeout := 10 * time.Second
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return "", ctx.Err()
-			case <-timer.C:
-				return "", fmt.Errorf("timeout aguardando confirmação do processo filho para %s", chaveOperacao)
-			case ack := <-s.ackCh:
-				if strings.TrimSpace(ack) == "" || strings.Contains(ack, chaveOperacao) || ack == "ok" {
-					return fmt.Sprintf("pid=%d:inst=%s:chave=%s:ack=%s", s.PID(), instanciaID, chaveOperacao, strings.TrimSpace(ack)), nil
-				}
+	// B4: nunca confirmar entrega ("entregue") apenas por escrever no stdin pipe sem prova
+	// atribuível de leitura e confirmação exata pelo consumidor final.
+	if !s.usaAck {
+		return "", fmt.Errorf("%w: processo filho sem protocolo de confirmação atribuível (--prefixo-ack obrigatório para confirmar entrega)", ErrEntregaIncerta)
+	}
+	timer := time.NewTimer(s.timeoutAck)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return "", fmt.Errorf("%w: %v", ErrEntregaIncerta, ctx.Err())
+		case <-timer.C:
+			return "", fmt.Errorf("%w: timeout aguardando confirmação exata do processo filho para %s", ErrEntregaIncerta, chaveOperacao)
+		case ack, ok := <-s.ackCh:
+			if !ok {
+				return "", fmt.Errorf("%w: processo filho encerrou stdout sem confirmar %s", ErrEntregaIncerta, chaveOperacao)
+			}
+			ackLimpo := strings.TrimSpace(ack)
+			// B4: exige igualdade estrita com a chave da operação; rejeita vazio, "ok" genérico e substring.
+			if ackLimpo != "" && ackLimpo == chaveOperacao {
+				return fmt.Sprintf("pid=%d:inst=%s:chave=%s:ack=%s", s.PID(), instanciaID, chaveOperacao, ackLimpo), nil
 			}
 		}
 	}
-	return fmt.Sprintf("pid=%d:inst=%s:chave=%s", s.PID(), instanciaID, chaveOperacao), nil
 }
 
 // Fechar encerra o stdin do processo filho.
