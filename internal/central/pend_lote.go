@@ -3,18 +3,24 @@ package central
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
 )
 
-var reItemCodigo = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,79}$`)
+var (
+	reItemCodigo              = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,79}$`)
+	reTituloAutorizacaoRodada = regexp.MustCompile(`^Autorizar somente a R([1-9][0-9]*)$`)
+)
 
 // LotePendencia identifica o escopo fechado de uma pendência consolidada (PR, ciclo, rodada).
 type LotePendencia struct {
@@ -525,4 +531,246 @@ func selecionarItensAplicados(candidatosJSON *string, selecao []ItemAplicadoLote
 	}
 	out := string(b)
 	return &out, nil
+}
+
+type classificacaoItemResolucao int
+
+const (
+	itemResolucaoLiberado classificacaoItemResolucao = iota
+	itemResolucaoPendente
+	itemResolucaoVetadoOuAdiado
+	itemResolucaoInconclusivo
+	itemResolucaoAutorizacaoHistorica
+)
+
+type evidenciaRodadaCumprida struct {
+	ItemCodigo       string
+	Rodada           int
+	ResultadoRevisao string
+	RodadaAprovacao  int
+}
+
+func instantePosterior(evTS, respTS string) bool {
+	evT, err1 := time.Parse(time.RFC3339Nano, strings.TrimSpace(evTS))
+	respT, err2 := time.Parse(time.RFC3339Nano, strings.TrimSpace(respTS))
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return evT.After(respT)
+}
+
+// autorizacaoHistoricaRodada reconhece exclusivamente a opção histórica sem ação canônica
+// "Autorizar somente a R<N>" com código "r<N>", sem texto livre complementar e com N == loteRodada+1.
+func autorizacaoHistoricaRodada(itemCodigo string, o Opcao, txtResp sql.NullString, loteRodada int) (int, bool) {
+	if strings.TrimSpace(o.Acao) != "" || strings.TrimSpace(txtResp.String) != "" || loteRodada < 1 {
+		return 0, false
+	}
+	m := reTituloAutorizacaoRodada.FindStringSubmatch(strings.TrimSpace(o.Titulo))
+	if len(m) != 2 {
+		return 0, false
+	}
+	rodadaAlvo, err := strconv.Atoi(m[1])
+	if err != nil || rodadaAlvo != loteRodada+1 {
+		return 0, false
+	}
+	if itemCodigo != fmt.Sprintf("r%d", rodadaAlvo) {
+		return 0, false
+	}
+	return rodadaAlvo, true
+}
+
+// classificarItemParaResolucao classifica um item de pendência em lote exclusivamente para o
+// encerramento administrativo (ResolverPendencia), distinguindo veto/adiamento real de escolha
+// inconclusiva e isolando a exceção histórica sem alterar o catálogo de ações nem o despacho.
+func classificarItemParaResolucao(itemCodigo string, opJSON string, opResp sql.NullInt64, txtResp, respEm sql.NullString, divergente bool, loteRodada int) (classificacaoItemResolucao, int) {
+	if !respEm.Valid || divergente {
+		return itemResolucaoPendente, 0
+	}
+	o, ehOp, existe, _ := escolhaHumana(txtResp, opResp, sql.NullString{String: opJSON, Valid: true})
+	if !ehOp || !existe {
+		return itemResolucaoInconclusivo, 0
+	}
+	a := classificarOpcao(o, "")
+	if a.Coerente {
+		if a.Efeito == EfeitoVeto || a.Efeito == EfeitoNenhum {
+			return itemResolucaoVetadoOuAdiado, 0
+		}
+		return itemResolucaoLiberado, 0
+	}
+	if rodadaAlvo, ok := autorizacaoHistoricaRodada(itemCodigo, o, txtResp, loteRodada); ok {
+		return itemResolucaoAutorizacaoHistorica, rodadaAlvo
+	}
+	return itemResolucaoInconclusivo, 0
+}
+
+// verificarEvidenciaRodadaCumprida valida cumulativamente, no contexto fechado da onda/US/ciclo
+// atual/PR única do lote, que a rodada N autorizada historicamente foi efetivamente cumprida após
+// a resposta do item. Nunca altera estado nem concede autorização.
+func (s *Store) verificarEvidenciaRodadaCumprida(ctx context.Context, tx *tx, alvo usAlvo, lotePRURL sql.NullString, loteCiclo sql.NullInt64, rodadaAlvo int, respondidaEm string) (evidenciaRodadaCumprida, bool, error) {
+	if !lotePRURL.Valid || !loteCiclo.Valid || loteCiclo.Int64 < 1 || rodadaAlvo < 1 || strings.TrimSpace(respondidaEm) == "" {
+		return evidenciaRodadaCumprida{}, false, nil
+	}
+	prNorm, err := normalizarPRURL(lotePRURL.String)
+	if err != nil {
+		return evidenciaRodadaCumprida{}, false, nil
+	}
+	ciclo := int(loteCiclo.Int64)
+
+	var usOndaID int64
+	var usCiclo int
+	var usStatus string
+	if err := tx.QueryRowContext(ctx, `SELECT onda_id, ciclo, status FROM us WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref).
+		Scan(&usOndaID, &usCiclo, &usStatus); err != nil {
+		return evidenciaRodadaCumprida{}, false, err
+	}
+	if usOndaID != alvo.ondaID || usCiclo != ciclo || usStatus != "done" {
+		return evidenciaRodadaCumprida{}, false, nil
+	}
+
+	// PR do lote vinculada à US sem ambiguidade (exatamente 1 PR vinculada e igual após normalização).
+	rowsMR, err := tx.QueryContext(ctx, `SELECT url FROM mr WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref)
+	if err != nil {
+		return evidenciaRodadaCumprida{}, false, err
+	}
+	var mrURLs []string
+	for rowsMR.Next() {
+		var u string
+		if err := rowsMR.Scan(&u); err != nil {
+			rowsMR.Close()
+			return evidenciaRodadaCumprida{}, false, err
+		}
+		mrURLs = append(mrURLs, u)
+	}
+	rowsMR.Close()
+	if err := rowsMR.Err(); err != nil {
+		return evidenciaRodadaCumprida{}, false, err
+	}
+	if len(mrURLs) != 1 {
+		return evidenciaRodadaCumprida{}, false, nil
+	}
+	mrNorm, err := normalizarPRURL(mrURLs[0])
+	if err != nil || mrNorm != prNorm {
+		return evidenciaRodadaCumprida{}, false, nil
+	}
+
+	// Não pode haver retomada ou despacho ainda ativo/incerto na rodada alvo.
+	var retAtivas int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM retomada_tentativa
+		WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ?
+		  AND concluida_em IS NULL AND status IN ('autorizada', 'em_envio', 'enviada', 'incerta')`,
+		alvo.Projeto, alvo.Ref, ciclo, rodadaAlvo).Scan(&retAtivas); err != nil {
+		return evidenciaRodadaCumprida{}, false, err
+	}
+	if retAtivas > 0 {
+		return evidenciaRodadaCumprida{}, false, nil
+	}
+	if s.ultima >= 31 {
+		var despAtivos int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM despacho_execucao
+			WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ?
+			  AND estado IN ('reservado', 'preparando', 'pronto_para_envio', 'em_envio', 'entrega_incerta', 'enviado')`,
+			alvo.Projeto, alvo.Ref, ciclo, rodadaAlvo).Scan(&despAtivos); err != nil {
+			return evidenciaRodadaCumprida{}, false, err
+		}
+		if despAtivos > 0 {
+			return evidenciaRodadaCumprida{}, false, nil
+		}
+	}
+
+	// Aprovação vigente dessa PR em rodada >= N, após a resposta.
+	rowsAp, err := tx.QueryContext(ctx, `SELECT pr_url, rodada, aprovada_em
+		FROM revisao_pr_aprovacao
+		WHERE projeto = ? AND ref = ? AND onda_id = ? AND ciclo = ?`,
+		alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo)
+	if err != nil {
+		return evidenciaRodadaCumprida{}, false, err
+	}
+	aprovada := false
+	rodadaAprov := 0
+	for rowsAp.Next() {
+		var prRow, apEm string
+		var rod int
+		if err := rowsAp.Scan(&prRow, &rod, &apEm); err != nil {
+			rowsAp.Close()
+			return evidenciaRodadaCumprida{}, false, err
+		}
+		rowNorm, errNorm := normalizarPRURL(prRow)
+		if errNorm == nil && rowNorm == prNorm && rod >= rodadaAlvo && instantePosterior(apEm, respondidaEm) {
+			aprovada = true
+			rodadaAprov = rod
+		}
+	}
+	rowsAp.Close()
+	if err := rowsAp.Err(); err != nil {
+		return evidenciaRodadaCumprida{}, false, err
+	}
+	if !aprovada {
+		return evidenciaRodadaCumprida{}, false, nil
+	}
+
+	// Despacho de implementação exatamente na rodada N, após a resposta.
+	rowsDesp, err := tx.QueryContext(ctx, `SELECT origem_em, observado_em
+		FROM telemetria_evento
+		WHERE projeto = ? AND ref = ? AND onda_id = ? AND ciclo = ? AND rodada = ?
+		  AND tipo = 'despacho' AND papel = 'implementacao'`,
+		alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, rodadaAlvo)
+	if err != nil {
+		return evidenciaRodadaCumprida{}, false, err
+	}
+	temDespacho := false
+	for rowsDesp.Next() {
+		var origemEm sql.NullString
+		var obsEm string
+		if err := rowsDesp.Scan(&origemEm, &obsEm); err != nil {
+			rowsDesp.Close()
+			return evidenciaRodadaCumprida{}, false, err
+		}
+		ts := obsEm
+		if origemEm.Valid && strings.TrimSpace(origemEm.String) != "" {
+			ts = origemEm.String
+		}
+		if instantePosterior(ts, respondidaEm) {
+			temDespacho = true
+			break
+		}
+	}
+	rowsDesp.Close()
+	if err := rowsDesp.Err(); err != nil {
+		return evidenciaRodadaCumprida{}, false, err
+	}
+	if !temDespacho {
+		return evidenciaRodadaCumprida{}, false, nil
+	}
+
+	// Revisão concluída (aprovada ou devolvida) exatamente na rodada N, após a resposta.
+	var revResultado, revRegistradaEm string
+	errRev := tx.QueryRowContext(ctx, `SELECT resultado, registrada_em
+		FROM revisao_rodada
+		WHERE projeto = ? AND ref = ? AND onda_id = ? AND ciclo = ? AND rodada = ?
+		  AND resultado IN ('aprovada', 'devolvida')`,
+		alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, rodadaAlvo).Scan(&revResultado, &revRegistradaEm)
+	if semLinha(errRev) {
+		return evidenciaRodadaCumprida{}, false, nil
+	}
+	if errRev != nil {
+		return evidenciaRodadaCumprida{}, false, errRev
+	}
+	if !instantePosterior(revRegistradaEm, respondidaEm) {
+		return evidenciaRodadaCumprida{}, false, nil
+	}
+
+	return evidenciaRodadaCumprida{
+		ItemCodigo:       fmt.Sprintf("r%d", rodadaAlvo),
+		Rodada:           rodadaAlvo,
+		ResultadoRevisao: revResultado,
+		RodadaAprovacao:  rodadaAprov,
+	}, true, nil
+}
+
+func formatarMotivoBaixaHistorica(evs []evidenciaRodadaCumprida) string {
+	partes := make([]string, 0, len(evs))
+	for _, ev := range evs {
+		partes = append(partes, fmt.Sprintf("%s: R%d %s, aprovação vigente R%d", ev.ItemCodigo, ev.Rodada, ev.ResultadoRevisao, ev.RodadaAprovacao))
+	}
+	return "baixa administrativa: autorização histórica cumprida (" + strings.Join(partes, "; ") + ")"
 }
