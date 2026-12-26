@@ -292,19 +292,50 @@
     const posicoes = new Map();
     let atual = location.href;
     let posHist = Number.isInteger(history.state?.orqIdx) ? history.state.orqIdx : 0;
-    let restaurandoHist = 0;
+    let navegadorIdx = posHist;
+    let restauracao = null;
     let ultimoPopIdx = null;
     let descartarVoltar;
+    let ordemNavegacao = 0;
+    let pendenteUrl = '';
     const gravarHist = (idx, url = location.href) => {
       history.replaceState({ ...(history.state || {}), htmx: true, orqIdx: idx }, '', url);
     };
     const marcarHist = () => {
       if (!Number.isInteger(history.state?.orqIdx)) gravarHist(posHist);
     };
+    const concluirRestauracao = idx => {
+      if (!restauracao) return;
+      const r = restauracao;
+      restauracao = null;
+      clearTimeout(r.tempo);
+      navegadorIdx = Number.isInteger(idx) ? idx : posHist;
+      r.resolver();
+    };
+    const restaurarPosicao = () => {
+      if (restauracao) return restauracao.promessa;
+      if (navegadorIdx === posHist || !Number.isInteger(navegadorIdx)) {
+        if (location.href !== atual) gravarHist(posHist, atual);
+        navegadorIdx = posHist;
+        return Promise.resolve();
+      }
+      const delta = posHist - navegadorIdx;
+      let resolver;
+      const promessa = new Promise(resolve => { resolver = resolve; });
+      const tempo = setTimeout(() => {
+        if (!restauracao || restauracao.promessa !== promessa) return;
+        if (location.href !== atual) gravarHist(posHist, atual);
+        concluirRestauracao(posHist);
+      }, 300);
+      restauracao = { alvoIdx: posHist, resolver, promessa, tempo };
+      history.go(delta);
+      return promessa;
+    };
     marcarHist();
     document.addEventListener('DOMContentLoaded', marcarHist);
     window.addEventListener('popstate', e => {
       ultimoPopIdx = Number.isInteger(e.state?.orqIdx) ? e.state.orqIdx : null;
+      navegadorIdx = ultimoPopIdx;
     });
     let geracao = 0;
     let edicao = 0;
@@ -359,14 +390,9 @@
       if (!vigente(c)) return;
       concluir(c);
       c.abortar?.();
-      if (c.voltar && location.href !== atual) {
-        if (c.delta) {
-          restaurandoHist++;
-          c.restaurado = true;
-          history.go(c.delta);
-        } else {
-          history.replaceState({ htmx: true, orqIdx: posHist }, '', atual);
-        }
+      if (c.voltar && (navegadorIdx !== posHist || location.href !== atual)) {
+        c.restaurado = true;
+        restaurarPosicao();
       }
       if (explicito) {
         c.restaurar?.();
@@ -495,7 +521,9 @@
       clearTimeout(diario);
       if (!principal.hasAttribute('data-recarregar')) return;
       diario = setTimeout(() => {
-        if (!ativas.size && !aviso.querySelector('button, a') && !document.hidden) navegar(atual, null, 'fundo');
+        if (!ativas.size && !restauracao && navegadorIdx === posHist && !aviso.querySelector('button, a') && !document.hidden) {
+          navegar(atual, null, 'fundo');
+        }
         agendarDiario();
       }, 30000);
     }
@@ -516,10 +544,12 @@
       invalidarFilhos();
       if (c.voltar || mesma || c.normalizado) {
         if (c.voltar && Number.isInteger(c.destinoIdx)) posHist = c.destinoIdx;
+        navegadorIdx = posHist;
         history.replaceState({ htmx: true, orqIdx: posHist }, '', c.url);
       } else {
         history.replaceState({ htmx: true, orqIdx: posHist }, '', atual);
         posHist++;
+        navegadorIdx = posHist;
         history.pushState({ htmx: true, orqIdx: posHist }, '', c.url);
       }
       atual = location.href;
@@ -581,23 +611,40 @@
     }
     async function navegar(url, origem, modo, descartar, destinoIdx = null) {
       const voltar = modo === 'voltar';
+      const fundo = modo === 'fundo';
+      if (fila.pendentes()) return fila.espera('vista', () => navegar(url, origem, modo, descartar, destinoIdx));
+      if (fundo && (ativas.size || restauracao || navegadorIdx !== posHist)) return;
+      const anterior = ativas.get(principal);
+      if (!voltar && !fundo && (anterior?.url === url && !anterior.fundo || pendenteUrl === url)) return;
+      const minhaOrdem = ++ordemNavegacao;
+      if (!voltar && (anterior?.voltar || restauracao || navegadorIdx !== posHist)) {
+        if (anterior) {
+          anterior.voltar = false;
+          cancelar(anterior);
+        }
+        pendenteUrl = url;
+        await restaurarPosicao();
+        if (pendenteUrl === url) pendenteUrl = '';
+        if (minhaOrdem !== ordemNavegacao) return;
+      }
       const delta = voltar && Number.isInteger(destinoIdx) ? posHist - destinoIdx : 0;
       let c;
-      const repetir = permitir => {
-        if (voltar && delta && c?.restaurado) {
-          descartarVoltar = permitir;
-          history.go(-delta);
-          return;
+      const repetir = async permitir => {
+        if (voltar && Number.isInteger(destinoIdx) && c?.restaurado) {
+          await restaurarPosicao();
+          const passo = destinoIdx - posHist;
+          if (passo) {
+            descartarVoltar = permitir;
+            history.go(passo);
+            return;
+          }
         }
         navegar(url, origem, modo, permitir, destinoIdx);
       };
-      if (fila.pendentes()) return fila.espera('vista', () => navegar(url, origem, modo, descartar));
       const u = new URL(url);
-      const anterior = ativas.get(principal);
-      if (anterior?.url === url && !voltar && !anterior.fundo) return;
       const controle = new AbortController();
       c = { chave: principal, alvo: regiao(), nome: rotulo(u), url, aviso, origem, voltar, destinoIdx, delta,
-        fundo: modo === 'fundo', abortar: () => controle.abort(), repetir, descartar };
+        fundo, abortar: () => controle.abort(), repetir, descartar };
       iniciar(c);
       c.limite = setTimeout(() => falhar(c, 408), prazo);
       try {
@@ -649,9 +696,14 @@
       e.preventDefault();
       const idx = ultimoPopIdx;
       ultimoPopIdx = null;
-      if (restaurandoHist > 0) {
-        restaurandoHist--;
+      navegadorIdx = Number.isInteger(idx) ? idx : null;
+      if (restauracao) {
+        const alvo = restauracao.alvoIdx;
         gravarHist(Number.isInteger(idx) ? idx : posHist);
+        concluirRestauracao(idx);
+        if (Number.isInteger(idx) && idx !== alvo) {
+          navegar(location.href, null, 'voltar', undefined, idx);
+        }
         return;
       }
       if (Number.isInteger(idx)) gravarHist(idx);
@@ -726,6 +778,7 @@
       posicoes.set(atual, [scrollX, scrollY]);
       atual = location.href;
       posHist++;
+      navegadorIdx = posHist;
       history.replaceState({ ...(history.state || {}), htmx: true, orqIdx: posHist }, '', atual);
     }
     function fragmento(d, filtro, valores, descartar) {
