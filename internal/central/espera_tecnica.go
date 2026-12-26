@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/BasisTI/orq/internal/refs"
@@ -66,7 +65,7 @@ type EsperaTecnica struct {
 }
 
 func textoEspera(campo string, v *string, n int) error {
-	if !utf8.ValidString(*v) || strings.IndexFunc(*v, unicode.IsControl) >= 0 || strings.TrimSpace(*v) == "" || utf8.RuneCountInString(*v) > n {
+	if !utf8.ValidString(*v) || temControle(*v) || strings.TrimSpace(*v) == "" || utf8.RuneCountInString(*v) > n {
 		return uso(fmt.Sprintf("%s exige 1 a %d caracteres sem controles", campo, n), "")
 	}
 	*v = strings.TrimSpace(*v)
@@ -115,7 +114,7 @@ func (e *EsperaTecnica) avaliar(agora time.Time) {
 
 const vetoClasseSQL = `EXISTS (SELECT 1 FROM revisao_classe_decisao d WHERE
  (d.onda_id,d.projeto,d.ref,d.ciclo)=(e.onda_id,e.projeto,e.ref,e.ciclo)
- AND d.natureza='tecnica' AND d.status='aberta' AND d.estagio IN ('impedido','analise_pendente'))`
+ AND d.natureza='tecnica' AND d.status='aberta' AND d.estagio='impedido')`
 
 func (s *Store) esperasTx(ctx context.Context, tx *tx, onda int64, filtro string, args ...any) ([]EsperaTecnica, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT row_to_json(e),`+vetoClasseSQL+` FROM espera_tecnica e WHERE e.onda_id=? `+filtro, append([]any{onda}, args...)...)
@@ -149,8 +148,12 @@ func (s *Store) ConsultarEsperasTecnicas(ctx context.Context, onda int64, ref *r
 		filtro := ""
 		var args []any
 		if ref != nil {
-			filtro = " AND e.projeto=? AND e.ref=?"
-			args = []any{ref.Projeto, ref.Ref}
+			filtro = " AND e.ref=?"
+			args = []any{ref.Ref}
+			if ref.Projeto != "" {
+				filtro += " AND e.projeto=?"
+				args = append(args, ref.Projeto)
+			}
 		}
 		var err error
 		out, err = s.esperasTx(ctx, tx, onda, filtro+" ORDER BY e.projeto,e.ref,e.ciclo,e.pr_url,e.rodada,e.id", args...)
@@ -182,16 +185,34 @@ func autorEspera(ctx context.Context, coord string) string {
 	return coord
 }
 
-func (s *Store) diarioEspera(ctx context.Context, tx *tx, coord, acao string, e EsperaTecnica, antes string) error {
-	return s.registrar(ctx, tx, evento{coordenador: coord, ondaID: e.OndaID, projeto: e.Projeto, ref: e.Ref, tipo: "us.espera_tecnica", detalhe: map[string]any{
+func (s *Store) diarioEspera(ctx context.Context, tx *tx, coord, acao string, e EsperaTecnica, antes *ConducaoTecnica) error {
+	detalhe := map[string]any{
 		"espera_id": e.ID, "origem": e.Origem, "origem_id": e.OrigemID,
 		"ciclo": e.Ciclo, "revisao": e.Revisao, "geracao": e.Geracao,
 		"acao": acao, "autor": autorEspera(ctx, coord),
-		"responsavel_antes": antes, "responsavel": e.Responsavel,
-		"motivo": e.Motivo, "proxima_acao": e.ProximaAcao,
+		"responsavel": e.Responsavel,
+		"motivo":      e.Motivo, "proxima_acao": e.ProximaAcao,
 		"condicao": e.Condicao, "reavaliar_em": e.ReavaliarEm,
 		"evidencia": e.Evidencia,
-	}})
+	}
+	if antes != nil {
+		if antes.Motivo != e.Motivo {
+			detalhe["motivo_antes"] = antes.Motivo
+		}
+		if antes.Responsavel != e.Responsavel {
+			detalhe["responsavel_antes"] = antes.Responsavel
+		}
+		if antes.ProximaAcao != e.ProximaAcao {
+			detalhe["proxima_acao_antes"] = antes.ProximaAcao
+		}
+		if antes.Condicao != e.Condicao {
+			detalhe["condicao_antes"] = antes.Condicao
+		}
+		if !mesmoPrazo(antes.ReavaliarEm, e.ReavaliarEm) {
+			detalhe["reavaliar_em_antes"] = antes.ReavaliarEm
+		}
+	}
+	return s.registrar(ctx, tx, evento{coordenador: coord, ondaID: e.OndaID, projeto: e.Projeto, ref: e.Ref, tipo: "us.espera_tecnica", detalhe: detalhe})
 }
 
 func (s *Store) abrirEsperaTx(ctx context.Context, tx *tx, a usAlvo, e EsperaTecnica) (EsperaTecnica, error) {
@@ -215,7 +236,7 @@ func (s *Store) abrirEsperaTx(ctx context.Context, tx *tx, a usAlvo, e EsperaTec
 	if err != nil {
 		return e, err
 	}
-	return e, s.diarioEspera(ctx, tx, a.coordenador, "aberta", e, "")
+	return e, s.diarioEspera(ctx, tx, a.coordenador, "aberta", e, nil)
 }
 
 func (s *Store) RegistrarEsperaTecnica(ctx context.Context, coord *Coordenador, ref refs.US, p PedidoEspera) (EsperaTecnica, error) {
@@ -308,13 +329,17 @@ func (s *Store) pedidoEsperaTx(ctx context.Context, tx *tx, a usAlvo, p PedidoEs
 }
 
 func (s *Store) alterarEsperaTx(ctx context.Context, tx *tx, coord string, e EsperaTecnica, p PedidoEspera, acao string) (EsperaTecnica, error) {
-	antes := e.Responsavel
+	antes := e.ConducaoTecnica
 	agora := s.agora()
 	if acao == "atualizada" {
 		if e.Legado && strings.EqualFold(p.Responsavel, "coordenador") {
 			return e, uso("identifique o coordenador responsável", "")
 		}
 		mudou := e.Legado || e.Condicao != p.Condicao || !mesmoPrazo(e.ReavaliarEm, p.ReavaliarEm)
+		if !mudou && e.Motivo == p.Motivo && e.Responsavel == p.Responsavel && e.ProximaAcao == p.ProximaAcao {
+			// pedidoEsperaTx ainda memoriza o resultado pela chave recebida.
+			return e, nil
+		}
 		if mudou {
 			if !e.Legado && p.Evidencia == "" {
 				return e, uso("justifique a reprogramação em --evidencia", "")
@@ -349,7 +374,7 @@ func (s *Store) alterarEsperaTx(ctx context.Context, tx *tx, coord string, e Esp
 	if err != nil {
 		return e, err
 	}
-	return e, s.diarioEspera(ctx, tx, coord, acao, e, antes)
+	return e, s.diarioEspera(ctx, tx, coord, acao, e, &antes)
 }
 
 func mesmoPrazo(a, b *time.Time) bool { return a == b || a != nil && b != nil && a.Equal(*b) }
@@ -370,25 +395,58 @@ func (s *Store) encerrarEsperasTx(ctx context.Context, tx *tx, onda int64, coord
 	return nil
 }
 
+const pendenteEsperaSQL = `AND e.encerrada_em IS NULL AND e.escalada_em IS NULL AND (e.legado OR e.reavaliar_em<=?)
+ AND EXISTS (SELECT 1 FROM us u JOIN onda o ON o.id=u.onda_id WHERE (u.onda_id,u.projeto,u.ref,u.ciclo)=(e.onda_id,e.projeto,e.ref,e.ciclo) AND o.encerrada_em IS NULL AND u.status<>'done')
+ `
+
+type chaveVerificacaoDaemon struct{}
+
+// ComVerificacaoDaemon mantém a checagem da máquina nos RPCs de verificação
+// do daemon. A recuperação manual do dono pode partir de outra máquina.
+func ComVerificacaoDaemon(ctx context.Context) context.Context {
+	return context.WithValue(ctx, chaveVerificacaoDaemon{}, true)
+}
+
+func validarVerificacao(ctx context.Context, tx *tx, onda int64) error {
+	if err := operarOnda(ctx, tx, onda); err != nil {
+		return err
+	}
+	if daemon, _ := ctx.Value(chaveVerificacaoDaemon{}).(bool); daemon {
+		_, err := validarMaquinaDaOnda(ctx, tx, onda)
+		return err
+	}
+	return nil
+}
+
 // VerificarEsperasTecnicas processa no máximo um lote por onda. A marca,
 // o diário e o evento pertencem à mesma transação. A troca de responsável
 // conserva a geração e a marca até uma reprogramação justificada.
 func (s *Store) VerificarEsperasTecnicas(ctx context.Context, onda int64) ([]EventoAcompanhamento, error) {
 	out := []EventoAcompanhamento{}
-	err := s.escrever(ctx, func(tx *tx) error {
-		if err := operarOnda(ctx, tx, onda); err != nil {
+	// Evita tomar a trava global a cada consulta sem trabalho. A seleção
+	// e a autorização são repetidas sob a trava antes do primeiro efeito.
+	var pendente bool
+	err := s.ler(ctx, func(tx *tx) error {
+		if err := validarVerificacao(ctx, tx, onda); err != nil {
 			return err
 		}
-		if _, err := validarMaquinaDaOnda(ctx, tx, onda); err != nil {
+		if s.ultima < 33 {
+			return nil
+		}
+		return tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM espera_tecnica e WHERE e.onda_id=? `+pendenteEsperaSQL+`)`, onda, s.Now().UTC()).Scan(&pendente)
+	})
+	if err != nil || !pendente {
+		return out, err
+	}
+	err = s.escrever(ctx, func(tx *tx) error {
+		if err := validarVerificacao(ctx, tx, onda); err != nil {
 			return err
 		}
 		var coord string
 		if err := tx.QueryRowContext(ctx, `SELECT coordenador FROM onda WHERE id=?`, onda).Scan(&coord); err != nil {
 			return err
 		}
-		lista, err := s.esperasTx(ctx, tx, onda, `AND e.encerrada_em IS NULL AND e.escalada_em IS NULL AND (e.legado OR e.reavaliar_em<=?)
- AND EXISTS (SELECT 1 FROM us u JOIN onda o ON o.id=u.onda_id WHERE (u.onda_id,u.projeto,u.ref,u.ciclo)=(e.onda_id,e.projeto,e.ref,e.ciclo) AND o.encerrada_em IS NULL)
- ORDER BY e.id LIMIT 100`, s.Now().UTC())
+		lista, err := s.esperasTx(ctx, tx, onda, pendenteEsperaSQL+` ORDER BY e.id LIMIT 100`, s.Now().UTC())
 		if err != nil {
 			return err
 		}
@@ -400,7 +458,7 @@ func (s *Store) VerificarEsperasTecnicas(ctx context.Context, onda int64) ([]Eve
 			if _, err := tx.ExecContext(ctx, `UPDATE espera_tecnica SET escalada_em=? WHERE id=?`, s.agora(), e.ID); err != nil {
 				return err
 			}
-			if err := s.diarioEspera(ctx, tx, coord, tipo, e, ""); err != nil {
+			if err := s.diarioEspera(ctx, tx, coord, tipo, e, nil); err != nil {
 				return err
 			}
 			ev, novo, err := s.emitirEventoAcompanhamentoTx(ctx, tx, novoEventoAcomp{
@@ -443,31 +501,34 @@ func validarSemEspera(ctx context.Context, tx *tx, projeto string, ref int) erro
 	return nil
 }
 
-func (s *Store) esperaTransicaoTx(ctx context.Context, tx *tx, a usAlvo, tr TransicaoExecucao, p AtualizacaoTransicao) error {
+func (s *Store) esperaTransicaoTx(ctx context.Context, tx *tx, a usAlvo, tr TransicaoExecucao, p AtualizacaoTransicao) (bool, error) {
 	if tr.TitularExecucao != p.TitularExecucao || tr.OndaID != a.ondaID {
-		return conflito("transicao_divergente", "titular ou onda divergente", "")
+		return false, conflito("transicao_divergente", "titular ou onda divergente", "")
 	}
 	if p.Motivo == nil {
-		return uso("transição impedida exige motivo", "")
+		return false, uso("transição impedida exige motivo", "")
 	}
 	motivo := strings.TrimSpace(*p.Motivo)
+	replay := tr.Estado == TransicaoImpedida && iguais(tr.Motivo, p.Motivo)
 	c := ConducaoTecnica{Responsavel: a.coordenador, Motivo: motivo}
 	switch motivo {
 	case "impedimento_tecnico_pos_escalada":
 		pr, errPR := normalizarPRURL(tr.PRURL)
 		if errPR != nil {
-			return conflito("classe_nao_impedida", "PR ausente ou inválida para a classe", "")
+			return false, conflito("classe_nao_impedida", "PR ausente ou inválida para a classe", "")
 		}
 		var n int
-		err := tx.QueryRowContext(ctx, `SELECT count(*) FROM espera_tecnica e JOIN revisao_classe_decisao d ON d.id=e.origem_id JOIN us u ON (u.onda_id,u.projeto,u.ref,u.ciclo)=(e.onda_id,e.projeto,e.ref,e.ciclo)
- WHERE e.origem='revisao_classe_decisao' AND e.onda_id=? AND e.projeto=? AND e.ref=? AND e.ciclo=? AND e.pr_url=? AND e.encerrada_em IS NULL AND d.status='aberta' AND d.estagio='impedido' AND d.natureza='tecnica'`, tr.OndaID, tr.Projeto, tr.Ref, tr.Ciclo, pr).Scan(&n)
+		err := tx.QueryRowContext(ctx, `SELECT count(*) FROM revisao_classe_decisao d
+ JOIN us u USING(onda_id,projeto,ref,ciclo) JOIN onda o ON o.id=d.onda_id
+ WHERE d.onda_id=? AND d.projeto=? AND d.ref=? AND d.ciclo=? AND d.pr_url=?
+ AND u.status<>'done' AND o.encerrada_em IS NULL AND d.status='aberta' AND d.estagio='impedido' AND d.natureza='tecnica'`, tr.OndaID, tr.Projeto, tr.Ref, tr.Ciclo, pr).Scan(&n)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if n == 0 {
-			return conflito("classe_nao_impedida", "nenhuma classe impedida vigente para esta transição", "")
+			return false, conflito("classe_nao_impedida", "nenhuma classe impedida vigente para esta transição", "")
 		}
-		return nil
+		return replay, nil
 	case "impedimento_sem_substituto_autorizado":
 		c.ProximaAcao = "Revalidar o contrato de substituição"
 		c.Condicao = "Seletor identifica executor substituto autorizado"
@@ -481,8 +542,19 @@ func (s *Store) esperaTransicaoTx(ctx context.Context, tx *tx, a usAlvo, tr Tran
 		c.ProximaAcao = "Conferir aprovação do head"
 		c.Condicao = "SHA integral do parecer corresponde ao head vigente"
 	default:
-		return uso("motivo de transição impedida desconhecido", "")
+		return false, uso("motivo de transição impedida desconhecido", "")
+	}
+	if replay {
+		var aberta bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM espera_tecnica e
+ JOIN us u USING(onda_id,projeto,ref,ciclo) JOIN onda o ON o.id=e.onda_id
+ WHERE e.onda_id=? AND e.projeto=? AND e.ref=? AND e.ciclo=? AND e.origem=? AND e.origem_id=?
+ AND e.encerrada_em IS NULL AND o.encerrada_em IS NULL AND u.status<>'done')`,
+			tr.OndaID, tr.Projeto, tr.Ref, tr.Ciclo, origemTransicao, tr.ID).Scan(&aberta)
+		if err != nil || aberta {
+			return aberta, err
+		}
 	}
 	_, err := s.abrirEsperaTx(ctx, tx, a, EsperaTecnica{ConducaoTecnica: c, Ciclo: tr.Ciclo, Origem: origemTransicao, OrigemID: tr.ID, Rodada: tr.Rodada, PRURL: tr.PRURL})
-	return err
+	return false, err
 }

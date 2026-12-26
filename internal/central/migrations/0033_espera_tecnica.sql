@@ -66,7 +66,7 @@ INSERT INTO espera_tecnica(onda_id,projeto,ref,ciclo,origem,origem_id,rodada,pr_
  'migração',d.atualizada_em,d.atualizada_em,true
  FROM revisao_classe_decisao d JOIN us u USING(onda_id,projeto,ref,ciclo)
  JOIN onda o ON o.id=d.onda_id
- WHERE o.encerrada_em IS NULL AND d.status='aberta' AND d.natureza='tecnica' AND d.estagio='impedido';
+ WHERE o.encerrada_em IS NULL AND u.status <> 'done' AND d.status='aberta' AND d.natureza='tecnica' AND d.estagio='impedido';
 
 INSERT INTO espera_tecnica(onda_id,projeto,ref,ciclo,origem,origem_id,rodada,pr_url,
  motivo,autor,aberta_em,atualizada_em,legado)
@@ -74,7 +74,7 @@ INSERT INTO espera_tecnica(onda_id,projeto,ref,ciclo,origem,origem_id,rodada,pr_
  COALESCE(t.motivo,''),'migração',t.atualizado_em,t.atualizado_em,true
  FROM transicao_execucao t JOIN us u USING(onda_id,projeto,ref,ciclo)
  JOIN onda o ON o.id=t.onda_id
- WHERE o.encerrada_em IS NULL AND t.estado='impedida'
+ WHERE o.encerrada_em IS NULL AND u.status <> 'done' AND t.estado='impedida'
  AND (t.motivo IS DISTINCT FROM 'impedimento_tecnico_pos_escalada' OR NOT EXISTS (
  SELECT 1 FROM revisao_classe_decisao d WHERE (d.onda_id,d.projeto,d.ref,d.ciclo)
  = (t.onda_id,t.projeto,t.ref,t.ciclo) AND lower(d.pr_url)=lower(t.pr_url)
@@ -85,7 +85,7 @@ CREATE VIEW veto_tecnico AS
  SELECT onda_id,projeto,ref,ciclo FROM espera_tecnica WHERE encerrada_em IS NULL
  UNION ALL
  SELECT onda_id,projeto,ref,ciclo FROM revisao_classe_decisao
- WHERE natureza='tecnica' AND status='aberta' AND estagio IN ('impedido','analise_pendente');
+ WHERE natureza='tecnica' AND status='aberta' AND estagio='impedido';
 
 CREATE TABLE operacao_espera (
  onda_id BIGINT NOT NULL, projeto TEXT COLLATE "C" NOT NULL, ref BIGINT NOT NULL, ciclo BIGINT NOT NULL,

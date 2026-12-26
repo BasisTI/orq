@@ -647,6 +647,7 @@ func (s *Store) RegistrarEscaladaComReavaliacao(ctx context.Context, coord *Coor
 		if err := conducao.validar(); err != nil {
 			return nil, err
 		}
+		p.Impedimento, p.Responsavel, p.ProximaAcao = conducao.Motivo, conducao.Responsavel, conducao.ProximaAcao
 	} else if condicao != "" || prazo != nil {
 		return nil, uso("reavaliação exige modo impedido", "")
 	}

@@ -666,9 +666,6 @@ func (s *Store) PlanejarDespacho(ctx context.Context, coord *Coordenador, ref re
 		if err != nil {
 			return err
 		}
-		if err := validarSemEspera(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
-			return err
-		}
 		var ondaAut, ordem string
 		var encerradaEm sql.NullString
 		var maqOnda sql.NullInt64
@@ -737,6 +734,13 @@ func (s *Store) PlanejarDespacho(ctx context.Context, coord *Coordenador, ref re
 			out.Bloqueios = append(out.Bloqueios, BloqueioFluxo{Codigo: cod, Causa: causa, Recovery: rec})
 		}
 
+		var veto bool
+		if err := tx.QueryRowContext(ctx, `SELECT `+vetoUS+` FROM us WHERE projeto=? AND ref=?`, alvo.Projeto, alvo.Ref).Scan(&veto); err != nil {
+			return err
+		}
+		if veto {
+			addBloq("impedimento_tecnico", "espera técnica ou classe bloqueada", "consulte orq us impedimento listar e resolva a origem antes de retomar")
+		}
 		if !podeOperar {
 			addBloq("sem_permissao_operar", "usuário atual não pode operar esta onda (somente leitura/comunicação)", "use uma credencial proprietária da onda")
 		}
@@ -847,9 +851,6 @@ func (s *Store) IniciarDespachoExecucao(ctx context.Context, coord *Coordenador,
 		if err != nil {
 			return err
 		}
-		if err := validarSemEspera(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
-			return err
-		}
 		maqID, err := validarMaquinaDaOnda(ctx, tx, alvo.ondaID)
 		if err != nil {
 			return err
@@ -910,6 +911,9 @@ func (s *Store) IniciarDespachoExecucao(ctx context.Context, coord *Coordenador,
 			return errEx
 		}
 
+		if err := validarSemEspera(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
+			return err
+		}
 		// 2. Revalida dependências, ordem estrita e PR aprovada no mesmo SHA.
 		var depPendente int
 		if err := tx.QueryRowContext(ctx, `
@@ -2725,12 +2729,13 @@ func (s *Store) AtualizarTransicao(ctx context.Context, coord *Coordenador, ref 
 		agora := s.agora()
 		var concEm any
 		if novoEstado == TransicaoImpedida {
-			if tr.Estado == TransicaoImpedida && tr.TitularExecucao == a.TitularExecucao && tr.OndaID == alvo.ondaID && iguais(tr.Motivo, a.Motivo) {
+			replay, err := s.esperaTransicaoTx(ctx, tx, alvo, tr, a)
+			if err != nil {
+				return err
+			}
+			if replay {
 				out = tr
 				return nil
-			}
-			if err := s.esperaTransicaoTx(ctx, tx, alvo, tr, a); err != nil {
-				return err
 			}
 		}
 		if novoEstado == TransicaoConcluida || novoEstado == TransicaoAguardandoMergeHumano {

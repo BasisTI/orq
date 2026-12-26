@@ -1550,13 +1550,27 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 	// verificar reservas próximas de vencer/vencidas.
 	if !req.SomenteLeituraPura {
 		ondaRes := req.OndaID
-		if ondaRes <= 0 && req.US != nil && req.US.Projeto != "" && req.US.Ref > 0 {
-			_ = s.ler(ctx, func(tx *tx) error {
-				if alvo, err := resolverUS(ctx, tx, *req.US, coord); err == nil {
+		if ondaRes <= 0 {
+			err := s.ler(ctx, func(tx *tx) error {
+				if req.US != nil && req.US.Projeto != "" && req.US.Ref > 0 {
+					alvo, err := resolverUS(ctx, tx, *req.US, coord)
+					if err != nil {
+						return err
+					}
 					ondaRes = alvo.ondaID
+				} else if coord != nil && strings.TrimSpace(coord.Nome) != "" {
+					o, err := s.ondaAbertaTx(ctx, tx, coord.Nome)
+					if err != nil {
+						return err
+					}
+					ondaRes = o.ID
 				}
 				return nil
 			})
+			if err != nil {
+				return RespostaAcompanhamento{}, err
+			}
+			req.OndaID = ondaRes
 		}
 		if ondaRes > 0 {
 			margem := time.Duration(req.MargemReservaS) * time.Second

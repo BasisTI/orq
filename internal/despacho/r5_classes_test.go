@@ -1005,3 +1005,40 @@ func TestR7B3PersistenciaEConcorrenciaVinculoSessao(t *testing.T) {
 		}
 	})
 }
+
+type aprovacaoIgnorada169 struct{ *central.Store }
+
+func (s aprovacaoIgnorada169) AprovarPR(context.Context, *central.Coordenador, refs.US, central.AprovacaoPR) (central.PRAprovada, error) {
+	return central.PRAprovada{ReplayIgnorado: true}, nil
+}
+
+func TestEsperaTecnicaRetomadaR2(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	pr := "https://github.com/BasisTI/orq/pull/99"
+	c := novoCenarioRevisaoR5(t, sha)
+	c.opts.TitularExecucao = ""
+	if _, err := c.parecer(pr, sha, "aprovada", false, true, "gpt-6.3-astra"); err != nil {
+		t.Fatal(err)
+	}
+	c.forja.mu.Lock()
+	c.forja.pr.CIVerde = true
+	c.forja.mu.Unlock()
+	opts := c.opts
+	opts.PRURL, opts.SHA, opts.ManterReservaProdutora, opts.ModeloProdutor = pr, sha, true, "gpt-6.3-astra"
+	for i, n := range []int{1, 1, 2} {
+		out, err := despacho.ExecutarTransicao(c.ctx, aprovacaoIgnorada169{c.st}, &c.coord, c.ad, opts)
+		if err == nil || !strings.Contains(err.Error(), "aprovacao_replay_ignorado_ou_sha_divergente") || out.EstadoFinal != central.TransicaoImpedida {
+			t.Fatal(out, err)
+		}
+		es, err := c.st.ConsultarEsperasTecnicas(c.ctx, c.onda.ID, &c.u)
+		if err != nil || len(es) != n {
+			t.Fatal(es, err)
+		}
+		if i == 1 {
+			e := es[0]
+			if _, err := c.st.ResolverEsperaTecnica(c.ctx, &c.coord, c.u, central.PedidoEspera{OndaID: c.onda.ID, Ciclo: 1, Chave: "resolver", ID: e.ID, Revisao: e.Revisao, Evidencia: "reavaliada"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}

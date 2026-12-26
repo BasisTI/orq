@@ -50,7 +50,7 @@ type US struct {
 }
 
 func (s *Store) carregarUS(ctx context.Context, q querier, clause string, args ...any) ([]US, error) {
-	veto := vetoUS
+	veto := "us.status <> 'done' AND " + vetoUS
 	// OpenCom também permite simular um leitor anterior à tabela de esperas.
 	if s.ultima < 33 {
 		veto = "FALSE"

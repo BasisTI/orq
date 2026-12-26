@@ -43,6 +43,7 @@ var (
 	orqTestBinV16         = os.Getenv("ORQ_TEST_BIN_V16")
 	orqTestBinV17         = os.Getenv("ORQ_TEST_BIN_V17")
 	orqTestBinV18         = os.Getenv("ORQ_TEST_BIN_V18")
+	orqTestBinV19         = os.Getenv("ORQ_TEST_BIN_V19")
 	orqTestExigirBinarios = os.Getenv("ORQ_TEST_EXIGIR_BINARIOS")
 )
 
@@ -665,7 +666,7 @@ func TestMatrizBinariosReaisPublicados(t *testing.T) {
 		{"ORQ_TEST_BIN_V16", orqTestBinV16, 16, false},
 		{"ORQ_TEST_BIN_V17", orqTestBinV17, 17, false},
 		{"ORQ_TEST_BIN_V18", orqTestBinV18, 18, true},
-		{"ORQ_TEST_BIN_V19", os.Getenv("ORQ_TEST_BIN_V19"), 19, true},
+		{"ORQ_TEST_BIN_V19", orqTestBinV19, 19, true},
 	}
 	var ativos []struct {
 		caminho string

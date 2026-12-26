@@ -2,6 +2,7 @@ package central
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -45,16 +46,19 @@ func TestEsperaTecnicaCiclo(t *testing.T) {
 			if err != nil || len(cc.US[0].EsperasTecnicas) != 1 || cc.US[0].ProximaAcao.Acao != "reavaliar_impedimento" {
 				t.Fatal(cc.US, err)
 			}
+			if ordem == "estrita" && cc.ProximaAcaoOnda.Acao != "reavaliar_impedimento" {
+				t.Fatal(cc.ProximaAcaoOnda)
+			}
+			if ordem == "livre" && !strings.HasPrefix(cc.ProximaAcaoOnda.Acao, "despachar_") {
+				t.Fatal(cc.ProximaAcaoOnda)
+			}
 			if r, err := s.RegistrarEsperaTecnica(ctx, &a, u, p); err != nil || r.ID != e.ID {
 				t.Fatal(r, err)
 			}
-			if lista, err := s.ConsultarEsperasTecnicas(ctx, o.ID, &u); err != nil || len(lista) != 2 || lista[1].Motivo != motivo {
+			if lista, err := s.ConsultarEsperasTecnicas(ctx, o.ID, &refs.US{Ref: u.Ref}); err != nil || len(lista) != 2 || lista[1].Motivo != motivo {
 				t.Fatal(lista, err)
 			}
 			if _, _, err := s.DefinirEspera(ctx, &a, u, nil); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := s.PlanejarDespacho(ctx, &a, u, PedidoPlanoDespacho{Rodada: 1, Papel: "implementacao"}); codigo(err) != "impedimento_tecnico" {
 				t.Fatal(err)
 			}
 			for _, st := range []string{"plan", "exec", "rev", "done"} {
@@ -270,12 +274,24 @@ func TestEsperaTecnicaMigracao(t *testing.T) {
  INSERT INTO acompanhamento_evento(evento_uid,chave_dedup,geracao_historia,onda_id,tipo,origem_tipo,ocorrido_em,registrado_em) VALUES ('old','old','old',1,'pr_mesclada','central','ontem','ontem')`)
 	transicaoImpedimento(t, antigo, 1, 1, "pr")
 	cru(t, antigo, "UPDATE transicao_execucao SET estado='impedida',motivo='legado'")
+	cru(t, antigo, `INSERT INTO us(projeto,ref,onda_id,posicao,status,atualizado_em) VALUES ('proj',150,1,2,'done','ontem');
+ INSERT INTO transicao_execucao(chave_idempotente,conteudo_hash,onda_id,projeto,ref,ciclo,rodada,origem_etapa,pr_url,sha,papel_produtor,coordenador,titular_execucao,estado,criado_em,atualizado_em)
+ SELECT 'antiga',conteudo_hash,onda_id,projeto,150,ciclo,rodada,origem_etapa,pr_url,sha,papel_produtor,coordenador,titular_execucao,estado,criado_em,atualizado_em FROM transicao_execucao;
+ INSERT INTO revisao_classe_decisao(projeto,ref,onda_id,ciclo,pr_url,classe_causa,escalada_codigo,primeira_rodada,primeira_em,status,criada_em,atualizada_em,natureza,estagio)
+ VALUES ('proj',150,1,1,'pr','ambiente','cod',1,'ontem','aberta','ontem','ontem','tecnica','impedido')`)
+	if _, err := antigo.ConsultarContexto(ctx, nil, FiltroContexto{OndaID: 1}); err != nil {
+		t.Fatal(err)
+	}
 	antigo.Close()
 	s, err := Open(ctx, url)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	cc, err := s.ConsultarContexto(ctx, nil, FiltroContexto{OndaID: 1})
+	if err != nil || cc.US[1].ProximaAcao.Acao == "reavaliar_impedimento" {
+		t.Fatal(cc, err)
+	}
 	ev, err := s.VerificarEsperasTecnicas(ctx, 1)
 	if err != nil || len(ev) != 1 || ev[0].Tipo != esperaIncompleta {
 		t.Fatal(ev, err)
@@ -301,8 +317,9 @@ func verificarVetoTecnico(t *testing.T, s *Store, ctx context.Context, a Coorden
 	if _, err := s.ReservarCapacidade(ctx, &a, PedidoReserva{OndaID: o.ID, US: &u, Classe: ClasseExecutor, Dono: a.Nome, ChaveIdempotente: "veto"}); codigo(err) != "impedimento_tecnico" {
 		t.Fatalf("reserva: %v", err)
 	}
-	if _, err := s.PlanejarDespacho(ctx, &a, u, PedidoPlanoDespacho{Rodada: 1, Papel: "implementacao"}); codigo(err) != "impedimento_tecnico" {
-		t.Fatalf("plano: %v", err)
+	plano, err := s.PlanejarDespacho(ctx, &a, u, PedidoPlanoDespacho{Rodada: 1, Papel: "implementacao", ExigePrevia: true})
+	if err != nil || plano.Elegivel || !plano.SomenteLeitura || len(plano.Bloqueios) < 2 || plano.Bloqueios[0].Codigo != "impedimento_tecnico" {
+		t.Fatalf("plano: %+v, %v", plano, err)
 	}
 	if _, err := s.IniciarDespachoExecucao(ctx, &a, u, PedidoIniciarDespacho{Rodada: 1, Papel: "implementacao", ReservaID: 1, ReservaGeracao: 1, TitularExecucao: "a"}); codigo(err) != "impedimento_tecnico" {
 		t.Fatalf("início: %v", err)
@@ -327,7 +344,7 @@ func TestEsperaTecnicaVinculoClasses(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		p := EscaladaTecnica{Rodada: 3, PRURL: pr, Classes: []string{classe}, Modo: EstagioImpedido, Impedimento: "sem ambiente", Responsavel: "Ana", ProximaAcao: "retestar"}
+		p := EscaladaTecnica{Rodada: 3, PRURL: pr, Classes: []string{classe}, Modo: EstagioImpedido, Impedimento: " sem ambiente ", Responsavel: " Ana ", ProximaAcao: " retestar "}
 		if _, err := s.RegistrarEscaladaTecnica(ctx, &a, u, p); codigo(err) != "operacao_incompativel_versao" {
 			t.Fatal(err)
 		}
@@ -335,9 +352,23 @@ func TestEsperaTecnicaVinculoClasses(t *testing.T) {
 			t.Fatal("sem condição")
 		}
 		for range 2 {
-			if _, err := s.RegistrarEscaladaComReavaliacao(ctx, &a, u, p, "ambiente disponível", nil); err != nil {
+			ds, err := s.RegistrarEscaladaComReavaliacao(ctx, &a, u, p, "ambiente disponível", nil)
+			if err == nil && (len(ds) != 1 || *ds[0].Impedimento != "sem ambiente" || *ds[0].Responsavel != "Ana" || *ds[0].ProximaAcao != "retestar") {
+				t.Fatal(ds)
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
+		}
+		if i == 1 {
+			es, err := s.ConsultarEsperasTecnicas(ctx, o.ID, &u)
+			if err != nil || len(es) != 1 || es[0].Responsavel != "Ana" || es[0].Motivo != "sem ambiente" || es[0].ProximaAcao != "retestar" {
+				t.Fatal(es, err)
+			}
+			if _, err := s.ResolverEsperaTecnica(ctx, &a, u, PedidoEspera{OndaID: o.ID, Ciclo: 1, ID: es[0].ID, Revisao: 1, Chave: "fechar", Evidencia: "verificada"}); err != nil {
+				t.Fatal(err)
+			}
+			verificarVetoTecnico(t, s, ctx, a, o, u)
 		}
 		id := transicaoImpedimento(t, s, o.ID, i, pr)
 		pTr := AtualizacaoTransicao{ID: id, TitularExecucao: "titular", Estado: TransicaoImpedida, Motivo: strPtr("impedimento_tecnico_pos_escalada")}
@@ -347,5 +378,125 @@ func TestEsperaTecnicaVinculoClasses(t *testing.T) {
 		if es, err := s.ConsultarEsperasTecnicas(ctx, o.ID, &u); err != nil || len(es) != i {
 			t.Fatal(es, err)
 		}
+	}
+}
+
+func TestEsperaTecnicaAuditoriaR2(t *testing.T) {
+	ctx := context.Background()
+	s := novoStore(t)
+	a := coord(t, s, "a", "w:p1", "proj")
+	u := us(t, "proj/149")
+	o := onda(t, s, a, NovaOnda{Titulo: "onda", US: []refs.US{u}})
+	r, err := s.ReservarCapacidade(ctx, &a, PedidoReserva{OndaID: o.ID, US: &u, Classe: ClasseExecutor, Dono: a.Nome, ChaveIdempotente: "teste"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := pedidoTecnico(o)
+	for _, x := range []string{"\u202e", "\u2028", "\u2029"} {
+		q := p
+		q.Motivo += "a" + x + "b"
+		if _, err := s.RegistrarEsperaTecnica(ctx, &a, u, q); err == nil {
+			t.Fatalf("aceitou %q", x)
+		}
+	}
+	prazo := s.Now().Add(time.Hour).Truncate(time.Second)
+	p.ReavaliarEm = &prazo
+	e, err := s.RegistrarEsperaTecnica(ctx, &a, u, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ren := PedidoRenovacao{ID: r.ID, Dono: a.Nome, Geracao: r.Geracao}
+	for _, st := range []string{"wait", "done", "exec", "rev"} {
+		ren.StatusUS = &st
+		if _, err := s.RenovarReserva(ctx, &a, ren); err == nil || (st == "wait" || st == "done") && codigo(err) != "uso" {
+			t.Fatal(st, err)
+		}
+	}
+	ren.StatusUS = nil
+	if _, err := s.RenovarReserva(ctx, &a, ren); err != nil {
+		t.Fatal(err)
+	}
+	p.ID = e.ID
+	p.Revisao = e.Revisao
+	p.Chave = "noop"
+	local := prazo.In(time.FixedZone("teste", -10800))
+	p.ReavaliarEm = &local
+	n := len(eventos(t, s))
+	for range 2 {
+		v, err := s.AtualizarEsperaTecnica(ctx, &a, u, p)
+		if err != nil || v.Revisao != 1 || len(eventos(t, s)) != n {
+			t.Fatal(v, err)
+		}
+	}
+	novo := prazo.Add(time.Hour)
+	p.ConducaoTecnica = ConducaoTecnica{Motivo: "acesso", Responsavel: "Ana", ProximaAcao: "validar", Condicao: "liberação", ReavaliarEm: &novo}
+	p.Chave = "mudanca"
+	p.Evidencia = "nova janela"
+	v, err := s.AtualizarEsperaTecnica(ctx, &a, u, p)
+	if err != nil || v.Revisao != 2 || v.Geracao != 2 {
+		t.Fatal(v, err)
+	}
+	ev := eventos(t, s)
+	var d map[string]any
+	if len(ev) != n+1 || json.Unmarshal(ev[n].Detalhe, &d) != nil {
+		t.Fatal(ev)
+	}
+	for _, campo := range []string{"motivo", "responsavel", "proxima_acao", "condicao", "reavaliar_em"} {
+		if d[campo+"_antes"] == nil || d[campo] == nil || d[campo] == d[campo+"_antes"] {
+			t.Fatal(campo, d)
+		}
+	}
+	cru(t, s, "UPDATE us SET ciclo=2")
+	cc, err := s.ConsultarContexto(ctx, &a, FiltroContexto{OndaID: o.ID})
+	if err != nil || len(cc.US[0].EsperasTecnicas) != 0 {
+		t.Fatal(cc, err)
+	}
+}
+
+func TestEsperaTecnicaReservaRetida(t *testing.T) {
+	a := derivarProximaAcaoUS(US{vetoTecnico: true}, Onda{}, PermissoesContexto{}, false, "", &ReservaResumo{ExpiradaRetida: true}, AtividadeContexto{}, 0, 0, false, nil)
+	if a.Acao != "reconciliar_reserva" {
+		t.Fatal(a)
+	}
+}
+
+func TestEsperaTecnicaCoordenadorR2(t *testing.T) {
+	ctx := context.Background()
+	s := novoStore(t)
+	agora := s.Now()
+	s.Now = func() time.Time { return agora }
+	a := coord(t, s, "a", "w:p1", "proj")
+	u := us(t, "proj/149")
+	o := onda(t, s, a, NovaOnda{Titulo: "onda", US: []refs.US{u}})
+	p := pedidoTecnico(o)
+	prazo := agora.Add(time.Hour)
+	p.ReavaliarEm = &prazo
+	if _, err := s.RegistrarEsperaTecnica(ctx, &a, u, p); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, TravaEscritaSQL); err != nil {
+		t.Fatal(err)
+	}
+	curto, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if ev, err := s.VerificarEsperasTecnicas(curto, o.ID); err != nil || len(ev) != 0 {
+		t.Fatal(ev, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	agora = prazo.Add(time.Minute)
+	resp, err := s.ConsultarAcompanhamento(ctx, &a, PedidoConsultaAcompanhamento{})
+	if err != nil || resp.OndaID != o.ID {
+		t.Fatal(resp, err)
+	}
+	es, err := s.ConsultarEsperasTecnicas(ctx, o.ID, &u)
+	if err != nil || len(es) != 1 || es[0].EscaladaEm == "" {
+		t.Fatal(es, err)
 	}
 }

@@ -332,6 +332,11 @@ func ExecutarTransicao(ctx context.Context, st api.Central, coord *central.Coord
 		return ResultadoTransicaoLocal{Relatorio: rel}, err
 	}
 	tr := initRes.Transicao
+	// A recuperação reutiliza o titular persistido, mesmo quando a CLI gerou
+	// outro identificador de processo para esta chamada.
+	if initRes.Reaproveitada && strings.TrimSpace(opts.TitularExecucao) == "" {
+		titular = tr.TitularExecucao
+	}
 	out := ResultadoTransicaoLocal{
 		Transicao:       tr,
 		Reaproveitada:   initRes.Reaproveitada,

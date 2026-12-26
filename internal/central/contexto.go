@@ -630,14 +630,18 @@ func (s *Store) ConsultarContexto(ctx context.Context, coord *Coordenador, f Fil
 		}
 
 		// Montar todas as US na ordem da onda antes de recortar.
-		esperas, err := s.esperasTx(ctx, tx, o.ID, "AND encerrada_em IS NULL ORDER BY id")
-		if err != nil {
-			return err
-		}
 		porUS := map[string][]EsperaTecnica{}
-		for _, e := range esperas {
-			k := refs.US{Projeto: e.Projeto, Ref: e.Ref}.Chave()
-			porUS[k] = append(porUS[k], e)
+		if s.ultima >= 33 {
+			esperas, err := s.esperasTx(ctx, tx, o.ID, `AND e.encerrada_em IS NULL AND EXISTS (
+ SELECT 1 FROM us u WHERE (u.onda_id,u.projeto,u.ref,u.ciclo)=(e.onda_id,e.projeto,e.ref,e.ciclo)
+ AND u.status<>'done') ORDER BY e.id`)
+			if err != nil {
+				return err
+			}
+			for _, e := range esperas {
+				k := refs.US{Projeto: e.Projeto, Ref: e.Ref}.Chave()
+				porUS[k] = append(porUS[k], e)
+			}
 		}
 		todasUS := make([]USContexto, 0, len(o.US))
 		for _, u := range o.US {
@@ -1542,10 +1546,6 @@ func derivarProximaAcaoUS(
 			Motivo: fmt.Sprintf("%d pendência(s) aberta(s) aguardando resposta humana", pAbertas),
 		}
 	}
-	if u.vetoTecnico {
-		ch := u.Chave
-		return restringir(AcaoContexto{Acao: "reavaliar_impedimento", US: &ch, Motivo: "espera técnica ou veto da classe"}, true)
-	}
 	if resAgente != nil && resAgente.ExpiradaRetida {
 		return restringir(AcaoContexto{
 			Acao:   "reconciliar_reserva",
@@ -1553,6 +1553,10 @@ func derivarProximaAcaoUS(
 		}, true)
 	}
 
+	if u.vetoTecnico {
+		ch := u.Chave
+		return restringir(AcaoContexto{Acao: "reavaliar_impedimento", US: &ch, Motivo: "espera técnica ou veto da classe"}, true)
+	}
 	switch u.Status {
 	case "done":
 		if encerramento != nil && encerramento.Pronta {
@@ -1669,6 +1673,11 @@ func derivarProximaAcaoOnda(o Onda, todas []USContexto, prox Proxima, encerramen
 		if uc.ProximaAcao.Acao == "responder_pendencia" {
 			ch := uc.Chave
 			return AcaoContexto{Acao: uc.ProximaAcao.Acao, US: &ch, Motivo: uc.ProximaAcao.Motivo}
+		}
+	}
+	for _, uc := range todas {
+		if uc.ProximaAcao.Acao == "reavaliar_impedimento" {
+			return uc.ProximaAcao
 		}
 	}
 	// Prioridade 3: encerramento pronto.

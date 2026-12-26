@@ -1297,7 +1297,7 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 			}
 		}
 		if p.StatusUS != nil {
-			if est.status == "wait" {
+			if s.ultima >= 33 && (*p.StatusUS == "done" || est.status == "wait" && *p.StatusUS != "wait") {
 				if err := validarSemEspera(ctx, tx, r.Projeto, r.Ref); err != nil {
 					return err
 				}
