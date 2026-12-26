@@ -27,6 +27,10 @@ type Fonte interface {
 	ContarDiario(ctx context.Context, coord *central.Coordenador, f central.FiltroDiario) (int, error)
 	// LerSpecCache é a spec da US com a versão guardada do SHA (vazio é a da ref atual).
 	LerSpecCache(ctx context.Context, u refs.US, sha string) (central.SpecCache, error)
+	// ResumoCabecalhoWeb lê contagens de abas e máquinas para o cabeçalho sem carregar o snapshot inteiro.
+	ResumoCabecalhoWeb(ctx context.Context) (central.ResumoCabecalhoWeb, error)
+	// PaginaHistoricoWeb lê contagem e página de pendências resolvidas numa única transação.
+	PaginaHistoricoWeb(ctx context.Context, pagina, limite int) (central.PaginaHistoricoWeb, error)
 }
 
 var _ Fonte = (*central.Store)(nil)

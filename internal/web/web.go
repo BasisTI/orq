@@ -217,6 +217,24 @@ type base struct {
 	Ativa string
 }
 
+// comAbasResumo põe a faixa de abas e as máquinas na base usando a leitura resumida exclusiva do
+// cabeçalho (sem carregar Snapshot completo). Em caso de erro, degrada as abas para SemN sem
+// derrubar a página, preservando o comportamento de comAbas.
+func (s *Servidor) comAbasResumo(r *http.Request, b base, ativa string) base {
+	b.Recorte = recorteWeb(r)
+	res, err := s.fonte().ResumoCabecalhoWeb(r.Context())
+	if err != nil {
+		b.Abas = []Aba{
+			{Rotulo: "Todos", Href: "/", ID: "aba-n-todos", SemN: true, Atual: ativa == abaTodos},
+			{Rotulo: "Pendências", Href: "/pendencias", ID: "aba-n-pendencias", SemN: true, Atual: ativa == abaTabPendencias, Fim: true},
+		}
+		return b
+	}
+	b.Abas = abasDeResumo(res, ativa)
+	b.Maquinas = topoMaquinas(res.Maquinas, ehGerente(r))
+	return b
+}
+
 // comAbas põe a faixa de abas na base de uma página, lendo as contagens do snapshot. Sem
 // snapshot (banco ocupado) as abas saem sem contagem: a página não cai por causa delas.
 func (s *Servidor) comAbas(r *http.Request, b base, ativa string) base {
@@ -320,22 +338,13 @@ func (s *Servidor) historico(w http.ResponseWriter, r *http.Request) {
 	if pagina < 1 {
 		pagina = 1
 	}
-	f := central.FiltroPendencias{Resolvidas: true}
-	total, err := s.fonte().ContarPendencias(r.Context(), f)
+	pag, err := s.fonte().PaginaHistoricoWeb(r.Context(), pagina, itensPorPagina)
 	if err != nil {
 		s.falha(w, r, err, "/")
 		return
 	}
-	paginas := max((total+itensPorPagina-1)/itensPorPagina, 1)
-	pagina = min(pagina, paginas)
-	f.Limite, f.Deslocamento = itensPorPagina, (pagina-1)*itensPorPagina
-	ps, err := s.fonte().ListarPendencias(r.Context(), f)
-	if err != nil {
-		s.falha(w, r, err, "/")
-		return
-	}
-	itens := make([]itemLista, len(ps))
-	for i, p := range ps {
+	itens := make([]itemLista, len(pag.Itens))
+	for i, p := range pag.Itens {
 		itens[i] = s.item(p)
 		if p.ResolvidaEm != nil {
 			itens[i].Quando = "resolvida " + s.quando(*p.ResolvidaEm)
@@ -346,12 +355,12 @@ func (s *Servidor) historico(w http.ResponseWriter, r *http.Request) {
 		Itens             []itemLista
 		Pagina, Paginas   int
 		Anterior, Proxima string
-	}{base: s.comAbas(r, base{Titulo: "Histórico", Usuario: usuarioDe(r)}, abaTabPendencias), Itens: itens, Pagina: pagina, Paginas: paginas}
-	if pagina > 1 {
-		d.Anterior = "/historico?pagina=" + strconv.Itoa(pagina-1)
+	}{base: s.comAbasResumo(r, base{Titulo: "Histórico", Usuario: usuarioDe(r)}, abaTabPendencias), Itens: itens, Pagina: pag.Pagina, Paginas: pag.Paginas}
+	if pag.Pagina > 1 {
+		d.Anterior = "/historico?pagina=" + strconv.Itoa(pag.Pagina-1)
 	}
-	if pagina < paginas {
-		d.Proxima = "/historico?pagina=" + strconv.Itoa(pagina+1)
+	if pag.Pagina < pag.Paginas {
+		d.Proxima = "/historico?pagina=" + strconv.Itoa(pag.Pagina+1)
 	}
 	s.pagina(w, http.StatusOK, "historico", d)
 }
