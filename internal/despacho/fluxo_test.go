@@ -329,7 +329,7 @@ func TestLacuna436EntregaR1ParaRevisaoUnica(t *testing.T) {
 	}
 	val := &fakeValidador{
 		res: despacho.RelatorioValidado{
-			HashSHA256:    "hash-rel-r1",
+			HashSHA256:    strings.Repeat("a", 64),
 			Rodada:        1,
 			PRURL:         prURL,
 			SHA:           sha1,
@@ -398,6 +398,33 @@ func TestLacuna436EntregaR1ParaRevisaoUnica(t *testing.T) {
 	recUS, err := limpeza.LerRecursos(raizes.Arquivo(u), u)
 	if err != nil || len(recUS.Panes) < 2 {
 		t.Fatalf("S1: esperava executor e revisor em recursos.json, veio %+v err=%v", recUS, err)
+	}
+
+	// A leitura após a liberação é só histórica. Nem o replay da entrega
+	// nem o da transição podem gerar uma segunda decisão ou linha de tempo.
+	ds, err := st.ConsultarDespachoExecucao(ctx, &coord, central.FiltroDespachoExecucao{OndaID: onda.ID, Papel: "implementacao"})
+	if err != nil || len(ds) != 1 || ds[0].EnviadoEm == nil {
+		t.Fatalf("despacho: %+v %v", ds, err)
+	}
+	d := ds[0]
+	obs := central.ObservacaoLocalAcompanhamento{OndaID: onda.ID, US: &u, Ciclo: d.Ciclo, Rodada: d.Rodada, Papel: d.Papel, ReservaID: execRes.ReservaID, ReservaGeracao: execRes.ReservaGeracao, DespachoID: d.ID, Tipo: central.TipoEventoRelatorioEntregue, OcorridoEm: *d.EnviadoEm, Evidencia: central.EvidenciaObservacaoLocal{SomenteMetrica: true, ModificadoEm: *d.EnviadoEm, RelatorioHash: val.res.HashSHA256, SHAAlvo: sha1, PRURL: prURL, VersaoEntrega: 1}}
+	for i := range 2 {
+		ev, novo, err := st.RegistrarObservacaoAcompanhamento(ctx, obs)
+		if err != nil || novo != (i == 0) || ev.AcaoPossivel != "" {
+			t.Fatalf("entrega histórica %d: %+v %v", i, ev, err)
+		}
+	}
+	rel, err := st.ConsultarMetricas(ctx, &coord, central.FiltroMetricas{OndaID: onda.ID})
+	if err != nil || len(rel.Ciclos) != 1 {
+		t.Fatalf("métricas: %+v %v", rel, err)
+	}
+	tempos := rel.Ciclos[0].TemposPorOnda[0]
+	if tempos.Execucao.EstimativaS == nil || tempos.Execucao.Segundos != nil || tempos.EntregaAteTransicao.Pares != 1 {
+		t.Fatalf("tempos: %+v", tempos)
+	}
+	obs.Ciclo++
+	if _, _, err := st.RegistrarObservacaoAcompanhamento(ctx, obs); err == nil {
+		t.Fatal("aceitou ciclo incorreto")
 	}
 
 	// 3. Reaplicação da transição NÃO duplica o início da revisão!
@@ -905,6 +932,34 @@ func TestR3RegressoesB3B5B6B7S1S3S4(t *testing.T) {
 		}
 		if herdr.prompts.Load() != 2 {
 			t.Fatalf("B8: replay não pode reenviar prompt (esperado 2, teve %d)", herdr.prompts.Load())
+		}
+		// O replay do cliente legado não pode duplicar linhas nem diário.
+		o, err := st.VerOnda(ctx, onda.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cont := map[string]int{}
+		for _, ev := range o.US[0].Telemetria {
+			cont[ev.Tipo]++
+			if len(ev.Chave) > 120 {
+				t.Fatal("chave longa")
+			}
+		}
+		if cont["despacho"] != 2 || cont["relatorio_disponivel"] != 1 || cont["revisao_inicio"] != 1 {
+			t.Fatalf("duplicidade após replay: %+v", o.US[0].Telemetria)
+		}
+		diario, err := st.Diario(ctx, &coord, central.FiltroDiario{OndaID: onda.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		total := 0
+		for _, ev := range diario {
+			if ev.Tipo == "us.telemetria" {
+				total++
+			}
+		}
+		if total != len(o.US[0].Telemetria) {
+			t.Fatalf("%d eventos para %d marcos", total, len(o.US[0].Telemetria))
 		}
 		if stWrap.tentativas.Load() != 2 {
 			t.Fatalf("B8: esperava 2 tentativas de gravar revisao_inicio, teve %d", stWrap.tentativas.Load())

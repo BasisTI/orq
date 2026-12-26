@@ -193,6 +193,12 @@ func detalheTelemetria(e EventoTelemetria) map[string]any {
 // RegistrarTelemetria grava um marco idempotente de ciclo de vida para a US.
 // Reenvio com a mesma (US, tipo, chave) devolve Criado = false sem duplicar registro nem diário.
 func (s *Store) RegistrarTelemetria(ctx context.Context, coord *Coordenador, ref refs.US, n NovoEventoTelemetria) (ResultadoTelemetria, error) {
+	// Clientes anteriores repetem a publicação depois do commit do fato.
+	legado := strings.HasPrefix(n.Chave, n.Tipo+":") && (n.Tipo == "despacho" || n.Tipo == "revisao_inicio" || n.Tipo == "revisao_fim" || n.Tipo == "relatorio_disponivel")
+	original := n.Chave
+	if legado {
+		n.Chave = chaveCurta(n.Chave)
+	}
 	if err := validarNovoEventoTelemetria(&n); err != nil {
 		return ResultadoTelemetria{}, err
 	}
@@ -202,57 +208,69 @@ func (s *Store) RegistrarTelemetria(ctx context.Context, coord *Coordenador, ref
 		if err != nil {
 			return err
 		}
+		if legado {
+			ev, ok, err := equivalenteTx(ctx, tx, alvo, n.Tipo, strings.TrimPrefix(original, n.Tipo+":"))
+			if err != nil {
+				return err
+			}
+			if ok {
+				res.Evento = ev
+				return nil
+			}
+		}
 		if n.Tipo == "despacho" {
 			if err := s.verificarBloqueioDivergenciaUS(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
 				return err
 			}
 		}
-		existente, achou, err := lerTelemetriaPorChave(ctx, tx, alvo.Projeto, alvo.Ref, n.Tipo, n.Chave)
-		if err != nil {
-			return err
+		return s.telemetriaTx(ctx, tx, coord, alvo, n, &res)
+	})
+	return res, err
+}
+
+func (s *Store) telemetriaTx(ctx context.Context, tx *tx, coord *Coordenador, alvo usAlvo, n NovoEventoTelemetria, res *ResultadoTelemetria) error {
+	existente, achou, err := lerTelemetriaPorChave(ctx, tx, alvo.Projeto, alvo.Ref, n.Tipo, n.Chave)
+	if err != nil {
+		return err
+	}
+	if achou {
+		*res = ResultadoTelemetria{Evento: existente, Criado: false}
+		return nil
+	}
+	var ciclo int
+	if n.Ciclo != nil {
+		ciclo = *n.Ciclo
+	} else if err := tx.QueryRowContext(ctx, `SELECT ciclo FROM us WHERE projeto=? AND ref=? AND onda_id=?`, alvo.Projeto, alvo.Ref, alvo.ondaID).Scan(&ciclo); err != nil {
+		return err
+	}
+	observadoEm := s.agora()
+	if n.ObservadoEm != nil {
+		observadoEm = *n.ObservadoEm
+	}
+	familia := n.Familia
+	if familia == nil && n.Modelo != nil {
+		if f, ok := FamiliaDe(*n.Modelo); ok {
+			ch := f.Chave
+			familia = &ch
 		}
-		if achou {
-			res = ResultadoTelemetria{Evento: existente, Criado: false}
-			return nil
-		}
-		var cicloAtual int
-		if err := tx.QueryRowContext(ctx, `SELECT ciclo FROM us WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref).Scan(&cicloAtual); err != nil {
-			return err
-		}
-		ciclo := cicloAtual
-		if n.Ciclo != nil {
-			ciclo = *n.Ciclo
-		}
-		observadoEm := s.agora()
-		if n.ObservadoEm != nil {
-			observadoEm = *n.ObservadoEm
-		}
-		familia := n.Familia
-		if familia == nil && n.Modelo != nil {
-			if f, ok := FamiliaDe(*n.Modelo); ok {
-				ch := f.Chave
-				familia = &ch
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO telemetria_evento
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO telemetria_evento
 			(projeto, ref, onda_id, ciclo, rodada, tipo, chave, origem_em, observado_em,
 			 papel, modelo, esforco, familia, sha, referencia, causa, observacao)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, n.Rodada, n.Tipo, n.Chave, n.OrigemEm, observadoEm,
-			n.Papel, n.Modelo, n.Esforco, familia, n.SHA, n.Referencia, n.Causa, n.Observacao); err != nil {
-			return err
-		}
-		novo, _, err := lerTelemetriaPorChave(ctx, tx, alvo.Projeto, alvo.Ref, n.Tipo, n.Chave)
-		if err != nil {
-			return err
-		}
-		if err := s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.telemetria", detalhe: detalheTelemetria(novo)}); err != nil {
-			return err
-		}
-		res = ResultadoTelemetria{Evento: novo, Criado: true}
-		return nil
-	})
-	return res, err
+		alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, n.Rodada, n.Tipo, n.Chave, n.OrigemEm, observadoEm,
+		n.Papel, n.Modelo, n.Esforco, familia, n.SHA, n.Referencia, n.Causa, n.Observacao); err != nil {
+		return err
+	}
+	novo, _, err := lerTelemetriaPorChave(ctx, tx, alvo.Projeto, alvo.Ref, n.Tipo, n.Chave)
+	if err != nil {
+		return err
+	}
+	if err := s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.telemetria", detalhe: detalheTelemetria(novo)}); err != nil {
+		return err
+	}
+	*res = ResultadoTelemetria{Evento: novo, Criado: true}
+	return nil
 }
 
 const colsTelemetria = `id, projeto, ref, onda_id, ciclo, rodada, tipo, chave, origem_em, observado_em, papel, modelo, esforco, familia, sha, referencia, causa, observacao`
@@ -279,7 +297,10 @@ func lerTelemetriaPorChave(ctx context.Context, q querier, projeto string, ref i
 }
 
 func carregarTelemetriaUS(ctx context.Context, q querier, projeto string, ref int) ([]EventoTelemetria, error) {
-	rows, err := q.QueryContext(ctx, `SELECT `+colsTelemetria+` FROM telemetria_evento WHERE projeto = ? AND ref = ? ORDER BY ciclo, id`, projeto, ref)
+	filtro, extra := condicaoDono(ctx, "o.dono_id")
+	// Marcação automática pertence à tentativa histórica. Preserva a projeção legada da US.
+	rows, err := q.QueryContext(ctx, `SELECT `+colsTelemetria+` FROM telemetria_evento WHERE projeto = ? AND ref = ?
+ AND (chave NOT LIKE 'auto:%' OR EXISTS(SELECT 1 FROM onda o WHERE o.id=telemetria_evento.onda_id`+filtro+`)) ORDER BY ciclo, id`, append([]any{projeto, ref}, extra...)...)
 	if err != nil {
 		return nil, err
 	}

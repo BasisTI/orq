@@ -13,6 +13,7 @@ import (
 
 // AlvoObservacaoWorker descreve um worker/tentativa monitorado passivamente pelo produtor local.
 type AlvoObservacaoWorker struct {
+	Historica      bool
 	OndaID         int64
 	US             refs.US
 	Ciclo          int
@@ -115,7 +116,7 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 		// jamais converte SessaoEsperada em sessão observada).
 		var estAntes LeituraEstadoAgente
 		herdrConsultado := false
-		if p.Herdr != nil && strings.TrimSpace(alvo.Agente) != "" {
+		if !alvo.Historica && p.Herdr != nil && strings.TrimSpace(alvo.Agente) != "" {
 			var errEst error
 			estAntes, errEst = p.Herdr.Estado(ctx, alvo.Agente)
 			cont.Herdr += estAntes.ChamadasHerdr
@@ -180,16 +181,21 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 		}
 
 		// 2. Conferência atômica de relatório local (somente após vínculo efetivo conferido).
-		if p.Validador != nil && strings.TrimSpace(alvo.RelatorioPath) != "" {
+		if alvo.Rodada > 0 && p.Validador != nil && strings.TrimSpace(alvo.RelatorioPath) != "" {
 			vr, err := p.Validador.Validar(ctx, PedidoValidacaoRelatorio{
 				Arquivo:     alvo.RelatorioPath,
+				Projeto:     alvo.US.Projeto,
+				Ref:         alvo.US.Ref,
 				SHAEsperado: alvo.SHAEsperado,
 				Rodada:      alvo.Rodada,
 				Papel:       alvo.Papel,
 				InicioEpoch: alvo.InicioEpoch,
 				PREsperada:  alvo.PREsperada,
 			})
-			if err == nil && vr.Existe {
+			if err != nil {
+				return cont, err
+			}
+			if vr.Existe {
 				if vr.Valido {
 					// B6: dupla conferência de identidade DEPOIS da leitura atômica do relatório.
 					// A leitura de identidade é sempre repetida, mesmo sem sessão/pane esperados,
@@ -265,6 +271,8 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 						OcorridoEm:     agoraStr,
 						Evidencia: central.EvidenciaObservacaoLocal{
 							RelatorioHash:      vr.SHA256,
+							ModificadoEm:       vr.ModificadoEm,
+							SomenteMetrica:     alvo.Historica || (alvo.SessaoEsperada != "" && !herdrConsultado),
 							RelatorioPapel:     alvo.Papel,
 							RelatorioVeredito:  vr.Veredito,
 							AchadosBloqueantes: vr.AchadosBloqueantes,
@@ -611,12 +619,15 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 					Papel:          alvo.Papel,
 					ReservaID:      alvo.ReservaID,
 					ReservaGeracao: alvo.ReservaGeracao,
+					DespachoID:     alvo.DespachoID,
 					Tipo:           central.TipoEventoFimBackground,
 					OcorridoEm:     agoraStr,
 					Evidencia: central.EvidenciaObservacaoLocal{
 						EstadoAgente: estDepois.Estado,
 						ComFilhos:    &cf,
 						FimTestesEm:  fimT,
+						PRURL:        alvo.PREsperada,
+						SHAAlvo:      alvo.SHAEsperado,
 						MotivoCodigo: "pos_background_sem_relatorio",
 					},
 					EstadoLocal: &st,

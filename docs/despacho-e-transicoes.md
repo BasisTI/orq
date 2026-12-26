@@ -56,3 +56,15 @@ Este documento descreve os contratos de despacho recuperável (`orq despacho pla
 
 - **Protocolo:** API v18 com janela móvel `[16..18]` (`v15` encerra na `v18`; `v16` encerra na `v19`; `v17` encerra na `v20`). Clientes `v16` e `v17` seguem operando seus RPCs compatíveis; tentativas de chamar RPCs v18 a partir de clientes antigos recebem `operacao_incompativel_versao` antes de qualquer efeito.
 - **Schema e rollback:** migration `0031_despacho_transicao.sql` é puramente aditiva (`leitor-minimo 17`, `escritor-minimo 31`). Em rollback para servidor v17 (schema 30) sobre banco já migrado para 31, o servidor antigo abre apenas em modo leitura (impedindo que um escritor schema 30 libere ou reatribua reservas com envio pendente em `despacho_execucao`).
+
+## Marcos automáticos da rodada (orq #171)
+
+A confirmação de envio grava `despacho` e, para revisão, `revisao_inicio` no mesmo commit do estado enviado. Uma entrada por status com papel e rodada explícitos também abre a fase quando não há despacho controlado. A criação e a adição à onda guardam as US elegíveis no diário. O primeiro início associa a espera ao papel e à rodada conhecidos naquele momento. Para dependências e CI, a Central consulta os fatos do acompanhamento. Uma pendência vinculada à fase abre bloqueio. A resposta integral e a resolução são marcos distintos. O encerramento administrativo encerra a espera sem inventar uma resposta.
+
+O produtor da #149 verifica relatórios nas ondas abertas da própria máquina. Usa o diretório do pacote sob `ORQ_TRABALHO_DIR` ou, sem pacote local, `<projeto>/TG-<ref>/<papel>/r<N>/relatorio.md`. A revisão prévia e a pasta de specs ficam fora da coleta. O produtor ignora temporários, recusa links em qualquer componente e limita cada arquivo a 2 MiB. Confere a captura antes e depois da validação. O daemon desacoplado herda as opções dos scripts de validação, Herdr e vigia.
+
+Sem script, o relatório precisa identificar projeto e US (por exemplo, `orq #171`), papel e uma linha `Rodada: 2`. Implementação e revisão precisam do SHA integral. A revisão exige parecer canônico. Planejamento pode entregar sem commit. A Central confere reserva, geração e vínculo com o despacho, incluindo PR e SHA quando disponíveis. A descoberta não atribui R1 por omissão. Identidade incompleta deixa lacuna.
+
+Entrega em implementação ou planejamento gera `relatorio_disponivel`. Parecer gera `revisao_fim`. O início da transição reaproveita o mesmo marco por produtor e PR. Uma revisão registrada pode comprovar o fim mesmo na ausência de arquivo. O diário recebe um único `us.telemetria` por chave, inclusive no replay das chamadas de clientes antigos. Um digest divergente da mesma tentativa segue o tratamento de relatório inválido da #149.
+
+Uma captura tardia de tentativa controlada deve corresponder ao período de vigência da reserva e ao despacho enviado na onda original. Essa leitura serve apenas à medição. Não autoriza transição, não altera o estado do worker e não dispensa a conferência de identidade para a decisão operacional. Um arquivo removido antes de qualquer observação ou sem vínculo verificável não permite reconstruir o horário.

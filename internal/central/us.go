@@ -537,6 +537,11 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 			if err = s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.status", detalhe: detalhe}); err != nil {
 				return err
 			}
+			if m.Papel != nil && m.Rodada != nil && map[string]string{"exec": "implementacao", "plan": "planejamento", "rev": "revisao"}[m.Status] == *m.Papel && !temRevisao {
+				if err := s.inicioStatusTx(ctx, tx, alvo, novoCiclo, *m.Rodada, *m.Papel, resResolvidaID); err != nil {
+					return err
+				}
+			}
 		}
 		if temRevisao {
 			// A revisão pertence ao ciclo em que foi feita (se estiver reabrindo, novoCiclo; senão atual.Ciclo).
@@ -558,6 +563,11 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 			})
 			if err != nil {
 				return err
+			}
+			if resRev.Criada {
+				if err := s.fimRevisaoTx(ctx, tx, alvo, resRev.Revisao); err != nil {
+					return err
+				}
 			}
 			if resRev.Criada || resRev.Atualizada {
 				alterada = true

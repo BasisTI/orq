@@ -27,6 +27,7 @@ import (
 
 // ResultadoValidacaoRelatorio resume a validação passiva e atômica de um relatório local.
 type ResultadoValidacaoRelatorio struct {
+	ModificadoEm       string
 	Existe             bool   `json:"existe"`
 	Valido             bool   `json:"valido"`
 	Motivo             string `json:"motivo,omitempty"`
@@ -43,6 +44,8 @@ type ResultadoValidacaoRelatorio struct {
 
 // PedidoValidacaoRelatorio define os critérios estritos de validação de um relatório.
 type PedidoValidacaoRelatorio struct {
+	Projeto     string
+	Ref         int
 	Arquivo     string
 	SHAEsperado string // integral de 40 hex quando informado (prefixo curto é recusado)
 	Rodada      int
@@ -101,7 +104,7 @@ func (v ValidadorScriptRelatorio) Validar(ctx context.Context, req PedidoValidac
 	if strings.HasPrefix(base, ".") || strings.HasSuffix(base, ".tmp") {
 		return ResultadoValidacaoRelatorio{Existe: false, Valido: false, Motivo: "arquivo_temporario_ignorado"}, nil
 	}
-	info, err := os.Stat(req.Arquivo)
+	rawAntes, info, err := lerSeguro(req.Arquivo)
 	if errors.Is(err, os.ErrNotExist) {
 		return ResultadoValidacaoRelatorio{Existe: false, Valido: false, Motivo: "ausente"}, nil
 	}
@@ -115,9 +118,8 @@ func (v ValidadorScriptRelatorio) Validar(ctx context.Context, req PedidoValidac
 		return ResultadoValidacaoRelatorio{Existe: true, Valido: false, Motivo: "sha_esperado_nao_integral"}, nil
 	}
 
-	rawAntes, err := os.ReadFile(req.Arquivo)
-	if err != nil {
-		return ResultadoValidacaoRelatorio{}, err
+	if req.InicioEpoch > 0 && info.ModTime().Unix() < req.InicioEpoch {
+		return ResultadoValidacaoRelatorio{Existe: true, Motivo: "antigo"}, nil
 	}
 	hAntes := sha256.Sum256(rawAntes)
 	hashAntes := hex.EncodeToString(hAntes[:])
@@ -148,45 +150,48 @@ func (v ValidadorScriptRelatorio) Validar(ctx context.Context, req PedidoValidac
 		_ = os.Remove(tmpPath)
 	}()
 
-	if strings.TrimSpace(v.Script) == "" || !filepath.IsAbs(v.Script) {
-		return ResultadoValidacaoRelatorio{}, errors.New("script validar-relatorio.py requer caminho absoluto confiável")
-	}
-	py := v.PythonBin
-	if py == "" {
-		py = "/usr/bin/python3"
-	}
-	args := []string{v.Script, "--arquivo", tmpPath}
-	if req.SHAEsperado != "" {
-		args = append(args, "--sha", req.SHAEsperado)
-	}
-	if req.Rodada > 0 {
-		args = append(args, "--rodada", strconv.Itoa(req.Rodada))
-	}
-	if req.InicioEpoch > 0 {
-		args = append(args, "--inicio-epoch", strconv.FormatInt(req.InicioEpoch, 10))
-	}
-	if req.PREsperada != "" {
-		args = append(args, "--pr", req.PREsperada)
-	}
-
-	cmd := exec.CommandContext(ctx, py, args...)
 	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	runErr := cmd.Run()
+	var runErr error
+	if v.Script != "" {
+		if !filepath.IsAbs(v.Script) {
+			return ResultadoValidacaoRelatorio{}, errors.New("script validar-relatorio.py requer caminho absoluto confiável")
+		}
+		py := v.PythonBin
+		if py == "" {
+			py = "/usr/bin/python3"
+		}
+		args := []string{v.Script, "--arquivo", tmpPath}
+		if req.SHAEsperado != "" {
+			args = append(args, "--sha", req.SHAEsperado)
+		}
+		if req.Rodada > 0 {
+			args = append(args, "--rodada", strconv.Itoa(req.Rodada))
+		}
+		if req.InicioEpoch > 0 {
+			args = append(args, "--inicio-epoch", strconv.FormatInt(req.InicioEpoch, 10))
+		}
+		if req.PREsperada != "" {
+			args = append(args, "--pr", req.PREsperada)
+		}
+
+		cmd := exec.CommandContext(ctx, py, args...)
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+		runErr = cmd.Run()
+	}
 
 	// Confere integridade tanto do arquivo original quanto da cópia congelada após a validação.
-	rawDepois, err := os.ReadFile(req.Arquivo)
+	rawDepois, infoDepois, err := lerSeguro(req.Arquivo)
 	if err != nil {
 		return ResultadoValidacaoRelatorio{}, err
 	}
-	rawTmpDepois, errTmpDepois := os.ReadFile(tmpPath)
+	rawTmpDepois, _, errTmpDepois := lerSeguro(tmpPath)
 	if errTmpDepois != nil {
 		return ResultadoValidacaoRelatorio{}, errTmpDepois
 	}
 	hDepois := sha256.Sum256(rawDepois)
 	hashDepois := hex.EncodeToString(hDepois[:])
-	if hashAntes != hashDepois || !bytes.Equal(rawAntes, rawDepois) || !bytes.Equal(rawAntes, rawTmpDepois) {
+	if !os.SameFile(info, infoDepois) || !info.ModTime().Equal(infoDepois.ModTime()) || hashAntes != hashDepois || !bytes.Equal(rawAntes, rawDepois) || !bytes.Equal(rawAntes, rawTmpDepois) {
 		return ResultadoValidacaoRelatorio{
 			Existe: true,
 			Valido: false,
@@ -207,7 +212,22 @@ func (v ValidadorScriptRelatorio) Validar(ctx context.Context, req PedidoValidac
 		AchadosMenores     *int   `json:"achados_menores"`
 	}
 	_ = json.Unmarshal(bytes.TrimSpace(out.Bytes()), &parsed)
+	if v.Script == "" {
+		parsed.Valido = true
+		parsed.SHAEncontrado = reSHARel.FindString(string(rawAntes))
+		if req.SHAEsperado != "" {
+			parsed.SHAEncontrado = req.SHAEsperado
+		}
+		parsed.PREncontrada = extrairPRURLRelatorio(string(rawAntes), req.PREsperada)
+	}
+	if (req.InicioEpoch > 0 && req.Ref > 0) || v.Script == "" {
+		if !identidadeRelatorio(req, string(rawAntes)) || (req.Papel != "planejamento" && !ehSHA40Hex(parsed.SHAEncontrado)) || (req.PREsperada != "" && parsed.PREncontrada != req.PREsperada) {
+			parsed.Valido = false
+			parsed.Motivo = "identidade_divergente"
+		}
+	}
 	res := ResultadoValidacaoRelatorio{
+		ModificadoEm:       info.ModTime().UTC().Format(time.RFC3339),
 		Existe:             true,
 		Valido:             runErr == nil && parsed.Valido,
 		Motivo:             parsed.Motivo,

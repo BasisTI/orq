@@ -322,6 +322,9 @@ func (s *Store) CriarOnda(ctx context.Context, coord Coordenador, n NovaOnda) (O
 		if len(movidas) > 0 {
 			detalhe["movidas"] = movidas
 		}
+		if err := s.elegiveisTx(ctx, tx, id, detalhe); err != nil {
+			return err
+		}
 		if err := s.registrar(ctx, tx, evento{coordenador: coord.Nome, ondaID: id, tipo: "onda.criar", detalhe: detalhe}); err != nil {
 			return err
 		}
@@ -508,6 +511,9 @@ func (s *Store) AdicionarUS(ctx context.Context, coord *Coordenador, id int64, n
 		}
 		if len(movidas) > 0 {
 			detalhe["movidas"] = movidas
+		}
+		if err := s.elegiveisTx(ctx, tx, id, detalhe); err != nil {
+			return err
 		}
 		if err := s.registrar(ctx, tx, evento{coordenador: assina, ondaID: id, tipo: "onda.adicionar", detalhe: detalhe}); err != nil {
 			return err

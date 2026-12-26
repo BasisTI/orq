@@ -562,7 +562,7 @@ func TestNovaOndaComOutroLimiteAvancaCicloEPreservaHistoricoPorOnda(t *testing.T
 }
 
 // Regressão Bloqueante 2 (r1): após transferir US de onda encerrada de Ana para Bia, as métricas
-// seguem o recorte da dona atual (Bia), mantendo consistência com VerOnda/Snapshot.
+// preservam a revisão para Bia e isolam telemetria pela onda de origem (#171).
 func TestMetricasSeguemNovoDonoAposTransferenciaDeOndaEncerrada(t *testing.T) {
 	s := novoStore(t)
 	ana := pessoa(t, s, "ana", "Ana", false)
@@ -605,13 +605,13 @@ func TestMetricasSeguemNovoDonoAposTransferenciaDeOndaEncerrada(t *testing.T) {
 		t.Fatalf("US na onda de Bia = %+v, %v", oVerBia.US, err)
 	}
 
-	// Bia vê 1 revisão e 1 ciclo nas métricas; Ana vê 0 e 0; Gerente vê 1 e 1 (inclusive por OndaID original).
+	// A revisão segue a US. Só Ana e gerente veem o marco da onda de Ana.
 	mBia, err := s.ConsultarMetricas(bia, nil, FiltroMetricas{Projeto: "alfa"})
-	if err != nil || len(mBia.Revisoes) != 1 || len(mBia.Ciclos) != 1 {
+	if err != nil || len(mBia.Revisoes) != 1 || len(mBia.Ciclos) != 1 || mBia.Ciclos[0].Eventos != 0 {
 		t.Fatalf("métricas Bia = rev:%d ciclos:%d, %v", len(mBia.Revisoes), len(mBia.Ciclos), err)
 	}
 	mAna, err := s.ConsultarMetricas(ana, nil, FiltroMetricas{Projeto: "alfa"})
-	if err != nil || len(mAna.Revisoes) != 0 || len(mAna.Ciclos) != 0 {
+	if err != nil || len(mAna.Revisoes) != 0 || len(mAna.Ciclos) != 1 || mAna.Ciclos[0].Eventos != 1 {
 		t.Fatalf("métricas Ana = rev:%d ciclos:%d, %v", len(mAna.Revisoes), len(mAna.Ciclos), err)
 	}
 	mGer, err := s.ConsultarMetricas(ger, nil, FiltroMetricas{OndaID: oAna.ID})
