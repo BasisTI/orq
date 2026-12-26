@@ -1,12 +1,14 @@
 {
   "dono": "D",
+  "maquina": "cedagente",
   "servidor": "2026-12-25T12:42:06Z",
-  "cli": "2026-12-26T02:20:38.061151744Z",
-  "daemon": "2026-12-26T02:20:40Z",
+  "cli": "2026-12-25T14:13:06Z",
+  "daemon": "2026-12-25T14:12:56Z",
   "fechamento": "2026-12-26T10:18:12Z",
   "ondas": {
     "412": {
       "dono": "D",
+      "maquina": "cedagente",
       "criada_em": "2026-12-09T22:28:56Z",
       "encerrada_em": null,
       "ciclos": [
@@ -19,6 +21,7 @@
     },
     "454": {
       "dono": "D",
+      "maquina": "cedagente",
       "criada_em": "2026-12-17T20:33:10Z",
       "encerrada_em": "2026-12-18T17:46:54Z",
       "ciclos": [
@@ -142,7 +145,7 @@
           "fim": "2026-12-18T11:50:22Z",
           "estado": "done",
           "perfil": "alta/antecipado",
-          "prs": [],
+          "prs": [1],
           "aprovadas": [1],
           "execucoes": [
             [1, "gemini-4-neon-medium", null],
@@ -417,6 +420,7 @@
     },
     "457": {
       "dono": "D",
+      "maquina": "cedagente",
       "criada_em": "2026-12-18T18:52:32Z",
       "encerrada_em": "2026-12-25T19:36:59Z",
       "ciclos": [
@@ -1204,6 +1208,7 @@
     },
     "466": {
       "dono": "D",
+      "maquina": "cedagente",
       "criada_em": "2026-12-25T12:22:03Z",
       "encerrada_em": "2026-12-26T01:58:05Z",
       "ciclos": [
@@ -1424,6 +1429,7 @@
     },
     "467": {
       "dono": "D",
+      "maquina": "cedagente",
       "criada_em": "2026-12-26T02:35:06Z",
       "encerrada_em": null,
       "ciclos": [
@@ -1434,6 +1440,7 @@
     },
     "468": {
       "dono": "D",
+      "maquina": "cedagente",
       "criada_em": "2026-12-26T02:58:15Z",
       "encerrada_em": null,
       "ciclos": [
@@ -1780,6 +1787,7 @@
     },
     "469": {
       "dono": "D",
+      "maquina": "cedagente",
       "criada_em": "2026-12-26T03:06:03Z",
       "encerrada_em": "2026-12-26T03:19:44Z",
       "ciclos": [
@@ -1813,6 +1821,7 @@
     },
     "470": {
       "dono": "D",
+      "maquina": "cedagente",
       "criada_em": "2026-12-26T03:15:28Z",
       "encerrada_em": null,
       "ciclos": [
@@ -1849,6 +1858,7 @@
     },
     "471": {
       "dono": "D",
+      "maquina": "cedagente",
       "criada_em": "2026-12-26T03:46:47Z",
       "encerrada_em": "2026-12-26T04:26:23Z",
       "ciclos": [
@@ -1858,6 +1868,7 @@
     },
     "472": {
       "dono": "D",
+      "maquina": "cedagente",
       "criada_em": "2026-12-26T04:35:11Z",
       "encerrada_em": null,
       "ciclos": [

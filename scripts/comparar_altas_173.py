@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from collections import defaultdict
@@ -29,87 +30,177 @@ def instante(s):
     return t.astimezone(UTC)
 
 
-def perfil(c):
-    # A classificação é o objeto vigente da #170, já associado ao ciclo.
+def validar_instante(valor, limite):
+    if valor is None:
+        return None
+    t = instante(valor)
+    if t > limite:
+        raise ValueError("instante posterior ao limite")
+    return t
+
+
+def perfil(c, limite):
     registro = c.get("classificacao")
     manual = c.get("perfil")
     if not registro:
         return manual
-    if registro["onda_id"] != c["onda"]:
-        raise ValueError("classificação de outra onda")
     par = registro["complexidade"] + "/" + registro["fluxo"]
     inicial = registro.get("inicial")
     if inicial and (
-        inicial["onda_id"] != c["onda"]
-        or inicial["complexidade"] != "media"
+        inicial["complexidade"] != "media"
         or inicial["fluxo"] != "roteiro"
         or par != ALTA
     ):
         raise ValueError("escalada inválida")
-    if manual and manual != par:
-        return "conflito"
-    return par
+    for versao in (registro, inicial):
+        if versao:
+            if versao["onda_id"] not in c["autorizadas"]:
+                raise ValueError("classificação de onda desconhecida")
+            limite = validar_instante(versao.get("registrado_em"), limite) or limite
+    return "conflito" if manual and manual != par else par
+
+
+def revisoes_vigentes(revisoes, fechamento):
+    versoes = {}
+    for entrada in revisoes:
+        r = entrada.copy()
+        atual = validar_instante(r["atualizada_em"], fechamento)
+        original = validar_instante(r.get("registrada_em"), atual)
+        r["atualizada_em"] = atual.isoformat(timespec="microseconds")
+        if original:
+            r["registrada_em"] = original.isoformat(timespec="microseconds")
+        chave = (
+            r["rodada"],
+            r["atualizada_em"],
+            r.get("registrada_em") or "",
+            int(r.get("id") or 0),
+        )
+        if versoes.setdefault(chave, r) != r:
+            raise ValueError("revisões conflitantes sem precedência")
+    ultimas = {k[0]: versoes[k] for k in sorted(versoes)}
+    return list(ultimas.values())
 
 
 def inventario(dados):
     dono = dados["dono"]
-    if not dono or dados["ondas"]["468"]["dono"] != dono:
-        raise ValueError("dono de referência ausente ou divergente")
+    ondas = dados["ondas"]
+    if not ondas or not dono or not dono.strip():
+        raise ValueError("inventário sem dono ou ondas")
+    for onda in ondas.values():
+        if onda.get("dono") != dono:
+            raise ValueError("onda de outro dono")
+        if onda.get("maquina") != dados.get("maquina"):
+            raise ValueError("máquina sem corte comprovado")
     fim = instante(dados["fechamento"])
-    marcos = [dados.get(k) for k in ("servidor", "cli", "daemon")]
-    corte = max(map(instante, marcos)) if all(marcos) else None
-    if corte and corte > fim:
-        raise ValueError("corte posterior ao fechamento")
+    marcos = [
+        validar_instante(dados.get(k), fim) for k in ("servidor", "cli", "daemon")
+    ]
+    corte = max(marcos) if all(marcos) else None
     vistos = set()
     linhas = []
-    for n, onda in dados["ondas"].items():
-        if onda["dono"] != dono:
-            raise ValueError("onda de outro dono")
+    for n, onda in ondas.items():
+        encerrada = validar_instante(onda.get("encerrada_em"), fim)
+        validar_instante(onda.get("criada_em"), encerrada or fim)
         for item in onda["ciclos"]:
-            c = dict(item, onda=int(n))
+            c = dict(
+                item,
+                onda=int(n),
+                autorizadas=set(map(int, ondas)),
+                corte=corte,
+                fechamento=fim,
+            )
+            m = re.fullmatch(
+                r"([a-z0-9][a-z0-9_.-]*)\s*[/#]\s*(?:tg-)?([0-9]+)",
+                c["us"].strip().lower(),
+            )
+            if (
+                not m
+                or int(m[2]) <= 0
+                or type(c["ciclo"]) is not int
+                or c["ciclo"] <= 0
+            ):
+                raise ValueError("identidade de ciclo inválida")
+            c["us"] = f"{m[1]}/{int(m[2])}"
             chave = c["us"], c["ciclo"]
             if chave in vistos:
                 raise ValueError("ciclo repetido ou transferência não conciliada")
             vistos.add(chave)
-            c["perfil"] = perfil(c)
-            inicios = [c["inicio"], c.get("planejamento", {}).get("inicio")]
-            inicio = min((instante(t) for t in inicios if t), default=None)
-            final = instante(c["fim"]) if c["fim"] else None
-            if (inicio and inicio > fim) or (
-                final and (final > fim or (inicio and inicio > final))
-            ):
-                raise ValueError("ciclo fora do período")
-            if c.get("planejamento", {}).get("fim") and instante(
-                c["planejamento"]["fim"]
-            ) > (final or fim):
-                raise ValueError("planejamento fora do período")
-            versoes = {}
-            for r in c.get("revisoes", []):
-                k = (
-                    r["rodada"],
-                    r["atualizada_em"],
-                    r.get("registrada_em"),
-                    r.get("id"),
-                )
-                if versoes.setdefault(k, r) != r:
-                    raise ValueError("revisões conflitantes sem precedência")
-                if instante(r["atualizada_em"]) > fim:
-                    raise ValueError("revisão posterior ao fechamento")
-            projeto, ref = c["us"].rsplit("/", 1)
+            if not set(c.get("aprovadas", [])).issubset(c.get("prs", [])):
+                raise ValueError("aprovação de PR ausente do inventário")
+            limite = validar_instante(c["fim"], fim) or fim
+            inicio = validar_instante(c["inicio"], limite)
+            plan = c.get("planejamento", {})
+            fim_plan = validar_instante(plan.get("fim"), limite)
+            ini_plan = validar_instante(plan.get("inicio"), fim_plan or limite)
+            if fim_plan and not ini_plan:
+                raise ValueError("planejamento sem início")
+            impl = validar_instante(c.get("inicio_implementacao"), limite)
+            c["perfil"] = perfil(c, impl or inicio or limite)
+            for intervalos in c.get("intervalos", {}).values():
+                for par in intervalos:
+                    validar_instante(par["inicio"], validar_instante(par["fim"], fim))
+            c["revisoes"] = revisoes_vigentes(c.get("revisoes", []), fim)
+            primeiro = min(filter(None, [inicio, ini_plan, impl]), default=None)
             c["ordem"] = (
-                inicio or datetime.max.replace(tzinfo=UTC),
+                primeiro or datetime.max.replace(tzinfo=UTC),
                 int(n),
-                projeto,
-                int(ref),
+                m[1],
+                int(m[2]),
                 c["ciclo"],
             )
-            c["primeiro"] = inicio
+            c["primeiro"] = primeiro
             linhas.append(c)
     return corte, sorted(linhas, key=lambda c: c["ordem"])
 
 
+def intervalos_marcos(t, fechamento):
+    """Usar apenas pares unívocos com origem comprovada, sem estimativas."""
+    grupos = defaultdict(lambda: defaultdict(list))
+    for m in t.get("marcos") or []:
+        chave = m["papel"], m["rodada"], m["referencia"]
+        grupos[chave][m["tipo"]].append(m)
+    resultado = defaultdict(list)
+    for (papel, rodada, _), grupo in grupos.items():
+        if not papel or rodada < 1:
+            continue
+        for fase, inicio, fim in (
+            ("revisao", "revisao_inicio", "revisao_fim"),
+            (
+                {"implementacao": "execucao", "planejamento": "planejamento"}.get(
+                    papel
+                ),
+                "despacho",
+                "relatorio_disponivel",
+            ),
+        ):
+            if not fase or len(grupo[inicio]) != 1 or len(grupo[fim]) != 1:
+                continue
+            a, b = grupo[inicio][0], grupo[fim][0]
+            if not all(m.get("origem_em") and m.get("observado_em") for m in (a, b)):
+                continue
+            for m in (a, b):
+                validar_instante(
+                    m["origem_em"], validar_instante(m["observado_em"], fechamento)
+                )
+            validar_instante(a["origem_em"], instante(b["origem_em"]))
+            resultado[fase].append({"inicio": a["origem_em"], "fim": b["origem_em"]})
+    return resultado
+
+
 def complemento(c):
     extra = {"intervalos": dict(c.get("intervalos", {}))}
+    if c.get("perfil") and c["perfil"] != "conflito":
+        extra["complexidade"], extra["fluxo"] = c["perfil"].split("/")
+    ex, rev = papeis(c)
+    extra["papeis"] = {"executor": ex, "revisor": rev, **c.get("papeis", {})}
+    for campo in (
+        "defeitos_pos_aprovacao",
+        "pos_aprovacao_verificada",
+        "regressoes_extra",
+        "recorrencia_verificada",
+    ):
+        if campo in c:
+            extra[campo] = c[campo]
     if c.get("planejamento"):
         extra["analise_antecipada"] = c["planejamento"]
     if c["primeiro"] and c["fim"]:
@@ -119,17 +210,40 @@ def complemento(c):
     # A #171 já une os pares por tentativa. Não somar os agregados legados
     # nem transformar mtime ou espera sem causa em tempo comprovado.
     tempos = c.get("metrica", {}).get("tempos_por_onda") or []
-    if tempos:
-        if len(tempos) != 1 or tempos[0]["onda_id"] != c["onda"]:
-            raise ValueError("marcos de outra onda ou ambíguos")
+    fases = defaultdict(dict)
+    pares = defaultdict(dict)
+    for t in tempos:
+        onda = t["onda_id"]
+        if onda not in c["autorizadas"]:
+            raise ValueError("marcos de onda desconhecida")
+        intervalos = intervalos_marcos(t, c["fechamento"])
         for fase in ("planejamento", "execucao", "revisao"):
-            medida = tempos[0].get(fase, {})
-            if medida.get("pares") and medida.get("segundos") is not None:
-                extra.setdefault("tempos_s", {})[fase] = medida["segundos"]
+            medida = t.get(fase, {})
+            valor = medida.get("segundos")
+            if medida.get("pares") and valor is not None:
+                if len(intervalos[fase]) == medida["pares"]:
+                    pares[fase][onda] = intervalos[fase]
+                if fases[fase].setdefault(onda, valor) != valor:
+                    raise ValueError("medidas conflitantes")
+    # Agregados sem extremos não admitem união exata. Conservar por onda
+    # e dar precedência aos intervalos datados, unidos pela #155.
+    c["marcos_por_fase"] = dict(fases)
+    for fase, valores in fases.items():
+        if pares[fase].keys() == valores.keys():
+            extra["intervalos"][fase] = [
+                *extra["intervalos"].get(fase, []),
+                *(iv for n in sorted(valores) for iv in pares[fase][n]),
+            ]
+        if (
+            len(valores) == 1
+            and not extra["intervalos"].get(fase)
+            and not (fase == "planejamento" and c.get("planejamento", {}).get("fim"))
+        ):
+            extra.setdefault("tempos_s", {})[fase] = next(iter(valores.values()))
     return extra
 
 
-def medir(linhas, medidor):
+def executar_medidor(linhas, medidor):
     met = {"revisoes": [], "ciclos": []}
     rec = {"achados": [], "prs_aprovadas": []}
     extras = []
@@ -171,10 +285,30 @@ def medir(linhas, medidor):
         subprocess.run(
             cmd + ["--saida-json", str(saida)], check=True, stdout=subprocess.DEVNULL
         )
-        resultados = json.loads(saida.read_text(encoding="utf-8"))["ciclos"]
-    indice = {(r["us"], r["ciclo"]): r for r in resultados}
+        return json.loads(saida.read_text(encoding="utf-8"))
+
+
+def medir(linhas, medidor):
+    if not linhas:
+        return
+    resultado = executar_medidor(linhas, medidor)
+    indice = {(r["us"], r["ciclo"]): r for r in resultado["ciclos"]}
     for c in linhas:
         c["medicao"] = indice[c["us"], c["ciclo"]]
+    corte = linhas[0]["corte"]
+    selecionar(linhas, corte)
+    # Não misturar a coorte com Altas antecipadas históricas ou excedentes.
+    amostra = [c for c in linhas if c["situacao"] == "selecionada"]
+    base = [
+        c
+        for c in linhas
+        if c["situacao"] == "até o corte"
+        and c["perfil"] in ("alta/direto", "alta/roteiro")
+    ]
+    if amostra:
+        avaliacao = executar_medidor(amostra + base, medidor)["avaliacao_hipotese"]
+        for c in amostra:
+            c["avaliacao"] = avaliacao
 
 
 def motivo(c, corte):
@@ -188,7 +322,9 @@ def motivo(c, corte):
         return "classificação pendente"
     if c["perfil"] != ALTA:
         return "fora do perfil"
-    if c.get("baixa_administrativa") or c["estado"] != "done" or not c["fim"]:
+    if c.get("baixa_administrativa") or c["estado"] == "cancelada":
+        return "baixa ou cancelamento"
+    if c["estado"] != "done" or not c["fim"]:
         return "sem conclusão"
     r = c["medicao"]
     if not r["rodadas_codigo"] or not r["aprovada_final"]:
@@ -200,14 +336,10 @@ def motivo(c, corte):
     ):
         return "aprovação incompleta"
     m = c.get("metrica", {})
-    if (
-        m.get("ciclo_completo") is not True
-        or not r["ciclo_completo"]
-        or any(
-            m.get(k + "_em_aberto") != 0 for k in ("despachos", "revisoes", "bloqueios")
-        )
+    if any(
+        m.get(k + "_em_aberto") != 0 for k in ("despachos", "revisoes", "bloqueios")
     ):
-        return "telemetria incompleta"
+        return "trabalho aberto ou sem confirmação"
     return None
 
 
@@ -228,38 +360,65 @@ def selecionar(linhas, corte):
 
 
 def papeis(c):
+    # Mesma definição de retry puro de eh_retry_ci_puro na #155.
+    def retry(r):
+        a = r.get("achados")
+        return (
+            r.get("resultado") == "devolvida"
+            and r.get("causa_retorno") == "ci"
+            and isinstance(a, dict)
+            and not any(a.get(k, 0) for k in ("bloqueante", "serio", "menor"))
+        )
+
+    retries = {r["rodada"] for r in c.get("revisoes", []) if retry(r)}
+
     def grupo(pares):
         return " + ".join(sorted({f"{m or '?'}/{e or '?'}" for m, e in pares})) or "?"
 
     return (
-        grupo((m, e) for _, m, e in c.get("execucoes", [])),
-        grupo((r.get("modelo"), r.get("esforco")) for r in c.get("revisoes", [])),
+        grupo(
+            (m, e) for rodada, m, e in c.get("execucoes", []) if rodada not in retries
+        ),
+        grupo(
+            (r.get("modelo"), r.get("esforco"))
+            for r in c.get("revisoes", [])
+            if r["rodada"] not in retries
+        ),
     )
+
+
+def por_us(itens):
+    totais = defaultdict(int)
+    for i in itens:
+        totais[i["us"]] += i["rodadas_codigo"]
+    return list(totais.values())
 
 
 def resumo(linhas):
     grupos = {
-        "454 Altas (ciclos)": [
-            c for c in linhas if c["onda"] == 454 and c["perfil"] == ALTA
-        ],
+        "454 Altas": [c for c in linhas if c["onda"] == 454 and c["perfil"] == ALTA],
         "457 referência": [
             c for c in linhas if c["onda"] == 457 and c.get("referencia")
         ],
-        "468 Altas com done": [
+        "Altas pós-corte aprovadas": [
             c
             for c in linhas
-            if c["onda"] == 468 and c["perfil"] == ALTA and c["estado"] == "done"
+            if c["situacao"] in ("selecionada", "excedente", "US já contada")
         ],
-        "Amostra provisória": [c for c in linhas if c["situacao"] == "selecionada"],
+        "Amostra": [c for c in linhas if c["situacao"] == "selecionada"],
     }
-    yield "|Recorte|US/ciclos medidos|R por início|Mediana R|Devoluções|Classes/regressões observadas|Medianas em segundos (n)|"
-    yield "|---|---|---|---|---|---|---|"
+    yield "|Recorte|US/ciclos medidos|R por US|Mediana R por US|Devoluções|Classes/regressões observadas|Cobertura C/P/A|Medianas em segundos (n)|"
+    yield "|---|---|---|---|---|---|---|---|"
     for nome, grupo in grupos.items():
         itens = [c["medicao"] for c in grupo if c["medicao"]["rodadas_codigo"]]
         if not itens:
-            yield f"|{nome}|0/0|?|?|?|?|?|"
+            yield f"|{nome}|0/0|?|?|?|?|0/0/0|?|"
             continue
-        rodadas = [i["rodadas_codigo"] for i in itens]
+        rodadas = por_us(itens)
+        cobertura = "/".join(
+            str(sum(i["cobertura_recorrencia_status"] == k for i in itens))
+            for k in ("completa", "parcial", "ausente")
+        )
 
         def total(k, itens=itens):
             valores = [i[k] for i in itens if i[k] is not None]
@@ -275,18 +434,60 @@ def resumo(linhas):
             tempos.append(f"{median(valores):g} ({len(valores)})" if valores else "?")
         yield (
             f"|{nome}|{len({i['us'] for i in itens})}/{len(itens)}|{', '.join(map(str, rodadas))}|"
-            f"{median(rodadas):g}|{total('devolucoes_codigo')}|{total('classes_recorrentes')}/{total('regressoes')}|{' / '.join(tempos)}|"
+            f"{median(rodadas):g}|{total('devolucoes_codigo')}|{total('classes_recorrentes')}/{total('regressoes')}|{cobertura}|{' / '.join(tempos)}|"
         )
 
 
+def parecer(linhas, corte):
+    selecionadas = [c for c in linhas if c["situacao"] == "selecionada"]
+    n = len(selecionadas)
+    pendentes = [
+        f"{c['us']} c{c['ciclo']}"
+        for c in linhas
+        if (n < 5 or c["ordem"] < selecionadas[-1]["ordem"])
+        and c["situacao"]
+        in (
+            "classificação pendente",
+            "sem conclusão",
+            "sem revisão aprovada",
+            "aprovação incompleta",
+            "trabalho aberto ou sem confirmação",
+        )
+    ]
+    situacao = "provisória" if pendentes else ("parcial" if n < 5 else "definida")
+    yield f"Corte UTC {corte.isoformat() if corte else '?'} · {n if corte else '?'}/5 · lista {situacao}"
+    if pendentes:
+        yield ""
+        yield (
+            "Casos anteriores que podem alterar a seleção — "
+            + ", ".join(pendentes)
+            + "."
+        )
+    yield ""
+    if not selecionadas:
+        yield "Hipótese #155 em aberto. Nenhuma US selecionada."
+        return
+    a = selecionadas[0]["avaliacao"]
+    alvo = a["us_elegiveis_hipotese_antecipado_alta"]
+    base = a["us_elegiveis_base_alta"]
+    estado = a["status"]
+    if pendentes or alvo < n or not base or base < a["amostra_base_alta"]:
+        estado = "inconclusiva (estudo em aberto)"
+    yield (
+        f"Hipótese #155 — {estado}. Pós-aprovação verificada em {alvo}/{n} US da amostra "
+        f"e {base}/{a['amostra_base_alta']} da base alta direta ou roteiro. "
+        f"Mediana observada de {a['mediana_rodadas_antecipado_alta']:g} rodadas frente à meta de até 4."
+    )
+
+
 def tabela(linhas, corte):
-    n = selecionar(linhas, corte)
-    yield f"Corte UTC {corte.isoformat() if corte else '?'} · {n if corte else '?'}/5 · estudo em aberto"
+    selecionar(linhas, corte)
+    yield from parecer(linhas, corte)
     yield ""
     yield from resumo(linhas)
     yield ""
-    yield "|Onda|US/ciclo|Início UTC|Perfil|Situação|R/D|Classes/regressões|Cobertura|Segundos D/P/E/R/CI/H/C|Executor|Revisor|"
-    yield "|---|---|---|---|---|---|---|---|---|---|---|"
+    yield "|Onda|US/ciclo|Início UTC|Perfil|Situação|R/D|Classes/regressões|Cobertura|Segundos D/P/E/R/CI/H/C|Decorrido parcial (s)|Defeitos pós-aprovação|Executor|Revisor|"
+    yield "|---|---|---|---|---|---|---|---|---|---|---|---|---|"
     grupos = defaultdict(list)
 
     def fmt(v):
@@ -299,14 +500,15 @@ def tabela(linhas, corte):
         ex, rev = papeis(c)
         rd = (
             f"{r['rodadas_codigo']}/{r['devolucoes_codigo']}"
-            if c.get("revisoes")
+            if r["rodadas_codigo"]
             else "?"
         )
         yield (
             f"|{c['onda']}|{c['us']} c{c['ciclo']}|{inicio}|{c['perfil'] or '?'}|{c['situacao']}|{rd}|"
-            f"{fmt(r['classes_recorrentes'])}/{fmt(r['regressoes'])}|{r['cobertura_recorrencia_status']}|{tempos}|{ex}|{rev}|"
+            f"{fmt(r['classes_recorrentes'])}/{fmt(r['regressoes'])}|{r['cobertura_recorrencia_status']}|{tempos}|"
+            f"{fmt(r['tempos_s']['tempo_decorrido_parcial_complemento_s'])}|{fmt(r['defeitos_pos_aprovacao'])}|{ex}|{rev}|"
         )
-        if c.get("revisoes"):
+        if r["rodadas_codigo"]:
             grupos[
                 (
                     c["onda"],
@@ -316,13 +518,18 @@ def tabela(linhas, corte):
                 )
             ].append(r)
     yield ""
-    yield "|Onda|Perfil|Executor|Revisor|Ciclos|Mediana R|Devoluções|"
+    for c in linhas:
+        for fase, valores in c.get("marcos_por_fase", {}).items():
+            detalhe = ", ".join(f"onda {n} = {v} s" for n, v in sorted(valores.items()))
+            yield f"Marcos #171 de {c['us']} c{c['ciclo']} em {fase} — {detalhe}."
+            yield ""
+    yield "|Onda|Perfil|Executor|Revisor|Ciclos|Mediana R por US|Devoluções|"
     yield "|---|---|---|---|---|---|---|"
     for chave, itens in sorted(grupos.items()):
         yield (
             "|"
             + "|".join(map(str, chave))
-            + f"|{len(itens)}|{median(i['rodadas_codigo'] for i in itens):g}|"
+            + f"|{len(itens)}|{median(por_us(itens)):g}|"
             f"{sum(i['devolucoes_codigo'] for i in itens)}|"
         )
 
