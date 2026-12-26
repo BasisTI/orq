@@ -1,6 +1,7 @@
 package central
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"regexp"
@@ -60,7 +61,16 @@ type CampoClassificacao struct {
 	Valor    *Classificacao
 }
 
-func (c CampoClassificacao) MarshalJSON() ([]byte, error) { return json.Marshal(c.Valor) }
+func (c CampoClassificacao) MarshalJSON() ([]byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(c.Valor); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
+}
+
 func (c *CampoClassificacao) UnmarshalJSON(b []byte) error {
 	c.Presente = true
 	return json.Unmarshal(b, &c.Valor)
@@ -117,11 +127,11 @@ func (s *Store) RegistrarClassificacao(ctx context.Context, coord *Coordenador, 
 		if !aberta || a.ondaID != p.OndaID || ciclo != p.Ciclo {
 			return conflito("classificacao_obsoleta", "onda encerrada ou alvo desatualizado", "consulte o contexto atual")
 		}
-		hist, err := lerClassificacoes(ctx, tx, &a.US, " AND c.ciclo = ?", p.Ciclo)
+		hist, err := lerClassificacoes(ctx, tx, " AND c.projeto=? AND c.ref=? AND c.ciclo=? AND c.dono_id=?", a.Projeto, a.Ref, p.Ciclo, a.dono)
 		if err != nil {
 			return err
 		}
-		atual := hist[chaveCicloMetrica{a.Projeto, a.Ref, ciclo}]
+		atual := hist[chaveClassificacao{chaveCicloMetrica{a.Projeto, a.Ref, ciclo}, a.dono}]
 		out = ClassificacaoCiclo{a.Projeto, a.Ref, ciclo, atual}
 		var versao int
 		if atual != nil {
@@ -141,7 +151,7 @@ func (s *Store) RegistrarClassificacao(ctx context.Context, coord *Coordenador, 
  SELECT onda_id,projeto,ref,ciclo FROM despacho_execucao WHERE papel='implementacao' AND estado <> 'cancelado'
  UNION ALL SELECT onda_id,projeto,ref,ciclo FROM despacho_controle WHERE papel='implementacao' AND conferido
  UNION ALL SELECT onda_id,projeto,ref,ciclo FROM telemetria_evento
- WHERE papel='implementacao' AND tipo IN ('despacho','fim_testes','relatorio_disponivel')
+ WHERE (papel IS NULL OR papel='implementacao') AND tipo IN ('despacho','fim_testes','relatorio_disponivel')
  UNION ALL SELECT onda_id,projeto,ref,ciclo FROM revisao_rodada
  ) d JOIN onda o ON o.id=d.onda_id WHERE d.projeto=? AND d.ref=? AND d.ciclo=? AND COALESCE(o.dono_id,'')=?
  )`, a.Projeto, a.Ref, ciclo, a.dono).Scan(&iniciou); err != nil {
@@ -170,28 +180,31 @@ func (s *Store) RegistrarClassificacao(ctx context.Context, coord *Coordenador, 
 	return out, nil
 }
 
-// A origem precisa continuar visível e ter o mesmo dono da onda atual.
-// O filtro adicional é SQL interno, sempre com valores parametrizados.
-func lerClassificacoes(ctx context.Context, tx *tx, us *refs.US, filtro string, args ...any) (map[chaveCicloMetrica]*Classificacao, error) {
-	if us != nil {
-		filtro += " AND c.projeto=? AND c.ref=?"
-		args = append(args, us.Projeto, us.Ref)
-	}
+// Uma US pode passar por donos distintos sem avançar de ciclo. A versão
+// inicial e a vigente pertencem sempre ao mesmo histórico.
+type chaveClassificacao struct {
+	chaveCicloMetrica
+	dono string
+}
+
+// Tanto a US atual quanto a origem precisam ser visíveis. Somente a consulta
+// do contexto e a escrita restringem a classificação ao dono atual.
+func lerClassificacoes(ctx context.Context, tx *tx, filtro string, args ...any) (map[chaveClassificacao]*Classificacao, error) {
 	atual, aa := condicaoDono(ctx, "o.dono_id")
 	origem, ao := condicaoDono(ctx, "orig.dono_id")
-	rows, err := tx.QueryContext(ctx, `SELECT c.projeto,c.ref,c.ciclo,c.onda_id,c.versao,c.complexidade,c.fluxo,c.justificativa,c.origem,c.registrado_em
+	rows, err := tx.QueryContext(ctx, `SELECT c.projeto,c.ref,c.ciclo,c.dono_id,c.onda_id,c.versao,c.complexidade,c.fluxo,c.justificativa,c.origem,c.registrado_em
  FROM us_classificacao c JOIN us u ON u.projeto=c.projeto AND u.ref=c.ref
  JOIN onda o ON o.id=u.onda_id JOIN onda orig ON orig.id=c.onda_id
- WHERE c.dono_id=COALESCE(o.dono_id,'') AND c.dono_id=COALESCE(orig.dono_id,'')`+filtro+atual+origem+` ORDER BY c.versao`, append(append(args, aa...), ao...)...)
+ WHERE c.dono_id=COALESCE(orig.dono_id,'')`+filtro+atual+origem+` ORDER BY c.versao`, append(append(args, aa...), ao...)...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	m := make(map[chaveCicloMetrica]*Classificacao)
+	m := make(map[chaveClassificacao]*Classificacao)
 	for rows.Next() {
-		var k chaveCicloMetrica
+		var k chaveClassificacao
 		var r RegistroClassificacao
-		if err := rows.Scan(&k.projeto, &k.ref, &k.ciclo, &r.OndaID, &r.Versao, &r.Complexidade, &r.Fluxo, &r.Justificativa, &r.Origem, &r.RegistradoEm); err != nil {
+		if err := rows.Scan(&k.projeto, &k.ref, &k.ciclo, &k.dono, &r.OndaID, &r.Versao, &r.Complexidade, &r.Fluxo, &r.Justificativa, &r.Origem, &r.RegistradoEm); err != nil {
 			return nil, err
 		}
 		c := &Classificacao{RegistroClassificacao: r}
@@ -204,12 +217,13 @@ func lerClassificacoes(ctx context.Context, tx *tx, us *refs.US, filtro string, 
 }
 
 type classificacoesMetricas struct {
-	registros    map[chaveCicloMetrica]*Classificacao
-	selecionadas map[chaveCicloMetrica]bool
+	registros    map[chaveClassificacao]*Classificacao
+	selecionadas map[chaveClassificacao]bool
+	fatos        map[int64]map[chaveCicloMetrica]bool
 }
 
 func lerClassificacoesMetricas(ctx context.Context, tx *tx, f FiltroMetricas, alvo *usAlvo, de, ate string) (classificacoesMetricas, error) {
-	m := classificacoesMetricas{selecionadas: make(map[chaveCicloMetrica]bool)}
+	m := classificacoesMetricas{selecionadas: make(map[chaveClassificacao]bool), fatos: make(map[int64]map[chaveCicloMetrica]bool)}
 	var filtro string
 	var args []any
 	if f.Projeto != "" {
@@ -221,7 +235,7 @@ func lerClassificacoesMetricas(ctx context.Context, tx *tx, f FiltroMetricas, al
 		args = append(args, alvo.Projeto, alvo.Ref)
 	}
 	// Um fato selecionado pode referenciar uma classificação anterior ao período.
-	registros, err := lerClassificacoes(ctx, tx, nil, filtro, args...)
+	registros, err := lerClassificacoes(ctx, tx, filtro, args...)
 	if err != nil {
 		return m, err
 	}
@@ -229,8 +243,13 @@ func lerClassificacoesMetricas(ctx context.Context, tx *tx, f FiltroMetricas, al
 	if f.Modelo != "" || f.Familia != "" {
 		return m, nil
 	}
+	// Onda e período precisam coincidir na mesma versão. O relatório
+	// sempre exibe a vigente, mesmo se o filtro encontrou a inicial.
+	casa := func(r RegistroClassificacao) bool {
+		return (f.OndaID == 0 || r.OndaID == f.OndaID) && (de == "" || r.RegistradoEm >= de) && (ate == "" || r.RegistradoEm <= ate)
+	}
 	for k, c := range registros {
-		if (f.OndaID == 0 || c.OndaID == f.OndaID) && (de == "" || c.RegistradoEm >= de) && (ate == "" || c.RegistradoEm <= ate) {
+		if casa(c.RegistroClassificacao) || c.Inicial != nil && casa(*c.Inicial) {
 			m.selecionadas[k] = true
 		}
 	}
@@ -242,14 +261,14 @@ func lerClassificacoesMetricas(ctx context.Context, tx *tx, f FiltroMetricas, al
 		args = append(args, f.OndaID)
 	}
 	dono, extra := condicaoDono(ctx, "o.dono_id")
-	rows, err := tx.QueryContext(ctx, "SELECT u.projeto,u.ref,u.ciclo FROM us u JOIN onda o ON o.id=u.onda_id WHERE TRUE"+filtro+dono, append(args, extra...)...)
+	rows, err := tx.QueryContext(ctx, "SELECT u.projeto,u.ref,u.ciclo,COALESCE(o.dono_id,'') FROM us u JOIN onda o ON o.id=u.onda_id WHERE TRUE"+filtro+dono, append(args, extra...)...)
 	if err != nil {
 		return m, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var k chaveCicloMetrica
-		if err := rows.Scan(&k.projeto, &k.ref, &k.ciclo); err != nil {
+		var k chaveClassificacao
+		if err := rows.Scan(&k.projeto, &k.ref, &k.ciclo, &k.dono); err != nil {
 			return m, err
 		}
 		m.selecionadas[k] = true
@@ -257,14 +276,58 @@ func lerClassificacoesMetricas(ctx context.Context, tx *tx, f FiltroMetricas, al
 	return m, rows.Err()
 }
 
-func (m classificacoesMetricas) listar(ciclos []MetricaCiclo) []ClassificacaoCiclo {
-	// calcularMetricasCiclos já inclui todas as revisões de USRodadas.
-	for _, c := range ciclos {
-		m.selecionadas[chaveCicloMetrica{c.Projeto, c.Ref, c.Ciclo}] = true
+// Capturar a onda antes de agregar os tempos por ciclo. Um mesmo ciclo
+// pode ter fatos de várias ondas, sem que isso multiplique os intervalos.
+func (m classificacoesMetricas) fato(onda int64, projeto string, ref, ciclo int) {
+	if m.fatos == nil { // API anterior à classificação
+		return
 	}
+	if m.fatos[onda] == nil {
+		m.fatos[onda] = make(map[chaveCicloMetrica]bool)
+	}
+	m.fatos[onda][chaveCicloMetrica{projeto, ref, ciclo}] = true
+}
+
+func (m classificacoesMetricas) incluirFatos(ctx context.Context, tx *tx) error {
+	if len(m.fatos) == 0 {
+		return nil
+	}
+	ids := make([]int64, 0, len(m.fatos))
+	for id := range m.fatos {
+		ids = append(ids, id)
+	}
+	filtro, args := condicaoDono(ctx, "dono_id")
+	rows, err := tx.QueryContext(ctx, "SELECT id, COALESCE(dono_id,'') FROM onda WHERE id=ANY(?::bigint[])"+filtro, append([]any{ids}, args...)...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var dono string
+		if err := rows.Scan(&id, &dono); err != nil {
+			return err
+		}
+		for k := range m.fatos[id] {
+			m.selecionadas[chaveClassificacao{k, dono}] = true
+		}
+	}
+	return rows.Err()
+}
+
+func (m classificacoesMetricas) listar(ciclos []MetricaCiclo) []ClassificacaoCiclo {
 	out := make([]ClassificacaoCiclo, 0, len(m.selecionadas))
+	representados := make(map[chaveCicloMetrica]bool)
 	for k := range m.selecionadas {
+		representados[k.chaveCicloMetrica] = true
 		out = append(out, ClassificacaoCiclo{k.projeto, k.ref, k.ciclo, m.registros[k]})
+	}
+	// O relatório legado pode trazer um ciclo sem origem visível. Manter
+	// a ausência explícita, sem recorrer à classificação do dono atual.
+	for _, c := range ciclos {
+		if !representados[chaveCicloMetrica{c.Projeto, c.Ref, c.Ciclo}] {
+			out = append(out, ClassificacaoCiclo{c.Projeto, c.Ref, c.Ciclo, nil})
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		a, b := out[i], out[j]
@@ -274,7 +337,13 @@ func (m classificacoesMetricas) listar(ciclos []MetricaCiclo) []ClassificacaoCic
 		if a.Ref != b.Ref {
 			return a.Ref < b.Ref
 		}
-		return a.Ciclo < b.Ciclo
+		if a.Ciclo != b.Ciclo {
+			return a.Ciclo < b.Ciclo
+		}
+		if a.Classificacao == nil {
+			return b.Classificacao != nil
+		}
+		return b.Classificacao != nil && a.Classificacao.OndaID < b.Classificacao.OndaID
 	})
 	return out
 }

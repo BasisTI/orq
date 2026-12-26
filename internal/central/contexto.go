@@ -663,7 +663,7 @@ func (s *Store) ConsultarContexto(ctx context.Context, coord *Coordenador, f Fil
 		}
 
 		if incluiClassificacao(ctx) {
-			hist, err := lerClassificacoes(ctx, tx, nil, " AND o.id=? AND c.ciclo=u.ciclo", o.ID)
+			hist, err := lerClassificacoes(ctx, tx, " AND o.id=? AND c.ciclo=u.ciclo AND c.dono_id=COALESCE(o.dono_id,'')", o.ID)
 			if err != nil {
 				return err
 			}

@@ -97,8 +97,14 @@ func TestClassificacaoContrato(t *testing.T) {
 		if !strings.Contains(string(raw), `"classificacao":`) || (y.US[0].Classificacao.Valor == nil) != (i == 0) {
 			t.Fatal(string(raw))
 		}
+		if i == 1 {
+			resp, b := chamarComCabecalhos(t, url, api.RotaRPC+"ConsultarContexto", api.Versao, "", "", "", map[string]any{"args": []any{nil, f}})
+			if resp.StatusCode != 200 || !strings.Contains(string(b), "media->alta & <risco>") {
+				t.Fatal("justificativa escapada na resposta HTTP")
+			}
+		}
 		if i == 0 {
-			_, err = c.RegistrarClassificacao(ctx, nil, u, central.PedidoClassificacao{OndaID: o.ID, Ciclo: 1, DadosClassificacao: central.DadosClassificacao{Complexidade: "simples", Fluxo: "direto", Origem: "manual", Justificativa: "local"}})
+			_, err = c.RegistrarClassificacao(ctx, nil, u, central.PedidoClassificacao{OndaID: o.ID, Ciclo: 1, DadosClassificacao: central.DadosClassificacao{Complexidade: "simples", Fluxo: "direto", Origem: "manual", Justificativa: "media->alta & <risco>"}})
 			if err != nil {
 				t.Fatal(err)
 			}
