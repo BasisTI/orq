@@ -44,9 +44,11 @@ func TestR6_B4_ReceptorFecharAguardaEntregaEmVoo(t *testing.T) {
 		err  error
 	}
 	cliCh := make(chan resCliente, 1)
+	initID := sondarInitIDTeste(t, ctx, dir, inst, "tent-r6")
 	go func() {
 		resp, err := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, runtime.RequisicaoReceptor{
 			InstanciaReceptorID: inst,
+			IdInicializacao:     initID,
 			TentativaID:         "tent-r6",
 			CoreID:              "c-r6",
 			PaneID:              "t1",

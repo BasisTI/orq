@@ -360,6 +360,18 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if efeito == efeitoStatusNoOp {
 			return nil
 		}
+		// US #180 R6: quando a atualização está vinculada a uma reserva produtora de despacho já
+		// enviado/concluído/superado (sem revisão nem --forcar), valida atomicamente na transação
+		// SQL se a reserva segue ativa na mesma geração e se a US não avançou além do despacho.
+		if m.ReservaID != nil && *m.ReservaID > 0 && m.Geracao != nil && *m.Geracao > 0 && !temRevisao && !m.Forcar {
+			pular, errGuarda := s.devePularStatusDespachoTx(ctx, tx, alvo, atual, m)
+			if errGuarda != nil {
+				return errGuarda
+			}
+			if pular {
+				return nil
+			}
+		}
 		if atual.Status == "done" && m.Status != "done" && !m.Forcar {
 			return conflito("transicao_invalida", fmt.Sprintf("%s está em done; voltar para %s exige --forcar", alvo.Chave(), m.Status), "repita com --forcar se a US precisa mesmo reabrir")
 		}
@@ -680,4 +692,99 @@ func (s *Store) DefinirEspera(ctx context.Context, coord *Coordenador, ref refs.
 	}
 	u, err := s.verUS(ctx, alvo.US)
 	return u, alterada, err
+}
+
+func rankStatusUS(st string) int {
+	switch strings.ToLower(strings.TrimSpace(st)) {
+	case "wait":
+		return 0
+	case "plan":
+		return 1
+	case "exec":
+		return 2
+	case "rev":
+		return 3
+	case "done":
+		return 4
+	default:
+		return -1
+	}
+}
+
+// USJaAvancouParaDespacho indica se o estado atual da US já está além da etapa representada
+// pelo despacho (ou sob outro pane/tentativa na mesma etapa), impedindo regressão.
+func USJaAvancouParaDespacho(atual US, despCiclo, despRodada int, statusAlvo, paneAlvo string) (bool, string) {
+	if atual.Status == "done" {
+		return true, "us_done"
+	}
+	if despCiclo > 0 && atual.Ciclo != despCiclo {
+		return true, "ciclo_divergente"
+	}
+	if atual.Rodada != nil {
+		if *atual.Rodada > despRodada {
+			return true, "rodada_posterior"
+		}
+		if *atual.Rodada == despRodada {
+			rAtual := rankStatusUS(atual.Status)
+			rAlvo := rankStatusUS(statusAlvo)
+			if rAtual > rAlvo {
+				return true, "status_posterior"
+			}
+			if rAtual == rAlvo && atual.PaneID != nil && strings.TrimSpace(*atual.PaneID) != "" &&
+				strings.TrimSpace(paneAlvo) != "" && strings.TrimSpace(*atual.PaneID) != strings.TrimSpace(paneAlvo) {
+				return true, "outro_pane_ativo"
+			}
+		}
+	}
+	return false, ""
+}
+
+// devePularStatusDespachoTx valida atomicamente dentro da transação de escrita de AtualizarStatus
+// se a mudança vinculada a uma reserva produtora de despacho já enviado/concluído/superado
+// deve ser ignorada (no-op) para evitar regressão por corrida ou repetição tardia (US #180 R6).
+func (s *Store) devePularStatusDespachoTx(ctx context.Context, tx *tx, alvo usAlvo, atual US, m MudancaStatus) (bool, error) {
+	var despCiclo, despRodada int
+	var despEstado string
+	var superadoPorID *int64
+	var despPane *string
+	err := tx.QueryRowContext(ctx, `
+		SELECT ciclo, rodada, estado, superado_por_id, pane_id
+		FROM despacho_execucao
+		WHERE projeto = ? AND ref = ? AND reserva_id = ? AND reserva_geracao = ?
+		ORDER BY id DESC LIMIT 1`,
+		alvo.Projeto, alvo.Ref, *m.ReservaID, *m.Geracao).
+		Scan(&despCiclo, &despRodada, &despEstado, &superadoPorID, &despPane)
+	if err != nil {
+		if semLinha(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	// Escopo estrito: só aplica guarda anti-regressão a despachos já enviados, concluídos ou superados.
+	if despEstado != DespachoEnviado && despEstado != DespachoConcluido && superadoPorID == nil {
+		return false, nil
+	}
+	if despEstado != DespachoEnviado || superadoPorID != nil {
+		return true, nil
+	}
+	var resEstado, resVenceEm string
+	var resGeracao int64
+	if err := tx.QueryRowContext(ctx, `SELECT estado, geracao, vence_em FROM reserva WHERE id = ?`, *m.ReservaID).
+		Scan(&resEstado, &resGeracao, &resVenceEm); err != nil {
+		if semLinha(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	if resEstado != ReservaAtiva || resGeracao != *m.Geracao || resVenceEm <= s.agora() {
+		return true, nil
+	}
+	paneAlvo := ""
+	if despPane != nil && strings.TrimSpace(*despPane) != "" {
+		paneAlvo = strings.TrimSpace(*despPane)
+	} else if m.Pane != nil {
+		paneAlvo = strings.TrimSpace(*m.Pane)
+	}
+	avancou, _ := USJaAvancouParaDespacho(atual, despCiclo, despRodada, m.Status, paneAlvo)
+	return avancou, nil
 }

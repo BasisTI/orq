@@ -3,15 +3,20 @@ package despacho_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/despacho"
 	"github.com/BasisTI/orq/internal/hcfalso"
 	"github.com/BasisTI/orq/internal/output"
+	"github.com/BasisTI/orq/internal/refs"
 	"github.com/BasisTI/orq/internal/runtime"
 )
 
@@ -434,9 +439,13 @@ func TestTG180_R4_MatrizCompletaP2IdentidadeEHistorico(t *testing.T) {
 			t.Fatalf("ReivindicarEnvioDespacho: %v", err)
 		}
 		// Receptor grava recibo real (1 consumo), mas processo "cai" deixando entrega_incerta na Central.
+		provaRec, errS := runtime.SondarReceptorProva(c.ctx, c.dirEstado, c.instID, tentID)
+		if errS != nil || provaRec.IdInicializacao == "" {
+			t.Fatalf("sondar receptor para recibo: prova=%+v err=%v", provaRec, errS)
+		}
 		chaveEnv := fmt.Sprintf("despacho:%d:%s:%s:r%d:t%d", ds[0].ID, ds[0].US, ds[0].Papel, ds[0].Rodada, ds[0].Tentativa)
 		respRec, err := runtime.EnviarParaReceptor(c.ctx, c.receptor.SocketPath, runtime.RequisicaoReceptor{
-			InstanciaReceptorID: c.instID, TentativaID: tentID,
+			InstanciaReceptorID: c.instID, IdInicializacao: provaRec.IdInicializacao, TentativaID: tentID,
 			CoreID: "core-r4", PaneID: tm.Address, TerminalPID: tm.PID, TerminalCreatedMs: tm.CreatedMs,
 			ChaveOperacao: chaveEnv, TipoOperacao: "despacho", Texto: c.opts.PromptTexto,
 		})
@@ -450,11 +459,20 @@ func TestTG180_R4_MatrizCompletaP2IdentidadeEHistorico(t *testing.T) {
 			t.Fatalf("ConfirmarEnvioDespacho nao_confirmado: %v", err)
 		}
 
-		// Retomada em novo ExecHerdrCore consulta recibo e promove para enviado SEM reenviar (consumos continua == 1)!
+		// Retomada em novo ExecHerdrCore consulta recibo, promove para enviado SEM reenviar (consumos == 1)
+		// e finaliza US + telemetria de forma idempotente (US #180 R6).
 		adRec := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
 		resRec, errRec := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(adRec), c.opts)
 		if errRec != nil || !resRec.Reconciliada || resRec.EstadoFinal != central.DespachoEnviado || c.sink.total() != 1 {
 			t.Fatalf("reconciliação de entrega_incerta falhou: res=%+v err=%v consumos=%d", resRec, errRec, c.sink.total())
+		}
+		_, uRec, errU := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
+		if errU != nil {
+			t.Fatalf("LocalizarUS pós-reconciliação: %v", errU)
+		}
+		if uRec.Status != "exec" || uRec.PaneID == nil || *uRec.PaneID != "t1" || uRec.Papel == nil || *uRec.Papel != "implementacao" || uRec.Rodada == nil || *uRec.Rodada != 1 || len(uRec.Telemetria) != 1 {
+			t.Fatalf("US divergente após reconciliação por recibo: status=%s pane=%v papel=%v rodada=%v eventos=%d",
+				uRec.Status, uRec.PaneID, uRec.Papel, uRec.Rodada, len(uRec.Telemetria))
 		}
 		_ = json.Valid([]byte("{}"))
 	})
@@ -483,4 +501,339 @@ func TestTG180_R4_MatrizCompletaP2IdentidadeEHistorico(t *testing.T) {
 			t.Fatalf("não pode relançar terminal após início consumido na Central: vivos=%+v", vivos)
 		}
 	})
+}
+
+// storeFalhaFinalizacaoR6 intercepta chamadas específicas na fronteira da API para exercitar
+// as janelas de queda J1 (ConfirmarEnvioDespacho), J2 (AtualizarStatus) e J3 (RegistrarTelemetria).
+type storeFalhaFinalizacaoR6 struct {
+	api.Central
+	mu             sync.Mutex
+	falharConfirm  bool
+	falharStatus   bool
+	falharTelem    bool
+	ultimoConfirm  string
+	chamadasStatus int
+}
+
+func (s *storeFalhaFinalizacaoR6) ConfirmarEnvioDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoConfirmacaoEnvioDespacho) (central.DespachoExecucao, error) {
+	s.mu.Lock()
+	s.ultimoConfirm = p.Resultado
+	f := s.falharConfirm
+	s.mu.Unlock()
+	if f {
+		return central.DespachoExecucao{}, errors.New("queda_simulada_j1_confirmar_envio")
+	}
+	return s.Central.ConfirmarEnvioDespacho(ctx, coord, ref, p)
+}
+
+func (s *storeFalhaFinalizacaoR6) AtualizarStatus(ctx context.Context, coord *central.Coordenador, ref refs.US, m central.MudancaStatus) (central.US, bool, error) {
+	s.mu.Lock()
+	s.chamadasStatus++
+	f := s.falharStatus
+	s.mu.Unlock()
+	if f {
+		return central.US{}, false, errors.New("queda_simulada_j2_atualizar_status")
+	}
+	return s.Central.AtualizarStatus(ctx, coord, ref, m)
+}
+
+func (s *storeFalhaFinalizacaoR6) RegistrarTelemetria(ctx context.Context, coord *central.Coordenador, ref refs.US, n central.NovoEventoTelemetria) (central.ResultadoTelemetria, error) {
+	s.mu.Lock()
+	f := s.falharTelem
+	s.mu.Unlock()
+	if f {
+		return central.ResultadoTelemetria{}, errors.New("queda_simulada_j3_telemetria")
+	}
+	return s.Central.RegistrarTelemetria(ctx, coord, ref, n)
+}
+
+// Cobre o redesenho técnico de `retomada_historico` (US #180 R6):
+// janelas J1/J2/J3, falha transitória sem marcar finalização concluída, concorrência de
+// repetições e matriz completa de não-regressão quando a US já avançou ou mudou de reserva/titular.
+func TestTG180_R6_FinalizacaoIdempotenteJanelasENaoRegressao(t *testing.T) {
+	prepararWorkerOcioso := func(t *testing.T) *cenarioR4Desktop {
+		t.Helper()
+		c := novoCenarioR4Desktop(t, "tg-148_executor")
+		_, _, tm := prepararLancamentoParcialP2(t, c)
+		tm.Reported = true
+		tm.StatusState = "idle"
+		definirEstadoTerminalFalso(c, tm)
+		return c
+	}
+
+	t.Run("J1_queda_em_confirmar_envio_reconcilia_e_finaliza", func(t *testing.T) {
+		c := prepararWorkerOcioso(t)
+		stFalha := &storeFalhaFinalizacaoR6{Central: c.st, falharConfirm: true}
+		ad1 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		if _, err := despacho.ExecutarDespacho(c.ctx, stFalha, &c.coord, c.adaptadores(ad1), c.opts); err == nil {
+			t.Fatal("esperada falha simulada J1 em ConfirmarEnvioDespacho")
+		}
+		if stFalha.ultimoConfirm != "entregue" || c.sink.total() != 1 {
+			t.Fatalf("esperava entrega real antes da queda J1: confirm=%q consumos=%d", stFalha.ultimoConfirm, c.sink.total())
+		}
+		// Retomada com novo ExecHerdrCore reconcilia via recibo e finaliza US + telemetria com 0 reenvios.
+		ad2 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		res, err := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(ad2), c.opts)
+		if err != nil || !res.Reconciliada || res.EstadoFinal != central.DespachoEnviado || c.sink.total() != 1 {
+			t.Fatalf("J1 retomada falhou: res=%+v err=%v consumos=%d", res, err, c.sink.total())
+		}
+		_, u, err := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if u.Status != "exec" || u.PaneID == nil || *u.PaneID != "t1" || u.Papel == nil || *u.Papel != "implementacao" || u.Rodada == nil || *u.Rodada != 1 || len(u.Telemetria) != 1 {
+			t.Fatalf("J1 US divergente: status=%s pane=%v papel=%v rodada=%v eventos=%d", u.Status, u.PaneID, u.Papel, u.Rodada, len(u.Telemetria))
+		}
+	})
+
+	t.Run("J2_queda_em_atualizar_status_repeticao_repara_com_concorrencia", func(t *testing.T) {
+		c := prepararWorkerOcioso(t)
+		stFalha := &storeFalhaFinalizacaoR6{Central: c.st, falharStatus: true}
+		ad1 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		if _, err := despacho.ExecutarDespacho(c.ctx, stFalha, &c.coord, c.adaptadores(ad1), c.opts); err == nil {
+			t.Fatal("esperada falha simulada J2 em AtualizarStatus")
+		}
+		_, uPre, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
+		if uPre.Status != "wait" || len(uPre.Telemetria) != 0 || c.sink.total() != 1 {
+			t.Fatalf("pré-reparo J2 inesperado: status=%s eventos=%d consumos=%d", uPre.Status, len(uPre.Telemetria), c.sink.total())
+		}
+
+		// Duas repetições concorrentes sobre DespachoEnviado reparam US + telemetria sem reenvio e sem duplicidade.
+		var wg sync.WaitGroup
+		errs := make(chan error, 2)
+		for range 2 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ad := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+				_, err := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(ad), c.opts)
+				errs <- err
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		okCount := 0
+		for e := range errs {
+			if e == nil {
+				okCount++
+			}
+		}
+		if okCount == 0 {
+			t.Fatal("ao menos uma repetição concorrente em J2 deveria concluir o reparo")
+		}
+		// Nova repetição após reparo é no-op limpo.
+		ad3 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		if _, err := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(ad3), c.opts); err != nil {
+			t.Fatalf("repetição pós-reparo J2 falhou: %v", err)
+		}
+		_, uPos, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
+		if uPos.Status != "exec" || uPos.PaneID == nil || *uPos.PaneID != "t1" || len(uPos.Telemetria) != 1 || c.sink.total() != 1 {
+			t.Fatalf("pós-reparo J2 divergente: status=%s pane=%v eventos=%d consumos=%d", uPos.Status, uPos.PaneID, len(uPos.Telemetria), c.sink.total())
+		}
+	})
+
+	t.Run("J3_queda_em_telemetria_repeticao_grava_evento_unico", func(t *testing.T) {
+		c := prepararWorkerOcioso(t)
+		stFalha := &storeFalhaFinalizacaoR6{Central: c.st, falharTelem: true}
+		ad1 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		if _, err := despacho.ExecutarDespacho(c.ctx, stFalha, &c.coord, c.adaptadores(ad1), c.opts); err == nil {
+			t.Fatal("esperada falha simulada J3 em RegistrarTelemetria")
+		}
+		_, uPre, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
+		if uPre.Status != "exec" || len(uPre.Telemetria) != 0 || c.sink.total() != 1 {
+			t.Fatalf("pré-reparo J3 inesperado: status=%s eventos=%d consumos=%d", uPre.Status, len(uPre.Telemetria), c.sink.total())
+		}
+		ad2 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		if _, err := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(ad2), c.opts); err != nil {
+			t.Fatalf("reparo J3 falhou: %v", err)
+		}
+		_, uPos, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
+		if uPos.Status != "exec" || len(uPos.Telemetria) != 1 || c.sink.total() != 1 {
+			t.Fatalf("pós-reparo J3 divergente: status=%s eventos=%d consumos=%d", uPos.Status, len(uPos.Telemetria), c.sink.total())
+		}
+	})
+
+	liberarResForcado := func(t *testing.T, c *cenarioR4Desktop, d central.DespachoExecucao) {
+		t.Helper()
+		time.Sleep(5 * time.Millisecond)
+		if _, err := c.st.LiberarReserva(c.ctx, &c.coord, central.PedidoLiberacao{
+			ID: *d.ReservaID, Dono: c.coord.Nome, Geracao: *d.ReservaGeracao, Motivo: "etapa_encerrada",
+			PaneVerificado: &central.PaneVerificado{
+				PaneID:       "t1",
+				Status:       "idle",
+				VerificadoEm: time.Now().UTC().Format(time.RFC3339Nano),
+				Geracao:      *d.ReservaGeracao,
+			},
+		}); err != nil {
+			t.Fatalf("LiberarReserva no setup: %v", err)
+		}
+	}
+
+	// Matriz de não-regressão: se a US já avançou ou mudou de reserva/pane/titular antes do reparo
+	// de J2, a repetição NUNCA pode regredir o status nem sobrescrever outra tentativa.
+	casosNaoRegredir := []struct {
+		nome      string
+		avancarUS func(t *testing.T, c *cenarioR4Desktop, desp central.DespachoExecucao)
+		verificar func(t *testing.T, u central.US)
+		outroTit  bool
+	}{
+		{
+			nome: "status_posterior_rev_mesma_rodada",
+			avancarUS: func(t *testing.T, c *cenarioR4Desktop, d central.DespachoExecucao) {
+				liberarResForcado(t, c, d)
+				pRev, paneRev, r1 := "revisao", "t99", 1
+				if _, _, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{
+					Status: "rev", Pane: &paneRev, Papel: &pRev, Rodada: &r1,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			verificar: func(t *testing.T, u central.US) {
+				if u.Status != "rev" || u.PaneID == nil || *u.PaneID != "t99" {
+					t.Fatalf("não podia regredir rev/t99: status=%s pane=%v", u.Status, u.PaneID)
+				}
+			},
+		},
+		{
+			nome: "rodada_posterior_r2",
+			avancarUS: func(t *testing.T, c *cenarioR4Desktop, d central.DespachoExecucao) {
+				liberarResForcado(t, c, d)
+				pExec, paneR2, r2 := "implementacao", "t88", 2
+				if _, _, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{
+					Status: "exec", Pane: &paneR2, Papel: &pExec, Rodada: &r2,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			verificar: func(t *testing.T, u central.US) {
+				if u.Status != "exec" || u.Rodada == nil || *u.Rodada != 2 || u.PaneID == nil || *u.PaneID != "t88" {
+					t.Fatalf("não podia regredir rodada 2: status=%s rodada=%v pane=%v", u.Status, u.Rodada, u.PaneID)
+				}
+			},
+		},
+		{
+			nome: "us_concluida_done",
+			avancarUS: func(t *testing.T, c *cenarioR4Desktop, _ central.DespachoExecucao) {
+				if _, _, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{Status: "done"}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			verificar: func(t *testing.T, u central.US) {
+				if u.Status != "done" {
+					t.Fatalf("não podia regredir done: status=%s", u.Status)
+				}
+			},
+		},
+		{
+			nome: "ciclo_posterior",
+			avancarUS: func(t *testing.T, c *cenarioR4Desktop, _ central.DespachoExecucao) {
+				if _, _, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{Status: "done"}); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{Status: "wait", Forcar: true}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			verificar: func(t *testing.T, u central.US) {
+				if u.Ciclo != 2 || u.Status != "wait" {
+					t.Fatalf("não podia mutar US no ciclo 2: ciclo=%d status=%s", u.Ciclo, u.Status)
+				}
+			},
+		},
+		{
+			nome: "outro_pane_mesma_etapa",
+			avancarUS: func(t *testing.T, c *cenarioR4Desktop, d central.DespachoExecucao) {
+				liberarResForcado(t, c, d)
+				pExec, paneOutro, r1 := "implementacao", "t77", 1
+				if _, _, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{
+					Status: "exec", Pane: &paneOutro, Papel: &pExec, Rodada: &r1,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			verificar: func(t *testing.T, u central.US) {
+				if u.PaneID == nil || *u.PaneID != "t77" {
+					t.Fatalf("não podia sobrescrever outro pane t77: pane=%v", u.PaneID)
+				}
+			},
+		},
+		{
+			nome: "reserva_encerrada",
+			avancarUS: func(t *testing.T, c *cenarioR4Desktop, d central.DespachoExecucao) {
+				liberarResForcado(t, c, d)
+			},
+			verificar: func(t *testing.T, u central.US) {
+				if u.Status != "wait" {
+					t.Fatalf("com reserva encerrada não podia alterar US wait: status=%s", u.Status)
+				}
+			},
+		},
+		{
+			nome:      "outro_titular_nao_muta_us",
+			outroTit:  true,
+			avancarUS: func(*testing.T, *cenarioR4Desktop, central.DespachoExecucao) {},
+			verificar: func(t *testing.T, u central.US) {
+				if u.Status != "wait" || len(u.Telemetria) != 0 {
+					t.Fatalf("outro titular em DespachoEnviado não podia mutar US: status=%s eventos=%d", u.Status, len(u.Telemetria))
+				}
+			},
+		},
+	}
+
+	for _, caso := range casosNaoRegredir {
+		t.Run("nao_regredir/"+caso.nome, func(t *testing.T) {
+			c := prepararWorkerOcioso(t)
+			stFalha := &storeFalhaFinalizacaoR6{Central: c.st, falharStatus: true}
+			ad1 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+			if _, err := despacho.ExecutarDespacho(c.ctx, stFalha, &c.coord, c.adaptadores(ad1), c.opts); err == nil {
+				t.Fatal("esperada falha J2")
+			}
+			ds, _ := c.st.ConsultarDespachoExecucao(c.ctx, &c.coord, central.FiltroDespachoExecucao{US: &c.us})
+			if len(ds) != 1 || ds[0].Estado != central.DespachoEnviado {
+				t.Fatalf("esperado 1 despacho enviado: %+v", ds)
+			}
+			caso.avancarUS(t, c, ds[0])
+
+			optsRep := c.opts
+			if caso.outroTit {
+				optsRep.TitularExecucao = "outro-titular-nao-autorizado"
+			}
+			if caso.nome == "ciclo_posterior" {
+				c1 := 1
+				optsRep.Ciclo = &c1
+			}
+			ad2 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+			_, errRep := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(ad2), optsRep)
+			// Quando a etapa já encerrou (reserva liberada, US done ou ciclo 2), a própria Central
+			// já recusa legitimamente com reserva_encerrada/us_concluida/ciclo_divergente sem tocar na US.
+			if errRep != nil {
+				cod := output.AsError(errRep).Code
+				if cod != central.CodigoReservaEncerrada && cod != central.CodigoUSConcluida && cod != "ciclo_divergente" {
+					t.Fatalf("repetição em %s falhou inesperadamente: %v", caso.nome, errRep)
+				}
+			}
+			_, uFinal, errU := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
+			if errU != nil {
+				t.Fatal(errU)
+			}
+			caso.verificar(t, uFinal)
+			if c.sink.total() != 1 {
+				t.Fatalf("nenhum reenvio permitido em %s: consumos=%d", caso.nome, c.sink.total())
+			}
+
+			// Guarda transacional direta na Store (proteção contra corrida entre consulta e escrita):
+			// mesmo chamando AtualizarStatus diretamente com (ReservaID, Geracao) do despacho enviado,
+			// a Central não altera a US (alt=false) quando a US já avançou ou a reserva encerrou!
+			if !caso.outroTit && caso.nome != "us_concluida_done" && ds[0].ReservaID != nil && ds[0].ReservaGeracao != nil {
+				pExec, pane1, r1 := "implementacao", "t1", 1
+				_, alt, errDir := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{
+					Status: "exec", Pane: &pane1, Papel: &pExec, Rodada: &r1,
+					ReservaID: ds[0].ReservaID, Geracao: ds[0].ReservaGeracao,
+				})
+				if alt || (errDir != nil && output.AsError(errDir).Code != "tentativa_encerrada") {
+					t.Fatalf("guarda transacional em AtualizarStatus deveria preservar US sem alterar em %s: alt=%t err=%v", caso.nome, alt, errDir)
+				}
+			}
+		})
+	}
 }

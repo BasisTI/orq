@@ -77,6 +77,7 @@ func TestR4_B4_ModoPadraoPositivoConsumoPosEscrita(t *testing.T) {
 
 	resp, err := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, runtime.RequisicaoReceptor{
 		InstanciaReceptorID: inst,
+		IdInicializacao:     sondarInitIDTeste(t, ctx, dir, inst, "tent-r4"),
 		TentativaID:         "tent-r4",
 		CoreID:              "c-r4",
 		PaneID:              "t1",
@@ -128,6 +129,7 @@ func TestR4_B4_ModoPadraoAdversoFIFOSemLeituraIncerta(t *testing.T) {
 
 	resp, _ := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, runtime.RequisicaoReceptor{
 		InstanciaReceptorID: inst,
+		IdInicializacao:     sondarInitIDTeste(t, ctx, dir, inst, "tent-r4"),
 		TentativaID:         "tent-r4",
 		CoreID:              "c-r4",
 		PaneID:              "t1",
@@ -179,6 +181,7 @@ func TestR4_B4_PrefixoAckAdversoAckPreEnvioDrenado(t *testing.T) {
 
 	resp, _ := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, runtime.RequisicaoReceptor{
 		InstanciaReceptorID: inst,
+		IdInicializacao:     sondarInitIDTeste(t, ctx, dir, inst, "tent-r4"),
 		TentativaID:         "tent-r4",
 		CoreID:              "c-r4",
 		PaneID:              "t1",
@@ -223,6 +226,7 @@ func TestR4_B4_PrefixoAckExatoEVariantesRejeitadas(t *testing.T) {
 		defer rcp.Fechar()
 		resp, err := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, runtime.RequisicaoReceptor{
 			InstanciaReceptorID: inst,
+			IdInicializacao:     sondarInitIDTeste(t, ctx, dir, inst, "tent-r4"),
 			TentativaID:         "tent-r4",
 			CoreID:              "c-r4",
 			PaneID:              "t1",
@@ -268,6 +272,7 @@ func TestR4_B4_PrefixoAckExatoEVariantesRejeitadas(t *testing.T) {
 			defer rcp.Fechar()
 			resp, _ := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, runtime.RequisicaoReceptor{
 				InstanciaReceptorID: inst,
+				IdInicializacao:     sondarInitIDTeste(t, ctx, dir, inst, "tent-r4"),
 				TentativaID:         "tent-r4",
 				CoreID:              "c-r4",
 				PaneID:              "t1",

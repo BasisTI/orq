@@ -39,6 +39,7 @@ func TestR3_B4_SinkProcessoExigeAckExatoEIncertoSemAck(t *testing.T) {
 
 	respA, _ := runtime.EnviarParaReceptor(ctx, rcpA.SocketPath, runtime.RequisicaoReceptor{
 		InstanciaReceptorID: instA,
+		IdInicializacao:     sondarInitIDTeste(t, ctx, dir, instA, "tent-r3-a"),
 		TentativaID:         "tent-r3-a",
 		CoreID:              "c-r3",
 		PaneID:              "t1",
@@ -73,6 +74,7 @@ func TestR3_B4_SinkProcessoExigeAckExatoEIncertoSemAck(t *testing.T) {
 
 	respB, _ := runtime.EnviarParaReceptor(ctx, rcpB.SocketPath, runtime.RequisicaoReceptor{
 		InstanciaReceptorID: instB,
+		IdInicializacao:     sondarInitIDTeste(t, ctx, dir, instB, "tent-r3-b"),
 		TentativaID:         "tent-r3-b",
 		CoreID:              "c-r3",
 		PaneID:              "t2",
@@ -108,6 +110,7 @@ func TestR3_B4_SinkProcessoExigeAckExatoEIncertoSemAck(t *testing.T) {
 
 	respC, err := runtime.EnviarParaReceptor(ctx, rcpC.SocketPath, runtime.RequisicaoReceptor{
 		InstanciaReceptorID: instC,
+		IdInicializacao:     sondarInitIDTeste(t, ctx, dir, instC, "tent-r3-c"),
 		TentativaID:         "tent-r3-c",
 		CoreID:              "c-r3",
 		PaneID:              "t3",

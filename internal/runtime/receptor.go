@@ -392,11 +392,25 @@ func (r *Receptor) Processar(ctx context.Context, req RequisicaoReceptor) Respos
 		}
 	}
 
-	// US #180 R5: na entrega de despacho para worker, exige prova física completa e independente
-	// dos 4 campos (core_id, pane_id, terminal_pid, terminal_created_ms) presentes e idênticos
-	// nos dois lados (receptor e requisição), sem exceção. Coordenador, avisos e consultas de
-	// recibo preservados.
+	// US #180 R5/R6: na entrega de despacho para worker, exige identificador de inicialização
+	// sondado (IdInicializacao) e prova física completa e independente dos 4 campos
+	// (core_id, pane_id, terminal_pid, terminal_created_ms) presentes e idênticos nos dois lados
+	// (receptor e requisição), sem exceção. Sonda, consulta de recibos e avisos preservados.
 	if papel == PapelReceptorWorker && req.Acao != "consultar" {
+		idReq := strings.TrimSpace(req.IdInicializacao)
+		idMeu := strings.TrimSpace(r.idInicializacao)
+		if idMeu == "" || idReq == "" {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: "instancia_inicializacao_ausente: requisição de despacho sem id_inicializacao sondado",
+			})
+		}
+		if idReq != idMeu {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: "instancia_reiniciada_divergente: receptor foi substituído entre a sonda e a entrega",
+			})
+		}
 		cMeu, cReq := strings.TrimSpace(r.CoreID), strings.TrimSpace(req.CoreID)
 		pMeu, pReq := strings.TrimSpace(r.EnderecoHC), strings.TrimSpace(req.PaneID)
 		if cMeu == "" || pMeu == "" || r.TerminalPID <= 0 || r.TerminalCreatedMs <= 0 {

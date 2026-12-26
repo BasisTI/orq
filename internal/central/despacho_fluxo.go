@@ -1229,7 +1229,9 @@ func (s *Store) ReivindicarEfeitoDespacho(ctx context.Context, coord *Coordenado
 
 func ehEfeitoImutavelDespacho(chave string) bool {
 	return strings.HasPrefix(chave, "despacho:") &&
-		(strings.HasSuffix(chave, ":identidade_hc") || strings.HasSuffix(chave, ":lancamento_hc"))
+		(strings.HasSuffix(chave, ":identidade_hc") ||
+			strings.HasSuffix(chave, ":lancamento_hc") ||
+			strings.HasSuffix(chave, ":finalizacao"))
 }
 
 // ConcluirEfeitoDespacho finaliza um efeito local serializado (concluido ou incerto), gravando o resultado.

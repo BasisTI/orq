@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/apiteste"
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/despacho"
@@ -1061,6 +1063,289 @@ done
 	}
 	if b, berr := os.ReadFile(workerLog); berr == nil && len(b) > 0 {
 		t.Fatalf("perda invertido: 0 consumos esperados: %q", string(b))
+	}
+}
+
+type storeQuedaConfirmarR6 struct {
+	api.Central
+	ultimoResultado string
+}
+
+func (s *storeQuedaConfirmarR6) ConfirmarEnvioDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoConfirmacaoEnvioDespacho) (central.DespachoExecucao, error) {
+	s.ultimoResultado = p.Resultado
+	return central.DespachoExecucao{}, errors.New("queda_injetada_r6_confirmar_envio")
+}
+
+// Controles invertidos das reproduções R5 (`inicio.json` e `recibo.json`) contra `hc 0.1.23` real
+// em sessão descartável isolada (US #180 R6):
+//   - inicio: HerdrCore.Entregar com 4 campos físicos válidos + IdInicializacao divergente e depois
+//     ausente -> ambos recusados com EntregaFalhaPre e 0 consumos no worker real;
+//   - recibo: queda em ConfirmarEnvioDespacho após entrega real -> retomada reconcilia por recibo,
+//     preserva 1 consumo e finaliza US (status=exec, pane, papel, rodada, telemetria=1) e snapshot.
+func TestTG180_R6_ControlesInvertidosInicioEReciboHCReal(t *testing.T) {
+	hcBin := localizarHCTG180(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	hcSockRoot, err := os.MkdirTemp("/tmp", "h180r6-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(hcSockRoot) })
+
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	orqReal := compilarOrqRealTG180(t, binDir)
+	cfgDir := filepath.Join(root, "cfg")
+	hcStateDir := filepath.Join(hcSockRoot, "s")
+	runDir := filepath.Join(hcSockRoot, "r")
+	orqStateDir := filepath.Join(hcSockRoot, "o")
+	trabDir := filepath.Join(root, "trab")
+	wtDir := filepath.Join(root, "wt")
+	tmpLimp := filepath.Join(root, "tmp")
+	for _, d := range []string{cfgDir, hcStateDir, runDir, orqStateDir, trabDir, wtDir, tmpLimp} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sessao := fmt.Sprintf("r6-%d", time.Now().UnixNano()%1_000_000_000)
+	hcEnvMap := map[string]string{
+		"HC_SESSION": sessao, "HC_SOCKET": "",
+		"XDG_CONFIG_HOME": cfgDir, "XDG_STATE_HOME": hcStateDir, "XDG_RUNTIME_DIR": runDir,
+	}
+	var hcEnvExtra []string
+	for k, v := range hcEnvMap {
+		hcEnvExtra = append(hcEnvExtra, k+"="+v)
+	}
+	var corePID int64
+	var termos []string
+	t.Cleanup(func() {
+		if corePID <= 0 {
+			return
+		}
+		ctxS, cS := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cS()
+		for _, a := range termos {
+			k := exec.CommandContext(ctxS, hcBin, "kill", a)
+			k.Env = aplicarEnvTG180(os.Environ(), hcEnvMap)
+			_ = k.Run()
+		}
+		stop := exec.CommandContext(ctxS, hcBin, "server", "stop")
+		stop.Env = aplicarEnvTG180(os.Environ(), hcEnvMap)
+		if out, serr := stop.CombinedOutput(); serr != nil {
+			t.Errorf("hc server stop (r6): %v (%s)", serr, string(out))
+			return
+		}
+		dl := time.Now().Add(3 * time.Second)
+		for time.Now().Before(dl) {
+			if syscall.Kill(int(corePID), 0) != nil {
+				return
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		t.Errorf("core isolado r6 (pid=%d) ainda vivo após stop", corePID)
+	})
+
+	hcReal := &runtime.HerdrCore{
+		Ferramentas: enriquecer.Ferramentas{
+			Env: func(k string) string {
+				if k == "ORQ_HC_BIN" {
+					return hcBin
+				}
+				if v, ok := hcEnvMap[k]; ok {
+					return v
+				}
+				return os.Getenv(k)
+			},
+			Timeout: 10 * time.Second,
+		},
+		Sessao: sessao, DirEstado: orqStateDir, EnvExtra: hcEnvExtra,
+	}
+	infoCore, err := hcReal.CoreInfo(ctx)
+	if err != nil || infoCore.PID <= 0 {
+		t.Fatalf("CoreInfo r6: %+v err=%v", infoCore, err)
+	}
+	corePID = infoCore.PID
+
+	dbURL := pgteste.Novo(t)
+	srvURL := apiteste.ServidorUnix(t, dbURL)
+	envCLI := map[string]string{
+		"ORQ_SERVIDOR_URL": srvURL, "ORQ_STATE_DIR": orqStateDir, "ORQ_TRABALHO_DIR": trabDir,
+		"ORQ_RUNTIME": central.RuntimeHerdrCore, "ORQ_HC_BIN": hcBin,
+		"HC_SESSION": sessao, "HC_SOCKET": "",
+		"XDG_CONFIG_HOME": cfgDir, "XDG_STATE_HOME": hcStateDir, "XDG_RUNTIME_DIR": runDir,
+		"ORQ_LIMPEZA_AUTOMATICA": "0",
+	}
+	ok(t, envCLI, "coord", "registrar", "coord-r6", "--runtime", central.RuntimeHerdrCore, "--canal", sessao, "--pane", "t0", "--core-id", infoCore.CoreID)
+	ok(t, envCLI, "onda", "criar", "Onda R6", "--nome", "onda-r6", "--us", "orq/183", "--coord", "coord-r6")
+
+	app := &App{Env: func(k string) string { return envCLI[k] }}
+	st, err := app.store(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	coords, _ := st.ListarCoords(ctx)
+	coord := coords[0]
+	snapIni, _ := st.SnapshotProprio(ctx, false)
+	onda := snapIni.Coordenadores[0].Ondas[0]
+
+	workerLog := filepath.Join(root, "worker-r6.log")
+	workerScript := filepath.Join(binDir, "agy")
+	if err := os.WriteFile(workerScript, []byte(fmt.Sprintf(`#!/bin/sh
+printf 'model: gemini-4-neon-medium\n'
+sleep 0.5
+printf '\033]7501;state=idle\007'
+while IFS= read -r line; do
+  printf '\033]7501;state=working\007'
+  printf '%%s\n' "$line" >> %q
+  printf 'CONSUMIDO_R6\n'
+  sleep 0.1
+  printf '\033]7501;state=idle\007'
+done
+`, workerLog)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sha := strings.Repeat("d", 40)
+	usRef := refs.US{Projeto: "orq", Ref: 183}
+	opts := despacho.OpcoesExecutar{
+		US: usRef, OndaID: onda.ID, OndaNome: onda.Nome, Rodada: 1, Papel: "implementacao",
+		Tentativa: 1, VersaoEntrega: 1, SHA: sha,
+		Contrato: central.ContratoDespacho{
+			VersaoContrato: "1.0", Politica: "separacao-familias-v1", HashPolitica: "sha256:r6",
+			Status: "selecionado", Onda: fmt.Sprintf("%d", onda.ID), Projeto: "orq", US: "TG-183",
+			Papel: "implementacao", Rodada: 1, SHA: sha,
+			EscopoAutorizacao: &central.EscopoAutorizacao{Escopo: "mr-pronta"},
+			Escolhido:         &central.ModeloContrato{Alias: "implementacao-padrao", Harness: "agy", Modelo: "gemini-4-neon-medium", Esforco: "medium", Familia: "gemini"},
+		},
+		TitularExecucao: "tit-r6-1", TTLReserva: 5 * time.Minute,
+		RepoDir: wtDir, WorktreeDir: wtDir, Branch: "TG-180",
+		WorkspaceID: infoCore.CoreID, AgenteNome: "tg-183_executor", PromptTexto: "prompt-r6",
+		ModeloObservado: "gemini-4-neon-medium", EsforcoObservado: "medium", FamiliaObservada: "gemini",
+		RaizesLimpeza: limpeza.Raizes{Trabalho: trabDir, Tmp: tmpLimp},
+	}
+
+	// 1o despacho inicia o worker real e para em agente_ocupado antes do OSC 7501 idle.
+	ad1 := &despacho.ExecHerdrCore{
+		Core: hcReal, Cwd: wtDir,
+		EnvWorker:    map[string]string{"PATH": binDir + ":" + os.Getenv("PATH")},
+		OrqBin:       orqReal,
+		UsarReceptor: true,
+	}
+	if _, err1 := despacho.ExecutarDespacho(ctx, st, &coord, despacho.Adaptadores{
+		Herdr: ad1, Git: &fakeGitTG180{headSHA: sha, branch: "TG-180"},
+	}, opts); err1 == nil || !strings.Contains(err1.Error(), "agente_ocupado") {
+		t.Fatalf("1o despacho r6 deveria parar em agente_ocupado, veio: %v", err1)
+	}
+
+	// Aguarda worker real ficar idle e coleta identidade física real do hc 0.1.23.
+	var tmWorker runtime.TerminalInfo
+	dlIdle := time.Now().Add(5 * time.Second)
+	for time.Now().Before(dlIdle) {
+		ts, _ := hcReal.ListarTerminais(ctx, false)
+		for _, tm := range ts {
+			if tm.Labels["orq.agente"] == "tg-183_executor" {
+				tmWorker = tm
+				break
+			}
+		}
+		if tmWorker.Address != "" && tmWorker.Reported && tmWorker.Status == "idle" {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if tmWorker.Address == "" || tmWorker.Status != "idle" {
+		t.Fatalf("worker real não atingiu idle: %+v", tmWorker)
+	}
+	termos = append(termos, tmWorker.Address)
+
+	// Subcaso 1 (inicio invertido): HerdrCore.Entregar com 4 campos físicos válidos,
+	// primeiro com IdInicializacao divergente e depois ausente -> ambos falha_pre_envio e 0 consumos!
+	pedBase := runtime.PedidoEntrega{
+		Vinculo: &central.VinculoInstancia{
+			Runtime:             central.RuntimeHerdrCore,
+			CanalRuntime:        sessao,
+			CoreID:              infoCore.CoreID,
+			PaneID:              tmWorker.Address,
+			InstanciaReceptorID: tmWorker.Labels["orq.receptor_id"],
+		},
+		TentativaID:       tmWorker.Labels["orq.tentativa_id"],
+		CoreID:            infoCore.CoreID,
+		PaneID:            tmWorker.Address,
+		TerminalPID:       tmWorker.PID,
+		TerminalCreatedMs: tmWorker.CreatedMs,
+		ChaveOperacao:     "op-inicio-r6",
+		TipoOperacao:      "despacho",
+		Texto:             "nao-deve-consumir",
+	}
+	pedDiv := pedBase
+	pedDiv.IdInicializacao = "init-divergente-r6"
+	if resDiv, _ := hcReal.Entregar(ctx, pedDiv); resDiv.Estado != runtime.EntregaFalhaPre {
+		t.Fatalf("inicio invertido (divergente): esperado falha_pre_envio, veio %+v", resDiv)
+	}
+	pedAus := pedBase
+	pedAus.IdInicializacao = ""
+	if resAus, _ := hcReal.Entregar(ctx, pedAus); resAus.Estado != runtime.EntregaFalhaPre {
+		t.Fatalf("inicio invertido (ausente): esperado falha_pre_envio, veio %+v", resAus)
+	}
+	if b, berr := os.ReadFile(workerLog); berr == nil && len(b) > 0 {
+		t.Fatalf("inicio invertido: 0 consumos esperados, veio %q", string(b))
+	}
+
+	// Subcaso 2 (recibo invertido): intercepta ConfirmarEnvioDespacho após entrega real no hc 0.1.23,
+	// retoma em novo ExecHerdrCore e comprova reconciliação + finalização de US, evento e snapshot!
+	stQueda := &storeQuedaConfirmarR6{Central: st}
+	adQueda := &despacho.ExecHerdrCore{
+		Core: hcReal, Cwd: wtDir,
+		EnvWorker:    map[string]string{"PATH": binDir + ":" + os.Getenv("PATH")},
+		OrqBin:       orqReal,
+		UsarReceptor: true,
+	}
+	if _, errQ := despacho.ExecutarDespacho(ctx, stQueda, &coord, despacho.Adaptadores{
+		Herdr: adQueda, Git: &fakeGitTG180{headSHA: sha, branch: "TG-180"},
+	}, opts); errQ == nil || stQueda.ultimoResultado != "entregue" {
+		t.Fatalf("recibo invertido: esperada queda pós-entregue, err=%v resultado=%q", errQ, stQueda.ultimoResultado)
+	}
+
+	adRec := &despacho.ExecHerdrCore{
+		Core: hcReal, Cwd: wtDir,
+		EnvWorker:    map[string]string{"PATH": binDir + ":" + os.Getenv("PATH")},
+		OrqBin:       orqReal,
+		UsarReceptor: true,
+	}
+	resRec, errRec := despacho.ExecutarDespacho(ctx, st, &coord, despacho.Adaptadores{
+		Herdr: adRec, Git: &fakeGitTG180{headSHA: sha, branch: "TG-180"},
+	}, opts)
+	if errRec != nil || !resRec.Reconciliada || resRec.EstadoFinal != central.DespachoEnviado || !resRec.PromptEnviado {
+		t.Fatalf("recibo invertido: retomada deveria reconciliar e finalizar: res=%+v err=%v", resRec, errRec)
+	}
+	linhas := lerLinhasNaoVaziasTG180(t, workerLog)
+	if len(linhas) != 1 {
+		t.Fatalf("recibo invertido: esperado exatamente 1 consumo no worker real, houve %d", len(linhas))
+	}
+	_, usPos, errUS := st.LocalizarUS(ctx, &coord, usRef)
+	if errUS != nil {
+		t.Fatal(errUS)
+	}
+	if usPos.Status != "exec" || usPos.PaneID == nil || *usPos.PaneID != tmWorker.Address ||
+		usPos.Papel == nil || *usPos.Papel != "implementacao" || usPos.Rodada == nil || *usPos.Rodada != 1 ||
+		len(usPos.Telemetria) != 1 {
+		t.Fatalf("recibo invertido: US não finalizada corretamente: status=%s pane=%v papel=%v rodada=%v eventos=%d",
+			usPos.Status, usPos.PaneID, usPos.Papel, usPos.Rodada, len(usPos.Telemetria))
+	}
+	// Confere também o snapshot da Central após queda e repetição.
+	snapPos, errSnap := st.SnapshotProprio(ctx, false)
+	if errSnap != nil || len(snapPos.Coordenadores) != 1 || len(snapPos.Coordenadores[0].Ondas) != 1 || len(snapPos.Coordenadores[0].Ondas[0].US) != 1 {
+		t.Fatalf("recibo invertido: snapshot inesperado: err=%v", errSnap)
+	}
+	usSnap := snapPos.Coordenadores[0].Ondas[0].US[0]
+	if usSnap.Status != "exec" || usSnap.PaneID == nil || *usSnap.PaneID != tmWorker.Address || usSnap.Papel == nil || *usSnap.Papel != "implementacao" {
+		t.Fatalf("recibo invertido: snapshot da US divergente: status=%s pane=%v papel=%v", usSnap.Status, usSnap.PaneID, usSnap.Papel)
 	}
 }
 

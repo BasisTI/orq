@@ -42,7 +42,7 @@ func TestTG180_R5_EfeitoImutavelIdentidadeELancamentoPreservaLocksTransitorios(t
 	}
 	titular := "titular-imut-1"
 
-	for _, sufixo := range []string{"identidade_hc", "lancamento_hc"} {
+	for _, sufixo := range []string{"identidade_hc", "lancamento_hc", "finalizacao"} {
 		chave := "despacho:1:" + sufixo
 		resOrig := `{"tentativa_id":"desp-1-r1-t1-abc","instancia_receptor_id":"rcp-1","core_id":"core-imut"}`
 		resAlt := `{"tentativa_id":"desp-1-r1-t1-xyz","instancia_receptor_id":"rcp-2","core_id":"core-imut"}`

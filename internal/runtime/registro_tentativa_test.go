@@ -183,15 +183,19 @@ func TestTG180_P2_RegistroTentativaConcorrenciaEProvaVersionada(t *testing.T) {
 		t.Fatalf("worker substituto não podia consumir prompt: chamadas=%d", sinkW.chamadas.Load())
 	}
 
-	// 6. Ausência parcial ou total de prova física (no receptor ou na requisição) e divergência
-	// em qualquer dos 4 campos físicos -> recusa com 0 consumos (US #180 R5).
+	// 6. Ausência parcial ou total de prova física (no receptor ou na requisição), divergência
+	// em qualquer dos 4 campos físicos e ausência/divergência de IdInicializacao (controle
+	// invertido R6 `inicio.json`) -> recusa com 0 consumos (US #180 R5/R6).
 	casosFis := []struct {
-		nome      string
-		coreRcp   string
-		endRcp    string
-		pidRcp    int64
-		createRcp int64
-		req       runtime.RequisicaoReceptor
+		nome       string
+		coreRcp    string
+		endRcp     string
+		pidRcp     int64
+		createRcp  int64
+		omitirInit bool
+		initFixo   string
+		motivoEsp  string
+		req        runtime.RequisicaoReceptor
 	}{
 		{
 			nome: "receptor_sem_prova_fisica_total",
@@ -212,6 +216,16 @@ func TestTG180_P2_RegistroTentativaConcorrenciaEProvaVersionada(t *testing.T) {
 		{
 			nome: "requisicao_pane_divergente", coreRcp: "core-p2", endRcp: "t2", pidRcp: 1234, createRcp: 999999,
 			req: runtime.RequisicaoReceptor{TentativaID: tent, CoreID: "core-p2", PaneID: "t9", TerminalPID: 1234, TerminalCreatedMs: 999999, TipoOperacao: "despacho", ChaveOperacao: "op-f5", Texto: "x"},
+		},
+		{
+			nome: "requisicao_sem_id_inicializacao", coreRcp: "core-p2", endRcp: "t2", pidRcp: 1234, createRcp: 999999,
+			omitirInit: true, motivoEsp: "instancia_inicializacao_ausente",
+			req: runtime.RequisicaoReceptor{TentativaID: tent, CoreID: "core-p2", PaneID: "t2", TerminalPID: 1234, TerminalCreatedMs: 999999, TipoOperacao: "despacho", ChaveOperacao: "op-f6", Texto: "x"},
+		},
+		{
+			nome: "requisicao_id_inicializacao_divergente", coreRcp: "core-p2", endRcp: "t2", pidRcp: 1234, createRcp: 999999,
+			initFixo: "init-outro-processo", motivoEsp: "instancia_reiniciada_divergente",
+			req: runtime.RequisicaoReceptor{TentativaID: tent, CoreID: "core-p2", PaneID: "t2", TerminalPID: 1234, TerminalCreatedMs: 999999, TipoOperacao: "despacho", ChaveOperacao: "op-f7", Texto: "x"},
 		},
 	}
 	for _, cf := range casosFis {
@@ -235,10 +249,29 @@ func TestTG180_P2_RegistroTentativaConcorrenciaEProvaVersionada(t *testing.T) {
 			defer rcp.Fechar()
 			req := cf.req
 			req.InstanciaReceptorID = id
+			if !cf.omitirInit {
+				if cf.initFixo != "" {
+					req.IdInicializacao = cf.initFixo
+				} else {
+					req.IdInicializacao = sondarInitIDTeste(t, ctx, dir, id, tent)
+				}
+			}
 			resp, _ := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, req)
 			if resp.Estado != runtime.EntregaFalhaPre || s.chamadas.Load() != 0 {
 				t.Fatalf("%s deveria recusar com falha_pre_envio e 0 consumos: resp=%+v chamadas=%d", cf.nome, resp, s.chamadas.Load())
 			}
+			if cf.motivoEsp != "" && !strings.Contains(resp.Motivo, cf.motivoEsp) {
+				t.Fatalf("%s deveria falhar com %q, veio %+v", cf.nome, cf.motivoEsp, resp)
+			}
 		})
 	}
+}
+
+func sondarInitIDTeste(t *testing.T, ctx context.Context, dir, inst, tent string) string {
+	t.Helper()
+	pr, err := runtime.SondarReceptorProva(ctx, dir, inst, tent)
+	if err != nil || strings.TrimSpace(pr.IdInicializacao) == "" {
+		t.Fatalf("sondar receptor %s (tent=%s): pr=%+v err=%v", inst, tent, pr, err)
+	}
+	return pr.IdInicializacao
 }

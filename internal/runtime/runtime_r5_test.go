@@ -109,6 +109,7 @@ func TestR5_B4_RedesenhoANSISemLerPTYRetornaIncerta(t *testing.T) {
 	}()
 	resp, _ := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, runtime.RequisicaoReceptor{
 		InstanciaReceptorID: inst,
+		IdInicializacao:     sondarInitIDTeste(t, ctx, dir, inst, "tent-r5"),
 		TentativaID:         "tent-r5",
 		CoreID:              "c-r5",
 		PaneID:              "t1",
@@ -167,6 +168,7 @@ func TestR5_B4_FIONREADNaoZeroSemLerRetornaIncerta(t *testing.T) {
 	}()
 	resp, _ := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, runtime.RequisicaoReceptor{
 		InstanciaReceptorID: inst,
+		IdInicializacao:     sondarInitIDTeste(t, ctx, dir, inst, "tent-r5"),
 		TentativaID:         "tent-r5",
 		CoreID:              "c-r5",
 		PaneID:              "t1",
@@ -219,6 +221,7 @@ func TestR5_B4_ObservadorHCPriorizaTransicaoSobreStdout(t *testing.T) {
 		defer rcp.Fechar()
 		resp, _ := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, runtime.RequisicaoReceptor{
 			InstanciaReceptorID: inst,
+			IdInicializacao:     sondarInitIDTeste(t, ctx, dir, inst, "tent-r5"),
 			TentativaID:         "tent-r5",
 			CoreID:              "c-r5",
 			PaneID:              "t1",
@@ -277,6 +280,7 @@ func TestR5_B4_ObservadorHCPriorizaTransicaoSobreStdout(t *testing.T) {
 			defer rcp.Fechar()
 			resp, err := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, runtime.RequisicaoReceptor{
 				InstanciaReceptorID: inst,
+				IdInicializacao:     sondarInitIDTeste(t, ctx, dir, inst, "tent-r5"),
 				TentativaID:         "tent-r5",
 				CoreID:              "c-r5",
 				PaneID:              "t1",

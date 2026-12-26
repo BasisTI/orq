@@ -70,9 +70,11 @@ func TestR7_SocketPreservadoDuranteDrenoEImpedeSobreposicao(t *testing.T) {
 			err  error
 		}
 		cliCh := make(chan resCliente, 1)
+		initID1 := sondarInitIDTeste(t, ctx, dir, inst, "tent-r7")
 		go func() {
 			resp, err := runtime.EnviarParaReceptor(ctx, sock, runtime.RequisicaoReceptor{
 				InstanciaReceptorID: inst,
+				IdInicializacao:     initID1,
 				TentativaID:         "tent-r7",
 				CoreID:              "core-r7",
 				PaneID:              "t1",
@@ -160,9 +162,11 @@ func TestR7_SocketPreservadoDuranteDrenoEImpedeSobreposicao(t *testing.T) {
 		t.Cleanup(func() { _ = rcp.Fechar() })
 		sock := rcp.SocketPath
 		cliCh := make(chan error, 1)
+		initID2 := sondarInitIDTeste(t, ctx, dir, inst, "tent-r7")
 		go func() {
 			_, err := runtime.EnviarParaReceptor(ctx, sock, runtime.RequisicaoReceptor{
 				InstanciaReceptorID: inst,
+				IdInicializacao:     initID2,
 				TentativaID:         "tent-r7",
 				CoreID:              "core-r7",
 				PaneID:              "t1",
