@@ -28,11 +28,15 @@ O `orq` separa três versões independentes:
 | **v15** (schema 29) | `v13–v15` | `v13`, `v14`, `v15` (`3e3c44b6`) | `v16` encerra `v13`; `v17` encerra `v14` | `v10` (`cliente_desatualizado`) e `v16` (`servidor_desatualizado`) |
 | **v16** (schema 30, #158) | `v14–v16` | `v14`, `v15` (`3e3c44b6`), `v16` (`b7c27147`) | `v17` encerra `v14`; `v18` encerra `v15` | `v13` (`cliente_desatualizado`) e `v17` (`servidor_desatualizado`) |
 | **v17** (schema 30, #147) | `v15–v17` | `v15` (`3e3c44b6`), `v16` (`b7c27147`), `v17` | `v18` encerra `v15`; `v19` encerra `v16` | `v14` (`cliente_desatualizado`) e `v18` (`servidor_desatualizado`) |
-| **v18** (schema 31) | `v16–v18` | v16, v17, v18 | v19 encerra v16 e v20 encerra v17 | v15 e v19 |
-| **v19** (schema 32) | `v17–v19` | v17, v18, v19 | v20 encerra v17 e v21 encerra v18 | v16 e v20 |
-| **v20** (schema 33, #169) | `v18–v20` | v18, v19, v20 | v21 encerra v18 e v22 encerra v19 | v17 e v21 |
+| **v18** (schema 31, #148) | `v16–v18` | v16, v17, v18 | v19 encerra v16 | v15 e v19 |
+| **v19** (schema 32, #149) | `v17–v19` | v17, v18, v19 | v20 encerra v17 | v16 e v20 |
+| **v20** (schema 33, #167) | `v18–v20` | v18, v19, v20 | v18 mantida na v21 | v17 e v21 |
+| **v21** (schema 33, #168) | `v18–v21` | v18, v19, v20, v21 | v18 mantida na v22 | v17 e v22 |
+| **v22** (schema 34, #169) | `v18–v22` | v18, v19, v20, v21, v22 | v23 encerra v18, v24 encerra v19, v25 encerra v20 e v26 encerra v21 | v17 e v23 |
 
-A #169 exige leitor 17 e escritor 33. Atualize o servidor antes do daemon e da CLI. Um servidor anterior não pode retomar escritas sobre o banco migrado. Os RPCs de espera técnica exigem v20. O RPC anterior de escalada preserva análise e troca de executor e recusa modo impedido com `operacao_incompativel_versao` para evitar criar uma espera sem condição ou prazo. As cinco causas existentes de transição impedida continuam disponíveis.
+A v20 introduziu a vigilância passiva da #167. Seus três RPCs continuam disponíveis desde a v20. A v21 adiciona as leituras `ListarOndasAcompanhamento` e `ReconciliarEntregasOnda`. A rota de eventos continua disponível desde a v19. A #168 preserva o schema 33 e os pisos de leitura 17 e escrita 32.
+
+A #169 exige leitor 17 e escritor 34. Atualize o servidor antes do daemon e da CLI. Um servidor anterior não pode retomar escritas sobre o banco migrado. Os RPCs de espera técnica exigem v22. O RPC anterior de escalada preserva análise e troca de executor e recusa modo impedido com `operacao_incompativel_versao` para evitar criar uma espera sem condição ou prazo. As cinco causas existentes de transição impedida continuam disponíveis.
 
 Antes de integrar PRs paralelas que usem os mesmos números, conferir a ordem na main, renumerar somente migrations inéditas, recompor a restrição dos tipos de evento e rever pisos, verificações de schema, janela publicada, versão de introdução de cada método e binários históricos do CI.
 

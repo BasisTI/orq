@@ -631,7 +631,7 @@ func (s *Store) ConsultarContexto(ctx context.Context, coord *Coordenador, f Fil
 
 		// Montar todas as US na ordem da onda antes de recortar.
 		porUS := map[string][]EsperaTecnica{}
-		if s.ultima >= 33 {
+		if s.ultima >= 34 {
 			esperas, err := s.esperasTx(ctx, tx, o.ID, `AND e.encerrada_em IS NULL AND EXISTS (
  SELECT 1 FROM us u WHERE (u.onda_id,u.projeto,u.ref,u.ciclo)=(e.onda_id,e.projeto,e.ref,e.ciclo)
  AND u.status<>'done') ORDER BY e.id`)

@@ -1,5 +1,5 @@
 -- orq:leitor-minimo 17
--- orq:escritor-minimo 33
+-- orq:escritor-minimo 34
 -- Escritores antigos ignoram o veto antes de reservar e enviar.
 ALTER TABLE acompanhamento_evento DROP CONSTRAINT acompanhamento_evento_tipo_check,
  ADD CONSTRAINT acompanhamento_evento_tipo_check CHECK (tipo IN (

@@ -69,14 +69,14 @@ var argsGH = []string{"api", "repos/BasisTI/orq/pulls/1"}
 
 func TestConsultarMRPelasForjas(t *testing.T) {
 	c := novoCenario(t)
-	c.responder("glab", `{"state":"opened","draft":false,"detailed_merge_status":"mergeable","merged_at":null,"web_url":"`+urlGL+`"}`, false, argsGL...)
-	c.responder("gh", `{"state":"closed","draft":false,"merged":true,"mergeable_state":"unknown","html_url":"`+urlGH+`"}`, false, argsGH...)
+	c.responder("glab", `{"state":"opened","sha":"`+strings.Repeat("a", 40)+`","draft":false,"detailed_merge_status":"mergeable","merged_at":null,"web_url":"`+urlGL+`"}`, false, argsGL...)
+	c.responder("gh", `{"state":"closed","head":{"sha":"`+strings.Repeat("b", 40)+`"},"draft":false,"merged":true,"mergeable_state":"unknown","html_url":"`+urlGH+`"}`, false, argsGH...)
 	v, err := c.e.F.ConsultarMR(context.Background(), urlGL)
-	if err != nil || v.Estado != "pronta" {
+	if err != nil || v.Estado != "pronta" || v.SHA != strings.Repeat("a", 40) {
 		t.Fatalf("gitlab = %+v, %v", v, err)
 	}
 	v, err = c.e.F.ConsultarMR(context.Background(), urlGH)
-	if err != nil || v.Estado != "mesclada" {
+	if err != nil || v.Estado != "mesclada" || v.SHA != strings.Repeat("b", 40) {
 		t.Fatalf("github = %+v, %v", v, err)
 	}
 	if got := c.chamadas("glab"); len(got) != 1 || strings.Join(got[0], " ") != strings.Join(argsGL, " ") {

@@ -28,7 +28,27 @@ func (p *Produtor) Ciclo(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// O produtor legado também roda sem máquina registrada. Só o daemon
+	// identificado pode avaliar ou recolher ocorrências na sua máquina.
+	identificada := false
+	for _, m := range snap.Maquinas {
+		if m.Esta {
+			identificada = true
+			break
+		}
+	}
 	var primeiroErro error
+	avaliar := func(id int64) {
+		if !identificada {
+			return
+		}
+		c, cancel := context.WithTimeout(ctx, PrazoPorAlvoPadrao)
+		defer cancel()
+		if err := p.St.AvaliarVigilancia(c, id); err != nil && primeiroErro == nil {
+			primeiroErro = err
+		}
+	}
+	avaliar(0)
 	for _, coord := range snap.Coordenadores {
 		for _, o := range coord.Ondas {
 			if o.EncerradaEm != nil {
@@ -39,6 +59,7 @@ func (p *Produtor) Ciclo(ctx context.Context) error {
 			}
 			alvos, err := p.descobrirAlvosOnda(ctx, o)
 			if err != nil {
+				avaliar(o.ID)
 				if primeiroErro == nil {
 					primeiroErro = err
 				}
@@ -69,6 +90,7 @@ func (p *Produtor) Ciclo(ctx context.Context) error {
 					primeiroErro = errObs
 				}
 			}
+			avaliar(o.ID)
 			if len(alvos) == 0 {
 				// Mesmo sem alvos ativos de worker, verifica reservas próximas de vencer na onda.
 				_, _ = p.St.VerificarReservasAcompanhamento(ctx, o.ID, p.Config.normalizar().MargemReserva)
@@ -135,6 +157,9 @@ func (p *Produtor) descobrirAlvosOnda(ctx context.Context, o central.Onda) ([]Al
 		}
 		if desp, ok := despPorReserva[r.ID]; ok {
 			alvo.DespachoID = desp.ID
+			if desp.VersaoEntrega > 0 {
+				alvo.VersaoEntrega = desp.VersaoEntrega
+			}
 			if desp.Rodada > 0 {
 				alvo.Rodada = desp.Rodada
 			}

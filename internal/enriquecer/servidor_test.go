@@ -83,6 +83,7 @@ func TestServidorEnriqueceMRGitLabGitHubETaiga(t *testing.T) {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"state":                 "opened",
+			"sha":                   strings.Repeat("a", 40),
 			"draft":                 false,
 			"detailed_merge_status": "mergeable",
 			"web_url":               "https://gitlab.exemplo/basis/app/-/merge_requests/12",
@@ -101,6 +102,7 @@ func TestServidorEnriqueceMRGitLabGitHubETaiga(t *testing.T) {
 		case "/repos/BasisTI/orq/pulls/99":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"state":           "open",
+				"head":            map[string]string{"sha": strings.Repeat("b", 40)},
 				"draft":           false,
 				"merged":          false,
 				"mergeable_state": "unstable",
@@ -237,6 +239,16 @@ func TestServidorEnriqueceMRGitLabGitHubETaiga(t *testing.T) {
 	}
 	if len(gotUS.MRs) != 2 {
 		t.Fatalf("MRs = %d", len(gotUS.MRs))
+	}
+	cache, err := st.LerCache(ctx, central.FonteMR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for url, sha := range map[string]string{urlGL: strings.Repeat("a", 40), urlGH: strings.Repeat("b", 40)} {
+		var v central.ValorMR
+		if json.Unmarshal(cache[url].Valor, &v) != nil || v.SHA != sha {
+			t.Errorf("SHA da MR %s não chegou ao cache", url)
+		}
 	}
 	mrGL, mrGH := gotUS.MRs[0], gotUS.MRs[1]
 	if mrGL.Estado == nil || *mrGL.Estado != "pronta" || mrGL.Pipeline == nil || *mrGL.Pipeline != "sucesso" || mrGL.Aprovacao == nil || *mrGL.Aprovacao != "aprovada" {

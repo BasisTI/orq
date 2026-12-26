@@ -52,7 +52,7 @@ type US struct {
 func (s *Store) carregarUS(ctx context.Context, q querier, clause string, args ...any) ([]US, error) {
 	veto := "us.status <> 'done' AND " + vetoUS
 	// OpenCom também permite simular um leitor anterior à tabela de esperas.
-	if s.ultima < 33 {
+	if s.ultima < 34 {
 		veto = "FALSE"
 	}
 	rows, err := q.QueryContext(ctx, `SELECT projeto, ref, onda_id, posicao, status, ciclo, pane_id, papel, rodada, modelo, esforco, modelo_executor, esforco_executor, modelo_revisor, esforco_revisor, espera_motivo, atualizado_em, `+veto+` FROM us `+clause+` ORDER BY onda_id, posicao`, args...)
@@ -328,7 +328,7 @@ func (s *Store) atualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if err != nil {
 			return err
 		}
-		if s.ultima >= 33 && (m.Status == "done" || atual.Status == "wait" && m.Status != "wait") {
+		if s.ultima >= 34 && (m.Status == "done" || atual.Status == "wait" && m.Status != "wait") {
 			if err := validarSemEspera(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
 				return err
 			}

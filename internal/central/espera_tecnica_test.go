@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"testing/fstest"
+
 	"time"
 
 	"github.com/BasisTI/orq/internal/pgteste"
@@ -256,14 +256,14 @@ func TestEsperaTecnicaTransicoes(t *testing.T) {
 }
 
 func TestEsperaTecnicaMigracao(t *testing.T) {
+	for _, schema := range []int{32, 33} {
+		t.Run(fmt.Sprintf("schema_%d", schema), func(t *testing.T) { testarMigracaoEspera(t, schema) })
+	}
+}
+func testarMigracaoEspera(t *testing.T, schema int) {
 	ctx := context.Background()
 	url := pgteste.Novo(t)
-	fs := migrationsMais(t, "").(fstest.MapFS)
-	for nome := range fs {
-		if nome >= "migrations/0033" {
-			delete(fs, nome)
-		}
-	}
+	fs := migracoesAte(t, schema)
 	antigo, err := OpenCom(ctx, url, Opcoes{Migracoes: fs})
 	if err != nil {
 		t.Fatal(err)
@@ -282,12 +282,23 @@ func TestEsperaTecnicaMigracao(t *testing.T) {
 	if _, err := antigo.ConsultarContexto(ctx, nil, FiltroContexto{OndaID: 1}); err != nil {
 		t.Fatal(err)
 	}
+	if schema == 33 {
+		if _, err := antigo.ConsultarVigilancia(ctx, 1, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
 	antigo.Close()
 	s, err := Open(ctx, url)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	if estado, err := s.Versoes(ctx); err != nil || estado.Banco != 34 || estado.EscritorMinimo != 34 || estado.LeitorMinimo != 17 {
+		t.Fatal(estado, err)
+	}
+	if _, err := s.ConsultarVigilancia(ctx, 1, nil); err != nil {
+		t.Fatal(err)
+	}
 	cc, err := s.ConsultarContexto(ctx, nil, FiltroContexto{OndaID: 1})
 	if err != nil || cc.US[1].ProximaAcao.Acao == "reavaliar_impedimento" {
 		t.Fatal(cc, err)
@@ -498,5 +509,35 @@ func TestEsperaTecnicaCoordenadorR2(t *testing.T) {
 	es, err := s.ConsultarEsperasTecnicas(ctx, o.ID, &u)
 	if err != nil || len(es) != 1 || es[0].EscaladaEm == "" {
 		t.Fatal(es, err)
+	}
+}
+
+func TestEsperaTecnicaVigilanciaR3(t *testing.T) {
+	v := prepararVigilancia(t)
+	ctx := t.Context()
+	p := pedidoTecnico(Onda{ID: v.obs.OndaID})
+	registrar := func() EsperaTecnica {
+		e, err := v.s.RegistrarEsperaTecnica(ctx, nil, *v.obs.US, p)
+		exigirV(t, err)
+		return e
+	}
+	primeira := registrar()
+	v.passar(2)
+	v.registrar(v.obs)
+	v.passar(1)
+	if d := v.avaliar(); d.Situacao != "observando" {
+		t.Fatal(d)
+	}
+	_, err := v.s.ResolverEsperaTecnica(ctx, nil, *v.obs.US, PedidoEspera{OndaID: p.OndaID, Ciclo: 1, ID: primeira.ID, Revisao: 1, Chave: "resolver-primeira", Evidencia: "verificada"})
+	exigirV(t, err)
+	p.Chave = "segunda"
+	segunda := registrar()
+	if d := v.avaliar(); d.Motivo != "espera_registrada" {
+		t.Fatal(d)
+	}
+	_, err = v.s.ResolverEsperaTecnica(ctx, nil, *v.obs.US, PedidoEspera{OndaID: p.OndaID, Ciclo: 1, ID: segunda.ID, Revisao: 1, Chave: "resolvida", Evidencia: "reavaliada"})
+	exigirV(t, err)
+	if d := v.avaliar(); d.Situacao != "observando" || primeira.ID == segunda.ID {
+		t.Fatal(d)
 	}
 }

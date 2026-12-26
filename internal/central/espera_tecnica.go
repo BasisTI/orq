@@ -380,7 +380,7 @@ func (s *Store) alterarEsperaTx(ctx context.Context, tx *tx, coord string, e Esp
 func mesmoPrazo(a, b *time.Time) bool { return a == b || a != nil && b != nil && a.Equal(*b) }
 
 func (s *Store) encerrarEsperasTx(ctx context.Context, tx *tx, onda int64, coord, motivo, filtro string, args ...any) error {
-	if s.ultima < 33 {
+	if s.ultima < 34 {
 		return nil
 	}
 	lista, err := s.esperasTx(ctx, tx, onda, "AND e.encerrada_em IS NULL "+filtro, args...)
@@ -430,7 +430,7 @@ func (s *Store) VerificarEsperasTecnicas(ctx context.Context, onda int64) ([]Eve
 		if err := validarVerificacao(ctx, tx, onda); err != nil {
 			return err
 		}
-		if s.ultima < 33 {
+		if s.ultima < 34 {
 			return nil
 		}
 		return tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM espera_tecnica e WHERE e.onda_id=? `+pendenteEsperaSQL+`)`, onda, s.Now().UTC()).Scan(&pendente)
