@@ -288,7 +288,13 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 					}
 					continue
 				} else if vr.Motivo != "arquivo_temporario_ignorado" && vr.Motivo != "ausente" && vr.Motivo != "vazio_ou_nao_regular" {
-					// Relatório inválido: emite aviso mas nunca libera revisão.
+					// O alvo é a fonte preferencial de identidade para um arquivo inválido.
+					pr := alvo.PREsperada
+					if pr == "" {
+						if mr, err := refs.ParseMR(vr.PRURL); err == nil {
+							pr = mr.URL
+						}
+					}
 					_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
 						OndaID:         alvo.OndaID,
 						US:             &alvo.US,
@@ -301,6 +307,8 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 						Tipo:           central.TipoEventoRelatorioInvalido,
 						OcorridoEm:     agoraStr,
 						Evidencia: central.EvidenciaObservacaoLocal{
+							PRURL:          pr,
+							VersaoEntrega:  alvo.VersaoEntrega,
 							RelatorioHash:  vr.SHA256,
 							RelatorioPapel: alvo.Papel,
 							MotivoCodigo:   vr.Motivo,

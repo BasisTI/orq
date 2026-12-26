@@ -66,6 +66,9 @@ func TestVigilanciaWorkerRetidoReinicio(t *testing.T) {
 		t.Fatal(ler())
 	}
 	exigirV(t, s2.AvaliarVigilancia(ctx, o.ID))
+	if depois := ler(); depois.Ocorrencia != d.Ocorrencia || depois.Desde != d.Desde || depois.Duracao != 691 || depois.Situacao != "nao_confirmado" {
+		t.Errorf("lacuna alterou ocorrência: %+v", depois)
+	}
 	*agora = agora.Add(time.Second)
 	exigirV(t, s.SalvarEstadoObservacaoAcompanhamento(ctx, st))
 	req := PedidoConsultaAcompanhamento{US: &u, Consumidor: "coordenador", OferecerLote: true}

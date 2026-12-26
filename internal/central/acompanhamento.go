@@ -862,7 +862,8 @@ func chaveDedupObservacaoLocal(ondaID int64, projeto string, ref, ciclo, rodada 
 		}
 		return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:%s:%s:%s", ondaID, usParte, ciclo, rodada, ev.RelatorioPapel, tipo, ev.SHAAlvo, ev.RelatorioHash)
 	case TipoEventoRelatorioInvalido:
-		return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:%s:%s", ondaID, usParte, ciclo, rodada, tipo, ev.RelatorioHash, ev.MotivoCodigo)
+		// O mesmo arquivo pode ser rejeitado em PRs, tentativas e versões distintas.
+		return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:res%d:g%d:d%d:v%d:%q:%s:%s", ondaID, usParte, ciclo, rodada, tipo, reservaID, reservaGeracao, despachoID, max(1, ev.VersaoEntrega), strings.ToLower(strings.TrimSpace(ev.PRURL)), ev.RelatorioHash, ev.MotivoCodigo)
 	case TipoEventoFimBackground:
 		return fmt.Sprintf("obs:%d:%s:c%d:r%d:res%d:g%d:%s:%s", ondaID, usParte, ciclo, rodada, reservaID, reservaGeracao, tipo, ev.FimTestesEm)
 	case TipoEventoWorkerParado, TipoEventoWorkerBloqueado, TipoEventoPaneSumido:
@@ -1241,6 +1242,25 @@ func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcom
 		}
 
 		if vencida {
+			// A observação tardia não entra na fila da #149. Fixar a posição
+			// relativa aos eventos já registrados, inclusive dentro do mesmo segundo.
+			var apos int64
+			if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(seq),0) FROM acompanhamento_evento WHERE onda_id=?`, obs.OndaID).Scan(&apos); err != nil {
+				return err
+			}
+			evMap["apos_seq"] = apos
+			// Derivar a identidade da tentativa validada, sem aceitar outro alvo
+			// enviado no estado local nem persistir sessão ou pane do produtor.
+			if obs.EstadoLocal != nil {
+				st := *obs.EstadoLocal
+				st.ReservaID, st.ReservaGeracao = obs.ReservaID, obs.ReservaGeracao
+				st.Rodada, st.Papel = obs.Rodada, obs.Papel
+				st.EstadoObservado = ObsEstadoEntregaTardia
+				st.RelatorioHash = &obs.Evidencia.RelatorioHash
+				if err := s.gravarEstadoObservacaoTx(ctx, tx, maqEfetiva, obs.OndaID, proj, refNum, ciclo, st); err != nil {
+					return err
+				}
+			}
 			hist, err := s.obterOuCriarHistoriaTx(ctx, tx)
 			if err != nil {
 				return err
@@ -1304,7 +1324,7 @@ func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcom
 						evInv[k] = v
 					}
 				}
-				evidInv := EvidenciaObservacaoLocal{RelatorioHash: hashNovo, MotivoCodigo: MotivoResultadoDivergenteTentativa}
+				evidInv := EvidenciaObservacaoLocal{PRURL: obs.Evidencia.PRURL, VersaoEntrega: obs.Evidencia.VersaoEntrega, RelatorioHash: hashNovo, MotivoCodigo: MotivoResultadoDivergenteTentativa}
 				out, novo, err = s.emitirEventoAcompanhamentoTx(ctx, tx, novoEventoAcomp{
 					chaveDedup:   chaveDedupObservacaoLocal(obs.OndaID, proj, refNum, ciclo, obs.Rodada, obs.ReservaID, obs.ReservaGeracao, obs.DespachoID, TipoEventoRelatorioInvalido, evidInv),
 					ondaID:       obs.OndaID,

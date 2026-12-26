@@ -33,14 +33,14 @@ func TestVigilanciaEntregaPorPR(t *testing.T) {
 		executar(`INSERT INTO reserva(onda_id,projeto,ref,classe,papel,dono,chave_idempotente,geracao,estado,criada_em,renovada_em,vence_em)
  VALUES(1,'orq',148,'revisor','revisao','vig',$1,1,'ativa',$2,$2,$3)`, pr, s.agora(), agora.Add(time.Minute).Format(time.RFC3339))
 		zero := 0
-		obs := ObservacaoLocalAcompanhamento{OndaID: o.ID, US: &u, Ciclo: 2, Rodada: 1, Papel: "revisao", ReservaID: int64(i + 1), ReservaGeracao: 1, Tipo: TipoEventoRelatorioEntregue, Evidencia: EvidenciaObservacaoLocal{RelatorioHash: strings.Repeat("b", 64), SHAAlvo: sha, PRURL: pr, RelatorioVeredito: "aprovada", AchadosBloqueantes: &zero, AchadosSerios: &zero}}
+		obs := ObservacaoLocalAcompanhamento{OndaID: o.ID, US: &u, Ciclo: 2, Rodada: 1, Papel: "revisao", ReservaID: int64(i + 1), ReservaGeracao: 1, Tipo: TipoEventoRelatorioEntregue, Evidencia: EvidenciaObservacaoLocal{RelatorioHash: strings.Repeat("b", 64), SHAAlvo: sha, PRURL: strings.ToLower(pr), RelatorioVeredito: "aprovada", AchadosBloqueantes: &zero, AchadosSerios: &zero}}
 		_, _, err = s.RegistrarObservacaoAcompanhamento(ctx, obs)
 		exigirV(t, err)
 		executar("UPDATE reserva SET estado='liberada',liberada_em=$1", s.agora())
 	}
-	executar(`INSERT INTO revisao_pr_aprovacao(projeto,ref,onda_id,ciclo,rodada,pr_url,sha,aprovada_em) VALUES('orq',148,1,2,1,$1,$2,$3)`, prs[0], sha, s.agora())
+	executar(`INSERT INTO revisao_pr_aprovacao(projeto,ref,onda_id,ciclo,rodada,pr_url,sha,aprovada_em) VALUES('orq',148,1,2,1,$1,$2,$3)`, strings.ToLower(prs[0]), strings.ToUpper(sha), s.agora())
 	executar(`INSERT INTO transicao_execucao(chave_idempotente,conteudo_hash,onda_id,projeto,ref,ciclo,rodada,origem_etapa,pr_url,sha,papel_produtor,reserva_produtora_id,reserva_produtora_geracao,coordenador,titular_execucao,estado,criado_em,atualizado_em)
- VALUES('k','h',1,'orq',148,2,1,'revisao',$1,$2,'revisao',2,1,'vig','vig','em_andamento',$3,$3)`, prs[1], sha, s.agora())
+ VALUES('k','h',1,'orq',148,2,1,'revisao',$1,$2,'revisao',2,1,'vig','vig','em_andamento',$3,$3)`, strings.ToLower(prs[1]), strings.ToUpper(sha), s.agora())
 	ler := func() DiagnosticoVigilancia {
 		t.Helper()
 		ds, err := s.ConsultarVigilancia(ctx, o.ID, &u)
@@ -55,14 +55,14 @@ func TestVigilanciaEntregaPorPR(t *testing.T) {
 		exigirV(t, s.AvaliarVigilancia(ctx, o.ID))
 	}
 	avaliar()
-	if d := ler(); len(d.Entregas) != 1 || d.Entregas[0].PR != prs[1] || d.Motivo != "transicao_sem_progresso" {
+	if d := ler(); len(d.Entregas) != 1 || d.Entregas[0].PR != prs[1] || d.Motivo != "progresso_no_alvo" || d.Situacao != "em_curso" {
 		t.Fatal(d)
 	}
 	for range 19 {
 		*agora = agora.Add(time.Minute)
 		avaliar()
 	}
-	if d := ler(); d.Ocorrencia != 0 || d.Duracao != 1140 {
+	if d := ler(); d.Ocorrencia != 0 || d.Duracao != 1140 || d.Motivo != "transicao_sem_progresso" {
 		t.Fatal(d)
 	}
 	*agora = agora.Add(20 * time.Second)
@@ -74,7 +74,14 @@ func TestVigilanciaEntregaPorPR(t *testing.T) {
 	avaliar()
 	*agora = agora.Add(time.Minute)
 	avaliar()
-	if d := ler(); d.Ocorrencia == 0 || d.Duracao != 1200 {
+	if d := ler(); d.Ocorrencia == 0 || d.Duracao != 1200 || d.Motivo != "sem_evidencia_no_alvo_em_working" {
+		t.Fatal(d)
+	}
+	aberta := ler()
+	*agora = agora.Add(time.Second)
+	executar("UPDATE transicao_execucao SET atualizado_em=$1", s.agora())
+	avaliar()
+	if d := ler(); d.Desde != aberta.Desde || d.Ocorrencia != aberta.Ocorrencia || d.Duracao != 1201 {
 		t.Fatal(d)
 	}
 	executar("UPDATE transicao_execucao SET estado='aguardando_ci'")

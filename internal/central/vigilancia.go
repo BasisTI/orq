@@ -159,12 +159,10 @@ func (s *Store) ondaVigilancia(ctx context.Context, tx *tx, id int64) (ondaVigia
 	o.dono = dono
 	var pulso string
 	var versao int
-	var suspensa bool
 	err = tx.QueryRowContext(ctx, `SELECT o.coordenador,coalesce(o.maquina_id,0),o.encerrada_em IS NOT NULL,
- coalesce(m.ultimo_heartbeat,''),coalesce(m.api_pulso_versao,d.versao_cliente,0),
- EXISTS(SELECT 1 FROM suspensao WHERE maquina_id=coalesce(o.maquina_id,0) AND ferramenta='herdr')
+ coalesce(m.ultimo_heartbeat,''),coalesce(m.api_pulso_versao,d.versao_cliente,0)
  FROM onda o LEFT JOIN maquina m ON o.maquina_id=m.id
- LEFT JOIN maquina_api_diagnostico d ON d.maquina_id=m.id AND d.componente='daemon' WHERE o.id=?`, id).Scan(&o.coord, &o.maquina, &o.encerrada, &pulso, &versao, &suspensa)
+ LEFT JOIN maquina_api_diagnostico d ON d.maquina_id=m.id AND d.componente='daemon' WHERE o.id=?`, id).Scan(&o.coord, &o.maquina, &o.encerrada, &pulso, &versao)
 	if err != nil {
 		return o, err
 	}
@@ -173,8 +171,6 @@ func (s *Store) ondaVigilancia(ctx context.Context, tx *tx, id int64) (ondaVigia
 		return o, err
 	}
 	switch {
-	case suspensa:
-		o.falha = "suspensao"
 	case o.maquina > 0 && !recenteVigilancia(o.agora, pulso, s.offlineApos()):
 		o.falha = "maquina_offline"
 	case o.maquina > 0 && versao < 20:
@@ -237,7 +233,7 @@ func (s *Store) projetarVigilancia(ctx context.Context, tx *tx, o ondaVigiada, f
 			}
 			if a.Ocorrencia != 0 {
 				a.Situacao = "alerta"
-				if a.incerto || !a.candidato {
+				if a.incerto || !a.candidato || a.valida != a.Ultima {
 					a.Situacao = "nao_confirmado"
 				}
 			}
@@ -258,6 +254,15 @@ func (a *alvoVigiado) avancar(o ondaVigiada) bool {
 	agora := o.agora.Format(time.RFC3339)
 	if agora == a.Ultima && !a.fim {
 		return false
+	}
+	// Depois de abrir, a origem da ocorrência é imutável. Uma falha
+	// retira a confirmação, e só uma resolução encerra sua duração.
+	if a.Ocorrencia != 0 && (a.candidato || a.incerto) {
+		a.Ultima = agora
+		if !a.incerto {
+			a.valida = agora
+		}
+		return true
 	}
 	if !recenteVigilancia(o.agora, a.valida, lacunaVigilancia) || agora < a.Ultima || a.historia != o.historia || a.avancou > a.progresso {
 		a.Desde = ""
@@ -295,6 +300,9 @@ func (s *Store) persistirVigilancia(ctx context.Context, tx *tx, o ondaVigiada, 
 		limite = 1200
 	}
 	if a.candidato && a.Ocorrencia == 0 && segundosVigilancia(o.agora, a.Desde) >= limite {
+		if o.pane == "working" {
+			a.Motivo = "sem_evidencia_no_alvo_em_working"
+		}
 		a.geracao++
 		err := tx.QueryRowContext(ctx, `INSERT INTO vigilancia_ocorrencia(onda_id,projeto,ref,ciclo,geracao,aberta_em,motivo) VALUES(?,?,?,?,?,?,?) RETURNING id`, o.id, a.us.Projeto, a.us.Ref, a.Ciclo, a.geracao, a.Ultima, a.Motivo).Scan(&a.Ocorrencia)
 		if err != nil {

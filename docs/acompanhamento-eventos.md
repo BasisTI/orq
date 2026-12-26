@@ -61,12 +61,18 @@ passada, mesmo quando já não há ondas abertas no snapshot.
 - Uma entrega válida pendente tem prioridade. Ler o evento, confirmar o cursor
   ou renovar a reserva não comprova processamento. A Store verifica a cabeça
   de cada PR, a versão, a rodada, o ciclo e a tentativa. Uma revisão manual
-  sem identificação da PR só serve para PR única. Uma transição presa em
+  sem identificação da PR só serve para PR única. Sem SHA, precisa ter
+  vínculo com a reserva ou, na ausência de vínculo, data igual ou posterior
+  à entrega. Uma invalidação precisa ser posterior na sequência e corresponder
+  à tentativa, versão e PR informada. Uma resposta parcial da forja preserva
+  a idade do último SHA observado enquanto a PR continua aberta. Uma transição presa em
   `em_andamento` continua pendente. O relatório validado depois do vencimento
   fica em `vigilancia_entrega`, fora do fluxo acionável. Não libera capacidade
   nem autoriza nova execução.
 - Dependências, ordem estrita, decisões abertas e pendências com resposta ainda
-  devida explicam a espera. Em lote, importa a resposta de cada item.
+  devida explicam a espera. Em qualquer status aberto, o último registro
+  de espera explícita precisa ser posterior às entregas pendentes para
+  justificá-las. Atualizar outro campo da US não renova essa espera. Em lote, importa a resposta de cada item.
   A presença do pane por si só não comprova acompanhamento. Sem pane registrado
   o diagnóstico informa `sem_pane`. Atividade manual sem sinal observável pode
   exigir conferência humana.
@@ -75,10 +81,15 @@ passada, mesmo quando já não há ondas abertas no snapshot.
 
 A janela começa na primeira observação confiável. O limiar é de 10 minutos,
 ou 20 minutos quando o coordenador está trabalhando sem progresso atribuível.
-O relógio é o da Store. Uma leitura vencida do Herdr pausa a contagem e
-exige confirmação saudável. Mais de 90 segundos sem amostra válida, regressão
+O relógio é o da Store. Despacho, transição, mudança de status, revisão
+e tratamento de pendências contam como progresso na US. A importação
+automática de pendência fica de fora. Criação e renovação de reserva contam
+somente para o worker da tentativa. Com o coordenador em `working`, o alerta
+aos 20 minutos informa falta de evidência no alvo.
+Uma leitura vencida do Herdr, uma amostra repetida do worker ou uma falha
+transitória pausam a contagem até a próxima confirmação saudável. Mais de 90 segundos sem amostra válida, regressão
 do relógio, máquina offline ou suspensão interrompem a janela. Perda de sinal
-preserva a ocorrência como `nao_confirmado`. A vigilância nunca envia prompts,
+preserva a ocorrência como `nao_confirmado` e mantém sua data de início. A vigilância nunca envia prompts,
 executa transições ou recupera cursores. A retomada multi-onda cabe à #168.
 
 A API v20 aceita clientes v18–20. Os RPCs `AvaliarVigilancia`,

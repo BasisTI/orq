@@ -322,6 +322,8 @@ func (s *Store) gravarCache(ctx context.Context, tx *tx, fonte, chave string, va
 type valorMRCache struct {
 	ValorMR
 	DonoID string `json:"dono_id,omitempty"`
+	// SHAEm preserva a idade da cabeça quando só o estado foi atualizado.
+	SHAEm string `json:"sha_em,omitempty"`
 }
 
 // GravarMR registra a consulta de uma MR e, sem erro, passa o estado para as linhas da MR. A
@@ -344,7 +346,7 @@ func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *E
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		var vAnt ValorMR
+		var vAnt valorMRCache
 		temAnt := ant != nil && json.Unmarshal([]byte(*ant), &vAnt) == nil
 		filtroDono, argsDono := condicaoDono(soProprias(ctx), "onda.dono_id")
 
@@ -372,6 +374,17 @@ func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *E
 				}
 			}
 		} else {
+			var shaEm string
+			// Uma resposta parcial não confirma novamente o SHA. Não herdar a
+			// cabeça através de fechamento, merge ou reabertura.
+			if valor.SHA == "" && temAnt && antEm != nil && validarHexSHA(vAnt.SHA, true) &&
+				valor.Estado != "mesclada" && valor.Estado != "fechada" && vAnt.Estado != "mesclada" && vAnt.Estado != "fechada" {
+				valor.SHA = vAnt.SHA
+				shaEm = vAnt.SHAEm
+				if shaEm == "" {
+					shaEm = *antEm
+				}
+			}
 			if valor.SituacaoErro != nil {
 				// A consulta extra falhou: o estado é novo, pipeline e aprovação são os do último
 				// valor bom (se houve), com a falha ao lado.
@@ -386,7 +399,7 @@ func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *E
 			} else if valor.Pipeline != "" || valor.Aprovacao != "" {
 				valor.SituacaoEm = s.agora()
 			}
-			if err := s.gravarCache(ctx, tx, FonteMR, url, valorMRCache{ValorMR: valor, DonoID: donoID}, nil); err != nil {
+			if err := s.gravarCache(ctx, tx, FonteMR, url, valorMRCache{ValorMR: valor, DonoID: donoID, SHAEm: shaEm}, nil); err != nil {
 				return err
 			}
 		}
