@@ -40,6 +40,7 @@ func TestEventosComunsEmPortugues(t *testing.T) {
 		titulo, frase, partes, citacao string
 		link                           string
 	}{
+		{tipo: "revisao.variantes_validadas", raw: `{"lote_id":8,"quantidade":2,"caso":"omitido","evidencia":"omitida"}`, titulo: "Validação de variantes registrada", frase: "Lote 8 · 2 variantes"},
 		{tipo: "us.status", raw: `{"de":"exec","para":"rev","status":"rev","papel":"revisao","rodada":2,"modelo":"claude-fable-5-2","esforco":"high","modelo_antes":"gpt-5","pane_id":"wA:p1"}`,
 			titulo: "Status da US", frase: "De execução para revisão", partes: "[papel|revisão][rodada|2][modelo|claude-fable-5-2 · high][modelo anterior|gpt-5]"},
 		{tipo: "us.status", raw: `{"status":"exec","modelo_executor":"claude-fable-5-2","forcado":true,"motivo":"voltou da revisão"}`,

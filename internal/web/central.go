@@ -300,6 +300,7 @@ var camposDoDiario = map[string][]string{
 	"us.retomada_em_envio":        {"ciclo", "rodada", "papel", "tentativa", "chave", "modo", "motivo", "reserva_id", "geracao", "pr_url", "sha", "max_tentativas", "status"},
 	"us.retomada_atualizada":      {"ciclo", "rodada", "papel", "tentativa", "chave", "modo", "motivo", "pr_url", "status", "impedimento"},
 	"us.retomada_impedida":        {"ciclo", "rodada", "papel", "tentativa", "chave", "modo", "motivo", "pr_url", "status", "impedimento"},
+	"revisao.variantes_validadas": {"lote_id", "ciclo", "rodada", "quantidade"},
 	"us.achado":                   {"ciclo", "rodada", "pr_url", "classe_causa", "severidade", "variante", "sha", "modelo", "regressao", "falso_aceite", "ocorrencias", "acao"},
 	"us.pr_aprovada":              {"ciclo", "rodada", "versao", "pr_url", "sha", "modelo"},
 	"us.classe_escalada":          {"ciclo", "rodada", "pr_url", "classe_causa", "sequencia", "escalada_codigo", "natureza", "estagio", "ocorrencias", "acao"},

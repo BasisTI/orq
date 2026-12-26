@@ -90,7 +90,7 @@ func novaRefOperacaoBase148(ondaID int64, u refs.US, ciclo, rodada int, papel st
 }
 
 func novaRefOperacaoConsolidada148(ondaID int64, u refs.US, ciclo, rodada int, papel string, tentativa int) refOperacaoMedicao148 {
-	chave := central.ChaveDespachoExecucao(ondaID, u.Projeto, u.Ref, ciclo, rodada, papel, tentativa)
+	chave := central.ChaveDespachoExecucao(ondaID, u.Projeto, u.Ref, ciclo, rodada, papel, tentativa, prMedicao148)
 	return refOperacaoMedicao148{
 		Fluxo:            "consolidado",
 		RefInterna:       "despacho:" + chave,
@@ -272,7 +272,9 @@ func validarLadoContraCenario(esp cenarioEsperado148, l ladoMedicao148) error {
 			return fmt.Errorf("fase[%d] divergente (%q != %q)", i, fasesObs[i], fasesEsp[i])
 		}
 	}
-	if l.PRURL != esp.PRURL || l.SHA != esp.SHA {
+	prObtida, errObtida := refs.IdentidadePR(l.PRURL)
+	prEsperada, errEsperada := refs.IdentidadePR(esp.PRURL)
+	if errObtida != nil || errEsperada != nil || prObtida != prEsperada || l.SHA != esp.SHA {
 		return fmt.Errorf("PR/SHA divergente do cenário esperado (%q/%q vs %q/%q)", l.PRURL, l.SHA, esp.PRURL, esp.SHA)
 	}
 	if l.FamiliaExecutor == "" || l.FamiliaRevisor == "" || l.FamiliaExecutor == l.FamiliaRevisor {

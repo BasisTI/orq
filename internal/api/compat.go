@@ -18,9 +18,10 @@ import (
 // (encerrando v10/v11/v12); na v16, sobe para v14 (encerrando v13).
 // Na v18, o piso era v16 (faixa 16..18), encerrando v15; na v19, sobe para v17 (faixa
 // contínua 17..19), encerrando v16 e cobrindo as versões publicadas 17, 18 e 19.
-const VersaoMinima = 17
+// Na v20 a janela cobre v18–20.
+const VersaoMinima = 18
 
-var versoesPublicadasJanela = []int{17, 18, 19}
+var versoesPublicadasJanela = []int{18, 19, 20}
 
 // Cabeçalhos informativos de compatibilidade e aviso antecipado enviados nas respostas HTTP,
 // além do cabeçalho opcional X-Orq-Componente enviado por clientes v14+ ("daemon" ou "cli").
@@ -116,12 +117,13 @@ func EncerraEmCom(atual, minima, cliente int, publicadas []int) int {
 // Qualquer tentativa de um cliente anterior é recusada antes de qualquer efeito, preservando as
 // demais operações suportadas pela versão dele.
 var versaoMinimaMetodo = map[string]int{
-	"SolicitarRetomada":                     11,
-	"AtualizarRetomada":                     11,
-	"ListarRetomadas":                       11,
-	"AprovarPR":                             11,
-	"RegistrarAchadoRevisao":                11,
-	"RegistrarDecisaoClasse":                11,
+	"SolicitarRetomada":           11,
+	"AtualizarRetomada":           11,
+	"ListarRetomadas":             11,
+	"AprovarPR":                   11,
+	"RegistrarAchadoRevisao":      11,
+	"RegistrarDecisaoClasse":      11,
+	"ConsultarValidacaoVariantes": 20, "RegistrarValidacaoVariantes": 20,
 	"ConsultarRecorrencia":                  11,
 	"RegistrarIntervencaoDespacho":          12,
 	"AbrirDecisaoReenvio":                   13,
@@ -328,11 +330,12 @@ var metodosCLIExclusivos = map[string]bool{
 	"AprovarPR":                    true,
 	"RegistrarAchadoRevisao":       true,
 	"RegistrarDecisaoClasse":       true,
-	"ConsultarRecorrencia":         true,
-	"AssinarCI":                    true,
-	"CancelarAssinaturaCI":         true,
-	"ConsultarMetricasCI":          true,
-	"Diario":                       true,
+	"ConsultarValidacaoVariantes":  true, "RegistrarValidacaoVariantes": true,
+	"ConsultarRecorrencia": true,
+	"AssinarCI":            true,
+	"CancelarAssinaturaCI": true,
+	"ConsultarMetricasCI":  true,
+	"Diario":               true,
 }
 
 // ClassificarOrigem classifica o pedido HTTP separando origem declarada (X-Orq-Componente),

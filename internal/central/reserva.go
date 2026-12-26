@@ -1500,6 +1500,20 @@ func (s *Store) LiberarReserva(ctx context.Context, coord *Coordenador, p Pedido
 		if motivo != nil {
 			mot = *motivo
 		}
+		if mot == CodigoVariantes && s.ultima >= 33 {
+			// Uma recusa entre reserva e início não pode inutilizar a tentativa.
+			// Nunca solte a chave de uma execução que já ganhou efeitos.
+			var usada bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM despacho_execucao WHERE reserva_id=?)", r.ID).Scan(&usada); err != nil {
+				return err
+			}
+			if usada || r.PaneID != nil || r.Classe != ClasseRevisor {
+				return conflito(CodigoReconciliacaoPendente, "reserva de revisão já em uso", "recupere o despacho")
+			}
+			if _, err := tx.ExecContext(ctx, "UPDATE reserva SET chave_idempotente=? WHERE id=?", fmt.Sprintf("recusa-variantes:%d", r.ID), r.ID); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE reserva SET estado = ?, liberada_em = ?, motivo_fim = ? WHERE id = ?`,
 			ReservaLiberada, agoraStr, mot, r.ID); err != nil {
 			return err

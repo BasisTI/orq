@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -805,6 +806,11 @@ func (s *Store) RegistrarAchadoRevisao(ctx context.Context, coord *Coordenador, 
 	if err := validarNovoAchado(&n); err != nil {
 		return ResultadoAchadoRevisao{}, err
 	}
+	if n.Familia == nil && n.Modelo != nil {
+		if f, ok := FamiliaDe(*n.Modelo); ok {
+			n.Familia = &f.Chave
+		}
+	}
 	var out ResultadoAchadoRevisao
 	err := s.escrever(ctx, func(tx *tx) error {
 		alvo, err := operarUS(ctx, tx, ref, coord)
@@ -832,6 +838,10 @@ func (s *Store) RegistrarAchadoRevisao(ctx context.Context, coord *Coordenador, 
 		var ach AchadoRevisao
 		agora := s.agora()
 		if errEx == nil {
+			mesmoSHA := reflect.DeepEqual(n.SHA, achEx.SHA) || n.SHA != nil && achEx.SHA != nil && shasIguais(*n.SHA, *achEx.SHA)
+			if !mesmoSHA || n.Severidade != achEx.Severidade || n.Regressao != achEx.Regressao || n.FalsoAceite != achEx.FalsoAceite || !reflect.DeepEqual(n.Modelo, achEx.Modelo) || !reflect.DeepEqual(n.Familia, achEx.Familia) || !reflect.DeepEqual(n.Esforco, achEx.Esforco) || !reflect.DeepEqual(n.Evidencia, achEx.Evidencia) {
+				return conflito(CodigoChaveIdempotenteDiv, "achado já registrado com conteúdo diferente", "confira a rodada e a variante originais")
+			}
 			// Replay idêntico: preserva aprovação intacta.
 			ach = achEx
 		} else if errEx != sql.ErrNoRows {
@@ -864,12 +874,7 @@ func (s *Store) RegistrarAchadoRevisao(ctx context.Context, coord *Coordenador, 
 			}
 
 			familia := n.Familia
-			if familia == nil && n.Modelo != nil {
-				if f, ok := FamiliaDe(*n.Modelo); ok {
-					ch := f.Chave
-					familia = &ch
-				}
-			}
+
 			resIns, err := tx.ExecContext(ctx, `INSERT INTO revisao_achado
 				(projeto, ref, onda_id, ciclo, rodada, pr_url, classe_causa, severidade, variante,
 				 sha, modelo, esforco, familia, regressao, falso_aceite, evidencia, registrado_em)

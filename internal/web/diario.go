@@ -101,6 +101,7 @@ var titulosDoDiario = map[string]string{
 	"us.retomada_em_envio":        "Retomada de sessão assumida para envio",
 	"us.retomada_atualizada":      "Retomada de sessão atualizada",
 	"us.retomada_impedida":        "Retomada de sessão impedida",
+	"revisao.variantes_validadas": "Validação de variantes registrada",
 	"us.achado":                   "Achado de revisão registrado",
 	"us.pr_aprovada":              "PR aprovada no SHA",
 	"us.classe_escalada":          "Classe de defeitos escalada para decisão",
@@ -315,6 +316,8 @@ func refCurtaDaURL(raw string) string {
 func (d detalheEvento) resumir(tipo string) {
 	ev := d.ev
 	switch tipo {
+	case "revisao.variantes_validadas":
+		ev.Frase = "Lote " + d.texto("lote_id") + " · " + d.texto("quantidade") + " variantes"
 	case "us.status":
 		// Sem "para" o status não mudou: o evento é da troca de papel, rodada ou modelo.
 		if para := d.texto("para"); para != "" {

@@ -198,8 +198,30 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		escopoContrato = opts.Contrato.EscopoAutorizacao.Escopo
 	}
 
+	var matriz central.MatrizVariantes
+	if papel == "revisao" {
+		alvo := central.AlvoVariantes{Rodada: opts.Rodada, PRURL: opts.PRURL, SHA: opts.SHA, VersaoEntrega: opts.VersaoEntrega}
+		if opts.Ciclo != nil {
+			alvo.Ciclo = *opts.Ciclo
+		}
+		var e error
+		matriz, e = st.ConsultarValidacaoVariantes(ctx, coord, opts.US, alvo)
+		if e != nil {
+			return ResultadoExecucao{}, e
+		}
+		if b := matriz.Bloqueio(); b != nil {
+			return ResultadoExecucao{}, erroConflito(b.Codigo, b.Causa, b.Recovery)
+		}
+		opts.PRURL = matriz.PRURL
+		if len(matriz.Variantes) > 0 && ad.Forja == nil {
+			return ResultadoExecucao{}, erroConflito("forja_indisponivel", "confira o SHA remoto antes da revisão", "")
+		}
+	}
 	// 2. Reserva de capacidade idempotente + vínculo do contrato (despacho_controle).
 	chaveRes := fmt.Sprintf("res:%d:%s:r%d:%s:t%d", opts.OndaID, opts.US.Chave(), opts.Rodada, papel, opts.Tentativa)
+	if papel == "revisao" && opts.PRURL != "" {
+		chaveRes += fmt.Sprintf(":c%d", matriz.Ciclo) + central.SufixoPR(papel, opts.PRURL)
+	}
 	usCopy := opts.US
 	reserva, err := st.ReservarCapacidade(ctx, coord, central.PedidoReserva{
 		OndaID:               opts.OndaID,
@@ -215,7 +237,45 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	if err != nil {
 		return ResultadoExecucao{}, err
 	}
+	recusar := func(e error) error {
+		if eConflito(e, central.CodigoVariantes) && !reserva.Idempotente && reserva.PaneID == nil {
+			var confirmado *central.PaneVerificado
+			if _, us, err := st.LocalizarUS(ctx, coord, opts.US); err == nil && us.PaneID != nil && ad.Herdr != nil {
+				// A criação da reserva tem precisão de segundos. A Store exige
+				// observação real no segundo seguinte ou posterior.
+				if criada, err := time.Parse(time.RFC3339, reserva.CriadaEm); err == nil {
+					espera := time.Until(criada.Add(time.Second))
+					if espera > 0 && espera <= time.Second {
+						select {
+						case <-ctx.Done():
+							return e
+						case <-time.After(espera):
+						}
+					}
+				}
+				if snap, err := ad.Herdr.Snapshot(ctx); err == nil {
+					for _, ag := range snap.Agents {
+						if ag.PaneID != *us.PaneID {
+							continue
+						}
+						est, e1 := ad.Herdr.EstadoAgente(ctx, ag.Name)
+						filhos, e2 := ad.Herdr.FilhosAgente(ctx, ag.Name)
+						if ok, _ := validarOciosidadeProdutor(est, filhos, ag.Name, ag.PaneID, ag.SessionID); ok && e1 == nil && e2 == nil {
+							confirmado = &central.PaneVerificado{PaneID: ag.PaneID, Status: est.Estado, VerificadoEm: ad.agora().Format(time.RFC3339Nano)}
+						}
+						break
+					}
+				}
+			}
+			_, le := st.LiberarReserva(ctx, coord, central.PedidoLiberacao{ID: reserva.ID, Geracao: reserva.Geracao, Dono: reserva.Dono, Motivo: central.CodigoVariantes, PaneVerificado: confirmado})
+			if le != nil {
+				return fmt.Errorf("%w (reserva %d requer reconciliação: %v)", e, reserva.ID, le)
+			}
+		}
+		return e
+	}
 	ctrl, err := st.RegistrarDespacho(ctx, coord, reserva.ID, opts.Contrato, central.AlvoDespacho{
+		PRURL: opts.PRURL, VersaoEntrega: opts.VersaoEntrega,
 		Projeto: opts.US.Projeto,
 		US:      opts.US.Chave(),
 		Papel:   papel,
@@ -223,7 +283,7 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		SHA:     opts.SHA,
 	})
 	if err != nil {
-		return ResultadoExecucao{}, err
+		return ResultadoExecucao{}, recusar(err)
 	}
 
 	// 3. Reivindica ou recupera a execução na Central.
@@ -252,7 +312,7 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		PreviaAprovada:     opts.PreviaAprovada,
 	})
 	if err != nil {
-		return ResultadoExecucao{}, err
+		return ResultadoExecucao{}, recusar(err)
 	}
 	ex := iniciado.Execucao
 	res := ResultadoExecucao{
@@ -1073,6 +1133,12 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	}
 
 	// 9. Reivindicação exclusiva de envio (token_envio só ao vencedor) + envio único via herdr-workers.sh prompt --sessao.
+	if papel == "revisao" && opts.PRURL != "" && ad.Forja != nil {
+		pr, e := ad.Forja.ConsultarPR(ctx, opts.PRURL)
+		if e != nil || pr.Estado != "open" || pr.PRURL != "" && canonicalizarPRLocal(pr.PRURL) != opts.PRURL || !strings.EqualFold(pr.HeadSHA, opts.SHA) {
+			return res, erroConflito("sha_remoto_divergente", "não foi possível confirmar o SHA remoto da revisão", "atualize a entrega")
+		}
+	}
 	reiv, rerr := st.ReivindicarEnvioDespacho(ctx, coord, opts.US, central.PedidoEnvioDespacho{
 		ID:              ex.ID,
 		TitularExecucao: titularAtivo,

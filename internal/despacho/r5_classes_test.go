@@ -497,7 +497,7 @@ func TestR5S3ResumoDuasPRsIndependenteDaOrdem(t *testing.T) {
 			for _, r := range rows {
 				porPR[r.PRURL] = r.SHA + ":" + r.Veredito
 			}
-			if len(rows) != 2 || porPR[pr99] != shaA+":aprovada" || porPR[pr100] != shaB+":devolvida" || c.reserva(t) != central.ReservaLiberada {
+			if len(rows) != 2 || porPR[strings.ToLower(pr99)] != shaA+":aprovada" || porPR[strings.ToLower(pr100)] != shaB+":devolvida" || c.reserva(t) != central.ReservaLiberada {
 				t.Fatalf("ordem %s: detalhe por PR %v reserva %s", nome, porPR, c.reserva(t))
 			}
 		})

@@ -56,3 +56,79 @@ Este documento descreve os contratos de despacho recuperável (`orq despacho pla
 
 - **Protocolo:** API v18 com janela móvel `[16..18]` (`v15` encerra na `v18`; `v16` encerra na `v19`; `v17` encerra na `v20`). Clientes `v16` e `v17` seguem operando seus RPCs compatíveis; tentativas de chamar RPCs v18 a partir de clientes antigos recebem `operacao_incompativel_versao` antes de qualquer efeito.
 - **Schema e rollback:** migration `0031_despacho_transicao.sql` é puramente aditiva (`leitor-minimo 17`, `escritor-minimo 31`). Em rollback para servidor v17 (schema 30) sobre banco já migrado para 31, o servidor antigo abre apenas em modo leitura (impedindo que um escritor schema 30 libere ou reatribua reservas com envio pendente em `despacho_execucao`).
+
+## Validação de variantes antes da nova revisão (orq #172)
+
+A partir da segunda rodada distinta de uma causa na mesma US, ciclo e PR,
+o executor precisa demonstrar cada variante, inclusive menor. A/B/A na
+mesma classe conta três rodadas e exige duas provas. Para A, os dois ids
+devem aparecer juntos. Duas variantes na primeira rodada contam uma rodada.
+Modelo, esforço e severidade permanecem no histórico. O critério de aprovação
+por severidade não muda. Uma PR já aprovada no mesmo SHA continua aprovada.
+
+1. Finalize o relatório antes de calcular seu SHA-256. Execute a transição
+   de implementação com a reserva e a geração do executor conferido. Mesmo
+   com lacunas, a entrega é registrada e a reserva ociosa pode ser liberada.
+   O sucessor fica em `aguardando_sucessor`, com saída 4 e
+   `validacao_variantes_incompleta`. O plano apenas antecipa o diagnóstico.
+2. Consulte `orq us variantes orq/172 --ciclo 1 --rodada 4 --pr https://github.com/BasisTI/orq/pull/88 --sha aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --versao-entrega 1 --output json`.
+   Confira `historico`, `rodadas_por_causa`, `variantes` e `lacunas`.
+   O campo `produtor` identifica a implementação vigente pelo relatório,
+   rodada, reserva e geração. Para o fluxo direto também é necessário
+   registrar a entrega por transição. Uma retomada legada sem relatório
+   verificável não comprova a correção.
+3. Com os valores reais da consulta, registre `orq us validar-variantes orq/172 --arquivo matriz.json`.
+   Exemplo de lote parcial com dados ilustrativos
+
+```json
+{
+  "ciclo": 1,
+  "rodada": 4,
+  "pr_url": "https://github.com/BasisTI/orq/pull/88",
+  "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "versao_entrega": 1,
+  "produtor": {
+    "rodada": 4, "reserva_id": 21, "geracao": 3,
+    "relatorio_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "chave": "cache-r4-a-1",
+  "itens": [
+    {
+      "classe_causa": "cache", "variante": "A", "achados": [10, 25],
+      "caso": "TestCacheInvalido com duas leituras",
+      "resultado": "aprovado",
+      "evidencia": "artefato testes-r4.log linha 72, PASS TestCacheInvalido"
+    }
+  ]
+}
+```
+
+4. Complete as demais variantes e repita a transição com os mesmos bytes do
+   relatório. Não edite o relatório para anotar o lote. A última prova de
+   cada variante no alvo prevalece. Um novo lote pode corrigir `falhou`
+   no mesmo SHA e versão após repetir o caso. Repetir uma chave com os
+   mesmos dados é idempotente, conteúdo diferente conflita. Outra rodada
+   de destino, versão, produtor, relatório ou SHA exige cobertura própria.
+   Novo achado da variante invalida a lista anterior. A implementação deve
+   ser posterior aos achados recorrentes e pode gerar revisão na mesma rodada.
+
+Use uma referência e um trecho sanitizado por caso, sem segredos. A Central
+não executa os casos nem busca artefatos. O revisor independente confere
+as provas. A matriz não resolve decisões, redesenhos nem vetos. Para dispensar
+uma variante superada, a resposta humana da classe na PR precisa incluir uma
+linha exata como `Dispensar [10,25] A`, com ids ordenados. A decisão deve
+estar resolvida pelo fluxo de classe. Em lote vale a versão consumida do
+item correspondente. A consulta identifica a pendência da dispensa.
+
+O despacho de revisão com PR usa a identidade canônica da forja na chave
+da tentativa e na reserva, que inclui também o ciclo. PRs distintas podem
+prosseguir na mesma rodada respeitando capacidade, worktree e sessão.
+O envio revalida a cobertura na transação que reivindica o prompt. Uma
+mudança remota posterior à leitura da forja ainda exige reconciliação.
+
+Na base da R1, a migration 0033 exige escritor 33 e mantém leitor 17.
+A API 20 aceita 18–20. Os novos RPCs exigem 20. Clientes anteriores também
+passam pela guarda e precisam atualizar se não conseguirem indicar o alvo.
+Antes de integrar com as PRs #94, #99 e #100, conferir a ordem em main,
+renumerar apenas a migration inédita, rever pisos, versão e janela das duas
+versões publicadas anteriores e repetir os testes de despacho e rollback.

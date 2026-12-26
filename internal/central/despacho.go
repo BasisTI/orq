@@ -76,13 +76,15 @@ type ObservadoContrato struct {
 // Campos vazios/zero não restringem a validação; quando preenchidos, exigem correspondência explícita
 // no contrato (contrato sem o campo é recusado).
 type AlvoDespacho struct {
-	Onda    string `json:"onda,omitempty"`
-	Projeto string `json:"projeto,omitempty"`
-	US      string `json:"us,omitempty"`
-	Papel   string `json:"papel,omitempty"`
-	Rodada  int    `json:"rodada,omitempty"`
-	SHA     string `json:"sha,omitempty"`
-	AteOnda string `json:"ate_onda,omitempty"`
+	PRURL         string `json:"pr_url,omitempty"`
+	VersaoEntrega int    `json:"versao_entrega,omitempty"`
+	Onda          string `json:"onda,omitempty"`
+	Projeto       string `json:"projeto,omitempty"`
+	US            string `json:"us,omitempty"`
+	Papel         string `json:"papel,omitempty"`
+	Rodada        int    `json:"rodada,omitempty"`
+	SHA           string `json:"sha,omitempty"`
+	AteOnda       string `json:"ate_onda,omitempty"`
 }
 
 // ResultadoValidacaoContrato resume a validação de pré-despacho de um contrato.
@@ -565,6 +567,21 @@ func (s *Store) RegistrarDespacho(ctx context.Context, coord *Coordenador, reser
 			return err
 		}
 
+		if val.Papel == "revisao" && s.ultima >= 33 {
+			if alvo.PRURL != "" {
+				alvo.PRURL, err = normalizarPRURL(alvo.PRURL)
+				if err != nil {
+					return err
+				}
+			}
+			p := AlvoVariantes{cicloAtual, val.Rodada, alvo.PRURL, val.SHA, alvo.VersaoEntrega}
+			if err := exigirVariantes(ctx, tx, usAlvo{US: refs.US{Projeto: projeto, Ref: ref}, ondaID: ondaID}, p); err != nil {
+				return err
+			}
+			if err := conferirAlvoRevisao(ctx, tx, reservaID, nil, p); err != nil {
+				return err
+			}
+		}
 		// Se a reserva já tem contrato vinculado, revalidar é idempotente APENAS para o mesmo contrato
 		// e JAMAIS limpa divergência ou conferência pendente. Trocar o contrato na mesma reserva é recusado.
 		if existente, errExist := lerControleDespachoTx(ctx, tx, reservaID); errExist == nil {
@@ -592,7 +609,7 @@ func (s *Store) RegistrarDespacho(ctx context.Context, coord *Coordenador, reser
 			return errExist
 		}
 
-		if err := s.verificarRodadaDisponivelParaDespachoTx(ctx, tx, projeto, ref, cicloAtual, val.Papel, val.Rodada, reservaID); err != nil {
+		if err := s.verificarRodadaDisponivelParaDespachoTx(ctx, tx, projeto, ref, cicloAtual, val.Papel, val.Rodada, reservaID, alvo.PRURL); err != nil {
 			return err
 		}
 
@@ -610,6 +627,11 @@ func (s *Store) RegistrarDespacho(ctx context.Context, coord *Coordenador, reser
 		)
 		if err != nil {
 			return err
+		}
+		if val.Papel == "revisao" && s.ultima >= 33 && alvo.PRURL != "" {
+			if _, err = tx.ExecContext(ctx, "UPDATE despacho_controle SET revisao_pr=?,revisao_versao=? WHERE reserva_id=?", alvo.PRURL, alvo.VersaoEntrega, reservaID); err != nil {
+				return err
+			}
 		}
 		out, err = lerControleDespachoTx(ctx, tx, reservaID)
 		if err != nil {
@@ -690,6 +712,11 @@ func (s *Store) conferirDespachoTx(
 		return ResultadoConferenciaModelo{}, nil, err
 	}
 
+	if val.Papel == "revisao" && s.ultima >= 33 {
+		if err := validarRetomadaRevisao(ctx, tx, usAlvo{US: refs.US{Projeto: projeto, Ref: ref}, ondaID: ondaID}, cicloAtual, val.Rodada, &reservaID, nil, &val.SHA, nil); err != nil {
+			return ResultadoConferenciaModelo{}, nil, err
+		}
+	}
 	// Se a reserva já possui contrato persistido, confere primeiro o ciclo/onda de origem e depois o contrato!
 	var paneAnterior string
 	if existente, errExist := lerControleDespachoTx(ctx, tx, reservaID); errExist == nil {
@@ -1086,7 +1113,7 @@ func validarIdentidadeEfetivaControle(
 // verificarRodadaDisponivelParaDespachoTx antecipa, no momento do despacho/conferência de revisão,
 // que uma rodada já decidida (ex.: após falhou, devolvida, bloqueada ou aprovada por outra reserva)
 // não pode ser reutilizada por nova tentativa — exigindo abertura da próxima rodada.
-func (s *Store) verificarRodadaDisponivelParaDespachoTx(ctx context.Context, q querier, projeto string, ref, ciclo int, papel string, rodada int, reservaID int64) error {
+func (s *Store) verificarRodadaDisponivelParaDespachoTx(ctx context.Context, q querier, projeto string, ref, ciclo int, papel string, rodada int, reservaID int64, urls ...string) error {
 	if s.ultima < 24 || papel != "revisao" || rodada < 1 {
 		return nil
 	}
@@ -1104,6 +1131,40 @@ func (s *Store) verificarRodadaDisponivelParaDespachoTx(ctx context.Context, q q
 	}
 	if err != nil {
 		return err
+	}
+	if s.ultima >= 33 {
+		var pr string
+		if len(urls) > 0 {
+			pr = urls[0]
+		} else if e := q.QueryRowContext(ctx, "SELECT coalesce(revisao_pr,'') FROM despacho_controle WHERE reserva_id=?", reservaID).Scan(&pr); e != nil && !semLinha(e) {
+			return e
+		}
+		if pr != "" {
+			rows, e := q.QueryContext(ctx, "SELECT pr_url FROM transicao_execucao WHERE projeto=? AND ref=? AND ciclo=? AND rodada=? AND origem_etapa='revisao'", projeto, ref, ciclo, rodada)
+			if e != nil {
+				return e
+			}
+			defer rows.Close()
+			outra := false
+			for rows.Next() {
+				var url string
+				if e = rows.Scan(&url); e != nil {
+					return e
+				}
+				id, e := refs.IdentidadePR(url)
+				if e != nil || id == pr {
+					outra = false
+					break
+				}
+				outra = true
+			}
+			if e = rows.Err(); e != nil {
+				return e
+			}
+			if outra {
+				return nil
+			}
+		}
 	}
 	if prodResID.Valid && prodResID.Int64 == reservaID {
 		return nil

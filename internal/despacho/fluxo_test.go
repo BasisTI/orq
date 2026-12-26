@@ -306,81 +306,7 @@ func setupTesteFluxo(t *testing.T) (context.Context, *central.Store, central.Coo
 // T1 / C4.1: Reproduz a lacuna da #436 (entrega R1 -> início único da revisão independente)
 // e prova idempotência em repetição e concorrência.
 func TestLacuna436EntregaR1ParaRevisaoUnica(t *testing.T) {
-	ctx, st, coord, onda, u, raizes := setupTesteFluxo(t)
-	sha1 := "1111111111111111111111111111111111111111"
-	prURL := "https://github.com/BasisTI/orq/pull/88"
-	wt := filepath.Join(t.TempDir(), "orq.TG-148")
-	_ = os.MkdirAll(wt, 0o755)
-	// Arquivo local existente no worktree deve ser preservado (C2.1).
-	localFile := filepath.Join(wt, "trabalho-local.txt")
-	_ = os.WriteFile(localFile, []byte("preservar"), 0o600)
-
-	herdr := &fakeHerdr{
-		suportaSessao: true,
-		snapshot: despacho.HerdrSnapshot{
-			Workspaces: []despacho.HerdrWorkspace{{ID: "wA", Label: "Assistente"}},
-		},
-	}
-	git := &fakeGit{headSHA: sha1, branch: "TG-148"}
-	sel := &fakeSeletor{
-		fn: func(req despacho.PedidoSeletor) (central.ContratoDespacho, error) {
-			return contratoPadrao(u, "revisao", req.Rodada, sha1, "codex", "gpt-6.3-astra", "gpt", "medium", []string{"gemini"}), nil
-		},
-	}
-	val := &fakeValidador{
-		res: despacho.RelatorioValidado{
-			HashSHA256:    "hash-rel-r1",
-			Rodada:        1,
-			PRURL:         prURL,
-			SHA:           sha1,
-			VersaoEntrega: 1,
-			Veredito:      "entregue",
-		},
-	}
-	forja := &fakeForja{
-		pr: despacho.EstadoPRForja{
-			PRURL: prURL, HeadSHA: sha1, BaseBranch: "main", Draft: true, Estado: "open",
-		},
-	}
-	ad := despacho.Adaptadores{Herdr: herdr, Git: git, Seletor: sel, Validador: val, Forja: forja}
-
-	// 1. Executa despacho do executor R1.
-	execRes, err := despacho.ExecutarDespacho(ctx, st, &coord, ad, despacho.OpcoesExecutar{
-		US: u, OndaID: onda.ID, OndaNome: "eficiencia-148", Rodada: 1, Papel: "implementacao", Tentativa: 1,
-		Contrato: contratoPadrao(u, "implementacao", 1, "", "agy", "gemini-4-neon-medium", "gemini", "", nil),
-		RepoDir:  filepath.Dir(wt), WorktreeDir: wt, Branch: "TG-148", BranchBase: "main",
-		WorkspaceID: "wA", AgenteNome: "tg-148_executor", PaneRotulo: "TG-148_Executor",
-		PacoteCaminho: filepath.Join(raizes.PastaTrabalho(u), "pacote-r1.md"), PacoteConteudo: "pacote r1",
-		PromptTexto: "Execute R1", ModeloObservado: "gemini-4-neon-medium", RaizesLimpeza: raizes,
-	})
-	if err != nil || !execRes.PromptEnviado {
-		t.Fatalf("ExecutarDespacho executor: %+v err=%v", execRes, err)
-	}
-	if len(herdr.envsTab) != 1 || herdr.envsTab[0]["AI_MEMORY_SESSION_ORIGIN"] != "automation" || herdr.envsTab[0]["AI_MEMORY_AUTO_HANDOFF"] != "off" {
-		t.Fatalf("CriarTab não repassou AI_MEMORY_* esperados: %+v", herdr.envsTab)
-	}
-	if _, err := os.Stat(localFile); err != nil {
-		t.Fatalf("trabalho local preexistente foi removido: %v", err)
-	}
-
-	// Marca executor como done (ocioso) ao terminar R1.
-	herdr.mu.Lock()
-	stEx := herdr.estadoPorAg["tg-148_executor"]
-	stEx.Estado = "done"
-	stEx.Sinal = "done"
-	herdr.estadoPorAg["tg-148_executor"] = stEx
-	herdr.mu.Unlock()
-
-	// 2. Transição R1 entrega -> revisão independente.
-	trOpts := despacho.OpcoesTransicao{
-		US: u, OndaID: onda.ID, OndaNome: "eficiencia-148", Rodada: 1, OrigemEtapa: "implementacao",
-		PRURL: prURL, SHA: sha1, RelatorioArquivo: filepath.Join(raizes.PastaTrabalho(u), "relatorio.md"),
-		ReservaProdutoraID: &execRes.ReservaID, ReservaProdutoraGeracao: &execRes.ReservaGeracao,
-		AgenteProdutor: "tg-148_executor", ModeloProdutor: "gemini-4-neon-medium", FamiliaProdutor: "gemini",
-		ConfigOrquestrador: "/tmp/orq.toml", RepoDir: filepath.Dir(wt), WorktreeDir: wt, Branch: "TG-148",
-		BranchBase: "main", WorkspaceID: "wA", RaizesLimpeza: raizes,
-		PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: "gpt-6.3-astra",
-	}
+	ctx, st, coord, u, raizes, herdr, ad, trOpts := prepararEntrega(t, 1)
 	tr1, err := despacho.ExecutarTransicao(ctx, st, &coord, ad, trOpts)
 	if err != nil {
 		t.Fatalf("ExecutarTransicao R1->revisao: %v", err)
@@ -979,4 +905,84 @@ func (s *storeFalhaTelOnce) RegistrarTelemetria(ctx context.Context, coord *cent
 		}
 	}
 	return s.Central.RegistrarTelemetria(ctx, coord, ref, e)
+}
+
+func prepararEntrega(t *testing.T, rodada int) (context.Context, *central.Store, central.Coordenador, refs.US, limpeza.Raizes, *fakeHerdr, despacho.Adaptadores, despacho.OpcoesTransicao) {
+	t.Helper()
+	ctx, st, coord, onda, u, raizes := setupTesteFluxo(t)
+	sha1 := "1111111111111111111111111111111111111111"
+	prURL := "https://github.com/BasisTI/orq/pull/88"
+	wt := filepath.Join(t.TempDir(), "orq.TG-148")
+	_ = os.MkdirAll(wt, 0o755)
+	// Arquivo local existente no worktree deve ser preservado (C2.1).
+	localFile := filepath.Join(wt, "trabalho-local.txt")
+	_ = os.WriteFile(localFile, []byte("preservar"), 0o600)
+
+	herdr := &fakeHerdr{
+		suportaSessao: true,
+		snapshot: despacho.HerdrSnapshot{
+			Workspaces: []despacho.HerdrWorkspace{{ID: "wA", Label: "Assistente"}},
+		},
+	}
+	git := &fakeGit{headSHA: sha1, branch: "TG-148"}
+	sel := &fakeSeletor{
+		fn: func(req despacho.PedidoSeletor) (central.ContratoDespacho, error) {
+			return contratoPadrao(u, "revisao", req.Rodada, sha1, "codex", "gpt-6.3-astra", "gpt", "medium", []string{"gemini"}), nil
+		},
+	}
+	val := &fakeValidador{
+		res: despacho.RelatorioValidado{
+			HashSHA256:    strings.Repeat("a", 64),
+			Rodada:        rodada,
+			PRURL:         prURL,
+			SHA:           sha1,
+			VersaoEntrega: 1,
+			Veredito:      "entregue",
+		},
+	}
+	forja := &fakeForja{
+		pr: despacho.EstadoPRForja{
+			PRURL: prURL, HeadSHA: sha1, BaseBranch: "main", Draft: true, Estado: "open",
+		},
+	}
+	ad := despacho.Adaptadores{Herdr: herdr, Git: git, Seletor: sel, Validador: val, Forja: forja}
+
+	// 1. Executa despacho do executor.
+	execRes, err := despacho.ExecutarDespacho(ctx, st, &coord, ad, despacho.OpcoesExecutar{
+		US: u, OndaID: onda.ID, OndaNome: "eficiencia-148", Rodada: rodada, Papel: "implementacao", Tentativa: 1,
+		Contrato: contratoPadrao(u, "implementacao", rodada, "", "agy", "gemini-4-neon-medium", "gemini", "", nil),
+		RepoDir:  filepath.Dir(wt), WorktreeDir: wt, Branch: "TG-148", BranchBase: "main",
+		WorkspaceID: "wA", AgenteNome: "tg-148_executor", PaneRotulo: "TG-148_Executor",
+		PacoteCaminho: filepath.Join(raizes.PastaTrabalho(u), "pacote-r1.md"), PacoteConteudo: "pacote r1",
+		PromptTexto: "Execute R1", ModeloObservado: "gemini-4-neon-medium", RaizesLimpeza: raizes,
+	})
+	if err != nil || !execRes.PromptEnviado {
+		t.Fatalf("ExecutarDespacho executor: %+v err=%v", execRes, err)
+	}
+	if len(herdr.envsTab) != 1 || herdr.envsTab[0]["AI_MEMORY_SESSION_ORIGIN"] != "automation" || herdr.envsTab[0]["AI_MEMORY_AUTO_HANDOFF"] != "off" {
+		t.Fatalf("CriarTab não repassou AI_MEMORY_* esperados: %+v", herdr.envsTab)
+	}
+	if _, err := os.Stat(localFile); err != nil {
+		t.Fatalf("trabalho local preexistente foi removido: %v", err)
+	}
+
+	// Marca executor como done (ocioso) ao terminar a implementação.
+	herdr.mu.Lock()
+	stEx := herdr.estadoPorAg["tg-148_executor"]
+	stEx.Estado = "done"
+	stEx.Sinal = "done"
+	herdr.estadoPorAg["tg-148_executor"] = stEx
+	herdr.mu.Unlock()
+
+	// 2. Transição entrega -> revisão independente.
+	trOpts := despacho.OpcoesTransicao{
+		US: u, OndaID: onda.ID, OndaNome: "eficiencia-148", Rodada: rodada, OrigemEtapa: "implementacao",
+		PRURL: prURL, SHA: sha1, RelatorioArquivo: filepath.Join(raizes.PastaTrabalho(u), "relatorio.md"),
+		ReservaProdutoraID: &execRes.ReservaID, ReservaProdutoraGeracao: &execRes.ReservaGeracao,
+		AgenteProdutor: "tg-148_executor", ModeloProdutor: "gemini-4-neon-medium", FamiliaProdutor: "gemini",
+		ConfigOrquestrador: "/tmp/orq.toml", RepoDir: filepath.Dir(wt), WorktreeDir: wt, Branch: "TG-148",
+		BranchBase: "main", WorkspaceID: "wA", RaizesLimpeza: raizes,
+		PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: "gpt-6.3-astra",
+	}
+	return ctx, st, coord, u, raizes, herdr, ad, trOpts
 }
