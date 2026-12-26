@@ -224,7 +224,7 @@ func (q *QuadroEntregas) relatorios(ctx context.Context, tx *tx, p PedidoEntrega
  WHEN t.estado='concluida' THEN 'ja_tratada'
  WHEN t.id IS NOT NULL THEN 'transicao_em_andamento'
  WHEN ev->>'relatorio_papel'='revisao' AND lower(r.sha)=lower(ev->>'sha_alvo') THEN 'ja_tratada'
- WHEN ev->>'relatorio_papel'='planejamento' AND lower(sp.mr_url)=lower(ev->>'pr_url') AND
+ WHEN ev->>'relatorio_papel'='planejamento' AND `+identidadePRSQL("sp.mr_url")+`=`+identidadePRSQL("ev->>'pr_url'")+` AND
  (u.status IN ('exec','rev','done') OR EXISTS(SELECT 1 FROM pendencia pe WHERE pe.projeto=e.projeto AND pe.ref=e.ref AND pe.tipo='validacao' AND pe.resolvida_em IS NULL)) THEN 'ja_tratada'
  WHEN r.id IS NOT NULL OR EXISTS(SELECT 1 FROM transicao_execucao x WHERE x.onda_id=e.onda_id AND x.projeto=e.projeto AND x.ref=e.ref AND x.ciclo=e.ciclo AND x.rodada=e.rodada AND x.origem_etapa=ev->>'relatorio_papel') THEN 'incerta_conferencia'
  ELSE 'pendente_avaliacao' END
@@ -235,9 +235,9 @@ func (q *QuadroEntregas) relatorios(ctx context.Context, tx *tx, p PedidoEntrega
           AND ev->'reserva_geracao'>to_jsonb(d.reserva_geracao)
           AND EXISTS (SELECT 1 FROM reserva res WHERE res.id=d.reserva_id
                       AND ev->'reserva_geracao'<=to_jsonb(res.geracao))))
- AND (d.sha='' OR lower(d.sha)=lower(ev->>'sha_alvo')) AND (d.pr_url='' OR lower(d.pr_url)=lower(ev->>'pr_url'))
+ AND (d.sha='' OR lower(d.sha)=lower(ev->>'sha_alvo')) AND (d.pr_url='' OR `+identidadePRSQL("d.pr_url")+`=`+identidadePRSQL("ev->>'pr_url'")+`)
  LEFT JOIN LATERAL (SELECT x.id,x.estado,x.despacho_sucessor_id,count(*) OVER () candidatos FROM transicao_execucao x WHERE x.onda_id=e.onda_id AND x.projeto=e.projeto AND x.ref=e.ref AND x.ciclo=e.ciclo AND x.rodada=e.rodada AND x.origem_etapa=ev->>'relatorio_papel'
- AND (lower(x.pr_url)=lower(ev->>'pr_url')
+ AND (`+identidadePRSQL("x.pr_url")+`=`+identidadePRSQL("ev->>'pr_url'")+`
       OR (x.origem_etapa='implementacao' AND COALESCE(ev->>'pr_url','')=''))
  AND lower(x.sha)=lower(ev->>'sha_alvo') AND x.versao_entrega::text=ev->>'versao_entrega' AND x.relatorio_hash=ev->>'relatorio_hash'
  AND x.reserva_produtora_id::text IS NOT DISTINCT FROM (ev->>'reserva_id') AND x.reserva_produtora_geracao::text IS NOT DISTINCT FROM (ev->>'reserva_geracao')

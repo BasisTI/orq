@@ -215,7 +215,7 @@ type resumoEntregas struct {
 
 // Uma transição incompleta impede que os registros auxiliares gerados por
 // IniciarTransicao sejam interpretados como uma conclusão manual.
-const entregasVigilanciaSQL = `
+var entregasVigilanciaSQL = `
  WITH fatos AS (
  SELECT onda_id,projeto,ref,ciclo,rodada,evidencia_json::jsonb ev,registrado_em, false vencida,tipo,seq
  FROM acompanhamento_evento WHERE onda_id=? AND geracao_historia=? AND maquina_id=? AND tipo IN ('relatorio_entregue','relatorio_invalido')
@@ -224,7 +224,7 @@ const entregasVigilanciaSQL = `
  SELECT onda_id,projeto,ref,ciclo,rodada,evidencia_json::jsonb,registrado_em,true,'relatorio_entregue',(evidencia_json::jsonb->>'apos_seq')::bigint
  FROM vigilancia_entrega WHERE onda_id=? AND geracao_historia=? AND maquina_id=?
  ), dados AS (
- SELECT f.*,ev->>'relatorio_papel' papel,lower(ev->>'sha_alvo') sha,lower(trim(coalesce(ev->>'pr_url',''))) pr,
+ SELECT f.*,ev->>'relatorio_papel' papel,lower(ev->>'sha_alvo') sha,` + identidadePRSQL("coalesce(ev->>'pr_url','')") + ` pr,
  (ev->>'reserva_id')::bigint reserva,(ev->>'reserva_geracao')::bigint geracao,
  coalesce((ev->>'versao_entrega')::bigint,1) versao FROM fatos f
  ), validas AS (
@@ -237,16 +237,16 @@ const entregasVigilanciaSQL = `
  coalesce(m.url,''),lower(coalesce(c.valor::jsonb->>'sha','')),coalesce(c.valor::jsonb->>'sha_em',c.valor_em,''),c.erro_codigo IS NOT NULL,
  (f.pr<>'' OR f.total_pr>0) AND m.id IS NULL,
  EXISTS(SELECT 1 FROM dados b WHERE b.reserva=f.reserva AND b.geracao=f.geracao AND b.rodada=f.rodada AND b.ciclo=f.ciclo AND b.versao=f.versao
- AND ((b.tipo='relatorio_invalido' AND (b.pr='' OR b.pr=coalesce(nullif(f.pr,''),lower(m.url)))
+ AND ((b.tipo='relatorio_invalido' AND (b.pr='' OR b.pr=coalesce(nullif(f.pr,''),` + identidadePRSQL("m.url") + `))
  AND (b.seq>f.seq OR (f.seq IS NULL AND b.registrado_em>f.registrado_em))) OR
  (b.tipo='relatorio_entregue' AND b.pr=f.pr AND b.ev->>'relatorio_hash'<>f.ev->>'relatorio_hash'))),
  coalesce(t.estado,''),coalesce(t.atualizado_em,''),
  t.id IS NOT NULL AND (t.reserva_produtora_id IS DISTINCT FROM f.reserva OR t.reserva_produtora_geracao IS DISTINCT FROM f.geracao OR
  (coalesce(t.relatorio_hash,'')<>'' AND t.relatorio_hash<>f.ev->>'relatorio_hash')),
  CASE WHEN f.papel='implementacao' THEN EXISTS(SELECT 1 FROM entrega_rodada er WHERE
- (er.onda_id,er.projeto,er.ref,er.ciclo,er.rodada,er.versao,lower(er.sha),lower(er.pr_url))=(f.onda_id,f.projeto,f.ref,f.ciclo,f.rodada,f.versao,f.sha,lower(coalesce(m.url,''))))
+ (er.onda_id,er.projeto,er.ref,er.ciclo,er.rodada,er.versao,lower(er.sha),` + identidadePRSQL("er.pr_url") + `)=(f.onda_id,f.projeto,f.ref,f.ciclo,f.rodada,f.versao,f.sha,` + identidadePRSQL("coalesce(m.url,'')") + `))
  WHEN f.papel='revisao' THEN EXISTS(SELECT 1 FROM revisao_pr_aprovacao rp WHERE
- (rp.onda_id,rp.projeto,rp.ref,rp.ciclo,rp.rodada,rp.versao,lower(rp.sha),lower(rp.pr_url))=(f.onda_id,f.projeto,f.ref,f.ciclo,f.rodada,f.versao,f.sha,lower(coalesce(m.url,''))))
+ (rp.onda_id,rp.projeto,rp.ref,rp.ciclo,rp.rodada,rp.versao,lower(rp.sha),` + identidadePRSQL("rp.pr_url") + `)=(f.onda_id,f.projeto,f.ref,f.ciclo,f.rodada,f.versao,f.sha,` + identidadePRSQL("coalesce(m.url,'')") + `))
  OR (f.total_pr=1 AND EXISTS(SELECT 1 FROM revisao_rodada rr WHERE
  (rr.onda_id,rr.projeto,rr.ref,rr.ciclo,rr.rodada)=(f.onda_id,f.projeto,f.ref,f.ciclo,f.rodada) AND (lower(rr.sha)=f.sha OR (coalesce(rr.sha,'')='' AND
  (rr.reserva_id=f.reserva OR (rr.reserva_id IS NULL AND rr.atualizada_em>=f.registrado_em))))))
@@ -254,12 +254,16 @@ const entregasVigilanciaSQL = `
  FROM validas f JOIN us u ON (u.onda_id,u.projeto,u.ref,u.ciclo)=(f.onda_id,f.projeto,f.ref,f.ciclo)
  JOIN reserva r ON r.id=f.reserva AND r.geracao=f.geracao AND r.onda_id=f.onda_id AND r.projeto=f.projeto AND r.ref=f.ref AND coalesce(r.papel,f.papel)=f.papel
  LEFT JOIN despacho_execucao d ON d.id=(f.ev->>'despacho_id')::bigint
- LEFT JOIN mr m ON m.projeto=f.projeto AND m.ref=f.ref AND (lower(m.url)=f.pr OR (f.pr='' AND f.total_pr=1))
+ LEFT JOIN LATERAL (
+ SELECT mr.id,mr.url,count(*) OVER () candidatas FROM mr
+ WHERE mr.projeto=f.projeto AND mr.ref=f.ref AND (` + identidadePRSQL("mr.url") + `=f.pr OR (f.pr='' AND f.total_pr=1))
+ LIMIT 1
+ ) m ON m.candidatas=1
  LEFT JOIN cache c ON c.fonte='mr' AND c.chave=m.url
  LEFT JOIN LATERAL (
  SELECT * FROM transicao_execucao t WHERE
- (t.onda_id,t.projeto,t.ref,t.ciclo,t.rodada,t.origem_etapa,t.versao_entrega,lower(t.sha),lower(t.pr_url))
- =(f.onda_id,f.projeto,f.ref,f.ciclo,f.rodada,f.papel,f.versao,f.sha,lower(coalesce(m.url,'')))
+ (t.onda_id,t.projeto,t.ref,t.ciclo,t.rodada,t.origem_etapa,t.versao_entrega,lower(t.sha),` + identidadePRSQL("t.pr_url") + `)
+ =(f.onda_id,f.projeto,f.ref,f.ciclo,f.rodada,f.papel,f.versao,f.sha,` + identidadePRSQL("coalesce(m.url,'')") + `)
  ORDER BY (t.estado='superada'),t.id DESC LIMIT 1
  ) t ON true
  WHERE f.rodada>=coalesce(u.rodada,1) AND NOT EXISTS(SELECT 1 FROM revisao_rodada rr WHERE rr.projeto=f.projeto AND rr.ref=f.ref AND rr.ciclo=f.ciclo AND rr.rodada>f.rodada)

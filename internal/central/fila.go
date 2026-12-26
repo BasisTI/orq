@@ -35,6 +35,7 @@ func (s *Store) liberarRevisaoCITx(ctx context.Context, tx *tx, a usAlvo, ciclo 
 	if s.ultima < 32 {
 		return nil
 	}
+	pr, _ = canonicalizarURLPR(pr)
 	return s.filaTx(ctx, tx, a, marco{ciclo: ciclo, papel: "revisao"}, "", identidadeFila{tr, pr, sha}, true)
 }
 
@@ -44,25 +45,58 @@ type oportunidadeRevisao struct {
 	em     string
 }
 
+type resultadoCIFila struct {
+	em, aceite, sha string
+}
+
+// A CI conserva a grafia da forja. Use o último evento de cada PR canônica,
+// inclusive quando a grafia mudou entre eventos ou antes da migração.
+func resultadosCIFilaTx(ctx context.Context, tx *tx, a usAlvo, ciclo int) (map[string]resultadoCIFila, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT url,registrado_em,aceite,sha FROM (
+ SELECT DISTINCT ON (e.evidencia_json::jsonb->>'mr_url') e.seq,e.registrado_em,
+ e.evidencia_json::jsonb->>'mr_url' AS url,
+ coalesce(e.evidencia_json::jsonb->>'estado_aceite','') AS aceite,
+ coalesce(e.evidencia_json::jsonb->>'sha','') AS sha
+ FROM acompanhamento_evento e
+ WHERE e.onda_id=? AND e.projeto=? AND e.ref=? AND e.ciclo=? AND e.tipo=?
+ AND e.evidencia_json::jsonb->>'mr_url' IS NOT NULL
+ ORDER BY e.evidencia_json::jsonb->>'mr_url',e.seq DESC
+ ) ultimos ORDER BY seq DESC`, a.ondaID, a.Projeto, a.Ref, ciclo, TipoEventoCIResultado)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	porPR := map[string]resultadoCIFila{}
+	for rows.Next() {
+		var url string
+		var r resultadoCIFila
+		if err := rows.Scan(&url, &r.em, &r.aceite, &r.sha); err != nil {
+			return nil, err
+		}
+		pr, err := canonicalizarURLPR(url)
+		if _, ok := porPR[pr]; err == nil && !ok {
+			porPR[pr] = r
+		}
+	}
+	return porPR, rows.Err()
+}
+
 // O segundo fato entre entrega e aceite libera a fila. Para consumir,
 // só concorrem aberturas ainda livres. Nunca desempatar por ordem de chegada.
 func oportunidadeTx(ctx context.Context, tx *tx, a usAlvo, m marco, i identidadeFila, abrir bool) (*oportunidadeRevisao, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT t.id,t.rodada,t.pr_url,t.sha,GREATEST(t.criado_em,ci.registrado_em)
+	ci, err := resultadosCIFilaTx(ctx, tx, a, m.ciclo)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT t.id,t.rodada,t.pr_url,t.sha,t.criado_em
  FROM transicao_execucao t
- JOIN LATERAL (
- SELECT e.registrado_em,e.evidencia_json::jsonb->>'estado_aceite' AS aceite,e.evidencia_json::jsonb->>'sha' AS sha
- FROM acompanhamento_evento e
- WHERE e.onda_id=t.onda_id AND e.projeto=t.projeto AND e.ref=t.ref AND e.ciclo=t.ciclo
- AND e.tipo=? AND e.evidencia_json::jsonb->>'mr_url'=t.pr_url
- ORDER BY e.seq DESC LIMIT 1
- ) ci ON ci.aceite=? AND ci.sha=t.sha
  WHERE t.onda_id=? AND t.projeto=? AND t.ref=? AND t.ciclo=?
  AND t.origem_etapa='implementacao' AND t.estado NOT IN ('superada','concluida')
  AND (?=0 OR t.rodada=?)
  AND (? OR EXISTS(SELECT 1 FROM telemetria_evento f WHERE f.onda_id=t.onda_id AND f.projeto=t.projeto
  AND f.ref=t.ref AND f.ciclo=t.ciclo AND f.rodada=t.rodada AND f.papel='revisao' AND f.tipo='elegivel'
  AND f.referencia='fila-tr:'||t.id AND f.chave LIKE 'auto:%'))`,
-		TipoEventoCIResultado, EstadoAceiteAceita, a.ondaID, a.Projeto, a.Ref, m.ciclo, m.rodada, m.rodada, abrir)
+		a.ondaID, a.Projeto, a.Ref, m.ciclo, m.rodada, m.rodada, abrir)
 	if err != nil {
 		return nil, err
 	}
@@ -73,6 +107,12 @@ func oportunidadeTx(ctx context.Context, tx *tx, a usAlvo, m marco, i identidade
 		if err := rows.Scan(&t.transicao, &t.rodada, &t.pr, &t.sha, &t.em); err != nil {
 			return nil, err
 		}
+		t.pr, err = canonicalizarURLPR(t.pr)
+		r, ok := ci[t.pr]
+		if err != nil || !ok || r.aceite != EstadoAceiteAceita || r.sha != t.sha {
+			continue
+		}
+		t.em = max(t.em, r.em)
 		if !i.corresponde(t.identidadeFila) {
 			continue
 		}

@@ -910,6 +910,11 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: fmt.Sprintf("papel_divergente_despacho:%s!=%s", *papelCheck, *papelDespacho)}
 				return nil
 			}
+			if s.ultima >= 36 && papelCheck != nil && *papelCheck == "revisao" {
+				if e := validarRetomadaRevisao(ctx, tx, alvo, cicloAtual, ex.Rodada, ex.ReservaID, ex.PRURL, ex.SHA, ex.VersaoEntrega); e != nil {
+					return e
+				}
+			}
 			// Sempre revalida contra os vínculos congelados da tentativa (ex.ReservaID, ex.Geracao, ex.PaneID).
 			_, _, _, imp, err := s.validarReservaAgenteTx(ctx, tx, alvo, agora, paneUS, ex.ReservaID, ex.Geracao, ex.PaneID, papelCheck, ex.SHA, ex.Rodada)
 			if err != nil {
@@ -1346,6 +1351,11 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			return registrarImpedimento("sessao_falhou", resIDValido)
 		}
 
+		if s.ultima >= 36 && !p.SomenteReconciliar && !p.RelatorioValido && papelEfetivo != nil && *papelEfetivo == "revisao" {
+			if e := validarRetomadaRevisao(ctx, tx, alvo, cicloAtual, p.Rodada, resIDValido, p.PRURL, p.SHA, p.VersaoEntrega); e != nil {
+				return e
+			}
+		}
 		// 6. Exclusividade contra dois coordenadores, reinício, queda após autorização (O7) e envio incerto/em_envio (S3).
 		rowAtiva := tx.QueryRowContext(ctx, `SELECT `+colsRetomada+` FROM retomada_tentativa
 			WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ?

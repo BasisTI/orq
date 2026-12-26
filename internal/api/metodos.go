@@ -639,6 +639,12 @@ func (c *Cliente) RegistrarMetricaAcompanhamento(ctx context.Context, m central.
 func (c *Cliente) ConsultarMetricasAcompanhamento(ctx context.Context, f central.FiltroMetricasAcompanhamento) (central.ResumoMetricasAcompanhamento, error) {
 	return um[central.ResumoMetricasAcompanhamento](ctx, c, "ConsultarMetricasAcompanhamento", f)
 }
+func (c *Cliente) ConsultarValidacaoVariantes(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.AlvoVariantes) (central.MatrizVariantes, error) {
+	return um[central.MatrizVariantes](ctx, c, "ConsultarValidacaoVariantes", coord, ref, p)
+}
+func (c *Cliente) RegistrarValidacaoVariantes(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.LoteVariantes) (central.MatrizVariantes, error) {
+	return um[central.MatrizVariantes](ctx, c, "RegistrarValidacaoVariantes", coord, ref, p)
+}
 
 func (c *Cliente) RegistrarEsperaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoEspera) (central.EsperaTecnica, error) {
 	return um[central.EsperaTecnica](ctx, c, "RegistrarEsperaTecnica", coord, ref, p)

@@ -24,7 +24,8 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // A v22 inclui a condução de esperas técnicas (#169).
 // A v23 inclui a classificação do pré-voo por US, ciclo e dono (#170).
 // A v24 inclui a procedência de observações e os tempos por onda (#171).
-const Versao = 24
+// A v25 inclui a matriz de validação por variante (#172).
+const Versao = 25
 
 // Rotas e cabeçalho da API.
 const (
@@ -190,6 +191,8 @@ type Central interface {
 	RegistrarEscaladaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.EscaladaTecnica) ([]central.RevisaoClasseDecisao, error)
 	ReconciliarClassesTecnicas(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoReconciliacaoTecnica) (central.ResultadoReconciliacaoTecnica, error)
 	AuditarLegadaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.AuditoriaLegada) (central.RevisaoClasseDecisao, error)
+	ConsultarValidacaoVariantes(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.AlvoVariantes) (central.MatrizVariantes, error)
+	RegistrarValidacaoVariantes(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.LoteVariantes) (central.MatrizVariantes, error)
 	ConsultarRecorrencia(ctx context.Context, coord *central.Coordenador, f central.FiltroRecorrencia) (central.RelatorioRecorrencia, error)
 
 	// Observação consolidada e aviso antecipado de CI (US #143).
@@ -268,7 +271,7 @@ var metodos = map[string]bool{
 	"AtualizarDespachoExecucao": true, "ReivindicarEnvioDespacho": true, "ConfirmarEnvioDespacho": true, "AbrirDecisaoReenvioDespacho": true,
 	"ConsultarDespachoExecucao": false, "PlanejarTransicao": false, "IniciarTransicao": true, "AtualizarTransicao": true, "ConsultarTransicaoExecucao": false,
 	"SolicitarRetomada": true, "AtualizarRetomada": true, "ListarRetomadas": false, "RegistrarIntervencaoDespacho": true, "AbrirDecisaoReenvio": true,
-	"AprovarPR": true, "RegistrarAchadoRevisao": true, "RegistrarDecisaoClasse": true, "RegistrarRedesenhoTecnico": true, "RegistrarEscaladaTecnica": true, "ReconciliarClassesTecnicas": true, "AuditarLegadaTecnica": true, "ConsultarRecorrencia": false,
+	"AprovarPR": true, "RegistrarAchadoRevisao": true, "RegistrarDecisaoClasse": true, "RegistrarRedesenhoTecnico": true, "RegistrarEscaladaTecnica": true, "ReconciliarClassesTecnicas": true, "AuditarLegadaTecnica": true, "ConsultarRecorrencia": false, "ConsultarValidacaoVariantes": false, "RegistrarValidacaoVariantes": true,
 	"AssinarCI": true, "CancelarAssinaturaCI": true, "ListarAssinaturasCI": false,
 	"RegistrarObservacaoCI": true, "RegistrarSinalCI": true, "AvisosCIPendentes": false,
 	"MarcarAvisoCIEntregue": true, "RegistrarFalhaAvisoCI": true, "ListarSinaisCI": false,
@@ -292,20 +295,21 @@ func Atende(metodo string) bool {
 // metodosPreflight é a lista fechada de métodos exclusivamente de leitura aceitos na rota
 // /api/v1/preflight/rpc/{metodo}, garantindo zero efeito colateral operacional (C4).
 var metodosPreflight = map[string]bool{
-	"ConsultarEsperasTecnicas":   true,
-	"ListarCoords":               true,
-	"ResolverCoord":              true,
-	"VerOnda":                    true,
-	"OndaAberta":                 true,
-	"ListarOndas":                true,
-	"CapacidadeMaquina":          true,
-	"ListarReservas":             true,
-	"ConsultarContexto":          true,
-	"ListarMaquinas":             true,
-	"PlanejarDespacho":           true,
-	"PlanejarTransicao":          true,
-	"ConsultarDespachoExecucao":  true,
-	"ConsultarTransicaoExecucao": true,
+	"ConsultarValidacaoVariantes": true,
+	"ConsultarEsperasTecnicas":    true,
+	"ListarCoords":                true,
+	"ResolverCoord":               true,
+	"VerOnda":                     true,
+	"OndaAberta":                  true,
+	"ListarOndas":                 true,
+	"CapacidadeMaquina":           true,
+	"ListarReservas":              true,
+	"ConsultarContexto":           true,
+	"ListarMaquinas":              true,
+	"PlanejarDespacho":            true,
+	"PlanejarTransicao":           true,
+	"ConsultarDespachoExecucao":   true,
+	"ConsultarTransicaoExecucao":  true,
 }
 
 // PermitePreflight diz se metodo pode ser executado pela rota exclusiva de pré-voo somente leitura.

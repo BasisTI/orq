@@ -1523,6 +1523,17 @@ func (s *Store) LiberarReserva(ctx context.Context, coord *Coordenador, p Pedido
 		if motivo != nil {
 			mot = *motivo
 		}
+		if (mot == CodigoVariantes || mot == CodigoPRJaAprovadaMesmoSHA) && s.ultima >= 36 {
+			// A compensação só se aplica antes de iniciar a execução.
+			// A chave original permanece vinculada à reserva encerrada.
+			var usada bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM despacho_execucao WHERE reserva_id=?)", r.ID).Scan(&usada); err != nil {
+				return err
+			}
+			if usada || r.PaneID != nil || r.Classe != ClasseRevisor {
+				return conflito(CodigoReconciliacaoPendente, "reserva de revisão já em uso", "recupere o despacho")
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE reserva SET estado = ?, liberada_em = ?, motivo_fim = ? WHERE id = ?`,
 			ReservaLiberada, agoraStr, mot, r.ID); err != nil {
 			return err

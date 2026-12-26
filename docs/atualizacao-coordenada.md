@@ -25,10 +25,11 @@ Consequência prática: a partir da v14, atualizar o `orq servidor` não interro
 | Janela móvel (US #151) | 14 (aceita `10..14`) | 28 | 17 / 19 | Janela móvel de compatibilidade de API, avisos antecipados e diagnóstico isolado por componente (`daemon`/`cli`) |
 | Classificação (US #170) | 23 (aceita `18..23`) | 35 | 17 / 34 | Registro opcional por dono, US e ciclo. A v19 permanece aceita. |
 | Marcos por onda (US #171) | 24 (aceita `18..24`) | 35 | 17 / 34 | Procedência de observações e tempos por onda. Sem migration. |
+| Validação de variantes (US #172) | 25 (aceita `18..25`) | 36 | 17 / 36 | Provas do executor e validação antes da revisão. |
 
-Antes de integrar PRs paralelas que alterem API ou migrations, confira a ordem em main. Atribua o próximo número livre à migration ainda inédita, preserve os pisos publicados e recalcule a janela preservando os clientes ativos e pelo menos duas versões publicadas anteriores. Confira também `central.APIClassificacao`, a matriz de métodos e os testes de aviso. Na v24, os avisos de encerramento para v18 a v23 apontam respectivamente para v25 a v30.
+Antes de integrar PRs paralelas que alterem API ou migrations, confira a ordem em main. Atribua o próximo número livre à migration ainda inédita, preserve os pisos publicados e recalcule a janela preservando os clientes ativos e pelo menos duas versões publicadas anteriores. Confira também `central.APIClassificacao`, a matriz de métodos e os testes de aviso. Na v25, os avisos de encerramento para v18 a v24 apontam respectivamente para v26 a v32.
 
-Clientes v18 a v22 recebem contexto e métricas no formato anterior. O RPC `RegistrarClassificacao` exige v23. Um servidor com schema 34 pode voltar a escrever sem apagar classificações. Os schemas 32 e 33 continuam limitados à leitura pela migration 0034. Para esse rollback use clientes da janela do servidor anterior.
+Clientes v18 a v22 recebem contexto e métricas no formato anterior. O RPC `RegistrarClassificacao` exige v23. Sobre o schema 35, um servidor com schema 34 pode voltar a escrever sem apagar classificações. Após a 0036 esse retorno permite apenas leitura. Os schemas 32 e 33 continuam limitados à leitura pela migration 0034. Para esse rollback use clientes da janela do servidor anterior.
 
 ## Sequência de atualização coordenada
 
@@ -94,6 +95,22 @@ O ensaio de binários reais (`orq` API 9 ↔ `orq` API 10, incluindo CLI e servi
 
 A base 3266d4b já inclui as migrations 0032 a 0035 e a classificação por dono da #170. A v24 mantém o schema 35, os pisos de leitor 17 e escritor 34 e a janela contínua desde v18, inclusive o cliente ativo v19. Atualize o servidor antes dos produtores. Em caso de retorno à v23, volte também os clientes v24.
 
-A rota de acompanhamento exige v19, a vigilância v20, a descoberta e a reconciliação v21, as esperas técnicas v22 e a classificação v23. A partir da v24 o produtor pode enviar `modificado_em` e `somente_metrica`. Só a v24 recebe `tempos_por_onda` nas métricas. O servidor distingue observações históricas restritas a métricas das entregas de reservas vencidas usadas pela vigilância.
+A rota de acompanhamento exige v19, a vigilância v20, a descoberta e a reconciliação v21, as esperas técnicas v22 e a classificação v23. A partir da v24 o produtor pode enviar `modificado_em` e `somente_metrica`. Desde a v24 o cliente recebe `tempos_por_onda` nas métricas. O servidor distingue observações históricas restritas a métricas das entregas de reservas vencidas usadas pela vigilância.
 
 Antes de integrar outras PRs, revalide a ordem em main, versões de introdução, janela, SHAs da matriz de binários, numeração de migrations inéditas e pisos. Confira a leitura da #165 na PR #96, inclusive a separação por tentativa e planejamento e a exclusão de estimativas dos totais comprovados.
+
+## Integração da validação de variantes (orq #172)
+
+Sobre a base `d6c5d70`, com os marcos da #171 e o histórico da #165,
+aplique a 0036 com o servidor v25 antes de
+atualizar os clientes. A janela continua aceitando v19 e todas as versões
+entre v18 e v25. A validação de revisão na Store vale para toda a janela.
+A consulta e o registro de provas e os novos campos de `AlvoDespacho`
+exigem v25. As versões de introdução dos contratos anteriores permanecem
+as indicadas acima.
+
+Após a migração, servidores com schema 17 a 35 só leem. Para retomar
+escritas use um servidor compatível com o piso 36. Um escritor anterior
+poderia liberar uma revisão sem as provas. Antes de integrar outra PR
+com alterações concorrentes, confira a base, a numeração ainda inédita,
+os pisos e a matriz de binários históricos, inclusive v19 e v24.

@@ -654,7 +654,7 @@ func validarRelatorioVigenteTentativaTx(ctx context.Context, tx *tx, ondaID int6
 		if v, okVer := num(ev, "versao_entrega"); okVer && v > 0 && int(v) != versao {
 			continue
 		}
-		if evPR := str(ev, "pr_url"); evPR != "" && !strings.EqualFold(evPR, strings.TrimSpace(prURL)) {
+		if evPR := str(ev, "pr_url"); evPR != "" && !mesmaPRObservada(evPR, prURL) {
 			continue
 		}
 		if evSHA := str(ev, "sha_alvo"); evSHA != "" && !strings.EqualFold(evSHA, strings.TrimSpace(sha)) {
@@ -755,8 +755,13 @@ func sanitizarEvidenciaLocal(ev EvidenciaObservacaoLocal) (map[string]any, error
 		if !strings.HasPrefix(ev.PRURL, "http://") && !strings.HasPrefix(ev.PRURL, "https://") {
 			return nil, usoAcomp("pr_url deve ser URL HTTP(S) válida")
 		}
-		canon, _ := canonicalizarURLPR(ev.PRURL)
-		m["pr_url"] = textoGuardavel(canon)
+		// O evento expõe a rota da forja. A identidade para comparação
+		// não é uma URL de acesso nem a chave do cache de MR.
+		mr, err := refs.ParseMR(ev.PRURL)
+		if err != nil {
+			return nil, usoAcomp("pr_url deve identificar uma PR ou MR válida")
+		}
+		m["pr_url"] = textoGuardavel(mr.URL)
 	}
 	if ev.VersaoEntrega > 0 {
 		m["versao_entrega"] = ev.VersaoEntrega
@@ -859,6 +864,29 @@ func acaoParaObservacaoLocal(tipo string, ev EvidenciaObservacaoLocal) string {
 	}
 }
 
+// identidadePRSQL recebe apenas expressões SQL fixas sobre rotas de ParseMR.
+// Espelha refs.IdentidadePR nos joins de registros históricos e atuais.
+// Preserve portas não padrão (inclusive em IPv6) e a URL original do cache.
+func identidadePRSQL(campo string) string {
+	return `regexp_replace(regexp_replace(lower(trim(` + campo + `)),
+ '^https?://([^/]+?)[.]?:0*([0-9]+)/', 'https://\1:\2/'),
+ '^https?://([^/]+?)[.]?(:0*(80|443))?/', 'https://\1/')`
+}
+
+func identidadeObservada(url string) string {
+	id, _ := canonicalizarURLPR(url)
+	return id
+}
+
+func mesmaPRObservada(a, b string) bool {
+	x, err := refs.IdentidadePR(a)
+	if err != nil {
+		return false
+	}
+	y, err := refs.IdentidadePR(b)
+	return err == nil && x == y
+}
+
 func chaveDedupObservacaoLocal(ondaID int64, projeto string, ref, ciclo, rodada int, reservaID, reservaGeracao, despachoID int64, tipo string, ev EvidenciaObservacaoLocal) string {
 	usParte := ""
 	if projeto != "" && ref > 0 {
@@ -882,7 +910,7 @@ func chaveDedupObservacaoLocal(ondaID int64, projeto string, ref, ciclo, rodada 
 		return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:%s:%s:%s", ondaID, usParte, ciclo, rodada, ev.RelatorioPapel, tipo, ev.SHAAlvo, ev.RelatorioHash)
 	case TipoEventoRelatorioInvalido:
 		// O mesmo arquivo pode ser rejeitado em PRs, tentativas e versões distintas.
-		return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:res%d:g%d:d%d:v%d:%q:%s:%s", ondaID, usParte, ciclo, rodada, tipo, reservaID, reservaGeracao, despachoID, max(1, ev.VersaoEntrega), strings.ToLower(strings.TrimSpace(ev.PRURL)), ev.RelatorioHash, ev.MotivoCodigo)
+		return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:res%d:g%d:d%d:v%d:%q:%s:%s", ondaID, usParte, ciclo, rodada, tipo, reservaID, reservaGeracao, despachoID, max(1, ev.VersaoEntrega), identidadeObservada(ev.PRURL), ev.RelatorioHash, ev.MotivoCodigo)
 	case TipoEventoFimBackground:
 		return fmt.Sprintf("obs:%d:%s:c%d:r%d:res%d:g%d:%s:%s", ondaID, usParte, ciclo, rodada, reservaID, reservaGeracao, tipo, ev.FimTestesEm)
 	case TipoEventoWorkerParado, TipoEventoWorkerBloqueado, TipoEventoPaneSumido:
@@ -1192,8 +1220,7 @@ func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcom
 						fmt.Sprintf("despacho %d exige confirmação da PR canônica %s", obs.DespachoID, despPRURL),
 						"valide o relatório contra a PR canônica do despacho")
 				}
-				despPRURL, _ = canonicalizarURLPR(despPRURL)
-				if !strings.EqualFold(strings.TrimSpace(despPRURL), strings.TrimSpace(obs.Evidencia.PRURL)) {
+				if !mesmaPRObservada(despPRURL, obs.Evidencia.PRURL) {
 					return conflito("pr_divergente_do_despacho",
 						fmt.Sprintf("pr_url %s diverge da PR %s do despacho %d", obs.Evidencia.PRURL, despPRURL, obs.DespachoID),
 						"valide o relatório contra a PR canônica do despacho")
@@ -1242,36 +1269,43 @@ func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcom
 			var shasMR []string
 			for rowsMR.Next() {
 				var murl, raw string
-				if rowsMR.Scan(&murl, &raw) == nil {
-					item := mrConhecida{url: strings.TrimSpace(murl)}
-					if raw != "" {
-						if vc, ok := s.lerValorMRCache([]byte(raw)); ok && vc.SHA != "" {
-							item.sha = strings.ToLower(vc.SHA)
-							shasMR = append(shasMR, item.sha)
-						}
-					}
-					mrs = append(mrs, item)
+				if err := rowsMR.Scan(&murl, &raw); err != nil {
+					rowsMR.Close()
+					return err
 				}
+				item := mrConhecida{url: strings.TrimSpace(murl)}
+				if raw != "" {
+					if vc, ok := s.lerValorMRCache([]byte(raw)); ok && vc.SHA != "" {
+						item.sha = strings.ToLower(vc.SHA)
+						shasMR = append(shasMR, item.sha)
+					}
+				}
+				mrs = append(mrs, item)
 			}
 			rowsMR.Close()
+			if err := rowsMR.Err(); err != nil {
+				return err
+			}
 			prInf := strings.TrimSpace(obs.Evidencia.PRURL)
 			if prInf != "" {
-				var mrBateu *mrConhecida
-				for i := range mrs {
-					if strings.EqualFold(mrs[i].url, prInf) {
-						mrBateu = &mrs[i]
-						break
+				encontrada := false
+				for _, mr := range mrs {
+					if !mesmaPRObservada(mr.url, prInf) {
+						continue
+					}
+					encontrada = true
+					// Confira todas as grafias registradas. Um cache divergente
+					// não pode ser ocultado pela ordem de leitura das linhas.
+					if mr.sha != "" && !strings.EqualFold(mr.sha, obs.Evidencia.SHAAlvo) {
+						return conflito("sha_divergente_da_mr",
+							fmt.Sprintf("sha_alvo %s diverge da cabeça %s da PR %s", obs.Evidencia.SHAAlvo, mr.sha, mr.url),
+							"revalide o relatório contra o SHA atual da PR/MR")
 					}
 				}
-				if mrBateu == nil {
+				if !encontrada {
 					return conflito("pr_divergente_da_mr",
 						fmt.Sprintf("pr_url %s não corresponde a nenhuma PR/MR registrada da US %s/%d", prInf, proj, refNum),
 						"valide o relatório contra a PR canônica registrada da US")
-				}
-				if mrBateu.sha != "" && !strings.EqualFold(mrBateu.sha, obs.Evidencia.SHAAlvo) {
-					return conflito("sha_divergente_da_mr",
-						fmt.Sprintf("sha_alvo %s diverge da cabeça %s da PR %s", obs.Evidencia.SHAAlvo, mrBateu.sha, mrBateu.url),
-						"revalide o relatório contra o SHA atual da PR/MR")
 				}
 			} else if len(shasMR) > 0 {
 				bateu := false
@@ -1361,7 +1395,7 @@ func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcom
 			if err != nil {
 				return err
 			}
-			chave := calcularEventoUID(hist, chaveDedupObservacaoLocal(obs.OndaID, proj, refNum, ciclo, obs.Rodada, obs.ReservaID, obs.ReservaGeracao, obs.DespachoID, obs.Tipo, obs.Evidencia)+":"+obs.Evidencia.PRURL+":"+strings.ToLower(obs.Evidencia.RelatorioHash))
+			chave := calcularEventoUID(hist, chaveDedupObservacaoLocal(obs.OndaID, proj, refNum, ciclo, obs.Rodada, obs.ReservaID, obs.ReservaGeracao, obs.DespachoID, obs.Tipo, obs.Evidencia)+":"+identidadeObservada(obs.Evidencia.PRURL)+":"+strings.ToLower(obs.Evidencia.RelatorioHash))
 			_, err = tx.ExecContext(ctx, `INSERT INTO vigilancia_entrega(onda_id,maquina_id,geracao_historia,projeto,ref,ciclo,rodada,chave,evidencia_json,registrado_em)
  VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`, obs.OndaID, maqEfetiva, hist, proj, refNum, ciclo, obs.Rodada, chave, string(raw), s.agora())
 			return err
