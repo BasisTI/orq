@@ -364,6 +364,9 @@ func (s *Store) colocarUS(ctx context.Context, tx *tx, coord string, id int64, a
 		}
 		err = conflito("us_em_outra_onda", fmt.Sprintf("%s já está na onda %d, aberta", u.Chave(), ondaAtual), fmt.Sprintf("encerre a onda %d ou tire %s da lista", ondaAtual, u.Chave()))
 	default:
+		if err = s.encerrarEsperasTx(ctx, tx, ondaAtual, coord, "mudança de onda", "AND projeto=? AND ref=?", u.Projeto, u.Ref); err != nil {
+			return
+		}
 		movida = fmt.Sprintf("%s (da onda %d)", u.Chave(), ondaAtual)
 		if _, err = tx.ExecContext(ctx, `DELETE FROM dependencia WHERE projeto = ? AND ref = ?`, u.Projeto, u.Ref); err == nil {
 			_, err = tx.ExecContext(ctx, `UPDATE us SET onda_id = ?, posicao = ?, atualizado_em = ? WHERE projeto = ? AND ref = ?`, id, posicao, agora, u.Projeto, u.Ref)
@@ -672,6 +675,9 @@ func (s *Store) EncerrarOnda(ctx context.Context, coord string, id int64) (Onda,
 		if err := s.reconciliarMescladasNulasDaOnda(ctx, tx, id, dono); err != nil {
 			return err
 		}
+		if err := s.encerrarEsperasTx(ctx, tx, id, dono, "onda encerrada", ""); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE onda SET encerrada_em = ? WHERE id = ?`, s.agora(), id); err != nil {
 			return err
 		}
@@ -702,6 +708,9 @@ func (s *Store) EncerrarOndaSePronta(ctx context.Context, coord string, id int64
 		}
 		if e := EncerramentoDe(os[0]); e == nil || !e.Pronta {
 			return nil
+		}
+		if err := s.encerrarEsperasTx(ctx, tx, id, os[0].Coordenador, "onda encerrada", ""); err != nil {
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE onda SET encerrada_em = ? WHERE id = ?`, s.agora(), id); err != nil {
 			return err
@@ -758,6 +767,9 @@ func EncerramentoDe(o Onda) *Encerramento {
 	for _, u := range o.US {
 		if u.Status != "done" {
 			return nil
+		}
+		if u.vetoTecnico {
+			e.Faltam = append(e.Faltam, u.Chave+": impedimento técnico")
 		}
 		if o.AutorizacaoAte != "plano" {
 			for _, m := range u.MRs {
@@ -842,6 +854,14 @@ func proxima(o Onda) Proxima {
 		case "wait":
 		default:
 			andamento = append(andamento, fmt.Sprintf("%s em %s", u.ID, u.Status))
+			continue
+		}
+		if u.vetoTecnico {
+			p.Bloqueadas = append(p.Bloqueadas, Bloqueio{US: u.ID, Motivo: "impedimento técnico"})
+			if o.Ordem == "estrita" {
+				p.Motivo = u.Chave + " com impedimento técnico"
+				return p
+			}
 			continue
 		}
 		if faltam := pendentes(u); len(faltam) > 0 {

@@ -81,10 +81,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: compilar binários históricos (v9, v10, v13, v14, v15, v16, v17, v18, v19, v20)
+      - name: compilar binários históricos (v9, v10, v13, v14, v15, v16, v17, v18, v19, v20, v21)
         run: |
           mkdir -p "$RUNNER_TEMP/orq-compat"
-          for par in "v9:afd775c7bb87f2b369dfe1b94b13a3a1a3b91b49" "v10:43dabb8d20a2028d8c0e58cc533fd87fe93805ad" "v13:3247ab2c7f7aee37725d16d7cb26cc05287854cb" "v14:89938f43d77ebaf7856a7b5af905633c4f0566c1" "v15:3e3c44b64a1025f3879fb9ee3db88e8bed235761" "v16:b7c2714742ab378e2d945e29ef48488d1214bd1b" "v17:3c02e4b7e264edde0679d30b0e9bbc86ad4282ea" "v18:317b8fb52e83cdb549ad766debc75dd78000c20a" "v19:40a7713f9bd35e1bafb965691bb158b97d0d88d6" "v20:cf56b1f2d461860a984adb302fb64ddca04b2418"; do
+          for par in "v9:afd775c7bb87f2b369dfe1b94b13a3a1a3b91b49" "v10:43dabb8d20a2028d8c0e58cc533fd87fe93805ad" "v13:3247ab2c7f7aee37725d16d7cb26cc05287854cb" "v14:89938f43d77ebaf7856a7b5af905633c4f0566c1" "v15:3e3c44b64a1025f3879fb9ee3db88e8bed235761" "v16:b7c2714742ab378e2d945e29ef48488d1214bd1b" "v17:3c02e4b7e264edde0679d30b0e9bbc86ad4282ea" "v18:317b8fb52e83cdb549ad766debc75dd78000c20a" "v19:40a7713f9bd35e1bafb965691bb158b97d0d88d6" "v20:cf56b1f2d461860a984adb302fb64ddca04b2418" "v21:46e4753f695520e366149720e05fc0f962bc6dd0"; do
             nome="${par%%:*}"
             sha="${par#*:}"
             wt="$RUNNER_TEMP/wt-$nome"
@@ -104,6 +104,7 @@ jobs:
           ORQ_TEST_BIN_V18: ${{ runner.temp }}/orq-compat/orq-v18
           ORQ_TEST_BIN_V19: ${{ runner.temp }}/orq-compat/orq-v19
           ORQ_TEST_BIN_V20: ${{ runner.temp }}/orq-compat/orq-v20
+          ORQ_TEST_BIN_V21: ${{ runner.temp }}/orq-compat/orq-v21
         run: |
           go test -race -v -run "TestJanelaMovel|TestMatrizVersoes|TestRecusaNaoAltera|TestRegressaoS1|TestRegressaoS2|TestRegressaoR3" ./internal/api
           go test -race -v -run "TestCompatibilidadeMaquinaNaWebESnapshot|TestMotivoOfflineAPIDesatualizadaETimeoutNaWeb|TestRegressaoS4" ./internal/web

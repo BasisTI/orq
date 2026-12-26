@@ -2,7 +2,7 @@ package central
 
 import (
 	"context"
-	"io/fs"
+	"fmt"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -135,22 +135,24 @@ func TestVigilanciaPulsoLegado(t *testing.T) {
 	}
 }
 
+func migracoesAte(t *testing.T, schema int) fstest.MapFS {
+	t.Helper()
+	arquivos := migrationsMais(t, "").(fstest.MapFS)
+	limite := fmt.Sprintf("migrations/%04d", schema+1)
+	for nome := range arquivos {
+		if nome >= limite {
+			delete(arquivos, nome)
+		}
+	}
+	return arquivos
+}
+
 func TestVigilanciaRollback32(t *testing.T) {
 	ctx := context.Background()
 	banco := pgteste.Novo(t)
-	antigo := fstest.MapFS{}
-	entries, err := fs.ReadDir(migrationsFS, "migrations")
-	exigirV(t, err)
-	for _, entry := range entries {
-		if entry.Name() >= "0033_" {
-			continue
-		}
-		path := "migrations/" + entry.Name()
-		b, err := fs.ReadFile(migrationsFS, path)
-		exigirV(t, err)
-		antigo[path] = &fstest.MapFile{Data: b}
-	}
-	s, err := Open(ctx, banco)
+	// A 0033 aceita escrita do 32. Exercite esse contrato antes de aplicar a 0034.
+	antigo := migracoesAte(t, 32)
+	s, err := OpenCom(ctx, banco, Opcoes{Migracoes: migracoesAte(t, 33)})
 	exigirV(t, err)
 	defer s.Close()
 	o := onda(t, s, coord(t, s, "vig", "", "orq"), NovaOnda{Titulo: "457", US: []refs.US{us(t, "orq/148")}})
@@ -168,4 +170,21 @@ func TestVigilanciaRollback32(t *testing.T) {
 		t.Fatal("processo antigo gravou cobertura")
 	}
 	exigirV(t, s.AvaliarVigilancia(ctx, o.ID))
+
+	// A 0034 deve proteger também contra processos que já estavam abertos.
+	atual, err := Open(ctx, banco)
+	exigirV(t, err)
+	defer atual.Close()
+	for _, anterior := range []*Store{rollback, s} {
+		if _, err := anterior.VerOnda(ctx, o.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := anterior.ConferirEscrita(ctx); codigo(err) != "banco_somente_leitura" {
+			t.Fatalf("schema %d sobre 34: %v", anterior.ultima, err)
+		}
+		if _, err := anterior.RegistrarCoord(ctx, Registro{Nome: "antigo", Pane: "wA:p1"}); codigo(err) != "banco_somente_leitura" {
+			t.Fatalf("escrita schema %d sobre 34: %v", anterior.ultima, err)
+		}
+	}
+	exigirV(t, atual.AvaliarVigilancia(ctx, o.ID))
 }

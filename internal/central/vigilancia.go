@@ -223,7 +223,7 @@ func (s *Store) ondaVigilancia(ctx context.Context, tx *tx, id int64) (ondaVigia
 }
 
 func (s *Store) projetarVigilancia(ctx context.Context, tx *tx, o ondaVigiada, filtro *refs.US, gravar bool) ([]DiagnosticoVigilancia, error) {
-	alvos, err := carregarAlvos(ctx, tx, o, gravar)
+	alvos, err := s.carregarAlvos(ctx, tx, o, gravar)
 	if err != nil {
 		return nil, err
 	}

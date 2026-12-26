@@ -247,24 +247,25 @@ type ListaTextoLimitada struct {
 
 // USContexto é a visão compacta (e extensível via --detalhe) de uma US na onda.
 type USContexto struct {
-	Chave        string             `json:"chave"`
-	ID           string             `json:"id"`
-	Posicao      int                `json:"posicao"`
-	Status       string             `json:"status"`
-	Ciclo        int                `json:"ciclo"`
-	Rodada       *int               `json:"rodada"`
-	EsperaMotivo *string            `json:"espera_motivo"`
-	DependeDe    ListaTextoLimitada `json:"depende_de"`
-	BloqueadaPor ListaTextoLimitada `json:"bloqueada_por"`
-	ProximaAcao  AcaoContexto       `json:"proxima_acao"`
-	Agente       AgenteContexto     `json:"agente"`
-	Atividade    AtividadeContexto  `json:"atividade"`
-	Reservas     ReservasUSContexto `json:"reservas"`
-	Relatorio    RelatorioContexto  `json:"relatorio"`
-	PRs          ListaMRsContexto   `json:"prs"`
-	Pendencias   PendenciasContexto `json:"pendencias"`
-	Revisoes     []RevisaoRodada    `json:"revisoes,omitempty"`
-	Spec         *SpecUS            `json:"spec,omitempty"`
+	EsperasTecnicas []EsperaTecnica    `json:"esperas_tecnicas,omitempty"`
+	Chave           string             `json:"chave"`
+	ID              string             `json:"id"`
+	Posicao         int                `json:"posicao"`
+	Status          string             `json:"status"`
+	Ciclo           int                `json:"ciclo"`
+	Rodada          *int               `json:"rodada"`
+	EsperaMotivo    *string            `json:"espera_motivo"`
+	DependeDe       ListaTextoLimitada `json:"depende_de"`
+	BloqueadaPor    ListaTextoLimitada `json:"bloqueada_por"`
+	ProximaAcao     AcaoContexto       `json:"proxima_acao"`
+	Agente          AgenteContexto     `json:"agente"`
+	Atividade       AtividadeContexto  `json:"atividade"`
+	Reservas        ReservasUSContexto `json:"reservas"`
+	Relatorio       RelatorioContexto  `json:"relatorio"`
+	PRs             ListaMRsContexto   `json:"prs"`
+	Pendencias      PendenciasContexto `json:"pendencias"`
+	Revisoes        []RevisaoRodada    `json:"revisoes,omitempty"`
+	Spec            *SpecUS            `json:"spec,omitempty"`
 }
 
 // ContextoOnda é a resposta versionada de ConsultarContexto (escopo "onda" ou "us").
@@ -629,11 +630,26 @@ func (s *Store) ConsultarContexto(ctx context.Context, coord *Coordenador, f Fil
 		}
 
 		// Montar todas as US na ordem da onda antes de recortar.
+		porUS := map[string][]EsperaTecnica{}
+		if s.ultima >= 34 {
+			esperas, err := s.esperasTx(ctx, tx, o.ID, `AND e.encerrada_em IS NULL AND EXISTS (
+ SELECT 1 FROM us u WHERE (u.onda_id,u.projeto,u.ref,u.ciclo)=(e.onda_id,e.projeto,e.ref,e.ciclo)
+ AND u.status<>'done') ORDER BY e.id`)
+			if err != nil {
+				return err
+			}
+			for _, e := range esperas {
+				k := refs.US{Projeto: e.Projeto, Ref: e.Ref}.Chave()
+				porUS[k] = append(porUS[k], e)
+			}
+		}
 		todasUS := make([]USContexto, 0, len(o.US))
 		for _, u := range o.US {
 			uc := montarUSContexto(u, o, op, agora, perms, sessaoHerdr, herdrFonte, maquinaOnline,
 				reservasPorUS[u.Chave], despachosPorUS[u.Chave], ciPorMR, sinaisPorObs,
 				elegivelSet[u.Chave], bloqueioPorUS[u.ID], usEmAndamento, encerramento, ordemDiario, &lacunas)
+			uc.EsperasTecnicas = porUS[u.Chave]
+
 			todasUS = append(todasUS, uc)
 		}
 
@@ -1537,6 +1553,10 @@ func derivarProximaAcaoUS(
 		}, true)
 	}
 
+	if u.vetoTecnico {
+		ch := u.Chave
+		return restringir(AcaoContexto{Acao: "reavaliar_impedimento", US: &ch, Motivo: "espera técnica ou veto da classe"}, true)
+	}
 	switch u.Status {
 	case "done":
 		if encerramento != nil && encerramento.Pronta {
@@ -1653,6 +1673,11 @@ func derivarProximaAcaoOnda(o Onda, todas []USContexto, prox Proxima, encerramen
 		if uc.ProximaAcao.Acao == "responder_pendencia" {
 			ch := uc.Chave
 			return AcaoContexto{Acao: uc.ProximaAcao.Acao, US: &ch, Motivo: uc.ProximaAcao.Motivo}
+		}
+	}
+	for _, uc := range todas {
+		if uc.ProximaAcao.Acao == "reavaliar_impedimento" {
+			return uc.ProximaAcao
 		}
 	}
 	// Prioridade 3: encerramento pronto.

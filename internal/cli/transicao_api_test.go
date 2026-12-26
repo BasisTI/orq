@@ -45,6 +45,7 @@ var (
 	orqTestBinV18         = os.Getenv("ORQ_TEST_BIN_V18")
 	orqTestBinV19         = os.Getenv("ORQ_TEST_BIN_V19")
 	orqTestBinV20         = os.Getenv("ORQ_TEST_BIN_V20")
+	orqTestBinV21         = os.Getenv("ORQ_TEST_BIN_V21")
 	orqTestExigirBinarios = os.Getenv("ORQ_TEST_EXIGIR_BINARIOS")
 )
 
@@ -669,6 +670,7 @@ func TestMatrizBinariosReaisPublicados(t *testing.T) {
 		{"ORQ_TEST_BIN_V18", orqTestBinV18, 18, true},
 		{"ORQ_TEST_BIN_V19", orqTestBinV19, 19, true},
 		{"ORQ_TEST_BIN_V20", orqTestBinV20, 20, true},
+		{"ORQ_TEST_BIN_V21", orqTestBinV21, 21, true},
 	}
 	var ativos []struct {
 		caminho string
@@ -1224,28 +1226,35 @@ func TestRegressaoR4ViradaNoAtualizarComBinarioV9(t *testing.T) {
 // sem corromper o JSON válido emitido em stdout.
 func TestCLIV18AvisoAPISemCorromperJSONStdout(t *testing.T) {
 	exigir := orqTestExigirBinarios == "1"
+	binV17 := strings.TrimSpace(orqTestBinV17)
 	binV18 := strings.TrimSpace(orqTestBinV18)
 	binV19 := strings.TrimSpace(orqTestBinV19)
 	binV20 := strings.TrimSpace(orqTestBinV20)
-	if binV18 == "" || binV19 == "" || binV20 == "" {
+	binV21 := strings.TrimSpace(orqTestBinV21)
+	if binV17 == "" || binV18 == "" || binV19 == "" || binV20 == "" || binV21 == "" {
 		if exigir {
-			t.Fatalf("ORQ_TEST_BIN_V18, ORQ_TEST_BIN_V19 e ORQ_TEST_BIN_V20 são obrigatórios com ORQ_TEST_EXIGIR_BINARIOS=1")
+			t.Fatalf("ORQ_TEST_BIN_V17 até ORQ_TEST_BIN_V21 são obrigatórios com ORQ_TEST_EXIGIR_BINARIOS=1")
 		}
-		t.Skip("defina ORQ_TEST_BIN_V18, ORQ_TEST_BIN_V19 e ORQ_TEST_BIN_V20 para executar o teste real da CLI v18")
+		t.Skip("defina ORQ_TEST_BIN_V17 até ORQ_TEST_BIN_V21 para executar o teste real da CLI v18")
 	}
 
 	ctx := context.Background()
 	for _, caso := range []struct {
 		nome     string
 		binCLI   string
-		binSrv   string // vazio = servidor in-process atual (v21)
+		binSrv   string // vazio = servidor in-process atual (v22)
 		espAviso string
 	}{
+		{binCLI: binV17, nome: "cli_v17_contra_srv_v18", binSrv: binV18, espAviso: "fala a v18"},
 		{binCLI: binV18, nome: "cli_v18_contra_srv_v19", binSrv: binV19, espAviso: "fala a v19"},
 		{binCLI: binV18, nome: "cli_v18_contra_srv_v20", binSrv: binV20, espAviso: "fala a v20"},
-		{binCLI: binV18, nome: "cli_v18_contra_srv_v21", espAviso: "fala a v21"},
-		{binCLI: binV19, nome: "cli_v19_contra_srv_v21", espAviso: "fala a v21"},
-		{binCLI: binV20, nome: "cli_v20_contra_srv_v21", espAviso: "fala a v21"},
+		{binCLI: binV18, nome: "cli_v18_contra_srv_v21", binSrv: binV21, espAviso: "fala a v21"},
+		{binCLI: binV19, nome: "cli_v19_contra_srv_v21", binSrv: binV21, espAviso: "fala a v21"},
+		{binCLI: binV20, nome: "cli_v20_contra_srv_v21", binSrv: binV21, espAviso: "fala a v21"},
+		{binCLI: binV18, nome: "cli_v18_contra_srv_v22", espAviso: "fala a v22"},
+		{binCLI: binV19, nome: "cli_v19_contra_srv_v22", espAviso: "fala a v22"},
+		{binCLI: binV20, nome: "cli_v20_contra_srv_v22", espAviso: "fala a v22"},
+		{binCLI: binV21, nome: "cli_v21_contra_srv_v22", espAviso: "fala a v22"},
 	} {
 		t.Run(caso.nome, func(t *testing.T) {
 			banco := pgteste.Novo(t)

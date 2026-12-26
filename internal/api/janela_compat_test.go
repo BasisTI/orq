@@ -20,16 +20,16 @@ import (
 )
 
 func TestJanelaMovelECalculoEncerramento(t *testing.T) {
-	if api.Versao != 21 || api.VersaoMinima != 18 {
-		t.Fatalf("esperava v21 com piso v18, veio v%d (min v%d)", api.Versao, api.VersaoMinima)
+	if api.Versao != 22 || api.VersaoMinima != 18 {
+		t.Fatalf("esperava v22 com piso v18, veio v%d (min v%d)", api.Versao, api.VersaoMinima)
 	}
-	if !slices.Equal(api.VersoesSuportadas(), []int{18, 19, 20, 21}) {
+	if !slices.Equal(api.VersoesSuportadas(), []int{18, 19, 20, 21, 22}) {
 		t.Fatalf("VersoesSuportadas = %v", api.VersoesSuportadas())
 	}
-	if !slices.Equal(api.VersoesPublicadas(), []int{18, 19, 20, 21}) {
+	if !slices.Equal(api.VersoesPublicadas(), []int{18, 19, 20, 21, 22}) {
 		t.Fatalf("VersoesPublicadas = %v", api.VersoesPublicadas())
 	}
-	casos := map[int]int{10: 0, 11: 0, 12: 0, 13: 0, 14: 0, 15: 0, 16: 0, 17: 0, 18: 22, 19: 23, 20: 24, 21: 0, 22: 0}
+	casos := map[int]int{10: 0, 11: 0, 12: 0, 13: 0, 14: 0, 15: 0, 16: 0, 17: 0, 18: 23, 19: 24, 20: 25, 21: 26, 22: 0, 23: 0}
 	for cli, quer := range casos {
 		if got := api.EncerraEm(cli); got != quer {
 			t.Errorf("EncerraEm(%d) = %d, queria %d", cli, got, quer)
@@ -229,6 +229,11 @@ func TestMatrizVersoesLimitesECabecalhosAviso(t *testing.T) {
 		metodo string
 		args   []any
 	}{
+		{19, "VerificarEsperasTecnicas", []any{onda.ID}},
+		{20, "ConsultarEsperasTecnicas", []any{onda.ID, nil}},
+		{21, "RegistrarEsperaTecnica", []any{nil, nil, nil}},
+		{21, "VerificarEsperasTecnicas", []any{onda.ID}},
+		{18, "ConsultarEsperasTecnicas", []any{onda.ID, nil}},
 		{18, "AvaliarVigilancia", []any{onda.ID}},
 		{19, "AvaliarVigilancia", []any{onda.ID}},
 		{18, "ConsultarVigilancia", []any{onda.ID, nil}},
@@ -257,14 +262,14 @@ func TestMatrizVersoesLimitesECabecalhosAviso(t *testing.T) {
 		t.Fatal(resp19.StatusCode)
 	}
 	// A v20 mantém a vigilância e a v21 adiciona a descoberta e a reconciliação.
-	for _, ver := range []int{20, 21} {
+	for _, ver := range []int{20, 21, 22} {
 		r, b := chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarVigilancia", ver, tokAna.Token, "chave-matriz", "host-matriz", map[string]any{"args": []any{onda.ID, nil}})
 		if r.StatusCode != http.StatusOK {
 			t.Fatalf("v%d ConsultarVigilancia: %d %s", ver, r.StatusCode, b)
 		}
 	}
 	// Métodos existentes seguem aceitos em toda a janela.
-	for _, ver := range []int{18, 19, 20, 21} {
+	for _, ver := range []int{18, 19, 20, 21, 22} {
 		resp, body := chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarMetricas", ver, tokAna.Token, "chave-matriz", "host-matriz", map[string]any{"args": []any{nil, central.FiltroMetricas{OndaID: onda.ID}}})
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("v%d ConsultarMetricas deveria seguir aceito, veio %d: %s", ver, resp.StatusCode, string(body))
@@ -770,5 +775,23 @@ func TestRegressaoR3MatrizAtribuicaoComponenteECasosAeB(t *testing.T) {
 	}
 	if mb.Compatibilidade.CLI == nil || mb.Compatibilidade.CLI.Versao != api.VersaoMinima-1 || mb.Compatibilidade.CLI.Situacao != central.SituacaoAPIIncompativelCliente {
 		t.Fatalf("Caso B: ciclo de nomepane/limpeza do daemon apagou diagnóstico da CLI: %+v", mb.Compatibilidade.CLI)
+	}
+}
+
+func TestJanelaMovelIntroducaoRPCsR3(t *testing.T) {
+	for piso, metodos := range map[int][]string{
+		19: {"ConsultarAcompanhamento", "ConfirmarCursorAcompanhamento"},
+		20: {"AvaliarVigilancia", "ConsultarVigilancia", "RegistrarEntregaVencida"},
+		21: {"ListarOndasAcompanhamento", "ReconciliarEntregasOnda"},
+		22: {"RegistrarEsperaTecnica", "AtualizarEsperaTecnica", "ResolverEsperaTecnica", "ConsultarEsperasTecnicas", "VerificarEsperasTecnicas", "AtualizarStatusComEsperaTecnica", "RegistrarEscaladaComReavaliacao"},
+	} {
+		for _, metodo := range metodos {
+			for v := 18; v <= 22; v++ {
+				err := api.ConferirMetodoNaVersao(v, metodo)
+				if v < piso && (err == nil || err.Code != "operacao_incompativel_versao") || v >= piso && err != nil {
+					t.Errorf("v%d %s: %v", v, metodo, err)
+				}
+			}
+		}
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
 )
 
@@ -1620,15 +1621,29 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 
 	// S4: resolve ondaID inclusive quando o chamador filtrou por --us sem --onda, antes de
 	// verificar reservas próximas de vencer/vencidas.
-	if req.VerificarReservas && !req.SomenteLeituraPura {
+	if !req.SomenteLeituraPura {
 		ondaRes := req.OndaID
-		if ondaRes <= 0 && req.US != nil && req.US.Projeto != "" && req.US.Ref > 0 {
-			_ = s.ler(ctx, func(tx *tx) error {
-				if alvo, err := resolverUS(ctx, tx, *req.US, coord); err == nil {
+		if ondaRes <= 0 {
+			err := s.ler(ctx, func(tx *tx) error {
+				if req.US != nil && req.US.Projeto != "" && req.US.Ref > 0 {
+					alvo, err := resolverUS(ctx, tx, *req.US, coord)
+					if err != nil {
+						return err
+					}
 					ondaRes = alvo.ondaID
+				} else if coord != nil && strings.TrimSpace(coord.Nome) != "" {
+					o, err := s.ondaAbertaTx(ctx, tx, coord.Nome)
+					if err != nil {
+						return err
+					}
+					ondaRes = o.ID
 				}
 				return nil
 			})
+			if err != nil {
+				return RespostaAcompanhamento{}, err
+			}
+			req.OndaID = ondaRes
 		}
 		if ondaRes > 0 {
 			margem := time.Duration(req.MargemReservaS) * time.Second
@@ -1636,7 +1651,17 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 				margem = MargemReservaVencerPadrao
 			}
 			// Ignora erro de permissão de escrita para Gerente em onda alheia (Gerente segue em leitura).
-			_, _ = s.VerificarReservasAcompanhamento(ctx, ondaRes, margem)
+			if req.VerificarReservas {
+				_, _ = s.VerificarReservasAcompanhamento(ctx, ondaRes, margem)
+			}
+			if _, err := s.VerificarEsperasTecnicas(ctx, ondaRes); err != nil {
+				// Um observador em outra máquina ou com papel de comunicação ainda pode ler.
+				switch output.AsError(err).Code {
+				case CodigoSomenteComunicacao, "maquina_divergente", "banco_somente_leitura":
+				default:
+					return RespostaAcompanhamento{}, err
+				}
+			}
 		}
 	}
 
@@ -2049,6 +2074,13 @@ func (s *Store) marcarEventosObsoletosTx(ctx context.Context, tx *tx, ondaID int
 	for i := range eventos {
 		ev := &eventos[i]
 		switch ev.Tipo {
+		case esperaIncompleta, esperaVencida:
+			var atual bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM espera_tecnica WHERE onda_id=? AND id=? AND geracao=? AND encerrada_em IS NULL AND escalada_em IS NOT NULL)`, ondaID, ev.Evidencia["espera_id"], ev.Evidencia["geracao"]).Scan(&atual); err != nil || !atual {
+				ev.Obsoleto = true
+				ev.MotivoObsoleto = "reavaliacao_superada"
+				ev.AcaoPossivel = AcaoIgnorarObsoleto
+			}
 		case TipoEventoCIResultado:
 			mrURL, _ := ev.Evidencia["mr_url"].(string)
 			shaEv, _ := ev.Evidencia["sha"].(string)

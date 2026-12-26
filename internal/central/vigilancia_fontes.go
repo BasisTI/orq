@@ -9,7 +9,16 @@ import (
 
 // Todo o recorte usa a mesma transação, inclusive quando o daemon já não
 // encontrou reservas. A leitura por onda evita RPC ou consulta por US.
-const alvosVigilanciaSQL = `
+func alvosVigilanciaSQL(schema int) string {
+	// A abertura da espera justifica a pausa. Trocar o responsável ou
+	// escalar o prazo não deve ocultar uma entrega posterior.
+	tecnica := "''"
+	if schema >= 34 {
+		tecnica = `(SELECT max(et.aberta_em) FROM espera_tecnica et
+ WHERE (et.onda_id,et.projeto,et.ref,et.ciclo)=(u.onda_id,u.projeto,u.ref,u.ciclo)
+ AND et.encerrada_em IS NULL AND NOT et.legado)`
+	}
+	return `
  SELECT u.projeto,u.ref,u.ciclo,u.status,coalesce(u.rodada,0),coalesce(u.papel,''),
  coalesce(v.amostra,''),coalesce(v.valida,''),coalesce(v.desde,''),coalesce(v.historia,''),coalesce(v.progresso,''),coalesce(v.geracao,0),coalesce(a.id,0),
  coalesce((SELECT max(visto_em) FROM vigilancia_cobertura c WHERE c.onda_id=u.onda_id AND c.maquina_id=? AND c.historia=?
@@ -34,10 +43,10 @@ const alvosVigilanciaSQL = `
  WHERE d.projeto=u.projeto AND d.ref=u.ref AND b.status<>'done') THEN 'dependencia'
  WHEN o.ordem='estrita' AND EXISTS(SELECT 1 FROM us b WHERE b.onda_id=u.onda_id AND b.posicao<u.posicao AND b.status<>'done') THEN 'ordem_estrita'
  ELSE '' END,
- CASE WHEN coalesce(u.espera_motivo,'')<>'' THEN coalesce((
+ greatest(` + tecnica + `, CASE WHEN coalesce(u.espera_motivo,'')<>'' THEN coalesce((
  SELECT CASE WHEN e.detalhe::jsonb->>'limpou'='true' THEN '' ELSE e.ts END
  FROM evento e WHERE e.onda_id=u.onda_id AND e.projeto=u.projeto AND e.ref=u.ref AND e.tipo='us.espera'
- ORDER BY e.id DESC LIMIT 1),u.atualizado_em) ELSE '' END,
+ ORDER BY e.id DESC LIMIT 1),u.atualizado_em) ELSE '' END),
  coalesce(w.estado,''),coalesce(w.em,''),coalesce(w.renovada,''),coalesce(w.vence,''),coalesce(w.criada,''),coalesce(w.papel,''),coalesce(w.rodada,0)
  FROM us u JOIN onda o ON o.id=u.onda_id
  LEFT JOIN vigilancia_estado v ON (v.onda_id,v.projeto,v.ref,v.ciclo)=(u.onda_id,u.projeto,u.ref,u.ciclo)
@@ -58,18 +67,19 @@ const alvosVigilanciaSQL = `
  ORDER BY x.atualizado_em DESC NULLS LAST,r.id DESC LIMIT 1
  ) w ON true
  WHERE u.onda_id=? ORDER BY u.projeto,u.ref`
+}
 
 type sinalWorker struct {
 	estado, em, renovada, vence, criada, papel, progresso string
 	rodada                                                int
 }
 
-func carregarAlvos(ctx context.Context, tx *tx, o ondaVigiada, gravar bool) ([]alvoVigiado, error) {
+func (s *Store) carregarAlvos(ctx context.Context, tx *tx, o ondaVigiada, gravar bool) ([]alvoVigiado, error) {
 	entregas, err := entregasVigilancia(ctx, tx, o)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, alvosVigilanciaSQL, o.maquina, o.historia, o.id)
+	rows, err := tx.QueryContext(ctx, alvosVigilanciaSQL(s.ultima), o.maquina, o.historia, o.id)
 	if err != nil {
 		return nil, err
 	}

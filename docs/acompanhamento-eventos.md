@@ -1,6 +1,6 @@
 # Acompanhamento orientado a eventos da onda e das US (US #149)
 
-A janela atual é **v18–v21**, com schema 33. Veja as seções 5 e 6 para vigilância e acompanhamento de todas as ondas.
+A janela atual é **v18–v22**, com schema 34. As três seções finais descrevem a vigilância, o acompanhamento de todas as ondas e as esperas técnicas.
 
 A #149 introduziu os contratos de acompanhamento por eventos com cursor persistente (`orq onda acompanhar`, `orq us acompanhar`, `orq metricas acompanhamento`), a rota dedicada `POST /api/v1/acompanhamento/eventos`, a migration aditiva `0032_acompanhamento_eventos.sql` (`leitor-minimo 17`, `escritor-minimo 32`) e a janela móvel **API v19** (`17–19`, encerrando `v16`).
 
@@ -25,7 +25,7 @@ A #149 introduziu os contratos de acompanhamento por eventos com cursor persiste
 - O estado por tentativa persiste em `acompanhamento_observacao_estado` para sobreviver a reinícios durante a janela de graça `--pos-background-s`.
 - Relatório válido entregue tardiamente (exigindo SHA integral de 40 hex, arquivo regular não temporário, hash SHA-256 estável e veredito/contagens na revisão) emite `relatorio_entregue` (`entrega_tardia: true`) e supera alertas anteriores.
 
-## 4. Compatibilidade, janela de API v19 e rollback
+## 4. Compatibilidade e rollback na implantação original da API v19
 
 - **Protocolo:** API **v19** com janela móvel `[17..19]` (`v16` encerra na `v19`; `v17` encerra na `v20`; a v21 mantém o piso v18).
 - **Barreira em RPC e rota dedicada:** tanto os RPCs v19 quanto `POST /api/v1/acompanhamento/eventos` recusam clientes v17/v18 com HTTP 409 `operacao_incompativel_versao` usando autenticação somente leitura (sem atualizar `ultimo_uso`, `GarantirUsuario` nem diário).
@@ -122,3 +122,25 @@ O modo padrão emite um documento com `motivo`, `registros` e, quando houver, `p
 `--continuo` emite um registro por linha em JSON até o prazo. Combine com `--ate-mudanca=true` para sair na primeira mudança após consultar o conjunto. Um erro de onda é isolado e o fluxo volta a tentar com intervalo crescente. Gerentes em ondas alheias e `--somente-leitura` usam paginação local sem ofertas. `--confirmar=false` deixa a oferta inicial sem confirmação. `--exclusivo` exige `--titular` e vale por onda.
 
 Para retomar, repita o comando com o mesmo usuário e consumidor (padrão `coordenador`). O cursor é compartilhado com a consulta por ID. O avanço só ocorre depois da saída, com até dois segundos adicionais para confirmação. Em caso de `confirmacao_parcial`, stderr indica os IDs pendentes e stdout permanece um único documento. Uma queda entre emissão e confirmação pode reapresentar um UID. Se houver mais páginas, repita o comando ou use o modo contínuo. Ao reiniciar, ondas encerradas com cursor e eventos restantes também entram para concluir o dreno. A restauração do banco requer renovar a história conforme o procedimento da #149.
+
+## Esperas técnicas
+
+A #169 acrescenta a condução do impedimento ao acompanhamento da #149. As seções anteriores descrevem as versões em que cada recurso foi introduzido. Os sete RPCs de espera exigem v22. A migração 0034 exige leitor 17 e escritor 34. Para retomar escritas após um rollback do servidor, use um binário compatível com o schema 34. Consulte as [notas de versão](notas-de-versao.md).
+
+Uma espera técnica pode ser registrada com a US em execução. Para também mudar o status use `us status orq/149 wait --tecnica --motivo "ambiente indisponível"` e os dados de condução. O status de fila, o texto livre de `us espera`, o CI em curso e a espera por capacidade continuam independentes. Anotações livres aparecem com natureza não informada. Limpar a anotação comum preserva a técnica.
+
+```sh
+orq us espera orq/149 "ambiente indisponível" --tecnica --responsavel Ana --proxima-acao "repetir o teste" --condicao "ambiente liberado" --chave incidente-1
+orq us impedimento listar --onda 468
+orq us impedimento atualizar orq/149 --id 7 --revisao 1 --motivo "ambiente indisponível" --responsavel Bia --proxima-acao "repetir o teste" --condicao "ambiente liberado" --chave troca-1
+orq us impedimento verificar --onda 468
+orq us impedimento resolver orq/149 --id 7 --revisao 2 --evidencia "teste passou no ambiente restaurado" --chave resolucao-1
+```
+
+Use o ID e a revisão exibidos na consulta. A atualização substitui todos os dados de condução. Para repetir uma chamada após perda de resposta, use a mesma chave e os mesmos campos. Se omitida, a CLI gera outra chave por execução. Reprogramar exige justificativa em `--evidencia`. Um prazo novo deve ser futuro, por exemplo `--reavaliar-em 2030-01-01T14:00:00-03:00`. Pode acompanhar ou substituir a condição. A condição textual depende de conferência pelo responsável. O prazo vence inclusive no instante indicado.
+
+A vigilância considera a abertura de uma espera técnica vigente e sem lacunas no ciclo atual. Uma troca de responsável ou um alerta de prazo não renova essa data. Uma entrega posterior continua exigindo acompanhamento.
+
+O daemon por onda, o acompanhamento fora do modo de leitura pura e a verificação manual registram alertas de legado incompleto ou prazo vencido no diário e no fluxo de eventos. Cada lote processa até 100 esperas. Sem esses produtores, a consulta ainda calcula o vencimento. Trocar responsável mantém o alerta. Regularização, reprogramação e resolução tornam a ocorrência antiga obsoleta. O cursor permite reentregar o mesmo evento até a confirmação.
+
+O coordenador da onda assume falhas automáticas de aprovação, falta de substituto autorizado ou de revisor independente e persistência após intervenção. A transição pós-escalada reaproveita as esperas das classes da PR. Use `us classe-escalar --modo impedido` com condição ou prazo para atribuição explícita. Atraso não abre pergunta humana. Resolver com evidência libera apenas o impedimento indicado. Uma classe ainda impedida mantém o veto da #158. Durante a análise pendente, a #158 permite reservar para a troca autorizada de executor. Só depois da saída autorizada retome pelo fluxo normal, com as validações de reserva, SHA e revisão. O encerramento manual da onda arquiva as esperas vigentes.
