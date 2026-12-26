@@ -16,8 +16,11 @@ import (
 // escreva no banco migrado (banco_somente_leitura), mantendo leituras compatíveis e retomada
 // com reconciliação no binário schema atual.
 func TestRollbackSchema31SobreBanco32(t *testing.T) { testarRollbackAcompanhamento(t, "0032_") }
-func TestRollbackVariantesSchema32SobreBanco33(t *testing.T) {
+func TestRollbackSchema32SobreBanco33(t *testing.T) {
 	testarRollbackAcompanhamento(t, "0033_")
+}
+func TestRollbackVariantesSchema35SobreBanco36(t *testing.T) {
+	testarRollbackAcompanhamento(t, "0036_")
 }
 func testarRollbackAcompanhamento(t *testing.T, limite string) {
 	ctx := context.Background()

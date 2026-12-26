@@ -3128,11 +3128,12 @@ func parearEsperasTelemetria(evs []EventoTelemetria, deT, ateT *time.Time) ([]in
 		ciclo   int
 	}
 	grupos := map[chaveOndaCiclo][]EventoTelemetria{}
-	for _, e := range evs {
+	for _, e := range esperasSemDuplicatas(evs) {
 		k := chaveOndaCiclo{e.OndaID, e.Projeto, e.Ref, e.Ciclo}
 		grupos[k] = append(grupos[k], e)
 	}
 	type aberto struct {
+		evento EventoTelemetria
 		rodada int
 		ref    string
 		t      time.Time
@@ -3153,6 +3154,9 @@ func parearEsperasTelemetria(evs []EventoTelemetria, deT, ateT *time.Time) ([]in
 		sort.Slice(ord, func(i, j int) bool {
 			if !ord[i].t.Equal(ord[j].t) {
 				return ord[i].t.Before(ord[j].t)
+			}
+			if a, b := ordemMarco(ord[i].e.Tipo), ordemMarco(ord[j].e.Tipo); a != b {
+				return a < b
 			}
 			return ord[i].e.ID < ord[j].e.ID
 		})
@@ -3215,20 +3219,24 @@ func parearEsperasTelemetria(evs []EventoTelemetria, deT, ateT *time.Time) ([]in
 			switch x.e.Tipo {
 			case "despacho":
 				if x.e.Papel == nil || *x.e.Papel != "revisao" {
-					despAbertos = append(despAbertos, aberto{rodada: rodDe(x.e), t: x.t})
+					despAbertos = append(despAbertos, aberto{evento: x.e, rodada: rodDe(x.e), t: x.t})
 				}
 			case "relatorio_disponivel":
 				if x.e.Papel == nil || *x.e.Papel != "revisao" {
 					r := rodDe(x.e)
-					fechar(&despAbertos, func(a aberto) bool { return r == 0 || a.rodada == 0 || a.rodada == r }, r, x.t)
+					fechar(&despAbertos, func(a aberto) bool {
+						return compativelMarco(a.evento, x.e) && (r == 0 || a.rodada == 0 || a.rodada == r)
+					}, r, x.t)
 				}
 			case "revisao_inicio":
-				revAbertas = append(revAbertas, aberto{rodada: rodDe(x.e), t: x.t})
+				revAbertas = append(revAbertas, aberto{evento: x.e, rodada: rodDe(x.e), t: x.t})
 			case "revisao_fim":
 				r := rodDe(x.e)
-				fechar(&revAbertas, func(a aberto) bool { return r == 0 || a.rodada == 0 || a.rodada == r }, r, x.t)
+				fechar(&revAbertas, func(a aberto) bool {
+					return compativelMarco(a.evento, x.e) && (r == 0 || a.rodada == 0 || a.rodada == r)
+				}, r, x.t)
 			case "bloqueio":
-				bloqAbertos = append(bloqAbertos, aberto{rodada: rodDe(x.e), ref: refDe(x.e), t: x.t})
+				bloqAbertos = append(bloqAbertos, aberto{evento: x.e, rodada: rodDe(x.e), ref: refDe(x.e), t: x.t})
 			case "retomada":
 				rf := refDe(x.e)
 				r := rodDe(x.e)

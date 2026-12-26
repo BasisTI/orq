@@ -489,6 +489,9 @@ func ConferirModeloObservado(c ContratoDespacho, obs IdentidadeObservada) (Resul
 
 // RegistrarDespacho valida o contrato contra a reserva ativa e a onda e persiste o vínculo na Central.
 func (s *Store) RegistrarDespacho(ctx context.Context, coord *Coordenador, reservaID int64, c ContratoDespacho, alvo AlvoDespacho) (ControleDespacho, error) {
+	if v, ok := VersaoAPIDoContexto(ctx); ok && v < APIVariantes && (alvo.PRURL != "" || alvo.VersaoEntrega != 0) {
+		return ControleDespacho{}, conflito("operacao_incompativel_versao", "pr_url e versao_entrega no alvo de despacho exigem API v25", "atualize o cliente")
+	}
 	if reservaID <= 0 {
 		return ControleDespacho{}, uso("id da reserva inválido", "informe o id de uma reserva ativa")
 	}
@@ -567,7 +570,7 @@ func (s *Store) RegistrarDespacho(ctx context.Context, coord *Coordenador, reser
 			return err
 		}
 
-		if val.Papel == "revisao" && s.ultima >= 33 {
+		if val.Papel == "revisao" && s.ultima >= 36 {
 			if alvo.PRURL != "" {
 				alvo.PRURL, err = normalizarPRURL(alvo.PRURL)
 				if err != nil {
@@ -628,7 +631,7 @@ func (s *Store) RegistrarDespacho(ctx context.Context, coord *Coordenador, reser
 		if err != nil {
 			return err
 		}
-		if val.Papel == "revisao" && s.ultima >= 33 && alvo.PRURL != "" {
+		if val.Papel == "revisao" && s.ultima >= 36 && alvo.PRURL != "" {
 			if _, err = tx.ExecContext(ctx, "UPDATE despacho_controle SET revisao_pr=?,revisao_versao=? WHERE reserva_id=?", alvo.PRURL, alvo.VersaoEntrega, reservaID); err != nil {
 				return err
 			}
@@ -770,7 +773,7 @@ func (s *Store) conferirDespachoTx(
 	}
 
 	// Uma divergência observada precisa ser persistida mesmo que a matriz esteja bloqueada.
-	if !res.Divergencia && val.Papel == "revisao" && s.ultima >= 33 {
+	if !res.Divergencia && val.Papel == "revisao" && s.ultima >= 36 {
 		if err := validarRetomadaRevisao(ctx, tx, usAlvo{US: refs.US{Projeto: projeto, Ref: ref}, ondaID: ondaID}, cicloAtual, val.Rodada, &reservaID, nil, &val.SHA, nil); err != nil {
 			return ResultadoConferenciaModelo{}, nil, err
 		}
@@ -1133,7 +1136,7 @@ func (s *Store) verificarRodadaDisponivelParaDespachoTx(ctx context.Context, q q
 	if err != nil {
 		return err
 	}
-	if s.ultima >= 33 {
+	if s.ultima >= 36 {
 		var pr string
 		if len(urls) > 0 {
 			pr = urls[0]

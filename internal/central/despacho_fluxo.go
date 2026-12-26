@@ -754,6 +754,13 @@ func (s *Store) PlanejarDespacho(ctx context.Context, coord *Coordenador, ref re
 			out.Bloqueios = append(out.Bloqueios, BloqueioFluxo{Codigo: cod, Causa: causa, Recovery: rec})
 		}
 
+		var veto bool
+		if err := tx.QueryRowContext(ctx, `SELECT `+vetoUS+` FROM us WHERE projeto=? AND ref=?`, alvo.Projeto, alvo.Ref).Scan(&veto); err != nil {
+			return err
+		}
+		if veto {
+			addBloq("impedimento_tecnico", "espera técnica ou classe bloqueada", "consulte orq us impedimento listar e resolva a origem antes de retomar")
+		}
 		if !podeOperar {
 			addBloq("sem_permissao_operar", "usuário atual não pode operar esta onda (somente leitura/comunicação)", "use uma credencial proprietária da onda")
 		}
@@ -799,7 +806,7 @@ func (s *Store) PlanejarDespacho(ctx context.Context, coord *Coordenador, ref re
 				addBloq(CodigoOrdemEstrita, fmt.Sprintf("onda %d em ordem estrita com %d US anterior(es) pendente(s)", alvo.ondaID, anteriores), "conclua as US anteriores da onda")
 			}
 		}
-		if papel == "revisao" && s.ultima >= 33 {
+		if papel == "revisao" && s.ultima >= 36 {
 			m, e := matrizTx(ctx, tx, alvo, AlvoVariantes{ciclo, p.Rodada, p.PRURL, p.SHA, p.VersaoEntrega})
 			if e != nil {
 				return e
@@ -929,7 +936,7 @@ func (s *Store) IniciarDespachoExecucao(ctx context.Context, coord *Coordenador,
 					fmt.Sprintf("chave %q já registrada com conteúdo divergente (alvo, política ou pacote diferente)", chave),
 					"use nova tentativa ou sucessão explícita para mudança legítima")
 			}
-			if papel == "revisao" && s.ultima >= 33 && existente.Estado != DespachoEnviado && existente.Estado != DespachoConcluido && existente.Estado != DespachoEmEnvio && existente.Estado != DespachoEntregaIncerta {
+			if papel == "revisao" && s.ultima >= 36 && existente.Estado != DespachoEnviado && existente.Estado != DespachoConcluido && existente.Estado != DespachoEmEnvio && existente.Estado != DespachoEntregaIncerta {
 				if err := exigirVariantes(ctx, tx, alvo, AlvoVariantes{ciclo, p.Rodada, p.PRURL, p.SHA, p.VersaoEntrega}); err != nil {
 					return err
 				}
@@ -941,6 +948,9 @@ func (s *Store) IniciarDespachoExecucao(ctx context.Context, coord *Coordenador,
 			return errEx
 		}
 
+		if err := validarSemEspera(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
+			return err
+		}
 		// 2. Revalida dependências, ordem estrita e PR aprovada no mesmo SHA.
 		var depPendente int
 		if err := tx.QueryRowContext(ctx, `
@@ -1030,7 +1040,7 @@ func (s *Store) IniciarDespachoExecucao(ctx context.Context, coord *Coordenador,
 			}
 		}
 
-		if papel == "revisao" && s.ultima >= 33 {
+		if papel == "revisao" && s.ultima >= 36 {
 			alvoRev := AlvoVariantes{ciclo, p.Rodada, p.PRURL, p.SHA, p.VersaoEntrega}
 			if err := exigirVariantes(ctx, tx, alvo, alvoRev); err != nil {
 				return err
@@ -1822,6 +1832,9 @@ func (s *Store) ReivindicarEnvioDespacho(ctx context.Context, coord *Coordenador
 		if err != nil {
 			return err
 		}
+		if err := validarSemEspera(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
+			return err
+		}
 		if _, err := validarMaquinaDaOnda(ctx, tx, alvo.ondaID); err != nil {
 			return err
 		}
@@ -1844,7 +1857,7 @@ func (s *Store) ReivindicarEnvioDespacho(ctx context.Context, coord *Coordenador
 		if d.Estado != DespachoProntoParaEnvio {
 			return conflito("despacho_nao_elegivel_envio", fmt.Sprintf("despacho %d está em %s; exige pronto_para_envio", d.ID, d.Estado), "")
 		}
-		if d.Papel == "revisao" && s.ultima >= 33 {
+		if d.Papel == "revisao" && s.ultima >= 36 {
 			alvoRev := AlvoVariantes{d.Ciclo, d.Rodada, d.PRURL, d.SHA, d.VersaoEntrega}
 			if err := exigirVariantes(ctx, tx, alvo, alvoRev); err != nil {
 				return err
@@ -2197,6 +2210,9 @@ func (s *Store) ConfirmarEnvioDespacho(ctx context.Context, coord *Coordenador, 
 			return err
 		}
 		out, err = lerDespachoExecucaoRow(tx.QueryRowContext(ctx, `SELECT `+colsDespachoExecucao+` FROM despacho_execucao WHERE id = ?`, d.ID))
+		if err == nil && out.Estado == DespachoEnviado {
+			return s.inicioTx(ctx, tx, alvo, out.Ciclo, out.Rodada, out.Papel, refDesp(out), strVal(out.EnviadoEm), &out, identidadeDespacho(&out))
+		}
 		return err
 	})
 	return out, err
@@ -2434,7 +2450,7 @@ func (s *Store) PlanejarTransicao(ctx context.Context, coord *Coordenador, ref r
 		if maqCtx, errM := maquinaLida(ctx, tx); errM == nil && maqOnda.Valid && maqOnda.Int64 > 0 && maqCtx != 0 && maqOnda.Int64 != maqCtx {
 			addBloq("maquina_divergente", fmt.Sprintf("onda %d pertence à máquina %d", alvo.ondaID, maqOnda.Int64), "")
 		}
-		if origem == "implementacao" && !prAprovMesmo && s.ultima >= 33 {
+		if origem == "implementacao" && !prAprovMesmo && s.ultima >= 36 {
 			m, e := matrizTx(ctx, tx, alvo, AlvoVariantes{ciclo, p.Rodada, prURL, sha, p.VersaoEntrega})
 			if e != nil {
 				return e
@@ -2723,7 +2739,7 @@ func (s *Store) IniciarTransicao(ctx context.Context, coord *Coordenador, ref re
 			chave, hash, alvo.ondaID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada,
 			origem, strings.TrimSpace(p.DestinoEtapa), prURL, sha, p.VersaoEntrega, papelProd,
 			p.ReservaProdutoraID, p.ReservaProdutoraGeracao, strings.ToLower(strings.TrimSpace(p.Veredito)), nullSeVazio(achadosComProcedencia(p.AchadosJSON, p.RegistrarRevisao)),
-			nullSeVazio(p.RelatorioCaminho), nullSeVazio(p.RelatorioHash), dispEm, revID,
+			nullSeVazio(p.RelatorioCaminho), nullSeVazio(p.RelatorioHash), nullSeVazio(strings.TrimSpace(p.RelatorioDisponivelEm)), revID,
 			dono, maqID, titular, TransicaoEmAndamento, agora, agora,
 		).Scan(&novoID)
 		if err != nil {
@@ -2767,6 +2783,23 @@ func (s *Store) IniciarTransicao(ctx context.Context, coord *Coordenador, ref re
 		if err != nil {
 			return err
 		}
+		if tr.RelatorioHash != nil && *tr.RelatorioHash != "" {
+			m := marco{tr.Ciclo, tr.Rodada, tr.OrigemEtapa, refTr(tr)}
+			if err := s.marcoTx(ctx, tx, alvo, m, tipoEntrega(m.papel), "", &tr.SHA); err != nil {
+				return err
+			}
+		}
+		// A decisão já é durável antes de tentar reservar o sucessor.
+		if tr.OrigemEtapa == "revisao" && tr.Veredito == "devolvida" {
+			if err := s.liberarFilaTx(ctx, tx, alvo, tr.Ciclo, tr.Rodada+1, "implementacao", tr.CriadoEm); err != nil {
+				return err
+			}
+		}
+		if tr.OrigemEtapa == "implementacao" {
+			if err := s.liberarRevisaoCITx(ctx, tx, alvo, tr.Ciclo, tr.PRURL, tr.SHA, tr.ID); err != nil {
+				return err
+			}
+		}
 		out = ResultadoTransicao{Transicao: tr, Reaproveitada: false, Revisao: revRes}
 		return nil
 	})
@@ -2800,6 +2833,16 @@ func (s *Store) AtualizarTransicao(ctx context.Context, coord *Coordenador, ref 
 		}
 		agora := s.agora()
 		var concEm any
+		if novoEstado == TransicaoImpedida {
+			replay, err := s.esperaTransicaoTx(ctx, tx, alvo, tr, a)
+			if err != nil {
+				return err
+			}
+			if replay {
+				out = tr
+				return nil
+			}
+		}
 		if novoEstado == TransicaoConcluida || novoEstado == TransicaoAguardandoMergeHumano {
 			concEm = agora
 		}

@@ -1,6 +1,6 @@
 -- Leitores anteriores ignoram a matriz. Escritores antigos poderiam liberar envio sem prova.
 -- orq:leitor-minimo 17
--- orq:escritor-minimo 33
+-- orq:escritor-minimo 36
 CREATE TABLE revisao_validacao_lote (
  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
  transicao_id bigint NOT NULL REFERENCES transicao_execucao(id),

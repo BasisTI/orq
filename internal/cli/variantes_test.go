@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/BasisTI/orq/internal/apiteste"
 	"github.com/BasisTI/orq/internal/central"
@@ -75,7 +76,7 @@ func TestVariantesCLI(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	_, e = st.IniciarTransicao(ctx, &c, u, central.PedidoIniciarTransicao{Rodada: 3, OrigemEtapa: "implementacao", PRURL: prMedicao148, SHA: strings.Repeat("a", 40), VersaoEntrega: 1, ReservaProdutoraID: &r.ID, ReservaProdutoraGeracao: &r.Geracao, TitularExecucao: "produtor", RelatorioHash: strings.Repeat("b", 64), Veredito: "entregue"})
+	_, e = st.IniciarTransicao(ctx, &c, u, central.PedidoIniciarTransicao{Rodada: 3, OrigemEtapa: "implementacao", PRURL: prMedicao148, SHA: strings.Repeat("a", 40), VersaoEntrega: 1, ReservaProdutoraID: &r.ID, ReservaProdutoraGeracao: &r.Geracao, TitularExecucao: "produtor", RelatorioDisponivelEm: time.Now().UTC().Format(time.RFC3339), RelatorioHash: strings.Repeat("b", 64), Veredito: "entregue"})
 	if e != nil {
 		t.Fatal(e)
 	}

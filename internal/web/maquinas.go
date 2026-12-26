@@ -266,7 +266,7 @@ func (s *Servidor) maquinas(w http.ResponseWriter, r *http.Request) {
 	eu := idDe(r)
 	topo := topoMaquinas(snap.Maquinas, ehGerente(r))
 	topo.Atual = true
-	d := paginaMaquinas{base: base{Titulo: "Máquinas", Usuario: usuarioDe(r), Abas: abasDe(snap, ""), Maquinas: topo}}
+	d := paginaMaquinas{base: base{Recorte: recorteWeb(r), Titulo: "Máquinas", Usuario: usuarioDe(r), Abas: abasDe(snap, ""), Maquinas: topo}}
 	ondas := ondasPorMaquina(snap)
 	i := 0
 	for _, g := range topo.Grupos {

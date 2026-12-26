@@ -134,9 +134,25 @@ prosseguir na mesma rodada respeitando capacidade, worktree e sessão.
 O envio revalida a cobertura na transação que reivindica o prompt. Uma
 mudança remota posterior à leitura da forja ainda exige reconciliação.
 
-Na base da R1, a migration 0033 exige escritor 33 e mantém leitor 17.
-A API 20 aceita 18–20. Os novos RPCs exigem 20. Clientes anteriores também
-passam pela guarda e precisam atualizar se não conseguirem indicar o alvo.
-Antes de integrar com as PRs #94, #99, #100, #104, #105 e #107, conferir a ordem em main,
-renumerar apenas a migration inédita, rever pisos, versão e janela das duas
-versões publicadas anteriores e repetir os testes de despacho e rollback.
+A migration 0036 exige escritor 36 e mantém leitor 17. A API v25 aceita
+v18–v25. Os dois RPCs da matriz e os campos de PR e versão no alvo de
+`RegistrarDespacho` exigem v25. Clientes anteriores passam pela mesma
+validação de cobertura e precisam atualizar quando faltar o alvo da revisão.
+Veja [atualização coordenada](atualizacao-coordenada.md) para a ordem de
+integração e o retorno a uma versão anterior.
+
+## Marcos automáticos da rodada (orq #171)
+
+A confirmação de envio grava `despacho` e, para revisão, `revisao_inicio` no mesmo commit do estado enviado. Uma entrada por status com papel e rodada explícitos também abre a fase quando não há despacho controlado. A criação, a adição à onda e a liberação de dependência registram a entrada na fila, mesmo sem despacho. O primeiro início de planejamento ou implementação completa o papel e a rodada. A revisão nunca consome essa entrada. A devolução abre a fila da próxima implementação na mesma transação da decisão, antes da tentativa de reservar o executor. A fila permanece aberta em `aguardando_sucessor`, inclusive após reinício. O despacho da rodada correspondente fecha a espera.
+
+Para a revisão, a criação da transição e o aceite da CI da mesma PR e SHA podem chegar em qualquer ordem. O segundo fato abre a fila, identificada pela transição de origem até o envio. O envio automático ou manual, a mudança de status e a renovação com status usam a mesma regra. A transição, a PR canônica e o SHA conhecidos precisam concordar. Sem identificador, apenas uma fila compatível e livre da mesma onda, US, ciclo e rodada pode ser consumida. Ambiguidade ou início anterior à liberação deixam a lacuna visível, sem abertura retroativa. Repetir a decisão, o aceite ou o envio preserva a primeira marcação. Clientes v18 a v23 podem repetir a chave de um despacho confirmado mesmo após um bloqueio de modelo. O bloqueio continua valendo para novos envios.
+
+A pendência vinculada à US abre bloqueio mesmo em espera sem papel ou rodada. Uma resposta integral marca a resposta. Só o retorno à atividade ou envio confirmado fecha a espera. A baixa administrativa isolada mantém a lacuna de retomada. Uma decisão de revisão com abertura unívoca e sem relatório fecha a revisão com a causa `entrega_ausente`.
+
+O produtor da #149 verifica relatórios nas ondas abertas da própria máquina. Usa o diretório do pacote sob `ORQ_TRABALHO_DIR` ou, sem pacote local, `<projeto>/TG-<ref>/<papel>/r<N>/relatorio.md`. A revisão prévia e a pasta de specs ficam fora da coleta. O produtor ignora temporários, recusa links abaixo da raiz configurada e limita cada arquivo a 2 MiB. Confere a captura antes e depois da validação. O daemon desacoplado herda as opções dos scripts de validação, Herdr e vigia.
+
+Sem script, o relatório precisa identificar projeto e US (por exemplo, `orq #171`), papel e uma linha `Rodada: 2`. Implementação e revisão precisam do SHA integral. A revisão exige parecer canônico. Planejamento pode entregar sem commit. A Central confere reserva, geração e vínculo com o despacho, incluindo PR e SHA quando disponíveis. A descoberta não atribui R1 por omissão. Identidade incompleta deixa lacuna.
+
+Entrega em implementação ou planejamento gera `relatorio_disponivel`. Parecer gera `revisao_fim`. O início da transição reaproveita o mesmo marco por produtor e PR. Uma revisão registrada pode comprovar o fim mesmo na ausência de arquivo. O diário recebe um único `us.telemetria` por chave, inclusive no replay das chamadas de clientes antigos. Um digest divergente da mesma tentativa segue o tratamento de relatório inválido da #149.
+
+Uma captura tardia de tentativa controlada deve corresponder ao período de vigência da reserva e ao despacho enviado na onda original. Essa leitura serve apenas à medição. Não autoriza transição, não altera o estado do worker e não dispensa a conferência de identidade para a decisão operacional. Um arquivo removido antes de qualquer observação ou sem vínculo verificável não permite reconstruir o horário.

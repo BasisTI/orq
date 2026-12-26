@@ -860,6 +860,9 @@ func (s *Store) ReservarCapacidade(ctx context.Context, coord *Coordenador, p Pe
 			if !okUS {
 				return naoEncontrado(fmt.Sprintf("%s não está mais na onda %d", ex.ChaveUS, o.ID), "libere a reserva obsoleta")
 			}
+			if uEx.vetoTecnico {
+				return erroVetoTecnico()
+			}
 			if uEx.Status == "done" {
 				return conflito(CodigoUSConcluida, fmt.Sprintf("%s já está em done; não é permitido confirmar novo despacho", uEx.Chave), "libere a reserva ociosa em vez de retomar a US concluída")
 			}
@@ -926,6 +929,12 @@ func (s *Store) ReservarCapacidade(ctx context.Context, coord *Coordenador, p Pe
 				if u.Status != "wait" || len(ativaPorUS[u.Chave]) > 0 {
 					continue
 				}
+				if u.vetoTecnico {
+					if o.Ordem == "estrita" {
+						return erroVetoTecnico()
+					}
+					continue
+				}
 				if faltam := depsPendentes(u); len(faltam) > 0 {
 					if o.Ordem == "estrita" {
 						return conflito(CodigoDependenciaPendente, fmt.Sprintf("%s depende de %s", u.Chave, strings.Join(faltam, ", ")), "conclua as dependências antes de reservar")
@@ -944,6 +953,9 @@ func (s *Store) ReservarCapacidade(ctx context.Context, coord *Coordenador, p Pe
 		// 6. Revalida estado, autorização efetiva (considerando tanto o papel persistido na US
 		// quanto o papel solicitado, já que a criação não substitui o papel gravado na US),
 		// dependências e ordem da US alvo.
+		if alvo.vetoTecnico {
+			return erroVetoTecnico()
+		}
 		if alvo.Status == "done" {
 			return conflito(CodigoUSConcluida, fmt.Sprintf("%s já está em done", alvo.Chave), "reabra a US antes de despachar novo agente")
 		}
@@ -1285,6 +1297,11 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 			}
 		}
 		if p.StatusUS != nil {
+			if s.ultima >= 34 && (*p.StatusUS == "done" || est.status == "wait" && *p.StatusUS != "wait") {
+				if err := validarSemEspera(ctx, tx, r.Projeto, r.Ref); err != nil {
+					return err
+				}
+			}
 			var usEspera *string
 			var usRodada *int
 			var usModelo, usEsforco, usModExec, usEsfExec, usModRev, usEsfRev *string
@@ -1375,6 +1392,12 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 				detalhe:     detUS,
 			}); err != nil {
 				return err
+			}
+			if p.Papel != nil && p.Rodada != nil && map[string]string{"exec": "implementacao", "rev": "revisao", "plan": "planejamento"}[*p.StatusUS] == *p.Papel {
+				alvo := usAlvo{US: refs.US{Projeto: r.Projeto, Ref: r.Ref}, ondaID: r.OndaID, coordenador: dono}
+				if err := s.inicioStatusTx(ctx, tx, alvo, cicloAtual, *p.Rodada, *p.Papel, r.ID, agoraStr); err != nil {
+					return err
+				}
 			}
 		}
 		var paneVinculadoEm, ultimoInicioEm *string
@@ -1500,7 +1523,7 @@ func (s *Store) LiberarReserva(ctx context.Context, coord *Coordenador, p Pedido
 		if motivo != nil {
 			mot = *motivo
 		}
-		if (mot == CodigoVariantes || mot == CodigoPRJaAprovadaMesmoSHA) && s.ultima >= 33 {
+		if (mot == CodigoVariantes || mot == CodigoPRJaAprovadaMesmoSHA) && s.ultima >= 36 {
 			// A compensação só se aplica antes de iniciar a execução.
 			// A chave original permanece vinculada à reserva encerrada.
 			var usada bool

@@ -261,7 +261,7 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 			d.Nomes = &enriquecer.Nomes{St: e.St, F: e.F, Log: func(format string, args ...any) { logw(format, args...) }}
 			d.ObservadorCI = &enriquecer.ObservadorCI{St: e.St, F: e.F, Log: func(format string, args ...any) { logw("ci: "+format, args...) }}
 			// B5: acopla o produtor passivo de acompanhamento ao daemon real.
-			prodAcomp := &acompanhamento.Produtor{St: e.St}
+			prodAcomp := &acompanhamento.Produtor{St: e.St, Validador: acompanhamento.ValidadorScriptRelatorio{}}
 			if rz, errRz := limpeza.RaizesDe(a.Env); errRz == nil {
 				prodAcomp.TrabalhoDir = rz.Trabalho
 			}
@@ -366,7 +366,7 @@ func (a *App) desacoplarDaemon(ctx context.Context, dir string, tick, remoto, es
 	// O filho recebe o ambiente do processo e, por cima, o ORQ_* que esta execução resolveu
 	// (inclusive o do orq.env do plugin), com o diretório de estado fixado.
 	cmd.Env = append(os.Environ(), "ORQ_STATE_DIR="+dir)
-	for _, k := range []string{api.VarServidor, "ORQ_HERDR_BIN", "ORQ_GLAB_BIN", "ORQ_GH_BIN", "ORQ_TAIGA_BIN", "ORQ_GIT_BIN", "ORQ_DOCKER_BIN", "ORQ_TRABALHO_DIR", "ORQ_TMP_DIR", "ORQ_LIMPEZA_AUTOMATICA", "ORQ_WEB_URL", credencial.VarTokenMaquina} {
+	for _, k := range []string{api.VarServidor, "ORQ_HERDR_WORKERS_SCRIPT", "ORQ_VALIDAR_RELATORIO_SCRIPT", "ORQ_VIGIA_AGY_SCRIPT", "ORQ_HERDR_BIN", "ORQ_GLAB_BIN", "ORQ_GH_BIN", "ORQ_TAIGA_BIN", "ORQ_GIT_BIN", "ORQ_DOCKER_BIN", "ORQ_TRABALHO_DIR", "ORQ_TMP_DIR", "ORQ_LIMPEZA_AUTOMATICA", "ORQ_WEB_URL", credencial.VarTokenMaquina} {
 		if v := a.Env(k); v != "" {
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}

@@ -15,6 +15,9 @@ import (
 
 const pendenciaVariantes = "decisão, redesenho ou análise pendente na PR"
 
+// APIVariantes introduz a matriz e o alvo de revisão em AlvoDespacho.
+const APIVariantes = 25
+
 const CodigoVariantes = "validacao_variantes_incompleta"
 
 type AlvoVariantes struct {

@@ -35,7 +35,7 @@ func TestVariantesR2Entrega(t *testing.T) {
 	achadoR2(t, s, ctx, &c, u, 1, "cache", "A")
 	achadoR2(t, s, ctx, &c, u, 2, "cache", "B")
 	p := AlvoVariantes{1, 3, prR2, shaR2, 1}
-	trans := PedidoIniciarTransicao{Rodada: 3, OrigemEtapa: "implementacao", PRURL: prR2, SHA: shaR2, VersaoEntrega: 1, ReservaProdutoraID: &res.ID, ReservaProdutoraGeracao: &res.Geracao, TitularExecucao: "produtor", RelatorioHash: strings.Repeat("b", 64), Veredito: "entregue"}
+	trans := PedidoIniciarTransicao{Rodada: 3, OrigemEtapa: "implementacao", PRURL: prR2, SHA: shaR2, VersaoEntrega: 1, ReservaProdutoraID: &res.ID, ReservaProdutoraGeracao: &res.Geracao, TitularExecucao: "produtor", RelatorioDisponivelEm: time.Now().UTC().Format(time.RFC3339), RelatorioHash: strings.Repeat("b", 64), Veredito: "entregue"}
 	iniciar := func() { t.Helper(); _, err := s.IniciarTransicao(ctx, &c, u, trans); exigirR2(t, err) }
 	consultar := func() MatrizVariantes {
 		t.Helper()
@@ -292,5 +292,24 @@ func TestVariantesR2ChaveReserva(t *testing.T) {
 	exigirR2(t, e)
 	if _, e = s.ReservarCapacidade(ctx, &c, pedido); codigoErro(e) != CodigoReservaEncerrada {
 		t.Fatalf("reuso da chave: %v", e)
+	}
+}
+
+func TestVariantesR3RelatorioSemObservacao(t *testing.T) {
+	s, ctx, c, o, u := prepararAmbienteRetomada(t, 172)
+	r := prepararDespachoVivo(t, s, &c, o.ID, u, "wA:p9", 3)
+	registrarDespachoR12(t, s, &c, o.ID, u, r, "wA:p9", 3)
+	achadoR2(t, s, ctx, &c, u, 1, "cache", "A")
+	achadoR2(t, s, ctx, &c, u, 2, "cache", "B")
+	tr, err := s.IniciarTransicao(ctx, &c, u, PedidoIniciarTransicao{
+		Rodada: 3, OrigemEtapa: "implementacao", PRURL: prR2, SHA: shaR2, VersaoEntrega: 1,
+		ReservaProdutoraID: &r.ID, ReservaProdutoraGeracao: &r.Geracao, TitularExecucao: "produtor",
+		RelatorioHash: strings.Repeat("b", 64), Veredito: "entregue",
+	})
+	exigirR2(t, err)
+	m, err := s.ConsultarValidacaoVariantes(ctx, &c, u, AlvoVariantes{1, 3, prR2, shaR2, 1})
+	exigirR2(t, err)
+	if tr.Transicao.RelatorioDisponivelEm != nil || m.TransicaoID != 0 || m.Completa {
+		t.Fatal("o horário da transição substituiu a observação do relatório")
 	}
 }

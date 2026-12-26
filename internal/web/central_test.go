@@ -103,7 +103,7 @@ func TestCentralSemCoordenadores(t *testing.T) {
 		t.Fatalf("status %d", code)
 	}
 	contem(t, html, "Nenhuma onda aberta", `class="banner"`, `id="vivo"`, `hx-swap="none"`, "Idade dos dados", "sem dado", "<b>0</b> ondas abertas")
-	naoContem(t, html, "Dados vencidos", `title="o cache passou do prazo da fonte"`, `http-equiv="refresh"`)
+	naoContem(t, html, "Dados vencidos", `title="o cache passou do prazo da fonte"`, `http-equiv="refresh"`, `data-recarregar`)
 }
 
 func TestCentralUmCoordenador(t *testing.T) {
@@ -286,6 +286,7 @@ func TestOndaDiarioEscapadoEPaginado(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("status %d: %s", code, html)
 	}
+	contem(t, html, `<noscript><meta http-equiv="refresh" content="30"></noscript>`, `data-recarregar`)
 	html = doMain(html)
 	contem(t, html, "Onda de alfa", "limpar.falhou", "&lt;script&gt;", "visível", "[pane]", "página 1 de 2", href+"?pagina=2", "mais antigas")
 	naoContem(t, html, "<script>alert", "<img src", "wA:p9", "wA-ws", "nome-x", "mais recentes")

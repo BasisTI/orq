@@ -67,3 +67,28 @@ func TestVariantesPorPREClasse(t *testing.T) {
 		t.Fatalf("aprovação %+v %v", m, e)
 	}
 }
+
+func TestVariantesR3FilaUltimaCIPorPR(t *testing.T) {
+	s, ctx, c, o, u := prepararAmbienteRetomada(t, 172)
+	// Um aceite antigo na grafia canônica não vale após o avanço da PR.
+	evento := func(url, sha string) {
+		t.Helper()
+		err := s.escrever(ctx, func(q *tx) error {
+			_, _, e := s.emitirEventoAcompanhamentoTx(ctx, q, novoEventoAcomp{
+				chaveDedup: url + sha, ondaID: o.ID, projeto: u.Projeto, ref: u.Ref, ciclo: 1,
+				tipo: TipoEventoCIResultado, origemTipo: OrigemAcompCI, acaoPossivel: AcaoVerificarPrecondicoes,
+				evidencia: map[string]any{"mr_url": url, "sha": sha, "estado_aceite": EstadoAceiteAceita},
+			})
+			return e
+		})
+		exigirR2(t, err)
+	}
+	evento(prR2, shaR2)
+	evento("http://github.com:80/BasisTI/orq/pull/88", strings.Repeat("b", 40))
+	evento("https://github.com/basisti/outro/pull/88", shaR2)
+	_, err := s.IniciarTransicao(ctx, &c, u, PedidoIniciarTransicao{Rodada: 1, OrigemEtapa: "implementacao", PRURL: prR2, SHA: shaR2, TitularExecucao: "teste", Veredito: "entregue"})
+	exigirR2(t, err)
+	if contarLinhas(t, s, "SELECT count(*) FROM telemetria_evento WHERE tipo='elegivel' AND papel='revisao'") != 0 {
+		t.Fatal("aceite antigo ou de outra PR abriu a fila")
+	}
+}
