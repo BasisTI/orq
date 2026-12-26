@@ -291,6 +291,21 @@
     const ativas = new Map();
     const posicoes = new Map();
     let atual = location.href;
+    let posHist = Number.isInteger(history.state?.orqIdx) ? history.state.orqIdx : 0;
+    let restaurandoHist = 0;
+    let ultimoPopIdx = null;
+    let descartarVoltar;
+    const gravarHist = (idx, url = location.href) => {
+      history.replaceState({ ...(history.state || {}), htmx: true, orqIdx: idx }, '', url);
+    };
+    const marcarHist = () => {
+      if (!Number.isInteger(history.state?.orqIdx)) gravarHist(posHist);
+    };
+    marcarHist();
+    document.addEventListener('DOMContentLoaded', marcarHist);
+    window.addEventListener('popstate', e => {
+      ultimoPopIdx = Number.isInteger(e.state?.orqIdx) ? e.state.orqIdx : null;
+    });
     let geracao = 0;
     let edicao = 0;
     let diario;
@@ -344,7 +359,15 @@
       if (!vigente(c)) return;
       concluir(c);
       c.abortar?.();
-      if (c.voltar && location.href !== atual) history.replaceState({ htmx: true }, '', atual);
+      if (c.voltar && location.href !== atual) {
+        if (c.delta) {
+          restaurandoHist++;
+          c.restaurado = true;
+          history.go(c.delta);
+        } else {
+          history.replaceState({ htmx: true, orqIdx: posHist }, '', atual);
+        }
+      }
       if (explicito) {
         c.restaurar?.();
         c.origem?.focus({ preventScroll: true });
@@ -357,7 +380,7 @@
     function iniciar(c) {
       const anterior = ativas.get(c.chave);
       if (anterior) {
-        if (c.voltar) anterior.voltar = false;
+        if (c.chave === principal) anterior.voltar = false;
         cancelar(anterior);
         if (c.url) anterior.restaurar?.();
       }
@@ -491,10 +514,13 @@
       const abertos = mesma ? [...principal.querySelectorAll('details[open]')].map(d => d.id || d.closest('li[id]')?.id).filter(Boolean) : [];
       posicoes.set(atual, rolagem);
       invalidarFilhos();
-      if (c.voltar || mesma || c.normalizado) history.replaceState({ htmx: true }, '', c.url);
-      else {
-        history.replaceState({ htmx: true }, '', atual);
-        history.pushState({ htmx: true }, '', c.url);
+      if (c.voltar || mesma || c.normalizado) {
+        if (c.voltar && Number.isInteger(c.destinoIdx)) posHist = c.destinoIdx;
+        history.replaceState({ htmx: true, orqIdx: posHist }, '', c.url);
+      } else {
+        history.replaceState({ htmx: true, orqIdx: posHist }, '', atual);
+        posHist++;
+        history.pushState({ htmx: true, orqIdx: posHist }, '', c.url);
       }
       atual = location.href;
       document.title = doc.title;
@@ -509,6 +535,7 @@
         document.querySelector(seletor).replaceWith(doc.querySelector(seletor));
       }
       htmx.swap(principal, novo.innerHTML, { swapStyle: 'innerHTML', settleDelay: 0 });
+      marcarHist();
       abas();
       for (const chave of abertos) {
         const no = document.getElementById(chave);
@@ -552,15 +579,24 @@
       if (tipo === 'historico') return 'Carregando histórico';
       return tipo === 'pendencias' ? 'Carregando pendências' : 'Listando ondas';
     }
-    async function navegar(url, origem, modo, descartar) {
+    async function navegar(url, origem, modo, descartar, destinoIdx = null) {
       const voltar = modo === 'voltar';
-      const repetir = permitir => navegar(url, origem, '', permitir);
+      const delta = voltar && Number.isInteger(destinoIdx) ? posHist - destinoIdx : 0;
+      let c;
+      const repetir = permitir => {
+        if (voltar && delta && c?.restaurado) {
+          descartarVoltar = permitir;
+          history.go(-delta);
+          return;
+        }
+        navegar(url, origem, modo, permitir, destinoIdx);
+      };
       if (fila.pendentes()) return fila.espera('vista', () => navegar(url, origem, modo, descartar));
       const u = new URL(url);
       const anterior = ativas.get(principal);
       if (anterior?.url === url && !voltar && !anterior.fundo) return;
       const controle = new AbortController();
-      const c = { chave: principal, alvo: regiao(), nome: rotulo(u), url, aviso, origem, voltar,
+      c = { chave: principal, alvo: regiao(), nome: rotulo(u), url, aviso, origem, voltar, destinoIdx, delta,
         fundo: modo === 'fundo', abortar: () => controle.abort(), repetir, descartar };
       iniciar(c);
       c.limite = setTimeout(() => falhar(c, 408), prazo);
@@ -611,7 +647,17 @@
     });
     document.addEventListener('htmx:historyCacheMiss', e => {
       e.preventDefault();
-      navegar(location.href, null, 'voltar');
+      const idx = ultimoPopIdx;
+      ultimoPopIdx = null;
+      if (restaurandoHist > 0) {
+        restaurandoHist--;
+        gravarHist(Number.isInteger(idx) ? idx : posHist);
+        return;
+      }
+      if (Number.isInteger(idx)) gravarHist(idx);
+      const d = descartarVoltar;
+      descartarVoltar = undefined;
+      navegar(location.href, null, 'voltar', d, idx);
     });
     window.addEventListener('hashchange', () => { if (mesmaVista(location.href, atual)) atual = location.href; });
     window.addEventListener('pagehide', () => {
@@ -679,6 +725,8 @@
     function registrarFiltro() {
       posicoes.set(atual, [scrollX, scrollY]);
       atual = location.href;
+      posHist++;
+      history.replaceState({ ...(history.state || {}), htmx: true, orqIdx: posHist }, '', atual);
     }
     function fragmento(d, filtro, valores, descartar) {
       const origem = d.elt;

@@ -152,17 +152,16 @@ func paginaLegadaValida(s string) bool {
 }
 
 func resolverAbaOnda(q url.Values) string {
-	switch q.Get(paramAba) {
-	case abaOndaDiario:
-		return abaOndaDiario
-	case "":
+	if !q.Has(paramAba) {
 		if paginaLegadaValida(q.Get("pagina")) {
 			return abaOndaDiario
 		}
 		return abaOndaUS
-	default:
-		return abaOndaUS
 	}
+	if q.Get(paramAba) == abaOndaDiario {
+		return abaOndaDiario
+	}
+	return abaOndaUS
 }
 
 func montarURLOnda(base0 string, q url.Values) string {

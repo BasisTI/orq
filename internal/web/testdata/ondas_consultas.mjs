@@ -172,6 +172,43 @@ for (const width of [1440, 390]) {
         await livre();
       },
     );
+    // Regressão A2: US -> Diário 1 -> Diário 2 -> US; Voltar com 503 -> Fechar -> Voltar vai para Diário 2;
+    // e Voltar com 503 -> Tentar novamente restaura Diário 2 preservando Avançar para US e Voltar para Diário 1.
+    await p.locator('.onda-abas a', { hasText: 'US da Onda' }).click();
+    await p.locator('.us-lista').waitFor();
+    await livre();
+    const urlUS = p.url();
+    erro = true;
+    await p.goBack();
+    await aviso.getByText('A Central está indisponível.').waitFor();
+    assert.equal(await p.locator('.us-lista').count(), 1);
+    await p.waitForURL(urlUS);
+    await aviso.getByText('Fechar').click();
+    await livre();
+    await p.goBack();
+    await p.locator('.pager').getByText('página 2 de 2').waitFor();
+    await livre();
+    await p.goForward();
+    await p.locator('.us-lista').waitFor();
+    await livre();
+    erro = true;
+    await p.goBack();
+    await aviso.getByText('A Central está indisponível.').waitFor();
+    await p.waitForURL(urlUS);
+    await aviso.getByText('Tentar novamente').click();
+    await p.locator('.pager').getByText('página 2 de 2').waitFor();
+    await livre();
+    await p.goForward();
+    await p.locator('.us-lista').waitFor();
+    await livre();
+    assert.equal(p.url(), urlUS);
+    await p.goBack();
+    await p.locator('.pager').getByText('página 2 de 2').waitFor();
+    await livre();
+    await p.goBack();
+    await p.locator('.pager').getByText('página 1 de 2').waitFor();
+    await livre();
+    log('A2 historico preservado apos 503');
     await atrasar('retorno', () => volta.click(), 'Listando ondas de projeto', confereFiltro);
     await atrasar(
       'ativa',

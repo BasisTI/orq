@@ -78,7 +78,10 @@ func TestDetalheLeApenasOndaEAbasAbertas(t *testing.T) {
 	}{
 		{"", 10, 0, false},
 		{"?aba=us", 10, 0, false},
+		{"?aba=", 10, 0, false},
+		{"?aba=&pagina=2", 26, 0, false},
 		{"?aba=invalida", 10, 0, false},
+		{"?aba=invalida&pagina=2", 26, 0, false},
 		{"?pagina=-1", 0, 0, false},
 		{"?pagina=0", 0, 0, false},
 		{"?pagina=abc", 0, 0, false},
