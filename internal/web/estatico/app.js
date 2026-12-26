@@ -1,4 +1,4 @@
-// JS próprio da web: nada mais que isto, sem dependência. O resto é do htmx e do servidor.
+// Comportamento da Central web, integrado ao htmx e aos templates do servidor.
 // 1) Abre os <details> ancestrais de location.hash (na carga e em hashchange) e rola até o alvo.
 // 2) Faixa de abas: no celular rola a aba ativa para a vista (no espaço que a aba Pendências, presa à
 //    direita, deixa livre) e marca data-esq/data-dir; as abas da spec (.spec-abas ul), que rolam em
@@ -23,6 +23,7 @@
 // 6) Copiar: o botão [data-copiar="<id>"] vem escondido do servidor e só aparece quando o navegador
 //    tem área de transferência (contexto seguro). O clique copia o texto do elemento de id dado e
 //    diz o resultado no botão e no role="status" ao lado; sem permissão, pede a cópia à mão.
+// 7) Consultas manuais, histórico e atualização do diário: ver consultas().
 (function () {
   'use strict';
   function copiar() {
@@ -60,7 +61,9 @@
     for (var n = el; n; n = n.parentElement) if (n.tagName === 'DETAILS') n.open = true;
     el.scrollIntoView({ block: 'start' });
   }
+  let soltarAbas;
   function abas() {
+    soltarAbas?.();
     var nav = document.querySelector('.abas');
     var faixa = nav && nav.querySelector('.abas-in');
     if (!faixa) return;
@@ -87,6 +90,7 @@
     }
     faixa.addEventListener('scroll', marcar, { passive: true });
     window.addEventListener('resize', marcar);
+    soltarAbas = () => window.removeEventListener('resize', marcar);
     if (document.fonts && document.fonts.ready) document.fonts.ready.then(marcar);
     marcar();
   }
@@ -180,13 +184,6 @@
       if (s.opcao === null) delete e.detail.parameters.opcao; else e.detail.parameters.opcao = s.opcao;
       e.detail.parameters.texto = s.texto;
     });
-    document.addEventListener('htmx:confirm', function (e) {
-      var d = e.detail;
-      if (pendentes() && d.elt.closest && d.elt.closest('.filtros')) {
-        e.preventDefault();
-        espera('filtro', function () { d.issueRequest(true); });
-      }
-    });
     document.addEventListener('htmx:afterRequest', function (e) {
       var f = deResposta(e.detail.elt);
       if (f && f.matches('form.msg-form') && e.detail.successful) {
@@ -208,18 +205,12 @@
     }
     ['htmx:sendError', 'htmx:timeout', 'htmx:sendAbort'].forEach(function (ev) { document.addEventListener(ev, falhou); });
     document.addEventListener('htmx:validation:halted', function (e) { encerrar(deResposta(e.detail.elt)); });
-    // O htmx só envia o pedido do histórico se o evento não for cancelado: guardamos o pedido e o
-    // enviamos quando o último envio terminar.
-    document.addEventListener('htmx:historyCacheMiss', function (e) {
-      if (!pendentes()) return;
-      e.preventDefault();
-      espera('historico', function () { e.detail.xhr.send(); });
-    });
     window.addEventListener('beforeunload', function (e) {
       if (!pendentes()) return;
       e.preventDefault();
       e.returnValue = '';
     });
+    return { pendentes, espera };
   }
   // Item de pendência em edição: tem formulário e está aberto, ou tem texto digitado. A opção
   // marcada (rádio) conta só com o item aberto: fechado, refazer a escolha custa um clique e
@@ -291,7 +282,412 @@
       if (v && window.htmx) window.htmx.trigger(v, 'vivo-agora');
     }, true);
   }
-  envios();
+  // Páginas e filtros concorrem pela vista. Cada corpo de pendência tem sua
+  // própria vaga. A identidade do objeto distingue até duas leituras da mesma URL.
+  function consultas(fila) {
+    const principal = document.getElementById('principal');
+    if ((!principal?.dataset.recorte && !principal?.querySelector('form[action="/ondas"]')) || !window.htmx || !window.AbortController) return;
+    const aviso = document.getElementById('consulta');
+    const ativas = new Map();
+    const posicoes = new Map();
+    let atual = location.href;
+    let geracao = 0;
+    let edicao = 0;
+    let diario;
+    const prazo = 20000;
+    const rota = /^\/(?:projeto\/[^/]+|pendencias|historico|ondas|onda\/\d+|p\/[^/]+\/\d+\/(?:spec|\d+))?$/;
+    const mesmaVista = (a, b) => a.split('#')[0] === b.split('#')[0];
+    const vigente = c => ativas.get(c.chave) === c;
+    const regiao = () => principal.firstElementChild;
+
+    function limpar(no) {
+      while (no.childElementCount > 1) no.lastElementChild.remove();
+      no.classList.remove('concluida');
+      no.firstElementChild.textContent = '';
+    }
+    function botao(no, nome, acao) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = nome;
+      b.addEventListener('click', acao);
+      no.append(b);
+    }
+    function concluir(c, sucesso = false) {
+      if (!vigente(c)) return;
+      ativas.delete(c.chave);
+      clearTimeout(c.demora);
+      clearTimeout(c.limite);
+      c.alvo.removeAttribute('aria-busy');
+      limpar(c.aviso);
+      if (sucesso && c.anunciada) {
+        c.aviso.classList.add('concluida');
+        c.aviso.firstElementChild.textContent = 'Consulta concluída.';
+      }
+    }
+    function cancelar(c, explicito = false) {
+      if (!vigente(c)) return;
+      concluir(c);
+      c.abortar?.();
+      if (c.voltar && location.href !== atual) history.replaceState({ htmx: true }, '', atual);
+      if (explicito) {
+        c.restaurar?.();
+        c.origem?.focus({ preventScroll: true });
+        if (c.chave !== principal) erro(c, 'Consulta interrompida.');
+      }
+    }
+    function iniciar(c) {
+      const anterior = ativas.get(c.chave);
+      if (anterior) {
+        if (c.voltar) anterior.voltar = false;
+        cancelar(anterior);
+        if (c.url) anterior.restaurar?.();
+      }
+      ativas.set(c.chave, c);
+      limpar(c.aviso);
+      if (c.fundo) return;
+      c.alvo.setAttribute('aria-busy', 'true');
+      c.demora = setTimeout(() => {
+        if (!vigente(c)) return;
+        c.anunciada = true;
+        c.aviso.firstElementChild.textContent = c.nome + '… ';
+        botao(c.aviso, 'Interromper', () => cancelar(c, true));
+      }, 200);
+    }
+    function erro(c, texto, status) {
+      if (c.fundo || !c.aviso.isConnected) return;
+      c.aviso.firstElementChild.textContent = texto + ' ';
+      if (status === 401 || status === 409) {
+        const a = document.createElement('a');
+        a.href = c.url || atual;
+        a.textContent = status === 401 ? 'Entrar novamente' : 'Recarregar página';
+        c.aviso.append(a);
+      } else {
+        botao(c.aviso, 'Tentar novamente', () => c.repetir());
+      }
+      botao(c.aviso, 'Fechar', () => limpar(c.aviso));
+    }
+    function falhar(c, status) {
+      if (!vigente(c)) return;
+      cancelar(c);
+      c.restaurar?.();
+      const mensagens = {
+        0: 'Falha de conexão. Confira a rede.',
+        400: 'Confira os filtros da consulta.',
+        401: 'Sua sessão acabou.',
+        404: 'Conteúdo não encontrado.',
+        408: 'Tempo de espera esgotado.',
+        409: 'A conta ou a versão da Central mudou.',
+        503: 'A Central está indisponível.'
+      };
+      erro(c, mensagens[status] || 'Não foi possível carregar o conteúdo.', status);
+    }
+    document.addEventListener('keydown', e => {
+      if (e.key !== 'Escape') return;
+      const c = ativas.get(e.target.closest('.pend')) || ativas.get(principal);
+      if (c && !c.fundo) cancelar(c, true);
+    });
+
+    // A confirmação só vale até a próxima edição. Nada é salvo em storage.
+    const campos = 'form.resposta, form.msg-form';
+    document.addEventListener('input', e => { if (e.target.closest(campos)) edicao++; });
+    function alterado(f) {
+      return [...f.querySelectorAll('textarea,input[type=text],input[type=radio]')].some(x =>
+        x.type === 'radio' ? x.checked !== x.defaultChecked : x.value !== x.defaultValue);
+    }
+    function proteger(c, pagina) {
+      if (c.descartar === edicao) return true;
+      for (const f of c.alvo.querySelectorAll(campos)) {
+        if (!alterado(f)) continue;
+        // Não copiar campos, versões nem texto. Na mesma vista o htmx mantém
+        // o próprio nó, desde que o servidor ainda apresente a mesma versão.
+        if (pagina && mesmaVista(c.url, atual)) {
+          const item = f.closest('.pend');
+          const novo = item && pagina.getElementById(item.id);
+          if (novo && novo.dataset.estado === item.dataset.estado && novo.dataset.versao === item.dataset.versao) {
+            novo.setAttribute('hx-preserve', 'true');
+            continue;
+          }
+          if (f.matches('.msg-form')) {
+            const outro = pagina.getElementById(f.closest('.onda-msgs').id)?.querySelector('.msg-form');
+            if (outro?.getAttribute('action') === f.getAttribute('action')) {
+              outro.id = f.id = f.closest('.onda-msgs').id + '-form';
+              outro.setAttribute('hx-preserve', 'true');
+              continue;
+            }
+          }
+        }
+        cancelar(c);
+        c.restaurar?.();
+        c.aviso.firstElementChild.textContent = 'Há uma edição não enviada. ';
+        botao(c.aviso, 'Continuar editando', () => {
+          limpar(c.aviso);
+          f.querySelector('textarea,input:not([type=hidden])')?.focus();
+        });
+        botao(c.aviso, 'Descartar e prosseguir', () => c.repetir(edicao));
+        return false;
+      }
+      return true;
+    }
+
+    function invalidarFilhos() {
+      geracao++;
+      for (const c of ativas.values()) if (c.chave !== principal) cancelar(c);
+    }
+    function agendarDiario() {
+      clearTimeout(diario);
+      if (!principal.querySelector('.diario, .pager[aria-label="Páginas do diário"]')) return;
+      diario = setTimeout(() => {
+        if (!ativas.size && !aviso.querySelector('button, a') && !document.hidden) navegar(atual, null, 'fundo');
+        agendarDiario();
+      }, 30000);
+    }
+    function ativos(doc) {
+      return [...doc.querySelectorAll('head script, head link[rel=stylesheet]')].map(n => n.src || n.href).join('|');
+    }
+    function aplicar(c, doc) {
+      const foco = document.activeElement;
+      const selecao = foco.matches('input[type=text],textarea') ? [foco.selectionStart, foco.selectionEnd] : null;
+      const id = foco.id;
+      const link = foco.closest('a')?.href;
+      const mesma = mesmaVista(atual, c.url);
+      const rolagem = [scrollX, scrollY];
+      const faixa = document.querySelector('.abas-in')?.scrollLeft;
+      const abertos = mesma ? [...principal.querySelectorAll('details[open]')].map(d => d.id || d.closest('li[id]')?.id).filter(Boolean) : [];
+      posicoes.set(atual, rolagem);
+      invalidarFilhos();
+      if (c.voltar || mesma || c.normalizado) history.replaceState({ htmx: true }, '', c.url);
+      else {
+        history.replaceState({ htmx: true }, '', atual);
+        history.pushState({ htmx: true }, '', c.url);
+      }
+      atual = location.href;
+      document.title = doc.title;
+      doc.getElementById('avisos-btn').replaceWith(document.getElementById('avisos-btn'));
+      document.querySelector('.abas')?.remove();
+      const nav = doc.querySelector('.abas');
+      if (nav) aviso.before(nav);
+      principal.dataset.recorte = c.recorte;
+      for (const seletor of ['.cab', '.rodape']) {
+        document.querySelector(seletor).replaceWith(doc.querySelector(seletor));
+      }
+      htmx.swap(principal, doc.getElementById('principal').innerHTML, { swapStyle: 'innerHTML', settleDelay: 0 });
+      abas();
+      for (const chave of abertos) {
+        const no = document.getElementById(chave);
+        const detalhe = no?.matches('details') ? no : no?.querySelector('.d-bruto');
+        if (detalhe) detalhe.open = true;
+      }
+      if (mesma && nav && faixa !== undefined) nav.querySelector('.abas-in').scrollLeft = faixa;
+      if (foco.isConnected && selecao) {
+        foco.focus({ preventScroll: true });
+        foco.setSelectionRange(...selecao);
+      } else if (!foco.isConnected || (!c.fundo && foco === document.body) || aviso.contains(foco)) {
+        const equivalente = (id && document.getElementById(id)) ||
+          (link && [...document.links].find(a => a.href === link && a.getClientRects().length));
+        const alvo = equivalente || principal.querySelector('h1');
+        if (alvo?.matches('h1')) alvo.tabIndex = -1;
+        alvo?.focus({ preventScroll: true });
+      }
+      if (mesma) scrollTo(...rolagem);
+      else if (c.voltar && posicoes.has(atual)) scrollTo(...posicoes.get(atual));
+      else if (location.hash) abrirAlvo();
+      else scrollTo(0, 0);
+      agendarDiario();
+    }
+    function rotulo(u) {
+      if (mesmaVista(u.href, atual)) return 'Atualizando esta página';
+      const [, tipo, valor] = u.pathname.split('/');
+      if (tipo === 'ondas') {
+        const projeto = u.searchParams.get('projeto');
+        return projeto ? 'Listando ondas de ' + projeto : 'Listando histórico de ondas';
+      }
+      if (tipo === 'projeto') return 'Listando ondas de ' + valor;
+      if (tipo === 'onda') return 'Abrindo onda #' + valor + (u.searchParams.has('pagina') ? ' · página ' + u.searchParams.get('pagina') : '');
+      if (tipo === 'p') return u.pathname.endsWith('/spec') ? 'Abrindo especificação' : 'Abrindo pendência';
+      if (tipo === 'historico') return 'Carregando histórico';
+      return tipo === 'pendencias' ? 'Carregando pendências' : 'Listando ondas';
+    }
+    async function navegar(url, origem, modo, descartar) {
+      const voltar = modo === 'voltar';
+      const repetir = permitir => navegar(url, origem, '', permitir);
+      if (fila.pendentes()) return fila.espera('vista', () => navegar(url, origem, modo, descartar));
+      const u = new URL(url);
+      const anterior = ativas.get(principal);
+      if (anterior?.url === url && !voltar && !anterior.fundo) return;
+      const controle = new AbortController();
+      const c = { chave: principal, alvo: regiao(), nome: rotulo(u), url, aviso, origem, voltar,
+        fundo: modo === 'fundo', abortar: () => controle.abort(), repetir, descartar };
+      iniciar(c);
+      c.limite = setTimeout(() => falhar(c, 408), prazo);
+      try {
+        const r = await fetch(url, { signal: controle.signal, mode: 'same-origin', cache: 'no-store', headers: { 'X-Orq-Pagina': '1' } });
+        if (!vigente(c)) return;
+        if (!r.ok) return falhar(c, r.status);
+        const fim = new URL(r.url);
+        if (fim.origin !== location.origin || !rota.test(fim.pathname) || !r.headers.get('Content-Type')?.startsWith('text/html')) return falhar(c, 502);
+        const html = await r.text();
+        if (!vigente(c)) return;
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        // A lista de ondas pode usar o topo compacto, sem abas. O recorte
+        // autenticado também acompanha o GET no cabeçalho da resposta.
+        const lista = fim.pathname === '/ondas' && doc.querySelector('#principal form[action="/ondas"]');
+        if (!doc.querySelector('#principal h1') || (!lista && !doc.querySelector('.abas-in')) ||
+            !doc.querySelector('.cab #avisos-btn') || !doc.querySelector('.rodape')) return falhar(c, 502);
+        c.recorte = doc.getElementById('principal').dataset.recorte || r.headers.get('X-Orq-Recorte');
+        if (!c.recorte || (principal.dataset.recorte && c.recorte !== principal.dataset.recorte) ||
+            doc.querySelector('.cab-user')?.textContent !== document.querySelector('.cab-user')?.textContent ||
+            ativos(doc) !== ativos(document)) return falhar(c, 409);
+        c.normalizado = r.redirected;
+        fim.hash = u.hash;
+        c.url = fim.href;
+        if (!proteger(c, doc)) return;
+        aplicar(c, doc);
+        concluir(c, true);
+      } catch {
+        if (vigente(c)) falhar(c, 0);
+      }
+    }
+    document.addEventListener('click', e => {
+      const a = e.target.closest('a[href]');
+      if (!a || a.hasAttribute('data-nativa') || e.defaultPrevented || e.button || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey ||
+          a.target || a.hasAttribute('download') || a.origin !== location.origin || !rota.test(a.pathname) ||
+          a.closest('.consulta,.detalhe,.cab-conta') || a.getAttribute('href').startsWith('#') || (a.hash && mesmaVista(a.href, atual))) return;
+      e.preventDefault();
+      navegar(a.getAttribute('href') ? a.href : atual, a);
+    });
+    document.addEventListener('submit', e => {
+      const f = e.target;
+      if (e.defaultPrevented || !f.matches('form[action="/ondas"]') || f.method !== 'get' || f.target) return;
+      const u = new URL(f.action);
+      if (u.origin !== location.origin) return;
+      u.search = new URLSearchParams(new FormData(f, e.submitter));
+      e.preventDefault();
+      navegar(u.href, e.submitter);
+    });
+    document.addEventListener('htmx:historyCacheMiss', e => {
+      e.preventDefault();
+      navegar(location.href, null, 'voltar');
+    });
+    window.addEventListener('hashchange', () => { if (mesmaVista(location.href, atual)) atual = location.href; });
+    window.addEventListener('pagehide', () => {
+      geracao++;
+      clearTimeout(diario);
+      for (const c of ativas.values()) cancelar(c);
+    });
+    window.addEventListener('pageshow', agendarDiario);
+
+    // Associar os guardas ao disparador, não só ao document. Um XHR
+    // atrasado também emite beforeOnLoad quando já perdeu seu ancestral.
+    function guardar(elt, target, xhr, aceitar) {
+      function conferir(e) {
+        if (e.detail.xhr === xhr && !aceitar(e.type)) e.preventDefault();
+      }
+      elt.addEventListener('htmx:beforeOnLoad', conferir);
+      target.addEventListener('htmx:beforeSwap', conferir);
+      xhr.addEventListener('loadend', () => {
+        elt.removeEventListener('htmx:beforeOnLoad', conferir);
+        target.removeEventListener('htmx:beforeSwap', conferir);
+      });
+    }
+    const saidas = new WeakMap();
+    document.addEventListener('htmx:beforeSend', e => {
+      const { elt, xhr, target } = e.detail;
+      if (elt.id === 'vivo') {
+        const inicio = geracao;
+        guardar(elt, target, xhr, () => inicio === geracao && elt.isConnected &&
+          (xhr.status === 401 || xhr.getResponseHeader('X-Orq-Recorte') === principal.dataset.recorte));
+        return;
+      }
+      const c = saidas.get(elt);
+      if (!c) return;
+      saidas.delete(elt);
+      c.abortar = () => xhr.abort();
+      xhr.timeout = xhr.timeout || prazo;
+      guardar(elt, target, xhr, tipo => {
+        if (!vigente(c) || !target.isConnected) return false;
+        if (tipo === 'htmx:beforeSwap') return true;
+        if (xhr.status !== 200 || !xhr.responseText.trim() ||
+            !xhr.getResponseHeader('Content-Type')?.startsWith('text/html') ||
+            (c.chave === principal && !xhr.responseText.includes('id="pend-conteudo"'))) {
+          falhar(c, xhr.status);
+          return false;
+        }
+        if (xhr.getResponseHeader('X-Orq-Recorte') !== principal.dataset.recorte) {
+          falhar(c, 409);
+          return false;
+        }
+        if (c.chave === principal) {
+          if (!proteger(c)) return false;
+          invalidarFilhos();
+        }
+        return true;
+      });
+      xhr.addEventListener('timeout', () => falhar(c, 408));
+      xhr.addEventListener('error', () => falhar(c, 0));
+      xhr.addEventListener('abort', () => { if (vigente(c)) cancelar(c, true); });
+      xhr.addEventListener('loadend', () => {
+        if (!vigente(c)) return;
+        if (c.chave === principal) registrarFiltro();
+        concluir(c, true);
+      });
+    });
+    function registrarFiltro() {
+      posicoes.set(atual, [scrollX, scrollY]);
+      atual = location.href;
+    }
+    function fragmento(d, filtro, valores, descartar) {
+      const origem = d.elt;
+      if (!origem.isConnected) return;
+      const repetir = permitir => fragmento(d, filtro, valores, permitir);
+      if (filtro && fila.pendentes()) return fila.espera('vista', () => repetir(descartar));
+      const chave = filtro ? principal : origem.closest('.pend');
+      if (!chave || (!filtro && chave.querySelector('form[aria-busy=true]'))) return;
+      const pedido = d.path + JSON.stringify(valores);
+      if (ativas.get(chave)?.pedido === pedido) return;
+      let no = aviso;
+      let nome;
+      if (filtro) {
+        for (const [k, v] of valores) origem.form.elements.namedItem(k).value = v;
+        nome = 'Filtrando pendências por ' + origem.closest('label').querySelector('.filtro-rot').textContent +
+          ' · ' + origem.selectedOptions[0].textContent;
+      } else {
+        no = chave.querySelector(':scope > .consulta');
+        if (!no) {
+          no = document.createElement('div');
+          no.className = 'consulta';
+          no.append(aviso.firstElementChild.cloneNode(false));
+          d.target.before(no);
+        }
+        nome = 'Carregando ' + chave.querySelector('.pend-chave').textContent;
+      }
+      const c = { chave, pedido, origem, nome, aviso: no, alvo: d.target, repetir, descartar,
+        restaurar: filtro ? () => origem.form.reset() : null };
+      iniciar(c);
+      saidas.set(origem, c);
+      d.issueRequest(true);
+      if (saidas.delete(origem)) concluir(c);
+    }
+    document.addEventListener('htmx:confirm', e => {
+      const d = e.detail;
+      if (d.verb !== 'get') return;
+      const filtro = d.elt.matches('.filtros select');
+      if (!filtro && !d.target.matches('.pend-corpo')) return;
+      e.preventDefault();
+      fragmento(d, filtro, filtro ? [...new FormData(d.elt.form)] : []);
+    });
+    document.addEventListener('submit', e => {
+      if (!e.target.matches(campos)) return;
+      geracao++;
+      const corpo = ativas.get(e.target.closest('.pend'));
+      if (corpo) cancelar(corpo);
+      const c = ativas.get(principal);
+      if (c) {
+        cancelar(c);
+        fila.espera('vista', () => c.repetir());
+      }
+    }, true);
+  }
+  consultas(envios());
   retencao();
   copiar();
   window.addEventListener('hashchange', abrirAlvo);

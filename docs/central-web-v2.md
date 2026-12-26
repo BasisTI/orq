@@ -146,7 +146,7 @@ internal/web/
   estatico/                 # versionado e embutido por go:embed
     app.css                 # compilado e minificado
     htmx.min.js             # cópia de htmx.org@2.0.6/dist/htmx.min.js
-    app.js                  # ~20 linhas próprias (§4.3)
+    app.js                  # comportamento no navegador (§4.3)
     fontes/*.woff2          # as 4 fontes
     orq-icon-64.png         # cabeçalho e favicon (arte fornecida pela pessoa)
     orq-banner-light.png    # ver §10
@@ -162,7 +162,15 @@ scripts/build-frontend.sh   # o único ponto de regeneração
 
 ### 4.3 O JS próprio
 
-Um arquivo, `estatico/app.js`, sem inline e sem dependência: abre os `<details>` ancestrais de `location.hash` (na carga e em `hashchange`) e rola até o alvo; e, na faixa de abas, rola a aba ativa para a vista e marca `data-esq`/`data-dir` onde há aba escondida (o CSS esmaece a borda; story 2, item d). Nada mais. A confirmação, a troca de contagens e o filtro são do htmx e do servidor.
+O arquivo externo `estatico/app.js` abre os ancestrais da âncora, acompanha a faixa de abas e coordena envios, retenção de rascunhos e consultas. O servidor mantém os filtros, as contagens e o recorte autorizado. A atualização manual lê a página inteira porque a composição pode ter mudado. O ciclo de `/vivo` continua incremental.
+
+#### Consultas manuais (orq #157)
+
+Para ligar uma nova lista ou detalhe, use um link HTML comum com o endereço final no `href`. A delegação de clique em `consultas` reconhece os caminhos privados `/`, `/projeto/{slug}`, `/pendencias`, `/historico`, `/ondas`, `/onda/{id}` e `/p/{slug}/{ref}/{n ou spec}`, inclusive com filtros e paginação. Links para esses caminhos funcionam também quando inseridos depois da carga. O seletor `form[action="/ondas"]` reconhece o filtro GET por projeto e período da lista de ondas, inclusive em páginas sem a faixa de abas. Um destino novo exige incluir a rota em `rota`, nomear a ação em `rotulo` e servir o template privado completo com recorte, título, cabeçalho, abas e rodapé. Marque com `data-nativa` um link que precise carregar outro documento. Conta, downloads, links externos, âncoras locais e cliques modificados continuam nativos. Sem JS os links e o formulário GET de filtros seguem disponíveis.
+
+O GET de página usa `X-Orq-Pagina: 1` para receber 401 se faltar sessão. Um marcador derivado da conta e do papel permite detectar troca de contexto antes de aplicar o resultado. A autorização continua no servidor. O htmx processa o conteúdo e mantém os GETs de filtros e de corpo. Página e filtro disputam a mesma região, cada corpo tem a sua. Uma nova seleção invalida a anterior inclusive quando o transporte já entregou o corpo. Só a consulta vigente pode alterar DOM, endereço, foco e aviso. O histórico usa entradas do htmx sem cache de HTML e restauração pelo mesmo fluxo de leitura.
+
+O estado ocupado começa ao enviar. O texto aparece após 200 ms. Escape ou Interromper libera a região e a espera tem limite de 20 s. Um envio em curso adia a substituição da vista. Uma edição incompatível exige decisão explícita antes de descartá-la. O diário mantém a cadência de 30 s por temporizador enquanto montado e por meta refresh sem JS. Para verificar os fluxos com rede controlada, rode `TestNavegadorConsultas` com a tag `browser` e as variáveis de §8.1. Com `ORQ_CAPTURAS`, o teste grava capturas e `consultas.json` com tempos, destinos e estados da interface.
 
 ### 4.4 Como regenerar
 

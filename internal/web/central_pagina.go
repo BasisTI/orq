@@ -72,7 +72,7 @@ func (s *Servidor) mostrarCentral(w http.ResponseWriter, r *http.Request, slug s
 		return
 	}
 	s.pagina(w, http.StatusOK, "central", centralPagina{
-		base:    base{Titulo: c.H1, Usuario: usuarioDe(r), Cheia: true, Maquinas: topoMaquinas(sw.Maquinas, f.Gerente)},
+		base:    base{Recorte: recorteWeb(r), Titulo: c.H1, Usuario: usuarioDe(r), Cheia: true, Maquinas: topoMaquinas(sw.Maquinas, f.Gerente)},
 		Central: c,
 		Abas:    c.Abas,
 	})

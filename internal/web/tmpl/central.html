@@ -131,6 +131,7 @@
 
 {{define "central"}}{{template "topo" .}}
 <div class="colunas"><div class="principal">
+<a id="atualizar" class="btn btn-sm" href="">Atualizar página</a>
 {{template "situacao" .Situacao}}
 <div id="aviso-lista" class="aviso-lista" role="status"></div>
 {{if .Donos}}<nav class="filtro-dono" aria-label="Filtro por usuário"><span class="filtro-rot">Usuário</span>{{range .Donos}}<a class="btn btn-sm{{if .Atual}} btn-primary{{end}}" href="{{.Href}}"{{if .Atual}} aria-current="true"{{end}}>{{.Rotulo}}</a>{{end}}</nav>{{end}}

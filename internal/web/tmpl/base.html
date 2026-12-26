@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="light">
 <meta name="theme-color" content="#071a2e">
 <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"historyCacheSize":0,"historyRestoreAsHxRequest":false,"attributesToSettle":["class","width","height"],"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"[45]..","swap":true,"error":true}]}'>
-{{if .Recarregar}}<meta http-equiv="refresh" content="30">{{end}}
+{{if .Recarregar}}<noscript><meta http-equiv="refresh" content="30"></noscript>{{end}}
 <title>{{.Titulo}} · orq</title>
 <link rel="icon" type="image/png" href="/estatico/orq-icon-64.png">
 <link rel="stylesheet" href="/estatico/app.css?v={{ver "app.css"}}">
@@ -43,7 +43,8 @@ a partir de 760 px o CSS mostra o conteúdo em linha (::details-content), como e
 {{if .Abas}}<nav class="abas" aria-label="Seções da Central"><ul class="abas-in">
 {{range .Abas}}<li{{if .Fim}} class="abas-fim"{{end}}><a href="{{.Href}}"{{if .Atual}} aria-current="page"{{end}}>{{if .TemTom}}<i class="tom tom-{{.Tom}}" aria-hidden="true"></i>{{end}}{{.Rotulo}}{{template "aba-n" .}}</a></li>
 {{end}}</ul></nav>{{end}}
-<main id="principal" class="pagina"><div class="{{if .Cheia}}cheia{{else}}estreita{{if .Larga}} larga{{end}}{{end}}">
+<div id="consulta" class="consulta"><span role="status" aria-live="polite" aria-atomic="true"></span></div>
+<main id="principal" class="pagina" data-recorte="{{.Recorte}}"><div class="{{if .Cheia}}cheia{{else}}estreita{{if .Larga}} larga{{end}}{{end}}">
 <div id="espera" class="aviso-lista" role="status" aria-live="polite"></div>
 {{end}}
 

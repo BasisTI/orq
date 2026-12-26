@@ -554,3 +554,27 @@ func TestNavegadorOperacao(t *testing.T) {
 		t.Error(p)
 	}
 }
+
+func TestNavegadorConsultas(t *testing.T) {
+	pw, chrome := ferramentasDoNavegador(t)
+	st := abrirStore(t)
+	semear(t, context.Background(), st)
+	env := []string{"ORQ_PLAYWRIGHT=" + pw, "ORQ_CHROMIUM=" + chrome}
+	r := rodarNode(t, env, "consultas.mjs", servirNoNavegador(t, st, nil))
+	for _, p := range r.Problemas {
+		t.Error(p)
+	}
+}
+
+// O histórico de ondas tem seu próprio template na #165. Conferir o contrato
+// dos links e do filtro sem exigir a rota ou a consulta dessa outra US.
+func TestNavegadorListaDeOndas(t *testing.T) {
+	pw, chrome := ferramentasDoNavegador(t)
+	st := abrirStore(t)
+	semear(t, context.Background(), st)
+	env := []string{"ORQ_PLAYWRIGHT=" + pw, "ORQ_CHROMIUM=" + chrome}
+	r := rodarNode(t, env, "consulta_ondas.mjs", servirNoNavegador(t, st, nil))
+	for _, p := range r.Problemas {
+		t.Error(p)
+	}
+}
