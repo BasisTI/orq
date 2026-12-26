@@ -180,6 +180,8 @@ type EvidenciaObservacaoLocal struct {
 // EstadoObservacaoLocal persiste o acompanhamento por tentativa na Store para sobreviver a reinícios
 // (inclusive durante a janela de graça pós-background).
 type EstadoObservacaoLocal struct {
+	PaneObservado    string  `json:"pane_observado,omitempty"`
+	SessaoObservada  string  `json:"sessao_observada,omitempty"`
 	MaquinaID        int64   `json:"maquina_id"`
 	OndaID           int64   `json:"onda_id"`
 	Projeto          string  `json:"projeto"`
@@ -876,6 +878,20 @@ func chaveDedupObservacaoLocal(ondaID int64, projeto string, ref, ciclo, rodada 
 // titularidade, máquina vinculada, onda, US, ciclo, reserva, geração e destino reais.
 // Nunca aceita tipos centrais nem chave de deduplicação livre do cliente.
 func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs ObservacaoLocalAcompanhamento) (EventoAcompanhamento, bool, error) {
+	return s.registrarObservacao(ctx, obs, false)
+}
+
+// RegistrarEntregaVencida repete a validação da tentativa sem produzir evento
+// confirmável, recomendação de transição ou renovação da reserva.
+func (s *Store) RegistrarEntregaVencida(ctx context.Context, obs ObservacaoLocalAcompanhamento) error {
+	if obs.Tipo != TipoEventoRelatorioEntregue || obs.ReservaID <= 0 || obs.Ciclo <= 0 {
+		return usoAcomp("informe a entrega, a reserva e o ciclo")
+	}
+	_, _, err := s.registrarObservacao(ctx, obs, true)
+	return err
+}
+
+func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcompanhamento, vencida bool) (EventoAcompanhamento, bool, error) {
 	if !tiposObservacaoLocalPermitidos[obs.Tipo] {
 		return EventoAcompanhamento{}, false, conflito("tipo_observacao_invalido",
 			fmt.Sprintf("tipo %q não é aceito como observação local; fatos centrais são gerados pela Store", obs.Tipo),
@@ -1021,12 +1037,15 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 				if errR != nil {
 					return errR
 				}
-				if rAtual.Estado != ReservaAtiva {
+				if rAtual.Estado != ReservaAtiva || rAtual.LiberadaEm != nil {
 					return conflito(CodigoReservaNaoAtiva,
 						fmt.Sprintf("reserva %d da tentativa está %s; a entrega não pode mais gerar decisão", obs.ReservaID, rAtual.Estado),
 						"reconcilie a tentativa vigente antes de aceitar a entrega")
 				}
-				if rAtual.VenceEm <= s.agora() {
+				if vencida && rAtual.VenceEm > s.agora() {
+					return conflito("reserva_vigente", "a reserva ainda está vigente", "use a observação normal")
+				}
+				if !vencida && rAtual.VenceEm <= s.agora() {
 					return conflito(CodigoReservaNaoAtiva,
 						fmt.Sprintf("reserva %d da tentativa venceu em %s; a entrega não pode mais gerar decisão", obs.ReservaID, rAtual.VenceEm),
 						"renove a reserva ou obtenha uma nova tentativa antes de aceitar a entrega")
@@ -1221,6 +1240,20 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 			}
 		}
 
+		if vencida {
+			hist, err := s.obterOuCriarHistoriaTx(ctx, tx)
+			if err != nil {
+				return err
+			}
+			raw, err := json.Marshal(evMap)
+			if err != nil {
+				return err
+			}
+			chave := calcularEventoUID(hist, chaveDedupObservacaoLocal(obs.OndaID, proj, refNum, ciclo, obs.Rodada, obs.ReservaID, obs.ReservaGeracao, obs.DespachoID, obs.Tipo, obs.Evidencia)+":"+obs.Evidencia.PRURL+":"+strings.ToLower(obs.Evidencia.RelatorioHash))
+			_, err = tx.ExecContext(ctx, `INSERT INTO vigilancia_entrega(onda_id,maquina_id,geracao_historia,projeto,ref,ciclo,rodada,chave,evidencia_json,registrado_em)
+ VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`, obs.OndaID, maqEfetiva, hist, proj, refNum, ciclo, obs.Rodada, chave, string(raw), s.agora())
+			return err
+		}
 		// Persiste estado local por tentativa (para sobreviver a reinício durante janela de graça).
 		if obs.EstadoLocal != nil && proj != "" && refNum > 0 && ciclo >= 1 && obs.EstadoLocal.Rodada >= 1 && obs.EstadoLocal.Papel != "" {
 			if err := s.gravarEstadoObservacaoTx(ctx, tx, maqEfetiva, obs.OndaID, proj, refNum, ciclo, *obs.EstadoLocal); err != nil {
@@ -1306,10 +1339,14 @@ func (s *Store) gravarEstadoObservacaoTx(ctx context.Context, tx *tx, maquinaID,
 	_, err := tx.ExecContext(ctx, `INSERT INTO acompanhamento_observacao_estado
 		(chave_alvo, maquina_id, onda_id, projeto, ref, ciclo, rodada, papel, reserva_id, reserva_geracao,
 		 estado_observado, com_filhos, parado_desde, pos_bg_desde, fim_testes_em, falhas_estado, falhas_filhos,
-		 alerta_superado_em, relatorio_hash, atualizado_em)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 alerta_superado_em, relatorio_hash, atualizado_em,vinculo_verificado)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, EXISTS (
+ SELECT 1 FROM reserva r LEFT JOIN despacho_execucao d ON d.reserva_id=r.id
+ WHERE r.id=? AND r.geracao=? AND r.pane_id=? AND r.pane_id<>'' AND
+ (d.id IS NULL OR (d.pane_id=r.pane_id AND d.sessao_id=? AND d.sessao_id<>'' AND d.ciclo=? AND d.rodada=? AND d.estado='enviado'))))
 		ON CONFLICT (chave_alvo) DO UPDATE SET
-		 estado_observado = EXCLUDED.estado_observado,
+		 vinculo_verificado=EXCLUDED.vinculo_verificado,
+ estado_observado = EXCLUDED.estado_observado,
 		 com_filhos = EXCLUDED.com_filhos,
 		 parado_desde = EXCLUDED.parado_desde,
 		 pos_bg_desde = EXCLUDED.pos_bg_desde,
@@ -1321,7 +1358,7 @@ func (s *Store) gravarEstadoObservacaoTx(ctx context.Context, tx *tx, maquinaID,
 		 atualizado_em = EXCLUDED.atualizado_em`,
 		chave, maquinaID, ondaID, projeto, ref, ciclo, st.Rodada, st.Papel, st.ReservaID, st.ReservaGeracao,
 		st.EstadoObservado, st.ComFilhos, st.ParadoDesde, st.PosBGDesde, st.FimTestesEm, st.FalhasEstado, st.FalhasFilhos,
-		st.AlertaSuperadoEm, st.RelatorioHash, agora)
+		st.AlertaSuperadoEm, st.RelatorioHash, agora, st.ReservaID, st.ReservaGeracao, st.PaneObservado, st.SessaoObservada, ciclo, st.Rodada)
 	return err
 }
 
@@ -1782,6 +1819,11 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 			}
 		}
 
+		if s.ultima >= 33 && req.OferecerLote && podeMutarCursor && perm.PodeOperar && !reconciliar && consumidor == "coordenador" {
+			if err := s.cobrirVigilancia(ctx, tx, ondaID, hist, proj, refNum, ciclo); err != nil {
+				return err
+			}
+		}
 		// 7. Montar resumo reconciliado na mesma transação quando necessário.
 		var resumo *ResumoReconciliadoAcompanhamento
 		if reconciliar {

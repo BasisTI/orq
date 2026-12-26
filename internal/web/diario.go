@@ -57,6 +57,8 @@ var titulosDoDiario = map[string]string{
 	"us.telemetria":               "Marco de telemetria",
 	"mr.add":                      "MR adicionada",
 	"mr.rm":                       "MR removida",
+	"vigilancia.alerta":           "Acompanhamento interrompido",
+	"vigilancia.resolvida":        "Alerta de acompanhamento resolvido",
 	"mr.estado":                   "Estado da MR",
 	"mr.precondicao":              "Pré-condição da MR",
 	"spec.registrar":              "Spec registrada",
@@ -379,6 +381,13 @@ func (d detalheEvento) resumir(tipo string) {
 		}
 	case "mr.rm":
 		d.mr("url")
+	case "vigilancia.alerta", "vigilancia.resolvida":
+		ev.Frase = d.texto("motivo")
+		d.campo("Ocorrência", "ocorrencia")
+		d.campo("Evidência", "evidencia")
+		d.campo("Coordenador", "estado_coordenador")
+		d.campo("Idade (s)", "idade_s")
+		d.campo("Ação", "acao")
 	case "mr.estado":
 		d.mr("url")
 		ev.Frase = dePara(rotuloEstadoMR(d.texto("de")), rotuloEstadoMR(d.texto("para")))
