@@ -221,6 +221,7 @@ type base struct {
 // cabeçalho (sem carregar Snapshot completo). Em caso de erro, degrada as abas para SemN sem
 // derrubar a página, preservando o comportamento de comAbas.
 func (s *Servidor) comAbasResumo(r *http.Request, b base, ativa string) base {
+	b.Recorte = recorteWeb(r)
 	res, err := s.fonte().ResumoCabecalhoWeb(r.Context())
 	if err != nil {
 		b.Abas = []Aba{
