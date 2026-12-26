@@ -66,13 +66,6 @@ type ondaVista struct {
 	US                   []usVista
 }
 
-type coordVista struct {
-	Nome, Agente         string
-	AgenteVencido        bool
-	Abertas, Respondidas int
-	Ondas                []ondaVista
-}
-
 var (
 	rotuloPipeline  = map[string]string{"sucesso": "sucesso", "falhou": "falhou", "rodando": "rodando", "pendente": "pendente", "sem": "sem pipeline"}
 	rotuloAprovacao = map[string]string{"aprovada": "aprovada", "pendente": "pendente", "nao_exigida": "não exigida"}
@@ -91,69 +84,50 @@ func rotuloSituacao(v *string, rotulos map[string]string) (texto, cls string) {
 
 var rotuloAte = map[string]string{"plano": "plano", "mr-pronta": "MR pronta", "merge": "merge"}
 
-// vistaCoords converte o snapshot no que a página mostra. Do Herdr sai só o estado do agente:
-// nome, pane e workspace ficam de fora.
-func (s *Servidor) vistaCoords(snap central.Snapshot, panes map[int64]central.PaneCoordApresentacao) []coordVista {
-	out := make([]coordVista, 0, len(snap.Coordenadores))
-	for _, c := range snap.Coordenadores {
-		cv := coordVista{Nome: c.Nome, Ondas: []ondaVista{}}
-		cv.Agente, cv.AgenteVencido = s.agente(c.Herdr)
-		for _, o := range c.Ondas {
-			var proj *central.PaneCoordApresentacao
-			if p, ok := panes[o.ID]; ok {
-				proj = &p
-			}
-			ov := ondaVista{Dono: nomeDono(o.Dono), donoID: nomeDonoID(o.Dono), Maquina: maqDaOnda(o), PaneCoord: paneCoordDe(o, proj), ID: o.ID, Href: "/onda/" + strconv.FormatInt(o.ID, 10), Titulo: o.Titulo, Ate: rotuloAte[o.AutorizacaoAte], Ordem: o.Ordem, Encerrada: o.EncerradaEm != nil}
-			if ov.Ate == "" {
-				ov.Ate = o.AutorizacaoAte
-			}
-			if enc := central.EncerramentoDe(o); enc != nil && enc.Pronta {
-				ov.Concluida = true
-			}
-			for _, u := range o.US {
-				if u.Status == "done" {
-					ov.Feitas++
-				}
-				uv := usVista{ID: u.ID, Status: u.Status, Dependencias: u.DependeDe, Taiga: s.frescor(central.FonteTaiga, u.Taiga.AtualizadoEm, u.Taiga.Erro)}
-				if u.Taiga.Titulo != nil {
-					uv.Titulo = *u.Taiga.Titulo
-				}
-				if u.Taiga.Status != nil {
-					uv.StatusTaiga = *u.Taiga.Status
-				}
-				if u.Taiga.URL != nil {
-					uv.TaigaURL = *u.Taiga.URL
-				}
-				uv.Agente, uv.AgenteVencido = s.agente(u.Herdr)
-				for _, m := range u.MRs {
-					mv := mrVista{URL: m.URL, Rotulo: m.RefCurta(), Frescor: s.frescor(central.FonteMR, m.AtualizadoEm, m.Erro)}
-					if m.Estado != nil {
-						mv.Estado = *m.Estado
-					}
-					mv.Pipeline, mv.PipelineCls = rotuloSituacao(m.Pipeline, rotuloPipeline)
-					mv.Aprovacao, mv.AprovacaoCls = rotuloSituacao(m.Aprovacao, rotuloAprovacao)
-					mv.Situacao = s.frescor(central.FonteMR, m.SituacaoEm, m.SituacaoErro)
-					uv.MRs = append(uv.MRs, mv)
-				}
-				for _, p := range u.Pendencias {
-					switch p.Estado {
-					case central.EstadoRespondida:
-						cv.Respondidas++
-					case central.EstadoAberta:
-						cv.Abertas++
-					default:
-						continue
-					}
-					r := p.RefUS()
-					uv.Pendencias = append(uv.Pendencias, pendLink{ID: p.ID, Href: refs.RotaPendencia(r.Projeto, r.Ref, p.Numero), Tipo: p.Tipo, Estado: p.Estado})
-				}
-				ov.US = append(ov.US, uv)
-			}
-			cv.Ondas = append(cv.Ondas, ov)
-		}
-		out = append(out, cv)
+// vistaOnda preserva a ordem das US e expõe apenas a apresentação do pane.
+func (s *Servidor) vistaOnda(o central.Onda, proj *central.PaneCoordApresentacao) ondaVista {
+	ov := ondaVista{Dono: nomeDono(o.Dono), donoID: nomeDonoID(o.Dono), Maquina: maqDaOnda(o), PaneCoord: paneCoordDe(o, proj), ID: o.ID, Href: "/onda/" + strconv.FormatInt(o.ID, 10), Titulo: o.Titulo, Ate: rotuloAte[o.AutorizacaoAte], Ordem: o.Ordem, Encerrada: o.EncerradaEm != nil}
+	if ov.Ate == "" {
+		ov.Ate = o.AutorizacaoAte
 	}
-	return out
+	if enc := central.EncerramentoDe(o); enc != nil && enc.Pronta {
+		ov.Concluida = true
+	}
+	for _, u := range o.US {
+		if u.Status == "done" {
+			ov.Feitas++
+		}
+		uv := usVista{ID: u.ID, Status: u.Status, Dependencias: u.DependeDe, Taiga: s.frescor(central.FonteTaiga, u.Taiga.AtualizadoEm, u.Taiga.Erro)}
+		if u.Taiga.Titulo != nil {
+			uv.Titulo = *u.Taiga.Titulo
+		}
+		if u.Taiga.Status != nil {
+			uv.StatusTaiga = *u.Taiga.Status
+		}
+		if u.Taiga.URL != nil {
+			uv.TaigaURL = *u.Taiga.URL
+		}
+		uv.Agente, uv.AgenteVencido = s.agente(u.Herdr)
+		for _, m := range u.MRs {
+			mv := mrVista{URL: m.URL, Rotulo: m.RefCurta(), Frescor: s.frescor(central.FonteMR, m.AtualizadoEm, m.Erro)}
+			if m.Estado != nil {
+				mv.Estado = *m.Estado
+			}
+			mv.Pipeline, mv.PipelineCls = rotuloSituacao(m.Pipeline, rotuloPipeline)
+			mv.Aprovacao, mv.AprovacaoCls = rotuloSituacao(m.Aprovacao, rotuloAprovacao)
+			mv.Situacao = s.frescor(central.FonteMR, m.SituacaoEm, m.SituacaoErro)
+			uv.MRs = append(uv.MRs, mv)
+		}
+		for _, p := range u.Pendencias {
+			if p.Estado != central.EstadoRespondida && p.Estado != central.EstadoAberta {
+				continue
+			}
+			r := p.RefUS()
+			uv.Pendencias = append(uv.Pendencias, pendLink{ID: p.ID, Href: refs.RotaPendencia(r.Projeto, r.Ref, p.Numero), Tipo: p.Tipo, Estado: p.Estado})
+		}
+		ov.US = append(ov.US, uv)
+	}
+	return ov
 }
 
 // agente devolve o estado do agente e se o dado do Herdr venceu. Vazio sem pane ou sem resposta.
@@ -171,28 +145,18 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	sw, err := s.fonte().SnapshotWeb(ctx, true)
+	o, pane, err := s.fonte().OndaWeb(ctx, id)
 	if err != nil {
 		s.falha(w, r, err, "/")
 		return
 	}
-	var alvo *ondaVista
-	var coord string
-	for _, cv := range s.vistaCoords(sw.Snapshot, sw.PanesCoord) {
-		for _, o := range cv.Ondas {
-			if o.ID == id {
-				o := o
-				// O dono só informa quando a onda é de outra pessoa.
-				if o.donoID == idDe(r) {
-					o.Dono = ""
-				}
-				alvo, coord = &o, cv.Nome
-			}
-		}
-	}
-	if alvo == nil {
+	if o == nil {
 		s.erro(w, r, http.StatusNotFound, "Página não encontrada", "Não há onda com esse número.", "/")
 		return
+	}
+	alvo := s.vistaOnda(*o, pane)
+	if alvo.donoID == idDe(r) {
+		alvo.Dono = ""
 	}
 	pagina, _ := strconv.Atoi(r.FormValue("pagina"))
 	pagina = max(pagina, 1)
@@ -230,7 +194,7 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 		Total             int
 		Pagina, Paginas   int
 		Anterior, Proxima string
-	}{s.comAbas(r, base{Titulo: "Onda " + strconv.FormatInt(id, 10), Usuario: usuarioDe(r), Recarregar: true, Larga: true}, ""), *alvo, coord, evs, total, pagina, paginas, "", ""}
+	}{s.comAbas(r, base{Titulo: "Onda " + strconv.FormatInt(id, 10), Usuario: usuarioDe(r), Recarregar: true, Larga: true}, ""), alvo, o.Coordenador, evs, total, pagina, paginas, "", ""}
 	if pagina > 1 {
 		d.Anterior = base0 + "?pagina=" + strconv.Itoa(pagina-1)
 	}
