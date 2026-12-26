@@ -61,12 +61,23 @@ func (a *App) runtimeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			papelRcp := runtime.PapelReceptorCoordenador
+			if strings.TrimSpace(tentativaID) != "" {
+				papelRcp = runtime.PapelReceptorWorker
+			}
 			rcp := &runtime.Receptor{
 				InstanciaID:        instanciaID,
 				VinculoInstanciaID: vinculoID,
+				Papel:              papelRcp,
 				TentativaID:        strings.TrimSpace(tentativaID),
 				DirEstado:          dirEstado,
 				Sink:               sink,
+			}
+			if cid, addr, pid, cms, okHC := sink.BaselineHC(); okHC {
+				rcp.CoreID = cid
+				rcp.EnderecoHC = addr
+				rcp.TerminalPID = pid
+				rcp.TerminalCreatedMs = cms
 			}
 			if err := rcp.Iniciar(); err != nil {
 				_ = sink.Fechar()

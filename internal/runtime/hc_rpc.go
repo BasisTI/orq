@@ -77,13 +77,15 @@ func NovaConexaoRPC(w io.WriteCloser, r io.ReadCloser, fechar func() error) *Con
 }
 
 // AbrirConexaoHC inicia `<hc_bin> connect [--session <sessao>]` e devolve uma ConexaoRPC.
+// Quando envExtra inclui uma chave já presente em os.Environ(), substitui-a; para HC_SOCKET=""
+// remove a variável herdada para impedir conexão acidental com outro socket.
 func AbrirConexaoHC(ctx context.Context, binHC, sessao string, envExtra []string) (*ConexaoRPC, error) {
 	args := []string{"connect"}
 	if strings.TrimSpace(sessao) != "" {
 		args = append(args, "--session", strings.TrimSpace(sessao))
 	}
 	cmd := exec.CommandContext(ctx, binHC, args...)
-	cmd.Env = append(os.Environ(), envExtra...)
+	cmd.Env = mesclarEnvHC(os.Environ(), envExtra)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -104,6 +106,36 @@ func AbrirConexaoHC(ctx context.Context, binHC, sessao string, envExtra []string
 		_ = cmd.Wait()
 		return nil
 	}), nil
+}
+
+func mesclarEnvHC(base, extra []string) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	overrides := make(map[string]string, len(extra))
+	for _, kv := range extra {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			overrides[k] = v
+		}
+	}
+	out := make([]string, 0, len(base)+len(extra))
+	for _, kv := range base {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			if _, sub := overrides[k]; sub {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	for _, kv := range extra {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			if k == "HC_SOCKET" && v == "" {
+				continue
+			}
+			out = append(out, kv)
+		}
+	}
+	return out
 }
 
 func (c *ConexaoRPC) lerLoop() {
@@ -249,6 +281,76 @@ type hcStatusOSC struct {
 	Text  string `json:"text,omitempty"`
 }
 
+// hcForeground decodifica o campo foreground do protocolo hc 0.1.23, que pode vir como
+// objeto {"name","pid","argv","cwd"}, string legada, null ou ausente. Extrai apenas o
+// nome sanitizado e descarta argv, cwd e quaisquer campos extras; tipos inesperados em
+// JSON válido degradam para vazio sem falhar a leitura, enquanto JSON inválido/truncado
+// retorna erro sem ecoar o payload bruto (US #180 / CA1).
+type hcForeground string
+
+func sanitizarNomeForeground(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == 0 || r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func (f *hcForeground) UnmarshalJSON(b []byte) error {
+	trimmed := strings.TrimSpace(string(b))
+	if trimmed == "" {
+		return errors.New("campo foreground vazio ou truncado")
+	}
+	if !json.Valid(b) {
+		return errors.New("campo foreground com JSON inválido")
+	}
+	if trimmed == "null" {
+		*f = ""
+		return nil
+	}
+	switch trimmed[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return errors.New("campo foreground inválido")
+		}
+		*f = hcForeground(sanitizarNomeForeground(s))
+		return nil
+	case '{':
+		// Decodifica exclusivamente o campo name, descartando argv, cwd e demais campos.
+		var obj struct {
+			Name json.RawMessage `json:"name"`
+		}
+		if err := json.Unmarshal(b, &obj); err != nil {
+			return errors.New("campo foreground inválido")
+		}
+		if len(obj.Name) == 0 {
+			*f = ""
+			return nil
+		}
+		var nome string
+		if err := json.Unmarshal(obj.Name, &nome); err != nil {
+			// Campo name ausente, null ou de tipo inesperado em JSON válido -> degrada para vazio.
+			*f = ""
+			return nil
+		}
+		*f = hcForeground(sanitizarNomeForeground(nome))
+		return nil
+	default:
+		// Outros tipos JSON válidos (número, booleano, array) -> degrada com segurança para vazio.
+		*f = ""
+		return nil
+	}
+}
+
 type hcTerminalRaw struct {
 	Address       string            `json:"address"`
 	Name          string            `json:"name,omitempty"`
@@ -256,7 +358,7 @@ type hcTerminalRaw struct {
 	CreatedMs     int64             `json:"created_ms,omitempty"`
 	State         string            `json:"state"`
 	Reason        string            `json:"reason,omitempty"`
-	Foreground    string            `json:"foreground,omitempty"`
+	Foreground    hcForeground      `json:"foreground,omitempty"`
 	Identity      string            `json:"identity,omitempty"`
 	Labels        map[string]string `json:"labels,omitempty"`
 	Status        *hcStatusOSC      `json:"status,omitempty"`
@@ -282,7 +384,7 @@ func (t hcTerminalRaw) paraInfo() TerminalInfo {
 		CreatedMs:     t.CreatedMs,
 		State:         t.State,
 		Reason:        t.Reason,
-		Foreground:    t.Foreground,
+		Foreground:    string(t.Foreground),
 		Identity:      t.Identity,
 		Labels:        t.Labels,
 		Status:        st,
@@ -560,16 +662,18 @@ func (h *HerdrCore) ReconciliarPorTentativa(ctx context.Context, tentativaID str
 //     MESMO que labels, PID, created_ms e foreground coincidam no terminal.get.
 func (h *HerdrCore) Entregar(ctx context.Context, ped PedidoEntrega) (ResultadoEntrega, error) {
 	if ped.Vinculo == nil || strings.TrimSpace(ped.Vinculo.InstanciaReceptorID) == "" {
+		motivo := "envio bloqueado: instância sem receptor dedicado registrado (A1); prepare o coordenador sob `orq runtime receptor --instancia <id> -- <cmd>` e registre com `orq coord registrar <nome> --runtime herdr-core --receptor <id>` antes de criar a onda"
 		return ResultadoEntrega{
 			Estado: EntregaIndisponivel,
-			Motivo: "envio bloqueado: instância sem receptor dedicado registrado (A1: não degradar para terminal.get+terminal.send)",
-		}, ErrSemReceptor
+			Motivo: motivo,
+		}, fmt.Errorf("%w: %s", ErrSemReceptor, motivo)
 	}
 	if strings.TrimSpace(h.DirEstado) == "" {
+		motivo := "envio bloqueado: diretório de estado do receptor não configurado; defina ORQ_STATE_DIR consistente entre o receptor e o daemon"
 		return ResultadoEntrega{
 			Estado: EntregaIndisponivel,
-			Motivo: "envio bloqueado: diretório de estado do receptor não configurado",
-		}, ErrSemReceptor
+			Motivo: motivo,
+		}, fmt.Errorf("%w: %s", ErrSemReceptor, motivo)
 	}
 	// Sinais auxiliares no core (core_id/terminal) servem apenas para detectar divergência
 	// quando o core está acessível; nunca substituem o canal exclusivo do receptor.
@@ -583,6 +687,14 @@ func (h *HerdrCore) Entregar(ctx context.Context, ped PedidoEntrega) (ResultadoE
 	}
 
 	sock := CaminhoSocketReceptor(h.DirEstado, ped.Vinculo.InstanciaReceptorID)
+	coreReq := strings.TrimSpace(ped.CoreID)
+	if coreReq == "" {
+		coreReq = strings.TrimSpace(ped.Vinculo.CoreID)
+	}
+	paneReq := strings.TrimSpace(ped.PaneID)
+	if paneReq == "" {
+		paneReq = strings.TrimSpace(ped.Vinculo.PaneID)
+	}
 	resp, err := EnviarParaReceptor(ctx, sock, RequisicaoReceptor{
 		Acao:                "entregar",
 		InstanciaReceptorID: ped.Vinculo.InstanciaReceptorID,
@@ -592,12 +704,32 @@ func (h *HerdrCore) Entregar(ctx context.Context, ped PedidoEntrega) (ResultadoE
 		Itens:               ped.Itens,
 		TipoOperacao:        ped.TipoOperacao,
 		Texto:               ped.Texto,
+		TentativaID:         strings.TrimSpace(ped.TentativaID),
+		IdInicializacao:     strings.TrimSpace(ped.IdInicializacao),
+		CoreID:              coreReq,
+		PaneID:              paneReq,
+		TerminalPID:         ped.TerminalPID,
+		TerminalCreatedMs:   ped.TerminalCreatedMs,
 	})
 	if err != nil {
 		return ResultadoEntrega{
 			Estado: resp.Estado,
 			Motivo: resp.Motivo,
 		}, err
+	}
+	if ped.TipoOperacao == "despacho" && resp.Estado == EntregaEntregue {
+		if resp.VersaoProva < VersaoProvaReceptor || resp.Papel != PapelReceptorWorker {
+			return ResultadoEntrega{
+				Estado: EntregaIncerta,
+				Motivo: fmt.Sprintf("receptor sem prova versionada válida na entrega (versao=%d papel=%q)", resp.VersaoProva, resp.Papel),
+			}, ErrInstanciaDiverge
+		}
+		if tent := strings.TrimSpace(ped.TentativaID); tent != "" && strings.TrimSpace(resp.TentativaID) != tent {
+			return ResultadoEntrega{
+				Estado: EntregaIncerta,
+				Motivo: fmt.Sprintf("tentativa confirmada pelo receptor (%q) diverge da esperada (%q)", resp.TentativaID, tent),
+			}, ErrInstanciaDiverge
+		}
 	}
 	return ResultadoEntrega{
 		Estado:    resp.Estado,
@@ -726,7 +858,11 @@ func (h *HerdrCore) AssinarEventos(ctx context.Context) (<-chan Evento, error) {
 
 	go func() {
 		defer close(out)
-		defer conn.Fechar()
+		defer func() {
+			if conn != nil {
+				_ = conn.Fechar()
+			}
+		}()
 		lastSeq := sub.Seq
 		for {
 			select {
@@ -735,35 +871,78 @@ func (h *HerdrCore) AssinarEventos(ctx context.Context) (<-chan Evento, error) {
 			case <-conn.Fechado():
 				return
 			case n := <-conn.Notificacoes():
+				// Protocolo real do hc 0.1.23: heartbeat não é mudança de terminal e não aciona o daemon.
+				if n.Method == "heartbeat" || n.Method == "events.heartbeat" {
+					continue
+				}
 				var ev struct {
-					Seq      int64          `json:"seq"`
-					Missed   bool           `json:"missed"`
-					Kind     string         `json:"kind"`
-					Terminal *hcTerminalRaw `json:"terminal"`
+					Seq       int64           `json:"seq"`
+					Missed    bool            `json:"missed"`
+					Kind      string          `json:"kind"`
+					Type      string          `json:"type"`
+					Terminal  json.RawMessage `json:"terminal"`
+					Terminals []hcTerminalRaw `json:"terminals"`
+					Snapshot  *struct {
+						Seq       int64           `json:"seq"`
+						Terminals []hcTerminalRaw `json:"terminals"`
+					} `json:"snapshot"`
 				}
 				if err := json.Unmarshal(n.Params, &ev); err != nil {
 					continue
 				}
-				if ev.Missed || n.Method == "events.missed" || ev.Kind == "missed" {
-					// Em missed, reconcilia snapshot novo e descarta eventos até o novo snapshot_seq (A6).
-					var novo struct {
-						Seq       int64           `json:"seq"`
-						Terminals []hcTerminalRaw `json:"terminals"`
-					}
-					if err := conn.Chamar(ctx, "events.subscribe", map[string]any{}, &novo); err == nil {
-						if novo.Seq > lastSeq {
-							lastSeq = novo.Seq
+				if ev.Kind == "heartbeat" || ev.Type == "heartbeat" {
+					continue
+				}
+				if ev.Missed || n.Method == "missed" || n.Method == "events.missed" || ev.Kind == "missed" {
+					// Protocolo real hc 0.1.23: missed pode trazer snapshot inline (snapshot.terminals ou terminals);
+					// quando ausente, reconcilia abrindo uma nova conexão e re-assinando events.subscribe (A6 / US #180).
+					var termsInline []hcTerminalRaw
+					seqInline := ev.Seq
+					if ev.Snapshot != nil && len(ev.Snapshot.Terminals) > 0 {
+						termsInline = ev.Snapshot.Terminals
+						if ev.Snapshot.Seq > seqInline {
+							seqInline = ev.Snapshot.Seq
 						}
-						terms := make([]TerminalInfo, 0, len(novo.Terminals))
-						for _, raw := range novo.Terminals {
+					} else if len(ev.Terminals) > 0 {
+						termsInline = ev.Terminals
+					}
+					if len(termsInline) > 0 {
+						if seqInline > lastSeq {
+							lastSeq = seqInline
+						}
+						terms := make([]TerminalInfo, 0, len(termsInline))
+						for _, raw := range termsInline {
 							if !strings.Contains(raw.Address, "/") {
 								terms = append(terms, raw.paraInfo())
 							}
 						}
 						out <- Evento{Seq: lastSeq, Kind: "missed", Missed: true, Snapshot: terms}
-					} else {
-						out <- Evento{Seq: ev.Seq, Kind: "missed", Missed: true}
+						continue
 					}
+					novaConn, errAbrir := h.abrir(ctx)
+					if errAbrir == nil {
+						var novo struct {
+							Seq       int64           `json:"seq"`
+							Terminals []hcTerminalRaw `json:"terminals"`
+						}
+						if errSub := novaConn.Chamar(ctx, "events.subscribe", map[string]any{}, &novo); errSub == nil {
+							_ = conn.Fechar()
+							conn = novaConn
+							if novo.Seq > lastSeq {
+								lastSeq = novo.Seq
+							}
+							terms := make([]TerminalInfo, 0, len(novo.Terminals))
+							for _, raw := range novo.Terminals {
+								if !strings.Contains(raw.Address, "/") {
+									terms = append(terms, raw.paraInfo())
+								}
+							}
+							out <- Evento{Seq: lastSeq, Kind: "missed", Missed: true, Snapshot: terms}
+							continue
+						}
+						_ = novaConn.Fechar()
+					}
+					out <- Evento{Seq: ev.Seq, Kind: "missed", Missed: true}
 					continue
 				}
 				// Descarta eventos duplicados ou fora de ordem com seq <= snapshot/lastSeq (A6).
@@ -773,10 +952,28 @@ func (h *HerdrCore) AssinarEventos(ctx context.Context) (<-chan Evento, error) {
 				if ev.Seq > lastSeq {
 					lastSeq = ev.Seq
 				}
+				// Protocolo real hc 0.1.23 envia `method: "event"` com `terminal: "t1"` (string);
+				// preserva também compatibilidade com objeto hcTerminalRaw (hcfalso).
 				var ti *TerminalInfo
-				if ev.Terminal != nil && !strings.Contains(ev.Terminal.Address, "/") {
-					t := ev.Terminal.paraInfo()
-					ti = &t
+				rawTerm := strings.TrimSpace(string(ev.Terminal))
+				if len(rawTerm) > 0 && rawTerm != "null" {
+					switch rawTerm[0] {
+					case '"':
+						var addr string
+						if json.Unmarshal(ev.Terminal, &addr) == nil && addr != "" && !strings.Contains(addr, "/") {
+							ti = &TerminalInfo{Address: addr}
+						}
+					case '{':
+						var rawObj hcTerminalRaw
+						if json.Unmarshal(ev.Terminal, &rawObj) == nil && rawObj.Address != "" && !strings.Contains(rawObj.Address, "/") {
+							t := rawObj.paraInfo()
+							ti = &t
+						}
+					}
+				}
+				// Se o evento referenciava exclusivamente um terminal remoto (machine/t7), ignora.
+				if ti == nil && len(rawTerm) > 0 && rawTerm != "null" {
+					continue
 				}
 				out <- Evento{Seq: lastSeq, Kind: "terminal", Terminal: ti}
 			}

@@ -54,7 +54,7 @@ func TestR7_SocketPreservadoDuranteDrenoEImpedeSobreposicao(t *testing.T) {
 		t.Cleanup(func() { _ = os.RemoveAll(dir) })
 		inst := "qa-r7"
 		sink := &sinkBloqueanteR6{iniciou: make(chan struct{}), liberar: make(chan struct{})}
-		rcp := &runtime.Receptor{InstanciaID: inst, DirEstado: dir, Sink: sink}
+		rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r7", CoreID: "core-r7", EnderecoHC: "t1", TerminalPID: 101, TerminalCreatedMs: 1700001, DirEstado: dir, Sink: sink}
 		if err := rcp.Iniciar(); err != nil {
 			t.Fatalf("Iniciar: %v", err)
 		}
@@ -70,9 +70,16 @@ func TestR7_SocketPreservadoDuranteDrenoEImpedeSobreposicao(t *testing.T) {
 			err  error
 		}
 		cliCh := make(chan resCliente, 1)
+		initID1 := sondarInitIDTeste(t, ctx, dir, inst, "tent-r7")
 		go func() {
 			resp, err := runtime.EnviarParaReceptor(ctx, sock, runtime.RequisicaoReceptor{
 				InstanciaReceptorID: inst,
+				IdInicializacao:     initID1,
+				TentativaID:         "tent-r7",
+				CoreID:              "core-r7",
+				PaneID:              "t1",
+				TerminalPID:         101,
+				TerminalCreatedMs:   1700001,
 				ChaveOperacao:       "op1",
 				TipoOperacao:        "despacho",
 				Texto:               "mensagem",
@@ -148,16 +155,23 @@ func TestR7_SocketPreservadoDuranteDrenoEImpedeSobreposicao(t *testing.T) {
 		t.Cleanup(func() { _ = os.RemoveAll(dir) })
 		inst := "qb-r7"
 		sink := &sinkBloqueanteR6{iniciou: make(chan struct{}), liberar: make(chan struct{})}
-		rcp := &runtime.Receptor{InstanciaID: inst, DirEstado: dir, Sink: sink}
+		rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r7", CoreID: "core-r7", EnderecoHC: "t1", TerminalPID: 101, TerminalCreatedMs: 1700001, DirEstado: dir, Sink: sink}
 		if err := rcp.Iniciar(); err != nil {
 			t.Fatalf("Iniciar: %v", err)
 		}
 		t.Cleanup(func() { _ = rcp.Fechar() })
 		sock := rcp.SocketPath
 		cliCh := make(chan error, 1)
+		initID2 := sondarInitIDTeste(t, ctx, dir, inst, "tent-r7")
 		go func() {
 			_, err := runtime.EnviarParaReceptor(ctx, sock, runtime.RequisicaoReceptor{
 				InstanciaReceptorID: inst,
+				IdInicializacao:     initID2,
+				TentativaID:         "tent-r7",
+				CoreID:              "core-r7",
+				PaneID:              "t1",
+				TerminalPID:         101,
+				TerminalCreatedMs:   1700001,
 				ChaveOperacao:       "op1",
 				TipoOperacao:        "despacho",
 				Texto:               "mensagem",

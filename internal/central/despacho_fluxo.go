@@ -1227,6 +1227,14 @@ func (s *Store) ReivindicarEfeitoDespacho(ctx context.Context, coord *Coordenado
 	return out, err
 }
 
+func ehEfeitoImutavelDespacho(chave string) bool {
+	return strings.HasPrefix(chave, "despacho:") &&
+		(strings.HasSuffix(chave, ":identidade_hc") ||
+			strings.HasSuffix(chave, ":lancamento_hc") ||
+			strings.HasSuffix(chave, ":projecao_us") ||
+			strings.HasSuffix(chave, ":finalizacao"))
+}
+
 // ConcluirEfeitoDespacho finaliza um efeito local serializado (concluido ou incerto), gravando o resultado.
 func (s *Store) ConcluirEfeitoDespacho(ctx context.Context, coord *Coordenador, p PedidoEfeitoDespacho) (EfeitoDespachoLock, error) {
 	chave := strings.TrimSpace(p.Chave)
@@ -1243,9 +1251,10 @@ func (s *Store) ConcluirEfeitoDespacho(ctx context.Context, coord *Coordenador, 
 	}
 	var out EfeitoDespachoLock
 	err := s.escrever(ctx, func(tx *tx) error {
-		var atualTitular string
+		var atualTitular, atualEstado string
+		var atualRes sql.NullString
 		var dispID sql.NullInt64
-		if err := tx.QueryRowContext(ctx, `SELECT titular, despacho_id FROM despacho_efeito_lock WHERE chave = ?`, chave).Scan(&atualTitular, &dispID); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT titular, estado, resultado_json, despacho_id FROM despacho_efeito_lock WHERE chave = ?`, chave).Scan(&atualTitular, &atualEstado, &atualRes, &dispID); err != nil {
 			if semLinha(err) {
 				return naoEncontrado("efeito não encontrado", "")
 			}
@@ -1268,6 +1277,35 @@ func (s *Store) ConcluirEfeitoDespacho(ctx context.Context, coord *Coordenador, 
 		}
 		if atualTitular != titular {
 			return conflito("titular_divergente", fmt.Sprintf("efeito %q pertence ao titular %q, não a %q", chave, atualTitular, titular), "")
+		}
+		// US #180 R5: identidade concluída e permissão de lançamento consumida são imutáveis,
+		// inclusive via Liberar; repetição idêntica preserva o primeiro resultado.
+		if atualEstado == EfeitoConcluido && ehEfeitoImutavelDespacho(chave) {
+			if p.Liberar {
+				return conflito("efeito_imutavel", fmt.Sprintf("efeito %q já foi concluído e não pode ser liberado nem substituído", chave), "")
+			}
+			atualStr := strings.TrimSpace(atualRes.String)
+			novoStr := strings.TrimSpace(p.ResultadoJSON)
+			if estado == EfeitoConcluido && atualStr == novoStr {
+				out = EfeitoDespachoLock{
+					Chave:       chave,
+					Titular:     atualTitular,
+					Estado:      atualEstado,
+					JaConcluido: true,
+				}
+				if dispID.Valid {
+					v := dispID.Int64
+					out.DespachoID = &v
+				}
+				if atualStr != "" {
+					out.ResultadoJSON = &atualStr
+				}
+				return nil
+			}
+			return conflito("efeito_ja_concluido", fmt.Sprintf("efeito %q já foi concluído e é imutável", chave), "")
+		}
+		if !p.Liberar && atualEstado == EfeitoConcluido {
+			return conflito("efeito_ja_concluido", fmt.Sprintf("efeito %q já foi concluído e é imutável", chave), "")
 		}
 		agoraStr := s.agora()
 		if p.Liberar {

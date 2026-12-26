@@ -37,6 +37,15 @@ type EstadoRecibo struct {
 	AtualizadoEm  string `json:"atualizado_em"`
 }
 
+// VersaoProvaReceptor é a versão mínima da prova de identidade exigida para despacho (US #180 P2).
+const VersaoProvaReceptor = 2
+
+// Papéis válidos de um receptor dedicado.
+const (
+	PapelReceptorWorker      = "worker"
+	PapelReceptorCoordenador = "coordenador"
+)
+
 // RequisicaoReceptor trafega pelo canal exclusivo Unix socket do receptor da instância.
 type RequisicaoReceptor struct {
 	Acao                string        `json:"acao,omitempty"` // entregar (padrão) | consultar
@@ -47,16 +56,41 @@ type RequisicaoReceptor struct {
 	Itens               []ItemEntrega `json:"itens,omitempty"`        // S12: texto individual por item
 	TipoOperacao        string        `json:"tipo_operacao"`
 	Texto               string        `json:"texto"`
-	TentativaID         string        `json:"tentativa_id,omitempty"` // sonda de coerência opcional com orq.tentativa_id
+	TentativaID         string        `json:"tentativa_id,omitempty"`     // obrigatório para despacho/sonda de worker (US #180 P2)
+	IdInicializacao     string        `json:"id_inicializacao,omitempty"` // vincula entrega à inicialização específica do receptor
+	CoreID              string        `json:"core_id,omitempty"`          // conferência física quando o receptor conhece seu terminal no hc
+	PaneID              string        `json:"pane_id,omitempty"`          // conferência física do endereço do terminal no hc
+	TerminalPID         int64         `json:"terminal_pid,omitempty"`     // conferência física do PID do terminal no hc
+	TerminalCreatedMs   int64         `json:"terminal_created_ms,omitempty"`
 }
 
 // RespostaReceptor é devolvida pelo receptor no canal exclusivo.
 type RespostaReceptor struct {
-	Estado    string                  `json:"estado"` // entregue | falha_pre_envio | incerta | ok
-	ReciboID  string                  `json:"recibo_id,omitempty"`
-	Evidencia string                  `json:"evidencia,omitempty"`
-	Motivo    string                  `json:"motivo,omitempty"`
-	Recibos   map[string]EstadoRecibo `json:"recibos,omitempty"` // preenchido em acao="consultar"
+	Estado            string                  `json:"estado"` // entregue | falha_pre_envio | incerta | ok
+	ReciboID          string                  `json:"recibo_id,omitempty"`
+	Evidencia         string                  `json:"evidencia,omitempty"`
+	Motivo            string                  `json:"motivo,omitempty"`
+	Recibos           map[string]EstadoRecibo `json:"recibos,omitempty"` // preenchido em acao="consultar"
+	VersaoProva       int                     `json:"versao_prova,omitempty"`
+	Papel             string                  `json:"papel,omitempty"`
+	TentativaID       string                  `json:"tentativa_id,omitempty"`
+	IdInicializacao   string                  `json:"id_inicializacao,omitempty"`
+	CoreID            string                  `json:"core_id,omitempty"`
+	EnderecoHC        string                  `json:"endereco_hc,omitempty"`
+	TerminalPID       int64                   `json:"terminal_pid,omitempty"`
+	TerminalCreatedMs int64                   `json:"terminal_created_ms,omitempty"`
+}
+
+// ProvaReceptor encapsula a prova versionada devolvida pelo receptor na sonda (US #180 P2).
+type ProvaReceptor struct {
+	VersaoProva       int
+	Papel             string
+	TentativaID       string
+	IdInicializacao   string
+	CoreID            string
+	EnderecoHC        string
+	TerminalPID       int64
+	TerminalCreatedMs int64
 }
 
 // Receptor é o servidor de canal exclusivo vinculado a uma única instância autorizada
@@ -68,7 +102,12 @@ type RespostaReceptor struct {
 type Receptor struct {
 	InstanciaID        string
 	VinculoInstanciaID int64
-	TentativaID        string // opcional: orq.tentativa_id esperado quando informado na sonda
+	Papel              string // worker | coordenador (vazio: worker se TentativaID != "", senão coordenador)
+	TentativaID        string // obrigatório para workers; vazio para coordenadores
+	CoreID             string // identidade física observada no hc (quando ativo)
+	EnderecoHC         string // endereço do terminal no hc (quando ativo)
+	TerminalPID        int64  // PID do terminal no hc (quando ativo)
+	TerminalCreatedMs  int64  // created_ms do terminal no hc (quando ativo)
 	DirEstado          string
 	SocketPath         string
 	Sink               SinkAgente
@@ -76,11 +115,12 @@ type Receptor struct {
 	// e antes de entregar ao agente final (0 recebimentos -> 0 confirmações).
 	SimularQuedaAntesLiberacao bool
 
-	mu      sync.Mutex
-	recibos map[string]EstadoRecibo
-	ln      net.Listener
-	done    chan struct{}
-	connsWG sync.WaitGroup
+	idInicializacao string
+	mu              sync.Mutex
+	recibos         map[string]EstadoRecibo
+	ln              net.Listener
+	done            chan struct{}
+	connsWG         sync.WaitGroup
 
 	connsMu sync.Mutex
 	ociosas map[net.Conn]struct{}
@@ -156,6 +196,7 @@ func (r *Receptor) Iniciar() error {
 	}
 	_ = os.Chmod(r.SocketPath, 0o600)
 	r.sockInfo, _ = os.Lstat(r.SocketPath)
+	r.idInicializacao = GerarInstanciaID()
 	r.ln = ln
 	r.done = make(chan struct{})
 	r.connsMu.Lock()
@@ -251,30 +292,188 @@ func (r *Receptor) tratarConexao(conn net.Conn) {
 	_ = escreverJSONLinha(conn, resp)
 }
 
+// ConfigurarIdentidadeTeste atualiza sob lock os metadados de identidade de um Receptor
+// em memória em testes com hcfalso (onde terminal.run não executa o binário filho).
+func (r *Receptor) ConfigurarIdentidadeTeste(tentativaID, coreID, enderecoHC string, pid, createdMs int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.Papel = PapelReceptorWorker
+	r.TentativaID = strings.TrimSpace(tentativaID)
+	r.CoreID = strings.TrimSpace(coreID)
+	r.EnderecoHC = strings.TrimSpace(enderecoHC)
+	r.TerminalPID = pid
+	r.TerminalCreatedMs = createdMs
+}
+
+func (r *Receptor) papelEfetivo() string {
+	if p := strings.TrimSpace(r.Papel); p != "" {
+		return p
+	}
+	if strings.TrimSpace(r.TentativaID) != "" {
+		return PapelReceptorWorker
+	}
+	return PapelReceptorCoordenador
+}
+
+func (r *Receptor) preencherProva(resp RespostaReceptor) RespostaReceptor {
+	resp.VersaoProva = VersaoProvaReceptor
+	resp.Papel = r.papelEfetivo()
+	resp.TentativaID = strings.TrimSpace(r.TentativaID)
+	resp.IdInicializacao = r.idInicializacao
+	resp.CoreID = strings.TrimSpace(r.CoreID)
+	resp.EnderecoHC = strings.TrimSpace(r.EnderecoHC)
+	resp.TerminalPID = r.TerminalPID
+	resp.TerminalCreatedMs = r.TerminalCreatedMs
+	return resp
+}
+
 // Processar executa as 3 etapas obrigatórias: validação de instância -> admissão durável
 // "pendente" (pré-liberação) -> liberação única ao agente final + confirmação final separada.
 func (r *Receptor) Processar(ctx context.Context, req RequisicaoReceptor) RespostaReceptor {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	// Etapa 1: validação estrita da instância autorizada no canal exclusivo (A1).
+	if r.idInicializacao == "" {
+		r.idInicializacao = GerarInstanciaID()
+	}
+
+	// Etapa 1: validação estrita da instância, papel, tentativa, inicialização e identidade física (A1 / US #180 P2).
 	if req.InstanciaReceptorID != r.InstanciaID {
-		return RespostaReceptor{
+		return r.preencherProva(RespostaReceptor{
 			Estado: EntregaFalhaPre,
 			Motivo: "instancia_divergente: receptor não corresponde à instância autorizada",
-		}
+		})
 	}
 	if r.VinculoInstanciaID > 0 && req.VinculoInstanciaID > 0 && req.VinculoInstanciaID != r.VinculoInstanciaID {
-		return RespostaReceptor{
+		return r.preencherProva(RespostaReceptor{
 			Estado: EntregaFalhaPre,
 			Motivo: fmt.Sprintf("vinculo_instancia_divergente: esperado %d, recebido %d", r.VinculoInstanciaID, req.VinculoInstanciaID),
+		})
+	}
+	if idReq := strings.TrimSpace(req.IdInicializacao); idReq != "" && idReq != r.idInicializacao {
+		return r.preencherProva(RespostaReceptor{
+			Estado: EntregaFalhaPre,
+			Motivo: "instancia_reiniciada_divergente: receptor foi substituído entre a sonda e a entrega",
+		})
+	}
+
+	papel := r.papelEfetivo()
+	reqTent := strings.TrimSpace(req.TentativaID)
+	meuTent := strings.TrimSpace(r.TentativaID)
+	tipoOp := strings.TrimSpace(req.TipoOperacao)
+
+	if papel == PapelReceptorCoordenador {
+		// Coordenador recusa todo despacho (inclusive sem tentativa) e toda requisição com tentativa de worker.
+		if tipoOp == "despacho" || reqTent != "" {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: "papel_divergente: receptor de coordenador recusa despacho ou tentativa de worker",
+			})
+		}
+	} else {
+		// Worker recusa avisos de coordenador e operações desconhecidas; exige tentativa exata.
+		if tipoOp == "aviso_pendencia" || tipoOp == "aviso_ci" || tipoOp == "mensagem" {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: "papel_divergente: receptor de worker recusa aviso destinado a coordenador",
+			})
+		}
+		if req.Acao != "consultar" && tipoOp != "despacho" {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: fmt.Sprintf("operacao_invalida: receptor de worker não aceita tipo_operacao=%q", tipoOp),
+			})
+		}
+		if reqTent == "" || meuTent == "" || reqTent != meuTent {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: fmt.Sprintf("tentativa_divergente: esperado %q, recebido %q", meuTent, reqTent),
+			})
 		}
 	}
-	if strings.TrimSpace(r.TentativaID) != "" && strings.TrimSpace(req.TentativaID) != "" &&
-		strings.TrimSpace(req.TentativaID) != strings.TrimSpace(r.TentativaID) {
-		return RespostaReceptor{
-			Estado: EntregaFalhaPre,
-			Motivo: fmt.Sprintf("tentativa_divergente: esperado %s, recebido %s", strings.TrimSpace(r.TentativaID), strings.TrimSpace(req.TentativaID)),
+
+	// US #180 R5/R6: na entrega de despacho para worker, exige identificador de inicialização
+	// sondado (IdInicializacao) e prova física completa e independente dos 4 campos
+	// (core_id, pane_id, terminal_pid, terminal_created_ms) presentes e idênticos nos dois lados
+	// (receptor e requisição), sem exceção. Sonda, consulta de recibos e avisos preservados.
+	if papel == PapelReceptorWorker && req.Acao != "consultar" {
+		idReq := strings.TrimSpace(req.IdInicializacao)
+		idMeu := strings.TrimSpace(r.idInicializacao)
+		if idMeu == "" || idReq == "" {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: "instancia_inicializacao_ausente: requisição de despacho sem id_inicializacao sondado",
+			})
+		}
+		if idReq != idMeu {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: "instancia_reiniciada_divergente: receptor foi substituído entre a sonda e a entrega",
+			})
+		}
+		cMeu, cReq := strings.TrimSpace(r.CoreID), strings.TrimSpace(req.CoreID)
+		pMeu, pReq := strings.TrimSpace(r.EnderecoHC), strings.TrimSpace(req.PaneID)
+		if cMeu == "" || pMeu == "" || r.TerminalPID <= 0 || r.TerminalCreatedMs <= 0 {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: "prova_fisica_incompleta: receptor de worker sem identidade física completa (core_id/pane/pid/created_ms)",
+			})
+		}
+		if cReq == "" || pReq == "" || req.TerminalPID <= 0 || req.TerminalCreatedMs <= 0 {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: "prova_fisica_incompleta: requisição de despacho sem identidade física completa",
+			})
+		}
+		if cReq != cMeu {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: fmt.Sprintf("core_id_divergente: esperado %s, recebido %s", cMeu, cReq),
+			})
+		}
+		if pReq != pMeu {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: fmt.Sprintf("pane_divergente: esperado %s, recebido %s", pMeu, pReq),
+			})
+		}
+		if req.TerminalPID != r.TerminalPID {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: fmt.Sprintf("terminal_pid_divergente: esperado %d, recebido %d", r.TerminalPID, req.TerminalPID),
+			})
+		}
+		if req.TerminalCreatedMs != r.TerminalCreatedMs {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: "terminal_created_ms_divergente",
+			})
+		}
+	} else {
+		// Conferência física opcional para consultas ou coordenador quando informados.
+		if cReq := strings.TrimSpace(req.CoreID); cReq != "" && strings.TrimSpace(r.CoreID) != "" && cReq != strings.TrimSpace(r.CoreID) {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: fmt.Sprintf("core_id_divergente: esperado %s, recebido %s", r.CoreID, cReq),
+			})
+		}
+		if pReq := strings.TrimSpace(req.PaneID); pReq != "" && strings.TrimSpace(r.EnderecoHC) != "" && pReq != strings.TrimSpace(r.EnderecoHC) {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: fmt.Sprintf("pane_divergente: esperado %s, recebido %s", r.EnderecoHC, pReq),
+			})
+		}
+		if req.TerminalPID > 0 && r.TerminalPID > 0 && req.TerminalPID != r.TerminalPID {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: fmt.Sprintf("terminal_pid_divergente: esperado %d, recebido %d", r.TerminalPID, req.TerminalPID),
+			})
+		}
+		if req.TerminalCreatedMs > 0 && r.TerminalCreatedMs > 0 && req.TerminalCreatedMs != r.TerminalCreatedMs {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: "terminal_created_ms_divergente",
+			})
 		}
 	}
 
@@ -290,7 +489,7 @@ func (r *Receptor) Processar(ctx context.Context, req RequisicaoReceptor) Respos
 				achados[ch] = ex
 			}
 		}
-		return RespostaReceptor{Estado: "ok", Recibos: achados}
+		return r.preencherProva(RespostaReceptor{Estado: "ok", Recibos: achados})
 	}
 
 	// Lista de chaves unitárias e mapa opcional de texto por item (S12: lotes reagrupados A+B -> A+C).
@@ -347,11 +546,11 @@ func (r *Receptor) Processar(ctx context.Context, req RequisicaoReceptor) Respos
 	}
 	if len(pendentes) == 0 {
 		// Todos os itens já possuem recibo final persistido: devolve sem repetir efeito!
-		return RespostaReceptor{
+		return r.preencherProva(RespostaReceptor{
 			Estado:    EntregaEntregue,
 			ReciboID:  primeiroRecibo.ReciboID,
 			Evidencia: primeiroRecibo.Evidencia,
-		}
+		})
 	}
 
 	// S12: se o lote foi reagrupado e trouxe texto por item, envia ao consumidor final
@@ -443,11 +642,11 @@ func (r *Receptor) Processar(ctx context.Context, req RequisicaoReceptor) Respos
 		}
 	}
 
-	return RespostaReceptor{
+	return r.preencherProva(RespostaReceptor{
 		Estado:    EntregaEntregue,
 		ReciboID:  reciboID,
 		Evidencia: evidencia,
-	}
+	})
 }
 
 func (r *Receptor) carregarRecibos() error {
@@ -490,15 +689,18 @@ func (r *Receptor) salvarRecibos() error {
 }
 
 // EnviarParaReceptor fala com o canal exclusivo de uma instância autorizada.
-// Sem socket disponível, devolve ErrSemReceptor (bloqueio incondicional — A1).
+// Sem socket disponível, devolve ErrSemReceptor (bloqueio incondicional — A1) com orientação
+// sanitizada de causa e recuperação, sem expor o caminho do socket em disco (US #180 / CA3).
 func EnviarParaReceptor(ctx context.Context, socketPath string, req RequisicaoReceptor) (RespostaReceptor, error) {
 	if strings.TrimSpace(socketPath) == "" {
-		return RespostaReceptor{Estado: EntregaIndisponivel, Motivo: ErrSemReceptor.Error()}, ErrSemReceptor
+		motivo := "receptor dedicado indisponível: canal exclusivo não configurado; prepare o receptor com `orq runtime receptor` antes de criar a onda"
+		return RespostaReceptor{Estado: EntregaIndisponivel, Motivo: motivo}, fmt.Errorf("%w: %s", ErrSemReceptor, motivo)
 	}
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", socketPath)
 	if err != nil {
-		return RespostaReceptor{Estado: EntregaIndisponivel, Motivo: fmt.Sprintf("%s: %v", ErrSemReceptor.Error(), err)}, ErrSemReceptor
+		motivo := "receptor dedicado da instância indisponível (socket inativo); reconecte a instância original no mesmo diretório de estado ou registre novo vínculo para futuras ondas"
+		return RespostaReceptor{Estado: EntregaIndisponivel, Motivo: motivo}, fmt.Errorf("%w: %s", ErrSemReceptor, motivo)
 	}
 	defer conn.Close()
 	if dl, ok := ctx.Deadline(); ok {
@@ -529,12 +731,19 @@ func SondarReceptor(ctx context.Context, dirEstado, instanciaID string) error {
 	return SondarReceptorTentativa(ctx, dirEstado, instanciaID, "")
 }
 
-// SondarReceptorTentativa é SondarReceptor com verificação opcional de coerência de
-// orq.tentativa_id quando o receptor a conhece (B3 R5).
+// SondarReceptorTentativa é SondarReceptor com verificação de coerência de
+// orq.tentativa_id e prova versionada (B3 R5 / US #180 P2).
 func SondarReceptorTentativa(ctx context.Context, dirEstado, instanciaID, tentativaID string) error {
+	_, err := SondarReceptorProva(ctx, dirEstado, instanciaID, tentativaID)
+	return err
+}
+
+// SondarReceptorProva executa sonda viva no socket exclusivo do receptor e devolve a prova
+// versionada emitida pelo próprio processo receptor (US #180 P2).
+func SondarReceptorProva(ctx context.Context, dirEstado, instanciaID, tentativaID string) (ProvaReceptor, error) {
 	inst := strings.TrimSpace(instanciaID)
 	if inst == "" || strings.TrimSpace(dirEstado) == "" {
-		return fmt.Errorf("%w: instância ou diretório de estado ausente na sonda", ErrSemReceptor)
+		return ProvaReceptor{}, fmt.Errorf("%w: instância ou diretório de estado ausente na sonda", ErrSemReceptor)
 	}
 	sock := CaminhoSocketReceptor(dirEstado, inst)
 	dctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
@@ -542,47 +751,74 @@ func SondarReceptorTentativa(ctx context.Context, dirEstado, instanciaID, tentat
 	var d net.Dialer
 	conn, err := d.DialContext(dctx, "unix", sock)
 	if err != nil {
-		return fmt.Errorf("%w: sonda do receptor %s: %v", ErrSemReceptor, inst, err)
+		return ProvaReceptor{}, fmt.Errorf("%w: sonda do receptor indisponível", ErrSemReceptor)
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+	tent := strings.TrimSpace(tentativaID)
 	req := RequisicaoReceptor{
 		Acao:                "consultar",
 		InstanciaReceptorID: inst,
 		ChaveOperacao:       "sonda",
 		ChavesItens:         []string{"sonda"},
 		TipoOperacao:        "sonda",
-		TentativaID:         strings.TrimSpace(tentativaID),
+		TentativaID:         tent,
 	}
 	if err := escreverJSONLinha(conn, req); err != nil {
-		return fmt.Errorf("%w: sonda de %s falhou ao escrever: %v", ErrSemReceptor, inst, err)
+		return ProvaReceptor{}, fmt.Errorf("%w: sonda de %s falhou ao escrever: %v", ErrSemReceptor, inst, err)
 	}
 	sc := bufio.NewScanner(conn)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	if !sc.Scan() {
-		return fmt.Errorf("%w: sonda de %s sem resposta do receptor", ErrSemReceptor, inst)
+		return ProvaReceptor{}, fmt.Errorf("%w: sonda de %s sem resposta do receptor", ErrSemReceptor, inst)
 	}
 	var resp RespostaReceptor
 	if err := json.Unmarshal(sc.Bytes(), &resp); err != nil {
-		return fmt.Errorf("%w: sonda de %s com resposta inválida: %v", ErrSemReceptor, inst, err)
+		return ProvaReceptor{}, fmt.Errorf("%w: sonda de %s com resposta inválida: %v", ErrSemReceptor, inst, err)
 	}
 	if resp.Estado != "ok" {
-		return fmt.Errorf("%w: sonda de %s recusada pelo receptor: estado=%q motivo=%q", ErrSemReceptor, inst, resp.Estado, resp.Motivo)
+		return ProvaReceptor{}, fmt.Errorf("%w: sonda de %s recusada pelo receptor: estado=%q motivo=%q", ErrSemReceptor, inst, resp.Estado, resp.Motivo)
 	}
-	return nil
+	if tent != "" {
+		if resp.VersaoProva < VersaoProvaReceptor {
+			return ProvaReceptor{}, fmt.Errorf("%w: receptor %s sem prova versionada compatível (versao=%d < %d)", ErrInstanciaDiverge, inst, resp.VersaoProva, VersaoProvaReceptor)
+		}
+		if resp.Papel != PapelReceptorWorker || strings.TrimSpace(resp.TentativaID) != tent || strings.TrimSpace(resp.IdInicializacao) == "" {
+			return ProvaReceptor{}, fmt.Errorf("%w: prova do receptor %s incompatível (papel=%q tentativa=%q)", ErrInstanciaDiverge, inst, resp.Papel, resp.TentativaID)
+		}
+	}
+	return ProvaReceptor{
+		VersaoProva:       resp.VersaoProva,
+		Papel:             resp.Papel,
+		TentativaID:       strings.TrimSpace(resp.TentativaID),
+		IdInicializacao:   strings.TrimSpace(resp.IdInicializacao),
+		CoreID:            strings.TrimSpace(resp.CoreID),
+		EnderecoHC:        strings.TrimSpace(resp.EnderecoHC),
+		TerminalPID:       resp.TerminalPID,
+		TerminalCreatedMs: resp.TerminalCreatedMs,
+	}, nil
 }
 
 // ConsultarRecibosReceptor consulta os recibos persistidos no receptor dedicado por item/versão
 // sem executar nenhum efeito no agente final (S12: reconciliação após queda).
 func ConsultarRecibosReceptor(ctx context.Context, socketPath, instanciaID string, vinculoID int64, chaves []string) (map[string]EstadoRecibo, error) {
+	return ConsultarRecibosReceptorTentativa(ctx, socketPath, instanciaID, vinculoID, "", chaves)
+}
+
+// ConsultarRecibosReceptorTentativa consulta recibos de um receptor de worker informando sua tentativa_id.
+func ConsultarRecibosReceptorTentativa(ctx context.Context, socketPath, instanciaID string, vinculoID int64, tentativaID string, chaves []string) (map[string]EstadoRecibo, error) {
 	resp, err := EnviarParaReceptor(ctx, socketPath, RequisicaoReceptor{
 		Acao:                "consultar",
 		InstanciaReceptorID: instanciaID,
 		VinculoInstanciaID:  vinculoID,
+		TentativaID:         strings.TrimSpace(tentativaID),
 		ChavesItens:         chaves,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if resp.Estado != "ok" {
+		return nil, fmt.Errorf("%w: consulta de recibos recusada: %s", ErrInstanciaDiverge, resp.Motivo)
 	}
 	return resp.Recibos, nil
 }

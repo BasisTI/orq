@@ -31,7 +31,7 @@ func TestR3_B4_SinkProcessoExigeAckExatoEIncertoSemAck(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sinkA.Fechar()
-	rcpA := &runtime.Receptor{InstanciaID: instA, DirEstado: dir, Sink: sinkA}
+	rcpA := &runtime.Receptor{InstanciaID: instA, TentativaID: "tent-r3-a", CoreID: "c-r3", EnderecoHC: "t1", TerminalPID: 11, TerminalCreatedMs: 1701, DirEstado: dir, Sink: sinkA}
 	if err := rcpA.Iniciar(); err != nil {
 		t.Fatal(err)
 	}
@@ -39,6 +39,12 @@ func TestR3_B4_SinkProcessoExigeAckExatoEIncertoSemAck(t *testing.T) {
 
 	respA, _ := runtime.EnviarParaReceptor(ctx, rcpA.SocketPath, runtime.RequisicaoReceptor{
 		InstanciaReceptorID: instA,
+		IdInicializacao:     sondarInitIDTeste(t, ctx, dir, instA, "tent-r3-a"),
+		TentativaID:         "tent-r3-a",
+		CoreID:              "c-r3",
+		PaneID:              "t1",
+		TerminalPID:         11,
+		TerminalCreatedMs:   1701,
 		ChaveOperacao:       "nunca-lido",
 		TipoOperacao:        "despacho",
 		Texto:               "nao-sera-lido",
@@ -60,7 +66,7 @@ func TestR3_B4_SinkProcessoExigeAckExatoEIncertoSemAck(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sinkB.Fechar()
-	rcpB := &runtime.Receptor{InstanciaID: instB, DirEstado: dir, Sink: sinkB}
+	rcpB := &runtime.Receptor{InstanciaID: instB, TentativaID: "tent-r3-b", CoreID: "c-r3", EnderecoHC: "t2", TerminalPID: 12, TerminalCreatedMs: 1702, DirEstado: dir, Sink: sinkB}
 	if err := rcpB.Iniciar(); err != nil {
 		t.Fatal(err)
 	}
@@ -68,6 +74,12 @@ func TestR3_B4_SinkProcessoExigeAckExatoEIncertoSemAck(t *testing.T) {
 
 	respB, _ := runtime.EnviarParaReceptor(ctx, rcpB.SocketPath, runtime.RequisicaoReceptor{
 		InstanciaReceptorID: instB,
+		IdInicializacao:     sondarInitIDTeste(t, ctx, dir, instB, "tent-r3-b"),
+		TentativaID:         "tent-r3-b",
+		CoreID:              "c-r3",
+		PaneID:              "t2",
+		TerminalPID:         12,
+		TerminalCreatedMs:   1702,
 		ChaveOperacao:       "op-1",
 		TipoOperacao:        "despacho",
 		Texto:               "instrucao-b",
@@ -90,7 +102,7 @@ func TestR3_B4_SinkProcessoExigeAckExatoEIncertoSemAck(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sinkC.Fechar()
-	rcpC := &runtime.Receptor{InstanciaID: instC, DirEstado: dir, Sink: sinkC}
+	rcpC := &runtime.Receptor{InstanciaID: instC, TentativaID: "tent-r3-c", CoreID: "c-r3", EnderecoHC: "t3", TerminalPID: 13, TerminalCreatedMs: 1703, DirEstado: dir, Sink: sinkC}
 	if err := rcpC.Iniciar(); err != nil {
 		t.Fatal(err)
 	}
@@ -98,6 +110,12 @@ func TestR3_B4_SinkProcessoExigeAckExatoEIncertoSemAck(t *testing.T) {
 
 	respC, err := runtime.EnviarParaReceptor(ctx, rcpC.SocketPath, runtime.RequisicaoReceptor{
 		InstanciaReceptorID: instC,
+		IdInicializacao:     sondarInitIDTeste(t, ctx, dir, instC, "tent-r3-c"),
+		TentativaID:         "tent-r3-c",
+		CoreID:              "c-r3",
+		PaneID:              "t3",
+		TerminalPID:         13,
+		TerminalCreatedMs:   1703,
 		ChaveOperacao:       "op-1",
 		TipoOperacao:        "despacho",
 		Texto:               "instrucao-c",
