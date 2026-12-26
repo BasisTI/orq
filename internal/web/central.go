@@ -208,10 +208,7 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 	q := queryHistorico(central.FiltroHistorico{})
 	if params.Get("origem") == "ondas" && validarHistorico(filtro) == "" {
 		q = queryHistorico(filtro)
-		voltar = "/ondas"
-		if len(q) > 0 {
-			voltar += "?" + q.Encode()
-		}
+		voltar = urlHistorico(filtro)
 		q.Set("origem", "ondas")
 	}
 	pagina, _ := strconv.Atoi(r.FormValue("pagina"))
@@ -252,7 +249,7 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 		Anterior, Proxima, Voltar string
 		US                        []USVista
 		Historico                 central.HistoricoUS
-	}{s.comAbas(r, base{Titulo: "Onda " + strconv.FormatInt(id, 10), Usuario: usuarioDe(r), Recarregar: true, Larga: true}, ""), *alvo, coord, evs, total, pagina, paginas, "", "", voltar, acompanhamentoUS.US, hist}
+	}{s.comAbas(r, base{Titulo: "Onda " + strconv.FormatInt(id, 10), Usuario: usuarioDe(r), Recarregar: !alvo.Encerrada, Larga: true}, ""), *alvo, coord, evs, total, pagina, paginas, "", "", voltar, acompanhamentoUS.US, hist}
 	if pagina > 1 {
 		q.Set("pagina", strconv.Itoa(pagina-1))
 		d.Anterior = base0 + "?" + q.Encode()

@@ -151,9 +151,20 @@ func TestHistoricoMarcos(t *testing.T) {
 	medir := func() TemposUS { return temposDaPassagem(p, inicio.Add(time.Hour), true, es) }
 	r := medir()
 	for i, m := range []MedidaUS{r.Decorrido, r.Execucao, r.Planejamento, r.Revisao, r.Espera} {
-		if m.Duracao == nil || *m.Duracao != time.Duration([]int{24, 15, 4, 7, 5}[i])*time.Minute {
+		if m.Lacunas != 0 || m.Duracao == nil || *m.Duracao != time.Duration([]int{24, 15, 4, 7, 5}[i])*time.Minute {
 			t.Fatalf("medida %d: %+v", i, m)
 		}
+	}
+	// Uma abertura de fila órfã torna o subtotal parcial. Despachos
+	// sem elegível não alteram os dois pares medidos.
+	add(16, 9, "elegivel", "implementacao")
+	if m := medir().Espera; m.Pares != 2 || m.Lacunas != 1 || m.Duracao == nil || *m.Duracao != 5*time.Minute {
+		t.Errorf("lacuna real: %+v", m)
+	}
+	es = nil
+	add(1, 1, "elegivel", "planejamento")
+	if m := medir().Espera; m.Lacunas != 1 || m.Duracao != nil {
+		t.Errorf("fila aberta: %+v", m)
 	}
 	es = nil
 	add(2, 1, "despacho", "implementacao")
@@ -227,9 +238,79 @@ func TestHistoricoTelemetriaPersistida(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if m := h.Tempos[u.Chave()].Espera; m != (MedidaUS{}) {
+			t.Errorf("despacho sem elegível na onda %d: %+v", id, m)
+		}
+		if id == e.oBia.ID {
+			d := h.Tempos[u.Chave()]
+			if h.Parcial || d.Situacao != "em andamento" || d.Decorrido.Duracao == nil || *d.Decorrido.Duracao != 7*time.Minute {
+				t.Errorf("US movida na onda ativa: %+v parcial=%t", d, h.Parcial)
+			}
+		}
 		m := h.Tempos[u.Chave()].Execucao
 		if m.Duracao == nil || *m.Duracao != time.Duration(minutos)*time.Minute || m.Lacunas != 0 {
 			t.Fatalf("onda %d: %+v", id, m)
 		}
+	}
+}
+
+func TestHistoricoLegadoIncompleto(t *testing.T) {
+	e := montarElenco(t)
+	id := e.oAna.ID
+	u := us(t, "alfa/1")
+	motivo := "espera comprovada"
+	if _, _, err := e.s.DefinirEspera(e.ana, &e.coAna, u, &motivo); err != nil {
+		t.Fatal(err)
+	}
+	for _, tipo := range []string{"bloqueio", "retomada"} {
+		if _, err := e.s.RegistrarTelemetria(e.ana, &e.coAna, u, NovoEventoTelemetria{Tipo: tipo, Chave: tipo}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.s.db.Exec(`INSERT INTO evento(onda_id,ts,tipo,detalhe) VALUES ($1,$2,'us.status','{}')`, id, e.s.agora()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.EncerrarOnda(e.ana, e.coAna.Nome, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.Exec("UPDATE onda SET encerrada_em='invalida' WHERE id=$1", id); err != nil {
+		t.Fatal(err)
+	}
+	for _, comMarco := range []bool{true, false} {
+		if !comMarco {
+			if _, err := e.s.db.Exec("DELETE FROM evento WHERE onda_id=$1 AND tipo='onda.encerrar'", id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h, err := e.s.HistoricoDaOnda(e.ana, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := h.Tempos[u.Chave()]
+		if !h.Parcial || len(h.US) != 1 || h.US[0].EsperaMotivo == nil || *h.US[0].EsperaMotivo != motivo || d.Espera.Pares != 1 || (d.Decorrido.Duracao != nil) != comMarco {
+			t.Fatalf("marco=%t, histórico=%+v", comMarco, h)
+		}
+	}
+}
+
+func TestHistoricoDoneHerdado(t *testing.T) {
+	e := montarElenco(t)
+	u := us(t, "alfa/1")
+	if _, _, err := e.s.AtualizarStatus(e.ana, &e.coAna, u, MudancaStatus{Status: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.EncerrarOnda(e.ana, e.coAna.Nome, e.oAna.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.AdicionarUS(e.bia, &e.coBia, e.oBia.ID, NovaAdicao{US: []refs.US{u}}); err != nil {
+		t.Fatal(err)
+	}
+	h, err := e.s.HistoricoDaOnda(e.bia, e.oBia.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := h.Tempos[u.Chave()].Decorrido
+	if m.Duracao != nil || m.Lacunas != 1 {
+		t.Fatalf("done herdado não é término: %+v", m)
 	}
 }

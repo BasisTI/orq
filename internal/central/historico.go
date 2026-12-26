@@ -343,7 +343,18 @@ func (s *Store) HistoricoDaOnda(ctx context.Context, id int64) (HistoricoUS, err
 		}
 		limite := s.Now()
 		if encerrada != nil {
-			limite, _ = time.Parse(time.RFC3339, *encerrada)
+			var err error
+			limite, err = time.Parse(time.RFC3339, *encerrada)
+			if err != nil {
+				// Sem nenhum teto comprovado, preservar os pares da própria
+				// onda, sem estimar o término pelo relógio da consulta.
+				h.Parcial = true
+				var marco string
+				if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT ts FROM evento WHERE onda_id=? AND tipo='onda.encerrar' ORDER BY id LIMIT 1),'')`, id).Scan(&marco); err != nil {
+					return err
+				}
+				limite, _ = time.Parse(time.RFC3339, marco)
+			}
 		}
 		cs, err := composicoes(ctx, tx, id)
 		if err != nil {
@@ -354,7 +365,7 @@ func (s *Store) HistoricoDaOnda(ctx context.Context, id int64) (HistoricoUS, err
 			h.Parcial = true
 			return nil
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT ts,projeto,ref,tipo,detalhe FROM evento WHERE onda_id=? AND
+		rows, err := tx.QueryContext(ctx, `SELECT ts,projeto,ref,tipo,detalhe FROM evento WHERE onda_id=? AND projeto IS NOT NULL AND ref IS NOT NULL AND
  tipo IN ('us.status','us.espera','spec.registrar','pend.add','pend.responder','pend.resolver','mr.add','mr.rm','mr.estado','mr.precondicao')
  AND id < COALESCE((SELECT min(id) FROM evento WHERE onda_id=? AND tipo='onda.encerrar'),9223372036854775807)
  ORDER BY id`, id, id)
@@ -370,7 +381,7 @@ func (s *Store) HistoricoDaOnda(ctx context.Context, id int64) (HistoricoUS, err
 			}
 			if p := c.itens[u.Chave()]; p != nil {
 				t, err := time.Parse(time.RFC3339, ts)
-				if err != nil || t.Before(p.entrada) || t.After(limite) {
+				if err != nil || t.Before(p.entrada) || (!limite.IsZero() && t.After(limite)) {
 					c.parcial = true
 					continue
 				}
@@ -398,7 +409,29 @@ func (s *Store) HistoricoDaOnda(ctx context.Context, id int64) (HistoricoUS, err
 			return err
 		}
 		h.OrdemIncerta = c.incerta
-		h.Parcial = c.parcial || c.incerta
+		h.Parcial = h.Parcial || c.parcial || c.incerta
+		// Uma US movida sem troca de limite pode não ter us.status.
+		// Consultar o estado vigente em lote só na onda ainda aberta.
+		if encerrada == nil && slices.ContainsFunc(c.ordem, func(k string) bool { return c.itens[k].Status == "" }) {
+			rows, err := tx.QueryContext(ctx, "SELECT projeto,ref,status FROM us WHERE onda_id=?", id)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var u refs.US
+				var status string
+				if err := rows.Scan(&u.Projeto, &u.Ref, &status); err != nil {
+					return err
+				}
+				if p := c.itens[u.Chave()]; p != nil && p.Status == "" && status != "done" {
+					p.Status = status
+				}
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+		}
 		for _, k := range c.ordem {
 			p := c.itens[k]
 			p.OndaID = id

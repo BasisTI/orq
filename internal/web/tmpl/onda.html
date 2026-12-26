@@ -6,7 +6,7 @@
 <h2 class="t-grupo">US da onda</h2>
 {{if .Onda.Encerrada}}<p class="nota">Histórico parcial reconstruído pelo Diário. Títulos, agente, Taiga, especificações e pendências podem não ter registro histórico.</p>{{end}}
 {{if .Historico.OrdemIncerta}}<p class="nota">Ordem incerta por falta de registros da composição.</p>{{else if .Historico.Parcial}}<p class="nota">Há registros incompletos nesta onda.</p>{{end}}
-<details class="nota"><summary>Como calculamos os tempos</summary>
+<details class="nota calculo-tempos"><summary>{{template "chev"}}Como calculamos os tempos</summary>
 <p>O total vai da entrada na onda à conclusão final da US, ao encerramento se interrompida ou à consulta se em andamento. A espera bruta reúne fila (elegível até despacho) e bloqueio até retomada. Execução e planejamento vão do despacho ao relatório, por papel. Revisão vai do início ao fim da revisão.</p>
 <p>Em todas as rodadas, intervalos sobrepostos contam uma vez por categoria. As categorias podem coincidir. Sem dados indica ausência de marcos. Intervalos incompletos, inválidos ou ambíguos ficam fora do subtotal parcial. Zero indica marcos simultâneos.</p></details>
 <div class="us-lista">{{range .US}}{{template "c-us" .}}{{else}}<p>Sem US comprovadas.</p>{{end}}</div>

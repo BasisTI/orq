@@ -42,11 +42,14 @@ func TestHistoricoDaCentral(t *testing.T) {
 	c.ok(err)
 	c.ok2(c.st.AbrirPendencia(c.ctx, &co, u, "duvida", "Pergunta anterior wA:p9", ""))
 	c.ok2(c.st.EncerrarOnda(c.ctx, co.Nome, o.ID))
-	c.coord("beta", "wB:p1", "proj", 7, "")
+	_, beta := c.coord("beta", "wB:p1", "proj", 7, "")
 	c.taiga(u, "Não exibir", "Done")
 	_, html = c.get(href)
 	contem(t, html, "Histórico parcial", "TG-7", "interrompida", "orq#123", "Diário", "Pergunta anterior [pane]")
-	naoContem(t, html, "Não exibir", "Título ativo")
+	naoContem(t, html, "Não exibir", "Título ativo", "espera você", "pendências esperando você", `http-equiv="refresh"`)
+	_, html = c.get(fmt.Sprintf("/onda/%d", beta.ID))
+	contem(t, html, "em andamento", `http-equiv="refresh"`)
+	naoContem(t, html, "Há registros incompletos", "incompleto, sem intervalo medido")
 	_, html = c.get("/ondas?projeto=proj")
 	contem(t, html, "Onda de alfa", "Onda de beta", "encerrada")
 }
@@ -81,4 +84,37 @@ func TestHistoricoPermissoes(t *testing.T) {
 	if code, _ := c.get("/onda/999999?origem=ondas"); code != 404 {
 		t.Fatal(code)
 	}
+}
+
+func TestHistoricoSinaisAtivos(t *testing.T) {
+	us := []central.US{{Chave: "a/1", Projeto: "a", Ref: 1, Spec: &central.SpecUS{Estado: "registrada"}, Pendencias: []central.Pendencia{{Estado: central.EstadoAberta, US: "a/1", Numero: 1}}}}
+	o := central.Onda{Maquina: &central.Maquina{Online: false}, US: us}
+	for _, encerrada := range []bool{false, true} {
+		if encerrada {
+			o.EncerradaEm = new("2026-12-25T04:00:00Z")
+		}
+		u := acompanhamento(o, central.HistoricoUS{US: us}, nil, time.Now()).US[0]
+		if !u.Spec.Tem || len(u.Pendencias) != 1 || u.Spec.Vencida == encerrada || (u.Esperam > 0) == encerrada {
+			t.Fatalf("encerrada=%t vencida=%t esperam=%d", encerrada, u.Spec.Vencida, u.Esperam)
+		}
+	}
+}
+
+func TestHistoricoNavegacao(t *testing.T) {
+	c := vazia(t, false)
+	co, _ := c.coord("alfa", "wA:p1", "proj", 1, "")
+	for i := 2; i <= 26; i++ {
+		c.ok2(c.st.CriarOnda(daAna(t, c.ctx, c.st), co, central.NovaOnda{Titulo: fmt.Sprintf("Onda %d", i), US: []refs.US{{Projeto: "proj", Ref: i}}}))
+	}
+	_, html := c.get("/ondas?projeto=PROJ")
+	contem(t, html, `class="abas"`, `href="/maquinas"`, `href="#i-voltar"`, `value="proj"`, "origem=ondas&amp;projeto=proj", "pagina_lista=2&amp;projeto=proj")
+	naoContem(t, html, "PROJ", "← Central")
+	_, html = c.get("/ondas?pagina_lista=2")
+	contem(t, html, `href="/ondas">mais recentes`)
+	naoContem(t, html, `href="/ondas?"`)
+	code, html := c.get("/ondas?inicio=2026-12-25&fim=2026-12-24")
+	if code != 400 {
+		t.Fatal(code)
+	}
+	contem(t, html, `class="erro" role="alert"`, `<option value="proj">`, `class="abas"`)
 }

@@ -811,3 +811,14 @@ details[open] > summary .chev { rotate: 90deg; }
   .filtros-ondas label:first-child { grid-column: 1 / -1; }
   .filtros-ondas input { width: 100%; }
 }
+
+.calculo-tempos > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  min-height: 2.75rem;
+  color: var(--color-primary);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}

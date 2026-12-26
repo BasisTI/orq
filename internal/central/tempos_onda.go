@@ -133,7 +133,7 @@ func temposDaPassagem(p *passagem, limite time.Time, encerrada bool, evs []Event
 			r.Situacao = "em andamento"
 		}
 	}
-	if !p.entrada.IsZero() && !fim.Before(p.entrada) && !fim.After(limite) {
+	if !p.entrada.IsZero() && !fim.Before(p.entrada) && (limite.IsZero() || !fim.After(limite)) {
 		d := fim.Sub(p.entrada)
 		r.Decorrido = MedidaUS{Duracao: &d, Pares: 1}
 	} else {
@@ -147,7 +147,7 @@ func temposDaPassagem(p *passagem, limite time.Time, encerrada bool, evs []Event
 		}
 		vistos[e.ID] = true
 		t, ok := instanteEvento(e)
-		if !ok || p.entrada.IsZero() || t.Before(p.entrada) || t.After(limite) {
+		if !ok || p.entrada.IsZero() || t.Before(p.entrada) || (!limite.IsZero() && t.After(limite)) {
 			t = time.Time{}
 		}
 		ms = append(ms, marcoUS{e, t})
@@ -159,7 +159,13 @@ func temposDaPassagem(p *passagem, limite time.Time, encerrada bool, evs []Event
 		return cmp.Compare(a.ID, b.ID)
 	})
 	var espera, exec, plan, rev acumuladorUS
-	parearMarcos(ms, "elegivel", "despacho", espera.registrar)
+	// A fila é opcional. O despacho também abre trabalho e só é
+	// evidência de espera quando fecha um elegível compatível.
+	parearMarcos(ms, "elegivel", "despacho", func(m marcoUS, iv *intervalo) {
+		if m.Tipo == "elegivel" {
+			espera.registrar(m, iv)
+		}
+	})
 	parearMarcos(ms, "bloqueio", "retomada", espera.registrar)
 	parearMarcos(ms, "revisao_inicio", "revisao_fim", rev.registrar)
 	parearMarcos(ms, "despacho", "relatorio_disponivel", func(m marcoUS, iv *intervalo) {

@@ -18,6 +18,8 @@ for (const viewport of [{width:1440,height:900},{width:390,height:844}]) {
     if (capturas) await p.screenshot({path:join(capturas,nome+'-'+viewport.width+'.png'),fullPage:true});
   };
   await p.goto(process.argv[2]);
+  // #157: após integração, verificar aqui o indicador comum durante a
+  // espera do GET e sua remoção após sucesso, erro e volta pelo navegador.
   await p.route('**/onda*', async route => {
     await new Promise(resolve => setTimeout(resolve,200));
     await route.continue();
@@ -31,6 +33,20 @@ for (const viewport of [{width:1440,height:900},{width:390,height:844}]) {
     await p.getByText('Onda de '+nome,{exact:false}).first().click();
     await p.locator('.us-sum').first().click();
     await p.getByText('Total decorrido',{exact:true}).waitFor();
+    const ativa = nome === 'beta';
+    if (await p.locator('meta[http-equiv="refresh"]').count() !== Number(ativa))
+      problemas.push('Refresh incorreto em '+nome);
+    if (ativa && !(await p.locator('.tempos-us').innerText()).includes('em andamento'))
+      problemas.push('US movida sem permanência em andamento');
+    const legenda = p.locator('.calculo-tempos > summary');
+    if (!await legenda.evaluate(el => el.getBoundingClientRect().height >= 44 &&
+      getComputedStyle(el).cursor === 'pointer' && !!el.querySelector('.chev')))
+      problemas.push('Legenda sem indicação ou alvo de 44 px');
+    await legenda.focus();
+    await p.keyboard.press('Enter');
+    await p.locator('.calculo-tempos[open]').waitFor();
+    await legenda.click();
+    await p.locator('.calculo-tempos:not([open])').waitFor();
     await verificar(nome);
     await p.getByRole('link',{name:'Histórico de ondas'}).click();
     if (await p.locator('input[name=projeto]').inputValue()!=='projeto') problemas.push('Filtro perdido');

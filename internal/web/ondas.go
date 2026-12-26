@@ -13,7 +13,11 @@ import (
 
 func filtroHistorico(q url.Values) central.FiltroHistorico {
 	p, _ := strconv.Atoi(q.Get("pagina_lista"))
-	return central.FiltroHistorico{Projeto: q.Get("projeto"), Inicio: q.Get("inicio"), Fim: q.Get("fim"), Pagina: max(p, 1)}
+	projeto := q.Get("projeto")
+	if normalizado, err := refs.ValidarProjeto(projeto); err == nil {
+		projeto = normalizado
+	}
+	return central.FiltroHistorico{Projeto: projeto, Inicio: q.Get("inicio"), Fim: q.Get("fim"), Pagina: max(p, 1)}
 }
 
 func validarHistorico(f central.FiltroHistorico) string {
@@ -52,6 +56,10 @@ func queryHistorico(f central.FiltroHistorico) url.Values {
 	return q
 }
 
+func urlHistorico(f central.FiltroHistorico) string {
+	return (&url.URL{Path: "/ondas", RawQuery: queryHistorico(f).Encode()}).String()
+}
+
 type paginaOndas struct {
 	base
 	central.HistoricoOndas
@@ -67,28 +75,31 @@ func (d paginaOndas) Detalhe(id int64) string {
 
 func (s *Servidor) ondas(w http.ResponseWriter, r *http.Request) {
 	f := filtroHistorico(r.URL.Query())
-	d := paginaOndas{base: base{Titulo: "Histórico de ondas", Usuario: usuarioDe(r), Larga: true}, Filtro: f}
-	if d.Erro = validarHistorico(f); d.Erro != "" {
-		s.pagina(w, 400, "ondas", d)
-		return
-	}
-	if f.Projeto != "" {
-		f.Projeto, _ = refs.ValidarProjeto(f.Projeto)
+	d := paginaOndas{base: s.comAbas(r, base{Titulo: "Histórico de ondas", Usuario: usuarioDe(r), Larga: true}, ""), Filtro: f}
+	d.Erro = validarHistorico(f)
+	if d.Erro != "" {
+		// Preservar as opções autorizadas e os valores digitados no erro.
+		f = central.FiltroHistorico{}
 	}
 	h, err := s.fonte().ListarHistoricoOndas(r.Context(), f)
 	if err != nil {
 		s.falha(w, r, err, "/")
 		return
 	}
+	if d.Erro != "" {
+		d.Projetos = h.Projetos
+		s.pagina(w, http.StatusBadRequest, "ondas", d)
+		return
+	}
 	d.HistoricoOndas = h
 	d.Filtro.Pagina = h.Pagina
 	if h.Pagina > 1 {
 		f.Pagina = h.Pagina - 1
-		d.Anterior = "/ondas?" + queryHistorico(f).Encode()
+		d.Anterior = urlHistorico(f)
 	}
 	if h.Pagina < h.Paginas {
 		f.Pagina = h.Pagina + 1
-		d.Proxima = "/ondas?" + queryHistorico(f).Encode()
+		d.Proxima = urlHistorico(f)
 	}
 	s.pagina(w, 200, "ondas", d)
 }
@@ -134,6 +145,8 @@ func acompanhamento(o central.Onda, h central.HistoricoUS, tons map[string]int, 
 		if o.EncerradaEm != nil {
 			uv := &v.US[i]
 			uv.Historica = true
+			uv.Esperam = 0
+			uv.Spec.Vencida = false
 			uv.Agente = AgenteVista{Texto: "agente sem registro", Cls: "apagado"}
 			uv.Espera = mascarar(uv.Espera).(string)
 			for j := range uv.Pendencias {

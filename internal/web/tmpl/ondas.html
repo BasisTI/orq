@@ -1,5 +1,5 @@
 {{define "ondas"}}{{template "topo" .}}
-<p class="voltar"><a href="/">← Central</a></p>
+<p class="voltar"><a href="/"><svg class="ic" aria-hidden="true"><use href="#i-voltar"/></svg>Central</a></p>
 <h1 class="t-pagina">Histórico de ondas</h1>
 <p class="ordem-nota">Da mais recente para a mais antiga. Datas de criação no horário de São Paulo, incluindo os dois dias.</p>
 <form class="filtros-ondas" action="/ondas" method="get">
@@ -9,7 +9,7 @@
 <label>Fim<input class="input" type="date" name="fim" value="{{.Filtro.Fim}}"></label>
 <button class="btn btn-primary">Filtrar</button><a class="btn" href="/ondas">Limpar</a>
 </form>
-{{if .Erro}}<p role="alert">{{.Erro}}</p>{{else}}
+{{if .Erro}}<p class="erro" role="alert">{{.Erro}}</p>{{else}}
 {{if .DatasInvalidas}}<p class="nota">Há ondas sem data válida. Elas ficam fora do filtro por período.</p>{{end}}
 {{if .Ondas}}<ol class="lista-ondas">
 {{range .Ondas}}<li><a href="{{$.Detalhe .ID}}">
