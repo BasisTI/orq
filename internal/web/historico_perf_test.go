@@ -1,15 +1,21 @@
 package web
 
 import (
-	"bytes"
+	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -104,7 +110,6 @@ func TestHistoricoNaoChamaSnapshotEValidaPaginasAbasEMaquinas(t *testing.T) {
 		c.ok(err)
 	}
 	c.st.Now = func() time.Time { return agora.Add(120 * time.Second) }
-	// Atualiza heartbeat para manter máquinas online após avançar o relógio.
 	_, err = c.st.PulsarMaquina(ctxAnaM)
 	c.ok(err)
 	_, err = c.st.PulsarMaquina(ctxBiaM)
@@ -203,7 +208,17 @@ func TestHistoricoNaoChamaSnapshotEValidaPaginasAbasEMaquinas(t *testing.T) {
 	contem(t, deg, "página 1 de 3", "bia hist 10", `<a href="/">Todos</a>`, `<a href="/pendencias" aria-current="page">Pendências</a>`)
 	naoContem(t, deg, `id="aba-n-todos"`)
 
-	// 7. Regressão estrutural: ZERO chamadas a Snapshot em todas as requisições de /historico.
+	// 7. Falha em PaginaHistoricoWeb devolve erro HTTP 500 sem expor detalhe interno.
+	espia.falharResumo = false
+	espia.falharHistorico = true
+	code, erroHTML := c.get("/historico")
+	if code != http.StatusInternalServerError {
+		t.Fatalf("GET /historico com erro de página = %d, quer 500", code)
+	}
+	naoContem(t, erroHTML, "erro simulado")
+	espia.falharHistorico = false
+
+	// 8. Regressão estrutural: ZERO chamadas a Snapshot em todas as requisições de /historico.
 	if espia.snapChamadas != 0 {
 		t.Errorf("Snapshot foi chamado %d vezes em /historico, quer 0", espia.snapChamadas)
 	}
@@ -212,10 +227,22 @@ func TestHistoricoNaoChamaSnapshotEValidaPaginasAbasEMaquinas(t *testing.T) {
 	}
 }
 
-// popularMassaHistorico cria um cenário isolado com volume equivalente ao observado em produção
-// (8 coordenadores, 24 ondas abertas, 120 US com MRs/cache/pendências e 400 pendências resolvidas)
-// e devolve o contexto autenticado da Ana (dev).
-func popularMassaHistorico(tb testing.TB, st *central.Store, baseCtx context.Context) context.Context {
+// perfilMassaHistorico define o volume sintético parametrizável para comparar consultas e tempos
+// em volumes distintos.
+type perfilMassaHistorico struct {
+	coords     int
+	ondasPorCo int
+	usPorOnda  int
+	resolvidas int
+}
+
+var (
+	massaPequena = perfilMassaHistorico{coords: 2, ondasPorCo: 2, usPorOnda: 3, resolvidas: 40}
+	massaPadrao  = perfilMassaHistorico{coords: 8, ondasPorCo: 3, usPorOnda: 5, resolvidas: 400}
+)
+
+// popularMassaHistoricoCom cria um cenário isolado parametrizado e devolve o contexto da Ana (dev).
+func popularMassaHistoricoCom(tb testing.TB, st *central.Store, baseCtx context.Context, p perfilMassaHistorico) context.Context {
 	tb.Helper()
 	ok := func(err error) {
 		tb.Helper()
@@ -243,10 +270,11 @@ func popularMassaHistorico(tb testing.TB, st *central.Store, baseCtx context.Con
 	projetos := []string{"orq", "ecm", "catalogo", "faturamento"}
 	panes := map[string]central.PaneHerdr{}
 	refSeq := 100
+	anaCoords := max((p.coords*5)/8, 1)
 
-	for ci := 0; ci < 8; ci++ {
+	for ci := 0; ci < p.coords; ci++ {
 		ctxDono := ctxAnaM
-		if ci >= 5 {
+		if ci >= anaCoords {
 			ctxDono = ctxBiaM
 		}
 		proj := projetos[ci%len(projetos)]
@@ -255,9 +283,9 @@ func popularMassaHistorico(tb testing.TB, st *central.Store, baseCtx context.Con
 		panes[paneCoord] = central.PaneHerdr{Status: "idle", WorkspaceID: "wA"}
 		co, err := st.RegistrarCoord(ctxDono, central.Registro{Nome: coNome, Pane: paneCoord, Projeto: proj})
 		ok(err)
-		for oi := 0; oi < 3; oi++ {
-			uss := make([]refs.US, 0, 5)
-			for ui := 0; ui < 5; ui++ {
+		for oi := 0; oi < p.ondasPorCo; oi++ {
+			uss := make([]refs.US, 0, p.usPorOnda)
+			for ui := 0; ui < p.usPorOnda; ui++ {
 				refSeq++
 				uss = append(uss, refs.US{Projeto: proj, Ref: refSeq})
 			}
@@ -287,7 +315,7 @@ func popularMassaHistorico(tb testing.TB, st *central.Store, baseCtx context.Con
 	ok(st.GravarCache(ctxAnaM, central.FonteHerdr, "", central.SessaoHerdr{Panes: panes, Workspaces: map[string]central.WorkspaceHerdr{}}, nil))
 
 	alvo := refs.US{Projeto: "orq", Ref: 101}
-	for i := 1; i <= 400; i++ {
+	for i := 1; i <= p.resolvidas; i++ {
 		st.Now = func() time.Time { return agora.Add(time.Duration(i) * time.Second) }
 		res, err := st.RegistrarPendencia(ctxAnaM, central.NovaPendencia{
 			US:      alvo,
@@ -303,7 +331,7 @@ func popularMassaHistorico(tb testing.TB, st *central.Store, baseCtx context.Con
 		_, err = st.ResolverPendencia(ctxAnaM, nil, refs.Pend{US: alvo, Numero: res.Pendencia.Numero}, "aprovado")
 		ok(err)
 	}
-	st.Now = func() time.Time { return agora.Add(500 * time.Second) }
+	st.Now = func() time.Time { return agora.Add(time.Duration(p.resolvidas+100) * time.Second) }
 	_, err = st.PulsarMaquina(ctxAnaM)
 	ok(err)
 	_, err = st.PulsarMaquina(ctxBiaM)
@@ -311,24 +339,255 @@ func popularMassaHistorico(tb testing.TB, st *central.Store, baseCtx context.Con
 	return ctxAna
 }
 
-func montarMassaHistorico(t *testing.T) (*cena, context.Context) {
-	t.Helper()
-	c := vazia(t, false)
-	ctxAna := popularMassaHistorico(t, c.st, c.ctx)
-	return c, ctxAna
+func popularMassaHistorico(tb testing.TB, st *central.Store, baseCtx context.Context) context.Context {
+	return popularMassaHistoricoCom(tb, st, baseCtx, massaPadrao)
+}
+
+// proxyContagemPG intercepta o protocolo wire v3 do PostgreSQL entre o Store e o pgteste para
+// contar exatamente todas as execuções SQL (SELECTs e comandos de controle como BEGIN/COMMIT),
+// no mesmo perímetro para os caminhos legado e otimizado, sem alterar código de produção.
+type proxyContagemPG struct {
+	ln       net.Listener
+	alvo     string
+	selects  atomic.Int64
+	controle atomic.Int64
+	total    atomic.Int64
+}
+
+func novoProxyContagemPG(tb testing.TB, pgURL string) (*proxyContagemPG, string) {
+	tb.Helper()
+	u, err := url.Parse(pgURL)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	p := &proxyContagemPG{ln: ln, alvo: u.Host}
+	go p.aceitar()
+	tb.Cleanup(func() { _ = ln.Close() })
+	uProxy := *u
+	uProxy.Host = ln.Addr().String()
+	return p, uProxy.String()
+}
+
+func (p *proxyContagemPG) reset() {
+	p.selects.Store(0)
+	p.controle.Store(0)
+	p.total.Store(0)
+}
+
+func (p *proxyContagemPG) leitura() (selects, controle, total int64) {
+	return p.selects.Load(), p.controle.Load(), p.total.Load()
+}
+
+func (p *proxyContagemPG) aceitar() {
+	for {
+		c, err := p.ln.Accept()
+		if err != nil {
+			return
+		}
+		go p.atender(c)
+	}
+}
+
+func (p *proxyContagemPG) registrarSQL(sqlTxt string) {
+	p.total.Add(1)
+	up := strings.ToUpper(strings.TrimSpace(sqlTxt))
+	if strings.HasPrefix(up, "SELECT") || strings.HasPrefix(up, "WITH") {
+		p.selects.Add(1)
+	} else {
+		p.controle.Add(1)
+	}
+}
+
+func (p *proxyContagemPG) atender(cli net.Conn) {
+	defer cli.Close()
+	srv, err := net.Dial("tcp", p.alvo)
+	if err != nil {
+		return
+	}
+	defer srv.Close()
+	go func() { _, _ = io.Copy(cli, srv) }()
+
+	br := bufio.NewReader(cli)
+	// StartupMessage (ou SSLRequest seguido de StartupMessage): [len:4][code:4][payload...]
+	for {
+		var hdr [8]byte
+		if _, err := io.ReadFull(br, hdr[:]); err != nil {
+			return
+		}
+		n := int(binary.BigEndian.Uint32(hdr[:4]))
+		code := binary.BigEndian.Uint32(hdr[4:8])
+		resto := make([]byte, max(n-8, 0))
+		if _, err := io.ReadFull(br, resto); err != nil {
+			return
+		}
+		if _, err := srv.Write(hdr[:]); err != nil {
+			return
+		}
+		if len(resto) > 0 {
+			if _, err := srv.Write(resto); err != nil {
+				return
+			}
+		}
+		// 80877103 = SSLRequest (cliente manda StartupMessage logo após resposta 'N' do servidor).
+		if code != 80877103 {
+			break
+		}
+	}
+
+	stmts := map[string]string{}
+	portais := map[string]string{}
+	for {
+		var hdr [5]byte
+		if _, err := io.ReadFull(br, hdr[:]); err != nil {
+			return
+		}
+		tipo := hdr[0]
+		n := int(binary.BigEndian.Uint32(hdr[1:5]))
+		payload := make([]byte, max(n-4, 0))
+		if _, err := io.ReadFull(br, payload); err != nil {
+			return
+		}
+		switch tipo {
+		case 'Q': // Simple Query
+			q := strings.TrimRight(string(payload), "\x00")
+			p.registrarSQL(q)
+		case 'P': // Parse: stmt\0query\0...
+			if i := strings.IndexByte(string(payload), 0); i >= 0 {
+				nome := string(payload[:i])
+				resto := payload[i+1:]
+				if j := strings.IndexByte(string(resto), 0); j >= 0 {
+					stmts[nome] = string(resto[:j])
+				}
+			}
+		case 'B': // Bind: portal\0stmt\0...
+			if i := strings.IndexByte(string(payload), 0); i >= 0 {
+				portal := string(payload[:i])
+				resto := payload[i+1:]
+				if j := strings.IndexByte(string(resto), 0); j >= 0 {
+					stmt := string(resto[:j])
+					portais[portal] = stmts[stmt]
+				}
+			}
+		case 'E': // Execute: portal\0maxrows:4
+			if i := strings.IndexByte(string(payload), 0); i >= 0 {
+				portal := string(payload[:i])
+				p.registrarSQL(portais[portal])
+			}
+		}
+		if _, err := srv.Write(hdr[:]); err != nil {
+			return
+		}
+		if len(payload) > 0 {
+			if _, err := srv.Write(payload); err != nil {
+				return
+			}
+		}
+	}
+}
+
+// fonteCronometrada mede o tempo exato de cada leitura dentro da própria requisição HTTP,
+// sem pré-executar nenhuma consulta fora do GET.
+type fonteCronometrada struct {
+	Fonte
+	mu      sync.Mutex
+	dContar time.Duration
+	dListar time.Duration
+	dSnap   time.Duration
+	dPagina time.Duration
+	dResumo time.Duration
+}
+
+func (f *fonteCronometrada) reset() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.dContar, f.dListar, f.dSnap, f.dPagina, f.dResumo = 0, 0, 0, 0, 0
+}
+
+func (f *fonteCronometrada) ler() (contar, listar, snap, pagina, resumo time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dContar, f.dListar, f.dSnap, f.dPagina, f.dResumo
+}
+
+func (f *fonteCronometrada) ContarPendencias(ctx context.Context, fl central.FiltroPendencias) (int, error) {
+	t0 := time.Now()
+	n, err := f.Fonte.ContarPendencias(ctx, fl)
+	f.mu.Lock()
+	f.dContar += time.Since(t0)
+	f.mu.Unlock()
+	return n, err
+}
+
+func (f *fonteCronometrada) ListarPendencias(ctx context.Context, fl central.FiltroPendencias) ([]central.Pendencia, error) {
+	t0 := time.Now()
+	ps, err := f.Fonte.ListarPendencias(ctx, fl)
+	f.mu.Lock()
+	f.dListar += time.Since(t0)
+	f.mu.Unlock()
+	return ps, err
+}
+
+func (f *fonteCronometrada) Snapshot(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error) {
+	t0 := time.Now()
+	s, err := f.Fonte.Snapshot(ctx, incluirEncerradas)
+	f.mu.Lock()
+	f.dSnap += time.Since(t0)
+	f.mu.Unlock()
+	return s, err
+}
+
+func (f *fonteCronometrada) PaginaHistoricoWeb(ctx context.Context, pagina, limite int) (central.PaginaHistoricoWeb, error) {
+	t0 := time.Now()
+	p, err := f.Fonte.PaginaHistoricoWeb(ctx, pagina, limite)
+	f.mu.Lock()
+	f.dPagina += time.Since(t0)
+	f.mu.Unlock()
+	return p, err
+}
+
+func (f *fonteCronometrada) ResumoCabecalhoWeb(ctx context.Context) (central.ResumoCabecalhoWeb, error) {
+	t0 := time.Now()
+	r, err := f.Fonte.ResumoCabecalhoWeb(ctx)
+	f.mu.Lock()
+	f.dResumo += time.Since(t0)
+	f.mu.Unlock()
+	return r, err
+}
+
+// rwCronometrado marca o instante do WriteHeader (início imediato do ExecuteTemplate em s.pagina)
+// para medir a renderização dentro da própria requisição HTTP.
+type rwCronometrado struct {
+	http.ResponseWriter
+	inicioRender time.Time
+}
+
+func (w *rwCronometrado) WriteHeader(code int) {
+	if w.inicioRender.IsZero() {
+		w.inicioRender = time.Now()
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *rwCronometrado) Write(b []byte) (int, error) {
+	if w.inicioRender.IsZero() {
+		w.inicioRender = time.Now()
+	}
+	return w.ResponseWriter.Write(b)
 }
 
 // historicoLegado reproduz exatamente o fluxo anterior (ContarPendencias + ListarPendencias + comAbas->Snapshot)
 // para medição controlada antes/depois no mesmo ambiente e massa.
-func (s *Servidor) historicoLegado(w http.ResponseWriter, r *http.Request) (dContar, dListar, dSnap, dRender time.Duration) {
+func (s *Servidor) historicoLegado(w http.ResponseWriter, r *http.Request) {
 	pagina, _ := strconv.Atoi(r.FormValue("pagina"))
 	if pagina < 1 {
 		pagina = 1
 	}
 	f := central.FiltroPendencias{Resolvidas: true}
-	t0 := time.Now()
 	total, err := s.fonte().ContarPendencias(r.Context(), f)
-	dContar = time.Since(t0)
 	if err != nil {
 		s.falha(w, r, err, "/")
 		return
@@ -336,9 +595,7 @@ func (s *Servidor) historicoLegado(w http.ResponseWriter, r *http.Request) (dCon
 	paginas := max((total+itensPorPagina-1)/itensPorPagina, 1)
 	pagina = min(pagina, paginas)
 	f.Limite, f.Deslocamento = itensPorPagina, (pagina-1)*itensPorPagina
-	t1 := time.Now()
 	ps, err := s.fonte().ListarPendencias(r.Context(), f)
-	dListar = time.Since(t1)
 	if err != nil {
 		s.falha(w, r, err, "/")
 		return
@@ -350,158 +607,285 @@ func (s *Servidor) historicoLegado(w http.ResponseWriter, r *http.Request) (dCon
 			itens[i].Quando = "resolvida " + s.quando(*p.ResolvidaEm)
 		}
 	}
-	t2 := time.Now()
-	b := s.comAbas(r, base{Titulo: "Histórico", Usuario: usuarioDe(r)}, abaTabPendencias)
-	dSnap = time.Since(t2)
 	d := struct {
 		base
 		Itens             []itemLista
 		Pagina, Paginas   int
 		Anterior, Proxima string
-	}{base: b, Itens: itens, Pagina: pagina, Paginas: paginas}
+	}{base: s.comAbas(r, base{Titulo: "Histórico", Usuario: usuarioDe(r)}, abaTabPendencias), Itens: itens, Pagina: pagina, Paginas: paginas}
 	if pagina > 1 {
 		d.Anterior = "/historico?pagina=" + strconv.Itoa(pagina-1)
 	}
 	if pagina < paginas {
 		d.Proxima = "/historico?pagina=" + strconv.Itoa(pagina+1)
 	}
-	t3 := time.Now()
 	s.pagina(w, http.StatusOK, "historico", d)
-	dRender = time.Since(t3)
-	return
+}
+
+type medicaoRequisicao struct {
+	dConsultas time.Duration
+	dRender    time.Duration
+	dServidor  time.Duration
+	dTTFB      time.Duration
+	dTransfer  time.Duration
+	dTotalHTTP time.Duration
+	sqlSelect  int64
+	sqlCtrl    int64
+	sqlTotal   int64
+	bytes      int
+	html       string
+}
+
+func executarGetMedido(t *testing.T, client *http.Client, urlAlvo, cookie string, proxy *proxyContagemPG, cron *fonteCronometrada, ultSrv, ultRen *time.Duration) medicaoRequisicao {
+	t.Helper()
+	proxy.reset()
+	cron.reset()
+	*ultSrv, *ultRen = 0, 0
+
+	var tIni, tPrimeiroByte time.Time
+	trace := &httptrace.ClientTrace{
+		GotFirstResponseByte: func() {
+			tPrimeiroByte = time.Now()
+		},
+	}
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace), "GET", urlAlvo, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cookie != "" {
+		req.Header.Set("Cookie", cookie)
+	}
+	tIni = time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	tFim := time.Now()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s = %d", urlAlvo, resp.StatusCode)
+	}
+	if tPrimeiroByte.IsZero() {
+		tPrimeiroByte = tFim
+	}
+	c, l, sn, pg, rs := cron.ler()
+	sel, ctrl, tot := proxy.leitura()
+	return medicaoRequisicao{
+		dConsultas: c + l + sn + pg + rs,
+		dRender:    *ultRen,
+		dServidor:  *ultSrv,
+		dTTFB:      tPrimeiroByte.Sub(tIni),
+		dTransfer:  tFim.Sub(tPrimeiroByte),
+		dTotalHTTP: tFim.Sub(tIni),
+		sqlSelect:  sel,
+		sqlCtrl:    ctrl,
+		sqlTotal:   tot,
+		bytes:      len(body),
+		html:       string(body),
+	}
+}
+
+func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
+
+func TestHistoricoContagemSQLVolumesDistintos(t *testing.T) {
+	if testing.Short() {
+		t.Skip("pulando teste de contagem SQL em volumes distintos com -short")
+	}
+	type resVol struct {
+		nome           string
+		legSelect      int64
+		legCtrl        int64
+		novoSelect     int64
+		novoCtrl       int64
+		novoSemItemSel int64
+	}
+	rodar := func(nome string, p perfilMassaHistorico) resVol {
+		dbURL := pgteste.Novo(t)
+		proxy, proxyURL := novoProxyContagemPG(t, dbURL)
+		st, err := central.Open(context.Background(), proxyURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		ctxAna := popularMassaHistoricoCom(t, st, context.Background(), p)
+
+		srv := &Servidor{St: st}
+		_ = srv.Handler()
+
+		// Medição do legado no mesmo perímetro SQL.
+		proxy.reset()
+		wLeg := httptest.NewRecorder()
+		srv.historicoLegado(wLeg, httptest.NewRequest("GET", "/historico", nil).WithContext(ctxAna))
+		if wLeg.Code != 200 {
+			t.Fatalf("legado = %d", wLeg.Code)
+		}
+		legSel, legCtrl, _ := proxy.leitura()
+
+		// Medição do novo no mesmo perímetro SQL.
+		proxy.reset()
+		wNovo := httptest.NewRecorder()
+		srv.historico(wNovo, httptest.NewRequest("GET", "/historico", nil).WithContext(ctxAna))
+		if wNovo.Code != 200 {
+			t.Fatalf("novo = %d", wNovo.Code)
+		}
+		novoSel, novoCtrl, _ := proxy.leitura()
+
+		// Também mede o novo para usuário sem pendências resolvidas (Bia): pula SELECT da lista.
+		uBia, err := st.GarantirUsuario(context.Background(), "bia", "Bia Lima")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctxBia := central.ComUsuario(context.Background(), uBia)
+		proxy.reset()
+		wVazio := httptest.NewRecorder()
+		srv.historico(wVazio, httptest.NewRequest("GET", "/historico", nil).WithContext(ctxBia))
+		if wVazio.Code != 200 {
+			t.Fatalf("novo vazio = %d", wVazio.Code)
+		}
+		vazioSel, _, _ := proxy.leitura()
+
+		t.Logf("[%s] legado: SELECT=%d ctrl=%d | novo: SELECT=%d ctrl=%d | novo(sem resolvidas): SELECT=%d",
+			nome, legSel, legCtrl, novoSel, novoCtrl, vazioSel)
+		return resVol{nome: nome, legSelect: legSel, legCtrl: legCtrl, novoSelect: novoSel, novoCtrl: novoCtrl, novoSemItemSel: vazioSel}
+	}
+
+	peq := rodar("pequeno(2c/4o/12us/40res)", massaPequena)
+	grd := rodar("padrao(8c/24o/120us/400res)", massaPadrao)
+
+	if grd.legSelect <= peq.legSelect {
+		t.Errorf("esperava crescimento de SELECTs no legado com o volume: pequeno=%d padrao=%d", peq.legSelect, grd.legSelect)
+	}
+	if grd.novoSelect != peq.novoSelect {
+		t.Errorf("esperava contagem constante de SELECTs no fluxo novo entre volumes: pequeno=%d padrao=%d", peq.novoSelect, grd.novoSelect)
+	}
+	if grd.novoSelect > 12 {
+		t.Errorf("fluxo novo executou %d SELECTs (limite esperado <= 12)", grd.novoSelect)
+	}
+	if grd.novoSemItemSel >= grd.novoSelect {
+		t.Errorf("sem resolvidas deveria pular SELECT da listagem: vazio=%d comItens=%d", grd.novoSemItemSel, grd.novoSelect)
+	}
 }
 
 func TestHistoricoMedicaoAntesEDepois(t *testing.T) {
 	if testing.Short() {
 		t.Skip("pulando medição de volume com -short")
 	}
-	c, ctxAna := montarMassaHistorico(t)
-	// Garante modelos carregados no servidor.
-	_ = c.f.srv.Handler()
-	srvAtual := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		c.f.srv.historico(w, r.WithContext(ctxAna))
-	}))
-	defer srvAtual.Close()
+	// Um único banco/esquema populado com a massa padrão, acessado por dois Stores distintos
+	// (cada um atrás de seu próprio proxy de contagem SQL) para que a 1ª abertura de ANTES e de
+	// DEPOIS sejam ambas genuinamente frias, sem pré-executar nenhuma consulta fora do GET.
+	dbURL := pgteste.Novo(t)
+	stSetup, err := central.Open(context.Background(), dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxAna := popularMassaHistorico(t, stSetup, context.Background())
+	// Cria sessão autenticada real da Ana para percorrer o middleware completo (auth + CSP + headers).
+	segSessao, err := stSetup.CriarSessao(context.Background(), "ana", "x.e30.y", 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookieAna := "__Host-orq_sessao=" + segSessao
+	_ = stSetup.Close()
 
-	// Handler para o fluxo legado usando o mesmo Servidor/Store.
-	var ultContar, ultListar, ultSnap, ultRender time.Duration
-	srvLegado := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ultContar, ultListar, ultSnap, ultRender = c.f.srv.historicoLegado(w, r.WithContext(ctxAna))
+	// Store + Servidor ANTES (legado), percorrendo o mesmo middleware real de sessão/CSP.
+	proxyAntes, urlAntes := novoProxyContagemPG(t, dbURL)
+	stAntes, err := central.Open(context.Background(), urlAntes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stAntes.Close() })
+	cronAntes := &fonteCronometrada{Fonte: stAntes}
+	srvAntes := &Servidor{St: stAntes, Leitura: cronAntes}
+	_ = autenticar(t, srvAntes)
+	_ = srvAntes.Handler()
+	muxAntes := http.NewServeMux()
+	muxAntes.HandleFunc("GET /historico", srvAntes.historicoLegado)
+	hAntes := srvAntes.comCabecalhos(srvAntes.comUsuario(muxAntes, muxAntes))
+
+	var srvAntesDur, renAntesDur time.Duration
+	tsAntes := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rw := &rwCronometrado{ResponseWriter: w}
+		t0 := time.Now()
+		hAntes.ServeHTTP(rw, r)
+		tFim := time.Now()
+		srvAntesDur = tFim.Sub(t0)
+		if !rw.inicioRender.IsZero() {
+			renAntesDur = tFim.Sub(rw.inicioRender)
+		}
 	}))
-	defer srvLegado.Close()
+	defer tsAntes.Close()
+
+	// Store + Servidor DEPOIS (otimizado), usando o Handler() real completo (auth + CSP + headers + /historico).
+	proxyDepois, urlDepois := novoProxyContagemPG(t, dbURL)
+	stDepois, err := central.Open(context.Background(), urlDepois)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stDepois.Close() })
+	cronDepois := &fonteCronometrada{Fonte: stDepois}
+	srvDepois := &Servidor{St: stDepois, Leitura: cronDepois}
+	_ = autenticar(t, srvDepois)
+	hDepois := srvDepois.Handler()
+
+	var srvDepoisDur, renDepoisDur time.Duration
+	tsDepois := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rw := &rwCronometrado{ResponseWriter: w}
+		t0 := time.Now()
+		hDepois.ServeHTTP(rw, r)
+		tFim := time.Now()
+		srvDepoisDur = tFim.Sub(t0)
+		if !rw.inicioRender.IsZero() {
+			renDepoisDur = tFim.Sub(rw.inicioRender)
+		}
+	}))
+	defer tsDepois.Close()
+
+	// Remove variável não usada no setup (sessão autenticada via cookieAna).
+	_ = ctxAna
 
 	client := &http.Client{Timeout: 10 * time.Second}
-	const aberturas = 6 // 1ª abertura + 5 repetições
+	const aberturas = 6 // 1ª abertura fria + 5 repetições
 
 	for _, caminho := range []string{"/historico", "/historico?pagina=2"} {
-		t.Logf("=== Cenário %s (volume: 8 coords, 24 ondas abertas, 120 US, 400 resolvidas) ===", caminho)
+		t.Logf("=== Cenário %s (volume: 8 coords, 24 ondas abertas, 120 US, 2 maqs, 400 resolvidas) ===", caminho)
 
-		// 1. ANTES (legado)
-		var htmlLegado string
+		var htmlLegado, htmlNovo string
 		for i := 0; i < aberturas; i++ {
-			req, _ := http.NewRequest("GET", srvLegado.URL+caminho, nil)
-			tIni := time.Now()
-			resp, err := client.Do(req)
-			c.ok(err)
-			body, err := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			c.ok(err)
-			dHTTP := time.Since(tIni)
-			if resp.StatusCode != 200 {
-				t.Fatalf("legado %s = %d", caminho, resp.StatusCode)
-			}
+			m := executarGetMedido(t, client, tsAntes.URL+caminho, cookieAna, proxyAntes, cronAntes, &srvAntesDur, &renAntesDur)
 			if i == 0 {
-				htmlLegado = string(body)
+				htmlLegado = m.html
 			}
 			fase := "rep"
 			if i == 0 {
 				fase = "1a "
 			}
-			t.Logf("[ANTES  %s #%d] contar=%.2fms listar=%.2fms snapshot=%.2fms render=%.2fms total_http=%.2fms bytes=%d",
-				fase, i+1,
-				float64(ultContar.Microseconds())/1000,
-				float64(ultListar.Microseconds())/1000,
-				float64(ultSnap.Microseconds())/1000,
-				float64(ultRender.Microseconds())/1000,
-				float64(dHTTP.Microseconds())/1000,
-				len(body),
-			)
+			t.Logf("[ANTES  %s #%d] sql=%d(sel=%d,ctrl=%d) db=%.2fms render=%.2fms srv=%.2fms ttfb=%.2fms transfer=%.2fms total_http=%.2fms bytes=%d",
+				fase, i+1, m.sqlTotal, m.sqlSelect, m.sqlCtrl,
+				ms(m.dConsultas), ms(m.dRender), ms(m.dServidor), ms(m.dTTFB), ms(m.dTransfer), ms(m.dTotalHTTP), m.bytes)
 		}
 
-		// 2. DEPOIS (otimizado — medição de etapas internas + HTTP completo)
-		var htmlNovo string
 		for i := 0; i < aberturas; i++ {
-			pagina := 1
-			if strings.Contains(caminho, "pagina=2") {
-				pagina = 2
-			}
-			tP := time.Now()
-			pag, err := c.st.PaginaHistoricoWeb(ctxAna, pagina, itensPorPagina)
-			dPag := time.Since(tP)
-			c.ok(err)
-
-			tR := time.Now()
-			res, err := c.st.ResumoCabecalhoWeb(ctxAna)
-			dRes := time.Since(tR)
-			c.ok(err)
-
-			// Renderização isolada em buffer.
-			var buf bytes.Buffer
-			itens := make([]itemLista, len(pag.Itens))
-			for j, p := range pag.Itens {
-				itens[j] = c.f.srv.item(p)
-				if p.ResolvidaEm != nil {
-					itens[j].Quando = "resolvida " + c.f.srv.quando(*p.ResolvidaEm)
-				}
-			}
-			dDados := struct {
-				base
-				Itens             []itemLista
-				Pagina, Paginas   int
-				Anterior, Proxima string
-			}{
-				base:    base{Titulo: "Histórico", Usuario: "ana", Abas: abasDeResumo(res, abaTabPendencias), Maquinas: topoMaquinas(res.Maquinas, false)},
-				Itens:   itens,
-				Pagina:  pag.Pagina,
-				Paginas: pag.Paginas,
-			}
-			tRen := time.Now()
-			c.ok(c.f.srv.modelos.ExecuteTemplate(&buf, "historico", dDados))
-			dRen := time.Since(tRen)
-
-			// Requisição HTTP real ponta a ponta (servidor + renderização + transferência).
-			req, _ := http.NewRequest("GET", srvAtual.URL+caminho, nil)
-			tIni := time.Now()
-			resp, err := client.Do(req)
-			c.ok(err)
-			body, err := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			c.ok(err)
-			dHTTP := time.Since(tIni)
-			if resp.StatusCode != 200 {
-				t.Fatalf("otimizado %s = %d", caminho, resp.StatusCode)
-			}
+			m := executarGetMedido(t, client, tsDepois.URL+caminho, cookieAna, proxyDepois, cronDepois, &srvDepoisDur, &renDepoisDur)
 			if i == 0 {
-				htmlNovo = string(body)
+				htmlNovo = m.html
 			}
-			if dHTTP > time.Second {
-				t.Errorf("otimizado %s abertura #%d levou %v (> 1s)", caminho, i+1, dHTTP)
+			if m.dTotalHTTP > time.Second {
+				t.Errorf("otimizado %s abertura #%d levou %v (> 1s)", caminho, i+1, m.dTotalHTTP)
 			}
 			fase := "rep"
 			if i == 0 {
 				fase = "1a "
 			}
-			t.Logf("[DEPOIS %s #%d] pagina_db=%.2fms resumo_db=%.2fms render=%.2fms total_http=%.2fms bytes=%d",
-				fase, i+1,
-				float64(dPag.Microseconds())/1000,
-				float64(dRes.Microseconds())/1000,
-				float64(dRen.Microseconds())/1000,
-				float64(dHTTP.Microseconds())/1000,
-				len(body),
-			)
+			t.Logf("[DEPOIS %s #%d] sql=%d(sel=%d,ctrl=%d) db=%.2fms render=%.2fms srv=%.2fms ttfb=%.2fms transfer=%.2fms total_http=%.2fms bytes=%d",
+				fase, i+1, m.sqlTotal, m.sqlSelect, m.sqlCtrl,
+				ms(m.dConsultas), ms(m.dRender), ms(m.dServidor), ms(m.dTTFB), ms(m.dTransfer), ms(m.dTotalHTTP), m.bytes)
 		}
 
-		// Garante equivalência exata do HTML entre legado e otimizado.
+		// Garante equivalência byte-a-byte do HTML entre legado e otimizado no mesmo pipeline.
 		if htmlNovo != htmlLegado {
 			t.Errorf("HTML divergiu entre legado e otimizado em %s (len novo=%d, legado=%d)", caminho, len(htmlNovo), len(htmlLegado))
 		}
