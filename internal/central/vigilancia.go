@@ -74,28 +74,40 @@ func recenteVigilancia(agora time.Time, ts string, prazo time.Duration) bool {
 	return err == nil && !t.After(agora) && agora.Sub(t) <= prazo
 }
 
-func (s *Store) cobrirVigilancia(ctx context.Context, tx *tx, id int64, hist, proj string, ref, ciclo int) error {
+func (s *Store) cobrirVigilancia(ctx context.Context, tx *tx, id int64, hist, proj string, ref, ciclo int, gravar bool) (bool, error) {
 	m, err := maquinaLida(ctx, tx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if _, ok := UsuarioDoContexto(ctx); ok && m <= 0 {
-		return nil
+		return false, nil
 	}
 	if ref > 0 {
 		atual := cicloDaUSTx(ctx, tx, proj, ref)
 		if ciclo != 0 && ciclo != atual {
-			return nil
+			return false, nil
 		}
 		ciclo = atual
 	}
 	agora := s.relogio()
+	limite := agora.Add(-20 * time.Second).Format(time.RFC3339)
+	if !gravar {
+		// Sondagem sem trava de escrita. Revalidar máquina, ciclo e janela no UPSERT.
+		var precisa bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS (
+ SELECT 1 FROM onda o WHERE o.id=? AND COALESCE(o.maquina_id,0)=? AND o.encerrada_em IS NULL
+ AND NOT EXISTS (SELECT 1 FROM vigilancia_cobertura c
+ WHERE c.onda_id=o.id AND c.maquina_id=? AND c.projeto=? AND c.ref=? AND c.ciclo=?
+ AND c.historia=? AND c.visto_em>? AND c.visto_em<=?))`,
+			id, m, m, proj, ref, ciclo, hist, limite, agora.Format(time.RFC3339)).Scan(&precisa)
+		return precisa, err
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO vigilancia_cobertura(onda_id,maquina_id,historia,projeto,ref,ciclo,visto_em)
  SELECT id,?,?,?,?,?,? FROM onda WHERE id=? AND COALESCE(maquina_id,0)=? AND encerrada_em IS NULL
  ON CONFLICT(onda_id,maquina_id,projeto,ref,ciclo) DO UPDATE SET visto_em=excluded.visto_em,historia=excluded.historia
  WHERE vigilancia_cobertura.historia<>excluded.historia OR vigilancia_cobertura.visto_em<=? OR vigilancia_cobertura.visto_em>excluded.visto_em`,
-		m, hist, proj, ref, ciclo, agora.Format(time.RFC3339), id, m, agora.Add(-20*time.Second).Format(time.RFC3339))
-	return err
+		m, hist, proj, ref, ciclo, agora.Format(time.RFC3339), id, m, limite)
+	return false, err
 }
 
 func maquinaVigilancia(ctx context.Context, tx *tx) (int64, error) {

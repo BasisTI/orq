@@ -44,6 +44,7 @@ var (
 	orqTestBinV17         = os.Getenv("ORQ_TEST_BIN_V17")
 	orqTestBinV18         = os.Getenv("ORQ_TEST_BIN_V18")
 	orqTestBinV19         = os.Getenv("ORQ_TEST_BIN_V19")
+	orqTestBinV20         = os.Getenv("ORQ_TEST_BIN_V20")
 	orqTestExigirBinarios = os.Getenv("ORQ_TEST_EXIGIR_BINARIOS")
 )
 
@@ -667,6 +668,7 @@ func TestMatrizBinariosReaisPublicados(t *testing.T) {
 		{"ORQ_TEST_BIN_V17", orqTestBinV17, 17, false},
 		{"ORQ_TEST_BIN_V18", orqTestBinV18, 18, true},
 		{"ORQ_TEST_BIN_V19", orqTestBinV19, 19, true},
+		{"ORQ_TEST_BIN_V20", orqTestBinV20, 20, true},
 	}
 	var ativos []struct {
 		caminho string
@@ -1217,28 +1219,33 @@ func TestRegressaoR4ViradaNoAtualizarComBinarioV9(t *testing.T) {
 	}
 }
 
-// TestCLIV18AvisoAPISemCorromperJSONStdout comprova com binários reais que a CLI v18 falando
-// contra servidor v19 (e contra servidor v20 atual) emite o aviso antecipado de API em stderr
+// TestCLIV18AvisoAPISemCorromperJSONStdout comprova com binários reais que cada cliente
+// anterior da janela emite o aviso antecipado de API em stderr
 // sem corromper o JSON válido emitido em stdout.
 func TestCLIV18AvisoAPISemCorromperJSONStdout(t *testing.T) {
 	exigir := orqTestExigirBinarios == "1"
 	binV18 := strings.TrimSpace(orqTestBinV18)
 	binV19 := strings.TrimSpace(orqTestBinV19)
-	if binV18 == "" || binV19 == "" {
+	binV20 := strings.TrimSpace(orqTestBinV20)
+	if binV18 == "" || binV19 == "" || binV20 == "" {
 		if exigir {
-			t.Fatalf("ORQ_TEST_BIN_V18 e ORQ_TEST_BIN_V19 são obrigatórios com ORQ_TEST_EXIGIR_BINARIOS=1")
+			t.Fatalf("ORQ_TEST_BIN_V18, ORQ_TEST_BIN_V19 e ORQ_TEST_BIN_V20 são obrigatórios com ORQ_TEST_EXIGIR_BINARIOS=1")
 		}
-		t.Skip("defina ORQ_TEST_BIN_V18 e ORQ_TEST_BIN_V19 para executar o teste real da CLI v18")
+		t.Skip("defina ORQ_TEST_BIN_V18, ORQ_TEST_BIN_V19 e ORQ_TEST_BIN_V20 para executar o teste real da CLI v18")
 	}
 
 	ctx := context.Background()
 	for _, caso := range []struct {
 		nome     string
-		binSrv   string // vazio = servidor in-process atual (v20)
+		binCLI   string
+		binSrv   string // vazio = servidor in-process atual (v21)
 		espAviso string
 	}{
-		{nome: "cli_v18_contra_srv_v19", binSrv: binV19, espAviso: "fala a v19"},
-		{nome: "cli_v18_contra_srv_v20", binSrv: "", espAviso: "fala a v20"},
+		{binCLI: binV18, nome: "cli_v18_contra_srv_v19", binSrv: binV19, espAviso: "fala a v19"},
+		{binCLI: binV18, nome: "cli_v18_contra_srv_v20", binSrv: binV20, espAviso: "fala a v20"},
+		{binCLI: binV18, nome: "cli_v18_contra_srv_v21", espAviso: "fala a v21"},
+		{binCLI: binV19, nome: "cli_v19_contra_srv_v21", espAviso: "fala a v21"},
+		{binCLI: binV20, nome: "cli_v20_contra_srv_v21", espAviso: "fala a v21"},
 	} {
 		t.Run(caso.nome, func(t *testing.T) {
 			banco := pgteste.Novo(t)
@@ -1273,7 +1280,7 @@ func TestCLIV18AvisoAPISemCorromperJSONStdout(t *testing.T) {
 					"ORQ_URL_PUBLICA="+baseURL,
 				)
 				if err := srvCmd.Start(); err != nil {
-					t.Fatalf("iniciar servidor v19: %v", err)
+					t.Fatalf("iniciar servidor histórico: %v", err)
 				}
 				t.Cleanup(func() { pararProcesso(srvCmd) })
 				esperarHTTP(t, baseURL+"/api/v1/saude", 15*time.Second)
@@ -1281,7 +1288,7 @@ func TestCLIV18AvisoAPISemCorromperJSONStdout(t *testing.T) {
 			}
 
 			stateDir := t.TempDir()
-			cmd := exec.Command(binV18, "--output", "json", "onda", "list")
+			cmd := exec.Command(caso.binCLI, "--output", "json", "onda", "list")
 			cmd.Env = append(os.Environ(),
 				api.VarServidor+"="+baseURL,
 				"ORQ_TOKEN_MAQUINA="+token,
@@ -1291,12 +1298,12 @@ func TestCLIV18AvisoAPISemCorromperJSONStdout(t *testing.T) {
 			cmd.Stdout = &stdout
 			cmd.Stderr = &stderr
 			if err := cmd.Run(); err != nil {
-				t.Fatalf("orq-v18 onda list falhou: %v (stderr=%s stdout=%s)", err, stderr.String(), stdout.String())
+				t.Fatalf("onda list falhou: %v (stderr=%s stdout=%s)", err, stderr.String(), stdout.String())
 			}
 			// 1. stdout deve ser JSON 100% válido (zero aviso misturado no stdout).
 			var parsed any
 			if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &parsed); err != nil {
-				t.Fatalf("stdout de orq-v18 corrompido (não é JSON válido): %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+				t.Fatalf("stdout da CLI corrompido (não é JSON válido): %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
 			}
 			if strings.Contains(stdout.String(), "aviso:") {
 				t.Fatalf("aviso de API vazou para stdout: %s", stdout.String())

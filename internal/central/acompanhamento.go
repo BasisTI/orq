@@ -1484,7 +1484,8 @@ func (s *Store) VerificarReservasAcompanhamento(ctx context.Context, ondaID int6
 		margem = MargemReservaVencerPadrao
 	}
 	var emitidos []EventoAcompanhamento
-	err := s.escrever(ctx, func(tx *tx) error {
+	pendente := false
+	verificar := func(tx *tx, gravar bool) error {
 		if err := operarOnda(ctx, tx, ondaID); err != nil {
 			return err
 		}
@@ -1531,13 +1532,24 @@ func (s *Store) VerificarReservasAcompanhamento(ctx context.Context, ondaID int6
 			} else {
 				continue
 			}
+			chave := fmt.Sprintf("central:res:%d:g%d:%s:%s", it.id, it.geracao, it.venceEm, tipo)
+			if !gravar {
+				var existe bool
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM acompanhamento_evento WHERE chave_dedup = ?)`, chave).Scan(&existe); err != nil {
+					return err
+				}
+				if !existe {
+					pendente = true
+					return nil
+				}
+				continue
+			}
 			var emEnvioOuIncerto bool
 			var cnt int
 			if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM despacho_execucao
 				WHERE reserva_id = ? AND estado IN ('em_envio', 'entrega_incerta')`, it.id).Scan(&cnt); err == nil && cnt > 0 {
 				emEnvioOuIncerto = true
 			}
-			chave := fmt.Sprintf("central:res:%d:g%d:%s:%s", it.id, it.geracao, it.venceEm, tipo)
 			ev, novo, err := s.emitirEventoAcompanhamentoTx(ctx, tx, novoEventoAcomp{
 				chaveDedup: chave,
 				ondaID:     ondaID,
@@ -1564,7 +1576,12 @@ func (s *Store) VerificarReservasAcompanhamento(ctx context.Context, ondaID int6
 			}
 		}
 		return nil
-	})
+	}
+	// A espera longa ociosa não disputa a trava de escrita do esquema.
+	err := s.ler(ctx, func(tx *tx) error { return verificar(tx, false) })
+	if err == nil && pendente {
+		err = s.escrever(ctx, func(tx *tx) error { return verificar(tx, true) })
+	}
 	if err == nil && len(emitidos) > 0 {
 		s.acompNotif.acordar()
 	}
@@ -1624,6 +1641,7 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 	}
 
 	var resp RespostaAcompanhamento
+	var gravarOferta, renovarCobertura bool
 	executar := func(tx *tx, podeMutarCursor bool) error {
 		// 1. Resolver onda e permissões aplicando papel.go.
 		ondaID := req.OndaID
@@ -1659,7 +1677,7 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 		if err != nil {
 			return err
 		}
-		if hist == "" && podeMutarCursor {
+		if hist == "" && podeMutarCursor && perm.PodeOperar {
 			hist, err = s.obterOuCriarHistoriaTx(ctx, tx)
 			if err != nil {
 				return err
@@ -1688,13 +1706,15 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 
 		// B2: titularidade exclusiva vigente bloqueia QUALQUER oferta mutante (exclusiva ou comum,
 		// com outro titular ou sem titular) para nunca substituir o lote nem esvaziar o titular ativo.
+		renovarTitular := false
 		leaseTitularAtivo := false
 		if cursorExiste && titularAtivo != "" && titularVence != "" {
 			if tv, errT := time.Parse(time.RFC3339, titularVence); errT == nil && tv.After(s.relogio()) {
 				leaseTitularAtivo = true
+				renovarTitular = tv.Sub(s.relogio()) < LeaseTitularCursorPadrao/2
 			}
 		}
-		if leaseTitularAtivo && podeMutarCursor && perm.PodeOperar && (req.Exclusivo || req.OferecerLote) {
+		if leaseTitularAtivo && !req.SomenteLeituraPura && perm.PodeOperar && (req.Exclusivo || req.OferecerLote) {
 			if strings.TrimSpace(req.Titular) != titularAtivo {
 				return conflito("cursor_em_uso",
 					fmt.Sprintf("cursor do consumidor %q está sob titularidade ativa até %s", consumidor, titularVence),
@@ -1702,6 +1722,7 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 			}
 		}
 
+		renovarTitular = req.Exclusivo && (renovarTitular || !leaseTitularAtivo)
 		desde := cursorSeq
 		if req.DesdeSeq != nil {
 			desde = *req.DesdeSeq
@@ -1785,13 +1806,18 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 
 		// 6. Registrar oferta de lote no cursor (somente quando OferecerLote && podeMutarCursor && perm.PodeOperar).
 		oferecidoAte := cursorSeq
+		if lacuna {
+			oferecidoAte = 0
+		}
 		if len(eventos) > 0 {
 			oferecidoAte = eventos[len(eventos)-1].Seq
 		} else if reconciliar && maxSeq > oferecidoAte {
 			oferecidoAte = maxSeq
 		}
 		loteID := offeredLote
-		if req.OferecerLote && podeMutarCursor && perm.PodeOperar {
+		// Uma atualização isolada da cobertura não substitui o lote anterior.
+		gravarOferta = len(eventos) > 0 || reconciliar || req.DesdeSeq != nil || renovarTitular
+		if gravarOferta && req.OferecerLote && podeMutarCursor && perm.PodeOperar {
 			// B2: não permite oferecer lote confirmável pulando eventos entre cursorSeq e desde.
 			if !reconciliar && req.DesdeSeq != nil && *req.DesdeSeq > cursorSeq {
 				return conflito("lacuna_nao_confirmavel",
@@ -1838,8 +1864,9 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 			}
 		}
 
-		if s.ultima >= 33 && req.OferecerLote && podeMutarCursor && perm.PodeOperar && !reconciliar && consumidor == "coordenador" {
-			if err := s.cobrirVigilancia(ctx, tx, ondaID, hist, proj, refNum, ciclo); err != nil {
+		if s.ultima >= 33 && req.OferecerLote && !req.SomenteLeituraPura && perm.PodeOperar && !reconciliar && consumidor == "coordenador" {
+			renovarCobertura, err = s.cobrirVigilancia(ctx, tx, ondaID, hist, proj, refNum, ciclo, podeMutarCursor)
+			if err != nil {
 				return err
 			}
 		}
@@ -1898,11 +1925,11 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 		return nil
 	}
 
-	var err error
-	if req.OferecerLote && !req.SomenteLeituraPura {
+	// Revalidar dentro da escrita. Sondagens ociosas preservam o lote existente.
+	err := s.ler(ctx, func(tx *tx) error { return executar(tx, false) })
+	if err == nil && req.OferecerLote && !req.SomenteLeituraPura && resp.Permissoes.PodeOperar &&
+		(gravarOferta || renovarCobertura) {
 		err = s.escrever(ctx, func(tx *tx) error { return executar(tx, true) })
-	} else {
-		err = s.ler(ctx, func(tx *tx) error { return executar(tx, false) })
 	}
 	return resp, err
 }
@@ -2005,13 +2032,14 @@ func (s *Store) marcarEventosObsoletosTx(ctx context.Context, tx *tx, ondaID int
 		rows.Close()
 	}
 
+	ciclos := map[string]int{}
 	rodadaAtualUS := map[string]int{}
-	if rows, err := tx.QueryContext(ctx, `SELECT projeto, ref, COALESCE(MAX(rodada), 0) FROM revisao_rodada
-		WHERE (projeto, ref) IN (SELECT projeto, ref FROM us WHERE onda_id = ?) GROUP BY projeto, ref`, ondaID); err == nil {
+	if rows, err := tx.QueryContext(ctx, `SELECT u.projeto,u.ref,u.ciclo,COALESCE(MAX(r.rodada),0) FROM us u LEFT JOIN revisao_rodada r USING(projeto,ref,ciclo) WHERE u.onda_id=? GROUP BY u.projeto,u.ref,u.ciclo`, ondaID); err == nil {
 		for rows.Next() {
 			var p string
-			var r, rod int
-			if rows.Scan(&p, &r, &rod) == nil {
+			var r, rod, ciclo int
+			if rows.Scan(&p, &r, &ciclo, &rod) == nil {
+				ciclos[refs.US{Projeto: p, Ref: r}.Chave()] = ciclo
 				rodadaAtualUS[refs.US{Projeto: p, Ref: r}.Chave()] = rod
 			}
 		}
@@ -2068,7 +2096,11 @@ func (s *Store) marcarEventosObsoletosTx(ctx context.Context, tx *tx, ondaID int
 				}
 			}
 		case TipoEventoRelatorioEntregue, TipoEventoRelatorioInvalido:
-			if ev.US != "" && ev.Rodada > 0 {
+			if ev.Ciclo > 0 && ciclos[ev.US] > ev.Ciclo {
+				ev.Obsoleto = true
+				ev.MotivoObsoleto = "ciclo_superado"
+				ev.AcaoPossivel = AcaoIgnorarObsoleto
+			} else if ev.US != "" && ev.Rodada > 0 {
 				if rodAtual, ok := rodadaAtualUS[ev.US]; ok && ev.Rodada < rodAtual {
 					ev.Obsoleto = true
 					ev.MotivoObsoleto = "rodada_superada"
