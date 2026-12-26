@@ -1243,9 +1243,9 @@ func (s *Store) ConcluirEfeitoDespacho(ctx context.Context, coord *Coordenador, 
 	}
 	var out EfeitoDespachoLock
 	err := s.escrever(ctx, func(tx *tx) error {
-		var atualTitular string
+		var atualTitular, atualEstado string
 		var dispID sql.NullInt64
-		if err := tx.QueryRowContext(ctx, `SELECT titular, despacho_id FROM despacho_efeito_lock WHERE chave = ?`, chave).Scan(&atualTitular, &dispID); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT titular, estado, despacho_id FROM despacho_efeito_lock WHERE chave = ?`, chave).Scan(&atualTitular, &atualEstado, &dispID); err != nil {
 			if semLinha(err) {
 				return naoEncontrado("efeito não encontrado", "")
 			}
@@ -1268,6 +1268,10 @@ func (s *Store) ConcluirEfeitoDespacho(ctx context.Context, coord *Coordenador, 
 		}
 		if atualTitular != titular {
 			return conflito("titular_divergente", fmt.Sprintf("efeito %q pertence ao titular %q, não a %q", chave, atualTitular, titular), "")
+		}
+		// US #180 P2: a primeira gravação concluída de um efeito é imutável (não pode ser sobrescrita).
+		if !p.Liberar && atualEstado == EfeitoConcluido {
+			return conflito("efeito_ja_concluido", fmt.Sprintf("efeito %q já foi concluído e é imutável", chave), "")
 		}
 		agoraStr := s.agora()
 		if p.Liberar {

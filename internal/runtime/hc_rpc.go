@@ -687,6 +687,14 @@ func (h *HerdrCore) Entregar(ctx context.Context, ped PedidoEntrega) (ResultadoE
 	}
 
 	sock := CaminhoSocketReceptor(h.DirEstado, ped.Vinculo.InstanciaReceptorID)
+	coreReq := strings.TrimSpace(ped.CoreID)
+	if coreReq == "" {
+		coreReq = strings.TrimSpace(ped.Vinculo.CoreID)
+	}
+	paneReq := strings.TrimSpace(ped.PaneID)
+	if paneReq == "" {
+		paneReq = strings.TrimSpace(ped.Vinculo.PaneID)
+	}
 	resp, err := EnviarParaReceptor(ctx, sock, RequisicaoReceptor{
 		Acao:                "entregar",
 		InstanciaReceptorID: ped.Vinculo.InstanciaReceptorID,
@@ -696,12 +704,32 @@ func (h *HerdrCore) Entregar(ctx context.Context, ped PedidoEntrega) (ResultadoE
 		Itens:               ped.Itens,
 		TipoOperacao:        ped.TipoOperacao,
 		Texto:               ped.Texto,
+		TentativaID:         strings.TrimSpace(ped.TentativaID),
+		IdInicializacao:     strings.TrimSpace(ped.IdInicializacao),
+		CoreID:              coreReq,
+		PaneID:              paneReq,
+		TerminalPID:         ped.TerminalPID,
+		TerminalCreatedMs:   ped.TerminalCreatedMs,
 	})
 	if err != nil {
 		return ResultadoEntrega{
 			Estado: resp.Estado,
 			Motivo: resp.Motivo,
 		}, err
+	}
+	if ped.TipoOperacao == "despacho" && resp.Estado == EntregaEntregue {
+		if resp.VersaoProva < VersaoProvaReceptor || resp.Papel != PapelReceptorWorker {
+			return ResultadoEntrega{
+				Estado: EntregaIncerta,
+				Motivo: fmt.Sprintf("receptor sem prova versionada válida na entrega (versao=%d papel=%q)", resp.VersaoProva, resp.Papel),
+			}, ErrInstanciaDiverge
+		}
+		if tent := strings.TrimSpace(ped.TentativaID); tent != "" && strings.TrimSpace(resp.TentativaID) != tent {
+			return ResultadoEntrega{
+				Estado: EntregaIncerta,
+				Motivo: fmt.Sprintf("tentativa confirmada pelo receptor (%q) diverge da esperada (%q)", resp.TentativaID, tent),
+			}, ErrInstanciaDiverge
+		}
 	}
 	return ResultadoEntrega{
 		Estado:    resp.Estado,

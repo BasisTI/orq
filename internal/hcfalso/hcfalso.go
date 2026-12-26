@@ -130,6 +130,9 @@ type Servidor struct {
 	RunStatus   string
 	RunReported bool
 	RunTela     string
+	// OnRun (opcional, testes): chamado após criar o terminal em terminal.run, permitindo
+	// sincronizar um Receptor em memória com a tentativa/identidade física gerada.
+	OnRun func(t *Terminal)
 }
 
 // Novo cria um servidor hc falso com valores compatíveis com hc 0.1.23.
@@ -447,6 +450,9 @@ func (s *Servidor) tratar(metodo string, raw json.RawMessage) (any, map[string]a
 			Tela:          s.RunTela,
 		}
 		s.terminais[addr] = t
+		if s.OnRun != nil {
+			s.OnRun(t)
+		}
 		if s.PerderRespostaRun {
 			return nil, nil, true
 		}

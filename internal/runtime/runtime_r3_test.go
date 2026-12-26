@@ -31,7 +31,7 @@ func TestR3_B4_SinkProcessoExigeAckExatoEIncertoSemAck(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sinkA.Fechar()
-	rcpA := &runtime.Receptor{InstanciaID: instA, DirEstado: dir, Sink: sinkA}
+	rcpA := &runtime.Receptor{InstanciaID: instA, TentativaID: "tent-r3-a", DirEstado: dir, Sink: sinkA}
 	if err := rcpA.Iniciar(); err != nil {
 		t.Fatal(err)
 	}
@@ -39,6 +39,7 @@ func TestR3_B4_SinkProcessoExigeAckExatoEIncertoSemAck(t *testing.T) {
 
 	respA, _ := runtime.EnviarParaReceptor(ctx, rcpA.SocketPath, runtime.RequisicaoReceptor{
 		InstanciaReceptorID: instA,
+		TentativaID:         "tent-r3-a",
 		ChaveOperacao:       "nunca-lido",
 		TipoOperacao:        "despacho",
 		Texto:               "nao-sera-lido",
@@ -60,7 +61,7 @@ func TestR3_B4_SinkProcessoExigeAckExatoEIncertoSemAck(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sinkB.Fechar()
-	rcpB := &runtime.Receptor{InstanciaID: instB, DirEstado: dir, Sink: sinkB}
+	rcpB := &runtime.Receptor{InstanciaID: instB, TentativaID: "tent-r3-b", DirEstado: dir, Sink: sinkB}
 	if err := rcpB.Iniciar(); err != nil {
 		t.Fatal(err)
 	}
@@ -68,6 +69,7 @@ func TestR3_B4_SinkProcessoExigeAckExatoEIncertoSemAck(t *testing.T) {
 
 	respB, _ := runtime.EnviarParaReceptor(ctx, rcpB.SocketPath, runtime.RequisicaoReceptor{
 		InstanciaReceptorID: instB,
+		TentativaID:         "tent-r3-b",
 		ChaveOperacao:       "op-1",
 		TipoOperacao:        "despacho",
 		Texto:               "instrucao-b",
@@ -90,7 +92,7 @@ func TestR3_B4_SinkProcessoExigeAckExatoEIncertoSemAck(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sinkC.Fechar()
-	rcpC := &runtime.Receptor{InstanciaID: instC, DirEstado: dir, Sink: sinkC}
+	rcpC := &runtime.Receptor{InstanciaID: instC, TentativaID: "tent-r3-c", DirEstado: dir, Sink: sinkC}
 	if err := rcpC.Iniciar(); err != nil {
 		t.Fatal(err)
 	}
@@ -98,6 +100,7 @@ func TestR3_B4_SinkProcessoExigeAckExatoEIncertoSemAck(t *testing.T) {
 
 	respC, err := runtime.EnviarParaReceptor(ctx, rcpC.SocketPath, runtime.RequisicaoReceptor{
 		InstanciaReceptorID: instC,
+		TentativaID:         "tent-r3-c",
 		ChaveOperacao:       "op-1",
 		TipoOperacao:        "despacho",
 		Texto:               "instrucao-c",

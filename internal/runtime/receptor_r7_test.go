@@ -54,7 +54,7 @@ func TestR7_SocketPreservadoDuranteDrenoEImpedeSobreposicao(t *testing.T) {
 		t.Cleanup(func() { _ = os.RemoveAll(dir) })
 		inst := "qa-r7"
 		sink := &sinkBloqueanteR6{iniciou: make(chan struct{}), liberar: make(chan struct{})}
-		rcp := &runtime.Receptor{InstanciaID: inst, DirEstado: dir, Sink: sink}
+		rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r7", DirEstado: dir, Sink: sink}
 		if err := rcp.Iniciar(); err != nil {
 			t.Fatalf("Iniciar: %v", err)
 		}
@@ -73,6 +73,7 @@ func TestR7_SocketPreservadoDuranteDrenoEImpedeSobreposicao(t *testing.T) {
 		go func() {
 			resp, err := runtime.EnviarParaReceptor(ctx, sock, runtime.RequisicaoReceptor{
 				InstanciaReceptorID: inst,
+				TentativaID:         "tent-r7",
 				ChaveOperacao:       "op1",
 				TipoOperacao:        "despacho",
 				Texto:               "mensagem",
@@ -148,7 +149,7 @@ func TestR7_SocketPreservadoDuranteDrenoEImpedeSobreposicao(t *testing.T) {
 		t.Cleanup(func() { _ = os.RemoveAll(dir) })
 		inst := "qb-r7"
 		sink := &sinkBloqueanteR6{iniciou: make(chan struct{}), liberar: make(chan struct{})}
-		rcp := &runtime.Receptor{InstanciaID: inst, DirEstado: dir, Sink: sink}
+		rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r7", DirEstado: dir, Sink: sink}
 		if err := rcp.Iniciar(); err != nil {
 			t.Fatalf("Iniciar: %v", err)
 		}
@@ -158,6 +159,7 @@ func TestR7_SocketPreservadoDuranteDrenoEImpedeSobreposicao(t *testing.T) {
 		go func() {
 			_, err := runtime.EnviarParaReceptor(ctx, sock, runtime.RequisicaoReceptor{
 				InstanciaReceptorID: inst,
+				TentativaID:         "tent-r7",
 				ChaveOperacao:       "op1",
 				TipoOperacao:        "despacho",
 				Texto:               "mensagem",

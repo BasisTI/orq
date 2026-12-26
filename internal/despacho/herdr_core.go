@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -26,16 +27,17 @@ import (
 // no herdr-core (US #180 R3 / classe identidade_destino). Toda adoção, retomada, reconciliação
 // de start perdido, consulta de estado e envio de prompt passam por ela.
 type IdentidadeMissaoHC struct {
-	TentativaID string // orq.tentativa_id
-	CoreID      string // orq.core_id / workspace esperado
-	OndaID      string // orq.onda
-	US          string // orq.us
-	Papel       string // orq.papel
-	Rodada      string // orq.rodada
-	Agente      string // orq.agente (nunca confiar em t.Name de exibição)
-	Harness     string // orq.harness (normalizado via kindDoHarness)
-	WorktreeDir string // cwd esperado quando informado
-	PaneID      string // pane já vinculado, quando houver vínculo prévio
+	TentativaID         string // orq.tentativa_id (identificador aleatório imutável fixado na Central)
+	InstanciaReceptorID string // rcp-... exclusivo fixado na Central e na âncora durável local
+	CoreID              string // orq.core_id / workspace esperado
+	OndaID              string // orq.onda
+	US                  string // orq.us
+	Papel               string // orq.papel
+	Rodada              string // orq.rodada
+	Agente              string // orq.agente (nunca confiar em t.Name de exibição)
+	Harness             string // orq.harness (normalizado via kindDoHarness)
+	WorktreeDir         string // cwd esperado quando informado
+	PaneID              string // pane já vinculado, quando houver vínculo prévio
 }
 
 // ErroIdentidadeMissao classifica violações da identidade autoritativa da missão para que
@@ -59,8 +61,12 @@ type ExecHerdrCore struct {
 	UsarReceptor bool   // quando true (e OrqBin+DirEstado presentes), lança worker sob `orq runtime receptor`
 	PrefixoAck   string // prefixo de ACK atribuível passado a `orq runtime receptor --prefixo-ack`
 
-	// Missao guarda a identidade autoritativa da missão firmada antes do Snapshot (US #180 R3).
+	// Missao guarda a identidade autoritativa da missão firmada antes do Snapshot (US #180 R3/P2).
 	Missao *IdentidadeMissaoHC
+
+	// idInicializacaoReceptor vincula a entrega à inicialização específica do processo receptor
+	// validado na sonda, impedindo troca de processo receptor entre sonda e entrega (US #180 P2).
+	idInicializacaoReceptor string
 
 	// ultimoTerminal guarda o último terminal resolvido para este worker, permitindo reconstituir
 	// o vínculo do receptor na retomada por uma nova instância de ExecHerdrCore (B3 R4).
@@ -181,7 +187,9 @@ func (e *ExecHerdrCore) SuportaSessao(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	tentativaEsperada := ""
-	if e.LabelsBase != nil {
+	if e.Missao != nil && strings.TrimSpace(e.Missao.TentativaID) != "" {
+		tentativaEsperada = strings.TrimSpace(e.Missao.TentativaID)
+	} else if e.LabelsBase != nil {
 		tentativaEsperada = strings.TrimSpace(e.LabelsBase["orq.tentativa_id"])
 	}
 	tentativa := tentativaEsperada
@@ -195,35 +203,26 @@ func (e *ExecHerdrCore) SuportaSessao(ctx context.Context) (bool, error) {
 			tentativa = tentTerm
 		}
 	}
-	if err := runtime.SondarReceptorTentativa(ctx, e.Core.DirEstado, e.Vinculo.InstanciaReceptorID, tentativa); err != nil {
+	prova, err := runtime.SondarReceptorProva(ctx, e.Core.DirEstado, e.Vinculo.InstanciaReceptorID, tentativa)
+	if err != nil {
 		e.Vinculo = nil
 		return false, nil
+	}
+	if e.idInicializacaoReceptor != "" && prova.IdInicializacao != "" && prova.IdInicializacao != e.idInicializacaoReceptor {
+		e.Vinculo = nil
+		return false, nil
+	}
+	if e.idInicializacaoReceptor == "" && prova.IdInicializacao != "" {
+		e.idInicializacaoReceptor = prova.IdInicializacao
 	}
 	return true, nil
 }
 
-// tentarRecuperarVinculo valida o label orq.receptor_id do terminal com uma sonda viva no socket
-// exclusivo no DirEstado (consulta real, nunca apenas stat) e contra core_id/pane_id/instância/
-// tentativa esperada, reconstituindo e.Vinculo. Em ausência de resposta ou divergência, limpa
-// e.Vinculo (B3 R4/R5 / US #180).
+// tentarRecuperarVinculo valida o receptor do terminal com prova versionada viva no socket
+// exclusivo no DirEstado e contra âncora durável (quando Missao está ativa), core_id, pane_id,
+// PID e created_ms. Em ausência de resposta ou divergência, limpa e.Vinculo (B3 / US #180 P2).
 func (e *ExecHerdrCore) tentarRecuperarVinculo(ctx context.Context, t runtime.TerminalInfo) bool {
-	if e.Core == nil {
-		e.Vinculo = nil
-		return false
-	}
-	inst := strings.TrimSpace(t.Labels["orq.receptor_id"])
-	if inst == "" || strings.ContainsAny(inst, `/\`) || inst == "." || inst == ".." || strings.TrimSpace(e.Core.DirEstado) == "" {
-		e.Vinculo = nil
-		return false
-	}
-	tentTerm := strings.TrimSpace(t.Labels["orq.tentativa_id"])
-	if e.LabelsBase != nil {
-		if esperada := strings.TrimSpace(e.LabelsBase["orq.tentativa_id"]); esperada != "" && tentTerm != esperada {
-			e.Vinculo = nil
-			return false
-		}
-	}
-	if err := runtime.SondarReceptorTentativa(ctx, e.Core.DirEstado, inst, tentTerm); err != nil {
+	if e.Core == nil || strings.TrimSpace(e.Core.DirEstado) == "" {
 		e.Vinculo = nil
 		return false
 	}
@@ -233,6 +232,64 @@ func (e *ExecHerdrCore) tentarRecuperarVinculo(ctx context.Context, t runtime.Te
 		return false
 	}
 	if coreLabel := strings.TrimSpace(t.Labels["orq.core_id"]); coreLabel != "" && coreLabel != info.CoreID {
+		e.Vinculo = nil
+		return false
+	}
+
+	var inst, tentEsperada string
+	if e.Missao != nil {
+		tentEsperada = strings.TrimSpace(e.Missao.TentativaID)
+		reg, rerr := runtime.LerRegistroTentativa(e.Core.DirEstado, tentEsperada)
+		if rerr != nil {
+			// Opção A (contrato P2): sem registro durável confiável, nunca reconstruir por labels!
+			e.Vinculo = nil
+			return false
+		}
+		if reg.CoreID != info.CoreID {
+			e.Vinculo = nil
+			return false
+		}
+		if reg.PaneID != "" && (reg.PaneID != t.Address || reg.PID != t.PID || reg.CreatedMs != t.CreatedMs) {
+			e.Vinculo = nil
+			return false
+		}
+		if e.Missao.InstanciaReceptorID != "" && reg.InstanciaReceptorID != e.Missao.InstanciaReceptorID {
+			e.Vinculo = nil
+			return false
+		}
+		if lblInst := strings.TrimSpace(t.Labels["orq.receptor_id"]); lblInst != reg.InstanciaReceptorID {
+			// Label adulterada ou divergente da âncora durável -> recusa imediata.
+			e.Vinculo = nil
+			return false
+		}
+		inst = reg.InstanciaReceptorID
+	} else {
+		inst = strings.TrimSpace(t.Labels["orq.receptor_id"])
+		tentEsperada = strings.TrimSpace(t.Labels["orq.tentativa_id"])
+		if e.LabelsBase != nil {
+			if esp := strings.TrimSpace(e.LabelsBase["orq.tentativa_id"]); esp != "" {
+				if tentEsperada != esp {
+					e.Vinculo = nil
+					return false
+				}
+				tentEsperada = esp
+			}
+		}
+	}
+	if inst == "" || strings.ContainsAny(inst, `/\`) || inst == "." || inst == ".." {
+		e.Vinculo = nil
+		return false
+	}
+	prova, err := runtime.SondarReceptorProva(ctx, e.Core.DirEstado, inst, tentEsperada)
+	if err != nil {
+		e.Vinculo = nil
+		return false
+	}
+	if !validarProvaFisica(prova, info.CoreID, t) {
+		e.Vinculo = nil
+		return false
+	}
+	if e.idInicializacaoReceptor != "" && prova.IdInicializacao != "" && prova.IdInicializacao != e.idInicializacaoReceptor {
 		e.Vinculo = nil
 		return false
 	}
@@ -264,6 +321,25 @@ func (e *ExecHerdrCore) tentarRecuperarVinculo(ctx context.Context, t runtime.Te
 	v.InstanciaReceptorID = inst
 	v.InstanciaFingerprint = t.FingerprintJSON()
 	e.Vinculo = v
+	if prova.IdInicializacao != "" {
+		e.idInicializacaoReceptor = prova.IdInicializacao
+	}
+	return true
+}
+
+func validarProvaFisica(prova runtime.ProvaReceptor, coreID string, t runtime.TerminalInfo) bool {
+	if prova.CoreID != "" && prova.CoreID != coreID {
+		return false
+	}
+	if prova.EnderecoHC != "" && prova.EnderecoHC != t.Address {
+		return false
+	}
+	if prova.TerminalPID > 0 && t.PID > 0 && prova.TerminalPID != t.PID {
+		return false
+	}
+	if prova.TerminalCreatedMs > 0 && t.CreatedMs > 0 && prova.TerminalCreatedMs != t.CreatedMs {
+		return false
+	}
 	return true
 }
 
@@ -296,7 +372,9 @@ func (e *ExecHerdrCore) StartAgente(ctx context.Context, kind, nome, _ string, a
 	}
 	instReceptor := ""
 	if e.UsarReceptor && strings.TrimSpace(e.OrqBin) != "" && e.Core != nil && strings.TrimSpace(e.Core.DirEstado) != "" {
-		if e.Vinculo != nil && strings.TrimSpace(e.Vinculo.InstanciaReceptorID) != "" {
+		if e.Missao != nil && strings.TrimSpace(e.Missao.InstanciaReceptorID) != "" {
+			instReceptor = strings.TrimSpace(e.Missao.InstanciaReceptorID)
+		} else if e.Vinculo != nil && strings.TrimSpace(e.Vinculo.InstanciaReceptorID) != "" {
 			instReceptor = strings.TrimSpace(e.Vinculo.InstanciaReceptorID)
 		} else {
 			instReceptor = runtime.GerarInstanciaID()
@@ -311,17 +389,23 @@ func (e *ExecHerdrCore) StartAgente(ctx context.Context, kind, nome, _ string, a
 	if strings.TrimSpace(kind) != "" {
 		labels["orq.harness"] = strings.TrimSpace(kind)
 	}
-	tentativaID := strings.TrimSpace(labels["orq.tentativa_id"])
-	if tentativaID == "" {
-		tentativaID = strings.TrimSpace(e.ChaveEnvio)
-		if tentativaID == "" {
-			tentativaID = "tent-" + runtime.GerarInstanciaID()
-		}
+	tentativaID := ""
+	if e.Missao != nil && strings.TrimSpace(e.Missao.TentativaID) != "" {
+		tentativaID = strings.TrimSpace(e.Missao.TentativaID)
 		labels["orq.tentativa_id"] = tentativaID
-		if e.LabelsBase == nil {
-			e.LabelsBase = map[string]string{}
+	} else {
+		tentativaID = strings.TrimSpace(labels["orq.tentativa_id"])
+		if tentativaID == "" {
+			tentativaID = strings.TrimSpace(e.ChaveEnvio)
+			if tentativaID == "" {
+				tentativaID = "tent-" + runtime.GerarInstanciaID()
+			}
+			labels["orq.tentativa_id"] = tentativaID
+			if e.LabelsBase == nil {
+				e.LabelsBase = map[string]string{}
+			}
+			e.LabelsBase["orq.tentativa_id"] = tentativaID
 		}
-		e.LabelsBase["orq.tentativa_id"] = tentativaID
 	}
 	// B3 (R4): labels atribuíveis do worker/receptor (sem segredo nem token_envio).
 	if instReceptor != "" {
@@ -329,6 +413,31 @@ func (e *ExecHerdrCore) StartAgente(ctx context.Context, kind, nome, _ string, a
 	}
 	if coreID != "" {
 		labels["orq.core_id"] = coreID
+	}
+
+	// US #180 P2: um único lançador sob trava durável por tentativa ANTES de chamar terminal.run.
+	gravouAncora := false
+	if instReceptor != "" && e.Core != nil && strings.TrimSpace(e.Core.DirEstado) != "" && coreID != "" {
+		regNovo := runtime.RegistroTentativaReceptor{
+			TentativaID:         tentativaID,
+			InstanciaReceptorID: instReceptor,
+			CoreID:              coreID,
+			OndaID:              labels["orq.onda"],
+			US:                  labels["orq.us"],
+			Papel:               labels["orq.papel"],
+			Rodada:              labels["orq.rodada"],
+			Agente:              nome,
+			Harness:             strings.TrimSpace(kind),
+			WorktreeDir:         e.Cwd,
+		}
+		_, criadoPorMim, errReg := runtime.ReservarLancamentoTentativa(e.Core.DirEstado, regNovo)
+		if errReg != nil {
+			return ResultadoStartHerdr{}, fmt.Errorf("falha ao reservar lançamento durável da tentativa %s: %w", tentativaID, errReg)
+		}
+		if !criadoPorMim {
+			return ResultadoStartHerdr{}, fmt.Errorf("lançamento da tentativa %s já foi iniciado anteriormente (reserva retida sem relançar)", tentativaID)
+		}
+		gravouAncora = true
 	}
 
 	if instReceptor != "" {
@@ -390,17 +499,20 @@ func (e *ExecHerdrCore) StartAgente(ctx context.Context, kind, nome, _ string, a
 		return ResultadoStartHerdr{}, fmt.Errorf("terminal %s em spawn_pending sem conclusão (reserva retida)", term.Address)
 	}
 
-	// B3 (R5): o vínculo com o receptor só é preenchido quando a sonda viva confirma que o
-	// socket exclusivo responde pela instância (e tentativa quando conhecida). Se o prazo vencer
-	// sem resposta viva, e.Vinculo permanece nil e o start retorna erro claro.
+	// B3 (R5) / US #180 P2: exige prova versionada viva do receptor cruzada com a identidade
+	// física do terminal e completa a âncora durável write-once sob trava antes de confirmar o start.
 	vinculoPre := e.Vinculo
 	if instReceptor != "" {
+		var provaOK runtime.ProvaReceptor
 		vivo := false
 		limite := time.Now().Add(3 * time.Second)
 		for {
-			if errSonda := runtime.SondarReceptorTentativa(ctx, e.Core.DirEstado, instReceptor, tentativaID); errSonda == nil {
-				vivo = true
-				break
+			if p, errSonda := runtime.SondarReceptorProva(ctx, e.Core.DirEstado, instReceptor, tentativaID); errSonda == nil {
+				if validarProvaFisica(p, coreID, term) {
+					provaOK = p
+					vivo = true
+					break
+				}
 			}
 			if ctx.Err() != nil || time.Now().After(limite) {
 				break
@@ -409,7 +521,14 @@ func (e *ExecHerdrCore) StartAgente(ctx context.Context, kind, nome, _ string, a
 		}
 		if !vivo {
 			e.Vinculo = nil
-			return ResultadoStartHerdr{}, fmt.Errorf("receptor dedicado da instância %s indisponível após start headless (socket não respondeu à sonda viva)", instReceptor)
+			return ResultadoStartHerdr{}, fmt.Errorf("receptor dedicado da instância %s indisponível ou sem prova física compatível após start headless", instReceptor)
+		}
+		e.idInicializacaoReceptor = provaOK.IdInicializacao
+		if gravouAncora && term.Address != "" && term.PID > 0 && term.CreatedMs > 0 {
+			if _, errComp := runtime.CompletarTerminalTentativa(e.Core.DirEstado, tentativaID, instReceptor, coreID, term.Address, term.PID, term.CreatedMs); errComp != nil {
+				e.Vinculo = nil
+				return ResultadoStartHerdr{}, fmt.Errorf("falha ao completar identidade física na âncora durável da tentativa %s: %w", tentativaID, errComp)
+			}
 		}
 	}
 	if instReceptor != "" || vinculoPre != nil {
@@ -530,6 +649,13 @@ func (e *ExecHerdrCore) EnviarPrompt(ctx context.Context, agente, texto, sessaoI
 					Resumo: fmt.Sprintf("terminal %s indisponível na revalidação pré-envio: %v", addr, errObs),
 				}, fmt.Errorf("%w: %v", runtime.ErrInstanciaDiverge, errObs)
 			}
+			if atual.State == "finished" {
+				return ResultadoPromptHerdr{
+					Sinal:  "recusado_sessao_divergente",
+					Agente: agente,
+					Resumo: fmt.Sprintf("terminal %s já está finalizado (finished); entrega recusada", addr),
+				}, fmt.Errorf("%w: terminal finalizado", runtime.ErrInstanciaDiverge)
+			}
 			if errVal := e.ValidarTerminalMissao(ctx, atual, true); errVal != nil {
 				return ResultadoPromptHerdr{
 					Sinal:  "recusado_sessao_divergente",
@@ -550,12 +676,30 @@ func (e *ExecHerdrCore) EnviarPrompt(ctx context.Context, agente, texto, sessaoI
 	if chave == "" {
 		chave = fmt.Sprintf("despacho:%s:%s", agente, sessaoID)
 	}
-	res, err := e.Core.Entregar(ctx, runtime.PedidoEntrega{
-		ChaveOperacao: chave,
-		TipoOperacao:  "despacho",
-		Vinculo:       e.Vinculo,
-		Texto:         texto,
-	})
+	tentEntrega := strings.TrimSpace(sessaoID)
+	if e.Missao != nil && strings.TrimSpace(e.Missao.TentativaID) != "" {
+		tentEntrega = strings.TrimSpace(e.Missao.TentativaID)
+	}
+	ped := runtime.PedidoEntrega{
+		ChaveOperacao:   chave,
+		TipoOperacao:    "despacho",
+		Vinculo:         e.Vinculo,
+		Texto:           texto,
+		TentativaID:     tentEntrega,
+		IdInicializacao: e.idInicializacaoReceptor,
+	}
+	if e.ultimoTerminal != nil {
+		ped.PaneID = e.ultimoTerminal.Address
+		ped.TerminalPID = e.ultimoTerminal.PID
+		ped.TerminalCreatedMs = e.ultimoTerminal.CreatedMs
+	}
+	if e.Vinculo != nil {
+		ped.CoreID = e.Vinculo.CoreID
+		if ped.PaneID == "" {
+			ped.PaneID = e.Vinculo.PaneID
+		}
+	}
+	res, err := e.Core.Entregar(ctx, ped)
 	switch res.Estado {
 	case runtime.EntregaEntregue:
 		return ResultadoPromptHerdr{
@@ -727,10 +871,11 @@ func (e *ExecHerdrCore) ValidarTerminalMissao(ctx context.Context, t runtime.Ter
 	return nil
 }
 
-// AvaliarRetomadaMissao inspeciona TODOS os terminais vivos do core buscando qualquer
+// AvaliarRetomadaMissao inspeciona TODOS os terminais VIVOS do core buscando qualquer
 // correspondência parcial (orq.agente, nome de exibição t.Name, orq.tentativa_id ou pane
-// previamente vinculado) para detectar conflitos e exigir candidato único com identidade
-// completa da missão comprovada ANTES de qualquer persistência ou lançamento (US #180 R3).
+// vinculado) e exige âncora durável local (Opção A — sem exceção por ausência de registro)
+// + candidato único + identidade completa da missão + prova versionada do receptor ANTES
+// de qualquer persistência ou lançamento (US #180 P2).
 func (e *ExecHerdrCore) AvaliarRetomadaMissao(ctx context.Context) (*runtime.TerminalInfo, error) {
 	if e.Core == nil || e.Missao == nil {
 		return nil, nil
@@ -740,17 +885,42 @@ func (e *ExecHerdrCore) AvaliarRetomadaMissao(ctx context.Context) (*runtime.Ter
 		return nil, err
 	}
 	m := e.Missao
+	var reg runtime.RegistroTentativaReceptor
+	temReg := false
+	if strings.TrimSpace(e.Core.DirEstado) != "" && strings.TrimSpace(m.TentativaID) != "" {
+		r, rerr := runtime.LerRegistroTentativa(e.Core.DirEstado, m.TentativaID)
+		if rerr == nil {
+			reg = r
+			temReg = true
+		} else if !errors.Is(rerr, os.ErrNotExist) {
+			return nil, &ErroIdentidadeMissao{
+				Codigo: "destino_invalido",
+				Causa:  fmt.Sprintf("registro durável da tentativa %s corrompido ou ilegível: %v", m.TentativaID, rerr),
+			}
+		}
+	}
+
 	var cands []runtime.TerminalInfo
 	for _, t := range terms {
+		if t.State == "finished" {
+			continue
+		}
 		matchAgente := m.Agente != "" && strings.TrimSpace(t.Labels["orq.agente"]) == m.Agente
 		matchNome := m.Agente != "" && strings.TrimSpace(t.Name) == m.Agente
 		matchTent := m.TentativaID != "" && strings.TrimSpace(t.Labels["orq.tentativa_id"]) == m.TentativaID
 		matchPane := m.PaneID != "" && t.Address == m.PaneID
-		if matchAgente || matchNome || matchTent || matchPane {
+		matchRegPane := temReg && reg.PaneID != "" && t.Address == reg.PaneID
+		if matchAgente || matchNome || matchTent || matchPane || matchRegPane {
 			cands = append(cands, t)
 		}
 	}
 	if len(cands) == 0 {
+		if temReg && reg.LancamentoIniciado {
+			return nil, &ErroIdentidadeMissao{
+				Codigo: "destino_invalido",
+				Causa:  fmt.Sprintf("lançamento da tentativa %q já foi iniciado anteriormente, mas nenhum terminal vivo correspondente foi encontrado (retido sem relançar)", m.TentativaID),
+			}
+		}
 		return nil, nil
 	}
 	if len(cands) > 1 {
@@ -764,8 +934,27 @@ func (e *ExecHerdrCore) AvaliarRetomadaMissao(ctx context.Context) (*runtime.Ter
 	if err != nil {
 		return nil, err
 	}
+	if cand.State == "finished" {
+		return nil, &ErroIdentidadeMissao{
+			Codigo: "destino_invalido",
+			Causa:  fmt.Sprintf("terminal %s já está finalizado e não pode ser adotado para entrega", cand.Address),
+		}
+	}
 	if err := e.ValidarTerminalMissao(ctx, cand, false); err != nil {
 		return nil, err
+	}
+	// Opção A (contrato P2): sem registro durável confiável para esta tentativa, recusa sem exceção!
+	if !temReg {
+		return nil, &ErroIdentidadeMissao{
+			Codigo: "destino_invalido",
+			Causa:  fmt.Sprintf("terminal %s encontrado sem registro durável confiável da tentativa %q (labels nunca estabelecem associação)", cand.Address, m.TentativaID),
+		}
+	}
+	if reg.PaneID != "" && (cand.Address != reg.PaneID || cand.PID != reg.PID || cand.CreatedMs != reg.CreatedMs) {
+		return nil, &ErroIdentidadeMissao{
+			Codigo: "destino_invalido",
+			Causa:  fmt.Sprintf("identidade física do terminal %s diverge da âncora durável da tentativa %q", cand.Address, m.TentativaID),
+		}
 	}
 	if !cand.OciosoComprovado() {
 		return nil, &ErroIdentidadeMissao{
@@ -775,6 +964,15 @@ func (e *ExecHerdrCore) AvaliarRetomadaMissao(ctx context.Context) (*runtime.Ter
 	}
 	if err := e.ValidarTerminalMissao(ctx, cand, true); err != nil {
 		return nil, err
+	}
+	// Se a âncora ainda não tinha pane/PID/created_ms (queda pós-run), completa uma única vez sob trava após prova.
+	if reg.PaneID == "" && cand.Address != "" && cand.PID > 0 && cand.CreatedMs > 0 {
+		if _, cerr := runtime.CompletarTerminalTentativa(e.Core.DirEstado, m.TentativaID, reg.InstanciaReceptorID, reg.CoreID, cand.Address, cand.PID, cand.CreatedMs); cerr != nil {
+			return nil, &ErroIdentidadeMissao{
+				Codigo: "destino_invalido",
+				Causa:  fmt.Sprintf("falha ao completar âncora durável na reconciliação: %v", cerr),
+			}
+		}
 	}
 	cp := cand
 	return &cp, nil
@@ -797,29 +995,40 @@ func (e *ExecHerdrCore) resolverTerminal(ctx context.Context, agente string) (ru
 	if err != nil {
 		return runtime.TerminalInfo{}, err
 	}
-	// Quando Missao está firmada, NUNCA aceita t.Name (nome de exibição) nem fallback por homônimo:
-	// exige correspondência exclusiva de orq.agente + orq.tentativa_id e valida a missão inteira.
+	// US #180 P2 (retomada_historico): separa estritamente terminais vivos de histórico finished.
+	// Terminais finished de OUTRA tentativa são sempre ignorados; finished da própria tentativa
+	// só serve para diagnóstico quando não há nenhum vivo (nunca para entrega).
 	if e.Missao != nil {
 		m := e.Missao
-		var cands []runtime.TerminalInfo
+		var vivos, finPropria []runtime.TerminalInfo
 		for _, t := range terms {
+			tentTerm := strings.TrimSpace(t.Labels["orq.tentativa_id"])
+			if t.State == "finished" {
+				if m.TentativaID != "" && tentTerm == m.TentativaID {
+					finPropria = append(finPropria, t)
+				}
+				continue
+			}
 			matchAgente := m.Agente != "" && strings.TrimSpace(t.Labels["orq.agente"]) == m.Agente
-			matchTent := m.TentativaID != "" && strings.TrimSpace(t.Labels["orq.tentativa_id"]) == m.TentativaID
+			matchTent := m.TentativaID != "" && tentTerm == m.TentativaID
 			matchPane := m.PaneID != "" && t.Address == m.PaneID
 			if matchAgente || matchTent || matchPane {
-				cands = append(cands, t)
+				vivos = append(vivos, t)
 			}
 		}
-		if len(cands) == 0 {
-			return runtime.TerminalInfo{}, fmt.Errorf("%w: agente %s na tentativa %s", runtime.ErrNaoEncontrado, agente, m.TentativaID)
+		if len(vivos) > 1 {
+			return runtime.TerminalInfo{}, fmt.Errorf("%w: múltiplos terminais vivos (%d) candidatos para agente %s na tentativa %s", runtime.ErrInstanciaDiverge, len(vivos), agente, m.TentativaID)
 		}
-		if len(cands) > 1 {
-			return runtime.TerminalInfo{}, fmt.Errorf("%w: múltiplos terminais (%d) candidatos para agente %s na tentativa %s", runtime.ErrInstanciaDiverge, len(cands), agente, m.TentativaID)
+		if len(vivos) == 1 {
+			if errVal := e.ValidarTerminalMissao(ctx, vivos[0], false); errVal != nil {
+				return runtime.TerminalInfo{}, fmt.Errorf("%w: %v", runtime.ErrInstanciaDiverge, errVal)
+			}
+			return vivos[0], nil
 		}
-		if errVal := e.ValidarTerminalMissao(ctx, cands[0], false); errVal != nil {
-			return runtime.TerminalInfo{}, fmt.Errorf("%w: %v", runtime.ErrInstanciaDiverge, errVal)
+		if len(finPropria) == 1 {
+			return finPropria[0], nil
 		}
-		return cands[0], nil
+		return runtime.TerminalInfo{}, fmt.Errorf("%w: agente %s na tentativa %s", runtime.ErrNaoEncontrado, agente, m.TentativaID)
 	}
 
 	tentEsperada := ""
@@ -829,32 +1038,28 @@ func (e *ExecHerdrCore) resolverTerminal(ctx context.Context, agente string) (ru
 	casaAgente := func(t runtime.TerminalInfo) bool {
 		return t.Labels["orq.agente"] == agente || t.Labels["orq.tentativa_id"] == agente || t.Address == agente
 	}
-	if tentEsperada != "" {
-		var cands []runtime.TerminalInfo
-		for _, t := range terms {
-			if strings.TrimSpace(t.Labels["orq.tentativa_id"]) == tentEsperada && casaAgente(t) {
-				cands = append(cands, t)
-			}
-		}
-		if len(cands) == 1 {
-			return cands[0], nil
-		}
-		if len(cands) > 1 {
-			return runtime.TerminalInfo{}, fmt.Errorf("%w: múltiplos terminais (%d) para agente %s na tentativa %s", runtime.ErrInstanciaDiverge, len(cands), agente, tentEsperada)
-		}
-		return runtime.TerminalInfo{}, fmt.Errorf("%w: agente %s na tentativa %s", runtime.ErrNaoEncontrado, agente, tentEsperada)
-	}
-	var cands []runtime.TerminalInfo
+	var vivos, fin []runtime.TerminalInfo
 	for _, t := range terms {
-		if casaAgente(t) {
-			cands = append(cands, t)
+		if !casaAgente(t) {
+			continue
+		}
+		if tentEsperada != "" && strings.TrimSpace(t.Labels["orq.tentativa_id"]) != tentEsperada {
+			continue
+		}
+		if t.State == "finished" {
+			fin = append(fin, t)
+		} else {
+			vivos = append(vivos, t)
 		}
 	}
-	if len(cands) == 1 {
-		return cands[0], nil
+	if len(vivos) == 1 {
+		return vivos[0], nil
 	}
-	if len(cands) > 1 {
-		return runtime.TerminalInfo{}, fmt.Errorf("%w: múltiplos terminais (%d) candidatos para agente %s", runtime.ErrInstanciaDiverge, len(cands), agente)
+	if len(vivos) > 1 {
+		return runtime.TerminalInfo{}, fmt.Errorf("%w: múltiplos terminais vivos (%d) candidatos para agente %s", runtime.ErrInstanciaDiverge, len(vivos), agente)
+	}
+	if len(fin) == 1 {
+		return fin[0], nil
 	}
 	return runtime.TerminalInfo{}, fmt.Errorf("%w: agente %s", runtime.ErrNaoEncontrado, agente)
 }

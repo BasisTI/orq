@@ -424,6 +424,34 @@ done
 		RaizesLimpeza:    limpeza.Raizes{Trabalho: trabDir, Tmp: tmpLimpeza},
 	}
 
+	// Reprodução exata da R3 (historico.go): cria terminal histórico /bin/true (finished, rm=false)
+	// com mesmo orq.agente e tentativa anterior (desp-99-r1-t1) ANTES do despacho; não pode
+	// impedir lançamento nem retomada do único worker vivo da tentativa atual!
+	termHist, err := hcReal.ExecutarHeadless(ctx, runtime.OpcoesRun{
+		Argv:          []string{"/bin/true"},
+		Cwd:           wtDir,
+		Labels:        map[string]string{"orq.agente": optsDesp.AgenteNome, "orq.tentativa_id": "desp-99-r1-t1"},
+		OutliveParent: true,
+		NoNotify:      true,
+		Keep:          false,
+		Rm:            false,
+	})
+	if err != nil {
+		t.Fatalf("criar terminal histórico finished: %v", err)
+	}
+	terminaisCriados = append(terminaisCriados, termHist.Address)
+	deadlineHist := time.Now().Add(5 * time.Second)
+	for {
+		cur, gerr := hcReal.ObterTerminal(ctx, termHist.Address)
+		if gerr == nil && cur.State == "finished" {
+			break
+		}
+		if time.Now().After(deadlineHist) {
+			t.Fatalf("terminal histórico %s não finalizou em 5s", termHist.Address)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
 	// Monta ExecHerdrCore como na CLI (com Parent real do coordenador, SEM pré-carregar orq.tentativa_id).
 	adHerdr1 := &despacho.ExecHerdrCore{
 		Core:         hcReal,
@@ -443,16 +471,18 @@ done
 	}
 	// Registra o terminal do worker criado para o cleanup isolado.
 	workerPaneReal := ""
+	workerReceptorOriginal := ""
 	if tsPos1, lerr := hcReal.ListarTerminais(ctx, false); lerr == nil {
 		for _, tm := range tsPos1 {
 			if tm.Address != paneCoordReal {
 				terminaisCriados = append(terminaisCriados, tm.Address)
 				workerPaneReal = tm.Address
+				workerReceptorOriginal = tm.Labels["orq.receptor_id"]
 			}
 		}
 	}
-	if workerPaneReal == "" {
-		t.Fatal("worker não localizado no hc real após 1o despacho")
+	if workerPaneReal == "" || workerReceptorOriginal == "" {
+		t.Fatalf("worker não localizado no hc real após 1o despacho (pane=%q receptor=%q)", workerPaneReal, workerReceptorOriginal)
 	}
 	// Aguarda o worker reportar OSC 7501 idle no hc 0.1.23 real.
 	deadlineIdle := time.Now().Add(5 * time.Second)
@@ -472,6 +502,47 @@ done
 			t.Fatal("worker no hc real não reportou OSC 7501 idle em 5s")
 		}
 		time.Sleep(40 * time.Millisecond)
+	}
+
+	// Controle negativo R4 (reprodução exata da R3 — receptor.go) no hc 0.1.23 real:
+	// altera SOMENTE orq.receptor_id do worker para o receptor vivo do COORDENADOR (instCoord);
+	// retomada DEVE recusar com 0 consumos no coordenador, 0 no worker e 0 novos terminais!
+	cmdMutRcp := exec.CommandContext(ctx, hcBin, "label", workerPaneReal, "orq.receptor_id="+instCoord)
+	cmdMutRcp.Env = aplicarEnvTG180(os.Environ(), hcEnvMap)
+	if outMut, errMut := cmdMutRcp.CombinedOutput(); errMut != nil {
+		t.Fatalf("hc label troca receptor para coordenador: %v (%s)", errMut, string(outMut))
+	}
+	adTrocaRcp := &despacho.ExecHerdrCore{
+		Core:         hcReal,
+		Parent:       paneCoordReal,
+		Cwd:          wtDir,
+		EnvWorker:    map[string]string{"PATH": binDir + ":" + os.Getenv("PATH")},
+		LabelsBase:   map[string]string{"orq.onda": fmt.Sprintf("%d", onda.ID)},
+		OrqBin:       orqReal,
+		UsarReceptor: true,
+	}
+	if resX, errTroca := despacho.ExecutarDespacho(ctx, st, &coord, despacho.Adaptadores{
+		Herdr: adTrocaRcp,
+		Git:   &fakeGitTG180{headSHA: sha, branch: "TG-180"},
+	}, optsDesp); errTroca == nil {
+		bCoord, _ := os.ReadFile(coordLog)
+		bWork, _ := os.ReadFile(workerLog)
+		t.Fatalf("troca de receptor para coordenador deveria ter sido recusada: envio=%v pane=%s coordRecebeu=%v bytesWorker=%d",
+			resX.PromptEnviado, resX.PaneID, strings.Contains(string(bCoord), optsDesp.PromptTexto), len(bWork))
+	}
+	if bCoord, errC := os.ReadFile(coordLog); errC == nil && strings.Contains(string(bCoord), optsDesp.PromptTexto) {
+		t.Fatal("coordenador recebeu prompt do executor após troca de orq.receptor_id")
+	}
+	if _, statErr := os.Stat(workerLog); statErr == nil {
+		if n := len(lerLinhasNaoVaziasTG180(t, workerLog)); n != 0 {
+			t.Fatalf("worker não podia consumir prompt após troca de receptor: n=%d", n)
+		}
+	}
+	// Restaura orq.receptor_id original do worker.
+	cmdRestRcp := exec.CommandContext(ctx, hcBin, "label", workerPaneReal, "orq.receptor_id="+workerReceptorOriginal)
+	cmdRestRcp.Env = aplicarEnvTG180(os.Environ(), hcEnvMap)
+	if outRest, errRest := cmdRestRcp.CombinedOutput(); errRest != nil {
+		t.Fatalf("hc label restauração receptor: %v (%s)", errRest, string(outRest))
 	}
 
 	// Controle negativo R3 no hc 0.1.23 real: altera labels de US, onda e papel via `hc label`
