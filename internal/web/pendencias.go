@@ -89,14 +89,12 @@ func (s *Servidor) completarOndas(ctx context.Context, ondas map[int64]infoOnda,
 // pendencias atende /pendencias: a aba Pendências, com o filtro em cascata na URL. Com HX-Request
 // devolve só o #pend-conteudo; com HX-History-Restore-Request, a página inteira.
 func (s *Servidor) pendencias(w http.ResponseWriter, r *http.Request) {
-	snap, err := s.fonte().Snapshot(r.Context(), false)
+	pw, err := s.fonte().PendenciasWeb(r.Context())
 	if err != nil {
 		s.falha(w, r, err, "/")
 		return
 	}
-	ondas := infosOndasDe(snap)
-	s.completarOndas(r.Context(), ondas, snap.PendenciasAbertas...)
-	v := vistaPendenciasComOndas(snap, s.agora(), filtroDe(r.URL.Query(), idDe(r)), ehGerente(r), ondas)
+	v := vistaPendenciasDe(pw, s.agora(), filtroDe(r.URL.Query(), idDe(r)), ehGerente(r))
 	w.Header().Add("Vary", "HX-Request, HX-History-Restore-Request")
 	if !ehFragmento(r) {
 		// Valor impossível na URL (onda encerrada, link velho, endereço à mão): a lista abre sem ele.
@@ -105,7 +103,7 @@ func (s *Servidor) pendencias(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.pagina(w, http.StatusOK, "pendencias", pendenciasPagina{
-			base:       base{Recorte: recorteWeb(r), Titulo: "Pendências", Usuario: usuarioDe(r), Cheia: true, Maquinas: topoMaquinas(snap.Maquinas, ehGerente(r))},
+			base:       base{Recorte: recorteWeb(r), Titulo: "Pendências", Usuario: usuarioDe(r), Cheia: true, Maquinas: topoMaquinas(pw.Maquinas, ehGerente(r))},
 			Pendencias: v,
 			Abas:       v.Abas,
 		})
@@ -124,8 +122,8 @@ func (s *Servidor) pendencias(w http.ResponseWriter, r *http.Request) {
 // vivoPendencias é o /vivo da aba Pendências (spec §6): só as contagens das abas, a idade dos
 // dados e, se a lista é a que a página tem, os contadores dos grupos. Se a lista mudou (pendência
 // nova, resolvida, onda nova), nada é inserido nem movido: a resposta traz o aviso.
-func (s *Servidor) vivoPendencias(w http.ResponseWriter, snap central.Snapshot, q url.Values, aba AbaAtual, gerente bool, eu string) {
-	v := vistaPendencias(snap, s.agora(), filtroDe(aba.Query, eu), gerente)
+func (s *Servidor) vivoPendencias(w http.ResponseWriter, pw central.PendenciasWeb, q url.Values, aba AbaAtual, gerente bool, eu string) {
+	v := vistaPendenciasDe(pw, s.agora(), filtroDe(aba.Query, eu), gerente)
 	abas := conjunto(q.Get("a"))
 	var as []Aba
 	for _, a := range v.Abas {
@@ -135,7 +133,7 @@ func (s *Servidor) vivoPendencias(w http.ResponseWriter, snap central.Snapshot, 
 		}
 	}
 	v.Abas, v.FontesOob = as, true
-	v.TopoOob = topoMaquinas(snap.Maquinas, gerente)
+	v.TopoOob = topoMaquinas(pw.Maquinas, gerente)
 	v.TopoOob.Oob = true
 	v.Igual = q.Get("v") == v.Hash && q.Get("comp") == v.Composicao()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -230,8 +228,8 @@ func (s *Servidor) corpo(w http.ResponseWriter, r *http.Request) {
 	d := s.dadosCorpo(p, ref, r.URL.Query().Get("trocar") == "1")
 	ondas := map[int64]infoOnda{}
 	var tons map[string]int
-	if snap, err := s.fonte().Snapshot(r.Context(), false); err == nil {
-		ondas, tons = infosOndasDe(snap), tonsDe(snap)
+	if pw, err := s.fonte().PendenciasWeb(r.Context()); err == nil {
+		ondas, tons = infosOndasDePendenciasWeb(pw), tonsDeProjetos(pw.Projetos)
 	}
 	s.completarOndas(r.Context(), ondas, p)
 	d.Contexto = contextoPendDe(p, ondas, tons)
@@ -277,68 +275,69 @@ func (s *Servidor) respostaFragmento(w http.ResponseWriter, r *http.Request, p c
 		d.Aviso = "Resposta trocada: " + p.ID + ". O coordenador é avisado."
 	}
 	aba := abaDe(r.Header.Get("HX-Current-URL"))
-	sw, err := s.fonte().SnapshotWeb(r.Context(), false)
-	snap := sw.Snapshot
-	switch {
-	case err != nil:
-		if aba.Tipo == abaDePend {
+	if aba.Tipo == abaDePend {
+		pw, err := s.fonte().PendenciasWeb(r.Context())
+		if err != nil {
 			ondas := map[int64]infoOnda{}
 			s.completarOndas(r.Context(), ondas, p)
 			d.Item.Contexto = contextoPendDe(p, ondas, nil)
 			d.Item.Contexto.semDonoProprio(idDe(r))
-		}
-	case aba.Tipo == abaDeTodos || aba.Tipo == abaDeProjeto:
-		// Contagem do servidor, idempotente: serve também à troca de resposta.
-		c := vistaCentralComPanes(sw.Snapshot, sw.PanesCoord, agora, filtroDaAba(aba, r))
-		d.AbaPend = abaPendencias(c.Abas)
-		c.Situacao.Oob = true
-		d.Situacao = &c.Situacao
-		for _, o := range c.Ondas {
-			if o.ID != p.OndaID {
-				continue
+		} else {
+			ondas := infosOndasDePendenciasWeb(pw)
+			s.completarOndas(r.Context(), ondas, p)
+			d.Item.Contexto = contextoPendDe(p, ondas, tonsDeProjetos(pw.Projetos))
+			v := vistaPendenciasDe(pw, agora, filtroDe(aba.Query, idDe(r)), ehGerente(r))
+			// O item respondido segue a regra da lista em que ele entra: com dono só se ela tem o de outra pessoa.
+			soDonosDeOutros(idDe(r), v.Esperam, v.Respondidas, []PendItem{d.Item})
+			d.AbaPend = abaPendencias(v.Abas)
+			// Quem decide se o item muda de grupo é a página que fez o pedido (a composição que ela
+			// mandou), não o banco: a versão da resposta não diz em que grupo o item está na tela.
+			e, rs, ok := lerComp(r.PostForm.Get("comp"))
+			if !ok && !trocou {
+				// Sem composição (cliente sem o campo): o primeiro envio move o item, a troca não.
+				rs = nil
+				for _, it := range v.Respondidas {
+					if it.Anchor != d.Item.Anchor {
+						rs = append(rs, it.Anchor)
+					}
+				}
+				e = []string{d.Item.Anchor}
+				for _, it := range v.Esperam {
+					e = append(e, it.Anchor)
+				}
+				ok = true
 			}
-			o.Oob = true
-			d.Onda = &o
-			anchor := "us-" + p.RefUS().Projeto + "-" + strconv.Itoa(p.RefUS().Ref)
-			for _, u := range o.US {
-				if u.Anchor == anchor {
-					u.Oob = true
-					d.US = &u
+			if ok && contemStr(e, d.Item.Anchor) {
+				e = tirarStr(e, d.Item.Anchor)
+				rs = append(rs, d.Item.Anchor)
+				d.Principal, d.Mover = false, true
+				d.Comp, d.NEsp, d.NResp = montarComp(e, rs), len(e), len(rs)
+			} else if ok {
+				d.Comp = montarComp(e, rs)
+			}
+		}
+	} else {
+		sw, err := s.fonte().SnapshotWeb(r.Context(), false)
+		if err == nil && (aba.Tipo == abaDeTodos || aba.Tipo == abaDeProjeto) {
+			// Contagem do servidor, idempotente: serve também à troca de resposta.
+			c := vistaCentralComPanes(sw.Snapshot, sw.PanesCoord, agora, filtroDaAba(aba, r))
+			d.AbaPend = abaPendencias(c.Abas)
+			c.Situacao.Oob = true
+			d.Situacao = &c.Situacao
+			for _, o := range c.Ondas {
+				if o.ID != p.OndaID {
+					continue
+				}
+				o.Oob = true
+				d.Onda = &o
+				anchor := "us-" + p.RefUS().Projeto + "-" + strconv.Itoa(p.RefUS().Ref)
+				for _, u := range o.US {
+					if u.Anchor == anchor {
+						u.Oob = true
+						d.US = &u
+					}
 				}
 			}
-		}
-	case aba.Tipo == abaDePend:
-		ondas := infosOndasDe(snap)
-		s.completarOndas(r.Context(), ondas, p)
-		d.Item.Contexto = contextoPendDe(p, ondas, tonsDe(snap))
-		v := vistaPendenciasComOndas(snap, agora, filtroDe(aba.Query, idDe(r)), ehGerente(r), ondas)
-		// O item respondido segue a regra da lista em que ele entra: com dono só se ela tem o de outra pessoa.
-		soDonosDeOutros(idDe(r), v.Esperam, v.Respondidas, []PendItem{d.Item})
-		d.AbaPend = abaPendencias(v.Abas)
-		// Quem decide se o item muda de grupo é a página que fez o pedido (a composição que ela
-		// mandou), não o banco: a versão da resposta não diz em que grupo o item está na tela.
-		e, rs, ok := lerComp(r.PostForm.Get("comp"))
-		if !ok && !trocou {
-			// Sem composição (cliente sem o campo): o primeiro envio move o item, a troca não.
-			rs = nil
-			for _, it := range v.Respondidas {
-				if it.Anchor != d.Item.Anchor {
-					rs = append(rs, it.Anchor)
-				}
-			}
-			e = []string{d.Item.Anchor}
-			for _, it := range v.Esperam {
-				e = append(e, it.Anchor)
-			}
-			ok = true
-		}
-		if ok && contemStr(e, d.Item.Anchor) {
-			e = tirarStr(e, d.Item.Anchor)
-			rs = append(rs, d.Item.Anchor)
-			d.Principal, d.Mover = false, true
-			d.Comp, d.NEsp, d.NResp = montarComp(e, rs), len(e), len(rs)
-		} else if ok {
-			d.Comp = montarComp(e, rs)
 		}
 	}
 	if d.AbaPend != nil {

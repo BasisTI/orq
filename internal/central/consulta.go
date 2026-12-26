@@ -30,6 +30,33 @@ func (c conexao) ExecContext(ctx context.Context, q string, args ...any) (sql.Re
 	return c.e.ExecContext(ctx, posicional(q), args...)
 }
 
+type executorObs struct {
+	e   executor
+	obs func(string)
+}
+
+func (x executorObs) QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
+	x.obs(q)
+	return x.e.QueryContext(ctx, q, args...)
+}
+
+func (x executorObs) QueryRowContext(ctx context.Context, q string, args ...any) *sql.Row {
+	x.obs(q)
+	return x.e.QueryRowContext(ctx, q, args...)
+}
+
+func (x executorObs) ExecContext(ctx context.Context, q string, args ...any) (sql.Result, error) {
+	x.obs(q)
+	return x.e.ExecContext(ctx, q, args...)
+}
+
+func (s *Store) novaConexao(e executor) conexao {
+	if s.ObservadorSQL != nil {
+		return conexao{executorObs{e: e, obs: s.ObservadorSQL}}
+	}
+	return conexao{e}
+}
+
 // tx é uma transação do Store.
 type tx struct {
 	conexao
