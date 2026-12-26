@@ -79,6 +79,7 @@ func (a *App) coordCmd() *cobra.Command {
 
 func (a *App) ondaCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "onda", Short: "Cria, amplia, consulta e encerra ondas de US"}
+	cmd.AddCommand(a.vigilanciaCmd())
 
 	var projeto, us, ate, ordem, nome, modeloOnda, esforcoOnda string
 	var depende []string

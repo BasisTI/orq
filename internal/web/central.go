@@ -256,6 +256,8 @@ var camposDoDiario = map[string][]string{
 	"us.telemetria":               {"ciclo", "rodada", "tipo", "chave", "origem_em", "observado_em", "papel", "modelo", "esforco", "familia", "sha", "referencia", "causa", "observacao"},
 	"mr.add":                      {"url", "projeto_path", "iid", "iac"},
 	"mr.rm":                       {"url"},
+	"vigilancia.alerta":           {"ocorrencia", "ciclo", "motivo", "rodada", "papel", "idade_s", "acao", "evidencia", "estado_coordenador"},
+	"vigilancia.resolvida":        {"ocorrencia", "ciclo", "motivo", "rodada", "papel", "idade_s", "acao", "evidencia", "estado_coordenador"},
 	"mr.estado":                   {"url", "de", "para"},
 	"mr.precondicao":              {"url", "de", "para"},
 	"spec.registrar":              {"caminho", "mr_url", "mr_ligada", "substituiu", "anterior"},

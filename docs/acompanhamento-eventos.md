@@ -31,3 +31,70 @@ Este documento descreve os contratos de acompanhamento por eventos com cursor pe
   - um processo `orq servidor` v18 **já aberto** antes da migração mantém leituras compatíveis na Store e recusa qualquer escrita com `banco_somente_leitura`;
   - um **novo processo** `orq servidor` v18 recusa iniciar (`exit 4`, `banco_somente_leitura`), pois `internal/cli/servidor.go` exige capacidade de escrita no arranque;
   - rotas cuja autenticação escreve (`ultimo_uso`) ficam indisponíveis para escrita durante o rollback, devendo-se retornar ao binário v19 (schema 32) para retomar operações com reconciliação.
+
+## 5. Vigilância passiva por US (#167)
+
+Use `orq onda vigilancia 457 --us orq/148` para consultar uma US ou omita
+`--us` para listar a onda. A consulta aceita `--output json` e não confirma
+lotes. Mostra a idade do fato, o tempo observado, o estado do coordenador,
+as entregas por PR, o motivo e a ação sugerida. O ID da ocorrência liga a
+consulta aos registros `vigilancia.alerta` e `vigilancia.resolvida` do diário.
+
+O daemon identificado avalia as ondas próprias da máquina, inclusive sem reservas.
+O servidor serializa a avaliação e a gravação do diário por transação. A chave
+é onda, projeto, referência e ciclo. Uma mudança de motivo conserva a ocorrência.
+Na retomada, espera legítima, encerramento ou fim do alvo, o servidor registra
+a causa da resolução. A manutenção recolhe até 64 ocorrências encerradas por
+passada, mesmo quando já não há ondas abertas no snapshot.
+
+### Como interpretar o sinal
+
+- Um worker em execução, inclusive com filhos ativos, exige observação recente e
+  vínculo confirmado com a tentativa. Uma reserva retida após o vencimento
+  continua servindo de evidência. Sem observação local, confira a configuração
+  de `ORQ_HERDR_WORKERS_SCRIPT` e `ORQ_VALIDAR_RELATORIO_SCRIPT`.
+- Uma oferta válida do consumidor `coordenador`, mesmo vazia, cobre a onda ou a
+  US no ciclo vigente. A Store agrupa atualizações em intervalos de 20 s.
+  Outra máquina, leitura pura, outro consumidor ou oferta em reconciliação
+  ficam de fora. Sem sinal operacional prévio, uma renovação recente da reserva
+  ainda vigente cobre apenas o worker daquela tentativa.
+- Uma entrega válida pendente tem prioridade. Ler o evento, confirmar o cursor
+  ou renovar a reserva não comprova processamento. A Store verifica a cabeça
+  de cada PR, a versão, a rodada, o ciclo e a tentativa. Uma revisão manual
+  sem identificação da PR só serve para PR única. Sem SHA, precisa ter
+  vínculo com a reserva ou, na ausência de vínculo, data igual ou posterior
+  à entrega. Uma invalidação precisa ser posterior na sequência e corresponder
+  à tentativa, versão e PR informada. Uma resposta parcial da forja preserva
+  a idade do último SHA observado enquanto a PR continua aberta. Uma transição presa em
+  `em_andamento` continua pendente. O relatório validado depois do vencimento
+  fica em `vigilancia_entrega`, fora do fluxo acionável. Não libera capacidade
+  nem autoriza nova execução.
+- Dependências, ordem estrita, decisões abertas e pendências com resposta ainda
+  devida explicam a espera. Em qualquer status aberto, o último registro
+  de espera explícita precisa ser posterior às entregas pendentes para
+  justificá-las. Atualizar outro campo da US não renova essa espera. Em lote, importa a resposta de cada item.
+  A presença do pane por si só não comprova acompanhamento. Sem pane registrado
+  o diagnóstico informa `sem_pane`. Atividade manual sem sinal observável pode
+  exigir conferência humana.
+
+### Tempo e compatibilidade
+
+A janela começa na primeira observação confiável. O limiar é de 10 minutos,
+ou 20 minutos quando o coordenador está trabalhando sem progresso atribuível.
+O relógio é o da Store. Despacho, transição, mudança de status, revisão
+e tratamento de pendências contam como progresso na US. A importação
+automática de pendência fica de fora. Criação e renovação de reserva contam
+somente para o worker da tentativa. Com o coordenador em `working`, o alerta
+aos 20 minutos informa falta de evidência no alvo.
+Uma leitura vencida do Herdr, uma amostra repetida do worker ou uma falha
+transitória pausam a contagem até a próxima confirmação saudável. Mais de 90 segundos sem amostra válida, regressão
+do relógio, máquina offline ou suspensão interrompem a janela. Perda de sinal
+preserva a ocorrência como `nao_confirmado` e mantém sua data de início. A vigilância nunca envia prompts,
+executa transições ou recupera cursores. A retomada multi-onda cabe à #168.
+
+A API v20 aceita clientes v18–20. Os RPCs `AvaliarVigilancia`,
+`RegistrarEntregaVencida` e `ConsultarVigilancia` exigem v20. Atualize o servidor
+antes dos clientes. Um daemon v18/v19 online aparece como `cobertura_ausente`.
+A migration 0033 preserva leitor mínimo 17 e escritor mínimo 32. Um servidor
+schema 32 pode escrever durante rollback, sem alimentar a vigilância. Ao
+retornar, revalide o sinal e respeite a lacuna de continuidade.

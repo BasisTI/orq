@@ -594,6 +594,16 @@ func (c *Cliente) ConsultarTransicaoExecucao(ctx context.Context, coord *central
 	return um[[]central.TransicaoExecucao](ctx, c, "ConsultarTransicaoExecucao", coord, f)
 }
 
+func (c *Cliente) AvaliarVigilancia(ctx context.Context, ondaID int64) error {
+	return c.nenhum(ctx, "AvaliarVigilancia", ondaID)
+}
+func (c *Cliente) ConsultarVigilancia(ctx context.Context, ondaID int64, us *refs.US) ([]central.DiagnosticoVigilancia, error) {
+	return um[[]central.DiagnosticoVigilancia](ctx, c, "ConsultarVigilancia", ondaID, us)
+}
+func (c *Cliente) RegistrarEntregaVencida(ctx context.Context, obs central.ObservacaoLocalAcompanhamento) error {
+	return c.nenhum(ctx, "RegistrarEntregaVencida", obs)
+}
+
 func (c *Cliente) RegistrarObservacaoAcompanhamento(ctx context.Context, obs central.ObservacaoLocalAcompanhamento) (central.EventoAcompanhamento, bool, error) {
 	return dois[central.EventoAcompanhamento, bool](ctx, c, "RegistrarObservacaoAcompanhamento", obs)
 }
