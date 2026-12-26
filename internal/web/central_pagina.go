@@ -52,17 +52,22 @@ func (s *Servidor) projeto(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Servidor) mostrarCentral(w http.ResponseWriter, r *http.Request, slug string) {
-	// O snapshot é lido uma vez e serve a página inteira (spec §2.1).
-	// A aba Todos usa SnapshotCentralWeb (consultas em lote, US #174); rotas de projeto por slug
-	// seguem no caminho geral até o escopo da #175.
+	// O snapshot é lido uma vez numa única transação e serve a página inteira (spec §2.1).
+	// A aba Todos usa SnapshotCentralWeb (#174); rotas /projeto/{slug} usam SnapshotProjetoWeb (#175).
 	var (
-		sw  central.SnapshotWeb
-		err error
+		sw   central.SnapshotWeb
+		abas []Aba
+		err  error
 	)
 	if slug == "" {
 		sw, err = s.fonte().SnapshotCentralWeb(r.Context())
 	} else {
-		sw, err = s.fonte().SnapshotWeb(r.Context(), false)
+		var spw central.SnapshotProjetoWeb
+		spw, err = s.fonte().SnapshotProjetoWeb(r.Context(), slug)
+		sw = spw.SnapshotWeb
+		if err == nil {
+			abas = abasDeResumo(spw.ResumoAbas, abaProjeto+slug)
+		}
 	}
 	if err != nil {
 		s.falha(w, r, err, "/")
@@ -72,7 +77,7 @@ func (s *Servidor) mostrarCentral(w http.ResponseWriter, r *http.Request, slug s
 	if slug == "" {
 		f.Usuario = r.URL.Query().Get("usuario")
 	}
-	c := vistaCentralComPanes(sw.Snapshot, sw.PanesCoord, s.agora(), f)
+	c := vistaCentralComPanesEAbas(sw.Snapshot, sw.PanesCoord, abas, s.agora(), f)
 	// Valor impossível na URL: a lista abre sem ele, como nos filtros das pendências.
 	if c.Normalizado {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -187,7 +192,21 @@ func (s *Servidor) vivo(w http.ResponseWriter, r *http.Request) {
 		s.vivoPendencias(w, sw.Snapshot, q, aba, ehGerente(r), idDe(r))
 		return
 	}
-	sw, err := s.fonte().SnapshotCentralWeb(r.Context())
+	var (
+		sw      central.SnapshotWeb
+		abasOob []Aba
+		err     error
+	)
+	if aba.Tipo == abaDeProjeto {
+		var spw central.SnapshotProjetoWeb
+		spw, err = s.fonte().SnapshotProjetoWeb(r.Context(), aba.Projeto)
+		sw = spw.SnapshotWeb
+		if err == nil {
+			abasOob = abasDeResumo(spw.ResumoAbas, abaProjeto+aba.Projeto)
+		}
+	} else {
+		sw, err = s.fonte().SnapshotCentralWeb(r.Context())
+	}
 	if err != nil {
 		// hx-swap="none": o erro não troca nada na página; o próximo ciclo tenta de novo.
 		if s.Log != nil {
@@ -196,7 +215,7 @@ func (s *Servidor) vivo(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "indisponível", http.StatusServiceUnavailable)
 		return
 	}
-	c := vistaCentralComPanes(sw.Snapshot, sw.PanesCoord, s.agora(), filtroDaAba(aba, r))
+	c := vistaCentralComPanesEAbas(sw.Snapshot, sw.PanesCoord, abasOob, s.agora(), filtroDaAba(aba, r))
 	igual := q.Get("v") == c.Hash
 	ondas, us, abas := conjunto(q.Get("o")), conjunto(q.Get("u")), conjunto(q.Get("a"))
 	tem := pendDaPagina(q["pi"])

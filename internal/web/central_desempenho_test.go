@@ -27,6 +27,7 @@ func strPtr(s string) *string { return &s }
 type fonteControleCentral struct {
 	Fonte
 	chamadasCentralWeb atomic.Int64
+	chamadasProjetoWeb atomic.Int64
 	chamadasWeb        atomic.Int64
 	usarAntigo         bool
 }
@@ -37,6 +38,11 @@ func (f *fonteControleCentral) SnapshotCentralWeb(ctx context.Context) (central.
 		return f.Fonte.SnapshotWeb(ctx, false)
 	}
 	return f.Fonte.SnapshotCentralWeb(ctx)
+}
+
+func (f *fonteControleCentral) SnapshotProjetoWeb(ctx context.Context, slug string) (central.SnapshotProjetoWeb, error) {
+	f.chamadasProjetoWeb.Add(1)
+	return f.Fonte.SnapshotProjetoWeb(ctx, slug)
 }
 
 func (f *fonteControleCentral) SnapshotWeb(ctx context.Context, incluirEncerradas bool) (central.SnapshotWeb, error) {
@@ -313,26 +319,29 @@ func TestCentralTodosEVivoEquivalenciaHTML(t *testing.T) {
 		t.Fatalf("divergência em /vivo (Todos): status %d vs %d, len %d vs %d", cAnt, cNov, len(bAnt), len(bNov))
 	}
 
-	// 3. Limites de escopo do contrato: /projeto/{slug} (#175) e /vivo de pendências (#176)
-	// não devem usar SnapshotCentralWeb. No ramo de pendências, não acoplamos ao contador de
-	// SnapshotWeb porque #176 troca esse ramo por PendenciasWeb.
+	// 3. Limites de escopo do contrato: /projeto/{slug} usa SnapshotProjetoWeb (#175), e /vivo de
+	// pendências (#176) não deve usar SnapshotCentralWeb nem SnapshotProjetoWeb.
 	antesWeb := fcNovo.chamadasWeb.Load()
 	antesCentral := fcNovo.chamadasCentralWeb.Load()
+	antesProjeto := fcNovo.chamadasProjetoWeb.Load()
 	codeProj, _, _ := fazerGET(hNovo, cookieGerente, "/projeto/orq", nil)
 	if codeProj != http.StatusOK {
 		t.Fatalf("GET /projeto/orq = %d", codeProj)
 	}
-	if fcNovo.chamadasWeb.Load() != antesWeb+1 || fcNovo.chamadasCentralWeb.Load() != antesCentral {
-		t.Fatalf("/projeto/orq deve manter SnapshotWeb (web=%d->%d, central=%d->%d)", antesWeb, fcNovo.chamadasWeb.Load(), antesCentral, fcNovo.chamadasCentralWeb.Load())
+	if fcNovo.chamadasProjetoWeb.Load() != antesProjeto+1 || fcNovo.chamadasCentralWeb.Load() != antesCentral || fcNovo.chamadasWeb.Load() != antesWeb {
+		t.Fatalf("/projeto/orq deve usar SnapshotProjetoWeb (projeto=%d->%d, central=%d->%d, web=%d->%d)",
+			antesProjeto, fcNovo.chamadasProjetoWeb.Load(), antesCentral, fcNovo.chamadasCentralWeb.Load(), antesWeb, fcNovo.chamadasWeb.Load())
 	}
 
 	antesCentral = fcNovo.chamadasCentralWeb.Load()
+	antesProjeto = fcNovo.chamadasProjetoWeb.Load()
 	codeVivoPend, _, _ := fazerGET(hNovo, cookieGerente, "/vivo?v=abc", map[string]string{"HX-Current-URL": "https://pend.exemplo/pendencias"})
 	if codeVivoPend != http.StatusOK {
 		t.Fatalf("GET /vivo (pendencias) = %d", codeVivoPend)
 	}
-	if fcNovo.chamadasCentralWeb.Load() != antesCentral {
-		t.Fatalf("/vivo (pendencias) não deve usar SnapshotCentralWeb (central=%d->%d)", antesCentral, fcNovo.chamadasCentralWeb.Load())
+	if fcNovo.chamadasCentralWeb.Load() != antesCentral || fcNovo.chamadasProjetoWeb.Load() != antesProjeto {
+		t.Fatalf("/vivo (pendencias) não deve usar SnapshotCentralWeb nem SnapshotProjetoWeb (central=%d->%d, projeto=%d->%d)",
+			antesCentral, fcNovo.chamadasCentralWeb.Load(), antesProjeto, fcNovo.chamadasProjetoWeb.Load())
 	}
 }
 

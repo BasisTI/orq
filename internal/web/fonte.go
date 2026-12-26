@@ -16,6 +16,7 @@ type Fonte interface {
 	Snapshot(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
 	SnapshotWeb(ctx context.Context, incluirEncerradas bool) (central.SnapshotWeb, error)
 	SnapshotCentralWeb(ctx context.Context) (central.SnapshotWeb, error)
+	SnapshotProjetoWeb(ctx context.Context, slug string) (central.SnapshotProjetoWeb, error)
 	OndaWeb(ctx context.Context, id int64) (*central.Onda, *central.PaneCoordApresentacao, error)
 	VerOnda(ctx context.Context, id int64) (central.Onda, error)
 	VerPendencia(ctx context.Context, coord *central.Coordenador, p refs.Pend) (central.Pendencia, error)
