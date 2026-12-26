@@ -1231,6 +1231,7 @@ func ehEfeitoImutavelDespacho(chave string) bool {
 	return strings.HasPrefix(chave, "despacho:") &&
 		(strings.HasSuffix(chave, ":identidade_hc") ||
 			strings.HasSuffix(chave, ":lancamento_hc") ||
+			strings.HasSuffix(chave, ":projecao_us") ||
 			strings.HasSuffix(chave, ":finalizacao"))
 }
 

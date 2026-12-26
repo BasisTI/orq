@@ -357,20 +357,28 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 			}
 			return errNeg
 		}
-		if efeito == efeitoStatusNoOp {
-			return nil
-		}
-		// US #180 R6: quando a atualização está vinculada a uma reserva produtora de despacho já
-		// enviado/concluído/superado (sem revisão nem --forcar), valida atomicamente na transação
-		// SQL se a reserva segue ativa na mesma geração e se a US não avançou além do despacho.
-		if m.ReservaID != nil && *m.ReservaID > 0 && m.Geracao != nil && *m.Geracao > 0 && !temRevisao && !m.Forcar {
-			pular, errGuarda := s.devePularStatusDespachoTx(ctx, tx, alvo, atual, m)
-			if errGuarda != nil {
-				return errGuarda
+		// US #180 R7: separa inequivocamente a projeção do despacho de operações explícitas do
+		// coordenador (inclusive wait + motivo com ou sem ReservaID/Geracao). Só ativa quando
+		// existe `despacho:<id>:projecao_us` para o despacho da reserva e o status pedido é o do papel.
+		var chaveProjDespacho string
+		if m.ReservaID != nil && *m.ReservaID > 0 && m.Geracao != nil && *m.Geracao > 0 && !temRevisao && !m.Forcar && m.Status != "wait" && m.Status != "done" {
+			var pularProj bool
+			var errProj error
+			chaveProjDespacho, pularProj, errProj = s.avaliarProjecaoDespachoTx(ctx, tx, alvo, atual, m)
+			if errProj != nil {
+				return errProj
 			}
-			if pular {
+			if pularProj {
 				return nil
 			}
+		}
+		if efeito == efeitoStatusNoOp {
+			if chaveProjDespacho != "" {
+				if err := s.concluirProjecaoDespachoTx(ctx, tx, chaveProjDespacho, `{"aplicada":false,"noop":true}`); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 		if atual.Status == "done" && m.Status != "done" && !m.Forcar {
 			return conflito("transicao_invalida", fmt.Sprintf("%s está em done; voltar para %s exige --forcar", alvo.Chave(), m.Status), "repita com --forcar se a US precisa mesmo reabrir")
@@ -587,6 +595,11 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 				return err
 			}
 		}
+		if chaveProjDespacho != "" {
+			if err := s.concluirProjecaoDespachoTx(ctx, tx, chaveProjDespacho, `{"aplicada":true}`); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -712,10 +725,14 @@ func rankStatusUS(st string) int {
 }
 
 // USJaAvancouParaDespacho indica se o estado atual da US já está além da etapa representada
-// pelo despacho (ou sob outro pane/tentativa na mesma etapa), impedindo regressão.
+// pelo despacho, em espera administrativa explícita com motivo, ou sob outro pane/tentativa
+// na mesma etapa, impedindo regressão (US #180 R6/R7).
 func USJaAvancouParaDespacho(atual US, despCiclo, despRodada int, statusAlvo, paneAlvo string) (bool, string) {
 	if atual.Status == "done" {
 		return true, "us_done"
+	}
+	if atual.Status == "wait" && atual.EsperaMotivo != nil && strings.TrimSpace(*atual.EsperaMotivo) != "" {
+		return true, "us_em_espera_com_motivo"
 	}
 	if despCiclo > 0 && atual.Ciclo != despCiclo {
 		return true, "ciclo_divergente"
@@ -739,45 +756,92 @@ func USJaAvancouParaDespacho(atual US, despCiclo, despRodada int, statusAlvo, pa
 	return false, ""
 }
 
-// devePularStatusDespachoTx valida atomicamente dentro da transação de escrita de AtualizarStatus
-// se a mudança vinculada a uma reserva produtora de despacho já enviado/concluído/superado
-// deve ser ignorada (no-op) para evitar regressão por corrida ou repetição tardia (US #180 R6).
-func (s *Store) devePularStatusDespachoTx(ctx context.Context, tx *tx, alvo usAlvo, atual US, m MudancaStatus) (bool, error) {
+func statusUSDoPapelCentral(papel string) string {
+	switch strings.ToLower(strings.TrimSpace(papel)) {
+	case "planejamento":
+		return "plan"
+	case "revisao":
+		return "rev"
+	default:
+		return "exec"
+	}
+}
+
+func (s *Store) concluirProjecaoDespachoTx(ctx context.Context, tx *tx, chave, resultadoJSON string) error {
+	_, err := tx.ExecContext(ctx, `
+		UPDATE despacho_efeito_lock
+		SET estado = ?, resultado_json = ?, atualizado_em = ?
+		WHERE chave = ? AND estado <> ?`,
+		EfeitoConcluido, nullSeVazio(resultadoJSON), s.agora(), chave, EfeitoConcluido)
+	return err
+}
+
+// avaliarProjecaoDespachoTx identifica inequivocamente se a chamada de AtualizarStatus é a
+// projeção automática de um despacho (via efeito `despacho:<id>:projecao_us` em andamento para
+// o status do papel do despacho). Operações explícitas do coordenador (ex.: `wait` com ou sem
+// ReservaID/Geracao) retornam ("", false, nil) sem qualquer interferência (US #180 R7).
+func (s *Store) avaliarProjecaoDespachoTx(ctx context.Context, tx *tx, alvo usAlvo, atual US, m MudancaStatus) (chaveProj string, pular bool, err error) {
+	var despID int64
 	var despCiclo, despRodada int
-	var despEstado string
+	var despPapel, despEstado string
 	var superadoPorID *int64
 	var despPane *string
-	err := tx.QueryRowContext(ctx, `
-		SELECT ciclo, rodada, estado, superado_por_id, pane_id
+	err = tx.QueryRowContext(ctx, `
+		SELECT id, ciclo, rodada, papel, estado, superado_por_id, pane_id
 		FROM despacho_execucao
 		WHERE projeto = ? AND ref = ? AND reserva_id = ? AND reserva_geracao = ?
 		ORDER BY id DESC LIMIT 1`,
 		alvo.Projeto, alvo.Ref, *m.ReservaID, *m.Geracao).
-		Scan(&despCiclo, &despRodada, &despEstado, &superadoPorID, &despPane)
+		Scan(&despID, &despCiclo, &despRodada, &despPapel, &despEstado, &superadoPorID, &despPane)
 	if err != nil {
 		if semLinha(err) {
-			return false, nil
+			return "", false, nil
 		}
-		return false, err
+		return "", false, err
 	}
-	// Escopo estrito: só aplica guarda anti-regressão a despachos já enviados, concluídos ou superados.
-	if despEstado != DespachoEnviado && despEstado != DespachoConcluido && superadoPorID == nil {
-		return false, nil
+	if statusUSDoPapelCentral(despPapel) != m.Status {
+		return "", false, nil
 	}
+	chave := fmt.Sprintf("despacho:%d:projecao_us", despID)
+	var projEstado string
+	err = tx.QueryRowContext(ctx, `SELECT estado FROM despacho_efeito_lock WHERE chave = ?`, chave).Scan(&projEstado)
+	if err != nil {
+		if semLinha(err) {
+			// Sem efeito projecao_us ativo: operação explícita do coordenador, não projeção do despacho.
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	if projEstado != EfeitoEmAndamento {
+		// Sem efeito projecao_us em andamento (ausente, incerto ou já concluído):
+		// trata-se de operação explícita do coordenador (inclusive volta legítima wait -> exec
+		// com a reserva vigente), não da projeção automática do despacho.
+		return "", false, nil
+	}
+
 	if despEstado != DespachoEnviado || superadoPorID != nil {
-		return true, nil
+		if cerr := s.concluirProjecaoDespachoTx(ctx, tx, chave, `{"aplicada":false,"motivo":"despacho_nao_vigente"}`); cerr != nil {
+			return "", false, cerr
+		}
+		return "", true, nil
 	}
 	var resEstado, resVenceEm string
 	var resGeracao int64
 	if err := tx.QueryRowContext(ctx, `SELECT estado, geracao, vence_em FROM reserva WHERE id = ?`, *m.ReservaID).
 		Scan(&resEstado, &resGeracao, &resVenceEm); err != nil {
 		if semLinha(err) {
-			return true, nil
+			if cerr := s.concluirProjecaoDespachoTx(ctx, tx, chave, `{"aplicada":false,"motivo":"reserva_ausente"}`); cerr != nil {
+				return "", false, cerr
+			}
+			return "", true, nil
 		}
-		return false, err
+		return "", false, err
 	}
 	if resEstado != ReservaAtiva || resGeracao != *m.Geracao || resVenceEm <= s.agora() {
-		return true, nil
+		if cerr := s.concluirProjecaoDespachoTx(ctx, tx, chave, `{"aplicada":false,"motivo":"reserva_inativa"}`); cerr != nil {
+			return "", false, cerr
+		}
+		return "", true, nil
 	}
 	paneAlvo := ""
 	if despPane != nil && strings.TrimSpace(*despPane) != "" {
@@ -785,6 +849,11 @@ func (s *Store) devePularStatusDespachoTx(ctx context.Context, tx *tx, alvo usAl
 	} else if m.Pane != nil {
 		paneAlvo = strings.TrimSpace(*m.Pane)
 	}
-	avancou, _ := USJaAvancouParaDespacho(atual, despCiclo, despRodada, m.Status, paneAlvo)
-	return avancou, nil
+	if avancou, mot := USJaAvancouParaDespacho(atual, despCiclo, despRodada, m.Status, paneAlvo); avancou {
+		if cerr := s.concluirProjecaoDespachoTx(ctx, tx, chave, fmt.Sprintf(`{"aplicada":false,"motivo":%q}`, mot)); cerr != nil {
+			return "", false, cerr
+		}
+		return "", true, nil
+	}
+	return chave, false, nil
 }

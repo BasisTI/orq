@@ -1654,8 +1654,49 @@ func finalizarDespachoEnviado(ctx context.Context, st api.Central, coord *centra
 	usAtualizada := false
 	motivoSkip := ""
 
-	if ex.ReservaID == nil || *ex.ReservaID <= 0 || ex.ReservaGeracao == nil || *ex.ReservaGeracao < 1 {
+	// Passo A (US #180 R7): projeção de status da US sob efeito durável dedicado `projecao_us`,
+	// concluído atomicamente na MESMA transação SQL de AtualizarStatus. Na retomada (ex.: J3 ou
+	// resposta perdida pós-commit de AtualizarStatus), `JaConcluido == true` garante que decisões
+	// posteriores do coordenador (ex.: wait + motivo) nunca sejam sobrescritas.
+	chaveProj := fmt.Sprintf("despacho:%d:projecao_us", ex.ID)
+	lkProj, perr := st.ReivindicarEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
+		Chave:      chaveProj,
+		Titular:    titular,
+		DespachoID: &ex.ID,
+	})
+	if perr != nil && eConflito(perr, "efeito_incerto_pendente_reconciliacao") {
+		lkProj, perr = st.ReivindicarEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
+			Chave:       chaveProj,
+			Titular:     titular,
+			DespachoID:  &ex.ID,
+			Reconciliar: true,
+		})
+	}
+	if perr != nil {
+		return marcarIncerto(perr)
+	}
+	marcarProjIncerta := func(causa error) error {
+		// Se AtualizarStatus já commitou e só a resposta se perdeu, `projecao_us` já está
+		// `concluido` (imutável) e este chamado não sobrescreve; se não commitou, fica `incerto`.
+		_, _ = st.ConcluirEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
+			Chave:      chaveProj,
+			Titular:    titular,
+			DespachoID: &ex.ID,
+			Estado:     central.EfeitoIncerto,
+		})
+		return marcarIncerto(causa)
+	}
+
+	if lkProj.JaConcluido {
+		motivoSkip = "projecao_ja_concluida"
+	} else if ex.ReservaID == nil || *ex.ReservaID <= 0 || ex.ReservaGeracao == nil || *ex.ReservaGeracao < 1 {
 		motivoSkip = "sem_reserva_vinculada"
+		if _, cerr := st.ConcluirEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
+			Chave: chaveProj, Titular: titular, DespachoID: &ex.ID,
+			Estado: central.EfeitoConcluido, ResultadoJSON: `{"aplicada":false,"motivo":"sem_reserva_vinculada"}`,
+		}); cerr != nil {
+			return marcarIncerto(cerr)
+		}
 	} else {
 		dono := strings.TrimSpace(ex.Coordenador)
 		if dono == "" && coord != nil {
@@ -1667,18 +1708,36 @@ func finalizarDespachoEnviado(ctx context.Context, st api.Central, coord *centra
 				eConflito(rerr, central.CodigoReservaEncerrada) ||
 				eConflito(rerr, central.CodigoReservaExpirada) {
 				motivoSkip = "reserva_inativa"
+				if _, cerr := st.ConcluirEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
+					Chave: chaveProj, Titular: titular, DespachoID: &ex.ID,
+					Estado: central.EfeitoConcluido, ResultadoJSON: `{"aplicada":false,"motivo":"reserva_inativa"}`,
+				}); cerr != nil {
+					return marcarIncerto(cerr)
+				}
 			} else {
-				return marcarIncerto(rerr)
+				return marcarProjIncerta(rerr)
 			}
 		} else if resv.Estado != central.ReservaAtiva || resv.Geracao != *ex.ReservaGeracao {
 			motivoSkip = "reserva_inativa"
+			if _, cerr := st.ConcluirEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
+				Chave: chaveProj, Titular: titular, DespachoID: &ex.ID,
+				Estado: central.EfeitoConcluido, ResultadoJSON: `{"aplicada":false,"motivo":"reserva_inativa"}`,
+			}); cerr != nil {
+				return marcarIncerto(cerr)
+			}
 		} else {
 			_, uAtual, lerr := st.LocalizarUS(ctx, coord, opts.US)
 			if lerr != nil {
-				return marcarIncerto(lerr)
+				return marcarProjIncerta(lerr)
 			}
 			if avancou, mot := central.USJaAvancouParaDespacho(uAtual, ciclo, rod, statusAlvo, paneAlvo); avancou {
 				motivoSkip = mot
+				if _, cerr := st.ConcluirEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
+					Chave: chaveProj, Titular: titular, DespachoID: &ex.ID,
+					Estado: central.EfeitoConcluido, ResultadoJSON: fmt.Sprintf(`{"aplicada":false,"motivo":%q}`, mot),
+				}); cerr != nil {
+					return marcarIncerto(cerr)
+				}
 			} else {
 				_, alt, serr := st.AtualizarStatus(ctx, coord, opts.US, central.MudancaStatus{
 					Status:    statusAlvo,
@@ -1691,7 +1750,7 @@ func finalizarDespachoEnviado(ctx context.Context, st api.Central, coord *centra
 					Geracao:   ex.ReservaGeracao,
 				})
 				if serr != nil {
-					return marcarIncerto(serr)
+					return marcarProjIncerta(serr)
 				}
 				usAtualizada = alt
 			}

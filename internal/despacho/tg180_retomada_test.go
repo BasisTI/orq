@@ -504,15 +504,17 @@ func TestTG180_R4_MatrizCompletaP2IdentidadeEHistorico(t *testing.T) {
 }
 
 // storeFalhaFinalizacaoR6 intercepta chamadas específicas na fronteira da API para exercitar
-// as janelas de queda J1 (ConfirmarEnvioDespacho), J2 (AtualizarStatus) e J3 (RegistrarTelemetria).
+// as janelas de queda J1 (ConfirmarEnvioDespacho), J2 (AtualizarStatus), J2 pós-commit com
+// resposta perdida e J3 (RegistrarTelemetria).
 type storeFalhaFinalizacaoR6 struct {
 	api.Central
-	mu             sync.Mutex
-	falharConfirm  bool
-	falharStatus   bool
-	falharTelem    bool
-	ultimoConfirm  string
-	chamadasStatus int
+	mu                  sync.Mutex
+	falharConfirm       bool
+	falharStatus        bool
+	falharStatusPosComm bool
+	falharTelem         bool
+	ultimoConfirm       string
+	chamadasStatus      int
 }
 
 func (s *storeFalhaFinalizacaoR6) ConfirmarEnvioDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoConfirmacaoEnvioDespacho) (central.DespachoExecucao, error) {
@@ -530,9 +532,16 @@ func (s *storeFalhaFinalizacaoR6) AtualizarStatus(ctx context.Context, coord *ce
 	s.mu.Lock()
 	s.chamadasStatus++
 	f := s.falharStatus
+	fPos := s.falharStatusPosComm
 	s.mu.Unlock()
 	if f {
 		return central.US{}, false, errors.New("queda_simulada_j2_atualizar_status")
+	}
+	if fPos {
+		if _, _, err := s.Central.AtualizarStatus(ctx, coord, ref, m); err != nil {
+			return central.US{}, false, err
+		}
+		return central.US{}, false, errors.New("queda_simulada_pos_commit_resposta_perdida")
 	}
 	return s.Central.AtualizarStatus(ctx, coord, ref, m)
 }
@@ -822,9 +831,13 @@ func TestTG180_R6_FinalizacaoIdempotenteJanelasENaoRegressao(t *testing.T) {
 			}
 
 			// Guarda transacional direta na Store (proteção contra corrida entre consulta e escrita):
-			// mesmo chamando AtualizarStatus diretamente com (ReservaID, Geracao) do despacho enviado,
-			// a Central não altera a US (alt=false) quando a US já avançou ou a reserva encerrou!
+			// quando a projeção do despacho (`despacho:<id>:projecao_us`) está em andamento,
+			// AtualizarStatus com (ReservaID, Geracao) do despacho devolve no-op sem regredir a US!
 			if !caso.outroTit && caso.nome != "us_concluida_done" && ds[0].ReservaID != nil && ds[0].ReservaGeracao != nil {
+				chaveProj := fmt.Sprintf("despacho:%d:projecao_us", ds[0].ID)
+				_, _ = c.st.ReivindicarEfeitoDespacho(c.ctx, &c.coord, central.PedidoEfeitoDespacho{
+					Chave: chaveProj, Titular: c.opts.TitularExecucao, DespachoID: &ds[0].ID, Reconciliar: true,
+				})
 				pExec, pane1, r1 := "implementacao", "t1", 1
 				_, alt, errDir := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{
 					Status: "exec", Pane: &pane1, Papel: &pExec, Rodada: &r1,
@@ -836,4 +849,166 @@ func TestTG180_R6_FinalizacaoIdempotenteJanelasENaoRegressao(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Controles invertidos da R6 (US #180 R7): separa inequivocamente projeção do despacho de
+// operações explícitas do coordenador (vigente, espera, simples), registra projeção na mesma
+// transação de AtualizarStatus (incluindo resposta perdida pós-commit e pedido idêntico no-op)
+// e preserva espera administrativa anterior ou posterior com 1 consumo e 1 evento.
+func TestTG180_R7_EsperaAdministrativaEProjecaoAtomica(t *testing.T) {
+	prepararWorkerOcioso := func(t *testing.T) *cenarioR4Desktop {
+		t.Helper()
+		c := novoCenarioR4Desktop(t, "tg-148_executor")
+		_, _, tm := prepararLancamentoParcialP2(t, c)
+		tm.Reported = true
+		tm.StatusState = "idle"
+		definirEstadoTerminalFalso(c, tm)
+		return c
+	}
+
+	t.Run("vigente_wait_com_reserva_ativa_e_geracao_invalida_recusada", func(t *testing.T) {
+		c := prepararWorkerOcioso(t)
+		stJ1 := &storeFalhaFinalizacaoR6{Central: c.st, falharConfirm: true}
+		ad1 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		if _, err := despacho.ExecutarDespacho(c.ctx, stJ1, &c.coord, c.adaptadores(ad1), c.opts); err == nil {
+			t.Fatal("esperada falha J1")
+		}
+		ad2 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		if _, err := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(ad2), c.opts); err != nil {
+			t.Fatalf("reconciliação J1: %v", err)
+		}
+		ds, err := c.st.ConsultarDespachoExecucao(c.ctx, &c.coord, central.FiltroDespachoExecucao{US: &c.us})
+		if err != nil || len(ds) != 1 {
+			t.Fatalf("consultar despacho: len=%d err=%v", len(ds), err)
+		}
+		// Geração errada continua recusada (não afrouxa validação de geração).
+		genErrada := *ds[0].ReservaGeracao + 99
+		if _, _, errGen := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{
+			Status: "wait", ReservaID: ds[0].ReservaID, Geracao: &genErrada,
+		}); errGen == nil {
+			t.Fatal("wait com geração divergente deveria ser recusado")
+		}
+		// Pedido explícito wait com ReservaID e Geracao vigentes DEVE atualizar para wait!
+		uW, alt, errW := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{
+			Status: "wait", ReservaID: ds[0].ReservaID, Geracao: ds[0].ReservaGeracao,
+		})
+		if errW != nil || !alt || uW.Status != "wait" {
+			t.Fatalf("vigente: wait com reserva vigente deveria atualizar: status=%s alt=%t err=%v", uW.Status, alt, errW)
+		}
+		mot := "pausa operacional"
+		if _, _, err := c.st.DefinirEspera(c.ctx, &c.coord, c.us, &mot); err != nil {
+			t.Fatalf("DefinirEspera após wait vigente: %v", err)
+		}
+		// Volta explícita legítima wait -> exec pelo coordenador com a reserva vigente DEVE funcionar
+		// e limpar o motivo de espera, sem reativar a projeção inicial do despacho!
+		uExec, altExec, errExec := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{
+			Status: "exec", ReservaID: ds[0].ReservaID, Geracao: ds[0].ReservaGeracao,
+		})
+		if errExec != nil || !altExec || uExec.Status != "exec" || uExec.EsperaMotivo != nil {
+			t.Fatalf("vigente: volta explícita wait -> exec com reserva vigente deveria funcionar e limpar motivo: status=%s alt=%t motivo=%v err=%v",
+				uExec.Status, altExec, uExec.EsperaMotivo, errExec)
+		}
+		// Confirma que projecao_us segue concluído (não reativado) e nova repetição do despacho é no-op.
+		lkProj, errLk := c.st.ReivindicarEfeitoDespacho(c.ctx, &c.coord, central.PedidoEfeitoDespacho{
+			Chave: fmt.Sprintf("despacho:%d:projecao_us", ds[0].ID), Titular: c.opts.TitularExecucao, DespachoID: &ds[0].ID,
+		})
+		if errLk != nil || !lkProj.JaConcluido {
+			t.Fatalf("projecao_us deveria permanecer concluído após volta explícita: lk=%+v err=%v", lkProj, errLk)
+		}
+	})
+
+	for _, comIDs := range []bool{false, true} {
+		nome := "simples_j3_wait_sem_ids_preservado_na_retomada"
+		if comIDs {
+			nome = "espera_j3_wait_com_reserva_vigente_preservado_na_retomada"
+		}
+		t.Run(nome, func(t *testing.T) {
+			c := prepararWorkerOcioso(t)
+			stJ3 := &storeFalhaFinalizacaoR6{Central: c.st, falharTelem: true}
+			ad1 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+			if _, err := despacho.ExecutarDespacho(c.ctx, stJ3, &c.coord, c.adaptadores(ad1), c.opts); err == nil {
+				t.Fatal("esperada falha J3 em telemetria")
+			}
+			ds, err := c.st.ConsultarDespachoExecucao(c.ctx, &c.coord, central.FiltroDespachoExecucao{US: &c.us})
+			if err != nil || len(ds) != 1 {
+				t.Fatalf("consultar despacho: %v", err)
+			}
+			mud := central.MudancaStatus{Status: "wait"}
+			if comIDs {
+				mud.ReservaID = ds[0].ReservaID
+				mud.Geracao = ds[0].ReservaGeracao
+			}
+			uW, alt, errW := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, mud)
+			if errW != nil || !alt || uW.Status != "wait" {
+				t.Fatalf("%s: wait deveria atualizar: status=%s alt=%t err=%v", nome, uW.Status, alt, errW)
+			}
+			mot := "aguardando decisao"
+			if _, _, err := c.st.DefinirEspera(c.ctx, &c.coord, c.us, &mot); err != nil {
+				t.Fatalf("DefinirEspera: %v", err)
+			}
+			// Retomada completa APENAS a telemetria que faltava, preservando wait + motivo e 1 consumo!
+			ad2 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+			if _, err := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(ad2), c.opts); err != nil {
+				t.Fatalf("retomada J3: %v", err)
+			}
+			_, uPos, err := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if uPos.Status != "wait" || uPos.EsperaMotivo == nil || *uPos.EsperaMotivo != mot || len(uPos.Telemetria) != 1 || c.sink.total() != 1 {
+				t.Fatalf("%s: retomada perdeu espera ou divergiu: status=%s motivo=%v eventos=%d consumos=%d",
+					nome, uPos.Status, uPos.EsperaMotivo, len(uPos.Telemetria), c.sink.total())
+			}
+		})
+	}
+
+	t.Run("pos_commit_resposta_perdida_preserva_wait_posterior", func(t *testing.T) {
+		c := prepararWorkerOcioso(t)
+		stPos := &storeFalhaFinalizacaoR6{Central: c.st, falharStatusPosComm: true}
+		ad1 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		if _, err := despacho.ExecutarDespacho(c.ctx, stPos, &c.coord, c.adaptadores(ad1), c.opts); err == nil {
+			t.Fatal("esperada falha simulada pós-commit com resposta perdida")
+		}
+		// AtualizarStatus commitou no banco (US=exec e projecao_us=concluido na mesma transação),
+		// embora o cliente tenha recebido erro; coordenador coloca em wait + motivo.
+		if _, alt, errW := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{Status: "wait"}); errW != nil || !alt {
+			t.Fatalf("wait após commit com resposta perdida: alt=%t err=%v", alt, errW)
+		}
+		mot := "bloqueio apos commit"
+		if _, _, err := c.st.DefinirEspera(c.ctx, &c.coord, c.us, &mot); err != nil {
+			t.Fatal(err)
+		}
+		ad2 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		if _, err := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(ad2), c.opts); err != nil {
+			t.Fatalf("retomada pós-commit: %v", err)
+		}
+		_, uPos, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
+		if uPos.Status != "wait" || uPos.EsperaMotivo == nil || *uPos.EsperaMotivo != mot || len(uPos.Telemetria) != 1 || c.sink.total() != 1 {
+			t.Fatalf("pós-commit resposta perdida divergiu: status=%s motivo=%v eventos=%d consumos=%d",
+				uPos.Status, uPos.EsperaMotivo, len(uPos.Telemetria), c.sink.total())
+		}
+	})
+
+	t.Run("espera_administrativa_anterior_a_projecao_preservada", func(t *testing.T) {
+		c := prepararWorkerOcioso(t)
+		stJ2 := &storeFalhaFinalizacaoR6{Central: c.st, falharStatus: true}
+		ad1 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		if _, err := despacho.ExecutarDespacho(c.ctx, stJ2, &c.coord, c.adaptadores(ad1), c.opts); err == nil {
+			t.Fatal("esperada falha J2 antes do commit")
+		}
+		// Coordenador registra motivo de espera explícito enquanto US ainda está em wait (antes da projeção).
+		mot := "espera administrativa previa"
+		if _, _, err := c.st.DefinirEspera(c.ctx, &c.coord, c.us, &mot); err != nil {
+			t.Fatal(err)
+		}
+		ad2 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		if _, err := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(ad2), c.opts); err != nil {
+			t.Fatalf("retomada J2 com espera prévia: %v", err)
+		}
+		_, uPos, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
+		if uPos.Status != "wait" || uPos.EsperaMotivo == nil || *uPos.EsperaMotivo != mot || len(uPos.Telemetria) != 1 || c.sink.total() != 1 {
+			t.Fatalf("espera prévia deveria ser preservada: status=%s motivo=%v eventos=%d consumos=%d",
+				uPos.Status, uPos.EsperaMotivo, len(uPos.Telemetria), c.sink.total())
+		}
+	})
 }
