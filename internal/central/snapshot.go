@@ -57,6 +57,35 @@ func (s *Store) SnapshotWeb(ctx context.Context, incluirEncerradas bool) (Snapsh
 	return s.snapshot(ctx, incluirEncerradas, true)
 }
 
+// OndaWeb lê somente a onda visível pedida, mesmo encerrada, e a apresentação
+// do pane na máquina da onda. Ausente e fora do recorte retornam nil.
+func (s *Store) OndaWeb(ctx context.Context, id int64) (*Onda, *PaneCoordApresentacao, error) {
+	var alvo *Onda
+	var pane *PaneCoordApresentacao
+	err := s.ler(ctx, func(tx *tx) error {
+		ondas, panes, err := s.carregarOndasComPanesCoord(ctx, tx, `WHERE id = ?`, id)
+		if err != nil || len(ondas) == 0 {
+			return err
+		}
+		alvo = &ondas[0]
+		pane, err = novoHerdrPorMaquina(tx).paneDaOnda(ctx, *alvo, panes[id])
+		return err
+	})
+	return alvo, pane, err
+}
+
+func (h *herdrPorMaquina) paneDaOnda(ctx context.Context, o Onda, id *string) (*PaneCoordApresentacao, error) {
+	var maquina int64
+	if o.Maquina != nil {
+		maquina = o.Maquina.ID
+	}
+	cache, err := h.de(ctx, maquina)
+	if err != nil {
+		return nil, err
+	}
+	return cache.paneCoordApresentacao(id, o.Maquina != nil && !o.Maquina.Online), nil
+}
+
 func (s *Store) snapshot(ctx context.Context, incluirEncerradas, comPanesCoord bool) (SnapshotWeb, error) {
 	sw := SnapshotWeb{
 		Snapshot: Snapshot{Versao: VersaoSnapshot, GeradoEm: s.agora(), Coordenadores: []CoordSnapshot{}, Projetos: []ProjetoTom{}, Maquinas: []Maquina{}},
@@ -99,15 +128,11 @@ func (s *Store) snapshot(ctx context.Context, incluirEncerradas, comPanesCoord b
 			}
 			if comPanesCoord {
 				for i := range os {
-					var maqOnda int64
-					if os[i].Maquina != nil {
-						maqOnda = os[i].Maquina.ID
-					}
-					ho, err := herdr.de(ctx, maqOnda)
+					p, err := herdr.paneDaOnda(ctx, os[i], panesOnda[os[i].ID])
 					if err != nil {
 						return err
 					}
-					if p := ho.paneCoordApresentacao(panesOnda[os[i].ID], os[i].Maquina != nil && !os[i].Maquina.Online); p != nil {
+					if p != nil {
 						sw.PanesCoord[os[i].ID] = *p
 					}
 				}

@@ -13,6 +13,7 @@ import (
 type Fonte interface {
 	Snapshot(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
 	SnapshotWeb(ctx context.Context, incluirEncerradas bool) (central.SnapshotWeb, error)
+	OndaWeb(ctx context.Context, id int64) (*central.Onda, *central.PaneCoordApresentacao, error)
 	VerOnda(ctx context.Context, id int64) (central.Onda, error)
 	VerPendencia(ctx context.Context, coord *central.Coordenador, p refs.Pend) (central.Pendencia, error)
 	HistoricoRespostas(ctx context.Context, p refs.Pend) ([]central.RespostaRegistrada, error)
