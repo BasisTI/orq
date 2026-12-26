@@ -78,15 +78,21 @@ func (r Roteado) Avisar(ctx context.Context, d Destino, texto string) error {
 		case runtime.EntregaEntregue:
 			return nil
 		case runtime.EntregaFalhaPre, runtime.EntregaIndisponivel:
+			if m := strings.TrimSpace(res.Motivo); m != "" {
+				return fmt.Errorf("%w: %s", ErrPreEnvio, m)
+			}
 			if err != nil {
 				return fmt.Errorf("%w: %v", ErrPreEnvio, err)
 			}
-			return fmt.Errorf("%w: %s", ErrPreEnvio, res.Motivo)
+			return fmt.Errorf("%w: entrega indisponível", ErrPreEnvio)
 		default:
+			if m := strings.TrimSpace(res.Motivo); m != "" {
+				return fmt.Errorf("%w: %s", runtime.ErrEntregaIncerta, m)
+			}
 			if err != nil {
 				return err
 			}
-			return fmt.Errorf("%w: %s", runtime.ErrEntregaIncerta, res.Motivo)
+			return fmt.Errorf("%w: resultado incerto", runtime.ErrEntregaIncerta)
 		}
 	}
 	return r.Legado.Avisar(ctx, d, texto)

@@ -74,7 +74,7 @@ func (e *ExecHerdrCore) Snapshot(ctx context.Context) (HerdrSnapshot, error) {
 			Name:        nome,
 			PaneID:      t.Address,
 			WorkspaceID: info.CoreID,
-			Kind:        t.Identity,
+			Kind:        strings.TrimSpace(t.Labels["orq.harness"]),
 			Status:      st,
 			SessionID:   t.Labels["orq.tentativa_id"],
 		})
@@ -149,12 +149,20 @@ func (e *ExecHerdrCore) SuportaSessao(ctx context.Context) (bool, error) {
 		e.Vinculo = nil
 		return false, nil
 	}
-	tentativa := ""
-	if e.ultimoTerminal != nil {
-		tentativa = strings.TrimSpace(e.ultimoTerminal.Labels["orq.tentativa_id"])
+	tentativaEsperada := ""
+	if e.LabelsBase != nil {
+		tentativaEsperada = strings.TrimSpace(e.LabelsBase["orq.tentativa_id"])
 	}
-	if tentativa == "" && e.LabelsBase != nil {
-		tentativa = strings.TrimSpace(e.LabelsBase["orq.tentativa_id"])
+	tentativa := tentativaEsperada
+	if e.ultimoTerminal != nil {
+		tentTerm := strings.TrimSpace(e.ultimoTerminal.Labels["orq.tentativa_id"])
+		if tentativaEsperada != "" && tentTerm != tentativaEsperada {
+			e.Vinculo = nil
+			return false, nil
+		}
+		if tentativa == "" {
+			tentativa = tentTerm
+		}
 	}
 	if err := runtime.SondarReceptorTentativa(ctx, e.Core.DirEstado, e.Vinculo.InstanciaReceptorID, tentativa); err != nil {
 		e.Vinculo = nil
@@ -164,8 +172,9 @@ func (e *ExecHerdrCore) SuportaSessao(ctx context.Context) (bool, error) {
 }
 
 // tentarRecuperarVinculo valida o label orq.receptor_id do terminal com uma sonda viva no socket
-// exclusivo no DirEstado (consulta real, nunca apenas stat) e contra core_id/pane_id/instância,
-// reconstituindo e.Vinculo. Em ausência de resposta ou divergência, limpa e.Vinculo (B3 R4/R5).
+// exclusivo no DirEstado (consulta real, nunca apenas stat) e contra core_id/pane_id/instância/
+// tentativa esperada, reconstituindo e.Vinculo. Em ausência de resposta ou divergência, limpa
+// e.Vinculo (B3 R4/R5 / US #180).
 func (e *ExecHerdrCore) tentarRecuperarVinculo(ctx context.Context, t runtime.TerminalInfo) bool {
 	if e.Core == nil {
 		e.Vinculo = nil
@@ -176,7 +185,14 @@ func (e *ExecHerdrCore) tentarRecuperarVinculo(ctx context.Context, t runtime.Te
 		e.Vinculo = nil
 		return false
 	}
-	if err := runtime.SondarReceptorTentativa(ctx, e.Core.DirEstado, inst, strings.TrimSpace(t.Labels["orq.tentativa_id"])); err != nil {
+	tentTerm := strings.TrimSpace(t.Labels["orq.tentativa_id"])
+	if e.LabelsBase != nil {
+		if esperada := strings.TrimSpace(e.LabelsBase["orq.tentativa_id"]); esperada != "" && tentTerm != esperada {
+			e.Vinculo = nil
+			return false
+		}
+	}
+	if err := runtime.SondarReceptorTentativa(ctx, e.Core.DirEstado, inst, tentTerm); err != nil {
 		e.Vinculo = nil
 		return false
 	}
@@ -260,6 +276,9 @@ func (e *ExecHerdrCore) StartAgente(ctx context.Context, kind, nome, _ string, a
 	maps.Copy(labels, e.LabelsBase)
 	if nome != "" {
 		labels["orq.agente"] = nome
+	}
+	if strings.TrimSpace(kind) != "" {
+		labels["orq.harness"] = strings.TrimSpace(kind)
 	}
 	tentativaID := strings.TrimSpace(labels["orq.tentativa_id"])
 	if tentativaID == "" {
@@ -532,6 +551,19 @@ func (e *ExecHerdrCore) resolverTerminal(ctx context.Context, agente string) (ru
 	terms, err := e.Core.ListarTerminais(ctx, true)
 	if err != nil {
 		return runtime.TerminalInfo{}, err
+	}
+	tentEsperada := ""
+	if e.LabelsBase != nil {
+		tentEsperada = strings.TrimSpace(e.LabelsBase["orq.tentativa_id"])
+	}
+	// Se houver tentativa esperada, prioriza correspondência exata de tentativa + agente.
+	if tentEsperada != "" {
+		for _, t := range terms {
+			if strings.TrimSpace(t.Labels["orq.tentativa_id"]) == tentEsperada &&
+				(t.Labels["orq.agente"] == agente || t.Labels["orq.tentativa_id"] == agente || t.Name == agente || t.Address == agente) {
+				return t, nil
+			}
+		}
 	}
 	for _, t := range terms {
 		if t.Labels["orq.agente"] == agente || t.Labels["orq.tentativa_id"] == agente || t.Name == agente || t.Address == agente {

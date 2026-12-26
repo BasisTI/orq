@@ -490,15 +490,18 @@ func (r *Receptor) salvarRecibos() error {
 }
 
 // EnviarParaReceptor fala com o canal exclusivo de uma instância autorizada.
-// Sem socket disponível, devolve ErrSemReceptor (bloqueio incondicional — A1).
+// Sem socket disponível, devolve ErrSemReceptor (bloqueio incondicional — A1) com orientação
+// sanitizada de causa e recuperação, sem expor o caminho do socket em disco (US #180 / CA3).
 func EnviarParaReceptor(ctx context.Context, socketPath string, req RequisicaoReceptor) (RespostaReceptor, error) {
 	if strings.TrimSpace(socketPath) == "" {
-		return RespostaReceptor{Estado: EntregaIndisponivel, Motivo: ErrSemReceptor.Error()}, ErrSemReceptor
+		motivo := "receptor dedicado indisponível: canal exclusivo não configurado; prepare o receptor com `orq runtime receptor` antes de criar a onda"
+		return RespostaReceptor{Estado: EntregaIndisponivel, Motivo: motivo}, fmt.Errorf("%w: %s", ErrSemReceptor, motivo)
 	}
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", socketPath)
 	if err != nil {
-		return RespostaReceptor{Estado: EntregaIndisponivel, Motivo: fmt.Sprintf("%s: %v", ErrSemReceptor.Error(), err)}, ErrSemReceptor
+		motivo := "receptor dedicado da instância indisponível (socket inativo); reconecte a instância original no mesmo diretório de estado ou registre novo vínculo para futuras ondas"
+		return RespostaReceptor{Estado: EntregaIndisponivel, Motivo: motivo}, fmt.Errorf("%w: %s", ErrSemReceptor, motivo)
 	}
 	defer conn.Close()
 	if dl, ok := ctx.Deadline(); ok {

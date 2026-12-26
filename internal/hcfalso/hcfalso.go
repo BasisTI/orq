@@ -18,33 +18,57 @@ import (
 
 // Terminal representa um terminal simulado no core falso.
 type Terminal struct {
-	Address       string            `json:"address"`
-	Name          string            `json:"name,omitempty"`
-	PID           int64             `json:"pid"`
-	CreatedMs     int64             `json:"created_ms"`
-	State         string            `json:"state"`            // live | finished
-	Reason        string            `json:"reason,omitempty"` // spawn_pending | exited | killed | holder_lost
-	Foreground    string            `json:"foreground,omitempty"`
-	Identity      string            `json:"identity,omitempty"`
-	Labels        map[string]string `json:"labels,omitempty"`
-	StatusState   string            `json:"-"` // vazio => status: null (OSC 7501 ausente)
-	Reported      bool              `json:"reported"`
-	Turn          int64             `json:"turn"`
-	Parent        string            `json:"parent,omitempty"`
-	OutliveParent bool              `json:"-"`
-	NoNotify      bool              `json:"-"`
-	Keep          bool              `json:"keep"`
-	Rm            bool              `json:"-"`
-	Cwd           string            `json:"cwd,omitempty"`
-	Argv          []string          `json:"-"`
-	Env           map[string]string `json:"-"`
-	Tela          string            `json:"-"`
+	Address        string            `json:"address"`
+	Name           string            `json:"name,omitempty"`
+	PID            int64             `json:"pid"`
+	CreatedMs      int64             `json:"created_ms"`
+	State          string            `json:"state"`            // live | finished
+	Reason         string            `json:"reason,omitempty"` // spawn_pending | exited | killed | holder_lost
+	Foreground     string            `json:"foreground,omitempty"`
+	ForegroundObj  bool              `json:"-"` // quando true, serializa foreground como objeto {name,pid,argv,cwd} (hc 0.1.23)
+	ForegroundArgv []string          `json:"-"`
+	ForegroundCwd  string            `json:"-"`
+	ForegroundPID  int64             `json:"-"`
+	ForegroundRaw  any               `json:"-"` // quando != nil, sobrescreve exatamente o valor de foreground no wire (ex.: testes de formato inválido)
+	Identity       string            `json:"identity,omitempty"`
+	Labels         map[string]string `json:"labels,omitempty"`
+	StatusState    string            `json:"-"` // vazio => status: null (OSC 7501 ausente)
+	Reported       bool              `json:"reported"`
+	Turn           int64             `json:"turn"`
+	Parent         string            `json:"parent,omitempty"`
+	OutliveParent  bool              `json:"-"`
+	NoNotify       bool              `json:"-"`
+	Keep           bool              `json:"keep"`
+	Rm             bool              `json:"-"`
+	Cwd            string            `json:"cwd,omitempty"`
+	Argv           []string          `json:"-"`
+	Env            map[string]string `json:"-"`
+	Tela           string            `json:"-"`
 }
 
 func (t Terminal) wire() map[string]any {
 	var st any
 	if t.StatusState != "" {
 		st = map[string]any{"state": t.StatusState}
+	}
+	var fg any = t.Foreground
+	if t.ForegroundRaw != nil {
+		fg = t.ForegroundRaw
+	} else if t.ForegroundObj {
+		pid := t.ForegroundPID
+		if pid == 0 {
+			pid = t.PID
+		}
+		argv := t.ForegroundArgv
+		if argv == nil {
+			argv = []string{t.Foreground}
+		}
+		fg = map[string]any{
+			"name": t.Foreground,
+			"pid":  pid,
+			"argv": argv,
+			"cwd":  t.ForegroundCwd,
+		}
 	}
 	return map[string]any{
 		"address":         t.Address,
@@ -53,7 +77,7 @@ func (t Terminal) wire() map[string]any {
 		"created_ms":      t.CreatedMs,
 		"state":           t.State,
 		"reason":          t.Reason,
-		"foreground":      t.Foreground,
+		"foreground":      fg,
 		"identity":        t.Identity,
 		"labels":          t.Labels,
 		"status":          st,

@@ -43,11 +43,25 @@ Habilite persistência após logout (`loginctl enable-linger $USER`), gere a uni
 
 ### Receptor dedicado por instância (`orq runtime receptor`)
 
-No `herdr-core`, envios automáticos exigem um receptor dedicado rodando sobre socket Unix exclusivo (`0600`):
+No `herdr-core`, envios automáticos (despacho de workers e avisos de pendência da Central web) exigem um receptor dedicado rodando sobre socket Unix exclusivo (`0600`).
+
+#### Preparação do receptor do coordenador (antes de criar a onda)
+
+1. Inicie o processo do coordenador encapsulado sob o receptor dedicado, no mesmo `ORQ_STATE_DIR` usado pelo `orq daemon`:
 
 ```bash
-orq runtime receptor --instancia <id> [--vinculo <vinculo_instancia_id>] -- <comando-do-agente> [args...]
+orq runtime receptor --instancia <id-exclusivo> --dir-estado "${ORQ_STATE_DIR:-$HOME/.local/state/orq}" -- <comando-do-coordenador> [args...]
 ```
+
+2. Dentro da sessão do `herdr-core` (`HC_SESSION` e `HC_TERMINAL_ID` ativos, no `core_id` confirmado), registre o coordenador vinculando explicitamente o receptor **antes** de criar a onda:
+
+```bash
+orq coord registrar <nome> --runtime herdr-core --receptor <id-exclusivo>
+```
+
+3. Só depois crie a onda (`orq onda criar ...`): o `vinculo_instancia_id` fica imutável na onda.
+   - **Reconectar vs novo vínculo:** se o processo do receptor original cair, reconectar a instância original com o mesmo `--instancia` e `ORQ_STATE_DIR` permite retomar entregas daquele vínculo; registrar outro `--receptor` em `orq coord registrar` cria um novo vínculo válido apenas para **futuras ondas** e nunca desvia avisos de ondas já criadas. Nunca reutilize um `instancia_id` em outro processo para tentar recuperar aviso antigo.
+   - **Sem receptor ou socket inativo:** o daemon registra `falha_pre_envio` (`ErrSemReceptor`) com causa e orientação de recuperação (sem expor caminho de socket em disco), sem simular sucesso e sem degradar para `terminal.get`+`terminal.send`.
 
 ## Atualização e reversão
 
@@ -73,11 +87,21 @@ Verifica:
 - **Despacho headless (ressalva D4 vs CA2):** workers são lançados headless via RPC `terminal.run` (`outlive_parent: true`, `no_notify: true`, `keep: false`, `rm: false`, `env` preservando `AI_MEMORY_SESSION_ORIGIN=automation`, `AI_MEMORY_AUTO_HANDOFF=off`, `TMPDIR` e `GLAB_CONFIG_DIR`) no `core_id` confirmado do coordenador, agrupados por labels `orq.*` e abertos sob demanda no `herdr-app` sem roubar foco. Conforme decisão D4, o `orq` não manipula abas/splits visuais no `herdr-app` (divergência frente à redação literal de CA2 registrada explicitamente).
 - **Limpeza segura:** restrita a terminal próprio com `keep=false` e `core_id` confirmado na mesma conexão (`terminal.kill` → aguarda `state == "finished"` → `terminal.rm`), preservando na menor dúvida.
 
+## Diagnóstico pré-ensaio de compatibilidade (`orq version` e `orq doctor`)
+
+Antes de qualquer ensaio ou D8 assistida, confira a compatibilidade de versões entre CLI, daemon, `hc` e a Central alvo:
+1. `orq version`: verifique commit, `api` e `schema` (CLI e daemon devem falar versão aceita pelo servidor alvo);
+2. `hc --version`: confirme `hc >= 0.1.23`;
+3. `orq doctor`: se retornar `servidor_desatualizado` (ex.: Central publicada aceitando API 17–19 enquanto a CLI fala API 20), **não** confunda com falha do adaptador `hc` — use uma Central compatível (ou ensaio isolado com `apiteste`/banco descartável) sem alterar serviços compartilhados.
+
 ## Roteiro da demonstração assistida (D8 — pré-merge)
 
+> **Fronteira entre ensaio isolado e D8 assistida:** os testes automatizados isolados com `hc 0.1.23` real (sessão `HC_SESSION` e XDG descartáveis, sem `herdr-app`) validam protocolo (`terminal.list`/`get`/`run` com `foreground` objeto sem vazar `argv`/`cwd`), despacho headless, repetição idempotente, aviso web via receptor e reinício do daemon com worker ativo, mas **não substituem** a demonstração assistida D8 no laptop (`supernova`) com `herdr-app`, que continua obrigatória para liberar a PR `#94` (`orq #159`).
+
 Após revisão independente aprovada e CI verde, executar no laptop (`herdr-app` conectado ao `hc 0.1.23` da máquina headless):
-1. Rodar `orq doctor` e registrar `orq version`, `hc --version`, versão do `herdr-app` e `core_id` efetivo;
-2. Registrar coordenador no `herdr-core` (`orq coord registrar <nome> --runtime herdr-core`), criar onda e despachar worker headless;
-3. Fechar a janela do `herdr-app` durante o despacho, reabrir com outra onda em foco e localizar o worker pelas labels `orq.*` sem roubar foco;
-4. Concluir entrega de relatório, validar transição para revisão independente e responder uma pendência pela Central web com TUI fechada e sem sidebar;
-5. Reiniciar `orq daemon` e confirmar reconciliação sem duplicação nem perda de estado, registrando SHA, versões, contagens e classificação (`sucesso` | `falha` | `nao_alcancou_etapa_alvo`) na PR/story.
+1. **Pré-voo e compatibilidade:** rodar `orq version`, `hc --version`, conferir versão do `herdr-app` e `orq doctor` (confirmando API/schema compatíveis, ausência de `servidor_desatualizado`, `core_id` efetivo e persistência após logout ativa);
+2. **Coordenador com receptor dedicado + despacho headless:** iniciar o coordenador sob `orq runtime receptor --instancia <id> ...`, registrar com `orq coord registrar <nome> --runtime herdr-core --receptor <id>`, criar onda e executar `orq despacho executar` (confirmando 1 worker, 1 prompt entregue e repetição idempotente sem duplicação);
+3. **Reabertura de janela com outra onda em foco (`herdr-app`):** fechar a janela do `herdr-app` durante o trabalho do worker, reabrir mantendo **outra onda em foco**, localizar o worker pelas labels `orq.*` e confirmar que o foco original não foi roubado;
+4. **Entrega, revisão independente e pendência web:** concluir entrega de relatório, validar transição para revisão independente e responder uma pendência pela Central web (`POST /p/.../responder`) com TUI fechada e sem sidebar, confirmando entrega única via receptor dedicado do coordenador;
+5. **Reinício do daemon com worker ativo:** reiniciar `orq daemon` durante o trabalho e confirmar reconciliação e continuidade sem duplicar processo, reserva, despacho, prompt ou aviso;
+6. **Registro de evidências:** registrar SHA, versões (`orq`, API, schema, `hc`, `herdr-app`), contagens e classificação explícita por etapa (`sucesso` | `parcial` | `falha` | `nao_alcancou_etapa_alvo`) na PR/story.
