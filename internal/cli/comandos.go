@@ -79,6 +79,7 @@ func (a *App) coordCmd() *cobra.Command {
 
 func (a *App) ondaCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "onda", Short: "Cria, amplia, consulta e encerra ondas de US"}
+	cmd.AddCommand(a.vigilanciaCmd())
 
 	var projeto, us, ate, ordem, nome, modeloOnda, esforcoOnda string
 	var depende []string
@@ -426,6 +427,7 @@ func (a *App) usCmd() *cobra.Command {
 	var rodada int
 	var reservaID, geracao int64
 	var forcar bool
+	var fStatus, fEspera flagsEspera
 	status := &cobra.Command{
 		Use:   "status <ref> <wait|plan|exec|rev|done>",
 		Short: "Muda o status da US (sair de done exige --forcar)",
@@ -479,7 +481,20 @@ func (a *App) usCmd() *cobra.Command {
 			if cmd.Flags().Changed("geracao") {
 				m.Geracao = &geracao
 			}
-			u, alterada, err := st.AtualizarStatus(ctx, coord, ref, m)
+			if err := fStatus.validar(cmd); err != nil {
+				return err
+			}
+			var u central.US
+			var alterada bool
+			if fStatus.tecnica {
+				p, errP := fStatus.pedido(ctx, st, coord, ref)
+				if errP != nil {
+					return errP
+				}
+				u, alterada, err = st.AtualizarStatusComEsperaTecnica(ctx, coord, ref, m, p)
+			} else {
+				u, alterada, err = st.AtualizarStatus(ctx, coord, ref, m)
+			}
 			if err != nil {
 				return err
 			}
@@ -532,6 +547,20 @@ func (a *App) usCmd() *cobra.Command {
 			if !limpar {
 				motivo = &args[1]
 			}
+			if err := fEspera.validar(cmd); err != nil {
+				return err
+			}
+			if fEspera.tecnica {
+				if limpar {
+					return usoErr("use impedimento resolver para encerrar uma espera técnica")
+				}
+				p, err := fEspera.pedido(ctx, st, coord, ref)
+				if err != nil {
+					return err
+				}
+				p.Motivo = *motivo
+				return a.emitirEspera(st.RegistrarEsperaTecnica(ctx, coord, ref, p))
+			}
 			u, alterada, err := st.DefinirEspera(ctx, coord, ref, motivo)
 			if err != nil {
 				return err
@@ -555,7 +584,9 @@ func (a *App) usCmd() *cobra.Command {
 		},
 	}
 	espera.Flags().BoolVar(&limpar, "limpar", false, "remove o motivo da espera")
-	cmd.AddCommand(espera, a.usContextoCmd(), a.usAcompanharCmd(), a.usRevisaoCmd(), a.usEventoCmd(), a.usRetomadaCmd(), a.usAchadoCmd(), a.usPRAprovarCmd(), a.usClasseDecisaoCmd(), a.usClasseRedesenhoCmd(), a.usClasseEscalarCmd(), a.usClasseAuditarLegadaCmd(), a.usClasseReconciliarCmd(), a.usRecorrenciaCmd())
+	fStatus.ligar(status, "status")
+	fEspera.ligar(espera, "espera")
+	cmd.AddCommand(a.usClassificarCmd(), a.impedimentoCmd(), espera, a.usContextoCmd(), a.usAcompanharCmd(), a.usRevisaoCmd(), a.usEventoCmd(), a.usRetomadaCmd(), a.usAchadoCmd(), a.usPRAprovarCmd(), a.usClasseDecisaoCmd(), a.usClasseRedesenhoCmd(), a.usClasseEscalarCmd(), a.usClasseAuditarLegadaCmd(), a.usClasseReconciliarCmd(), a.usRecorrenciaCmd())
 	return cmd
 }
 

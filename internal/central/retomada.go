@@ -826,7 +826,7 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "coordenador_divergente_no_envio"}
 				return nil
 			}
-			if bloq, ok, err := bloqueioPendenciaERecorrencia(ctx, tx, alvo.Projeto, alvo.Ref, cicloAtual); err != nil {
+			if bloq, ok, err := bloqueioPendenciaERecorrencia(ctx, tx, alvo.ondaID, alvo.Projeto, alvo.Ref, cicloAtual); err != nil {
 				return err
 			} else if ok {
 				out = bloq
@@ -1256,7 +1256,7 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 		}
 
 		// 3. Guarda centralizada: pendência aberta (simples ou item de lote) e recorrências abertas (US #158).
-		if bloq, ok, err := bloqueioPendenciaERecorrencia(ctx, tx, alvo.Projeto, alvo.Ref, cicloAtual); err != nil {
+		if bloq, ok, err := bloqueioPendenciaERecorrencia(ctx, tx, alvo.ondaID, alvo.Projeto, alvo.Ref, cicloAtual); err != nil {
 			return err
 		} else if ok {
 			out = bloq

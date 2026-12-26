@@ -16,6 +16,7 @@ import (
 // resumo e no bruto, sai do mesmo mapa já filtrado por camposDoDiario e mascarado: nem pane nem
 // workspace do Herdr chegam aqui.
 type eventoVista struct {
+	ID               int64
 	Quando, Tipo, US string
 	// Titulo é o que aconteceu ("Status da US"); num tipo que esta versão não conhece, é o tipo.
 	Titulo string
@@ -51,12 +52,16 @@ var titulosDoDiario = map[string]string{
 	"onda.criar":                  "Onda criada",
 	"onda.adicionar":              "US adicionadas à onda",
 	"onda.encerrar":               "Onda encerrada",
+	"us.classificacao":            "Classificação da US",
 	"us.status":                   "Status da US",
+	"us.espera_tecnica":           "Espera técnica",
 	"us.espera":                   "Motivo da espera",
 	"us.revisao":                  "Rodada de revisão",
 	"us.telemetria":               "Marco de telemetria",
 	"mr.add":                      "MR adicionada",
 	"mr.rm":                       "MR removida",
+	"vigilancia.alerta":           "Acompanhamento interrompido",
+	"vigilancia.resolvida":        "Alerta de acompanhamento resolvido",
 	"mr.estado":                   "Estado da MR",
 	"mr.precondicao":              "Pré-condição da MR",
 	"spec.registrar":              "Spec registrada",
@@ -315,6 +320,10 @@ func refCurtaDaURL(raw string) string {
 func (d detalheEvento) resumir(tipo string) {
 	ev := d.ev
 	switch tipo {
+	case "us.classificacao":
+		ev.Frase = d.texto("complexidade") + " / " + d.texto("fluxo")
+		d.campo("ciclo", "ciclo")
+		d.campo("versão", "versao")
 	case "us.status":
 		// Sem "para" o status não mudou: o evento é da troca de papel, rodada ou modelo.
 		if para := d.texto("para"); para != "" {
@@ -337,6 +346,12 @@ func (d detalheEvento) resumir(tipo string) {
 			d.parte("", "reaberta depois de pronta")
 		}
 		d.citar(d.texto("motivo"))
+	case "us.espera_tecnica":
+		d.campo("ação", "acao")
+		d.campo("responsável", "responsavel")
+		d.campo("próximo passo", "proxima_acao")
+		d.campo("condição", "condicao")
+		d.campo("prazo", "reavaliar_em")
 	case "us.espera":
 		if d.verdade("limpou") {
 			ev.Frase = "Motivo removido"
@@ -379,6 +394,13 @@ func (d detalheEvento) resumir(tipo string) {
 		}
 	case "mr.rm":
 		d.mr("url")
+	case "vigilancia.alerta", "vigilancia.resolvida":
+		ev.Frase = d.texto("motivo")
+		d.campo("Ocorrência", "ocorrencia")
+		d.campo("Evidência", "evidencia")
+		d.campo("Coordenador", "estado_coordenador")
+		d.campo("Idade (s)", "idade_s")
+		d.campo("Ação", "acao")
 	case "mr.estado":
 		d.mr("url")
 		ev.Frase = dePara(rotuloEstadoMR(d.texto("de")), rotuloEstadoMR(d.texto("para")))

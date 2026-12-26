@@ -166,9 +166,8 @@ func (s *Store) LerCache(ctx context.Context, fonte string) (map[string]Cache, e
 				if len(c.Valor) == 0 {
 					continue
 				}
-				var vm ValorMR
-				if json.Unmarshal(c.Valor, &vm) == nil {
-					if b, err := json.Marshal(vm); err == nil {
+				if vm, ok := s.lerValorMRCache(c.Valor); ok {
+					if b, err := json.Marshal(vm.ValorMR); err == nil {
 						c.Valor = json.RawMessage(b)
 						out[k] = c
 					}
@@ -322,6 +321,21 @@ func (s *Store) gravarCache(ctx context.Context, tx *tx, fonte, chave string, va
 type valorMRCache struct {
 	ValorMR
 	DonoID string `json:"dono_id,omitempty"`
+	// SHAEm preserva a idade da cabeça quando só o estado foi atualizado.
+	SHAEm string `json:"sha_em,omitempty"`
+}
+
+// lerValorMRCache não atribui a uma cabeça herdada a data mais recente do estado.
+// GravarMR lê o histórico bruto para comparar a próxima cabeça observada.
+func (s *Store) lerValorMRCache(raw []byte) (valorMRCache, bool) {
+	var v valorMRCache
+	if json.Unmarshal(raw, &v) != nil {
+		return v, false
+	}
+	if v.SHAEm != "" && !recenteVigilancia(s.Now(), v.SHAEm, PrazoVencido[FonteMR]) {
+		v.SHA = ""
+	}
+	return v, true
 }
 
 // GravarMR registra a consulta de uma MR e, sem erro, passa o estado para as linhas da MR. A
@@ -344,7 +358,7 @@ func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *E
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		var vAnt ValorMR
+		var vAnt valorMRCache
 		temAnt := ant != nil && json.Unmarshal([]byte(*ant), &vAnt) == nil
 		filtroDono, argsDono := condicaoDono(soProprias(ctx), "onda.dono_id")
 
@@ -386,7 +400,20 @@ func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *E
 			} else if valor.Pipeline != "" || valor.Aprovacao != "" {
 				valor.SituacaoEm = s.agora()
 			}
-			if err := s.gravarCache(ctx, tx, FonteMR, url, valorMRCache{ValorMR: valor, DonoID: donoID}, nil); err != nil {
+			// Somente o cache herda o último SHA. Os eventos desta consulta
+			// devem usar o que a forja de fato informou.
+			cache := valorMRCache{ValorMR: valor, DonoID: donoID}
+			// Uma resposta parcial não confirma novamente o SHA. Não herdar a
+			// cabeça através de fechamento, merge ou reabertura.
+			if valor.SHA == "" && temAnt && antEm != nil && validarHexSHA(vAnt.SHA, true) &&
+				valor.Estado != "mesclada" && valor.Estado != "fechada" && vAnt.Estado != "mesclada" && vAnt.Estado != "fechada" {
+				cache.SHA = vAnt.SHA
+				cache.SHAEm = vAnt.SHAEm
+				if cache.SHAEm == "" {
+					cache.SHAEm = *antEm
+				}
+			}
+			if err := s.gravarCache(ctx, tx, FonteMR, url, cache, nil); err != nil {
 				return err
 			}
 		}
@@ -546,8 +573,8 @@ func (s *Store) preencherVinculosNulosDaOnda(ctx context.Context, tx *tx, ondaID
 		if urlsPermitidas != nil && !urlsPermitidas[p.url] {
 			continue
 		}
-		var vc valorMRCache
-		if json.Unmarshal([]byte(p.valor), &vc) != nil || vc.Estado == "" {
+		vc, ok := s.lerValorMRCache([]byte(p.valor))
+		if !ok || vc.Estado == "" {
 			continue
 		}
 		if soMescladas && vc.Estado != "mesclada" {

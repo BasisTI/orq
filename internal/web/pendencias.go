@@ -105,7 +105,7 @@ func (s *Servidor) pendencias(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.pagina(w, http.StatusOK, "pendencias", pendenciasPagina{
-			base:       base{Titulo: "Pendências", Usuario: usuarioDe(r), Cheia: true, Maquinas: topoMaquinas(snap.Maquinas, ehGerente(r))},
+			base:       base{Recorte: recorteWeb(r), Titulo: "Pendências", Usuario: usuarioDe(r), Cheia: true, Maquinas: topoMaquinas(snap.Maquinas, ehGerente(r))},
 			Pendencias: v,
 			Abas:       v.Abas,
 		})

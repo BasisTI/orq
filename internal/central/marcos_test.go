@@ -56,19 +56,38 @@ func TestMarcos171StatusPendenciaEJanela(t *testing.T) {
 	if _, err := s.RegistrarRevisao(ctx, &c, u, NovaRevisao{Rodada: r, Resultado: "aprovada", Achados: &AchadosRevisao{}}); err != nil {
 		t.Fatal(err)
 	}
-	for _, v := range []int{18, 19, 20} {
+	for _, v := range []int{18, 19, 20, 21, 22, 23, 24} {
 		rel, err := s.ConsultarMetricas(ComVersaoAPI(ctx, v), nil, FiltroMetricas{OndaID: o.ID})
 		if err != nil || len(rel.Ciclos) != 1 {
 			t.Fatalf("v%d: %v %+v", v, err, rel)
 		}
 		b, _ := json.Marshal(rel)
-		if strings.Contains(string(b), "tempos_por_onda") != (v == 20) {
+		if strings.Contains(string(b), "tempos_por_onda") != (v == 24) {
 			t.Fatalf("janela v%d", v)
 		}
-		if v == 20 {
+		if v == 24 {
 			x := rel.Ciclos[0].TemposPorOnda[0]
 			if x.Revisao.Pares != 1 || x.Espera.Pares != 0 || x.Espera.Lacunas != 3 || x.Espera.Segundos != nil || len(x.Marcos) != 6 {
 				t.Fatalf("marcos %+v", x)
+			}
+		}
+	}
+}
+
+func TestCamposObservacao171(t *testing.T) {
+	s := novoStore(t)
+	ctx := context.Background()
+	for v := 19; v <= 23; v++ {
+		for _, ev := range []EvidenciaObservacaoLocal{{ModificadoEm: "2026-12-26T10:00:00Z"}, {SomenteMetrica: true}} {
+			obs := ObservacaoLocalAcompanhamento{Tipo: TipoEventoRelatorioEntregue, ReservaID: 1, Ciclo: 1, Evidencia: ev}
+			legado := ComVersaoAPI(ctx, v)
+			if _, _, err := s.RegistrarObservacaoAcompanhamento(legado, obs); err == nil || !strings.Contains(err.Error(), "v24") {
+				t.Fatalf("observação v%d: %v", v, err)
+			}
+			if v >= 20 {
+				if err := s.RegistrarEntregaVencida(legado, obs); err == nil || !strings.Contains(err.Error(), "v24") {
+					t.Fatalf("entrega vencida v%d: %v", v, err)
+				}
 			}
 		}
 	}

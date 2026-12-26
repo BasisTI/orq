@@ -23,6 +23,12 @@ Consequência prática: a partir da v14, atualizar o `orq servidor` não interro
 | 2E (US #144) | 10 | 24 | 17 / 19 | Métricas integradas (`espera_ci_s` por ciclo de origem, P50/P90 de ciclos completos, lacunas) e controle de despacho |
 | 2F (US #145) | 13 | 27 | 17 / 19 | Retomada idempotente, classes de causa por PR/achado e métricas de recorrência (v11/v12 intermediárias no PR #78) |
 | Janela móvel (US #151) | 14 (aceita `10..14`) | 28 | 17 / 19 | Janela móvel de compatibilidade de API, avisos antecipados e diagnóstico isolado por componente (`daemon`/`cli`) |
+| Classificação (US #170) | 23 (aceita `18..23`) | 35 | 17 / 34 | Registro opcional por dono, US e ciclo. A v19 permanece aceita. |
+| Marcos por onda (US #171) | 24 (aceita `18..24`) | 35 | 17 / 34 | Procedência de observações e tempos por onda. Sem migration. |
+
+Antes de integrar PRs paralelas que alterem API ou migrations, confira a ordem em main. Atribua o próximo número livre à migration ainda inédita, preserve os pisos publicados e recalcule a janela preservando os clientes ativos e pelo menos duas versões publicadas anteriores. Confira também `central.APIClassificacao`, a matriz de métodos e os testes de aviso. Na v24, os avisos de encerramento para v18 a v23 apontam respectivamente para v25 a v30.
+
+Clientes v18 a v22 recebem contexto e métricas no formato anterior. O RPC `RegistrarClassificacao` exige v23. Um servidor com schema 34 pode voltar a escrever sem apagar classificações. Os schemas 32 e 33 continuam limitados à leitura pela migration 0034. Para esse rollback use clientes da janela do servidor anterior.
 
 ## Sequência de atualização coordenada
 
@@ -86,6 +92,8 @@ O ensaio de binários reais (`orq` API 9 ↔ `orq` API 10, incluindo CLI e servi
 
 ## Integração da captura de marcos (orq #171)
 
-Sobre main em 40a7713, a API v20 aceita v18–20 e recusa v17. A v20 envia metadados opcionais de observação e recebe tempos por onda. Clientes v18/v19 recebem métricas sem o novo campo. Atualize primeiro o servidor e depois os produtores. O schema continua em 32, com pisos de leitor 17 e escritor 32. A captura reutiliza telemetria, acompanhamento e transições, sem migration.
+A base 3266d4b já inclui as migrations 0032 a 0035 e a classificação por dono da #170. A v24 mantém o schema 35, os pisos de leitor 17 e escritor 34 e a janela contínua desde v18, inclusive o cliente ativo v19. Atualize o servidor antes dos produtores. Em caso de retorno à v23, volte também os clientes v24.
 
-Antes de integrar, confira em main a ordem das PRs #94, #99 e #100. Recalcule a versão de introdução, a janela, os SHAs da matriz de binários e os pisos efetivos. Preserve as classificações por dono da #100 e confira na #96 o pareamento por tentativa, a separação de planejamento e a exclusão de estimativas dos totais comprovados.
+A rota de acompanhamento exige v19, a vigilância v20, a descoberta e a reconciliação v21, as esperas técnicas v22 e a classificação v23. A partir da v24 o produtor pode enviar `modificado_em` e `somente_metrica`. Só a v24 recebe `tempos_por_onda` nas métricas. O servidor distingue observações históricas restritas a métricas das entregas de reservas vencidas usadas pela vigilância.
+
+Antes de integrar outras PRs, revalide a ordem em main, versões de introdução, janela, SHAs da matriz de binários, numeração de migrations inéditas e pisos. Confira a leitura da #165 na PR #96, inclusive a separação por tentativa e planejamento e a exclusão de estimativas dos totais comprovados.

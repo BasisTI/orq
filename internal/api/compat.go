@@ -18,10 +18,10 @@ import (
 // (encerrando v10/v11/v12); na v16, sobe para v14 (encerrando v13).
 // Na v18, o piso era v16 (faixa 16..18), encerrando v15; na v19, sobe para v17 (faixa
 // contínua 17..19), encerrando v16 e cobrindo as versões publicadas 17, 18 e 19.
-// A v20 acrescenta procedência de observação e medidas de fases.
+// A v24 mantém o piso da v20 e aceita a faixa contínua 18..24.
 const VersaoMinima = 18
 
-var versoesPublicadasJanela = []int{18, 19, 20}
+var versoesPublicadasJanela = []int{18, 19, 20, 21, 22, 23, 24}
 
 // Cabeçalhos informativos de compatibilidade e aviso antecipado enviados nas respostas HTTP,
 // além do cabeçalho opcional X-Orq-Componente enviado por clientes v14+ ("daemon" ou "cli").
@@ -117,6 +117,7 @@ func EncerraEmCom(atual, minima, cliente int, publicadas []int) int {
 // Qualquer tentativa de um cliente anterior é recusada antes de qualquer efeito, preservando as
 // demais operações suportadas pela versão dele.
 var versaoMinimaMetodo = map[string]int{
+	"RegistrarClassificacao":                central.APIClassificacao,
 	"SolicitarRetomada":                     11,
 	"AtualizarRetomada":                     11,
 	"ListarRetomadas":                       11,
@@ -135,6 +136,13 @@ var versaoMinimaMetodo = map[string]int{
 	"ConsumirAviso":                         16,
 	"ListarAvisosEntrega":                   16,
 	"RegistrarRedesenhoTecnico":             16,
+	"RegistrarEsperaTecnica":                22,
+	"AtualizarEsperaTecnica":                22,
+	"ResolverEsperaTecnica":                 22,
+	"ConsultarEsperasTecnicas":              22,
+	"VerificarEsperasTecnicas":              22,
+	"AtualizarStatusComEsperaTecnica":       22,
+	"RegistrarEscaladaComReavaliacao":       22,
 	"RegistrarEscaladaTecnica":              16,
 	"ReconciliarClassesTecnicas":            16,
 	"AuditarLegadaTecnica":                  16,
@@ -153,10 +161,15 @@ var versaoMinimaMetodo = map[string]int{
 	"IniciarTransicao":                      18,
 	"AtualizarTransicao":                    18,
 	"ConsultarTransicaoExecucao":            18,
+	"AvaliarVigilancia":                     20,
+	"ConsultarVigilancia":                   20,
+	"RegistrarEntregaVencida":               20,
 	"RegistrarObservacaoAcompanhamento":     19,
 	"SalvarEstadoObservacaoAcompanhamento":  19,
 	"ListarEstadosObservacaoAcompanhamento": 19,
 	"VerificarReservasAcompanhamento":       19,
+	"ListarOndasAcompanhamento":             21,
+	"ReconciliarEntregasOnda":               21,
 	"ConsultarAcompanhamento":               19,
 	"ConfirmarCursorAcompanhamento":         19,
 	"RegistrarMetricaAcompanhamento":        19,
@@ -227,6 +240,8 @@ func (o OrigemRequisicao) PodeRegistrarRecusa() bool {
 // Enriquecedor, NomePane, Limpador, Importador, `central abrir` e `despacho validar` (v10+) ficam
 // fora de ambas as listas e são tratados como indeterminados ("").
 var metodosDaemonExclusivos = map[string]bool{
+	"AvaliarVigilancia":                     true,
+	"RegistrarEntregaVencida":               true,
 	"PulsarMaquina":                         true,
 	"AvisosPendentes":                       true,
 	"MarcarAvisada":                         true,
@@ -260,6 +275,8 @@ var metodosDaemonExclusivos = map[string]bool{
 // (sem X-Orq-Componente). Qualquer método fora destas duas listas (compartilhado ou desconhecido)
 // retorna "" (indeterminado).
 var metodosCLIExclusivos = map[string]bool{
+	"RegistrarClassificacao":       true,
+	"ConsultarVigilancia":          true,
 	"RegistrarCoord":               true,
 	"ConsultarContexto":            true,
 	"ResolverCoord":                true,

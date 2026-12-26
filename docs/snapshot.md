@@ -503,7 +503,7 @@ orq snapshot --incluir-encerradas | jq --arg proj "orq" --arg de "2026-12-01T00:
 
 ### Tempos automáticos por onda (orq #171)
 
-O snapshot mantém o formato anterior de `telemetria`. A API v20 de `orq metricas --output json` acrescenta `ciclos[].tempos_por_onda[]`. Cada entrada identifica a onda e lista os marcos da US e do ciclo com papel, rodada, referência, origem, primeira observação e, quando disponíveis, mtime estimado e conclusão da transição. A consulta de telemetria usa o dono da onda do fato. A transferência da US preserva a regra anterior das revisões.
+O snapshot mantém o formato anterior de `telemetria`. A API v24 de `orq metricas --output json` acrescenta `ciclos[].tempos_por_onda[]`. Cada entrada identifica a onda e lista os marcos da US e do ciclo com papel, rodada, referência, origem, primeira observação e, quando disponíveis, mtime estimado e conclusão da transição. A consulta de telemetria usa o dono da onda do fato. A transferência da US preserva a regra anterior das revisões.
 
 Cada medida traz `segundos`, `estimativa_s`, `pares` e `lacunas`. Use os segundos comprovados para comparar ondas. Zero indica extremos coincidentes. Nulo indica ausência de pares daquela qualidade. A data de modificação do arquivo é uma estimativa de disponibilidade, separada de `origem_em`. O relógio de observação não completa uma duração automática sem origem. Não some as duas colunas de qualidade.
 

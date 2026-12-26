@@ -9,6 +9,7 @@ import (
 
 	"github.com/BasisTI/orq/internal/acompanhamento"
 	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
 )
 
@@ -159,6 +160,46 @@ func TestR2Lote171(t *testing.T) {
 		}
 		if validas != 1 || invalidas != map[bool]int{true: 0, false: 1}[hist] {
 			t.Fatalf("histórica %v, válidas %d inválidas %d", hist, validas, invalidas)
+		}
+	}
+}
+
+type destinoVencida171 struct {
+	*central.Store
+	vencidas, historicas int
+}
+
+func (d *destinoVencida171) RegistrarObservacaoAcompanhamento(_ context.Context, o central.ObservacaoLocalAcompanhamento) (central.EventoAcompanhamento, bool, error) {
+	if !o.Evidencia.SomenteMetrica {
+		return central.EventoAcompanhamento{}, false, &output.Error{Code: central.CodigoReservaNaoAtiva}
+	}
+	if o.EstadoLocal != nil {
+		panic("observação histórica com estado operacional")
+	}
+	d.historicas++
+	return central.EventoAcompanhamento{}, true, nil
+}
+
+func (d *destinoVencida171) RegistrarEntregaVencida(_ context.Context, o central.ObservacaoLocalAcompanhamento) error {
+	if o.Evidencia.SomenteMetrica || o.EstadoLocal == nil {
+		panic("entrega operacional sem estado")
+	}
+	d.vencidas++
+	return nil
+}
+
+func TestVencida171(t *testing.T) {
+	st, _, o, u, r, _ := prepararTentativaRevisaoR5(t)
+	for _, tc := range []struct {
+		mtime    string
+		metricas int
+	}{{r.CriadaEm, 1}, {r.VenceEm, 1}, {"2099-01-01T00:00:00Z", 0}, {"", 0}} {
+		dest := &destinoVencida171{Store: st}
+		val := &fakeValidadorRel{res: acompanhamento.ResultadoValidacaoRelatorio{Existe: true, Valido: true, ModificadoEm: tc.mtime}}
+		prod := acompanhamento.Produtor{St: dest, Validador: val}
+		_, err := prod.ObservarAlvos(t.Context(), o.ID, []acompanhamento.AlvoObservacaoWorker{{OndaID: o.ID, US: u, Ciclo: 1, Rodada: 1, Papel: "revisao", ReservaID: r.ID, ReservaGeracao: r.Geracao, DespachoID: 1, VenceEm: r.VenceEm, RelatorioPath: "relatorio.md"}})
+		if err != nil || dest.vencidas != 1 || dest.historicas != tc.metricas {
+			t.Fatalf("mtime %q: vencidas=%d históricas=%d erro=%v", tc.mtime, dest.vencidas, dest.historicas, err)
 		}
 	}
 }

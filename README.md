@@ -6,6 +6,17 @@ Desenho e entregas: projeto `orq` no Taiga (https://agile.basis.com.br/project/o
 
 Esta versão traz o estado da Central num PostgreSQL, o servidor central (`orq servidor`), os comandos de registro, o daemon que consulta o Herdr, as forjas (GitLab e GitHub) e o Taiga e publica o resumo na sidebar do Herdr, o TUI (`orq tui`), o workspace Central (`orq central abrir`) e o plugin do Herdr.
 
+## Classificação no pré-voo
+
+Após incluir a US na onda, consulte `orq us contexto orq/170` e registre a decisão antes da implementação.
+
+```bash
+orq us classificar orq/170 --onda 468 --ciclo 1 --complexidade media --fluxo roteiro --origem coordenador --justificativa "Mudança local com regras de borda"
+orq metricas --us orq/170
+```
+
+O [contrato de pré-voo](docs/contexto-e-preflight.md) descreve escalada, versões, isolamento por dono e histórico. O diagnóstico `orq despacho preflight` continua somente leitura.
+
 ## Instalação, atualização e diagnóstico
 
 ### Instalação
@@ -277,6 +288,9 @@ Em `onda list` e `pend list`, `--coord` filtra pelo coordenador dono da onda; em
 | `orq onda list [--abertas]` | Lista as ondas. |
 | `orq onda proxima [<id>]` | Próxima US em `wait` que pode ser despachada; sem nada elegível, `us` vem nulo e `motivo` diz por quê. Com todas as US no limite, `encerramento` diz o próximo passo (veja [Encerrar a onda](#encerrar-a-onda)). |
 | `orq onda encerrar <id>` | Encerra a onda; as US ficam como estão e podem entrar numa onda nova (veja abaixo o que acontece com o status). Avisa no stderr, uma linha por pendência ainda aberta ou só respondida da onda (chave e estado, sem o texto); não resolve nada nem muda o exit. |
+| `orq us espera <ref> "<motivo>" --tecnica --responsavel <nome> --proxima-acao "<ação>" --condicao "<condição>"` | Abre um impedimento técnico. Aceita `--reavaliar-em` RFC3339 junto da condição ou em seu lugar. Para entrar em espera na mesma operação use `orq us status <ref> wait --tecnica --motivo "<motivo>"` com os mesmos dados de condução. |
+| `orq us impedimento listar --onda ID` | Mostra responsáveis, próximas ações, revisão, prazo, dados ausentes, escalonamento e bloqueios residuais. [Como atualizar e resolver](docs/acompanhamento-eventos.md#esperas-técnicas). |
+| `orq us impedimento verificar --onda ID` | Registra no acompanhamento até 100 novos alertas por chamada, sem abrir decisão humana. |
 | `orq us espera <ref> "<motivo>" \| --limpar` | Registra, troca ou limpa o motivo da espera da US (texto curto, numa linha, até 200 caracteres), para o bloqueio externo que o coordenador conhece e a Central não mostrava. Aparece na lista de US da TUI e da web, depois da coluna da MR. Não muda o status, mas sair de `wait` (`orq us status <ref> exec` etc.) limpa o motivo, com um `us.espera` (`limpou`, `motivo_antes`) na mesma transação; fora isso, quem registra limpa quando a espera acaba. O diário ganha `us.espera` (`motivo`, `motivo_antes`, `limpou`). Texto igual ao gravado não grava nem gera evento. |
 | `orq us status <ref> <wait\|plan\|exec\|rev\|done> [--pane <id>] [--papel planejamento\|implementacao\|revisao] [--rodada N] [--modelo <id>] [--esforco <nível>] [--forcar]` | Muda o status. `--modelo` e `--esforco` registram o modelo do pane atual (id inteiro, ex. `claude-fable-5-2`, e nível, ex. `medium`); a troca vai para o diário (`modelo`, `modelo_antes`). Transições livres, inclusive idas e voltas entre `exec` e `rev`; sair de `done` exige `--forcar`. Sem mudança, não grava nem gera evento. Ao mudar para `done`, avisa no stderr das pendências abertas da US, como o `onda encerrar`. |
 | `orq mr add <ref> <url>` / `orq mr rm <ref> <url>` | Liga ou desliga a MR da US. A mesma URL de novo não muda nada. `--precondicao "Mesclar depois de orq#27"` registra já a pré-condição. |

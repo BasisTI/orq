@@ -402,6 +402,12 @@ func TestLacuna436EntregaR1ParaRevisaoUnica(t *testing.T) {
 	if _, novo, err := st.RegistrarObservacaoAcompanhamento(ctx, obs); err != nil || !novo {
 		t.Fatalf("histórica inicial: %v %v", novo, err)
 	}
+	// Uma evidência exclusiva das métricas não confirma a entrega operacional
+	// nem oculta o envio pendente no quadro de reconciliação da #168.
+	quadro, err := st.ReconciliarEntregasOnda(ctx, central.PedidoEntregas{OndaID: onda.ID, Coordenador: coord.Nome})
+	if err != nil || len(quadro.Entregas) != 1 || quadro.Entregas[0].DespachoID != d.ID || quadro.Entregas[0].Situacao != "em_andamento" {
+		t.Fatalf("reconciliação após observação histórica: %+v %v", quadro.Entregas, err)
+	}
 	if _, err := st.AssinarCI(ctx, &coord, central.AssinaturaCI{MRURL: prURL, USProjeto: u.Projeto, USRef: u.Ref}); err != nil {
 		t.Fatal(err)
 	}

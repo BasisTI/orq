@@ -196,13 +196,14 @@ type ComparacaoMetricas struct {
 
 // RelatorioMetricas é o retorno de ConsultarMetricas.
 type RelatorioMetricas struct {
-	Revisoes   []RevisaoRodada    `json:"revisoes"`
-	PorModelo  []MetricaModelo    `json:"por_modelo"`
-	PorProjeto []MetricaProjeto   `json:"por_projeto"`
-	PorClasse  []MetricaClasse    `json:"por_classe"`
-	USRodadas  []MetricaUSRodadas `json:"us_rodadas"`
-	Ciclos     []MetricaCiclo     `json:"ciclos"`
-	Resumo     ResumoMetricas     `json:"resumo"`
+	Classificacoes []ClassificacaoCiclo `json:"classificacoes,omitzero"`
+	Revisoes       []RevisaoRodada      `json:"revisoes"`
+	PorModelo      []MetricaModelo      `json:"por_modelo"`
+	PorProjeto     []MetricaProjeto     `json:"por_projeto"`
+	PorClasse      []MetricaClasse      `json:"por_classe"`
+	USRodadas      []MetricaUSRodadas   `json:"us_rodadas"`
+	Ciclos         []MetricaCiclo       `json:"ciclos"`
+	Resumo         ResumoMetricas       `json:"resumo"`
 }
 
 func parseLimitePeriodo(nome, s string, fimDoDia bool) (string, error) {
@@ -250,10 +251,11 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		USRodadas:  []MetricaUSRodadas{},
 		Ciclos:     []MetricaCiclo{},
 	}
+	var classesCiclo classificacoesMetricas
 	var telEventos []EventoTelemetria
 	extras := map[int64]complementoMarco{}
 	versao, negociada := VersaoAPIDoContexto(ctx)
-	detalhar := !negociada || versao >= 20
+	detalhar := !negociada || versao >= APIMarcos
 	var retomadas []RetomadaTentativa
 	var achados []AchadoRevisao
 	var decisoesClasse []RevisaoClasseDecisao
@@ -285,6 +287,13 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		}
 		filtroDono, argsDono := condicaoDono(ctx, "o.dono_id")
 
+		if s.incluiClassificacao(ctx) {
+			var err error
+			classesCiclo, err = lerClassificacoesMetricas(ctx, tx, f, alvoUS, de, ate)
+			if err != nil {
+				return err
+			}
+		}
 		// 1. Revisões (o recorte de dono segue a onda atual da US; r.onda_id é preservado para o filtro histórico).
 		var wRev []string
 		var aRev []any
@@ -327,6 +336,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 				return err
 			}
 			out.Revisoes = append(out.Revisoes, r)
+			classesCiclo.fato(r.OndaID, r.Projeto, r.Ref, r.Ciclo)
 		}
 		if err := rows.Close(); err != nil {
 			return err
@@ -397,7 +407,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			if alvoUS != nil {
 				wSel, aSel = append(wSel, "t.projeto = ? AND t.ref = ?"), append(aSel, alvoUS.Projeto, alvoUS.Ref)
 			}
-			qSel := `SELECT DISTINCT t.projeto, t.ref, t.ciclo
+			qSel := `SELECT DISTINCT t.projeto, t.ref, t.ciclo, t.onda_id
 				FROM telemetria_evento t JOIN onda o ON o.id = t.onda_id WHERE 1=1` + filtroDono
 			argsSel := append(append([]any{}, argsDono...), aSel...)
 			if len(wSel) > 0 {
@@ -409,10 +419,14 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			}
 			for srows.Next() {
 				var k chaveCicloMetrica
-				if err := srows.Scan(&k.projeto, &k.ref, &k.ciclo); err != nil {
+				var ondaID int64
+				if err := srows.Scan(&k.projeto, &k.ref, &k.ciclo, &ondaID); err != nil {
 					srows.Close()
 					return err
 				}
+				// Os tempos usam o ciclo inteiro. A classificação é do dono
+				// em cujos fatos o modelo ou família foi encontrado.
+				classesCiclo.fato(ondaID, k.projeto, k.ref, k.ciclo)
 				ciclosFiltrados[k] = true
 			}
 			if err := srows.Close(); err != nil {
@@ -499,6 +513,9 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			if detalhar {
 				extras[e.ID] = x
 			}
+			if ciclosFiltrados == nil {
+				classesCiclo.fato(e.OndaID, e.Projeto, e.Ref, e.Ciclo)
+			}
 		}
 		if err := trows.Close(); err != nil {
 			return err
@@ -527,7 +544,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		if alvoUS != nil {
 			wCI, aCI = append(wCI, "u.projeto = ? AND u.ref = ?"), append(aCI, alvoUS.Projeto, alvoUS.Ref)
 		}
-		qCI := `SELECT DISTINCT ci.id, u.projeto, u.ref, ci.us_ciclo,
+		qCI := `SELECT DISTINCT ci.id, u.projeto, u.ref, ci.us_ciclo, ci.onda_id, ci.dono_id,
 			COALESCE(ci.pipeline_criada_em, ci.primeira_observacao_em),
 			COALESCE(ci.pipeline_finalizada_em, ci.termino_em, '')
 			FROM ci_observacao ci
@@ -551,10 +568,10 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		}
 		for ciRows.Next() {
 			var id int64
-			var proj, iniStr, fimStr string
+			var proj, iniStr, fimStr, donoCI string
 			var ref int
-			var cicloNull sql.NullInt64
-			if err := ciRows.Scan(&id, &proj, &ref, &cicloNull, &iniStr, &fimStr); err != nil {
+			var cicloNull, ondaCI sql.NullInt64
+			if err := ciRows.Scan(&id, &proj, &ref, &cicloNull, &ondaCI, &donoCI, &iniStr, &fimStr); err != nil {
 				ciRows.Close()
 				return err
 			}
@@ -574,6 +591,15 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			tFim, err2 := time.Parse(time.RFC3339, fimStr)
 			if err1 != nil || err2 != nil || tFim.Before(tIni) {
 				continue
+			}
+			// Preferir a onda congelada. Sem ela, usar apenas o dono
+			// histórico da observação, sem inferir pela US atual.
+			if ciclosFiltrados == nil && classesCiclo.selecionadas != nil {
+				if ondaCI.Valid {
+					classesCiclo.fato(ondaCI.Int64, proj, ref, int(cicloNull.Int64))
+				} else if ve(ctx, donoCI) {
+					classesCiclo.selecionadas[chaveClassificacao{chaveCicloMetrica{proj, ref, int(cicloNull.Int64)}, donoCI}] = true
+				}
 			}
 			ciObs = append(ciObs, obsIntervalo{
 				projeto: proj,
@@ -738,6 +764,9 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 					continue
 				}
 				retomadas = append(retomadas, item)
+				if ciclosFiltrados == nil {
+					classesCiclo.fato(item.OndaID, item.Projeto, item.Ref, item.Ciclo)
+				}
 			}
 			rrows.Close()
 			if err := rrows.Err(); err != nil {
@@ -786,13 +815,16 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 					continue
 				}
 				decisoesClasse = append(decisoesClasse, item)
+				if ciclosFiltrados == nil {
+					classesCiclo.fato(item.OndaID, item.Projeto, item.Ref, item.Ciclo)
+				}
 			}
 			drows.Close()
 			if err := drows.Err(); err != nil {
 				return err
 			}
 		}
-		return nil
+		return classesCiclo.incluirFatos(ctx, tx)
 	})
 	if err != nil {
 		return RelatorioMetricas{}, err
@@ -821,6 +853,9 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			c := &out.Ciclos[i]
 			c.TemposPorOnda = temposMarcos(grupos[chaveCicloMetrica{c.Projeto, c.Ref, c.Ciclo}], extras)
 		}
+	}
+	if s.incluiClassificacao(ctx) {
+		out.Classificacoes = classesCiclo.listar(out.Ciclos)
 	}
 	out.Resumo = resumirMetricas(out.Revisoes, out.Ciclos, out.PorClasse, retomadas, achados, obsCISemCicloOrigem)
 	return out, nil

@@ -114,3 +114,55 @@ func TestPapeisPelaAPI(t *testing.T) {
 		t.Fatalf("com o papel de volta: %v", err)
 	}
 }
+
+func TestEsperaTecnicaPapeis(t *testing.T) {
+	ctx := context.Background()
+	url, kc := apiteste.Autenticado(t, pgteste.Novo(t))
+	ana := comToken(t, url, kc.Acesso(oidcfalso.Usuario{ID: "ana", Nome: "Ana"}))
+	bia := comToken(t, url, kc.Acesso(oidcfalso.Usuario{ID: "bia", Nome: "Bia"}))
+	kc.Gerente("gil", true)
+	gil := comToken(t, url, kc.Acesso(oidcfalso.Usuario{ID: "gil", Nome: "Gil"}))
+	co, err := ana.RegistrarCoord(ctx, central.Registro{Nome: "a", Pane: "w:p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := refs.US{Projeto: "orq", Ref: 169}
+	o, err := ana.CriarOnda(ctx, co, central.NovaOnda{Titulo: "onda", US: []refs.US{u}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := central.PedidoEspera{OndaID: o.ID, Ciclo: 1, Chave: "abrir", ConducaoTecnica: central.ConducaoTecnica{Motivo: "CI", Responsavel: "Ana", ProximaAcao: "testar", Condicao: "ambiente online"}}
+	e, err := ana.RegistrarEsperaTecnica(ctx, &co, u, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bia.ConsultarEsperasTecnicas(ctx, o.ID, nil); codigo(err) != central.CodigoOndaNaoEncontrada {
+		t.Fatal(err)
+	}
+	if es, err := gil.ConsultarEsperasTecnicas(ctx, o.ID, nil); err != nil || len(es) != 1 {
+		t.Fatal(es, err)
+	}
+	for _, c := range []*api.Cliente{bia, gil} {
+		if _, err := c.RegistrarEsperaTecnica(ctx, &co, u, p); err == nil {
+			t.Fatal("replay de outro dono")
+		}
+		if _, err := c.VerificarEsperasTecnicas(ctx, o.ID); err == nil {
+			t.Fatal("verificação indevida")
+		}
+		q := p
+		q.ID = e.ID
+		q.Revisao = 1
+		q.Chave = "troca"
+		q.Responsavel = "outra"
+		q.Evidencia = "teste"
+		if _, err := c.AtualizarEsperaTecnica(ctx, &co, u, q); err == nil {
+			t.Fatal("troca indevida")
+		}
+		if _, err := c.ResolverEsperaTecnica(ctx, &co, u, q); err == nil {
+			t.Fatal("resolução indevida")
+		}
+	}
+	if !api.PermitePreflight("ConsultarEsperasTecnicas") || api.PermitePreflight("VerificarEsperasTecnicas") {
+		t.Fatal("pré-voo")
+	}
+}

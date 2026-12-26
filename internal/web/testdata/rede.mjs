@@ -189,6 +189,11 @@ if (caso === 'pendurado com filtro') {
   await pagina.waitForTimeout(500);
   const e = await livre(pagina);
   if (!e.espera || !e.busy) falha(`pendurado com filtro: a espera não foi dita (${JSON.stringify(e)})`);
+  // O GET liberado pela fila não deve apagar o texto do POST que falhou.
+  const descartar = pagina.getByRole('button', { name: 'Descartar e prosseguir' });
+  await descartar.waitFor({ timeout: 8000 });
+  await conferirFalha(c, 'nuvem-78-1', 'pendurado com filtro');
+  await descartar.click();
   await pagina.waitForURL('**/pendencias?projeto=catalogo', { timeout: 8000 }).catch(() => {});
   await pagina.waitForTimeout(300);
   if ((await pagina.evaluate(() => location.search)) !== '?projeto=catalogo') falha('pendurado com filtro: o filtro ficou preso depois do timeout');

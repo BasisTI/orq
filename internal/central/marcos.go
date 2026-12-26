@@ -11,6 +11,9 @@ import (
 	"github.com/BasisTI/orq/internal/refs"
 )
 
+// APIMarcos introduz os metadados de observação e os tempos por onda.
+const APIMarcos = 24
+
 func chaveCurta(k string) string {
 	if len(k) <= LimiteChaveTelemetria {
 		return k

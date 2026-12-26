@@ -285,7 +285,12 @@ func (a *App) metricasCmd() *cobra.Command {
 }
 
 func textoMetricas(w io.Writer, rel central.RelatorioMetricas) error {
-	if len(rel.PorModelo) == 0 && len(rel.Ciclos) == 0 {
+	for _, c := range rel.Classificacoes {
+		if err := textoClassificacao(w, c); err != nil {
+			return err
+		}
+	}
+	if len(rel.PorModelo) == 0 && len(rel.Ciclos) == 0 && len(rel.Classificacoes) == 0 {
 		_, err := fmt.Fprintln(w, "sem dados de revisão ou telemetria para o filtro informado")
 		return err
 	}

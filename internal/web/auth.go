@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -330,6 +331,12 @@ func idDe(r *http.Request) string {
 	return u.ID
 }
 
+// Marca opaca do recorte para detectar troca de conta ou papel entre dois GETs.
+// A autorização continua sendo feita pelo servidor em cada pedido.
+func recorteWeb(r *http.Request) string {
+	return hashDe([]byte(idDe(r) + "/" + strconv.FormatBool(ehGerente(r))))
+}
+
 func (s *Servidor) autenticarSessao(w http.ResponseWriter, r *http.Request, next http.Handler) {
 	if seg := s.Auth.lerCookie(r, cookieSessao); seg != "" {
 		se, err := s.St.SessaoPorSegredo(r.Context(), seg)
@@ -337,7 +344,11 @@ func (s *Servidor) autenticarSessao(w http.ResponseWriter, r *http.Request, next
 			// O papel é o do ID token deste login, lido a cada pedido; o orq não o guarda. Token de
 			// máquina e sessão sem o ID token são de Desenvolvedor.
 			se.Usuario.Gerente = s.Auth.OIDC.GerenteNoIDToken(se.IDToken)
-			next.ServeHTTP(w, comQuem(r, se.Usuario))
+			r = comQuem(r, se.Usuario)
+			if r.Method == http.MethodGet && (ehFragmento(r) || r.Header.Get("X-Orq-Pagina") == "1") {
+				w.Header().Set("X-Orq-Recorte", recorteWeb(r))
+			}
+			next.ServeHTTP(w, r)
 			return
 		}
 		if output.AsError(err).Code != "nao_autenticado" {
@@ -347,6 +358,8 @@ func (s *Servidor) autenticarSessao(w http.ResponseWriter, r *http.Request, next
 	}
 	const acabou = "Sua sessão acabou. Recarregue a página para entrar de novo."
 	switch {
+	case r.Method == http.MethodGet && r.Header.Get("X-Orq-Pagina") == "1":
+		http.Error(w, acabou, http.StatusUnauthorized)
 	case ehFragmento(r) && r.URL.Path == "/vivo":
 		// A atualização de fundo não navega sozinha: levaria o texto que a pessoa está digitando.
 		erroFragmento(w, http.StatusUnauthorized, "#aviso", "<p>"+acabou+"</p>")
