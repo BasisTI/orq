@@ -29,8 +29,12 @@ func TestHistoricoDaCentral(t *testing.T) {
 	}
 	contem(t, html, "Onda de alfa", "25/12/2026 01:00", "aberta", "origem=ondas", "Limpar")
 	href := fmt.Sprintf("/onda/%d", o.ID)
+	_, html = c.get(href + "?origem=ondas&projeto=proj&inicio=2026-12-25&pagina_lista=2")
+	contem(t, html, "Título ativo", "Total decorrido", "em andamento", "/ondas?inicio=2026-12-25&amp;pagina_lista=2&amp;projeto=proj", "aba=diario&amp;inicio=2026-12-25&amp;origem=ondas&amp;pagina_lista=2&amp;projeto=proj", "US da Onda", "Diário")
+	naoContem(t, html, `<ol class="diario">`, "página 1 de 2")
 	_, html = c.get(href + "?origem=ondas&projeto=proj&inicio=2026-12-25&pagina_lista=2&pagina=2")
-	contem(t, html, "Título ativo", "Total decorrido", "em andamento", "página 2 de 2", "/ondas?inicio=2026-12-25&amp;pagina_lista=2&amp;projeto=proj", "origem=ondas&amp;pagina=1", "Diário")
+	contem(t, html, "página 2 de 2", "/ondas?inicio=2026-12-25&amp;pagina_lista=2&amp;projeto=proj", "aba=diario&amp;inicio=2026-12-25&amp;origem=ondas&amp;pagina=1&amp;pagina_lista=2&amp;projeto=proj", "Diário")
+	naoContem(t, html, "Total decorrido", `<div class="us-lista">`)
 	_, html = c.get("/ondas?projeto=inexistente")
 	contem(t, html, "Nenhuma onda encontrada")
 	for _, q := range []string{"inicio=2026-02-29", "inicio=2026-12-25&fim=2026-12-24", "fim=ontem", "projeto=%3Cscript%3E"} {

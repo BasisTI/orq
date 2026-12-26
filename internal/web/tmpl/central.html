@@ -90,7 +90,7 @@
 
 {{define "c-onda"}}<details class="onda" id="{{.Anchor}}">{{template "onda-barra" .}}
 <div class="onda-corpo">
-<p class="onda-meta"><span>Criada {{.Criada}}</span><a href="{{.Href}}">{{template "ic" "arquivo"}}Diário da onda</a>{{template "onda-epicos" .}}</p>
+<p class="onda-meta"><span>Criada {{.Criada}}</span><a href="{{.Href}}?aba=diario">{{template "ic" "arquivo"}}Diário da onda</a>{{template "onda-epicos" .}}</p>
 <details class="onda-msgs" id="onda-{{.ID}}-msgs-sec">
 <summary class="onda-msgs-sum">{{template "chev"}}<span>Mensagens ao coordenador {{template "onda-msgs-n" .}}</span></summary>
 <div class="onda-msgs-corpo">

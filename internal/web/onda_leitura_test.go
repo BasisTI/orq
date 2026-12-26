@@ -70,21 +70,50 @@ func TestDetalheLeApenasOndaEAbasAbertas(t *testing.T) {
 	_, err := c.st.EncerrarOnda(alvo.ctx, "", id)
 	c.ok(err)
 	c.coord("outra", "wA:p2", "outro", 2, "")
-	for _, caso := range []struct{ total, pagina, offset int }{{0, -1, 0}, {1, 2, 0}, {25, 2, 0}, {26, 2, 25}, {51, 99, 50}} {
+	for _, caso := range []struct {
+		query  string
+		total  int
+		offset int
+		diario bool
+	}{
+		{"", 10, 0, false},
+		{"?aba=us", 10, 0, false},
+		{"?aba=invalida", 10, 0, false},
+		{"?pagina=-1", 0, 0, false},
+		{"?pagina=0", 0, 0, false},
+		{"?pagina=abc", 0, 0, false},
+		{"?aba=us&pagina=2", 26, 0, false},
+		{"?aba=diario&pagina=-1", 0, 0, true},
+		{"?aba=diario&pagina=2", 1, 0, true},
+		{"?pagina=2", 25, 0, true},
+		{"?pagina=2", 26, 25, true},
+		{"?pagina=99", 51, 50, true},
+	} {
 		f := &fonteDetalhe{
 			Fonte: c.st, t: t, id: id, total: caso.total,
 			filtro:    central.FiltroDiario{OndaID: id, Limite: 25, Deslocamento: caso.offset},
 			falhaAbas: caso.total == 1,
 		}
 		c.f.srv.Leitura = f
-		code, html := c.get(fmt.Sprintf("/onda/%d?pagina=%d", id, caso.pagina))
-		if code != 200 || f.chamadas != 1 || f.abas != 1 || f.contagens != 1 || f.paginas != 1 {
-			t.Fatalf("status=%d leituras=%d abas=%d contagens=%d páginas=%d", code, f.chamadas, f.abas, f.contagens, f.paginas)
+		code, html := c.get(fmt.Sprintf("/onda/%d%s", id, caso.query))
+		esperadoDiario := 0
+		if caso.diario {
+			esperadoDiario = 1
 		}
-		contem(t, html, "Onda em mesa", "encerrada", "Pendências", "Todos")
+		if code != 200 || f.chamadas != 1 || f.abas != 1 || f.contagens != esperadoDiario || f.paginas != esperadoDiario {
+			t.Fatalf("query=%q status=%d leituras=%d abas=%d contagens=%d páginas=%d", caso.query, code, f.chamadas, f.abas, f.contagens, f.paginas)
+		}
+		contem(t, html, "Onda em mesa", "encerrada", "Pendências", "Todos", "US da Onda", "Diário")
 		naoContem(t, html, "wSEGREDO", "wsSEGREDO", "paneSEGREDO")
 		if strings.Contains(html, "/projeto/outro") == f.falhaAbas {
 			t.Fatal("aba do projeto aberto não acompanhou a disponibilidade do snapshot")
+		}
+		if caso.diario {
+			contem(t, html, `id="t-onda-diario"`)
+			naoContem(t, html, `id="t-onda-us"`, `<div class="us-lista">`)
+		} else {
+			contem(t, html, `id="t-onda-us"`, `<div class="us-lista">`)
+			naoContem(t, html, `id="t-onda-diario"`, `<ol class="diario">`, `<nav class="pager"`)
 		}
 	}
 	f := &fonteDetalhe{Fonte: c.st, t: t, id: id, falha: true}

@@ -542,7 +542,12 @@
         return projeto ? 'Listando ondas de ' + projeto : 'Listando histórico de ondas';
       }
       if (tipo === 'projeto') return 'Listando ondas de ' + valor;
-      if (tipo === 'onda') return 'Abrindo onda #' + valor + (u.searchParams.has('pagina') ? ' · página ' + u.searchParams.get('pagina') : '');
+      if (tipo === 'onda') {
+        const pag = u.searchParams.get('pagina') || '';
+        const ehDiario = u.searchParams.get('aba') === 'diario' || (!u.searchParams.has('aba') && /^[1-9]\d*$/.test(pag));
+        if (ehDiario) return 'Abrindo diário da onda #' + valor + (pag ? ' · página ' + pag : '');
+        return 'Abrindo onda #' + valor;
+      }
       if (tipo === 'p') return u.pathname.endsWith('/spec') ? 'Abrindo especificação' : 'Abrindo pendência';
       if (tipo === 'historico') return 'Carregando histórico';
       return tipo === 'pendencias' ? 'Carregando pendências' : 'Listando ondas';

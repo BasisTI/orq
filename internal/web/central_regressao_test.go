@@ -23,7 +23,7 @@ func TestRegressaoDiarioNaoExpoePaneDaLimpeza(t *testing.T) {
 		{Tipo: "limpar.removido", Detalhe: map[string]any{"tipo": "pane", "alvo": "wA:p9 (worker-secreto)"}},
 		{Tipo: "limpar.preservado", Detalhe: map[string]any{"tipo": "worktree", "alvo": "/tmp/repo", "motivo": "pane wA:p9 (worker-secreto) ficou preservado"}},
 	}))
-	code, html := c.get(fmt.Sprintf("/onda/%d", o.ID))
+	code, html := c.get(fmt.Sprintf("/onda/%d?aba=diario", o.ID))
 	if code != 200 {
 		t.Fatal(code)
 	}
@@ -44,7 +44,7 @@ func TestRegressaoArquivoDaPendenciaJaEstaNoSnapshot(t *testing.T) {
 	if !strings.Contains(string(b), "somente-diario-segredo") {
 		t.Fatal("arquivo não encontrado no snapshot")
 	}
-	_, html := c.get(fmt.Sprintf("/onda/%d", o.ID))
+	_, html := c.get(fmt.Sprintf("/onda/%d?aba=diario", o.ID))
 	if !strings.Contains(html, "somente-diario-segredo") {
 		t.Error("arquivo não encontrado no diário")
 	}
@@ -201,7 +201,7 @@ func TestDiarioSoMostraCamposConhecidos(t *testing.T) {
 		{Tipo: "limpar.removido", Detalhe: map[string]any{"tipo": "pane", "alvo": "wA:p9 (worker-secreto)"}},
 		{Tipo: "limpar.falhou", Detalhe: map[string]any{"tipo": "docker", "alvo": "container abc123", "motivo": "erro em https://exemplo.com:8080/x e host:porta"}},
 	}))
-	code, html := c.get(fmt.Sprintf("/onda/%d", o.ID))
+	code, html := c.get(fmt.Sprintf("/onda/%d?aba=diario", o.ID))
 	if code != 200 {
 		t.Fatal(code)
 	}
