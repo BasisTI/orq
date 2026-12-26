@@ -288,6 +288,118 @@ for (const width of [1440, 390]) {
     await livre();
     reg('H4-sobrepostas-duplicado', { ok: true });
 
+    // H4-A5: "Pular para o conteúdo" (#principal) via Tab+Enter preserva renovação de 30s nas duas abas,
+    // foco, URL, Voltar/Avançar, clique de aba após fragmento e controles com 503 e Interromper.
+    for (const aba of ['us', 'diario']) {
+      const pA5 = await b.newPage({
+        viewport: { width, height: width === 390 ? 844 : 900 },
+        locale: 'pt-BR',
+        hasTouch: width === 390,
+        reducedMotion: 'reduce',
+      });
+      pA5.setDefaultTimeout(8000);
+      pA5.on('pageerror', e => problemas.push(`${width}/A5-${aba}: pageerror ${e.message}`));
+      pA5.on('console', m => {
+        if (m.type() === 'error' && !/Failed to load resource.*503/.test(m.text()))
+          problemas.push(`${width}/A5-${aba}: console.error ${m.text()}`);
+      });
+      try {
+        await pA5.clock.install();
+        const pedidosA5 = [];
+        await pA5.route(/\/onda\/\d+(\?|$)/, async r => {
+          const req = r.request();
+          if (req.headers()['x-orq-pagina']) pedidosA5.push(req.url());
+          await r.continue();
+        });
+        const destino = aba === 'diario'
+          ? `${base}/onda/${id}?aba=diario&origem=ondas&projeto=projeto`
+          : `${base}/onda/${id}?origem=ondas&projeto=projeto`;
+        await pA5.goto(destino);
+        await pA5.locator(aba === 'diario' ? '.diario' : '.us-lista').waitFor();
+        await pA5.keyboard.press('Tab');
+        assert.equal(await pA5.evaluate(() => document.activeElement?.matches('a.pular[href="#principal"]')), true);
+        await pA5.keyboard.press('Enter');
+        await pA5.waitForURL(destino + '#principal');
+        // Duas renovações de 30s após #principal
+        for (let ciclo = 1; ciclo <= 2; ciclo++) {
+          await pA5.evaluate(() => { window.__h1 = document.querySelector('#principal h1'); });
+          await pA5.clock.fastForward(30500);
+          await pA5.waitForFunction(() => !window.__h1.isConnected);
+          assert.equal(pA5.url(), destino + '#principal');
+          assert.equal(await pA5.locator(aba === 'diario' ? '.diario' : '.us-lista').count(), 1);
+          assert.equal(await pA5.locator('.onda-abas a[aria-current="page"]').innerText(), aba === 'diario' ? 'Diário' : 'US da Onda');
+        }
+        assert.equal(pedidosA5.length, 2);
+        if (aba === 'us') {
+          assert.equal(pedidosA5.some(u => u.includes('aba=diario')), false);
+        } else {
+          assert.equal(pedidosA5.every(u => u.includes('aba=diario')), true);
+        }
+        reg(`H4-A5-renovacao-${aba}`, { ok: true, pedidos: pedidosA5.length, url: pA5.url() });
+      } finally {
+        await pA5.close();
+      }
+    }
+
+    // H4-A5 histórico: US -> Tab+Enter #principal -> clique Diário -> Voltar/Avançar + controles 503 e Interromper.
+    const urlBaseA5 = `${base}/onda/${id}?origem=ondas&projeto=projeto`;
+    await p.goto(urlBaseA5);
+    await p.locator('.us-lista').waitFor();
+    await p.keyboard.press('Tab');
+    assert.equal(await p.evaluate(() => document.activeElement?.matches('a.pular[href="#principal"]')), true);
+    await p.keyboard.press('Enter');
+    await p.waitForURL(urlBaseA5 + '#principal');
+    const urlFrag = p.url();
+    await abaDiario.click();
+    await p.locator('.diario').waitFor();
+    await livre();
+    const urlDiarioA5 = p.url();
+    assert.ok(urlDiarioA5.includes('aba=diario'));
+    // Voltar (Diário -> US#principal -> US) e Avançar (US -> US#principal -> Diário)
+    await p.goBack();
+    await p.locator('.us-lista').waitFor();
+    await livre();
+    assert.equal(p.url(), urlFrag);
+    await p.goBack();
+    await p.locator('.us-lista').waitFor();
+    await livre();
+    assert.equal(p.url(), urlBaseA5);
+    await p.goForward();
+    await p.locator('.us-lista').waitFor();
+    await livre();
+    assert.equal(p.url(), urlFrag);
+    await p.goForward();
+    await p.locator('.diario').waitFor();
+    await livre();
+    assert.equal(p.url(), urlDiarioA5);
+    // Controle com 503 em Voltar para entrada de fragmento + Tentar novamente + Avançar
+    proximoStatus = 503;
+    await p.goBack();
+    await aviso.getByText('A Central está indisponível.').waitFor();
+    await p.waitForURL(urlDiarioA5);
+    await aviso.getByText('Tentar novamente').click();
+    await p.locator('.us-lista').waitFor();
+    await livre();
+    assert.equal(p.url(), urlFrag);
+    await p.goForward();
+    await p.locator('.diario').waitFor();
+    await livre();
+    assert.equal(p.url(), urlDiarioA5);
+    // Controle com Interromper em Voltar lento para entrada de fragmento
+    atrasoMs = 600;
+    await p.goBack();
+    await aviso.getByRole('button', { name: 'Interromper' }).waitFor();
+    await aviso.getByRole('button', { name: 'Interromper' }).click();
+    atrasoMs = 0;
+    await livre();
+    await p.waitForURL(urlDiarioA5);
+    assert.equal(await p.locator('.diario').count(), 1);
+    await p.goBack();
+    await p.locator('.us-lista').waitFor();
+    await livre();
+    assert.equal(p.url(), urlFrag);
+    reg('H4-A5-historico-503-interromper', { ok: true });
+
     if (pasta) await p.screenshot({ path: join(pasta, `matriz-${width}.png`) });
     resumo.push({ aqui: p.url(), width });
   } catch (e) {
@@ -298,6 +410,6 @@ for (const width of [1440, 390]) {
   }
 }
 
-if (pasta) writeFileSync(join(pasta, 'matriz-r3.json'), JSON.stringify(logItens, null, 2));
+if (pasta) writeFileSync(join(pasta, 'matriz-r4.json'), JSON.stringify(logItens, null, 2));
 await b.close();
 console.log(JSON.stringify({ problemas, resumo }));

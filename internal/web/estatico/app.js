@@ -331,11 +331,20 @@
       history.go(delta);
       return promessa;
     };
+    const sincronizarFragmentoNativo = () => {
+      if (restauracao || ativas.get(principal)?.voltar || history.state?.htmx) return;
+      if (!mesmaVista(location.href, atual) || location.href === atual) return;
+      posHist++;
+      navegadorIdx = posHist;
+      atual = location.href;
+      gravarHist(posHist, atual);
+    };
     marcarHist();
     document.addEventListener('DOMContentLoaded', marcarHist);
     window.addEventListener('popstate', e => {
       ultimoPopIdx = Number.isInteger(e.state?.orqIdx) ? e.state.orqIdx : null;
       navegadorIdx = ultimoPopIdx;
+      if (!e.state) sincronizarFragmentoNativo();
     });
     let geracao = 0;
     let edicao = 0;
@@ -711,7 +720,7 @@
       descartarVoltar = undefined;
       navegar(location.href, null, 'voltar', d, idx);
     });
-    window.addEventListener('hashchange', () => { if (mesmaVista(location.href, atual)) atual = location.href; });
+    window.addEventListener('hashchange', sincronizarFragmentoNativo);
     window.addEventListener('pagehide', () => {
       geracao++;
       clearTimeout(diario);
