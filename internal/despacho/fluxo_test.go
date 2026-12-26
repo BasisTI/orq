@@ -1108,8 +1108,22 @@ func TestR3Devolucao171(t *testing.T) {
 	sha := strings.Repeat("a", 40)
 	for _, modo := range []string{"automatico", "manual", "aprovada"} {
 		t.Run(modo, func(t *testing.T) {
-			c := novoCenarioRevisaoR5(t, sha)
-			// A revisão R1 já consumiu a fila de entrada.
+			c := prepararRevisaoR5(t, sha, func(c *cenarioRevisaoR5) {
+				// A entrada pertence à implementação. A revisão depende da CI da sua PR.
+				impl, r1 := "implementacao", 1
+				if _, _, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.u, central.MudancaStatus{Status: "exec", Papel: &impl, Rodada: &r1}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := c.st.IniciarTransicao(c.ctx, &c.coord, c.u, central.PedidoIniciarTransicao{OrigemEtapa: impl, Rodada: 1, PRURL: pr, SHA: sha, TitularExecucao: "teste", RelatorioHash: "h", Veredito: "entregue"}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := c.st.AssinarCI(c.ctx, &c.coord, central.AssinaturaCI{MRURL: pr, USProjeto: c.u.Projeto, USRef: c.u.Ref}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := c.st.RegistrarObservacaoCI(c.ctx, central.ObservacaoCI{Forja: "github", Instancia: "github.com", Projeto: "BasisTI/orq", MRIID: 107, MRURL: pr, SHA: sha, PipelineID: 107, PipelineStatus: "success", EstadoAceite: central.EstadoAceiteAceita}); err != nil {
+					t.Fatal(err)
+				}
+			})
 			papel, rodada := "revisao", 1
 			if _, _, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.u, central.MudancaStatus{Status: "rev", Papel: &papel, Rodada: &rodada}); err != nil {
 				t.Fatal(err)
@@ -1215,7 +1229,7 @@ func TestR3Devolucao171(t *testing.T) {
 					t.Fatalf("fila órfã %+v envio %+v", fila, envio)
 				}
 				rel, err := c.st.ConsultarMetricas(c.ctx, &c.coord, central.FiltroMetricas{OndaID: c.onda.ID})
-				if err != nil || rel.Ciclos[0].TemposPorOnda[0].Espera.Pares != 2 || rel.Ciclos[0].TemposPorOnda[0].Espera.Lacunas != 0 {
+				if err != nil || rel.Ciclos[0].TemposPorOnda[0].Espera.Pares != 3 || rel.Ciclos[0].TemposPorOnda[0].Espera.Lacunas != 0 {
 					t.Fatalf("espera R2 %v %+v", err, rel.Ciclos)
 				}
 			}
@@ -1289,5 +1303,152 @@ func TestR3ReplayDivergencia171(t *testing.T) {
 	depois, err := st.Diario(ctx, &c, central.FiltroDiario{OndaID: o.ID})
 	if err != nil || len(antes) != len(depois) {
 		t.Fatal("replay alterou diário", err)
+	}
+}
+
+func TestR4Fila171(t *testing.T) {
+	for _, via := range []string{"automatico", "manual", "status", "troca-sha", "renovacao", "ambiguo", "outra-pr", "outro-sha", "manual-antes", "status-antes", "sem-transicao", "inicial-livre", "multi-pr", "outra-rodada"} {
+		for _, cedo := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/ci-antes-%t", via, cedo), func(t *testing.T) {
+				ctx, st, c, o, u, raizes := setupTesteFluxo(t)
+				ini, err := time.Parse(time.RFC3339, *o.US[0].Telemetria[0].OrigemEm)
+				if err != nil {
+					t.Fatal(err)
+				}
+				agora := ini.Add(3 * time.Second)
+				st.Now = func() time.Time { return agora }
+				r, p := 1, "implementacao"
+				if via != "inicial-livre" {
+					if _, _, err := st.AtualizarStatus(ctx, &c, u, central.MudancaStatus{Status: "exec", Papel: &p, Rodada: &r}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				pr, sha := "https://github.com/BasisTI/orq/pull/107", strings.Repeat("a", 40)
+				outra := "https://github.com/BasisTI/orq/pull/108"
+				transicao := func(url string) int64 {
+					t.Helper()
+					tr, err := st.IniciarTransicao(ctx, &c, u, central.PedidoIniciarTransicao{OrigemEtapa: "implementacao", Rodada: 1, PRURL: url, SHA: sha, TitularExecucao: "teste", RelatorioHash: "h", Veredito: "entregue"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					return tr.Transicao.ID
+				}
+				aceitar := func(url string, n int) {
+					t.Helper()
+					if _, err := st.AssinarCI(ctx, &c, central.AssinaturaCI{MRURL: url, USProjeto: u.Projeto, USRef: u.Ref}); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := st.RegistrarObservacaoCI(ctx, central.ObservacaoCI{Forja: "github", Instancia: "github.com", Projeto: "BasisTI/orq", MRIID: n, MRURL: url, SHA: sha, PipelineID: int64(n), PipelineStatus: "success", EstadoAceite: central.EstadoAceiteAceita}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				atrasada := via == "manual-antes" || via == "status-antes"
+				var id int64
+				primeiro := func() {
+					if cedo {
+						aceitar(pr, 107)
+					} else if via != "sem-transicao" {
+						id = transicao(pr)
+					}
+				}
+				segundo := func() {
+					if !cedo {
+						aceitar(pr, 107)
+					} else if via != "sem-transicao" {
+						id = transicao(pr)
+					}
+				}
+				agora = ini.Add(5 * time.Second)
+				primeiro()
+				if via == "ambiguo" || via == "multi-pr" {
+					transicao(outra)
+					aceitar(outra, 108)
+				}
+				agora = ini.Add(10 * time.Second)
+				if !atrasada {
+					segundo()
+				}
+				if via == "troca-sha" {
+					agora = ini.Add(14 * time.Second)
+					sha = strings.Repeat("b", 40)
+					if _, err := st.RegistrarObservacaoCI(ctx, central.ObservacaoCI{Forja: "github", Instancia: "github.com", Projeto: "BasisTI/orq", MRIID: 107, MRURL: pr, SHA: sha, PipelineID: 207, PipelineStatus: "success", EstadoAceite: central.EstadoAceiteAceita}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				agora = ini.Add(17 * time.Second)
+				p = "revisao"
+				switch via {
+				case "status", "troca-sha", "ambiguo", "status-antes", "inicial-livre", "outra-rodada":
+					if via == "outra-rodada" {
+						r = 2
+					}
+					resultados := make(chan error, 2)
+					for range 2 {
+						go func() {
+							_, _, err := st.AtualizarStatus(ctx, &c, u, central.MudancaStatus{Status: "rev", Papel: &p, Rodada: &r})
+							resultados <- err
+						}()
+					}
+					for range 2 {
+						if err := <-resultados; err != nil {
+							t.Error(err)
+						}
+					}
+				case "renovacao":
+					res, err := st.ReservarCapacidade(ctx, &c, central.PedidoReserva{OndaID: o.ID, US: &u, Classe: central.ClasseRevisor, Papel: p, Dono: c.Nome, ChaveIdempotente: "rev"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					pane, status := "wA:p91", "rev"
+					for range 2 {
+						if _, err := st.RenovarReserva(ctx, &c, central.PedidoRenovacao{ID: res.ID, Geracao: res.Geracao, Dono: c.Nome, PaneID: &pane, StatusUS: &status, Papel: &p, Rodada: &r}); err != nil {
+							t.Fatal(err)
+						}
+					}
+				default:
+					h := &fakeHerdr{suportaSessao: true, textoVisivel: "model: gpt-6.3-astra", snapshot: despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}}}
+					url, head := pr+"/files?view=1", sha
+					if via == "outra-pr" {
+						url = outra
+					}
+					if via == "outro-sha" {
+						head = strings.Repeat("b", 40)
+					}
+					op := despacho.OpcoesExecutar{US: u, OndaID: o.ID, Rodada: r, Papel: p, Tentativa: 1, PRURL: url, SHA: head, Contrato: contratoPadrao(u, p, r, head, "codex", "gpt-6.3-astra", "gpt", "medium", []string{"gemini"}), WorkspaceID: "wA", AgenteNome: "tg-148_revisor", PromptTexto: "Revise", RaizesLimpeza: raizes}
+					if via == "automatico" {
+						op.TransicaoOrigemID = &id
+					}
+					if res, err := despacho.ExecutarDespacho(ctx, st, &c, despacho.Adaptadores{Herdr: h}, op); err != nil || !res.PromptEnviado {
+						t.Fatalf("envio %v %v", res.PromptEnviado, err)
+					}
+				}
+				agora = ini.Add(21 * time.Second)
+				if atrasada {
+					segundo()
+				}
+				aceitar(pr, 107)
+				rel, err := st.ConsultarMetricas(ctx, &c, central.FiltroMetricas{OndaID: o.ID})
+				if err != nil {
+					t.Fatal(err)
+				}
+				x := rel.Ciclos[0].TemposPorOnda[0]
+				pares, seg, lac := 2, int64(10), 0
+				switch via {
+				case "ambiguo":
+					pares, seg, lac = 1, 3, 3
+				case "outra-pr", "outro-sha", "troca-sha", "outra-rodada":
+					pares, seg, lac = 1, 3, 2
+				case "manual-antes", "status-antes", "sem-transicao":
+					pares, seg, lac = 1, 3, 1
+				case "inicial-livre":
+					pares, seg, lac = 1, 7, 1
+				case "multi-pr":
+					lac = 1
+				}
+				if x.Espera.Pares != pares || x.Espera.Segundos == nil || *x.Espera.Segundos != seg || x.Espera.Lacunas != lac {
+					t.Fatalf("espera %+v, esperado %d/%ds/%d, marcos %+v", x.Espera, pares, seg, lac, x.Marcos)
+				}
+			})
+		}
 	}
 }

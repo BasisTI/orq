@@ -82,6 +82,12 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 
 	// 1. Criar onda principal: duas US independentes (1, 2) e uma dependente (3 depende de 1).
 	var ondaAtual central.Onda
+	// A série explícita cobre também os inícios reais das renovações.
+	// A união dos intervalos não deve contar esses segundos em dobro.
+	baseUS1 := time.Now().UTC().Truncate(time.Second)
+	origemUS1 := func(seg int) string {
+		return baseUS1.Add(time.Duration(seg) * time.Second).Format(time.RFC3339)
+	}
 	if err := json.Unmarshal([]byte(ok(t, env, "--coord", "coord-a", "onda", "criar", "onda-2e", "--nome", "onda-2e", "--ate", "mr-pronta", "--us", "1,2,3", "--depende", "3:1")), &ondaAtual); err != nil {
 		t.Fatalf("onda atual: %v", err)
 	}
@@ -250,9 +256,11 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 
 	// Agora a transição atômica passa!
 	ok(t, env, "--coord", vencedorCrd, "reserva", "renovar", fmt.Sprint(resUS1.ID), "--geracao", fmt.Sprint(resUS1.Geracao), "--pane", paneLancado, "--status", "exec", "--papel", "implementacao", "--rodada", "1")
-	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "elegivel", "--chave", "u1-e", "--origem", "2026-12-14T10:00:00Z")
-	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "despacho", "--chave", "u1-d1", "--rodada", "1", "--papel", "implementacao", "--modelo", "gemini-4-neon-medium", "--origem", "2026-12-14T10:00:30Z")
-	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "relatorio_disponivel", "--chave", "u1-rel1", "--rodada", "1", "--papel", "implementacao", "--modelo", "gemini-4-neon-medium", "--origem", "2026-12-14T10:02:00Z")
+	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "elegivel", "--chave", "u1-e", "--origem", origemUS1(0))
+	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "despacho", "--chave", "u1-d1", "--rodada", "1", "--papel", "implementacao", "--modelo", "gemini-4-neon-medium", "--origem", origemUS1(30))
+	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "relatorio_disponivel", "--chave", "u1-rel1", "--rodada", "1", "--papel", "implementacao", "--modelo", "gemini-4-neon-medium", "--origem", origemUS1(120))
+	// A entrega sem referência não encerra a tentativa da reserva.
+	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "relatorio_disponivel", "--chave", "u1-renovacao", "--rodada", "1", "--papel", "implementacao", "--referencia", fmt.Sprintf("res:%d", resUS1.ID), "--origem", origemUS1(120))
 
 	// 3. US 2 independente em paralelo: validada desde o início + troca por cota com fencing.
 	contratoUS2 := contratoUS1
@@ -472,7 +480,7 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 	}
 	// Conferência + transição atômica na mesma transação via `reserva renovar --contrato ...` (Desenho A)!
 	ok(t, env, "--coord", vencedorCrd, "reserva", "renovar", fmt.Sprint(resRevR2.ID), "--geracao", fmt.Sprint(resRevR2.Geracao), "--pane", "w1:p31", "--status", "rev", "--papel", "revisao", "--rodada", "2", "--contrato", pRevR2, "--harness", "codex", "--modelo", "gpt-6.3-astra-medium", "--esforco", "medium")
-	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "revisao_inicio", "--chave", "u1-ri2", "--rodada", "2", "--origem", "2026-12-14T10:05:00Z")
+	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "revisao_inicio", "--chave", "u1-ri2", "--rodada", "2", "--origem", origemUS1(300))
 	// Regressão R6-1 (CLI/RPC): --corrigir-historico não pode criar aprovação em rodada ativa sem registro!
 	if code := erroCLI(t, rodar(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "2", "--resultado", "aprovada", "--sha", sha1, "--modelo", "gemini-4-neon-medium", "--achados", "0", "--corrigir-historico")); code != "uso" {
 		t.Fatalf("--corrigir-historico em R2 ativa sem registro deveria falhar com uso, veio %q", code)
@@ -570,17 +578,17 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 	}
 
 	ok(t, env, "--coord", vencedorCrd, "us", "revisao", "1", "--rodada", "2", "--reserva", fmt.Sprint(resRevR2.ID), "--geracao", fmt.Sprint(resRevR2.Geracao), "--pane", "w1:p31", "--resultado", "aprovada", "--sha", sha2, "--modelo", "gpt-6.3-astra-medium", "--achados", "0")
-	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "revisao_fim", "--chave", "u1-rf2", "--rodada", "2", "--origem", "2026-12-14T10:06:00Z")
+	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "revisao_fim", "--chave", "u1-rf2", "--rodada", "2", "--origem", origemUS1(360))
 
 	// Preservação de decisão humana: abre pendência, registra bloqueio -> resposta humana -> retomada.
 	var pend central.Pendencia
 	if err := json.Unmarshal([]byte(ok(t, env, "--coord", vencedorCrd, "pend", "add", "1", "--tipo", "decisao", "Confirmar escopo de merge")), &pend); err != nil {
 		t.Fatalf("pend add: %v", err)
 	}
-	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "bloqueio", "--chave", "u1-p1-b", "--referencia", pend.ID, "--causa", "pendencia_humana", "--origem", "2026-12-14T10:06:00Z")
+	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "bloqueio", "--chave", "u1-p1-b", "--referencia", pend.ID, "--causa", "pendencia_humana", "--origem", origemUS1(360))
 	ok(t, env, "--coord", vencedorCrd, "pend", "responder", pend.ID, "Aprovado para seguir até mr-pronta")
-	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "resposta", "--chave", "u1-p1-resp", "--referencia", pend.ID, "--origem", "2026-12-14T10:06:30Z")
-	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "retomada", "--chave", "u1-p1-ret", "--referencia", pend.ID, "--origem", "2026-12-14T10:06:45Z")
+	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "resposta", "--chave", "u1-p1-resp", "--referencia", pend.ID, "--origem", origemUS1(390))
+	ok(t, env, "--coord", vencedorCrd, "us", "evento", "1", "retomada", "--chave", "u1-p1-ret", "--referencia", pend.ID, "--origem", origemUS1(405))
 
 	// Liberar vaga do revisor R2; done com papel/rodada divergentes falha; done herdando revisão R2 passa!
 	time.Sleep(10 * time.Millisecond)

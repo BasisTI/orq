@@ -67,7 +67,7 @@ func TestMarcos171StatusPendenciaEJanela(t *testing.T) {
 		}
 		if v == 20 {
 			x := rel.Ciclos[0].TemposPorOnda[0]
-			if x.Revisao.Pares != 1 || x.Espera.Pares != 1 || len(x.Marcos) != 6 {
+			if x.Revisao.Pares != 1 || x.Espera.Pares != 0 || x.Espera.Lacunas != 3 || x.Espera.Segundos != nil || len(x.Marcos) != 6 {
 				t.Fatalf("marcos %+v", x)
 			}
 		}

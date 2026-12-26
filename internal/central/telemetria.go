@@ -266,6 +266,11 @@ func (s *Store) telemetriaTx(ctx context.Context, tx *tx, coord *Coordenador, al
 	if err != nil {
 		return err
 	}
+	if coord == nil && alvo.coordenador == "" {
+		if err := tx.QueryRowContext(ctx, "SELECT coordenador FROM onda WHERE id=?", alvo.ondaID).Scan(&alvo.coordenador); err != nil {
+			return err
+		}
+	}
 	if err := s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.telemetria", detalhe: detalheTelemetria(novo)}); err != nil {
 		return err
 	}

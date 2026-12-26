@@ -296,7 +296,15 @@ type cenarioRevisaoR5 struct {
 // novoCenarioRevisaoR5 prepara a reserva do revisor com contrato conferido para gpt-6.3-astra.
 func novoCenarioRevisaoR5(t *testing.T, shaContrato string) *cenarioRevisaoR5 {
 	t.Helper()
+	return prepararRevisaoR5(t, shaContrato, nil)
+}
+
+func prepararRevisaoR5(t *testing.T, shaContrato string, antes func(*cenarioRevisaoR5)) *cenarioRevisaoR5 {
+	t.Helper()
 	ctx, st, coord, onda, u, raizes, banco := setupR5(t)
+	if antes != nil {
+		antes(&cenarioRevisaoR5{ctx: ctx, st: st, coord: coord, onda: onda, u: u, banco: banco})
+	}
 	res, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
 		OndaID: onda.ID, US: &u, Classe: central.ClasseRevisor, Papel: "revisao",
 		Dono: coord.Nome, ChaveIdempotente: "res-148-rev-r5", TTLMS: int64((5 * time.Minute) / time.Millisecond),
