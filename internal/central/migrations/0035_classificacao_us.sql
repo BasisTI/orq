@@ -1,6 +1,6 @@
 -- Classificação opcional por ciclo. O ciclo corrente da US continua mutável.
 -- orq:leitor-minimo 17
--- orq:escritor-minimo 32
+-- orq:escritor-minimo 34
 
 CREATE TABLE us_classificacao (
     projeto TEXT COLLATE "C" NOT NULL,

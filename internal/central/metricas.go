@@ -283,7 +283,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		}
 		filtroDono, argsDono := condicaoDono(ctx, "o.dono_id")
 
-		if incluiClassificacao(ctx) {
+		if s.incluiClassificacao(ctx) {
 			var err error
 			classesCiclo, err = lerClassificacoesMetricas(ctx, tx, f, alvoUS, de, ate)
 			if err != nil {
@@ -803,7 +803,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		return historicoCiclo[chaveCiclo{projeto, ref, ciclo}]
 	})
 	out.Ciclos = calcularMetricasCiclos(telEventos, ciPorCiclo, out.Revisoes, retomadas, decisoesClasse, ciclosConcluidos, ciclosTruncados)
-	if incluiClassificacao(ctx) {
+	if s.incluiClassificacao(ctx) {
 		out.Classificacoes = classesCiclo.listar(out.Ciclos)
 	}
 	out.Resumo = resumirMetricas(out.Revisoes, out.Ciclos, out.PorClasse, retomadas, achados, obsCISemCicloOrigem)

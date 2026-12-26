@@ -486,6 +486,7 @@ func (s *Servidor) consultarMRGitLab(ctx context.Context, fj forja) (central.Val
 		DetailedMergeStatus string          `json:"detailed_merge_status"`
 		MergedAt            *string         `json:"merged_at"`
 		WebURL              string          `json:"web_url"`
+		SHA                 string          `json:"sha"`
 		HeadPipeline        json.RawMessage `json:"head_pipeline"`
 	}
 	if err := json.Unmarshal(body, &r); err != nil || r.State == "" {
@@ -495,6 +496,7 @@ func (s *Servidor) consultarMRGitLab(ctx context.Context, fj forja) (central.Val
 	return central.ValorMR{
 		Estado:    NormalizarGitLab(r.State, r.Draft || r.WorkInProgress, r.DetailedMergeStatus, r.MergedAt != nil),
 		WebURL:    r.WebURL,
+		SHA:       r.SHA,
 		Pipeline:  pipe,
 		Aprovacao: aprov,
 	}, nil
@@ -524,12 +526,15 @@ func (s *Servidor) consultarMRGitHub(ctx context.Context, fj forja) (central.Val
 		Merged         bool   `json:"merged"`
 		MergeableState string `json:"mergeable_state"`
 		HTMLURL        string `json:"html_url"`
+		Head           struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
 	}
 	if err := json.Unmarshal(body, &r); err != nil || r.State == "" {
 		return central.ValorMR{}, &Falha{Codigo: ErrRespostaInvalida, Mensagem: "github: resposta não é um PR"}
 	}
 	estado := NormalizarGitHub(r.State, r.Draft, r.Merged, r.MergeableState)
-	vm := central.ValorMR{Estado: estado, WebURL: r.HTMLURL}
+	vm := central.ValorMR{Estado: estado, WebURL: r.HTMLURL, SHA: r.Head.SHA}
 	if estado != "mesclada" && estado != "fechada" {
 		pipe, aprov, errSit := s.situacaoGitHubGraphQL(ctx, base, fj.projeto, fj.iid, headers)
 		if errSit != nil {

@@ -12,11 +12,11 @@ import (
 	"github.com/BasisTI/orq/internal/refs"
 )
 
-const APIClassificacao = 20
+const APIClassificacao = 23
 
-func incluiClassificacao(ctx context.Context) bool {
+func (s *Store) incluiClassificacao(ctx context.Context) bool {
 	v, ok := VersaoAPIDoContexto(ctx)
-	return !ok || v >= APIClassificacao
+	return s.ultima >= 35 && (!ok || v >= APIClassificacao)
 }
 
 type DadosClassificacao struct {

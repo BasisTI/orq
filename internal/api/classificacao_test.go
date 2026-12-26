@@ -110,4 +110,22 @@ func TestClassificacaoContrato(t *testing.T) {
 			}
 		}
 	}
+	// A v22 mantém as esperas da #169. A classificação preenchida só
+	// atravessa o protocolo na v23, inclusive na rota de pré-voo.
+	p := central.PedidoEspera{OndaID: o.ID, Ciclo: 1, Chave: "r3", ConducaoTecnica: central.ConducaoTecnica{Motivo: "CI", Responsavel: "Ana", ProximaAcao: "testar", Condicao: "ambiente online"}}
+	if _, err := c.RegistrarEsperaTecnica(ctx, &co, u, p); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range api.VersoesSuportadas() {
+		for _, rota := range []string{api.RotaRPC, api.RotaPreflightRPC} {
+			resp, b := chamarComCabecalhos(t, url, rota+"ConsultarContexto", v, "", "", "", map[string]any{"args": []any{nil, f}})
+			if resp.StatusCode != 200 || strings.Contains(string(b), `"classificacao":`) != (v >= 23) || (v >= 22 && !strings.Contains(string(b), `"esperas_tecnicas":[{`)) {
+				t.Errorf("contexto incompatível com v%d em %s (HTTP %d)", v, rota, resp.StatusCode)
+			}
+		}
+		resp, b := chamarComCabecalhos(t, url, api.RotaRPC+"ConsultarMetricas", v, "", "", "", map[string]any{"args": []any{nil, central.FiltroMetricas{US: &u}}})
+		if resp.StatusCode != 200 || strings.Contains(string(b), `"classificacoes":`) != (v >= 23) {
+			t.Errorf("métricas incompatíveis com v%d", v)
+		}
+	}
 }

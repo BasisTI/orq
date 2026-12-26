@@ -89,7 +89,7 @@ func TestMigrationGravaOMinimo(t *testing.T) {
 	}
 	defer s.Close()
 	e, err := s.Versoes(ctx)
-	if err != nil || e.Banco != Schema() || e.LeitorMinimo != 17 || e.EscritorMinimo != 32 || e.Binario != Schema() {
+	if err != nil || e.Banco != Schema() || e.LeitorMinimo != 17 || e.EscritorMinimo != 34 || e.Binario != Schema() {
 		t.Fatalf("estado = %+v, %v", e, err)
 	}
 	// Sem a diretiva, a migration vale o próprio número: só abre quem a tem.
@@ -322,19 +322,10 @@ func TestConexaoAbertaAntesDaMigrationRespeitaOLeitorMinimo(t *testing.T) {
 	}
 }
 
-func TestClassificacaoRollbackSchema32(t *testing.T) {
+func TestClassificacaoRollbackSchema34(t *testing.T) {
 	ctx := context.Background()
 	url := pgteste.Novo(t)
-	anterior := fstest.MapFS{}
-	ms, err := listarMigrations(migrationsFS)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, m := range ms {
-		if m.versao <= 32 {
-			anterior["migrations/"+m.nome] = &fstest.MapFile{Data: []byte(m.sql)}
-		}
-	}
+	anterior := migracoesAte(t, 34)
 	abrir := func(opts Opcoes) *Store {
 		s, err := OpenCom(ctx, url, opts)
 		if err != nil {
@@ -347,7 +338,25 @@ func TestClassificacaoRollbackSchema32(t *testing.T) {
 	co := coord(t, antigo, "a", "w1:p1", "orq")
 	u := us(t, "orq/170")
 	o := onda(t, antigo, co, NovaOnda{Titulo: "antes", US: []refs.US{u}})
+	if c, err := antigo.ConsultarContexto(ctx, nil, FiltroContexto{US: &u}); err != nil || len(c.US) != 1 || c.US[0].Classificacao.Presente {
+		t.Fatalf("contexto schema 34: %+v %v", c.US, err)
+	}
+	if m, err := antigo.ConsultarMetricas(ctx, nil, FiltroMetricas{US: &u}); err != nil || m.Classificacoes != nil {
+		t.Fatalf("métricas schema 34: %+v %v", m.Classificacoes, err)
+	}
 	atual := abrir(Opcoes{})
+	if v, err := atual.Versoes(ctx); err != nil || v.Banco != 35 || v.EscritorMinimo != 34 || v.LeitorMinimo != 17 {
+		t.Fatal(v, err)
+	}
+	for _, schema := range []int{32, 33} {
+		legado := abrir(Opcoes{Migracoes: migracoesAte(t, schema)})
+		if _, err := legado.VerOnda(ctx, o.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := legado.ConferirEscrita(ctx); codigo(err) != "banco_somente_leitura" {
+			t.Fatalf("schema %d: %v", schema, err)
+		}
+	}
 	if _, err := atual.RegistrarClassificacao(ctx, nil, u, pedidoClasse(o.ID)); err != nil {
 		t.Fatal(err)
 	}

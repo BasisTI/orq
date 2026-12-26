@@ -104,3 +104,34 @@ func TestRevogarEncerraOCanal(t *testing.T) {
 		t.Fatalf("máquina = %+v, %v", ms, err)
 	}
 }
+
+func TestEsperaTecnicaOutraMaquina(t *testing.T) {
+	ctx := context.Background()
+	_, _, url := novo(t)
+	c := naMaquina(t, url, "k1", "host1", "")
+	if _, err := c.PulsarMaquina(ctx); err != nil {
+		t.Fatal(err)
+	}
+	coord, err := c.RegistrarCoord(ctx, central.Registro{Nome: "a", Pane: "w:p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := c.CriarOnda(ctx, coord, central.NovaOnda{Titulo: "t", US: []refs.US{{Ref: 1}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outro := naMaquina(t, url, "k2", "host2", "")
+	if _, err := outro.PulsarMaquina(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outro.VerificarEsperasTecnicas(ctx, o.ID); err != nil {
+		t.Fatal(err)
+	}
+	daemon, err := api.Novo(url, api.Opcoes{Maquina: central.MaquinaLocal{Chave: "k2", Hostname: "host2"}, Componente: central.ComponenteDaemon})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := daemon.VerificarEsperasTecnicas(ctx, o.ID); codigo(err) != "maquina_divergente" {
+		t.Fatal("daemon de outra máquina aceito")
+	}
+}

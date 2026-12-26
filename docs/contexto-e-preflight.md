@@ -33,7 +33,7 @@ orq despacho preflight [--operacao <op>] [--onda <id>] [--contrato <arq>] [--rep
   - Uso inválido: `2`; falha inesperada: `1`.
 - **Fronteira com #148 e #149:** o pré-voo apenas diagnostica; não reserva, não cria worktree/pane, não envia prompts nem automatiza espera/intervenção. A operação real deve sempre revalidar a fotografia.
 
-## 3. Registro separado da classificação (US #170, API v20)
+## 3. Registro separado da classificação (US #170, API v23)
 
 O dono da onda usa a escrita autenticada `RegistrarClassificacao` depois do diagnóstico e antes de despachar. Consulte o contexto para obter a onda aberta e o ciclo. A versão esperada inicial é zero. Exemplo de decisão e posterior escalada no mesmo ciclo:
 
