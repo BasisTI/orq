@@ -81,7 +81,7 @@ func TestVigilanciaEntregaPorPR(t *testing.T) {
 	*agora = agora.Add(time.Second)
 	executar("UPDATE transicao_execucao SET atualizado_em=$1", s.agora())
 	avaliar()
-	if d := ler(); d.Desde != aberta.Desde || d.Ocorrencia != aberta.Ocorrencia || d.Duracao != 1201 {
+	if d := ler(); d.Desde != aberta.Desde || d.Ocorrencia != aberta.Ocorrencia || d.Duracao != 1201 || d.Situacao != "alerta" || d.Motivo != aberta.Motivo {
 		t.Fatal(d)
 	}
 	executar("UPDATE transicao_execucao SET estado='aguardando_ci'")

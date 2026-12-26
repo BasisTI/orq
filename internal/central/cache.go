@@ -166,9 +166,8 @@ func (s *Store) LerCache(ctx context.Context, fonte string) (map[string]Cache, e
 				if len(c.Valor) == 0 {
 					continue
 				}
-				var vm ValorMR
-				if json.Unmarshal(c.Valor, &vm) == nil {
-					if b, err := json.Marshal(vm); err == nil {
+				if vm, ok := s.lerValorMRCache(c.Valor); ok {
+					if b, err := json.Marshal(vm.ValorMR); err == nil {
 						c.Valor = json.RawMessage(b)
 						out[k] = c
 					}
@@ -326,6 +325,19 @@ type valorMRCache struct {
 	SHAEm string `json:"sha_em,omitempty"`
 }
 
+// lerValorMRCache não atribui a uma cabeça herdada a data mais recente do estado.
+// GravarMR lê o histórico bruto para comparar a próxima cabeça observada.
+func (s *Store) lerValorMRCache(raw []byte) (valorMRCache, bool) {
+	var v valorMRCache
+	if json.Unmarshal(raw, &v) != nil {
+		return v, false
+	}
+	if v.SHAEm != "" && !recenteVigilancia(s.Now(), v.SHAEm, PrazoVencido[FonteMR]) {
+		v.SHA = ""
+	}
+	return v, true
+}
+
 // GravarMR registra a consulta de uma MR e, sem erro, passa o estado para as linhas da MR. A
 // mudança de estado é da Central: cada US com a MR ganha um evento mr.estado.
 //
@@ -374,17 +386,6 @@ func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *E
 				}
 			}
 		} else {
-			var shaEm string
-			// Uma resposta parcial não confirma novamente o SHA. Não herdar a
-			// cabeça através de fechamento, merge ou reabertura.
-			if valor.SHA == "" && temAnt && antEm != nil && validarHexSHA(vAnt.SHA, true) &&
-				valor.Estado != "mesclada" && valor.Estado != "fechada" && vAnt.Estado != "mesclada" && vAnt.Estado != "fechada" {
-				valor.SHA = vAnt.SHA
-				shaEm = vAnt.SHAEm
-				if shaEm == "" {
-					shaEm = *antEm
-				}
-			}
 			if valor.SituacaoErro != nil {
 				// A consulta extra falhou: o estado é novo, pipeline e aprovação são os do último
 				// valor bom (se houve), com a falha ao lado.
@@ -399,7 +400,20 @@ func (s *Store) GravarMR(ctx context.Context, url string, valor ValorMR, erro *E
 			} else if valor.Pipeline != "" || valor.Aprovacao != "" {
 				valor.SituacaoEm = s.agora()
 			}
-			if err := s.gravarCache(ctx, tx, FonteMR, url, valorMRCache{ValorMR: valor, DonoID: donoID, SHAEm: shaEm}, nil); err != nil {
+			// Somente o cache herda o último SHA. Os eventos desta consulta
+			// devem usar o que a forja de fato informou.
+			cache := valorMRCache{ValorMR: valor, DonoID: donoID}
+			// Uma resposta parcial não confirma novamente o SHA. Não herdar a
+			// cabeça através de fechamento, merge ou reabertura.
+			if valor.SHA == "" && temAnt && antEm != nil && validarHexSHA(vAnt.SHA, true) &&
+				valor.Estado != "mesclada" && valor.Estado != "fechada" && vAnt.Estado != "mesclada" && vAnt.Estado != "fechada" {
+				cache.SHA = vAnt.SHA
+				cache.SHAEm = vAnt.SHAEm
+				if cache.SHAEm == "" {
+					cache.SHAEm = *antEm
+				}
+			}
+			if err := s.gravarCache(ctx, tx, FonteMR, url, cache, nil); err != nil {
 				return err
 			}
 		}
@@ -559,8 +573,8 @@ func (s *Store) preencherVinculosNulosDaOnda(ctx context.Context, tx *tx, ondaID
 		if urlsPermitidas != nil && !urlsPermitidas[p.url] {
 			continue
 		}
-		var vc valorMRCache
-		if json.Unmarshal([]byte(p.valor), &vc) != nil || vc.Estado == "" {
+		vc, ok := s.lerValorMRCache([]byte(p.valor))
+		if !ok || vc.Estado == "" {
 			continue
 		}
 		if soMescladas && vc.Estado != "mesclada" {

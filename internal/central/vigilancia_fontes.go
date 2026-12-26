@@ -182,10 +182,10 @@ func (a *alvoVigiado) classificar(o ondaVigiada, e resumoEntregas, w sinalWorker
 		case "working":
 			// Progresso recente reinicia o prazo de abertura, mas não comprova
 			// processamento. A ocorrência persiste enquanto houver entrega pendente.
-			if a.avancou >= a.Fato && recenteVigilancia(o.agora, a.avancou, lacunaVigilancia) {
-				a.Situacao, a.Motivo = "em_curso", "progresso_no_alvo"
-			} else if a.Ocorrencia != 0 {
+			if a.Ocorrencia != 0 {
 				a.Motivo = "sem_evidencia_no_alvo_em_working"
+			} else if a.avancou >= a.Fato && recenteVigilancia(o.agora, a.avancou, lacunaVigilancia) {
+				a.Situacao, a.Motivo = "em_curso", "progresso_no_alvo"
 			}
 		case "blocked":
 			a.diagnostico("impedimento", "coordenador_bloqueado", "Conferir bloqueio do coordenador")

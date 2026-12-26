@@ -1196,8 +1196,7 @@ func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcom
 				if rowsMR.Scan(&murl, &raw) == nil {
 					item := mrConhecida{url: strings.TrimSpace(murl)}
 					if raw != "" {
-						var vc valorMRCache
-						if json.Unmarshal([]byte(raw), &vc) == nil && vc.SHA != "" {
+						if vc, ok := s.lerValorMRCache([]byte(raw)); ok && vc.SHA != "" {
 							item.sha = strings.ToLower(vc.SHA)
 							shasMR = append(shasMR, item.sha)
 						}
@@ -1952,8 +1951,7 @@ func (s *Store) marcarEventosObsoletosTx(ctx context.Context, tx *tx, ondaID int
 		for rows.Next() {
 			var u, val string
 			if rows.Scan(&u, &val) == nil && val != "" {
-				var vc valorMRCache
-				if json.Unmarshal([]byte(val), &vc) == nil && vc.SHA != "" {
+				if vc, ok := s.lerValorMRCache([]byte(val)); ok && vc.SHA != "" {
 					shaAtualMR[u] = strings.ToLower(vc.SHA)
 				}
 			}
