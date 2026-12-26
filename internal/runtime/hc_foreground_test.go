@@ -205,7 +205,10 @@ func TestTG180_ForegroundFormatosBordaETerminalAlheioInvalido(t *testing.T) {
 		Address: "t3", State: "live", ForegroundRaw: map[string]any{"name": 999, "argv": []string{"SEGREDO_OBJ_INV"}},
 	})
 	srv.AdicionarTerminal(hcfalso.Terminal{
-		Address: "t4", State: "finished", ForegroundRaw: nil,
+		Address: "t4", State: "finished", ForegroundNull: true,
+	})
+	srv.AdicionarTerminal(hcfalso.Terminal{
+		Address: "t7", State: "finished", ForegroundOmit: true,
 	})
 	srv.AdicionarTerminal(hcfalso.Terminal{
 		Address: "t5", State: "live", Foreground: "claude",
@@ -224,9 +227,9 @@ func TestTG180_ForegroundFormatosBordaETerminalAlheioInvalido(t *testing.T) {
 	for _, tm := range terms {
 		porAddr[tm.Address] = tm
 	}
-	if porAddr["t1"].Foreground != "" || porAddr["t2"].Foreground != "" || porAddr["t3"].Foreground != "" || porAddr["t4"].Foreground != "" {
-		t.Fatalf("formatos nulos/inválidos deveriam degradar para vazio: t1=%q t2=%q t3=%q t4=%q",
-			porAddr["t1"].Foreground, porAddr["t2"].Foreground, porAddr["t3"].Foreground, porAddr["t4"].Foreground)
+	if porAddr["t1"].Foreground != "" || porAddr["t2"].Foreground != "" || porAddr["t3"].Foreground != "" || porAddr["t4"].Foreground != "" || porAddr["t7"].Foreground != "" {
+		t.Fatalf("formatos nulos/omitidos/inválidos deveriam degradar para vazio: t1=%q t2=%q t3=%q t4=%q t7=%q",
+			porAddr["t1"].Foreground, porAddr["t2"].Foreground, porAddr["t3"].Foreground, porAddr["t4"].Foreground, porAddr["t7"].Foreground)
 	}
 	if porAddr["t5"].Foreground != "claude" {
 		t.Fatalf("string legada não preservada: %q", porAddr["t5"].Foreground)
@@ -245,25 +248,24 @@ func TestTG180_ForegroundFormatosBordaETerminalAlheioInvalido(t *testing.T) {
 func TestTG180_DocumentoTruncadoFalhaSemEco(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	// Linha NDJSON realmente truncada seguida de fechamento do fluxo (EOF):
+	// deve retornar erro sem ecoar nenhum dado/segredo do payload truncado.
 	hc := conectarScriptJSON(t, func(method string, id int64) (string, bool) {
-		// Resposta JSON-RPC cujo campo result é um objeto truncado contendo segredo (JSON inválido).
-		// Nota: o envelope precisa ser parseado pelo lerLoop com Result válido ou fechar conexão;
-		// aqui simulamos result com foreground truncado via string JSON corrompida em terminal.get.
 		if method == "terminal.get" {
-			return `{"jsonrpc":"2.0","id":` + itoa64(id) + `,"result":"{\"address\":\"t1\",\"foreground\":{\"argv\":[\"SEGREDO_TRUNC_180\"]"}`, false
+			return `{"jsonrpc":"2.0","id":` + itoa64(id) + `,"result":{"address":"t1","state":"live","foreground":{"argv":["SEGREDO_TRUNC_180"]`, true
 		}
 		return "", true
 	})
 	_, err := hc.ObterTerminal(ctx, "t1")
 	if err == nil {
-		t.Fatal("esperado erro ao decodificar result inválido/truncado")
+		t.Fatal("esperado erro ao receber linha JSON truncada com fechamento do fluxo")
 	}
 	if strings.Contains(err.Error(), "SEGREDO_TRUNC_180") {
 		t.Fatalf("erro não deve ecoar payload bruto/segredo: %v", err)
 	}
 }
 
-func TestTG180_EventsSubscribeMissedAbreNovaConexao(t *testing.T) {
+func TestTG180_EventsSubscribeEnvelopesReaisHeartbeatEMissed(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -298,11 +300,16 @@ func TestTG180_EventsSubscribeMissedAbreNovaConexao(t *testing.T) {
 						assinado = true
 						if n == 1 {
 							_, _ = io.WriteString(s2cW, `{"jsonrpc":"2.0","id":`+itoa64(req.ID)+`,"result":{"channel":"c1","seq":1,"terminals":[{"address":"t1","state":"live","foreground":{"name":"bash","argv":["SEGREDO_SUB"],"cwd":"/priv"},"reported":true,"status":{"state":"idle"}}]}}`+"\n")
-							// Emite missed nessa primeira conexão.
-							_, _ = io.WriteString(s2cW, `{"jsonrpc":"2.0","method":"events.missed","params":{"seq":5,"kind":"missed","missed":true}}`+"\n")
+							// Heartbeat real do hc 0.1.23: NÃO deve ser emitido como mudança de terminal.
+							_, _ = io.WriteString(s2cW, `{"jsonrpc":"2.0","method":"heartbeat","params":{"seq":2}}`+"\n")
+							// Notificação real do hc 0.1.23: method "event" com terminal string ("t1").
+							_, _ = io.WriteString(s2cW, `{"jsonrpc":"2.0","method":"event","params":{"seq":3,"terminal":"t1","type":"status","data":{"state":"working"}}}`+"\n")
+							// Emite missed sem snapshot inline para provar reconexão em nova conexão.
+							_, _ = io.WriteString(s2cW, `{"jsonrpc":"2.0","method":"missed","params":{"seq":5}}`+"\n")
 						} else {
 							_, _ = io.WriteString(s2cW, `{"jsonrpc":"2.0","id":`+itoa64(req.ID)+`,"result":{"channel":"c2","seq":6,"terminals":[{"address":"t1","state":"live","foreground":{"name":"agy","argv":["SEGREDO_SUB2"],"cwd":"/priv2"},"reported":true,"status":{"state":"working"}}]}}`+"\n")
-							_, _ = io.WriteString(s2cW, `{"jsonrpc":"2.0","method":"events.event","params":{"seq":7,"kind":"terminal","terminal":{"address":"t1","state":"live","foreground":{"name":"agy"},"reported":true,"status":{"state":"idle"}}}}`+"\n")
+							// Notificação real pós-reconexão.
+							_, _ = io.WriteString(s2cW, `{"jsonrpc":"2.0","method":"event","params":{"seq":7,"terminal":"t1","type":"status","data":{"state":"idle"}}}`+"\n")
 						}
 					}
 				}
@@ -325,13 +332,18 @@ func TestTG180_EventsSubscribeMissedAbreNovaConexao(t *testing.T) {
 	if ev1.Kind != "snapshot" || len(ev1.Snapshot) != 1 || ev1.Snapshot[0].Foreground != "bash" {
 		t.Fatalf("snapshot inicial inesperado: %+v", ev1)
 	}
+	// Heartbeat (seq=2) deve ter sido ignorado; próximo evento é method="event" (seq=3, terminal="t1").
 	ev2 := <-evCh
-	if !ev2.Missed || ev2.Seq != 6 || len(ev2.Snapshot) != 1 || ev2.Snapshot[0].Foreground != "agy" {
-		t.Fatalf("reconciliação de missed inesperada: %+v", ev2)
+	if ev2.Kind != "terminal" || ev2.Seq != 3 || ev2.Terminal == nil || ev2.Terminal.Address != "t1" {
+		t.Fatalf("evento real (terminal string) inesperado (ou heartbeat não foi ignorado): %+v", ev2)
 	}
 	ev3 := <-evCh
-	if ev3.Kind != "terminal" || ev3.Seq != 7 || ev3.Terminal == nil || ev3.Terminal.Status != "idle" {
-		t.Fatalf("evento pós-reconexão inesperado: %+v", ev3)
+	if !ev3.Missed || ev3.Seq != 6 || len(ev3.Snapshot) != 1 || ev3.Snapshot[0].Foreground != "agy" {
+		t.Fatalf("reconciliação de missed inesperada: %+v", ev3)
+	}
+	ev4 := <-evCh
+	if ev4.Kind != "terminal" || ev4.Seq != 7 || ev4.Terminal == nil || ev4.Terminal.Address != "t1" {
+		t.Fatalf("evento pós-reconexão inesperado: %+v", ev4)
 	}
 	if conexoes.Load() != 2 {
 		t.Fatalf("esperadas 2 conexões (original + reconexão após missed), houve %d", conexoes.Load())

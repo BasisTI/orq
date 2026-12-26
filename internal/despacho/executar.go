@@ -663,6 +663,35 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		})
 	}
 
+	// US #180 R2: no herdr-core, firma a tentativa esperada, labels de identidade e chave de
+	// envio ANTES do Snapshot e de qualquer persistência de pane/sessão na Central.
+	hcAd, ehHerdrCore := ad.Herdr.(*ExecHerdrCore)
+	tentativaEsperadaHC := ""
+	if ehHerdrCore {
+		if hcAd.LabelsBase == nil {
+			hcAd.LabelsBase = map[string]string{}
+		}
+		if hcAd.LabelsBase["orq.tentativa_id"] == "" {
+			hcAd.LabelsBase["orq.tentativa_id"] = fmt.Sprintf("desp-%d-r%d-t%d", ex.ID, opts.Rodada, opts.Tentativa)
+		}
+		tentativaEsperadaHC = strings.TrimSpace(hcAd.LabelsBase["orq.tentativa_id"])
+		if hcAd.LabelsBase["orq.onda"] == "" && opts.OndaID > 0 {
+			hcAd.LabelsBase["orq.onda"] = fmt.Sprintf("%d", opts.OndaID)
+		}
+		if hcAd.LabelsBase["orq.us"] == "" && opts.US.Chave() != "" {
+			hcAd.LabelsBase["orq.us"] = opts.US.Chave()
+		}
+		if hcAd.LabelsBase["orq.papel"] == "" && opts.Papel != "" {
+			hcAd.LabelsBase["orq.papel"] = opts.Papel
+		}
+		if hcAd.LabelsBase["orq.rodada"] == "" && opts.Rodada > 0 {
+			hcAd.LabelsBase["orq.rodada"] = fmt.Sprintf("%d", opts.Rodada)
+		}
+		if hcAd.ChaveEnvio == "" {
+			hcAd.ChaveEnvio = fmt.Sprintf("despacho:%d:%s:%s:r%d:t%d", ex.ID, opts.US.Chave(), opts.Papel, opts.Rodada, opts.Tentativa)
+		}
+	}
+
 	snap, serr := ad.Herdr.Snapshot(ctx)
 	if serr != nil {
 		liberarAba(true)
@@ -672,6 +701,8 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 
 	// B3: na reutilização de agente existente, exige nome + workspace + kind + CWD + não working/blocked
 	// e compara contra o painel esperado já vinculado, sem nunca substituí-lo por pane divergente.
+	// No herdr-core (US #180 R2), exige ainda candidato único, tentativa exata, orq.harness presente,
+	// keep=false e validação de receptor/identidade ANTES de persistir pane ou sessão.
 	kindEsperado := kindDoHarness(opts.Contrato.Escolhido.Harness)
 	paneCWD := map[string]string{}
 	for _, p := range snap.Panes {
@@ -680,9 +711,41 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	agenteVivo := false
 	tabEsperada := ""
 	sessaoSnapshot := ""
-	for _, ag := range snap.Agents {
-		if ag.Name == agenteNome && ag.WorkspaceID == workspaceEsperado {
-			if ag.Kind != "" && kindDoHarness(ag.Kind) != kindEsperado {
+
+	if ehHerdrCore {
+		var candidatos []HerdrAgent
+		for _, ag := range snap.Agents {
+			if ag.WorkspaceID != workspaceEsperado {
+				continue
+			}
+			if ag.Name == agenteNome || (tentativaEsperadaHC != "" && strings.TrimSpace(ag.SessionID) == tentativaEsperadaHC) {
+				candidatos = append(candidatos, ag)
+			}
+		}
+		if len(candidatos) > 1 {
+			liberarAba(false)
+			liberarVinculoSemObservacao()
+			return recusarIdentidade("candidatos_multiplos",
+				fmt.Sprintf("encontrados %d terminais candidatos para %q na tentativa %q (retido sem escolher)", len(candidatos), agenteNome, tentativaEsperadaHC),
+				"encerre ou reconcilie os terminais duplicados antes de retomar o despacho")
+		}
+		if len(candidatos) == 1 {
+			ag := candidatos[0]
+			if ag.Keep {
+				liberarAba(false)
+				liberarVinculoSemObservacao()
+				return recusarIdentidade("destino_invalido",
+					fmt.Sprintf("terminal %q do agente %q possui keep=true e não pode ser reutilizado na retomada", ag.PaneID, agenteNome),
+					"encerre o terminal com keep=true ou abra nova tentativa")
+			}
+			if tentativaEsperadaHC != "" && strings.TrimSpace(ag.SessionID) != tentativaEsperadaHC {
+				liberarAba(false)
+				liberarVinculoSemObservacao()
+				return recusarIdentidade("sessao_alterada",
+					fmt.Sprintf("terminal %q do agente %q pertence à tentativa %q, esperada %q", ag.PaneID, agenteNome, ag.SessionID, tentativaEsperadaHC),
+					"reconcilie o terminal existente ou abra nova tentativa antes de enviar")
+			}
+			if strings.TrimSpace(ag.Kind) == "" || kindDoHarness(ag.Kind) != kindEsperado {
 				liberarAba(false)
 				liberarVinculoSemObservacao()
 				return res, erroConflito("harness_divergente",
@@ -714,10 +777,57 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 					fmt.Sprintf("pane do agente %q mudou de %q (vínculo da tentativa) para %q na retomada", agenteNome, paneEsperado, ag.PaneID),
 					"reconcilie o pane real ou abra nova tentativa antes de enviar")
 			}
+			if errVal := hcAd.ValidarCandidatoRetomada(ctx, ag.PaneID, tentativaEsperadaHC); errVal != nil {
+				liberarAba(false)
+				liberarVinculoSemObservacao()
+				return recusarIdentidade("destino_invalido",
+					fmt.Sprintf("candidato %q do agente %q não comprovou identidade/receptor na retomada: %v", ag.PaneID, agenteNome, errVal),
+					"verifique o receptor dedicado e a identidade do terminal antes de retomar")
+			}
 			paneEsperado = ag.PaneID
 			sessaoSnapshot = ag.SessionID
 			agenteVivo = true
-			break
+		}
+	} else {
+		for _, ag := range snap.Agents {
+			if ag.Name == agenteNome && ag.WorkspaceID == workspaceEsperado {
+				if ag.Kind != "" && kindDoHarness(ag.Kind) != kindEsperado {
+					liberarAba(false)
+					liberarVinculoSemObservacao()
+					return res, erroConflito("harness_divergente",
+						fmt.Sprintf("agente %q já existe com harness %q, esperado %q", agenteNome, ag.Kind, kindEsperado), "")
+				}
+				if opts.WorktreeDir != "" && paneCWD[ag.PaneID] != "" && filepath.Clean(paneCWD[ag.PaneID]) != filepath.Clean(opts.WorktreeDir) {
+					liberarAba(false)
+					liberarVinculoSemObservacao()
+					return res, erroConflito("cwd_divergente",
+						fmt.Sprintf("pane %q do agente %q está em %q, esperado %q", ag.PaneID, agenteNome, paneCWD[ag.PaneID], opts.WorktreeDir), "")
+				}
+				if ag.Status == "working" || ag.Status == "blocked" {
+					liberarAba(false)
+					liberarVinculoSemObservacao()
+					return res, erroConflito("agente_ocupado",
+						fmt.Sprintf("agente %q já está %s no pane %s", agenteNome, ag.Status, ag.PaneID), "")
+				}
+				if strings.TrimSpace(ag.PaneID) == "" || ag.PaneID != strings.TrimSpace(ag.PaneID) {
+					liberarAba(false)
+					liberarVinculoSemObservacao()
+					return recusarIdentidade("pane_divergente",
+						fmt.Sprintf("snapshot trouxe pane inválido %q para o agente %q", ag.PaneID, agenteNome),
+						"confira o pane real do agente antes de enviar")
+				}
+				if paneEsperado != "" && ag.PaneID != paneEsperado {
+					liberarAba(false)
+					liberarVinculoSemObservacao()
+					return recusarIdentidade("pane_divergente",
+						fmt.Sprintf("pane do agente %q mudou de %q (vínculo da tentativa) para %q na retomada", agenteNome, paneEsperado, ag.PaneID),
+						"reconcilie o pane real ou abra nova tentativa antes de enviar")
+				}
+				paneEsperado = ag.PaneID
+				sessaoSnapshot = ag.SessionID
+				agenteVivo = true
+				break
+			}
 		}
 	}
 
@@ -813,7 +923,6 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	// B3 (R4): no herdr-core o Endereço devolvido por CriarTab é apenas marcador sintético
 	// ("headless:<core>"). Nunca persiste nem renova o marcador sintético: o endereço real
 	// (ex.: "t1") só existe depois de StartAgente e será adotado uma única vez lá.
-	_, ehHerdrCore := ad.Herdr.(*ExecHerdrCore)
 	paneSintetico := strings.HasPrefix(paneEsperado, "headless")
 	adiarVinculoPane := !agenteVivo && (paneSintetico || ehHerdrCore)
 	if adiarVinculoPane {

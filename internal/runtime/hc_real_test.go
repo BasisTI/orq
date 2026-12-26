@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -59,19 +60,48 @@ func ambienteHCIsolado(t *testing.T) (hcBin, sessao string, envExtra []string, e
 		envExtra = append(envExtra, k+"="+v)
 	}
 
-	// Confirma que a sessão isolada usa diretórios temporários exclusivos antes de qualquer server stop.
+	return hcBin, sessao, envExtra, envMap
+}
+
+// registrarCleanupHCIsolado garante o encerramento comprovado do core isolado (sem --session,
+// usando HC_SESSION e XDG exclusivos) e limita a remoção aos terminais criados pelo teste (US #180 R2).
+func registrarCleanupHCIsolado(t *testing.T, hcBin string, envMap map[string]string, corePID *int64, terminaisCriados *[]string) {
+	t.Helper()
 	baseTmp := filepath.Dir(envMap["XDG_STATE_HOME"])
 	t.Cleanup(func() {
+		if *corePID <= 0 {
+			return
+		}
 		if !strings.HasPrefix(envMap["XDG_STATE_HOME"], baseTmp) || envMap["HC_SESSION"] == "" {
+			t.Errorf("cleanup recusado: ambiente XDG/HC_SESSION fora do diretório isolado")
 			return
 		}
 		ctxStop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctxStop, hcBin, "server", "stop", "--session", sessao)
+		for _, addr := range *terminaisCriados {
+			if strings.TrimSpace(addr) == "" {
+				continue
+			}
+			cmdKill := exec.CommandContext(ctxStop, hcBin, "kill", addr)
+			cmdKill.Env = aplicarEnv(os.Environ(), envMap)
+			_ = cmdKill.Run()
+		}
+		// hc 0.1.23 usa HC_SESSION do ambiente; `server stop` não aceita --session.
+		cmd := exec.CommandContext(ctxStop, hcBin, "server", "stop")
 		cmd.Env = aplicarEnv(os.Environ(), envMap)
-		_ = cmd.Run()
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("hc server stop isolado falhou: %v (%s)", err, strings.TrimSpace(string(out)))
+			return
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if err := syscall.Kill(int(*corePID), 0); err != nil {
+				return
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		t.Errorf("core isolado (pid=%d) ainda vivo após hc server stop", *corePID)
 	})
-	return hcBin, sessao, envExtra, envMap
 }
 
 func aplicarEnv(base []string, overrides map[string]string) []string {
@@ -128,6 +158,10 @@ func TestTG180_HCReal_ListGetRunSnapshotERemocaoIsolados(t *testing.T) {
 	}
 
 	// 1. CoreInfo (hello + server.status) no hc real isolado.
+	var corePID int64
+	var terminaisCriados []string
+	registrarCleanupHCIsolado(t, hcBin, envMap, &corePID, &terminaisCriados)
+
 	info, err := hc.CoreInfo(ctx)
 	if err != nil {
 		t.Fatalf("CoreInfo no hc real: %v", err)
@@ -140,6 +174,23 @@ func TestTG180_HCReal_ListGetRunSnapshotERemocaoIsolados(t *testing.T) {
 	entradasRun, errRun := os.ReadDir(envMap["XDG_RUNTIME_DIR"])
 	if (err != nil || len(entradasState) == 0) && (errRun != nil || len(entradasRun) == 0) {
 		t.Fatalf("isolamento não comprovado: nenhum arquivo criado nos diretórios XDG isolados (state=%v, run=%v)", err, errRun)
+	}
+	corePID = info.PID
+
+	// 1b. Assina events.subscribe no hc 0.1.23 real e comprova entrega de notificação real (terminal string).
+	subCtx, subCancel := context.WithCancel(ctx)
+	defer subCancel()
+	evCh, err := hc.AssinarEventos(subCtx)
+	if err != nil {
+		t.Fatalf("AssinarEventos no hc real: %v", err)
+	}
+	select {
+	case snapEv := <-evCh:
+		if snapEv.Kind != "snapshot" {
+			t.Fatalf("primeiro evento deveria ser snapshot, veio %+v", snapEv)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout aguardando snapshot inicial de events.subscribe no hc real")
 	}
 
 	// 2. terminal.run headless no hc real com argumento marcador para testar ausência de vazamento.
@@ -168,6 +219,25 @@ func TestTG180_HCReal_ListGetRunSnapshotERemocaoIsolados(t *testing.T) {
 	if ran.Address == "" {
 		t.Fatalf("ExecutarHeadless não devolveu address: %+v", ran)
 	}
+	terminaisCriados = append(terminaisCriados, ran.Address)
+
+	// Confirma recebimento de evento real no canal AssinarEventos para o terminal criado.
+	evRecebido := false
+	deadlineEv := time.After(3 * time.Second)
+	for !evRecebido {
+		select {
+		case ev, ok := <-evCh:
+			if !ok {
+				t.Fatal("canal de eventos fechou antes de receber notificação do terminal")
+			}
+			if ev.Kind == "terminal" && ev.Terminal != nil && ev.Terminal.Address == ran.Address {
+				evRecebido = true
+			}
+		case <-deadlineEv:
+			t.Fatalf("terminal %s sem evento real recebido em events.subscribe dentro de 3s", ran.Address)
+		}
+	}
+	subCancel()
 
 	// 3. terminal.list (all=true) e terminal.get reais no hc 0.1.23 (foreground objeto real).
 	lista, err := hc.ListarTerminais(ctx, true)

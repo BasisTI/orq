@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -43,8 +44,15 @@ type fakeValidadorTG180 struct {
 }
 
 func (f fakeValidadorTG180) Validar(_ context.Context, arquivo, _, prURL, sha string, rodada int, _ int64) (despacho.RelatorioValidado, error) {
+	b, err := os.ReadFile(arquivo)
+	if err != nil {
+		return despacho.RelatorioValidado{}, fmt.Errorf("relatório ausente: %w", err)
+	}
 	if sha == "" {
 		sha = f.sha
+	}
+	if !strings.Contains(string(b), sha) {
+		return despacho.RelatorioValidado{Valido: false, Motivo: "SHA ausente no relatório"}, nil
 	}
 	return despacho.RelatorioValidado{
 		Valido:        true,
@@ -178,27 +186,39 @@ func TestTG180_IntegracaoHCReal_DespachoAvisoERetomada(t *testing.T) {
 		hcEnvExtra = append(hcEnvExtra, k+"="+v)
 	}
 
-	// Encerra terminais vivos e exclusivamente o core isolado no Cleanup (após confirmar isolamento abaixo).
+	// Encerra exclusivamente os terminais criados pelo teste e o core isolado (hc server stop sem --session),
+	// validando propriedade, código de saída e encerramento do PID (US #180 R2 / limpeza_testes).
 	isolamentoConfirmado := false
-	var hcCleanup *runtime.HerdrCore
+	var corePID int64
+	var terminaisCriados []string
 	t.Cleanup(func() {
-		if !isolamentoConfirmado {
+		if !isolamentoConfirmado || corePID <= 0 {
 			return
 		}
 		ctxStop, cancelStop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancelStop()
-		if hcCleanup != nil {
-			if ts, err := hcCleanup.ListarTerminais(ctxStop, false); err == nil {
-				for _, tm := range ts {
-					cmdKill := exec.CommandContext(ctxStop, hcBin, "kill", tm.Address)
-					cmdKill.Env = aplicarEnvTG180(os.Environ(), hcEnvMap)
-					_ = cmdKill.Run()
-				}
+		for _, addr := range terminaisCriados {
+			if strings.TrimSpace(addr) == "" {
+				continue
 			}
+			cmdKill := exec.CommandContext(ctxStop, hcBin, "kill", addr)
+			cmdKill.Env = aplicarEnvTG180(os.Environ(), hcEnvMap)
+			_ = cmdKill.Run()
 		}
-		cmd := exec.CommandContext(ctxStop, hcBin, "server", "stop", "--session", sessao)
+		cmd := exec.CommandContext(ctxStop, hcBin, "server", "stop")
 		cmd.Env = aplicarEnvTG180(os.Environ(), hcEnvMap)
-		_ = cmd.Run()
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("hc server stop isolado falhou: %v (%s)", err, strings.TrimSpace(string(out)))
+			return
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if err := syscall.Kill(int(corePID), 0); err != nil {
+				return
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		t.Errorf("core isolado (pid=%d) ainda vivo após hc server stop", corePID)
 	})
 
 	// 1. Conecta ao hc 0.1.23 real via código do produto (AbrirConexaoHC, sem Conectar injetado).
@@ -233,7 +253,7 @@ func TestTG180_IntegracaoHCReal_DespachoAvisoERetomada(t *testing.T) {
 		t.Fatal("isolamento do hc não confirmado nos diretórios XDG exclusivos")
 	}
 	isolamentoConfirmado = true
-	hcCleanup = hcReal
+	corePID = infoCore.PID
 	t.Logf("hc real isolado: version=%s core_id=%s pid=%d", infoCore.Version, infoCore.CoreID, infoCore.PID)
 
 	// 2. Sobe Central descartável (apiteste.ServidorUnix, API 20, schema 33, Postgres descartável).
@@ -253,34 +273,52 @@ func TestTG180_IntegracaoHCReal_DespachoAvisoERetomada(t *testing.T) {
 		"ORQ_LIMPEZA_AUTOMATICA": "0",
 	}
 
-	// 3. Prepara o receptor dedicado do coordenador usando o binário REAL `orq runtime receptor`.
+	// 3. Prepara o receptor dedicado do coordenador DENTRO de um terminal real do hc 0.1.23,
+	// usando o binário REAL `orq runtime receptor`, obtendo pane real do coordenador (US #180 R2).
 	instCoord := runtime.GerarInstanciaID()
 	coordLog := filepath.Join(root, "coord-recebidos.log")
 	coordScript := filepath.Join(root, "coord-filho.sh")
 	scriptCoordBody := fmt.Sprintf(`#!/bin/sh
+printf '\033]7501;state=idle\007'
 while IFS= read -r line; do
+  printf '\033]7501;state=working\007'
   printf '%%s\n' "$line" >> %q
   printf 'RECEBIDO_COORD\n'
+  sleep 0.15
+  printf '\033]7501;state=idle\007'
 done
 `, coordLog)
 	if err := os.WriteFile(coordScript, []byte(scriptCoordBody), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cmdCoordRcp := exec.CommandContext(ctx, orqReal, "runtime", "receptor",
-		"--instancia", instCoord,
-		"--dir-estado", orqStateDir,
-		"--", coordScript,
-	)
-	cmdCoordRcp.Env = aplicarEnvTG180(os.Environ(), envCLI)
-	if err := cmdCoordRcp.Start(); err != nil {
-		t.Fatalf("iniciar receptor real do coordenador: %v", err)
-	}
-	t.Cleanup(func() {
-		if cmdCoordRcp.Process != nil {
-			_ = cmdCoordRcp.Process.Kill()
-		}
-		_ = cmdCoordRcp.Wait()
+	termCoord, err := hcReal.ExecutarHeadless(ctx, runtime.OpcoesRun{
+		Argv: []string{
+			orqReal, "runtime", "receptor",
+			"--instancia", instCoord,
+			"--dir-estado", orqStateDir,
+			"--", coordScript,
+		},
+		Cwd: wtDir,
+		Env: map[string]string{
+			"ORQ_STATE_DIR": orqStateDir,
+			"ORQ_HC_BIN":    hcBin,
+			"HC_SESSION":    sessao,
+		},
+		Labels: map[string]string{
+			"orq.coordenador": "coord-180",
+			"orq.receptor_id": instCoord,
+			"orq.core_id":     infoCore.CoreID,
+		},
+		OutliveParent: true,
+		NoNotify:      true,
+		Keep:          false,
+		Rm:            false,
 	})
+	if err != nil || !strings.HasPrefix(termCoord.Address, "t") {
+		t.Fatalf("lançar receptor real do coordenador dentro do hc 0.1.23: term=%+v err=%v", termCoord, err)
+	}
+	terminaisCriados = append(terminaisCriados, termCoord.Address)
+	paneCoordReal := termCoord.Address
 
 	deadlineCoord := time.Now().Add(5 * time.Second)
 	for {
@@ -288,16 +326,16 @@ done
 			break
 		}
 		if time.Now().After(deadlineCoord) {
-			t.Fatal("receptor real do coordenador não respondeu à sonda viva")
+			t.Fatal("receptor real do coordenador dentro do hc não respondeu à sonda viva")
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
 
-	// 4. Registra coordenador com receptor dedicado e cria onda/US via CLI real.
+	// 4. Registra coordenador com pane REAL do hc e receptor dedicado, e cria onda/US via CLI real.
 	ok(t, envCLI, "coord", "registrar", "coord-180",
 		"--runtime", central.RuntimeHerdrCore,
 		"--canal", sessao,
-		"--pane", "t0",
+		"--pane", paneCoordReal,
 		"--core-id", infoCore.CoreID,
 		"--receptor", instCoord,
 	)
@@ -323,13 +361,15 @@ done
 	usRef := refs.US{Projeto: "orq", Ref: 180}
 
 	// 5. Etapa A: Despacho headless real no hc 0.1.23 com binário real `orq runtime receptor`.
-	// Script de worker controlado que emite OSC 7501 idle no início, grava cada prompt recebido
-	// em disco e imprime resposta pós-escrita para o receptor real confirmar consumo.
+	// O worker atrasa o OSC 7501 idle em 400ms para exercitar a recuperação parcial em novo
+	// processo: o 1o despacho inicia o worker e recusa com agente_ocupado (sem enviar prompt);
+	// o 2o despacho (novo ExecHerdrCore, sem tentativa pré-carregada) retoma o mesmo worker e entrega 1 vez.
 	workerLog := filepath.Join(root, "worker-recebidos.log")
 	workerScript := filepath.Join(binDir, "agy")
 	scriptWorkerBody := fmt.Sprintf(`#!/bin/sh
-printf '\033]7501;state=idle\007'
 printf 'model: gemini-4-neon-medium\n'
+sleep 0.4
+printf '\033]7501;state=idle\007'
 while IFS= read -r line; do
   printf '%%s\n' "$line" >> %q
   printf 'CONSUMIDO_WORKER\n'
@@ -384,8 +424,54 @@ done
 		RaizesLimpeza:    limpeza.Raizes{Trabalho: trabDir, Tmp: tmpLimpeza},
 	}
 
+	// Monta ExecHerdrCore como na CLI (com Parent real do coordenador, SEM pré-carregar orq.tentativa_id).
 	adHerdr1 := &despacho.ExecHerdrCore{
 		Core:         hcReal,
+		Parent:       paneCoordReal,
+		Cwd:          wtDir,
+		EnvWorker:    map[string]string{"PATH": binDir + ":" + os.Getenv("PATH")},
+		LabelsBase:   map[string]string{"orq.onda": fmt.Sprintf("%d", onda.ID)},
+		OrqBin:       orqReal,
+		UsarReceptor: true,
+	}
+	_, errParcial := despacho.ExecutarDespacho(ctx, st, &coord, despacho.Adaptadores{
+		Herdr: adHerdr1,
+		Git:   &fakeGitTG180{headSHA: sha, branch: "TG-180"},
+	}, optsDesp)
+	if errParcial == nil {
+		t.Fatal("esperado agente_ocupado antes do OSC 7501 idle no 1o despacho")
+	}
+	// Registra o terminal do worker criado para o cleanup isolado.
+	if tsPos1, lerr := hcReal.ListarTerminais(ctx, false); lerr == nil {
+		for _, tm := range tsPos1 {
+			if tm.Address != paneCoordReal {
+				terminaisCriados = append(terminaisCriados, tm.Address)
+			}
+		}
+	}
+	// Aguarda o worker reportar OSC 7501 idle no hc 0.1.23 real e retoma com NOVO ExecHerdrCore (novo processo).
+	deadlineIdle := time.Now().Add(5 * time.Second)
+	for {
+		ts, _ := hcReal.ListarTerminais(ctx, false)
+		pronto := false
+		for _, tm := range ts {
+			if tm.Address != paneCoordReal && tm.OciosoComprovado() {
+				pronto = true
+				break
+			}
+		}
+		if pronto {
+			break
+		}
+		if time.Now().After(deadlineIdle) {
+			t.Fatal("worker no hc real não reportou OSC 7501 idle em 5s")
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+
+	adHerdrRetomada := &despacho.ExecHerdrCore{
+		Core:         hcReal,
+		Parent:       paneCoordReal,
 		Cwd:          wtDir,
 		EnvWorker:    map[string]string{"PATH": binDir + ":" + os.Getenv("PATH")},
 		LabelsBase:   map[string]string{"orq.onda": fmt.Sprintf("%d", onda.ID)},
@@ -393,7 +479,7 @@ done
 		UsarReceptor: true,
 	}
 	res1, err := despacho.ExecutarDespacho(ctx, st, &coord, despacho.Adaptadores{
-		Herdr: adHerdr1,
+		Herdr: adHerdrRetomada,
 		Git:   &fakeGitTG180{headSHA: sha, branch: "TG-180"},
 	}, optsDesp)
 	if err != nil {
@@ -403,25 +489,30 @@ done
 				t.Logf("terminal %s state=%s reason=%s labels=%v saida=%q", tm.Address, tm.State, tm.Reason, tm.Labels, saida)
 			}
 		}
-		t.Fatalf("ExecutarDespacho (hc 0.1.23 real): %v", err)
+		t.Fatalf("ExecutarDespacho retomada (hc 0.1.23 real): %v", err)
 	}
-	if !res1.PromptEnviado || res1.EstadoFinal != central.DespachoEnviado || !strings.HasPrefix(res1.PaneID, "t") {
+	if !res1.PromptEnviado || res1.EstadoFinal != central.DespachoEnviado || !strings.HasPrefix(res1.PaneID, "t") || res1.PaneID == paneCoordReal {
 		t.Fatalf("resultado inesperado do despacho real: %+v", res1)
 	}
 
-	// Confirma 1 worker no hc 0.1.23 real e 1 consumo no filho.
+	// Confirma 2 terminais no hc real (coordenador + exatamente 1 worker) e 1 consumo no filho.
 	terms1, err := hcReal.ListarTerminais(ctx, false)
-	if err != nil || len(terms1) != 1 {
-		t.Fatalf("esperado exatamente 1 terminal vivo no hc real, veio len=%d err=%v", len(terms1), err)
+	if err != nil || len(terms1) != 2 {
+		t.Fatalf("esperados 2 terminais vivos no hc real (coord + 1 worker), veio len=%d err=%v", len(terms1), err)
 	}
 	linhasWorker1 := lerLinhasNaoVaziasTG180(t, workerLog)
 	if len(linhasWorker1) != 1 {
 		t.Fatalf("esperado exatamente 1 consumo no worker real, houve %d: %q", len(linhasWorker1), linhasWorker1)
 	}
+	resv1, err := st.ListarReservas(ctx, central.FiltroReservas{OndaID: onda.ID})
+	if err != nil || len(resv1) != 1 || resv1[0].PaneID == nil || *resv1[0].PaneID != res1.PaneID {
+		t.Fatalf("esperada exatamente 1 reserva vinculada ao pane do worker: %+v err=%v", resv1, err)
+	}
 
 	// 6. Repetição idempotente do pedido em NOVA instância de ExecHerdrCore (novo processo).
 	adHerdr2 := &despacho.ExecHerdrCore{
 		Core:         hcReal,
+		Parent:       paneCoordReal,
 		Cwd:          wtDir,
 		LabelsBase:   map[string]string{"orq.onda": fmt.Sprintf("%d", onda.ID)},
 		OrqBin:       orqReal,
@@ -438,7 +529,7 @@ done
 		t.Fatalf("repetição idempotente deveria reaproveitar o despacho enviado: %+v", res2)
 	}
 	terms2, _ := hcReal.ListarTerminais(ctx, false)
-	if len(terms2) != 1 {
+	if len(terms2) != 2 {
 		t.Fatalf("repetição idempotente não pode duplicar worker no hc real: len=%d", len(terms2))
 	}
 	if n := len(lerLinhasNaoVaziasTG180(t, workerLog)); n != 1 {
@@ -525,10 +616,11 @@ done
 		t.Fatalf("ConfirmarEntregaAvisos incerta: %v", err)
 	}
 
-	// Novo daemon após reinício: reconcilia snapshot real do hc 0.1.23 + promove P2 sem reenviar.
+	// Novo avisador simulando queda (NÃO prova restart físico do processo orq daemon):
+	// reconcilia snapshot real do hc 0.1.23 (coord + 1 worker) e promove P2 sem reenviar.
 	snapHC, err := hcReal.Snapshot(ctx)
-	if err != nil || len(snapHC.Panes) != 1 {
-		t.Fatalf("Snapshot real do hc pós-reinício: len=%d err=%v", len(snapHC.Panes), err)
+	if err != nil || len(snapHC.Panes) != 2 {
+		t.Fatalf("Snapshot real do hc pós-queda simulada (coord + 1 worker): len=%d err=%v", len(snapHC.Panes), err)
 	}
 	svcDaemon2 := &pendencias.Servico{
 		St:        st,
@@ -578,21 +670,25 @@ done
 	if err != nil {
 		t.Fatalf("ExecutarTransicao para revisão independente: %v", err)
 	}
-	if resTrans.EstadoFinal == "" {
-		t.Fatalf("transição sem EstadoFinal: %+v", resTrans)
+	if resTrans.EstadoFinal != central.TransicaoAguardandoSucessor {
+		t.Fatalf("esperado EstadoFinal=%q após transição, veio %+v", central.TransicaoAguardandoSucessor, resTrans)
 	}
 
-	// Confirma contagens finais sem duplicação.
+	// Confirma contagens finais sem duplicação (coord + 1 worker, 1 despacho, 1 reserva).
 	termsFim, _ := hcReal.ListarTerminais(ctx, false)
-	if len(termsFim) != 1 {
-		t.Fatalf("esperado exatamente 1 worker vivo no hc real ao fim, veio %d", len(termsFim))
+	if len(termsFim) != 2 {
+		t.Fatalf("esperados 2 terminais vivos no hc real ao fim (coord + 1 worker), veio %d", len(termsFim))
 	}
 	despFim, _ := st.ConsultarDespachoExecucao(ctx, &coord, central.FiltroDespachoExecucao{US: &usRef})
 	if len(despFim) != 1 {
 		t.Fatalf("esperado exatamente 1 despacho registrado, veio %d", len(despFim))
 	}
+	resvFim, _ := st.ListarReservas(ctx, central.FiltroReservas{OndaID: onda.ID})
+	if len(resvFim) != 1 {
+		t.Fatalf("esperada exatamente 1 reserva no ciclo, veio %d", len(resvFim))
+	}
 	rawSnap, _ := json.Marshal(snapHC)
-	t.Logf("ensaio isolado hc 0.1.23 real concluído: workers=1 despachos=1 avisos_entregues=2 transicao=%s snap_bytes=%d", resTrans.EstadoFinal, len(rawSnap))
+	t.Logf("ensaio isolado hc 0.1.23 real concluído: terminais=2(coord+1worker) reservas=1 despachos=1 avisos_entregues=2 transicao=%s snap_bytes=%d", resTrans.EstadoFinal, len(rawSnap))
 }
 
 func lerLinhasNaoVaziasTG180(t *testing.T, path string) []string {

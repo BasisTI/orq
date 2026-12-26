@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/despacho"
 	"github.com/BasisTI/orq/internal/hcfalso"
 	"github.com/BasisTI/orq/internal/output"
@@ -75,8 +76,8 @@ func TestTG180_RetomadaHarnessTermProgramHomonimoEOciosidade(t *testing.T) {
 			"orq.tentativa_id": "tent-esperada-180",
 		},
 	}
-	if _, err := adHom.EstadoAgente(ctx, "tg-148_executor"); err != nil {
-		t.Fatalf("EstadoAgente: %v", err)
+	if _, err := adHom.EstadoAgente(ctx, "tg-148_executor"); err == nil {
+		t.Fatal("EstadoAgente NÃO pode adotar terminal homônimo de outra tentativa")
 	}
 	if ok, _ := adHom.SuportaSessao(ctx); ok {
 		t.Fatal("SuportaSessao NÃO pode adotar receptor de terminal homônimo de outra tentativa")
@@ -159,14 +160,14 @@ func TestTG180_RespostaPerdidaRunCandidatosERetomadaNovoProcesso(t *testing.T) {
 		Labels: map[string]string{
 			"orq.agente":       "tg-148_executor",
 			"orq.harness":      "claude", // diverge do contrato "codex"
-			"orq.tentativa_id": "desp:orq/148:implementacao:r1:t1",
+			"orq.tentativa_id": "desp-1-r1-t1",
 			"orq.receptor_id":  c.instID,
 			"orq.core_id":      "core-r4",
 		},
 	})
+	// Adaptador inicializado como na CLI: SEM pré-carregar orq.tentativa_id no teste.
 	adNovo := &despacho.ExecHerdrCore{
 		Core: c.hc, Cwd: c.opts.WorktreeDir,
-		LabelsBase: map[string]string{"orq.tentativa_id": "desp:orq/148:implementacao:r1:t1"},
 	}
 	_, errExec := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(adNovo), c.opts)
 	if output.AsError(errExec).Code != "harness_divergente" {
@@ -174,5 +175,134 @@ func TestTG180_RespostaPerdidaRunCandidatosERetomadaNovoProcesso(t *testing.T) {
 	}
 	if c.sink.total() != 0 {
 		t.Fatalf("não deveria ter enviado prompt com harness divergente: total=%d", c.sink.total())
+	}
+}
+
+// Regressão direta do Achado Bloqueante R1 (identidade_destino):
+// - 2 terminais/receptores vivos (t1 e t2) com mesma tentativa -> retém em 8/8 repetições (0 consumos, sem gravar pane/sessão);
+// - 1 homônimo de tentativa anterior (desp-99-r1-t1) -> recusa ANTES de gravar sessão/pane na Central;
+// - 1 candidato sem orq.harness (Kind vazio) -> recusa (0 consumos);
+// - 1 candidato com keep=true -> recusa (0 consumos);
+// - 1 candidato único válido (antes de persistir pane) em novo processo -> reconcilia e consome 1 vez.
+func TestTG180_R2_IdentidadeDestinoRetomadaBloqueante(t *testing.T) {
+	// 1. Dois candidatos vivos (t1 e t2) com dois receptores distintos: 8/8 repetições devem reter sem escolher.
+	for i := 0; i < 8; i++ {
+		c := novoCenarioR4Desktop(t, "tg-148_executor")
+		inst2 := runtime.GerarInstanciaID()
+		sink2 := &sinkR4B3{}
+		rcp2 := &runtime.Receptor{InstanciaID: inst2, DirEstado: c.dirEstado, Sink: sink2}
+		if err := rcp2.Iniciar(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = rcp2.Fechar() })
+
+		c.srv.AdicionarTerminal(hcfalso.Terminal{
+			Address: "t1", State: "live", Cwd: c.opts.WorktreeDir, Reported: true, StatusState: "idle",
+			Tela: "model: gpt-6.3-astra",
+			Labels: map[string]string{
+				"orq.agente": "tg-148_executor", "orq.harness": "codex",
+				"orq.tentativa_id": "desp-1-r1-t1", "orq.receptor_id": c.instID, "orq.core_id": "core-r4",
+			},
+		})
+		c.srv.AdicionarTerminal(hcfalso.Terminal{
+			Address: "t2", State: "live", Cwd: c.opts.WorktreeDir, Reported: true, StatusState: "idle",
+			Tela: "model: gpt-6.3-astra",
+			Labels: map[string]string{
+				"orq.agente": "tg-148_executor", "orq.harness": "codex",
+				"orq.tentativa_id": "desp-1-r1-t1", "orq.receptor_id": inst2, "orq.core_id": "core-r4",
+			},
+		})
+		ad := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		_, err := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(ad), c.opts)
+		if output.AsError(err).Code != "candidatos_multiplos" {
+			t.Fatalf("rep %d: esperado candidatos_multiplos, veio: %v", i, err)
+		}
+		if c.sink.total() != 0 || sink2.total() != 0 {
+			t.Fatalf("rep %d: nenhum receptor deveria receber prompt: s1=%d s2=%d", i, c.sink.total(), sink2.total())
+		}
+		ds, _ := c.st.ConsultarDespachoExecucao(c.ctx, &c.coord, central.FiltroDespachoExecucao{US: &c.us})
+		if len(ds) == 1 && (ds[0].PaneID != nil || ds[0].SessaoID != nil) {
+			t.Fatalf("rep %d: pane/sessão não podem ser persistidos em ambiguidade: pane=%v sessao=%v", i, ds[0].PaneID, ds[0].SessaoID)
+		}
+	}
+
+	// 2. Homônimo único de tentativa anterior (desp-99-r1-t1) -> recusa ANTES de persistir sessão alheia.
+	{
+		c := novoCenarioR4Desktop(t, "tg-148_executor")
+		c.srv.AdicionarTerminal(hcfalso.Terminal{
+			Address: "t1", State: "live", Cwd: c.opts.WorktreeDir, Reported: true, StatusState: "idle",
+			Tela: "model: gpt-6.3-astra",
+			Labels: map[string]string{
+				"orq.agente": "tg-148_executor", "orq.harness": "codex",
+				"orq.tentativa_id": "desp-99-r1-t1", "orq.receptor_id": c.instID, "orq.core_id": "core-r4",
+			},
+		})
+		ad := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		_, err := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(ad), c.opts)
+		if output.AsError(err).Code != "sessao_alterada" {
+			t.Fatalf("esperado sessao_alterada para homônimo de outra tentativa, veio: %v", err)
+		}
+		if c.sink.total() != 0 {
+			t.Fatalf("homônimo de outra tentativa não pode consumir prompt: %d", c.sink.total())
+		}
+		ds, _ := c.st.ConsultarDespachoExecucao(c.ctx, &c.coord, central.FiltroDespachoExecucao{US: &c.us})
+		if len(ds) == 1 && (ds[0].PaneID != nil || ds[0].SessaoID != nil) {
+			t.Fatalf("sessão/pane alheios não podem ficar gravados na Central: pane=%v sessao=%v", ds[0].PaneID, ds[0].SessaoID)
+		}
+	}
+
+	// 3. Candidato sem orq.harness (Kind vazio) -> recusa sem consumir.
+	{
+		c := novoCenarioR4Desktop(t, "tg-148_executor")
+		c.srv.AdicionarTerminal(hcfalso.Terminal{
+			Address: "t1", State: "live", Cwd: c.opts.WorktreeDir, Reported: true, StatusState: "idle",
+			Tela: "model: gpt-6.3-astra",
+			Labels: map[string]string{
+				"orq.agente": "tg-148_executor", "orq.tentativa_id": "desp-1-r1-t1",
+				"orq.receptor_id": c.instID, "orq.core_id": "core-r4",
+			},
+		})
+		ad := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		_, err := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(ad), c.opts)
+		if output.AsError(err).Code != "harness_divergente" || c.sink.total() != 0 {
+			t.Fatalf("candidato sem orq.harness deveria falhar com harness_divergente e 0 consumos: err=%v consumos=%d", err, c.sink.total())
+		}
+	}
+
+	// 4. Candidato com keep=true -> recusa sem consumir.
+	{
+		c := novoCenarioR4Desktop(t, "tg-148_executor")
+		c.srv.AdicionarTerminal(hcfalso.Terminal{
+			Address: "t1", State: "live", Keep: true, Cwd: c.opts.WorktreeDir, Reported: true, StatusState: "idle",
+			Tela: "model: gpt-6.3-astra",
+			Labels: map[string]string{
+				"orq.agente": "tg-148_executor", "orq.harness": "codex",
+				"orq.tentativa_id": "desp-1-r1-t1", "orq.receptor_id": c.instID, "orq.core_id": "core-r4",
+			},
+		})
+		ad := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		_, err := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(ad), c.opts)
+		if output.AsError(err).Code != "destino_invalido" || c.sink.total() != 0 {
+			t.Fatalf("candidato com keep=true deveria falhar com destino_invalido e 0 consumos: err=%v consumos=%d", err, c.sink.total())
+		}
+	}
+
+	// 5. Retomada de 1 candidato único válido antes de persistir pane em novo processo (como na CLI):
+	// reconcilia, grava pane/sessão e consome exatamente 1 vez.
+	{
+		c := novoCenarioR4Desktop(t, "tg-148_executor")
+		c.srv.AdicionarTerminal(hcfalso.Terminal{
+			Address: "t1", State: "live", Keep: false, Cwd: c.opts.WorktreeDir, Reported: true, StatusState: "idle",
+			Tela: "model: gpt-6.3-astra",
+			Labels: map[string]string{
+				"orq.agente": "tg-148_executor", "orq.harness": "codex",
+				"orq.tentativa_id": "desp-1-r1-t1", "orq.receptor_id": c.instID, "orq.core_id": "core-r4",
+			},
+		})
+		ad := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		res, err := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(ad), c.opts)
+		if err != nil || !res.PromptEnviado || res.PaneID != "t1" || c.sink.total() != 1 {
+			t.Fatalf("retomada de candidato único válido falhou: res=%+v err=%v consumos=%d", res, err, c.sink.total())
+		}
 	}
 }

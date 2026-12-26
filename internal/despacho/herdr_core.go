@@ -77,6 +77,7 @@ func (e *ExecHerdrCore) Snapshot(ctx context.Context) (HerdrSnapshot, error) {
 			Kind:        strings.TrimSpace(t.Labels["orq.harness"]),
 			Status:      st,
 			SessionID:   t.Labels["orq.tentativa_id"],
+			Keep:        t.Keep,
 		})
 	}
 	return snap, nil
@@ -544,6 +545,34 @@ func ehAddressHC(s string) bool {
 	return true
 }
 
+// ValidarCandidatoRetomada valida, antes de qualquer persistência de pane/sessão na Central,
+// que o terminal candidato tem keep=false, tentativa exata, core_id coerente e receptor vivo
+// quando exigido (US #180 R2 / identidade_destino).
+func (e *ExecHerdrCore) ValidarCandidatoRetomada(ctx context.Context, addr, tentativaEsperada string) error {
+	if e.Core == nil {
+		return fmt.Errorf("%w: runtime herdr-core ausente", runtime.ErrPreEnvio)
+	}
+	t, err := e.Core.ObterTerminal(ctx, addr)
+	if err != nil {
+		return err
+	}
+	if t.Keep {
+		return fmt.Errorf("%w: terminal %s possui keep=true (inseguro para retomada)", runtime.ErrInstanciaDiverge, addr)
+	}
+	if tent := strings.TrimSpace(t.Labels["orq.tentativa_id"]); tentativaEsperada != "" && tent != tentativaEsperada {
+		return fmt.Errorf("%w: tentativa do terminal %s (%q) diverge da esperada (%q)", runtime.ErrInstanciaDiverge, addr, tent, tentativaEsperada)
+	}
+	if strings.TrimSpace(t.Labels["orq.harness"]) == "" {
+		return fmt.Errorf("%w: terminal %s sem label orq.harness", runtime.ErrInstanciaDiverge, addr)
+	}
+	if !e.tentarRecuperarVinculo(ctx, t) {
+		return fmt.Errorf("%w: receptor dedicado do terminal %s ausente, inativo ou divergente", runtime.ErrSemReceptor, addr)
+	}
+	cp := t
+	e.ultimoTerminal = &cp
+	return nil
+}
+
 func (e *ExecHerdrCore) resolverTerminal(ctx context.Context, agente string) (runtime.TerminalInfo, error) {
 	if ehAddressHC(agente) {
 		return e.Core.ObterTerminal(ctx, agente)
@@ -556,19 +585,36 @@ func (e *ExecHerdrCore) resolverTerminal(ctx context.Context, agente string) (ru
 	if e.LabelsBase != nil {
 		tentEsperada = strings.TrimSpace(e.LabelsBase["orq.tentativa_id"])
 	}
-	// Se houver tentativa esperada, prioriza correspondência exata de tentativa + agente.
+	casaAgente := func(t runtime.TerminalInfo) bool {
+		return t.Labels["orq.agente"] == agente || t.Labels["orq.tentativa_id"] == agente || t.Name == agente || t.Address == agente
+	}
+	// Se houver tentativa esperada, exige correspondência exclusiva com ela (nunca cai em homônimo de outra tentativa).
 	if tentEsperada != "" {
+		var cands []runtime.TerminalInfo
 		for _, t := range terms {
-			if strings.TrimSpace(t.Labels["orq.tentativa_id"]) == tentEsperada &&
-				(t.Labels["orq.agente"] == agente || t.Labels["orq.tentativa_id"] == agente || t.Name == agente || t.Address == agente) {
-				return t, nil
+			if strings.TrimSpace(t.Labels["orq.tentativa_id"]) == tentEsperada && casaAgente(t) {
+				cands = append(cands, t)
 			}
 		}
-	}
-	for _, t := range terms {
-		if t.Labels["orq.agente"] == agente || t.Labels["orq.tentativa_id"] == agente || t.Name == agente || t.Address == agente {
-			return t, nil
+		if len(cands) == 1 {
+			return cands[0], nil
 		}
+		if len(cands) > 1 {
+			return runtime.TerminalInfo{}, fmt.Errorf("%w: múltiplos terminais (%d) para agente %s na tentativa %s", runtime.ErrInstanciaDiverge, len(cands), agente, tentEsperada)
+		}
+		return runtime.TerminalInfo{}, fmt.Errorf("%w: agente %s na tentativa %s", runtime.ErrNaoEncontrado, agente, tentEsperada)
+	}
+	var cands []runtime.TerminalInfo
+	for _, t := range terms {
+		if casaAgente(t) {
+			cands = append(cands, t)
+		}
+	}
+	if len(cands) == 1 {
+		return cands[0], nil
+	}
+	if len(cands) > 1 {
+		return runtime.TerminalInfo{}, fmt.Errorf("%w: múltiplos terminais (%d) candidatos para agente %s", runtime.ErrInstanciaDiverge, len(cands), agente)
 	}
 	return runtime.TerminalInfo{}, fmt.Errorf("%w: agente %s", runtime.ErrNaoEncontrado, agente)
 }

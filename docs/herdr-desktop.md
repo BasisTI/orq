@@ -60,7 +60,7 @@ orq coord registrar <nome> --runtime herdr-core --receptor <id-exclusivo>
 ```
 
 3. Só depois crie a onda (`orq onda criar ...`): o `vinculo_instancia_id` fica imutável na onda.
-   - **Reconectar vs novo vínculo:** se o processo do receptor original cair, reconectar a instância original com o mesmo `--instancia` e `ORQ_STATE_DIR` permite retomar entregas daquele vínculo; registrar outro `--receptor` em `orq coord registrar` cria um novo vínculo válido apenas para **futuras ondas** e nunca desvia avisos de ondas já criadas. Nunca reutilize um `instancia_id` em outro processo para tentar recuperar aviso antigo.
+   - **Reconectar vs novo vínculo:** se o processo do receptor original cair, lançar outro processo filho com o mesmo `--instancia` **não comprova continuidade da instância original** e não deve ser usado para tentar recuperar aviso antigo; apenas manter/reconectar o processo original garante continuidade. Registrar outro `--receptor` em `orq coord registrar` cria um novo vínculo válido apenas para **futuras ondas** e nunca desvia avisos de ondas já criadas.
    - **Sem receptor ou socket inativo:** o daemon registra `falha_pre_envio` (`ErrSemReceptor`) com causa e orientação de recuperação (sem expor caminho de socket em disco), sem simular sucesso e sem degradar para `terminal.get`+`terminal.send`.
 
 ## Atualização e reversão
@@ -96,7 +96,7 @@ Antes de qualquer ensaio ou D8 assistida, confira a compatibilidade de versões 
 
 ## Roteiro da demonstração assistida (D8 — pré-merge)
 
-> **Fronteira entre ensaio isolado e D8 assistida:** os testes automatizados isolados com `hc 0.1.23` real (sessão `HC_SESSION` e XDG descartáveis, sem `herdr-app`) validam protocolo (`terminal.list`/`get`/`run` com `foreground` objeto sem vazar `argv`/`cwd`), despacho headless, repetição idempotente, aviso web via receptor e reinício do daemon com worker ativo, mas **não substituem** a demonstração assistida D8 no laptop (`supernova`) com `herdr-app`, que continua obrigatória para liberar a PR `#94` (`orq #159`).
+> **Fronteira entre ensaio isolado e D8 assistida:** os testes automatizados isolados com `hc 0.1.23` real (sessão `HC_SESSION` e XDG descartáveis, sem `herdr-app`) validam protocolo (`terminal.list`/`get`/`run` com `foreground` objeto sem vazar `argv`/`cwd`, notificações de `events.subscribe`), despacho headless, repetição idempotente, aviso web via receptor e reconciliação simulada de aviso incerto recriando o avisador (`pendencias.Servico`), mas **não provam o restart físico do processo `orq daemon`** nem **substituem** a demonstração assistida D8 no laptop (`supernova`) com `herdr-app` (fechar/reabrir janela com outra onda em foco), que continua obrigatória para liberar a PR `#94` (`orq #159`).
 
 Após revisão independente aprovada e CI verde, executar no laptop (`herdr-app` conectado ao `hc 0.1.23` da máquina headless):
 1. **Pré-voo e compatibilidade:** rodar `orq version`, `hc --version`, conferir versão do `herdr-app` e `orq doctor` (confirmando API/schema compatíveis, ausência de `servidor_desatualizado`, `core_id` efetivo e persistência após logout ativa);

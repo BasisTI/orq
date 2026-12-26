@@ -843,18 +843,54 @@ func (h *HerdrCore) AssinarEventos(ctx context.Context) (<-chan Evento, error) {
 			case <-conn.Fechado():
 				return
 			case n := <-conn.Notificacoes():
+				// Protocolo real do hc 0.1.23: heartbeat não é mudança de terminal e não aciona o daemon.
+				if n.Method == "heartbeat" || n.Method == "events.heartbeat" {
+					continue
+				}
 				var ev struct {
-					Seq      int64          `json:"seq"`
-					Missed   bool           `json:"missed"`
-					Kind     string         `json:"kind"`
-					Terminal *hcTerminalRaw `json:"terminal"`
+					Seq       int64           `json:"seq"`
+					Missed    bool            `json:"missed"`
+					Kind      string          `json:"kind"`
+					Type      string          `json:"type"`
+					Terminal  json.RawMessage `json:"terminal"`
+					Terminals []hcTerminalRaw `json:"terminals"`
+					Snapshot  *struct {
+						Seq       int64           `json:"seq"`
+						Terminals []hcTerminalRaw `json:"terminals"`
+					} `json:"snapshot"`
 				}
 				if err := json.Unmarshal(n.Params, &ev); err != nil {
 					continue
 				}
-				if ev.Missed || n.Method == "events.missed" || ev.Kind == "missed" {
-					// Em missed, no protocolo simples do hc 0.1.23 a conexão assinada só entrega
-					// notificações; reconcilia abrindo uma nova conexão e re-assinando events.subscribe (A6 / US #180).
+				if ev.Kind == "heartbeat" || ev.Type == "heartbeat" {
+					continue
+				}
+				if ev.Missed || n.Method == "missed" || n.Method == "events.missed" || ev.Kind == "missed" {
+					// Protocolo real hc 0.1.23: missed pode trazer snapshot inline (snapshot.terminals ou terminals);
+					// quando ausente, reconcilia abrindo uma nova conexão e re-assinando events.subscribe (A6 / US #180).
+					var termsInline []hcTerminalRaw
+					seqInline := ev.Seq
+					if ev.Snapshot != nil && len(ev.Snapshot.Terminals) > 0 {
+						termsInline = ev.Snapshot.Terminals
+						if ev.Snapshot.Seq > seqInline {
+							seqInline = ev.Snapshot.Seq
+						}
+					} else if len(ev.Terminals) > 0 {
+						termsInline = ev.Terminals
+					}
+					if len(termsInline) > 0 {
+						if seqInline > lastSeq {
+							lastSeq = seqInline
+						}
+						terms := make([]TerminalInfo, 0, len(termsInline))
+						for _, raw := range termsInline {
+							if !strings.Contains(raw.Address, "/") {
+								terms = append(terms, raw.paraInfo())
+							}
+						}
+						out <- Evento{Seq: lastSeq, Kind: "missed", Missed: true, Snapshot: terms}
+						continue
+					}
 					novaConn, errAbrir := h.abrir(ctx)
 					if errAbrir == nil {
 						var novo struct {
@@ -888,10 +924,28 @@ func (h *HerdrCore) AssinarEventos(ctx context.Context) (<-chan Evento, error) {
 				if ev.Seq > lastSeq {
 					lastSeq = ev.Seq
 				}
+				// Protocolo real hc 0.1.23 envia `method: "event"` com `terminal: "t1"` (string);
+				// preserva também compatibilidade com objeto hcTerminalRaw (hcfalso).
 				var ti *TerminalInfo
-				if ev.Terminal != nil && !strings.Contains(ev.Terminal.Address, "/") {
-					t := ev.Terminal.paraInfo()
-					ti = &t
+				rawTerm := strings.TrimSpace(string(ev.Terminal))
+				if len(rawTerm) > 0 && rawTerm != "null" {
+					switch rawTerm[0] {
+					case '"':
+						var addr string
+						if json.Unmarshal(ev.Terminal, &addr) == nil && addr != "" && !strings.Contains(addr, "/") {
+							ti = &TerminalInfo{Address: addr}
+						}
+					case '{':
+						var rawObj hcTerminalRaw
+						if json.Unmarshal(ev.Terminal, &rawObj) == nil && rawObj.Address != "" && !strings.Contains(rawObj.Address, "/") {
+							t := rawObj.paraInfo()
+							ti = &t
+						}
+					}
+				}
+				// Se o evento referenciava exclusivamente um terminal remoto (machine/t7), ignora.
+				if ti == nil && len(rawTerm) > 0 && rawTerm != "null" {
+					continue
 				}
 				out <- Evento{Seq: lastSeq, Kind: "terminal", Terminal: ti}
 			}

@@ -30,6 +30,8 @@ type Terminal struct {
 	ForegroundCwd  string            `json:"-"`
 	ForegroundPID  int64             `json:"-"`
 	ForegroundRaw  any               `json:"-"` // quando != nil, sobrescreve exatamente o valor de foreground no wire (ex.: testes de formato inválido)
+	ForegroundNull bool              `json:"-"` // quando true, emite `"foreground": null` literal
+	ForegroundOmit bool              `json:"-"` // quando true, omite completamente a chave `"foreground"`
 	Identity       string            `json:"identity,omitempty"`
 	Labels         map[string]string `json:"labels,omitempty"`
 	StatusState    string            `json:"-"` // vazio => status: null (OSC 7501 ausente)
@@ -51,33 +53,13 @@ func (t Terminal) wire() map[string]any {
 	if t.StatusState != "" {
 		st = map[string]any{"state": t.StatusState}
 	}
-	var fg any = t.Foreground
-	if t.ForegroundRaw != nil {
-		fg = t.ForegroundRaw
-	} else if t.ForegroundObj {
-		pid := t.ForegroundPID
-		if pid == 0 {
-			pid = t.PID
-		}
-		argv := t.ForegroundArgv
-		if argv == nil {
-			argv = []string{t.Foreground}
-		}
-		fg = map[string]any{
-			"name": t.Foreground,
-			"pid":  pid,
-			"argv": argv,
-			"cwd":  t.ForegroundCwd,
-		}
-	}
-	return map[string]any{
+	m := map[string]any{
 		"address":         t.Address,
 		"name":            t.Name,
 		"pid":             t.PID,
 		"created_ms":      t.CreatedMs,
 		"state":           t.State,
 		"reason":          t.Reason,
-		"foreground":      fg,
 		"identity":        t.Identity,
 		"labels":          t.Labels,
 		"status":          st,
@@ -89,6 +71,33 @@ func (t Terminal) wire() map[string]any {
 		"keep":            t.Keep,
 		"cwd":             t.Cwd,
 	}
+	if !t.ForegroundOmit {
+		if t.ForegroundNull {
+			m["foreground"] = nil
+		} else {
+			var fg any = t.Foreground
+			if t.ForegroundRaw != nil {
+				fg = t.ForegroundRaw
+			} else if t.ForegroundObj {
+				pid := t.ForegroundPID
+				if pid == 0 {
+					pid = t.PID
+				}
+				argv := t.ForegroundArgv
+				if argv == nil {
+					argv = []string{t.Foreground}
+				}
+				fg = map[string]any{
+					"name": t.Foreground,
+					"pid":  pid,
+					"argv": argv,
+					"cwd":  t.ForegroundCwd,
+				}
+			}
+			m["foreground"] = fg
+		}
+	}
+	return m
 }
 
 // Servidor simula um core do herdr-core (hc 0.1.23) com estado manipulável por testes.
