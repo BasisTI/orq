@@ -470,7 +470,7 @@
     }
     function agendarDiario() {
       clearTimeout(diario);
-      if (!principal.querySelector('.diario, .pager[aria-label="Páginas do diário"]')) return;
+      if (!principal.hasAttribute('data-recarregar')) return;
       diario = setTimeout(() => {
         if (!ativas.size && !aviso.querySelector('button, a') && !document.hidden) navegar(atual, null, 'fundo');
         agendarDiario();
@@ -502,11 +502,13 @@
       document.querySelector('.abas')?.remove();
       const nav = doc.querySelector('.abas');
       if (nav) aviso.before(nav);
+      const novo = doc.getElementById('principal');
       principal.dataset.recorte = c.recorte;
+      principal.toggleAttribute('data-recarregar', novo.hasAttribute('data-recarregar'));
       for (const seletor of ['.cab', '.rodape']) {
         document.querySelector(seletor).replaceWith(doc.querySelector(seletor));
       }
-      htmx.swap(principal, doc.getElementById('principal').innerHTML, { swapStyle: 'innerHTML', settleDelay: 0 });
+      htmx.swap(principal, novo.innerHTML, { swapStyle: 'innerHTML', settleDelay: 0 });
       abas();
       for (const chave of abertos) {
         const no = document.getElementById(chave);

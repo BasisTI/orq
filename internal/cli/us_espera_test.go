@@ -53,3 +53,27 @@ func TestUsEsperaRegistraTrocaELimpa(t *testing.T) {
 		t.Errorf("controle: exit %d %s", r.code, r.err)
 	}
 }
+
+func TestUsEsperaTecnica(t *testing.T) {
+	env := ambiente(t)
+	ok(t, env, "coord", "registrar", "a", "--projeto", "p")
+	ok(t, env, "onda", "criar", "o", "--nome", "teste", "--us", "1")
+	ok(t, env, "us", "espera", "1", "janela")
+	ok(t, env, "us", "espera", "1", "falha", "--tecnica", "--responsavel", "Ana", "--proxima-acao", "testar", "--condicao", "ambiente disponível")
+	ok(t, env, "us", "espera", "1", "--limpar")
+	if r := rodar(t, env, "us", "status", "1", "exec"); r.code != 4 {
+		t.Fatal(r)
+	}
+	out := ok(t, env, "us", "impedimento", "listar", "--onda", "1")
+	if !strings.Contains(out, "Ana") || strings.Contains(out, "janela") {
+		t.Fatal(out)
+	}
+	ok(t, env, "us", "impedimento", "atualizar", "1", "--id", "1", "--revisao", "1", "--motivo", "falha", "--responsavel", "Bia", "--proxima-acao", "testar", "--condicao", "ambiente disponível")
+	ok(t, env, "us", "impedimento", "resolver", "1", "--id", "1", "--revisao", "2", "--evidencia", "teste passou")
+	ok(t, env, "us", "status", "1", "exec")
+	ok(t, env, "us", "status", "1", "wait", "--tecnica", "--motivo", "novo", "--responsavel", "Ana", "--proxima-acao", "rever", "--condicao", "nova entrega")
+	out = ok(t, env, "--output", "text", "us", "impedimento", "listar", "--onda", "1")
+	if !strings.Contains(out, "nova entrega") || !strings.Contains(out, "encerrada") {
+		t.Fatal(out)
+	}
+}

@@ -120,7 +120,7 @@
 {{define "rail"}}<aside class="rail" aria-label="Apoio">
 {{template "fontes" .}}
 {{/* "Como ler" vem recolhida e só traz os selos da tela em que se está (.Legenda). O /vivo não a toca: aberta, continua aberta. */}}
-<details class="rail-bloco legenda-bloco">
+<details id="legenda-como-ler" class="rail-bloco legenda-bloco">
 <summary class="rail-t legenda-sum">{{template "chev"}}<h2>Como ler</h2></summary>
 <dl class="legenda">
 {{range .Legenda}}<div><dt>{{template "sel" .Selo}}</dt><dd>{{.Desc}}</dd></div>

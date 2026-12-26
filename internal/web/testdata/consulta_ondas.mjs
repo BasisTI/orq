@@ -20,10 +20,12 @@ try {
     const recorte = main.dataset.recorte;
     main.dataset.recorte = '';
     main.innerHTML = '<div><h1>Histórico de ondas</h1><form action="/ondas" method="get"><label>Projeto<input name="projeto"></label><button>Filtrar</button></form><a href="/onda/1?origem=ondas">Abrir onda</a></div>';
-    const a = document.createElement('a');
-    a.href = '/ondas';
-    a.textContent = 'Histórico de ondas';
-    document.querySelector('#principal').prepend(a);
+    if (!document.querySelector('a[href="/ondas"]')) {
+      const a = document.createElement('a');
+      a.href = '/ondas';
+      a.textContent = 'Histórico de ondas';
+      document.querySelector('#principal').prepend(a);
+    }
     return { html: '<!doctype html>' + modelo.outerHTML, recorte };
   });
   const urls = [];

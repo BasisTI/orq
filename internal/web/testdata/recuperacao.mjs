@@ -105,6 +105,58 @@ await caso('M2-automatico', '/onda/1', async (p, d) => {
   assert.equal(await estado(p).textContent(), '');
 });
 
+for (const caminho of ['/', '/pendencias']) {
+  await caso('Como ler ' + caminho, caminho, async (p, d) => {
+    const resumo = p.locator('.legenda-sum');
+    await resumo.click();
+    await resumo.focus();
+    await resumo.evaluate(el => {
+      window.anterior = el;
+      document.querySelector('#atualizar').click();
+    });
+    await p.waitForFunction(() => !anterior.isConnected);
+    d.aberta = await resumo.evaluate(el => el.parentElement.open);
+    d.foco = await resumo.evaluate(el => el === document.activeElement);
+    assert.ok(d.aberta && d.foco);
+  });
+}
+
+await caso('Recarregar', '/onda/1', async (p, d) => {
+  // A mesma estrutura de diário em duas páginas, com a renovação desligada na segunda.
+  const sem = '/onda/1?pagina=1';
+  d.pedidos = [];
+  await p.route('**/onda/1*', async r => {
+    const url = r.request().url();
+    d.pedidos.push(url.slice(base.length));
+    if (url !== base + sem) return r.continue();
+    const response = await r.fetch();
+    const body = (await response.text()).replace(' data-recarregar', '')
+      .replace('<noscript><meta http-equiv="refresh" content="30"></noscript>', '');
+    await r.fulfill({ response, body });
+  });
+  const trocar = async destino => {
+    await p.evaluate(href => {
+      window.anterior = document.querySelector('#principal h1');
+      const a = document.createElement('a');
+      a.href = href;
+      document.querySelector('#principal').append(a);
+      a.click();
+    }, destino);
+    await p.waitForFunction(() => !anterior.isConnected);
+    assert.equal(p.url(), base + destino);
+    await p.locator('.diario').waitFor();
+  };
+  await trocar(sem);
+  assert.equal(await p.locator('#principal[data-recarregar]').count(), 0);
+  await p.clock.fastForward(30500);
+  await trocar('/onda/1');
+  assert.deepEqual(d.pedidos, [sem, '/onda/1']);
+  await p.evaluate(() => { window.anterior = document.querySelector('#principal h1'); });
+  await p.clock.fastForward(30500);
+  await p.waitForFunction(() => !anterior.isConnected);
+  assert.deepEqual(d.pedidos, [sem, '/onda/1', '/onda/1']);
+});
+
 await caso('M3', '/pendencias', async (p, d) => {
   const medir = () => p.locator('#consulta').evaluate(el => {
     const s = getComputedStyle(el);

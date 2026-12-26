@@ -734,6 +734,13 @@ func (s *Store) PlanejarDespacho(ctx context.Context, coord *Coordenador, ref re
 			out.Bloqueios = append(out.Bloqueios, BloqueioFluxo{Codigo: cod, Causa: causa, Recovery: rec})
 		}
 
+		var veto bool
+		if err := tx.QueryRowContext(ctx, `SELECT `+vetoUS+` FROM us WHERE projeto=? AND ref=?`, alvo.Projeto, alvo.Ref).Scan(&veto); err != nil {
+			return err
+		}
+		if veto {
+			addBloq("impedimento_tecnico", "espera técnica ou classe bloqueada", "consulte orq us impedimento listar e resolva a origem antes de retomar")
+		}
 		if !podeOperar {
 			addBloq("sem_permissao_operar", "usuário atual não pode operar esta onda (somente leitura/comunicação)", "use uma credencial proprietária da onda")
 		}
@@ -904,6 +911,9 @@ func (s *Store) IniciarDespachoExecucao(ctx context.Context, coord *Coordenador,
 			return errEx
 		}
 
+		if err := validarSemEspera(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
+			return err
+		}
 		// 2. Revalida dependências, ordem estrita e PR aprovada no mesmo SHA.
 		var depPendente int
 		if err := tx.QueryRowContext(ctx, `
@@ -1757,6 +1767,9 @@ func (s *Store) ReivindicarEnvioDespacho(ctx context.Context, coord *Coordenador
 	err := s.escrever(ctx, func(tx *tx) error {
 		alvo, err := operarUS(ctx, tx, ref, coord)
 		if err != nil {
+			return err
+		}
+		if err := validarSemEspera(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
 			return err
 		}
 		if _, err := validarMaquinaDaOnda(ctx, tx, alvo.ondaID); err != nil {
@@ -2715,6 +2728,16 @@ func (s *Store) AtualizarTransicao(ctx context.Context, coord *Coordenador, ref 
 		}
 		agora := s.agora()
 		var concEm any
+		if novoEstado == TransicaoImpedida {
+			replay, err := s.esperaTransicaoTx(ctx, tx, alvo, tr, a)
+			if err != nil {
+				return err
+			}
+			if replay {
+				out = tr
+				return nil
+			}
+		}
 		if novoEstado == TransicaoConcluida || novoEstado == TransicaoAguardandoMergeHumano {
 			concEm = agora
 		}

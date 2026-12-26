@@ -921,3 +921,28 @@ func TestAcompanhamentoConsumidor_FalhaSaidaNaoConfirma(t *testing.T) {
 		t.Fatalf("cursor não deveria ter avançado após falha de saída: cursor=%d len=%d err=%v", r.CursorConfirmado, len(r.Eventos), err)
 	}
 }
+
+func TestEsperaTecnicaDaemonSemReserva(t *testing.T) {
+	st, coord, o := novaStoreComOnda(t)
+	ctx := context.Background()
+	agora := time.Date(2026, 12, 26, 3, 0, 0, 0, time.UTC)
+	st.Now = func() time.Time { return agora }
+	prazo := agora.Add(time.Minute)
+	_, err := st.RegistrarEsperaTecnica(ctx, &coord, refs.US{Projeto: "orq", Ref: 149}, central.PedidoEspera{
+		OndaID: o.ID, Ciclo: 1, Chave: "daemon", ConducaoTecnica: central.ConducaoTecnica{Responsavel: coord.Nome, Motivo: "ambiente", ProximaAcao: "repetir", ReavaliarEm: &prazo},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agora = prazo
+	for range 2 {
+		p := acompanhamento.Produtor{St: st}
+		if err := p.Ciclo(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resp, err := st.ConsultarAcompanhamento(ctx, &coord, central.PedidoConsultaAcompanhamento{OndaID: o.ID, SomenteLeituraPura: true})
+	if err != nil || len(resp.Eventos) != 1 || resp.Eventos[0].Tipo != "espera_tecnica_vencida" {
+		t.Fatal(resp.Eventos, err)
+	}
+}
