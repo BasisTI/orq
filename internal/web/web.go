@@ -97,6 +97,7 @@ func (s *Servidor) Handler() http.Handler {
 	mux.HandleFunc("GET /projeto/{slug}", s.projeto)
 	mux.HandleFunc("GET /vivo", s.vivo)
 	mux.HandleFunc("GET /avisos", s.avisos)
+	mux.HandleFunc("GET /ondas", s.ondas)
 	mux.HandleFunc("GET /onda/{id}", s.onda)
 	mux.HandleFunc("POST /onda/{id}/mensagens", s.enviarMensagem)
 	mux.HandleFunc("GET /saude", s.saude)

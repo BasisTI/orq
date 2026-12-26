@@ -158,6 +158,23 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 	if alvo.donoID == idDe(r) {
 		alvo.Dono = ""
 	}
+	hist, err := s.fonte().HistoricoDaOnda(ctx, id)
+	if err != nil {
+		s.falha(w, r, err, "/")
+		return
+	}
+	cab, snap, _ := s.comAbasSnap(r, base{Titulo: "Onda " + strconv.FormatInt(id, 10), Usuario: usuarioDe(r), Recarregar: !alvo.Encerrada, Larga: true}, "")
+	acompanhamentoUS := acompanhamento(*o, hist, tonsDe(snap), s.agora())
+	alvo.Feitas = acompanhamentoUS.Feitas
+	voltar := ""
+	params := r.URL.Query()
+	filtro := filtroHistorico(params)
+	q := queryHistorico(central.FiltroHistorico{})
+	if params.Get("origem") == "ondas" && validarHistorico(filtro) == "" {
+		q = queryHistorico(filtro)
+		voltar = urlHistorico(filtro)
+		q.Set("origem", "ondas")
+	}
 	pagina, _ := strconv.Atoi(r.FormValue("pagina"))
 	pagina = max(pagina, 1)
 	f := central.FiltroDiario{OndaID: id}
@@ -189,18 +206,22 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 	base0 := "/onda/" + strconv.FormatInt(id, 10)
 	d := struct {
 		base
-		Onda              ondaVista
-		Coordenador       string
-		Eventos           []eventoVista
-		Total             int
-		Pagina, Paginas   int
-		Anterior, Proxima string
-	}{s.comAbas(r, base{Titulo: "Onda " + strconv.FormatInt(id, 10), Usuario: usuarioDe(r), Recarregar: true, Larga: true}, ""), alvo, o.Coordenador, evs, total, pagina, paginas, "", ""}
+		Onda                      ondaVista
+		Coordenador               string
+		Eventos                   []eventoVista
+		Total                     int
+		Pagina, Paginas           int
+		Anterior, Proxima, Voltar string
+		US                        []USVista
+		Historico                 central.HistoricoUS
+	}{cab, alvo, o.Coordenador, evs, total, pagina, paginas, "", "", voltar, acompanhamentoUS.US, hist}
 	if pagina > 1 {
-		d.Anterior = base0 + "?pagina=" + strconv.Itoa(pagina-1)
+		q.Set("pagina", strconv.Itoa(pagina-1))
+		d.Anterior = base0 + "?" + q.Encode()
 	}
 	if pagina < paginas {
-		d.Proxima = base0 + "?pagina=" + strconv.Itoa(pagina+1)
+		q.Set("pagina", strconv.Itoa(pagina+1))
+		d.Proxima = base0 + "?" + q.Encode()
 	}
 	s.pagina(w, http.StatusOK, "onda", d)
 }

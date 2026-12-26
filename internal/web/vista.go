@@ -180,6 +180,8 @@ func vistaSpec(sp *central.SpecUS, agora time.Time, href string) SpecVista {
 
 // USVista é uma linha de US.
 type USVista struct {
+	Historica          bool
+	Tempos             []tempoVista
 	ID, Anchor, Titulo string
 	Status             Selo
 	Agente             AgenteVista
