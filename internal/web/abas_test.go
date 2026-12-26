@@ -69,6 +69,8 @@ func TestAbasComOitoProjetosMantemPendenciasEVivoOOB(t *testing.T) {
 		t.Fatalf("GET / = %d", code)
 	}
 	contem(t, html,
+		`<a id="atualizar" class="btn btn-sm" href="">Atualizar página</a>`,
+		`id="consulta" class="consulta"><span role="status" aria-live="polite" aria-atomic="true"></span>`,
 		`<a href="/" aria-current="page">Todos<span class="abas-n" id="aba-n-todos">8</span></a>`,
 		`<li class="abas-fim"><a href="/pendencias">Pendências<span class="abas-n abas-n-aviso" id="aba-n-pendencias">1</span></a></li>`,
 	)

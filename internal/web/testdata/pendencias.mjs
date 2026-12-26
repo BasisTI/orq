@@ -107,7 +107,8 @@ if (!celular) await cenario('A', async () => {
   for (const [alvo, esperado] of [['/pendencias?projeto=nuvem', 'nuvem'], ['/pendencias', '']]) {
     await pagina.goBack();
     await ate(pagina, (u) => location.pathname + location.search === u, alvo, `Voltar → ${alvo}`);
-    await pagina.waitForTimeout(250);
+    await ate(pagina, v => document.querySelector('#f-projeto')?.value === v &&
+      document.querySelector('#f-coord')?.value === '', esperado, 'Restaurar filtros ao voltar');
     const f = await foto(pagina);
     if (!f.cab || !f.abas || !f.conteudo || !f.rodape) falha(`A: Voltar para ${alvo} não mantém a página inteira: ${JSON.stringify({ cab: f.cab, abas: f.abas, conteudo: f.conteudo, rodape: f.rodape })}`);
     if (f.selProjeto !== esperado || f.selCoord !== '') falha(`A: Voltar para ${alvo}: selects ${f.selProjeto}/${f.selCoord}`);
@@ -115,7 +116,7 @@ if (!celular) await cenario('A', async () => {
   }
   await pagina.goForward();
   await ate(pagina, () => location.search === '?projeto=nuvem', null, 'Avançar');
-  await pagina.waitForTimeout(250);
+  await ate(pagina, () => document.querySelector('#f-projeto')?.value === 'nuvem', null, 'Restaurar filtros ao avançar');
   const fa = await foto(pagina);
   if (!fa.cab || !fa.conteudo || fa.selProjeto !== 'nuvem') falha(`A: Avançar: ${JSON.stringify(fa)}`);
 

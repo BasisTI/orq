@@ -179,6 +179,7 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 	for i := len(es) - 1; i >= 0; i-- {
 		e := es[i]
 		ev := vistaEvento(e.Tipo, e.Detalhe)
+		ev.ID = e.ID
 		ev.Quando = s.quando(e.TS)
 		if e.US != nil {
 			ev.US = *e.US

@@ -16,6 +16,7 @@ import (
 // resumo e no bruto, sai do mesmo mapa já filtrado por camposDoDiario e mascarado: nem pane nem
 // workspace do Herdr chegam aqui.
 type eventoVista struct {
+	ID               int64
 	Quando, Tipo, US string
 	// Titulo é o que aconteceu ("Status da US"); num tipo que esta versão não conhece, é o tipo.
 	Titulo string
