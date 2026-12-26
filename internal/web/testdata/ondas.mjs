@@ -18,12 +18,6 @@ for (const viewport of [{width:1440,height:900},{width:390,height:844}]) {
     if (capturas) await p.screenshot({path:join(capturas,nome+'-'+viewport.width+'.png'),fullPage:true});
   };
   await p.goto(process.argv[2]);
-  // #157: após integração, verificar aqui o indicador comum durante a
-  // espera do GET e sua remoção após sucesso, erro e volta pelo navegador.
-  await p.route('**/onda*', async route => {
-    await new Promise(resolve => setTimeout(resolve,200));
-    await route.continue();
-  });
   await p.locator('a[href="/ondas"]').click();
   await p.getByLabel('Projeto',{exact:true}).fill('projeto');
   await p.keyboard.press('Enter');
@@ -34,7 +28,9 @@ for (const viewport of [{width:1440,height:900},{width:390,height:844}]) {
     await p.locator('.us-sum').first().click();
     await p.getByText('Total decorrido',{exact:true}).waitFor();
     const ativa = nome === 'beta';
-    if (await p.locator('meta[http-equiv="refresh"]').count() !== Number(ativa))
+    const pagina = await p.request.get(p.url());
+    const conteudo = await pagina.text();
+    if (conteudo.includes('<noscript><meta http-equiv="refresh" content="30"></noscript>') !== ativa)
       problemas.push('Refresh incorreto em '+nome);
     if (ativa && !(await p.locator('.tempos-us').innerText()).includes('em andamento'))
       problemas.push('US movida sem permanência em andamento');
@@ -49,10 +45,13 @@ for (const viewport of [{width:1440,height:900},{width:390,height:844}]) {
     await p.locator('.calculo-tempos:not([open])').waitFor();
     await verificar(nome);
     await p.getByRole('link',{name:'Histórico de ondas'}).click();
+    await p.locator('form[action="/ondas"]').waitFor();
     if (await p.locator('input[name=projeto]').inputValue()!=='projeto') problemas.push('Filtro perdido');
   }
   await p.getByText('Limpar',{exact:true}).click();
+  await p.waitForURL(process.argv[2]+'/ondas');
   await p.goBack();
+  await p.waitForFunction(()=>document.querySelector('input[name=projeto]')?.value==='projeto');
   if (await p.locator('input[name=projeto]').inputValue()!=='projeto') problemas.push('Voltar perdeu o filtro');
   resumo.push({aqui:p.url()});
   await p.close();

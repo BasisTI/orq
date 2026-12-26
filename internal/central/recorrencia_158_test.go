@@ -207,7 +207,7 @@ func TestC1C6Lotes146E147TecnicosSemPerguntaHumana(t *testing.T) {
 // R3 redesenho -> mesma rodada/replay não avança -> R4 análise pendente (guardas de retomada bloqueiam) ->
 // intervenção única com família distinta -> mesma R4 não gera impedimento -> R5 impedimento estável.
 func TestC2C6PersistenciaEscaladaImpedimentoEGuardasRetomada(t *testing.T) {
-	s, ctx, coord, _, us := prepararAmbienteRetomada(t, 158)
+	s, ctx, coord, onda, us := prepararAmbienteRetomada(t, 158)
 	pr := "https://github.com/BasisTI/orq/pull/99"
 
 	// R1..R3 técnica -> redesenho_tecnico.
@@ -312,6 +312,15 @@ func TestC2C6PersistenciaEscaladaImpedimentoEGuardasRetomada(t *testing.T) {
 		t.Fatalf("impedimento deve registrar motivo, responsável e próxima ação: %+v", r5.Avaliacao.DecisaoUnica)
 	}
 
+	es, err := s.ConsultarEsperasTecnicas(ctx, onda.ID, &us)
+	if err != nil || len(es) != 1 || es[0].Responsavel != coord.Nome || es[0].Condicao == "" {
+		t.Fatal(es, err)
+	}
+	resolvida, err := s.ResolverEsperaTecnica(ctx, &coord, us, PedidoEspera{OndaID: onda.ID, Ciclo: 1, ID: es[0].ID, Revisao: 1, Chave: "resolucao", Evidencia: "análise concluída"})
+	if err != nil || !resolvida.VetoClasse {
+		t.Fatal(resolvida, err)
+	}
+	verificarVetoTecnico(t, s, ctx, coord, onda, us)
 	// Guarda de retomada bloqueia com impedimento_tecnico_recorrencia.
 	retImp, err := s.SolicitarRetomada(ctx, &coord, us, PedidoRetomada{
 		Chave: "ret-c2-r5", Rodada: 5, Motivo: "ocioso", PaneID: strPtr("wA:p9"),

@@ -782,6 +782,12 @@ details[open] > summary .chev { rotate: 90deg; }
   .btn-sm, .input-sm, .pend-onda, .spec-abas a, .spec-mr, .voltar a, .situacao-lista a, .onda-meta a, .mr-link, .pend-id, .d-bruto > summary, .d-link { min-height: 2.75rem; }
 }
 
+/* A faixa ocupa uma linha própria no fluxo. Mesmo vazio, o status
+   permanece disponível para anunciar a conclusão ou a interrupção. */
+#atualizar { margin-bottom: .6rem; }
+.consulta { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .75rem; padding: .5rem .8rem; background: #E0EEF6; color: #0A4A6C; border-radius: var(--radius-field); font-weight: 600; overflow-wrap: anywhere; }
+.consulta button, .consulta a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; color: inherit; cursor: pointer; text-decoration: underline; padding: .4rem; }
+.consulta:has(> span:empty), .consulta.concluida { position: absolute; width: 1px; height: 1px; padding: 0; clip-path: inset(50%); overflow: hidden; }
 .filtros-ondas, .lista-ondas a, .tempos-us {
   display: flex;
   flex-wrap: wrap;

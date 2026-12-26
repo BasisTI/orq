@@ -594,6 +594,16 @@ func (c *Cliente) ConsultarTransicaoExecucao(ctx context.Context, coord *central
 	return um[[]central.TransicaoExecucao](ctx, c, "ConsultarTransicaoExecucao", coord, f)
 }
 
+func (c *Cliente) AvaliarVigilancia(ctx context.Context, ondaID int64) error {
+	return c.nenhum(ctx, "AvaliarVigilancia", ondaID)
+}
+func (c *Cliente) ConsultarVigilancia(ctx context.Context, ondaID int64, us *refs.US) ([]central.DiagnosticoVigilancia, error) {
+	return um[[]central.DiagnosticoVigilancia](ctx, c, "ConsultarVigilancia", ondaID, us)
+}
+func (c *Cliente) RegistrarEntregaVencida(ctx context.Context, obs central.ObservacaoLocalAcompanhamento) error {
+	return c.nenhum(ctx, "RegistrarEntregaVencida", obs)
+}
+
 func (c *Cliente) RegistrarObservacaoAcompanhamento(ctx context.Context, obs central.ObservacaoLocalAcompanhamento) (central.EventoAcompanhamento, bool, error) {
 	return dois[central.EventoAcompanhamento, bool](ctx, c, "RegistrarObservacaoAcompanhamento", obs)
 }
@@ -624,4 +634,39 @@ func (c *Cliente) RegistrarMetricaAcompanhamento(ctx context.Context, m central.
 
 func (c *Cliente) ConsultarMetricasAcompanhamento(ctx context.Context, f central.FiltroMetricasAcompanhamento) (central.ResumoMetricasAcompanhamento, error) {
 	return um[central.ResumoMetricasAcompanhamento](ctx, c, "ConsultarMetricasAcompanhamento", f)
+}
+
+func (c *Cliente) RegistrarEsperaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoEspera) (central.EsperaTecnica, error) {
+	return um[central.EsperaTecnica](ctx, c, "RegistrarEsperaTecnica", coord, ref, p)
+}
+
+func (c *Cliente) AtualizarEsperaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoEspera) (central.EsperaTecnica, error) {
+	return um[central.EsperaTecnica](ctx, c, "AtualizarEsperaTecnica", coord, ref, p)
+}
+
+func (c *Cliente) ResolverEsperaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoEspera) (central.EsperaTecnica, error) {
+	return um[central.EsperaTecnica](ctx, c, "ResolverEsperaTecnica", coord, ref, p)
+}
+
+func (c *Cliente) ConsultarEsperasTecnicas(ctx context.Context, onda int64, ref *refs.US) ([]central.EsperaTecnica, error) {
+	return um[[]central.EsperaTecnica](ctx, c, "ConsultarEsperasTecnicas", onda, ref)
+}
+
+func (c *Cliente) VerificarEsperasTecnicas(ctx context.Context, onda int64) ([]central.EventoAcompanhamento, error) {
+	return um[[]central.EventoAcompanhamento](ctx, c, "VerificarEsperasTecnicas", onda)
+}
+
+func (c *Cliente) AtualizarStatusComEsperaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, m central.MudancaStatus, p central.PedidoEspera) (central.US, bool, error) {
+	return dois[central.US, bool](ctx, c, "AtualizarStatusComEsperaTecnica", coord, ref, m, p)
+}
+
+func (c *Cliente) RegistrarEscaladaComReavaliacao(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.EscaladaTecnica, condicao string, prazo *time.Time) ([]central.RevisaoClasseDecisao, error) {
+	return um[[]central.RevisaoClasseDecisao](ctx, c, "RegistrarEscaladaComReavaliacao", coord, ref, p, condicao, prazo)
+}
+
+func (c *Cliente) ListarOndasAcompanhamento(ctx context.Context, p central.DescobertaOndas) (central.ConjuntoOndas, error) {
+	return um[central.ConjuntoOndas](ctx, c, "ListarOndasAcompanhamento", p)
+}
+func (c *Cliente) ReconciliarEntregasOnda(ctx context.Context, p central.PedidoEntregas) (central.QuadroEntregas, error) {
+	return um[central.QuadroEntregas](ctx, c, "ReconciliarEntregasOnda", p)
 }
