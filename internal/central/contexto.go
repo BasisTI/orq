@@ -247,6 +247,7 @@ type ListaTextoLimitada struct {
 
 // USContexto é a visão compacta (e extensível via --detalhe) de uma US na onda.
 type USContexto struct {
+	Classificacao   CampoClassificacao `json:"classificacao,omitzero"`
 	EsperasTecnicas []EsperaTecnica    `json:"esperas_tecnicas,omitempty"`
 	Chave           string             `json:"chave"`
 	ID              string             `json:"id"`
@@ -677,6 +678,19 @@ func (s *Store) ConsultarContexto(ctx context.Context, coord *Coordenador, f Fil
 			}
 		}
 
+		if s.incluiClassificacao(ctx) {
+			hist, err := lerClassificacoes(ctx, tx, " AND o.id=? AND c.ciclo=u.ciclo AND c.dono_id=COALESCE(o.dono_id,'')", o.ID)
+			if err != nil {
+				return err
+			}
+			porUS := map[string]*Classificacao{}
+			for k, c := range hist {
+				porUS[refs.US{Projeto: k.projeto, Ref: k.ref}.Chave()] = c
+			}
+			for i := range usVisiveis {
+				usVisiveis[i].Classificacao = CampoClassificacao{true, porUS[usVisiveis[i].Chave]}
+			}
+		}
 		// Limitar lacunas.
 		if lacunas == nil {
 			lacunas = []LacunaContexto{}

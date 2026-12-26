@@ -23,6 +23,11 @@ Consequência prática: a partir da v14, atualizar o `orq servidor` não interro
 | 2E (US #144) | 10 | 24 | 17 / 19 | Métricas integradas (`espera_ci_s` por ciclo de origem, P50/P90 de ciclos completos, lacunas) e controle de despacho |
 | 2F (US #145) | 13 | 27 | 17 / 19 | Retomada idempotente, classes de causa por PR/achado e métricas de recorrência (v11/v12 intermediárias no PR #78) |
 | Janela móvel (US #151) | 14 (aceita `10..14`) | 28 | 17 / 19 | Janela móvel de compatibilidade de API, avisos antecipados e diagnóstico isolado por componente (`daemon`/`cli`) |
+| Classificação (US #170) | 23 (aceita `18..23`) | 35 | 17 / 34 | Registro opcional por dono, US e ciclo. A v19 permanece aceita. |
+
+Antes de integrar PRs paralelas que alterem API ou migrations, confira a ordem em main. Atribua o próximo número livre à migration ainda inédita, preserve os pisos publicados e recalcule a janela preservando os clientes ativos e pelo menos duas versões publicadas anteriores. Confira também `central.APIClassificacao`, a matriz de métodos e os testes de aviso. Na v23, os avisos de encerramento para v18 a v22 apontam respectivamente para v24 a v28.
+
+Clientes v18 a v22 recebem contexto e métricas no formato anterior. O RPC `RegistrarClassificacao` exige v23. Um servidor com schema 34 pode voltar a escrever sem apagar classificações. Os schemas 32 e 33 continuam limitados à leitura pela migration 0034. Para esse rollback use clientes da janela do servidor anterior.
 
 ## Sequência de atualização coordenada
 

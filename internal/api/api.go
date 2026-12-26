@@ -22,7 +22,8 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // v19 inclui acompanhamento por eventos (#149) e v20 inclui vigilância (#167).
 // A v21 descobre ondas e reconcilia entregas (#168).
 // A v22 inclui a condução de esperas técnicas (#169).
-const Versao = 22
+// A v23 inclui a classificação do pré-voo por US, ciclo e dono (#170).
+const Versao = 23
 
 // Rotas e cabeçalho da API.
 const (
@@ -68,6 +69,7 @@ type Central interface {
 	EncerrarOndaSePronta(ctx context.Context, coord string, id int64) (bool, error)
 	ConferirOperacao(ctx context.Context, ondaID int64) error
 	ProximaUS(ctx context.Context, id int64) (central.Proxima, error)
+	RegistrarClassificacao(ctx context.Context, coord *central.Coordenador, u refs.US, p central.PedidoClassificacao) (central.ClassificacaoCiclo, error)
 	ConsultarContexto(ctx context.Context, coord *central.Coordenador, f central.FiltroContexto) (central.ContextoOnda, error)
 	PanesEsperados(ctx context.Context) ([]central.PaneEsperado, error)
 	PaneEsperadoDe(ctx context.Context, coord string) (*central.PaneEsperado, error)
@@ -237,6 +239,7 @@ var metodos = map[string]bool{
 	"RegistrarCoord": true, "ResolverCoord": false, "ListarCoords": false,
 	"CriarOnda": true, "AdicionarUS": true, "VerOnda": false, "OndaAberta": false, "ListarOndas": false,
 	"EncerrarOnda": true, "EncerrarOndaSePronta": true, "ProximaUS": false, "ConsultarContexto": false, "PanesEsperados": false, "PaneEsperadoDe": false,
+	"RegistrarClassificacao":          true,
 	"RegistrarEsperaTecnica":          true,
 	"AtualizarEsperaTecnica":          true,
 	"ResolverEsperaTecnica":           true,

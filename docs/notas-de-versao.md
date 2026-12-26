@@ -32,11 +32,14 @@ O `orq` separa três versões independentes:
 | **v19** (schema 32, #149) | `v17–v19` | v17, v18, v19 | v20 encerra v17 | v16 e v20 |
 | **v20** (schema 33, #167) | `v18–v20` | v18, v19, v20 | v18 mantida na v21 | v17 e v21 |
 | **v21** (schema 33, #168) | `v18–v21` | v18, v19, v20, v21 | v18 mantida na v22 | v17 e v22 |
-| **v22** (schema 34, #169) | `v18–v22` | v18, v19, v20, v21, v22 | v23 encerra v18, v24 encerra v19, v25 encerra v20 e v26 encerra v21 | v17 e v23 |
+| **v22** (schema 34, #169) | `v18–v22` | v18, v19, v20, v21, v22 | v18 mantida na v23 | v17 e v23 |
+| **v23** (schema 35, #170) | `v18–v23` | v18, v19, v20, v21, v22, v23 | v24 encerra v18, v25 encerra v19, v26 encerra v20, v27 encerra v21 e v28 encerra v22 | v17 e v24 |
 
 A v20 introduziu a vigilância passiva da #167. Seus três RPCs continuam disponíveis desde a v20. A v21 adiciona as leituras `ListarOndasAcompanhamento` e `ReconciliarEntregasOnda`. A rota de eventos continua disponível desde a v19. A #168 preserva o schema 33 e os pisos de leitura 17 e escrita 32.
 
 A #169 exige leitor 17 e escritor 34. Atualize o servidor antes do daemon e da CLI. Um servidor anterior não pode retomar escritas sobre o banco migrado. Os RPCs de espera técnica exigem v22. O RPC anterior de escalada preserva análise e troca de executor e recusa modo impedido com `operacao_incompativel_versao` para evitar criar uma espera sem condição ou prazo. As cinco causas existentes de transição impedida continuam disponíveis.
+
+A #170 acrescenta a [classificação do pré-voo](contexto-e-preflight.md) na migration `0035_classificacao_us.sql`. O registro exige API v23. As APIs v18–v22 continuam recebendo contexto e métricas sem os campos novos. O servidor com schema 34 lê e escreve sobre o schema 35 e preserva o histórico. O piso de escrita da #169 continua valendo.
 
 Antes de integrar PRs paralelas que usem os mesmos números, conferir a ordem na main, renumerar somente migrations inéditas, recompor a restrição dos tipos de evento e rever pisos, verificações de schema, janela publicada, versão de introdução de cada método e binários históricos do CI.
 

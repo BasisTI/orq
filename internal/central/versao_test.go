@@ -11,6 +11,7 @@ import (
 
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/pgteste"
+	"github.com/BasisTI/orq/internal/refs"
 )
 
 // numFuturo é o número da migration que o orq "do futuro" tem a mais.
@@ -318,5 +319,59 @@ func TestConexaoAbertaAntesDaMigrationRespeitaOLeitorMinimo(t *testing.T) {
 	}
 	if e := output.AsError(antigo.GravarCache(ctx, FonteHerdr, "", nil, nil)); !strings.Contains(e.Recovery, "orq upgrade") {
 		t.Fatalf("recovery = %q", e.Recovery)
+	}
+}
+
+func TestClassificacaoRollbackSchema34(t *testing.T) {
+	ctx := context.Background()
+	url := pgteste.Novo(t)
+	anterior := migracoesAte(t, 34)
+	abrir := func(opts Opcoes) *Store {
+		s, err := OpenCom(ctx, url, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return s
+	}
+	antigo := abrir(Opcoes{Migracoes: anterior})
+	co := coord(t, antigo, "a", "w1:p1", "orq")
+	u := us(t, "orq/170")
+	o := onda(t, antigo, co, NovaOnda{Titulo: "antes", US: []refs.US{u}})
+	if c, err := antigo.ConsultarContexto(ctx, nil, FiltroContexto{US: &u}); err != nil || len(c.US) != 1 || c.US[0].Classificacao.Presente {
+		t.Fatalf("contexto schema 34: %+v %v", c.US, err)
+	}
+	if m, err := antigo.ConsultarMetricas(ctx, nil, FiltroMetricas{US: &u}); err != nil || m.Classificacoes != nil {
+		t.Fatalf("métricas schema 34: %+v %v", m.Classificacoes, err)
+	}
+	atual := abrir(Opcoes{})
+	if v, err := atual.Versoes(ctx); err != nil || v.Banco != 35 || v.EscritorMinimo != 34 || v.LeitorMinimo != 17 {
+		t.Fatal(v, err)
+	}
+	for _, schema := range []int{32, 33} {
+		legado := abrir(Opcoes{Migracoes: migracoesAte(t, schema)})
+		if _, err := legado.VerOnda(ctx, o.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := legado.ConferirEscrita(ctx); codigo(err) != "banco_somente_leitura" {
+			t.Fatalf("schema %d: %v", schema, err)
+		}
+	}
+	if _, err := atual.RegistrarClassificacao(ctx, nil, u, pedidoClasse(o.ID)); err != nil {
+		t.Fatal(err)
+	}
+	volta := abrir(Opcoes{Migracoes: anterior})
+	for _, st := range []string{"done", "wait"} {
+		if _, _, err := volta.AtualizarStatus(ctx, nil, u, MudancaStatus{Status: st, Forcar: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := volta.EncerrarOnda(ctx, "", o.ID); err != nil {
+		t.Fatal(err)
+	}
+	onda(t, volta, co, NovaOnda{Titulo: "depois", US: []refs.US{u}})
+	m, err := abrir(Opcoes{}).ConsultarMetricas(ctx, nil, FiltroMetricas{US: &u})
+	if err != nil || len(m.Classificacoes) != 2 || m.Classificacoes[0].Classificacao.OndaID != o.ID || m.Classificacoes[1].Classificacao != nil {
+		t.Fatalf("%+v %v", m, err)
 	}
 }

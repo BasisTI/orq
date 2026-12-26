@@ -586,7 +586,7 @@ func (a *App) usCmd() *cobra.Command {
 	espera.Flags().BoolVar(&limpar, "limpar", false, "remove o motivo da espera")
 	fStatus.ligar(status, "status")
 	fEspera.ligar(espera, "espera")
-	cmd.AddCommand(a.impedimentoCmd(), espera, a.usContextoCmd(), a.usAcompanharCmd(), a.usRevisaoCmd(), a.usEventoCmd(), a.usRetomadaCmd(), a.usAchadoCmd(), a.usPRAprovarCmd(), a.usClasseDecisaoCmd(), a.usClasseRedesenhoCmd(), a.usClasseEscalarCmd(), a.usClasseAuditarLegadaCmd(), a.usClasseReconciliarCmd(), a.usRecorrenciaCmd())
+	cmd.AddCommand(a.usClassificarCmd(), a.impedimentoCmd(), espera, a.usContextoCmd(), a.usAcompanharCmd(), a.usRevisaoCmd(), a.usEventoCmd(), a.usRetomadaCmd(), a.usAchadoCmd(), a.usPRAprovarCmd(), a.usClasseDecisaoCmd(), a.usClasseRedesenhoCmd(), a.usClasseEscalarCmd(), a.usClasseAuditarLegadaCmd(), a.usClasseReconciliarCmd(), a.usRecorrenciaCmd())
 	return cmd
 }
 
