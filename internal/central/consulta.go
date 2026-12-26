@@ -5,7 +5,19 @@ import (
 	"database/sql"
 	"strconv"
 	"strings"
+	"time"
 )
+
+type chaveObsSQL struct{}
+
+// ComObservadorSQL anota no contexto um observador chamado a cada consulta SQL executada pelo
+// pacote central. Serve à medição em testes e benchmarks; sem observador no contexto não há custo.
+func ComObservadorSQL(ctx context.Context, fn func(query string, duracao time.Duration)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, chaveObsSQL{}, fn)
+}
 
 // executor é o que *sql.DB e *sql.Tx têm em comum.
 type executor interface {
@@ -19,14 +31,32 @@ type executor interface {
 type conexao struct{ e executor }
 
 func (c conexao) QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
+	if fn, ok := ctx.Value(chaveObsSQL{}).(func(string, time.Duration)); ok && fn != nil {
+		inicio := time.Now()
+		rows, err := c.e.QueryContext(ctx, posicional(q), args...)
+		fn(q, time.Since(inicio))
+		return rows, err
+	}
 	return c.e.QueryContext(ctx, posicional(q), args...)
 }
 
 func (c conexao) QueryRowContext(ctx context.Context, q string, args ...any) *sql.Row {
+	if fn, ok := ctx.Value(chaveObsSQL{}).(func(string, time.Duration)); ok && fn != nil {
+		inicio := time.Now()
+		row := c.e.QueryRowContext(ctx, posicional(q), args...)
+		fn(q, time.Since(inicio))
+		return row
+	}
 	return c.e.QueryRowContext(ctx, posicional(q), args...)
 }
 
 func (c conexao) ExecContext(ctx context.Context, q string, args ...any) (sql.Result, error) {
+	if fn, ok := ctx.Value(chaveObsSQL{}).(func(string, time.Duration)); ok && fn != nil {
+		inicio := time.Now()
+		res, err := c.e.ExecContext(ctx, posicional(q), args...)
+		fn(q, time.Since(inicio))
+		return res, err
+	}
 	return c.e.ExecContext(ctx, posicional(q), args...)
 }
 

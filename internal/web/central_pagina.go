@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/refs"
 )
 
@@ -52,7 +53,17 @@ func (s *Servidor) projeto(w http.ResponseWriter, r *http.Request) {
 
 func (s *Servidor) mostrarCentral(w http.ResponseWriter, r *http.Request, slug string) {
 	// O snapshot é lido uma vez e serve a página inteira (spec §2.1).
-	sw, err := s.fonte().SnapshotWeb(r.Context(), false)
+	// A aba Todos usa SnapshotCentralWeb (consultas em lote, US #174); rotas de projeto por slug
+	// seguem no caminho geral até o escopo da #175.
+	var (
+		sw  central.SnapshotWeb
+		err error
+	)
+	if slug == "" {
+		sw, err = s.fonte().SnapshotCentralWeb(r.Context())
+	} else {
+		sw, err = s.fonte().SnapshotWeb(r.Context(), false)
+	}
 	if err != nil {
 		s.falha(w, r, err, "/")
 		return
@@ -162,19 +173,27 @@ func conjunto(s string) map[string]bool {
 // os alvos que a página tem continuam sendo atualizados no lugar, e a resposta traz o aviso "A
 // lista mudou. Atualizar".
 func (s *Servidor) vivo(w http.ResponseWriter, r *http.Request) {
-	sw, err := s.fonte().SnapshotWeb(r.Context(), false)
+	q := r.URL.Query()
+	aba := abaDe(r.Header.Get("HX-Current-URL"))
+	if aba.Tipo == abaDePend {
+		sw, err := s.fonte().SnapshotWeb(r.Context(), false)
+		if err != nil {
+			if s.Log != nil {
+				s.Log("web: vivo: %v", err)
+			}
+			http.Error(w, "indisponível", http.StatusServiceUnavailable)
+			return
+		}
+		s.vivoPendencias(w, sw.Snapshot, q, aba, ehGerente(r), idDe(r))
+		return
+	}
+	sw, err := s.fonte().SnapshotCentralWeb(r.Context())
 	if err != nil {
 		// hx-swap="none": o erro não troca nada na página; o próximo ciclo tenta de novo.
 		if s.Log != nil {
 			s.Log("web: vivo: %v", err)
 		}
 		http.Error(w, "indisponível", http.StatusServiceUnavailable)
-		return
-	}
-	q := r.URL.Query()
-	aba := abaDe(r.Header.Get("HX-Current-URL"))
-	if aba.Tipo == abaDePend {
-		s.vivoPendencias(w, sw.Snapshot, q, aba, ehGerente(r), idDe(r))
 		return
 	}
 	c := vistaCentralComPanes(sw.Snapshot, sw.PanesCoord, s.agora(), filtroDaAba(aba, r))
