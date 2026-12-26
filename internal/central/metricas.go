@@ -69,28 +69,29 @@ type MetricaUSRodadas struct {
 // Campos sem marcos completos ficam nulos (nunca inventados). CaminhoCriticoS pode refletir
 // medição parcial em ciclos ainda abertos; CicloTotalS só é preenchido quando CicloCompleto é true.
 type MetricaCiclo struct {
-	US                     string `json:"us"`
-	Projeto                string `json:"projeto"`
-	Ref                    int    `json:"ref"`
-	Ciclo                  int    `json:"ciclo"`
-	Eventos                int    `json:"eventos"`
-	FilaS                  *int64 `json:"fila_s"`
-	ExecucaoS              *int64 `json:"execucao_s"`
-	FimTestesAteEntregaS   *int64 `json:"fim_testes_ate_entrega_s"`
-	EsperaCIS              *int64 `json:"espera_ci_s"`
-	RevisaoS               *int64 `json:"revisao_s"`
-	BloqueioS              *int64 `json:"bloqueio_s"`
-	RespostaS              *int64 `json:"resposta_s"`
-	PosRespostaAteRetomada *int64 `json:"pos_resposta_ate_retomada_s"`
-	TempoAteDecisaoS       *int64 `json:"tempo_ate_decisao_s"`
-	CaminhoCriticoS        *int64 `json:"caminho_critico_s"`
-	CicloCompleto          bool   `json:"ciclo_completo"`
-	CicloTotalS            *int64 `json:"ciclo_total_s"`
-	RetomadasAutomaticas   int    `json:"retomadas_automaticas"`
-	RetomadasManuais       int    `json:"retomadas_manuais"`
-	DespachosEmAberto      int    `json:"despachos_em_aberto"`
-	RevisoesEmAberto       int    `json:"revisoes_em_aberto"`
-	BloqueiosEmAberto      int    `json:"bloqueios_em_aberto"`
+	TemposPorOnda          []TemposMarcos `json:"tempos_por_onda,omitempty"`
+	US                     string         `json:"us"`
+	Projeto                string         `json:"projeto"`
+	Ref                    int            `json:"ref"`
+	Ciclo                  int            `json:"ciclo"`
+	Eventos                int            `json:"eventos"`
+	FilaS                  *int64         `json:"fila_s"`
+	ExecucaoS              *int64         `json:"execucao_s"`
+	FimTestesAteEntregaS   *int64         `json:"fim_testes_ate_entrega_s"`
+	EsperaCIS              *int64         `json:"espera_ci_s"`
+	RevisaoS               *int64         `json:"revisao_s"`
+	BloqueioS              *int64         `json:"bloqueio_s"`
+	RespostaS              *int64         `json:"resposta_s"`
+	PosRespostaAteRetomada *int64         `json:"pos_resposta_ate_retomada_s"`
+	TempoAteDecisaoS       *int64         `json:"tempo_ate_decisao_s"`
+	CaminhoCriticoS        *int64         `json:"caminho_critico_s"`
+	CicloCompleto          bool           `json:"ciclo_completo"`
+	CicloTotalS            *int64         `json:"ciclo_total_s"`
+	RetomadasAutomaticas   int            `json:"retomadas_automaticas"`
+	RetomadasManuais       int            `json:"retomadas_manuais"`
+	DespachosEmAberto      int            `json:"despachos_em_aberto"`
+	RevisoesEmAberto       int            `json:"revisoes_em_aberto"`
+	BloqueiosEmAberto      int            `json:"bloqueios_em_aberto"`
 }
 
 // MetricaClasse agrega recorrência, regressões, falsos aceites e tempo até decisão por classe de causa (US #145).
@@ -195,13 +196,14 @@ type ComparacaoMetricas struct {
 
 // RelatorioMetricas é o retorno de ConsultarMetricas.
 type RelatorioMetricas struct {
-	Revisoes   []RevisaoRodada    `json:"revisoes"`
-	PorModelo  []MetricaModelo    `json:"por_modelo"`
-	PorProjeto []MetricaProjeto   `json:"por_projeto"`
-	PorClasse  []MetricaClasse    `json:"por_classe"`
-	USRodadas  []MetricaUSRodadas `json:"us_rodadas"`
-	Ciclos     []MetricaCiclo     `json:"ciclos"`
-	Resumo     ResumoMetricas     `json:"resumo"`
+	Classificacoes []ClassificacaoCiclo `json:"classificacoes,omitzero"`
+	Revisoes       []RevisaoRodada      `json:"revisoes"`
+	PorModelo      []MetricaModelo      `json:"por_modelo"`
+	PorProjeto     []MetricaProjeto     `json:"por_projeto"`
+	PorClasse      []MetricaClasse      `json:"por_classe"`
+	USRodadas      []MetricaUSRodadas   `json:"us_rodadas"`
+	Ciclos         []MetricaCiclo       `json:"ciclos"`
+	Resumo         ResumoMetricas       `json:"resumo"`
 }
 
 func parseLimitePeriodo(nome, s string, fimDoDia bool) (string, error) {
@@ -249,7 +251,11 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		USRodadas:  []MetricaUSRodadas{},
 		Ciclos:     []MetricaCiclo{},
 	}
+	var classesCiclo classificacoesMetricas
 	var telEventos []EventoTelemetria
+	extras := map[int64]complementoMarco{}
+	versao, negociada := VersaoAPIDoContexto(ctx)
+	detalhar := !negociada || versao >= APIMarcos
 	var retomadas []RetomadaTentativa
 	var achados []AchadoRevisao
 	var decisoesClasse []RevisaoClasseDecisao
@@ -281,6 +287,13 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		}
 		filtroDono, argsDono := condicaoDono(ctx, "o.dono_id")
 
+		if s.incluiClassificacao(ctx) {
+			var err error
+			classesCiclo, err = lerClassificacoesMetricas(ctx, tx, f, alvoUS, de, ate)
+			if err != nil {
+				return err
+			}
+		}
 		// 1. Revisões (o recorte de dono segue a onda atual da US; r.onda_id é preservado para o filtro histórico).
 		var wRev []string
 		var aRev []any
@@ -323,6 +336,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 				return err
 			}
 			out.Revisoes = append(out.Revisoes, r)
+			classesCiclo.fato(r.OndaID, r.Projeto, r.Ref, r.Ciclo)
 		}
 		if err := rows.Close(); err != nil {
 			return err
@@ -393,8 +407,8 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			if alvoUS != nil {
 				wSel, aSel = append(wSel, "t.projeto = ? AND t.ref = ?"), append(aSel, alvoUS.Projeto, alvoUS.Ref)
 			}
-			qSel := `SELECT DISTINCT t.projeto, t.ref, t.ciclo
-				FROM telemetria_evento t JOIN us u ON u.projeto = t.projeto AND u.ref = t.ref JOIN onda o ON o.id = u.onda_id WHERE 1=1` + filtroDono
+			qSel := `SELECT DISTINCT t.projeto, t.ref, t.ciclo, t.onda_id
+				FROM telemetria_evento t JOIN onda o ON o.id = t.onda_id WHERE 1=1` + filtroDono
 			argsSel := append(append([]any{}, argsDono...), aSel...)
 			if len(wSel) > 0 {
 				qSel += " AND " + strings.Join(wSel, " AND ")
@@ -405,10 +419,14 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			}
 			for srows.Next() {
 				var k chaveCicloMetrica
-				if err := srows.Scan(&k.projeto, &k.ref, &k.ciclo); err != nil {
+				var ondaID int64
+				if err := srows.Scan(&k.projeto, &k.ref, &k.ciclo, &ondaID); err != nil {
 					srows.Close()
 					return err
 				}
+				// Os tempos usam o ciclo inteiro. A classificação é do dono
+				// em cujos fatos o modelo ou família foi encontrado.
+				classesCiclo.fato(ondaID, k.projeto, k.ref, k.ciclo)
 				ciclosFiltrados[k] = true
 			}
 			if err := srows.Close(); err != nil {
@@ -436,9 +454,37 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		if alvoUS != nil {
 			wTel, aTel = append(wTel, "t.projeto = ? AND t.ref = ?"), append(aTel, alvoUS.Projeto, alvoUS.Ref)
 		}
+		camposTempo, vinculosTempo := "", ""
+		if detalhar {
+			camposTempo = `, COALESCE(rel.mtime, tr.mtime), tr.conclusao`
+			vinculosTempo = `
+ LEFT JOIN LATERAL (
+    SELECT e.evidencia_json::jsonb->>'modificado_em' AS mtime
+    FROM acompanhamento_evento e
+    WHERE t.tipo IN ('relatorio_disponivel','revisao_fim')
+      AND e.onda_id=t.onda_id AND e.projeto=t.projeto AND e.ref=t.ref
+      AND e.ciclo=t.ciclo AND e.rodada=t.rodada AND e.tipo='relatorio_entregue'
+      AND (e.evidencia_json::jsonb->>'referencia_marco'=t.referencia
+        OR (t.referencia LIKE 'res:%:%' AND e.evidencia_json::jsonb->>'referencia_marco'=split_part(t.referencia,':',1)||':'||split_part(t.referencia,':',2)
+            AND t.chave LIKE '%:'||(e.evidencia_json::jsonb->>'referencia_marco')))
+      AND (t.sha IS NULL OR e.evidencia_json::jsonb->>'sha_alvo' IS NULL OR e.evidencia_json::jsonb->>'sha_alvo'=t.sha)
+      AND e.evidencia_json::jsonb->>'relatorio_papel'=t.papel
+    ORDER BY e.seq LIMIT 1
+ ) rel ON TRUE
+ LEFT JOIN LATERAL (
+    SELECT x.relatorio_disponivel_em AS mtime, x.concluida_em AS conclusao
+    FROM transicao_execucao x
+    WHERE x.estado <> 'superada' AND t.tipo IN ('relatorio_disponivel','revisao_fim')
+      AND x.onda_id=t.onda_id AND x.projeto=t.projeto AND x.ref=t.ref
+      AND x.ciclo=t.ciclo AND x.rodada=t.rodada AND x.origem_etapa=t.papel
+      AND t.referencia=CASE WHEN x.reserva_produtora_id IS NULL THEN 'tr:'||x.id
+          ELSE 'res:'||x.reserva_produtora_id||':'||encode(sha256(convert_to(x.pr_url,'UTF8')),'hex') END
+    ORDER BY x.id LIMIT 1
+ ) tr ON TRUE`
+		}
 		qTel := `SELECT t.id, t.projeto, t.ref, t.onda_id, t.ciclo, t.rodada, t.tipo, t.chave, t.origem_em, t.observado_em,
-			t.papel, t.modelo, t.esforco, t.familia, t.sha, t.referencia, t.causa, t.observacao
-			FROM telemetria_evento t JOIN us u ON u.projeto = t.projeto AND u.ref = t.ref JOIN onda o ON o.id = u.onda_id WHERE 1=1` + filtroDono
+			t.papel, t.modelo, t.esforco, t.familia, t.sha, t.referencia, t.causa, t.observacao` + camposTempo + `
+			FROM telemetria_evento t JOIN onda o ON o.id = t.onda_id ` + vinculosTempo + ` WHERE 1=1` + filtroDono
 		argsTel := append(append([]any{}, argsDono...), aTel...)
 		if len(wTel) > 0 {
 			qTel += " AND " + strings.Join(wTel, " AND ")
@@ -449,7 +495,13 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			return err
 		}
 		for trows.Next() {
-			e, err := scanTelemetria(trows.Scan)
+			var x complementoMarco
+			e, err := scanTelemetria(func(dest ...any) error {
+				if detalhar {
+					dest = append(dest, &x.mtime, &x.transicao)
+				}
+				return trows.Scan(dest...)
+			})
 			if err != nil {
 				trows.Close()
 				return err
@@ -458,6 +510,12 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 				continue
 			}
 			telEventos = append(telEventos, e)
+			if detalhar {
+				extras[e.ID] = x
+			}
+			if ciclosFiltrados == nil {
+				classesCiclo.fato(e.OndaID, e.Projeto, e.Ref, e.Ciclo)
+			}
 		}
 		if err := trows.Close(); err != nil {
 			return err
@@ -486,7 +544,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		if alvoUS != nil {
 			wCI, aCI = append(wCI, "u.projeto = ? AND u.ref = ?"), append(aCI, alvoUS.Projeto, alvoUS.Ref)
 		}
-		qCI := `SELECT DISTINCT ci.id, u.projeto, u.ref, ci.us_ciclo,
+		qCI := `SELECT DISTINCT ci.id, u.projeto, u.ref, ci.us_ciclo, ci.onda_id, ci.dono_id,
 			COALESCE(ci.pipeline_criada_em, ci.primeira_observacao_em),
 			COALESCE(ci.pipeline_finalizada_em, ci.termino_em, '')
 			FROM ci_observacao ci
@@ -510,10 +568,10 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		}
 		for ciRows.Next() {
 			var id int64
-			var proj, iniStr, fimStr string
+			var proj, iniStr, fimStr, donoCI string
 			var ref int
-			var cicloNull sql.NullInt64
-			if err := ciRows.Scan(&id, &proj, &ref, &cicloNull, &iniStr, &fimStr); err != nil {
+			var cicloNull, ondaCI sql.NullInt64
+			if err := ciRows.Scan(&id, &proj, &ref, &cicloNull, &ondaCI, &donoCI, &iniStr, &fimStr); err != nil {
 				ciRows.Close()
 				return err
 			}
@@ -533,6 +591,15 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 			tFim, err2 := time.Parse(time.RFC3339, fimStr)
 			if err1 != nil || err2 != nil || tFim.Before(tIni) {
 				continue
+			}
+			// Preferir a onda congelada. Sem ela, usar apenas o dono
+			// histórico da observação, sem inferir pela US atual.
+			if ciclosFiltrados == nil && classesCiclo.selecionadas != nil {
+				if ondaCI.Valid {
+					classesCiclo.fato(ondaCI.Int64, proj, ref, int(cicloNull.Int64))
+				} else if ve(ctx, donoCI) {
+					classesCiclo.selecionadas[chaveClassificacao{chaveCicloMetrica{proj, ref, int(cicloNull.Int64)}, donoCI}] = true
+				}
 			}
 			ciObs = append(ciObs, obsIntervalo{
 				projeto: proj,
@@ -577,8 +644,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 				var minTel, maxTel, minRev, maxRev, minCI, maxCI sql.NullString
 				_ = tx.QueryRowContext(ctx, `
 					SELECT MIN(COALESCE(origem_em, observado_em)), MAX(COALESCE(origem_em, observado_em))
-					FROM telemetria_evento WHERE projeto = ? AND ref = ? AND ciclo = ?`,
-					k.projeto, k.ref, k.ciclo).Scan(&minTel, &maxTel)
+					FROM telemetria_evento t JOIN onda o ON o.id=t.onda_id WHERE t.projeto = ? AND t.ref = ? AND t.ciclo = ?`+filtroDono, append([]any{k.projeto, k.ref, k.ciclo}, argsDono...)...).Scan(&minTel, &maxTel)
 				_ = tx.QueryRowContext(ctx, `
 					SELECT MIN(registrada_em), MAX(registrada_em)
 					FROM revisao_rodada WHERE projeto = ? AND ref = ? AND ciclo = ?`,
@@ -698,6 +764,9 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 					continue
 				}
 				retomadas = append(retomadas, item)
+				if ciclosFiltrados == nil {
+					classesCiclo.fato(item.OndaID, item.Projeto, item.Ref, item.Ciclo)
+				}
 			}
 			rrows.Close()
 			if err := rrows.Err(); err != nil {
@@ -746,13 +815,16 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 					continue
 				}
 				decisoesClasse = append(decisoesClasse, item)
+				if ciclosFiltrados == nil {
+					classesCiclo.fato(item.OndaID, item.Projeto, item.Ref, item.Ciclo)
+				}
 			}
 			drows.Close()
 			if err := drows.Err(); err != nil {
 				return err
 			}
 		}
-		return nil
+		return classesCiclo.incluirFatos(ctx, tx)
 	})
 	if err != nil {
 		return RelatorioMetricas{}, err
@@ -771,6 +843,20 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		return historicoCiclo[chaveCiclo{projeto, ref, ciclo}]
 	})
 	out.Ciclos = calcularMetricasCiclos(telEventos, ciPorCiclo, out.Revisoes, retomadas, decisoesClasse, ciclosConcluidos, ciclosTruncados)
+	if detalhar {
+		grupos := map[chaveCicloMetrica][]EventoTelemetria{}
+		for _, e := range telEventos {
+			k := chaveCicloMetrica{e.Projeto, e.Ref, e.Ciclo}
+			grupos[k] = append(grupos[k], e)
+		}
+		for i := range out.Ciclos {
+			c := &out.Ciclos[i]
+			c.TemposPorOnda = temposMarcos(grupos[chaveCicloMetrica{c.Projeto, c.Ref, c.Ciclo}], extras)
+		}
+	}
+	if s.incluiClassificacao(ctx) {
+		out.Classificacoes = classesCiclo.listar(out.Ciclos)
+	}
 	out.Resumo = resumirMetricas(out.Revisoes, out.Ciclos, out.PorClasse, retomadas, achados, obsCISemCicloOrigem)
 	return out, nil
 }
@@ -998,6 +1084,9 @@ func uniaoIntervalos(ivs []intervalo) *int64 {
 }
 
 func instanteEvento(e EventoTelemetria) (time.Time, bool) {
+	if strings.HasPrefix(e.Chave, "auto:") && e.OrigemEm == nil {
+		return time.Time{}, false
+	}
 	s := e.ObservadoEm
 	if e.OrigemEm != nil && *e.OrigemEm != "" {
 		s = *e.OrigemEm
@@ -1168,7 +1257,7 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 		t time.Time
 	}
 	var lista []evTempo
-	for _, e := range evs {
+	for _, e := range esperasSemDuplicatas(evs) {
 		if t, ok := instanteEvento(e); ok {
 			lista = append(lista, evTempo{e: e, t: t})
 		}
@@ -1176,6 +1265,9 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 	sort.Slice(lista, func(i, j int) bool {
 		if !lista[i].t.Equal(lista[j].t) {
 			return lista[i].t.Before(lista[j].t)
+		}
+		if a, b := ordemMarco(lista[i].e.Tipo), ordemMarco(lista[j].e.Tipo); a != b {
+			return a < b
 		}
 		return lista[i].e.ID < lista[j].e.ID
 	})
@@ -1216,22 +1308,28 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 		}
 	}
 
-	// Fila: primeiro elegivel até o primeiro despacho posterior.
-	var tElegivel *time.Time
+	var fila []evTempo
 	for _, x := range lista {
-		if x.e.Tipo == "elegivel" && tElegivel == nil {
-			t := x.t
-			tElegivel = &t
-		} else if x.e.Tipo == "despacho" && tElegivel != nil && !x.t.Before(*tElegivel) {
-			iv := intervalo{inicio: *tElegivel, fim: x.t}
-			ivFila = append(ivFila, iv)
-			ivCrit = append(ivCrit, iv)
-			tElegivel = nil
+		if x.e.Tipo == "elegivel" {
+			fila = append(fila, x)
+		}
+		if x.e.Tipo != "despacho" {
+			continue
+		}
+		for i, a := range fila {
+			if compativelMarco(a.e, x.e) {
+				iv := intervalo{a.t, x.t}
+				ivFila = append(ivFila, iv)
+				ivCrit = append(ivCrit, iv)
+				fila = append(fila[:i], fila[i+1:]...)
+				break
+			}
 		}
 	}
 
 	// Execução: pares (despacho -> relatorio_disponivel), casando por rodada quando presente.
 	type aberto struct {
+		evento EventoTelemetria
 		rodada int
 		ref    string
 		causa  *string
@@ -1262,10 +1360,10 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 		case "despacho":
 			// Só abre intervalo de execução quando não é explicitamente papel de revisão.
 			if x.e.Papel == nil || *x.e.Papel != "revisao" {
-				despachosAbertos = append(despachosAbertos, aberto{rodada: rodadaDe(x.e), t: x.t})
+				despachosAbertos = append(despachosAbertos, aberto{evento: x.e, rodada: rodadaDe(x.e), t: x.t})
 			}
 		case "fim_testes":
-			fimTestesAbertos = append(fimTestesAbertos, aberto{rodada: rodadaDe(x.e), sha: x.e.SHA, t: x.t})
+			fimTestesAbertos = append(fimTestesAbertos, aberto{evento: x.e, rodada: rodadaDe(x.e), sha: x.e.SHA, t: x.t})
 		case "relatorio_disponivel":
 			if x.e.Papel != nil && *x.e.Papel == "revisao" {
 				continue
@@ -1273,13 +1371,22 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 			r := rodadaDe(x.e)
 			idxFT := -1
 			for i, a := range fimTestesAbertos {
-				if (r == 0 || a.rodada == 0 || a.rodada == r) && !x.t.Before(a.t) {
+				// Um cliente legado pode publicar a entrega sem referência.
+				// Só fechamos se houver um único candidato compatível.
+				fim := x.e
+				if fim.Referencia == nil {
+					fim.Referencia = a.evento.Referencia
+				}
+				if compativelMarco(a.evento, fim) && !x.t.Before(a.t) {
 					// O5: exige compatibilidade de SHA quando ambos os marcos informam SHA.
 					if a.sha != nil && x.e.SHA != nil && !shasIguais(*a.sha, *x.e.SHA) {
 						continue
 					}
+					if idxFT >= 0 {
+						idxFT = -1
+						break
+					}
 					idxFT = i
-					break
 				}
 			}
 			if idxFT >= 0 {
@@ -1290,7 +1397,7 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 			}
 			idx := -1
 			for i, a := range despachosAbertos {
-				if (r == 0 || a.rodada == 0 || a.rodada == r) && !x.t.Before(a.t) {
+				if compativelMarco(a.evento, x.e) && (r == 0 || a.rodada == 0 || a.rodada == r) && !x.t.Before(a.t) {
 					idx = i
 					break
 				}
@@ -1302,12 +1409,12 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 				despachosAbertos = append(despachosAbertos[:idx], despachosAbertos[idx+1:]...)
 			}
 		case "revisao_inicio":
-			revAbertas = append(revAbertas, aberto{rodada: rodadaDe(x.e), t: x.t})
+			revAbertas = append(revAbertas, aberto{evento: x.e, rodada: rodadaDe(x.e), t: x.t})
 		case "revisao_fim":
 			r := rodadaDe(x.e)
 			idx := -1
 			for i, a := range revAbertas {
-				if (r == 0 || a.rodada == 0 || a.rodada == r) && !x.t.Before(a.t) {
+				if compativelMarco(a.evento, x.e) && (r == 0 || a.rodada == 0 || a.rodada == r) && !x.t.Before(a.t) {
 					idx = i
 					break
 				}
@@ -1319,7 +1426,7 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 				revAbertas = append(revAbertas[:idx], revAbertas[idx+1:]...)
 			}
 		case "bloqueio":
-			bloqAbertos = append(bloqAbertos, aberto{ref: refDe(x.e), causa: x.e.Causa, t: x.t})
+			bloqAbertos = append(bloqAbertos, aberto{evento: x.e, ref: refDe(x.e), causa: x.e.Causa, t: x.t})
 		case "resposta":
 			// Resposta registra o tempo até responder, mas NÃO encerra o bloqueio (retomada é separada).
 			rf := refDe(x.e)
@@ -1328,7 +1435,7 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 				if a.respT != nil {
 					continue
 				}
-				if (rf == "" && a.ref == "") || (rf != "" && a.ref == rf) {
+				if compativelMarco(a.evento, x.e) && rf == a.ref {
 					if !x.t.Before(a.t) {
 						t := x.t
 						a.respT = &t
@@ -1341,7 +1448,7 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 			rf := refDe(x.e)
 			idx := -1
 			for i, a := range bloqAbertos {
-				if (rf == "" && a.ref == "") || (rf != "" && a.ref == rf) {
+				if compativelMarco(a.evento, x.e) && rf == a.ref {
 					if !x.t.Before(a.t) {
 						idx = i
 						break

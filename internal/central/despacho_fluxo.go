@@ -421,9 +421,24 @@ type FiltroTransicaoExecucao struct {
 
 // ChaveDespachoExecucao gera a chave lógica estável de uma tentativa de despacho.
 // Não usa SHA curto, destino variável nem nome de agente.
-func ChaveDespachoExecucao(ondaID int64, projeto string, ref, ciclo, rodada int, papel string, tentativa int) string {
-	return fmt.Sprintf("despacho:%d:%s/%d:c%d:r%d:%s:t%d",
-		ondaID, strings.ToLower(strings.TrimSpace(projeto)), ref, ciclo, rodada, strings.ToLower(strings.TrimSpace(papel)), tentativa)
+func ChaveDespachoExecucao(ondaID int64, projeto string, ref, ciclo, rodada int, papel string, tentativa int, pr ...string) string {
+	sufixo := ""
+	if len(pr) > 0 {
+		sufixo = SufixoPR(papel, pr[0])
+	}
+	return fmt.Sprintf("despacho:%d:%s/%d:c%d:r%d:%s%s:t%d",
+		ondaID, strings.ToLower(strings.TrimSpace(projeto)), ref, ciclo, rodada, strings.ToLower(strings.TrimSpace(papel)), sufixo, tentativa)
+}
+
+// SufixoPR separa as tentativas de revisão sem incorporar a URL na chave da reserva.
+func SufixoPR(papel, pr string) string {
+	if papel != "revisao" || pr == "" {
+		return ""
+	}
+	if canon, e := refs.IdentidadePR(pr); e == nil {
+		pr = canon
+	}
+	return fmt.Sprintf(":%x", sha256.Sum256([]byte(pr)))
 }
 
 // ChaveTransicaoExecucao gera a chave lógica estável de uma transição por PR canônica, SHA completo e versão.
@@ -660,6 +675,11 @@ func (s *Store) PlanejarDespacho(ctx context.Context, coord *Coordenador, ref re
 	if p.VersaoEntrega < 1 {
 		p.VersaoEntrega = 1
 	}
+	if p.PRURL != "" {
+		if pr, e := refs.IdentidadePR(p.PRURL); e == nil {
+			p.PRURL = pr
+		}
+	}
 	var out PlanoDespacho
 	err := s.ler(ctx, func(tx *tx) error {
 		alvo, err := resolverUS(ctx, tx, ref, coord)
@@ -686,7 +706,7 @@ func (s *Store) PlanejarDespacho(ctx context.Context, coord *Coordenador, ref re
 		if strings.TrimSpace(p.EscopoContrato) != "" {
 			escopoEfetivo = menorEscopoAutorizacao(ondaAut, p.EscopoContrato)
 		}
-		chave := ChaveDespachoExecucao(alvo.ondaID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, papel, p.Tentativa)
+		chave := ChaveDespachoExecucao(alvo.ondaID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, papel, p.Tentativa, p.PRURL)
 		hash := hashConteudoDespacho(alvo.ondaID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, papel, p.Tentativa, p.VersaoEntrega, p.PRURL, p.SHA, p.PoliticaHash, escopoEfetivo, p.PacoteHash)
 
 		podeOperar := operarOnda(ctx, tx, alvo.ondaID) == nil
@@ -734,6 +754,13 @@ func (s *Store) PlanejarDespacho(ctx context.Context, coord *Coordenador, ref re
 			out.Bloqueios = append(out.Bloqueios, BloqueioFluxo{Codigo: cod, Causa: causa, Recovery: rec})
 		}
 
+		var veto bool
+		if err := tx.QueryRowContext(ctx, `SELECT `+vetoUS+` FROM us WHERE projeto=? AND ref=?`, alvo.Projeto, alvo.Ref).Scan(&veto); err != nil {
+			return err
+		}
+		if veto {
+			addBloq("impedimento_tecnico", "espera técnica ou classe bloqueada", "consulte orq us impedimento listar e resolva a origem antes de retomar")
+		}
 		if !podeOperar {
 			addBloq("sem_permissao_operar", "usuário atual não pode operar esta onda (somente leitura/comunicação)", "use uma credencial proprietária da onda")
 		}
@@ -779,8 +806,15 @@ func (s *Store) PlanejarDespacho(ctx context.Context, coord *Coordenador, ref re
 				addBloq(CodigoOrdemEstrita, fmt.Sprintf("onda %d em ordem estrita com %d US anterior(es) pendente(s)", alvo.ondaID, anteriores), "conclua as US anteriores da onda")
 			}
 		}
-		// PR já aprovada no mesmo SHA.
-		if strings.TrimSpace(p.PRURL) != "" && strings.TrimSpace(p.SHA) != "" {
+		if papel == "revisao" && s.ultima >= 36 {
+			m, e := matrizTx(ctx, tx, alvo, AlvoVariantes{ciclo, p.Rodada, p.PRURL, p.SHA, p.VersaoEntrega})
+			if e != nil {
+				return e
+			}
+			if b := m.Bloqueio(); b != nil {
+				addBloq(b.Codigo, b.Causa, b.Recovery)
+			}
+		} else if strings.TrimSpace(p.PRURL) != "" && strings.TrimSpace(p.SHA) != "" {
 			var shaAprov string
 			errAp := tx.QueryRowContext(ctx, `
 				SELECT sha FROM revisao_pr_aprovacao
@@ -838,6 +872,11 @@ func (s *Store) IniciarDespachoExecucao(ctx context.Context, coord *Coordenador,
 		p.VersaoEntrega = 1
 	}
 
+	if p.PRURL != "" {
+		if pr, e := refs.IdentidadePR(p.PRURL); e == nil {
+			p.PRURL = pr
+		}
+	}
 	var res ResultadoDespachoExecucao
 	err := s.escrever(ctx, func(tx *tx) error {
 		alvo, err := operarUS(ctx, tx, ref, coord)
@@ -885,7 +924,7 @@ func (s *Store) IniciarDespachoExecucao(ctx context.Context, coord *Coordenador,
 
 		chave := strings.TrimSpace(p.ChaveIdempotente)
 		if chave == "" {
-			chave = ChaveDespachoExecucao(alvo.ondaID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, papel, p.Tentativa)
+			chave = ChaveDespachoExecucao(alvo.ondaID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, papel, p.Tentativa, p.PRURL)
 		}
 		hash := hashConteudoDespacho(alvo.ondaID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, papel, p.Tentativa, p.VersaoEntrega, p.PRURL, p.SHA, p.PoliticaHash, escopoEfetivo, p.PacoteHash)
 
@@ -897,6 +936,11 @@ func (s *Store) IniciarDespachoExecucao(ctx context.Context, coord *Coordenador,
 					fmt.Sprintf("chave %q já registrada com conteúdo divergente (alvo, política ou pacote diferente)", chave),
 					"use nova tentativa ou sucessão explícita para mudança legítima")
 			}
+			if papel == "revisao" && s.ultima >= 36 && existente.Estado != DespachoEnviado && existente.Estado != DespachoConcluido && existente.Estado != DespachoEmEnvio && existente.Estado != DespachoEntregaIncerta {
+				if err := exigirVariantes(ctx, tx, alvo, AlvoVariantes{ciclo, p.Rodada, p.PRURL, p.SHA, p.VersaoEntrega}); err != nil {
+					return err
+				}
+			}
 			res = ResultadoDespachoExecucao{Execucao: existente, Reaproveitada: true}
 			return nil
 		}
@@ -904,6 +948,9 @@ func (s *Store) IniciarDespachoExecucao(ctx context.Context, coord *Coordenador,
 			return errEx
 		}
 
+		if err := validarSemEspera(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
+			return err
+		}
 		// 2. Revalida dependências, ordem estrita e PR aprovada no mesmo SHA.
 		var depPendente int
 		if err := tx.QueryRowContext(ctx, `
@@ -993,19 +1040,34 @@ func (s *Store) IniciarDespachoExecucao(ctx context.Context, coord *Coordenador,
 			}
 		}
 
+		if papel == "revisao" && s.ultima >= 36 {
+			alvoRev := AlvoVariantes{ciclo, p.Rodada, p.PRURL, p.SHA, p.VersaoEntrega}
+			if err := exigirVariantes(ctx, tx, alvo, alvoRev); err != nil {
+				return err
+			}
+			if err := conferirAlvoRevisao(ctx, tx, p.ReservaID, p.TransicaoOrigemID, alvoRev); err != nil {
+				return err
+			}
+		}
 		// 4. Sucessão explícita (quando solicitada) antes de inserir nova tentativa ativa.
 		agora := s.agora()
 		if p.SuperarAnteriorID != nil && *p.SuperarAnteriorID > 0 {
-			var estAnt string
+			var estAnt, prAnt string
 			errAnt := tx.QueryRowContext(ctx, `
-				SELECT estado FROM despacho_execucao
+				SELECT estado,pr_url FROM despacho_execucao
 				WHERE id = ? AND projeto = ? AND ref = ? AND ciclo = ? AND rodada = ? AND papel = ?`,
-				*p.SuperarAnteriorID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, papel).Scan(&estAnt)
+				*p.SuperarAnteriorID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, papel).Scan(&estAnt, &prAnt)
 			if semLinha(errAnt) {
 				return naoEncontrado("despacho anterior para sucessão não encontrado", "")
 			}
 			if errAnt != nil {
 				return errAnt
+			}
+			if papel == "revisao" {
+				id, _ := refs.IdentidadePR(prAnt)
+				if id != p.PRURL {
+					return conflito("pr_divergente", "sucessão pertence a outra PR", "")
+				}
 			}
 			if estAnt == DespachoEmEnvio || estAnt == DespachoEntregaIncerta {
 				return conflito("envio_pendente_reconciliacao",
@@ -1019,20 +1081,31 @@ func (s *Store) IniciarDespachoExecucao(ctx context.Context, coord *Coordenador,
 		}
 
 		// 5. Confere ausência de outra tentativa ativa concorrente para o mesmo (US, ciclo, rodada, papel).
-		var outroID int64
-		var outroEst string
-		errAt := tx.QueryRowContext(ctx, `
-			SELECT id, estado FROM despacho_execucao
+		ativos, err := tx.QueryContext(ctx, `
+ SELECT id,estado,pr_url FROM despacho_execucao
 			WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ? AND papel = ?
-			  AND estado IN ('reservado', 'preparando', 'pronto_para_envio', 'em_envio', 'entrega_incerta', 'enviado')
-			LIMIT 1`, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, papel).Scan(&outroID, &outroEst)
-		if errAt == nil {
+			  AND estado IN ('reservado','preparando','pronto_para_envio','em_envio','entrega_incerta','enviado')`, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, papel)
+		if err != nil {
+			return err
+		}
+		defer ativos.Close()
+		for ativos.Next() {
+			var outroID int64
+			var outroEst, url string
+			if err = ativos.Scan(&outroID, &outroEst, &url); err != nil {
+				return err
+			}
+			if papel == "revisao" && p.PRURL != "" {
+				if pr, e := refs.IdentidadePR(url); e == nil && pr != p.PRURL {
+					continue
+				}
+			}
 			return conflito("despacho_em_andamento",
 				fmt.Sprintf("já existe despacho ativo #%d (%s) para %s c%d r%d %s", outroID, outroEst, alvo.Chave(), ciclo, p.Rodada, papel),
 				"recupere a tentativa existente pela mesma chave ou reconcilie antes de abrir sucessão")
 		}
-		if !semLinha(errAt) {
-			return errAt
+		if err = ativos.Err(); err != nil {
+			return err
 		}
 
 		var novoID int64
@@ -1759,6 +1832,9 @@ func (s *Store) ReivindicarEnvioDespacho(ctx context.Context, coord *Coordenador
 		if err != nil {
 			return err
 		}
+		if err := validarSemEspera(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
+			return err
+		}
 		if _, err := validarMaquinaDaOnda(ctx, tx, alvo.ondaID); err != nil {
 			return err
 		}
@@ -1780,6 +1856,17 @@ func (s *Store) ReivindicarEnvioDespacho(ctx context.Context, coord *Coordenador
 		}
 		if d.Estado != DespachoProntoParaEnvio {
 			return conflito("despacho_nao_elegivel_envio", fmt.Sprintf("despacho %d está em %s; exige pronto_para_envio", d.ID, d.Estado), "")
+		}
+		if d.Papel == "revisao" && s.ultima >= 36 {
+			alvoRev := AlvoVariantes{d.Ciclo, d.Rodada, d.PRURL, d.SHA, d.VersaoEntrega}
+			if err := exigirVariantes(ctx, tx, alvo, alvoRev); err != nil {
+				return err
+			}
+			if d.ReservaID != nil {
+				if err := conferirAlvoRevisao(ctx, tx, *d.ReservaID, d.TransicaoOrigemID, alvoRev); err != nil {
+					return err
+				}
+			}
 		}
 		// B1/B2: exige despacho_controle conferido vinculado antes de qualquer envio!
 		if d.DespachoControleID == nil {
@@ -2123,6 +2210,9 @@ func (s *Store) ConfirmarEnvioDespacho(ctx context.Context, coord *Coordenador, 
 			return err
 		}
 		out, err = lerDespachoExecucaoRow(tx.QueryRowContext(ctx, `SELECT `+colsDespachoExecucao+` FROM despacho_execucao WHERE id = ?`, d.ID))
+		if err == nil && out.Estado == DespachoEnviado {
+			return s.inicioTx(ctx, tx, alvo, out.Ciclo, out.Rodada, out.Papel, refDesp(out), strVal(out.EnviadoEm), &out, identidadeDespacho(&out))
+		}
 		return err
 	})
 	return out, err
@@ -2359,6 +2449,15 @@ func (s *Store) PlanejarTransicao(ctx context.Context, coord *Coordenador, ref r
 		}
 		if maqCtx, errM := maquinaLida(ctx, tx); errM == nil && maqOnda.Valid && maqOnda.Int64 > 0 && maqCtx != 0 && maqOnda.Int64 != maqCtx {
 			addBloq("maquina_divergente", fmt.Sprintf("onda %d pertence à máquina %d", alvo.ondaID, maqOnda.Int64), "")
+		}
+		if origem == "implementacao" && !prAprovMesmo && s.ultima >= 36 {
+			m, e := matrizTx(ctx, tx, alvo, AlvoVariantes{ciclo, p.Rodada, prURL, sha, p.VersaoEntrega})
+			if e != nil {
+				return e
+			}
+			if b := m.Bloqueio(); b != nil {
+				addBloq(b.Codigo, "entrega permitida, sucessor bloqueado: "+b.Causa, b.Recovery)
+			}
 		}
 		if prAprovMesmo && origem == "implementacao" {
 			addBloq("pr_ja_aprovada_mesmo_sha", fmt.Sprintf("PR %s já aprovada no SHA %s", prURL, sha), "")
@@ -2618,11 +2717,13 @@ func (s *Store) IniciarTransicao(ctx context.Context, coord *Coordenador, ref re
 			dispEm = agora
 		}
 		if origem == "implementacao" {
-			_, _ = tx.ExecContext(ctx, `
+			if _, err = tx.ExecContext(ctx, `
 				INSERT INTO entrega_rodada (projeto, ref, onda_id, ciclo, rodada, pr_url, sha, versao, coordenador, registrada_em)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT (projeto, ref, ciclo, rodada, pr_url, sha, versao) DO NOTHING`,
-				alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, p.Rodada, prURL, sha, p.VersaoEntrega, dono, dispEm)
+				alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, p.Rodada, prURL, sha, p.VersaoEntrega, dono, dispEm); err != nil {
+				return err
+			}
 		}
 
 		var novoID int64
@@ -2638,7 +2739,7 @@ func (s *Store) IniciarTransicao(ctx context.Context, coord *Coordenador, ref re
 			chave, hash, alvo.ondaID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada,
 			origem, strings.TrimSpace(p.DestinoEtapa), prURL, sha, p.VersaoEntrega, papelProd,
 			p.ReservaProdutoraID, p.ReservaProdutoraGeracao, strings.ToLower(strings.TrimSpace(p.Veredito)), nullSeVazio(achadosComProcedencia(p.AchadosJSON, p.RegistrarRevisao)),
-			nullSeVazio(p.RelatorioCaminho), nullSeVazio(p.RelatorioHash), dispEm, revID,
+			nullSeVazio(p.RelatorioCaminho), nullSeVazio(p.RelatorioHash), nullSeVazio(strings.TrimSpace(p.RelatorioDisponivelEm)), revID,
 			dono, maqID, titular, TransicaoEmAndamento, agora, agora,
 		).Scan(&novoID)
 		if err != nil {
@@ -2682,6 +2783,23 @@ func (s *Store) IniciarTransicao(ctx context.Context, coord *Coordenador, ref re
 		if err != nil {
 			return err
 		}
+		if tr.RelatorioHash != nil && *tr.RelatorioHash != "" {
+			m := marco{tr.Ciclo, tr.Rodada, tr.OrigemEtapa, refTr(tr)}
+			if err := s.marcoTx(ctx, tx, alvo, m, tipoEntrega(m.papel), "", &tr.SHA); err != nil {
+				return err
+			}
+		}
+		// A decisão já é durável antes de tentar reservar o sucessor.
+		if tr.OrigemEtapa == "revisao" && tr.Veredito == "devolvida" {
+			if err := s.liberarFilaTx(ctx, tx, alvo, tr.Ciclo, tr.Rodada+1, "implementacao", tr.CriadoEm); err != nil {
+				return err
+			}
+		}
+		if tr.OrigemEtapa == "implementacao" {
+			if err := s.liberarRevisaoCITx(ctx, tx, alvo, tr.Ciclo, tr.PRURL, tr.SHA, tr.ID); err != nil {
+				return err
+			}
+		}
 		out = ResultadoTransicao{Transicao: tr, Reaproveitada: false, Revisao: revRes}
 		return nil
 	})
@@ -2715,6 +2833,16 @@ func (s *Store) AtualizarTransicao(ctx context.Context, coord *Coordenador, ref 
 		}
 		agora := s.agora()
 		var concEm any
+		if novoEstado == TransicaoImpedida {
+			replay, err := s.esperaTransicaoTx(ctx, tx, alvo, tr, a)
+			if err != nil {
+				return err
+			}
+			if replay {
+				out = tr
+				return nil
+			}
+		}
 		if novoEstado == TransicaoConcluida || novoEstado == TransicaoAguardandoMergeHumano {
 			concEm = agora
 		}
@@ -2811,9 +2939,13 @@ func (s *Store) ConsultarTransicaoExecucao(ctx context.Context, coord *Coordenad
 			conds = append(conds, "origem_etapa = ?")
 			args = append(args, strings.ToLower(strings.TrimSpace(f.OrigemEtapa)))
 		}
+		filtroPR := ""
 		if strings.TrimSpace(f.PRURL) != "" {
-			conds = append(conds, "pr_url = ?")
-			args = append(args, strings.TrimSpace(f.PRURL))
+			id, e := normalizarPRURL(f.PRURL)
+			if e != nil {
+				return e
+			}
+			filtroPR = id
 		}
 		if strings.TrimSpace(f.Estado) != "" {
 			conds = append(conds, "estado = ?")
@@ -2828,6 +2960,12 @@ func (s *Store) ConsultarTransicaoExecucao(ctx context.Context, coord *Coordenad
 			t, err := lerTransicaoExecucaoRow(rows)
 			if err != nil {
 				return err
+			}
+			if filtroPR != "" {
+				id, _ := refs.IdentidadePR(t.PRURL)
+				if id != filtroPR {
+					continue
+				}
 			}
 			out = append(out, t)
 		}
@@ -2897,11 +3035,11 @@ func ehSHAIntegral(sha string) bool {
 }
 
 func canonicalizarURLPR(raw string) (string, error) {
-	mr, err := refs.ParseMR(strings.TrimSpace(raw))
+	mr, err := refs.IdentidadePR(strings.TrimSpace(raw))
 	if err != nil {
 		return strings.TrimSpace(raw), err
 	}
-	return mr.URL, nil
+	return mr, nil
 }
 
 // validarAutoridadeEfeito exige autoridade operacional (operarOnda/operarUS + máquina + reserva vigente)
@@ -3053,6 +3191,9 @@ func (s *Store) consolidarRevisaoRodadaMultiPR(ctx context.Context, tx *tx, alvo
 		}
 		if ach.Valid {
 			it.achJSON = ach.String
+		}
+		if id, e := refs.IdentidadePR(it.pr); e == nil {
+			it.pr = id
 		}
 		if prev, ok := porPR[it.pr]; !ok || it.versao > prev.versao || (it.versao == prev.versao && it.id > prev.id) {
 			porPR[it.pr] = it

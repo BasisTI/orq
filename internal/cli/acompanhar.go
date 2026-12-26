@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/BasisTI/orq/internal/acompanhamento"
@@ -42,7 +43,7 @@ func (a *App) usAcompanharCmd() *cobra.Command {
 func (a *App) cmdAcompanhar(porUS bool) *cobra.Command {
 	var consumidor, titular string
 	var limiteS, limiteLote, margemReservaS int
-	var ateMudanca, continuo, somenteLeitura, exclusivo, confirmarAuto, verificarReservas bool
+	var todas, ateMudanca, continuo, somenteLeitura, exclusivo, confirmarAuto, verificarReservas bool
 
 	uso := "acompanhar [<id>]"
 	short := "Acompanha mudanças relevantes da onda por eventos com cursor persistente (API v19+)"
@@ -58,6 +59,9 @@ func (a *App) cmdAcompanhar(porUS bool) *cobra.Command {
 		Short: short,
 		Args:  argsValidator,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if todas && (len(args) > 0 || exclusivo && strings.TrimSpace(titular) == "") {
+				return usoErr("--todas exige onda implícita e --exclusivo exige --titular")
+			}
 			ctx := cmd.Context()
 			st, err := a.store(ctx)
 			if err != nil {
@@ -66,6 +70,9 @@ func (a *App) cmdAcompanhar(porUS bool) *cobra.Command {
 			coord, err := a.coordOpcional(ctx, st)
 			if err != nil {
 				return err
+			}
+			if todas && coord == nil {
+				return usoErr("--todas exige coordenador registrado ou --coord")
 			}
 			var onda int64
 			var usPtr *refs.US
@@ -113,6 +120,9 @@ func (a *App) cmdAcompanhar(porUS bool) *cobra.Command {
 				ConfirmarAuto:    confirmarAuto && !somenteLeitura,
 			}
 
+			if todas {
+				return acompanhamento.AcompanharTodas(ctx, st, acompanhamento.OpcoesOndas{OpcoesConsumidor: opts, Continuo: continuo}, func(r acompanhamento.ResultadoOndas) error { return a.emitirOndas(r, continuo) })
+			}
 			// B1: onLote é SEMPRE fornecido (modo comum e modo contínuo) para que a saída
 			// seja efetivamente gravada e verificada ANTES de ConfirmarCursorAcompanhamento.
 			// Se stdout falhar (ex.: /dev/full), Acompanhar retorna erro sem confirmar cursor.
@@ -151,6 +161,9 @@ func (a *App) cmdAcompanhar(porUS bool) *cobra.Command {
 		},
 	}
 
+	if !porUS {
+		cmd.Flags().BoolVar(&todas, "todas", false, "acompanha todas as ondas abertas do coordenador (API v21+)")
+	}
 	cmd.Flags().StringVar(&consumidor, "consumidor", "coordenador", "identificador do consumidor para o cursor persistente")
 	cmd.Flags().IntVar(&limiteS, "limite-s", 30, "limite máximo da espera em segundos (máx. 7200)")
 	cmd.Flags().IntVar(&limiteLote, "limite", 50, "máximo de eventos por lote (máx. 200)")

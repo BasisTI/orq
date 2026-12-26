@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
 )
 
@@ -152,6 +153,8 @@ type EventoAcompanhamento struct {
 // EvidenciaObservacaoLocal é o contrato fechado e sanitizado aceito de produtores locais.
 // Nunca transporta caminhos locais brutos, comandos de shell, sessão bruta, texto livre ou segredos.
 type EvidenciaObservacaoLocal struct {
+	ModificadoEm   string `json:"modificado_em,omitempty"`
+	SomenteMetrica bool   `json:"somente_metrica,omitempty"`
 	// Identidade de artefato/relatório (hashes e metadados verificáveis)
 	RelatorioHash      string `json:"relatorio_hash,omitempty"`
 	RelatorioPapel     string `json:"relatorio_papel,omitempty"`
@@ -180,6 +183,8 @@ type EvidenciaObservacaoLocal struct {
 // EstadoObservacaoLocal persiste o acompanhamento por tentativa na Store para sobreviver a reinícios
 // (inclusive durante a janela de graça pós-background).
 type EstadoObservacaoLocal struct {
+	PaneObservado    string  `json:"pane_observado,omitempty"`
+	SessaoObservada  string  `json:"sessao_observada,omitempty"`
 	MaquinaID        int64   `json:"maquina_id"`
 	OndaID           int64   `json:"onda_id"`
 	Projeto          string  `json:"projeto"`
@@ -628,6 +633,10 @@ func validarRelatorioVigenteTentativaTx(ctx context.Context, tx *tx, ondaID int6
 		if json.Unmarshal([]byte(raw), &ev) != nil {
 			continue
 		}
+		if ev["somente_metrica"] == true {
+			continue
+		}
+
 		if str(ev, "relatorio_papel") != "revisao" {
 			continue
 		}
@@ -645,7 +654,7 @@ func validarRelatorioVigenteTentativaTx(ctx context.Context, tx *tx, ondaID int6
 		if v, okVer := num(ev, "versao_entrega"); okVer && v > 0 && int(v) != versao {
 			continue
 		}
-		if evPR := str(ev, "pr_url"); evPR != "" && !strings.EqualFold(evPR, strings.TrimSpace(prURL)) {
+		if evPR := str(ev, "pr_url"); evPR != "" && !mesmaPRObservada(evPR, prURL) {
 			continue
 		}
 		if evSHA := str(ev, "sha_alvo"); evSHA != "" && !strings.EqualFold(evSHA, strings.TrimSpace(sha)) {
@@ -694,6 +703,16 @@ func NormalizarVereditoRevisao(bruto string) (string, bool) {
 
 func sanitizarEvidenciaLocal(ev EvidenciaObservacaoLocal) (map[string]any, error) {
 	m := map[string]any{}
+	if ev.ModificadoEm != "" {
+		t, err := time.Parse(time.RFC3339, ev.ModificadoEm)
+		if err != nil {
+			return nil, usoAcomp("modificado_em inválido")
+		}
+		m["modificado_em"] = t.UTC().Format(time.RFC3339)
+	}
+	if ev.SomenteMetrica {
+		m["somente_metrica"] = true
+	}
 	if ev.RelatorioHash != "" {
 		if !validarHexSHA(ev.RelatorioHash, false) {
 			return nil, usoAcomp("relatorio_hash deve ser SHA-256 hexadecimal de 64 caracteres")
@@ -736,7 +755,13 @@ func sanitizarEvidenciaLocal(ev EvidenciaObservacaoLocal) (map[string]any, error
 		if !strings.HasPrefix(ev.PRURL, "http://") && !strings.HasPrefix(ev.PRURL, "https://") {
 			return nil, usoAcomp("pr_url deve ser URL HTTP(S) válida")
 		}
-		m["pr_url"] = textoGuardavel(ev.PRURL)
+		// O evento expõe a rota da forja. A identidade para comparação
+		// não é uma URL de acesso nem a chave do cache de MR.
+		mr, err := refs.ParseMR(ev.PRURL)
+		if err != nil {
+			return nil, usoAcomp("pr_url deve identificar uma PR ou MR válida")
+		}
+		m["pr_url"] = textoGuardavel(mr.URL)
 	}
 	if ev.VersaoEntrega > 0 {
 		m["versao_entrega"] = ev.VersaoEntrega
@@ -770,10 +795,11 @@ func sanitizarEvidenciaLocal(ev EvidenciaObservacaoLocal) (map[string]any, error
 		m["duracao_parado_s"] = *ev.DuracaoParadoS
 	}
 	if ev.FimTestesEm != "" {
-		if _, err := time.Parse(time.RFC3339, ev.FimTestesEm); err != nil {
+		fim, err := time.Parse(time.RFC3339, ev.FimTestesEm)
+		if err != nil {
 			return nil, usoAcomp("fim_testes_em deve estar em RFC 3339 UTC")
 		}
-		m["fim_testes_em"] = ev.FimTestesEm
+		m["fim_testes_em"] = fim.UTC().Format(time.RFC3339)
 	}
 	if ev.Fonte != "" {
 		switch ev.Fonte {
@@ -838,6 +864,29 @@ func acaoParaObservacaoLocal(tipo string, ev EvidenciaObservacaoLocal) string {
 	}
 }
 
+// identidadePRSQL recebe apenas expressões SQL fixas sobre rotas de ParseMR.
+// Espelha refs.IdentidadePR nos joins de registros históricos e atuais.
+// Preserve portas não padrão (inclusive em IPv6) e a URL original do cache.
+func identidadePRSQL(campo string) string {
+	return `regexp_replace(regexp_replace(lower(trim(` + campo + `)),
+ '^https?://([^/]+?)[.]?:0*([0-9]+)/', 'https://\1:\2/'),
+ '^https?://([^/]+?)[.]?(:0*(80|443))?/', 'https://\1/')`
+}
+
+func identidadeObservada(url string) string {
+	id, _ := canonicalizarURLPR(url)
+	return id
+}
+
+func mesmaPRObservada(a, b string) bool {
+	x, err := refs.IdentidadePR(a)
+	if err != nil {
+		return false
+	}
+	y, err := refs.IdentidadePR(b)
+	return err == nil && x == y
+}
+
 func chaveDedupObservacaoLocal(ondaID int64, projeto string, ref, ciclo, rodada int, reservaID, reservaGeracao, despachoID int64, tipo string, ev EvidenciaObservacaoLocal) string {
 	usParte := ""
 	if projeto != "" && ref > 0 {
@@ -860,7 +909,8 @@ func chaveDedupObservacaoLocal(ondaID int64, projeto string, ref, ciclo, rodada 
 		}
 		return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:%s:%s:%s", ondaID, usParte, ciclo, rodada, ev.RelatorioPapel, tipo, ev.SHAAlvo, ev.RelatorioHash)
 	case TipoEventoRelatorioInvalido:
-		return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:%s:%s", ondaID, usParte, ciclo, rodada, tipo, ev.RelatorioHash, ev.MotivoCodigo)
+		// O mesmo arquivo pode ser rejeitado em PRs, tentativas e versões distintas.
+		return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:res%d:g%d:d%d:v%d:%q:%s:%s", ondaID, usParte, ciclo, rodada, tipo, reservaID, reservaGeracao, despachoID, max(1, ev.VersaoEntrega), identidadeObservada(ev.PRURL), ev.RelatorioHash, ev.MotivoCodigo)
 	case TipoEventoFimBackground:
 		return fmt.Sprintf("obs:%d:%s:c%d:r%d:res%d:g%d:%s:%s", ondaID, usParte, ciclo, rodada, reservaID, reservaGeracao, tipo, ev.FimTestesEm)
 	case TipoEventoWorkerParado, TipoEventoWorkerBloqueado, TipoEventoPaneSumido:
@@ -876,6 +926,26 @@ func chaveDedupObservacaoLocal(ondaID int64, projeto string, ref, ciclo, rodada 
 // titularidade, máquina vinculada, onda, US, ciclo, reserva, geração e destino reais.
 // Nunca aceita tipos centrais nem chave de deduplicação livre do cliente.
 func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs ObservacaoLocalAcompanhamento) (EventoAcompanhamento, bool, error) {
+	return s.registrarObservacao(ctx, obs, false)
+}
+
+// RegistrarEntregaVencida repete a validação da tentativa sem produzir evento
+// confirmável, recomendação de transição ou renovação da reserva.
+func (s *Store) RegistrarEntregaVencida(ctx context.Context, obs ObservacaoLocalAcompanhamento) error {
+	if obs.Tipo != TipoEventoRelatorioEntregue || obs.ReservaID <= 0 || obs.Ciclo <= 0 {
+		return usoAcomp("informe a entrega, a reserva e o ciclo")
+	}
+	_, _, err := s.registrarObservacao(ctx, obs, true)
+	return err
+}
+
+func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcompanhamento, vencida bool) (EventoAcompanhamento, bool, error) {
+	if v, ok := VersaoAPIDoContexto(ctx); ok && v < APIMarcos && (obs.Evidencia.ModificadoEm != "" || obs.Evidencia.SomenteMetrica) {
+		return EventoAcompanhamento{}, false, usoAcomp("modificado_em e somente_metrica exigem API v24")
+	}
+	if vencida && obs.Evidencia.SomenteMetrica {
+		return EventoAcompanhamento{}, false, usoAcomp("entrega histórica não é uma observação de reserva vencida")
+	}
 	if !tiposObservacaoLocalPermitidos[obs.Tipo] {
 		return EventoAcompanhamento{}, false, conflito("tipo_observacao_invalido",
 			fmt.Sprintf("tipo %q não é aceito como observação local; fatos centrais são gerados pela Store", obs.Tipo),
@@ -888,6 +958,10 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 	if err != nil {
 		return EventoAcompanhamento{}, false, err
 	}
+	// Validações, comparações SQL e chave de replay usam os mesmos valores persistidos.
+	obs.Evidencia.ModificadoEm, _ = evMap["modificado_em"].(string)
+	obs.Evidencia.FimTestesEm, _ = evMap["fim_testes_em"].(string)
+	obs.Evidencia.PRURL, _ = evMap["pr_url"].(string)
 	if obs.Tipo == TipoEventoRelatorioEntregue {
 		if obs.US == nil || obs.US.Projeto == "" || obs.US.Ref <= 0 || obs.Rodada < 1 {
 			return EventoAcompanhamento{}, false, usoAcomp("relatorio_entregue exige US e rodada >= 1")
@@ -905,7 +979,7 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 		obs.Papel = papelEfetivo
 		obs.Evidencia.RelatorioPapel = papelEfetivo
 		evMap["relatorio_papel"] = papelEfetivo
-		if obs.Evidencia.RelatorioHash == "" || obs.Evidencia.SHAAlvo == "" {
+		if obs.Evidencia.RelatorioHash == "" || (papelEfetivo != "planejamento" && obs.Evidencia.SHAAlvo == "") {
 			return EventoAcompanhamento{}, false, usoAcomp("relatorio_entregue exige relatorio_hash (SHA-256) e sha_alvo (40 hex)")
 		}
 		if papelEfetivo == "revisao" && (obs.Evidencia.RelatorioVeredito == "" || obs.Evidencia.AchadosBloqueantes == nil || obs.Evidencia.AchadosSerios == nil) {
@@ -951,7 +1025,17 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 
 		proj, refNum := "", 0
 		ciclo := obs.Ciclo
-		if obs.US != nil && obs.US.Projeto != "" && obs.US.Ref > 0 {
+		historica := obs.Tipo == TipoEventoRelatorioEntregue && obs.Evidencia.SomenteMetrica
+		if historica {
+			if obs.US == nil || obs.DespachoID <= 0 || obs.ReservaID <= 0 || ciclo < 1 || obs.Evidencia.ModificadoEm == "" {
+				return usoAcomp("entrega histórica exige despacho, reserva, ciclo e modificado_em")
+			}
+			if _, err := validarMaquinaDaOnda(ctx, tx, obs.OndaID); err != nil {
+				return err
+			}
+			proj, refNum = obs.US.Projeto, obs.US.Ref
+			obs.EstadoLocal = nil
+		} else if obs.US != nil && obs.US.Projeto != "" && obs.US.Ref > 0 {
 			alvo, err := operarUS(ctx, tx, *obs.US, nil)
 			if err != nil {
 				return err
@@ -1021,12 +1105,24 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 				if errR != nil {
 					return errR
 				}
-				if rAtual.Estado != ReservaAtiva {
+				if historica {
+					fim := rAtual.VenceEm
+					if rAtual.LiberadaEm != nil && *rAtual.LiberadaEm < fim {
+						fim = *rAtual.LiberadaEm
+					}
+					if obs.Evidencia.ModificadoEm > fim || obs.Evidencia.ModificadoEm < rAtual.CriadaEm {
+						return usoAcomp("arquivo fora da vigência da tentativa")
+					}
+				}
+				if !historica && (rAtual.Estado != ReservaAtiva || rAtual.LiberadaEm != nil) {
 					return conflito(CodigoReservaNaoAtiva,
 						fmt.Sprintf("reserva %d da tentativa está %s; a entrega não pode mais gerar decisão", obs.ReservaID, rAtual.Estado),
 						"reconcilie a tentativa vigente antes de aceitar a entrega")
 				}
-				if rAtual.VenceEm <= s.agora() {
+				if vencida && rAtual.VenceEm > s.agora() {
+					return conflito("reserva_vigente", "a reserva ainda está vigente", "use a observação normal")
+				}
+				if !historica && !vencida && rAtual.VenceEm <= s.agora() {
 					return conflito(CodigoReservaNaoAtiva,
 						fmt.Sprintf("reserva %d da tentativa venceu em %s; a entrega não pode mais gerar decisão", obs.ReservaID, rAtual.VenceEm),
 						"renove a reserva ou obtenha uma nova tentativa antes de aceitar a entrega")
@@ -1107,7 +1203,7 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 			}
 			if despSessaoID != "" {
 				sessObs := strings.TrimSpace(obs.SessaoID)
-				if obs.Tipo == TipoEventoRelatorioEntregue && sessObs == "" {
+				if !historica && obs.Tipo == TipoEventoRelatorioEntregue && sessObs == "" {
 					return conflito("sessao_obrigatoria_do_despacho",
 						fmt.Sprintf("despacho %d exige confirmação da sessão vinculada", obs.DespachoID),
 						"informe a sessão observada do worker para validar a entrega")
@@ -1124,7 +1220,7 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 						fmt.Sprintf("despacho %d exige confirmação da PR canônica %s", obs.DespachoID, despPRURL),
 						"valide o relatório contra a PR canônica do despacho")
 				}
-				if !strings.EqualFold(strings.TrimSpace(despPRURL), strings.TrimSpace(obs.Evidencia.PRURL)) {
+				if !mesmaPRObservada(despPRURL, obs.Evidencia.PRURL) {
 					return conflito("pr_divergente_do_despacho",
 						fmt.Sprintf("pr_url %s diverge da PR %s do despacho %d", obs.Evidencia.PRURL, despPRURL, obs.DespachoID),
 						"valide o relatório contra a PR canônica do despacho")
@@ -1158,7 +1254,7 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 			evMap["versao_entrega"] = 1
 		}
 		// B6: em relatorio_entregue, validar PR canônica e SHA contra as MRs conhecidas da US.
-		if obs.Tipo == TipoEventoRelatorioEntregue && proj != "" && refNum > 0 && obs.Evidencia.SHAAlvo != "" {
+		if !historica && obs.Tipo == TipoEventoRelatorioEntregue && proj != "" && refNum > 0 && obs.Evidencia.SHAAlvo != "" {
 			rowsMR, errMR := tx.QueryContext(ctx, `SELECT m.url, COALESCE(c.valor, '') FROM mr m
 				LEFT JOIN cache c ON c.fonte = ? AND c.chave = m.url
 				WHERE m.projeto = ? AND m.ref = ?`, FonteMR, proj, refNum)
@@ -1173,37 +1269,43 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 			var shasMR []string
 			for rowsMR.Next() {
 				var murl, raw string
-				if rowsMR.Scan(&murl, &raw) == nil {
-					item := mrConhecida{url: strings.TrimSpace(murl)}
-					if raw != "" {
-						var vc valorMRCache
-						if json.Unmarshal([]byte(raw), &vc) == nil && vc.SHA != "" {
-							item.sha = strings.ToLower(vc.SHA)
-							shasMR = append(shasMR, item.sha)
-						}
-					}
-					mrs = append(mrs, item)
+				if err := rowsMR.Scan(&murl, &raw); err != nil {
+					rowsMR.Close()
+					return err
 				}
+				item := mrConhecida{url: strings.TrimSpace(murl)}
+				if raw != "" {
+					if vc, ok := s.lerValorMRCache([]byte(raw)); ok && vc.SHA != "" {
+						item.sha = strings.ToLower(vc.SHA)
+						shasMR = append(shasMR, item.sha)
+					}
+				}
+				mrs = append(mrs, item)
 			}
 			rowsMR.Close()
+			if err := rowsMR.Err(); err != nil {
+				return err
+			}
 			prInf := strings.TrimSpace(obs.Evidencia.PRURL)
 			if prInf != "" {
-				var mrBateu *mrConhecida
-				for i := range mrs {
-					if strings.EqualFold(mrs[i].url, prInf) {
-						mrBateu = &mrs[i]
-						break
+				encontrada := false
+				for _, mr := range mrs {
+					if !mesmaPRObservada(mr.url, prInf) {
+						continue
+					}
+					encontrada = true
+					// Confira todas as grafias registradas. Um cache divergente
+					// não pode ser ocultado pela ordem de leitura das linhas.
+					if mr.sha != "" && !strings.EqualFold(mr.sha, obs.Evidencia.SHAAlvo) {
+						return conflito("sha_divergente_da_mr",
+							fmt.Sprintf("sha_alvo %s diverge da cabeça %s da PR %s", obs.Evidencia.SHAAlvo, mr.sha, mr.url),
+							"revalide o relatório contra o SHA atual da PR/MR")
 					}
 				}
-				if mrBateu == nil {
+				if !encontrada {
 					return conflito("pr_divergente_da_mr",
 						fmt.Sprintf("pr_url %s não corresponde a nenhuma PR/MR registrada da US %s/%d", prInf, proj, refNum),
 						"valide o relatório contra a PR canônica registrada da US")
-				}
-				if mrBateu.sha != "" && !strings.EqualFold(mrBateu.sha, obs.Evidencia.SHAAlvo) {
-					return conflito("sha_divergente_da_mr",
-						fmt.Sprintf("sha_alvo %s diverge da cabeça %s da PR %s", obs.Evidencia.SHAAlvo, mrBateu.sha, mrBateu.url),
-						"revalide o relatório contra o SHA atual da PR/MR")
 				}
 			} else if len(shasMR) > 0 {
 				bateu := false
@@ -1221,6 +1323,83 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 			}
 		}
 
+		var medicao *marco
+		if (obs.Tipo == TipoEventoRelatorioEntregue || obs.Tipo == TipoEventoFimBackground) && obs.ReservaID > 0 && obs.ReservaGeracao > 0 && obs.Rodada > 0 && obs.Papel != "" {
+			m := marco{ciclo, obs.Rodada, obs.Papel, referenciaReserva(obs.ReservaID, obs.Evidencia.PRURL)}
+			if obs.DespachoID > 0 {
+				d, err := lerDespachoExecucaoRow(tx.QueryRowContext(ctx, "SELECT "+colsDespachoExecucao+" FROM despacho_execucao WHERE id=?", obs.DespachoID))
+				if err != nil {
+					return err
+				}
+				if d.Ciclo != ciclo || d.ReservaID == nil || *d.ReservaID != obs.ReservaID || d.EnviadoEm == nil {
+					if historica {
+						return usoAcomp("tentativa histórica não comprovada")
+					}
+				} else {
+					instante := obs.Evidencia.ModificadoEm
+					if obs.Tipo == TipoEventoFimBackground {
+						instante = obs.Evidencia.FimTestesEm
+					}
+					if instante != "" && instante < *d.EnviadoEm {
+						return usoAcomp("arquivo anterior ao envio")
+					}
+					if d.PRURL != "" || obs.Evidencia.PRURL == "" {
+						m.ref = refDesp(d)
+					}
+					medicao = &m
+				}
+			} else {
+				var valida bool
+				limiteArquivo := obs.Evidencia.ModificadoEm
+				if obs.Tipo == TipoEventoFimBackground {
+					limiteArquivo = obs.Evidencia.FimTestesEm
+				}
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM reserva r JOIN us u ON u.onda_id=r.onda_id AND u.projeto=r.projeto AND u.ref=r.ref
+ WHERE r.id=? AND r.papel=? AND u.ciclo=? AND (u.rodada=? AND u.papel=r.papel OR EXISTS(
+ SELECT 1 FROM despacho_controle dc WHERE dc.reserva_id=r.id AND dc.onda_id=r.onda_id AND dc.ciclo=u.ciclo AND dc.papel=r.papel AND dc.rodada=? AND NOT dc.divergencia)) AND r.criada_em<=?)`, obs.ReservaID, obs.Papel, ciclo, obs.Rodada, obs.Rodada, limiteArquivo).Scan(&valida); err != nil {
+					return err
+				}
+				if valida {
+					medicao = &m
+				}
+			}
+			if medicao != nil {
+				evMap["referencia_marco"] = m.ref
+			}
+		}
+		if vencida {
+			// A observação tardia não entra na fila da #149. Fixar a posição
+			// relativa aos eventos já registrados, inclusive dentro do mesmo segundo.
+			var apos int64
+			if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(seq),0) FROM acompanhamento_evento WHERE onda_id=?`, obs.OndaID).Scan(&apos); err != nil {
+				return err
+			}
+			evMap["apos_seq"] = apos
+			// Derivar a identidade da tentativa validada, sem aceitar outro alvo
+			// enviado no estado local nem persistir sessão ou pane do produtor.
+			if obs.EstadoLocal != nil {
+				st := *obs.EstadoLocal
+				st.ReservaID, st.ReservaGeracao = obs.ReservaID, obs.ReservaGeracao
+				st.Rodada, st.Papel = obs.Rodada, obs.Papel
+				st.EstadoObservado = ObsEstadoEntregaTardia
+				st.RelatorioHash = &obs.Evidencia.RelatorioHash
+				if err := s.gravarEstadoObservacaoTx(ctx, tx, maqEfetiva, obs.OndaID, proj, refNum, ciclo, st); err != nil {
+					return err
+				}
+			}
+			hist, err := s.obterOuCriarHistoriaTx(ctx, tx)
+			if err != nil {
+				return err
+			}
+			raw, err := json.Marshal(evMap)
+			if err != nil {
+				return err
+			}
+			chave := calcularEventoUID(hist, chaveDedupObservacaoLocal(obs.OndaID, proj, refNum, ciclo, obs.Rodada, obs.ReservaID, obs.ReservaGeracao, obs.DespachoID, obs.Tipo, obs.Evidencia)+":"+identidadeObservada(obs.Evidencia.PRURL)+":"+strings.ToLower(obs.Evidencia.RelatorioHash))
+			_, err = tx.ExecContext(ctx, `INSERT INTO vigilancia_entrega(onda_id,maquina_id,geracao_historia,projeto,ref,ciclo,rodada,chave,evidencia_json,registrado_em)
+ VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`, obs.OndaID, maqEfetiva, hist, proj, refNum, ciclo, obs.Rodada, chave, string(raw), s.agora())
+			return err
+		}
 		// Persiste estado local por tentativa (para sobreviver a reinício durante janela de graça).
 		if obs.EstadoLocal != nil && proj != "" && refNum > 0 && ciclo >= 1 && obs.EstadoLocal.Rodada >= 1 && obs.EstadoLocal.Papel != "" {
 			if err := s.gravarEstadoObservacaoTx(ctx, tx, maqEfetiva, obs.OndaID, proj, refNum, ciclo, *obs.EstadoLocal); err != nil {
@@ -1229,9 +1408,20 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 		}
 
 		chave := chaveDedupObservacaoLocal(obs.OndaID, proj, refNum, ciclo, obs.Rodada, obs.ReservaID, obs.ReservaGeracao, obs.DespachoID, obs.Tipo, obs.Evidencia)
+		if historica {
+			// Se a entrega ativa já foi persistida, um ciclo posterior à liberação
+			// continua usando a chave original, inclusive para detectar divergência.
+			var existe bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM acompanhamento_evento WHERE chave_dedup=?)", chave).Scan(&existe); err != nil {
+				return err
+			}
+			if !existe {
+				chave = "historico:" + chave
+			}
+		}
 		acao := acaoParaObservacaoLocal(obs.Tipo, obs.Evidencia)
 		// B6: nunca sugerir executar_transicao sem vínculo de tentativa comprovado (despacho ou reserva+geração).
-		if obs.Tipo == TipoEventoRelatorioEntregue && !temVinculoDespacho && !temVinculoReserva {
+		if historica || (obs.Tipo == TipoEventoRelatorioEntregue && !temVinculoDespacho && !temVinculoReserva) {
 			acao = ""
 		}
 		out, novo, err = s.emitirEventoAcompanhamentoTx(ctx, tx, novoEventoAcomp{
@@ -1271,7 +1461,7 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 						evInv[k] = v
 					}
 				}
-				evidInv := EvidenciaObservacaoLocal{RelatorioHash: hashNovo, MotivoCodigo: MotivoResultadoDivergenteTentativa}
+				evidInv := EvidenciaObservacaoLocal{PRURL: obs.Evidencia.PRURL, VersaoEntrega: obs.Evidencia.VersaoEntrega, RelatorioHash: hashNovo, MotivoCodigo: MotivoResultadoDivergenteTentativa}
 				out, novo, err = s.emitirEventoAcompanhamentoTx(ctx, tx, novoEventoAcomp{
 					chaveDedup:   chaveDedupObservacaoLocal(obs.OndaID, proj, refNum, ciclo, obs.Rodada, obs.ReservaID, obs.ReservaGeracao, obs.DespachoID, TipoEventoRelatorioInvalido, evidInv),
 					ondaID:       obs.OndaID,
@@ -1287,6 +1477,29 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 					maquinaID:    maqEfetiva,
 				})
 			}
+		}
+		if historica {
+			out.AcaoPossivel = ""
+		}
+		if err == nil && medicao != nil && out.Tipo == obs.Tipo {
+			tipo := tipoEntrega(obs.Papel)
+			if obs.Tipo == TipoEventoFimBackground {
+				tipo = "fim_testes"
+			}
+			a := usAlvo{US: refs.US{Projeto: proj, Ref: refNum}, ondaID: obs.OndaID}
+			var sha *string
+			if obs.Evidencia.SHAAlvo != "" {
+				sha = &obs.Evidencia.SHAAlvo
+			}
+			if historica {
+				causa := "entrega_historica"
+				return s.registrarMarcoTx(ctx, tx, a, *medicao, tipo, "", sha, &causa)
+			}
+			origem := ""
+			if tipo == "fim_testes" {
+				origem = obs.Evidencia.FimTestesEm
+			}
+			return s.marcoTx(ctx, tx, a, *medicao, tipo, origem, sha)
 		}
 		return err
 	})
@@ -1306,10 +1519,14 @@ func (s *Store) gravarEstadoObservacaoTx(ctx context.Context, tx *tx, maquinaID,
 	_, err := tx.ExecContext(ctx, `INSERT INTO acompanhamento_observacao_estado
 		(chave_alvo, maquina_id, onda_id, projeto, ref, ciclo, rodada, papel, reserva_id, reserva_geracao,
 		 estado_observado, com_filhos, parado_desde, pos_bg_desde, fim_testes_em, falhas_estado, falhas_filhos,
-		 alerta_superado_em, relatorio_hash, atualizado_em)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 alerta_superado_em, relatorio_hash, atualizado_em,vinculo_verificado)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, EXISTS (
+ SELECT 1 FROM reserva r LEFT JOIN despacho_execucao d ON d.reserva_id=r.id
+ WHERE r.id=? AND r.geracao=? AND r.pane_id=? AND r.pane_id<>'' AND
+ (d.id IS NULL OR (d.pane_id=r.pane_id AND d.sessao_id=? AND d.sessao_id<>'' AND d.ciclo=? AND d.rodada=? AND d.estado='enviado'))))
 		ON CONFLICT (chave_alvo) DO UPDATE SET
-		 estado_observado = EXCLUDED.estado_observado,
+		 vinculo_verificado=EXCLUDED.vinculo_verificado,
+ estado_observado = EXCLUDED.estado_observado,
 		 com_filhos = EXCLUDED.com_filhos,
 		 parado_desde = EXCLUDED.parado_desde,
 		 pos_bg_desde = EXCLUDED.pos_bg_desde,
@@ -1321,7 +1538,7 @@ func (s *Store) gravarEstadoObservacaoTx(ctx context.Context, tx *tx, maquinaID,
 		 atualizado_em = EXCLUDED.atualizado_em`,
 		chave, maquinaID, ondaID, projeto, ref, ciclo, st.Rodada, st.Papel, st.ReservaID, st.ReservaGeracao,
 		st.EstadoObservado, st.ComFilhos, st.ParadoDesde, st.PosBGDesde, st.FimTestesEm, st.FalhasEstado, st.FalhasFilhos,
-		st.AlertaSuperadoEm, st.RelatorioHash, agora)
+		st.AlertaSuperadoEm, st.RelatorioHash, agora, st.ReservaID, st.ReservaGeracao, st.PaneObservado, st.SessaoObservada, ciclo, st.Rodada)
 	return err
 }
 
@@ -1428,7 +1645,8 @@ func (s *Store) VerificarReservasAcompanhamento(ctx context.Context, ondaID int6
 		margem = MargemReservaVencerPadrao
 	}
 	var emitidos []EventoAcompanhamento
-	err := s.escrever(ctx, func(tx *tx) error {
+	pendente := false
+	verificar := func(tx *tx, gravar bool) error {
 		if err := operarOnda(ctx, tx, ondaID); err != nil {
 			return err
 		}
@@ -1475,13 +1693,24 @@ func (s *Store) VerificarReservasAcompanhamento(ctx context.Context, ondaID int6
 			} else {
 				continue
 			}
+			chave := fmt.Sprintf("central:res:%d:g%d:%s:%s", it.id, it.geracao, it.venceEm, tipo)
+			if !gravar {
+				var existe bool
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM acompanhamento_evento WHERE chave_dedup = ?)`, chave).Scan(&existe); err != nil {
+					return err
+				}
+				if !existe {
+					pendente = true
+					return nil
+				}
+				continue
+			}
 			var emEnvioOuIncerto bool
 			var cnt int
 			if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM despacho_execucao
 				WHERE reserva_id = ? AND estado IN ('em_envio', 'entrega_incerta')`, it.id).Scan(&cnt); err == nil && cnt > 0 {
 				emEnvioOuIncerto = true
 			}
-			chave := fmt.Sprintf("central:res:%d:g%d:%s:%s", it.id, it.geracao, it.venceEm, tipo)
 			ev, novo, err := s.emitirEventoAcompanhamentoTx(ctx, tx, novoEventoAcomp{
 				chaveDedup: chave,
 				ondaID:     ondaID,
@@ -1508,7 +1737,12 @@ func (s *Store) VerificarReservasAcompanhamento(ctx context.Context, ondaID int6
 			}
 		}
 		return nil
-	})
+	}
+	// A espera longa ociosa não disputa a trava de escrita do esquema.
+	err := s.ler(ctx, func(tx *tx) error { return verificar(tx, false) })
+	if err == nil && pendente {
+		err = s.escrever(ctx, func(tx *tx) error { return verificar(tx, true) })
+	}
 	if err == nil && len(emitidos) > 0 {
 		s.acompNotif.acordar()
 	}
@@ -1547,15 +1781,29 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 
 	// S4: resolve ondaID inclusive quando o chamador filtrou por --us sem --onda, antes de
 	// verificar reservas próximas de vencer/vencidas.
-	if req.VerificarReservas && !req.SomenteLeituraPura {
+	if !req.SomenteLeituraPura {
 		ondaRes := req.OndaID
-		if ondaRes <= 0 && req.US != nil && req.US.Projeto != "" && req.US.Ref > 0 {
-			_ = s.ler(ctx, func(tx *tx) error {
-				if alvo, err := resolverUS(ctx, tx, *req.US, coord); err == nil {
+		if ondaRes <= 0 {
+			err := s.ler(ctx, func(tx *tx) error {
+				if req.US != nil && req.US.Projeto != "" && req.US.Ref > 0 {
+					alvo, err := resolverUS(ctx, tx, *req.US, coord)
+					if err != nil {
+						return err
+					}
 					ondaRes = alvo.ondaID
+				} else if coord != nil && strings.TrimSpace(coord.Nome) != "" {
+					o, err := s.ondaAbertaTx(ctx, tx, coord.Nome)
+					if err != nil {
+						return err
+					}
+					ondaRes = o.ID
 				}
 				return nil
 			})
+			if err != nil {
+				return RespostaAcompanhamento{}, err
+			}
+			req.OndaID = ondaRes
 		}
 		if ondaRes > 0 {
 			margem := time.Duration(req.MargemReservaS) * time.Second
@@ -1563,11 +1811,22 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 				margem = MargemReservaVencerPadrao
 			}
 			// Ignora erro de permissão de escrita para Gerente em onda alheia (Gerente segue em leitura).
-			_, _ = s.VerificarReservasAcompanhamento(ctx, ondaRes, margem)
+			if req.VerificarReservas {
+				_, _ = s.VerificarReservasAcompanhamento(ctx, ondaRes, margem)
+			}
+			if _, err := s.VerificarEsperasTecnicas(ctx, ondaRes); err != nil {
+				// Um observador em outra máquina ou com papel de comunicação ainda pode ler.
+				switch output.AsError(err).Code {
+				case CodigoSomenteComunicacao, "maquina_divergente", "banco_somente_leitura":
+				default:
+					return RespostaAcompanhamento{}, err
+				}
+			}
 		}
 	}
 
 	var resp RespostaAcompanhamento
+	var gravarOferta, renovarCobertura bool
 	executar := func(tx *tx, podeMutarCursor bool) error {
 		// 1. Resolver onda e permissões aplicando papel.go.
 		ondaID := req.OndaID
@@ -1603,7 +1862,7 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 		if err != nil {
 			return err
 		}
-		if hist == "" && podeMutarCursor {
+		if hist == "" && podeMutarCursor && perm.PodeOperar {
 			hist, err = s.obterOuCriarHistoriaTx(ctx, tx)
 			if err != nil {
 				return err
@@ -1632,13 +1891,15 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 
 		// B2: titularidade exclusiva vigente bloqueia QUALQUER oferta mutante (exclusiva ou comum,
 		// com outro titular ou sem titular) para nunca substituir o lote nem esvaziar o titular ativo.
+		renovarTitular := false
 		leaseTitularAtivo := false
 		if cursorExiste && titularAtivo != "" && titularVence != "" {
 			if tv, errT := time.Parse(time.RFC3339, titularVence); errT == nil && tv.After(s.relogio()) {
 				leaseTitularAtivo = true
+				renovarTitular = tv.Sub(s.relogio()) < LeaseTitularCursorPadrao/2
 			}
 		}
-		if leaseTitularAtivo && podeMutarCursor && perm.PodeOperar && (req.Exclusivo || req.OferecerLote) {
+		if leaseTitularAtivo && !req.SomenteLeituraPura && perm.PodeOperar && (req.Exclusivo || req.OferecerLote) {
 			if strings.TrimSpace(req.Titular) != titularAtivo {
 				return conflito("cursor_em_uso",
 					fmt.Sprintf("cursor do consumidor %q está sob titularidade ativa até %s", consumidor, titularVence),
@@ -1646,6 +1907,7 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 			}
 		}
 
+		renovarTitular = req.Exclusivo && (renovarTitular || !leaseTitularAtivo)
 		desde := cursorSeq
 		if req.DesdeSeq != nil {
 			desde = *req.DesdeSeq
@@ -1729,13 +1991,18 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 
 		// 6. Registrar oferta de lote no cursor (somente quando OferecerLote && podeMutarCursor && perm.PodeOperar).
 		oferecidoAte := cursorSeq
+		if lacuna {
+			oferecidoAte = 0
+		}
 		if len(eventos) > 0 {
 			oferecidoAte = eventos[len(eventos)-1].Seq
 		} else if reconciliar && maxSeq > oferecidoAte {
 			oferecidoAte = maxSeq
 		}
 		loteID := offeredLote
-		if req.OferecerLote && podeMutarCursor && perm.PodeOperar {
+		// Uma atualização isolada da cobertura não substitui o lote anterior.
+		gravarOferta = len(eventos) > 0 || reconciliar || req.DesdeSeq != nil || renovarTitular
+		if gravarOferta && req.OferecerLote && podeMutarCursor && perm.PodeOperar {
 			// B2: não permite oferecer lote confirmável pulando eventos entre cursorSeq e desde.
 			if !reconciliar && req.DesdeSeq != nil && *req.DesdeSeq > cursorSeq {
 				return conflito("lacuna_nao_confirmavel",
@@ -1782,6 +2049,12 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 			}
 		}
 
+		if s.ultima >= 33 && req.OferecerLote && !req.SomenteLeituraPura && perm.PodeOperar && !reconciliar && consumidor == "coordenador" {
+			renovarCobertura, err = s.cobrirVigilancia(ctx, tx, ondaID, hist, proj, refNum, ciclo, podeMutarCursor)
+			if err != nil {
+				return err
+			}
+		}
 		// 7. Montar resumo reconciliado na mesma transação quando necessário.
 		var resumo *ResumoReconciliadoAcompanhamento
 		if reconciliar {
@@ -1837,11 +2110,11 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 		return nil
 	}
 
-	var err error
-	if req.OferecerLote && !req.SomenteLeituraPura {
+	// Revalidar dentro da escrita. Sondagens ociosas preservam o lote existente.
+	err := s.ler(ctx, func(tx *tx) error { return executar(tx, false) })
+	if err == nil && req.OferecerLote && !req.SomenteLeituraPura && resp.Permissoes.PodeOperar &&
+		(gravarOferta || renovarCobertura) {
 		err = s.escrever(ctx, func(tx *tx) error { return executar(tx, true) })
-	} else {
-		err = s.ler(ctx, func(tx *tx) error { return executar(tx, false) })
 	}
 	return resp, err
 }
@@ -1890,8 +2163,7 @@ func (s *Store) marcarEventosObsoletosTx(ctx context.Context, tx *tx, ondaID int
 		for rows.Next() {
 			var u, val string
 			if rows.Scan(&u, &val) == nil && val != "" {
-				var vc valorMRCache
-				if json.Unmarshal([]byte(val), &vc) == nil && vc.SHA != "" {
+				if vc, ok := s.lerValorMRCache([]byte(val)); ok && vc.SHA != "" {
 					shaAtualMR[u] = strings.ToLower(vc.SHA)
 				}
 			}
@@ -1919,7 +2191,8 @@ func (s *Store) marcarEventosObsoletosTx(ctx context.Context, tx *tx, ondaID int
 	// S1: carrega o maior seq de relatorio_entregue e estados de atividade/superação por (US, ciclo, rodada).
 	maxSeqEntrega := map[string]int64{}
 	if rows, err := tx.QueryContext(ctx, `SELECT projeto, ref, ciclo, rodada, MAX(seq) FROM acompanhamento_evento
-		WHERE onda_id = ? AND tipo = ? GROUP BY projeto, ref, ciclo, rodada`, ondaID, TipoEventoRelatorioEntregue); err == nil {
+		WHERE onda_id = ? AND tipo = ? AND (evidencia_json::jsonb->>'somente_metrica') IS DISTINCT FROM 'true'
+		GROUP BY projeto, ref, ciclo, rodada`, ondaID, TipoEventoRelatorioEntregue); err == nil {
 		for rows.Next() {
 			var p string
 			var r, c, rod int
@@ -1945,13 +2218,14 @@ func (s *Store) marcarEventosObsoletosTx(ctx context.Context, tx *tx, ondaID int
 		rows.Close()
 	}
 
+	ciclos := map[string]int{}
 	rodadaAtualUS := map[string]int{}
-	if rows, err := tx.QueryContext(ctx, `SELECT projeto, ref, COALESCE(MAX(rodada), 0) FROM revisao_rodada
-		WHERE (projeto, ref) IN (SELECT projeto, ref FROM us WHERE onda_id = ?) GROUP BY projeto, ref`, ondaID); err == nil {
+	if rows, err := tx.QueryContext(ctx, `SELECT u.projeto,u.ref,u.ciclo,COALESCE(MAX(r.rodada),0) FROM us u LEFT JOIN revisao_rodada r USING(projeto,ref,ciclo) WHERE u.onda_id=? GROUP BY u.projeto,u.ref,u.ciclo`, ondaID); err == nil {
 		for rows.Next() {
 			var p string
-			var r, rod int
-			if rows.Scan(&p, &r, &rod) == nil {
+			var r, rod, ciclo int
+			if rows.Scan(&p, &r, &ciclo, &rod) == nil {
+				ciclos[refs.US{Projeto: p, Ref: r}.Chave()] = ciclo
 				rodadaAtualUS[refs.US{Projeto: p, Ref: r}.Chave()] = rod
 			}
 		}
@@ -1961,6 +2235,13 @@ func (s *Store) marcarEventosObsoletosTx(ctx context.Context, tx *tx, ondaID int
 	for i := range eventos {
 		ev := &eventos[i]
 		switch ev.Tipo {
+		case esperaIncompleta, esperaVencida:
+			var atual bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM espera_tecnica WHERE onda_id=? AND id=? AND geracao=? AND encerrada_em IS NULL AND escalada_em IS NOT NULL)`, ondaID, ev.Evidencia["espera_id"], ev.Evidencia["geracao"]).Scan(&atual); err != nil || !atual {
+				ev.Obsoleto = true
+				ev.MotivoObsoleto = "reavaliacao_superada"
+				ev.AcaoPossivel = AcaoIgnorarObsoleto
+			}
 		case TipoEventoCIResultado:
 			mrURL, _ := ev.Evidencia["mr_url"].(string)
 			shaEv, _ := ev.Evidencia["sha"].(string)
@@ -2008,7 +2289,11 @@ func (s *Store) marcarEventosObsoletosTx(ctx context.Context, tx *tx, ondaID int
 				}
 			}
 		case TipoEventoRelatorioEntregue, TipoEventoRelatorioInvalido:
-			if ev.US != "" && ev.Rodada > 0 {
+			if ev.Ciclo > 0 && ciclos[ev.US] > ev.Ciclo {
+				ev.Obsoleto = true
+				ev.MotivoObsoleto = "ciclo_superado"
+				ev.AcaoPossivel = AcaoIgnorarObsoleto
+			} else if ev.US != "" && ev.Rodada > 0 {
 				if rodAtual, ok := rodadaAtualUS[ev.US]; ok && ev.Rodada < rodAtual {
 					ev.Obsoleto = true
 					ev.MotivoObsoleto = "rodada_superada"

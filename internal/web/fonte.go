@@ -11,8 +11,11 @@ import (
 // o projeto multi-máquina troca esta interface, não a tela. A escrita (ResponderPendencia) fica
 // no *central.Store e é a única.
 type Fonte interface {
+	ListarHistoricoOndas(context.Context, central.FiltroHistorico) (central.HistoricoOndas, error)
+	HistoricoDaOnda(context.Context, int64) (central.HistoricoUS, error)
 	Snapshot(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
 	SnapshotWeb(ctx context.Context, incluirEncerradas bool) (central.SnapshotWeb, error)
+	OndaWeb(ctx context.Context, id int64) (*central.Onda, *central.PaneCoordApresentacao, error)
 	VerOnda(ctx context.Context, id int64) (central.Onda, error)
 	VerPendencia(ctx context.Context, coord *central.Coordenador, p refs.Pend) (central.Pendencia, error)
 	HistoricoRespostas(ctx context.Context, p refs.Pend) ([]central.RespostaRegistrada, error)

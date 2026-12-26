@@ -152,7 +152,8 @@ if (process.env.ORQ_CAPTURAS) {
 }
 
 // Recarregar pelo link do aviso traz a lista nova, sem aviso.
-await Promise.all([pagina.waitForNavigation({ waitUntil: 'load' }), pagina.locator('#aviso-lista a').click()]);
+await pagina.locator('#aviso-lista a').click();
+await pagina.waitForFunction(() => !document.querySelector('#aviso-lista').textContent.trim());
 await pagina.waitForTimeout(500);
 {
   const l = await lista();

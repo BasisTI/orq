@@ -157,13 +157,5 @@ func (e *Enriquecedor) consultarMR(ctx context.Context, rawURL string, forcar bo
 	if err != nil {
 		return central.ValorMR{}, err
 	}
-	var situacaoErro *central.Erro
-	if fj, err := forjaDe(rawURL); err == nil && fj.ferramenta == "gh" && d.Estado != "mesclada" && d.Estado != "fechada" {
-		var errSit error
-		d.Pipeline, d.Aprovacao, errSit = e.F.situacaoGitHub(ctx, fj)
-		if errSit != nil {
-			situacaoErro = comoFalha(errSit).cache()
-		}
-	}
-	return central.ValorMR{Estado: d.Estado, WebURL: d.WebURL, Pipeline: d.Pipeline, Aprovacao: d.Aprovacao, SituacaoErro: situacaoErro}, nil
+	return e.F.valorMR(ctx, rawURL, d), nil
 }

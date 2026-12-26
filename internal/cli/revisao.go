@@ -285,7 +285,12 @@ func (a *App) metricasCmd() *cobra.Command {
 }
 
 func textoMetricas(w io.Writer, rel central.RelatorioMetricas) error {
-	if len(rel.PorModelo) == 0 && len(rel.Ciclos) == 0 {
+	for _, c := range rel.Classificacoes {
+		if err := textoClassificacao(w, c); err != nil {
+			return err
+		}
+	}
+	if len(rel.PorModelo) == 0 && len(rel.Ciclos) == 0 && len(rel.Classificacoes) == 0 {
 		_, err := fmt.Fprintln(w, "sem dados de revisão ou telemetria para o filtro informado")
 		return err
 	}
@@ -347,6 +352,11 @@ func textoMetricas(w io.Writer, rel central.RelatorioMetricas) error {
 			if _, err := fmt.Fprintf(w, "  %s c%d  fila=%s exec=%s fim_testes=%s ci=%s rev=%s bloq=%s resp=%s decisao=%s crit=%s ret(auto=%d,man=%d) (abertos=%d%s)\n",
 				c.US, c.Ciclo, fmtSeg(c.FilaS), fmtSeg(c.ExecucaoS), fmtSeg(c.FimTestesAteEntregaS), fmtSeg(c.EsperaCIS), fmtSeg(c.RevisaoS), fmtSeg(c.BloqueioS), fmtSeg(c.RespostaS), fmtSeg(c.TempoAteDecisaoS), fmtSeg(c.CaminhoCriticoS), c.RetomadasAutomaticas, c.RetomadasManuais, c.BloqueiosEmAberto, estadoCiclo); err != nil {
 				return err
+			}
+			for _, t := range c.TemposPorOnda {
+				if _, err := fmt.Fprintf(w, "    onda %d  execução=%s planejamento=%s revisão=%s espera=%s entrega até transição=%s (estimativas separadas no JSON, lacunas=%d)\n", t.OndaID, fmtSeg(t.Execucao.Segundos), fmtSeg(t.Planejamento.Segundos), fmtSeg(t.Revisao.Segundos), fmtSeg(t.Espera.Segundos), fmtSeg(t.EntregaAteTransicao.Segundos), t.Execucao.Lacunas+t.Planejamento.Lacunas+t.Revisao.Lacunas+t.Espera.Lacunas+t.EntregaAteTransicao.Lacunas); err != nil {
+					return err
+				}
 			}
 		}
 		r := rel.Resumo

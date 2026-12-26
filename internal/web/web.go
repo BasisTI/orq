@@ -97,6 +97,7 @@ func (s *Servidor) Handler() http.Handler {
 	mux.HandleFunc("GET /projeto/{slug}", s.projeto)
 	mux.HandleFunc("GET /vivo", s.vivo)
 	mux.HandleFunc("GET /avisos", s.avisos)
+	mux.HandleFunc("GET /ondas", s.ondas)
 	mux.HandleFunc("GET /onda/{id}", s.onda)
 	mux.HandleFunc("POST /onda/{id}/mensagens", s.enviarMensagem)
 	mux.HandleFunc("GET /saude", s.saude)
@@ -200,6 +201,7 @@ func (s *Servidor) hostPermitido(host string) bool {
 }
 
 type base struct {
+	Recorte    string
 	Titulo     string
 	Usuario    string
 	Recarregar bool
@@ -223,6 +225,7 @@ func (s *Servidor) comAbas(r *http.Request, b base, ativa string) base {
 }
 
 func (s *Servidor) comAbasSnap(r *http.Request, b base, ativa string) (base, central.Snapshot, bool) {
+	b.Recorte = recorteWeb(r)
 	snap, err := s.fonte().Snapshot(r.Context(), false)
 	if err != nil {
 		b.Abas = []Aba{

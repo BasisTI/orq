@@ -18,6 +18,7 @@ var (
 
 // US é uma User Story dentro de uma onda.
 type US struct {
+	vetoTecnico     bool
 	ID              string             `json:"id"`    // TG-215
 	Chave           string             `json:"chave"` // projeto/215
 	Projeto         string             `json:"projeto"`
@@ -49,14 +50,19 @@ type US struct {
 }
 
 func (s *Store) carregarUS(ctx context.Context, q querier, clause string, args ...any) ([]US, error) {
-	rows, err := q.QueryContext(ctx, `SELECT projeto, ref, onda_id, posicao, status, ciclo, pane_id, papel, rodada, modelo, esforco, modelo_executor, esforco_executor, modelo_revisor, esforco_revisor, espera_motivo, atualizado_em FROM us `+clause+` ORDER BY onda_id, posicao`, args...)
+	veto := "us.status <> 'done' AND " + vetoUS
+	// OpenCom também permite simular um leitor anterior à tabela de esperas.
+	if s.ultima < 34 {
+		veto = "FALSE"
+	}
+	rows, err := q.QueryContext(ctx, `SELECT projeto, ref, onda_id, posicao, status, ciclo, pane_id, papel, rodada, modelo, esforco, modelo_executor, esforco_executor, modelo_revisor, esforco_revisor, espera_motivo, atualizado_em, `+veto+` FROM us `+clause+` ORDER BY onda_id, posicao`, args...)
 	if err != nil {
 		return nil, err
 	}
 	us := []US{}
 	for rows.Next() {
 		var u US
-		if err := rows.Scan(&u.Projeto, &u.Ref, &u.OndaID, &u.Posicao, &u.Status, &u.Ciclo, &u.PaneID, &u.Papel, &u.Rodada, &u.Modelo, &u.Esforco, &u.ModeloExecutor, &u.EsforcoExecutor, &u.ModeloRevisor, &u.EsforcoRevisor, &u.EsperaMotivo, &u.AtualizadoEm); err != nil {
+		if err := rows.Scan(&u.Projeto, &u.Ref, &u.OndaID, &u.Posicao, &u.Status, &u.Ciclo, &u.PaneID, &u.Papel, &u.Rodada, &u.Modelo, &u.Esforco, &u.ModeloExecutor, &u.EsforcoExecutor, &u.ModeloRevisor, &u.EsforcoRevisor, &u.EsperaMotivo, &u.AtualizadoEm, &u.vetoTecnico); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -249,6 +255,15 @@ func papelDoModelo(m MudancaStatus, atual US) string {
 // é livre, inclusive as idas e voltas entre exec e rev, menos sair de done, que exige Forcar.
 // Sem nada a mudar, não grava nem gera evento (Alterada = false).
 func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref refs.US, m MudancaStatus) (US, bool, error) {
+	return s.atualizarStatus(ctx, coord, ref, m, nil)
+}
+func (s *Store) AtualizarStatusComEsperaTecnica(ctx context.Context, coord *Coordenador, ref refs.US, m MudancaStatus, p PedidoEspera) (US, bool, error) {
+	if m.Status != "wait" {
+		return US{}, false, uso("espera técnica exige status wait", "")
+	}
+	return s.atualizarStatus(ctx, coord, ref, m, &p)
+}
+func (s *Store) atualizarStatus(ctx context.Context, coord *Coordenador, ref refs.US, m MudancaStatus, p *PedidoEspera) (US, bool, error) {
 	if !contem(Status, m.Status) {
 		return US{}, false, uso(fmt.Sprintf("status %q inválido", m.Status), "use "+strings.Join(Status, ", "))
 	}
@@ -313,6 +328,22 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if err != nil {
 			return err
 		}
+		if s.ultima >= 34 && (m.Status == "done" || atual.Status == "wait" && m.Status != "wait") {
+			if err := validarSemEspera(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
+				return err
+			}
+		}
+		if p != nil && atual.Status == "done" {
+			return conflito("us_concluida", "reabra a US antes de atribuir espera", "")
+		}
+		if p != nil {
+			var e EsperaTecnica
+			novo, err := s.pedidoEsperaTx(ctx, tx, alvo, *p, "wait", &e)
+			if err != nil || !novo {
+				return err
+			}
+			alterada = true
+		}
 		// Autoria (tentativa, papel) e rodada efetiva resolvidas UMA vez, antes de qualquer efeito —
 		// inclusive gravar divergência — e usadas por todos os passos seguintes (R16).
 		autoria, err := s.resolverAutoriaStatusTx(ctx, tx, alvo, atual, m, temRevisao)
@@ -344,13 +375,16 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 			return errTx
 		}
 		if errNeg != nil {
-			if persistiuDiv {
+			if persistiuDiv && p == nil {
 				errDivergencia = errNeg
 				return nil
 			}
 			return errNeg
 		}
 		if efeito == efeitoStatusNoOp {
+			if p != nil && atual.Status != "wait" {
+				return conflito("transicao_invalida", "tentativa não pode mudar o status para wait", "")
+			}
 			return nil
 		}
 		if atual.Status == "done" && m.Status != "done" && !m.Forcar {
@@ -505,6 +539,9 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		// mesma transação (um motivo esquecido mostraria o oposto do que acontece).
 		limpaEspera := m.Status != "wait" && atual.EsperaMotivo != nil
 		if reabrindo {
+			if err := s.encerrarEsperasTx(ctx, tx, alvo.ondaID, alvo.coordenador, "novo ciclo", "AND projeto=? AND ref=? AND ciclo=?", alvo.Projeto, alvo.Ref, atual.Ciclo); err != nil {
+				return err
+			}
 			detalhe["forcado"] = true
 			detalhe["ciclo"] = novoCiclo
 		}
@@ -519,14 +556,15 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 					return err
 				}
 			}
+			em := s.agora()
 			// As colunas por papel recebem sempre o par resolvido; as genéricas (modelo, esforco) são
 			// substituídas por inteiro quando descrevem outro produtor ou outro pane.
 			if substituiParGenerico {
 				_, err = tx.ExecContext(ctx, `UPDATE us SET status = ?, ciclo = ?, pane_id = COALESCE(?, pane_id), papel = COALESCE(?, papel), rodada = COALESCE(?, rodada), modelo = ?, esforco = ?, modelo_executor = ?, esforco_executor = ?, modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ?
-					WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, modEfetivo, esfEfetivo, novoModExec, novoEsfExec, novoModRev, novoEsfRev, s.agora(), alvo.Projeto, alvo.Ref)
+					WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, modEfetivo, esfEfetivo, novoModExec, novoEsfExec, novoModRev, novoEsfRev, em, alvo.Projeto, alvo.Ref)
 			} else {
 				_, err = tx.ExecContext(ctx, `UPDATE us SET status = ?, ciclo = ?, pane_id = COALESCE(?, pane_id), papel = COALESCE(?, papel), rodada = COALESCE(?, rodada), modelo = COALESCE(?, modelo), esforco = COALESCE(?, esforco), modelo_executor = ?, esforco_executor = ?, modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ?
-					WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, modEfetivo, esfEfetivo, novoModExec, novoEsfExec, novoModRev, novoEsfRev, s.agora(), alvo.Projeto, alvo.Ref)
+					WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, modEfetivo, esfEfetivo, novoModExec, novoEsfExec, novoModRev, novoEsfRev, em, alvo.Projeto, alvo.Ref)
 			}
 			if err != nil {
 				return err
@@ -536,6 +574,11 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 			}
 			if err = s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.status", detalhe: detalhe}); err != nil {
 				return err
+			}
+			if m.Papel != nil && m.Rodada != nil && map[string]string{"exec": "implementacao", "plan": "planejamento", "rev": "revisao"}[m.Status] == *m.Papel && !temRevisao {
+				if err := s.inicioStatusTx(ctx, tx, alvo, novoCiclo, *m.Rodada, *m.Papel, resResolvidaID, em); err != nil {
+					return err
+				}
 			}
 		}
 		if temRevisao {
@@ -558,6 +601,11 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 			})
 			if err != nil {
 				return err
+			}
+			if resRev.Criada {
+				if err := s.fimRevisaoTx(ctx, tx, alvo, resRev.Revisao); err != nil {
+					return err
+				}
 			}
 			if resRev.Criada || resRev.Atualizada {
 				alterada = true

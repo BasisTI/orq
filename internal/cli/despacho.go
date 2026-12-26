@@ -46,7 +46,8 @@ func (a *App) lerContratoArquivo(caminho string) (central.ContratoDespacho, erro
 }
 
 func (a *App) despachoValidarCmd() *cobra.Command {
-	var caminho, onda, projeto, us, papel, sha, ateOnda string
+	var caminho, onda, projeto, us, papel, sha, ateOnda, pr string
+	var versao int
 	var rodada int
 	var reservaID int64
 	var conferirCentral bool
@@ -60,6 +61,7 @@ func (a *App) despachoValidarCmd() *cobra.Command {
 				return err
 			}
 			alvo := central.AlvoDespacho{
+				PRURL: pr, VersaoEntrega: versao,
 				Onda:    onda,
 				Projeto: projeto,
 				US:      us,
@@ -120,6 +122,8 @@ func (a *App) despachoValidarCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&caminho, "contrato", "", "caminho do JSON do contrato de seleção (ou - para stdin)")
+	cmd.Flags().StringVar(&pr, "pr", "", "URL da PR a revisar")
+	cmd.Flags().IntVar(&versao, "versao-entrega", 1, "versão da entrega a revisar")
 	cmd.Flags().Int64Var(&reservaID, "reserva", 0, "id da reserva ativa para vincular e persistir o contrato na Central")
 	cmd.Flags().StringVar(&onda, "onda", "", "onda esperada")
 	cmd.Flags().StringVar(&projeto, "projeto", "", "projeto esperado")

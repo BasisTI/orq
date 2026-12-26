@@ -826,7 +826,7 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "coordenador_divergente_no_envio"}
 				return nil
 			}
-			if bloq, ok, err := bloqueioPendenciaERecorrencia(ctx, tx, alvo.Projeto, alvo.Ref, cicloAtual); err != nil {
+			if bloq, ok, err := bloqueioPendenciaERecorrencia(ctx, tx, alvo.ondaID, alvo.Projeto, alvo.Ref, cicloAtual); err != nil {
 				return err
 			} else if ok {
 				out = bloq
@@ -909,6 +909,11 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			if papelCheck != nil && papelDespacho != nil && *papelCheck != *papelDespacho {
 				out = ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: fmt.Sprintf("papel_divergente_despacho:%s!=%s", *papelCheck, *papelDespacho)}
 				return nil
+			}
+			if s.ultima >= 36 && papelCheck != nil && *papelCheck == "revisao" {
+				if e := validarRetomadaRevisao(ctx, tx, alvo, cicloAtual, ex.Rodada, ex.ReservaID, ex.PRURL, ex.SHA, ex.VersaoEntrega); e != nil {
+					return e
+				}
 			}
 			// Sempre revalida contra os vínculos congelados da tentativa (ex.ReservaID, ex.Geracao, ex.PaneID).
 			_, _, _, imp, err := s.validarReservaAgenteTx(ctx, tx, alvo, agora, paneUS, ex.ReservaID, ex.Geracao, ex.PaneID, papelCheck, ex.SHA, ex.Rodada)
@@ -1256,7 +1261,7 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 		}
 
 		// 3. Guarda centralizada: pendência aberta (simples ou item de lote) e recorrências abertas (US #158).
-		if bloq, ok, err := bloqueioPendenciaERecorrencia(ctx, tx, alvo.Projeto, alvo.Ref, cicloAtual); err != nil {
+		if bloq, ok, err := bloqueioPendenciaERecorrencia(ctx, tx, alvo.ondaID, alvo.Projeto, alvo.Ref, cicloAtual); err != nil {
 			return err
 		} else if ok {
 			out = bloq
@@ -1346,6 +1351,11 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 			return registrarImpedimento("sessao_falhou", resIDValido)
 		}
 
+		if s.ultima >= 36 && !p.SomenteReconciliar && !p.RelatorioValido && papelEfetivo != nil && *papelEfetivo == "revisao" {
+			if e := validarRetomadaRevisao(ctx, tx, alvo, cicloAtual, p.Rodada, resIDValido, p.PRURL, p.SHA, p.VersaoEntrega); e != nil {
+				return e
+			}
+		}
 		// 6. Exclusividade contra dois coordenadores, reinício, queda após autorização (O7) e envio incerto/em_envio (S3).
 		rowAtiva := tx.QueryRowContext(ctx, `SELECT `+colsRetomada+` FROM retomada_tentativa
 			WHERE projeto = ? AND ref = ? AND ciclo = ? AND rodada = ?
@@ -1544,26 +1554,12 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 		}
 
 		// Somente após validar o despacho vivo, grava marco fim_testes se informado (O1).
-		if p.FimTestesEm != nil {
-			chaveFT := fmt.Sprintf("c%d-r%d-fim-testes", cicloAtual, p.Rodada)
-			if p.SHA != nil {
-				chaveFT = fmt.Sprintf("c%d-r%d-%s-fim-testes", cicloAtual, p.Rodada, (*p.SHA)[:min(7, len(*p.SHA))])
-			}
-			var jaFT bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM telemetria_evento WHERE projeto = ? AND ref = ? AND tipo = 'fim_testes' AND chave = ?)`,
-				alvo.Projeto, alvo.Ref, chaveFT).Scan(&jaFT); err != nil {
+		if p.FimTestesEm != nil && papelEfetivo != nil && resIDValido != nil {
+			m := marco{cicloAtual, p.Rodada, *papelEfetivo, referenciaReserva(*resIDValido, strVal(p.PRURL))}
+			if err := s.marcoTx(ctx, tx, alvo, m, "fim_testes", *p.FimTestesEm, p.SHA); err != nil {
 				return err
 			}
-			if !jaFT {
-				if _, err := tx.ExecContext(ctx, `INSERT INTO telemetria_evento
-					(projeto, ref, onda_id, ciclo, rodada, tipo, chave, origem_em, observado_em, sha)
-					VALUES (?, ?, ?, ?, ?, 'fim_testes', ?, ?, ?, ?)`,
-					alvo.Projeto, alvo.Ref, alvo.ondaID, cicloAtual, p.Rodada, chaveFT, p.FimTestesEm, agora, p.SHA); err != nil {
-					return err
-				}
-			}
 		}
-
 		// 8. Autorizar retomada.
 		tent := usadas + 1
 		paneFinal := p.PaneID
@@ -1790,6 +1786,9 @@ func (s *Store) AtualizarRetomada(ctx context.Context, coord *Coordenador, ref r
 		}
 		// B4: consome somente as versões autorizadas do lote do escopo quando o envio é comprovadamente confirmado!
 		if u.Status == StatusRetomadaEnviada {
+			if err := s.retomarPendenciasTx(ctx, tx, alvo, ex.Ciclo, agora); err != nil {
+				return err
+			}
 			var itensAut sql.NullString
 			if err := tx.QueryRowContext(ctx, `SELECT itens_autorizados_json FROM retomada_tentativa WHERE id = ?`, ex.ID).Scan(&itensAut); err != nil {
 				return err

@@ -348,8 +348,8 @@ func TestMetricas2E_CILegadaMigracaoRollbackEOrigemIncerta(t *testing.T) {
 	if rel2.Resumo.Lacunas.ObservacoesCISemCicloOrigem != 1 {
 		t.Fatalf("esperava 1 observação CI com ciclo de origem incerto (u145), veio %+v", rel2.Resumo.Lacunas)
 	}
-	if len(rel2.Ciclos) != 1 || rel2.Ciclos[0].US != "orq/144" || rel2.Ciclos[0].Ciclo != 1 || *rel2.Ciclos[0].EsperaCIS != 150 {
-		t.Fatalf("esperava apenas orq/144 c1 com 150s, veio %+v", rel2.Ciclos)
+	if len(rel2.Ciclos) != 2 || rel2.Ciclos[1].US != "orq/145" || rel2.Ciclos[1].EsperaCIS != nil || rel2.Ciclos[0].US != "orq/144" || rel2.Ciclos[0].Ciclo != 1 || *rel2.Ciclos[0].EsperaCIS != 150 {
+		t.Fatalf("esperava fila de 145 sem CI e orq/144 c1 com 150s, veio %+v", rel2.Ciclos)
 	}
 	if _, _, err := st24.AtualizarStatus(ctx, &c, u144, MudancaStatus{Status: "done"}); err != nil {
 		t.Fatalf("144 done: %v", err)
@@ -386,8 +386,8 @@ func TestMetricas2E_CILegadaMigracaoRollbackEOrigemIncerta(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ConsultarMetricas final: %v", err)
 	}
-	if len(relFinal.Ciclos) != 2 {
-		t.Fatalf("esperava 2 ciclos (144 c1=150s e 144 c2=60s), veio %+v", relFinal.Ciclos)
+	if len(relFinal.Ciclos) != 3 || relFinal.Ciclos[2].EsperaCIS != nil {
+		t.Fatalf("esperava fila de 145 e 2 ciclos (144 c1=150s e 144 c2=60s), veio %+v", relFinal.Ciclos)
 	}
 	if relFinal.Ciclos[0].Ciclo != 1 || *relFinal.Ciclos[0].EsperaCIS != 150 {
 		t.Fatalf("ciclo 1 perdeu CI legada: %+v", relFinal.Ciclos[0])
@@ -424,8 +424,8 @@ func TestMetricas2E_CILegadaMigracaoRollbackEOrigemIncerta(t *testing.T) {
 		t.Fatalf("reobservação converteu origem desconhecida em ciclo atual: lacunas=%+v ciclos=%+v", relPosReobs.Resumo.Lacunas, relPosReobs.Ciclos)
 	}
 	for _, mc := range relPosReobs.Ciclos {
-		if mc.US == "orq/145" {
-			t.Fatalf("orq/145 com origem incerta não deveria aparecer em Ciclos após reobservação: %+v", mc)
+		if mc.US == "orq/145" && mc.EsperaCIS != nil {
+			t.Fatalf("orq/145 com origem incerta não deveria ganhar CI após reobservação: %+v", mc)
 		}
 	}
 }
