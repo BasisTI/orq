@@ -18,10 +18,10 @@ import (
 // (encerrando v10/v11/v12); na v16, sobe para v14 (encerrando v13).
 // Na v18, o piso era v16 (faixa 16..18), encerrando v15; na v19, sobe para v17 (faixa
 // contínua 17..19), encerrando v16 e cobrindo as versões publicadas 17, 18 e 19.
-// Na v20 a janela passa a 18–20.
+// A v21 mantém o piso da v20 e aceita a faixa contínua 18..21.
 const VersaoMinima = 18
 
-var versoesPublicadasJanela = []int{18, 19, 20}
+var versoesPublicadasJanela = []int{18, 19, 20, 21}
 
 // Cabeçalhos informativos de compatibilidade e aviso antecipado enviados nas respostas HTTP,
 // além do cabeçalho opcional X-Orq-Componente enviado por clientes v14+ ("daemon" ou "cli").
@@ -153,12 +153,15 @@ var versaoMinimaMetodo = map[string]int{
 	"IniciarTransicao":                      18,
 	"AtualizarTransicao":                    18,
 	"ConsultarTransicaoExecucao":            18,
+	"AvaliarVigilancia":                     20,
+	"ConsultarVigilancia":                   20,
+	"RegistrarEntregaVencida":               20,
 	"RegistrarObservacaoAcompanhamento":     19,
 	"SalvarEstadoObservacaoAcompanhamento":  19,
 	"ListarEstadosObservacaoAcompanhamento": 19,
 	"VerificarReservasAcompanhamento":       19,
-	"ListarOndasAcompanhamento":             20,
-	"ReconciliarEntregasOnda":               20,
+	"ListarOndasAcompanhamento":             21,
+	"ReconciliarEntregasOnda":               21,
 	"ConsultarAcompanhamento":               19,
 	"ConfirmarCursorAcompanhamento":         19,
 	"RegistrarMetricaAcompanhamento":        19,
@@ -229,6 +232,8 @@ func (o OrigemRequisicao) PodeRegistrarRecusa() bool {
 // Enriquecedor, NomePane, Limpador, Importador, `central abrir` e `despacho validar` (v10+) ficam
 // fora de ambas as listas e são tratados como indeterminados ("").
 var metodosDaemonExclusivos = map[string]bool{
+	"AvaliarVigilancia":                     true,
+	"RegistrarEntregaVencida":               true,
 	"PulsarMaquina":                         true,
 	"AvisosPendentes":                       true,
 	"MarcarAvisada":                         true,
@@ -262,6 +267,7 @@ var metodosDaemonExclusivos = map[string]bool{
 // (sem X-Orq-Componente). Qualquer método fora destas duas listas (compartilhado ou desconhecido)
 // retorna "" (indeterminado).
 var metodosCLIExclusivos = map[string]bool{
+	"ConsultarVigilancia":          true,
 	"RegistrarCoord":               true,
 	"ConsultarContexto":            true,
 	"ResolverCoord":                true,

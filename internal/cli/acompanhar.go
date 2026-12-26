@@ -162,7 +162,7 @@ func (a *App) cmdAcompanhar(porUS bool) *cobra.Command {
 	}
 
 	if !porUS {
-		cmd.Flags().BoolVar(&todas, "todas", false, "acompanha todas as ondas abertas do coordenador (API v20+)")
+		cmd.Flags().BoolVar(&todas, "todas", false, "acompanha todas as ondas abertas do coordenador (API v21+)")
 	}
 	cmd.Flags().StringVar(&consumidor, "consumidor", "coordenador", "identificador do consumidor para o cursor persistente")
 	cmd.Flags().IntVar(&limiteS, "limite-s", 30, "limite máximo da espera em segundos (máx. 7200)")

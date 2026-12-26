@@ -30,9 +30,10 @@ O `orq` separa três versões independentes:
 | **v17** (schema 30, #147) | `v15–v17` | `v15` (`3e3c44b6`), `v16` (`b7c27147`), `v17` | `v18` encerra `v15`; `v19` encerra `v16` | `v14` (`cliente_desatualizado`) e `v18` (`servidor_desatualizado`) |
 | **v18** (schema 31, #148) | `v16–v18` | v16, v17, v18 | v19 encerra v16 | v15 e v19 |
 | **v19** (schema 32, #149) | `v17–v19` | v17, v18, v19 | v20 encerra v17 | v16 e v20 |
-| **v20** (schema 32, #168) | `v18–v20` | v18, v19, v20 | v21 encerra v18 | v17 e v21 |
+| **v20** (schema 33, #167) | `v18–v20` | v18, v19, v20 | v18 mantida na v21 | v17 e v21 |
+| **v21** (schema 33, #168) | `v18–v21` | v18, v19, v20, v21 | v22 encerra v18, v23 encerra v19 e v24 encerra v20 | v17 e v22 |
 
-A v20 adiciona as leituras `ListarOndasAcompanhamento` e `ReconciliarEntregasOnda`. A rota de eventos continua disponível desde a v19. A #168 preserva o schema 32 e os pisos de leitura 17 e escrita 32. Antes de integrar PRs paralelas, conferir a ordem em main, atribuir uma versão exclusiva a cada contrato e recalcular janela, pisos e matriz de binários.
+A v20 introduziu a vigilância passiva da #167. Seus três RPCs continuam disponíveis desde a v20. A v21 adiciona as leituras `ListarOndasAcompanhamento` e `ReconciliarEntregasOnda`. A rota de eventos continua disponível desde a v19. A #168 preserva o schema 33 e os pisos de leitura 17 e escrita 32. Antes de integrar PRs paralelas, conferir a ordem em main, atribuir uma versão exclusiva a cada contrato e recalcular janela, pisos e matriz de binários.
 
 > **Nota sobre builds históricos vs artefatos distribuídos:** os commits de `main` acima (`afd775c7bb87f2b369dfe1b94b13a3a1a3b91b49` = v9, `43dabb8d20a2028d8c0e58cc533fd87fe93805ad` = v10, `3247ab2c7f7aee37725d16d7cb26cc05287854cb` = v13) identificam os builds históricos validados no CI (`compat-api`). A publicação de imagens de produção (`ghcr.io/basisti/orq:production-AAAA.MM.DD.N`) depende da conclusão verde do CI sobre o `HEAD` de `main`.
 

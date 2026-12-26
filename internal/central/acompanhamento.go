@@ -180,6 +180,8 @@ type EvidenciaObservacaoLocal struct {
 // EstadoObservacaoLocal persiste o acompanhamento por tentativa na Store para sobreviver a reinícios
 // (inclusive durante a janela de graça pós-background).
 type EstadoObservacaoLocal struct {
+	PaneObservado    string  `json:"pane_observado,omitempty"`
+	SessaoObservada  string  `json:"sessao_observada,omitempty"`
 	MaquinaID        int64   `json:"maquina_id"`
 	OndaID           int64   `json:"onda_id"`
 	Projeto          string  `json:"projeto"`
@@ -860,7 +862,8 @@ func chaveDedupObservacaoLocal(ondaID int64, projeto string, ref, ciclo, rodada 
 		}
 		return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:%s:%s:%s", ondaID, usParte, ciclo, rodada, ev.RelatorioPapel, tipo, ev.SHAAlvo, ev.RelatorioHash)
 	case TipoEventoRelatorioInvalido:
-		return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:%s:%s", ondaID, usParte, ciclo, rodada, tipo, ev.RelatorioHash, ev.MotivoCodigo)
+		// O mesmo arquivo pode ser rejeitado em PRs, tentativas e versões distintas.
+		return fmt.Sprintf("obs:%d:%s:c%d:r%d:%s:res%d:g%d:d%d:v%d:%q:%s:%s", ondaID, usParte, ciclo, rodada, tipo, reservaID, reservaGeracao, despachoID, max(1, ev.VersaoEntrega), strings.ToLower(strings.TrimSpace(ev.PRURL)), ev.RelatorioHash, ev.MotivoCodigo)
 	case TipoEventoFimBackground:
 		return fmt.Sprintf("obs:%d:%s:c%d:r%d:res%d:g%d:%s:%s", ondaID, usParte, ciclo, rodada, reservaID, reservaGeracao, tipo, ev.FimTestesEm)
 	case TipoEventoWorkerParado, TipoEventoWorkerBloqueado, TipoEventoPaneSumido:
@@ -876,6 +879,20 @@ func chaveDedupObservacaoLocal(ondaID int64, projeto string, ref, ciclo, rodada 
 // titularidade, máquina vinculada, onda, US, ciclo, reserva, geração e destino reais.
 // Nunca aceita tipos centrais nem chave de deduplicação livre do cliente.
 func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs ObservacaoLocalAcompanhamento) (EventoAcompanhamento, bool, error) {
+	return s.registrarObservacao(ctx, obs, false)
+}
+
+// RegistrarEntregaVencida repete a validação da tentativa sem produzir evento
+// confirmável, recomendação de transição ou renovação da reserva.
+func (s *Store) RegistrarEntregaVencida(ctx context.Context, obs ObservacaoLocalAcompanhamento) error {
+	if obs.Tipo != TipoEventoRelatorioEntregue || obs.ReservaID <= 0 || obs.Ciclo <= 0 {
+		return usoAcomp("informe a entrega, a reserva e o ciclo")
+	}
+	_, _, err := s.registrarObservacao(ctx, obs, true)
+	return err
+}
+
+func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcompanhamento, vencida bool) (EventoAcompanhamento, bool, error) {
 	if !tiposObservacaoLocalPermitidos[obs.Tipo] {
 		return EventoAcompanhamento{}, false, conflito("tipo_observacao_invalido",
 			fmt.Sprintf("tipo %q não é aceito como observação local; fatos centrais são gerados pela Store", obs.Tipo),
@@ -1021,12 +1038,15 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 				if errR != nil {
 					return errR
 				}
-				if rAtual.Estado != ReservaAtiva {
+				if rAtual.Estado != ReservaAtiva || rAtual.LiberadaEm != nil {
 					return conflito(CodigoReservaNaoAtiva,
 						fmt.Sprintf("reserva %d da tentativa está %s; a entrega não pode mais gerar decisão", obs.ReservaID, rAtual.Estado),
 						"reconcilie a tentativa vigente antes de aceitar a entrega")
 				}
-				if rAtual.VenceEm <= s.agora() {
+				if vencida && rAtual.VenceEm > s.agora() {
+					return conflito("reserva_vigente", "a reserva ainda está vigente", "use a observação normal")
+				}
+				if !vencida && rAtual.VenceEm <= s.agora() {
 					return conflito(CodigoReservaNaoAtiva,
 						fmt.Sprintf("reserva %d da tentativa venceu em %s; a entrega não pode mais gerar decisão", obs.ReservaID, rAtual.VenceEm),
 						"renove a reserva ou obtenha uma nova tentativa antes de aceitar a entrega")
@@ -1176,8 +1196,7 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 				if rowsMR.Scan(&murl, &raw) == nil {
 					item := mrConhecida{url: strings.TrimSpace(murl)}
 					if raw != "" {
-						var vc valorMRCache
-						if json.Unmarshal([]byte(raw), &vc) == nil && vc.SHA != "" {
+						if vc, ok := s.lerValorMRCache([]byte(raw)); ok && vc.SHA != "" {
 							item.sha = strings.ToLower(vc.SHA)
 							shasMR = append(shasMR, item.sha)
 						}
@@ -1221,6 +1240,39 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 			}
 		}
 
+		if vencida {
+			// A observação tardia não entra na fila da #149. Fixar a posição
+			// relativa aos eventos já registrados, inclusive dentro do mesmo segundo.
+			var apos int64
+			if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(seq),0) FROM acompanhamento_evento WHERE onda_id=?`, obs.OndaID).Scan(&apos); err != nil {
+				return err
+			}
+			evMap["apos_seq"] = apos
+			// Derivar a identidade da tentativa validada, sem aceitar outro alvo
+			// enviado no estado local nem persistir sessão ou pane do produtor.
+			if obs.EstadoLocal != nil {
+				st := *obs.EstadoLocal
+				st.ReservaID, st.ReservaGeracao = obs.ReservaID, obs.ReservaGeracao
+				st.Rodada, st.Papel = obs.Rodada, obs.Papel
+				st.EstadoObservado = ObsEstadoEntregaTardia
+				st.RelatorioHash = &obs.Evidencia.RelatorioHash
+				if err := s.gravarEstadoObservacaoTx(ctx, tx, maqEfetiva, obs.OndaID, proj, refNum, ciclo, st); err != nil {
+					return err
+				}
+			}
+			hist, err := s.obterOuCriarHistoriaTx(ctx, tx)
+			if err != nil {
+				return err
+			}
+			raw, err := json.Marshal(evMap)
+			if err != nil {
+				return err
+			}
+			chave := calcularEventoUID(hist, chaveDedupObservacaoLocal(obs.OndaID, proj, refNum, ciclo, obs.Rodada, obs.ReservaID, obs.ReservaGeracao, obs.DespachoID, obs.Tipo, obs.Evidencia)+":"+obs.Evidencia.PRURL+":"+strings.ToLower(obs.Evidencia.RelatorioHash))
+			_, err = tx.ExecContext(ctx, `INSERT INTO vigilancia_entrega(onda_id,maquina_id,geracao_historia,projeto,ref,ciclo,rodada,chave,evidencia_json,registrado_em)
+ VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`, obs.OndaID, maqEfetiva, hist, proj, refNum, ciclo, obs.Rodada, chave, string(raw), s.agora())
+			return err
+		}
 		// Persiste estado local por tentativa (para sobreviver a reinício durante janela de graça).
 		if obs.EstadoLocal != nil && proj != "" && refNum > 0 && ciclo >= 1 && obs.EstadoLocal.Rodada >= 1 && obs.EstadoLocal.Papel != "" {
 			if err := s.gravarEstadoObservacaoTx(ctx, tx, maqEfetiva, obs.OndaID, proj, refNum, ciclo, *obs.EstadoLocal); err != nil {
@@ -1271,7 +1323,7 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 						evInv[k] = v
 					}
 				}
-				evidInv := EvidenciaObservacaoLocal{RelatorioHash: hashNovo, MotivoCodigo: MotivoResultadoDivergenteTentativa}
+				evidInv := EvidenciaObservacaoLocal{PRURL: obs.Evidencia.PRURL, VersaoEntrega: obs.Evidencia.VersaoEntrega, RelatorioHash: hashNovo, MotivoCodigo: MotivoResultadoDivergenteTentativa}
 				out, novo, err = s.emitirEventoAcompanhamentoTx(ctx, tx, novoEventoAcomp{
 					chaveDedup:   chaveDedupObservacaoLocal(obs.OndaID, proj, refNum, ciclo, obs.Rodada, obs.ReservaID, obs.ReservaGeracao, obs.DespachoID, TipoEventoRelatorioInvalido, evidInv),
 					ondaID:       obs.OndaID,
@@ -1306,10 +1358,14 @@ func (s *Store) gravarEstadoObservacaoTx(ctx context.Context, tx *tx, maquinaID,
 	_, err := tx.ExecContext(ctx, `INSERT INTO acompanhamento_observacao_estado
 		(chave_alvo, maquina_id, onda_id, projeto, ref, ciclo, rodada, papel, reserva_id, reserva_geracao,
 		 estado_observado, com_filhos, parado_desde, pos_bg_desde, fim_testes_em, falhas_estado, falhas_filhos,
-		 alerta_superado_em, relatorio_hash, atualizado_em)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 alerta_superado_em, relatorio_hash, atualizado_em,vinculo_verificado)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, EXISTS (
+ SELECT 1 FROM reserva r LEFT JOIN despacho_execucao d ON d.reserva_id=r.id
+ WHERE r.id=? AND r.geracao=? AND r.pane_id=? AND r.pane_id<>'' AND
+ (d.id IS NULL OR (d.pane_id=r.pane_id AND d.sessao_id=? AND d.sessao_id<>'' AND d.ciclo=? AND d.rodada=? AND d.estado='enviado'))))
 		ON CONFLICT (chave_alvo) DO UPDATE SET
-		 estado_observado = EXCLUDED.estado_observado,
+		 vinculo_verificado=EXCLUDED.vinculo_verificado,
+ estado_observado = EXCLUDED.estado_observado,
 		 com_filhos = EXCLUDED.com_filhos,
 		 parado_desde = EXCLUDED.parado_desde,
 		 pos_bg_desde = EXCLUDED.pos_bg_desde,
@@ -1321,7 +1377,7 @@ func (s *Store) gravarEstadoObservacaoTx(ctx context.Context, tx *tx, maquinaID,
 		 atualizado_em = EXCLUDED.atualizado_em`,
 		chave, maquinaID, ondaID, projeto, ref, ciclo, st.Rodada, st.Papel, st.ReservaID, st.ReservaGeracao,
 		st.EstadoObservado, st.ComFilhos, st.ParadoDesde, st.PosBGDesde, st.FimTestesEm, st.FalhasEstado, st.FalhasFilhos,
-		st.AlertaSuperadoEm, st.RelatorioHash, agora)
+		st.AlertaSuperadoEm, st.RelatorioHash, agora, st.ReservaID, st.ReservaGeracao, st.PaneObservado, st.SessaoObservada, ciclo, st.Rodada)
 	return err
 }
 
@@ -1585,7 +1641,7 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 	}
 
 	var resp RespostaAcompanhamento
-	var renovarTitular bool
+	var gravarOferta, renovarCobertura bool
 	executar := func(tx *tx, podeMutarCursor bool) error {
 		// 1. Resolver onda e permissões aplicando papel.go.
 		ondaID := req.OndaID
@@ -1650,6 +1706,7 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 
 		// B2: titularidade exclusiva vigente bloqueia QUALQUER oferta mutante (exclusiva ou comum,
 		// com outro titular ou sem titular) para nunca substituir o lote nem esvaziar o titular ativo.
+		renovarTitular := false
 		leaseTitularAtivo := false
 		if cursorExiste && titularAtivo != "" && titularVence != "" {
 			if tv, errT := time.Parse(time.RFC3339, titularVence); errT == nil && tv.After(s.relogio()) {
@@ -1758,7 +1815,9 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 			oferecidoAte = maxSeq
 		}
 		loteID := offeredLote
-		if req.OferecerLote && podeMutarCursor && perm.PodeOperar {
+		// Uma atualização isolada da cobertura não substitui o lote anterior.
+		gravarOferta = len(eventos) > 0 || reconciliar || req.DesdeSeq != nil || renovarTitular
+		if gravarOferta && req.OferecerLote && podeMutarCursor && perm.PodeOperar {
 			// B2: não permite oferecer lote confirmável pulando eventos entre cursorSeq e desde.
 			if !reconciliar && req.DesdeSeq != nil && *req.DesdeSeq > cursorSeq {
 				return conflito("lacuna_nao_confirmavel",
@@ -1805,6 +1864,12 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 			}
 		}
 
+		if s.ultima >= 33 && req.OferecerLote && !req.SomenteLeituraPura && perm.PodeOperar && !reconciliar && consumidor == "coordenador" {
+			renovarCobertura, err = s.cobrirVigilancia(ctx, tx, ondaID, hist, proj, refNum, ciclo, podeMutarCursor)
+			if err != nil {
+				return err
+			}
+		}
 		// 7. Montar resumo reconciliado na mesma transação quando necessário.
 		var resumo *ResumoReconciliadoAcompanhamento
 		if reconciliar {
@@ -1863,7 +1928,7 @@ func (s *Store) ConsultarAcompanhamento(ctx context.Context, coord *Coordenador,
 	// Revalidar dentro da escrita. Sondagens ociosas preservam o lote existente.
 	err := s.ler(ctx, func(tx *tx) error { return executar(tx, false) })
 	if err == nil && req.OferecerLote && !req.SomenteLeituraPura && resp.Permissoes.PodeOperar &&
-		(len(resp.Eventos) > 0 || resp.ReconciliacaoNecessaria || req.DesdeSeq != nil || renovarTitular) {
+		(gravarOferta || renovarCobertura) {
 		err = s.escrever(ctx, func(tx *tx) error { return executar(tx, true) })
 	}
 	return resp, err
@@ -1913,8 +1978,7 @@ func (s *Store) marcarEventosObsoletosTx(ctx context.Context, tx *tx, ondaID int
 		for rows.Next() {
 			var u, val string
 			if rows.Scan(&u, &val) == nil && val != "" {
-				var vc valorMRCache
-				if json.Unmarshal([]byte(val), &vc) == nil && vc.SHA != "" {
+				if vc, ok := s.lerValorMRCache([]byte(val)); ok && vc.SHA != "" {
 					shaAtualMR[u] = strings.ToLower(vc.SHA)
 				}
 			}
