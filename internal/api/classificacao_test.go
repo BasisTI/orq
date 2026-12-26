@@ -111,7 +111,7 @@ func TestClassificacaoContrato(t *testing.T) {
 		}
 	}
 	// A v22 mantém as esperas da #169. A classificação preenchida só
-	// atravessa o protocolo na v23, inclusive na rota de pré-voo.
+	// atravessa o protocolo a partir da v23, inclusive na rota de pré-voo.
 	p := central.PedidoEspera{OndaID: o.ID, Ciclo: 1, Chave: "r3", ConducaoTecnica: central.ConducaoTecnica{Motivo: "CI", Responsavel: "Ana", ProximaAcao: "testar", Condicao: "ambiente online"}}
 	if _, err := c.RegistrarEsperaTecnica(ctx, &co, u, p); err != nil {
 		t.Fatal(err)
@@ -124,7 +124,8 @@ func TestClassificacaoContrato(t *testing.T) {
 			}
 		}
 		resp, b := chamarComCabecalhos(t, url, api.RotaRPC+"ConsultarMetricas", v, "", "", "", map[string]any{"args": []any{nil, central.FiltroMetricas{US: &u}}})
-		if resp.StatusCode != 200 || strings.Contains(string(b), `"classificacoes":`) != (v >= 23) {
+		if resp.StatusCode != 200 || strings.Contains(string(b), `"classificacoes":`) != (v >= 23) ||
+			strings.Contains(string(b), `"tempos_por_onda":`) != (v >= 24) {
 			t.Errorf("métricas incompatíveis com v%d", v)
 		}
 	}

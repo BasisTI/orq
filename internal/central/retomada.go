@@ -1544,26 +1544,12 @@ func (s *Store) SolicitarRetomada(ctx context.Context, coord *Coordenador, ref r
 		}
 
 		// Somente após validar o despacho vivo, grava marco fim_testes se informado (O1).
-		if p.FimTestesEm != nil {
-			chaveFT := fmt.Sprintf("c%d-r%d-fim-testes", cicloAtual, p.Rodada)
-			if p.SHA != nil {
-				chaveFT = fmt.Sprintf("c%d-r%d-%s-fim-testes", cicloAtual, p.Rodada, (*p.SHA)[:min(7, len(*p.SHA))])
-			}
-			var jaFT bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM telemetria_evento WHERE projeto = ? AND ref = ? AND tipo = 'fim_testes' AND chave = ?)`,
-				alvo.Projeto, alvo.Ref, chaveFT).Scan(&jaFT); err != nil {
+		if p.FimTestesEm != nil && papelEfetivo != nil && resIDValido != nil {
+			m := marco{cicloAtual, p.Rodada, *papelEfetivo, referenciaReserva(*resIDValido, strVal(p.PRURL))}
+			if err := s.marcoTx(ctx, tx, alvo, m, "fim_testes", *p.FimTestesEm, p.SHA); err != nil {
 				return err
 			}
-			if !jaFT {
-				if _, err := tx.ExecContext(ctx, `INSERT INTO telemetria_evento
-					(projeto, ref, onda_id, ciclo, rodada, tipo, chave, origem_em, observado_em, sha)
-					VALUES (?, ?, ?, ?, ?, 'fim_testes', ?, ?, ?, ?)`,
-					alvo.Projeto, alvo.Ref, alvo.ondaID, cicloAtual, p.Rodada, chaveFT, p.FimTestesEm, agora, p.SHA); err != nil {
-					return err
-				}
-			}
 		}
-
 		// 8. Autorizar retomada.
 		tent := usadas + 1
 		paneFinal := p.PaneID
@@ -1790,6 +1776,9 @@ func (s *Store) AtualizarRetomada(ctx context.Context, coord *Coordenador, ref r
 		}
 		// B4: consome somente as versões autorizadas do lote do escopo quando o envio é comprovadamente confirmado!
 		if u.Status == StatusRetomadaEnviada {
+			if err := s.retomarPendenciasTx(ctx, tx, alvo, ex.Ciclo, agora); err != nil {
+				return err
+			}
 			var itensAut sql.NullString
 			if err := tx.QueryRowContext(ctx, `SELECT itens_autorizados_json FROM retomada_tentativa WHERE id = ?`, ex.ID).Scan(&itensAut); err != nil {
 				return err

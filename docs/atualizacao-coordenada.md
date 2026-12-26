@@ -24,8 +24,9 @@ Consequência prática: a partir da v14, atualizar o `orq servidor` não interro
 | 2F (US #145) | 13 | 27 | 17 / 19 | Retomada idempotente, classes de causa por PR/achado e métricas de recorrência (v11/v12 intermediárias no PR #78) |
 | Janela móvel (US #151) | 14 (aceita `10..14`) | 28 | 17 / 19 | Janela móvel de compatibilidade de API, avisos antecipados e diagnóstico isolado por componente (`daemon`/`cli`) |
 | Classificação (US #170) | 23 (aceita `18..23`) | 35 | 17 / 34 | Registro opcional por dono, US e ciclo. A v19 permanece aceita. |
+| Marcos por onda (US #171) | 24 (aceita `18..24`) | 35 | 17 / 34 | Procedência de observações e tempos por onda. Sem migration. |
 
-Antes de integrar PRs paralelas que alterem API ou migrations, confira a ordem em main. Atribua o próximo número livre à migration ainda inédita, preserve os pisos publicados e recalcule a janela preservando os clientes ativos e pelo menos duas versões publicadas anteriores. Confira também `central.APIClassificacao`, a matriz de métodos e os testes de aviso. Na v23, os avisos de encerramento para v18 a v22 apontam respectivamente para v24 a v28.
+Antes de integrar PRs paralelas que alterem API ou migrations, confira a ordem em main. Atribua o próximo número livre à migration ainda inédita, preserve os pisos publicados e recalcule a janela preservando os clientes ativos e pelo menos duas versões publicadas anteriores. Confira também `central.APIClassificacao`, a matriz de métodos e os testes de aviso. Na v24, os avisos de encerramento para v18 a v23 apontam respectivamente para v25 a v30.
 
 Clientes v18 a v22 recebem contexto e métricas no formato anterior. O RPC `RegistrarClassificacao` exige v23. Um servidor com schema 34 pode voltar a escrever sem apagar classificações. Os schemas 32 e 33 continuam limitados à leitura pela migration 0034. Para esse rollback use clientes da janela do servidor anterior.
 
@@ -88,3 +89,11 @@ O ensaio de binários reais (`orq` API 9 ↔ `orq` API 10, incluindo CLI e servi
 - **Vínculo de despacho:** cada tentativa vincula reserva, geração, pane, ciclo, papel, rodada, contrato e SHA (obrigatório em revisão). A conferência pode ocorrer na mesma transação de `orq reserva renovar --contrato ...`; qualquer divergência de modelo, esforço, harness, família ou pane é persistida (commitada) e invalida confirmações anteriores até nova conferência positiva válida.
 - **Origem histórica de CI:** `(us_projeto, us_ref, us_ciclo, onda_id)` é congelada no `INSERT` (inclusive por trigger para escritores v9 após rollback) e preservada integralmente em `UPDATE`/`ON CONFLICT`, inclusive quando `NULL` (origem incerta permanece lacuna em `observacoes_ci_sem_ciclo_origem`).
 - **Ciclos e percentis (`P50`/`P90`):** filtros por `--modelo` ou `--familia` selecionam os ciclos em que o modelo/família atuou e medem todos os marcos desses ciclos. Apenas ciclos completos — com marco inicial, conclusão comprovada no recorte, sem truncamento em `--de`/`--ate` e sem despachos, revisões ou bloqueios em aberto — entram nos percentis de ciclo; ciclos parciais preservam `caminho_critico_s` e são contabilizados em `lacunas.ciclos_incompletos`.
+
+## Integração da captura de marcos (orq #171)
+
+A base 3266d4b já inclui as migrations 0032 a 0035 e a classificação por dono da #170. A v24 mantém o schema 35, os pisos de leitor 17 e escritor 34 e a janela contínua desde v18, inclusive o cliente ativo v19. Atualize o servidor antes dos produtores. Em caso de retorno à v23, volte também os clientes v24.
+
+A rota de acompanhamento exige v19, a vigilância v20, a descoberta e a reconciliação v21, as esperas técnicas v22 e a classificação v23. A partir da v24 o produtor pode enviar `modificado_em` e `somente_metrica`. Só a v24 recebe `tempos_por_onda` nas métricas. O servidor distingue observações históricas restritas a métricas das entregas de reservas vencidas usadas pela vigilância.
+
+Antes de integrar outras PRs, revalide a ordem em main, versões de introdução, janela, SHAs da matriz de binários, numeração de migrations inéditas e pisos. Confira a leitura da #165 na PR #96, inclusive a separação por tentativa e planejamento e a exclusão de estimativas dos totais comprovados.

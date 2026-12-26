@@ -49,6 +49,7 @@ func papelMarco(m marcoUS) string {
 // Um despacho encerra a fila e pode abrir trabalho, em categorias distintas.
 func parearMarcos(ms []marcoUS, inicio, fim string, registrar func(marcoUS, *intervalo)) {
 	var abertos []marcoUS
+	porPR := map[int64]bool{}
 	for _, m := range ms {
 		if m.Tipo != inicio && m.Tipo != fim {
 			continue
@@ -66,27 +67,19 @@ func parearMarcos(ms []marcoUS, inicio, fim string, registrar func(marcoUS, *int
 		}
 		melhor, pontos, empate := -1, -1, false
 		for i, a := range abertos {
-			if a.Ciclo != m.Ciclo {
+			if a.Ciclo != m.Ciclo || !compativelMarco(a.EventoTelemetria, m.EventoTelemetria) {
 				continue
 			}
 			n := 0
 			if a.Rodada != nil && m.Rodada != nil {
-				if *a.Rodada != *m.Rodada {
-					continue
-				}
 				n++
 			}
 			if a.Papel != nil && m.Papel != nil {
-				if *a.Papel != *m.Papel {
-					continue
-				}
 				n++
 			}
-			if inicio == "bloqueio" && a.Referencia != nil && m.Referencia != nil {
-				if *a.Referencia != *m.Referencia {
-					continue
-				}
-				n++
+			// O início da própria PR precede o genérico da reserva.
+			if strVal(a.Referencia) == strVal(m.Referencia) {
+				n += 3
 			}
 			if n > pontos {
 				melhor, pontos, empate = i, n, false
@@ -99,14 +92,22 @@ func parearMarcos(ms []marcoUS, inicio, fim string, registrar func(marcoUS, *int
 			continue
 		}
 		a := abertos[melhor]
-		abertos = slices.Delete(abertos, melhor, melhor+1)
+		// A #171 pode ligar várias entregas à reserva anterior à criação
+		// das PRs. A união dos intervalos conta o trecho comum uma vez.
+		if (fim == "relatorio_disponivel" || fim == "revisao_fim") && strVal(a.Referencia) != strVal(m.Referencia) {
+			porPR[a.ID] = true
+		} else {
+			abertos = slices.Delete(abertos, melhor, melhor+1)
+		}
 		if a.Papel == nil {
 			a.Papel = m.Papel
 		}
 		registrar(a, &intervalo{inicio: a.t, fim: m.t})
 	}
 	for _, a := range abertos {
-		registrar(a, nil)
+		if !porPR[a.ID] {
+			registrar(a, nil)
+		}
 	}
 }
 
@@ -141,12 +142,18 @@ func temposDaPassagem(p *passagem, limite time.Time, encerrada bool, evs []Event
 	}
 	var ms []marcoUS
 	vistos := map[int64]bool{}
-	for _, e := range evs {
+	for _, e := range esperasSemDuplicatas(evs) {
 		if e.OndaID != p.OndaID || e.Projeto != p.Projeto || e.Ref != p.Ref || vistos[e.ID] {
 			continue
 		}
 		vistos[e.ID] = true
+		// instanteEvento rejeita entregas automáticas sem origem.
+		// O mtime estimado não participa da medida exibida.
 		t, ok := instanteEvento(e)
+		if e.OrigemEm != nil {
+			obs, err := time.Parse(time.RFC3339, e.ObservadoEm)
+			ok = ok && *e.OrigemEm != "" && err == nil && !t.After(obs)
+		}
 		if !ok || p.entrada.IsZero() || t.Before(p.entrada) || (!limite.IsZero() && t.After(limite)) {
 			t = time.Time{}
 		}
@@ -154,6 +161,9 @@ func temposDaPassagem(p *passagem, limite time.Time, encerrada bool, evs []Event
 	}
 	slices.SortFunc(ms, func(a, b marcoUS) int {
 		if d := a.t.Compare(b.t); d != 0 {
+			return d
+		}
+		if d := cmp.Compare(ordemMarco(a.Tipo), ordemMarco(b.Tipo)); d != 0 {
 			return d
 		}
 		return cmp.Compare(a.ID, b.ID)

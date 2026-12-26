@@ -28,6 +28,11 @@ for (const viewport of [{width:1440,height:900},{width:390,height:844}]) {
     await p.locator('.us-sum').first().click();
     await p.getByText('Total decorrido',{exact:true}).waitFor();
     const ativa = nome === 'beta';
+    const valor = fase => p.locator('.tempos-us').getByText(fase, {exact:true}).locator('../dd').innerText();
+    if (await valor('Espera total') !== (ativa ? 'sem dados' : '5s') ||
+        await valor('Revisão') !== (ativa ? 'sem dados' : '0 s') ||
+        await valor('Execução') !== (ativa ? 'sem dados' : 'incompleto, sem intervalo medido'))
+      problemas.push('Marcos automáticos incorretos em '+nome);
     const pagina = await p.request.get(p.url());
     const conteudo = await pagina.text();
     if (conteudo.includes('<noscript><meta http-equiv="refresh" content="30"></noscript>') !== ativa)

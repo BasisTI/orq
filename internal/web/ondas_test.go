@@ -49,7 +49,8 @@ func TestHistoricoDaCentral(t *testing.T) {
 	naoContem(t, html, "Não exibir", "Título ativo", "espera você", "pendências esperando você", `http-equiv="refresh"`, `data-recarregar`)
 	_, html = c.get(fmt.Sprintf("/onda/%d", beta.ID))
 	contem(t, html, "em andamento", `<noscript><meta http-equiv="refresh" content="30"></noscript>`, `data-recarregar`, `id="calculo-tempos"`)
-	naoContem(t, html, "Há registros incompletos", "incompleto, sem intervalo medido")
+	naoContem(t, html, "Há registros incompletos")
+	contem(t, html, "<dt>Espera total</dt><dd>incompleto, sem intervalo medido</dd>")
 	_, html = c.get("/ondas?projeto=proj")
 	contem(t, html, "Onda de alfa", "Onda de beta", "encerrada")
 }
@@ -117,4 +118,38 @@ func TestHistoricoNavegacao(t *testing.T) {
 		t.Fatal(code)
 	}
 	contem(t, html, `class="erro" role="alert"`, `<option value="proj">`, `class="abas"`)
+}
+
+// A fila e a pendência se sobrepõem. O despacho retoma a US e inicia
+// execução sem entrega. A revisão começa e termina no mesmo segundo.
+func ondaComMarcos(t *testing.T) *cena {
+	t.Helper()
+	c := vazia(t, false)
+	agora := time.Now().UTC().Truncate(time.Second)
+	c.st.Now = func() time.Time { return agora }
+	co, o := c.coord("alfa", "wA:p1", "projeto", 7, "")
+	u := refsUS("projeto", 7)
+	agora = agora.Add(time.Second)
+	c.ok2(c.st.AbrirPendencia(c.ctx, &co, u, "decisao", "aguardar", ""))
+	agora = agora.Add(time.Second)
+	c.ok2(c.st.ResolverPendencia(c.ctx, &co, refs.Pend{US: u, Numero: 1}, "sim"))
+	agora = agora.Add(3 * time.Second)
+	_, _, err := c.st.AtualizarStatus(c.ctx, &co, u, central.MudancaStatus{Status: "exec", Papel: new("implementacao"), Rodada: new(1)})
+	c.ok(err)
+	agora = agora.Add(time.Second)
+	_, _, err = c.st.AtualizarStatus(c.ctx, &co, u, central.MudancaStatus{Status: "rev", Papel: new("revisao"), Rodada: new(1)})
+	c.ok(err)
+	c.ok2(c.st.RegistrarRevisao(c.ctx, &co, u, central.NovaRevisao{Rodada: 1, Resultado: "aprovada", Achados: &central.AchadosRevisao{}}))
+	c.ok2(c.st.EncerrarOnda(c.ctx, co.Nome, o.ID))
+	c.coord("beta", "wB:p1", "projeto", 7, "")
+	return c
+}
+
+func TestHistoricoMarcosAutomaticosNoDetalhe(t *testing.T) {
+	c := ondaComMarcos(t)
+	_, html := c.get("/onda/1")
+	contem(t, html, "<dt>Espera total</dt><dd>5s</dd>", "<dt>Revisão</dt><dd>0 s</dd>",
+		"<dt>Execução</dt><dd>incompleto, sem intervalo medido</dd>", "<dt>Planejamento</dt><dd>sem dados</dd>")
+	_, html = c.get("/onda/2")
+	contem(t, html, "<dt>Espera total</dt><dd>sem dados</dd>", "<dt>Revisão</dt><dd>sem dados</dd>")
 }

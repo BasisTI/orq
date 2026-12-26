@@ -8,11 +8,14 @@ import (
 func TestClassificacaoCLI(t *testing.T) {
 	env := ambiente(t)
 	ok(t, env, "coord", "registrar", "a", "--pane", "w1:p1", "--projeto", "orq")
+	if s := ok(t, env, "metricas", "--output", "text"); !strings.Contains(s, "sem dados") {
+		t.Fatal(s)
+	}
 	ok(t, env, "onda", "criar", "Onda 170", "--nome", "onda-170", "--us", "170", "--coord", "a")
 	if s := ok(t, env, "us", "contexto", "orq/170"); !strings.Contains(strings.ReplaceAll(s, " ", ""), `"classificacao":null`) {
 		t.Fatal(s)
 	}
-	if s := ok(t, env, "metricas", "--output", "text"); !strings.Contains(s, "sem dados") {
+	if s := ok(t, env, "metricas", "--output", "text"); !strings.Contains(s, "classificação ausente") || !strings.Contains(s, "lacunas=1") {
 		t.Fatal(s)
 	}
 	if s := ok(t, env, "metricas", "--us", "orq/170", "--output", "text"); !strings.Contains(s, "classificação ausente") {

@@ -238,8 +238,10 @@ func TestHistoricoTelemetriaPersistida(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if m := h.Tempos[u.Chave()].Espera; m != (MedidaUS{}) {
-			t.Errorf("despacho sem elegível na onda %d: %+v", id, m)
+		// RegistrarTelemetria não consome a fila automática. A abertura
+		// fila:<onda> permanece sem despacho com a mesma referência.
+		if m := h.Tempos[u.Chave()].Espera; m != (MedidaUS{Lacunas: 1}) {
+			t.Errorf("fila automática indevidamente pareada na onda %d: %+v", id, m)
 		}
 		if id == e.oBia.ID {
 			d := h.Tempos[u.Chave()]
@@ -312,5 +314,47 @@ func TestHistoricoDoneHerdado(t *testing.T) {
 	m := h.Tempos[u.Chave()].Decorrido
 	if m.Duracao != nil || m.Lacunas != 1 {
 		t.Fatalf("done herdado não é término: %+v", m)
+	}
+}
+
+func TestHistoricoReservas171(t *testing.T) {
+	inicio := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	p := &passagem{US: US{Projeto: "a", Ref: 7, OndaID: 3, Status: "exec"}, entrada: inicio}
+	fim := inicio.Add(time.Minute)
+	ev := func(id int64, tipo, ref string, seg int) EventoTelemetria {
+		ts := inicio.Add(time.Duration(seg) * time.Second).Format(time.RFC3339)
+		return EventoTelemetria{ID: id, Projeto: "a", Ref: 7, OndaID: 3, Ciclo: 1, Rodada: new(1), Papel: new("implementacao"), Tipo: tipo, Chave: fmt.Sprintf("auto:%d", id), Referencia: &ref, OrigemEm: &ts, ObservadoEm: fim.Format(time.RFC3339)}
+	}
+	medir := func(es ...EventoTelemetria) TemposUS { return temposDaPassagem(p, fim, false, es) }
+	a, b := referenciaReserva(1, "https://github.com/BasisTI/orq/pull/1"), referenciaReserva(1, "https://github.com/BasisTI/orq/pull/2")
+	d := ev(3, "despacho", "res:1", 0)
+	x, y := ev(1, "relatorio_disponivel", a, 0), ev(2, "relatorio_disponivel", b, 12)
+	m := medir(x, y, d, y)
+	if m.Espera != (MedidaUS{}) || m.Execucao.Pares != 2 || m.Execucao.Lacunas != 0 || m.Execucao.Duracao == nil || *m.Execucao.Duracao != 12*time.Second {
+		t.Fatalf("despacho sem fila e duas PRs: %+v", m)
+	}
+	if z := medir(x, d).Execucao; z.Duracao == nil || *z.Duracao != 0 || z.Lacunas != 0 {
+		t.Fatalf("zero fora de ordem: %+v", z)
+	}
+	if z := medir(ev(4, "despacho", a, 0), y).Execucao; z.Duracao != nil || z.Lacunas == 0 {
+		t.Fatalf("misturou PRs: %+v", z)
+	}
+	if z := medir(d, ev(5, "relatorio_disponivel", "res:2", 12)).Execucao; z.Duracao != nil || z.Lacunas == 0 {
+		t.Fatalf("misturou reservas: %+v", z)
+	}
+	y.ObservadoEm = inicio.Format(time.RFC3339)
+	if z := medir(d, y).Execucao; z.Duracao != nil || z.Lacunas == 0 {
+		t.Fatalf("origem futura: %+v", z)
+	}
+	y.OrigemEm = nil
+	y.ObservadoEm = fim.Format(time.RFC3339)
+	if z := medir(d, y).Execucao; z.Duracao != nil || z.Lacunas == 0 {
+		t.Fatalf("observação sem origem: %+v", z)
+	}
+	bloq, ret := ev(6, "bloqueio", "p", 1), ev(7, "retomada", "p", 4)
+	bloq.Chave, ret.Chave = "legado1", "legado2"
+	w := medir(bloq, ret, ev(8, "bloqueio", "pend:3:p", 0), ev(9, "retomada", "pend:3:p", 8)).Espera
+	if w.Pares != 1 || w.Duracao == nil || *w.Duracao != 3*time.Second || w.Lacunas != 0 {
+		t.Fatalf("pendência duplicada: %+v", w)
 	}
 }

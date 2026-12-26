@@ -260,11 +260,20 @@ func ou(s *string) string {
 	return q(*s)
 }
 
-// detalheLegivel troca, no detalhe de um evento, o instante RFC 3339 gravado
-// pelo sistema (anterior.em) por DD/MM/YYYY HH:MM em BRT. O resto vai como veio.
+// detalheLegivel converte apenas instantes do sistema na cópia para texto.
 func detalheLegivel(raw json.RawMessage) string {
 	var m map[string]any
-	if json.Unmarshal(raw, &m) != nil || !hora.Anterior(m) {
+	if json.Unmarshal(raw, &m) != nil {
+		return string(raw)
+	}
+	alterado := hora.Anterior(m)
+	for _, campo := range []string{"origem_em", "observado_em"} {
+		if v, ok := m[campo].(string); ok {
+			m[campo] = hora.DataHoraRFC(v)
+			alterado = true
+		}
+	}
+	if !alterado {
 		return string(raw)
 	}
 	var b bytes.Buffer

@@ -18,10 +18,10 @@ import (
 // (encerrando v10/v11/v12); na v16, sobe para v14 (encerrando v13).
 // Na v18, o piso era v16 (faixa 16..18), encerrando v15; na v19, sobe para v17 (faixa
 // contínua 17..19), encerrando v16 e cobrindo as versões publicadas 17, 18 e 19.
-// A v23 mantém o piso da v20 e aceita a faixa contínua 18..23.
+// A v24 mantém o piso da v20 e aceita a faixa contínua 18..24.
 const VersaoMinima = 18
 
-var versoesPublicadasJanela = []int{18, 19, 20, 21, 22, 23}
+var versoesPublicadasJanela = []int{18, 19, 20, 21, 22, 23, 24}
 
 // Cabeçalhos informativos de compatibilidade e aviso antecipado enviados nas respostas HTTP,
 // além do cabeçalho opcional X-Orq-Componente enviado por clientes v14+ ("daemon" ou "cli").
