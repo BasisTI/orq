@@ -13,6 +13,8 @@ import (
 	"github.com/BasisTI/orq/internal/refs"
 )
 
+const pendenciaVariantes = "decisão, redesenho ou análise pendente na PR"
+
 const CodigoVariantes = "validacao_variantes_incompleta"
 
 type AlvoVariantes struct {
@@ -69,6 +71,9 @@ func (m MatrizVariantes) Bloqueio() *BloqueioFluxo {
 	}
 	if len(m.Lacunas) == 0 {
 		return nil
+	}
+	if slices.Contains(m.Lacunas, pendenciaVariantes) {
+		return &BloqueioFluxo{Codigo: CodigoVariantes, Causa: m.PRURL + ": " + strings.Join(m.Lacunas, ", "), Recovery: "consulte orq us recorrencia e resolva a decisão, o impedimento ou a etapa técnica da PR"}
 	}
 	return &BloqueioFluxo{Codigo: CodigoVariantes, Causa: fmt.Sprintf("revisão %s %s r%d v%d: %s", m.PRURL, m.SHA, m.Rodada, m.VersaoEntrega, strings.Join(m.Lacunas, ", ")), Recovery: "registre a entrega com orq despacho transicao --origem implementacao, consulte orq us variantes e complete orq us validar-variantes --arquivo matriz.json"}
 }
@@ -142,10 +147,10 @@ func matrizTx(ctx context.Context, t *tx, a usAlvo, p AlvoVariantes) (MatrizVari
 	pos := map[[2]string]int{}
 	ultima := 0
 	for _, h := range m.Historico {
+		ultima = max(ultima, h.Rodada)
 		if len(m.Rodadas[h.ClasseCausa]) < 2 {
 			continue
 		}
-		ultima = max(ultima, h.Rodada)
 		k := [2]string{h.ClasseCausa, h.Variante}
 		i, ok := pos[k]
 		if !ok {
@@ -155,10 +160,10 @@ func matrizTx(ctx context.Context, t *tx, a usAlvo, p AlvoVariantes) (MatrizVari
 		}
 		m.Variantes[i].Achados = append(m.Variantes[i].Achados, h.ID)
 	}
-	if err = m.conferirHistorico(ctx, t, a); err != nil {
+	if err = m.conferirHistorico(ctx, t, a, &ultima); err != nil {
 		return m, err
 	}
-	if ultima == 0 {
+	if len(m.Variantes) == 0 {
 		m.Completa = len(m.Lacunas) == 0
 		return m, nil
 	}
@@ -179,7 +184,6 @@ func matrizTx(ctx context.Context, t *tx, a usAlvo, p AlvoVariantes) (MatrizVari
 			m.Lacunas = append(m.Lacunas, v.Classe+"/"+v.Variante+" ("+v.Estado+")")
 		}
 	}
-	m.Completa = len(m.Lacunas) == 0
 	var pendente bool
 	if err = t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM revisao_classe_decisao
  WHERE projeto=? AND ref=? AND ciclo=? AND pr_url=? AND status='aberta' AND
@@ -187,17 +191,18 @@ func matrizTx(ctx context.Context, t *tx, a usAlvo, p AlvoVariantes) (MatrizVari
 		return m, err
 	}
 	if pendente {
-		m.Lacunas = append(m.Lacunas, "decisão, redesenho ou análise pendente na PR")
+		m.Lacunas = append(m.Lacunas, pendenciaVariantes)
 	}
+	m.Completa = len(m.Lacunas) == 0
 	return m, nil
 }
 
 // As URLs históricas de transição podem conservar caixa, porta e esquema.
 func (m *MatrizVariantes) entrega(ctx context.Context, t *tx, a usAlvo, ultima int) error {
 	rows, err := t.QueryContext(ctx, `SELECT x.id,x.pr_url,x.rodada,x.sha,x.versao_entrega,coalesce(x.reserva_produtora_id,0),coalesce(x.reserva_produtora_geracao,0),coalesce(x.relatorio_hash,''),
- (d.id IS NOT NULL AND x.estado NOT IN ('superada','impedida') AND x.papel_produtor='implementacao' AND x.veredito NOT IN ('falhou','bloqueada','devolvida') AND x.relatorio_disponivel_em IS NOT NULL)
+ (d.id IS NOT NULL AND x.papel_produtor='implementacao' AND x.relatorio_disponivel_em IS NOT NULL)
  FROM transicao_execucao x LEFT JOIN despacho_controle d ON d.reserva_id=x.reserva_produtora_id AND d.geracao=x.reserva_produtora_geracao AND d.onda_id=x.onda_id AND d.projeto=x.projeto AND d.ref=x.ref AND d.ciclo=x.ciclo AND d.rodada=x.rodada AND d.papel='implementacao' AND d.conferido AND NOT d.divergencia AND coalesce(d.modelo_observado,'')<>''
- WHERE x.projeto=? AND x.ref=? AND x.ciclo=? AND x.onda_id=? AND x.origem_etapa='implementacao' ORDER BY x.rodada DESC,x.versao_entrega DESC,x.id DESC`, a.Projeto, a.Ref, m.Ciclo, a.ondaID)
+ WHERE x.projeto=? AND x.ref=? AND x.ciclo=? AND x.onda_id=? AND x.origem_etapa='implementacao' AND x.estado NOT IN ('superada','impedida') AND x.veredito NOT IN ('falhou','bloqueada','devolvida') ORDER BY x.rodada DESC,x.versao_entrega DESC,x.id DESC`, a.Projeto, a.Ref, m.Ciclo, a.ondaID)
 	if err != nil {
 		return err
 	}
@@ -214,6 +219,7 @@ func (m *MatrizVariantes) entrega(ctx context.Context, t *tx, a usAlvo, ultima i
 		if pr, _ := refs.IdentidadePR(url); pr != m.PRURL {
 			continue
 		}
+		prod.RelatorioHash = strings.ToLower(strings.TrimSpace(prod.RelatorioHash))
 		digest, e := hex.DecodeString(prod.RelatorioHash)
 		if ok && e == nil && len(digest) == sha256.Size && prod.Rodada > ultima && prod.Rodada <= m.Rodada && ver == m.VersaoEntrega && ehSHAIntegral(m.SHA) && strings.EqualFold(sha, m.SHA) {
 			m.TransicaoID = id
@@ -343,6 +349,8 @@ func (m *MatrizVariantes) cobertura(ctx context.Context, t *tx, a usAlvo) error 
 }
 
 func validarLote(l *LoteVariantes) error {
+	l.Chave = strings.TrimSpace(l.Chave)
+	l.Produtor.RelatorioHash = strings.ToLower(strings.TrimSpace(l.Produtor.RelatorioHash))
 	if l.Ciclo < 1 || l.Rodada < 1 || l.VersaoEntrega < 1 || l.PRURL == "" || !ehSHAIntegral(strings.ToLower(l.SHA)) || len(l.Itens) == 0 || len(l.Itens) > 256 || !textoProva(l.Chave, 128) {
 		return uso("alvo, chave ou quantidade de provas inválida", "informe ciclo, rodada, PR, SHA integral, versão e 1 a 256 itens")
 	}
@@ -355,6 +363,8 @@ func validarLote(l *LoteVariantes) error {
 		}
 		p.Classe = c
 		p.Variante = strings.TrimSpace(p.Variante)
+		p.Caso = strings.TrimSpace(p.Caso)
+		p.Evidencia = strings.TrimSpace(p.Evidencia)
 		k := [2]string{c, p.Variante}
 		if vistos[k] || !textoProva(p.Variante, 4096) || !textoProva(p.Caso, 2048) || !textoProva(p.Evidencia, 4096) || len(p.Achados) == 0 || (p.Resultado != "aprovado" && p.Resultado != "falhou") {
 			return uso(fmt.Sprintf("prova %d incompleta, inválida ou duplicada", i+1), "informe caso, resultado aprovado/falhou, evidência e todos os ids")
@@ -426,7 +436,7 @@ func (s *Store) RegistrarValidacaoVariantes(ctx context.Context, c *Coordenador,
 			var reutilizada bool
 			if e = t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM revisao_validacao_variante v
  JOIN revisao_validacao_lote l ON l.id=v.lote_id
- WHERE l.transicao_id=? AND l.rodada=? AND v.caso=? AND v.evidencia=? AND (v.classe_causa<>? OR v.variante<>?))`, m.TransicaoID, m.Rodada, p.Caso, p.Evidencia, p.Classe, p.Variante).Scan(&reutilizada); e != nil {
+ WHERE l.transicao_id=? AND l.rodada=? AND lower(btrim(v.caso))=lower(?) AND lower(btrim(v.evidencia))=lower(?) AND (v.classe_causa<>? OR v.variante<>?))`, m.TransicaoID, m.Rodada, p.Caso, p.Evidencia, p.Classe, p.Variante).Scan(&reutilizada); e != nil {
 				return e
 			}
 			if reutilizada {
@@ -503,7 +513,7 @@ func validarRetomadaRevisao(ctx context.Context, t *tx, a usAlvo, ciclo, rodada 
 	if res != nil {
 		var url, head string
 		var v int
-		err := t.QueryRowContext(ctx, `SELECT coalesce(d.pr_url,c.revisao_pr,''),coalesce(d.sha,c.sha),coalesce(d.versao_entrega,c.revisao_versao,0)
+		err := t.QueryRowContext(ctx, `SELECT coalesce(nullif(d.pr_url,''),c.revisao_pr,''),coalesce(nullif(d.sha,''),c.sha),coalesce(CASE WHEN d.pr_url<>'' THEN d.versao_entrega END,c.revisao_versao,0)
  FROM despacho_controle c LEFT JOIN despacho_execucao d ON d.reserva_id=c.reserva_id AND d.papel=c.papel AND d.estado NOT IN ('superado','cancelado')
  WHERE c.reserva_id=? AND c.papel='revisao' AND c.ciclo=? AND c.rodada=? ORDER BY d.id DESC LIMIT 1`, *res, ciclo, rodada).Scan(&url, &head, &v)
 		if err != nil && !semLinha(err) {
@@ -514,7 +524,7 @@ func validarRetomadaRevisao(ctx context.Context, t *tx, a usAlvo, ciclo, rodada 
 			if e != nil {
 				return e
 			}
-			if pr != nil && id != p.PRURL || sha != nil && !strings.EqualFold(head, p.SHA) || ver != nil && v != *ver {
+			if pr != nil && id != p.PRURL || sha != nil && head != p.SHA && !shasIguais(head, p.SHA) || ver != nil && v != *ver {
 				return conflito(CodigoVariantes, "retomada diverge do alvo autorizado", "confira o despacho de revisão")
 			}
 			p.PRURL = id
@@ -528,9 +538,9 @@ func validarRetomadaRevisao(ctx context.Context, t *tx, a usAlvo, ciclo, rodada 
 // Uma queda durante o registro individual não pode transformar uma lista
 // parcialmente ingerida em cobertura completa. Totais legados sem lista não
 // permitem deduzir a causa nem a identidade das variantes.
-func (m *MatrizVariantes) conferirHistorico(ctx context.Context, t *tx, a usAlvo) error {
-	rows, err := t.QueryContext(ctx, `SELECT rodada,pr_url,achados_json FROM transicao_execucao
- WHERE projeto=? AND ref=? AND ciclo=? AND origem_etapa='revisao' AND achados_json IS NOT NULL AND estado<>'superada' ORDER BY rodada,id`, a.Projeto, a.Ref, m.Ciclo)
+func (m *MatrizVariantes) conferirHistorico(ctx context.Context, t *tx, a usAlvo, ultima *int) error {
+	rows, err := t.QueryContext(ctx, `SELECT rodada,pr_url,coalesce(achados_json,'') FROM transicao_execucao
+ WHERE projeto=? AND ref=? AND ciclo=? AND origem_etapa='revisao' AND estado<>'superada' ORDER BY rodada,id`, a.Projeto, a.Ref, m.Ciclo)
 	if err != nil {
 		return err
 	}
@@ -550,6 +560,10 @@ func (m *MatrizVariantes) conferirHistorico(ctx context.Context, t *tx, a usAlvo
 			return err
 		}
 		if id, _ := refs.IdentidadePR(url); id != m.PRURL {
+			continue
+		}
+		*ultima = max(*ultima, rodada)
+		if raw == "" {
 			continue
 		}
 		var dados struct {

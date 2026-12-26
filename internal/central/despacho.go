@@ -712,11 +712,6 @@ func (s *Store) conferirDespachoTx(
 		return ResultadoConferenciaModelo{}, nil, err
 	}
 
-	if val.Papel == "revisao" && s.ultima >= 33 {
-		if err := validarRetomadaRevisao(ctx, tx, usAlvo{US: refs.US{Projeto: projeto, Ref: ref}, ondaID: ondaID}, cicloAtual, val.Rodada, &reservaID, nil, &val.SHA, nil); err != nil {
-			return ResultadoConferenciaModelo{}, nil, err
-		}
-	}
 	// Se a reserva já possui contrato persistido, confere primeiro o ciclo/onda de origem e depois o contrato!
 	var paneAnterior string
 	if existente, errExist := lerControleDespachoTx(ctx, tx, reservaID); errExist == nil {
@@ -774,6 +769,12 @@ func (s *Store) conferirDespachoTx(
 		errConf = erroContrato("divergencia_modelo", res.Motivo, "reconcilie a identidade do pane antes de prosseguir")
 	}
 
+	// Uma divergência observada precisa ser persistida mesmo que a matriz esteja bloqueada.
+	if !res.Divergencia && val.Papel == "revisao" && s.ultima >= 33 {
+		if err := validarRetomadaRevisao(ctx, tx, usAlvo{US: refs.US{Projeto: projeto, Ref: ref}, ondaID: ondaID}, cicloAtual, val.Rodada, &reservaID, nil, &val.SHA, nil); err != nil {
+			return ResultadoConferenciaModelo{}, nil, err
+		}
+	}
 	agora := s.agora()
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO despacho_controle (

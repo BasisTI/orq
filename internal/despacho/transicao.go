@@ -649,8 +649,7 @@ func conduzirEntregaParaRevisao(ctx context.Context, st api.Central, coord *cent
 			break
 		}
 	}
-	estacionar := func(causa error) (ResultadoTransicaoLocal, error) {
-		mot := central.CodigoVariantes
+	estacionar := func(mot string, causa error) (ResultadoTransicaoLocal, error) {
 		atual, e := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{ID: tr.ID, TitularExecucao: titular, Estado: central.TransicaoAguardandoSucessor, Motivo: &mot})
 		if e != nil {
 			return out, e
@@ -665,7 +664,7 @@ func conduzirEntregaParaRevisao(ctx context.Context, st api.Central, coord *cent
 		return out, e
 	}
 	if b := m.Bloqueio(); b != nil {
-		return estacionar(erroConflito(b.Codigo, b.Causa, b.Recovery))
+		return estacionar(b.Codigo, erroConflito(b.Codigo, b.Causa, b.Recovery))
 	}
 	if ad.Seletor == nil {
 		mot := "seletor_indisponivel"
@@ -790,8 +789,8 @@ func conduzirEntregaParaRevisao(ctx context.Context, st api.Central, coord *cent
 		ItensAplicados:    opts.ItensAplicados,
 	})
 	if derr != nil {
-		if eConflito(derr, central.CodigoVariantes) {
-			return estacionar(derr)
+		if mot := motivoRecusaRevisao(derr); mot != "" {
+			return estacionar(mot, derr)
 		}
 		if eConflito(derr, central.CodigoCapacidadeEsgotada) || eConflito(derr, central.CodigoWorktreeOcupado) {
 			mot := derr.Error()

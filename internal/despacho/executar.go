@@ -113,6 +113,15 @@ func statusUSDoPapel(papel string) string {
 	}
 }
 
+func motivoRecusaRevisao(err error) string {
+	for _, codigo := range []string{central.CodigoVariantes, central.CodigoPRJaAprovadaMesmoSHA} {
+		if eConflito(err, codigo) {
+			return codigo
+		}
+	}
+	return ""
+}
+
 func hashTexto(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
@@ -222,6 +231,19 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	if papel == "revisao" && opts.PRURL != "" {
 		chaveRes += fmt.Sprintf(":c%d", matriz.Ciclo) + central.SufixoPR(papel, opts.PRURL)
 	}
+	// Uma recusa anterior encerrou a reserva definitivamente. Derive uma
+	// chave estável para a próxima reserva sem alterar a anterior.
+	if papel == "revisao" {
+		hist, e := st.ListarReservas(ctx, central.FiltroReservas{OndaID: opts.OndaID, US: &opts.US, Classe: central.ClasseRevisor})
+		if e != nil {
+			return ResultadoExecucao{}, e
+		}
+		for _, r := range hist {
+			if r.ChaveIdempotente == chaveRes && r.Estado == central.ReservaLiberada && r.PaneID == nil && r.MotivoFim != nil && (*r.MotivoFim == central.CodigoVariantes || *r.MotivoFim == central.CodigoPRJaAprovadaMesmoSHA) {
+				chaveRes = fmt.Sprintf("res:repetir:%d:%s", r.ID, hashTexto(chaveRes))
+			}
+		}
+	}
 	usCopy := opts.US
 	reserva, err := st.ReservarCapacidade(ctx, coord, central.PedidoReserva{
 		OndaID:               opts.OndaID,
@@ -238,7 +260,7 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		return ResultadoExecucao{}, err
 	}
 	recusar := func(e error) error {
-		if eConflito(e, central.CodigoVariantes) && !reserva.Idempotente && reserva.PaneID == nil {
+		if mot := motivoRecusaRevisao(e); mot != "" && !reserva.Idempotente && reserva.PaneID == nil {
 			var confirmado *central.PaneVerificado
 			if _, us, err := st.LocalizarUS(ctx, coord, opts.US); err == nil && us.PaneID != nil && ad.Herdr != nil {
 				// A criação da reserva tem precisão de segundos. A Store exige
@@ -254,10 +276,18 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 					}
 				}
 				if snap, err := ad.Herdr.Snapshot(ctx); err == nil {
+					ausente := true
+					for _, p := range snap.Panes {
+						if p.ID == *us.PaneID {
+							ausente = false
+							break
+						}
+					}
 					for _, ag := range snap.Agents {
 						if ag.PaneID != *us.PaneID {
 							continue
 						}
+						ausente = false
 						est, e1 := ad.Herdr.EstadoAgente(ctx, ag.Name)
 						filhos, e2 := ad.Herdr.FilhosAgente(ctx, ag.Name)
 						if ok, _ := validarOciosidadeProdutor(est, filhos, ag.Name, ag.PaneID, ag.SessionID); ok && e1 == nil && e2 == nil {
@@ -265,9 +295,12 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 						}
 						break
 					}
+					if ausente {
+						confirmado = &central.PaneVerificado{PaneID: *us.PaneID, Status: "ausente", VerificadoEm: ad.agora().Format(time.RFC3339Nano)}
+					}
 				}
 			}
-			_, le := st.LiberarReserva(ctx, coord, central.PedidoLiberacao{ID: reserva.ID, Geracao: reserva.Geracao, Dono: reserva.Dono, Motivo: central.CodigoVariantes, PaneVerificado: confirmado})
+			_, le := st.LiberarReserva(ctx, coord, central.PedidoLiberacao{ID: reserva.ID, Geracao: reserva.Geracao, Dono: reserva.Dono, Motivo: mot, PaneVerificado: confirmado})
 			if le != nil {
 				return fmt.Errorf("%w (reserva %d requer reconciliação: %v)", e, reserva.ID, le)
 			}
@@ -1136,7 +1169,11 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	if papel == "revisao" && opts.PRURL != "" && ad.Forja != nil {
 		pr, e := ad.Forja.ConsultarPR(ctx, opts.PRURL)
 		if e != nil || pr.Estado != "open" || pr.PRURL != "" && canonicalizarPRLocal(pr.PRURL) != opts.PRURL || !strings.EqualFold(pr.HeadSHA, opts.SHA) {
-			return res, erroConflito("sha_remoto_divergente", "não foi possível confirmar o SHA remoto da revisão", "atualize a entrega")
+			mot := "sha_remoto_divergente: não foi possível confirmar o SHA remoto da revisão"
+			if _, err := st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao, EtapaAtual: "conferencia_forja", Estado: central.DespachoFalhaParcial, MotivoErro: &mot}); err != nil {
+				return res, err
+			}
+			return res, erroConflito("sha_remoto_divergente", mot, "atualize a entrega")
 		}
 	}
 	reiv, rerr := st.ReivindicarEnvioDespacho(ctx, coord, opts.US, central.PedidoEnvioDespacho{

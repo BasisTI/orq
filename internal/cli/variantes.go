@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,11 +27,21 @@ func (a *App) variantesCmd(registrar bool) *cobra.Command {
 				return usoDe(e)
 			}
 			defer f.Close()
-			r := &io.LimitedReader{R: f, N: 2 << 20}
-			d := json.NewDecoder(r)
+			const limite = 2 << 20
+			b, e := io.ReadAll(io.LimitReader(f, limite+1))
+			if e != nil {
+				return usoDe(e)
+			}
+			if len(b) > limite {
+				return usoDe(fmt.Errorf("matriz acima do limite de 2 MiB"))
+			}
+			d := json.NewDecoder(bytes.NewReader(b))
 			d.DisallowUnknownFields()
-			if d.Decode(&lote) != nil || d.Decode(new(any)) != io.EOF || r.N == 0 {
-				return usoDe(fmt.Errorf("matriz inválida ou acima do limite de 2 MiB"))
+			if e = d.Decode(&lote); e != nil {
+				return usoDe(fmt.Errorf("matriz inválida: %w", e))
+			}
+			if e = d.Decode(new(any)); e != io.EOF {
+				return usoDe(fmt.Errorf("conteúdo adicional após a matriz JSON"))
 			}
 		} else if p.Ciclo < 1 || p.Rodada < 1 || p.VersaoEntrega < 1 || p.PRURL == "" || len(p.SHA) != 40 {
 			return usoDe(fmt.Errorf("informe ciclo, rodada, PR, SHA integral e versão da entrega"))

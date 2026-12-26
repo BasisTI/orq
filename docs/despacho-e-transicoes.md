@@ -110,7 +110,10 @@ por severidade não muda. Uma PR já aprovada no mesmo SHA continua aprovada.
    mesmos dados é idempotente, conteúdo diferente conflita. Outra rodada
    de destino, versão, produtor, relatório ou SHA exige cobertura própria.
    Novo achado da variante invalida a lista anterior. A implementação deve
-   ser posterior aos achados recorrentes e pode gerar revisão na mesma rodada.
+   ser posterior à última rodada de revisão da PR, inclusive quando a última
+   devolução trouxe outra causa. A nova revisão pode ocorrer na rodada da implementação.
+   Enquanto houver decisão, redesenho ou análise pendente da recorrência,
+   a cobertura permanece incompleta mesmo com as provas aprovadas.
 
 Use uma referência e um trecho sanitizado por caso, sem segredos. A Central
 não executa os casos nem busca artefatos. O revisor independente confere
@@ -119,6 +122,11 @@ uma variante superada, a resposta humana da classe na PR precisa incluir uma
 linha exata como `Dispensar [10,25] A`, com ids ordenados. A decisão deve
 estar resolvida pelo fluxo de classe. Em lote vale a versão consumida do
 item correspondente. A consulta identifica a pendência da dispensa.
+
+No vínculo manual, informe `orq despacho validar --contrato contrato.json
+--reserva ID --pr URL --versao-entrega N`. A retomada aceita um prefixo
+compatível de pelo menos sete caracteres e confere a matriz com o SHA
+integral do despacho.
 
 O despacho de revisão com PR usa a identidade canônica da forja na chave
 da tentativa e na reserva, que inclui também o ciclo. PRs distintas podem
@@ -129,6 +137,6 @@ mudança remota posterior à leitura da forja ainda exige reconciliação.
 Na base da R1, a migration 0033 exige escritor 33 e mantém leitor 17.
 A API 20 aceita 18–20. Os novos RPCs exigem 20. Clientes anteriores também
 passam pela guarda e precisam atualizar se não conseguirem indicar o alvo.
-Antes de integrar com as PRs #94, #99 e #100, conferir a ordem em main,
+Antes de integrar com as PRs #94, #99, #100, #104, #105 e #107, conferir a ordem em main,
 renumerar apenas a migration inédita, rever pisos, versão e janela das duas
 versões publicadas anteriores e repetir os testes de despacho e rollback.
