@@ -157,6 +157,8 @@ def intervalos_marcos(t, fechamento):
     """Usar apenas pares unívocos com origem comprovada, sem estimativas."""
     grupos = defaultdict(lambda: defaultdict(list))
     for m in t.get("marcos") or []:
+        # O fechamento limita a coleta, inclusive para um marco sem par.
+        validar_instante(m.get("observado_em"), fechamento)
         chave = m["papel"], m["rodada"], m["referencia"]
         grupos[chave][m["tipo"]].append(m)
     resultado = defaultdict(list)
@@ -178,11 +180,14 @@ def intervalos_marcos(t, fechamento):
             a, b = grupo[inicio][0], grupo[fim][0]
             if not all(m.get("origem_em") and m.get("observado_em") for m in (a, b)):
                 continue
-            for m in (a, b):
-                validar_instante(
-                    m["origem_em"], validar_instante(m["observado_em"], fechamento)
-                )
-            validar_instante(a["origem_em"], instante(b["origem_em"]))
+            # A Central conserva os marcos brutos mesmo quando contabiliza
+            # uma lacuna por divergência entre relógios (acumuladorFase.par).
+            if any(
+                instante(m["origem_em"]) > instante(m["observado_em"]) for m in (a, b)
+            ):
+                continue
+            if instante(b["origem_em"]) < instante(a["origem_em"]):
+                continue
             resultado[fase].append({"inicio": a["origem_em"], "fim": b["origem_em"]})
     return resultado
 
@@ -212,6 +217,7 @@ def complemento(c):
     tempos = c.get("metrica", {}).get("tempos_por_onda") or []
     fases = defaultdict(dict)
     pares = defaultdict(dict)
+    lacunas = {}
     for t in tempos:
         onda = t["onda_id"]
         if onda not in c["autorizadas"]:
@@ -219,6 +225,8 @@ def complemento(c):
         intervalos = intervalos_marcos(t, c["fechamento"])
         for fase in ("planejamento", "execucao", "revisao"):
             medida = t.get(fase, {})
+            if medida.get("lacunas"):
+                lacunas[onda, fase] = medida["lacunas"]
             valor = medida.get("segundos")
             if medida.get("pares") and valor is not None:
                 if len(intervalos[fase]) == medida["pares"]:
@@ -228,6 +236,7 @@ def complemento(c):
     # Agregados sem extremos não admitem união exata. Conservar por onda
     # e dar precedência aos intervalos datados, unidos pela #155.
     c["marcos_por_fase"] = dict(fases)
+    c["lacunas_marcos"] = lacunas
     for fase, valores in fases.items():
         if pares[fase].keys() == valores.keys():
             extra["intervalos"][fase] = [
@@ -519,6 +528,10 @@ def tabela(linhas, corte):
             ].append(r)
     yield ""
     for c in linhas:
+        for (onda, fase), n in sorted(c.get("lacunas_marcos", {}).items()):
+            unidade = "lacuna" if n == 1 else "lacunas"
+            yield f"Marcos #171 de {c['us']} c{c['ciclo']}, onda {onda}, {fase} — {n} {unidade}."
+            yield ""
         for fase, valores in c.get("marcos_por_fase", {}).items():
             detalhe = ", ".join(f"onda {n} = {v} s" for n, v in sorted(valores.items()))
             yield f"Marcos #171 de {c['us']} c{c['ciclo']} em {fase} — {detalhe}."

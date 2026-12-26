@@ -290,6 +290,61 @@ class Integracao(unittest.TestCase):
         medir(linhas, MEDIDOR)
         self.assertIn("|0/0|1/0/4|", "\n".join(tabela(linhas, corte)))
 
+    def test_relogios_marcos_171(self):
+        d = dados()
+        c = d["ondas"]["468"]["ciclos"][0]
+
+        def marco(tipo, origem, observado, rodada):
+            return {
+                "tipo": tipo,
+                "papel": "implementacao",
+                "rodada": rodada,
+                "referencia": f"res:{rodada}",
+                "origem_em": f"2026-12-26T03:{origem}:00Z",
+                "observado_em": f"2026-12-26T03:{observado}:00Z",
+            }
+
+        # O servidor preserva na resposta inclusive os marcos rejeitados.
+        t = {
+            "onda_id": 468,
+            "execucao": {
+                "pares": 0,
+                "segundos": None,
+                "estimativa_s": None,
+                "lacunas": 2,
+            },
+            "marcos": [
+                marco("despacho", "10", "05", 1),
+                marco("relatorio_disponivel", "15", "16", 1),
+                marco("despacho", "25", "26", 2),
+                marco("relatorio_disponivel", "20", "26", 2),
+            ],
+        }
+        c["metrica"]["tempos_por_onda"] = [t]
+        corte, linhas = inventario(d)
+        medir(linhas, MEDIDOR)
+        self.assertIsNone(linhas[0]["medicao"]["tempos_s"]["execucao_s"])
+        self.assertIn("execucao — 2 lacunas", "\n".join(tabela(linhas, corte)))
+        self.assertEqual(linhas[0]["situacao"], "selecionada")
+
+        t["marcos"].extend(
+            [
+                marco("despacho", "30", "31", 3),
+                marco("relatorio_disponivel", "40", "41", 3),
+            ]
+        )
+        t["execucao"].update(pares=1, segundos=600)
+        extra = complemento(linhas[0])
+        self.assertEqual(
+            extra["intervalos"]["execucao"],
+            [{"inicio": "2026-12-26T03:30:00Z", "fim": "2026-12-26T03:40:00Z"}],
+        )
+        medir(linhas, MEDIDOR)
+        self.assertEqual(linhas[0]["medicao"]["tempos_s"]["execucao_s"], 600)
+        t["marcos"][1]["observado_em"] = "2026-12-26T06:00:01Z"
+        with self.assertRaisesRegex(ValueError, "posterior ao limite"):
+            complemento(linhas[0])
+
     def test_transferencia_marcos(self):
         d = dados()
         d["ondas"]["473"] = {"dono": "D", "ciclos": []}
