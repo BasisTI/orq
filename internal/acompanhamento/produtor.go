@@ -14,6 +14,8 @@ import (
 
 // AlvoObservacaoWorker descreve um worker/tentativa monitorado passivamente pelo produtor local.
 type AlvoObservacaoWorker struct {
+	Historica      bool
+	VenceEm        string
 	OndaID         int64
 	US             refs.US
 	Ciclo          int
@@ -94,6 +96,7 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 		}
 	}
 
+	var primeiroErro error
 	for _, alvo := range alvos {
 		k := chaveEstadoLocal(alvo)
 		st, ok := estadosMap[k]
@@ -116,7 +119,7 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 		// jamais converte SessaoEsperada em sessão observada).
 		var estAntes LeituraEstadoAgente
 		herdrConsultado := false
-		if p.Herdr != nil && strings.TrimSpace(alvo.Agente) != "" {
+		if !alvo.Historica && p.Herdr != nil && strings.TrimSpace(alvo.Agente) != "" {
 			var errEst error
 			estAntes, errEst = p.Herdr.Estado(ctx, alvo.Agente)
 			cont.Herdr += estAntes.ChamadasHerdr
@@ -182,16 +185,22 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 		}
 
 		// 2. Conferência atômica de relatório local (somente após vínculo efetivo conferido).
-		if p.Validador != nil && strings.TrimSpace(alvo.RelatorioPath) != "" {
+		if alvo.Rodada > 0 && p.Validador != nil && strings.TrimSpace(alvo.RelatorioPath) != "" {
 			vr, err := p.Validador.Validar(ctx, PedidoValidacaoRelatorio{
+				Raiz:        p.TrabalhoDir,
 				Arquivo:     alvo.RelatorioPath,
+				Projeto:     alvo.US.Projeto,
+				Ref:         alvo.US.Ref,
 				SHAEsperado: alvo.SHAEsperado,
 				Rodada:      alvo.Rodada,
 				Papel:       alvo.Papel,
 				InicioEpoch: alvo.InicioEpoch,
 				PREsperada:  alvo.PREsperada,
 			})
-			if err == nil && vr.Existe {
+			if err != nil {
+				vr = ResultadoValidacaoRelatorio{Existe: true, Motivo: "leitura_recusada"}
+			}
+			if vr.Existe {
 				if vr.Valido {
 					// B6: dupla conferência de identidade DEPOIS da leitura atômica do relatório.
 					// A leitura de identidade é sempre repetida, mesmo sem sessão/pane esperados,
@@ -267,6 +276,8 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 						OcorridoEm:     agoraStr,
 						Evidencia: central.EvidenciaObservacaoLocal{
 							RelatorioHash:      vr.SHA256,
+							ModificadoEm:       vr.ModificadoEm,
+							SomenteMetrica:     alvo.Historica || (alvo.SessaoEsperada != "" && !herdrConsultado),
 							RelatorioPapel:     alvo.Papel,
 							RelatorioVeredito:  vr.Veredito,
 							AchadosBloqueantes: vr.AchadosBloqueantes,
@@ -282,12 +293,22 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 					_, _, errReg := p.St.RegistrarObservacaoAcompanhamento(ctx, obs)
 					if errReg != nil && output.AsError(errReg).Code == central.CodigoReservaNaoAtiva {
 						errReg = p.St.RegistrarEntregaVencida(ctx, obs)
+						// A vigilância recebe a entrega vencida. Só recuperar também
+						// a métrica se o arquivo já existia na vigência do despacho.
+						// A Store reconfere a janela e a identidade da tentativa.
+						if errReg == nil && alvo.DespachoID > 0 && vr.ModificadoEm != "" && vr.ModificadoEm <= alvo.VenceEm {
+							obs.Evidencia.SomenteMetrica = true
+							obs.EstadoLocal = nil
+							_, _, errReg = p.St.RegistrarObservacaoAcompanhamento(ctx, obs)
+						}
 					}
 					if errReg != nil {
-						return cont, errReg
+						if primeiroErro == nil {
+							primeiroErro = errReg
+						}
 					}
 					continue
-				} else if vr.Motivo != "arquivo_temporario_ignorado" && vr.Motivo != "ausente" && vr.Motivo != "vazio_ou_nao_regular" {
+				} else if !alvo.Historica && vr.Motivo != "arquivo_temporario_ignorado" && vr.Motivo != "ausente" && vr.Motivo != "vazio_ou_nao_regular" {
 					// O alvo é a fonte preferencial de identidade para um arquivo inválido.
 					pr := alvo.PREsperada
 					if pr == "" {
@@ -625,12 +646,15 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 					Papel:          alvo.Papel,
 					ReservaID:      alvo.ReservaID,
 					ReservaGeracao: alvo.ReservaGeracao,
+					DespachoID:     alvo.DespachoID,
 					Tipo:           central.TipoEventoFimBackground,
 					OcorridoEm:     agoraStr,
 					Evidencia: central.EvidenciaObservacaoLocal{
 						EstadoAgente: estDepois.Estado,
 						ComFilhos:    &cf,
 						FimTestesEm:  fimT,
+						PRURL:        alvo.PREsperada,
+						SHAAlvo:      alvo.SHAEsperado,
 						MotivoCodigo: "pos_background_sem_relatorio",
 					},
 					EstadoLocal: &st,
@@ -693,5 +717,5 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 			ChamadasCacheEmDia:  cont.CacheEmDia,
 		})
 	}
-	return cont, nil
+	return cont, primeiroErro
 }

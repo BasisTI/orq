@@ -2136,6 +2136,9 @@ func (s *Store) ConfirmarEnvioDespacho(ctx context.Context, coord *Coordenador, 
 			return err
 		}
 		out, err = lerDespachoExecucaoRow(tx.QueryRowContext(ctx, `SELECT `+colsDespachoExecucao+` FROM despacho_execucao WHERE id = ?`, d.ID))
+		if err == nil && out.Estado == DespachoEnviado {
+			return s.inicioTx(ctx, tx, alvo, out.Ciclo, out.Rodada, out.Papel, refDesp(out), strVal(out.EnviadoEm), &out, identidadeDespacho(&out))
+		}
 		return err
 	})
 	return out, err
@@ -2651,7 +2654,7 @@ func (s *Store) IniciarTransicao(ctx context.Context, coord *Coordenador, ref re
 			chave, hash, alvo.ondaID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada,
 			origem, strings.TrimSpace(p.DestinoEtapa), prURL, sha, p.VersaoEntrega, papelProd,
 			p.ReservaProdutoraID, p.ReservaProdutoraGeracao, strings.ToLower(strings.TrimSpace(p.Veredito)), nullSeVazio(achadosComProcedencia(p.AchadosJSON, p.RegistrarRevisao)),
-			nullSeVazio(p.RelatorioCaminho), nullSeVazio(p.RelatorioHash), dispEm, revID,
+			nullSeVazio(p.RelatorioCaminho), nullSeVazio(p.RelatorioHash), nullSeVazio(strings.TrimSpace(p.RelatorioDisponivelEm)), revID,
 			dono, maqID, titular, TransicaoEmAndamento, agora, agora,
 		).Scan(&novoID)
 		if err != nil {
@@ -2694,6 +2697,23 @@ func (s *Store) IniciarTransicao(ctx context.Context, coord *Coordenador, ref re
 		tr, err := lerTransicaoExecucaoRow(tx.QueryRowContext(ctx, `SELECT `+colsTransicaoExecucao+` FROM transicao_execucao WHERE id = ?`, novoID))
 		if err != nil {
 			return err
+		}
+		if tr.RelatorioHash != nil && *tr.RelatorioHash != "" {
+			m := marco{tr.Ciclo, tr.Rodada, tr.OrigemEtapa, refTr(tr)}
+			if err := s.marcoTx(ctx, tx, alvo, m, tipoEntrega(m.papel), "", &tr.SHA); err != nil {
+				return err
+			}
+		}
+		// A decisão já é durável antes de tentar reservar o sucessor.
+		if tr.OrigemEtapa == "revisao" && tr.Veredito == "devolvida" {
+			if err := s.liberarFilaTx(ctx, tx, alvo, tr.Ciclo, tr.Rodada+1, "implementacao", tr.CriadoEm); err != nil {
+				return err
+			}
+		}
+		if tr.OrigemEtapa == "implementacao" {
+			if err := s.liberarRevisaoCITx(ctx, tx, alvo, tr.Ciclo, tr.PRURL, tr.SHA, tr.ID); err != nil {
+				return err
+			}
 		}
 		out = ResultadoTransicao{Transicao: tr, Reaproveitada: false, Revisao: revRes}
 		return nil

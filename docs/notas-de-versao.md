@@ -33,7 +33,10 @@ O `orq` separa três versões independentes:
 | **v20** (schema 33, #167) | `v18–v20` | v18, v19, v20 | v18 mantida na v21 | v17 e v21 |
 | **v21** (schema 33, #168) | `v18–v21` | v18, v19, v20, v21 | v18 mantida na v22 | v17 e v22 |
 | **v22** (schema 34, #169) | `v18–v22` | v18, v19, v20, v21, v22 | v18 mantida na v23 | v17 e v23 |
-| **v23** (schema 35, #170) | `v18–v23` | v18, v19, v20, v21, v22, v23 | v24 encerra v18, v25 encerra v19, v26 encerra v20, v27 encerra v21 e v28 encerra v22 | v17 e v24 |
+| **v23** (schema 35, #170) | `v18–v23` | v18, v19, v20, v21, v22, v23 | v18 mantida na v24 | v17 e v24 |
+| **v24** (schema 35, #171) | `v18–v24` | v18, v19, v20, v21, v22, v23, v24 | v25 encerra v18, v26 encerra v19, v27 encerra v20, v28 encerra v21, v29 encerra v22 e v30 encerra v23 | v17 e v25 |
+
+A #171 acrescenta [tempos por onda](snapshot.md#tempos-automáticos-por-onda-orq-171) e distingue origem, observação e estimativa. A API v24 preserva a classificação desde v23 e aceita os clientes v18 a v23 sem os novos campos. Atualize primeiro o servidor. O schema continua em 35, com pisos 17 para leitura e 34 para escrita. O CI usa o commit `3266d4b36c77d07535658a11fbbd16b53c325a16` como binário histórico v23.
 
 A v20 introduziu a vigilância passiva da #167. Seus três RPCs continuam disponíveis desde a v20. A v21 adiciona as leituras `ListarOndasAcompanhamento` e `ReconciliarEntregasOnda`. A rota de eventos continua disponível desde a v19. A #168 preserva o schema 33 e os pisos de leitura 17 e escrita 32.
 

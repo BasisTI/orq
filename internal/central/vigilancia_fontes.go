@@ -219,6 +219,7 @@ const entregasVigilanciaSQL = `
  WITH fatos AS (
  SELECT onda_id,projeto,ref,ciclo,rodada,evidencia_json::jsonb ev,registrado_em, false vencida,tipo,seq
  FROM acompanhamento_evento WHERE onda_id=? AND geracao_historia=? AND maquina_id=? AND tipo IN ('relatorio_entregue','relatorio_invalido')
+ AND (evidencia_json::jsonb->>'somente_metrica') IS DISTINCT FROM 'true'
  UNION ALL
  SELECT onda_id,projeto,ref,ciclo,rodada,evidencia_json::jsonb,registrado_em,true,'relatorio_entregue',(evidencia_json::jsonb->>'apos_seq')::bigint
  FROM vigilancia_entrega WHERE onda_id=? AND geracao_historia=? AND maquina_id=?

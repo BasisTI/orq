@@ -1393,6 +1393,12 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 			}); err != nil {
 				return err
 			}
+			if p.Papel != nil && p.Rodada != nil && map[string]string{"exec": "implementacao", "rev": "revisao", "plan": "planejamento"}[*p.StatusUS] == *p.Papel {
+				alvo := usAlvo{US: refs.US{Projeto: r.Projeto, Ref: r.Ref}, ondaID: r.OndaID, coordenador: dono}
+				if err := s.inicioStatusTx(ctx, tx, alvo, cicloAtual, *p.Rodada, *p.Papel, r.ID, agoraStr); err != nil {
+					return err
+				}
+			}
 		}
 		var paneVinculadoEm, ultimoInicioEm *string
 		agoraNano := agora.Format(formatoNanoUTC)

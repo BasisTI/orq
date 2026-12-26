@@ -23,7 +23,8 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // A v21 descobre ondas e reconcilia entregas (#168).
 // A v22 inclui a condução de esperas técnicas (#169).
 // A v23 inclui a classificação do pré-voo por US, ciclo e dono (#170).
-const Versao = 23
+// A v24 inclui a procedência de observações e os tempos por onda (#171).
+const Versao = 24
 
 // Rotas e cabeçalho da API.
 const (

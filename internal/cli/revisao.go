@@ -353,6 +353,11 @@ func textoMetricas(w io.Writer, rel central.RelatorioMetricas) error {
 				c.US, c.Ciclo, fmtSeg(c.FilaS), fmtSeg(c.ExecucaoS), fmtSeg(c.FimTestesAteEntregaS), fmtSeg(c.EsperaCIS), fmtSeg(c.RevisaoS), fmtSeg(c.BloqueioS), fmtSeg(c.RespostaS), fmtSeg(c.TempoAteDecisaoS), fmtSeg(c.CaminhoCriticoS), c.RetomadasAutomaticas, c.RetomadasManuais, c.BloqueiosEmAberto, estadoCiclo); err != nil {
 				return err
 			}
+			for _, t := range c.TemposPorOnda {
+				if _, err := fmt.Fprintf(w, "    onda %d  execução=%s planejamento=%s revisão=%s espera=%s entrega até transição=%s (estimativas separadas no JSON, lacunas=%d)\n", t.OndaID, fmtSeg(t.Execucao.Segundos), fmtSeg(t.Planejamento.Segundos), fmtSeg(t.Revisao.Segundos), fmtSeg(t.Espera.Segundos), fmtSeg(t.EntregaAteTransicao.Segundos), t.Execucao.Lacunas+t.Planejamento.Lacunas+t.Revisao.Lacunas+t.Espera.Lacunas+t.EntregaAteTransicao.Lacunas); err != nil {
+					return err
+				}
+			}
 		}
 		r := rel.Resumo
 		if _, err := fmt.Fprintf(w, "Resumo (P50/P90, n=%d ciclos, %d US):\n", r.TotalCiclos, r.TotalUS); err != nil {

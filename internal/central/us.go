@@ -556,14 +556,15 @@ func (s *Store) atualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 					return err
 				}
 			}
+			em := s.agora()
 			// As colunas por papel recebem sempre o par resolvido; as genéricas (modelo, esforco) são
 			// substituídas por inteiro quando descrevem outro produtor ou outro pane.
 			if substituiParGenerico {
 				_, err = tx.ExecContext(ctx, `UPDATE us SET status = ?, ciclo = ?, pane_id = COALESCE(?, pane_id), papel = COALESCE(?, papel), rodada = COALESCE(?, rodada), modelo = ?, esforco = ?, modelo_executor = ?, esforco_executor = ?, modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ?
-					WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, modEfetivo, esfEfetivo, novoModExec, novoEsfExec, novoModRev, novoEsfRev, s.agora(), alvo.Projeto, alvo.Ref)
+					WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, modEfetivo, esfEfetivo, novoModExec, novoEsfExec, novoModRev, novoEsfRev, em, alvo.Projeto, alvo.Ref)
 			} else {
 				_, err = tx.ExecContext(ctx, `UPDATE us SET status = ?, ciclo = ?, pane_id = COALESCE(?, pane_id), papel = COALESCE(?, papel), rodada = COALESCE(?, rodada), modelo = COALESCE(?, modelo), esforco = COALESCE(?, esforco), modelo_executor = ?, esforco_executor = ?, modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ?
-					WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, modEfetivo, esfEfetivo, novoModExec, novoEsfExec, novoModRev, novoEsfRev, s.agora(), alvo.Projeto, alvo.Ref)
+					WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, modEfetivo, esfEfetivo, novoModExec, novoEsfExec, novoModRev, novoEsfRev, em, alvo.Projeto, alvo.Ref)
 			}
 			if err != nil {
 				return err
@@ -573,6 +574,11 @@ func (s *Store) atualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 			}
 			if err = s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.status", detalhe: detalhe}); err != nil {
 				return err
+			}
+			if m.Papel != nil && m.Rodada != nil && map[string]string{"exec": "implementacao", "plan": "planejamento", "rev": "revisao"}[m.Status] == *m.Papel && !temRevisao {
+				if err := s.inicioStatusTx(ctx, tx, alvo, novoCiclo, *m.Rodada, *m.Papel, resResolvidaID, em); err != nil {
+					return err
+				}
 			}
 		}
 		if temRevisao {
@@ -595,6 +601,11 @@ func (s *Store) atualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 			})
 			if err != nil {
 				return err
+			}
+			if resRev.Criada {
+				if err := s.fimRevisaoTx(ctx, tx, alvo, resRev.Revisao); err != nil {
+					return err
+				}
 			}
 			if resRev.Criada || resRev.Atualizada {
 				alterada = true

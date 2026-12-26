@@ -174,6 +174,7 @@ func (q *QuadroEntregas) envios(ctx context.Context, tx *tx, id int64) error {
    SELECT 1 FROM acompanhamento_evento e
    WHERE e.onda_id=d.onda_id AND e.projeto=d.projeto AND e.ref=d.ref
    AND e.ciclo=d.ciclo AND e.rodada=d.rodada AND e.tipo='relatorio_entregue'
+   AND (e.evidencia_json::jsonb->>'somente_metrica') IS DISTINCT FROM 'true'
    AND e.evidencia_json::jsonb->>'despacho_id'=d.id::text
    AND e.evidencia_json::jsonb->>'relatorio_papel'=d.papel
  )
@@ -213,6 +214,7 @@ func (q *QuadroEntregas) relatorios(ctx context.Context, tx *tx, p PedidoEntrega
 	rows, err := tx.QueryContext(ctx, `WITH eventos AS (
  SELECT seq,evento_uid,onda_id,projeto,ref,ciclo,rodada,tipo,evidencia_json::jsonb ev
  FROM acompanhamento_evento WHERE onda_id=? AND seq>? AND seq<=? AND tipo IN ('relatorio_entregue','relatorio_invalido')
+ AND (evidencia_json::jsonb->>'somente_metrica') IS DISTINCT FROM 'true'
  ORDER BY seq LIMIT ?)
  SELECT e.seq,e.evento_uid,e.projeto||'/'||e.ref,e.ciclo,e.rodada,COALESCE(ev->>'relatorio_papel',''),
  COALESCE(d.id,0),COALESCE(t.id,0),COALESCE(t.estado,''),COALESCE(t.despacho_sucessor_id,0),

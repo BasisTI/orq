@@ -153,6 +153,8 @@ type EventoAcompanhamento struct {
 // EvidenciaObservacaoLocal é o contrato fechado e sanitizado aceito de produtores locais.
 // Nunca transporta caminhos locais brutos, comandos de shell, sessão bruta, texto livre ou segredos.
 type EvidenciaObservacaoLocal struct {
+	ModificadoEm   string `json:"modificado_em,omitempty"`
+	SomenteMetrica bool   `json:"somente_metrica,omitempty"`
 	// Identidade de artefato/relatório (hashes e metadados verificáveis)
 	RelatorioHash      string `json:"relatorio_hash,omitempty"`
 	RelatorioPapel     string `json:"relatorio_papel,omitempty"`
@@ -631,6 +633,10 @@ func validarRelatorioVigenteTentativaTx(ctx context.Context, tx *tx, ondaID int6
 		if json.Unmarshal([]byte(raw), &ev) != nil {
 			continue
 		}
+		if ev["somente_metrica"] == true {
+			continue
+		}
+
 		if str(ev, "relatorio_papel") != "revisao" {
 			continue
 		}
@@ -697,6 +703,16 @@ func NormalizarVereditoRevisao(bruto string) (string, bool) {
 
 func sanitizarEvidenciaLocal(ev EvidenciaObservacaoLocal) (map[string]any, error) {
 	m := map[string]any{}
+	if ev.ModificadoEm != "" {
+		t, err := time.Parse(time.RFC3339, ev.ModificadoEm)
+		if err != nil {
+			return nil, usoAcomp("modificado_em inválido")
+		}
+		m["modificado_em"] = t.UTC().Format(time.RFC3339)
+	}
+	if ev.SomenteMetrica {
+		m["somente_metrica"] = true
+	}
 	if ev.RelatorioHash != "" {
 		if !validarHexSHA(ev.RelatorioHash, false) {
 			return nil, usoAcomp("relatorio_hash deve ser SHA-256 hexadecimal de 64 caracteres")
@@ -739,7 +755,8 @@ func sanitizarEvidenciaLocal(ev EvidenciaObservacaoLocal) (map[string]any, error
 		if !strings.HasPrefix(ev.PRURL, "http://") && !strings.HasPrefix(ev.PRURL, "https://") {
 			return nil, usoAcomp("pr_url deve ser URL HTTP(S) válida")
 		}
-		m["pr_url"] = textoGuardavel(ev.PRURL)
+		canon, _ := canonicalizarURLPR(ev.PRURL)
+		m["pr_url"] = textoGuardavel(canon)
 	}
 	if ev.VersaoEntrega > 0 {
 		m["versao_entrega"] = ev.VersaoEntrega
@@ -773,10 +790,11 @@ func sanitizarEvidenciaLocal(ev EvidenciaObservacaoLocal) (map[string]any, error
 		m["duracao_parado_s"] = *ev.DuracaoParadoS
 	}
 	if ev.FimTestesEm != "" {
-		if _, err := time.Parse(time.RFC3339, ev.FimTestesEm); err != nil {
+		fim, err := time.Parse(time.RFC3339, ev.FimTestesEm)
+		if err != nil {
 			return nil, usoAcomp("fim_testes_em deve estar em RFC 3339 UTC")
 		}
-		m["fim_testes_em"] = ev.FimTestesEm
+		m["fim_testes_em"] = fim.UTC().Format(time.RFC3339)
 	}
 	if ev.Fonte != "" {
 		switch ev.Fonte {
@@ -894,6 +912,12 @@ func (s *Store) RegistrarEntregaVencida(ctx context.Context, obs ObservacaoLocal
 }
 
 func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcompanhamento, vencida bool) (EventoAcompanhamento, bool, error) {
+	if v, ok := VersaoAPIDoContexto(ctx); ok && v < APIMarcos && (obs.Evidencia.ModificadoEm != "" || obs.Evidencia.SomenteMetrica) {
+		return EventoAcompanhamento{}, false, usoAcomp("modificado_em e somente_metrica exigem API v24")
+	}
+	if vencida && obs.Evidencia.SomenteMetrica {
+		return EventoAcompanhamento{}, false, usoAcomp("entrega histórica não é uma observação de reserva vencida")
+	}
 	if !tiposObservacaoLocalPermitidos[obs.Tipo] {
 		return EventoAcompanhamento{}, false, conflito("tipo_observacao_invalido",
 			fmt.Sprintf("tipo %q não é aceito como observação local; fatos centrais são gerados pela Store", obs.Tipo),
@@ -906,6 +930,10 @@ func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcom
 	if err != nil {
 		return EventoAcompanhamento{}, false, err
 	}
+	// Validações, comparações SQL e chave de replay usam os mesmos valores persistidos.
+	obs.Evidencia.ModificadoEm, _ = evMap["modificado_em"].(string)
+	obs.Evidencia.FimTestesEm, _ = evMap["fim_testes_em"].(string)
+	obs.Evidencia.PRURL, _ = evMap["pr_url"].(string)
 	if obs.Tipo == TipoEventoRelatorioEntregue {
 		if obs.US == nil || obs.US.Projeto == "" || obs.US.Ref <= 0 || obs.Rodada < 1 {
 			return EventoAcompanhamento{}, false, usoAcomp("relatorio_entregue exige US e rodada >= 1")
@@ -923,7 +951,7 @@ func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcom
 		obs.Papel = papelEfetivo
 		obs.Evidencia.RelatorioPapel = papelEfetivo
 		evMap["relatorio_papel"] = papelEfetivo
-		if obs.Evidencia.RelatorioHash == "" || obs.Evidencia.SHAAlvo == "" {
+		if obs.Evidencia.RelatorioHash == "" || (papelEfetivo != "planejamento" && obs.Evidencia.SHAAlvo == "") {
 			return EventoAcompanhamento{}, false, usoAcomp("relatorio_entregue exige relatorio_hash (SHA-256) e sha_alvo (40 hex)")
 		}
 		if papelEfetivo == "revisao" && (obs.Evidencia.RelatorioVeredito == "" || obs.Evidencia.AchadosBloqueantes == nil || obs.Evidencia.AchadosSerios == nil) {
@@ -969,7 +997,17 @@ func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcom
 
 		proj, refNum := "", 0
 		ciclo := obs.Ciclo
-		if obs.US != nil && obs.US.Projeto != "" && obs.US.Ref > 0 {
+		historica := obs.Tipo == TipoEventoRelatorioEntregue && obs.Evidencia.SomenteMetrica
+		if historica {
+			if obs.US == nil || obs.DespachoID <= 0 || obs.ReservaID <= 0 || ciclo < 1 || obs.Evidencia.ModificadoEm == "" {
+				return usoAcomp("entrega histórica exige despacho, reserva, ciclo e modificado_em")
+			}
+			if _, err := validarMaquinaDaOnda(ctx, tx, obs.OndaID); err != nil {
+				return err
+			}
+			proj, refNum = obs.US.Projeto, obs.US.Ref
+			obs.EstadoLocal = nil
+		} else if obs.US != nil && obs.US.Projeto != "" && obs.US.Ref > 0 {
 			alvo, err := operarUS(ctx, tx, *obs.US, nil)
 			if err != nil {
 				return err
@@ -1039,7 +1077,16 @@ func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcom
 				if errR != nil {
 					return errR
 				}
-				if rAtual.Estado != ReservaAtiva || rAtual.LiberadaEm != nil {
+				if historica {
+					fim := rAtual.VenceEm
+					if rAtual.LiberadaEm != nil && *rAtual.LiberadaEm < fim {
+						fim = *rAtual.LiberadaEm
+					}
+					if obs.Evidencia.ModificadoEm > fim || obs.Evidencia.ModificadoEm < rAtual.CriadaEm {
+						return usoAcomp("arquivo fora da vigência da tentativa")
+					}
+				}
+				if !historica && (rAtual.Estado != ReservaAtiva || rAtual.LiberadaEm != nil) {
 					return conflito(CodigoReservaNaoAtiva,
 						fmt.Sprintf("reserva %d da tentativa está %s; a entrega não pode mais gerar decisão", obs.ReservaID, rAtual.Estado),
 						"reconcilie a tentativa vigente antes de aceitar a entrega")
@@ -1047,7 +1094,7 @@ func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcom
 				if vencida && rAtual.VenceEm > s.agora() {
 					return conflito("reserva_vigente", "a reserva ainda está vigente", "use a observação normal")
 				}
-				if !vencida && rAtual.VenceEm <= s.agora() {
+				if !historica && !vencida && rAtual.VenceEm <= s.agora() {
 					return conflito(CodigoReservaNaoAtiva,
 						fmt.Sprintf("reserva %d da tentativa venceu em %s; a entrega não pode mais gerar decisão", obs.ReservaID, rAtual.VenceEm),
 						"renove a reserva ou obtenha uma nova tentativa antes de aceitar a entrega")
@@ -1128,7 +1175,7 @@ func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcom
 			}
 			if despSessaoID != "" {
 				sessObs := strings.TrimSpace(obs.SessaoID)
-				if obs.Tipo == TipoEventoRelatorioEntregue && sessObs == "" {
+				if !historica && obs.Tipo == TipoEventoRelatorioEntregue && sessObs == "" {
 					return conflito("sessao_obrigatoria_do_despacho",
 						fmt.Sprintf("despacho %d exige confirmação da sessão vinculada", obs.DespachoID),
 						"informe a sessão observada do worker para validar a entrega")
@@ -1145,6 +1192,7 @@ func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcom
 						fmt.Sprintf("despacho %d exige confirmação da PR canônica %s", obs.DespachoID, despPRURL),
 						"valide o relatório contra a PR canônica do despacho")
 				}
+				despPRURL, _ = canonicalizarURLPR(despPRURL)
 				if !strings.EqualFold(strings.TrimSpace(despPRURL), strings.TrimSpace(obs.Evidencia.PRURL)) {
 					return conflito("pr_divergente_do_despacho",
 						fmt.Sprintf("pr_url %s diverge da PR %s do despacho %d", obs.Evidencia.PRURL, despPRURL, obs.DespachoID),
@@ -1179,7 +1227,7 @@ func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcom
 			evMap["versao_entrega"] = 1
 		}
 		// B6: em relatorio_entregue, validar PR canônica e SHA contra as MRs conhecidas da US.
-		if obs.Tipo == TipoEventoRelatorioEntregue && proj != "" && refNum > 0 && obs.Evidencia.SHAAlvo != "" {
+		if !historica && obs.Tipo == TipoEventoRelatorioEntregue && proj != "" && refNum > 0 && obs.Evidencia.SHAAlvo != "" {
 			rowsMR, errMR := tx.QueryContext(ctx, `SELECT m.url, COALESCE(c.valor, '') FROM mr m
 				LEFT JOIN cache c ON c.fonte = ? AND c.chave = m.url
 				WHERE m.projeto = ? AND m.ref = ?`, FonteMR, proj, refNum)
@@ -1241,6 +1289,50 @@ func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcom
 			}
 		}
 
+		var medicao *marco
+		if (obs.Tipo == TipoEventoRelatorioEntregue || obs.Tipo == TipoEventoFimBackground) && obs.ReservaID > 0 && obs.ReservaGeracao > 0 && obs.Rodada > 0 && obs.Papel != "" {
+			m := marco{ciclo, obs.Rodada, obs.Papel, referenciaReserva(obs.ReservaID, obs.Evidencia.PRURL)}
+			if obs.DespachoID > 0 {
+				d, err := lerDespachoExecucaoRow(tx.QueryRowContext(ctx, "SELECT "+colsDespachoExecucao+" FROM despacho_execucao WHERE id=?", obs.DespachoID))
+				if err != nil {
+					return err
+				}
+				if d.Ciclo != ciclo || d.ReservaID == nil || *d.ReservaID != obs.ReservaID || d.EnviadoEm == nil {
+					if historica {
+						return usoAcomp("tentativa histórica não comprovada")
+					}
+				} else {
+					instante := obs.Evidencia.ModificadoEm
+					if obs.Tipo == TipoEventoFimBackground {
+						instante = obs.Evidencia.FimTestesEm
+					}
+					if instante != "" && instante < *d.EnviadoEm {
+						return usoAcomp("arquivo anterior ao envio")
+					}
+					if d.PRURL != "" || obs.Evidencia.PRURL == "" {
+						m.ref = refDesp(d)
+					}
+					medicao = &m
+				}
+			} else {
+				var valida bool
+				limiteArquivo := obs.Evidencia.ModificadoEm
+				if obs.Tipo == TipoEventoFimBackground {
+					limiteArquivo = obs.Evidencia.FimTestesEm
+				}
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM reserva r JOIN us u ON u.onda_id=r.onda_id AND u.projeto=r.projeto AND u.ref=r.ref
+ WHERE r.id=? AND r.papel=? AND u.ciclo=? AND (u.rodada=? AND u.papel=r.papel OR EXISTS(
+ SELECT 1 FROM despacho_controle dc WHERE dc.reserva_id=r.id AND dc.onda_id=r.onda_id AND dc.ciclo=u.ciclo AND dc.papel=r.papel AND dc.rodada=? AND NOT dc.divergencia)) AND r.criada_em<=?)`, obs.ReservaID, obs.Papel, ciclo, obs.Rodada, obs.Rodada, limiteArquivo).Scan(&valida); err != nil {
+					return err
+				}
+				if valida {
+					medicao = &m
+				}
+			}
+			if medicao != nil {
+				evMap["referencia_marco"] = m.ref
+			}
+		}
 		if vencida {
 			// A observação tardia não entra na fila da #149. Fixar a posição
 			// relativa aos eventos já registrados, inclusive dentro do mesmo segundo.
@@ -1282,9 +1374,20 @@ func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcom
 		}
 
 		chave := chaveDedupObservacaoLocal(obs.OndaID, proj, refNum, ciclo, obs.Rodada, obs.ReservaID, obs.ReservaGeracao, obs.DespachoID, obs.Tipo, obs.Evidencia)
+		if historica {
+			// Se a entrega ativa já foi persistida, um ciclo posterior à liberação
+			// continua usando a chave original, inclusive para detectar divergência.
+			var existe bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM acompanhamento_evento WHERE chave_dedup=?)", chave).Scan(&existe); err != nil {
+				return err
+			}
+			if !existe {
+				chave = "historico:" + chave
+			}
+		}
 		acao := acaoParaObservacaoLocal(obs.Tipo, obs.Evidencia)
 		// B6: nunca sugerir executar_transicao sem vínculo de tentativa comprovado (despacho ou reserva+geração).
-		if obs.Tipo == TipoEventoRelatorioEntregue && !temVinculoDespacho && !temVinculoReserva {
+		if historica || (obs.Tipo == TipoEventoRelatorioEntregue && !temVinculoDespacho && !temVinculoReserva) {
 			acao = ""
 		}
 		out, novo, err = s.emitirEventoAcompanhamentoTx(ctx, tx, novoEventoAcomp{
@@ -1340,6 +1443,29 @@ func (s *Store) registrarObservacao(ctx context.Context, obs ObservacaoLocalAcom
 					maquinaID:    maqEfetiva,
 				})
 			}
+		}
+		if historica {
+			out.AcaoPossivel = ""
+		}
+		if err == nil && medicao != nil && out.Tipo == obs.Tipo {
+			tipo := tipoEntrega(obs.Papel)
+			if obs.Tipo == TipoEventoFimBackground {
+				tipo = "fim_testes"
+			}
+			a := usAlvo{US: refs.US{Projeto: proj, Ref: refNum}, ondaID: obs.OndaID}
+			var sha *string
+			if obs.Evidencia.SHAAlvo != "" {
+				sha = &obs.Evidencia.SHAAlvo
+			}
+			if historica {
+				causa := "entrega_historica"
+				return s.registrarMarcoTx(ctx, tx, a, *medicao, tipo, "", sha, &causa)
+			}
+			origem := ""
+			if tipo == "fim_testes" {
+				origem = obs.Evidencia.FimTestesEm
+			}
+			return s.marcoTx(ctx, tx, a, *medicao, tipo, origem, sha)
 		}
 		return err
 	})
@@ -2031,7 +2157,8 @@ func (s *Store) marcarEventosObsoletosTx(ctx context.Context, tx *tx, ondaID int
 	// S1: carrega o maior seq de relatorio_entregue e estados de atividade/superação por (US, ciclo, rodada).
 	maxSeqEntrega := map[string]int64{}
 	if rows, err := tx.QueryContext(ctx, `SELECT projeto, ref, ciclo, rodada, MAX(seq) FROM acompanhamento_evento
-		WHERE onda_id = ? AND tipo = ? GROUP BY projeto, ref, ciclo, rodada`, ondaID, TipoEventoRelatorioEntregue); err == nil {
+		WHERE onda_id = ? AND tipo = ? AND (evidencia_json::jsonb->>'somente_metrica') IS DISTINCT FROM 'true'
+		GROUP BY projeto, ref, ciclo, rodada`, ondaID, TipoEventoRelatorioEntregue); err == nil {
 		for rows.Next() {
 			var p string
 			var r, c, rod int

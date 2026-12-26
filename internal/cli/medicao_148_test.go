@@ -379,11 +379,12 @@ type chamadaEnsaio148 struct {
 }
 
 type ensaio148 struct {
-	t         *testing.T
-	nome      string
-	chamadas  []chamadaEnsaio148
-	controles []string
-	aceitos   []string
+	omitirMarco string // falha injetada na leitura do diário, pois a Store grava junto do envio
+	t           *testing.T
+	nome        string
+	chamadas    []chamadaEnsaio148
+	controles   []string
+	aceitos     []string
 	// transporte é a fonte independente das confirmações de entrega: o registro do próprio
 	// transporte (Herdr simulado) de cada prompt aceito, por agente e sessão. Sem ele, nenhum
 	// marco de despacho conta.
@@ -1261,6 +1262,19 @@ func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, 
 
 	opsStore := extrairOperacoesStore148(ondaID, desps, reservas, diario, iniciosTransp...)
 	marcosDespacho := extrairMarcosDespacho148(diario)
+	if e.omitirMarco != "" {
+		removido := false
+		for i, m := range marcosDespacho {
+			if m.Chave == e.omitirMarco {
+				marcosDespacho = append(marcosDespacho[:i], marcosDespacho[i+1:]...)
+				removido = true
+				break
+			}
+		}
+		if !removido {
+			t.Fatalf("marco de controle ausente %s", e.omitirMarco)
+		}
+	}
 	cas := casarRegistrosMedicao148(opsStore, enviosTransp, marcosDespacho)
 
 	familiaPorPapel := map[string]string{}
@@ -1299,6 +1313,11 @@ func extrairLadoObservado(t *testing.T, ctx context.Context, st *central.Store, 
 			case "relatorio_disponivel":
 				if dispEm == nil && (rod == 0 || rod == 1) {
 					dispEm = parseTS148(origemEm)
+					// No ensaio sintético medimos a partir da detecção pela Store.
+					if dispEm == nil {
+						obs, _ := m["observado_em"].(string)
+						dispEm = parseTS148(obs)
+					}
 				}
 			case "revisao_inicio":
 				if revIniEm == nil && (rod == 0 || rod == 1) {
@@ -2065,20 +2084,6 @@ func copiaMapa148(m map[string]int) map[string]int {
 	return out
 }
 
-// storeSemMarcoDespachoR7 intercepta RegistrarTelemetria para suprimir o marco de despacho de um
-// papel específico (permitindo provar que um marco avulso t1 jamais substitui a entrega real t2).
-type storeSemMarcoDespachoR7 struct {
-	*central.Store
-	suprimirPapel string
-}
-
-func (w *storeSemMarcoDespachoR7) RegistrarTelemetria(ctx context.Context, coord *central.Coordenador, u refs.US, n central.NovoEventoTelemetria) (central.ResultadoTelemetria, error) {
-	if n.Tipo == "despacho" && n.Papel != nil && *n.Papel == w.suprimirPapel {
-		return central.ResultadoTelemetria{Criado: false}, nil
-	}
-	return w.Store.RegistrarTelemetria(ctx, coord, u, n)
-}
-
 // TestMedicao148R7CasamentoIdentidadeOperacao comprova S5 (R7): relacionamento 1-para-1 entre marco
 // e entrega confirmada por identidade da operação, papel, rodada e tentativa nos dois fluxos, sem
 // cobertura ou reduções enganosas quando inconclusivo.
@@ -2109,20 +2114,11 @@ func TestMedicao148R7CasamentoIdentidadeOperacao(t *testing.T) {
 		f := fluxo148{st: st, coord: coord, onda: onda, ensaio: e, transp: h}
 		refExecT2 := novaRefOperacaoConsolidada148(onda.ID, u, 1, 1, "implementacao", 2)
 		ad := despacho.Adaptadores{Herdr: h.paraOperacao(refExecT2)}
-		var stAlvo any = st
 		if suprimirMarcoExec {
-			stAlvo = &storeSemMarcoDespachoR7{Store: st, suprimirPapel: "implementacao"}
+			e.omitirMarco = refExecT2.RefInterna
 		}
 		var execRes despacho.ResultadoExecucao
 		v, err := e.chamar("despacho", "orq despacho executar", func() (any, error) {
-			if w, ok := stAlvo.(*storeSemMarcoDespachoR7); ok {
-				return despacho.ExecutarDespacho(ctx, w, &coord, ad, despacho.OpcoesExecutar{
-					US: u, OndaID: onda.ID, OndaNome: "eficiencia-148", Rodada: 1, Papel: "implementacao", Tentativa: 2,
-					Contrato:    contratoMedicao148(u, "implementacao", modExec148, "gemini", "", nil),
-					WorkspaceID: "wA", AgenteNome: "tg-148_executor", PaneRotulo: "TG-148_Executor",
-					PromptTexto: "Execute R1 t2", TitularExecucao: "pid-cand-t2",
-				})
-			}
 			return despacho.ExecutarDespacho(ctx, st, &coord, ad, despacho.OpcoesExecutar{
 				US: u, OndaID: onda.ID, OndaNome: "eficiencia-148", Rodada: 1, Papel: "implementacao", Tentativa: 2,
 				Contrato:    contratoMedicao148(u, "implementacao", modExec148, "gemini", "", nil),
@@ -2664,7 +2660,7 @@ func TestMedicao148R8ReciboIndependenteECenariosParecer(t *testing.T) {
 				WorkspaceID:       "wA", AgenteNome: agT2, PromptTexto: "Execute R1 t2", TitularExecucao: "pid-r8-t2",
 			}
 			if suprimirMarcoT2 {
-				return despacho.ExecutarDespacho(ctx, &storeSemMarcoDespachoR7{Store: st, suprimirPapel: "implementacao"}, &coord, adExec, optsExec)
+				e.omitirMarco = refOpT2.RefInterna
 			}
 			return despacho.ExecutarDespacho(ctx, st, &coord, adExec, optsExec)
 		})

@@ -112,7 +112,7 @@ func TestClassificacaoConcorrenciaEscalada(t *testing.T) {
 		t.Fatalf("%d eventos", n)
 	}
 	m, err := e.s.ConsultarMetricas(e.ana, nil, FiltroMetricas{})
-	if err != nil || len(m.Classificacoes) != 1 || m.Classificacoes[0].Classificacao.Versao != 2 || m.Resumo.TotalCiclos != 0 {
+	if err != nil || len(m.Classificacoes) != 1 || m.Classificacoes[0].Classificacao.Versao != 2 || m.Resumo.TotalCiclos != 1 || len(m.Ciclos) != 1 || m.Ciclos[0].Eventos != 1 || m.Ciclos[0].TemposPorOnda[0].Marcos[0].Tipo != "elegivel" {
 		t.Fatalf("%+v %v", m, err)
 	}
 	for _, f := range []FiltroMetricas{{Modelo: "x"}, {Familia: "gpt"}, {Projeto: "beta"}, {US: &u, Ate: "2000-01-01"}} {
@@ -165,8 +165,13 @@ func TestClassificacaoMudancaDeOndaEDono(t *testing.T) {
 			if len(m.Classificacoes) != 1 || m.Classificacoes[0].Classificacao != nil {
 				t.Fatal(m.Classificacoes)
 			}
-		} else if len(m.Classificacoes) != 0 {
-			t.Fatal(m.Classificacoes)
+		} else if f.OndaID != 0 {
+			if len(m.Classificacoes) != 0 || len(m.Ciclos) != 0 {
+				t.Fatal("onda da Ana visível para a Bia", m)
+			}
+		} else if len(m.Classificacoes) != 2 || m.Classificacoes[0].Projeto != "alfa" || m.Classificacoes[1].Projeto != "beta" ||
+			m.Classificacoes[0].Classificacao != nil || m.Classificacoes[1].Classificacao != nil {
+			t.Fatal("as duas filas da Bia devem estar sem classificação", m.Classificacoes)
 		}
 	}
 	p.OndaID = e.oBia.ID
@@ -239,7 +244,8 @@ func TestClassificacaoComFatos(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, err := e.s.ConsultarMetricas(e.ana, nil, FiltroMetricas{Modelo: modelo})
-	if err != nil || len(m.Ciclos) != 1 || len(m.Classificacoes) != 1 || m.Classificacoes[0].Classificacao.Versao != 1 || m.Ciclos[0].Eventos != 2 {
+	if err != nil || len(m.Ciclos) != 1 || len(m.Classificacoes) != 1 || m.Classificacoes[0].Classificacao.Versao != 1 || m.Ciclos[0].Eventos != 3 ||
+		m.Ciclos[0].TemposPorOnda[0].Marcos[0].Tipo != "elegivel" {
 		t.Fatalf("%+v %v", m, err)
 	}
 }
@@ -264,7 +270,8 @@ func TestClassificacaoCorridaComReabertura(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, err := e.s.ConsultarMetricas(e.ana, nil, FiltroMetricas{US: &u})
-	if err != nil || len(m.Classificacoes) != 1 || m.Classificacoes[0].Ciclo != 2 || m.Classificacoes[0].Classificacao != nil {
+	if err != nil || len(m.Classificacoes) != 2 || m.Classificacoes[0].Ciclo != 1 || m.Classificacoes[1].Ciclo != 2 ||
+		m.Classificacoes[0].Classificacao != nil || m.Classificacoes[1].Classificacao != nil {
 		t.Fatalf("%+v %v", m, err)
 	}
 }
@@ -338,11 +345,16 @@ func TestClassificacaoHistoricoGerente(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					eventos := 1
+					// Cada onda entrou na fila antes dos despachos manuais.
+					ciclos, eventos := 1, 2
 					if !novo && f.OndaID == 0 {
-						eventos = 2
+						eventos = 4
 					}
-					if len(m.Ciclos) != 1 || m.Ciclos[0].Eventos != eventos {
+					if novo && f.US != nil {
+						ciclos = 2
+					}
+					if len(m.Ciclos) != ciclos || m.Ciclos[0].Eventos != eventos ||
+						(ciclos == 2 && (m.Ciclos[1].Eventos != 1 || m.Ciclos[1].TemposPorOnda[0].Marcos[0].Tipo != "elegivel")) {
 						t.Fatal("fatos alterados", m.Ciclos)
 					}
 					quer := 1
@@ -368,8 +380,8 @@ func TestClassificacaoHistoricoGerente(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(m.Classificacoes) != 1 || m.Classificacoes[0].Classificacao != nil {
-				t.Fatal("esperava ausência explícita para o ciclo da onda alheia", m.Classificacoes)
+			if len(m.Classificacoes) != 0 || len(m.Ciclos) != 0 {
+				t.Fatal("a onda alheia não pode revelar classificação nem marcos históricos", m)
 			}
 		})
 	}
@@ -461,7 +473,16 @@ func TestClassificacaoFiltroInicial(t *testing.T) {
 	}
 	for _, f := range []FiltroMetricas{{OndaID: e.oAna.ID}, {De: "2026-12-25", Ate: "2026-12-25"}, {OndaID: b.ID, De: "2026-12-26"}, {}} {
 		m, err := e.s.ConsultarMetricas(e.ana, nil, f)
-		if err != nil || len(m.Classificacoes) != 1 || len(m.Ciclos) != 0 {
+		// Só a criação de cada onda gera telemetria. A classificação de
+		// 25/12, isolada das duas entradas na fila, não produz um ciclo.
+		filas := 1
+		if f.Ate != "" {
+			filas = 0
+		} else if f.OndaID == 0 {
+			filas = 2
+		}
+		if err != nil || len(m.Classificacoes) != 1 || len(m.Ciclos) != min(1, filas) ||
+			(filas > 0 && (m.Ciclos[0].Eventos != filas || len(m.Ciclos[0].TemposPorOnda) != filas)) {
 			t.Errorf("filtro %+v: %+v %v", f, m.Classificacoes, err)
 			continue
 		}

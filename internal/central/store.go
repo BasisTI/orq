@@ -266,8 +266,15 @@ func (s *Store) registrar(ctx context.Context, tx *tx, e evento) error {
 	if err != nil {
 		return err
 	}
+	em := s.agora()
 	_, err = tx.ExecContext(ctx, `INSERT INTO evento (ts, coordenador, onda_id, projeto, ref, tipo, detalhe) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		s.agora(), nulo(e.coordenador), nuloInt(e.ondaID), nulo(e.projeto), nuloInt(int64(e.ref)), e.tipo, string(d))
+		em, nulo(e.coordenador), nuloInt(e.ondaID), nulo(e.projeto), nuloInt(int64(e.ref)), e.tipo, string(d))
+	if err == nil {
+		switch e.tipo {
+		case "pend.add", "pend.responder", "pend.itens_responder", "pend.resolver":
+			return s.pendenciaMarcoTx(ctx, tx, e, em)
+		}
+	}
 	return err
 }
 
