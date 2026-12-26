@@ -31,6 +31,8 @@ type Fonte interface {
 	ResumoCabecalhoWeb(ctx context.Context) (central.ResumoCabecalhoWeb, error)
 	// PaginaHistoricoWeb lê contagem e página de pendências resolvidas numa única transação.
 	PaginaHistoricoWeb(ctx context.Context, pagina, limite int) (central.PaginaHistoricoWeb, error)
+	// DetalhePendenciaWeb lê todos os dados específicos da página GET /p/{projeto}/{ref}/{n} numa única transação.
+	DetalhePendenciaWeb(ctx context.Context, p refs.Pend) (central.DetalhePendenciaWeb, error)
 }
 
 var _ Fonte = (*central.Store)(nil)

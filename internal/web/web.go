@@ -393,17 +393,13 @@ func (s *Servidor) mostrar(w http.ResponseWriter, r *http.Request, status int, m
 		return
 	}
 	ctx := r.Context()
-	p, err := s.fonte().VerPendencia(ctx, nil, ref)
+	det, err := s.fonte().DetalhePendenciaWeb(ctx, ref)
 	if err != nil {
 		s.falha(w, r, err, "/")
 		return
 	}
-	hist, err := s.fonte().HistoricoRespostas(ctx, ref)
-	if err != nil {
-		s.falha(w, r, err, "/")
-		return
-	}
-	b, snap, snapOK := s.comAbasSnap(r, base{Titulo: p.ID + " " + p.Texto, Usuario: usuarioDe(r)}, abaTabPendencias)
+	p := det.Pendencia
+	b := s.comAbasResumo(r, base{Titulo: p.ID + " " + p.Texto, Usuario: usuarioDe(r)}, abaTabPendencias)
 	d := struct {
 		base
 		P                           central.Pendencia
@@ -432,11 +428,15 @@ func (s *Servidor) mostrar(w http.ResponseWriter, r *http.Request, status int, m
 	}{base: b, P: p, USID: refs.Exibir(ref.US.Ref), Aberta: s.quando(p.AbertaEm), Acao: refs.RotaPendencia(ref.US.Projeto, ref.US.Ref, ref.Numero) + "/responder",
 		Registrada: r.FormValue("registrada") == "1", Erro: msg, LimiteTexto: LimiteTexto, Href: refs.RotaPendencia(ref.US.Projeto, ref.US.Ref, ref.Numero)}
 	ondas := map[int64]infoOnda{}
-	var tons map[string]int
-	if snapOK {
-		ondas, tons = infosOndasDe(snap), tonsDe(snap)
+	if det.Onda != nil {
+		ondas[det.Onda.ID] = infoOndaDe(central.Onda{
+			ID:      det.Onda.ID,
+			Titulo:  det.Onda.Titulo,
+			Dono:    det.Onda.Dono,
+			Maquina: det.Onda.Maquina,
+		})
 	}
-	s.completarOndas(ctx, ondas, p)
+	tons := map[string]int{ref.US.Projeto: det.ProjetoTom % 4}
 	d.Contexto = contextoPendDe(p, ondas, tons)
 	d.Contexto.semDonoProprio(idDe(r))
 	if p.Estado == central.EstadoRespondida {
@@ -448,7 +448,7 @@ func (s *Servidor) mostrar(w http.ResponseWriter, r *http.Request, status int, m
 	if p.Detalhe != nil {
 		d.Detalhe = RenderizarMarkdown(*p.Detalhe)
 	}
-	d.Spec, d.TemSpec = s.specDaValidacao(r, ref, p)
+	d.Spec, d.TemSpec = s.specDaValidacaoDe(r, ref, p, det.Spec, det.ErroSpec)
 	d.Cheia = d.TemSpec
 	if p.ResolvidaEm != nil {
 		d.ResolvidaEm = s.quando(*p.ResolvidaEm)
@@ -457,26 +457,24 @@ func (s *Servidor) mostrar(w http.ResponseWriter, r *http.Request, status int, m
 		d.RespondidaEm = s.quando(*p.RespondidaEm)
 		d.RespostaAtual = textoDaResposta(p.RespostaOpcao, p.Opcoes, p.Resposta)
 	}
-	if u, err := s.fonte().LerUS(ctx, ref.US); err == nil {
-		if u.Taiga.URL != nil {
-			d.TaigaURL = *u.Taiga.URL
-		}
-		if u.Taiga.Titulo != nil {
-			d.TaigaTitulo = *u.Taiga.Titulo
-		}
-		for _, m := range u.MRs {
-			est := ""
-			if m.Estado != nil {
-				est = *m.Estado
-			}
-			l := linkMR{URL: m.URL, Rotulo: m.RefCurta(), Estado: est}
-			if m.DraftComPrecondicao() {
-				l.Precondicao = *m.Precondicao
-			}
-			d.MRs = append(d.MRs, l)
-		}
+	if det.Taiga.URL != nil {
+		d.TaigaURL = *det.Taiga.URL
 	}
-	for _, h := range hist {
+	if det.Taiga.Titulo != nil {
+		d.TaigaTitulo = *det.Taiga.Titulo
+	}
+	for _, m := range det.MRs {
+		est := ""
+		if m.Estado != nil {
+			est = *m.Estado
+		}
+		l := linkMR{URL: m.URL, Rotulo: m.RefCurta(), Estado: est}
+		if m.DraftComPrecondicao() {
+			l.Precondicao = *m.Precondicao
+		}
+		d.MRs = append(d.MRs, l)
+	}
+	for _, h := range det.Historico {
 		por := h.Por
 		if h.PorNome != "" {
 			por = h.PorNome
