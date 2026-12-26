@@ -313,7 +313,9 @@ func TestCentralTodosEVivoEquivalenciaHTML(t *testing.T) {
 		t.Fatalf("divergência em /vivo (Todos): status %d vs %d, len %d vs %d", cAnt, cNov, len(bAnt), len(bNov))
 	}
 
-	// 3. Limites de escopo do contrato: /projeto/{slug} (#175) e /vivo de pendências (#176) seguem em SnapshotWeb.
+	// 3. Limites de escopo do contrato: /projeto/{slug} (#175) e /vivo de pendências (#176)
+	// não devem usar SnapshotCentralWeb. No ramo de pendências, não acoplamos ao contador de
+	// SnapshotWeb porque #176 troca esse ramo por PendenciasWeb.
 	antesWeb := fcNovo.chamadasWeb.Load()
 	antesCentral := fcNovo.chamadasCentralWeb.Load()
 	codeProj, _, _ := fazerGET(hNovo, cookieGerente, "/projeto/orq", nil)
@@ -324,25 +326,27 @@ func TestCentralTodosEVivoEquivalenciaHTML(t *testing.T) {
 		t.Fatalf("/projeto/orq deve manter SnapshotWeb (web=%d->%d, central=%d->%d)", antesWeb, fcNovo.chamadasWeb.Load(), antesCentral, fcNovo.chamadasCentralWeb.Load())
 	}
 
-	antesWeb = fcNovo.chamadasWeb.Load()
 	antesCentral = fcNovo.chamadasCentralWeb.Load()
 	codeVivoPend, _, _ := fazerGET(hNovo, cookieGerente, "/vivo?v=abc", map[string]string{"HX-Current-URL": "https://pend.exemplo/pendencias"})
 	if codeVivoPend != http.StatusOK {
 		t.Fatalf("GET /vivo (pendencias) = %d", codeVivoPend)
 	}
-	if fcNovo.chamadasWeb.Load() != antesWeb+1 || fcNovo.chamadasCentralWeb.Load() != antesCentral {
-		t.Fatalf("/vivo (pendencias) deve manter SnapshotWeb (web=%d->%d, central=%d->%d)", antesWeb, fcNovo.chamadasWeb.Load(), antesCentral, fcNovo.chamadasCentralWeb.Load())
+	if fcNovo.chamadasCentralWeb.Load() != antesCentral {
+		t.Fatalf("/vivo (pendencias) não deve usar SnapshotCentralWeb (central=%d->%d)", antesCentral, fcNovo.chamadasCentralWeb.Load())
 	}
 }
 
 type medicaoAbertura struct {
-	Consultas  int
-	DB         time.Duration
-	TTFB       time.Duration
-	Transfer   time.Duration
-	Render     time.Duration
-	Total      time.Duration
-	BytesCorpo int
+	Consultas int
+	// DBExec soma apenas o tempo das chamadas observadas no querier (antes de Next/Scan).
+	DBExec time.Duration
+	// RestanteHandler é o tempo total do handler menos DBExec: inclui Next/Scan, controle de
+	// transação, montagem da vista, execução do template e escrita HTTP.
+	RestanteHandler time.Duration
+	TTFB            time.Duration
+	Transfer        time.Duration
+	Total           time.Duration
+	BytesCorpo      int
 }
 
 // TestCentralTodosMedicaoAntesDepois mede em laboratório isolado (Postgres + HTTP loopback) a
@@ -362,13 +366,13 @@ func TestCentralTodosMedicaoAntesDepois(t *testing.T) {
 
 		var curQueries atomic.Int64
 		var curDBNs atomic.Int64
-		var curRenderNs atomic.Int64
+		var curRestanteNs atomic.Int64
 
 		// Envolve o servidor com observador SQL no contexto.
 		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			curQueries.Store(0)
 			curDBNs.Store(0)
-			curRenderNs.Store(0)
+			curRestanteNs.Store(0)
 			r.Host = "pend.exemplo"
 			ctx := central.ComObservadorSQL(r.Context(), func(_ string, d time.Duration) {
 				curQueries.Add(1)
@@ -379,7 +383,7 @@ func TestCentralTodosMedicaoAntesDepois(t *testing.T) {
 			totalSrv := time.Since(inicioSrv)
 			dbDur := time.Duration(curDBNs.Load())
 			if totalSrv > dbDur {
-				curRenderNs.Store((totalSrv - dbDur).Nanoseconds())
+				curRestanteNs.Store((totalSrv - dbDur).Nanoseconds())
 			}
 		})
 
@@ -416,21 +420,21 @@ func TestCentralTodosMedicaoAntesDepois(t *testing.T) {
 			ttfb := primeiroByte.Sub(inicio)
 			transfer := fim.Sub(primeiroByte)
 			m := medicaoAbertura{
-				Consultas:  int(curQueries.Load()),
-				DB:         time.Duration(curDBNs.Load()),
-				TTFB:       ttfb,
-				Transfer:   transfer,
-				Render:     time.Duration(curRenderNs.Load()),
-				Total:      fim.Sub(inicio),
-				BytesCorpo: len(body),
+				Consultas:       int(curQueries.Load()),
+				DBExec:          time.Duration(curDBNs.Load()),
+				RestanteHandler: time.Duration(curRestanteNs.Load()),
+				TTFB:            ttfb,
+				Transfer:        transfer,
+				Total:           fim.Sub(inicio),
+				BytesCorpo:      len(body),
 			}
 			resultados = append(resultados, m)
 			rotulo := "fria"
 			if i > 0 {
 				rotulo = fmt.Sprintf("rep%d", i)
 			}
-			t.Logf("[%s] %s: queries=%d db=%v render_srv=%v ttfb=%v transfer=%v total=%v bytes=%d",
-				nome, rotulo, m.Consultas, m.DB, m.Render, m.TTFB, m.Transfer, m.Total, m.BytesCorpo)
+			t.Logf("[%s] %s: queries=%d db_exec=%v restante_handler=%v ttfb=%v transfer=%v total=%v bytes=%d",
+				nome, rotulo, m.Consultas, m.DBExec, m.RestanteHandler, m.TTFB, m.Transfer, m.Total, m.BytesCorpo)
 		}
 		return resultados
 	}
