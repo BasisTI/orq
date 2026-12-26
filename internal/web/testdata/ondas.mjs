@@ -48,7 +48,19 @@ for (const viewport of [{width:1440,height:900},{width:390,height:844}]) {
     await p.locator('.calculo-tempos[open]').waitFor();
     await legenda.click();
     await p.locator('.calculo-tempos:not([open])').waitFor();
-    await verificar(nome);
+    const abaUS = p.locator('.onda-abas a').filter({ hasText: 'US da Onda' });
+    const abaDiario = p.locator('.onda-abas a').filter({ hasText: 'Diário' });
+    if (await abaUS.getAttribute('aria-current') !== 'page' || await p.locator('.diario').count() !== 0)
+      problemas.push('Aba US incorreta em ' + nome);
+    await verificar(nome + '-us');
+    await abaDiario.focus();
+    await p.keyboard.press('Enter');
+    await p.locator('.diario').waitFor();
+    if (await abaDiario.getAttribute('aria-current') !== 'page' || await p.locator('.us-lista').count() !== 0)
+      problemas.push('Aba Diário incorreta em ' + nome);
+    if (!await p.evaluate(() => document.activeElement?.matches('.onda-abas a[aria-current="page"]')))
+      problemas.push('Foco perdido ao abrir Diário pelo teclado em ' + nome);
+    await verificar(nome + '-diario');
     await p.getByRole('link',{name:'Histórico de ondas'}).click();
     await p.locator('form[action="/ondas"]').waitFor();
     if (await p.locator('input[name=projeto]').inputValue()!=='projeto') problemas.push('Filtro perdido');

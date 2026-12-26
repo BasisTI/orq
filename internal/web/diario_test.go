@@ -141,7 +141,7 @@ func TestDiarioLegivelNaPaginaDaOnda(t *testing.T) {
 	p, err := c.st.AbrirPendencia(c.ctx, &co, us, "duvida", "Qual <b>banco</b>?", pane)
 	c.ok(err)
 
-	code, html := c.get(fmt.Sprintf("/onda/%d", o.ID))
+	code, html := c.get(fmt.Sprintf("/onda/%d?aba=diario", o.ID))
 	if code != 200 {
 		t.Fatal(code)
 	}

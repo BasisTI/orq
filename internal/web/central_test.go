@@ -129,7 +129,7 @@ func TestCentralUmCoordenador(t *testing.T) {
 		t.Fatalf("status %d: %s", code, html)
 	}
 	contem(t, html,
-		"alfa", "Onda de alfa", fmt.Sprintf(`href="/onda/%d"`, o.ID), "até merge · livre",
+		"alfa", "Onda de alfa", fmt.Sprintf(`href="/onda/%d?aba=diario"`, o.ID), "até merge · livre",
 		"TG-7", "Exportar a folha", "In progress", ">execução<",
 		"repo#20", ">espera merge<", "1 MR espera merge", "trabalhando", "estado do agente: working",
 		`href="/p/proj/7/1"`, `href="/p/proj/7/2"`, "respondida",
@@ -282,13 +282,13 @@ func TestOndaDiarioEscapadoEPaginado(t *testing.T) {
 	c.ok(c.st.RegistrarExternos(c.ctx, &co, u, es))
 
 	href := fmt.Sprintf("/onda/%d", o.ID)
-	code, html := c.get(href)
+	code, html := c.get(href + "?aba=diario")
 	if code != 200 {
 		t.Fatalf("status %d: %s", code, html)
 	}
 	contem(t, html, `<noscript><meta http-equiv="refresh" content="30"></noscript>`, `data-recarregar`)
 	html = doMain(html)
-	contem(t, html, "Onda de alfa", "limpar.falhou", "&lt;script&gt;", "visível", "[pane]", "página 1 de 2", href+"?pagina=2", "mais antigas")
+	contem(t, html, "Onda de alfa", "limpar.falhou", "&lt;script&gt;", "visível", "[pane]", "página 1 de 2", href+"?aba=diario&amp;pagina=2", "mais antigas")
 	naoContem(t, html, "<script>alert", "<img src", "wA:p9", "wA-ws", "nome-x", "mais recentes")
 	// O mais recente vem primeiro.
 	if strings.Index(html, "limpar.falhou") > strings.Index(html, "limpar.removido") {
@@ -299,12 +299,12 @@ func TestOndaDiarioEscapadoEPaginado(t *testing.T) {
 	contem(t, html, "página 2 de 2", "mais recentes")
 	naoContem(t, html, "mais antigas", "limpar.falhou")
 
-	// Página fora do intervalo é encostada na última; lixo vira a primeira.
+	// Página fora do intervalo é encostada na última; lixo na aba diário vira a primeira.
 	if _, h := c.get(href + "?pagina=99"); !strings.Contains(h, "página 2 de 2") {
 		t.Error("pagina=99 não foi limitada")
 	}
-	if _, h := c.get(href + "?pagina=abc"); !strings.Contains(h, "página 1 de 2") {
-		t.Error("pagina=abc não caiu na primeira")
+	if _, h := c.get(href + "?aba=diario&pagina=abc"); !strings.Contains(h, "página 1 de 2") {
+		t.Error("aba=diario&pagina=abc não caiu na primeira")
 	}
 }
 
@@ -326,7 +326,7 @@ func TestOndaEncerradaAindaTemDiario(t *testing.T) {
 	c.ok(err)
 	_, html := c.get("/")
 	naoContem(t, html, "Onda de alfa") // /central traz só as abertas, como o snapshot
-	code, html := c.get(fmt.Sprintf("/onda/%d", o.ID))
+	code, html := c.get(fmt.Sprintf("/onda/%d?aba=diario", o.ID))
 	if code != 200 {
 		t.Fatalf("status %d", code)
 	}

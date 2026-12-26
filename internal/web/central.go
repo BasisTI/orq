@@ -1,13 +1,16 @@
 package web
 
 import (
+	"maps"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
 )
 
@@ -15,6 +18,8 @@ const (
 	eventosPorPagina = 25
 	// detalheMaximo corta o detalhe de um evento na página; o diário inteiro está no orq diario.
 	detalheMaximo = 600
+	abaOndaUS     = "us"
+	abaOndaDiario = "diario"
 )
 
 // frescor é a idade de um valor em cache, como o rodapé do TUI a escreve, e se ela passou do
@@ -138,6 +143,40 @@ func (s *Servidor) agente(h *central.Herdr) (string, bool) {
 	return *h.Status, central.Vencido(central.FonteHerdr, h.AtualizadoEm, s.agora())
 }
 
+func paginaLegadaValida(s string) bool {
+	if s == "" || strings.TrimSpace(s) != s {
+		return false
+	}
+	n, err := strconv.Atoi(s)
+	return err == nil && n >= 1 && strconv.Itoa(n) == s
+}
+
+func resolverAbaOnda(q url.Values) string {
+	if !q.Has(paramAba) {
+		if paginaLegadaValida(q.Get("pagina")) {
+			return abaOndaDiario
+		}
+		return abaOndaUS
+	}
+	if q.Get(paramAba) == abaOndaDiario {
+		return abaOndaDiario
+	}
+	return abaOndaUS
+}
+
+func montarURLOnda(base0 string, q url.Values) string {
+	if len(q) == 0 {
+		return base0
+	}
+	return base0 + "?" + q.Encode()
+}
+
+func clonarQuery(q url.Values) url.Values {
+	out := make(url.Values, len(q))
+	maps.Copy(out, q)
+	return out
+}
+
 func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != r.PathValue("id") {
@@ -166,21 +205,71 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 	cab, snap, _ := s.comAbasSnap(r, base{Titulo: "Onda " + strconv.FormatInt(id, 10), Usuario: usuarioDe(r), Recarregar: !alvo.Encerrada, Larga: true}, "")
 	acompanhamentoUS := acompanhamento(*o, hist, tonsDe(snap), s.agora())
 	alvo.Feitas = acompanhamentoUS.Feitas
+	totalUS := len(acompanhamentoUS.US)
+
 	voltar := ""
 	params := r.URL.Query()
 	filtro := filtroHistorico(params)
-	q := queryHistorico(central.FiltroHistorico{})
+	qBase := queryHistorico(central.FiltroHistorico{})
 	if params.Get("origem") == "ondas" && validarHistorico(filtro) == "" {
-		q = queryHistorico(filtro)
+		qBase = queryHistorico(filtro)
 		voltar = urlHistorico(filtro)
-		q.Set("origem", "ondas")
+		qBase.Set("origem", "ondas")
 	}
-	pagina, _ := strconv.Atoi(r.FormValue("pagina"))
+	base0 := "/onda/" + strconv.FormatInt(id, 10)
+	aba := resolverAbaOnda(params)
+	hrefUS := montarURLOnda(base0, qBase)
+	qDiario := clonarQuery(qBase)
+	qDiario.Set(paramAba, abaOndaDiario)
+	hrefDiario := montarURLOnda(base0, qDiario)
+
+	d := struct {
+		base
+		Onda                      ondaVista
+		Coordenador               string
+		Aba                       string
+		HrefUS, HrefDiario        string
+		HrefTentar                string
+		DiarioErro                string
+		TotalUS                   int
+		Eventos                   []eventoVista
+		Total                     int
+		Pagina, Paginas           int
+		Anterior, Proxima, Voltar string
+		US                        []USVista
+		Historico                 central.HistoricoUS
+	}{
+		base:        cab,
+		Onda:        alvo,
+		Coordenador: o.Coordenador,
+		Aba:         aba,
+		HrefUS:      hrefUS,
+		HrefDiario:  hrefDiario,
+		TotalUS:     totalUS,
+		Voltar:      voltar,
+	}
+
+	if aba == abaOndaUS {
+		d.US = acompanhamentoUS.US
+		d.Historico = hist
+		s.pagina(w, http.StatusOK, "onda", d)
+		return
+	}
+
+	pagina, _ := strconv.Atoi(params.Get("pagina"))
 	pagina = max(pagina, 1)
+	qTentar := clonarQuery(qDiario)
+	if pagina > 1 {
+		qTentar.Set("pagina", strconv.Itoa(pagina))
+	}
+	d.HrefTentar = montarURLOnda(base0, qTentar)
+
 	f := central.FiltroDiario{OndaID: id}
 	total, err := s.fonte().ContarDiario(ctx, nil, f)
 	if err != nil {
-		s.falha(w, r, err, "/")
+		status, msg := s.erroDiario(err)
+		d.DiarioErro = msg
+		s.pagina(w, status, "onda", d)
 		return
 	}
 	paginas := max((total+eventosPorPagina-1)/eventosPorPagina, 1)
@@ -188,7 +277,9 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 	f.Limite, f.Deslocamento = eventosPorPagina, (pagina-1)*eventosPorPagina
 	es, err := s.fonte().Diario(ctx, nil, f)
 	if err != nil {
-		s.falha(w, r, err, "/")
+		status, msg := s.erroDiario(err)
+		d.DiarioErro = msg
+		s.pagina(w, status, "onda", d)
 		return
 	}
 	// O mais recente primeiro: é o que se quer ver no celular.
@@ -203,27 +294,32 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 		}
 		evs = append(evs, ev)
 	}
-	base0 := "/onda/" + strconv.FormatInt(id, 10)
-	d := struct {
-		base
-		Onda                      ondaVista
-		Coordenador               string
-		Eventos                   []eventoVista
-		Total                     int
-		Pagina, Paginas           int
-		Anterior, Proxima, Voltar string
-		US                        []USVista
-		Historico                 central.HistoricoUS
-	}{cab, alvo, o.Coordenador, evs, total, pagina, paginas, "", "", voltar, acompanhamentoUS.US, hist}
+	d.Eventos = evs
+	d.Total = total
+	d.Pagina = pagina
+	d.Paginas = paginas
 	if pagina > 1 {
-		q.Set("pagina", strconv.Itoa(pagina-1))
-		d.Anterior = base0 + "?" + q.Encode()
+		qAnt := clonarQuery(qDiario)
+		qAnt.Set("pagina", strconv.Itoa(pagina-1))
+		d.Anterior = montarURLOnda(base0, qAnt)
 	}
 	if pagina < paginas {
-		q.Set("pagina", strconv.Itoa(pagina+1))
-		d.Proxima = base0 + "?" + q.Encode()
+		qProx := clonarQuery(qDiario)
+		qProx.Set("pagina", strconv.Itoa(pagina+1))
+		d.Proxima = montarURLOnda(base0, qProx)
 	}
 	s.pagina(w, http.StatusOK, "onda", d)
+}
+
+func (s *Servidor) erroDiario(err error) (int, string) {
+	e := output.AsError(err)
+	if e.Code == "banco_somente_leitura" || e.Code == "versao_do_banco" || e.Code == "banco_ocupado" || e.Code == "banco_indisponivel" {
+		return http.StatusServiceUnavailable, "A Central está indisponível agora; tente carregar o diário novamente em instantes."
+	}
+	if s.Log != nil {
+		s.Log("web: diario: %s", e.Code)
+	}
+	return http.StatusInternalServerError, "Não foi possível carregar o diário desta onda agora."
 }
 
 // camposDoDiario é a lista do que pode sair, por tipo de evento: só estes campos aparecem na

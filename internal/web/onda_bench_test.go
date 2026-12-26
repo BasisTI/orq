@@ -77,5 +77,8 @@ func benchmarkPagina(b *testing.B, caminho string) {
 	}
 }
 
-func BenchmarkAbrirOnda(b *testing.B)     { benchmarkPagina(b, "/onda/1") }
-func BenchmarkListarProjeto(b *testing.B) { benchmarkPagina(b, "/projeto/orq") }
+func BenchmarkAbrirOnda(b *testing.B)            { benchmarkPagina(b, "/onda/1") }
+func BenchmarkAbrirOndaDiario(b *testing.B)      { benchmarkPagina(b, "/onda/1?aba=diario") }
+func BenchmarkAbrirOndaAtiva(b *testing.B)       { benchmarkPagina(b, "/onda/3") }
+func BenchmarkAbrirOndaAtivaDiario(b *testing.B) { benchmarkPagina(b, "/onda/3?aba=diario") }
+func BenchmarkListarProjeto(b *testing.B)        { benchmarkPagina(b, "/projeto/orq") }

@@ -49,9 +49,14 @@ await Promise.all(
     assert.equal(await p.evaluate(() => document.activeElement.matches('.calculo-tempos summary')), true);
     const anterior = await p.locator('#calculo-tempos').elementHandle();
     const t = Date.now(),
-      pedidos = [];
+      pedidos = [],
+      pedidosDiario = [];
     p.on('request', (r) => {
-      if (new URL(r.url()).pathname === '/onda/' + id) pedidos.push(Date.now() - t);
+      const u = new URL(r.url());
+      if (u.pathname === '/onda/' + id) {
+        pedidos.push(Date.now() - t);
+        if (u.searchParams.get('aba') === 'diario') pedidosDiario.push(u.href);
+      }
     });
     await p.waitForTimeout(33000);
     const x = await p.evaluate(() => ({
@@ -59,11 +64,14 @@ await Promise.all(
       legenda: !!document.querySelector('.calculo-tempos[open]'),
       foco: document.activeElement.matches('.calculo-tempos summary'),
       ocupado: !!document.querySelector('[aria-busy=true]'),
+      diario: !!document.querySelector('.diario'),
     }));
     const trocou = await anterior.evaluate((el) => !el.isConnected);
-    resumo.push({ aqui: p.url(), width, id, pedidos, trocou, ...x });
+    resumo.push({ aqui: p.url(), width, id, pedidos, pedidosDiario, trocou, ...x });
     if (trocou !== (id === 2) || pedidos.some((ms) => ms < 27000))
       problemas.push('Renovação inesperada ' + JSON.stringify({ width, id, pedidos, trocou }));
+    if (pedidosDiario.length > 0 || x.diario)
+      problemas.push('Diário carregado na renovação da aba US ' + JSON.stringify({ width, id, pedidosDiario }));
     if (!x.us || !x.legenda || !x.foco || x.ocupado || pedidos.length !== (id === 1 ? 0 : 1))
       problemas.push('estado após 33s em ' + width);
     if (pasta) await p.screenshot({ path: join(pasta, 'timer-depois-' + id + '-' + width + '.png') });
