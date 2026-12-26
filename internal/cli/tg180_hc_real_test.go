@@ -442,20 +442,25 @@ done
 		t.Fatal("esperado agente_ocupado antes do OSC 7501 idle no 1o despacho")
 	}
 	// Registra o terminal do worker criado para o cleanup isolado.
+	workerPaneReal := ""
 	if tsPos1, lerr := hcReal.ListarTerminais(ctx, false); lerr == nil {
 		for _, tm := range tsPos1 {
 			if tm.Address != paneCoordReal {
 				terminaisCriados = append(terminaisCriados, tm.Address)
+				workerPaneReal = tm.Address
 			}
 		}
 	}
-	// Aguarda o worker reportar OSC 7501 idle no hc 0.1.23 real e retoma com NOVO ExecHerdrCore (novo processo).
+	if workerPaneReal == "" {
+		t.Fatal("worker não localizado no hc real após 1o despacho")
+	}
+	// Aguarda o worker reportar OSC 7501 idle no hc 0.1.23 real.
 	deadlineIdle := time.Now().Add(5 * time.Second)
 	for {
 		ts, _ := hcReal.ListarTerminais(ctx, false)
 		pronto := false
 		for _, tm := range ts {
-			if tm.Address != paneCoordReal && tm.OciosoComprovado() {
+			if tm.Address == workerPaneReal && tm.OciosoComprovado() {
 				pronto = true
 				break
 			}
@@ -467,6 +472,44 @@ done
 			t.Fatal("worker no hc real não reportou OSC 7501 idle em 5s")
 		}
 		time.Sleep(40 * time.Millisecond)
+	}
+
+	// Controle negativo R3 no hc 0.1.23 real: altera labels de US, onda e papel via `hc label`
+	// mantendo processo/tentativa/agente/core/receptor; retomada DEVE recusar com 0 consumos e 0 novos terminais!
+	cmdMut := exec.CommandContext(ctx, hcBin, "label", workerPaneReal, "orq.us=orq/999", "orq.onda=77", "orq.papel=revisao")
+	cmdMut.Env = aplicarEnvTG180(os.Environ(), hcEnvMap)
+	if outMut, errMut := cmdMut.CombinedOutput(); errMut != nil {
+		t.Fatalf("hc label contraditórias: %v (%s)", errMut, string(outMut))
+	}
+	adContrad := &despacho.ExecHerdrCore{
+		Core:         hcReal,
+		Parent:       paneCoordReal,
+		Cwd:          wtDir,
+		EnvWorker:    map[string]string{"PATH": binDir + ":" + os.Getenv("PATH")},
+		LabelsBase:   map[string]string{"orq.onda": fmt.Sprintf("%d", onda.ID)},
+		OrqBin:       orqReal,
+		UsarReceptor: true,
+	}
+	if _, errContrad := despacho.ExecutarDespacho(ctx, st, &coord, despacho.Adaptadores{
+		Herdr: adContrad,
+		Git:   &fakeGitTG180{headSHA: sha, branch: "TG-180"},
+	}, optsDesp); errContrad == nil {
+		t.Fatal("retomada no hc 0.1.23 real com labels contraditórias (orq/999, onda 77, revisao) deveria ter sido recusada")
+	}
+	if _, statErr := os.Stat(workerLog); statErr == nil {
+		if n := len(lerLinhasNaoVaziasTG180(t, workerLog)); n != 0 {
+			t.Fatalf("retomada com labels contraditórias no hc real não podia consumir prompt: n=%d", n)
+		}
+	}
+	if tsContrad, _ := hcReal.ListarTerminais(ctx, false); len(tsContrad) != 2 {
+		t.Fatalf("retomada com labels contraditórias não podia relançar terminal: len=%d", len(tsContrad))
+	}
+	// Restaura labels corretas da missão via `hc label` e retoma com sucesso (1 consumo).
+	cmdRest := exec.CommandContext(ctx, hcBin, "label", workerPaneReal,
+		"orq.us=orq/180", fmt.Sprintf("orq.onda=%d", onda.ID), "orq.papel=implementacao")
+	cmdRest.Env = aplicarEnvTG180(os.Environ(), hcEnvMap)
+	if outRest, errRest := cmdRest.CombinedOutput(); errRest != nil {
+		t.Fatalf("hc label restauração: %v (%s)", errRest, string(outRest))
 	}
 
 	adHerdrRetomada := &despacho.ExecHerdrCore{
