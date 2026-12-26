@@ -15,6 +15,7 @@ type Fonte interface {
 	HistoricoDaOnda(context.Context, int64) (central.HistoricoUS, error)
 	Snapshot(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
 	SnapshotWeb(ctx context.Context, incluirEncerradas bool) (central.SnapshotWeb, error)
+	SnapshotCentralWeb(ctx context.Context) (central.SnapshotWeb, error)
 	OndaWeb(ctx context.Context, id int64) (*central.Onda, *central.PaneCoordApresentacao, error)
 	PendenciasWeb(ctx context.Context) (central.PendenciasWeb, error)
 	VerOnda(ctx context.Context, id int64) (central.Onda, error)
@@ -27,6 +28,10 @@ type Fonte interface {
 	ContarDiario(ctx context.Context, coord *central.Coordenador, f central.FiltroDiario) (int, error)
 	// LerSpecCache é a spec da US com a versão guardada do SHA (vazio é a da ref atual).
 	LerSpecCache(ctx context.Context, u refs.US, sha string) (central.SpecCache, error)
+	// ResumoCabecalhoWeb lê contagens de abas e máquinas para o cabeçalho sem carregar o snapshot inteiro.
+	ResumoCabecalhoWeb(ctx context.Context) (central.ResumoCabecalhoWeb, error)
+	// PaginaHistoricoWeb lê contagem e página de pendências resolvidas numa única transação.
+	PaginaHistoricoWeb(ctx context.Context, pagina, limite int) (central.PaginaHistoricoWeb, error)
 }
 
 var _ Fonte = (*central.Store)(nil)

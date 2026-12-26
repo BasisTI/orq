@@ -634,6 +634,34 @@ func abasDe(snap central.Snapshot, ativa string) []Aba {
 	return append(abas, Aba{Rotulo: "Pendências", Href: "/pendencias", ID: "aba-n-pendencias", N: pend, Aviso: pend > 0, Atual: ativa == abaTabPendencias, Fim: true})
 }
 
+// abasDeResumo monta a mesma faixa de abas de abasDe a partir do resumo leve do cabeçalho.
+func abasDeResumo(r central.ResumoCabecalhoWeb, ativa string) []Aba {
+	abas := make([]Aba, 0, len(r.Projetos)+2)
+	abas = append(abas, Aba{Rotulo: "Todos", Href: "/", ID: "aba-n-todos", N: r.TotalOndasAbertas, Atual: ativa == abaTodos})
+	projetos := append([]central.ProjetoAbaWeb(nil), r.Projetos...)
+	sort.Slice(projetos, func(i, j int) bool { return projetos[i].Projeto < projetos[j].Projeto })
+	for _, p := range projetos {
+		abas = append(abas, Aba{
+			Rotulo: p.Projeto,
+			Href:   "/projeto/" + p.Projeto,
+			ID:     "aba-n-p-" + p.Projeto,
+			N:      p.Ondas,
+			Atual:  ativa == abaProjeto+p.Projeto,
+			Tom:    p.Indice % 4,
+			TemTom: true,
+		})
+	}
+	return append(abas, Aba{
+		Rotulo: "Pendências",
+		Href:   "/pendencias",
+		ID:     "aba-n-pendencias",
+		N:      r.PendenciasAbertas,
+		Aviso:  r.PendenciasAbertas > 0,
+		Atual:  ativa == abaTabPendencias,
+		Fim:    true,
+	})
+}
+
 var (
 	statusUS = map[string]Selo{
 		"wait": {Cls: "neutro", Texto: "espera"},

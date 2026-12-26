@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/refs"
 )
 
@@ -52,7 +53,17 @@ func (s *Servidor) projeto(w http.ResponseWriter, r *http.Request) {
 
 func (s *Servidor) mostrarCentral(w http.ResponseWriter, r *http.Request, slug string) {
 	// O snapshot é lido uma vez e serve a página inteira (spec §2.1).
-	sw, err := s.fonte().SnapshotWeb(r.Context(), false)
+	// A aba Todos usa SnapshotCentralWeb (consultas em lote, US #174); rotas de projeto por slug
+	// seguem no caminho geral até o escopo da #175.
+	var (
+		sw  central.SnapshotWeb
+		err error
+	)
+	if slug == "" {
+		sw, err = s.fonte().SnapshotCentralWeb(r.Context())
+	} else {
+		sw, err = s.fonte().SnapshotWeb(r.Context(), false)
+	}
 	if err != nil {
 		s.falha(w, r, err, "/")
 		return
@@ -177,7 +188,7 @@ func (s *Servidor) vivo(w http.ResponseWriter, r *http.Request) {
 		s.vivoPendencias(w, pw, q, aba, ehGerente(r), idDe(r))
 		return
 	}
-	sw, err := s.fonte().SnapshotWeb(r.Context(), false)
+	sw, err := s.fonte().SnapshotCentralWeb(r.Context())
 	if err != nil {
 		// hx-swap="none": o erro não troca nada na página; o próximo ciclo tenta de novo.
 		if s.Log != nil {
