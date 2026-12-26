@@ -59,7 +59,9 @@ Este documento descreve os contratos de despacho recuperável (`orq despacho pla
 
 ## Marcos automáticos da rodada (orq #171)
 
-A confirmação de envio grava `despacho` e, para revisão, `revisao_inicio` no mesmo commit do estado enviado. Uma entrada por status com papel e rodada explícitos também abre a fase quando não há despacho controlado. A criação, a adição à onda e a liberação de dependência registram a entrada na fila, mesmo sem despacho. O primeiro início completa o papel e a rodada. A devolução abre a fila da próxima implementação. Para a revisão com CI aceita na mesma PR e SHA, a fila começa no instante mais recente entre a criação da transição e o aceite vigente até o envio.
+A confirmação de envio grava `despacho` e, para revisão, `revisao_inicio` no mesmo commit do estado enviado. Uma entrada por status com papel e rodada explícitos também abre a fase quando não há despacho controlado. A criação, a adição à onda e a liberação de dependência registram a entrada na fila, mesmo sem despacho. O primeiro início completa o papel e a rodada. A devolução abre a fila da próxima implementação na mesma transação da decisão, antes da tentativa de reservar o executor. A fila permanece aberta em `aguardando_sucessor`, inclusive após reinício. O despacho da rodada correspondente fecha a espera.
+
+Para a revisão, a criação da transição e o aceite da CI da mesma PR e SHA podem chegar em qualquer ordem. O segundo fato abre a fila, identificada pela transição de origem até o envio. Repetir a decisão, o aceite ou o envio preserva a primeira marcação. Clientes v18 e v19 podem repetir a chave de um despacho confirmado mesmo após um bloqueio de modelo. O bloqueio continua valendo para novos envios.
 
 A pendência vinculada à US abre bloqueio mesmo em espera sem papel ou rodada. Uma resposta integral marca a resposta. Só o retorno à atividade ou envio confirmado fecha a espera. A baixa administrativa isolada mantém a lacuna de retomada. Uma decisão de revisão com abertura unívoca e sem relatório fecha a revisão com a causa `entrega_ausente`.
 

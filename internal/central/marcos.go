@@ -81,14 +81,14 @@ func (s *Store) registrarMarcoTx(ctx context.Context, tx *tx, a usAlvo, m marco,
 	return s.telemetriaTx(ctx, tx, nil, a, n, &ResultadoTelemetria{})
 }
 
-func (s *Store) inicioTx(ctx context.Context, tx *tx, a usAlvo, c, r int, papel, ref, em, operacao string) error {
+func (s *Store) inicioTx(ctx context.Context, tx *tx, a usAlvo, c, r int, papel, ref, em string, d *DespachoExecucao) error {
 	m := marco{c, r, papel, ref}
-	if err := s.filaTx(ctx, tx, a, m, em); err != nil {
+	if err := s.filaTx(ctx, tx, a, m, em, d); err != nil {
 		return err
 	}
 	// Conserva a identidade pública da operação, inclusive a tentativa :tN.
-	if operacao != "" {
-		n := NovoEventoTelemetria{Tipo: "despacho", Chave: chaveCurta("despacho:" + operacao), Ciclo: &c, Rodada: &r, Papel: &papel, Referencia: &ref, OrigemEm: &em}
+	if d != nil {
+		n := NovoEventoTelemetria{Tipo: "despacho", Chave: chaveOperacaoDespacho(d.ChaveIdempotente), Ciclo: &c, Rodada: &r, Papel: &papel, Referencia: &ref, OrigemEm: &em}
 		if err := s.telemetriaTx(ctx, tx, nil, a, n, &ResultadoTelemetria{}); err != nil {
 			return err
 		}
@@ -109,6 +109,10 @@ func tipoEntrega(papel string) string {
 		return "revisao_fim"
 	}
 	return "relatorio_disponivel"
+}
+
+func chaveOperacaoDespacho(operacao string) string {
+	return chaveCurta("despacho:" + operacao)
 }
 
 // O cliente v18/v19 publica revisao_inicio com a chave da transição antes de
@@ -134,6 +138,14 @@ func equivalenteTx(ctx context.Context, tx *tx, a usAlvo, tipo, k string) (Event
 	}
 	if err != nil {
 		return EventoTelemetria{}, false, err
+	}
+	if tipo == "despacho" {
+		// Um bloqueio posterior só impede envios novos. Preserva também o
+		// fallback de bancos que gravavam a chave automática da reserva.
+		ev, ok, err := lerTelemetriaPorChave(ctx, tx, a.Projeto, a.Ref, tipo, chaveOperacaoDespacho(k))
+		if err != nil || ok {
+			return ev, ok, err
+		}
 	}
 	ev, ok, err := lerTelemetriaPorChave(ctx, tx, a.Projeto, a.Ref, tipo, m.chave(tipo))
 	if err != nil || ok || !strings.HasPrefix(m.ref, "res:") || strings.Count(m.ref, ":") != 2 {
@@ -281,41 +293,58 @@ func (s *Store) liberarFilaTx(ctx context.Context, tx *tx, a usAlvo, ciclo, roda
 	return s.marcoTx(ctx, tx, a, m, "elegivel", em, nil)
 }
 
-func (s *Store) filaTx(ctx context.Context, tx *tx, a usAlvo, m marco, em string) error {
-	// Havendo contrato de sucessor, somente o aceite vigente da mesma
-	// PR e head libera a revisão, no máximo entre entrega e aceite.
-	var inicio *string
-	if m.papel == "revisao" {
-		err := tx.QueryRowContext(ctx, `SELECT GREATEST(t.criado_em,ci.registrado_em)
- FROM despacho_execucao d JOIN transicao_execucao t ON t.id=d.transicao_origem_id
+// A entrega e o aceite podem chegar em qualquer ordem. O último dos dois
+// libera a revisão mesmo se não houver vaga. A chave inclui a transição
+// para distinguir PRs da mesma rodada e continua estável após o envio.
+func (s *Store) liberarRevisaoCITx(ctx context.Context, tx *tx, a usAlvo, ciclo int, pr, sha string, transicao int64) error {
+	if s.ultima < 32 {
+		return nil
+	}
+	var id int64
+	var rodada int
+	var em string
+	err := tx.QueryRowContext(ctx, `SELECT t.id,t.rodada,GREATEST(t.criado_em,ci.registrado_em)
+ FROM transicao_execucao t
  JOIN LATERAL (
  SELECT e.registrado_em,e.evidencia_json::jsonb->>'estado_aceite' AS aceite
  FROM acompanhamento_evento e
- WHERE e.onda_id=d.onda_id AND e.projeto=d.projeto AND e.ref=d.ref AND e.ciclo=d.ciclo
+ WHERE e.onda_id=t.onda_id AND e.projeto=t.projeto AND e.ref=t.ref AND e.ciclo=t.ciclo
  AND e.tipo=? AND e.evidencia_json::jsonb->>'sha'=t.sha AND e.evidencia_json::jsonb->>'mr_url'=t.pr_url
- AND e.registrado_em<=d.enviado_em ORDER BY e.seq DESC LIMIT 1
+ ORDER BY e.seq DESC LIMIT 1
  ) ci ON ci.aceite=?
- WHERE d.onda_id=? AND d.projeto=? AND d.ref=? AND d.ciclo=? AND d.rodada=? AND d.papel=?
- AND t.estado<>'superada' AND t.criado_em<=d.enviado_em
- AND (('res:'||d.reserva_id||':'||encode(sha256(convert_to(t.pr_url,'UTF8')),'hex'))=? OR 'desp:'||d.id=? OR 'res:'||d.reserva_id=?) ORDER BY d.id DESC LIMIT 1`, TipoEventoCIResultado, EstadoAceiteAceita, a.ondaID, a.Projeto, a.Ref, m.ciclo, m.rodada, m.papel, m.ref, m.ref, m.ref).Scan(&inicio)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
+ WHERE t.onda_id=? AND t.projeto=? AND t.ref=? AND t.ciclo=? AND t.pr_url=? AND t.sha=?
+ AND t.origem_etapa='implementacao' AND t.estado NOT IN ('superada','concluida')
+ AND (?=0 OR t.id=?)
+ AND NOT EXISTS(SELECT 1 FROM despacho_execucao d WHERE d.transicao_origem_id=t.id AND d.papel='revisao' AND d.enviado_em IS NOT NULL)
+ ORDER BY t.id DESC LIMIT 1`, TipoEventoCIResultado, EstadoAceiteAceita, a.ondaID, a.Projeto, a.Ref, ciclo, pr, sha, transicao, transicao).Scan(&id, &rodada, &em)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return s.marcoTx(ctx, tx, a, marco{ciclo, rodada, "revisao", fmt.Sprintf("fila-tr:%d", id)}, "elegivel", em, nil)
+}
+
+// Vincula somente uma fila ainda aberta, dando preferência à decisão
+// específica da rodada sobre a fila inicial sem papel.
+func (s *Store) filaTx(ctx context.Context, tx *tx, a usAlvo, m marco, em string, d *DespachoExecucao) error {
+	ref := fmt.Sprintf("fila:%d", a.ondaID)
+	if m.papel == "revisao" && d != nil && d.TransicaoOrigemID != nil {
+		ref = fmt.Sprintf("fila-tr:%d", *d.TransicaoOrigemID)
 	}
 	var id int64
 	err := tx.QueryRowContext(ctx, `SELECT id FROM telemetria_evento WHERE onda_id=? AND projeto=? AND ref=? AND ciclo=? AND tipo='elegivel'
- AND referencia=? AND (papel IS NULL OR (papel=? AND rodada=?)) AND origem_em<=? ORDER BY id DESC LIMIT 1`, a.ondaID, a.Projeto, a.Ref, m.ciclo, fmt.Sprintf("fila:%d", a.ondaID), m.papel, m.rodada, em).Scan(&id)
-	if err == nil {
-		_, err = tx.ExecContext(ctx, "UPDATE telemetria_evento SET papel=?,rodada=?,referencia=? WHERE id=?", m.papel, m.rodada, m.ref, id)
+ AND chave LIKE 'auto:%' AND referencia=? AND (papel IS NULL OR (papel=? AND rodada=?)) AND origem_em<=?
+ ORDER BY papel IS NULL,id DESC LIMIT 1`, a.ondaID, a.Projeto, a.Ref, m.ciclo, ref, m.papel, m.rodada, em).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if inicio != nil {
-		return s.marcoTx(ctx, tx, a, m, "elegivel", *inicio, nil)
-	}
-	return nil
+	_, err = tx.ExecContext(ctx, "UPDATE telemetria_evento SET papel=?,rodada=?,referencia=? WHERE id=?", m.papel, m.rodada, m.ref, id)
+	return err
 }
 
 func (s *Store) inicioStatusTx(ctx context.Context, tx *tx, a usAlvo, c, r int, papel string, id int64) error {
@@ -334,7 +363,7 @@ func (s *Store) inicioStatusTx(ctx context.Context, tx *tx, a usAlvo, c, r int, 
 	if id > 0 {
 		ref = referenciaReserva(id, "")
 	}
-	return s.inicioTx(ctx, tx, a, c, r, papel, ref, s.agora(), "")
+	return s.inicioTx(ctx, tx, a, c, r, papel, ref, s.agora(), nil)
 }
 
 func (s *Store) fimRevisaoTx(ctx context.Context, tx *tx, a usAlvo, r RevisaoRodada) error {

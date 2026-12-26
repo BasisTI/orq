@@ -2124,7 +2124,7 @@ func (s *Store) ConfirmarEnvioDespacho(ctx context.Context, coord *Coordenador, 
 		}
 		out, err = lerDespachoExecucaoRow(tx.QueryRowContext(ctx, `SELECT `+colsDespachoExecucao+` FROM despacho_execucao WHERE id = ?`, d.ID))
 		if err == nil && out.Estado == DespachoEnviado {
-			return s.inicioTx(ctx, tx, alvo, out.Ciclo, out.Rodada, out.Papel, refDesp(out), strVal(out.EnviadoEm), out.ChaveIdempotente)
+			return s.inicioTx(ctx, tx, alvo, out.Ciclo, out.Rodada, out.Papel, refDesp(out), strVal(out.EnviadoEm), &out)
 		}
 		return err
 	})
@@ -2691,6 +2691,17 @@ func (s *Store) IniciarTransicao(ctx context.Context, coord *Coordenador, ref re
 				return err
 			}
 		}
+		// A decisão já é durável antes de tentar reservar o sucessor.
+		if tr.OrigemEtapa == "revisao" && tr.Veredito == "devolvida" {
+			if err := s.liberarFilaTx(ctx, tx, alvo, tr.Ciclo, tr.Rodada+1, "implementacao", tr.CriadoEm); err != nil {
+				return err
+			}
+		}
+		if tr.OrigemEtapa == "implementacao" {
+			if err := s.liberarRevisaoCITx(ctx, tx, alvo, tr.Ciclo, tr.PRURL, tr.SHA, tr.ID); err != nil {
+				return err
+			}
+		}
 		out = ResultadoTransicao{Transicao: tr, Reaproveitada: false, Revisao: revRes}
 		return nil
 	})
@@ -2754,11 +2765,6 @@ func (s *Store) AtualizarTransicao(ctx context.Context, coord *Coordenador, ref 
 			a.DestinoEtapa, novoEstado, a.DespachoSucessorID,
 			resLib, apProj, drRem, a.Motivo, agora, concEm, tr.ID); err != nil {
 			return err
-		}
-		if novoEstado == TransicaoConcluida && tr.OrigemEtapa == "revisao" && tr.Veredito == "devolvida" {
-			if err := s.liberarFilaTx(ctx, tx, alvo, tr.Ciclo, tr.Rodada+1, "implementacao", agora); err != nil {
-				return err
-			}
 		}
 		tipoEv := "transicao.concluida"
 		if novoEstado == TransicaoImpedida || novoEstado == TransicaoAguardandoCI || novoEstado == TransicaoAguardandoDecisao || novoEstado == TransicaoAguardandoSucessor {

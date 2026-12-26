@@ -1102,3 +1102,192 @@ func (s *storeFalhaTelOnce) RegistrarTelemetria(ctx context.Context, coord *cent
 	}
 	return s.Central.RegistrarTelemetria(ctx, coord, ref, e)
 }
+
+func TestR3Devolucao171(t *testing.T) {
+	const pr = "https://github.com/BasisTI/orq/pull/107"
+	sha := strings.Repeat("a", 40)
+	for _, modo := range []string{"automatico", "manual", "aprovada"} {
+		t.Run(modo, func(t *testing.T) {
+			c := novoCenarioRevisaoR5(t, sha)
+			// A revisão R1 já consumiu a fila de entrada.
+			papel, rodada := "revisao", 1
+			if _, _, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.u, central.MudancaStatus{Status: "rev", Papel: &papel, Rodada: &rodada}); err != nil {
+				t.Fatal(err)
+			}
+			var ocupada central.Reserva
+			if modo == "manual" {
+				outra := refs.US{Projeto: "orq", Ref: 149}
+				if _, err := c.st.AdicionarUS(c.ctx, &c.coord, c.onda.ID, central.NovaAdicao{US: []refs.US{outra}}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := c.st.DefinirCapacidadeMaquina(c.ctx, 0, central.LimitesCapacidade{Executor: 1, Revisor: 4, BuildPesado: 3}); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				ocupada, err = c.st.ReservarCapacidade(c.ctx, &c.coord, central.PedidoReserva{OndaID: c.onda.ID, US: &outra, Classe: central.ClasseExecutor, Dono: c.coord.Nome, ChaveIdempotente: "sem-vaga"})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			h := c.ad.Herdr.(*fakeHerdr)
+			h.snapshot = despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}}
+			h.textoVisivel = "model: gemini-4-neon-medium"
+			contrato := contratoPadrao(c.u, "implementacao", 2, "", "agy", "gemini-4-neon-medium", "gemini", "", nil)
+			c.ad.Seletor = &fakeSeletor{fn: func(p despacho.PedidoSeletor) (central.ContratoDespacho, error) { return contrato, nil }}
+			c.opts.ModoAutonomo = modo == "automatico"
+			c.opts.ConfigOrquestrador = "/tmp/orq.toml"
+			c.opts.WorkspaceID = "wA"
+			c.opts.PromptSucessorTexto = "Corrigir R2"
+			c.opts.ModeloObservadoSucessor = "gemini-4-neon-medium"
+			veredito := "devolvida"
+			if modo == "aprovada" {
+				veredito = "aprovada"
+			}
+			tr, err := c.parecer(pr, sha, veredito, true, false, "gpt-6.3-astra")
+			if err != nil {
+				t.Fatal(err)
+			}
+			conferir := func(enviado bool) {
+				t.Helper()
+				o, err := c.st.VerOnda(c.ctx, c.onda.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var fila, envio []central.EventoTelemetria
+				for _, e := range o.US[0].Telemetria {
+					if e.Rodada == nil || *e.Rodada != 2 || e.Papel == nil || *e.Papel != "implementacao" {
+						continue
+					}
+					switch e.Tipo {
+					case "elegivel":
+						fila = append(fila, e)
+					case "despacho":
+						envio = append(envio, e)
+					}
+				}
+				if modo == "aprovada" {
+					if len(fila)+len(envio) != 0 {
+						t.Fatal("aprovação abriu correção")
+					}
+					return
+				}
+				if len(fila) != 1 || fila[0].OrigemEm == nil || *fila[0].OrigemEm != tr.Transicao.CriadoEm {
+					t.Fatalf("fila R2 %v, estado %s", fila, tr.EstadoFinal)
+				}
+				di, err := c.st.Diario(c.ctx, &c.coord, central.FiltroDiario{OndaID: c.onda.ID, US: &c.u})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var decisao, entrada, saida int64
+				for _, ev := range di {
+					if ev.Tipo == "transicao.iniciada" {
+						decisao = ev.ID
+					}
+					if ev.Tipo != "us.telemetria" {
+						continue
+					}
+					var det struct {
+						Chave string `json:"chave"`
+					}
+					if err := json.Unmarshal(ev.Detalhe, &det); err != nil {
+						t.Fatal(err)
+					}
+					if det.Chave == fila[0].Chave {
+						if entrada != 0 {
+							t.Fatal("fila repetida no diário")
+						}
+						entrada = ev.ID
+					}
+					if len(envio) == 1 && det.Chave == envio[0].Chave {
+						saida = ev.ID
+					}
+				}
+				if decisao == 0 || entrada <= decisao || (enviado && saida <= entrada) {
+					t.Fatalf("ordem do diário decisão=%d fila=%d envio=%d", decisao, entrada, saida)
+				}
+				if !enviado {
+					if len(envio) != 0 {
+						t.Fatal("envio antecipado")
+					}
+					return
+				}
+				if len(envio) != 1 || fila[0].Referencia == nil || envio[0].Referencia == nil || envio[0].OrigemEm == nil || fila[0].ID >= envio[0].ID || *fila[0].Referencia != *envio[0].Referencia || *fila[0].OrigemEm > *envio[0].OrigemEm {
+					t.Fatalf("fila órfã %+v envio %+v", fila, envio)
+				}
+				rel, err := c.st.ConsultarMetricas(c.ctx, &c.coord, central.FiltroMetricas{OndaID: c.onda.ID})
+				if err != nil || rel.Ciclos[0].TemposPorOnda[0].Espera.Pares != 2 || rel.Ciclos[0].TemposPorOnda[0].Espera.Lacunas != 0 {
+					t.Fatalf("espera R2 %v %+v", err, rel.Ciclos)
+				}
+			}
+			if modo == "manual" {
+				if tr.EstadoFinal != central.TransicaoAguardandoSucessor {
+					t.Fatal(tr.EstadoFinal)
+				}
+				conferir(false)
+				st, err := central.Open(c.ctx, c.banco)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer st.Close()
+				c.st = st
+				conferir(false)
+				if _, err := st.LiberarReserva(c.ctx, &c.coord, central.PedidoLiberacao{ID: ocupada.ID, Dono: c.coord.Nome, Geracao: ocupada.Geracao}); err != nil {
+					t.Fatal(err)
+				}
+				op := despacho.OpcoesExecutar{US: c.u, OndaID: c.onda.ID, Rodada: 2, Papel: "implementacao", Tentativa: 1, Contrato: contrato, TransicaoOrigemID: &tr.Transicao.ID, WorkspaceID: "wA", AgenteNome: "tg-148_executor", PromptTexto: "Corrigir", RaizesLimpeza: c.opts.RaizesLimpeza}
+				for range 2 {
+					if _, err := despacho.ExecutarDespacho(c.ctx, st, &c.coord, c.ad, op); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if modo == "automatico" && tr.EstadoFinal != central.TransicaoConcluida {
+				t.Fatalf("estado %s motivo %s", tr.EstadoFinal, tr.Motivo)
+			}
+			conferir(true)
+			if modo == "automatico" {
+				if _, err := c.parecer(pr, sha, veredito, true, false, "gpt-6.3-astra"); err != nil {
+					t.Fatal(err)
+				}
+				conferir(true)
+			}
+		})
+	}
+}
+
+func TestR3ReplayDivergencia171(t *testing.T) {
+	ctx, st, c, o, u, raizes := setupTesteFluxo(t)
+	h := &fakeHerdr{suportaSessao: true, textoVisivel: "model: gemini-4-neon-medium", snapshot: despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}}}
+	contrato := contratoPadrao(u, "implementacao", 1, "", "agy", "gemini-4-neon-medium", "gemini", "", nil)
+	res, err := despacho.ExecutarDespacho(ctx, st, &c, despacho.Adaptadores{Herdr: h}, despacho.OpcoesExecutar{US: u, OndaID: o.ID, Rodada: 1, Papel: "implementacao", Tentativa: 1, Contrato: contrato, WorkspaceID: "wA", AgenteNome: "tg-148_executor", PromptTexto: "Implemente", RaizesLimpeza: raizes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.RegistrarConferenciaDespacho(ctx, &c, res.ReservaID, contrato, central.IdentidadeObservada{PaneID: res.PaneID, Harness: "agy", Modelo: "gpt-6.3-astra", Familia: "gpt"})
+	if err == nil {
+		t.Fatal("divergência não registrada")
+	}
+	antes, err := st.Diario(ctx, &c, central.FiltroDiario{OndaID: o.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []int{18, 19} {
+		for _, tent := range []int{2, 1} {
+			k := "despacho:" + central.ChaveDespachoExecucao(o.ID, u.Projeto, u.Ref, 1, 1, "implementacao", tent)
+			r, err := st.RegistrarTelemetria(central.ComVersaoAPI(ctx, v), &c, u, central.NovoEventoTelemetria{Tipo: "despacho", Chave: k})
+			if tent == 2 {
+				if err == nil {
+					t.Fatal("nova tentativa escapou do bloqueio")
+				}
+				continue
+			}
+			if err != nil || r.Criado || r.Evento.Chave != k {
+				t.Fatalf("v%d replay %+v %v", v, r, err)
+			}
+		}
+	}
+	depois, err := st.Diario(ctx, &c, central.FiltroDiario{OndaID: o.ID})
+	if err != nil || len(antes) != len(depois) {
+		t.Fatal("replay alterou diário", err)
+	}
+}

@@ -216,3 +216,131 @@ func TestR2Consumo171(t *testing.T) {
 		t.Fatalf("consumo %+v %v", rel.Resumo, err)
 	}
 }
+
+func TestR3FilaCI171(t *testing.T) {
+	for _, antes := range []bool{true, false} {
+		t.Run(map[bool]string{true: "antecipado", false: "tardio"}[antes], func(t *testing.T) {
+			s := novoStore(t)
+			ctx := context.Background()
+			c := coord(t, s, "ci", "w1:p1", "orq")
+			u := us(t, "orq/171")
+			o := onda(t, s, c, NovaOnda{Titulo: "fila", US: []refs.US{u}})
+			pr := "https://github.com/BasisTI/orq/pull/107"
+			sha := strings.Repeat("b", 40)
+			if _, err := s.AssinarCI(ctx, &c, AssinaturaCI{MRURL: pr, USProjeto: u.Projeto, USRef: u.Ref}); err != nil {
+				t.Fatal(err)
+			}
+			aceite := func(head string, id int64) {
+				t.Helper()
+				_, err := s.RegistrarObservacaoCI(ctx, ObservacaoCI{Forja: "github", Instancia: "github.com", Projeto: "BasisTI/orq", MRIID: 107, MRURL: pr, SHA: head, PipelineID: id, PipelineStatus: "success", EstadoAceite: EstadoAceiteAceita})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			conferir := func(qtd int, em string) {
+				t.Helper()
+				ver, err := s.VerOnda(ctx, o.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				n := 0
+				for _, e := range ver.US[0].Telemetria {
+					if e.Tipo == "elegivel" && strVal(e.Papel) == "revisao" {
+						n++
+						if e.Rodada == nil || *e.Rodada != 1 || strVal(e.OrigemEm) != em {
+							t.Fatalf("origem=%s esperada=%s", strVal(e.OrigemEm), em)
+						}
+					}
+				}
+				if n != qtd {
+					t.Fatalf("filas de revisão %d, esperadas %d", n, qtd)
+				}
+			}
+			aceite(strings.Repeat("a", 40), 1)
+			if antes {
+				aceite(sha, 2)
+			}
+			conferir(0, "")
+			p := PedidoIniciarTransicao{OrigemEtapa: "implementacao", Rodada: 1, PRURL: pr, SHA: sha, TitularExecucao: "teste", RelatorioHash: "h", Veredito: "entregue"}
+			tr, err := s.IniciarTransicao(ctx, &c, u, p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			em := tr.Transicao.CriadoEm
+			if !antes {
+				conferir(0, "")
+				aceite(sha, 2)
+				feed, err := s.ConsultarAcompanhamento(ctx, &c, PedidoConsultaAcompanhamento{OndaID: o.ID})
+				if err != nil {
+					t.Fatal(err)
+				}
+				em = ""
+				for _, ev := range feed.Eventos {
+					if ev.Tipo == TipoEventoCIResultado && ev.Evidencia["sha"] == sha {
+						em = ev.RegistradoEm
+					}
+				}
+				if em == "" {
+					t.Fatal("aceite ausente")
+				}
+			}
+			conferir(1, em)
+			aceite(sha, 2)
+			if r, err := s.IniciarTransicao(ctx, &c, u, p); err != nil || !r.Reaproveitada {
+				t.Fatalf("replay %v", err)
+			}
+			conferir(1, em)
+		})
+	}
+}
+
+func TestR3FilaDependenciaEAbortada171(t *testing.T) {
+	s := novoStore(t)
+	ctx := context.Background()
+	c := coord(t, s, "dependencia", "w1:p1", "orq")
+	a, b := us(t, "orq/170"), us(t, "orq/171")
+	o := onda(t, s, c, NovaOnda{Titulo: "dep", US: []refs.US{a, b}, Deps: [][2]refs.US{{b, a}}})
+	conferir := func(qtd int) {
+		t.Helper()
+		ver, err := s.VerOnda(ctx, o.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ver.US[1].Telemetria) != qtd {
+			t.Fatalf("fila dependente %+v", ver.US[1].Telemetria)
+		}
+	}
+	conferir(0)
+	if _, _, err := s.AtualizarStatus(ctx, &c, a, MudancaStatus{Status: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	conferir(1)
+	antes, err := s.Diario(ctx, &c, FiltroDiario{OndaID: o.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Falha na última escrita da decisão, dentro do esquema isolado do teste.
+	if err := s.escrever(ctx, func(tx *tx) error {
+		_, err := tx.ExecContext(ctx, `ALTER TABLE telemetria_evento ADD CONSTRAINT abortar_fila_r2 CHECK (tipo <> 'elegivel' OR rodada IS DISTINCT FROM 2)`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.IniciarTransicao(ctx, &c, b, PedidoIniciarTransicao{OrigemEtapa: "revisao", Rodada: 1, PRURL: "https://github.com/BasisTI/orq/pull/107", SHA: strings.Repeat("b", 40), TitularExecucao: "teste", Veredito: "devolvida", RelatorioHash: "h", RegistrarRevisao: &NovaRevisao{Rodada: 1, Resultado: "devolvida", Achados: &AchadosRevisao{Serio: 1}, CausaRetorno: ponteiro("codigo")}})
+	if err == nil || !strings.Contains(err.Error(), "abortar_fila_r2") {
+		t.Fatalf("não alcançou o aborto da fila: %v", err)
+	}
+	trs, err := s.ConsultarTransicaoExecucao(ctx, &c, FiltroTransicaoExecucao{US: &b})
+	if err != nil || len(trs) != 0 {
+		t.Fatalf("transição persistiu após aborto: %v %v", trs, err)
+	}
+	ver, err := s.VerOnda(ctx, o.ID)
+	if err != nil || len(ver.US[1].Revisoes) != 0 {
+		t.Fatalf("revisão persistiu após aborto: %v", err)
+	}
+	conferir(1)
+	depois, err := s.Diario(ctx, &c, FiltroDiario{OndaID: o.ID})
+	if err != nil || len(antes) != len(depois) {
+		t.Fatal("diário sem rollback", err)
+	}
+}

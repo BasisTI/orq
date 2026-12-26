@@ -252,6 +252,12 @@ func (s *Store) emitirResultadoCITx(ctx context.Context, tx *tx, donoID string, 
 		if err != nil {
 			return err
 		}
+		if obs.EstadoAceite == EstadoAceiteAceita && !sinalAntecipado {
+			alvo := usAlvo{US: refs.US{Projeto: a.projeto, Ref: a.ref}, ondaID: a.ondaID}
+			if err := s.liberarRevisaoCITx(ctx, tx, alvo, a.ciclo, obs.MRURL, strings.ToLower(obs.SHA), 0); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
