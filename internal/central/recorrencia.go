@@ -1033,11 +1033,17 @@ func (s *Store) RegistrarAchadoRevisao(ctx context.Context, coord *Coordenador, 
 			} else if (decPtr.Estagio == EstagioAnaliseIndependente || decPtr.Estagio == EstagioTrocaExecutor) &&
 				decPtr.RodadaEscaladaTecnica != nil && n.Rodada > *decPtr.RodadaEscaladaTecnica {
 				imp := "persistencia_pos_redesenho_e_intervencao"
-				resp := "coordenador"
+				if decPtr.OndaID != alvo.ondaID {
+					return conflito("onda_divergente", "classe pertence a outra onda", "")
+				}
+				resp := alvo.coordenador
 				prox := "revisar impedimento tecnico ou abrir decisao humana consolidada de escopo/autorizacao"
 				if _, err := tx.ExecContext(ctx, `UPDATE revisao_classe_decisao
 					SET estagio = ?, impedimento = ?, responsavel = ?, proxima_acao = ?, atualizada_em = ? WHERE id = ?`,
 					EstagioImpedido, imp, resp, prox, agora, decPtr.ID); err != nil {
+					return err
+				}
+				if _, err := s.abrirEsperaTx(ctx, tx, alvo, EsperaTecnica{Origem: origemClasse, OrigemID: decPtr.ID, Ciclo: ciclo, Rodada: n.Rodada, PRURL: n.PRURL, Classe: n.ClasseCausa, ConducaoTecnica: ConducaoTecnica{Motivo: imp, Responsavel: resp, ProximaAcao: prox, Condicao: "Análise independente documenta correção ou necessidade de autorização para a classe"}}); err != nil {
 					return err
 				}
 				decPtr.Estagio = EstagioImpedido
@@ -1533,6 +1539,11 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 			WHERE id = ?`,
 			pendNumero, pendGravar, itemEfetivo, pendItemVersao, d.Alternativas, d.Evidencias, novoStatus, novoEstagio, rodadaDecisao, decisaoEm, agora, ex.ID); err != nil {
 			return err
+		}
+		if novoStatus == StatusDecisaoClasseResolvida {
+			if err := s.encerrarEsperasTx(ctx, tx, alvo.ondaID, alvo.coordenador, "decisão de classe resolvida", "AND origem=? AND origem_id=?", origemClasse, ex.ID); err != nil {
+				return err
+			}
 		}
 		row2 := tx.QueryRowContext(ctx, `SELECT `+colsDecisaoClasse+`
 			FROM revisao_classe_decisao WHERE id = ?`, ex.ID)
