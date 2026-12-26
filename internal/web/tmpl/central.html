@@ -20,29 +20,30 @@
 
 {{define "us-barra"}}<summary class="us-sum{{if .Espera}} us-sum-espera{{end}}" id="{{.Anchor}}-barra"{{if .Oob}} hx-swap-oob="true"{{end}}>
 {{template "chev"}}
-<span class="us-titulo" title="{{.Titulo}}"><b class="us-id">{{.ID}}</b> {{if .Titulo}}{{.Titulo}}{{else}}<span class="apagado">sem título no cache do Taiga</span>{{end}}</span>
+<span class="us-titulo" title="{{.Titulo}}"><b class="us-id">{{.ID}}</b> {{if .Titulo}}{{.Titulo}}{{else}}<span class="apagado">{{if .Historica}}título sem registro histórico{{else}}sem título no cache do Taiga{{end}}</span>{{end}}</span>
 <span class="us-selos">{{template "sel" .Status}} {{template "agente" .Agente}}{{if .ModeloExecutor.Texto}} <span class="modelo-papel"><span class="rot">exec</span> {{template "modelo" .ModeloExecutor}}</span>{{end}}{{if .ModeloRevisor.Texto}} <span class="modelo-papel"><span class="rot">rev</span> {{template "modelo" .ModeloRevisor}}</span>{{end}}{{if .Modelo.Texto}} {{template "modelo" .Modelo}}{{end}}{{if .Spec.Tem}} {{template "sel" .Spec.Selo}}{{end}}{{if .Vencido}} {{template "vencido"}}{{end}}</span>
-<span class="us-mrs">{{if .SemMRs}}<span class="apagado">sem MR</span>{{else}}<span class="mr-res">{{template "ic" "pr"}}{{.MRsQtd}} {{if eq .MRsQtd 1}}MR{{else}}MRs{{end}}</span>{{range .ResumoMRs}} {{template "sel" .}}{{end}}{{end}}</span>
+<span class="us-mrs">{{if .SemMRs}}<span class="apagado">{{if .Historica}}sem MR registrada{{else}}sem MR{{end}}</span>{{else}}<span class="mr-res">{{template "ic" "pr"}}{{.MRsQtd}} {{if eq .MRsQtd 1}}MR{{else}}MRs{{end}}</span>{{range .ResumoMRs}} {{template "sel" .}}{{end}}{{end}}</span>
 <span class="us-espera" title="{{if .Espera}}motivo da espera: {{.Espera}}{{end}}">{{if .Espera}}{{template "ic" "relogio"}}<span>{{.Espera}}</span>{{end}}</span>
 <span class="conta-wrap">{{if .Esperam}}<span class="selo selo-aviso-forte" title="pendências esperando você">{{template "ic" "user"}}{{.Esperam}} {{if eq .Esperam 1}}espera você{{else}}esperam você{{end}}</span>{{end}}</span>
 </summary>{{end}}
 
 {{define "us-taiga"}}<dd id="{{.Anchor}}-taiga"{{if .Oob}} hx-swap-oob="true"{{end}}>{{if .TaigaNunca}}<span class="apagado">sem dado</span>{{else}}{{if .TaigaURL}}<a href="{{.TaigaURL}}" target="_blank" rel="noopener noreferrer">{{if .TaigaStatus}}{{.TaigaStatus}}{{else}}sem status{{end}}<svg class="ic ic-p" aria-hidden="true"><use href="#i-externo"/></svg></a>{{else}}{{if .TaigaStatus}}{{.TaigaStatus}}{{else}}sem status{{end}}{{end}} <span class="apagado idade">{{.TaigaIdade}}</span>{{end}}{{if .TaigaVencido}} {{template "vencido"}}{{end}}{{if .TaigaErro}} <span class="selo selo-erro">{{template "ic" "alerta"}}falhou: {{.TaigaErro}}</span>{{end}}</dd>{{end}}
 
-{{define "us-mrs"}}<div id="{{.Anchor}}-mrs"{{if .Oob}} hx-swap-oob="true"{{end}}>{{if .MRs}}<ul class="mrs">{{range .MRs}}{{template "c-mr" .}}{{end}}</ul>{{else}}<p class="vazio-linha">Nenhuma MR ligada a esta US.</p>{{end}}</div>{{end}}
+{{define "us-mrs"}}<div id="{{.Anchor}}-mrs"{{if .Oob}} hx-swap-oob="true"{{end}}>{{if .MRs}}<ul class="mrs">{{range .MRs}}{{template "c-mr" .}}{{end}}</ul>{{else}}<p class="vazio-linha">{{if .Historica}}MRs sem registro histórico.{{else}}Nenhuma MR ligada a esta US.{{end}}</p>{{end}}</div>{{end}}
 
-{{define "us-spec"}}<div id="{{.Anchor}}-spec"{{if .Oob}} hx-swap-oob="true"{{end}}{{if not .Spec.Tem}} hidden{{end}}><dt>Spec</dt><dd>{{if .Spec.Tem}}{{template "sel" .Spec.Selo}}{{if .Spec.Vencida}} {{template "vencido"}}{{end}} <a class="spec-abrir" href="{{.Spec.Href}}">{{.Spec.Caminho}}</a>{{if .Spec.MRURL}} <a href="{{.Spec.MRURL}}" target="_blank" rel="noopener noreferrer">MR da spec<svg class="ic ic-p" aria-hidden="true"><use href="#i-externo"/></svg></a>{{end}}{{if .Spec.Conferencia}} <span class="apagado idade">{{.Spec.Conferencia}}{{if .Spec.ConferidaEm}} ({{.Spec.ConferidaEm}}){{end}}</span>{{end}}{{if .Spec.ForaDaPasta}} <span class="selo selo-aviso" title="a forja aponta arquivos alterados fora da pasta da spec: a MR não é só da spec">{{template "ic" "alerta"}}MR com {{.Spec.ForaDaPasta}} arquivo(s) fora da pasta</span>{{end}}{{if .Spec.ConferenciaErro}} <span class="selo selo-erro">{{template "ic" "alerta"}}conferência falhou: {{.Spec.ConferenciaErro}}</span>{{end}}{{end}}</dd></div>{{end}}
+{{define "us-spec"}}<div id="{{.Anchor}}-spec"{{if .Oob}} hx-swap-oob="true"{{end}}{{if not .Spec.Tem}} hidden{{end}}><dt>Spec</dt><dd>{{if .Spec.Tem}}{{template "sel" .Spec.Selo}}{{if .Spec.Vencida}} {{template "vencido"}}{{end}} {{if .Historica}}{{.Spec.Caminho}}{{else}}<a class="spec-abrir" href="{{.Spec.Href}}">{{.Spec.Caminho}}</a>{{end}}{{if .Spec.MRURL}} <a href="{{.Spec.MRURL}}" target="_blank" rel="noopener noreferrer">MR da spec<svg class="ic ic-p" aria-hidden="true"><use href="#i-externo"/></svg></a>{{end}}{{if .Spec.Conferencia}} <span class="apagado idade">{{.Spec.Conferencia}}{{if .Spec.ConferidaEm}} ({{.Spec.ConferidaEm}}){{end}}</span>{{end}}{{if .Spec.ForaDaPasta}} <span class="selo selo-aviso" title="a forja aponta arquivos alterados fora da pasta da spec: a MR não é só da spec">{{template "ic" "alerta"}}MR com {{.Spec.ForaDaPasta}} arquivo(s) fora da pasta</span>{{end}}{{if .Spec.ConferenciaErro}} <span class="selo selo-erro">{{template "ic" "alerta"}}conferência falhou: {{.Spec.ConferenciaErro}}</span>{{end}}{{end}}</dd></div>{{end}}
 
 {{define "us-modelo"}}<div id="{{.Anchor}}-modelo"{{if .Oob}} hx-swap-oob="true"{{end}}{{if not .TemModelos}} hidden{{end}}><dt>{{if .TemDoisModelos}}Modelos{{else}}Modelo{{end}}</dt><dd class="us-modelos">{{if .ModeloExecutor.Texto}}<span class="us-modelo-linha"><span class="rot">Executor</span> {{template "modelo" .ModeloExecutor}}</span>{{end}}{{if .ModeloRevisor.Texto}}<span class="us-modelo-linha"><span class="rot">Revisor</span> {{template "modelo" .ModeloRevisor}}</span>{{end}}{{if .Modelo.Texto}}<span class="us-modelo-linha">{{template "modelo" .Modelo}}</span>{{end}}</dd></div>{{end}}
 
-{{define "us-vazio"}}<p id="{{.Anchor}}-vazio" class="vazio-linha"{{if .Pendencias}} hidden{{end}}{{if .Oob}} hx-swap-oob="true"{{end}}>Nenhuma pendência.</p>{{end}}
+{{define "us-vazio"}}<p id="{{.Anchor}}-vazio" class="vazio-linha"{{if .Pendencias}} hidden{{end}}{{if .Oob}} hx-swap-oob="true"{{end}}>{{if .Historica}}Pendências sem histórico comprovado.{{else}}Nenhuma pendência.{{end}}</p>{{end}}
 
 {{define "c-us"}}<details class="us" id="{{.Anchor}}">{{template "us-barra" .}}
 <div class="us-corpo">
+{{if .Tempos}}<dl class="tempos-us">{{range .Tempos}}<div><dt>{{.Nome}}</dt><dd>{{.Valor}}</dd></div>{{end}}</dl>{{end}}
 <dl class="us-dl">
 <div><dt>No Taiga</dt>{{template "us-taiga" .}}</div>
 <div><dt>Projeto</dt><dd>{{template "proj" .Projeto}}</dd></div>
-<div><dt>Depende de</dt><dd>{{range .Dependencias}}<span class="dep">{{.}}</span> {{else}}<span class="apagado">nenhuma</span>{{end}}</dd></div>
+<div><dt>Depende de</dt><dd>{{range .Dependencias}}<span class="dep">{{.}}</span> {{else}}<span class="apagado">{{if .Historica}}sem registro{{else}}nenhuma{{end}}</span>{{end}}</dd></div>
 {{if .Papel}}<div><dt>Papel</dt><dd>{{.Papel}}</dd></div>{{end}}
 {{template "us-modelo" .}}
 {{template "us-spec" .}}
@@ -50,7 +51,7 @@
 <h2 class="sec">Merge requests</h2>
 {{template "us-mrs" .}}
 <h2 class="sec">Pendências</h2>
-<div class="pend-lista pend-lista-us" id="{{.Anchor}}-pend">{{range .Pendencias}}{{template "pend" .}}{{end}}</div>
+<div class="pend-lista pend-lista-us" id="{{.Anchor}}-pend">{{range .Pendencias}}{{if $.Historica}}<p class="nota">{{.ID}} · {{.Tipo}} · {{.Estado}} · {{.Titulo}}</p>{{else}}{{template "pend" .}}{{end}}{{end}}</div>
 {{template "us-vazio" .}}
 </div></details>{{end}}
 
@@ -132,6 +133,7 @@
 {{define "central"}}{{template "topo" .}}
 <div class="colunas"><div class="principal">
 <a id="atualizar" class="btn btn-sm" href="">Atualizar página</a>
+<p class="voltar"><a href="/ondas">{{template "ic" "arquivo"}}Histórico de ondas</a></p>
 {{template "situacao" .Situacao}}
 <div id="aviso-lista" class="aviso-lista" role="status"></div>
 {{if .Donos}}<nav class="filtro-dono" aria-label="Filtro por usuário"><span class="filtro-rot">Usuário</span>{{range .Donos}}<a class="btn btn-sm{{if .Atual}} btn-primary{{end}}" href="{{.Href}}"{{if .Atual}} aria-current="true"{{end}}>{{.Rotulo}}</a>{{end}}</nav>{{end}}
