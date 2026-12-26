@@ -301,16 +301,30 @@
     const regiao = () => principal.firstElementChild;
 
     function limpar(no) {
-      while (no.childElementCount > 1) no.lastElementChild.remove();
+      while (no.lastChild !== no.firstElementChild) no.lastChild.remove();
       no.classList.remove('concluida');
       no.firstElementChild.textContent = '';
+    }
+    // Ao acionar uma aba fixa com a lista rolada, a faixa em fluxo
+    // pode ficar acima da janela. Guarde a posição para cancelar ou voltar,
+    // mas respeite qualquer rolagem feita pela pessoa durante a espera.
+    function revelar(c) {
+      if (c.aviso !== aviso) return;
+      const topo = document.querySelector('.abas')?.getBoundingClientRect().bottom || 0;
+      if (aviso.getBoundingClientRect().top >= topo - 1) return;
+      c.antes = scrollY;
+      scrollBy(0, aviso.getBoundingClientRect().top - topo);
+      c.depois = scrollY;
+    }
+    function posicao(c) {
+      return scrollY === c.depois ? c.antes : scrollY;
     }
     function botao(no, nome, acao) {
       const b = document.createElement('button');
       b.type = 'button';
       b.textContent = nome;
       b.addEventListener('click', acao);
-      no.append(b);
+      no.append(' ', b);
     }
     function concluir(c, sucesso = false) {
       if (!vigente(c)) return;
@@ -318,7 +332,9 @@
       clearTimeout(c.demora);
       clearTimeout(c.limite);
       c.alvo.removeAttribute('aria-busy');
+      const y = posicao(c);
       limpar(c.aviso);
+      if (!sucesso && c.antes !== undefined) scrollTo(scrollX, y);
       if (sucesso && c.anunciada) {
         c.aviso.classList.add('concluida');
         c.aviso.firstElementChild.textContent = 'Consulta concluída.';
@@ -332,7 +348,10 @@
       if (explicito) {
         c.restaurar?.();
         c.origem?.focus({ preventScroll: true });
-        if (c.chave !== principal) erro(c, 'Consulta interrompida.');
+        if (c.chave === principal) {
+          c.aviso.classList.add('concluida');
+          c.aviso.firstElementChild.textContent = 'Consulta interrompida.';
+        } else erro(c, 'Consulta interrompida.');
       }
     }
     function iniciar(c) {
@@ -349,22 +368,35 @@
       c.demora = setTimeout(() => {
         if (!vigente(c)) return;
         c.anunciada = true;
-        c.aviso.firstElementChild.textContent = c.nome + '… ';
+        c.aviso.firstElementChild.textContent = c.nome + '…';
         botao(c.aviso, 'Interromper', () => cancelar(c, true));
+        revelar(c);
       }, 200);
     }
+    // O toggle once já foi consumido. Só a primeira carga de corpo
+    // pode ser repetida ao reabrir, nunca uma ação de Trocar ou Cancelar.
+    const reabrir = new WeakMap();
+    document.addEventListener('toggle', e => {
+      if (e.target.open) reabrir.get(e.target)?.();
+    }, true);
     function erro(c, texto, status) {
+      if (c.origem === c.chave) reabrir.set(c.chave, c.repetir);
       if (c.fundo || !c.aviso.isConnected) return;
-      c.aviso.firstElementChild.textContent = texto + ' ';
+      c.aviso.firstElementChild.textContent = texto;
       if (status === 401 || status === 409) {
         const a = document.createElement('a');
         a.href = c.url || atual;
         a.textContent = status === 401 ? 'Entrar novamente' : 'Recarregar página';
-        c.aviso.append(a);
+        c.aviso.append(' ', a);
       } else {
         botao(c.aviso, 'Tentar novamente', () => c.repetir());
       }
-      botao(c.aviso, 'Fechar', () => limpar(c.aviso));
+      botao(c.aviso, 'Fechar', () => {
+        const y = posicao(c);
+        limpar(c.aviso);
+        if (c.antes !== undefined) scrollTo(scrollX, y);
+      });
+      revelar(c);
     }
     function falhar(c, status) {
       if (!vigente(c)) return;
@@ -391,6 +423,8 @@
     const campos = 'form.resposta, form.msg-form';
     document.addEventListener('input', e => { if (e.target.closest(campos)) edicao++; });
     function alterado(f) {
+      // Uma troca sem mudanças também pode ter falhado no servidor.
+      if (f.querySelector('.erro')?.textContent.trim()) return true;
       return [...f.querySelectorAll('textarea,input[type=text],input[type=radio]')].some(x =>
         x.type === 'radio' ? x.checked !== x.defaultChecked : x.value !== x.defaultValue);
     }
@@ -418,12 +452,13 @@
         }
         cancelar(c);
         c.restaurar?.();
-        c.aviso.firstElementChild.textContent = 'Há uma edição não enviada. ';
+        c.aviso.firstElementChild.textContent = 'Há uma edição não enviada.';
         botao(c.aviso, 'Continuar editando', () => {
           limpar(c.aviso);
           f.querySelector('textarea,input:not([type=hidden])')?.focus();
         });
         botao(c.aviso, 'Descartar e prosseguir', () => c.repetir(edicao));
+        revelar(c);
         return false;
       }
       return true;
@@ -450,7 +485,8 @@
       const id = foco.id;
       const link = foco.closest('a')?.href;
       const mesma = mesmaVista(atual, c.url);
-      const rolagem = [scrollX, scrollY];
+      const donoResumo = mesma && foco.matches('summary') && foco.closest('details[id], li[id]')?.id;
+      const rolagem = [scrollX, posicao(c)];
       const faixa = document.querySelector('.abas-in')?.scrollLeft;
       const abertos = mesma ? [...principal.querySelectorAll('details[open]')].map(d => d.id || d.closest('li[id]')?.id).filter(Boolean) : [];
       posicoes.set(atual, rolagem);
@@ -482,9 +518,11 @@
         foco.focus({ preventScroll: true });
         foco.setSelectionRange(...selecao);
       } else if (!foco.isConnected || (!c.fundo && foco === document.body) || aviso.contains(foco)) {
+        const dono = donoResumo && document.getElementById(donoResumo);
         const equivalente = (id && document.getElementById(id)) ||
+          (dono && dono.querySelector(':scope > summary, .d-bruto > summary')) ||
           (link && [...document.links].find(a => a.href === link && a.getClientRects().length));
-        const alvo = equivalente || principal.querySelector('h1');
+        const alvo = equivalente || (!c.fundo ? principal.querySelector('h1') : null);
         if (alvo?.matches('h1')) alvo.tabIndex = -1;
         alvo?.focus({ preventScroll: true });
       }
@@ -663,6 +701,7 @@
       const c = { chave, pedido, origem, nome, aviso: no, alvo: d.target, repetir, descartar,
         restaurar: filtro ? () => origem.form.reset() : null };
       iniciar(c);
+      reabrir.delete(chave);
       saidas.set(origem, c);
       d.issueRequest(true);
       if (saidas.delete(origem)) concluir(c);

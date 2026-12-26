@@ -578,3 +578,14 @@ func TestNavegadorListaDeOndas(t *testing.T) {
 		t.Error(p)
 	}
 }
+
+func TestNavegadorRecuperacaoConsultas(t *testing.T) {
+	pw, chrome := ferramentasDoNavegador(t)
+	st := abrirStore(t)
+	semear(t, context.Background(), st)
+	env := []string{"ORQ_PLAYWRIGHT=" + pw, "ORQ_CHROMIUM=" + chrome}
+	r := rodarNode(t, env, "recuperacao.mjs", servirNoNavegador(t, st, nil))
+	for _, p := range r.Problemas {
+		t.Error(p)
+	}
+}
