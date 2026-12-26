@@ -20,7 +20,7 @@ import (
 	"github.com/BasisTI/orq/internal/pgteste"
 )
 
-type amostraNavegador struct {
+type amostraNavegadorCentralTodos struct {
 	Abertura           int     `json:"abertura"`
 	Status             int     `json:"status"`
 	ResponseStartMS    float64 `json:"responseStart"`
@@ -33,8 +33,8 @@ type amostraNavegador struct {
 }
 
 type relatorioNavegadorDesempenho struct {
-	Amostras []amostraNavegador `json:"amostras"`
-	Erros    []string           `json:"erros"`
+	Amostras []amostraNavegadorCentralTodos `json:"amostras"`
+	Erros    []string                       `json:"erros"`
 }
 
 // TestNavegadorCentralTodosAntesDepois mede em navegador real (Chromium headless via Playwright)
