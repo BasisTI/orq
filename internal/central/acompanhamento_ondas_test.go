@@ -109,7 +109,7 @@ func TestTodasCiclosEnviosETransicoes(t *testing.T) {
 		}
 	}
 	executar("DELETE FROM transicao_execucao")
-	executar(`INSERT INTO revisao_rodada(projeto,ref,onda_id,ciclo,rodada,sha,resultado,registrada_em,atualizada_em) VALUES ('alfa',1,$1,2,1,'abc','aprovada','x','x')`, id)
+	executar(`INSERT INTO revisao_rodada(projeto,ref,onda_id,ciclo,rodada,sha,resultado,registrada_em,atualizada_em) VALUES ('alfa',1,$1,2,1,'ABC','aprovada','x','x')`, id)
 	direta, err := s.ReconciliarEntregasOnda(e.ana, p)
 	if err != nil || len(direta.Entregas) != 1 || direta.Entregas[0].Situacao != "ja_tratada" {
 		t.Fatal(direta, err)

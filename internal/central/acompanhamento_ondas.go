@@ -168,7 +168,15 @@ func (s *Store) ReconciliarEntregasOnda(ctx context.Context, p PedidoEntregas) (
 // Só projetar identificadores e estados. Tentativas ambíguas podem não ter evento algum.
 func (q *QuadroEntregas) envios(ctx context.Context, tx *tx, id int64) error {
 	rows, err := tx.QueryContext(ctx, `SELECT a.projeto,a.ref,a.ciclo,a.rodada,a.papel,a.despacho,a.retomada,a.estado,u.ciclo FROM (
- SELECT projeto,ref,ciclo,rodada,papel,id despacho,0 retomada,estado FROM despacho_execucao WHERE onda_id=? AND estado IN ('em_envio','entrega_incerta','enviado')
+ SELECT projeto,ref,ciclo,rodada,papel,id despacho,0 retomada,estado FROM despacho_execucao d
+ WHERE d.onda_id=? AND d.estado IN ('em_envio','entrega_incerta','enviado')
+ AND NOT EXISTS (
+   SELECT 1 FROM acompanhamento_evento e
+   WHERE e.onda_id=d.onda_id AND e.projeto=d.projeto AND e.ref=d.ref
+   AND e.ciclo=d.ciclo AND e.rodada=d.rodada AND e.tipo='relatorio_entregue'
+   AND e.evidencia_json::jsonb->>'despacho_id'=d.id::text
+   AND e.evidencia_json::jsonb->>'relatorio_papel'=d.papel
+ )
  UNION ALL SELECT projeto,ref,ciclo,rodada,COALESCE(papel,''),0,id,status FROM retomada_tentativa WHERE onda_id=? AND status IN ('autorizada','em_envio','enviada','incerta')
  ) a JOIN us u USING(projeto,ref) WHERE u.onda_id=? ORDER BY 1,2,3,4,6,7`, id, id, id)
 	if err != nil {
@@ -183,7 +191,12 @@ func (q *QuadroEntregas) envios(ctx context.Context, tx *tx, id int64) error {
 			return err
 		}
 		e.US = fmt.Sprintf("%s/%d", projeto, ref)
-		e.Situacao = "incerta_conferencia"
+		switch e.EstadoEnvio {
+		case "em_envio", "entrega_incerta", "incerta":
+			e.Situacao = "incerta_conferencia"
+		default:
+			e.Situacao = "em_andamento"
+		}
 		if ciclo != e.Ciclo {
 			e.Situacao = "obsoleta"
 		}
@@ -194,6 +207,8 @@ func (q *QuadroEntregas) envios(ctx context.Context, tx *tx, id int64) error {
 
 // Limitar antes dos joins. Uma transição de outro SHA, reserva ou versão
 // nunca serve como prova de que o relatório da tentativa foi tratado.
+// A geração observada pode ter avançado entre despacho e entrega. A
+// implementação pode produzir a primeira PR, mas o vínculo deve ser único.
 func (q *QuadroEntregas) relatorios(ctx context.Context, tx *tx, p PedidoEntregas) error {
 	rows, err := tx.QueryContext(ctx, `WITH eventos AS (
  SELECT seq,evento_uid,onda_id,projeto,ref,ciclo,rodada,tipo,evidencia_json::jsonb ev
@@ -206,19 +221,25 @@ func (q *QuadroEntregas) relatorios(ctx context.Context, tx *tx, p PedidoEntrega
  WHEN e.tipo='relatorio_invalido' OR d.estado IN ('em_envio','entrega_incerta') OR (ev->>'despacho_id' IS NOT NULL AND d.id IS NULL) THEN 'incerta_conferencia'
  WHEN t.estado='concluida' THEN 'ja_tratada'
  WHEN t.id IS NOT NULL THEN 'transicao_em_andamento'
- WHEN ev->>'relatorio_papel'='revisao' AND r.sha=ev->>'sha_alvo' THEN 'ja_tratada'
- WHEN ev->>'relatorio_papel'='planejamento' AND sp.mr_url=ev->>'pr_url' AND
+ WHEN ev->>'relatorio_papel'='revisao' AND lower(r.sha)=lower(ev->>'sha_alvo') THEN 'ja_tratada'
+ WHEN ev->>'relatorio_papel'='planejamento' AND lower(sp.mr_url)=lower(ev->>'pr_url') AND
  (u.status IN ('exec','rev','done') OR EXISTS(SELECT 1 FROM pendencia pe WHERE pe.projeto=e.projeto AND pe.ref=e.ref AND pe.tipo='validacao' AND pe.resolvida_em IS NULL)) THEN 'ja_tratada'
  WHEN r.id IS NOT NULL OR EXISTS(SELECT 1 FROM transicao_execucao x WHERE x.onda_id=e.onda_id AND x.projeto=e.projeto AND x.ref=e.ref AND x.ciclo=e.ciclo AND x.rodada=e.rodada AND x.origem_etapa=ev->>'relatorio_papel') THEN 'incerta_conferencia'
  ELSE 'pendente_avaliacao' END
  FROM eventos e LEFT JOIN us u USING(onda_id,projeto,ref)
  LEFT JOIN despacho_execucao d ON d.id::text=ev->>'despacho_id' AND d.onda_id=e.onda_id AND d.projeto=e.projeto AND d.ref=e.ref AND d.ciclo=e.ciclo AND d.rodada=e.rodada AND d.papel=ev->>'relatorio_papel'
- AND d.versao_entrega::text=ev->>'versao_entrega' AND d.reserva_id::text IS NOT DISTINCT FROM (ev->>'reserva_id') AND d.reserva_geracao::text IS NOT DISTINCT FROM (ev->>'reserva_geracao')
- AND (d.sha='' OR lower(d.sha)=ev->>'sha_alvo') AND (d.pr_url='' OR d.pr_url=ev->>'pr_url')
- LEFT JOIN LATERAL (SELECT x.id,x.estado,x.despacho_sucessor_id FROM transicao_execucao x WHERE x.onda_id=e.onda_id AND x.projeto=e.projeto AND x.ref=e.ref AND x.ciclo=e.ciclo AND x.rodada=e.rodada AND x.origem_etapa=ev->>'relatorio_papel'
- AND x.pr_url=ev->>'pr_url' AND lower(x.sha)=ev->>'sha_alvo' AND x.versao_entrega::text=ev->>'versao_entrega' AND x.relatorio_hash=ev->>'relatorio_hash'
+ AND d.versao_entrega::text=ev->>'versao_entrega' AND d.reserva_id::text IS NOT DISTINCT FROM (ev->>'reserva_id') AND (d.reserva_geracao::text IS NOT DISTINCT FROM (ev->>'reserva_geracao')
+      OR (d.reserva_id IS NOT NULL AND jsonb_typeof(ev->'reserva_geracao')='number'
+          AND ev->'reserva_geracao'>to_jsonb(d.reserva_geracao)
+          AND EXISTS (SELECT 1 FROM reserva res WHERE res.id=d.reserva_id
+                      AND ev->'reserva_geracao'<=to_jsonb(res.geracao))))
+ AND (d.sha='' OR lower(d.sha)=lower(ev->>'sha_alvo')) AND (d.pr_url='' OR lower(d.pr_url)=lower(ev->>'pr_url'))
+ LEFT JOIN LATERAL (SELECT x.id,x.estado,x.despacho_sucessor_id,count(*) OVER () candidatos FROM transicao_execucao x WHERE x.onda_id=e.onda_id AND x.projeto=e.projeto AND x.ref=e.ref AND x.ciclo=e.ciclo AND x.rodada=e.rodada AND x.origem_etapa=ev->>'relatorio_papel'
+ AND (lower(x.pr_url)=lower(ev->>'pr_url')
+      OR (x.origem_etapa='implementacao' AND COALESCE(ev->>'pr_url','')=''))
+ AND lower(x.sha)=lower(ev->>'sha_alvo') AND x.versao_entrega::text=ev->>'versao_entrega' AND x.relatorio_hash=ev->>'relatorio_hash'
  AND x.reserva_produtora_id::text IS NOT DISTINCT FROM (ev->>'reserva_id') AND x.reserva_produtora_geracao::text IS NOT DISTINCT FROM (ev->>'reserva_geracao')
- ORDER BY x.id DESC LIMIT 1) t ON true
+ LIMIT 1) t ON t.candidatos=1
  LEFT JOIN revisao_rodada r ON r.onda_id=e.onda_id AND r.projeto=e.projeto AND r.ref=e.ref AND r.ciclo=e.ciclo AND r.rodada=e.rodada
  LEFT JOIN spec sp ON sp.projeto=e.projeto AND sp.ref=e.ref ORDER BY e.seq`, p.OndaID, p.Desde, q.Marco, p.Limite+1)
 	if err != nil {

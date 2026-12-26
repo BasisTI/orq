@@ -17,14 +17,23 @@ import (
 )
 
 type simulador struct {
-	lista     func(int) []central.OndaAcompanhada
-	espera    func(context.Context, central.PedidoConsultaAcompanhamento) (central.RespostaAcompanhamento, error)
-	confirma  func(context.Context, int64) error
-	consultas atomic.Int32
+	lista       func(int) []central.OndaAcompanhada
+	espera      func(context.Context, central.PedidoConsultaAcompanhamento) (central.RespostaAcompanhamento, error)
+	confirma    func(context.Context, int64) error
+	consultas   atomic.Int32
+	falharLista int
 }
 
 func (f *simulador) ListarOndasAcompanhamento(ctx context.Context, p central.DescobertaOndas) (central.ConjuntoOndas, error) {
-	return central.ConjuntoOndas{Ondas: f.lista(int(f.consultas.Add(1)))}, nil
+	n := int(f.consultas.Add(1))
+	if n == f.falharLista {
+		return central.ConjuntoOndas{}, errors.New("descoberta indisponível")
+	}
+	conjunto := central.ConjuntoOndas{Ondas: f.lista(n)}
+	for _, o := range conjunto.Ondas {
+		conjunto.Marco = max(conjunto.Marco, o.ID)
+	}
+	return conjunto, nil
 }
 func (f *simulador) EsperarAcompanhamento(ctx context.Context, c *central.Coordenador, p central.PedidoConsultaAcompanhamento, d time.Duration) (central.RespostaAcompanhamento, error) {
 	l, err := f.espera(ctx, p)
