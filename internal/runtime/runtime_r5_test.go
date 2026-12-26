@@ -96,7 +96,7 @@ func TestR5_B4_RedesenhoANSISemLerPTYRetornaIncerta(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { encerrarSinkR4(t, sink) })
-	rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r5", DirEstado: dir, Sink: sink}
+	rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r5", CoreID: "c-r5", EnderecoHC: "t1", TerminalPID: 51, TerminalCreatedMs: 1705, DirEstado: dir, Sink: sink}
 	if err := rcp.Iniciar(); err != nil {
 		t.Fatal(err)
 	}
@@ -110,6 +110,10 @@ func TestR5_B4_RedesenhoANSISemLerPTYRetornaIncerta(t *testing.T) {
 	resp, _ := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, runtime.RequisicaoReceptor{
 		InstanciaReceptorID: inst,
 		TentativaID:         "tent-r5",
+		CoreID:              "c-r5",
+		PaneID:              "t1",
+		TerminalPID:         51,
+		TerminalCreatedMs:   1705,
 		ChaveOperacao:       "op1",
 		TipoOperacao:        "despacho",
 		Texto:               "mensagem",
@@ -151,7 +155,7 @@ func TestR5_B4_FIONREADNaoZeroSemLerRetornaIncerta(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { encerrarSinkR4(t, sink) })
-	rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r5", DirEstado: dir, Sink: sink}
+	rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r5", CoreID: "c-r5", EnderecoHC: "t1", TerminalPID: 51, TerminalCreatedMs: 1705, DirEstado: dir, Sink: sink}
 	if err := rcp.Iniciar(); err != nil {
 		t.Fatal(err)
 	}
@@ -164,6 +168,10 @@ func TestR5_B4_FIONREADNaoZeroSemLerRetornaIncerta(t *testing.T) {
 	resp, _ := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, runtime.RequisicaoReceptor{
 		InstanciaReceptorID: inst,
 		TentativaID:         "tent-r5",
+		CoreID:              "c-r5",
+		PaneID:              "t1",
+		TerminalPID:         51,
+		TerminalCreatedMs:   1705,
 		ChaveOperacao:       "op1",
 		TipoOperacao:        "despacho",
 		Texto:               "mensagem",
@@ -204,7 +212,7 @@ func TestR5_B4_ObservadorHCPriorizaTransicaoSobreStdout(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { encerrarSinkR4(t, sink) })
-		rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r5", DirEstado: dir, Sink: sink}
+		rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r5", CoreID: "c-r5", EnderecoHC: "t1", TerminalPID: 51, TerminalCreatedMs: 1705, DirEstado: dir, Sink: sink}
 		if err := rcp.Iniciar(); err != nil {
 			t.Fatal(err)
 		}
@@ -212,6 +220,10 @@ func TestR5_B4_ObservadorHCPriorizaTransicaoSobreStdout(t *testing.T) {
 		resp, _ := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, runtime.RequisicaoReceptor{
 			InstanciaReceptorID: inst,
 			TentativaID:         "tent-r5",
+			CoreID:              "c-r5",
+			PaneID:              "t1",
+			TerminalPID:         51,
+			TerminalCreatedMs:   1705,
 			ChaveOperacao:       "op-hc-r5",
 			TipoOperacao:        "despacho",
 			Texto:               "mensagem",
@@ -258,7 +270,7 @@ func TestR5_B4_ObservadorHCPriorizaTransicaoSobreStdout(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { encerrarSinkR4(t, sink) })
-			rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r5", DirEstado: dir, Sink: sink}
+			rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r5", CoreID: "c-r5", EnderecoHC: "t1", TerminalPID: 51, TerminalCreatedMs: 1705, DirEstado: dir, Sink: sink}
 			if err := rcp.Iniciar(); err != nil {
 				t.Fatal(err)
 			}
@@ -266,6 +278,10 @@ func TestR5_B4_ObservadorHCPriorizaTransicaoSobreStdout(t *testing.T) {
 			resp, err := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, runtime.RequisicaoReceptor{
 				InstanciaReceptorID: inst,
 				TentativaID:         "tent-r5",
+				CoreID:              "c-r5",
+				PaneID:              "t1",
+				TerminalPID:         51,
+				TerminalCreatedMs:   1705,
 				ChaveOperacao:       "op-hc-" + caso.nome,
 				TipoOperacao:        "despacho",
 				Texto:               "mensagem",

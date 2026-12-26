@@ -327,20 +327,21 @@ func (e *ExecHerdrCore) tentarRecuperarVinculo(ctx context.Context, t runtime.Te
 	return true
 }
 
+// validarProvaFisica exige prova física completa e independente dos 4 campos (core_id,
+// address/pane_id, pid e created_ms) presentes e exatamente iguais entre o terminal observado
+// no hc e a prova devolvida pelo próprio processo receptor (US #180 R5 / P2).
 func validarProvaFisica(prova runtime.ProvaReceptor, coreID string, t runtime.TerminalInfo) bool {
-	if prova.CoreID != "" && prova.CoreID != coreID {
+	if strings.TrimSpace(coreID) == "" || strings.TrimSpace(t.Address) == "" || t.PID <= 0 || t.CreatedMs <= 0 {
 		return false
 	}
-	if prova.EnderecoHC != "" && prova.EnderecoHC != t.Address {
+	if strings.TrimSpace(prova.CoreID) == "" || strings.TrimSpace(prova.EnderecoHC) == "" ||
+		prova.TerminalPID <= 0 || prova.TerminalCreatedMs <= 0 {
 		return false
 	}
-	if prova.TerminalPID > 0 && t.PID > 0 && prova.TerminalPID != t.PID {
-		return false
-	}
-	if prova.TerminalCreatedMs > 0 && t.CreatedMs > 0 && prova.TerminalCreatedMs != t.CreatedMs {
-		return false
-	}
-	return true
+	return prova.CoreID == strings.TrimSpace(coreID) &&
+		prova.EnderecoHC == strings.TrimSpace(t.Address) &&
+		prova.TerminalPID == t.PID &&
+		prova.TerminalCreatedMs == t.CreatedMs
 }
 
 // registrarTerminalResolvido guarda o terminal observado e recupera o vínculo do receptor
@@ -441,6 +442,22 @@ func (e *ExecHerdrCore) StartAgente(ctx context.Context, kind, nome, _ string, a
 	}
 
 	if instReceptor != "" {
+		// Propaga o binário hc, a sessão e o diretório de estado ao `orq runtime receptor`
+		// quando não foram sobrescritos explicitamente em EnvWorker, para que o receptor
+		// capture a prova física completa (core_id, address, pid, created_ms) no mesmo core.
+		if e.Core != nil {
+			if _, ok := env["ORQ_HC_BIN"]; !ok {
+				if binHC, errHC := e.Core.Ferramentas.Caminho("hc"); errHC == nil && strings.TrimSpace(binHC) != "" {
+					env["ORQ_HC_BIN"] = strings.TrimSpace(binHC)
+				}
+			}
+			if _, ok := env["HC_SESSION"]; !ok && strings.TrimSpace(e.Core.Sessao) != "" {
+				env["HC_SESSION"] = strings.TrimSpace(e.Core.Sessao)
+			}
+			if _, ok := env["ORQ_STATE_DIR"]; !ok && strings.TrimSpace(e.Core.DirEstado) != "" {
+				env["ORQ_STATE_DIR"] = strings.TrimSpace(e.Core.DirEstado)
+			}
+		}
 		wrapper := []string{
 			e.OrqBin, "runtime", "receptor",
 			"--instancia", instReceptor,

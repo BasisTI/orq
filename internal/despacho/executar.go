@@ -782,6 +782,17 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 			sessaoSnapshot = strings.TrimSpace(cand.Labels["orq.tentativa_id"])
 			hcAd.Missao.PaneID = cand.Address
 			agenteVivo = true
+		} else {
+			// US #180 R5 (retomada_historico): sem candidato vivo, verifica duravelmente na Central
+			// se já houve início anterior (pane/sessão persistidos OU permissão de lançamento já
+			// consumida). Em caso positivo, retém sem relançar mesmo que o registro local tenha sido perdido.
+			if paneEsperado != "" || sessaoVinculada != "" || lancamentoHCJaIniciado(ctx, st, coord, titularAtivo, ex.ID) {
+				liberarAba(false)
+				liberarVinculoSemObservacao()
+				return recusarIdentidade("destino_invalido",
+					fmt.Sprintf("lançamento do despacho %d já foi iniciado anteriormente na Central, mas nenhum worker vivo correspondente foi encontrado (retido sem relançar)", ex.ID),
+					"inspecione o terminal/registro local da tentativa ou abra nova tentativa")
+			}
 		}
 	} else {
 		for _, ag := range snap.Agents {
@@ -974,6 +985,16 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		}
 	}
 	if !agenteVivo && paneEsperado != "" && agenteNome != "" {
+		if ehHerdrCore {
+			// US #180 R5: consome duravelmente na Central a única permissão inicial de lançamento
+			// ANTES de chamar StartAgente (terminal.run). Se já foi consumida (concorrência ou
+			// retomada após perda do registro local), recusa sem relançar!
+			if errPerm := consumirPermissaoLancamentoHC(ctx, st, coord, titularAtivo, ex.ID, hcAd.Missao); errPerm != nil {
+				liberarVinculoSemObservacao()
+				return recusarIdentidade("destino_invalido", errPerm.Error(),
+					"o lançamento inicial desta tentativa já foi consumido; reconcilie o worker existente ou abra nova tentativa")
+			}
+		}
 		stRes, stErr := ad.Herdr.StartAgente(ctx, kindEsperado, agenteNome, paneEsperado, opts.ArgsAgente)
 		if stErr != nil || stRes.Sinal == "falhou" || stRes.Sinal == "uso" {
 			liberarVinculoSemObservacao()
@@ -1503,4 +1524,66 @@ func garantirIdentidadeHCImutavel(ctx context.Context, st api.Central, coord *ce
 		return identidadeHCImutavel{}, cerr
 	}
 	return out, nil
+}
+
+// lancamentoHCJaIniciado verifica duravelmente na Central se a única permissão de lançamento
+// (`despacho:<id>:lancamento_hc`) já foi consumida ou está em andamento/incerta (US #180 R5).
+func lancamentoHCJaIniciado(ctx context.Context, st api.Central, coord *central.Coordenador, titular string, despachoID int64) bool {
+	chave := fmt.Sprintf("despacho:%d:lancamento_hc", despachoID)
+	lk, err := st.ReivindicarEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
+		Chave:      chave,
+		Titular:    titular,
+		DespachoID: &despachoID,
+	})
+	if err != nil {
+		// Se já está em andamento ou incerto sob outro/mesmo titular, já houve início possível.
+		return true
+	}
+	if lk.JaConcluido {
+		return true
+	}
+	// Ainda não havia sido iniciado: libera o lock transitório apenas de sondagem (ainda não concluído).
+	_, _ = st.ConcluirEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
+		Chave: chave, Titular: titular, DespachoID: &despachoID, Liberar: true,
+	})
+	return false
+}
+
+// consumirPermissaoLancamentoHC consome de forma atômica e imutável na Central a única
+// permissão de lançamento inicial da tentativa ANTES de chamar StartAgente (terminal.run).
+func consumirPermissaoLancamentoHC(ctx context.Context, st api.Central, coord *central.Coordenador, titular string, despachoID int64, m *IdentidadeMissaoHC) error {
+	chave := fmt.Sprintf("despacho:%d:lancamento_hc", despachoID)
+	lk, err := st.ReivindicarEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
+		Chave:      chave,
+		Titular:    titular,
+		DespachoID: &despachoID,
+	})
+	if err != nil {
+		return fmt.Errorf("permissão de lançamento do despacho %d indisponível (início concorrente ou incerto): %w", despachoID, err)
+	}
+	if lk.JaConcluido {
+		return fmt.Errorf("permissão inicial de lançamento do despacho %d já foi consumida anteriormente (retido sem relançar)", despachoID)
+	}
+	payload := identidadeHCImutavel{}
+	if m != nil {
+		payload = identidadeHCImutavel{
+			TentativaID:         m.TentativaID,
+			InstanciaReceptorID: m.InstanciaReceptorID,
+			CoreID:              m.CoreID,
+		}
+	}
+	b, merr := json.Marshal(payload)
+	if merr != nil {
+		return merr
+	}
+	if _, cerr := st.ConcluirEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
+		Chave:         chave,
+		Titular:       titular,
+		DespachoID:    &despachoID,
+		Estado:        central.EfeitoConcluido,
+		ResultadoJSON: string(b),
+	}); cerr != nil {
+		return cerr
+	}
+	return nil
 }

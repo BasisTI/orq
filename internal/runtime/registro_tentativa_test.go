@@ -182,4 +182,63 @@ func TestTG180_P2_RegistroTentativaConcorrenciaEProvaVersionada(t *testing.T) {
 	if sinkW.chamadas.Load() != 0 {
 		t.Fatalf("worker substituto não podia consumir prompt: chamadas=%d", sinkW.chamadas.Load())
 	}
+
+	// 6. Ausência parcial ou total de prova física (no receptor ou na requisição) e divergência
+	// em qualquer dos 4 campos físicos -> recusa com 0 consumos (US #180 R5).
+	casosFis := []struct {
+		nome      string
+		coreRcp   string
+		endRcp    string
+		pidRcp    int64
+		createRcp int64
+		req       runtime.RequisicaoReceptor
+	}{
+		{
+			nome: "receptor_sem_prova_fisica_total",
+			req:  runtime.RequisicaoReceptor{TentativaID: tent, CoreID: "core-p2", PaneID: "t2", TerminalPID: 1234, TerminalCreatedMs: 999999, TipoOperacao: "despacho", ChaveOperacao: "op-f1", Texto: "x"},
+		},
+		{
+			nome: "receptor_sem_created_ms_parcial", coreRcp: "core-p2", endRcp: "t2", pidRcp: 1234, createRcp: 0,
+			req: runtime.RequisicaoReceptor{TentativaID: tent, CoreID: "core-p2", PaneID: "t2", TerminalPID: 1234, TerminalCreatedMs: 999999, TipoOperacao: "despacho", ChaveOperacao: "op-f2", Texto: "x"},
+		},
+		{
+			nome: "requisicao_sem_prova_fisica_total", coreRcp: "core-p2", endRcp: "t2", pidRcp: 1234, createRcp: 999999,
+			req: runtime.RequisicaoReceptor{TentativaID: tent, TipoOperacao: "despacho", ChaveOperacao: "op-f3", Texto: "x"},
+		},
+		{
+			nome: "requisicao_pid_divergente", coreRcp: "core-p2", endRcp: "t2", pidRcp: 1234, createRcp: 999999,
+			req: runtime.RequisicaoReceptor{TentativaID: tent, CoreID: "core-p2", PaneID: "t2", TerminalPID: 5555, TerminalCreatedMs: 999999, TipoOperacao: "despacho", ChaveOperacao: "op-f4", Texto: "x"},
+		},
+		{
+			nome: "requisicao_pane_divergente", coreRcp: "core-p2", endRcp: "t2", pidRcp: 1234, createRcp: 999999,
+			req: runtime.RequisicaoReceptor{TentativaID: tent, CoreID: "core-p2", PaneID: "t9", TerminalPID: 1234, TerminalCreatedMs: 999999, TipoOperacao: "despacho", ChaveOperacao: "op-f5", Texto: "x"},
+		},
+	}
+	for _, cf := range casosFis {
+		t.Run(cf.nome, func(t *testing.T) {
+			s := &sinkContadorP2{}
+			id := runtime.GerarInstanciaID()
+			rcp := &runtime.Receptor{
+				InstanciaID:       id,
+				Papel:             runtime.PapelReceptorWorker,
+				TentativaID:       tent,
+				CoreID:            cf.coreRcp,
+				EnderecoHC:        cf.endRcp,
+				TerminalPID:       cf.pidRcp,
+				TerminalCreatedMs: cf.createRcp,
+				DirEstado:         dir,
+				Sink:              s,
+			}
+			if err := rcp.Iniciar(); err != nil {
+				t.Fatal(err)
+			}
+			defer rcp.Fechar()
+			req := cf.req
+			req.InstanciaReceptorID = id
+			resp, _ := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, req)
+			if resp.Estado != runtime.EntregaFalhaPre || s.chamadas.Load() != 0 {
+				t.Fatalf("%s deveria recusar com falha_pre_envio e 0 consumos: resp=%+v chamadas=%d", cf.nome, resp, s.chamadas.Load())
+			}
+		})
+	}
 }

@@ -436,8 +436,9 @@ func TestTG180_R4_MatrizCompletaP2IdentidadeEHistorico(t *testing.T) {
 		// Receptor grava recibo real (1 consumo), mas processo "cai" deixando entrega_incerta na Central.
 		chaveEnv := fmt.Sprintf("despacho:%d:%s:%s:r%d:t%d", ds[0].ID, ds[0].US, ds[0].Papel, ds[0].Rodada, ds[0].Tentativa)
 		respRec, err := runtime.EnviarParaReceptor(c.ctx, c.receptor.SocketPath, runtime.RequisicaoReceptor{
-			InstanciaReceptorID: c.instID, TentativaID: tentID, ChaveOperacao: chaveEnv,
-			TipoOperacao: "despacho", Texto: c.opts.PromptTexto,
+			InstanciaReceptorID: c.instID, TentativaID: tentID,
+			CoreID: "core-r4", PaneID: tm.Address, TerminalPID: tm.PID, TerminalCreatedMs: tm.CreatedMs,
+			ChaveOperacao: chaveEnv, TipoOperacao: "despacho", Texto: c.opts.PromptTexto,
 		})
 		if err != nil || respRec.Estado != runtime.EntregaEntregue || respRec.ReciboID == "" {
 			t.Fatalf("gravar recibo no receptor: resp=%+v err=%v", respRec, err)
@@ -456,5 +457,30 @@ func TestTG180_R4_MatrizCompletaP2IdentidadeEHistorico(t *testing.T) {
 			t.Fatalf("reconciliação de entrega_incerta falhou: res=%+v err=%v consumos=%d", resRec, errRec, c.sink.total())
 		}
 		_ = json.Valid([]byte("{}"))
+	})
+
+	// 11. Controle invertido R4 (perda): após 1o despacho iniciar, encerra worker e remove registro local
+	// de tentativas; retomada DEVE reter sem relançar (permissão de lançamento já consumida na Central!).
+	t.Run("perda_registro_local_apos_inicio_nao_relanca", func(t *testing.T) {
+		c := novoCenarioR4Desktop(t, "tg-148_executor")
+		_, _, tm := prepararLancamentoParcialP2(t, c)
+		// Encerra o worker e apaga todo o diretório local de tentativas.
+		tm.State = "finished"
+		tm.Reason = "killed"
+		definirEstadoTerminalFalso(c, tm)
+		_ = os.RemoveAll(c.dirEstado + "/receptores/tentativas")
+
+		ad2 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		_, err := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(ad2), c.opts)
+		if output.AsError(err).Code != "destino_invalido" {
+			t.Fatalf("perda de registro local após início deveria recusar com destino_invalido, veio: %v", err)
+		}
+		if c.sink.total() != 0 {
+			t.Fatalf("esperado 0 consumos após perda: %d", c.sink.total())
+		}
+		// Nenhum segundo terminal vivo pode ter sido criado!
+		if vivos, _ := c.hc.ListarTerminais(c.ctx, false); len(vivos) != 0 {
+			t.Fatalf("não pode relançar terminal após início consumido na Central: vivos=%+v", vivos)
+		}
 	})
 }

@@ -368,11 +368,14 @@ done
 	workerScript := filepath.Join(binDir, "agy")
 	scriptWorkerBody := fmt.Sprintf(`#!/bin/sh
 printf 'model: gemini-4-neon-medium\n'
-sleep 0.4
+sleep 0.5
 printf '\033]7501;state=idle\007'
 while IFS= read -r line; do
+  printf '\033]7501;state=working\007'
   printf '%%s\n' "$line" >> %q
   printf 'CONSUMIDO_WORKER\n'
+  sleep 0.1
+  printf '\033]7501;state=idle\007'
 done
 `, workerLog)
 	if err := os.WriteFile(workerScript, []byte(scriptWorkerBody), 0o755); err != nil {
@@ -466,8 +469,8 @@ done
 		Herdr: adHerdr1,
 		Git:   &fakeGitTG180{headSHA: sha, branch: "TG-180"},
 	}, optsDesp)
-	if errParcial == nil {
-		t.Fatal("esperado agente_ocupado antes do OSC 7501 idle no 1o despacho")
+	if errParcial == nil || !strings.Contains(errParcial.Error(), "agente_ocupado") {
+		t.Fatalf("esperado agente_ocupado antes do OSC 7501 idle no 1o despacho, veio: %v", errParcial)
 	}
 	// Registra o terminal do worker criado para o cleanup isolado.
 	workerPaneReal := ""
@@ -803,6 +806,262 @@ done
 	}
 	rawSnap, _ := json.Marshal(snapHC)
 	t.Logf("ensaio isolado hc 0.1.23 real concluído: terminais=2(coord+1worker) reservas=1 despachos=1 avisos_entregues=2 transicao=%s snap_bytes=%d", resTrans.EstadoFinal, len(rawSnap))
+
+	// 10. Controle invertido R4 (lib) na mesma Central real: tentar Liberar identidade_hc ou
+	// lancamento_hc concluídos DEVE ser recusado com efeito_imutavel, preservando os valores!
+	for _, suf := range []string{"identidade_hc", "lancamento_hc"} {
+		chave := fmt.Sprintf("despacho:%d:%s", despFim[0].ID, suf)
+		if _, errLib := st.ConcluirEfeitoDespacho(ctx, &coord, central.PedidoEfeitoDespacho{
+			Chave: chave, Titular: optsDesp.TitularExecucao, DespachoID: &despFim[0].ID, Liberar: true,
+		}); errLib == nil || !strings.Contains(errLib.Error(), "efeito_imutavel") {
+			t.Fatalf("Liberar=true em %s deveria falhar com efeito_imutavel, veio: %v", chave, errLib)
+		}
+	}
+}
+
+// Controles invertidos da R4 no hc 0.1.23 real isolado (fis + perda):
+//   - fis: observador HC do worker forçado a falhar (ORQ_HC_BIN=/bin/false no worker, hc real no lançador) ->
+//     recusa sem prova física completa, 0 consumos no worker;
+//   - perda: após início parcial, encerra worker e remove diretório local de tentativas ->
+//     retomada recusa sem relançar novo terminal (0 novos terminais no hc 0.1.23 real, 0 consumos).
+func TestTG180_R5_ControlesInvertidosFisEPerdaHCReal(t *testing.T) {
+	hcBin := localizarHCTG180(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	hcSockRoot, err := os.MkdirTemp("/tmp", "h180r5-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(hcSockRoot) })
+
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	orqReal := compilarOrqRealTG180(t, binDir)
+	cfgDir := filepath.Join(root, "cfg")
+	hcStateDir := filepath.Join(hcSockRoot, "s")
+	runDir := filepath.Join(hcSockRoot, "r")
+	orqStateDir := filepath.Join(hcSockRoot, "o")
+	trabDir := filepath.Join(root, "trab")
+	wtDir := filepath.Join(root, "wt")
+	tmpLimp := filepath.Join(root, "tmp")
+	for _, d := range []string{cfgDir, hcStateDir, runDir, orqStateDir, trabDir, wtDir, tmpLimp} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sessao := fmt.Sprintf("r5-%d", time.Now().UnixNano()%1_000_000_000)
+	hcEnvMap := map[string]string{
+		"HC_SESSION": sessao, "HC_SOCKET": "",
+		"XDG_CONFIG_HOME": cfgDir, "XDG_STATE_HOME": hcStateDir, "XDG_RUNTIME_DIR": runDir,
+	}
+	var hcEnvExtra []string
+	for k, v := range hcEnvMap {
+		hcEnvExtra = append(hcEnvExtra, k+"="+v)
+	}
+	var corePID int64
+	var termos []string
+	t.Cleanup(func() {
+		if corePID <= 0 {
+			return
+		}
+		ctxS, cS := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cS()
+		for _, a := range termos {
+			k := exec.CommandContext(ctxS, hcBin, "kill", a)
+			k.Env = aplicarEnvTG180(os.Environ(), hcEnvMap)
+			_ = k.Run()
+		}
+		stop := exec.CommandContext(ctxS, hcBin, "server", "stop")
+		stop.Env = aplicarEnvTG180(os.Environ(), hcEnvMap)
+		if out, serr := stop.CombinedOutput(); serr != nil {
+			t.Errorf("hc server stop (r5): %v (%s)", serr, string(out))
+			return
+		}
+		dl := time.Now().Add(3 * time.Second)
+		for time.Now().Before(dl) {
+			if syscall.Kill(int(corePID), 0) != nil {
+				return
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		t.Errorf("core isolado r5 (pid=%d) ainda vivo após stop", corePID)
+	})
+
+	hcReal := &runtime.HerdrCore{
+		Ferramentas: enriquecer.Ferramentas{
+			Env: func(k string) string {
+				if k == "ORQ_HC_BIN" {
+					return hcBin
+				}
+				if v, ok := hcEnvMap[k]; ok {
+					return v
+				}
+				return os.Getenv(k)
+			},
+			Timeout: 10 * time.Second,
+		},
+		Sessao: sessao, DirEstado: orqStateDir, EnvExtra: hcEnvExtra,
+	}
+	infoCore, err := hcReal.CoreInfo(ctx)
+	if err != nil || infoCore.PID <= 0 {
+		t.Fatalf("CoreInfo r5: %+v err=%v", infoCore, err)
+	}
+	corePID = infoCore.PID
+
+	dbURL := pgteste.Novo(t)
+	srvURL := apiteste.ServidorUnix(t, dbURL)
+	envCLI := map[string]string{
+		"ORQ_SERVIDOR_URL": srvURL, "ORQ_STATE_DIR": orqStateDir, "ORQ_TRABALHO_DIR": trabDir,
+		"ORQ_RUNTIME": central.RuntimeHerdrCore, "ORQ_HC_BIN": hcBin,
+		"HC_SESSION": sessao, "HC_SOCKET": "",
+		"XDG_CONFIG_HOME": cfgDir, "XDG_STATE_HOME": hcStateDir, "XDG_RUNTIME_DIR": runDir,
+		"ORQ_LIMPEZA_AUTOMATICA": "0",
+	}
+	ok(t, envCLI, "coord", "registrar", "coord-r5", "--runtime", central.RuntimeHerdrCore, "--canal", sessao, "--pane", "t0", "--core-id", infoCore.CoreID)
+	ok(t, envCLI, "onda", "criar", "Onda R5", "--nome", "onda-r5", "--us", "orq/181,orq/182", "--coord", "coord-r5")
+
+	app := &App{Env: func(k string) string { return envCLI[k] }}
+	st, err := app.store(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	coords, _ := st.ListarCoords(ctx)
+	coord := coords[0]
+	snap, _ := st.SnapshotProprio(ctx, false)
+	onda := snap.Coordenadores[0].Ondas[0]
+
+	workerLog := filepath.Join(root, "worker-r5.log")
+	workerScript := filepath.Join(binDir, "agy")
+	if err := os.WriteFile(workerScript, []byte(fmt.Sprintf(`#!/bin/sh
+printf 'model: gemini-4-neon-medium\n'
+sleep 0.6
+printf '\033]7501;state=idle\007'
+while IFS= read -r line; do
+  printf '\033]7501;state=working\007'
+  printf '%%s\n' "$line" >> %q
+  printf 'CONSUMIDO\n'
+  sleep 0.1
+  printf '\033]7501;state=idle\007'
+done
+`, workerLog)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sha := strings.Repeat("c", 40)
+	// Subcaso 1 (fis invertido): ORQ_HC_BIN=/bin/false no worker -> sem prova física completa -> recusa e 0 consumos!
+	usFis := refs.US{Projeto: "orq", Ref: 181}
+	optsFis := despacho.OpcoesExecutar{
+		US: usFis, OndaID: onda.ID, OndaNome: onda.Nome, Rodada: 1, Papel: "implementacao",
+		Tentativa: 1, VersaoEntrega: 1, SHA: sha,
+		Contrato: central.ContratoDespacho{
+			VersaoContrato: "1.0", Politica: "separacao-familias-v1", HashPolitica: "sha256:r5",
+			Status: "selecionado", Onda: fmt.Sprintf("%d", onda.ID), Projeto: "orq", US: "TG-181",
+			Papel: "implementacao", Rodada: 1, SHA: sha,
+			EscopoAutorizacao: &central.EscopoAutorizacao{Escopo: "mr-pronta"},
+			Escolhido:         &central.ModeloContrato{Alias: "implementacao-padrao", Harness: "agy", Modelo: "gemini-4-neon-medium", Esforco: "medium", Familia: "gemini"},
+		},
+		TitularExecucao: "tit-r5-fis", TTLReserva: 5 * time.Minute,
+		RepoDir: wtDir, WorktreeDir: wtDir, Branch: "TG-180",
+		WorkspaceID: infoCore.CoreID, AgenteNome: "tg-181_executor", PromptTexto: "prompt-fis",
+		ModeloObservado: "gemini-4-neon-medium", EsforcoObservado: "medium", FamiliaObservada: "gemini",
+		RaizesLimpeza: limpeza.Raizes{Trabalho: trabDir, Tmp: tmpLimp},
+	}
+	adFis := &despacho.ExecHerdrCore{
+		Core: hcReal, Cwd: wtDir,
+		EnvWorker:    map[string]string{"PATH": binDir + ":" + os.Getenv("PATH"), "ORQ_HC_BIN": "/bin/false"},
+		OrqBin:       orqReal,
+		UsarReceptor: true,
+	}
+	if _, errFis := despacho.ExecutarDespacho(ctx, st, &coord, despacho.Adaptadores{
+		Herdr: adFis, Git: &fakeGitTG180{headSHA: sha, branch: "TG-180"},
+	}, optsFis); errFis == nil {
+		t.Fatal("fis invertido: despacho sem prova física completa do receptor deveria falhar")
+	}
+	if ts, _ := hcReal.ListarTerminais(ctx, false); len(ts) > 0 {
+		for _, tm := range ts {
+			termos = append(termos, tm.Address)
+		}
+	}
+	if b, berr := os.ReadFile(workerLog); berr == nil && len(b) > 0 {
+		t.Fatalf("fis invertido: worker sem prova física não podia consumir prompt: %q", string(b))
+	}
+
+	// Subcaso 2 (perda invertido): inicia worker real (para em agente_ocupado), mata o worker,
+	// apaga o diretório local de tentativas, e retoma -> DEVE recusar sem relançar novo terminal!
+	wtDirPerda := filepath.Join(root, "wt-perda")
+	if err := os.MkdirAll(wtDirPerda, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	usPerda := refs.US{Projeto: "orq", Ref: 182}
+	optsPerda := optsFis
+	optsPerda.US = usPerda
+	optsPerda.Contrato.US = "TG-182"
+	optsPerda.TitularExecucao = "tit-r5-perda"
+	optsPerda.AgenteNome = "tg-182_executor"
+	optsPerda.PromptTexto = "prompt-perda"
+	optsPerda.RepoDir = wtDirPerda
+	optsPerda.WorktreeDir = wtDirPerda
+
+	adPerda1 := &despacho.ExecHerdrCore{
+		Core: hcReal, Cwd: wtDirPerda,
+		EnvWorker:    map[string]string{"PATH": binDir + ":" + os.Getenv("PATH")},
+		OrqBin:       orqReal,
+		UsarReceptor: true,
+	}
+	if _, errP1 := despacho.ExecutarDespacho(ctx, st, &coord, despacho.Adaptadores{
+		Herdr: adPerda1, Git: &fakeGitTG180{headSHA: sha, branch: "TG-180"},
+	}, optsPerda); errP1 == nil || !strings.Contains(errP1.Error(), "agente_ocupado") {
+		t.Fatalf("perda invertido: 1o despacho deveria parar em agente_ocupado antes do OSC, veio: %v", errP1)
+	}
+	// Encerra o worker criado para tg-182_executor e remove o diretório local de tentativas!
+	vivosAntes, _ := hcReal.ListarTerminais(ctx, false)
+	panePerda := ""
+	for _, tm := range vivosAntes {
+		if tm.Labels["orq.agente"] == "tg-182_executor" {
+			panePerda = tm.Address
+			termos = append(termos, tm.Address)
+			k := exec.CommandContext(ctx, hcBin, "kill", tm.Address)
+			k.Env = aplicarEnvTG180(os.Environ(), hcEnvMap)
+			_ = k.Run()
+		}
+	}
+	if panePerda == "" {
+		t.Fatal("perda invertido: worker tg-182_executor não localizado após 1o despacho")
+	}
+	dlKill := time.Now().Add(5 * time.Second)
+	for time.Now().Before(dlKill) {
+		if cur, gerr := hcReal.ObterTerminal(ctx, panePerda); gerr == nil && cur.State == "finished" {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	_ = os.RemoveAll(filepath.Join(orqStateDir, "receptores", "tentativas"))
+
+	vivosPreRetomada, _ := hcReal.ListarTerminais(ctx, false)
+	adPerda2 := &despacho.ExecHerdrCore{
+		Core: hcReal, Cwd: wtDirPerda,
+		EnvWorker:    map[string]string{"PATH": binDir + ":" + os.Getenv("PATH")},
+		OrqBin:       orqReal,
+		UsarReceptor: true,
+	}
+	if _, errP2 := despacho.ExecutarDespacho(ctx, st, &coord, despacho.Adaptadores{
+		Herdr: adPerda2, Git: &fakeGitTG180{headSHA: sha, branch: "TG-180"},
+	}, optsPerda); errP2 == nil {
+		t.Fatal("perda invertido: retomada após perda de registro local e encerramento do worker deveria recusar")
+	}
+	vivosPosRetomada, _ := hcReal.ListarTerminais(ctx, false)
+	if len(vivosPosRetomada) != len(vivosPreRetomada) {
+		t.Fatalf("perda invertido: NÃO podia relançar novo terminal (antes=%d depois=%d)", len(vivosPreRetomada), len(vivosPosRetomada))
+	}
+	if b, berr := os.ReadFile(workerLog); berr == nil && len(b) > 0 {
+		t.Fatalf("perda invertido: 0 consumos esperados: %q", string(b))
+	}
 }
 
 func lerLinhasNaoVaziasTG180(t *testing.T, path string) []string {

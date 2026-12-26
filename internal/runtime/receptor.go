@@ -392,30 +392,75 @@ func (r *Receptor) Processar(ctx context.Context, req RequisicaoReceptor) Respos
 		}
 	}
 
-	// Conferência física quando o receptor conhece a identidade do terminal no hc.
-	if cReq := strings.TrimSpace(req.CoreID); cReq != "" && strings.TrimSpace(r.CoreID) != "" && cReq != strings.TrimSpace(r.CoreID) {
-		return r.preencherProva(RespostaReceptor{
-			Estado: EntregaFalhaPre,
-			Motivo: fmt.Sprintf("core_id_divergente: esperado %s, recebido %s", r.CoreID, cReq),
-		})
-	}
-	if pReq := strings.TrimSpace(req.PaneID); pReq != "" && strings.TrimSpace(r.EnderecoHC) != "" && pReq != strings.TrimSpace(r.EnderecoHC) {
-		return r.preencherProva(RespostaReceptor{
-			Estado: EntregaFalhaPre,
-			Motivo: fmt.Sprintf("pane_divergente: esperado %s, recebido %s", r.EnderecoHC, pReq),
-		})
-	}
-	if req.TerminalPID > 0 && r.TerminalPID > 0 && req.TerminalPID != r.TerminalPID {
-		return r.preencherProva(RespostaReceptor{
-			Estado: EntregaFalhaPre,
-			Motivo: fmt.Sprintf("terminal_pid_divergente: esperado %d, recebido %d", r.TerminalPID, req.TerminalPID),
-		})
-	}
-	if req.TerminalCreatedMs > 0 && r.TerminalCreatedMs > 0 && req.TerminalCreatedMs != r.TerminalCreatedMs {
-		return r.preencherProva(RespostaReceptor{
-			Estado: EntregaFalhaPre,
-			Motivo: "terminal_created_ms_divergente",
-		})
+	// US #180 R5: na entrega de despacho para worker, exige prova física completa e independente
+	// dos 4 campos (core_id, pane_id, terminal_pid, terminal_created_ms) presentes e idênticos
+	// nos dois lados (receptor e requisição), sem exceção. Coordenador, avisos e consultas de
+	// recibo preservados.
+	if papel == PapelReceptorWorker && req.Acao != "consultar" {
+		cMeu, cReq := strings.TrimSpace(r.CoreID), strings.TrimSpace(req.CoreID)
+		pMeu, pReq := strings.TrimSpace(r.EnderecoHC), strings.TrimSpace(req.PaneID)
+		if cMeu == "" || pMeu == "" || r.TerminalPID <= 0 || r.TerminalCreatedMs <= 0 {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: "prova_fisica_incompleta: receptor de worker sem identidade física completa (core_id/pane/pid/created_ms)",
+			})
+		}
+		if cReq == "" || pReq == "" || req.TerminalPID <= 0 || req.TerminalCreatedMs <= 0 {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: "prova_fisica_incompleta: requisição de despacho sem identidade física completa",
+			})
+		}
+		if cReq != cMeu {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: fmt.Sprintf("core_id_divergente: esperado %s, recebido %s", cMeu, cReq),
+			})
+		}
+		if pReq != pMeu {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: fmt.Sprintf("pane_divergente: esperado %s, recebido %s", pMeu, pReq),
+			})
+		}
+		if req.TerminalPID != r.TerminalPID {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: fmt.Sprintf("terminal_pid_divergente: esperado %d, recebido %d", r.TerminalPID, req.TerminalPID),
+			})
+		}
+		if req.TerminalCreatedMs != r.TerminalCreatedMs {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: "terminal_created_ms_divergente",
+			})
+		}
+	} else {
+		// Conferência física opcional para consultas ou coordenador quando informados.
+		if cReq := strings.TrimSpace(req.CoreID); cReq != "" && strings.TrimSpace(r.CoreID) != "" && cReq != strings.TrimSpace(r.CoreID) {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: fmt.Sprintf("core_id_divergente: esperado %s, recebido %s", r.CoreID, cReq),
+			})
+		}
+		if pReq := strings.TrimSpace(req.PaneID); pReq != "" && strings.TrimSpace(r.EnderecoHC) != "" && pReq != strings.TrimSpace(r.EnderecoHC) {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: fmt.Sprintf("pane_divergente: esperado %s, recebido %s", r.EnderecoHC, pReq),
+			})
+		}
+		if req.TerminalPID > 0 && r.TerminalPID > 0 && req.TerminalPID != r.TerminalPID {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: fmt.Sprintf("terminal_pid_divergente: esperado %d, recebido %d", r.TerminalPID, req.TerminalPID),
+			})
+		}
+		if req.TerminalCreatedMs > 0 && r.TerminalCreatedMs > 0 && req.TerminalCreatedMs != r.TerminalCreatedMs {
+			return r.preencherProva(RespostaReceptor{
+				Estado: EntregaFalhaPre,
+				Motivo: "terminal_created_ms_divergente",
+			})
+		}
 	}
 
 	// S12: consulta de recibos persistidos sem executar efeito.

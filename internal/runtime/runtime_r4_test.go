@@ -69,7 +69,7 @@ func TestR4_B4_ModoPadraoPositivoConsumoPosEscrita(t *testing.T) {
 		t.Fatalf("IniciarSinkProcesso: %v", err)
 	}
 	t.Cleanup(func() { encerrarSinkR4(t, sink) })
-	rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r4", DirEstado: dir, Sink: sink}
+	rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r4", CoreID: "c-r4", EnderecoHC: "t1", TerminalPID: 41, TerminalCreatedMs: 1704, DirEstado: dir, Sink: sink}
 	if err := rcp.Iniciar(); err != nil {
 		t.Fatal(err)
 	}
@@ -78,6 +78,10 @@ func TestR4_B4_ModoPadraoPositivoConsumoPosEscrita(t *testing.T) {
 	resp, err := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, runtime.RequisicaoReceptor{
 		InstanciaReceptorID: inst,
 		TentativaID:         "tent-r4",
+		CoreID:              "c-r4",
+		PaneID:              "t1",
+		TerminalPID:         41,
+		TerminalCreatedMs:   1704,
 		ChaveOperacao:       "op-default",
 		TipoOperacao:        "despacho",
 		Texto:               "instrucao-default",
@@ -115,7 +119,7 @@ func TestR4_B4_ModoPadraoAdversoFIFOSemLeituraIncerta(t *testing.T) {
 		t.Fatalf("IniciarSinkProcesso: %v", err)
 	}
 	t.Cleanup(func() { encerrarSinkR4(t, sink) })
-	rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r4", DirEstado: dir, Sink: sink}
+	rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r4", CoreID: "c-r4", EnderecoHC: "t1", TerminalPID: 41, TerminalCreatedMs: 1704, DirEstado: dir, Sink: sink}
 	if err := rcp.Iniciar(); err != nil {
 		t.Fatal(err)
 	}
@@ -125,6 +129,10 @@ func TestR4_B4_ModoPadraoAdversoFIFOSemLeituraIncerta(t *testing.T) {
 	resp, _ := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, runtime.RequisicaoReceptor{
 		InstanciaReceptorID: inst,
 		TentativaID:         "tent-r4",
+		CoreID:              "c-r4",
+		PaneID:              "t1",
+		TerminalPID:         41,
+		TerminalCreatedMs:   1704,
 		ChaveOperacao:       "op-fifo",
 		TipoOperacao:        "despacho",
 		Texto:               "nao-sera-lido",
@@ -162,7 +170,7 @@ func TestR4_B4_PrefixoAckAdversoAckPreEnvioDrenado(t *testing.T) {
 		t.Fatalf("IniciarSinkProcesso: %v", err)
 	}
 	t.Cleanup(func() { encerrarSinkR4(t, sink) })
-	rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r4", DirEstado: dir, Sink: sink}
+	rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r4", CoreID: "c-r4", EnderecoHC: "t1", TerminalPID: 41, TerminalCreatedMs: 1704, DirEstado: dir, Sink: sink}
 	if err := rcp.Iniciar(); err != nil {
 		t.Fatal(err)
 	}
@@ -172,6 +180,10 @@ func TestR4_B4_PrefixoAckAdversoAckPreEnvioDrenado(t *testing.T) {
 	resp, _ := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, runtime.RequisicaoReceptor{
 		InstanciaReceptorID: inst,
 		TentativaID:         "tent-r4",
+		CoreID:              "c-r4",
+		PaneID:              "t1",
+		TerminalPID:         41,
+		TerminalCreatedMs:   1704,
 		ChaveOperacao:       "op1",
 		TipoOperacao:        "despacho",
 		Texto:               "instrucao",
@@ -204,7 +216,7 @@ func TestR4_B4_PrefixoAckExatoEVariantesRejeitadas(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { encerrarSinkR4(t, sink) })
-		rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r4", DirEstado: dir, Sink: sink}
+		rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r4", CoreID: "c-r4", EnderecoHC: "t1", TerminalPID: 41, TerminalCreatedMs: 1704, DirEstado: dir, Sink: sink}
 		if err := rcp.Iniciar(); err != nil {
 			t.Fatal(err)
 		}
@@ -212,6 +224,10 @@ func TestR4_B4_PrefixoAckExatoEVariantesRejeitadas(t *testing.T) {
 		resp, err := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, runtime.RequisicaoReceptor{
 			InstanciaReceptorID: inst,
 			TentativaID:         "tent-r4",
+			CoreID:              "c-r4",
+			PaneID:              "t1",
+			TerminalPID:         41,
+			TerminalCreatedMs:   1704,
 			ChaveOperacao:       "op-1",
 			TipoOperacao:        "despacho",
 			Texto:               "instrucao",
@@ -245,7 +261,7 @@ func TestR4_B4_PrefixoAckExatoEVariantesRejeitadas(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { encerrarSinkR4(t, sink) })
-			rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r4", DirEstado: dir, Sink: sink}
+			rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r4", CoreID: "c-r4", EnderecoHC: "t1", TerminalPID: 41, TerminalCreatedMs: 1704, DirEstado: dir, Sink: sink}
 			if err := rcp.Iniciar(); err != nil {
 				t.Fatal(err)
 			}
@@ -253,6 +269,10 @@ func TestR4_B4_PrefixoAckExatoEVariantesRejeitadas(t *testing.T) {
 			resp, _ := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, runtime.RequisicaoReceptor{
 				InstanciaReceptorID: inst,
 				TentativaID:         "tent-r4",
+				CoreID:              "c-r4",
+				PaneID:              "t1",
+				TerminalPID:         41,
+				TerminalCreatedMs:   1704,
 				ChaveOperacao:       "op-1",
 				TipoOperacao:        "despacho",
 				Texto:               "instrucao",
