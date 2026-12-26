@@ -205,6 +205,9 @@ func textoContexto(w io.Writer, c central.ContextoOnda) error {
 			u.Chave, u.Status, u.Ciclo, rd, u.ProximaAcao.Acao, ag, at, resStr, relStr, prStr, pendStr, depStr); err != nil {
 			return err
 		}
+		if _, err := fmt.Fprintln(w, "    "+descricaoClassificacao(u.Classificacao.Valor)); err != nil {
+			return err
+		}
 		if len(u.BloqueadaPor.Itens) > 0 {
 			if _, err := fmt.Fprintf(w, "    bloqueio: %s\n", strings.Join(u.BloqueadaPor.Itens, "; ")); err != nil {
 				return err

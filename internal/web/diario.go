@@ -51,6 +51,7 @@ var titulosDoDiario = map[string]string{
 	"onda.criar":                  "Onda criada",
 	"onda.adicionar":              "US adicionadas à onda",
 	"onda.encerrar":               "Onda encerrada",
+	"us.classificacao":            "Classificação da US",
 	"us.status":                   "Status da US",
 	"us.espera":                   "Motivo da espera",
 	"us.revisao":                  "Rodada de revisão",
@@ -315,6 +316,10 @@ func refCurtaDaURL(raw string) string {
 func (d detalheEvento) resumir(tipo string) {
 	ev := d.ev
 	switch tipo {
+	case "us.classificacao":
+		ev.Frase = d.texto("complexidade") + " / " + d.texto("fluxo")
+		d.campo("ciclo", "ciclo")
+		d.campo("versão", "versao")
 	case "us.status":
 		// Sem "para" o status não mudou: o evento é da troca de papel, rodada ou modelo.
 		if para := d.texto("para"); para != "" {

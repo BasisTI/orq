@@ -250,6 +250,7 @@ var camposDoDiario = map[string][]string{
 	"onda.criar":                  {"titulo", "nome", "autorizacao_ate", "ordem", "modelo", "esforco", "us", "depende_de", "movidas"},
 	"onda.adicionar":              {"us", "apos", "movidas"},
 	"onda.encerrar":               {},
+	"us.classificacao":            {"ciclo", "versao", "onda_id", "complexidade", "fluxo", "origem", "escalada"},
 	"us.status":                   {"de", "para", "status", "ciclo", "papel", "rodada", "modelo", "modelo_antes", "esforco", "modelo_executor", "esforco_executor", "modelo_revisor", "esforco_revisor", "forcado", "motivo"},
 	"us.espera":                   {"motivo", "motivo_antes", "limpou", "motivo_da_limpeza"},
 	"us.revisao":                  {"ciclo", "rodada", "sha", "resultado", "modelo", "esforco", "familia", "achados", "causa_retorno", "observacao", "atualizada", "anterior"},

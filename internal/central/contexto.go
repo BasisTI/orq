@@ -247,24 +247,25 @@ type ListaTextoLimitada struct {
 
 // USContexto é a visão compacta (e extensível via --detalhe) de uma US na onda.
 type USContexto struct {
-	Chave        string             `json:"chave"`
-	ID           string             `json:"id"`
-	Posicao      int                `json:"posicao"`
-	Status       string             `json:"status"`
-	Ciclo        int                `json:"ciclo"`
-	Rodada       *int               `json:"rodada"`
-	EsperaMotivo *string            `json:"espera_motivo"`
-	DependeDe    ListaTextoLimitada `json:"depende_de"`
-	BloqueadaPor ListaTextoLimitada `json:"bloqueada_por"`
-	ProximaAcao  AcaoContexto       `json:"proxima_acao"`
-	Agente       AgenteContexto     `json:"agente"`
-	Atividade    AtividadeContexto  `json:"atividade"`
-	Reservas     ReservasUSContexto `json:"reservas"`
-	Relatorio    RelatorioContexto  `json:"relatorio"`
-	PRs          ListaMRsContexto   `json:"prs"`
-	Pendencias   PendenciasContexto `json:"pendencias"`
-	Revisoes     []RevisaoRodada    `json:"revisoes,omitempty"`
-	Spec         *SpecUS            `json:"spec,omitempty"`
+	Classificacao CampoClassificacao `json:"classificacao,omitzero"`
+	Chave         string             `json:"chave"`
+	ID            string             `json:"id"`
+	Posicao       int                `json:"posicao"`
+	Status        string             `json:"status"`
+	Ciclo         int                `json:"ciclo"`
+	Rodada        *int               `json:"rodada"`
+	EsperaMotivo  *string            `json:"espera_motivo"`
+	DependeDe     ListaTextoLimitada `json:"depende_de"`
+	BloqueadaPor  ListaTextoLimitada `json:"bloqueada_por"`
+	ProximaAcao   AcaoContexto       `json:"proxima_acao"`
+	Agente        AgenteContexto     `json:"agente"`
+	Atividade     AtividadeContexto  `json:"atividade"`
+	Reservas      ReservasUSContexto `json:"reservas"`
+	Relatorio     RelatorioContexto  `json:"relatorio"`
+	PRs           ListaMRsContexto   `json:"prs"`
+	Pendencias    PendenciasContexto `json:"pendencias"`
+	Revisoes      []RevisaoRodada    `json:"revisoes,omitempty"`
+	Spec          *SpecUS            `json:"spec,omitempty"`
 }
 
 // ContextoOnda é a resposta versionada de ConsultarContexto (escopo "onda" ou "us").
@@ -661,6 +662,19 @@ func (s *Store) ConsultarContexto(ctx context.Context, coord *Coordenador, f Fil
 			}
 		}
 
+		if incluiClassificacao(ctx) {
+			hist, err := lerClassificacoes(ctx, tx, nil, " AND o.id=? AND c.ciclo=u.ciclo", o.ID)
+			if err != nil {
+				return err
+			}
+			porUS := map[string]*Classificacao{}
+			for k, c := range hist {
+				porUS[refs.US{Projeto: k.projeto, Ref: k.ref}.Chave()] = c
+			}
+			for i := range usVisiveis {
+				usVisiveis[i].Classificacao = CampoClassificacao{true, porUS[usVisiveis[i].Chave]}
+			}
+		}
 		// Limitar lacunas.
 		if lacunas == nil {
 			lacunas = []LacunaContexto{}

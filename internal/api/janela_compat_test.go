@@ -20,17 +20,17 @@ import (
 )
 
 func TestJanelaMovelECalculoEncerramento(t *testing.T) {
-	if api.Versao != 19 || api.VersaoMinima != 17 {
-		t.Fatalf("esperava v19 com piso v17, veio v%d (min v%d)", api.Versao, api.VersaoMinima)
+	if api.Versao != 20 || api.VersaoMinima != 18 {
+		t.Fatalf("esperava v20 com piso v18, veio v%d (min v%d)", api.Versao, api.VersaoMinima)
 	}
-	if !slices.Equal(api.VersoesSuportadas(), []int{17, 18, 19}) {
+	if !slices.Equal(api.VersoesSuportadas(), []int{18, 19, 20}) {
 		t.Fatalf("VersoesSuportadas = %v", api.VersoesSuportadas())
 	}
-	if !slices.Equal(api.VersoesPublicadas(), []int{17, 18, 19}) {
+	if !slices.Equal(api.VersoesPublicadas(), []int{18, 19, 20}) {
 		t.Fatalf("VersoesPublicadas = %v", api.VersoesPublicadas())
 	}
-	// Na v19: v10..v16 saíram da janela; v17 encerra na v20; v18 encerra na v21; v19 e limites externos retornam 0.
-	casos := map[int]int{10: 0, 11: 0, 12: 0, 13: 0, 14: 0, 15: 0, 16: 0, 17: 20, 18: 21, 19: 0, 20: 0}
+	// Na v20, v18 e v19 recebem avisos de encerramento.
+	casos := map[int]int{10: 0, 11: 0, 12: 0, 13: 0, 14: 0, 15: 0, 16: 0, 17: 0, 18: 21, 19: 22, 20: 0}
 	for cli, quer := range casos {
 		if got := api.EncerraEm(cli); got != quer {
 			t.Errorf("EncerraEm(%d) = %d, queria %d", cli, got, quer)
@@ -230,9 +230,8 @@ func TestMatrizVersoesLimitesECabecalhosAviso(t *testing.T) {
 		metodo string
 		args   []any
 	}{
-		{17, "PlanejarDespacho", []any{nil, usRef, central.PedidoPlanoDespacho{Rodada: 1, Papel: "implementacao"}}},
-		{17, "IniciarDespachoExecucao", []any{nil, usRef, central.PedidoIniciarDespacho{Rodada: 1, Papel: "implementacao"}}},
-		{17, "ConsultarAcompanhamento", []any{nil, central.PedidoConsultaAcompanhamento{OndaID: onda.ID}}},
+		{18, "RegistrarClassificacao", []any{nil, usRef, central.PedidoClassificacao{}}},
+		{19, "RegistrarClassificacao", []any{nil, usRef, central.PedidoClassificacao{}}},
 		{18, "ConsultarAcompanhamento", []any{nil, central.PedidoConsultaAcompanhamento{OndaID: onda.ID}}},
 		{18, "ConfirmarCursorAcompanhamento", []any{central.PedidoConfirmacaoCursor{OndaID: onda.ID, GeracaoHistoria: "h1"}}},
 	}
@@ -242,8 +241,8 @@ func TestMatrizVersoesLimitesECabecalhosAviso(t *testing.T) {
 			t.Fatalf("v%d %s esperava 409 operacao_incompativel_versao, veio %d: %s", cb.ver, cb.metodo, resp.StatusCode, string(body))
 		}
 	}
-	// Rota dedicada POST /api/v1/acompanhamento/eventos também recusa v17 e v18 antes de qualquer efeito.
-	for _, ver := range []int{17, 18} {
+	// Rota dedicada POST /api/v1/acompanhamento/eventos também recusa v18 antes de qualquer efeito.
+	for _, ver := range []int{18} {
 		resp, body := chamarComCabecalhos(t, srvURL, api.RotaAcompanhamento, ver, tokAna.Token, "chave-matriz", "host-matriz", api.PedidoAcompanhamentoHTTP{
 			Pedido: central.PedidoConsultaAcompanhamento{OndaID: onda.ID},
 		})
@@ -251,14 +250,14 @@ func TestMatrizVersoesLimitesECabecalhosAviso(t *testing.T) {
 			t.Fatalf("v%d %s esperava 409 operacao_incompativel_versao, veio %d: %s", ver, api.RotaAcompanhamento, resp.StatusCode, string(body))
 		}
 	}
-	// Métodos existentes (ex.: ConsultarMetricas) seguem aceitos em v17 e v18, enquanto v10–v16 saem da janela.
-	for _, ver := range []int{17, 18} {
+	// Métodos existentes (ex.: ConsultarMetricas) seguem aceitos em v18 e v19, enquanto v10–v17 saem da janela.
+	for _, ver := range []int{18, 19} {
 		resp, body := chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarMetricas", ver, tokAna.Token, "chave-matriz", "host-matriz", map[string]any{"args": []any{nil, central.FiltroMetricas{OndaID: onda.ID}}})
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("v%d ConsultarMetricas deveria seguir aceito, veio %d: %s", ver, resp.StatusCode, string(body))
 		}
 	}
-	for _, ver := range []int{10, 11, 12, 13, 14, 15, 16} {
+	for _, ver := range []int{10, 11, 12, 13, 14, 15, 16, 17} {
 		resp, body := chamarComCabecalhos(t, srvURL, api.RotaRPC+"ListarCoords", ver, tokAna.Token, "chave-matriz", "host-matriz", map[string]any{"args": []any{}})
 		if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "cliente_desatualizado") {
 			t.Fatalf("v%d deveria ser recusada fora da janela (cliente_desatualizado), veio %d: %s", ver, resp.StatusCode, string(body))

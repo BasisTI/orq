@@ -11,6 +11,7 @@ import (
 
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/pgteste"
+	"github.com/BasisTI/orq/internal/refs"
 )
 
 // numFuturo é o número da migration que o orq "do futuro" tem a mais.
@@ -318,5 +319,50 @@ func TestConexaoAbertaAntesDaMigrationRespeitaOLeitorMinimo(t *testing.T) {
 	}
 	if e := output.AsError(antigo.GravarCache(ctx, FonteHerdr, "", nil, nil)); !strings.Contains(e.Recovery, "orq upgrade") {
 		t.Fatalf("recovery = %q", e.Recovery)
+	}
+}
+
+func TestClassificacaoRollbackSchema32(t *testing.T) {
+	ctx := context.Background()
+	url := pgteste.Novo(t)
+	anterior := fstest.MapFS{}
+	ms, err := listarMigrations(migrationsFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range ms {
+		if m.versao <= 32 {
+			anterior["migrations/"+m.nome] = &fstest.MapFile{Data: []byte(m.sql)}
+		}
+	}
+	abrir := func(opts Opcoes) *Store {
+		s, err := OpenCom(ctx, url, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return s
+	}
+	antigo := abrir(Opcoes{Migracoes: anterior})
+	co := coord(t, antigo, "a", "w1:p1", "orq")
+	u := us(t, "orq/170")
+	o := onda(t, antigo, co, NovaOnda{Titulo: "antes", US: []refs.US{u}})
+	atual := abrir(Opcoes{})
+	if _, err := atual.RegistrarClassificacao(ctx, nil, u, pedidoClasse(o.ID)); err != nil {
+		t.Fatal(err)
+	}
+	volta := abrir(Opcoes{Migracoes: anterior})
+	for _, st := range []string{"done", "wait"} {
+		if _, _, err := volta.AtualizarStatus(ctx, nil, u, MudancaStatus{Status: st, Forcar: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := volta.EncerrarOnda(ctx, "", o.ID); err != nil {
+		t.Fatal(err)
+	}
+	onda(t, volta, co, NovaOnda{Titulo: "depois", US: []refs.US{u}})
+	m, err := abrir(Opcoes{}).ConsultarMetricas(ctx, nil, FiltroMetricas{US: &u})
+	if err != nil || len(m.Classificacoes) != 2 || m.Classificacoes[0].Classificacao.OndaID != o.ID || m.Classificacoes[1].Classificacao != nil {
+		t.Fatalf("%+v %v", m, err)
 	}
 }

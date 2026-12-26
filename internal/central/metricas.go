@@ -195,13 +195,14 @@ type ComparacaoMetricas struct {
 
 // RelatorioMetricas é o retorno de ConsultarMetricas.
 type RelatorioMetricas struct {
-	Revisoes   []RevisaoRodada    `json:"revisoes"`
-	PorModelo  []MetricaModelo    `json:"por_modelo"`
-	PorProjeto []MetricaProjeto   `json:"por_projeto"`
-	PorClasse  []MetricaClasse    `json:"por_classe"`
-	USRodadas  []MetricaUSRodadas `json:"us_rodadas"`
-	Ciclos     []MetricaCiclo     `json:"ciclos"`
-	Resumo     ResumoMetricas     `json:"resumo"`
+	Classificacoes []ClassificacaoCiclo `json:"classificacoes,omitzero"`
+	Revisoes       []RevisaoRodada      `json:"revisoes"`
+	PorModelo      []MetricaModelo      `json:"por_modelo"`
+	PorProjeto     []MetricaProjeto     `json:"por_projeto"`
+	PorClasse      []MetricaClasse      `json:"por_classe"`
+	USRodadas      []MetricaUSRodadas   `json:"us_rodadas"`
+	Ciclos         []MetricaCiclo       `json:"ciclos"`
+	Resumo         ResumoMetricas       `json:"resumo"`
 }
 
 func parseLimitePeriodo(nome, s string, fimDoDia bool) (string, error) {
@@ -249,6 +250,7 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		USRodadas:  []MetricaUSRodadas{},
 		Ciclos:     []MetricaCiclo{},
 	}
+	var classesCiclo classificacoesMetricas
 	var telEventos []EventoTelemetria
 	var retomadas []RetomadaTentativa
 	var achados []AchadoRevisao
@@ -281,6 +283,13 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		}
 		filtroDono, argsDono := condicaoDono(ctx, "o.dono_id")
 
+		if incluiClassificacao(ctx) {
+			var err error
+			classesCiclo, err = lerClassificacoesMetricas(ctx, tx, f, alvoUS, de, ate)
+			if err != nil {
+				return err
+			}
+		}
 		// 1. Revisões (o recorte de dono segue a onda atual da US; r.onda_id é preservado para o filtro histórico).
 		var wRev []string
 		var aRev []any
@@ -771,6 +780,9 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
 		return historicoCiclo[chaveCiclo{projeto, ref, ciclo}]
 	})
 	out.Ciclos = calcularMetricasCiclos(telEventos, ciPorCiclo, out.Revisoes, retomadas, decisoesClasse, ciclosConcluidos, ciclosTruncados)
+	if incluiClassificacao(ctx) {
+		out.Classificacoes = classesCiclo.listar(out.Ciclos)
+	}
 	out.Resumo = resumirMetricas(out.Revisoes, out.Ciclos, out.PorClasse, retomadas, achados, obsCISemCicloOrigem)
 	return out, nil
 }
