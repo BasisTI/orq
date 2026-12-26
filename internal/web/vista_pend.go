@@ -103,6 +103,7 @@ func contextoPendDe(p central.Pendencia, ondas map[int64]infoOnda, tons map[stri
 // corpo (contexto, opções, formulário) é buscado em CorpoHref na primeira abertura. O mesmo item
 // serve à US e à aba Pendências (spec §2.2 e §5.3).
 type PendItem struct {
+	Versao                      int
 	Anchor, ID, Href, CorpoHref string
 	Tipo, Icone, Titulo, Idade  string
 	Estado                      string
@@ -155,7 +156,7 @@ func pendItemDe(p central.Pendencia, agora time.Time) PendItem {
 		Anchor: "pend-" + u.Projeto + "-" + strconv.Itoa(u.Ref) + "-" + strconv.Itoa(p.Numero),
 		ID:     p.ID, Href: href, CorpoHref: href + "/corpo",
 		Tipo: rotuloTipo(p.Tipo), Icone: iconesTipo[p.Tipo], Titulo: p.Texto, Idade: central.Idade(p.AbertaEm, agora),
-		Estado: p.Estado, Respondida: p.Estado == central.EstadoRespondida,
+		Versao: p.RespostaVersao, Estado: p.Estado, Respondida: p.Estado == central.EstadoRespondida,
 		SemDetalhe: !p.TemDetalhe && p.Tipo != "validacao", SemCoordenador: p.SemCoordenador,
 	}
 }

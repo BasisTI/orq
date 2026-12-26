@@ -120,7 +120,7 @@
 {{define "rail"}}<aside class="rail" aria-label="Apoio">
 {{template "fontes" .}}
 {{/* "Como ler" vem recolhida e só traz os selos da tela em que se está (.Legenda). O /vivo não a toca: aberta, continua aberta. */}}
-<details class="rail-bloco legenda-bloco">
+<details id="legenda-como-ler" class="rail-bloco legenda-bloco">
 <summary class="rail-t legenda-sum">{{template "chev"}}<h2>Como ler</h2></summary>
 <dl class="legenda">
 {{range .Legenda}}<div><dt>{{template "sel" .Selo}}</dt><dd>{{.Desc}}</dd></div>
@@ -131,6 +131,7 @@
 
 {{define "central"}}{{template "topo" .}}
 <div class="colunas"><div class="principal">
+<a id="atualizar" class="btn btn-sm" href="">Atualizar página</a>
 {{template "situacao" .Situacao}}
 <div id="aviso-lista" class="aviso-lista" role="status"></div>
 {{if .Donos}}<nav class="filtro-dono" aria-label="Filtro por usuário"><span class="filtro-rot">Usuário</span>{{range .Donos}}<a class="btn btn-sm{{if .Atual}} btn-primary{{end}}" href="{{.Href}}"{{if .Atual}} aria-current="true"{{end}}>{{.Rotulo}}</a>{{end}}</nav>{{end}}
