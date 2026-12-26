@@ -625,3 +625,10 @@ func (c *Cliente) RegistrarMetricaAcompanhamento(ctx context.Context, m central.
 func (c *Cliente) ConsultarMetricasAcompanhamento(ctx context.Context, f central.FiltroMetricasAcompanhamento) (central.ResumoMetricasAcompanhamento, error) {
 	return um[central.ResumoMetricasAcompanhamento](ctx, c, "ConsultarMetricasAcompanhamento", f)
 }
+
+func (c *Cliente) ListarOndasAcompanhamento(ctx context.Context, p central.DescobertaOndas) (central.ConjuntoOndas, error) {
+	return um[central.ConjuntoOndas](ctx, c, "ListarOndasAcompanhamento", p)
+}
+func (c *Cliente) ReconciliarEntregasOnda(ctx context.Context, p central.PedidoEntregas) (central.QuadroEntregas, error) {
+	return um[central.QuadroEntregas](ctx, c, "ReconciliarEntregasOnda", p)
+}

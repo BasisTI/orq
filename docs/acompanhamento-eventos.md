@@ -31,3 +31,21 @@ Este documento descreve os contratos de acompanhamento por eventos com cursor pe
   - um processo `orq servidor` v18 **já aberto** antes da migração mantém leituras compatíveis na Store e recusa qualquer escrita com `banco_somente_leitura`;
   - um **novo processo** `orq servidor` v18 recusa iniciar (`exit 4`, `banco_somente_leitura`), pois `internal/cli/servidor.go` exige capacidade de escrita no arranque;
   - rotas cuja autenticação escreve (`ultimo_uso`) ficam indisponíveis para escrita durante o rollback, devendo-se retornar ao binário v19 (schema 32) para retomar operações com reconciliação.
+
+## Todas as ondas do coordenador (#168, API v20)
+
+`orq onda acompanhar` sem ID continua escolhendo a onda aberta mais recente. Use um ID para acompanhar uma onda específica. Para acompanhar o conjunto, resolva o coordenador pelo pane registrado, por `ORQ_COORD` ou por `--coord`.
+
+```sh
+orq onda acompanhar --coord equipe --todas --limite-s 60
+orq onda acompanhar --coord equipe --todas --continuo --output json --limite-s 600
+orq onda acompanhar --coord equipe --todas --somente-leitura
+```
+
+A descoberta consulta a cada dois segundos as ondas visíveis do coordenador em todas as máquinas. Ela inclui encerramentos entre consultas, compara US e ciclos e distingue revogação de encerramento. Há até oito pedidos de ondas simultâneos, uma vaga por onda, com revezamento por lote. O comando aguarda mesmo se começar sem ondas. Abertura, inclusão, encerramento, reconciliação, evento e degradação de fonte contam como mudança. O limite padrão é 30 s e o máximo é 7200 s.
+
+O modo padrão emite um documento com `motivo`, `registros` e, quando houver, `pendentes`. Cada registro traz o tipo e a onda com máquina, autorização e ciclos. O lote usa o formato singular da v19. Na entrada e na recuperação o quadro reúne tentativas abertas e entregas por sequência, inclusive as confirmadas antes da interrupção. Quando a entrega também está no lote, a sequência remete ao UID desse evento. Estados incertos pedem conferência. A leitura nunca envia prompt, consome aviso, libera reserva ou executa transição.
+
+`--continuo` emite um registro por linha em JSON até o prazo. Combine com `--ate-mudanca=true` para sair na primeira mudança após consultar o conjunto. Um erro de onda é isolado e o fluxo volta a tentar com intervalo crescente. Gerentes em ondas alheias e `--somente-leitura` usam paginação local sem ofertas. `--confirmar=false` deixa a oferta inicial sem confirmação. `--exclusivo` exige `--titular` e vale por onda.
+
+Para retomar, repita o comando com o mesmo usuário e consumidor (padrão `coordenador`). O cursor é compartilhado com a consulta por ID. O avanço só ocorre depois da saída, com até dois segundos adicionais para confirmação. Em caso de `confirmacao_parcial`, stderr indica os IDs pendentes e stdout permanece um único documento. Uma queda entre emissão e confirmação pode reapresentar um UID. Se houver mais páginas, repita o comando ou use o modo contínuo. Ao reiniciar, ondas encerradas com cursor e eventos restantes também entram para concluir o dreno. A restauração do banco requer renovar a história conforme o procedimento da #149.
