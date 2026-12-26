@@ -20,16 +20,16 @@ import (
 )
 
 func TestJanelaMovelECalculoEncerramento(t *testing.T) {
-	if api.Versao != 22 || api.VersaoMinima != 18 {
-		t.Fatalf("esperava v22 com piso v18, veio v%d (min v%d)", api.Versao, api.VersaoMinima)
+	if api.Versao != 23 || central.APIClassificacao != 23 || api.VersaoMinima != 18 {
+		t.Fatalf("esperava v23 com piso v18, veio v%d (min v%d)", api.Versao, api.VersaoMinima)
 	}
-	if !slices.Equal(api.VersoesSuportadas(), []int{18, 19, 20, 21, 22}) {
+	if !slices.Equal(api.VersoesSuportadas(), []int{18, 19, 20, 21, 22, 23}) {
 		t.Fatalf("VersoesSuportadas = %v", api.VersoesSuportadas())
 	}
-	if !slices.Equal(api.VersoesPublicadas(), []int{18, 19, 20, 21, 22}) {
+	if !slices.Equal(api.VersoesPublicadas(), []int{18, 19, 20, 21, 22, 23}) {
 		t.Fatalf("VersoesPublicadas = %v", api.VersoesPublicadas())
 	}
-	casos := map[int]int{10: 0, 11: 0, 12: 0, 13: 0, 14: 0, 15: 0, 16: 0, 17: 0, 18: 23, 19: 24, 20: 25, 21: 26, 22: 0, 23: 0}
+	casos := map[int]int{10: 0, 11: 0, 12: 0, 13: 0, 14: 0, 15: 0, 16: 0, 17: 0, 18: 24, 19: 25, 20: 26, 21: 27, 22: 28, 23: 0, 24: 0}
 	for cli, quer := range casos {
 		if got := api.EncerraEm(cli); got != quer {
 			t.Errorf("EncerraEm(%d) = %d, queria %d", cli, got, quer)
@@ -229,6 +229,11 @@ func TestMatrizVersoesLimitesECabecalhosAviso(t *testing.T) {
 		metodo string
 		args   []any
 	}{
+		{18, "RegistrarClassificacao", []any{nil, usRef, central.PedidoClassificacao{}}},
+		{19, "RegistrarClassificacao", []any{nil, usRef, central.PedidoClassificacao{}}},
+		{20, "RegistrarClassificacao", []any{nil, usRef, central.PedidoClassificacao{}}},
+		{21, "RegistrarClassificacao", []any{nil, usRef, central.PedidoClassificacao{}}},
+		{22, "RegistrarClassificacao", []any{nil, usRef, central.PedidoClassificacao{}}},
 		{19, "VerificarEsperasTecnicas", []any{onda.ID}},
 		{20, "ConsultarEsperasTecnicas", []any{onda.ID, nil}},
 		{21, "RegistrarEsperaTecnica", []any{nil, nil, nil}},
@@ -262,14 +267,14 @@ func TestMatrizVersoesLimitesECabecalhosAviso(t *testing.T) {
 		t.Fatal(resp19.StatusCode)
 	}
 	// A v20 mantém a vigilância e a v21 adiciona a descoberta e a reconciliação.
-	for _, ver := range []int{20, 21, 22} {
+	for _, ver := range []int{20, 21, 22, 23} {
 		r, b := chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarVigilancia", ver, tokAna.Token, "chave-matriz", "host-matriz", map[string]any{"args": []any{onda.ID, nil}})
 		if r.StatusCode != http.StatusOK {
 			t.Fatalf("v%d ConsultarVigilancia: %d %s", ver, r.StatusCode, b)
 		}
 	}
 	// Métodos existentes seguem aceitos em toda a janela.
-	for _, ver := range []int{18, 19, 20, 21, 22} {
+	for _, ver := range []int{18, 19, 20, 21, 22, 23} {
 		resp, body := chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarMetricas", ver, tokAna.Token, "chave-matriz", "host-matriz", map[string]any{"args": []any{nil, central.FiltroMetricas{OndaID: onda.ID}}})
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("v%d ConsultarMetricas deveria seguir aceito, veio %d: %s", ver, resp.StatusCode, string(body))
@@ -784,9 +789,10 @@ func TestJanelaMovelIntroducaoRPCsR3(t *testing.T) {
 		20: {"AvaliarVigilancia", "ConsultarVigilancia", "RegistrarEntregaVencida"},
 		21: {"ListarOndasAcompanhamento", "ReconciliarEntregasOnda"},
 		22: {"RegistrarEsperaTecnica", "AtualizarEsperaTecnica", "ResolverEsperaTecnica", "ConsultarEsperasTecnicas", "VerificarEsperasTecnicas", "AtualizarStatusComEsperaTecnica", "RegistrarEscaladaComReavaliacao"},
+		23: {"RegistrarClassificacao"},
 	} {
 		for _, metodo := range metodos {
-			for v := 18; v <= 22; v++ {
+			for v := 18; v <= 23; v++ {
 				err := api.ConferirMetodoNaVersao(v, metodo)
 				if v < piso && (err == nil || err.Code != "operacao_incompativel_versao") || v >= piso && err != nil {
 					t.Errorf("v%d %s: %v", v, metodo, err)

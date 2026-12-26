@@ -6,6 +6,17 @@ Desenho e entregas: projeto `orq` no Taiga (https://agile.basis.com.br/project/o
 
 Esta versão traz o estado da Central num PostgreSQL, o servidor central (`orq servidor`), os comandos de registro, o daemon que consulta o Herdr, as forjas (GitLab e GitHub) e o Taiga e publica o resumo na sidebar do Herdr, o TUI (`orq tui`), o workspace Central (`orq central abrir`) e o plugin do Herdr.
 
+## Classificação no pré-voo
+
+Após incluir a US na onda, consulte `orq us contexto orq/170` e registre a decisão antes da implementação.
+
+```bash
+orq us classificar orq/170 --onda 468 --ciclo 1 --complexidade media --fluxo roteiro --origem coordenador --justificativa "Mudança local com regras de borda"
+orq metricas --us orq/170
+```
+
+O [contrato de pré-voo](docs/contexto-e-preflight.md) descreve escalada, versões, isolamento por dono e histórico. O diagnóstico `orq despacho preflight` continua somente leitura.
+
 ## Instalação, atualização e diagnóstico
 
 ### Instalação

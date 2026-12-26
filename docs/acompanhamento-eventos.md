@@ -1,6 +1,6 @@
 # Acompanhamento orientado a eventos da onda e das US (US #149)
 
-A janela atual é **v18–v22**, com schema 34. As três seções finais descrevem a vigilância, o acompanhamento de todas as ondas e as esperas técnicas.
+A janela atual é **v18–v23**, com schema 35. As três seções finais descrevem a vigilância, o acompanhamento de todas as ondas e as esperas técnicas.
 
 A #149 introduziu os contratos de acompanhamento por eventos com cursor persistente (`orq onda acompanhar`, `orq us acompanhar`, `orq metricas acompanhamento`), a rota dedicada `POST /api/v1/acompanhamento/eventos`, a migration aditiva `0032_acompanhamento_eventos.sql` (`leitor-minimo 17`, `escritor-minimo 32`) e a janela móvel **API v19** (`17–19`, encerrando `v16`).
 
