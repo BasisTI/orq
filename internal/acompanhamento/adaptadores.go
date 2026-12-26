@@ -44,6 +44,7 @@ type ResultadoValidacaoRelatorio struct {
 
 // PedidoValidacaoRelatorio define os critérios estritos de validação de um relatório.
 type PedidoValidacaoRelatorio struct {
+	Raiz        string
 	Projeto     string
 	Ref         int
 	Arquivo     string
@@ -104,12 +105,12 @@ func (v ValidadorScriptRelatorio) Validar(ctx context.Context, req PedidoValidac
 	if strings.HasPrefix(base, ".") || strings.HasSuffix(base, ".tmp") {
 		return ResultadoValidacaoRelatorio{Existe: false, Valido: false, Motivo: "arquivo_temporario_ignorado"}, nil
 	}
-	rawAntes, info, err := lerSeguro(req.Arquivo)
+	rawAntes, info, err := lerSeguro(req.Raiz, req.Arquivo)
 	if errors.Is(err, os.ErrNotExist) {
 		return ResultadoValidacaoRelatorio{Existe: false, Valido: false, Motivo: "ausente"}, nil
 	}
 	if err != nil {
-		return ResultadoValidacaoRelatorio{}, err
+		return ResultadoValidacaoRelatorio{Existe: true, Motivo: "leitura_recusada"}, nil
 	}
 	if !info.Mode().IsRegular() || info.Size() == 0 {
 		return ResultadoValidacaoRelatorio{Existe: false, Valido: false, Motivo: "vazio_ou_nao_regular"}, nil
@@ -181,13 +182,13 @@ func (v ValidadorScriptRelatorio) Validar(ctx context.Context, req PedidoValidac
 	}
 
 	// Confere integridade tanto do arquivo original quanto da cópia congelada após a validação.
-	rawDepois, infoDepois, err := lerSeguro(req.Arquivo)
+	rawDepois, infoDepois, err := lerSeguro(req.Raiz, req.Arquivo)
 	if err != nil {
-		return ResultadoValidacaoRelatorio{}, err
+		return ResultadoValidacaoRelatorio{Existe: true, Motivo: "leitura_recusada"}, nil
 	}
-	rawTmpDepois, _, errTmpDepois := lerSeguro(tmpPath)
+	rawTmpDepois, _, errTmpDepois := lerSeguro(filepath.Dir(tmpPath), tmpPath)
 	if errTmpDepois != nil {
-		return ResultadoValidacaoRelatorio{}, errTmpDepois
+		return ResultadoValidacaoRelatorio{Existe: true, Motivo: "leitura_recusada"}, nil
 	}
 	hDepois := sha256.Sum256(rawDepois)
 	hashDepois := hex.EncodeToString(hDepois[:])
@@ -214,9 +215,13 @@ func (v ValidadorScriptRelatorio) Validar(ctx context.Context, req PedidoValidac
 	_ = json.Unmarshal(bytes.TrimSpace(out.Bytes()), &parsed)
 	if v.Script == "" {
 		parsed.Valido = true
-		parsed.SHAEncontrado = reSHARel.FindString(string(rawAntes))
-		if req.SHAEsperado != "" {
-			parsed.SHAEncontrado = req.SHAEsperado
+		campos := reSHARel.FindAllStringSubmatch(cabecalhoRelatorio(string(rawAntes)), -1)
+		if len(campos) == 1 {
+			parsed.SHAEncontrado = campos[0][1]
+		}
+		if len(campos) > 1 {
+			parsed.Valido = false
+			parsed.Motivo = "sha_ambiguo"
 		}
 		parsed.PREncontrada = extrairPRURLRelatorio(string(rawAntes), req.PREsperada)
 	}
@@ -241,7 +246,7 @@ func (v ValidadorScriptRelatorio) Validar(ctx context.Context, req PedidoValidac
 		AchadosMenores:     parsed.AchadosMenores,
 	}
 	if res.Valido && req.Rodada > 0 {
-		if mRod := reRodadaRel.FindStringSubmatch(string(rawAntes)); len(mRod) >= 2 {
+		if mRod := reRodadaRel.FindStringSubmatch(cabecalhoRelatorio(string(rawAntes))); len(mRod) >= 2 {
 			if rodBytes, errR := strconv.Atoi(mRod[1]); errR == nil && rodBytes != req.Rodada {
 				res.Valido = false
 				res.Motivo = "rodada_divergente_na_captura_imutavel"

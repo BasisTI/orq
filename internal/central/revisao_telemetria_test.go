@@ -601,17 +601,17 @@ func TestMetricasSeguemNovoDonoAposTransferenciaDeOndaEncerrada(t *testing.T) {
 		t.Fatal(err)
 	}
 	oVerBia, err := s.VerOnda(bia, oBia.ID)
-	if err != nil || len(oVerBia.US) != 1 || len(oVerBia.US[0].Revisoes) != 1 || len(oVerBia.US[0].Telemetria) != 1 {
+	if err != nil || len(oVerBia.US) != 1 || len(oVerBia.US[0].Revisoes) != 1 || len(oVerBia.US[0].Telemetria) != 2 {
 		t.Fatalf("US na onda de Bia = %+v, %v", oVerBia.US, err)
 	}
 
 	// A revisão segue a US. Só Ana e gerente veem o marco da onda de Ana.
 	mBia, err := s.ConsultarMetricas(bia, nil, FiltroMetricas{Projeto: "alfa"})
-	if err != nil || len(mBia.Revisoes) != 1 || len(mBia.Ciclos) != 1 || mBia.Ciclos[0].Eventos != 0 {
+	if err != nil || len(mBia.Revisoes) != 1 || len(mBia.Ciclos) != 1 || mBia.Ciclos[0].Eventos != 1 {
 		t.Fatalf("métricas Bia = rev:%d ciclos:%d, %v", len(mBia.Revisoes), len(mBia.Ciclos), err)
 	}
 	mAna, err := s.ConsultarMetricas(ana, nil, FiltroMetricas{Projeto: "alfa"})
-	if err != nil || len(mAna.Revisoes) != 0 || len(mAna.Ciclos) != 1 || mAna.Ciclos[0].Eventos != 1 {
+	if err != nil || len(mAna.Revisoes) != 0 || len(mAna.Ciclos) != 1 || mAna.Ciclos[0].Eventos != 2 {
 		t.Fatalf("métricas Ana = rev:%d ciclos:%d, %v", len(mAna.Revisoes), len(mAna.Ciclos), err)
 	}
 	mGer, err := s.ConsultarMetricas(ger, nil, FiltroMetricas{OndaID: oAna.ID})

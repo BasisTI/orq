@@ -67,9 +67,152 @@ func TestMarcos171StatusPendenciaEJanela(t *testing.T) {
 		}
 		if v == 20 {
 			x := rel.Ciclos[0].TemposPorOnda[0]
-			if x.Revisao.Pares != 1 || x.Espera.Pares != 2 || len(x.Marcos) != 7 {
+			if x.Revisao.Pares != 1 || x.Espera.Pares != 1 || len(x.Marcos) != 6 {
 				t.Fatalf("marcos %+v", x)
 			}
 		}
+	}
+}
+
+func TestR2ReferenciaEOrigem171(t *testing.T) {
+	p, r := "implementacao", 1
+	base, pr := referenciaReserva(9, ""), referenciaReserva(9, "https://github.com/BasisTI/orq/pull/107")
+	evento := func(tipo, ref, ts string) EventoTelemetria {
+		return EventoTelemetria{OndaID: 1, Projeto: "orq", Ref: 171, Ciclo: 1, Papel: &p, Rodada: &r, Tipo: tipo, Chave: "auto:" + tipo, Referencia: &ref, OrigemEm: &ts, ObservadoEm: "2026-12-26T12:00:00Z"}
+	}
+	ini := evento("despacho", base, "2026-12-26T10:00:00Z")
+	ft := evento("fim_testes", base, "2026-12-26T10:04:00Z")
+	fim := evento("relatorio_disponivel", pr, "2026-12-26T10:05:00Z")
+	for _, tc := range []struct {
+		nome   string
+		origem *string
+		ref    string
+		ok     bool
+	}{
+		{"comprovada", fim.OrigemEm, base, true}, {"observada", nil, base, false}, {"outra_pr", fim.OrigemEm, referenciaReserva(9, "outra"), false}, {"outra_reserva", fim.OrigemEm, "res:99", false},
+	} {
+		t.Run(tc.nome, func(t *testing.T) {
+			a, b, c := ini, ft, fim
+			a.Referencia = &tc.ref
+			b.Referencia = &tc.ref
+			c.OrigemEm = tc.origem
+			es := []EventoTelemetria{c, b, a}
+			mc := calcularMetricaUmCiclo("orq", 171, 1, es, nil, nil, nil, true)
+			iv, n := parearEsperasTelemetria(es, nil, nil)
+			if tc.ok {
+				if !mc.CicloCompleto || mc.CicloTotalS == nil || *mc.CicloTotalS != 300 || mc.ExecucaoS == nil || *mc.ExecucaoS != 300 || mc.FimTestesAteEntregaS == nil || *mc.FimTestesAteEntregaS != 60 || mc.DespachosEmAberto != 0 || len(iv) != 1 || n != 0 {
+					t.Fatalf("ciclo %+v consumo %v/%d", mc, iv, n)
+				}
+			} else if mc.CicloCompleto || mc.ExecucaoS != nil || mc.FimTestesAteEntregaS != nil || len(iv) > 0 || n != 1 {
+				t.Fatalf("vínculo indevido %+v", mc)
+			}
+		})
+	}
+}
+
+func TestR2Espera171(t *testing.T) {
+	s := novoStore(t)
+	ctx := context.Background()
+	c := coord(t, s, "fila", "w1:p2", "orq")
+	u := refs.US{Projeto: "orq", Ref: 171}
+	o := onda(t, s, c, NovaOnda{Titulo: "fila", Ate: "mr-pronta", US: []refs.US{u}})
+	contar := func(tipo string) int {
+		t.Helper()
+		o, err := s.VerOnda(ctx, o.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, e := range o.US[0].Telemetria {
+			if e.Tipo == tipo {
+				n++
+			}
+		}
+		return n
+	}
+	if contar("elegivel") != 1 {
+		t.Error("sem fila inicial")
+	}
+	if _, err := s.AbrirPendencia(ctx, &c, u, "decisao", "aguardar", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ResolverPendencia(ctx, &c, refs.Pend{US: u, Numero: 1}, "sim"); err != nil {
+		t.Fatal(err)
+	}
+	if contar("bloqueio") != 1 || contar("resposta") != 1 || contar("retomada") != 0 {
+		t.Error("bloqueio em wait ou retomada prematura")
+	}
+	if _, _, err := s.AtualizarStatus(ctx, &c, u, MudancaStatus{Status: "rev", Papel: ponteiro("revisao"), Rodada: ponteiro(1)}); err != nil {
+		t.Fatal(err)
+	}
+	if contar("retomada") != 1 {
+		t.Error("retomada ausente")
+	}
+	if _, err := s.RegistrarRevisao(ctx, &c, u, NovaRevisao{Rodada: 1, Resultado: "devolvida", Achados: &AchadosRevisao{Serio: 1}, CausaRetorno: ponteiro("codigo")}); err != nil {
+		t.Fatal(err)
+	}
+	if contar("elegivel") != 2 {
+		t.Error("sem fila da devolução")
+	}
+}
+
+func TestR2RevisaoLegada171(t *testing.T) {
+	for _, qtd := range []int{1, 2} {
+		s := novoStore(t)
+		ctx := context.Background()
+		c := coord(t, s, "legada", "w1:p2", "orq")
+		u := refs.US{Projeto: "orq", Ref: 171}
+		o := onda(t, s, c, NovaOnda{Titulo: "legada", Ate: "mr-pronta", US: []refs.US{u}})
+		for i := range qtd {
+			if _, err := s.RegistrarTelemetria(ctx, &c, u, NovoEventoTelemetria{Tipo: "revisao_inicio", Chave: []string{"antiga", "outra"}[i], Rodada: ponteiro(1), Papel: ponteiro("revisao")}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := s.RegistrarRevisao(ctx, &c, u, NovaRevisao{Rodada: 1, Resultado: "aprovada", Achados: &AchadosRevisao{}}); err != nil {
+			t.Fatal(err)
+		}
+		ver, err := s.VerOnda(ctx, o.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fechou := false
+		for _, e := range ver.US[0].Telemetria {
+			if e.Tipo == "revisao_fim" {
+				fechou = true
+				if strVal(e.Causa) != "entrega_ausente" {
+					t.Fatalf("sem causa %+v", e)
+				}
+			}
+		}
+		if fechou != (qtd == 1) {
+			t.Fatalf("aberturas %d, fechamento %v", qtd, fechou)
+		}
+	}
+}
+
+func TestR2Consumo171(t *testing.T) {
+	s := novoStore(t)
+	ctx := context.Background()
+	c := coord(t, s, "consumo", "w1:p2", "orq")
+	u := refs.US{Projeto: "orq", Ref: 171}
+	o := onda(t, s, c, NovaOnda{Titulo: "consumo", Ate: "mr-pronta", US: []refs.US{u}})
+	for _, e := range []NovoEventoTelemetria{
+		{Tipo: "despacho", Chave: "auto:inicio", Referencia: ponteiro(referenciaReserva(12, "")), OrigemEm: ponteiro("2026-12-01T10:00:00Z")},
+		{Tipo: "relatorio_disponivel", Chave: "auto:fim", Referencia: ponteiro(referenciaReserva(12, "https://github.com/BasisTI/orq/pull/107")), OrigemEm: ponteiro("2026-12-01T10:05:00Z")},
+		{Tipo: "revisao_inicio", Chave: "auto:revisao", Referencia: ponteiro("res:13"), OrigemEm: ponteiro("2026-12-01T10:06:00Z")},
+		{Tipo: "revisao_fim", Chave: "auto:parecer", Referencia: ponteiro("res:13"), ObservadoEm: ponteiro("2026-12-01T12:06:00Z")},
+	} {
+		e.Papel = ponteiro("implementacao")
+		if strings.HasPrefix(e.Tipo, "revisao_") {
+			e.Papel = ponteiro("revisao")
+		}
+		e.Rodada = ponteiro(1)
+		if _, err := s.RegistrarTelemetria(ctx, &c, u, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rel, err := s.ConsultarConsumo(ctx, &c, FiltroConsumo{OndaID: o.ID})
+	if err != nil || rel.Resumo.TempoEsperaBrutoS == nil || *rel.Resumo.TempoEsperaBrutoS != 300 || rel.Resumo.Lacunas.ParesEsperaEmAberto != 1 {
+		t.Fatalf("consumo %+v %v", rel.Resumo, err)
 	}
 }

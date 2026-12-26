@@ -1192,7 +1192,7 @@ func montarUSContexto(
 			teveEvAnterior = true
 			continue
 		}
-		if strings.HasPrefix(ev.Chave, "auto:") {
+		if strings.HasPrefix(ev.Chave, "auto:") || strings.HasPrefix(ev.Chave, "despacho:despacho:") {
 			if strVal(ev.Causa) == "entrega_historica" || ev.Papel == nil || papelEfetivo == "" || (resAgente != nil && !mesmaReservaMarco(ev, resAgente.ID)) {
 				teveEvAnterior = true
 				continue

@@ -1,6 +1,7 @@
 package central
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ type TemposMarcos struct {
 
 type InstanteMarco struct {
 	Tipo         string  `json:"tipo"`
+	Causa        *string `json:"causa,omitempty"`
 	Papel        string  `json:"papel"`
 	Rodada       int     `json:"rodada"`
 	Referencia   string  `json:"referencia"`
@@ -82,13 +84,13 @@ func (a *acumuladorFase) par(inicio, fim *InstanteMarco) {
 
 func temposMarcos(evs []EventoTelemetria, extras map[int64]complementoMarco) []TemposMarcos {
 	porOnda := map[int64][]InstanteMarco{}
-	for _, e := range evs {
+	for _, e := range esperasSemDuplicatas(evs) {
 		r := 0
 		if e.Rodada != nil {
 			r = *e.Rodada
 		}
 		x := extras[e.ID]
-		porOnda[e.OndaID] = append(porOnda[e.OndaID], InstanteMarco{e.Tipo, strVal(e.Papel), r, strVal(e.Referencia), e.OrigemEm, e.ObservadoEm, x.mtime, x.transicao})
+		porOnda[e.OndaID] = append(porOnda[e.OndaID], InstanteMarco{e.Tipo, e.Causa, strVal(e.Papel), r, strVal(e.Referencia), e.OrigemEm, e.ObservadoEm, x.mtime, x.transicao})
 	}
 	var out []TemposMarcos
 	for onda, ms := range porOnda {
@@ -136,7 +138,7 @@ func temposMarcos(evs []EventoTelemetria, extras map[int64]complementoMarco) []T
 				if len(g[i])+len(g[f]) == 0 {
 					return
 				}
-				if k.rodada < 1 || k.papel == "" || len(g[i]) != 1 || len(g[f]) != 1 {
+				if ((k.rodada < 1 || k.papel == "") && !(i == "bloqueio" && strings.HasPrefix(k.ref, "pend:"))) || len(g[i]) != 1 || len(g[f]) != 1 {
 					a.lacunas++
 					return
 				}
@@ -185,5 +187,39 @@ func compativelMarco(a, b EventoTelemetria) bool {
 	if a.OndaID != b.OndaID || a.Papel != nil && b.Papel != nil && *a.Papel != *b.Papel || a.Rodada != nil && b.Rodada != nil && *a.Rodada != *b.Rodada {
 		return false
 	}
-	return strVal(a.Referencia) == strVal(b.Referencia)
+	ra, rb := strVal(a.Referencia), strVal(b.Referencia)
+	if ra == rb {
+		return true
+	}
+	// A PR pode nascer durante a execução. Uma abertura já qualificada
+	// jamais é reaproveitada por outra PR da mesma reserva.
+	return strings.HasPrefix(ra, "res:") && strings.Count(ra, ":") == 1 && strings.HasPrefix(rb, ra+":") && len(rb) == len(ra)+65
+}
+
+// Clientes anteriores identificam a mesma pendência pelo ID sem o prefixo
+// de onda. Preserva a série explícita sem contar uma segunda espera.
+func esperasSemDuplicatas(evs []EventoTelemetria) []EventoTelemetria {
+	type chave struct {
+		onda       int64
+		projeto    string
+		ref, ciclo int
+		id         string
+	}
+	legadas := map[chave]bool{}
+	for _, e := range evs {
+		if e.Tipo == "bloqueio" && !strings.HasPrefix(e.Chave, "auto:") && e.Referencia != nil {
+			legadas[chave{e.OndaID, e.Projeto, e.Ref, e.Ciclo, fmt.Sprintf("pend:%d:%s", e.OndaID, *e.Referencia)}] = true
+		}
+	}
+	if len(legadas) == 0 {
+		return evs
+	}
+	out := make([]EventoTelemetria, 0, len(evs))
+	for _, e := range evs {
+		if strings.HasPrefix(e.Chave, "auto:") && legadas[chave{e.OndaID, e.Projeto, e.Ref, e.Ciclo, strVal(e.Referencia)}] {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }

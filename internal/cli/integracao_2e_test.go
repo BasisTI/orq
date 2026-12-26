@@ -599,7 +599,7 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 	}
 	ok(t, env, "--coord", "coord-a", "reserva", "liberar", fmt.Sprint(resUS3.ID), "--geracao", fmt.Sprint(resUS3.Geracao), "--motivo", "fim_teste")
 
-	// 6. Consultar métricas 2E: US 1 completa entra em Ciclo (n=1, 225s), US 2 parcial fica fora (lacunas.ciclos_incompletos=1).
+	// 6. Consultar métricas 2E: US 1 completa entra em Ciclo (n=1, 315s), US 2 parcial e US 3 em fila ficam fora.
 	var compOut struct {
 		Atual      central.RelatorioMetricas  `json:"atual"`
 		Base       central.RelatorioMetricas  `json:"base"`
@@ -614,8 +614,8 @@ func TestIntegracao2EPontaAPonta(t *testing.T) {
 	if compOut.Atual.Resumo.Ciclo.Amostras != 1 || *compOut.Atual.Resumo.Ciclo.P50S != 315 {
 		t.Fatalf("apenas US 1 completa com pares fechados deveria entrar nos percentis de ciclo (n=1, 315s), veio %+v", compOut.Atual.Resumo.Ciclo)
 	}
-	if compOut.Atual.Resumo.Lacunas.CiclosIncompletos != 1 {
-		t.Fatalf("US 2 parcial deveria constar em lacunas.ciclos_incompletos=1, veio %+v", compOut.Atual.Resumo.Lacunas)
+	if compOut.Atual.Resumo.Lacunas.CiclosIncompletos != 2 {
+		t.Fatalf("US 2 parcial e US 3 em fila deveriam constar em lacunas.ciclos_incompletos=2, veio %+v", compOut.Atual.Resumo.Lacunas)
 	}
 	if compOut.Atual.Resumo.EsperaCI.P50S == nil || *compOut.Atual.Resumo.EsperaCI.P50S != 90 {
 		t.Fatalf("esperava P50 espera_ci=90s (10:03:00->10:04:30 do sha2), veio %+v", compOut.Atual.Resumo.EsperaCI)

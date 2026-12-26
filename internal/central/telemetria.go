@@ -300,7 +300,7 @@ func carregarTelemetriaUS(ctx context.Context, q querier, projeto string, ref in
 	filtro, extra := condicaoDono(ctx, "o.dono_id")
 	// Marcação automática pertence à tentativa histórica. Preserva a projeção legada da US.
 	rows, err := q.QueryContext(ctx, `SELECT `+colsTelemetria+` FROM telemetria_evento WHERE projeto = ? AND ref = ?
- AND (chave NOT LIKE 'auto:%' OR EXISTS(SELECT 1 FROM onda o WHERE o.id=telemetria_evento.onda_id`+filtro+`)) ORDER BY ciclo, id`, append([]any{projeto, ref}, extra...)...)
+ AND ((chave NOT LIKE 'auto:%' AND chave NOT LIKE 'despacho:despacho:%') OR EXISTS(SELECT 1 FROM onda o WHERE o.id=telemetria_evento.onda_id`+filtro+`)) ORDER BY ciclo, id`, append([]any{projeto, ref}, extra...)...)
 	if err != nil {
 		return nil, err
 	}

@@ -752,7 +752,8 @@ func sanitizarEvidenciaLocal(ev EvidenciaObservacaoLocal) (map[string]any, error
 		if !strings.HasPrefix(ev.PRURL, "http://") && !strings.HasPrefix(ev.PRURL, "https://") {
 			return nil, usoAcomp("pr_url deve ser URL HTTP(S) válida")
 		}
-		m["pr_url"] = textoGuardavel(ev.PRURL)
+		canon, _ := canonicalizarURLPR(ev.PRURL)
+		m["pr_url"] = textoGuardavel(canon)
 	}
 	if ev.VersaoEntrega > 0 {
 		m["versao_entrega"] = ev.VersaoEntrega
@@ -786,10 +787,11 @@ func sanitizarEvidenciaLocal(ev EvidenciaObservacaoLocal) (map[string]any, error
 		m["duracao_parado_s"] = *ev.DuracaoParadoS
 	}
 	if ev.FimTestesEm != "" {
-		if _, err := time.Parse(time.RFC3339, ev.FimTestesEm); err != nil {
+		fim, err := time.Parse(time.RFC3339, ev.FimTestesEm)
+		if err != nil {
 			return nil, usoAcomp("fim_testes_em deve estar em RFC 3339 UTC")
 		}
-		m["fim_testes_em"] = ev.FimTestesEm
+		m["fim_testes_em"] = fim.UTC().Format(time.RFC3339)
 	}
 	if ev.Fonte != "" {
 		switch ev.Fonte {
@@ -904,6 +906,10 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 	if err != nil {
 		return EventoAcompanhamento{}, false, err
 	}
+	// Validações, comparações SQL e chave de replay usam os mesmos valores persistidos.
+	obs.Evidencia.ModificadoEm, _ = evMap["modificado_em"].(string)
+	obs.Evidencia.FimTestesEm, _ = evMap["fim_testes_em"].(string)
+	obs.Evidencia.PRURL, _ = evMap["pr_url"].(string)
 	if obs.Tipo == TipoEventoRelatorioEntregue {
 		if obs.US == nil || obs.US.Projeto == "" || obs.US.Ref <= 0 || obs.Rodada < 1 {
 			return EventoAcompanhamento{}, false, usoAcomp("relatorio_entregue exige US e rodada >= 1")
@@ -1159,6 +1165,7 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 						fmt.Sprintf("despacho %d exige confirmação da PR canônica %s", obs.DespachoID, despPRURL),
 						"valide o relatório contra a PR canônica do despacho")
 				}
+				despPRURL, _ = canonicalizarURLPR(despPRURL)
 				if !strings.EqualFold(strings.TrimSpace(despPRURL), strings.TrimSpace(obs.Evidencia.PRURL)) {
 					return conflito("pr_divergente_do_despacho",
 						fmt.Sprintf("pr_url %s diverge da PR %s do despacho %d", obs.Evidencia.PRURL, despPRURL, obs.DespachoID),
@@ -1269,7 +1276,11 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 						return usoAcomp("tentativa histórica não comprovada")
 					}
 				} else {
-					if obs.Evidencia.ModificadoEm != "" && obs.Evidencia.ModificadoEm < *d.EnviadoEm {
+					instante := obs.Evidencia.ModificadoEm
+					if obs.Tipo == TipoEventoFimBackground {
+						instante = obs.Evidencia.FimTestesEm
+					}
+					if instante != "" && instante < *d.EnviadoEm {
 						return usoAcomp("arquivo anterior ao envio")
 					}
 					if d.PRURL != "" || obs.Evidencia.PRURL == "" {
@@ -1389,10 +1400,13 @@ func (s *Store) RegistrarObservacaoAcompanhamento(ctx context.Context, obs Obser
 			}
 			if historica {
 				causa := "entrega_historica"
-				n := NovoEventoTelemetria{Ciclo: &ciclo, Rodada: &obs.Rodada, Papel: &obs.Papel, Tipo: tipo, Referencia: &medicao.ref, Chave: medicao.chave(tipo), SHA: sha, Causa: &causa}
-				return s.telemetriaTx(ctx, tx, nil, a, n, &ResultadoTelemetria{})
+				return s.registrarMarcoTx(ctx, tx, a, *medicao, tipo, "", sha, &causa)
 			}
-			return s.marcoTx(ctx, tx, a, *medicao, tipo, "", sha)
+			origem := ""
+			if tipo == "fim_testes" {
+				origem = obs.Evidencia.FimTestesEm
+			}
+			return s.marcoTx(ctx, tx, a, *medicao, tipo, origem, sha)
 		}
 		return err
 	})

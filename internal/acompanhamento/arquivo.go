@@ -17,16 +17,23 @@ const limiteRelatorio = 2 << 20
 
 // Abre cada componente relativo ao descritor anterior. Um rename concorrente
 // não permite trocar o diretório já aberto por um link.
-func lerSeguro(nome string) ([]byte, os.FileInfo, error) {
+func lerSeguro(raiz, nome string) ([]byte, os.FileInfo, error) {
 	caminho, err := filepath.Abs(nome)
 	if err != nil {
 		return nil, nil, err
 	}
-	fd, err := unix.Open("/", unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_RDONLY, 0)
+	if raiz == "" {
+		raiz = "/"
+	}
+	relativa, err := filepath.Rel(raiz, caminho)
+	if err != nil || !filepath.IsLocal(relativa) {
+		return nil, nil, errors.New("arquivo fora da raiz")
+	}
+	fd, err := unix.Open(raiz, unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_RDONLY, 0)
 	if err != nil {
 		return nil, nil, err
 	}
-	partes := strings.Split(strings.TrimPrefix(caminho, "/"), "/")
+	partes := strings.Split(relativa, "/")
 	for i, parte := range partes {
 		flags := unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
 		if i < len(partes)-1 {
@@ -58,9 +65,21 @@ func lerSeguro(nome string) ([]byte, os.FileInfo, error) {
 	return b, info, nil
 }
 
-var reSHARel = regexp.MustCompile(`(?i)\b[0-9a-f]{40}\b`)
+var (
+	reSHARel = regexp.MustCompile(`(?im)^[ \t*-]*sha(?:[ \t]+(?:do[ \t]+)?head)?\**[ \t]*:[ \t]*[*` + "\x60" + `]*([a-f0-9]{40})\b`)
+	reSecao  = regexp.MustCompile(`(?m)^#{2,}[ \t]+`)
+	rePapel  = regexp.MustCompile(`(?im)^[ \t*-]*papel\**[ \t]*:[ \t*]*([^\s*]+)`)
+)
+
+func cabecalhoRelatorio(texto string) string {
+	if loc := reSecao.FindStringIndex(texto); loc != nil {
+		return texto[:loc[0]]
+	}
+	return texto
+}
 
 func identidadeRelatorio(r PedidoValidacaoRelatorio, texto string) bool {
+	texto = cabecalhoRelatorio(texto)
 	rod := reRodadaRel.FindAllStringSubmatch(texto, -1)
 	if len(rod) != 1 || rod[0][1] != strconv.Itoa(r.Rodada) || r.Ref < 1 || r.Projeto == "" {
 		return false
@@ -69,6 +88,14 @@ func identidadeRelatorio(r PedidoValidacaoRelatorio, texto string) bool {
 	if papel == "" {
 		return false
 	}
-	us := fmt.Sprintf(`(?i)\b%s(?:\s*#|/|\s+TG-)%d\b`, regexp.QuoteMeta(r.Projeto), r.Ref)
-	return regexp.MustCompile(us).MatchString(texto) && regexp.MustCompile(`(?i)\b(?:`+papel+`)\b`).MatchString(texto)
+	proj := regexp.QuoteMeta(r.Projeto)
+	us := fmt.Sprintf(`(?i)\b%s(?:\s*#|/|\s+TG-)%d\b`, proj, r.Ref)
+	separado := regexp.MustCompile(`(?im)^[ \t*-]*projeto\**[ \t]*:[ \t*]*`+proj+`\b`).MatchString(texto) && regexp.MustCompile(fmt.Sprintf(`(?i)\bTG-%d\b`, r.Ref)).MatchString(texto)
+	if !separado && !regexp.MustCompile(us).MatchString(texto) {
+		return false
+	}
+	if m := rePapel.FindStringSubmatch(texto); m != nil {
+		texto = m[1]
+	}
+	return regexp.MustCompile(`(?i)\b(?:` + papel + `)\b`).MatchString(texto)
 }

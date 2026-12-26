@@ -39,8 +39,12 @@ func TestMarcos171EstruturalSemScript(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Arquivo = filepath.Join(link, "relatorio.md")
-	if v, err := val.Validar(context.Background(), req); err == nil || v.Valido {
+	if v, err := val.Validar(context.Background(), req); err != nil || v.Valido || !v.Existe {
 		t.Fatal("seguiu link intermediário")
+	}
+	req.Raiz = link
+	if v, err := val.Validar(context.Background(), req); err != nil || !v.Valido {
+		t.Fatalf("raiz configurada: %+v %v", v, err)
 	}
 }
 
@@ -49,7 +53,7 @@ func TestMarcos171ReinicioProdutor(t *testing.T) {
 	st, coord, o, u, r, pr := prepararTentativaRevisaoR5(t)
 	dir := t.TempDir()
 	arq := filepath.Join(dir, "relatorio.md")
-	texto := relatorioRevisaoR5(pr, "Veredito: com achados", "bloqueante=0, serio=1, menor=0")
+	texto := "SHA: " + sha40A + "\n" + relatorioRevisaoR5(pr, "Veredito: com achados", "bloqueante=0, serio=1, menor=0")
 	for _, corpo := range []string{texto, texto, texto + "\nversão alterada"} {
 		if err := os.WriteFile(arq, []byte(corpo), 0600); err != nil {
 			t.Fatal(err)
@@ -65,7 +69,7 @@ func TestMarcos171ReinicioProdutor(t *testing.T) {
 		t.Fatalf("métricas %+v %v", rel, err)
 	}
 	ms := rel.Ciclos[0].TemposPorOnda[0].Marcos
-	if len(ms) != 1 || ms[0].Tipo != "revisao_fim" || ms[0].OrigemEm != nil || ms[0].ModificadoEm == nil {
+	if len(ms) != 2 || ms[0].Tipo != "elegivel" || ms[1].Tipo != "revisao_fim" || ms[1].OrigemEm != nil || ms[1].ModificadoEm == nil {
 		t.Fatalf("marcos %+v", ms)
 	}
 }
@@ -103,5 +107,58 @@ func TestMarcos171CicloPlanejamento(t *testing.T) {
 	x := rel.Ciclos[0].TemposPorOnda[0]
 	if x.Planejamento.EstimativaS == nil || x.Planejamento.Segundos != nil || len(x.Marcos) != 3 {
 		t.Fatalf("reserva %d: %+v", res.ID, x)
+	}
+}
+
+func TestR2Cabecalho171(t *testing.T) {
+	dir := t.TempDir()
+	nome := filepath.Join(dir, "relatorio.md")
+	base, head := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	texto := "# TG-171\nProjeto: orq\nPapel: implementacao\nRodada: 2\nBase: " + base + "\nSHA: " + head + "\n## Histórico\n- Rodada: 1\nSHA: " + base
+	if err := os.WriteFile(nome, []byte(texto), 0600); err != nil {
+		t.Fatal(err)
+	}
+	v, err := (acompanhamento.ValidadorScriptRelatorio{}).Validar(context.Background(), acompanhamento.PedidoValidacaoRelatorio{Projeto: "orq", Ref: 171, Papel: "implementacao", Rodada: 2, Arquivo: nome})
+	if err != nil || !v.Valido || v.SHAEncontrado != head {
+		t.Fatalf("cabeçalho %+v %v", v, err)
+	}
+}
+
+func TestR2Lote171(t *testing.T) {
+	ctx := context.Background()
+	st, c, o, u, r, pr := prepararTentativaRevisaoR5(t)
+	dir := t.TempDir()
+	arq := filepath.Join(dir, "valido.md")
+	if err := os.WriteFile(arq, []byte("SHA: "+sha40A+"\n"+relatorioRevisaoR5(pr, "Veredito: com achados", "bloqueante=0, serio=1, menor=0")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := acompanhamento.AlvoObservacaoWorker{OndaID: o.ID, US: u, Ciclo: 1, Rodada: 1, Papel: "revisao", ReservaID: r.ID, ReservaGeracao: r.Geracao, RelatorioPath: arq, SHAEsperado: sha40A, PREsperada: pr, VersaoEntrega: 1}
+	ruim := a
+	ruim.RelatorioPath = filepath.Join(dir, "link")
+	if err := os.Symlink(arq, ruim.RelatorioPath); err != nil {
+		t.Fatal(err)
+	}
+	prod := acompanhamento.Produtor{St: st, TrabalhoDir: dir, Validador: acompanhamento.ValidadorScriptRelatorio{}}
+	for _, hist := range []bool{true, false} {
+		ruim.Historica = hist
+		if _, err := prod.ObservarAlvos(ctx, o.ID, []acompanhamento.AlvoObservacaoWorker{ruim, a}); err != nil {
+			t.Fatal(err)
+		}
+		feed, err := st.ConsultarAcompanhamento(ctx, &c, central.PedidoConsultaAcompanhamento{OndaID: o.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		validas, invalidas := 0, 0
+		for _, e := range feed.Eventos {
+			switch e.Tipo {
+			case central.TipoEventoRelatorioEntregue:
+				validas++
+			case central.TipoEventoRelatorioInvalido:
+				invalidas++
+			}
+		}
+		if validas != 1 || invalidas != map[bool]int{true: 0, false: 1}[hist] {
+			t.Fatalf("histórica %v, válidas %d inválidas %d", hist, validas, invalidas)
+		}
 	}
 }

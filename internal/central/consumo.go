@@ -3128,7 +3128,7 @@ func parearEsperasTelemetria(evs []EventoTelemetria, deT, ateT *time.Time) ([]in
 		ciclo   int
 	}
 	grupos := map[chaveOndaCiclo][]EventoTelemetria{}
-	for _, e := range evs {
+	for _, e := range esperasSemDuplicatas(evs) {
 		k := chaveOndaCiclo{e.OndaID, e.Projeto, e.Ref, e.Ciclo}
 		grupos[k] = append(grupos[k], e)
 	}

@@ -31,7 +31,7 @@ func TestDiarioDeslocamentoEContar(t *testing.T) {
 	if len(p1) != 1 || len(p2) != 1 || p1[0].ID != todos[n-1].ID || p2[0].ID != todos[n-2].ID {
 		t.Errorf("páginas %v %v, todos %v", p1, p2, todos)
 	}
-	if n2, _ := s.ContarDiario(ctx, nil, FiltroDiario{OndaID: outra.ID}); n2 != 1 {
+	if n2, _ := s.ContarDiario(ctx, nil, FiltroDiario{OndaID: outra.ID}); n2 != 2 {
 		t.Errorf("contagem da outra onda = %d", n2)
 	}
 }

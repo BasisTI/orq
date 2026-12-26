@@ -94,6 +94,7 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 		}
 	}
 
+	var primeiroErro error
 	for _, alvo := range alvos {
 		k := chaveEstadoLocal(alvo)
 		st, ok := estadosMap[k]
@@ -183,6 +184,7 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 		// 2. Conferência atômica de relatório local (somente após vínculo efetivo conferido).
 		if alvo.Rodada > 0 && p.Validador != nil && strings.TrimSpace(alvo.RelatorioPath) != "" {
 			vr, err := p.Validador.Validar(ctx, PedidoValidacaoRelatorio{
+				Raiz:        p.TrabalhoDir,
 				Arquivo:     alvo.RelatorioPath,
 				Projeto:     alvo.US.Projeto,
 				Ref:         alvo.US.Ref,
@@ -193,7 +195,7 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 				PREsperada:  alvo.PREsperada,
 			})
 			if err != nil {
-				return cont, err
+				vr = ResultadoValidacaoRelatorio{Existe: true, Motivo: "leitura_recusada"}
 			}
 			if vr.Existe {
 				if vr.Valido {
@@ -286,10 +288,12 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 						EstadoLocal: &st,
 					})
 					if errReg != nil {
-						return cont, errReg
+						if primeiroErro == nil {
+							primeiroErro = errReg
+						}
 					}
 					continue
-				} else if vr.Motivo != "arquivo_temporario_ignorado" && vr.Motivo != "ausente" && vr.Motivo != "vazio_ou_nao_regular" {
+				} else if !alvo.Historica && vr.Motivo != "arquivo_temporario_ignorado" && vr.Motivo != "ausente" && vr.Motivo != "vazio_ou_nao_regular" {
 					// Relatório inválido: emite aviso mas nunca libera revisão.
 					_, _, _ = p.St.RegistrarObservacaoAcompanhamento(ctx, central.ObservacaoLocalAcompanhamento{
 						OndaID:         alvo.OndaID,
@@ -690,5 +694,5 @@ func (p *Produtor) ObservarAlvos(ctx context.Context, ondaID int64, alvos []Alvo
 			ChamadasCacheEmDia:  cont.CacheEmDia,
 		})
 	}
-	return cont, nil
+	return cont, primeiroErro
 }

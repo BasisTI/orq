@@ -450,14 +450,17 @@ func (s *Store) ConsultarMetricas(ctx context.Context, coord *Coordenador, f Fil
     WHERE t.tipo IN ('relatorio_disponivel','revisao_fim')
       AND e.onda_id=t.onda_id AND e.projeto=t.projeto AND e.ref=t.ref
       AND e.ciclo=t.ciclo AND e.rodada=t.rodada AND e.tipo='relatorio_entregue'
-      AND e.evidencia_json::jsonb->>'referencia_marco'=t.referencia
+      AND (e.evidencia_json::jsonb->>'referencia_marco'=t.referencia
+        OR (t.referencia LIKE 'res:%:%' AND e.evidencia_json::jsonb->>'referencia_marco'=split_part(t.referencia,':',1)||':'||split_part(t.referencia,':',2)
+            AND t.chave LIKE '%:'||(e.evidencia_json::jsonb->>'referencia_marco')))
+      AND (t.sha IS NULL OR e.evidencia_json::jsonb->>'sha_alvo' IS NULL OR e.evidencia_json::jsonb->>'sha_alvo'=t.sha)
       AND e.evidencia_json::jsonb->>'relatorio_papel'=t.papel
     ORDER BY e.seq LIMIT 1
  ) rel ON TRUE
  LEFT JOIN LATERAL (
     SELECT x.relatorio_disponivel_em AS mtime, x.concluida_em AS conclusao
     FROM transicao_execucao x
-    WHERE t.tipo IN ('relatorio_disponivel','revisao_fim')
+    WHERE x.estado <> 'superada' AND t.tipo IN ('relatorio_disponivel','revisao_fim')
       AND x.onda_id=t.onda_id AND x.projeto=t.projeto AND x.ref=t.ref
       AND x.ciclo=t.ciclo AND x.rodada=t.rodada AND x.origem_etapa=t.papel
       AND t.referencia=CASE WHEN x.reserva_produtora_id IS NULL THEN 'tr:'||x.id
@@ -1219,7 +1222,7 @@ func calcularMetricaUmCiclo(projeto string, ref, ciclo int, evs []EventoTelemetr
 		t time.Time
 	}
 	var lista []evTempo
-	for _, e := range evs {
+	for _, e := range esperasSemDuplicatas(evs) {
 		if t, ok := instanteEvento(e); ok {
 			lista = append(lista, evTempo{e: e, t: t})
 		}

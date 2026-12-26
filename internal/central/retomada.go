@@ -1776,6 +1776,9 @@ func (s *Store) AtualizarRetomada(ctx context.Context, coord *Coordenador, ref r
 		}
 		// B4: consome somente as versões autorizadas do lote do escopo quando o envio é comprovadamente confirmado!
 		if u.Status == StatusRetomadaEnviada {
+			if err := s.retomarPendenciasTx(ctx, tx, alvo, ex.Ciclo, agora); err != nil {
+				return err
+			}
 			var itensAut sql.NullString
 			if err := tx.QueryRowContext(ctx, `SELECT itens_autorizados_json FROM retomada_tentativa WHERE id = ?`, ex.ID).Scan(&itensAut); err != nil {
 				return err

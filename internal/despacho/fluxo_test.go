@@ -371,6 +371,44 @@ func TestLacuna436EntregaR1ParaRevisaoUnica(t *testing.T) {
 	herdr.estadoPorAg["tg-148_executor"] = stEx
 	herdr.mu.Unlock()
 
+	ds, err := st.ConsultarDespachoExecucao(ctx, &coord, central.FiltroDespachoExecucao{OndaID: onda.ID, Papel: "implementacao"})
+	if err != nil || len(ds) != 1 || ds[0].EnviadoEm == nil {
+		t.Fatalf("despacho: %+v %v", ds, err)
+	}
+	d := ds[0]
+	obs := central.ObservacaoLocalAcompanhamento{OndaID: onda.ID, US: &u, Ciclo: d.Ciclo, Rodada: d.Rodada, Papel: d.Papel, ReservaID: execRes.ReservaID, ReservaGeracao: execRes.ReservaGeracao, DespachoID: d.ID, Tipo: central.TipoEventoRelatorioEntregue, OcorridoEm: *d.EnviadoEm, Evidencia: central.EvidenciaObservacaoLocal{SomenteMetrica: true, ModificadoEm: *d.EnviadoEm, RelatorioHash: val.res.HashSHA256, SHAAlvo: sha1, PRURL: prURL, VersaoEntrega: 1}}
+	envio, err := time.Parse(time.RFC3339, *d.EnviadoEm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := envio.In(time.FixedZone("local", -3*3600)).Format(time.RFC3339)
+	anterior := envio.Format("2006-01-02T15:04:05") + "+03:00"
+	bg := obs
+	bg.Tipo = central.TipoEventoFimBackground
+	bg.Evidencia = central.EvidenciaObservacaoLocal{FimTestesEm: anterior}
+	if _, _, err := st.RegistrarObservacaoAcompanhamento(ctx, bg); err == nil {
+		t.Fatal("fim anterior ao despacho")
+	}
+	bg.Evidencia.FimTestesEm = local
+	if _, _, err := st.RegistrarObservacaoAcompanhamento(ctx, bg); err != nil {
+		t.Fatal(err)
+	}
+	obs.Evidencia.PRURL = ""
+	obs.Evidencia.ModificadoEm = anterior
+	if _, _, err := st.RegistrarObservacaoAcompanhamento(ctx, obs); err == nil {
+		t.Fatal("arquivo anterior ao despacho")
+	}
+	obs.Evidencia.ModificadoEm = local
+	if _, novo, err := st.RegistrarObservacaoAcompanhamento(ctx, obs); err != nil || !novo {
+		t.Fatalf("histórica inicial: %v %v", novo, err)
+	}
+	if _, err := st.AssinarCI(ctx, &coord, central.AssinaturaCI{MRURL: prURL, USProjeto: u.Projeto, USRef: u.Ref}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RegistrarObservacaoCI(ctx, central.ObservacaoCI{Forja: "github", Instancia: "github.com", Projeto: "BasisTI/orq", MRIID: 88, MRURL: prURL, SHA: sha1, PipelineID: 9, PipelineStatus: "success", EstadoAceite: central.EstadoAceiteAceita}); err != nil {
+		t.Fatal(err)
+	}
+
 	// 2. Transição R1 entrega -> revisão independente.
 	trOpts := despacho.OpcoesTransicao{
 		US: u, OndaID: onda.ID, OndaNome: "eficiencia-148", Rodada: 1, OrigemEtapa: "implementacao",
@@ -402,15 +440,10 @@ func TestLacuna436EntregaR1ParaRevisaoUnica(t *testing.T) {
 
 	// A leitura após a liberação é só histórica. Nem o replay da entrega
 	// nem o da transição podem gerar uma segunda decisão ou linha de tempo.
-	ds, err := st.ConsultarDespachoExecucao(ctx, &coord, central.FiltroDespachoExecucao{OndaID: onda.ID, Papel: "implementacao"})
-	if err != nil || len(ds) != 1 || ds[0].EnviadoEm == nil {
-		t.Fatalf("despacho: %+v %v", ds, err)
-	}
-	d := ds[0]
-	obs := central.ObservacaoLocalAcompanhamento{OndaID: onda.ID, US: &u, Ciclo: d.Ciclo, Rodada: d.Rodada, Papel: d.Papel, ReservaID: execRes.ReservaID, ReservaGeracao: execRes.ReservaGeracao, DespachoID: d.ID, Tipo: central.TipoEventoRelatorioEntregue, OcorridoEm: *d.EnviadoEm, Evidencia: central.EvidenciaObservacaoLocal{SomenteMetrica: true, ModificadoEm: *d.EnviadoEm, RelatorioHash: val.res.HashSHA256, SHAAlvo: sha1, PRURL: prURL, VersaoEntrega: 1}}
+	obs.Evidencia.PRURL = prURL + "/files?view=1"
 	for i := range 2 {
 		ev, novo, err := st.RegistrarObservacaoAcompanhamento(ctx, obs)
-		if err != nil || novo != (i == 0) || ev.AcaoPossivel != "" {
+		if err != nil || novo || ev.AcaoPossivel != "" {
 			t.Fatalf("entrega histórica %d: %+v %v", i, ev, err)
 		}
 	}
@@ -419,6 +452,26 @@ func TestLacuna436EntregaR1ParaRevisaoUnica(t *testing.T) {
 		t.Fatalf("métricas: %+v %v", rel, err)
 	}
 	tempos := rel.Ciclos[0].TemposPorOnda[0]
+	entregas, fins, filas := 0, 0, 0
+	for _, m := range tempos.Marcos {
+		switch m.Tipo {
+		case "elegivel":
+			filas++
+		case "relatorio_disponivel":
+			entregas++
+			if m.Causa != nil || m.ModificadoEm == nil || *m.ModificadoEm != *d.EnviadoEm || strings.Count(m.Referencia, ":") != 2 {
+				t.Fatalf("promoção %+v", m)
+			}
+		case "fim_testes":
+			fins++
+			if m.OrigemEm == nil || *m.OrigemEm != *d.EnviadoEm {
+				t.Fatalf("fim %+v", m)
+			}
+		}
+	}
+	if entregas != 1 || fins != 1 || filas != 2 {
+		t.Fatalf("marcos %+v", tempos.Marcos)
+	}
 	if tempos.Execucao.EstimativaS == nil || tempos.Execucao.Segundos != nil || tempos.EntregaAteTransicao.Pares != 1 {
 		t.Fatalf("tempos: %+v", tempos)
 	}
@@ -437,6 +490,20 @@ func TestLacuna436EntregaR1ParaRevisaoUnica(t *testing.T) {
 	}
 	if prompts := herdr.prompts.Load(); prompts != 2 {
 		t.Fatalf("replay duplicou prompt! total=%d", prompts)
+	}
+	trs, err := st.ConsultarTransicaoExecucao(ctx, &coord, central.FiltroTransicaoExecucao{OndaID: onda.ID})
+	if err != nil || len(trs) != 1 {
+		t.Fatalf("transições %d %v", len(trs), err)
+	}
+	if _, err := st.AtualizarTransicao(ctx, &coord, u, central.AtualizacaoTransicao{ID: trs[0].ID, TitularExecucao: trs[0].TitularExecucao, Estado: central.TransicaoSuperada}); err != nil {
+		t.Fatal(err)
+	}
+	depois, err := st.ConsultarMetricas(ctx, &coord, central.FiltroMetricas{OndaID: onda.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if x := depois.Ciclos[0].TemposPorOnda[0]; x.EntregaAteTransicao.Pares != 0 || x.Execucao.EstimativaS == nil {
+		t.Fatalf("transição superada ou perda da estimativa original: %+v", x)
 	}
 }
 

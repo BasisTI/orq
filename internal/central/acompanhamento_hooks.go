@@ -295,6 +295,10 @@ func (s *Store) emitirDependenciasSatisfeitasTx(ctx context.Context, tx *tx, ond
 			continue
 		}
 		cicloUS := cicloDaUSTx(ctx, tx, u.Projeto, u.Ref)
+		alvo := usAlvo{US: refs.US{Projeto: u.Projeto, Ref: u.Ref}, ondaID: ondaID}
+		if err := s.liberarFilaTx(ctx, tx, alvo, cicloUS, 0, "", s.agora()); err != nil {
+			return err
+		}
 		// Chave estável por (onda, US, ciclo) impede reemissão duplicada no mesmo ciclo.
 		chave := fmt.Sprintf("central:dep:%d:%s/%d:c%d", ondaID, u.Projeto, u.Ref, cicloUS)
 		_, _, err := s.emitirEventoAcompanhamentoTx(ctx, tx, novoEventoAcomp{
