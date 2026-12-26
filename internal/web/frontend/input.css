@@ -781,3 +781,33 @@ details[open] > summary .chev { rotate: 90deg; }
 @media (max-width: 759px), (pointer: coarse) {
   .btn-sm, .input-sm, .pend-onda, .spec-abas a, .spec-mr, .voltar a, .situacao-lista a, .onda-meta a, .mr-link, .pend-id, .d-bruto > summary, .d-link { min-height: 2.75rem; }
 }
+
+.filtros-ondas, .lista-ondas a, .tempos-us {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .75rem;
+  margin-block: 1rem;
+}
+.filtros-ondas { align-items: end; }
+.filtros-ondas label { display: grid; gap: .25rem; max-width: 100%; }
+.filtros-ondas input { min-width: 0; max-width: 100%; }
+.lista-ondas a {
+  align-items: center;
+  justify-content: space-between;
+  background: var(--color-base-100);
+  border: 1px solid var(--color-base-300);
+  border-radius: .5rem;
+  padding: 1rem;
+  margin-block: .5rem;
+  overflow-wrap: anywhere;
+}
+.lista-ondas a:hover { border-color: var(--color-primary); }
+.lista-ondas .projs { display: flex; flex-wrap: wrap; margin-top: .25rem; }
+.tempos-us > div { flex: 1 1 8rem; }
+.tempos-us dt { font-weight: bold; }
+.tempos-us dd { font-variant-numeric: tabular-nums; }
+@media (max-width: 36rem) {
+  .filtros-ondas { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .filtros-ondas label:first-child { grid-column: 1 / -1; }
+  .filtros-ondas input { width: 100%; }
+}

@@ -56,6 +56,7 @@ type usVista struct {
 }
 
 type ondaVista struct {
+	origem               central.Onda
 	ID                   int64
 	Href, Titulo, Ate    string
 	Ordem, Dono, donoID  string
@@ -103,7 +104,7 @@ func (s *Servidor) vistaCoords(snap central.Snapshot, panes map[int64]central.Pa
 			if p, ok := panes[o.ID]; ok {
 				proj = &p
 			}
-			ov := ondaVista{Dono: nomeDono(o.Dono), donoID: nomeDonoID(o.Dono), Maquina: maqDaOnda(o), PaneCoord: paneCoordDe(o, proj), ID: o.ID, Href: "/onda/" + strconv.FormatInt(o.ID, 10), Titulo: o.Titulo, Ate: rotuloAte[o.AutorizacaoAte], Ordem: o.Ordem, Encerrada: o.EncerradaEm != nil}
+			ov := ondaVista{origem: o, Dono: nomeDono(o.Dono), donoID: nomeDonoID(o.Dono), Maquina: maqDaOnda(o), PaneCoord: paneCoordDe(o, proj), ID: o.ID, Href: "/onda/" + strconv.FormatInt(o.ID, 10), Titulo: o.Titulo, Ate: rotuloAte[o.AutorizacaoAte], Ordem: o.Ordem, Encerrada: o.EncerradaEm != nil}
 			if ov.Ate == "" {
 				ov.Ate = o.AutorizacaoAte
 			}
@@ -194,6 +195,25 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 		s.erro(w, r, http.StatusNotFound, "Página não encontrada", "Não há onda com esse número.", "/")
 		return
 	}
+	hist, err := s.fonte().HistoricoDaOnda(ctx, id)
+	if err != nil {
+		s.falha(w, r, err, "/")
+		return
+	}
+	acompanhamentoUS := acompanhamento(alvo.origem, hist, tonsDe(sw.Snapshot), s.agora())
+	alvo.Feitas = acompanhamentoUS.Feitas
+	voltar := ""
+	params := r.URL.Query()
+	filtro := filtroHistorico(params)
+	q := queryHistorico(central.FiltroHistorico{})
+	if params.Get("origem") == "ondas" && validarHistorico(filtro) == "" {
+		q = queryHistorico(filtro)
+		voltar = "/ondas"
+		if len(q) > 0 {
+			voltar += "?" + q.Encode()
+		}
+		q.Set("origem", "ondas")
+	}
 	pagina, _ := strconv.Atoi(r.FormValue("pagina"))
 	pagina = max(pagina, 1)
 	f := central.FiltroDiario{OndaID: id}
@@ -224,18 +244,22 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 	base0 := "/onda/" + strconv.FormatInt(id, 10)
 	d := struct {
 		base
-		Onda              ondaVista
-		Coordenador       string
-		Eventos           []eventoVista
-		Total             int
-		Pagina, Paginas   int
-		Anterior, Proxima string
-	}{s.comAbas(r, base{Titulo: "Onda " + strconv.FormatInt(id, 10), Usuario: usuarioDe(r), Recarregar: true, Larga: true}, ""), *alvo, coord, evs, total, pagina, paginas, "", ""}
+		Onda                      ondaVista
+		Coordenador               string
+		Eventos                   []eventoVista
+		Total                     int
+		Pagina, Paginas           int
+		Anterior, Proxima, Voltar string
+		US                        []USVista
+		Historico                 central.HistoricoUS
+	}{s.comAbas(r, base{Titulo: "Onda " + strconv.FormatInt(id, 10), Usuario: usuarioDe(r), Recarregar: true, Larga: true}, ""), *alvo, coord, evs, total, pagina, paginas, "", "", voltar, acompanhamentoUS.US, hist}
 	if pagina > 1 {
-		d.Anterior = base0 + "?pagina=" + strconv.Itoa(pagina-1)
+		q.Set("pagina", strconv.Itoa(pagina-1))
+		d.Anterior = base0 + "?" + q.Encode()
 	}
 	if pagina < paginas {
-		d.Proxima = base0 + "?pagina=" + strconv.Itoa(pagina+1)
+		q.Set("pagina", strconv.Itoa(pagina+1))
+		d.Proxima = base0 + "?" + q.Encode()
 	}
 	s.pagina(w, http.StatusOK, "onda", d)
 }

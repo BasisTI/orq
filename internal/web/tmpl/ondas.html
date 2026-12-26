@@ -1,0 +1,27 @@
+{{define "ondas"}}{{template "topo" .}}
+<p class="voltar"><a href="/">← Central</a></p>
+<h1 class="t-pagina">Histórico de ondas</h1>
+<p class="ordem-nota">Da mais recente para a mais antiga. Datas de criação no horário de São Paulo, incluindo os dois dias.</p>
+<form class="filtros-ondas" action="/ondas" method="get">
+<label>Projeto<input class="input" name="projeto" list="projetos" value="{{.Filtro.Projeto}}" placeholder="Todos"></label>
+<datalist id="projetos">{{range .Projetos}}<option value="{{.}}"></option>{{end}}</datalist>
+<label>Início<input class="input" type="date" name="inicio" value="{{.Filtro.Inicio}}"></label>
+<label>Fim<input class="input" type="date" name="fim" value="{{.Filtro.Fim}}"></label>
+<button class="btn btn-primary">Filtrar</button><a class="btn" href="/ondas">Limpar</a>
+</form>
+{{if .Erro}}<p role="alert">{{.Erro}}</p>{{else}}
+{{if .DatasInvalidas}}<p class="nota">Há ondas sem data válida. Elas ficam fora do filtro por período.</p>{{end}}
+{{if .Ondas}}<ol class="lista-ondas">
+{{range .Ondas}}<li><a href="{{$.Detalhe .ID}}">
+<span><b>#{{.ID}} · {{if .Titulo}}{{.Titulo}}{{else}}Onda {{.ID}}{{end}}</b>
+<span class="projs">{{range .Projetos}}<span class="selo selo-neutro">{{.}}</span>{{end}}</span>
+{{if .Parcial}}<small>Composição parcial ou ordem incerta</small>{{end}}</span>
+<span>{{.Criada}} <span class="selo {{if .Encerrada}}selo-resolvida{{else}}selo-respondida{{end}}">{{if .Encerrada}}encerrada{{else}}aberta{{end}}</span></span>
+</a></li>{{end}}</ol>
+<nav class="pager" aria-label="Páginas das ondas">
+{{if .Anterior}}<a class="btn" href="{{.Anterior}}">mais recentes</a>{{else}}<span></span>{{end}}
+<span>página {{.Pagina}} de {{.Paginas}}</span>
+{{if .Proxima}}<a class="btn" href="{{.Proxima}}">mais antigas</a>{{else}}<span></span>{{end}}
+</nav>
+{{else}}<p class="vazio-linha vazio-caixa">Nenhuma onda encontrada.</p>{{end}}
+{{end}}{{template "rodape" .}}{{end}}
