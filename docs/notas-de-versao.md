@@ -27,7 +27,14 @@ O `orq` separa três versões independentes:
 | **v14** (schema 28) | `v10–v14` | `v10` (`43dabb8d`), `v13` (`3247ab2c`), `v14` | `v15` encerra `v10` (e `v11`/`v12`); `v16` encerra `v13` | `v9` (`afd775c7`, `cliente_desatualizado`) e `v15` (`servidor_desatualizado`) |
 | **v15** (schema 29) | `v13–v15` | `v13`, `v14`, `v15` (`3e3c44b6`) | `v16` encerra `v13`; `v17` encerra `v14` | `v10` (`cliente_desatualizado`) e `v16` (`servidor_desatualizado`) |
 | **v16** (schema 30, #158) | `v14–v16` | `v14`, `v15` (`3e3c44b6`), `v16` (`b7c27147`) | `v17` encerra `v14`; `v18` encerra `v15` | `v13` (`cliente_desatualizado`) e `v17` (`servidor_desatualizado`) |
-| **v17** (atual, schema 30, #147) | `v15–v17` | `v15` (`3e3c44b6`), `v16` (`b7c27147`), `v17` | `v18` encerra `v15`; `v19` encerra `v16` | `v14` (`cliente_desatualizado`) e `v18` (`servidor_desatualizado`) |
+| **v17** (schema 30, #147) | `v15–v17` | `v15` (`3e3c44b6`), `v16` (`b7c27147`), `v17` | `v18` encerra `v15`; `v19` encerra `v16` | `v14` (`cliente_desatualizado`) e `v18` (`servidor_desatualizado`) |
+| **v18** (schema 31) | `v16–v18` | v16, v17, v18 | v19 encerra v16 e v20 encerra v17 | v15 e v19 |
+| **v19** (schema 32) | `v17–v19` | v17, v18, v19 | v20 encerra v17 e v21 encerra v18 | v16 e v20 |
+| **v20** (schema 33, #169) | `v18–v20` | v18, v19, v20 | v21 encerra v18 e v22 encerra v19 | v17 e v21 |
+
+A #169 exige leitor 17 e escritor 33. Atualize o servidor antes do daemon e da CLI. Um servidor anterior não pode retomar escritas sobre o banco migrado. Os RPCs de espera técnica exigem v20. O RPC anterior de escalada preserva análise e troca de executor e recusa modo impedido com `operacao_incompativel_versao` para evitar criar uma espera sem condição ou prazo. As cinco causas existentes de transição impedida continuam disponíveis.
+
+Antes de integrar PRs paralelas que usem os mesmos números, conferir a ordem na main, renumerar somente migrations inéditas, recompor a restrição dos tipos de evento e rever pisos, verificações de schema, janela publicada, versão de introdução de cada método e binários históricos do CI.
 
 > **Nota sobre builds históricos vs artefatos distribuídos:** os commits de `main` acima (`afd775c7bb87f2b369dfe1b94b13a3a1a3b91b49` = v9, `43dabb8d20a2028d8c0e58cc533fd87fe93805ad` = v10, `3247ab2c7f7aee37725d16d7cb26cc05287854cb` = v13) identificam os builds históricos validados no CI (`compat-api`). A publicação de imagens de produção (`ghcr.io/basisti/orq:production-AAAA.MM.DD.N`) depende da conclusão verde do CI sobre o `HEAD` de `main`.
 

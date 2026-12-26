@@ -247,24 +247,25 @@ type ListaTextoLimitada struct {
 
 // USContexto é a visão compacta (e extensível via --detalhe) de uma US na onda.
 type USContexto struct {
-	Chave        string             `json:"chave"`
-	ID           string             `json:"id"`
-	Posicao      int                `json:"posicao"`
-	Status       string             `json:"status"`
-	Ciclo        int                `json:"ciclo"`
-	Rodada       *int               `json:"rodada"`
-	EsperaMotivo *string            `json:"espera_motivo"`
-	DependeDe    ListaTextoLimitada `json:"depende_de"`
-	BloqueadaPor ListaTextoLimitada `json:"bloqueada_por"`
-	ProximaAcao  AcaoContexto       `json:"proxima_acao"`
-	Agente       AgenteContexto     `json:"agente"`
-	Atividade    AtividadeContexto  `json:"atividade"`
-	Reservas     ReservasUSContexto `json:"reservas"`
-	Relatorio    RelatorioContexto  `json:"relatorio"`
-	PRs          ListaMRsContexto   `json:"prs"`
-	Pendencias   PendenciasContexto `json:"pendencias"`
-	Revisoes     []RevisaoRodada    `json:"revisoes,omitempty"`
-	Spec         *SpecUS            `json:"spec,omitempty"`
+	EsperasTecnicas []EsperaTecnica    `json:"esperas_tecnicas,omitempty"`
+	Chave           string             `json:"chave"`
+	ID              string             `json:"id"`
+	Posicao         int                `json:"posicao"`
+	Status          string             `json:"status"`
+	Ciclo           int                `json:"ciclo"`
+	Rodada          *int               `json:"rodada"`
+	EsperaMotivo    *string            `json:"espera_motivo"`
+	DependeDe       ListaTextoLimitada `json:"depende_de"`
+	BloqueadaPor    ListaTextoLimitada `json:"bloqueada_por"`
+	ProximaAcao     AcaoContexto       `json:"proxima_acao"`
+	Agente          AgenteContexto     `json:"agente"`
+	Atividade       AtividadeContexto  `json:"atividade"`
+	Reservas        ReservasUSContexto `json:"reservas"`
+	Relatorio       RelatorioContexto  `json:"relatorio"`
+	PRs             ListaMRsContexto   `json:"prs"`
+	Pendencias      PendenciasContexto `json:"pendencias"`
+	Revisoes        []RevisaoRodada    `json:"revisoes,omitempty"`
+	Spec            *SpecUS            `json:"spec,omitempty"`
 }
 
 // ContextoOnda é a resposta versionada de ConsultarContexto (escopo "onda" ou "us").
@@ -629,11 +630,22 @@ func (s *Store) ConsultarContexto(ctx context.Context, coord *Coordenador, f Fil
 		}
 
 		// Montar todas as US na ordem da onda antes de recortar.
+		esperas, err := s.esperasTx(ctx, tx, o.ID, "AND encerrada_em IS NULL ORDER BY id")
+		if err != nil {
+			return err
+		}
+		porUS := map[string][]EsperaTecnica{}
+		for _, e := range esperas {
+			k := refs.US{Projeto: e.Projeto, Ref: e.Ref}.Chave()
+			porUS[k] = append(porUS[k], e)
+		}
 		todasUS := make([]USContexto, 0, len(o.US))
 		for _, u := range o.US {
 			uc := montarUSContexto(u, o, op, agora, perms, sessaoHerdr, herdrFonte, maquinaOnline,
 				reservasPorUS[u.Chave], despachosPorUS[u.Chave], ciPorMR, sinaisPorObs,
 				elegivelSet[u.Chave], bloqueioPorUS[u.ID], usEmAndamento, encerramento, ordemDiario, &lacunas)
+			uc.EsperasTecnicas = porUS[u.Chave]
+
 			todasUS = append(todasUS, uc)
 		}
 
@@ -1529,6 +1541,10 @@ func derivarProximaAcaoUS(
 			Acao:   "responder_pendencia",
 			Motivo: fmt.Sprintf("%d pendência(s) aberta(s) aguardando resposta humana", pAbertas),
 		}
+	}
+	if u.vetoTecnico {
+		ch := u.Chave
+		return restringir(AcaoContexto{Acao: "reavaliar_impedimento", US: &ch, Motivo: "espera técnica ou veto da classe"}, true)
 	}
 	if resAgente != nil && resAgente.ExpiradaRetida {
 		return restringir(AcaoContexto{

@@ -251,6 +251,7 @@ var camposDoDiario = map[string][]string{
 	"onda.adicionar":              {"us", "apos", "movidas"},
 	"onda.encerrar":               {},
 	"us.status":                   {"de", "para", "status", "ciclo", "papel", "rodada", "modelo", "modelo_antes", "esforco", "modelo_executor", "esforco_executor", "modelo_revisor", "esforco_revisor", "forcado", "motivo"},
+	"us.espera_tecnica":           {"espera_id", "origem", "origem_id", "ciclo", "revisao", "geracao", "acao", "autor", "responsavel_antes", "responsavel", "motivo", "proxima_acao", "condicao", "reavaliar_em", "evidencia"},
 	"us.espera":                   {"motivo", "motivo_antes", "limpou", "motivo_da_limpeza"},
 	"us.revisao":                  {"ciclo", "rodada", "sha", "resultado", "modelo", "esforco", "familia", "achados", "causa_retorno", "observacao", "atualizada", "anterior"},
 	"us.telemetria":               {"ciclo", "rodada", "tipo", "chave", "origem_em", "observado_em", "papel", "modelo", "esforco", "familia", "sha", "referencia", "causa", "observacao"},

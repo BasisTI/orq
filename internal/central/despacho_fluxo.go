@@ -666,6 +666,9 @@ func (s *Store) PlanejarDespacho(ctx context.Context, coord *Coordenador, ref re
 		if err != nil {
 			return err
 		}
+		if err := validarSemEspera(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
+			return err
+		}
 		var ondaAut, ordem string
 		var encerradaEm sql.NullString
 		var maqOnda sql.NullInt64
@@ -842,6 +845,9 @@ func (s *Store) IniciarDespachoExecucao(ctx context.Context, coord *Coordenador,
 	err := s.escrever(ctx, func(tx *tx) error {
 		alvo, err := operarUS(ctx, tx, ref, coord)
 		if err != nil {
+			return err
+		}
+		if err := validarSemEspera(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
 			return err
 		}
 		maqID, err := validarMaquinaDaOnda(ctx, tx, alvo.ondaID)
@@ -1757,6 +1763,9 @@ func (s *Store) ReivindicarEnvioDespacho(ctx context.Context, coord *Coordenador
 	err := s.escrever(ctx, func(tx *tx) error {
 		alvo, err := operarUS(ctx, tx, ref, coord)
 		if err != nil {
+			return err
+		}
+		if err := validarSemEspera(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
 			return err
 		}
 		if _, err := validarMaquinaDaOnda(ctx, tx, alvo.ondaID); err != nil {
@@ -2715,6 +2724,15 @@ func (s *Store) AtualizarTransicao(ctx context.Context, coord *Coordenador, ref 
 		}
 		agora := s.agora()
 		var concEm any
+		if novoEstado == TransicaoImpedida {
+			if tr.Estado == TransicaoImpedida && tr.TitularExecucao == a.TitularExecucao && tr.OndaID == alvo.ondaID && iguais(tr.Motivo, a.Motivo) {
+				out = tr
+				return nil
+			}
+			if err := s.esperaTransicaoTx(ctx, tx, alvo, tr, a); err != nil {
+				return err
+			}
+		}
 		if novoEstado == TransicaoConcluida || novoEstado == TransicaoAguardandoMergeHumano {
 			concEm = agora
 		}

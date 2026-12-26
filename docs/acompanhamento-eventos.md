@@ -31,3 +31,23 @@ Este documento descreve os contratos de acompanhamento por eventos com cursor pe
   - um processo `orq servidor` v18 **já aberto** antes da migração mantém leituras compatíveis na Store e recusa qualquer escrita com `banco_somente_leitura`;
   - um **novo processo** `orq servidor` v18 recusa iniciar (`exit 4`, `banco_somente_leitura`), pois `internal/cli/servidor.go` exige capacidade de escrita no arranque;
   - rotas cuja autenticação escreve (`ultimo_uso`) ficam indisponíveis para escrita durante o rollback, devendo-se retornar ao binário v19 (schema 32) para retomar operações com reconciliação.
+
+## Esperas técnicas
+
+A #169 acrescenta a condução do impedimento ao acompanhamento da #149. As referências anteriores à v19 descrevem a implantação original. A janela da #169 está nas [notas de versão](notas-de-versao.md).
+
+Uma espera técnica pode ser registrada com a US em execução. Para também mudar o status use `us status orq/149 wait --tecnica --motivo "ambiente indisponível"` e os dados de condução. O status de fila, o texto livre de `us espera`, o CI em curso e a espera por capacidade continuam independentes. Anotações livres aparecem com natureza não informada. Limpar a anotação comum preserva a técnica.
+
+```sh
+orq us espera orq/149 "ambiente indisponível" --tecnica --responsavel Ana --proxima-acao "repetir o teste" --condicao "ambiente liberado" --chave incidente-1
+orq us impedimento listar --onda 468
+orq us impedimento atualizar orq/149 --id 7 --revisao 1 --motivo "ambiente indisponível" --responsavel Bia --proxima-acao "repetir o teste" --condicao "ambiente liberado" --chave troca-1
+orq us impedimento verificar --onda 468
+orq us impedimento resolver orq/149 --id 7 --revisao 2 --evidencia "teste passou no ambiente restaurado" --chave resolucao-1
+```
+
+Use o ID e a revisão exibidos na consulta. A atualização substitui todos os dados de condução. Para repetir uma chamada após perda de resposta, use a mesma chave e os mesmos campos. Se omitida, a CLI gera outra chave por execução. Reprogramar exige justificativa em `--evidencia`. Um prazo novo deve ser futuro, por exemplo `--reavaliar-em 2030-01-01T14:00:00-03:00`. Pode acompanhar ou substituir a condição. A condição textual depende de conferência pelo responsável. O prazo vence inclusive no instante indicado.
+
+O daemon por onda, o acompanhamento fora do modo de leitura pura e a verificação manual registram alertas de legado incompleto ou prazo vencido no diário e no fluxo de eventos. Cada lote processa até 100 esperas. Sem esses produtores, a consulta ainda calcula o vencimento. Trocar responsável mantém o alerta. Regularização, reprogramação e resolução tornam a ocorrência antiga obsoleta. O cursor permite reentregar o mesmo evento até a confirmação.
+
+O coordenador da onda assume falhas automáticas de aprovação, falta de substituto autorizado ou de revisor independente e persistência após intervenção. A transição pós-escalada reaproveita as esperas das classes da PR. Use `us classe-escalar --modo impedido` com condição ou prazo para atribuição explícita. Atraso não abre pergunta humana. Resolver com evidência libera apenas o impedimento indicado. Uma classe ainda impedida ou aguardando análise mantém o veto da #158. Só depois da saída autorizada retome pelo fluxo normal, com as validações de reserva, SHA e revisão. O encerramento manual da onda arquiva as esperas vigentes.

@@ -34,6 +34,9 @@ func (p *Produtor) Ciclo(ctx context.Context) error {
 			if o.EncerradaEm != nil {
 				continue
 			}
+			if _, err := p.St.VerificarEsperasTecnicas(ctx, o.ID); err != nil && primeiroErro == nil {
+				primeiroErro = err
+			}
 			alvos, err := p.descobrirAlvosOnda(ctx, o)
 			if err != nil {
 				if primeiroErro == nil {

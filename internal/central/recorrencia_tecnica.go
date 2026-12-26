@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
@@ -634,6 +635,21 @@ func (s *Store) RegistrarRedesenhoTecnico(ctx context.Context, coord *Coordenado
 // RegistrarEscaladaTecnica registra análise técnica independente (com resultado), troca autorizada
 // de executor (preservando famílias distintas) ou impedimento terminal após persistência.
 func (s *Store) RegistrarEscaladaTecnica(ctx context.Context, coord *Coordenador, ref refs.US, p EscaladaTecnica) ([]RevisaoClasseDecisao, error) {
+	if p.Modo == EstagioImpedido {
+		return nil, conflito("operacao_incompativel_versao", "impedimento exige condição ou prazo", "atualize o orq")
+	}
+	return s.RegistrarEscaladaComReavaliacao(ctx, coord, ref, p, "", nil)
+}
+
+func (s *Store) RegistrarEscaladaComReavaliacao(ctx context.Context, coord *Coordenador, ref refs.US, p EscaladaTecnica, condicao string, prazo *time.Time) ([]RevisaoClasseDecisao, error) {
+	conducao := ConducaoTecnica{Motivo: p.Impedimento, Responsavel: p.Responsavel, ProximaAcao: p.ProximaAcao, Condicao: condicao, ReavaliarEm: prazo}
+	if p.Modo == EstagioImpedido {
+		if err := conducao.validar(); err != nil {
+			return nil, err
+		}
+	} else if condicao != "" || prazo != nil {
+		return nil, uso("reavaliação exige modo impedido", "")
+	}
 	if p.Ciclo != nil && *p.Ciclo < 1 {
 		return nil, uso("--ciclo precisa ser 1 ou mais", "")
 	}
@@ -696,7 +712,15 @@ func (s *Store) RegistrarEscaladaTecnica(ctx context.Context, coord *Coordenador
 	p.FamiliasDelta = normalizarListaFamilias(p.FamiliasDelta)
 	pCanon := p
 	pCanon.IncorporarTardia = false
-	payloadBytes, err := json.Marshal(pCanon)
+	var dados any = pCanon
+	if p.Modo == EstagioImpedido {
+		dados = struct {
+			EscaladaTecnica
+			Condicao string     `json:"condicao"`
+			Prazo    *time.Time `json:"reavaliar_em"`
+		}{pCanon, conducao.Condicao, conducao.ReavaliarEm}
+	}
+	payloadBytes, err := json.Marshal(dados)
 	if err != nil {
 		return nil, err
 	}
@@ -929,6 +953,12 @@ func (s *Store) RegistrarEscaladaTecnica(ctx context.Context, coord *Coordenador
 		for _, d := range episodios {
 			rodRef := rodadasObs[d.ID]
 			if p.Modo == EstagioImpedido {
+				if d.OndaID != alvo.ondaID {
+					return conflito("onda_divergente", "classe pertence a outra onda", "")
+				}
+				if _, err := s.abrirEsperaTx(ctx, tx, alvo, EsperaTecnica{Origem: origemClasse, OrigemID: d.ID, Ciclo: ciclo, Rodada: rodRef, PRURL: p.PRURL, Classe: d.ClasseCausa, ConducaoTecnica: conducao}); err != nil {
+					return err
+				}
 				if _, err := tx.ExecContext(ctx, `UPDATE revisao_classe_decisao
 					SET estagio = ?, escalada_tecnica_json = ?, impedimento = ?, responsavel = ?, proxima_acao = ?, atualizada_em = ?
 					WHERE id = ?`,
@@ -1235,7 +1265,7 @@ func (s *Store) ReconciliarClassesTecnicas(ctx context.Context, coord *Coordenad
 // (criação de tentativa e confirmação pré-envio) para pendências simples, itens de lote sem
 // resposta ou divergentes, decisões humanas abertas e estágios técnicos que exigem redesenho,
 // análise independente ou impedimento (US #158 C1–C3).
-func bloqueioPendenciaERecorrencia(ctx context.Context, tx *tx, projeto string, ref, cicloAtual int) (ResultadoRetomada, bool, error) {
+func bloqueioPendenciaERecorrencia(ctx context.Context, tx *tx, onda int64, projeto string, ref, cicloAtual int) (ResultadoRetomada, bool, error) {
 	var pendAberta int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pendencia
 		WHERE projeto = ? AND ref = ? AND aberta = TRUE AND eh_lote = FALSE AND respondida_em IS NULL`,
@@ -1299,8 +1329,8 @@ func bloqueioPendenciaERecorrencia(ctx context.Context, tx *tx, projeto string, 
 	}
 	var tecImpedido int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM revisao_classe_decisao
-		WHERE projeto = ? AND ref = ? AND ciclo = ? AND status = 'aberta' AND natureza = 'tecnica' AND estagio = ?`,
-		projeto, ref, cicloAtual, EstagioImpedido).Scan(&tecImpedido); err != nil {
+		WHERE projeto = ? AND ref = ? AND ciclo = ? AND status = 'aberta' AND onda_id=? AND natureza = 'tecnica' AND estagio = ?`,
+		projeto, ref, cicloAtual, onda, EstagioImpedido).Scan(&tecImpedido); err != nil {
 		return ResultadoRetomada{}, false, err
 	}
 	if tecImpedido > 0 {
@@ -1308,12 +1338,19 @@ func bloqueioPendenciaERecorrencia(ctx context.Context, tx *tx, projeto string, 
 	}
 	var tecPendente int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM revisao_classe_decisao
-		WHERE projeto = ? AND ref = ? AND ciclo = ? AND status = 'aberta' AND natureza = 'tecnica' AND estagio IN (?, ?)`,
-		projeto, ref, cicloAtual, EstagioRedesenhoTecnico, EstagioAnalisePendente).Scan(&tecPendente); err != nil {
+		WHERE projeto = ? AND ref = ? AND ciclo = ? AND status = 'aberta' AND onda_id=? AND natureza = 'tecnica' AND estagio IN (?, ?)`,
+		projeto, ref, cicloAtual, onda, EstagioRedesenhoTecnico, EstagioAnalisePendente).Scan(&tecPendente); err != nil {
 		return ResultadoRetomada{}, false, err
 	}
 	if tecPendente > 0 {
 		return ResultadoRetomada{Autorizada: false, Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "redesenho_ou_analise_pendente"}, true, nil
+	}
+	var espera bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM espera_tecnica WHERE onda_id=? AND projeto=? AND ref=? AND ciclo=? AND encerrada_em IS NULL)`, onda, projeto, ref, cicloAtual).Scan(&espera); err != nil {
+		return ResultadoRetomada{}, false, err
+	}
+	if espera {
+		return ResultadoRetomada{Acao: "impedimento", BloqueiaApenasUS: true, Impedimento: "espera_tecnica"}, true, nil
 	}
 	return ResultadoRetomada{}, false, nil
 }

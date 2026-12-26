@@ -663,8 +663,9 @@ func TestMatrizBinariosReaisPublicados(t *testing.T) {
 		{"ORQ_TEST_BIN_V14", orqTestBinV14, 14, false},
 		{"ORQ_TEST_BIN_V15", orqTestBinV15, 15, false},
 		{"ORQ_TEST_BIN_V16", orqTestBinV16, 16, false},
-		{"ORQ_TEST_BIN_V17", orqTestBinV17, 17, true},
+		{"ORQ_TEST_BIN_V17", orqTestBinV17, 17, false},
 		{"ORQ_TEST_BIN_V18", orqTestBinV18, 18, true},
+		{"ORQ_TEST_BIN_V19", os.Getenv("ORQ_TEST_BIN_V19"), 19, true},
 	}
 	var ativos []struct {
 		caminho string
@@ -1216,7 +1217,7 @@ func TestRegressaoR4ViradaNoAtualizarComBinarioV9(t *testing.T) {
 }
 
 // TestCLIV17AvisoAPISemCorromperJSONStdout comprova com binários reais que a CLI v17 falando
-// contra servidor v18 (e contra servidor v19 atual) emite o aviso antecipado de API em stderr
+// contra servidor v18 (e a CLI v18 contra o servidor atual) emite o aviso antecipado de API em stderr
 // sem corromper o JSON válido emitido em stdout.
 func TestCLIV17AvisoAPISemCorromperJSONStdout(t *testing.T) {
 	exigir := orqTestExigirBinarios == "1"
@@ -1232,11 +1233,11 @@ func TestCLIV17AvisoAPISemCorromperJSONStdout(t *testing.T) {
 	ctx := context.Background()
 	for _, caso := range []struct {
 		nome     string
-		binSrv   string // vazio = servidor in-process atual (v19)
+		binSrv   string // vazio = servidor in-process atual
 		espAviso string
 	}{
 		{nome: "cli_v17_contra_srv_v18", binSrv: binV18, espAviso: "fala a v18"},
-		{nome: "cli_v17_contra_srv_v19", binSrv: "", espAviso: "fala a v19"},
+		{nome: "cli_v18_contra_srv_atual", binSrv: "", espAviso: fmt.Sprintf("fala a v%d", api.Versao)},
 	} {
 		t.Run(caso.nome, func(t *testing.T) {
 			banco := pgteste.Novo(t)
@@ -1279,7 +1280,11 @@ func TestCLIV17AvisoAPISemCorromperJSONStdout(t *testing.T) {
 			}
 
 			stateDir := t.TempDir()
-			cmd := exec.Command(binV17, "--output", "json", "onda", "list")
+			binCLI := binV17
+			if caso.binSrv == "" {
+				binCLI = binV18
+			}
+			cmd := exec.Command(binCLI, "--output", "json", "onda", "list")
 			cmd.Env = append(os.Environ(),
 				api.VarServidor+"="+baseURL,
 				"ORQ_TOKEN_MAQUINA="+token,

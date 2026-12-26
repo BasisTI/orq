@@ -19,7 +19,7 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // quando um tipo que cruza a API ganhar campo: o servidor aceita a janela móvel [VersaoMinima..Versao]
 // (versão atual e pelo menos duas versões publicadas anteriores em main) e recusa fora dela.
 // (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142; v9 inclui observação e aviso de CI 2D / orq #143; v10 inclui métricas integradas 2E com espera de CI, P50/P90 e lacunas / orq #144; v11 inclui retomada idempotente, classes de causa por PR/achado e métricas de recorrência / orq #145; v12 inclui a intervenção só de consulta e a vigência do despacho na intervenção / orq #145 R12; v13 vincula a decisão à tentativa e fornece as opções do episódio; v14 introduz janela móvel de compatibilidade, aviso antecipado e diagnóstico por componente / orq #151; v15 inclui telemetria sanitizada e consulta de consumo de ferramentas do coordenador / orq #146; v16 inclui recorrências técnicas com redesenho/escalada/impedimento, pendências consolidadas com respostas por item, reconciliação seletiva e controle durável de avisos / orq #158; v17 inclui contexto compacto da onda/US e rotas exclusivas somente leitura do pré-voo / orq #147; v18 inclui automação recuperável de despacho e transições entre implementação e revisão / orq #148.)
-const Versao = 19
+const Versao = 20
 
 // Rotas e cabeçalho da API.
 const (
@@ -43,6 +43,13 @@ const EsperaMaxima = 20 * time.Second
 // Central é o que a CLI, o daemon e o TUI pedem à Central. O *central.Store a implementa (o
 // servidor e os testes das regras) e o *Cliente a implementa pela rede.
 type Central interface {
+	RegistrarEscaladaComReavaliacao(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.EscaladaTecnica, condicao string, prazo *time.Time) ([]central.RevisaoClasseDecisao, error)
+	AtualizarStatusComEsperaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, m central.MudancaStatus, p central.PedidoEspera) (central.US, bool, error)
+	VerificarEsperasTecnicas(ctx context.Context, onda int64) ([]central.EventoAcompanhamento, error)
+	ConsultarEsperasTecnicas(ctx context.Context, onda int64, ref *refs.US) ([]central.EsperaTecnica, error)
+	ResolverEsperaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoEspera) (central.EsperaTecnica, error)
+	AtualizarEsperaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoEspera) (central.EsperaTecnica, error)
+	RegistrarEsperaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoEspera) (central.EsperaTecnica, error)
 	// Coordenadores.
 	RegistrarCoord(ctx context.Context, r central.Registro) (central.Coordenador, error)
 	ResolverCoord(ctx context.Context, r central.Resolucao) (central.Coordenador, error)
@@ -220,7 +227,14 @@ var metodos = map[string]bool{
 	"RegistrarCoord": true, "ResolverCoord": false, "ListarCoords": false,
 	"CriarOnda": true, "AdicionarUS": true, "VerOnda": false, "OndaAberta": false, "ListarOndas": false,
 	"EncerrarOnda": true, "EncerrarOndaSePronta": true, "ProximaUS": false, "ConsultarContexto": false, "PanesEsperados": false, "PaneEsperadoDe": false,
-	"AtualizarStatus": true, "DefinirEspera": true, "RegistrarRevisao": true, "RegistrarTelemetria": true, "ConsultarMetricas": false, "RegistrarConsumo": true, "ConsultarConsumo": false, "AdicionarMR": true, "RemoverMR": true, "DefinirPrecondicaoMR": true, "LocalizarUS": false,
+	"RegistrarEsperaTecnica":          true,
+	"AtualizarEsperaTecnica":          true,
+	"ResolverEsperaTecnica":           true,
+	"ConsultarEsperasTecnicas":        false,
+	"VerificarEsperasTecnicas":        true,
+	"AtualizarStatusComEsperaTecnica": true,
+	"RegistrarEscaladaComReavaliacao": true,
+	"AtualizarStatus":                 true, "DefinirEspera": true, "RegistrarRevisao": true, "RegistrarTelemetria": true, "ConsultarMetricas": false, "RegistrarConsumo": true, "ConsultarConsumo": false, "AdicionarMR": true, "RemoverMR": true, "DefinirPrecondicaoMR": true, "LocalizarUS": false,
 	"AbrirPendencia": true, "AbrirValidacao": true, "ResponderPendencia": true, "ResponderItensPendencia": true, "ResolverPendencia": true,
 	"ListarPendencias": false, "VerPendencia": false, "HistoricoRespostas": false, "RegistrarPendencia": true,
 	"PendenciasImportadas": false, "ConferirArquivoPendencia": true, "AvisosPendentes": false, "MarcarAvisada": true, "MarcarAvisadas": true, "RegistrarFalhaAviso": true,
@@ -262,6 +276,7 @@ func Atende(metodo string) bool {
 // metodosPreflight é a lista fechada de métodos exclusivamente de leitura aceitos na rota
 // /api/v1/preflight/rpc/{metodo}, garantindo zero efeito colateral operacional (C4).
 var metodosPreflight = map[string]bool{
+	"ConsultarEsperasTecnicas":   true,
 	"ListarCoords":               true,
 	"ResolverCoord":              true,
 	"VerOnda":                    true,
