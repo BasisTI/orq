@@ -101,7 +101,8 @@ Antes de integrar outras PRs, revalide a ordem em main, versões de introdução
 
 ## Integração da validação de variantes (orq #172)
 
-Sobre a base `9c75be1` da #171, aplique a 0036 com o servidor v25 antes de
+Sobre a base `d6c5d70`, com os marcos da #171 e o histórico da #165,
+aplique a 0036 com o servidor v25 antes de
 atualizar os clientes. A janela continua aceitando v19 e todas as versões
 entre v18 e v25. A validação de revisão na Store vale para toda a janela.
 A consulta e o registro de provas e os novos campos de `AlvoDespacho`

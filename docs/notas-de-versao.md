@@ -37,7 +37,7 @@ O `orq` separa três versões independentes:
 | **v24** (schema 35, #171) | `v18–v24` | v18, v19, v20, v21, v22, v23, v24 | v18 mantida na v25 | v17 e v25 |
 | **v25** (schema 36, #172) | `v18–v25` | v18, v19, v20, v21, v22, v23, v24, v25 | v26 a v32 encerram respectivamente v18 a v24 | v17 e v26 |
 
-A #172 exige [provas por variante](despacho-e-transicoes.md) para solicitar nova revisão de uma causa recorrente. A v25 introduz `ConsultarValidacaoVariantes`, `RegistrarValidacaoVariantes` e o alvo de revisão no vínculo manual. A migration `0036_validacao_variantes.sql` mantém leitor 17 e exige escritor 36. O CI acrescenta o binário v24 de `9c75be10824ec6fc57af8751aa6fbdae50bf968b`.
+A #172 exige [provas por variante](despacho-e-transicoes.md) para solicitar nova revisão de uma causa recorrente. A v25 introduz `ConsultarValidacaoVariantes`, `RegistrarValidacaoVariantes` e o alvo de revisão no vínculo manual. A migration `0036_validacao_variantes.sql` mantém leitor 17 e exige escritor 36. A vigilância preserva a URL da forja no evento e a chave original do cache. A comparação das entregas mantém portas não padrão distintas. O CI acrescenta o binário v24 de `9c75be10824ec6fc57af8751aa6fbdae50bf968b`.
 
 A #171 acrescenta [tempos por onda](snapshot.md#tempos-automáticos-por-onda-orq-171) e distingue origem, observação e estimativa. A API v24 preserva a classificação desde v23 e aceita os clientes v18 a v23 sem os novos campos. Atualize primeiro o servidor. O schema continua em 35, com pisos 17 para leitura e 34 para escrita. O CI usa o commit `3266d4b36c77d07535658a11fbbd16b53c325a16` como binário histórico v23.
 
