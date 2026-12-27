@@ -808,7 +808,7 @@ func TestPendenciaEmOndaEncerradaSemSnapshotCompleto(t *testing.T) {
 			espia.pendWebChamadas, espia.snapAbertas, espia.verOndaChamadas)
 	}
 
-	// 3. /p/<proj>/<ref>/<n> reaproveita o Snapshot(false) de comAbas (1 única chamada) e usa VerOnda pontual.
+	// 3. /p/<proj>/<ref>/<n> usa DetalhePendenciaWeb + ResumoCabecalhoWeb (sem Snapshot(false) nem VerOnda).
 	espia.verOndaChamadas, espia.snapAbertas, espia.snapWebAbertas, espia.pendWebChamadas = 0, 0, 0, 0
 	code, det := c.get("/p/faturamento/99/1")
 	if code != 200 {
@@ -821,11 +821,11 @@ func TestPendenciaEmOndaEncerradaSemSnapshotCompleto(t *testing.T) {
 		`<dt>Máquina</dt><dd>`, `desk-enc · online`,
 	)
 	naoContem(t, det, "<dt>Usuário</dt>", "selo-dono")
-	if espia.snapAbertas != 1 {
-		t.Errorf("GET detalhe chamou Snapshot(false) %d vezes, quer 1", espia.snapAbertas)
+	if espia.snapAbertas != 0 {
+		t.Errorf("GET detalhe chamou Snapshot(false) %d vezes, quer 0", espia.snapAbertas)
 	}
-	if espia.verOndaChamadas != 1 {
-		t.Errorf("GET detalhe chamou VerOnda %d vezes, quer 1", espia.verOndaChamadas)
+	if espia.verOndaChamadas != 0 {
+		t.Errorf("GET detalhe chamou VerOnda %d vezes, quer 0", espia.verOndaChamadas)
 	}
 
 	// 4. POST /p/.../responder com HX-Request em /pendencias usa PendenciasWeb sem SnapshotWeb nem VerOnda.
