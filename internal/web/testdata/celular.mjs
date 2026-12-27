@@ -36,7 +36,7 @@ async function comum(pagina, falha) {
     const visivel = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden'; };
     const cab = document.querySelector('.cab-in').getBoundingClientRect();
     const pend = document.querySelector('.abas-fim a[href="/pendencias"]');
-    const ondas = document.querySelector('.abas-ondas a[href="/ondas"]');
+    const ondas = document.querySelector('.abas-fim a[href="/ondas"]');
     const n = document.querySelector('#aba-n-pendencias');
     const rP = pend?.getBoundingClientRect(), rO = ondas?.getBoundingClientRect(), rN = n?.getBoundingClientRect();
     const alvos = [...document.querySelectorAll('.btn, .input, .select, .abas-in a, .pend-abas a, .spec-abas a, .spec-mr, .pend-onda, .cab-conta-sum, .cab-maq-alerta, .voltar a')].filter(visivel);
@@ -56,7 +56,7 @@ async function comum(pagina, falha) {
   if (m.cab > 60) falha(`cabeçalho com ${m.cab}px: mais de uma linha (3.5rem)`);
   if (m.rola > 0) falha(`rolagem horizontal da página: ${m.rola}px`);
   if (m.pend && (m.pend.esq < 0 || m.pend.dir > m.largura + 1)) falha(`aba Pendências fora da vista: ${JSON.stringify(m.pend)}`);
-  if (m.ondas && m.ondas.ativa && (m.ondas.esq < -1 || (m.pend && m.ondas.dir > m.pend.esq + 1))) falha(`aba Ondas ativa cortada ou atrás de Pendências: ${JSON.stringify({ ondas: m.ondas, pend: m.pend })}`);
+  if (m.ondas && (m.ondas.esq < -1 || (m.pend && m.ondas.dir > m.pend.esq + 1))) falha(`aba Ondas fora da vista ou sobrepondo Pendências: ${JSON.stringify({ ondas: m.ondas, pend: m.pend })}`);
   if (m.pend && (!m.contador || m.contador.larg === 0 || m.contador.dir > m.largura + 1)) falha(`contador de Pendências fora da vista: ${JSON.stringify(m.contador)}`);
   if (m.baixos.length) falha(`alvo de toque menor que 44px: ${m.baixos.join('; ')}`);
   if (m.comStyle) falha(`${m.comStyle} elemento(s) com style=`);

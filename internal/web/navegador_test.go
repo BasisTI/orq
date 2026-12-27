@@ -656,8 +656,135 @@ func TestNavegadorPendenciasR2LoteEPaginacao(t *testing.T) {
 		}
 	}
 
+	st.Now = time.Now
 	env := []string{"ORQ_PLAYWRIGHT=" + pw, "ORQ_CHROMIUM=" + chrome}
 	r := rodarNode(t, env, "r2_lote_paginacao.mjs", servirNoNavegador(t, st, nil))
+	for _, p := range r.Problemas {
+		t.Error(p)
+	}
+}
+
+// TestNavegadorR3MatrizVariantesELayout valida no Chromium real a matriz vinculante V1-V7 da R3,
+// o par indivisivel Ondas+Pendencias em 7/8/0/1 projetos (desktop e mobile 360/390) e a preservacao
+// de rolagem manual apos carregamento tardio de fontes .woff2.
+func TestNavegadorR3MatrizVariantesELayout(t *testing.T) {
+	pw, chrome := ferramentasDoNavegador(t)
+	ctx := context.Background()
+	baseT := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+
+	// 1. Store da matriz V1-V7.
+	stM := abrirStore(t)
+	stM.Now = func() time.Time { return baseT }
+	uAna, err := stM.GarantirUsuario(ctx, "ana", "Ana Silva")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxAna := central.ComUsuario(ctx, uAna)
+	for idx, spec := range []struct {
+		proj string
+		ref  int
+		qtd  int
+	}{
+		{"v1", 10, 21},
+		{"v2", 20, 21},
+		{"v3", 30, 20},
+		{"v4", 40, 1},
+		{"v5", 50, 20},
+		{"v6", 60, 22},
+	} {
+		co, err := stM.RegistrarCoord(ctxAna, central.Registro{Nome: "c-" + spec.proj, Projeto: spec.proj})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stM.CriarOnda(ctxAna, co, central.NovaOnda{Titulo: "Onda " + spec.proj, US: []refs.US{{Projeto: spec.proj, Ref: spec.ref}}}); err != nil {
+			t.Fatal(err)
+		}
+		for i := 1; i <= spec.qtd; i++ {
+			stM.Now = func() time.Time { return baseT.Add(time.Duration((idx+1)*100+i) * time.Second) }
+			if _, err := stM.AbrirPendencia(ctxAna, nil, refs.US{Projeto: spec.proj, Ref: spec.ref}, "duvida", fmt.Sprintf("%s-%02d", spec.proj, i), ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// V7: 1 avulsa + 1 lote de 3 itens.
+	coV7, err := stM.RegistrarCoord(ctxAna, central.Registro{Nome: "c-v7", Projeto: "v7"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stM.CriarOnda(ctxAna, coV7, central.NovaOnda{Titulo: "Onda v7", US: []refs.US{{Projeto: "v7", Ref: 70}}}); err != nil {
+		t.Fatal(err)
+	}
+	stM.Now = func() time.Time { return baseT.Add(900 * time.Second) }
+	if _, err := stM.RegistrarPendencia(ctxAna, central.NovaPendencia{
+		US: refs.US{Projeto: "v7", Ref: 70}, Tipo: "duvida", Titulo: "Avulsa v7", Autor: "worker", Detalhe: "det", Slug: "avulsa-v7", Hash: "hv7",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stM.Now = func() time.Time { return baseT.Add(902 * time.Second) }
+	if _, err := stM.RegistrarPendencia(ctxAna, central.NovaPendencia{
+		US: refs.US{Projeto: "v7", Ref: 70}, Tipo: "decisao", Titulo: "Lote v7", Autor: "coord", Detalhe: "det lote", Slug: "lote-v7",
+		Lote: &central.LotePendencia{PRURL: "https://github.com/BasisTI/orq/pull/17", Ciclo: 1, Rodada: 3},
+		Itens: []central.NovoItemPendencia{
+			{Codigo: "escopo_a", Titulo: "Escolha A", Efeito: "Muda A", Recomendacao: "Op 1", Opcoes: []central.Opcao{{ID: 1, Titulo: "A1"}, {ID: 2, Titulo: "A2"}}},
+			{Codigo: "risco_b", Titulo: "Escolha B", Efeito: "Muda B", Recomendacao: "Op 1", Opcoes: []central.Opcao{{ID: 1, Titulo: "B1"}, {ID: 2, Titulo: "B2"}}},
+			{Codigo: "negocio_c", Titulo: "Escolha C", Efeito: "Muda C", Recomendacao: "Op 1", Opcoes: []central.Opcao{{ID: 1, Titulo: "C1"}, {ID: 2, Titulo: "C2"}}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Restaura relogio real antes de criar sessao do servidor.
+	stM.Now = time.Now
+	baseM := servirNoNavegador(t, stM, nil)
+
+	// Controle minimo para V5: abre pendencia #21 mais recente em v5/50.
+	muxCtrl := http.NewServeMux()
+	muxCtrl.HandleFunc("/nova-v5", func(w http.ResponseWriter, r *http.Request) {
+		_, err := stM.AbrirPendencia(ctxAna, nil, refs.US{Projeto: "v5", Ref: 50}, "duvida", "v5-21-nova", "")
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+		}
+	})
+	lCtrl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCtrl := &http.Server{Handler: muxCtrl}
+	go srvCtrl.Serve(lCtrl)
+	t.Cleanup(func() { _ = srvCtrl.Close() })
+	ctrlM := "http://" + lCtrl.Addr().String()
+
+	// Helper para montar stores de layout (0, 1, 7, 8 projetos).
+	montarLayout := func(projetos []string) string {
+		st := abrirStore(t)
+		base := servirNoNavegador(t, st, nil)
+		ctxU := daAna(t, ctx, st)
+		for i, proj := range projetos {
+			co, err := st.RegistrarCoord(ctxU, central.Registro{Nome: fmt.Sprintf("cl-%d", i+1), Pane: fmt.Sprintf("wA:p%d", i+1), Projeto: proj})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.CriarOnda(ctxU, co, central.NovaOnda{Titulo: "Onda " + proj, US: []refs.US{refsUS(proj, 100+i)}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(projetos) > 0 {
+			ultimo := projetos[len(projetos)-1]
+			if _, err := st.RegistrarPendencia(ctxU, central.NovaPendencia{
+				US: refsUS(ultimo, 100+len(projetos)-1), Tipo: "duvida", Titulo: "Pend layout", Autor: "worker", Detalhe: "Det.", Slug: "lay", Hash: "hlay",
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return base
+	}
+
+	base7 := montarLayout([]string{"colabora-dados", "identity-hub", "infraestrutura-2025", "liven-painel", "plataforma-iac", "servico-faturamento", "trabalhe-conosco"})
+	base8 := montarLayout([]string{"colabora-dados", "ecm", "identity-hub", "infra-2025", "liven-painel", "orq", "plataforma-iac", "trabalhe-conosco"})
+	base0 := montarLayout(nil)
+	base1 := montarLayout([]string{"orq"})
+
+	env := []string{"ORQ_PLAYWRIGHT=" + pw, "ORQ_CHROMIUM=" + chrome}
+	r := rodarNode(t, env, "r3_matriz.mjs", baseM, ctrlM, base7, base8, base0, base1)
 	for _, p := range r.Problemas {
 		t.Error(p)
 	}

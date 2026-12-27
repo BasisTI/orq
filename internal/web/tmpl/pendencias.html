@@ -95,16 +95,19 @@
 {{end}}{{end}}{{else}}<div id="aviso-lista" class="aviso-lista" role="status" hx-swap-oob="true">A lista mudou. <a href="">Atualizar</a></div>
 {{end}}{{end}}
 
-{{/* A resposta do POST com HX-Request (spec §5.3). Na US e na aba Histórico, o item respondido e
-     fechado é a resposta principal. Na aba Atuais a principal é vazia (o outerHTML remove o item
-     da lista de não respondidas) e os contadores/#vazio-esp/#comp atualizam por oob. */}}
-{{define "resposta"}}{{if .SubstituirConteudo}}{{template "pend-conteudo" .Conteudo}}{{else}}{{if .Principal}}{{template "pend" .Item}}{{end}}
-{{if .InserirFim}}<div hx-swap-oob="beforeend:#lista-esp">{{template "pend" .InserirFim}}</div>
-{{end}}{{if .RemoverAtuais}}<span class="grupo-n" id="grupo-n-esp" hx-swap-oob="true">{{.NEsp}}</span>
+{{/* A resposta do POST com HX-Request (spec §5.3). Na US, na aba Histórico e em lote parcial, o
+     item atualizado e fechado é a resposta principal. Na aba Atuais, quando o item sai de não
+     respondidas, a resposta principal é vazia (outerHTML remove o item) e o diff determinístico
+     reconcilia remoções, inserções na posição exata, total, paginador, #comp e #vivo por oob. */}}
+{{define "resposta"}}{{if .Principal}}{{template "pend" .Item}}{{end}}
+{{range .RemoverIDs}}<div id="{{.}}" hx-swap-oob="delete"></div>
+{{end}}{{range .Insercoes}}<div hx-swap-oob="{{.Oob}}">{{range .Itens}}{{template "pend" .}}{{end}}</div>
+{{end}}{{if .AtualizarAtuais}}<span class="grupo-n" id="grupo-n-esp" hx-swap-oob="true">{{.NEsp}}</span>
 <p id="vazio-esp" class="vazio-linha vazio-caixa"{{if not .VazioEsp}} hidden{{end}} hx-swap-oob="true">Nenhuma pendência esperando para este filtro.</p>
 {{if .Pager}}{{template "pend-pager" .Pager}}{{end}}
-{{end}}{{if .Comp}}<input type="hidden" id="comp" name="comp" value="{{.Comp}}" hx-swap-oob="true">
-{{end}}{{end}}{{if .AbaPend}}{{template "aba-n" .AbaPend}}
+{{if .VivoOob}}<div id="vivo" hx-get="/vivo" hx-vals="{{.VivoOob.Vals}}" hx-include="#comp" hx-trigger="every 30s" hx-swap="none" hx-swap-oob="true" hidden></div>
+{{end}}{{end}}{{if .Comp}}<input type="hidden" id="comp" name="comp" value="{{.Comp}}" hx-swap-oob="true">
+{{end}}{{if .AbaPend}}{{template "aba-n" .AbaPend}}
 {{end}}{{if .Situacao}}{{template "situacao" .Situacao}}
 {{end}}{{if .Onda}}{{template "onda-barra" .Onda}}
 {{end}}{{if .US}}{{template "us-barra" .US}}

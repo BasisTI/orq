@@ -82,19 +82,33 @@
     }
     var atual = faixa.querySelector('a[aria-current="page"]');
     var fim = faixa.querySelector('.abas-fim');
+    var manual = false;
+    var ultimoAlvo = null;
     function centrar() {
       var presa = fim && getComputedStyle(fim).position === 'sticky' ? fim.getBoundingClientRect().width : 0;
-      // A aba Pendências presa já está inteira à vista: com ela ativa a faixa fica onde está, com Todos à esquerda.
+      // A aba Pendências (ou Ondas) presa já está inteira à vista: com ela ativa a faixa fica onde está, com Todos à esquerda.
       if (atual && faixa.scrollWidth > faixa.clientWidth + 1 && !(presa && fim.contains(atual))) {
         var f = faixa.getBoundingClientRect(), a = atual.getBoundingClientRect();
         faixa.scrollLeft += a.left - f.left - Math.max(0, (f.width - presa - a.width) / 2);
+        ultimoAlvo = faixa.scrollLeft;
       }
     }
     centrar();
-    faixa.addEventListener('scroll', marcar, { passive: true });
+    ['pointerdown', 'touchstart', 'wheel', 'keydown'].forEach(function (ev) {
+      faixa.addEventListener(ev, function () { manual = true; }, { passive: true });
+    });
+    faixa.addEventListener('scroll', function () {
+      if (ultimoAlvo !== null && Math.abs(faixa.scrollLeft - ultimoAlvo) > 2) manual = true;
+      marcar();
+    }, { passive: true });
     window.addEventListener('resize', marcar);
     soltarAbas = () => window.removeEventListener('resize', marcar);
-    if (document.fonts && document.fonts.ready) document.fonts.ready.then(function () { centrar(); marcar(); });
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(function () {
+        if (!manual) centrar();
+        marcar();
+      });
+    }
     marcar();
   }
   // Abas da spec: uma linha que rola. Marca as bordas com conteúdo escondido e põe a aba atual na vista.
@@ -270,8 +284,10 @@
     document.addEventListener('htmx:oobBeforeSwap', function (e) {
       var d = e.detail && e.detail.target;
       if (!d || !d.matches || !d.matches('details.pend') || !emEdicao(d)) return;
-      e.detail.shouldSwap = false;
       var novo = e.detail.fragment && e.detail.fragment.querySelector && e.detail.fragment.querySelector('details.pend');
+      // Inserção de outros itens como irmãos (beforebegin:#<d.id>) não altera nem remove d.
+      if (novo && novo.id && novo.id !== d.id) return;
+      e.detail.shouldSwap = false;
       marcarRetido(d, (novo && novo.getAttribute('data-estado')) || 'resolvida');
     });
     document.addEventListener('htmx:afterRequest', function (e) {

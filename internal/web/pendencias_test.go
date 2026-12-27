@@ -422,8 +422,8 @@ func TestPostComHXRequestNaAbaPendencias(t *testing.T) {
 	}
 }
 
-// S1: o POST aplica só a mudança dele à composição que a página mandou; pendência que chegou depois
-// da carga continua diferente e o /vivo avisa.
+// R3: o POST em Atuais reconcilia a página contra o estado atual do servidor (inserindo chegadas
+// recentes na posição exata, mantendo os itens sobreviventes intactos e atualizando #comp/#grupo-n-esp).
 func TestPostPublicaSoAComposicaoDaPagina(t *testing.T) {
 	c := semeada(t)
 	atual := "/pendencias?projeto=nuvem"
@@ -436,17 +436,21 @@ func TestPostPublicaSoAComposicaoDaPagina(t *testing.T) {
 	if w.Code != 200 || m == nil {
 		t.Fatalf("POST = %d\n%s", w.Code, html)
 	}
-	if strings.Contains(m[1], "pend-nuvem-78-3") {
-		t.Fatalf("o #comp publicou a pendência que a página nunca recebeu: %s", m[1])
+	// A pendência recém-chegada (78-3) é inserida no topo (antes de 78-2) e entra em #comp e no total.
+	contem(t, html,
+		`hx-swap-oob="beforebegin:#pend-nuvem-78-2"`,
+		`id="pend-nuvem-78-3"`,
+		`id="grupo-n-esp" hx-swap-oob="true">2<`,
+	)
+	if !strings.Contains(m[1], "pend-nuvem-78-3") {
+		t.Fatalf("o #comp não incluiu a pendência reconciliada: %s", m[1])
 	}
-	contem(t, html, `id="grupo-n-esp" hx-swap-oob="true">1<`)
-	naoContem(t, html, `afterbegin:#lista-resp`, `grupo-n-resp`)
-	// O ciclo seguinte, com a composição que o POST deixou, avisa.
+	naoContem(t, html, `afterbegin:#lista-resp`, `grupo-n-resp`, `id="pend-nuvem-78-2"`)
+	// O ciclo seguinte, com a composição reconciliada pelo POST, fica Igual (sem aviso espúrio).
 	q := pagina
 	q.Set("comp", stdhtml.UnescapeString(m[1]))
 	_, h, _ := c.vivo(q, atual)
-	contem(t, h, "A lista mudou")
-	naoContem(t, h, "grupo-n-")
+	naoContem(t, h, "A lista mudou")
 	// Na aba Histórico, responder um item atualiza o estado no lugar e na composição.
 	atualHist := "/pendencias?aba=historico&onda=3"
 	oldHist := queryDaPagina(t, c, atualHist)
@@ -991,9 +995,9 @@ func TestR2LoteParcialECompletoEmAtuais(t *testing.T) {
 		`id="pend-orq-15-2"`,
 		`data-estado="aberta"`,
 		`Resposta parcial enviada`,
+		`id="grupo-n-esp" hx-swap-oob="true">2<`,
 		`id="aba-n-pendencias" hx-swap-oob="true">2<`,
 	)
-	naoContem(t, htmlParcial, `id="grupo-n-esp"`)
 	mComp := compRe.FindStringSubmatch(htmlParcial)
 	if mComp == nil || !strings.Contains(mComp[1], "pend-orq-15-2:aberta") {
 		t.Fatalf("lote parcial removeu item do #comp: %v", mComp)
@@ -1084,28 +1088,34 @@ func TestR2Paginacao21Para20AposResposta(t *testing.T) {
 	naoContem(t, v1, "A lista mudou")
 
 	// (b) 21 itens, página 2 -> responde o único item (#1) da página 2:
-	// HX-Retarget: #pend-conteudo, HX-Replace-Url: /pendencias?projeto=vinte2, total 20, página 1 de 1, sem mensagem de vazio.
+	// sem HX-Retarget:#pend-conteudo; usa HX-Replace-Url: /pendencias?projeto=vinte2 + diff OOB + #vivo OOB.
 	urlP2 := "/pendencias?pagina=2&projeto=vinte2"
 	qP2 := queryDaPagina(t, c, urlP2)
 	w2 := c.f.hx("POST", "/p/vinte2/20/1/responder", urlP2, form(url.Values{"texto": {"ok p2"}, "comp": {qP2.Get("comp")}}))
 	if w2.Code != http.StatusOK {
 		t.Fatalf("POST 21->20 p2 = %d", w2.Code)
 	}
-	if w2.Header().Get("HX-Retarget") != "#pend-conteudo" || w2.Header().Get("HX-Replace-Url") != "/pendencias?projeto=vinte2" {
+	if w2.Header().Get("HX-Retarget") != "" || w2.Header().Get("HX-Replace-Url") != "/pendencias?projeto=vinte2" {
 		t.Fatalf("POST p2 cabeçalhos inesperados: retarget=%q replace=%q", w2.Header().Get("HX-Retarget"), w2.Header().Get("HX-Replace-Url"))
 	}
 	h2 := corpo(w2)
 	contem(t, h2,
-		`<section id="pend-conteudo"`,
-		`id="grupo-n-esp">20<`,
+		`id="grupo-n-esp" hx-swap-oob="true">20<`,
 		`página 1 de 1`,
-		`<p id="vazio-esp" class="vazio-linha vazio-caixa" hidden>`,
+		`<p id="vazio-esp" class="vazio-linha vazio-caixa" hidden hx-swap-oob="true">`,
+		`<div id="vivo" hx-get="/vivo"`,
+		`hx-swap="none" hx-swap-oob="true" hidden></div>`,
 	)
 	if got := strings.Count(h2, `class="pend"`); got != 20 {
-		t.Errorf("POST p2 retornou %d itens, quer 20", got)
+		t.Errorf("POST p2 inseriu %d itens, quer 20", got)
+	}
+	m2 := compRe.FindStringSubmatch(h2)
+	if m2 == nil {
+		t.Fatalf("POST p2 sem #comp")
 	}
 	// /vivo na nova URL (/pendencias?projeto=vinte2) com #vivo/#comp retornados fica Igual.
 	qNova := queryDaPagina(t, c, "/pendencias?projeto=vinte2")
+	qNova.Set("comp", stdhtml.UnescapeString(m2[1]))
 	_, v2, _ := c.vivo(qNova, "/pendencias?projeto=vinte2")
 	naoContem(t, v2, "A lista mudou")
 
@@ -1129,4 +1139,113 @@ func TestR2Paginacao21Para20AposResposta(t *testing.T) {
 	qU.Set("comp", stdhtml.UnescapeString(m3[1]))
 	_, v3, _ := c.vivo(qU, urlU)
 	naoContem(t, v3, "A lista mudou")
+}
+
+// TestR3MatrizVariantesV3V5V6 cobre no handler HTTP as variantes concorrentes V3, V5 e V6 da matriz R3.
+func TestR3MatrizVariantesV3V5V6(t *testing.T) {
+	c := vazia(t, false)
+	baseT := time.Date(2026, 12, 27, 11, 0, 0, 0, time.UTC)
+	c.st.Now = func() time.Time { return baseT }
+
+	// V3: 20 itens na pág. 1; outra sessão responde #20; sessão atual responde #19 -> total 18,
+	// #20 removido por hx-swap-oob="delete", /vivo Igual.
+	c.coord("cv3", "wA:p1", "v3", 10, "")
+	for i := 1; i <= 20; i++ {
+		c.st.Now = func() time.Time { return baseT.Add(time.Duration(i) * time.Second) }
+		_, err := c.st.AbrirPendencia(c.ctx, nil, refs.US{Projeto: "v3", Ref: 10}, "duvida", fmt.Sprintf("v3-%02d", i), "")
+		c.ok(err)
+	}
+	urlV3 := "/pendencias?projeto=v3"
+	qV3 := queryDaPagina(t, c, urlV3)
+	_, err := c.st.ResponderPendencia(c.ctx, nil, refsPend("v3", 10, 20), central.Resposta{Texto: "outra", Por: "outra"})
+	c.ok(err)
+	wV3 := c.f.hx("POST", "/p/v3/10/19/responder", urlV3, form(url.Values{"texto": {"eu"}, "comp": {qV3.Get("comp")}}))
+	if wV3.Code != http.StatusOK {
+		t.Fatalf("V3 POST = %d", wV3.Code)
+	}
+	hV3 := corpo(wV3)
+	contem(t, hV3,
+		`<div id="pend-v3-10-20" hx-swap-oob="delete"></div>`,
+		`id="grupo-n-esp" hx-swap-oob="true">18<`,
+	)
+	mV3 := compRe.FindStringSubmatch(hV3)
+	if mV3 == nil {
+		t.Fatalf("V3 sem #comp")
+	}
+	qV3.Set("comp", stdhtml.UnescapeString(mV3[1]))
+	_, vv3, _ := c.vivo(qV3, urlV3)
+	naoContem(t, vv3, "A lista mudou")
+
+	// V5: 20 itens na pág. 1; chega #21 (mais recente); usuário responde #1 (mais antigo) ->
+	// #21 é inserido no topo via beforebegin:#pend-v5-20-20 (nunca beforeend), total 20, /vivo Igual.
+	c.coord("cv5", "wA:p2", "v5", 20, "")
+	for i := 1; i <= 20; i++ {
+		c.st.Now = func() time.Time { return baseT.Add(time.Duration(100+i) * time.Second) }
+		_, err := c.st.AbrirPendencia(c.ctx, nil, refs.US{Projeto: "v5", Ref: 20}, "duvida", fmt.Sprintf("v5-%02d", i), "")
+		c.ok(err)
+	}
+	urlV5 := "/pendencias?projeto=v5"
+	qV5 := queryDaPagina(t, c, urlV5)
+	c.st.Now = func() time.Time { return baseT.Add(150 * time.Second) }
+	_, err = c.st.AbrirPendencia(c.ctx, nil, refs.US{Projeto: "v5", Ref: 20}, "duvida", "v5-21-nova", "")
+	c.ok(err)
+	wV5 := c.f.hx("POST", "/p/v5/20/1/responder", urlV5, form(url.Values{"texto": {"ok v5"}, "comp": {qV5.Get("comp")}}))
+	if wV5.Code != http.StatusOK {
+		t.Fatalf("V5 POST = %d", wV5.Code)
+	}
+	hV5 := corpo(wV5)
+	contem(t, hV5,
+		`hx-swap-oob="beforebegin:#pend-v5-20-20"`,
+		`id="pend-v5-20-21"`,
+		`id="grupo-n-esp" hx-swap-oob="true">20<`,
+	)
+	naoContem(t, hV5, `hx-swap-oob="beforeend:#lista-esp"`)
+	mV5 := compRe.FindStringSubmatch(hV5)
+	if mV5 == nil {
+		t.Fatalf("V5 sem #comp")
+	}
+	qV5.Set("comp", stdhtml.UnescapeString(mV5[1]))
+	_, vv5, _ := c.vivo(qV5, urlV5)
+	naoContem(t, vv5, "A lista mudou")
+
+	// V6: 22 itens (pág. 2 tem #2 e #1); outra sessão responde #10; usuário responde #1 mantendo #2 aberto ->
+	// sem HX-Retarget, HX-Replace-Url para pág. 1, #2 NÃO é removido nem reinserido (sobrevive intacto),
+	// os 19 itens acima de #2 são inseridos via beforebegin:#pend-v6-30-2, total 20, #vivo OOB, /vivo Igual.
+	c.coord("cv6", "wA:p3", "v6", 30, "")
+	for i := 1; i <= 22; i++ {
+		c.st.Now = func() time.Time { return baseT.Add(time.Duration(200+i) * time.Second) }
+		_, err := c.st.AbrirPendencia(c.ctx, nil, refs.US{Projeto: "v6", Ref: 30}, "duvida", fmt.Sprintf("v6-%02d", i), "")
+		c.ok(err)
+	}
+	urlV6 := "/pendencias?pagina=2&projeto=v6"
+	qV6 := queryDaPagina(t, c, urlV6)
+	_, err = c.st.ResponderPendencia(c.ctx, nil, refsPend("v6", 30, 10), central.Resposta{Texto: "outra", Por: "outra"})
+	c.ok(err)
+	wV6 := c.f.hx("POST", "/p/v6/30/1/responder", urlV6, form(url.Values{"texto": {"ok v6"}, "comp": {qV6.Get("comp")}}))
+	if wV6.Code != http.StatusOK {
+		t.Fatalf("V6 POST = %d", wV6.Code)
+	}
+	if wV6.Header().Get("HX-Retarget") != "" || wV6.Header().Get("HX-Replace-Url") != "/pendencias?projeto=v6" {
+		t.Fatalf("V6 cabeçalhos: retarget=%q replace=%q", wV6.Header().Get("HX-Retarget"), wV6.Header().Get("HX-Replace-Url"))
+	}
+	hV6 := corpo(wV6)
+	contem(t, hV6,
+		`id="grupo-n-esp" hx-swap-oob="true">20<`,
+		`<div id="vivo" hx-get="/vivo"`,
+		`hx-swap="none" hx-swap-oob="true" hidden></div>`,
+		`hx-swap-oob="beforebegin:#pend-v6-30-2"`,
+	)
+	// P2 sobrevive intacto: não é deletado nem reinserido.
+	naoContem(t, hV6, `<div id="pend-v6-30-2" hx-swap-oob="delete">`, `id="pend-v6-30-2"`)
+	if got := strings.Count(hV6, `class="pend"`); got != 19 {
+		t.Errorf("V6 inseriu %d itens (esperado 19, pois P2 sobrevive)", got)
+	}
+	mV6 := compRe.FindStringSubmatch(hV6)
+	if mV6 == nil {
+		t.Fatalf("V6 sem #comp")
+	}
+	qV6Nova := queryDaPagina(t, c, "/pendencias?projeto=v6")
+	qV6Nova.Set("comp", stdhtml.UnescapeString(mV6[1]))
+	_, vv6, _ := c.vivo(qV6Nova, "/pendencias?projeto=v6")
+	naoContem(t, vv6, "A lista mudou")
 }

@@ -62,16 +62,17 @@ const saude = async (c, onde) => {
   for (const m of c.consoles) falha(`${onde}: ${m}`);
 };
 
-// Cada caso: mudança fora do POST entre a carga e o envio; depois responde 513 P1 (duvida), com
-// 78 P2 aberta e digitada ao lado (não pode ser tocada). Em todos: o item muda de grupo, os
-// contadores batem com as linhas, o aviso aparece no ciclo seguinte e o texto do outro fica.
+// R3: quando a mudança concorrente é na própria lista de pendências (pendência nova ou resolvida por
+// outro), o POST reconcilia o diff OOB imediatamente mantendo 78 P2 aberta e digitada intacta, e o
+// /vivo seguinte fica Igual (sem aviso espúrio). Quando a mudança é fora da lista de pendências
+// (onda nova ou encerrada), o /vivo segue avisando "A lista mudou".
 const casos = [
-  ['pendência nova', async () => muda('nova-pend', '?proj=nuvem&ref=78')],
-  ['pendência resolvida por outro', async () => muda('resolver', '?proj=catalogo&ref=404&n=2')],
-  ['onda nova', async () => muda('nova-onda')],
-  ['onda encerrada', async () => muda('encerrar-onda')],
+  ['pendência nova', async () => muda('nova-pend', '?proj=nuvem&ref=78'), false],
+  ['pendência resolvida por outro', async () => muda('resolver', '?proj=catalogo&ref=404&n=2'), false],
+  ['onda nova', async () => muda('nova-onda'), true],
+  ['onda encerrada', async () => muda('encerrar-onda'), true],
 ];
-for (const [nome, mudanca] of casos) if (caso === nome) {
+for (const [nome, mudanca, esperaAviso] of casos) if (caso === nome) {
   const c = await abrir();
   const { pagina } = c;
   await pagina.goto(base + '/pendencias', { waitUntil: 'networkidle' });
@@ -87,12 +88,20 @@ for (const [nome, mudanca] of casos) if (caso === nome) {
   if (e.aviso) falha(`${nome}: aviso antes do ciclo: ${e.aviso}`);
   await ciclo(pagina);
   e = await estado(pagina);
-  if (!e.aviso?.startsWith('A lista mudou')) falha(`${nome}: sem o aviso no ciclo seguinte (${JSON.stringify(e.aviso)}); #comp=${e.comp}`);
+  if (esperaAviso) {
+    if (!e.aviso?.startsWith('A lista mudou')) falha(`${nome}: sem o aviso no ciclo seguinte (${JSON.stringify(e.aviso)}); #comp=${e.comp}`);
+  } else {
+    if (e.aviso) falha(`${nome}: aviso espúrio após reconciliação do POST (${JSON.stringify(e.aviso)}); #comp=${e.comp}`);
+  }
   coerente(e, `${nome} (depois do ciclo)`);
   const o = await pagina.evaluate(() => ({ texto: document.querySelector('#pend-nuvem-78-2 textarea')?.value, aberto: document.querySelector('#pend-nuvem-78-2').open }));
   if (o.texto !== 'texto que não pode ser tocado' || !o.aberto) falha(`${nome}: o outro formulário foi tocado ${JSON.stringify(o)}`);
   await ciclo(pagina);
-  if (!(await estado(pagina)).aviso?.startsWith('A lista mudou')) falha(`${nome}: o aviso sumiu no segundo ciclo`);
+  if (esperaAviso) {
+    if (!(await estado(pagina)).aviso?.startsWith('A lista mudou')) falha(`${nome}: o aviso sumiu no segundo ciclo`);
+  } else {
+    if ((await estado(pagina)).aviso) falha(`${nome}: aviso espúrio no segundo ciclo (${(await estado(pagina)).aviso})`);
+  }
   await saude(c, nome);
   await c.ctx.close();
 }

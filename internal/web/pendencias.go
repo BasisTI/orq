@@ -284,24 +284,30 @@ type pagerDados struct {
 	Oob               bool
 }
 
-// respostaDados é o que o modelo "resposta" recebe: o item respondido e as contagens que mudaram
-// (spec §5.3).
+// insercaoPend representa uma faixa contígua de itens inseridos via hx-swap-oob mirando sempre
+// uma âncora que já existe no DOM ("beforebegin:#<sobrev>" ou "beforeend:#lista-esp").
+type insercaoPend struct {
+	Oob   string
+	Itens []PendItem
+}
+
+// respostaDados é o que o modelo "resposta" recebe: o item respondido e as contagens/diff que
+// mudaram (spec §5.3).
 type respostaDados struct {
 	Item PendItem
 	// Principal: o item é a resposta principal (o outerHTML do closest .pend o troca no lugar);
-	// falso na aba Atuais quando o item saiu de não respondidas (resposta principal vazia remove o item).
+	// falso na aba Atuais quando o item saiu de não respondidas (outerHTML vazio o remove).
 	Principal bool
-	// SubstituirConteudo troca o #pend-conteudo inteiro (com HX-Retarget + HX-Replace-Url) quando
-	// a página atual em Atuais deixou de existir após a resposta (ex.: último item da página 2 em 21->20).
-	SubstituirConteudo bool
-	Conteudo           *Pendencias
-	// RemoverAtuais atualiza #grupo-n-esp, #vazio-esp e #pend-pager na aba Atuais.
-	RemoverAtuais bool
-	// InserirFim insere via OOB (beforeend:#lista-esp) o item que subiu da próxima página quando
-	// a página 1 cheia (20 itens) perdeu 1 item respondido.
-	InserirFim *PendItem
-	Pager      *pagerDados
-	// Comp é a composição que a página passa a ter após o POST.
+	// AtualizarAtuais aplica o diff determinístico da leitura fresca PaginaPendenciasWeb no DOM:
+	// remove IDs que saíram, insere faltantes na posição exata de v.Itens sem tocar nos <details>
+	// sobreviventes, e atualiza #grupo-n-esp (v.Total), #vazio-esp e #pend-pager.
+	AtualizarAtuais bool
+	RemoverIDs      []string
+	Insercoes       []insercaoPend
+	Pager           *pagerDados
+	// VivoOob reatualiza #vivo quando a página efetiva mudou (ex.: página 2 -> página 1).
+	VivoOob *Pendencias
+	// Comp é a composição exata dos itens renderizados após o POST (v.Composicao()).
 	Comp     string
 	NEsp     int
 	VazioEsp bool
@@ -310,6 +316,52 @@ type respostaDados struct {
 	Onda     *OndaVista
 	US       *USVista
 	Aviso    string
+}
+
+// diffListaAtuais calcula, sem heurísticas, as remoções e inserções OOB necessárias para levar
+// os anchors do DOM atual (compItens) exatamente à lista ordenada v.Itens do servidor, sem tocar
+// nos <details> que permanecem na página (preservando rascunhos e foco).
+func diffListaAtuais(compItens []string, alvoAnchor string, alvoPermanece bool, novos []PendItem) (removerIDs []string, insercoes []insercaoPend) {
+	emAlvo := make(map[string]bool, len(novos))
+	for _, it := range novos {
+		emAlvo[it.Anchor] = true
+	}
+	sobrev := make(map[string]bool, len(compItens))
+	for _, x := range compItens {
+		anc, _, _ := strings.Cut(x, ":")
+		if anc == "" {
+			continue
+		}
+		if anc == alvoAnchor {
+			if alvoPermanece && emAlvo[anc] {
+				sobrev[anc] = true
+			}
+			continue
+		}
+		if emAlvo[anc] {
+			sobrev[anc] = true
+		} else {
+			removerIDs = append(removerIDs, anc)
+		}
+	}
+	// Agrupa cada faixa contígua de itens faltantes em um único OOB mirando sempre uma âncora
+	// que já existe no DOM (o próximo sobrevivente, via beforebegin:#<anc>, ou o fim da lista,
+	// via beforeend:#lista-esp), garantindo ordem idêntica a novos sem encadear OOBs.
+	var bloco []PendItem
+	for _, it := range novos {
+		if sobrev[it.Anchor] {
+			if len(bloco) > 0 {
+				insercoes = append(insercoes, insercaoPend{Oob: "beforebegin:#" + it.Anchor, Itens: bloco})
+				bloco = nil
+			}
+			continue
+		}
+		bloco = append(bloco, it)
+	}
+	if len(bloco) > 0 {
+		insercoes = append(insercoes, insercaoPend{Oob: "beforeend:#lista-esp", Itens: bloco})
+	}
+	return removerIDs, insercoes
 }
 
 // respostaFragmento responde o POST com HX-Request: o item respondido e as contagens, escolhidas
@@ -351,8 +403,7 @@ func (s *Servidor) respostaFragmento(w http.ResponseWriter, r *http.Request, p c
 			d.AbaPend = abaPendencias(v.Abas)
 
 			cAba, cPag, itens, ok := lerComp(r.PostForm.Get("comp"))
-			switch {
-			case v.EhHistorico():
+			if v.EhHistorico() {
 				// Na aba Histórico, o item permanece no lugar atualizado (respondida, ou aberta se lote parcial).
 				d.Principal = true
 				if ok && cAba == central.AbaPendenciasHistorico {
@@ -361,63 +412,24 @@ func (s *Servidor) respostaFragmento(w http.ResponseWriter, r *http.Request, p c
 				} else {
 					d.Comp = v.Composicao()
 				}
-			case loteParcial:
-				// Lote parcialmente respondido continua aberto: permanece no lugar na aba Atuais.
-				d.Principal = true
+			} else {
+				// Na aba Atuais: reconcilia exatamente com v (leitura fresca do servidor) via diff
+				// determinístico por identidade, sem destruir <details> sobreviventes e sem heurísticas.
+				alvoPermanece := loteParcial
+				d.Principal = alvoPermanece
+				d.AtualizarAtuais = true
+				d.NEsp = v.Total
+				d.VazioEsp = v.Total == 0
+				pgr := v.Pager()
+				pgr.Oob = true
+				d.Pager = &pgr
+				d.Comp = v.Composicao()
 				if ok && cAba == central.AbaPendenciasAtuais {
-					itens = atualizarEstadoComp(itens, d.Item.Anchor, d.Item.Estado)
-					d.Comp = montarComp(cAba, cPag, itens)
-				} else {
-					d.Comp = v.Composicao()
+					d.RemoverIDs, d.Insercoes = diffListaAtuais(itens, d.Item.Anchor, alvoPermanece, v.Itens)
 				}
-			case f.Pagina > 1 && pag.Pagina < f.Pagina:
-				// A página atual deixou de existir (ex.: último item da página 2 em 21->20):
-				// recarrega #pend-conteudo na página válida e corrige a URL sem deixar página órfã.
-				w.Header().Set("HX-Retarget", "#pend-conteudo")
-				w.Header().Set("HX-Reswap", "outerHTML settle:0ms")
-				w.Header().Set("HX-Replace-Url", v.URL())
-				d.Principal = false
-				d.SubstituirConteudo = true
-				d.Conteudo = &v
-			default:
-				// Na aba Atuais, o item respondido sai da lista (#lista-esp) sem tocar outros formulários.
-				d.Principal = false
-				d.RemoverAtuais = true
-				d.Pager = &pagerDados{Pagina: v.Pagina, Paginas: v.Paginas, Anterior: v.Anterior, Proxima: v.Proxima, Oob: true}
-				if ok && cAba == central.AbaPendenciasAtuais {
-					tinhaPaginaCheia := len(itens) == itensPorPagina
-					itens = removerAnchorComp(itens, d.Item.Anchor)
-					if tinhaPaginaCheia && len(v.Itens) == itensPorPagina {
-						// O 1º item da próxima página subiu para preencher a 20ª posição desta página.
-						jaNaTela := make(map[string]bool, len(itens))
-						for _, x := range itens {
-							anc, _, _ := strings.Cut(x, ":")
-							jaNaTela[anc] = true
-						}
-						for i := len(v.Itens) - 1; i >= 0; i-- {
-							if !jaNaTela[v.Itens[i].Anchor] {
-								itSubiu := v.Itens[i]
-								d.InserirFim = &itSubiu
-								itens = append(itens, itSubiu.Anchor+":"+itSubiu.Estado)
-								break
-							}
-						}
-						d.Comp = montarComp(cAba, cPag, itens)
-						d.NEsp = v.Total
-						d.VazioEsp = len(itens) == 0
-					} else {
-						d.Comp = montarComp(cAba, cPag, itens)
-						d.VazioEsp = len(itens) == 0
-						if v.Paginas == 1 {
-							d.NEsp = len(itens)
-						} else {
-							d.NEsp = v.Total
-						}
-					}
-				} else {
-					d.Comp = v.Composicao()
-					d.VazioEsp = len(v.Itens) == 0
-					d.NEsp = v.Total
+				if f.Pagina != v.Pagina || pag.Normalizado {
+					w.Header().Set("HX-Replace-Url", v.URL())
+					d.VivoOob = &v
 				}
 			}
 		}
