@@ -16,6 +16,7 @@ import (
 	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/limpeza"
+	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
 	"github.com/BasisTI/orq/internal/runtime"
 )
@@ -175,15 +176,23 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		return ResultadoExecucao{}, err
 	}
 
-	// 1b. US #180 R9: confirma explicitamente ANTES de qualquer reserva, spawn ou envio que o
+	// 1b. US #180 R9/R10: confirma explicitamente ANTES de qualquer reserva, spawn ou envio que o
 	// servidor da Central suporta confirmação atômica com projeção transacional de US/telemetria.
-	// Protege contra servidor antigo (TG-159 v20) e contra colisão de número de versão com outra
-	// branch (ex.: main v21..v25 sem CapacidadesDespacho), falhando com 0 efeitos!
+	// Só classifica como incompatibilidade (`servidor_desatualizado`) quando houver versão/método
+	// sem suporte ou capacidade negada; erros transitórios (banco, autenticação, contexto cancelado,
+	// transporte) são devolvidos com código e orientação originais preservados, sem efeitos!
 	capDesp, capErr := st.CapacidadesDespacho(ctx)
 	if capErr != nil {
-		return ResultadoExecucao{}, erroConflito("servidor_desatualizado",
-			fmt.Sprintf("servidor da Central não oferece confirmação atômica de despacho (CapacidadesDespacho falhou: %v)", capErr),
-			"atualize o orq servidor antes de atualizar os clientes/daemons (orq upgrade)")
+		if errors.Is(capErr, context.Canceled) || errors.Is(capErr, context.DeadlineExceeded) {
+			return ResultadoExecucao{}, capErr
+		}
+		cod := output.AsError(capErr).Code
+		if cod == "servidor_desatualizado" || cod == "metodo_desconhecido" || cod == "nao_encontrado" {
+			return ResultadoExecucao{}, erroConflito("servidor_desatualizado",
+				fmt.Sprintf("servidor da Central não oferece confirmação atômica de despacho (CapacidadesDespacho: %v)", capErr),
+				"atualize o orq servidor antes de atualizar os clientes/daemons (orq upgrade)")
+		}
+		return ResultadoExecucao{}, capErr
 	}
 	if !capDesp.ConfirmacaoAtomicaUS {
 		return ResultadoExecucao{}, erroConflito("servidor_desatualizado",

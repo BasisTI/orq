@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
@@ -1113,64 +1115,149 @@ func TestTG180_R7_EsperaAdministrativaEProjecaoAtomica(t *testing.T) {
 		}
 	})
 
-	// Controle invertido R8 (`entre.json` e `semMotivo.json`): coordenador coloca a US em `wait`
-	// SEM motivo (após `exec` ou direto) entre ReivindicarEnvioDespacho e ConfirmarEnvioDespacho;
-	// a ordenação persistida por evento.id preserva `wait` (com ou sem DefinirEspera depois).
-	for _, comExecAntes := range []bool{true, false} {
-		nome := "R9_entre_wait_sem_motivo_apos_exec_preservado"
-		if !comExecAntes {
-			nome = "R9_semMotivo_wait_direto_apos_envio_preservado"
-		}
-		t.Run(nome, func(t *testing.T) {
-			c := prepararWorkerOcioso(t)
-			stInt := &storeFalhaConfirmarP3{Central: c.st}
-			stInt.hookAntes = func() {
-				ds, e := c.st.ConsultarDespachoExecucao(c.ctx, &c.coord, central.FiltroDespachoExecucao{US: &c.us})
-				if e != nil || len(ds) != 1 {
-					t.Fatalf("consultar despacho: len=%d err=%v", len(ds), e)
+	// Controles invertidos R9 (`direto.json` e `motivo.json` — US #180 R10):
+	// com US ainda em `wait` e despacho em `em_envio` (SEM `exec` preparatório!), pedido explícito
+	// de `wait` (com IDs vigentes ou sem IDs) é preservado tanto na confirmação normal quanto na
+	// reconciliação por recibo após falha, sem gerar eventos repetidos; DefinirEspera posterior e
+	// volta explícita para `exec` funcionam normalmente, com 1 reserva, 1 evento e 1 consumo.
+	for _, comIDs := range []bool{true, false} {
+		for _, viaRecibo := range []bool{false, true} {
+			nome := fmt.Sprintf("R10_wait_direto_sem_exec_ids_%t_recibo_%t", comIDs, viaRecibo)
+			t.Run(nome, func(t *testing.T) {
+				c := prepararWorkerOcioso(t)
+				// Fora da janela de envio pendente, repetir wait continua no-op puro sem eventos extras.
+				evsPre, _ := c.st.Diario(c.ctx, &c.coord, central.FiltroDiario{OndaID: c.onda.ID})
+				if _, altNoOp, errNoOp := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{Status: "wait"}); errNoOp != nil || altNoOp {
+					t.Fatalf("wait fora da janela deveria ser no-op: alt=%t err=%v", altNoOp, errNoOp)
 				}
-				if comExecAntes {
-					if _, alt, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{
-						Status: "exec", ReservaID: ds[0].ReservaID, Geracao: ds[0].ReservaGeracao,
-					}); err != nil || !alt {
-						t.Fatalf("exec explícito antes de wait: alt=%t err=%v", alt, err)
+				evsPosNoOp, _ := c.st.Diario(c.ctx, &c.coord, central.FiltroDiario{OndaID: c.onda.ID})
+				if len(evsPosNoOp) != len(evsPre) {
+					t.Fatalf("wait fora da janela não podia gravar evento no diário: antes=%d depois=%d", len(evsPre), len(evsPosNoOp))
+				}
+
+				executarWaitDireto := func() {
+					_, uIni, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
+					if uIni.Status != "wait" {
+						t.Fatalf("estado inicial deveria ser wait (sem exec preparatório), veio %s", uIni.Status)
 					}
-					if _, alt, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{
-						Status: "wait", ReservaID: ds[0].ReservaID, Geracao: ds[0].ReservaGeracao,
-					}); err != nil || !alt {
-						t.Fatalf("wait explícito sem motivo: alt=%t err=%v", alt, err)
+					ds, e := c.st.ConsultarDespachoExecucao(c.ctx, &c.coord, central.FiltroDespachoExecucao{US: &c.us})
+					if e != nil || len(ds) != 1 || ds[0].Estado != central.DespachoEmEnvio {
+						t.Fatalf("despacho deveria estar em_envio: %+v err=%v", ds, e)
+					}
+					mud := central.MudancaStatus{Status: "wait"}
+					if comIDs {
+						mud.ReservaID = ds[0].ReservaID
+						mud.Geracao = ds[0].ReservaGeracao
+					}
+					// Chama wait direto 2x para provar idempotência (sem duplicar diário nem telemetria).
+					for range 2 {
+						if _, alt, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, mud); err != nil || alt {
+							t.Fatalf("wait direto durante em_envio: alt=%t err=%v", alt, err)
+						}
+					}
+				}
+
+				if !viaRecibo {
+					stInt := &storeFalhaConfirmarP3{Central: c.st, hookAntes: executarWaitDireto}
+					ad := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+					if _, err := despacho.ExecutarDespacho(c.ctx, stInt, &c.coord, c.adaptadores(ad), c.opts); err != nil {
+						t.Fatalf("ExecutarDespacho %s: %v", nome, err)
 					}
 				} else {
-					// Comando explícito sem IDs (exec -> wait sem motivo) após ReivindicarEnvioDespacho
-					// gera evento us.status com id > E_envio e deve ser preservado sem exigir motivo!
-					if _, alt, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{Status: "exec"}); err != nil || !alt {
-						t.Fatalf("exec explícito sem IDs: alt=%t err=%v", alt, err)
+					// Queda antes de ConfirmarEnvioDespacho -> wait direto durante em_envio -> reconciliação por recibo.
+					stJ1 := &storeFalhaConfirmarP3{Central: c.st, falharAntes: true}
+					ad1 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+					if _, err := despacho.ExecutarDespacho(c.ctx, stJ1, &c.coord, c.adaptadores(ad1), c.opts); err == nil {
+						t.Fatal("esperada falha J1 antes de ConfirmarEnvioDespacho")
 					}
-					if _, alt, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{Status: "wait"}); err != nil || !alt {
-						t.Fatalf("wait sem motivo sem IDs: alt=%t err=%v", alt, err)
+					executarWaitDireto()
+					ad2 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+					resRec, errRec := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(ad2), c.opts)
+					if errRec != nil || !resRec.Reconciliada || resRec.EstadoFinal != central.DespachoEnviado {
+						t.Fatalf("reconciliação por recibo %s falhou: res=%+v err=%v", nome, resRec, errRec)
 					}
 				}
-			}
-			ad := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
-			if _, err := despacho.ExecutarDespacho(c.ctx, stInt, &c.coord, c.adaptadores(ad), c.opts); err != nil {
-				t.Fatalf("ExecutarDespacho %s: %v", nome, err)
-			}
-			_, u, err := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if u.Status != "wait" || u.EsperaMotivo != nil || len(u.Telemetria) != 1 || c.sink.total() != 1 {
-				t.Fatalf("%s: wait sem motivo deveria permanecer preservado: status=%s motivo=%v eventos=%d consumos=%d",
-					nome, u.Status, u.EsperaMotivo, len(u.Telemetria), c.sink.total())
-			}
-			// DefinirEspera posterior continua funcionando sobre a US em wait.
-			mot := "motivo posterior ao confirm"
-			uMot, altMot, errMot := c.st.DefinirEspera(c.ctx, &c.coord, c.us, &mot)
-			if errMot != nil || !altMot || uMot.Status != "wait" || uMot.EsperaMotivo == nil || *uMot.EsperaMotivo != mot {
-				t.Fatalf("%s: DefinirEspera posterior falhou: status=%s alt=%t motivo=%v err=%v", nome, uMot.Status, altMot, uMot.EsperaMotivo, errMot)
-			}
-		})
+
+				// Após confirmação/reconciliação: US permanece em wait (sem motivo), 1 reserva, 1 evento, 1 consumo!
+				_, u, err := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resvs, _ := c.st.ListarReservas(c.ctx, central.FiltroReservas{OndaID: c.onda.ID})
+				if u.Status != "wait" || u.EsperaMotivo != nil || len(u.Telemetria) != 1 || c.sink.total() != 1 || len(resvs) != 1 {
+					t.Fatalf("%s: wait direto não preservado: status=%s motivo=%v eventos=%d consumos=%d reservas=%d",
+						nome, u.Status, u.EsperaMotivo, len(u.Telemetria), c.sink.total(), len(resvs))
+				}
+
+				// DefinirEspera posterior grava motivo mantendo status=wait.
+				mot := "motivo apos wait direto"
+				uMot, altMot, errMot := c.st.DefinirEspera(c.ctx, &c.coord, c.us, &mot)
+				if errMot != nil || !altMot || uMot.Status != "wait" || uMot.EsperaMotivo == nil || *uMot.EsperaMotivo != mot {
+					t.Fatalf("%s: DefinirEspera posterior falhou: status=%s alt=%t motivo=%v err=%v", nome, uMot.Status, altMot, uMot.EsperaMotivo, errMot)
+				}
+
+				// Repetição do despacho preserva wait + motivo (0 reenvios, 1 evento).
+				adRep := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+				if _, err := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(adRep), c.opts); err != nil {
+					t.Fatalf("%s: repetição falhou: %v", nome, err)
+				}
+				_, uRep, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
+				if uRep.Status != "wait" || uRep.EsperaMotivo == nil || *uRep.EsperaMotivo != mot || len(uRep.Telemetria) != 1 || c.sink.total() != 1 {
+					t.Fatalf("%s: repetição alterou wait+motivo: status=%s motivo=%v eventos=%d consumos=%d",
+						nome, uRep.Status, uRep.EsperaMotivo, len(uRep.Telemetria), c.sink.total())
+				}
+
+				// Volta explícita posterior para exec com reserva vigente funciona e limpa motivo!
+				ds, _ := c.st.ConsultarDespachoExecucao(c.ctx, &c.coord, central.FiltroDespachoExecucao{US: &c.us})
+				uExec, altExec, errExec := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{
+					Status: "exec", ReservaID: ds[0].ReservaID, Geracao: ds[0].ReservaGeracao,
+				})
+				if errExec != nil || !altExec || uExec.Status != "exec" || uExec.EsperaMotivo != nil {
+					t.Fatalf("%s: volta explícita para exec falhou: status=%s alt=%t motivo=%v err=%v",
+						nome, uExec.Status, altExec, uExec.EsperaMotivo, errExec)
+				}
+			})
+		}
 	}
+
+	// Controle invertido R8 (`entre.json`): exec -> wait sem motivo antes da confirmação.
+	t.Run("R9_entre_wait_sem_motivo_apos_exec_preservado", func(t *testing.T) {
+		c := prepararWorkerOcioso(t)
+		stInt := &storeFalhaConfirmarP3{Central: c.st}
+		stInt.hookAntes = func() {
+			ds, e := c.st.ConsultarDespachoExecucao(c.ctx, &c.coord, central.FiltroDespachoExecucao{US: &c.us})
+			if e != nil || len(ds) != 1 {
+				t.Fatalf("consultar despacho: len=%d err=%v", len(ds), e)
+			}
+			if _, alt, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{
+				Status: "exec", ReservaID: ds[0].ReservaID, Geracao: ds[0].ReservaGeracao,
+			}); err != nil || !alt {
+				t.Fatalf("exec explícito antes de wait: alt=%t err=%v", alt, err)
+			}
+			if _, alt, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{
+				Status: "wait", ReservaID: ds[0].ReservaID, Geracao: ds[0].ReservaGeracao,
+			}); err != nil || !alt {
+				t.Fatalf("wait explícito sem motivo: alt=%t err=%v", alt, err)
+			}
+		}
+		ad := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		if _, err := despacho.ExecutarDespacho(c.ctx, stInt, &c.coord, c.adaptadores(ad), c.opts); err != nil {
+			t.Fatalf("ExecutarDespacho entre: %v", err)
+		}
+		_, u, err := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if u.Status != "wait" || u.EsperaMotivo != nil || len(u.Telemetria) != 1 || c.sink.total() != 1 {
+			t.Fatalf("entre: wait sem motivo deveria permanecer preservado: status=%s motivo=%v eventos=%d consumos=%d",
+				u.Status, u.EsperaMotivo, len(u.Telemetria), c.sink.total())
+		}
+		mot := "motivo posterior ao confirm"
+		uMot, altMot, errMot := c.st.DefinirEspera(c.ctx, &c.coord, c.us, &mot)
+		if errMot != nil || !altMot || uMot.Status != "wait" || uMot.EsperaMotivo == nil || *uMot.EsperaMotivo != mot {
+			t.Fatalf("entre: DefinirEspera posterior falhou: status=%s alt=%t motivo=%v err=%v", uMot.Status, altMot, uMot.EsperaMotivo, errMot)
+		}
+	})
 
 	// Controle invertido R8 (`titular.json`): reconciliação direta na Store/API por titular
 	// divergente é recusada com titular_divergente sem alterar despacho nem US; em seguida o
@@ -1238,6 +1325,92 @@ func TestTG180_R7_EsperaAdministrativaEProjecaoAtomica(t *testing.T) {
 		if u.Status != "exec" || u.Modelo == nil || *u.Modelo != "gpt-6.3-astra" || u.Esforco != nil || u.EsforcoExecutor != nil || len(u.Telemetria) != 1 {
 			t.Fatalf("legado: esforço antigo não podia ser herdado: status=%s mod=%v esf=%v esfExec=%v eventos=%d",
 				u.Status, u.Modelo, u.Esforco, u.EsforcoExecutor, len(u.Telemetria))
+		}
+	})
+}
+
+// Controle invertido R9 (`banco.json` e `mista.json` — US #180 R10):
+// CapacidadesDespacho só devolve servidor_desatualizado em incompatibilidade real de versão/método
+// ou capacidade negada; erros transitórios (503 banco_indisponivel, 401 nao_autenticado,
+// context.Canceled) preservam código e recuperação originais, sem efeitos colaterais!
+func TestTG180_R10_CapacidadesDespachoPreservaErrosTransitorios(t *testing.T) {
+	casos := []struct {
+		httpCode int
+		codSrv   string
+		codEsp   string
+	}{
+		{http.StatusConflict, "servidor_desatualizado", "servidor_desatualizado"},
+		{http.StatusNotFound, "metodo_desconhecido", "servidor_desatualizado"},
+		{http.StatusServiceUnavailable, "banco_indisponivel", "banco_indisponivel"},
+		{http.StatusUnauthorized, "nao_autenticado", "nao_autenticado"},
+	}
+	for _, cfg := range casos {
+		t.Run(cfg.codSrv, func(t *testing.T) {
+			c := novoCenarioR4Desktop(t, "tg-148_executor")
+			var mu sync.Mutex
+			total, outras := 0, 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				total++
+				if !strings.HasSuffix(r.URL.Path, "/CapacidadesDespacho") {
+					outras++
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(cfg.httpCode)
+				fmt.Fprintf(w, `{"error":{"code":%q,"cause":"controle r10","recovery":"orientacao original"}}`, cfg.codSrv)
+			}))
+			defer srv.Close()
+
+			cli, err := api.Novo(srv.URL, api.Opcoes{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cli.Close()
+			ad := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+			_, errDesp := despacho.ExecutarDespacho(c.ctx, cli, &c.coord, c.adaptadores(ad), c.opts)
+			if errDesp == nil {
+				t.Fatalf("esperava erro para %s", cfg.codSrv)
+			}
+			oe := output.AsError(errDesp)
+			if oe.Code != cfg.codEsp {
+				t.Fatalf("código divergente para %s: esperado %q, veio %q (%v)", cfg.codSrv, cfg.codEsp, oe.Code, errDesp)
+			}
+			if cfg.codEsp == "banco_indisponivel" && !strings.Contains(oe.Recovery, "orientacao original") {
+				t.Fatalf("recovery original de banco_indisponivel não preservado: %+v", oe)
+			}
+			mu.Lock()
+			tot, out := total, outras
+			mu.Unlock()
+			if tot != 1 || out != 0 || c.sink.total() != 0 {
+				t.Fatalf("nenhum efeito colateral permitido: total=%d outras=%d consumos=%d", tot, out, c.sink.total())
+			}
+			if ts, _ := c.hc.ListarTerminais(c.ctx, false); len(ts) != 0 {
+				t.Fatalf("nenhum terminal podia ser criado: %+v", ts)
+			}
+		})
+	}
+
+	t.Run("contexto_cancelado_preservado", func(t *testing.T) {
+		c := novoCenarioR4Desktop(t, "tg-148_executor")
+		ctxCanc, cancel := context.WithCancel(c.ctx)
+		cancel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+		cli, err := api.Novo(srv.URL, api.Opcoes{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cli.Close()
+		ad := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		_, errDesp := despacho.ExecutarDespacho(ctxCanc, cli, &c.coord, c.adaptadores(ad), c.opts)
+		if !errors.Is(errDesp, context.Canceled) {
+			t.Fatalf("esperava context.Canceled preservado, veio: %v", errDesp)
+		}
+		if c.sink.total() != 0 {
+			t.Fatalf("0 consumos esperados: %d", c.sink.total())
 		}
 	})
 }

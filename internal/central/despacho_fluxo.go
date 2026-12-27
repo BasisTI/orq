@@ -2241,6 +2241,18 @@ func (s *Store) houveMudancaManualUSDepoisDeEnvioTx(ctx context.Context, tx *tx,
 	if err := rows.Err(); err != nil {
 		return false, err
 	}
+	// US #180 R10: verifica também marca idempotente de `wait` explícito direto (sem mudança de
+	// valor) gravada na mesma transação durante o envio pendente deste despacho.
+	var espDummy int
+	errEsp := tx.QueryRowContext(ctx, `
+		SELECT 1 FROM despacho_efeito_lock WHERE chave = ? LIMIT 1`,
+		fmt.Sprintf("despacho:%d:espera_explicita", despachoID)).Scan(&espDummy)
+	if errEsp == nil {
+		return true, nil
+	}
+	if !semLinha(errEsp) {
+		return false, errEsp
+	}
 	if idEnvio <= 0 {
 		return false, nil
 	}

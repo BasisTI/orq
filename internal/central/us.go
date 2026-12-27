@@ -561,6 +561,32 @@ func (s *Store) aplicarStatusUSTx(ctx context.Context, tx *tx, coord *Coordenado
 		if err = s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.status", detalhe: detalhe}); err != nil {
 			return false, nil, err
 		}
+	} else if m.Status == "wait" && atual.Status == "wait" {
+		// US #180 R10: pedido explícito de `wait` enquanto a US ainda está em `wait` e há envio
+		// pendente (`em_envio` ou `entrega_incerta`) representa intenção real do coordenador.
+		// Registra de forma idempotente na mesma transação (ligado ao envio vigente, sem
+		// gerar eventos repetidos no diário nem telemetria). Fora dessa janela segue no-op puro.
+		var despPendID int64
+		errPend := tx.QueryRowContext(ctx, `
+			SELECT id FROM despacho_execucao
+			WHERE onda_id = ? AND projeto = ? AND ref = ? AND estado IN (?, ?)
+			ORDER BY id DESC LIMIT 1`,
+			alvo.ondaID, alvo.Projeto, alvo.Ref, DespachoEmEnvio, DespachoEntregaIncerta).Scan(&despPendID)
+		if errPend == nil && despPendID > 0 {
+			agoraStr := s.agora()
+			chaveEsp := fmt.Sprintf("despacho:%d:espera_explicita", despPendID)
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO despacho_efeito_lock
+					(chave, titular, despacho_id, estado, resultado_json, vence_em, atualizado_em)
+				VALUES (?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT (chave) DO NOTHING`,
+				chaveEsp, autor(coord, alvo), despPendID,
+				EfeitoConcluido, `{"origem":"wait_explicito"}`, agoraStr, agoraStr); err != nil {
+				return false, nil, err
+			}
+		} else if errPend != nil && !semLinha(errPend) {
+			return false, nil, errPend
+		}
 	}
 	if temRevisao {
 		// A revisão pertence ao ciclo em que foi feita (se estiver reabrindo, novoCiclo; senão atual.Ciclo).

@@ -1235,11 +1235,11 @@ func TestCLIV17AvisoAPISemCorromperJSONStdout(t *testing.T) {
 	for _, caso := range []struct {
 		nome     string
 		binCLI   string
-		binSrv   string // vazio = servidor in-process atual (v20)
+		binSrv   string // vazio = servidor in-process atual (api.Versao)
 		espAviso string
 	}{
 		{nome: "cli_v17_contra_srv_v18", binCLI: binV17, binSrv: binV18, espAviso: "fala a v18"},
-		{nome: "cli_v18_contra_srv_v20", binCLI: binV18, binSrv: "", espAviso: "fala a v20"},
+		{nome: fmt.Sprintf("cli_v18_contra_srv_v%d", api.Versao), binCLI: binV18, binSrv: "", espAviso: fmt.Sprintf("fala a v%d", api.Versao)},
 	} {
 		t.Run(caso.nome, func(t *testing.T) {
 			banco := pgteste.Novo(t)
