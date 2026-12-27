@@ -758,6 +758,8 @@ func TestHistoricoMedicaoAntesEDepois(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctxAna := popularMassaHistorico(t, stSetup, context.Background())
+	// Restaura o relógio real antes de criar a sessão (stAntes/stDepois validam contra time.Now()).
+	stSetup.Now = time.Now
 	// Cria sessão autenticada real da Ana para percorrer o middleware completo (auth + CSP + headers).
 	segSessao, err := stSetup.CriarSessao(context.Background(), "ana", "x.e30.y", 24*time.Hour)
 	if err != nil {
