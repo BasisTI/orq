@@ -574,14 +574,23 @@ func (s *Store) aplicarStatusUSTx(ctx context.Context, tx *tx, coord *Coordenado
 			alvo.ondaID, alvo.Projeto, alvo.Ref, DespachoEmEnvio, DespachoEntregaIncerta).Scan(&despPendID)
 		if errPend == nil && despPendID > 0 {
 			agoraStr := s.agora()
-			chaveEsp := fmt.Sprintf("despacho:%d:espera_explicita", despPendID)
+			chaveEsp := chaveEsperaExplicitaDespacho(despPendID)
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO despacho_efeito_lock
 					(chave, titular, despacho_id, estado, resultado_json, vence_em, atualizado_em)
 				VALUES (?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT (chave) DO NOTHING`,
+				ON CONFLICT (chave) DO UPDATE SET
+					titular = EXCLUDED.titular,
+					despacho_id = EXCLUDED.despacho_id,
+					estado = EXCLUDED.estado,
+					resultado_json = EXCLUDED.resultado_json,
+					vence_em = EXCLUDED.vence_em,
+					atualizado_em = EXCLUDED.atualizado_em
+				WHERE despacho_efeito_lock.despacho_id IS DISTINCT FROM EXCLUDED.despacho_id
+				   OR despacho_efeito_lock.estado <> EXCLUDED.estado
+				   OR despacho_efeito_lock.resultado_json IS DISTINCT FROM EXCLUDED.resultado_json`,
 				chaveEsp, autor(coord, alvo), despPendID,
-				EfeitoConcluido, `{"origem":"wait_explicito"}`, agoraStr, agoraStr); err != nil {
+				EfeitoConcluido, origemEsperaExplicitaJSON, agoraStr, agoraStr); err != nil {
 				return false, nil, err
 			}
 		} else if errPend != nil && !semLinha(errPend) {

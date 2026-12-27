@@ -516,11 +516,13 @@ type storeFalhaConfirmarP3 struct {
 	cancelarAntes  context.CancelFunc
 	cancelarDepois context.CancelFunc
 	ultimoConfirm  string
+	ultimoToken    string
 }
 
 func (s *storeFalhaConfirmarP3) ConfirmarEnvioDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoConfirmacaoEnvioDespacho) (central.DespachoExecucao, error) {
 	s.mu.Lock()
 	s.ultimoConfirm = p.Resultado
+	s.ultimoToken = p.TokenEnvio
 	fAntes := s.falharAntes
 	fPos := s.falharPosComm
 	hook := s.hookAntes
@@ -1411,6 +1413,135 @@ func TestTG180_R10_CapacidadesDespachoPreservaErrosTransitorios(t *testing.T) {
 		}
 		if c.sink.total() != 0 {
 			t.Fatalf("0 consumos esperados: %d", c.sink.total())
+		}
+	})
+}
+
+// Reproduz e valida os cenários R10/R11 (`lock.json`, `liberar.json` e `incerta.json` — US #180 #510):
+// tanto em `em_envio` quanto em `entrega_incerta`, RPCs genéricos de lock sobre
+// `despacho:<id>:espera_explicita` são recusados (`efeito_reservado_interno`) sem forjar nem
+// apagar espera; reconciliação por recibo preserva o estado correto com 1 reserva, 1 evento e 1 consumo.
+func TestTG180_R11_EsperaDiretaInternaControlesIncertaELockLiberar(t *testing.T) {
+	prepararQueda := func(t *testing.T, estadoIncerto bool) (*cenarioR4Desktop, central.DespachoExecucao, string) {
+		t.Helper()
+		c := novoCenarioR4Desktop(t, "tg-148_executor")
+		_, _, tm := prepararLancamentoParcialP2(t, c)
+		tm.Reported = true
+		tm.StatusState = "idle"
+		definirEstadoTerminalFalso(c, tm)
+		stJ1 := &storeFalhaConfirmarP3{Central: c.st, falharAntes: true}
+		ad1 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		if _, err := despacho.ExecutarDespacho(c.ctx, stJ1, &c.coord, c.adaptadores(ad1), c.opts); err == nil {
+			t.Fatal("esperada falha J1 antes de ConfirmarEnvioDespacho")
+		}
+		ds, err := c.st.ConsultarDespachoExecucao(c.ctx, &c.coord, central.FiltroDespachoExecucao{US: &c.us})
+		if err != nil || len(ds) != 1 || ds[0].Estado != central.DespachoEmEnvio {
+			t.Fatalf("despacho deveria estar em_envio: %+v err=%v", ds, err)
+		}
+		d := ds[0]
+		if estadoIncerto {
+			d, err = c.st.ConfirmarEnvioDespacho(c.ctx, &c.coord, c.us, central.PedidoConfirmacaoEnvioDespacho{
+				ID: d.ID, TitularExecucao: d.TitularExecucao, TokenEnvio: stJ1.ultimoToken, Resultado: "nao_confirmado", Motivo: "controle_r11_incerta",
+			})
+			if err != nil || d.Estado != central.DespachoEntregaIncerta {
+				t.Fatalf("esperava entrega_incerta: %+v err=%v", d, err)
+			}
+		}
+		return c, d, tm.Address
+	}
+
+	for _, incerto := range []bool{false, true} {
+		fase := "em_envio"
+		if incerto {
+			fase = "entrega_incerta"
+		}
+
+		// Caso lock.json: sem pedir wait, tentar reivindicar a chave interna é recusado e reconciliação vai a exec.
+		t.Run(fase+"_lock_recusado_e_reconcilia_exec", func(t *testing.T) {
+			c, d, paneAlvo := prepararQueda(t, incerto)
+			chave := fmt.Sprintf("despacho:%d:espera_explicita", d.ID)
+			if _, err := c.st.ReivindicarEfeitoDespacho(c.ctx, &c.coord, central.PedidoEfeitoDespacho{
+				Chave: chave, Titular: d.TitularExecucao, DespachoID: &d.ID,
+			}); output.AsError(err).Code != "efeito_reservado_interno" {
+				t.Fatalf("esperado efeito_reservado_interno, veio: %v", err)
+			}
+			ad2 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+			res, err := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(ad2), c.opts)
+			if err != nil || !res.Reconciliada || res.EstadoFinal != central.DespachoEnviado {
+				t.Fatalf("reconciliação falhou: res=%+v err=%v", res, err)
+			}
+			_, u, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
+			resvs, _ := c.st.ListarReservas(c.ctx, central.FiltroReservas{OndaID: c.onda.ID})
+			if u.Status != "exec" || u.PaneID == nil || *u.PaneID != paneAlvo || u.Papel == nil || *u.Papel != "implementacao" ||
+				len(u.Telemetria) != 1 || c.sink.total() != 1 || len(resvs) != 1 {
+				t.Fatalf("%s lock: estado final inesperado: status=%s pane=%v papel=%v ev=%d cons=%d res=%d",
+					fase, u.Status, u.PaneID, u.Papel, len(u.Telemetria), c.sink.total(), len(resvs))
+			}
+		})
+
+		// Caso liberar.json: 2x wait direto -> tentar reivindicar/liberar chave interna é recusado -> reconciliação mantém wait.
+		t.Run(fase+"_liberar_recusado_e_preserva_wait", func(t *testing.T) {
+			c, d, _ := prepararQueda(t, incerto)
+			for range 2 {
+				if _, alt, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{
+					Status: "wait", ReservaID: d.ReservaID, Geracao: d.ReservaGeracao,
+				}); err != nil || alt {
+					t.Fatalf("wait direto: alt=%t err=%v", alt, err)
+				}
+			}
+			chave := fmt.Sprintf("despacho:%d:espera_explicita", d.ID)
+			if _, err := c.st.ReivindicarEfeitoDespacho(c.ctx, &c.coord, central.PedidoEfeitoDespacho{
+				Chave: chave, Titular: d.TitularExecucao, DespachoID: &d.ID,
+			}); output.AsError(err).Code != "efeito_reservado_interno" {
+				t.Fatalf("ReivindicarEfeitoDespacho deveria falhar com efeito_reservado_interno, veio: %v", err)
+			}
+			if _, err := c.st.ConcluirEfeitoDespacho(c.ctx, &c.coord, central.PedidoEfeitoDespacho{
+				Chave: chave, Titular: d.TitularExecucao, DespachoID: &d.ID, Liberar: true,
+			}); output.AsError(err).Code != "efeito_reservado_interno" {
+				t.Fatalf("ConcluirEfeitoDespacho(Liberar=true) deveria falhar com efeito_reservado_interno, veio: %v", err)
+			}
+			ad2 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+			res, err := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(ad2), c.opts)
+			if err != nil || !res.Reconciliada || res.EstadoFinal != central.DespachoEnviado {
+				t.Fatalf("reconciliação falhou: res=%+v err=%v", res, err)
+			}
+			_, u, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
+			resvs, _ := c.st.ListarReservas(c.ctx, central.FiltroReservas{OndaID: c.onda.ID})
+			if u.Status != "wait" || len(u.Telemetria) != 1 || c.sink.total() != 1 || len(resvs) != 1 {
+				t.Fatalf("%s liberar: wait deveria ser preservado: status=%s ev=%d cons=%d res=%d",
+					fase, u.Status, len(u.Telemetria), c.sink.total(), len(resvs))
+			}
+			// Volta explícita posterior para exec funciona.
+			uExec, altExec, errExec := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{
+				Status: "exec", ReservaID: d.ReservaID, Geracao: d.ReservaGeracao,
+			})
+			if errExec != nil || !altExec || uExec.Status != "exec" {
+				t.Fatalf("volta explícita para exec falhou: status=%s alt=%t err=%v", uExec.Status, altExec, errExec)
+			}
+		})
+	}
+
+	// Controle em entrega_incerta: wait seguido de exec explícito termina em exec.
+	t.Run("entrega_incerta_wait_seguido_de_exec", func(t *testing.T) {
+		c, d, _ := prepararQueda(t, true)
+		if _, _, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{
+			Status: "wait", ReservaID: d.ReservaID, Geracao: d.ReservaGeracao,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, alt, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{
+			Status: "exec", ReservaID: d.ReservaID, Geracao: d.ReservaGeracao,
+		}); err != nil || !alt {
+			t.Fatalf("exec explícito após wait em entrega_incerta: alt=%t err=%v", alt, err)
+		}
+		ad2 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		res, err := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(ad2), c.opts)
+		if err != nil || !res.Reconciliada || res.EstadoFinal != central.DespachoEnviado {
+			t.Fatalf("reconciliação falhou: res=%+v err=%v", res, err)
+		}
+		_, u, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
+		if u.Status != "exec" || len(u.Telemetria) != 1 || c.sink.total() != 1 {
+			t.Fatalf("esperado exec com 1 evento e 1 consumo: status=%s ev=%d cons=%d", u.Status, len(u.Telemetria), c.sink.total())
 		}
 	})
 }

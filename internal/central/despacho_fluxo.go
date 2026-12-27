@@ -1149,6 +1149,11 @@ func (s *Store) ReivindicarEfeitoDespacho(ctx context.Context, coord *Coordenado
 		if err := s.validarAutoridadeEfeito(ctx, tx, coord, p); err != nil {
 			return err
 		}
+		if ehChaveInternaDespacho(chave) {
+			return conflito("efeito_reservado_interno",
+				fmt.Sprintf("efeito %q é reservado à escrita interna da Central e não pode ser reivindicado", chave),
+				"registre a decisão pelo comando de status da US")
+		}
 		agora := s.Now().UTC()
 		agoraStr := agora.Format(time.RFC3339)
 		venceStr := agora.Add(time.Duration(ttl) * time.Second).Format(time.RFC3339)
@@ -1228,6 +1233,17 @@ func (s *Store) ReivindicarEfeitoDespacho(ctx context.Context, coord *Coordenado
 	return out, err
 }
 
+const origemEsperaExplicitaJSON = `{"origem":"wait_explicito"}`
+
+func chaveEsperaExplicitaDespacho(despachoID int64) string {
+	return fmt.Sprintf("despacho:%d:espera_explicita", despachoID)
+}
+
+func ehChaveInternaDespacho(chave string) bool {
+	norm := strings.ToLower(strings.TrimSpace(chave))
+	return strings.HasPrefix(norm, "despacho:") && strings.HasSuffix(norm, ":espera_explicita")
+}
+
 func ehEfeitoImutavelDespacho(chave string) bool {
 	return strings.HasPrefix(chave, "despacho:") &&
 		(strings.HasSuffix(chave, ":identidade_hc") ||
@@ -1250,6 +1266,16 @@ func (s *Store) ConcluirEfeitoDespacho(ctx context.Context, coord *Coordenador, 
 	}
 	var out EfeitoDespachoLock
 	err := s.escrever(ctx, func(tx *tx) error {
+		if ehChaveInternaDespacho(chave) {
+			if (p.DespachoID != nil && *p.DespachoID > 0) || p.US != nil || p.OndaID > 0 {
+				if err := s.validarAutoridadeEfeito(ctx, tx, coord, p); err != nil {
+					return err
+				}
+			}
+			return conflito("efeito_reservado_interno",
+				fmt.Sprintf("efeito %q é reservado à escrita interna da Central e não pode ser concluído nem liberado", chave),
+				"registre a decisão pelo comando de status da US")
+		}
 		var atualTitular, atualEstado string
 		var atualRes sql.NullString
 		var dispID sql.NullInt64
@@ -2241,12 +2267,15 @@ func (s *Store) houveMudancaManualUSDepoisDeEnvioTx(ctx context.Context, tx *tx,
 	if err := rows.Err(); err != nil {
 		return false, err
 	}
-	// US #180 R10: verifica também marca idempotente de `wait` explícito direto (sem mudança de
-	// valor) gravada na mesma transação durante o envio pendente deste despacho.
+	// US #180 R10/R11: verifica marca interna idempotente de `wait` explícito direto gravada
+	// por aplicarStatusUSTx durante o envio pendente deste despacho, exigindo vínculo exato
+	// com despacho_id, estado concluído e origem interna.
 	var espDummy int
 	errEsp := tx.QueryRowContext(ctx, `
-		SELECT 1 FROM despacho_efeito_lock WHERE chave = ? LIMIT 1`,
-		fmt.Sprintf("despacho:%d:espera_explicita", despachoID)).Scan(&espDummy)
+		SELECT 1 FROM despacho_efeito_lock
+		WHERE chave = ? AND despacho_id = ? AND estado = ? AND resultado_json = ?
+		LIMIT 1`,
+		chaveEsperaExplicitaDespacho(despachoID), despachoID, EfeitoConcluido, origemEsperaExplicitaJSON).Scan(&espDummy)
 	if errEsp == nil {
 		return true, nil
 	}

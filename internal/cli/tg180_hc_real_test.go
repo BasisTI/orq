@@ -22,6 +22,7 @@ import (
 	"github.com/BasisTI/orq/internal/despacho"
 	"github.com/BasisTI/orq/internal/enriquecer"
 	"github.com/BasisTI/orq/internal/limpeza"
+	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/pendencias"
 	"github.com/BasisTI/orq/internal/pgteste"
 	"github.com/BasisTI/orq/internal/refs"
@@ -1346,6 +1347,280 @@ done
 	usSnap := snapPos.Coordenadores[0].Ondas[0].US[0]
 	if usSnap.Status != "exec" || usSnap.PaneID == nil || *usSnap.PaneID != tmWorker.Address || usSnap.Papel == nil || *usSnap.Papel != "implementacao" {
 		t.Fatalf("recibo invertido: snapshot da US divergente: status=%s pane=%v papel=%v", usSnap.Status, usSnap.PaneID, usSnap.Papel)
+	}
+}
+
+// Exercita os dois cenários da revisão R10 (`lock.json` e `liberar.json` — US #180 #510)
+// de ponta a ponta via servidor HTTP/Unix real (`apiteste.ServidorUnix`) e `hc 0.1.23` real isolado:
+//   - lock: sem pedir wait, ReivindicarEfeitoDespacho na chave interna é recusado via RPC
+//     (`efeito_reservado_interno`) e a reconciliação por recibo termina em exec com pane e papel;
+//   - liberar: após 2x wait direto, ReivindicarEfeitoDespacho e ConcluirEfeitoDespacho(Liberar=true)
+//     são recusados via RPC e a reconciliação mantém wait; ambos com 1 despacho, 1 reserva, 1 evento e 1 consumo.
+func TestTG180_R11_EsperaInternaViaAPIServidorEHcReal(t *testing.T) {
+	hcBin := localizarHCTG180(t)
+
+	for _, modo := range []string{"lock", "liberar"} {
+		t.Run(modo, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer cancel()
+
+			hcSockRoot, err := os.MkdirTemp("/tmp", "h180r11-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(hcSockRoot) })
+
+			root := t.TempDir()
+			binDir := filepath.Join(root, "bin")
+			if err := os.MkdirAll(binDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			orqReal := compilarOrqRealTG180(t, binDir)
+			cfgDir := filepath.Join(root, "cfg")
+			hcStateDir := filepath.Join(hcSockRoot, "s")
+			runDir := filepath.Join(hcSockRoot, "r")
+			orqStateDir := filepath.Join(hcSockRoot, "o")
+			trabDir := filepath.Join(root, "trab")
+			wtDir := filepath.Join(root, "wt")
+			tmpLimp := filepath.Join(root, "tmp")
+			for _, d := range []string{cfgDir, hcStateDir, runDir, orqStateDir, trabDir, wtDir, tmpLimp} {
+				if err := os.MkdirAll(d, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			sessao := fmt.Sprintf("r11-%s-%d", modo, time.Now().UnixNano()%1_000_000_000)
+			hcEnvMap := map[string]string{
+				"HC_SESSION": sessao, "HC_SOCKET": "",
+				"XDG_CONFIG_HOME": cfgDir, "XDG_STATE_HOME": hcStateDir, "XDG_RUNTIME_DIR": runDir,
+			}
+			var hcEnvExtra []string
+			for k, v := range hcEnvMap {
+				hcEnvExtra = append(hcEnvExtra, k+"="+v)
+			}
+			var corePID int64
+			var termos []string
+			t.Cleanup(func() {
+				if corePID <= 0 {
+					return
+				}
+				ctxS, cS := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cS()
+				for _, a := range termos {
+					k := exec.CommandContext(ctxS, hcBin, "kill", a)
+					k.Env = aplicarEnvTG180(os.Environ(), hcEnvMap)
+					_ = k.Run()
+				}
+				stop := exec.CommandContext(ctxS, hcBin, "server", "stop")
+				stop.Env = aplicarEnvTG180(os.Environ(), hcEnvMap)
+				_ = stop.Run()
+				dl := time.Now().Add(3 * time.Second)
+				for time.Now().Before(dl) {
+					if syscall.Kill(int(corePID), 0) != nil {
+						return
+					}
+					time.Sleep(30 * time.Millisecond)
+				}
+				t.Errorf("core isolado r11/%s (pid=%d) ainda vivo após stop", modo, corePID)
+			})
+
+			hcReal := &runtime.HerdrCore{
+				Ferramentas: enriquecer.Ferramentas{
+					Env: func(k string) string {
+						if k == "ORQ_HC_BIN" {
+							return hcBin
+						}
+						if v, ok := hcEnvMap[k]; ok {
+							return v
+						}
+						return os.Getenv(k)
+					},
+					Timeout: 10 * time.Second,
+				},
+				Sessao: sessao, DirEstado: orqStateDir, EnvExtra: hcEnvExtra,
+			}
+			infoCore, err := hcReal.CoreInfo(ctx)
+			if err != nil || infoCore.PID <= 0 {
+				t.Fatalf("CoreInfo r11/%s: %+v err=%v", modo, infoCore, err)
+			}
+			corePID = infoCore.PID
+
+			dbURL := pgteste.Novo(t)
+			srvURL := apiteste.ServidorUnix(t, dbURL)
+			envCLI := map[string]string{
+				"ORQ_SERVIDOR_URL": srvURL, "ORQ_STATE_DIR": orqStateDir, "ORQ_TRABALHO_DIR": trabDir,
+				"ORQ_RUNTIME": central.RuntimeHerdrCore, "ORQ_HC_BIN": hcBin,
+				"HC_SESSION": sessao, "HC_SOCKET": "",
+				"XDG_CONFIG_HOME": cfgDir, "XDG_STATE_HOME": hcStateDir, "XDG_RUNTIME_DIR": runDir,
+				"ORQ_LIMPEZA_AUTOMATICA": "0",
+			}
+			ok(t, envCLI, "coord", "registrar", "coord-r11", "--runtime", central.RuntimeHerdrCore, "--canal", sessao, "--pane", "t0", "--core-id", infoCore.CoreID)
+			ok(t, envCLI, "onda", "criar", "Onda R11", "--nome", "onda-r11", "--us", "orq/184", "--coord", "coord-r11")
+
+			app := &App{Env: func(k string) string { return envCLI[k] }}
+			st, err := app.store(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			coords, _ := st.ListarCoords(ctx)
+			coord := coords[0]
+			snapIni, _ := st.SnapshotProprio(ctx, false)
+			onda := snapIni.Coordenadores[0].Ondas[0]
+
+			workerLog := filepath.Join(root, "worker-r11.log")
+			workerScript := filepath.Join(binDir, "agy")
+			if err := os.WriteFile(workerScript, []byte(fmt.Sprintf(`#!/bin/sh
+printf 'model: gemini-4-neon-medium\n'
+sleep 0.5
+printf '\033]7501;state=idle\007'
+while IFS= read -r line; do
+  printf '\033]7501;state=working\007'
+  printf '%%s\n' "$line" >> %q
+  printf 'CONSUMIDO_R11\n'
+  sleep 0.1
+  printf '\033]7501;state=idle\007'
+done
+`, workerLog)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			usRef := refs.US{Projeto: "orq", Ref: 184}
+			sha := strings.Repeat("e", 40)
+			opts := despacho.OpcoesExecutar{
+				US: usRef, OndaID: onda.ID, OndaNome: onda.Nome, Rodada: 1, Papel: "implementacao",
+				Tentativa: 1, VersaoEntrega: 1, SHA: sha,
+				Contrato: central.ContratoDespacho{
+					VersaoContrato: "1.0", Politica: "separacao-familias-v1", HashPolitica: "sha256:r11",
+					Status: "selecionado", Onda: fmt.Sprintf("%d", onda.ID), Projeto: "orq", US: "TG-184",
+					Papel: "implementacao", Rodada: 1, SHA: sha,
+					EscopoAutorizacao: &central.EscopoAutorizacao{Escopo: "mr-pronta"},
+					Escolhido:         &central.ModeloContrato{Alias: "implementacao-padrao", Harness: "agy", Modelo: "gemini-4-neon-medium", Esforco: "medium", Familia: "gemini"},
+				},
+				TitularExecucao: "tit-r11-" + modo, TTLReserva: 5 * time.Minute,
+				RepoDir: wtDir, WorktreeDir: wtDir, Branch: "TG-180",
+				WorkspaceID: infoCore.CoreID, AgenteNome: "tg-184_executor", PromptTexto: "prompt-r11-" + modo,
+				ModeloObservado: "gemini-4-neon-medium", EsforcoObservado: "medium", FamiliaObservada: "gemini",
+				RaizesLimpeza: limpeza.Raizes{Trabalho: trabDir, Tmp: tmpLimp},
+			}
+
+			// 0. Inicia worker real e aguarda OSC 7501 idle.
+			adIni := &despacho.ExecHerdrCore{
+				Core: hcReal, Cwd: wtDir,
+				EnvWorker:    map[string]string{"PATH": binDir + ":" + os.Getenv("PATH")},
+				OrqBin:       orqReal,
+				UsarReceptor: true,
+			}
+			if _, err0 := despacho.ExecutarDespacho(ctx, st, &coord, despacho.Adaptadores{
+				Herdr: adIni, Git: &fakeGitTG180{headSHA: sha, branch: "TG-180"},
+			}, opts); err0 == nil || !strings.Contains(err0.Error(), "agente_ocupado") {
+				t.Fatalf("r11/%s 1o despacho deveria parar em agente_ocupado, veio: %v", modo, err0)
+			}
+			var tmWorker runtime.TerminalInfo
+			dlIdle := time.Now().Add(5 * time.Second)
+			for time.Now().Before(dlIdle) {
+				ts, _ := hcReal.ListarTerminais(ctx, false)
+				for _, tm := range ts {
+					if tm.Labels["orq.agente"] == "tg-184_executor" {
+						tmWorker = tm
+						break
+					}
+				}
+				if tmWorker.Address != "" && tmWorker.Reported && tmWorker.Status == "idle" {
+					break
+				}
+				time.Sleep(40 * time.Millisecond)
+			}
+			if tmWorker.Address == "" || tmWorker.Status != "idle" {
+				t.Fatalf("r11/%s worker real não atingiu idle: %+v", modo, tmWorker)
+			}
+			termos = append(termos, tmWorker.Address)
+
+			// 1. Intercepta ConfirmarEnvioDespacho após entrega real ao worker via hc 0.1.23.
+			stQueda := &storeQuedaConfirmarR6{Central: st}
+			ad1 := &despacho.ExecHerdrCore{
+				Core: hcReal, Cwd: wtDir,
+				EnvWorker:    map[string]string{"PATH": binDir + ":" + os.Getenv("PATH")},
+				OrqBin:       orqReal,
+				UsarReceptor: true,
+			}
+			if _, errQ := despacho.ExecutarDespacho(ctx, stQueda, &coord, despacho.Adaptadores{
+				Herdr: ad1, Git: &fakeGitTG180{headSHA: sha, branch: "TG-180"},
+			}, opts); errQ == nil || stQueda.ultimoResultado != "entregue" {
+				t.Fatalf("r11/%s: esperada queda pós-entregue, err=%v resultado=%q", modo, errQ, stQueda.ultimoResultado)
+			}
+
+			ds, err := st.ConsultarDespachoExecucao(ctx, &coord, central.FiltroDespachoExecucao{US: &usRef})
+			if err != nil || len(ds) != 1 || ds[0].Estado != central.DespachoEmEnvio {
+				t.Fatalf("r11/%s: despacho deveria estar em_envio: %+v err=%v", modo, ds, err)
+			}
+			d := ds[0]
+			chaveEsp := fmt.Sprintf("despacho:%d:espera_explicita", d.ID)
+
+			// 2. Executa ataque pelo RPC real da API.
+			if modo == "lock" {
+				if _, err := st.ReivindicarEfeitoDespacho(ctx, &coord, central.PedidoEfeitoDespacho{
+					Chave: chaveEsp, Titular: d.TitularExecucao, DespachoID: &d.ID,
+				}); output.AsError(err).Code != "efeito_reservado_interno" {
+					t.Fatalf("r11/lock: RPC deveria recusar com efeito_reservado_interno, veio: %v", err)
+				}
+			} else {
+				for range 2 {
+					if _, alt, err := st.AtualizarStatus(ctx, &coord, usRef, central.MudancaStatus{
+						Status: "wait", ReservaID: d.ReservaID, Geracao: d.ReservaGeracao,
+					}); err != nil || alt {
+						t.Fatalf("r11/liberar: wait direto: alt=%t err=%v", alt, err)
+					}
+				}
+				if _, err := st.ReivindicarEfeitoDespacho(ctx, &coord, central.PedidoEfeitoDespacho{
+					Chave: chaveEsp, Titular: d.TitularExecucao, DespachoID: &d.ID,
+				}); output.AsError(err).Code != "efeito_reservado_interno" {
+					t.Fatalf("r11/liberar: Reivindicar via RPC deveria falhar com efeito_reservado_interno, veio: %v", err)
+				}
+				if _, err := st.ConcluirEfeitoDespacho(ctx, &coord, central.PedidoEfeitoDespacho{
+					Chave: chaveEsp, Titular: d.TitularExecucao, DespachoID: &d.ID, Liberar: true,
+				}); output.AsError(err).Code != "efeito_reservado_interno" {
+					t.Fatalf("r11/liberar: Liberar via RPC deveria falhar com efeito_reservado_interno, veio: %v", err)
+				}
+			}
+
+			// 3. Retoma por recibo em novo ExecHerdrCore e valida estado final.
+			ad2 := &despacho.ExecHerdrCore{
+				Core: hcReal, Cwd: wtDir,
+				EnvWorker:    map[string]string{"PATH": binDir + ":" + os.Getenv("PATH")},
+				OrqBin:       orqReal,
+				UsarReceptor: true,
+			}
+			resRec, errRec := despacho.ExecutarDespacho(ctx, st, &coord, despacho.Adaptadores{
+				Herdr: ad2, Git: &fakeGitTG180{headSHA: sha, branch: "TG-180"},
+			}, opts)
+			if errRec != nil || !resRec.Reconciliada || resRec.EstadoFinal != central.DespachoEnviado {
+				t.Fatalf("r11/%s: reconciliação falhou: res=%+v err=%v", modo, resRec, errRec)
+			}
+			linhas := lerLinhasNaoVaziasTG180(t, workerLog)
+			if len(linhas) != 1 {
+				t.Fatalf("r11/%s: esperado 1 consumo no worker real, houve %d", modo, len(linhas))
+			}
+			_, usPos, err := st.LocalizarUS(ctx, &coord, usRef)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resvs, _ := st.ListarReservas(ctx, central.FiltroReservas{OndaID: onda.ID})
+			dsFim, _ := st.ConsultarDespachoExecucao(ctx, &coord, central.FiltroDespachoExecucao{US: &usRef})
+			if len(resvs) != 1 || len(dsFim) != 1 || len(usPos.Telemetria) != 1 {
+				t.Fatalf("r11/%s: esperado 1 reserva, 1 despacho, 1 evento: res=%d desp=%d ev=%d",
+					modo, len(resvs), len(dsFim), len(usPos.Telemetria))
+			}
+			if modo == "lock" {
+				if usPos.Status != "exec" || usPos.PaneID == nil || *usPos.PaneID == "" || usPos.Papel == nil || *usPos.Papel != "implementacao" {
+					t.Fatalf("r11/lock: esperado exec com pane e papel: status=%s pane=%v papel=%v", usPos.Status, usPos.PaneID, usPos.Papel)
+				}
+			} else {
+				if usPos.Status != "wait" {
+					t.Fatalf("r11/liberar: esperado wait preservado, veio %s", usPos.Status)
+				}
+			}
+		})
 	}
 }
 
