@@ -37,78 +37,90 @@ type PaginaHistoricoWeb struct {
 // REPEATABLE READ, preservando as regras de visibilidade de Snapshot(false) sem carregar detalhes
 // de coordenadores, US ou pendências.
 func (s *Store) ResumoCabecalhoWeb(ctx context.Context) (ResumoCabecalhoWeb, error) {
-	out := ResumoCabecalhoWeb{
-		Projetos: []ProjetoAbaWeb{},
-		Maquinas: []Maquina{},
-	}
+	var out ResumoCabecalhoWeb
 	err := s.ler(ctx, func(tx *tx) error {
-		filtroDonoOnda, argsDonoOnda := condicaoDono(ctx, "o.dono_id")
-		filtroMaqOnda, argsMaqOnda, err := condicaoMaquina(ctx, tx, "o.maquina_id")
+		var err error
+		out, err = lerResumoAbasWeb(ctx, tx)
 		if err != nil {
 			return err
 		}
-		argsOnda := make([]any, 0, len(argsDonoOnda)+len(argsMaqOnda))
-		argsOnda = append(argsOnda, argsDonoOnda...)
-		argsOnda = append(argsOnda, argsMaqOnda...)
-
-		if err := tx.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM onda o WHERE o.encerrada_em IS NULL`+filtroDonoOnda+filtroMaqOnda,
-			argsOnda...,
-		).Scan(&out.TotalOndasAbertas); err != nil {
-			return err
-		}
-
-		rows, err := tx.QueryContext(ctx,
-			`SELECT u.projeto, COUNT(DISTINCT o.id), COALESCE(pt.indice, 0)
-			FROM onda o
-			JOIN us u ON u.onda_id = o.id
-			LEFT JOIN projeto_tom pt ON pt.projeto = u.projeto
-			WHERE o.encerrada_em IS NULL`+filtroDonoOnda+filtroMaqOnda+`
-			GROUP BY u.projeto, pt.indice
-			ORDER BY u.projeto`,
-			argsOnda...,
-		)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var p ProjetoAbaWeb
-			if err := rows.Scan(&p.Projeto, &p.Ondas, &p.Indice); err != nil {
-				rows.Close()
-				return err
-			}
-			out.Projetos = append(out.Projetos, p)
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-
-		filtroDonoPend, argsDonoPend := condicaoDono(ctx, "onda.dono_id")
-		filtroMaqPend, argsMaqPend, err := condicaoMaquina(ctx, tx, "onda.maquina_id")
-		if err != nil {
-			return err
-		}
-		argsPend := make([]any, 0, len(argsDonoPend)+len(argsMaqPend))
-		argsPend = append(argsPend, argsDonoPend...)
-		argsPend = append(argsPend, argsMaqPend...)
-
-		if err := tx.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM pendencia p
-			JOIN us ON us.projeto = p.projeto AND us.ref = p.ref
-			JOIN onda ON onda.id = us.onda_id
-			WHERE p.aberta AND p.respondida_em IS NULL`+filtroDonoPend+filtroMaqPend,
-			argsPend...,
-		).Scan(&out.PendenciasAbertas); err != nil {
-			return err
-		}
-
 		out.Maquinas, err = s.maquinasVisiveis(ctx, tx)
 		return err
 	})
 	return out, err
+}
+
+// lerResumoAbasWeb lê os contadores das abas (Todos, projetos com onda aberta visível e
+// pendências abertas sem resposta) na transação corrente, sem carregar máquinas.
+func lerResumoAbasWeb(ctx context.Context, tx *tx) (ResumoCabecalhoWeb, error) {
+	out := ResumoCabecalhoWeb{
+		Projetos: []ProjetoAbaWeb{},
+		Maquinas: []Maquina{},
+	}
+	filtroDonoOnda, argsDonoOnda := condicaoDono(ctx, "o.dono_id")
+	filtroMaqOnda, argsMaqOnda, err := condicaoMaquina(ctx, tx, "o.maquina_id")
+	if err != nil {
+		return out, err
+	}
+	argsOnda := make([]any, 0, len(argsDonoOnda)+len(argsMaqOnda))
+	argsOnda = append(argsOnda, argsDonoOnda...)
+	argsOnda = append(argsOnda, argsMaqOnda...)
+
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM onda o WHERE o.encerrada_em IS NULL`+filtroDonoOnda+filtroMaqOnda,
+		argsOnda...,
+	).Scan(&out.TotalOndasAbertas); err != nil {
+		return out, err
+	}
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT u.projeto, COUNT(DISTINCT o.id), COALESCE(pt.indice, 0)
+		FROM onda o
+		JOIN us u ON u.onda_id = o.id
+		LEFT JOIN projeto_tom pt ON pt.projeto = u.projeto
+		WHERE o.encerrada_em IS NULL`+filtroDonoOnda+filtroMaqOnda+`
+		GROUP BY u.projeto, pt.indice
+		ORDER BY u.projeto`,
+		argsOnda...,
+	)
+	if err != nil {
+		return out, err
+	}
+	for rows.Next() {
+		var p ProjetoAbaWeb
+		if err := rows.Scan(&p.Projeto, &p.Ondas, &p.Indice); err != nil {
+			rows.Close()
+			return out, err
+		}
+		out.Projetos = append(out.Projetos, p)
+	}
+	if err := rows.Close(); err != nil {
+		return out, err
+	}
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+
+	filtroDonoPend, argsDonoPend := condicaoDono(ctx, "onda.dono_id")
+	filtroMaqPend, argsMaqPend, err := condicaoMaquina(ctx, tx, "onda.maquina_id")
+	if err != nil {
+		return out, err
+	}
+	argsPend := make([]any, 0, len(argsDonoPend)+len(argsMaqPend))
+	argsPend = append(argsPend, argsDonoPend...)
+	argsPend = append(argsPend, argsMaqPend...)
+
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM pendencia p
+		JOIN us ON us.projeto = p.projeto AND us.ref = p.ref
+		JOIN onda ON onda.id = us.onda_id
+		WHERE p.aberta AND p.respondida_em IS NULL`+filtroDonoPend+filtroMaqPend,
+		argsPend...,
+	).Scan(&out.PendenciasAbertas); err != nil {
+		return out, err
+	}
+
+	return out, nil
 }
 
 // PaginaHistoricoWeb conta e lista uma página de pendências resolvidas visíveis na mesma transação

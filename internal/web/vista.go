@@ -480,11 +480,18 @@ func vistaCentral(snap central.Snapshot, agora time.Time, f Filtro) Central {
 }
 
 func vistaCentralComPanes(snap central.Snapshot, panes map[int64]central.PaneCoordApresentacao, agora time.Time, f Filtro) Central {
+	return vistaCentralComPanesEAbas(snap, panes, nil, agora, f)
+}
+
+func vistaCentralComPanesEAbas(snap central.Snapshot, panes map[int64]central.PaneCoordApresentacao, abas []Aba, agora time.Time, f Filtro) Central {
 	ativa := abaTodos
 	if f.Projeto != "" {
 		ativa = abaProjeto + f.Projeto
 	}
-	c := Central{Projeto: f.Projeto, Abas: abasDe(snap, ativa)}
+	if abas == nil {
+		abas = abasDe(snap, ativa)
+	}
+	c := Central{Projeto: f.Projeto, Abas: abas}
 	c.H1 = "Ondas abertas"
 	if f.Projeto != "" {
 		c.H1 = "Ondas com US de " + f.Projeto

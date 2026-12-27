@@ -10,6 +10,127 @@ import (
 	"github.com/BasisTI/orq/internal/refs"
 )
 
+// SnapshotProjetoWeb é a leitura consolidada exclusiva da aba /projeto/{slug} (e do ramo de
+// projeto de /vivo) no servidor web, numa única transação REPEATABLE READ: traz o resumo leve das
+// abas globais (Todos, todos os projetos com onda aberta visível e Pendências) e carrega em lote
+// apenas as ondas abertas visíveis que possuem ao menos uma US do slug solicitado (com todas as
+// suas US, preservando ondas multi-projeto). Não cruza a API RPC nem altera o JSON do Snapshot.
+type SnapshotProjetoWeb struct {
+	SnapshotWeb
+	ResumoAbas ResumoCabecalhoWeb
+}
+
+// SnapshotProjetoWeb lê, numa única transação REPEATABLE READ, o resumo leve das abas globais e,
+// em lote, apenas as ondas abertas visíveis que contêm ao menos uma US do slug pedido. Quando o
+// slug não tem onda aberta visível, evita consultar ondas, US, MRs, Taiga, specs, mensagens e
+// pendências detalhadas.
+func (s *Store) SnapshotProjetoWeb(ctx context.Context, slug string) (SnapshotProjetoWeb, error) {
+	out := SnapshotProjetoWeb{
+		SnapshotWeb: SnapshotWeb{
+			Snapshot: Snapshot{
+				Versao:            VersaoSnapshot,
+				GeradoEm:          s.agora(),
+				Coordenadores:     []CoordSnapshot{},
+				Projetos:          []ProjetoTom{},
+				PendenciasAbertas: []Pendencia{},
+				Maquinas:          []Maquina{},
+			},
+			PanesCoord: map[int64]PaneCoordApresentacao{},
+		},
+	}
+	err := s.ler(ctx, func(tx *tx) error {
+		resumo, err := lerResumoAbasWeb(ctx, tx)
+		if err != nil {
+			return err
+		}
+		maquinasVis, err := s.maquinasVisiveis(ctx, tx)
+		if err != nil {
+			return err
+		}
+		resumo.Maquinas = maquinasVis
+		out.ResumoAbas = resumo
+		out.Maquinas = maquinasVis
+
+		daqui, err := maquinaLida(ctx, tx)
+		if err != nil {
+			return err
+		}
+		cs, err := listarCoords(ctx, tx)
+		if err != nil {
+			return err
+		}
+		herdrLinhas, err := lerCache(ctx, tx, FonteHerdr)
+		if err != nil {
+			return err
+		}
+
+		temSlug := false
+		out.Projetos = make([]ProjetoTom, 0, len(resumo.Projetos))
+		for _, p := range resumo.Projetos {
+			out.Projetos = append(out.Projetos, ProjetoTom{Projeto: p.Projeto, Indice: p.Indice})
+			if p.Projeto == slug {
+				temSlug = true
+			}
+		}
+
+		ondasPorCoord := map[string][]Onda{}
+		if temSlug {
+			maqPorID := make(map[int64]Maquina, len(maquinasVis))
+			for _, m := range maquinasVis {
+				maqPorID[m.ID] = m
+			}
+			ondas, panesOnda, ondaMaqID, err := s.carregarOndasAbertasLote(ctx, tx, maqPorID, slug)
+			if err != nil {
+				return err
+			}
+			herdr := &herdrPorMaquina{q: tx, linhas: herdrLinhas, lidas: map[int64]herdrCache{}}
+			for i := range ondas {
+				maqOnda := ondaMaqID[ondas[i].ID]
+				ho, err := herdr.de(ctx, maqOnda)
+				if err != nil {
+					return err
+				}
+				if p := ho.paneCoordApresentacao(panesOnda[ondas[i].ID], ondas[i].Maquina != nil && !ondas[i].Maquina.Online); p != nil {
+					out.PanesCoord[ondas[i].ID] = *p
+				}
+			}
+			if len(ondas) > 0 {
+				ondaIDs := make([]int64, len(ondas))
+				for i := range ondas {
+					ondaIDs[i] = ondas[i].ID
+				}
+				pendsDoProjeto, err := carregarPendenciasAbertasCentralWeb(ctx, tx, ondaIDs)
+				if err != nil {
+					return err
+				}
+				out.PendenciasAbertas = pendsDoProjeto
+				if err := carregarConteudoOndasLote(ctx, tx, ondas, ondaIDs, ondaMaqID, herdr, pendsDoProjeto); err != nil {
+					return err
+				}
+				ondasPorCoord = make(map[string][]Onda, len(ondas))
+				for _, o := range ondas {
+					ondasPorCoord[o.Coordenador] = append(ondasPorCoord[o.Coordenador], o)
+				}
+			}
+		}
+
+		for _, c := range cs {
+			os := ondasPorCoord[c.Nome]
+			if os == nil {
+				os = []Onda{}
+			}
+			if agindo(ctx) && daqui != 0 && c.PaneID == nil && len(os) == 0 {
+				continue
+			}
+			out.Coordenadores = append(out.Coordenadores, CoordSnapshot{Coordenador: c, Ondas: os})
+		}
+
+		out.Fontes, err = s.carregarFontesComDados(ctx, tx, daqui, maquinasVis, herdrLinhas)
+		return err
+	})
+	return out, err
+}
+
 // SnapshotCentralWeb lê em lote, numa única transação de leitura, apenas os dados usados na
 // listagem de ondas abertas da Central web (aba Todos e o ramo de ondas de /vivo). Mantém o
 // número de consultas SQL constante em relação à quantidade de coordenadores, ondas, US, specs e
@@ -46,7 +167,7 @@ func (s *Store) SnapshotCentralWeb(ctx context.Context) (SnapshotWeb, error) {
 			maqPorID[m.ID] = m
 		}
 
-		ondas, panesOnda, ondaMaqID, err := s.carregarOndasAbertasLote(ctx, tx, maqPorID)
+		ondas, panesOnda, ondaMaqID, err := s.carregarOndasAbertasLote(ctx, tx, maqPorID, "")
 		if err != nil {
 			return err
 		}
@@ -68,7 +189,7 @@ func (s *Store) SnapshotCentralWeb(ctx context.Context) (SnapshotWeb, error) {
 			}
 		}
 
-		pendsAbertas, err := carregarPendenciasAbertasCentralWeb(ctx, tx)
+		pendsAbertas, err := carregarPendenciasAbertasCentralWeb(ctx, tx, nil)
 		if err != nil {
 			return err
 		}
@@ -128,13 +249,17 @@ func placeholdersInString(vals []string) (string, []any) {
 	return strings.Join(ph, ","), args
 }
 
-func (s *Store) carregarOndasAbertasLote(ctx context.Context, q querier, maqPorID map[int64]Maquina) ([]Onda, map[int64]*string, map[int64]int64, error) {
+func (s *Store) carregarOndasAbertasLote(ctx context.Context, q querier, maqPorID map[int64]Maquina, projeto string) ([]Onda, map[int64]*string, map[int64]int64, error) {
 	filtro, extra := condicaoDono(ctx, "o.dono_id")
 	daqui, a, err := condicaoMaquina(ctx, q, "o.maquina_id")
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	filtro, extra = filtro+daqui, append(extra, a...)
+	if projeto != "" {
+		filtro += ` AND EXISTS (SELECT 1 FROM us u WHERE u.onda_id = o.id AND u.projeto = ?)`
+		extra = append(extra, projeto)
+	}
 	rows, err := q.QueryContext(ctx, `SELECT o.id, o.coordenador, o.titulo, o.nome, o.autorizacao_ate, o.ordem,
 		COALESCE(o.modelo, c.modelo), CASE WHEN o.modelo IS NOT NULL THEN o.esforco ELSE c.esforco END,
 		o.criada_em, o.encerrada_em, u.id, u.nome, o.maquina_id,
@@ -210,17 +335,23 @@ func (s *Store) carregarOndasAbertasLote(ctx context.Context, q querier, maqPorI
 
 // carregarPendenciasAbertasCentralWeb carrega as pendências abertas visíveis em uma única consulta,
 // omitindo detalhe (até 64 KiB) e itens de lote, que não entram na listagem da Central web.
-func carregarPendenciasAbertasCentralWeb(ctx context.Context, q querier) ([]Pendencia, error) {
+// Quando ondaIDs é não vazio, restringe a consulta às ondas especificadas.
+func carregarPendenciasAbertasCentralWeb(ctx context.Context, q querier, ondaIDs []int64) ([]Pendencia, error) {
 	filtro, args := condicaoDono(ctx, "onda.dono_id")
 	f, a, err := condicaoMaquina(ctx, q, "onda.maquina_id")
 	if err != nil {
 		return nil, err
 	}
-	args = append(args, a...)
+	filtro, args = filtro+f, append(args, a...)
+	if len(ondaIDs) > 0 {
+		ph, ids := placeholdersInInt64(ondaIDs)
+		filtro += ` AND us.onda_id IN (` + ph + `)`
+		args = append(args, ids...)
+	}
 	rows, err := q.QueryContext(ctx, `SELECT p.projeto, p.ref, p.numero, p.tipo, p.texto, p.pane_origem, p.aberta, p.resposta, p.aberta_em, p.resolvida_em, us.onda_id, onda.coordenador,
 		p.detalhe IS NOT NULL, p.opcoes, p.slug, p.arquivo, p.autor, p.resposta_opcao, p.respondida_em, p.respondida_por, p.avisada_em, p.resposta_versao, p.arquivo_alterado IS NOT NULL, p.aviso_falhou_em IS NOT NULL, p.sha_validacao, usuario.nome
 		FROM pendencia p JOIN us ON us.projeto = p.projeto AND us.ref = p.ref JOIN onda ON onda.id = us.onda_id LEFT JOIN usuario ON usuario.id = p.respondida_por
-		WHERE p.aberta`+filtro+f+` ORDER BY p.aberta_em, p.id`, args...)
+		WHERE p.aberta`+filtro+` ORDER BY p.aberta_em, p.id`, args...)
 	if err != nil {
 		return nil, err
 	}
