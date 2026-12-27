@@ -712,10 +712,13 @@ func TestPendenciasContextoListaDetalhesEOOB(t *testing.T) {
 
 type fonteEspia struct {
 	Fonte
-	t               *testing.T
-	snapAbertas     int
-	verOndaChamadas int
-	falharSnapshot  bool
+	t                   *testing.T
+	snapAbertas         int
+	snapWebAbertas      int
+	pendWebChamadas     int
+	verOndaChamadas     int
+	falharSnapshot      bool
+	falharPendenciasWeb bool
 }
 
 func (f *fonteEspia) Snapshot(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error) {
@@ -727,6 +730,25 @@ func (f *fonteEspia) Snapshot(ctx context.Context, incluirEncerradas bool) (cent
 		return central.Snapshot{}, errors.New("falha simulada no snapshot")
 	}
 	return f.Fonte.Snapshot(ctx, incluirEncerradas)
+}
+
+func (f *fonteEspia) SnapshotWeb(ctx context.Context, incluirEncerradas bool) (central.SnapshotWeb, error) {
+	if incluirEncerradas {
+		f.t.Errorf("SnapshotWeb(ctx, true) não deve ser chamado nas rotas de pendências")
+	}
+	f.snapWebAbertas++
+	if f.falharSnapshot {
+		return central.SnapshotWeb{}, errors.New("falha simulada no snapshot web")
+	}
+	return f.Fonte.SnapshotWeb(ctx, incluirEncerradas)
+}
+
+func (f *fonteEspia) PendenciasWeb(ctx context.Context) (central.PendenciasWeb, error) {
+	f.pendWebChamadas++
+	if f.falharPendenciasWeb {
+		return central.PendenciasWeb{}, errors.New("falha simulada em PendenciasWeb")
+	}
+	return f.Fonte.PendenciasWeb(ctx)
 }
 
 func (f *fonteEspia) VerOnda(ctx context.Context, id int64) (central.Onda, error) {
@@ -752,7 +774,7 @@ func TestPendenciaEmOndaEncerradaSemSnapshotCompleto(t *testing.T) {
 	c.f.srv.Leitura = espia
 	idEnc := strconv.FormatInt(enc.onda.ID, 10)
 
-	// 1. /pendencias deve preencher título, dono e máquina da onda encerrada com VerOnda deduplicado (1 chamada para 2 pendências).
+	// 1. /pendencias usa PendenciasWeb (sem Snapshot nem VerOnda por onda encerrada).
 	code, html := c.get("/pendencias")
 	if code != 200 {
 		t.Fatalf("GET /pendencias = %d", code)
@@ -763,12 +785,13 @@ func TestPendenciaEmOndaEncerradaSemSnapshotCompleto(t *testing.T) {
 		`desk-enc</span>`,
 	)
 	naoContem(t, html, "selo-dono")
-	if espia.verOndaChamadas != 1 {
-		t.Errorf("GET /pendencias chamou VerOnda %d vezes, quer 1 (deduplicado)", espia.verOndaChamadas)
+	if espia.pendWebChamadas != 1 || espia.snapAbertas != 0 || espia.snapWebAbertas != 0 || espia.verOndaChamadas != 0 {
+		t.Errorf("GET /pendencias: pendWeb=%d snap=%d snapWeb=%d verOnda=%d, quer 1/0/0/0",
+			espia.pendWebChamadas, espia.snapAbertas, espia.snapWebAbertas, espia.verOndaChamadas)
 	}
 
-	// 2. /p/<proj>/<ref>/<n>/corpo sem Snapshot(true).
-	espia.verOndaChamadas, espia.snapAbertas = 0, 0
+	// 2. /p/<proj>/<ref>/<n>/corpo usa PendenciasWeb sem Snapshot nem VerOnda para pendência aberta.
+	espia.verOndaChamadas, espia.snapAbertas, espia.snapWebAbertas, espia.pendWebChamadas = 0, 0, 0, 0
 	w := c.f.hx("GET", "/p/faturamento/99/1/corpo", "/pendencias", "")
 	if w.Code != 200 {
 		t.Fatalf("GET corpo = %d", w.Code)
@@ -780,12 +803,13 @@ func TestPendenciaEmOndaEncerradaSemSnapshotCompleto(t *testing.T) {
 		`desk-enc · online`,
 	)
 	naoContem(t, corpo(w), "selo-dono")
-	if espia.verOndaChamadas != 1 {
-		t.Errorf("GET corpo chamou VerOnda %d vezes, quer 1", espia.verOndaChamadas)
+	if espia.pendWebChamadas != 1 || espia.snapAbertas != 0 || espia.verOndaChamadas != 0 {
+		t.Errorf("GET corpo: pendWeb=%d snap=%d verOnda=%d, quer 1/0/0",
+			espia.pendWebChamadas, espia.snapAbertas, espia.verOndaChamadas)
 	}
 
 	// 3. /p/<proj>/<ref>/<n> reaproveita o Snapshot(false) de comAbas (1 única chamada) e usa VerOnda pontual.
-	espia.verOndaChamadas, espia.snapAbertas = 0, 0
+	espia.verOndaChamadas, espia.snapAbertas, espia.snapWebAbertas, espia.pendWebChamadas = 0, 0, 0, 0
 	code, det := c.get("/p/faturamento/99/1")
 	if code != 200 {
 		t.Fatalf("GET detalhe = %d", code)
@@ -804,9 +828,9 @@ func TestPendenciaEmOndaEncerradaSemSnapshotCompleto(t *testing.T) {
 		t.Errorf("GET detalhe chamou VerOnda %d vezes, quer 1", espia.verOndaChamadas)
 	}
 
-	// 4. POST /p/.../responder com HX-Request em /pendencias preserva contexto da onda encerrada no OOB.
+	// 4. POST /p/.../responder com HX-Request em /pendencias usa PendenciasWeb sem SnapshotWeb nem VerOnda.
 	q := queryDaPagina(t, c, "/pendencias")
-	espia.verOndaChamadas = 0
+	espia.verOndaChamadas, espia.snapAbertas, espia.snapWebAbertas, espia.pendWebChamadas = 0, 0, 0, 0
 	w = c.f.hx("POST", "/p/faturamento/99/1/responder", "/pendencias", form(url.Values{"texto": {"ok"}, "comp": {q.Get("comp")}}))
 	if w.Code != 200 {
 		t.Fatalf("POST responder = %d", w.Code)
@@ -818,15 +842,29 @@ func TestPendenciaEmOndaEncerradaSemSnapshotCompleto(t *testing.T) {
 		`desk-enc</span>`,
 	)
 	naoContem(t, corpo(w), "selo-dono")
-	if espia.verOndaChamadas != 1 {
-		t.Errorf("POST responder chamou VerOnda %d vezes, quer 1", espia.verOndaChamadas)
+	if espia.pendWebChamadas != 1 || espia.snapWebAbertas != 0 || espia.verOndaChamadas != 0 {
+		t.Errorf("POST responder: pendWeb=%d snapWeb=%d verOnda=%d, quer 1/0/0",
+			espia.pendWebChamadas, espia.snapWebAbertas, espia.verOndaChamadas)
 	}
 
-	// 5. Falha no Snapshot pós-POST em /pendencias ainda degrada preservando projeto e #ID (e VerOnda se responder).
-	espia.falharSnapshot = true
+	// 5. /vivo em /pendencias usa PendenciasWeb sem SnapshotWeb nem VerOnda.
+	q = queryDaPagina(t, c, "/pendencias")
+	espia.verOndaChamadas, espia.snapAbertas, espia.snapWebAbertas, espia.pendWebChamadas = 0, 0, 0, 0
+	code, vivoHTML, _ := c.vivo(q, "/pendencias")
+	if code != 200 {
+		t.Fatalf("GET /vivo = %d", code)
+	}
+	naoContem(t, vivoHTML, "A lista mudou")
+	if espia.pendWebChamadas != 1 || espia.snapAbertas != 0 || espia.snapWebAbertas != 0 || espia.verOndaChamadas != 0 {
+		t.Errorf("GET /vivo em /pendencias: pendWeb=%d snap=%d snapWeb=%d verOnda=%d, quer 1/0/0/0",
+			espia.pendWebChamadas, espia.snapAbertas, espia.snapWebAbertas, espia.verOndaChamadas)
+	}
+
+	// 6. Falha em PendenciasWeb pós-POST em /pendencias ainda degrada preservando projeto e #ID (e VerOnda se responder).
+	espia.falharPendenciasWeb = true
 	w = c.f.hx("POST", "/p/faturamento/99/2/responder", "/pendencias", form(url.Values{"opcao": {"1"}, "texto": {"ok 2"}}))
 	if w.Code != 200 {
-		t.Fatalf("POST responder com falha de snapshot = %d: %s", w.Code, corpo(w))
+		t.Fatalf("POST responder com falha de PendenciasWeb = %d: %s", w.Code, corpo(w))
 	}
 	contem(t, corpo(w),
 		`class="pend-sum pend-sum-ctx"`,

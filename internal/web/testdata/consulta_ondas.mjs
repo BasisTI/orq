@@ -45,7 +45,7 @@ try {
   await p.waitForURL('**/ondas?projeto=catalogo');
   assert.deepEqual(urls, [base + '/ondas', base + '/ondas?projeto=catalogo']);
   await p.getByRole('link', { name: 'Abrir onda' }).click();
-  await p.waitForSelector('.diario');
+  await p.waitForSelector('.us-lista');
   assert.equal(await p.locator('.abas').count(), 1);
   await p.goBack();
   await p.waitForSelector('form[action="/ondas"]');

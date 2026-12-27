@@ -68,7 +68,7 @@ func TestCentralVaziaMostraOBanner(t *testing.T) {
 func TestDiarioEmListaComPaginador(t *testing.T) {
 	c := vazia(t, false)
 	_, o := c.coord("alfa", "wA:p1", "proj", 7, "")
-	href := fmt.Sprintf("/onda/%d", o.ID)
+	href := fmt.Sprintf("/onda/%d?aba=diario", o.ID)
 	code, html := c.get(href)
 	if code != 200 {
 		t.Fatal(code)

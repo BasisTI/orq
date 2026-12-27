@@ -45,7 +45,7 @@ for (const [nome, largura, altura, escala] of [['390', 390, 844, 2], ['1440', 14
   const { ctx, pagina } = await abrir(nome, largura, altura, escala);
 
   // ---------- Diário ----------
-  await pagina.goto(`${base}/onda/${onda}`, { waitUntil: 'networkidle' });
+  await pagina.goto(`${base}/onda/${onda}?aba=diario`, { waitUntil: 'networkidle' });
   await pagina.evaluate(() => document.fonts.ready);
   const d = await pagina.evaluate(() => {
     const itens = [...document.querySelectorAll('.diario li')];

@@ -71,7 +71,8 @@ func TestServidorImportar(t *testing.T) {
 		"/p/orq/2/1":                      "GHCR",
 		"/historico":                      "Pode apagar o legado?",
 		"/p/orq/2/spec":                   "Texto da spec importada",
-		"/onda/7":                         "spec.registrar",
+		"/onda/7":                         "Importar o central.db",
+		"/onda/7?aba=diario":              "spec.registrar",
 		"/s/" + importarteste.CodigoAtivo: "Texto da spec importada",
 	} {
 		if corpo := pagina(t, env, pag); !strings.Contains(corpo, quer) {

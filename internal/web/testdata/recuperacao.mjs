@@ -91,7 +91,7 @@ await caso('M2-manual', '/pendencias', async (p, d) => {
   assert.equal(await p.locator(sel).evaluate(el => document.activeElement === el), true);
 });
 
-await caso('M2-automatico', '/onda/1', async (p, d) => {
+await caso('M2-automatico', '/onda/1?aba=diario', async (p, d) => {
   const resumo = p.locator('.d-bruto > summary').first();
   await resumo.click();
   await resumo.focus();
@@ -134,7 +134,7 @@ await caso('Recarregar', '/onda/1', async (p, d) => {
       .replace('<noscript><meta http-equiv="refresh" content="30"></noscript>', '');
     await r.fulfill({ response, body });
   });
-  const trocar = async destino => {
+  const trocar = async (destino, seletor) => {
     await p.evaluate(href => {
       window.anterior = document.querySelector('#principal h1');
       const a = document.createElement('a');
@@ -144,12 +144,12 @@ await caso('Recarregar', '/onda/1', async (p, d) => {
     }, destino);
     await p.waitForFunction(() => !anterior.isConnected);
     assert.equal(p.url(), base + destino);
-    await p.locator('.diario').waitFor();
+    await p.locator(seletor).waitFor();
   };
-  await trocar(sem);
+  await trocar(sem, '.diario');
   assert.equal(await p.locator('#principal[data-recarregar]').count(), 0);
   await p.clock.fastForward(30500);
-  await trocar('/onda/1');
+  await trocar('/onda/1', '.us-lista');
   assert.deepEqual(d.pedidos, [sem, '/onda/1']);
   await p.evaluate(() => { window.anterior = document.querySelector('#principal h1'); });
   await p.clock.fastForward(30500);

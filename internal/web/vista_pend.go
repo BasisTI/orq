@@ -72,12 +72,42 @@ func infoOndaDe(o central.Onda) infoOnda {
 	}
 }
 
+func infoOndaDePend(o central.OndaPendencia) infoOnda {
+	var maq *MaqVista
+	if o.Maquina != nil {
+		v := maqVista(*o.Maquina)
+		maq = &v
+	}
+	return infoOnda{
+		titulo:  o.Titulo,
+		dono:    nomeDono(o.Dono),
+		donoID:  nomeDonoID(o.Dono),
+		maquina: maq,
+	}
+}
+
 func infosOndasDe(snap central.Snapshot) map[int64]infoOnda {
 	m := make(map[int64]infoOnda)
 	for _, co := range snap.Coordenadores {
 		for _, o := range co.Ondas {
 			m[o.ID] = infoOndaDe(o)
 		}
+	}
+	return m
+}
+
+func infosOndasDePendenciasWeb(pw central.PendenciasWeb) map[int64]infoOnda {
+	m := make(map[int64]infoOnda, len(pw.Ondas))
+	for _, o := range pw.Ondas {
+		m[o.ID] = infoOndaDePend(o)
+	}
+	return m
+}
+
+func tonsDeProjetos(ps []central.ProjetoTom) map[string]int {
+	m := make(map[string]int, len(ps))
+	for _, p := range ps {
+		m[p.Projeto] = p.Indice % 4
 	}
 	return m
 }
@@ -265,14 +295,88 @@ func cortar(s string, n int) string {
 	return strings.TrimSpace(string(r[:n])) + "…"
 }
 
+func ondasAbertasDePendenciasWeb(pw central.PendenciasWeb) []ondaAberta {
+	var out []ondaAberta
+	for _, o := range pw.Ondas {
+		if o.Encerrada {
+			continue
+		}
+		oa := ondaAberta{id: o.ID, dono: nomeDonoID(o.Dono), titulo: o.Titulo, coord: o.Coordenador, projetos: map[string]bool{}}
+		for _, p := range o.Projetos {
+			oa.projetos[p] = true
+		}
+		out = append(out, oa)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].id < out[j].id })
+	return out
+}
+
+func donosDePendenciasWeb(pw central.PendenciasWeb) []central.Usuario {
+	vistos := map[string]central.Usuario{}
+	for _, o := range pw.Ondas {
+		if !o.Encerrada && o.Dono != nil {
+			vistos[o.Dono.ID] = *o.Dono
+		}
+	}
+	out := make([]central.Usuario, 0, len(vistos))
+	for _, u := range vistos {
+		out = append(out, u)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := nomeDono(&out[i]), nomeDono(&out[j])
+		if a != b {
+			return a < b
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func abasDePendenciasWeb(pw central.PendenciasWeb, ativa string) []Aba {
+	tons := tonsDeProjetos(pw.Projetos)
+	porProjeto := map[string]int{}
+	total := 0
+	for _, o := range pw.Ondas {
+		if o.Encerrada {
+			continue
+		}
+		total++
+		vistos := map[string]bool{}
+		for _, proj := range o.Projetos {
+			if !vistos[proj] {
+				vistos[proj] = true
+				porProjeto[proj]++
+			}
+		}
+	}
+	abas := []Aba{{Rotulo: "Todos", Href: "/", ID: "aba-n-todos", N: total, Atual: ativa == abaTodos}}
+	slugs := make([]string, 0, len(porProjeto))
+	for s := range porProjeto {
+		slugs = append(slugs, s)
+	}
+	sort.Strings(slugs)
+	for _, s := range slugs {
+		abas = append(abas, Aba{Rotulo: s, Href: "/projeto/" + s, ID: "aba-n-p-" + s, N: porProjeto[s], Atual: ativa == abaProjeto+s, Tom: tons[s], TemTom: true})
+	}
+	pend := 0
+	for _, p := range pw.PendenciasAbertas {
+		if p.Estado == central.EstadoAberta {
+			pend++
+		}
+	}
+	return append(abas, Aba{Rotulo: "Pendências", Href: "/pendencias", ID: "aba-n-pendencias", N: pend, Aviso: pend > 0, Atual: ativa == abaTabPendencias, Fim: true})
+}
+
 // opcoesCascata calcula as opções dos filtros usuário → projeto → coordenador → onda a partir do
 // snapshot (as ondas abertas e o projeto das US), não das pendências: a onda sem pendência
 // continua escolhível. Percorre de cima para baixo e, no primeiro valor que não existe naquela
 // combinação, descarta esse e os de baixo. Nenhuma combinação impossível sai daqui.
 func opcoesCascata(snap central.Snapshot, f FiltroPend, gerente bool) Cascata {
-	ondas := ondasAbertasDe(snap)
+	return opcoesCascataDe(ondasAbertasDe(snap), donosDe(snap), f, gerente)
+}
+
+func opcoesCascataDe(ondas []ondaAberta, donos []central.Usuario, f FiltroPend, gerente bool) Cascata {
 	c := Cascata{Gerente: gerente}
-	donos := donosDe(snap)
 	switch {
 	case f.Usuario == "":
 	case !gerente:
@@ -400,19 +504,62 @@ func vistaPendencias(snap central.Snapshot, agora time.Time, f FiltroPend, geren
 // vistaPendenciasComOndas é como vistaPendencias, aceitando um mapa pré-populado de ondas (ex.:
 // incluindo ondas encerradas buscadas pontualmente via VerOnda para pendências ainda abertas).
 func vistaPendenciasComOndas(snap central.Snapshot, agora time.Time, f FiltroPend, gerente bool, ondas map[int64]infoOnda) Pendencias {
-	p := Pendencias{Cascata: opcoesCascata(snap, f, gerente)}
-	p.Abas = abasDe(snap, abaTabPendencias)
-	f = p.Filtro
-	var resp []central.Pendencia
-	doUsuario := map[int64]bool{}
-	for _, o := range ondasDoDono(ondasAbertasDe(snap), f.Usuario) {
-		doUsuario[o.id] = true
-	}
+	abertas := ondasAbertasDe(snap)
 	if ondas == nil {
 		ondas = infosOndasDe(snap)
 	}
-	tons := tonsDe(snap)
-	for _, pe := range snap.PendenciasAbertas {
+	return montarVistaPendencias(
+		abertas,
+		donosDe(snap),
+		abasDe(snap, abaTabPendencias),
+		snap.PendenciasAbertas,
+		ondas,
+		tonsDe(snap),
+		fontesDe(snap, agora),
+		agora,
+		f,
+		gerente,
+	)
+}
+
+// vistaPendenciasDe monta a aba Pendências a partir da leitura dedicada PendenciasWeb.
+// Função pura: não abre banco nem lê relógio.
+func vistaPendenciasDe(pw central.PendenciasWeb, agora time.Time, f FiltroPend, gerente bool) Pendencias {
+	return montarVistaPendencias(
+		ondasAbertasDePendenciasWeb(pw),
+		donosDePendenciasWeb(pw),
+		abasDePendenciasWeb(pw, abaTabPendencias),
+		pw.PendenciasAbertas,
+		infosOndasDePendenciasWeb(pw),
+		tonsDeProjetos(pw.Projetos),
+		fontesDeMapa(pw.Fontes, agora),
+		agora,
+		f,
+		gerente,
+	)
+}
+
+func montarVistaPendencias(
+	abertas []ondaAberta,
+	donos []central.Usuario,
+	abas []Aba,
+	pends []central.Pendencia,
+	ondas map[int64]infoOnda,
+	tons map[string]int,
+	fontes []FonteVista,
+	agora time.Time,
+	f FiltroPend,
+	gerente bool,
+) Pendencias {
+	p := Pendencias{Cascata: opcoesCascataDe(abertas, donos, f, gerente)}
+	p.Abas = abas
+	f = p.Filtro
+	var resp []central.Pendencia
+	doUsuario := map[int64]bool{}
+	for _, o := range ondasDoDono(abertas, f.Usuario) {
+		doUsuario[o.id] = true
+	}
+	for _, pe := range pends {
 		if pe.Estado != central.EstadoAberta && pe.Estado != central.EstadoRespondida {
 			continue
 		}
@@ -439,7 +586,7 @@ func vistaPendenciasComOndas(snap central.Snapshot, agora time.Time, f FiltroPen
 		p.Respondidas = append(p.Respondidas, it)
 	}
 	soDonosDeOutros(f.Eu, p.Esperam, p.Respondidas)
-	p.Fontes = fontesDe(snap, agora)
+	p.Fontes = fontes
 	p.Hash = hashPendencias(p)
 	return p
 }
@@ -516,9 +663,13 @@ func (p Pendencias) Vals() string {
 
 // fontesDe é a lista "Idade dos dados".
 func fontesDe(snap central.Snapshot, agora time.Time) []FonteVista {
+	return fontesDeMapa(snap.Fontes, agora)
+}
+
+func fontesDeMapa(fontes map[string]central.Fonte, agora time.Time) []FonteVista {
 	var out []FonteVista
 	for _, nome := range central.Fontes {
-		if fs, ok := snap.Fontes[nome]; ok {
+		if fs, ok := fontes[nome]; ok {
 			fr := frescorEm(agora, nome, fs.AtualizadoEm, fs.Erro)
 			out = append(out, FonteVista{Nome: nome, Idade: fr.Idade, Vencido: fr.Vencido, Nunca: fr.Nunca, Erro: fr.Erro})
 		}

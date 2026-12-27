@@ -131,15 +131,38 @@ for (const width of [1440, 390]) {
       () => aviso.getByText('Tentar novamente').click(),
       'Abrindo onda #1',
       async () => {
-        await p.locator('.diario').waitFor();
+        await p.locator('.us-lista').waitFor();
         await livre();
       },
     );
     assert.ok(p.url().includes('origem=ondas'));
+    assert.equal(await p.locator('.diario').count(), 0);
     await main.getByText('Histórico parcial', { exact: false }).waitFor();
     await p.locator('.us-sum').click();
     await main.getByText('Total decorrido', { exact: true }).waitFor();
-    await snap('encerrada');
+    await snap('encerrada-us');
+    erro = true;
+    await atrasar(
+      'diario-erro',
+      () => p.locator('.onda-abas a', { hasText: 'Diário' }).click(),
+      'Abrindo diário da onda #1',
+      async () => {
+        await aviso.getByText('A Central está indisponível.').waitFor();
+      },
+    );
+    assert.equal(await p.locator('.us-lista').count(), 1);
+    assert.equal(await p.locator('.diario').count(), 0);
+    await atrasar(
+      'diario-abrir',
+      () => aviso.getByText('Tentar novamente').click(),
+      'Abrindo diário da onda #1',
+      async () => {
+        await p.locator('.diario').waitFor();
+        await livre();
+      },
+    );
+    assert.equal(await p.locator('.us-lista').count(), 0);
+    await snap('encerrada-diario');
     await atrasar(
       'diario',
       () => p.locator('.pager a').first().click(),
@@ -149,22 +172,60 @@ for (const width of [1440, 390]) {
         await livre();
       },
     );
+    // Regressão A2: US -> Diário 1 -> Diário 2 -> US; Voltar com 503 -> Fechar -> Voltar vai para Diário 2;
+    // e Voltar com 503 -> Tentar novamente restaura Diário 2 preservando Avançar para US e Voltar para Diário 1.
+    await p.locator('.onda-abas a', { hasText: 'US da Onda' }).click();
+    await p.locator('.us-lista').waitFor();
+    await livre();
+    const urlUS = p.url();
+    erro = true;
+    await p.goBack();
+    await aviso.getByText('A Central está indisponível.').waitFor();
+    assert.equal(await p.locator('.us-lista').count(), 1);
+    await p.waitForURL(urlUS);
+    await aviso.getByText('Fechar').click();
+    await livre();
+    await p.goBack();
+    await p.locator('.pager').getByText('página 2 de 2').waitFor();
+    await livre();
+    await p.goForward();
+    await p.locator('.us-lista').waitFor();
+    await livre();
+    erro = true;
+    await p.goBack();
+    await aviso.getByText('A Central está indisponível.').waitFor();
+    await p.waitForURL(urlUS);
+    await aviso.getByText('Tentar novamente').click();
+    await p.locator('.pager').getByText('página 2 de 2').waitFor();
+    await livre();
+    await p.goForward();
+    await p.locator('.us-lista').waitFor();
+    await livre();
+    assert.equal(p.url(), urlUS);
+    await p.goBack();
+    await p.locator('.pager').getByText('página 2 de 2').waitFor();
+    await livre();
+    await p.goBack();
+    await p.locator('.pager').getByText('página 1 de 2').waitFor();
+    await livre();
+    log('A2 historico preservado apos 503');
     await atrasar('retorno', () => volta.click(), 'Listando ondas de projeto', confereFiltro);
     await atrasar(
       'ativa',
       () => link('beta').click(),
       'Abrindo onda #2',
       async () => {
-        await p.locator('.diario').waitFor();
+        await p.locator('.us-lista').waitFor();
         await livre();
       },
     );
+    assert.equal(await p.locator('.diario').count(), 0);
     await p.locator('.us-sum').click();
     await main
       .locator('.tempos-us')
       .getByText(/em andamento/)
       .waitFor();
-    await snap('ativa');
+    await snap('ativa-us');
     await p.goBack();
     await confereFiltro();
     log('voltar do navegador');
@@ -186,6 +247,8 @@ for (const width of [1440, 390]) {
     await p.locator('.onda[open] .onda-meta a').first().click();
     await p.locator('.diario').waitFor();
     await livre();
+    assert.ok(p.url().includes('aba=diario'));
+    assert.equal(await p.locator('.us-lista').count(), 0);
     assert.equal(await volta.innerText(), 'Central');
     await volta.click();
     await p.waitForURL(base + '/');
