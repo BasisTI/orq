@@ -33,7 +33,7 @@ func TestR6_B4_ReceptorFecharAguardaEntregaEmVoo(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	inst := runtime.GerarInstanciaID()
 	sink := &sinkBloqueanteR6{iniciou: make(chan struct{}), liberar: make(chan struct{})}
-	rcp := &runtime.Receptor{InstanciaID: inst, DirEstado: dir, Sink: sink}
+	rcp := &runtime.Receptor{InstanciaID: inst, TentativaID: "tent-r6", CoreID: "c-r6", EnderecoHC: "t1", TerminalPID: 61, TerminalCreatedMs: 1706, DirEstado: dir, Sink: sink}
 	if err := rcp.Iniciar(); err != nil {
 		t.Fatal(err)
 	}
@@ -44,9 +44,16 @@ func TestR6_B4_ReceptorFecharAguardaEntregaEmVoo(t *testing.T) {
 		err  error
 	}
 	cliCh := make(chan resCliente, 1)
+	initID := sondarInitIDTeste(t, ctx, dir, inst, "tent-r6")
 	go func() {
 		resp, err := runtime.EnviarParaReceptor(ctx, rcp.SocketPath, runtime.RequisicaoReceptor{
 			InstanciaReceptorID: inst,
+			IdInicializacao:     initID,
+			TentativaID:         "tent-r6",
+			CoreID:              "c-r6",
+			PaneID:              "t1",
+			TerminalPID:         61,
+			TerminalCreatedMs:   1706,
 			ChaveOperacao:       "op1",
 			TipoOperacao:        "despacho",
 			Texto:               "mensagem",

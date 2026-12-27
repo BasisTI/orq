@@ -60,6 +60,7 @@ type HerdrAgent struct {
 	Kind        string `json:"agent"`
 	Status      string `json:"agent_status"`
 	SessionID   string `json:"session_id"`
+	Keep        bool   `json:"keep,omitempty"`
 }
 
 // EstadoAgenteHerdr é a saída estruturada de `herdr-workers.sh estado <agente>`.

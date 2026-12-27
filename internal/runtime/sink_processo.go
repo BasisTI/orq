@@ -423,6 +423,15 @@ func (s *SinkProcesso) PID() int {
 	return s.cmd.Process.Pid
 }
 
+// BaselineHC devolve a identidade física do terminal capturada pelo observador hc no arranque
+// do receptor (core_id, address, pid e created_ms do terminal), para prova ativa na sonda e entrega.
+func (s *SinkProcesso) BaselineHC() (coreID, addr string, pid, createdMs int64, ok bool) {
+	if s == nil || !s.obsAtivo {
+		return "", "", 0, 0, false
+	}
+	return s.coreIDHC, s.enderecoHC, s.baselineHC.PID, s.baselineHC.CreatedMs, true
+}
+
 func (s *SinkProcesso) encerradoAgora() (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

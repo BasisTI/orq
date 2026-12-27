@@ -106,11 +106,18 @@ func novoCenarioR4Desktop(t *testing.T, agente string) *cenarioR4Desktop {
 	srv.RunTela = "model: gpt-6.3-astra"
 	hc := srv.Adaptador("qa", dir)
 	sink := &sinkR4B3{}
-	rcp := &runtime.Receptor{InstanciaID: instID, DirEstado: dir, Sink: sink}
+	rcp := &runtime.Receptor{
+		InstanciaID: instID, Papel: runtime.PapelReceptorWorker, CoreID: "core-r4", DirEstado: dir, Sink: sink,
+	}
 	if err := rcp.Iniciar(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = rcp.Fechar() })
+	srv.OnRun = func(tm *hcfalso.Terminal) {
+		if tm.Labels["orq.receptor_id"] == instID {
+			rcp.ConfigurarIdentidadeTeste(tm.Labels["orq.tentativa_id"], "core-r4", tm.Address, tm.PID, tm.CreatedMs)
+		}
+	}
 	tmp := t.TempDir()
 	repoDir := filepath.Join(tmp, "repo")
 	wtDir := filepath.Join(tmp, "wt")
@@ -233,7 +240,8 @@ func TestR4_B3_RetomadaNovoExecHerdrCoreComReceptor(t *testing.T) {
 		Core:   c.hc,
 		Parent: "t7",
 		LabelsBase: map[string]string{
-			"orq.onda": fmt.Sprintf("%d", c.onda.ID),
+			"orq.onda":         fmt.Sprintf("%d", c.onda.ID),
+			"orq.tentativa_id": sessao,
 		},
 		OrqBin:       "/tmp/orq-bin-nao-existe",
 		UsarReceptor: true,

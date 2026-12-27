@@ -168,10 +168,12 @@ func (p *cenarioCLIR6) enviarR6(t *testing.T) (runtime.RespostaReceptor, error) 
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	// Receptor iniciado sem --tentativa-id atua no papel coordenador (hc-falso-r6 declara orq.agente=coord),
+	// cuja operação real de aviso em PedidoEntrega é "aviso_pendencia".
 	return runtime.EnviarParaReceptor(ctx, p.sock, runtime.RequisicaoReceptor{
 		InstanciaReceptorID: p.inst,
 		ChaveOperacao:       "op1",
-		TipoOperacao:        "despacho",
+		TipoOperacao:        "aviso_pendencia",
 		Texto:               "mensagem",
 	})
 }

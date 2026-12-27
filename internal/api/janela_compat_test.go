@@ -20,17 +20,17 @@ import (
 )
 
 func TestJanelaMovelECalculoEncerramento(t *testing.T) {
-	if api.Versao != 20 || api.VersaoMinima != 18 {
-		t.Fatalf("esperava v20 com piso v18, veio v%d (min v%d)", api.Versao, api.VersaoMinima)
+	if api.Versao != 21 || api.VersaoMinima != 18 {
+		t.Fatalf("esperava v21 com piso v18, veio v%d (min v%d)", api.Versao, api.VersaoMinima)
 	}
-	if !slices.Equal(api.VersoesSuportadas(), []int{18, 19, 20}) {
+	if !slices.Equal(api.VersoesSuportadas(), []int{18, 19, 20, 21}) {
 		t.Fatalf("VersoesSuportadas = %v", api.VersoesSuportadas())
 	}
-	if !slices.Equal(api.VersoesPublicadas(), []int{18, 19, 20}) {
+	if !slices.Equal(api.VersoesPublicadas(), []int{18, 19, 20, 21}) {
 		t.Fatalf("VersoesPublicadas = %v", api.VersoesPublicadas())
 	}
-	// Na v20: v10..v17 saíram da janela; v18 encerra na v21; v19 encerra na v22; v20 e limites externos retornam 0.
-	casos := map[int]int{10: 0, 11: 0, 12: 0, 13: 0, 14: 0, 15: 0, 16: 0, 17: 0, 18: 21, 19: 22, 20: 0, 21: 0}
+	// Na v21 (janela 18..21): v10..v17 saíram da janela; v18 encerra na v22; v19 na v23; v20 na v24; v21 e limites externos retornam 0.
+	casos := map[int]int{10: 0, 11: 0, 12: 0, 13: 0, 14: 0, 15: 0, 16: 0, 17: 0, 18: 22, 19: 23, 20: 24, 21: 0, 22: 0}
 	for cli, quer := range casos {
 		if got := api.EncerraEm(cli); got != quer {
 			t.Errorf("EncerraEm(%d) = %d, queria %d", cli, got, quer)

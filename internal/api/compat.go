@@ -20,7 +20,7 @@ import (
 // contínua 18..20), encerrando v17 e cobrindo as versões publicadas 18, 19 e 20 (US #159).
 const VersaoMinima = 18
 
-var versoesPublicadasJanela = []int{18, 19, 20}
+var versoesPublicadasJanela = []int{18, 19, 20, 21}
 
 // Cabeçalhos informativos de compatibilidade e aviso antecipado enviados nas respostas HTTP,
 // além do cabeçalho opcional X-Orq-Componente enviado por clientes v14+ ("daemon" ou "cli").
@@ -163,6 +163,7 @@ var versaoMinimaMetodo = map[string]int{
 	"ConsultarVinculoInstancia":             20,
 	"ReservarAvisosCI":                      20,
 	"ConfirmarEntregaAvisoCI":               20,
+	"CapacidadesDespacho":                   21,
 	"AvisosIncertosParaReconciliar":         20,
 	"AvisosCIIncertosParaReconciliar":       20,
 }

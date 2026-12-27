@@ -149,12 +149,18 @@ type ItemEntrega struct {
 
 // PedidoEntrega é uma entrega vinculada a uma instância autorizada e chave idempotente durável.
 type PedidoEntrega struct {
-	ChaveOperacao string                    `json:"chave_operacao"`
-	ChavesItens   []string                  `json:"chaves_itens,omitempty"` // S12: deduplicação unitária por item/versão
-	Itens         []ItemEntrega             `json:"itens,omitempty"`        // S12: texto por item para lotes reagrupados
-	TipoOperacao  string                    `json:"tipo_operacao"`          // despacho | aviso_pendencia | aviso_ci | mensagem
-	Vinculo       *central.VinculoInstancia `json:"vinculo"`
-	Texto         string                    `json:"texto"`
+	ChaveOperacao     string                    `json:"chave_operacao"`
+	ChavesItens       []string                  `json:"chaves_itens,omitempty"` // S12: deduplicação unitária por item/versão
+	Itens             []ItemEntrega             `json:"itens,omitempty"`        // S12: texto por item para lotes reagrupados
+	TipoOperacao      string                    `json:"tipo_operacao"`          // despacho | aviso_pendencia | aviso_ci | mensagem
+	Vinculo           *central.VinculoInstancia `json:"vinculo"`
+	Texto             string                    `json:"texto"`
+	TentativaID       string                    `json:"tentativa_id,omitempty"`     // US #180 P2: obrigatório em despacho
+	IdInicializacao   string                    `json:"id_inicializacao,omitempty"` // US #180 P2: vincula entrega à inicialização sondada
+	CoreID            string                    `json:"core_id,omitempty"`          // US #180 P2: identidade física esperada
+	PaneID            string                    `json:"pane_id,omitempty"`          // US #180 P2: identidade física esperada
+	TerminalPID       int64                     `json:"terminal_pid,omitempty"`     // US #180 P2: identidade física esperada
+	TerminalCreatedMs int64                     `json:"terminal_created_ms,omitempty"`
 }
 
 // ResultadoEntrega descreve o desfecho verificável de uma entrega segura.
