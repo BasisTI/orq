@@ -103,17 +103,6 @@ func classeDoPapel(papel string) string {
 	return central.ClasseExecutor
 }
 
-func statusUSDoPapel(papel string) string {
-	switch strings.ToLower(strings.TrimSpace(papel)) {
-	case "planejamento":
-		return "plan"
-	case "revisao":
-		return "rev"
-	default:
-		return "exec"
-	}
-}
-
 func hashTexto(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
@@ -264,9 +253,9 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		ReservaGeracao: reserva.Geracao,
 	}
 
-	// Se já concluído: retorno idempotente imediato sem mutar US nem tocar no Herdr.
-	// Se já enviado: executa a mesma finalização única idempotente (repara US/telemetria se houve
-	// queda parcial nas janelas J2/J3, nunca regride US que já avançou e nunca reenvia).
+	// Se já enviado ou concluído: retorno idempotente imediato sem mutar US nem tocar no Herdr
+	// (US #180 P3 / R8: projeção de status e telemetria são commitadas atomicamente na mesma
+	// transação de ConfirmarEnvioDespacho que promoveu para enviado).
 	if ex.Estado == central.DespachoEnviado || ex.Estado == central.DespachoConcluido {
 		if ex.PaneID != nil {
 			res.PaneID = *ex.PaneID
@@ -275,17 +264,13 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 			res.SessaoID = *ex.SessaoID
 		}
 		res.PromptEnviado = true
-		if ex.Estado == central.DespachoEnviado {
-			if ferr := finalizarDespachoEnviado(ctx, st, coord, opts, ex, titular, res.PaneID); ferr != nil {
-				return res, ferr
-			}
-		}
 		return res, nil
 	}
 
 	// Se caiu em em_envio ou está em entrega_incerta: no herdr-core (US #180 P2), com titular
 	// autorizado e âncora durável, consulta o recibo da mesma operação e instância no receptor
-	// SEM reenviar; promove para enviado somente com recibo válido, senão mantém entrega_incerta!
+	// SEM reenviar; promove para enviado (projetando US e telemetria atomicamente na mesma
+	// transação de ConfirmarEnvioDespacho) somente com recibo válido, senão mantém entrega_incerta!
 	if ex.Estado == central.DespachoEmEnvio || ex.Estado == central.DespachoEntregaIncerta {
 		if hcAdInc, okHC := ad.Herdr.(*ExecHerdrCore); okHC && ex.TitularExecucao == titular && hcAdInc.Core != nil && strings.TrimSpace(hcAdInc.Core.DirEstado) != "" {
 			if idHC, okID := lerIdentidadeHCConcluida(ctx, st, coord, titular, ex.ID); okID && idHC.TentativaID != "" {
@@ -314,9 +299,6 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 									res.PaneID = reg.PaneID
 								}
 								res.SessaoID = reg.TentativaID
-								if ferr := finalizarDespachoEnviado(ctx, st, coord, opts, atual, titular, res.PaneID); ferr != nil {
-									return res, ferr
-								}
 								return res, nil
 							}
 						}
@@ -1360,10 +1342,8 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	res.SessaoID = sessaoID
 	res.Motivo = confMot
 	if exFinal.Estado == central.DespachoEnviado {
+		// Projeção da US e telemetria já foram commitadas atomicamente dentro de ConfirmarEnvioDespacho.
 		res.PromptEnviado = true
-		if ferr := finalizarDespachoEnviado(ctx, st, coord, opts, exFinal, titularAtivo, paneID); ferr != nil {
-			return res, ferr
-		}
 	} else if exFinal.Estado == central.DespachoEntregaIncerta {
 		return res, erroConflito("entrega_incerta", confMot, "reconcilie a saída do pane ou abra decisão vinculada ao despacho antes de reenviar")
 	} else if confRes == "recusado_pre_envio" {
@@ -1573,220 +1553,6 @@ func consumirPermissaoLancamentoHC(ctx context.Context, st api.Central, coord *c
 		DespachoID:    &despachoID,
 		Estado:        central.EfeitoConcluido,
 		ResultadoJSON: string(b),
-	}); cerr != nil {
-		return cerr
-	}
-	return nil
-}
-
-// finalizarDespachoEnviado executa a finalização única e idempotente na Central (status da US
-// e evento de telemetria) para os três caminhos que produzem/encontram DespachoEnviado:
-// envio normal, reconciliação por recibo e repetição de despacho já enviado (US #180 R6).
-// Nunca reenvia prompt, nunca regride uma US que já avançou e só marca o efeito durável
-// `despacho:<id>:finalizacao` como concluído após todas as escritas obrigatórias terem êxito.
-func finalizarDespachoEnviado(ctx context.Context, st api.Central, coord *central.Coordenador, opts OpcoesExecutar, ex central.DespachoExecucao, titular, paneHint string) error {
-	if ex.Estado != central.DespachoEnviado || ex.SuperadoPorID != nil {
-		return nil
-	}
-	if strings.TrimSpace(titular) == "" || ex.TitularExecucao != strings.TrimSpace(titular) {
-		return nil
-	}
-	chaveFin := fmt.Sprintf("despacho:%d:finalizacao", ex.ID)
-	lk, err := st.ReivindicarEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
-		Chave:      chaveFin,
-		Titular:    titular,
-		DespachoID: &ex.ID,
-	})
-	if err != nil && eConflito(err, "efeito_incerto_pendente_reconciliacao") {
-		lk, err = st.ReivindicarEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
-			Chave:       chaveFin,
-			Titular:     titular,
-			DespachoID:  &ex.ID,
-			Reconciliar: true,
-		})
-	}
-	if err != nil {
-		return err
-	}
-	if lk.JaConcluido {
-		return nil
-	}
-	marcarIncerto := func(causa error) error {
-		_, _ = st.ConcluirEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
-			Chave:      chaveFin,
-			Titular:    titular,
-			DespachoID: &ex.ID,
-			Estado:     central.EfeitoIncerto,
-		})
-		return causa
-	}
-
-	// Dados persistidos do despacho prevalecem sobre opts.
-	papel := strings.ToLower(strings.TrimSpace(ex.Papel))
-	if papel == "" {
-		papel = strings.ToLower(strings.TrimSpace(opts.Papel))
-	}
-	rod := ex.Rodada
-	if rod < 1 {
-		rod = opts.Rodada
-	}
-	ciclo := ex.Ciclo
-	paneAlvo := ""
-	if ex.PaneID != nil && strings.TrimSpace(*ex.PaneID) != "" {
-		paneAlvo = strings.TrimSpace(*ex.PaneID)
-	} else {
-		paneAlvo = strings.TrimSpace(paneHint)
-	}
-	mod := ""
-	if ex.ModeloObservado != nil && strings.TrimSpace(*ex.ModeloObservado) != "" {
-		mod = strings.TrimSpace(*ex.ModeloObservado)
-	} else if ex.ModeloEsperado != nil && strings.TrimSpace(*ex.ModeloEsperado) != "" {
-		mod = strings.TrimSpace(*ex.ModeloEsperado)
-	} else if opts.Contrato.Escolhido != nil {
-		mod = strings.TrimSpace(opts.Contrato.Escolhido.Modelo)
-	}
-	esf := ""
-	if opts.Contrato.Escolhido != nil {
-		esf = strings.TrimSpace(opts.Contrato.Escolhido.Esforco)
-	}
-
-	statusAlvo := statusUSDoPapel(papel)
-	usAtualizada := false
-	motivoSkip := ""
-
-	// Passo A (US #180 R7): projeção de status da US sob efeito durável dedicado `projecao_us`,
-	// concluído atomicamente na MESMA transação SQL de AtualizarStatus. Na retomada (ex.: J3 ou
-	// resposta perdida pós-commit de AtualizarStatus), `JaConcluido == true` garante que decisões
-	// posteriores do coordenador (ex.: wait + motivo) nunca sejam sobrescritas.
-	chaveProj := fmt.Sprintf("despacho:%d:projecao_us", ex.ID)
-	lkProj, perr := st.ReivindicarEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
-		Chave:      chaveProj,
-		Titular:    titular,
-		DespachoID: &ex.ID,
-	})
-	if perr != nil && eConflito(perr, "efeito_incerto_pendente_reconciliacao") {
-		lkProj, perr = st.ReivindicarEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
-			Chave:       chaveProj,
-			Titular:     titular,
-			DespachoID:  &ex.ID,
-			Reconciliar: true,
-		})
-	}
-	if perr != nil {
-		return marcarIncerto(perr)
-	}
-	marcarProjIncerta := func(causa error) error {
-		// Se AtualizarStatus já commitou e só a resposta se perdeu, `projecao_us` já está
-		// `concluido` (imutável) e este chamado não sobrescreve; se não commitou, fica `incerto`.
-		_, _ = st.ConcluirEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
-			Chave:      chaveProj,
-			Titular:    titular,
-			DespachoID: &ex.ID,
-			Estado:     central.EfeitoIncerto,
-		})
-		return marcarIncerto(causa)
-	}
-
-	if lkProj.JaConcluido {
-		motivoSkip = "projecao_ja_concluida"
-	} else if ex.ReservaID == nil || *ex.ReservaID <= 0 || ex.ReservaGeracao == nil || *ex.ReservaGeracao < 1 {
-		motivoSkip = "sem_reserva_vinculada"
-		if _, cerr := st.ConcluirEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
-			Chave: chaveProj, Titular: titular, DespachoID: &ex.ID,
-			Estado: central.EfeitoConcluido, ResultadoJSON: `{"aplicada":false,"motivo":"sem_reserva_vinculada"}`,
-		}); cerr != nil {
-			return marcarIncerto(cerr)
-		}
-	} else {
-		dono := strings.TrimSpace(ex.Coordenador)
-		if dono == "" && coord != nil {
-			dono = strings.TrimSpace(coord.Nome)
-		}
-		resv, rerr := st.ConferirReserva(ctx, *ex.ReservaID, dono, *ex.ReservaGeracao)
-		if rerr != nil {
-			if eConflito(rerr, central.CodigoReservaFencing) ||
-				eConflito(rerr, central.CodigoReservaEncerrada) ||
-				eConflito(rerr, central.CodigoReservaExpirada) {
-				motivoSkip = "reserva_inativa"
-				if _, cerr := st.ConcluirEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
-					Chave: chaveProj, Titular: titular, DespachoID: &ex.ID,
-					Estado: central.EfeitoConcluido, ResultadoJSON: `{"aplicada":false,"motivo":"reserva_inativa"}`,
-				}); cerr != nil {
-					return marcarIncerto(cerr)
-				}
-			} else {
-				return marcarProjIncerta(rerr)
-			}
-		} else if resv.Estado != central.ReservaAtiva || resv.Geracao != *ex.ReservaGeracao {
-			motivoSkip = "reserva_inativa"
-			if _, cerr := st.ConcluirEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
-				Chave: chaveProj, Titular: titular, DespachoID: &ex.ID,
-				Estado: central.EfeitoConcluido, ResultadoJSON: `{"aplicada":false,"motivo":"reserva_inativa"}`,
-			}); cerr != nil {
-				return marcarIncerto(cerr)
-			}
-		} else {
-			_, uAtual, lerr := st.LocalizarUS(ctx, coord, opts.US)
-			if lerr != nil {
-				return marcarProjIncerta(lerr)
-			}
-			if avancou, mot := central.USJaAvancouParaDespacho(uAtual, ciclo, rod, statusAlvo, paneAlvo); avancou {
-				motivoSkip = mot
-				if _, cerr := st.ConcluirEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
-					Chave: chaveProj, Titular: titular, DespachoID: &ex.ID,
-					Estado: central.EfeitoConcluido, ResultadoJSON: fmt.Sprintf(`{"aplicada":false,"motivo":%q}`, mot),
-				}); cerr != nil {
-					return marcarIncerto(cerr)
-				}
-			} else {
-				_, alt, serr := st.AtualizarStatus(ctx, coord, opts.US, central.MudancaStatus{
-					Status:    statusAlvo,
-					Pane:      strPtrLocal(paneAlvo),
-					Papel:     &papel,
-					Rodada:    &rod,
-					Modelo:    strPtrLocal(mod),
-					Esforco:   strPtrLocal(esf),
-					ReservaID: ex.ReservaID,
-					Geracao:   ex.ReservaGeracao,
-				})
-				if serr != nil {
-					return marcarProjIncerta(serr)
-				}
-				usAtualizada = alt
-			}
-		}
-	}
-
-	evTel := central.NovoEventoTelemetria{
-		Tipo:       "despacho",
-		Chave:      "despacho:" + ex.ChaveIdempotente,
-		Rodada:     &rod,
-		Papel:      &papel,
-		Observacao: strPtrLocal("orq_despacho_executar"),
-	}
-	if ciclo > 0 {
-		evTel.Ciclo = &ciclo
-	}
-	resTel, terr := st.RegistrarTelemetria(ctx, coord, opts.US, evTel)
-	if terr != nil {
-		return marcarIncerto(terr)
-	}
-
-	resumo, _ := json.Marshal(struct {
-		USAtualizada     bool   `json:"us_atualizada"`
-		MotivoSkipUS     string `json:"motivo_skip_us,omitempty"`
-		TelemetriaCriada bool   `json:"telemetria_criada"`
-	}{
-		USAtualizada:     usAtualizada,
-		MotivoSkipUS:     motivoSkip,
-		TelemetriaCriada: resTel.Criado,
-	})
-	if _, cerr := st.ConcluirEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
-		Chave:         chaveFin,
-		Titular:       titular,
-		DespachoID:    &ex.ID,
-		Estado:        central.EfeitoConcluido,
-		ResultadoJSON: string(resumo),
 	}); cerr != nil {
 		return cerr
 	}
