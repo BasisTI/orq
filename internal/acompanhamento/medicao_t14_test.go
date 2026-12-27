@@ -1340,7 +1340,7 @@ func TestAcompanhamentoT14_ComparacaoIntegradaQuatroUS(t *testing.T) {
 			}
 			return out
 		}
-		rodarDireto(envRef, "coord", "registrar", "coord-t14", "--projeto", "orq", "--pane", "w1:p1")
+		rodarDireto(envRef, "coord", "registrar", "coord-t14", "--projeto", "orq", "--pane", "w1:p1", "--modelo", "gemini-4-neon-medium")
 		outO := rodarDireto(envRef, "--output", "json", "onda", "criar", "t14ref", "--nome", "t14ref",
 			"--us", "orq/201,orq/202,orq/203", "--depende", "203:201", "--projeto", "orq", "--ate", "mr-pronta", "--ordem", "livre", "--coord", "coord-t14")
 		var oParsed struct {

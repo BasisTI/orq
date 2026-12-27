@@ -49,7 +49,7 @@ func TestIntegracaoCLI145RetomadaRecorrenciaMetricas(t *testing.T) {
 		return out
 	}
 
-	mustOK("coord", "registrar", "coord-145", "--projeto", "orq", "--pane", "w1:p1")
+	mustOK("coord", "registrar", "coord-145", "--projeto", "orq", "--pane", "w1:p1", "--modelo", "gemini-4-neon-medium")
 	ondaOut := mustOK("onda", "criar", "Simulação 435", "--nome", "sim-435", "--us", "143,145", "--ate", "mr-pronta", "--ordem", "livre")
 	var onda struct {
 		ID int64 `json:"id"`

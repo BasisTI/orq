@@ -19,7 +19,7 @@ import (
 func TestVariantesCLI(t *testing.T) {
 	banco := pgteste.Novo(t)
 	srv := apiteste.Servidor(t, banco)
-	for _, args := range [][]string{{"coord", "registrar", "coord-145", "--projeto", "orq", "--pane", "w1:p1"}, {"onda", "criar", "Variantes", "--nome", "variantes", "--us", "172", "--ate", "mr-pronta"}} {
+	for _, args := range [][]string{{"coord", "registrar", "coord-145", "--projeto", "orq", "--pane", "w1:p1", "--modelo", "gemini-4-neon-medium"}, {"onda", "criar", "Variantes", "--nome", "variantes", "--us", "172", "--ate", "mr-pronta"}} {
 		if code, _, e := rodarCLI(t, srv, args...); code != 0 {
 			t.Fatal(e)
 		}

@@ -73,7 +73,7 @@ func semSegredos(t *testing.T, p *oidcfalso.Provedor, textos ...string) {
 
 func TestLoginPeloDeviceFlowERenovacaoSozinha(t *testing.T) {
 	env, p, st := ambienteSemLogin(t)
-	r := rodar(t, env, "coord", "registrar", "a")
+	r := rodar(t, env, "coord", "registrar", "a", "--modelo", "gemini-4-neon-medium")
 	if r.code != 4 || !strings.Contains(r.err, "nao_autenticado") || !strings.Contains(r.err, "orq login") {
 		t.Fatalf("antes do login: %d %s", r.code, r.err)
 	}
@@ -88,7 +88,7 @@ func TestLoginPeloDeviceFlowERenovacaoSozinha(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ok(t, env, "coord", "registrar", "a")
+	ok(t, env, "coord", "registrar", "a", "--modelo", "gemini-4-neon-medium")
 	depois, err := os.ReadFile(arquivo)
 	if err != nil || bytes.Equal(antes, depois) {
 		t.Fatalf("o token não foi renovado: %v", err)
@@ -165,7 +165,7 @@ func TestTokenDeMaquinaNaCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	env[credencial.VarTokenMaquina] = g.Token
-	ok(t, env, "coord", "registrar", "a")
+	ok(t, env, "coord", "registrar", "a", "--modelo", "gemini-4-neon-medium")
 	l := loginDecidindo(t, env, p, "aprovado")
 	if l.code != 0 || !strings.Contains(l.err, credencial.VarTokenMaquina) {
 		t.Fatalf("login com token de máquina no ambiente avisa: %d %s", l.code, l.err)

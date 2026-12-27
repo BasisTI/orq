@@ -164,7 +164,7 @@ func TestRegressaoR3_O2PendenciaAlheiaEReplayResolucaoEO3ReplayAprovacao(t *test
 	for r := 1; r <= 3; r++ {
 		agora = agora.Add(time.Minute)
 		if _, err := st.RegistrarAchadoRevisao(ctx, &c, u, NovoAchadoRevisao{
-			Rodada: r, PRURL: pr, ClasseCausa: "alfa", Severidade: "bloqueante", Variante: "v" + string(rune('0'+r)),
+			Rodada: r, PRURL: pr, ClasseCausa: "alfa", Severidade: "bloqueante", Variante: "v" + string(rune('0'+r)), Natureza: NaturezaRecorrenciaHumana,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -208,7 +208,7 @@ func TestRegressaoR3_O2PendenciaAlheiaEReplayResolucaoEO3ReplayAprovacao(t *test
 	for r := 4; r <= 6; r++ {
 		agora = agora.Add(time.Minute)
 		res, err := st.RegistrarAchadoRevisao(ctx, &c, u, NovoAchadoRevisao{
-			Rodada: r, PRURL: pr, ClasseCausa: "alfa", Severidade: "bloqueante", Variante: "v" + string(rune('0'+r)),
+			Rodada: r, PRURL: pr, ClasseCausa: "alfa", Severidade: "bloqueante", Variante: "v" + string(rune('0'+r)), Natureza: NaturezaRecorrenciaHumana,
 		})
 		if err != nil {
 			t.Fatal(err)

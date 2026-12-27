@@ -17,6 +17,7 @@ const (
 	AcaoAdiar            = "adiar"
 	AcaoAutorizarReenvio = "autorizar_reenvio"
 	AcaoResolverEpisodio = "resolver_episodio"
+	AcaoDecisaoNegocio   = "decisao_negocio"
 )
 
 // EfeitoAcao é o efeito que a Central aplica a uma ação do catálogo.
@@ -125,6 +126,13 @@ type AcaoOpcao struct {
 // catálogo — e o chamador decide se aceita esse reconhecimento (o veto aceita; efeito positivo não).
 func classificarOpcao(o Opcao, classe string) AcaoOpcao {
 	acao := strings.ToLower(strings.TrimSpace(o.Acao))
+	if acao == AcaoDecisaoNegocio {
+		t := normalizarTituloCatalogo(o.Titulo)
+		if t == "" || strings.Contains(t, "?") {
+			return AcaoOpcao{Efeito: EfeitoInconclusivo, Tipada: true}
+		}
+		return AcaoOpcao{Acao: AcaoDecisaoNegocio, Efeito: EfeitoResolveEpisodio, Coerente: true, Tipada: true}
+	}
 	if acao != "" {
 		e, ok := entradaCatalogo(acao)
 		if !ok || !tituloCasaEntrada(e, o.Titulo, classe) {
@@ -192,6 +200,11 @@ func efeitoPositivoDaEscolha(resposta sql.NullString, opcao sql.NullInt64, opcoe
 	a := classificarOpcao(o, classe)
 	if !a.Coerente || !a.Tipada || a.Efeito != quer {
 		return false
+	}
+	// Opção explícita de decisão de negócio aceita título e descrição legíveis em linguagem de
+	// negócio sem obrigar o enum rígido do catálogo de recorrência (nunca autoriza reenvio).
+	if a.Acao == AcaoDecisaoNegocio && quer == EfeitoResolveEpisodio {
+		return true
 	}
 	if o.Descricao == "" {
 		return true

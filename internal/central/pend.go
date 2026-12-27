@@ -86,7 +86,44 @@ const (
 	EstadoResolvida  = "resolvida"
 )
 
-// AbrirPendencia grava a pendência com o próximo número da US.
+// normalizarMotivoPendencia normaliza o título/motivo para deduplicar pendências abertas
+// idênticas na mesma US sem diferenciar caixa ou espaços repetidos.
+func normalizarMotivoPendencia(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(s)), " "))
+}
+
+// pendenciaAbertaIdenticaTx procura uma pendência ainda aberta na mesma US com o mesmo tipo
+// e o mesmo título/motivo normalizado (para tipo validacao, exige também o mesmo SHA).
+func pendenciaAbertaIdenticaTx(ctx context.Context, q querier, projeto string, ref int, tipo, texto, sha string) (int, bool, error) {
+	chave := normalizarMotivoPendencia(texto)
+	if chave == "" {
+		return 0, false, nil
+	}
+	rows, err := q.QueryContext(ctx, `SELECT numero, texto, COALESCE(sha_validacao, '') FROM pendencia
+		WHERE projeto = ? AND ref = ? AND aberta = TRUE AND tipo = ? AND NOT eh_lote
+		ORDER BY numero ASC`, projeto, ref, tipo)
+	if err != nil {
+		return 0, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var num int
+		var txt, shaEx string
+		if err := rows.Scan(&num, &txt, &shaEx); err != nil {
+			return 0, false, err
+		}
+		if normalizarMotivoPendencia(txt) == chave {
+			if tipo == "validacao" && shaEx != sha {
+				continue
+			}
+			return num, true, nil
+		}
+	}
+	return 0, false, rows.Err()
+}
+
+// AbrirPendencia grava a pendência com o próximo número da US. Se já existir uma pendência
+// aberta idêntica para a mesma US, tipo e motivo, devolve a existente de forma idempotente.
 func (s *Store) AbrirPendencia(ctx context.Context, coord *Coordenador, ref refs.US, tipo, texto, pane string) (Pendencia, error) {
 	if !contem(TiposPendencia, tipo) {
 		return Pendencia{}, uso(fmt.Sprintf("tipo %q inválido", tipo), "use "+strings.Join(TiposPendencia, ", "))
@@ -106,6 +143,12 @@ func (s *Store) AbrirPendencia(ctx context.Context, coord *Coordenador, ref refs
 		var err error
 		if alvo, err = operarUS(ctx, tx, ref, coord); err != nil {
 			return err
+		}
+		if exNum, ok, err := pendenciaAbertaIdenticaTx(ctx, tx, alvo.Projeto, alvo.Ref, tipo, texto, ""); err != nil {
+			return err
+		} else if ok {
+			numero = exNum
+			return nil
 		}
 		if err := tx.QueryRowContext(ctx, `UPDATE us SET proxima_pendencia = proxima_pendencia + 1 WHERE projeto = ? AND ref = ? RETURNING proxima_pendencia - 1`, alvo.Projeto, alvo.Ref).Scan(&numero); err != nil {
 			return err

@@ -566,7 +566,7 @@ func TestC5C6ReconciliacaoSeletivaLegadas147(t *testing.T) {
 		var esc string
 		for r := 1; r <= 3; r++ {
 			res, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
-				Rodada: r, PRURL: pr, ClasseCausa: cl, Severidade: "bloqueante", Variante: fmt.Sprintf("v%d", r),
+				Rodada: r, PRURL: pr, ClasseCausa: cl, Severidade: "bloqueante", Variante: fmt.Sprintf("v%d", r), Natureza: NaturezaRecorrenciaHumana,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -874,7 +874,7 @@ func TestR2RegressoesB1aB8eS3S4(t *testing.T) {
 	var escLeg string
 	for r := 1; r <= 3; r++ {
 		res, err := s.RegistrarAchadoRevisao(ctxBia, &cBia, usB, NovoAchadoRevisao{
-			Rodada: r, PRURL: pr112, ClasseCausa: "leg_b8", Severidade: "bloqueante", Variante: fmt.Sprintf("v%d", r),
+			Rodada: r, PRURL: pr112, ClasseCausa: "leg_b8", Severidade: "bloqueante", Variante: fmt.Sprintf("v%d", r), Natureza: NaturezaRecorrenciaHumana,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1223,13 +1223,9 @@ func TestR4MatrizSeteClassesRedesenho(t *testing.T) {
 		pr := "https://github.com/BasisTI/orq/pull/301"
 		var esc string
 		for r := 1; r <= 3; r++ {
-			nat := NaturezaRecorrenciaHumana
-			if r == 3 {
-				nat = "" // omissão na 3ª rodada
-			}
 			res, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
 				Rodada: r, PRURL: pr, ClasseCausa: "escopo_r4", Severidade: "bloqueante", Variante: fmt.Sprintf("v%d", r),
-				Natureza: nat,
+				Natureza: NaturezaRecorrenciaHumana,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -1494,7 +1490,7 @@ func TestR5MatrizSeteVariantes(t *testing.T) {
 		for idx, cl := range []string{"tec_leg", "escopo_produto"} {
 			for r := 1; r <= 3; r++ {
 				res, err := s.RegistrarAchadoRevisao(ctx, &coord, us, NovoAchadoRevisao{
-					Rodada: r, PRURL: pr, ClasseCausa: cl, Severidade: "bloqueante", Variante: fmt.Sprintf("v%d", r),
+					Rodada: r, PRURL: pr, ClasseCausa: cl, Severidade: "bloqueante", Variante: fmt.Sprintf("v%d", r), Natureza: NaturezaRecorrenciaHumana,
 				})
 				if err != nil {
 					t.Fatal(err)

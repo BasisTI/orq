@@ -432,14 +432,14 @@ func TestVarrerIgnoraTmpEOcultoESymlinkParaFora(t *testing.T) {
 	if entries, _ := os.ReadDir(foraDir); len(entries) != 1 {
 		t.Fatalf("escreveu fora da raiz: %v", entries)
 	}
-	// O atalho para dentro é o mesmo slug? Não: slug atalho, outro arquivo, mesma pendência nova.
+	// O atalho relativo para dentro da raiz é aceito e deduplicado com bom.md por terem o mesmo título aberto.
 	pend, _ := a.st.ListarPendencias(ctx, central.FiltroPendencias{})
 	slugs := map[string]bool{}
 	for _, p := range pend {
 		slugs[*p.Slug] = true
 	}
-	if !slugs["bom"] || slugs["link"] || slugs["d"] || slugs[".oculto"] {
-		t.Fatalf("slugs = %v", slugs)
+	if len(pend) != 1 || (!slugs["bom"] && !slugs["atalho"]) || slugs["link"] || slugs["d"] || slugs[".oculto"] {
+		t.Fatalf("slugs = %v (len=%d)", slugs, len(pend))
 	}
 	// Nada novo no segundo ciclo.
 	if rs, err := a.imp.Varrer(ctx); err != nil || len(rs) != 2 {

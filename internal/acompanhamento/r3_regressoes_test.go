@@ -41,7 +41,7 @@ func TestRegressaoR3_B8_SegundoServidorControleInvariante(t *testing.T) {
 
 	// Cria um segundo servidor alvo isolado e executa CLI contra ele usando envIsoladoMinimo.
 	_, _, envAlvo, _, _, _ := montarAmbienteCLI(t, binOrq)
-	cmd := exec.Command(binOrq, "coord", "registrar", "coord-isolado-b8", "--projeto", "orq", "--pane", "w1:p5")
+	cmd := exec.Command(binOrq, "coord", "registrar", "coord-isolado-b8", "--projeto", "orq", "--pane", "w1:p5", "--modelo", "gemini-4-neon-medium")
 	cmd.Env = envAlvo
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("coord registrar no alvo isolado: %v (%s)", err, string(out))
