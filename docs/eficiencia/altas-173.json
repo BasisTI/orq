@@ -1,0 +1,1951 @@
+{
+  "dono": "D",
+  "maquina": "cedagente",
+  "servidor": "2026-12-25T12:42:06Z",
+  "cli": "2026-12-25T14:13:06Z",
+  "daemon": "2026-12-25T14:12:56Z",
+  "fechamento": "2026-12-26T10:18:12Z",
+  "ondas": {
+    "412": {
+      "dono": "D",
+      "maquina": "cedagente",
+      "criada_em": "2026-12-09T22:28:56Z",
+      "encerrada_em": null,
+      "ciclos": [
+        {"us": "liven-painel/109", "ciclo": 1, "inicio": "2026-12-09T22:35:53Z", "fim": "2026-12-10T14:53:06Z", "estado": "done"},
+        {"us": "liven-painel/110", "ciclo": 1, "inicio": "2026-12-10T10:49:50Z", "fim": "2026-12-10T13:59:06Z", "estado": "done"},
+        {"us": "liven-painel/267", "ciclo": 1, "inicio": null, "fim": null, "estado": "wait"},
+        {"us": "liven-painel/268", "ciclo": 1, "inicio": null, "fim": null, "estado": "wait"},
+        {"us": "liven-painel/469", "ciclo": 1, "inicio": "2026-12-09T22:35:02Z", "fim": "2026-12-10T12:16:13Z", "estado": "done"}
+      ]
+    },
+    "454": {
+      "dono": "D",
+      "maquina": "cedagente",
+      "criada_em": "2026-12-17T20:33:10Z",
+      "encerrada_em": "2026-12-18T17:46:54Z",
+      "ciclos": [
+        {
+          "us": "orq/115",
+          "ciclo": 1,
+          "inicio": "2026-12-17T20:42:29Z",
+          "fim": "2026-12-17T21:17:26Z",
+          "estado": "done",
+          "perfil": "alta/antecipado",
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [1, "gemini-4-neon-medium", null]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 1},
+              "registrada_em": "2026-12-17T21:17:18Z",
+              "atualizada_em": "2026-12-17T21:17:18Z"
+            }
+          ],
+          "achados": [
+            [1, 1, 1, 1, false]
+          ],
+          "metrica": {"eventos": 4, "execucao_s": 1549, "espera_ci_s": null, "revisao_s": 172, "resposta_s": null, "caminho_critico_s": 1721, "ciclo_completo": true, "despachos_em_aberto": 0, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 0}
+        },
+        {
+          "us": "orq/116",
+          "ciclo": 1,
+          "inicio": "2026-12-17T20:45:13Z",
+          "fim": "2026-12-18T11:41:24Z",
+          "estado": "done",
+          "perfil": "media/roteiro",
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [1, "gemini-4-neon-medium", null],
+            [2, "gemini-4-neon-medium", null],
+            [3, "gemini-4-neon-medium", null],
+            [4, "gemini-4-neon-medium", null],
+            [5, "gemini-4-neon-medium", null]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 4, "menor": 0},
+              "registrada_em": "2026-12-17T21:58:56Z",
+              "atualizada_em": "2026-12-17T21:58:56Z"
+            },
+            {
+              "rodada": 2,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 1, "menor": 2},
+              "registrada_em": "2026-12-17T22:22:25Z",
+              "atualizada_em": "2026-12-17T22:22:25Z"
+            },
+            {
+              "rodada": 3,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 1, "menor": 1},
+              "registrada_em": "2026-12-17T22:36:05Z",
+              "atualizada_em": "2026-12-17T22:36:05Z"
+            },
+            {
+              "rodada": 4,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 1, "menor": 1},
+              "registrada_em": "2026-12-18T11:10:55Z",
+              "atualizada_em": "2026-12-18T11:10:55Z"
+            },
+            {
+              "rodada": 5,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 1},
+              "registrada_em": "2026-12-18T11:41:14Z",
+              "atualizada_em": "2026-12-18T11:41:14Z"
+            }
+          ],
+          "achados": [
+            [1, 1, 6, 6, false],
+            [1, 1, 1, 7, false],
+            [1, 1, 5, 2, false],
+            [1, 1, 3, 11, false],
+            [2, 1, 3, 4, false],
+            [2, 1, 4, 10, false],
+            [2, 1, 5, 9, false],
+            [3, 1, 5, 12, false],
+            [3, 1, 3, 8, false],
+            [4, 1, 1, 1, false],
+            [4, 1, 5, 5, false],
+            [5, 1, 2, 3, false]
+          ],
+          "metrica": {"eventos": 20, "execucao_s": 3101, "espera_ci_s": null, "revisao_s": 821, "resposta_s": null, "caminho_critico_s": 3922, "ciclo_completo": true, "despachos_em_aberto": 0, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 0}
+        },
+        {
+          "us": "orq/118",
+          "ciclo": 1,
+          "inicio": "2026-12-17T20:42:29Z",
+          "fim": "2026-12-18T11:50:22Z",
+          "estado": "done",
+          "perfil": "alta/antecipado",
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [1, "gemini-4-neon-medium", null],
+            [2, "gemini-4-neon-medium", null],
+            [3, "gemini-4-neon-medium", null],
+            [4, "gemini-4-neon-medium", null],
+            [5, "gemini-4-neon-medium", null]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 2, "menor": 2},
+              "registrada_em": "2026-12-17T21:44:29Z",
+              "atualizada_em": "2026-12-17T21:44:29Z"
+            },
+            {
+              "rodada": 2,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 2, "menor": 0},
+              "registrada_em": "2026-12-17T22:12:13Z",
+              "atualizada_em": "2026-12-17T22:12:13Z"
+            },
+            {
+              "rodada": 3,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 1, "menor": 0},
+              "registrada_em": "2026-12-17T22:37:50Z",
+              "atualizada_em": "2026-12-17T22:37:50Z"
+            },
+            {
+              "rodada": 4,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 1, "menor": 0},
+              "registrada_em": "2026-12-18T11:20:22Z",
+              "atualizada_em": "2026-12-18T11:20:22Z"
+            },
+            {
+              "rodada": 5,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 0},
+              "registrada_em": "2026-12-18T11:50:14Z",
+              "atualizada_em": "2026-12-18T11:50:14Z"
+            }
+          ],
+          "achados": [
+            [1, 1, 4, 4, false],
+            [1, 1, 5, 3, false],
+            [1, 1, 1, 7, false],
+            [1, 1, 3, 2, false],
+            [2, 1, 4, 6, false],
+            [2, 1, 2, 5, false],
+            [3, 1, 4, 1, false],
+            [4, 1, 4, 8, false]
+          ],
+          "metrica": {"eventos": 20, "execucao_s": 5912, "espera_ci_s": null, "revisao_s": 868, "resposta_s": null, "caminho_critico_s": 6780, "ciclo_completo": true, "despachos_em_aberto": 0, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 0}
+        },
+        {
+          "us": "orq/118",
+          "ciclo": 2,
+          "inicio": "2026-12-18T13:00:02Z",
+          "fim": "2026-12-18T13:31:06Z",
+          "estado": "done",
+          "perfil": "alta/antecipado",
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [6, "gemini-4-neon-medium", null]
+          ],
+          "revisoes": [
+            {
+              "rodada": 6,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 1},
+              "registrada_em": "2026-12-18T13:30:58Z",
+              "atualizada_em": "2026-12-18T13:30:58Z"
+            }
+          ],
+          "achados": [
+            [6, 1, 1, 1, false]
+          ],
+          "metrica": {"eventos": 4, "execucao_s": 535, "espera_ci_s": null, "revisao_s": 171, "resposta_s": null, "caminho_critico_s": 706, "ciclo_completo": true, "despachos_em_aberto": 0, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 0}
+        },
+        {
+          "us": "orq/151",
+          "ciclo": 1,
+          "inicio": "2026-12-17T20:42:29Z",
+          "fim": "2026-12-18T11:24:29Z",
+          "estado": "done",
+          "perfil": "alta/antecipado",
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [1, "gemini-4-neon-medium", null],
+            [2, "gemini-4-neon-medium", null],
+            [3, "gemini-4-neon-medium", null],
+            [4, "gemini-4-neon-medium", null]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 4, "menor": 3},
+              "registrada_em": "2026-12-17T21:51:41Z",
+              "atualizada_em": "2026-12-17T21:51:41Z"
+            },
+            {
+              "rodada": 2,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 1, "menor": 0},
+              "registrada_em": "2026-12-17T22:28:25Z",
+              "atualizada_em": "2026-12-17T22:28:25Z"
+            },
+            {
+              "rodada": 3,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 1, "menor": 0},
+              "registrada_em": "2026-12-17T22:55:24Z",
+              "atualizada_em": "2026-12-17T22:55:24Z"
+            },
+            {
+              "rodada": 4,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 1},
+              "registrada_em": "2026-12-18T11:24:20Z",
+              "atualizada_em": "2026-12-18T11:24:20Z"
+            }
+          ],
+          "achados": [
+            [1, 1, 1, 8, false],
+            [1, 1, 3, 5, false],
+            [1, 1, 5, 9, false],
+            [1, 1, 8, 1, false],
+            [1, 1, 2, 2, false],
+            [1, 1, 7, 3, false],
+            [1, 1, 6, 4, false],
+            [2, 1, 1, 7, false],
+            [3, 1, 1, 10, false],
+            [4, 1, 4, 6, false]
+          ],
+          "metrica": {"eventos": 17, "execucao_s": 5711, "espera_ci_s": null, "revisao_s": 914, "resposta_s": null, "caminho_critico_s": 6625, "ciclo_completo": false, "despachos_em_aberto": 1, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 0}
+        },
+        {
+          "us": "orq/20",
+          "ciclo": 1,
+          "inicio": "2026-12-17T20:42:29Z",
+          "fim": "2026-12-17T22:01:08Z",
+          "estado": "done",
+          "perfil": "alta/antecipado",
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [1, "gemini-4-neon-medium", null],
+            [2, "gemini-4-neon-medium", null]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 2, "menor": 1},
+              "registrada_em": "2026-12-17T21:45:06Z",
+              "atualizada_em": "2026-12-17T21:45:06Z"
+            },
+            {
+              "rodada": 2,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 0},
+              "registrada_em": "2026-12-17T22:00:59Z",
+              "atualizada_em": "2026-12-17T22:00:59Z"
+            }
+          ],
+          "achados": [
+            [1, 1, 3, 1, false],
+            [1, 1, 1, 3, false],
+            [1, 1, 2, 2, false]
+          ],
+          "metrica": {"eventos": 8, "execucao_s": 3402, "espera_ci_s": null, "revisao_s": 261, "resposta_s": null, "caminho_critico_s": 3663, "ciclo_completo": true, "despachos_em_aberto": 0, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 0}
+        },
+        {
+          "us": "orq/27",
+          "ciclo": 1,
+          "inicio": "2026-12-17T20:44:37Z",
+          "fim": "2026-12-17T22:43:06Z",
+          "estado": "done",
+          "perfil": "media/roteiro",
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [1, null, null],
+            [2, "gemini-4-neon-medium", null],
+            [3, "gemini-4-neon-medium", null]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 2, "menor": 1},
+              "registrada_em": "2026-12-17T21:58:33Z",
+              "atualizada_em": "2026-12-17T21:58:33Z"
+            },
+            {
+              "rodada": 2,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 1, "menor": 1},
+              "registrada_em": "2026-12-17T22:20:28Z",
+              "atualizada_em": "2026-12-17T22:20:28Z"
+            },
+            {
+              "rodada": 3,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 1},
+              "registrada_em": "2026-12-17T22:42:58Z",
+              "atualizada_em": "2026-12-17T22:42:58Z"
+            }
+          ],
+          "achados": [
+            [1, 1, 3, 5, false],
+            [1, 1, 1, 6, false],
+            [1, 1, 5, 1, false],
+            [2, 1, 3, 3, false],
+            [2, 1, 2, 4, false],
+            [3, 1, 4, 2, false]
+          ],
+          "metrica": {"eventos": 12, "execucao_s": 3447, "espera_ci_s": null, "revisao_s": 488, "resposta_s": null, "caminho_critico_s": 3935, "ciclo_completo": true, "despachos_em_aberto": 0, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 0}
+        }
+      ]
+    },
+    "457": {
+      "dono": "D",
+      "maquina": "cedagente",
+      "criada_em": "2026-12-18T18:52:32Z",
+      "encerrada_em": "2026-12-25T19:36:59Z",
+      "ciclos": [
+        {
+          "us": "orq/146",
+          "ciclo": 1,
+          "inicio": "2026-12-18T19:01:16Z",
+          "fim": "2026-12-18T23:15:27Z",
+          "estado": "done",
+          "referencia": true,
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [1, "gemini-4-neon-medium", null],
+            [2, "gemini-4-neon-medium", null],
+            [3, "gemini-4-neon-medium", null],
+            [4, "gemini-4-neon-medium", null],
+            [5, "gemini-4-neon-medium", null],
+            [6, "gemini-4-neon-medium", null]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 10, "serio": 5, "menor": 0},
+              "registrada_em": "2026-12-18T19:44:23Z",
+              "atualizada_em": "2026-12-18T19:44:23Z"
+            },
+            {
+              "rodada": 2,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 6, "serio": 1, "menor": 2},
+              "registrada_em": "2026-12-18T20:19:31Z",
+              "atualizada_em": "2026-12-18T20:19:31Z"
+            },
+            {
+              "rodada": 3,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 6, "serio": 1, "menor": 2},
+              "registrada_em": "2026-12-18T20:52:40Z",
+              "atualizada_em": "2026-12-18T20:52:40Z"
+            },
+            {
+              "rodada": 4,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 4, "serio": 0, "menor": 2},
+              "registrada_em": "2026-12-18T21:57:05Z",
+              "atualizada_em": "2026-12-18T21:57:05Z"
+            },
+            {
+              "rodada": 5,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 4, "serio": 0, "menor": 2},
+              "registrada_em": "2026-12-18T22:31:37Z",
+              "atualizada_em": "2026-12-18T22:31:37Z"
+            },
+            {
+              "rodada": 6,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 4, "serio": 0, "menor": 1},
+              "registrada_em": "2026-12-18T23:04:10Z",
+              "atualizada_em": "2026-12-18T23:04:10Z"
+            },
+            {
+              "rodada": 7,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 1},
+              "registrada_em": "2026-12-18T23:14:53Z",
+              "atualizada_em": "2026-12-18T23:14:53Z"
+            }
+          ],
+          "achados": [
+            [1, 1, 15, 2, false],
+            [1, 1, 2, 33, false],
+            [1, 1, 4, 40, false],
+            [1, 1, 3, 42, false],
+            [1, 1, 8, 31, false],
+            [1, 1, 9, 21, false],
+            [1, 1, 11, 19, false],
+            [1, 1, 14, 22, false],
+            [1, 1, 1, 14, false],
+            [1, 1, 5, 11, false],
+            [1, 1, 10, 29, false],
+            [1, 1, 6, 20, false],
+            [1, 1, 13, 10, false],
+            [1, 1, 7, 24, false],
+            [1, 1, 12, 38, false],
+            [2, 1, 14, 47, false],
+            [2, 1, 1, 35, false],
+            [2, 1, 5, 15, false],
+            [2, 1, 9, 8, false],
+            [2, 1, 3, 44, false],
+            [2, 1, 4, 43, false],
+            [2, 1, 13, 34, false],
+            [2, 1, 11, 39, false],
+            [2, 1, 7, 26, false],
+            [3, 1, 14, 7, false],
+            [3, 1, 1, 32, false],
+            [3, 1, 5, 46, false],
+            [3, 1, 9, 1, false],
+            [3, 1, 3, 28, false],
+            [3, 1, 4, 41, false],
+            [3, 1, 13, 51, false],
+            [3, 1, 11, 45, false],
+            [3, 1, 7, 30, false],
+            [4, 1, 1, 18, false],
+            [4, 1, 4, 16, false],
+            [4, 1, 3, 37, false],
+            [4, 1, 14, 6, false],
+            [4, 1, 13, 49, false],
+            [4, 1, 7, 4, false],
+            [5, 1, 14, 9, false],
+            [5, 1, 4, 23, false],
+            [5, 1, 3, 13, false],
+            [5, 1, 1, 5, false],
+            [5, 1, 13, 50, false],
+            [5, 1, 7, 3, false],
+            [6, 1, 1, 27, false],
+            [6, 1, 4, 25, false],
+            [6, 1, 14, 12, false],
+            [6, 1, 3, 36, false],
+            [6, 1, 13, 48, false],
+            [7, 1, 3, 17, false]
+          ],
+          "metrica": {"eventos": 28, "execucao_s": 3181, "espera_ci_s": null, "revisao_s": 717, "resposta_s": 335, "caminho_critico_s": 4380, "ciclo_completo": true, "despachos_em_aberto": 0, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 0}
+        },
+        {
+          "us": "orq/147",
+          "ciclo": 1,
+          "inicio": "2026-12-18T23:53:16Z",
+          "fim": "2026-12-22T22:48:22Z",
+          "estado": "done",
+          "referencia": true,
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [1, "gemini-4-neon-medium", null],
+            [2, "gemini-4-neon-medium", null],
+            [3, "gemini-4-neon-medium", null],
+            [4, "gemini-4-neon-medium", null],
+            [5, "gemini-4-neon-medium", null],
+            [6, "gemini-4-neon-medium", null],
+            [7, "claude-opus-5-5-medium", null],
+            [8, "claude-opus-5-5-medium", null]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 4, "serio": 7, "menor": 2},
+              "registrada_em": "2026-12-19T00:46:36Z",
+              "atualizada_em": "2026-12-19T00:46:36Z"
+            },
+            {
+              "rodada": 2,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 2, "serio": 4, "menor": 2},
+              "registrada_em": "2026-12-19T01:24:09Z",
+              "atualizada_em": "2026-12-19T01:24:09Z"
+            },
+            {
+              "rodada": 3,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 2, "serio": 4, "menor": 0},
+              "registrada_em": "2026-12-19T02:11:29Z",
+              "atualizada_em": "2026-12-19T02:11:29Z"
+            },
+            {
+              "rodada": 4,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 1, "serio": 3, "menor": 2},
+              "registrada_em": "2026-12-22T03:19:16Z",
+              "atualizada_em": "2026-12-22T03:19:16Z"
+            },
+            {
+              "rodada": 5,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 1, "menor": 0},
+              "registrada_em": "2026-12-22T03:48:41Z",
+              "atualizada_em": "2026-12-22T03:48:41Z"
+            },
+            {
+              "rodada": 6,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 1, "menor": 0},
+              "registrada_em": "2026-12-22T19:46:29Z",
+              "atualizada_em": "2026-12-22T19:46:29Z"
+            },
+            {
+              "rodada": 7,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 1, "menor": 0},
+              "registrada_em": "2026-12-22T20:59:36Z",
+              "atualizada_em": "2026-12-22T20:59:36Z"
+            },
+            {
+              "rodada": 8,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 0},
+              "registrada_em": "2026-12-22T22:46:02Z",
+              "atualizada_em": "2026-12-22T22:46:02Z"
+            }
+          ],
+          "achados": [
+            [1, 1, 9, 2, false],
+            [1, 1, 1, 6, false],
+            [1, 1, 5, 9, false],
+            [1, 1, 13, 10, false],
+            [1, 1, 8, 22, false],
+            [1, 1, 14, 25, false],
+            [1, 1, 15, 26, false],
+            [1, 1, 4, 27, false],
+            [1, 1, 11, 30, false],
+            [1, 1, 6, 35, false],
+            [1, 1, 2, 36, false],
+            [1, 1, 12, 17, false],
+            [1, 1, 10, 18, false],
+            [2, 1, 9, 3, false],
+            [2, 1, 1, 7, false],
+            [2, 1, 13, 13, false],
+            [2, 1, 8, 23, false],
+            [2, 1, 14, 24, false],
+            [2, 1, 11, 31, false],
+            [2, 1, 12, 16, false],
+            [2, 1, 3, 19, false],
+            [3, 1, 9, 4, false],
+            [3, 1, 1, 5, false],
+            [3, 1, 13, 11, false],
+            [3, 1, 8, 20, false],
+            [3, 1, 11, 32, false],
+            [3, 1, 12, 15, false],
+            [4, 1, 9, 1, false],
+            [4, 1, 1, 8, false],
+            [4, 1, 8, 21, false],
+            [4, 1, 11, 33, false],
+            [4, 1, 13, 12, false],
+            [4, 1, 7, 14, false],
+            [5, 1, 11, 34, false],
+            [6, 1, 11, 29, false],
+            [7, 1, 11, 28, false]
+          ],
+          "metrica": {"eventos": 61, "execucao_s": 15640, "espera_ci_s": null, "revisao_s": 2357, "resposta_s": 57057, "caminho_critico_s": 335355, "ciclo_completo": false, "despachos_em_aberto": 0, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 1}
+        },
+        {
+          "us": "orq/148",
+          "ciclo": 1,
+          "inicio": "2026-12-22T22:57:22Z",
+          "fim": "2026-12-24T04:36:38Z",
+          "estado": "done",
+          "referencia": true,
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [1, "gemini-4-neon-medium", null],
+            [2, "gemini-4-neon-medium", null],
+            [3, "gemini-4-neon-medium", null],
+            [4, "gemini-4-neon-medium", null],
+            [5, "claude-opus-5-5-medium", null],
+            [6, "claude-opus-5-5-medium", null],
+            [7, "gemini-4-neon-high", null],
+            [8, "gemini-4-neon-high", null],
+            [9, "gemini-4-neon-high", null]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 8, "serio": 5, "menor": 0},
+              "registrada_em": "2026-12-23T00:27:43Z",
+              "atualizada_em": "2026-12-23T00:27:43Z"
+            },
+            {
+              "rodada": 2,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 6, "serio": 4, "menor": 0},
+              "registrada_em": "2026-12-23T01:04:25Z",
+              "atualizada_em": "2026-12-23T01:04:25Z"
+            },
+            {
+              "rodada": 3,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 5, "serio": 4, "menor": 0},
+              "registrada_em": "2026-12-23T01:47:57Z",
+              "atualizada_em": "2026-12-23T01:47:57Z"
+            },
+            {
+              "rodada": 4,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 3, "serio": 4, "menor": 0},
+              "registrada_em": "2026-12-23T02:24:29Z",
+              "atualizada_em": "2026-12-23T02:24:29Z"
+            },
+            {
+              "rodada": 5,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 1, "serio": 1, "menor": 0},
+              "registrada_em": "2026-12-23T03:24:06Z",
+              "atualizada_em": "2026-12-23T03:24:06Z"
+            },
+            {
+              "rodada": 6,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 1, "serio": 1, "menor": 0},
+              "registrada_em": "2026-12-23T13:38:31Z",
+              "atualizada_em": "2026-12-23T13:38:31Z"
+            },
+            {
+              "rodada": 7,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 1, "serio": 1, "menor": 0},
+              "registrada_em": "2026-12-23T22:59:51Z",
+              "atualizada_em": "2026-12-23T22:59:51Z"
+            },
+            {
+              "rodada": 8,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 1, "serio": 1, "menor": 0},
+              "registrada_em": "2026-12-24T00:58:37Z",
+              "atualizada_em": "2026-12-24T00:58:37Z"
+            },
+            {
+              "rodada": 9,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 1},
+              "registrada_em": "2026-12-24T04:36:02Z",
+              "atualizada_em": "2026-12-24T04:36:02Z"
+            }
+          ],
+          "achados": [
+            [1, 1, 5, 16, false],
+            [1, 1, 2, 17, false],
+            [1, 1, 6, 18, false],
+            [1, 1, 4, 41, false],
+            [1, 1, 14, 47, false],
+            [1, 1, 8, 24, false],
+            [1, 1, 1, 42, false],
+            [1, 1, 12, 33, false],
+            [1, 1, 9, 40, false],
+            [1, 1, 11, 22, false],
+            [1, 1, 13, 23, false],
+            [1, 1, 10, 12, false],
+            [1, 1, 7, 26, false],
+            [2, 1, 2, 44, false],
+            [2, 1, 6, 32, false],
+            [2, 1, 14, 10, false],
+            [2, 1, 8, 20, false],
+            [2, 1, 1, 37, false],
+            [2, 1, 12, 3, false],
+            [2, 1, 9, 13, false],
+            [2, 1, 13, 11, false],
+            [2, 1, 10, 21, false],
+            [2, 1, 7, 25, false],
+            [3, 1, 6, 46, false],
+            [3, 1, 14, 39, false],
+            [3, 1, 8, 6, false],
+            [3, 1, 1, 2, false],
+            [3, 1, 12, 4, false],
+            [3, 1, 9, 31, false],
+            [3, 1, 13, 35, false],
+            [3, 1, 10, 45, false],
+            [3, 1, 7, 34, false],
+            [4, 1, 6, 43, false],
+            [4, 1, 14, 27, false],
+            [4, 1, 8, 30, false],
+            [4, 1, 9, 28, false],
+            [4, 1, 13, 36, false],
+            [4, 1, 10, 1, false],
+            [4, 1, 7, 14, false],
+            [5, 1, 6, 5, false],
+            [5, 1, 7, 9, false],
+            [6, 1, 6, 7, false],
+            [6, 1, 7, 38, false],
+            [7, 1, 6, 48, false],
+            [7, 1, 7, 29, false],
+            [8, 1, 6, 19, false],
+            [8, 1, 7, 8, false],
+            [9, 1, 3, 15, true]
+          ],
+          "metrica": {"eventos": 47, "execucao_s": 19222, "espera_ci_s": null, "revisao_s": 3302, "resposta_s": 27258, "caminho_critico_s": 46886, "ciclo_completo": false, "despachos_em_aberto": 0, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 2}
+        },
+        {
+          "us": "orq/149",
+          "ciclo": 1,
+          "inicio": "2026-12-24T16:39:20Z",
+          "fim": "2026-12-25T12:16:41Z",
+          "estado": "done",
+          "referencia": true,
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [1, "gemini-4-neon-medium", null],
+            [2, "gemini-4-neon-medium", null],
+            [3, "gemini-4-neon-medium", null],
+            [4, "gemini-4-neon-medium", null],
+            [5, "claude-opus-5-5-medium", null],
+            [6, "gemini-4-neon-medium", null]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 7, "serio": 5, "menor": 2},
+              "registrada_em": "2026-12-24T18:09:30Z",
+              "atualizada_em": "2026-12-24T18:09:30Z"
+            },
+            {
+              "rodada": 2,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 5, "serio": 2, "menor": 0},
+              "registrada_em": "2026-12-24T18:51:18Z",
+              "atualizada_em": "2026-12-24T18:51:18Z"
+            },
+            {
+              "rodada": 3,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 4, "serio": 2, "menor": 0},
+              "registrada_em": "2026-12-24T19:45:01Z",
+              "atualizada_em": "2026-12-24T19:45:01Z"
+            },
+            {
+              "rodada": 4,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 3, "serio": 0, "menor": 1},
+              "registrada_em": "2026-12-24T20:29:22Z",
+              "atualizada_em": "2026-12-24T20:29:22Z"
+            },
+            {
+              "rodada": 5,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 1, "serio": 1, "menor": 1},
+              "registrada_em": "2026-12-24T22:06:01Z",
+              "atualizada_em": "2026-12-24T22:06:01Z"
+            },
+            {
+              "rodada": 6,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 1},
+              "registrada_em": "2026-12-25T12:15:55Z",
+              "atualizada_em": "2026-12-25T12:15:55Z"
+            }
+          ],
+          "achados": [
+            [1, 1, 6, 27, false],
+            [1, 1, 14, 32, false],
+            [1, 1, 2, 23, false],
+            [1, 1, 9, 30, false],
+            [1, 1, 15, 29, false],
+            [1, 1, 8, 28, false],
+            [1, 1, 11, 34, false],
+            [1, 1, 1, 22, false],
+            [1, 1, 17, 24, false],
+            [1, 1, 5, 26, false],
+            [1, 1, 13, 35, false],
+            [1, 1, 16, 33, false],
+            [1, 1, 4, 25, false],
+            [1, 1, 12, 31, false],
+            [2, 1, 10, 12, false],
+            [2, 1, 14, 13, false],
+            [2, 1, 8, 15, false],
+            [2, 1, 15, 10, false],
+            [2, 1, 11, 20, false],
+            [2, 1, 1, 14, false],
+            [2, 1, 17, 21, false],
+            [3, 1, 17, 18, false],
+            [3, 1, 8, 4, false],
+            [3, 1, 15, 3, false],
+            [3, 1, 11, 8, false],
+            [3, 1, 1, 16, false],
+            [3, 1, 7, 9, false],
+            [4, 1, 17, 17, false],
+            [4, 1, 8, 5, false],
+            [4, 1, 11, 7, false],
+            [4, 1, 3, 2, false],
+            [5, 1, 11, 19, false],
+            [5, 1, 17, 1, false],
+            [5, 1, 8, 11, false],
+            [6, 1, 11, 6, false]
+          ],
+          "metrica": {"eventos": 5, "execucao_s": null, "espera_ci_s": null, "revisao_s": null, "resposta_s": null, "caminho_critico_s": 78, "ciclo_completo": false, "despachos_em_aberto": 2, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 1}
+        },
+        {
+          "us": "orq/150",
+          "ciclo": 1,
+          "inicio": "2026-12-25T12:27:30Z",
+          "fim": "2026-12-25T13:25:06Z",
+          "estado": "done",
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [1, "gemini-4-neon-medium", null]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 0},
+              "registrada_em": "2026-12-25T13:24:43Z",
+              "atualizada_em": "2026-12-25T13:24:43Z"
+            }
+          ],
+          "achados": [],
+          "metrica": {"eventos": 1, "execucao_s": null, "espera_ci_s": null, "revisao_s": null, "resposta_s": null, "caminho_critico_s": null, "ciclo_completo": false, "despachos_em_aberto": 1, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 0}
+        },
+        {
+          "us": "orq/158",
+          "ciclo": 1,
+          "inicio": "2026-12-21T14:40:26Z",
+          "fim": "2026-12-21T22:31:29Z",
+          "estado": "done",
+          "referencia": true,
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [1, "gemini-4-neon-medium", null],
+            [2, "gemini-4-neon-medium", null],
+            [3, "gemini-4-neon-medium", null],
+            [4, "gemini-4-neon-medium", null],
+            [5, "gemini-4-neon-medium", null],
+            [6, "gemini-4-neon-medium", null],
+            [7, "gemini-4-neon-medium", null],
+            [8, "gemini-4-neon-medium", null]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 8, "serio": 5, "menor": 0},
+              "registrada_em": "2026-12-21T15:47:12Z",
+              "atualizada_em": "2026-12-21T15:47:12Z"
+            },
+            {
+              "rodada": 2,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 5, "serio": 3, "menor": 1},
+              "registrada_em": "2026-12-21T16:25:01Z",
+              "atualizada_em": "2026-12-21T16:25:01Z"
+            },
+            {
+              "rodada": 3,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 4, "serio": 2, "menor": 1},
+              "registrada_em": "2026-12-21T17:16:34Z",
+              "atualizada_em": "2026-12-21T17:16:34Z"
+            },
+            {
+              "rodada": 4,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 3, "serio": 2, "menor": 2},
+              "registrada_em": "2026-12-21T19:08:13Z",
+              "atualizada_em": "2026-12-21T19:08:13Z"
+            },
+            {
+              "rodada": 5,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 2, "serio": 2, "menor": 0},
+              "registrada_em": "2026-12-21T20:15:54Z",
+              "atualizada_em": "2026-12-21T20:15:54Z"
+            },
+            {
+              "rodada": 6,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 1, "serio": 0, "menor": 0},
+              "registrada_em": "2026-12-21T20:39:20Z",
+              "atualizada_em": "2026-12-21T20:39:20Z"
+            },
+            {
+              "rodada": 7,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 1, "serio": 0, "menor": 0},
+              "registrada_em": "2026-12-21T22:06:28Z",
+              "atualizada_em": "2026-12-21T22:06:28Z"
+            },
+            {
+              "rodada": 8,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 0},
+              "registrada_em": "2026-12-21T22:28:36Z",
+              "atualizada_em": "2026-12-21T22:28:36Z"
+            }
+          ],
+          "achados": [
+            [1, 1, 13, 2, false],
+            [1, 1, 7, 5, false],
+            [1, 1, 12, 6, false],
+            [1, 1, 2, 8, false],
+            [1, 1, 11, 11, false],
+            [1, 1, 6, 14, false],
+            [1, 1, 10, 16, false],
+            [1, 1, 4, 20, false],
+            [1, 1, 9, 34, false],
+            [1, 1, 5, 35, false],
+            [1, 1, 3, 36, false],
+            [1, 1, 8, 39, false],
+            [1, 1, 1, 42, false],
+            [2, 1, 2, 7, false],
+            [2, 1, 11, 10, false],
+            [2, 1, 6, 12, false],
+            [2, 1, 10, 15, false],
+            [2, 1, 4, 18, false],
+            [2, 1, 13, 1, false],
+            [2, 1, 8, 38, false],
+            [2, 1, 1, 40, false],
+            [2, 1, 7, 3, false],
+            [3, 1, 11, 9, false],
+            [3, 1, 6, 13, false],
+            [3, 1, 10, 17, false],
+            [3, 1, 4, 19, false],
+            [3, 1, 8, 37, false],
+            [3, 1, 1, 41, false],
+            [3, 1, 7, 4, false],
+            [4, 1, 1, 21, false],
+            [4, 1, 4, 24, false],
+            [4, 1, 6, 27, false],
+            [4, 1, 7, 28, false],
+            [4, 1, 8, 29, false],
+            [4, 1, 10, 30, false],
+            [4, 1, 11, 32, false],
+            [5, 1, 1, 22, false],
+            [5, 1, 6, 25, false],
+            [5, 1, 10, 31, false],
+            [5, 1, 4, 23, false],
+            [6, 1, 6, 26, false],
+            [7, 1, 6, 33, false]
+          ],
+          "metrica": {"eventos": 47, "execucao_s": 14861, "espera_ci_s": null, "revisao_s": 2797, "resposta_s": 6355, "caminho_critico_s": 24997, "ciclo_completo": true, "despachos_em_aberto": 0, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 0}
+        },
+        {
+          "us": "orq/164",
+          "ciclo": 1,
+          "inicio": "2026-12-25T18:09:04Z",
+          "fim": "2026-12-25T18:53:27Z",
+          "estado": "done",
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [1, "gemini-4-neon-medium", null],
+            [2, "gemini-4-neon-medium", null]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 2, "menor": 0},
+              "registrada_em": "2026-12-25T18:36:37Z",
+              "atualizada_em": "2026-12-25T18:36:37Z"
+            },
+            {
+              "rodada": 2,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 0},
+              "registrada_em": "2026-12-25T18:45:32Z",
+              "atualizada_em": "2026-12-25T18:45:32Z"
+            }
+          ],
+          "achados": [
+            [1, 1, 1, 1, false],
+            [1, 1, 2, 2, false]
+          ],
+          "metrica": {"eventos": 10, "execucao_s": 1732, "espera_ci_s": null, "revisao_s": 372, "resposta_s": null, "caminho_critico_s": 2104, "ciclo_completo": true, "despachos_em_aberto": 0, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 0}
+        }
+      ]
+    },
+    "466": {
+      "dono": "D",
+      "maquina": "cedagente",
+      "criada_em": "2026-12-25T12:22:03Z",
+      "encerrada_em": "2026-12-26T01:58:05Z",
+      "ciclos": [
+        {
+          "us": "orq/159",
+          "ciclo": 4,
+          "inicio": "2026-12-25T12:24:51Z",
+          "fim": "2026-12-25T20:53:57Z",
+          "estado": "done",
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [1, "gemini-4-neon-medium", null],
+            [2, "gemini-4-neon-medium", null],
+            [3, "gemini-4-neon-medium", null],
+            [4, "claude-opus-5-5-medium", null],
+            [5, "opencode-go/deepseek-v4.1-flash", "high"],
+            [6, "opencode-go/deepseek-v4.1-flash", "high"],
+            [7, "opencode-go/deepseek-v4.1-flash", "high"]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 8, "serio": 7, "menor": 1},
+              "registrada_em": "2026-12-25T14:20:36Z",
+              "atualizada_em": "2026-12-25T14:20:36Z"
+            },
+            {
+              "rodada": 2,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 5, "serio": 6, "menor": 0},
+              "registrada_em": "2026-12-25T15:16:59Z",
+              "atualizada_em": "2026-12-25T15:16:59Z"
+            },
+            {
+              "rodada": 3,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 2, "serio": 2, "menor": 1},
+              "registrada_em": "2026-12-25T16:21:55Z",
+              "atualizada_em": "2026-12-25T16:21:55Z"
+            },
+            {
+              "rodada": 4,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 1, "serio": 2, "menor": 0},
+              "registrada_em": "2026-12-25T19:14:55Z",
+              "atualizada_em": "2026-12-25T19:14:55Z"
+            },
+            {
+              "rodada": 5,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 1, "menor": 1},
+              "registrada_em": "2026-12-25T19:47:19Z",
+              "atualizada_em": "2026-12-25T19:47:19Z"
+            },
+            {
+              "rodada": 6,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 1, "menor": 1},
+              "registrada_em": "2026-12-25T20:26:21Z",
+              "atualizada_em": "2026-12-25T20:26:21Z"
+            },
+            {
+              "rodada": 7,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 1},
+              "registrada_em": "2026-12-25T20:53:45Z",
+              "atualizada_em": "2026-12-25T20:53:45Z"
+            }
+          ],
+          "achados": [
+            [1, 1, 14, 22, false],
+            [1, 1, 8, 1, false],
+            [1, 1, 13, 27, false],
+            [1, 1, 7, 5, false],
+            [1, 1, 1, 20, false],
+            [1, 1, 12, 4, false],
+            [1, 1, 11, 15, false],
+            [1, 1, 2, 24, false],
+            [1, 1, 5, 35, false],
+            [1, 1, 15, 31, false],
+            [1, 1, 10, 23, false],
+            [1, 1, 19, 2, false],
+            [1, 1, 9, 18, false],
+            [1, 1, 18, 13, false],
+            [1, 1, 6, 14, false],
+            [2, 1, 3, 6, false],
+            [2, 1, 18, 30, false],
+            [2, 1, 7, 21, false],
+            [2, 1, 8, 16, false],
+            [2, 1, 14, 11, false],
+            [2, 1, 6, 12, false],
+            [2, 1, 15, 7, false],
+            [2, 1, 5, 32, false],
+            [2, 1, 9, 17, false],
+            [2, 1, 19, 33, false],
+            [2, 1, 4, 9, false],
+            [3, 1, 14, 19, false],
+            [3, 1, 8, 8, false],
+            [3, 1, 5, 3, false],
+            [3, 1, 15, 26, false],
+            [4, 1, 14, 28, false],
+            [4, 1, 17, 25, false],
+            [4, 1, 8, 34, false],
+            [5, 1, 14, 29, true],
+            [6, 1, 16, 10, false]
+          ],
+          "metrica": {"eventos": 31, "execucao_s": 20501, "espera_ci_s": null, "revisao_s": 2992, "resposta_s": 5547, "caminho_critico_s": 29213, "ciclo_completo": true, "despachos_em_aberto": 0, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 0}
+        },
+        {
+          "us": "orq/90",
+          "ciclo": 1,
+          "inicio": "2026-12-25T12:24:51Z",
+          "fim": "2026-12-25T17:05:42Z",
+          "estado": "done",
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [null, null, null],
+            [2, "gemini-4-neon-medium", null],
+            [3, "gemini-4-neon-medium", null],
+            [4, "gemini-4-neon-medium", null],
+            [5, "gemini-4-neon-medium", null]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 3, "serio": 4, "menor": 2},
+              "registrada_em": "2026-12-25T14:17:31Z",
+              "atualizada_em": "2026-12-25T14:17:31Z"
+            },
+            {
+              "rodada": 2,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 2, "serio": 2, "menor": 1},
+              "registrada_em": "2026-12-25T15:06:14Z",
+              "atualizada_em": "2026-12-25T15:06:14Z"
+            },
+            {
+              "rodada": 3,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 1, "serio": 1, "menor": 0},
+              "registrada_em": "2026-12-25T15:45:40Z",
+              "atualizada_em": "2026-12-25T15:45:40Z"
+            },
+            {
+              "rodada": 4,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 1, "menor": 0},
+              "registrada_em": "2026-12-25T16:25:48Z",
+              "atualizada_em": "2026-12-25T16:25:48Z"
+            },
+            {
+              "rodada": 5,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 0},
+              "registrada_em": "2026-12-25T17:05:29Z",
+              "atualizada_em": "2026-12-25T17:05:29Z"
+            }
+          ],
+          "achados": [
+            [1, 1, 8, 12, false],
+            [1, 1, 3, 4, false],
+            [1, 1, 4, 3, false],
+            [1, 1, 10, 8, false],
+            [1, 1, 7, 5, false],
+            [1, 1, 6, 14, false],
+            [1, 1, 2, 7, false],
+            [2, 1, 2, 9, false],
+            [2, 1, 9, 11, false],
+            [2, 1, 6, 13, false],
+            [2, 1, 10, 10, false],
+            [3, 1, 5, 2, false],
+            [3, 1, 1, 6, false],
+            [4, 1, 6, 1, true]
+          ],
+          "metrica": {"eventos": 20, "execucao_s": 13573, "espera_ci_s": null, "revisao_s": 1161, "resposta_s": null, "caminho_critico_s": 14734, "ciclo_completo": true, "despachos_em_aberto": 0, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 0}
+        }
+      ]
+    },
+    "467": {
+      "dono": "D",
+      "maquina": "cedagente",
+      "criada_em": "2026-12-26T02:35:06Z",
+      "encerrada_em": null,
+      "ciclos": [
+        {"us": "orq/157", "ciclo": 1, "inicio": "2026-12-26T02:36:55Z", "fim": null, "estado": "exec"},
+        {"us": "orq/165", "ciclo": 1, "inicio": "2026-12-26T02:37:13Z", "fim": null, "estado": "exec"},
+        {"us": "orq/166", "ciclo": 1, "inicio": "2026-12-26T02:37:12Z", "fim": null, "estado": "exec"}
+      ]
+    },
+    "468": {
+      "dono": "D",
+      "maquina": "cedagente",
+      "criada_em": "2026-12-26T02:58:15Z",
+      "encerrada_em": null,
+      "ciclos": [
+        {
+          "us": "orq/167",
+          "ciclo": 1,
+          "inicio": "2026-12-26T02:59:27Z",
+          "fim": "2026-12-26T05:21:39Z",
+          "estado": "done",
+          "perfil": "alta/antecipado",
+          "planejamento": {"inicio": "2026-12-25T23:59:38-03:00", "fim": "2026-12-26T00:12:23-03:00"},
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [1, "gpt-6.3-astra", "medium"],
+            [2, "gpt-6.3-astra", "medium"],
+            [3, "gpt-6.3-astra", "medium"]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gemini-4-neon-high",
+              "esforco": null,
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 3, "serio": 4, "menor": 2},
+              "registrada_em": "2026-12-26T03:53:17Z",
+              "atualizada_em": "2026-12-26T03:53:17Z"
+            },
+            {
+              "rodada": 2,
+              "modelo": "gemini-4-neon-high",
+              "esforco": null,
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 1, "serio": 0, "menor": 1},
+              "registrada_em": "2026-12-26T04:45:58Z",
+              "atualizada_em": "2026-12-26T04:45:58Z"
+            },
+            {
+              "rodada": 3,
+              "modelo": "gemini-4-neon-high",
+              "esforco": null,
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 0},
+              "registrada_em": "2026-12-26T05:18:52Z",
+              "atualizada_em": "2026-12-26T05:18:52Z"
+            }
+          ],
+          "achados": [
+            [1, 1, 1, 4, false],
+            [1, 1, 5, 11, false],
+            [1, 1, 8, 6, false],
+            [1, 1, 7, 9, false],
+            [1, 1, 10, 7, false],
+            [1, 1, 4, 5, false],
+            [1, 1, 2, 8, false],
+            [1, 1, 9, 10, false],
+            [1, 1, 3, 2, false],
+            [2, 1, 1, 3, false],
+            [2, 1, 6, 1, false]
+          ],
+          "metrica": {"eventos": 1, "execucao_s": null, "espera_ci_s": null, "revisao_s": null, "resposta_s": null, "caminho_critico_s": null, "ciclo_completo": false, "despachos_em_aberto": 0, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 0}
+        },
+        {
+          "us": "orq/168",
+          "ciclo": 1,
+          "inicio": "2026-12-26T03:08:01Z",
+          "fim": "2026-12-26T06:03:39Z",
+          "estado": "done",
+          "perfil": "alta/antecipado",
+          "planejamento": {"inicio": "2026-12-26T00:08:08-03:00", "fim": "2026-12-26T00:18:25-03:00"},
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [1, "gpt-6.3-astra", "medium"],
+            [2, "gpt-6.3-astra", "medium"]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gemini-4-neon-high",
+              "esforco": null,
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 3, "serio": 2, "menor": 1},
+              "registrada_em": "2026-12-26T05:30:14Z",
+              "atualizada_em": "2026-12-26T05:30:14Z"
+            },
+            {
+              "rodada": 2,
+              "modelo": "gemini-4-neon-high",
+              "esforco": null,
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 0},
+              "registrada_em": "2026-12-26T05:41:44Z",
+              "atualizada_em": "2026-12-26T05:41:44Z"
+            }
+          ],
+          "achados": [
+            [1, 1, 5, 2, false],
+            [1, 1, 6, 6, false],
+            [1, 1, 2, 1, false],
+            [1, 1, 3, 5, false],
+            [1, 1, 4, 3, false],
+            [1, 1, 1, 4, false]
+          ],
+          "metrica": {"eventos": 0, "execucao_s": null, "espera_ci_s": null, "revisao_s": null, "resposta_s": null, "caminho_critico_s": null, "ciclo_completo": false, "despachos_em_aberto": 0, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 0}
+        },
+        {
+          "us": "orq/169",
+          "ciclo": 1,
+          "inicio": "2026-12-26T03:12:12Z",
+          "fim": "2026-12-26T06:17:15Z",
+          "estado": "done",
+          "perfil": "alta/antecipado",
+          "planejamento": {"inicio": "2026-12-26T00:12:25-03:00", "fim": "2026-12-26T00:23:44-03:00"},
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [1, "gpt-6.3-astra", "medium"],
+            [2, "gpt-6.3-astra", "medium"]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gemini-4-neon-high",
+              "esforco": null,
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 4, "serio": 5, "menor": 4},
+              "registrada_em": "2026-12-26T05:40:06Z",
+              "atualizada_em": "2026-12-26T05:40:06Z"
+            },
+            {
+              "rodada": 2,
+              "modelo": "gemini-4-neon-high",
+              "esforco": null,
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 0},
+              "registrada_em": "2026-12-26T06:17:02Z",
+              "atualizada_em": "2026-12-26T06:17:02Z"
+            }
+          ],
+          "achados": [
+            [1, 1, 13, 13, false],
+            [1, 1, 3, 7, false],
+            [1, 1, 12, 10, false],
+            [1, 1, 10, 11, false],
+            [1, 1, 9, 8, false],
+            [1, 1, 6, 12, false],
+            [1, 1, 2, 9, false],
+            [1, 1, 8, 1, false],
+            [1, 1, 1, 6, false],
+            [1, 1, 5, 5, false],
+            [1, 1, 7, 2, false],
+            [1, 1, 11, 4, false],
+            [1, 1, 4, 3, false]
+          ],
+          "metrica": {"eventos": 0, "execucao_s": null, "espera_ci_s": null, "revisao_s": null, "resposta_s": null, "caminho_critico_s": null, "ciclo_completo": false, "despachos_em_aberto": 0, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 0}
+        },
+        {
+          "us": "orq/170",
+          "ciclo": 1,
+          "inicio": "2026-12-26T03:04:38Z",
+          "fim": "2026-12-26T05:11:00Z",
+          "estado": "done",
+          "perfil": "alta/antecipado",
+          "planejamento": {"inicio": "2026-12-26T00:04:59-03:00", "fim": "2026-12-26T00:16:40-03:00"},
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [1, "gpt-6.3-astra", "medium"],
+            [2, "gpt-6.3-astra", "medium"]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gemini-4-neon-high",
+              "esforco": null,
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 1, "serio": 1, "menor": 3},
+              "registrada_em": "2026-12-26T04:17:04Z",
+              "atualizada_em": "2026-12-26T04:17:04Z"
+            },
+            {
+              "rodada": 2,
+              "modelo": "gemini-4-neon-high",
+              "esforco": null,
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 0},
+              "registrada_em": "2026-12-26T05:10:38Z",
+              "atualizada_em": "2026-12-26T05:10:38Z"
+            }
+          ],
+          "achados": [
+            [1, 1, 3, 1, false],
+            [1, 1, 2, 5, false],
+            [1, 1, 4, 2, false],
+            [1, 1, 5, 3, false],
+            [1, 1, 1, 4, false]
+          ],
+          "metrica": {"eventos": 0, "execucao_s": null, "espera_ci_s": null, "revisao_s": null, "resposta_s": null, "caminho_critico_s": null, "ciclo_completo": false, "despachos_em_aberto": 0, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 0}
+        },
+        {
+          "us": "orq/171",
+          "ciclo": 1,
+          "inicio": "2026-12-26T05:15:02Z",
+          "fim": "2026-12-26T10:09:32Z",
+          "estado": "done",
+          "perfil": "alta/antecipado",
+          "planejamento": {"inicio": "2026-12-26T02:15:14-03:00", "fim": "2026-12-26T02:24:02-03:00"},
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [1, "gpt-6.3-astra", "medium"],
+            [2, "gpt-6.3-astra", "medium"],
+            [3, "gpt-6.3-astra", "medium"],
+            [4, "gpt-6.3-astra", "medium"]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gemini-4-neon-high",
+              "esforco": null,
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 4, "serio": 4, "menor": 1},
+              "registrada_em": "2026-12-26T05:49:32Z",
+              "atualizada_em": "2026-12-26T05:49:32Z"
+            },
+            {
+              "rodada": 2,
+              "modelo": "gemini-4-neon-high",
+              "esforco": null,
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 1, "menor": 1},
+              "registrada_em": "2026-12-26T06:10:05Z",
+              "atualizada_em": "2026-12-26T06:10:05Z"
+            },
+            {
+              "rodada": 3,
+              "modelo": "gemini-4-neon-high",
+              "esforco": null,
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 1, "menor": 0},
+              "registrada_em": "2026-12-26T06:28:38Z",
+              "atualizada_em": "2026-12-26T06:28:38Z"
+            },
+            {
+              "rodada": 4,
+              "modelo": "gemini-4-neon-high",
+              "esforco": null,
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 0},
+              "registrada_em": "2026-12-26T10:09:21Z",
+              "atualizada_em": "2026-12-26T10:09:21Z"
+            }
+          ],
+          "achados": [
+            [1, 1, 7, 4, false],
+            [1, 1, 8, 7, false],
+            [1, 1, 10, 3, false],
+            [1, 1, 5, 1, false],
+            [1, 1, 1, 11, false],
+            [1, 1, 6, 10, false],
+            [1, 1, 9, 12, false],
+            [1, 1, 2, 8, false],
+            [1, 1, 4, 2, false],
+            [2, 1, 2, 5, false],
+            [2, 1, 3, 6, false],
+            [3, 1, 2, 9, false]
+          ],
+          "metrica": {"eventos": 0, "execucao_s": null, "espera_ci_s": null, "revisao_s": null, "resposta_s": null, "caminho_critico_s": null, "ciclo_completo": false, "despachos_em_aberto": 0, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 0}
+        },
+        {
+          "us": "orq/172",
+          "ciclo": 1,
+          "inicio": "2026-12-26T04:09:59Z",
+          "fim": "2026-12-26T06:00:13Z",
+          "estado": "done",
+          "perfil": "alta/antecipado",
+          "planejamento": {"inicio": "2026-12-26T01:10:09-03:00", "fim": "2026-12-26T01:20:44-03:00"},
+          "prs": [1],
+          "aprovadas": [1],
+          "execucoes": [
+            [1, "gpt-6.3-astra", "medium"],
+            [2, "gpt-6.3-astra", "medium"]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gemini-4-neon-high",
+              "esforco": null,
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 4, "serio": 4, "menor": 2},
+              "registrada_em": "2026-12-26T05:37:18Z",
+              "atualizada_em": "2026-12-26T05:37:18Z"
+            },
+            {
+              "rodada": 2,
+              "modelo": "gemini-4-neon-high",
+              "esforco": null,
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 0},
+              "registrada_em": "2026-12-26T05:56:49Z",
+              "atualizada_em": "2026-12-26T05:56:49Z"
+            }
+          ],
+          "achados": [
+            [1, 1, 3, 5, false],
+            [1, 1, 7, 4, false],
+            [1, 1, 8, 10, false],
+            [1, 1, 5, 1, false],
+            [1, 1, 9, 7, false],
+            [1, 1, 6, 8, false],
+            [1, 1, 10, 2, false],
+            [1, 1, 2, 3, false],
+            [1, 1, 4, 9, false],
+            [1, 1, 1, 6, false]
+          ],
+          "metrica": {"eventos": 0, "execucao_s": null, "espera_ci_s": null, "revisao_s": null, "resposta_s": null, "caminho_critico_s": null, "ciclo_completo": false, "despachos_em_aberto": 0, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 0}
+        },
+        {
+          "us": "orq/173",
+          "ciclo": 1,
+          "inicio": "2026-12-26T10:10:01Z",
+          "fim": null,
+          "estado": "exec",
+          "perfil": "media/roteiro",
+          "planejamento": {"inicio": "2026-12-26T07:10:15-03:00", "fim": "2026-12-26T07:14:04-03:00"}
+        }
+      ]
+    },
+    "469": {
+      "dono": "D",
+      "maquina": "cedagente",
+      "criada_em": "2026-12-26T03:06:03Z",
+      "encerrada_em": "2026-12-26T03:19:44Z",
+      "ciclos": [
+        {
+          "us": "plataforma-iac/107",
+          "ciclo": 1,
+          "inicio": "2026-12-26T03:06:52Z",
+          "fim": "2026-12-26T03:15:39Z",
+          "estado": "done",
+          "prs": [1],
+          "aprovadas": [],
+          "execucoes": [
+            [1, "gemini-4-neon-medium", null]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "aprovada",
+              "causa_retorno": null,
+              "achados": {"bloqueante": 0, "serio": 0, "menor": 2},
+              "registrada_em": "2026-12-26T03:15:39Z",
+              "atualizada_em": "2026-12-26T03:15:39Z"
+            }
+          ],
+          "achados": [],
+          "metrica": {"eventos": 4, "execucao_s": 303, "espera_ci_s": null, "revisao_s": 160, "resposta_s": null, "caminho_critico_s": 463, "ciclo_completo": true, "despachos_em_aberto": 0, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 0}
+        }
+      ]
+    },
+    "470": {
+      "dono": "D",
+      "maquina": "cedagente",
+      "criada_em": "2026-12-26T03:15:28Z",
+      "encerrada_em": null,
+      "ciclos": [
+        {
+          "us": "orq/174",
+          "ciclo": 1,
+          "inicio": "2026-12-26T03:41:39Z",
+          "fim": null,
+          "estado": "exec",
+          "perfil": "media/roteiro",
+          "planejamento": {"inicio": "2026-12-26T00:41:49-03:00", "fim": "2026-12-26T00:47:03-03:00"}
+        },
+        {"us": "orq/175", "ciclo": 1, "inicio": null, "fim": null, "estado": "wait"},
+        {
+          "us": "orq/176",
+          "ciclo": 1,
+          "inicio": "2026-12-26T03:42:02Z",
+          "fim": null,
+          "estado": "exec",
+          "perfil": "media/roteiro",
+          "planejamento": {"inicio": "2026-12-26T00:42:03-03:00", "fim": "2026-12-26T00:47:03-03:00"}
+        },
+        {
+          "us": "orq/177",
+          "ciclo": 1,
+          "inicio": "2026-12-26T03:42:04Z",
+          "fim": null,
+          "estado": "exec",
+          "perfil": "media/roteiro",
+          "planejamento": {"inicio": "2026-12-26T00:42:05-03:00", "fim": "2026-12-26T00:47:03-03:00"}
+        },
+        {"us": "orq/178", "ciclo": 1, "inicio": null, "fim": null, "estado": "wait"}
+      ]
+    },
+    "471": {
+      "dono": "D",
+      "maquina": "cedagente",
+      "criada_em": "2026-12-26T03:46:47Z",
+      "encerrada_em": "2026-12-26T04:26:23Z",
+      "ciclos": [
+        {"us": "plataforma-iac/67", "ciclo": 1, "inicio": "2026-12-26T03:48:48Z", "fim": "2026-12-26T04:25:43Z", "estado": "done"},
+        {"us": "plataforma-iac/81", "ciclo": 1, "inicio": "2026-12-26T03:48:48Z", "fim": "2026-12-26T04:26:20Z", "estado": "done"}
+      ]
+    },
+    "472": {
+      "dono": "D",
+      "maquina": "cedagente",
+      "criada_em": "2026-12-26T04:35:11Z",
+      "encerrada_em": null,
+      "ciclos": [
+        {
+          "us": "plataforma-iac/81",
+          "ciclo": 2,
+          "inicio": "2026-12-26T04:52:45Z",
+          "fim": null,
+          "estado": "exec",
+          "perfil": "alta/antecipado",
+          "planejamento": {"inicio": "2026-12-26T01:38:40-03:00", "fim": "2026-12-26T01:52:00-03:00"},
+          "prs": [1, 2],
+          "aprovadas": [],
+          "execucoes": [
+            [null, "gemini-4-neon-medium", null],
+            [2, "gemini-4-neon-medium", null],
+            [3, "gemini-4-neon-medium", null],
+            [4, "gemini-4-neon-medium", null],
+            [5, "gemini-4-neon-medium", null]
+          ],
+          "revisoes": [
+            {
+              "rodada": 1,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 1, "serio": 5, "menor": 2},
+              "registrada_em": "2026-12-26T06:56:11Z",
+              "atualizada_em": "2026-12-26T06:56:11Z"
+            },
+            {
+              "rodada": 2,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 2, "menor": 0},
+              "registrada_em": "2026-12-26T07:35:36Z",
+              "atualizada_em": "2026-12-26T07:35:36Z"
+            },
+            {
+              "rodada": 3,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 1, "serio": 0, "menor": 0},
+              "registrada_em": "2026-12-26T08:04:52Z",
+              "atualizada_em": "2026-12-26T08:04:52Z"
+            },
+            {
+              "rodada": 4,
+              "modelo": "gpt-6.3-astra",
+              "esforco": "medium",
+              "resultado": "devolvida",
+              "causa_retorno": "codigo",
+              "achados": {"bloqueante": 0, "serio": 1, "menor": 0},
+              "registrada_em": "2026-12-26T10:16:42Z",
+              "atualizada_em": "2026-12-26T10:16:42Z"
+            }
+          ],
+          "achados": [
+            [1, 2, 3, 1, false],
+            [1, 2, 4, 5, false],
+            [1, 2, 2, 6, false],
+            [1, 2, 6, 8, false],
+            [1, 2, 5, 9, false],
+            [1, 2, 1, 10, false],
+            [2, 2, 4, 2, false],
+            [2, 2, 6, 7, false],
+            [3, 2, 4, 3, false],
+            [4, 2, 4, 4, false]
+          ],
+          "metrica": {"eventos": 16, "execucao_s": null, "espera_ci_s": null, "revisao_s": 1157, "resposta_s": 5966, "caminho_critico_s": 1157, "ciclo_completo": false, "despachos_em_aberto": 6, "revisoes_em_aberto": 0, "bloqueios_em_aberto": 1}
+        }
+      ]
+    }
+  }
+}

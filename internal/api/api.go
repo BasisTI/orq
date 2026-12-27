@@ -18,8 +18,15 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // Versao é a versão da API. Suba quando um método mudar de assinatura ou de sentido, inclusive
 // quando um tipo que cruza a API ganhar campo: o servidor aceita a janela móvel [VersaoMinima..Versao]
 // (versão atual e pelo menos duas versões publicadas anteriores em main) e recusa fora dela.
-// (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142; v9 inclui observação e aviso de CI 2D / orq #143; v10 inclui métricas integradas 2E com espera de CI, P50/P90 e lacunas / orq #144; v11 inclui retomada idempotente, classes de causa por PR/achado e métricas de recorrência / orq #145; v12 inclui a intervenção só de consulta e a vigência do despacho na intervenção / orq #145 R12; v13 vincula a decisão à tentativa e fornece as opções do episódio; v14 introduz janela móvel de compatibilidade, aviso antecipado e diagnóstico por componente / orq #151; v15 inclui telemetria sanitizada e consulta de consumo de ferramentas do coordenador / orq #146; v16 inclui recorrências técnicas com redesenho/escalada/impedimento, pendências consolidadas com respostas por item, reconciliação seletiva e controle durável de avisos / orq #158; v17 inclui contexto compacto da onda/US e rotas exclusivas somente leitura do pré-voo / orq #147; v18 inclui automação recuperável de despacho e transições entre implementação e revisão / orq #148; v19 inclui acompanhamento por eventos / orq #149; v20 inclui suporte ao Herdr Desktop (herdr-core/hc), domínio canônico de sessão, vínculo imutável de instância fixado na criação da onda e entrega segura de avisos e CI / orq #159; v21 inclui confirmação atômica de despacho com projeção transacional de US/telemetria e consulta explícita de capacidades CapacidadesDespacho / orq #180.)
-const Versao = 21
+// (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142; v9 inclui observação e aviso de CI 2D / orq #143; v10 inclui métricas integradas 2E com espera de CI, P50/P90 e lacunas / orq #144; v11 inclui retomada idempotente, classes de causa por PR/achado e métricas de recorrência / orq #145; v12 inclui a intervenção só de consulta e a vigência do despacho na intervenção / orq #145 R12; v13 vincula a decisão à tentativa e fornece as opções do episódio; v14 introduz janela móvel de compatibilidade, aviso antecipado e diagnóstico por componente / orq #151; v15 inclui telemetria sanitizada e consulta de consumo de ferramentas do coordenador / orq #146; v16 inclui recorrências técnicas com redesenho/escalada/impedimento, pendências consolidadas com respostas por item, reconciliação seletiva e controle durável de avisos / orq #158; v17 inclui contexto compacto da onda/US e rotas exclusivas somente leitura do pré-voo / orq #147; v18 inclui automação recuperável de despacho e transições entre implementação e revisão / orq #148.)
+// v19 inclui acompanhamento por eventos (#149) e v20 inclui vigilância (#167).
+// A v21 descobre ondas e reconcilia entregas (#168).
+// A v22 inclui a condução de esperas técnicas (#169).
+// A v23 inclui a classificação do pré-voo por US, ciclo e dono (#170).
+// A v24 inclui a procedência de observações e os tempos por onda (#171).
+// A v25 inclui a matriz de validação por variante (#172).
+// A v26 inclui suporte ao Herdr Desktop (herdr-core/hc), domínio canônico de sessão, vínculo imutável de instância e entrega segura (#159) e confirmação atômica de despacho com CapacidadesDespacho (#180).
+const Versao = 26
 
 // Rotas e cabeçalho da API.
 const (
@@ -43,6 +50,13 @@ const EsperaMaxima = 20 * time.Second
 // Central é o que a CLI, o daemon e o TUI pedem à Central. O *central.Store a implementa (o
 // servidor e os testes das regras) e o *Cliente a implementa pela rede.
 type Central interface {
+	RegistrarEscaladaComReavaliacao(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.EscaladaTecnica, condicao string, prazo *time.Time) ([]central.RevisaoClasseDecisao, error)
+	AtualizarStatusComEsperaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, m central.MudancaStatus, p central.PedidoEspera) (central.US, bool, error)
+	VerificarEsperasTecnicas(ctx context.Context, onda int64) ([]central.EventoAcompanhamento, error)
+	ConsultarEsperasTecnicas(ctx context.Context, onda int64, ref *refs.US) ([]central.EsperaTecnica, error)
+	ResolverEsperaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoEspera) (central.EsperaTecnica, error)
+	AtualizarEsperaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoEspera) (central.EsperaTecnica, error)
+	RegistrarEsperaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoEspera) (central.EsperaTecnica, error)
 	// Coordenadores.
 	RegistrarCoord(ctx context.Context, r central.Registro) (central.Coordenador, error)
 	ResolverCoord(ctx context.Context, r central.Resolucao) (central.Coordenador, error)
@@ -59,6 +73,7 @@ type Central interface {
 	EncerrarOndaSePronta(ctx context.Context, coord string, id int64) (bool, error)
 	ConferirOperacao(ctx context.Context, ondaID int64) error
 	ProximaUS(ctx context.Context, id int64) (central.Proxima, error)
+	RegistrarClassificacao(ctx context.Context, coord *central.Coordenador, u refs.US, p central.PedidoClassificacao) (central.ClassificacaoCiclo, error)
 	ConsultarContexto(ctx context.Context, coord *central.Coordenador, f central.FiltroContexto) (central.ContextoOnda, error)
 	PanesEsperados(ctx context.Context) ([]central.PaneEsperado, error)
 	PaneEsperadoDe(ctx context.Context, coord string) (*central.PaneEsperado, error)
@@ -180,6 +195,8 @@ type Central interface {
 	RegistrarEscaladaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.EscaladaTecnica) ([]central.RevisaoClasseDecisao, error)
 	ReconciliarClassesTecnicas(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoReconciliacaoTecnica) (central.ResultadoReconciliacaoTecnica, error)
 	AuditarLegadaTecnica(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.AuditoriaLegada) (central.RevisaoClasseDecisao, error)
+	ConsultarValidacaoVariantes(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.AlvoVariantes) (central.MatrizVariantes, error)
+	RegistrarValidacaoVariantes(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.LoteVariantes) (central.MatrizVariantes, error)
 	ConsultarRecorrencia(ctx context.Context, coord *central.Coordenador, f central.FiltroRecorrencia) (central.RelatorioRecorrencia, error)
 
 	// Observação consolidada e aviso antecipado de CI (US #143).
@@ -199,11 +216,18 @@ type Central interface {
 	ListarChecksCI(ctx context.Context, f central.FiltroSinaisCI) ([]central.CheckCI, error)
 	ConsultarMetricasCI(ctx context.Context, f central.FiltroMetricasCI) (central.RelatorioMetricasCI, error)
 
+	// Vigilância passiva por onda e US (US #167).
+	AvaliarVigilancia(ctx context.Context, ondaID int64) error
+	ConsultarVigilancia(ctx context.Context, ondaID int64, us *refs.US) ([]central.DiagnosticoVigilancia, error)
+	RegistrarEntregaVencida(ctx context.Context, obs central.ObservacaoLocalAcompanhamento) error
+
 	// Acompanhamento orientado a eventos (US #149).
 	RegistrarObservacaoAcompanhamento(ctx context.Context, obs central.ObservacaoLocalAcompanhamento) (central.EventoAcompanhamento, bool, error)
 	SalvarEstadoObservacaoAcompanhamento(ctx context.Context, st central.EstadoObservacaoLocal) error
 	ListarEstadosObservacaoAcompanhamento(ctx context.Context, ondaID int64) ([]central.EstadoObservacaoLocal, error)
 	VerificarReservasAcompanhamento(ctx context.Context, ondaID int64, margem time.Duration) ([]central.EventoAcompanhamento, error)
+	ListarOndasAcompanhamento(context.Context, central.DescobertaOndas) (central.ConjuntoOndas, error)
+	ReconciliarEntregasOnda(context.Context, central.PedidoEntregas) (central.QuadroEntregas, error)
 	ConsultarAcompanhamento(ctx context.Context, coord *central.Coordenador, req central.PedidoConsultaAcompanhamento) (central.RespostaAcompanhamento, error)
 	ConfirmarCursorAcompanhamento(ctx context.Context, req central.PedidoConfirmacaoCursor) (central.ResultadoConfirmacaoCursor, error)
 	RegistrarMetricaAcompanhamento(ctx context.Context, m central.AmostraMetricaAcompanhamento) (bool, error)
@@ -226,7 +250,15 @@ var metodos = map[string]bool{
 	"RegistrarCoord": true, "ResolverCoord": false, "ListarCoords": false, "ConsultarVinculoInstancia": false,
 	"CriarOnda": true, "AdicionarUS": true, "VerOnda": false, "OndaAberta": false, "ListarOndas": false,
 	"EncerrarOnda": true, "EncerrarOndaSePronta": true, "ProximaUS": false, "ConsultarContexto": false, "PanesEsperados": false, "PaneEsperadoDe": false,
-	"AtualizarStatus": true, "DefinirEspera": true, "RegistrarRevisao": true, "RegistrarTelemetria": true, "ConsultarMetricas": false, "RegistrarConsumo": true, "ConsultarConsumo": false, "AdicionarMR": true, "RemoverMR": true, "DefinirPrecondicaoMR": true, "LocalizarUS": false,
+	"RegistrarClassificacao":          true,
+	"RegistrarEsperaTecnica":          true,
+	"AtualizarEsperaTecnica":          true,
+	"ResolverEsperaTecnica":           true,
+	"ConsultarEsperasTecnicas":        false,
+	"VerificarEsperasTecnicas":        true,
+	"AtualizarStatusComEsperaTecnica": true,
+	"RegistrarEscaladaComReavaliacao": true,
+	"AtualizarStatus":                 true, "DefinirEspera": true, "RegistrarRevisao": true, "RegistrarTelemetria": true, "ConsultarMetricas": false, "RegistrarConsumo": true, "ConsultarConsumo": false, "AdicionarMR": true, "RemoverMR": true, "DefinirPrecondicaoMR": true, "LocalizarUS": false,
 	"AbrirPendencia": true, "AbrirValidacao": true, "ResponderPendencia": true, "ResponderItensPendencia": true, "ResolverPendencia": true,
 	"ListarPendencias": false, "VerPendencia": false, "HistoricoRespostas": false, "RegistrarPendencia": true,
 	"PendenciasImportadas": false, "ConferirArquivoPendencia": true, "AvisosPendentes": false, "AvisosIncertosParaReconciliar": false, "MarcarAvisada": true, "MarcarAvisadas": true, "RegistrarFalhaAviso": true,
@@ -247,15 +279,17 @@ var metodos = map[string]bool{
 	"AtualizarDespachoExecucao": true, "ReivindicarEnvioDespacho": true, "ConfirmarEnvioDespacho": true, "AbrirDecisaoReenvioDespacho": true,
 	"ConsultarDespachoExecucao": false, "PlanejarTransicao": false, "IniciarTransicao": true, "AtualizarTransicao": true, "ConsultarTransicaoExecucao": false,
 	"SolicitarRetomada": true, "AtualizarRetomada": true, "ListarRetomadas": false, "RegistrarIntervencaoDespacho": true, "AbrirDecisaoReenvio": true,
-	"AprovarPR": true, "RegistrarAchadoRevisao": true, "RegistrarDecisaoClasse": true, "RegistrarRedesenhoTecnico": true, "RegistrarEscaladaTecnica": true, "ReconciliarClassesTecnicas": true, "AuditarLegadaTecnica": true, "ConsultarRecorrencia": false,
+	"AprovarPR": true, "RegistrarAchadoRevisao": true, "RegistrarDecisaoClasse": true, "RegistrarRedesenhoTecnico": true, "RegistrarEscaladaTecnica": true, "ReconciliarClassesTecnicas": true, "AuditarLegadaTecnica": true, "ConsultarRecorrencia": false, "ConsultarValidacaoVariantes": false, "RegistrarValidacaoVariantes": true,
 	"AssinarCI": true, "CancelarAssinaturaCI": true, "ListarAssinaturasCI": false,
 	"RegistrarObservacaoCI": true, "RegistrarSinalCI": true, "AvisosCIPendentes": false, "AvisosCIIncertosParaReconciliar": false,
 	"ReservarAvisosCI": true, "ConfirmarEntregaAvisoCI": true,
 	"MarcarAvisoCIEntregue": true, "RegistrarFalhaAvisoCI": true, "ListarSinaisCI": false,
 	"RegistrarChecksCI": true, "ListarChecksCI": false,
-	"ConsultarMetricasCI":               false,
+	"ConsultarMetricasCI": false,
+	"AvaliarVigilancia":   true, "RegistrarEntregaVencida": true, "ConsultarVigilancia": false,
 	"RegistrarObservacaoAcompanhamento": true, "SalvarEstadoObservacaoAcompanhamento": true,
 	"ListarEstadosObservacaoAcompanhamento": false, "VerificarReservasAcompanhamento": true,
+	"ListarOndasAcompanhamento": false, "ReconciliarEntregasOnda": false,
 	"ConsultarAcompanhamento": false, "ConfirmarCursorAcompanhamento": true,
 	"RegistrarMetricaAcompanhamento": true, "ConsultarMetricasAcompanhamento": false,
 	"Snapshot": false, "SnapshotProprio": false, "ConferirOperacao": false, "Diario": false, "RegistrarExternos": true, "RegistrarExternosOnda": true, "ConferirEscrita": false,
@@ -270,20 +304,22 @@ func Atende(metodo string) bool {
 // metodosPreflight é a lista fechada de métodos exclusivamente de leitura aceitos na rota
 // /api/v1/preflight/rpc/{metodo}, garantindo zero efeito colateral operacional (C4).
 var metodosPreflight = map[string]bool{
-	"ListarCoords":               true,
-	"ResolverCoord":              true,
-	"ConsultarVinculoInstancia":  true,
-	"VerOnda":                    true,
-	"OndaAberta":                 true,
-	"ListarOndas":                true,
-	"CapacidadeMaquina":          true,
-	"ListarReservas":             true,
-	"ConsultarContexto":          true,
-	"ListarMaquinas":             true,
-	"PlanejarDespacho":           true,
-	"PlanejarTransicao":          true,
-	"ConsultarDespachoExecucao":  true,
-	"ConsultarTransicaoExecucao": true,
+	"ConsultarValidacaoVariantes": true,
+	"ConsultarEsperasTecnicas":    true,
+	"ListarCoords":                true,
+	"ResolverCoord":               true,
+	"ConsultarVinculoInstancia":   true,
+	"VerOnda":                     true,
+	"OndaAberta":                  true,
+	"ListarOndas":                 true,
+	"CapacidadeMaquina":           true,
+	"ListarReservas":              true,
+	"ConsultarContexto":           true,
+	"ListarMaquinas":              true,
+	"PlanejarDespacho":            true,
+	"PlanejarTransicao":           true,
+	"ConsultarDespachoExecucao":   true,
+	"ConsultarTransicaoExecucao":  true,
 }
 
 // PermitePreflight diz se metodo pode ser executado pela rota exclusiva de pré-voo somente leitura.

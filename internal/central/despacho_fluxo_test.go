@@ -191,6 +191,23 @@ func TestDespachoIdempotenciaFencingEnvioEProtecaoRPCsAntigas(t *testing.T) {
 		t.Fatalf("AtualizarDespachoExecucao(pronto_para_envio): %v", err)
 	}
 
+	// A espera não cancela trabalho em curso, mas veda novo despacho e envio.
+	espera, err := st.RegistrarEsperaTecnica(ctx, &coord, u, central.PedidoEspera{
+		OndaID: onda.ID, Ciclo: 1, Chave: "incidente", ConducaoTecnica: central.ConducaoTecnica{
+			Motivo: "CI", Responsavel: coord.Nome, ProximaAcao: "verificar", Condicao: "ambiente restaurado"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	novo := ped
+	novo.Tentativa++
+	if _, err := st.IniciarDespachoExecucao(ctx, &coord, u, novo); err == nil || !strings.Contains(err.Error(), "impedimento_tecnico") {
+		t.Fatalf("novo despacho: %v", err)
+	}
+	if _, err := st.ReivindicarEnvioDespacho(ctx, &coord, u, central.PedidoEnvioDespacho{
+		ID: r1.Execucao.ID, TitularExecucao: ped.TitularExecucao, ReservaGeracao: res.Geracao, PaneID: "wA:p9R", AgenteNome: "tg-148_executor", SessaoID: "sess-a",
+	}); err == nil || !strings.Contains(err.Error(), "impedimento_tecnico") {
+		t.Fatalf("envio: %v", err)
+	}
 	// Replay idêntico -> reaproveitado.
 	r2, err := st.IniciarDespachoExecucao(ctx, &coord, u, ped)
 	if err != nil {
@@ -207,6 +224,9 @@ func TestDespachoIdempotenciaFencingEnvioEProtecaoRPCsAntigas(t *testing.T) {
 		t.Fatalf("esperava conflito de chave idempotente divergente, veio: %v", err)
 	}
 
+	if _, err := st.ResolverEsperaTecnica(ctx, &coord, u, central.PedidoEspera{OndaID: onda.ID, Ciclo: 1, ID: espera.ID, Revisao: espera.Revisao, Chave: "retomar", Evidencia: "CI voltou"}); err != nil {
+		t.Fatal(err)
+	}
 	// Exclusividade de efeito local e recusa de transferência em estado incerto (C2.1).
 	efKey := "aba:0:wA:1"
 	lk1, err := st.ReivindicarEfeitoDespacho(ctx, &coord, central.PedidoEfeitoDespacho{

@@ -231,12 +231,23 @@ func (s *Servidor) specDaValidacao(r *http.Request, ref refs.Pend, p central.Pen
 		return SpecPainel{}, false
 	}
 	sc, err := s.fonte().LerSpecCache(r.Context(), ref.US, *p.SHAValidacao)
+	return s.specDaValidacaoDe(r, ref, p, &sc, err)
+}
+
+// specDaValidacaoDe monta o painel da spec a partir de uma leitura já realizada (ex.: DetalhePendenciaWeb).
+func (s *Servidor) specDaValidacaoDe(r *http.Request, ref refs.Pend, p central.Pendencia, sc *central.SpecCache, err error) (SpecPainel, bool) {
+	if p.Tipo != "validacao" || p.SHAValidacao == nil {
+		return SpecPainel{}, false
+	}
 	if err != nil {
 		return SpecPainel{ID: "spec", Aviso: "Não foi possível ler a spec desta US: " + output.AsError(err).Cause}, true
 	}
+	if sc == nil {
+		return SpecPainel{ID: "spec", Aviso: "Não foi possível ler a spec desta US."}, true
+	}
 	base := refs.RotaPendencia(ref.US.Projeto, ref.US.Ref, ref.Numero)
 	href := func(chave string) string { return base + "?" + paramAba + "=" + url.QueryEscape(chave) + "#spec" }
-	pn := s.painelSpec(sc, *p.SHAValidacao, r.URL.Query().Get(paramAba), href)
+	pn := s.painelSpec(*sc, *p.SHAValidacao, r.URL.Query().Get(paramAba), href)
 	pn.Ref = refs.Exibir(ref.US.Ref)
 	pn.LinkAtual = refs.RotaSpec(ref.US.Projeto, ref.US.Ref)
 	return pn, true

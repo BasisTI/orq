@@ -97,6 +97,7 @@ func (s *Servidor) Handler() http.Handler {
 	mux.HandleFunc("GET /projeto/{slug}", s.projeto)
 	mux.HandleFunc("GET /vivo", s.vivo)
 	mux.HandleFunc("GET /avisos", s.avisos)
+	mux.HandleFunc("GET /ondas", s.ondas)
 	mux.HandleFunc("GET /onda/{id}", s.onda)
 	mux.HandleFunc("POST /onda/{id}/mensagens", s.enviarMensagem)
 	mux.HandleFunc("GET /saude", s.saude)
@@ -200,6 +201,7 @@ func (s *Servidor) hostPermitido(host string) bool {
 }
 
 type base struct {
+	Recorte    string
 	Titulo     string
 	Usuario    string
 	Recarregar bool
@@ -215,6 +217,24 @@ type base struct {
 	Ativa string
 }
 
+// comAbasResumo põe a faixa de abas e as máquinas na base usando a leitura resumida exclusiva do
+// cabeçalho (sem carregar Snapshot completo). Em caso de erro, degrada as abas para SemN sem
+// derrubar a página, preservando o comportamento de comAbas.
+func (s *Servidor) comAbasResumo(r *http.Request, b base, ativa string) base {
+	b.Recorte = recorteWeb(r)
+	res, err := s.fonte().ResumoCabecalhoWeb(r.Context())
+	if err != nil {
+		b.Abas = []Aba{
+			{Rotulo: "Todos", Href: "/", ID: "aba-n-todos", SemN: true, Atual: ativa == abaTodos},
+			{Rotulo: "Pendências", Href: "/pendencias", ID: "aba-n-pendencias", SemN: true, Atual: ativa == abaTabPendencias, Fim: true},
+		}
+		return b
+	}
+	b.Abas = abasDeResumo(res, ativa)
+	b.Maquinas = topoMaquinas(res.Maquinas, ehGerente(r))
+	return b
+}
+
 // comAbas põe a faixa de abas na base de uma página, lendo as contagens do snapshot. Sem
 // snapshot (banco ocupado) as abas saem sem contagem: a página não cai por causa delas.
 func (s *Servidor) comAbas(r *http.Request, b base, ativa string) base {
@@ -223,6 +243,7 @@ func (s *Servidor) comAbas(r *http.Request, b base, ativa string) base {
 }
 
 func (s *Servidor) comAbasSnap(r *http.Request, b base, ativa string) (base, central.Snapshot, bool) {
+	b.Recorte = recorteWeb(r)
 	snap, err := s.fonte().Snapshot(r.Context(), false)
 	if err != nil {
 		b.Abas = []Aba{
@@ -317,22 +338,13 @@ func (s *Servidor) historico(w http.ResponseWriter, r *http.Request) {
 	if pagina < 1 {
 		pagina = 1
 	}
-	f := central.FiltroPendencias{Resolvidas: true}
-	total, err := s.fonte().ContarPendencias(r.Context(), f)
+	pag, err := s.fonte().PaginaHistoricoWeb(r.Context(), pagina, itensPorPagina)
 	if err != nil {
 		s.falha(w, r, err, "/")
 		return
 	}
-	paginas := max((total+itensPorPagina-1)/itensPorPagina, 1)
-	pagina = min(pagina, paginas)
-	f.Limite, f.Deslocamento = itensPorPagina, (pagina-1)*itensPorPagina
-	ps, err := s.fonte().ListarPendencias(r.Context(), f)
-	if err != nil {
-		s.falha(w, r, err, "/")
-		return
-	}
-	itens := make([]itemLista, len(ps))
-	for i, p := range ps {
+	itens := make([]itemLista, len(pag.Itens))
+	for i, p := range pag.Itens {
 		itens[i] = s.item(p)
 		if p.ResolvidaEm != nil {
 			itens[i].Quando = "resolvida " + s.quando(*p.ResolvidaEm)
@@ -343,12 +355,12 @@ func (s *Servidor) historico(w http.ResponseWriter, r *http.Request) {
 		Itens             []itemLista
 		Pagina, Paginas   int
 		Anterior, Proxima string
-	}{base: s.comAbas(r, base{Titulo: "Histórico", Usuario: usuarioDe(r)}, abaTabPendencias), Itens: itens, Pagina: pagina, Paginas: paginas}
-	if pagina > 1 {
-		d.Anterior = "/historico?pagina=" + strconv.Itoa(pagina-1)
+	}{base: s.comAbasResumo(r, base{Titulo: "Histórico", Usuario: usuarioDe(r)}, abaTabPendencias), Itens: itens, Pagina: pag.Pagina, Paginas: pag.Paginas}
+	if pag.Pagina > 1 {
+		d.Anterior = "/historico?pagina=" + strconv.Itoa(pag.Pagina-1)
 	}
-	if pagina < paginas {
-		d.Proxima = "/historico?pagina=" + strconv.Itoa(pagina+1)
+	if pag.Pagina < pag.Paginas {
+		d.Proxima = "/historico?pagina=" + strconv.Itoa(pag.Pagina+1)
 	}
 	s.pagina(w, http.StatusOK, "historico", d)
 }
@@ -381,17 +393,13 @@ func (s *Servidor) mostrar(w http.ResponseWriter, r *http.Request, status int, m
 		return
 	}
 	ctx := r.Context()
-	p, err := s.fonte().VerPendencia(ctx, nil, ref)
+	det, err := s.fonte().DetalhePendenciaWeb(ctx, ref)
 	if err != nil {
 		s.falha(w, r, err, "/")
 		return
 	}
-	hist, err := s.fonte().HistoricoRespostas(ctx, ref)
-	if err != nil {
-		s.falha(w, r, err, "/")
-		return
-	}
-	b, snap, snapOK := s.comAbasSnap(r, base{Titulo: p.ID + " " + p.Texto, Usuario: usuarioDe(r)}, abaTabPendencias)
+	p := det.Pendencia
+	b := s.comAbasResumo(r, base{Titulo: p.ID + " " + p.Texto, Usuario: usuarioDe(r)}, abaTabPendencias)
 	d := struct {
 		base
 		P                           central.Pendencia
@@ -420,11 +428,15 @@ func (s *Servidor) mostrar(w http.ResponseWriter, r *http.Request, status int, m
 	}{base: b, P: p, USID: refs.Exibir(ref.US.Ref), Aberta: s.quando(p.AbertaEm), Acao: refs.RotaPendencia(ref.US.Projeto, ref.US.Ref, ref.Numero) + "/responder",
 		Registrada: r.FormValue("registrada") == "1", Erro: msg, LimiteTexto: LimiteTexto, Href: refs.RotaPendencia(ref.US.Projeto, ref.US.Ref, ref.Numero)}
 	ondas := map[int64]infoOnda{}
-	var tons map[string]int
-	if snapOK {
-		ondas, tons = infosOndasDe(snap), tonsDe(snap)
+	if det.Onda != nil {
+		ondas[det.Onda.ID] = infoOndaDe(central.Onda{
+			ID:      det.Onda.ID,
+			Titulo:  det.Onda.Titulo,
+			Dono:    det.Onda.Dono,
+			Maquina: det.Onda.Maquina,
+		})
 	}
-	s.completarOndas(ctx, ondas, p)
+	tons := map[string]int{ref.US.Projeto: det.ProjetoTom % 4}
 	d.Contexto = contextoPendDe(p, ondas, tons)
 	d.Contexto.semDonoProprio(idDe(r))
 	if p.Estado == central.EstadoRespondida {
@@ -436,7 +448,7 @@ func (s *Servidor) mostrar(w http.ResponseWriter, r *http.Request, status int, m
 	if p.Detalhe != nil {
 		d.Detalhe = RenderizarMarkdown(*p.Detalhe)
 	}
-	d.Spec, d.TemSpec = s.specDaValidacao(r, ref, p)
+	d.Spec, d.TemSpec = s.specDaValidacaoDe(r, ref, p, det.Spec, det.ErroSpec)
 	d.Cheia = d.TemSpec
 	if p.ResolvidaEm != nil {
 		d.ResolvidaEm = s.quando(*p.ResolvidaEm)
@@ -445,26 +457,24 @@ func (s *Servidor) mostrar(w http.ResponseWriter, r *http.Request, status int, m
 		d.RespondidaEm = s.quando(*p.RespondidaEm)
 		d.RespostaAtual = textoDaResposta(p.RespostaOpcao, p.Opcoes, p.Resposta)
 	}
-	if u, err := s.fonte().LerUS(ctx, ref.US); err == nil {
-		if u.Taiga.URL != nil {
-			d.TaigaURL = *u.Taiga.URL
-		}
-		if u.Taiga.Titulo != nil {
-			d.TaigaTitulo = *u.Taiga.Titulo
-		}
-		for _, m := range u.MRs {
-			est := ""
-			if m.Estado != nil {
-				est = *m.Estado
-			}
-			l := linkMR{URL: m.URL, Rotulo: m.RefCurta(), Estado: est}
-			if m.DraftComPrecondicao() {
-				l.Precondicao = *m.Precondicao
-			}
-			d.MRs = append(d.MRs, l)
-		}
+	if det.Taiga.URL != nil {
+		d.TaigaURL = *det.Taiga.URL
 	}
-	for _, h := range hist {
+	if det.Taiga.Titulo != nil {
+		d.TaigaTitulo = *det.Taiga.Titulo
+	}
+	for _, m := range det.MRs {
+		est := ""
+		if m.Estado != nil {
+			est = *m.Estado
+		}
+		l := linkMR{URL: m.URL, Rotulo: m.RefCurta(), Estado: est}
+		if m.DraftComPrecondicao() {
+			l.Precondicao = *m.Precondicao
+		}
+		d.MRs = append(d.MRs, l)
+	}
+	for _, h := range det.Historico {
 		por := h.Por
 		if h.PorNome != "" {
 			por = h.PorNome

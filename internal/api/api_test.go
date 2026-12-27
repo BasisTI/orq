@@ -374,11 +374,26 @@ func TestContratoDaInterface(t *testing.T) {
 			}
 			conferir(ty.Elem(), onde)
 		case reflect.Struct:
+			// time.Time implementa o contrato de JSON por valor, inclusive o fuso.
+			if ty == reflect.TypeOf(time.Time{}) {
+				original := time.Date(2026, 12, 26, 0, 0, 0, 123000, time.FixedZone("BRT", -10800))
+				b, err := json.Marshal(original)
+				var volta time.Time
+				if err != nil || json.Unmarshal(b, &volta) != nil || !volta.Equal(original) {
+					t.Fatal("prazo não sobrevive ao JSON")
+				}
+				return
+			}
 			for n := range ty.NumField() {
 				f := ty.Field(n)
 				nome := ty.String() + "." + f.Name
 				// Os cwd do pane só existem na consulta ao Herdr, na máquina do daemon.
 				// O papel e o token de máquina são lidos da credencial no servidor e não cruzam a API.
+				// O veto é uma projeção local da Store. O snapshot mantém o contrato
+				// e a consulta explícita de impedimentos fornece os dados à CLI.
+				if nome == "central.US.vetoTecnico" {
+					continue
+				}
 				if nome == "central.PaneHerdr.Cwd" || nome == "central.PaneHerdr.CwdPrimeiroPlano" || nome == "central.Usuario.Gerente" || nome == "central.Usuario.TokenID" {
 					continue
 				}

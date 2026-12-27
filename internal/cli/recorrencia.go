@@ -258,6 +258,7 @@ func (a *App) usClasseRedesenhoCmd() *cobra.Command {
 
 func (a *App) usClasseEscalarCmd() *cobra.Command {
 	var ciclo, rodada int
+	var condicao, prazo string
 	var prURL, modo, resultado, novoMod, novoFam, revFam, impedimento, responsavel, proximaAcao string
 	var classes, classesEsperadas, familiasDelta []string
 	var incorporarTardia bool
@@ -289,7 +290,11 @@ func (a *App) usClasseEscalarCmd() *cobra.Command {
 			if cmd.Flags().Changed("ciclo") {
 				p.Ciclo = &ciclo
 			}
-			res, err := st.RegistrarEscaladaTecnica(ctx, coord, ref, p)
+			t, err := prazoEspera(prazo)
+			if err != nil {
+				return err
+			}
+			res, err := st.RegistrarEscaladaComReavaliacao(ctx, coord, ref, p, condicao, t)
 			if err != nil {
 				return err
 			}
@@ -313,6 +318,8 @@ func (a *App) usClasseEscalarCmd() *cobra.Command {
 	cmd.Flags().StringSliceVar(&familiasDelta, "familia-delta", nil, "todas as famílias executoras do delta")
 	cmd.Flags().StringVar(&impedimento, "impedimento", "", "motivo do impedimento técnico")
 	cmd.Flags().StringVar(&responsavel, "responsavel", "", "responsável pelo próximo passo")
+	cmd.Flags().StringVar(&condicao, "condicao", "", "condição de reavaliação")
+	cmd.Flags().StringVar(&prazo, "reavaliar-em", "", "prazo RFC3339")
 	cmd.Flags().StringVar(&proximaAcao, "proxima-acao", "", "próxima ação objetiva")
 	return cmd
 }

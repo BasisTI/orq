@@ -1,13 +1,16 @@
 package web
 
 import (
+	"maps"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/BasisTI/orq/internal/central"
+	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
 )
 
@@ -15,6 +18,8 @@ const (
 	eventosPorPagina = 25
 	// detalheMaximo corta o detalhe de um evento na página; o diário inteiro está no orq diario.
 	detalheMaximo = 600
+	abaOndaUS     = "us"
+	abaOndaDiario = "diario"
 )
 
 // frescor é a idade de um valor em cache, como o rodapé do TUI a escreve, e se ela passou do
@@ -66,13 +71,6 @@ type ondaVista struct {
 	US                   []usVista
 }
 
-type coordVista struct {
-	Nome, Agente         string
-	AgenteVencido        bool
-	Abertas, Respondidas int
-	Ondas                []ondaVista
-}
-
 var (
 	rotuloPipeline  = map[string]string{"sucesso": "sucesso", "falhou": "falhou", "rodando": "rodando", "pendente": "pendente", "sem": "sem pipeline"}
 	rotuloAprovacao = map[string]string{"aprovada": "aprovada", "pendente": "pendente", "nao_exigida": "não exigida"}
@@ -91,69 +89,50 @@ func rotuloSituacao(v *string, rotulos map[string]string) (texto, cls string) {
 
 var rotuloAte = map[string]string{"plano": "plano", "mr-pronta": "MR pronta", "merge": "merge"}
 
-// vistaCoords converte o snapshot no que a página mostra. Do Herdr sai só o estado do agente:
-// nome, pane e workspace ficam de fora.
-func (s *Servidor) vistaCoords(snap central.Snapshot, panes map[int64]central.PaneCoordApresentacao) []coordVista {
-	out := make([]coordVista, 0, len(snap.Coordenadores))
-	for _, c := range snap.Coordenadores {
-		cv := coordVista{Nome: c.Nome, Ondas: []ondaVista{}}
-		cv.Agente, cv.AgenteVencido = s.agente(c.Herdr)
-		for _, o := range c.Ondas {
-			var proj *central.PaneCoordApresentacao
-			if p, ok := panes[o.ID]; ok {
-				proj = &p
-			}
-			ov := ondaVista{Dono: nomeDono(o.Dono), donoID: nomeDonoID(o.Dono), Maquina: maqDaOnda(o), PaneCoord: paneCoordDe(o, proj), ID: o.ID, Href: "/onda/" + strconv.FormatInt(o.ID, 10), Titulo: o.Titulo, Ate: rotuloAte[o.AutorizacaoAte], Ordem: o.Ordem, Encerrada: o.EncerradaEm != nil}
-			if ov.Ate == "" {
-				ov.Ate = o.AutorizacaoAte
-			}
-			if enc := central.EncerramentoDe(o); enc != nil && enc.Pronta {
-				ov.Concluida = true
-			}
-			for _, u := range o.US {
-				if u.Status == "done" {
-					ov.Feitas++
-				}
-				uv := usVista{ID: u.ID, Status: u.Status, Dependencias: u.DependeDe, Taiga: s.frescor(central.FonteTaiga, u.Taiga.AtualizadoEm, u.Taiga.Erro)}
-				if u.Taiga.Titulo != nil {
-					uv.Titulo = *u.Taiga.Titulo
-				}
-				if u.Taiga.Status != nil {
-					uv.StatusTaiga = *u.Taiga.Status
-				}
-				if u.Taiga.URL != nil {
-					uv.TaigaURL = *u.Taiga.URL
-				}
-				uv.Agente, uv.AgenteVencido = s.agente(u.Herdr)
-				for _, m := range u.MRs {
-					mv := mrVista{URL: m.URL, Rotulo: m.RefCurta(), Frescor: s.frescor(central.FonteMR, m.AtualizadoEm, m.Erro)}
-					if m.Estado != nil {
-						mv.Estado = *m.Estado
-					}
-					mv.Pipeline, mv.PipelineCls = rotuloSituacao(m.Pipeline, rotuloPipeline)
-					mv.Aprovacao, mv.AprovacaoCls = rotuloSituacao(m.Aprovacao, rotuloAprovacao)
-					mv.Situacao = s.frescor(central.FonteMR, m.SituacaoEm, m.SituacaoErro)
-					uv.MRs = append(uv.MRs, mv)
-				}
-				for _, p := range u.Pendencias {
-					switch p.Estado {
-					case central.EstadoRespondida:
-						cv.Respondidas++
-					case central.EstadoAberta:
-						cv.Abertas++
-					default:
-						continue
-					}
-					r := p.RefUS()
-					uv.Pendencias = append(uv.Pendencias, pendLink{ID: p.ID, Href: refs.RotaPendencia(r.Projeto, r.Ref, p.Numero), Tipo: p.Tipo, Estado: p.Estado})
-				}
-				ov.US = append(ov.US, uv)
-			}
-			cv.Ondas = append(cv.Ondas, ov)
-		}
-		out = append(out, cv)
+// vistaOnda preserva a ordem das US e expõe apenas a apresentação do pane.
+func (s *Servidor) vistaOnda(o central.Onda, proj *central.PaneCoordApresentacao) ondaVista {
+	ov := ondaVista{Dono: nomeDono(o.Dono), donoID: nomeDonoID(o.Dono), Maquina: maqDaOnda(o), PaneCoord: paneCoordDe(o, proj), ID: o.ID, Href: "/onda/" + strconv.FormatInt(o.ID, 10), Titulo: o.Titulo, Ate: rotuloAte[o.AutorizacaoAte], Ordem: o.Ordem, Encerrada: o.EncerradaEm != nil}
+	if ov.Ate == "" {
+		ov.Ate = o.AutorizacaoAte
 	}
-	return out
+	if enc := central.EncerramentoDe(o); enc != nil && enc.Pronta {
+		ov.Concluida = true
+	}
+	for _, u := range o.US {
+		if u.Status == "done" {
+			ov.Feitas++
+		}
+		uv := usVista{ID: u.ID, Status: u.Status, Dependencias: u.DependeDe, Taiga: s.frescor(central.FonteTaiga, u.Taiga.AtualizadoEm, u.Taiga.Erro)}
+		if u.Taiga.Titulo != nil {
+			uv.Titulo = *u.Taiga.Titulo
+		}
+		if u.Taiga.Status != nil {
+			uv.StatusTaiga = *u.Taiga.Status
+		}
+		if u.Taiga.URL != nil {
+			uv.TaigaURL = *u.Taiga.URL
+		}
+		uv.Agente, uv.AgenteVencido = s.agente(u.Herdr)
+		for _, m := range u.MRs {
+			mv := mrVista{URL: m.URL, Rotulo: m.RefCurta(), Frescor: s.frescor(central.FonteMR, m.AtualizadoEm, m.Erro)}
+			if m.Estado != nil {
+				mv.Estado = *m.Estado
+			}
+			mv.Pipeline, mv.PipelineCls = rotuloSituacao(m.Pipeline, rotuloPipeline)
+			mv.Aprovacao, mv.AprovacaoCls = rotuloSituacao(m.Aprovacao, rotuloAprovacao)
+			mv.Situacao = s.frescor(central.FonteMR, m.SituacaoEm, m.SituacaoErro)
+			uv.MRs = append(uv.MRs, mv)
+		}
+		for _, p := range u.Pendencias {
+			if p.Estado != central.EstadoRespondida && p.Estado != central.EstadoAberta {
+				continue
+			}
+			r := p.RefUS()
+			uv.Pendencias = append(uv.Pendencias, pendLink{ID: p.ID, Href: refs.RotaPendencia(r.Projeto, r.Ref, p.Numero), Tipo: p.Tipo, Estado: p.Estado})
+		}
+		ov.US = append(ov.US, uv)
+	}
+	return ov
 }
 
 // agente devolve o estado do agente e se o dado do Herdr venceu. Vazio sem pane ou sem resposta.
@@ -164,6 +143,40 @@ func (s *Servidor) agente(h *central.Herdr) (string, bool) {
 	return *h.Status, central.Vencido(central.FonteHerdr, h.AtualizadoEm, s.agora())
 }
 
+func paginaLegadaValida(s string) bool {
+	if s == "" || strings.TrimSpace(s) != s {
+		return false
+	}
+	n, err := strconv.Atoi(s)
+	return err == nil && n >= 1 && strconv.Itoa(n) == s
+}
+
+func resolverAbaOnda(q url.Values) string {
+	if !q.Has(paramAba) {
+		if paginaLegadaValida(q.Get("pagina")) {
+			return abaOndaDiario
+		}
+		return abaOndaUS
+	}
+	if q.Get(paramAba) == abaOndaDiario {
+		return abaOndaDiario
+	}
+	return abaOndaUS
+}
+
+func montarURLOnda(base0 string, q url.Values) string {
+	if len(q) == 0 {
+		return base0
+	}
+	return base0 + "?" + q.Encode()
+}
+
+func clonarQuery(q url.Values) url.Values {
+	out := make(url.Values, len(q))
+	maps.Copy(out, q)
+	return out
+}
+
 func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != r.PathValue("id") {
@@ -171,35 +184,92 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	sw, err := s.fonte().SnapshotWeb(ctx, true)
+	o, pane, err := s.fonte().OndaWeb(ctx, id)
 	if err != nil {
 		s.falha(w, r, err, "/")
 		return
 	}
-	var alvo *ondaVista
-	var coord string
-	for _, cv := range s.vistaCoords(sw.Snapshot, sw.PanesCoord) {
-		for _, o := range cv.Ondas {
-			if o.ID == id {
-				o := o
-				// O dono só informa quando a onda é de outra pessoa.
-				if o.donoID == idDe(r) {
-					o.Dono = ""
-				}
-				alvo, coord = &o, cv.Nome
-			}
-		}
-	}
-	if alvo == nil {
+	if o == nil {
 		s.erro(w, r, http.StatusNotFound, "Página não encontrada", "Não há onda com esse número.", "/")
 		return
 	}
-	pagina, _ := strconv.Atoi(r.FormValue("pagina"))
+	alvo := s.vistaOnda(*o, pane)
+	if alvo.donoID == idDe(r) {
+		alvo.Dono = ""
+	}
+	hist, err := s.fonte().HistoricoDaOnda(ctx, id)
+	if err != nil {
+		s.falha(w, r, err, "/")
+		return
+	}
+	cab, snap, _ := s.comAbasSnap(r, base{Titulo: "Onda " + strconv.FormatInt(id, 10), Usuario: usuarioDe(r), Recarregar: !alvo.Encerrada, Larga: true}, "")
+	acompanhamentoUS := acompanhamento(*o, hist, tonsDe(snap), s.agora())
+	alvo.Feitas = acompanhamentoUS.Feitas
+	totalUS := len(acompanhamentoUS.US)
+
+	voltar := ""
+	params := r.URL.Query()
+	filtro := filtroHistorico(params)
+	qBase := queryHistorico(central.FiltroHistorico{})
+	if params.Get("origem") == "ondas" && validarHistorico(filtro) == "" {
+		qBase = queryHistorico(filtro)
+		voltar = urlHistorico(filtro)
+		qBase.Set("origem", "ondas")
+	}
+	base0 := "/onda/" + strconv.FormatInt(id, 10)
+	aba := resolverAbaOnda(params)
+	hrefUS := montarURLOnda(base0, qBase)
+	qDiario := clonarQuery(qBase)
+	qDiario.Set(paramAba, abaOndaDiario)
+	hrefDiario := montarURLOnda(base0, qDiario)
+
+	d := struct {
+		base
+		Onda                      ondaVista
+		Coordenador               string
+		Aba                       string
+		HrefUS, HrefDiario        string
+		HrefTentar                string
+		DiarioErro                string
+		TotalUS                   int
+		Eventos                   []eventoVista
+		Total                     int
+		Pagina, Paginas           int
+		Anterior, Proxima, Voltar string
+		US                        []USVista
+		Historico                 central.HistoricoUS
+	}{
+		base:        cab,
+		Onda:        alvo,
+		Coordenador: o.Coordenador,
+		Aba:         aba,
+		HrefUS:      hrefUS,
+		HrefDiario:  hrefDiario,
+		TotalUS:     totalUS,
+		Voltar:      voltar,
+	}
+
+	if aba == abaOndaUS {
+		d.US = acompanhamentoUS.US
+		d.Historico = hist
+		s.pagina(w, http.StatusOK, "onda", d)
+		return
+	}
+
+	pagina, _ := strconv.Atoi(params.Get("pagina"))
 	pagina = max(pagina, 1)
+	qTentar := clonarQuery(qDiario)
+	if pagina > 1 {
+		qTentar.Set("pagina", strconv.Itoa(pagina))
+	}
+	d.HrefTentar = montarURLOnda(base0, qTentar)
+
 	f := central.FiltroDiario{OndaID: id}
 	total, err := s.fonte().ContarDiario(ctx, nil, f)
 	if err != nil {
-		s.falha(w, r, err, "/")
+		status, msg := s.erroDiario(err)
+		d.DiarioErro = msg
+		s.pagina(w, status, "onda", d)
 		return
 	}
 	paginas := max((total+eventosPorPagina-1)/eventosPorPagina, 1)
@@ -207,7 +277,9 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 	f.Limite, f.Deslocamento = eventosPorPagina, (pagina-1)*eventosPorPagina
 	es, err := s.fonte().Diario(ctx, nil, f)
 	if err != nil {
-		s.falha(w, r, err, "/")
+		status, msg := s.erroDiario(err)
+		d.DiarioErro = msg
+		s.pagina(w, status, "onda", d)
 		return
 	}
 	// O mais recente primeiro: é o que se quer ver no celular.
@@ -215,29 +287,39 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 	for i := len(es) - 1; i >= 0; i-- {
 		e := es[i]
 		ev := vistaEvento(e.Tipo, e.Detalhe)
+		ev.ID = e.ID
 		ev.Quando = s.quando(e.TS)
 		if e.US != nil {
 			ev.US = *e.US
 		}
 		evs = append(evs, ev)
 	}
-	base0 := "/onda/" + strconv.FormatInt(id, 10)
-	d := struct {
-		base
-		Onda              ondaVista
-		Coordenador       string
-		Eventos           []eventoVista
-		Total             int
-		Pagina, Paginas   int
-		Anterior, Proxima string
-	}{s.comAbas(r, base{Titulo: "Onda " + strconv.FormatInt(id, 10), Usuario: usuarioDe(r), Recarregar: true, Larga: true}, ""), *alvo, coord, evs, total, pagina, paginas, "", ""}
+	d.Eventos = evs
+	d.Total = total
+	d.Pagina = pagina
+	d.Paginas = paginas
 	if pagina > 1 {
-		d.Anterior = base0 + "?pagina=" + strconv.Itoa(pagina-1)
+		qAnt := clonarQuery(qDiario)
+		qAnt.Set("pagina", strconv.Itoa(pagina-1))
+		d.Anterior = montarURLOnda(base0, qAnt)
 	}
 	if pagina < paginas {
-		d.Proxima = base0 + "?pagina=" + strconv.Itoa(pagina+1)
+		qProx := clonarQuery(qDiario)
+		qProx.Set("pagina", strconv.Itoa(pagina+1))
+		d.Proxima = montarURLOnda(base0, qProx)
 	}
 	s.pagina(w, http.StatusOK, "onda", d)
+}
+
+func (s *Servidor) erroDiario(err error) (int, string) {
+	e := output.AsError(err)
+	if e.Code == "banco_somente_leitura" || e.Code == "versao_do_banco" || e.Code == "banco_ocupado" || e.Code == "banco_indisponivel" {
+		return http.StatusServiceUnavailable, "A Central está indisponível agora; tente carregar o diário novamente em instantes."
+	}
+	if s.Log != nil {
+		s.Log("web: diario: %s", e.Code)
+	}
+	return http.StatusInternalServerError, "Não foi possível carregar o diário desta onda agora."
 }
 
 // camposDoDiario é a lista do que pode sair, por tipo de evento: só estes campos aparecem na
@@ -250,12 +332,16 @@ var camposDoDiario = map[string][]string{
 	"onda.criar":                  {"titulo", "nome", "autorizacao_ate", "ordem", "modelo", "esforco", "us", "depende_de", "movidas"},
 	"onda.adicionar":              {"us", "apos", "movidas"},
 	"onda.encerrar":               {},
+	"us.classificacao":            {"ciclo", "versao", "onda_id", "complexidade", "fluxo", "origem", "escalada"},
 	"us.status":                   {"de", "para", "status", "ciclo", "papel", "rodada", "modelo", "modelo_antes", "esforco", "modelo_executor", "esforco_executor", "modelo_revisor", "esforco_revisor", "forcado", "motivo"},
+	"us.espera_tecnica":           {"espera_id", "origem", "origem_id", "ciclo", "revisao", "geracao", "acao", "autor", "motivo_antes", "proxima_acao_antes", "condicao_antes", "reavaliar_em_antes", "responsavel_antes", "responsavel", "motivo", "proxima_acao", "condicao", "reavaliar_em", "evidencia"},
 	"us.espera":                   {"motivo", "motivo_antes", "limpou", "motivo_da_limpeza"},
 	"us.revisao":                  {"ciclo", "rodada", "sha", "resultado", "modelo", "esforco", "familia", "achados", "causa_retorno", "observacao", "atualizada", "anterior"},
 	"us.telemetria":               {"ciclo", "rodada", "tipo", "chave", "origem_em", "observado_em", "papel", "modelo", "esforco", "familia", "sha", "referencia", "causa", "observacao"},
 	"mr.add":                      {"url", "projeto_path", "iid", "iac"},
 	"mr.rm":                       {"url"},
+	"vigilancia.alerta":           {"ocorrencia", "ciclo", "motivo", "rodada", "papel", "idade_s", "acao", "evidencia", "estado_coordenador"},
+	"vigilancia.resolvida":        {"ocorrencia", "ciclo", "motivo", "rodada", "papel", "idade_s", "acao", "evidencia", "estado_coordenador"},
 	"mr.estado":                   {"url", "de", "para"},
 	"mr.precondicao":              {"url", "de", "para"},
 	"spec.registrar":              {"caminho", "mr_url", "mr_ligada", "substituiu", "anterior"},
@@ -300,6 +386,7 @@ var camposDoDiario = map[string][]string{
 	"us.retomada_em_envio":        {"ciclo", "rodada", "papel", "tentativa", "chave", "modo", "motivo", "reserva_id", "geracao", "pr_url", "sha", "max_tentativas", "status"},
 	"us.retomada_atualizada":      {"ciclo", "rodada", "papel", "tentativa", "chave", "modo", "motivo", "pr_url", "status", "impedimento"},
 	"us.retomada_impedida":        {"ciclo", "rodada", "papel", "tentativa", "chave", "modo", "motivo", "pr_url", "status", "impedimento"},
+	"revisao.variantes_validadas": {"lote_id", "ciclo", "rodada", "quantidade"},
 	"us.achado":                   {"ciclo", "rodada", "pr_url", "classe_causa", "severidade", "variante", "sha", "modelo", "regressao", "falso_aceite", "ocorrencias", "acao"},
 	"us.pr_aprovada":              {"ciclo", "rodada", "versao", "pr_url", "sha", "modelo"},
 	"us.classe_escalada":          {"ciclo", "rodada", "pr_url", "classe_causa", "sequencia", "escalada_codigo", "natureza", "estagio", "ocorrencias", "acao"},

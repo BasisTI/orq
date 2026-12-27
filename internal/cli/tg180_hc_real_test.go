@@ -1083,6 +1083,16 @@ func (s *storeQuedaConfirmarR6) ConfirmarEnvioDespacho(ctx context.Context, coor
 //     ausente -> ambos recusados com EntregaFalhaPre e 0 consumos no worker real;
 //   - recibo: queda em ConfirmarEnvioDespacho após entrega real -> retomada reconcilia por recibo,
 //     preserva 1 consumo e finaliza US (status=exec, pane, papel, rodada, telemetria=1) e snapshot.
+func contarDespachoCLITG180(evts []central.EventoTelemetria) int {
+	n := 0
+	for _, ev := range evts {
+		if ev.Tipo == "despacho" {
+			n++
+		}
+	}
+	return n
+}
+
 func TestTG180_R6_ControlesInvertidosInicioEReciboHCReal(t *testing.T) {
 	hcBin := localizarHCTG180(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -1335,9 +1345,9 @@ done
 	}
 	if usPos.Status != "exec" || usPos.PaneID == nil || *usPos.PaneID != tmWorker.Address ||
 		usPos.Papel == nil || *usPos.Papel != "implementacao" || usPos.Rodada == nil || *usPos.Rodada != 1 ||
-		len(usPos.Telemetria) != 1 {
+		contarDespachoCLITG180(usPos.Telemetria) != 1 {
 		t.Fatalf("recibo invertido: US não finalizada corretamente: status=%s pane=%v papel=%v rodada=%v eventos=%d",
-			usPos.Status, usPos.PaneID, usPos.Papel, usPos.Rodada, len(usPos.Telemetria))
+			usPos.Status, usPos.PaneID, usPos.Papel, usPos.Rodada, contarDespachoCLITG180(usPos.Telemetria))
 	}
 	// Confere também o snapshot da Central após queda e repetição.
 	snapPos, errSnap := st.SnapshotProprio(ctx, false)
@@ -1607,9 +1617,9 @@ done
 			}
 			resvs, _ := st.ListarReservas(ctx, central.FiltroReservas{OndaID: onda.ID})
 			dsFim, _ := st.ConsultarDespachoExecucao(ctx, &coord, central.FiltroDespachoExecucao{US: &usRef})
-			if len(resvs) != 1 || len(dsFim) != 1 || len(usPos.Telemetria) != 1 {
+			if len(resvs) != 1 || len(dsFim) != 1 || contarDespachoCLITG180(usPos.Telemetria) != 1 {
 				t.Fatalf("r11/%s: esperado 1 reserva, 1 despacho, 1 evento: res=%d desp=%d ev=%d",
-					modo, len(resvs), len(dsFim), len(usPos.Telemetria))
+					modo, len(resvs), len(dsFim), contarDespachoCLITG180(usPos.Telemetria))
 			}
 			if modo == "lock" {
 				if usPos.Status != "exec" || usPos.PaneID == nil || *usPos.PaneID == "" || usPos.Papel == nil || *usPos.Papel != "implementacao" {

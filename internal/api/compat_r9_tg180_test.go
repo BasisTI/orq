@@ -177,8 +177,19 @@ func TestTG180_R9_CompatibilidadeMistaConfirmacaoAtomica(t *testing.T) {
 		return reiv.Execucao, reiv.TokenEnvio
 	}
 
-	// Cliente v20 -> servidor v21 (e cliente de outro ramo com v21 coincidente SEM ConfirmacaoAtomica):
-	// ConfirmarEnvioDespacho preserva semântica anterior (NÃO projeta US/telemetria no servidor).
+	contarDespacho := func(evts []central.EventoTelemetria) int {
+		n := 0
+		for _, ev := range evts {
+			if ev.Tipo == "despacho" {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Cliente v20 -> servidor v26 (e cliente main v25 SEM ConfirmacaoAtomica):
+	// ConfirmarEnvioDespacho preserva semântica anterior (NÃO projeta US nem evento de despacho no servidor;
+	// marcos automáticos de fase da #171 seguem independentes).
 	d20, tok20 := prepararEmEnvio(t, u20, "wA:p20", "sess-20")
 	if code, b := chamarRPCVersao(t, "20", "ConfirmarEnvioDespacho", []any{
 		&coord, u20, central.PedidoConfirmacaoEnvioDespacho{
@@ -192,47 +203,50 @@ func TestTG180_R9_CompatibilidadeMistaConfirmacaoAtomica(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if us20.Status != "wait" || len(us20.Telemetria) != 0 {
-		t.Fatalf("cliente v20 deveria preservar semântica anterior (US=wait, eventos=0 até cliente chamar AtualizarStatus): status=%s eventos=%d", us20.Status, len(us20.Telemetria))
+	if us20.Status != "wait" || us20.PaneID != nil {
+		t.Fatalf("cliente v20 deveria preservar semântica anterior (US=wait, pane=nil até cliente chamar AtualizarStatus): status=%s pane=%v", us20.Status, us20.PaneID)
 	}
 
-	// Cliente de outro ramo com número v21 coincidente (X-Orq-Api: 21, mas SEM ConfirmacaoAtomica: true):
-	// servidor R9 também preserva a semântica anterior sem interferir no fluxo do outro ramo!
+	// Cliente main v25 sem ConfirmacaoAtomica: servidor v26 preserva a semântica anterior
+	// e recusa CapacidadesDespacho para v25 com operacao_incompativel_versao.
+	if code, b := chamarRPCVersao(t, "25", "CapacidadesDespacho", []any{}); code != http.StatusConflict || !strings.Contains(string(b), "operacao_incompativel_versao") {
+		t.Fatalf("cliente v25 CapacidadesDespacho deveria receber 409 operacao_incompativel_versao: %d %s", code, string(b))
+	}
 	uMain21 := refs.US{Projeto: "orq", Ref: 187}
 	if _, err := cli.AdicionarUS(ctx, &coord, onda.ID, central.NovaAdicao{US: []refs.US{uMain21}}); err != nil {
 		t.Fatal(err)
 	}
 	dM21, tokM21 := prepararEmEnvio(t, uMain21, "wA:p22", "sess-m21")
-	if code, b := chamarRPCVersao(t, "21", "ConfirmarEnvioDespacho", []any{
+	if code, b := chamarRPCVersao(t, "25", "ConfirmarEnvioDespacho", []any{
 		&coord, uMain21, central.PedidoConfirmacaoEnvioDespacho{
 			ID: dM21.ID, TitularExecucao: "tit-r9", TokenEnvio: tokM21,
 			Resultado: "entregue", Evidencia: "entregue:working", SessaoObservada: "sess-m21",
 		},
 	}); code != http.StatusOK {
-		t.Fatalf("cliente main v21 sem ConfirmacaoAtomica deveria passar preservando semântica anterior: %d %s", code, string(b))
+		t.Fatalf("cliente main v25 sem ConfirmacaoAtomica deveria passar preservando semântica anterior: %d %s", code, string(b))
 	}
 	_, usM21, err := cli.LocalizarUS(ctx, &coord, uMain21)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if usM21.Status != "wait" || len(usM21.Telemetria) != 0 {
-		t.Fatalf("cliente main v21 sem ConfirmacaoAtomica não podia acionar projeção automática: status=%s eventos=%d", usM21.Status, len(usM21.Telemetria))
+	if usM21.Status != "wait" || usM21.PaneID != nil {
+		t.Fatalf("cliente main v25 sem ConfirmacaoAtomica não podia acionar projeção automática: status=%s pane=%v", usM21.Status, usM21.PaneID)
 	}
 
-	// Cliente R9 v21 -> servidor R9 v21 (com ConfirmacaoAtomica: true): projeta US=exec + 1 evento atomicamente!
+	// Cliente R9 v26 -> servidor R9 v26 (com ConfirmacaoAtomica: true): projeta US=exec + 1 evento despacho atomicamente!
 	d21, tok21 := prepararEmEnvio(t, u21, "wA:p21", "sess-21")
 	if _, err := cli.ConfirmarEnvioDespacho(ctx, &coord, u21, central.PedidoConfirmacaoEnvioDespacho{
 		ID: d21.ID, TitularExecucao: "tit-r9", TokenEnvio: tok21,
 		Resultado: "entregue", Evidencia: "entregue:working", SessaoObservada: "sess-21",
 		ConfirmacaoAtomica: true,
 	}); err != nil {
-		t.Fatalf("cliente v21 ConfirmarEnvioDespacho: %v", err)
+		t.Fatalf("cliente v26 ConfirmarEnvioDespacho: %v", err)
 	}
 	_, us21, err := cli.LocalizarUS(ctx, &coord, u21)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if us21.Status != "exec" || us21.PaneID == nil || *us21.PaneID != "wA:p21" || len(us21.Telemetria) != 1 {
-		t.Fatalf("cliente v21 deveria ter projetado US=exec + 1 evento atomicamente: status=%s pane=%v eventos=%d", us21.Status, us21.PaneID, len(us21.Telemetria))
+	if us21.Status != "exec" || us21.PaneID == nil || *us21.PaneID != "wA:p21" || contarDespacho(us21.Telemetria) != 1 {
+		t.Fatalf("cliente v26 deveria ter projetado US=exec + 1 evento despacho atomicamente: status=%s pane=%v eventos_despacho=%d", us21.Status, us21.PaneID, contarDespacho(us21.Telemetria))
 	}
 }

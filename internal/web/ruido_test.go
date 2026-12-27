@@ -168,7 +168,7 @@ func TestLegendaRecolhidaEContextual(t *testing.T) {
 	legenda := func(caminho string) string {
 		t.Helper()
 		_, html := c.get(caminho)
-		_, resto, ok := strings.Cut(html, `<details class="rail-bloco legenda-bloco">`)
+		_, resto, ok := strings.Cut(html, `<details id="legenda-como-ler" class="rail-bloco legenda-bloco">`)
 		if !ok {
 			t.Fatalf("%s sem a legenda recolhível (ou servida aberta):\n%s", caminho, html)
 		}

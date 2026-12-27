@@ -389,6 +389,14 @@ func TestR6CacheMRCompartilhadoComLeituraSpecEForcar(t *testing.T) {
 	if r.Fontes[central.FonteMR].Consultadas != 1 || len(r.Fontes[central.FonteMR].Erros) != 0 {
 		t.Fatalf("atualizar normal = %+v", r.Fontes[central.FonteMR])
 	}
+	cache, err := c.st.LerCache(ctx, central.FonteMR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vm central.ValorMR
+	if err := json.Unmarshal(cache[mrSpec].Valor, &vm); err != nil || vm.SHA != "abc123" {
+		t.Fatalf("cabeça do detalhe compartilhado = %q, erro %v", vm.SHA, err)
+	}
 	if n := contarAPI(c.chamadas("gh"), "pulls/61"); n != 0 {
 		t.Fatalf("enriquecedor furou cacheMR em leitura normal: %d chamadas api", n)
 	}

@@ -259,6 +259,10 @@ func TestCookieDeLoginAdulteradoNaoValeEVoltarNaoSaiDoSite(t *testing.T) {
 
 func TestSemSessaoNosFragmentosENoPost(t *testing.T) {
 	f := nova(t, true)
+	pagina := f.faz(req{metodo: "GET", caminho: "/", cab: map[string]string{"Cookie": "", "X-Orq-Pagina": "1"}})
+	if pagina.Code != http.StatusUnauthorized || pagina.Header().Get("Location") != "" || !strings.Contains(corpo(pagina), "sessão acabou") {
+		t.Errorf("consulta sem sessão = %d", pagina.Code)
+	}
 	for _, p := range []string{"/vivo", "/pendencias", "/p/orq/15/1/corpo"} {
 		w := f.faz(req{metodo: "GET", caminho: p, cab: map[string]string{"Cookie": "", "HX-Request": "true"}})
 		if w.Code != http.StatusUnauthorized || w.Header().Get("Location") != "" || !strings.Contains(corpo(w), "sessão acabou") {

@@ -186,6 +186,16 @@ func definirEstadoTerminalFalso(c *cenarioR4Desktop, tm hcfalso.Terminal) {
 // completar registro, reconciliação de entrega_incerta via recibo sem reenvio, histórico
 // finished de outra tentativa e toda a matriz R1–R3 (duplicados 8/8, nomes/alias, labels
 // contraditórias, keep=true, harness ausente/divergente, mutação pós-snapshot).
+func contarDespachoTG180(evts []central.EventoTelemetria) int {
+	n := 0
+	for _, ev := range evts {
+		if ev.Tipo == "despacho" {
+			n++
+		}
+	}
+	return n
+}
+
 func TestTG180_R4_MatrizCompletaP2IdentidadeEHistorico(t *testing.T) {
 	// 1. Retomada válida com âncora durável (após 1o despacho parar em agente_ocupado) -> 1 consumo.
 	t.Run("retomada_valida_com_ancora_duravel", func(t *testing.T) {
@@ -472,9 +482,9 @@ func TestTG180_R4_MatrizCompletaP2IdentidadeEHistorico(t *testing.T) {
 		if errU != nil {
 			t.Fatalf("LocalizarUS pós-reconciliação: %v", errU)
 		}
-		if uRec.Status != "exec" || uRec.PaneID == nil || *uRec.PaneID != "t1" || uRec.Papel == nil || *uRec.Papel != "implementacao" || uRec.Rodada == nil || *uRec.Rodada != 1 || len(uRec.Telemetria) != 1 {
+		if uRec.Status != "exec" || uRec.PaneID == nil || *uRec.PaneID != "t1" || uRec.Papel == nil || *uRec.Papel != "implementacao" || uRec.Rodada == nil || *uRec.Rodada != 1 || contarDespachoTG180(uRec.Telemetria) != 1 {
 			t.Fatalf("US divergente após reconciliação por recibo: status=%s pane=%v papel=%v rodada=%v eventos=%d",
-				uRec.Status, uRec.PaneID, uRec.Papel, uRec.Rodada, len(uRec.Telemetria))
+				uRec.Status, uRec.PaneID, uRec.Papel, uRec.Rodada, contarDespachoTG180(uRec.Telemetria))
 		}
 		_ = json.Valid([]byte("{}"))
 	})
@@ -588,8 +598,8 @@ func TestTG180_R6_FinalizacaoIdempotenteJanelasENaoRegressao(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if u.Status != "exec" || u.PaneID == nil || *u.PaneID != "t1" || u.Papel == nil || *u.Papel != "implementacao" || u.Rodada == nil || *u.Rodada != 1 || len(u.Telemetria) != 1 {
-			t.Fatalf("J1 US divergente: status=%s pane=%v papel=%v rodada=%v eventos=%d", u.Status, u.PaneID, u.Papel, u.Rodada, len(u.Telemetria))
+		if u.Status != "exec" || u.PaneID == nil || *u.PaneID != "t1" || u.Papel == nil || *u.Papel != "implementacao" || u.Rodada == nil || *u.Rodada != 1 || contarDespachoTG180(u.Telemetria) != 1 {
+			t.Fatalf("J1 US divergente: status=%s pane=%v papel=%v rodada=%v eventos=%d", u.Status, u.PaneID, u.Papel, u.Rodada, contarDespachoTG180(u.Telemetria))
 		}
 	})
 
@@ -602,8 +612,8 @@ func TestTG180_R6_FinalizacaoIdempotenteJanelasENaoRegressao(t *testing.T) {
 		}
 		// Commit atômico já gravou despacho=enviado, US=exec e 1 evento de telemetria!
 		_, uPre, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
-		if uPre.Status != "exec" || len(uPre.Telemetria) != 1 || c.sink.total() != 1 {
-			t.Fatalf("pós-commit atômico inesperado: status=%s eventos=%d consumos=%d", uPre.Status, len(uPre.Telemetria), c.sink.total())
+		if uPre.Status != "exec" || contarDespachoTG180(uPre.Telemetria) != 1 || c.sink.total() != 1 {
+			t.Fatalf("pós-commit atômico inesperado: status=%s eventos=%d consumos=%d", uPre.Status, contarDespachoTG180(uPre.Telemetria), c.sink.total())
 		}
 
 		// Duas repetições concorrentes retornam idempotentemente sem reenvio e sem duplicar eventos.
@@ -626,8 +636,8 @@ func TestTG180_R6_FinalizacaoIdempotenteJanelasENaoRegressao(t *testing.T) {
 			}
 		}
 		_, uPos, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
-		if uPos.Status != "exec" || uPos.PaneID == nil || *uPos.PaneID != "t1" || len(uPos.Telemetria) != 1 || c.sink.total() != 1 {
-			t.Fatalf("pós-repetição divergente: status=%s pane=%v eventos=%d consumos=%d", uPos.Status, uPos.PaneID, len(uPos.Telemetria), c.sink.total())
+		if uPos.Status != "exec" || uPos.PaneID == nil || *uPos.PaneID != "t1" || contarDespachoTG180(uPos.Telemetria) != 1 || c.sink.total() != 1 {
+			t.Fatalf("pós-repetição divergente: status=%s pane=%v eventos=%d consumos=%d", uPos.Status, uPos.PaneID, contarDespachoTG180(uPos.Telemetria), c.sink.total())
 		}
 	})
 
@@ -753,8 +763,8 @@ func TestTG180_R6_FinalizacaoIdempotenteJanelasENaoRegressao(t *testing.T) {
 			esperarRecusaRep: true,
 			avancarUS:        func(*testing.T, *cenarioR4Desktop, central.DespachoExecucao) {},
 			verificar: func(t *testing.T, u central.US) {
-				if u.Status != "wait" || len(u.Telemetria) != 0 {
-					t.Fatalf("outro titular em em_envio não podia reconciliar nem mutar US: status=%s eventos=%d", u.Status, len(u.Telemetria))
+				if u.Status != "wait" || contarDespachoTG180(u.Telemetria) != 0 {
+					t.Fatalf("outro titular em em_envio não podia reconciliar nem mutar US: status=%s eventos=%d", u.Status, contarDespachoTG180(u.Telemetria))
 				}
 			},
 		},
@@ -905,8 +915,8 @@ func TestTG180_R7_EsperaAdministrativaEProjecaoAtomica(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			if len(u.Telemetria) != 1 || c.sink.total() != 1 {
-				t.Fatalf("esperado 1 evento e 1 consumo: eventos=%d consumos=%d", len(u.Telemetria), c.sink.total())
+			if contarDespachoTG180(u.Telemetria) != 1 || c.sink.total() != 1 {
+				t.Fatalf("esperado 1 evento e 1 consumo: eventos=%d consumos=%d", contarDespachoTG180(u.Telemetria), c.sink.total())
 			}
 			if !pre {
 				if u.Status != "wait" || u.EsperaMotivo == nil || *u.EsperaMotivo != mot {
@@ -953,8 +963,8 @@ func TestTG180_R7_EsperaAdministrativaEProjecaoAtomica(t *testing.T) {
 			t.Fatalf("reconciliação pós-cancelamento falhou: res=%+v err=%v consumos=%d", resRec, errRec, c.sink.total())
 		}
 		_, uPos, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
-		if uPos.Status != "exec" || len(uPos.Telemetria) != 1 {
-			t.Fatalf("estado final pós-cancelamento divergente: status=%s eventos=%d", uPos.Status, len(uPos.Telemetria))
+		if uPos.Status != "exec" || contarDespachoTG180(uPos.Telemetria) != 1 {
+			t.Fatalf("estado final pós-cancelamento divergente: status=%s eventos=%d", uPos.Status, contarDespachoTG180(uPos.Telemetria))
 		}
 	})
 
@@ -1000,9 +1010,9 @@ func TestTG180_R7_EsperaAdministrativaEProjecaoAtomica(t *testing.T) {
 			t.Fatalf("repetição pós-commit: %v", err)
 		}
 		_, uPos, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
-		if uPos.Status != "wait" || uPos.EsperaMotivo == nil || *uPos.EsperaMotivo != mot || len(uPos.Telemetria) != 1 || c.sink.total() != 1 {
+		if uPos.Status != "wait" || uPos.EsperaMotivo == nil || *uPos.EsperaMotivo != mot || contarDespachoTG180(uPos.Telemetria) != 1 || c.sink.total() != 1 {
 			t.Fatalf("pós-commit resposta perdida divergiu: status=%s motivo=%v eventos=%d consumos=%d",
-				uPos.Status, uPos.EsperaMotivo, len(uPos.Telemetria), c.sink.total())
+				uPos.Status, uPos.EsperaMotivo, contarDespachoTG180(uPos.Telemetria), c.sink.total())
 		}
 	})
 
@@ -1087,9 +1097,9 @@ func TestTG180_R7_EsperaAdministrativaEProjecaoAtomica(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if uPos.Status != "wait" || uPos.EsperaMotivo == nil || *uPos.EsperaMotivo != mot || len(uPos.Telemetria) != 1 || c.sink.total() != 1 {
+			if uPos.Status != "wait" || uPos.EsperaMotivo == nil || *uPos.EsperaMotivo != mot || contarDespachoTG180(uPos.Telemetria) != 1 || c.sink.total() != 1 {
 				t.Fatalf("%s: repetição perdeu espera ou divergiu: status=%s motivo=%v eventos=%d consumos=%d",
-					nome, uPos.Status, uPos.EsperaMotivo, len(uPos.Telemetria), c.sink.total())
+					nome, uPos.Status, uPos.EsperaMotivo, contarDespachoTG180(uPos.Telemetria), c.sink.total())
 			}
 		})
 	}
@@ -1111,9 +1121,9 @@ func TestTG180_R7_EsperaAdministrativaEProjecaoAtomica(t *testing.T) {
 			t.Fatalf("reconciliação J1 com espera prévia: %v", err)
 		}
 		_, uPos, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
-		if uPos.Status != "wait" || uPos.EsperaMotivo == nil || *uPos.EsperaMotivo != mot || len(uPos.Telemetria) != 1 || c.sink.total() != 1 {
+		if uPos.Status != "wait" || uPos.EsperaMotivo == nil || *uPos.EsperaMotivo != mot || contarDespachoTG180(uPos.Telemetria) != 1 || c.sink.total() != 1 {
 			t.Fatalf("espera prévia deveria ser preservada: status=%s motivo=%v eventos=%d consumos=%d",
-				uPos.Status, uPos.EsperaMotivo, len(uPos.Telemetria), c.sink.total())
+				uPos.Status, uPos.EsperaMotivo, contarDespachoTG180(uPos.Telemetria), c.sink.total())
 		}
 	})
 
@@ -1186,9 +1196,9 @@ func TestTG180_R7_EsperaAdministrativaEProjecaoAtomica(t *testing.T) {
 					t.Fatal(err)
 				}
 				resvs, _ := c.st.ListarReservas(c.ctx, central.FiltroReservas{OndaID: c.onda.ID})
-				if u.Status != "wait" || u.EsperaMotivo != nil || len(u.Telemetria) != 1 || c.sink.total() != 1 || len(resvs) != 1 {
+				if u.Status != "wait" || u.EsperaMotivo != nil || contarDespachoTG180(u.Telemetria) != 1 || c.sink.total() != 1 || len(resvs) != 1 {
 					t.Fatalf("%s: wait direto não preservado: status=%s motivo=%v eventos=%d consumos=%d reservas=%d",
-						nome, u.Status, u.EsperaMotivo, len(u.Telemetria), c.sink.total(), len(resvs))
+						nome, u.Status, u.EsperaMotivo, contarDespachoTG180(u.Telemetria), c.sink.total(), len(resvs))
 				}
 
 				// DefinirEspera posterior grava motivo mantendo status=wait.
@@ -1204,9 +1214,9 @@ func TestTG180_R7_EsperaAdministrativaEProjecaoAtomica(t *testing.T) {
 					t.Fatalf("%s: repetição falhou: %v", nome, err)
 				}
 				_, uRep, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
-				if uRep.Status != "wait" || uRep.EsperaMotivo == nil || *uRep.EsperaMotivo != mot || len(uRep.Telemetria) != 1 || c.sink.total() != 1 {
+				if uRep.Status != "wait" || uRep.EsperaMotivo == nil || *uRep.EsperaMotivo != mot || contarDespachoTG180(uRep.Telemetria) != 1 || c.sink.total() != 1 {
 					t.Fatalf("%s: repetição alterou wait+motivo: status=%s motivo=%v eventos=%d consumos=%d",
-						nome, uRep.Status, uRep.EsperaMotivo, len(uRep.Telemetria), c.sink.total())
+						nome, uRep.Status, uRep.EsperaMotivo, contarDespachoTG180(uRep.Telemetria), c.sink.total())
 				}
 
 				// Volta explícita posterior para exec com reserva vigente funciona e limpa motivo!
@@ -1250,9 +1260,9 @@ func TestTG180_R7_EsperaAdministrativaEProjecaoAtomica(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if u.Status != "wait" || u.EsperaMotivo != nil || len(u.Telemetria) != 1 || c.sink.total() != 1 {
+		if u.Status != "wait" || u.EsperaMotivo != nil || contarDespachoTG180(u.Telemetria) != 1 || c.sink.total() != 1 {
 			t.Fatalf("entre: wait sem motivo deveria permanecer preservado: status=%s motivo=%v eventos=%d consumos=%d",
-				u.Status, u.EsperaMotivo, len(u.Telemetria), c.sink.total())
+				u.Status, u.EsperaMotivo, contarDespachoTG180(u.Telemetria), c.sink.total())
 		}
 		mot := "motivo posterior ao confirm"
 		uMot, altMot, errMot := c.st.DefinirEspera(c.ctx, &c.coord, c.us, &mot)
@@ -1283,8 +1293,8 @@ func TestTG180_R7_EsperaAdministrativaEProjecaoAtomica(t *testing.T) {
 			t.Fatalf("reconciliado com titular divergente deveria falhar com titular_divergente, veio: %v", errDiv)
 		}
 		_, uAntes, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
-		if uAntes.Status != "wait" || len(uAntes.Telemetria) != 0 {
-			t.Fatalf("reconciliação recusada não podia alterar US nem telemetria: status=%s eventos=%d", uAntes.Status, len(uAntes.Telemetria))
+		if uAntes.Status != "wait" || contarDespachoTG180(uAntes.Telemetria) != 0 {
+			t.Fatalf("reconciliação recusada não podia alterar US nem telemetria: status=%s eventos=%d", uAntes.Status, contarDespachoTG180(uAntes.Telemetria))
 		}
 		// Agora o titular legítimo reconcilia normalmente via ExecutarDespacho (1 consumo, 1 evento, US=exec).
 		ad2 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
@@ -1293,9 +1303,9 @@ func TestTG180_R7_EsperaAdministrativaEProjecaoAtomica(t *testing.T) {
 			t.Fatalf("recuperação pelo titular legítimo falhou: res=%+v err=%v consumos=%d", res, err, c.sink.total())
 		}
 		_, uPos, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
-		if uPos.Status != "exec" || uPos.PaneID == nil || *uPos.PaneID != "t1" || uPos.Papel == nil || *uPos.Papel != "implementacao" || len(uPos.Telemetria) != 1 {
+		if uPos.Status != "exec" || uPos.PaneID == nil || *uPos.PaneID != "t1" || uPos.Papel == nil || *uPos.Papel != "implementacao" || contarDespachoTG180(uPos.Telemetria) != 1 {
 			t.Fatalf("US divergente após recuperação pelo titular legítimo: status=%s pane=%v papel=%v eventos=%d",
-				uPos.Status, uPos.PaneID, uPos.Papel, len(uPos.Telemetria))
+				uPos.Status, uPos.PaneID, uPos.Papel, contarDespachoTG180(uPos.Telemetria))
 		}
 	})
 
@@ -1324,9 +1334,9 @@ func TestTG180_R7_EsperaAdministrativaEProjecaoAtomica(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if u.Status != "exec" || u.Modelo == nil || *u.Modelo != "gpt-6.3-astra" || u.Esforco != nil || u.EsforcoExecutor != nil || len(u.Telemetria) != 1 {
+		if u.Status != "exec" || u.Modelo == nil || *u.Modelo != "gpt-6.3-astra" || u.Esforco != nil || u.EsforcoExecutor != nil || contarDespachoTG180(u.Telemetria) != 1 {
 			t.Fatalf("legado: esforço antigo não podia ser herdado: status=%s mod=%v esf=%v esfExec=%v eventos=%d",
-				u.Status, u.Modelo, u.Esforco, u.EsforcoExecutor, len(u.Telemetria))
+				u.Status, u.Modelo, u.Esforco, u.EsforcoExecutor, contarDespachoTG180(u.Telemetria))
 		}
 	})
 }
@@ -1473,9 +1483,9 @@ func TestTG180_R11_EsperaDiretaInternaControlesIncertaELockLiberar(t *testing.T)
 			_, u, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
 			resvs, _ := c.st.ListarReservas(c.ctx, central.FiltroReservas{OndaID: c.onda.ID})
 			if u.Status != "exec" || u.PaneID == nil || *u.PaneID != paneAlvo || u.Papel == nil || *u.Papel != "implementacao" ||
-				len(u.Telemetria) != 1 || c.sink.total() != 1 || len(resvs) != 1 {
+				contarDespachoTG180(u.Telemetria) != 1 || c.sink.total() != 1 || len(resvs) != 1 {
 				t.Fatalf("%s lock: estado final inesperado: status=%s pane=%v papel=%v ev=%d cons=%d res=%d",
-					fase, u.Status, u.PaneID, u.Papel, len(u.Telemetria), c.sink.total(), len(resvs))
+					fase, u.Status, u.PaneID, u.Papel, contarDespachoTG180(u.Telemetria), c.sink.total(), len(resvs))
 			}
 		})
 
@@ -1507,9 +1517,9 @@ func TestTG180_R11_EsperaDiretaInternaControlesIncertaELockLiberar(t *testing.T)
 			}
 			_, u, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
 			resvs, _ := c.st.ListarReservas(c.ctx, central.FiltroReservas{OndaID: c.onda.ID})
-			if u.Status != "wait" || len(u.Telemetria) != 1 || c.sink.total() != 1 || len(resvs) != 1 {
+			if u.Status != "wait" || contarDespachoTG180(u.Telemetria) != 1 || c.sink.total() != 1 || len(resvs) != 1 {
 				t.Fatalf("%s liberar: wait deveria ser preservado: status=%s ev=%d cons=%d res=%d",
-					fase, u.Status, len(u.Telemetria), c.sink.total(), len(resvs))
+					fase, u.Status, contarDespachoTG180(u.Telemetria), c.sink.total(), len(resvs))
 			}
 			// Volta explícita posterior para exec funciona.
 			uExec, altExec, errExec := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{
@@ -1540,8 +1550,8 @@ func TestTG180_R11_EsperaDiretaInternaControlesIncertaELockLiberar(t *testing.T)
 			t.Fatalf("reconciliação falhou: res=%+v err=%v", res, err)
 		}
 		_, u, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
-		if u.Status != "exec" || len(u.Telemetria) != 1 || c.sink.total() != 1 {
-			t.Fatalf("esperado exec com 1 evento e 1 consumo: status=%s ev=%d cons=%d", u.Status, len(u.Telemetria), c.sink.total())
+		if u.Status != "exec" || contarDespachoTG180(u.Telemetria) != 1 || c.sink.total() != 1 {
+			t.Fatalf("esperado exec com 1 evento e 1 consumo: status=%s ev=%d cons=%d", u.Status, contarDespachoTG180(u.Telemetria), c.sink.total())
 		}
 	})
 }

@@ -1467,7 +1467,7 @@ func (s *Store) MarcarAvisoCIEntregue(ctx context.Context, sinalID int64, assina
 		if err := autorizarEntregaCI(ctx, tx, sinalID, assinante); err != nil {
 			return err
 		}
-		if s.ultima >= 33 {
+		if s.ultima >= 37 {
 			var rtAviso string
 			errRT := tx.QueryRowContext(ctx, `SELECT COALESCE(v.runtime, w.runtime, 'herdr')
 				FROM ci_aviso_entrega e

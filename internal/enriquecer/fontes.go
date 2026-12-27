@@ -145,6 +145,11 @@ func (f Ferramentas) ConsultarMR(ctx context.Context, rawURL string) (central.Va
 	if err != nil {
 		return central.ValorMR{}, err
 	}
+	return f.valorMR(ctx, rawURL, d), nil
+}
+
+// valorMR aplica a mesma projeção do detalhe à consulta direta e à do daemon.
+func (f Ferramentas) valorMR(ctx context.Context, rawURL string, d DetalheMR) central.ValorMR {
 	// O GitLab traz pipeline e aprovação na própria resposta da MR; o GitHub precisa de uma
 	// consulta a mais (gh pr view), só para PR aberto. Falha dela não derruba a consulta: o
 	// estado sai novo e SituacaoErro leva a falha, para o Store manter o último pipeline e a
@@ -157,7 +162,7 @@ func (f Ferramentas) ConsultarMR(ctx context.Context, rawURL string) (central.Va
 			situacaoErro = comoFalha(errSit).cache()
 		}
 	}
-	return central.ValorMR{Estado: d.Estado, WebURL: d.WebURL, SHA: d.Head, Pipeline: d.Pipeline, Aprovacao: d.Aprovacao, SituacaoErro: situacaoErro}, nil
+	return central.ValorMR{Estado: d.Estado, WebURL: d.WebURL, SHA: d.Head, Pipeline: d.Pipeline, Aprovacao: d.Aprovacao, SituacaoErro: situacaoErro}
 }
 
 // situacaoGitHub lê o pipeline (statusCheckRollup) e a aprovação (reviewDecision) do PR.

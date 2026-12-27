@@ -56,3 +56,103 @@ Este documento descreve os contratos de despacho recuperável (`orq despacho pla
 
 - **Protocolo:** API v18 com janela móvel `[16..18]` (`v15` encerra na `v18`; `v16` encerra na `v19`; `v17` encerra na `v20`). Clientes `v16` e `v17` seguem operando seus RPCs compatíveis; tentativas de chamar RPCs v18 a partir de clientes antigos recebem `operacao_incompativel_versao` antes de qualquer efeito.
 - **Schema e rollback:** migration `0031_despacho_transicao.sql` é puramente aditiva (`leitor-minimo 17`, `escritor-minimo 31`). Em rollback para servidor v17 (schema 30) sobre banco já migrado para 31, o servidor antigo abre apenas em modo leitura (impedindo que um escritor schema 30 libere ou reatribua reservas com envio pendente em `despacho_execucao`).
+
+## Validação de variantes antes da nova revisão (orq #172)
+
+A partir da segunda rodada distinta de uma causa na mesma US, ciclo e PR,
+o executor precisa demonstrar cada variante, inclusive menor. A/B/A na
+mesma classe conta três rodadas e exige duas provas. Para A, os dois ids
+devem aparecer juntos. Duas variantes na primeira rodada contam uma rodada.
+Modelo, esforço e severidade permanecem no histórico. O critério de aprovação
+por severidade não muda. Uma PR já aprovada no mesmo SHA continua aprovada.
+
+1. Finalize o relatório antes de calcular seu SHA-256. Execute a transição
+   de implementação com a reserva e a geração do executor conferido. Mesmo
+   com lacunas, a entrega é registrada e a reserva ociosa pode ser liberada.
+   O sucessor fica em `aguardando_sucessor`, com saída 4 e
+   `validacao_variantes_incompleta`. O plano apenas antecipa o diagnóstico.
+2. Consulte `orq us variantes orq/172 --ciclo 1 --rodada 4 --pr https://github.com/BasisTI/orq/pull/88 --sha aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --versao-entrega 1 --output json`.
+   Confira `historico`, `rodadas_por_causa`, `variantes` e `lacunas`.
+   O campo `produtor` identifica a implementação vigente pelo relatório,
+   rodada, reserva e geração. Para o fluxo direto também é necessário
+   registrar a entrega por transição. Uma retomada legada sem relatório
+   verificável não comprova a correção.
+3. Com os valores reais da consulta, registre `orq us validar-variantes orq/172 --arquivo matriz.json`.
+   Exemplo de lote parcial com dados ilustrativos
+
+```json
+{
+  "ciclo": 1,
+  "rodada": 4,
+  "pr_url": "https://github.com/BasisTI/orq/pull/88",
+  "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "versao_entrega": 1,
+  "produtor": {
+    "rodada": 4, "reserva_id": 21, "geracao": 3,
+    "relatorio_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "chave": "cache-r4-a-1",
+  "itens": [
+    {
+      "classe_causa": "cache", "variante": "A", "achados": [10, 25],
+      "caso": "TestCacheInvalido com duas leituras",
+      "resultado": "aprovado",
+      "evidencia": "artefato testes-r4.log linha 72, PASS TestCacheInvalido"
+    }
+  ]
+}
+```
+
+4. Complete as demais variantes e repita a transição com os mesmos bytes do
+   relatório. Não edite o relatório para anotar o lote. A última prova de
+   cada variante no alvo prevalece. Um novo lote pode corrigir `falhou`
+   no mesmo SHA e versão após repetir o caso. Repetir uma chave com os
+   mesmos dados é idempotente, conteúdo diferente conflita. Outra rodada
+   de destino, versão, produtor, relatório ou SHA exige cobertura própria.
+   Novo achado da variante invalida a lista anterior. A implementação deve
+   ser posterior à última rodada de revisão da PR, inclusive quando a última
+   devolução trouxe outra causa. A nova revisão pode ocorrer na rodada da implementação.
+   Enquanto houver decisão, redesenho ou análise pendente da recorrência,
+   a cobertura permanece incompleta mesmo com as provas aprovadas.
+
+Use uma referência e um trecho sanitizado por caso, sem segredos. A Central
+não executa os casos nem busca artefatos. O revisor independente confere
+as provas. A matriz não resolve decisões, redesenhos nem vetos. Para dispensar
+uma variante superada, a resposta humana da classe na PR precisa incluir uma
+linha exata como `Dispensar [10,25] A`, com ids ordenados. A decisão deve
+estar resolvida pelo fluxo de classe. Em lote vale a versão consumida do
+item correspondente. A consulta identifica a pendência da dispensa.
+
+No vínculo manual, informe `orq despacho validar --contrato contrato.json
+--reserva ID --pr URL --versao-entrega N`. A retomada aceita um prefixo
+compatível de pelo menos sete caracteres e confere a matriz com o SHA
+integral do despacho.
+
+O despacho de revisão com PR usa a identidade canônica da forja na chave
+da tentativa e na reserva, que inclui também o ciclo. PRs distintas podem
+prosseguir na mesma rodada respeitando capacidade, worktree e sessão.
+O envio revalida a cobertura na transação que reivindica o prompt. Uma
+mudança remota posterior à leitura da forja ainda exige reconciliação.
+
+A migration 0036 exige escritor 36 e mantém leitor 17. A API v25 aceita
+v18–v25. Os dois RPCs da matriz e os campos de PR e versão no alvo de
+`RegistrarDespacho` exigem v25. Clientes anteriores passam pela mesma
+validação de cobertura e precisam atualizar quando faltar o alvo da revisão.
+Veja [atualização coordenada](atualizacao-coordenada.md) para a ordem de
+integração e o retorno a uma versão anterior.
+
+## Marcos automáticos da rodada (orq #171)
+
+A confirmação de envio grava `despacho` e, para revisão, `revisao_inicio` no mesmo commit do estado enviado. Uma entrada por status com papel e rodada explícitos também abre a fase quando não há despacho controlado. A criação, a adição à onda e a liberação de dependência registram a entrada na fila, mesmo sem despacho. O primeiro início de planejamento ou implementação completa o papel e a rodada. A revisão nunca consome essa entrada. A devolução abre a fila da próxima implementação na mesma transação da decisão, antes da tentativa de reservar o executor. A fila permanece aberta em `aguardando_sucessor`, inclusive após reinício. O despacho da rodada correspondente fecha a espera.
+
+Para a revisão, a criação da transição e o aceite da CI da mesma PR e SHA podem chegar em qualquer ordem. O segundo fato abre a fila, identificada pela transição de origem até o envio. O envio automático ou manual, a mudança de status e a renovação com status usam a mesma regra. A transição, a PR canônica e o SHA conhecidos precisam concordar. Sem identificador, apenas uma fila compatível e livre da mesma onda, US, ciclo e rodada pode ser consumida. Ambiguidade ou início anterior à liberação deixam a lacuna visível, sem abertura retroativa. Repetir a decisão, o aceite ou o envio preserva a primeira marcação. Clientes v18 a v23 podem repetir a chave de um despacho confirmado mesmo após um bloqueio de modelo. O bloqueio continua valendo para novos envios.
+
+A pendência vinculada à US abre bloqueio mesmo em espera sem papel ou rodada. Uma resposta integral marca a resposta. Só o retorno à atividade ou envio confirmado fecha a espera. A baixa administrativa isolada mantém a lacuna de retomada. Uma decisão de revisão com abertura unívoca e sem relatório fecha a revisão com a causa `entrega_ausente`.
+
+O produtor da #149 verifica relatórios nas ondas abertas da própria máquina. Usa o diretório do pacote sob `ORQ_TRABALHO_DIR` ou, sem pacote local, `<projeto>/TG-<ref>/<papel>/r<N>/relatorio.md`. A revisão prévia e a pasta de specs ficam fora da coleta. O produtor ignora temporários, recusa links abaixo da raiz configurada e limita cada arquivo a 2 MiB. Confere a captura antes e depois da validação. O daemon desacoplado herda as opções dos scripts de validação, Herdr e vigia.
+
+Sem script, o relatório precisa identificar projeto e US (por exemplo, `orq #171`), papel e uma linha `Rodada: 2`. Implementação e revisão precisam do SHA integral. A revisão exige parecer canônico. Planejamento pode entregar sem commit. A Central confere reserva, geração e vínculo com o despacho, incluindo PR e SHA quando disponíveis. A descoberta não atribui R1 por omissão. Identidade incompleta deixa lacuna.
+
+Entrega em implementação ou planejamento gera `relatorio_disponivel`. Parecer gera `revisao_fim`. O início da transição reaproveita o mesmo marco por produtor e PR. Uma revisão registrada pode comprovar o fim mesmo na ausência de arquivo. O diário recebe um único `us.telemetria` por chave, inclusive no replay das chamadas de clientes antigos. Um digest divergente da mesma tentativa segue o tratamento de relatório inválido da #149.
+
+Uma captura tardia de tentativa controlada deve corresponder ao período de vigência da reserva e ao despacho enviado na onda original. Essa leitura serve apenas à medição. Não autoriza transição, não altera o estado do worker e não dispensa a conferência de identidade para a decisão operacional. Um arquivo removido antes de qualquer observação ou sem vínculo verificável não permite reconstruir o horário.

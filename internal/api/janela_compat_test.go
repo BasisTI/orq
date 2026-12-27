@@ -20,17 +20,16 @@ import (
 )
 
 func TestJanelaMovelECalculoEncerramento(t *testing.T) {
-	if api.Versao != 21 || api.VersaoMinima != 18 {
-		t.Fatalf("esperava v21 com piso v18, veio v%d (min v%d)", api.Versao, api.VersaoMinima)
+	if api.Versao != 26 || central.APIVariantes != 25 || central.APIMarcos != 24 || central.APIClassificacao != 23 || central.VersaoAPIDesktop != 26 || central.VersaoAPIConfirmacaoAtomica != 26 || api.VersaoMinima != 18 {
+		t.Fatalf("esperava v26 com piso v18, veio v%d (min v%d)", api.Versao, api.VersaoMinima)
 	}
-	if !slices.Equal(api.VersoesSuportadas(), []int{18, 19, 20, 21}) {
+	if !slices.Equal(api.VersoesSuportadas(), []int{18, 19, 20, 21, 22, 23, 24, 25, 26}) {
 		t.Fatalf("VersoesSuportadas = %v", api.VersoesSuportadas())
 	}
-	if !slices.Equal(api.VersoesPublicadas(), []int{18, 19, 20, 21}) {
+	if !slices.Equal(api.VersoesPublicadas(), []int{18, 19, 20, 21, 22, 23, 24, 25, 26}) {
 		t.Fatalf("VersoesPublicadas = %v", api.VersoesPublicadas())
 	}
-	// Na v21 (janela 18..21): v10..v17 saíram da janela; v18 encerra na v22; v19 na v23; v20 na v24; v21 e limites externos retornam 0.
-	casos := map[int]int{10: 0, 11: 0, 12: 0, 13: 0, 14: 0, 15: 0, 16: 0, 17: 0, 18: 22, 19: 23, 20: 24, 21: 0, 22: 0}
+	casos := map[int]int{10: 0, 11: 0, 12: 0, 13: 0, 14: 0, 15: 0, 16: 0, 17: 0, 18: 27, 19: 28, 20: 29, 21: 30, 22: 31, 23: 32, 24: 33, 25: 34, 26: 0, 27: 0}
 	for cli, quer := range casos {
 		if got := api.EncerraEm(cli); got != quer {
 			t.Errorf("EncerraEm(%d) = %d, queria %d", cli, got, quer)
@@ -230,11 +229,44 @@ func TestMatrizVersoesLimitesECabecalhosAviso(t *testing.T) {
 		metodo string
 		args   []any
 	}{
+		{19, "ConsultarValidacaoVariantes", []any{nil, usRef, central.AlvoVariantes{}}},
+		{18, "RegistrarValidacaoVariantes", []any{nil, usRef, central.LoteVariantes{}}},
+		{18, "RegistrarClassificacao", []any{nil, usRef, central.PedidoClassificacao{}}},
+		{19, "RegistrarClassificacao", []any{nil, usRef, central.PedidoClassificacao{}}},
+		{20, "RegistrarClassificacao", []any{nil, usRef, central.PedidoClassificacao{}}},
+		{21, "RegistrarClassificacao", []any{nil, usRef, central.PedidoClassificacao{}}},
+		{22, "RegistrarClassificacao", []any{nil, usRef, central.PedidoClassificacao{}}},
+		{19, "VerificarEsperasTecnicas", []any{onda.ID}},
+		{20, "ConsultarEsperasTecnicas", []any{onda.ID, nil}},
+		{21, "RegistrarEsperaTecnica", []any{nil, nil, nil}},
+		{21, "VerificarEsperasTecnicas", []any{onda.ID}},
+		{18, "ConsultarEsperasTecnicas", []any{onda.ID, nil}},
+		{18, "AvaliarVigilancia", []any{onda.ID}},
+		{19, "AvaliarVigilancia", []any{onda.ID}},
+		{18, "ConsultarVigilancia", []any{onda.ID, nil}},
+		{19, "ConsultarVigilancia", []any{onda.ID, nil}},
+		{19, "RegistrarEntregaVencida", []any{central.ObservacaoLocalAcompanhamento{}}},
+		{24, "ConsultarValidacaoVariantes", []any{nil, usRef, central.AlvoVariantes{}}},
+		{24, "RegistrarValidacaoVariantes", []any{nil, usRef, central.LoteVariantes{}}},
 		{18, "ConsultarAcompanhamento", []any{nil, central.PedidoConsultaAcompanhamento{OndaID: onda.ID}}},
 		{18, "ConfirmarCursorAcompanhamento", []any{central.PedidoConfirmacaoCursor{OndaID: onda.ID, GeracaoHistoria: "h1"}}},
 		{18, "ConsultarVinculoInstancia", []any{int64(1)}},
 		{19, "ConsultarVinculoInstancia", []any{int64(1)}},
+		{25, "ConsultarVinculoInstancia", []any{int64(1)}},
 		{19, "ReservarAvisosCI", []any{"emissor-v19", []central.ChaveAvisoCI{}}},
+		{25, "ReservarAvisosCI", []any{"emissor-v25", []central.ChaveAvisoCI{}}},
+		{25, "ConfirmarEntregaAvisoCI", []any{"emissor-v25", central.ChaveAvisoCI{}, "entregue", ""}},
+		{25, "CapacidadesDespacho", []any{}},
+		{25, "AvisosIncertosParaReconciliar", []any{}},
+		{25, "AvisosCIIncertosParaReconciliar", []any{}},
+	}
+	for v := 18; v < 25; v++ {
+		for _, alvo := range []central.AlvoDespacho{{PRURL: "https://github.com/basisti/orq/pull/106"}, {VersaoEntrega: 1}} {
+			resp, body := chamarComCabecalhos(t, srvURL, api.RotaRPC+"RegistrarDespacho", v, tokAna.Token, "chave-matriz", "host-matriz", map[string]any{"args": []any{nil, 1, central.ContratoDespacho{}, alvo}})
+			if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "operacao_incompativel_versao") {
+				t.Fatalf("v%d aceitou alvo da v25: %d %s", v, resp.StatusCode, body)
+			}
+		}
 	}
 	for _, cb := range casosBloq {
 		resp, body := chamarComCabecalhos(t, srvURL, api.RotaRPC+cb.metodo, cb.ver, tokAna.Token, "chave-matriz", "host-matriz", map[string]any{"args": cb.args})
@@ -243,14 +275,27 @@ func TestMatrizVersoesLimitesECabecalhosAviso(t *testing.T) {
 		}
 	}
 	// Rota dedicada POST /api/v1/acompanhamento/eventos também recusa v18 antes de qualquer efeito.
-	respRota, bodyRota := chamarComCabecalhos(t, srvURL, api.RotaAcompanhamento, 18, tokAna.Token, "chave-matriz", "host-matriz", api.PedidoAcompanhamentoHTTP{
-		Pedido: central.PedidoConsultaAcompanhamento{OndaID: onda.ID},
-	})
-	if respRota.StatusCode != http.StatusConflict || !strings.Contains(string(bodyRota), "operacao_incompativel_versao") {
-		t.Fatalf("v18 %s esperava 409 operacao_incompativel_versao, veio %d: %s", api.RotaAcompanhamento, respRota.StatusCode, string(bodyRota))
+	for _, ver := range []int{18} {
+		resp, body := chamarComCabecalhos(t, srvURL, api.RotaAcompanhamento, ver, tokAna.Token, "chave-matriz", "host-matriz", api.PedidoAcompanhamentoHTTP{
+			Pedido: central.PedidoConsultaAcompanhamento{OndaID: onda.ID},
+		})
+		if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "operacao_incompativel_versao") {
+			t.Fatalf("v%d %s esperava 409 operacao_incompativel_versao, veio %d: %s", ver, api.RotaAcompanhamento, resp.StatusCode, string(body))
+		}
 	}
-	// Métodos existentes (ex.: ConsultarMetricas) seguem aceitos em v18 e v19, enquanto v10–v17 saem da janela.
-	for _, ver := range []int{18, 19} {
+	resp19, _ := chamarComCabecalhos(t, srvURL, api.RotaAcompanhamento, 19, tokAna.Token, "", "", api.PedidoAcompanhamentoHTTP{Pedido: central.PedidoConsultaAcompanhamento{OndaID: onda.ID, SomenteLeituraPura: true}, EsperaMS: 1})
+	if resp19.StatusCode != 200 {
+		t.Fatal(resp19.StatusCode)
+	}
+	// A v20 mantém a vigilância e a v21 adiciona a descoberta e a reconciliação.
+	for _, ver := range []int{20, 21, 22, 23, 24, 25, 26} {
+		r, b := chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarVigilancia", ver, tokAna.Token, "chave-matriz", "host-matriz", map[string]any{"args": []any{onda.ID, nil}})
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("v%d ConsultarVigilancia: %d %s", ver, r.StatusCode, b)
+		}
+	}
+	// Métodos existentes seguem aceitos em toda a janela.
+	for _, ver := range []int{18, 19, 20, 21, 22, 23, 24, 25, 26} {
 		resp, body := chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarMetricas", ver, tokAna.Token, "chave-matriz", "host-matriz", map[string]any{"args": []any{nil, central.FiltroMetricas{OndaID: onda.ID}}})
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("v%d ConsultarMetricas deveria seguir aceito, veio %d: %s", ver, resp.StatusCode, string(body))
@@ -512,13 +557,33 @@ func TestRegressaoS2RecusaMetodoSemEfeitosNaAutenticacao(t *testing.T) {
 	}
 
 	// 2. Token de máquina novo -> 409 operacao_incompativel_versao, ultimo_uso continua nil (RPC e rota dedicada).
-	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarVinculoInstancia", api.VersaoMinima, tokNovo.Token, "chave-s2", "host-s2", corpo)
+	for _, v := range []int{18, 19, 20} {
+		for _, metodo := range []string{"ListarOndasAcompanhamento", "ReconciliarEntregasOnda"} {
+			r, b := chamarComCabecalhos(t, srvURL, api.RotaRPC+metodo, v, tokNovo.Token, "", "", corpo)
+			if r.StatusCode != 409 || !strings.Contains(string(b), "operacao_incompativel_versao") {
+				t.Fatalf("%s v%d: %d", metodo, v, r.StatusCode)
+			}
+		}
+	}
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarVinculoInstancia", 25, tokNovo.Token, "chave-s2", "host-s2", corpo)
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "operacao_incompativel_versao") {
+		t.Fatalf("v25 ConsultarVinculoInstancia esperava 409 operacao_incompativel_versao, veio %d: %s", resp.StatusCode, string(body))
+	}
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarAcompanhamento", api.VersaoMinima, tokNovo.Token, "chave-s2", "host-s2", corpo)
 	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "operacao_incompativel_versao") {
 		t.Fatalf("token novo esperava 409 operacao_incompativel_versao, veio %d: %s", resp.StatusCode, string(body))
 	}
 	resp, body = chamarComCabecalhos(t, srvURL, api.RotaAcompanhamento, 18, tokNovo.Token, "chave-s2", "host-s2", api.PedidoAcompanhamentoHTTP{})
 	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "operacao_incompativel_versao") {
 		t.Fatalf("token novo na rota dedicada v18 esperava 409 operacao_incompativel_versao, veio %d: %s", resp.StatusCode, string(body))
+	}
+	for _, v := range []int{18, 19} {
+		for _, metodo := range []string{"AvaliarVigilancia", "ConsultarVigilancia", "RegistrarEntregaVencida"} {
+			resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+metodo, v, tokNovo.Token, "chave-s2", "host-s2", corpo)
+			if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "operacao_incompativel_versao") {
+				t.Fatalf("%s v%d retornou %d", metodo, v, resp.StatusCode)
+			}
+		}
 	}
 	tokens, err := st.ListarTokensMaquina(central.ComUsuario(ctx, ana), ana.ID)
 	if err != nil {
@@ -532,7 +597,19 @@ func TestRegressaoS2RecusaMetodoSemEfeitosNaAutenticacao(t *testing.T) {
 
 	// 3. Token OIDC com nome alterado -> 409 operacao_incompativel_versao, nome do usuário inalterado.
 	tokOIDC := prov.Acesso(oidcfalso.Usuario{ID: "ana", Nome: "Ana Alterada"})
-	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarVinculoInstancia", api.VersaoMinima, tokOIDC, "chave-s2", "host-s2", corpo)
+	for _, v := range []int{18, 19, 20} {
+		for _, metodo := range []string{"ListarOndasAcompanhamento", "ReconciliarEntregasOnda"} {
+			r, b := chamarComCabecalhos(t, srvURL, api.RotaRPC+metodo, v, tokOIDC, "", "", corpo)
+			if r.StatusCode != 409 || !strings.Contains(string(b), "operacao_incompativel_versao") {
+				t.Fatalf("%s v%d: %d", metodo, v, r.StatusCode)
+			}
+		}
+	}
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarVinculoInstancia", 25, tokOIDC, "chave-s2", "host-s2", corpo)
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "operacao_incompativel_versao") {
+		t.Fatalf("OIDC v25 ConsultarVinculoInstancia esperava 409 operacao_incompativel_versao, veio %d: %s", resp.StatusCode, string(body))
+	}
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarAcompanhamento", api.VersaoMinima, tokOIDC, "chave-s2", "host-s2", corpo)
 	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "operacao_incompativel_versao") {
 		t.Fatalf("OIDC esperava 409 operacao_incompativel_versao, veio %d: %s", resp.StatusCode, string(body))
 	}
@@ -732,5 +809,25 @@ func TestRegressaoR3MatrizAtribuicaoComponenteECasosAeB(t *testing.T) {
 	}
 	if mb.Compatibilidade.CLI == nil || mb.Compatibilidade.CLI.Versao != api.VersaoMinima-1 || mb.Compatibilidade.CLI.Situacao != central.SituacaoAPIIncompativelCliente {
 		t.Fatalf("Caso B: ciclo de nomepane/limpeza do daemon apagou diagnóstico da CLI: %+v", mb.Compatibilidade.CLI)
+	}
+}
+
+func TestJanelaMovelIntroducaoRPCsR3(t *testing.T) {
+	for piso, metodos := range map[int][]string{
+		19: {"ConsultarAcompanhamento", "ConfirmarCursorAcompanhamento"},
+		20: {"AvaliarVigilancia", "ConsultarVigilancia", "RegistrarEntregaVencida"},
+		21: {"ListarOndasAcompanhamento", "ReconciliarEntregasOnda"},
+		22: {"RegistrarEsperaTecnica", "AtualizarEsperaTecnica", "ResolverEsperaTecnica", "ConsultarEsperasTecnicas", "VerificarEsperasTecnicas", "AtualizarStatusComEsperaTecnica", "RegistrarEscaladaComReavaliacao"},
+		23: {"RegistrarClassificacao"},
+		25: {"ConsultarValidacaoVariantes", "RegistrarValidacaoVariantes"},
+	} {
+		for _, metodo := range metodos {
+			for v := 18; v <= 25; v++ {
+				err := api.ConferirMetodoNaVersao(v, metodo)
+				if v < piso && (err == nil || err.Code != "operacao_incompativel_versao") || v >= piso && err != nil {
+					t.Errorf("v%d %s: %v", v, metodo, err)
+				}
+			}
+		}
 	}
 }

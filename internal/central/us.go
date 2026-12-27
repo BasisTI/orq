@@ -18,6 +18,7 @@ var (
 
 // US é uma User Story dentro de uma onda.
 type US struct {
+	vetoTecnico     bool
 	ID              string             `json:"id"`    // TG-215
 	Chave           string             `json:"chave"` // projeto/215
 	Projeto         string             `json:"projeto"`
@@ -49,14 +50,19 @@ type US struct {
 }
 
 func (s *Store) carregarUS(ctx context.Context, q querier, clause string, args ...any) ([]US, error) {
-	rows, err := q.QueryContext(ctx, `SELECT projeto, ref, onda_id, posicao, status, ciclo, pane_id, papel, rodada, modelo, esforco, modelo_executor, esforco_executor, modelo_revisor, esforco_revisor, espera_motivo, atualizado_em FROM us `+clause+` ORDER BY onda_id, posicao`, args...)
+	veto := "us.status <> 'done' AND " + vetoUS
+	// OpenCom também permite simular um leitor anterior à tabela de esperas.
+	if s.ultima < 34 {
+		veto = "FALSE"
+	}
+	rows, err := q.QueryContext(ctx, `SELECT projeto, ref, onda_id, posicao, status, ciclo, pane_id, papel, rodada, modelo, esforco, modelo_executor, esforco_executor, modelo_revisor, esforco_revisor, espera_motivo, atualizado_em, `+veto+` FROM us `+clause+` ORDER BY onda_id, posicao`, args...)
 	if err != nil {
 		return nil, err
 	}
 	us := []US{}
 	for rows.Next() {
 		var u US
-		if err := rows.Scan(&u.Projeto, &u.Ref, &u.OndaID, &u.Posicao, &u.Status, &u.Ciclo, &u.PaneID, &u.Papel, &u.Rodada, &u.Modelo, &u.Esforco, &u.ModeloExecutor, &u.EsforcoExecutor, &u.ModeloRevisor, &u.EsforcoRevisor, &u.EsperaMotivo, &u.AtualizadoEm); err != nil {
+		if err := rows.Scan(&u.Projeto, &u.Ref, &u.OndaID, &u.Posicao, &u.Status, &u.Ciclo, &u.PaneID, &u.Papel, &u.Rodada, &u.Modelo, &u.Esforco, &u.ModeloExecutor, &u.EsforcoExecutor, &u.ModeloRevisor, &u.EsforcoRevisor, &u.EsperaMotivo, &u.AtualizadoEm, &u.vetoTecnico); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -75,7 +81,7 @@ func (s *Store) carregarUS(ctx context.Context, q querier, clause string, args .
 		// O pane é da máquina e do domínio de sessão em que a onda executa (B7).
 		var maquina int64
 		var rt, canal, coreID string
-		if s.ultima < 33 {
+		if s.ultima < 37 {
 			if err := q.QueryRowContext(ctx, `SELECT COALESCE(maquina_id, 0) FROM onda WHERE id = ?`, u.OndaID).Scan(&maquina); err != nil {
 				return nil, err
 			}
@@ -256,6 +262,15 @@ func papelDoModelo(m MudancaStatus, atual US) string {
 // é livre, inclusive as idas e voltas entre exec e rev, menos sair de done, que exige Forcar.
 // Sem nada a mudar, não grava nem gera evento (Alterada = false).
 func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref refs.US, m MudancaStatus) (US, bool, error) {
+	return s.atualizarStatus(ctx, coord, ref, m, nil)
+}
+func (s *Store) AtualizarStatusComEsperaTecnica(ctx context.Context, coord *Coordenador, ref refs.US, m MudancaStatus, p PedidoEspera) (US, bool, error) {
+	if m.Status != "wait" {
+		return US{}, false, uso("espera técnica exige status wait", "")
+	}
+	return s.atualizarStatus(ctx, coord, ref, m, &p)
+}
+func (s *Store) atualizarStatus(ctx context.Context, coord *Coordenador, ref refs.US, m MudancaStatus, p *PedidoEspera) (US, bool, error) {
 	if !contem(Status, m.Status) {
 		return US{}, false, uso(fmt.Sprintf("status %q inválido", m.Status), "use "+strings.Join(Status, ", "))
 	}
@@ -314,7 +329,7 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if alvo, err = operarUS(ctx, tx, ref, coord); err != nil {
 			return err
 		}
-		alterada, errDivergencia, err = s.aplicarStatusUSTx(ctx, tx, coord, alvo, m, temRevisao, resultadoRev)
+		alterada, errDivergencia, err = s.aplicarStatusUSTx(ctx, tx, coord, alvo, m, temRevisao, resultadoRev, p)
 		return err
 	})
 	if err != nil {
@@ -331,12 +346,28 @@ func (s *Store) AtualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 // (autoria, classificação 2E, substituição completa de pares modelo/esforço inclusive nulo,
 // limpeza de espera, marcação da reserva e diário), compartilhada por AtualizarStatus e pela
 // projeção atômica de ConfirmarEnvioDespacho (US #180 R9).
-func (s *Store) aplicarStatusUSTx(ctx context.Context, tx *tx, coord *Coordenador, alvo usAlvo, m MudancaStatus, temRevisao bool, resultadoRev string) (alterada bool, errDivergencia error, err error) {
+func (s *Store) aplicarStatusUSTx(ctx context.Context, tx *tx, coord *Coordenador, alvo usAlvo, m MudancaStatus, temRevisao bool, resultadoRev string, p *PedidoEspera) (alterada bool, errDivergencia error, err error) {
 	var atual US
 	err = tx.QueryRowContext(ctx, `SELECT status, ciclo, pane_id, papel, rodada, modelo, esforco, modelo_executor, esforco_executor, modelo_revisor, esforco_revisor, espera_motivo FROM us WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref).
 		Scan(&atual.Status, &atual.Ciclo, &atual.PaneID, &atual.Papel, &atual.Rodada, &atual.Modelo, &atual.Esforco, &atual.ModeloExecutor, &atual.EsforcoExecutor, &atual.ModeloRevisor, &atual.EsforcoRevisor, &atual.EsperaMotivo)
 	if err != nil {
 		return false, nil, err
+	}
+	if s.ultima >= 34 && (m.Status == "done" || atual.Status == "wait" && m.Status != "wait") {
+		if err := validarSemEspera(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
+			return false, nil, err
+		}
+	}
+	if p != nil && atual.Status == "done" {
+		return false, nil, conflito("us_concluida", "reabra a US antes de atribuir espera", "")
+	}
+	if p != nil {
+		var e EsperaTecnica
+		novo, err := s.pedidoEsperaTx(ctx, tx, alvo, *p, "wait", &e)
+		if err != nil || !novo {
+			return false, nil, err
+		}
+		alterada = true
 	}
 	// Autoria (tentativa, papel) e rodada efetiva resolvidas UMA vez, antes de qualquer efeito —
 	// inclusive gravar divergência — e usadas por todos os passos seguintes (R16).
@@ -545,12 +576,13 @@ func (s *Store) aplicarStatusUSTx(ctx context.Context, tx *tx, coord *Coordenado
 		}
 		// As colunas por papel recebem sempre o par resolvido; as genéricas (modelo, esforco) são
 		// substituídas por inteiro quando descrevem outro produtor ou outro pane.
+		em := s.agora()
 		if substituiParGenerico {
 			_, err = tx.ExecContext(ctx, `UPDATE us SET status = ?, ciclo = ?, pane_id = COALESCE(?, pane_id), papel = COALESCE(?, papel), rodada = COALESCE(?, rodada), modelo = ?, esforco = ?, modelo_executor = ?, esforco_executor = ?, modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ?
-					WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, modEfetivo, esfEfetivo, novoModExec, novoEsfExec, novoModRev, novoEsfRev, s.agora(), alvo.Projeto, alvo.Ref)
+					WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, modEfetivo, esfEfetivo, novoModExec, novoEsfExec, novoModRev, novoEsfRev, em, alvo.Projeto, alvo.Ref)
 		} else {
 			_, err = tx.ExecContext(ctx, `UPDATE us SET status = ?, ciclo = ?, pane_id = COALESCE(?, pane_id), papel = COALESCE(?, papel), rodada = COALESCE(?, rodada), modelo = COALESCE(?, modelo), esforco = COALESCE(?, esforco), modelo_executor = ?, esforco_executor = ?, modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ?
-					WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, modEfetivo, esfEfetivo, novoModExec, novoEsfExec, novoModRev, novoEsfRev, s.agora(), alvo.Projeto, alvo.Ref)
+					WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, modEfetivo, esfEfetivo, novoModExec, novoEsfExec, novoModRev, novoEsfRev, em, alvo.Projeto, alvo.Ref)
 		}
 		if err != nil {
 			return false, nil, err
@@ -560,6 +592,11 @@ func (s *Store) aplicarStatusUSTx(ctx context.Context, tx *tx, coord *Coordenado
 		}
 		if err = s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.status", detalhe: detalhe}); err != nil {
 			return false, nil, err
+		}
+		if m.Papel != nil && m.Rodada != nil && map[string]string{"exec": "implementacao", "plan": "planejamento", "rev": "revisao"}[m.Status] == *m.Papel && !temRevisao {
+			if err := s.inicioStatusTx(ctx, tx, alvo, novoCiclo, *m.Rodada, *m.Papel, resResolvidaID, em); err != nil {
+				return false, nil, err
+			}
 		}
 	} else if m.Status == "wait" && atual.Status == "wait" {
 		// US #180 R10: pedido explícito de `wait` enquanto a US ainda está em `wait` e há envio
@@ -617,6 +654,11 @@ func (s *Store) aplicarStatusUSTx(ctx context.Context, tx *tx, coord *Coordenado
 		})
 		if err != nil {
 			return false, nil, err
+		}
+		if resRev.Criada {
+			if err := s.fimRevisaoTx(ctx, tx, alvo, resRev.Revisao); err != nil {
+				return false, nil, err
+			}
 		}
 		if resRev.Criada || resRev.Atualizada {
 			alterada = true

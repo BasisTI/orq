@@ -80,21 +80,7 @@ func Acompanhar(ctx context.Context, fonte FonteEventos, opts OpcoesConsumidor, 
 			return res, nil
 		}
 
-		req := central.PedidoConsultaAcompanhamento{
-			Consumidor:         opts.Consumidor,
-			OndaID:             opts.OndaID,
-			US:                 opts.US,
-			Ciclo:              opts.Ciclo,
-			GeracaoHistoria:    ultimaHistoria,
-			Limite:             opts.LimitePorLote,
-			OferecerLote:       !opts.SomenteLeitura,
-			Titular:            opts.Titular,
-			Exclusivo:          opts.Exclusivo,
-			VerificarReservas:  opts.VerificarReserva,
-			MargemReservaS:     opts.MargemReservaS,
-			SomenteLeituraPura: opts.SomenteLeitura,
-		}
-
+		req := opts.pedido(ultimaHistoria)
 		resp, err := fonte.EsperarAcompanhamento(ctxPrazo, opts.Coord, req, opts.EsperaPorPedido)
 		if err != nil {
 			if ctxPrazo.Err() != nil {
@@ -134,17 +120,7 @@ func Acompanhar(ctx context.Context, fonte FonteEventos, opts OpcoesConsumidor, 
 
 		// Confirma explicitamente apenas o prefixo efetivamente oferecido e processado.
 		if opts.ConfirmarAuto && !opts.SomenteLeitura && resp.Permissoes.PodeOperar && resp.OferecidoAteSeq > resp.CursorConfirmado {
-			_, errConf := fonte.ConfirmarCursorAcompanhamento(ctxPrazo, central.PedidoConfirmacaoCursor{
-				Consumidor:      opts.Consumidor,
-				OndaID:          resp.OndaID,
-				US:              opts.US,
-				Ciclo:           opts.Ciclo,
-				GeracaoHistoria: resp.GeracaoHistoria,
-				EsperadoSeq:     resp.CursorConfirmado,
-				ConfirmarSeq:    resp.OferecidoAteSeq,
-				LoteID:          resp.LoteID,
-				Titular:         opts.Titular,
-			})
+			errConf := opts.confirmar(ctxPrazo, fonte, resp)
 			if errConf != nil {
 				oe := output.AsError(errConf)
 				// Conflito de cursor/história: relê na próxima volta sem perder eventos.
@@ -177,4 +153,37 @@ func Acompanhar(ctx context.Context, fonte FonteEventos, opts OpcoesConsumidor, 
 			}
 		}
 	}
+}
+
+func (opts OpcoesConsumidor) pedido(ultimaHistoria string) central.PedidoConsultaAcompanhamento {
+	return central.PedidoConsultaAcompanhamento{
+		Consumidor:         opts.Consumidor,
+		OndaID:             opts.OndaID,
+		US:                 opts.US,
+		Ciclo:              opts.Ciclo,
+		GeracaoHistoria:    ultimaHistoria,
+		Limite:             opts.LimitePorLote,
+		OferecerLote:       !opts.SomenteLeitura,
+		Titular:            opts.Titular,
+		Exclusivo:          opts.Exclusivo,
+		VerificarReservas:  opts.VerificarReserva,
+		MargemReservaS:     opts.MargemReservaS,
+		SomenteLeituraPura: opts.SomenteLeitura,
+	}
+
+}
+func (opts OpcoesConsumidor) confirmar(ctxPrazo context.Context, fonte FonteEventos, resp central.RespostaAcompanhamento) error {
+	_, err := fonte.ConfirmarCursorAcompanhamento(ctxPrazo, central.PedidoConfirmacaoCursor{
+		Consumidor:      opts.Consumidor,
+		OndaID:          resp.OndaID,
+		US:              opts.US,
+		Ciclo:           opts.Ciclo,
+		GeracaoHistoria: resp.GeracaoHistoria,
+		EsperadoSeq:     resp.CursorConfirmado,
+		ConfirmarSeq:    resp.OferecidoAteSeq,
+		LoteID:          resp.LoteID,
+		Titular:         opts.Titular,
+	})
+
+	return err
 }

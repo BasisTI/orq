@@ -125,7 +125,7 @@ func TestCompatibilidadeRPCBloqueiaSemApagarEventos(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerOnda: %v", err)
 	}
-	if len(ondaDepois.US) != 1 || len(ondaDepois.US[0].Telemetria) != 1 {
+	if len(ondaDepois.US) != 1 || len(ondaDepois.US[0].Telemetria) != 2 {
 		t.Fatalf("estado da US alterado após bloqueios por incompatibilidade: %+v", ondaDepois.US)
 	}
 }

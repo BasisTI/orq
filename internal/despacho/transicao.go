@@ -93,11 +93,11 @@ type ResultadoTransicaoLocal struct {
 }
 
 func canonicalizarPRLocal(raw string) string {
-	mr, err := refs.ParseMR(strings.TrimSpace(raw))
+	mr, err := refs.IdentidadePR(strings.TrimSpace(raw))
 	if err != nil {
 		return strings.TrimSpace(raw)
 	}
-	return mr.URL
+	return mr
 }
 
 func validarSHA40(sha string) bool {
@@ -140,13 +140,16 @@ func ExecutarTransicao(ctx context.Context, st api.Central, coord *central.Coord
 	}
 
 	// 1. Valida a versão estável do relatório (arquivo não pode mudar durante a validação).
-	rel, err := ad.Validador.Validar(ctx, opts.RelatorioArquivo, opts.US.Projeto, prCanon, shaAlvo, opts.Rodada, opts.InicioEpoch)
+	rel, err := ad.Validador.Validar(ctx, opts.RelatorioArquivo, opts.US.Projeto, strings.TrimSpace(opts.PRURL), shaAlvo, opts.Rodada, opts.InicioEpoch)
 	if err != nil {
 		return ResultadoTransicaoLocal{Relatorio: rel}, err
 	}
 	if !validarSHA40(rel.SHA) || !strings.EqualFold(rel.SHA, shaAlvo) {
 		return ResultadoTransicaoLocal{Relatorio: rel}, erroConflito("sha_divergente",
 			fmt.Sprintf("SHA do relatório (%s) diverge do SHA integral alvo (%s)", rel.SHA, shaAlvo), "aguarde relatório do SHA atual")
+	}
+	if rel.PRURL != "" && canonicalizarPRLocal(rel.PRURL) != prCanon {
+		return ResultadoTransicaoLocal{Relatorio: rel}, erroConflito("pr_divergente_relatorio", "PR do relatório diverge da entrega", "")
 	}
 	if rel.Rodada != opts.Rodada {
 		return ResultadoTransicaoLocal{Relatorio: rel}, erroConflito("rodada_divergente",
@@ -332,6 +335,11 @@ func ExecutarTransicao(ctx context.Context, st api.Central, coord *central.Coord
 		return ResultadoTransicaoLocal{Relatorio: rel}, err
 	}
 	tr := initRes.Transicao
+	// A recuperação reutiliza o titular persistido, mesmo quando a CLI gerou
+	// outro identificador de processo para esta chamada.
+	if initRes.Reaproveitada && strings.TrimSpace(opts.TitularExecucao) == "" {
+		titular = tr.TitularExecucao
+	}
 	out := ResultadoTransicaoLocal{
 		Transicao:       tr,
 		Reaproveitada:   initRes.Reaproveitada,
@@ -543,7 +551,7 @@ func retomarPosAprovacao(ctx context.Context, st api.Central, coord *central.Coo
 		prAtual, okProj, motProj := confirmarCIAtualNaForja(ctx, ad, prCanon, shaAlvo)
 		if okProj {
 			prForja = prAtual
-			if gerr := atualizarRecursosPreservando(opts.RaizesLimpeza, opts.US, nil, "", prCanon, shaAlvo); gerr == nil {
+			if gerr := atualizarRecursosPreservando(opts.RaizesLimpeza, opts.US, nil, "", strings.TrimSpace(opts.PRURL), shaAlvo); gerr == nil {
 				proj = true
 			}
 		} else {
@@ -643,6 +651,23 @@ func conduzirEntregaParaRevisao(ctx context.Context, st api.Central, coord *cent
 			break
 		}
 	}
+	estacionar := func(mot string, causa error) (ResultadoTransicaoLocal, error) {
+		atual, e := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{ID: tr.ID, TitularExecucao: titular, Estado: central.TransicaoAguardandoSucessor, Motivo: &mot})
+		if e != nil {
+			return out, e
+		}
+		out.Transicao = atual
+		out.EstadoFinal = atual.Estado
+		out.Motivo = mot
+		return out, causa
+	}
+	m, e := st.ConsultarValidacaoVariantes(ctx, coord, opts.US, central.AlvoVariantes{Ciclo: tr.Ciclo, Rodada: tr.Rodada, PRURL: tr.PRURL, SHA: tr.SHA, VersaoEntrega: tr.VersaoEntrega})
+	if e != nil {
+		return out, e
+	}
+	if b := m.Bloqueio(); b != nil {
+		return estacionar(b.Codigo, erroConflito(b.Codigo, b.Causa, b.Recovery))
+	}
 	if ad.Seletor == nil {
 		mot := "seletor_indisponivel"
 		trUpd, uerr := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
@@ -721,9 +746,12 @@ func conduzirEntregaParaRevisao(ctx context.Context, st api.Central, coord *cent
 	for _, fam := range execFamilias {
 		if fam != "" && strings.EqualFold(fam, contratoRev.Escolhido.Familia) {
 			mot := fmt.Sprintf("familia_conflitante:%s", contratoRev.Escolhido.Familia)
-			trUpd, _ := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
+			trUpd, erroTransicao := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
 				ID: tr.ID, TitularExecucao: titular, Estado: central.TransicaoAguardandoSucessor, Motivo: &mot,
 			})
+			if erroTransicao != nil {
+				return out, erroTransicao
+			}
 			out.Transicao = trUpd
 			out.EstadoFinal = trUpd.Estado
 			out.Motivo = mot
@@ -766,6 +794,9 @@ func conduzirEntregaParaRevisao(ctx context.Context, st api.Central, coord *cent
 		ItensAplicados:    opts.ItensAplicados,
 	})
 	if derr != nil {
+		if mot := motivoRecusaRevisao(derr); mot != "" {
+			return estacionar(mot, derr)
+		}
 		if eConflito(derr, central.CodigoCapacidadeEsgotada) || eConflito(derr, central.CodigoWorktreeOcupado) {
 			mot := derr.Error()
 			trUpd, uerr := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
@@ -956,9 +987,12 @@ func conduzirPosRevisao(ctx context.Context, st api.Central, coord *central.Coor
 	if veredito == "aprovada" {
 		if achCont != nil && (achCont.Bloqueante > 0 || achCont.Serio > 0) {
 			mot := "aprovacao_incompativel_com_achados_abertos"
-			trUpd, _ := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
+			trUpd, erroTransicao := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
 				ID: tr.ID, TitularExecucao: titular, Estado: central.TransicaoImpedida, Motivo: &mot,
 			})
+			if erroTransicao != nil {
+				return out, erroTransicao
+			}
 			out.Transicao = trUpd
 			out.EstadoFinal = trUpd.Estado
 			return out, erroConflito(mot, "revisão aprovada não pode ter achados Bloqueante ou Sério", "")
@@ -992,9 +1026,12 @@ func conduzirPosRevisao(ctx context.Context, st api.Central, coord *central.Coor
 		}
 		if ap.ReplayIgnorado || !strings.EqualFold(ap.SHA, shaAlvo) {
 			mot := "aprovacao_replay_ignorado_ou_sha_divergente"
-			trUpd, _ := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
+			trUpd, erroTransicao := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
 				ID: tr.ID, TitularExecucao: titular, Estado: central.TransicaoImpedida, Motivo: &mot,
 			})
+			if erroTransicao != nil {
+				return out, erroTransicao
+			}
 			out.Transicao = trUpd
 			out.EstadoFinal = trUpd.Estado
 			out.Motivo = mot
@@ -1136,9 +1173,12 @@ func conduzirPosRevisao(ctx context.Context, st api.Central, coord *central.Coor
 func conduzirPrimeiraTrocaTecnica(ctx context.Context, st api.Central, coord *central.Coordenador, ad Adaptadores, opts OpcoesTransicao, tr central.TransicaoExecucao, out ResultadoTransicaoLocal, prCanon, shaAlvo string, classes []string, intervencaoRegistrada bool, titular string) (ResultadoTransicaoLocal, error) {
 	if ad.Seletor == nil || opts.ConfigOrquestrador == "" {
 		mot := "escalada_tecnica_sem_seletor"
-		trUpd, _ := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
+		trUpd, erroTransicao := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
 			ID: tr.ID, TitularExecucao: titular, Estado: central.TransicaoAguardandoSucessor, Motivo: &mot,
 		})
+		if erroTransicao != nil {
+			return out, erroTransicao
+		}
 		out.Transicao = trUpd
 		out.EstadoFinal = trUpd.Estado
 		out.Motivo = mot
@@ -1201,9 +1241,12 @@ func conduzirPrimeiraTrocaTecnica(ctx context.Context, st api.Central, coord *ce
 	})
 	if serr != nil || contratoSub.Escolhido == nil {
 		mot := "impedimento_sem_substituto_autorizado"
-		trUpd, _ := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
+		trUpd, erroTransicao := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
 			ID: tr.ID, TitularExecucao: titular, Estado: central.TransicaoImpedida, Motivo: &mot,
 		})
+		if erroTransicao != nil {
+			return out, erroTransicao
+		}
 		out.Transicao = trUpd
 		out.EstadoFinal = trUpd.Estado
 		out.Motivo = mot
@@ -1230,9 +1273,12 @@ func conduzirPrimeiraTrocaTecnica(ctx context.Context, st api.Central, coord *ce
 	})
 	if rerr != nil || contratoRevCheck.Escolhido == nil {
 		mot := "impedimento_sem_revisor_independente_para_substituto"
-		trUpd, _ := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
+		trUpd, erroTransicao := st.AtualizarTransicao(ctx, coord, opts.US, central.AtualizacaoTransicao{
 			ID: tr.ID, TitularExecucao: titular, Estado: central.TransicaoImpedida, Motivo: &mot,
 		})
+		if erroTransicao != nil {
+			return out, erroTransicao
+		}
 		out.Transicao = trUpd
 		out.EstadoFinal = trUpd.Estado
 		out.Motivo = mot

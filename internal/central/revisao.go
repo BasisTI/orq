@@ -302,6 +302,9 @@ func (s *Store) RegistrarRevisao(ctx context.Context, coord *Coordenador, ref re
 			return err
 		}
 		res, err = s.registrarRevisaoTx(ctx, tx, coord, alvo, cicloAtual, modRev, esfRev, n)
+		if err == nil && res.Criada {
+			return s.fimRevisaoTx(ctx, tx, alvo, res.Revisao)
+		}
 		return err
 	})
 	return res, err

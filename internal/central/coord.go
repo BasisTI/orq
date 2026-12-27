@@ -124,7 +124,7 @@ func (s *Store) RegistrarCoord(ctx context.Context, r Registro) (Coordenador, er
 // (coordenador_maquina); os de coordenador são os do registro mais recente. Cada atualização gera
 // uma versão imutável em coordenador_vinculo_instancia preservando versões referenciadas por ondas.
 func (s *Store) vincularCoord(ctx context.Context, tx *tx, nome string, r Registro, projeto string, detalhe map[string]any) error {
-	if s.ultima < 33 {
+	if s.ultima < 37 {
 		return s.vincularCoordLegado(ctx, tx, nome, r, projeto, detalhe)
 	}
 	m, err := s.maquinaID(ctx, tx)
@@ -488,7 +488,7 @@ const colsCoord = `nome, pane_id, workspace_id, projeto_padrao, modelo, esforco,
 const colsCoordLegado = `nome, pane_id, workspace_id, projeto_padrao, modelo, esforco, 'herdr', '', '', '', '', NULL::BIGINT, registrado_em`
 
 func (s *Store) colsCoordSQL() string {
-	if s.ultima < 33 {
+	if s.ultima < 37 {
 		return colsCoordLegado
 	}
 	return colsCoord
@@ -526,7 +526,7 @@ func (s *Store) tabelaCoord(ctx context.Context, q querier) (string, error) {
 	daqui := func(coluna string) string {
 		return `CASE WHEN cm.maquina_id IS NOT NULL THEN cm.` + coluna + ` WHEN c.maquina_id IS NULL THEN c.` + coluna + ` END AS ` + coluna
 	}
-	if s.ultima < 33 {
+	if s.ultima < 37 {
 		return `(SELECT c.nome, ` + daqui("pane_id") + `, ` + daqui("workspace_id") + `, c.projeto_padrao, c.modelo, c.esforco, c.registrado_em, c.registrado_por
 			FROM coordenador c LEFT JOIN coordenador_maquina cm ON cm.coordenador = c.nome AND cm.maquina_id = ` + strconv.FormatInt(m, 10) + `) AS coordenador`, nil
 	}
@@ -569,7 +569,7 @@ func (s *Store) coordVisivelPorSessao(ctx context.Context, q querier, pane, runt
 	filtro, extra := condicaoCoord(ctx)
 	where := `pane_id = ?`
 	args := []any{pane}
-	if s.ultima >= 33 {
+	if s.ultima >= 37 {
 		if strings.TrimSpace(runtime) != "" {
 			where += ` AND runtime = ?`
 			args = append(args, strings.TrimSpace(runtime))

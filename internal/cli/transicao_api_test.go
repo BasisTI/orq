@@ -44,6 +44,12 @@ var (
 	orqTestBinV17         = os.Getenv("ORQ_TEST_BIN_V17")
 	orqTestBinV18         = os.Getenv("ORQ_TEST_BIN_V18")
 	orqTestBinV19         = os.Getenv("ORQ_TEST_BIN_V19")
+	orqTestBinV20         = os.Getenv("ORQ_TEST_BIN_V20")
+	orqTestBinV21         = os.Getenv("ORQ_TEST_BIN_V21")
+	orqTestBinV22         = os.Getenv("ORQ_TEST_BIN_V22")
+	orqTestBinV23         = os.Getenv("ORQ_TEST_BIN_V23")
+	orqTestBinV24         = os.Getenv("ORQ_TEST_BIN_V24")
+	orqTestBinV25         = os.Getenv("ORQ_TEST_BIN_V25")
 	orqTestExigirBinarios = os.Getenv("ORQ_TEST_EXIGIR_BINARIOS")
 )
 
@@ -667,6 +673,12 @@ func TestMatrizBinariosReaisPublicados(t *testing.T) {
 		{"ORQ_TEST_BIN_V17", orqTestBinV17, 17, false},
 		{"ORQ_TEST_BIN_V18", orqTestBinV18, 18, true},
 		{"ORQ_TEST_BIN_V19", orqTestBinV19, 19, true},
+		{"ORQ_TEST_BIN_V20", orqTestBinV20, 20, true},
+		{"ORQ_TEST_BIN_V21", orqTestBinV21, 21, true},
+		{"ORQ_TEST_BIN_V22", orqTestBinV22, 22, true},
+		{"ORQ_TEST_BIN_V23", orqTestBinV23, 23, true},
+		{"ORQ_TEST_BIN_V24", orqTestBinV24, 24, true},
+		{"ORQ_TEST_BIN_V25", orqTestBinV25, 25, true},
 	}
 	var ativos []struct {
 		caminho string
@@ -1217,29 +1229,70 @@ func TestRegressaoR4ViradaNoAtualizarComBinarioV9(t *testing.T) {
 	}
 }
 
-// TestCLIV17AvisoAPISemCorromperJSONStdout comprova com binários reais que a CLI v17 falando
-// contra servidor v18 (e contra servidor v19 atual) emite o aviso antecipado de API em stderr
+// TestCLIV18AvisoAPISemCorromperJSONStdout comprova com binários reais que cada cliente
+// anterior da janela emite o aviso antecipado de API em stderr
 // sem corromper o JSON válido emitido em stdout.
-func TestCLIV17AvisoAPISemCorromperJSONStdout(t *testing.T) {
+func TestCLIV18AvisoAPISemCorromperJSONStdout(t *testing.T) {
 	exigir := orqTestExigirBinarios == "1"
 	binV17 := strings.TrimSpace(orqTestBinV17)
 	binV18 := strings.TrimSpace(orqTestBinV18)
-	if binV17 == "" || binV18 == "" {
+	binV19 := strings.TrimSpace(orqTestBinV19)
+	binV20 := strings.TrimSpace(orqTestBinV20)
+	binV21 := strings.TrimSpace(orqTestBinV21)
+	binV22 := strings.TrimSpace(orqTestBinV22)
+	binV23 := strings.TrimSpace(orqTestBinV23)
+	binV24 := strings.TrimSpace(orqTestBinV24)
+	binV25 := strings.TrimSpace(orqTestBinV25)
+	if binV17 == "" || binV18 == "" || binV19 == "" || binV20 == "" || binV21 == "" || binV22 == "" || binV23 == "" || binV24 == "" || binV25 == "" {
 		if exigir {
-			t.Fatalf("ORQ_TEST_BIN_V17 e ORQ_TEST_BIN_V18 são obrigatórios com ORQ_TEST_EXIGIR_BINARIOS=1")
+			t.Fatalf("ORQ_TEST_BIN_V17 até ORQ_TEST_BIN_V25 são obrigatórios com ORQ_TEST_EXIGIR_BINARIOS=1")
 		}
-		t.Skip("defina ORQ_TEST_BIN_V17 e ORQ_TEST_BIN_V18 para executar o teste real da CLI v17")
+		t.Skip("defina ORQ_TEST_BIN_V17 até ORQ_TEST_BIN_V25 para executar o teste real da CLI v18")
 	}
 
 	ctx := context.Background()
 	for _, caso := range []struct {
 		nome     string
 		binCLI   string
-		binSrv   string // vazio = servidor in-process atual (api.Versao)
+		binSrv   string // vazio = servidor in-process atual (v26)
 		espAviso string
 	}{
-		{nome: "cli_v17_contra_srv_v18", binCLI: binV17, binSrv: binV18, espAviso: "fala a v18"},
-		{nome: fmt.Sprintf("cli_v18_contra_srv_v%d", api.Versao), binCLI: binV18, binSrv: "", espAviso: fmt.Sprintf("fala a v%d", api.Versao)},
+		{binCLI: binV17, nome: "cli_v17_contra_srv_v18", binSrv: binV18, espAviso: "fala a v18"},
+		{binCLI: binV18, nome: "cli_v18_contra_srv_v19", binSrv: binV19, espAviso: "fala a v19"},
+		{binCLI: binV18, nome: "cli_v18_contra_srv_v20", binSrv: binV20, espAviso: "fala a v20"},
+		{binCLI: binV18, nome: "cli_v18_contra_srv_v21", binSrv: binV21, espAviso: "fala a v21"},
+		{binCLI: binV19, nome: "cli_v19_contra_srv_v21", binSrv: binV21, espAviso: "fala a v21"},
+		{binCLI: binV20, nome: "cli_v20_contra_srv_v21", binSrv: binV21, espAviso: "fala a v21"},
+		{binCLI: binV18, nome: "cli_v18_contra_srv_v22", binSrv: binV22, espAviso: "fala a v22"},
+		{binCLI: binV19, nome: "cli_v19_contra_srv_v22", binSrv: binV22, espAviso: "fala a v22"},
+		{binCLI: binV20, nome: "cli_v20_contra_srv_v22", binSrv: binV22, espAviso: "fala a v22"},
+		{binCLI: binV21, nome: "cli_v21_contra_srv_v22", binSrv: binV22, espAviso: "fala a v22"},
+		{binCLI: binV18, nome: "cli_v18_contra_srv_v23", binSrv: binV23, espAviso: "fala a v23"},
+		{binCLI: binV19, nome: "cli_v19_contra_srv_v23", binSrv: binV23, espAviso: "fala a v23"},
+		{binCLI: binV20, nome: "cli_v20_contra_srv_v23", binSrv: binV23, espAviso: "fala a v23"},
+		{binCLI: binV21, nome: "cli_v21_contra_srv_v23", binSrv: binV23, espAviso: "fala a v23"},
+		{binCLI: binV22, nome: "cli_v22_contra_srv_v23", binSrv: binV23, espAviso: "fala a v23"},
+		{binCLI: binV18, nome: "cli_v18_contra_srv_v24", binSrv: binV24, espAviso: "fala a v24"},
+		{binCLI: binV19, nome: "cli_v19_contra_srv_v24", binSrv: binV24, espAviso: "fala a v24"},
+		{binCLI: binV20, nome: "cli_v20_contra_srv_v24", binSrv: binV24, espAviso: "fala a v24"},
+		{binCLI: binV21, nome: "cli_v21_contra_srv_v24", binSrv: binV24, espAviso: "fala a v24"},
+		{binCLI: binV22, nome: "cli_v22_contra_srv_v24", binSrv: binV24, espAviso: "fala a v24"},
+		{binCLI: binV23, nome: "cli_v23_contra_srv_v24", binSrv: binV24, espAviso: "fala a v24"},
+		{binCLI: binV18, nome: "cli_v18_contra_srv_v25", binSrv: binV25, espAviso: "fala a v25"},
+		{binCLI: binV19, nome: "cli_v19_contra_srv_v25", binSrv: binV25, espAviso: "fala a v25"},
+		{binCLI: binV20, nome: "cli_v20_contra_srv_v25", binSrv: binV25, espAviso: "fala a v25"},
+		{binCLI: binV21, nome: "cli_v21_contra_srv_v25", binSrv: binV25, espAviso: "fala a v25"},
+		{binCLI: binV22, nome: "cli_v22_contra_srv_v25", binSrv: binV25, espAviso: "fala a v25"},
+		{binCLI: binV23, nome: "cli_v23_contra_srv_v25", binSrv: binV25, espAviso: "fala a v25"},
+		{binCLI: binV24, nome: "cli_v24_contra_srv_v25", binSrv: binV25, espAviso: "fala a v25"},
+		{binCLI: binV18, nome: "cli_v18_contra_srv_v26", espAviso: "fala a v26"},
+		{binCLI: binV19, nome: "cli_v19_contra_srv_v26", espAviso: "fala a v26"},
+		{binCLI: binV20, nome: "cli_v20_contra_srv_v26", espAviso: "fala a v26"},
+		{binCLI: binV21, nome: "cli_v21_contra_srv_v26", espAviso: "fala a v26"},
+		{binCLI: binV22, nome: "cli_v22_contra_srv_v26", espAviso: "fala a v26"},
+		{binCLI: binV23, nome: "cli_v23_contra_srv_v26", espAviso: "fala a v26"},
+		{binCLI: binV24, nome: "cli_v24_contra_srv_v26", espAviso: "fala a v26"},
+		{binCLI: binV25, nome: "cli_v25_contra_srv_v26", espAviso: "fala a v26"},
 	} {
 		t.Run(caso.nome, func(t *testing.T) {
 			banco := pgteste.Novo(t)
@@ -1256,7 +1309,7 @@ func TestCLIV17AvisoAPISemCorromperJSONStdout(t *testing.T) {
 				if err != nil {
 					t.Fatalf("GarantirUsuario: %v", err)
 				}
-				tok, err := st.GerarTokenMaquina(central.ComUsuario(ctx, ana), ana.ID, "tok-v17")
+				tok, err := st.GerarTokenMaquina(central.ComUsuario(ctx, ana), ana.ID, "tok-v18")
 				if err != nil {
 					t.Fatalf("GerarTokenMaquina: %v", err)
 				}
@@ -1274,7 +1327,7 @@ func TestCLIV17AvisoAPISemCorromperJSONStdout(t *testing.T) {
 					"ORQ_URL_PUBLICA="+baseURL,
 				)
 				if err := srvCmd.Start(); err != nil {
-					t.Fatalf("iniciar servidor v18: %v", err)
+					t.Fatalf("iniciar servidor histórico: %v", err)
 				}
 				t.Cleanup(func() { pararProcesso(srvCmd) })
 				esperarHTTP(t, baseURL+"/api/v1/saude", 15*time.Second)
@@ -1292,12 +1345,12 @@ func TestCLIV17AvisoAPISemCorromperJSONStdout(t *testing.T) {
 			cmd.Stdout = &stdout
 			cmd.Stderr = &stderr
 			if err := cmd.Run(); err != nil {
-				t.Fatalf("orq-v17 onda list falhou: %v (stderr=%s stdout=%s)", err, stderr.String(), stdout.String())
+				t.Fatalf("onda list falhou: %v (stderr=%s stdout=%s)", err, stderr.String(), stdout.String())
 			}
 			// 1. stdout deve ser JSON 100% válido (zero aviso misturado no stdout).
 			var parsed any
 			if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &parsed); err != nil {
-				t.Fatalf("stdout de orq-v17 corrompido (não é JSON válido): %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+				t.Fatalf("stdout da CLI corrompido (não é JSON válido): %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
 			}
 			if strings.Contains(stdout.String(), "aviso:") {
 				t.Fatalf("aviso de API vazou para stdout: %s", stdout.String())

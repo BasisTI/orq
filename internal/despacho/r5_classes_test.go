@@ -296,7 +296,15 @@ type cenarioRevisaoR5 struct {
 // novoCenarioRevisaoR5 prepara a reserva do revisor com contrato conferido para gpt-6.3-astra.
 func novoCenarioRevisaoR5(t *testing.T, shaContrato string) *cenarioRevisaoR5 {
 	t.Helper()
+	return prepararRevisaoR5(t, shaContrato, nil)
+}
+
+func prepararRevisaoR5(t *testing.T, shaContrato string, antes func(*cenarioRevisaoR5)) *cenarioRevisaoR5 {
+	t.Helper()
 	ctx, st, coord, onda, u, raizes, banco := setupR5(t)
+	if antes != nil {
+		antes(&cenarioRevisaoR5{ctx: ctx, st: st, coord: coord, onda: onda, u: u, banco: banco})
+	}
 	res, err := st.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
 		OndaID: onda.ID, US: &u, Classe: central.ClasseRevisor, Papel: "revisao",
 		Dono: coord.Nome, ChaveIdempotente: "res-148-rev-r5", TTLMS: int64((5 * time.Minute) / time.Millisecond),
@@ -497,7 +505,7 @@ func TestR5S3ResumoDuasPRsIndependenteDaOrdem(t *testing.T) {
 			for _, r := range rows {
 				porPR[r.PRURL] = r.SHA + ":" + r.Veredito
 			}
-			if len(rows) != 2 || porPR[pr99] != shaA+":aprovada" || porPR[pr100] != shaB+":devolvida" || c.reserva(t) != central.ReservaLiberada {
+			if len(rows) != 2 || porPR[strings.ToLower(pr99)] != shaA+":aprovada" || porPR[strings.ToLower(pr100)] != shaB+":devolvida" || c.reserva(t) != central.ReservaLiberada {
 				t.Fatalf("ordem %s: detalhe por PR %v reserva %s", nome, porPR, c.reserva(t))
 			}
 		})
@@ -1004,4 +1012,41 @@ func TestR7B3PersistenciaEConcorrenciaVinculoSessao(t *testing.T) {
 			t.Fatalf("Store aceitou reivindicar envio com sessão B: %v", err)
 		}
 	})
+}
+
+type aprovacaoIgnorada169 struct{ *central.Store }
+
+func (s aprovacaoIgnorada169) AprovarPR(context.Context, *central.Coordenador, refs.US, central.AprovacaoPR) (central.PRAprovada, error) {
+	return central.PRAprovada{ReplayIgnorado: true}, nil
+}
+
+func TestEsperaTecnicaRetomadaR2(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	pr := "https://github.com/BasisTI/orq/pull/99"
+	c := novoCenarioRevisaoR5(t, sha)
+	c.opts.TitularExecucao = ""
+	if _, err := c.parecer(pr, sha, "aprovada", false, true, "gpt-6.3-astra"); err != nil {
+		t.Fatal(err)
+	}
+	c.forja.mu.Lock()
+	c.forja.pr.CIVerde = true
+	c.forja.mu.Unlock()
+	opts := c.opts
+	opts.PRURL, opts.SHA, opts.ManterReservaProdutora, opts.ModeloProdutor = pr, sha, true, "gpt-6.3-astra"
+	for i, n := range []int{1, 1, 2} {
+		out, err := despacho.ExecutarTransicao(c.ctx, aprovacaoIgnorada169{c.st}, &c.coord, c.ad, opts)
+		if err == nil || !strings.Contains(err.Error(), "aprovacao_replay_ignorado_ou_sha_divergente") || out.EstadoFinal != central.TransicaoImpedida {
+			t.Fatal(out, err)
+		}
+		es, err := c.st.ConsultarEsperasTecnicas(c.ctx, c.onda.ID, &c.u)
+		if err != nil || len(es) != n {
+			t.Fatal(es, err)
+		}
+		if i == 1 {
+			e := es[0]
+			if _, err := c.st.ResolverEsperaTecnica(c.ctx, &c.coord, c.u, central.PedidoEspera{OndaID: c.onda.ID, Ciclo: 1, Chave: "resolver", ID: e.ID, Revisao: e.Revisao, Evidencia: "reavaliada"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 }

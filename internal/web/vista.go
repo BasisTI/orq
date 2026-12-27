@@ -180,6 +180,8 @@ func vistaSpec(sp *central.SpecUS, agora time.Time, href string) SpecVista {
 
 // USVista é uma linha de US.
 type USVista struct {
+	Historica          bool
+	Tempos             []tempoVista
 	ID, Anchor, Titulo string
 	Status             Selo
 	Agente             AgenteVista
@@ -478,11 +480,18 @@ func vistaCentral(snap central.Snapshot, agora time.Time, f Filtro) Central {
 }
 
 func vistaCentralComPanes(snap central.Snapshot, panes map[int64]central.PaneCoordApresentacao, agora time.Time, f Filtro) Central {
+	return vistaCentralComPanesEAbas(snap, panes, nil, agora, f)
+}
+
+func vistaCentralComPanesEAbas(snap central.Snapshot, panes map[int64]central.PaneCoordApresentacao, abas []Aba, agora time.Time, f Filtro) Central {
 	ativa := abaTodos
 	if f.Projeto != "" {
 		ativa = abaProjeto + f.Projeto
 	}
-	c := Central{Projeto: f.Projeto, Abas: abasDe(snap, ativa)}
+	if abas == nil {
+		abas = abasDe(snap, ativa)
+	}
+	c := Central{Projeto: f.Projeto, Abas: abas}
 	c.H1 = "Ondas abertas"
 	if f.Projeto != "" {
 		c.H1 = "Ondas com US de " + f.Projeto
@@ -630,6 +639,34 @@ func abasDe(snap central.Snapshot, ativa string) []Aba {
 		}
 	}
 	return append(abas, Aba{Rotulo: "Pendências", Href: "/pendencias", ID: "aba-n-pendencias", N: pend, Aviso: pend > 0, Atual: ativa == abaTabPendencias, Fim: true})
+}
+
+// abasDeResumo monta a mesma faixa de abas de abasDe a partir do resumo leve do cabeçalho.
+func abasDeResumo(r central.ResumoCabecalhoWeb, ativa string) []Aba {
+	abas := make([]Aba, 0, len(r.Projetos)+2)
+	abas = append(abas, Aba{Rotulo: "Todos", Href: "/", ID: "aba-n-todos", N: r.TotalOndasAbertas, Atual: ativa == abaTodos})
+	projetos := append([]central.ProjetoAbaWeb(nil), r.Projetos...)
+	sort.Slice(projetos, func(i, j int) bool { return projetos[i].Projeto < projetos[j].Projeto })
+	for _, p := range projetos {
+		abas = append(abas, Aba{
+			Rotulo: p.Projeto,
+			Href:   "/projeto/" + p.Projeto,
+			ID:     "aba-n-p-" + p.Projeto,
+			N:      p.Ondas,
+			Atual:  ativa == abaProjeto+p.Projeto,
+			Tom:    p.Indice % 4,
+			TemTom: true,
+		})
+	}
+	return append(abas, Aba{
+		Rotulo: "Pendências",
+		Href:   "/pendencias",
+		ID:     "aba-n-pendencias",
+		N:      r.PendenciasAbertas,
+		Aviso:  r.PendenciasAbertas > 0,
+		Atual:  ativa == abaTabPendencias,
+		Fim:    true,
+	})
 }
 
 var (

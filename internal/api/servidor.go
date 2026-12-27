@@ -156,6 +156,9 @@ func (s *Servidor) executarRPC(w http.ResponseWriter, r *http.Request, preflight
 		return
 	}
 	ctx := central.ComVersaoAPI(comMaquina(r), versaoCliente)
+	if ComponenteDaRequisicao(r) == central.ComponenteDaemon {
+		ctx = central.ComVerificacaoDaemon(ctx)
+	}
 	in := []reflect.Value{reflect.ValueOf(ctx)}
 	for i, bruto := range p.Args {
 		tipo := t.In(i + 1)

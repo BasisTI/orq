@@ -684,13 +684,17 @@ func TestTodaEscritaGeraEvento(t *testing.T) {
 			t.Fatalf("evento %s sem coordenador", e.Tipo)
 		}
 	}
-	want := "coord.registrar,projeto.tom,onda.criar,us.status,mr.add,mr.rm,pend.add,pend.resolver,onda.encerrar"
+	want := "coord.registrar,projeto.tom,onda.criar,us.telemetria,us.status,mr.add,mr.rm,pend.add,us.telemetria,pend.resolver,onda.encerrar"
 	if strings.Join(tipos, ",") != want {
 		t.Fatalf("tipos = %v", tipos)
 	}
-	porUS, _ := s.Diario(ctx, nil, FiltroDiario{US: &refs.US{Ref: 1}, Limite: 2})
-	if len(porUS) != 2 || porUS[0].Tipo != "pend.add" || porUS[1].Tipo != "pend.resolver" {
+	porUS, err := s.Diario(ctx, nil, FiltroDiario{US: &refs.US{Ref: 1}, Limite: 3})
+	if err != nil || len(porUS) != 3 || porUS[0].Tipo != "pend.add" || porUS[1].Tipo != "us.telemetria" || !strings.Contains(string(porUS[1].Detalhe), `"tipo":"bloqueio"`) || porUS[2].Tipo != "pend.resolver" {
 		t.Fatalf("diário da US = %+v", porUS)
+	}
+	ultimos, err := s.Diario(ctx, nil, FiltroDiario{US: &refs.US{Ref: 1}, Limite: 2})
+	if err != nil || len(ultimos) != 2 || ultimos[0].ID != porUS[1].ID || ultimos[1].ID != porUS[2].ID {
+		t.Fatalf("últimos dois eventos da US = %+v, erro %v", ultimos, err)
 	}
 }
 
@@ -801,6 +805,17 @@ func TestMoverUSEntreLimites(t *testing.T) {
 			}
 			es := eventos(t, s)[antes:]
 			reiniciou := c.want != c.status
+			if c.want == "wait" {
+				if len(es) == 0 {
+					t.Fatal("sem eventos")
+				}
+				ultimo := es[len(es)-1]
+				var marco map[string]any
+				if ultimo.Tipo != "us.telemetria" || strVal(ultimo.Coordenador) != co.Nome || strVal(ultimo.US) != "orq/3" || ultimo.OndaID == nil || *ultimo.OndaID != o2.ID || json.Unmarshal(ultimo.Detalhe, &marco) != nil || marco["tipo"] != "elegivel" || marco["ciclo"] != float64(o2.US[0].Ciclo) {
+					t.Fatalf("liberação da nova onda %+v", ultimo)
+				}
+				es = es[:len(es)-1]
+			}
 			if len(es) != 1+map[bool]int{true: 1}[reiniciou] || es[0].Tipo != "onda.criar" {
 				t.Fatalf("eventos = %+v", es)
 			}
