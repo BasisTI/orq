@@ -133,16 +133,117 @@
       marcar();
     });
   }
-  // Formulários de resposta com envio ainda não terminado (em voo ou na fila do htmx). O controle
-  // é por formulário, e não por evento: um envio que o htmx abandona (formulário já fora da página
-  // quando a vez dele chega) nunca dispara htmx:afterRequest, e por isso quem saiu do <body> não
-  // conta. Quando esvazia, roda o que esperou.
+  // Formulários de resposta com envio ainda não terminado. Fora de #pend-atuais-sec (Histórico,
+  // Central/US e mensagens), o controle segue por formulário conectado ao htmx. Em Atuais
+  // (#pend-atuais-sec, R5), cada submit captura um snapshot imutável dos campos e entra numa fila
+  // serial despachada por um emissor estável fora da seção OOB, garantindo que a troca da seção
+  // nunca descarte envios enfileirados nem trave a navegação.
   function envios() {
     var abertos = new Set(), esperas = [], fixos = new WeakMap();
+    var filaAtuais = [], emVooAtuais = null, hostAtuais = null;
     var AVISO = 'Aguardando o envio das respostas…';
+    var FALHA = 'Não foi possível confirmar o envio. Confira se a resposta já aparece como respondida antes de enviar de novo. O texto continua aqui.';
+    var FALHA_MSG = 'Não foi possível confirmar o envio. Confira se a mensagem já aparece na lista antes de enviar de novo. O texto continua aqui.';
+    var PREFIXO_TENTATIVA = 'orq:tentativa:';
+
+    function chaveTentativa(href) { return PREFIXO_TENTATIVA + href; }
+    function salvarTentativa(href, campos, motivo) {
+      try { sessionStorage.setItem(chaveTentativa(href), JSON.stringify({ campos: campos, motivo: motivo })); } catch (_) {}
+    }
+    function limparTentativa(href) {
+      try { sessionStorage.removeItem(chaveTentativa(href)); } catch (_) {}
+    }
+    function derivarChave(href) {
+      var m = /^\/p\/[^/]+\/(\d+)\/(\d+)$/.exec(href || '');
+      return m ? 'TG-' + m[1] + '#P' + m[2] : (href || 'pendência');
+    }
+    function textoDeRespostaHTML(html) {
+      try {
+        var doc = new DOMParser().parseFromString(html || '', 'text/html');
+        return (doc.body && doc.body.textContent ? doc.body.textContent : '').trim();
+      } catch (_) { return ''; }
+    }
+    function mostrarAlertaFila(item, motivo) {
+      var cont = document.getElementById('pend-aviso');
+      if (!cont) return;
+      var box = document.createElement('p');
+      box.className = 'aviso erro';
+      box.setAttribute('data-erro-fila', item.pendHref);
+      box.appendChild(document.createTextNode(item.pendChave + ': ' + (motivo || 'não foi possível gravar a resposta') + ' '));
+      var a = document.createElement('a');
+      a.href = item.pendHref;
+      a.textContent = 'Abrir pendência para revisar';
+      box.appendChild(a);
+      cont.appendChild(box);
+    }
+    function restaurarTentativa(raiz) {
+      (raiz || document).querySelectorAll('form.resposta').forEach(function (f) {
+        var acao = f.getAttribute('action') || f.getAttribute('hx-post') || '';
+        var href = acao.replace(/\/responder$/, '');
+        if (!href) return;
+        var bruto = null;
+        try { bruto = sessionStorage.getItem(chaveTentativa(href)); } catch (_) { return; }
+        if (!bruto) return;
+        var dados = null;
+        try { dados = JSON.parse(bruto); } catch (_) { limparTentativa(href); return; }
+        if (!dados || !dados.campos) { limparTentativa(href); return; }
+        var aplicou = false;
+        var ehLote = !!f.querySelector('input[name="lote"]');
+        if (ehLote) {
+          f.querySelectorAll('fieldset[data-item]').forEach(function (fs) {
+            var cod = fs.getAttribute('data-item');
+            if (!cod) return;
+            var ver = fs.querySelector('input[name="ver_' + cod + '"]');
+            // Nunca sobrescreve item já respondido no servidor (ver > 0).
+            if (ver && ver.value && ver.value !== '0') return;
+            var valOp = dados.campos['item_' + cod];
+            if (valOp) {
+              var r = fs.querySelector('input[type="radio"][name="item_' + cod + '"][value="' + valOp + '"]');
+              if (r && !r.checked) { r.checked = true; aplicou = true; }
+            }
+            var valTxt = dados.campos['texto_' + cod];
+            if (valTxt) {
+              var inp = fs.querySelector('input[name="texto_' + cod + '"]');
+              if (inp && !inp.value) { inp.value = valTxt; aplicou = true; }
+            }
+          });
+        } else {
+          if (dados.campos.opcao) {
+            var ro = f.querySelector('input[type="radio"][name="opcao"][value="' + dados.campos.opcao + '"]');
+            if (ro && !ro.checked) { ro.checked = true; aplicou = true; }
+          }
+          if (dados.campos.texto) {
+            var ta = f.querySelector('textarea[name="texto"]');
+            if (ta && ta.value === ta.defaultValue) { ta.value = dados.campos.texto; aplicou = true; }
+          }
+        }
+        if (aplicou && !f.querySelector('[data-aviso-tentativa]')) {
+          var av = document.createElement('p');
+          av.className = 'aviso';
+          av.setAttribute('role', 'status');
+          av.setAttribute('data-aviso-tentativa', '');
+          av.textContent = 'Estes dados vêm da sua tentativa não gravada (' + (dados.motivo || 'conflito') + '); revise e envie novamente.';
+          f.insertBefore(av, f.firstChild);
+        }
+      });
+    }
+    function garantirHost() {
+      if (hostAtuais && hostAtuais.isConnected) return hostAtuais;
+      hostAtuais = document.getElementById('pend-fila-host');
+      if (!hostAtuais) {
+        hostAtuais = document.createElement('form');
+        hostAtuais.id = 'pend-fila-host';
+        hostAtuais.hidden = true;
+        var errSlot = document.createElement('div');
+        errSlot.className = 'erro';
+        hostAtuais.appendChild(errSlot);
+        document.body.appendChild(hostAtuais);
+      }
+      return hostAtuais;
+    }
     function pendentes() {
       abertos.forEach(function (f) { if (!f.isConnected) abertos.delete(f); });
-      return abertos.size;
+      return abertos.size + (emVooAtuais ? 1 : 0) + filaAtuais.length;
     }
     function indicar(on) {
       var av = document.getElementById('espera'), pr = document.getElementById('principal');
@@ -162,22 +263,26 @@
       indicar(true);
     }
     function deResposta(el) { return el && el.closest && el.closest('form.resposta[hx-post], form.msg-form[hx-post]'); }
+    function emAtuais(f) { return !!(f && f.matches && f.matches('form.resposta[hx-post]') && f.closest && f.closest('#pend-atuais-sec')); }
     // O que a pessoa escolheu ao clicar em Enviar é o que vai ao servidor, mesmo que o pedido saia
     // da fila depois: guardamos a opção e o texto no envio e travamos os campos até a resposta.
     function fixar(f) {
       var o = f.querySelector('input[name="opcao"]:checked'), t = f.querySelector('textarea[name="texto"]');
       fixos.set(f, { opcao: o ? o.value : null, texto: t ? t.value : '' });
       if (t) t.readOnly = true;
-      f.querySelectorAll('input[name="opcao"]').forEach(function (r) { r.disabled = true; });
+      f.querySelectorAll('input[type="text"]').forEach(function (inp) { inp.readOnly = true; });
+      f.querySelectorAll('input[type="radio"]').forEach(function (r) { r.disabled = true; });
       var b = f.querySelector('button[type="submit"]');
       if (b) b.disabled = true;
       f.setAttribute('aria-busy', 'true');
     }
     function soltar(f) {
+      if (!f) return;
       fixos.delete(f);
       var t = f.querySelector('textarea[name="texto"]');
       if (t) t.readOnly = false;
-      f.querySelectorAll('input[name="opcao"]').forEach(function (r) { r.disabled = false; });
+      f.querySelectorAll('input[type="text"]').forEach(function (inp) { inp.readOnly = false; });
+      f.querySelectorAll('input[type="radio"]').forEach(function (r) { r.disabled = false; });
       var b = f.querySelector('button[type="submit"]');
       if (b) b.disabled = false;
       f.removeAttribute('aria-busy');
@@ -185,16 +290,138 @@
     function encerrar(f) {
       if (f && abertos.delete(f)) { soltar(f); liberar(); }
     }
+    function capturarCampos(f) {
+      var campos = {};
+      var fd = new FormData(f);
+      fd.forEach(function (v, k) {
+        if (k === 'comp') return;
+        campos[k] = typeof v === 'string' ? v : '';
+      });
+      return campos;
+    }
+    function timeoutDe(f) {
+      try {
+        var raw = f.getAttribute('hx-request');
+        if (raw) {
+          var cfg = JSON.parse(raw);
+          if (cfg && typeof cfg.timeout === 'number' && cfg.timeout > 0) return cfg.timeout;
+        }
+      } catch (_) {}
+      return 20000;
+    }
+    function formJaNaFilaAtuais(f) {
+      if (emVooAtuais && emVooAtuais.form === f) return true;
+      return filaAtuais.some(function (it) { return it.form === f; });
+    }
+    function concluirAtuais(item, ok, status, respHTML, erroRede) {
+      if (emVooAtuais !== item) return;
+      emVooAtuais = null;
+      soltar(item.form);
+      if (ok) {
+        limparTentativa(item.pendHref);
+      } else if (erroRede) {
+        if (item.form && item.form.isConnected) {
+          var erro = item.form.querySelector('.erro');
+          if (erro) {
+            var p = document.createElement('p');
+            p.textContent = FALHA;
+            erro.replaceChildren(p);
+          }
+        } else {
+          salvarTentativa(item.pendHref, item.campos, 'falha de conexão ou tempo esgotado');
+          mostrarAlertaFila(item, FALHA);
+        }
+      } else if (status >= 400) {
+        var msg = textoDeRespostaHTML(respHTML) || ('Erro HTTP ' + status);
+        if (item.form && item.form.isConnected) {
+          var erroEl = item.form.querySelector('.erro');
+          if (erroEl) {
+            var pErr = document.createElement('p');
+            pErr.textContent = msg;
+            erroEl.replaceChildren(pErr);
+          }
+        } else {
+          salvarTentativa(item.pendHref, item.campos, msg);
+          mostrarAlertaFila(item, msg);
+        }
+      }
+      if (filaAtuais.length > 0) setTimeout(processarFilaAtuais, 0);
+      else liberar();
+    }
+    function processarFilaAtuais() {
+      if (emVooAtuais || filaAtuais.length === 0) return;
+      if (!window.htmx || typeof window.htmx.ajax !== 'function') {
+        var perdido = filaAtuais.shift();
+        soltar(perdido.form);
+        liberar();
+        return;
+      }
+      var item = filaAtuais.shift();
+      emVooAtuais = item;
+      var host = garantirHost();
+      host.setAttribute('hx-request', JSON.stringify({ timeout: item.timeout }));
+      var valores = Object.assign({}, item.campos);
+      var compEl = document.getElementById('comp');
+      if (compEl && compEl.value) valores.comp = compEl.value;
+      try {
+        var prom = window.htmx.ajax('POST', item.action, {
+          source: host,
+          target: host,
+          swap: 'none',
+          values: valores,
+          headers: { 'X-Orq-Fila-Atuais': '1' }
+        });
+        if (prom && typeof prom.catch === 'function') {
+          prom.catch(function () {}).finally(function () {
+            if (emVooAtuais === item) concluirAtuais(item, false, 0, '', true);
+          });
+        }
+      } catch (_) {
+        concluirAtuais(item, false, 0, '', true);
+      }
+    }
     // Em captura, antes do htmx: o segundo envio do mesmo formulário (toque repetido) é ignorado.
+    // Em Atuais (#pend-atuais-sec), intercepta o submit e enfileira o snapshot imutável no emissor estável.
     document.addEventListener('submit', function (e) {
       var f = deResposta(e.target);
       if (!f) return;
+      if (emAtuais(f)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (formJaNaFilaAtuais(f)) return;
+        if (typeof f.checkValidity === 'function' && !f.checkValidity()) {
+          if (typeof f.reportValidity === 'function') f.reportValidity();
+          return;
+        }
+        var acao = f.getAttribute('hx-post') || f.getAttribute('action') || '';
+        if (!acao) return;
+        var erro = f.querySelector('.erro');
+        if (erro) erro.replaceChildren();
+        var campos = capturarCampos(f);
+        var pendHref = acao.replace(/\/responder$/, '');
+        fixar(f);
+        filaAtuais.push({
+          form: f,
+          action: acao,
+          pendHref: pendHref,
+          pendChave: derivarChave(pendHref),
+          timeout: timeoutDe(f),
+          campos: campos
+        });
+        processarFilaAtuais();
+        return;
+      }
       if (abertos.has(f)) { e.preventDefault(); e.stopImmediatePropagation(); return; }
       abertos.add(f);
       var erro = f.querySelector('.erro');
       if (erro) erro.replaceChildren();
       fixar(f);
     }, true);
+    document.addEventListener('htmx:beforeSwap', function (e) {
+      if (hostAtuais && e.detail && e.detail.elt === hostAtuais && e.detail.xhr && e.detail.xhr.status >= 400) {
+        e.detail.shouldSwap = false;
+      }
+    });
     document.addEventListener('htmx:configRequest', function (e) {
       var f = e.detail.elt, s = fixos.get(f);
       if (!s) return;
@@ -202,6 +429,16 @@
       e.detail.parameters.texto = s.texto;
     });
     document.addEventListener('htmx:afterRequest', function (e) {
+      if (hostAtuais && e.detail && e.detail.elt === hostAtuais) {
+        var item = emVooAtuais;
+        if (!item) return;
+        var xhr = e.detail.xhr;
+        var status = xhr ? xhr.status : 0;
+        var ok = !!e.detail.successful && status >= 200 && status < 300;
+        var erroRede = !ok && status === 0;
+        concluirAtuais(item, ok, status, xhr ? xhr.responseText : '', erroRede);
+        return;
+      }
       var f = deResposta(e.detail.elt);
       if (f && f.matches('form.msg-form') && e.detail.successful) {
         var t = f.querySelector('textarea[name="texto"]');
@@ -211,9 +448,8 @@
       liberar();
     });
     // O htmx dispara htmx:afterRequest antes destes três: o formulário já está solto e a fila segue.
-    var FALHA = 'Não foi possível confirmar o envio. Confira se a resposta já aparece como respondida antes de enviar de novo. O texto continua aqui.';
-    var FALHA_MSG = 'Não foi possível confirmar o envio. Confira se a mensagem já aparece na lista antes de enviar de novo. O texto continua aqui.';
     function falhou(e) {
+      if (hostAtuais && e.detail && e.detail.elt === hostAtuais) return;
       var f = deResposta(e.detail.elt), erro = f && f.isConnected && f.querySelector('.erro');
       if (!erro) return;
       var p = document.createElement('p');
@@ -222,6 +458,10 @@
     }
     ['htmx:sendError', 'htmx:timeout', 'htmx:sendAbort'].forEach(function (ev) { document.addEventListener(ev, falhou); });
     document.addEventListener('htmx:validation:halted', function (e) { encerrar(deResposta(e.detail.elt)); });
+    document.addEventListener('htmx:afterSwap', function (e) {
+      restaurarTentativa(e.target && e.target.querySelectorAll ? e.target : document);
+    });
+    document.addEventListener('DOMContentLoaded', function () { restaurarTentativa(document); });
     window.addEventListener('beforeunload', function (e) {
       if (!pendentes()) return;
       e.preventDefault();

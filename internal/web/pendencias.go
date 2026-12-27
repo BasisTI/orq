@@ -44,6 +44,8 @@ func erroFragmento(w http.ResponseWriter, status int, alvo, corpo string) {
 func (s *Servidor) erroHX(w http.ResponseWriter, r *http.Request, status int, msg string) {
 	corpo := "<p>" + html.EscapeString(msg) + "</p>"
 	switch {
+	case r.Method == http.MethodPost && r.Header.Get("X-Orq-Fila-Atuais") == "1":
+		erroFragmento(w, status, "", corpo)
 	case r.Method == http.MethodPost:
 		erroFragmento(w, status, "find .erro", corpo)
 	case r.URL.Path == "/pendencias":
