@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -216,4 +217,194 @@ os.write(1, b"CONSUMIDO\n")
 func lerArquivoOpt(p string) string {
 	b, _ := os.ReadFile(p)
 	return string(b)
+}
+
+func TestR9_FiltroSondagemRejeitaQuadrosContaminadosEParametrosDivergentes(t *testing.T) {
+	f := novoFiltroSondagemTTY()
+
+	// 1. Filho pede OSC 11 (e não OSC 10).
+	f.ObservarSaidaFilho([]byte("\x1b]11;?\x07"))
+
+	// Resposta OSC 11 contaminada com texto e CR fragmentado (caso exato da revisão R8):
+	// deve ser descartada integralmente (0 bytes).
+	var got []byte
+	got = append(got, f.FiltrarEntradaPai([]byte("\x1b]11;rgb:0000/"))...)
+	got = append(got, f.FiltrarEntradaPai([]byte("ignore \r0000/0000\x07"))...)
+	if len(got) != 0 {
+		t.Fatalf("quadro OSC 11 contaminado com texto/CR deveria ser descartado, passou: %q", got)
+	}
+
+	// Resposta OSC 10 (parâmetro divergente do 11 pedido) também deve ser descartada.
+	if got := f.FiltrarEntradaPai([]byte("\x1b]10;rgb:0000/0000/0000\x07")); len(got) != 0 {
+		t.Fatalf("OSC 10 não pedido deveria ser descartado, passou: %q", got)
+	}
+
+	// Resposta OSC 11 íntegra (mesmo fragmentada) ainda passa pois o pendente não foi consumido.
+	got = append(got[:0], f.FiltrarEntradaPai([]byte("\x1b]11;rgb:2828/"))...)
+	got = append(got, f.FiltrarEntradaPai([]byte("2c2c/3434\x07"))...)
+	if string(got) != "\x1b]11;rgb:2828/2c2c/3434\x07" {
+		t.Fatalf("OSC 11 íntegro fragmentado deveria passar, veio: %q", got)
+	}
+
+	// 2. OSC 7501 contaminado com espaço ou CR deve ser descartado; íntegro deve passar.
+	f.ObservarSaidaFilho([]byte("\x1b]7501;?\x07"))
+	if got := f.FiltrarEntradaPai([]byte("\x1b]7501;?:states=idle ignore\x07")); len(got) != 0 {
+		t.Fatalf("OSC 7501 com espaço deveria ser descartado, passou: %q", got)
+	}
+	if got := f.FiltrarEntradaPai([]byte("\x1b]7501;?:states=idle\r\x07")); len(got) != 0 {
+		t.Fatalf("OSC 7501 com CR deveria ser descartado, passou: %q", got)
+	}
+	if got := f.FiltrarEntradaPai([]byte("\x1b]7501;?:states=idle,working:kinds=permission\x07")); string(got) != "\x1b]7501;?:states=idle,working:kinds=permission\x07" {
+		t.Fatalf("OSC 7501 íntegro deveria passar, veio: %q", got)
+	}
+
+	// 3. DCS XTVERSION com CR embutido deve ser descartado.
+	f.ObservarSaidaFilho([]byte("\x1b[>q"))
+	if got := f.FiltrarEntradaPai([]byte("\x1bP>|hc\r0.1.23\x1b\\")); len(got) != 0 {
+		t.Fatalf("DCS XTVERSION com CR deveria ser descartado, passou: %q", got)
+	}
+	if got := f.FiltrarEntradaPai([]byte("\x1bP>|hc 0.1.23\x1b\\")); string(got) != "\x1bP>|hc 0.1.23\x1b\\" {
+		t.Fatalf("DCS XTVERSION íntegro deveria passar, veio: %q", got)
+	}
+}
+
+type obsHCR9 struct {
+	coreID string
+	term   TerminalInfo
+	fn     func() TerminalInfo
+}
+
+func (o *obsHCR9) CoreInfo(context.Context) (InfoCore, error) {
+	return InfoCore{CoreID: o.coreID}, nil
+}
+
+func (o *obsHCR9) ObterTerminal(context.Context, string) (TerminalInfo, error) {
+	if o.fn != nil {
+		return o.fn(), nil
+	}
+	return o.term, nil
+}
+
+func TestR9_SinkProcessoWorkerRecusaWorkingEReportedFalseNaUltimaBarreira(t *testing.T) {
+	tmp, err := os.MkdirTemp("", "r9w-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+	logRec := filepath.Join(tmp, "rec.log")
+	baseTerm := TerminalInfo{
+		Address: "t7", PID: 9001, CreatedMs: 1700000001,
+		State: "live", Reported: true, Status: "idle", Turn: 0,
+	}
+	var estadoMu sync.Mutex
+	estadoAtual := baseTerm
+	setEstado := func(fn func(*TerminalInfo)) {
+		estadoMu.Lock()
+		fn(&estadoAtual)
+		estadoMu.Unlock()
+	}
+	obs := &obsHCR9{
+		coreID: "core-r9",
+		fn: func() TerminalInfo {
+			estadoMu.Lock()
+			defer estadoMu.Unlock()
+			return estadoAtual
+		},
+	}
+	sink, err := IniciarSinkProcesso(OpcoesReceptorProcesso{
+		InstanciaID:    "rcp-r9-worker",
+		DirEstado:      tmp,
+		Argv:           []string{"sh", "-c", fmt.Sprintf("while IFS= read -r l; do printf '%%s\\n' \"$l\" >> %q; printf 'OK\\n'; done", logRec)},
+		TimeoutAck:     2 * time.Second,
+		ObservadorHC:   obs,
+		EnderecoHC:     "t7",
+		ExigirOciosoHC: true,
+	})
+	if err != nil {
+		t.Fatalf("IniciarSinkProcesso: %v", err)
+	}
+	defer sink.Fechar()
+
+	rcp := &Receptor{
+		InstanciaID:       "rcp-r9-worker",
+		Papel:             PapelReceptorWorker,
+		TentativaID:       "tent-r9",
+		CoreID:            "core-r9",
+		EnderecoHC:        "t7",
+		TerminalPID:       baseTerm.PID,
+		TerminalCreatedMs: baseTerm.CreatedMs,
+		DirEstado:         tmp,
+		Sink:              sink,
+	}
+	if err := rcp.Iniciar(); err != nil {
+		t.Fatalf("rcp.Iniciar: %v", err)
+	}
+	defer rcp.Fechar()
+
+	ctx := context.Background()
+	prova, err := SondarReceptorProva(ctx, tmp, "rcp-r9-worker", "tent-r9")
+	if err != nil || prova.IdInicializacao == "" {
+		t.Fatalf("SondarReceptorProva: %+v err=%v", prova, err)
+	}
+
+	// 1. Terminal em working: recusa pré-envio na última barreira com 0 bytes escritos.
+	setEstado(func(ti *TerminalInfo) { *ti = baseTerm; ti.Status = "working" })
+	respW, errW := EnviarParaReceptor(ctx, rcp.SocketPath, RequisicaoReceptor{
+		Acao: "entregar", InstanciaReceptorID: "rcp-r9-worker",
+		ChaveOperacao: "op-r9-working", TipoOperacao: "despacho",
+		Texto: "NAO_DEVE_CHEGAR_WORKING", TentativaID: "tent-r9",
+		IdInicializacao: prova.IdInicializacao,
+		CoreID:          "core-r9", PaneID: "t7", TerminalPID: baseTerm.PID, TerminalCreatedMs: baseTerm.CreatedMs,
+	})
+	if errW != nil || respW.Estado != EntregaFalhaPre || !strings.Contains(respW.Motivo, "comprovadamente ocioso") {
+		t.Fatalf("working deveria recusar com falha_pre_envio por ociosidade: resp=%+v err=%v", respW, errW)
+	}
+
+	// 2. Terminal com reported=false (inconclusivo): recusa pré-envio na última barreira com 0 bytes escritos.
+	setEstado(func(ti *TerminalInfo) { *ti = baseTerm; ti.Reported = false; ti.Status = "" })
+	respI, errI := EnviarParaReceptor(ctx, rcp.SocketPath, RequisicaoReceptor{
+		Acao: "entregar", InstanciaReceptorID: "rcp-r9-worker",
+		ChaveOperacao: "op-r9-inc", TipoOperacao: "despacho",
+		Texto: "NAO_DEVE_CHEGAR_INC", TentativaID: "tent-r9",
+		IdInicializacao: prova.IdInicializacao,
+		CoreID:          "core-r9", PaneID: "t7", TerminalPID: baseTerm.PID, TerminalCreatedMs: baseTerm.CreatedMs,
+	})
+	if errI != nil || respI.Estado != EntregaFalhaPre || !strings.Contains(respI.Motivo, "comprovadamente ocioso") {
+		t.Fatalf("reported=false deveria recusar com falha_pre_envio por ociosidade: resp=%+v err=%v", respI, errI)
+	}
+	if rec := lerArquivoOpt(logRec); rec != "" {
+		t.Fatalf("esperava 0 bytes escritos após recusas working/reported=false, veio: %q", rec)
+	}
+
+	// 3. Volta a idle, entrega 1 vez com transição real para working -> entregue;
+	// retry da mesma chave enquanto working devolve o recibo prévio sem reenviar!
+	setEstado(func(ti *TerminalInfo) { *ti = baseTerm })
+	go func() {
+		time.Sleep(250 * time.Millisecond)
+		setEstado(func(ti *TerminalInfo) { ti.Status = "working" })
+	}()
+	respOK, errOK := EnviarParaReceptor(ctx, rcp.SocketPath, RequisicaoReceptor{
+		Acao: "entregar", InstanciaReceptorID: "rcp-r9-worker",
+		ChaveOperacao: "op-r9-ok", TipoOperacao: "despacho",
+		Texto: "MISSAO_UNICA_R9", TentativaID: "tent-r9",
+		IdInicializacao: prova.IdInicializacao,
+		CoreID:          "core-r9", PaneID: "t7", TerminalPID: baseTerm.PID, TerminalCreatedMs: baseTerm.CreatedMs,
+	})
+	if errOK != nil || respOK.Estado != EntregaEntregue || respOK.ReciboID == "" {
+		t.Fatalf("entrega legítima em idle deveria confirmar: resp=%+v err=%v", respOK, errOK)
+	}
+	// Retry da mesma chave com terminal ainda working: preserva recibo prévio!
+	respRetry, errRetry := EnviarParaReceptor(ctx, rcp.SocketPath, RequisicaoReceptor{
+		Acao: "entregar", InstanciaReceptorID: "rcp-r9-worker",
+		ChaveOperacao: "op-r9-ok", TipoOperacao: "despacho",
+		Texto: "MISSAO_UNICA_R9", TentativaID: "tent-r9",
+		IdInicializacao: prova.IdInicializacao,
+		CoreID:          "core-r9", PaneID: "t7", TerminalPID: baseTerm.PID, TerminalCreatedMs: baseTerm.CreatedMs,
+	})
+	if errRetry != nil || respRetry.Estado != EntregaEntregue || respRetry.ReciboID != respOK.ReciboID {
+		t.Fatalf("retry de recibo prévio deveria devolver mesmo recibo: resp=%+v err=%v", respRetry, errRetry)
+	}
+	if rec := lerArquivoOpt(logRec); rec != "MISSAO_UNICA_R9\n" {
+		t.Fatalf("esperava exatamente 1 linha entregue, veio: %q", rec)
+	}
 }

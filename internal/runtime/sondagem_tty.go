@@ -13,7 +13,9 @@ type tipoSondagemTTY int
 const (
 	sondagemNenhuma   tipoSondagemTTY = iota
 	sondagemOSC7501                   // ESC ] 7501 ; ? (BEL|ST)
-	sondagemOSCColor                  // ESC ] (10|11|12) ; ? (BEL|ST)
+	sondagemOSC10                     // ESC ] 10 ; ? (BEL|ST)
+	sondagemOSC11                     // ESC ] 11 ; ? (BEL|ST)
+	sondagemOSC12                     // ESC ] 12 ; ? (BEL|ST)
 	sondagemDECRPM                    // ESC [ ? <n> $ p  ->  ESC [ ? <n> ; <m> $ y
 	sondagemKitty                     // ESC [ ? u        ->  ESC [ ? <n> u
 	sondagemDA1                       // ESC [ c / 0c     ->  ESC [ ? ... c
@@ -30,7 +32,8 @@ const (
 
 // filtroSondagemTTY correlaciona sondagens de terminal emitidas pelo filho (saída) com
 // respostas de terminal devolvidas pelo emulador pai (entrada), suportando fragmentação
-// arbitrária em ambos os sentidos e descartando integralmente qualquer digitação livre.
+// arbitrária em ambos os sentidos, validando o corpo e parâmetros completos das respostas
+// e descartando integralmente qualquer digitação livre ou quadro contaminado (C5 R8/R9).
 type filtroSondagemTTY struct {
 	mu        sync.Mutex
 	pendentes [numTiposSondagem]int
@@ -154,8 +157,9 @@ func (f *filtroSondagemTTY) ObservarSaidaFilho(b []byte) {
 }
 
 // FiltrarEntradaPai recebe bytes vindos do TTY pai (hc -> receptor) e devolve exclusivamente
-// as respostas completas que correspondem a uma sondagem pendente registrada por ObservarSaidaFilho.
-// Todo texto livre, Enter, tecla comum ou resposta sem sondagem pendente é descartado.
+// as respostas completas, íntegras e sem caracteres de controle que correspondem a uma sondagem
+// pendente registrada por ObservarSaidaFilho. Todo texto livre, Enter, tecla comum, quadro
+// contaminado ou resposta sem sondagem pendente é descartado (C5 R8/R9).
 func (f *filtroSondagemTTY) FiltrarEntradaPai(b []byte) []byte {
 	if f == nil || len(b) == 0 {
 		return nil
@@ -189,6 +193,17 @@ func (f *filtroSondagemTTY) FiltrarEntradaPai(b []byte) []byte {
 				f.inSt = 0
 			}
 		case 2: // CSI reply
+			if c == 0x1b {
+				f.inBuf = append(f.inBuf[:0], c)
+				f.inSt = 1
+				continue
+			}
+			if c < 0x20 || c >= 0x7f {
+				// Qualquer caractere de controle (ex.: \r, \n) contamina e aborta o quadro.
+				f.inBuf = f.inBuf[:0]
+				f.inSt = 0
+				continue
+			}
 			f.inBuf = append(f.inBuf, c)
 			if len(f.inBuf) > maxSeqSondagemByte {
 				f.inBuf = f.inBuf[:0]
@@ -201,25 +216,32 @@ func (f *filtroSondagemTTY) FiltrarEntradaPai(b []byte) []byte {
 				}
 				f.inBuf = f.inBuf[:0]
 				f.inSt = 0
-			} else if c == 0x1b {
-				f.inBuf = append(f.inBuf[:0], c)
-				f.inSt = 1
 			}
 		case 3: // OSC reply
-			f.inBuf = append(f.inBuf, c)
-			if len(f.inBuf) > maxSeqSondagemByte {
-				f.inBuf = f.inBuf[:0]
-				f.inSt = 0
-				continue
-			}
 			if c == 0x07 {
+				f.inBuf = append(f.inBuf, c)
 				if t := classificarReplyOSC(f.inBuf); t != sondagemNenhuma && f.consumirPendenteLocked(t) {
 					permitido = append(permitido, f.inBuf...)
 				}
 				f.inBuf = f.inBuf[:0]
 				f.inSt = 0
-			} else if c == 0x1b {
+				continue
+			}
+			if c == 0x1b {
+				f.inBuf = append(f.inBuf, c)
 				f.inSt = 4
+				continue
+			}
+			if c < 0x20 || c >= 0x7f {
+				// Caractere de controle (\r, \n, NUL, etc.) dentro de OSC contamina e descarta o quadro.
+				f.inBuf = f.inBuf[:0]
+				f.inSt = 0
+				continue
+			}
+			f.inBuf = append(f.inBuf, c)
+			if len(f.inBuf) > maxSeqSondagemByte {
+				f.inBuf = f.inBuf[:0]
+				f.inSt = 0
 			}
 		case 4: // OSC após ESC
 			if c == '\\' {
@@ -243,14 +265,20 @@ func (f *filtroSondagemTTY) FiltrarEntradaPai(b []byte) []byte {
 				f.inSt = 0
 			}
 		case 5: // DCS reply (XTVERSION: ESC P > | ... ST)
-			f.inBuf = append(f.inBuf, c)
-			if len(f.inBuf) > maxSeqSondagemByte {
+			if c == 0x1b {
+				f.inBuf = append(f.inBuf, c)
+				f.inSt = 6
+				continue
+			}
+			if c < 0x20 || c >= 0x7f {
 				f.inBuf = f.inBuf[:0]
 				f.inSt = 0
 				continue
 			}
-			if c == 0x1b {
-				f.inSt = 6
+			f.inBuf = append(f.inBuf, c)
+			if len(f.inBuf) > maxSeqSondagemByte {
+				f.inBuf = f.inBuf[:0]
+				f.inSt = 0
 			}
 		case 6: // DCS após ESC
 			if c == '\\' {
@@ -290,11 +318,65 @@ func classificarQueryOSC(seq []byte) tipoSondagemTTY {
 	switch string(body) {
 	case "7501;?":
 		return sondagemOSC7501
-	case "10;?", "11;?", "12;?":
-		return sondagemOSCColor
+	case "10;?":
+		return sondagemOSC10
+	case "11;?":
+		return sondagemOSC11
+	case "12;?":
+		return sondagemOSC12
 	default:
 		return sondagemNenhuma
 	}
+}
+
+func ehHex1a4(b []byte) bool {
+	if len(b) < 1 || len(b) > 4 {
+		return false
+	}
+	for _, c := range b {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// validarCorRGB valida estritamente "<r>/<g>/<b>" com 3 grupos hexadecimais de 1..4 dígitos.
+func validarCorRGB(b []byte) bool {
+	partes := bytes.Split(b, []byte("/"))
+	if len(partes) != 3 {
+		return false
+	}
+	return ehHex1a4(partes[0]) && ehHex1a4(partes[1]) && ehHex1a4(partes[2])
+}
+
+// validarPayloadOSC7501 valida estritamente o corpo de resposta de capacidade OSC 7501
+// ("7501;?" ou "7501;?:k=v:k2=v2..."), aceitando apenas tokens seguros sem espaços ou controles.
+func validarPayloadOSC7501(rest []byte) bool {
+	if len(rest) == 0 {
+		return true
+	}
+	if rest[0] != ':' || len(rest) == 1 {
+		return false
+	}
+	pares := bytes.Split(rest[1:], []byte(":"))
+	for _, par := range pares {
+		eq := bytes.IndexByte(par, '=')
+		if eq <= 0 || eq >= len(par)-1 {
+			return false
+		}
+		for _, c := range par[:eq] {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+				return false
+			}
+		}
+		for _, c := range par[eq+1:] {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == ',' || c == '.') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func classificarReplyOSC(seq []byte) tipoSondagemTTY {
@@ -302,11 +384,20 @@ func classificarReplyOSC(seq []byte) tipoSondagemTTY {
 	if len(body) == 0 {
 		return sondagemNenhuma
 	}
-	if bytes.HasPrefix(body, []byte("7501;?:")) || bytes.Equal(body, []byte("7501;?")) {
-		return sondagemOSC7501
+	if rest, ok := bytes.CutPrefix(body, []byte("7501;?")); ok {
+		if validarPayloadOSC7501(rest) {
+			return sondagemOSC7501
+		}
+		return sondagemNenhuma
 	}
-	if bytes.HasPrefix(body, []byte("10;rgb:")) || bytes.HasPrefix(body, []byte("11;rgb:")) || bytes.HasPrefix(body, []byte("12;rgb:")) {
-		return sondagemOSCColor
+	if rest, ok := bytes.CutPrefix(body, []byte("10;rgb:")); ok && validarCorRGB(rest) {
+		return sondagemOSC10
+	}
+	if rest, ok := bytes.CutPrefix(body, []byte("11;rgb:")); ok && validarCorRGB(rest) {
+		return sondagemOSC11
+	}
+	if rest, ok := bytes.CutPrefix(body, []byte("12;rgb:")); ok && validarCorRGB(rest) {
+		return sondagemOSC12
 	}
 	return sondagemNenhuma
 }
@@ -379,12 +470,15 @@ func classificarReplyCSI(seq []byte) tipoSondagemTTY {
 	final := seq[len(seq)-1]
 	switch final {
 	case 'y':
-		// DECRPM: ESC [ ? <digits> ; <digits> $ y
+		// DECRPM: ESC [ ? <digits> ; <0..4> $ y
 		if len(params) >= 5 && params[0] == '?' && params[len(params)-1] == '$' {
 			inner := params[1 : len(params)-1]
 			i := bytes.IndexByte(inner, ';')
-			if i > 0 && i < len(inner)-1 && soDigitos(inner[:i]) && soDigitos(inner[i+1:]) {
-				return sondagemDECRPM
+			if i > 0 && i < len(inner)-1 && soDigitos(inner[:i]) {
+				pm := inner[i+1:]
+				if len(pm) == 1 && pm[0] >= '0' && pm[0] <= '4' {
+					return sondagemDECRPM
+				}
 			}
 		}
 	case 'u':
@@ -417,9 +511,14 @@ func classificarReplyCSI(seq []byte) tipoSondagemTTY {
 }
 
 func classificarReplyDCS(seq []byte) tipoSondagemTTY {
-	// XTVERSION reply: ESC P > | <texto> ESC \
+	// XTVERSION reply: ESC P > | <ASCII imprimível> ESC \
 	if len(seq) >= 6 && seq[0] == 0x1b && seq[1] == 'P' && seq[2] == '>' && seq[3] == '|' &&
 		seq[len(seq)-2] == 0x1b && seq[len(seq)-1] == '\\' {
+		for _, c := range seq[4 : len(seq)-2] {
+			if c < 0x20 || c >= 0x7f {
+				return sondagemNenhuma
+			}
+		}
 		return sondagemXTVersion
 	}
 	return sondagemNenhuma

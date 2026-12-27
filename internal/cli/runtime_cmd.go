@@ -38,6 +38,10 @@ func (a *App) runtimeCmd() *cobra.Command {
 					return err
 				}
 			}
+			papelRcp := runtime.PapelReceptorCoordenador
+			if strings.TrimSpace(tentativaID) != "" {
+				papelRcp = runtime.PapelReceptorWorker
+			}
 			op := runtime.OpcoesReceptorProcesso{
 				InstanciaID:        instanciaID,
 				VinculoInstanciaID: vinculoID,
@@ -47,6 +51,7 @@ func (a *App) runtimeCmd() *cobra.Command {
 				Stdout:             a.Out,
 				Stderr:             a.Err,
 				PrefixoAck:         prefixoAck,
+				ExigirOciosoHC:     papelRcp == runtime.PapelReceptorWorker,
 				Ctx:                cmd.Context(),
 			}
 			if end := strings.TrimSpace(hcAddress); end != "" {
@@ -61,10 +66,6 @@ func (a *App) runtimeCmd() *cobra.Command {
 			sink, err := runtime.IniciarSinkProcesso(op)
 			if err != nil {
 				return err
-			}
-			papelRcp := runtime.PapelReceptorCoordenador
-			if strings.TrimSpace(tentativaID) != "" {
-				papelRcp = runtime.PapelReceptorWorker
 			}
 			rcp := &runtime.Receptor{
 				InstanciaID:        instanciaID,

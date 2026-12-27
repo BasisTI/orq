@@ -645,16 +645,17 @@ func (e *ExecHerdrCore) FilhosAgente(ctx context.Context, agente string) (Filhos
 
 // EnviarPrompt entrega exclusivamente pelo canal exclusivo do receptor dedicado (A1 + A2).
 // Sem receptor, recusa pré-envio com "transporte_sem_garantia_sessao" sem nunca chamar terminal.send.
-// Quando Missao está firmada, revalida ao vivo a identidade completa da missão antes de liberar
-// o envio, bloqueando alterações ocorridas entre Snapshot/EstadoAgente e o envio (US #180 R3).
+// Revalida ao vivo a identidade completa da missão (quando Missao está firmada) e a ociosidade
+// comprovada do terminal antes de liberar o envio, bloqueando alterações ocorridas entre
+// Snapshot/EstadoAgente/ReivindicarEnvioDespacho e o envio (US #180 R3 / C5 R9).
 func (e *ExecHerdrCore) EnviarPrompt(ctx context.Context, agente, texto, sessaoID string, _ int) (ResultadoPromptHerdr, error) {
-	if e.Missao != nil && e.Core != nil {
+	if e.Core != nil {
 		addr := ""
 		if e.ultimoTerminal != nil && strings.TrimSpace(e.ultimoTerminal.Address) != "" {
 			addr = strings.TrimSpace(e.ultimoTerminal.Address)
 		} else if e.Vinculo != nil && strings.TrimSpace(e.Vinculo.PaneID) != "" {
 			addr = strings.TrimSpace(e.Vinculo.PaneID)
-		} else if strings.TrimSpace(e.Missao.PaneID) != "" {
+		} else if e.Missao != nil && strings.TrimSpace(e.Missao.PaneID) != "" {
 			addr = strings.TrimSpace(e.Missao.PaneID)
 		}
 		if addr != "" {
@@ -673,12 +674,22 @@ func (e *ExecHerdrCore) EnviarPrompt(ctx context.Context, agente, texto, sessaoI
 					Resumo: fmt.Sprintf("terminal %s já está finalizado (finished); entrega recusada", addr),
 				}, fmt.Errorf("%w: terminal finalizado", runtime.ErrInstanciaDiverge)
 			}
-			if errVal := e.ValidarTerminalMissao(ctx, atual, true); errVal != nil {
+			if e.Missao != nil {
+				if errVal := e.ValidarTerminalMissao(ctx, atual, true); errVal != nil {
+					return ResultadoPromptHerdr{
+						Sinal:  "recusado_sessao_divergente",
+						Agente: agente,
+						Resumo: errVal.Error(),
+					}, fmt.Errorf("%w: %v", runtime.ErrInstanciaDiverge, errVal)
+				}
+			}
+			if atual.State != "live" || !atual.OciosoComprovado() {
 				return ResultadoPromptHerdr{
-					Sinal:  "recusado_sessao_divergente",
+					Sinal:  "recusado_bloqueado",
 					Agente: agente,
-					Resumo: errVal.Error(),
-				}, fmt.Errorf("%w: %v", runtime.ErrInstanciaDiverge, errVal)
+					Estado: atual.Status,
+					Resumo: fmt.Sprintf("terminal %s não está vivo e comprovadamente ocioso na revalidação pré-envio (state=%s status=%q reported=%v)", addr, atual.State, atual.Status, atual.Reported),
+				}, fmt.Errorf("%w: terminal %s ocupado ou inconclusivo", runtime.ErrOcupado, addr)
 			}
 		}
 	}

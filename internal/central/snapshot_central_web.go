@@ -269,11 +269,13 @@ func (s *Store) carregarOndasAbertasLote(ctx context.Context, q querier, maqPorI
 			END
 			WHEN c.maquina_id IS NULL THEN c.pane_id
 		END,
-		o.runtime, o.canal_runtime, o.core_id, o.vinculo_instancia_id
+		o.runtime, o.canal_runtime, o.core_id, o.vinculo_instancia_id,
+		vi.id, vi.coordenador, vi.dono_id, vi.maquina_id, vi.runtime, vi.canal_runtime, vi.core_id, vi.pane_id, vi.workspace_id, vi.instancia_receptor_id, vi.instancia_fingerprint, vi.criado_em
 		FROM onda o
 		LEFT JOIN coordenador c ON c.nome = o.coordenador
 		LEFT JOIN coordenador_maquina cm ON cm.coordenador = c.nome AND cm.maquina_id = o.maquina_id
 		LEFT JOIN usuario u ON u.id = o.dono_id
+		LEFT JOIN coordenador_vinculo_instancia vi ON vi.id = o.vinculo_instancia_id
 		WHERE o.encerrada_em IS NULL`+filtro+` ORDER BY o.id`, extra...)
 	if err != nil {
 		return nil, nil, nil, err
@@ -287,12 +289,52 @@ func (s *Store) carregarOndasAbertasLote(ctx context.Context, q querier, maqPorI
 		var o Onda
 		var nome, donoID, donoNome, paneCoord *string
 		var maquina, vinculoID *int64
-		if err := rows.Scan(&o.ID, &o.Coordenador, &o.Titulo, &nome, &o.AutorizacaoAte, &o.Ordem, &o.Modelo, &o.Esforco, &o.CriadaEm, &o.EncerradaEm, &donoID, &donoNome, &maquina, &paneCoord, &o.Runtime, &o.CanalRuntime, &o.CoreID, &vinculoID); err != nil {
+		var viID, viMaqID *int64
+		var viCoord, viDono, viRT, viCanal, viCore, viPane, viWS, viRec, viFP, viCriado *string
+		if err := rows.Scan(&o.ID, &o.Coordenador, &o.Titulo, &nome, &o.AutorizacaoAte, &o.Ordem, &o.Modelo, &o.Esforco, &o.CriadaEm, &o.EncerradaEm, &donoID, &donoNome, &maquina, &paneCoord, &o.Runtime, &o.CanalRuntime, &o.CoreID, &vinculoID,
+			&viID, &viCoord, &viDono, &viMaqID, &viRT, &viCanal, &viCore, &viPane, &viWS, &viRec, &viFP, &viCriado); err != nil {
 			rows.Close()
 			return nil, nil, nil, err
 		}
 		o.Nome = nomeEfetivo(nome, o.Titulo)
 		o.VinculoInstanciaID = vinculoID
+		if viID != nil && *viID > 0 {
+			v := &VinculoInstancia{
+				ID:          *viID,
+				WorkspaceID: viWS,
+			}
+			if viCoord != nil {
+				v.Coordenador = *viCoord
+			}
+			if viDono != nil {
+				v.DonoID = *viDono
+			}
+			if viMaqID != nil {
+				v.MaquinaID = *viMaqID
+			}
+			if viRT != nil {
+				v.Runtime = *viRT
+			}
+			if viCanal != nil {
+				v.CanalRuntime = *viCanal
+			}
+			if viCore != nil {
+				v.CoreID = *viCore
+			}
+			if viPane != nil {
+				v.PaneID = *viPane
+			}
+			if viRec != nil {
+				v.InstanciaReceptorID = *viRec
+			}
+			if viFP != nil {
+				v.InstanciaFingerprint = *viFP
+			}
+			if viCriado != nil {
+				v.CriadoEm = *viCriado
+			}
+			o.VinculoInstancia = v
+		}
 		panes[o.ID] = paneCoord
 		if maquina != nil {
 			ondaMaqID[o.ID] = *maquina
@@ -311,15 +353,6 @@ func (s *Store) carregarOndasAbertasLote(ctx context.Context, q querier, maqPorI
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, nil, err
-	}
-	for i := range os {
-		if os[i].VinculoInstanciaID != nil && *os[i].VinculoInstanciaID > 0 {
-			v, err := carregarVinculoInstancia(ctx, q, *os[i].VinculoInstanciaID)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			os[i].VinculoInstancia = v
-		}
 	}
 	if len(faltantes) > 0 {
 		ph, args := placeholdersInInt64(faltantes)

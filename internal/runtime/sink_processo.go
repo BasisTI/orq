@@ -60,6 +60,7 @@ type SinkProcesso struct {
 	coreIDHC       string
 	baselineHC     TerminalInfo
 	obsAtivo       bool
+	exigirOciosoHC bool
 	fecharSlaveMu  sync.Once
 	fecharMasterMu sync.Once
 	descMu         sync.Mutex
@@ -101,10 +102,12 @@ type OpcoesReceptorProcesso struct {
 	PrefixoAck string
 	TimeoutAck time.Duration
 	// ObservadorHC e EnderecoHC, quando presentes, vinculam a prova ao terminal exato do hc
-	// (core_id + address + pid + created_ms).
-	ObservadorHC ObservadorHC
-	EnderecoHC   string
-	Ctx          context.Context
+	// (core_id + address + pid + created_ms). ExigirOciosoHC (ativo nos workers de despacho)
+	// exige estado vivo e OciosoComprovado() antes de liberar qualquer escrita ao filho (C5 R9).
+	ObservadorHC   ObservadorHC
+	EnderecoHC     string
+	ExigirOciosoHC bool
+	Ctx            context.Context
 }
 
 // IniciarSinkProcesso inicia o processo filho real e conecta a entrada exclusiva.
@@ -119,13 +122,14 @@ func IniciarSinkProcesso(op OpcoesReceptorProcesso) (*SinkProcesso, error) {
 		timeoutAck = 10 * time.Second
 	}
 	sp := &SinkProcesso{
-		instancia:  op.InstanciaID,
-		usaAck:     op.PrefixoAck != "",
-		prefixoAck: op.PrefixoAck,
-		timeoutAck: timeoutAck,
-		ackCh:      make(chan eventoAck, 32),
-		saidaCh:    make(chan struct{}, 1),
-		stdout:     op.Stdout,
+		instancia:      op.InstanciaID,
+		usaAck:         op.PrefixoAck != "",
+		prefixoAck:     op.PrefixoAck,
+		timeoutAck:     timeoutAck,
+		ackCh:          make(chan eventoAck, 32),
+		saidaCh:        make(chan struct{}, 1),
+		stdout:         op.Stdout,
+		exigirOciosoHC: op.ExigirOciosoHC,
 	}
 	// Observador hc opcional: captura a identidade termal (core_id/pid/created_ms) antes do envio.
 	if op.ObservadorHC != nil && strings.TrimSpace(op.EnderecoHC) != "" {
@@ -725,14 +729,32 @@ func (s *SinkProcesso) EntregarAoAgente(ctx context.Context, chaveOperacao, inst
 		return "", fmt.Errorf("%w: processo filho encerrado antes da escrita (%v)", ErrPreEnvio, errF)
 	}
 
-	// Observador hc opcional: valida identidade exata ANTES da escrita.
-	var hcPre TerminalInfo
-	if cur, ativo, err := s.observarHC(ctx); err != nil {
+	// Observador hc opcional: valida identidade exata (e ociosidade comprovada em workers) ANTES da escrita.
+	validarHCPreEnvio := func() (TerminalInfo, error) {
+		cur, ativo, err := s.observarHC(ctx)
+		if err != nil {
+			return TerminalInfo{}, err
+		}
+		if s.obsAtivo && s.exigirOciosoHC {
+			if !ativo {
+				return TerminalInfo{}, fmt.Errorf("%w: %w: observador hc indisponível para comprovar ociosidade de %s antes da escrita", ErrPreEnvio, ErrOcupado, s.enderecoHC)
+			}
+			if cur.State != "live" || !cur.OciosoComprovado() {
+				return TerminalInfo{}, fmt.Errorf("%w: %w: terminal %s não está vivo e comprovadamente ocioso antes da escrita (state=%s status=%q reported=%v)", ErrPreEnvio, ErrOcupado, s.enderecoHC, cur.State, cur.Status, cur.Reported)
+			}
+			return cur, nil
+		}
+		if ativo {
+			return cur, nil
+		}
+		if s.obsAtivo {
+			return s.baselineHC, nil
+		}
+		return TerminalInfo{}, nil
+	}
+	hcPre, err := validarHCPreEnvio()
+	if err != nil {
 		return "", err
-	} else if ativo {
-		hcPre = cur
-	} else if s.obsAtivo {
-		hcPre = s.baselineHC
 	}
 
 	if s.usaAck {
@@ -782,6 +804,15 @@ func (s *SinkProcesso) EntregarAoAgente(ctx context.Context, chaveOperacao, inst
 	}
 	if ctx.Err() != nil {
 		return "", fmt.Errorf("%w: %v", ErrEntregaIncerta, ctx.Err())
+	}
+	// Revalida estado vivo e ociosidade comprovada imediatamente antes da escrita (após dreno),
+	// fechando corrida entre a leitura inicial e o write efetivo no PTY (C5 R9).
+	if s.obsAtivo && s.exigirOciosoHC {
+		curPre, errPre := validarHCPreEnvio()
+		if errPre != nil {
+			return "", errPre
+		}
+		hcPre = curPre
 	}
 	linhaEnviada, err := s.escreverLinha(texto)
 	if err != nil {
