@@ -55,3 +55,19 @@ func TestNavegadorHistoricoRenovacao(t *testing.T) {
 		t.Fatalf("%+v", r)
 	}
 }
+
+func TestNavegadorHistoricoMatriz(t *testing.T) {
+	pw, chrome := ferramentasDoNavegador(t)
+	c := vazia(t, false)
+	co, _ := c.coord("alfa", "wA:p1", "projeto", 7, "")
+	var es []central.EventoExterno
+	for i := range 28 {
+		es = append(es, central.EventoExterno{Tipo: "limpar.removido", Detalhe: map[string]any{"n": i}})
+	}
+	c.ok(c.st.RegistrarExternos(c.ctx, &co, refsUS("projeto", 7), es))
+	base := servirNoNavegador(t, c.st, c.st.Now)
+	r := rodarNode(t, []string{"ORQ_PLAYWRIGHT=" + pw, "ORQ_CHROMIUM=" + chrome}, "ondas_matriz.mjs", base, "1")
+	if len(r.Problemas) > 0 || len(r.Resumo) != 2 {
+		t.Fatalf("%+v", r)
+	}
+}

@@ -123,9 +123,10 @@ async function testar(width, height) {
   const diario = p.locator('.onda[open] .onda-meta a').first();
   await modo('lento');
   await diario.click();
-  await estado.getByText(/Abrindo onda/).waitFor();
+  await estado.getByText(/Abrindo diário da onda/).waitFor();
   await registrar('onda-durante');
-  await p.waitForURL('**/onda/*');
+  await p.waitForURL(/\/onda\/\d+\?aba=diario/);
+  await p.locator('.diario').waitFor();
   await modo('normal');
   await p.goBack();
   await p.waitForSelector('#atualizar');

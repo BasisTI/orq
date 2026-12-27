@@ -176,15 +176,16 @@ func (s *Servidor) vivo(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	aba := abaDe(r.Header.Get("HX-Current-URL"))
 	if aba.Tipo == abaDePend {
-		sw, err := s.fonte().SnapshotWeb(r.Context(), false)
+		pw, err := s.fonte().PendenciasWeb(r.Context())
 		if err != nil {
+			// hx-swap="none": o erro não troca nada na página; o próximo ciclo tenta de novo.
 			if s.Log != nil {
 				s.Log("web: vivo: %v", err)
 			}
 			http.Error(w, "indisponível", http.StatusServiceUnavailable)
 			return
 		}
-		s.vivoPendencias(w, sw.Snapshot, q, aba, ehGerente(r), idDe(r))
+		s.vivoPendencias(w, pw, q, aba, ehGerente(r), idDe(r))
 		return
 	}
 	sw, err := s.fonte().SnapshotCentralWeb(r.Context())
