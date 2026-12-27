@@ -1179,3 +1179,114 @@ func TestNavegadorFilaR6(t *testing.T) {
 		t.Error(p)
 	}
 }
+
+// TestNavegadorFilaR7 valida no Chromium real a matriz R7: H1 (lote na fila no Historico),
+// H2 (lote na fila na US), H3 (reenvio apos 400 + Enter) e Menor 1 (limpeza de sessionStorage
+// na pagina individual ja Resolvida).
+func TestNavegadorFilaR7(t *testing.T) {
+	pw, chrome := ferramentasDoNavegador(t)
+	ctx := context.Background()
+	baseT := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+
+	st := abrirStore(t)
+	st.Now = func() time.Time { return baseT }
+	uAna, err := st.GarantirUsuario(ctx, "ana", "Ana Silva")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxAna := central.ComUsuario(ctx, uAna)
+
+	criarOnda := func(proj string, ref int) {
+		co, err := st.RegistrarCoord(ctxAna, central.Registro{Nome: "c-" + proj, Projeto: proj})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.CriarOnda(ctxAna, co, central.NovaOnda{Titulo: "Onda " + proj, US: []refs.US{{Projeto: proj, Ref: ref}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	itensLote := []central.NovoItemPendencia{
+		{Codigo: "escopo_a", Titulo: "Escolha A", Efeito: "Muda A", Recomendacao: "Op 1", Opcoes: []central.Opcao{{ID: 1, Titulo: "A1"}, {ID: 2, Titulo: "A2"}}},
+		{Codigo: "risco_b", Titulo: "Escolha B", Efeito: "Muda B", Recomendacao: "Op 1", Opcoes: []central.Opcao{{ID: 1, Titulo: "B1"}, {ID: 2, Titulo: "B2"}}},
+		{Codigo: "negocio_c", Titulo: "Escolha C", Efeito: "Muda C", Recomendacao: "Op 1", Opcoes: []central.Opcao{{ID: 1, Titulo: "C1"}, {ID: 2, Titulo: "C2"}}},
+	}
+
+	// H1 e H2: P1 duvida + P2 lote de 3 decisoes.
+	for idx, spec := range []struct {
+		proj string
+		ref  int
+	}{{"h1", 10}, {"h2", 20}} {
+		criarOnda(spec.proj, spec.ref)
+		st.Now = func() time.Time { return baseT.Add(time.Duration(idx*100+1) * time.Second) }
+		if _, err := st.AbrirPendencia(ctxAna, nil, refs.US{Projeto: spec.proj, Ref: spec.ref}, "duvida", spec.proj+"-01", ""); err != nil {
+			t.Fatal(err)
+		}
+		st.Now = func() time.Time { return baseT.Add(time.Duration(idx*100+2) * time.Second) }
+		if _, err := st.RegistrarPendencia(ctxAna, central.NovaPendencia{
+			US: refs.US{Projeto: spec.proj, Ref: spec.ref}, Tipo: "decisao", Titulo: "Lote " + spec.proj + " P2", Autor: "coord", Detalhe: "det", Slug: spec.proj + "-lote",
+			Lote:  &central.LotePendencia{PRURL: "https://github.com/BasisTI/orq/pull/17", Ciclo: 1, Rodada: 7},
+			Itens: itensLote,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// H3: 1 lote; H4: 1 duvida (para testar pagina individual Resolvida limpando sessionStorage).
+	criarOnda("h3", 30)
+	st.Now = func() time.Time { return baseT.Add(201 * time.Second) }
+	if _, err := st.RegistrarPendencia(ctxAna, central.NovaPendencia{
+		US: refs.US{Projeto: "h3", Ref: 30}, Tipo: "decisao", Titulo: "Lote h3 P1", Autor: "coord", Detalhe: "det", Slug: "h3-lote",
+		Lote:  &central.LotePendencia{PRURL: "https://github.com/BasisTI/orq/pull/17", Ciclo: 1, Rodada: 7},
+		Itens: itensLote,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	criarOnda("h4", 40)
+	st.Now = func() time.Time { return baseT.Add(211 * time.Second) }
+	if _, err := st.AbrirPendencia(ctxAna, nil, refs.US{Projeto: "h4", Ref: 40}, "duvida", "h4-01", ""); err != nil {
+		t.Fatal(err)
+	}
+	st.Now = time.Now
+	base := servirNoNavegador(t, st, nil)
+
+	muxCtrl := http.NewServeMux()
+	muxCtrl.HandleFunc("/resolver", func(w http.ResponseWriter, r *http.Request) {
+		proj := r.URL.Query().Get("proj")
+		ref, _ := strconv.Atoi(r.URL.Query().Get("ref"))
+		n, _ := strconv.Atoi(r.URL.Query().Get("n"))
+		if _, err := st.ResolverPendencia(ctx, nil, refs.Pend{US: refs.US{Projeto: proj, Ref: ref}, Numero: n}, "resolvida externamente"); err != nil {
+			http.Error(w, err.Error(), 500)
+		}
+	})
+	muxCtrl.HandleFunc("/estado", func(w http.ResponseWriter, r *http.Request) {
+		proj := r.URL.Query().Get("proj")
+		ref, _ := strconv.Atoi(r.URL.Query().Get("ref"))
+		n, _ := strconv.Atoi(r.URL.Query().Get("n"))
+		p, err := st.VerPendencia(ctxAna, nil, refs.Pend{US: refs.US{Projeto: proj, Ref: ref}, Numero: n})
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		itens := map[string]int{}
+		for _, it := range p.Itens {
+			if it.RespostaOpcao != nil {
+				itens[it.Codigo] = *it.RespostaOpcao
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"estado": p.Estado, "versao": p.RespostaVersao, "itens": itens})
+	})
+	lCtrl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCtrl := &http.Server{Handler: muxCtrl}
+	go srvCtrl.Serve(lCtrl)
+	t.Cleanup(func() { _ = srvCtrl.Close() })
+	ctrl := "http://" + lCtrl.Addr().String()
+
+	env := []string{"ORQ_PLAYWRIGHT=" + pw, "ORQ_CHROMIUM=" + chrome}
+	r := rodarNode(t, env, "fila_r7.mjs", base, ctrl)
+	for _, p := range r.Problemas {
+		t.Error(p)
+	}
+}

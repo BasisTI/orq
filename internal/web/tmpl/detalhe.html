@@ -28,7 +28,7 @@
 {{else if ne .P.Tipo "validacao"}}<p class="aviso">Pendência antiga, aberta só com o título (sem detalhe). Pergunte ao coordenador o contexto.</p>{{end}}
 
 {{if eq .P.Estado "resolvida"}}
-<h2 class="t-sec">Resolvida</h2>
+<h2 class="t-sec" data-pend-estado="resolvida">Resolvida</h2>
 <p>{{.ResolvidaEm}}{{if .P.Resposta}} · {{.P.Resposta}}{{end}}</p>
 {{else}}
 <h2 class="t-sec">{{if eq .P.Estado "respondida"}}Trocar a resposta{{else}}Sua resposta{{end}}</h2>

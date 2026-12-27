@@ -201,6 +201,10 @@
         }
         if (href) limparTentativa(href);
       });
+      // Menor 1 R7: página individual já Resolvida (sem .resp-linha nem formulário) limpa tentativa da sessão.
+      if (escopo.querySelector && escopo.querySelector('[data-pend-estado="resolvida"]') && /^\/p\/[^/]+\/\d+\/\d+$/.test(location.pathname)) {
+        limparTentativa(location.pathname);
+      }
       escopo.querySelectorAll('form.resposta').forEach(function (f) {
         var acao = f.getAttribute('action') || f.getAttribute('hx-post') || '';
         var href = acao.replace(/\/responder$/, '');
@@ -301,18 +305,20 @@
     function deResposta(el) { return el && el.closest && el.closest('form.resposta[hx-post], form.msg-form[hx-post]'); }
     function emAtuais(f) { return !!(f && f.matches && f.matches('form.resposta[hx-post]') && f.closest && f.closest('#pend-atuais-sec')); }
     // O que a pessoa escolheu ao clicar em Enviar é o que vai ao servidor.
-    // Fora de Atuais, lotes são coletados diretamente do formulário vivo pelo htmx: não desabilitamos
-    // rádios/inputs de lote ali para não omitir item_<cod> do POST (Sério 1 R6).
+    // Fora de Atuais, lotes são coletados pelo htmx na hora da fila: capturamos o snapshot completo
+    // de FormData no submit (sem desabilitar os campos) e o aplicamos no configRequest (Sério 1 R7).
     function fixar(f, ehAtuais) {
       var ehLote = !!f.querySelector('input[name="lote"]');
       if (!ehLote) {
         var o = f.querySelector('input[name="opcao"]:checked'), t = f.querySelector('textarea[name="texto"]');
-        fixos.set(f, { opcao: o ? o.value : null, texto: t ? t.value : '' });
+        fixos.set(f, { lote: false, opcao: o ? o.value : null, texto: t ? t.value : '' });
         if (t) t.readOnly = true;
         f.querySelectorAll('input[name="opcao"]').forEach(function (r) { r.disabled = true; });
       } else if (ehAtuais) {
         f.querySelectorAll('input[type="text"]').forEach(function (inp) { inp.readOnly = true; });
         f.querySelectorAll('input[type="radio"]').forEach(function (r) { r.disabled = true; });
+      } else {
+        fixos.set(f, { lote: true, campos: capturarCampos(f) });
       }
       var b = f.querySelector('button[type="submit"]');
       if (b) b.disabled = true;
@@ -476,10 +482,29 @@
       }
     });
     document.addEventListener('htmx:configRequest', function (e) {
-      var f = e.detail.elt, s = fixos.get(f);
+      var f = e.detail.elt;
+      if (hostAtuais && f === hostAtuais) return;
+      var s = fixos.get(f);
       if (!s) return;
-      if (s.opcao === null) delete e.detail.parameters.opcao; else e.detail.parameters.opcao = s.opcao;
-      e.detail.parameters.texto = s.texto;
+      var params = e.detail.parameters;
+      if (!params) return;
+      if (s.lote) {
+        var ehFD = typeof FormData !== 'undefined' && params instanceof FormData;
+        var compAtual = ehFD ? params.get('comp') : params.comp;
+        if (ehFD) {
+          Array.from(params.keys()).forEach(function (k) { params.delete(k); });
+          Object.keys(s.campos).forEach(function (k) { params.set(k, s.campos[k]); });
+          if (compAtual !== null && compAtual !== undefined) params.set('comp', compAtual);
+        } else {
+          Object.keys(params).forEach(function (k) { delete params[k]; });
+          Object.keys(s.campos).forEach(function (k) { params[k] = s.campos[k]; });
+          if (compAtual !== null && compAtual !== undefined) params.comp = compAtual;
+        }
+        fixos.delete(f);
+        return;
+      }
+      if (s.opcao === null) delete params.opcao; else params.opcao = s.opcao;
+      params.texto = s.texto;
     });
     document.addEventListener('htmx:afterRequest', function (e) {
       if (hostAtuais && e.detail && e.detail.elt === hostAtuais) {

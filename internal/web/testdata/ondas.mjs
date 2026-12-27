@@ -18,7 +18,7 @@ for (const viewport of [{width:1440,height:900},{width:390,height:844}]) {
     if (capturas) await p.screenshot({path:join(capturas,nome+'-'+viewport.width+'.png'),fullPage:true});
   };
   await p.goto(process.argv[2]);
-  await p.locator('a[href="/ondas"]').click();
+  await p.locator('nav.abas a[href="/ondas"]').click();
   await p.getByLabel('Projeto',{exact:true}).fill('projeto');
   await p.keyboard.press('Enter');
   await p.waitForURL(/projeto=projeto/);
