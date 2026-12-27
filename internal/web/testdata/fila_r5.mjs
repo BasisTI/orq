@@ -133,7 +133,7 @@ const segurarPrimeiroPost = async (pagina) => {
   await c.ctx.close();
 }
 
-// ---- F3: conflito de versao em lote P2 (v0 -> v1 por B) durante fila de A (P1 + P2) ->
+// ---- F3a: conflito real na mesma decisao disputada (escopo_a: A v0 vs B v1) em lote P2 durante fila de A (P1 + P2) ->
 // POST de P2 sai, recebe 409, erro visivel em #pend-aviso com link /p/f3/30/2, fila libera e
 // ao abrir P2 a escolha C e comentario de A estao pre-preenchidos para revisao (sem sobrescrever A de B).
 {

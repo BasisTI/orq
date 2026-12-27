@@ -139,7 +139,7 @@
   // serial despachada por um emissor estável fora da seção OOB, garantindo que a troca da seção
   // nunca descarte envios enfileirados nem trave a navegação.
   function envios() {
-    var abertos = new Set(), esperas = [], fixos = new WeakMap();
+    var abertos = new Set(), esperas = [], fixos = new WeakMap(), ouvintesEnvio = [];
     var filaAtuais = [], emVooAtuais = null, hostAtuais = null;
     var AVISO = 'Aguardando o envio das respostas…';
     var FALHA = 'Não foi possível confirmar o envio. Confira se a resposta já aparece como respondida antes de enviar de novo. O texto continua aqui.';
@@ -151,7 +151,16 @@
       try { sessionStorage.setItem(chaveTentativa(href), JSON.stringify({ campos: campos, motivo: motivo })); } catch (_) {}
     }
     function limparTentativa(href) {
+      if (!href) return;
       try { sessionStorage.removeItem(chaveTentativa(href)); } catch (_) {}
+    }
+    function limparAlertaFila(href) {
+      if (!href) return;
+      var cont = document.getElementById('pend-aviso');
+      if (!cont) return;
+      cont.querySelectorAll('[data-erro-fila]').forEach(function (el) {
+        if (el.getAttribute('data-erro-fila') === href) el.remove();
+      });
     }
     function derivarChave(href) {
       var m = /^\/p\/[^/]+\/(\d+)\/(\d+)$/.exec(href || '');
@@ -166,18 +175,33 @@
     function mostrarAlertaFila(item, motivo) {
       var cont = document.getElementById('pend-aviso');
       if (!cont) return;
+      limparAlertaFila(item.pendHref);
       var box = document.createElement('p');
       box.className = 'aviso erro';
       box.setAttribute('data-erro-fila', item.pendHref);
       box.appendChild(document.createTextNode(item.pendChave + ': ' + (motivo || 'não foi possível gravar a resposta') + ' '));
       var a = document.createElement('a');
       a.href = item.pendHref;
+      a.setAttribute('data-nativa', '');
       a.textContent = 'Abrir pendência para revisar';
       box.appendChild(a);
       cont.appendChild(box);
     }
     function restaurarTentativa(raiz) {
-      (raiz || document).querySelectorAll('form.resposta').forEach(function (f) {
+      var escopo = raiz || document;
+      // Limpa tentativa de pendências que o servidor já renderizou como respondidas ou resolvidas.
+      escopo.querySelectorAll('.resp-linha').forEach(function (rl) {
+        var det = rl.closest && rl.closest('details.pend');
+        var href = '';
+        if (det && det.getAttribute('hx-get')) {
+          href = det.getAttribute('hx-get').replace(/\/corpo(\?.*)?$/, '');
+        } else {
+          var lk = escopo.querySelector('a.link-direto[href^="/p/"]');
+          if (lk) href = lk.getAttribute('href') || '';
+        }
+        if (href) limparTentativa(href);
+      });
+      escopo.querySelectorAll('form.resposta').forEach(function (f) {
         var acao = f.getAttribute('action') || f.getAttribute('hx-post') || '';
         var href = acao.replace(/\/responder$/, '');
         if (!href) return;
@@ -190,12 +214,15 @@
         var aplicou = false;
         var ehLote = !!f.querySelector('input[name="lote"]');
         if (ehLote) {
+          var algumPendente = false;
           f.querySelectorAll('fieldset[data-item]').forEach(function (fs) {
             var cod = fs.getAttribute('data-item');
             if (!cod) return;
             var ver = fs.querySelector('input[name="ver_' + cod + '"]');
-            // Nunca sobrescreve item já respondido no servidor (ver > 0).
+            // Nunca sobrescreve item já respondido no servidor (ver > 0 ou radio defaultChecked).
             if (ver && ver.value && ver.value !== '0') return;
+            if ([...fs.querySelectorAll('input[type="radio"]')].some(function (r) { return r.defaultChecked; })) return;
+            algumPendente = true;
             var valOp = dados.campos['item_' + cod];
             if (valOp) {
               var r = fs.querySelector('input[type="radio"][name="item_' + cod + '"][value="' + valOp + '"]');
@@ -204,17 +231,26 @@
             var valTxt = dados.campos['texto_' + cod];
             if (valTxt) {
               var inp = fs.querySelector('input[name="texto_' + cod + '"]');
-              if (inp && !inp.value) { inp.value = valTxt; aplicou = true; }
+              if (inp && inp.defaultValue.trim() === '' && !inp.value) { inp.value = valTxt; aplicou = true; }
             }
           });
+          if (!algumPendente) limparTentativa(href);
         } else {
+          var jaTemOpcao = [...f.querySelectorAll('input[type="radio"][name="opcao"]')].some(function (r) { return r.defaultChecked; });
+          var ta = f.querySelector('textarea[name="texto"]');
+          var jaTemTexto = !!(ta && ta.defaultValue.trim() !== '');
+          // Nunca sobrescreve resposta já renderizada pelo servidor (ex.: Trocar a resposta após 303).
+          if (jaTemOpcao || jaTemTexto) {
+            limparTentativa(href);
+            return;
+          }
           if (dados.campos.opcao) {
             var ro = f.querySelector('input[type="radio"][name="opcao"][value="' + dados.campos.opcao + '"]');
             if (ro && !ro.checked) { ro.checked = true; aplicou = true; }
           }
-          if (dados.campos.texto) {
-            var ta = f.querySelector('textarea[name="texto"]');
-            if (ta && ta.value === ta.defaultValue) { ta.value = dados.campos.texto; aplicou = true; }
+          if (dados.campos.texto && ta && ta.value === '') {
+            ta.value = dados.campos.texto;
+            aplicou = true;
           }
         }
         if (aplicou && !f.querySelector('[data-aviso-tentativa]')) {
@@ -264,14 +300,20 @@
     }
     function deResposta(el) { return el && el.closest && el.closest('form.resposta[hx-post], form.msg-form[hx-post]'); }
     function emAtuais(f) { return !!(f && f.matches && f.matches('form.resposta[hx-post]') && f.closest && f.closest('#pend-atuais-sec')); }
-    // O que a pessoa escolheu ao clicar em Enviar é o que vai ao servidor, mesmo que o pedido saia
-    // da fila depois: guardamos a opção e o texto no envio e travamos os campos até a resposta.
-    function fixar(f) {
-      var o = f.querySelector('input[name="opcao"]:checked'), t = f.querySelector('textarea[name="texto"]');
-      fixos.set(f, { opcao: o ? o.value : null, texto: t ? t.value : '' });
-      if (t) t.readOnly = true;
-      f.querySelectorAll('input[type="text"]').forEach(function (inp) { inp.readOnly = true; });
-      f.querySelectorAll('input[type="radio"]').forEach(function (r) { r.disabled = true; });
+    // O que a pessoa escolheu ao clicar em Enviar é o que vai ao servidor.
+    // Fora de Atuais, lotes são coletados diretamente do formulário vivo pelo htmx: não desabilitamos
+    // rádios/inputs de lote ali para não omitir item_<cod> do POST (Sério 1 R6).
+    function fixar(f, ehAtuais) {
+      var ehLote = !!f.querySelector('input[name="lote"]');
+      if (!ehLote) {
+        var o = f.querySelector('input[name="opcao"]:checked'), t = f.querySelector('textarea[name="texto"]');
+        fixos.set(f, { opcao: o ? o.value : null, texto: t ? t.value : '' });
+        if (t) t.readOnly = true;
+        f.querySelectorAll('input[name="opcao"]').forEach(function (r) { r.disabled = true; });
+      } else if (ehAtuais) {
+        f.querySelectorAll('input[type="text"]').forEach(function (inp) { inp.readOnly = true; });
+        f.querySelectorAll('input[type="radio"]').forEach(function (r) { r.disabled = true; });
+      }
       var b = f.querySelector('button[type="submit"]');
       if (b) b.disabled = true;
       f.setAttribute('aria-busy', 'true');
@@ -319,7 +361,12 @@
       soltar(item.form);
       if (ok) {
         limparTentativa(item.pendHref);
+        limparAlertaFila(item.pendHref);
       } else if (erroRede) {
+        // Sério 2 R6: sempre salva tentativa e exibe alerta persistente em #pend-aviso,
+        // mesmo quando o formulário ainda está conectado no instante da falha.
+        salvarTentativa(item.pendHref, item.campos, 'falha de conexão ou tempo esgotado');
+        mostrarAlertaFila(item, FALHA);
         if (item.form && item.form.isConnected) {
           var erro = item.form.querySelector('.erro');
           if (erro) {
@@ -327,12 +374,11 @@
             p.textContent = FALHA;
             erro.replaceChildren(p);
           }
-        } else {
-          salvarTentativa(item.pendHref, item.campos, 'falha de conexão ou tempo esgotado');
-          mostrarAlertaFila(item, FALHA);
         }
       } else if (status >= 400) {
         var msg = textoDeRespostaHTML(respHTML) || ('Erro HTTP ' + status);
+        salvarTentativa(item.pendHref, item.campos, msg);
+        mostrarAlertaFila(item, msg);
         if (item.form && item.form.isConnected) {
           var erroEl = item.form.querySelector('.erro');
           if (erroEl) {
@@ -340,9 +386,6 @@
             pErr.textContent = msg;
             erroEl.replaceChildren(pErr);
           }
-        } else {
-          salvarTentativa(item.pendHref, item.campos, msg);
-          mostrarAlertaFila(item, msg);
         }
       }
       if (filaAtuais.length > 0) setTimeout(processarFilaAtuais, 0);
@@ -382,8 +425,16 @@
     }
     // Em captura, antes do htmx: o segundo envio do mesmo formulário (toque repetido) é ignorado.
     // Em Atuais (#pend-atuais-sec), intercepta o submit e enfileira o snapshot imutável no emissor estável.
+    // Fora de Atuais (página individual nativa com 303, Histórico e US), limpa eventual tentativa antiga
+    // em sessionStorage assim que a pessoa submete a revisão explícita (Sério 3 R6).
     document.addEventListener('submit', function (e) {
-      var f = deResposta(e.target);
+      var alvo = e.target;
+      if (alvo && alvo.matches && alvo.matches('form.resposta') && !emAtuais(alvo)) {
+        var hrefFora = (alvo.getAttribute('action') || alvo.getAttribute('hx-post') || '').replace(/\/responder$/, '');
+        limparTentativa(hrefFora);
+        limparAlertaFila(hrefFora);
+      }
+      var f = deResposta(alvo);
       if (!f) return;
       if (emAtuais(f)) {
         e.preventDefault();
@@ -395,11 +446,13 @@
         }
         var acao = f.getAttribute('hx-post') || f.getAttribute('action') || '';
         if (!acao) return;
+        // Menor 1 R6: invalida /vivo e consultas em voo também no caminho interceptado da fila.
+        ouvintesEnvio.forEach(function (fn) { fn(f); });
         var erro = f.querySelector('.erro');
         if (erro) erro.replaceChildren();
         var campos = capturarCampos(f);
         var pendHref = acao.replace(/\/responder$/, '');
-        fixar(f);
+        fixar(f, true);
         filaAtuais.push({
           form: f,
           action: acao,
@@ -415,7 +468,7 @@
       abertos.add(f);
       var erro = f.querySelector('.erro');
       if (erro) erro.replaceChildren();
-      fixar(f);
+      fixar(f, false);
     }, true);
     document.addEventListener('htmx:beforeSwap', function (e) {
       if (hostAtuais && e.detail && e.detail.elt === hostAtuais && e.detail.xhr && e.detail.xhr.status >= 400) {
@@ -467,7 +520,7 @@
       e.preventDefault();
       e.returnValue = '';
     });
-    return { pendentes, espera };
+    return { pendentes, espera, aoEnviar: function (fn) { ouvintesEnvio.push(fn); } };
   }
   // Item de pendência em edição: tem formulário e está aberto, ou tem texto digitado. A opção
   // marcada (rádio) conta só com o item aberto: fechado, refazer a escolha custa um clique e
@@ -1181,21 +1234,25 @@
       fragmento(d, filtro, filtro && form ? [...new FormData(form)] : []);
     });
     document.addEventListener('htmx:afterRequest', e => {
-      if (e.detail?.elt?.matches?.('form.resposta') && e.detail.successful && location.href !== atual) {
+      if ((e.detail?.elt?.matches?.('form.resposta') || e.detail?.elt?.id === 'pend-fila-host') && e.detail.successful && location.href !== atual) {
         atual = location.href;
         history.replaceState({ ...(history.state || {}), htmx: true, orqIdx: posHist }, '', atual);
       }
     });
-    document.addEventListener('submit', e => {
-      if (!e.target.matches(campos)) return;
+    function invalidarAoEnviar(form) {
       geracao++;
-      const corpo = ativas.get(e.target.closest('.pend'));
+      const corpo = form && form.closest ? ativas.get(form.closest('.pend')) : null;
       if (corpo) cancelar(corpo);
       const c = ativas.get(principal);
       if (c) {
         cancelar(c);
         fila.espera('vista', () => c.repetir());
       }
+    }
+    if (fila && typeof fila.aoEnviar === 'function') fila.aoEnviar(invalidarAoEnviar);
+    document.addEventListener('submit', e => {
+      if (!e.target.matches(campos)) return;
+      invalidarAoEnviar(e.target);
     }, true);
   }
   function filtroOndaDigitos() {
