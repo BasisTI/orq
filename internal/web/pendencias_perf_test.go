@@ -345,8 +345,8 @@ func TestPendenciasDesempenhoRegressao(t *testing.T) {
 			if code != http.StatusOK {
 				t.Fatalf("status = %d", code)
 			}
-			if !strings.Contains(body, `id="grupo-n-esp">0<`) || !strings.Contains(body, `id="grupo-n-resp">0<`) {
-				t.Fatalf("esperava 0/0 pendências na lista vazia")
+			if !strings.Contains(body, `id="grupo-n-esp">0<`) || strings.Contains(body, `id="grupo-n-resp"`) {
+				t.Fatalf("esperava 0 pendências e sem grupo respondidas na lista vazia")
 			}
 			if d > time.Second {
 				t.Errorf("abertura %d excedeu 1s: %v", i+1, d)
@@ -391,7 +391,7 @@ func TestPendenciasDesempenhoRegressao(t *testing.T) {
 			if code != http.StatusOK {
 				t.Fatalf("status = %d", code)
 			}
-			if !strings.Contains(body, `id="grupo-n-esp">16<`) || !strings.Contains(body, `id="grupo-n-resp">6<`) {
+			if !strings.Contains(body, `id="grupo-n-esp">16<`) || strings.Contains(body, `id="grupo-n-resp"`) {
 				t.Fatalf("contagens inesperadas na lista preenchida (gerente)")
 			}
 			if d > time.Second {
@@ -543,8 +543,8 @@ func TestPendenciasDesempenhoRegressao(t *testing.T) {
 			r.Header.Set("HX-Current-URL", hxAtual+"/pendencias")
 			return r
 		})
-		if codeR != http.StatusOK || !strings.Contains(bodyR, `hx-swap-oob="afterbegin:#lista-resp"`) || !strings.Contains(bodyR, "Onda encerrada 01") {
-			t.Fatalf("POST responder em onda encerrada falhou: code=%d", codeR)
+		if codeR != http.StatusOK || !strings.Contains(bodyR, `id="grupo-n-esp" hx-swap-oob="true">15<`) || strings.Contains(bodyR, `id="lista-resp"`) {
+			t.Fatalf("POST responder em onda encerrada falhou: code=%d body=%s", codeR, bodyR)
 		}
 		t.Logf("[post_responder_pendencias] DEPOIS: queries=%d tempo=%s", qR, formatarTemposMS([]time.Duration{dR}))
 	})

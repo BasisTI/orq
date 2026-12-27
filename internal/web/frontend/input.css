@@ -222,6 +222,7 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
 .abas { background: var(--color-base-100); border-bottom: 1px solid var(--linha); position: sticky; top: 0; z-index: 20; }
 .abas-in { max-width: 1360px; margin: 0 auto; padding: 0 8px; display: flex; overflow-x: auto; list-style: none; scrollbar-width: thin; }
 .abas-in li { flex: none; }
+.abas-in li.abas-fim { display: flex; align-items: stretch; }
 .abas-in a { display: flex; align-items: center; gap: .45rem; min-height: 3rem; padding: 0 .85rem; color: var(--color-base-content); text-decoration: none; white-space: nowrap; font-weight: 700; }
 .abas-in a:hover { background: var(--color-base-200); }
 .abas-in a[aria-current="page"] { color: var(--navy); box-shadow: inset 0 -3px 0 var(--laranja); }
@@ -548,6 +549,10 @@ details[open] > summary .chev { rotate: 90deg; }
 .filtros .filtro:last-of-type { grid-column: 1 / -1; }
 .filtros .btn { grid-column: 1 / -1; }
 @media (min-width: 760px) { .filtros { grid-template-columns: 11rem 11rem minmax(0, 1fr) auto; } .filtros .filtro:last-of-type, .filtros .btn { grid-column: auto; } }
+.filtros.filtros-hist .filtro:last-of-type { grid-column: auto; }
+@media (min-width: 760px) { .filtros.filtros-hist { grid-template-columns: 12rem 12rem auto; } }
+.filtro-onda { -moz-appearance: textfield; appearance: textfield; }
+.filtro-onda::-webkit-inner-spin-button, .filtro-onda::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 .filtro { display: grid; gap: .25rem; }
 /* O filtro por usuário, só do Gerente: o quarto select das pendências e a fileira de endereços da aba Todos. */
 .filtros-dono .filtro:first-of-type { grid-column: 1 / -1; }
@@ -736,13 +741,13 @@ details[open] > summary .chev { rotate: 90deg; }
 .spec-abas a { display: flex; align-items: center; min-height: 2.5rem; padding: 0 .85rem; white-space: nowrap; color: var(--color-base-content); text-decoration: none; font-weight: 700; border-radius: var(--radius-field) var(--radius-field) 0 0; }
 .spec-abas a:hover { background: var(--color-base-200); }
 .spec-abas a[aria-current="page"] { color: var(--navy); box-shadow: inset 0 -3px 0 var(--laranja); }
-.onda-abas { margin: 1rem 0 .25rem; }
-.onda-abas ul { display: flex; flex-wrap: nowrap; gap: .25rem; list-style: none; border-bottom: 1px solid var(--linha); }
-.onda-abas li { flex: none; }
-.onda-abas a { display: flex; align-items: center; min-height: 2.5rem; padding: 0 .9rem; white-space: nowrap; color: var(--color-base-content); text-decoration: none; font-weight: 700; border-radius: var(--radius-field) var(--radius-field) 0 0; }
-.onda-abas a:hover { background: var(--color-base-200); }
-.onda-abas a:focus-visible { outline-offset: -2px; }
-.onda-abas a[aria-current="page"] { color: var(--navy); box-shadow: inset 0 -3px 0 var(--laranja); }
+.onda-abas, .pend-abas { margin: 1rem 0 .25rem; }
+.onda-abas ul, .pend-abas ul { display: flex; flex-wrap: nowrap; gap: .25rem; list-style: none; border-bottom: 1px solid var(--linha); }
+.onda-abas li, .pend-abas li { flex: none; }
+.onda-abas a, .pend-abas a { display: flex; align-items: center; min-height: 2.5rem; padding: 0 .9rem; white-space: nowrap; color: var(--color-base-content); text-decoration: none; font-weight: 700; border-radius: var(--radius-field) var(--radius-field) 0 0; }
+.onda-abas a:hover, .pend-abas a:hover { background: var(--color-base-200); }
+.onda-abas a:focus-visible, .pend-abas a:focus-visible { outline-offset: -2px; }
+.onda-abas a[aria-current="page"], .pend-abas a[aria-current="page"] { color: var(--navy); box-shadow: inset 0 -3px 0 var(--laranja); }
 .onda-secao > .t-grupo:first-child { margin-top: .75rem; }
 .diario-erro { margin-top: .75rem; }
 .diario-erro-acoes { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; }
@@ -789,7 +794,7 @@ details[open] > summary .chev { rotate: 90deg; }
 /* Alvo de toque de 44 px ou mais (DESIGN.md) no celular e em qualquer tela de toque: botões e campos
    pequenos, abas da spec e os links que valem por uma ação. Fica no fim para valer sobre as regras de cima. */
 @media (max-width: 759px), (pointer: coarse) {
-  .btn-sm, .input-sm, .pend-onda, .spec-abas a, .onda-abas a, .spec-mr, .voltar a, .situacao-lista a, .onda-meta a, .mr-link, .pend-id, .d-bruto > summary, .d-link { min-height: 2.75rem; }
+  .btn-sm, .input-sm, .pend-onda, .spec-abas a, .onda-abas a, .pend-abas a, .spec-mr, .voltar a, .situacao-lista a, .onda-meta a, .mr-link, .pend-id, .d-bruto > summary, .d-link { min-height: 2.75rem; }
 }
 
 /* A faixa ocupa uma linha própria no fluxo. Mesmo vazio, o status

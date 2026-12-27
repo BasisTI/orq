@@ -387,7 +387,21 @@ func TestResponderResolvidaEInexistente(t *testing.T) {
 
 func TestHistorico(t *testing.T) {
 	f := nova(t, true)
-	// Histórico paginado: 25 resolvidas → 2 páginas.
+	// GET /historico redireciona permanentemente (308) para /pendencias?aba=historico preservando pagina e projeto válidos.
+	for de, para := range map[string]string{
+		"/historico":                           "/pendencias?aba=historico",
+		"/historico?pagina=2":                  "/pendencias?aba=historico&pagina=2",
+		"/historico?pagina=1&projeto=orq":      "/pendencias?aba=historico&projeto=orq",
+		"/historico?pagina=3&projeto=orq&x=99": "/pendencias?aba=historico&pagina=3&projeto=orq",
+		"/historico?pagina=abc&projeto=../bad": "/pendencias?aba=historico",
+	} {
+		w := f.faz(req{metodo: "GET", caminho: de})
+		if w.Code != http.StatusPermanentRedirect || w.Header().Get("Location") != para {
+			t.Errorf("GET %s = %d loc=%q, quer 308 %q", de, w.Code, w.Header().Get("Location"), para)
+		}
+	}
+
+	// Histórico paginado na aba /pendencias?aba=historico: 1 aberta do setup + 25 resolvidas = 26 -> 2 páginas (20 e 6).
 	ctx := context.Background()
 	for i := 0; i < 25; i++ {
 		res, err := f.st.RegistrarPendencia(ctx, central.NovaPendencia{US: refs.US{Projeto: "orq", Ref: 15}, Tipo: "duvida", Titulo: "dúvida " + strings.Repeat("x", i%3), Autor: "w", Detalhe: "d", Slug: "s" + strings.Repeat("a", i), Hash: "h"})
@@ -398,13 +412,14 @@ func TestHistorico(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	p1 := corpo(f.faz(req{metodo: "GET", caminho: "/historico"}))
-	p2 := corpo(f.faz(req{metodo: "GET", caminho: "/historico?pagina=2"}))
-	if strings.Count(p1, `hist-item`) != 20 || strings.Count(p2, `hist-item`) != 5 || !strings.Contains(p1, "página 1 de 2") || !strings.Contains(p1, "pagina=2") || !strings.Contains(p2, "pagina=1") {
-		t.Fatalf("páginas: %d / %d\n%s", strings.Count(p1, "hist-item"), strings.Count(p2, "hist-item"), p1)
+	p1 := corpo(f.faz(req{metodo: "GET", caminho: "/pendencias?aba=historico"}))
+	p2 := corpo(f.faz(req{metodo: "GET", caminho: "/pendencias?aba=historico&pagina=2"}))
+	if strings.Count(p1, `class="pend"`) != 20 || strings.Count(p2, `class="pend"`) != 6 || !strings.Contains(p1, "página 1 de 2") || !strings.Contains(p1, "pagina=2") || !strings.Contains(p2, `href="/pendencias?aba=historico"`) {
+		t.Fatalf("páginas: %d / %d\n%s", strings.Count(p1, `class="pend"`), strings.Count(p2, `class="pend"`), p1)
 	}
-	if h := corpo(f.faz(req{metodo: "GET", caminho: "/historico?pagina=99"})); !strings.Contains(h, "página 2 de 2") {
-		t.Errorf("página fora do intervalo: %s", h)
+	wOut := f.faz(req{metodo: "GET", caminho: "/pendencias?aba=historico&pagina=99"})
+	if wOut.Code != http.StatusSeeOther || wOut.Header().Get("Location") != "/pendencias?aba=historico&pagina=2" {
+		t.Errorf("página fora do intervalo: %d loc=%q", wOut.Code, wOut.Header().Get("Location"))
 	}
 }
 

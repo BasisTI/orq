@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/refs"
@@ -86,24 +87,41 @@ func (s *Servidor) completarOndas(ctx context.Context, ondas map[int64]infoOnda,
 	}
 }
 
-// pendencias atende /pendencias: a aba Pendências, com o filtro em cascata na URL. Com HX-Request
-// devolve só o #pend-conteudo; com HX-History-Restore-Request, a página inteira.
+func filtroCentralDe(f FiltroPend, gerente bool) central.FiltroPendenciasWeb {
+	return central.FiltroPendenciasWeb{
+		Aba:     f.Aba,
+		Gerente: gerente,
+		Usuario: f.Usuario,
+		Projeto: f.Projeto,
+		Coord:   f.Coord,
+		Onda:    f.Onda,
+		Pagina:  f.Pagina,
+		Limite:  itensPorPagina,
+	}
+}
+
+// pendencias atende /pendencias: as abas Atuais e Histórico, com filtros e paginação de 20 em 20
+// na URL. Com HX-Request devolve só o #pend-conteudo; com HX-History-Restore-Request, a página inteira.
 func (s *Servidor) pendencias(w http.ResponseWriter, r *http.Request) {
-	pw, err := s.fonte().PendenciasWeb(r.Context())
+	gerente := ehGerente(r)
+	eu := idDe(r)
+	f, normQuery := parseFiltroPend(r.URL.Query(), eu)
+	pag, err := s.fonte().PaginaPendenciasWeb(r.Context(), filtroCentralDe(f, gerente))
 	if err != nil {
 		s.falha(w, r, err, "/")
 		return
 	}
-	v := vistaPendenciasDe(pw, s.agora(), filtroDe(r.URL.Query(), idDe(r)), ehGerente(r))
+	v := vistaPaginaPendencias(pag, s.agora(), eu, gerente, normQuery)
 	w.Header().Add("Vary", "HX-Request, HX-History-Restore-Request")
 	if !ehFragmento(r) {
-		// Valor impossível na URL (onda encerrada, link velho, endereço à mão): a lista abre sem ele.
+		// Valor impossível ou redundante na URL (onda encerrada, página fora de faixa, link velho):
+		// redireciona para a URL canônica.
 		if v.Normalizado {
 			http.Redirect(w, r, v.URL(), http.StatusSeeOther)
 			return
 		}
 		s.pagina(w, http.StatusOK, "pendencias", pendenciasPagina{
-			base:       base{Recorte: recorteWeb(r), Titulo: "Pendências", Usuario: usuarioDe(r), Cheia: true, Maquinas: topoMaquinas(pw.Maquinas, ehGerente(r))},
+			base:       base{Recorte: recorteWeb(r), Titulo: "Pendências", Usuario: usuarioDe(r), Cheia: true, Maquinas: topoMaquinas(pag.ResumoAbas.Maquinas, gerente)},
 			Pendencias: v,
 			Abas:       v.Abas,
 		})
@@ -119,21 +137,33 @@ func (s *Servidor) pendencias(w http.ResponseWriter, r *http.Request) {
 	s.pagina(w, http.StatusOK, "pend-conteudo", v)
 }
 
-// vivoPendencias é o /vivo da aba Pendências (spec §6): só as contagens das abas, a idade dos
-// dados e, se a lista é a que a página tem, os contadores dos grupos. Se a lista mudou (pendência
-// nova, resolvida, onda nova), nada é inserido nem movido: a resposta traz o aviso.
-func (s *Servidor) vivoPendencias(w http.ResponseWriter, pw central.PendenciasWeb, q url.Values, aba AbaAtual, gerente bool, eu string) {
-	v := vistaPendenciasDe(pw, s.agora(), filtroDe(aba.Query, eu), gerente)
+// vivoPendencias é o /vivo da aba Pendências (spec §6): só as contagens das abas com badge, a idade
+// dos dados e, se a lista da aba/página ativa é a que a página tem, o contador do grupo. Se a lista
+// mudou, nada é inserido nem movido: a resposta traz o aviso.
+func (s *Servidor) vivoPendencias(w http.ResponseWriter, r *http.Request, q url.Values, aba AbaAtual) {
+	gerente := ehGerente(r)
+	eu := idDe(r)
+	f, _ := parseFiltroPend(aba.Query, eu)
+	pag, err := s.fonte().PaginaPendenciasWeb(r.Context(), filtroCentralDe(f, gerente))
+	if err != nil {
+		// hx-swap="none": o erro não troca nada na página; o próximo ciclo tenta de novo.
+		if s.Log != nil {
+			s.Log("web: vivo: %v", err)
+		}
+		http.Error(w, "indisponível", http.StatusServiceUnavailable)
+		return
+	}
+	v := vistaPaginaPendencias(pag, s.agora(), eu, gerente, false)
 	abas := conjunto(q.Get("a"))
 	var as []Aba
 	for _, a := range v.Abas {
-		if abas[a.ID] {
+		if a.ID != "" && abas[a.ID] {
 			a.Oob = true
 			as = append(as, a)
 		}
 	}
 	v.Abas, v.FontesOob = as, true
-	v.TopoOob = topoMaquinas(pw.Maquinas, gerente)
+	v.TopoOob = topoMaquinas(pag.ResumoAbas.Maquinas, gerente)
 	v.TopoOob.Oob = true
 	v.Igual = q.Get("v") == v.Hash && q.Get("comp") == v.Composicao()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -220,21 +250,26 @@ func (s *Servidor) corpo(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, refs.RotaPendencia(ref.US.Projeto, ref.US.Ref, ref.Numero), http.StatusSeeOther)
 		return
 	}
-	p, err := s.fonte().VerPendencia(r.Context(), nil, ref)
+	det, err := s.fonte().DetalhePendenciaWeb(r.Context(), ref)
 	if err != nil {
 		s.falha(w, r, err, "/")
 		return
 	}
+	p := det.Pendencia
 	d := s.dadosCorpo(p, ref, r.URL.Query().Get("trocar") == "1")
 	ondas := map[int64]infoOnda{}
-	var tons map[string]int
-	if pw, err := s.fonte().PendenciasWeb(r.Context()); err == nil {
-		ondas, tons = infosOndasDePendenciasWeb(pw), tonsDeProjetos(pw.Projetos)
+	if det.Onda != nil {
+		ondas[det.Onda.ID] = infoOndaDe(central.Onda{
+			ID:      det.Onda.ID,
+			Titulo:  det.Onda.Titulo,
+			Dono:    det.Onda.Dono,
+			Maquina: det.Onda.Maquina,
+		})
 	}
-	s.completarOndas(r.Context(), ondas, p)
+	tons := map[string]int{ref.US.Projeto: det.ProjetoTom % 4}
 	d.Contexto = contextoPendDe(p, ondas, tons)
 	d.Contexto.semDonoProprio(idDe(r))
-	d.Spec, d.TemSpec = s.specDaValidacao(r, ref, p)
+	d.Spec, d.TemSpec = s.specDaValidacaoDe(r, ref, p, det.Spec, det.ErroSpec)
 	if d.TemSpec {
 		d.Spec.ID = "spec-" + ref.US.Projeto + "-" + strconv.Itoa(ref.US.Ref) + "-" + strconv.Itoa(ref.Numero)
 	}
@@ -247,24 +282,23 @@ func (s *Servidor) corpo(w http.ResponseWriter, r *http.Request) {
 type respostaDados struct {
 	Item PendItem
 	// Principal: o item é a resposta principal (o outerHTML do closest .pend o troca no lugar);
-	// senão a resposta principal é vazia, o item sai de cima e entra no grupo de baixo (Mover).
+	// falso na aba Atuais, onde a resposta principal vazia remove o item respondido da lista.
 	Principal bool
-	Mover     bool
-	// Comp é a composição que a página passa a ter (a que ela mandou, com o item no outro grupo) e
-	// NEsp/NResp as contagens dos grupos dela: o que a página mostra, não o que o banco tem.
-	Comp        string
-	NEsp, NResp int
-	Pend        *Pendencias
-	AbaPend     *Aba
-	Situacao    *SituacaoVista
-	Onda        *OndaVista
-	US          *USVista
-	Aviso       string
+	// RemoverAtuais atualiza o contador #grupo-n-esp e #vazio-esp na aba Atuais.
+	RemoverAtuais bool
+	// Comp é a composição que a página passa a ter após o POST.
+	Comp     string
+	NEsp     int
+	VazioEsp bool
+	AbaPend  *Aba
+	Situacao *SituacaoVista
+	Onda     *OndaVista
+	US       *USVista
+	Aviso    string
 }
 
 // respostaFragmento responde o POST com HX-Request: o item respondido e as contagens, escolhidas
-// pela aba em que a pessoa está (HX-Current-URL). Trocar uma resposta que já existia não muda as
-// contagens: ela já tinha saído de "esperam você".
+// pela aba em que a pessoa está (HX-Current-URL).
 func (s *Servidor) respostaFragmento(w http.ResponseWriter, r *http.Request, p central.Pendencia) {
 	agora := s.agora()
 	trocou := p.RespostaVersao > 1
@@ -276,44 +310,54 @@ func (s *Servidor) respostaFragmento(w http.ResponseWriter, r *http.Request, p c
 	}
 	aba := abaDe(r.Header.Get("HX-Current-URL"))
 	if aba.Tipo == abaDePend {
-		pw, err := s.fonte().PendenciasWeb(r.Context())
+		gerente := ehGerente(r)
+		eu := idDe(r)
+		f, _ := parseFiltroPend(aba.Query, eu)
+		pag, err := s.fonte().PaginaPendenciasWeb(r.Context(), filtroCentralDe(f, gerente))
 		if err != nil {
 			ondas := map[int64]infoOnda{}
 			s.completarOndas(r.Context(), ondas, p)
 			d.Item.Contexto = contextoPendDe(p, ondas, nil)
-			d.Item.Contexto.semDonoProprio(idDe(r))
-		} else {
-			ondas := infosOndasDePendenciasWeb(pw)
-			s.completarOndas(r.Context(), ondas, p)
-			d.Item.Contexto = contextoPendDe(p, ondas, tonsDeProjetos(pw.Projetos))
-			v := vistaPendenciasDe(pw, agora, filtroDe(aba.Query, idDe(r)), ehGerente(r))
-			// O item respondido segue a regra da lista em que ele entra: com dono só se ela tem o de outra pessoa.
-			soDonosDeOutros(idDe(r), v.Esperam, v.Respondidas, []PendItem{d.Item})
-			d.AbaPend = abaPendencias(v.Abas)
-			// Quem decide se o item muda de grupo é a página que fez o pedido (a composição que ela
-			// mandou), não o banco: a versão da resposta não diz em que grupo o item está na tela.
-			e, rs, ok := lerComp(r.PostForm.Get("comp"))
-			if !ok && !trocou {
-				// Sem composição (cliente sem o campo): o primeiro envio move o item, a troca não.
-				rs = nil
-				for _, it := range v.Respondidas {
-					if it.Anchor != d.Item.Anchor {
-						rs = append(rs, it.Anchor)
-					}
-				}
-				e = []string{d.Item.Anchor}
-				for _, it := range v.Esperam {
-					e = append(e, it.Anchor)
-				}
-				ok = true
+			d.Item.Contexto.semDonoProprio(eu)
+			if !f.EhHistorico() {
+				d.Principal = false
 			}
-			if ok && contemStr(e, d.Item.Anchor) {
-				e = tirarStr(e, d.Item.Anchor)
-				rs = append(rs, d.Item.Anchor)
-				d.Principal, d.Mover = false, true
-				d.Comp, d.NEsp, d.NResp = montarComp(e, rs), len(e), len(rs)
-			} else if ok {
-				d.Comp = montarComp(e, rs)
+		} else {
+			ondas := infosOndasDeSlice(pag.OndasContexto)
+			s.completarOndas(r.Context(), ondas, p)
+			d.Item.Contexto = contextoPendDe(p, ondas, tonsDeProjetos(pag.ProjetosTom))
+			v := vistaPaginaPendencias(pag, agora, eu, gerente, false)
+			soDonosDeOutros(eu, v.Itens, []PendItem{d.Item})
+			d.AbaPend = abaPendencias(v.Abas)
+
+			cAba, cPag, itens, ok := lerComp(r.PostForm.Get("comp"))
+			if v.EhHistorico() {
+				// Na aba Histórico, o item permanece no lugar atualizado para "respondida".
+				d.Principal = true
+				if ok && cAba == central.AbaPendenciasHistorico {
+					itens = atualizarEstadoComp(itens, d.Item.Anchor, d.Item.Estado)
+					d.Comp = montarComp(cAba, cPag, itens)
+				} else {
+					d.Comp = v.Composicao()
+				}
+			} else {
+				// Na aba Atuais, o item respondido sai da lista (#lista-esp).
+				d.Principal = false
+				d.RemoverAtuais = true
+				if ok && cAba == central.AbaPendenciasAtuais {
+					itens = removerAnchorComp(itens, d.Item.Anchor)
+					d.Comp = montarComp(cAba, cPag, itens)
+					d.VazioEsp = len(itens) == 0
+					if v.Paginas == 1 {
+						d.NEsp = len(itens)
+					} else {
+						d.NEsp = v.Total
+					}
+				} else {
+					d.Comp = v.Composicao()
+					d.VazioEsp = len(v.Itens) == 0
+					d.NEsp = v.Total
+				}
 			}
 		}
 	} else {
@@ -359,20 +403,25 @@ func abaPendencias(abas []Aba) *Aba {
 	return nil
 }
 
-func contemStr(l []string, x string) bool {
-	for _, y := range l {
-		if y == x {
-			return true
+func removerAnchorComp(itens []string, anchor string) []string {
+	prefixo := anchor + ":"
+	out := make([]string, 0, len(itens))
+	for _, x := range itens {
+		if !strings.HasPrefix(x, prefixo) {
+			out = append(out, x)
 		}
 	}
-	return false
+	return out
 }
 
-func tirarStr(l []string, x string) []string {
-	var out []string
-	for _, y := range l {
-		if y != x {
-			out = append(out, y)
+func atualizarEstadoComp(itens []string, anchor, estado string) []string {
+	prefixo := anchor + ":"
+	out := make([]string, len(itens))
+	for i, x := range itens {
+		if strings.HasPrefix(x, prefixo) {
+			out[i] = prefixo + estado
+		} else {
+			out[i] = x
 		}
 	}
 	return out

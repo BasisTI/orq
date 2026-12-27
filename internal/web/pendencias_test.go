@@ -95,18 +95,19 @@ func TestPendenciasPaginaEFragmento(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("status %d", w.Code)
 	}
-	contem(t, html, "<!doctype html>", `id="pend-conteudo"`, `id="lista-esp"`, `id="lista-resp"`, `id="vazio-esp"`, `id="vazio-resp"`, `id="grupo-n-esp">5<`, `id="grupo-n-resp">1<`,
+	contem(t, html, "<!doctype html>", `id="pend-conteudo"`, `id="lista-esp"`, `id="vazio-esp"`, `id="grupo-n-esp">5<`,
+		`class="pend-abas"`, `href="/pendencias" aria-current="page">Atuais</a>`, `href="/pendencias?aba=historico">Histórico</a>`,
 		`id="vivo"`, `id="aviso-lista"`, `id="pend-aviso"`, `id="aviso"`, `hx-trigger="toggle once"`, `hx-get="/p/catalogo/405/1/corpo"`, "Idade dos dados")
-	naoContem(t, html, "http-equiv", "<textarea", `name="texto"`, "<blockquote") // o corpo não vai na página: só o espaço do carregamento
+	naoContem(t, html, `id="lista-resp"`, `id="vazio-resp"`, `id="grupo-n-resp"`, "http-equiv", "<textarea", `name="texto"`, "<blockquote") // o corpo não vai na página: só o espaço do carregamento
 	semDetailsAberto(t, "/pendencias", html)
 	if temInline(html) {
 		t.Error("/pendencias tem script ou estilo inline")
 	}
 
-	// Com HX-Request, só o fragmento.
+	// Com HX-Request, só o fragmento (sem a barra superior nav.abas).
 	w = c.f.hx("GET", "/pendencias?projeto=catalogo", "/pendencias", "")
 	frag := corpo(w)
-	if w.Code != 200 || !strings.HasPrefix(frag, `<section id="pend-conteudo"`) || strings.Contains(frag, "<html") || strings.Contains(frag, "<body") || strings.Contains(frag, "<nav") {
+	if w.Code != 200 || !strings.HasPrefix(frag, `<section id="pend-conteudo"`) || strings.Contains(frag, "<html") || strings.Contains(frag, "<body") || strings.Contains(frag, `class="abas"`) {
 		t.Fatalf("fragmento: %d\n%s", w.Code, frag[:min(len(frag), 300)])
 	}
 	if got := w.Header().Get("HX-Push-Url"); got != "/pendencias?projeto=catalogo" {
@@ -168,8 +169,8 @@ func TestPendenciasFiltroNormalizaCombinacaoImpossivel(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("combinação válida = %d", w.Code)
 	}
-	contem(t, h, `<option value="nuvem" selected>`, `<option value="cais" selected>`, `<option value="5" selected>`, `id="grupo-n-esp">2<`, `id="grupo-n-resp">0<`, "pend-nuvem-78-1", "pend-nuvem-78-2")
-	naoContem(t, h, "pend-catalogo-405-1", "pend-faturamento-513-1")
+	contem(t, h, `<option value="nuvem" selected>`, `<option value="cais" selected>`, `<option value="5" selected>`, `id="grupo-n-esp">2<`, "pend-nuvem-78-1", "pend-nuvem-78-2")
+	naoContem(t, h, `id="grupo-n-resp"`, "pend-catalogo-405-1", "pend-faturamento-513-1")
 	// A onda sem pendência continua escolhível e dá a lista vazia com a frase.
 	_, h = c.get("/pendencias?projeto=agenda&coord=bussola&onda=4")
 	contem(t, h, `<option value="4" selected>`, `id="grupo-n-esp">0<`, `<p id="vazio-esp" class="vazio-linha vazio-caixa">Nenhuma pendência esperando para este filtro.</p>`)
@@ -373,7 +374,6 @@ func TestPostComHXRequestNaAbaPendencias(t *testing.T) {
 	// A resposta principal é vazia (o outerHTML remove o item de cima): tudo é oob.
 	principal := html
 	for _, re := range []string{
-		`(?s)<div hx-swap-oob="afterbegin:#lista-resp">.*?</details></div>`,
 		`<span [^>]*hx-swap-oob="true">[^<]*</span>`,
 		`<p id="vazio-[a-z]+"[^>]*hx-swap-oob="true">[^<]*</p>`,
 		`<div id="[a-z]+"[^>]*hx-swap-oob="true"[^>]*>[^<]*</div>`,
@@ -384,19 +384,14 @@ func TestPostComHXRequestNaAbaPendencias(t *testing.T) {
 	if strings.TrimSpace(principal) != "" {
 		t.Errorf("a resposta principal não é vazia:\n%s", principal)
 	}
-	// O item entra em cima de #lista-resp com o embrulho (sem o embrulho o item some dos dois grupos).
-	contem(t, html, `<div hx-swap-oob="afterbegin:#lista-resp"><details class="pend pend-ok pend-nova" id="pend-faturamento-513-1"`)
-	naoContem(t, html, `<details class="pend pend-ok pend-nova" id="pend-faturamento-513-1" hx-swap-oob`)
-	// As contagens dos grupos e as frases dos grupos vazios.
-	contem(t, html, `id="grupo-n-esp" hx-swap-oob="true">0<`, `id="grupo-n-resp" hx-swap-oob="true">1<`, `id="aba-n-pendencias"`)
+	// Na aba Atuais, o item sai da lista (principal vazia) e não há #lista-resp.
+	naoContem(t, html, `afterbegin:#lista-resp`, `id="grupo-n-resp"`)
+	contem(t, html, `id="grupo-n-esp" hx-swap-oob="true">0<`, `id="aba-n-pendencias"`)
 	if m := regexp.MustCompile(`<p id="vazio-esp"[^>]*>`).FindString(html); m == "" || strings.Contains(m, "hidden") {
 		t.Errorf("o grupo esperando ficou vazio e a frase não aparece: %q", m)
 	}
-	if m := regexp.MustCompile(`<p id="vazio-resp"[^>]*>`).FindString(html); !strings.Contains(m, "hidden") {
-		t.Errorf("o grupo respondidas tem item e a frase aparece: %q", m)
-	}
-	// A página passa a ter a composição dela com o item no outro grupo (#comp, oob), e só isso: o
-	// #vivo não é rearmado e o ciclo seguinte não avisa lista mudada.
+	// A página passa a ter a composição dela sem o item respondido (#comp, oob), e o ciclo seguinte
+	// não avisa lista mudada.
 	novo := queryDaPagina(t, c, "/pendencias?onda=3")
 	m := compRe.FindStringSubmatch(html)
 	if m == nil || html2(novo.Get("comp")) != m[1] {
@@ -406,15 +401,26 @@ func TestPostComHXRequestNaAbaPendencias(t *testing.T) {
 	if _, h, _ := c.vivo(novo, atual); strings.Contains(h, "A lista mudou") {
 		t.Errorf("o ciclo seguinte à resposta avisa lista mudada:\n%s", h)
 	}
-	// Trocar a resposta fica no lugar: sem embrulho, sem contadores.
-	w = c.f.hx("POST", "/p/faturamento/513/1/responder", atual, form(url.Values{"texto": {"sim, de novo"}}))
+	// Na aba Histórico, trocar a resposta fica no lugar (Principal: true) com estado respondida.
+	atualHist := "/pendencias?aba=historico&onda=3"
+	qHist := queryDaPagina(t, c, atualHist)
+	w = c.f.hx("POST", "/p/faturamento/513/1/responder", atualHist, form(url.Values{"texto": {"sim, de novo"}, "comp": {qHist.Get("comp")}}))
 	html = corpo(w)
-	contem(t, html, `id="pend-faturamento-513-1"`)
+	contem(t, html, `id="pend-faturamento-513-1"`, `data-estado="respondida"`, "Resposta trocada")
 	naoContem(t, html, "afterbegin", "grupo-n-")
+	// /vivo na aba Histórico após o POST mantém Igual (sem aviso falso).
+	mHist := compRe.FindStringSubmatch(html)
+	if mHist == nil {
+		t.Fatalf("POST no Histórico sem #comp: %s", html)
+	}
+	qHist.Set("comp", stdhtml.UnescapeString(mHist[1]))
+	if _, h, _ := c.vivo(qHist, atualHist); strings.Contains(h, "A lista mudou") {
+		t.Errorf("o ciclo seguinte no Histórico avisa lista mudada:\n%s", h)
+	}
 }
 
 // S1: o POST aplica só a mudança dele à composição que a página mandou; pendência que chegou depois
-// da carga continua diferente e o /vivo avisa. M1: quem decide mover é a página, não a versão.
+// da carga continua diferente e o /vivo avisa.
 func TestPostPublicaSoAComposicaoDaPagina(t *testing.T) {
 	c := semeada(t)
 	atual := "/pendencias?projeto=nuvem"
@@ -430,24 +436,21 @@ func TestPostPublicaSoAComposicaoDaPagina(t *testing.T) {
 	if strings.Contains(m[1], "pend-nuvem-78-3") {
 		t.Fatalf("o #comp publicou a pendência que a página nunca recebeu: %s", m[1])
 	}
-	contem(t, html, `afterbegin:#lista-resp`, `id="grupo-n-esp" hx-swap-oob="true">1<`, `id="grupo-n-resp" hx-swap-oob="true">1<`)
+	contem(t, html, `id="grupo-n-esp" hx-swap-oob="true">1<`)
+	naoContem(t, html, `afterbegin:#lista-resp`, `grupo-n-resp`)
 	// O ciclo seguinte, com a composição que o POST deixou, avisa.
 	q := pagina
 	q.Set("comp", stdhtml.UnescapeString(m[1]))
 	_, h, _ := c.vivo(q, atual)
 	contem(t, h, "A lista mudou")
 	naoContem(t, h, "grupo-n-")
-	// M1: a aba antiga, com o item ainda em Esperando, responde uma pendência que já estava
-	// respondida: o item muda de grupo (RespostaVersao > 1 não decide).
-	c.ok2(c.st.ResponderPendencia(c.ctx, nil, refsPend("faturamento", 513, 1), central.Resposta{Texto: "outra aba", Por: "ana"}))
-	old := queryDaPagina(t, c, "/pendencias?onda=3")
-	old.Set("comp", "e:pend-faturamento-513-1;r:")
-	w = c.f.hx("POST", "/p/faturamento/513/1/responder", "/pendencias?onda=3", form(url.Values{"texto": {"de novo"}, "comp": {old.Get("comp")}}))
+	// Na aba Histórico, responder um item atualiza o estado no lugar e na composição.
+	atualHist := "/pendencias?aba=historico&onda=3"
+	oldHist := queryDaPagina(t, c, atualHist)
+	w = c.f.hx("POST", "/p/faturamento/513/1/responder", atualHist, form(url.Values{"texto": {"via historico"}, "comp": {oldHist.Get("comp")}}))
 	h = corpo(w)
-	contem(t, h, `afterbegin:#lista-resp`, `id="grupo-n-esp" hx-swap-oob="true">0<`, `id="grupo-n-resp" hx-swap-oob="true">1<`, "Resposta trocada")
-	// Item que a página já tem em Respondidas: fica no lugar.
-	w = c.f.hx("POST", "/p/faturamento/513/1/responder", "/pendencias?onda=3", form(url.Values{"texto": {"mais uma"}, "comp": {"e:;r:pend-faturamento-513-1"}}))
-	naoContem(t, corpo(w), "afterbegin", "grupo-n-")
+	contem(t, h, `id="pend-faturamento-513-1"`, `data-estado="respondida"`, `pend-faturamento-513-1:respondida`)
+	naoContem(t, h, "afterbegin", "grupo-n-")
 	// Composição inválida é ignorada, sem erro.
 	w = c.f.hx("POST", "/p/faturamento/513/1/responder", "/pendencias?onda=3", form(url.Values{"texto": {"x"}, "comp": {"<script>"}}))
 	if w.Code != 200 {
@@ -553,7 +556,8 @@ func TestVivoDaAbaPendencias(t *testing.T) {
 	if code != 200 || h.Get("Cache-Control") != "no-store" {
 		t.Fatalf("vivo = %d %v", code, h)
 	}
-	contem(t, html, `id="fontes"`, `id="aba-n-pendencias"`, `id="grupo-n-esp"`, `id="grupo-n-resp"`)
+	contem(t, html, `id="fontes"`, `id="aba-n-pendencias"`, `id="grupo-n-esp"`)
+	naoContem(t, html, `id="grupo-n-resp"`, `id="aba-n-ondas"`)
 	// Nunca toca o corpo aberto nem o texto digitado, nem a lista.
 	naoContem(t, html, "<form", "<textarea", "<input", "<select", "pend-corpo", "<details", "<body", "<main", `id="vivo"`, `id="situacao"`, `id="lista-`, "A lista mudou")
 	// Lista igual: limpa o aviso que um ciclo anterior deixou (M1, story 28).
@@ -685,20 +689,17 @@ func TestPendenciasContextoListaDetalhesEOOB(t *testing.T) {
 	)
 	naoContem(t, det, "<dt>Usuário</dt>", "selo-dono")
 
-	// 4. Resposta via POST com HX-Request em /pendencias move o item por OOB preservando contexto.
+	// 4. Resposta via POST com HX-Request em /pendencias (Atuais) remove o item da lista e atualiza contador/comp.
 	q := queryDaPagina(t, c, "/pendencias")
 	w = c.f.hx("POST", "/p/catalogo/410/1/responder", "/pendencias", form(url.Values{"texto": {"ok"}, "comp": {q.Get("comp")}}))
 	if w.Code != 200 {
 		t.Fatalf("POST responder = %d", w.Code)
 	}
 	contem(t, corpo(w),
-		`hx-swap-oob="afterbegin:#lista-resp"`,
-		`class="pend-sum pend-sum-ctx"`,
-		`catalogo</span>`,
-		`<a class="pend-onda" href="/onda/`+idOn+`" title="Onda em desk-ana">#`+idOn+`</a>`,
-		`desk-ana</span>`,
+		`id="grupo-n-esp" hx-swap-oob="true">1<`,
+		`id="aba-n-pendencias"`,
 	)
-	naoContem(t, corpo(w), "selo-dono")
+	naoContem(t, corpo(w), `afterbegin:#lista-resp`, `id="grupo-n-resp"`, "selo-dono")
 
 	// 5. /vivo na aba /pendencias mantém a lista sem aviso quando composição bate.
 	q2 := queryDaPagina(t, c, "/pendencias")
@@ -706,8 +707,8 @@ func TestPendenciasContextoListaDetalhesEOOB(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("GET /vivo = %d", code)
 	}
-	naoContem(t, vivoHTML, "A lista mudou")
-	contem(t, vivoHTML, `id="grupo-n-esp" hx-swap-oob="true">1<`, `id="grupo-n-resp" hx-swap-oob="true">1<`)
+	naoContem(t, vivoHTML, "A lista mudou", `id="grupo-n-resp"`)
+	contem(t, vivoHTML, `id="grupo-n-esp" hx-swap-oob="true">1<`)
 }
 
 type fonteEspia struct {
@@ -715,7 +716,8 @@ type fonteEspia struct {
 	t                   *testing.T
 	snapAbertas         int
 	snapWebAbertas      int
-	pendWebChamadas     int
+	paginaPendChamadas  int
+	detalhePendChamadas int
 	verOndaChamadas     int
 	falharSnapshot      bool
 	falharPendenciasWeb bool
@@ -743,12 +745,17 @@ func (f *fonteEspia) SnapshotWeb(ctx context.Context, incluirEncerradas bool) (c
 	return f.Fonte.SnapshotWeb(ctx, incluirEncerradas)
 }
 
-func (f *fonteEspia) PendenciasWeb(ctx context.Context) (central.PendenciasWeb, error) {
-	f.pendWebChamadas++
+func (f *fonteEspia) PaginaPendenciasWeb(ctx context.Context, fl central.FiltroPendenciasWeb) (central.PaginaPendenciasWeb, error) {
+	f.paginaPendChamadas++
 	if f.falharPendenciasWeb {
-		return central.PendenciasWeb{}, errors.New("falha simulada em PendenciasWeb")
+		return central.PaginaPendenciasWeb{}, errors.New("falha simulada em PaginaPendenciasWeb")
 	}
-	return f.Fonte.PendenciasWeb(ctx)
+	return f.Fonte.PaginaPendenciasWeb(ctx, fl)
+}
+
+func (f *fonteEspia) DetalhePendenciaWeb(ctx context.Context, p refs.Pend) (central.DetalhePendenciaWeb, error) {
+	f.detalhePendChamadas++
+	return f.Fonte.DetalhePendenciaWeb(ctx, p)
 }
 
 func (f *fonteEspia) VerOnda(ctx context.Context, id int64) (central.Onda, error) {
@@ -774,7 +781,7 @@ func TestPendenciaEmOndaEncerradaSemSnapshotCompleto(t *testing.T) {
 	c.f.srv.Leitura = espia
 	idEnc := strconv.FormatInt(enc.onda.ID, 10)
 
-	// 1. /pendencias usa PendenciasWeb (sem Snapshot nem VerOnda por onda encerrada).
+	// 1. /pendencias usa PaginaPendenciasWeb (sem Snapshot nem VerOnda por onda encerrada).
 	code, html := c.get("/pendencias")
 	if code != 200 {
 		t.Fatalf("GET /pendencias = %d", code)
@@ -785,13 +792,13 @@ func TestPendenciaEmOndaEncerradaSemSnapshotCompleto(t *testing.T) {
 		`desk-enc</span>`,
 	)
 	naoContem(t, html, "selo-dono")
-	if espia.pendWebChamadas != 1 || espia.snapAbertas != 0 || espia.snapWebAbertas != 0 || espia.verOndaChamadas != 0 {
-		t.Errorf("GET /pendencias: pendWeb=%d snap=%d snapWeb=%d verOnda=%d, quer 1/0/0/0",
-			espia.pendWebChamadas, espia.snapAbertas, espia.snapWebAbertas, espia.verOndaChamadas)
+	if espia.paginaPendChamadas != 1 || espia.snapAbertas != 0 || espia.snapWebAbertas != 0 || espia.verOndaChamadas != 0 {
+		t.Errorf("GET /pendencias: paginaPend=%d snap=%d snapWeb=%d verOnda=%d, quer 1/0/0/0",
+			espia.paginaPendChamadas, espia.snapAbertas, espia.snapWebAbertas, espia.verOndaChamadas)
 	}
 
-	// 2. /p/<proj>/<ref>/<n>/corpo usa PendenciasWeb sem Snapshot nem VerOnda para pendência aberta.
-	espia.verOndaChamadas, espia.snapAbertas, espia.snapWebAbertas, espia.pendWebChamadas = 0, 0, 0, 0
+	// 2. /p/<proj>/<ref>/<n>/corpo usa DetalhePendenciaWeb sem Snapshot nem VerOnda.
+	espia.verOndaChamadas, espia.snapAbertas, espia.snapWebAbertas, espia.paginaPendChamadas, espia.detalhePendChamadas = 0, 0, 0, 0, 0
 	w := c.f.hx("GET", "/p/faturamento/99/1/corpo", "/pendencias", "")
 	if w.Code != 200 {
 		t.Fatalf("GET corpo = %d", w.Code)
@@ -803,13 +810,13 @@ func TestPendenciaEmOndaEncerradaSemSnapshotCompleto(t *testing.T) {
 		`desk-enc · online`,
 	)
 	naoContem(t, corpo(w), "selo-dono")
-	if espia.pendWebChamadas != 1 || espia.snapAbertas != 0 || espia.verOndaChamadas != 0 {
-		t.Errorf("GET corpo: pendWeb=%d snap=%d verOnda=%d, quer 1/0/0",
-			espia.pendWebChamadas, espia.snapAbertas, espia.verOndaChamadas)
+	if espia.detalhePendChamadas != 1 || espia.snapAbertas != 0 || espia.verOndaChamadas != 0 {
+		t.Errorf("GET corpo: detalhePend=%d snap=%d verOnda=%d, quer 1/0/0",
+			espia.detalhePendChamadas, espia.snapAbertas, espia.verOndaChamadas)
 	}
 
 	// 3. /p/<proj>/<ref>/<n> usa DetalhePendenciaWeb + ResumoCabecalhoWeb (sem Snapshot(false) nem VerOnda).
-	espia.verOndaChamadas, espia.snapAbertas, espia.snapWebAbertas, espia.pendWebChamadas = 0, 0, 0, 0
+	espia.verOndaChamadas, espia.snapAbertas, espia.snapWebAbertas, espia.paginaPendChamadas, espia.detalhePendChamadas = 0, 0, 0, 0, 0
 	code, det := c.get("/p/faturamento/99/1")
 	if code != 200 {
 		t.Fatalf("GET detalhe = %d", code)
@@ -828,43 +835,41 @@ func TestPendenciaEmOndaEncerradaSemSnapshotCompleto(t *testing.T) {
 		t.Errorf("GET detalhe chamou VerOnda %d vezes, quer 0", espia.verOndaChamadas)
 	}
 
-	// 4. POST /p/.../responder com HX-Request em /pendencias usa PendenciasWeb sem SnapshotWeb nem VerOnda.
+	// 4. POST /p/.../responder com HX-Request em /pendencias usa PaginaPendenciasWeb sem SnapshotWeb nem VerOnda.
 	q := queryDaPagina(t, c, "/pendencias")
-	espia.verOndaChamadas, espia.snapAbertas, espia.snapWebAbertas, espia.pendWebChamadas = 0, 0, 0, 0
+	espia.verOndaChamadas, espia.snapAbertas, espia.snapWebAbertas, espia.paginaPendChamadas = 0, 0, 0, 0
 	w = c.f.hx("POST", "/p/faturamento/99/1/responder", "/pendencias", form(url.Values{"texto": {"ok"}, "comp": {q.Get("comp")}}))
 	if w.Code != 200 {
 		t.Fatalf("POST responder = %d", w.Code)
 	}
 	contem(t, corpo(w),
-		`hx-swap-oob="afterbegin:#lista-resp"`,
-		`faturamento</span>`,
-		`<a class="pend-onda" href="/onda/`+idEnc+`" title="Onda em desk-enc">#`+idEnc+`</a>`,
-		`desk-enc</span>`,
+		`id="grupo-n-esp" hx-swap-oob="true">1<`,
+		`id="aba-n-pendencias"`,
 	)
-	naoContem(t, corpo(w), "selo-dono")
-	if espia.pendWebChamadas != 1 || espia.snapWebAbertas != 0 || espia.verOndaChamadas != 0 {
-		t.Errorf("POST responder: pendWeb=%d snapWeb=%d verOnda=%d, quer 1/0/0",
-			espia.pendWebChamadas, espia.snapWebAbertas, espia.verOndaChamadas)
+	naoContem(t, corpo(w), `afterbegin:#lista-resp`, "selo-dono")
+	if espia.paginaPendChamadas != 1 || espia.snapWebAbertas != 0 || espia.verOndaChamadas != 0 {
+		t.Errorf("POST responder: paginaPend=%d snapWeb=%d verOnda=%d, quer 1/0/0",
+			espia.paginaPendChamadas, espia.snapWebAbertas, espia.verOndaChamadas)
 	}
 
-	// 5. /vivo em /pendencias usa PendenciasWeb sem SnapshotWeb nem VerOnda.
+	// 5. /vivo em /pendencias usa PaginaPendenciasWeb sem SnapshotWeb nem VerOnda.
 	q = queryDaPagina(t, c, "/pendencias")
-	espia.verOndaChamadas, espia.snapAbertas, espia.snapWebAbertas, espia.pendWebChamadas = 0, 0, 0, 0
+	espia.verOndaChamadas, espia.snapAbertas, espia.snapWebAbertas, espia.paginaPendChamadas = 0, 0, 0, 0
 	code, vivoHTML, _ := c.vivo(q, "/pendencias")
 	if code != 200 {
 		t.Fatalf("GET /vivo = %d", code)
 	}
 	naoContem(t, vivoHTML, "A lista mudou")
-	if espia.pendWebChamadas != 1 || espia.snapAbertas != 0 || espia.snapWebAbertas != 0 || espia.verOndaChamadas != 0 {
-		t.Errorf("GET /vivo em /pendencias: pendWeb=%d snap=%d snapWeb=%d verOnda=%d, quer 1/0/0/0",
-			espia.pendWebChamadas, espia.snapAbertas, espia.snapWebAbertas, espia.verOndaChamadas)
+	if espia.paginaPendChamadas != 1 || espia.snapAbertas != 0 || espia.snapWebAbertas != 0 || espia.verOndaChamadas != 0 {
+		t.Errorf("GET /vivo em /pendencias: paginaPend=%d snap=%d snapWeb=%d verOnda=%d, quer 1/0/0/0",
+			espia.paginaPendChamadas, espia.snapAbertas, espia.snapWebAbertas, espia.verOndaChamadas)
 	}
 
-	// 6. Falha em PendenciasWeb pós-POST em /pendencias ainda degrada preservando projeto e #ID (e VerOnda se responder).
+	// 6. Falha em PaginaPendenciasWeb pós-POST em /pendencias?aba=historico ainda degrada preservando projeto e #ID.
 	espia.falharPendenciasWeb = true
-	w = c.f.hx("POST", "/p/faturamento/99/2/responder", "/pendencias", form(url.Values{"opcao": {"1"}, "texto": {"ok 2"}}))
+	w = c.f.hx("POST", "/p/faturamento/99/2/responder", "/pendencias?aba=historico", form(url.Values{"opcao": {"1"}, "texto": {"ok 2"}}))
 	if w.Code != 200 {
-		t.Fatalf("POST responder com falha de PendenciasWeb = %d: %s", w.Code, corpo(w))
+		t.Fatalf("POST responder com falha de PaginaPendenciasWeb = %d: %s", w.Code, corpo(w))
 	}
 	contem(t, corpo(w),
 		`class="pend-sum pend-sum-ctx"`,
@@ -873,4 +878,69 @@ func TestPendenciaEmOndaEncerradaSemSnapshotCompleto(t *testing.T) {
 		`desk-enc</span>`,
 	)
 	naoContem(t, corpo(w), "selo-dono")
+}
+
+// TestPendenciasAbasAtuaisHistoricoFiltrosEPaginacao cobre R1–R9 da US #182 no handler HTTP.
+func TestPendenciasAbasAtuaisHistoricoFiltrosEPaginacao(t *testing.T) {
+	c := semeada(t)
+
+	// R1/R2: aba=atuais e pagina=1 normalizam para URL canônica sem esses parâmetros.
+	for de, para := range map[string]string{
+		"/pendencias?aba=atuais":                  "/pendencias",
+		"/pendencias?aba=invalida":                "/pendencias",
+		"/pendencias?pagina=1":                    "/pendencias",
+		"/pendencias?pagina=0":                    "/pendencias",
+		"/pendencias?aba=historico&usuario=ana":   "/pendencias?aba=historico",
+		"/pendencias?aba=historico&coord=aurora":  "/pendencias?aba=historico",
+		"/pendencias?aba=historico&onda=abc":      "/pendencias?aba=historico",
+		"/pendencias?aba=historico&onda=1e3":      "/pendencias?aba=historico",
+		"/pendencias?aba=historico&onda=-5":       "/pendencias?aba=historico",
+		"/pendencias?aba=historico&onda=12.5":     "/pendencias?aba=historico",
+		"/pendencias?aba=historico&onda=0":        "/pendencias?aba=historico",
+		"/pendencias?aba=historico&projeto=inval": "/pendencias?aba=historico",
+	} {
+		w := c.f.faz(req{metodo: "GET", caminho: de})
+		if w.Code != http.StatusSeeOther || w.Header().Get("Location") != para {
+			t.Errorf("GET %s = %d loc=%q, quer 303 %q", de, w.Code, w.Header().Get("Location"), para)
+		}
+	}
+
+	// R3/R5: Aba Histórico exibe filtros exclusivos Projeto + Onda (sem step, com botão Filtrar), sem Coordenador nem Usuário.
+	code, hist := c.get("/pendencias?aba=historico")
+	if code != 200 {
+		t.Fatalf("GET /pendencias?aba=historico = %d", code)
+	}
+	contem(t, hist,
+		`href="/pendencias?aba=historico" aria-current="page">Histórico</a>`,
+		`<input type="hidden" name="aba" value="historico">`,
+		`id="f-projeto"`,
+		`id="f-onda" name="onda" type="number" inputmode="numeric" min="1"`,
+		`<button type="submit" class="btn">Filtrar</button>`,
+		`id="lista-hist"`,
+	)
+	naoContem(t, hist, `id="f-coord"`, `id="f-usuario"`, `step="`)
+
+	// R5: HTMX com onda inválida normaliza via HX-Replace-Url mantendo aba=historico.
+	w := c.f.hx("GET", "/pendencias?aba=historico&onda=1e3", "/pendencias?aba=historico", "")
+	if w.Code != 200 || w.Header().Get("HX-Replace-Url") != "/pendencias?aba=historico" {
+		t.Errorf("HTMX onda inválida = %d replace=%q", w.Code, w.Header().Get("HX-Replace-Url"))
+	}
+	// R5: filtro por onda numérica válida + projeto combina e preserva aba=historico.
+	w = c.f.hx("GET", "/pendencias?aba=historico&projeto=nuvem&onda=5", "/pendencias?aba=historico", "")
+	if w.Code != 200 || w.Header().Get("HX-Push-Url") != "/pendencias?aba=historico&onda=5&projeto=nuvem" {
+		t.Errorf("HTMX onda válida = %d push=%q", w.Code, w.Header().Get("HX-Push-Url"))
+	}
+	contem(t, corpo(w), "pend-nuvem-78-1", "pend-nuvem-78-2")
+	naoContem(t, corpo(w), "pend-catalogo-405-1")
+
+	// R8: /onda/1?origem=ondas marca Ondas como aria-current="page" na barra superior.
+	code, ondaHTML := c.get("/onda/1?origem=ondas")
+	if code != 200 {
+		t.Fatalf("GET /onda/1?origem=ondas = %d", code)
+	}
+	navAbas, _, _ := strings.Cut(ondaHTML, `</nav>`)
+	contem(t, navAbas, `<a href="/ondas" aria-current="page">Ondas</a>`)
+	if n := strings.Count(navAbas, `aria-current="page"`); n != 1 {
+		t.Errorf("nav.abas em /onda/1?origem=ondas: aria-current ×%d, quer 1", n)
+	}
 }

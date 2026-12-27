@@ -8,6 +8,7 @@ import (
 	"html/template"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -93,7 +94,7 @@ func (s *Servidor) Handler() http.Handler {
 	mux.HandleFunc("GET /p/{projeto}/{ref}/{n}", s.detalhe)
 	mux.HandleFunc("GET /p/{projeto}/{ref}/{n}/corpo", s.corpo)
 	mux.HandleFunc("POST /p/{projeto}/{ref}/{n}/responder", s.responder)
-	mux.HandleFunc("GET /historico", s.historico)
+	mux.HandleFunc("GET /historico", s.historicoAntigo)
 	mux.HandleFunc("GET /projeto/{slug}", s.projeto)
 	mux.HandleFunc("GET /vivo", s.vivo)
 	mux.HandleFunc("GET /avisos", s.avisos)
@@ -226,6 +227,7 @@ func (s *Servidor) comAbasResumo(r *http.Request, b base, ativa string) base {
 	if err != nil {
 		b.Abas = []Aba{
 			{Rotulo: "Todos", Href: "/", ID: "aba-n-todos", SemN: true, Atual: ativa == abaTodos},
+			{Rotulo: "Ondas", Href: "/ondas", SemN: true, Atual: ativa == abaTabOndas, Fim: true},
 			{Rotulo: "Pendências", Href: "/pendencias", ID: "aba-n-pendencias", SemN: true, Atual: ativa == abaTabPendencias, Fim: true},
 		}
 		return b
@@ -248,6 +250,7 @@ func (s *Servidor) comAbasSnap(r *http.Request, b base, ativa string) (base, cen
 	if err != nil {
 		b.Abas = []Aba{
 			{Rotulo: "Todos", Href: "/", ID: "aba-n-todos", SemN: true, Atual: ativa == abaTodos},
+			{Rotulo: "Ondas", Href: "/ondas", SemN: true, Atual: ativa == abaTabOndas, Fim: true},
 			{Rotulo: "Pendências", Href: "/pendencias", ID: "aba-n-pendencias", SemN: true, Atual: ativa == abaTabPendencias, Fim: true},
 		}
 		return b, central.Snapshot{}, false
@@ -319,50 +322,26 @@ func (s *Servidor) saude(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintln(w, "ok")
 }
 
-type itemLista struct {
-	P      central.Pendencia
-	Href   string
-	Quando string
-}
-
-func (s *Servidor) item(p central.Pendencia) itemLista {
-	u := p.RefUS()
-	return itemLista{P: p, Href: refs.RotaPendencia(u.Projeto, u.Ref, p.Numero), Quando: s.quando(p.AbertaEm)}
-}
-
 // quando formata um instante RFC 3339 como DD/MM/YYYY HH:MM em BRT.
 func (s *Servidor) quando(t string) string { return hora.DataHoraRFC(t) }
 
-func (s *Servidor) historico(w http.ResponseWriter, r *http.Request) {
-	pagina, _ := strconv.Atoi(r.FormValue("pagina"))
-	if pagina < 1 {
-		pagina = 1
-	}
-	pag, err := s.fonte().PaginaHistoricoWeb(r.Context(), pagina, itensPorPagina)
-	if err != nil {
-		s.falha(w, r, err, "/")
-		return
-	}
-	itens := make([]itemLista, len(pag.Itens))
-	for i, p := range pag.Itens {
-		itens[i] = s.item(p)
-		if p.ResolvidaEm != nil {
-			itens[i].Quando = "resolvida " + s.quando(*p.ResolvidaEm)
+// historicoAntigo redireciona /historico permanentemente (308) para a aba Histórico em /pendencias,
+// preservando pagina (>= 2) e projeto válidos quando presentes.
+func (s *Servidor) historicoAntigo(w http.ResponseWriter, r *http.Request) {
+	qOrig := r.URL.Query()
+	q := url.Values{}
+	q.Set("aba", central.AbaPendenciasHistorico)
+	if proj := strings.TrimSpace(qOrig.Get("projeto")); proj != "" {
+		if norm, err := refs.ValidarProjeto(proj); err == nil {
+			q.Set("projeto", norm)
 		}
 	}
-	d := struct {
-		base
-		Itens             []itemLista
-		Pagina, Paginas   int
-		Anterior, Proxima string
-	}{base: s.comAbasResumo(r, base{Titulo: "Histórico", Usuario: usuarioDe(r)}, abaTabPendencias), Itens: itens, Pagina: pag.Pagina, Paginas: pag.Paginas}
-	if pag.Pagina > 1 {
-		d.Anterior = "/historico?pagina=" + strconv.Itoa(pag.Pagina-1)
+	if pagStr := strings.TrimSpace(qOrig.Get("pagina")); pagStr != "" {
+		if n, err := strconv.Atoi(pagStr); err == nil && n >= 2 && strconv.Itoa(n) == pagStr {
+			q.Set("pagina", pagStr)
+		}
 	}
-	if pag.Pagina < pag.Paginas {
-		d.Proxima = "/historico?pagina=" + strconv.Itoa(pag.Pagina+1)
-	}
-	s.pagina(w, http.StatusOK, "historico", d)
+	http.Redirect(w, r, "/pendencias?"+q.Encode(), http.StatusPermanentRedirect)
 }
 
 // pendDe lê a referência do caminho.

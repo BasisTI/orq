@@ -616,7 +616,10 @@
       }
       if (tipo === 'p') return u.pathname.endsWith('/spec') ? 'Abrindo especificação' : 'Abrindo pendência';
       if (tipo === 'historico') return 'Carregando histórico';
-      return tipo === 'pendencias' ? 'Carregando pendências' : 'Listando ondas';
+      if (tipo === 'pendencias') {
+        return u.searchParams.get('aba') === 'historico' ? 'Carregando histórico de pendências' : 'Carregando pendências';
+      }
+      return 'Listando ondas';
     }
     async function navegar(url, origem, modo, descartar, destinoIdx = null) {
       const voltar = modo === 'voltar';
@@ -801,10 +804,21 @@
       if (ativas.get(chave)?.pedido === pedido) return;
       let no = aviso;
       let nome;
+      const form = filtro ? (origem.matches('form') ? origem : origem.form) : null;
       if (filtro) {
-        for (const [k, v] of valores) origem.form.elements.namedItem(k).value = v;
-        nome = 'Filtrando pendências por ' + origem.closest('label').querySelector('.filtro-rot').textContent +
-          ' · ' + origem.selectedOptions[0].textContent;
+        for (const [k, v] of valores) {
+          const campo = form && form.elements.namedItem(k);
+          if (campo) campo.value = v;
+        }
+        if (origem.matches('select')) {
+          nome = 'Filtrando pendências por ' + origem.closest('label').querySelector('.filtro-rot').textContent +
+            ' · ' + origem.selectedOptions[0].textContent;
+        } else if (origem.matches('input')) {
+          const rot = origem.closest('label')?.querySelector('.filtro-rot')?.textContent || 'Onda';
+          nome = 'Filtrando pendências por ' + rot + (origem.value ? ' · ' + origem.value : '');
+        } else {
+          nome = 'Filtrando pendências';
+        }
       } else {
         no = chave.querySelector(':scope > .consulta');
         if (!no) {
@@ -816,7 +830,7 @@
         nome = 'Carregando ' + chave.querySelector('.pend-chave').textContent;
       }
       const c = { chave, pedido, origem, nome, aviso: no, alvo: d.target, repetir, descartar,
-        restaurar: filtro ? () => origem.form.reset() : null };
+        restaurar: filtro && form ? () => form.reset() : null };
       iniciar(c);
       reabrir.delete(chave);
       saidas.set(origem, c);
@@ -826,10 +840,11 @@
     document.addEventListener('htmx:confirm', e => {
       const d = e.detail;
       if (d.verb !== 'get') return;
-      const filtro = d.elt.matches('.filtros select');
+      const filtro = d.elt.matches('.filtros select, .filtros input[name="onda"], form.filtros');
       if (!filtro && !d.target.matches('.pend-corpo')) return;
       e.preventDefault();
-      fragmento(d, filtro, filtro ? [...new FormData(d.elt.form)] : []);
+      const form = d.elt.matches('form') ? d.elt : d.elt.form;
+      fragmento(d, filtro, filtro && form ? [...new FormData(form)] : []);
     });
     document.addEventListener('submit', e => {
       if (!e.target.matches(campos)) return;
@@ -843,9 +858,37 @@
       }
     }, true);
   }
+  function filtroOndaDigitos() {
+    const PERMITIDAS = new Set(['Backspace', 'Delete', 'Tab', 'Enter', 'Escape', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End']);
+    document.addEventListener('keydown', function (e) {
+      const el = e.target;
+      if (!el || !el.matches || !el.matches('input.filtro-onda')) return;
+      if (e.ctrlKey || e.metaKey || e.altKey || PERMITIDAS.has(e.key)) return;
+      if (e.key.length === 1 && !/^[0-9]$/.test(e.key)) e.preventDefault();
+    });
+    document.addEventListener('beforeinput', function (e) {
+      const el = e.target;
+      if (!el || !el.matches || !el.matches('input.filtro-onda')) return;
+      if (typeof e.data === 'string' && /\D/.test(e.data)) e.preventDefault();
+    });
+    document.addEventListener('paste', function (e) {
+      const el = e.target;
+      if (!el || !el.matches || !el.matches('input.filtro-onda')) return;
+      e.preventDefault();
+      const bruto = (e.clipboardData || window.clipboardData)?.getData('text') || '';
+      const limpo = bruto.replace(/\D+/g, '');
+      el.value = limpo;
+    });
+    document.addEventListener('input', function (e) {
+      const el = e.target;
+      if (!el || !el.matches || !el.matches('input.filtro-onda')) return;
+      if (/\D/.test(el.value)) el.value = el.value.replace(/\D+/g, '');
+    });
+  }
   consultas(envios());
   retencao();
   copiar();
+  filtroOndaDigitos();
   window.addEventListener('hashchange', abrirAlvo);
   document.addEventListener('htmx:afterSettle', function (e) { abasDaSpec(e.target && e.target.querySelectorAll ? e.target : document); });
   document.addEventListener('DOMContentLoaded', function () {

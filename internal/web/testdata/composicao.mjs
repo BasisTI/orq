@@ -35,8 +35,7 @@ const abrirItem = async (pagina, id) => {
 };
 const estado = (pagina) => pagina.evaluate(() => ({
   esp: [...document.querySelectorAll('#lista-esp .pend')].map((p) => p.id).join(','),
-  resp: [...document.querySelectorAll('#lista-resp .pend')].map((p) => p.id).join(','),
-  nEsp: document.querySelector('#grupo-n-esp').textContent, nResp: document.querySelector('#grupo-n-resp').textContent,
+  nEsp: document.querySelector('#grupo-n-esp').textContent,
   vazioEsp: !document.querySelector('#vazio-esp').hidden,
   aviso: document.querySelector('#aviso-lista')?.textContent.trim(),
   comp: document.querySelector('#comp').value, vivos: document.querySelectorAll('#vivo').length,
@@ -52,8 +51,8 @@ const enviar = async (pagina, id, opcao) => {
   await pagina.waitForTimeout(250);
 };
 const coerente = (e, onde) => {
-  const nEsp = e.esp ? e.esp.split(',').length : 0, nResp = e.resp ? e.resp.split(',').length : 0;
-  if (Number(e.nEsp) !== nEsp || Number(e.nResp) !== nResp) falha(`${onde}: contadores ${e.nEsp}/${e.nResp} com ${nEsp}/${nResp} linhas`);
+  const nEsp = e.esp ? e.esp.split(',').length : 0;
+  if (Number(e.nEsp) !== nEsp) falha(`${onde}: contador ${e.nEsp} com ${nEsp} linhas`);
   if (e.vazioEsp !== (nEsp === 0)) falha(`${onde}: frase do grupo vazio (${e.vazioEsp}) com ${nEsp} esperando`);
 };
 const saude = async (c, onde) => {
@@ -82,7 +81,7 @@ for (const [nome, mudanca] of casos) if (caso === nome) {
   await mudanca();
   await enviar(pagina, 'faturamento-513-1');
   let e = await estado(pagina);
-  if (!e.resp.includes('pend-faturamento-513-1') || e.esp.includes('pend-faturamento-513-1')) falha(`${nome}: o item não mudou de grupo (${e.esp} | ${e.resp})`);
+  if (e.esp.includes('pend-faturamento-513-1')) falha(`${nome}: o item não saiu da aba Atuais (${e.esp})`);
   coerente(e, nome);
   if (e.vivos !== 1) falha(`${nome}: ${e.vivos} #vivo`);
   if (e.aviso) falha(`${nome}: aviso antes do ciclo: ${e.aviso}`);
@@ -122,7 +121,7 @@ if (caso === 'M1') {
   await muda('responder', '?proj=faturamento&ref=513&n=1');
   await enviar(pagina, 'faturamento-513-1');
   const e = await estado(pagina);
-  if (!e.resp.includes('pend-faturamento-513-1') || e.esp.includes('pend-faturamento-513-1')) falha(`M1: o item da aba antiga não mudou de grupo (${e.esp} | ${e.resp})`);
+  if (e.esp.includes('pend-faturamento-513-1')) falha(`M1: o item da aba antiga não saiu da aba Atuais (${e.esp})`);
   coerente(e, 'M1');
   await saude(c, 'M1');
   await c.ctx.close();
@@ -180,18 +179,16 @@ if (caso === 'concorrente') {
   if (await pagina.locator('#pend-nuvem-78-2 input[name=opcao]').count()) await pagina.check('#pend-nuvem-78-2 input[name=opcao][value="1"]');
   await pagina.click('#pend-nuvem-78-1 button[type=submit]');
   await pagina.click('#pend-nuvem-78-2 button[type=submit]');
-  await pagina.waitForFunction(() => document.querySelectorAll('#lista-resp .pend-ok').length >= 2, null, { timeout: 8000 }).catch(() => {});
+  await pagina.waitForFunction(() => document.querySelectorAll('#lista-esp .pend').length === 0, null, { timeout: 8000 }).catch(() => {});
   await pagina.waitForTimeout(400);
   const e = await estado(pagina);
   coerente(e, 'concorrente');
   if (posts.length !== 2) falha(`concorrente: ${posts.length} POSTs, esperava 2`);
   if (posts.length === 2 && posts[0].comp === posts[1].comp) falha(`concorrente: os dois POSTs levaram o mesmo comp (${posts[0].comp})`);
-  if (!e.resp.includes('pend-nuvem-78-1') || !e.resp.includes('pend-nuvem-78-2')) falha(`concorrente: os dois itens não estão em Respondidas (${e.esp} | ${e.resp})`);
   if (e.esp.includes('pend-nuvem-78-1') || e.esp.includes('pend-nuvem-78-2')) falha(`concorrente: item ainda em Esperando (${e.esp})`);
-  const compEsp = e.comp.split(';')[0].replace(/^e:/, '').split(',').filter(Boolean).length;
-  const compResp = e.comp.split(';')[1]?.replace(/^r:/, '').split(',').filter(Boolean).length ?? 0;
-  const nEsp = e.esp ? e.esp.split(',').length : 0, nResp = e.resp ? e.resp.split(',').length : 0;
-  if (compEsp !== nEsp || compResp !== nResp) falha(`concorrente: #comp ${e.comp} com ${nEsp}/${nResp} linhas`);
+  const compItens = (e.comp.split(';i:')[1] || '').split(',').filter(Boolean).length;
+  const nEsp = e.esp ? e.esp.split(',').length : 0;
+  if (compItens !== nEsp) falha(`concorrente: #comp ${e.comp} com ${nEsp} linhas`);
   if (e.aviso) falha(`concorrente: aviso espúrio antes do ciclo (${e.aviso})`);
   const o = await pagina.evaluate(() => document.querySelectorAll('#aviso').length);
   if (o !== 1) falha(`concorrente: ${o} #aviso`);
@@ -199,11 +196,11 @@ if (caso === 'concorrente') {
   const d = await estado(pagina);
   coerente(d, 'concorrente (depois do ciclo)');
   if (d.aviso) falha(`concorrente: "A lista mudou" espúrio depois do ciclo (${d.aviso}); #comp=${d.comp}`);
-  // As duas gravadas: uma página nova (outro contexto, sem relógio falso) mostra as duas respondidas.
+  // As duas gravadas: a aba Histórico mostra as duas respondidas.
   const c2 = await abrir();
-  await c2.pagina.goto(base + '/pendencias?projeto=nuvem', { waitUntil: 'networkidle' });
-  const r = await estado(c2.pagina);
-  for (const id of ['pend-nuvem-78-1', 'pend-nuvem-78-2']) if (!r.resp.includes(id)) falha(`concorrente: ${id} não foi gravada (${r.esp} | ${r.resp})`);
+  await c2.pagina.goto(base + '/pendencias?aba=historico&projeto=nuvem', { waitUntil: 'networkidle' });
+  const rHist = await c2.pagina.evaluate(() => [...document.querySelectorAll('#lista-hist .pend-ok')].map((p) => p.id));
+  for (const id of ['pend-nuvem-78-1', 'pend-nuvem-78-2']) if (!rHist.includes(id)) falha(`concorrente: ${id} não foi gravada no Histórico (${rHist.join(',')})`);
   await saude(c, 'concorrente');
   await saude(c2, 'concorrente (recarga)');
   await c2.ctx.close();
@@ -276,10 +273,10 @@ const segurar = async (pagina) => {
 };
 const gravadas = async (id) => {
   const c = await abrir();
-  await c.pagina.goto(base + '/pendencias', { waitUntil: 'networkidle' });
-  const r = await estado(c.pagina);
+  await c.pagina.goto(base + '/pendencias?aba=historico', { waitUntil: 'networkidle' });
+  const rHist = await c.pagina.evaluate(() => [...document.querySelectorAll('#lista-hist .pend-ok')].map((p) => p.id));
   await c.ctx.close();
-  return id.filter((x) => r.resp.includes(`pend-${x}`));
+  return id.filter((x) => rHist.includes(`pend-${x}`));
 };
 
 if (caso === 'cascata') {
@@ -355,7 +352,7 @@ if (caso === 'vivo no meio da fila') {
   await ciclo(pagina);
   if (!(await estado(pagina)).aviso?.startsWith('A lista mudou')) falha('vivo no meio da fila: o ciclo no meio da fila não viu a diferença');
   g.soltar();
-  await pagina.waitForFunction(() => document.querySelectorAll('#lista-resp .pend-ok').length >= 2, null, { timeout: 8000 }).catch(() => {});
+  await pagina.waitForFunction(() => document.querySelectorAll('#lista-esp .pend').length === 0, null, { timeout: 8000 }).catch(() => {});
   await pagina.waitForTimeout(400);
   coerente(await estado(pagina), 'vivo no meio da fila');
   await ciclo(pagina);
@@ -453,7 +450,7 @@ if (caso === 'campos fixados') {
   });
   if (!t) falha('campos fixados: os campos do envio na fila não ficaram travados');
   g.soltar();
-  await pagina.waitForFunction(() => document.querySelectorAll('#lista-resp .pend-ok').length >= 2, null, { timeout: 8000 }).catch(() => {});
+  await pagina.waitForFunction(() => document.querySelectorAll('#lista-esp .pend').length === 0, null, { timeout: 8000 }).catch(() => {});
   const dois = corpos[1] ? new URLSearchParams(corpos[1]) : null;
   if (!dois || dois.get('opcao') !== '1' || dois.get('texto') !== 'texto do clique') falha(`campos fixados: o segundo POST levou ${corpos[1]}`);
   await saude(c, 'campos fixados');

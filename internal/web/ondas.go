@@ -75,7 +75,7 @@ func (d paginaOndas) Detalhe(id int64) string {
 
 func (s *Servidor) ondas(w http.ResponseWriter, r *http.Request) {
 	f := filtroHistorico(r.URL.Query())
-	d := paginaOndas{base: s.comAbas(r, base{Titulo: "Histórico de ondas", Usuario: usuarioDe(r), Larga: true}, ""), Filtro: f}
+	d := paginaOndas{base: s.comAbas(r, base{Titulo: "Histórico de ondas", Usuario: usuarioDe(r), Larga: true}, abaTabOndas), Filtro: f}
 	d.Erro = validarHistorico(f)
 	if d.Erro != "" {
 		// Preservar as opções autorizadas e os valores digitados no erro.

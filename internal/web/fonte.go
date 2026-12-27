@@ -19,6 +19,7 @@ type Fonte interface {
 	SnapshotProjetoWeb(ctx context.Context, slug string) (central.SnapshotProjetoWeb, error)
 	OndaWeb(ctx context.Context, id int64) (*central.Onda, *central.PaneCoordApresentacao, error)
 	PendenciasWeb(ctx context.Context) (central.PendenciasWeb, error)
+	PaginaPendenciasWeb(ctx context.Context, f central.FiltroPendenciasWeb) (central.PaginaPendenciasWeb, error)
 	VerOnda(ctx context.Context, id int64) (central.Onda, error)
 	VerPendencia(ctx context.Context, coord *central.Coordenador, p refs.Pend) (central.Pendencia, error)
 	HistoricoRespostas(ctx context.Context, p refs.Pend) ([]central.RespostaRegistrada, error)
