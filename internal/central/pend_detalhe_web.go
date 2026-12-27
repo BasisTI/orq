@@ -2,11 +2,17 @@ package central
 
 import (
 	"context"
+	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"strings"
 
+	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // ContextoOndaPendWeb reúne apenas os metadados de onda exibidos na página de detalhe de uma
@@ -53,34 +59,75 @@ func (s *Store) DetalhePendenciaWeb(ctx context.Context, p refs.Pend) (DetalhePe
 			return naoEncontrado(refs.PendID(p.US.Ref, p.Numero)+" não existe", "veja as pendências com orq pend list")
 		}
 		out.Pendencia = ps[0]
+		if out.Historico, err = carregarHistoricoRespostasLote(ctx, tx, alvo.Projeto, alvo.Ref, p.Numero); err != nil {
+			return err
+		}
+
+		// Metadados auxiliares são opcionais (como no fluxo legado com completarOndas e LerUS):
+		// um savepoint único permite recuperar de erro isolado de enriquecimento sem abortar a
+		// transação nem ocultar erros críticos de conexão, contexto ou autorização.
+		if _, err := tx.ExecContext(ctx, `SAVEPOINT det_aux`); err != nil {
+			return err
+		}
+		recuperarAux := func(auxErr error) error {
+			if ehErroCriticoLeitura(ctx, auxErr) {
+				return auxErr
+			}
+			if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT det_aux`); rbErr != nil {
+				return auxErr
+			}
+			return nil
+		}
 
 		if out.Pendencia.OndaID > 0 {
-			onda, err := s.carregarContextoOndaPendWeb(ctx, tx, out.Pendencia.OndaID)
-			if err != nil {
-				return err
+			onda, auxErr := s.carregarContextoOndaPendWeb(ctx, tx, out.Pendencia.OndaID)
+			if auxErr != nil {
+				if err := recuperarAux(auxErr); err != nil {
+					return err
+				}
+			} else {
+				out.Onda = onda
 			}
-			out.Onda = onda
 		}
 
 		var tom int
-		if err := tx.QueryRowContext(ctx, `SELECT indice FROM projeto_tom WHERE projeto = ?`, alvo.Projeto).Scan(&tom); err != nil && !semLinha(err) {
-			return err
+		if auxErr := tx.QueryRowContext(ctx, `SELECT indice FROM projeto_tom WHERE projeto = ?`, alvo.Projeto).Scan(&tom); auxErr != nil && !semLinha(auxErr) {
+			if err := recuperarAux(auxErr); err != nil {
+				return err
+			}
+		} else if auxErr == nil {
+			out.ProjetoTom = tom
 		}
-		out.ProjetoTom = tom
 
-		if out.Taiga, err = carregarTaiga(ctx, tx, alvo.Chave()); err != nil {
-			return err
+		if taiga, auxErr := carregarTaiga(ctx, tx, alvo.Chave()); auxErr != nil {
+			if err := recuperarAux(auxErr); err != nil {
+				return err
+			}
+		} else {
+			out.Taiga = taiga
 		}
-		if out.MRs, err = carregarMRs(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
-			return err
-		}
-		if out.Historico, err = carregarHistoricoRespostasLote(ctx, tx, alvo.Projeto, alvo.Ref, p.Numero); err != nil {
-			return err
+
+		if mrs, auxErr := carregarMRs(ctx, tx, alvo.Projeto, alvo.Ref); auxErr != nil {
+			if err := recuperarAux(auxErr); err != nil {
+				return err
+			}
+		} else {
+			out.MRs = mrs
 		}
 
 		if out.Pendencia.Tipo == "validacao" && out.Pendencia.SHAValidacao != nil {
 			sc, specErr := carregarSpecValidacaoTx(ctx, tx, alvo.US, *out.Pendencia.SHAValidacao)
 			if specErr != nil {
+				if ehErroCriticoLeitura(ctx, specErr) {
+					return specErr
+				}
+				// Se o erro veio do banco (não de regra/naoEncontrado), limpa eventual estado
+				// abortado na transação antes de devolver o aviso degradado no painel da spec.
+				if output.AsError(specErr).Exit != output.ExitNotFound {
+					if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT det_aux`); rbErr != nil {
+						return specErr
+					}
+				}
 				out.ErroSpec = specErr
 			} else {
 				out.Spec = &sc
@@ -89,6 +136,33 @@ func (s *Store) DetalhePendenciaWeb(ctx context.Context, p refs.Pend) (DetalhePe
 		return nil
 	})
 	return out, err
+}
+
+// ehErroCriticoLeitura identifica falhas de contexto, transporte ou indisponibilidade global do
+// banco que nunca devem ser ocultadas por degradação de metadados auxiliares.
+func ehErroCriticoLeitura(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if errors.Is(err, driver.ErrBadConn) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var connErr *pgconn.ConnectError
+	if errors.As(err, &connErr) {
+		return true
+	}
+	switch output.AsError(err).Code {
+	case "banco_indisponivel", "banco_ocupado", "versao_do_banco", "banco_somente_leitura":
+		return true
+	}
+	return false
 }
 
 func (s *Store) carregarContextoOndaPendWeb(ctx context.Context, tx *tx, ondaID int64) (*ContextoOndaPendWeb, error) {

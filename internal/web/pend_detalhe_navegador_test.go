@@ -85,11 +85,6 @@ func TestNavegadorDetalhePendenciaAntesEDepois(t *testing.T) {
 		usPorOnda:  5,
 		resolvidas: 200,
 	})
-	segSessao, err := stSetup.CriarSessao(context.Background(), "ana", "x.e30.y", 24*time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cookieAna := "__Host-orq_sessao=" + segSessao
 	_ = stSetup.Close()
 
 	// Servidor ANTES (legado) em loopback com assets estáticos e auth reais.
@@ -103,7 +98,7 @@ func TestNavegadorDetalhePendenciaAntesEDepois(t *testing.T) {
 		t.Fatal(err)
 	}
 	srvAntes := &Servidor{St: stAntes, Porta: lAntes.Addr().(*net.TCPAddr).Port}
-	_ = autenticar(t, srvAntes)
+	cookieAntes := autenticar(t, srvAntes)
 	hBaseAntes := srvAntes.Handler()
 	muxAntes := http.NewServeMux()
 	muxAntes.HandleFunc("GET /p/{projeto}/{ref}/{n}", srvAntes.mostrarLegado)
@@ -111,7 +106,7 @@ func TestNavegadorDetalhePendenciaAntesEDepois(t *testing.T) {
 	hAntes := srvAntes.comCabecalhos(srvAntes.comUsuario(muxAntes, muxAntes))
 	webAntes := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Cookie") == "" {
-			r.Header.Set("Cookie", cookieAna)
+			r.Header.Set("Cookie", cookieAntes)
 		}
 		if strings.HasPrefix(r.URL.Path, "/estatico/") {
 			hBaseAntes.ServeHTTP(w, r)
@@ -134,11 +129,11 @@ func TestNavegadorDetalhePendenciaAntesEDepois(t *testing.T) {
 		t.Fatal(err)
 	}
 	srvDepois := &Servidor{St: stDepois, Porta: lDepois.Addr().(*net.TCPAddr).Port}
-	_ = autenticar(t, srvDepois)
+	cookieDepois := autenticar(t, srvDepois)
 	hDepois := srvDepois.Handler()
 	webDepois := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Cookie") == "" {
-			r.Header.Set("Cookie", cookieAna)
+			r.Header.Set("Cookie", cookieDepois)
 		}
 		hDepois.ServeHTTP(w, r)
 	})}

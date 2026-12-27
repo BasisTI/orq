@@ -770,11 +770,6 @@ func TestDetalhePendenciaMedicaoAntesEDepois(t *testing.T) {
 		usPorOnda:  5,
 		resolvidas: 200,
 	})
-	segSessao, err := stSetup.CriarSessao(context.Background(), "ana", "x.e30.y", 24*time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cookieAna := "__Host-orq_sessao=" + segSessao
 	_ = stSetup.Close()
 
 	// Servidor ANTES (legado).
@@ -786,7 +781,7 @@ func TestDetalhePendenciaMedicaoAntesEDepois(t *testing.T) {
 	t.Cleanup(func() { _ = stAntes.Close() })
 	cronAntes := &fonteCronDetalhe{Fonte: stAntes}
 	srvAntes := &Servidor{St: stAntes, Leitura: cronAntes}
-	_ = autenticar(t, srvAntes)
+	cookieAntes := autenticar(t, srvAntes)
 	_ = srvAntes.Handler()
 	muxAntes := http.NewServeMux()
 	muxAntes.HandleFunc("GET /p/{projeto}/{ref}/{n}", srvAntes.mostrarLegado)
@@ -814,7 +809,7 @@ func TestDetalhePendenciaMedicaoAntesEDepois(t *testing.T) {
 	t.Cleanup(func() { _ = stDepois.Close() })
 	cronDepois := &fonteCronDetalhe{Fonte: stDepois}
 	srvDepois := &Servidor{St: stDepois, Leitura: cronDepois}
-	_ = autenticar(t, srvDepois)
+	cookieDepois := autenticar(t, srvDepois)
 	hDepois := srvDepois.Handler()
 
 	var srvDepoisDur, renDepoisDur time.Duration
@@ -861,11 +856,11 @@ func TestDetalhePendenciaMedicaoAntesEDepois(t *testing.T) {
 			if i == 0 {
 				fase = "1a "
 			}
-			mA := executarGetDetalheMedido(t, client, tsAntes.URL+c.caminho, cookieAna, proxyAntes, cronAntes, &srvAntesDur, &renAntesDur)
+			mA := executarGetDetalheMedido(t, client, tsAntes.URL+c.caminho, cookieAntes, proxyAntes, cronAntes, &srvAntesDur, &renAntesDur)
 			t.Logf("[ANTES  %s #%d] consultas=%.2fms render=%.2fms srv=%.2fms ttfb=%.2fms transf=%.2fms total=%.2fms sql_sel=%d sql_ctrl=%d bytes=%d",
 				fase, i+1, ms(mA.dConsultas), ms(mA.dRender), ms(mA.dServidor), ms(mA.dTTFB), ms(mA.dTransfer), ms(mA.dTotalHTTP), mA.sqlSelect, mA.sqlCtrl, mA.bytes)
 
-			mD := executarGetDetalheMedido(t, client, tsDepois.URL+c.caminho, cookieAna, proxyDepois, cronDepois, &srvDepoisDur, &renDepoisDur)
+			mD := executarGetDetalheMedido(t, client, tsDepois.URL+c.caminho, cookieDepois, proxyDepois, cronDepois, &srvDepoisDur, &renDepoisDur)
 			t.Logf("[DEPOIS %s #%d] consultas=%.2fms render=%.2fms srv=%.2fms ttfb=%.2fms transf=%.2fms total=%.2fms sql_sel=%d sql_ctrl=%d bytes=%d",
 				fase, i+1, ms(mD.dConsultas), ms(mD.dRender), ms(mD.dServidor), ms(mD.dTTFB), ms(mD.dTransfer), ms(mD.dTotalHTTP), mD.sqlSelect, mD.sqlCtrl, mD.bytes)
 
@@ -881,6 +876,63 @@ func TestDetalhePendenciaMedicaoAntesEDepois(t *testing.T) {
 				t.Errorf("%s #%d esperava menos SELECTs depois (%d) que antes (%d)", c.nome, i+1, mD.sqlSelect, mA.sqlSelect)
 			}
 		}
+	}
+}
+
+func TestDetalhePendenciaSessaoIndependenteDaDataDaMaquina(t *testing.T) {
+	dbURL := pgteste.Novo(t)
+	stSetup, err := central.Open(context.Background(), dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alvos := popularMassaDetalhe(t, stSetup, context.Background(), perfilMassaDetalhe{
+		coords:     2,
+		ondasPorCo: 1,
+		usPorOnda:  2,
+		resolvidas: 10,
+	})
+	_ = stSetup.Close()
+
+	// Simula execução em data futura muito após o relógio fixo da massa (2026-12-26T15:06:40Z).
+	relogio := time.Date(2027, 6, 15, 12, 0, 0, 0, time.UTC)
+	st, err := central.Open(context.Background(), dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	st.Now = func() time.Time { return relogio }
+
+	srv := &Servidor{St: st, Agora: func() time.Time { return relogio }}
+	cookie := autenticar(t, srv)
+	h := srv.Handler()
+
+	pedir := func(caminho string) *httptest.ResponseRecorder {
+		rq := httptest.NewRequest("GET", caminho, nil)
+		rq.Host = "pend.exemplo"
+		rq.Header.Set("Cookie", cookie)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, rq)
+		return w
+	}
+
+	// 1. Logo após autenticar em data futura: sessão válida (200 OK).
+	for _, rota := range []string{alvos.rota148, alvos.rota147} {
+		if w := pedir(rota); w.Code != http.StatusOK {
+			t.Fatalf("GET %s em %s = %d, quer 200", rota, relogio.Format(time.RFC3339), w.Code)
+		}
+	}
+
+	// 2. Um segundo antes do vencimento da sessão de autenticar (240h - 1s): ainda válida (200 OK).
+	relogio = relogio.Add(240*time.Hour - time.Second)
+	if w := pedir(alvos.rota147); w.Code != http.StatusOK {
+		t.Fatalf("GET %s antes do vencimento (%s) = %d, quer 200", alvos.rota147, relogio.Format(time.RFC3339), w.Code)
+	}
+
+	// 3. No instante exato do vencimento (240h): sessão expirada redireciona para login (303).
+	relogio = relogio.Add(time.Second)
+	wExp := pedir(alvos.rota147)
+	if wExp.Code != http.StatusSeeOther || !strings.HasPrefix(wExp.Header().Get("Location"), urlPublicaTeste+"/auth/entrar") {
+		t.Fatalf("GET %s após expiração (%s) = %d Location=%q, quer 303 %s/auth/entrar", alvos.rota147, relogio.Format(time.RFC3339), wExp.Code, wExp.Header().Get("Location"), urlPublicaTeste)
 	}
 }
 

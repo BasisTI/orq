@@ -1,6 +1,8 @@
 package central
 
 import (
+	"context"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -188,5 +190,99 @@ func TestDetalhePendenciaWebEquivalenteAosMetodosLegados(t *testing.T) {
 	// 3. Pendência inexistente retorna naoEncontrado.
 	if _, err := s.DetalhePendenciaWeb(ana, refs.Pend{US: uRes, Numero: 999}); output.AsError(err).Exit != output.ExitNotFound {
 		t.Errorf("pendência inexistente deveria retornar ExitNotFound: err=%v", err)
+	}
+}
+
+func TestDetalhePendenciaWebDegradaMetadadosOpcionaisSemOcultarErrosCriticos(t *testing.T) {
+	s := novoStore(t)
+	agora := time.Date(2026, 12, 26, 15, 0, 0, 0, time.UTC)
+	s.Now = func() time.Time { return agora }
+
+	ana := pessoa(t, s, "sub-ana", "Ana Silva", false)
+	bia := pessoa(t, s, "sub-bia", "Bia Lima", false)
+	anaM := ComMaquina(ana, MaquinaLocal{Chave: "k-ana-deg", Hostname: "desk-ana"})
+	if _, err := s.PulsarMaquina(anaM); err != nil {
+		t.Fatal(err)
+	}
+
+	co, err := s.RegistrarCoord(anaM, Registro{Nome: "co-ana", Pane: "wA:p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := refs.US{Projeto: "orq", Ref: 178}
+	onda, err := s.CriarOnda(anaM, co, NovaOnda{Titulo: "Onda #178", US: []refs.US{u}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mrURL := "https://github.com/BasisTI/orq/pull/112"
+	if _, _, err := s.AdicionarMR(anaM, &co, u, mrURL); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.GravarCache(anaM, FonteTaiga, u.Chave(), ValorTaiga{
+		Titulo: "Abrir detalhe em 1s",
+		URL:    "https://agile.basis.com.br/project/orq/us/178",
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.AbrirPendencia(anaM, &co, u, "duvida", "Pergunta degradável", "wA:p2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := refs.Pend{US: u, Numero: p.Numero}
+	if _, err := s.ResponderPendencia(anaM, nil, ref, Resposta{Texto: "resposta registrada", Por: "sub-ana"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Falha isolada em tabela auxiliar (mr): preserva pendência, histórico, onda e Taiga; degrada apenas MRs.
+	if _, err := s.db.ExecContext(context.Background(), `ALTER TABLE mr RENAME TO mr_indisponivel_teste`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = s.db.ExecContext(context.Background(), `ALTER TABLE IF EXISTS mr_indisponivel_teste RENAME TO mr`)
+	})
+
+	det, err := s.DetalhePendenciaWeb(ana, ref)
+	if err != nil {
+		t.Fatalf("falha isolada em mr não deveria derrubar DetalhePendenciaWeb: %v", err)
+	}
+	if det.Pendencia.ID != p.ID || len(det.Historico) != 1 || det.Onda == nil || det.Onda.ID != onda.ID {
+		t.Errorf("dados essenciais/outros auxiliares deveriam ser preservados: %+v", det)
+	}
+	if det.Taiga.URL == nil || *det.Taiga.URL != "https://agile.basis.com.br/project/orq/us/178" {
+		t.Errorf("Taiga deveria permanecer preenchido: %+v", det.Taiga)
+	}
+	if len(det.MRs) != 0 {
+		t.Errorf("MRs deveria degradar para vazio quando tabela mr falha: %+v", det.MRs)
+	}
+
+	// 2. Autorização NÃO é relaxada durante degradação auxiliar.
+	if _, err := s.DetalhePendenciaWeb(bia, ref); output.AsError(err).Exit != output.ExitNotFound {
+		t.Errorf("Bia não pode ver pendência da Ana mesmo com mr indisponível: err=%v", err)
+	}
+
+	// Restaura mr e simula falha isolada em projeto_tom.
+	if _, err := s.db.ExecContext(context.Background(), `ALTER TABLE mr_indisponivel_teste RENAME TO mr`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(context.Background(), `ALTER TABLE projeto_tom RENAME TO projeto_tom_indisponivel_teste`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = s.db.ExecContext(context.Background(), `ALTER TABLE IF EXISTS projeto_tom_indisponivel_teste RENAME TO projeto_tom`)
+	})
+
+	detTom, err := s.DetalhePendenciaWeb(ana, ref)
+	if err != nil {
+		t.Fatalf("falha isolada em projeto_tom não deveria derrubar DetalhePendenciaWeb: %v", err)
+	}
+	if detTom.ProjetoTom != 0 || len(detTom.MRs) != 1 || detTom.Onda == nil || detTom.Onda.ID != onda.ID {
+		t.Errorf("deveria degradar apenas ProjetoTom preservando MRs e Onda: %+v", detTom)
+	}
+
+	// 3. Erro crítico de contexto cancelado nunca é ocultado.
+	ctxCancel, cancelar := context.WithCancel(ana)
+	cancelar()
+	if _, err := s.DetalhePendenciaWeb(ctxCancel, ref); !errors.Is(err, context.Canceled) {
+		t.Errorf("erro crítico de contexto cancelado deveria ser retornado: got=%v", err)
 	}
 }
