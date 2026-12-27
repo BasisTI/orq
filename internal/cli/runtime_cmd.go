@@ -43,6 +43,7 @@ func (a *App) runtimeCmd() *cobra.Command {
 				VinculoInstanciaID: vinculoID,
 				DirEstado:          dirEstado,
 				Argv:               args,
+				Stdin:              a.In,
 				Stdout:             a.Out,
 				Stderr:             a.Err,
 				PrefixoAck:         prefixoAck,
@@ -87,6 +88,19 @@ func (a *App) runtimeCmd() *cobra.Command {
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
+			winchCh := make(chan os.Signal, 4)
+			signal.Notify(winchCh, syscall.SIGWINCH)
+			defer signal.Stop(winchCh)
+			go func() {
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-winchCh:
+						sink.SincronizarTamanhoPTY()
+					}
+				}
+			}()
 			done := make(chan error, 1)
 			go func() { done <- sink.Aguardar() }()
 			var errSaida error

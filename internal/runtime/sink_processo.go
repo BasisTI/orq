@@ -32,20 +32,28 @@ type eventoAck struct {
 }
 
 type SinkProcesso struct {
-	cmd        *exec.Cmd
-	stdin      io.WriteCloser
-	stdinFile  *os.File
-	ptyMaster  *os.File
-	ptySlave   *os.File
-	usaPTY     bool
-	ecoPTY     bool
-	ackCh      chan eventoAck
-	saidaCh    chan struct{}
-	usaAck     bool
-	prefixoAck string
-	timeoutAck time.Duration
-	instancia  string
-	stdout     io.Writer
+	cmd            *exec.Cmd
+	stdin          io.WriteCloser
+	stdinFile      *os.File
+	ptyMaster      *os.File
+	ptySlave       *os.File
+	usaPTY         bool
+	ecoPTY         bool
+	writeMu        sync.Mutex
+	filtroSondagem *filtroSondagemTTY
+	stdinPai       *os.File
+	stdinPaiEstado *estadoTTY
+	restaurarPaiMu sync.Once
+	wakeW          *os.File
+	fecharWakeMu   sync.Once
+	bridgeWG       sync.WaitGroup
+	ackCh          chan eventoAck
+	saidaCh        chan struct{}
+	usaAck         bool
+	prefixoAck     string
+	timeoutAck     time.Duration
+	instancia      string
+	stdout         io.Writer
 
 	obs            ObservadorHC
 	enderecoHC     string
@@ -83,6 +91,7 @@ type OpcoesReceptorProcesso struct {
 	Argv               []string
 	Cwd                string
 	Env                []string
+	Stdin              io.Reader
 	Stdout             io.Writer
 	Stderr             io.Writer
 	// PrefixoAck, quando não vazio, exige que o processo filho imprima uma linha com exatamente
@@ -179,10 +188,18 @@ func IniciarSinkProcesso(op OpcoesReceptorProcesso) (*SinkProcesso, error) {
 	} else {
 		// Modo agente real: tenta PTY real primeiro (essencial para agentes interativos).
 		started := false
+		var fPaiTTY *os.File
+		if f, ok := op.Stdin.(*os.File); ok && ehTTY(f) {
+			fPaiTTY = f
+		}
 		master, slave, errPTY := abrirPTY()
 		if errPTY == nil {
 			sp.usaPTY = true
 			sp.ecoPTY = desativarEcoPTY(slave) != nil
+			if fPaiTTY != nil {
+				_ = copiarTamanhoPTY(fPaiTTY, slave)
+				sp.filtroSondagem = novoFiltroSondagemTTY()
+			}
 			cmd := exec.Command(op.Argv[0], op.Argv[1:]...)
 			if op.Cwd != "" {
 				cmd.Dir = op.Cwd
@@ -200,10 +217,24 @@ func IniciarSinkProcesso(op OpcoesReceptorProcesso) (*SinkProcesso, error) {
 				sp.ptySlave = slave // mantido para FIONREAD; fechado em Fechar/cleanup
 				saida = master
 				started = true
+				if fPaiTTY != nil {
+					if stPai, errRaw := ativarRawTTY(fPaiTTY); errRaw == nil {
+						sp.stdinPai = fPaiTTY
+						sp.stdinPaiEstado = stPai
+						if wakeR, wakeW, errPipe := os.Pipe(); errPipe == nil {
+							sp.wakeW = wakeW
+							sp.bridgeWG.Add(1)
+							go sp.ponteSondagemPai(fPaiTTY, wakeR)
+						} else {
+							sp.restaurarTTYPai()
+						}
+					}
+				}
 			} else {
 				_ = slave.Close()
 				_ = master.Close()
 				sp.usaPTY = false
+				sp.filtroSondagem = nil
 			}
 		}
 		if !started {
@@ -267,6 +298,7 @@ func IniciarSinkProcesso(op OpcoesReceptorProcesso) (*SinkProcesso, error) {
 // snapshotFimECloseSlave registra a fila de entrada no instante do término do filho e fecha o
 // slave do PTY (idempotente), liberando EOF/EIO no master sem depender de Fechar() (B4 R6).
 func (s *SinkProcesso) snapshotFimECloseSlave() {
+	s.pararPonteSondagem()
 	s.descMu.Lock()
 	defer s.descMu.Unlock()
 	if !s.bytesFimOK {
@@ -404,6 +436,11 @@ func (s *SinkProcesso) lerBruto(r io.Reader) {
 		n, err := r.Read(buf)
 		if n > 0 {
 			chunk := append([]byte(nil), buf[:n]...)
+			if s.filtroSondagem != nil {
+				// Registra sondagens pendentes ANTES de encaminhar ao TTY pai para
+				// eliminar corrida com a resposta imediata do emulador (hc).
+				s.filtroSondagem.ObservarSaidaFilho(chunk)
+			}
 			if s.stdout != nil {
 				_, _ = s.stdout.Write(chunk)
 			}
@@ -412,6 +449,65 @@ func (s *SinkProcesso) lerBruto(r io.Reader) {
 		if err != nil {
 			return
 		}
+	}
+}
+
+// ponteSondagemPai encaminha exclusivamente respostas de terminal correspondentes a sondagens
+// pendentes emitidas pelo processo filho (ex.: OSC 7501, DECRQM, Kitty keyboard, OSC 11),
+// descartando integralmente qualquer digitação livre ou Enter concorrente (C5 R8).
+func (s *SinkProcesso) ponteSondagemPai(fPai, wakeR *os.File) {
+	defer s.bridgeWG.Done()
+	defer wakeR.Close()
+	buf := make([]byte, 4096)
+	for {
+		pronto, encerrado, err := aguardarLeituraOuCancelar(int(fPai.Fd()), int(wakeR.Fd()))
+		if encerrado || err != nil || !pronto {
+			return
+		}
+		n, errR := syscall.Read(int(fPai.Fd()), buf)
+		if n <= 0 || errR != nil {
+			if errors.Is(errR, syscall.EINTR) || errors.Is(errR, syscall.EAGAIN) {
+				continue
+			}
+			return
+		}
+		permitido := s.filtroSondagem.FiltrarEntradaPai(buf[:n])
+		if len(permitido) == 0 {
+			continue
+		}
+		s.writeMu.Lock()
+		if s.ptyMaster != nil {
+			_, _ = s.ptyMaster.Write(permitido)
+		}
+		s.writeMu.Unlock()
+	}
+}
+
+func (s *SinkProcesso) restaurarTTYPai() {
+	s.restaurarPaiMu.Do(func() {
+		if s.stdinPai != nil && s.stdinPaiEstado != nil {
+			_ = restaurarTTY(s.stdinPai, s.stdinPaiEstado)
+		}
+	})
+}
+
+func (s *SinkProcesso) pararPonteSondagem() {
+	s.fecharWakeMu.Do(func() {
+		if s.wakeW != nil {
+			_ = s.wakeW.Close()
+		}
+	})
+	s.bridgeWG.Wait()
+	s.restaurarTTYPai()
+}
+
+// SincronizarTamanhoPTY propaga o tamanho atual da janela do TTY pai para o PTY interno
+// (ex.: ao receber SIGWINCH no receptor).
+func (s *SinkProcesso) SincronizarTamanhoPTY() {
+	s.descMu.Lock()
+	defer s.descMu.Unlock()
+	if s.usaPTY && s.stdinPai != nil && s.ptyMaster != nil {
+		_ = copiarTamanhoPTY(s.stdinPai, s.ptyMaster)
 	}
 }
 
@@ -589,9 +685,22 @@ func removerEco(conteudo, linhaEnviada []byte) []byte {
 
 func (s *SinkProcesso) escreverLinha(texto string) ([]byte, error) {
 	linha := texto
-	if !strings.HasSuffix(linha, "\n") {
-		linha += "\n"
+	terminador := "\n"
+	if s.usaPTY && s.ptySlave != nil {
+		s.descMu.Lock()
+		canon, errC := modoCanonicoPTY(s.ptySlave)
+		s.descMu.Unlock()
+		if errC == nil && !canon {
+			// Em modo raw (TUIs como agy), Enter é CR (\r).
+			linha = strings.TrimRight(linha, "\r\n")
+			terminador = "\r"
+		}
 	}
+	if !strings.HasSuffix(linha, terminador) {
+		linha += terminador
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	var w io.Writer = s.stdin
 	if s.usaPTY && s.ptyMaster != nil {
 		w = s.ptyMaster
@@ -749,8 +858,10 @@ func (s *SinkProcesso) EntregarAoAgente(ctx context.Context, chaveOperacao, inst
 	}
 }
 
-// Fechar encerra a entrada do processo filho (stdin ou mestre/escravo do PTY).
+// Fechar encerra a entrada do processo filho (stdin ou mestre/escravo do PTY),
+// para a ponte de sondagens sem bloqueio e restaura o termios do TTY pai.
 func (s *SinkProcesso) Fechar() error {
+	s.pararPonteSondagem()
 	if s.usaPTY && s.ptyMaster != nil {
 		s.descMu.Lock()
 		defer s.descMu.Unlock()
@@ -761,7 +872,10 @@ func (s *SinkProcesso) Fechar() error {
 		})
 		var err error
 		s.fecharMasterMu.Do(func() {
+			s.writeMu.Lock()
 			err = s.ptyMaster.Close()
+			s.ptyMaster = nil
+			s.writeMu.Unlock()
 		})
 		return err
 	}
