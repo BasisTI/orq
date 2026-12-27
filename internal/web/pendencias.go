@@ -277,91 +277,32 @@ func (s *Servidor) corpo(w http.ResponseWriter, r *http.Request) {
 	s.pagina(w, http.StatusOK, "pend-corpo", d)
 }
 
-// pagerDados representa os controles de paginação da lista de pendências (também usado em OOB).
+// pagerDados representa os controles de paginação da lista de pendências.
 type pagerDados struct {
 	Pagina, Paginas   int
 	Anterior, Proxima string
 	Oob               bool
 }
 
-// insercaoPend representa uma faixa contígua de itens inseridos via hx-swap-oob mirando sempre
-// uma âncora que já existe no DOM ("beforebegin:#<sobrev>" ou "beforeend:#lista-esp").
-type insercaoPend struct {
-	Oob   string
-	Itens []PendItem
-}
-
-// respostaDados é o que o modelo "resposta" recebe: o item respondido e as contagens/diff que
-// mudaram (spec §5.3).
+// respostaDados é o que o modelo "resposta" recebe: o item respondido e as atualizações OOB
+// conforme a aba em que a pessoa está (spec §5.3).
 type respostaDados struct {
 	Item PendItem
 	// Principal: o item é a resposta principal (o outerHTML do closest .pend o troca no lugar);
-	// falso na aba Atuais quando o item saiu de não respondidas (outerHTML vazio o remove).
+	// falso na aba Atuais, onde a seção inteira #pend-atuais-sec vai via OOB (redesenho A1).
 	Principal bool
-	// AtualizarAtuais aplica o diff determinístico da leitura fresca PaginaPendenciasWeb no DOM:
-	// remove IDs que saíram, insere faltantes na posição exata de v.Itens sem tocar nos <details>
-	// sobreviventes, e atualiza #grupo-n-esp (v.Total), #vazio-esp e #pend-pager.
-	AtualizarAtuais bool
-	RemoverIDs      []string
-	Insercoes       []insercaoPend
-	Pager           *pagerDados
+	// SecaoAtuais substitui o contêiner único #pend-atuais-sec por OOB outerHTML na aba Atuais,
+	// garantindo lista, ordem, versões, total e paginador idênticos à leitura fresca do servidor.
+	SecaoAtuais *SecaoAtuais
 	// VivoOob reatualiza #vivo quando a página efetiva mudou (ex.: página 2 -> página 1).
 	VivoOob *Pendencias
 	// Comp é a composição exata dos itens renderizados após o POST (v.Composicao()).
 	Comp     string
-	NEsp     int
-	VazioEsp bool
 	AbaPend  *Aba
 	Situacao *SituacaoVista
 	Onda     *OndaVista
 	US       *USVista
 	Aviso    string
-}
-
-// diffListaAtuais calcula, sem heurísticas, as remoções e inserções OOB necessárias para levar
-// os anchors do DOM atual (compItens) exatamente à lista ordenada v.Itens do servidor, sem tocar
-// nos <details> que permanecem na página (preservando rascunhos e foco).
-func diffListaAtuais(compItens []string, alvoAnchor string, alvoPermanece bool, novos []PendItem) (removerIDs []string, insercoes []insercaoPend) {
-	emAlvo := make(map[string]bool, len(novos))
-	for _, it := range novos {
-		emAlvo[it.Anchor] = true
-	}
-	sobrev := make(map[string]bool, len(compItens))
-	for _, x := range compItens {
-		anc, _, _ := strings.Cut(x, ":")
-		if anc == "" {
-			continue
-		}
-		if anc == alvoAnchor {
-			if alvoPermanece && emAlvo[anc] {
-				sobrev[anc] = true
-			}
-			continue
-		}
-		if emAlvo[anc] {
-			sobrev[anc] = true
-		} else {
-			removerIDs = append(removerIDs, anc)
-		}
-	}
-	// Agrupa cada faixa contígua de itens faltantes em um único OOB mirando sempre uma âncora
-	// que já existe no DOM (o próximo sobrevivente, via beforebegin:#<anc>, ou o fim da lista,
-	// via beforeend:#lista-esp), garantindo ordem idêntica a novos sem encadear OOBs.
-	var bloco []PendItem
-	for _, it := range novos {
-		if sobrev[it.Anchor] {
-			if len(bloco) > 0 {
-				insercoes = append(insercoes, insercaoPend{Oob: "beforebegin:#" + it.Anchor, Itens: bloco})
-				bloco = nil
-			}
-			continue
-		}
-		bloco = append(bloco, it)
-	}
-	if len(bloco) > 0 {
-		insercoes = append(insercoes, insercaoPend{Oob: "beforeend:#lista-esp", Itens: bloco})
-	}
-	return removerIDs, insercoes
 }
 
 // respostaFragmento responde o POST com HX-Request: o item respondido e as contagens, escolhidas
@@ -407,26 +348,19 @@ func (s *Servidor) respostaFragmento(w http.ResponseWriter, r *http.Request, p c
 				// Na aba Histórico, o item permanece no lugar atualizado (respondida, ou aberta se lote parcial).
 				d.Principal = true
 				if ok && cAba == central.AbaPendenciasHistorico {
-					itens = atualizarEstadoComp(itens, d.Item.Anchor, d.Item.Estado)
+					itens = atualizarEstadoComp(itens, d.Item.Anchor, d.Item.Estado, d.Item.Versao)
 					d.Comp = montarComp(cAba, cPag, itens)
 				} else {
 					d.Comp = v.Composicao()
 				}
 			} else {
-				// Na aba Atuais: reconcilia exatamente com v (leitura fresca do servidor) via diff
-				// determinístico por identidade, sem destruir <details> sobreviventes e sem heurísticas.
-				alvoPermanece := loteParcial
-				d.Principal = alvoPermanece
-				d.AtualizarAtuais = true
-				d.NEsp = v.Total
-				d.VazioEsp = v.Total == 0
-				pgr := v.Pager()
-				pgr.Oob = true
-				d.Pager = &pgr
+				// Redesenho A1: em Atuais, devolve a seção única #pend-atuais-sec inteira via OOB
+				// a partir da leitura fresca do servidor, sem emitir item solto como Principal.
+				d.Principal = false
+				sec := v.SecaoAtuais()
+				sec.Oob = true
+				d.SecaoAtuais = &sec
 				d.Comp = v.Composicao()
-				if ok && cAba == central.AbaPendenciasAtuais {
-					d.RemoverIDs, d.Insercoes = diffListaAtuais(itens, d.Item.Anchor, alvoPermanece, v.Itens)
-				}
 				if f.Pagina != v.Pagina || pag.Normalizado {
 					w.Header().Set("HX-Replace-Url", v.URL())
 					d.VivoOob = &v
@@ -476,23 +410,13 @@ func abaPendencias(abas []Aba) *Aba {
 	return nil
 }
 
-func removerAnchorComp(itens []string, anchor string) []string {
+func atualizarEstadoComp(itens []string, anchor, estado string, versao int) []string {
 	prefixo := anchor + ":"
-	out := make([]string, 0, len(itens))
-	for _, x := range itens {
-		if !strings.HasPrefix(x, prefixo) {
-			out = append(out, x)
-		}
-	}
-	return out
-}
-
-func atualizarEstadoComp(itens []string, anchor, estado string) []string {
-	prefixo := anchor + ":"
+	novo := prefixo + estado + ":" + strconv.Itoa(versao)
 	out := make([]string, len(itens))
 	for i, x := range itens {
 		if strings.HasPrefix(x, prefixo) {
-			out[i] = prefixo + estado
+			out[i] = novo
 		} else {
 			out[i] = x
 		}

@@ -741,13 +741,32 @@ func hashPendencias(p Pendencias) string {
 	return hex.EncodeToString(h.Sum(nil))[:12]
 }
 
-// Composicao identifica a aba, a página e os itens (anchor:estado) atualmente renderizados no DOM.
-// O POST a atualiza apenas com a mudança que ele mesmo aplicou ao DOM; qualquer mudança externa
-// continua diferente e o /vivo avisa.
+// SecaoAtuais representa o contêiner único da aba Atuais (#pend-atuais-sec), renderizado na
+// carga inicial e devolvido inteiro via hx-swap-oob="outerHTML" nos POSTs de Atuais (redesenho A1).
+type SecaoAtuais struct {
+	Pagina int
+	NEsp   int
+	Itens  []PendItem
+	Pager  pagerDados
+	Oob    bool
+}
+
+// SecaoAtuais devolve os dados do contêiner único da aba Atuais.
+func (p Pendencias) SecaoAtuais() SecaoAtuais {
+	return SecaoAtuais{
+		Pagina: p.Pagina,
+		NEsp:   p.NEsp(),
+		Itens:  p.Itens,
+		Pager:  p.Pager(),
+	}
+}
+
+// Composicao identifica a aba, a página e os itens (anchor:estado:versao) atualmente renderizados no DOM.
+// No /vivo, o navegador recalcula este mesmo formato a partir do DOM real e o envia no parâmetro comp.
 func (p Pendencias) Composicao() string {
 	itens := make([]string, 0, len(p.Itens))
 	for _, it := range p.Itens {
-		itens = append(itens, it.Anchor+":"+it.Estado)
+		itens = append(itens, it.Anchor+":"+it.Estado+":"+strconv.Itoa(it.Versao))
 	}
 	return montarComp(p.Aba, p.Pagina, itens)
 }

@@ -789,3 +789,139 @@ func TestNavegadorR3MatrizVariantesELayout(t *testing.T) {
 		t.Error(p)
 	}
 }
+
+// TestNavegadorR4RedesenhoA1 valida no Chromium real as variantes V8, V9, V10, V11 e a paridade
+// exata Go x JS de composicaoPendenciasDoDom() do redesenho A1.
+func TestNavegadorR4RedesenhoA1(t *testing.T) {
+	pw, chrome := ferramentasDoNavegador(t)
+	ctx := context.Background()
+	baseT := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+
+	st := abrirStore(t)
+	st.Now = func() time.Time { return baseT }
+	uAna, err := st.GarantirUsuario(ctx, "ana", "Ana Silva")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxAna := central.ComUsuario(ctx, uAna)
+
+	criarOnda := func(proj string, ref int) {
+		co, err := st.RegistrarCoord(ctxAna, central.Registro{Nome: "c-" + proj, Projeto: proj})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.CriarOnda(ctxAna, co, central.NovaOnda{Titulo: "Onda " + proj, US: []refs.US{{Projeto: proj, Ref: ref}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	itensLote := []central.NovoItemPendencia{
+		{Codigo: "escopo_a", Titulo: "Escolha A", Efeito: "Muda A", Recomendacao: "Op 1", Opcoes: []central.Opcao{{ID: 1, Titulo: "A1"}, {ID: 2, Titulo: "A2"}}},
+		{Codigo: "risco_b", Titulo: "Escolha B", Efeito: "Muda B", Recomendacao: "Op 1", Opcoes: []central.Opcao{{ID: 1, Titulo: "B1"}, {ID: 2, Titulo: "B2"}}},
+		{Codigo: "negocio_c", Titulo: "Escolha C", Efeito: "Muda C", Recomendacao: "Op 1", Opcoes: []central.Opcao{{ID: 1, Titulo: "C1"}, {ID: 2, Titulo: "C2"}}},
+	}
+
+	// V8a: saida/10 com 20 abertas (P1..P20).
+	criarOnda("saida", 10)
+	for i := 1; i <= 20; i++ {
+		st.Now = func() time.Time { return baseT.Add(time.Duration(i) * time.Second) }
+		if _, err := st.AbrirPendencia(ctxAna, nil, refs.US{Projeto: "saida", Ref: 10}, "duvida", fmt.Sprintf("saida-%02d", i), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// V8b: retida/10 com 3 abertas (P1..P3).
+	criarOnda("retida", 10)
+	for i := 1; i <= 3; i++ {
+		st.Now = func() time.Time { return baseT.Add(time.Duration(100+i) * time.Second) }
+		if _, err := st.AbrirPendencia(ctxAna, nil, refs.US{Projeto: "retida", Ref: 10}, "duvida", fmt.Sprintf("retida-%02d", i), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// V9: borda/15 com 20 abertas, sendo P2 um lote de 3 decisoes.
+	criarOnda("borda", 15)
+	for i := 1; i <= 20; i++ {
+		st.Now = func() time.Time { return baseT.Add(time.Duration(200+i) * time.Second) }
+		if i == 2 {
+			if _, err := st.RegistrarPendencia(ctxAna, central.NovaPendencia{
+				US: refs.US{Projeto: "borda", Ref: 15}, Tipo: "decisao", Titulo: "Lote borda P2", Autor: "coord", Detalhe: "det lote", Slug: "borda-lote",
+				Lote:  &central.LotePendencia{PRURL: "https://github.com/BasisTI/orq/pull/17", Ciclo: 1, Rodada: 4},
+				Itens: itensLote,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if _, err := st.AbrirPendencia(ctxAna, nil, refs.US{Projeto: "borda", Ref: 15}, "duvida", fmt.Sprintf("borda-%02d", i), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// V10: externo/15 com 15 abertas, sendo P2 um lote de 3 decisoes.
+	criarOnda("externo", 15)
+	for i := 1; i <= 15; i++ {
+		st.Now = func() time.Time { return baseT.Add(time.Duration(300+i) * time.Second) }
+		if i == 2 {
+			if _, err := st.RegistrarPendencia(ctxAna, central.NovaPendencia{
+				US: refs.US{Projeto: "externo", Ref: 15}, Tipo: "decisao", Titulo: "Lote externo P2", Autor: "coord", Detalhe: "det lote", Slug: "externo-lote",
+				Lote:  &central.LotePendencia{PRURL: "https://github.com/BasisTI/orq/pull/17", Ciclo: 1, Rodada: 4},
+				Itens: itensLote,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if _, err := st.AbrirPendencia(ctxAna, nil, refs.US{Projeto: "externo", Ref: 15}, "duvida", fmt.Sprintf("externo-%02d", i), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st.Now = time.Now
+	base := servirNoNavegador(t, st, nil)
+
+	// Controle para abrir novas pendencias em tempo real (V8a e V9).
+	muxCtrl := http.NewServeMux()
+	muxCtrl.HandleFunc("/nova", func(w http.ResponseWriter, r *http.Request) {
+		proj := r.URL.Query().Get("proj")
+		ref, _ := strconv.Atoi(r.URL.Query().Get("ref"))
+		qtd, _ := strconv.Atoi(r.URL.Query().Get("qtd"))
+		for i := 0; i < qtd; i++ {
+			if _, err := st.AbrirPendencia(ctxAna, nil, refs.US{Projeto: proj, Ref: ref}, "duvida", fmt.Sprintf("%s-nova-%d", proj, i+1), ""); err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+		}
+	})
+	lCtrl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCtrl := &http.Server{Handler: muxCtrl}
+	go srvCtrl.Serve(lCtrl)
+	t.Cleanup(func() { _ = srvCtrl.Close() })
+	ctrl := "http://" + lCtrl.Addr().String()
+
+	// V11: store com 8 projetos e 100 pendencias abertas em trabalhe-conosco (badge "100").
+	stCem := abrirStore(t)
+	baseCem := servirNoNavegador(t, stCem, nil)
+	ctxCem := daAna(t, ctx, stCem)
+	for i, proj := range []string{"colabora-dados", "ecm", "identity-hub", "infra-2025", "liven-painel", "orq", "plataforma-iac", "trabalhe-conosco"} {
+		co, err := stCem.RegistrarCoord(ctxCem, central.Registro{Nome: fmt.Sprintf("cc-%d", i+1), Pane: fmt.Sprintf("wA:p%d", i+1), Projeto: proj})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stCem.CriarOnda(ctxCem, co, central.NovaOnda{Titulo: "Onda " + proj, US: []refs.US{refsUS(proj, 100+i)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 1; i <= 100; i++ {
+		if _, err := stCem.AbrirPendencia(ctxCem, nil, refsUS("trabalhe-conosco", 107), "duvida", fmt.Sprintf("cem-%03d", i), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	env := []string{"ORQ_PLAYWRIGHT=" + pw, "ORQ_CHROMIUM=" + chrome}
+	r := rodarNode(t, env, "r4_redesenho.mjs", base, ctrl, baseCem)
+	for _, p := range r.Problemas {
+		t.Error(p)
+	}
+}

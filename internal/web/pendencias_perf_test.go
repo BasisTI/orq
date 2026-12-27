@@ -543,7 +543,7 @@ func TestPendenciasDesempenhoRegressao(t *testing.T) {
 			r.Header.Set("HX-Current-URL", hxAtual+"/pendencias")
 			return r
 		})
-		if codeR != http.StatusOK || !strings.Contains(bodyR, `id="grupo-n-esp" hx-swap-oob="true">15<`) || strings.Contains(bodyR, `id="lista-resp"`) {
+		if codeR != http.StatusOK || !strings.Contains(bodyR, `id="pend-atuais-sec" data-pagina="1" hx-swap-oob="outerHTML"`) || !strings.Contains(bodyR, `id="grupo-n-esp">15<`) || strings.Contains(bodyR, `id="lista-resp"`) {
 			t.Fatalf("POST responder em onda encerrada falhou: code=%d body=%s", codeR, bodyR)
 		}
 		t.Logf("[post_responder_pendencias] DEPOIS: queries=%d tempo=%s", qR, formatarTemposMS([]time.Duration{dR}))

@@ -373,23 +373,13 @@ func TestPostComHXRequestNaAbaPendencias(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("status %d\n%s", w.Code, html)
 	}
-	// A resposta principal é vazia (o outerHTML remove o item de cima): tudo é oob.
-	principal := html
-	for _, re := range []string{
-		`(?s)<nav id="pend-pager"[^>]*hx-swap-oob="true">.*?</nav>`,
-		`<span [^>]*hx-swap-oob="true">[^<]*</span>`,
-		`<p id="vazio-[a-z]+"[^>]*hx-swap-oob="true">[^<]*</p>`,
-		`<div id="[a-z]+"[^>]*hx-swap-oob="true"[^>]*>[^<]*</div>`,
-		`<input type="hidden" id="comp"[^>]*>`,
-	} {
-		principal = regexp.MustCompile(re).ReplaceAllString(principal, "")
+	// Na aba Atuais (redesenho A1), a resposta principal é vazia e o servidor devolve a seção única
+	// #pend-atuais-sec por OOB outerHTML (contagem, lista, estado vazio e paginador) mais #comp, #aba-n-pendencias e #aviso.
+	if !strings.HasPrefix(strings.TrimSpace(html), `<div id="pend-atuais-sec" data-pagina="1" hx-swap-oob="outerHTML">`) {
+		t.Errorf("resposta em Atuais não começa pela seção OOB #pend-atuais-sec:\n%s", html)
 	}
-	if strings.TrimSpace(principal) != "" {
-		t.Errorf("a resposta principal não é vazia:\n%s", principal)
-	}
-	// Na aba Atuais, o item sai da lista (principal vazia) e não há #lista-resp.
-	naoContem(t, html, `afterbegin:#lista-resp`, `id="grupo-n-resp"`)
-	contem(t, html, `id="grupo-n-esp" hx-swap-oob="true">0<`, `id="aba-n-pendencias"`)
+	naoContem(t, html, `afterbegin:#lista-resp`, `id="grupo-n-resp"`, `<details class="pend`)
+	contem(t, html, `id="grupo-n-esp">0<`, `id="aba-n-pendencias"`)
 	if m := regexp.MustCompile(`<p id="vazio-esp"[^>]*>`).FindString(html); m == "" || strings.Contains(m, "hidden") {
 		t.Errorf("o grupo esperando ficou vazio e a frase não aparece: %q", m)
 	}
@@ -436,27 +426,31 @@ func TestPostPublicaSoAComposicaoDaPagina(t *testing.T) {
 	if w.Code != 200 || m == nil {
 		t.Fatalf("POST = %d\n%s", w.Code, html)
 	}
-	// A pendência recém-chegada (78-3) é inserida no topo (antes de 78-2) e entra em #comp e no total.
+	// A seção #pend-atuais-sec OOB traz 78-3 antes de 78-2, total 2 e #comp com versão.
 	contem(t, html,
-		`hx-swap-oob="beforebegin:#pend-nuvem-78-2"`,
+		`<div id="pend-atuais-sec" data-pagina="1" hx-swap-oob="outerHTML">`,
 		`id="pend-nuvem-78-3"`,
-		`id="grupo-n-esp" hx-swap-oob="true">2<`,
+		`id="pend-nuvem-78-2"`,
+		`id="grupo-n-esp">2<`,
 	)
-	if !strings.Contains(m[1], "pend-nuvem-78-3") {
-		t.Fatalf("o #comp não incluiu a pendência reconciliada: %s", m[1])
+	if strings.Index(html, `id="pend-nuvem-78-3"`) >= strings.Index(html, `id="pend-nuvem-78-2"`) {
+		t.Errorf("78-3 (mais recente) não aparece antes de 78-2 na seção OOB")
 	}
-	naoContem(t, html, `afterbegin:#lista-resp`, `grupo-n-resp`, `id="pend-nuvem-78-2"`)
+	if !strings.Contains(m[1], "pend-nuvem-78-3:aberta:0") {
+		t.Fatalf("o #comp não incluiu a pendência reconciliada com versão: %s", m[1])
+	}
+	naoContem(t, html, `afterbegin:#lista-resp`, `grupo-n-resp`, `id="pend-nuvem-78-1"`)
 	// O ciclo seguinte, com a composição reconciliada pelo POST, fica Igual (sem aviso espúrio).
 	q := pagina
 	q.Set("comp", stdhtml.UnescapeString(m[1]))
 	_, h, _ := c.vivo(q, atual)
 	naoContem(t, h, "A lista mudou")
-	// Na aba Histórico, responder um item atualiza o estado no lugar e na composição.
+	// Na aba Histórico, responder um item atualiza o estado e versão no lugar e na composição.
 	atualHist := "/pendencias?aba=historico&onda=3"
 	oldHist := queryDaPagina(t, c, atualHist)
 	w = c.f.hx("POST", "/p/faturamento/513/1/responder", atualHist, form(url.Values{"texto": {"via historico"}, "comp": {oldHist.Get("comp")}}))
 	h = corpo(w)
-	contem(t, h, `id="pend-faturamento-513-1"`, `data-estado="respondida"`, `pend-faturamento-513-1:respondida`)
+	contem(t, h, `id="pend-faturamento-513-1"`, `data-estado="respondida"`, `pend-faturamento-513-1:respondida:1`)
 	naoContem(t, h, "afterbegin", "grupo-n-")
 	// Composição inválida é ignorada, sem erro.
 	w = c.f.hx("POST", "/p/faturamento/513/1/responder", "/pendencias?onda=3", form(url.Values{"texto": {"x"}, "comp": {"<script>"}}))
@@ -703,7 +697,8 @@ func TestPendenciasContextoListaDetalhesEOOB(t *testing.T) {
 		t.Fatalf("POST responder = %d", w.Code)
 	}
 	contem(t, corpo(w),
-		`id="grupo-n-esp" hx-swap-oob="true">1<`,
+		`id="pend-atuais-sec" data-pagina="1" hx-swap-oob="outerHTML"`,
+		`id="grupo-n-esp">1<`,
 		`id="aba-n-pendencias"`,
 	)
 	naoContem(t, corpo(w), `afterbegin:#lista-resp`, `id="grupo-n-resp"`, "selo-dono")
@@ -850,7 +845,8 @@ func TestPendenciaEmOndaEncerradaSemSnapshotCompleto(t *testing.T) {
 		t.Fatalf("POST responder = %d", w.Code)
 	}
 	contem(t, corpo(w),
-		`id="grupo-n-esp" hx-swap-oob="true">1<`,
+		`id="pend-atuais-sec" data-pagina="1" hx-swap-oob="outerHTML"`,
+		`id="grupo-n-esp">1<`,
 		`id="aba-n-pendencias"`,
 	)
 	naoContem(t, corpo(w), `afterbegin:#lista-resp`, "selo-dono")
@@ -992,15 +988,17 @@ func TestR2LoteParcialECompletoEmAtuais(t *testing.T) {
 	}
 	htmlParcial := corpo(wParcial)
 	contem(t, htmlParcial,
+		`<div id="pend-atuais-sec" data-pagina="1" hx-swap-oob="outerHTML">`,
 		`id="pend-orq-15-2"`,
 		`data-estado="aberta"`,
+		`data-versao="1"`,
 		`Resposta parcial enviada`,
-		`id="grupo-n-esp" hx-swap-oob="true">2<`,
+		`id="grupo-n-esp">2<`,
 		`id="aba-n-pendencias" hx-swap-oob="true">2<`,
 	)
 	mComp := compRe.FindStringSubmatch(htmlParcial)
-	if mComp == nil || !strings.Contains(mComp[1], "pend-orq-15-2:aberta") {
-		t.Fatalf("lote parcial removeu item do #comp: %v", mComp)
+	if mComp == nil || !strings.Contains(mComp[1], "pend-orq-15-2:aberta:1") {
+		t.Fatalf("lote parcial removeu item ou versão do #comp: %v", mComp)
 	}
 	// /vivo imediatamente seguinte não pode acusar divergência falsa.
 	qVivo := qAntes
@@ -1020,10 +1018,11 @@ func TestR2LoteParcialECompletoEmAtuais(t *testing.T) {
 	}
 	htmlComp := corpo(wComp)
 	contem(t, htmlComp,
-		`id="grupo-n-esp" hx-swap-oob="true">1<`,
+		`<div id="pend-atuais-sec" data-pagina="1" hx-swap-oob="outerHTML">`,
+		`id="grupo-n-esp">1<`,
 		`id="aba-n-pendencias" hx-swap-oob="true">1<`,
 	)
-	naoContem(t, htmlComp, `<details class="pend`)
+	naoContem(t, htmlComp, `id="pend-orq-15-2"`)
 	mComp2 := compRe.FindStringSubmatch(htmlComp)
 	if mComp2 == nil || strings.Contains(mComp2[1], "pend-orq-15-2") {
 		t.Fatalf("lote completo ainda consta em #comp: %v", mComp2)
@@ -1072,13 +1071,13 @@ func TestR2Paginacao21Para20AposResposta(t *testing.T) {
 	}
 	h1 := corpo(w1)
 	contem(t, h1,
-		`id="grupo-n-esp" hx-swap-oob="true">20<`,
+		`<div id="pend-atuais-sec" data-pagina="1" hx-swap-oob="outerHTML">`,
+		`id="grupo-n-esp">20<`,
 		`id="pend-pager"`,
 		`página 1 de 1`,
-		`hx-swap-oob="beforeend:#lista-esp"`,
 		`id="pend-vinte-10-1"`,
 	)
-	naoContem(t, h1, `mais antigas`)
+	naoContem(t, h1, `mais antigas`, `id="pend-vinte-10-21"`)
 	m1 := compRe.FindStringSubmatch(h1)
 	if m1 == nil {
 		t.Fatalf("POST p1 sem #comp")
@@ -1088,7 +1087,7 @@ func TestR2Paginacao21Para20AposResposta(t *testing.T) {
 	naoContem(t, v1, "A lista mudou")
 
 	// (b) 21 itens, página 2 -> responde o único item (#1) da página 2:
-	// sem HX-Retarget:#pend-conteudo; usa HX-Replace-Url: /pendencias?projeto=vinte2 + diff OOB + #vivo OOB.
+	// sem HX-Retarget:#pend-conteudo; usa HX-Replace-Url: /pendencias?projeto=vinte2 + #pend-atuais-sec OOB + #vivo OOB.
 	urlP2 := "/pendencias?pagina=2&projeto=vinte2"
 	qP2 := queryDaPagina(t, c, urlP2)
 	w2 := c.f.hx("POST", "/p/vinte2/20/1/responder", urlP2, form(url.Values{"texto": {"ok p2"}, "comp": {qP2.Get("comp")}}))
@@ -1100,14 +1099,15 @@ func TestR2Paginacao21Para20AposResposta(t *testing.T) {
 	}
 	h2 := corpo(w2)
 	contem(t, h2,
-		`id="grupo-n-esp" hx-swap-oob="true">20<`,
+		`<div id="pend-atuais-sec" data-pagina="1" hx-swap-oob="outerHTML">`,
+		`id="grupo-n-esp">20<`,
 		`página 1 de 1`,
-		`<p id="vazio-esp" class="vazio-linha vazio-caixa" hidden hx-swap-oob="true">`,
+		`<p id="vazio-esp" class="vazio-linha vazio-caixa" hidden>`,
 		`<div id="vivo" hx-get="/vivo"`,
 		`hx-swap="none" hx-swap-oob="true" hidden></div>`,
 	)
 	if got := strings.Count(h2, `class="pend"`); got != 20 {
-		t.Errorf("POST p2 inseriu %d itens, quer 20", got)
+		t.Errorf("POST p2 retornou %d itens, quer 20", got)
 	}
 	m2 := compRe.FindStringSubmatch(h2)
 	if m2 == nil {
@@ -1128,8 +1128,9 @@ func TestR2Paginacao21Para20AposResposta(t *testing.T) {
 	}
 	h3 := corpo(w3)
 	contem(t, h3,
-		`id="grupo-n-esp" hx-swap-oob="true">0<`,
-		`<p id="vazio-esp" class="vazio-linha vazio-caixa" hx-swap-oob="true">Nenhuma pendência esperando para este filtro.</p>`,
+		`<div id="pend-atuais-sec" data-pagina="1" hx-swap-oob="outerHTML">`,
+		`id="grupo-n-esp">0<`,
+		`<p id="vazio-esp" class="vazio-linha vazio-caixa">Nenhuma pendência esperando para este filtro.</p>`,
 		`página 1 de 1`,
 	)
 	m3 := compRe.FindStringSubmatch(h3)
@@ -1165,9 +1166,13 @@ func TestR3MatrizVariantesV3V5V6(t *testing.T) {
 	}
 	hV3 := corpo(wV3)
 	contem(t, hV3,
-		`<div id="pend-v3-10-20" hx-swap-oob="delete"></div>`,
-		`id="grupo-n-esp" hx-swap-oob="true">18<`,
+		`<div id="pend-atuais-sec" data-pagina="1" hx-swap-oob="outerHTML">`,
+		`id="grupo-n-esp">18<`,
 	)
+	naoContem(t, hV3, `id="pend-v3-10-20"`, `id="pend-v3-10-19"`)
+	if got := strings.Count(hV3, `class="pend"`); got != 18 {
+		t.Errorf("V3 retornou %d itens, quer 18", got)
+	}
 	mV3 := compRe.FindStringSubmatch(hV3)
 	if mV3 == nil {
 		t.Fatalf("V3 sem #comp")
@@ -1177,7 +1182,7 @@ func TestR3MatrizVariantesV3V5V6(t *testing.T) {
 	naoContem(t, vv3, "A lista mudou")
 
 	// V5: 20 itens na pág. 1; chega #21 (mais recente); usuário responde #1 (mais antigo) ->
-	// #21 é inserido no topo via beforebegin:#pend-v5-20-20 (nunca beforeend), total 20, /vivo Igual.
+	// #pend-atuais-sec OOB traz #21 antes de #20, sem #1, total 20, /vivo Igual.
 	c.coord("cv5", "wA:p2", "v5", 20, "")
 	for i := 1; i <= 20; i++ {
 		c.st.Now = func() time.Time { return baseT.Add(time.Duration(100+i) * time.Second) }
@@ -1195,11 +1200,15 @@ func TestR3MatrizVariantesV3V5V6(t *testing.T) {
 	}
 	hV5 := corpo(wV5)
 	contem(t, hV5,
-		`hx-swap-oob="beforebegin:#pend-v5-20-20"`,
+		`<div id="pend-atuais-sec" data-pagina="1" hx-swap-oob="outerHTML">`,
 		`id="pend-v5-20-21"`,
-		`id="grupo-n-esp" hx-swap-oob="true">20<`,
+		`id="pend-v5-20-20"`,
+		`id="grupo-n-esp">20<`,
 	)
-	naoContem(t, hV5, `hx-swap-oob="beforeend:#lista-esp"`)
+	naoContem(t, hV5, `id="pend-v5-20-1"`)
+	if strings.Index(hV5, `id="pend-v5-20-21"`) >= strings.Index(hV5, `id="pend-v5-20-20"`) {
+		t.Errorf("V5: #21 não aparece antes de #20")
+	}
 	mV5 := compRe.FindStringSubmatch(hV5)
 	if mV5 == nil {
 		t.Fatalf("V5 sem #comp")
@@ -1208,9 +1217,9 @@ func TestR3MatrizVariantesV3V5V6(t *testing.T) {
 	_, vv5, _ := c.vivo(qV5, urlV5)
 	naoContem(t, vv5, "A lista mudou")
 
-	// V6: 22 itens (pág. 2 tem #2 e #1); outra sessão responde #10; usuário responde #1 mantendo #2 aberto ->
-	// sem HX-Retarget, HX-Replace-Url para pág. 1, #2 NÃO é removido nem reinserido (sobrevive intacto),
-	// os 19 itens acima de #2 são inseridos via beforebegin:#pend-v6-30-2, total 20, #vivo OOB, /vivo Igual.
+	// V6: 22 itens (pág. 2 tem #2 e #1); outra sessão responde #10; usuário responde #1 ->
+	// sem HX-Retarget, HX-Replace-Url para pág. 1, #pend-atuais-sec OOB com 20 itens (#22..#2 exceto #10),
+	// total 20, #vivo OOB, /vivo Igual.
 	c.coord("cv6", "wA:p3", "v6", 30, "")
 	for i := 1; i <= 22; i++ {
 		c.st.Now = func() time.Time { return baseT.Add(time.Duration(200+i) * time.Second) }
@@ -1230,15 +1239,15 @@ func TestR3MatrizVariantesV3V5V6(t *testing.T) {
 	}
 	hV6 := corpo(wV6)
 	contem(t, hV6,
-		`id="grupo-n-esp" hx-swap-oob="true">20<`,
+		`<div id="pend-atuais-sec" data-pagina="1" hx-swap-oob="outerHTML">`,
+		`id="grupo-n-esp">20<`,
 		`<div id="vivo" hx-get="/vivo"`,
 		`hx-swap="none" hx-swap-oob="true" hidden></div>`,
-		`hx-swap-oob="beforebegin:#pend-v6-30-2"`,
+		`id="pend-v6-30-2"`,
 	)
-	// P2 sobrevive intacto: não é deletado nem reinserido.
-	naoContem(t, hV6, `<div id="pend-v6-30-2" hx-swap-oob="delete">`, `id="pend-v6-30-2"`)
-	if got := strings.Count(hV6, `class="pend"`); got != 19 {
-		t.Errorf("V6 inseriu %d itens (esperado 19, pois P2 sobrevive)", got)
+	naoContem(t, hV6, `id="pend-v6-30-10"`, `id="pend-v6-30-1"`)
+	if got := strings.Count(hV6, `class="pend"`); got != 20 {
+		t.Errorf("V6 retornou %d itens, quer 20", got)
 	}
 	mV6 := compRe.FindStringSubmatch(hV6)
 	if mV6 == nil {

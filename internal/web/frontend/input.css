@@ -233,13 +233,12 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
   .abas-in a { min-height: 2.75rem; height: 100%; padding: 0 .65rem; gap: .35rem; }
   .abas-fim { margin-left: auto; }
 }
-/* No celular a faixa rola e o par Ondas+Pendências fica preso à direita num bloco indivisível
-   (US #136 / #182): padding compacto preserva alvo >= 48 px e deixa espaço para abas longas. */
+/* No celular a faixa rola horizontalmente com o par Ondas+Pendências em bloco indivisível no fluxo
+   (position: static), evitando que o contador de 3 dígitos (100+) cubra a aba ativa em 360 px. */
 @media (max-width: 759px) {
-  .abas-in { padding-right: 0; }
-  .abas-in a { padding: 0 .5rem; gap: .3rem; font-size: .92rem; }
-  .abas-fim { position: sticky; right: 0; z-index: 1; margin-left: auto; background: var(--color-base-100); border-left: 1px solid var(--linha); }
-  .abas-in[data-dir] .abas-fim::before { content: ""; position: absolute; right: calc(100% + 1px); top: 0; bottom: 0; width: 1.5rem; background: linear-gradient(to right, transparent, var(--color-base-100)); pointer-events: none; }
+  .abas-in { padding-right: 8px; }
+  .abas-in a { padding: 0 .65rem; gap: .35rem; }
+  .abas-fim { position: static; margin-left: auto; background: transparent; border-left: 0; }
 }
 
 /* ---------- página ---------- */
@@ -307,12 +306,13 @@ a.btn-primary, .btn-primary { color: var(--color-primary-content); }
 .proj-chip-2 { background: #E7F5EE; color: #165A38; border-color: #BEE2CE; }
 .proj-chip-3 { background: #F8EAF5; color: #6D1B5D; border-color: #E4C1DD; }
 
-/* abas: contagem, projeto e a borda esmaecida de quem rola no celular (o app.js marca data-esq e data-dir).
-   À direita quem indica é a aba Pendências presa (acima): a máscara a esmaeceria junto. */
+/* abas: contagem, projeto e a borda esmaecida de quem rola no celular (o app.js marca data-esq e data-dir). */
 .abas-n { font-weight: 400; color: var(--suave); background: var(--color-base-200); border-radius: 9999px; padding: 0 .5rem; font-size: .85rem; min-width: 1.5rem; text-align: center; font-variant-numeric: tabular-nums; }
 .abas-n-aviso { background: #8F5A00; color: #fff; font-weight: 700; }
 @media (max-width: 759px) {
+  .abas-in[data-dir] { mask-image: linear-gradient(to right, #000 calc(100% - 2.25rem), transparent); }
   .abas-in[data-esq] { mask-image: linear-gradient(to left, #000 calc(100% - 2.25rem), transparent); }
+  .abas-in[data-esq][data-dir] { mask-image: linear-gradient(to right, transparent, #000 2.25rem, #000 calc(100% - 2.25rem), transparent); }
 }
 
 /* layout: ondas e coluna lateral */

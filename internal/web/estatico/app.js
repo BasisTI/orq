@@ -284,10 +284,10 @@
     document.addEventListener('htmx:oobBeforeSwap', function (e) {
       var d = e.detail && e.detail.target;
       if (!d || !d.matches || !d.matches('details.pend') || !emEdicao(d)) return;
-      var novo = e.detail.fragment && e.detail.fragment.querySelector && e.detail.fragment.querySelector('details.pend');
-      // Inserção de outros itens como irmãos (beforebegin:#<d.id>) não altera nem remove d.
-      if (novo && novo.id && novo.id !== d.id) return;
+      // Em Atuais (#pend-atuais-sec), a preservação ocorre por transplante de nó vivo (A1), sem veto.
+      if (d.closest && d.closest('#pend-atuais-sec')) return;
       e.detail.shouldSwap = false;
+      var novo = e.detail.fragment && e.detail.fragment.querySelector && e.detail.fragment.querySelector('details.pend');
       marcarRetido(d, (novo && novo.getAttribute('data-estado')) || 'resolvida');
     });
     document.addEventListener('htmx:afterRequest', function (e) {
@@ -300,6 +300,75 @@
       var v = document.getElementById('vivo');
       if (v && window.htmx) window.htmx.trigger(v, 'vivo-agora');
     }, true);
+  }
+  // Redesenho A1: calcula a composição real do DOM da aba Pendências no formato exato de
+  // Pendencias.Composicao() em Go ("a:<aba>;p:<pagina>;i:<id>:<estado>:<versao>,...").
+  function composicaoPendenciasDoDom() {
+    var cont = document.getElementById('pend-conteudo');
+    if (!cont) return null;
+    var aba = cont.getAttribute('data-aba') === 'historico' ? 'historico' : 'atuais';
+    var sec = aba === 'atuais' ? document.getElementById('pend-atuais-sec') : cont;
+    var pag = (sec && sec.getAttribute('data-pagina')) || cont.getAttribute('data-pagina') || '1';
+    var lista = document.getElementById(aba === 'historico' ? 'lista-hist' : 'lista-esp');
+    var itens = [];
+    if (lista) {
+      lista.querySelectorAll(':scope > details.pend').forEach(function (d) {
+        if (!d.id) return;
+        itens.push(d.id + ':' + (d.getAttribute('data-estado') || '') + ':' + (d.getAttribute('data-versao') || '0'));
+      });
+    }
+    return 'a:' + aba + ';p:' + pag + ';i:' + itens.join(',');
+  }
+  window.orqComposicaoPendencias = composicaoPendenciasDoDom;
+  // Redesenho A1: no OOB da seção #pend-atuais-sec, transplanta nós vivos existentes de mesmo
+  // id, data-versao e data-estado para o fragmento do servidor (preservando estado aberto, edição
+  // local e foco sem veto nem duplicação), e envia no /vivo a composição real do DOM.
+  function pendenciasA1() {
+    var focoPendente = null;
+    document.addEventListener('htmx:oobBeforeSwap', function (e) {
+      var alvo = e.detail && e.detail.target;
+      if (!alvo || alvo.id !== 'pend-atuais-sec' || !e.detail.fragment) return;
+      var atuais = new Map();
+      alvo.querySelectorAll('#lista-esp > details.pend').forEach(function (d) {
+        if (d.id) atuais.set(d.id, d);
+      });
+      var ativo = document.activeElement;
+      var focoInfo = null;
+      if (ativo && alvo.contains(ativo)) {
+        focoInfo = { el: ativo, start: typeof ativo.selectionStart === 'number' ? ativo.selectionStart : null, end: typeof ativo.selectionEnd === 'number' ? ativo.selectionEnd : null };
+      }
+      var transplantouFoco = false;
+      e.detail.fragment.querySelectorAll('#lista-esp > details.pend').forEach(function (novo) {
+        var antigo = novo.id && atuais.get(novo.id);
+        if (!antigo) return;
+        if (antigo.getAttribute('data-versao') !== novo.getAttribute('data-versao')) return;
+        if (antigo.getAttribute('data-estado') !== novo.getAttribute('data-estado')) return;
+        if (focoInfo && antigo.contains(focoInfo.el)) transplantouFoco = true;
+        novo.replaceWith(antigo);
+      });
+      focoPendente = transplantouFoco ? focoInfo : null;
+    });
+    document.addEventListener('htmx:oobAfterSwap', function () {
+      if (!focoPendente) return;
+      var f = focoPendente;
+      focoPendente = null;
+      if (f.el && f.el.isConnected && typeof f.el.focus === 'function') {
+        f.el.focus({ preventScroll: true });
+        if (f.start !== null && f.end !== null && typeof f.el.setSelectionRange === 'function') {
+          try { f.el.setSelectionRange(f.start, f.end); } catch (_) {}
+        }
+      }
+    });
+    document.addEventListener('htmx:configRequest', function (e) {
+      var elt = e.detail && e.detail.elt;
+      if (!elt || elt.id !== 'vivo') return;
+      var comp = composicaoPendenciasDoDom();
+      if (comp === null) return;
+      var params = e.detail.parameters;
+      if (!params) return;
+      if (typeof FormData !== 'undefined' && params instanceof FormData) params.set('comp', comp);
+      else params.comp = comp;
+    });
   }
   // Páginas e filtros concorrem pela vista. Cada corpo de pendência tem sua
   // própria vaga. A identidade do objeto distingue até duas leituras da mesma URL.
@@ -956,6 +1025,7 @@
   }
   consultas(envios());
   retencao();
+  pendenciasA1();
   copiar();
   filtroOndaDigitos();
   window.addEventListener('hashchange', abrirAlvo);

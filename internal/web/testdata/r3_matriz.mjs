@@ -236,11 +236,19 @@ await conferirParDesktop(base0, 1440, '0proj');
 await conferirParDesktop(base1, 1280, '1proj');
 await conferirParDesktop(base1, 1440, '1proj');
 
-// ---- R2 Serio 3 (Mobile 360 e 390): elementFromPoint e clique real em Ondas e Pendencias
+// ---- R2 Serio 3 / R4 Menor 2 (Mobile 360 e 390): aba ativa sem sobreposicao + elementFromPoint e clique real em Ondas e Pendencias
 for (const larg of [360, 390]) {
   const { ctx, pagina } = await abrir({ w: larg, h: 844, mobile: true });
   await pagina.goto(base8 + '/projeto/trabalhe-conosco', { waitUntil: 'networkidle' });
   await pagina.evaluate(() => document.fonts.ready);
+  const ativa = await pagina.evaluate(() => {
+    const at = document.querySelector('.abas-in a[aria-current="page"]').getBoundingClientRect();
+    const fim = document.querySelector('.abas-fim').getBoundingClientRect();
+    return { esq: at.left, dir: at.right, fimEsq: fim.left, larg: document.documentElement.clientWidth };
+  });
+  if (ativa.esq < -1 || ativa.dir > ativa.larg + 1 || ativa.dir > ativa.fimEsq + 1) falha(`mobile@${larg} aba ativa cortada: ${JSON.stringify(ativa)}`);
+
+  await pagina.locator('.abas-fim a[href="/pendencias"]').scrollIntoViewIfNeeded();
   const hit = await pagina.evaluate(() => {
     const testa = (sel) => {
       const el = document.querySelector(sel);
@@ -249,20 +257,18 @@ for (const larg of [360, 390]) {
       const alvo = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
       return { ok: !!alvo && (alvo === el || el.contains(alvo)), esq: r.left, dir: r.right, alt: r.height };
     };
-    const at = document.querySelector('.abas-in a[aria-current="page"]').getBoundingClientRect();
-    const fim = document.querySelector('.abas-fim').getBoundingClientRect();
     return {
       ondas: testa('.abas-fim a[href="/ondas"]'),
       pend: testa('.abas-fim a[href="/pendencias"]'),
-      ativa: { esq: at.left, dir: at.right, fimEsq: fim.left },
     };
   });
   if (!hit.ondas.ok || !hit.pend.ok) falha(`mobile@${larg} elementFromPoint: ${JSON.stringify(hit)}`);
-  if (hit.ativa.esq < -1 || hit.ativa.dir > hit.ativa.fimEsq + 1) falha(`mobile@${larg} aba ativa cortada: ${JSON.stringify(hit.ativa)}`);
 
   // Clique real em Ondas navega para /ondas.
+  await pagina.locator('.abas-fim a[href="/ondas"]').scrollIntoViewIfNeeded();
   await Promise.all([pagina.waitForURL('**/ondas'), pagina.locator('.abas-fim a[href="/ondas"]').click()]);
   // Clique real em Pendencias navega para /pendencias.
+  await pagina.locator('.abas-fim a[href="/pendencias"]').scrollIntoViewIfNeeded();
   await Promise.all([pagina.waitForURL('**/pendencias'), pagina.locator('.abas-fim a[href="/pendencias"]').click()]);
   await ctx.close();
 }

@@ -39,7 +39,14 @@
 {{if .Trocar}}<p class="resp-anterior">Trocando a resposta de {{.Resposta.Por}} ({{.Resposta.Idade}}). A anterior fica no histórico.</p>{{end}}
 {{template "form-resp" .}}{{end}}{{end}}
 
-{{define "pend-conteudo"}}<section id="pend-conteudo" class="pend-conteudo" data-aba="{{.Aba}}">
+{{define "pend-atuais-sec"}}<div id="pend-atuais-sec" data-pagina="{{.Pagina}}"{{if .Oob}} hx-swap-oob="outerHTML"{{end}}>
+<section class="grupo" aria-labelledby="t-esp"><h2 id="t-esp" class="grupo-t">Esperando você <span class="grupo-n" id="grupo-n-esp">{{.NEsp}}</span></h2>
+<div id="lista-esp" class="pend-lista">{{range .Itens}}{{template "pend" .}}{{end}}</div>
+<p id="vazio-esp" class="vazio-linha vazio-caixa"{{if .Itens}} hidden{{end}}>Nenhuma pendência esperando para este filtro.</p></section>
+{{template "pend-pager" .Pager}}
+</div>{{end}}
+
+{{define "pend-conteudo"}}<section id="pend-conteudo" class="pend-conteudo" data-aba="{{.Aba}}" data-pagina="{{.Pagina}}">
 <nav class="pend-abas" aria-label="Visão das pendências"><ul>
 <li><a href="{{.HrefAtuais}}"{{if not .EhHistorico}} aria-current="page"{{end}}>Atuais</a></li>
 <li><a href="{{.HrefHistorico}}"{{if .EhHistorico}} aria-current="page"{{end}}>Histórico</a></li>
@@ -53,6 +60,7 @@
 <section class="grupo" aria-labelledby="t-hist"><h2 id="t-hist" class="grupo-t">Histórico <span class="grupo-n" id="grupo-n-hist">{{.NHist}}</span></h2>
 <div id="lista-hist" class="pend-lista">{{range .Itens}}{{template "pend" .}}{{end}}</div>
 <p id="vazio-hist" class="vazio-linha vazio-caixa"{{if .Itens}} hidden{{end}}>Nenhuma pendência encontrada para este filtro.</p></section>
+{{template "pend-pager" .Pager}}
 {{else}}<form class="filtros{{if .Gerente}} filtros-dono{{end}}" id="filtros" method="get" action="/pendencias" aria-label="Filtros das pendências">
 {{if .Gerente}}<label class="filtro"><span class="filtro-rot">Usuário</span><select id="f-usuario" name="usuario" class="select select-bordered w-full" hx-get="/pendencias" hx-trigger="change" hx-include="closest form" hx-params="usuario" hx-sync="closest form:replace" hx-target="#pend-conteudo" hx-swap="outerHTML settle:0ms" hx-push-url="true"><option value="">todos</option>{{range .Usuarios}}<option value="{{.Valor}}"{{if .Sel}} selected{{end}}>{{.Rotulo}}</option>{{end}}</select></label>
 {{end}}<label class="filtro"><span class="filtro-rot">Projeto</span><select id="f-projeto" name="projeto" class="select select-bordered w-full" hx-get="/pendencias" hx-trigger="change" hx-include="closest form" hx-params="usuario,projeto" hx-sync="closest form:replace" hx-target="#pend-conteudo" hx-swap="outerHTML settle:0ms" hx-push-url="true"><option value="">todos</option>{{range .Projetos}}<option value="{{.Valor}}"{{if .Sel}} selected{{end}}>{{.Rotulo}}</option>{{end}}</select></label>
@@ -60,11 +68,8 @@
 <label class="filtro"><span class="filtro-rot">Onda</span><select id="f-onda" name="onda" class="select select-bordered w-full" hx-get="/pendencias" hx-trigger="change" hx-include="closest form" hx-params="usuario,projeto,coord,onda" hx-sync="closest form:replace" hx-target="#pend-conteudo" hx-swap="outerHTML settle:0ms" hx-push-url="true"><option value="">todas</option>{{range .Ondas}}<option value="{{.Valor}}"{{if .Sel}} selected{{end}}>{{.Rotulo}}</option>{{end}}</select></label>
 <noscript><button type="submit" class="btn">Filtrar</button></noscript>
 </form>
-<section class="grupo" aria-labelledby="t-esp"><h2 id="t-esp" class="grupo-t">Esperando você <span class="grupo-n" id="grupo-n-esp">{{.NEsp}}</span></h2>
-<div id="lista-esp" class="pend-lista">{{range .Itens}}{{template "pend" .}}{{end}}</div>
-<p id="vazio-esp" class="vazio-linha vazio-caixa"{{if .Itens}} hidden{{end}}>Nenhuma pendência esperando para este filtro.</p></section>
-{{end}}{{template "pend-pager" .Pager}}
-<input type="hidden" id="comp" name="comp" value="{{.Composicao}}">
+{{template "pend-atuais-sec" .SecaoAtuais}}
+{{end}}<input type="hidden" id="comp" name="comp" value="{{.Composicao}}">
 <div id="vivo" hx-get="/vivo" hx-vals="{{.Vals}}" hx-include="#comp" hx-trigger="every 30s" hx-swap="none" hidden></div>
 </section>{{end}}
 
@@ -95,18 +100,14 @@
 {{end}}{{end}}{{else}}<div id="aviso-lista" class="aviso-lista" role="status" hx-swap-oob="true">A lista mudou. <a href="">Atualizar</a></div>
 {{end}}{{end}}
 
-{{/* A resposta do POST com HX-Request (spec §5.3). Na US, na aba Histórico e em lote parcial, o
-     item atualizado e fechado é a resposta principal. Na aba Atuais, quando o item sai de não
-     respondidas, a resposta principal é vazia (outerHTML remove o item) e o diff determinístico
-     reconcilia remoções, inserções na posição exata, total, paginador, #comp e #vivo por oob. */}}
+{{/* A resposta do POST com HX-Request (spec §5.3). Na US e na aba Histórico, o item atualizado e
+     fechado é a resposta principal. Na aba Atuais (redesenho A1), a resposta principal é vazia e o
+     servidor devolve a seção única #pend-atuais-sec inteira por OOB outerHTML (contagem, lista na
+     ordem SQL, estado vazio e paginador), preservando nós vivos de mesma versão/estado via app.js. */}}
 {{define "resposta"}}{{if .Principal}}{{template "pend" .Item}}{{end}}
-{{range .RemoverIDs}}<div id="{{.}}" hx-swap-oob="delete"></div>
-{{end}}{{range .Insercoes}}<div hx-swap-oob="{{.Oob}}">{{range .Itens}}{{template "pend" .}}{{end}}</div>
-{{end}}{{if .AtualizarAtuais}}<span class="grupo-n" id="grupo-n-esp" hx-swap-oob="true">{{.NEsp}}</span>
-<p id="vazio-esp" class="vazio-linha vazio-caixa"{{if not .VazioEsp}} hidden{{end}} hx-swap-oob="true">Nenhuma pendência esperando para este filtro.</p>
-{{if .Pager}}{{template "pend-pager" .Pager}}{{end}}
-{{if .VivoOob}}<div id="vivo" hx-get="/vivo" hx-vals="{{.VivoOob.Vals}}" hx-include="#comp" hx-trigger="every 30s" hx-swap="none" hx-swap-oob="true" hidden></div>
-{{end}}{{end}}{{if .Comp}}<input type="hidden" id="comp" name="comp" value="{{.Comp}}" hx-swap-oob="true">
+{{if .SecaoAtuais}}{{template "pend-atuais-sec" .SecaoAtuais}}
+{{end}}{{if .VivoOob}}<div id="vivo" hx-get="/vivo" hx-vals="{{.VivoOob.Vals}}" hx-include="#comp" hx-trigger="every 30s" hx-swap="none" hx-swap-oob="true" hidden></div>
+{{end}}{{if .Comp}}<input type="hidden" id="comp" name="comp" value="{{.Comp}}" hx-swap-oob="true">
 {{end}}{{if .AbaPend}}{{template "aba-n" .AbaPend}}
 {{end}}{{if .Situacao}}{{template "situacao" .Situacao}}
 {{end}}{{if .Onda}}{{template "onda-barra" .Onda}}
