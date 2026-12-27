@@ -18,8 +18,8 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // Versao é a versão da API. Suba quando um método mudar de assinatura ou de sentido, inclusive
 // quando um tipo que cruza a API ganhar campo: o servidor aceita a janela móvel [VersaoMinima..Versao]
 // (versão atual e pelo menos duas versões publicadas anteriores em main) e recusa fora dela.
-// (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142; v9 inclui observação e aviso de CI 2D / orq #143; v10 inclui métricas integradas 2E com espera de CI, P50/P90 e lacunas / orq #144; v11 inclui retomada idempotente, classes de causa por PR/achado e métricas de recorrência / orq #145; v12 inclui a intervenção só de consulta e a vigência do despacho na intervenção / orq #145 R12; v13 vincula a decisão à tentativa e fornece as opções do episódio; v14 introduz janela móvel de compatibilidade, aviso antecipado e diagnóstico por componente / orq #151; v15 inclui telemetria sanitizada e consulta de consumo de ferramentas do coordenador / orq #146; v16 inclui recorrências técnicas com redesenho/escalada/impedimento, pendências consolidadas com respostas por item, reconciliação seletiva e controle durável de avisos / orq #158; v17 inclui contexto compacto da onda/US e rotas exclusivas somente leitura do pré-voo / orq #147; v18 inclui automação recuperável de despacho e transições entre implementação e revisão / orq #148; v19 inclui acompanhamento por eventos / orq #149; v20 inclui suporte ao Herdr Desktop (herdr-core/hc), domínio canônico de sessão, vínculo imutável de instância fixado na criação da onda e entrega segura de avisos e CI / orq #159.)
-const Versao = 20
+// (v7 reservada à 2B / orq #87; v8 inclui reservas 2C / orq #142; v9 inclui observação e aviso de CI 2D / orq #143; v10 inclui métricas integradas 2E com espera de CI, P50/P90 e lacunas / orq #144; v11 inclui retomada idempotente, classes de causa por PR/achado e métricas de recorrência / orq #145; v12 inclui a intervenção só de consulta e a vigência do despacho na intervenção / orq #145 R12; v13 vincula a decisão à tentativa e fornece as opções do episódio; v14 introduz janela móvel de compatibilidade, aviso antecipado e diagnóstico por componente / orq #151; v15 inclui telemetria sanitizada e consulta de consumo de ferramentas do coordenador / orq #146; v16 inclui recorrências técnicas com redesenho/escalada/impedimento, pendências consolidadas com respostas por item, reconciliação seletiva e controle durável de avisos / orq #158; v17 inclui contexto compacto da onda/US e rotas exclusivas somente leitura do pré-voo / orq #147; v18 inclui automação recuperável de despacho e transições entre implementação e revisão / orq #148; v19 inclui acompanhamento por eventos / orq #149; v20 inclui suporte ao Herdr Desktop (herdr-core/hc), domínio canônico de sessão, vínculo imutável de instância fixado na criação da onda e entrega segura de avisos e CI / orq #159; v21 inclui confirmação atômica de despacho com projeção transacional de US/telemetria e consulta explícita de capacidades CapacidadesDespacho / orq #180.)
+const Versao = 21
 
 // Rotas e cabeçalho da API.
 const (
@@ -150,7 +150,8 @@ type Central interface {
 	RegistrarDespacho(ctx context.Context, coord *central.Coordenador, reservaID int64, c central.ContratoDespacho, alvo central.AlvoDespacho) (central.ControleDespacho, error)
 	RegistrarConferenciaDespacho(ctx context.Context, coord *central.Coordenador, reservaID int64, c central.ContratoDespacho, obs central.IdentidadeObservada) (central.ResultadoConferenciaModelo, error)
 
-	// Fluxo recuperável de despacho e transições (US #148).
+	// Fluxo recuperável de despacho e transições (US #148 / #180).
+	CapacidadesDespacho(ctx context.Context) (central.CapacidadesDespacho, error)
 	PlanejarDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoPlanoDespacho) (central.PlanoDespacho, error)
 	IniciarDespachoExecucao(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoIniciarDespacho) (central.ResultadoDespachoExecucao, error)
 	ReivindicarEfeitoDespacho(ctx context.Context, coord *central.Coordenador, p central.PedidoEfeitoDespacho) (central.EfeitoDespachoLock, error)
@@ -241,7 +242,8 @@ var metodos = map[string]bool{
 	"ReservarCapacidade": true, "RenovarReserva": true, "LiberarReserva": true, "ConferirReserva": false,
 	"ListarReservas": false, "CapacidadeMaquina": false, "DefinirCapacidadeMaquina": true,
 	"RegistrarDespacho": true, "RegistrarConferenciaDespacho": true,
-	"PlanejarDespacho": false, "IniciarDespachoExecucao": true, "ReivindicarEfeitoDespacho": true, "ConcluirEfeitoDespacho": true, "VincularDestinoDespacho": true,
+	"CapacidadesDespacho": false,
+	"PlanejarDespacho":    false, "IniciarDespachoExecucao": true, "ReivindicarEfeitoDespacho": true, "ConcluirEfeitoDespacho": true, "VincularDestinoDespacho": true,
 	"AtualizarDespachoExecucao": true, "ReivindicarEnvioDespacho": true, "ConfirmarEnvioDespacho": true, "AbrirDecisaoReenvioDespacho": true,
 	"ConsultarDespachoExecucao": false, "PlanejarTransicao": false, "IniciarTransicao": true, "AtualizarTransicao": true, "ConsultarTransicaoExecucao": false,
 	"SolicitarRetomada": true, "AtualizarRetomada": true, "ListarRetomadas": false, "RegistrarIntervencaoDespacho": true, "AbrirDecisaoReenvio": true,

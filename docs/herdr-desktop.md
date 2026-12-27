@@ -96,7 +96,8 @@ Verifica:
 Antes de qualquer ensaio ou D8 assistida, confira a compatibilidade de versões entre CLI, daemon, `hc` e a Central alvo:
 1. `orq version`: verifique commit, `api` e `schema` (CLI e daemon devem falar versão aceita pelo servidor alvo);
 2. `hc --version`: confirme `hc >= 0.1.23`;
-3. `orq doctor`: se retornar `servidor_desatualizado` (ex.: Central publicada aceitando API 17–19 enquanto a CLI fala API 20), **não** confunda com falha do adaptador `hc` — use uma Central compatível (ou ensaio isolado com `apiteste`/banco descartável) sem alterar serviços compartilhados.
+3. `orq doctor`: se retornar `servidor_desatualizado` (ex.: Central publicada aceitando API 17–20 enquanto a CLI fala API 21), **não** confunda com falha do adaptador `hc` — use uma Central compatível (ou ensaio isolado com `apiteste`/banco descartável) sem alterar serviços compartilhados.
+4. **Confirmação atômica de despacho e ordem de atualização (US #180 R9):** a partir da API `21` (`VersaoAPIConfirmacaoAtomica`), `ConfirmarEnvioDespacho` projeta o status da US e grava a telemetria atomicamente na mesma transação SQL, e o cliente verifica explicitamente `CapacidadesDespacho` antes de qualquer reserva, spawn ou envio (impedindo falso sucesso contra servidor `TG-159` v20 ou colisão de versão com `main` v21–v25 que não anuncia a capacidade). Clientes anteriores na janela (`18–20`) preservam a semântica anterior no servidor novo. **Ordem obrigatória de atualização:** subir primeiro o `orq servidor` e depois atualizar os clientes/daemons (`orq upgrade`). **Rebase futuro da PR `#94` sobre `main` (API 25):** renumerar `api.Versao`, `central.VersaoAPIConfirmacaoAtomica` e o registro de `CapacidadesDespacho` juntos para a próxima versão livre de `main` (ex.: `26`), ajustando `VersaoMinima` à janela de `main`.
 
 ## Roteiro da demonstração assistida (D8 — pré-merge)
 

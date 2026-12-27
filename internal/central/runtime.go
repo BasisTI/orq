@@ -19,6 +19,24 @@ const (
 // vínculo imutável de instância do Herdr Desktop (US #159).
 const VersaoAPIDesktop = 20
 
+// VersaoAPIConfirmacaoAtomica é a menor versão de API em que ConfirmarEnvioDespacho
+// projeta o status da US e grava a telemetria atomicamente na mesma transação SQL (US #180).
+// Clientes anteriores dentro da janela de compatibilidade preservam a semântica anterior;
+// clientes novos conferem explicitamente via CapacidadesDespacho antes de qualquer envio
+// para evitar colisão silenciosa com versões homônimas de outra branch (ex.: main v21..v25).
+const VersaoAPIConfirmacaoAtomica = 21
+
+// CapacidadesDespacho anuncia explicitamente as garantias transacionais de despacho
+// suportadas pelo servidor da Central (US #180 R9).
+type CapacidadesDespacho struct {
+	ConfirmacaoAtomicaUS bool `json:"confirmacao_atomica_us"`
+}
+
+// CapacidadesDespacho devolve as garantias transacionais de despacho suportadas por esta Store.
+func (s *Store) CapacidadesDespacho(_ context.Context) (CapacidadesDespacho, error) {
+	return CapacidadesDespacho{ConfirmacaoAtomicaUS: true}, nil
+}
+
 // VinculoInstancia é uma versão imutável do vínculo do coordenador no momento do registro.
 // Toda onda criada fixa VinculoInstanciaID, e todas as reservas posteriores (despacho,
 // avisos de pendência e avisos de CI) derivam dessa versão — mesmo que um novo ocupante

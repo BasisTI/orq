@@ -2072,6 +2072,23 @@ type storeSemMarcoDespachoR7 struct {
 	suprimirPapel string
 }
 
+func (w *storeSemMarcoDespachoR7) ConfirmarEnvioDespacho(ctx context.Context, coord *central.Coordenador, u refs.US, p central.PedidoConfirmacaoEnvioDespacho) (central.DespachoExecucao, error) {
+	if p.ConfirmacaoAtomica {
+		ds, err := w.Store.ConsultarDespachoExecucao(ctx, coord, central.FiltroDespachoExecucao{US: &u})
+		if err == nil {
+			for _, d := range ds {
+				if d.ID == p.ID && d.Papel == w.suprimirPapel {
+					// Constrói o cenário histórico de envio sem marco pelo contrato anterior
+					// legítimo (ConfirmacaoAtomica=false), preservando a prova de marcos órfãos.
+					p.ConfirmacaoAtomica = false
+					break
+				}
+			}
+		}
+	}
+	return w.Store.ConfirmarEnvioDespacho(ctx, coord, u, p)
+}
+
 func (w *storeSemMarcoDespachoR7) RegistrarTelemetria(ctx context.Context, coord *central.Coordenador, u refs.US, n central.NovoEventoTelemetria) (central.ResultadoTelemetria, error) {
 	if n.Tipo == "despacho" && n.Papel != nil && *n.Papel == w.suprimirPapel {
 		return central.ResultadoTelemetria{Criado: false}, nil

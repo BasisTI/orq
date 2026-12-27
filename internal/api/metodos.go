@@ -586,6 +586,10 @@ func (c *Cliente) ReivindicarEnvioDespacho(ctx context.Context, coord *central.C
 	return um[central.ResultadoEnvioDespacho](ctx, c, "ReivindicarEnvioDespacho", coord, ref, p)
 }
 
+func (c *Cliente) CapacidadesDespacho(ctx context.Context) (central.CapacidadesDespacho, error) {
+	return um[central.CapacidadesDespacho](ctx, c, "CapacidadesDespacho")
+}
+
 func (c *Cliente) ConfirmarEnvioDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoConfirmacaoEnvioDespacho) (central.DespachoExecucao, error) {
 	return um[central.DespachoExecucao](ctx, c, "ConfirmarEnvioDespacho", coord, ref, p)
 }

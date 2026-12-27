@@ -175,6 +175,22 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		return ResultadoExecucao{}, err
 	}
 
+	// 1b. US #180 R9: confirma explicitamente ANTES de qualquer reserva, spawn ou envio que o
+	// servidor da Central suporta confirmação atômica com projeção transacional de US/telemetria.
+	// Protege contra servidor antigo (TG-159 v20) e contra colisão de número de versão com outra
+	// branch (ex.: main v21..v25 sem CapacidadesDespacho), falhando com 0 efeitos!
+	capDesp, capErr := st.CapacidadesDespacho(ctx)
+	if capErr != nil {
+		return ResultadoExecucao{}, erroConflito("servidor_desatualizado",
+			fmt.Sprintf("servidor da Central não oferece confirmação atômica de despacho (CapacidadesDespacho falhou: %v)", capErr),
+			"atualize o orq servidor antes de atualizar os clientes/daemons (orq upgrade)")
+	}
+	if !capDesp.ConfirmacaoAtomicaUS {
+		return ResultadoExecucao{}, erroConflito("servidor_desatualizado",
+			"servidor da Central não anuncia suporte à confirmação atômica de despacho (confirmacao_atomica_us=false)",
+			"atualize o orq servidor antes de executar o despacho")
+	}
+
 	coordNome := ""
 	if coord != nil {
 		coordNome = coord.Nome
@@ -281,11 +297,12 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 						if rec, ok := recibos[chaveEnv]; ok && rec.Estado == runtime.EntregaEntregue && strings.TrimSpace(rec.ReciboID) != "" && strings.TrimSpace(rec.InstanciaID) == reg.InstanciaReceptorID {
 							evid := "recibo:" + strings.TrimSpace(rec.ReciboID)
 							atual, uerr := st.ConfirmarEnvioDespacho(ctx, coord, opts.US, central.PedidoConfirmacaoEnvioDespacho{
-								ID:              ex.ID,
-								TitularExecucao: titular,
-								Resultado:       "reconciliado",
-								Evidencia:       evid,
-								SessaoObservada: reg.TentativaID,
+								ID:                 ex.ID,
+								TitularExecucao:    titular,
+								Resultado:          "reconciliado",
+								Evidencia:          evid,
+								SessaoObservada:    reg.TentativaID,
+								ConfirmacaoAtomica: true,
 							})
 							if uerr == nil {
 								res.Execucao = atual
@@ -1325,13 +1342,14 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	}
 
 	exFinal, cerr := st.ConfirmarEnvioDespacho(ctx, coord, opts.US, central.PedidoConfirmacaoEnvioDespacho{
-		ID:              ex.ID,
-		TitularExecucao: titularAtivo,
-		TokenEnvio:      reiv.TokenEnvio,
-		Resultado:       confRes,
-		Evidencia:       confEvid,
-		Motivo:          confMot,
-		SessaoObservada: confSessao,
+		ID:                 ex.ID,
+		TitularExecucao:    titularAtivo,
+		TokenEnvio:         reiv.TokenEnvio,
+		Resultado:          confRes,
+		Evidencia:          confEvid,
+		Motivo:             confMot,
+		SessaoObservada:    confSessao,
+		ConfirmacaoAtomica: true,
 	})
 	if cerr != nil {
 		return res, cerr

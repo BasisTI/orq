@@ -799,7 +799,7 @@ func TestTG180_R6_FinalizacaoIdempotenteJanelasENaoRegressao(t *testing.T) {
 				caso.avancarUS(t, c, ds[0])
 				if _, err := c.st.ConfirmarEnvioDespacho(c.ctx, &c.coord, c.us, central.PedidoConfirmacaoEnvioDespacho{
 					ID: ds[0].ID, TitularExecucao: c.opts.TitularExecucao, Resultado: "reconciliado",
-					Evidencia: "recibo:r8-test", SessaoObservada: *ds[0].SessaoID,
+					Evidencia: "recibo:r8-test", SessaoObservada: *ds[0].SessaoID, ConfirmacaoAtomica: true,
 				}); err != nil {
 					t.Fatalf("ConfirmarEnvioDespacho(reconciliado) em %s: %v", caso.nome, err)
 				}
@@ -1110,6 +1110,134 @@ func TestTG180_R7_EsperaAdministrativaEProjecaoAtomica(t *testing.T) {
 		if uPos.Status != "wait" || uPos.EsperaMotivo == nil || *uPos.EsperaMotivo != mot || len(uPos.Telemetria) != 1 || c.sink.total() != 1 {
 			t.Fatalf("espera prévia deveria ser preservada: status=%s motivo=%v eventos=%d consumos=%d",
 				uPos.Status, uPos.EsperaMotivo, len(uPos.Telemetria), c.sink.total())
+		}
+	})
+
+	// Controle invertido R8 (`entre.json` e `semMotivo.json`): coordenador coloca a US em `wait`
+	// SEM motivo (após `exec` ou direto) entre ReivindicarEnvioDespacho e ConfirmarEnvioDespacho;
+	// a ordenação persistida por evento.id preserva `wait` (com ou sem DefinirEspera depois).
+	for _, comExecAntes := range []bool{true, false} {
+		nome := "R9_entre_wait_sem_motivo_apos_exec_preservado"
+		if !comExecAntes {
+			nome = "R9_semMotivo_wait_direto_apos_envio_preservado"
+		}
+		t.Run(nome, func(t *testing.T) {
+			c := prepararWorkerOcioso(t)
+			stInt := &storeFalhaConfirmarP3{Central: c.st}
+			stInt.hookAntes = func() {
+				ds, e := c.st.ConsultarDespachoExecucao(c.ctx, &c.coord, central.FiltroDespachoExecucao{US: &c.us})
+				if e != nil || len(ds) != 1 {
+					t.Fatalf("consultar despacho: len=%d err=%v", len(ds), e)
+				}
+				if comExecAntes {
+					if _, alt, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{
+						Status: "exec", ReservaID: ds[0].ReservaID, Geracao: ds[0].ReservaGeracao,
+					}); err != nil || !alt {
+						t.Fatalf("exec explícito antes de wait: alt=%t err=%v", alt, err)
+					}
+					if _, alt, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{
+						Status: "wait", ReservaID: ds[0].ReservaID, Geracao: ds[0].ReservaGeracao,
+					}); err != nil || !alt {
+						t.Fatalf("wait explícito sem motivo: alt=%t err=%v", alt, err)
+					}
+				} else {
+					// Comando explícito sem IDs (exec -> wait sem motivo) após ReivindicarEnvioDespacho
+					// gera evento us.status com id > E_envio e deve ser preservado sem exigir motivo!
+					if _, alt, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{Status: "exec"}); err != nil || !alt {
+						t.Fatalf("exec explícito sem IDs: alt=%t err=%v", alt, err)
+					}
+					if _, alt, err := c.st.AtualizarStatus(c.ctx, &c.coord, c.us, central.MudancaStatus{Status: "wait"}); err != nil || !alt {
+						t.Fatalf("wait sem motivo sem IDs: alt=%t err=%v", alt, err)
+					}
+				}
+			}
+			ad := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+			if _, err := despacho.ExecutarDespacho(c.ctx, stInt, &c.coord, c.adaptadores(ad), c.opts); err != nil {
+				t.Fatalf("ExecutarDespacho %s: %v", nome, err)
+			}
+			_, u, err := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if u.Status != "wait" || u.EsperaMotivo != nil || len(u.Telemetria) != 1 || c.sink.total() != 1 {
+				t.Fatalf("%s: wait sem motivo deveria permanecer preservado: status=%s motivo=%v eventos=%d consumos=%d",
+					nome, u.Status, u.EsperaMotivo, len(u.Telemetria), c.sink.total())
+			}
+			// DefinirEspera posterior continua funcionando sobre a US em wait.
+			mot := "motivo posterior ao confirm"
+			uMot, altMot, errMot := c.st.DefinirEspera(c.ctx, &c.coord, c.us, &mot)
+			if errMot != nil || !altMot || uMot.Status != "wait" || uMot.EsperaMotivo == nil || *uMot.EsperaMotivo != mot {
+				t.Fatalf("%s: DefinirEspera posterior falhou: status=%s alt=%t motivo=%v err=%v", nome, uMot.Status, altMot, uMot.EsperaMotivo, errMot)
+			}
+		})
+	}
+
+	// Controle invertido R8 (`titular.json`): reconciliação direta na Store/API por titular
+	// divergente é recusada com titular_divergente sem alterar despacho nem US; em seguida o
+	// titular legítimo reconcilia, projeta US e grava 1 evento com 1 consumo!
+	t.Run("R9_reconciliacao_titular_divergente_recusada_na_store_e_legitimo_recupera", func(t *testing.T) {
+		c := prepararWorkerOcioso(t)
+		stJ1 := &storeFalhaConfirmarP3{Central: c.st, falharAntes: true}
+		ad1 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		if _, err := despacho.ExecutarDespacho(c.ctx, stJ1, &c.coord, c.adaptadores(ad1), c.opts); err == nil {
+			t.Fatal("esperada falha J1 antes da confirmação")
+		}
+		ds, _ := c.st.ConsultarDespachoExecucao(c.ctx, &c.coord, central.FiltroDespachoExecucao{US: &c.us})
+		if len(ds) != 1 || ds[0].Estado != central.DespachoEmEnvio {
+			t.Fatalf("esperado 1 despacho em_envio: %+v", ds)
+		}
+		// Tentativa de reconciliação na Store com titular divergente DEVE falhar com titular_divergente!
+		if _, errDiv := c.st.ConfirmarEnvioDespacho(c.ctx, &c.coord, c.us, central.PedidoConfirmacaoEnvioDespacho{
+			ID: ds[0].ID, TitularExecucao: "titular-intruso", Resultado: "reconciliado",
+			Evidencia: "recibo:r9-intruso", SessaoObservada: *ds[0].SessaoID,
+		}); output.AsError(errDiv).Code != "titular_divergente" {
+			t.Fatalf("reconciliado com titular divergente deveria falhar com titular_divergente, veio: %v", errDiv)
+		}
+		_, uAntes, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
+		if uAntes.Status != "wait" || len(uAntes.Telemetria) != 0 {
+			t.Fatalf("reconciliação recusada não podia alterar US nem telemetria: status=%s eventos=%d", uAntes.Status, len(uAntes.Telemetria))
+		}
+		// Agora o titular legítimo reconcilia normalmente via ExecutarDespacho (1 consumo, 1 evento, US=exec).
+		ad2 := &despacho.ExecHerdrCore{Core: c.hc, Cwd: c.opts.WorktreeDir}
+		res, err := despacho.ExecutarDespacho(c.ctx, c.st, &c.coord, c.adaptadores(ad2), c.opts)
+		if err != nil || !res.Reconciliada || res.EstadoFinal != central.DespachoEnviado || c.sink.total() != 1 {
+			t.Fatalf("recuperação pelo titular legítimo falhou: res=%+v err=%v consumos=%d", res, err, c.sink.total())
+		}
+		_, uPos, _ := c.st.LocalizarUS(c.ctx, &c.coord, c.us)
+		if uPos.Status != "exec" || uPos.PaneID == nil || *uPos.PaneID != "t1" || uPos.Papel == nil || *uPos.Papel != "implementacao" || len(uPos.Telemetria) != 1 {
+			t.Fatalf("US divergente após recuperação pelo titular legítimo: status=%s pane=%v papel=%v eventos=%d",
+				uPos.Status, uPos.PaneID, uPos.Papel, len(uPos.Telemetria))
+		}
+	})
+
+	// Controle invertido R8 (`legado.json`): planejamento prévio em outro pane com modelo anterior
+	// e esforço `high`; executor subsequente com modelo novo e esforço vazio substitui o par
+	// genérico e o par do papel sem herdar o esforço `high`!
+	t.Run("R9_legado_troca_produtor_substitui_par_modelo_esforco_inclusive_nulo", func(t *testing.T) {
+		pPlan, panePlan, modAnt, esfAnt := "planejamento", "wA:p99", "modelo-plan-anterior", "high"
+		c2 := novoCenarioR4Desktop(t, "tg-148_executor")
+		c2.opts.Contrato.Escolhido.Esforco = ""
+		c2.opts.EsforcoObservado = ""
+		if _, _, err := c2.st.AtualizarStatus(c2.ctx, &c2.coord, c2.us, central.MudancaStatus{
+			Status: "plan", Pane: &panePlan, Papel: &pPlan, Modelo: &modAnt, Esforco: &esfAnt,
+		}); err != nil {
+			t.Fatalf("setup plan c2: %v", err)
+		}
+		_, _, tm2 := prepararLancamentoParcialP2(t, c2)
+		tm2.Reported = true
+		tm2.StatusState = "idle"
+		definirEstadoTerminalFalso(c2, tm2)
+		ad := &despacho.ExecHerdrCore{Core: c2.hc, Cwd: c2.opts.WorktreeDir}
+		if _, err := despacho.ExecutarDespacho(c2.ctx, c2.st, &c2.coord, c2.adaptadores(ad), c2.opts); err != nil {
+			t.Fatalf("despacho executor sem esforço falhou: %v", err)
+		}
+		_, u, err := c2.st.LocalizarUS(c2.ctx, &c2.coord, c2.us)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if u.Status != "exec" || u.Modelo == nil || *u.Modelo != "gpt-6.3-astra" || u.Esforco != nil || u.EsforcoExecutor != nil || len(u.Telemetria) != 1 {
+			t.Fatalf("legado: esforço antigo não podia ser herdado: status=%s mod=%v esf=%v esfExec=%v eventos=%d",
+				u.Status, u.Modelo, u.Esforco, u.EsforcoExecutor, len(u.Telemetria))
 		}
 	})
 }
