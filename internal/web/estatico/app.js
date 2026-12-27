@@ -82,16 +82,19 @@
     }
     var atual = faixa.querySelector('a[aria-current="page"]');
     var fim = faixa.querySelector('.abas-fim');
-    var presa = fim && getComputedStyle(fim).position === 'sticky' ? fim.getBoundingClientRect().width : 0;
-    // A aba Pendências presa já está inteira à vista: com ela ativa a faixa fica onde está, com Todos à esquerda.
-    if (atual && faixa.scrollWidth > faixa.clientWidth + 1 && !(presa && fim.contains(atual))) {
-      var f = faixa.getBoundingClientRect(), a = atual.getBoundingClientRect();
-      faixa.scrollLeft += a.left - f.left - Math.max(0, (f.width - presa - a.width) / 2);
+    function centrar() {
+      var presa = fim && getComputedStyle(fim).position === 'sticky' ? fim.getBoundingClientRect().width : 0;
+      // A aba Pendências presa já está inteira à vista: com ela ativa a faixa fica onde está, com Todos à esquerda.
+      if (atual && faixa.scrollWidth > faixa.clientWidth + 1 && !(presa && fim.contains(atual))) {
+        var f = faixa.getBoundingClientRect(), a = atual.getBoundingClientRect();
+        faixa.scrollLeft += a.left - f.left - Math.max(0, (f.width - presa - a.width) / 2);
+      }
     }
+    centrar();
     faixa.addEventListener('scroll', marcar, { passive: true });
     window.addEventListener('resize', marcar);
     soltarAbas = () => window.removeEventListener('resize', marcar);
-    if (document.fonts && document.fonts.ready) document.fonts.ready.then(marcar);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(function () { centrar(); marcar(); });
     marcar();
   }
   // Abas da spec: uma linha que rola. Marca as bordas com conteúdo escondido e põe a aba atual na vista.
@@ -695,6 +698,12 @@
       e.preventDefault();
       navegar(a.getAttribute('href') ? a.href : atual, a);
     });
+    document.addEventListener('htmx:afterRequest', e => {
+      if (e.detail?.elt?.matches?.('form.resposta') && e.detail.successful && location.href !== atual) {
+        atual = location.href;
+        history.replaceState({ ...(history.state || {}), htmx: true, orqIdx: posHist }, '', atual);
+      }
+    });
     document.addEventListener('submit', e => {
       const f = e.target;
       if (e.defaultPrevented || !f.matches('form[action="/ondas"]') || f.method !== 'get' || f.target) return;
@@ -846,6 +855,12 @@
       const form = d.elt.matches('form') ? d.elt : d.elt.form;
       fragmento(d, filtro, filtro && form ? [...new FormData(form)] : []);
     });
+    document.addEventListener('htmx:afterRequest', e => {
+      if (e.detail?.elt?.matches?.('form.resposta') && e.detail.successful && location.href !== atual) {
+        atual = location.href;
+        history.replaceState({ ...(history.state || {}), htmx: true, orqIdx: posHist }, '', atual);
+      }
+    });
     document.addEventListener('submit', e => {
       if (!e.target.matches(campos)) return;
       geracao++;
@@ -860,6 +875,13 @@
   }
   function filtroOndaDigitos() {
     const PERMITIDAS = new Set(['Backspace', 'Delete', 'Tab', 'Enter', 'Escape', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End']);
+    const valorNoFoco = new WeakMap();
+    const alteradoPorJS = new WeakSet();
+    document.addEventListener('focusin', function (e) {
+      const el = e.target;
+      if (!el || !el.matches || !el.matches('input.filtro-onda')) return;
+      valorNoFoco.set(el, el.value);
+    });
     document.addEventListener('keydown', function (e) {
       const el = e.target;
       if (!el || !el.matches || !el.matches('input.filtro-onda')) return;
@@ -875,14 +897,45 @@
       const el = e.target;
       if (!el || !el.matches || !el.matches('input.filtro-onda')) return;
       e.preventDefault();
+      if (!valorNoFoco.has(el)) valorNoFoco.set(el, el.value);
       const bruto = (e.clipboardData || window.clipboardData)?.getData('text') || '';
       const limpo = bruto.replace(/\D+/g, '');
-      el.value = limpo;
+      if (limpo !== el.value) {
+        el.value = limpo;
+        alteradoPorJS.add(el);
+      }
     });
     document.addEventListener('input', function (e) {
       const el = e.target;
       if (!el || !el.matches || !el.matches('input.filtro-onda')) return;
-      if (/\D/.test(el.value)) el.value = el.value.replace(/\D+/g, '');
+      if (/\D/.test(el.value)) {
+        el.value = el.value.replace(/\D+/g, '');
+        alteradoPorJS.add(el);
+      }
+    });
+    document.addEventListener('change', function (e) {
+      const el = e.target;
+      if (!el || !el.matches || !el.matches('input.filtro-onda')) return;
+      alteradoPorJS.delete(el);
+      valorNoFoco.set(el, el.value);
+    });
+    document.addEventListener('submit', function (e) {
+      const el = e.target && e.target.querySelector && e.target.querySelector('input.filtro-onda');
+      if (el) {
+        alteradoPorJS.delete(el);
+        valorNoFoco.set(el, el.value);
+      }
+    }, true);
+    document.addEventListener('focusout', function (e) {
+      const el = e.target;
+      if (!el || !el.matches || !el.matches('input.filtro-onda')) return;
+      if (!alteradoPorJS.has(el)) return;
+      alteradoPorJS.delete(el);
+      const inicial = valorNoFoco.get(el) ?? '';
+      if (el.value !== inicial) {
+        valorNoFoco.set(el, el.value);
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
     });
   }
   consultas(envios());

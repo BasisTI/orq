@@ -277,15 +277,30 @@ func (s *Servidor) corpo(w http.ResponseWriter, r *http.Request) {
 	s.pagina(w, http.StatusOK, "pend-corpo", d)
 }
 
+// pagerDados representa os controles de paginação da lista de pendências (também usado em OOB).
+type pagerDados struct {
+	Pagina, Paginas   int
+	Anterior, Proxima string
+	Oob               bool
+}
+
 // respostaDados é o que o modelo "resposta" recebe: o item respondido e as contagens que mudaram
 // (spec §5.3).
 type respostaDados struct {
 	Item PendItem
 	// Principal: o item é a resposta principal (o outerHTML do closest .pend o troca no lugar);
-	// falso na aba Atuais, onde a resposta principal vazia remove o item respondido da lista.
+	// falso na aba Atuais quando o item saiu de não respondidas (resposta principal vazia remove o item).
 	Principal bool
-	// RemoverAtuais atualiza o contador #grupo-n-esp e #vazio-esp na aba Atuais.
+	// SubstituirConteudo troca o #pend-conteudo inteiro (com HX-Retarget + HX-Replace-Url) quando
+	// a página atual em Atuais deixou de existir após a resposta (ex.: último item da página 2 em 21->20).
+	SubstituirConteudo bool
+	Conteudo           *Pendencias
+	// RemoverAtuais atualiza #grupo-n-esp, #vazio-esp e #pend-pager na aba Atuais.
 	RemoverAtuais bool
+	// InserirFim insere via OOB (beforeend:#lista-esp) o item que subiu da próxima página quando
+	// a página 1 cheia (20 itens) perdeu 1 item respondido.
+	InserirFim *PendItem
+	Pager      *pagerDados
 	// Comp é a composição que a página passa a ter após o POST.
 	Comp     string
 	NEsp     int
@@ -302,11 +317,16 @@ type respostaDados struct {
 func (s *Servidor) respostaFragmento(w http.ResponseWriter, r *http.Request, p central.Pendencia) {
 	agora := s.agora()
 	trocou := p.RespostaVersao > 1
+	loteParcial := p.EhLote && p.Estado == central.EstadoAberta
 	d := respostaDados{Item: pendItemDe(p, agora), Principal: true}
 	d.Item.Nova = true
-	d.Aviso = "Resposta enviada: " + p.ID + ". O coordenador é avisado."
-	if trocou {
+	switch {
+	case loteParcial:
+		d.Aviso = "Resposta parcial enviada: " + p.ID + ". Restam itens no lote."
+	case trocou:
 		d.Aviso = "Resposta trocada: " + p.ID + ". O coordenador é avisado."
+	default:
+		d.Aviso = "Resposta enviada: " + p.ID + ". O coordenador é avisado."
 	}
 	aba := abaDe(r.Header.Get("HX-Current-URL"))
 	if aba.Tipo == abaDePend {
@@ -319,7 +339,7 @@ func (s *Servidor) respostaFragmento(w http.ResponseWriter, r *http.Request, p c
 			s.completarOndas(r.Context(), ondas, p)
 			d.Item.Contexto = contextoPendDe(p, ondas, nil)
 			d.Item.Contexto.semDonoProprio(eu)
-			if !f.EhHistorico() {
+			if !f.EhHistorico() && !loteParcial {
 				d.Principal = false
 			}
 		} else {
@@ -331,8 +351,9 @@ func (s *Servidor) respostaFragmento(w http.ResponseWriter, r *http.Request, p c
 			d.AbaPend = abaPendencias(v.Abas)
 
 			cAba, cPag, itens, ok := lerComp(r.PostForm.Get("comp"))
-			if v.EhHistorico() {
-				// Na aba Histórico, o item permanece no lugar atualizado para "respondida".
+			switch {
+			case v.EhHistorico():
+				// Na aba Histórico, o item permanece no lugar atualizado (respondida, ou aberta se lote parcial).
 				d.Principal = true
 				if ok && cAba == central.AbaPendenciasHistorico {
 					itens = atualizarEstadoComp(itens, d.Item.Anchor, d.Item.Estado)
@@ -340,18 +361,58 @@ func (s *Servidor) respostaFragmento(w http.ResponseWriter, r *http.Request, p c
 				} else {
 					d.Comp = v.Composicao()
 				}
-			} else {
-				// Na aba Atuais, o item respondido sai da lista (#lista-esp).
+			case loteParcial:
+				// Lote parcialmente respondido continua aberto: permanece no lugar na aba Atuais.
+				d.Principal = true
+				if ok && cAba == central.AbaPendenciasAtuais {
+					itens = atualizarEstadoComp(itens, d.Item.Anchor, d.Item.Estado)
+					d.Comp = montarComp(cAba, cPag, itens)
+				} else {
+					d.Comp = v.Composicao()
+				}
+			case f.Pagina > 1 && pag.Pagina < f.Pagina:
+				// A página atual deixou de existir (ex.: último item da página 2 em 21->20):
+				// recarrega #pend-conteudo na página válida e corrige a URL sem deixar página órfã.
+				w.Header().Set("HX-Retarget", "#pend-conteudo")
+				w.Header().Set("HX-Reswap", "outerHTML settle:0ms")
+				w.Header().Set("HX-Replace-Url", v.URL())
+				d.Principal = false
+				d.SubstituirConteudo = true
+				d.Conteudo = &v
+			default:
+				// Na aba Atuais, o item respondido sai da lista (#lista-esp) sem tocar outros formulários.
 				d.Principal = false
 				d.RemoverAtuais = true
+				d.Pager = &pagerDados{Pagina: v.Pagina, Paginas: v.Paginas, Anterior: v.Anterior, Proxima: v.Proxima, Oob: true}
 				if ok && cAba == central.AbaPendenciasAtuais {
+					tinhaPaginaCheia := len(itens) == itensPorPagina
 					itens = removerAnchorComp(itens, d.Item.Anchor)
-					d.Comp = montarComp(cAba, cPag, itens)
-					d.VazioEsp = len(itens) == 0
-					if v.Paginas == 1 {
-						d.NEsp = len(itens)
-					} else {
+					if tinhaPaginaCheia && len(v.Itens) == itensPorPagina {
+						// O 1º item da próxima página subiu para preencher a 20ª posição desta página.
+						jaNaTela := make(map[string]bool, len(itens))
+						for _, x := range itens {
+							anc, _, _ := strings.Cut(x, ":")
+							jaNaTela[anc] = true
+						}
+						for i := len(v.Itens) - 1; i >= 0; i-- {
+							if !jaNaTela[v.Itens[i].Anchor] {
+								itSubiu := v.Itens[i]
+								d.InserirFim = &itSubiu
+								itens = append(itens, itSubiu.Anchor+":"+itSubiu.Estado)
+								break
+							}
+						}
+						d.Comp = montarComp(cAba, cPag, itens)
 						d.NEsp = v.Total
+						d.VazioEsp = len(itens) == 0
+					} else {
+						d.Comp = montarComp(cAba, cPag, itens)
+						d.VazioEsp = len(itens) == 0
+						if v.Paginas == 1 {
+							d.NEsp = len(itens)
+						} else {
+							d.NEsp = v.Total
+						}
 					}
 				} else {
 					d.Comp = v.Composicao()

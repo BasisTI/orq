@@ -93,7 +93,7 @@ if (!celular) await cenario('A', async () => {
   if (f1.opcoesCoord !== ',cais,farol' || f1.opcoesOnda !== ',5,6,9') falha(`A: opções depois do projeto: ${f1.opcoesCoord} | ${f1.opcoesOnda}`);
   await filtrar(pagina, '#f-coord', 'cais', '/pendencias?coord=cais&projeto=nuvem');
   const f2 = await foto(pagina);
-  if (f2.opcoesOnda !== ',5,6' || f2.itens !== 'nuvem-78-1,nuvem-78-2') falha(`A: opções/itens depois do coordenador: ${f2.opcoesOnda} | ${f2.itens}`);
+  if (f2.opcoesOnda !== ',5,6' || f2.itens !== 'nuvem-78-2,nuvem-78-1') falha(`A: opções/itens depois do coordenador: ${f2.opcoesOnda} | ${f2.itens}`);
   if (f2.selProjeto !== 'nuvem' || f2.selCoord !== 'cais') falha(`A: selects depois dos dois filtros: ${f2.selProjeto}/${f2.selCoord}`);
   // O htmx devolve o foco ao select depois da troca (o id é estável): o teclado não se perde.
   // (O selectOption não foca o select; quem usa o teclado já estava nele.)
@@ -269,15 +269,28 @@ for (const [nome, largura, altura, escala] of celular ? [['390', 390, 844, 2]] :
   const vazioTexto = await pagina.evaluate(() => document.querySelector('#vazio-esp').textContent.trim());
   if (vazioTexto !== 'Nenhuma pendência esperando para este filtro.') falha(`D2(${nome}): frase do grupo vazio: ${vazioTexto}`);
 
-  // Na aba Histórico: o item respondido aparece, o corpo carrega e o input Onda aceita somente dígitos.
+  // Na aba Histórico: o item respondido aparece, o corpo carrega e o input Onda aceita somente dígitos
+  // (inclusive via paste + Tab, disparando o filtro por change sem precisar clicar em Filtrar).
   await pagina.goto(base + '/pendencias?aba=historico', { waitUntil: 'networkidle' });
   await pagina.focus('#f-onda');
   await pagina.keyboard.type('a1e-2.3');
   const valOnda = await pagina.inputValue('#f-onda');
   if (valOnda !== '123') falha(`D2(${nome}): input Onda aceitou não dígitos: ${JSON.stringify(valOnda)}`);
-  await pagina.fill('#f-onda', '3');
-  await Promise.all([pagina.waitForResponse((r) => r.url().includes('/pendencias') && r.request().headers()['hx-request'] === 'true'), pagina.click('form.filtros-hist button[type=submit]')]);
-  await ate(pagina, () => location.search.includes('aba=historico') && location.search.includes('onda=3'), null, 'D2: filtro histórico onda=3');
+  // Testa colagem com caracteres mistos seguida de Tab (Menor 1): deve sanitizar para "3" e aplicar onda=3.
+  await pagina.fill('#f-onda', '');
+  await pagina.focus('#f-onda');
+  await pagina.evaluate(() => {
+    const el = document.querySelector('#f-onda');
+    const dt = new DataTransfer();
+    dt.setData('text/plain', 'a3b');
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  });
+  if ((await pagina.inputValue('#f-onda')) !== '3') falha(`D2(${nome}): paste não sanitizou para "3": ${await pagina.inputValue('#f-onda')}`);
+  await Promise.all([
+    pagina.waitForResponse((r) => r.url().includes('/pendencias') && r.request().headers()['hx-request'] === 'true'),
+    pagina.keyboard.press('Tab'),
+  ]);
+  await ate(pagina, () => location.search.includes('aba=historico') && location.search.includes('onda=3'), null, 'D2: paste + Tab aplicou onda=3');
   await pagina.click('#lista-hist #pend-faturamento-513-1 > summary');
   await ate(pagina, () => document.querySelector('#lista-hist #pend-faturamento-513-1 .resp-linha'), null, 'D2: corpo da respondida no Histórico');
   await verificarSaude(pagina, `D2(${nome})`);

@@ -589,3 +589,76 @@ func TestNavegadorRecuperacaoConsultas(t *testing.T) {
 		t.Error(p)
 	}
 }
+
+// TestNavegadorPendenciasR2LoteEPaginacao valida no Chromium real os cenários da R2:
+// lote parcial/completo em Atuais, 21->20 (pág. 1 e pág. 2 com HX-Replace-Url) e 1->0.
+func TestNavegadorPendenciasR2LoteEPaginacao(t *testing.T) {
+	pw, chrome := ferramentasDoNavegador(t)
+	st := abrirStore(t)
+	ctx := context.Background()
+	baseT := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	st.Now = func() time.Time { return baseT }
+
+	uAna, err := st.GarantirUsuario(ctx, "ana", "Ana Silva")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxAna := central.ComUsuario(ctx, uAna)
+
+	// Projeto "lote": 1 avulsa + 1 lote de 3 itens.
+	coLote, err := st.RegistrarCoord(ctxAna, central.Registro{Nome: "c-lote", Projeto: "lote"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CriarOnda(ctxAna, coLote, central.NovaOnda{Titulo: "Onda Lote", US: []refs.US{{Projeto: "lote", Ref: 15}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RegistrarPendencia(ctxAna, central.NovaPendencia{
+		US: refs.US{Projeto: "lote", Ref: 15}, Tipo: "duvida", Titulo: "Avulsa P1", Autor: "worker", Detalhe: "det", Slug: "avulsa-1", Hash: "h1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st.Now = func() time.Time { return baseT.Add(2 * time.Second) }
+	if _, err := st.RegistrarPendencia(ctxAna, central.NovaPendencia{
+		US: refs.US{Projeto: "lote", Ref: 15}, Tipo: "decisao", Titulo: "Lote 3 itens", Autor: "coord", Detalhe: "det lote", Slug: "lote-3",
+		Lote: &central.LotePendencia{PRURL: "https://github.com/BasisTI/orq/pull/17", Ciclo: 1, Rodada: 3},
+		Itens: []central.NovoItemPendencia{
+			{Codigo: "escopo_a", Titulo: "Escolha A", Efeito: "Muda A", Recomendacao: "Op 1", Opcoes: []central.Opcao{{ID: 1, Titulo: "A1"}, {ID: 2, Titulo: "A2"}}},
+			{Codigo: "risco_b", Titulo: "Escolha B", Efeito: "Muda B", Recomendacao: "Op 1", Opcoes: []central.Opcao{{ID: 1, Titulo: "B1"}, {ID: 2, Titulo: "B2"}}},
+			{Codigo: "negocio_c", Titulo: "Escolha C", Efeito: "Muda C", Recomendacao: "Op 1", Opcoes: []central.Opcao{{ID: 1, Titulo: "C1"}, {ID: 2, Titulo: "C2"}}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Projeto "vinte" (21 abertas) e "vinte2" (21 abertas) e "unico" (1 aberta).
+	for idx, spec := range []struct {
+		proj string
+		ref  int
+		qtd  int
+	}{
+		{"vinte", 10, 21},
+		{"vinte2", 20, 21},
+		{"unico", 30, 1},
+	} {
+		co, err := st.RegistrarCoord(ctxAna, central.Registro{Nome: "c-" + spec.proj, Projeto: spec.proj})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.CriarOnda(ctxAna, co, central.NovaOnda{Titulo: "Onda " + spec.proj, US: []refs.US{{Projeto: spec.proj, Ref: spec.ref}}}); err != nil {
+			t.Fatal(err)
+		}
+		for i := 1; i <= spec.qtd; i++ {
+			st.Now = func() time.Time { return baseT.Add(time.Duration((idx+1)*100+i) * time.Second) }
+			if _, err := st.AbrirPendencia(ctxAna, nil, refs.US{Projeto: spec.proj, Ref: spec.ref}, "duvida", fmt.Sprintf("%s-%02d", spec.proj, i), ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	env := []string{"ORQ_PLAYWRIGHT=" + pw, "ORQ_CHROMIUM=" + chrome}
+	r := rodarNode(t, env, "r2_lote_paginacao.mjs", servirNoNavegador(t, st, nil))
+	for _, p := range r.Problemas {
+		t.Error(p)
+	}
+}

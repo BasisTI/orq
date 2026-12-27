@@ -555,6 +555,11 @@ func (p Pendencias) Legenda() []LegendaItem {
 func (p Pendencias) NEsp() int  { return p.Total }
 func (p Pendencias) NHist() int { return p.Total }
 
+// Pager devolve os dados do paginador para o template "pend-pager".
+func (p Pendencias) Pager() pagerDados {
+	return pagerDados{Pagina: p.Pagina, Paginas: p.Paginas, Anterior: p.Anterior, Proxima: p.Proxima}
+}
+
 // URL é o endereço canônico da aba com o filtro normalizado.
 func (p Pendencias) URL() string { return p.Filtro.URL() }
 

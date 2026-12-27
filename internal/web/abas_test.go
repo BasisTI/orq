@@ -72,7 +72,8 @@ func TestAbasComOitoProjetosMantemPendenciasEVivoOOB(t *testing.T) {
 		`<a id="atualizar" class="btn btn-sm" href="">Atualizar página</a>`,
 		`id="consulta" class="consulta"><span role="status" aria-live="polite" aria-atomic="true"></span>`,
 		`<a href="/" aria-current="page">Todos<span class="abas-n" id="aba-n-todos">8</span></a>`,
-		`<li class="abas-fim"><a href="/ondas">Ondas</a><a href="/pendencias">Pendências<span class="abas-n abas-n-aviso" id="aba-n-pendencias">1</span></a></li>`,
+		`<li class="abas-ondas"><a href="/ondas">Ondas</a></li>`,
+		`<li class="abas-fim"><a href="/pendencias">Pendências<span class="abas-n abas-n-aviso" id="aba-n-pendencias">1</span></a></li>`,
 	)
 	for _, p := range projetos {
 		contem(t, html, fmt.Sprintf(`<a href="/projeto/%s">`, p), fmt.Sprintf(`id="aba-n-p-%s"`, p))
@@ -95,7 +96,7 @@ func TestAbasComOitoProjetosMantemPendenciasEVivoOOB(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("GET /pendencias = %d", code)
 	}
-	contem(t, htmlPend, `<li class="abas-fim"><a href="/ondas">Ondas</a><a href="/pendencias" aria-current="page">Pendências`)
+	contem(t, htmlPend, `<li class="abas-ondas"><a href="/ondas">Ondas</a></li>`, `<li class="abas-fim"><a href="/pendencias" aria-current="page">Pendências`)
 	navAbas, _, _ := strings.Cut(htmlPend, `</nav>`)
 	if n := strings.Count(navAbas, `aria-current="page"`); n != 1 {
 		t.Errorf("GET /pendencias (nav.abas): aria-current ×%d, quer 1", n)
@@ -106,7 +107,7 @@ func TestAbasComOitoProjetosMantemPendenciasEVivoOOB(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("GET /ondas = %d", code)
 	}
-	contem(t, htmlOndas, `<li class="abas-fim"><a href="/ondas" aria-current="page">Ondas</a><a href="/pendencias">Pendências`)
+	contem(t, htmlOndas, `<li class="abas-ondas"><a href="/ondas" aria-current="page">Ondas</a></li>`, `<li class="abas-fim"><a href="/pendencias">Pendências`)
 	navOndas, _, _ := strings.Cut(htmlOndas, `</nav>`)
 	if n := strings.Count(navOndas, `aria-current="page"`); n != 1 {
 		t.Errorf("GET /ondas (nav.abas): aria-current ×%d, quer 1", n)
