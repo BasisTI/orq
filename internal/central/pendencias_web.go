@@ -34,6 +34,578 @@ type PendenciasWeb struct {
 	Maquinas          []Maquina
 }
 
+const (
+	AbaPendenciasAtuais    = "atuais"
+	AbaPendenciasHistorico = "historico"
+)
+
+// FiltroPendenciasWeb descreve a aba, os filtros e a página pedidos pela tela /pendencias.
+type FiltroPendenciasWeb struct {
+	Aba     string
+	Gerente bool
+	Usuario string
+	Projeto string
+	Coord   string
+	Onda    string
+	Pagina  int
+	Limite  int
+}
+
+// PaginaPendenciasWeb é o resultado consolidado e paginado de /pendencias (abas Atuais e
+// Histórico), lido em uma única transação REPEATABLE READ com número constante de consultas SQL
+// (COUNT(*) + LIMIT/OFFSET no Postgres e carga em lote do contexto apenas dos itens da página).
+// É exclusivo do servidor web em processo e não cruza a API RPC.
+type PaginaPendenciasWeb struct {
+	Aba               string
+	Usuario           string
+	Projeto           string
+	Coord             string
+	Onda              string
+	Normalizado       bool
+	ResumoAbas        ResumoCabecalhoWeb
+	OndasAbertas      []OndaPendencia
+	ProjetosHistorico []string
+	OndasContexto     []OndaPendencia
+	ProjetosTom       []ProjetoTom
+	Fontes            map[string]Fonte
+	Itens             []Pendencia
+	Total             int
+	Pagina            int
+	Paginas           int
+}
+
+// ParseOndaDigitos valida um número de onda composto exclusivamente por dígitos ASCII (> 0,
+// cabendo em int64). Devolve o ID, sua forma canônica decimal, se precisou normalizar (ex.:
+// zeros à esquerda) e se é válido.
+func ParseOndaDigitos(s string) (id int64, canon string, normalizado bool, ok bool) {
+	if s == "" {
+		return 0, "", false, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, "", false, false
+		}
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v <= 0 {
+		return 0, "", false, false
+	}
+	canon = strconv.FormatInt(v, 10)
+	return v, canon, canon != s, true
+}
+
+// PaginaPendenciasWeb carrega uma página da aba Atuais ou Histórico de /pendencias, com contagem
+// total, filtros normalizados, opções de filtro, contexto de ondas dos itens em lote, resumo das
+// abas superiores, máquinas e fontes, tudo numa única transação REPEATABLE READ.
+func (s *Store) PaginaPendenciasWeb(ctx context.Context, f FiltroPendenciasWeb) (PaginaPendenciasWeb, error) {
+	limite := f.Limite
+	if limite < 1 {
+		limite = 20
+	}
+	pagina := f.Pagina
+	normalizado := false
+	if pagina < 1 {
+		pagina = 1
+	}
+	aba := f.Aba
+	switch aba {
+	case "", AbaPendenciasAtuais:
+		aba = AbaPendenciasAtuais
+	case AbaPendenciasHistorico:
+	default:
+		aba = AbaPendenciasAtuais
+		normalizado = true
+	}
+
+	out := PaginaPendenciasWeb{
+		Aba:               aba,
+		Normalizado:       normalizado,
+		OndasAbertas:      []OndaPendencia{},
+		ProjetosHistorico: []string{},
+		OndasContexto:     []OndaPendencia{},
+		ProjetosTom:       []ProjetoTom{},
+		Fontes:            map[string]Fonte{},
+		Itens:             []Pendencia{},
+		Pagina:            1,
+		Paginas:           1,
+	}
+
+	err := s.ler(ctx, func(tx *tx) error {
+		// 1. Máquinas visíveis (reaproveitadas no topo, nas ondas e no resumo de fontes).
+		ms, err := s.maquinasVisiveis(ctx, tx)
+		if err != nil {
+			return err
+		}
+		maqPorID := make(map[int64]Maquina, len(ms))
+		for _, m := range ms {
+			maqPorID[m.ID] = m
+		}
+
+		filtroDonoPend, argsDonoPend := condicaoDono(ctx, "onda.dono_id")
+		filtroMaqPend, argsMaqPend, err := condicaoMaquina(ctx, tx, "onda.maquina_id")
+		if err != nil {
+			return err
+		}
+
+		var whereBase strings.Builder
+		argsBase := make([]any, 0, len(argsDonoPend)+len(argsMaqPend)+4)
+		temFiltroAtuais := false
+
+		if aba == AbaPendenciasAtuais {
+			// 2a. Ondas abertas visíveis + seus projetos (servem à cascata e ao resumo de abas).
+			ondasAb, err := s.carregarOndasPendencia(ctx, tx, maqPorID, true, nil)
+			if err != nil {
+				return err
+			}
+			out.OndasAbertas = ondasAb
+
+			usuario, projeto, coord, onda, norm := normalizarCascataAtuais(ondasAb, f)
+			out.Usuario, out.Projeto, out.Coord, out.Onda = usuario, projeto, coord, onda
+			if norm {
+				out.Normalizado = true
+			}
+			temFiltroAtuais = usuario != "" || projeto != "" || coord != "" || onda != ""
+
+			whereBase.WriteString(`WHERE p.aberta AND p.respondida_em IS NULL`)
+			whereBase.WriteString(filtroDonoPend)
+			whereBase.WriteString(filtroMaqPend)
+			argsBase = append(argsBase, argsDonoPend...)
+			argsBase = append(argsBase, argsMaqPend...)
+			if usuario != "" {
+				whereBase.WriteString(` AND onda.dono_id = ?`)
+				argsBase = append(argsBase, usuario)
+			}
+			if projeto != "" {
+				whereBase.WriteString(` AND p.projeto = ?`)
+				argsBase = append(argsBase, projeto)
+			}
+			if coord != "" {
+				whereBase.WriteString(` AND onda.coordenador = ?`)
+				argsBase = append(argsBase, coord)
+			}
+			if onda != "" {
+				if ondaID, err := strconv.ParseInt(onda, 10, 64); err == nil && ondaID > 0 {
+					whereBase.WriteString(` AND us.onda_id = ?`)
+					argsBase = append(argsBase, ondaID)
+				}
+			}
+		} else {
+			// 2b. Aba Histórico: resumo de abas + projetos distintos com pendências visíveis.
+			resumo, err := lerResumoAbasWeb(ctx, tx)
+			if err != nil {
+				return err
+			}
+			resumo.Maquinas = ms
+			out.ResumoAbas = resumo
+
+			if f.Usuario != "" || f.Coord != "" {
+				out.Normalizado = true
+			}
+			argsProj := make([]any, 0, len(argsDonoPend)+len(argsMaqPend))
+			argsProj = append(argsProj, argsDonoPend...)
+			argsProj = append(argsProj, argsMaqPend...)
+			pRows, err := tx.QueryContext(ctx,
+				`SELECT DISTINCT p.projeto
+				FROM pendencia p
+				JOIN us ON us.projeto = p.projeto AND us.ref = p.ref
+				JOIN onda ON onda.id = us.onda_id
+				WHERE 1=1`+filtroDonoPend+filtroMaqPend+`
+				ORDER BY p.projeto`,
+				argsProj...,
+			)
+			if err != nil {
+				return err
+			}
+			projSet := map[string]bool{}
+			for pRows.Next() {
+				var proj string
+				if err := pRows.Scan(&proj); err != nil {
+					pRows.Close()
+					return err
+				}
+				projSet[proj] = true
+				out.ProjetosHistorico = append(out.ProjetosHistorico, proj)
+			}
+			if err := pRows.Close(); err != nil {
+				return err
+			}
+			if err := pRows.Err(); err != nil {
+				return err
+			}
+
+			projeto := f.Projeto
+			if projeto != "" && !projSet[projeto] {
+				projeto = ""
+				out.Normalizado = true
+			}
+			out.Projeto = projeto
+
+			var ondaID int64
+			if f.Onda != "" {
+				if id, canon, normOnda, ok := ParseOndaDigitos(f.Onda); ok {
+					ondaID = id
+					out.Onda = canon
+					if normOnda {
+						out.Normalizado = true
+					}
+				} else {
+					out.Normalizado = true
+				}
+			}
+
+			whereBase.WriteString(`WHERE 1=1`)
+			whereBase.WriteString(filtroDonoPend)
+			whereBase.WriteString(filtroMaqPend)
+			argsBase = append(argsBase, argsDonoPend...)
+			argsBase = append(argsBase, argsMaqPend...)
+			if projeto != "" {
+				whereBase.WriteString(` AND p.projeto = ?`)
+				argsBase = append(argsBase, projeto)
+			}
+			if ondaID > 0 {
+				whereBase.WriteString(` AND us.onda_id = ?`)
+				argsBase = append(argsBase, ondaID)
+			}
+		}
+
+		// 3. COUNT(*) filtrado e clamp da página dentro da mesma transação.
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*)
+			FROM pendencia p
+			JOIN us ON us.projeto = p.projeto AND us.ref = p.ref
+			JOIN onda ON onda.id = us.onda_id `+whereBase.String(),
+			argsBase...,
+		).Scan(&out.Total); err != nil {
+			return err
+		}
+		out.Paginas = max((out.Total+limite-1)/limite, 1)
+		if pagina > out.Paginas {
+			pagina = out.Paginas
+			out.Normalizado = true
+		}
+		out.Pagina = pagina
+
+		// 4. Página de até `limite` itens (ORDER BY p.aberta_em DESC, p.id DESC LIMIT ? OFFSET ?).
+		if out.Total > 0 {
+			offset := (out.Pagina - 1) * limite
+			argsItens := make([]any, 0, len(argsBase)+2)
+			argsItens = append(argsItens, argsBase...)
+			argsItens = append(argsItens, limite, offset)
+			ps, err := carregarPendenciasEmLote(ctx, tx, whereBase.String()+` ORDER BY p.aberta_em DESC, p.id DESC LIMIT ? OFFSET ?`, argsItens...)
+			if err != nil {
+				return err
+			}
+			out.Itens = ps
+
+			// 5. Contexto das ondas apenas dos itens da página (em lote, sem N+1).
+			ondaIDs := idsUnicosOndasPend(ps)
+			if aba == AbaPendenciasAtuais {
+				jaCarregadas := make(map[int64]OndaPendencia, len(out.OndasAbertas))
+				for _, o := range out.OndasAbertas {
+					jaCarregadas[o.ID] = o
+				}
+				var faltantes []int64
+				for _, id := range ondaIDs {
+					if o, ok := jaCarregadas[id]; ok {
+						out.OndasContexto = append(out.OndasContexto, o)
+					} else {
+						faltantes = append(faltantes, id)
+					}
+				}
+				if len(faltantes) > 0 {
+					extras, err := s.carregarOndasPendencia(ctx, tx, maqPorID, false, faltantes)
+					if err != nil {
+						return err
+					}
+					out.OndasContexto = append(out.OndasContexto, extras...)
+				}
+			} else if len(ondaIDs) > 0 {
+				ondasCtx, err := s.carregarOndasPendencia(ctx, tx, maqPorID, false, ondaIDs)
+				if err != nil {
+					return err
+				}
+				out.OndasContexto = ondasCtx
+			}
+		}
+
+		// 6. Tons de projeto, resumo de abas (em Atuais, derivado sem queries redundantes) e fontes.
+		if out.ProjetosTom, err = carregarTons(ctx, tx); err != nil {
+			return err
+		}
+		if aba == AbaPendenciasAtuais {
+			totalPend := out.Total
+			if temFiltroAtuais {
+				argsGlob := make([]any, 0, len(argsDonoPend)+len(argsMaqPend))
+				argsGlob = append(argsGlob, argsDonoPend...)
+				argsGlob = append(argsGlob, argsMaqPend...)
+				if err := tx.QueryRowContext(ctx,
+					`SELECT COUNT(*) FROM pendencia p
+					JOIN us ON us.projeto = p.projeto AND us.ref = p.ref
+					JOIN onda ON onda.id = us.onda_id
+					WHERE p.aberta AND p.respondida_em IS NULL`+filtroDonoPend+filtroMaqPend,
+					argsGlob...,
+				).Scan(&totalPend); err != nil {
+					return err
+				}
+			}
+			out.ResumoAbas = resumoAbasDeOndasAbertas(out.OndasAbertas, out.ProjetosTom, totalPend, ms)
+		}
+		out.Fontes, err = s.carregarFontesResumo(ctx, tx, ms)
+		return err
+	})
+	return out, err
+}
+
+func resumoAbasDeOndasAbertas(ondas []OndaPendencia, tons []ProjetoTom, totalPend int, ms []Maquina) ResumoCabecalhoWeb {
+	tomPorProj := make(map[string]int, len(tons))
+	for _, t := range tons {
+		tomPorProj[t.Projeto] = t.Indice
+	}
+	porProj := map[string]int{}
+	totalOndas := 0
+	for _, o := range ondas {
+		if o.Encerrada {
+			continue
+		}
+		totalOndas++
+		vistos := map[string]bool{}
+		for _, p := range o.Projetos {
+			if !vistos[p] {
+				vistos[p] = true
+				porProj[p]++
+			}
+		}
+	}
+	projs := make([]ProjetoAbaWeb, 0, len(porProj))
+	for p, n := range porProj {
+		projs = append(projs, ProjetoAbaWeb{Projeto: p, Ondas: n, Indice: tomPorProj[p]})
+	}
+	sort.Slice(projs, func(i, j int) bool { return projs[i].Projeto < projs[j].Projeto })
+	return ResumoCabecalhoWeb{
+		TotalOndasAbertas: totalOndas,
+		Projetos:          projs,
+		PendenciasAbertas: totalPend,
+		Maquinas:          ms,
+	}
+}
+
+// carregarOndasPendencia carrega metadados leves de ondas (abertas visíveis e/ou um conjunto
+// específico de IDs), preenchendo dono, máquina e (quando soAbertas) os projetos distintos de cada
+// onda aberta.
+func (s *Store) carregarOndasPendencia(ctx context.Context, tx *tx, maqPorID map[int64]Maquina, soAbertas bool, ids []int64) ([]OndaPendencia, error) {
+	filtroDonoOnda, argsOnda := condicaoDono(ctx, "o.dono_id")
+	filtroMaqOnda, argsMaqOnda, err := condicaoMaquina(ctx, tx, "o.maquina_id")
+	if err != nil {
+		return nil, err
+	}
+	var cond string
+	argsQ := make([]any, 0, len(ids)+len(argsOnda)+len(argsMaqOnda))
+	switch {
+	case soAbertas && len(ids) > 0:
+		cond = "(o.encerrada_em IS NULL OR o.id IN (" + placeholders(len(ids)) + "))"
+		for _, id := range ids {
+			argsQ = append(argsQ, id)
+		}
+	case soAbertas:
+		cond = "o.encerrada_em IS NULL"
+	case len(ids) > 0:
+		cond = "o.id IN (" + placeholders(len(ids)) + ")"
+		for _, id := range ids {
+			argsQ = append(argsQ, id)
+		}
+	default:
+		return []OndaPendencia{}, nil
+	}
+	argsQ = append(argsQ, argsOnda...)
+	argsQ = append(argsQ, argsMaqOnda...)
+
+	rows, err := tx.QueryContext(ctx, `SELECT o.id, o.coordenador, o.titulo, o.encerrada_em IS NOT NULL, u.id, u.nome, o.maquina_id
+		FROM onda o
+		LEFT JOIN usuario u ON u.id = o.dono_id
+		WHERE `+cond+filtroDonoOnda+filtroMaqOnda+`
+		ORDER BY o.id`, argsQ...)
+	if err != nil {
+		return nil, err
+	}
+	ondas := []OndaPendencia{}
+	var faltantesIdx []int
+	var faltantesMaqID []int64
+	faltanteVisto := map[int64]bool{}
+	var maqIDsFaltantes []int64
+	temAberta := false
+	for rows.Next() {
+		var o OndaPendencia
+		var donoID, donoNome *string
+		var maqID *int64
+		if err := rows.Scan(&o.ID, &o.Coordenador, &o.Titulo, &o.Encerrada, &donoID, &donoNome, &maqID); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if donoID != nil {
+			o.Dono = &Usuario{ID: *donoID, Nome: *donoNome}
+		}
+		if maqID != nil {
+			if m, ok := maqPorID[*maqID]; ok {
+				mc := m
+				o.Maquina = &mc
+			} else {
+				faltantesIdx = append(faltantesIdx, len(ondas))
+				faltantesMaqID = append(faltantesMaqID, *maqID)
+				if !faltanteVisto[*maqID] {
+					faltanteVisto[*maqID] = true
+					maqIDsFaltantes = append(maqIDsFaltantes, *maqID)
+				}
+			}
+		}
+		if !o.Encerrada {
+			temAberta = true
+		}
+		ondas = append(ondas, o)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if len(maqIDsFaltantes) > 0 {
+		argsM := make([]any, len(maqIDsFaltantes))
+		for i, id := range maqIDsFaltantes {
+			argsM[i] = id
+		}
+		extras, err := s.carregarMaquinas(ctx, tx, `WHERE m.id IN (`+placeholders(len(maqIDsFaltantes))+`)`, argsM...)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range extras {
+			maqPorID[m.ID] = m
+		}
+		for i, idx := range faltantesIdx {
+			if m, ok := maqPorID[faltantesMaqID[i]]; ok {
+				mc := m
+				ondas[idx].Maquina = &mc
+			}
+		}
+	}
+
+	if soAbertas && temAberta {
+		pRows, err := tx.QueryContext(ctx, `SELECT DISTINCT us.onda_id, us.projeto
+			FROM us
+			JOIN onda o ON o.id = us.onda_id
+			WHERE o.encerrada_em IS NULL`+filtroDonoOnda+filtroMaqOnda+`
+			ORDER BY us.onda_id, us.projeto`, append(argsOnda, argsMaqOnda...)...)
+		if err != nil {
+			return nil, err
+		}
+		projsPorOnda := map[int64][]string{}
+		for pRows.Next() {
+			var ondaID int64
+			var proj string
+			if err := pRows.Scan(&ondaID, &proj); err != nil {
+				pRows.Close()
+				return nil, err
+			}
+			projsPorOnda[ondaID] = append(projsPorOnda[ondaID], proj)
+		}
+		if err := pRows.Close(); err != nil {
+			return nil, err
+		}
+		if err := pRows.Err(); err != nil {
+			return nil, err
+		}
+		for i := range ondas {
+			if !ondas[i].Encerrada {
+				ondas[i].Projetos = projsPorOnda[ondas[i].ID]
+			}
+		}
+	}
+	return ondas, nil
+}
+
+// normalizarCascataAtuais aplica exatamente a mesma regra de cascata (usuário → projeto →
+// coordenador → onda) sobre as ondas abertas visíveis antes de montar a cláusula SQL.
+func normalizarCascataAtuais(ondas []OndaPendencia, f FiltroPendenciasWeb) (usuario, projeto, coord, onda string, normalizado bool) {
+	usuario, projeto, coord, onda = f.Usuario, f.Projeto, f.Coord, f.Onda
+	switch {
+	case usuario == "":
+	case !f.Gerente:
+		usuario, normalizado = "", true
+	default:
+		achou := false
+		for _, o := range ondas {
+			if !o.Encerrada && o.Dono != nil && o.Dono.ID == usuario {
+				achou = true
+				break
+			}
+		}
+		if !achou {
+			return "", "", "", "", true
+		}
+	}
+
+	var filtradas []OndaPendencia
+	for _, o := range ondas {
+		if o.Encerrada {
+			continue
+		}
+		if usuario != "" && (o.Dono == nil || o.Dono.ID != usuario) {
+			continue
+		}
+		filtradas = append(filtradas, o)
+	}
+
+	temProj := func(o OndaPendencia, p string) bool {
+		for _, op := range o.Projetos {
+			if op == p {
+				return true
+			}
+		}
+		return false
+	}
+
+	if projeto != "" {
+		ok := false
+		for _, o := range filtradas {
+			if temProj(o, projeto) {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			projeto, coord, onda, normalizado = "", "", "", true
+		}
+	}
+
+	if coord != "" {
+		ok := false
+		for _, o := range filtradas {
+			if (projeto == "" || temProj(o, projeto)) && o.Coordenador == coord {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			coord, onda, normalizado = "", "", true
+		}
+	}
+
+	if onda != "" {
+		ok := false
+		for _, o := range filtradas {
+			if (projeto == "" || temProj(o, projeto)) && (coord == "" || o.Coordenador == coord) && strconv.FormatInt(o.ID, 10) == onda {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			onda, normalizado = "", true
+		}
+	}
+
+	return usuario, projeto, coord, onda, normalizado
+}
+
 // PendenciasWeb lê os dados necessários para a aba Pendências (lista, filtros em cascata, abas,
 // contexto de ondas abertas e encerradas referenciadas, máquinas e idade das fontes) numa única
 // transação de leitura, sem consultas por US, por onda encerrada ou por lote.

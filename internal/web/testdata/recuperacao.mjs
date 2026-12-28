@@ -224,7 +224,7 @@ for (const acao of ['Escape', 'Interromper']) {
   });
 }
 
-for (const modo of ['rede', '409']) await caso('B2-' + modo, '/pendencias', async (p, d) => {
+for (const modo of ['rede', '409']) await caso('B2-' + modo, '/pendencias?aba=historico', async (p, d) => {
   const pend = p.locator('#pend-catalogo-404-1');
   await pend.locator('summary').first().click();
   await pend.getByText('Trocar a resposta').click();
@@ -234,7 +234,7 @@ for (const modo of ['rede', '409']) await caso('B2-' + modo, '/pendencias', asyn
   await pend.locator('button[type=submit]').click();
   await p.selectOption('#f-projeto', 'nuvem');
   await p.locator('#espera').getByText(/Aguardando/).waitFor();
-  const filtro = p.waitForResponse('**/pendencias?projeto=nuvem');
+  const filtro = p.waitForResponse(r => r.url().includes('/pendencias') && r.url().includes('projeto=nuvem'));
   liberar();
   await filtro;
   await p.locator('#consulta').getByText('Continuar editando').click();
@@ -242,7 +242,7 @@ for (const modo of ['rede', '409']) await caso('B2-' + modo, '/pendencias', asyn
   assert.match(d.erro, modo === '409' ? /Resposta em conflito/ : /Não foi possível confirmar/);
   assert.equal(await pend.locator('textarea').inputValue(), 'ok');
   assert.equal(await p.inputValue('#f-projeto'), '');
-  assert.equal(p.url(), base + '/pendencias');
+  assert.equal(p.url(), base + '/pendencias?aba=historico');
 });
 
 await browser.close();

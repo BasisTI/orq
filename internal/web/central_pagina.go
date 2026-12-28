@@ -138,8 +138,55 @@ func filtroDaAba(aba AbaAtual, r *http.Request) Filtro {
 }
 
 // filtroDe lê o filtro da aba Pendências de uma query; eu é quem pede.
+// Também devolve normQuery=true se a URL trouxe parâmetros redundantes ou inválidos
+// (ex.: aba=atuais, aba desconhecida, pagina=1, pagina inválida).
 func filtroDe(q url.Values, eu string) FiltroPend {
-	return FiltroPend{Usuario: q.Get("usuario"), Projeto: q.Get("projeto"), Coord: q.Get("coord"), Onda: q.Get("onda"), Eu: eu}
+	f, _ := parseFiltroPend(q, eu)
+	return f
+}
+
+func parseFiltroPend(q url.Values, eu string) (FiltroPend, bool) {
+	norm := false
+	aba := central.AbaPendenciasAtuais
+	if q.Has("aba") {
+		v := q.Get("aba")
+		switch v {
+		case central.AbaPendenciasHistorico:
+			aba = central.AbaPendenciasHistorico
+		default:
+			// aba=atuais, aba="" ou valor desconhecido normalizam para a URL canônica sem aba.
+			norm = true
+		}
+	}
+	pagina := 1
+	if q.Has("pagina") {
+		v := q.Get("pagina")
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || strconv.Itoa(n) != v {
+			norm = true
+		} else if n == 1 {
+			norm = true
+		} else {
+			pagina = n
+		}
+	}
+	f := FiltroPend{
+		Aba:     aba,
+		Pagina:  pagina,
+		Usuario: q.Get("usuario"),
+		Projeto: q.Get("projeto"),
+		Coord:   q.Get("coord"),
+		Onda:    q.Get("onda"),
+		Eu:      eu,
+	}
+	// Parâmetros desconhecidos ou vazios na query não são preservados na URL canônica.
+	if aba == central.AbaPendenciasHistorico {
+		if q.Has("usuario") || q.Has("coord") {
+			f.Usuario, f.Coord = "", ""
+			norm = true
+		}
+	}
+	return f, norm
 }
 
 var (
@@ -181,16 +228,7 @@ func (s *Servidor) vivo(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	aba := abaDe(r.Header.Get("HX-Current-URL"))
 	if aba.Tipo == abaDePend {
-		pw, err := s.fonte().PendenciasWeb(r.Context())
-		if err != nil {
-			// hx-swap="none": o erro não troca nada na página; o próximo ciclo tenta de novo.
-			if s.Log != nil {
-				s.Log("web: vivo: %v", err)
-			}
-			http.Error(w, "indisponível", http.StatusServiceUnavailable)
-			return
-		}
-		s.vivoPendencias(w, pw, q, aba, ehGerente(r), idDe(r))
+		s.vivoPendencias(w, r, q, aba)
 		return
 	}
 	var (

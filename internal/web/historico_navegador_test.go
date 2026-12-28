@@ -78,6 +78,7 @@ func TestNavegadorHistoricoAntesEDepois(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = popularMassaHistorico(t, stSetup, context.Background())
+	stSetup.Now = time.Now
 	segSessao, err := stSetup.CriarSessao(context.Background(), "ana", "x.e30.y", 24*time.Hour)
 	if err != nil {
 		t.Fatal(err)
