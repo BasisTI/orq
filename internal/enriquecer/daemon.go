@@ -54,6 +54,9 @@ type Daemon struct {
 	// Acompanhamento, se não nulo, roda a cada Tick: observa workers locais passivamente e
 	// registra eventos/estados/métricas de acompanhamento (US #149). Falha vai para o log.
 	Acompanhamento interface{ Ciclo(context.Context) error }
+	// Wakeup, se não nulo, roda a cada Tick (logo após Acompanhamento): acorda o coordenador
+	// via herdr agent prompt com retry/backoff quando entregas pendentes chegam (US #186).
+	Wakeup interface{ Ciclo(context.Context) error }
 	// Canal, se não nulo, é a conexão que o daemon mantém aberta com o servidor: quando chega uma
 	// ação, o ciclo dela roda na hora, sem esperar o tempo.
 	Canal Canal
@@ -138,7 +141,7 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 			d.specs(ctx, "ci", d.ObservadorCI)
 		}()
 	}
-	if d.Acompanhamento != nil {
+	if d.Acompanhamento != nil || d.Wakeup != nil {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -464,10 +467,19 @@ func (d *Daemon) acompanhamento(ctx context.Context, tick time.Duration) {
 	defer t.Stop()
 	for {
 		if !d.suspenso() {
-			if err := d.Acompanhamento.Ciclo(ctx); err != nil && ctx.Err() == nil {
-				d.logf("acompanhamento", "acompanhamento: %v", err)
-			} else if err == nil {
-				d.logf("acompanhamento", "")
+			if d.Acompanhamento != nil {
+				if err := d.Acompanhamento.Ciclo(ctx); err != nil && ctx.Err() == nil {
+					d.logf("acompanhamento", "acompanhamento: %v", err)
+				} else if err == nil {
+					d.logf("acompanhamento", "")
+				}
+			}
+			if d.Wakeup != nil {
+				if err := d.Wakeup.Ciclo(ctx); err != nil && ctx.Err() == nil {
+					d.logf("wakeup", "wakeup: %v", err)
+				} else if err == nil {
+					d.logf("wakeup", "")
+				}
 			}
 		}
 		select {

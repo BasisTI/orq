@@ -17,13 +17,25 @@ import (
 	"github.com/BasisTI/orq/internal/refs"
 )
 
-// Ações de escalada por classe de causa na revisão (US #145, US #158).
+// APITrocarExecutor é a versão mínima da API em que a 3ª recorrência técnica retorna
+// trocar_executor diretamente (US #186). Clientes v18..v25 recebem redesenhar_tecnico.
+const APITrocarExecutor = 26
+
+func usaTrocarExecutor(ctx context.Context) bool {
+	if v, ok := VersaoAPIDoContexto(ctx); ok && v < APITrocarExecutor {
+		return false
+	}
+	return true
+}
+
+// Ações de escalada por classe de causa na revisão (US #145, US #158, US #186).
 const (
 	AcaoClasseCorrigirCaso           = "corrigir_caso"
 	AcaoClasseCorrigirComMatriz      = "corrigir_classe_com_matriz"
 	AcaoClasseInterromperEDecidir    = "interromper_e_decidir"
 	AcaoClasseDecisaoResolvida       = "decisao_resolvida"
 	AcaoClasseRedesenharTecnico      = "redesenhar_tecnico"
+	AcaoClasseTrocarExecutor         = "trocar_executor"
 	AcaoClasseEscalarTecnico         = "escalar_tecnico"
 	AcaoClasseBloquearImpedimento    = "bloquear_impedimento"
 	NaturezaRecorrenciaTecnica       = "tecnica"
@@ -448,7 +460,11 @@ func corpusCasaPR(corpus, prURL string) (casaAlvo bool, mencionaOutraPR bool) {
 	return casaAlvo, mencionaOutraPR
 }
 
-func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *RevisaoClasseDecisao, naturezaPedido string, abrirImediata bool) AvaliacaoClasse {
+func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *RevisaoClasseDecisao, naturezaPedido string, abrirImediata, trocarNaTerceira bool) AvaliacaoClasse {
+	acaoTerceiraTecnica := AcaoClasseRedesenharTecnico
+	if trocarNaTerceira {
+		acaoTerceiraTecnica = AcaoClasseTrocarExecutor
+	}
 	rodadasSet := map[int]bool{}
 	modelosSet := map[string]bool{}
 	variantes := []string{}
@@ -535,7 +551,7 @@ func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *
 			exigeMatriz = true
 		default:
 			if natureza == NaturezaRecorrenciaTecnica {
-				acao = AcaoClasseRedesenharTecnico
+				acao = acaoTerceiraTecnica
 				estagio = EstagioRedesenhoTecnico
 				exigeRedesenho = true
 			} else {
@@ -549,7 +565,7 @@ func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *
 			estagio = dec.Estagio
 			switch dec.Estagio {
 			case EstagioRedesenhoTecnico:
-				acao = AcaoClasseRedesenharTecnico
+				acao = acaoTerceiraTecnica
 				exigeRedesenho = true
 			case EstagioRedesenhoRegistrado:
 				if dec.RodadaRedesenho != nil && maxRodada > *dec.RodadaRedesenho {
@@ -572,7 +588,7 @@ func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *
 			case EstagioImpedido:
 				acao = AcaoClasseBloquearImpedimento
 			default:
-				acao = AcaoClasseRedesenharTecnico
+				acao = acaoTerceiraTecnica
 				exigeRedesenho = true
 			}
 		} else {
@@ -589,7 +605,7 @@ func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *
 		exigeMatriz = true
 	} else if oc >= 3 {
 		if natureza == NaturezaRecorrenciaTecnica {
-			acao = AcaoClasseRedesenharTecnico
+			acao = acaoTerceiraTecnica
 			estagio = EstagioRedesenhoTecnico
 			exigeRedesenho = true
 		} else {
@@ -950,7 +966,7 @@ func (s *Store) RegistrarAchadoRevisao(ctx context.Context, coord *Coordenador, 
 			return errD
 		}
 
-		aval := avaliarClasseDeAchados(n.PRURL, n.ClasseCausa, todos, decPtr, n.Natureza, n.AbrirDecisaoImediata)
+		aval := avaliarClasseDeAchados(n.PRURL, n.ClasseCausa, todos, decPtr, n.Natureza, n.AbrirDecisaoImediata, usaTrocarExecutor(ctx))
 
 		// O2 + O9 + S5 + US #158: cria episódio imutável tanto para decisão humana quanto
 		// explicitamente para recorrência técnica (3ª ocorrência -> redesenho_tecnico).
@@ -1737,7 +1753,7 @@ func (s *Store) ConsultarRecorrencia(ctx context.Context, coord *Coordenador, f 
 				cp := d
 				dec = &cp
 			}
-			out.Avaliacoes = append(out.Avaliacoes, avaliarClasseDeAchados(k.pr, k.classe, grupos[k], dec, "", false))
+			out.Avaliacoes = append(out.Avaliacoes, avaliarClasseDeAchados(k.pr, k.classe, grupos[k], dec, "", false, usaTrocarExecutor(ctx)))
 		}
 		return nil
 	})

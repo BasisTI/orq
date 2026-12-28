@@ -35,10 +35,14 @@ type App struct {
 
 	// Os testes do doctor trocam: a raiz do /proc (padrão /proc), a conferência do daemon e a
 	// URL base da API do GitHub (padrão https://api.github.com).
-	procRaiz        string
-	confirmarDaemon func(dir, pid string) error
-	githubAPIURL    string
-	herdrRetomar    retomar.Herdr
+	procRaiz             string
+	confirmarDaemon      func(dir, pid string) error
+	githubAPIURL         string
+	herdrRetomar         retomar.Herdr
+	intervaloPendAbrir   time.Duration
+	intervaloOndaEsperar time.Duration
+	consultarMREsperar   func(ctx context.Context, url string) (string, error)
+	lerPSEsperar         func(ctx context.Context) (string, error)
 
 	ran         bool
 	output      string

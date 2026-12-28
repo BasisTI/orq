@@ -25,8 +25,8 @@ func TestUS188AchadoDefaultTecnica(t *testing.T) {
 			t.Fatalf("rodada %d: natureza = %q, quer %q", r, res.Avaliacao.Natureza, NaturezaRecorrenciaTecnica)
 		}
 		if r == 3 {
-			if res.Avaliacao.Acao != AcaoClasseRedesenharTecnico || !res.Avaliacao.ExigeRedesenho || res.Avaliacao.ExigeDecisao {
-				t.Fatalf("rodada 3 sem --natureza deveria ir para redesenhar_tecnico, veio %+v", res.Avaliacao)
+			if res.Avaliacao.Acao != AcaoClasseTrocarExecutor || !res.Avaliacao.ExigeRedesenho || res.Avaliacao.ExigeDecisao {
+				t.Fatalf("rodada 3 sem --natureza deveria ir para trocar_executor, veio %+v", res.Avaliacao)
 			}
 			if res.Avaliacao.DecisaoUnica == nil || res.Avaliacao.DecisaoUnica.Natureza != NaturezaRecorrenciaTecnica {
 				t.Fatalf("episódio gravado sem natureza tecnica: %+v", res.Avaliacao.DecisaoUnica)

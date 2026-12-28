@@ -20,16 +20,16 @@ import (
 )
 
 func TestJanelaMovelECalculoEncerramento(t *testing.T) {
-	if api.Versao != 25 || central.APIVariantes != 25 || central.APIMarcos != 24 || central.APIClassificacao != 23 || api.VersaoMinima != 18 {
-		t.Fatalf("esperava v25 com piso v18, veio v%d (min v%d)", api.Versao, api.VersaoMinima)
+	if api.Versao != 26 || central.APITrocarExecutor != 26 || central.APIVariantes != 25 || central.APIMarcos != 24 || central.APIClassificacao != 23 || api.VersaoMinima != 18 {
+		t.Fatalf("esperava v26 com piso v18, veio v%d (min v%d)", api.Versao, api.VersaoMinima)
 	}
-	if !slices.Equal(api.VersoesSuportadas(), []int{18, 19, 20, 21, 22, 23, 24, 25}) {
+	if !slices.Equal(api.VersoesSuportadas(), []int{18, 19, 20, 21, 22, 23, 24, 25, 26}) {
 		t.Fatalf("VersoesSuportadas = %v", api.VersoesSuportadas())
 	}
-	if !slices.Equal(api.VersoesPublicadas(), []int{18, 19, 20, 21, 22, 23, 24, 25}) {
+	if !slices.Equal(api.VersoesPublicadas(), []int{18, 19, 20, 21, 22, 23, 24, 25, 26}) {
 		t.Fatalf("VersoesPublicadas = %v", api.VersoesPublicadas())
 	}
-	casos := map[int]int{10: 0, 11: 0, 12: 0, 13: 0, 14: 0, 15: 0, 16: 0, 17: 0, 18: 26, 19: 27, 20: 28, 21: 29, 22: 30, 23: 31, 24: 32, 25: 0, 26: 0}
+	casos := map[int]int{10: 0, 11: 0, 12: 0, 13: 0, 14: 0, 15: 0, 16: 0, 17: 0, 18: 27, 19: 28, 20: 29, 21: 30, 22: 31, 23: 32, 24: 33, 25: 34, 26: 0, 27: 0}
 	for cli, quer := range casos {
 		if got := api.EncerraEm(cli); got != quer {
 			t.Errorf("EncerraEm(%d) = %d, queria %d", cli, got, quer)
@@ -279,14 +279,14 @@ func TestMatrizVersoesLimitesECabecalhosAviso(t *testing.T) {
 		t.Fatal(resp19.StatusCode)
 	}
 	// A v20 mantém a vigilância e a v21 adiciona a descoberta e a reconciliação.
-	for _, ver := range []int{20, 21, 22, 23, 24, 25} {
+	for _, ver := range []int{20, 21, 22, 23, 24, 25, 26} {
 		r, b := chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarVigilancia", ver, tokAna.Token, "chave-matriz", "host-matriz", map[string]any{"args": []any{onda.ID, nil}})
 		if r.StatusCode != http.StatusOK {
 			t.Fatalf("v%d ConsultarVigilancia: %d %s", ver, r.StatusCode, b)
 		}
 	}
 	// Métodos existentes seguem aceitos em toda a janela.
-	for _, ver := range []int{18, 19, 20, 21, 22, 23, 24, 25} {
+	for _, ver := range []int{18, 19, 20, 21, 22, 23, 24, 25, 26} {
 		resp, body := chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarMetricas", ver, tokAna.Token, "chave-matriz", "host-matriz", map[string]any{"args": []any{nil, central.FiltroMetricas{OndaID: onda.ID}}})
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("v%d ConsultarMetricas deveria seguir aceito, veio %d: %s", ver, resp.StatusCode, string(body))
