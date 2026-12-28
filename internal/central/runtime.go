@@ -17,14 +17,14 @@ const (
 
 // VersaoAPIDesktop é a menor versão de API que conhece o domínio de sessão e o
 // vínculo imutável de instância do Herdr Desktop (US #159).
-const VersaoAPIDesktop = 26
+const VersaoAPIDesktop = 27
 
 // VersaoAPIConfirmacaoAtomica é a menor versão de API em que ConfirmarEnvioDespacho
 // projeta o status da US e grava a telemetria atomicamente na mesma transação SQL (US #180).
 // Clientes anteriores dentro da janela de compatibilidade preservam a semântica anterior;
 // clientes novos conferem explicitamente via CapacidadesDespacho antes de qualquer envio
-// para evitar colisão silenciosa com versões homônimas de outra branch (ex.: main v21..v25).
-const VersaoAPIConfirmacaoAtomica = 26
+// para evitar colisão silenciosa com versões homônimas de outra branch (ex.: main v21..v26).
+const VersaoAPIConfirmacaoAtomica = 27
 
 // CapacidadesDespacho anuncia explicitamente as garantias transacionais de despacho
 // suportadas pelo servidor da Central (US #180 R9).

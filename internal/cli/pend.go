@@ -446,7 +446,7 @@ erro. É idempotente por slug + US. Usa o mesmo código do daemon.`,
 	}
 	avisosEntrega.Flags().StringVar(&statusAviso, "status", "", "filtra por status (pendente, reservada, entregue, incerta, consumida, falha_pre_envio)")
 
-	cmd.AddCommand(add, ver, responder, resolver, list, importar, consumirAviso, avisosEntrega)
+	cmd.AddCommand(add, a.pendAbrirCmd(), ver, responder, resolver, list, importar, consumirAviso, avisosEntrega)
 	return cmd
 }
 

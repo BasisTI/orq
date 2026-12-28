@@ -25,8 +25,9 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // A v23 inclui a classificação do pré-voo por US, ciclo e dono (#170).
 // A v24 inclui a procedência de observações e os tempos por onda (#171).
 // A v25 inclui a matriz de validação por variante (#172).
-// A v26 inclui suporte ao Herdr Desktop (herdr-core/hc), domínio canônico de sessão, vínculo imutável de instância e entrega segura (#159) e confirmação atômica de despacho com CapacidadesDespacho (#180).
-const Versao = 26
+// A v26 introduz escalada automática trocar_executor na 3ª recorrência técnica (#186).
+// A v27 inclui suporte ao Herdr Desktop (herdr-core/hc), domínio canônico de sessão, vínculo imutável de instância e entrega segura (#159) e confirmação atômica de despacho com CapacidadesDespacho (#180).
+const Versao = 27
 
 // Rotas e cabeçalho da API.
 const (

@@ -56,15 +56,15 @@ func TestUS188UsAchadoCLIDefaultTecnica(t *testing.T) {
 	ok(t, env, "onda", "criar", "Onda achado", "--nome", "achado-188", "--us", "188")
 	pr := "https://github.com/BasisTI/orq/pull/188"
 
-	// 3 rodadas omitindo --natureza -> tecnica + redesenhar_tecnico (nunca interromper_e_decidir).
+	// 3 rodadas omitindo --natureza -> tecnica + trocar_executor (nunca interromper_e_decidir).
 	for r := 1; r <= 3; r++ {
 		out := ok(t, env, "us", "achado", "orq/188", "--rodada", fmt.Sprint(r), "--pr", pr,
 			"--classe", "corrida_lock", "--severidade", "bloqueante", "--variante", fmt.Sprintf("v%d", r))
 		if !strings.Contains(out, `"natureza": "tecnica"`) {
 			t.Fatalf("rodada %d sem --natureza deveria retornar natureza=tecnica: %s", r, out)
 		}
-		if r == 3 && (!strings.Contains(out, `"acao": "redesenhar_tecnico"`) || strings.Contains(out, `"interromper_e_decidir"`)) {
-			t.Fatalf("rodada 3 sem --natureza deveria acionar redesenhar_tecnico e nunca interromper_e_decidir: %s", out)
+		if r == 3 && (!strings.Contains(out, `"acao": "trocar_executor"`) || strings.Contains(out, `"interromper_e_decidir"`)) {
+			t.Fatalf("rodada 3 sem --natureza deveria acionar trocar_executor e nunca interromper_e_decidir: %s", out)
 		}
 	}
 

@@ -818,9 +818,17 @@ func (s *Store) RegistrarEscaladaComReavaliacao(ctx context.Context, coord *Coor
 					return conflito("conjunto_escalada_incompleto", fmt.Sprintf("incorporação tardia na escalada da rodada %d precisa manter todas as classes já incluídas (faltando: %s)", p.Rodada, strings.Join(faltEx, ", ")), "")
 				}
 			}
-			rowsP, errP := tx.QueryContext(ctx, `SELECT classe_causa FROM revisao_classe_decisao
-				WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND status = 'aberta' AND natureza = 'tecnica' AND estagio = ?
-				ORDER BY classe_causa`, alvo.Projeto, alvo.Ref, ciclo, p.PRURL, EstagioAnalisePendente)
+			var rowsP *sql.Rows
+			var errP error
+			if usaTrocarExecutor(ctx) {
+				rowsP, errP = tx.QueryContext(ctx, `SELECT classe_causa FROM revisao_classe_decisao
+					WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND status = 'aberta' AND natureza = 'tecnica' AND estagio IN (?, ?)
+					ORDER BY classe_causa`, alvo.Projeto, alvo.Ref, ciclo, p.PRURL, EstagioAnalisePendente, EstagioRedesenhoTecnico)
+			} else {
+				rowsP, errP = tx.QueryContext(ctx, `SELECT classe_causa FROM revisao_classe_decisao
+					WHERE projeto = ? AND ref = ? AND ciclo = ? AND pr_url = ? AND status = 'aberta' AND natureza = 'tecnica' AND estagio = ?
+					ORDER BY classe_causa`, alvo.Projeto, alvo.Ref, ciclo, p.PRURL, EstagioAnalisePendente)
+			}
 			if errP != nil {
 				return errP
 			}
@@ -900,7 +908,8 @@ func (s *Store) RegistrarEscaladaComReavaliacao(ctx context.Context, coord *Coor
 				}
 			} else {
 				jaNaMesmaRodada := p.IncorporarTardia && d.Estagio == p.Modo && d.RodadaEscaladaTecnica != nil && *d.RodadaEscaladaTecnica == p.Rodada
-				if d.Estagio == EstagioAnalisePendente {
+				elegivelEscalada := d.Estagio == EstagioAnalisePendente || (usaTrocarExecutor(ctx) && d.Estagio == EstagioRedesenhoTecnico)
+				if elegivelEscalada {
 					if d.TentativasPosRedesenho >= 1 {
 						return conflito("limite_tentativas_pos_redesenho", fmt.Sprintf("episódio %s já consumiu a tentativa única após redesenho; registre impedimento", d.EscaladaCodigo), "")
 					}

@@ -297,7 +297,7 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 			}
 			imp.BaseURL, imp.Forja, imp.Log = urlWeb, e.F, func(format string, args ...any) { logw("pendências: "+format, args...) }
 			avRoteado := pendencias.Roteado{Legado: pendencias.Herdr{F: e.F}, DirEstado: dir}
-			d.Pendencias = &pendencias.Servico{St: e.St, Imp: imp, Av: avRoteado, DirEstado: dir, Log: func(format string, args ...any) { logw("pendências: "+format, args...) }}
+			d.Pendencias = &pendencias.Servico{St: e.St, Imp: imp, Av: avRoteado, DirEstado: dir, BackoffBase: time.Second, BackoffMax: 30 * time.Second, Log: func(format string, args ...any) { logw("pendências: "+format, args...) }}
 			d.Specs = &enriquecer.ConferenciaSpecs{E: e, Log: func(format string, args ...any) { logw(format, args...) }}
 			d.LeituraSpecs = &enriquecer.LeituraSpecs{E: e, Log: func(format string, args ...any) { logw(format, args...) }}
 			d.Nomes = &enriquecer.Nomes{St: e.St, F: e.F, Log: func(format string, args ...any) { logw(format, args...) }}
@@ -364,6 +364,7 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 				prodAcomp.ClassifAgy = acompanhamento.AdaptadorVigiaAgyPassivo{Script: scVigia}
 			}
 			d.Acompanhamento = prodAcomp
+			d.Wakeup = &acompanhamento.Despertador{St: e.St, Av: pendencias.Herdr{F: e.F}, DirEstado: dir, BackoffBase: time.Second, BackoffMax: 30 * time.Second, Log: func(format string, args ...any) { logw("wakeup: "+format, args...) }}
 			if limpeza.LigadaPeloAmbiente(a.Env) {
 				l, err := a.limpador(ctx)
 				if err != nil {

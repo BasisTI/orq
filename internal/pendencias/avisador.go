@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/BasisTI/orq/internal/api"
 
@@ -188,13 +189,33 @@ type Servico struct {
 	DirEstado string
 	// Emissor identifica esta instância do daemon na reserva exclusiva de avisos (US #158).
 	Emissor string
+	// BackoffBase e BackoffMax configuram retry com backoff exponencial por coordenador quando
+	// o destino está ocupado (working) ou falha antes do envio (US #186). Zero desliga o atraso.
+	BackoffBase time.Duration
+	BackoffMax  time.Duration
+	Now         func() time.Time
 
 	ultimoErro string
+	backoff    *BackoffDestino
 	// semMarca são os avisos já entregues cuja marcação ainda não passou (servidor sem escrever,
 	// resposta perdida, daemon encerrado): deles só a marcação se repete, nunca o prompt. Fica
 	// também em DirEstado, para valer depois de um reinício.
 	semMarca map[string]bool
 	lido     bool
+}
+
+func (s *Servico) obterBackoff() *BackoffDestino {
+	if s.BackoffBase <= 0 {
+		return nil
+	}
+	if s.backoff == nil {
+		maxDur := s.BackoffMax
+		if maxDur <= 0 {
+			maxDur = 30 * time.Second
+		}
+		s.backoff = &BackoffDestino{Base: s.BackoffBase, Max: maxDur, Now: s.Now}
+	}
+	return s.backoff
 }
 
 func (s *Servico) idEmissor() string {
@@ -552,11 +573,16 @@ func (s *Servico) Avisar(ctx context.Context) error {
 		g.avisos = append(g.avisos, a)
 	}
 
+	bo := s.obterBackoff()
 	for _, g := range grupos {
 		if ctx.Err() != nil {
 			break
 		}
 		if atendidos[g.coord] || len(g.avisos) == 0 {
+			continue
+		}
+		if bo != nil && !bo.PodeTentar(g.coord) {
+			atendidos[g.coord] = true
 			continue
 		}
 		// Reserva exclusiva na Central antes do envio ao Herdr (evita duplicação entre dois emissores).
@@ -687,6 +713,9 @@ func (s *Servico) Avisar(ctx context.Context) error {
 		switch {
 		case err == nil:
 			s.ultimoErro = ""
+			if bo != nil {
+				bo.Limpar(g.coord)
+			}
 			atendidos[g.coord] = true
 			// Grava recibo atômico local de TODO o lote antes de confirmar na Central.
 			for _, a := range enviar {
@@ -722,10 +751,16 @@ func (s *Servico) Avisar(ctx context.Context) error {
 			if usandoReservaDuravel {
 				_ = s.St.ConfirmarEntregaAvisos(ctx, emissor, reservadas, central.StatusAvisoFalhaPreEnvio, err.Error())
 			}
+			if bo != nil && !errors.Is(err, ErrSemAvisador) {
+				bo.RegistrarFalha(g.coord)
+			}
 			atendidos[g.coord] = true
 		case errors.Is(err, ErrSemCoordenador):
 			if usandoReservaDuravel {
 				_ = s.St.ConfirmarEntregaAvisos(ctx, emissor, reservadas, central.StatusAvisoFalhaPreEnvio, "agent_not_found")
+			}
+			if bo != nil {
+				bo.RegistrarFalha(g.coord)
 			}
 			for _, a := range enviar {
 				if err := s.St.RegistrarFalhaAviso(ctx, a, "agent_not_found"); err != nil && primeiro == nil {

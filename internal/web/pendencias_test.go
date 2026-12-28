@@ -506,12 +506,6 @@ func TestErrosDeFragmentoVaoParaODentroDoFormulario(t *testing.T) {
 	if w.Code != http.StatusNotFound || w.Header().Get("HX-Retarget") != "find .erro" {
 		t.Errorf("404: %d %v", w.Code, w.Header())
 	}
-	// 409 com X-Orq-Fila-Atuais: 1 (emissor estável da fila R5): preserva status 409 e corpo <p>,
-	// sem HX-Retarget nem HX-Reswap (para o cliente exibir no .erro ou em #pend-aviso).
-	w = f.hx("POST", "/p/orq/15/1/responder", "/pendencias", form(url.Values{"opcao": {"1"}}), "X-Orq-Fila-Atuais", "1")
-	if w.Code != http.StatusConflict || w.Header().Get("HX-Retarget") != "" || w.Header().Get("HX-Reswap") != "" || !strings.HasPrefix(corpo(w), "<p>") {
-		t.Errorf("409 fila atuais: %d %v %q", w.Code, w.Header(), corpo(w))
-	}
 	// Sem HX-Request o erro continua sendo a página de erro (sem os cabeçalhos).
 	w = f.faz(req{metodo: "POST", caminho: "/p/orq/15/1/responder", corpo: form(url.Values{"opcao": {"1"}})})
 	if w.Code != http.StatusConflict || w.Header().Get("HX-Retarget") != "" || !strings.Contains(corpo(w), "<!doctype html>") {

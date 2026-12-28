@@ -88,7 +88,7 @@ const notificacoes = async (...ps) => (await Promise.all(ps.map((p) => p.evaluat
   confere((await q2.locator('#avisos-btn').innerText()).trim() === 'Avisos ativos', 'segunda aba: rótulo');
   confere((await q2.evaluate(() => window.__ciclos.length)) === 1, 'segunda aba: "Avisos ativos" sem ciclo agendado');
   confere(q2.avisosReq >= 1, 'segunda aba: "Avisos ativos" sem consulta');
-  await muda('nova-pend?proj=catalogo&ref=404');
+  await muda('nova-pend?proj=catalogo&ref=404&titulo=Outra');
   await q1.close();
   await ciclos(q2);
   confere((await notificacoes(q2)).length === 1, 'segunda aba sozinha deveria notificar a pendência nova');
