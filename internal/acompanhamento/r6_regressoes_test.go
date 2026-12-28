@@ -487,7 +487,7 @@ func TestRegressaoR6_B7_ReferenciaDerivaDoParecerRefDevolveERefCom(t *testing.T)
 
 			u := refs.US{Projeto: "orq", Ref: 201}
 			pr := "https://github.com/BasisTI/orq/pull/201"
-			rodarDireto("coord", "registrar", "coord-r6", "--projeto", "orq", "--pane", "w1:p1")
+			rodarDireto("coord", "registrar", "coord-r6", "--projeto", "orq", "--pane", "w1:p1", "--modelo", "gemini-4-neon-medium")
 			outO := rodarDireto("--output", "json", "onda", "criar", "r6ref", "--nome", "r6ref",
 				"--us", u.Chave(), "--projeto", "orq", "--ate", "mr-pronta", "--ordem", "livre", "--coord", "coord-r6")
 			var oParsed struct {

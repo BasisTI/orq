@@ -336,6 +336,7 @@ done
 
 	// 4. Registra coordenador com pane REAL do hc e receptor dedicado, e cria onda/US via CLI real.
 	ok(t, envCLI, "coord", "registrar", "coord-180",
+		"--modelo", "claude-opus-4-6",
 		"--runtime", central.RuntimeHerdrCore,
 		"--canal", sessao,
 		"--pane", paneCoordReal,
@@ -925,7 +926,7 @@ func TestTG180_R5_ControlesInvertidosFisEPerdaHCReal(t *testing.T) {
 		"XDG_CONFIG_HOME": cfgDir, "XDG_STATE_HOME": hcStateDir, "XDG_RUNTIME_DIR": runDir,
 		"ORQ_LIMPEZA_AUTOMATICA": "0",
 	}
-	ok(t, envCLI, "coord", "registrar", "coord-r5", "--runtime", central.RuntimeHerdrCore, "--canal", sessao, "--pane", "t0", "--core-id", infoCore.CoreID)
+	ok(t, envCLI, "coord", "registrar", "coord-r5", "--modelo", "claude-opus-4-6", "--runtime", central.RuntimeHerdrCore, "--canal", sessao, "--pane", "t0", "--core-id", infoCore.CoreID)
 	ok(t, envCLI, "onda", "criar", "Onda R5", "--nome", "onda-r5", "--us", "orq/181,orq/182", "--coord", "coord-r5")
 
 	app := &App{Env: func(k string) string { return envCLI[k] }}
@@ -1191,7 +1192,7 @@ func TestTG180_R6_ControlesInvertidosInicioEReciboHCReal(t *testing.T) {
 		"XDG_CONFIG_HOME": cfgDir, "XDG_STATE_HOME": hcStateDir, "XDG_RUNTIME_DIR": runDir,
 		"ORQ_LIMPEZA_AUTOMATICA": "0",
 	}
-	ok(t, envCLI, "coord", "registrar", "coord-r6", "--runtime", central.RuntimeHerdrCore, "--canal", sessao, "--pane", "t0", "--core-id", infoCore.CoreID)
+	ok(t, envCLI, "coord", "registrar", "coord-r6", "--modelo", "claude-opus-4-6", "--runtime", central.RuntimeHerdrCore, "--canal", sessao, "--pane", "t0", "--core-id", infoCore.CoreID)
 	ok(t, envCLI, "onda", "criar", "Onda R6", "--nome", "onda-r6", "--us", "orq/183", "--coord", "coord-r6")
 
 	app := &App{Env: func(k string) string { return envCLI[k] }}
@@ -1464,7 +1465,7 @@ func TestTG180_R11_EsperaInternaViaAPIServidorEHcReal(t *testing.T) {
 				"XDG_CONFIG_HOME": cfgDir, "XDG_STATE_HOME": hcStateDir, "XDG_RUNTIME_DIR": runDir,
 				"ORQ_LIMPEZA_AUTOMATICA": "0",
 			}
-			ok(t, envCLI, "coord", "registrar", "coord-r11", "--runtime", central.RuntimeHerdrCore, "--canal", sessao, "--pane", "t0", "--core-id", infoCore.CoreID)
+			ok(t, envCLI, "coord", "registrar", "coord-r11", "--modelo", "claude-opus-4-6", "--runtime", central.RuntimeHerdrCore, "--canal", sessao, "--pane", "t0", "--core-id", infoCore.CoreID)
 			ok(t, envCLI, "onda", "criar", "Onda R11", "--nome", "onda-r11", "--us", "orq/184", "--coord", "coord-r11")
 
 			app := &App{Env: func(k string) string { return envCLI[k] }}

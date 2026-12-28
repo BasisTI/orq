@@ -783,8 +783,7 @@ func TestHistoricoMedicaoAntesEDepois(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctxAna := popularMassaHistorico(t, stSetup, context.Background())
-	// Cria sessão autenticada real da Ana com o relógio atual para não expirar quando
-	// stAntes/stDepois abrirem com time.Now().
+	// Cria sessão autenticada real da Ana com relógio atual para não expirar contra stAntes/stDepois.
 	stSetup.Now = time.Now
 	segSessao, err := stSetup.CriarSessao(context.Background(), "ana", "x.e30.y", 24*time.Hour)
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -512,9 +513,11 @@ func TestPendenciaIDs(t *testing.T) {
 	ctx := context.Background()
 	co := coord(t, s, "a", "p1", "proj")
 	onda(t, s, co, NovaOnda{Titulo: "o", US: []refs.US{us(t, "312"), us(t, "313")}})
+	seq := 0
 	abrir := func(ref string) string {
 		t.Helper()
-		p, err := s.AbrirPendencia(ctx, &co, us(t, ref), "duvida", "texto de "+ref, "wB:p9")
+		seq++
+		p, err := s.AbrirPendencia(ctx, &co, us(t, ref), "duvida", "texto "+strconv.Itoa(seq)+" de "+ref, "wB:p9")
 		if err != nil {
 			t.Fatal(err)
 		}

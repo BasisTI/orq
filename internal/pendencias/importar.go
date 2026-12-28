@@ -252,6 +252,16 @@ func (i *Importador) processar(ctx context.Context, raiz *os.Root, l local, conh
 		r.ConteudoDivergente = reg.Hash != "" && hash != reg.Hash
 		return i.concluir(raiz, l, r, l.us, reg.Numero, EstadoJaRegistrada)
 	}
+	// Arquivo já concluído anteriormente (ex.: deduplicado por motivo contra outra pendência com
+	// slug distinto): o .registrada.json válido da mesma US impede reenvio ao servidor a cada ciclo
+	// do daemon e impede ressurreição como nova pendência depois que a original for resolvida.
+	if num, ok := registradaLocal(raiz, l); ok {
+		r.Estado = EstadoJaRegistrada
+		r.ID = refs.PendID(l.us.Ref, num)
+		r.Chave = l.us.Chave() + "#P" + strconv.Itoa(num)
+		r.URL = refs.URLPendencia(i.BaseURL, l.us.Projeto, l.us.Ref, num)
+		return r, nil
+	}
 	a, err := Ler(conteudo)
 	if err != nil {
 		var ea *ErroArquivo
@@ -350,7 +360,26 @@ func (i *Importador) recusar(raiz *os.Root, l local, r Resultado, e *ErroArquivo
 	return r
 }
 
-func (l local) relErro() string { return filepath.Join(l.dirRel, l.slug+".erro.txt") }
+func (l local) relErro() string       { return filepath.Join(l.dirRel, l.slug+".erro.txt") }
+func (l local) relRegistrada() string { return filepath.Join(l.dirRel, l.slug+".registrada.json") }
+
+// registradaLocal lê <slug>.registrada.json (se arquivo regular na mesma pasta) e devolve o
+// número da pendência quando o registro é válido e pertence à mesma US.
+func registradaLocal(raiz *os.Root, l local) (int, bool) {
+	b, ok := lerSeRegular(raiz, l.relRegistrada())
+	if !ok {
+		return 0, false
+	}
+	var reg Registrada
+	if err := json.Unmarshal(b, &reg); err != nil || reg.Chave == "" {
+		return 0, false
+	}
+	p, err := refs.ParsePend(reg.Chave)
+	if err != nil || p.US != l.us || p.Numero < 1 {
+		return 0, false
+	}
+	return p.Numero, true
+}
 
 func (i *Importador) gravarErro(raiz *os.Root, l local, linhas []string) {
 	texto := "Pendência não registrada: " + filepath.Base(l.path) + "\n" + strings.Join(linhas, "\n") + "\n"

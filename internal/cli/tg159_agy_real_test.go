@@ -202,6 +202,7 @@ func TestTG159_R8_DiscriminanteAgyRealEmHCIsolado(t *testing.T) {
 	}
 
 	ok(t, envCLI, "coord", "registrar", "coord-r8",
+		"--modelo", "claude-opus-4-6",
 		"--runtime", central.RuntimeHerdrCore,
 		"--canal", sessao,
 		"--pane", termAdv.Address,

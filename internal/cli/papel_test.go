@@ -22,7 +22,7 @@ func pessoas(t *testing.T) func(id string, gerente bool) map[string]string {
 	return func(id string, gerente bool) map[string]string {
 		kc.Gerente(id, gerente)
 		return map[string]string{"ORQ_SERVIDOR_URL": url, "ORQ_STATE_DIR": t.TempDir(), "ORQ_TRABALHO_DIR": t.TempDir(),
-			"ORQ_TMP_DIR": t.TempDir(), "ORQ_TOKEN_MAQUINA": kc.Acesso(oidcfalso.Usuario{ID: id, Nome: id})}
+			"ORQ_TMP_DIR": t.TempDir(), "ORQ_MODELO": "gemini-4-neon-medium", "ORQ_TOKEN_MAQUINA": kc.Acesso(oidcfalso.Usuario{ID: id, Nome: id})}
 	}
 }
 
