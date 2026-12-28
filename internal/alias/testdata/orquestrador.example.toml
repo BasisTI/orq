@@ -1,0 +1,141 @@
+# Exemplo de configuração do coordenador.
+# Copie para config/orquestrador.toml e personalize; overrides locais vão em config/orquestrador.local.toml.
+
+[coordenador]
+artefatos = "~/tmp/orquestrador"
+max_executores = 2
+max_revisores = 4
+max_builds_pesados = 3 # Sem flock por padrão
+min_memoria_disponivel_gib = 4
+retencao_dias = 14
+taiga_responsavel_padrao = "usuario.taiga" # Sobrescrito por projeto
+
+[autonomia]
+modo_autonomo = true
+transicoes_automaticas = ["Ready for test", "Waiting for deployment:testado", "Done:main", "Done:testado-main", "Done:config"]
+merge_automatico = ["develop"]
+acoes_automaticas = ["limpeza", "tirar-draft", "rebase-conflito", "par-padrao", "hotspot-revisado"]
+
+[aliases.implementacao-padrao]
+harness = "claude-code"
+modelo = "claude-opus-5-5"
+familia = "claude"
+esforco = "medium"
+ambiente = "local"
+
+[aliases.revisao-padrao]
+harness = "codex"
+modelo = "gpt-6.3-astra"
+familia = "gpt"
+esforco = "medium"
+ambiente = "local"
+
+[aliases.revisao-sol]
+harness = "codex"
+modelo = "gpt-6-sol"
+familia = "gpt"
+esforco = "medium"
+ambiente = "local"
+
+[aliases.revisao-fallback]
+harness = "claude-code"
+modelo = "claude-opus-5-5"
+familia = "claude"
+esforco = "medium"
+ambiente = "local"
+
+[aliases.revisao-reserva]
+harness = "claude-code"
+modelo = "claude-fable-5-2"
+familia = "claude"
+esforco = "medium"
+ambiente = "local"
+
+[aliases.planejamento-padrao]
+harness = "claude-code"
+modelo = "claude-opus-5-5"
+familia = "claude"
+esforco = "medium"
+ambiente = "local"
+
+[aliases.planejamento-complexo]
+harness = "claude-code"
+modelo = "claude-fable-5-2"
+familia = "claude"
+esforco = "high"
+ambiente = "local"
+
+[aliases.planejamento-astra]
+harness = "codex"
+modelo = "gpt-6.3-astra"
+familia = "gpt"
+esforco = "high"
+ambiente = "local"
+
+[aliases.implementacao-agy]
+harness = "agy"
+modelo = "gemini-4-neon-medium"
+familia = "gemini"
+esforco = ""
+ambiente = "local"
+
+[aliases.revisao-agy]
+harness = "agy"
+modelo = "gemini-4-neon-high"
+familia = "gemini"
+esforco = ""
+ambiente = "local"
+
+[aliases.planejamento-agy]
+harness = "agy"
+modelo = "gemini-4-neon-xhigh"
+familia = "gemini"
+esforco = ""
+ambiente = "local"
+
+[[selecao]]
+papel = "implementacao"
+complexidade = "*"
+risco = "*"
+alias = "implementacao-padrao"
+fallback = ["implementacao-agy"]
+
+[[selecao]]
+papel = "revisao"
+complexidade = "*"
+risco = "*"
+alias = "revisao-padrao"
+fallback = ["revisao-sol", "revisao-agy", "revisao-fallback", "revisao-reserva"]
+
+[[selecao]]
+papel = "planejamento"
+complexidade = "alta"
+risco = "*"
+alias = "planejamento-complexo"
+fallback = ["planejamento-astra", "planejamento-agy"]
+
+[[selecao]]
+papel = "planejamento"
+complexidade = "*"
+risco = "*"
+alias = "planejamento-padrao"
+fallback = ["planejamento-astra", "planejamento-agy"]
+
+[identidades.implementacao]
+glab_config_dir = "/home/<usuario>/.config/glab-agentes/executor"
+
+[identidades.revisao]
+glab_config_dir = "/home/<usuario>/.config/glab-agentes/revisor"
+
+[ambientes.local]
+runtime = "herdr"
+permissoes_verificadas = false
+qa_adversarial_modo = "nativo"
+
+[projetos.exemplo]
+caminho = "/caminho/absoluto/do/repositorio"
+taiga_project_id = 0
+taiga_slug = "exemplo"
+branch_base = "develop"
+memoria_config = "/caminho/da/.ai-memory.toml"
+fluxo = "basis-ci-gitlab"

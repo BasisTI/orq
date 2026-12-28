@@ -1,0 +1,16 @@
+# Fixture sintética com política desconhecida (orq #141).
+
+politica = "politica-desconhecida-v99"
+
+[aliases.implementacao-agy]
+harness = "agy"
+modelo = "gemini-4-neon-medium"
+familia = "gemini"
+esforco = ""
+
+[[selecao]]
+papel = "implementacao"
+complexidade = "*"
+risco = "*"
+alias = "implementacao-agy"
+fallback = []
