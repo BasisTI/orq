@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -32,28 +33,29 @@ type eventoAck struct {
 }
 
 type SinkProcesso struct {
-	cmd            *exec.Cmd
-	stdin          io.WriteCloser
-	stdinFile      *os.File
-	ptyMaster      *os.File
-	ptySlave       *os.File
-	usaPTY         bool
-	ecoPTY         bool
-	writeMu        sync.Mutex
-	filtroSondagem *filtroSondagemTTY
-	stdinPai       *os.File
-	stdinPaiEstado *estadoTTY
-	restaurarPaiMu sync.Once
-	wakeW          *os.File
-	fecharWakeMu   sync.Once
-	bridgeWG       sync.WaitGroup
-	ackCh          chan eventoAck
-	saidaCh        chan struct{}
-	usaAck         bool
-	prefixoAck     string
-	timeoutAck     time.Duration
-	instancia      string
-	stdout         io.Writer
+	cmd                     *exec.Cmd
+	stdin                   io.WriteCloser
+	stdinFile               *os.File
+	ptyMaster               *os.File
+	ptySlave                *os.File
+	usaPTY                  bool
+	ecoPTY                  bool
+	usarBracketedPasteCodex bool
+	writeMu                 sync.Mutex
+	filtroSondagem          *filtroSondagemTTY
+	stdinPai                *os.File
+	stdinPaiEstado          *estadoTTY
+	restaurarPaiMu          sync.Once
+	wakeW                   *os.File
+	fecharWakeMu            sync.Once
+	bridgeWG                sync.WaitGroup
+	ackCh                   chan eventoAck
+	saidaCh                 chan struct{}
+	usaAck                  bool
+	prefixoAck              string
+	timeoutAck              time.Duration
+	instancia               string
+	stdout                  io.Writer
 
 	obs            ObservadorHC
 	enderecoHC     string
@@ -122,14 +124,15 @@ func IniciarSinkProcesso(op OpcoesReceptorProcesso) (*SinkProcesso, error) {
 		timeoutAck = 10 * time.Second
 	}
 	sp := &SinkProcesso{
-		instancia:      op.InstanciaID,
-		usaAck:         op.PrefixoAck != "",
-		prefixoAck:     op.PrefixoAck,
-		timeoutAck:     timeoutAck,
-		ackCh:          make(chan eventoAck, 32),
-		saidaCh:        make(chan struct{}, 1),
-		stdout:         op.Stdout,
-		exigirOciosoHC: op.ExigirOciosoHC,
+		instancia:               op.InstanciaID,
+		usaAck:                  op.PrefixoAck != "",
+		prefixoAck:              op.PrefixoAck,
+		timeoutAck:              timeoutAck,
+		ackCh:                   make(chan eventoAck, 32),
+		saidaCh:                 make(chan struct{}, 1),
+		stdout:                  op.Stdout,
+		exigirOciosoHC:          op.ExigirOciosoHC,
+		usarBracketedPasteCodex: ehComandoCodex(op.Argv),
 	}
 	// Observador hc opcional: captura a identidade termal (core_id/pid/created_ms) antes do envio.
 	if op.ObservadorHC != nil && strings.TrimSpace(op.EnderecoHC) != "" {
@@ -687,20 +690,69 @@ func removerEco(conteudo, linhaEnviada []byte) []byte {
 	return saida
 }
 
+const (
+	bracketedPasteInicio = "\x1b[200~"
+	bracketedPasteFim    = "\x1b[201~"
+)
+
+// ehComandoCodex identifica de forma estrita quando o processo filho direto é o binário `codex`
+// (nunca `agy`, `claude` ou shells intermediários), para habilitar bracketed paste em PTY raw (C8 R14).
+func ehComandoCodex(argv []string) bool {
+	if len(argv) == 0 {
+		return false
+	}
+	base := filepath.Base(strings.TrimSpace(argv[0]))
+	return strings.EqualFold(base, "codex")
+}
+
+// formatarEntradaBracketedPasteCodex prepara o texto para entrega segura ao Codex em PTY raw:
+//   - remove delimitadores de bracketed paste embutidos (\x1b[200~ / \x1b[201~) impedindo escape da colagem;
+//   - normaliza CRLF/CR internos para LF (\n) e preserva texto multilinha sem quebras finais extras;
+//   - remove ESC e caracteres de controle C0/DEL/C1 (preservando apenas \n e \t);
+//   - encapsula o corpo em ESC[200~ … ESC[201~ seguido de um único CR (\r) externo na mesma escrita (sem sleep).
+func formatarEntradaBracketedPasteCodex(texto string) string {
+	s := strings.ReplaceAll(texto, bracketedPasteInicio, "")
+	s = strings.ReplaceAll(s, bracketedPasteFim, "")
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == '\n' || r == '\t' {
+			b.WriteRune(r)
+			continue
+		}
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	corpo := strings.TrimRight(b.String(), "\n")
+	return bracketedPasteInicio + corpo + bracketedPasteFim + "\r"
+}
+
 func (s *SinkProcesso) escreverLinha(texto string) ([]byte, error) {
 	linha := texto
 	terminador := "\n"
+	usouBracketedPaste := false
 	if s.usaPTY && s.ptySlave != nil {
 		s.descMu.Lock()
 		canon, errC := modoCanonicoPTY(s.ptySlave)
 		s.descMu.Unlock()
 		if errC == nil && !canon {
-			// Em modo raw (TUIs como agy), Enter é CR (\r).
-			linha = strings.TrimRight(linha, "\r\n")
-			terminador = "\r"
+			if s.usarBracketedPasteCodex {
+				// No Codex em PTY raw, texto+CR juntos ficam presos no editor como colagem;
+				// ESC[200~ … ESC[201~ + CR externo na mesma escrita aciona o envio sem sleep (C8 R14).
+				linha = formatarEntradaBracketedPasteCodex(texto)
+				usouBracketedPaste = true
+			} else {
+				// Em modo raw (TUIs como agy), Enter é CR (\r).
+				linha = strings.TrimRight(linha, "\r\n")
+				terminador = "\r"
+			}
 		}
 	}
-	if !strings.HasSuffix(linha, terminador) {
+	if !usouBracketedPaste && !strings.HasSuffix(linha, terminador) {
 		linha += terminador
 	}
 	s.writeMu.Lock()
