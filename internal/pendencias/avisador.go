@@ -424,6 +424,9 @@ func (s *Servico) reconciliarIncertas(ctx context.Context, emissor string) error
 			p := chaveDuravelDeAviso(a)
 			if errConf := s.St.ConfirmarEntregaAvisos(ctx, emissor, []central.ChaveAvisoEntrega{p}, central.StatusAvisoEntregue, "recibo:"+reciboID); errConf != nil {
 				s.logf("reconciliação de aviso incerto %s falhou: %v", p.Chave, errConf)
+			} else if chLoc := chaveLocalAviso(a); s.semMarca[chLoc] {
+				delete(s.semMarca, chLoc)
+				s.guardar()
 			}
 		}
 	}
@@ -437,20 +440,22 @@ func (s *Servico) Avisar(ctx context.Context) error {
 	s.carregar()
 	atendidos := map[string]bool{}
 	var primeiro error
+	emissor := s.idEmissor()
+
+	// S12 / C8 R15: antes de listar/reservar novos avisos, reconciliação SOMENTE-LEITURA de
+	// avisos em 'incerta' ou 'reservada' (ex.: após reinício do daemon): consulta recibos no
+	// receptor dedicado e promove para 'entregue' sem jamais reenviar texto.
+	if errRec := s.reconciliarIncertas(ctx, emissor); errRec != nil && primeiro == nil {
+		primeiro = errRec
+	}
+
 	avisos, err := s.St.AvisosPendentes(ctx)
-	if err != nil {
+	if err != nil && primeiro == nil {
 		primeiro = err
 	}
 	baseURL := ""
 	if s.Imp != nil {
 		baseURL = s.Imp.BaseURL
-	}
-	emissor := s.idEmissor()
-
-	// S12: antes do ciclo normal, reconciliação SOMENTE-LEITURA de avisos em 'incerta':
-	// consulta recibos no receptor dedicado e promove para 'entregue' sem jamais reenviar texto.
-	if errRec := s.reconciliarIncertas(ctx, emissor); errRec != nil && primeiro == nil {
-		primeiro = errRec
 	}
 
 	// 1. Primeiro conclui marcações pendentes de avisos já entregues (sem reenviar prompt).
@@ -471,10 +476,62 @@ func (s *Servico) Avisar(ctx context.Context) error {
 		}
 		chave := chaveLocalAviso(a)
 		if s.semMarca[chave] {
+			// C8 R15: confirma primeiro o registro durável aviso_entrega (usando prova de recibo
+			// do receptor no Desktop para tolerar troca de emissor após restart), sem descartar
+			// erros e sem marcar avisada_em antes da confirmação convergir.
+			chDur := chaveDuravelDeAviso(a)
+			motivoConf := ""
+			if a.Vinculo != nil && a.Vinculo.Runtime == central.RuntimeHerdrCore &&
+				strings.TrimSpace(a.Vinculo.InstanciaReceptorID) != "" && s.DirEstado != "" {
+				inst := strings.TrimSpace(a.Vinculo.InstanciaReceptorID)
+				sock := runtime.CaminhoSocketReceptor(s.DirEstado, inst)
+				var chaves []string
+				if len(chDur.ItensVersao) > 0 {
+					for cod, ver := range chDur.ItensVersao {
+						chaves = append(chaves, fmt.Sprintf("aviso:%s:%s:%s:%s:v%d", chDur.Coordenador, central.TipoEfeitoRespostaItem, chDur.Referencia, cod, ver))
+					}
+				} else {
+					chaves = []string{chDur.Chave}
+				}
+				recibos, errRec := runtime.ConsultarRecibosReceptor(ctx, sock, inst, a.Vinculo.ID, chaves)
+				if errRec != nil {
+					if primeiro == nil {
+						primeiro = errRec
+					}
+					continue
+				}
+				reciboID := ""
+				todosOK := len(chaves) > 0
+				for _, ch := range chaves {
+					rec, ok := recibos[ch]
+					if !ok || rec.Estado != runtime.EntregaEntregue || strings.TrimSpace(rec.ReciboID) == "" || strings.TrimSpace(rec.InstanciaID) != inst {
+						todosOK = false
+						break
+					}
+					if reciboID == "" {
+						reciboID = strings.TrimSpace(rec.ReciboID)
+					}
+				}
+				if !todosOK || reciboID == "" {
+					// Sem recibo 'entregue' válido no receptor: não confirma nem marca avisada.
+					continue
+				}
+				motivoConf = "recibo:" + reciboID
+			}
+			errConf := s.St.ConfirmarEntregaAvisos(ctx, emissor, []central.ChaveAvisoEntrega{chDur}, central.StatusAvisoEntregue, motivoConf)
+			if errConf != nil {
+				cod := output.AsError(errConf).Code
+				// No fluxo legado (sem receptor), reserva pode não existir se já confirmada;
+				// qualquer outro erro (inclusive emissor_divergente ou rede) retém semMarca.
+				if motivoConf != "" || (cod != "reserva_inexistente" && cod != "reserva_nao_ativa") {
+					if primeiro == nil {
+						primeiro = errConf
+					}
+					continue
+				}
+			}
 			if err := s.marcar(chave, s.St.MarcarAvisada(ctx, a)); err != nil && primeiro == nil {
 				primeiro = err
-			} else if err == nil {
-				_ = s.St.ConfirmarEntregaAvisos(ctx, emissor, []central.ChaveAvisoEntrega{chaveDuravelDeAviso(a)}, central.StatusAvisoEntregue, "")
 			}
 			continue
 		}

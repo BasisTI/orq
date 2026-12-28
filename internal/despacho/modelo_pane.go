@@ -63,7 +63,7 @@ var (
 	reRotuloInicio = regexp.MustCompile(`(?i)^(active\s+model|modelo\s+ativo|model|modelo)\s*[:=]\s*(.+)$`)
 	reEsforcoKv    = regexp.MustCompile(`(?i)^(?:effort|esforco|esforço)\s*[:=]\s*([a-z]+)$`)
 	reAgyRotulo    = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9 .-]*?)\s*\(([A-Za-z]+)\)$`)
-	reTeleCodexSeg = regexp.MustCompile(`(?i)^(?:context\s+[0-9]+(?:\.[0-9]+)?%\s+used|weekly\s+[0-9]+(?:\.[0-9]+)?%\s+left|5h\s+[0-9]+(?:\.[0-9]+)?%\s+left)$`)
+	reTeleCodexSeg = regexp.MustCompile(`(?i)^(?:context\s+[0-9]+(?:\.[0-9]+)?%\s+(?:used|left)|weekly\s+[0-9]+(?:\.[0-9]+)?%\s+(?:used|left)|5h\s+[0-9]+(?:\.[0-9]+)?%\s+(?:used|left))$`)
 	reTeleAgy      = regexp.MustCompile(`(?i)^ctx\s*:`)
 	reChromeRodape = regexp.MustCompile(`(?i)^(?:(?:(?:←|→|↑|↓|ctrl\+[a-z]|alt\+[a-z]|shift\+[a-z]|tab|esc|enter|\?)\s+(?:for\s+(?:agents|shortcuts|commands|help)|to\s+(?:interrupt|cancel|exit|quit|edit|submit|send)|cycles?\s+\w+)|(?:⚠\s*)?[0-9]+\s+(?:warning|warnings|error|errors)(?:\s*·\s*(?:f[0-9]+|ctrl\+[a-z]|esc|\?)\s+to\s+view)?)(?:\s*[·|•]\s*|\s+)?)+$`)
 	reVersaoAgyArt = regexp.MustCompile(`(?i)^(?:(?:agy(?:-cli)?|antigravity(?:\s+cli)?)\s+|(?:versao|versão|version|agy-version)\s*[:=]\s*)?v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z._-]+)?)(?:\s*\([^)]*\))?$`)
@@ -467,9 +467,40 @@ func ehLinhaRodapeCodex(linha string) bool {
 	return false
 }
 
+func contemDigito(s string) bool {
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+func ehSegmentoModeloTruncadoCodex(seg string) bool {
+	s := strings.TrimSpace(seg)
+	if s == "" || (!strings.Contains(s, "...") && !strings.Contains(s, "…")) {
+		return false
+	}
+	// Caminhos abreviados como "~/…" ou "…" isolado não são modelos truncados.
+	if strings.ContainsAny(s, "/~:") {
+		return false
+	}
+	low := strings.ToLower(s)
+	for _, pref := range []string{"gpt-", "gpt ", "claude-", "claude ", "gemini-", "gemini ", "deepseek-", "deepseek ", "glm-", "glm ", "kimi-", "kimi "} {
+		if strings.HasPrefix(low, pref) {
+			return true
+		}
+	}
+	return false
+}
+
 func ehSegmentoCandidatoModeloCodex(seg string) bool {
 	s := strings.TrimSpace(seg)
 	if s == "" || reTeleCodexSeg.MatchString(s) {
+		return false
+	}
+	// Nunca confunde caminho, URL ou chave:valor com modelo.
+	if strings.ContainsAny(s, "/~:") {
 		return false
 	}
 	tokens := strings.Fields(s)
@@ -484,6 +515,9 @@ func ehSegmentoCandidatoModeloCodex(seg string) bool {
 		return false
 	}
 	cand := strings.ToLower(strings.Join(modTokens, "-"))
+	if !contemDigito(cand) {
+		return false
+	}
 	_, ok := central.FamiliaDe(cand)
 	return ok
 }
@@ -504,29 +538,36 @@ func parseRodapeCodex(linha string) ObservacaoModeloPane {
 			Motivo: "rodapé Codex truncado sem segmento de modelo",
 		}
 	}
-	// Recusa múltiplos candidatos de modelo na mesma linha (ex.: "... · GPT-6.3 Astra high · GPT-6.3 Astra medium").
-	candidatos := 0
-	for _, p := range partes[1:] {
+	// Examina TODOS os segmentos (início, meio ou fim — independente do status_line do usuário),
+	// recusando modelo truncado em qualquer posição e múltiplos candidatos na mesma linha (C8 R15).
+	var indicesModelo []int
+	for i, p := range partes {
+		if ehSegmentoModeloTruncadoCodex(p) {
+			return ObservacaoModeloPane{
+				Estado: ObsModeloInvalida,
+				Fonte:  "rodape_codex",
+				Motivo: fmt.Sprintf("segmento de modelo truncado no rodapé Codex (%q)", p),
+			}
+		}
 		if ehSegmentoCandidatoModeloCodex(p) {
-			candidatos++
+			indicesModelo = append(indicesModelo, i)
 		}
 	}
-	if candidatos > 1 {
+	if len(indicesModelo) > 1 {
 		return ObservacaoModeloPane{
 			Estado: ObsModeloAmbigua,
 			Fonte:  "rodape_codex",
-			Motivo: fmt.Sprintf("múltiplos candidatos de modelo no mesmo rodapé Codex (%d)", candidatos),
+			Motivo: fmt.Sprintf("múltiplos candidatos de modelo no mesmo rodapé Codex (%d)", len(indicesModelo)),
 		}
 	}
-	segModelo := partes[len(partes)-1]
-	// Se o último segmento ainda for telemetria (ex.: rodapé cortado antes do modelo), é inválido.
-	if reTeleCodexSeg.MatchString(segModelo) {
+	if len(indicesModelo) == 0 {
 		return ObservacaoModeloPane{
 			Estado: ObsModeloInvalida,
 			Fonte:  "rodape_codex",
-			Motivo: "rodapé Codex truncado sem segmento final de modelo",
+			Motivo: fmt.Sprintf("rodapé Codex sem segmento de modelo reconhecível (%q)", partes[len(partes)-1]),
 		}
 	}
+	segModelo := partes[indicesModelo[0]]
 	if strings.Contains(segModelo, "...") || strings.Contains(segModelo, "…") {
 		return ObservacaoModeloPane{
 			Estado: ObsModeloInvalida,

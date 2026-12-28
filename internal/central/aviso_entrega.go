@@ -333,27 +333,33 @@ func (s *Store) ConfirmarEntregaAvisos(ctx context.Context, emissor string, iten
 			if exStatus == status && exEmissor.Valid && exEmissor.String == emissor {
 				return false, nil // replay idempotente
 			}
-			// S12: promoção explícita de 'incerta' -> 'entregue' mediante prova de recibo recuperado
-			// no receptor dedicado após queda/reinício (sem reenviar).
-			if exStatus == StatusAvisoIncerta && status == StatusAvisoEntregue && strings.HasPrefix(strings.TrimSpace(motivo), "recibo:") {
+			// S12 / C8 R15: promoção explícita de 'incerta' ou 'reservada' (após queda/reinício
+			// do daemon antes da confirmação central) para 'entregue' mediante prova de recibo
+			// válido recuperado no receptor dedicado (sem reenviar).
+			if status == StatusAvisoEntregue && strings.HasPrefix(strings.TrimSpace(motivo), "recibo:") {
 				if !motivoPromocaoReciboValido(motivo) {
 					return false, conflito("recibo_invalido",
 						fmt.Sprintf("recibo vazio ou malformado no motivo %q para o aviso %q", motivo, ch),
 						"informe o identificador do recibo após recibo:")
 				}
-				resUpd, err := tx.ExecContext(ctx, `UPDATE aviso_entrega
-					SET status = ?,
-					    emissor = ?,
-					    entregue_em = COALESCE(?, entregue_em),
-					    motivo_erro = NULL,
-					    atualizada_em = ?
-					WHERE chave = ? AND projeto = ? AND ref = ? AND onda_id = ? AND status = ?`,
-					StatusAvisoEntregue, emissor, agora, agora, ch, alvo.Projeto, alvo.Ref, alvo.ondaID, StatusAvisoIncerta)
-				if err != nil {
-					return false, err
+				if exStatus == StatusAvisoEntregue {
+					return false, nil // replay idempotente com recibo válido
 				}
-				aff, _ := resUpd.RowsAffected()
-				return aff == 1, nil
+				if exStatus == StatusAvisoIncerta || exStatus == StatusAvisoReservada {
+					resUpd, err := tx.ExecContext(ctx, `UPDATE aviso_entrega
+						SET status = ?,
+						    emissor = ?,
+						    entregue_em = COALESCE(?, entregue_em),
+						    motivo_erro = NULL,
+						    atualizada_em = ?
+						WHERE chave = ? AND projeto = ? AND ref = ? AND onda_id = ? AND status IN (?, ?)`,
+						StatusAvisoEntregue, emissor, agora, agora, ch, alvo.Projeto, alvo.Ref, alvo.ondaID, StatusAvisoIncerta, StatusAvisoReservada)
+					if err != nil {
+						return false, err
+					}
+					aff, _ := resUpd.RowsAffected()
+					return aff == 1, nil
+				}
 			}
 			if !exEmissor.Valid || exEmissor.String == "" || exEmissor.String != emissor {
 				return false, conflito("emissor_divergente", fmt.Sprintf("aviso %q reservado por %q e não por %q", ch, exEmissor.String, emissor), "")

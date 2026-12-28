@@ -234,7 +234,13 @@ func TestTG159_R14_CodexRealEmHCIsolado(t *testing.T) {
 		TitularExecucao: "tit-r14-codex", TTLReserva: 5 * time.Minute,
 		RepoDir: trustedCwd, WorktreeDir: trustedCwd, Branch: "TG-159", WorkspaceID: infoCore.CoreID,
 		AgenteNome: "tg-159_revisor_r14",
-		ArgsAgente: []string{"-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=\"medium\""},
+		// C8 R15: força status_line por processo com model-with-reasoning PRIMEIRO e 0 out por último
+		// (sem tocar configuração pessoal do usuário), provando a ordem real do supernova.
+		ArgsAgente: []string{
+			"-m", "gpt-6.3-astra",
+			"-c", "model_reasoning_effort=\"medium\"",
+			"-c", `tui.status_line=["model-with-reasoning","current-dir","git-branch","context-remaining","weekly-limit","total-input-tokens","total-output-tokens"]`,
+		},
 		// Prompt inofensivo, sem ferramentas nem edições; SEM ModeloObservado nem EsforcoObservado!
 		PromptTexto:   "Responda apenas com o numero 4, sem rodar comandos nem editar arquivos.",
 		RaizesLimpeza: limpeza.Raizes{Trabalho: trabDir, Tmp: tmpLimpeza},

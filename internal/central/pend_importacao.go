@@ -391,10 +391,21 @@ func (s *Store) avisosDuraveis(ctx context.Context, somenteIncerta bool) ([]Avis
 		if vAPI, ok := VersaoAPIDoContexto(ctx); ok && vAPI < 16 {
 			filtroLote = " AND NOT p.eh_lote"
 		}
-		ps, err := carregarPendenciasSQL(ctx, tx, false, `WHERE p.aberta`+filtroLote+` AND (
+		condicaoPend := `(
 			(NOT p.eh_lote AND p.respondida_em IS NOT NULL AND p.avisada_em IS NULL) OR
 			(p.eh_lote AND EXISTS (SELECT 1 FROM pendencia_item i WHERE i.projeto = p.projeto AND i.ref = p.ref AND i.pendencia_numero = p.numero AND i.resposta_versao > i.avisada_versao)) OR
-			(p.respondida_em IS NULL AND (NOT p.eh_lote OR NOT EXISTS (SELECT 1 FROM pendencia_item i WHERE i.projeto = p.projeto AND i.ref = p.ref AND i.pendencia_numero = p.numero AND i.resposta_versao > i.avisada_versao)) AND p.slug IS NOT NULL AND p.abertura_avisada_em IS NULL))`+filtro+`
+			(p.respondida_em IS NULL AND (NOT p.eh_lote OR NOT EXISTS (SELECT 1 FROM pendencia_item i WHERE i.projeto = p.projeto AND i.ref = p.ref AND i.pendencia_numero = p.numero AND i.resposta_versao > i.avisada_versao)) AND p.slug IS NOT NULL AND p.abertura_avisada_em IS NULL))`
+		if somenteIncerta {
+			// C8 R15: na reconciliação somente-leitura de recibos, inclui também avisos cuja
+			// pendência já recebeu avisada_em (ex.: reinício entre MarcarAvisada e confirmação),
+			// mas cujo registro durável em aviso_entrega permaneceu em 'incerta' ou 'reservada'.
+			condicaoPend = `EXISTS (
+				SELECT 1 FROM aviso_entrega ae
+				WHERE ae.projeto = p.projeto AND ae.ref = p.ref
+				  AND ae.status IN ('incerta', 'reservada')
+			)`
+		}
+		ps, err := carregarPendenciasSQL(ctx, tx, false, `WHERE p.aberta`+filtroLote+` AND `+condicaoPend+filtro+`
 			ORDER BY COALESCE(p.respondida_em, p.aberta_em), p.id`, args...)
 		if err != nil {
 			return err
@@ -404,7 +415,7 @@ func (s *Store) avisosDuraveis(ctx context.Context, somenteIncerta bool) ([]Avis
 			temItemNovo := false
 			if p.EhLote {
 				for _, it := range p.Itens {
-					if it.RespostaVersao > it.AvisadaVersao {
+					if it.RespostaVersao > it.AvisadaVersao || (somenteIncerta && it.RespostaVersao > 0) {
 						temItemNovo = true
 						break
 					}
@@ -419,11 +430,11 @@ func (s *Store) avisosDuraveis(ctx context.Context, somenteIncerta bool) ([]Avis
 				}
 			}
 			// Ignora avisos já consumidos ou em estado incerto na tabela durável aviso_entrega.
-			// Na listagem de reconciliação, inclui APENAS os duráveis em 'incerta'.
+			// Na listagem de reconciliação somente-leitura, inclui 'incerta' e 'reservada' (C8 R15).
 			var stDuravel string
 			errSt := tx.QueryRowContext(ctx, `SELECT status FROM aviso_entrega WHERE chave = ?`, ChaveDuravelAviso(a)).Scan(&stDuravel)
 			if somenteIncerta {
-				if errSt != nil || stDuravel != StatusAvisoIncerta {
+				if errSt != nil || (stDuravel != StatusAvisoIncerta && stDuravel != StatusAvisoReservada) {
 					continue
 				}
 			} else if errSt == nil && (stDuravel == StatusAvisoConsumida || stDuravel == StatusAvisoIncerta) {
