@@ -1,0 +1,18 @@
+# Sobrescrita local sintética para testes de mescla e hash de política (orq #141).
+
+[aliases.revisao-padrao]
+disponivel = false
+
+[aliases.revisao-opencode-deepseek]
+harness = "opencode"
+modelo = "opencode/deepseek-v3.2"
+familia = "deepseek"
+esforco = "high"
+ambiente = "local"
+
+[[selecao]]
+papel = "revisao"
+complexidade = "*"
+risco = "*"
+alias = "revisao-padrao"
+fallback = ["revisao-opencode-deepseek", "revisao-sol", "revisao-agy", "revisao-fallback"]
