@@ -213,7 +213,7 @@ janela de volta (veja o fim do passo 8) troque por `redir https://orq.basis.com.
 - [ ] `orq spec link listar <ref>`: os links aparecem; um link antigo abre sem login (pelo endereço
       antigo, redirecionado) e um revogado dá 404.
 - [ ] Sem login, a web leva ao Keycloak e `GET /api/v1/snapshot` dá 401.
-- [ ] `orq coord list`: cada coordenador com o pane certo. Se mudou, `orq coord registrar` no pane.
+- [ ] `orq coord list`: cada coordenador com o pane certo. Se mudou, `orq coord registrar <nome> --modelo <id>` no pane.
 - [ ] Uma pendência de teste: abre, avisa o coordenador, é respondida pela web e o aviso volta.
 - [ ] `orq tui` e a sidebar do Herdr mostram as ondas.
 - [ ] Quem entra com um usuário sem `orq-gerente` não vê as ondas alheias.

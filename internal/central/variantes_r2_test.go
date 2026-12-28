@@ -260,7 +260,7 @@ func TestVariantesR2Dispensa(t *testing.T) {
 	resp := fmt.Sprintf("Dispensar %s A", ids)
 	executar := func(q string, args ...any) { t.Helper(); _, e := s.db.Exec(q, args...); exigirR2(t, e) }
 	executar("UPDATE pendencia SET resposta=$1", resp)
-	executar("UPDATE revisao_classe_decisao SET status='resolvida',pendencia_numero=$1", p.Numero)
+	executar("UPDATE revisao_classe_decisao SET natureza='decisao_humana',status='resolvida',pendencia_numero=$1", p.Numero)
 	if consultar().Estado != "dispensada" {
 		t.Fatal("dispensa simples ignorada")
 	}

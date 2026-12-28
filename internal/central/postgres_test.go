@@ -57,11 +57,11 @@ func TestEscritasConcorrentesSaoSerializadas(t *testing.T) {
 			_, err := s.RegistrarCoord(ctx, Registro{Nome: fmt.Sprintf("c%d", i), Projeto: fmt.Sprintf("projeto-%d", i)})
 			erros <- err
 		}()
-		go func() {
+		go func(idx int) {
 			defer wg.Done()
-			_, err := s.AbrirPendencia(ctx, &co, us(t, "1"), "duvida", "x", "")
+			_, err := s.AbrirPendencia(ctx, &co, us(t, "1"), "duvida", fmt.Sprintf("x-%d", idx), "")
 			erros <- err
-		}()
+		}(i)
 	}
 	wg.Wait()
 	close(erros)
@@ -163,11 +163,11 @@ func TestEscritasSerializadasComOutroIsolamentoPadrao(t *testing.T) {
 	erros := make(chan error, n)
 	for i := 0; i < n; i++ {
 		wg.Add(1)
-		go func() {
+		go func(idx int) {
 			defer wg.Done()
-			_, err := s.AbrirPendencia(ctx, &co, us(t, "1"), "duvida", "x", "")
+			_, err := s.AbrirPendencia(ctx, &co, us(t, "1"), "duvida", fmt.Sprintf("x-%d", idx), "")
 			erros <- err
-		}()
+		}(i)
 	}
 	wg.Wait()
 	close(erros)

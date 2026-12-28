@@ -186,7 +186,7 @@ func TestAmbientePlugin(t *testing.T) {
 		t.Fatalf("STATE=%q COORD=%q HOME=%q", env("ORQ_STATE_DIR"), env("ORQ_COORD"), env("HOME"))
 	}
 	// Pela CLI: o servidor é o da URL do arquivo.
-	r := rodar(t, map[string]string{"HERDR_PLUGIN_CONFIG_DIR": cfg}, "coord", "registrar", "p")
+	r := rodar(t, map[string]string{"HERDR_PLUGIN_CONFIG_DIR": cfg}, "coord", "registrar", "p", "--modelo", "gemini-4-neon-medium")
 	if r.code != 0 {
 		t.Fatalf("exit %d %s", r.code, r.err)
 	}

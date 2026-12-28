@@ -482,15 +482,30 @@ func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *
 	sort.Strings(modelos)
 
 	// Natureza efetiva: episódio aberto existente NUNCA muda de natureza por omissão ou replay.
+	// Sem episódio aberto e sem --natureza explícita, o padrão para novas ocorrências é sempre
+	// técnica (US #188); para episódio já resolvido sem novas ocorrências (ocApos == 0), preserva
+	// a natureza histórica do episódio resolvido na leitura.
 	natureza := naturezaPedido
 	if dec != nil && dec.Status == StatusDecisaoClasseAberta && dec.Natureza != "" {
 		natureza = dec.Natureza
 	}
 	if natureza == "" {
-		if dec != nil && dec.Natureza != "" {
-			natureza = dec.Natureza
+		if dec != nil && dec.Status == StatusDecisaoClasseResolvida && dec.Natureza != "" {
+			ocApos := 0
+			if dec.RodadaDecisao != nil {
+				for _, r := range rodadas {
+					if r > *dec.RodadaDecisao {
+						ocApos++
+					}
+				}
+			}
+			if ocApos == 0 {
+				natureza = dec.Natureza
+			} else {
+				natureza = NaturezaRecorrenciaTecnica
+			}
 		} else {
-			natureza = NaturezaRecorrenciaHumana
+			natureza = NaturezaRecorrenciaTecnica
 		}
 	}
 
@@ -1501,7 +1516,7 @@ func (s *Store) RegistrarDecisaoClasse(ctx context.Context, coord *Coordenador, 
 				return &output.Error{
 					Code:     "decisao_humana_negativa",
 					Cause:    fmt.Sprintf("resposta humana na pendência %s não é uma decisão afirmativa conclusiva para a escalada %s", pendChaveNorm, ex.EscaladaCodigo),
-					Recovery: "a pessoa precisa escolher uma opção tipada `resolver_episodio` com título do catálogo (ex.: \"Redesenhar a invariante da classe " + d.ClasseCausa + " antes de nova rodada\"); texto livre ou título editado não resolvem",
+					Recovery: "a pessoa precisa escolher uma opção tipada `decisao_negocio` (com título em linguagem de negócio) ou `resolver_episodio` com título do catálogo (ex.: \"Redesenhar a invariante da classe " + d.ClasseCausa + " antes de nova rodada\"); texto livre não resolve",
 					Exit:     output.ExitConflict,
 				}
 			}

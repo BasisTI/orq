@@ -19,8 +19,8 @@ func (a *App) coordCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "coord", Short: "Registra e lista coordenadores"}
 	var pane, workspace, projeto, modelo, esforco string
 	registrar := &cobra.Command{
-		Use:   "registrar <nome>",
-		Short: "Registra o coordenador (o pane padrão é $HERDR_PANE_ID)",
+		Use:   "registrar <nome> --modelo <id>",
+		Short: "Registra o coordenador (o pane padrão é $HERDR_PANE_ID; exige --modelo ou $ORQ_MODELO)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -31,8 +31,19 @@ func (a *App) coordCmd() *cobra.Command {
 			if !cmd.Flags().Changed("pane") {
 				pane = a.Env("HERDR_PANE_ID")
 			}
-			if cmd.Flags().Changed("modelo") && strings.TrimSpace(modelo) == "" {
-				return usoErr("--modelo inválido")
+			if !cmd.Flags().Changed("modelo") {
+				modelo = strings.TrimSpace(a.Env("ORQ_MODELO"))
+			}
+			if strings.TrimSpace(modelo) == "" {
+				if cmd.Flags().Changed("modelo") {
+					return usoErr("--modelo inválido")
+				}
+				return &output.Error{
+					Code:     "uso",
+					Cause:    "falta --modelo no registro do coordenador",
+					Recovery: "passe --modelo <id> (ex.: --modelo claude-opus-4-6 ou --modelo gemini-4-neon-medium) ou defina ORQ_MODELO",
+					Exit:     output.ExitUsage,
+				}
 			}
 			if cmd.Flags().Changed("esforco") && strings.TrimSpace(esforco) == "" {
 				return usoErr("--esforco inválido")
@@ -47,7 +58,7 @@ func (a *App) coordCmd() *cobra.Command {
 	registrar.Flags().StringVar(&pane, "pane", "", "pane do Herdr do coordenador (padrão: $HERDR_PANE_ID)")
 	registrar.Flags().StringVar(&workspace, "workspace", "", "workspace do Herdr")
 	registrar.Flags().StringVar(&projeto, "projeto", "", "slug do projeto Taiga padrão, usado em TG-<n> sem projeto")
-	registrar.Flags().StringVar(&modelo, "modelo", "", "id do modelo do coordenador, ex. claude-opus-4-6")
+	registrar.Flags().StringVar(&modelo, "modelo", "", "id do modelo do coordenador (obrigatório; padrão: $ORQ_MODELO), ex. claude-opus-4-6")
 	registrar.Flags().StringVar(&esforco, "esforco", "", "esforço do coordenador, ex. high")
 	list := &cobra.Command{
 		Use:   "list",

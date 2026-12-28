@@ -432,18 +432,54 @@ func TestVarrerIgnoraTmpEOcultoESymlinkParaFora(t *testing.T) {
 	if entries, _ := os.ReadDir(foraDir); len(entries) != 1 {
 		t.Fatalf("escreveu fora da raiz: %v", entries)
 	}
-	// O atalho para dentro é o mesmo slug? Não: slug atalho, outro arquivo, mesma pendência nova.
+	// O atalho relativo para dentro da raiz é aceito e deduplicado com bom.md por terem o mesmo título aberto.
 	pend, _ := a.st.ListarPendencias(ctx, central.FiltroPendencias{})
 	slugs := map[string]bool{}
 	for _, p := range pend {
 		slugs[*p.Slug] = true
 	}
-	if !slugs["bom"] || slugs["link"] || slugs["d"] || slugs[".oculto"] {
-		t.Fatalf("slugs = %v", slugs)
+	if len(pend) != 1 || (!slugs["bom"] && !slugs["atalho"]) || slugs["link"] || slugs["d"] || slugs[".oculto"] {
+		t.Fatalf("slugs = %v (len=%d)", slugs, len(pend))
 	}
 	// Nada novo no segundo ciclo.
 	if rs, err := a.imp.Varrer(ctx); err != nil || len(rs) != 2 {
 		t.Fatalf("segundo ciclo = %+v, %v", rs, err)
+	}
+}
+
+func TestImportarDeduplicadoNaoRessuscitaNoVarrer(t *testing.T) {
+	a := novoAmbiente(t)
+	ctx := context.Background()
+
+	// 1. pend-a.md cria TG-15#P1.
+	pA := a.grava("orq/TG-15/pendencias/pend-a.md", decisao)
+	rA, err := a.imp.Importar(ctx, pA)
+	if err != nil || rA.Estado != EstadoRegistrada || rA.ID != "TG-15#P1" {
+		t.Fatalf("import pend-a: %+v err=%v", rA, err)
+	}
+
+	// 2. pend-b.md (mesmo título/motivo, slug distinto) deduplica em TG-15#P1 e grava pend-b.registrada.json.
+	pB := a.grava(worker+"pend-b.md", decisao)
+	rB, err := a.imp.Importar(ctx, pB)
+	if err != nil || rB.ID != "TG-15#P1" || !a.existe(worker+"pend-b.registrada.json") {
+		t.Fatalf("import pend-b: %+v err=%v", rB, err)
+	}
+
+	// 3. Varrer com P1 aberta não deve reportar nada novo.
+	if rs, err := a.imp.Varrer(ctx); err != nil || len(rs) != 0 {
+		t.Fatalf("Varrer com P1 aberta: rs=%+v err=%v", rs, err)
+	}
+
+	// 4. Resolve P1 e roda Varrer novamente: pend-b.md NÃO pode ressuscitar como P2!
+	if _, err := a.st.ResolverPendencia(ctx, nil, refs.Pend{US: refs.US{Projeto: "orq", Ref: 15}, Numero: 1}, "ok"); err != nil {
+		t.Fatal(err)
+	}
+	if rs, err := a.imp.Varrer(ctx); err != nil || len(rs) != 0 {
+		t.Fatalf("Varrer após resolver P1 não deveria recriar pendência: rs=%+v err=%v", rs, err)
+	}
+	abertas, err := a.st.ListarPendencias(ctx, central.FiltroPendencias{Abertas: true})
+	if err != nil || len(abertas) != 0 {
+		t.Fatalf("esperava 0 pendências abertas após resolver P1 e varrer, veio %+v err=%v", abertas, err)
 	}
 }
 

@@ -305,7 +305,7 @@ func TestRegressaoR4_O2RespostaCruzadaP1VsP10EO9HistoricoEpisodios(t *testing.T)
 	for r := 1; r <= 3; r++ {
 		agora = agora.Add(2 * time.Minute)
 		res, err := st.RegistrarAchadoRevisao(ctx, &c, u, NovoAchadoRevisao{
-			Rodada: r, PRURL: prOrq, ClasseCausa: "alfa", Severidade: "bloqueante", Variante: "orq-v" + string(rune('0'+r)),
+			Rodada: r, PRURL: prOrq, ClasseCausa: "alfa", Severidade: "bloqueante", Variante: "orq-v" + string(rune('0'+r)), Natureza: NaturezaRecorrenciaHumana,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -330,7 +330,7 @@ func TestRegressaoR4_O2RespostaCruzadaP1VsP10EO9HistoricoEpisodios(t *testing.T)
 	// Abre escalada da mesma classe 'alfa' em skills#76.
 	for r := 1; r <= 3; r++ {
 		if _, err := st.RegistrarAchadoRevisao(ctx, &c, u, NovoAchadoRevisao{
-			Rodada: r, PRURL: prSkills, ClasseCausa: "alfa", Severidade: "bloqueante", Variante: "sk-v" + string(rune('0'+r)),
+			Rodada: r, PRURL: prSkills, ClasseCausa: "alfa", Severidade: "bloqueante", Variante: "sk-v" + string(rune('0'+r)), Natureza: NaturezaRecorrenciaHumana,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -356,7 +356,7 @@ func TestRegressaoR4_O2RespostaCruzadaP1VsP10EO9HistoricoEpisodios(t *testing.T)
 	for r := 4; r <= 6; r++ {
 		agora = agora.Add(5 * time.Minute)
 		res, err := st.RegistrarAchadoRevisao(ctx, &c, u, NovoAchadoRevisao{
-			Rodada: r, PRURL: prOrq, ClasseCausa: "alfa", Severidade: "bloqueante", Variante: "orq-v" + string(rune('0'+r)),
+			Rodada: r, PRURL: prOrq, ClasseCausa: "alfa", Severidade: "bloqueante", Variante: "orq-v" + string(rune('0'+r)), Natureza: NaturezaRecorrenciaHumana,
 		})
 		if err != nil {
 			t.Fatal(err)

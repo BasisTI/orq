@@ -116,6 +116,7 @@ func ambiente(t *testing.T) map[string]string {
 		"ORQ_SERVIDOR_URL": servidor,
 		"ORQ_STATE_DIR":    estado,
 		"HERDR_PANE_ID":    "wB:p1",
+		"ORQ_MODELO":       "gemini-4-neon-medium",
 		"ORQ_TRABALHO_DIR": trabalho,
 	}
 }
@@ -395,9 +396,9 @@ func TestConcorrenciaTomDoProjeto(t *testing.T) {
 	ok(t, env, "coord", "registrar", "base")
 	const n = 25
 	procs := [][]string{
-		{"coord", "registrar", "a{i}", "--pane", "", "--projeto", "pa{i}"},
-		{"coord", "registrar", "b{i}", "--pane", "", "--projeto", "pb{i}"},
-		{"coord", "registrar", "c{i}", "--pane", "", "--projeto", "pa{i}"},
+		{"coord", "registrar", "a{i}", "--pane", "", "--projeto", "pa{i}", "--modelo", "gemini-4-neon-medium"},
+		{"coord", "registrar", "b{i}", "--pane", "", "--projeto", "pb{i}", "--modelo", "gemini-4-neon-medium"},
+		{"coord", "registrar", "c{i}", "--pane", "", "--projeto", "pa{i}", "--modelo", "gemini-4-neon-medium"},
 	}
 	var wg sync.WaitGroup
 	erros := make([]error, len(procs))

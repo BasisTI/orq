@@ -278,7 +278,7 @@ Em `onda list` e `pend list`, `--coord` filtra pelo coordenador dono da onda; em
 
 | Comando | O que faz |
 |---|---|
-| `orq coord registrar <nome> [--pane <id>] [--workspace <id>] [--projeto <slug>]` | Cria ou atualiza o coordenador. Campo omitido mantém o valor gravado; o pane fica com um coordenador só. |
+| `orq coord registrar <nome> --modelo <id> [--pane <id>] [--workspace <id>] [--projeto <slug>] [--esforco <nível>]` | Cria ou atualiza o coordenador. Exige `--modelo` (ou `$ORQ_MODELO`); demais campos omitidos mantêm o valor gravado; o pane fica com um coordenador só. |
 | `orq coord list` | Lista os coordenadores. |
 | `orq maquina listar` | As máquinas que você vê, com online ou offline e o último sinal (veja [Máquinas](#máquinas)). |
 | `orq maquina renomear <nome> [--id N]` | Troca o nome desta máquina ou, com `--id`, de outra sua. |
@@ -608,7 +608,7 @@ A onda declara até onde vai (`--ate`) e a ordem. `done` numa US quer dizer que 
 Exemplo, a onda do colaboradados:
 
 ```bash
-orq coord registrar colaboradados --projeto colaboradados
+orq coord registrar colaboradados --projeto colaboradados --modelo claude-opus-4-6
 orq onda criar "Melhorias da noite" --nome melhorias-noite --us 215,216,217,218 --ordem estrita --depende 216:215
 orq onda proxima          # TG-215
 orq us status TG-215 exec --pane wB:p3 --papel implementacao --rodada 1 --modelo claude-sonnet-5-5 --esforco medium
