@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -40,13 +39,17 @@ type alvoEsperar struct {
 }
 
 var (
-	reSHAMetaEspera       = regexp.MustCompile(`(?i)^\s*(?:[-*]\s*)?\*{0,2}sha(?:\s+(?:do\s+)?head)?\*{0,2}\s*:\s*[*` + "`" + `]*([0-9a-f]{7,40})\b`)
-	reSHAEntregaEspera    = regexp.MustCompile(`(?i)^\s*(?:[-*]\s*)?\*{0,2}entrega\*{0,2}\s*:.*\bsha(?:\s+(?:do\s+)?head)?\*{0,2}\s*[:=]?\s*[*` + "`" + `]*([0-9a-f]{7,40})\b`)
-	reRodadaMetaEspera    = regexp.MustCompile(`(?i)^\s*(?:[-*]\s*)?\*{0,2}rodada\*{0,2}\s*:\s*[*` + "`" + `]*r?(\d+)[*` + "`" + `]*\s*$`)
-	reIncompletoEspera    = regexp.MustCompile(`(?i)(?:^\s*(?:todo|tbd|fixme)\b|\b(?:todo|tbd|em andamento|a preencher)\b|<[^>]+>)`)
-	reCampoVazioEspera    = regexp.MustCompile(`(?i)^\s*(?:[-*]\s*)?\*{0,2}(?:sha(?:\s+(?:do\s+)?head)?|rodada|entrega|evid[êe]ncias?)\*{0,2}\s*:\s*$`)
-	reSecaoEvidenciaEsp   = regexp.MustCompile(`(?i)^#{1,6}\s*(?:evid[êe]ncias?|testes?|valida[çc][ãa]o|o que tentei)`)
-	reCampoEvidenciaEsp   = regexp.MustCompile(`(?i)^\s*(?:[-*]\s*)?\*{0,2}(?:evid[êe]ncias?|testes?)\*{0,2}\s*:\s*(.*)$`)
+	reSHAMetaEspera       = regexp.MustCompile(`(?i)^\s*[-*]?\s*(?:\*\*)?(?:sha(?:\s+(?:do\s+)?head)?|commit(?:\s+head)?|head)(?:\*\*)?\s*[:=-]\s*[*` + "`" + `]*([0-9a-f]{7,40})\b`)
+	reSHAEntregaEspera    = regexp.MustCompile(`(?i)^\s*[-*]?\s*(?:\*\*)?entrega(?:\*\*)?\s*:.*\bsha(?:\s+(?:do\s+)?head)?\*{0,2}\s*[:=]?\s*[*` + "`" + `]*([0-9a-f]{7,40})\b`)
+	reRodadaMetaEspera    = regexp.MustCompile(`(?i)^\s*[-*]?\s*(?:\*\*)?rodada(?:\*\*)?\s*[:=-]\s*[*` + "`" + `]*r?(\d+)[*` + "`" + `]*\b`)
+	reRodadaH1Espera      = regexp.MustCompile(`(?i)^#\s+.*\bR(\d+)\b`)
+	reBaseHistoricoEspera = regexp.MustCompile(`(?i)\b(base|merge-base|origin/main|anterior|hist[oó]rico|linha de base|devolvida em)\b`)
+	reLinhaIncompletaEsp  = regexp.MustCompile(`(?i)^\s*(?:\[incompleto\]|todo:|pendente de preenchimento)\b`)
+	reCampoIncompletoEsp  = regexp.MustCompile(`(?i)^\s*(?:[-*]\s*)?(?:status|estado|situa[çc][ãa]o|testes|evid[êe]ncias|resultado|veredito|conclus[ãa]o)\s*[:=-]\s*(.*)$`)
+	reIncompletoValorEsp  = regexp.MustCompile(`(?i)\b(aguardando testes|ainda em andamento|em andamento|incompleto|rascunho|pendente de preenchimento|pendente|todo|tbd)\b`)
+	reNegacaoIncompleto   = regexp.MustCompile(`(?i)\b(?:nenhum|nenhuma|sem|zero|0)\s+(?:[a-zà-ÿ0-9_-]+\s+){0,2}(?:pendentes?|pend[êe]ncias?|incompletos?|em andamento|aguardando|todo|rascunhos?)\b`)
+	reSecaoEvidenciaEsp   = regexp.MustCompile(`(?i)^#{1,6}\s*(?:evid[êe]ncias?|testes?|valida[çc][ãa]o|o que tentei|resultado|entregas?)`)
+	reCampoEvidenciaEsp   = regexp.MustCompile(`(?i)^\s*(?:[-*]\s*)?(?:evid[êe]ncias?|testes?)\s*[:=-]\s*(.*)$`)
 	reSecaoQualquerEspera = regexp.MustCompile(`^#{1,6}\s+`)
 )
 
@@ -366,28 +369,25 @@ Códigos de saída (um por sinal):
 						}
 					}
 
-					// Verifica filhos em background no pane.
+					// Verifica filhos em background no pane (sempre por descendentes reais das raízes).
 					alvoPane := paneID
 					if alvoPane == "" {
 						alvoPane = al.agente
 					}
 					cF, cancelF := ctxChamada()
-					temBG, pids, errF := lerFilhosPaneHerdr(cF, ferr, alvoPane)
+					temBG, pids, errF := lerFilhosPaneHerdr(cF, ferr, alvoPane, a.lerPSEsperar)
 					cancelF()
 					if errF != nil {
-						if sairPosBG || al.comFilho {
-							al.falhasFilhos++
-							if a.mode() == output.Text {
-								fmt.Fprintf(a.Out, "espera-onda: aviso=observacao_incerta agente=%s erro=%s falhas=%d\n", al.agente, truncarUmaLinha(errF.Error(), 80), al.falhasFilhos)
-							}
-							if al.falhasFilhos >= falhasMax {
-								return emitirFim(8, "herdr-indisponivel", fmt.Sprintf("observação de filhos de %s falhou %d voltas seguidas", al.agente, falhasMax))
-							}
-							continue
+						al.falhasFilhos++
+						if a.mode() == output.Text {
+							fmt.Fprintf(a.Out, "espera-onda: aviso=observacao_incerta agente=%s erro=%s falhas=%d\n", al.agente, truncarUmaLinha(errF.Error(), 80), al.falhasFilhos)
 						}
-					} else {
-						al.falhasFilhos = 0
+						if al.falhasFilhos >= falhasMax {
+							return emitirFim(8, "herdr-indisponivel", fmt.Sprintf("observação de filhos de %s falhou %d voltas seguidas", al.agente, falhasMax))
+						}
+						continue
 					}
+					al.falhasFilhos = 0
 
 					// Transição de background ativo -> cessou sem relatório válido.
 					if sairPosBG {
@@ -443,6 +443,26 @@ Códigos de saída (um por sinal):
 	return cmd
 }
 
+func contemMarcadorIncompletoEspera(texto string) bool {
+	limpo := reNegacaoIncompleto.ReplaceAllString(texto, " ")
+	return reIncompletoValorEsp.MatchString(limpo)
+}
+
+func temSubitemIndentado(linhas []string, idx int) bool {
+	for j := idx + 1; j < len(linhas); j++ {
+		raw := linhas[j]
+		st := strings.TrimSpace(raw)
+		if st == "" {
+			continue
+		}
+		if strings.HasPrefix(raw, "  ") || strings.HasPrefix(raw, "\t") {
+			return !contemMarcadorIncompletoEspera(st)
+		}
+		return false
+	}
+	return false
+}
+
 func verificarRelatorioEspera(caminho, shaEsperado string, rodada int, inicioEpoch int64) (existe, valido bool, motivo string) {
 	info, err := os.Stat(caminho)
 	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
@@ -475,9 +495,23 @@ func verificarRelatorioEspera(caminho, shaEsperado string, rodada int, inicioEpo
 	if len(linhasNaoVazias) < 3 {
 		return true, false, "incompleto"
 	}
-	for _, ln := range linhasNaoVazias {
-		if reIncompletoEspera.MatchString(ln) || reCampoVazioEspera.MatchString(ln) {
+	for i, raw := range linhasRaw {
+		st := strings.TrimSpace(raw)
+		if st == "" {
+			continue
+		}
+		if reLinhaIncompletaEsp.MatchString(st) {
 			return true, false, "incompleto"
+		}
+		if m := reCampoIncompletoEsp.FindStringSubmatch(strings.ReplaceAll(st, "*", "")); m != nil {
+			val := strings.TrimSpace(m[1])
+			if val == "" {
+				if !temSubitemIndentado(linhasRaw, i) {
+					return true, false, "incompleto"
+				}
+			} else if contemMarcadorIncompletoEspera(val) {
+				return true, false, "incompleto"
+			}
 		}
 	}
 	if !temEvidenciaPreenchidaEspera(linhasRaw) {
@@ -529,9 +563,9 @@ func temEvidenciaPreenchidaEspera(linhas []string) bool {
 			emListaEvid = false
 			continue
 		}
-		if m := reCampoEvidenciaEsp.FindStringSubmatch(st); m != nil {
+		if m := reCampoEvidenciaEsp.FindStringSubmatch(strings.ReplaceAll(st, "*", "")); m != nil {
 			val := strings.TrimSpace(m[1])
-			if val != "" && !reIncompletoEspera.MatchString(val) {
+			if val != "" && !contemMarcadorIncompletoEspera(val) {
 				return true
 			}
 			emListaEvid = true
@@ -539,14 +573,14 @@ func temEvidenciaPreenchidaEspera(linhas []string) bool {
 		}
 		if emListaEvid {
 			if strings.HasPrefix(raw, "  ") || strings.HasPrefix(raw, "\t") {
-				if !reIncompletoEspera.MatchString(st) {
+				if !contemMarcadorIncompletoEspera(st) {
 					return true
 				}
 				continue
 			}
 			emListaEvid = false
 		}
-		if emSecao && !strings.HasPrefix(st, "<!--") && !reIncompletoEspera.MatchString(st) {
+		if emSecao && !strings.HasPrefix(st, "<!--") && !contemMarcadorIncompletoEspera(st) {
 			return true
 		}
 	}
@@ -562,10 +596,16 @@ func extrairRodadasMetadado(linhas []string) []int {
 			emSecaoSecundaria = true
 			continue
 		}
-		if emSecaoSecundaria {
+		if emSecaoSecundaria || reBaseHistoricoEspera.MatchString(raw) {
 			continue
 		}
 		if m := reRodadaMetaEspera.FindStringSubmatch(raw); m != nil {
+			if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+				out = append(out, n)
+			}
+			continue
+		}
+		if m := reRodadaH1Espera.FindStringSubmatch(raw); m != nil {
 			if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
 				out = append(out, n)
 			}
@@ -583,7 +623,7 @@ func extrairSHAsMetadado(linhas []string) []string {
 			emSecaoSecundaria = true
 			continue
 		}
-		if emSecaoSecundaria {
+		if emSecaoSecundaria || reBaseHistoricoEspera.MatchString(raw) {
 			continue
 		}
 		if m := reSHAMetaEspera.FindStringSubmatch(raw); m != nil {
@@ -658,7 +698,7 @@ func lerEstadoAgenteHerdr(ctx context.Context, f enriquecer.Ferramentas, agente 
 	}
 }
 
-func lerFilhosPaneHerdr(ctx context.Context, f enriquecer.Ferramentas, pane string) (temFilho bool, resumo string, err error) {
+func lerFilhosPaneHerdr(ctx context.Context, f enriquecer.Ferramentas, pane string, lerPS func(context.Context) (string, error)) (temFilho bool, resumo string, err error) {
 	out, err := f.Rodar(ctx, "herdr", "pane", "process-info", "--pane", pane)
 	if err != nil {
 		return false, "", err
@@ -672,6 +712,10 @@ func lerFilhosPaneHerdr(ctx context.Context, f enriquecer.Ferramentas, pane stri
 					PID  int      `json:"pid"`
 					Argv []string `json:"argv"`
 				} `json:"foreground_processes"`
+				Process struct {
+					PID int `json:"pid"`
+				} `json:"process"`
+				PID int `json:"pid"`
 			} `json:"process_info"`
 		} `json:"result"`
 		Error *struct{ Code string } `json:"error"`
@@ -684,69 +728,85 @@ func lerFilhosPaneHerdr(ctx context.Context, f enriquecer.Ferramentas, pane stri
 	}
 	pi := resp.Result.ProcessInfo
 	raizes := map[int]bool{}
-	var fgAtivos []string
 	for _, fp := range pi.ForegroundProcesses {
-		if fp.PID <= 0 {
-			continue
+		if fp.PID > 0 {
+			raizes[fp.PID] = true
 		}
-		raizes[fp.PID] = true
-		if fp.PID != pi.ShellPID && pi.ShellPID > 0 {
-			nome := "proc"
-			if len(fp.Argv) > 0 && strings.TrimSpace(fp.Argv[0]) != "" {
-				nome = filepath.Base(fp.Argv[0])
-			}
-			fgAtivos = append(fgAtivos, fmt.Sprintf("%s(%d)", nome, fp.PID))
-		}
+	}
+	if pi.Process.PID > 0 {
+		raizes[pi.Process.PID] = true
+	}
+	if pi.PID > 0 {
+		raizes[pi.PID] = true
+	}
+	if len(raizes) == 0 {
+		return false, "", fmt.Errorf("raizes_ausentes: process-info de %s sem PID raiz", pane)
 	}
 
-	// Percorre a árvore de descendentes reais no sistema via ps (paridade com herdr-workers.sh e acompanhamento).
-	if len(raizes) > 0 {
-		psOut, psErr := exec.CommandContext(ctx, "ps", "-eo", "pid=,ppid=,comm=").Output()
-		if psErr != nil {
-			return false, "", psErr
+	var psTexto string
+	if lerPS != nil {
+		psTexto, err = lerPS(ctx)
+	} else {
+		var psOut []byte
+		psOut, err = exec.CommandContext(ctx, "ps", "-eo", "pid=,ppid=,comm=").Output()
+		psTexto = string(psOut)
+	}
+	if err != nil {
+		return false, "", err
+	}
+
+	type procItem struct {
+		pid  int
+		ppid int
+		comm string
+	}
+	var todos []procItem
+	pidsPresentes := map[int]bool{}
+	for _, ln := range strings.Split(psTexto, "\n") {
+		campos := strings.Fields(ln)
+		if len(campos) < 3 {
+			continue
 		}
-		type procItem struct {
-			pid  int
-			ppid int
-			comm string
+		pid, e1 := strconv.Atoi(campos[0])
+		ppid, e2 := strconv.Atoi(campos[1])
+		if e1 != nil || e2 != nil || pid <= 0 {
+			continue
 		}
-		var todos []procItem
-		for _, ln := range strings.Split(string(psOut), "\n") {
-			campos := strings.Fields(ln)
-			if len(campos) < 3 {
-				continue
-			}
-			pid, e1 := strconv.Atoi(campos[0])
-			ppid, e2 := strconv.Atoi(campos[1])
-			if e1 != nil || e2 != nil || pid <= 0 {
-				continue
-			}
-			todos = append(todos, procItem{pid: pid, ppid: ppid, comm: campos[2]})
-		}
-		visitados := map[int]bool{}
-		fila := make([]int, 0, len(raizes))
-		for r := range raizes {
-			visitados[r] = true
-			fila = append(fila, r)
-		}
-		var descendentes []string
-		for len(fila) > 0 {
-			atual := fila[0]
-			fila = fila[1:]
-			for _, pr := range todos {
-				if pr.ppid == atual && !visitados[pr.pid] {
-					visitados[pr.pid] = true
-					fila = append(fila, pr.pid)
-					descendentes = append(descendentes, fmt.Sprintf("%s(%d)", pr.comm, pr.pid))
-				}
-			}
-		}
-		if len(descendentes) > 0 {
-			return true, strings.Join(descendentes, " "), nil
+		pidsPresentes[pid] = true
+		todos = append(todos, procItem{pid: pid, ppid: ppid, comm: campos[2]})
+	}
+
+	raizEncontrada := false
+	for r := range raizes {
+		if pidsPresentes[r] {
+			raizEncontrada = true
+			break
 		}
 	}
-	if len(fgAtivos) > 0 {
-		return true, strings.Join(fgAtivos, " "), nil
+	if !raizEncontrada {
+		return false, "", fmt.Errorf("raizes_ausentes: nenhum PID raiz de %s encontrado no ps", pane)
+	}
+
+	visitados := map[int]bool{}
+	fila := make([]int, 0, len(raizes))
+	for r := range raizes {
+		visitados[r] = true
+		fila = append(fila, r)
+	}
+	var descendentes []string
+	for len(fila) > 0 {
+		atual := fila[0]
+		fila = fila[1:]
+		for _, pr := range todos {
+			if pr.ppid == atual && !visitados[pr.pid] {
+				visitados[pr.pid] = true
+				fila = append(fila, pr.pid)
+				descendentes = append(descendentes, fmt.Sprintf("%s(%d)", pr.comm, pr.pid))
+			}
+		}
+	}
+	if len(descendentes) > 0 {
+		return true, strings.Join(descendentes, " "), nil
 	}
 	return false, "", nil
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,7 +18,7 @@ import (
 	"github.com/BasisTI/orq/internal/refs"
 )
 
-func rodarOndaEsperar(t *testing.T, env map[string]string, mrFn func(context.Context, string) (string, error), args ...string) (int, string, string) {
+func rodarOndaEsperarComPS(t *testing.T, env map[string]string, mrFn func(context.Context, string) (string, error), psFn func(context.Context) (string, error), args ...string) (int, string, string) {
 	t.Helper()
 	var out, errOut bytes.Buffer
 	app := &App{
@@ -28,9 +29,19 @@ func rodarOndaEsperar(t *testing.T, env map[string]string, mrFn func(context.Con
 		OutTTY:               true,
 		intervaloOndaEsperar: 25 * time.Millisecond,
 		consultarMREsperar:   mrFn,
+		lerPSEsperar:         psFn,
 	}
 	code := app.Run(append([]string{"onda", "esperar"}, args...))
 	return code, out.String(), errOut.String()
+}
+
+func rodarOndaEsperar(t *testing.T, env map[string]string, mrFn func(context.Context, string) (string, error), args ...string) (int, string, string) {
+	t.Helper()
+	// Por padrão no herdrfalso o shell_pid=10 está presente sem descendentes.
+	psPadrao := func(context.Context) (string, error) {
+		return "   10     1 zsh\n", nil
+	}
+	return rodarOndaEsperarComPS(t, env, mrFn, psPadrao, args...)
 }
 
 func TestOndaEsperarSinaisPrincipais(t *testing.T) {
@@ -110,78 +121,127 @@ func TestOndaEsperarSinaisPrincipais(t *testing.T) {
 	}
 }
 
-// Regressão Sério R1 (identidade_relatorio):
-// Rejeita relatório sem metadado Rodada: e rejeita relatório de outra rodada/SHA mesmo
-// quando o corpo histórico menciona r1 e o SHA buscado.
-func TestOndaEsperarIdentidadeRelatorioR2(t *testing.T) {
+// Matriz de variantes e regressões R3 — classe identidade_relatorio:
+// cobre relatórios reais com exemplos de sintaxe `<ID>` no corpo, negações explícitas de pendência,
+// subitens de evidência, metadados ausentes, históricos conflitantes e campos realmente incompletos.
+func TestOndaEsperarIdentidadeRelatorioMatrizR3(t *testing.T) {
 	dir := t.TempDir()
 	h := falsotest.Novo(t)
 	h.AgenteFixo("wA:p2", "tg-186_executor", "working")
 	env := map[string]string{"ORQ_HERDR_BIN": h.Bin}
+	shaR2 := "ca8de6e656577993789df52fefeca7f7273c4834"
 
-	// Caso A: formato sem linha Rodada: explícita (menção apenas em Identidade).
-	relSemRodada := filepath.Join(dir, "sem-rodada.md")
-	_ = os.WriteFile(relSemRodada, []byte("# Relatório da rodada\n- **Identidade:** orq, TG-186, rodada r1\n- **Entrega:** PR #118, SHA do head d9e9ed1c8a8967e7a1ca6f7aa8bab6b78238973b\n- **Evidências:** go test ./...\n"), 0o600)
-	code, out, _ := rodarOndaEsperar(t, env, nil, "wA:p2="+relSemRodada, "--rodada", "1", "--sha", "d9e9ed1c8a8967e7a1ca6f7aa8bab6b78238973b", "--limite-s", "0")
-	if code != 3 || !strings.Contains(out, "motivo=rodada_ausente") {
-		t.Fatalf("esperava rejeitar por rodada_ausente (exit 3), veio code=%d out=%q", code, out)
+	// Variante 1 + 2 + 3: relatório real de R2 contendo sintaxe `--pane <ID>` no corpo,
+	// `- **Pendências:** nenhuma` e `- **Evidências:**` com subitens indentados -> VÁLIDO (exit 0).
+	relRealR2 := filepath.Join(dir, "relatorio-r2.md")
+	_ = os.WriteFile(relRealR2, []byte("# Relatório da rodada\n\nRodada: 2\nSHA: "+shaR2+"\nPR: https://github.com/BasisTI/orq/pull/118\n\n- **Resultado:** entregue.\n- **Evidências:**\n  - `go test -race -count=1 ./internal/cli`\n- **Delta:** `herdr pane process-info --pane <ID>` corrigido.\n- **Pendências:** nenhuma.\n"), 0o600)
+	code, out, errOut := rodarOndaEsperar(t, env, nil, "wA:p2="+relRealR2, "--rodada", "2", "--sha", shaR2, "--limite-s", "0")
+	if code != 0 || !strings.Contains(out, "espera-onda: sinal=relatorio") {
+		t.Fatalf("V1 (relatório real com <ID>): esperava exit 0, veio code=%d out=%q err=%q", code, out, errOut)
 	}
 
-	// Caso B: Rodada: 2 com SHA novo, mas corpo histórico cita r1 e SHA antigo.
+	// Variante 4: formato sem linha Rodada: explícita (menção apenas em Identidade) -> rodada_ausente.
+	relSemRodada := filepath.Join(dir, "sem-rodada.md")
+	_ = os.WriteFile(relSemRodada, []byte("# Relatório da rodada\n- **Identidade:** orq, TG-186, rodada r1\n- **Entrega:** PR #118, SHA do head d9e9ed1c8a8967e7a1ca6f7aa8bab6b78238973b\n- **Evidências:** go test ./...\n"), 0o600)
+	code, out, _ = rodarOndaEsperar(t, env, nil, "wA:p2="+relSemRodada, "--rodada", "1", "--sha", "d9e9ed1c8a8967e7a1ca6f7aa8bab6b78238973b", "--limite-s", "0")
+	if code != 3 || !strings.Contains(out, "motivo=rodada_ausente") {
+		t.Fatalf("V4 (rodada ausente): esperava rodada_ausente (exit 3), veio code=%d out=%q", code, out)
+	}
+
+	// Variante 5: Rodada: 2 com SHA novo, mas corpo histórico cita r1 e SHA antigo -> rodada_divergente.
 	relHistorico := filepath.Join(dir, "historico.md")
 	_ = os.WriteFile(relHistorico, []byte("# Relatório\nRodada: 2\nSHA: 9999999999999999999999999999999999999999\n\n## Evidências\ngo test ./...\n\n## Histórico\nNa r1 o SHA era d9e9ed1c8a8967e7a1ca6f7aa8bab6b78238973b.\n"), 0o600)
 	code, out, _ = rodarOndaEsperar(t, env, nil, "wA:p2="+relHistorico, "--rodada", "1", "--sha", "d9e9ed1c8a8967e7a1ca6f7aa8bab6b78238973b", "--limite-s", "0")
 	if code != 3 || !strings.Contains(out, "motivo=rodada_divergente") {
-		t.Fatalf("esperava rejeitar histórico conflitante por rodada_divergente (exit 3), veio code=%d out=%q", code, out)
+		t.Fatalf("V5 (histórico conflitante): esperava rodada_divergente (exit 3), veio code=%d out=%q", code, out)
 	}
 
-	// Caso C: mesma rodada, mas SHA do metadado diverge do buscado (que só aparece no corpo).
+	// Variante 6: mesma rodada, mas SHA do metadado diverge do buscado (que só aparece no corpo) -> sha_divergente.
 	relSHADiv := filepath.Join(dir, "sha-div.md")
 	_ = os.WriteFile(relSHADiv, []byte("# Relatório\nRodada: 1\nSHA: 1111111111111111111111111111111111111111\n\n## Evidências\ngo test ./...\n\n## Histórico\nBase anterior: d9e9ed1c8a8967e7a1ca6f7aa8bab6b78238973b.\n"), 0o600)
 	code, out, _ = rodarOndaEsperar(t, env, nil, "wA:p2="+relSHADiv, "--rodada", "1", "--sha", "d9e9ed1c8a8967e7a1ca6f7aa8bab6b78238973b", "--limite-s", "0")
 	if code != 3 || !strings.Contains(out, "motivo=sha_divergente") {
-		t.Fatalf("esperava rejeitar por sha_divergente (exit 3), veio code=%d out=%q", code, out)
+		t.Fatalf("V6 (SHA divergente): esperava sha_divergente (exit 3), veio code=%d out=%q", code, out)
+	}
+
+	// Variante 7: marcador real de incompleto em campo de entrega (`Resultado: em andamento`) -> incompleto.
+	relIncomp := filepath.Join(dir, "incompleto.md")
+	_ = os.WriteFile(relIncomp, []byte("# Relatório\nRodada: 2\nSHA: "+shaR2+"\n- **Resultado:** em andamento\n- **Evidências:** testes iniciados\n"), 0o600)
+	code, out, _ = rodarOndaEsperar(t, env, nil, "wA:p2="+relIncomp, "--rodada", "2", "--sha", shaR2, "--limite-s", "0")
+	if code != 3 || !strings.Contains(out, "motivo=incompleto") {
+		t.Fatalf("V7 (campo incompleto): esperava incompleto (exit 3), veio code=%d out=%q", code, out)
+	}
+
+	// Variante 8: campo de evidências vazio sem subitens -> incompleto.
+	relSemEvid := filepath.Join(dir, "sem-evid.md")
+	_ = os.WriteFile(relSemEvid, []byte("# Relatório\nRodada: 2\nSHA: "+shaR2+"\n- **Resultado:** entregue\n- **Evidências:**\n"), 0o600)
+	code, out, _ = rodarOndaEsperar(t, env, nil, "wA:p2="+relSemEvid, "--rodada", "2", "--sha", shaR2, "--limite-s", "0")
+	if code != 3 || !strings.Contains(out, "motivo=incompleto") {
+		t.Fatalf("V8 (evidências vazias): esperava incompleto (exit 3), veio code=%d out=%q", code, out)
 	}
 }
 
-// Regressão Sério R1 (observacao_background):
-// Consulta `herdr pane process-info --pane <ID>`, interpreta `process_info.foreground_processes`
-// e emite sinais 10 (parado-background) e 11 (pos-background).
-func TestOndaEsperarObservacaoBackgroundSinais10E11(t *testing.T) {
+// Matriz de variantes e regressões R3 — classe observacao_background:
+// distingue a raiz do agente persistente (ex.: codex no PID 20 != shell_pid 10) dos seus
+// descendentes reais na árvore do `ps`, e trata raiz ausente como observação incerta.
+func TestOndaEsperarObservacaoBackgroundMatrizR3(t *testing.T) {
 	dir := t.TempDir()
 	h := falsotest.Novo(t)
-	h.AgenteFixo("wA:p5", "tg-186_bg", "idle")
-	setArgv := func(argv []string) {
-		t.Helper()
-		if err := herdrfalso.Atualizar(h.Dir, func(e *herdrfalso.Estado) error {
-			e.Panes["wA:p5"].Argv = argv
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
+	h.AgenteFixo("wA:p5", "tg-186_codex", "idle")
+	// Simula agente persistente (codex) em primeiro plano no pane (herdrfalso devolve shell_pid=10, foreground pid=20).
+	if err := herdrfalso.Atualizar(h.Dir, func(e *herdrfalso.Estado) error {
+		e.Panes["wA:p5"].Argv = []string{"/usr/bin/codex"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	env := map[string]string{"ORQ_HERDR_BIN": h.Bin}
 	relAusente := filepath.Join(dir, "ausente.md")
 
-	// 1. Com processo em background ativo e --parado-s 0 --background-s 0 -> sinal 10 (parado-background), NÃO 5 (parado)!
-	setArgv([]string{"/usr/bin/go", "test", "./..."})
-	code, out, errOut := rodarOndaEsperar(t, env, nil, "wA:p5="+relAusente, "--parado-s", "0", "--background-s", "0", "--limite-s", "5")
-	if code != 10 || !strings.Contains(out, "espera-onda: sinal=parado-background") {
-		t.Fatalf("esperava sinal 10 (parado-background), veio code=%d out=%q err=%q", code, out, errOut)
+	// Variante 1: agente Codex idle no PID 20 (!= shell_pid 10), SEM descendentes -> sinal 5 (parado), NUNCA 10!
+	psSemFilho := func(context.Context) (string, error) {
+		return "   10     1 zsh\n   20    10 codex\n", nil
+	}
+	code, out, errOut := rodarOndaEsperarComPS(t, env, nil, psSemFilho, "wA:p5="+relAusente, "--parado-s", "0", "--background-s", "0", "--limite-s", "5")
+	if code != 5 || !strings.Contains(out, "espera-onda: sinal=parado ") {
+		t.Fatalf("V1 (agente idle sem descendentes): esperava sinal 5 (parado), veio code=%d out=%q err=%q", code, out, errOut)
 	}
 
-	// 2. Com --sair-pos-background: processo ativo cessa sem relatório -> sinal 11 (pos-background) com fim_testes_em.
-	setArgv([]string{"/usr/bin/go", "test", "./..."})
+	// Variante 2: mesmo PID 20 (codex) COM descendente ativo (go -> compile) -> sinal 10 (parado-background)!
+	psComFilho := func(context.Context) (string, error) {
+		return "   10     1 zsh\n   20    10 codex\n  201    20 go\n  202   201 compile\n", nil
+	}
+	code, out, errOut = rodarOndaEsperarComPS(t, env, nil, psComFilho, "wA:p5="+relAusente, "--parado-s", "0", "--background-s", "0", "--limite-s", "5")
+	if code != 10 || !strings.Contains(out, "espera-onda: sinal=parado-background") || !strings.Contains(out, "go(201)") {
+		t.Fatalf("V2 (agente idle com descendente): esperava sinal 10 (parado-background), veio code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Variante 3: mesmo PID 20 permanece aberto, filho 201 termina -> com --sair-pos-background sai 11 (pos-background)!
+	var mu sync.Mutex
+	psAtual := "   10     1 zsh\n   20    10 codex\n  201    20 go\n"
+	psDinamico := func(context.Context) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return psAtual, nil
+	}
 	go func() {
 		time.Sleep(60 * time.Millisecond)
-		_ = herdrfalso.Atualizar(h.Dir, func(e *herdrfalso.Estado) error {
-			e.Panes["wA:p5"].Argv = nil
-			return nil
-		})
+		mu.Lock()
+		psAtual = "   10     1 zsh\n   20    10 codex\n"
+		mu.Unlock()
 	}()
-	code, out, errOut = rodarOndaEsperar(t, env, nil, "wA:p5="+relAusente, "--sair-pos-background", "--parado-s", "60", "--background-s", "60", "--limite-s", "5")
+	code, out, errOut = rodarOndaEsperarComPS(t, env, nil, psDinamico, "wA:p5="+relAusente, "--sair-pos-background", "--parado-s", "60", "--background-s", "60", "--limite-s", "5")
 	if code != 11 || !strings.Contains(out, "espera-onda: sinal=pos-background") || !strings.Contains(out, "fim_testes_em=") {
-		t.Fatalf("esperava sinal 11 (pos-background), veio code=%d out=%q err=%q", code, out, errOut)
+		t.Fatalf("V3 (fim de filho com agente aberto): esperava sinal 11 (pos-background), veio code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Variante 4: raiz (PID 20) ausente no `ps` -> observação incerta -> 5 falhas -> sinal 8 (herdr-indisponivel), NUNCA 5 nem 11!
+	psRaizAusente := func(context.Context) (string, error) {
+		return "    1     0 init\n  999     1 outro\n", nil
+	}
+	code, out, errOut = rodarOndaEsperarComPS(t, env, nil, psRaizAusente, "wA:p5="+relAusente, "--parado-s", "0", "--background-s", "0", "--limite-s", "5")
+	if code != 8 || !strings.Contains(out, "aviso=observacao_incerta") || !strings.Contains(out, "espera-onda: sinal=herdr-indisponivel") {
+		t.Fatalf("V4 (raizes_ausentes): esperava sinal 8 (herdr-indisponivel), veio code=%d out=%q err=%q", code, out, errOut)
 	}
 }
 

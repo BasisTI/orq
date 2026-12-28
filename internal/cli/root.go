@@ -40,6 +40,7 @@ type App struct {
 	intervaloPendAbrir   time.Duration
 	intervaloOndaEsperar time.Duration
 	consultarMREsperar   func(ctx context.Context, url string) (string, error)
+	lerPSEsperar         func(ctx context.Context) (string, error)
 
 	ran         bool
 	output      string
