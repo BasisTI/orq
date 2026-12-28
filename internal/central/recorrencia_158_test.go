@@ -82,8 +82,8 @@ func TestC1C6Lotes146E147TecnicosSemPerguntaHumana(t *testing.T) {
 					t.Fatalf("r2 esperava matriz, veio %+v", res.Avaliacao)
 				}
 			case 3:
-				if res.Avaliacao.Acao != AcaoClasseRedesenharTecnico || !res.Avaliacao.ExigeRedesenho || res.Avaliacao.ExigeDecisao {
-					t.Fatalf("r3 técnica esperava redesenhar_tecnico sem decisao humana, veio %+v", res.Avaliacao)
+				if res.Avaliacao.Acao != AcaoClasseTrocarExecutor || !res.Avaliacao.ExigeRedesenho || res.Avaliacao.ExigeDecisao {
+					t.Fatalf("r3 técnica esperava trocar_executor sem decisao humana, veio %+v", res.Avaliacao)
 				}
 				if res.Avaliacao.DecisaoUnica == nil || res.Avaliacao.DecisaoUnica.Natureza != NaturezaRecorrenciaTecnica {
 					t.Fatalf("episódio técnico não criado: %+v", res.Avaliacao.DecisaoUnica)
@@ -110,8 +110,8 @@ func TestC1C6Lotes146E147TecnicosSemPerguntaHumana(t *testing.T) {
 			if err != nil {
 				t.Fatalf("g2 r=%d cl=%s: %v", r, cl, err)
 			}
-			if r == 6 && res.Avaliacao.Acao != AcaoClasseRedesenharTecnico {
-				t.Fatalf("g2 r6 esperava redesenhar_tecnico, veio %s", res.Avaliacao.Acao)
+			if r == 6 && res.Avaliacao.Acao != AcaoClasseTrocarExecutor {
+				t.Fatalf("g2 r6 esperava trocar_executor, veio %s", res.Avaliacao.Acao)
 			}
 		}
 	}
@@ -134,8 +134,8 @@ func TestC1C6Lotes146E147TecnicosSemPerguntaHumana(t *testing.T) {
 			if err != nil {
 				t.Fatalf("147 r=%d cl=%s: %v", r, cl, err)
 			}
-			if r == 3 && res.Avaliacao.Acao != AcaoClasseRedesenharTecnico {
-				t.Fatalf("147 r3 esperava redesenhar_tecnico, veio %s", res.Avaliacao.Acao)
+			if r == 3 && res.Avaliacao.Acao != AcaoClasseTrocarExecutor {
+				t.Fatalf("147 r3 esperava trocar_executor, veio %s", res.Avaliacao.Acao)
 			}
 		}
 	}

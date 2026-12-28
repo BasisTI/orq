@@ -24,6 +24,7 @@ const (
 	AcaoClasseInterromperEDecidir    = "interromper_e_decidir"
 	AcaoClasseDecisaoResolvida       = "decisao_resolvida"
 	AcaoClasseRedesenharTecnico      = "redesenhar_tecnico"
+	AcaoClasseTrocarExecutor         = "trocar_executor"
 	AcaoClasseEscalarTecnico         = "escalar_tecnico"
 	AcaoClasseBloquearImpedimento    = "bloquear_impedimento"
 	NaturezaRecorrenciaTecnica       = "tecnica"
@@ -535,7 +536,7 @@ func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *
 			exigeMatriz = true
 		default:
 			if natureza == NaturezaRecorrenciaTecnica {
-				acao = AcaoClasseRedesenharTecnico
+				acao = AcaoClasseTrocarExecutor
 				estagio = EstagioRedesenhoTecnico
 				exigeRedesenho = true
 			} else {
@@ -549,7 +550,7 @@ func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *
 			estagio = dec.Estagio
 			switch dec.Estagio {
 			case EstagioRedesenhoTecnico:
-				acao = AcaoClasseRedesenharTecnico
+				acao = AcaoClasseTrocarExecutor
 				exigeRedesenho = true
 			case EstagioRedesenhoRegistrado:
 				if dec.RodadaRedesenho != nil && maxRodada > *dec.RodadaRedesenho {
@@ -572,7 +573,7 @@ func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *
 			case EstagioImpedido:
 				acao = AcaoClasseBloquearImpedimento
 			default:
-				acao = AcaoClasseRedesenharTecnico
+				acao = AcaoClasseTrocarExecutor
 				exigeRedesenho = true
 			}
 		} else {
@@ -589,7 +590,7 @@ func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *
 		exigeMatriz = true
 	} else if oc >= 3 {
 		if natureza == NaturezaRecorrenciaTecnica {
-			acao = AcaoClasseRedesenharTecnico
+			acao = AcaoClasseTrocarExecutor
 			estagio = EstagioRedesenhoTecnico
 			exigeRedesenho = true
 		} else {

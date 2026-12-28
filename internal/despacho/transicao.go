@@ -892,6 +892,7 @@ func conduzirPosRevisao(ctx context.Context, st api.Central, coord *central.Coor
 		"corrigir_caso":              1,
 		"corrigir_classe_com_matriz": 2,
 		"redesenhar_tecnico":         3,
+		"trocar_executor":            4,
 		"escalar_tecnico":            4,
 		"bloquear_impedimento":       5,
 	}
@@ -933,7 +934,7 @@ func conduzirPosRevisao(ctx context.Context, st api.Central, coord *central.Coor
 			temDecisaoHumana = true
 			continue
 		}
-		if rAch.Avaliacao.Acao == "escalar_tecnico" {
+		if rAch.Avaliacao.Acao == "escalar_tecnico" || rAch.Avaliacao.Acao == "trocar_executor" {
 			classesEscaladas = append(classesEscaladas, ach.ClasseCausa)
 		}
 		if prioridadeTecnica[rAch.Avaliacao.Acao] > prioridadeTecnica[acaoTecnica] {
@@ -958,7 +959,7 @@ func conduzirPosRevisao(ctx context.Context, st api.Central, coord *central.Coor
 				} else if dec.Estagio == central.EstagioImpedido {
 					bloqueioTardio = "bloquear_impedimento"
 				} else if dec.Estagio == central.EstagioRedesenhoTecnico && bloqueioTardio == "" {
-					bloqueioTardio = "redesenhar_tecnico"
+					bloqueioTardio = "trocar_executor"
 				}
 			}
 			for _, av := range rec.Avaliacoes {
@@ -967,15 +968,15 @@ func conduzirPosRevisao(ctx context.Context, st api.Central, coord *central.Coor
 				}
 				if av.Acao == "bloquear_impedimento" {
 					bloqueioTardio = "bloquear_impedimento"
-				} else if av.Acao == "redesenhar_tecnico" && !classesInterv[av.ClasseCausa] && bloqueioTardio == "" {
-					bloqueioTardio = "redesenhar_tecnico"
+				} else if (av.Acao == "redesenhar_tecnico" || av.Acao == "trocar_executor") && !classesInterv[av.ClasseCausa] && bloqueioTardio == "" {
+					bloqueioTardio = av.Acao
 				}
 			}
 		}
 		if bloqueioTardio == "bloquear_impedimento" {
 			acaoTecnica = "bloquear_impedimento"
-		} else if bloqueioTardio == "redesenhar_tecnico" {
-			acaoTecnica = "redesenhar_tecnico"
+		} else if bloqueioTardio == "trocar_executor" || bloqueioTardio == "redesenhar_tecnico" {
+			acaoTecnica = bloqueioTardio
 		} else if intervencaoRegistrada && acaoTecnica != "bloquear_impedimento" {
 			acaoTecnica = "escalar_tecnico"
 		}
@@ -1081,7 +1082,7 @@ func conduzirPosRevisao(ctx context.Context, st api.Central, coord *central.Coor
 		out.EstadoFinal = trUpd.Estado
 		out.Motivo = mot
 		return out, nil
-	case "escalar_tecnico":
+	case "escalar_tecnico", "trocar_executor":
 		// S4: Primeira troca técnica automática de executor preservando famílias de TODOS os executores + revisor!
 		return conduzirPrimeiraTrocaTecnica(ctx, st, coord, ad, opts, tr, out, prCanon, shaAlvo, classesEscaladas, intervencaoRegistrada, titular)
 	}

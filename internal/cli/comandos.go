@@ -399,7 +399,7 @@ diário.`,
 	adicionar.Flags().StringVar(&projetoAdd, "projeto", "", "slug do projeto Taiga das US sem projeto (padrão: o do coordenador)")
 	adicionar.Flags().StringVar(&apos, "apos", "", "põe as US logo depois desta, que já está na onda (padrão: no fim)")
 
-	cmd.AddCommand(criar, adicionar, ver, list, proxima, a.ondaContextoCmd(), a.ondaAcompanharCmd(), encerrar)
+	cmd.AddCommand(criar, adicionar, ver, list, proxima, a.ondaContextoCmd(), a.ondaAcompanharCmd(), a.ondaEsperarCmd(), encerrar)
 	return cmd
 }
 
