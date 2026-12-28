@@ -23,6 +23,11 @@ import (
 // Herdr cuja confirmação na Central ainda não concluiu (evita duplicata após reinício).
 const ArquivoWakeupEntregues = "wakeup-entregues.json"
 
+type reciboWakeup struct {
+	Emissor string                    `json:"emissor"`
+	Chave   central.ChaveAvisoEntrega `json:"chave"`
+}
+
 type entregaPendenteWakeup struct {
 	ondaID int64
 	chave  central.ChaveAvisoEntrega
@@ -44,7 +49,7 @@ type Despertador struct {
 	Log         func(format string, args ...any)
 
 	backoff  *pendencias.BackoffDestino
-	semMarca map[string]central.ChaveAvisoEntrega
+	semMarca map[string]reciboWakeup
 	lido     bool
 }
 
@@ -81,7 +86,7 @@ func (d *Despertador) carregar() {
 	}
 	d.lido = true
 	if d.semMarca == nil {
-		d.semMarca = map[string]central.ChaveAvisoEntrega{}
+		d.semMarca = map[string]reciboWakeup{}
 	}
 	if d.DirEstado == "" {
 		return
@@ -90,17 +95,32 @@ func (d *Despertador) carregar() {
 	if errors.Is(err, fs.ErrNotExist) {
 		return
 	}
-	var lista []central.ChaveAvisoEntrega
-	if err == nil {
-		err = json.Unmarshal(b, &lista)
-	}
 	if err != nil {
 		d.logf("%s ilegível, um wakeup entregue pode se repetir: %v", ArquivoWakeupEntregues, err)
 		return
 	}
-	for _, it := range lista {
+	var lista []reciboWakeup
+	if err := json.Unmarshal(b, &lista); err == nil {
+		carregou := false
+		for _, rec := range lista {
+			if rec.Chave.Chave != "" {
+				d.semMarca[rec.Chave.Chave] = rec
+				carregou = true
+			}
+		}
+		if carregou || len(lista) == 0 {
+			return
+		}
+	}
+	// Compatibilidade com recibos gravados sem o campo emissor.
+	var legado []central.ChaveAvisoEntrega
+	if err := json.Unmarshal(b, &legado); err != nil {
+		d.logf("%s ilegível, um wakeup entregue pode se repetir: %v", ArquivoWakeupEntregues, err)
+		return
+	}
+	for _, it := range legado {
 		if it.Chave != "" {
-			d.semMarca[it.Chave] = it
+			d.semMarca[it.Chave] = reciboWakeup{Chave: it}
 		}
 	}
 }
@@ -114,7 +134,7 @@ func (d *Despertador) guardar() {
 		chaves = append(chaves, k)
 	}
 	sort.Strings(chaves)
-	lista := make([]central.ChaveAvisoEntrega, 0, len(chaves))
+	lista := make([]reciboWakeup, 0, len(chaves))
 	for _, k := range chaves {
 		lista = append(lista, d.semMarca[k])
 	}
@@ -130,6 +150,41 @@ func (d *Despertador) guardar() {
 	}
 }
 
+func (d *Despertador) reconciliarTodasEntregasOnda(ctx context.Context, coord string, ondaID int64) ([]central.EntregaOnda, error) {
+	p := central.PedidoEntregas{Coordenador: coord, OndaID: ondaID, Limite: 100}
+	var todas []central.EntregaOnda
+	for {
+		pagina, err := d.St.ReconciliarEntregasOnda(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		todas = append(todas, pagina.Entregas...)
+		if pagina.Proxima == 0 {
+			break
+		}
+		if pagina.Proxima <= p.Desde {
+			return nil, fmt.Errorf("paginação de entregas não avançou (desde=%d proxima=%d)", p.Desde, pagina.Proxima)
+		}
+		p.Desde, p.Marco, p.Historia = pagina.Proxima, pagina.Marco, pagina.Historia
+	}
+	return todas, nil
+}
+
+// avisoJaConcluido verifica na Central se a chave já está em status terminal entregue/consumida.
+func (d *Despertador) avisoJaConcluido(ctx context.Context, it central.ChaveAvisoEntrega) (bool, error) {
+	u := refs.US{Projeto: it.Projeto, Ref: it.Ref}
+	lista, err := d.St.ListarAvisosEntrega(ctx, &u, "")
+	if err != nil {
+		return false, err
+	}
+	for _, a := range lista {
+		if a.Chave == it.Chave {
+			return a.Status == central.StatusAvisoEntregue || a.Status == central.StatusAvisoConsumida, nil
+		}
+	}
+	return false, nil
+}
+
 // Ciclo verifica entregas pendentes nas ondas abertas próprias da máquina e acorda os
 // coordenadores elegíveis (idle/done) com um único prompt consolidado por coordenador.
 func (d *Despertador) Ciclo(ctx context.Context) error {
@@ -141,7 +196,7 @@ func (d *Despertador) Ciclo(ctx context.Context) error {
 	var primeiroErro error
 
 	// 1. Conclui confirmações pendentes de wakeups já entregues antes de um reinício ou queda
-	// da Central (nunca reenvia o prompt).
+	// da Central (nunca reenvia o prompt), preservando o emissor original da reserva.
 	if len(d.semMarca) > 0 {
 		chaves := make([]string, 0, len(d.semMarca))
 		for k := range d.semMarca {
@@ -153,30 +208,42 @@ func (d *Despertador) Ciclo(ctx context.Context) error {
 			if ctx.Err() != nil {
 				break
 			}
-			it := d.semMarca[k]
-			// Garante que existe reserva ativa para este emissor ou já está entregue/consumida.
-			errConf := d.St.ConfirmarEntregaAvisos(ctx, emissor, []central.ChaveAvisoEntrega{it}, central.StatusAvisoEntregue, "")
+			rec := d.semMarca[k]
+			emOrig := strings.TrimSpace(rec.Emissor)
+			if emOrig == "" {
+				emOrig = emissor
+			}
+			errConf := d.St.ConfirmarEntregaAvisos(ctx, emOrig, []central.ChaveAvisoEntrega{rec.Chave}, central.StatusAvisoEntregue, "")
 			if errConf != nil {
 				cod := output.AsError(errConf).Code
-				if cod == "reserva_inexistente" || cod == "emissor_divergente" || cod == "reserva_nao_ativa" {
-					// Tenta reservar com o emissor atual (se ainda estava pendente/falha_pre_envio)
-					// e confirmar; se não retornar nada, já foi entregue/consumida/incerta na Central.
-					res, errRes := d.St.ReservarAvisos(ctx, emissor, []central.ChaveAvisoEntrega{it})
-					if errRes != nil {
+				if cod == "reserva_inexistente" || cod == "reserva_nao_ativa" {
+					concluido, errList := d.avisoJaConcluido(ctx, rec.Chave)
+					if errList != nil {
 						if primeiroErro == nil {
-							primeiroErro = errRes
+							primeiroErro = errList
 						}
 						continue
 					}
-					if len(res) > 0 {
-						if errC2 := d.St.ConfirmarEntregaAvisos(ctx, emissor, res, central.StatusAvisoEntregue, ""); errC2 != nil {
+					if concluido {
+						errConf = nil
+					} else {
+						res, errRes := d.St.ReservarAvisos(ctx, emissor, []central.ChaveAvisoEntrega{rec.Chave})
+						if errRes != nil {
 							if primeiroErro == nil {
-								primeiroErro = errC2
+								primeiroErro = errRes
 							}
 							continue
 						}
+						if len(res) > 0 {
+							if errC2 := d.St.ConfirmarEntregaAvisos(ctx, emissor, res, central.StatusAvisoEntregue, ""); errC2 != nil {
+								if primeiroErro == nil {
+									primeiroErro = errC2
+								}
+								continue
+							}
+							errConf = nil
+						}
 					}
-					errConf = nil
 				}
 			}
 			if errConf != nil {
@@ -222,18 +289,14 @@ func (d *Despertador) Ciclo(ctx context.Context) error {
 			if o.EncerradaEm != nil {
 				continue
 			}
-			q, errQ := d.St.ReconciliarEntregasOnda(ctx, central.PedidoEntregas{
-				Coordenador: coord.Nome,
-				OndaID:      o.ID,
-				Limite:      100,
-			})
+			entregas, errQ := d.reconciliarTodasEntregasOnda(ctx, coord.Nome, o.ID)
 			if errQ != nil {
 				if primeiroErro == nil {
 					primeiroErro = errQ
 				}
 				continue
 			}
-			for _, e := range q.Entregas {
+			for _, e := range entregas {
 				if e.Seq <= 0 {
 					continue
 				}
@@ -309,9 +372,9 @@ func (d *Despertador) Ciclo(ctx context.Context) error {
 			if bo != nil {
 				bo.Limpar(coord.Nome)
 			}
-			// Grava recibo atômico local ANTES de confirmar na Central.
+			// Grava recibo atômico local (preservando emissor original) ANTES de confirmar na Central.
 			for _, r := range reservadas {
-				d.semMarca[r.Chave] = r
+				d.semMarca[r.Chave] = reciboWakeup{Emissor: emissor, Chave: r}
 			}
 			d.guardar()
 			if errConf := d.St.ConfirmarEntregaAvisos(ctx, emissor, reservadas, central.StatusAvisoEntregue, ""); errConf != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,11 +67,10 @@ func TestUS186DaemonPontaAPontaEntregaPendenciaWorkingEReinicio(t *testing.T) {
 		ctxD, cancelD := context.WithCancel(context.Background())
 		done := make(chan int, 1)
 		go func() {
-			var out, errOut strings.Builder
 			app := &App{
 				In:  strings.NewReader(""),
-				Out: &out,
-				Err: &errOut,
+				Out: io.Discard,
+				Err: io.Discard,
 				Env: func(k string) string { return env[k] },
 			}
 			root := app.root()

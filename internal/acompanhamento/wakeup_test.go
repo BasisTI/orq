@@ -96,7 +96,7 @@ func herdrAvisadorTeste(f *falsotest.Falso) pendencias.Herdr {
 
 func TestDespertadorEntregaWorkingBackoffEReinicioSemDuplicata(t *testing.T) {
 	ctx := context.Background()
-	st, _, _, _ := prepararOndaComEntrega(t, 186, "wA:p1")
+	st, _, _, u := prepararOndaComEntrega(t, 186, "wA:p1")
 	h := falsotest.Novo(t)
 	h.AgenteFixo("wA:p1", "coord-wakeup", "working")
 
@@ -163,6 +163,85 @@ func TestDespertadorEntregaWorkingBackoffEReinicioSemDuplicata(t *testing.T) {
 	// Nenhum prompt duplicado após o reinício!
 	if ps2 := h.Prompts("wA:p1"); len(ps2) != 1 {
 		t.Fatalf("reinício duplicou prompt: %q", ps2)
+	}
+	// Regressão Menor R1 (reconciliacao_recibo): status durável na Central deve ser entregue
+	// (nunca reservada nem incerta) mesmo quando o daemon reinicia com outro emissor.
+	avisos, err := st.ListarAvisosEntrega(ctx, &u, "")
+	if err != nil || len(avisos) == 0 {
+		t.Fatalf("ListarAvisosEntrega: %+v err=%v", avisos, err)
+	}
+	achouEntregue := false
+	for _, a := range avisos {
+		if a.TipoEfeito == central.TipoEfeitoResumoMudanca && a.Status == central.StatusAvisoEntregue {
+			achouEntregue = true
+		}
+	}
+	if !achouEntregue {
+		t.Fatalf("esperava status durável %q após reconciliação com novo emissor, veio %+v", central.StatusAvisoEntregue, avisos)
+	}
+}
+
+type storePaginadoEntregas struct {
+	api.Central
+	chamadas int
+	ent101   central.EntregaOnda
+}
+
+func (s *storePaginadoEntregas) ReconciliarEntregasOnda(ctx context.Context, p central.PedidoEntregas) (central.QuadroEntregas, error) {
+	s.chamadas++
+	if p.Desde == 0 {
+		entregas := make([]central.EntregaOnda, 100)
+		for i := range entregas {
+			entregas[i] = central.EntregaOnda{
+				Seq: int64(i + 1), US: "orq/186", Ciclo: 1, Rodada: 1, Papel: "implementacao", Situacao: "ja_tratada",
+			}
+		}
+		return central.QuadroEntregas{Historia: "h-pag-1", Marco: 101, Entregas: entregas, Proxima: 100}, nil
+	}
+	if p.Desde == 100 && p.Historia == "h-pag-1" && p.Marco == 101 {
+		return central.QuadroEntregas{Historia: "h-pag-1", Marco: 101, Entregas: []central.EntregaOnda{s.ent101}, Proxima: 0}, nil
+	}
+	return central.QuadroEntregas{Historia: "h-pag-1", Marco: 101}, nil
+}
+
+// Regressão Sério R1 (paginacao_entregas):
+// Onda com 100 eventos já tratados na primeira página e entrega 101 pendente na página seguinte
+// deve acordar o coordenador exatamente uma vez.
+func TestDespertadorPaginacaoEntrega101(t *testing.T) {
+	ctx := context.Background()
+	st, _, _, _ := prepararOndaComEntrega(t, 186, "wA:p1")
+	h := falsotest.Novo(t)
+	h.AgenteFixo("wA:p1", "coord-wakeup", "idle")
+
+	stPag := &storePaginadoEntregas{
+		Central: st,
+		ent101: central.EntregaOnda{
+			Seq: 101, US: "orq/186", Ciclo: 1, Rodada: 2, Papel: "revisao", Situacao: "pendente_avaliacao",
+		},
+	}
+	desp := &acompanhamento.Despertador{
+		St:        stPag,
+		Av:        herdrAvisadorTeste(h),
+		DirEstado: t.TempDir(),
+		Emissor:   "daemon-pag",
+		Log:       t.Logf,
+	}
+	if err := desp.Ciclo(ctx); err != nil {
+		t.Fatalf("ciclo paginado 1: %v", err)
+	}
+	if stPag.chamadas != 2 {
+		t.Fatalf("esperava 2 páginas consultadas, houve %d", stPag.chamadas)
+	}
+	ps := h.Prompts("wA:p1")
+	if len(ps) != 1 || !strings.Contains(ps[0], "r2 revisao") {
+		t.Fatalf("entrega 101 não acordou coordenador: %q", ps)
+	}
+	// Segundo ciclo não duplica.
+	if err := desp.Ciclo(ctx); err != nil {
+		t.Fatalf("ciclo paginado 2: %v", err)
+	}
+	if len(h.Prompts("wA:p1")) != 1 {
+		t.Fatalf("entrega 101 duplicou prompt: %q", h.Prompts("wA:p1"))
 	}
 }
 

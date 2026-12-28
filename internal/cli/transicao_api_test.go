@@ -1275,13 +1275,13 @@ func TestCLIV18AvisoAPISemCorromperJSONStdout(t *testing.T) {
 		{binCLI: binV21, nome: "cli_v21_contra_srv_v24", binSrv: binV24, espAviso: "fala a v24"},
 		{binCLI: binV22, nome: "cli_v22_contra_srv_v24", binSrv: binV24, espAviso: "fala a v24"},
 		{binCLI: binV23, nome: "cli_v23_contra_srv_v24", binSrv: binV24, espAviso: "fala a v24"},
-		{binCLI: binV18, nome: "cli_v18_contra_srv_v25", espAviso: "fala a v25"},
-		{binCLI: binV19, nome: "cli_v19_contra_srv_v25", espAviso: "fala a v25"},
-		{binCLI: binV20, nome: "cli_v20_contra_srv_v25", espAviso: "fala a v25"},
-		{binCLI: binV21, nome: "cli_v21_contra_srv_v25", espAviso: "fala a v25"},
-		{binCLI: binV22, nome: "cli_v22_contra_srv_v25", espAviso: "fala a v25"},
-		{binCLI: binV23, nome: "cli_v23_contra_srv_v25", espAviso: "fala a v25"},
-		{binCLI: binV24, nome: "cli_v24_contra_srv_v25", espAviso: "fala a v25"},
+		{binCLI: binV18, nome: "cli_v18_contra_srv_v26", espAviso: "fala a v26"},
+		{binCLI: binV19, nome: "cli_v19_contra_srv_v26", espAviso: "fala a v26"},
+		{binCLI: binV20, nome: "cli_v20_contra_srv_v26", espAviso: "fala a v26"},
+		{binCLI: binV21, nome: "cli_v21_contra_srv_v26", espAviso: "fala a v26"},
+		{binCLI: binV22, nome: "cli_v22_contra_srv_v26", espAviso: "fala a v26"},
+		{binCLI: binV23, nome: "cli_v23_contra_srv_v26", espAviso: "fala a v26"},
+		{binCLI: binV24, nome: "cli_v24_contra_srv_v26", espAviso: "fala a v26"},
 	} {
 		t.Run(caso.nome, func(t *testing.T) {
 			banco := pgteste.Novo(t)
