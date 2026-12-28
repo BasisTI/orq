@@ -64,11 +64,10 @@ const foto = (pagina) => pagina.evaluate(() => ({
   selProjeto: document.querySelector('#f-projeto')?.value, selCoord: document.querySelector('#f-coord')?.value, selOnda: document.querySelector('#f-onda')?.value,
   opcoesCoord: [...document.querySelectorAll('#f-coord option')].map((o) => o.value).join(','),
   opcoesOnda: [...document.querySelectorAll('#f-onda option')].map((o) => o.value).join(','),
-  itens: [...document.querySelectorAll('#lista-esp .pend, #lista-resp .pend')].map((p) => p.id.replace('pend-', '')).join(','),
-  nEsp: document.querySelector('#grupo-n-esp')?.textContent, nResp: document.querySelector('#grupo-n-resp')?.textContent,
+  itens: [...document.querySelectorAll('#lista-esp .pend, #lista-hist .pend')].map((p) => p.id.replace('pend-', '')).join(','),
+  nEsp: document.querySelector('#grupo-n-esp')?.textContent, nHist: document.querySelector('#grupo-n-hist')?.textContent,
   abaPend: document.querySelector('#aba-n-pendencias')?.textContent.trim(),
   vazioEsp: document.querySelector('#vazio-esp') ? !document.querySelector('#vazio-esp').hidden : null,
-  vazioResp: document.querySelector('#vazio-resp') ? !document.querySelector('#vazio-resp').hidden : null,
   aviso: document.querySelector('#aviso')?.textContent.trim(),
 }));
 
@@ -94,7 +93,7 @@ if (!celular) await cenario('A', async () => {
   if (f1.opcoesCoord !== ',cais,farol' || f1.opcoesOnda !== ',5,6,9') falha(`A: opções depois do projeto: ${f1.opcoesCoord} | ${f1.opcoesOnda}`);
   await filtrar(pagina, '#f-coord', 'cais', '/pendencias?coord=cais&projeto=nuvem');
   const f2 = await foto(pagina);
-  if (f2.opcoesOnda !== ',5,6' || f2.itens !== 'nuvem-78-1,nuvem-78-2') falha(`A: opções/itens depois do coordenador: ${f2.opcoesOnda} | ${f2.itens}`);
+  if (f2.opcoesOnda !== ',5,6' || f2.itens !== 'nuvem-78-2,nuvem-78-1') falha(`A: opções/itens depois do coordenador: ${f2.opcoesOnda} | ${f2.itens}`);
   if (f2.selProjeto !== 'nuvem' || f2.selCoord !== 'cais') falha(`A: selects depois dos dois filtros: ${f2.selProjeto}/${f2.selCoord}`);
   // O htmx devolve o foco ao select depois da troca (o id é estável): o teclado não se perde.
   // (O selectOption não foca o select; quem usa o teclado já estava nele.)
@@ -252,26 +251,48 @@ for (const [nome, largura, altura, escala] of celular ? [['390', 390, 844, 2]] :
   if (d1b.aba !== d1.aba || d1b.qtd !== 1 || !d1b.aviso.startsWith('Resposta trocada')) falha(`D1(${nome}): trocar mudou contagem ou item: ${JSON.stringify(d1b)}`);
   await verificarSaude(pagina, `D1(${nome})`);
 
-  // D2) na aba Pendências: o item muda de grupo e o grupo vazio mostra a frase.
+  // D2) na aba Pendências (Atuais): o item sai da lista e o grupo vazio mostra a frase.
   await pagina.goto(base + '/pendencias?onda=3', { waitUntil: 'networkidle' });
   const a2 = await foto(pagina);
-  if (a2.itens !== 'faturamento-513-1' || a2.nEsp !== '1' || a2.nResp !== '0' || a2.vazioEsp !== false || a2.vazioResp !== true) falha(`D2(${nome}): antes ${JSON.stringify(a2)}`);
+  if (a2.itens !== 'faturamento-513-1' || a2.nEsp !== '1' || a2.vazioEsp !== false) falha(`D2(${nome}): antes ${JSON.stringify(a2)}`);
   await pagina.click('#pend-faturamento-513-1 > summary');
   await ate(pagina, () => document.querySelector('#pend-faturamento-513-1 form'), null, 'D2: corpo carregado');
   await pagina.fill('#pend-faturamento-513-1 textarea', 'sim, pode seguir com a fila');
   await Promise.all([pagina.waitForResponse((r) => r.url().includes('/responder')), pagina.click('#pend-faturamento-513-1 button[type=submit]')]);
   await pagina.waitForTimeout(300);
   const d2 = await foto(pagina);
-  const grupo = await pagina.evaluate(() => ({ emEsp: !!document.querySelector('#lista-esp #pend-faturamento-513-1'), emResp: !!document.querySelector('#lista-resp #pend-faturamento-513-1'), qtd: document.querySelectorAll('#pend-faturamento-513-1').length, fechado: !document.querySelector('#pend-faturamento-513-1').open, vivos: document.querySelectorAll('#vivo').length }));
-  if (grupo.emEsp || !grupo.emResp || grupo.qtd !== 1 || !grupo.fechado) falha(`D2(${nome}): o item não mudou de grupo: ${JSON.stringify(grupo)}`);
-  if (d2.nEsp !== '0' || d2.nResp !== '1' || d2.vazioEsp !== true || d2.vazioResp !== false) falha(`D2(${nome}): contagens/frases depois: ${JSON.stringify(d2)}`);
+  const grupo = await pagina.evaluate(() => ({ emEsp: !!document.querySelector('#lista-esp #pend-faturamento-513-1'), qtd: document.querySelectorAll('#pend-faturamento-513-1').length, vivos: document.querySelectorAll('#vivo').length }));
+  if (grupo.emEsp || grupo.qtd !== 0) falha(`D2(${nome}): o item não saiu da aba Atuais: ${JSON.stringify(grupo)}`);
+  if (d2.nEsp !== '0' || d2.vazioEsp !== true) falha(`D2(${nome}): contagens/frases depois: ${JSON.stringify(d2)}`);
   if (Number(d2.abaPend) !== Number(a2.abaPend) - 1) falha(`D2(${nome}): aba Pendências ${a2.abaPend} → ${d2.abaPend}`);
   if (grupo.vivos !== 1) falha(`D2(${nome}): ${grupo.vivos} #vivo`);
   const vazioTexto = await pagina.evaluate(() => document.querySelector('#vazio-esp').textContent.trim());
   if (vazioTexto !== 'Nenhuma pendência esperando para este filtro.') falha(`D2(${nome}): frase do grupo vazio: ${vazioTexto}`);
-  // Abrir o item que mudou de grupo busca o corpo da respondida.
-  await pagina.click('#lista-resp #pend-faturamento-513-1 > summary');
-  await ate(pagina, () => document.querySelector('#lista-resp #pend-faturamento-513-1 .resp-linha'), null, 'D2: corpo da respondida');
+
+  // Na aba Histórico: o item respondido aparece, o corpo carrega e o input Onda aceita somente dígitos
+  // (inclusive via paste + Tab, disparando o filtro por change sem precisar clicar em Filtrar).
+  await pagina.goto(base + '/pendencias?aba=historico', { waitUntil: 'networkidle' });
+  await pagina.focus('#f-onda');
+  await pagina.keyboard.type('a1e-2.3');
+  const valOnda = await pagina.inputValue('#f-onda');
+  if (valOnda !== '123') falha(`D2(${nome}): input Onda aceitou não dígitos: ${JSON.stringify(valOnda)}`);
+  // Testa colagem com caracteres mistos seguida de Tab (Menor 1): deve sanitizar para "3" e aplicar onda=3.
+  await pagina.fill('#f-onda', '');
+  await pagina.focus('#f-onda');
+  await pagina.evaluate(() => {
+    const el = document.querySelector('#f-onda');
+    const dt = new DataTransfer();
+    dt.setData('text/plain', 'a3b');
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  });
+  if ((await pagina.inputValue('#f-onda')) !== '3') falha(`D2(${nome}): paste não sanitizou para "3": ${await pagina.inputValue('#f-onda')}`);
+  await Promise.all([
+    pagina.waitForResponse((r) => r.url().includes('/pendencias') && r.request().headers()['hx-request'] === 'true'),
+    pagina.keyboard.press('Tab'),
+  ]);
+  await ate(pagina, () => location.search.includes('aba=historico') && location.search.includes('onda=3'), null, 'D2: paste + Tab aplicou onda=3');
+  await pagina.click('#lista-hist #pend-faturamento-513-1 > summary');
+  await ate(pagina, () => document.querySelector('#lista-hist #pend-faturamento-513-1 .resp-linha'), null, 'D2: corpo da respondida no Histórico');
   await verificarSaude(pagina, `D2(${nome})`);
   if (capturas) { await pagina.evaluate(() => window.scrollTo(0, 0)); await pagina.screenshot({ path: join(capturas, `respondida-na-aba-${nome}.png`), fullPage: true }); }
 

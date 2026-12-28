@@ -2,7 +2,7 @@
      /p/…/corpo na primeira abertura. O servidor nunca serve <details open> em pendência: um
      <details> servido aberto não dispara toggle e o corpo nunca carregaria. Todo elemento com hx-get
      ou hx-post declara o próprio hx-target e hx-swap (o hx-swap é herdado). */}}
-{{define "pend"}}<details class="pend{{if .Respondida}} pend-ok{{end}}{{if .Nova}} pend-nova{{end}}" id="{{.Anchor}}" data-estado="{{.Estado}}"{{if .Oob}} hx-swap-oob="true"{{end}} hx-get="{{.CorpoHref}}" hx-trigger="toggle once" data-versao="{{.Versao}}" hx-target="find .pend-corpo" hx-swap="innerHTML"><summary class="pend-sum{{if .Contexto}} pend-sum-ctx{{end}}">{{template "chev"}}<span class="pend-chave">{{.ID}}</span><span class="selo selo-tipo">{{if .Icone}}{{template "ic" .Icone}}{{end}}{{.Tipo}}</span><span class="pend-idade">{{.Idade}}</span><span class="pend-titulo">{{.Titulo}}</span>{{with .Contexto}}<span class="pend-ctx">{{template "proj" .Projeto}}{{if .OndaID}}<a class="pend-onda" href="{{.OndaHref}}"{{if .OndaTitulo}} title="{{.OndaTitulo}}"{{end}}>#{{.OndaID}}</a>{{end}}{{if .Dono}}<span class="selo selo-neutro selo-dono" title="dono da onda">{{.Dono}}</span>{{end}}{{with .Maquina}}{{template "maq-marca" .}}{{end}}</span>{{end}}<span class="pend-estado">{{if .Respondida}}<span class="selo selo-ok">{{template "ic" "check"}}respondida</span>{{end}}{{if .SemDetalhe}}<span class="selo selo-apagado">[sem detalhe]</span>{{end}}{{if .SemCoordenador}}<span class="selo selo-aviso">sem coordenador</span>{{end}}</span></summary><div class="pend-corpo"><p class="vazio-linha">Abra para ler o contexto e responder. <a href="{{.Href}}">Abrir só esta pendência</a></p></div><input type="hidden" name="pi" value="{{.Anchor}}:{{.Estado}}"></details>{{end}}
+{{define "pend"}}<details class="pend{{if .Respondida}} pend-ok{{end}}{{if .Nova}} pend-nova{{end}}" id="{{.Anchor}}" data-estado="{{.Estado}}"{{if .Oob}} hx-swap-oob="true"{{end}} hx-get="{{.CorpoHref}}" hx-trigger="toggle once" data-versao="{{.Versao}}" hx-target="find .pend-corpo" hx-swap="innerHTML"><summary class="pend-sum{{if .Contexto}} pend-sum-ctx{{end}}">{{template "chev"}}<span class="pend-chave">{{.ID}}</span><span class="selo selo-tipo">{{if .Icone}}{{template "ic" .Icone}}{{end}}{{.Tipo}}</span><span class="pend-idade">{{.Idade}}</span><span class="pend-titulo">{{.Titulo}}</span>{{with .Contexto}}<span class="pend-ctx">{{template "proj" .Projeto}}{{if .OndaID}}<a class="pend-onda" href="{{.OndaHref}}"{{if .OndaTitulo}} title="{{.OndaTitulo}}"{{end}}>#{{.OndaID}}</a>{{end}}{{if .Dono}}<span class="selo selo-neutro selo-dono" title="dono da onda">{{.Dono}}</span>{{end}}{{with .Maquina}}{{template "maq-marca" .}}{{end}}</span>{{end}}<span class="pend-estado">{{if .Respondida}}<span class="selo selo-ok">{{template "ic" "check"}}respondida</span>{{end}}{{if .Resolvida}}<span class="selo selo-resolvida">{{template "ic" "check"}}resolvida</span>{{end}}{{if .SemDetalhe}}<span class="selo selo-apagado">[sem detalhe]</span>{{end}}{{if .SemCoordenador}}<span class="selo selo-aviso">sem coordenador</span>{{end}}</span></summary><div class="pend-corpo"><p class="vazio-linha">Abra para ler o contexto e responder. <a href="{{.Href}}">Abrir só esta pendência</a></p></div><input type="hidden" name="pi" value="{{.Anchor}}:{{.Estado}}"></details>{{end}}
 
 {{/* O que o /vivo faz com a lista de pendências de uma US sem tocar no que a pessoa tem aberto ou digitado:
      o item novo entra no fim da lista, o que mudou de estado é trocado, o que saiu é removido. */}}
@@ -39,29 +39,51 @@
 {{if .Trocar}}<p class="resp-anterior">Trocando a resposta de {{.Resposta.Por}} ({{.Resposta.Idade}}). A anterior fica no histórico.</p>{{end}}
 {{template "form-resp" .}}{{end}}{{end}}
 
-{{define "pend-conteudo"}}<section id="pend-conteudo" class="pend-conteudo">
-<form class="filtros{{if .Gerente}} filtros-dono{{end}}" id="filtros" method="get" action="/pendencias" aria-label="Filtros das pendências">
+{{define "pend-atuais-sec"}}<div id="pend-atuais-sec" data-pagina="{{.Pagina}}"{{if .Oob}} hx-swap-oob="outerHTML"{{end}}>
+<section class="grupo" aria-labelledby="t-esp"><h2 id="t-esp" class="grupo-t">Esperando você <span class="grupo-n" id="grupo-n-esp">{{.NEsp}}</span></h2>
+<div id="lista-esp" class="pend-lista">{{range .Itens}}{{template "pend" .}}{{end}}</div>
+<p id="vazio-esp" class="vazio-linha vazio-caixa"{{if .Itens}} hidden{{end}}>Nenhuma pendência esperando para este filtro.</p></section>
+{{template "pend-pager" .Pager}}
+</div>{{end}}
+
+{{define "pend-conteudo"}}<section id="pend-conteudo" class="pend-conteudo" data-aba="{{.Aba}}" data-pagina="{{.Pagina}}">
+<nav class="pend-abas" aria-label="Visão das pendências"><ul>
+<li><a href="{{.HrefAtuais}}"{{if not .EhHistorico}} aria-current="page"{{end}}>Atuais</a></li>
+<li><a href="{{.HrefHistorico}}"{{if .EhHistorico}} aria-current="page"{{end}}>Histórico</a></li>
+</ul></nav>
+{{if .EhHistorico}}<form class="filtros filtros-hist" id="filtros" method="get" action="/pendencias" hx-get="/pendencias" hx-sync="this:replace" hx-target="#pend-conteudo" hx-swap="outerHTML settle:0ms" hx-push-url="true" aria-label="Filtros do histórico de pendências">
+<input type="hidden" name="aba" value="historico">
+<label class="filtro"><span class="filtro-rot">Projeto</span><select id="f-projeto" name="projeto" class="select select-bordered w-full" hx-get="/pendencias" hx-trigger="change" hx-include="closest form" hx-params="aba,projeto,onda" hx-sync="closest form:replace" hx-target="#pend-conteudo" hx-swap="outerHTML settle:0ms" hx-push-url="true"><option value="">todos</option>{{range .ProjetosHist}}<option value="{{.Valor}}"{{if .Sel}} selected{{end}}>{{.Rotulo}}</option>{{end}}</select></label>
+<label class="filtro"><span class="filtro-rot">Onda</span><input id="f-onda" name="onda" type="number" inputmode="numeric" min="1" class="input input-bordered w-full filtro-onda" value="{{.Filtro.Onda}}" placeholder="número da onda" hx-get="/pendencias" hx-trigger="change" hx-include="closest form" hx-params="aba,projeto,onda" hx-sync="closest form:replace" hx-target="#pend-conteudo" hx-swap="outerHTML settle:0ms" hx-push-url="true"></label>
+<button type="submit" class="btn">Filtrar</button>
+</form>
+<section class="grupo" aria-labelledby="t-hist"><h2 id="t-hist" class="grupo-t">Histórico <span class="grupo-n" id="grupo-n-hist">{{.NHist}}</span></h2>
+<div id="lista-hist" class="pend-lista">{{range .Itens}}{{template "pend" .}}{{end}}</div>
+<p id="vazio-hist" class="vazio-linha vazio-caixa"{{if .Itens}} hidden{{end}}>Nenhuma pendência encontrada para este filtro.</p></section>
+{{template "pend-pager" .Pager}}
+{{else}}<form class="filtros{{if .Gerente}} filtros-dono{{end}}" id="filtros" method="get" action="/pendencias" aria-label="Filtros das pendências">
 {{if .Gerente}}<label class="filtro"><span class="filtro-rot">Usuário</span><select id="f-usuario" name="usuario" class="select select-bordered w-full" hx-get="/pendencias" hx-trigger="change" hx-include="closest form" hx-params="usuario" hx-sync="closest form:replace" hx-target="#pend-conteudo" hx-swap="outerHTML settle:0ms" hx-push-url="true"><option value="">todos</option>{{range .Usuarios}}<option value="{{.Valor}}"{{if .Sel}} selected{{end}}>{{.Rotulo}}</option>{{end}}</select></label>
 {{end}}<label class="filtro"><span class="filtro-rot">Projeto</span><select id="f-projeto" name="projeto" class="select select-bordered w-full" hx-get="/pendencias" hx-trigger="change" hx-include="closest form" hx-params="usuario,projeto" hx-sync="closest form:replace" hx-target="#pend-conteudo" hx-swap="outerHTML settle:0ms" hx-push-url="true"><option value="">todos</option>{{range .Projetos}}<option value="{{.Valor}}"{{if .Sel}} selected{{end}}>{{.Rotulo}}</option>{{end}}</select></label>
 <label class="filtro"><span class="filtro-rot">Coordenador</span><select id="f-coord" name="coord" class="select select-bordered w-full" hx-get="/pendencias" hx-trigger="change" hx-include="closest form" hx-params="usuario,projeto,coord" hx-sync="closest form:replace" hx-target="#pend-conteudo" hx-swap="outerHTML settle:0ms" hx-push-url="true"><option value="">todos</option>{{range .Coords}}<option value="{{.Valor}}"{{if .Sel}} selected{{end}}>{{.Rotulo}}</option>{{end}}</select></label>
 <label class="filtro"><span class="filtro-rot">Onda</span><select id="f-onda" name="onda" class="select select-bordered w-full" hx-get="/pendencias" hx-trigger="change" hx-include="closest form" hx-params="usuario,projeto,coord,onda" hx-sync="closest form:replace" hx-target="#pend-conteudo" hx-swap="outerHTML settle:0ms" hx-push-url="true"><option value="">todas</option>{{range .Ondas}}<option value="{{.Valor}}"{{if .Sel}} selected{{end}}>{{.Rotulo}}</option>{{end}}</select></label>
 <noscript><button type="submit" class="btn">Filtrar</button></noscript>
 </form>
-<section class="grupo" aria-labelledby="t-esp"><h2 id="t-esp" class="grupo-t">Esperando você <span class="grupo-n" id="grupo-n-esp">{{.NEsp}}</span></h2>
-<div id="lista-esp" class="pend-lista">{{range .Esperam}}{{template "pend" .}}{{end}}</div>
-<p id="vazio-esp" class="vazio-linha vazio-caixa"{{if .Esperam}} hidden{{end}}>Nenhuma pendência esperando para este filtro.</p></section>
-<section class="grupo" aria-labelledby="t-resp"><h2 id="t-resp" class="grupo-t">Respondidas <span class="grupo-n" id="grupo-n-resp">{{.NResp}}</span></h2>
-<div id="lista-resp" class="pend-lista">{{range .Respondidas}}{{template "pend" .}}{{end}}</div>
-<p id="vazio-resp" class="vazio-linha vazio-caixa"{{if .Respondidas}} hidden{{end}}>Nenhuma pendência respondida para este filtro.</p></section>
-<input type="hidden" id="comp" name="comp" value="{{.Composicao}}">
+{{template "pend-atuais-sec" .SecaoAtuais}}
+{{end}}<input type="hidden" id="comp" name="comp" value="{{.Composicao}}">
 <div id="vivo" hx-get="/vivo" hx-vals="{{.Vals}}" hx-include="#comp" hx-trigger="every 30s" hx-swap="none" hidden></div>
 </section>{{end}}
+
+{{define "pend-pager"}}<nav id="pend-pager" class="pager" aria-label="Páginas das pendências"{{if .Oob}} hx-swap-oob="true"{{end}}>
+{{if .Anterior}}<a class="btn" href="{{.Anterior}}"><svg class="ic" aria-hidden="true"><use href="#i-voltar"/></svg>mais recentes</a>{{else}}<span></span>{{end}}
+<span class="apagado">página {{.Pagina}} de {{.Paginas}}</span>
+{{if .Proxima}}<a class="btn" href="{{.Proxima}}">mais antigas<svg class="ic ic-seguir" aria-hidden="true"><use href="#i-voltar"/></svg></a>{{else}}<span></span>{{end}}
+</nav>{{end}}
 
 {{define "pendencias"}}{{template "topo" .}}
 <div class="colunas"><div class="principal">
 <a id="atualizar" class="btn btn-sm" href="">Atualizar página</a>
 <h1 class="t-pagina">Pendências</h1>
-<p class="ordem-nota">Respondidas continuam abertas até o coordenador ler a resposta e resolver. As resolvidas ficam no <a href="/historico">histórico</a>.</p>
+<p class="ordem-nota">Em Atuais ficam as pendências esperando sua resposta, das mais recentes para as mais antigas. Em Histórico ficam todas, incluindo respondidas e resolvidas.</p>
 <div id="aviso-lista" class="aviso-lista" role="status"></div>
 <div id="pend-aviso" class="aviso-lista" role="alert"></div>
 {{template "pend-conteudo" .Pendencias}}
@@ -73,20 +95,18 @@
 {{define "vivo-pend"}}{{template "maq-oob" .TopoOob}}{{template "fontes" .}}
 {{range .Abas}}{{template "aba-n" .}}{{end}}
 {{if .Igual}}<div id="aviso-lista" class="aviso-lista" role="status" hx-swap-oob="true"></div>
-{{if .Grupos}}<span class="grupo-n" id="grupo-n-esp" hx-swap-oob="true">{{.NEsp}}</span>
-<span class="grupo-n" id="grupo-n-resp" hx-swap-oob="true">{{.NResp}}</span>
-{{end}}{{else}}<div id="aviso-lista" class="aviso-lista" role="status" hx-swap-oob="true">A lista mudou. <a href="">Atualizar</a></div>
+{{if .Grupos}}{{if .EhHistorico}}<span class="grupo-n" id="grupo-n-hist" hx-swap-oob="true">{{.NHist}}</span>
+{{else}}<span class="grupo-n" id="grupo-n-esp" hx-swap-oob="true">{{.NEsp}}</span>
+{{end}}{{end}}{{else}}<div id="aviso-lista" class="aviso-lista" role="status" hx-swap-oob="true">A lista mudou. <a href="">Atualizar</a></div>
 {{end}}{{end}}
 
-{{/* A resposta do POST com HX-Request (spec §5.3). Na US, o item respondido e fechado é a resposta
-     principal. Na aba Pendências a principal é vazia (o outerHTML a remove de cima) e o item entra no
-     grupo de baixo pelo oob com embrulho: o afterbegin insere o conteúdo do elemento, não ele. */}}
+{{/* A resposta do POST com HX-Request (spec §5.3). Na US e na aba Histórico, o item atualizado e
+     fechado é a resposta principal. Na aba Atuais (redesenho A1), a resposta principal é vazia e o
+     servidor devolve a seção única #pend-atuais-sec inteira por OOB outerHTML (contagem, lista na
+     ordem SQL, estado vazio e paginador), preservando nós vivos de mesma versão/estado via app.js. */}}
 {{define "resposta"}}{{if .Principal}}{{template "pend" .Item}}{{end}}
-{{if .Mover}}<div hx-swap-oob="afterbegin:#lista-resp">{{template "pend" .Item}}</div>
-<span class="grupo-n" id="grupo-n-esp" hx-swap-oob="true">{{.NEsp}}</span>
-<span class="grupo-n" id="grupo-n-resp" hx-swap-oob="true">{{.NResp}}</span>
-<p id="vazio-esp" class="vazio-linha vazio-caixa"{{if .NEsp}} hidden{{end}} hx-swap-oob="true">Nenhuma pendência esperando para este filtro.</p>
-<p id="vazio-resp" class="vazio-linha vazio-caixa"{{if .NResp}} hidden{{end}} hx-swap-oob="true">Nenhuma pendência respondida para este filtro.</p>
+{{if .SecaoAtuais}}{{template "pend-atuais-sec" .SecaoAtuais}}
+{{end}}{{if .VivoOob}}<div id="vivo" hx-get="/vivo" hx-vals="{{.VivoOob.Vals}}" hx-include="#comp" hx-trigger="every 30s" hx-swap="none" hx-swap-oob="true" hidden></div>
 {{end}}{{if .Comp}}<input type="hidden" id="comp" name="comp" value="{{.Comp}}" hx-swap-oob="true">
 {{end}}{{if .AbaPend}}{{template "aba-n" .AbaPend}}
 {{end}}{{if .Situacao}}{{template "situacao" .Situacao}}

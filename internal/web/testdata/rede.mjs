@@ -57,8 +57,8 @@ const solto = (pagina, id) => pagina.evaluate((id) => {
 const livre = (pagina) => pagina.evaluate(() => ({ espera: document.querySelector('#espera')?.textContent ?? '', busy: document.querySelector('#principal')?.hasAttribute('aria-busy') }));
 const gravadas = async () => {
   const c = await abrir();
-  await c.pagina.goto(base + '/pendencias', { waitUntil: 'networkidle' });
-  const r = await c.pagina.evaluate(() => [...document.querySelectorAll('#lista-resp .pend')].map((p) => p.id));
+  await c.pagina.goto(base + '/pendencias?aba=historico', { waitUntil: 'networkidle' });
+  const r = await c.pagina.evaluate(() => [...document.querySelectorAll('#lista-hist .pend-ok')].map((p) => p.id));
   await c.ctx.close();
   return IDS.filter((id) => r.includes(`pend-${id}`));
 };
@@ -125,14 +125,14 @@ for (const [nome, acaoDe] of [
   await enviar(pagina, 'catalogo-405-1');
   g.soltar();
   const caiu = nome === 'rede' ? 'nuvem-78-2' : 'nuvem-78-1';
+  const esperadas = IDS.filter((id) => id !== caiu);
   await pagina.waitForFunction((id) => document.querySelector(`#pend-${id} .erro`)?.textContent.trim(), caiu, { timeout: 8000 }).catch(() => {});
-  await pagina.waitForFunction(() => document.querySelectorAll('#lista-resp .pend-ok').length >= 2, null, { timeout: 8000 }).catch(() => {});
+  await pagina.waitForFunction((ids) => ids.every((id) => !document.querySelector(`#lista-esp #pend-${id}`)), esperadas, { timeout: 8000 }).catch(() => {});
   await pagina.waitForTimeout(300);
   await conferirFalha(c, caiu, nome);
   await conferirLivre(c, nome);
   // A fila seguiu: os outros dois foram gravados, o que caiu não.
   const gr = await gravadas();
-  const esperadas = IDS.filter((id) => id !== caiu);
   if (gr.join() !== esperadas.join()) falha(`${nome}: gravadas ${gr}, esperava ${esperadas}`);
   if (g.posts.length !== 3) falha(`${nome}: ${g.posts.length} POSTs, esperava 3`);
   // Reenvio: a rede voltou; o mesmo formulário, sem retocar o texto, grava.
@@ -161,7 +161,7 @@ if (caso === 'pendurado') {
   const antes = await solto(pagina, 'nuvem-78-1');
   if (!antes.botao || !antes.readOnly) falha('pendurado: o formulário em voo não ficou travado antes do timeout');
   await pagina.waitForFunction(() => document.querySelector('#pend-nuvem-78-1 .erro')?.textContent.trim(), null, { timeout: 8000 }).catch(() => {});
-  await pagina.waitForFunction(() => document.querySelectorAll('#lista-resp .pend-ok').length >= 1, null, { timeout: 8000 }).catch(() => {});
+  await pagina.waitForFunction(() => !document.querySelector('#lista-esp #pend-nuvem-78-2'), null, { timeout: 8000 }).catch(() => {});
   await pagina.waitForTimeout(300);
   await conferirFalha(c, 'nuvem-78-1', 'pendurado');
   await conferirLivre(c, 'pendurado');

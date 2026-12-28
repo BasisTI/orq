@@ -19,10 +19,11 @@ func TestCSSDoCelular(t *testing.T) {
 		// cabeçalho em uma linha e o menu da conta, em linha a partir de 760 px
 		`.cab-conta::details-content{content-visibility:visible}`,
 		`@supports selector(::details-content)`,
-		// aba Pendências presa à direita no celular
-		`.abas-fim{z-index:1;background:var(--color-base-100);border-left:1px solid var(--linha);margin-left:auto;position:sticky;right:0}`,
+		// bloco Ondas+Pendências indivisível no fluxo horizontal do celular (position: static) com borda esmaecida
+		`.abas-fim{background:0 0;border-left:0;margin-left:auto;position:static}`,
+		`.abas-in[data-dir]{-webkit-mask-image:linear-gradient(90deg,#000 calc(100% - 2.25rem),#0000);mask-image:linear-gradient(90deg,#000 calc(100% - 2.25rem),#0000)}`,
 		// alvos de toque de 44 px
-		`@media (max-width:759px),(pointer:coarse){.btn-sm,.input-sm,.pend-onda,.spec-abas a,.onda-abas a,.spec-mr,.voltar a,.situacao-lista a,.onda-meta a,.mr-link,.pend-id,.d-bruto>summary,.d-link{min-height:2.75rem}`,
+		`@media (max-width:759px),(pointer:coarse){.btn-sm,.input-sm,.pend-onda,.spec-abas a,.onda-abas a,.pend-abas a,.spec-mr,.voltar a,.situacao-lista a,.onda-meta a,.mr-link,.pend-id,.d-bruto>summary,.d-link{min-height:2.75rem}`,
 		// abas da spec em uma linha que rola; tabela e bloco largos indicam a rolagem
 		`.spec-abas ul{scrollbar-width:thin;border-bottom:1px solid var(--linha);flex-wrap:nowrap;gap:.25rem;list-style:none;display:flex;overflow-x:auto}`,
 		`background-attachment:local,local,scroll,scroll`,

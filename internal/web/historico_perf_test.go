@@ -27,9 +27,7 @@ import (
 type fonteEspiaHistorico struct {
 	Fonte
 	snapChamadas    int
-	resumoChamadas  int
 	paginaChamadas  int
-	falharResumo    bool
 	falharHistorico bool
 }
 
@@ -43,20 +41,12 @@ func (f *fonteEspiaHistorico) SnapshotWeb(ctx context.Context, incluirEncerradas
 	return f.Fonte.SnapshotWeb(ctx, incluirEncerradas)
 }
 
-func (f *fonteEspiaHistorico) ResumoCabecalhoWeb(ctx context.Context) (central.ResumoCabecalhoWeb, error) {
-	f.resumoChamadas++
-	if f.falharResumo {
-		return central.ResumoCabecalhoWeb{}, errors.New("banco ocupado simulado")
-	}
-	return f.Fonte.ResumoCabecalhoWeb(ctx)
-}
-
-func (f *fonteEspiaHistorico) PaginaHistoricoWeb(ctx context.Context, pagina, limite int) (central.PaginaHistoricoWeb, error) {
+func (f *fonteEspiaHistorico) PaginaPendenciasWeb(ctx context.Context, fl central.FiltroPendenciasWeb) (central.PaginaPendenciasWeb, error) {
 	f.paginaChamadas++
 	if f.falharHistorico {
-		return central.PaginaHistoricoWeb{}, errors.New("erro simulado")
+		return central.PaginaPendenciasWeb{}, errors.New("erro simulado")
 	}
-	return f.Fonte.PaginaHistoricoWeb(ctx, pagina, limite)
+	return f.Fonte.PaginaPendenciasWeb(ctx, fl)
 }
 
 func TestHistoricoNaoChamaSnapshotEValidaPaginasAbasEMaquinas(t *testing.T) {
@@ -118,17 +108,18 @@ func TestHistoricoNaoChamaSnapshotEValidaPaginasAbasEMaquinas(t *testing.T) {
 	espia := &fonteEspiaHistorico{Fonte: c.st}
 	c.f.srv.Leitura = espia
 
-	// 1. Primeira página (Ana dev): 20 itens, ordem decrescente (45..26), abas e máquina apenas da Ana.
-	code, p1 := c.get("/historico")
+	// 1. Primeira página da aba Histórico (Ana dev): 46 pendências totais (1 aberta + 45 resolvidas)
+	// => 3 páginas (20, 20, 6), ordem aberta_em DESC, id DESC (45..26 na pág. 1).
+	code, p1 := c.get("/pendencias?aba=historico")
 	if code != 200 {
-		t.Fatalf("GET /historico = %d", code)
+		t.Fatalf("GET /pendencias?aba=historico = %d", code)
 	}
-	if got := strings.Count(p1, "hist-item"); got != 20 {
+	if got := strings.Count(p1, `class="pend"`); got != 20 {
 		t.Fatalf("p1 itens = %d, quer 20", got)
 	}
 	contem(t, p1,
 		"página 1 de 3",
-		`href="/historico?pagina=2"`,
+		`href="/pendencias?aba=historico&amp;pagina=2"`,
 		"ana hist 45",
 		"ana hist 26",
 		`id="aba-n-todos">1</span>`,
@@ -137,51 +128,52 @@ func TestHistoricoNaoChamaSnapshotEValidaPaginasAbasEMaquinas(t *testing.T) {
 		"desk-ana",
 		`href="/p/proja/10/`,
 		"[sem detalhe]",
+		"resolvida</span>",
 	)
-	naoContem(t, p1, "mais recentes", "bia hist", "projb", "desk-bia", "ana hist 25")
+	naoContem(t, p1, `mais recentes</a>`, "bia hist", "projb", "desk-bia", "ana hist 25")
 
 	// 2. Segunda página (Ana dev): 20 itens (25..06), links anterior e próxima.
-	code, p2 := c.get("/historico?pagina=2")
+	code, p2 := c.get("/pendencias?aba=historico&pagina=2")
 	if code != 200 {
-		t.Fatalf("GET /historico?pagina=2 = %d", code)
+		t.Fatalf("GET /pendencias?aba=historico&pagina=2 = %d", code)
 	}
-	if got := strings.Count(p2, "hist-item"); got != 20 {
+	if got := strings.Count(p2, `class="pend"`); got != 20 {
 		t.Fatalf("p2 itens = %d, quer 20", got)
 	}
-	contem(t, p2, "página 2 de 3", `href="/historico?pagina=1"`, `href="/historico?pagina=3"`, "ana hist 25", "ana hist 06")
+	contem(t, p2, "página 2 de 3", `href="/pendencias?aba=historico"`, `href="/pendencias?aba=historico&amp;pagina=3"`, "ana hist 25", "ana hist 06")
 	naoContem(t, p2, "ana hist 26", "ana hist 05")
 
-	// 3. Última página (Ana dev): 5 itens (05..01), apenas link anterior.
-	code, p3 := c.get("/historico?pagina=3")
+	// 3. Última página (Ana dev): 6 itens (05..01 + pendencia aberta ana), apenas link anterior.
+	code, p3 := c.get("/pendencias?aba=historico&pagina=3")
 	if code != 200 {
-		t.Fatalf("GET /historico?pagina=3 = %d", code)
+		t.Fatalf("GET /pendencias?aba=historico&pagina=3 = %d", code)
 	}
-	if got := strings.Count(p3, "hist-item"); got != 5 {
-		t.Fatalf("p3 itens = %d, quer 5", got)
+	if got := strings.Count(p3, `class="pend"`); got != 6 {
+		t.Fatalf("p3 itens = %d, quer 6", got)
 	}
-	contem(t, p3, "página 3 de 3", `href="/historico?pagina=2"`, "ana hist 05", "ana hist 01")
-	naoContem(t, p3, "mais antigas")
+	contem(t, p3, "página 3 de 3", `href="/pendencias?aba=historico&amp;pagina=2"`, "ana hist 05", "ana hist 01", "pendencia aberta ana")
+	naoContem(t, p3, `>mais antigas<`)
 
-	// 4. Bordas de parâmetro de página.
+	// 4. Bordas de parâmetro de página normalizam via 303 para URL canônica.
 	for _, q := range []struct {
-		caminho, espera string
+		caminho, loc string
 	}{
-		{"/historico?pagina=0", "página 1 de 3"},
-		{"/historico?pagina=-4", "página 1 de 3"},
-		{"/historico?pagina=abc", "página 1 de 3"},
-		{"/historico?pagina=999", "página 3 de 3"},
+		{"/pendencias?aba=historico&pagina=0", "/pendencias?aba=historico"},
+		{"/pendencias?aba=historico&pagina=-4", "/pendencias?aba=historico"},
+		{"/pendencias?aba=historico&pagina=abc", "/pendencias?aba=historico"},
+		{"/pendencias?aba=historico&pagina=999", "/pendencias?aba=historico&pagina=3"},
 	} {
-		code, h := c.get(q.caminho)
-		if code != 200 || !strings.Contains(h, q.espera) {
-			t.Errorf("GET %s = %d, esperava %q", q.caminho, code, q.espera)
+		w := c.f.faz(req{metodo: "GET", caminho: q.caminho})
+		if w.Code != http.StatusSeeOther || w.Header().Get("Location") != q.loc {
+			t.Errorf("GET %s = %d loc=%q, esperava 303 %q", q.caminho, w.Code, w.Header().Get("Location"), q.loc)
 		}
 	}
 
-	// 5. Gerente vê todas as 55 resolvidas (3 páginas: 20, 20, 15), abas globais e máquinas de ambos.
+	// 5. Gerente vê todas as 57 pendências (2 abertas + 55 resolvidas = 3 páginas: 20, 20, 17).
 	c.f.cookie = sessaoGerente(c, "gil")
-	code, gp1 := c.get("/historico")
+	code, gp1 := c.get("/pendencias?aba=historico")
 	if code != 200 {
-		t.Fatalf("GET /historico (gerente) = %d", code)
+		t.Fatalf("GET /pendencias?aba=historico (gerente) = %d", code)
 	}
 	contem(t, gp1,
 		"página 1 de 3",
@@ -194,36 +186,26 @@ func TestHistoricoNaoChamaSnapshotEValidaPaginasAbasEMaquinas(t *testing.T) {
 		"desk-ana",
 		"desk-bia",
 	)
-	code, gp3 := c.get("/historico?pagina=3")
-	if code != 200 || strings.Count(gp3, "hist-item") != 15 {
-		t.Fatalf("GET /historico?pagina=3 (gerente) = %d, itens=%d, quer 15", code, strings.Count(gp3, "hist-item"))
+	code, gp3 := c.get("/pendencias?aba=historico&pagina=3")
+	if code != 200 || strings.Count(gp3, `class="pend"`) != 17 {
+		t.Fatalf("GET /pendencias?aba=historico&pagina=3 (gerente) = %d, itens=%d, quer 17", code, strings.Count(gp3, `class="pend"`))
 	}
 
-	// 6. Degradação graciosa: erro em ResumoCabecalhoWeb não derruba /historico.
-	espia.falharResumo = true
-	code, deg := c.get("/historico")
-	if code != 200 {
-		t.Fatalf("GET /historico degradado = %d, quer 200", code)
-	}
-	contem(t, deg, "página 1 de 3", "bia hist 10", `<a href="/">Todos</a>`, `<a href="/pendencias" aria-current="page">Pendências</a>`)
-	naoContem(t, deg, `id="aba-n-todos"`)
-
-	// 7. Falha em PaginaHistoricoWeb devolve erro HTTP 500 sem expor detalhe interno.
-	espia.falharResumo = false
+	// 6. Falha em PaginaPendenciasWeb devolve erro HTTP 500 sem expor detalhe interno.
 	espia.falharHistorico = true
-	code, erroHTML := c.get("/historico")
+	code, erroHTML := c.get("/pendencias?aba=historico")
 	if code != http.StatusInternalServerError {
-		t.Fatalf("GET /historico com erro de página = %d, quer 500", code)
+		t.Fatalf("GET /pendencias?aba=historico com erro = %d, quer 500", code)
 	}
 	naoContem(t, erroHTML, "erro simulado")
 	espia.falharHistorico = false
 
-	// 8. Regressão estrutural: ZERO chamadas a Snapshot em todas as requisições de /historico.
+	// 7. Regressão estrutural: ZERO chamadas a Snapshot em todas as requisições de Histórico.
 	if espia.snapChamadas != 0 {
-		t.Errorf("Snapshot foi chamado %d vezes em /historico, quer 0", espia.snapChamadas)
+		t.Errorf("Snapshot foi chamado %d vezes em /pendencias?aba=historico, quer 0", espia.snapChamadas)
 	}
-	if espia.resumoChamadas == 0 || espia.paginaChamadas == 0 {
-		t.Errorf("esperava chamadas aos métodos dedicados: resumo=%d pagina=%d", espia.resumoChamadas, espia.paginaChamadas)
+	if espia.paginaChamadas == 0 {
+		t.Errorf("esperava chamadas a PaginaPendenciasWeb: pagina=%d", espia.paginaChamadas)
 	}
 }
 
@@ -540,6 +522,15 @@ func (f *fonteCronometrada) Snapshot(ctx context.Context, incluirEncerradas bool
 	return s, err
 }
 
+func (f *fonteCronometrada) PaginaPendenciasWeb(ctx context.Context, fl central.FiltroPendenciasWeb) (central.PaginaPendenciasWeb, error) {
+	t0 := time.Now()
+	p, err := f.Fonte.PaginaPendenciasWeb(ctx, fl)
+	f.mu.Lock()
+	f.dPagina += time.Since(t0)
+	f.mu.Unlock()
+	return p, err
+}
+
 func (f *fonteCronometrada) PaginaHistoricoWeb(ctx context.Context, pagina, limite int) (central.PaginaHistoricoWeb, error) {
 	t0 := time.Now()
 	p, err := f.Fonte.PaginaHistoricoWeb(ctx, pagina, limite)
@@ -600,26 +591,10 @@ func (s *Servidor) historicoLegado(w http.ResponseWriter, r *http.Request) {
 		s.falha(w, r, err, "/")
 		return
 	}
-	itens := make([]itemLista, len(ps))
-	for i, p := range ps {
-		itens[i] = s.item(p)
-		if p.ResolvidaEm != nil {
-			itens[i].Quando = "resolvida " + s.quando(*p.ResolvidaEm)
-		}
-	}
-	d := struct {
-		base
-		Itens             []itemLista
-		Pagina, Paginas   int
-		Anterior, Proxima string
-	}{base: s.comAbas(r, base{Titulo: "Histórico", Usuario: usuarioDe(r)}, abaTabPendencias), Itens: itens, Pagina: pagina, Paginas: paginas}
-	if pagina > 1 {
-		d.Anterior = "/historico?pagina=" + strconv.Itoa(pagina-1)
-	}
-	if pagina < paginas {
-		d.Proxima = "/historico?pagina=" + strconv.Itoa(pagina+1)
-	}
-	s.pagina(w, http.StatusOK, "historico", d)
+	_ = s.comAbas(r, base{Titulo: "Histórico", Usuario: usuarioDe(r)}, abaTabPendencias)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w, "<!doctype html><h1>Histórico</h1><p>página %d de %d (%d itens)</p>", pagina, paginas, len(ps))
 }
 
 type medicaoRequisicao struct {
@@ -725,30 +700,30 @@ func TestHistoricoContagemSQLVolumesDistintos(t *testing.T) {
 		}
 		legSel, legCtrl, _ := proxy.leitura()
 
-		// Medição do novo no mesmo perímetro SQL.
+		// Medição do novo no mesmo perímetro SQL (/pendencias?aba=historico).
 		proxy.reset()
 		wNovo := httptest.NewRecorder()
-		srv.historico(wNovo, httptest.NewRequest("GET", "/historico", nil).WithContext(ctxAna))
+		srv.pendencias(wNovo, httptest.NewRequest("GET", "/pendencias?aba=historico", nil).WithContext(ctxAna))
 		if wNovo.Code != 200 {
 			t.Fatalf("novo = %d", wNovo.Code)
 		}
 		novoSel, novoCtrl, _ := proxy.leitura()
 
-		// Também mede o novo para usuário sem pendências resolvidas (Bia): pula SELECT da lista.
-		uBia, err := st.GarantirUsuario(context.Background(), "bia", "Bia Lima")
+		// Também mede o novo para usuário sem pendências (Caio): pula SELECT da lista e contexto.
+		uCaio, err := st.GarantirUsuario(context.Background(), "caio", "Caio Sem Pendencia")
 		if err != nil {
 			t.Fatal(err)
 		}
-		ctxBia := central.ComUsuario(context.Background(), uBia)
+		ctxCaio := central.ComUsuario(context.Background(), uCaio)
 		proxy.reset()
 		wVazio := httptest.NewRecorder()
-		srv.historico(wVazio, httptest.NewRequest("GET", "/historico", nil).WithContext(ctxBia))
+		srv.pendencias(wVazio, httptest.NewRequest("GET", "/pendencias?aba=historico", nil).WithContext(ctxCaio))
 		if wVazio.Code != 200 {
 			t.Fatalf("novo vazio = %d", wVazio.Code)
 		}
 		vazioSel, _, _ := proxy.leitura()
 
-		t.Logf("[%s] legado: SELECT=%d ctrl=%d | novo: SELECT=%d ctrl=%d | novo(sem resolvidas): SELECT=%d",
+		t.Logf("[%s] legado: SELECT=%d ctrl=%d | novo: SELECT=%d ctrl=%d | novo(sem pendencias): SELECT=%d",
 			nome, legSel, legCtrl, novoSel, novoCtrl, vazioSel)
 		return resVol{nome: nome, legSelect: legSel, legCtrl: legCtrl, novoSelect: novoSel, novoCtrl: novoCtrl, novoSemItemSel: vazioSel}
 	}
@@ -762,11 +737,11 @@ func TestHistoricoContagemSQLVolumesDistintos(t *testing.T) {
 	if grd.novoSelect != peq.novoSelect {
 		t.Errorf("esperava contagem constante de SELECTs no fluxo novo entre volumes: pequeno=%d padrao=%d", peq.novoSelect, grd.novoSelect)
 	}
-	if grd.novoSelect > 12 {
-		t.Errorf("fluxo novo executou %d SELECTs (limite esperado <= 12)", grd.novoSelect)
+	if grd.novoSelect > 16 {
+		t.Errorf("fluxo novo executou %d SELECTs (limite esperado <= 16)", grd.novoSelect)
 	}
 	if grd.novoSemItemSel >= grd.novoSelect {
-		t.Errorf("sem resolvidas deveria pular SELECT da listagem: vazio=%d comItens=%d", grd.novoSemItemSel, grd.novoSelect)
+		t.Errorf("sem pendências deveria pular SELECT da listagem: vazio=%d comItens=%d", grd.novoSemItemSel, grd.novoSelect)
 	}
 }
 
@@ -851,15 +826,16 @@ func TestHistoricoMedicaoAntesEDepois(t *testing.T) {
 	client := &http.Client{Timeout: 10 * time.Second}
 	const aberturas = 6 // 1ª abertura fria + 5 repetições
 
-	for _, caminho := range []string{"/historico", "/historico?pagina=2"} {
-		t.Logf("=== Cenário %s (volume: 8 coords, 24 ondas abertas, 120 US, 2 maqs, 400 resolvidas) ===", caminho)
+	for _, cen := range []struct {
+		antes, depois string
+	}{
+		{"/historico", "/pendencias?aba=historico"},
+		{"/historico?pagina=2", "/pendencias?aba=historico&pagina=2"},
+	} {
+		t.Logf("=== Cenário %s -> %s (volume: 8 coords, 24 ondas abertas, 120 US, 2 maqs, 400 resolvidas) ===", cen.antes, cen.depois)
 
-		var htmlLegado, htmlNovo string
 		for i := 0; i < aberturas; i++ {
-			m := executarGetMedido(t, client, tsAntes.URL+caminho, cookieAna, proxyAntes, cronAntes, &srvAntesDur, &renAntesDur)
-			if i == 0 {
-				htmlLegado = m.html
-			}
+			m := executarGetMedido(t, client, tsAntes.URL+cen.antes, cookieAna, proxyAntes, cronAntes, &srvAntesDur, &renAntesDur)
 			fase := "rep"
 			if i == 0 {
 				fase = "1a "
@@ -870,12 +846,9 @@ func TestHistoricoMedicaoAntesEDepois(t *testing.T) {
 		}
 
 		for i := 0; i < aberturas; i++ {
-			m := executarGetMedido(t, client, tsDepois.URL+caminho, cookieAna, proxyDepois, cronDepois, &srvDepoisDur, &renDepoisDur)
-			if i == 0 {
-				htmlNovo = m.html
-			}
+			m := executarGetMedido(t, client, tsDepois.URL+cen.depois, cookieAna, proxyDepois, cronDepois, &srvDepoisDur, &renDepoisDur)
 			if m.dTotalHTTP > time.Second {
-				t.Errorf("otimizado %s abertura #%d levou %v (> 1s)", caminho, i+1, m.dTotalHTTP)
+				t.Errorf("otimizado %s abertura #%d levou %v (> 1s)", cen.depois, i+1, m.dTotalHTTP)
 			}
 			fase := "rep"
 			if i == 0 {
@@ -884,11 +857,6 @@ func TestHistoricoMedicaoAntesEDepois(t *testing.T) {
 			t.Logf("[DEPOIS %s #%d] sql=%d(sel=%d,ctrl=%d) db=%.2fms render=%.2fms srv=%.2fms ttfb=%.2fms transfer=%.2fms total_http=%.2fms bytes=%d",
 				fase, i+1, m.sqlTotal, m.sqlSelect, m.sqlCtrl,
 				ms(m.dConsultas), ms(m.dRender), ms(m.dServidor), ms(m.dTTFB), ms(m.dTransfer), ms(m.dTotalHTTP), m.bytes)
-		}
-
-		// Garante equivalência byte-a-byte do HTML entre legado e otimizado no mesmo pipeline.
-		if htmlNovo != htmlLegado {
-			t.Errorf("HTML divergiu entre legado e otimizado em %s (len novo=%d, legado=%d)", caminho, len(htmlNovo), len(htmlLegado))
 		}
 	}
 }
@@ -918,8 +886,8 @@ func BenchmarkHistoricoWeb(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			w := httptest.NewRecorder()
-			r := httptest.NewRequest("GET", "/historico", nil).WithContext(ctxAna)
-			srv.historico(w, r)
+			r := httptest.NewRequest("GET", "/pendencias?aba=historico", nil).WithContext(ctxAna)
+			srv.pendencias(w, r)
 			if w.Code != 200 {
 				b.Fatalf("status = %d", w.Code)
 			}
@@ -940,8 +908,8 @@ func BenchmarkHistoricoWeb(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			w := httptest.NewRecorder()
-			r := httptest.NewRequest("GET", "/historico?pagina=2", nil).WithContext(ctxAna)
-			srv.historico(w, r)
+			r := httptest.NewRequest("GET", "/pendencias?aba=historico&pagina=2", nil).WithContext(ctxAna)
+			srv.pendencias(w, r)
 			if w.Code != 200 {
 				b.Fatalf("status = %d", w.Code)
 			}

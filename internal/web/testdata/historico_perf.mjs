@@ -96,10 +96,8 @@ try {
   on('Runtime.exceptionThrown', (p) => erros.push(p.exceptionDetails?.text || 'exception'));
 
   const cenarios = [
-    { fluxo: 'antes', base: urlAntes, caminho: '/historico', paginaEsp: 'página 1 de 20' },
-    { fluxo: 'depois', base: urlDepois, caminho: '/historico', paginaEsp: 'página 1 de 20' },
-    { fluxo: 'antes', base: urlAntes, caminho: '/historico?pagina=2', paginaEsp: 'página 2 de 20' },
-    { fluxo: 'depois', base: urlDepois, caminho: '/historico?pagina=2', paginaEsp: 'página 2 de 20' },
+    { fluxo: 'depois', base: urlDepois, caminho: '/pendencias?aba=historico', paginaEsp: 'página 1 de 21' },
+    { fluxo: 'depois', base: urlDepois, caminho: '/pendencias?aba=historico&pagina=2', paginaEsp: 'página 2 de 21' },
   ];
 
   for (const c of cenarios) {
@@ -116,7 +114,7 @@ try {
         returnByValue: true,
         expression: `(() => {
           const nav = performance.getEntriesByType('navigation')[0];
-          const itens = document.querySelectorAll('.hist-item').length;
+          const itens = document.querySelectorAll('#lista-hist .pend').length;
           const pager = (document.querySelector('.pager')?.textContent || '').replace(/\\s+/g, ' ').trim();
           const linksPager = Array.from(document.querySelectorAll('.pager a')).map((a) => a.getAttribute('href'));
           const abas = document.querySelectorAll('.abas a').length;

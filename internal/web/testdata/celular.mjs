@@ -35,15 +35,17 @@ async function comum(pagina, falha) {
   const m = await pagina.evaluate(() => {
     const visivel = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden'; };
     const cab = document.querySelector('.cab-in').getBoundingClientRect();
-    const pend = document.querySelector('.abas-fim a');
+    const pend = document.querySelector('.abas-fim a[href="/pendencias"]');
+    const ondas = document.querySelector('.abas-fim a[href="/ondas"]');
     const n = document.querySelector('#aba-n-pendencias');
-    const rP = pend?.getBoundingClientRect(), rN = n?.getBoundingClientRect();
-    const alvos = [...document.querySelectorAll('.btn, .input, .select, .abas-in a, .spec-abas a, .spec-mr, .pend-onda, .cab-conta-sum, .cab-maq-alerta, .voltar a')].filter(visivel);
+    const rP = pend?.getBoundingClientRect(), rO = ondas?.getBoundingClientRect(), rN = n?.getBoundingClientRect();
+    const alvos = [...document.querySelectorAll('.btn, .input, .select, .abas-in a, .pend-abas a, .spec-abas a, .spec-mr, .pend-onda, .cab-conta-sum, .cab-maq-alerta, .voltar a')].filter(visivel);
     return {
       cab: cab.height,
       largura: document.documentElement.clientWidth,
       rola: document.documentElement.scrollWidth - document.documentElement.clientWidth,
       pend: rP ? { esq: rP.left, dir: rP.right } : null,
+      ondas: rO ? { esq: rO.left, dir: rO.right, ativa: ondas.getAttribute('aria-current') === 'page' } : null,
       contador: rN ? { esq: rN.left, dir: rN.right, larg: rN.width } : null,
       baixos: alvos.filter((e) => e.getBoundingClientRect().height < 44).map((e) => `${e.className || e.tagName} (${Math.round(e.getBoundingClientRect().height)}px)`),
       alvos: alvos.length,
@@ -53,8 +55,8 @@ async function comum(pagina, falha) {
   });
   if (m.cab > 60) falha(`cabeçalho com ${m.cab}px: mais de uma linha (3.5rem)`);
   if (m.rola > 0) falha(`rolagem horizontal da página: ${m.rola}px`);
-  if (m.pend && (m.pend.esq < 0 || m.pend.dir > m.largura + 1)) falha(`aba Pendências fora da vista: ${JSON.stringify(m.pend)}`);
-  if (m.pend && (!m.contador || m.contador.larg === 0 || m.contador.dir > m.largura + 1)) falha(`contador de Pendências fora da vista: ${JSON.stringify(m.contador)}`);
+  if (m.pend && m.ondas && m.ondas.dir > m.pend.esq + 1) falha(`aba Ondas sobrepondo Pendências: ${JSON.stringify({ ondas: m.ondas, pend: m.pend })}`);
+  if (m.pend && (!m.contador || m.contador.larg === 0)) falha(`contador de Pendências ausente: ${JSON.stringify(m.contador)}`);
   if (m.baixos.length) falha(`alvo de toque menor que 44px: ${m.baixos.join('; ')}`);
   if (m.comStyle) falha(`${m.comStyle} elemento(s) com style=`);
   if (m.csp.length) falha(`violação de CSP: ${m.csp.join('; ')}`);
@@ -137,9 +139,9 @@ async function pendenciasNaUSAberta(ctx, nome) {
     if (!antes.menu) falha('sem o menu da conta no cabeçalho');
     if (antes.sair || antes.tokens) falha('ações da conta à mostra com o menu fechado');
     if (!antes.alerta) falha('máquina offline e o indicador compacto não aparece');
-    if (antes.presa !== 'sticky') falha(`aba Pendências não fica presa (position: ${antes.presa})`);
+    if (antes.presa !== 'static') falha(`bloco .abas-fim no mobile deve ficar no fluxo (position: static, veio ${antes.presa})`);
     if (!antes.rola) falha('a faixa de abas deveria rolar com 8 projetos em 390 px');
-    if (antes.rola && (!antes.dir || !antes.indica.includes('gradient'))) falha('a faixa rola e a aba Pendências não indica o que há atrás dela');
+    if (antes.rola && !antes.dir) falha('a faixa rola e não marca data-dir');
     if (capturas) await pagina.screenshot({ path: join(capturas, 'celular-central-390.png'), fullPage: true });
 
     await pagina.locator('.cab-conta-sum').click();
@@ -178,9 +180,9 @@ async function pendenciasNaUSAberta(ctx, nome) {
     await comum(pagina, falha);
     const a = await pagina.evaluate(() => {
       const at = document.querySelector('.abas-in a[aria-current="page"]').getBoundingClientRect(), fim = document.querySelector('.abas-fim').getBoundingClientRect();
-      return { dir: at.right, esq: at.left, fim: fim.left };
+      return { dir: at.right, esq: at.left, fim: fim.left, larg: document.documentElement.clientWidth };
     });
-    if (a.esq < -1 || a.dir > a.fim + 1) falha(`aba ativa escondida atrás da aba Pendências: ${JSON.stringify(a)}`);
+    if (a.esq < -1 || a.dir > a.larg + 1 || a.dir > a.fim + 1) falha(`aba ativa cortada ou sobreposta por .abas-fim: ${JSON.stringify(a)}`);
     if (capturas) await pagina.screenshot({ path: join(capturas, 'celular-projeto-390.png'), clip: { x: 0, y: 0, width: 390, height: 160 } });
     await pagina.close();
   }
@@ -192,25 +194,27 @@ async function pendenciasNaUSAberta(ctx, nome) {
     const ps = await barrasDePendencia(pagina, falha, 'lista');
     // Com espaço (chave curta, "agora"), a idade fica mesmo na primeira linha.
     for (const p of ps.filter((x) => x.chave.endsWith('107#P1'))) if (!p.mesmaLinha) falha(`lista: ${p.chave}: a idade "${p.idade}" cabia na primeira linha e desceu`);
-    // A aba Pendências ativa já está presa à vista: a faixa não rola sozinha e Todos segue à esquerda.
+    // Com .abas-fim static no mobile, centrar() traz a aba Pendências ativa inteira para a vista.
     const f = await pagina.evaluate(() => {
-      const faixa = document.querySelector('.abas-in'), todos = faixa.querySelector('li:first-child a').getBoundingClientRect();
-      return { rola: faixa.scrollWidth > faixa.clientWidth + 1, scrollLeft: faixa.scrollLeft, esq: faixa.hasAttribute('data-esq'), todosEsq: todos.left, todosDir: todos.right, ativa: faixa.querySelector('a[aria-current="page"]').textContent.trim() };
+      const faixa = document.querySelector('.abas-in');
+      const pend = faixa.querySelector('.abas-fim a[href="/pendencias"]').getBoundingClientRect();
+      const ondas = faixa.querySelector('.abas-fim a[href="/ondas"]').getBoundingClientRect();
+      return { rola: faixa.scrollWidth > faixa.clientWidth + 1, pendEsq: pend.left, pendDir: pend.right, ondasEsq: ondas.left, ondasDir: ondas.right, larg: document.documentElement.clientWidth, ativa: faixa.querySelector('a[aria-current="page"]').textContent.trim() };
     });
     if (!f.rola || !f.ativa.startsWith('Pendências')) falha(`cenário errado para a faixa em /pendencias: ${JSON.stringify(f)}`);
-    if (f.scrollLeft !== 0 || f.esq) falha(`a faixa de abas rolou sozinha em /pendencias: ${JSON.stringify(f)}`);
-    if (f.todosEsq < 0 || f.todosDir > 390) falha(`aba Todos fora da vista em /pendencias: ${JSON.stringify(f)}`);
+    if (f.pendEsq < -1 || f.pendDir > f.larg + 1) falha(`aba Pendências ativa fora da vista em /pendencias: ${JSON.stringify(f)}`);
+    if (f.ondasDir > f.pendEsq + 1) falha(`aba Ondas sobrepondo Pendências em /pendencias: ${JSON.stringify(f)}`);
     if (capturas) await pagina.screenshot({ path: join(capturas, 'celular-pendencias-390.png'), fullPage: true });
     await pagina.close();
   }
 
   await pendenciasNaUSAberta(ctx, '390');
 
-  // Máquinas, tokens e histórico: os alvos de toque e o cabeçalho.
-  for (const caminho of ['/maquinas', '/tokens', '/historico']) {
+  // Máquinas, tokens, ondas e histórico de pendências: os alvos de toque e o cabeçalho.
+  for (const caminho of ['/maquinas', '/tokens', '/ondas', '/pendencias?aba=historico']) {
     const { pagina, falha } = await abrir(ctx, caminho, '390');
     await comum(pagina, falha);
-    if (capturas) await pagina.screenshot({ path: join(capturas, `celular${caminho.replace('/', '-')}-390.png`), fullPage: true });
+    if (capturas) await pagina.screenshot({ path: join(capturas, `celular${caminho.replace(/[/?=]/g, '-')}-390.png`), fullPage: true });
     await pagina.close();
   }
 

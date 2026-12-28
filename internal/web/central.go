@@ -202,7 +202,11 @@ func (s *Servidor) onda(w http.ResponseWriter, r *http.Request) {
 		s.falha(w, r, err, "/")
 		return
 	}
-	cab, snap, _ := s.comAbasSnap(r, base{Titulo: "Onda " + strconv.FormatInt(id, 10), Usuario: usuarioDe(r), Recarregar: !alvo.Encerrada, Larga: true}, "")
+	ativaOnda := ""
+	if r.URL.Query().Get("origem") == "ondas" {
+		ativaOnda = abaTabOndas
+	}
+	cab, snap, _ := s.comAbasSnap(r, base{Titulo: "Onda " + strconv.FormatInt(id, 10), Usuario: usuarioDe(r), Recarregar: !alvo.Encerrada, Larga: true}, ativaOnda)
 	acompanhamentoUS := acompanhamento(*o, hist, tonsDe(snap), s.agora())
 	alvo.Feitas = acompanhamentoUS.Feitas
 	totalUS := len(acompanhamentoUS.US)

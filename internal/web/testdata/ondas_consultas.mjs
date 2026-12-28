@@ -90,7 +90,7 @@ for (const width of [1440, 390]) {
     });
     await atrasar(
       'lista',
-      () => p.locator('a[href="/ondas"]').click(),
+      () => p.locator('nav.abas a[href="/ondas"]').click(),
       'Listando histórico de ondas',
       async () => {
         await lista.waitFor();

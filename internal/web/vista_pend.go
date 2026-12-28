@@ -97,8 +97,12 @@ func infosOndasDe(snap central.Snapshot) map[int64]infoOnda {
 }
 
 func infosOndasDePendenciasWeb(pw central.PendenciasWeb) map[int64]infoOnda {
-	m := make(map[int64]infoOnda, len(pw.Ondas))
-	for _, o := range pw.Ondas {
+	return infosOndasDeSlice(pw.Ondas)
+}
+
+func infosOndasDeSlice(ondas []central.OndaPendencia) map[int64]infoOnda {
+	m := make(map[int64]infoOnda, len(ondas))
+	for _, o := range ondas {
 		m[o.ID] = infoOndaDePend(o)
 	}
 	return m
@@ -137,7 +141,8 @@ type PendItem struct {
 	Anchor, ID, Href, CorpoHref string
 	Tipo, Icone, Titulo, Idade  string
 	Estado                      string
-	Respondida, SemDetalhe      bool
+	Respondida, Resolvida       bool
+	SemDetalhe                  bool
 	SemCoordenador              bool
 	// Contexto traz projeto, onda, dono e máquina; preenchido na aba Pendências.
 	Contexto *PendContexto
@@ -186,33 +191,56 @@ func pendItemDe(p central.Pendencia, agora time.Time) PendItem {
 		Anchor: "pend-" + u.Projeto + "-" + strconv.Itoa(u.Ref) + "-" + strconv.Itoa(p.Numero),
 		ID:     p.ID, Href: href, CorpoHref: href + "/corpo",
 		Tipo: rotuloTipo(p.Tipo), Icone: iconesTipo[p.Tipo], Titulo: p.Texto, Idade: central.Idade(p.AbertaEm, agora),
-		Versao: p.RespostaVersao, Estado: p.Estado, Respondida: p.Estado == central.EstadoRespondida,
+		Versao: p.RespostaVersao, Estado: p.Estado,
+		Respondida: p.Estado == central.EstadoRespondida,
+		Resolvida:  p.Estado == central.EstadoResolvida,
 		SemDetalhe: !p.TemDetalhe && p.Tipo != "validacao", SemCoordenador: p.SemCoordenador,
 	}
 }
 
-// FiltroPend são os filtros da aba Pendências, como vieram da URL ou, depois de opcoesCascata, já
-// normalizados. Usuario (o dono da onda) só vale para o Gerente. Eu é quem pede (o id) e não é
+// FiltroPend são os filtros da aba Pendências, como vieram da URL ou já normalizados.
+// Aba é "atuais" (padrão, omitido na URL) ou "historico". Pagina <= 1 é omitida na URL.
+// Usuario (o dono da onda) só vale para o Gerente na aba Atuais. Eu é quem pede (o id) e não é
 // filtro nem vai à URL: decide se o selo de dono aparece.
 type FiltroPend struct {
+	Aba                           string
+	Pagina                        int
 	Usuario, Projeto, Coord, Onda string
 	Eu                            string
 }
 
-// Query é a query canônica do filtro (só o que não está em "todos", sempre na mesma ordem).
+// EhHistorico diz se o filtro aponta para a aba Histórico.
+func (f FiltroPend) EhHistorico() bool {
+	return f.Aba == central.AbaPendenciasHistorico
+}
+
+// Query é a query canônica do filtro (só o que não está no padrão, sempre na mesma ordem).
 func (f FiltroPend) Query() string {
 	v := url.Values{}
-	if f.Usuario != "" {
-		v.Set("usuario", f.Usuario)
+	if f.EhHistorico() {
+		v.Set("aba", central.AbaPendenciasHistorico)
+		if f.Projeto != "" {
+			v.Set("projeto", f.Projeto)
+		}
+		if f.Onda != "" {
+			v.Set("onda", f.Onda)
+		}
+	} else {
+		if f.Usuario != "" {
+			v.Set("usuario", f.Usuario)
+		}
+		if f.Projeto != "" {
+			v.Set("projeto", f.Projeto)
+		}
+		if f.Coord != "" {
+			v.Set("coord", f.Coord)
+		}
+		if f.Onda != "" {
+			v.Set("onda", f.Onda)
+		}
 	}
-	if f.Projeto != "" {
-		v.Set("projeto", f.Projeto)
-	}
-	if f.Coord != "" {
-		v.Set("coord", f.Coord)
-	}
-	if f.Onda != "" {
-		v.Set("onda", f.Onda)
+	if f.Pagina > 1 {
+		v.Set("pagina", strconv.Itoa(f.Pagina))
 	}
 	return v.Encode()
 }
@@ -223,6 +251,12 @@ func (f FiltroPend) URL() string {
 		return "/pendencias?" + q
 	}
 	return "/pendencias"
+}
+
+// URLPagina devolve a URL canônica para outra página preservando aba e filtros.
+func (f FiltroPend) URLPagina(n int) string {
+	f.Pagina = n
+	return f.URL()
 }
 
 // OpcaoFiltro é uma <option> de um dos selects da cascata.
@@ -296,8 +330,12 @@ func cortar(s string, n int) string {
 }
 
 func ondasAbertasDePendenciasWeb(pw central.PendenciasWeb) []ondaAberta {
+	return ondasAbertasDeSlice(pw.Ondas)
+}
+
+func ondasAbertasDeSlice(ondas []central.OndaPendencia) []ondaAberta {
 	var out []ondaAberta
-	for _, o := range pw.Ondas {
+	for _, o := range ondas {
 		if o.Encerrada {
 			continue
 		}
@@ -312,8 +350,12 @@ func ondasAbertasDePendenciasWeb(pw central.PendenciasWeb) []ondaAberta {
 }
 
 func donosDePendenciasWeb(pw central.PendenciasWeb) []central.Usuario {
+	return donosDeSlice(pw.Ondas)
+}
+
+func donosDeSlice(ondas []central.OndaPendencia) []central.Usuario {
 	vistos := map[string]central.Usuario{}
-	for _, o := range pw.Ondas {
+	for _, o := range ondas {
 		if !o.Encerrada && o.Dono != nil {
 			vistos[o.Dono.ID] = *o.Dono
 		}
@@ -364,7 +406,10 @@ func abasDePendenciasWeb(pw central.PendenciasWeb, ativa string) []Aba {
 			pend++
 		}
 	}
-	return append(abas, Aba{Rotulo: "Pendências", Href: "/pendencias", ID: "aba-n-pendencias", N: pend, Aviso: pend > 0, Atual: ativa == abaTabPendencias, Fim: true})
+	return append(abas,
+		Aba{Rotulo: "Ondas", Href: "/ondas", SemN: true, Atual: ativa == abaTabOndas, Fim: true},
+		Aba{Rotulo: "Pendências", Href: "/pendencias", ID: "aba-n-pendencias", N: pend, Aviso: pend > 0, Atual: ativa == abaTabPendencias, Fim: true},
+	)
 }
 
 // opcoesCascata calcula as opções dos filtros usuário → projeto → coordenador → onda a partir do
@@ -383,7 +428,7 @@ func opcoesCascataDe(ondas []ondaAberta, donos []central.Usuario, f FiltroPend, 
 		// Quem não tem o filtro perde só ele; os outros continuam valendo sobre as próprias ondas.
 		f.Usuario, c.Normalizado = "", true
 	case !temDono(donos, f.Usuario):
-		f, c.Normalizado = FiltroPend{Eu: f.Eu}, true
+		f, c.Normalizado = FiltroPend{Aba: f.Aba, Pagina: f.Pagina, Eu: f.Eu}, true
 	}
 	if gerente {
 		for _, u := range donos {
@@ -462,47 +507,119 @@ func chavesOrdenadas(m map[string]bool) []string {
 	return out
 }
 
-// Pendencias é a aba Pendências inteira, pronta para o modelo.
+// Pendencias é a tela /pendencias inteira (abas Atuais e Histórico), pronta para o modelo.
 type Pendencias struct {
 	Abas []Aba
 	Cascata
-	Esperam, Respondidas []PendItem
-	// Hash identifica o filtro, as opções dos selects e as abas; Composicao, os itens de cada grupo.
-	// O /vivo compara os dois com o que a página diz ter (hx-vals estático e o campo #comp) e, se
-	// mudou, avisa em vez de mexer na lista.
+	// Aba é "atuais" ou "historico".
+	Aba string
+	// ProjetosHist são as opções de <select name="projeto"> na aba Histórico.
+	ProjetosHist []OpcaoFiltro
+	// Itens são as pendências da página atual (até 20).
+	Itens []PendItem
+	// Esperam mantém o mesmo slice de Itens quando na aba Atuais (compatibilidade com testes).
+	Esperam []PendItem
+	// Total, Pagina, Paginas, Anterior e Proxima controlam a paginação SQL de 20 em 20.
+	Total, Pagina, Paginas int
+	Anterior, Proxima      string
+	// Hash identifica a aba, a página, o filtro, as opções dos selects e as abas; Composicao, os
+	// itens (anchor:estado) da página atual.
 	Hash string
 	// Fontes e FontesOob alimentam a coluna lateral ("Idade dos dados").
 	Fontes    []FonteVista
 	TopoOob   *MaqTopo
 	FontesOob bool
-	// Oob e Igual só valem na resposta do /vivo.
+	// Igual só vale na resposta do /vivo.
 	Igual bool
 }
+
+// EhHistorico diz se a tela está na aba Histórico.
+func (p Pendencias) EhHistorico() bool { return p.Aba == central.AbaPendenciasHistorico }
+
+// HrefAtuais e HrefHistorico são os links das abas internas.
+func (p Pendencias) HrefAtuais() string    { return "/pendencias" }
+func (p Pendencias) HrefHistorico() string { return "/pendencias?aba=historico" }
 
 // Legenda são os selos que a aba Pendências pode mostrar; os de MR ficam na Central.
 func (p Pendencias) Legenda() []LegendaItem {
 	return []LegendaItem{
 		{Selo{Cls: "ok", Texto: "respondida", Icone: "check"}, "continua aberta até o coordenador ler a resposta e resolver"},
+		{Selo{Cls: "resolvida", Texto: "resolvida", Icone: "check"}, "encerrada pelo coordenador; aparece na aba Histórico"},
 		{Selo{Cls: "aviso", Texto: "sem coordenador"}, "a resposta não foi entregue: o coordenador não existe mais"},
 		{Selo{Cls: "apagado", Texto: "[sem detalhe]"}, "pendência antiga, só com o título"},
 		legendaVencido,
 	}
 }
 
-// NEsp e NResp são as contagens dos dois grupos.
-func (p Pendencias) NEsp() int  { return len(p.Esperam) }
-func (p Pendencias) NResp() int { return len(p.Respondidas) }
+// NEsp é o total filtrado da aba Atuais; NHist é o total filtrado da aba Histórico.
+func (p Pendencias) NEsp() int  { return p.Total }
+func (p Pendencias) NHist() int { return p.Total }
+
+// Pager devolve os dados do paginador para o template "pend-pager".
+func (p Pendencias) Pager() pagerDados {
+	return pagerDados{Pagina: p.Pagina, Paginas: p.Paginas, Anterior: p.Anterior, Proxima: p.Proxima}
+}
 
 // URL é o endereço canônico da aba com o filtro normalizado.
 func (p Pendencias) URL() string { return p.Filtro.URL() }
 
-// vistaPendencias monta a aba Pendências do snapshot. Função pura: não abre banco nem lê relógio.
+// vistaPaginaPendencias monta a tela /pendencias a partir da leitura paginada PaginaPendenciasWeb.
+// Função pura: não abre banco nem lê relógio.
+func vistaPaginaPendencias(pag central.PaginaPendenciasWeb, agora time.Time, eu string, gerente bool, normQuery bool) Pendencias {
+	f := FiltroPend{
+		Aba:     pag.Aba,
+		Pagina:  pag.Pagina,
+		Usuario: pag.Usuario,
+		Projeto: pag.Projeto,
+		Coord:   pag.Coord,
+		Onda:    pag.Onda,
+		Eu:      eu,
+	}
+	p := Pendencias{
+		Abas:    abasDeResumo(pag.ResumoAbas, abaTabPendencias),
+		Aba:     pag.Aba,
+		Total:   pag.Total,
+		Pagina:  pag.Pagina,
+		Paginas: pag.Paginas,
+	}
+	if pag.Aba == central.AbaPendenciasHistorico {
+		p.Cascata = Cascata{Filtro: f, Normalizado: normQuery || pag.Normalizado}
+		for _, proj := range pag.ProjetosHistorico {
+			p.ProjetosHist = append(p.ProjetosHist, OpcaoFiltro{Valor: proj, Rotulo: proj, Sel: proj == pag.Projeto})
+		}
+	} else {
+		p.Cascata = opcoesCascataDe(ondasAbertasDeSlice(pag.OndasAbertas), donosDeSlice(pag.OndasAbertas), f, gerente)
+		if normQuery || pag.Normalizado {
+			p.Cascata.Normalizado = true
+		}
+	}
+	ondas := infosOndasDeSlice(pag.OndasContexto)
+	tons := tonsDeProjetos(pag.ProjetosTom)
+	for _, pe := range pag.Itens {
+		it := pendItemDe(pe, agora)
+		it.Contexto = contextoPendDe(pe, ondas, tons)
+		p.Itens = append(p.Itens, it)
+	}
+	soDonosDeOutros(eu, p.Itens)
+	if !p.EhHistorico() {
+		p.Esperam = p.Itens
+	}
+	if p.Pagina > 1 {
+		p.Anterior = p.Filtro.URLPagina(p.Pagina - 1)
+	}
+	if p.Pagina < p.Paginas {
+		p.Proxima = p.Filtro.URLPagina(p.Pagina + 1)
+	}
+	p.Fontes = fontesDeMapa(pag.Fontes, agora)
+	p.Hash = hashPendencias(p)
+	return p
+}
+
+// vistaPendencias monta a aba Pendências (Atuais) do snapshot. Função pura mantida para testes.
 func vistaPendencias(snap central.Snapshot, agora time.Time, f FiltroPend, gerente bool) Pendencias {
 	return vistaPendenciasComOndas(snap, agora, f, gerente, nil)
 }
 
-// vistaPendenciasComOndas é como vistaPendencias, aceitando um mapa pré-populado de ondas (ex.:
-// incluindo ondas encerradas buscadas pontualmente via VerOnda para pendências ainda abertas).
 func vistaPendenciasComOndas(snap central.Snapshot, agora time.Time, f FiltroPend, gerente bool, ondas map[int64]infoOnda) Pendencias {
 	abertas := ondasAbertasDe(snap)
 	if ondas == nil {
@@ -522,23 +639,6 @@ func vistaPendenciasComOndas(snap central.Snapshot, agora time.Time, f FiltroPen
 	)
 }
 
-// vistaPendenciasDe monta a aba Pendências a partir da leitura dedicada PendenciasWeb.
-// Função pura: não abre banco nem lê relógio.
-func vistaPendenciasDe(pw central.PendenciasWeb, agora time.Time, f FiltroPend, gerente bool) Pendencias {
-	return montarVistaPendencias(
-		ondasAbertasDePendenciasWeb(pw),
-		donosDePendenciasWeb(pw),
-		abasDePendenciasWeb(pw, abaTabPendencias),
-		pw.PendenciasAbertas,
-		infosOndasDePendenciasWeb(pw),
-		tonsDeProjetos(pw.Projetos),
-		fontesDeMapa(pw.Fontes, agora),
-		agora,
-		f,
-		gerente,
-	)
-}
-
 func montarVistaPendencias(
 	abertas []ondaAberta,
 	donos []central.Usuario,
@@ -551,16 +651,27 @@ func montarVistaPendencias(
 	f FiltroPend,
 	gerente bool,
 ) Pendencias {
-	p := Pendencias{Cascata: opcoesCascataDe(abertas, donos, f, gerente)}
-	p.Abas = abas
+	if f.Aba == "" {
+		f.Aba = central.AbaPendenciasAtuais
+	}
+	if f.Pagina < 1 {
+		f.Pagina = 1
+	}
+	p := Pendencias{
+		Cascata: opcoesCascataDe(abertas, donos, f, gerente),
+		Abas:    abas,
+		Aba:     f.Aba,
+		Pagina:  f.Pagina,
+		Paginas: 1,
+	}
 	f = p.Filtro
-	var resp []central.Pendencia
 	doUsuario := map[int64]bool{}
 	for _, o := range ondasDoDono(abertas, f.Usuario) {
 		doUsuario[o.id] = true
 	}
+	var filtradas []central.Pendencia
 	for _, pe := range pends {
-		if pe.Estado != central.EstadoAberta && pe.Estado != central.EstadoRespondida {
+		if pe.Estado != central.EstadoAberta {
 			continue
 		}
 		if f.Usuario != "" && !doUsuario[pe.OndaID] {
@@ -569,93 +680,140 @@ func montarVistaPendencias(
 		if f.Projeto != "" && pe.RefUS().Projeto != f.Projeto || f.Coord != "" && pe.Coordenador != f.Coord || f.Onda != "" && strconv.FormatInt(pe.OndaID, 10) != f.Onda {
 			continue
 		}
-		if pe.Estado == central.EstadoRespondida {
-			resp = append(resp, pe)
-			continue
+		filtradas = append(filtradas, pe)
+	}
+	sort.SliceStable(filtradas, func(i, j int) bool {
+		if filtradas[i].AbertaEm != filtradas[j].AbertaEm {
+			return filtradas[i].AbertaEm > filtradas[j].AbertaEm
 		}
+		return filtradas[i].ID > filtradas[j].ID
+	})
+	p.Total = len(filtradas)
+	p.Paginas = max((p.Total+itensPorPagina-1)/itensPorPagina, 1)
+	if p.Pagina > p.Paginas {
+		p.Pagina = p.Paginas
+		p.Filtro.Pagina = p.Pagina
+		p.Normalizado = true
+	}
+	ini := (p.Pagina - 1) * itensPorPagina
+	fim := min(ini+itensPorPagina, p.Total)
+	for _, pe := range filtradas[ini:fim] {
 		it := pendItemDe(pe, agora)
 		it.Contexto = contextoPendDe(pe, ondas, tons)
-		p.Esperam = append(p.Esperam, it)
+		p.Itens = append(p.Itens, it)
 	}
-	// A respondida mais recente em cima: é onde a resposta nova entra (afterbegin) sem a lista
-	// mudar de ordem embaixo da mão de quem lê.
-	sort.SliceStable(resp, func(i, j int) bool { return derefStr(resp[i].RespondidaEm) > derefStr(resp[j].RespondidaEm) })
-	for _, pe := range resp {
-		it := pendItemDe(pe, agora)
-		it.Contexto = contextoPendDe(pe, ondas, tons)
-		p.Respondidas = append(p.Respondidas, it)
+	soDonosDeOutros(f.Eu, p.Itens)
+	p.Esperam = p.Itens
+	if p.Pagina > 1 {
+		p.Anterior = p.Filtro.URLPagina(p.Pagina - 1)
 	}
-	soDonosDeOutros(f.Eu, p.Esperam, p.Respondidas)
+	if p.Pagina < p.Paginas {
+		p.Proxima = p.Filtro.URLPagina(p.Pagina + 1)
+	}
 	p.Fontes = fontes
 	p.Hash = hashPendencias(p)
 	return p
 }
 
-// hashPendencias é o começo do SHA-256 do filtro, das opções e das abas: o que a resposta de um
-// POST nunca muda na página. Os itens e o grupo de cada um vão na Composicao.
+// hashPendencias é o começo do SHA-256 da aba, página, filtro, opções e abas: o que a resposta de
+// um POST nunca muda na página. Os itens e o estado de cada um vão na Composicao.
 func hashPendencias(p Pendencias) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "f%s\n", p.Filtro.Query())
-	for _, grupo := range [][]OpcaoFiltro{p.Usuarios, p.Projetos, p.Coords, p.Ondas} {
-		for _, o := range grupo {
+	fmt.Fprintf(h, "aba:%s;pag:%d;f:%s\n", p.Aba, p.Pagina, p.Filtro.Query())
+	if p.EhHistorico() {
+		for _, o := range p.ProjetosHist {
 			fmt.Fprintf(h, "%s,", o.Valor)
 		}
 		h.Write([]byte{'\n'})
+	} else {
+		for _, grupo := range [][]OpcaoFiltro{p.Usuarios, p.Projetos, p.Coords, p.Ondas} {
+			for _, o := range grupo {
+				fmt.Fprintf(h, "%s,", o.Valor)
+			}
+			h.Write([]byte{'\n'})
+		}
 	}
 	for _, a := range p.Abas {
-		fmt.Fprintf(h, "a%s\n", a.ID)
+		if a.ID != "" {
+			fmt.Fprintf(h, "a%s\n", a.ID)
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil))[:12]
 }
 
-// Composicao é a lista de itens de cada grupo, sem depender da ordem: "e:a,b;r:c". É o que a página
-// diz ter renderizado (campo #comp). O POST a atualiza com a mudança que ele mesmo aplicou ao DOM
-// (o item que passou de grupo) e nada além: a pendência que chegou depois da carga continua
-// diferente do que a página tem, e o /vivo avisa.
+// SecaoAtuais representa o contêiner único da aba Atuais (#pend-atuais-sec), renderizado na
+// carga inicial e devolvido inteiro via hx-swap-oob="outerHTML" nos POSTs de Atuais (redesenho A1).
+type SecaoAtuais struct {
+	Pagina int
+	NEsp   int
+	Itens  []PendItem
+	Pager  pagerDados
+	Oob    bool
+}
+
+// SecaoAtuais devolve os dados do contêiner único da aba Atuais.
+func (p Pendencias) SecaoAtuais() SecaoAtuais {
+	return SecaoAtuais{
+		Pagina: p.Pagina,
+		NEsp:   p.NEsp(),
+		Itens:  p.Itens,
+		Pager:  p.Pager(),
+	}
+}
+
+// Composicao identifica a aba, a página e os itens (anchor:estado:versao) atualmente renderizados no DOM.
+// No /vivo, o navegador recalcula este mesmo formato a partir do DOM real e o envia no parâmetro comp.
 func (p Pendencias) Composicao() string {
-	var e, r []string
-	for _, it := range p.Esperam {
-		e = append(e, it.Anchor)
+	itens := make([]string, 0, len(p.Itens))
+	for _, it := range p.Itens {
+		itens = append(itens, it.Anchor+":"+it.Estado+":"+strconv.Itoa(it.Versao))
 	}
-	for _, it := range p.Respondidas {
-		r = append(r, it.Anchor)
-	}
-	return montarComp(e, r)
+	return montarComp(p.Aba, p.Pagina, itens)
 }
 
-func montarComp(e, r []string) string {
-	sort.Strings(e)
-	sort.Strings(r)
-	return "e:" + strings.Join(e, ",") + ";r:" + strings.Join(r, ",")
+func montarComp(aba string, pagina int, itens []string) string {
+	if aba != central.AbaPendenciasHistorico {
+		aba = central.AbaPendenciasAtuais
+	}
+	if pagina < 1 {
+		pagina = 1
+	}
+	return "a:" + aba + ";p:" + strconv.Itoa(pagina) + ";i:" + strings.Join(itens, ",")
 }
 
-var compValida = regexp.MustCompile(`^e:[a-z0-9_,-]*;r:[a-z0-9_,-]*$`)
+var compValida = regexp.MustCompile(`^a:(atuais|historico);p:[1-9][0-9]*;i:[a-z0-9_:, -]*$`)
 
 // lerComp lê a composição que a página mandou (campo #comp). Inválida ou grande demais: ok falso.
-func lerComp(s string) (e, r []string, ok bool) {
+func lerComp(s string) (aba string, pagina int, itens []string, ok bool) {
 	if len(s) > 8192 || !compValida.MatchString(s) {
-		return nil, nil, false
+		return "", 0, nil, false
 	}
-	pe, pr, _ := strings.Cut(s, ";r:")
-	for _, x := range strings.Split(strings.TrimPrefix(pe, "e:"), ",") {
+	pa, resto, ok1 := strings.Cut(s, ";p:")
+	pp, pi, ok2 := strings.Cut(resto, ";i:")
+	if !ok1 || !ok2 {
+		return "", 0, nil, false
+	}
+	aba = strings.TrimPrefix(pa, "a:")
+	pag, err := strconv.Atoi(pp)
+	if err != nil || pag < 1 {
+		return "", 0, nil, false
+	}
+	for _, x := range strings.Split(pi, ",") {
 		if x != "" {
-			e = append(e, x)
+			itens = append(itens, x)
 		}
 	}
-	for _, x := range strings.Split(pr, ",") {
-		if x != "" {
-			r = append(r, x)
-		}
-	}
-	return e, r, true
+	return aba, pag, itens, true
 }
 
-// Vals é o hx-vals estático do #vivo da aba Pendências: o hash da lista e as abas que a página
-// tem. "g" diz que a página tem os contadores dos grupos.
+// Vals é o hx-vals estático do #vivo da aba Pendências: o hash da lista e os IDs das abas com
+// contador que a página tem (exclui abas sem contador, como Ondas).
 func (p Pendencias) Vals() string {
 	var abas []string
 	for _, a := range p.Abas {
-		abas = append(abas, a.ID)
+		if a.ID != "" {
+			abas = append(abas, a.ID)
+		}
 	}
 	b, _ := json.Marshal(map[string]string{"v": p.Hash, "a": strings.Join(abas, ","), "g": "1"})
 	return string(b)

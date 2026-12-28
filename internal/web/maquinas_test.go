@@ -90,7 +90,7 @@ func TestListaDeMaquinasNoCabecalho(t *testing.T) {
 	naMaquina(c, "ana", "laptop", "proja", 1, true)
 	naMaquina(c, "ana", "servidor", "projb", 2, false)
 	naMaquina(c, "bia", "mesa-da-bia", "projc", 3, true)
-	for _, caminho := range []string{"/", "/pendencias", "/historico", "/tokens"} {
+	for _, caminho := range []string{"/", "/pendencias", "/pendencias?aba=historico", "/tokens"} {
 		_, html := c.get(caminho)
 		cab, _, _ := strings.Cut(html, "</header>")
 		contem(t, cab, "cab-maquinas", "1/2", "laptop", "servidor", "offline", `href="/maquinas"`)

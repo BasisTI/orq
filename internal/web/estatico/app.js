@@ -82,16 +82,33 @@
     }
     var atual = faixa.querySelector('a[aria-current="page"]');
     var fim = faixa.querySelector('.abas-fim');
-    var presa = fim && getComputedStyle(fim).position === 'sticky' ? fim.getBoundingClientRect().width : 0;
-    // A aba Pendências presa já está inteira à vista: com ela ativa a faixa fica onde está, com Todos à esquerda.
-    if (atual && faixa.scrollWidth > faixa.clientWidth + 1 && !(presa && fim.contains(atual))) {
-      var f = faixa.getBoundingClientRect(), a = atual.getBoundingClientRect();
-      faixa.scrollLeft += a.left - f.left - Math.max(0, (f.width - presa - a.width) / 2);
+    var manual = false;
+    var ultimoAlvo = null;
+    function centrar() {
+      var presa = fim && getComputedStyle(fim).position === 'sticky' ? fim.getBoundingClientRect().width : 0;
+      // A aba Pendências (ou Ondas) presa já está inteira à vista: com ela ativa a faixa fica onde está, com Todos à esquerda.
+      if (atual && faixa.scrollWidth > faixa.clientWidth + 1 && !(presa && fim.contains(atual))) {
+        var f = faixa.getBoundingClientRect(), a = atual.getBoundingClientRect();
+        faixa.scrollLeft += a.left - f.left - Math.max(0, (f.width - presa - a.width) / 2);
+        ultimoAlvo = faixa.scrollLeft;
+      }
     }
-    faixa.addEventListener('scroll', marcar, { passive: true });
+    centrar();
+    ['pointerdown', 'touchstart', 'wheel', 'keydown'].forEach(function (ev) {
+      faixa.addEventListener(ev, function () { manual = true; }, { passive: true });
+    });
+    faixa.addEventListener('scroll', function () {
+      if (ultimoAlvo !== null && Math.abs(faixa.scrollLeft - ultimoAlvo) > 2) manual = true;
+      marcar();
+    }, { passive: true });
     window.addEventListener('resize', marcar);
     soltarAbas = () => window.removeEventListener('resize', marcar);
-    if (document.fonts && document.fonts.ready) document.fonts.ready.then(marcar);
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(function () {
+        if (!manual) centrar();
+        marcar();
+      });
+    }
     marcar();
   }
   // Abas da spec: uma linha que rola. Marca as bordas com conteúdo escondido e põe a aba atual na vista.
@@ -116,16 +133,157 @@
       marcar();
     });
   }
-  // Formulários de resposta com envio ainda não terminado (em voo ou na fila do htmx). O controle
-  // é por formulário, e não por evento: um envio que o htmx abandona (formulário já fora da página
-  // quando a vez dele chega) nunca dispara htmx:afterRequest, e por isso quem saiu do <body> não
-  // conta. Quando esvazia, roda o que esperou.
+  // Formulários de resposta com envio ainda não terminado. Fora de #pend-atuais-sec (Histórico,
+  // Central/US e mensagens), o controle segue por formulário conectado ao htmx. Em Atuais
+  // (#pend-atuais-sec, R5), cada submit captura um snapshot imutável dos campos e entra numa fila
+  // serial despachada por um emissor estável fora da seção OOB, garantindo que a troca da seção
+  // nunca descarte envios enfileirados nem trave a navegação.
   function envios() {
-    var abertos = new Set(), esperas = [], fixos = new WeakMap();
+    var abertos = new Set(), esperas = [], fixos = new WeakMap(), ouvintesEnvio = [];
+    var filaAtuais = [], emVooAtuais = null, hostAtuais = null;
     var AVISO = 'Aguardando o envio das respostas…';
+    var FALHA = 'Não foi possível confirmar o envio. Confira se a resposta já aparece como respondida antes de enviar de novo. O texto continua aqui.';
+    var FALHA_MSG = 'Não foi possível confirmar o envio. Confira se a mensagem já aparece na lista antes de enviar de novo. O texto continua aqui.';
+    var PREFIXO_TENTATIVA = 'orq:tentativa:';
+
+    function chaveTentativa(href) { return PREFIXO_TENTATIVA + href; }
+    function salvarTentativa(href, campos, motivo) {
+      try { sessionStorage.setItem(chaveTentativa(href), JSON.stringify({ campos: campos, motivo: motivo })); } catch (_) {}
+    }
+    function limparTentativa(href) {
+      if (!href) return;
+      try { sessionStorage.removeItem(chaveTentativa(href)); } catch (_) {}
+    }
+    function limparAlertaFila(href) {
+      if (!href) return;
+      var cont = document.getElementById('pend-aviso');
+      if (!cont) return;
+      cont.querySelectorAll('[data-erro-fila]').forEach(function (el) {
+        if (el.getAttribute('data-erro-fila') === href) el.remove();
+      });
+    }
+    function derivarChave(href) {
+      var m = /^\/p\/[^/]+\/(\d+)\/(\d+)$/.exec(href || '');
+      return m ? 'TG-' + m[1] + '#P' + m[2] : (href || 'pendência');
+    }
+    function textoDeRespostaHTML(html) {
+      try {
+        var doc = new DOMParser().parseFromString(html || '', 'text/html');
+        return (doc.body && doc.body.textContent ? doc.body.textContent : '').trim();
+      } catch (_) { return ''; }
+    }
+    function mostrarAlertaFila(item, motivo) {
+      var cont = document.getElementById('pend-aviso');
+      if (!cont) return;
+      limparAlertaFila(item.pendHref);
+      var box = document.createElement('p');
+      box.className = 'aviso erro';
+      box.setAttribute('data-erro-fila', item.pendHref);
+      box.appendChild(document.createTextNode(item.pendChave + ': ' + (motivo || 'não foi possível gravar a resposta') + ' '));
+      var a = document.createElement('a');
+      a.href = item.pendHref;
+      a.setAttribute('data-nativa', '');
+      a.textContent = 'Abrir pendência para revisar';
+      box.appendChild(a);
+      cont.appendChild(box);
+    }
+    function restaurarTentativa(raiz) {
+      var escopo = raiz || document;
+      // Limpa tentativa de pendências que o servidor já renderizou como respondidas ou resolvidas.
+      escopo.querySelectorAll('.resp-linha').forEach(function (rl) {
+        var det = rl.closest && rl.closest('details.pend');
+        var href = '';
+        if (det && det.getAttribute('hx-get')) {
+          href = det.getAttribute('hx-get').replace(/\/corpo(\?.*)?$/, '');
+        } else {
+          var lk = escopo.querySelector('a.link-direto[href^="/p/"]');
+          if (lk) href = lk.getAttribute('href') || '';
+        }
+        if (href) limparTentativa(href);
+      });
+      // Menor 1 R7: página individual já Resolvida (sem .resp-linha nem formulário) limpa tentativa da sessão.
+      if (escopo.querySelector && escopo.querySelector('[data-pend-estado="resolvida"]') && /^\/p\/[^/]+\/\d+\/\d+$/.test(location.pathname)) {
+        limparTentativa(location.pathname);
+      }
+      escopo.querySelectorAll('form.resposta').forEach(function (f) {
+        var acao = f.getAttribute('action') || f.getAttribute('hx-post') || '';
+        var href = acao.replace(/\/responder$/, '');
+        if (!href) return;
+        var bruto = null;
+        try { bruto = sessionStorage.getItem(chaveTentativa(href)); } catch (_) { return; }
+        if (!bruto) return;
+        var dados = null;
+        try { dados = JSON.parse(bruto); } catch (_) { limparTentativa(href); return; }
+        if (!dados || !dados.campos) { limparTentativa(href); return; }
+        var aplicou = false;
+        var ehLote = !!f.querySelector('input[name="lote"]');
+        if (ehLote) {
+          var algumPendente = false;
+          f.querySelectorAll('fieldset[data-item]').forEach(function (fs) {
+            var cod = fs.getAttribute('data-item');
+            if (!cod) return;
+            var ver = fs.querySelector('input[name="ver_' + cod + '"]');
+            // Nunca sobrescreve item já respondido no servidor (ver > 0 ou radio defaultChecked).
+            if (ver && ver.value && ver.value !== '0') return;
+            if ([...fs.querySelectorAll('input[type="radio"]')].some(function (r) { return r.defaultChecked; })) return;
+            algumPendente = true;
+            var valOp = dados.campos['item_' + cod];
+            if (valOp) {
+              var r = fs.querySelector('input[type="radio"][name="item_' + cod + '"][value="' + valOp + '"]');
+              if (r && !r.checked) { r.checked = true; aplicou = true; }
+            }
+            var valTxt = dados.campos['texto_' + cod];
+            if (valTxt) {
+              var inp = fs.querySelector('input[name="texto_' + cod + '"]');
+              if (inp && inp.defaultValue.trim() === '' && !inp.value) { inp.value = valTxt; aplicou = true; }
+            }
+          });
+          if (!algumPendente) limparTentativa(href);
+        } else {
+          var jaTemOpcao = [...f.querySelectorAll('input[type="radio"][name="opcao"]')].some(function (r) { return r.defaultChecked; });
+          var ta = f.querySelector('textarea[name="texto"]');
+          var jaTemTexto = !!(ta && ta.defaultValue.trim() !== '');
+          // Nunca sobrescreve resposta já renderizada pelo servidor (ex.: Trocar a resposta após 303).
+          if (jaTemOpcao || jaTemTexto) {
+            limparTentativa(href);
+            return;
+          }
+          if (dados.campos.opcao) {
+            var ro = f.querySelector('input[type="radio"][name="opcao"][value="' + dados.campos.opcao + '"]');
+            if (ro && !ro.checked) { ro.checked = true; aplicou = true; }
+          }
+          if (dados.campos.texto && ta && ta.value === '') {
+            ta.value = dados.campos.texto;
+            aplicou = true;
+          }
+        }
+        if (aplicou && !f.querySelector('[data-aviso-tentativa]')) {
+          var av = document.createElement('p');
+          av.className = 'aviso';
+          av.setAttribute('role', 'status');
+          av.setAttribute('data-aviso-tentativa', '');
+          av.textContent = 'Estes dados vêm da sua tentativa não gravada (' + (dados.motivo || 'conflito') + '); revise e envie novamente.';
+          f.insertBefore(av, f.firstChild);
+        }
+      });
+    }
+    function garantirHost() {
+      if (hostAtuais && hostAtuais.isConnected) return hostAtuais;
+      hostAtuais = document.getElementById('pend-fila-host');
+      if (!hostAtuais) {
+        hostAtuais = document.createElement('form');
+        hostAtuais.id = 'pend-fila-host';
+        hostAtuais.hidden = true;
+        var errSlot = document.createElement('div');
+        errSlot.className = 'erro';
+        hostAtuais.appendChild(errSlot);
+        document.body.appendChild(hostAtuais);
+      }
+      return hostAtuais;
+    }
     function pendentes() {
       abertos.forEach(function (f) { if (!f.isConnected) abertos.delete(f); });
-      return abertos.size;
+      return abertos.size + (emVooAtuais ? 1 : 0) + filaAtuais.length;
     }
     function indicar(on) {
       var av = document.getElementById('espera'), pr = document.getElementById('principal');
@@ -145,22 +303,34 @@
       indicar(true);
     }
     function deResposta(el) { return el && el.closest && el.closest('form.resposta[hx-post], form.msg-form[hx-post]'); }
-    // O que a pessoa escolheu ao clicar em Enviar é o que vai ao servidor, mesmo que o pedido saia
-    // da fila depois: guardamos a opção e o texto no envio e travamos os campos até a resposta.
-    function fixar(f) {
-      var o = f.querySelector('input[name="opcao"]:checked'), t = f.querySelector('textarea[name="texto"]');
-      fixos.set(f, { opcao: o ? o.value : null, texto: t ? t.value : '' });
-      if (t) t.readOnly = true;
-      f.querySelectorAll('input[name="opcao"]').forEach(function (r) { r.disabled = true; });
+    function emAtuais(f) { return !!(f && f.matches && f.matches('form.resposta[hx-post]') && f.closest && f.closest('#pend-atuais-sec')); }
+    // O que a pessoa escolheu ao clicar em Enviar é o que vai ao servidor.
+    // Fora de Atuais, lotes são coletados pelo htmx na hora da fila: capturamos o snapshot completo
+    // de FormData no submit (sem desabilitar os campos) e o aplicamos no configRequest (Sério 1 R7).
+    function fixar(f, ehAtuais) {
+      var ehLote = !!f.querySelector('input[name="lote"]');
+      if (!ehLote) {
+        var o = f.querySelector('input[name="opcao"]:checked'), t = f.querySelector('textarea[name="texto"]');
+        fixos.set(f, { lote: false, opcao: o ? o.value : null, texto: t ? t.value : '' });
+        if (t) t.readOnly = true;
+        f.querySelectorAll('input[name="opcao"]').forEach(function (r) { r.disabled = true; });
+      } else if (ehAtuais) {
+        f.querySelectorAll('input[type="text"]').forEach(function (inp) { inp.readOnly = true; });
+        f.querySelectorAll('input[type="radio"]').forEach(function (r) { r.disabled = true; });
+      } else {
+        fixos.set(f, { lote: true, campos: capturarCampos(f) });
+      }
       var b = f.querySelector('button[type="submit"]');
       if (b) b.disabled = true;
       f.setAttribute('aria-busy', 'true');
     }
     function soltar(f) {
+      if (!f) return;
       fixos.delete(f);
       var t = f.querySelector('textarea[name="texto"]');
       if (t) t.readOnly = false;
-      f.querySelectorAll('input[name="opcao"]').forEach(function (r) { r.disabled = false; });
+      f.querySelectorAll('input[type="text"]').forEach(function (inp) { inp.readOnly = false; });
+      f.querySelectorAll('input[type="radio"]').forEach(function (r) { r.disabled = false; });
       var b = f.querySelector('button[type="submit"]');
       if (b) b.disabled = false;
       f.removeAttribute('aria-busy');
@@ -168,23 +338,185 @@
     function encerrar(f) {
       if (f && abertos.delete(f)) { soltar(f); liberar(); }
     }
+    function capturarCampos(f) {
+      var campos = {};
+      var fd = new FormData(f);
+      fd.forEach(function (v, k) {
+        if (k === 'comp') return;
+        campos[k] = typeof v === 'string' ? v : '';
+      });
+      return campos;
+    }
+    function timeoutDe(f) {
+      try {
+        var raw = f.getAttribute('hx-request');
+        if (raw) {
+          var cfg = JSON.parse(raw);
+          if (cfg && typeof cfg.timeout === 'number' && cfg.timeout > 0) return cfg.timeout;
+        }
+      } catch (_) {}
+      return 20000;
+    }
+    function formJaNaFilaAtuais(f) {
+      if (emVooAtuais && emVooAtuais.form === f) return true;
+      return filaAtuais.some(function (it) { return it.form === f; });
+    }
+    function concluirAtuais(item, ok, status, respHTML, erroRede) {
+      if (emVooAtuais !== item) return;
+      emVooAtuais = null;
+      soltar(item.form);
+      if (ok) {
+        limparTentativa(item.pendHref);
+        limparAlertaFila(item.pendHref);
+      } else if (erroRede) {
+        // Sério 2 R6: sempre salva tentativa e exibe alerta persistente em #pend-aviso,
+        // mesmo quando o formulário ainda está conectado no instante da falha.
+        salvarTentativa(item.pendHref, item.campos, 'falha de conexão ou tempo esgotado');
+        mostrarAlertaFila(item, FALHA);
+        if (item.form && item.form.isConnected) {
+          var erro = item.form.querySelector('.erro');
+          if (erro) {
+            var p = document.createElement('p');
+            p.textContent = FALHA;
+            erro.replaceChildren(p);
+          }
+        }
+      } else if (status >= 400) {
+        var msg = textoDeRespostaHTML(respHTML) || ('Erro HTTP ' + status);
+        salvarTentativa(item.pendHref, item.campos, msg);
+        mostrarAlertaFila(item, msg);
+        if (item.form && item.form.isConnected) {
+          var erroEl = item.form.querySelector('.erro');
+          if (erroEl) {
+            var pErr = document.createElement('p');
+            pErr.textContent = msg;
+            erroEl.replaceChildren(pErr);
+          }
+        }
+      }
+      if (filaAtuais.length > 0) setTimeout(processarFilaAtuais, 0);
+      else liberar();
+    }
+    function processarFilaAtuais() {
+      if (emVooAtuais || filaAtuais.length === 0) return;
+      if (!window.htmx || typeof window.htmx.ajax !== 'function') {
+        var perdido = filaAtuais.shift();
+        soltar(perdido.form);
+        liberar();
+        return;
+      }
+      var item = filaAtuais.shift();
+      emVooAtuais = item;
+      var host = garantirHost();
+      host.setAttribute('hx-request', JSON.stringify({ timeout: item.timeout }));
+      var valores = Object.assign({}, item.campos);
+      var compEl = document.getElementById('comp');
+      if (compEl && compEl.value) valores.comp = compEl.value;
+      try {
+        var prom = window.htmx.ajax('POST', item.action, {
+          source: host,
+          target: host,
+          swap: 'none',
+          values: valores,
+          headers: { 'X-Orq-Fila-Atuais': '1' }
+        });
+        if (prom && typeof prom.catch === 'function') {
+          prom.catch(function () {}).finally(function () {
+            if (emVooAtuais === item) concluirAtuais(item, false, 0, '', true);
+          });
+        }
+      } catch (_) {
+        concluirAtuais(item, false, 0, '', true);
+      }
+    }
     // Em captura, antes do htmx: o segundo envio do mesmo formulário (toque repetido) é ignorado.
+    // Em Atuais (#pend-atuais-sec), intercepta o submit e enfileira o snapshot imutável no emissor estável.
+    // Fora de Atuais (página individual nativa com 303, Histórico e US), limpa eventual tentativa antiga
+    // em sessionStorage assim que a pessoa submete a revisão explícita (Sério 3 R6).
     document.addEventListener('submit', function (e) {
-      var f = deResposta(e.target);
+      var alvo = e.target;
+      if (alvo && alvo.matches && alvo.matches('form.resposta') && !emAtuais(alvo)) {
+        var hrefFora = (alvo.getAttribute('action') || alvo.getAttribute('hx-post') || '').replace(/\/responder$/, '');
+        limparTentativa(hrefFora);
+        limparAlertaFila(hrefFora);
+      }
+      var f = deResposta(alvo);
       if (!f) return;
+      if (emAtuais(f)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (formJaNaFilaAtuais(f)) return;
+        if (typeof f.checkValidity === 'function' && !f.checkValidity()) {
+          if (typeof f.reportValidity === 'function') f.reportValidity();
+          return;
+        }
+        var acao = f.getAttribute('hx-post') || f.getAttribute('action') || '';
+        if (!acao) return;
+        // Menor 1 R6: invalida /vivo e consultas em voo também no caminho interceptado da fila.
+        ouvintesEnvio.forEach(function (fn) { fn(f); });
+        var erro = f.querySelector('.erro');
+        if (erro) erro.replaceChildren();
+        var campos = capturarCampos(f);
+        var pendHref = acao.replace(/\/responder$/, '');
+        fixar(f, true);
+        filaAtuais.push({
+          form: f,
+          action: acao,
+          pendHref: pendHref,
+          pendChave: derivarChave(pendHref),
+          timeout: timeoutDe(f),
+          campos: campos
+        });
+        processarFilaAtuais();
+        return;
+      }
       if (abertos.has(f)) { e.preventDefault(); e.stopImmediatePropagation(); return; }
       abertos.add(f);
       var erro = f.querySelector('.erro');
       if (erro) erro.replaceChildren();
-      fixar(f);
+      fixar(f, false);
     }, true);
+    document.addEventListener('htmx:beforeSwap', function (e) {
+      if (hostAtuais && e.detail && e.detail.elt === hostAtuais && e.detail.xhr && e.detail.xhr.status >= 400) {
+        e.detail.shouldSwap = false;
+      }
+    });
     document.addEventListener('htmx:configRequest', function (e) {
-      var f = e.detail.elt, s = fixos.get(f);
+      var f = e.detail.elt;
+      if (hostAtuais && f === hostAtuais) return;
+      var s = fixos.get(f);
       if (!s) return;
-      if (s.opcao === null) delete e.detail.parameters.opcao; else e.detail.parameters.opcao = s.opcao;
-      e.detail.parameters.texto = s.texto;
+      var params = e.detail.parameters;
+      if (!params) return;
+      if (s.lote) {
+        var ehFD = typeof FormData !== 'undefined' && params instanceof FormData;
+        var compAtual = ehFD ? params.get('comp') : params.comp;
+        if (ehFD) {
+          Array.from(params.keys()).forEach(function (k) { params.delete(k); });
+          Object.keys(s.campos).forEach(function (k) { params.set(k, s.campos[k]); });
+          if (compAtual !== null && compAtual !== undefined) params.set('comp', compAtual);
+        } else {
+          Object.keys(params).forEach(function (k) { delete params[k]; });
+          Object.keys(s.campos).forEach(function (k) { params[k] = s.campos[k]; });
+          if (compAtual !== null && compAtual !== undefined) params.comp = compAtual;
+        }
+        fixos.delete(f);
+        return;
+      }
+      if (s.opcao === null) delete params.opcao; else params.opcao = s.opcao;
+      params.texto = s.texto;
     });
     document.addEventListener('htmx:afterRequest', function (e) {
+      if (hostAtuais && e.detail && e.detail.elt === hostAtuais) {
+        var item = emVooAtuais;
+        if (!item) return;
+        var xhr = e.detail.xhr;
+        var status = xhr ? xhr.status : 0;
+        var ok = !!e.detail.successful && status >= 200 && status < 300;
+        var erroRede = !ok && status === 0;
+        concluirAtuais(item, ok, status, xhr ? xhr.responseText : '', erroRede);
+        return;
+      }
       var f = deResposta(e.detail.elt);
       if (f && f.matches('form.msg-form') && e.detail.successful) {
         var t = f.querySelector('textarea[name="texto"]');
@@ -194,9 +526,8 @@
       liberar();
     });
     // O htmx dispara htmx:afterRequest antes destes três: o formulário já está solto e a fila segue.
-    var FALHA = 'Não foi possível confirmar o envio. Confira se a resposta já aparece como respondida antes de enviar de novo. O texto continua aqui.';
-    var FALHA_MSG = 'Não foi possível confirmar o envio. Confira se a mensagem já aparece na lista antes de enviar de novo. O texto continua aqui.';
     function falhou(e) {
+      if (hostAtuais && e.detail && e.detail.elt === hostAtuais) return;
       var f = deResposta(e.detail.elt), erro = f && f.isConnected && f.querySelector('.erro');
       if (!erro) return;
       var p = document.createElement('p');
@@ -205,12 +536,16 @@
     }
     ['htmx:sendError', 'htmx:timeout', 'htmx:sendAbort'].forEach(function (ev) { document.addEventListener(ev, falhou); });
     document.addEventListener('htmx:validation:halted', function (e) { encerrar(deResposta(e.detail.elt)); });
+    document.addEventListener('htmx:afterSwap', function (e) {
+      restaurarTentativa(e.target && e.target.querySelectorAll ? e.target : document);
+    });
+    document.addEventListener('DOMContentLoaded', function () { restaurarTentativa(document); });
     window.addEventListener('beforeunload', function (e) {
       if (!pendentes()) return;
       e.preventDefault();
       e.returnValue = '';
     });
-    return { pendentes, espera };
+    return { pendentes, espera, aoEnviar: function (fn) { ouvintesEnvio.push(fn); } };
   }
   // Item de pendência em edição: tem formulário e está aberto, ou tem texto digitado. A opção
   // marcada (rádio) conta só com o item aberto: fechado, refazer a escolha custa um clique e
@@ -267,6 +602,8 @@
     document.addEventListener('htmx:oobBeforeSwap', function (e) {
       var d = e.detail && e.detail.target;
       if (!d || !d.matches || !d.matches('details.pend') || !emEdicao(d)) return;
+      // Em Atuais (#pend-atuais-sec), a preservação ocorre por transplante de nó vivo (A1), sem veto.
+      if (d.closest && d.closest('#pend-atuais-sec')) return;
       e.detail.shouldSwap = false;
       var novo = e.detail.fragment && e.detail.fragment.querySelector && e.detail.fragment.querySelector('details.pend');
       marcarRetido(d, (novo && novo.getAttribute('data-estado')) || 'resolvida');
@@ -281,6 +618,75 @@
       var v = document.getElementById('vivo');
       if (v && window.htmx) window.htmx.trigger(v, 'vivo-agora');
     }, true);
+  }
+  // Redesenho A1: calcula a composição real do DOM da aba Pendências no formato exato de
+  // Pendencias.Composicao() em Go ("a:<aba>;p:<pagina>;i:<id>:<estado>:<versao>,...").
+  function composicaoPendenciasDoDom() {
+    var cont = document.getElementById('pend-conteudo');
+    if (!cont) return null;
+    var aba = cont.getAttribute('data-aba') === 'historico' ? 'historico' : 'atuais';
+    var sec = aba === 'atuais' ? document.getElementById('pend-atuais-sec') : cont;
+    var pag = (sec && sec.getAttribute('data-pagina')) || cont.getAttribute('data-pagina') || '1';
+    var lista = document.getElementById(aba === 'historico' ? 'lista-hist' : 'lista-esp');
+    var itens = [];
+    if (lista) {
+      lista.querySelectorAll(':scope > details.pend').forEach(function (d) {
+        if (!d.id) return;
+        itens.push(d.id + ':' + (d.getAttribute('data-estado') || '') + ':' + (d.getAttribute('data-versao') || '0'));
+      });
+    }
+    return 'a:' + aba + ';p:' + pag + ';i:' + itens.join(',');
+  }
+  window.orqComposicaoPendencias = composicaoPendenciasDoDom;
+  // Redesenho A1: no OOB da seção #pend-atuais-sec, transplanta nós vivos existentes de mesmo
+  // id, data-versao e data-estado para o fragmento do servidor (preservando estado aberto, edição
+  // local e foco sem veto nem duplicação), e envia no /vivo a composição real do DOM.
+  function pendenciasA1() {
+    var focoPendente = null;
+    document.addEventListener('htmx:oobBeforeSwap', function (e) {
+      var alvo = e.detail && e.detail.target;
+      if (!alvo || alvo.id !== 'pend-atuais-sec' || !e.detail.fragment) return;
+      var atuais = new Map();
+      alvo.querySelectorAll('#lista-esp > details.pend').forEach(function (d) {
+        if (d.id) atuais.set(d.id, d);
+      });
+      var ativo = document.activeElement;
+      var focoInfo = null;
+      if (ativo && alvo.contains(ativo)) {
+        focoInfo = { el: ativo, start: typeof ativo.selectionStart === 'number' ? ativo.selectionStart : null, end: typeof ativo.selectionEnd === 'number' ? ativo.selectionEnd : null };
+      }
+      var transplantouFoco = false;
+      e.detail.fragment.querySelectorAll('#lista-esp > details.pend').forEach(function (novo) {
+        var antigo = novo.id && atuais.get(novo.id);
+        if (!antigo) return;
+        if (antigo.getAttribute('data-versao') !== novo.getAttribute('data-versao')) return;
+        if (antigo.getAttribute('data-estado') !== novo.getAttribute('data-estado')) return;
+        if (focoInfo && antigo.contains(focoInfo.el)) transplantouFoco = true;
+        novo.replaceWith(antigo);
+      });
+      focoPendente = transplantouFoco ? focoInfo : null;
+    });
+    document.addEventListener('htmx:oobAfterSwap', function () {
+      if (!focoPendente) return;
+      var f = focoPendente;
+      focoPendente = null;
+      if (f.el && f.el.isConnected && typeof f.el.focus === 'function') {
+        f.el.focus({ preventScroll: true });
+        if (f.start !== null && f.end !== null && typeof f.el.setSelectionRange === 'function') {
+          try { f.el.setSelectionRange(f.start, f.end); } catch (_) {}
+        }
+      }
+    });
+    document.addEventListener('htmx:configRequest', function (e) {
+      var elt = e.detail && e.detail.elt;
+      if (!elt || elt.id !== 'vivo') return;
+      var comp = composicaoPendenciasDoDom();
+      if (comp === null) return;
+      var params = e.detail.parameters;
+      if (!params) return;
+      if (typeof FormData !== 'undefined' && params instanceof FormData) params.set('comp', comp);
+      else params.comp = comp;
+    });
   }
   // Páginas e filtros concorrem pela vista. Cada corpo de pendência tem sua
   // própria vaga. A identidade do objeto distingue até duas leituras da mesma URL.
@@ -616,7 +1022,10 @@
       }
       if (tipo === 'p') return u.pathname.endsWith('/spec') ? 'Abrindo especificação' : 'Abrindo pendência';
       if (tipo === 'historico') return 'Carregando histórico';
-      return tipo === 'pendencias' ? 'Carregando pendências' : 'Listando ondas';
+      if (tipo === 'pendencias') {
+        return u.searchParams.get('aba') === 'historico' ? 'Carregando histórico de pendências' : 'Carregando pendências';
+      }
+      return 'Listando ondas';
     }
     async function navegar(url, origem, modo, descartar, destinoIdx = null) {
       const voltar = modo === 'voltar';
@@ -691,6 +1100,12 @@
           a.closest('.consulta,.detalhe,.cab-conta') || a.getAttribute('href').startsWith('#') || (a.hash && mesmaVista(a.href, atual))) return;
       e.preventDefault();
       navegar(a.getAttribute('href') ? a.href : atual, a);
+    });
+    document.addEventListener('htmx:afterRequest', e => {
+      if (e.detail?.elt?.matches?.('form.resposta') && e.detail.successful && location.href !== atual) {
+        atual = location.href;
+        history.replaceState({ ...(history.state || {}), htmx: true, orqIdx: posHist }, '', atual);
+      }
     });
     document.addEventListener('submit', e => {
       const f = e.target;
@@ -801,10 +1216,21 @@
       if (ativas.get(chave)?.pedido === pedido) return;
       let no = aviso;
       let nome;
+      const form = filtro ? (origem.matches('form') ? origem : origem.form) : null;
       if (filtro) {
-        for (const [k, v] of valores) origem.form.elements.namedItem(k).value = v;
-        nome = 'Filtrando pendências por ' + origem.closest('label').querySelector('.filtro-rot').textContent +
-          ' · ' + origem.selectedOptions[0].textContent;
+        for (const [k, v] of valores) {
+          const campo = form && form.elements.namedItem(k);
+          if (campo) campo.value = v;
+        }
+        if (origem.matches('select')) {
+          nome = 'Filtrando pendências por ' + origem.closest('label').querySelector('.filtro-rot').textContent +
+            ' · ' + origem.selectedOptions[0].textContent;
+        } else if (origem.matches('input')) {
+          const rot = origem.closest('label')?.querySelector('.filtro-rot')?.textContent || 'Onda';
+          nome = 'Filtrando pendências por ' + rot + (origem.value ? ' · ' + origem.value : '');
+        } else {
+          nome = 'Filtrando pendências';
+        }
       } else {
         no = chave.querySelector(':scope > .consulta');
         if (!no) {
@@ -816,7 +1242,7 @@
         nome = 'Carregando ' + chave.querySelector('.pend-chave').textContent;
       }
       const c = { chave, pedido, origem, nome, aviso: no, alvo: d.target, repetir, descartar,
-        restaurar: filtro ? () => origem.form.reset() : null };
+        restaurar: filtro && form ? () => form.reset() : null };
       iniciar(c);
       reabrir.delete(chave);
       saidas.set(origem, c);
@@ -826,26 +1252,104 @@
     document.addEventListener('htmx:confirm', e => {
       const d = e.detail;
       if (d.verb !== 'get') return;
-      const filtro = d.elt.matches('.filtros select');
+      const filtro = d.elt.matches('.filtros select, .filtros input[name="onda"], form.filtros');
       if (!filtro && !d.target.matches('.pend-corpo')) return;
       e.preventDefault();
-      fragmento(d, filtro, filtro ? [...new FormData(d.elt.form)] : []);
+      const form = d.elt.matches('form') ? d.elt : d.elt.form;
+      fragmento(d, filtro, filtro && form ? [...new FormData(form)] : []);
     });
-    document.addEventListener('submit', e => {
-      if (!e.target.matches(campos)) return;
+    document.addEventListener('htmx:afterRequest', e => {
+      if ((e.detail?.elt?.matches?.('form.resposta') || e.detail?.elt?.id === 'pend-fila-host') && e.detail.successful && location.href !== atual) {
+        atual = location.href;
+        history.replaceState({ ...(history.state || {}), htmx: true, orqIdx: posHist }, '', atual);
+      }
+    });
+    function invalidarAoEnviar(form) {
       geracao++;
-      const corpo = ativas.get(e.target.closest('.pend'));
+      const corpo = form && form.closest ? ativas.get(form.closest('.pend')) : null;
       if (corpo) cancelar(corpo);
       const c = ativas.get(principal);
       if (c) {
         cancelar(c);
         fila.espera('vista', () => c.repetir());
       }
+    }
+    if (fila && typeof fila.aoEnviar === 'function') fila.aoEnviar(invalidarAoEnviar);
+    document.addEventListener('submit', e => {
+      if (!e.target.matches(campos)) return;
+      invalidarAoEnviar(e.target);
     }, true);
+  }
+  function filtroOndaDigitos() {
+    const PERMITIDAS = new Set(['Backspace', 'Delete', 'Tab', 'Enter', 'Escape', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End']);
+    const valorNoFoco = new WeakMap();
+    const alteradoPorJS = new WeakSet();
+    document.addEventListener('focusin', function (e) {
+      const el = e.target;
+      if (!el || !el.matches || !el.matches('input.filtro-onda')) return;
+      valorNoFoco.set(el, el.value);
+    });
+    document.addEventListener('keydown', function (e) {
+      const el = e.target;
+      if (!el || !el.matches || !el.matches('input.filtro-onda')) return;
+      if (e.ctrlKey || e.metaKey || e.altKey || PERMITIDAS.has(e.key)) return;
+      if (e.key.length === 1 && !/^[0-9]$/.test(e.key)) e.preventDefault();
+    });
+    document.addEventListener('beforeinput', function (e) {
+      const el = e.target;
+      if (!el || !el.matches || !el.matches('input.filtro-onda')) return;
+      if (typeof e.data === 'string' && /\D/.test(e.data)) e.preventDefault();
+    });
+    document.addEventListener('paste', function (e) {
+      const el = e.target;
+      if (!el || !el.matches || !el.matches('input.filtro-onda')) return;
+      e.preventDefault();
+      if (!valorNoFoco.has(el)) valorNoFoco.set(el, el.value);
+      const bruto = (e.clipboardData || window.clipboardData)?.getData('text') || '';
+      const limpo = bruto.replace(/\D+/g, '');
+      if (limpo !== el.value) {
+        el.value = limpo;
+        alteradoPorJS.add(el);
+      }
+    });
+    document.addEventListener('input', function (e) {
+      const el = e.target;
+      if (!el || !el.matches || !el.matches('input.filtro-onda')) return;
+      if (/\D/.test(el.value)) {
+        el.value = el.value.replace(/\D+/g, '');
+        alteradoPorJS.add(el);
+      }
+    });
+    document.addEventListener('change', function (e) {
+      const el = e.target;
+      if (!el || !el.matches || !el.matches('input.filtro-onda')) return;
+      alteradoPorJS.delete(el);
+      valorNoFoco.set(el, el.value);
+    });
+    document.addEventListener('submit', function (e) {
+      const el = e.target && e.target.querySelector && e.target.querySelector('input.filtro-onda');
+      if (el) {
+        alteradoPorJS.delete(el);
+        valorNoFoco.set(el, el.value);
+      }
+    }, true);
+    document.addEventListener('focusout', function (e) {
+      const el = e.target;
+      if (!el || !el.matches || !el.matches('input.filtro-onda')) return;
+      if (!alteradoPorJS.has(el)) return;
+      alteradoPorJS.delete(el);
+      const inicial = valorNoFoco.get(el) ?? '';
+      if (el.value !== inicial) {
+        valorNoFoco.set(el, el.value);
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    });
   }
   consultas(envios());
   retencao();
+  pendenciasA1();
   copiar();
+  filtroOndaDigitos();
   window.addEventListener('hashchange', abrirAlvo);
   document.addEventListener('htmx:afterSettle', function (e) { abasDaSpec(e.target && e.target.querySelectorAll ? e.target : document); });
   document.addEventListener('DOMContentLoaded', function () {

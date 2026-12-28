@@ -129,7 +129,7 @@ func TestVistaOndaComUSDeDoisProjetosApareceNasDuasAbas(t *testing.T) {
 	for _, a := range todos.Abas {
 		contagens = append(contagens, a.Rotulo+":"+string(rune('0'+a.N)))
 	}
-	if got := strings.Join(contagens, " "); got != "Todos:2 a:2 b:1 Pendências:0" {
+	if got := strings.Join(contagens, " "); got != "Todos:2 a:2 b:1 Ondas:0 Pendências:0" {
 		t.Errorf("abas = %s", got)
 	}
 	if c := vistaCentral(snap, agoraVista, Filtro{Projeto: "zzz"}); !c.ProjetoSemOnda {
@@ -142,7 +142,7 @@ func TestVistaProjetoPadraoDiferenteDoProjetoDasUS(t *testing.T) {
 	snap := snapV(nil, ondaV(1, "c", "merge", usV("nuvem", 1, "exec", nil)))
 	snap.Coordenadores[0].ProjetoPadrao = sp("catalogo")
 	c := vistaCentral(snap, agoraVista, Filtro{})
-	if len(c.Abas) != 3 || c.Abas[1].Rotulo != "nuvem" {
+	if len(c.Abas) != 4 || c.Abas[1].Rotulo != "nuvem" || c.Abas[2].Rotulo != "Ondas" || !c.Abas[2].SemN {
 		t.Errorf("abas = %+v", c.Abas)
 	}
 }

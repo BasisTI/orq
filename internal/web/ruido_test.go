@@ -132,7 +132,7 @@ func TestTiposDePendenciaAcentuadosESemJargao(t *testing.T) {
 	}
 	_, pends := c.get("/pendencias")
 	contem(t, pends, "</svg>dúvida</span>", "</svg>autorização</span>", "</svg>decisão</span>",
-		"Respondidas continuam abertas até o coordenador ler a resposta e resolver.")
+		"Em Atuais ficam as pendências esperando sua resposta, das mais recentes para as mais antigas.")
 	naoContem(t, pends, "orq pend", "<code>", ">duvida<", ">autorizacao<", ">decisao<")
 	_, todos := c.get("/")
 	contem(t, todos, "</svg>dúvida</span>")
