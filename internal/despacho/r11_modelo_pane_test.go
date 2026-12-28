@@ -51,6 +51,35 @@ gemini-5-neon-medium Gemini Neon (Medium)
 			fonte:   "rodape_codex",
 		},
 		{
+			nome: "codex_real_atalhos_com_aviso_singular_f2",
+			vis: "  ~/Projetos/Basis/github/orq.TG-159 · TG-159 · Context 41% used · weekly 97% left · GPT-6.3 Astra medium\n" +
+				"  ← for agents · ? for shortcuts                                           ⚠ 1 warning · f2 to view\n",
+			opts:    despacho.OpcoesObservacaoPane{Harness: "codex"},
+			estado:  despacho.ObsModeloValida,
+			modelo:  "gpt-6.3-astra",
+			esforco: "medium",
+			fonte:   "rodape_codex",
+		},
+		{
+			nome: "codex_real_atalhos_com_avisos_plural_e_quebra_pty",
+			vis: "  ~/Projetos/Basis/github/orq.TG-159 · TG-159 · Context 41% used · weekly 97% le\n" +
+				"ft · GPT-6.3 Astra medium\n" +
+				"  ← for agents · ? for shortcuts\n" +
+				"  ⚠ 3 warnings · f2 to view\n",
+			opts:    despacho.OpcoesObservacaoPane{Harness: "codex"},
+			estado:  despacho.ObsModeloValida,
+			modelo:  "gpt-6.3-astra",
+			esforco: "medium",
+			fonte:   "rodape_codex",
+		},
+		{
+			nome: "codex_atalhos_com_mensagem_arbitraria_recusada",
+			vis: "  ~/Projetos/Basis/github/orq.TG-159 · TG-159 · Context 41% used · weekly 97% left · GPT-6.3 Astra medium\n" +
+				"  ← for agents · ? for shortcuts   mensagem arbitraria de conversa\n",
+			opts:   despacho.OpcoesObservacaoPane{Harness: "codex"},
+			estado: despacho.ObsModeloAusente,
+		},
+		{
 			nome: "codex_real_4_linhas_com_atalhos_na_base",
 			vis: "› Ask Codex to do anything\n" +
 				"\n" +
@@ -485,6 +514,16 @@ func TestR11_ExecutarDespacho_EsforcoObrigatorioFlagHistoricoEZeroPrompts(t *tes
 			errSub:   "modelo_ambiguo",
 		},
 		{
+			nome:     "agy_assistido_claude_opus_5_4_contradiz_5_5",
+			vis:      "orq.TG-159 | TG-159 | Claude Opus 5.4 (Medium) | Ctx: 13.8% | 5h: 9.4% | Week: 31% (28/12 08:17) | auto",
+			harness:  "agy",
+			modContr: "claude-opus-5-5-medium",
+			famContr: "claude",
+			esfContr: "medium",
+			modFlag:  "claude-opus-5-5-medium",
+			errSub:   "modelo_contraditorio",
+		},
+		{
 			nome:     "agy_assistido_manual_esforco_contraditorio_recusa",
 			vis:      linhaAgyMed,
 			harness:  "agy",
@@ -549,5 +588,26 @@ func TestR11_ExecutarDespacho_EsforcoObrigatorioFlagHistoricoEZeroPrompts(t *tes
 	})
 	if err != nil || !resMan.PromptEnviado || hMan.prompts.Load() != 1 {
 		t.Fatalf("assistência manual legítima no agy deveria passar: res=%+v err=%v prompts=%d", resMan, err, hMan.prompts.Load())
+	}
+
+	// 4. Assistência manual legítima para variante numérica explícita no agy (Menor 1 R13):
+	// Claude Opus 5.5 (Medium) + --modelo-observado claude-opus-5-5-medium sem catálogo -> passa!
+	ctxC, stC, coordC, ondaC, uC, raizesC := setupTesteFluxo(t)
+	hClaude := &fakeHerdr{
+		suportaSessao: true,
+		textoVisivel:  "orq.TG-159 | TG-159 | Claude Opus 5.5 (Medium) | Ctx: 13.8% | 5h: 9.4% | Week: 31% (28/12 08:17) | auto",
+		snapshot:      despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}},
+	}
+	resCl, err := despacho.ExecutarDespacho(ctxC, stC, &coordC, despacho.Adaptadores{
+		Herdr: hClaude, Git: &fakeGit{headSHA: sha, branch: "TG-159"},
+	}, despacho.OpcoesExecutar{
+		US: uC, OndaID: ondaC.ID, Rodada: 1, Papel: "implementacao", Tentativa: 1, TitularExecucao: "r13-claude",
+		SHA:             sha,
+		Contrato:        contratoPadrao(uC, "implementacao", 1, sha, "agy", "claude-opus-5-5-medium", "claude", "medium", nil),
+		ModeloObservado: "claude-opus-5-5-medium",
+		WorkspaceID:     "wA", AgenteNome: "tg-159_executor", PromptTexto: "Executar Claude 5.5 assistido", RaizesLimpeza: raizesC,
+	})
+	if err != nil || !resCl.PromptEnviado || hClaude.prompts.Load() != 1 {
+		t.Fatalf("assistência manual Claude Opus 5.5 (Medium) deveria passar: res=%+v err=%v prompts=%d", resCl, err, hClaude.prompts.Load())
 	}
 }

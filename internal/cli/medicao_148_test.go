@@ -567,7 +567,10 @@ func (h *transporte148) RenomearPane(context.Context, string, string) error { re
 func (h *transporte148) LerPaneVisivel(_ context.Context, agente string) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return "model: " + h.modelo[agente], nil
+	if h.modelo[agente] == "" {
+		return "", nil
+	}
+	return "model: " + h.modelo[agente] + " medium", nil
 }
 
 func (h *transporte148) SuportaSessao(context.Context) (bool, error) { return true, nil }

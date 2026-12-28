@@ -76,8 +76,8 @@ func TestTG159_R11_TransicaoCodexEAgySemInjecaoAtePromptEReplayHCReal(t *testing
 		}
 	}
 
-	linhaCodexReal := "› Ask Codex to do anything\n\n  ~/Projetos/Basis/github/orq.TG-159 · TG-159 · Context 10% used · weekly 97% left · GPT-6.3 Astra medium\n  ← for agents · ? for shortcuts"
-	linhaCodexHigh := "› Ask Codex to do anything\n\n  ~/Projetos/Basis/github/orq.TG-159 · TG-159 · Context 10% used · weekly 97% left · GPT-6.3 Astra high\n  ← for agents · ? for shortcuts"
+	linhaCodexReal := "› Ask Codex to do anything\n\n  ~/Projetos/Basis/github/orq.TG-159 · TG-159 · Context 41% used · weekly 97% left · GPT-6.3 Astra medium\n  ← for agents · ? for shortcuts                                 ⚠ 1 warning · f2 to view"
+	linhaCodexHigh := "› Ask Codex to do anything\n\n  ~/Projetos/Basis/github/orq.TG-159 · TG-159 · Context 41% used · weekly 97% left · GPT-6.3 Astra high\n  ← for agents · ? for shortcuts                                 ⚠ 2 warnings · f2 to view"
 	linhaAgyReal := "orq.TG-159 | TG-159 | Gemini Neon (Medium) | Ctx: 13.8% | 5h: 9.4% | Week: 31% (28/12 08:17) | auto"
 
 	criarScript := func(dir, nome, banner, logs string) {

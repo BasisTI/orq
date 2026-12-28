@@ -65,7 +65,7 @@ var (
 	reAgyRotulo    = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9 .-]*?)\s*\(([A-Za-z]+)\)$`)
 	reTeleCodexSeg = regexp.MustCompile(`(?i)^(?:context\s+[0-9]+(?:\.[0-9]+)?%\s+used|weekly\s+[0-9]+(?:\.[0-9]+)?%\s+left|5h\s+[0-9]+(?:\.[0-9]+)?%\s+left)$`)
 	reTeleAgy      = regexp.MustCompile(`(?i)^ctx\s*:`)
-	reChromeRodape = regexp.MustCompile(`(?i)^(?:(?:←|→|↑|↓|ctrl\+[a-z]|alt\+[a-z]|shift\+[a-z]|tab|esc|enter|\?)\s+(?:for\s+(?:agents|shortcuts|commands|help)|to\s+(?:interrupt|cancel|exit|quit|edit|submit|send)|cycles?\s+\w+)(?:\s*[·|•]\s*)?)+$`)
+	reChromeRodape = regexp.MustCompile(`(?i)^(?:(?:(?:←|→|↑|↓|ctrl\+[a-z]|alt\+[a-z]|shift\+[a-z]|tab|esc|enter|\?)\s+(?:for\s+(?:agents|shortcuts|commands|help)|to\s+(?:interrupt|cancel|exit|quit|edit|submit|send)|cycles?\s+\w+)|(?:⚠\s*)?[0-9]+\s+(?:warning|warnings|error|errors)(?:\s*·\s*(?:f[0-9]+|ctrl\+[a-z]|esc|\?)\s+to\s+view)?)(?:\s*[·|•]\s*|\s+)?)+$`)
 	reVersaoAgyArt = regexp.MustCompile(`(?i)^(?:(?:agy(?:-cli)?|antigravity(?:\s+cli)?)\s+|(?:versao|versão|version|agy-version)\s*[:=]\s*)?v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z._-]+)?)(?:\s*\([^)]*\))?$`)
 	reNumGeracao   = regexp.MustCompile(`^[0-9]+(?:\.[0-9]+)*$`)
 )
@@ -239,18 +239,36 @@ func ValidarAssistenciaParcialAgy(obs ObservacaoModeloPane, modDecl string, cat 
 	if esfDecl != "" && esfTela != "" && !strings.EqualFold(esfDecl, esfTela) {
 		return false, fmt.Sprintf("modelo declarado %q (esforço %q) contradiz o esforço visível na barra %q", modDecl, esfDecl, seg)
 	}
+	// Expande tokens com ponto (ex.: "5.5" -> ["5", "5"]) para comparar versões explícitas da tela
+	// de forma exata (ex.: "Claude Opus 5.5 (Medium)" vs "claude-opus-5-5-medium"), recusando outra versão
+	// (ex.: "5.4" vs "5-5"). Só ignora dígito de geração no ID declarado (ex.: "4" em "gemini-4-neon-medium")
+	// quando o rótulo da tela omite completamente a geração numérica (ex.: "Gemini Neon (Medium)").
+	telaTemNumero := false
+	var varTelaNorm []string
+	for _, tk := range varTela {
+		if reNumGeracao.MatchString(tk) {
+			telaTemNumero = true
+			varTelaNorm = append(varTelaNorm, strings.Split(tk, ".")...)
+		} else {
+			varTelaNorm = append(varTelaNorm, tk)
+		}
+	}
 	var varDecl []string
 	for _, tk := range restoDecl {
-		if reNumGeracao.MatchString(tk) {
+		if !telaTemNumero && reNumGeracao.MatchString(tk) {
 			continue
 		}
-		varDecl = append(varDecl, tk)
+		if reNumGeracao.MatchString(tk) {
+			varDecl = append(varDecl, strings.Split(tk, ".")...)
+		} else {
+			varDecl = append(varDecl, tk)
+		}
 	}
-	if len(varDecl) != len(varTela) {
+	if len(varDecl) != len(varTelaNorm) {
 		return false, fmt.Sprintf("modelo declarado %q (variante %q) contradiz a variante visível na barra %q", modDecl, strings.Join(varDecl, "-"), seg)
 	}
-	for i := range varTela {
-		if varDecl[i] != varTela[i] {
+	for i := range varTelaNorm {
+		if varDecl[i] != varTelaNorm[i] {
 			return false, fmt.Sprintf("modelo declarado %q (variante %q) contradiz a variante visível na barra %q", modDecl, strings.Join(varDecl, "-"), seg)
 		}
 	}
