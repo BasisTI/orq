@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -74,6 +75,82 @@ type ExecHerdrCore struct {
 }
 
 var _ HerdrAdapter = (*ExecHerdrCore)(nil)
+
+// ClonarParaDespacho cria um adaptador isolado para uma nova consulta ou despacho,
+// copiando apenas a infraestrutura imutável (Core, Cwd, Parent, OrqBin, UsarReceptor,
+// PrefixoAck, EnvWorker e LabelsBase sem metadados de tentativa) e zerando todo estado
+// transitório por tentativa (Vinculo, ChaveEnvio, Missao, idInicializacaoReceptor e
+// ultimoTerminal), impedindo contaminação entre produtor e sucessor (C6 R10).
+func (e *ExecHerdrCore) ClonarParaDespacho() *ExecHerdrCore {
+	if e == nil {
+		return nil
+	}
+	cp := &ExecHerdrCore{
+		Core:         e.Core,
+		Cwd:          e.Cwd,
+		Parent:       e.Parent,
+		OrqBin:       e.OrqBin,
+		UsarReceptor: e.UsarReceptor,
+		PrefixoAck:   e.PrefixoAck,
+	}
+	if len(e.EnvWorker) > 0 {
+		cp.EnvWorker = maps.Clone(e.EnvWorker)
+	}
+	if len(e.LabelsBase) > 0 {
+		cp.LabelsBase = make(map[string]string, len(e.LabelsBase))
+		for k, v := range e.LabelsBase {
+			switch k {
+			case "orq.tentativa_id", "orq.papel", "orq.rodada", "orq.agente", "orq.receptor_id", "orq.core_id":
+				continue
+			default:
+				cp.LabelsBase[k] = v
+			}
+		}
+	}
+	return cp
+}
+
+// ehAntecessorComprovado verifica se um terminal vivo encontrado por nome padrão (ex.:
+// tg-159_executor ou tg-159_revisor) pertence comprovadamente a uma rodada anterior da mesma
+// onda/US/papel com âncora durável física íntegra e já concluído (OciosoComprovado), permitindo
+// que a nova rodada lance seu próprio worker sem colidir nem matar o antecessor vivo (C6 R10).
+func ehAntecessorComprovado(t runtime.TerminalInfo, m *IdentidadeMissaoHC, dirEstado string) bool {
+	if m == nil || strings.TrimSpace(dirEstado) == "" {
+		return false
+	}
+	tTent := strings.TrimSpace(t.Labels["orq.tentativa_id"])
+	if tTent == "" || tTent == strings.TrimSpace(m.TentativaID) {
+		return false
+	}
+	if m.PaneID != "" && t.Address == m.PaneID {
+		return false
+	}
+	if strings.TrimSpace(t.Labels["orq.onda"]) != strings.TrimSpace(m.OndaID) ||
+		strings.TrimSpace(t.Labels["orq.us"]) != strings.TrimSpace(m.US) ||
+		strings.TrimSpace(t.Labels["orq.papel"]) != strings.TrimSpace(m.Papel) {
+		return false
+	}
+	rodT, errT := strconv.Atoi(strings.TrimSpace(t.Labels["orq.rodada"]))
+	rodM, errM := strconv.Atoi(strings.TrimSpace(m.Rodada))
+	if errT != nil || errM != nil || rodT <= 0 || rodT >= rodM {
+		return false
+	}
+	if !t.OciosoComprovado() {
+		return false
+	}
+	regAnt, err := runtime.LerRegistroTentativa(dirEstado, tTent)
+	if err != nil {
+		return false
+	}
+	lblRec := strings.TrimSpace(t.Labels["orq.receptor_id"])
+	if regAnt.TentativaID != tTent || regAnt.PaneID == "" || regAnt.PaneID != t.Address ||
+		regAnt.PID != t.PID || regAnt.CreatedMs != t.CreatedMs ||
+		regAnt.InstanciaReceptorID == "" || regAnt.InstanciaReceptorID != lblRec ||
+		regAnt.InstanciaReceptorID == strings.TrimSpace(m.InstanciaReceptorID) {
+		return false
+	}
+	return true
+}
 
 func (e *ExecHerdrCore) Snapshot(ctx context.Context) (HerdrSnapshot, error) {
 	info, err := e.Core.CoreInfo(ctx)
@@ -938,6 +1015,11 @@ func (e *ExecHerdrCore) AvaliarRetomadaMissao(ctx context.Context) (*runtime.Ter
 		matchTent := m.TentativaID != "" && strings.TrimSpace(t.Labels["orq.tentativa_id"]) == m.TentativaID
 		matchPane := m.PaneID != "" && t.Address == m.PaneID
 		matchRegPane := temReg && reg.PaneID != "" && t.Address == reg.PaneID
+		if !matchTent && !matchPane && !matchRegPane && (matchAgente || matchNome) {
+			if ehAntecessorComprovado(t, m, e.Core.DirEstado) {
+				continue
+			}
+		}
 		if matchAgente || matchNome || matchTent || matchPane || matchRegPane {
 			cands = append(cands, t)
 		}
@@ -1040,6 +1122,9 @@ func (e *ExecHerdrCore) resolverTerminal(ctx context.Context, agente string) (ru
 			matchAgente := m.Agente != "" && strings.TrimSpace(t.Labels["orq.agente"]) == m.Agente
 			matchTent := m.TentativaID != "" && tentTerm == m.TentativaID
 			matchPane := m.PaneID != "" && t.Address == m.PaneID
+			if !matchTent && !matchPane && matchAgente && ehAntecessorComprovado(t, m, e.Core.DirEstado) {
+				continue
+			}
 			if matchAgente || matchTent || matchPane {
 				vivos = append(vivos, t)
 			}

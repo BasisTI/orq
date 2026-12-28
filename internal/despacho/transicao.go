@@ -408,8 +408,15 @@ func ExecutarTransicao(ctx context.Context, st api.Central, coord *central.Coord
 			}
 		}
 		if vinculoOK && ad.Herdr != nil && agenteProd != "" {
-			est, eerr := ad.Herdr.EstadoAgente(ctx, agenteProd)
-			filhos, ferr := ad.Herdr.FilhosAgente(ctx, agenteProd)
+			adProd := adaptadoresIsoladosHC(ad)
+			if hcProd, ok := adProd.Herdr.(*ExecHerdrCore); ok && hcProd != nil && strings.TrimSpace(vinc.sessao) != "" {
+				if hcProd.LabelsBase == nil {
+					hcProd.LabelsBase = map[string]string{}
+				}
+				hcProd.LabelsBase["orq.tentativa_id"] = strings.TrimSpace(vinc.sessao)
+			}
+			est, eerr := adProd.Herdr.EstadoAgente(ctx, agenteProd)
+			filhos, ferr := adProd.Herdr.FilhosAgente(ctx, agenteProd)
 			ocioso := false
 			if eerr == nil && ferr == nil {
 				ocioso, _ = validarOciosidadeProdutor(est, filhos, agenteProd, paneProd, vinc.sessao)
@@ -762,7 +769,7 @@ func conduzirEntregaParaRevisao(ctx context.Context, st api.Central, coord *cent
 	trID := tr.ID
 	agenteRev := fmt.Sprintf("tg-%d_revisor", opts.US.Ref)
 	rotuloRev := fmt.Sprintf("TG-%d_Revisor", opts.US.Ref)
-	sucRes, derr := ExecutarDespacho(ctx, st, coord, ad, OpcoesExecutar{
+	sucRes, derr := ExecutarDespacho(ctx, st, coord, adaptadoresIsoladosHC(ad), OpcoesExecutar{
 		US:                opts.US,
 		OndaID:            tr.OndaID,
 		OndaNome:          opts.OndaNome,
@@ -1105,7 +1112,7 @@ func conduzirPosRevisao(ctx context.Context, st api.Central, coord *central.Coor
 			trID := tr.ID
 			agenteExec := fmt.Sprintf("tg-%d_executor", opts.US.Ref)
 			rotuloExec := fmt.Sprintf("TG-%d_Executor", opts.US.Ref)
-			sucRes, derr := ExecutarDespacho(ctx, st, coord, ad, OpcoesExecutar{
+			sucRes, derr := ExecutarDespacho(ctx, st, coord, adaptadoresIsoladosHC(ad), OpcoesExecutar{
 				US:                opts.US,
 				OndaID:            tr.OndaID,
 				OndaNome:          opts.OndaNome,
@@ -1327,7 +1334,7 @@ func conduzirPrimeiraTrocaTecnica(ctx context.Context, st api.Central, coord *ce
 	trID := tr.ID
 	agenteExec := fmt.Sprintf("tg-%d_executor", opts.US.Ref)
 	rotuloExec := fmt.Sprintf("TG-%d_Executor", opts.US.Ref)
-	sucRes, derr := ExecutarDespacho(ctx, st, coord, ad, OpcoesExecutar{
+	sucRes, derr := ExecutarDespacho(ctx, st, coord, adaptadoresIsoladosHC(ad), OpcoesExecutar{
 		US:                opts.US,
 		OndaID:            tr.OndaID,
 		OndaNome:          opts.OndaNome,
@@ -1373,6 +1380,18 @@ func conduzirPrimeiraTrocaTecnica(ctx context.Context, st api.Central, coord *ce
 	out.Transicao = trUpd
 	out.EstadoFinal = trUpd.Estado
 	return out, nil
+}
+
+// adaptadoresIsoladosHC devolve uma cópia de ad com *ExecHerdrCore clonado sem estado
+// residual de tentativa/vínculo, impedindo que a consulta do produtor contamine o sucessor
+// em qualquer direção da transição (ida, volta ou troca técnica) (C6 R10).
+func adaptadoresIsoladosHC(ad Adaptadores) Adaptadores {
+	if hcAd, ok := ad.Herdr.(*ExecHerdrCore); ok && hcAd != nil {
+		cp := ad
+		cp.Herdr = hcAd.ClonarParaDespacho()
+		return cp
+	}
+	return ad
 }
 
 // validarAnaliseIndependente exige análise independente estruturada contendo causa, efeito e controles

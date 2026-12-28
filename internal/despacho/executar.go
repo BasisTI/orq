@@ -830,7 +830,27 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	if ehHerdrCore {
 		instPre := ""
 		if hcAd.Vinculo != nil {
-			instPre = strings.TrimSpace(hcAd.Vinculo.InstanciaReceptorID)
+			candInst := strings.TrimSpace(hcAd.Vinculo.InstanciaReceptorID)
+			// C6 R10: nunca semear um despacho novo com vínculo residual de outra tentativa.
+			// Só aceita instPre pré-existente quando o despacho já possui vínculo ou quando
+			// não há rastro de tentativa/pane alheio no adaptador.
+			contaminado := false
+			if hcAd.ultimoTerminal != nil {
+				tTent := strings.TrimSpace(hcAd.ultimoTerminal.Labels["orq.tentativa_id"])
+				if ex.SessaoID == nil || strings.TrimSpace(*ex.SessaoID) == "" || (tTent != "" && tTent != strings.TrimSpace(*ex.SessaoID)) {
+					contaminado = true
+				}
+			}
+			if paneEsperado != "" && strings.TrimSpace(hcAd.Vinculo.PaneID) != "" && strings.TrimSpace(hcAd.Vinculo.PaneID) != strings.TrimSpace(paneEsperado) {
+				contaminado = true
+			}
+			if !contaminado && (ex.PaneID != nil || ex.SessaoID != nil || (hcAd.ultimoTerminal == nil && strings.TrimSpace(hcAd.Vinculo.PaneID) == "")) {
+				instPre = candInst
+			} else if contaminado {
+				hcAd.Vinculo = nil
+				hcAd.ultimoTerminal = nil
+				hcAd.idInicializacaoReceptor = ""
+			}
 		}
 		idHC, errID := garantirIdentidadeHCImutavel(ctx, st, coord, titularAtivo, ex, opts.Rodada, opts.Tentativa, workspaceEsperado, instPre)
 		if errID != nil {
