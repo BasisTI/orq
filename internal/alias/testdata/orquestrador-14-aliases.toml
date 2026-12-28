@@ -1,0 +1,159 @@
+# Fixture pública sintética com 14 aliases (orq #141).
+# Sem credenciais, sem caminhos pessoais e sem cópia de settings locais.
+
+politica = "separacao-familias-v1"
+
+[coordenador]
+artefatos = "/tmp/sintetico/orquestrador"
+max_executores = 2
+max_revisores = 1
+max_builds_pesados = 1
+min_memoria_disponivel_gib = 4
+retencao_dias = 14
+taiga_responsavel_padrao = "exemplo.usuario"
+
+[autonomia]
+modo_autonomo = true
+transicoes_automaticas = ["Ready for test", "Waiting for deployment:testado", "Done:main", "Done:testado-main", "Done:config"]
+merge_automatico = ["develop"]
+acoes_automaticas = ["limpeza", "tirar-draft", "rebase-conflito", "par-padrao"]
+
+[aliases.implementacao-padrao]
+harness = "claude-code"
+modelo = "claude-opus-5-5"
+familia = "claude"
+esforco = "medium"
+ambiente = "local"
+
+[aliases.implementacao-sonnet]
+harness = "claude-code"
+modelo = "claude-sonnet-5-0"
+familia = "claude"
+esforco = "medium"
+ambiente = "local"
+
+[aliases.implementacao-agy]
+harness = "agy"
+modelo = "gemini-4-neon-medium"
+familia = "gemini"
+esforco = ""
+ambiente = "local"
+
+[aliases.implementacao-codex]
+harness = "codex"
+modelo = "gpt-6.3-astra"
+familia = "gpt"
+esforco = "medium"
+ambiente = "local"
+
+[aliases.implementacao-deepseek]
+harness = "opencode"
+modelo = "opencode-go/deepseek-v4.1-flash"
+familia = "deepseek"
+esforco = "medium"
+ambiente = "local"
+
+[aliases.implementacao-glm]
+harness = "opencode"
+modelo = "opencode-go/glm-5.3-flash"
+familia = "glm"
+esforco = "medium"
+ambiente = "local"
+
+[aliases.revisao-padrao]
+harness = "codex"
+modelo = "gpt-6.3-astra"
+familia = "gpt"
+esforco = "medium"
+ambiente = "local"
+
+[aliases.revisao-sol]
+harness = "codex"
+modelo = "gpt-6-sol"
+familia = "gpt"
+esforco = "medium"
+ambiente = "local"
+
+[aliases.revisao-agy]
+harness = "agy"
+modelo = "gemini-4-neon-high"
+familia = "gemini"
+esforco = ""
+ambiente = "local"
+
+[aliases.revisao-fallback]
+harness = "claude-code"
+modelo = "claude-opus-5-5"
+familia = "claude"
+esforco = "medium"
+ambiente = "local"
+
+[aliases.revisao-reserva]
+harness = "claude-code"
+modelo = "claude-fable-5-2"
+familia = "claude"
+esforco = "medium"
+ambiente = "local"
+
+[aliases.planejamento-complexo]
+harness = "claude-code"
+modelo = "claude-fable-5-2"
+familia = "claude"
+esforco = "high"
+ambiente = "local"
+
+[aliases.planejamento-astra]
+harness = "codex"
+modelo = "gpt-6.3-astra"
+familia = "gpt"
+esforco = "high"
+ambiente = "local"
+
+[aliases.planejamento-agy]
+harness = "agy"
+modelo = "gemini-4-neon-xhigh"
+familia = "gemini"
+esforco = ""
+ambiente = "local"
+
+[[selecao]]
+papel = "implementacao"
+complexidade = "*"
+risco = "*"
+alias = "implementacao-agy"
+fallback = ["implementacao-padrao", "implementacao-deepseek", "implementacao-glm"]
+
+[[selecao]]
+papel = "revisao"
+complexidade = "*"
+risco = "*"
+alias = "revisao-padrao"
+fallback = ["revisao-sol", "revisao-agy", "revisao-fallback", "revisao-reserva", "implementacao-deepseek", "implementacao-glm"]
+
+[[selecao]]
+papel = "planejamento"
+complexidade = "alta"
+risco = "*"
+alias = "planejamento-complexo"
+fallback = ["planejamento-astra", "planejamento-agy"]
+
+[[selecao]]
+papel = "planejamento"
+complexidade = "*"
+risco = "*"
+alias = "planejamento-astra"
+fallback = ["planejamento-agy"]
+
+[identidades.implementacao]
+glab_config_dir = "/tmp/sintetico/glab/executor"
+
+[identidades.revisao]
+glab_config_dir = "/tmp/sintetico/glab/revisor"
+
+[projetos.exemplo]
+caminho = "/tmp/sintetico/repos/exemplo"
+taiga_project_id = 1
+taiga_slug = "exemplo"
+branch_base = "main"
+memoria_config = "/tmp/sintetico/repos/exemplo/.ai-memory.toml"
+fluxo = "basis-ci-gitlab"
