@@ -77,11 +77,26 @@ func TestUS188PendenciaFlexivelDecisaoNegocio(t *testing.T) {
 	if respostaHumanaAutorizaReenvio(sql.NullString{}, op1, sql.NullString{String: string(b), Valid: true}) {
 		t.Fatal("decisao_negocio nunca deve autorizar reenvio de tentativa de despacho")
 	}
-	// Pergunta aberta (com '?') continua sendo recusada como inconclusiva.
+	// Pergunta aberta (com '?') no título ou na descrição continua sendo recusada como inconclusiva.
 	opPergunta := Opcao{ID: 1, Titulo: "Devemos manter somente leitura?", Acao: AcaoDecisaoNegocio}
 	bp, _ := json.Marshal([]Opcao{opPergunta})
 	if respostaHumanaResolveDecisao(sql.NullString{}, op1, sql.NullString{String: string(bp), Valid: true}, "qualquer_classe") {
 		t.Fatal("título com interrogação não deveria ser aceito como decisão conclusiva")
+	}
+	opDescPergunta := Opcao{ID: 1, Titulo: "Definir escopo residual", Descricao: "Você quer manter o limite atual?", Acao: AcaoDecisaoNegocio}
+	bdp, _ := json.Marshal([]Opcao{opDescPergunta})
+	if respostaHumanaResolveDecisao(sql.NullString{}, op1, sql.NullString{String: string(bdp), Valid: true}, "qualquer_classe") {
+		t.Fatal("descrição com interrogação não deveria ser aceita como decisão conclusiva")
+	}
+
+	// Bloqueante 1 (R1): decisao_negocio NUNCA desarma o veto conservador de intervenção nem libera recusa em lote.
+	opRecusaNegocio := Opcao{ID: 1, Titulo: "Não retomar o worker nesta rodada", Descricao: "Manter suspenso.", Acao: AcaoDecisaoNegocio}
+	brn, _ := json.Marshal([]Opcao{opRecusaNegocio})
+	if veta, _ := efeitoVetoDaEscolha(sql.NullString{}, op1, sql.NullString{String: string(brn), Valid: true}); !veta {
+		t.Fatal("efeitoVetoDaEscolha deve tratar decisao_negocio de forma conservadora (vetando)")
+	}
+	if cls, _ := classificarItemParaResolucao("a", string(brn), op1, sql.NullString{}, sql.NullString{String: "2026-12-27T10:00:00Z", Valid: true}, false, 1); cls != itemResolucaoInconclusivo {
+		t.Fatalf("classificarItemParaResolucao com decisao_negocio deveria ser inconclusivo, veio %v", cls)
 	}
 
 	// 2. Fluxo completo: episódio humano resolvido com pendência em linguagem de negócio (sem enum rígido).
@@ -119,38 +134,41 @@ func TestUS188PendenciaFlexivelDecisaoNegocio(t *testing.T) {
 		t.Fatalf("RegistrarDecisaoClasse com decisao_negocio falhou: dec=%+v err=%v", dec, err)
 	}
 
-	// 3. Pendência consolidada em lote com opções em linguagem de negócio pode ser resolvida sem travar.
-	regLote, err := s.RegistrarPendencia(ctx, NovaPendencia{
-		US:      u,
+	// 3. Bloqueante 1 (R1) fim a fim: intervenção com decisao_negocio ("Não retomar...") VETA SolicitarRetomada!
+	sV, ctxV, cV, oV, uV := prepararAmbienteRetomada(t, 191)
+	resv := prepararDespachoVivo(t, sV, &cV, oV.ID, uV, "w1:p31", 1)
+	regInt, err := sV.RegistrarPendencia(ctxV, NovaPendencia{
+		US:      uV,
 		Tipo:    "decisao",
-		Titulo:  "Decisões de negócio da entrega",
+		Titulo:  "Intervenção humana para retomada de " + uV.Chave() + " (R1, chave fixa)",
 		Autor:   "coordenador",
-		Detalhe: "Decisões pendentes em linguagem de negócio.",
-		Slug:    "lote-negocio",
-		Lote:    &LotePendencia{PRURL: pr, Ciclo: 1, Rodada: 1},
-		Itens: []NovoItemPendencia{{
-			Codigo:       "cache_escopo",
-			Titulo:       "Tratar cache agora ou em follow-up?",
-			Efeito:       "Define escopo da PR",
-			Recomendacao: "Tratar em follow-up",
-			Opcoes: []Opcao{
-				{ID: 1, Titulo: "Tratar cache em US separada", Descricao: "Mantém a PR enxuta.", Recomendada: true, Acao: AcaoDecisaoNegocio},
-				{ID: 2, Titulo: "Adiar a decisão", Descricao: "Aguardar próxima sprint.", Acao: AcaoAdiar},
-			},
-		}},
+		Detalhe: "despacho_intervencao: " + uV.Chave() + ":r1:w1:p31",
+		Slug:    "intervencao-negocio",
+		Opcoes: []Opcao{
+			{ID: 1, Titulo: "Não retomar o worker nesta rodada", Descricao: "Manter suspenso.", Acao: AcaoDecisaoNegocio},
+			{ID: 2, Titulo: "Retomar manualmente", Descricao: "Seguir.", Acao: AcaoDecisaoNegocio},
+		},
 	})
 	if err != nil {
-		t.Fatalf("RegistrarPendencia lote negócio: %v", err)
+		t.Fatalf("RegistrarPendencia intervenção: %v", err)
 	}
-	loteRef := refs.Pend{US: u, Numero: regLote.Pendencia.Numero}
-	if _, err := s.ResponderItensPendencia(ctx, &c, loteRef, PedidoRespostaItens{
-		Por:   PorChat,
-		Itens: []RespostaItem{{Codigo: "cache_escopo", Opcao: intPtr(1), VersaoEsperada: intPtr(0)}},
-	}); err != nil {
-		t.Fatalf("ResponderItensPendencia: %v", err)
+	intRef := refs.Pend{US: uV, Numero: regInt.Pendencia.Numero}
+	if _, err := sV.ResponderPendencia(ctxV, &cV, intRef, Resposta{Opcao: intPtr(1), Por: PorChat}); err != nil {
+		t.Fatalf("ResponderPendencia intervenção: %v", err)
 	}
-	if resLote, err := s.ResolverPendencia(ctx, &c, loteRef, ""); err != nil || resLote.Aberta {
-		t.Fatalf("ResolverPendencia lote negócio falhou: res=%+v err=%v", resLote, err)
+	if _, err := sV.ResolverPendencia(ctxV, &cV, intRef, ""); err != nil {
+		t.Fatalf("ResolverPendencia intervenção: %v", err)
+	}
+	rVet, err := sV.SolicitarRetomada(ctxV, &cV, uV, PedidoRetomada{
+		Chave:      "ret-vetada-negocio",
+		Rodada:     1,
+		ReservaID:  ponteiro(resv.ID),
+		Geracao:    ponteiro(resv.Geracao),
+		PaneID:     ponteiro("w1:p31"),
+		StatusPane: "done",
+	})
+	if err != nil || rVet.Autorizada || rVet.Impedimento != "retomada_vetada_por_decisao_humana" {
+		t.Fatalf("SolicitarRetomada deveria ser vetada com retomada_vetada_por_decisao_humana, veio res=%+v err=%v", rVet, err)
 	}
 }
 
@@ -224,5 +242,74 @@ func TestUS188PendenciaDeduplicacaoAberta(t *testing.T) {
 	}
 	if reg2.Criada || reg2.Pendencia.Numero != reg1.Pendencia.Numero {
 		t.Fatalf("esperava deduplicar P%d com Criada=false, veio Criada=%v P%d", reg1.Pendencia.Numero, reg2.Criada, reg2.Pendencia.Numero)
+	}
+
+	// 3. Sério 1a (R1): pendência já respondida (aberta=true, respondida_em != nil) NÃO deduplica nova pergunta.
+	if _, err := s.ResponderPendencia(ctx, &c, refs.Pend{US: u, Numero: reg1.Pendencia.Numero}, Resposta{Opcao: intPtr(1), Por: PorChat}); err != nil {
+		t.Fatal(err)
+	}
+	regAposResp, err := s.RegistrarPendencia(ctx, NovaPendencia{
+		US:      u,
+		Tipo:    "decisao",
+		Titulo:  "Escolher janela de manutenção",
+		Autor:   "coordenador",
+		Detalhe: "Nova pergunta após resposta anterior.",
+		Slug:    "janela-v3",
+		Opcoes: []Opcao{
+			{ID: 1, Titulo: "Segunda 02h", Descricao: "Nova alternativa."},
+			{ID: 2, Titulo: "Terça 02h", Descricao: "Outra alternativa."},
+		},
+	})
+	if err != nil || !regAposResp.Criada || regAposResp.Pendencia.Numero == reg1.Pendencia.Numero {
+		t.Fatalf("pendência já respondida não deveria deduplicar nova pergunta: reg=%+v err=%v", regAposResp, err)
+	}
+
+	// 4. Sério 1b (R1): duas escaladas distintas com mesmo título de negócio criam pendências distintas.
+	pr := "https://github.com/BasisTI/orq/pull/190"
+	rA, err := s.RegistrarAchadoRevisao(ctx, &c, u, NovoAchadoRevisao{
+		Rodada: 1, PRURL: pr, ClasseCausa: "cache_escopo", Severidade: "serio", Variante: "v1",
+		Natureza: NaturezaRecorrenciaHumana, AbrirDecisaoImediata: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rB, err := s.RegistrarAchadoRevisao(ctx, &c, u, NovoAchadoRevisao{
+		Rodada: 1, PRURL: pr, ClasseCausa: "auth_escopo", Severidade: "serio", Variante: "v1",
+		Natureza: NaturezaRecorrenciaHumana, AbrirDecisaoImediata: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	escA := rA.Avaliacao.DecisaoUnica.EscaladaCodigo
+	escB := rB.Avaliacao.DecisaoUnica.EscaladaCodigo
+	pEscA, err := s.RegistrarPendencia(ctx, NovaPendencia{
+		US:      u,
+		Tipo:    "decisao",
+		Titulo:  "Definir escopo da entrega",
+		Autor:   "coordenador",
+		Detalhe: "PR " + pr + " escalada " + escA + " classe cache_escopo",
+		Slug:    "escopo-cache-a",
+		Opcoes: []Opcao{
+			{ID: 1, Titulo: "Manter somente leitura", Acao: AcaoDecisaoNegocio},
+			{ID: 2, Titulo: "Incluir cache", Acao: AcaoDecisaoNegocio},
+		},
+	})
+	if err != nil || !pEscA.Criada {
+		t.Fatalf("pEscA: %+v err=%v", pEscA, err)
+	}
+	pEscB, err := s.RegistrarPendencia(ctx, NovaPendencia{
+		US:      u,
+		Tipo:    "decisao",
+		Titulo:  "Definir escopo da entrega",
+		Autor:   "coordenador",
+		Detalhe: "PR " + pr + " escalada " + escB + " classe auth_escopo",
+		Slug:    "escopo-auth-b",
+		Opcoes: []Opcao{
+			{ID: 1, Titulo: "Exigir MFA", Acao: AcaoDecisaoNegocio},
+			{ID: 2, Titulo: "Manter login simples", Acao: AcaoDecisaoNegocio},
+		},
+	})
+	if err != nil || !pEscB.Criada || pEscB.Pendencia.Numero == pEscA.Pendencia.Numero {
+		t.Fatalf("escaladas distintas com mesmo título devem criar pendências distintas: pEscA=P%d pEscB=%+v err=%v", pEscA.Pendencia.Numero, pEscB, err)
 	}
 }

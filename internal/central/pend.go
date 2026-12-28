@@ -92,38 +92,77 @@ func normalizarMotivoPendencia(s string) string {
 	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(s)), " "))
 }
 
-// pendenciaAbertaIdenticaTx procura uma pendência ainda aberta na mesma US com o mesmo tipo
-// e o mesmo título/motivo normalizado (para tipo validacao, exige também o mesmo SHA).
-func pendenciaAbertaIdenticaTx(ctx context.Context, q querier, projeto string, ref int, tipo, texto, sha string) (int, bool, error) {
+// codigosEscaladaDoTexto extrai os códigos únicos de escalada (em minúsculas) citados no texto.
+func codigosEscaladaDoTexto(partes ...string) map[string]bool {
+	out := map[string]bool{}
+	for _, p := range partes {
+		if p == "" {
+			continue
+		}
+		for _, c := range reCodigoEscalada.FindAllString(strings.ToLower(p), -1) {
+			out[c] = true
+		}
+	}
+	return out
+}
+
+func mesmosCodigosEscalada(a, b map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if !b[k] {
+			return false
+		}
+	}
+	return true
+}
+
+// pendenciaAbertaIdenticaTx procura uma pendência ainda aberta e sem resposta humana na mesma US
+// com o mesmo tipo e o mesmo título/motivo normalizado (para tipo validacao, exige também o mesmo
+// SHA). Não deduplica pendências já respondidas nem pendências vinculadas ou referentes a
+// escaladas/episódios distintos.
+func pendenciaAbertaIdenticaTx(ctx context.Context, q querier, projeto string, ref int, tipo, texto, detalhe, sha string) (int, bool, error) {
 	chave := normalizarMotivoPendencia(texto)
 	if chave == "" {
 		return 0, false, nil
 	}
-	rows, err := q.QueryContext(ctx, `SELECT numero, texto, COALESCE(sha_validacao, '') FROM pendencia
-		WHERE projeto = ? AND ref = ? AND aberta = TRUE AND tipo = ? AND NOT eh_lote
-		ORDER BY numero ASC`, projeto, ref, tipo)
+	escsNovo := codigosEscaladaDoTexto(texto, detalhe)
+	rows, err := q.QueryContext(ctx, `SELECT p.numero, p.texto, COALESCE(p.detalhe, ''), COALESCE(p.slug, ''), COALESCE(p.sha_validacao, ''),
+		EXISTS (SELECT 1 FROM revisao_classe_decisao d WHERE d.projeto = p.projeto AND d.ref = p.ref AND d.pendencia_numero = p.numero)
+		FROM pendencia p
+		WHERE p.projeto = ? AND p.ref = ? AND p.aberta = TRUE AND p.respondida_em IS NULL AND p.tipo = ? AND NOT p.eh_lote
+		ORDER BY p.numero ASC`, projeto, ref, tipo)
 	if err != nil {
 		return 0, false, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var num int
-		var txt, shaEx string
-		if err := rows.Scan(&num, &txt, &shaEx); err != nil {
+		var txt, detEx, slugEx, shaEx string
+		var vinculadaEscalada bool
+		if err := rows.Scan(&num, &txt, &detEx, &slugEx, &shaEx, &vinculadaEscalada); err != nil {
 			return 0, false, err
 		}
-		if normalizarMotivoPendencia(txt) == chave {
-			if tipo == "validacao" && shaEx != sha {
+		if normalizarMotivoPendencia(txt) != chave {
+			continue
+		}
+		if tipo == "validacao" && shaEx != sha {
+			continue
+		}
+		escsEx := codigosEscaladaDoTexto(txt, detEx, slugEx)
+		if len(escsNovo) > 0 || len(escsEx) > 0 || vinculadaEscalada {
+			if len(escsNovo) == 0 || !mesmosCodigosEscalada(escsNovo, escsEx) {
 				continue
 			}
-			return num, true, nil
 		}
+		return num, true, nil
 	}
 	return 0, false, rows.Err()
 }
 
 // AbrirPendencia grava a pendência com o próximo número da US. Se já existir uma pendência
-// aberta idêntica para a mesma US, tipo e motivo, devolve a existente de forma idempotente.
+// aberta (ainda sem resposta) idêntica para a mesma US, tipo e motivo, devolve a existente de forma idempotente.
 func (s *Store) AbrirPendencia(ctx context.Context, coord *Coordenador, ref refs.US, tipo, texto, pane string) (Pendencia, error) {
 	if !contem(TiposPendencia, tipo) {
 		return Pendencia{}, uso(fmt.Sprintf("tipo %q inválido", tipo), "use "+strings.Join(TiposPendencia, ", "))
@@ -144,7 +183,7 @@ func (s *Store) AbrirPendencia(ctx context.Context, coord *Coordenador, ref refs
 		if alvo, err = operarUS(ctx, tx, ref, coord); err != nil {
 			return err
 		}
-		if exNum, ok, err := pendenciaAbertaIdenticaTx(ctx, tx, alvo.Projeto, alvo.Ref, tipo, texto, ""); err != nil {
+		if exNum, ok, err := pendenciaAbertaIdenticaTx(ctx, tx, alvo.Projeto, alvo.Ref, tipo, texto, "", ""); err != nil {
 			return err
 		} else if ok {
 			numero = exNum

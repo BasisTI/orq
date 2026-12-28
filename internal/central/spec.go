@@ -405,7 +405,7 @@ func (s *Store) AbrirValidacao(ctx context.Context, coord *Coordenador, ref refs
 			return err
 		}
 		titulo := TituloValidacao(alvo.Ref)
-		if exNum, ok, err := pendenciaAbertaIdenticaTx(ctx, tx, alvo.Projeto, alvo.Ref, "validacao", titulo, sha); err != nil {
+		if exNum, ok, err := pendenciaAbertaIdenticaTx(ctx, tx, alvo.Projeto, alvo.Ref, "validacao", titulo, "", sha); err != nil {
 			return err
 		} else if ok {
 			numero = exNum

@@ -164,7 +164,7 @@ func (s *Store) ResolverCoord(ctx context.Context, r Resolucao) (Coordenador, er
 }
 
 func resolverCoord(ctx context.Context, q querier, r Resolucao) (Coordenador, error) {
-	registrar := "registre com orq coord registrar <nome>"
+	registrar := "registre com orq coord registrar <nome> --modelo <id>"
 	for _, nome := range []string{r.Flag, r.EnvCoord} {
 		if nome == "" {
 			continue

@@ -194,7 +194,7 @@ func (s *Store) RegistrarPendencia(ctx context.Context, n NovaPendencia) (Result
 			return uso(fmt.Sprintf("detalhe com %d bytes; o máximo é %d", len(n.Detalhe), LimiteDetalhe), "")
 		}
 		if !ehLote {
-			if exNum, ok, err := pendenciaAbertaIdenticaTx(ctx, tx, alvo.Projeto, alvo.Ref, n.Tipo, n.Titulo, n.SHA); err != nil {
+			if exNum, ok, err := pendenciaAbertaIdenticaTx(ctx, tx, alvo.Projeto, alvo.Ref, n.Tipo, n.Titulo, n.Detalhe, n.SHA); err != nil {
 				return err
 			} else if ok {
 				numero = exNum

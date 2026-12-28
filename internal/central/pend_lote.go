@@ -590,7 +590,7 @@ func classificarItemParaResolucao(itemCodigo string, opJSON string, opResp sql.N
 		return itemResolucaoInconclusivo, 0
 	}
 	a := classificarOpcao(o, "")
-	if a.Coerente {
+	if a.Coerente && a.Acao != AcaoDecisaoNegocio {
 		if a.Efeito == EfeitoVeto || a.Efeito == EfeitoNenhum {
 			return itemResolucaoVetadoOuAdiado, 0
 		}

@@ -128,7 +128,7 @@ func classificarOpcao(o Opcao, classe string) AcaoOpcao {
 	acao := strings.ToLower(strings.TrimSpace(o.Acao))
 	if acao == AcaoDecisaoNegocio {
 		t := normalizarTituloCatalogo(o.Titulo)
-		if t == "" || strings.Contains(t, "?") {
+		if t == "" || strings.Contains(t, "?") || strings.Contains(o.Descricao, "?") {
 			return AcaoOpcao{Efeito: EfeitoInconclusivo, Tipada: true}
 		}
 		return AcaoOpcao{Acao: AcaoDecisaoNegocio, Efeito: EfeitoResolveEpisodio, Coerente: true, Tipada: true}
@@ -236,7 +236,8 @@ func efeitoVetoDaEscolha(resposta sql.NullString, opcao sql.NullInt64, opcoesJSO
 		return true, ""
 	}
 	a := classificarOpcao(o, "")
-	if !a.Coerente {
+	// decisao_negocio é texto livre de negócio: nunca desarma o veto conservador de intervenção.
+	if !a.Coerente || a.Acao == AcaoDecisaoNegocio {
 		return true, ""
 	}
 	return a.Efeito == EfeitoVeto, a.Acao

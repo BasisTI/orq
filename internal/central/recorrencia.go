@@ -482,7 +482,9 @@ func avaliarClasseDeAchados(prURL, classe string, achados []AchadoRevisao, dec *
 	sort.Strings(modelos)
 
 	// Natureza efetiva: episódio aberto existente NUNCA muda de natureza por omissão ou replay.
-	// Sem episódio aberto e sem --natureza explícita, o padrão é sempre técnica (US #188).
+	// Sem episódio aberto e sem --natureza explícita, o padrão para novas ocorrências é sempre
+	// técnica (US #188); para episódio já resolvido sem novas ocorrências (ocApos == 0), preserva
+	// a natureza histórica do episódio resolvido na leitura.
 	natureza := naturezaPedido
 	if dec != nil && dec.Status == StatusDecisaoClasseAberta && dec.Natureza != "" {
 		natureza = dec.Natureza

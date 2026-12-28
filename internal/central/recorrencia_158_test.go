@@ -1217,8 +1217,8 @@ func TestR3MatrizCompletaNoveClasses(t *testing.T) {
 // P7/B5 (consumo sem versão e chave futura recusados sem suprimir v2),
 // P5/S4 (disputa exclusiva daemon vs espera na mesma reserva e após incerta).
 func TestR4MatrizSeteClassesRedesenho(t *testing.T) {
-	// --- P2/B8: humana em R1 e R2 + omissão na R3 NÃO é reconciliável como legada ---
-	t.Run("P2_B8_omissao_r3_apos_humanas", func(t *testing.T) {
+	// --- P2/B8: episódio humano criado em v16 NÃO é reconciliável como legado ---
+	t.Run("P2_B8_humana_v16_nao_reconciliavel", func(t *testing.T) {
 		s, ctx, coord, _, us := prepararAmbienteRetomada(t, 161)
 		pr := "https://github.com/BasisTI/orq/pull/301"
 		var esc string

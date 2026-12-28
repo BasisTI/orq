@@ -36,8 +36,8 @@ func TestIntegracaoS8S9IntervencaoEReconciliacaoP2(t *testing.T) {
 		return out
 	}
 
-	mustOK("coord", "registrar", "coord-145", "--pane", "wA:p1", "--projeto", "orq")
-	mustOK("coord", "registrar", "coord-outro", "--pane", "wA:p2", "--projeto", "orq")
+	mustOK("coord", "registrar", "coord-145", "--pane", "wA:p1", "--projeto", "orq", "--modelo", "gemini-4-neon-medium")
+	mustOK("coord", "registrar", "coord-outro", "--pane", "wA:p2", "--projeto", "orq", "--modelo", "gemini-4-neon-medium")
 	ondaOut := mustOK("onda", "criar", "Onda S8 S9", "--nome", "s8-s9", "--us", "145", "--ate", "mr-pronta", "--ordem", "livre")
 	var onda struct {
 		ID int64 `json:"id"`
