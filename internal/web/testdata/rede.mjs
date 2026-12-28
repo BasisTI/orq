@@ -159,7 +159,8 @@ if (caso === 'pendurado') {
   await enviar(pagina, 'nuvem-78-2');
   await pagina.waitForTimeout(600);
   const antes = await solto(pagina, 'nuvem-78-1');
-  if (!antes.botao || !antes.readOnly) falha('pendurado: o formulário em voo não ficou travado antes do timeout');
+  if (!antes.botao) falha('pendurado: o botão do formulário em voo não ficou desabilitado antes do timeout');
+  if (antes.readOnly) falha('pendurado: o texto ficou travado durante o envio');
   await pagina.waitForFunction(() => document.querySelector('#pend-nuvem-78-1 .erro')?.textContent.trim(), null, { timeout: 8000 }).catch(() => {});
   await pagina.waitForFunction(() => !document.querySelector('#lista-esp #pend-nuvem-78-2'), null, { timeout: 8000 }).catch(() => {});
   await pagina.waitForTimeout(300);

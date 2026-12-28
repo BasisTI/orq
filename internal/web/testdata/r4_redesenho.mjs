@@ -29,24 +29,44 @@ const ciclo = async (pagina) => {
   return new URL(resp.url()).searchParams.get('comp');
 };
 
-const foto = (pagina) => pagina.evaluate(() => {
-  const ids = [...document.querySelectorAll('#lista-esp > details.pend')].map((p) => p.id);
-  return {
-    url: location.pathname + location.search,
-    itens: ids.length,
-    unicos: new Set(ids).size,
-    ids,
-    nEsp: document.querySelector('#grupo-n-esp')?.textContent.trim(),
-    vazio: !document.querySelector('#vazio-esp')?.hidden,
-    pager: document.querySelector('#pend-pager')?.textContent.replace(/\s+/g, ' ').trim(),
-    aviso: document.querySelector('#aviso-lista')?.textContent.trim(),
-    compHidden: document.querySelector('#comp')?.value,
-    compDom: window.orqComposicaoPendencias ? window.orqComposicaoPendencias() : null,
-    vivos: document.querySelectorAll('#vivo').length,
-    csp: window.__csp,
-    htmx: window.__htmx,
-  };
+const compDoDom = (pagina) => pagina.evaluate(() => {
+  const cont = document.getElementById('pend-conteudo');
+  if (!cont) return null;
+  const aba = cont.getAttribute('data-aba') === 'historico' ? 'historico' : 'atuais';
+  const sec = aba === 'atuais' ? document.getElementById('pend-atuais-sec') : cont;
+  const pag = (sec && sec.getAttribute('data-pagina')) || cont.getAttribute('data-pagina') || '1';
+  const lista = document.getElementById(aba === 'historico' ? 'lista-hist' : 'lista-esp');
+  const itens = [];
+  if (lista) {
+    for (const d of lista.querySelectorAll(':scope > details.pend')) {
+      if (!d.id) continue;
+      itens.push(d.id + ':' + (d.getAttribute('data-estado') || '') + ':' + (d.getAttribute('data-versao') || '0'));
+    }
+  }
+  return 'a:' + aba + ';p:' + pag + ';i:' + itens.join(',');
 });
+
+const foto = async (pagina) => {
+  const f = await pagina.evaluate(() => {
+    const ids = [...document.querySelectorAll('#lista-esp > details.pend')].map((p) => p.id);
+    return {
+      url: location.pathname + location.search,
+      itens: ids.length,
+      unicos: new Set(ids).size,
+      ids,
+      nEsp: document.querySelector('#grupo-n-esp')?.textContent.trim(),
+      vazio: !document.querySelector('#vazio-esp')?.hidden,
+      pager: document.querySelector('#pend-pager')?.textContent.replace(/\s+/g, ' ').trim(),
+      aviso: document.querySelector('#aviso-lista')?.textContent.trim(),
+      compHidden: document.querySelector('#comp')?.value,
+      vivos: document.querySelectorAll('#vivo').length,
+      csp: window.__csp,
+      htmx: window.__htmx,
+    };
+  });
+  f.compDom = await compDoDom(pagina);
+  return f;
+};
 
 const checarParidadeESaude = (f, onde) => {
   if (f.itens !== f.unicos) falha(`${onde}: IDs duplicados no DOM (${f.itens} itens, ${f.unicos} unicos): ${f.ids.join(',')}`);
@@ -81,10 +101,10 @@ const enviarTexto = async (pagina, id, texto) => {
 {
   const { ctx, pagina } = await abrir({ clock: true });
   await pagina.goto(base + '/pendencias?aba=historico&projeto=retida', { waitUntil: 'networkidle' });
-  const p = await pagina.evaluate(() => ({
-    hidden: document.querySelector('#comp')?.value,
-    dom: window.orqComposicaoPendencias ? window.orqComposicaoPendencias() : null,
-  }));
+  const p = {
+    hidden: await pagina.evaluate(() => document.querySelector('#comp')?.value),
+    dom: await compDoDom(pagina),
+  };
   if (!p.dom || p.dom !== p.hidden) falha(`paridade Historico inicial: dom=${p.dom} hidden=${p.hidden}`);
   const compVivo = await ciclo(pagina);
   if (compVivo !== p.dom) falha(`paridade Historico /vivo: enviado=${compVivo} dom=${p.dom}`);
