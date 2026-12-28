@@ -343,7 +343,7 @@ func (a *App) despachoExecutarCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			catAgy, err := carregarCatalogoAgyCLI(catalogoAgyPath, versaoAgy)
+			catAgy, err := carregarCatalogoAgyCLI(catalogoAgyPath)
 			if err != nil {
 				return err
 			}
@@ -422,8 +422,8 @@ func (a *App) despachoExecutarCmd() *cobra.Command {
 	cmd.Flags().StringVar(&modeloObs, "modelo-observado", "", "modelo real observado no pane")
 	cmd.Flags().StringVar(&esforcoObs, "esforco-observado", "", "esforço real observado no pane")
 	cmd.Flags().StringVar(&familiaObs, "familia-observada", "", "família real observada no pane")
-	cmd.Flags().StringVar(&catalogoAgyPath, "catalogo-agy-arquivo", "", "arquivo local com saída oficial de `agy models` para correspondência única sem rede")
-	cmd.Flags().StringVar(&versaoAgy, "versao-agy", "", "versão efetivamente identificada do agy para validar --catalogo-agy-arquivo")
+	cmd.Flags().StringVar(&catalogoAgyPath, "catalogo-agy-arquivo", "", "artefato local gerado por `agy --version` + `agy models` (versão lida do próprio arquivo, sem rede)")
+	cmd.Flags().StringVar(&versaoAgy, "versao-agy", "", "versão ativa efetivamente identificada do agy (comparada com a versão contida no artefato)")
 	cmd.Flags().StringVar(&herdrWorkers, "herdr-workers", "", "caminho absoluto de herdr-workers.sh")
 	cmd.Flags().StringVar(&codexHooks, "codex-hooks", "", "caminho absoluto de codex-confiar-hooks.sh")
 	cmd.Flags().BoolVar(&exigePrevia, "exige-previa", false, "indica que a US exige etapa prévia consolidada")
@@ -528,7 +528,7 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			catAgyTr, err := carregarCatalogoAgyCLI(catalogoAgyPath, versaoAgy)
+			catAgyTr, err := carregarCatalogoAgyCLI(catalogoAgyPath)
 			if err != nil {
 				return err
 			}
@@ -639,8 +639,8 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 	cmd.Flags().StringVar(&promptSuc, "prompt-sucessor", "", "texto do prompt do sucessor")
 	cmd.Flags().StringVar(&modeloObsSuc, "modelo-observado-sucessor", "", "modelo real observado no pane do sucessor (conferência manual assistida; nunca apaga conflito/ambiguidade)")
 	cmd.Flags().StringVar(&esforcoObsSuc, "esforco-observado-sucessor", "", "esforço real observado no pane do sucessor (conferência manual assistida)")
-	cmd.Flags().StringVar(&catalogoAgyPath, "catalogo-agy-arquivo", "", "arquivo local com saída oficial de `agy models` para correspondência única sem rede")
-	cmd.Flags().StringVar(&versaoAgy, "versao-agy", "", "versão efetivamente identificada do agy para validar --catalogo-agy-arquivo")
+	cmd.Flags().StringVar(&catalogoAgyPath, "catalogo-agy-arquivo", "", "artefato local gerado por `agy --version` + `agy models` (versão lida do próprio arquivo, sem rede)")
+	cmd.Flags().StringVar(&versaoAgy, "versao-agy", "", "versão ativa efetivamente identificada do agy (comparada com a versão contida no artefato)")
 	cmd.Flags().IntVar(&promptTimeoutMS, "prompt-timeout-ms", 60000, "timeout em ms do envio do prompt")
 	cmd.Flags().StringSliceVar(&execModelos, "executor-modelo", nil, "modelo de executor do delta (repetível)")
 	cmd.Flags().StringSliceVar(&execFamilias, "executor-familia", nil, "família de executor do delta (repetível)")
@@ -684,7 +684,7 @@ func parseItensAplicados(brutos []string) ([]central.ItemAplicadoLote, error) {
 	return out, nil
 }
 
-func carregarCatalogoAgyCLI(caminho, versao string) (*despacho.CatalogoAgy, error) {
+func carregarCatalogoAgyCLI(caminho string) (*despacho.CatalogoAgy, error) {
 	p := strings.TrimSpace(caminho)
 	if p == "" {
 		return nil, nil
@@ -693,5 +693,5 @@ func carregarCatalogoAgyCLI(caminho, versao string) (*despacho.CatalogoAgy, erro
 	if err != nil {
 		return nil, usoErr("não li --catalogo-agy-arquivo %q: %v", p, err)
 	}
-	return despacho.ParseCatalogoAgyModels(versao, string(b)), nil
+	return despacho.ParseCatalogoAgyModels(string(b)), nil
 }

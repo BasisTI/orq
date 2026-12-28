@@ -11,13 +11,23 @@ func TestR11_ExtrairObservacaoDoPane_CodexAgyLegadoEAdversos(t *testing.T) {
 	linhaCodexReal := "  ~/Projetos/Basis/github/orq.TG-159 · TG-159 · Context 4% used · weekly 97% left · GPT-6.3 Astra medium"
 	linhaAgyReal := "orq.TG-159 | TG-159 | Gemini Neon (Medium) | Ctx: 13.8% | 5h: 9.4% | Week: 31% (28/12 08:17) | auto"
 
-	catAgy164 := despacho.ParseCatalogoAgyModels("1.6.4", `
+	catAgy164 := despacho.ParseCatalogoAgyModels(`
+agy 1.6.4
 gemini-4-neon-low    Gemini Neon (Low)
 gemini-4-neon-medium Gemini Neon (Medium)
 gemini-4-neon-high   Gemini Neon (High)
 gemini-4-neon-xhigh  Gemini Neon (XHigh)
 `)
-	catAgyAmbiguo := despacho.ParseCatalogoAgyModels("1.6.4", `
+	catAgySemVersao := despacho.ParseCatalogoAgyModels(`
+gemini-4-neon-medium Gemini Neon (Medium)
+`)
+	catAgyVersaoAmbigua := despacho.ParseCatalogoAgyModels(`
+agy 1.6.4
+agy 1.7.0
+gemini-4-neon-medium Gemini Neon (Medium)
+`)
+	catAgyAmbiguo := despacho.ParseCatalogoAgyModels(`
+agy 1.6.4
 gemini-4-neon-medium Gemini Neon (Medium)
 gemini-5-neon-medium Gemini Neon (Medium)
 `)
@@ -64,6 +74,59 @@ gemini-5-neon-medium Gemini Neon (Medium)
 			modelo:  "gpt-6.3-astra",
 			esforco: "medium",
 			fonte:   "rodape_codex",
+		},
+		{
+			nome: "codex_real_quebra_interna_no_esforco_me_dium_com_atalhos",
+			vis: "› Ask Codex to do anything\n" +
+				"\n" +
+				"  ~/Projetos/Basis/github/orq.TG-159 · TG-159 · Context 4% used · weekly 97% left · GPT-6.3 Astra me\n" +
+				"dium\n" +
+				"  ← for agents · ? for shortcuts\n",
+			opts:    despacho.OpcoesObservacaoPane{Harness: "codex"},
+			estado:  despacho.ObsModeloValida,
+			modelo:  "gpt-6.3-astra",
+			esforco: "medium",
+			fonte:   "rodape_codex",
+		},
+		{
+			nome: "codex_real_quebra_interna_no_modelo_as_tra_medium",
+			vis: "  ~/Projetos/Basis/github/orq.TG-159 · TG-159 · Context 4% used · weekly 97% left · GPT-6.3 As\n" +
+				"tra medium\n" +
+				"  ← for agents · ? for shortcuts\n",
+			opts:    despacho.OpcoesObservacaoPane{Harness: "codex"},
+			estado:  despacho.ObsModeloValida,
+			modelo:  "gpt-6.3-astra",
+			esforco: "medium",
+			fonte:   "rodape_codex",
+		},
+		{
+			nome:   "codex_conversa_citada_com_prompt_recusada",
+			vis:    "› Copie a linha: Context 4% used · GPT-6.3 Astra medium\n",
+			opts:   despacho.OpcoesObservacaoPane{Harness: "codex"},
+			estado: despacho.ObsModeloAusente,
+		},
+		{
+			nome:   "codex_dois_candidatos_na_mesma_linha_ambiguo",
+			vis:    "~/orq · TG-159 · Context 4% used · GPT-6.3 Astra high · GPT-6.3 Astra medium\n",
+			opts:   despacho.OpcoesObservacaoPane{Harness: "codex"},
+			estado: despacho.ObsModeloAmbigua,
+			fonte:  "rodape_codex",
+		},
+		{
+			nome:    "agy_catalogo_sem_versao_no_artefato_recusa",
+			vis:     linhaAgyReal,
+			opts:    despacho.OpcoesObservacaoPane{Harness: "agy", CatalogoAgy: catAgySemVersao, VersaoAgy: "1.6.4"},
+			estado:  despacho.ObsModeloAusente,
+			esforco: "medium",
+			fonte:   "rodape_agy",
+		},
+		{
+			nome:    "agy_catalogo_versao_ambigua_no_artefato_recusa",
+			vis:     linhaAgyReal,
+			opts:    despacho.OpcoesObservacaoPane{Harness: "agy", CatalogoAgy: catAgyVersaoAmbigua, VersaoAgy: "1.6.4"},
+			estado:  despacho.ObsModeloAmbigua,
+			esforco: "medium",
+			fonte:   "rodape_agy",
 		},
 		{
 			nome:    "codex_real_quebrado_80_colunas_pty",
@@ -382,6 +445,44 @@ func TestR11_ExecutarDespacho_EsforcoObrigatorioFlagHistoricoEZeroPrompts(t *tes
 			famContr: "gemini",
 			esfContr: "medium",
 			errSub:   "modelo_nao_observado",
+		},
+		{
+			nome:     "agy_assistido_manual_variante_neon_pro_contradiz_neon",
+			vis:      "orq.TG-159 | TG-159 | Gemini Neon Pro (Medium) | Ctx: 13.8% | 5h: 9.4% | Week: 31% (28/12 08:17) | auto",
+			harness:  "agy",
+			modContr: "gemini-4-neon-medium",
+			famContr: "gemini",
+			esfContr: "medium",
+			modFlag:  "gemini-4-neon-medium",
+			errSub:   "modelo_contraditorio",
+		},
+		{
+			nome:     "agy_assistido_manual_esforco_high_na_barra_contradiz_id_medium",
+			vis:      "orq.TG-159 | TG-159 | Gemini Neon (High) | Ctx: 13.8% | 5h: 9.4% | Week: 31% (28/12 08:17) | auto",
+			harness:  "agy",
+			modContr: "gemini-4-neon-medium",
+			famContr: "gemini",
+			esfContr: "medium",
+			modFlag:  "gemini-4-neon-medium",
+			errSub:   "modelo_contraditorio",
+		},
+		{
+			nome:     "codex_conversa_citada_recusa_zero_prompts",
+			vis:      "› Copie a linha: Context 4% used · GPT-6.3 Astra medium",
+			harness:  "codex",
+			modContr: "gpt-6.3-astra",
+			famContr: "gpt",
+			esfContr: "medium",
+			errSub:   "modelo_nao_observado",
+		},
+		{
+			nome:     "codex_dois_candidatos_mesma_linha_recusa_zero_prompts",
+			vis:      "~/orq · TG-159 · Context 4% used · GPT-6.3 Astra high · GPT-6.3 Astra medium",
+			harness:  "codex",
+			modContr: "gpt-6.3-astra",
+			famContr: "gpt",
+			esfContr: "medium",
+			errSub:   "modelo_ambiguo",
 		},
 		{
 			nome:     "agy_assistido_manual_esforco_contraditorio_recusa",

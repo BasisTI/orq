@@ -91,6 +91,19 @@ Verifica:
 - **Despacho headless (ressalva D4 vs CA2):** workers são lançados headless via RPC `terminal.run` (`outlive_parent: true`, `no_notify: true`, `keep: false`, `rm: false`, `env` preservando `AI_MEMORY_SESSION_ORIGIN=automation`, `AI_MEMORY_AUTO_HANDOFF=off`, `TMPDIR` e `GLAB_CONFIG_DIR`) no `core_id` confirmado do coordenador, agrupados por labels `orq.*` e abertos sob demanda no `herdr-app` sem roubar foco. Conforme decisão D4, o `orq` não manipula abas/splits visuais no `herdr-app` (divergência frente à redação literal de CA2 registrada explicitamente).
 - **Limpeza segura:** restrita a terminal próprio com `keep=false` e `core_id` confirmado na mesma conexão (`terminal.kill` → aguarda `state == "finished"` → `terminal.rm`), preservando na menor dúvida.
 
+### Conferência independente de modelo/esforço e catálogo local do `agy` (opt-in)
+
+O parser da região ativa do pane (`internal/despacho/modelo_pane.go`) nunca executa subprocessos nem acessa a rede, nunca copia modelo ou esforço do contrato e nunca aceita correspondência por prefixo.
+
+- **Codex (`codex-cli 0.180.0`):** extrai ID integral e esforço diretamente do rodapé ativo (`... · Context N% used · weekly M% left · GPT-6.3 Astra medium`), inclusive com linha final de atalhos (`← for agents · ? for shortcuts`) ou quebra de coluna no PTY, recusando entradas citadas/conversa, múltiplos candidatos na mesma linha ou esforço divergente/ausente.
+- **`agy` (`agy 1.6.4`):** como a barra exibe apenas `<Nome> (<Esforço>)` sem o dígito de geração (ex.: `Gemini Neon (Medium)`), a resolução automática exige um artefato local gerado **explicitamente** (opt-in) contendo a própria versão do `agy` junto à saída de `agy models`:
+
+```bash
+{ agy --version; agy models; } > agy-catalogo.txt
+```
+
+Ao chamar `orq despacho executar` ou `orq despacho transicao`, passe `--catalogo-agy-arquivo agy-catalogo.txt` e `--versao-agy <versao-ativa-observada>`. O parser lê a versão do catálogo **exclusivamente** a partir do conteúdo do artefato (ex.: `agy 1.6.4`, `Antigravity CLI 1.6.4`, `versao: 1.6.4` ou `1.6.4`) e a compara com `--versao-agy`: versão ausente, ambígua (mais de uma versão no arquivo) ou divergente recusa o envio automático. Sem catálogo compatível, preserva-se a conferência manual assistida via `--modelo-observado` / `--modelo-observado-sucessor`, que continua validando família, variante e esforço contra a barra visível (recusando contradições como `Gemini Neon Pro (Medium)` contra `gemini-4-neon-medium`).
+
 ## Diagnóstico pré-ensaio de compatibilidade (`orq version` e `orq doctor`)
 
 Antes de qualquer ensaio ou D8 assistida, confira a compatibilidade de versões entre CLI, daemon, `hc` e a Central alvo:

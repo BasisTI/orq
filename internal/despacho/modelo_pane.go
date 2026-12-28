@@ -27,6 +27,7 @@ type ObservacaoModeloPane struct {
 	Modelo         string // ID canônico completo em minúsculas (ex.: "gpt-6.3-astra")
 	Esforco        string // esforço canônico em minúsculas (ex.: "medium"), quando observado
 	FamiliaParcial string // família observada na tela quando o rótulo omite versão (ex.: agy sem catálogo)
+	RotuloParcial  string // rótulo completo exibido na barra do agy (ex.: "Gemini Neon (Medium)")
 	Fonte          string // "rodape_codex" | "rodape_agy" | "rotulo_explicito"
 	Motivo         string // diagnóstico curto quando Estado != ObsModeloValida
 }
@@ -37,12 +38,13 @@ type EntradaCatalogoAgy struct {
 	Esforco string
 }
 
-// CatalogoAgy guarda o mapeamento oficial (sem rede) de rótulos da barra do agy para uma versão
-// efetivamente identificada (ex.: saída de `agy models` para agy 1.6.4).
-// Se mais de uma entrada corresponder ao mesmo rótulo, o parser recusa como ambíguo.
+// CatalogoAgy guarda o mapeamento oficial (sem rede) de rótulos da barra do agy extraído de um
+// artefato gerado por `agy --version` + `agy models`. A versão do catálogo deve constar no
+// próprio artefato (independente da versão ativa observada em `--versao-agy`).
 type CatalogoAgy struct {
-	Versao   string
-	Entradas map[string][]EntradaCatalogoAgy // chave: rótulo normalizado em minúsculas
+	Versao        string
+	VersaoAmbigua bool
+	Entradas      map[string][]EntradaCatalogoAgy // chave: rótulo normalizado em minúsculas
 }
 
 // OpcoesObservacaoPane parametriza o parser por harness e catálogo local verificado (sem rede).
@@ -61,9 +63,11 @@ var (
 	reRotuloInicio = regexp.MustCompile(`(?i)^(active\s+model|modelo\s+ativo|model|modelo)\s*[:=]\s*(.+)$`)
 	reEsforcoKv    = regexp.MustCompile(`(?i)^(?:effort|esforco|esforço)\s*[:=]\s*([a-z]+)$`)
 	reAgyRotulo    = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9 .-]*?)\s*\(([A-Za-z]+)\)$`)
-	reTeleCodex    = regexp.MustCompile(`(?i)\b(?:context\s+[0-9]+(?:\.[0-9]+)?%\s+used|weekly\s+[0-9]+(?:\.[0-9]+)?%\s+left|5h\s+[0-9]+(?:\.[0-9]+)?%\s+left|[0-9]+(?:\.[0-9]+)?%\s+(?:used|left))\b`)
+	reTeleCodexSeg = regexp.MustCompile(`(?i)^(?:context\s+[0-9]+(?:\.[0-9]+)?%\s+used|weekly\s+[0-9]+(?:\.[0-9]+)?%\s+left|5h\s+[0-9]+(?:\.[0-9]+)?%\s+left)$`)
 	reTeleAgy      = regexp.MustCompile(`(?i)^ctx\s*:`)
 	reChromeRodape = regexp.MustCompile(`(?i)^(?:(?:←|→|↑|↓|ctrl\+[a-z]|alt\+[a-z]|shift\+[a-z]|tab|esc|enter|\?)\s+(?:for\s+(?:agents|shortcuts|commands|help)|to\s+(?:interrupt|cancel|exit|quit|edit|submit|send)|cycles?\s+\w+)(?:\s*[·|•]\s*)?)+$`)
+	reVersaoAgyArt = regexp.MustCompile(`(?i)^(?:(?:agy(?:-cli)?|antigravity(?:\s+cli)?)\s+|(?:versao|versão|version|agy-version)\s*[:=]\s*)?v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z._-]+)?)(?:\s*\([^)]*\))?$`)
+	reNumGeracao   = regexp.MustCompile(`^[0-9]+(?:\.[0-9]+)*$`)
 )
 
 var esforcosValidosPane = map[string]bool{
@@ -115,20 +119,32 @@ func ehLinhaChromeRodapePane(l string) bool {
 	return reChromeRodape.MatchString(t)
 }
 
-// ParseCatalogoAgyModels constrói um CatalogoAgy offline a partir da saída textual de `agy models`
-// (sem rede e sem subprocesso). Aceita linhas no formato "<id> ... <Nome> (<Esforço>)" ou
-// "<Nome> (<Esforço>) -> <id>". Entradas duplicadas para o mesmo rótulo são acumuladas para que
-// o parser detecte e recuse ambiguidade.
-func ParseCatalogoAgyModels(versao, saida string) *CatalogoAgy {
+// ParseCatalogoAgyModels constrói um CatalogoAgy offline a partir do artefato gerado por
+// `agy --version` + `agy models` (sem rede e sem subprocesso). A versão do catálogo é extraída
+// exclusivamente do próprio artefato: ausente -> Versao==""; múltiplas versões distintas ->
+// VersaoAmbigua=true. Entradas duplicadas para o mesmo rótulo são acumuladas para detectar ambiguidade.
+func ParseCatalogoAgyModels(saida string) *CatalogoAgy {
 	cat := &CatalogoAgy{
-		Versao:   strings.TrimSpace(versao),
 		Entradas: map[string][]EntradaCatalogoAgy{},
 	}
 	reLinhaSeta := regexp.MustCompile(`^(.+?)\s*->\s*([a-z0-9._-]+)\s*$`)
 	reLinhaColunas := regexp.MustCompile(`^([a-z][a-z0-9._-]+)\s+(.+?\([A-Za-z]+\))\s*$`)
+	versoes := map[string]bool{}
 	for _, raw := range strings.Split(limparANSIPane(saida), "\n") {
 		l := strings.TrimSpace(raw)
 		if l == "" || strings.HasPrefix(l, "#") {
+			continue
+		}
+		if mv := reVersaoAgyArt.FindStringSubmatch(l); len(mv) == 2 {
+			v := strings.TrimSpace(mv[1])
+			if v != "" {
+				versoes[v] = true
+				if cat.Versao == "" {
+					cat.Versao = v
+				} else if !strings.EqualFold(cat.Versao, v) {
+					cat.VersaoAmbigua = true
+				}
+			}
 			continue
 		}
 		var rotulo, id string
@@ -152,7 +168,93 @@ func ParseCatalogoAgyModels(versao, saida string) *CatalogoAgy {
 		chave := strings.ToLower(rotulo)
 		cat.Entradas[chave] = append(cat.Entradas[chave], EntradaCatalogoAgy{Modelo: id, Esforco: esf})
 	}
+	if len(versoes) > 1 {
+		cat.VersaoAmbigua = true
+		cat.Versao = ""
+	}
 	return cat
+}
+
+// ValidarAssistenciaParcialAgy verifica se um modelo declarado manualmente (`--modelo-observado`
+// ou `--modelo-observado-sucessor`) é consistente com a barra visível do `agy` (família, variante
+// e esforço) e com a associação inversa do catálogo (quando fornecido), recusando que a declaração
+// assistida encubra uma variante distinta da mesma família (ex.: "Gemini Neon Pro (Medium)" vs
+// "gemini-4-neon-medium") (C7 R12).
+func ValidarAssistenciaParcialAgy(obs ObservacaoModeloPane, modDecl string, cat *CatalogoAgy) (bool, string) {
+	seg := strings.TrimSpace(obs.RotuloParcial)
+	mod := strings.ToLower(strings.TrimSpace(modDecl))
+	if seg == "" || mod == "" {
+		return true, ""
+	}
+	// 1. Verificação inversa no catálogo: se o ID declarado já está associado no catálogo a outro(s)
+	// rótulo(s) e nenhum deles coincide com a barra visível, há contradição direta.
+	if cat != nil && !cat.VersaoAmbigua && len(cat.Entradas) > 0 {
+		chaveObs := strings.ToLower(seg)
+		encontrouOutro := ""
+		coincide := false
+		for rotCat, lista := range cat.Entradas {
+			for _, ent := range lista {
+				if strings.EqualFold(ent.Modelo, mod) {
+					if rotCat == chaveObs {
+						coincide = true
+					} else if encontrouOutro == "" {
+						encontrouOutro = rotCat
+					}
+				}
+			}
+		}
+		if encontrouOutro != "" && !coincide {
+			return false, fmt.Sprintf("modelo declarado %q corresponde ao rótulo %q no catálogo, contradizendo a barra visível %q", modDecl, encontrouOutro, seg)
+		}
+	}
+
+	// 2. Consistência estrutural entre rótulo visível ("<Família> <Variante...> (<Esforço>)") e ID declarado.
+	m := reAgyRotulo.FindStringSubmatch(seg)
+	if len(m) != 3 {
+		return true, ""
+	}
+	tokensTela := strings.Fields(strings.ToLower(normalizarEspacosPane(m[1])))
+	esfTela := strings.ToLower(strings.TrimSpace(m[2]))
+	if len(tokensTela) < 2 {
+		return true, ""
+	}
+	famTela := tokensTela[0]
+	varTela := tokensTela[1:]
+
+	famDecl, okFam := central.FamiliaDe(mod)
+	if !okFam || !strings.EqualFold(famDecl.Chave, famTela) {
+		return false, fmt.Sprintf("modelo declarado %q contradiz a família visível na barra %q", modDecl, seg)
+	}
+	partesDecl := strings.Split(mod, "-")
+	if len(partesDecl) < 2 {
+		return false, fmt.Sprintf("modelo declarado %q não comprova variante compatível com %q", modDecl, seg)
+	}
+	// Remove prefixo da família, tokens numéricos de geração (ex.: "4") e esforço final (se presente).
+	restoDecl := partesDecl[1:]
+	esfDecl := ""
+	if len(restoDecl) > 0 && esforcosValidosPane[restoDecl[len(restoDecl)-1]] {
+		esfDecl = restoDecl[len(restoDecl)-1]
+		restoDecl = restoDecl[:len(restoDecl)-1]
+	}
+	if esfDecl != "" && esfTela != "" && !strings.EqualFold(esfDecl, esfTela) {
+		return false, fmt.Sprintf("modelo declarado %q (esforço %q) contradiz o esforço visível na barra %q", modDecl, esfDecl, seg)
+	}
+	var varDecl []string
+	for _, tk := range restoDecl {
+		if reNumGeracao.MatchString(tk) {
+			continue
+		}
+		varDecl = append(varDecl, tk)
+	}
+	if len(varDecl) != len(varTela) {
+		return false, fmt.Sprintf("modelo declarado %q (variante %q) contradiz a variante visível na barra %q", modDecl, strings.Join(varDecl, "-"), seg)
+	}
+	for i := range varTela {
+		if varDecl[i] != varTela[i] {
+			return false, fmt.Sprintf("modelo declarado %q (variante %q) contradiz a variante visível na barra %q", modDecl, strings.Join(varDecl, "-"), seg)
+		}
+	}
+	return true, ""
 }
 
 // ExtrairObservacaoDoPane extrai modelo e esforço ativos a partir da região mais recente do pane,
@@ -234,14 +336,24 @@ func ExtrairObservacaoDoPane(textoVisivel string, opts OpcoesObservacaoPane) Obs
 // juntarQuebraPTY recompõe uma única barra de estado quebrada pela largura do PTY (ex.: 80 colunas
 // em `hc` headless) sem jamais unir um rodapé completo seguido de linha de conversa.
 func juntarQuebraPTY(prev, cur, harness string, opts OpcoesObservacaoPane) (ObservacaoModeloPane, bool) {
-	if utf8.RuneCountInString(prev) < 72 || strings.TrimSpace(cur) == "" {
+	if utf8.RuneCountInString(prev) < 60 || strings.TrimSpace(cur) == "" {
 		return ObservacaoModeloPane{}, false
 	}
-	// Quebra de rodapé Codex: a linha anterior contém · e não é sozinha um rodapé válido completo.
+	// Quebra de rodapé Codex:
+	// (a) a linha anterior contém · e não é sozinha um rodapé válido completo; OU
+	// (b) quebra no meio de palavra do modelo/esforço (ex.: "... · GPT-6.3 Astra me" + "dium"),
+	//     onde prev termina sem espaço, cur começa sem espaço com 1-2 tokens curtos sem pontuação
+	//     de prosa, prev não tinha esforço válido e a junção completa um rodapé válido com esforço.
 	if (harness == "" || harness == "codex") && strings.Contains(prev, "·") {
-		if prevObs, okPrev := classificarLinhaPane(prev, harness, opts); !okPrev || prevObs.Estado != ObsModeloValida {
+		prevObs, okPrev := classificarLinhaPane(prev, harness, opts)
+		if !okPrev || prevObs.Estado != ObsModeloValida {
 			junta := prev + cur
 			if obs, ok := classificarLinhaPane(junta, harness, opts); ok {
+				return obs, true
+			}
+		} else if prevObs.Esforco == "" && ehContinuacaoPalavraPTY(prev, cur) {
+			junta := prev + cur
+			if obs, ok := classificarLinhaPane(junta, harness, opts); ok && obs.Estado == ObsModeloValida && obs.Esforco != "" {
 				return obs, true
 			}
 		}
@@ -256,6 +368,30 @@ func juntarQuebraPTY(prev, cur, harness string, opts OpcoesObservacaoPane) (Obse
 		}
 	}
 	return ObservacaoModeloPane{}, false
+}
+
+func ehContinuacaoPalavraPTY(prev, cur string) bool {
+	if prev == "" || cur == "" {
+		return false
+	}
+	ultPrev, _ := utf8.DecodeLastRuneInString(prev)
+	priCur, _ := utf8.DecodeRuneInString(cur)
+	if unicode.IsSpace(ultPrev) || unicode.IsSpace(priCur) {
+		return false
+	}
+	if strings.ContainsAny(cur, ":,!?;\"'`<>[]{}()") {
+		return false
+	}
+	tokens := strings.Fields(cur)
+	if len(tokens) == 0 || len(tokens) > 2 {
+		return false
+	}
+	for _, tk := range tokens {
+		if !reTokenModelo.MatchString(tk) || utf8.RuneCountInString(tk) > 24 {
+			return false
+		}
+	}
+	return true
 }
 
 func classificarLinhaPane(linha, harness string, opts OpcoesObservacaoPane) (ObservacaoModeloPane, bool) {
@@ -284,19 +420,54 @@ func classificarLinhaPane(linha, harness string, opts OpcoesObservacaoPane) (Obs
 }
 
 func ehLinhaRodapeCodex(linha string) bool {
-	if !strings.Contains(linha, "·") {
+	t := strings.TrimSpace(linha)
+	if t == "" || !strings.Contains(t, "·") {
 		return false
 	}
-	partes := strings.Split(linha, "·")
-	if len(partes) < 2 {
+	// Recusa prompts de conversa, citações ou listas (ex.: "› Copie a linha: Context 4% used · GPT-6.3 Astra medium").
+	pri, _ := utf8.DecodeRuneInString(t)
+	switch pri {
+	case '›', '>', '"', '\'', '`', '$', '#', '-', '*', '•', '│', '|':
+		return false
+	}
+	rawPartes := strings.Split(t, "·")
+	var partes []string
+	for _, p := range rawPartes {
+		s := strings.TrimSpace(p)
+		if s != "" {
+			partes = append(partes, s)
+		}
+	}
+	if len(partes) < 3 {
 		return false
 	}
 	for _, p := range partes {
-		if reTeleCodex.MatchString(strings.TrimSpace(p)) {
+		if reTeleCodexSeg.MatchString(p) {
 			return true
 		}
 	}
 	return false
+}
+
+func ehSegmentoCandidatoModeloCodex(seg string) bool {
+	s := strings.TrimSpace(seg)
+	if s == "" || reTeleCodexSeg.MatchString(s) {
+		return false
+	}
+	tokens := strings.Fields(s)
+	if len(tokens) == 0 {
+		return false
+	}
+	modTokens := tokens
+	if len(tokens) >= 2 && esforcosValidosPane[strings.ToLower(tokens[len(tokens)-1])] {
+		modTokens = tokens[:len(tokens)-1]
+	}
+	if len(modTokens) == 0 {
+		return false
+	}
+	cand := strings.ToLower(strings.Join(modTokens, "-"))
+	_, ok := central.FamiliaDe(cand)
+	return ok
 }
 
 func parseRodapeCodex(linha string) ObservacaoModeloPane {
@@ -308,16 +479,30 @@ func parseRodapeCodex(linha string) ObservacaoModeloPane {
 			partes = append(partes, t)
 		}
 	}
-	if len(partes) < 2 {
+	if len(partes) < 3 {
 		return ObservacaoModeloPane{
 			Estado: ObsModeloInvalida,
 			Fonte:  "rodape_codex",
 			Motivo: "rodapé Codex truncado sem segmento de modelo",
 		}
 	}
+	// Recusa múltiplos candidatos de modelo na mesma linha (ex.: "... · GPT-6.3 Astra high · GPT-6.3 Astra medium").
+	candidatos := 0
+	for _, p := range partes[1:] {
+		if ehSegmentoCandidatoModeloCodex(p) {
+			candidatos++
+		}
+	}
+	if candidatos > 1 {
+		return ObservacaoModeloPane{
+			Estado: ObsModeloAmbigua,
+			Fonte:  "rodape_codex",
+			Motivo: fmt.Sprintf("múltiplos candidatos de modelo no mesmo rodapé Codex (%d)", candidatos),
+		}
+	}
 	segModelo := partes[len(partes)-1]
 	// Se o último segmento ainda for telemetria (ex.: rodapé cortado antes do modelo), é inválido.
-	if reTeleCodex.MatchString(segModelo) {
+	if reTeleCodexSeg.MatchString(segModelo) {
 		return ObservacaoModeloPane{
 			Estado: ObsModeloInvalida,
 			Fonte:  "rodape_codex",
@@ -471,13 +656,24 @@ func parseRodapeAgy(linha string, opts OpcoesObservacaoPane) ObservacaoModeloPan
 	// Sem catálogo oficial verificado para a versão efetivamente identificada do agy,
 	// não infere geração ausente (preserva conferência manual assistida / recusa automática).
 	versaoObs := strings.TrimSpace(opts.VersaoAgy)
+	if opts.CatalogoAgy != nil && opts.CatalogoAgy.VersaoAmbigua {
+		return ObservacaoModeloPane{
+			Estado:         ObsModeloAmbigua,
+			Esforco:        esf,
+			FamiliaParcial: famParcial,
+			RotuloParcial:  seg,
+			Fonte:          "rodape_agy",
+			Motivo:         "catálogo do agy contém múltiplas versões conflitantes no mesmo artefato",
+		}
+	}
 	if opts.CatalogoAgy == nil || strings.TrimSpace(opts.CatalogoAgy.Versao) == "" || versaoObs == "" {
 		return ObservacaoModeloPane{
 			Estado:         ObsModeloAusente,
 			Esforco:        esf,
 			FamiliaParcial: famParcial,
+			RotuloParcial:  seg,
 			Fonte:          "rodape_agy",
-			Motivo:         fmt.Sprintf("barra do agy exibe %q sem geração explícita e sem catálogo verificado para a versão ativa", seg),
+			Motivo:         fmt.Sprintf("barra do agy exibe %q sem geração explícita e sem catálogo com versão própria verificada", seg),
 		}
 	}
 	if !strings.EqualFold(versaoObs, strings.TrimSpace(opts.CatalogoAgy.Versao)) {
@@ -485,8 +681,9 @@ func parseRodapeAgy(linha string, opts OpcoesObservacaoPane) ObservacaoModeloPan
 			Estado:         ObsModeloAusente,
 			Esforco:        esf,
 			FamiliaParcial: famParcial,
+			RotuloParcial:  seg,
 			Fonte:          "rodape_agy",
-			Motivo:         fmt.Sprintf("versão ativa do agy (%q) não corresponde ao catálogo verificado (%q)", versaoObs, opts.CatalogoAgy.Versao),
+			Motivo:         fmt.Sprintf("versão ativa do agy (%q) não corresponde à versão do artefato de catálogo (%q)", versaoObs, opts.CatalogoAgy.Versao),
 		}
 	}
 
@@ -497,6 +694,7 @@ func parseRodapeAgy(linha string, opts OpcoesObservacaoPane) ObservacaoModeloPan
 			Estado:         ObsModeloAusente,
 			Esforco:        esf,
 			FamiliaParcial: famParcial,
+			RotuloParcial:  seg,
 			Fonte:          "rodape_agy",
 			Motivo:         fmt.Sprintf("rótulo %q sem correspondência no catálogo verificado do agy %s", seg, versaoObs),
 		}
@@ -506,6 +704,7 @@ func parseRodapeAgy(linha string, opts OpcoesObservacaoPane) ObservacaoModeloPan
 			Estado:         ObsModeloAmbigua,
 			Esforco:        esf,
 			FamiliaParcial: famParcial,
+			RotuloParcial:  seg,
 			Fonte:          "rodape_agy",
 			Motivo:         fmt.Sprintf("rótulo %q possui %d correspondências ambíguas no catálogo do agy %s", seg, len(entradas), versaoObs),
 		}
@@ -523,6 +722,7 @@ func parseRodapeAgy(linha string, opts OpcoesObservacaoPane) ObservacaoModeloPan
 		Modelo:         strings.ToLower(strings.TrimSpace(ent.Modelo)),
 		Esforco:        esf,
 		FamiliaParcial: famParcial,
+		RotuloParcial:  seg,
 		Fonte:          "rodape_agy",
 	}
 }

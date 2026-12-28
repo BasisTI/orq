@@ -240,12 +240,39 @@ done
 		Escolhido:         &central.ModeloContrato{Alias: "revisao-padrao", Harness: "codex", Modelo: "gpt-6.3-astra", Esforco: "medium", Familia: "gpt"},
 	}
 	catAgyFile := filepath.Join(root, "agy-models-1.6.4.txt")
-	if err := os.WriteFile(catAgyFile, []byte("gemini-4-neon-medium Gemini Neon (Medium)\n"), 0o600); err != nil {
+	if err := os.WriteFile(catAgyFile, []byte("agy 1.6.4\ngemini-4-neon-medium Gemini Neon (Medium)\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	catAgy164, err := carregarCatalogoAgyCLI(catAgyFile, "1.6.4")
+	catAgy164, err := carregarCatalogoAgyCLI(catAgyFile)
 	if err != nil {
 		t.Fatalf("carregarCatalogoAgyCLI: %v", err)
+	}
+	if catAgy164.Versao != "1.6.4" || catAgy164.VersaoAmbigua {
+		t.Fatalf("versão extraída do artefato inesperada: %+v", catAgy164)
+	}
+	// Sério 1 (R12): prova que mudar apenas --versao-agy para 1.7.0 ou "desconhecida" contra o mesmo
+	// artefato 1.6.4 (carregado via carregarCatalogoAgyCLI) recusa resolução automática!
+	for _, versaoErrada := range []string{"1.7.0", "desconhecida", ""} {
+		obsVer := despacho.ExtrairObservacaoDoPane(linhaAgyReal, despacho.OpcoesObservacaoPane{
+			Harness: "agy", CatalogoAgy: catAgy164, VersaoAgy: versaoErrada,
+		})
+		if obsVer.Estado != despacho.ObsModeloAusente {
+			t.Fatalf("versaoAgy=%q contra artefato 1.6.4 deveria recusar (ausente), obtive: %+v", versaoErrada, obsVer)
+		}
+	}
+	// Artefato sem versão própria também deve recusar mesmo com --versao-agy 1.6.4.
+	catSemVerFile := filepath.Join(root, "agy-models-sem-versao.txt")
+	if err := os.WriteFile(catSemVerFile, []byte("gemini-4-neon-medium Gemini Neon (Medium)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	catSemVer, err := carregarCatalogoAgyCLI(catSemVerFile)
+	if err != nil {
+		t.Fatalf("carregarCatalogoAgyCLI sem versão: %v", err)
+	}
+	if obsSV := despacho.ExtrairObservacaoDoPane(linhaAgyReal, despacho.OpcoesObservacaoPane{
+		Harness: "agy", CatalogoAgy: catSemVer, VersaoAgy: "1.6.4",
+	}); obsSV.Estado != despacho.ObsModeloAusente {
+		t.Fatalf("artefato sem versão deveria recusar, obtive: %+v", obsSV)
 	}
 
 	envWorker := map[string]string{
@@ -407,6 +434,28 @@ done
 		VersaoAgy:           "1.6.4",
 		RaizesLimpeza:       limpeza.Raizes{Trabalho: trabDir, Tmp: tmpLimpeza},
 	}
+	// 3a. Controle Sério 1 (R12) em hc real: mesma volta com artefato 1.6.4 mas --versao-agy 1.7.0
+	// deve recusar envio automático (aguardando_sucessor, 0 prompts para o 3o worker)!
+	optsVoltaErrada := optsVolta
+	optsVoltaErrada.VersaoAgy = "1.7.0"
+	for tent := 0; tent < 3; tent++ {
+		trErr, eErr := despacho.ExecutarTransicao(ctx, st, &coord, adTrans, optsVoltaErrada)
+		registrarTerminaisAtuais()
+		if eErr != nil && strings.Contains(eErr.Error(), "agente_ocupado") {
+			time.Sleep(350 * time.Millisecond)
+			continue
+		}
+		if trErr.Sucessor != nil && trErr.Sucessor.PromptEnviado {
+			t.Fatalf("Sério 1 R12: volta com artefato 1.6.4 e versaoAgy=1.7.0 NÃO podia enviar prompt: %+v", trErr)
+		}
+		time.Sleep(350 * time.Millisecond)
+	}
+	logsAntesVoltaOK, _ := filepath.Glob(filepath.Join(logDir, "*.log"))
+	if len(logsAntesVoltaOK) != 2 {
+		t.Fatalf("Sério 1 R12: esperava apenas 2 logs (exec1+rev1) enquanto versaoAgy=1.7.0 divergia do artefato 1.6.4, obtive %d", len(logsAntesVoltaOK))
+	}
+
+	// 3b. Agora com --versao-agy 1.6.4 compatível com o artefato 1.6.4: retoma e envia exatamente 1 prompt!
 	var trVolta despacho.ResultadoTransicaoLocal
 	for tent := 0; tent < 6; tent++ {
 		trVolta, err = despacho.ExecutarTransicao(ctx, st, &coord, adTrans, optsVolta)
@@ -442,9 +491,11 @@ done
 		}
 	}
 
-	// 4. Controle negativo em hc real (em US irmã orq/160 da mesma onda): Codex exibindo esforço
-	// divergente ("GPT-6.3 Astra high" + rodapé real com atalhos) contra contrato "gpt-6.3-astra" / "medium"
-	// deve recusar com divergencia_modelo e 0 prompts!
+	// 4. Controle negativo em hc real (em US irmã orq/160 da mesma onda):
+	// (a) Codex exibindo esforço divergente ("GPT-6.3 Astra high" + rodapé real com atalhos) contra contrato
+	//     "gpt-6.3-astra" / "medium" deve recusar com divergencia_modelo e 0 prompts;
+	// (b) Na volta/despacho agy com artefato 1.6.4 e --versao-agy 1.7.0 (divergente do artefato),
+	//     sem ModeloObservado, deve recusar com modelo_nao_observado e 0 prompts (Sério 1 R12).
 	usAdv := refs.US{Projeto: "orq", Ref: 160}
 	wtAdvDir := filepath.Join(root, "wt-adv")
 	if err := os.MkdirAll(wtAdvDir, 0o700); err != nil {

@@ -1339,15 +1339,14 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		})
 		return res, erroConflito("modelo_contraditorio", mot, "feche o pane ou alinhe o modelo real ao contrato antes de enviar")
 	}
-	if modFlag != "" && modPane == "" && obsPane.FamiliaParcial != "" {
-		if famDecl, okFam := central.FamiliaDe(modFlag); okFam && !strings.EqualFold(famDecl.Chave, obsPane.FamiliaParcial) {
-			mot := fmt.Sprintf("modelo declarado %q (família %q) contradiz a barra visível do pane (família %q)", modFlag, famDecl.Chave, obsPane.FamiliaParcial)
+	if modFlag != "" && modPane == "" && (obsPane.RotuloParcial != "" || obsPane.FamiliaParcial != "") {
+		if okParcial, motParcial := ValidarAssistenciaParcialAgy(obsPane, modFlag, opts.CatalogoAgy); !okParcial {
 			_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
 				ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
 				EtapaAtual: "conferencia_modelo", Estado: central.DespachoFalhaParcial,
-				MotivoErro: &mot,
+				MotivoErro: &motParcial,
 			})
-			return res, erroConflito("modelo_contraditorio", mot, "feche o pane ou alinhe o modelo real ao contrato antes de enviar")
+			return res, erroConflito("modelo_contraditorio", motParcial, "feche o pane ou alinhe o modelo real ao contrato antes de enviar")
 		}
 	}
 	if esfFlag != "" && esfPane != "" && !strings.EqualFold(esfFlag, esfPane) {
