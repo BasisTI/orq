@@ -306,7 +306,7 @@ func (a *App) despachoExecutarCmd() *cobra.Command {
 	var ciclo, rodada, tentativa, versao, promptTimeoutMS int
 	var papel, prURL, sha, contratoPath, ondaNome, repoDir, worktreeDir, branch, base, workspace string
 	var agenteNome, paneRotulo, pacotePath, promptTexto, glabDir, titular string
-	var modeloObs, esforcoObs, familiaObs string
+	var modeloObs, esforcoObs, familiaObs, catalogoAgyPath, versaoAgy string
 	var herdrWorkers, codexHooks string
 	var ttl time.Duration
 	var exigePrevia, previaAprovada bool
@@ -343,6 +343,10 @@ func (a *App) despachoExecutarCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			catAgy, err := carregarCatalogoAgyCLI(catalogoAgyPath, versaoAgy)
+			if err != nil {
+				return err
+			}
 			ad := a.resolverAdaptadoresDespachoParaOnda(ctx, st, coord, ondaID, herdrWorkers, "", "", codexHooks)
 			res, err := despacho.ExecutarDespacho(ctx, st, coord, ad, despacho.OpcoesExecutar{
 				US:               ref,
@@ -375,6 +379,8 @@ func (a *App) despachoExecutarCmd() *cobra.Command {
 				ModeloObservado:  modeloObs,
 				EsforcoObservado: esforcoObs,
 				FamiliaObservada: familiaObs,
+				CatalogoAgy:      catAgy,
+				VersaoAgy:        versaoAgy,
 				ExigePrevia:      exigePrevia,
 				PreviaAprovada:   previaAprovada,
 				ItensAplicados:   itensSel,
@@ -416,6 +422,8 @@ func (a *App) despachoExecutarCmd() *cobra.Command {
 	cmd.Flags().StringVar(&modeloObs, "modelo-observado", "", "modelo real observado no pane")
 	cmd.Flags().StringVar(&esforcoObs, "esforco-observado", "", "esforço real observado no pane")
 	cmd.Flags().StringVar(&familiaObs, "familia-observada", "", "família real observada no pane")
+	cmd.Flags().StringVar(&catalogoAgyPath, "catalogo-agy-arquivo", "", "arquivo local com saída oficial de `agy models` para correspondência única sem rede")
+	cmd.Flags().StringVar(&versaoAgy, "versao-agy", "", "versão efetivamente identificada do agy para validar --catalogo-agy-arquivo")
 	cmd.Flags().StringVar(&herdrWorkers, "herdr-workers", "", "caminho absoluto de herdr-workers.sh")
 	cmd.Flags().StringVar(&codexHooks, "codex-hooks", "", "caminho absoluto de codex-confiar-hooks.sh")
 	cmd.Flags().BoolVar(&exigePrevia, "exige-previa", false, "indica que a US exige etapa prévia consolidada")
@@ -431,6 +439,7 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 	var origem, prURL, sha, relatorio, ondaNome, veredito, achadosStr, causaRetorno, analiseIndep string
 	var agenteProd, paneProd, modeloProd, esforcoProd, familiaProd, titular string
 	var configOrq, repoDir, worktreeDir, branch, base, workspace, glabDirSuc, pacoteSuc, promptSuc string
+	var modeloObsSuc, esforcoObsSuc, catalogoAgyPath, versaoAgy string
 	var herdrWorkers, seletor, validador, codexHooks, achadosArquivo string
 	var execModelos, execFamilias, cotasEsgotadas, indisponiveis, achadosItens, itensAplicadosTr []string
 	var ttl time.Duration
@@ -519,6 +528,10 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			catAgyTr, err := carregarCatalogoAgyCLI(catalogoAgyPath, versaoAgy)
+			if err != nil {
+				return err
+			}
 			var resIDPtr, resGenPtr *int64
 			if resID > 0 {
 				resIDPtr = &resID
@@ -527,51 +540,55 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 				resGenPtr = &resGen
 			}
 			res, err := despacho.ExecutarTransicao(ctx, st, coord, ad, despacho.OpcoesTransicao{
-				US:                      ref,
-				OndaID:                  ondaID,
-				OndaNome:                ondaNome,
-				Ciclo:                   cicloPtr,
-				Rodada:                  rodada,
-				OrigemEtapa:             origem,
-				PRURL:                   prURL,
-				SHA:                     sha,
-				VersaoEntrega:           versao,
-				RelatorioArquivo:        relatorio,
-				InicioEpoch:             inicioEpoch,
-				ReservaProdutoraID:      resIDPtr,
-				ReservaProdutoraGeracao: resGenPtr,
-				ManterReservaProdutora:  manterReserva,
-				AgenteProdutor:          agenteProd,
-				PaneProdutor:            paneProd,
-				ModeloProdutor:          modeloProd,
-				EsforcoProdutor:         esforcoProd,
-				FamiliaProdutor:         familiaProd,
-				VereditoExplicito:       veredito,
-				AchadosContagem:         ach,
-				CausaRetorno:            causaRetorno,
-				AchadosLista:            achLista,
-				AnaliseIndependente:     analiseIndep,
-				ItensAplicados:          itensSelTr,
-				TitularExecucao:         titular,
-				ConfigOrquestrador:      configOrq,
-				RepoDir:                 repoDir,
-				WorktreeDir:             worktreeDir,
-				Branch:                  branch,
-				BranchBase:              base,
-				WorkspaceID:             workspace,
-				RaizesLimpeza:           raizes,
-				GlabConfigDirSucessor:   glabDirSuc,
-				PacoteSucessorCaminho:   pacoteSuc,
-				PromptSucessorTexto:     promptSuc,
-				PromptTimeoutMS:         promptTimeoutMS,
-				ExecutoresDeltaModelos:  execModelos,
-				ExecutoresDeltaFamilias: execFamilias,
-				CotasEsgotadas:          cotasEsgotadas,
-				Indisponiveis:           indisponiveis,
-				ModoAutonomo:            modoAutonomo,
-				AutorizacaoTirarDraft:   tirarDraft,
-				PrecondicaoPendente:     precondicaoPendente,
-				TTLReserva:              ttl,
+				US:                       ref,
+				OndaID:                   ondaID,
+				OndaNome:                 ondaNome,
+				Ciclo:                    cicloPtr,
+				Rodada:                   rodada,
+				OrigemEtapa:              origem,
+				PRURL:                    prURL,
+				SHA:                      sha,
+				VersaoEntrega:            versao,
+				RelatorioArquivo:         relatorio,
+				InicioEpoch:              inicioEpoch,
+				ReservaProdutoraID:       resIDPtr,
+				ReservaProdutoraGeracao:  resGenPtr,
+				ManterReservaProdutora:   manterReserva,
+				AgenteProdutor:           agenteProd,
+				PaneProdutor:             paneProd,
+				ModeloProdutor:           modeloProd,
+				EsforcoProdutor:          esforcoProd,
+				FamiliaProdutor:          familiaProd,
+				VereditoExplicito:        veredito,
+				AchadosContagem:          ach,
+				CausaRetorno:             causaRetorno,
+				AchadosLista:             achLista,
+				AnaliseIndependente:      analiseIndep,
+				ItensAplicados:           itensSelTr,
+				TitularExecucao:          titular,
+				ConfigOrquestrador:       configOrq,
+				RepoDir:                  repoDir,
+				WorktreeDir:              worktreeDir,
+				Branch:                   branch,
+				BranchBase:               base,
+				WorkspaceID:              workspace,
+				RaizesLimpeza:            raizes,
+				GlabConfigDirSucessor:    glabDirSuc,
+				PacoteSucessorCaminho:    pacoteSuc,
+				PromptSucessorTexto:      promptSuc,
+				PromptTimeoutMS:          promptTimeoutMS,
+				ModeloObservadoSucessor:  modeloObsSuc,
+				EsforcoObservadoSucessor: esforcoObsSuc,
+				CatalogoAgy:              catAgyTr,
+				VersaoAgy:                versaoAgy,
+				ExecutoresDeltaModelos:   execModelos,
+				ExecutoresDeltaFamilias:  execFamilias,
+				CotasEsgotadas:           cotasEsgotadas,
+				Indisponiveis:            indisponiveis,
+				ModoAutonomo:             modoAutonomo,
+				AutorizacaoTirarDraft:    tirarDraft,
+				PrecondicaoPendente:      precondicaoPendente,
+				TTLReserva:               ttl,
 			})
 			if err != nil {
 				return err
@@ -620,6 +637,10 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 	cmd.Flags().StringVar(&glabDirSuc, "glab-config-dir-sucessor", "", "GLAB_CONFIG_DIR do papel sucessor")
 	cmd.Flags().StringVar(&pacoteSuc, "pacote-sucessor", "", "caminho do pacote do sucessor")
 	cmd.Flags().StringVar(&promptSuc, "prompt-sucessor", "", "texto do prompt do sucessor")
+	cmd.Flags().StringVar(&modeloObsSuc, "modelo-observado-sucessor", "", "modelo real observado no pane do sucessor (conferência manual assistida; nunca apaga conflito/ambiguidade)")
+	cmd.Flags().StringVar(&esforcoObsSuc, "esforco-observado-sucessor", "", "esforço real observado no pane do sucessor (conferência manual assistida)")
+	cmd.Flags().StringVar(&catalogoAgyPath, "catalogo-agy-arquivo", "", "arquivo local com saída oficial de `agy models` para correspondência única sem rede")
+	cmd.Flags().StringVar(&versaoAgy, "versao-agy", "", "versão efetivamente identificada do agy para validar --catalogo-agy-arquivo")
 	cmd.Flags().IntVar(&promptTimeoutMS, "prompt-timeout-ms", 60000, "timeout em ms do envio do prompt")
 	cmd.Flags().StringSliceVar(&execModelos, "executor-modelo", nil, "modelo de executor do delta (repetível)")
 	cmd.Flags().StringSliceVar(&execFamilias, "executor-familia", nil, "família de executor do delta (repetível)")
@@ -661,4 +682,16 @@ func parseItensAplicados(brutos []string) ([]central.ItemAplicadoLote, error) {
 		out = append(out, it)
 	}
 	return out, nil
+}
+
+func carregarCatalogoAgyCLI(caminho, versao string) (*despacho.CatalogoAgy, error) {
+	p := strings.TrimSpace(caminho)
+	if p == "" {
+		return nil, nil
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil, usoErr("não li --catalogo-agy-arquivo %q: %v", p, err)
+	}
+	return despacho.ParseCatalogoAgyModels(versao, string(b)), nil
 }

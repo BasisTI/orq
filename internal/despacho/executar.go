@@ -55,6 +55,8 @@ type OpcoesExecutar struct {
 	ModeloObservado   string // observação independente do modelo real no pane (nunca inferido do contrato)
 	EsforcoObservado  string
 	FamiliaObservada  string
+	CatalogoAgy       *CatalogoAgy // catálogo oficial local sem rede para rótulos da barra do agy (C7 R11)
+	VersaoAgy         string       // versão efetivamente identificada do agy para validar CatalogoAgy
 	ExigePrevia       bool
 	PreviaAprovada    bool
 	// ItensAplicados é a seleção explícita (código e versão) dos itens de lote que este envio aplica (S4).
@@ -1288,12 +1290,46 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		}
 	}
 
-	// B3: NUNCA copia o modelo esperado e SEMPRE extrai o modelo do pane quando legível para recusar fontes contraditórias!
+	// B3 / C7 R11: NUNCA copia modelo nem esforço do contrato, NUNCA aceita por prefixo e
+	// SEMPRE extrai a região ativa do pane para recusar formato inválido, ambiguidade ou contradição!
 	modFlag := strings.TrimSpace(opts.ModeloObservado)
-	modPane := ""
+	esfFlag := strings.TrimSpace(opts.EsforcoObservado)
+	obsPane := ObservacaoModeloPane{Estado: ObsModeloAusente}
 	if verr == nil {
-		modPane = strings.TrimSpace(ExtrairModeloDoPane(vis))
+		obsPane = ExtrairObservacaoDoPane(vis, OpcoesObservacaoPane{
+			Harness:     opts.Contrato.Escolhido.Harness,
+			CatalogoAgy: opts.CatalogoAgy,
+			VersaoAgy:   opts.VersaoAgy,
+		})
 	}
+	// Uma flag nunca apaga observação inválida ou ambígua na região ativa do pane.
+	if obsPane.Estado == ObsModeloAmbigua {
+		mot := obsPane.Motivo
+		if mot == "" {
+			mot = "observação de modelo ambígua na região ativa do pane"
+		}
+		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+			EtapaAtual: "conferencia_modelo", Estado: central.DespachoFalhaParcial,
+			MotivoErro: &mot,
+		})
+		return res, erroConflito("modelo_ambiguo", mot, "feche o pane ambíguo ou confirme o estado ativo antes de enviar")
+	}
+	if obsPane.Estado == ObsModeloInvalida {
+		mot := obsPane.Motivo
+		if mot == "" {
+			mot = "formato de modelo inválido ou truncado na região ativa do pane"
+		}
+		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+			EtapaAtual: "conferencia_modelo", Estado: central.DespachoFalhaParcial,
+			MotivoErro: &mot,
+		})
+		return res, erroConflito("modelo_invalido", mot, "aguarde o rodapé íntegro ou relance o agente antes de enviar")
+	}
+
+	modPane := strings.TrimSpace(obsPane.Modelo)
+	esfPane := strings.TrimSpace(obsPane.Esforco)
 	if modFlag != "" && modPane != "" && !strings.EqualFold(modFlag, modPane) {
 		mot := fmt.Sprintf("modelo declarado %q contradiz o modelo observado no pane %q", modFlag, modPane)
 		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
@@ -1303,12 +1339,40 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		})
 		return res, erroConflito("modelo_contraditorio", mot, "feche o pane ou alinhe o modelo real ao contrato antes de enviar")
 	}
+	if modFlag != "" && modPane == "" && obsPane.FamiliaParcial != "" {
+		if famDecl, okFam := central.FamiliaDe(modFlag); okFam && !strings.EqualFold(famDecl.Chave, obsPane.FamiliaParcial) {
+			mot := fmt.Sprintf("modelo declarado %q (família %q) contradiz a barra visível do pane (família %q)", modFlag, famDecl.Chave, obsPane.FamiliaParcial)
+			_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+				ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+				EtapaAtual: "conferencia_modelo", Estado: central.DespachoFalhaParcial,
+				MotivoErro: &mot,
+			})
+			return res, erroConflito("modelo_contraditorio", mot, "feche o pane ou alinhe o modelo real ao contrato antes de enviar")
+		}
+	}
+	if esfFlag != "" && esfPane != "" && !strings.EqualFold(esfFlag, esfPane) {
+		mot := fmt.Sprintf("esforço declarado %q contradiz o esforço observado no pane %q", esfFlag, esfPane)
+		var modRef *string
+		if modPane != "" {
+			modRef = &modPane
+		}
+		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+			EtapaAtual: "conferencia_modelo", Estado: central.DespachoFalhaParcial,
+			ModeloObservado: modRef, MotivoErro: &mot,
+		})
+		return res, erroConflito("modelo_contraditorio", mot, "feche o pane ou alinhe o esforço real ao contrato antes de enviar")
+	}
+
 	modObs := modFlag
 	if modObs == "" {
 		modObs = modPane
 	}
 	if modObs == "" {
 		mot := "modelo efetivo não comprovado por observação independente no pane"
+		if obsPane.Motivo != "" {
+			mot = mot + ": " + obsPane.Motivo
+		}
 		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
 			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
 			EtapaAtual: "conferencia_modelo", Estado: central.DespachoFalhaParcial,
@@ -1316,9 +1380,10 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		})
 		return res, erroConflito("modelo_nao_observado", mot, "informe --modelo-observado ou confira a saída visível do pane")
 	}
-	esfObs := strings.TrimSpace(opts.EsforcoObservado)
+	// C7 R11: nunca copia opts.Contrato.Escolhido.Esforco; usa apenas esforço observado (flag ou pane).
+	esfObs := esfFlag
 	if esfObs == "" {
-		esfObs = opts.Contrato.Escolhido.Esforco
+		esfObs = esfPane
 	}
 	famObs := strings.TrimSpace(opts.FamiliaObservada)
 	if _, cerr := st.RegistrarConferenciaDespacho(ctx, coord, reserva.ID, opts.Contrato, central.IdentidadeObservada{

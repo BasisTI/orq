@@ -54,27 +54,30 @@ type OpcoesTransicao struct {
 	ItensAplicados          []central.ItemAplicadoLote // S4: itens de lote (código e versão) que o envio ao sucessor aplica
 	TitularExecucao         string
 	// Opções para despacho do sucessor (revisão independente ou correção r+1)
-	ConfigOrquestrador      string
-	RepoDir                 string
-	WorktreeDir             string
-	Branch                  string
-	BranchBase              string
-	WorkspaceID             string
-	RaizesLimpeza           limpeza.Raizes
-	GlabConfigDirSucessor   string
-	PacoteSucessorTexto     string
-	PacoteSucessorCaminho   string
-	PromptSucessorTexto     string
-	PromptTimeoutMS         int
-	ModeloObservadoSucessor string
-	ExecutoresDeltaModelos  []string
-	ExecutoresDeltaFamilias []string
-	CotasEsgotadas          []string
-	Indisponiveis           []string
-	ModoAutonomo            bool
-	AutorizacaoTirarDraft   bool
-	PrecondicaoPendente     bool
-	TTLReserva              time.Duration
+	ConfigOrquestrador       string
+	RepoDir                  string
+	WorktreeDir              string
+	Branch                   string
+	BranchBase               string
+	WorkspaceID              string
+	RaizesLimpeza            limpeza.Raizes
+	GlabConfigDirSucessor    string
+	PacoteSucessorTexto      string
+	PacoteSucessorCaminho    string
+	PromptSucessorTexto      string
+	PromptTimeoutMS          int
+	ModeloObservadoSucessor  string
+	EsforcoObservadoSucessor string
+	CatalogoAgy              *CatalogoAgy
+	VersaoAgy                string
+	ExecutoresDeltaModelos   []string
+	ExecutoresDeltaFamilias  []string
+	CotasEsgotadas           []string
+	Indisponiveis            []string
+	ModoAutonomo             bool
+	AutorizacaoTirarDraft    bool
+	PrecondicaoPendente      bool
+	TTLReserva               time.Duration
 }
 
 // ResultadoTransicaoLocal resume o desfecho verificável de `orq despacho transicao`.
@@ -796,6 +799,9 @@ func conduzirEntregaParaRevisao(ctx context.Context, st api.Central, coord *cent
 		PromptTexto:       opts.PromptSucessorTexto,
 		PromptTimeoutMS:   opts.PromptTimeoutMS,
 		ModeloObservado:   opts.ModeloObservadoSucessor,
+		EsforcoObservado:  opts.EsforcoObservadoSucessor,
+		CatalogoAgy:       opts.CatalogoAgy,
+		VersaoAgy:         opts.VersaoAgy,
 		RaizesLimpeza:     opts.RaizesLimpeza,
 		GlabConfigDir:     opts.GlabConfigDirSucessor,
 		ItensAplicados:    opts.ItensAplicados,
@@ -1138,6 +1144,9 @@ func conduzirPosRevisao(ctx context.Context, st api.Central, coord *central.Coor
 				PromptTexto:       opts.PromptSucessorTexto,
 				PromptTimeoutMS:   opts.PromptTimeoutMS,
 				ModeloObservado:   opts.ModeloObservadoSucessor,
+				EsforcoObservado:  opts.EsforcoObservadoSucessor,
+				CatalogoAgy:       opts.CatalogoAgy,
+				VersaoAgy:         opts.VersaoAgy,
 				RaizesLimpeza:     opts.RaizesLimpeza,
 				GlabConfigDir:     opts.GlabConfigDirSucessor,
 				ItensAplicados:    opts.ItensAplicados,
@@ -1360,6 +1369,9 @@ func conduzirPrimeiraTrocaTecnica(ctx context.Context, st api.Central, coord *ce
 		PromptTexto:       opts.PromptSucessorTexto,
 		PromptTimeoutMS:   opts.PromptTimeoutMS,
 		ModeloObservado:   opts.ModeloObservadoSucessor,
+		EsforcoObservado:  opts.EsforcoObservadoSucessor,
+		CatalogoAgy:       opts.CatalogoAgy,
+		VersaoAgy:         opts.VersaoAgy,
 		RaizesLimpeza:     opts.RaizesLimpeza,
 		GlabConfigDir:     opts.GlabConfigDirSucessor,
 		ItensAplicados:    opts.ItensAplicados,

@@ -820,29 +820,15 @@ func eConflito(err error, codigo string) bool {
 	return errors.As(err, &oe) && oe.Code == codigo
 }
 
-// ExtrairModeloDoPane procura o modelo ATIVO inequívoco no texto visível do pane (B3).
-// Nunca infere pelo alias, nunca copia o modelo esperado e não confunde histórico anterior com o modelo ativo:
-// - prioriza a ÚLTIMA linha com rótulo explícito (model:/modelo:/active model:/modelo ativo:);
-// - sem rótulo explícito, só aceita se houver um único modelo distinto no texto (múltiplos modelos sem rótulo = ambíguo -> "").
-var reModeloConhecidoPane = regexp.MustCompile(`(?i)\b(gemini-[0-9a-z._-]+|gpt-[0-9a-z._-]+|claude-[0-9a-z._-]+|deepseek-[0-9a-z._-]+|glm-[0-9a-z._-]+)\b`)
-var reModeloAtivoExplicito = regexp.MustCompile(`(?im)(?:^|[\s|•\-])(?:active\s+model|modelo\s+ativo|model|modelo)\s*[:=]\s*(gemini-[0-9a-z._-]+|gpt-[0-9a-z._-]+|claude-[0-9a-z._-]+|deepseek-[0-9a-z._-]+|glm-[0-9a-z._-]+)\b`)
-
+// ExtrairModeloDoPane procura o modelo ATIVO inequívoco na região ativa do pane (B3 / C7 R11).
+// Delega a ExtrairObservacaoDoPane (sem copiar o contrato, sem aceitar por prefixo e sem
+// ressuscitar linhas antigas quando o rodapé atual for inválido ou ambíguo).
 func ExtrairModeloDoPane(textoVisivel string) string {
-	expl := reModeloAtivoExplicito.FindAllStringSubmatch(textoVisivel, -1)
-	if len(expl) > 0 {
-		return strings.ToLower(strings.TrimSpace(expl[len(expl)-1][1]))
-	}
-	todos := reModeloConhecidoPane.FindAllStringSubmatch(textoVisivel, -1)
-	if len(todos) == 0 {
+	obs := ExtrairObservacaoDoPane(textoVisivel, OpcoesObservacaoPane{})
+	if obs.Estado != ObsModeloValida {
 		return ""
 	}
-	primeiro := strings.ToLower(strings.TrimSpace(todos[0][1]))
-	for _, m := range todos[1:] {
-		if strings.ToLower(strings.TrimSpace(m[1])) != primeiro {
-			return ""
-		}
-	}
-	return primeiro
+	return obs.Modelo
 }
 
 // validarOciosidadeProdutor verifica de forma unificada (B6) se as observações de estado e filhos

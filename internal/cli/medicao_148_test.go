@@ -1780,7 +1780,7 @@ func executarFluxoCandidato148(t *testing.T, ctx context.Context, u refs.US, op 
 		ReservaProdutoraID: &exec.ReservaID, ReservaProdutoraGeracao: &exec.ReservaGeracao,
 		AgenteProdutor: "tg-148_executor", ModeloProdutor: modExec148, FamiliaProdutor: "gemini",
 		ConfigOrquestrador: "orquestrador.toml", BranchBase: "main", WorkspaceID: "wA",
-		PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: modRev148, TitularExecucao: "pid-cand",
+		PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: modRev148, EsforcoObservadoSucessor: "medium", TitularExecucao: "pid-cand",
 	}
 	// Controles negativos do lado candidato, executados de verdade antes do efeito válido.
 	e.controle("transicao_relatorio_de_outro_sha", func() error {
@@ -2190,7 +2190,7 @@ func TestMedicao148R7CasamentoIdentidadeOperacao(t *testing.T) {
 			ReservaProdutoraID: &execRes.ReservaID, ReservaProdutoraGeracao: &execRes.ReservaGeracao,
 			AgenteProdutor: "tg-148_executor", ModeloProdutor: modExec148, FamiliaProdutor: "gemini",
 			ConfigOrquestrador: "orquestrador.toml", BranchBase: "main", WorkspaceID: "wA",
-			PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: modRev148, TitularExecucao: "pid-cand-t2",
+			PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: modRev148, EsforcoObservadoSucessor: "medium", TitularExecucao: "pid-cand-t2",
 		}
 		e.controle("transicao_relatorio_de_outro_sha", func() error {
 			adX := adTr
@@ -2735,7 +2735,7 @@ func TestMedicao148R8ReciboIndependenteECenariosParecer(t *testing.T) {
 			ReservaProdutoraID: &execRes.ReservaID, ReservaProdutoraGeracao: &execRes.ReservaGeracao,
 			AgenteProdutor: agT2, ModeloProdutor: modExec148, FamiliaProdutor: "gemini",
 			ConfigOrquestrador: "orquestrador.toml", BranchBase: "main", WorkspaceID: "wA",
-			PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: modRev148, TitularExecucao: "pid-r8-t2",
+			PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: modRev148, EsforcoObservadoSucessor: "medium", TitularExecucao: "pid-r8-t2",
 		}
 		e.controle("transicao_geracao_errada", func() error {
 			o := trOpts

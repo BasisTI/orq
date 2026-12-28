@@ -402,7 +402,7 @@ done
 			AgenteProdutor: "tg-159_executor", PaneProdutor: resExec1.PaneID,
 			RelatorioArquivo: relExec1, TitularExecucao: "tit-r10-tr1", TTLReserva: 5 * time.Minute,
 			RepoDir: wtDir, WorktreeDir: wtDir, Branch: "TG-159", WorkspaceID: infoCore.CoreID,
-			PromptSucessorTexto: "REV_R1", ModeloObservadoSucessor: "gpt-6.3-astra",
+			PromptSucessorTexto: "REV_R1", ModeloObservadoSucessor: "gpt-6.3-astra", EsforcoObservadoSucessor: "medium",
 			RaizesLimpeza: limpeza.Raizes{Trabalho: trabDir, Tmp: tmpLimpeza},
 		})
 	})
@@ -419,7 +419,7 @@ done
 		AgenteProdutor: "tg-159_executor", PaneProdutor: resExec1.PaneID,
 		RelatorioArquivo: relExec1, TitularExecucao: "tit-r10-tr1", TTLReserva: 5 * time.Minute,
 		RepoDir: wtDir, WorktreeDir: wtDir, Branch: "TG-159", WorkspaceID: infoCore.CoreID,
-		PromptSucessorTexto: "REV_R1", ModeloObservadoSucessor: "gpt-6.3-astra",
+		PromptSucessorTexto: "REV_R1", ModeloObservadoSucessor: "gpt-6.3-astra", EsforcoObservadoSucessor: "medium",
 		RaizesLimpeza: limpeza.Raizes{Trabalho: trabDir, Tmp: tmpLimpeza},
 	})
 	if err != nil || !trIda1Replay.Reaproveitada || trIda1Replay.EstadoFinal != central.TransicaoConcluida {
@@ -437,7 +437,7 @@ done
 			RelatorioArquivo: relRev1, TitularExecucao: "tit-r10-tr2", TTLReserva: 5 * time.Minute,
 			RepoDir: wtDir, WorktreeDir: wtDir, Branch: "TG-159", WorkspaceID: infoCore.CoreID,
 			ModoAutonomo: true, ConfigOrquestrador: "orq.yaml",
-			PromptSucessorTexto: "EXEC_R2", ModeloObservadoSucessor: "gemini-4-neon-medium",
+			PromptSucessorTexto: "EXEC_R2", ModeloObservadoSucessor: "gemini-4-neon-medium", EsforcoObservadoSucessor: "medium",
 			RaizesLimpeza: limpeza.Raizes{Trabalho: trabDir, Tmp: tmpLimpeza},
 		})
 	})
@@ -456,7 +456,7 @@ done
 			AgenteProdutor: "tg-159_executor", PaneProdutor: trVolta.Sucessor.PaneID,
 			RelatorioArquivo: relExec2, TitularExecucao: "tit-r10-tr3", TTLReserva: 5 * time.Minute,
 			RepoDir: wtDir, WorktreeDir: wtDir, Branch: "TG-159", WorkspaceID: infoCore.CoreID,
-			PromptSucessorTexto: "REV_R2", ModeloObservadoSucessor: "gpt-6.3-astra",
+			PromptSucessorTexto: "REV_R2", ModeloObservadoSucessor: "gpt-6.3-astra", EsforcoObservadoSucessor: "medium",
 			RaizesLimpeza: limpeza.Raizes{Trabalho: trabDir, Tmp: tmpLimpeza},
 		})
 	})
