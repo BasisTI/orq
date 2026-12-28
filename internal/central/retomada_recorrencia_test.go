@@ -384,6 +384,7 @@ func TestRecorrenciaO2O3EscaladaIntercaladaEReplayPreservaAprovacao(t *testing.T
 			Severidade:  "bloqueante",
 			Variante:    p.variante,
 			Modelo:      ponteiro(p.modelo),
+			Natureza:    NaturezaRecorrenciaHumana,
 		})
 		if err != nil {
 			t.Fatalf("rodada %d: %v", p.rodada, err)

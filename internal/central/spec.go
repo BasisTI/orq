@@ -404,6 +404,13 @@ func (s *Store) AbrirValidacao(ctx context.Context, coord *Coordenador, ref refs
 		if err := exigirSpec(ctx, tx, alvo); err != nil {
 			return err
 		}
+		titulo := TituloValidacao(alvo.Ref)
+		if exNum, ok, err := pendenciaAbertaIdenticaTx(ctx, tx, alvo.Projeto, alvo.Ref, "validacao", titulo, "", sha); err != nil {
+			return err
+		} else if ok {
+			numero = exNum
+			return nil
+		}
 		oj, err := json.Marshal(OpcoesValidacao())
 		if err != nil {
 			return err
@@ -411,7 +418,6 @@ func (s *Store) AbrirValidacao(ctx context.Context, coord *Coordenador, ref refs
 		if err := tx.QueryRowContext(ctx, `UPDATE us SET proxima_pendencia = proxima_pendencia + 1 WHERE projeto = ? AND ref = ? RETURNING proxima_pendencia - 1`, alvo.Projeto, alvo.Ref).Scan(&numero); err != nil {
 			return err
 		}
-		titulo := TituloValidacao(alvo.Ref)
 		if _, err := tx.ExecContext(ctx, `INSERT INTO pendencia (projeto, ref, numero, tipo, texto, pane_origem, aberta, aberta_em, opcoes, sha_validacao) VALUES (?, ?, ?, 'validacao', ?, ?, TRUE, ?, ?, ?)`,
 			alvo.Projeto, alvo.Ref, numero, titulo, nulo(pane), s.agora(), string(oj), sha); err != nil {
 			return err

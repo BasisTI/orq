@@ -193,6 +193,15 @@ func (s *Store) RegistrarPendencia(ctx context.Context, n NovaPendencia) (Result
 		if len(n.Detalhe) > LimiteDetalhe {
 			return uso(fmt.Sprintf("detalhe com %d bytes; o máximo é %d", len(n.Detalhe), LimiteDetalhe), "")
 		}
+		if !ehLote {
+			if exNum, ok, err := pendenciaAbertaIdenticaTx(ctx, tx, alvo.Projeto, alvo.Ref, n.Tipo, n.Titulo, n.Detalhe, n.SHA); err != nil {
+				return err
+			} else if ok {
+				numero = exNum
+				res.Criada = false
+				return nil
+			}
+		}
 		oj, err := json.Marshal(opcoes)
 		if err != nil {
 			return err
