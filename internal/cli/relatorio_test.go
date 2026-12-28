@@ -21,29 +21,29 @@ func TestRelatorioValidarCLI(t *testing.T) {
 		return p
 	}
 
-	// Uso inválido: falta --arquivo -> exit 2 com JSON estruturado
+	// Uso inválido: falta --arquivo -> exit 2 com JSON estruturado em uma linha
 	rUso := rodar(t, env, "relatorio", "validar", "--rodada", "1")
-	if rUso.code != 2 || !strings.Contains(rUso.out, `"motivo": "uso_invalido"`) {
-		t.Fatalf("uso inválido: code=%d out=%s err=%s", rUso.code, rUso.out, rUso.err)
+	if rUso.code != 2 || !strings.Contains(rUso.out, `"motivo":"uso_invalido"`) || strings.Contains(strings.TrimSpace(rUso.out), "\n") {
+		t.Fatalf("uso inválido: code=%d out=%q err=%s", rUso.code, rUso.out, rUso.err)
 	}
 
-	// Ausente -> exit 1
+	// Ausente -> exit 1 em uma linha
 	rAus := rodar(t, env, "relatorio", "validar", "--arquivo", filepath.Join(dir, "nao-existe.md"), "--rodada", "1", "--sha", "0bc4805")
-	if rAus.code != 1 || !strings.Contains(rAus.out, `"motivo": "ausente"`) {
-		t.Fatalf("ausente: code=%d out=%s err=%s", rAus.code, rAus.out, rAus.err)
+	if rAus.code != 1 || !strings.Contains(rAus.out, `"motivo":"ausente"`) || strings.Contains(strings.TrimSpace(rAus.out), "\n") {
+		t.Fatalf("ausente: code=%d out=%q err=%s", rAus.code, rAus.out, rAus.err)
 	}
 
-	// PR inválida -> exit 2
+	// PR inválida -> exit 2 em uma linha
 	valido := gravar("valido.md", "# Relatório R2\nRodada: 2\n| PR | SHA Head | Versão |\n|---|---|---|\n| https://github.com/BasisTI/orq/pull/189 | 0bc48059b5d9948237395c59d04a0d2dab65871c | 3 |\n## Evidências\n- go test -race ./... verde\n")
 	rPRInv := rodar(t, env, "relatorio", "validar", "--arquivo", valido, "--pr", "???")
-	if rPRInv.code != 2 || !strings.Contains(rPRInv.out, `"motivo": "pr_esperada_invalida"`) {
-		t.Fatalf("pr inválida: code=%d out=%s err=%s", rPRInv.code, rPRInv.out, rPRInv.err)
+	if rPRInv.code != 2 || !strings.Contains(rPRInv.out, `"motivo":"pr_esperada_invalida"`) || strings.Contains(strings.TrimSpace(rPRInv.out), "\n") {
+		t.Fatalf("pr inválida: code=%d out=%q err=%s", rPRInv.code, rPRInv.out, rPRInv.err)
 	}
 
-	// Válido em JSON -> exit 0
+	// Válido em JSON -> exit 0 em uma única linha (compatível com ultimaLinhaJSON)
 	rOK := rodar(t, env, "relatorio", "validar", "--arquivo", valido, "--rodada", "2", "--pr", "https://github.com:443/BasisTI/orq/pull/189", "--sha", "0bc4805")
-	if rOK.code != 0 {
-		t.Fatalf("válido falhou: code=%d out=%s err=%s", rOK.code, rOK.out, rOK.err)
+	if rOK.code != 0 || strings.Contains(strings.TrimSpace(rOK.out), "\n") {
+		t.Fatalf("válido falhou ou veio multilinha: code=%d out=%q err=%s", rOK.code, rOK.out, rOK.err)
 	}
 	var parsed struct {
 		Valido           bool   `json:"valido"`

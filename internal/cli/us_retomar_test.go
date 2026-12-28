@@ -116,11 +116,15 @@ func TestUSRetomarContraCentral(t *testing.T) {
 	rel := filepath.Join(dir, "executor.md")
 	sha := "0bc48059b5d9948237395c59d04a0d2dab65871c"
 
-	// 1. Uso inválido (sem --agente) -> exit 2
+	// 1. Uso inválido (sem --agente e --pr curta) -> exit 2
 	h := &herdrFakeCLI{estado: "done", pane: "w1:p31", sessao: "sess-A"}
 	rUso := rodarComHerdr(t, env, h, "us", "retomar", "orq/189", "--relatorio", rel, "--rodada", "1", "--chave", "k-uso")
 	if rUso.code != 2 || !strings.Contains(rUso.out, `"estado": "uso"`) {
 		t.Fatalf("uso inválido: code=%d out=%s err=%s", rUso.code, rUso.out, rUso.err)
+	}
+	rPRCurta := rodarComHerdr(t, env, h, "us", "retomar", "orq/189", "--agente", "exec1", "--relatorio", rel, "--rodada", "1", "--pr", "BasisTI/orq#117", "--chave", "k-uso-pr")
+	if rPRCurta.code != 2 || !strings.Contains(rPRCurta.out, `"estado": "uso"`) {
+		t.Fatalf("--pr curta deveria falhar com exit 2: code=%d out=%s err=%s", rPRCurta.code, rPRCurta.out, rPRCurta.err)
 	}
 
 	// 2. Trabalhando -> exit 10

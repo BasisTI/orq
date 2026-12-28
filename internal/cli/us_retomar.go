@@ -7,6 +7,7 @@ import (
 
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/enriquecer"
+	"github.com/BasisTI/orq/internal/refs"
 	"github.com/BasisTI/orq/internal/retomar"
 	"github.com/spf13/cobra"
 )
@@ -65,8 +66,12 @@ func (a *App) usRetomarCmd() *cobra.Command {
 			_ = pendenciasDir // mantido por compatibilidade de CLI; intervenção vai direto na Central (P3 1A).
 
 			// Valida uso antes de abrir conexão com a Central.
+			prInvalida := strings.TrimSpace(opts.PRURL) != "" && func() bool {
+				_, err := refs.ParseMR(strings.TrimSpace(opts.PRURL))
+				return err != nil
+			}()
 			if strings.TrimSpace(opts.Agente) == "" || strings.TrimSpace(opts.Relatorio) == "" ||
-				strings.TrimSpace(opts.US) == "" || opts.Rodada < 1 || strings.TrimSpace(opts.Chave) == "" {
+				strings.TrimSpace(opts.US) == "" || opts.Rodada < 1 || strings.TrimSpace(opts.Chave) == "" || prInvalida {
 				res, rc := retomar.Executar(cmd.Context(), nil, nil, nil, opts)
 				if err := a.emit(res.PayloadJSON(), func(w io.Writer) error { return textoRetomar(w, res) }); err != nil {
 					return err
@@ -106,7 +111,7 @@ func (a *App) usRetomarCmd() *cobra.Command {
 	cmd.Flags().StringVar(&papel, "papel", "", "papel esperado no despacho (planejamento, implementacao ou revisao)")
 	cmd.Flags().StringVar(&chave, "chave", "", "chave determinística de idempotência (obrigatória)")
 	cmd.Flags().StringVar(&sha, "sha", "", "SHA esperado da rodada")
-	cmd.Flags().StringVar(&prURL, "pr", "", "URL ou referência da PR/MR alvo")
+	cmd.Flags().StringVar(&prURL, "pr", "", "URL completa da PR/MR alvo (ex.: https://github.com/org/repo/pull/123)")
 	cmd.Flags().Int64Var(&inicioEpoch, "inicio-epoch", 0, "epoch mínimo de modificação do relatório")
 	cmd.Flags().Int64Var(&onda, "onda", 0, "id da onda para filtrar pendências abertas")
 	cmd.Flags().Int64Var(&despacho, "despacho", 0, "id do despacho registrado na Central (despacho_controle.id)")

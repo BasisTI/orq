@@ -253,6 +253,11 @@ func Executar(ctx context.Context, st api.Central, coord *central.Coordenador, h
 	if err != nil {
 		return Resultado{Estado: "uso", Acao: "uso", Resumo: err.Error()}, ExitUso
 	}
+	if strings.TrimSpace(opts.PRURL) != "" {
+		if _, err := refs.ParseMR(strings.TrimSpace(opts.PRURL)); err != nil {
+			return Resultado{Estado: "uso", Acao: "uso", Resumo: fmt.Sprintf("--pr deve ser URL completa de PR/MR (%v)", err)}, ExitUso
+		}
+	}
 	if opts.Modo == "" {
 		opts.Modo = central.ModoRetomadaAutomatica
 	}

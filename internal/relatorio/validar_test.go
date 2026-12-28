@@ -370,3 +370,77 @@ func TestValidarParidadeScript(t *testing.T) {
 	pProsaTab := entrega("r14_prosatab.md", "| PR | SHA | Versão |\n|---|---|---|\n| orq#76 | f85b180 | 3 |\n## Evidências\nO texto cita BasisTI/orq#76, orq #76, MR: orq!76 e SHA: aabbccd.\n| Observação | Exemplo |\n|---|---|\n| PR: orq #76 | SHA: aabbccd |")
 	check("S1 R14 menções em prosa e tabela sem coluna de entrega", 0, "ok", Opcoes{Arquivo: pProsaTab, PR: github, SHA: "f85b180"})
 }
+
+func TestValidarRegressoesR2(t *testing.T) {
+	dir := t.TempDir()
+	gravar := func(nome, conteudo string) string {
+		t.Helper()
+		p := filepath.Join(dir, nome)
+		if err := os.WriteFile(p, []byte(conteudo), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	check := func(nome string, espRC int, espMotivo string, opts Opcoes) {
+		t.Helper()
+		res, rc := Validar(opts)
+		if rc != espRC || res.Motivo != espMotivo {
+			t.Fatalf("%s: rc=%d (esp %d) motivo=%q (esp %q) res=%+v", nome, rc, espRC, res.Motivo, espMotivo, res)
+		}
+	}
+
+	// Bloqueante R1: relatório no formato worker com SHA antes de `- **Entrega:** [orq#110](...)`
+	// não pode passar como entrega da PR 117 (com ou sem --sha).
+	rel110 := gravar("entrega_110.md", `# Relatório da rodada — Implementação R1 · orq #180
+
+Rodada: 1
+SHA: 411573a551b5a79cdd3f427c6f743ea13377385c
+
+- **Resultado:** entregue
+- **Entrega:** [orq#110](https://github.com/BasisTI/orq/pull/110) (`+"`https://github.com/BasisTI/orq/pull/110`"+`, base `+"`TG-159`"+` em `+"`6f0dd0204edf2ce2c1b650d76ae9b40df545858f`"+`), SHA `+"`411573a551b5a79cdd3f427c6f743ea13377385c`"+`
+
+## Evidências
+- Todos os testes passaram.
+`)
+	check("R2 bloqueante: entrega PR 110 rejeitada para PR 117 sem --sha", 1, "pr_divergente", Opcoes{
+		Arquivo: rel110, Rodada: 1, PR: "https://github.com/BasisTI/orq/pull/117", PRInformada: true,
+	})
+	check("R2 bloqueante: entrega PR 110 rejeitada para PR 117 com --sha", 1, "pr_divergente", Opcoes{
+		Arquivo: rel110, Rodada: 1, PR: "https://github.com/BasisTI/orq/pull/117", PRInformada: true, SHA: "411573a",
+	})
+	check("R2 bloqueante: entrega PR 110 aceita para PR 110", 0, "ok", Opcoes{
+		Arquivo: rel110, Rodada: 1, PR: "https://github.com/BasisTI/orq/pull/110", PRInformada: true, SHA: "411573a",
+	})
+
+	// Bloqueante R1 variante curta: SHA antes de Entrega apontando para orq#116, pedindo #117
+	rel116 := gravar("entrega_116.md", "# Relatório R1\nRodada: 1\nSHA: 8eb0a07\n- **Entrega:** [BasisTI/orq#116](https://github.com/BasisTI/orq/pull/116)\nTestes: ok\n")
+	check("R2 bloqueante: orq#116 rejeitada para #117", 1, "pr_divergente", Opcoes{
+		Arquivo: rel116, Rodada: 1, PR: "https://github.com/BasisTI/orq/pull/117", PRInformada: true, SHA: "8eb0a07",
+	})
+	check("R2 bloqueante: orq#116 aceita para #116", 0, "ok", Opcoes{
+		Arquivo: rel116, Rodada: 1, PR: "https://github.com/BasisTI/orq/pull/116", PRInformada: true, SHA: "8eb0a07",
+	})
+
+	// Entrega ambígua (duas PRs conflitantes no mesmo campo Entrega)
+	relAmb := gravar("entrega_amb.md", "# Relatório R1\nRodada: 1\nSHA: 8eb0a07\n- **Entrega:** [orq#116](https://github.com/BasisTI/orq/pull/116) e [orq#117](https://github.com/BasisTI/orq/pull/117)\nTestes: ok\n")
+	check("R2 bloqueante: Entrega com duas PRs conflitantes é pr_ambigua", 1, "pr_ambigua", Opcoes{
+		Arquivo: relAmb, Rodada: 1, PR: "https://github.com/BasisTI/orq/pull/117", PRInformada: true, SHA: "8eb0a07",
+	})
+
+	// Referência em prosa fora de Entrega não invalida entrega válida
+	relProsa := gravar("entrega_prosa.md", "# Relatório R1\nRodada: 1\nSHA: 8eb0a07\n- **Entrega:** [BasisTI/orq#117](https://github.com/BasisTI/orq/pull/117)\n## Evidências\n- A PR anterior [orq#110](https://github.com/BasisTI/orq/pull/110) segue intacta.\n")
+	check("R2 bloqueante: menção de outra PR em prosa preservada", 0, "ok", Opcoes{
+		Arquivo: relProsa, Rodada: 1, PR: "https://github.com/BasisTI/orq/pull/117", PRInformada: true, SHA: "8eb0a07",
+	})
+
+	// Menor R1: colunas auxiliares ("Aprovação", "PR anterior") não devem casar reColID
+	tabAprov := gravar("tab_aprovacao.md", "# Relatório R1\nRodada: 1\n| PR | SHA | Aprovação |\n|---|---|---|\n| orq#117 | 8eb0a07 | sim |\nTestes: ok\n")
+	check("R2 menor: coluna auxiliar Aprovação não invalida tabela", 0, "ok", Opcoes{
+		Arquivo: tabAprov, Rodada: 1, PR: "https://github.com/BasisTI/orq/pull/117", PRInformada: true, SHA: "8eb0a07",
+	})
+
+	tabAnterior := gravar("tab_pr_anterior.md", "# Relatório R1\nRodada: 1\n| PR | SHA | PR anterior |\n|---|---|---|\n| orq#117 | 8eb0a07 | orq#116 |\nTestes: ok\n")
+	check("R2 menor: coluna auxiliar PR anterior não invalida tabela", 0, "ok", Opcoes{
+		Arquivo: tabAnterior, Rodada: 1, PR: "https://github.com/BasisTI/orq/pull/117", PRInformada: true, SHA: "8eb0a07",
+	})
+}

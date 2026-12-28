@@ -92,12 +92,16 @@ var (
 	reNumeroPR = regexp.MustCompile(`^(?:pr|mr)?\s*[#!]?\s*([0-9]+)$`)
 
 	rePRField        = regexp.MustCompile(`(?i)^\s*` + nomePR + `\s*[:=-]\s*(.*)$`)
+	reEntregaField   = regexp.MustCompile(`(?i)^\s*entrega\s*[:=-]\s*(.+)$`)
+	reLinkMDInline   = regexp.MustCompile(`\[([^\]]*)\]\(([^)]+)\)`)
+	rePRURLInline    = regexp.MustCompile(`(?i)https?://[^/\s)>]+/` + caminhoRepo + `/(?:pull|-/merge_requests)/[0-9]+(?:[/?#][^\s)>]*)?`)
+	rePRCurtaInline  = regexp.MustCompile(`\b` + caminhoRepo + `\s*[#!]\s*[0-9]+\b`)
 	reVersaoFieldAny = regexp.MustCompile(`(?i)^\s*[-*]?\s*(?:\*\*)?(?:vers[ãa]o|version)(?:\*\*)?\s*[:=-]\s*(.+)$`)
 
 	reColSHA    = regexp.MustCompile(`(?i)^(?:sha|commit|head)(?:\s+(?:head|atual|da\s+entrega|da\s+rodada|de\s+entrega))?(?:\s*\([^)]*\))?$`)
 	reColVer    = regexp.MustCompile(`(?i)^(?:vers[ãa]o|version)(?:\s+(?:da\s+entrega|atual|de\s+entrega))?$`)
-	reColRepo   = regexp.MustCompile(`(?i)(?:reposit[oó]rio|repo|projeto)`)
-	reColID     = regexp.MustCompile(`(?i)(?:(?:reposit[oó]rio|repo|projeto)|` + nomePR + `|repo\s*/\s*pr)`)
+	reColRepo   = regexp.MustCompile(`(?i)^(?:reposit[oó]rio|repo|projeto)$`)
+	reColID     = regexp.MustCompile(`(?i)^(?:(?:reposit[oó]rio|repo|projeto)|` + nomePR + `|repo\s*/\s*pr)$`)
 	reCelulaVer = regexp.MustCompile(`(?i)^v?([0-9]+)$`)
 
 	reSepCelula = regexp.MustCompile(`^:?-+:?$`)
@@ -305,6 +309,39 @@ func parseReferencia(valor string, colunaRepo bool) (Identidade, bool) {
 	return Identidade{}, false
 }
 
+func extrairIdentidadeEntrega(valor string) (Identidade, bool, bool) {
+	var encontradas []Identidade
+	restante := valor
+
+	for _, m := range reLinkMDInline.FindAllString(restante, -1) {
+		if id, ok := parseReferencia(m, false); ok && id.Num != "" {
+			encontradas = append(encontradas, id)
+			restante = strings.Replace(restante, m, " ", 1)
+		}
+	}
+	for _, u := range rePRURLInline.FindAllString(restante, -1) {
+		if id, ok := parseReferencia(u, false); ok && id.Num != "" {
+			encontradas = append(encontradas, id)
+			restante = strings.Replace(restante, u, " ", 1)
+		}
+	}
+	if len(encontradas) == 0 {
+		for _, c := range rePRCurtaInline.FindAllString(restante, -1) {
+			if id, ok := parseReferencia(c, false); ok && id.Num != "" {
+				encontradas = append(encontradas, id)
+			}
+		}
+	}
+	if len(encontradas) == 0 {
+		return Identidade{}, false, false
+	}
+	comb, ok := combinar(encontradas)
+	if !ok {
+		return Identidade{}, true, true
+	}
+	return comb, true, false
+}
+
 func shaMatch(esperado string, candidatos []string) string {
 	esp := strings.ToLower(strings.TrimSpace(esperado))
 	for _, c := range candidatos {
@@ -412,6 +449,8 @@ func extrairSHAsEVersaoEntrega(linhas []string, alvo Identidade) (
 
 	correnteVal := Identidade{}
 	corrente := &correnteVal
+	var entregaRef *Identidade
+	entregaAmbigua := false
 
 	type campoBloco struct {
 		tipo    string
@@ -543,6 +582,33 @@ func extrairSHAsEVersaoEntrega(linhas []string, alvo Identidade) (
 			} else {
 				corrente = nil
 			}
+		} else if mEnt := reEntregaField.FindStringSubmatch(texto); mEnt != nil {
+			id, achou, amb := extrairIdentidadeEntrega(mEnt[1])
+			if amb {
+				entregaAmbigua = true
+				if corrente != nil && corrente.vazia() {
+					corrente = nil
+				}
+			} else if achou {
+				if entregaRef != nil {
+					if comb, ok := combinar([]Identidade{*entregaRef, id}); ok {
+						combCopy := comb
+						entregaRef = &combCopy
+					} else {
+						entregaAmbigua = true
+					}
+				} else {
+					idCopy := id
+					entregaRef = &idCopy
+				}
+				if prsConflitam(id, alvo) {
+					outraPRTextual = true
+				}
+				if corrente != nil && corrente.vazia() {
+					idCopy := id
+					corrente = &idCopy
+				}
+			}
 		} else if reBaseOuHistorico.MatchString(ln) {
 			continue
 		} else if mVer := reVersaoFieldAny.FindStringSubmatch(texto); mVer != nil {
@@ -552,6 +618,30 @@ func extrairSHAsEVersaoEntrega(linhas []string, alvo Identidade) (
 		}
 	}
 	fecharBloco()
+
+	// Promove declarações textuais sem PR explícita para a identidade do campo estruturado Entrega:.
+	if entregaAmbigua {
+		for _, d := range declaracoes {
+			if d.pr.vazia() {
+				conflito = "pr_ambigua"
+				break
+			}
+		}
+	} else if entregaRef != nil {
+		filtradas := make([]declaracaoEntrega, 0, len(declaracoes))
+		for _, d := range declaracoes {
+			if d.pr.vazia() {
+				d.pr = *entregaRef
+				if prsConflitam(d.pr, alvo) {
+					outraPRTextual = true
+					continue
+				}
+				encontrouAlvo = true
+			}
+			filtradas = append(filtradas, d)
+		}
+		declaracoes = filtradas
+	}
 
 	// O SHA esperado não pode desambiguar um alvo curto que corresponde a duas organizações ou forjas diferentes.
 	if alvo.Num != "" {

@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 
+	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/relatorio"
 	"github.com/spf13/cobra"
 )
@@ -37,7 +39,13 @@ func (a *App) relatorioValidarCmd() *cobra.Command {
 				InicioEpoch: inicioEpoch,
 			}
 			res, rc := relatorio.Validar(opts)
-			if err := a.emit(res, func(w io.Writer) error {
+			if a.mode() == output.JSON {
+				enc := json.NewEncoder(a.Out)
+				enc.SetEscapeHTML(false)
+				if err := enc.Encode(res); err != nil {
+					return err
+				}
+			} else if err := a.emit(res, func(w io.Writer) error {
 				extra := ""
 				if res.Detalhe != "" {
 					extra += " detalhe=" + q(res.Detalhe)

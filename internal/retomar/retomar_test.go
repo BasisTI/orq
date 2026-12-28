@@ -769,3 +769,31 @@ exit 1
 		t.Fatalf("prompt inesperado: %+v", pr)
 	}
 }
+
+func TestRetomarRegressoesR2(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	rel := filepath.Join(dir, "relatorio.md")
+	_ = os.WriteFile(rel, []byte("# Relatório R1\nRodada: 1\nSHA: 8eb0a07\n- **Entrega:** [BasisTI/orq#116](https://github.com/BasisTI/orq/pull/116)\nTestes: ok\n"), 0o600)
+
+	h := &fakeHerdr{estado: "working", pane: "w1:p31", sessao: "sess-A"}
+	c := &fakeCentral{h: h}
+
+	// Menor R1: referência curta em --pr falha cedo com ExitUso (2) sem chamar a Central.
+	resCurta, rcCurta := Executar(ctx, c, nil, h, Opcoes{
+		Agente: "exec1", Relatorio: rel, US: "orq/189", Rodada: 1, Chave: "k-r2-curta",
+		PRURL: "BasisTI/orq#117",
+	})
+	if rcCurta != ExitUso || resCurta.Estado != "uso" {
+		t.Fatalf("esperava ExitUso para --pr curta, veio rc=%d res=%+v", rcCurta, resCurta)
+	}
+
+	// Bloqueante R1: relatório de outra PR (#116) não libera revisão para #117 (cai em trabalhando/10).
+	resDiv, rcDiv := Executar(ctx, c, nil, h, Opcoes{
+		Agente: "exec1", Relatorio: rel, US: "orq/189", Rodada: 1, Chave: "k-r2-div",
+		PRURL: "https://github.com/BasisTI/orq/pull/117", SHA: "8eb0a07",
+	})
+	if rcDiv != ExitTrabalhando || resDiv.Estado != "trabalhando" || resDiv.RelatorioMotivo != "pr_divergente" {
+		t.Fatalf("esperava trabalhando com relatorio_motivo=pr_divergente, veio rc=%d res=%+v", rcDiv, resDiv)
+	}
+}
