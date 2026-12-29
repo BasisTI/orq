@@ -556,6 +556,40 @@ func (s *Store) avisosDuraveis(ctx context.Context, somenteIncerta bool) ([]Avis
 				continue
 			}
 
+			// C8 R18: em lote, o estado durável é por item/versão (chaves unitárias). Exclui do
+			// aviso somente os itens em 'incerta'/'consumida' e preserva os ainda elegíveis; se
+			// nenhum item elegível restar, a pendência não aparece na fila (sem repetição infinita).
+			if p.EhLote {
+				usLote := p.RefUS()
+				tinhaPendente := false
+				temElegivel := false
+				filtrados := make([]ItemPendencia, 0, len(p.Itens))
+				for _, it := range p.Itens {
+					if it.RespostaVersao > 0 {
+						chItem := fmt.Sprintf("aviso:%s:%s:%s:%s:v%d", p.Coordenador, TipoEfeitoRespostaItem, p.Chave, it.Codigo, it.RespostaVersao)
+						var stItem string
+						errItem := tx.QueryRowContext(ctx, `SELECT status FROM aviso_entrega
+							WHERE chave = ? AND projeto = ? AND ref = ? AND onda_id = ?`,
+							chItem, usLote.Projeto, usLote.Ref, p.OndaID).Scan(&stItem)
+						if errItem == nil && (stItem == StatusAvisoConsumida || stItem == StatusAvisoIncerta) {
+							if it.RespostaVersao > it.AvisadaVersao {
+								tinhaPendente = true
+							}
+							continue
+						}
+					}
+					if it.RespostaVersao > it.AvisadaVersao {
+						tinhaPendente = true
+						temElegivel = true
+					}
+					filtrados = append(filtrados, it)
+				}
+				if tinhaPendente && !temElegivel {
+					// Todos os itens pendentes já estão incertos/consumidos; nada a listar.
+					continue
+				}
+				p.Itens = filtrados
+			}
 			a := Aviso{Tipo: AvisoAbertura, Pendencia: p, Coordenador: p.Coordenador}
 			temItemNovo := false
 			if p.EhLote {

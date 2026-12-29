@@ -671,33 +671,116 @@ func (s *Servico) Avisar(ctx context.Context) error {
 			errConf := s.St.ConfirmarEntregaAvisos(ctx, emConf, []central.ChaveAvisoEntrega{chDur}, central.StatusAvisoEntregue, motivoConf)
 			if errConf != nil {
 				cod := output.AsError(errConf).Code
-				// C8 R17: registro legado sem emissor original (array []string anterior à R16)
+				// C8 R17/R18: registro legado sem emissor original (array []string anterior à R16)
 				// com reserva ativa de outro emissor. Jamais se apropria da reserva nem reenvia:
-				// verifica expiração via ReservarAvisos (após TTL, Central transiciona para 'incerta',
-				// encerrando a repetição infinita e exigindo resolução explícita via ConsumirAviso).
+				// consulta o estado por item/versão (chaves unitárias), expira somente reservas
+				// vencidas (para 'incerta'), preserva reservas ainda vigentes e encerra a
+				// repetição infinita exigindo resolução explícita via ConsumirAviso.
 				if motivoConf == "" && strings.TrimSpace(emOrig) == "" && cod == "emissor_divergente" {
-					_, _ = s.St.ReservarAvisos(ctx, emissor, []central.ChaveAvisoEntrega{chDur})
 					usRef := a.Pendencia.RefUS()
-					if lista, errL := s.St.ListarAvisosEntrega(ctx, &usRef, ""); errL == nil {
-						var stAtual string
+					lista, errL := s.St.ListarAvisosEntrega(ctx, &usRef, "")
+					if errL == nil {
+						statusPor := map[string]string{}
 						for _, item := range lista {
-							if item.Chave == chDur.Chave {
-								stAtual = item.Status
-								break
+							statusPor[item.Chave] = item.Status
+						}
+						type unidadeAviso struct {
+							cod   string
+							ver   int
+							chave string
+						}
+						var unidades []unidadeAviso
+						if len(chDur.ItensVersao) > 0 {
+							cods := make([]string, 0, len(chDur.ItensVersao))
+							for cod := range chDur.ItensVersao {
+								cods = append(cods, cod)
+							}
+							sort.Strings(cods)
+							for _, cod := range cods {
+								ver := chDur.ItensVersao[cod]
+								unidades = append(unidades, unidadeAviso{
+									cod:   cod,
+									ver:   ver,
+									chave: fmt.Sprintf("aviso:%s:%s:%s:%s:v%d", chDur.Coordenador, central.TipoEfeitoRespostaItem, chDur.Referencia, cod, ver),
+								})
+							}
+						} else {
+							unidades = append(unidades, unidadeAviso{chave: chDur.Chave})
+						}
+						// Expira apenas unidades atualmente 'reservada' (nunca apropria nem insere
+						// unidades ausentes/elegíveis): após o TTL a Central as torna 'incerta'.
+						var expirar []unidadeAviso
+						for _, u := range unidades {
+							if statusPor[u.chave] == central.StatusAvisoReservada {
+								expirar = append(expirar, u)
 							}
 						}
-						switch stAtual {
-						case central.StatusAvisoIncerta:
-							delete(s.semMarca, chave)
-							s.guardar()
+						if len(expirar) > 0 {
+							if len(chDur.ItensVersao) > 0 && len(expirar) < len(unidades) {
+								sub := map[string]int{}
+								var partes []string
+								for _, u := range expirar {
+									sub[u.cod] = u.ver
+									partes = append(partes, fmt.Sprintf("%s:v%d", u.cod, u.ver))
+								}
+								filtro := chDur
+								filtro.ItensVersao = sub
+								filtro.Chave = fmt.Sprintf("aviso:%s:%s:%s:%s", chDur.Coordenador, central.TipoEfeitoRespostaItem, chDur.Referencia, strings.Join(partes, ","))
+								_, _ = s.St.ReservarAvisos(ctx, emissor, []central.ChaveAvisoEntrega{filtro})
+							} else if len(chDur.ItensVersao) > 0 {
+								_, _ = s.St.ReservarAvisos(ctx, emissor, []central.ChaveAvisoEntrega{chDur})
+							} else {
+								filtro := chDur
+								for _, u := range expirar {
+									filtro.Chave = u.chave
+								}
+								_, _ = s.St.ReservarAvisos(ctx, emissor, []central.ChaveAvisoEntrega{filtro})
+							}
+							if nova, errN := s.St.ListarAvisosEntrega(ctx, &usRef, ""); errN == nil {
+								lista = nova
+								statusPor = map[string]string{}
+								for _, item := range lista {
+									statusPor[item.Chave] = item.Status
+								}
+							}
+						}
+						reservadaAtiva := false
+						algumaIncerta := false
+						todasTerminais := true
+						for _, u := range unidades {
+							switch statusPor[u.chave] {
+							case central.StatusAvisoReservada:
+								reservadaAtiva = true
+								todasTerminais = false
+							case central.StatusAvisoIncerta:
+								algumaIncerta = true
+							case central.StatusAvisoEntregue, central.StatusAvisoConsumida:
+							default:
+								todasTerminais = false
+							}
+						}
+						if reservadaAtiva {
+							// Reserva de outro emissor ainda dentro do TTL: preserva e aguarda.
+							if primeiro == nil {
+								primeiro = errConf
+							}
+							continue
+						}
+						// Sem reserva ativa alheia: a entrada legada deixa de ser retentada.
+						delete(s.semMarca, chave)
+						s.guardar()
+						if algumaIncerta {
 							s.logf("aviso legado %s sem emissor original expirou para 'incerta' após TTL (sem reenvio); resolva explicitamente com ConsumirAviso", chDur.Chave)
 							continue
-						case central.StatusAvisoEntregue, central.StatusAvisoConsumida:
-							if err := s.marcar(chave, s.St.MarcarAvisada(ctx, a)); err != nil && primeiro == nil {
-								primeiro = err
-							}
+						}
+						if !todasTerminais {
+							// Há itens ainda elegíveis (sem estado durável terminal); seguem para o fluxo normal.
 							continue
 						}
+						if err := s.marcar(chave, s.St.MarcarAvisada(ctx, a)); err != nil && primeiro == nil {
+							primeiro = err
+						}
+						continue
 					}
 				}
 				// No fluxo legado (sem receptor), reserva pode não existir se já confirmada;
