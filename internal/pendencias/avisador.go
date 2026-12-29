@@ -359,9 +359,66 @@ func chaveDuravelDeAviso(a central.Aviso) central.ChaveAvisoEntrega {
 	}
 }
 
+func soDigitosASCII(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// provaReciboCorrelacionado valida um EstadoRecibo retornado diretamente pelo receptor vivo da
+// instância (canal exclusivo Unix socket) para uma chave unitária específica.
+//   - Se o receptor emitiu o formato correlacionado (R16+), devolve-o diretamente.
+//   - Se o receptor vivo for anterior à R16 (formato antigo "rec-<inst>-<tsNano>"), valida
+//     integralmente o registro original (chave_operacao exata, estado=entregue, instancia_id
+//     coincidente, evidência atribuível não vazia e formato antigo válido) e emite a prova
+//     correlacionada vinculada a (instanciaID, vinculoID, chave) para a transição segura.
+//
+// Nunca aceita recibo de outra chave, instância divergente, estado != entregue ou evidência vazia.
+func provaReciboCorrelacionado(rec runtime.EstadoRecibo, inst string, vinculoID int64, chave string) (string, bool) {
+	inst = strings.TrimSpace(inst)
+	chave = strings.TrimSpace(chave)
+	recID := strings.TrimSpace(rec.ReciboID)
+	if inst == "" || vinculoID <= 0 || chave == "" || recID == "" {
+		return "", false
+	}
+	if rec.Estado != runtime.EntregaEntregue || strings.TrimSpace(rec.InstanciaID) != inst {
+		return "", false
+	}
+	if strings.TrimSpace(rec.ChaveOperacao) != chave {
+		return "", false
+	}
+	tag := central.TagCorrelacaoRecibo(inst, vinculoID, chave)
+	if tag == "" {
+		return "", false
+	}
+	prefNovo := "rec-" + inst + "-" + tag + "-"
+	if strings.HasPrefix(recID, prefNovo) && soDigitosASCII(strings.TrimPrefix(recID, prefNovo)) {
+		return recID, true
+	}
+	// Transição segura para receptor Desktop anterior à R16 ainda vivo: exige evidência atribuível
+	// no registro original do receptor (nunca aceita ID isolado sem evidência nem chave divergente).
+	if strings.TrimSpace(rec.Evidencia) == "" {
+		return "", false
+	}
+	prefAntigo := "rec-" + inst + "-"
+	if strings.HasPrefix(recID, prefAntigo) {
+		sufixo := strings.TrimPrefix(recID, prefAntigo)
+		if soDigitosASCII(sufixo) {
+			return prefNovo + sufixo, true
+		}
+	}
+	return "", false
+}
+
 // reconciliarIncertas busca os avisos duráveis em 'incerta' no escopo Desktop e consulta o
 // receptor dedicado de cada vínculo, promovendo para 'entregue' somente com recibo válido
-// (Estado=='entregue', ReciboID não vazio e InstanciaID coincidente), sem reenviar texto (S12).
+// e correlacionado à chave/vínculo/instância, sem reenviar texto (S12 / C8 R16 / R17).
 func (s *Servico) reconciliarIncertas(ctx context.Context, emissor string) error {
 	if s.DirEstado == "" {
 		return nil
@@ -393,6 +450,7 @@ func (s *Servico) reconciliarIncertas(ctx context.Context, emissor string) error
 		}
 		g.avisos = append(g.avisos, a)
 	}
+	var primeiroErro error
 	for _, k := range ordem {
 		if ctx.Err() != nil {
 			break
@@ -445,12 +503,16 @@ func (s *Servico) reconciliarIncertas(ctx context.Context, emissor string) error
 					ver := p.ItensVersao[cod]
 					ch := fmt.Sprintf("aviso:%s:%s:%s:%s:v%d", p.Coordenador, central.TipoEfeitoRespostaItem, p.Referencia, cod, ver)
 					rec, ok := recibos[ch]
-					if !ok || rec.Estado != runtime.EntregaEntregue || strings.TrimSpace(rec.ReciboID) == "" || strings.TrimSpace(rec.InstanciaID) != inst {
+					if !ok {
+						continue
+					}
+					prova, okP := provaReciboCorrelacionado(rec, inst, g.vinculo.ID, ch)
+					if !okP {
 						continue
 					}
 					itensOK[cod] = ver
 					partes = append(partes, fmt.Sprintf("%s:v%d", cod, ver))
-					reciboIDs = append(reciboIDs, strings.TrimSpace(rec.ReciboID))
+					reciboIDs = append(reciboIDs, prova)
 				}
 				if len(itensOK) == 0 {
 					continue
@@ -460,6 +522,9 @@ func (s *Servico) reconciliarIncertas(ctx context.Context, emissor string) error
 				pConf.Chave = fmt.Sprintf("aviso:%s:%s:%s:%s", p.Coordenador, central.TipoEfeitoRespostaItem, p.Referencia, strings.Join(partes, ","))
 				if errConf := s.St.ConfirmarEntregaAvisos(ctx, emissor, []central.ChaveAvisoEntrega{pConf}, central.StatusAvisoEntregue, "recibo:"+strings.Join(reciboIDs, ",")); errConf != nil {
 					s.logf("reconciliação de aviso incerto %s falhou: %v", pConf.Chave, errConf)
+					if primeiroErro == nil {
+						primeiroErro = errConf
+					}
 				} else if len(itensOK) == len(p.ItensVersao) {
 					chLoc := chaveLocalAviso(a)
 					if _, ok := s.semMarca[chLoc]; ok {
@@ -473,12 +538,17 @@ func (s *Servico) reconciliarIncertas(ctx context.Context, emissor string) error
 			todosOK := len(chavesPorAviso[i]) > 0
 			for _, ch := range chavesPorAviso[i] {
 				rec, ok := recibos[ch]
-				if !ok || rec.Estado != runtime.EntregaEntregue || strings.TrimSpace(rec.ReciboID) == "" || strings.TrimSpace(rec.InstanciaID) != inst {
+				if !ok {
+					todosOK = false
+					break
+				}
+				prova, okP := provaReciboCorrelacionado(rec, inst, g.vinculo.ID, ch)
+				if !okP {
 					todosOK = false
 					break
 				}
 				if reciboID == "" {
-					reciboID = strings.TrimSpace(rec.ReciboID)
+					reciboID = prova
 				}
 			}
 			if !todosOK || reciboID == "" {
@@ -486,6 +556,9 @@ func (s *Servico) reconciliarIncertas(ctx context.Context, emissor string) error
 			}
 			if errConf := s.St.ConfirmarEntregaAvisos(ctx, emissor, []central.ChaveAvisoEntrega{p}, central.StatusAvisoEntregue, "recibo:"+reciboID); errConf != nil {
 				s.logf("reconciliação de aviso incerto %s falhou: %v", p.Chave, errConf)
+				if primeiroErro == nil {
+					primeiroErro = errConf
+				}
 			} else {
 				chLoc := chaveLocalAviso(a)
 				if _, ok := s.semMarca[chLoc]; ok {
@@ -495,7 +568,7 @@ func (s *Servico) reconciliarIncertas(ctx context.Context, emissor string) error
 			}
 		}
 	}
-	return nil
+	return primeiroErro
 }
 
 // Avisar entrega os avisos devidos (pendências e mensagens ao coordenador). Consolida em um
@@ -574,11 +647,16 @@ func (s *Servico) Avisar(ctx context.Context) error {
 				todosOK := len(chaves) > 0
 				for _, ch := range chaves {
 					rec, ok := recibos[ch]
-					if !ok || rec.Estado != runtime.EntregaEntregue || strings.TrimSpace(rec.ReciboID) == "" || strings.TrimSpace(rec.InstanciaID) != inst {
+					if !ok {
 						todosOK = false
 						break
 					}
-					reciboIDs = append(reciboIDs, strings.TrimSpace(rec.ReciboID))
+					prova, okP := provaReciboCorrelacionado(rec, inst, a.Vinculo.ID, ch)
+					if !okP {
+						todosOK = false
+						break
+					}
+					reciboIDs = append(reciboIDs, prova)
 				}
 				if !todosOK || len(reciboIDs) == 0 {
 					// Sem recibo 'entregue' válido no receptor: não confirma nem marca avisada.
@@ -593,8 +671,37 @@ func (s *Servico) Avisar(ctx context.Context) error {
 			errConf := s.St.ConfirmarEntregaAvisos(ctx, emConf, []central.ChaveAvisoEntrega{chDur}, central.StatusAvisoEntregue, motivoConf)
 			if errConf != nil {
 				cod := output.AsError(errConf).Code
+				// C8 R17: registro legado sem emissor original (array []string anterior à R16)
+				// com reserva ativa de outro emissor. Jamais se apropria da reserva nem reenvia:
+				// verifica expiração via ReservarAvisos (após TTL, Central transiciona para 'incerta',
+				// encerrando a repetição infinita e exigindo resolução explícita via ConsumirAviso).
+				if motivoConf == "" && strings.TrimSpace(emOrig) == "" && cod == "emissor_divergente" {
+					_, _ = s.St.ReservarAvisos(ctx, emissor, []central.ChaveAvisoEntrega{chDur})
+					usRef := a.Pendencia.RefUS()
+					if lista, errL := s.St.ListarAvisosEntrega(ctx, &usRef, ""); errL == nil {
+						var stAtual string
+						for _, item := range lista {
+							if item.Chave == chDur.Chave {
+								stAtual = item.Status
+								break
+							}
+						}
+						switch stAtual {
+						case central.StatusAvisoIncerta:
+							delete(s.semMarca, chave)
+							s.guardar()
+							s.logf("aviso legado %s sem emissor original expirou para 'incerta' após TTL (sem reenvio); resolva explicitamente com ConsumirAviso", chDur.Chave)
+							continue
+						case central.StatusAvisoEntregue, central.StatusAvisoConsumida:
+							if err := s.marcar(chave, s.St.MarcarAvisada(ctx, a)); err != nil && primeiro == nil {
+								primeiro = err
+							}
+							continue
+						}
+					}
+				}
 				// No fluxo legado (sem receptor), reserva pode não existir se já confirmada;
-				// qualquer outro erro (inclusive emissor_divergente ou rede) retém semMarca.
+				// qualquer outro erro (inclusive emissor_divergente dentro do TTL ou rede) retém semMarca.
 				if motivoConf != "" || (cod != "reserva_inexistente" && cod != "reserva_nao_ativa") {
 					if primeiro == nil {
 						primeiro = errConf
@@ -698,17 +805,24 @@ func (s *Servico) Avisar(ctx context.Context) error {
 								ver := p.ItensVersao[cod]
 								k := fmt.Sprintf("aviso:%s:%s:%s:%s:v%d", p.Coordenador, central.TipoEfeitoRespostaItem, p.Referencia, cod, ver)
 								rec, ok := recibos[k]
-								if !ok || rec.Estado != runtime.EntregaEntregue || strings.TrimSpace(rec.ReciboID) == "" || rec.InstanciaID != g.vinculo.InstanciaReceptorID {
+								if !ok {
 									todosOK = false
 									break
 								}
-								reciboIDs = append(reciboIDs, strings.TrimSpace(rec.ReciboID))
+								prova, okP := provaReciboCorrelacionado(rec, g.vinculo.InstanciaReceptorID, g.vinculo.ID, k)
+								if !okP {
+									todosOK = false
+									break
+								}
+								reciboIDs = append(reciboIDs, prova)
 							}
 							if !todosOK {
 								reciboIDs = nil
 							}
-						} else if rec, ok := recibos[p.Chave]; ok && rec.Estado == runtime.EntregaEntregue && strings.TrimSpace(rec.ReciboID) != "" && rec.InstanciaID == g.vinculo.InstanciaReceptorID {
-							reciboIDs = []string{strings.TrimSpace(rec.ReciboID)}
+						} else if rec, ok := recibos[p.Chave]; ok {
+							if prova, okP := provaReciboCorrelacionado(rec, g.vinculo.InstanciaReceptorID, g.vinculo.ID, p.Chave); okP {
+								reciboIDs = []string{prova}
+							}
 						}
 						if len(reciboIDs) > 0 {
 							_ = s.St.ConfirmarEntregaAvisos(ctx, emissor, []central.ChaveAvisoEntrega{p}, central.StatusAvisoEntregue, "recibo:"+strings.Join(reciboIDs, ","))

@@ -204,10 +204,46 @@ type chaveUnitaria struct {
 	versao int
 }
 
-// validarCoerenciaChaveAviso (P4/B2, P7/B5 R5) garante que Chave e ItensVersao/Versao sejam
-// 100% coerentes antes de qualquer leitura ou escrita em aviso_entrega, impedindo tanto
-// adulteração de mapa na confirmação quanto gravação de chave futura com mapa antigo.
+// validarCoerenciaChaveAviso (P4/B2, P7/B5 R5, C8 R17) garante que Chave, Referencia, PendNumero,
+// Projeto/Ref, TipoAviso/TipoEfeito e ItensVersao/Versao sejam 100% coerentes antes de qualquer
+// leitura ou escrita em aviso_entrega, impedindo tanto adulteração de destino quanto gravação de
+// chave futura com mapa antigo.
 func validarCoerenciaChaveAviso(it ChaveAvisoEntrega) (string, []chaveUnitaria, error) {
+	if strings.TrimSpace(it.Referencia) != "" {
+		if pRef, errP := refs.ParsePend(it.Referencia); errP == nil {
+			if pRef.US.Projeto != "" && strings.TrimSpace(it.Projeto) != "" && pRef.US.Projeto != strings.TrimSpace(it.Projeto) {
+				return "", nil, conflito("destino_aviso_divergente",
+					fmt.Sprintf("referência %q diverge do projeto informado %q", it.Referencia, it.Projeto),
+					"derive projeto, US e número da mesma pendência")
+			}
+			if it.Ref > 0 && pRef.US.Ref != it.Ref {
+				return "", nil, conflito("destino_aviso_divergente",
+					fmt.Sprintf("referência %q diverge da US informada %d", it.Referencia, it.Ref),
+					"derive projeto, US e número da mesma pendência")
+			}
+			if it.PendNumero > 0 && pRef.Numero != it.PendNumero {
+				return "", nil, conflito("destino_aviso_divergente",
+					fmt.Sprintf("pend_numero %d diverge da referência %q (esperado P%d)", it.PendNumero, it.Referencia, pRef.Numero),
+					"informe o mesmo número de pendência da reserva/referência")
+			}
+		}
+	}
+	if ta := strings.TrimSpace(it.TipoAviso); ta != "" && strings.TrimSpace(it.TipoEfeito) != "" {
+		switch it.TipoEfeito {
+		case TipoEfeitoPerguntaInicial:
+			if ta != AvisoAbertura {
+				return "", nil, conflito("destino_aviso_divergente",
+					fmt.Sprintf("tipo_aviso %q diverge do tipo_efeito %q", ta, it.TipoEfeito),
+					"use tipo_aviso=abertura para pergunta_inicial")
+			}
+		case TipoEfeitoRespostaPendencia, TipoEfeitoRespostaItem:
+			if ta != AvisoResposta {
+				return "", nil, conflito("destino_aviso_divergente",
+					fmt.Sprintf("tipo_aviso %q diverge do tipo_efeito %q", ta, it.TipoEfeito),
+					"use tipo_aviso=resposta para efeitos de resposta")
+			}
+		}
+	}
 	if len(it.ItensVersao) > 0 {
 		cods := make([]string, 0, len(it.ItensVersao))
 		for cod, ver := range it.ItensVersao {
@@ -239,6 +275,14 @@ func validarCoerenciaChaveAviso(it ChaveAvisoEntrega) (string, []chaveUnitaria, 
 	if it.TipoEfeito == TipoEfeitoRespostaPendencia && it.Versao > 0 && strings.TrimSpace(it.Coordenador) != "" && strings.TrimSpace(it.Referencia) != "" {
 		canon := fmt.Sprintf("aviso:%s:%s:%s:v%d", it.Coordenador, TipoEfeitoRespostaPendencia, it.Referencia, it.Versao)
 		if strings.TrimSpace(it.Chave) != "" && strings.HasPrefix(it.Chave, "aviso:"+it.Coordenador+":"+TipoEfeitoRespostaPendencia+":") && it.Chave != canon {
+			return "", nil, conflito("chave_aviso_divergente",
+				fmt.Sprintf("chave %q diverge da versão %d informada (esperada %q)", it.Chave, it.Versao, canon),
+				"derive a chave exatamente a partir da versão observada")
+		}
+	}
+	if it.TipoEfeito == TipoEfeitoPerguntaInicial && strings.TrimSpace(it.Coordenador) != "" && strings.TrimSpace(it.Referencia) != "" {
+		canon := fmt.Sprintf("aviso:%s:%s:%s:v%d", it.Coordenador, TipoEfeitoPerguntaInicial, it.Referencia, it.Versao)
+		if strings.TrimSpace(it.Chave) != "" && strings.HasPrefix(it.Chave, "aviso:"+it.Coordenador+":"+TipoEfeitoPerguntaInicial+":") && it.Chave != canon {
 			return "", nil, conflito("chave_aviso_divergente",
 				fmt.Sprintf("chave %q diverge da versão %d informada (esperada %q)", it.Chave, it.Versao, canon),
 				"derive a chave exatamente a partir da versão observada")
@@ -380,18 +424,29 @@ func (s *Store) ConfirmarEntregaAvisos(ctx context.Context, emissor string, iten
 	}
 	return s.escrever(ctx, func(tx *tx) error {
 		agora := s.agora()
-		confirmarChave := func(alvo usAlvo, it ChaveAvisoEntrega, u chaveUnitaria) (bool, error) {
+		type destinoPersistido struct {
+			coordenador string
+			tipoEfeito  string
+			referencia  string
+			versao      int
+			pendNumero  int
+			tipoAviso   string
+		}
+		confirmarChave := func(alvo usAlvo, it ChaveAvisoEntrega, u chaveUnitaria) (bool, destinoPersistido, error) {
 			ch := u.chave
 			var exProj string
 			var exRef int
 			var exOnda int64
+			var exCoord string
+			var exTipoEfeito string
+			var exReferencia string
 			var exEmissor sql.NullString
 			var exStatus string
 			var exVersao int
 			var exVinculoID sql.NullInt64
 			var exInstanciaID string
 			var exRuntime string
-			errQ := tx.QueryRowContext(ctx, `SELECT ae.projeto, ae.ref, ae.onda_id, ae.emissor, ae.status, ae.versao,
+			errQ := tx.QueryRowContext(ctx, `SELECT ae.projeto, ae.ref, ae.onda_id, ae.coordenador, ae.tipo_efeito, ae.referencia, ae.emissor, ae.status, ae.versao,
 				COALESCE(ae.vinculo_instancia_id, o.vinculo_instancia_id),
 				COALESCE(v.instancia_receptor_id, ''),
 				o.runtime
@@ -399,43 +454,92 @@ func (s *Store) ConfirmarEntregaAvisos(ctx context.Context, emissor string, iten
 				JOIN onda o ON o.id = ae.onda_id
 				LEFT JOIN coordenador_vinculo_instancia v ON v.id = COALESCE(ae.vinculo_instancia_id, o.vinculo_instancia_id)
 				WHERE ae.chave = ?`, ch).
-				Scan(&exProj, &exRef, &exOnda, &exEmissor, &exStatus, &exVersao, &exVinculoID, &exInstanciaID, &exRuntime)
+				Scan(&exProj, &exRef, &exOnda, &exCoord, &exTipoEfeito, &exReferencia, &exEmissor, &exStatus, &exVersao, &exVinculoID, &exInstanciaID, &exRuntime)
 			if errQ == sql.ErrNoRows {
-				return false, conflito("reserva_inexistente", fmt.Sprintf("aviso %q não possui reserva ativa para confirmação", ch), "reserve o aviso antes de confirmar entrega")
+				return false, destinoPersistido{}, conflito("reserva_inexistente", fmt.Sprintf("aviso %q não possui reserva ativa para confirmação", ch), "reserve o aviso antes de confirmar entrega")
 			}
 			if errQ != nil {
-				return false, errQ
+				return false, destinoPersistido{}, errQ
 			}
 			if exProj != alvo.Projeto || exRef != alvo.Ref || exOnda != alvo.ondaID {
-				return false, naoEncontrado("chave de aviso pertence a outro escopo", "")
+				return false, destinoPersistido{}, naoEncontrado("chave de aviso pertence a outro escopo", "")
+			}
+			if strings.TrimSpace(it.Coordenador) != "" && strings.TrimSpace(it.Coordenador) != exCoord {
+				return false, destinoPersistido{}, conflito("destino_aviso_divergente",
+					fmt.Sprintf("coordenador %q diverge do coordenador persistido %q para o aviso %q", it.Coordenador, exCoord, ch),
+					"confirme usando o destinatário persistido na reserva")
+			}
+			if strings.TrimSpace(it.TipoEfeito) != "" && strings.TrimSpace(it.TipoEfeito) != exTipoEfeito {
+				return false, destinoPersistido{}, conflito("destino_aviso_divergente",
+					fmt.Sprintf("tipo_efeito %q diverge do tipo persistido %q para o aviso %q", it.TipoEfeito, exTipoEfeito, ch),
+					"confirme usando o tipo de efeito persistido na reserva")
+			}
+			if strings.TrimSpace(it.Referencia) != "" && strings.TrimSpace(it.Referencia) != exReferencia {
+				return false, destinoPersistido{}, conflito("destino_aviso_divergente",
+					fmt.Sprintf("referência %q diverge da referência persistida %q para o aviso %q", it.Referencia, exReferencia, ch),
+					"confirme usando a referência persistida na reserva")
+			}
+			dest := destinoPersistido{
+				coordenador: exCoord,
+				tipoEfeito:  exTipoEfeito,
+				referencia:  exReferencia,
+				versao:      exVersao,
+			}
+			switch exTipoEfeito {
+			case TipoEfeitoPerguntaInicial:
+				dest.tipoAviso = AvisoAbertura
+			case TipoEfeitoRespostaPendencia, TipoEfeitoRespostaItem:
+				dest.tipoAviso = AvisoResposta
+			}
+			if ta := strings.TrimSpace(it.TipoAviso); ta != "" && dest.tipoAviso != "" && ta != dest.tipoAviso {
+				return false, destinoPersistido{}, conflito("destino_aviso_divergente",
+					fmt.Sprintf("tipo_aviso %q diverge do tipo persistido %q (%s) para o aviso %q", ta, dest.tipoAviso, exTipoEfeito, ch),
+					"confirme usando o tipo de aviso coerente com a reserva")
+			}
+			if pRef, errP := refs.ParsePend(exReferencia); errP == nil {
+				if (pRef.US.Projeto != "" && pRef.US.Projeto != exProj) || pRef.US.Ref != exRef {
+					return false, destinoPersistido{}, conflito("destino_aviso_divergente",
+						fmt.Sprintf("referência persistida %q diverge da US %s/%d", exReferencia, exProj, exRef),
+						"corrija o destino da reserva")
+				}
+				dest.pendNumero = pRef.Numero
+				if it.PendNumero > 0 && it.PendNumero != pRef.Numero {
+					return false, destinoPersistido{}, conflito("destino_aviso_divergente",
+						fmt.Sprintf("pend_numero %d diverge da pendência persistida P%d (%q)", it.PendNumero, pRef.Numero, exReferencia),
+						"confirme exatamente a pendência vinculada à reserva")
+				}
+			} else if it.PendNumero > 0 {
+				return false, destinoPersistido{}, conflito("destino_aviso_divergente",
+					fmt.Sprintf("pend_numero %d informado para aviso sem referência de pendência (%q)", it.PendNumero, exReferencia),
+					"não associe pendência a um efeito de outro tipo")
 			}
 			if u.versao != exVersao {
-				return false, conflito("versao_aviso_divergente",
+				return false, destinoPersistido{}, conflito("versao_aviso_divergente",
 					fmt.Sprintf("aviso %q está na versão %d e não %d", ch, exVersao, u.versao),
 					"confirme exatamente a versão persistida na reserva")
 			}
 			if it.VinculoInstanciaID != nil && exVinculoID.Valid && *it.VinculoInstanciaID != exVinculoID.Int64 {
-				return false, conflito("vinculo_instancia_divergente",
+				return false, destinoPersistido{}, conflito("vinculo_instancia_divergente",
 					fmt.Sprintf("vínculo de instância %d diverge do vínculo persistido %d para o aviso %q", *it.VinculoInstanciaID, exVinculoID.Int64, ch),
 					"confirme usando o vínculo imutável fixado na onda")
 			}
-			// S12 / C8 R15 / R16: promoção explícita de 'incerta' ou 'reservada' (após queda/reinício
+			// S12 / C8 R15 / R16 / R17: promoção explícita de 'incerta' ou 'reservada' (após queda/reinício
 			// do daemon antes da confirmação central) para 'entregue' mediante prova de recibo
 			// válido E correlacionado à chave, versão e vínculo exatos do efeito (sem aceitar prova alheia).
 			if status == StatusAvisoEntregue && strings.HasPrefix(strings.TrimSpace(motivo), "recibo:") {
 				if !motivoPromocaoReciboValido(motivo) {
-					return false, conflito("recibo_invalido",
+					return false, destinoPersistido{}, conflito("recibo_invalido",
 						fmt.Sprintf("recibo vazio ou malformado no motivo %q para o aviso %q", motivo, ch),
 						"informe o identificador do recibo após recibo:")
 				}
 				if exRuntime != RuntimeHerdrCore || !exVinculoID.Valid || exVinculoID.Int64 <= 0 || strings.TrimSpace(exInstanciaID) == "" ||
 					!reciboCorrelacionadoParaChave(motivo, exInstanciaID, exVinculoID.Int64, ch) {
-					return false, conflito("recibo_invalido",
+					return false, destinoPersistido{}, conflito("recibo_invalido",
 						fmt.Sprintf("recibo não correlacionado à chave %q (versão %d, vínculo %d)", ch, exVersao, exVinculoID.Int64),
 						"consulte no receptor dedicado o recibo específico deste efeito antes de confirmar")
 				}
 				if exStatus == StatusAvisoEntregue {
-					return false, nil // replay idempotente com recibo próprio correlacionado
+					return false, dest, nil // replay idempotente com recibo próprio correlacionado
 				}
 				if exStatus == StatusAvisoIncerta || exStatus == StatusAvisoReservada {
 					resUpd, err := tx.ExecContext(ctx, `UPDATE aviso_entrega
@@ -447,20 +551,20 @@ func (s *Store) ConfirmarEntregaAvisos(ctx context.Context, emissor string, iten
 						WHERE chave = ? AND projeto = ? AND ref = ? AND onda_id = ? AND status IN (?, ?)`,
 						StatusAvisoEntregue, emissor, agora, agora, ch, alvo.Projeto, alvo.Ref, alvo.ondaID, StatusAvisoIncerta, StatusAvisoReservada)
 					if err != nil {
-						return false, err
+						return false, destinoPersistido{}, err
 					}
 					aff, _ := resUpd.RowsAffected()
-					return aff == 1, nil
+					return aff == 1, dest, nil
 				}
 			}
 			if exStatus == status && exEmissor.Valid && exEmissor.String == emissor {
-				return false, nil // replay idempotente
+				return false, dest, nil // replay idempotente
 			}
 			if !exEmissor.Valid || exEmissor.String == "" || exEmissor.String != emissor {
-				return false, conflito("emissor_divergente", fmt.Sprintf("aviso %q reservado por %q e não por %q", ch, exEmissor.String, emissor), "")
+				return false, destinoPersistido{}, conflito("emissor_divergente", fmt.Sprintf("aviso %q reservado por %q e não por %q", ch, exEmissor.String, emissor), "")
 			}
 			if exStatus != StatusAvisoReservada {
-				return false, conflito("reserva_nao_ativa", fmt.Sprintf("aviso %q está em status %q (esperado %q)", ch, exStatus, StatusAvisoReservada), "")
+				return false, destinoPersistido{}, conflito("reserva_nao_ativa", fmt.Sprintf("aviso %q está em status %q (esperado %q)", ch, exStatus, StatusAvisoReservada), "")
 			}
 			var entregueEm any
 			if status == StatusAvisoEntregue {
@@ -474,13 +578,13 @@ func (s *Store) ConfirmarEntregaAvisos(ctx context.Context, emissor string, iten
 				WHERE chave = ? AND projeto = ? AND ref = ? AND onda_id = ? AND status = ? AND emissor = ?`,
 				status, entregueEm, nulo(motivo), agora, ch, alvo.Projeto, alvo.Ref, alvo.ondaID, StatusAvisoReservada, emissor)
 			if err != nil {
-				return false, err
+				return false, destinoPersistido{}, err
 			}
 			aff, _ := resUpd.RowsAffected()
 			if aff != 1 {
-				return false, conflito("reserva_nao_ativa", fmt.Sprintf("transição condicional da reserva %q falhou", ch), "")
+				return false, destinoPersistido{}, conflito("reserva_nao_ativa", fmt.Sprintf("transição condicional da reserva %q falhou", ch), "")
 			}
-			return true, nil
+			return true, dest, nil
 		}
 		for _, it := range itens {
 			_, units, errVal := validarCoerenciaChaveAviso(it)
@@ -492,11 +596,13 @@ func (s *Store) ConfirmarEntregaAvisos(ctx context.Context, emissor string, iten
 				return err
 			}
 			var confirmados []chaveUnitaria
+			var destItem destinoPersistido
 			for _, u := range units {
-				mudou, errC := confirmarChave(alvo, it, u)
+				mudou, d, errC := confirmarChave(alvo, it, u)
 				if errC != nil {
 					return errC
 				}
+				destItem = d
 				if mudou {
 					confirmados = append(confirmados, u)
 				}
@@ -504,38 +610,38 @@ func (s *Store) ConfirmarEntregaAvisos(ctx context.Context, emissor string, iten
 			if len(confirmados) == 0 {
 				continue
 			}
-			if status == StatusAvisoEntregue && it.PendNumero > 0 {
+			if status == StatusAvisoEntregue && destItem.pendNumero > 0 {
 				var res sql.Result
-				switch it.TipoAviso {
+				switch destItem.tipoAviso {
 				case AvisoResposta:
-					if len(it.ItensVersao) > 0 {
+					if len(it.ItensVersao) > 0 || destItem.tipoEfeito == TipoEfeitoRespostaItem {
 						for _, u := range confirmados {
 							if _, err := tx.ExecContext(ctx, `UPDATE pendencia_item SET avisada_versao = GREATEST(avisada_versao, ?)
 								WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND item_codigo = ? AND resposta_versao >= ?`,
-								u.versao, alvo.Projeto, alvo.Ref, it.PendNumero, u.codigo, u.versao); err != nil {
+								u.versao, alvo.Projeto, alvo.Ref, destItem.pendNumero, u.codigo, u.versao); err != nil {
 								return err
 							}
 						}
 						var pendRest int
 						if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pendencia_item
 							WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND resposta_versao > avisada_versao`,
-							alvo.Projeto, alvo.Ref, it.PendNumero).Scan(&pendRest); err != nil {
+							alvo.Projeto, alvo.Ref, destItem.pendNumero).Scan(&pendRest); err != nil {
 							return err
 						}
 						if pendRest == 0 {
 							res, err = tx.ExecContext(ctx, `UPDATE pendencia SET avisada_em = ?, aviso_falhou_em = NULL
-								WHERE projeto = ? AND ref = ? AND numero = ? AND resposta_versao = ? AND avisada_em IS NULL`,
-								agora, alvo.Projeto, alvo.Ref, it.PendNumero, it.Versao)
+								WHERE projeto = ? AND ref = ? AND numero = ? AND avisada_em IS NULL`,
+								agora, alvo.Projeto, alvo.Ref, destItem.pendNumero)
 						}
 					} else {
 						res, err = tx.ExecContext(ctx, `UPDATE pendencia SET avisada_em = ?, aviso_falhou_em = NULL
 							WHERE projeto = ? AND ref = ? AND numero = ? AND resposta_versao = ? AND avisada_em IS NULL`,
-							agora, alvo.Projeto, alvo.Ref, it.PendNumero, it.Versao)
+							agora, alvo.Projeto, alvo.Ref, destItem.pendNumero, destItem.versao)
 					}
 				default:
 					res, err = tx.ExecContext(ctx, `UPDATE pendencia SET abertura_avisada_em = ?, aviso_falhou_em = NULL
 						WHERE projeto = ? AND ref = ? AND numero = ? AND resposta_versao = ? AND abertura_avisada_em IS NULL`,
-						agora, alvo.Projeto, alvo.Ref, it.PendNumero, it.Versao)
+						agora, alvo.Projeto, alvo.Ref, destItem.pendNumero, destItem.versao)
 				}
 				if err != nil {
 					return err
@@ -545,7 +651,7 @@ func (s *Store) ConfirmarEntregaAvisos(ctx context.Context, emissor string, iten
 						if err := s.registrar(ctx, tx, evento{
 							coordenador: alvo.coordenador, ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref,
 							tipo:    "pend.avisada",
-							detalhe: map[string]any{"id": refs.PendID(alvo.Ref, it.PendNumero), "aviso": it.TipoAviso, "coordenador": it.Coordenador},
+							detalhe: map[string]any{"id": refs.PendID(alvo.Ref, destItem.pendNumero), "aviso": destItem.tipoAviso, "coordenador": destItem.coordenador},
 						}); err != nil {
 							return err
 						}

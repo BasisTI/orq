@@ -87,9 +87,9 @@ func TestR4_B5_ReciboVazioRecusado(t *testing.T) {
 		Ref:                159,
 		Coordenador:        c.Nome,
 		VinculoInstanciaID: c.VinculoInstanciaID,
-		TipoEfeito:         central.TipoEfeitoPerguntaInicial,
+		TipoEfeito:         central.TipoEfeitoRespostaPendencia,
 		Referencia:         avisos[0].Pendencia.Chave,
-		Versao:             0,
+		Versao:             avisos[0].Pendencia.RespostaVersao,
 		TipoAviso:          avisos[0].Tipo,
 		PendNumero:         avisos[0].Pendencia.Numero,
 	}
