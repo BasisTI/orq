@@ -126,7 +126,7 @@ func PlanejarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 			}
 			c, _, serr := ad.Seletor.Selecionar(ctx, req)
 			if serr != nil {
-				addBloq("seletor_falhou", fmt.Sprintf("selecionar-alias.py falhou: %v", serr), "corrija a configuração ou escolha de aliases")
+				addBloq("seletor_falhou", fmt.Sprintf("falha na seleção de alias: %v", serr), "corrija a configuração ou escolha de aliases")
 			} else {
 				contrato = &c
 			}
@@ -144,7 +144,7 @@ func PlanejarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 			SHA:     opts.SHA,
 			AteOnda: pl.AutorizacaoOnda,
 		}); err != nil {
-			addBloq("contrato_invalido", err.Error(), "regenere o contrato via selecionar-alias.py")
+			addBloq("contrato_invalido", err.Error(), "regenere o contrato via orq alias selecionar")
 		}
 	} else {
 		out.Lacunas = append(out.Lacunas, "contrato_nao_fornecido")

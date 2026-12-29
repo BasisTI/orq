@@ -719,7 +719,7 @@ func (s ExecSeletor) Selecionar(ctx context.Context, req PedidoSeletor) (central
 	out, err := exec.CommandContext(ctx, sc, args...).CombinedOutput()
 	raw := ultimaLinhaJSON(out)
 	if len(raw) == 0 || raw[0] != '{' {
-		return central.ContratoDespacho{}, nil, fmt.Errorf("selecionar-alias.py não retornou JSON válido: %v (%s)", err, strings.TrimSpace(string(out)))
+		return central.ContratoDespacho{}, nil, fmt.Errorf("o seletor externo não retornou JSON válido: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 	c, perr := central.ParseContratoDespacho(raw)
 	if perr != nil {
