@@ -823,6 +823,25 @@ func (s *Store) ConsumirAviso(ctx context.Context, it ChaveAvisoEntrega, por str
 		}
 		agora := s.agora()
 
+		// C8 R20: valida o vínculo da onda ANTES de percorrer as unidades, inclusive no
+		// primeiro consumo (sem registro prévio em aviso_entrega). Vínculo omitido continua
+		// legítimo; vínculo informado precisa ser exatamente o vínculo ativo da onda.
+		var ondaVinculo sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT vinculo_instancia_id FROM onda WHERE id = ?`, alvo.ondaID).Scan(&ondaVinculo); err != nil {
+			return err
+		}
+		if it.VinculoInstanciaID != nil {
+			ativo := "nenhum"
+			if ondaVinculo.Valid {
+				ativo = fmt.Sprintf("%d", ondaVinculo.Int64)
+			}
+			if !ondaVinculo.Valid || ondaVinculo.Int64 != *it.VinculoInstanciaID {
+				return conflito("vinculo_instancia_divergente",
+					fmt.Sprintf("vínculo de instância %d diverge do vínculo da onda %s para o aviso %q", *it.VinculoInstanciaID, ativo, it.Chave),
+					"consuma usando o vínculo imutável fixado na onda")
+			}
+		}
+
 		// C8 R19: deriva o número da pendência da referência canônica antes de validar
 		// existência e versão (o número redundante pode vir omitido; nunca pode permitir
 		// consumir item/versão futura nem pular a marcação do efeito). A gravação e a
@@ -917,6 +936,11 @@ func (s *Store) ConsumirAviso(ctx context.Context, it ChaveAvisoEntrega, por str
 					return conflito("versao_aviso_divergente",
 						fmt.Sprintf("aviso %q está na versão %d e não %d", u.chave, exVersao, u.versao),
 						"consuma exatamente a versão persistida na reserva")
+				}
+				if aeVinculo.Valid && !ondaVinculo.Valid {
+					return conflito("vinculo_instancia_divergente",
+						fmt.Sprintf("vínculo persistido %d diverge do vínculo da onda ausente para o aviso %q", aeVinculo.Int64, u.chave),
+						"consuma usando o vínculo imutável fixado na onda")
 				}
 				if aeVinculo.Valid && ondaVinculo.Valid && aeVinculo.Int64 != ondaVinculo.Int64 {
 					return conflito("vinculo_instancia_divergente",
