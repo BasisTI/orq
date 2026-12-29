@@ -21,9 +21,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/BasisTI/orq/internal/alias"
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/enriquecer"
 	"github.com/BasisTI/orq/internal/output"
+	"github.com/BasisTI/orq/internal/relatorio"
 )
 
 // HerdrSnapshot resume a fotografia somente leitura retornada por `herdr api snapshot`.
@@ -120,7 +122,7 @@ type WorktreeInfo struct {
 	Limpo       bool   `json:"limpo"`
 }
 
-// PedidoSeletor encapsula os argumentos do ponto único `selecionar-alias.py`.
+// PedidoSeletor encapsula os argumentos da seleção de alias.
 type PedidoSeletor struct {
 	ConfigPath        string
 	Papel             string
@@ -144,7 +146,7 @@ type PedidoSeletor struct {
 	SaidaPath         string
 }
 
-// RelatorioValidado combina a validação de `validar-relatorio.py` com a leitura estável do arquivo.
+// RelatorioValidado combina a validação estrutural com a leitura estável do arquivo.
 type RelatorioValidado struct {
 	Valido        bool                    `json:"valido"`
 	Arquivo       string                  `json:"arquivo"`
@@ -598,15 +600,69 @@ func (g ExecGit) ConfiarHooksCodex(ctx context.Context, worktree string) error {
 	return nil
 }
 
-// ExecSeletor invoca `selecionar-alias.py` como ponto único de resolução de configuração.
+// ExecSeletor usa a seleção nativa, salvo quando um script é informado explicitamente.
 type ExecSeletor struct {
 	ScriptPath string
 }
 
+func selecionarNativo(req PedidoSeletor) (central.ContratoDespacho, []byte, error) {
+	opcional := func(s string) *string {
+		if s == "" {
+			return nil
+		}
+		return &s
+	}
+	opts := alias.OpcoesSelecionar{
+		ConfigPath:        req.ConfigPath,
+		Papel:             req.Papel,
+		Complexidade:      req.Complexidade,
+		Risco:             req.Risco,
+		Onda:              opcional(req.Onda),
+		Projeto:           opcional(req.Projeto),
+		US:                opcional(req.US),
+		Base:              opcional(req.Base),
+		SHA:               opcional(req.SHA),
+		EscopoAutorizacao: opcional(strings.TrimSpace(req.EscopoAutorizacao)),
+		EscolhaAvulsa:     opcional(strings.TrimSpace(req.EscolhaAvulsa)),
+		Autorizados:       opcional(strings.TrimSpace(req.Autorizados)),
+		RevisorAtivo:      opcional(strings.TrimSpace(req.RevisorAtivo)),
+		ExecutorModelos:   req.ExecutorModelos,
+		ExecutorFamilias:  req.ExecutorFamilias,
+		CotasEsgotadas:    req.CotasEsgotadas,
+		Indisponiveis:     req.Indisponiveis,
+	}
+	if req.Rodada > 0 {
+		opts.Rodada = &req.Rodada
+	}
+	if !req.SomenteLeitura {
+		opts.SaidaPath = strings.TrimSpace(req.SaidaPath)
+	}
+	resp, rc := alias.Selecionar(opts)
+	raw, err := json.Marshal(resp)
+	if err != nil {
+		return central.ContratoDespacho{}, nil, err
+	}
+	// Sem candidato é um resultado de domínio tratado pela transição.
+	if rc != alias.ExitOK && rc != alias.ExitIndisponivel {
+		if motivo, ok := resp["erro"].(string); ok {
+			return central.ContratoDespacho{}, raw, fmt.Errorf("seleção de alias: %s", motivo)
+		}
+		return central.ContratoDespacho{}, raw, fmt.Errorf("seleção de alias: %v", resp["status"])
+	}
+	c, err := central.ParseContratoDespacho(raw)
+	return c, raw, err
+}
+
 func (s ExecSeletor) Selecionar(ctx context.Context, req PedidoSeletor) (central.ContratoDespacho, []byte, error) {
-	sc := strings.TrimSpace(s.ScriptPath)
-	if sc == "" || !filepath.IsAbs(sc) {
-		return central.ContratoDespacho{}, nil, &output.Error{Code: "script_indisponivel", Cause: "caminho absoluto de selecionar-alias.py não informado", Exit: output.ExitUsage}
+	if err := ctx.Err(); err != nil {
+		return central.ContratoDespacho{}, nil, err
+	}
+	if s.ScriptPath == "" {
+		return selecionarNativo(req)
+	}
+	sc := s.ScriptPath
+	if !filepath.IsAbs(sc) {
+		return central.ContratoDespacho{}, nil, &output.Error{Code: "script_indisponivel", Cause: "--seletor exige caminho absoluto", Exit: output.ExitUsage}
 	}
 	args := []string{"--config", req.ConfigPath, "--papel", req.Papel}
 	if req.Onda != "" {
@@ -672,7 +728,7 @@ func (s ExecSeletor) Selecionar(ctx context.Context, req PedidoSeletor) (central
 	return c, raw, nil
 }
 
-// ExecValidadorRelatorio valida o relatório usando `validar-relatorio.py` sobre uma cópia estável em memória.
+// ExecValidadorRelatorio valida o relatório em Go ou por script explícito e confere a estabilidade do arquivo.
 type ExecValidadorRelatorio struct {
 	ScriptPath string
 }
@@ -688,6 +744,9 @@ func (v ExecValidadorRelatorio) Validar(ctx context.Context, arquivo, repo, prUR
 	if statErr != nil {
 		return RelatorioValidado{}, &output.Error{Code: "relatorio_ausente", Cause: fmt.Sprintf("não acessei relatório %q: %v", arquivo, statErr), Exit: output.ExitConflict}
 	}
+	if !infoArq.Mode().IsRegular() {
+		return RelatorioValidado{}, erroConflito("relatorio_invalido", "o relatório precisa ser um arquivo regular", "")
+	}
 	dados, err := os.ReadFile(arquivo)
 	if err != nil {
 		return RelatorioValidado{}, &output.Error{Code: "relatorio_ausente", Cause: fmt.Sprintf("não li relatório %q: %v", arquivo, err), Exit: output.ExitConflict}
@@ -695,39 +754,17 @@ func (v ExecValidadorRelatorio) Validar(ctx context.Context, arquivo, repo, prUR
 	sum := sha256.Sum256(dados)
 	hashHex := hex.EncodeToString(sum[:])
 
-	sc := strings.TrimSpace(v.ScriptPath)
-	if sc == "" || !filepath.IsAbs(sc) {
-		return RelatorioValidado{}, &output.Error{Code: "script_indisponivel", Cause: "caminho absoluto de validar-relatorio.py não informado", Exit: output.ExitUsage}
+	if err := ctx.Err(); err != nil {
+		return RelatorioValidado{}, err
 	}
-	args := []string{"--arquivo", arquivo}
-	if repo != "" {
-		args = append(args, "--repo", repo)
-	}
-	if prURL != "" {
-		args = append(args, "--pr", prURL)
-	}
-	if sha != "" {
-		args = append(args, "--sha", sha)
-	}
-	if rodada > 0 {
-		args = append(args, "--rodada", strconv.Itoa(rodada))
-	}
-	if inicioEpoch > 0 {
-		args = append(args, "--inicio-epoch", strconv.FormatInt(inicioEpoch, 10))
-	}
-	out, runErr := exec.CommandContext(ctx, sc, args...).CombinedOutput()
-	var parsed struct {
-		Valido           bool   `json:"valido"`
-		Rodada           int    `json:"rodada"`
-		RodadaEncontrada int    `json:"rodada_encontrada"`
-		SHA              string `json:"sha"`
-		SHAEncontrado    string `json:"sha_encontrado"`
-		VersaoEntrega    int    `json:"versao_entrega"`
-		VersaoEncontrada int    `json:"versao_encontrada"`
-		Motivo           string `json:"motivo"`
-	}
-	if uerr := json.Unmarshal(ultimaLinhaJSON(out), &parsed); uerr != nil {
-		return RelatorioValidado{}, &output.Error{Code: "relatorio_invalido", Cause: fmt.Sprintf("validar-relatorio.py retornou saída ilegível: %v", uerr), Exit: output.ExitConflict}
+	var parsed relatorio.Resultado
+	if v.ScriptPath == "" {
+		parsed, _ = relatorio.Validar(relatorio.Opcoes{Arquivo: arquivo, Repo: repo, PR: prURL, SHA: sha, Rodada: rodada, InicioEpoch: inicioEpoch})
+	} else {
+		parsed, err = v.validarExterno(ctx, arquivo, repo, prURL, sha, rodada, inicioEpoch)
+		if err != nil {
+			return RelatorioValidado{}, err
+		}
 	}
 	// Reconfere que o arquivo não foi substituído entre leitura e validação!
 	dadosDepois, err2 := os.ReadFile(arquivo)
@@ -739,24 +776,20 @@ func (v ExecValidadorRelatorio) Validar(ctx context.Context, arquivo, repo, prUR
 		return RelatorioValidado{}, &output.Error{Code: "relatorio_alterado", Cause: "relatório foi substituído durante a validação", Exit: output.ExitConflict}
 	}
 
-	rodObs := parsed.RodadaEncontrada
-	if rodObs <= 0 {
-		rodObs = parsed.Rodada
+	var rodObs int
+	var shaObs string
+	verObs := 1
+	if parsed.RodadaEncontrada != nil {
+		rodObs = *parsed.RodadaEncontrada
 	}
-	shaObs := strings.ToLower(strings.TrimSpace(parsed.SHAEncontrado))
-	if shaObs == "" {
-		shaObs = strings.ToLower(strings.TrimSpace(parsed.SHA))
+	if parsed.SHAEncontrado != nil {
+		shaObs = strings.ToLower(strings.TrimSpace(*parsed.SHAEncontrado))
 	}
-	verObs := parsed.VersaoEncontrada
-	if verObs <= 0 {
-		verObs = parsed.VersaoEntrega
+	if parsed.VersaoEncontrada != nil && *parsed.VersaoEncontrada > 0 {
+		verObs = *parsed.VersaoEncontrada
 	}
-	if verObs <= 0 {
-		verObs = 1
-	}
-
 	res := RelatorioValidado{
-		Valido:        parsed.Valido && runErr == nil,
+		Valido:        parsed.Valido,
 		Arquivo:       arquivo,
 		HashSHA256:    hashHex,
 		Rodada:        rodObs,
@@ -799,11 +832,61 @@ func (v ExecValidadorRelatorio) Validar(ctx context.Context, arquivo, repo, prUR
 	if !res.Valido {
 		mot := res.Motivo
 		if mot == "" {
-			mot = "relatório recusado por validar-relatorio.py"
+			mot = "relatório recusado pelo validador"
 		}
 		return res, &output.Error{Code: "relatorio_invalido", Cause: mot, Exit: output.ExitConflict}
 	}
 	return res, nil
+}
+
+func (v ExecValidadorRelatorio) validarExterno(ctx context.Context, arquivo, repo, prURL, sha string, rodada int, inicioEpoch int64) (relatorio.Resultado, error) {
+	sc := v.ScriptPath
+	if !filepath.IsAbs(sc) {
+		return relatorio.Resultado{}, &output.Error{Code: "script_indisponivel", Cause: "--validador-relatorio exige caminho absoluto", Exit: output.ExitUsage}
+	}
+	args := []string{"--arquivo", arquivo}
+	if repo != "" {
+		args = append(args, "--repo", repo)
+	}
+	if prURL != "" {
+		args = append(args, "--pr", prURL)
+	}
+	if sha != "" {
+		args = append(args, "--sha", sha)
+	}
+	if rodada > 0 {
+		args = append(args, "--rodada", strconv.Itoa(rodada))
+	}
+	if inicioEpoch > 0 {
+		args = append(args, "--inicio-epoch", strconv.FormatInt(inicioEpoch, 10))
+	}
+	out, runErr := exec.CommandContext(ctx, sc, args...).CombinedOutput()
+	if ctx.Err() != nil {
+		return relatorio.Resultado{}, ctx.Err()
+	}
+	if runErr != nil && len(out) == 0 {
+		return relatorio.Resultado{}, &output.Error{Code: "script_indisponivel", Cause: runErr.Error(), Exit: output.ExitUsage}
+	}
+	var parsed struct {
+		relatorio.Resultado
+		Rodada        int    `json:"rodada"`
+		SHA           string `json:"sha"`
+		VersaoEntrega int    `json:"versao_entrega"`
+	}
+	if err := json.Unmarshal(ultimaLinhaJSON(out), &parsed); err != nil {
+		return relatorio.Resultado{}, &output.Error{Code: "relatorio_invalido", Cause: fmt.Sprintf("validador externo retornou saída ilegível: %v", err), Exit: output.ExitConflict}
+	}
+	if parsed.RodadaEncontrada == nil || *parsed.RodadaEncontrada <= 0 {
+		parsed.RodadaEncontrada = &parsed.Rodada
+	}
+	if parsed.SHAEncontrado == nil || strings.TrimSpace(*parsed.SHAEncontrado) == "" {
+		parsed.SHAEncontrado = &parsed.SHA
+	}
+	if parsed.VersaoEncontrada == nil || *parsed.VersaoEncontrada <= 0 {
+		parsed.VersaoEncontrada = &parsed.VersaoEntrega
+	}
+	parsed.Valido = parsed.Valido && runErr == nil
+	return parsed.Resultado, nil
 }
 
 // Helper para erros estruturados de conflito no pacote despacho.

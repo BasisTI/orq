@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -70,12 +71,6 @@ func (a *App) resolverAdaptadoresDespachoParaOnda(ctx context.Context, st api.Ce
 	skillDir := strings.TrimSpace(a.Env("ORQ_SKILL_DIR"))
 	if herdrWorkers == "" && skillDir != "" {
 		herdrWorkers = filepath.Join(skillDir, "scripts", "herdr-workers.sh")
-	}
-	if seletor == "" && skillDir != "" {
-		seletor = filepath.Join(skillDir, "scripts", "selecionar-alias.py")
-	}
-	if validador == "" && skillDir != "" {
-		validador = filepath.Join(skillDir, "scripts", "validar-relatorio.py")
 	}
 	if codexHooks == "" && skillDir != "" {
 		codexHooks = filepath.Join(skillDir, "scripts", "codex-confiar-hooks.sh")
@@ -198,6 +193,24 @@ func (a *App) coordSomenteLeitura(st api.Central) *central.Coordenador {
 	return &central.Coordenador{Nome: nome}
 }
 
+// Valida antes de acessar a Central ou liberar a reserva do produtor.
+func validarScriptsDespacho(cmd *cobra.Command) error {
+	for _, nome := range []string{"seletor", "validador-relatorio"} {
+		f := cmd.Flags().Lookup(nome)
+		if f == nil || !f.Changed {
+			continue
+		}
+		path := f.Value.String()
+		if !filepath.IsAbs(path) {
+			return &output.Error{Code: "script_indisponivel", Cause: "--" + nome + " exige caminho absoluto", Exit: output.ExitUsage}
+		}
+		if _, err := exec.LookPath(path); err != nil {
+			return &output.Error{Code: "script_indisponivel", Cause: fmt.Sprintf("--%s: %v", nome, err), Exit: output.ExitUsage}
+		}
+	}
+	return nil
+}
+
 func (a *App) despachoPlanoCmd() *cobra.Command {
 	var ondaID int64
 	var ciclo, rodada, tentativa, versao int
@@ -209,6 +222,9 @@ func (a *App) despachoPlanoCmd() *cobra.Command {
 		Short: "Gera plano estritamente somente leitura do despacho sem mutar banco, Git, disco ou Herdr",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validarScriptsDespacho(cmd); err != nil {
+				return err
+			}
 			ref, err := refs.ParseUS(args[0])
 			if err != nil {
 				return usoErr("referência de US inválida: %v", err)
@@ -295,7 +311,7 @@ func (a *App) despachoPlanoCmd() *cobra.Command {
 	cmd.Flags().StringVar(&workspace, "workspace", "", "workspace_id real do Herdr")
 	cmd.Flags().StringVar(&pacoteHash, "pacote-hash", "", "SHA-256 do pacote")
 	cmd.Flags().StringVar(&herdrWorkers, "herdr-workers", "", "caminho absoluto de herdr-workers.sh")
-	cmd.Flags().StringVar(&seletor, "seletor", "", "caminho absoluto de selecionar-alias.py")
+	cmd.Flags().StringVar(&seletor, "seletor", "", "seletor externo opcional (caminho absoluto; padrão: seleção nativa)")
 	cmd.Flags().BoolVar(&exigePrevia, "exige-previa", false, "indica que a US exige etapa prévia consolidada")
 	cmd.Flags().BoolVar(&previaAprovada, "previa-aprovada", false, "indica que a etapa prévia foi consolidada")
 	return cmd
@@ -449,6 +465,9 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 		Short: "Valida relatório, persiste decisão com reserva vigente, libera vaga ociosa e conduz a próxima etapa",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validarScriptsDespacho(cmd); err != nil {
+				return err
+			}
 			ref, err := refs.ParseUS(args[0])
 			if err != nil {
 				return usoErr("referência de US inválida: %v", err)
@@ -651,8 +670,8 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&precondicaoPendente, "precondicao-pendente", false, "mantém Draft quando há pré-condição pendente")
 	cmd.Flags().DurationVar(&ttl, "ttl", central.TTLPadraoReserva, "validade da reserva do sucessor (5s..1h)")
 	cmd.Flags().StringVar(&herdrWorkers, "herdr-workers", "", "caminho absoluto de herdr-workers.sh")
-	cmd.Flags().StringVar(&seletor, "seletor", "", "caminho absoluto de selecionar-alias.py")
-	cmd.Flags().StringVar(&validador, "validador-relatorio", "", "caminho absoluto de validar-relatorio.py")
+	cmd.Flags().StringVar(&seletor, "seletor", "", "seletor externo opcional (caminho absoluto; padrão: seleção nativa)")
+	cmd.Flags().StringVar(&validador, "validador-relatorio", "", "validador externo opcional (caminho absoluto; padrão: validação nativa)")
 	cmd.Flags().StringVar(&codexHooks, "codex-hooks", "", "caminho absoluto de codex-confiar-hooks.sh")
 	return cmd
 }

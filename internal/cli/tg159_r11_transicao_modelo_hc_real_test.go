@@ -360,12 +360,14 @@ done
 
 	relExec1 := filepath.Join(root, "rel-exec1.md")
 	relRev1 := filepath.Join(root, "rel-rev1.md")
-	_ = os.WriteFile(relExec1, []byte("ok\n"), 0o600)
+	textoExec := fmt.Sprintf("Rodada: 1\nSHA: %s\nPR: %s\nResultado: entregue\n## Testes\ngo test passou\n## Evidências\nTeste de despacho\n", sha1, prURL)
+	if err := os.WriteFile(relExec1, []byte(textoExec), 0600); err != nil {
+		t.Fatal(err)
+	}
 	_ = os.WriteFile(relRev1, []byte("ok\n"), 0o600)
 	agoraObs := time.Now().UTC().Format(time.RFC3339)
 	valRel := &validadorRelR10{porCaminho: map[string]despacho.RelatorioValidado{
-		relExec1: {Valido: true, Arquivo: relExec1, Rodada: 1, HashSHA256: "h-r11-e1", ObservadoEm: agoraObs, Veredito: "entregue", PRURL: prURL, SHA: sha1, VersaoEntrega: 1},
-		relRev1:  {Valido: true, Arquivo: relRev1, Rodada: 1, HashSHA256: "h-r11-r1", ObservadoEm: agoraObs, Veredito: "devolvida", PRURL: prURL, SHA: sha1, VersaoEntrega: 1, Achados: &central.AchadosRevisao{Serio: 1}, CausaRetorno: "codigo"},
+		relRev1: {Valido: true, Arquivo: relRev1, Rodada: 1, HashSHA256: "h-r11-r1", ObservadoEm: agoraObs, Veredito: "devolvida", PRURL: prURL, SHA: sha1, VersaoEntrega: 1, Achados: &central.AchadosRevisao{Serio: 1}, CausaRetorno: "codigo"},
 	}}
 	seletor := &seletorR10{porPapel: map[string]central.ContratoDespacho{
 		"revisao":       contratoRev,
@@ -382,8 +384,15 @@ done
 	// 2. Ida R1 (implementacao -> revisao Codex) SEM ModeloObservadoSucessor nem EsforcoObservado!
 	// Primeira tentativa pode retornar agente_ocupado; repetição na mesma tentativa lê a barra real
 	// do Codex ("GPT-6.3 Astra medium"), valida gpt-6.3-astra + medium e envia 1 prompt.
+	// A instalação atual não contém os scripts Python. Exercita os adaptadores
+	// reais na ida e no replay, preservando os controles de devolução na volta.
+	envCLI["ORQ_SKILL_DIR"] = t.TempDir()
+	nativos := app.resolverAdaptadoresDespacho("", "", "", "")
+	adIda := adTrans
+	adIda.Seletor, adIda.Validador = nativos.Seletor, nativos.Validador
 	optsIda1 := despacho.OpcoesTransicao{
-		US: usRef, OndaID: onda.ID, OndaNome: onda.Nome, OrigemEtapa: "implementacao", Rodada: 1,
+		ConfigOrquestrador: filepath.Join("..", "alias", "testdata", "orquestrador-14-aliases.toml"),
+		US:                 usRef, OndaID: onda.ID, OndaNome: onda.Nome, OrigemEtapa: "implementacao", Rodada: 1,
 		PRURL: prURL, SHA: sha1, VersaoEntrega: 1,
 		ReservaProdutoraID: resExec1.Execucao.ReservaID, ReservaProdutoraGeracao: resExec1.Execucao.ReservaGeracao,
 		AgenteProdutor: "tg-159_executor", PaneProdutor: resExec1.PaneID,
@@ -395,7 +404,7 @@ done
 	var trIda1 despacho.ResultadoTransicaoLocal
 	viuOcupado := false
 	for tent := 0; tent < 4; tent++ {
-		trIda1, err = despacho.ExecutarTransicao(ctx, st, &coord, adTrans, optsIda1)
+		trIda1, err = despacho.ExecutarTransicao(ctx, st, &coord, adIda, optsIda1)
 		registrarTerminaisAtuais()
 		if err == nil && trIda1.EstadoFinal == central.TransicaoConcluida && trIda1.Sucessor != nil && trIda1.Sucessor.PromptEnviado {
 			break
@@ -413,7 +422,7 @@ done
 	aguardarStatus(trIda1.Sucessor.PaneID, "done")
 
 	// Replay idempotente da Ida R1: 0 novos lançamentos e 0 prompts extras.
-	trReplay, err := despacho.ExecutarTransicao(ctx, st, &coord, adTrans, optsIda1)
+	trReplay, err := despacho.ExecutarTransicao(ctx, st, &coord, adIda, optsIda1)
 	if err != nil || !trReplay.Reaproveitada || trReplay.EstadoFinal != central.TransicaoConcluida {
 		t.Fatalf("replay Ida R1 falhou: %+v err=%v", trReplay, err)
 	}

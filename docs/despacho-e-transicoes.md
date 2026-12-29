@@ -12,7 +12,7 @@ Este documento descreve os contratos de despacho recuperável (`orq despacho pla
 
 ### Planos (`orq despacho plano <ref>` e `orq despacho transicao <ref> --plano`)
 - Negociam leitura pura via `/api/v1/preflight/versao` (`X-Orq-Preflight-Leitura: 1`) e `/api/v1/preflight/rpc/*` usando `credencial.ClienteSomenteLeitura` (sem `login.lock`, sem refresh token, sem criar `maquina.id` e sem gravar diagnóstico).
-- Invocam `selecionar-alias.py` sem `--saida`, Git com `--no-optional-locks` e `herdr api snapshot`.
+- Usam a seleção de `orq alias selecionar` sem gravar contrato, Git com `--no-optional-locks` e `herdr api snapshot`.
 - Retornam `somente_leitura: true`, `elegivel`, `chave_idempotente`, `conteudo_hash`, `escopo_efetivo` (menor escopo entre onda, contrato e ação) e `bloqueios[]`. Saída `0` se elegível, `4` (`ExitConflict`) se bloqueado ou servidor `< v18`.
 
 ### Execução (`orq despacho executar <ref>`)
@@ -27,12 +27,14 @@ Este documento descreve os contratos de despacho recuperável (`orq despacho pla
 
 ## 3. Transições (`orq despacho transicao <ref>`)
 
-- **Validação estável do relatório:** invoca `validar-relatorio.py` por caminho absoluto confiável, confirma que o SHA-256 do arquivo não mudou durante a validação e exige veredito explícito e contagem de achados (inclusive `0`) na revisão.
+- **Validação estável do relatório:** usa a mesma validação de `orq relatorio validar`, confirma que o SHA-256 do arquivo não mudou durante a validação e exige veredito explícito e contagem de achados (inclusive `0`) na revisão.
 - **Ordem correta de persistência e liberação:**
   - Na revisão (`--origem revisao`), `IniciarTransicao` persiste a revisão via `registrarRevisaoTx` **enquanto a reserva produtora ainda está vigente**, preserva resultados separados por `(PR, SHA, versão)` em `transicao_execucao`, registra telemetria `revisao_fim` e **só depois libera a reserva ociosa**.
   - Na entrega (`--origem implementacao`), registra `entrega_rodada` e `relatorio_disponivel` imediatamente (mesmo sem sucessor disponível), libera a reserva ociosa do executor, exclui famílias de **todos** os executores do delta na seleção do revisor e inicia revisão independente **no máximo uma vez** (fechando a lacuna da #436). Sem vaga ou família distinta, marca `aguardando_sucessor` sem reter vaga ociosa.
 - **Aprovação, CI e merge humano em `main`:** exige parecer válido no SHA atual, zero Bloqueante/Sério aberto e CI verde (e Sonar OK quando aplicável) no mesmo SHA integral. Projeta `--aprovado <url>=<sha>` em `recursos.json` somente após confirmação da Central, tira Draft apenas quando autorizado e sem pré-condição pendente, e **sempre conclui em `aguardando_merge_humano` para `main`** (merge humano preservado por invariante).
 - **Recorrência técnica e decisões humanas (#145/#158):** respeita a decisão única da Central (`corrigir`, `corrigir_classe_com_matriz`, `redesenhar_tecnico`, `escalar_tecnico`, `decisao_humana`, `bloquear_impedimento`), sem contador paralelo.
+
+A seleção de alias e a validação do relatório rodam em Go por padrão, sem scripts em `ORQ_SKILL_DIR`. Para instalações legadas, `--seletor` e `--validador-relatorio` permitem substituir cada operação por um executável externo. Informe caminhos absolutos confiáveis. A CLI verifica esses caminhos antes de acessar a Central.
 
 ### Vínculo da tentativa em cada efeito
 
