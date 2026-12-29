@@ -823,16 +823,33 @@ func (s *Store) ConsumirAviso(ctx context.Context, it ChaveAvisoEntrega, por str
 		}
 		agora := s.agora()
 
+		// C8 R19: deriva o número da pendência da referência canônica antes de validar
+		// existência e versão (o número redundante pode vir omitido; nunca pode permitir
+		// consumir item/versão futura nem pular a marcação do efeito). A gravação e a
+		// marcação usam sempre o mesmo destino efetivo.
+		pendNumero := it.PendNumero
+		if pRef, errP := refs.ParsePend(it.Referencia); errP == nil && pRef.Numero > 0 {
+			if pendNumero > 0 && pendNumero != pRef.Numero {
+				return conflito("destino_aviso_divergente",
+					fmt.Sprintf("pend_numero %d diverge da referência %q (esperado P%d)", pendNumero, it.Referencia, pRef.Numero),
+					"informe o mesmo número de pendência da referência")
+			}
+			pendNumero = pRef.Numero
+		}
 		// B5 (R4/R5): antes de gravar qualquer chave de resposta em aviso_entrega, valida que a
 		// pendência e a versão lida EXISTEM de fato no banco (recusa ausência de versão e chave futura!).
 		ehResposta := it.TipoAviso == AvisoResposta || it.TipoEfeito == TipoEfeitoRespostaItem || it.TipoEfeito == TipoEfeitoRespostaPendencia
-		if ehResposta && it.PendNumero > 0 {
+		if ehResposta && pendNumero == 0 {
+			return uso("consumo de resposta exige pendência derivável da referência ou pend_numero",
+				"informe pend_numero ou uma referência de pendência canônica (projeto/US#P<n>)")
+		}
+		if ehResposta && pendNumero > 0 {
 			var pEhLote bool
 			var pRespVer int
 			errP := tx.QueryRowContext(ctx, `SELECT eh_lote, resposta_versao FROM pendencia WHERE projeto = ? AND ref = ? AND numero = ?`,
-				alvo.Projeto, alvo.Ref, it.PendNumero).Scan(&pEhLote, &pRespVer)
+				alvo.Projeto, alvo.Ref, pendNumero).Scan(&pEhLote, &pRespVer)
 			if errP == sql.ErrNoRows {
-				return naoEncontrado(fmt.Sprintf("pendência %s/%d#P%d não encontrada", alvo.Projeto, alvo.Ref, it.PendNumero), "")
+				return naoEncontrado(fmt.Sprintf("pendência %s/%d#P%d não encontrada", alvo.Projeto, alvo.Ref, pendNumero), "")
 			}
 			if errP != nil {
 				return errP
@@ -845,16 +862,16 @@ func (s *Store) ConsumirAviso(ctx context.Context, it ChaveAvisoEntrega, por str
 					var itRespVer int
 					errI := tx.QueryRowContext(ctx, `SELECT resposta_versao FROM pendencia_item
 						WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND item_codigo = ?`,
-						alvo.Projeto, alvo.Ref, it.PendNumero, u.codigo).Scan(&itRespVer)
+						alvo.Projeto, alvo.Ref, pendNumero, u.codigo).Scan(&itRespVer)
 					if errI == sql.ErrNoRows {
-						return naoEncontrado(fmt.Sprintf("item %q não encontrado em %s/%d#P%d", u.codigo, alvo.Projeto, alvo.Ref, it.PendNumero), "")
+						return naoEncontrado(fmt.Sprintf("item %q não encontrado em %s/%d#P%d", u.codigo, alvo.Projeto, alvo.Ref, pendNumero), "")
 					}
 					if errI != nil {
 						return errI
 					}
 					if u.versao > itRespVer {
 						return conflito("versao_inexistente",
-							fmt.Sprintf("item %q de %s/%d#P%d está na versão %d; não é possível consumir versão futura %d", u.codigo, alvo.Projeto, alvo.Ref, it.PendNumero, itRespVer, u.versao),
+							fmt.Sprintf("item %q de %s/%d#P%d está na versão %d; não é possível consumir versão futura %d", u.codigo, alvo.Projeto, alvo.Ref, pendNumero, itRespVer, u.versao),
 							"releia a pendência e consuma apenas versões já existentes")
 					}
 				}
@@ -864,7 +881,7 @@ func (s *Store) ConsumirAviso(ctx context.Context, it ChaveAvisoEntrega, por str
 				}
 				if it.Versao > pRespVer {
 					return conflito("versao_inexistente",
-						fmt.Sprintf("pendência %s/%d#P%d está na versão %d; não é possível consumir versão futura %d", alvo.Projeto, alvo.Ref, it.PendNumero, pRespVer, it.Versao),
+						fmt.Sprintf("pendência %s/%d#P%d está na versão %d; não é possível consumir versão futura %d", alvo.Projeto, alvo.Ref, pendNumero, pRespVer, it.Versao),
 						"releia a pendência e consuma apenas versões já existentes")
 				}
 			}
@@ -882,9 +899,13 @@ func (s *Store) ConsumirAviso(ctx context.Context, it ChaveAvisoEntrega, por str
 			var exRef, exVersao int
 			var exOnda int64
 			var exEmissor, exResEm sql.NullString
-			errEx := tx.QueryRowContext(ctx, `SELECT projeto, ref, onda_id, status, emissor, reservada_em,
-				coordenador, tipo_efeito, referencia, versao FROM aviso_entrega WHERE chave = ?`, u.chave).
-				Scan(&exProj, &exRef, &exOnda, &exStatus, &exEmissor, &exResEm, &exCoord, &exTipoEfeito, &exReferencia, &exVersao)
+			var aeVinculo, ondaVinculo sql.NullInt64
+			errEx := tx.QueryRowContext(ctx, `SELECT ae.projeto, ae.ref, ae.onda_id, ae.status, ae.emissor, ae.reservada_em,
+				ae.coordenador, ae.tipo_efeito, ae.referencia, ae.versao,
+				ae.vinculo_instancia_id, o.vinculo_instancia_id
+				FROM aviso_entrega ae JOIN onda o ON o.id = ae.onda_id
+				WHERE ae.chave = ?`, u.chave).
+				Scan(&exProj, &exRef, &exOnda, &exStatus, &exEmissor, &exResEm, &exCoord, &exTipoEfeito, &exReferencia, &exVersao, &aeVinculo, &ondaVinculo)
 			if errEx == nil {
 				if exProj != alvo.Projeto || exRef != alvo.Ref || exOnda != alvo.ondaID {
 					return naoEncontrado("chave de aviso pertence a outro titular/escopo", "")
@@ -896,6 +917,26 @@ func (s *Store) ConsumirAviso(ctx context.Context, it ChaveAvisoEntrega, por str
 					return conflito("versao_aviso_divergente",
 						fmt.Sprintf("aviso %q está na versão %d e não %d", u.chave, exVersao, u.versao),
 						"consuma exatamente a versão persistida na reserva")
+				}
+				if aeVinculo.Valid && ondaVinculo.Valid && aeVinculo.Int64 != ondaVinculo.Int64 {
+					return conflito("vinculo_instancia_divergente",
+						fmt.Sprintf("vínculo persistido %d diverge do vínculo da onda %d para o aviso %q", aeVinculo.Int64, ondaVinculo.Int64, u.chave),
+						"consuma usando o vínculo imutável fixado na onda")
+				}
+				vinculoEfetivo := aeVinculo
+				if !vinculoEfetivo.Valid {
+					vinculoEfetivo = ondaVinculo
+				}
+				if it.VinculoInstanciaID != nil {
+					persistido := "nenhum"
+					if vinculoEfetivo.Valid {
+						persistido = fmt.Sprintf("%d", vinculoEfetivo.Int64)
+					}
+					if !vinculoEfetivo.Valid || vinculoEfetivo.Int64 != *it.VinculoInstanciaID {
+						return conflito("vinculo_instancia_divergente",
+							fmt.Sprintf("vínculo de instância %d diverge do vínculo persistido %s para o aviso %q", *it.VinculoInstanciaID, persistido, u.chave),
+							"consuma usando o vínculo imutável fixado na onda")
+					}
 				}
 				if strings.TrimSpace(it.Coordenador) != "" && strings.TrimSpace(it.Coordenador) != exCoord {
 					return conflito("destino_aviso_divergente",
@@ -961,13 +1002,14 @@ func (s *Store) ConsumirAviso(ctx context.Context, it ChaveAvisoEntrega, por str
 
 		// B5/S4: avança avisada_versao / avisada_em apenas até as versões explicitamente lidas,
 		// impedindo que item já consumido reapareça agrupado com outro item (B) e mantendo visível
-		// qualquer edição mais recente (ex.: A:v2 após leitura de A:v1).
-		if it.PendNumero > 0 {
+		// qualquer edição mais recente (ex.: A:v2 após leitura de A:v1). Usa o mesmo número
+		// efetivo derivado da referência na validação inicial.
+		if pendNumero > 0 {
 			switch {
 			case it.TipoAviso == AvisoAbertura || it.TipoEfeito == TipoEfeitoPerguntaInicial:
 				if _, err := tx.ExecContext(ctx, `UPDATE pendencia SET abertura_avisada_em = COALESCE(abertura_avisada_em, ?), aviso_falhou_em = NULL
 					WHERE projeto = ? AND ref = ? AND numero = ?`,
-					agora, alvo.Projeto, alvo.Ref, it.PendNumero); err != nil {
+					agora, alvo.Projeto, alvo.Ref, pendNumero); err != nil {
 					return err
 				}
 			case len(it.ItensVersao) > 0:
@@ -978,20 +1020,20 @@ func (s *Store) ConsumirAviso(ctx context.Context, it ChaveAvisoEntrega, por str
 					if _, err := tx.ExecContext(ctx, `UPDATE pendencia_item
 						SET avisada_versao = GREATEST(avisada_versao, ?)
 						WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND item_codigo = ? AND resposta_versao >= ?`,
-						ver, alvo.Projeto, alvo.Ref, it.PendNumero, cod, ver); err != nil {
+						ver, alvo.Projeto, alvo.Ref, pendNumero, cod, ver); err != nil {
 						return err
 					}
 				}
 				var pendRest int
 				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pendencia_item
 					WHERE projeto = ? AND ref = ? AND pendencia_numero = ? AND resposta_versao > avisada_versao`,
-					alvo.Projeto, alvo.Ref, it.PendNumero).Scan(&pendRest); err != nil {
+					alvo.Projeto, alvo.Ref, pendNumero).Scan(&pendRest); err != nil {
 					return err
 				}
 				if pendRest == 0 {
 					if _, err := tx.ExecContext(ctx, `UPDATE pendencia SET avisada_em = COALESCE(avisada_em, ?), aviso_falhou_em = NULL
 						WHERE projeto = ? AND ref = ? AND numero = ?`,
-						agora, alvo.Projeto, alvo.Ref, it.PendNumero); err != nil {
+						agora, alvo.Projeto, alvo.Ref, pendNumero); err != nil {
 						return err
 					}
 				}
@@ -999,7 +1041,7 @@ func (s *Store) ConsumirAviso(ctx context.Context, it ChaveAvisoEntrega, por str
 				if it.Versao > 0 {
 					if _, err := tx.ExecContext(ctx, `UPDATE pendencia SET avisada_em = COALESCE(avisada_em, ?), aviso_falhou_em = NULL
 						WHERE projeto = ? AND ref = ? AND numero = ? AND resposta_versao = ?`,
-						agora, alvo.Projeto, alvo.Ref, it.PendNumero, it.Versao); err != nil {
+						agora, alvo.Projeto, alvo.Ref, pendNumero, it.Versao); err != nil {
 						return err
 					}
 				}
