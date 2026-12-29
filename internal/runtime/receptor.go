@@ -15,6 +15,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/BasisTI/orq/internal/central"
 )
 
 // SinkAgente representa a entrega efetiva ao agente final atrás do receptor dedicado.
@@ -625,9 +627,18 @@ func (r *Receptor) Processar(ctx context.Context, req RequisicaoReceptor) Respos
 	}
 
 	// Recibo final persistido por item/versão após evidência atribuível; nunca ignorar erro de disco (S12).
-	reciboID := fmt.Sprintf("rec-%s-%d", r.InstanciaID, time.Now().UnixNano())
+	// Cada chave unitária recebe seu próprio ReciboID correlacionado à instância, ao vínculo e à chave (C8 R16).
+	tsNano := time.Now().UnixNano()
 	ts := time.Now().UTC().Format(time.RFC3339Nano)
+	primeiroReciboID := ""
 	for _, ch := range pendentes {
+		reciboID := fmt.Sprintf("rec-%s-%d", r.InstanciaID, tsNano)
+		if tag := central.TagCorrelacaoRecibo(r.InstanciaID, r.VinculoInstanciaID, ch); tag != "" {
+			reciboID = fmt.Sprintf("rec-%s-%s-%d", r.InstanciaID, tag, tsNano)
+		}
+		if primeiroReciboID == "" {
+			primeiroReciboID = reciboID
+		}
 		rec := r.recibos[ch]
 		rec.Estado = EntregaEntregue
 		rec.ReciboID = reciboID
@@ -644,7 +655,7 @@ func (r *Receptor) Processar(ctx context.Context, req RequisicaoReceptor) Respos
 
 	return r.preencherProva(RespostaReceptor{
 		Estado:    EntregaEntregue,
-		ReciboID:  reciboID,
+		ReciboID:  primeiroReciboID,
 		Evidencia: evidencia,
 	})
 }

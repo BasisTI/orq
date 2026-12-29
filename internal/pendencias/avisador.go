@@ -198,9 +198,9 @@ type Servico struct {
 	ultimoErro string
 	backoff    *BackoffDestino
 	// semMarca são os avisos já entregues cuja marcação ainda não passou (servidor sem escrever,
-	// resposta perdida, daemon encerrado): deles só a marcação se repete, nunca o prompt. Fica
-	// também em DirEstado, para valer depois de um reinício.
-	semMarca map[string]bool
+	// resposta perdida, daemon encerrado): deles só a marcação se repete, nunca o prompt. Guarda
+	// também o emissor original da reserva para retomada comprovada no Herdr legado após reinício.
+	semMarca map[string]string
 	lido     bool
 }
 
@@ -229,13 +229,14 @@ func (s *Servico) idEmissor() string {
 const ArquivoEntregues = "avisos-entregues.json"
 
 // carregar lê, uma vez, os avisos que um processo anterior entregou e não conseguiu marcar.
+// Aceita tanto o formato atual (mapa chave -> emissor original) quanto o legado ([]string).
 func (s *Servico) carregar() {
 	if s.lido {
 		return
 	}
 	s.lido = true
 	if s.semMarca == nil {
-		s.semMarca = map[string]bool{}
+		s.semMarca = map[string]string{}
 	}
 	if s.DirEstado == "" {
 		return
@@ -244,17 +245,25 @@ func (s *Servico) carregar() {
 	if errors.Is(err, fs.ErrNotExist) {
 		return
 	}
-	var chaves []string
-	if err == nil {
-		err = json.Unmarshal(b, &chaves)
-	}
 	if err != nil {
 		s.logf("%s ilegível, um aviso já entregue pode se repetir: %v", ArquivoEntregues, err)
 		return
 	}
-	for _, c := range chaves {
-		s.semMarca[c] = true
+	var mapa map[string]string
+	if errM := json.Unmarshal(b, &mapa); errM == nil && mapa != nil {
+		for c, em := range mapa {
+			s.semMarca[c] = strings.TrimSpace(em)
+		}
+		return
 	}
+	var chaves []string
+	if errL := json.Unmarshal(b, &chaves); errL == nil {
+		for _, c := range chaves {
+			s.semMarca[c] = ""
+		}
+		return
+	}
+	s.logf("%s ilegível, um aviso já entregue pode se repetir: formato inválido", ArquivoEntregues)
 }
 
 // guardar grava semMarca de uma vez (arquivo temporário e rename).
@@ -262,12 +271,7 @@ func (s *Servico) guardar() {
 	if s.DirEstado == "" {
 		return
 	}
-	chaves := make([]string, 0, len(s.semMarca))
-	for c := range s.semMarca {
-		chaves = append(chaves, c)
-	}
-	sort.Strings(chaves)
-	b, err := json.Marshal(chaves)
+	b, err := json.Marshal(s.semMarca)
 	if err == nil {
 		destino := filepath.Join(s.DirEstado, ArquivoEntregues)
 		if err = os.WriteFile(destino+".tmp", b, 0o600); err == nil {
@@ -281,7 +285,7 @@ func (s *Servico) guardar() {
 
 // entregue anota o aviso antes de tentar marcá-lo: o processo pode morrer no meio.
 func (s *Servico) entregue(chave string) {
-	s.semMarca[chave] = true
+	s.semMarca[chave] = s.idEmissor()
 	s.guardar()
 }
 
@@ -427,6 +431,44 @@ func (s *Servico) reconciliarIncertas(ctx context.Context, emissor string) error
 			continue
 		}
 		for i, a := range g.avisos {
+			p := chaveDuravelDeAviso(a)
+			if len(p.ItensVersao) > 0 {
+				cods := make([]string, 0, len(p.ItensVersao))
+				for cod := range p.ItensVersao {
+					cods = append(cods, cod)
+				}
+				sort.Strings(cods)
+				itensOK := map[string]int{}
+				var partes []string
+				var reciboIDs []string
+				for _, cod := range cods {
+					ver := p.ItensVersao[cod]
+					ch := fmt.Sprintf("aviso:%s:%s:%s:%s:v%d", p.Coordenador, central.TipoEfeitoRespostaItem, p.Referencia, cod, ver)
+					rec, ok := recibos[ch]
+					if !ok || rec.Estado != runtime.EntregaEntregue || strings.TrimSpace(rec.ReciboID) == "" || strings.TrimSpace(rec.InstanciaID) != inst {
+						continue
+					}
+					itensOK[cod] = ver
+					partes = append(partes, fmt.Sprintf("%s:v%d", cod, ver))
+					reciboIDs = append(reciboIDs, strings.TrimSpace(rec.ReciboID))
+				}
+				if len(itensOK) == 0 {
+					continue
+				}
+				pConf := p
+				pConf.ItensVersao = itensOK
+				pConf.Chave = fmt.Sprintf("aviso:%s:%s:%s:%s", p.Coordenador, central.TipoEfeitoRespostaItem, p.Referencia, strings.Join(partes, ","))
+				if errConf := s.St.ConfirmarEntregaAvisos(ctx, emissor, []central.ChaveAvisoEntrega{pConf}, central.StatusAvisoEntregue, "recibo:"+strings.Join(reciboIDs, ",")); errConf != nil {
+					s.logf("reconciliação de aviso incerto %s falhou: %v", pConf.Chave, errConf)
+				} else if len(itensOK) == len(p.ItensVersao) {
+					chLoc := chaveLocalAviso(a)
+					if _, ok := s.semMarca[chLoc]; ok {
+						delete(s.semMarca, chLoc)
+						s.guardar()
+					}
+				}
+				continue
+			}
 			reciboID := ""
 			todosOK := len(chavesPorAviso[i]) > 0
 			for _, ch := range chavesPorAviso[i] {
@@ -442,12 +484,14 @@ func (s *Servico) reconciliarIncertas(ctx context.Context, emissor string) error
 			if !todosOK || reciboID == "" {
 				continue
 			}
-			p := chaveDuravelDeAviso(a)
 			if errConf := s.St.ConfirmarEntregaAvisos(ctx, emissor, []central.ChaveAvisoEntrega{p}, central.StatusAvisoEntregue, "recibo:"+reciboID); errConf != nil {
 				s.logf("reconciliação de aviso incerto %s falhou: %v", p.Chave, errConf)
-			} else if chLoc := chaveLocalAviso(a); s.semMarca[chLoc] {
-				delete(s.semMarca, chLoc)
-				s.guardar()
+			} else {
+				chLoc := chaveLocalAviso(a)
+				if _, ok := s.semMarca[chLoc]; ok {
+					delete(s.semMarca, chLoc)
+					s.guardar()
+				}
 			}
 		}
 	}
@@ -496,10 +540,10 @@ func (s *Servico) Avisar(ctx context.Context) error {
 			break
 		}
 		chave := chaveLocalAviso(a)
-		if s.semMarca[chave] {
-			// C8 R15: confirma primeiro o registro durável aviso_entrega (usando prova de recibo
-			// do receptor no Desktop para tolerar troca de emissor após restart), sem descartar
-			// erros e sem marcar avisada_em antes da confirmação convergir.
+		if emOrig, ok := s.semMarca[chave]; ok {
+			// C8 R15/R16: confirma primeiro o registro durável aviso_entrega (usando prova de recibos
+			// correlacionados no Desktop ou o emissor original da reserva preservado no registro local
+			// no Herdr legado), sem descartar erros e sem marcar avisada_em antes da confirmação convergir.
 			chDur := chaveDuravelDeAviso(a)
 			motivoConf := ""
 			if a.Vinculo != nil && a.Vinculo.Runtime == central.RuntimeHerdrCore &&
@@ -508,8 +552,13 @@ func (s *Servico) Avisar(ctx context.Context) error {
 				sock := runtime.CaminhoSocketReceptor(s.DirEstado, inst)
 				var chaves []string
 				if len(chDur.ItensVersao) > 0 {
-					for cod, ver := range chDur.ItensVersao {
-						chaves = append(chaves, fmt.Sprintf("aviso:%s:%s:%s:%s:v%d", chDur.Coordenador, central.TipoEfeitoRespostaItem, chDur.Referencia, cod, ver))
+					cods := make([]string, 0, len(chDur.ItensVersao))
+					for cod := range chDur.ItensVersao {
+						cods = append(cods, cod)
+					}
+					sort.Strings(cods)
+					for _, cod := range cods {
+						chaves = append(chaves, fmt.Sprintf("aviso:%s:%s:%s:%s:v%d", chDur.Coordenador, central.TipoEfeitoRespostaItem, chDur.Referencia, cod, chDur.ItensVersao[cod]))
 					}
 				} else {
 					chaves = []string{chDur.Chave}
@@ -521,7 +570,7 @@ func (s *Servico) Avisar(ctx context.Context) error {
 					}
 					continue
 				}
-				reciboID := ""
+				var reciboIDs []string
 				todosOK := len(chaves) > 0
 				for _, ch := range chaves {
 					rec, ok := recibos[ch]
@@ -529,17 +578,19 @@ func (s *Servico) Avisar(ctx context.Context) error {
 						todosOK = false
 						break
 					}
-					if reciboID == "" {
-						reciboID = strings.TrimSpace(rec.ReciboID)
-					}
+					reciboIDs = append(reciboIDs, strings.TrimSpace(rec.ReciboID))
 				}
-				if !todosOK || reciboID == "" {
+				if !todosOK || len(reciboIDs) == 0 {
 					// Sem recibo 'entregue' válido no receptor: não confirma nem marca avisada.
 					continue
 				}
-				motivoConf = "recibo:" + reciboID
+				motivoConf = "recibo:" + strings.Join(reciboIDs, ",")
 			}
-			errConf := s.St.ConfirmarEntregaAvisos(ctx, emissor, []central.ChaveAvisoEntrega{chDur}, central.StatusAvisoEntregue, motivoConf)
+			emConf := emissor
+			if motivoConf == "" && strings.TrimSpace(emOrig) != "" {
+				emConf = strings.TrimSpace(emOrig)
+			}
+			errConf := s.St.ConfirmarEntregaAvisos(ctx, emConf, []central.ChaveAvisoEntrega{chDur}, central.StatusAvisoEntregue, motivoConf)
 			if errConf != nil {
 				cod := output.AsError(errConf).Code
 				// No fluxo legado (sem receptor), reserva pode não existir se já confirmada;
@@ -635,26 +686,32 @@ func (s *Servico) Avisar(ctx context.Context) error {
 				sock := runtime.CaminhoSocketReceptor(s.DirEstado, g.vinculo.InstanciaReceptorID)
 				if recibos, errRec := runtime.ConsultarRecibosReceptor(ctx, sock, g.vinculo.InstanciaReceptorID, g.vinculo.ID, chavesConsulta); errRec == nil {
 					for _, p := range naoReservados {
-						reciboID := ""
+						var reciboIDs []string
 						if len(p.ItensVersao) > 0 {
+							cods := make([]string, 0, len(p.ItensVersao))
+							for cod := range p.ItensVersao {
+								cods = append(cods, cod)
+							}
+							sort.Strings(cods)
 							todosOK := true
-							for cod, ver := range p.ItensVersao {
+							for _, cod := range cods {
+								ver := p.ItensVersao[cod]
 								k := fmt.Sprintf("aviso:%s:%s:%s:%s:v%d", p.Coordenador, central.TipoEfeitoRespostaItem, p.Referencia, cod, ver)
 								rec, ok := recibos[k]
-								if !ok || rec.Estado != runtime.EntregaEntregue || rec.ReciboID == "" || rec.InstanciaID != g.vinculo.InstanciaReceptorID {
+								if !ok || rec.Estado != runtime.EntregaEntregue || strings.TrimSpace(rec.ReciboID) == "" || rec.InstanciaID != g.vinculo.InstanciaReceptorID {
 									todosOK = false
 									break
 								}
-								reciboID = rec.ReciboID
+								reciboIDs = append(reciboIDs, strings.TrimSpace(rec.ReciboID))
 							}
 							if !todosOK {
-								reciboID = ""
+								reciboIDs = nil
 							}
-						} else if rec, ok := recibos[p.Chave]; ok && rec.Estado == runtime.EntregaEntregue && rec.ReciboID != "" && rec.InstanciaID == g.vinculo.InstanciaReceptorID {
-							reciboID = rec.ReciboID
+						} else if rec, ok := recibos[p.Chave]; ok && rec.Estado == runtime.EntregaEntregue && strings.TrimSpace(rec.ReciboID) != "" && rec.InstanciaID == g.vinculo.InstanciaReceptorID {
+							reciboIDs = []string{strings.TrimSpace(rec.ReciboID)}
 						}
-						if reciboID != "" {
-							_ = s.St.ConfirmarEntregaAvisos(ctx, emissor, []central.ChaveAvisoEntrega{p}, central.StatusAvisoEntregue, "recibo:"+reciboID)
+						if len(reciboIDs) > 0 {
+							_ = s.St.ConfirmarEntregaAvisos(ctx, emissor, []central.ChaveAvisoEntrega{p}, central.StatusAvisoEntregue, "recibo:"+strings.Join(reciboIDs, ","))
 						}
 					}
 				}
@@ -717,9 +774,9 @@ func (s *Servico) Avisar(ctx context.Context) error {
 				bo.Limpar(g.coord)
 			}
 			atendidos[g.coord] = true
-			// Grava recibo atômico local de TODO o lote antes de confirmar na Central.
+			// Grava recibo atômico local de TODO o lote (com o emissor original da reserva) antes de confirmar na Central.
 			for _, a := range enviar {
-				s.semMarca[chaveLocalAviso(a)] = true
+				s.semMarca[chaveLocalAviso(a)] = emissor
 			}
 			s.guardar()
 			var errConf error

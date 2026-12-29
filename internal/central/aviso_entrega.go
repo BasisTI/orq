@@ -2,7 +2,9 @@ package central
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"sort"
 	"strings"
@@ -71,29 +73,94 @@ type AvisoEntrega struct {
 	AtualizadaEm       string  `json:"atualizada_em"`
 }
 
-// motivoPromocaoReciboValido valida a prova de recibo usada para promover 'incerta' -> 'entregue'
-// ("recibo:<ReciboID>" ou "recibo:<ReciboID>:<InstanciaID>"), recusando vazio, só espaços,
-// segmentos vazios e caracteres de controle/espaço (B5).
+// TagCorrelacaoRecibo calcula a assinatura determinística que vincula um recibo de entrega
+// à instância do receptor, ao vínculo imutável e à chave exata do efeito (incluindo versão).
+func TagCorrelacaoRecibo(instanciaID string, vinculoID int64, chave string) string {
+	inst := strings.TrimSpace(instanciaID)
+	ch := strings.TrimSpace(chave)
+	if inst == "" || vinculoID <= 0 || ch == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("orq-recibo-v1\x00%s\x00%d\x00%s", inst, vinculoID, ch)))
+	return hex.EncodeToString(sum[:12])
+}
+
+// motivoPromocaoReciboValido valida a prova de recibo usada para promover 'incerta'/'reservada' -> 'entregue'
+// ("recibo:<ReciboID>" ou "recibo:<ReciboID>:<InstanciaID>", aceitando lista separada por vírgula para lotes),
+// recusando vazio, só espaços, segmentos vazios e caracteres de controle/espaço (B5).
 func motivoPromocaoReciboValido(motivo string) bool {
 	m := strings.TrimSpace(motivo)
 	if !strings.HasPrefix(m, "recibo:") {
 		return false
 	}
-	id := strings.TrimPrefix(m, "recibo:")
-	if id == "" || strings.TrimSpace(id) != id || strings.ContainsAny(id, " \t\r\n") {
+	lista := strings.TrimPrefix(m, "recibo:")
+	if lista == "" || strings.TrimSpace(lista) != lista || strings.ContainsAny(lista, " \t\r\n") {
 		return false
 	}
-	for _, parte := range strings.Split(id, ":") {
-		if strings.TrimSpace(parte) == "" {
+	itens := strings.Split(lista, ",")
+	if len(itens) == 0 {
+		return false
+	}
+	for _, id := range itens {
+		if id == "" || strings.TrimSpace(id) != id {
 			return false
 		}
-		for _, r := range parte {
-			if r < 0x20 || r == 0x7f {
+		for _, parte := range strings.Split(id, ":") {
+			if strings.TrimSpace(parte) == "" {
 				return false
+			}
+			for _, r := range parte {
+				if r < 0x20 || r == 0x7f {
+					return false
+				}
 			}
 		}
 	}
 	return true
+}
+
+// reciboCorrelacionadoParaChave comprova que o motivo contém um ReciboID emitido pelo receptor
+// da instância/vínculo exatamente para aquela chave unitária (impedindo confirmação cruzada
+// com recibo de outra pendência, outro item ou outra versão — C8 R16).
+func reciboCorrelacionadoParaChave(motivo, instanciaID string, vinculoID int64, chave string) bool {
+	if !motivoPromocaoReciboValido(motivo) {
+		return false
+	}
+	inst := strings.TrimSpace(instanciaID)
+	tag := TagCorrelacaoRecibo(inst, vinculoID, chave)
+	if inst == "" || tag == "" {
+		return false
+	}
+	prefixo := "rec-" + inst + "-" + tag + "-"
+	lista := strings.TrimPrefix(strings.TrimSpace(motivo), "recibo:")
+	for _, token := range strings.Split(lista, ",") {
+		partes := strings.Split(token, ":")
+		if len(partes) > 2 {
+			continue
+		}
+		if len(partes) == 2 && partes[1] != inst {
+			continue
+		}
+		recID := partes[0]
+		if !strings.HasPrefix(recID, prefixo) {
+			continue
+		}
+		sufixo := strings.TrimPrefix(recID, prefixo)
+		if sufixo == "" {
+			continue
+		}
+		soDigitos := true
+		for _, r := range sufixo {
+			if r < '0' || r > '9' {
+				soDigitos = false
+				break
+			}
+		}
+		if soDigitos {
+			return true
+		}
+	}
+	return false
 }
 
 // ChaveDuravelAviso constrói a chave estável por destinatário, tipo de efeito, referência e versão
@@ -313,14 +380,26 @@ func (s *Store) ConfirmarEntregaAvisos(ctx context.Context, emissor string, iten
 	}
 	return s.escrever(ctx, func(tx *tx) error {
 		agora := s.agora()
-		confirmarChave := func(alvo usAlvo, ch string) (bool, error) {
+		confirmarChave := func(alvo usAlvo, it ChaveAvisoEntrega, u chaveUnitaria) (bool, error) {
+			ch := u.chave
 			var exProj string
 			var exRef int
 			var exOnda int64
 			var exEmissor sql.NullString
 			var exStatus string
-			errQ := tx.QueryRowContext(ctx, `SELECT projeto, ref, onda_id, emissor, status FROM aviso_entrega WHERE chave = ?`, ch).
-				Scan(&exProj, &exRef, &exOnda, &exEmissor, &exStatus)
+			var exVersao int
+			var exVinculoID sql.NullInt64
+			var exInstanciaID string
+			var exRuntime string
+			errQ := tx.QueryRowContext(ctx, `SELECT ae.projeto, ae.ref, ae.onda_id, ae.emissor, ae.status, ae.versao,
+				COALESCE(ae.vinculo_instancia_id, o.vinculo_instancia_id),
+				COALESCE(v.instancia_receptor_id, ''),
+				o.runtime
+				FROM aviso_entrega ae
+				JOIN onda o ON o.id = ae.onda_id
+				LEFT JOIN coordenador_vinculo_instancia v ON v.id = COALESCE(ae.vinculo_instancia_id, o.vinculo_instancia_id)
+				WHERE ae.chave = ?`, ch).
+				Scan(&exProj, &exRef, &exOnda, &exEmissor, &exStatus, &exVersao, &exVinculoID, &exInstanciaID, &exRuntime)
 			if errQ == sql.ErrNoRows {
 				return false, conflito("reserva_inexistente", fmt.Sprintf("aviso %q não possui reserva ativa para confirmação", ch), "reserve o aviso antes de confirmar entrega")
 			}
@@ -330,20 +409,33 @@ func (s *Store) ConfirmarEntregaAvisos(ctx context.Context, emissor string, iten
 			if exProj != alvo.Projeto || exRef != alvo.Ref || exOnda != alvo.ondaID {
 				return false, naoEncontrado("chave de aviso pertence a outro escopo", "")
 			}
-			if exStatus == status && exEmissor.Valid && exEmissor.String == emissor {
-				return false, nil // replay idempotente
+			if u.versao != exVersao {
+				return false, conflito("versao_aviso_divergente",
+					fmt.Sprintf("aviso %q está na versão %d e não %d", ch, exVersao, u.versao),
+					"confirme exatamente a versão persistida na reserva")
 			}
-			// S12 / C8 R15: promoção explícita de 'incerta' ou 'reservada' (após queda/reinício
+			if it.VinculoInstanciaID != nil && exVinculoID.Valid && *it.VinculoInstanciaID != exVinculoID.Int64 {
+				return false, conflito("vinculo_instancia_divergente",
+					fmt.Sprintf("vínculo de instância %d diverge do vínculo persistido %d para o aviso %q", *it.VinculoInstanciaID, exVinculoID.Int64, ch),
+					"confirme usando o vínculo imutável fixado na onda")
+			}
+			// S12 / C8 R15 / R16: promoção explícita de 'incerta' ou 'reservada' (após queda/reinício
 			// do daemon antes da confirmação central) para 'entregue' mediante prova de recibo
-			// válido recuperado no receptor dedicado (sem reenviar).
+			// válido E correlacionado à chave, versão e vínculo exatos do efeito (sem aceitar prova alheia).
 			if status == StatusAvisoEntregue && strings.HasPrefix(strings.TrimSpace(motivo), "recibo:") {
 				if !motivoPromocaoReciboValido(motivo) {
 					return false, conflito("recibo_invalido",
 						fmt.Sprintf("recibo vazio ou malformado no motivo %q para o aviso %q", motivo, ch),
 						"informe o identificador do recibo após recibo:")
 				}
+				if exRuntime != RuntimeHerdrCore || !exVinculoID.Valid || exVinculoID.Int64 <= 0 || strings.TrimSpace(exInstanciaID) == "" ||
+					!reciboCorrelacionadoParaChave(motivo, exInstanciaID, exVinculoID.Int64, ch) {
+					return false, conflito("recibo_invalido",
+						fmt.Sprintf("recibo não correlacionado à chave %q (versão %d, vínculo %d)", ch, exVersao, exVinculoID.Int64),
+						"consulte no receptor dedicado o recibo específico deste efeito antes de confirmar")
+				}
 				if exStatus == StatusAvisoEntregue {
-					return false, nil // replay idempotente com recibo válido
+					return false, nil // replay idempotente com recibo próprio correlacionado
 				}
 				if exStatus == StatusAvisoIncerta || exStatus == StatusAvisoReservada {
 					resUpd, err := tx.ExecContext(ctx, `UPDATE aviso_entrega
@@ -360,6 +452,9 @@ func (s *Store) ConfirmarEntregaAvisos(ctx context.Context, emissor string, iten
 					aff, _ := resUpd.RowsAffected()
 					return aff == 1, nil
 				}
+			}
+			if exStatus == status && exEmissor.Valid && exEmissor.String == emissor {
+				return false, nil // replay idempotente
 			}
 			if !exEmissor.Valid || exEmissor.String == "" || exEmissor.String != emissor {
 				return false, conflito("emissor_divergente", fmt.Sprintf("aviso %q reservado por %q e não por %q", ch, exEmissor.String, emissor), "")
@@ -398,7 +493,7 @@ func (s *Store) ConfirmarEntregaAvisos(ctx context.Context, emissor string, iten
 			}
 			var confirmados []chaveUnitaria
 			for _, u := range units {
-				mudou, errC := confirmarChave(alvo, u.chave)
+				mudou, errC := confirmarChave(alvo, it, u)
 				if errC != nil {
 					return errC
 				}

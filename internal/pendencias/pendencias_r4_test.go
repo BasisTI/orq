@@ -100,9 +100,9 @@ func TestR4_S12_PendenciasReconciliaIncertezaComReciboEm0Envios(t *testing.T) {
 		Ref:                u.Ref,
 		Coordenador:        c.Nome,
 		VinculoInstanciaID: c.VinculoInstanciaID,
-		TipoEfeito:         central.TipoEfeitoPerguntaInicial,
+		TipoEfeito:         central.TipoEfeitoRespostaPendencia,
 		Referencia:         avisos[0].Pendencia.Chave,
-		Versao:             0,
+		Versao:             avisos[0].Pendencia.RespostaVersao,
 		TipoAviso:          avisos[0].Tipo,
 		PendNumero:         avisos[0].Pendencia.Numero,
 	}

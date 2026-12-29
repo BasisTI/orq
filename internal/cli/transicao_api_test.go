@@ -893,7 +893,11 @@ func TestMatrizBinariosReaisPublicados(t *testing.T) {
 
 			// Cria coordenador, onda, reserva e pendência usando a CLI histórica contra o servidor histórico!
 			nomeCoord := fmt.Sprintf("coord-v%d", b.apiEsp)
-			if out, err := rodar(b.caminho, "coord", "registrar", nomeCoord, "--projeto", "orq", "--pane", "w1:p1"); err != nil {
+			argsCoord := []string{"coord", "registrar", nomeCoord, "--projeto", "orq", "--pane", "w1:p1"}
+			if b.apiEsp >= 26 {
+				argsCoord = append(argsCoord, "--modelo", "claude-opus-4-6")
+			}
+			if out, err := rodar(b.caminho, argsCoord...); err != nil {
 				t.Fatalf("v%d coord registrar: %v (%s)", b.apiEsp, err, out)
 			}
 			ondaOut, err := rodar(b.caminho, "--coord", nomeCoord, "onda", "criar", fmt.Sprintf("Onda v%d", b.apiEsp), "--nome", fmt.Sprintf("onda-v%d", b.apiEsp), "--us", "151")

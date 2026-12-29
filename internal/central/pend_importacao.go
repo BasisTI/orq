@@ -411,11 +411,156 @@ func (s *Store) avisosDuraveis(ctx context.Context, somenteIncerta bool) ([]Avis
 			return err
 		}
 		for _, p := range ps {
+			if somenteIncerta {
+				// C8 R16: na reconciliação somente-leitura, recupera diretamente as chaves unitárias
+				// persistidas em aviso_entrega para esta pendência (inclusive lotes cujos itens já
+				// tiveram avisada_versao == resposta_versao após MarcarAvisada).
+				type linhaAE struct {
+					chave      string
+					coord      string
+					tipoEfeito string
+					versao     int
+				}
+				usP := p.RefUS()
+				rowsAE, errAE := tx.QueryContext(ctx, `SELECT chave, coordenador, tipo_efeito, versao
+					FROM aviso_entrega
+					WHERE projeto = ? AND ref = ? AND referencia = ? AND status IN (?, ?)
+					ORDER BY chave`, usP.Projeto, usP.Ref, p.Chave, StatusAvisoIncerta, StatusAvisoReservada)
+				if errAE != nil {
+					return errAE
+				}
+				var linhas []linhaAE
+				for rowsAE.Next() {
+					var l linhaAE
+					if err := rowsAE.Scan(&l.chave, &l.coord, &l.tipoEfeito, &l.versao); err != nil {
+						rowsAE.Close()
+						return err
+					}
+					linhas = append(linhas, l)
+				}
+				if err := rowsAE.Err(); err != nil {
+					rowsAE.Close()
+					return err
+				}
+				rowsAE.Close()
+				if len(linhas) == 0 {
+					continue
+				}
+				pane, vinculo, errPV := paneEVinculoDeAviso(ctx, tx, p.OndaID)
+				if errPV != nil {
+					return errPV
+				}
+				itensPorCod := make(map[string]ItemPendencia, len(p.Itens))
+				for _, it := range p.Itens {
+					itensPorCod[it.Codigo] = it
+				}
+				// Agrupa chaves unitárias de resposta_item por coordenador (e separa eventuais
+				// versões distintas do mesmo código em avisos distintos para não colidir no mapa).
+				type itemPend struct {
+					cod string
+					ver int
+				}
+				lotesPorCoord := map[string][]itemPend{}
+				var ordemCoords []string
+				for _, l := range linhas {
+					switch l.tipoEfeito {
+					case TipoEfeitoPerguntaInicial:
+						pCop := p
+						pCop.RespostaVersao = l.versao
+						avisos = append(avisos, Aviso{
+							Tipo:        AvisoAbertura,
+							Pendencia:   pCop,
+							Coordenador: l.coord,
+							Pane:        pane,
+							Vinculo:     vinculo,
+						})
+					case TipoEfeitoRespostaPendencia:
+						pCop := p
+						pCop.RespostaVersao = l.versao
+						a := Aviso{
+							Tipo:        AvisoResposta,
+							Pendencia:   pCop,
+							Coordenador: l.coord,
+							Pane:        pane,
+							Vinculo:     vinculo,
+						}
+						if p.RespostaOpcao != nil {
+							if o, ok := achar(p.Opcoes, *p.RespostaOpcao); ok {
+								a.Opcao = &o
+							}
+						}
+						avisos = append(avisos, a)
+					case TipoEfeitoRespostaItem:
+						pref := fmt.Sprintf("aviso:%s:%s:%s:", l.coord, TipoEfeitoRespostaItem, p.Chave)
+						suf := fmt.Sprintf(":v%d", l.versao)
+						if !strings.HasPrefix(l.chave, pref) || !strings.HasSuffix(l.chave, suf) || l.versao < 1 {
+							continue
+						}
+						cod := strings.TrimSuffix(strings.TrimPrefix(l.chave, pref), suf)
+						if strings.TrimSpace(cod) == "" {
+							continue
+						}
+						if _, ok := lotesPorCoord[l.coord]; !ok {
+							ordemCoords = append(ordemCoords, l.coord)
+						}
+						lotesPorCoord[l.coord] = append(lotesPorCoord[l.coord], itemPend{cod: cod, ver: l.versao})
+					}
+				}
+				for _, coord := range ordemCoords {
+					pendentes := lotesPorCoord[coord]
+					// Particiona em grupos sem código repetido (normalmente 1 grupo com todos os itens).
+					var grupos [][]itemPend
+					for _, ip := range pendentes {
+						colocado := false
+						for gi := range grupos {
+							dup := false
+							for _, ex := range grupos[gi] {
+								if ex.cod == ip.cod {
+									dup = true
+									break
+								}
+							}
+							if !dup {
+								grupos[gi] = append(grupos[gi], ip)
+								colocado = true
+								break
+							}
+						}
+						if !colocado {
+							grupos = append(grupos, []itemPend{ip})
+						}
+					}
+					for _, gr := range grupos {
+						pLote := p
+						pLote.EhLote = true
+						novosItens := make([]ItemPendencia, 0, len(gr))
+						for _, ip := range gr {
+							it, ok := itensPorCod[ip.cod]
+							if !ok {
+								it = ItemPendencia{Codigo: ip.cod}
+							}
+							it.RespostaVersao = ip.ver
+							it.AvisadaVersao = ip.ver - 1
+							novosItens = append(novosItens, it)
+						}
+						pLote.Itens = novosItens
+						avisos = append(avisos, Aviso{
+							Tipo:        AvisoResposta,
+							Pendencia:   pLote,
+							Coordenador: coord,
+							Pane:        pane,
+							Vinculo:     vinculo,
+						})
+					}
+				}
+				continue
+			}
+
 			a := Aviso{Tipo: AvisoAbertura, Pendencia: p, Coordenador: p.Coordenador}
 			temItemNovo := false
 			if p.EhLote {
 				for _, it := range p.Itens {
-					if it.RespostaVersao > it.AvisadaVersao || (somenteIncerta && it.RespostaVersao > 0) {
+					if it.RespostaVersao > it.AvisadaVersao {
 						temItemNovo = true
 						break
 					}
@@ -430,14 +575,9 @@ func (s *Store) avisosDuraveis(ctx context.Context, somenteIncerta bool) ([]Avis
 				}
 			}
 			// Ignora avisos já consumidos ou em estado incerto na tabela durável aviso_entrega.
-			// Na listagem de reconciliação somente-leitura, inclui 'incerta' e 'reservada' (C8 R15).
 			var stDuravel string
 			errSt := tx.QueryRowContext(ctx, `SELECT status FROM aviso_entrega WHERE chave = ?`, ChaveDuravelAviso(a)).Scan(&stDuravel)
-			if somenteIncerta {
-				if errSt != nil || (stDuravel != StatusAvisoIncerta && stDuravel != StatusAvisoReservada) {
-					continue
-				}
-			} else if errSt == nil && (stDuravel == StatusAvisoConsumida || stDuravel == StatusAvisoIncerta) {
+			if errSt == nil && (stDuravel == StatusAvisoConsumida || stDuravel == StatusAvisoIncerta) {
 				continue
 			}
 			if a.Pane, a.Vinculo, err = paneEVinculoDeAviso(ctx, tx, p.OndaID); err != nil {
