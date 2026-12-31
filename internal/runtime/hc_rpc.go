@@ -51,6 +51,29 @@ func (e *rpcErro) Error() string {
 	return fmt.Sprintf("hc rpc erro %d: %s", e.Code, e.Message)
 }
 
+// EhErroNomeTerminalHC informa se err é uma recusa JSON-RPC determinística pré-criação
+// relacionada ao campo `name` de terminal.run (`name_taken` ou `invalid_params`),
+// nunca confundindo com queda de conexão, timeout ou resposta perdida.
+func EhErroNomeTerminalHC(err error) bool {
+	var re *rpcErro
+	if !errors.As(err, &re) {
+		return false
+	}
+	if re.Code == -32602 {
+		return true
+	}
+	var data struct {
+		Kind string `json:"kind"`
+	}
+	if len(re.Data) > 0 && json.Unmarshal(re.Data, &data) == nil {
+		if data.Kind == "name_taken" || data.Kind == "invalid_params" {
+			return true
+		}
+	}
+	msg := strings.ToLower(strings.TrimSpace(re.Message))
+	return msg == "name_taken" || msg == "invalid_params"
+}
+
 type rpcResposta struct {
 	ID     int64           `json:"id"`
 	Result json.RawMessage `json:"result,omitempty"`
@@ -619,6 +642,9 @@ func (h *HerdrCore) ExecutarHeadless(ctx context.Context, op OpcoesRun) (Termina
 		"no_notify":      op.NoNotify,
 		"keep":           op.Keep,
 		"rm":             op.Rm,
+	}
+	if name := strings.TrimSpace(op.Name); name != "" {
+		params["name"] = name
 	}
 	if op.Cwd != "" {
 		params["cwd"] = op.Cwd

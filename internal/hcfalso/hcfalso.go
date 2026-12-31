@@ -118,13 +118,15 @@ type Servidor struct {
 	assinantes []chan []byte
 
 	// Hooks para cenários adversos (A1–A7).
-	PerderRespostaRun   bool // cria (ou não, se SpawnPending) mas fecha a conexão antes de responder
-	SpawnPendingNoRun   bool // marca reason="spawn_pending" no terminal criado
-	ErroAntesDeCriarRun bool // fecha a conexão sem criar nada (lista vazia após resposta perdida)
-	DraftWaitMs         int  // atraso simulado em terminal.send
-	SendCalls           int
-	KillCalls           int
-	RmCalls             int
+	PerderRespostaRun     bool // cria (ou não, se SpawnPending) mas fecha a conexão antes de responder
+	SpawnPendingNoRun     bool // marca reason="spawn_pending" no terminal criado
+	ErroAntesDeCriarRun   bool // fecha a conexão sem criar nada (lista vazia após resposta perdida)
+	ForcarNameTakenUmaVez bool // simula corrida TOCTOU retornando name_taken uma única vez quando name != ""
+	ErroListarTerminais   bool // simula falha transitória em terminal.list
+	DraftWaitMs           int  // atraso simulado em terminal.send
+	SendCalls             int
+	KillCalls             int
+	RmCalls               int
 	// RunStatus/RunReported/RunTela configuram os terminais criados por terminal.run
 	// (ex.: simular OSC 7501 idle reportado logo após o start em testes do despacho).
 	RunStatus   string
@@ -384,6 +386,9 @@ func (s *Servidor) tratar(metodo string, raw json.RawMessage) (any, map[string]a
 		}, nil, false
 
 	case "terminal.list":
+		if s.ErroListarTerminais {
+			return nil, map[string]any{"code": -32000, "message": "unavailable", "data": map[string]any{"kind": "unavailable"}}, false
+		}
 		var p struct {
 			All bool `json:"all"`
 		}
@@ -413,6 +418,7 @@ func (s *Servidor) tratar(metodo string, raw json.RawMessage) (any, map[string]a
 			return nil, nil, true
 		}
 		var p struct {
+			Name          string            `json:"name"`
 			Argv          []string          `json:"argv"`
 			Cwd           string            `json:"cwd"`
 			Env           map[string]string `json:"env"`
@@ -424,6 +430,20 @@ func (s *Servidor) tratar(metodo string, raw json.RawMessage) (any, map[string]a
 			Rm            bool              `json:"rm"`
 		}
 		_ = json.Unmarshal(raw, &p)
+		if p.Name != "" {
+			if !nomeTerminalHCValido(p.Name) {
+				return nil, map[string]any{"code": -32602, "message": "invalid_params", "data": map[string]any{"kind": "invalid_params"}}, false
+			}
+			if s.ForcarNameTakenUmaVez {
+				s.ForcarNameTakenUmaVez = false
+				return nil, map[string]any{"code": -32000, "message": "name_taken", "data": map[string]any{"kind": "name_taken"}}, false
+			}
+			for _, existente := range s.terminais {
+				if existente.State == "live" && existente.Name == p.Name {
+					return nil, map[string]any{"code": -32000, "message": "name_taken", "data": map[string]any{"kind": "name_taken"}}, false
+				}
+			}
+		}
 		n := s.nextTerm.Add(1)
 		addr := fmt.Sprintf("t%d", n)
 		reason := ""
@@ -432,6 +452,7 @@ func (s *Servidor) tratar(metodo string, raw json.RawMessage) (any, map[string]a
 		}
 		t := &Terminal{
 			Address:       addr,
+			Name:          p.Name,
 			PID:           s.nextPID.Add(1),
 			CreatedMs:     time.Now().UnixMilli(),
 			State:         "live",
@@ -537,4 +558,36 @@ func (s *Servidor) tratar(metodo string, raw json.RawMessage) (any, map[string]a
 		}, nil, false
 	}
 	return nil, map[string]any{"code": -32601, "message": "method not found: " + metodo}, false
+}
+
+func nomeTerminalHCValido(nome string) bool {
+	if len(nome) == 0 || len(nome) > 32 {
+		return false
+	}
+	c0 := nome[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9')) {
+		return false
+	}
+	for i := 0; i < len(nome); i++ {
+		c := nome[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			continue
+		}
+		return false
+	}
+	// Rejeita formato de endereço de terminal do hc (ex.: t7, t1b).
+	if nome[0] == 't' && len(nome) >= 2 && nome[1] >= '0' && nome[1] <= '9' {
+		soHex := true
+		for i := 1; i < len(nome); i++ {
+			c := nome[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				soHex = false
+				break
+			}
+		}
+		if soHex {
+			return false
+		}
+	}
+	return true
 }

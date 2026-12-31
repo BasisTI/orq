@@ -112,6 +112,7 @@ func (t TerminalInfo) OciosoComprovado() bool {
 
 // OpcoesRun são os parâmetros de lançamento headless via RPC terminal.run (A3 + A5).
 type OpcoesRun struct {
+	Name          string            `json:"name,omitempty"`
 	Argv          []string          `json:"argv"`
 	Cwd           string            `json:"cwd,omitempty"`
 	Env           map[string]string `json:"env,omitempty"`

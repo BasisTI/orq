@@ -553,7 +553,9 @@ func (e *ExecHerdrCore) StartAgente(ctx context.Context, kind, nome, _ string, a
 		argv = append(wrapper, argv...)
 	}
 
-	term, err := e.Core.ExecutarHeadless(ctx, runtime.OpcoesRun{
+	termName := resolverNomeTerminalHC(ctx, e.Core, nome, labels["orq.rodada"])
+	opRun := runtime.OpcoesRun{
+		Name:          termName,
 		Argv:          argv,
 		Cwd:           e.Cwd,
 		Env:           env,
@@ -563,7 +565,15 @@ func (e *ExecHerdrCore) StartAgente(ctx context.Context, kind, nome, _ string, a
 		NoNotify:      true,
 		Keep:          false,
 		Rm:            false,
-	})
+	}
+	term, err := e.Core.ExecutarHeadless(ctx, opRun)
+	if err != nil && termName != "" && runtime.EhErroNomeTerminalHC(err) {
+		// Fallback único pré-criação: se `hc` recusou deterministicamente `name`
+		// (ex.: corrida TOCTOU `name_taken` ou `invalid_params`), relança sem `name`,
+		// preservando a proteção A5 contra spawn duplo para todos os demais erros.
+		opRun.Name = ""
+		term, err = e.Core.ExecutarHeadless(ctx, opRun)
+	}
 	if err != nil {
 		// Resposta perdida de terminal.run: reconcilia por tentativa_id sem lançar novamente (A5).
 		if tentativaID != "" {
@@ -1183,4 +1193,117 @@ func (e *ExecHerdrCore) resolverAddress(ctx context.Context, agente string) (str
 		return "", err
 	}
 	return t.Address, nil
+}
+
+const limiteNomeTerminalHC = 32
+
+func ehNomePareceIDHC(nome string) bool {
+	if len(nome) < 2 || nome[0] != 't' || nome[1] < '0' || nome[1] > '9' {
+		return false
+	}
+	for i := 1; i < len(nome); i++ {
+		c := nome[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizarNomeTerminalHC converte o nome do agente para o formato aceito por `hc`
+// em terminal.run (`1..32` chars `[a-z0-9-_]`, iniciado por letra/dígito e não parecido com ID `t7`).
+func normalizarNomeTerminalHC(nome string) string {
+	s := strings.ToLower(strings.TrimSpace(nome))
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	prevDash := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	out := strings.TrimLeft(b.String(), "-_")
+	out = strings.TrimRight(out, "-")
+	if len(out) > limiteNomeTerminalHC {
+		out = strings.TrimRight(out[:limiteNomeTerminalHC], "-_")
+	}
+	if out == "" || ehNomePareceIDHC(out) {
+		return ""
+	}
+	return out
+}
+
+func combinarNomeTerminalHC(base, sufixo string) string {
+	if sufixo == "" {
+		return base
+	}
+	if len(sufixo) >= limiteNomeTerminalHC {
+		out := strings.TrimLeft(sufixo, "-_")
+		if len(out) > limiteNomeTerminalHC {
+			out = strings.TrimRight(out[:limiteNomeTerminalHC], "-_")
+		}
+		if out == "" || ehNomePareceIDHC(out) {
+			return ""
+		}
+		return out
+	}
+	maxBase := limiteNomeTerminalHC - len(sufixo)
+	if len(base) > maxBase {
+		base = strings.TrimRight(base[:maxBase], "-_")
+	}
+	if base == "" {
+		out := strings.TrimLeft(sufixo, "-_")
+		if out == "" || ehNomePareceIDHC(out) {
+			return ""
+		}
+		return out
+	}
+	out := base + sufixo
+	if ehNomePareceIDHC(out) {
+		return ""
+	}
+	return out
+}
+
+// resolverNomeTerminalHC deriva o `name` visual enviado em terminal.run a partir do nome
+// do agente, evitando colisão `name_taken` quando um antecessor vivo já usa o mesmo nome.
+// Em falha ao listar terminais vivos, omite `name` (`""`) para nunca bloquear o despacho.
+func resolverNomeTerminalHC(ctx context.Context, core *runtime.HerdrCore, nome, rodada string) string {
+	base := normalizarNomeTerminalHC(nome)
+	if base == "" {
+		return ""
+	}
+	usados := map[string]bool{}
+	if core != nil {
+		terms, err := core.ListarTerminais(ctx, false)
+		if err != nil {
+			return ""
+		}
+		for _, t := range terms {
+			if t.State == "live" && strings.TrimSpace(t.Name) != "" {
+				usados[strings.ToLower(strings.TrimSpace(t.Name))] = true
+			}
+		}
+	}
+	if !usados[base] {
+		return base
+	}
+	if r := normalizarNomeTerminalHC(rodada); r != "" {
+		if cand := combinarNomeTerminalHC(base, "-r"+r); cand != "" && !usados[cand] {
+			return cand
+		}
+	}
+	for i := 2; i <= 99; i++ {
+		if cand := combinarNomeTerminalHC(base, fmt.Sprintf("-%d", i)); cand != "" && !usados[cand] {
+			return cand
+		}
+	}
+	return ""
 }
