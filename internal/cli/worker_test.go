@@ -17,10 +17,13 @@ func criarHerdrFakeWorker(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	estado := filepath.Join(dir, "estado")
+	agentNome := filepath.Join(dir, "agent_nome")
 	_ = os.WriteFile(estado, []byte("idle"), 0o644)
+	_ = os.WriteFile(agentNome, []byte("tg-192_cli"), 0o644)
 	bin := filepath.Join(dir, "herdr")
 	script := `#!/bin/sh
 ESTADO_ARQ="` + estado + `"
+AGENT_NOME_ARQ="` + agentNome + `"
 cmd="$1"
 sub="$2"
 case "$cmd" in
@@ -56,6 +59,7 @@ case "$cmd" in
     case "$sub" in
       start)
         echo "idle" > "$ESTADO_ARQ"
+        echo "$3" > "$AGENT_NOME_ARQ"
         echo '{"result":{"ok":true}}'
         exit 0
         ;;
@@ -66,7 +70,8 @@ case "$cmd" in
           exit 1
         fi
         st="$(cat "$ESTADO_ARQ")"
-        echo '{"result":{"agent":{"pane_id":"wA:p9","name":"tg-192_cli","agent":"claude","agent_status":"'"$st"'","session_id":"sess-42"}}}'
+        nm="$(cat "$AGENT_NOME_ARQ")"
+        echo '{"result":{"agent":{"pane_id":"wA:p9","name":"'"$nm"'","agent":"claude","agent_status":"'"$st"'","session_id":"sess-42"}}}'
         exit 0
         ;;
       prompt)
@@ -84,12 +89,14 @@ case "$cmd" in
         exit 0
         ;;
       rename)
+        echo "$4" > "$AGENT_NOME_ARQ"
         echo '{"result":{"ok":true}}'
         exit 0
         ;;
       list)
         st="$(cat "$ESTADO_ARQ")"
-        echo '{"result":{"agents":[{"pane_id":"wA:p9","name":"tg-192_cli","agent":"claude","agent_status":"'"$st"'","session_id":"sess-42"}]}}'
+        nm="$(cat "$AGENT_NOME_ARQ")"
+        echo '{"result":{"agents":[{"pane_id":"wA:p9","name":"'"$nm"'","agent":"claude","agent_status":"'"$st"'","session_id":"sess-42"}]}}'
         exit 0
         ;;
     esac

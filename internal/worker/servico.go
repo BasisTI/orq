@@ -252,6 +252,7 @@ func vinculoDe(nome string, reg *central.WorkerSessao) VinculoAlvo {
 		v.IDNativo = strings.TrimSpace(reg.IDNativo)
 		v.CoreID = strings.TrimSpace(reg.CoreID)
 		v.CanalRuntime = strings.TrimSpace(reg.CanalRuntime)
+		v.DaCentral = true
 	}
 	return v
 }
@@ -768,33 +769,39 @@ func (s *Servico) Listar(ctx context.Context, flagBackend string, ondaID int64) 
 	if err != nil {
 		return s.erroParaResultado(res, "", err)
 	}
-	lista, avisosBe, err := be.Listar(ctx)
+	rl, err := be.Listar(ctx)
 	if err != nil {
 		return s.erroParaResultado(res, "", err)
 	}
+	lista := rl.Workers
 
-	// S3: enriquecimento com metadados da Central e filtragem rigorosa por onda/máquina.
-	avisos := append(nonNilSlice(res.Avisos), avisosBe...)
+	// S3: enriquecimento com metadados da Central e filtragem rigorosa por core/canal/onda/máquina.
+	avisos := append(nonNilSlice(res.Avisos), rl.Avisos...)
 	centralUsada := false
 	if s.Store != nil {
 		if regs, errL := s.Store.ListarWorkersAtivos(ctx, central.FiltroWorkers{OndaID: ondaID, Backend: res.Backend}); errL == nil {
 			centralUsada = true
 			porChave := make(map[string]central.WorkerSessao, len(regs))
-			porID := make(map[string]central.WorkerSessao, len(regs))
 			for _, r := range regs {
+				if !registroCompativelComSessao(res.Backend, rl.CoreID, rl.CanalRuntime, r) {
+					continue
+				}
 				if r.IDNativo != "" && r.Nome != "" {
 					porChave[r.IDNativo+"|"+r.Nome] = r
-				}
-				if r.IDNativo != "" {
-					porID[r.IDNativo] = r
 				}
 			}
 			var filtrados []WorkerInfo
 			for _, w := range lista {
-				// Cruzamento estrito por (id_nativo, nome) para nunca misturar t1 de outra máquina/onda.
-				if reg, ok := porChave[w.ID+"|"+w.Nome]; ok {
-					filtrados = append(filtrados, mesclarMetadados(w, &reg))
-				} else if reg, ok := porID[w.ID]; ok && (w.Nome == "" || w.Nome == w.ID) {
+				// Conflito explícito com o label local da onda: nunca inclui na onda filtrada nem mescla.
+				if ondaID > 0 && w.Onda > 0 && w.Onda != ondaID {
+					continue
+				}
+				// Cruzamento estrito por (id_nativo, nome) no mesmo core/canal (nunca casa terminal sem nome só pelo id).
+				reg, ok := porChave[w.ID+"|"+w.Nome]
+				if ok && w.Onda > 0 && reg.OndaID > 0 && w.Onda != reg.OndaID {
+					ok = false
+				}
+				if ok {
 					filtrados = append(filtrados, mesclarMetadados(w, &reg))
 				} else if ondaID == 0 {
 					filtrados = append(filtrados, w)
@@ -951,4 +958,31 @@ func nonNilSlice(in []string) []string {
 		return []string{}
 	}
 	return in
+}
+
+// registroCompativelComSessao garante que um registro da Central só cruza com
+// terminais listados no mesmo backend, core_id e canal/sessão (S3).
+func registroCompativelComSessao(backend, coreID, canal string, r central.WorkerSessao) bool {
+	switch backend {
+	case BackendHC:
+		if strings.TrimSpace(coreID) == "" || strings.TrimSpace(r.CoreID) == "" {
+			return false
+		}
+		if strings.TrimSpace(r.CoreID) != strings.TrimSpace(coreID) {
+			return false
+		}
+		if strings.TrimSpace(r.CanalRuntime) == "" || strings.TrimSpace(canal) == "" {
+			return false
+		}
+		return normalizarCanalHC(r.CanalRuntime) == normalizarCanalHC(canal)
+	case BackendHerdr:
+		cLocal := strings.TrimSpace(canal)
+		cReg := strings.TrimSpace(r.CanalRuntime)
+		if cLocal != "" && cReg != "" && cLocal != cReg {
+			return false
+		}
+		return true
+	default:
+		return false
+	}
 }

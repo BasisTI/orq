@@ -332,20 +332,14 @@ func (b *BackendHerdrAdapter) Renomear(ctx context.Context, op OpcoesRenomear) (
 	var avisos []string
 	solicitadas := 0
 	aplicadas := 0
+	// R2: --rotulo altera apenas o rótulo visual do pane (pane rename), preservando
+	// o nome lógico do agente (agent get) intacto para a chave na Central e validação B1.
 	if strings.TrimSpace(op.Rotulo) != "" {
 		solicitadas++
 		rot := strings.TrimSpace(op.Rotulo)
-		okPane := true
 		if _, errP := b.rodarNoCanal(ctx, op.Vinculo.CanalRuntime, 5*time.Second, "pane", "rename", alvo, rot); errP != nil {
-			okPane = false
 			avisos = append(avisos, fmt.Sprintf("pane rename falhou: %v", errP))
-		}
-		okAgent := true
-		if _, errA := b.rodarNoCanal(ctx, op.Vinculo.CanalRuntime, 5*time.Second, "agent", "rename", alvo, rot); errA != nil {
-			okAgent = false
-			avisos = append(avisos, fmt.Sprintf("agent rename falhou: %v", errA))
-		}
-		if okPane || okAgent {
+		} else {
 			aplicadas++
 		}
 	}
@@ -402,10 +396,10 @@ func (b *BackendHerdrAdapter) Fechar(ctx context.Context, op OpcoesFechar) (Resu
 	}, nil
 }
 
-func (b *BackendHerdrAdapter) Listar(ctx context.Context) ([]WorkerInfo, []string, error) {
+func (b *BackendHerdrAdapter) Listar(ctx context.Context) (ResultadoListar, error) {
 	out, err := b.rodar(ctx, 10*time.Second, "agent", "list")
 	if err != nil {
-		return nil, nil, mapearErroHerdr(err, "", "listar")
+		return ResultadoListar{}, mapearErroHerdr(err, "", "listar")
 	}
 	var resp struct {
 		Result struct {
@@ -414,7 +408,7 @@ func (b *BackendHerdrAdapter) Listar(ctx context.Context) ([]WorkerInfo, []strin
 		Agents []herdrAgentRaw `json:"agents"`
 	}
 	if err := json.Unmarshal(out, &resp); err != nil {
-		return nil, nil, &ErroBackend{
+		return ResultadoListar{}, &ErroBackend{
 			Codigo:   "erro_backend",
 			Mensagem: "resposta inválida de herdr agent list",
 			Nativo:   err.Error(),
@@ -429,7 +423,10 @@ func (b *BackendHerdrAdapter) Listar(ctx context.Context) ([]WorkerInfo, []strin
 	for _, a := range lista {
 		workers = append(workers, a.paraWorker(""))
 	}
-	return workers, nil, nil
+	return ResultadoListar{
+		Workers:      workers,
+		CanalRuntime: b.canalAtual(),
+	}, nil
 }
 
 func (b *BackendHerdrAdapter) Capacidades(ctx context.Context) (Capacidades, []string, error) {

@@ -660,10 +660,12 @@ echo '{"result":{}}'
 
 	st := novoStoreFake()
 	_, _ = st.RegistrarWorker(context.Background(), central.WorkerRegistro{
-		Nome:     "w-hibrido",
-		Backend:  BackendHC,
-		IDNativo: "t7",
-		Modelo:   "gpt-6.1-sol",
+		Nome:         "w-hibrido",
+		Backend:      BackendHC,
+		IDNativo:     "t7",
+		CoreID:       hcFake.coreID,
+		CanalRuntime: CanalPadraoHC,
+		Modelo:       "gpt-6.1-sol",
 	})
 
 	svc := &Servico{
@@ -1052,5 +1054,326 @@ func TestM1_OciosoDesdePreservadoEnquantoIdle(t *testing.T) {
 	res4 := svc.Estado(context.Background(), "", 0, "w-idle", false)
 	if res4.Envelope.Dados["ocioso_desde"] != t10.Format(time.RFC3339) {
 		t.Fatalf("ao voltar a idle deveria registrar 10:10, veio %v", res4.Envelope.Dados["ocioso_desde"])
+	}
+}
+
+func TestB1_MatrizIdentidadeSessaoHC(t *testing.T) {
+	// 1. Abrir captura CoreID e CanalPadraoHC na mesma conexão (1 única conexão, sem segunda conexão).
+	t.Run("abrir_captura_core_e_canal_na_mesma_conexao", func(t *testing.T) {
+		coreA := novoHCFake()
+		coreA.coreID = "core-A"
+		var conexoes atomic.Int32
+		st := novoStoreFake()
+		svc := &Servico{
+			Env:   envMap(map[string]string{"HC_TERMINAL_ID": "t0"}),
+			Store: st,
+			Backends: map[string]Backend{
+				BackendHC: &BackendHCAdapter{
+					Core: &orqrt.HerdrCore{Sessao: ""},
+					ConectarSessao: func(ctx context.Context, canal string) (*orqrt.ConexaoRPC, error) {
+						conexoes.Add(1)
+						return coreA.conectar(ctx)
+					},
+				},
+			},
+		}
+		res := svc.Abrir(context.Background(), "", OpcoesAbrir{
+			Nome:    "X",
+			Harness: "claude",
+			Onda:    528,
+			Timeout: 500 * time.Millisecond,
+		})
+		if res.ExitCode != ExitOK || !res.Envelope.OK {
+			t.Fatalf("abrir falhou: %+v", res)
+		}
+		if conexoes.Load() != 1 {
+			t.Fatalf("esperava exatamente 1 conexão em abrir, usou %d", conexoes.Load())
+		}
+		reg, err := st.ConsultarWorkerAtivo(context.Background(), central.FiltroWorkerAtivo{Nome: "X", OndaID: 528})
+		if err != nil || reg == nil {
+			t.Fatalf("registro na Central ausente: %v", err)
+		}
+		if reg.CoreID != "core-A" || reg.CanalRuntime != CanalPadraoHC {
+			t.Fatalf("esperava CoreID=core-A CanalRuntime=%q, veio core=%q canal=%q", CanalPadraoHC, reg.CoreID, reg.CanalRuntime)
+		}
+	})
+
+	// 2 e 3. Registros incompletos na Central (CoreID vazio e/ou CanalRuntime vazio) são recusados.
+	for _, caso := range []struct {
+		nome  string
+		core  string
+		canal string
+	}{
+		{"registro_sem_core_id", "", CanalPadraoHC},
+		{"registro_sem_canal", "core-A", ""},
+		{"registro_sem_core_nem_canal", "", ""},
+	} {
+		t.Run(caso.nome, func(t *testing.T) {
+			coreB := novoHCFake()
+			coreB.coreID = "core-B"
+			coreB.terminals["t1"] = map[string]any{
+				"address": "t1", "name": "X", "state": "live",
+				"status": map[string]any{"state": "idle"}, "reported": true,
+			}
+			st := novoStoreFake()
+			_, _ = st.RegistrarWorker(context.Background(), central.WorkerRegistro{
+				OndaID:       528,
+				Nome:         "X",
+				Backend:      BackendHC,
+				IDNativo:     "t1",
+				CoreID:       caso.core,
+				CanalRuntime: caso.canal,
+			})
+			svc := &Servico{
+				Env:   envMap(map[string]string{"HC_SESSION": "b"}),
+				Store: st,
+				Backends: map[string]Backend{
+					BackendHC: &BackendHCAdapter{
+						Core: &orqrt.HerdrCore{Sessao: "b", Conectar: coreB.conectar},
+					},
+				},
+			}
+			resFech := svc.Fechar(context.Background(), "", 528, "X", false)
+			if resFech.ExitCode != ExitSumiu || resFech.Envelope.OK {
+				t.Fatalf("fechar com registro incompleto deveria recusar (sumiu): %+v", resFech)
+			}
+			resEnv := svc.Enviar(context.Background(), "", 528, "X", OpcoesEnviar{Texto: "nao enviar"})
+			if resEnv.ExitCode != ExitSumiu || resEnv.Envelope.OK {
+				t.Fatalf("enviar com registro incompleto deveria recusar (sumiu): %+v", resEnv)
+			}
+			if _, vivo := coreB.terminals["t1"]; !vivo {
+				t.Fatal("terminal homônimo X em core-B foi encerrado indevidamente")
+			}
+			if coreB.sendCount.Load() != 0 {
+				t.Fatalf("terminal homônimo X em core-B recebeu %d envio(s) indevido(s)", coreB.sendCount.Load())
+			}
+		})
+	}
+
+	// 4. Sessão padrão vs sessão nomeada (HC_SESSION=b) nunca colidem.
+	t.Run("sessao_padrao_vs_nomeada_b", func(t *testing.T) {
+		coreA := novoHCFake()
+		coreA.coreID = "core-A"
+		coreA.terminals["t1"] = map[string]any{
+			"address": "t1", "name": "X", "state": "live",
+			"status": map[string]any{"state": "idle"}, "reported": true,
+		}
+		coreB := novoHCFake()
+		coreB.coreID = "core-B"
+		coreB.terminals["t1"] = map[string]any{
+			"address": "t1", "name": "X", "state": "live",
+			"status": map[string]any{"state": "idle"}, "reported": true,
+		}
+		st := novoStoreFake()
+		_, _ = st.RegistrarWorker(context.Background(), central.WorkerRegistro{
+			OndaID:       528,
+			Nome:         "X",
+			Backend:      BackendHC,
+			IDNativo:     "t1",
+			CoreID:       "core-A",
+			CanalRuntime: CanalPadraoHC,
+		})
+		svc := &Servico{
+			Env:   envMap(map[string]string{"HC_SESSION": "b"}),
+			Store: st,
+			Backends: map[string]Backend{
+				BackendHC: &BackendHCAdapter{
+					Core: &orqrt.HerdrCore{Sessao: "b"},
+					ConectarSessao: func(ctx context.Context, sessao string) (*orqrt.ConexaoRPC, error) {
+						if sessao == "" {
+							return coreA.conectar(ctx)
+						}
+						return coreB.conectar(ctx)
+					},
+				},
+			},
+		}
+		res := svc.Fechar(context.Background(), "", 528, "X", false)
+		if res.ExitCode != ExitOK || !res.Envelope.OK {
+			t.Fatalf("fechar X na sessão padrão deveria suceder: %+v", res)
+		}
+		if _, existeA := coreA.terminals["t1"]; existeA {
+			t.Fatal("X em core-A (sessão padrão) deveria ter sido removido")
+		}
+		if _, existeB := coreB.terminals["t1"]; !existeB {
+			t.Fatal("X em core-B (sessão b) deveria continuar intacto")
+		}
+	})
+}
+
+func TestS3_MatrizListagemEntreCoresECanais(t *testing.T) {
+	st := novoStoreFake()
+	_, _ = st.RegistrarWorker(context.Background(), central.WorkerRegistro{
+		OndaID:       528,
+		Nome:         "X",
+		Backend:      BackendHC,
+		IDNativo:     "t1",
+		CoreID:       "core-A",
+		CanalRuntime: CanalPadraoHC,
+		US:           "TG-192",
+	})
+
+	// Os 3 casos negativos em core-B (sessão b) com t1 rotulado orq.onda=529.
+	for _, caso := range []struct {
+		sub  string
+		nome string
+	}{
+		{"core_B_nome_X", "X"},
+		{"core_B_sem_nome", ""},
+		{"core_B_nome_Y", "Y"},
+	} {
+		t.Run(caso.sub, func(t *testing.T) {
+			coreB := novoHCFake()
+			coreB.coreID = "core-B"
+			coreB.terminals["t1"] = map[string]any{
+				"address": "t1",
+				"name":    caso.nome,
+				"state":   "live",
+				"labels":  map[string]any{"orq.onda": "529"},
+			}
+			svc := &Servico{
+				Env:   envMap(map[string]string{"HC_TERMINAL_ID": "t0", "HC_SESSION": "b"}),
+				Store: st,
+				Backends: map[string]Backend{
+					BackendHC: &BackendHCAdapter{Core: &orqrt.HerdrCore{Sessao: "b", Conectar: coreB.conectar}},
+				},
+			}
+			res := svc.Listar(context.Background(), "", 528)
+			if res.ExitCode != ExitOK || !res.Envelope.OK {
+				t.Fatalf("listar falhou: %+v", res)
+			}
+			ws, _ := res.Envelope.Dados["workers"].([]WorkerInfo)
+			if len(ws) != 0 {
+				t.Fatalf("esperava 0 workers da onda 528 em core-B (%s), veio %+v", caso.sub, ws)
+			}
+		})
+	}
+
+	// Mesmo core-A mas label local orq.onda=529 conflita com onda 528 da Central -> 0 itens.
+	t.Run("mesmo_core_conflito_label_onda", func(t *testing.T) {
+		coreA := novoHCFake()
+		coreA.coreID = "core-A"
+		coreA.terminals["t1"] = map[string]any{
+			"address": "t1",
+			"name":    "X",
+			"state":   "live",
+			"labels":  map[string]any{"orq.onda": "529"},
+		}
+		svc := &Servico{
+			Env:   envMap(map[string]string{"HC_TERMINAL_ID": "t0"}),
+			Store: st,
+			Backends: map[string]Backend{
+				BackendHC: &BackendHCAdapter{Core: &orqrt.HerdrCore{Sessao: "", Conectar: coreA.conectar}},
+			},
+		}
+		res := svc.Listar(context.Background(), "", 528)
+		if res.ExitCode != ExitOK || !res.Envelope.OK {
+			t.Fatalf("listar falhou: %+v", res)
+		}
+		ws, _ := res.Envelope.Dados["workers"].([]WorkerInfo)
+		if len(ws) != 0 {
+			t.Fatalf("conflito de onda local deveria excluir da onda 528, veio %+v", ws)
+		}
+	})
+
+	// Caso positivo: mesmo core-A, mesma sessão padrão, nome X e onda 528 -> 1 item com US TG-192.
+	t.Run("positivo_mesmo_core_canal_onda", func(t *testing.T) {
+		coreA := novoHCFake()
+		coreA.coreID = "core-A"
+		coreA.terminals["t1"] = map[string]any{
+			"address": "t1",
+			"name":    "X",
+			"state":   "live",
+			"labels":  map[string]any{"orq.onda": "528"},
+		}
+		svc := &Servico{
+			Env:   envMap(map[string]string{"HC_TERMINAL_ID": "t0"}),
+			Store: st,
+			Backends: map[string]Backend{
+				BackendHC: &BackendHCAdapter{Core: &orqrt.HerdrCore{Sessao: "", Conectar: coreA.conectar}},
+			},
+		}
+		res := svc.Listar(context.Background(), "", 528)
+		if res.ExitCode != ExitOK || !res.Envelope.OK {
+			t.Fatalf("listar positivo falhou: %+v", res)
+		}
+		ws, _ := res.Envelope.Dados["workers"].([]WorkerInfo)
+		if len(ws) != 1 || ws[0].Nome != "X" || ws[0].US != "TG-192" {
+			t.Fatalf("esperava 1 worker X (TG-192), veio %+v", ws)
+		}
+	})
+}
+
+func TestR2_RenomearRotuloHerdrPreservaIdentidadeB1(t *testing.T) {
+	dir := t.TempDir()
+	agentNameFile := filepath.Join(dir, "agent_name")
+	paneTitleFile := filepath.Join(dir, "pane_title")
+	_ = os.WriteFile(agentNameFile, []byte("X"), 0o644)
+	_ = os.WriteFile(paneTitleFile, []byte("X"), 0o644)
+	herdrBin := filepath.Join(dir, "herdr")
+	// Simula o comportamento real do herdr 0.9.5:
+	// - `pane rename` altera apenas o rótulo visual do pane (paneTitleFile)
+	// - `agent rename` altera o nome devolvido por `agent get` (agentNameFile)
+	script := `#!/bin/sh
+AGENT_NAME="` + agentNameFile + `"
+PANE_TITLE="` + paneTitleFile + `"
+if [ "$1" = "agent" ] && [ "$2" = "get" ]; then
+  nome="$(cat "$AGENT_NAME")"
+  echo '{"result":{"agent":{"pane_id":"wA:p9","name":"'"$nome"'","agent":"claude","agent_status":"idle"}}}'
+  exit 0
+fi
+if [ "$1" = "pane" ] && [ "$2" = "rename" ]; then
+  echo "$4" > "$PANE_TITLE"
+  echo '{"result":{"ok":true}}'
+  exit 0
+fi
+if [ "$1" = "agent" ] && [ "$2" = "rename" ]; then
+  echo "$4" > "$AGENT_NAME"
+  echo '{"result":{"ok":true}}'
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(herdrBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st := novoStoreFake()
+	_, _ = st.RegistrarWorker(context.Background(), central.WorkerRegistro{
+		Nome:     "X",
+		Backend:  BackendHerdr,
+		IDNativo: "wA:p9",
+	})
+
+	svc := &Servico{
+		Env:   envMap(map[string]string{"ORQ_HERDR_BIN": herdrBin}),
+		Store: st,
+		Backends: map[string]Backend{
+			BackendHerdr: &BackendHerdrAdapter{
+				Ferramentas: enriquecer.Ferramentas{Env: envMap(map[string]string{"ORQ_HERDR_BIN": herdrBin})},
+			},
+		},
+	}
+
+	// Renomear rótulo via Central: atualiza apenas o rótulo visual do pane.
+	resRen := svc.Renomear(context.Background(), "", 0, "X", OpcoesRenomear{Rotulo: "Revisao"})
+	if resRen.ExitCode != ExitOK || !resRen.Envelope.OK || resRen.Envelope.Dados["rotulo"] != "Revisao" {
+		t.Fatalf("renomear --rotulo falhou: %+v", resRen)
+	}
+
+	// Estado subsequente via Central continua encontrando X (validação B1 preservada!).
+	resEst := svc.Estado(context.Background(), "", 0, "X", false)
+	if resEst.ExitCode != ExitOK || !resEst.Envelope.OK || resEst.Envelope.Worker == nil || resEst.Envelope.Worker.Nome != "X" {
+		t.Fatalf("estado X após renomear --rotulo falhou: %+v", resEst)
+	}
+
+	// Confirma que o rótulo do pane mudou para "Revisao" e o nome do agente permaneceu "X".
+	tituloBytes, _ := os.ReadFile(paneTitleFile)
+	nomeBytes, _ := os.ReadFile(agentNameFile)
+	if strings.TrimSpace(string(tituloBytes)) != "Revisao" {
+		t.Fatalf("esperava título do pane=Revisao, veio %q", string(tituloBytes))
+	}
+	if strings.TrimSpace(string(nomeBytes)) != "X" {
+		t.Fatalf("esperava nome do agente preservado em X, veio %q", string(nomeBytes))
 	}
 }

@@ -39,15 +39,55 @@ func (b *BackendHCAdapter) agora() time.Time {
 	return time.Now().UTC()
 }
 
+// CanalPadraoHC identifica explicitamente a sessão padrão do hc (sem HC_SESSION),
+// distinguindo-a de um canal vazio/desconhecido gravado por falha (B1).
+const CanalPadraoHC = "(padrao)"
+
+func normalizarCanalHC(sessao string) string {
+	s := strings.TrimSpace(sessao)
+	if s == "" {
+		return CanalPadraoHC
+	}
+	return s
+}
+
+func sessaoHCParaConexao(canal string) string {
+	c := strings.TrimSpace(canal)
+	if c == CanalPadraoHC {
+		return ""
+	}
+	return c
+}
+
 func (b *BackendHCAdapter) abrirConn(ctx context.Context) (*orqrt.ConexaoRPC, error) {
 	sess := ""
 	if b.Core != nil {
 		sess = b.Core.Sessao
 	}
-	return b.abrirConnParaCanal(ctx, sess)
+	return b.abrirConnParaSessao(ctx, sess)
 }
 
-func (b *BackendHCAdapter) abrirConnParaCanal(ctx context.Context, canal string) (*orqrt.ConexaoRPC, error) {
+func (b *BackendHCAdapter) abrirConnParaVinculo(ctx context.Context, v VinculoAlvo) (*orqrt.ConexaoRPC, error) {
+	if v.DaCentral {
+		// B1: registro da Central para HC exige comprovação completa de core_id, canal, id_nativo e nome.
+		if strings.TrimSpace(v.CoreID) == "" || strings.TrimSpace(v.CanalRuntime) == "" || strings.TrimSpace(v.IDNativo) == "" || strings.TrimSpace(v.NomeEsperado) == "" {
+			return nil, &ErroBackend{
+				Base:     ErrSumiu,
+				Codigo:   "sumiu",
+				Mensagem: fmt.Sprintf("registro na Central incompleto para worker %q (core_id/canal ausentes); operação recusada", firstNonEmpty(v.NomeEsperado, v.IDNativo)),
+				Dica:     "reabra o worker ou informe --backend diretamente no ambiente correto",
+				ExitCode: ExitSumiu,
+			}
+		}
+		return b.abrirConnParaSessao(ctx, sessaoHCParaConexao(v.CanalRuntime))
+	}
+	if strings.TrimSpace(v.CanalRuntime) != "" {
+		return b.abrirConnParaSessao(ctx, sessaoHCParaConexao(v.CanalRuntime))
+	}
+	return b.abrirConn(ctx)
+}
+
+func (b *BackendHCAdapter) abrirConnParaSessao(ctx context.Context, sessao string) (*orqrt.ConexaoRPC, error) {
 	if b.Core == nil {
 		return nil, &ErroBackend{
 			Codigo:   "erro_backend",
@@ -55,12 +95,9 @@ func (b *BackendHCAdapter) abrirConnParaCanal(ctx context.Context, canal string)
 			ExitCode: ExitErroBackend,
 		}
 	}
-	canal = strings.TrimSpace(canal)
-	if canal == "" {
-		canal = strings.TrimSpace(b.Core.Sessao)
-	}
+	sessao = strings.TrimSpace(sessao)
 	if b.ConectarSessao != nil {
-		return b.ConectarSessao(ctx, canal)
+		return b.ConectarSessao(ctx, sessao)
 	}
 	if b.Core.Conectar != nil {
 		return b.Core.Conectar(ctx)
@@ -75,7 +112,7 @@ func (b *BackendHCAdapter) abrirConnParaCanal(ctx context.Context, canal string)
 			ExitCode: ExitErroBackend,
 		}
 	}
-	conn, err := orqrt.AbrirConexaoHC(ctx, bin, canal, b.Core.EnvExtra)
+	conn, err := orqrt.AbrirConexaoHC(ctx, bin, sessao, b.Core.EnvExtra)
 	if err != nil {
 		return nil, &ErroBackend{
 			Codigo:   "erro_backend",
@@ -169,18 +206,60 @@ func (b *BackendHCAdapter) Abrir(ctx context.Context, op OpcoesAbrir) (Resultado
 		}
 	}
 
-	ti, err := b.Core.ExecutarHeadless(callCtx, orqrt.OpcoesRun{
-		Name:          op.Nome,
-		Argv:          argv,
-		Cwd:           op.Cwd,
-		Env:           op.Env,
-		Labels:        labels,
-		OutliveParent: true,
-		NoNotify:      true,
-		Keep:          false,
-		Rm:            false,
-	})
+	// B1: abre UMA única conexão para obter hello (CoreID) e executar terminal.run juntos,
+	// garantindo identidade completa sem depender de uma segunda conexão após a criação.
+	conn, err := b.abrirConn(callCtx)
 	if err != nil {
+		return ResultadoAbrir{}, err
+	}
+	defer conn.Fechar()
+
+	var hello struct {
+		Core struct {
+			ID string `json:"id"`
+		} `json:"core"`
+	}
+	if err := conn.Chamar(callCtx, "hello", map[string]any{}, &hello); err != nil {
+		return ResultadoAbrir{}, &ErroBackend{
+			Codigo:   "erro_backend",
+			Mensagem: fmt.Sprintf("falha ao identificar herdr-core antes de abrir worker %q", op.Nome),
+			Nativo:   err.Error(),
+			ExitCode: ExitErroBackend,
+		}
+	}
+	coreID := strings.TrimSpace(hello.Core.ID)
+
+	params := map[string]any{
+		"argv":           argv,
+		"outlive_parent": true,
+		"no_notify":      true,
+		"keep":           false,
+		"rm":             false,
+		"name":           op.Nome,
+		"labels":         labels,
+	}
+	if strings.TrimSpace(op.Cwd) != "" {
+		params["cwd"] = strings.TrimSpace(op.Cwd)
+	}
+	if len(op.Env) > 0 {
+		params["env"] = op.Env
+	}
+
+	var rawRun struct {
+		Address   string            `json:"address"`
+		Name      string            `json:"name,omitempty"`
+		PID       int64             `json:"pid,omitempty"`
+		CreatedMs int64             `json:"created_ms,omitempty"`
+		State     string            `json:"state"`
+		Reason    string            `json:"reason,omitempty"`
+		Identity  string            `json:"identity,omitempty"`
+		Labels    map[string]string `json:"labels,omitempty"`
+		Status    *struct {
+			State string `json:"state"`
+		} `json:"status,omitempty"`
+		Reported bool `json:"reported"`
+	}
+	if err := conn.Chamar(callCtx, "terminal.run", params, &rawRun); err != nil {
 		if orqrt.EhErroNomeTerminalHC(err) {
 			return ResultadoAbrir{}, &ErroBackend{
 				Codigo:   "uso",
@@ -197,10 +276,21 @@ func (b *BackendHCAdapter) Abrir(ctx context.Context, op OpcoesAbrir) (Resultado
 			ExitCode: ExitErroBackend,
 		}
 	}
-
-	var coreID string
-	if info, errInfo := b.Core.CoreInfo(callCtx); errInfo == nil {
-		coreID = info.CoreID
+	stRun := ""
+	if rawRun.Status != nil {
+		stRun = rawRun.Status.State
+	}
+	ti := orqrt.TerminalInfo{
+		Address:   rawRun.Address,
+		Name:      rawRun.Name,
+		PID:       rawRun.PID,
+		CreatedMs: rawRun.CreatedMs,
+		State:     rawRun.State,
+		Reason:    rawRun.Reason,
+		Identity:  rawRun.Identity,
+		Labels:    rawRun.Labels,
+		Status:    stRun,
+		Reported:  rawRun.Reported,
 	}
 
 	var avisos []string
@@ -242,7 +332,7 @@ func (b *BackendHCAdapter) Abrir(ctx context.Context, op OpcoesAbrir) (Resultado
 	return ResultadoAbrir{
 		Worker:         w,
 		CoreID:         coreID,
-		CanalRuntime:   b.Core.Sessao,
+		CanalRuntime:   normalizarCanalHC(b.Core.Sessao),
 		LayoutAplicado: layoutAplicado,
 		Tab:            strings.TrimSpace(op.Tab),
 		Avisos:         avisos,
@@ -261,7 +351,7 @@ func (b *BackendHCAdapter) Enviar(ctx context.Context, op OpcoesEnviar) (Resulta
 		}
 	}
 
-	conn, err := b.abrirConnParaCanal(ctx, op.Vinculo.CanalRuntime)
+	conn, err := b.abrirConnParaVinculo(ctx, op.Vinculo)
 	if err != nil {
 		return ResultadoEnviar{}, err
 	}
@@ -390,7 +480,7 @@ func (b *BackendHCAdapter) Enviar(ctx context.Context, op OpcoesEnviar) (Resulta
 }
 
 func (b *BackendHCAdapter) Tecla(ctx context.Context, op OpcoesTecla) (WorkerInfo, []string, error) {
-	conn, err := b.abrirConnParaCanal(ctx, op.Vinculo.CanalRuntime)
+	conn, err := b.abrirConnParaVinculo(ctx, op.Vinculo)
 	if err != nil {
 		return WorkerInfo{}, nil, err
 	}
@@ -447,7 +537,7 @@ func (b *BackendHCAdapter) Estado(ctx context.Context, op OpcoesEstado) (Resulta
 }
 
 func (b *BackendHCAdapter) Ler(ctx context.Context, op OpcoesLer) (ResultadoLer, error) {
-	conn, err := b.abrirConnParaCanal(ctx, op.Vinculo.CanalRuntime)
+	conn, err := b.abrirConnParaVinculo(ctx, op.Vinculo)
 	if err != nil {
 		return ResultadoLer{}, err
 	}
@@ -501,7 +591,7 @@ func (b *BackendHCAdapter) Ler(ctx context.Context, op OpcoesLer) (ResultadoLer,
 }
 
 func (b *BackendHCAdapter) Renomear(ctx context.Context, op OpcoesRenomear) (ResultadoRenomear, error) {
-	conn, err := b.abrirConnParaCanal(ctx, op.Vinculo.CanalRuntime)
+	conn, err := b.abrirConnParaVinculo(ctx, op.Vinculo)
 	if err != nil {
 		return ResultadoRenomear{}, err
 	}
@@ -545,7 +635,7 @@ func (b *BackendHCAdapter) Renomear(ctx context.Context, op OpcoesRenomear) (Res
 }
 
 func (b *BackendHCAdapter) Fechar(ctx context.Context, op OpcoesFechar) (ResultadoFechar, error) {
-	conn, err := b.abrirConnParaCanal(ctx, op.Vinculo.CanalRuntime)
+	conn, err := b.abrirConnParaVinculo(ctx, op.Vinculo)
 	if err != nil {
 		return ResultadoFechar{}, err
 	}
@@ -615,21 +705,78 @@ func (b *BackendHCAdapter) Fechar(ctx context.Context, op OpcoesFechar) (Resulta
 	}, nil
 }
 
-func (b *BackendHCAdapter) Listar(ctx context.Context) ([]WorkerInfo, []string, error) {
-	terms, err := b.Core.ListarTerminais(ctx, false)
+func (b *BackendHCAdapter) Listar(ctx context.Context) (ResultadoListar, error) {
+	conn, err := b.abrirConn(ctx)
 	if err != nil {
-		return nil, nil, &ErroBackend{
+		return ResultadoListar{}, err
+	}
+	defer conn.Fechar()
+
+	var hello struct {
+		Core struct {
+			ID string `json:"id"`
+		} `json:"core"`
+	}
+	if err := conn.Chamar(ctx, "hello", map[string]any{}, &hello); err != nil {
+		return ResultadoListar{}, &ErroBackend{
+			Codigo:   "erro_backend",
+			Mensagem: "falha ao identificar herdr-core na listagem",
+			Nativo:   err.Error(),
+			ExitCode: ExitErroBackend,
+		}
+	}
+	var res struct {
+		Terminals []struct {
+			Address   string            `json:"address"`
+			Name      string            `json:"name,omitempty"`
+			PID       int64             `json:"pid,omitempty"`
+			CreatedMs int64             `json:"created_ms,omitempty"`
+			State     string            `json:"state"`
+			Reason    string            `json:"reason,omitempty"`
+			Identity  string            `json:"identity,omitempty"`
+			Labels    map[string]string `json:"labels,omitempty"`
+			Status    *struct {
+				State string `json:"state"`
+			} `json:"status,omitempty"`
+			Reported bool `json:"reported"`
+		} `json:"terminals"`
+	}
+	if err := conn.Chamar(ctx, "terminal.list", map[string]any{"all": false}, &res); err != nil {
+		return ResultadoListar{}, &ErroBackend{
 			Codigo:   "erro_backend",
 			Mensagem: "falha ao listar terminais no hc",
 			Nativo:   err.Error(),
 			ExitCode: ExitErroBackend,
 		}
 	}
-	out := make([]WorkerInfo, 0, len(terms))
-	for _, t := range terms {
-		out = append(out, terminalParaWorker(t, t.Name))
+	out := make([]WorkerInfo, 0, len(res.Terminals))
+	for _, raw := range res.Terminals {
+		if strings.Contains(raw.Address, "/") {
+			continue
+		}
+		st := ""
+		if raw.Status != nil {
+			st = raw.Status.State
+		}
+		ti := orqrt.TerminalInfo{
+			Address:   raw.Address,
+			Name:      raw.Name,
+			PID:       raw.PID,
+			CreatedMs: raw.CreatedMs,
+			State:     raw.State,
+			Reason:    raw.Reason,
+			Identity:  raw.Identity,
+			Labels:    raw.Labels,
+			Status:    st,
+			Reported:  raw.Reported,
+		}
+		out = append(out, terminalParaWorker(ti, ti.Name))
 	}
-	return out, nil, nil
+	return ResultadoListar{
+		Workers:      out,
+		CoreID:       strings.TrimSpace(hello.Core.ID),
+		CanalRuntime: normalizarCanalHC(b.Core.Sessao),
+	}, nil
 }
 
 func (b *BackendHCAdapter) Capacidades(ctx context.Context) (Capacidades, []string, error) {
@@ -657,7 +804,7 @@ func (b *BackendHCAdapter) Capacidades(ctx context.Context) (Capacidades, []stri
 }
 
 func (b *BackendHCAdapter) obterTerminalValidado(ctx context.Context, alvo string, vinculo VinculoAlvo) (orqrt.TerminalInfo, error) {
-	conn, err := b.abrirConnParaCanal(ctx, vinculo.CanalRuntime)
+	conn, err := b.abrirConnParaVinculo(ctx, vinculo)
 	if err != nil {
 		return orqrt.TerminalInfo{}, err
 	}

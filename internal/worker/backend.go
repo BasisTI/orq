@@ -67,6 +67,7 @@ type VinculoAlvo struct {
 	IDNativo     string
 	CoreID       string
 	CanalRuntime string
+	DaCentral    bool // true quando resolvido ou redirecionado a partir da Central
 }
 
 // OpcoesEnviar são os parâmetros de `orq worker enviar`.
@@ -164,6 +165,15 @@ type ResultadoFechar struct {
 	Avisos      []string
 }
 
+// ResultadoListar é o retorno do backend para `orq worker listar`, carregando
+// a identidade da sessão/core consultada para cruzamento seguro com a Central (S3).
+type ResultadoListar struct {
+	Workers      []WorkerInfo
+	CoreID       string
+	CanalRuntime string
+	Avisos       []string
+}
+
 // Backend é o contrato interno implementado por `hc` e `herdr`.
 type Backend interface {
 	Nome() string
@@ -174,6 +184,6 @@ type Backend interface {
 	Ler(ctx context.Context, op OpcoesLer) (ResultadoLer, error)
 	Renomear(ctx context.Context, op OpcoesRenomear) (ResultadoRenomear, error)
 	Fechar(ctx context.Context, op OpcoesFechar) (ResultadoFechar, error)
-	Listar(ctx context.Context) ([]WorkerInfo, []string, error)
+	Listar(ctx context.Context) (ResultadoListar, error)
 	Capacidades(ctx context.Context) (Capacidades, []string, error)
 }
