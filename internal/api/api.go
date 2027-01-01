@@ -29,7 +29,8 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // A v27 inclui suporte ao Herdr Desktop (herdr-core/hc), domínio canônico de sessão, vínculo imutável de instância e entrega segura (#159) e confirmação atômica de despacho com CapacidadesDespacho (#180).
 // A v28 inclui modelo e esforço em PedidoRenovacao para persistir a identidade da US em orq reserva renovar --status (#160).
 // A v29 inclui registro, consulta e observabilidade dos workers gerenciados por `orq worker *` (#192).
-const Versao = 29
+// A v30 inclui pausa explícita de onda e detecção/aviso autoritativo de onda parada (#194).
+const Versao = 30
 
 // Rotas e cabeçalho da API.
 const (
@@ -242,6 +243,14 @@ type Central interface {
 	ConsultarWorkerAtivo(ctx context.Context, f central.FiltroWorkerAtivo) (*central.WorkerSessao, error)
 	ListarWorkersAtivos(ctx context.Context, f central.FiltroWorkers) ([]central.WorkerSessao, error)
 
+	// Pausa explícita e monitoramento de inatividade de onda (US #194).
+	PausarOnda(ctx context.Context, coord string, id int64, motivo string) (central.Onda, error)
+	RetomarOnda(ctx context.Context, coord string, id int64) (central.Onda, error)
+	AvaliarInatividade(ctx context.Context, ondaID int64) error
+	AvisosInatividadePendentes(ctx context.Context) ([]central.AvisoInatividade, error)
+	ConfirmarAvisoInatividade(ctx context.Context, ondaID int64, chave string) error
+	RegistrarFalhaAvisoInatividade(ctx context.Context, ondaID int64, chave, motivo string) error
+
 	// Estado geral.
 	Snapshot(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
 	SnapshotProprio(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
@@ -302,6 +311,8 @@ var metodos = map[string]bool{
 	"ConsultarAcompanhamento": false, "ConfirmarCursorAcompanhamento": true,
 	"RegistrarMetricaAcompanhamento": true, "ConsultarMetricasAcompanhamento": false,
 	"RegistrarWorker": true, "AtualizarWorker": true, "ConsultarWorkerAtivo": false, "ListarWorkersAtivos": false,
+	"PausarOnda": true, "RetomarOnda": true, "AvaliarInatividade": true, "AvisosInatividadePendentes": false,
+	"ConfirmarAvisoInatividade": true, "RegistrarFalhaAvisoInatividade": true,
 	"Snapshot": false, "SnapshotProprio": false, "ConferirOperacao": false, "Diario": false, "RegistrarExternos": true, "RegistrarExternosOnda": true, "ConferirEscrita": false,
 }
 

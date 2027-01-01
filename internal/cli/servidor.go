@@ -52,6 +52,8 @@ No client, registre o redirect <ORQ_URL_PUBLICA>/auth/callback e o post logout r
 
 ORQ_HEARTBEAT (15s) é de quanto em quanto tempo cada daemon dá sinal de vida e ORQ_OFFLINE_APOS
 (1m, maior que o primeiro), a idade do último sinal a partir da qual a máquina está offline.
+ORQ_INATIVIDADE_PATAMARES (padrão 1h,2h; off desliga) define os patamares progressivos para avisar
+quando uma onda aberta ficar parada sem atualizações.
 
 --escuta (também ORQ_SERVIDOR_ESCUTA) aceita <endereço>:<porta> ou unix:<caminho> (unix: usa
 $XDG_RUNTIME_DIR/orq/web.sock). O TLS é de um proxy na frente: fora do loopback, só sobe com
@@ -74,6 +76,10 @@ quando configurado com tokens de leitura:
 			ctx, parar := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer parar()
 			heartbeat, offline, err := central.TemposDoAmbiente(a.Env)
+			if err != nil {
+				return err
+			}
+			patamaresInat, inatDesligada, err := central.PatamaresInatividadeDoAmbiente(a.Env)
 			if err != nil {
 				return err
 			}
@@ -101,6 +107,7 @@ quando configurado com tokens de leitura:
 			}
 			defer func() { _ = st.Close() }()
 			st.Heartbeat, st.OfflineApos = heartbeat, offline
+			st.InatividadePatamares, st.InatividadeDesligada = patamaresInat, inatDesligada
 			if err := st.ConferirEscrita(ctx); err != nil {
 				return err
 			}
@@ -127,6 +134,24 @@ quando configurado com tokens de leitura:
 					enr.Rodar(enrCtx)
 				}()
 				logw("servidor: enriquecimento ativo para %s (intervalo %s)", enrCfg.DescricaoFontes(), enrCfg.Intervalo)
+			}
+			if !inatDesligada {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					t := time.NewTicker(30 * time.Second)
+					defer t.Stop()
+					for {
+						if err := st.AvaliarInatividade(enrCtx, 0); err != nil && enrCtx.Err() == nil {
+							logw("servidor: inatividade: %v", err)
+						}
+						select {
+						case <-enrCtx.Done():
+							return
+						case <-t.C:
+						}
+					}
+				}()
 			}
 			logw("servidor: escutando em %s", esc.Descricao)
 			return u.Servir(ctx, esc.Listener)

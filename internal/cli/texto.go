@@ -8,6 +8,7 @@ import (
 	"github.com/BasisTI/orq/internal/api"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/hora"
@@ -47,6 +48,36 @@ func textoOndaResumo(w io.Writer, o central.Onda) error {
 	estado := ""
 	if o.EncerradaEm != nil {
 		estado = "  encerrada " + hora.DataHoraRFC(*o.EncerradaEm)
+	} else if o.PausadaEm != nil {
+		estado = "  pausada"
+		if o.PausaMotivo != nil && *o.PausaMotivo != "" {
+			estado += " (" + q(*o.PausaMotivo) + ")"
+		}
+	} else if o.Inatividade != nil && o.Inatividade.Estado == central.InatividadeParada {
+		parada := "parada"
+		if o.Inatividade.ParadaDesde != nil {
+			parada += " " + central.Idade(*o.Inatividade.ParadaDesde, time.Now().UTC())
+		}
+		var extras []string
+		if o.Inatividade.PatamarAtual != nil && *o.Inatividade.PatamarAtual != "" {
+			extras = append(extras, "patamar "+*o.Inatividade.PatamarAtual)
+		}
+		switch o.Inatividade.AvisoCoordEstado {
+		case central.AvisoCoordEnviado:
+			if o.Inatividade.AvisoCoordEm != nil {
+				extras = append(extras, "coordenador avisado "+hora.DataHoraRFC(*o.Inatividade.AvisoCoordEm))
+			} else {
+				extras = append(extras, "coordenador avisado")
+			}
+		case central.AvisoCoordPendente:
+			extras = append(extras, "aviso ao coordenador pendente")
+		case central.AvisoCoordFalhou:
+			extras = append(extras, "aviso ao coordenador falhou")
+		}
+		if len(extras) > 0 {
+			parada += " (" + strings.Join(extras, "; ") + ")"
+		}
+		estado = "  " + parada
 	}
 	nome := ""
 	if o.Nome != "" {

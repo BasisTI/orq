@@ -44,7 +44,7 @@ type ondaVigiada struct {
 	id, maquina                        int64
 	dono, coord, historia, pane, falha string
 	agora                              time.Time
-	encerrada                          bool
+	encerrada, pausada                 bool
 }
 
 type alvoVigiado struct {
@@ -171,10 +171,14 @@ func (s *Store) ondaVigilancia(ctx context.Context, tx *tx, id int64) (ondaVigia
 	o.dono = dono
 	var pulso string
 	var versao int
-	err = tx.QueryRowContext(ctx, `SELECT o.coordenador,coalesce(o.maquina_id,0),o.encerrada_em IS NOT NULL,
+	pausaCol := "o.pausada_em IS NOT NULL"
+	if s.ultima < 39 {
+		pausaCol = "FALSE"
+	}
+	err = tx.QueryRowContext(ctx, `SELECT o.coordenador,coalesce(o.maquina_id,0),o.encerrada_em IS NOT NULL,`+pausaCol+`,
  coalesce(m.ultimo_heartbeat,''),coalesce(m.api_pulso_versao,d.versao_cliente,0)
  FROM onda o LEFT JOIN maquina m ON o.maquina_id=m.id
- LEFT JOIN maquina_api_diagnostico d ON d.maquina_id=m.id AND d.componente='daemon' WHERE o.id=?`, id).Scan(&o.coord, &o.maquina, &o.encerrada, &pulso, &versao)
+ LEFT JOIN maquina_api_diagnostico d ON d.maquina_id=m.id AND d.componente='daemon' WHERE o.id=?`, id).Scan(&o.coord, &o.maquina, &o.encerrada, &o.pausada, &pulso, &versao)
 	if err != nil {
 		return o, err
 	}
@@ -240,7 +244,7 @@ func (s *Store) projetarVigilancia(ctx context.Context, tx *tx, o ondaVigiada, f
 			if a.fim {
 				a.Ocorrencia = 0
 				a.Desde = ""
-			} else if !recenteVigilancia(o.agora, a.Ultima, lacunaVigilancia) && o.falha == "" {
+			} else if !o.pausada && !recenteVigilancia(o.agora, a.Ultima, lacunaVigilancia) && o.falha == "" {
 				a.diagnostico("indisponivel", "sem_amostra_recente", "Conferir o daemon da máquina")
 			}
 			if a.Ocorrencia != 0 {
@@ -360,10 +364,15 @@ func (s *Store) recolherVigilancia(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		pausaCase, pausaWhere := "", ""
+		if s.ultima >= 39 {
+			pausaCase = " WHEN o.pausada_em IS NOT NULL THEN 'onda_pausada'"
+			pausaWhere = " OR o.pausada_em IS NOT NULL"
+		}
 		rows, err := tx.QueryContext(ctx, `SELECT v.id,v.onda_id,v.projeto,v.ref,v.ciclo,o.coordenador,
- CASE WHEN o.encerrada_em IS NOT NULL THEN 'onda_encerrada' WHEN u.ciclo IS DISTINCT FROM v.ciclo THEN 'fim_alvo_ciclo' ELSE 'us_concluida' END
+ CASE WHEN o.encerrada_em IS NOT NULL THEN 'onda_encerrada'`+pausaCase+` WHEN u.ciclo IS DISTINCT FROM v.ciclo THEN 'fim_alvo_ciclo' ELSE 'us_concluida' END
  FROM vigilancia_ocorrencia v JOIN onda o ON o.id=v.onda_id LEFT JOIN us u ON u.projeto=v.projeto AND u.ref=v.ref AND u.onda_id=v.onda_id
- WHERE v.resolvida_em IS NULL AND (o.encerrada_em IS NOT NULL OR u.ciclo IS DISTINCT FROM v.ciclo OR u.status='done')
+ WHERE v.resolvida_em IS NULL AND (o.encerrada_em IS NOT NULL`+pausaWhere+` OR u.ciclo IS DISTINCT FROM v.ciclo OR u.status='done')
  AND coalesce(o.maquina_id,0)=?`+filtro+` ORDER BY v.id LIMIT 64`, append([]any{m}, args...)...)
 		if err != nil {
 			return err

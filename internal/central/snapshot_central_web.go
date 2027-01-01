@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/BasisTI/orq/internal/refs"
 )
@@ -79,7 +80,7 @@ func (s *Store) SnapshotProjetoWeb(ctx context.Context, slug string) (SnapshotPr
 			for _, m := range maquinasVis {
 				maqPorID[m.ID] = m
 			}
-			ondas, panesOnda, ondaMaqID, err := s.carregarOndasAbertasLote(ctx, tx, maqPorID, slug)
+			ondas, panesOnda, ondaMaqID, ctxInat, err := s.carregarOndasAbertasLote(ctx, tx, maqPorID, slug)
 			if err != nil {
 				return err
 			}
@@ -106,6 +107,7 @@ func (s *Store) SnapshotProjetoWeb(ctx context.Context, slug string) (SnapshotPr
 				if err := carregarConteudoOndasLote(ctx, tx, ondas, ondaIDs, ondaMaqID, herdr, pendsDoProjeto); err != nil {
 					return err
 				}
+				s.projetarInatividadeComContexto(ondas, ctxInat, s.Now().UTC())
 				ondasPorCoord = make(map[string][]Onda, len(ondas))
 				for _, o := range ondas {
 					ondasPorCoord[o.Coordenador] = append(ondasPorCoord[o.Coordenador], o)
@@ -166,7 +168,7 @@ func (s *Store) SnapshotCentralWeb(ctx context.Context) (SnapshotWeb, error) {
 			maqPorID[m.ID] = m
 		}
 
-		ondas, panesOnda, ondaMaqID, err := s.carregarOndasAbertasLote(ctx, tx, maqPorID, "")
+		ondas, panesOnda, ondaMaqID, ctxInat, err := s.carregarOndasAbertasLote(ctx, tx, maqPorID, "")
 		if err != nil {
 			return err
 		}
@@ -201,6 +203,7 @@ func (s *Store) SnapshotCentralWeb(ctx context.Context) (SnapshotWeb, error) {
 			if err := carregarConteudoOndasLote(ctx, tx, ondas, ondaIDs, ondaMaqID, herdr, pendsAbertas); err != nil {
 				return err
 			}
+			s.projetarInatividadeComContexto(ondas, ctxInat, s.Now().UTC())
 		}
 
 		ondasPorCoord := make(map[string][]Onda, len(ondas))
@@ -247,16 +250,31 @@ func placeholdersInString(vals []string) (string, []any) {
 	return strings.Join(ph, ","), args
 }
 
-func (s *Store) carregarOndasAbertasLote(ctx context.Context, q querier, maqPorID map[int64]Maquina, projeto string) ([]Onda, map[int64]*string, map[int64]int64, error) {
+func (s *Store) carregarOndasAbertasLote(ctx context.Context, q querier, maqPorID map[int64]Maquina, projeto string) ([]Onda, map[int64]*string, map[int64]int64, map[int64]contextoInatividadeOnda, error) {
 	filtro, extra := condicaoDono(ctx, "o.dono_id")
 	daqui, a, err := condicaoMaquina(ctx, q, "o.maquina_id")
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	filtro, extra = filtro+daqui, append(extra, a...)
 	if projeto != "" {
 		filtro += ` AND EXISTS (SELECT 1 FROM us u WHERE u.onda_id = o.id AND u.projeto = ?)`
 		extra = append(extra, projeto)
+	}
+	agora := s.Now().UTC()
+	agoraStr := agora.Format(time.RFC3339)
+	limiteObs := agora.Add(-lacunaVigilancia).Format(time.RFC3339)
+	colsPausa := `o.pausada_em, o.pausa_motivo, COALESCE(up.nome, o.pausada_por), COALESCE(o.ultima_atividade_em, o.criada_em), ` + sqlCamposInatividadeLote
+	joinPausa := ` LEFT JOIN usuario up ON up.id = o.pausada_por LEFT JOIN onda_inatividade oi ON oi.onda_id = o.id`
+	var qArgs []any
+	if s.ultima < 39 {
+		colsPausa = `NULL::TEXT, NULL::TEXT, NULL::TEXT, o.criada_em, NULL::TEXT, NULL::TEXT, NULL::INT, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, FALSE, ''`
+		joinPausa = ``
+		qArgs = extra
+	} else {
+		qArgs = make([]any, 0, len(extra)+5)
+		qArgs = append(qArgs, limiteObs, agoraStr, limiteObs, agoraStr, agora)
+		qArgs = append(qArgs, extra...)
 	}
 	rows, err := q.QueryContext(ctx, `SELECT o.id, o.coordenador, o.titulo, o.nome, o.autorizacao_ate, o.ordem,
 		COALESCE(o.modelo, c.modelo), CASE WHEN o.modelo IS NOT NULL THEN o.esforco ELSE c.esforco END,
@@ -269,33 +287,75 @@ func (s *Store) carregarOndasAbertasLote(ctx context.Context, q querier, maqPorI
 			END
 			WHEN c.maquina_id IS NULL THEN c.pane_id
 		END,
-		o.runtime, o.canal_runtime, o.core_id, o.vinculo_instancia_id,
+		o.runtime, o.canal_runtime, o.core_id, o.vinculo_instancia_id, `+colsPausa+`,
 		vi.id, vi.coordenador, vi.dono_id, vi.maquina_id, vi.runtime, vi.canal_runtime, vi.core_id, vi.pane_id, vi.workspace_id, vi.instancia_receptor_id, vi.instancia_fingerprint, vi.criado_em
 		FROM onda o
 		LEFT JOIN coordenador c ON c.nome = o.coordenador
 		LEFT JOIN coordenador_maquina cm ON cm.coordenador = c.nome AND cm.maquina_id = o.maquina_id
-		LEFT JOIN usuario u ON u.id = o.dono_id
+		LEFT JOIN usuario u ON u.id = o.dono_id`+joinPausa+`
 		LEFT JOIN coordenador_vinculo_instancia vi ON vi.id = o.vinculo_instancia_id
-		WHERE o.encerrada_em IS NULL`+filtro+` ORDER BY o.id`, extra...)
+		WHERE o.encerrada_em IS NULL`+filtro+` ORDER BY o.id`, qArgs...)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	os := []Onda{}
 	panes := map[int64]*string{}
 	ondaMaqID := map[int64]int64{}
+	ctxInat := map[int64]contextoInatividadeOnda{}
 	var faltantes []int64
 	faltanteVisto := map[int64]bool{}
 	for rows.Next() {
 		var o Onda
 		var nome, donoID, donoNome, paneCoord *string
 		var maquina, vinculoID *int64
+		var passiva, inCiclo, inRotulo, inAlerta, inResolvida, inEstado, inAvisoEm, inAvisoErro, inChave *string
+		var inIndice *int
+		var sinalDB bool
+		var bloqueadasCSV string
 		var viID, viMaqID *int64
 		var viCoord, viDono, viRT, viCanal, viCore, viPane, viWS, viRec, viFP, viCriado *string
 		if err := rows.Scan(&o.ID, &o.Coordenador, &o.Titulo, &nome, &o.AutorizacaoAte, &o.Ordem, &o.Modelo, &o.Esforco, &o.CriadaEm, &o.EncerradaEm, &donoID, &donoNome, &maquina, &paneCoord, &o.Runtime, &o.CanalRuntime, &o.CoreID, &vinculoID,
+			&o.PausadaEm, &o.PausaMotivo, &o.PausadaPor, &o.UltimaAtividadeEm,
+			&passiva, &inCiclo, &inIndice, &inRotulo, &inAlerta, &inResolvida, &inEstado, &inAvisoEm, &inAvisoErro, &inChave, &sinalDB, &bloqueadasCSV,
 			&viID, &viCoord, &viDono, &viMaqID, &viRT, &viCanal, &viCore, &viPane, &viWS, &viRec, &viFP, &viCriado); err != nil {
 			rows.Close()
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
+		co := contextoInatividadeOnda{
+			sinalPassivoAtivo: sinalDB,
+			esperaHumanaUS:    map[string]bool{},
+			atividadePassiva:  passiva,
+		}
+		if bloqueadasCSV != "" {
+			for _, k := range strings.Split(bloqueadasCSV, ",") {
+				if k != "" {
+					co.esperaHumanaUS[k] = true
+				}
+			}
+		}
+		if inCiclo != nil && inIndice != nil {
+			r := &registroInatividade{
+				cicloAtividadeEm: *inCiclo,
+				patamarIndice:    *inIndice,
+				resolvidaEm:      inResolvida,
+				avisoCoordEm:     inAvisoEm,
+				avisoCoordErro:   inAvisoErro,
+			}
+			if inRotulo != nil {
+				r.patamarRotulo = *inRotulo
+			}
+			if inAlerta != nil {
+				r.alertaEm = *inAlerta
+			}
+			if inEstado != nil {
+				r.avisoCoordEstado = *inEstado
+			}
+			if inChave != nil {
+				r.avisoCoordChave = *inChave
+			}
+			co.registro = r
+		}
+		ctxInat[o.ID] = co
 		o.Nome = nomeEfetivo(nome, o.Titulo)
 		o.VinculoInstanciaID = vinculoID
 		if viID != nil && *viID > 0 {
@@ -349,16 +409,16 @@ func (s *Store) carregarOndasAbertasLote(ctx context.Context, q querier, maqPorI
 		os = append(os, o)
 	}
 	if err := rows.Close(); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	if err := rows.Err(); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	if len(faltantes) > 0 {
 		ph, args := placeholdersInInt64(faltantes)
 		extras, err := s.carregarMaquinas(ctx, q, `WHERE m.id IN (`+ph+`)`, args...)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		for _, m := range extras {
 			maqPorID[m.ID] = m
@@ -372,7 +432,7 @@ func (s *Store) carregarOndasAbertasLote(ctx context.Context, q querier, maqPorI
 			}
 		}
 	}
-	return os, panes, ondaMaqID, nil
+	return os, panes, ondaMaqID, ctxInat, nil
 }
 
 // carregarPendenciasAbertasCentralWeb carrega as pendências abertas visíveis em uma única consulta,

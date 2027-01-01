@@ -41,6 +41,16 @@ func DataHoraRFC(s string) string {
 	return DataHora(t)
 }
 
+// HoraRFC converte um instante RFC 3339 em HH:MM (BRT). Texto que não é RFC 3339
+// volta como veio.
+func HoraRFC(s string) string {
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return s
+	}
+	return t.In(Fuso).Format("15:04")
+}
+
 // Anterior formata, no lugar, o instante "em" do campo "anterior" do detalhe de
 // um evento pend.responder. Devolve se mudou algo.
 func Anterior(detalhe map[string]any) bool {

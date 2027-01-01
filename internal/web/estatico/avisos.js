@@ -47,7 +47,11 @@
   // textoDe monta a notificação. Só chave, título e projeto do item entram: nada que a pessoa
   // escreveu, nem o corpo da resposta do coordenador.
   function textoDe(it) {
-    var titulo = it.tipo === 'resposta' ? 'Resposta do coordenador' : 'Pendência ' + it.chave;
+    var titulo = it.tipo === 'resposta'
+      ? 'Resposta do coordenador'
+      : it.tipo === 'inatividade'
+        ? 'Onda parada · ' + it.chave
+        : 'Pendência ' + it.chave;
     var corpo = [];
     if (it.tipo === 'resposta' && it.chave) corpo.push(it.chave);
     if (it.projeto) corpo.push(it.projeto);
@@ -127,9 +131,9 @@
 
     function estado() {
       var p = N.permission;
-      if (p === 'granted') { btn.hidden = false; btn.disabled = true; rotulo.textContent = 'Avisos ativos'; btn.title = 'Você recebe avisos de pendência nova e de resposta do coordenador enquanto a Central estiver aberta.'; }
+      if (p === 'granted') { btn.hidden = false; btn.disabled = true; rotulo.textContent = 'Avisos ativos'; btn.title = 'Você recebe avisos de pendência nova, resposta do coordenador e onda parada enquanto a Central estiver aberta.'; }
       else if (p === 'denied') { btn.hidden = false; btn.disabled = true; rotulo.textContent = 'Avisos bloqueados'; btn.title = 'O navegador bloqueou os avisos desta página. Libere nas configurações do site para ativar.'; }
-      else { btn.hidden = false; btn.disabled = false; rotulo.textContent = 'Ativar avisos'; btn.title = 'Avisar no navegador de pendência nova e de resposta do coordenador.'; }
+      else { btn.hidden = false; btn.disabled = false; rotulo.textContent = 'Ativar avisos'; btn.title = 'Avisar no navegador de pendência nova, resposta do coordenador e onda parada.'; }
     }
 
     function buscar() {

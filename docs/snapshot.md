@@ -39,6 +39,7 @@
 
 - Ainda versão 1, US #19: a `MR` ganhou `situacao_em` e `situacao_erro` (aditivo, sem migration; ficam no mesmo valor em cache). Falha da consulta extra do GitHub mantém o último pipeline e a última aprovação; check `STALE` ou desconhecido deixa de ser `sucesso`.
 - Ainda versão 1, US #16: a `MR` ganhou `pipeline` e `aprovacao`. Aditivo, sem migration: saem do último valor bom do cache da MR, que ganhou os dois campos opcionais.
+- Ainda versão 1, US #194: a `Onda` ganhou `pausada_em`, `pausa_motivo`, `pausada_por`, `ultima_atividade_em` e `inatividade` (`InatividadeOnda` ou nulo em ondas encerradas). Aditivo, `versao` não sobe; a migration 0039 acrescenta colunas nulas em `onda` e cria a tabela `onda_inatividade`, declarando leitor 17 e escritor 37. O diário ganhou `onda.pausar`, `onda.retomar`, `inatividade.alerta`, `inatividade.resolvida`, `inatividade.aviso_coord` e `inatividade.aviso_coord_falhou`.
 
 ## Estado vivo (US #4)
 
@@ -147,8 +148,24 @@ Onda {
   "esforco": string|null,                  # esforço do coordenador da onda
   "criada_em": data,
   "encerrada_em": data|null,
+  "pausada_em": data|null,                 # opcional (US #194): quando a onda foi pausada via orq onda pausar
+  "pausa_motivo": string|null,             # opcional (US #194): motivo informado em --motivo
+  "pausada_por": string|null,              # opcional (US #194): quem pausou a onda
+  "ultima_atividade_em": data|null,        # opcional (US #194): última atividade real registrada na onda
+  "inatividade": InatividadeOnda|null,     # US #194: estado do monitoramento de inatividade (nulo em ondas encerradas)
   "us": [US],
   "mensagens": [Mensagem]                  # mensagens enviadas pela web ao coordenador, em ordem decrescente de envio
+}
+
+InatividadeOnda {
+  "estado": "ativa"|"parada"|"pausada"|"suprimida",
+  "motivo": "sem_atualizacoes"|"onda_pausada"|"espera_humana"|"onda_pronta"|"maquina_offline"|null,
+  "parada_desde": data|null,               # referência da última atividade quando estado == "parada"
+  "patamar_atual": string|null,            # ex.: "1h", "2h"
+  "patamar_indice": int,                   # 0 quando não parada; 1, 2… conforme patamar atingido
+  "aviso_coord_estado": "nao_aplicavel"|"pendente"|"enviado"|"falhou",
+  "aviso_coord_em": data|null,
+  "aviso_coord_erro": string|null
 }
 
 Mensagem {
