@@ -41,8 +41,8 @@ func TestMigracao36Para37PreservaDadosMainEAtivaHerdrCore(t *testing.T) {
 	defer st37.Close()
 
 	v37, err := st37.Versoes(ctx)
-	if err != nil || v37.Banco != 37 || v37.LeitorMinimo != 17 || v37.EscritorMinimo != 37 {
-		t.Fatalf("versões schema 37 inesperadas: %+v err=%v", v37, err)
+	if err != nil || v37.Banco != Schema() || v37.LeitorMinimo != 17 || v37.EscritorMinimo != 37 {
+		t.Fatalf("versões schema atual inesperadas: %+v err=%v", v37, err)
 	}
 
 	// 3. Confirma preservação dos dados gravados na 36, tabelas de variantes da 36 e default runtime=herdr.

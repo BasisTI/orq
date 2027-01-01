@@ -129,6 +129,10 @@ var titulosDoDiario = map[string]string{
 	"transicao.iniciada":          "Transição iniciada",
 	"transicao.concluida":         "Transição concluída",
 	"transicao.bloqueada":         "Transição bloqueada ou pendente",
+	"worker.abrir":                "Worker aberto",
+	"worker.enviar":               "Prompt enviado ao worker",
+	"worker.fechar":               "Worker encerrado",
+	"worker.renomear":             "Worker renomeado",
 }
 
 // vistaEvento monta o evento legível a partir do tipo e do detalhe cru do diário.

@@ -103,12 +103,37 @@ func NovaConexaoRPC(w io.WriteCloser, r io.ReadCloser, fechar func() error) *Con
 // Quando envExtra inclui uma chave já presente em os.Environ(), substitui-a; para HC_SOCKET=""
 // remove a variável herdada para impedir conexão acidental com outro socket.
 func AbrirConexaoHC(ctx context.Context, binHC, sessao string, envExtra []string) (*ConexaoRPC, error) {
+	return abrirConexaoHC(ctx, binHC, sessao, mesclarEnvHC(os.Environ(), envExtra))
+}
+
+// AbrirConexaoHCSessaoExplicita conecta exatamente à sessão pedida, sem herdar a seleção
+// de sessão do chamador: remove HC_SESSION e HC_SOCKET de os.Environ() antes de aplicar
+// envExtra. sessao vazia é a sessão padrão do hc (sem --session e sem HC_SESSION no filho);
+// sessao nomeada vai em --session. Só um HC_SOCKET não vazio em envExtra chega ao filho.
+func AbrirConexaoHCSessaoExplicita(ctx context.Context, binHC, sessao string, envExtra []string) (*ConexaoRPC, error) {
+	return abrirConexaoHC(ctx, binHC, sessao, EnvHCSessaoExplicita(os.Environ(), envExtra))
+}
+
+// EnvHCSessaoExplicita devolve o ambiente do `hc connect` de uma sessão explícita: base sem
+// HC_SESSION nem HC_SOCKET herdados, com envExtra aplicado por cima (HC_SOCKET="" é omitido).
+func EnvHCSessaoExplicita(base, envExtra []string) []string {
+	limpo := make([]string, 0, len(base))
+	for _, kv := range base {
+		if k, _, ok := strings.Cut(kv, "="); ok && (k == "HC_SESSION" || k == "HC_SOCKET") {
+			continue
+		}
+		limpo = append(limpo, kv)
+	}
+	return mesclarEnvHC(limpo, envExtra)
+}
+
+func abrirConexaoHC(ctx context.Context, binHC, sessao string, env []string) (*ConexaoRPC, error) {
 	args := []string{"connect"}
 	if strings.TrimSpace(sessao) != "" {
 		args = append(args, "--session", strings.TrimSpace(sessao))
 	}
 	cmd := exec.CommandContext(ctx, binHC, args...)
-	cmd.Env = mesclarEnvHC(os.Environ(), envExtra)
+	cmd.Env = env
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err

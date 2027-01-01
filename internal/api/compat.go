@@ -18,10 +18,10 @@ import (
 // (encerrando v10/v11/v12); na v16, sobe para v14 (encerrando v13).
 // Na v18, o piso era v16 (faixa 16..18), encerrando v15; na v19, sobe para v17 (faixa
 // contínua 17..19), encerrando v16 e cobrindo as versões publicadas 17, 18 e 19.
-// A v28 mantém o piso da v20 e aceita a faixa contínua 18..28.
+// A v29 mantém o piso da v20 e aceita a faixa contínua 18..29.
 const VersaoMinima = 18
 
-var versoesPublicadasJanela = []int{18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28}
+var versoesPublicadasJanela = []int{18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29}
 
 // Cabeçalhos informativos de compatibilidade e aviso antecipado enviados nas respostas HTTP,
 // além do cabeçalho opcional X-Orq-Componente enviado por clientes v14+ ("daemon" ou "cli").
@@ -182,6 +182,10 @@ var versaoMinimaMetodo = map[string]int{
 	"CapacidadesDespacho":                   central.VersaoAPIConfirmacaoAtomica,
 	"AvisosIncertosParaReconciliar":         central.VersaoAPIDesktop,
 	"AvisosCIIncertosParaReconciliar":       central.VersaoAPIDesktop,
+	"RegistrarWorker":                       central.VersaoAPIWorker,
+	"AtualizarWorker":                       central.VersaoAPIWorker,
+	"ConsultarWorkerAtivo":                  central.VersaoAPIWorker,
+	"ListarWorkersAtivos":                   central.VersaoAPIWorker,
 }
 
 // versaoMinimaRota delimita rotas HTTP dedicadas (fora de /rpc/) que exigem versão mínima

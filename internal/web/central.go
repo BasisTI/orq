@@ -413,6 +413,10 @@ var camposDoDiario = map[string][]string{
 	"transicao.iniciada":          {"id", "ciclo", "rodada", "origem", "veredito", "sha"},
 	"transicao.concluida":         {"id", "estado", "motivo"},
 	"transicao.bloqueada":         {"id", "estado", "motivo"},
+	"worker.abrir":                {"nome", "backend", "harness", "modelo", "esforco", "papel", "alias", "familia", "us", "rodada", "rotulo"},
+	"worker.enviar":               {"nome", "backend", "sinal", "duracao_ms"},
+	"worker.fechar":               {"nome", "backend", "estado", "duracao_ms"},
+	"worker.renomear":             {"nome", "backend", "rotulo"},
 }
 
 const detalheOmitido = "detalhe omitido"

@@ -36,14 +36,15 @@ const (
 
 // VariavelBin é a variável que aponta o caminho absoluto de cada ferramenta.
 var VariavelBin = map[string]string{
-	"herdr":  "ORQ_HERDR_BIN",
-	"hc":     "ORQ_HC_BIN",
-	"glab":   "ORQ_GLAB_BIN",
-	"gh":     "ORQ_GH_BIN",
-	"taiga":  "ORQ_TAIGA_BIN",
-	"git":    "ORQ_GIT_BIN",
-	"docker": "ORQ_DOCKER_BIN",
-	"go":     "ORQ_GO_BIN",
+	"herdr":     "ORQ_HERDR_BIN",
+	"herdr-app": "ORQ_HERDR_APP_BIN",
+	"hc":        "ORQ_HC_BIN",
+	"glab":      "ORQ_GLAB_BIN",
+	"gh":        "ORQ_GH_BIN",
+	"taiga":     "ORQ_TAIGA_BIN",
+	"git":       "ORQ_GIT_BIN",
+	"docker":    "ORQ_DOCKER_BIN",
+	"go":        "ORQ_GO_BIN",
 }
 
 // Ferramentas resolve e roda os binários externos.

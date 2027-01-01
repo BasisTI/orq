@@ -704,3 +704,19 @@ func (c *Cliente) ListarOndasAcompanhamento(ctx context.Context, p central.Desco
 func (c *Cliente) ReconciliarEntregasOnda(ctx context.Context, p central.PedidoEntregas) (central.QuadroEntregas, error) {
 	return um[central.QuadroEntregas](ctx, c, "ReconciliarEntregasOnda", p)
 }
+
+func (c *Cliente) RegistrarWorker(ctx context.Context, r central.WorkerRegistro) (central.WorkerSessao, error) {
+	return um[central.WorkerSessao](ctx, c, "RegistrarWorker", r)
+}
+
+func (c *Cliente) AtualizarWorker(ctx context.Context, u central.WorkerAtualizacao) (central.WorkerSessao, error) {
+	return um[central.WorkerSessao](ctx, c, "AtualizarWorker", u)
+}
+
+func (c *Cliente) ConsultarWorkerAtivo(ctx context.Context, f central.FiltroWorkerAtivo) (*central.WorkerSessao, error) {
+	return um[*central.WorkerSessao](ctx, c, "ConsultarWorkerAtivo", f)
+}
+
+func (c *Cliente) ListarWorkersAtivos(ctx context.Context, f central.FiltroWorkers) ([]central.WorkerSessao, error) {
+	return um[[]central.WorkerSessao](ctx, c, "ListarWorkersAtivos", f)
+}
