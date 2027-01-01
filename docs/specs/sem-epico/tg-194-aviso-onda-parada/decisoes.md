@@ -77,3 +77,10 @@
 - **Origem:** conversa de planejamento (r1), fechamento
 - **Decisão:** enquanto a onda estiver pausada, a vigilância (#167) classifica alvos da onda como espera legítima (`onda_pausada`) sem abrir novos alertas e o wakeup (#186) pula a onda até a retomada.
 - **Fala:** "De acordo com as Propostas P1 a P6"
+
+## D14 — Aprovação da spec
+- **Data:** 2027-01-01
+- **Origem:** TG-194#P1, respondida em 2027-01-01
+- **Decisão:** spec aprovada para merge.
+- **Fala:** "Aprovar"
+- **SHA aprovado:** 81aec100ca924bee85c381a8d30a4b0e1bd4e0d1
