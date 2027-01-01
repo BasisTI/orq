@@ -30,7 +30,7 @@
 
       <div class="header-actions">
         <button id="theme-toggle" class="btn-header" type="button" aria-pressed="false">Tema escuro</button>
-        <a class="btn-header" href="https://github.com/BasisTI/orq" rel="noopener noreferrer">GitHub</a>
+        <a class="btn-header btn-github-header" href="https://github.com/BasisTI/orq" rel="noopener noreferrer">GitHub</a>
         <button id="nav-toggle" class="btn-header nav-toggle" type="button" aria-expanded="false" aria-controls="nav-mobile">Menu</button>
       </div>
     </div>
@@ -42,6 +42,7 @@
       <a class="nav-link" href="#guia-rapido">Guia rápido</a>
       <a class="nav-link" href="#comandos">CLI</a>
       <a class="nav-link" href="#licenca">Licença</a>
+      <a class="nav-link" href="https://github.com/BasisTI/orq" rel="noopener noreferrer">Repositório no GitHub</a>
     </nav>
   </header>
 
@@ -391,7 +392,7 @@
         <div class="section-header">
           <h2 id="titulo-guia">Guia rápido (Getting Started)</h2>
           <p>
-            Escolha o canal de instalação adequado ao seu ambiente. Para clientes em Linux, o instalador de releases baixa o binário estático verificado por SHA-256 sem exigir Go na máquina.
+            Escolha o canal de instalação adequado ao seu ambiente. Hoje o <code>orq</code> pode ser instalado diretamente via <code>go install</code> ou como plugin do Herdr TUI; o script de binários estáticos (<code>scripts/install.sh</code>) também está disponível para versões publicadas em GitHub Releases.
           </p>
         </div>
 
@@ -400,33 +401,33 @@
             <div class="split-item-key">Pré-requisitos</div>
             <div class="split-item-val">
               <strong>Servidor:</strong> PostgreSQL 17, provedor OIDC (ex.: Keycloak) e proxy reverso HTTPS fora do loopback.<br>
-              <strong>Máquina do operador:</strong> <code>git</code>, runtime <code>herdr &gt;= 0.9.3</code> (TUI) ou <code>hc &gt;= 0.1.23</code> (Desktop). Go <code>&gt;= 1.27</code> só é obrigatório para compilar da fonte ou instalar via plugin Herdr.<br>
+              <strong>Máquina do operador:</strong> <code>git</code>, runtime <code>herdr &gt;= 0.9.3</code> (TUI) ou <code>hc &gt;= 0.1.23</code> (Desktop), e Go <code>&gt;= 1.27</code> (sem cgo) para <code>go install</code> ou plugin Herdr.<br>
               <strong>Opcionais:</strong> <code>gh</code>, <code>glab</code>, <code>taiga</code> e <code>docker</code> (para enriquecimento e limpeza por rótulo).
             </div>
           </div>
         </div>
 
         <div class="tabs-bar" role="tablist" aria-label="Métodos de instalação">
-          <button id="tab-release" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-release">Binário estático (Linux)</button>
+          <button id="tab-go" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-go">Via Go install</button>
           <button id="tab-plugin" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-plugin">Plugin do Herdr TUI</button>
-          <button id="tab-go" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-go">Via Go install</button>
           <button id="tab-servidor" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-servidor">Servidor Central</button>
+          <button id="tab-release" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-release">Binário estático (Releases)</button>
         </div>
 
-        <div id="panel-release" class="tab-panel" role="tabpanel" aria-labelledby="tab-release">
-          <p>Instala o binário estático (<code>linux/amd64</code> ou <code>linux/arm64</code>) a partir das GitHub Releases, valida <code>SHA256SUMS</code>, coloca em <code>~/.local/bin/orq</code> e inicializa <code>~/.config/orq/orq.env</code> com permissão <code>0600</code>:</p>
+        <div id="panel-go" class="tab-panel" role="tabpanel" aria-labelledby="tab-go">
+          <p>Canal disponível imediatamente a partir do módulo Go oficial (<code>go &gt;= 1.27</code>, sem cgo):</p>
           <div class="code-block">
             <div class="code-head">
-              <span>bash — scripts/install.sh</span>
-              <button class="copy-btn" type="button" data-copy-target="cmd-install-release">Copiar</button>
+              <span>bash — go install</span>
+              <button class="copy-btn" type="button" data-copy-target="cmd-install-go">Copiar</button>
             </div>
-            <pre><code id="cmd-install-release">curl -fsSL https://raw.githubusercontent.com/BasisTI/orq/main/scripts/install.sh | sh
+            <pre><code id="cmd-install-go">go install github.com/BasisTI/orq/cmd/orq@latest
 orq version</code></pre>
           </div>
         </div>
 
         <div id="panel-plugin" class="tab-panel" role="tabpanel" aria-labelledby="tab-plugin">
-          <p>Para uso com o Herdr TUI (requer <code>herdr &gt;= 0.9.3</code> e <code>go &gt;= 1.27</code>): clona, compila o binário, configura sidebar e teclas com backup automático e verifica o ambiente:</p>
+          <p>Para uso com o Herdr TUI (requer <code>herdr &gt;= 0.9.3</code> e <code>go &gt;= 1.27</code>): clona o repositório, compila o binário, configura sidebar e teclas com backup automático e verifica o ambiente:</p>
           <div class="code-block">
             <div class="code-head">
               <span>bash — plugin Herdr</span>
@@ -435,18 +436,6 @@ orq version</code></pre>
             <pre><code id="cmd-install-plugin">herdr plugin install BasisTI/orq
 orq plugin configurar
 orq doctor</code></pre>
-          </div>
-        </div>
-
-        <div id="panel-go" class="tab-panel" role="tabpanel" aria-labelledby="tab-go">
-          <p>Instala diretamente a partir do módulo Go oficial (<code>go &gt;= 1.27</code>, sem cgo):</p>
-          <div class="code-block">
-            <div class="code-head">
-              <span>bash — go install</span>
-              <button class="copy-btn" type="button" data-copy-target="cmd-install-go">Copiar</button>
-            </div>
-            <pre><code id="cmd-install-go">go install github.com/BasisTI/orq/cmd/orq@latest
-orq version</code></pre>
           </div>
         </div>
 
@@ -466,6 +455,18 @@ docker run -d --name orq-postgres --restart unless-stopped \
 # ORQ_DATABASE_URL, ORQ_OIDC_EMISSOR, ORQ_OIDC_CLIENT_ID,
 # ORQ_OIDC_CLIENT_SEGREDO e ORQ_URL_PUBLICA
 orq servidor --escuta 127.0.0.1:8377</code></pre>
+          </div>
+        </div>
+
+        <div id="panel-release" class="tab-panel" role="tabpanel" aria-labelledby="tab-release">
+          <p>Para máquinas Linux (<code>amd64</code>/<code>arm64</code>) sem Go instalado, <code>scripts/install.sh</code> baixa o binário estático, valida <code>SHA256SUMS</code>, instala em <code>~/.local/bin/orq</code> e inicializa <code>~/.config/orq/orq.env</code> (<code>0600</code>). <strong>Pré-requisito:</strong> requer uma release publicada em <code>BasisTI/orq</code> com os artefatos de plataforma e <code>SHA256SUMS</code>; sem release publicada, utilize <code>go install</code> ou o plugin do Herdr.</p>
+          <div class="code-block">
+            <div class="code-head">
+              <span>bash — scripts/install.sh (quando houver release publicada)</span>
+              <button class="copy-btn" type="button" data-copy-target="cmd-install-release">Copiar</button>
+            </div>
+            <pre><code id="cmd-install-release">curl -fsSL https://raw.githubusercontent.com/BasisTI/orq/main/scripts/install.sh | sh
+orq version</code></pre>
           </div>
         </div>
 
@@ -602,7 +603,7 @@ orq limpar meu-projeto/101 --dry-run</code></pre>
         <div class="section-header">
           <h2 id="titulo-licenca">Licença aberta e contribuição</h2>
           <p>
-            O <strong>orq</strong> é software livre distribuído sob a licença <strong>Apache License 2.0</strong>. Contribuições, relatos de problemas e melhorias de documentação são bem-vindos no repositório oficial.
+            O <strong>orq</strong> é software livre distribuído sob a licença <strong>Apache License 2.0</strong>. Pull Requests e melhorias de documentação são bem-vindos no repositório oficial.
           </p>
         </div>
 
@@ -634,8 +635,8 @@ orq limpar meu-projeto/101 --dry-run</code></pre>
       <div class="footer-links">
         <a href="https://github.com/BasisTI/orq" rel="noopener noreferrer">Repositório</a>
         <a href="https://github.com/BasisTI/orq/blob/main/README.md" rel="noopener noreferrer">README</a>
+        <a href="https://github.com/BasisTI/orq/tree/main/docs" rel="noopener noreferrer">Documentação</a>
         <a href="https://github.com/BasisTI/orq/blob/main/LICENSE" rel="noopener noreferrer">Apache 2.0</a>
-        <a href="https://github.com/BasisTI/orq/issues" rel="noopener noreferrer">Issues</a>
       </div>
     </div>
   </footer>

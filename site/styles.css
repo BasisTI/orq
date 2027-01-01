@@ -286,15 +286,16 @@ a:hover {
   justify-content: center;
   gap: 0.4rem;
   min-height: 40px;
-  padding: 0 0.85rem;
+  padding: 0 0.75rem;
   border-radius: var(--radius-md);
   border: 1px solid rgba(255, 255, 255, 0.24);
   background: transparent;
   color: #ffffff;
   font-family: var(--font-body);
-  font-size: 0.88rem;
+  font-size: 0.86rem;
   font-weight: 600;
   text-decoration: none;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -440,6 +441,7 @@ a:hover {
   display: flex;
   flex-direction: column;
   gap: 0.9rem;
+  min-width: 0;
 }
 
 .banner-frame {
@@ -565,6 +567,7 @@ a:hover {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   padding: 1.15rem 1.2rem;
+  min-width: 0;
 }
 
 .section-surface .card {
@@ -755,6 +758,10 @@ a:hover {
   border-bottom: 3px solid var(--accent);
 }
 
+.tab-panel {
+  min-width: 0;
+}
+
 .tab-panel[hidden] {
   display: none;
 }
@@ -768,6 +775,8 @@ a:hover {
   border-radius: var(--radius-lg);
   margin: 0.75rem 0 1rem;
   overflow: hidden;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .code-head {
@@ -867,6 +876,7 @@ thead th {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   padding: 1.1rem 1.2rem;
+  min-width: 0;
 }
 
 .section-surface .step-card {
@@ -940,32 +950,32 @@ thead th {
 
 /* Responsividade */
 @media (max-width: 960px) {
-  .hero-grid {
-    grid-template-columns: 1fr;
-  }
-  .cards-grid,
-  .cards-grid-4 {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .steps-list {
-    grid-template-columns: 1fr;
-  }
-}
-
-@media (max-width: 720px) {
   .nav-desktop {
     display: none;
   }
   .nav-toggle {
     display: inline-flex;
   }
+  .hero-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .cards-grid,
+  .cards-grid-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .steps-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 720px) {
   .cards-grid,
   .cards-grid-2,
   .cards-grid-4 {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .split-item {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 0.35rem;
   }
   .hero {
@@ -973,5 +983,29 @@ thead th {
   }
   .section {
     padding: 2.25rem 0;
+  }
+}
+
+@media (max-width: 520px) {
+  .container {
+    padding: 0 0.9rem;
+  }
+  .header-inner {
+    gap: 0.45rem;
+  }
+  .brand {
+    gap: 0.45rem;
+    font-size: 1.2rem;
+  }
+  .brand-tag,
+  .btn-github-header {
+    display: none;
+  }
+  .header-actions {
+    gap: 0.35rem;
+  }
+  .btn-header {
+    padding: 0 0.6rem;
+    font-size: 0.82rem;
   }
 }

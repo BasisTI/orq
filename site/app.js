@@ -122,16 +122,23 @@
   /* Botões de copiar comando */
   var copyButtons = Array.prototype.slice.call(document.querySelectorAll('[data-copy-target]'));
   copyButtons.forEach(function (btn) {
+    var originalLabel = btn.getAttribute('data-label') || btn.textContent || 'Copiar';
+    btn.setAttribute('data-label', originalLabel);
+    var resetTimer = null;
+
     btn.addEventListener('click', function () {
       var id = btn.getAttribute('data-copy-target');
       var codeEl = id ? document.getElementById(id) : null;
       if (!codeEl || !navigator.clipboard) return;
       var text = codeEl.textContent || '';
       navigator.clipboard.writeText(text.trim()).then(function () {
-        var prev = btn.textContent;
+        if (resetTimer !== null) {
+          window.clearTimeout(resetTimer);
+        }
         btn.textContent = 'Copiado';
-        window.setTimeout(function () {
-          btn.textContent = prev;
+        resetTimer = window.setTimeout(function () {
+          btn.textContent = originalLabel;
+          resetTimer = null;
         }, 1600);
       }).catch(function () {
         /* sem permissão de clipboard */

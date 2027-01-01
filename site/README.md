@@ -36,7 +36,11 @@ Ele verifica:
 
 ## Como habilitar GitHub Pages no repositório
 
-O workflow [`.github/workflows/pages.yml`](../.github/workflows/pages.yml) valida o site em todo Pull Request e publica automaticamente ao fazer push na branch `main` (ou via `workflow_dispatch`).
+O workflow [`.github/workflows/pages.yml`](../.github/workflows/pages.yml) possui os seguintes gatilhos:
+
+- **`pull_request` (com filtro de caminhos):** executa apenas o job `validate` quando o PR altera arquivos em `site/**`, `scripts/validar-site.py` ou `.github/workflows/pages.yml` (o job `deploy` é ignorado em PRs);
+- **`push` na branch `main` (com o mesmo filtro de caminhos):** executa `validate` e, em seguida, publica automaticamente no GitHub Pages via job `deploy`;
+- **`workflow_dispatch`:** permite disparar `validate` e `deploy` manualmente em **Actions → pages → Run workflow**, mesmo sem alteração nesses caminhos.
 
 Para ativar a publicação nas configurações do repositório `BasisTI/orq`:
 
