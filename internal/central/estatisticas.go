@@ -69,19 +69,29 @@ type IntegracaoResumo struct {
 	Erro       int64  `json:"erro"`
 }
 
+// SaudeServidorResumo resume a saúde em processo do orq servidor (HTTP/RPC e enriquecedor HTTP).
+// Exposto exclusivamente no recorte global do Gerente (omitido para Desenvolvedor).
+type SaudeServidorResumo struct {
+	UptimeSegundos      int64              `json:"uptime_segundos"`
+	HTTPRequisicoes     int64              `json:"http_requisicoes"`
+	HTTPErros5xx        int64              `json:"http_erros_5xx"`
+	IntegracoesServidor []IntegracaoResumo `json:"integracoes_servidor,omitempty"`
+}
+
 // EstatisticasSaude reúne o bloco 4 (saúde operacional).
 type EstatisticasSaude struct {
-	OndasAtivas              int64              `json:"ondas_ativas"`
-	USPorStatus              map[string]int64   `json:"us_por_status"`
-	WorkersAtivos            int64              `json:"workers_ativos"`
-	WorkerEnviosTotal        int64              `json:"worker_envios_total"`
-	WorkerEnviosFalha        int64              `json:"worker_envios_falha"`
-	WorkerEnviosPorSinal     map[string]int64   `json:"worker_envios_por_sinal"`
-	MaquinasOnline           int64              `json:"maquinas_online"`
-	MaquinasOffline          int64              `json:"maquinas_offline"`
-	DaemonReinicios          int64              `json:"daemon_reinicios"`
-	DaemonErrosPorSubsistema map[string]int64   `json:"daemon_erros_por_subsistema"`
-	IntegracoesDaemon        []IntegracaoResumo `json:"integracoes_daemon"`
+	OndasAtivas              int64                `json:"ondas_ativas"`
+	USPorStatus              map[string]int64     `json:"us_por_status"`
+	WorkersAtivos            int64                `json:"workers_ativos"`
+	WorkerEnviosTotal        int64                `json:"worker_envios_total"`
+	WorkerEnviosFalha        int64                `json:"worker_envios_falha"`
+	WorkerEnviosPorSinal     map[string]int64     `json:"worker_envios_por_sinal"`
+	MaquinasOnline           int64                `json:"maquinas_online"`
+	MaquinasOffline          int64                `json:"maquinas_offline"`
+	DaemonReinicios          int64                `json:"daemon_reinicios"`
+	DaemonErrosPorSubsistema map[string]int64     `json:"daemon_erros_por_subsistema"`
+	IntegracoesDaemon        []IntegracaoResumo   `json:"integracoes_daemon"`
+	Servidor                 *SaudeServidorResumo `json:"servidor,omitempty"`
 }
 
 // RelatorioEstatisticas é o resultado consolidado de ConsultarEstatisticasConsolidadas.
@@ -286,7 +296,36 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 			return err
 		}
 
-		// 3. Tempos de ciclo de US e execução por papel (telemetria_evento)
+		// 3. Tempos de ciclo de US e execução por papel (telemetria_evento).
+		// Critério estrito (B1): só contabiliza em USCicloDuracao ciclos com conclusão comprovada
+		// (rodada aprovada em revisao_rodada ou US em status 'done' no ciclo) e sem pares em aberto.
+		type cicloKey struct {
+			proj  string
+			ref   int64
+			ciclo int64
+		}
+		ciclosConcluidos := map[cicloKey]bool{}
+		rows, err = tx.QueryContext(ctx, `
+			SELECT projeto, ref, ciclo FROM revisao_rodada WHERE resultado = 'aprovada'
+			UNION
+			SELECT projeto, ref, ciclo FROM us WHERE status = 'done'`)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var proj string
+			var ref, ciclo int64
+			if err := rows.Scan(&proj, &ref, &ciclo); err != nil {
+				rows.Close()
+				return err
+			}
+			ciclosConcluidos[cicloKey{proj: proj, ref: ref, ciclo: ciclo}] = true
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+
 		condTel, argsTel := filtroOnda("o", "t", "COALESCE(t.origem_em, t.observado_em)")
 		rows, err = tx.QueryContext(ctx, `
 			SELECT t.projeto, t.ref, t.ciclo, COALESCE(t.rodada, 0), t.tipo,
@@ -298,16 +337,14 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 		if err != nil {
 			return err
 		}
-		type cicloKey struct {
-			proj  string
-			ref   int64
-			ciclo int64
-		}
 		type cicloSpan struct {
-			ini    time.Time
-			fim    time.Time
-			temIni bool
-			temFim bool
+			ini              time.Time
+			fim              time.Time
+			temIni           bool
+			temFim           bool
+			despachosAbertos int
+			revisoesAbertas  int
+			bloqueiosAbertos int
 		}
 		ciclos := map[cicloKey]*cicloSpan{}
 		type execKey struct {
@@ -352,20 +389,34 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 			ek := execKey{proj: proj, ref: ref, ciclo: ciclo, rodada: rodada, papel: pNorm}
 			switch tipo {
 			case "despacho":
+				cs.despachosAbertos++
 				despachos[ek] = ts
 			case "relatorio_disponivel":
+				if cs.despachosAbertos > 0 {
+					cs.despachosAbertos--
+				}
 				if ini, ok := despachos[ek]; ok && !ts.Before(ini) {
 					execPorPapel[pNorm] = append(execPorPapel[pNorm], int64(math.Round(ts.Sub(ini).Seconds())))
 					delete(despachos, ek)
 				}
 			case "revisao_inicio":
+				cs.revisoesAbertas++
 				ekRev := execKey{proj: proj, ref: ref, ciclo: ciclo, rodada: rodada, papel: "revisao"}
 				revisoesIni[ekRev] = ts
 			case "revisao_fim":
+				if cs.revisoesAbertas > 0 {
+					cs.revisoesAbertas--
+				}
 				ekRev := execKey{proj: proj, ref: ref, ciclo: ciclo, rodada: rodada, papel: "revisao"}
 				if ini, ok := revisoesIni[ekRev]; ok && !ts.Before(ini) {
 					execPorPapel["revisao"] = append(execPorPapel["revisao"], int64(math.Round(ts.Sub(ini).Seconds())))
 					delete(revisoesIni, ekRev)
+				}
+			case "bloqueio":
+				cs.bloqueiosAbertos++
+			case "resposta", "retomada":
+				if cs.bloqueiosAbertos > 0 {
+					cs.bloqueiosAbertos--
 				}
 			}
 		}
@@ -374,8 +425,9 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 			return err
 		}
 		var durCiclos []int64
-		for _, cs := range ciclos {
-			if cs.temIni && cs.temFim && !cs.fim.Before(cs.ini) {
+		for ck, cs := range ciclos {
+			if ciclosConcluidos[ck] && cs.temIni && cs.temFim && !cs.fim.Before(cs.ini) &&
+				cs.despachosAbertos == 0 && cs.revisoesAbertas == 0 && cs.bloqueiosAbertos == 0 {
 				durCiclos = append(durCiclos, int64(math.Round(cs.fim.Sub(cs.ini).Seconds())))
 			}
 		}
@@ -392,7 +444,9 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 			argsW = append(argsW, f.OndaID)
 		}
 		if f.Projeto != "" {
-			qW.WriteString(" AND (ws.us_ref LIKE ? OR EXISTS (SELECT 1 FROM us u2 WHERE u2.onda_id = ws.onda_id AND u2.projeto = ?))")
+			// B2: em onda mista, sessão com us_ref preenchido só casa com o próprio projeto;
+			// o fallback por onda só se aplica quando us_ref está vazio.
+			qW.WriteString(" AND ((ws.us_ref <> '' AND ws.us_ref LIKE ?) OR (ws.us_ref = '' AND ws.onda_id IS NOT NULL AND EXISTS (SELECT 1 FROM us u2 WHERE u2.onda_id = ws.onda_id AND u2.projeto = ?)))")
 			argsW = append(argsW, f.Projeto+"/%", f.Projeto)
 		}
 		rows, err = tx.QueryContext(ctx, `
@@ -469,7 +523,7 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 			})
 		}
 
-		// 5. CI durações (com filtro de dono, projeto e período)
+		// 5. CI durações (com filtro de dono, projeto, onda e período — B2)
 		var qCI strings.Builder
 		var argsCI []any
 		dCI, aCI := condicaoDono(ctx, "ci.dono_id")
@@ -478,6 +532,10 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 		if f.Projeto != "" {
 			qCI.WriteString(" AND ci.projeto = ?")
 			argsCI = append(argsCI, f.Projeto)
+		}
+		if f.OndaID > 0 {
+			qCI.WriteString(" AND EXISTS (SELECT 1 FROM mr m JOIN us u2 ON u2.projeto = m.projeto AND u2.ref = m.ref WHERE u2.onda_id = ? AND lower(m.url) = lower(ci.mr_url))")
+			argsCI = append(argsCI, f.OndaID)
 		}
 		if deISO != "" {
 			qCI.WriteString(" AND ci.primeira_observacao_em >= ?")
@@ -719,7 +777,7 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 			return err
 		}
 
-		// 9. Envios de worker
+		// 9. Envios de worker (B2: restringe por projeto e onda sem vazar eventos sem vínculo)
 		var qEnv strings.Builder
 		var argsEnv []any
 		dEnv, aEnv := condicaoDono(ctx, "we.dono_id")
@@ -728,6 +786,10 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 		if f.OndaID > 0 {
 			qEnv.WriteString(" AND we.onda_id = ?")
 			argsEnv = append(argsEnv, f.OndaID)
+		}
+		if f.Projeto != "" {
+			qEnv.WriteString(" AND we.onda_id IS NOT NULL AND EXISTS (SELECT 1 FROM us u2 WHERE u2.onda_id = we.onda_id AND u2.projeto = ?)")
+			argsEnv = append(argsEnv, f.Projeto)
 		}
 		if deISO != "" {
 			qEnv.WriteString(" AND we.ocorrido_em >= ?")
@@ -883,6 +945,11 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 	})
 	if err != nil {
 		return RelatorioEstatisticas{}, err
+	}
+
+	// S2: saúde global do processo do servidor (HTTP/RPC e enriquecedor HTTP) só para Gerente.
+	if out.Global && s.SaudeProcesso != nil {
+		out.Saude.Servidor = s.SaudeProcesso()
 	}
 
 	// Lacunas explícitas (sem inventar zeros onde não há amostra).

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/BasisTI/orq/internal/central"
 )
@@ -75,5 +76,38 @@ func TestEnviarReportaBestEffortSucessoEFalhasSemMudarExitCode(t *testing.T) {
 	}
 	if len(st.eventos) != 2 || st.eventos[1].Sinal != "recusado_bloqueado" || st.eventos[1].OK {
 		t.Fatalf("evento de falha não registrado: %+v", st.eventos)
+	}
+}
+
+type storeTravadaFalsa struct {
+	storeObservabilidadeFalso
+}
+
+func (s *storeTravadaFalsa) RegistrarEnvioWorker(ctx context.Context, _ central.EnvioWorkerEvento) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestRegressaoS3CentralTravadaNaoBloqueiaEnviar(t *testing.T) {
+	srv := &Servico{
+		Store: &storeTravadaFalsa{},
+		Backends: map[string]Backend{
+			BackendHerdr: &backendEnvioFalso{
+				res: ResultadoEnviar{
+					Worker:    WorkerInfo{Nome: "w1", Estado: EstadoWorking, Harness: "agy"},
+					Sinal:     "entregue",
+					DuracaoMs: 12,
+				},
+			},
+		},
+	}
+	ini := time.Now()
+	r := srv.Enviar(context.Background(), BackendHerdr, 10, "w1", OpcoesEnviar{Texto: "oi"})
+	dur := time.Since(ini)
+	if r.ExitCode != ExitOK || !r.Envelope.OK {
+		t.Fatalf("esperava ExitOK mesmo com Central travada, got exit=%d", r.ExitCode)
+	}
+	if dur >= 500*time.Millisecond {
+		t.Fatalf("Enviar bloqueou por %s esperando telemetria best-effort (limite < 500ms)", dur)
 	}
 }

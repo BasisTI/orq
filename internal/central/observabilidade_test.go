@@ -183,3 +183,212 @@ func TestObservabilidadeTelemetriaEstatisticasEPapeis(t *testing.T) {
 		t.Fatalf("relGer.Saude = %+v", relGer.Saude)
 	}
 }
+
+func TestRegressaoB1CicloAbertoNaoEntraEmHistogramaOuPercentil(t *testing.T) {
+	ctx := context.Background()
+	banco := pgteste.Novo(t)
+	st, err := central.Open(ctx, banco)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	t0 := time.Date(2027, 1, 15, 12, 0, 0, 0, time.UTC)
+	agora := t0
+	st.Now = func() time.Time { return agora }
+
+	c, err := st.RegistrarCoord(ctx, central.Registro{Nome: "c-b1", Pane: "%1", Projeto: "beta"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CriarOnda(ctx, c, central.NovaOnda{
+		Titulo: "Onda B1",
+		Ate:    "merge",
+		Ordem:  "livre",
+		US:     []refs.US{{Projeto: "beta", Ref: 10}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	usRef := refs.US{Projeto: "beta", Ref: 10}
+	rod1 := 1
+	papelImpl := "implementacao"
+	papelRev := "revisao"
+
+	// 1. Despacho em T0 + relatorio_disponivel em T0+45s (ciclo ainda aberto)
+	t0s := t0.Format(time.RFC3339)
+	t45s := t0.Add(45 * time.Second).Format(time.RFC3339)
+	if _, err := st.RegistrarTelemetria(ctx, &c, usRef, central.NovoEventoTelemetria{
+		Tipo: "despacho", Chave: "d1", Rodada: &rod1, Papel: &papelImpl, OrigemEm: &t0s,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	agora = t0.Add(45 * time.Second)
+	if _, err := st.RegistrarTelemetria(ctx, &c, usRef, central.NovoEventoTelemetria{
+		Tipo: "relatorio_disponivel", Chave: "r1", Rodada: &rod1, Papel: &papelImpl, OrigemEm: &t45s,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	snap1, err := st.ColetarMetricasPrometheus(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel1, err := st.ConsultarEstatisticasConsolidadas(ctx, central.FiltroEstatisticas{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap1.USCicloDuracao) != 0 || rel1.Tempos.USCicloDuracao.Amostras != 0 {
+		t.Fatalf("ciclo aberto após relatorio_disponivel não pode entrar: hist=%+v amostras=%d", snap1.USCicloDuracao, rel1.Tempos.USCicloDuracao.Amostras)
+	}
+
+	// 2. Revisão devolvida em T0+135s (ainda sem aprovação/conclusão)
+	t90s := t0.Add(90 * time.Second).Format(time.RFC3339)
+	t135s := t0.Add(135 * time.Second).Format(time.RFC3339)
+	agora = t0.Add(90 * time.Second)
+	if _, err := st.RegistrarTelemetria(ctx, &c, usRef, central.NovoEventoTelemetria{
+		Tipo: "revisao_inicio", Chave: "ri1", Rodada: &rod1, Papel: &papelRev, OrigemEm: &t90s,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	agora = t0.Add(135 * time.Second)
+	if _, err := st.RegistrarTelemetria(ctx, &c, usRef, central.NovoEventoTelemetria{
+		Tipo: "revisao_fim", Chave: "rf1", Rodada: &rod1, Papel: &papelRev, OrigemEm: &t135s,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RegistrarRevisao(ctx, &c, usRef, central.NovaRevisao{Rodada: 1, Resultado: "devolvida"}); err != nil {
+		t.Fatal(err)
+	}
+
+	snap2, err := st.ColetarMetricasPrometheus(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel2, err := st.ConsultarEstatisticasConsolidadas(ctx, central.FiltroEstatisticas{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap2.USCicloDuracao) != 0 || rel2.Tempos.USCicloDuracao.Amostras != 0 {
+		t.Fatalf("ciclo aberto após revisão devolvida não pode entrar: hist=%+v amostras=%d", snap2.USCicloDuracao, rel2.Tempos.USCicloDuracao.Amostras)
+	}
+
+	// 3. Aprovação real -> agora sim entra uma amostra estável (135s)
+	if _, err := st.RegistrarRevisao(ctx, &c, usRef, central.NovaRevisao{Rodada: 2, Resultado: "aprovada"}); err != nil {
+		t.Fatal(err)
+	}
+	snap3, err := st.ColetarMetricasPrometheus(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel3, err := st.ConsultarEstatisticasConsolidadas(ctx, central.FiltroEstatisticas{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap3.USCicloDuracao) != 1 || snap3.USCicloDuracao[0].Valor != 135 || rel3.Tempos.USCicloDuracao.Amostras != 1 {
+		t.Fatalf("após aprovação esperava 1 amostra de 135s: hist=%+v rel=%+v", snap3.USCicloDuracao, rel3.Tempos.USCicloDuracao)
+	}
+}
+
+func TestRegressaoB2RecorteProjetoEOndaConsistente(t *testing.T) {
+	ctx := context.Background()
+	banco := pgteste.Novo(t)
+	st, err := central.Open(ctx, banco)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	c1, err := st.RegistrarCoord(ctx, central.Registro{Nome: "c1", Pane: "%1", Projeto: "alpha"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oAlpha, err := st.CriarOnda(ctx, c1, central.NovaOnda{
+		Titulo: "Onda Alpha", Ate: "merge", Ordem: "livre",
+		US: []refs.US{{Projeto: "alpha", Ref: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := st.RegistrarCoord(ctx, central.Registro{Nome: "c2", Pane: "%2", Projeto: "beta"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oBeta, err := st.CriarOnda(ctx, c2, central.NovaOnda{
+		Titulo: "Onda Beta", Ate: "merge", Ordem: "livre",
+		US: []refs.US{{Projeto: "beta", Ref: 2}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Onda mista contendo US de alpha e beta
+	c3, err := st.RegistrarCoord(ctx, central.Registro{Nome: "c3", Pane: "%3", Projeto: "alpha"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oMista, err := st.CriarOnda(ctx, c3, central.NovaOnda{
+		Titulo: "Onda Mista", Ate: "merge", Ordem: "livre",
+		US: []refs.US{{Projeto: "alpha", Ref: 3}, {Projeto: "beta", Ref: 4}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Envios: 2 em oAlpha, 1 em oBeta, 1 sem vínculo (OndaID=0)
+	_ = st.RegistrarEnvioWorker(ctx, central.EnvioWorkerEvento{OndaID: oAlpha.ID, Backend: "herdr", Sinal: "entregue", OK: true})
+	_ = st.RegistrarEnvioWorker(ctx, central.EnvioWorkerEvento{OndaID: oAlpha.ID, Backend: "herdr", Sinal: "nao_confirmado", OK: false})
+	_ = st.RegistrarEnvioWorker(ctx, central.EnvioWorkerEvento{OndaID: oBeta.ID, Backend: "hc", Sinal: "sumiu", OK: false})
+	_ = st.RegistrarEnvioWorker(ctx, central.EnvioWorkerEvento{OndaID: 0, Backend: "herdr", Sinal: "erro_backend", OK: false})
+
+	// Workers na onda mista: um de alpha/3 e outro de beta/4
+	if _, err := st.RegistrarWorker(ctx, central.WorkerRegistro{OndaID: oMista.ID, Nome: "w-alpha", Backend: "herdr", IDNativo: "%11", US: "alpha/3", Estado: "working"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RegistrarWorker(ctx, central.WorkerRegistro{OndaID: oMista.ID, Nome: "w-beta", Backend: "herdr", IDNativo: "%12", US: "beta/4", Estado: "working"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// MRs e CI em ondas distintas para validar filtro de onda em CI
+	mrAlpha := "https://github.com/BasisTI/alpha/pull/10"
+	mrBeta := "https://github.com/BasisTI/beta/pull/20"
+	if _, _, err := st.AdicionarMR(ctx, &c1, refs.US{Projeto: "alpha", Ref: 1}, mrAlpha); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.AdicionarMR(ctx, &c2, refs.US{Projeto: "beta", Ref: 2}, mrBeta); err != nil {
+		t.Fatal(err)
+	}
+	durA := int64(100)
+	durB := int64(300)
+	if _, err := st.RegistrarObservacaoCI(ctx, central.ObservacaoCI{
+		Forja: "github", Projeto: "alpha", MRIID: 10, MRURL: mrAlpha, SHA: "aaa", PipelineID: 1,
+		PipelineStatus: "success", EstadoAceite: "aceita", DuracaoTotalS: &durA,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RegistrarObservacaoCI(ctx, central.ObservacaoCI{
+		Forja: "github", Projeto: "beta", MRIID: 20, MRURL: mrBeta, SHA: "bbb", PipelineID: 2,
+		PipelineStatus: "success", EstadoAceite: "aceita", DuracaoTotalS: &durB,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Filtro Projeto="alpha": 2 envios (1 falha, sem sumiu nem erro_backend), 1 worker ativo (w-alpha, não w-beta)
+	relAlpha, err := st.ConsultarEstatisticasConsolidadas(ctx, central.FiltroEstatisticas{Projeto: "alpha"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if relAlpha.Saude.WorkerEnviosTotal != 2 || relAlpha.Saude.WorkerEnviosFalha != 1 || relAlpha.Saude.WorkerEnviosPorSinal["sumiu"] != 0 {
+		t.Fatalf("filtro projeto=alpha misturou envios: %+v", relAlpha.Saude)
+	}
+	if relAlpha.Saude.WorkersAtivos != 1 {
+		t.Fatalf("filtro projeto=alpha misturou workers da onda mista: ativos=%d, queria 1", relAlpha.Saude.WorkersAtivos)
+	}
+
+	// Filtro OndaID=oAlpha.ID: apenas 1 observação de CI (100s), nunca a de oBeta (300s)
+	relOndaA, err := st.ConsultarEstatisticasConsolidadas(ctx, central.FiltroEstatisticas{OndaID: oAlpha.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if relOndaA.Tempos.CIDuracao.Amostras != 1 || relOndaA.Tempos.CIDuracao.P50S == nil || *relOndaA.Tempos.CIDuracao.P50S != 100 {
+		t.Fatalf("filtro onda=oAlpha misturou CI de outra onda: %+v", relOndaA.Tempos.CIDuracao)
+	}
+}

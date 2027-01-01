@@ -4,6 +4,7 @@
 <p class="ordem-nota">{{if .Rel.Global}}Visão consolidada de toda a operação (perfil Gerente).{{else}}Visão consolidada das suas ondas, US, workers e máquinas.{{end}} Sem nomes de pane ou workspace do Herdr.</p>
 
 <form class="card bg-base-100 border border-base-300 p-4 mb-6" method="get" action="/estatisticas">
+{{if and .PeriodoAtivo (not .FiltroDe) (not .FiltroAte)}}<input type="hidden" name="periodo" value="{{.PeriodoAtivo}}">{{end}}
 <div class="flex flex-wrap items-end gap-3">
 <div class="flex flex-wrap gap-1" role="group" aria-label="Período rápido">
 <a class="btn btn-sm{{if eq .PeriodoAtivo "7d"}} btn-primary{{end}}" href="/estatisticas?periodo=7d{{if .FiltroProjeto}}&amp;projeto={{.FiltroProjeto}}{{end}}">7d</a>
@@ -94,6 +95,22 @@
 </tbody>
 </table>
 </div>
+{{end}}
+{{with .Rel.Saude.Servidor}}
+<div class="grid grid-cols-2 md:grid-cols-3 gap-3 mt-3">
+<div class="card bg-base-100 border border-base-300 p-3"><span class="meta">Servidor HTTP</span><strong>{{.HTTPRequisicoes}} req</strong><span class="meta">erros 5xx: {{.HTTPErros5xx}}</span></div>
+<div class="card bg-base-100 border border-base-300 p-3"><span class="meta">Uptime do servidor</span><strong>{{.UptimeSegundos}}s</strong></div>
+</div>
+{{if .IntegracoesServidor}}
+<div class="overflow-x-auto card bg-base-100 border border-base-300 mt-3">
+<table class="w-full text-sm text-left">
+<thead><tr class="border-b border-base-300"><th class="px-3 py-2 font-semibold">Integração (servidor)</th><th class="px-3 py-2 font-semibold">OK</th><th class="px-3 py-2 font-semibold">Erro</th></tr></thead>
+<tbody>
+{{range .IntegracoesServidor}}<tr class="border-b border-base-200"><td class="px-3 py-2">{{.Integracao}}</td><td class="px-3 py-2">{{.OK}}</td><td class="px-3 py-2">{{.Erro}}</td></tr>{{end}}
+</tbody>
+</table>
+</div>
+{{end}}
 {{end}}
 </section>
 

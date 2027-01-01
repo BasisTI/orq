@@ -2,6 +2,7 @@ package metricas
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -256,4 +257,55 @@ func (r *RegistroProcesso) snapshotProcesso() (
 		uptimeSeg = 0
 	}
 	return
+}
+
+// ResumoProcesso devolve um resumo enxuto da saúde do processo orq servidor (HTTP/RPC e
+// integrações HTTP do enriquecedor) para o recorte global do Gerente (S2).
+func (r *RegistroProcesso) ResumoProcesso() *central.SaudeServidorResumo {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	var totalReq, erros5xx int64
+	for ch, n := range r.httpReq {
+		totalReq += n
+		if ch.classe == "5xx" {
+			erros5xx += n
+		}
+	}
+	integMap := map[string]*central.IntegracaoResumo{}
+	for ch, n := range r.integCham {
+		res := integMap[ch.integracao]
+		if res == nil {
+			res = &central.IntegracaoResumo{Integracao: ch.integracao}
+			integMap[ch.integracao] = res
+		}
+		if ch.resultado == "ok" {
+			res.OK += n
+		} else {
+			res.Erro += n
+		}
+	}
+	ini := r.IniciadoEm
+	r.mu.Unlock()
+
+	uptime := int64(r.agora().Sub(ini).Seconds())
+	if uptime < 0 {
+		uptime = 0
+	}
+	nomes := make([]string, 0, len(integMap))
+	for k := range integMap {
+		nomes = append(nomes, k)
+	}
+	sort.Strings(nomes)
+	integs := make([]central.IntegracaoResumo, 0, len(nomes))
+	for _, k := range nomes {
+		integs = append(integs, *integMap[k])
+	}
+	return &central.SaudeServidorResumo{
+		UptimeSegundos:      uptime,
+		HTTPRequisicoes:     totalReq,
+		HTTPErros5xx:        erros5xx,
+		IntegracoesServidor: integs,
+	}
 }

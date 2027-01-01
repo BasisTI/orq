@@ -268,7 +268,11 @@ func (e *Enriquecedor) atualizarHerdr(ctx context.Context, forcar bool) (Resulta
 		}
 	}
 	r.Consultadas++
+	iniHerdr := time.Now()
 	s, err := e.F.ConsultarHerdr(ctx)
+	if e.Telemetria != nil {
+		e.Telemetria.RegistrarIntegracao("herdr", err == nil, time.Since(iniHerdr))
+	}
 	if err != nil {
 		ce := comoFalha(err).cache()
 		r.Erros = append(r.Erros, ErroChave{Erro: *ce})

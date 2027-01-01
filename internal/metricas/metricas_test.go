@@ -358,3 +358,24 @@ func TestConfigDoAmbienteValidacao(t *testing.T) {
 		t.Fatalf("erro no banco deveria devolver 503, got %d", rec.Code)
 	}
 }
+
+func TestRegressaoM2NegociarFormatoComPesoQ(t *testing.T) {
+	casos := []struct {
+		accept string
+		querOM bool
+	}{
+		{"", false},
+		{"text/plain, application/openmetrics-text;q=0", false},
+		{"application/openmetrics-text;q=0", false},
+		{"text/plain;q=0.9, application/openmetrics-text;q=0.5", false},
+		{"text/plain;q=0.5, application/openmetrics-text;q=0.9", true},
+		{"application/openmetrics-text; version=1.0.0; q=1.0", true},
+		{"application/openmetrics-text;version=1.0.0", true},
+	}
+	for _, c := range casos {
+		gotOM, _ := metricas.NegociarFormato(c.accept)
+		if gotOM != c.querOM {
+			t.Errorf("NegociarFormato(%q) = %v, queria %v", c.accept, gotOM, c.querOM)
+		}
+	}
+}

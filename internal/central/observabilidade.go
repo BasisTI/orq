@@ -553,17 +553,45 @@ func (s *Store) ColetarMetricasPrometheus(ctx context.Context) (SnapshotMetricas
 			return err
 		}
 
-		// 3. Ciclos completos de US e execuções por papel a partir de telemetria_evento
+		// 3. Ciclos completos de US e execuções por papel a partir de telemetria_evento.
+		// Critério estrito (B1/D7): um ciclo só entra em orq_us_ciclo_duracao_segundos quando tem
+		// conclusão comprovada (rodada aprovada em revisao_rodada ou US em status 'done' naquele
+		// ciclo), marco inicial e final e nenhum despacho, revisão ou bloqueio em aberto.
 		type cicloKey struct {
 			projeto string
 			ref     int64
 			ciclo   int64
 		}
+		ciclosConcluidos := map[cicloKey]bool{}
+		rows, err = tx.QueryContext(ctx, `
+			SELECT projeto, ref, ciclo FROM revisao_rodada WHERE resultado = 'aprovada'
+			UNION
+			SELECT projeto, ref, ciclo FROM us WHERE status = 'done'`)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var proj string
+			var ref, ciclo int64
+			if err := rows.Scan(&proj, &ref, &ciclo); err != nil {
+				rows.Close()
+				return err
+			}
+			ciclosConcluidos[cicloKey{projeto: normalizarLabelCurto(proj, "sem_projeto", 64), ref: ref, ciclo: ciclo}] = true
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+
 		type cicloLimites struct {
-			inicio time.Time
-			fim    time.Time
-			temIni bool
-			temFim bool
+			inicio           time.Time
+			fim              time.Time
+			temIni           bool
+			temFim           bool
+			despachosAbertos int
+			revisoesAbertas  int
+			bloqueiosAbertos int
 		}
 		ciclos := map[cicloKey]*cicloLimites{}
 		type execKey struct {
@@ -620,12 +648,16 @@ func (s *Store) ColetarMetricasPrometheus(ctx context.Context) (SnapshotMetricas
 			ek := execKey{projeto: ck.projeto, ref: ref, ciclo: ciclo, rodada: rodada, papel: papelNorm}
 			switch tipo {
 			case "despacho":
+				cl.despachosAbertos++
 				despachos[ek] = execSpan{
 					ini:     ts,
 					modelo:  normalizarLabelCurto(modelo, "desconhecido", 64),
 					esforco: normalizarLabelCurto(esforco, "desconhecido", 32),
 				}
 			case "relatorio_disponivel":
+				if cl.despachosAbertos > 0 {
+					cl.despachosAbertos--
+				}
 				if sp, ok := despachos[ek]; ok && !ts.Before(sp.ini) {
 					out.ExecucaoDuracao = append(out.ExecucaoDuracao, AmostraHistogramaExecucao{
 						Papel:    papelNorm,
@@ -637,6 +669,7 @@ func (s *Store) ColetarMetricasPrometheus(ctx context.Context) (SnapshotMetricas
 					delete(despachos, ek)
 				}
 			case "revisao_inicio":
+				cl.revisoesAbertas++
 				ekRev := execKey{projeto: ck.projeto, ref: ref, ciclo: ciclo, rodada: rodada, papel: "revisao"}
 				revisoesIni[ekRev] = execSpan{
 					ini:     ts,
@@ -644,6 +677,9 @@ func (s *Store) ColetarMetricasPrometheus(ctx context.Context) (SnapshotMetricas
 					esforco: normalizarLabelCurto(esforco, "desconhecido", 32),
 				}
 			case "revisao_fim":
+				if cl.revisoesAbertas > 0 {
+					cl.revisoesAbertas--
+				}
 				ekRev := execKey{projeto: ck.projeto, ref: ref, ciclo: ciclo, rodada: rodada, papel: "revisao"}
 				if sp, ok := revisoesIni[ekRev]; ok && !ts.Before(sp.ini) {
 					out.ExecucaoDuracao = append(out.ExecucaoDuracao, AmostraHistogramaExecucao{
@@ -655,6 +691,12 @@ func (s *Store) ColetarMetricasPrometheus(ctx context.Context) (SnapshotMetricas
 					})
 					delete(revisoesIni, ekRev)
 				}
+			case "bloqueio":
+				cl.bloqueiosAbertos++
+			case "resposta", "retomada":
+				if cl.bloqueiosAbertos > 0 {
+					cl.bloqueiosAbertos--
+				}
 			}
 		}
 		rows.Close()
@@ -662,7 +704,8 @@ func (s *Store) ColetarMetricasPrometheus(ctx context.Context) (SnapshotMetricas
 			return err
 		}
 		for ck, cl := range ciclos {
-			if cl.temIni && cl.temFim && !cl.fim.Before(cl.inicio) {
+			if ciclosConcluidos[ck] && cl.temIni && cl.temFim && !cl.fim.Before(cl.inicio) &&
+				cl.despachosAbertos == 0 && cl.revisoesAbertas == 0 && cl.bloqueiosAbertos == 0 {
 				out.USCicloDuracao = append(out.USCicloDuracao, AmostraHistogramaProjeto{
 					Projeto: ck.projeto,
 					Valor:   cl.fim.Sub(cl.inicio).Seconds(),

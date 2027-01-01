@@ -46,6 +46,7 @@ func (d *Daemon) canal(ctx context.Context, c chamados, sinalizar func()) error 
 			break
 		}
 		if err != nil {
+			d.Telemetria.RegistrarErro("canal")
 			if !Passageiro(err) {
 				return err
 			}

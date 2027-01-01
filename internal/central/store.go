@@ -58,6 +58,9 @@ type Store struct {
 	// ObservadorSQL, quando definido (usado em testes e benchmarks), recebe cada consulta SQL
 	// executada nas transações do Store.
 	ObservadorSQL func(query string)
+	// SaudeProcesso, quando definido pelo orq servidor, fornece o resumo global de saúde do
+	// processo HTTP/enriquecedor para a consulta consolidada do Gerente (US #195).
+	SaudeProcesso func() *SaudeServidorResumo
 	acompNotif    notificadorAcompanhamento
 }
 

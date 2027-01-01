@@ -140,6 +140,13 @@ func textoEstatisticasConsolidadas(w io.Writer, rel central.RelatorioEstatistica
 		}
 		fmt.Fprintf(w, "  Erros do daemon: %s\n", strings.Join(partes, ", "))
 	}
+	if srv := rel.Saude.Servidor; srv != nil {
+		fmt.Fprintf(w, "  Servidor: uptime=%s  ·  HTTP=%d (5xx=%d)\n",
+			formatarDuracaoSeg(srv.UptimeSegundos), srv.HTTPRequisicoes, srv.HTTPErros5xx)
+		for _, it := range srv.IntegracoesServidor {
+			fmt.Fprintf(w, "  Integração servidor %-8s ok=%d erro=%d\n", it.Integracao+":", it.OK, it.Erro)
+		}
+	}
 	if len(rel.Lacunas) > 0 {
 		fmt.Fprintln(w, "\nLacunas no recorte:")
 		for _, l := range rel.Lacunas {

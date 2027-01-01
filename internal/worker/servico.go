@@ -13,12 +13,13 @@ import (
 // Servico orquestra os 9 subcomandos `orq worker *`, unindo resolução Opção C,
 // fallback guiado pela Central em `sumiu`, observabilidade e montagem do envelope JSON.
 type Servico struct {
-	Env        func(string) string
-	Backends   map[string]Backend
-	Store      ConsultaCentral // opcional; nil ou offline nunca bloqueia o caminho quente
-	ConfigPath string
-	WorkDir    string
-	Now        func() time.Time
+	Env               func(string) string
+	Backends          map[string]Backend
+	Store             ConsultaCentral // opcional; nil ou offline nunca bloqueia o caminho quente
+	ConfigPath        string
+	WorkDir           string
+	Now               func() time.Time
+	TimeoutTelemetria time.Duration // teto curto do reporte best-effort (padrão 200ms)
 }
 
 func (s *Servico) agora() time.Time {
@@ -258,7 +259,8 @@ func vinculoDe(nome string, reg *central.WorkerSessao) VinculoAlvo {
 }
 
 // reportarEnvio registra a tentativa de `orq worker enviar` em modo estritamente best-effort:
-// nunca altera exit codes, nunca bloqueia o caminho quente e nunca envia texto de prompt/saída.
+// nunca altera exit codes, usa teto curto (padrão 200ms) para não atrasar o caminho quente
+// quando a Central está offline/travada e nunca envia texto de prompt/saída.
 func (s *Servico) reportarEnvio(ctx context.Context, ondaID int64, backend, harness, sinal string, ok bool, duracaoMs int64) {
 	if s.Store == nil {
 		return
@@ -267,7 +269,11 @@ func (s *Servico) reportarEnvio(ctx context.Context, ondaID int64, backend, harn
 	if !suporta {
 		return
 	}
-	rCtx, cancelar := context.WithTimeout(ctx, 2*time.Second)
+	timeout := s.TimeoutTelemetria
+	if timeout <= 0 {
+		timeout = 200 * time.Millisecond
+	}
+	rCtx, cancelar := context.WithTimeout(ctx, timeout)
 	defer cancelar()
 	_ = reg.RegistrarEnvioWorker(rCtx, central.EnvioWorkerEvento{
 		OndaID:     ondaID,

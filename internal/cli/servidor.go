@@ -136,21 +136,17 @@ quando configurado com tokens de leitura:
 				fmt.Fprintf(a.Err, "%s %s\n", time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
 			}
 			info := versaoAtual()
-			var procMet *metricas.RegistroProcesso
-			if metCfg.Ativo() {
-				procMet = metricas.NovoRegistroProcesso(metricas.InfoServidor{
-					Versao: info.Versao,
-					Schema: central.Schema(),
-					API:    api.Versao,
-				})
-			}
+			procMet := metricas.NovoRegistroProcesso(metricas.InfoServidor{
+				Versao: info.Versao,
+				Schema: central.Schema(),
+				API:    api.Versao,
+			})
+			st.SaudeProcesso = procMet.ResumoProcesso
 			u := &web.Unificado{
 				Central: &web.Servidor{St: st, Auth: auth, Porta: esc.Porta, Log: logw,
-					API: &web.InfoAPI{Versao: info.Versao, Commit: info.Commit}},
+					ObservarHTTP: procMet.ObservarHTTP,
+					API:          &web.InfoAPI{Versao: info.Versao, Commit: info.Commit}},
 				Publico: &web.Publico{Fonte: st, Log: logw},
-			}
-			if procMet != nil {
-				u.Central.ObservarHTTP = procMet.ObservarHTTP
 			}
 			var wg sync.WaitGroup
 			enrCtx, pararEnr := context.WithCancel(ctx)

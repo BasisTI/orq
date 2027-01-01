@@ -67,6 +67,17 @@ func TestPaginaEstatisticasEAPIRestPapeisCSPPrivacidade(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	st.SaudeProcesso = func() *central.SaudeServidorResumo {
+		return &central.SaudeServidorResumo{
+			UptimeSegundos:  321,
+			HTTPRequisicoes: 42,
+			HTTPErros5xx:    1,
+			IntegracoesServidor: []central.IntegracaoResumo{
+				{Integracao: "gitlab", OK: 7, Erro: 1},
+			},
+		}
+	}
+
 	auth, err := web.NovaAutenticacao(oidc.Config{Emissor: "https://kc.exemplo/realms/teste", ClientID: "orq", Segredo: "s"}, "http://127.0.0.1")
 	if err != nil {
 		t.Fatal(err)
@@ -98,8 +109,8 @@ func TestPaginaEstatisticasEAPIRestPapeisCSPPrivacidade(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &relAna); err != nil {
 		t.Fatal(err)
 	}
-	if relAna.Global || relAna.Saude.OndasAtivas != 1 {
-		t.Fatalf("Desenvolvedor viu dados globais: %+v", relAna)
+	if relAna.Global || relAna.Saude.OndasAtivas != 1 || relAna.Saude.Servidor != nil {
+		t.Fatalf("Desenvolvedor viu dados globais ou saúde do servidor: %+v", relAna)
 	}
 
 	// 2. GET /estatisticas na Central Web como Gerente (sessão com role orq-gerente no id_token)
@@ -108,7 +119,7 @@ func TestPaginaEstatisticasEAPIRestPapeisCSPPrivacidade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reqGer := httptest.NewRequest(http.MethodGet, "/estatisticas?periodo=30d", nil)
+	reqGer := httptest.NewRequest(http.MethodGet, "/estatisticas?periodo=7d", nil)
 	reqGer.AddCookie(&http.Cookie{Name: "orq_sessao", Value: sessGer})
 	recGer := httptest.NewRecorder()
 	h.ServeHTTP(recGer, reqGer)
@@ -118,6 +129,21 @@ func TestPaginaEstatisticasEAPIRestPapeisCSPPrivacidade(t *testing.T) {
 	htmlGer := recGer.Body.String()
 	if !strings.Contains(htmlGer, "perfil Gerente") || !strings.Contains(htmlGer, "<strong>2</strong>") {
 		t.Fatalf("Gerente não viu visão global com 2 ondas ativas na página /estatisticas")
+	}
+	// S2: Gerente vê a saúde do processo do servidor e integrações do servidor
+	if !strings.Contains(htmlGer, "Servidor HTTP") || !strings.Contains(htmlGer, "42 req") || !strings.Contains(htmlGer, "Integração (servidor)") {
+		t.Fatalf("Gerente não recebeu saúde do processo do servidor em /estatisticas")
+	}
+	// M1: formulário preserva periodo=7d ao filtrar projeto
+	if !strings.Contains(htmlGer, `<input type="hidden" name="periodo" value="7d">`) {
+		t.Fatalf("formulário não preservou periodo=7d em campo oculto")
+	}
+	reqGerFiltro := httptest.NewRequest(http.MethodGet, "/estatisticas?periodo=7d&projeto=orq", nil)
+	reqGerFiltro.AddCookie(&http.Cookie{Name: "orq_sessao", Value: sessGer})
+	recGerFiltro := httptest.NewRecorder()
+	h.ServeHTTP(recGerFiltro, reqGerFiltro)
+	if recGerFiltro.Code != http.StatusOK || !strings.Contains(recGerFiltro.Body.String(), `<input type="hidden" name="periodo" value="7d">`) {
+		t.Fatalf("filtro projeto=orq perdeu periodo=7d: status=%d", recGerFiltro.Code)
 	}
 
 	// 3. GET /estatisticas na Central Web (sessão web da Ana — Desenvolvedor)
@@ -133,6 +159,9 @@ func TestPaginaEstatisticasEAPIRestPapeisCSPPrivacidade(t *testing.T) {
 		t.Fatalf("GET /estatisticas = %d: %s", recWeb.Code, recWeb.Body.String())
 	}
 	html := recWeb.Body.String()
+	if strings.Contains(html, "Servidor HTTP") || strings.Contains(html, "Integração (servidor)") {
+		t.Fatalf("Desenvolvedor não deve ver saúde global do processo do servidor")
+	}
 	if !strings.Contains(html, `href="/estatisticas" aria-current="page"`) {
 		t.Fatalf("link Estatísticas no cabeçalho sem aria-current=page")
 	}

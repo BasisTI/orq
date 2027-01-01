@@ -71,9 +71,45 @@ type Familia struct {
 	Histogramas []HistogramaSerie
 }
 
-// NegociarFormato decide entre OpenMetrics 1.0 e Prometheus 0.0.4 a partir do cabeçalho Accept.
+// NegociarFormato decide entre OpenMetrics 1.0 e Prometheus 0.0.4 a partir do cabeçalho Accept,
+// respeitando pesos q= (ex.: application/openmetrics-text;q=0 não seleciona OpenMetrics).
 func NegociarFormato(accept string) (openMetrics bool, contentType string) {
-	if strings.Contains(strings.ToLower(accept), "application/openmetrics-text") {
+	if strings.TrimSpace(accept) == "" {
+		return false, ContentTypePrometheus
+	}
+	qOM := -1.0
+	qProm := -1.0
+	for _, parte := range strings.Split(accept, ",") {
+		partes := strings.Split(parte, ";")
+		media := strings.ToLower(strings.TrimSpace(partes[0]))
+		if media == "" {
+			continue
+		}
+		q := 1.0
+		for _, p := range partes[1:] {
+			k, v, ok := strings.Cut(p, "=")
+			if !ok || !strings.EqualFold(strings.TrimSpace(k), "q") {
+				continue
+			}
+			if parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+				q = parsed
+			}
+		}
+		if q < 0 {
+			q = 0
+		}
+		switch media {
+		case "application/openmetrics-text":
+			if q > qOM {
+				qOM = q
+			}
+		case "text/plain", "*/*":
+			if q > qProm {
+				qProm = q
+			}
+		}
+	}
+	if qOM > 0 && qOM >= qProm {
 		return true, ContentTypeOpenMetrics
 	}
 	return false, ContentTypePrometheus
