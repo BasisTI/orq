@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>orq — Central de US para orquestração multiagente</title>
-  <meta name="description" content="CLI em Go, daemon, TUI e Central Web (PostgreSQL + OIDC) para coordenar ondas de User Stories com múltiplos agentes de código, revisão independente e governança humana.">
+  <meta name="description" content="CLI em Go (orq e orq worker), daemon e Central Web (PostgreSQL + OIDC) para coordenar ondas de User Stories com múltiplos harnesses oficiais, revisão independente e governança configurável.">
   <link rel="icon" type="image/png" href="./assets/orq-icon.png">
   <link rel="stylesheet" href="./styles.css">
 </head>
@@ -22,7 +22,8 @@
       <nav class="nav-desktop" aria-label="Navegação principal">
         <a class="nav-link" href="#visao-geral">Visão geral</a>
         <a class="nav-link" href="#arquitetura">Arquitetura</a>
-        <a class="nav-link" href="#papeis">Papéis e integrações</a>
+        <a class="nav-link" href="#papeis">Papéis e skill</a>
+        <a class="nav-link" href="#configuracao">Configuração</a>
         <a class="nav-link" href="#guia-rapido">Guia rápido</a>
         <a class="nav-link" href="#comandos">CLI</a>
         <a class="nav-link" href="#licenca">Licença</a>
@@ -38,7 +39,8 @@
     <nav id="nav-mobile" class="nav-mobile" aria-label="Navegação móvel">
       <a class="nav-link" href="#visao-geral">Visão geral</a>
       <a class="nav-link" href="#arquitetura">Arquitetura</a>
-      <a class="nav-link" href="#papeis">Papéis e integrações</a>
+      <a class="nav-link" href="#papeis">Papéis e skill</a>
+      <a class="nav-link" href="#configuracao">Configuração</a>
       <a class="nav-link" href="#guia-rapido">Guia rápido</a>
       <a class="nav-link" href="#comandos">CLI</a>
       <a class="nav-link" href="#licenca">Licença</a>
@@ -50,20 +52,20 @@
     <section id="visao-geral" class="hero">
       <div class="container hero-grid">
         <div>
-          <h1>Orquestre ondas de User Stories com múltiplos agentes e governança humana</h1>
+          <h1>Orquestre ondas de User Stories com múltiplos harnesses oficiais e governança configurável</h1>
           <p class="hero-lead">
-            O <strong>orq</strong> é uma Central de US em Go (CLI, daemon, TUI e servidor web sobre PostgreSQL + OIDC) feita para coordenar múltiplos agentes e harnesses de código, garantir revisão independente entre famílias distintas de modelos e concentrar MRs, specs e pendências humanas num único painel.
+            O <strong>orq</strong> é uma Central de US em Go (CLI, daemon e Central Web sobre PostgreSQL + OIDC) que aciona nativamente múltiplos harnesses oficiais — como <strong>Codex</strong>, <strong>Antigravity (<code>agy</code>)</strong>, <strong>Claude Code</strong> e <strong>OpenCode</strong>. Assim você usa seus próprios planos e assinaturas (Google AI, ChatGPT, OpenCode Go, etc.) pela ferramenta oficial de cada provedor, <strong>sem proxies nem risco de banimento</strong>, combinando famílias distintas na revisão independente e concentrando MRs, specs e pendências num único painel.
           </p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="#guia-rapido">Começar agora</a>
-            <a class="btn btn-secondary" href="#arquitetura">Ver arquitetura</a>
+            <a class="btn btn-secondary" href="#configuracao">Ver configuração</a>
             <a class="btn btn-secondary" href="https://github.com/BasisTI/orq" rel="noopener noreferrer">Repositório no GitHub</a>
           </div>
           <div class="hero-badges" aria-label="Características principais">
-            <span class="badge badge-info">Go sem cgo</span>
-            <span class="badge badge-ok">PostgreSQL + OIDC</span>
+            <span class="badge badge-info">Harnesses oficiais nativos</span>
+            <span class="badge badge-ok">Planos nativos sem proxy</span>
             <span class="badge badge-mr">Revisão entre famílias</span>
-            <span class="badge badge-warn">Merge humano em main</span>
+            <span class="badge badge-neutral">PostgreSQL + OIDC</span>
           </div>
         </div>
 
@@ -110,44 +112,44 @@
 
         <div class="cards-grid">
           <article class="card card-accent-0">
-            <h3>Ondas com autonomia controlada</h3>
+            <h3>Harnesses oficiais com seus próprios planos</h3>
             <p>
-              Cada onda agrupa User Stories com dependências explícitas, ordem (<code>livre</code> ou <code>estrita</code>) e limite de autonomia (<code>até plano</code>, <code>até mr-pronta</code> ou <code>até merge</code>). Na branch <code>main</code>, o merge humano é preservado por invariante.
+              Aciona nativamente <strong>Codex</strong>, <strong>Antigravity (<code>agy</code>)</strong>, <strong>Claude Code</strong> e <strong>OpenCode</strong> diretamente na máquina do operador. Você aproveita suas assinaturas nativas (Google AI, ChatGPT, OpenCode Go, etc.) pela ferramenta oficial de cada provedor, <strong>sem proxies nem risco de banimento</strong>.
             </p>
           </article>
 
           <article class="card card-accent-1">
+            <h3>Ondas com autonomia configurável</h3>
+            <p>
+              Cada onda agrupa User Stories com dependências explícitas, ordem (<code>livre</code> ou <code>estrita</code>) e limite de autonomia (<code>até plano</code>, <code>até mr-pronta</code> ou <code>até merge</code>). A política <code>merge_automatico</code> em <code>config/orquestrador.toml</code> autoriza merge automático apenas nas branches listadas quando todas as pré-condições valem no head — preservando merge humano por padrão.
+            </p>
+          </article>
+
+          <article class="card card-accent-2">
             <h3>Revisão independente entre famílias</h3>
             <p>
               No despacho e nas transições entre implementação e revisão, o <code>orq</code> exclui automaticamente as famílias de modelos de todos os executores do delta na seleção do revisor, exigindo parecer válido no SHA atual antes de liberar a PR.
             </p>
           </article>
 
-          <article class="card card-accent-2">
-            <h3>Painel único de MRs e pendências</h3>
+          <article class="card card-accent-3">
+            <h3>Central Web e CLI unificadas</h3>
             <p>
-              A Central Web e a TUI consolidam ondas, status das US, pipelines, aprovação de MRs, specs versionadas e pendências (dúvidas, autorizações, decisões e validações) respondíveis pelo navegador — avisando o coordenador na máquina de origem.
+              A Central Web consolida ondas, status das US, pipelines, aprovação de MRs, specs versionadas e pendências (dúvidas, autorizações, decisões e validações) respondíveis pelo navegador — enquanto a CLI (<code>orq</code> e <code>orq worker</code>) opera o despacho e o controle local dos workers.
             </p>
           </article>
 
-          <article class="card card-accent-3">
+          <article class="card card-accent-0">
             <h3>Despacho idempotente e recuperável</h3>
             <p>
               <code>orq despacho plano|executar|transicao</code> serializa efeitos com chave idempotente e hash de conteúdo, preserva worktrees e commits locais em falhas parciais e evita reenvio cego em entregas incertas.
             </p>
           </article>
 
-          <article class="card card-accent-0">
-            <h3>Estado auditável e dado honesto</h3>
-            <p>
-              Toda escrita na Central roda numa transação PostgreSQL curta gravando evento no diário na mesma transação. Se uma máquina fica offline, dados de cache aparecem marcados como <code>vencido</code>, nunca fingindo ser atuais.
-            </p>
-          </article>
-
           <article class="card card-accent-2">
-            <h3>Limpeza segura pós-merge</h3>
+            <h3>Estado auditável e limpeza segura</h3>
             <p>
-              Cada US registra worktrees, panes, branches e rótulos Docker em <code>recursos.json</code>. Após o merge, <code>orq limpar</code> (e a limpeza automática do daemon) remove apenas os recursos rastreados e conferidos, com suporte a <code>--dry-run</code>.
+              Toda escrita na Central roda numa transação PostgreSQL gravando evento no diário; cache offline aparece como <code>vencido</code>. Após o merge, <code>orq limpar</code> (com <code>--dry-run</code>) remove apenas worktrees, panes, branches e rótulos Docker rastreados em <code>recursos.json</code>.
             </p>
           </article>
         </div>
@@ -166,7 +168,7 @@
         <div class="diagram-box">
           <svg class="svg-diagram" viewBox="0 0 920 340" role="img" aria-labelledby="diag-arq-titulo diag-arq-desc">
             <title id="diag-arq-titulo">Arquitetura do orq entre máquina do operador e servidor central</title>
-            <desc id="diag-arq-desc">Diagrama mostrando CLI, TUI, daemon, Herdr ou Herdr Desktop, forjas GitLab e GitHub, Taiga e ai-memory na máquina do operador conectando por HTTPS API v1 ao orq servidor, que usa PostgreSQL, OIDC e expõe a Central Web e links públicos de spec.</desc>
+            <desc id="diag-arq-desc">Diagrama mostrando CLI orq e orq worker, daemon, Herdr ou Herdr Desktop, forjas GitLab e GitHub, Taiga e ai-memory na máquina do operador conectando por HTTPS API v1 ao orq servidor, que usa PostgreSQL, OIDC e expõe a Central Web e links públicos de spec.</desc>
             <defs>
               <marker id="arrow-primary" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
                 <path d="M 0 1 L 10 5 L 0 9 z" class="svg-arrow-head"></path>
@@ -182,9 +184,9 @@
             <text x="32" y="59" class="svg-sub">Credenciais locais · worktrees · panes · sem porta exposta</text>
 
             <rect x="32" y="76" width="182" height="66" rx="8" class="svg-box"></rect>
-            <text x="44" y="100" class="svg-title">CLI orq &amp; orq tui</text>
-            <text x="44" y="118" class="svg-sub">Comandos, despacho, pré-voo,</text>
-            <text x="44" y="132" class="svg-sub">limpeza e painel no terminal</text>
+            <text x="44" y="100" class="svg-title">CLI orq &amp; orq worker</text>
+            <text x="44" y="118" class="svg-sub">Comandos, despacho, workers,</text>
+            <text x="44" y="132" class="svg-sub">pré-voo e limpeza pós-merge</text>
 
             <rect x="230" y="76" width="190" height="66" rx="8" class="svg-box"></rect>
             <text x="242" y="100" class="svg-title">orq daemon</text>
@@ -252,7 +254,7 @@
         <div class="diagram-box">
           <svg class="svg-diagram" viewBox="0 0 920 185" role="img" aria-labelledby="diag-fluxo-titulo diag-fluxo-desc">
             <title id="diag-fluxo-titulo">Fluxo de uma User Story dentro da onda</title>
-            <desc id="diag-fluxo-desc">Sequência em seis etapas: pré-voo e classificação, spec e plano, despacho para executor em worktree isolado, revisão independente por família distinta, validação e pendências humanas, merge humano e limpeza.</desc>
+            <desc id="diag-fluxo-desc">Sequência em seis etapas: pré-voo e classificação, spec e plano, despacho para executor em worktree isolado, revisão independente por família distinta, validação e pendências humanas, merge sob política configurável e limpeza.</desc>
             <defs>
               <marker id="arrow-flow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
                 <path d="M 0 1 L 10 5 L 0 9 z" class="svg-arrow-head"></path>
@@ -301,8 +303,8 @@
 
             <rect x="794" y="28" width="114" height="96" rx="8" class="svg-box-navy"></rect>
             <text x="806" y="54" class="svg-title-inv">6. Merge</text>
-            <text x="806" y="74" class="svg-sub-inv">merge humano</text>
-            <text x="806" y="90" class="svg-sub-inv">em main e</text>
+            <text x="806" y="74" class="svg-sub-inv">política por</text>
+            <text x="806" y="90" class="svg-sub-inv">branch e</text>
             <text x="806" y="106" class="svg-sub-inv">orq limpar</text>
 
             <!-- Loop de retorno da revisão para o executor -->
@@ -310,14 +312,14 @@
             <text x="469" y="174" text-anchor="middle" class="svg-sub">Achado bloqueante/sério retorna com rastreio de recorrência e variantes</text>
           </svg>
           <p class="diagram-caption">
-            Fluxo típico de uma US na onda: transições entre execução e revisão registram relatório validado, protegem o SHA aprovado e preservam o merge humano em <code>main</code>.
+            Fluxo típico de uma US na onda: transições entre execução e revisão registram relatório validado, protegem o SHA aprovado e aplicam a política configurável de merge por branch (preservando merge humano por padrão).
           </p>
         </div>
 
         <div class="split-list">
           <div class="split-item">
-            <div class="split-item-key">CLI <code>orq</code></div>
-            <div class="split-item-val">Binário único em Go (cobra, sem cgo). Detecta terminal automaticamente: saída legível em texto no TTY e JSON estruturado fora dele (<code>--output json|text</code>), com envelope de erro padronizado (<code>code</code>, <code>cause</code>, <code>recovery</code>).</div>
+            <div class="split-item-key">CLI <code>orq</code> &amp; <code>orq worker</code></div>
+            <div class="split-item-val">Binário único em Go (cobra, sem cgo). Detecta terminal automaticamente: saída legível em texto no TTY e JSON estruturado fora dele (<code>--output json|text</code>), com envelope de erro padronizado (<code>code</code>, <code>cause</code>, <code>recovery</code>). O grupo <code>orq worker</code> abstrai a operação de workers entre <code>herdr</code> TUI e <code>hc</code> (Herdr Desktop).</div>
           </div>
           <div class="split-item">
             <div class="split-item-key">Daemon <code>orq daemon</code></div>
@@ -327,10 +329,6 @@
             <div class="split-item-key">Servidor <code>orq servidor</code></div>
             <div class="split-item-val">Único componente que abre o PostgreSQL. Serve a Central Web (SSR com <code>html/template</code> + htmx, sem inline script), a API RPC/snapshot e os links públicos somente leitura de specs (<code>/s/&lt;código&gt;</code>, guardados apenas como hash).</div>
           </div>
-          <div class="split-item">
-            <div class="split-item-key">TUI &amp; Workspace Central</div>
-            <div class="split-item-val"><code>orq tui</code> (Bubble Tea v2 + Lip Gloss v2) mostra as ondas e pendências no terminal, e <code>orq central abrir</code> monta um workspace com um pane por coordenador com onda aberta.</div>
-          </div>
         </div>
       </div>
     </section>
@@ -338,9 +336,9 @@
     <section id="papeis" class="section section-surface" aria-labelledby="titulo-papeis">
       <div class="container">
         <div class="section-header">
-          <h2 id="titulo-papeis">Papéis da orquestração e integrações</h2>
+          <h2 id="titulo-papeis">Papéis, harnesses oficiais e skill <code>orquestrador</code></h2>
           <p>
-            A skill <code>orquestrador</code> separa responsabilidades entre papéis bem definidos e integra o <code>orq</code> às ferramentas que a equipe já utiliza no dia a dia.
+            A skill <code>orquestrador</code> separa responsabilidades entre papéis bem definidos, conduz o início guiado com <code>/orquestrador init</code> e aciona múltiplos harnesses oficiais de código integrados às ferramentas que a equipe já usa no dia a dia.
           </p>
         </div>
 
@@ -366,6 +364,24 @@
           </article>
         </div>
 
+        <h3 class="subsection-title">Harnesses oficiais nativos e skill <code>orquestrador</code></h3>
+
+        <div class="cards-grid cards-grid-2">
+          <article class="card card-accent-0">
+            <h3>Múltiplos harnesses, seus próprios planos, sem proxy</h3>
+            <p>
+              O <code>orq</code> aciona diretamente os CLIs oficiais de cada provedor — como <strong>Codex</strong>, <strong>Antigravity (<code>agy</code>)</strong>, <strong>Claude Code</strong> e <strong>OpenCode</strong>. Cada worker roda autenticado na ferramenta oficial da sua assinatura (Google AI, ChatGPT, OpenCode Go, etc.), <strong>sem proxies nem risco de banimento</strong>, habilitando revisão cruzada real entre famílias distintas de modelos.
+            </p>
+          </article>
+
+          <article class="card card-accent-1">
+            <h3>Skill <code>orquestrador</code> e <code>/orquestrador init</code></h3>
+            <p>
+              A skill <code>orquestrador</code> ensina o agente coordenador a operar o <code>orq</code> por política declarativa. Com <code>/orquestrador init</code>, o coordenador conduz um início guiado — conferindo o projeto, o épico opcional e a prontidão do ambiente antes de abrir a onda — e passa a aceitar instruções em linguagem natural.
+            </p>
+          </article>
+        </div>
+
         <h3 class="subsection-title">Integrações suportadas</h3>
 
         <div class="cards-grid">
@@ -387,7 +403,100 @@
       </div>
     </section>
 
-    <section id="guia-rapido" class="section" aria-labelledby="titulo-guia">
+    <section id="configuracao" class="section" aria-labelledby="titulo-configuracao">
+      <div class="container">
+        <div class="section-header">
+          <h2 id="titulo-configuracao">Configuração declarativa do coordenador</h2>
+          <p>
+            A política de projetos, harnesses, aliases, seleção de modelos, autonomia de merge e limites operacionais fica declarada em TOML — separando o padrão compartilhado da equipe das sobrescritas locais de cada máquina.
+          </p>
+        </div>
+
+        <div class="cards-grid cards-grid-2">
+          <article class="card card-accent-0">
+            <h3><code>config/orquestrador.toml</code> (compartilhado)</h3>
+            <p>
+              Versionado com o fluxo da equipe. Define os <strong>projetos</strong> (<code>caminho</code>, <code>branch_base</code>, <code>fluxo</code> e rastreio), os <strong><code>[aliases.*]</code></strong> (harness, modelo, esforço e <code>familia</code>), as cadeias <strong><code>[[selecao]]</code></strong> (incluindo fallback e escalada por recorrência técnica), as políticas de <strong><code>[autonomia]</code></strong> e <strong><code>[projetos.&lt;p&gt;.autonomia]</code></strong> (<code>merge_automatico</code>, <code>transicoes_automaticas</code>, <code>acoes_automaticas</code>) e os <strong><code>[limites]</code></strong> (<code>max_executores</code>, <code>max_revisores</code>, etc.).
+            </p>
+          </article>
+
+          <article class="card card-accent-2">
+            <h3><code>config/orquestrador.local.toml</code> (sobrescrita local)</h3>
+            <p>
+              Opcional e específico da máquina ou do operador. Sobrepõe o arquivo principal com regra previsível: <strong>chaves escalares sobrescrevem</strong> e <strong>listas substituem</strong>. Ideal para ajustar caminhos locais, limites de concorrência ou preferências de harness sem tocar na configuração versionada.
+            </p>
+          </article>
+        </div>
+
+        <h3 class="subsection-title">Exemplo ilustrativo de política</h3>
+
+        <div class="code-block">
+          <div class="code-head">
+            <span>toml — config/orquestrador.toml (trecho genérico)</span>
+            <button class="copy-btn" type="button" data-copy-target="cmd-config-toml">Copiar</button>
+          </div>
+          <pre><code id="cmd-config-toml">[limites]
+max_executores = 2
+max_revisores = 2
+
+[autonomia]
+merge_automatico = [] # merge humano por padrão
+transicoes_automaticas = true
+acoes_automaticas = ["registrar_mr", "disparar_revisao"]
+
+[projetos.minha-app]
+caminho = "/caminho/para/repos/minha-app"
+branch_base = "main"
+fluxo = "padrao"
+rastreio = "taiga"
+
+[projetos.minha-app.autonomia]
+# Libera merge automático somente nas branches autorizadas e com todas
+# as pré-condições válidas no head (revisão aprovada no SHA, CI verde, sem draft/conflito)
+merge_automatico = ["develop"]
+
+[aliases.impl_padrao]
+harness = "agy"
+modelo = "modelo-a-medium"
+esforco = "medium"
+familia = "familia-a"
+
+[aliases.rev_padrao]
+harness = "codex"
+modelo = "modelo-b-high"
+esforco = "high"
+familia = "familia-b"
+
+[[selecao]]
+papel = "implementacao"
+complexidade = "media"
+cadeia = ["impl_padrao", "impl_fallback"]
+escalada_recorrencia = "impl_forte"
+
+[[selecao]]
+papel = "revisao"
+complexidade = "media"
+cadeia = ["rev_padrao", "rev_fallback"]</code></pre>
+        </div>
+
+        <div class="code-block">
+          <div class="code-head">
+            <span>toml — config/orquestrador.local.toml (sobrescrita local da máquina)</span>
+            <button class="copy-btn" type="button" data-copy-target="cmd-config-local-toml">Copiar</button>
+          </div>
+          <pre><code id="cmd-config-local-toml">[limites]
+max_executores = 1 # escalar sobrescreve o padrão compartilhado
+
+[projetos.minha-app]
+caminho = "/home/operador/repos/minha-app"
+
+[projetos.minha-app.autonomia]
+merge_automatico = [] # lista substitui a lista base nesta máquina</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="guia-rapido" class="section section-surface" aria-labelledby="titulo-guia">
       <div class="container">
         <div class="section-header">
           <h2 id="titulo-guia">Guia rápido (Getting Started)</h2>
@@ -472,6 +581,19 @@ orq version</code></pre>
 
         <h3 class="subsection-title">Primeiros passos na máquina do operador</h3>
 
+        <aside class="callout" aria-label="Uso guiado com a skill orquestrador">
+          <p class="callout-title">Operação em linguagem natural com a skill <code>orquestrador</code></p>
+          <p>
+            No dia a dia você não precisa digitar cada subcomando manualmente: inicie a sessão do agente coordenador com <code>/orquestrador init</code> (que confere o projeto, o épico opcional e a prontidão do ambiente) e dê a ordem em linguagem natural, por exemplo:
+          </p>
+          <blockquote class="callout-quote">
+            “Crie uma Onda com as US 101 e 102 até o merge com par padrão”
+          </blockquote>
+          <p>
+            O coordenador consulta <code>config/orquestrador.toml</code>, cria a onda no <code>orq</code>, executa o pré-voo, despacha executores e revisores de famílias distintas e só interrompe você na Central Web quando houver pendência humana ou merge fora da lista autorizada.
+          </p>
+        </aside>
+
         <ol class="steps-list">
           <li class="step-card">
             <span class="step-num">1</span>
@@ -519,13 +641,13 @@ orq despacho plano meu-projeto/101</code></pre>
           <li class="step-card">
             <span class="step-num">4</span>
             <h3>Acompanhe, responda pendências e limpe</h3>
-            <p>Acompanhe pela Central Web ou TUI, responda pendências humanas e remova worktrees e containers rotulados após o merge.</p>
+            <p>Acompanhe a onda pela Central Web ou pela CLI, responda pendências humanas e remova worktrees e containers rotulados após o merge.</p>
             <div class="code-block">
               <div class="code-head">
                 <span>bash</span>
                 <button class="copy-btn" type="button" data-copy-target="cmd-step-4">Copiar</button>
               </div>
-              <pre><code id="cmd-step-4">orq tui
+              <pre><code id="cmd-step-4">orq onda ver
 orq pend list --abertas
 orq limpar meu-projeto/101 --dry-run</code></pre>
             </div>
@@ -534,7 +656,7 @@ orq limpar meu-projeto/101 --dry-run</code></pre>
       </div>
     </section>
 
-    <section id="comandos" class="section section-surface" aria-labelledby="titulo-comandos">
+    <section id="comandos" class="section" aria-labelledby="titulo-comandos">
       <div class="container">
         <div class="section-header">
           <h2 id="titulo-comandos">Mapa rápido da CLI</h2>
@@ -569,6 +691,10 @@ orq limpar meu-projeto/101 --dry-run</code></pre>
                 <td>Planejamento somente leitura, despacho idempotente/recuperável e transição entre execução e revisão independente.</td>
               </tr>
               <tr>
+                <td><code>orq worker abrir | enviar | estado | ler | listar | fechar | tecla | renomear | capacidades</code></td>
+                <td>Controla workers de agentes (terminal, envio de prompt, leitura de saída e ciclo de vida) abstraindo <code>herdr</code> TUI e <code>hc</code> (Herdr Desktop).</td>
+              </tr>
+              <tr>
                 <td><code>orq mr add | rm | precondicao</code></td>
                 <td>Vincula PRs/MRs (GitHub e GitLab) às US e sinaliza pré-condições de Draft.</td>
               </tr>
@@ -581,8 +707,8 @@ orq limpar meu-projeto/101 --dry-run</code></pre>
                 <td>Gerencia pendências humanas (dúvidas, autorizações, decisões e validações) sincronizadas com a Central Web.</td>
               </tr>
               <tr>
-                <td><code>orq snapshot | diario | tui | central abrir</code></td>
-                <td>Snapshot JSON versionado, histórico de eventos auditável, painel no terminal e workspace da Central.</td>
+                <td><code>orq snapshot | diario | central abrir</code></td>
+                <td>Snapshot JSON versionado, histórico de eventos auditável e abertura do workspace da Central.</td>
               </tr>
               <tr>
                 <td><code>orq servidor | daemon | login | doctor | upgrade</code></td>
@@ -598,7 +724,7 @@ orq limpar meu-projeto/101 --dry-run</code></pre>
       </div>
     </section>
 
-    <section id="licenca" class="section" aria-labelledby="titulo-licenca">
+    <section id="licenca" class="section section-surface" aria-labelledby="titulo-licenca">
       <div class="container">
         <div class="section-header">
           <h2 id="titulo-licenca">Licença aberta e contribuição</h2>
