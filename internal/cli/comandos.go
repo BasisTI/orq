@@ -452,7 +452,61 @@ diário.`,
 	adicionar.Flags().StringVar(&projetoAdd, "projeto", "", "slug do projeto Taiga das US sem projeto (padrão: o do coordenador)")
 	adicionar.Flags().StringVar(&apos, "apos", "", "põe as US logo depois desta, que já está na onda (padrão: no fim)")
 
-	cmd.AddCommand(criar, adicionar, ver, list, proxima, a.ondaContextoCmd(), a.ondaAcompanharCmd(), a.ondaEsperarCmd(), encerrar)
+	var motivoPausa string
+	pausar := &cobra.Command{
+		Use:   "pausar [<id>]",
+		Short: "Pausa uma onda aberta, suspendendo avisos de inatividade, vigilância e wakeup",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			o, err := a.ondaArg(cmd, args)
+			if err != nil {
+				return err
+			}
+			coord, err := a.coordOpcional(ctx, a.st)
+			if err != nil {
+				return err
+			}
+			nome := ""
+			if coord != nil {
+				nome = coord.Nome
+			}
+			atual, err := a.st.PausarOnda(ctx, nome, o.ID, motivoPausa)
+			if err != nil {
+				return err
+			}
+			return a.emit(atual, func(w io.Writer) error { return textoOndaResumo(w, atual) })
+		},
+	}
+	pausar.Flags().StringVar(&motivoPausa, "motivo", "", "motivo opcional da pausa (até 200 caracteres)")
+
+	retomar := &cobra.Command{
+		Use:   "retomar [<id>]",
+		Short: "Retoma manualmente uma onda pausada e reinicia o relógio de inatividade",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			o, err := a.ondaArg(cmd, args)
+			if err != nil {
+				return err
+			}
+			coord, err := a.coordOpcional(ctx, a.st)
+			if err != nil {
+				return err
+			}
+			nome := ""
+			if coord != nil {
+				nome = coord.Nome
+			}
+			atual, err := a.st.RetomarOnda(ctx, nome, o.ID)
+			if err != nil {
+				return err
+			}
+			return a.emit(atual, func(w io.Writer) error { return textoOndaResumo(w, atual) })
+		},
+	}
+
+	cmd.AddCommand(criar, adicionar, ver, list, proxima, a.ondaContextoCmd(), a.ondaAcompanharCmd(), a.ondaEsperarCmd(), pausar, retomar, encerrar)
 	return cmd
 }
 

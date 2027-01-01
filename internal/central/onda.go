@@ -39,6 +39,12 @@ type Onda struct {
 	Esforco        *string `json:"esforco"` // nível de esforço do coordenador da onda
 	CriadaEm       string  `json:"criada_em"`
 	EncerradaEm    *string `json:"encerrada_em"`
+	// Campos de pausa explícita e monitoramento de inatividade (US #194; aditivos no snapshot v1).
+	PausadaEm         *string          `json:"pausada_em,omitempty"`
+	PausaMotivo       *string          `json:"pausa_motivo,omitempty"`
+	PausadaPor        *string          `json:"pausada_por,omitempty"`
+	UltimaAtividadeEm *string          `json:"ultima_atividade_em,omitempty"`
+	Inatividade       *InatividadeOnda `json:"inatividade"`
 	// Dono é quem criou a onda; nulo só em onda anterior aos usuários.
 	Dono *Usuario `json:"dono"`
 	// Maquina é onde a onda executa: a de criação. Nula só em onda anterior às máquinas. Com ela
@@ -717,7 +723,14 @@ func (s *Store) EncerrarOnda(ctx context.Context, coord string, id int64) (Onda,
 		if err := s.encerrarEsperasTx(ctx, tx, id, dono, "onda encerrada", ""); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE onda SET encerrada_em = ? WHERE id = ?`, s.agora(), id); err != nil {
+		if err := s.resolverInatividadeAbertaTx(ctx, tx, id, valorOu(coord, dono), "onda_encerrada", ""); err != nil {
+			return err
+		}
+		qEnc := `UPDATE onda SET encerrada_em = ? WHERE id = ?`
+		if s.ultima >= 39 {
+			qEnc = `UPDATE onda SET encerrada_em = ?, pausada_em = NULL, pausa_motivo = NULL, pausada_por = NULL WHERE id = ?`
+		}
+		if _, err := tx.ExecContext(ctx, qEnc, s.agora(), id); err != nil {
 			return err
 		}
 		return s.registrar(ctx, tx, evento{coordenador: valorOu(coord, dono), ondaID: id, tipo: "onda.encerrar", detalhe: map[string]any{}})
@@ -751,7 +764,14 @@ func (s *Store) EncerrarOndaSePronta(ctx context.Context, coord string, id int64
 		if err := s.encerrarEsperasTx(ctx, tx, id, os[0].Coordenador, "onda encerrada", ""); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE onda SET encerrada_em = ? WHERE id = ?`, s.agora(), id); err != nil {
+		if err := s.resolverInatividadeAbertaTx(ctx, tx, id, valorOu(coord, os[0].Coordenador), "onda_encerrada", ""); err != nil {
+			return err
+		}
+		qEnc := `UPDATE onda SET encerrada_em = ? WHERE id = ?`
+		if s.ultima >= 39 {
+			qEnc = `UPDATE onda SET encerrada_em = ?, pausada_em = NULL, pausa_motivo = NULL, pausada_por = NULL WHERE id = ?`
+		}
+		if _, err := tx.ExecContext(ctx, qEnc, s.agora(), id); err != nil {
 			return err
 		}
 		encerrada = true
@@ -957,9 +977,15 @@ func (s *Store) carregarOndasComPanesCoord(ctx context.Context, q querier, claus
 	if s.ultima < 37 {
 		colsOnda = `'herdr', '', '', NULL::BIGINT`
 	}
+	colsPausa := `o.pausada_em, o.pausa_motivo, COALESCE(up.nome, o.pausada_por), COALESCE(o.ultima_atividade_em, o.criada_em)`
+	joinPausa := ` LEFT JOIN usuario up ON up.id = o.pausada_por`
+	if s.ultima < 39 {
+		colsPausa = `NULL::TEXT, NULL::TEXT, NULL::TEXT, o.criada_em`
+		joinPausa = ``
+	}
 	rows, err := q.QueryContext(ctx, `SELECT o.id, o.coordenador, o.titulo, o.nome, o.autorizacao_ate, o.ordem,
 		COALESCE(o.modelo, c.modelo), CASE WHEN o.modelo IS NOT NULL THEN o.esforco ELSE c.esforco END,
-		o.criada_em, o.encerrada_em, u.id, u.nome, o.maquina_id, `+colsOnda+`,
+		o.criada_em, o.encerrada_em, u.id, u.nome, o.maquina_id, `+colsOnda+`, `+colsPausa+`,
 		CASE
 			WHEN c.registrado_por IS NOT NULL AND o.dono_id IS NOT NULL AND c.registrado_por <> o.dono_id THEN NULL
 			WHEN o.maquina_id IS NOT NULL THEN CASE
@@ -971,7 +997,7 @@ func (s *Store) carregarOndasComPanesCoord(ctx context.Context, q querier, claus
 		FROM (SELECT * FROM onda `+clause+`) o
 		LEFT JOIN coordenador c ON c.nome = o.coordenador
 		LEFT JOIN coordenador_maquina cm ON cm.coordenador = c.nome AND cm.maquina_id = o.maquina_id
-		LEFT JOIN usuario u ON u.id = o.dono_id WHERE TRUE`+filtro+` ORDER BY o.id`, append(args, extra...)...)
+		LEFT JOIN usuario u ON u.id = o.dono_id`+joinPausa+` WHERE TRUE`+filtro+` ORDER BY o.id`, append(args, extra...)...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -981,7 +1007,7 @@ func (s *Store) carregarOndasComPanesCoord(ctx context.Context, q querier, claus
 		var o Onda
 		var nome, donoID, donoNome, paneCoord *string
 		var maquina *int64
-		if err := rows.Scan(&o.ID, &o.Coordenador, &o.Titulo, &nome, &o.AutorizacaoAte, &o.Ordem, &o.Modelo, &o.Esforco, &o.CriadaEm, &o.EncerradaEm, &donoID, &donoNome, &maquina, &o.Runtime, &o.CanalRuntime, &o.CoreID, &o.VinculoInstanciaID, &paneCoord); err != nil {
+		if err := rows.Scan(&o.ID, &o.Coordenador, &o.Titulo, &nome, &o.AutorizacaoAte, &o.Ordem, &o.Modelo, &o.Esforco, &o.CriadaEm, &o.EncerradaEm, &donoID, &donoNome, &maquina, &o.Runtime, &o.CanalRuntime, &o.CoreID, &o.VinculoInstanciaID, &o.PausadaEm, &o.PausaMotivo, &o.PausadaPor, &o.UltimaAtividadeEm, &paneCoord); err != nil {
 			rows.Close()
 			return nil, nil, err
 		}
@@ -1024,6 +1050,9 @@ func (s *Store) carregarOndasComPanesCoord(ctx context.Context, q querier, claus
 			return nil, nil, err
 		}
 		os[i].Mensagens = ms
+	}
+	if err := s.projetarInatividadeOndas(ctx, q, os); err != nil {
+		return nil, nil, err
 	}
 	return os, panes, nil
 }

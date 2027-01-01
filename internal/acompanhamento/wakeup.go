@@ -286,7 +286,7 @@ func (d *Despertador) Ciclo(ctx context.Context) error {
 
 		var pendentes []entregaPendenteWakeup
 		for _, o := range coord.Ondas {
-			if o.EncerradaEm != nil {
+			if o.EncerradaEm != nil || o.PausadaEm != nil {
 				continue
 			}
 			entregas, errQ := d.reconciliarTodasEntregasOnda(ctx, coord.Nome, o.ID)

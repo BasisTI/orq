@@ -367,6 +367,11 @@ type OndaVista struct {
 	Limite                               string // "até mr-pronta · estrita"
 	Href                                 string // diário
 	Criada                               string
+	UltimaAtividade                      string
+	AvisoCoord                           string
+	PausaMotivo                          string
+	Parada                               bool
+	Pausada                              bool
 	Epicos                               []EpicoVista // sem repetição; vazio esconde o rótulo
 	Feitas, Total                        int
 	Esperam                              int
@@ -797,6 +802,11 @@ func vistaOnda(o central.Onda, proj *central.PaneCoordApresentacao, esperam int,
 		Msgs: vistaMsgs(o.Mensagens), MsgsQtd: len(o.Mensagens), LimiteMsg: LimiteTexto,
 	}
 	ov.Criada = hora.DataRFC(o.CriadaEm)
+	ultAtiv := o.CriadaEm
+	if o.UltimaAtividadeEm != nil && *o.UltimaAtividadeEm != "" {
+		ultAtiv = *o.UltimaAtividadeEm
+	}
+	ov.UltimaAtividade = central.Idade(ultAtiv, agora)
 	if ov.Titulo == "" {
 		ov.Titulo = "onda " + id
 	}
@@ -860,10 +870,24 @@ func vistaOnda(o central.Onda, proj *central.PaneCoordApresentacao, esperam int,
 	if enc := central.EncerramentoDe(o); enc != nil && enc.Pronta {
 		ov.Concluida = true
 	}
+	var seloParada, seloPausada *Selo
+	if o.PausadaEm != nil {
+		ov.Pausada = true
+		ov.PausaMotivo = derefStr(o.PausaMotivo)
+		s := seloPausadaDe(o)
+		seloPausada = &s
+	} else if o.Inatividade != nil && o.Inatividade.Estado == central.InatividadeParada {
+		ov.Parada = true
+		s, aviso := seloParadaDe(o.Inatividade, agora)
+		seloParada = &s
+		ov.AvisoCoord = aviso
+	}
 	switch {
 	case esperam > 0:
-		ov.Atencao = 3
+		ov.Atencao = 4
 	case ov.falhando > 0:
+		ov.Atencao = 3
+	case ov.Parada:
 		ov.Atencao = 2
 	case ov.prontas > 0:
 		ov.Atencao = 1
@@ -873,6 +897,12 @@ func vistaOnda(o central.Onda, proj *central.PaneCoordApresentacao, esperam int,
 	}
 	if ov.falhando > 0 {
 		ov.Sinais = append(ov.Sinais, Selo{Cls: "erro", Texto: fmt.Sprintf("%d %s", ov.falhando, plural(ov.falhando, "pipeline falhou", "pipelines falharam")), Icone: "x"})
+	}
+	if seloParada != nil {
+		ov.Sinais = append(ov.Sinais, *seloParada)
+	}
+	if seloPausada != nil {
+		ov.Sinais = append(ov.Sinais, *seloPausada)
 	}
 	if ov.esperaMerge > 0 {
 		ov.Sinais = append(ov.Sinais, Selo{Cls: "info", Texto: fmt.Sprintf("%d %s", ov.esperaMerge, plural(ov.esperaMerge, "MR espera merge", "MRs esperam merge")), Icone: "merge"})
@@ -884,6 +914,47 @@ func vistaOnda(o central.Onda, proj *central.PaneCoordApresentacao, esperam int,
 		ov.Sinais = append(ov.Sinais, Selo{Cls: "ok", Texto: "concluída", Icone: "check"})
 	}
 	return ov
+}
+
+func seloPausadaDe(o central.Onda) Selo {
+	title := "pausada em " + hora.DataHoraRFC(derefStr(o.PausadaEm))
+	if m := strings.TrimSpace(derefStr(o.PausaMotivo)); m != "" {
+		title += " — " + m
+	}
+	return Selo{Cls: "neutro", Texto: "pausada", Icone: "relogio", Title: title}
+}
+
+func seloParadaDe(in *central.InatividadeOnda, agora time.Time) (Selo, string) {
+	texto := "parada"
+	if in.ParadaDesde != nil && *in.ParadaDesde != "" {
+		idade := central.Idade(*in.ParadaDesde, agora)
+		if strings.HasPrefix(idade, "há ") {
+			texto = "parada " + idade
+		} else {
+			texto = "parada há " + idade
+		}
+	}
+	aviso := ""
+	switch in.AvisoCoordEstado {
+	case central.AvisoCoordEnviado:
+		if in.AvisoCoordEm != nil && *in.AvisoCoordEm != "" {
+			aviso = "coordenador avisado às " + hora.HoraRFC(*in.AvisoCoordEm)
+		} else {
+			aviso = "coordenador avisado"
+		}
+	case central.AvisoCoordPendente:
+		aviso = "aviso ao coordenador pendente"
+	case central.AvisoCoordFalhou:
+		aviso = "aviso ao coordenador falhou"
+	}
+	var partes []string
+	if p := derefStr(in.PatamarAtual); p != "" {
+		partes = append(partes, "patamar "+p)
+	}
+	if aviso != "" {
+		partes = append(partes, aviso)
+	}
+	return Selo{Cls: "aviso", Texto: texto, Icone: "relogio", Title: strings.Join(partes, " · ")}, aviso
 }
 
 // esperaDe é o motivo da espera da US; vazio sem motivo. O html/template escapa o texto.
@@ -1043,11 +1114,14 @@ func vistaMR(m central.MR, merge bool, agora time.Time) MRVista {
 func vistaSituacao(ondas []OndaVista, snap central.Snapshot, agora time.Time) SituacaoVista {
 	var s SituacaoVista
 	s.Ondas, s.OndasRot = len(ondas), plural(len(ondas), "onda aberta", "ondas abertas")
-	var esperam, falhando, merge, revisao, concluidas, fora int
+	var esperam, falhando, paradas, merge, revisao, concluidas, fora int
 	for _, o := range ondas {
 		esperam += o.Esperam
 		if o.Concluida {
 			concluidas++
+		}
+		if o.Parada {
+			paradas++
 		}
 		// Em máquina offline, só entram na situação MRs ainda frescas (ex.: atualizadas pelo servidor).
 		if o.Maquina != nil && !o.Maquina.Online {
@@ -1066,6 +1140,9 @@ func vistaSituacao(ondas []OndaVista, snap central.Snapshot, agora time.Time) Si
 	}
 	if falhando > 0 {
 		s.Itens = append(s.Itens, ItemSituacao{Cls: "erro", Icone: "x", Texto: fmt.Sprintf("%d %s", falhando, plural(falhando, "pipeline falhou", "pipelines falharam"))})
+	}
+	if paradas > 0 {
+		s.Itens = append(s.Itens, ItemSituacao{Cls: "aviso", Icone: "relogio", Texto: fmt.Sprintf("%d %s", paradas, plural(paradas, "onda parada", "ondas paradas"))})
 	}
 	if merge > 0 {
 		s.Itens = append(s.Itens, ItemSituacao{Cls: "info", Icone: "merge", Texto: fmt.Sprintf("%d %s", merge, plural(merge, "MR espera merge", "MRs esperam merge"))})
@@ -1105,6 +1182,8 @@ func (c Central) Legenda() []LegendaItem {
 	return []LegendaItem{
 		{Selo{Cls: "aviso-forte", Texto: "esperam você", Icone: "user"}, "pendências que só você responde"},
 		{Selo{Cls: "erro", Texto: "pipeline falhou", Icone: "x"}, "MR aberta com pipeline que falhou (o mesmo texto na onda, na US e na MR)"},
+		{Selo{Cls: "aviso", Texto: "parada", Icone: "relogio"}, "onda aberta sem atualizações acima do patamar configurado"},
+		{Selo{Cls: "neutro", Texto: "pausada", Icone: "relogio"}, "onda pausada explicitamente pela CLI (monitoramento suspenso)"},
 		{Selo{Cls: "info", Texto: "MR espera merge", Icone: "merge"}, "MR mesclável em onda até merge; o merge é do coordenador"},
 		{Selo{Cls: "info", Texto: "MR pronta", Icone: "merge"}, "MR mesclável em onda que não autoriza merge: espera a revisão humana"},
 		{Selo{Cls: "ok", Texto: "concluída", Icone: "check"}, "pronta para encerrar"},

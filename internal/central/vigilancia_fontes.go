@@ -126,6 +126,8 @@ func (a *alvoVigiado) classificar(o ondaVigiada, e resumoEntregas, w sinalWorker
 			motivo = "onda_encerrada"
 		}
 		a.diagnostico("encerrado", motivo, "Nenhuma")
+	case o.pausada:
+		a.diagnostico("espera_legitima", "onda_pausada", "Retomar a onda quando estiver pronta para seguir")
 	case o.falha != "":
 		a.diagnostico("indisponivel", o.falha, "Conferir máquina, suspensão e versão do daemon")
 	case espera != "":

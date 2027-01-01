@@ -19,9 +19,10 @@ const limiteTituloAviso = 120
 // dela a uma pendência, a pergunta ao coordenador) e o corpo da resposta do coordenador nunca
 // entram aqui, e por isso não chegam à notificação.
 type Aviso struct {
-	// ID é estável entre consultas e entre abas: "p:<chave>@<aberta_em>" ou "m:<id da mensagem>".
+	// ID é estável entre consultas e entre abas: "p:<chave>@<aberta_em>", "m:<id da mensagem>"
+	// ou "i:<onda_id>@<ultima_atividade_em>:p<patamar_indice>".
 	ID string `json:"id"`
-	// Tipo é "pendencia" ou "resposta".
+	// Tipo é "pendencia", "resposta" ou "inatividade".
 	Tipo    string `json:"tipo"`
 	Chave   string `json:"chave"`
 	Titulo  string `json:"titulo"`
@@ -62,6 +63,35 @@ func montarAvisos(snap central.Snapshot) Avisos {
 				out.Itens = append(out.Itens, Aviso{
 					ID: "m:" + id, Tipo: "resposta", Chave: "onda #" + strconv.FormatInt(o.ID, 10) + " mensagem #" + id,
 					Titulo: tituloAviso(o.Titulo), Href: "/#msg-" + id,
+				})
+			}
+			if o.EncerradaEm == nil && o.Inatividade != nil && o.Inatividade.Estado == central.InatividadeParada && o.Inatividade.PatamarIndice >= 1 {
+				oid := strconv.FormatInt(o.ID, 10)
+				ciclo := o.CriadaEm
+				if o.Inatividade.ParadaDesde != nil && *o.Inatividade.ParadaDesde != "" {
+					ciclo = *o.Inatividade.ParadaDesde
+				} else if o.UltimaAtividadeEm != nil && *o.UltimaAtividadeEm != "" {
+					ciclo = *o.UltimaAtividadeEm
+				}
+				pat := ""
+				if o.Inatividade.PatamarAtual != nil {
+					pat = *o.Inatividade.PatamarAtual
+				}
+				titulo := tituloAviso(o.Titulo)
+				if pat != "" {
+					titulo = tituloAviso(titulo + " (parada há " + pat + ")")
+				}
+				projeto := ""
+				if len(o.US) > 0 {
+					projeto = o.US[0].Projeto
+				}
+				out.Itens = append(out.Itens, Aviso{
+					ID:      "i:" + oid + "@" + ciclo + ":p" + strconv.Itoa(o.Inatividade.PatamarIndice),
+					Tipo:    "inatividade",
+					Chave:   "onda #" + oid,
+					Titulo:  titulo,
+					Projeto: projeto,
+					Href:    "/#onda-" + oid,
 				})
 			}
 		}

@@ -57,6 +57,9 @@ type Daemon struct {
 	// Wakeup, se não nulo, roda a cada Tick (logo após Acompanhamento): acorda o coordenador
 	// via herdr agent prompt com retry/backoff quando entregas pendentes chegam (US #186).
 	Wakeup interface{ Ciclo(context.Context) error }
+	// Inatividade, se não nulo, roda a cada IntervaloRemoto: avalia inatividade das ondas
+	// próprias e entrega o prompt único de destravamento ao coordenador no 1º patamar (US #194).
+	Inatividade interface{ Ciclo(context.Context) error }
 	// Canal, se não nulo, é a conexão que o daemon mantém aberta com o servidor: quando chega uma
 	// ação, o ciclo dela roda na hora, sem esperar o tempo.
 	Canal Canal
@@ -145,6 +148,13 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 		go func() {
 			defer wg.Done()
 			d.specs(ctx, "ci", d.ObservadorCI)
+		}()
+	}
+	if d.Inatividade != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.specs(ctx, "inatividade", d.Inatividade)
 		}()
 	}
 	if d.Acompanhamento != nil || d.Wakeup != nil {

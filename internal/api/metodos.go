@@ -720,3 +720,27 @@ func (c *Cliente) ConsultarWorkerAtivo(ctx context.Context, f central.FiltroWork
 func (c *Cliente) ListarWorkersAtivos(ctx context.Context, f central.FiltroWorkers) ([]central.WorkerSessao, error) {
 	return um[[]central.WorkerSessao](ctx, c, "ListarWorkersAtivos", f)
 }
+
+func (c *Cliente) PausarOnda(ctx context.Context, coord string, id int64, motivo string) (central.Onda, error) {
+	return um[central.Onda](ctx, c, "PausarOnda", coord, id, motivo)
+}
+
+func (c *Cliente) RetomarOnda(ctx context.Context, coord string, id int64) (central.Onda, error) {
+	return um[central.Onda](ctx, c, "RetomarOnda", coord, id)
+}
+
+func (c *Cliente) AvaliarInatividade(ctx context.Context, ondaID int64) error {
+	return c.nenhum(ctx, "AvaliarInatividade", ondaID)
+}
+
+func (c *Cliente) AvisosInatividadePendentes(ctx context.Context) ([]central.AvisoInatividade, error) {
+	return um[[]central.AvisoInatividade](ctx, c, "AvisosInatividadePendentes")
+}
+
+func (c *Cliente) ConfirmarAvisoInatividade(ctx context.Context, ondaID int64, chave string) error {
+	return c.nenhum(ctx, "ConfirmarAvisoInatividade", ondaID, chave)
+}
+
+func (c *Cliente) RegistrarFalhaAvisoInatividade(ctx context.Context, ondaID int64, chave, motivo string) error {
+	return c.nenhum(ctx, "RegistrarFalhaAvisoInatividade", ondaID, chave, motivo)
+}

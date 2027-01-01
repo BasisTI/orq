@@ -48,6 +48,10 @@ type Store struct {
 	// Heartbeat é o intervalo pedido aos daemons e OfflineApos, a idade do último heartbeat a
 	// partir da qual a máquina está offline; zero usa HeartbeatPadrao e OfflinePadrao.
 	Heartbeat, OfflineApos time.Duration
+	// InatividadePatamares e InatividadeDesligada configuram os patamares progressivos de
+	// detecção de onda parada (ORQ_INATIVIDADE_PATAMARES; US #194). Zero usa PatamaresInatividadePadrao.
+	InatividadePatamares []PatamarInatividade
+	InatividadeDesligada bool
 	// PoliticaAPI descreve a janela de versões de API atendida pelo servidor (US #151).
 	// Nil desativa o enriquecimento de faixa/encerramento (ex.: testes unitários diretos da store).
 	PoliticaAPI *PoliticaAPI
@@ -273,6 +277,9 @@ func (s *Store) registrar(ctx context.Context, tx *tx, e evento) error {
 	_, err = tx.ExecContext(ctx, `INSERT INTO evento (ts, coordenador, onda_id, projeto, ref, tipo, detalhe) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		em, nulo(e.coordenador), nuloInt(e.ondaID), nulo(e.projeto), nuloInt(int64(e.ref)), e.tipo, string(d))
 	if err == nil {
+		if err = s.registrarAtividadeOndaTx(ctx, tx, e, em); err != nil {
+			return err
+		}
 		switch e.tipo {
 		case "pend.add", "pend.responder", "pend.itens_responder", "pend.resolver":
 			return s.pendenciaMarcoTx(ctx, tx, e, em)

@@ -441,4 +441,41 @@ function vivoFalso({ aoTrocar, detalhe }) {
   await a.ciclo();
   assert.equal(notificacoes.length, 0, 'o ciclo velho não repovoa a base nem faz B notificar na reativação');
 }
+
+// 14) Inatividade (US #194): texto, deduplicação no mesmo patamar, 2º patamar, novo ciclo e clique em /#onda-<id>.
+{
+  const I1 = { id: 'i:42@2027-01-01T13:10:00Z:p1', tipo: 'inatividade', chave: 'onda #42', titulo: 'Onda parada teste (parada há 1h)', projeto: 'orq', href: '/#onda-42' };
+  const I2 = { id: 'i:42@2027-01-01T13:10:00Z:p2', tipo: 'inatividade', chave: 'onda #42', titulo: 'Onda parada teste (parada há 2h)', projeto: 'orq', href: '/#onda-42' };
+  const I1NovoCiclo = { id: 'i:42@2027-01-01T16:00:00Z:p1', tipo: 'inatividade', chave: 'onda #42', titulo: 'Onda parada teste (parada há 1h)', projeto: 'orq', href: '/#onda-42' };
+
+  assert.deepEqual(textoDe(I1), {
+    titulo: 'Onda parada · onda #42',
+    corpo: 'orq · Onda parada teste (parada há 1h)',
+    tag: 'orq-' + I1.id,
+    href: '/#onda-42',
+  });
+
+  notificacoes.length = 0;
+  idbCompartilhado.clear();
+  servidor.itens = [A];
+  const a = aba({ permissao: 'granted', local: armazem(), sessao: armazem(), idb: true, dom: { 'onda-42': {} } });
+  await a.ctl.aguardar();
+  servidor.itens = [A, I1];
+  await a.ciclo();
+  assert.equal(notificacoes.length, 1, '1º patamar notifica uma vez');
+  assert.equal(notificacoes[0].titulo, 'Onda parada · onda #42');
+  notificacoes[0].onclick();
+  assert.equal(a.w.location.href, '/#onda-42');
+  // Mesmo patamar em ciclo seguinte não repete.
+  await a.ciclo();
+  assert.equal(notificacoes.length, 1, 'mesmo patamar não repete notificação');
+  // 2º patamar tem novo ID e volta a notificar.
+  servidor.itens = [A, I2];
+  await a.ciclo();
+  assert.equal(notificacoes.length, 2, '2º patamar notifica com novo ID');
+  // Novo ciclo pós-atividade (novo ultima_atividade_em) volta a notificar no p1.
+  servidor.itens = [A, I1NovoCiclo];
+  await a.ciclo();
+  assert.equal(notificacoes.length, 3, 'novo ciclo de parada notifica novamente');
+}
 console.log('avisos_logica: ok');

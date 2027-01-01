@@ -365,6 +365,7 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 			}
 			d.Acompanhamento = prodAcomp
 			d.Wakeup = &acompanhamento.Despertador{St: e.St, Av: pendencias.Herdr{F: e.F}, DirEstado: dir, BackoffBase: time.Second, BackoffMax: 30 * time.Second, Log: func(format string, args ...any) { logw("wakeup: "+format, args...) }}
+			d.Inatividade = &pendencias.ServicoInatividade{St: e.St, Av: avRoteado, DirEstado: dir, BackoffBase: time.Second, BackoffMax: 30 * time.Second, Log: func(format string, args ...any) { logw("inatividade: "+format, args...) }}
 			if limpeza.LigadaPeloAmbiente(a.Env) {
 				l, err := a.limpador(ctx)
 				if err != nil {
