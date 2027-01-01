@@ -910,6 +910,113 @@ thead th {
   color: var(--text-secondary);
 }
 
+/* Nota destacada (ex.: skill orquestrador no Guia rápido) */
+.callout {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  border-radius: var(--radius-lg);
+  padding: 1.15rem 1.25rem;
+  margin-bottom: 1.5rem;
+}
+
+.section-surface .callout {
+  background: var(--surface-subtle);
+}
+
+.callout-title {
+  margin: 0 0 0.45rem;
+  font-family: var(--font-display);
+  font-size: 1.04rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.callout p {
+  margin: 0 0 0.65rem;
+  color: var(--text-secondary);
+  font-size: 0.95rem;
+}
+
+.callout p:last-child {
+  margin-bottom: 0;
+}
+
+.callout-quote {
+  margin: 0.65rem 0;
+  padding: 0.7rem 1rem;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--primary);
+  border-radius: var(--radius-md);
+  font-family: var(--font-display);
+  font-size: 1.02rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.section-surface .callout-quote {
+  background: var(--surface);
+}
+
+/* Galeria e captura em destaque da Central Web */
+.gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.25rem;
+}
+
+.shot-card {
+  margin: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.shot-card-featured {
+  margin-bottom: 1.5rem;
+}
+
+.section-surface .shot-card {
+  background: var(--surface-subtle);
+}
+
+.shot-frame {
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.shot-link {
+  display: block;
+}
+
+.shot-link:focus-visible {
+  outline: 3px solid var(--accent-text);
+  outline-offset: -4px;
+}
+
+.shot-frame img {
+  width: 100%;
+  height: auto;
+}
+
+.shot-caption {
+  padding: 0.85rem 1rem;
+  font-size: 0.9rem;
+  color: var(--text-secondary);
+}
+
+.shot-caption strong {
+  display: block;
+  margin-bottom: 0.2rem;
+  font-family: var(--font-display);
+  font-size: 0.96rem;
+  color: var(--text);
+}
+
 /* Rodapé */
 .site-footer {
   background: var(--navy);
@@ -971,7 +1078,8 @@ thead th {
 @media (max-width: 720px) {
   .cards-grid,
   .cards-grid-2,
-  .cards-grid-4 {
+  .cards-grid-4,
+  .gallery-grid {
     grid-template-columns: minmax(0, 1fr);
   }
   .split-item {
