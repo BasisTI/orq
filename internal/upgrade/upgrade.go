@@ -2,6 +2,7 @@ package upgrade
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -29,7 +30,16 @@ const (
 
 // Opcoes ajusta uma execução do upgrade.
 type Opcoes struct {
-	Ref string
+	Ref   string
+	Canal string // S13: canal explícito ("release", "plugin", "go" ou vazio)
+	// ReleaseBaseURL permite sobrepor a URL base da release (usado em testes).
+	ReleaseBaseURL string
+	// ReleaseAPIURL permite sobrepor a URL base da API GitHub para resolver latest (usado em testes).
+	ReleaseAPIURL string
+	// DestinoRelease sobrepõe o destino do binário no canal release (padrão ~/.local/bin/orq).
+	DestinoRelease string
+	// ReiniciarDaemonFn, quando não nil, substitui o reinício/prova de saúde do daemon no canal release (testes).
+	ReiniciarDaemonFn func(ctx context.Context, bin string) error
 	// Log recebe o andamento, uma linha por etapa; pode ser nil.
 	Log func(format string, args ...any)
 	// EsperaParada é quanto esperar o daemon antigo soltar a trava; zero usa 30 s.
@@ -89,6 +99,66 @@ func (r *Resultado) falhou() bool {
 	return false
 }
 
+// interpretarSaidaVersion extrai versão e commit da saída exata de `orq version`, aceitando
+// tanto o JSON (saída fora de terminal) quanto o texto "orq <versao> (<commit>)". A comparação
+// de versão é por igualdade exata do token, nunca por substring (S13).
+func interpretarSaidaVersion(saida string) (Info, error) {
+	saida = strings.TrimSpace(saida)
+	if saida == "" {
+		return Info{}, errors.New("saída de version vazia")
+	}
+	if strings.HasPrefix(saida, "{") {
+		var info Info
+		if err := json.Unmarshal([]byte(saida), &info); err == nil && strings.TrimSpace(info.Versao) != "" {
+			info.Versao = strings.TrimSpace(info.Versao)
+			info.Commit = strings.TrimSpace(info.Commit)
+			if info.Commit == "" {
+				info.Commit = CommitDe(info.Versao)
+			}
+			return info, nil
+		}
+	}
+	campos := strings.Fields(saida)
+	if len(campos) == 0 {
+		return Info{}, errors.New("saída de version vazia")
+	}
+	info := Info{}
+	inicio := 0
+	if campos[0] == "orq" {
+		if len(campos) < 2 {
+			return Info{}, fmt.Errorf("saída de version sem versão: %q", saida)
+		}
+		info.Versao = campos[1]
+		inicio = 2
+	} else {
+		info.Versao = campos[0]
+		inicio = 1
+	}
+	info.Commit = CommitDe(info.Versao)
+	if info.Commit == "" {
+		for _, c := range campos[inicio:] {
+			t := strings.Trim(c, "()[]{},;")
+			if ehCommitHex(t) {
+				info.Commit = strings.ToLower(t)
+				break
+			}
+		}
+	}
+	return info, nil
+}
+
+func ehCommitHex(s string) bool {
+	if len(s) < 7 || len(s) > 40 {
+		return false
+	}
+	for _, r := range s {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') && (r < 'A' || r > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
 // ValidarRef recusa um ref que o go install ou o Herdr leriam como opção ou que não é um nome
 // de branch, tag ou commit.
 func ValidarRef(ref string) error {
@@ -122,7 +192,15 @@ func (a Ambiente) goBin() (string, error) {
 // Executar atualiza os binários, reinicia o daemon e confere as versões. Devolve sempre o
 // resultado; o erro, quando há, descreve o que ficou para trás.
 func Executar(ctx context.Context, a Ambiente, o Opcoes) (*Resultado, error) {
-	if err := ValidarRef(o.Ref); err != nil {
+	if o.Ref == "" && o.Canal != CanalRelease {
+		o.Ref = RefPadrao
+	}
+	if o.Ref != "" {
+		if err := ValidarRef(o.Ref); err != nil {
+			return nil, &output.Error{Code: "uso", Cause: err.Error(), Exit: output.ExitUsage}
+		}
+	}
+	if err := ValidarCanal(o.Canal); err != nil {
 		return nil, &output.Error{Code: "uso", Cause: err.Error(), Exit: output.ExitUsage}
 	}
 	if o.Log == nil {
@@ -141,9 +219,106 @@ func Executar(ctx context.Context, a Ambiente, o Opcoes) (*Resultado, error) {
 	hoje := temRotulo(antes, RotuloGoInstall)
 	plugin, errPlugin := a.pluginRaiz(ctx)
 
+	// S13: canal explícito "release" usa exclusivamente GitHub Releases (tag v*, checksum,
+	// troca atômica com prova da versão esperada, reinício do daemon e reversão automática em falha).
+	if o.Canal == CanalRelease {
+		tag := strings.TrimSpace(o.Ref)
+		if tag == "" || tag == RefPadrao {
+			var errTag error
+			tag, errTag = ResolverUltimaTagRelease(ctx, o.ReleaseAPIURL, RepoPlugin, nil)
+			if errTag != nil {
+				r.etapa("release", estadoFalha, errTag.Error())
+				return r, &output.Error{Code: "upgrade_incompleto", Cause: errTag.Error(), Exit: output.ExitConflict}
+			}
+		}
+		if !strings.HasPrefix(tag, "v") {
+			msg := fmt.Sprintf("referência %q inválida para canal release (esperada tag v*)", tag)
+			r.etapa("release", estadoFalha, msg)
+			return r, &output.Error{Code: "upgrade_incompleto", Cause: msg, Exit: output.ExitConflict}
+		}
+		r.Ref = tag
+		baseURL := strings.TrimSpace(o.ReleaseBaseURL)
+		if baseURL == "" {
+			baseURL = fmt.Sprintf("https://github.com/%s/releases/download/%s", RepoPlugin, tag)
+		}
+		dest := strings.TrimSpace(o.DestinoRelease)
+		if dest == "" {
+			home := a.Env("HOME")
+			if home == "" {
+				return nil, &output.Error{Code: "uso", Cause: "HOME não definido para instalar binário de release", Exit: output.ExitUsage}
+			}
+			dest = filepath.Join(home, ".local", "bin", "orq")
+		}
+		tmpDir, err := os.MkdirTemp("", "orq-release-")
+		if err != nil {
+			r.etapa("release", estadoFalha, err.Error())
+			return r, err
+		}
+		defer os.RemoveAll(tmpDir)
+		o.Log("baixando release %s de %s", tag, baseURL)
+		novoBin, err := BaixarEValidarRelease(ctx, OpcoesRelease{BaseURL: baseURL, Versao: tag}, tmpDir)
+		if err != nil {
+			r.etapa("release", estadoFalha, err.Error())
+			return r, &output.Error{Code: "upgrade_incompleto", Cause: err.Error(), Exit: output.ExitConflict}
+		}
+		versaoEsperada := strings.TrimPrefix(tag, "v")
+		err = TrocarBinarioAtomico(dest, novoBin, func(bin string) error {
+			out, verr := exec.CommandContext(ctx, bin, "version").CombinedOutput()
+			if verr != nil {
+				return fmt.Errorf("falha ao executar %s version: %w (%s)", bin, verr, strings.TrimSpace(string(out)))
+			}
+			saida := strings.TrimSpace(string(out))
+			info, perr := interpretarSaidaVersion(saida)
+			if perr != nil || info.Versao != versaoEsperada {
+				return fmt.Errorf("versão divergente após troca: esperado %q exato na saída de version, obtido %q", versaoEsperada, saida)
+			}
+			binarioNovo := &Binario{
+				Caminho: dest,
+				Rotulos: []string{RotuloRelease},
+				Versao:  info.Versao,
+				Commit:  info.Commit,
+				Schema:  info.Schema,
+				API:     info.API,
+			}
+			if info.Commit != "" {
+				r.Referencia = info.Commit
+			}
+			if o.ReiniciarDaemonFn != nil {
+				if derr := o.ReiniciarDaemonFn(ctx, bin); derr != nil {
+					return fmt.Errorf("reinício/saúde do daemon falhou após troca: %w", derr)
+				}
+				r.etapa("daemon", estadoOK, "reiniciado e saudável")
+				return nil
+			}
+			// S13: o reinício real do daemon também ocorre DENTRO da troca atômica; se ele
+			// falhar (etapa daemon = falhou), o erro restaura .prev no destino.
+			antesDaemon := len(r.Etapas)
+			a.reiniciarDaemon(ctx, r, o, []*Binario{binarioNovo})
+			for _, e := range r.Etapas[antesDaemon:] {
+				if e.Nome == "daemon" && e.Estado == estadoFalha {
+					return fmt.Errorf("reinício/saúde do daemon falhou após troca: %s", e.Detalhe)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			r.etapa("release", estadoFalha, err.Error())
+			return r, &output.Error{Code: "upgrade_incompleto", Cause: err.Error(), Exit: output.ExitConflict}
+		}
+		r.etapa("release", estadoOK, dest+" ("+tag+")")
+		a.conferirServidor(ctx, r)
+		r.OK = !r.falhou()
+		if !r.OK {
+			return r, erroIncompleto(r)
+		}
+		return r, nil
+	}
+
 	var instalados []string // rótulos dos que o upgrade atualizou
-	// go install
+	// go install (pulado quando --canal plugin)
 	switch {
+	case o.Canal == CanalPlugin:
+		r.etapa("go install", estadoPulou, "canal explícito=plugin")
 	case !hoje:
 		r.etapa("go install", estadoPulou, "não há orq do go install distinto do do plugin")
 	default:
@@ -155,9 +330,11 @@ func Executar(ctx context.Context, a Ambiente, o Opcoes) (*Resultado, error) {
 			instalados = append(instalados, RotuloGoInstall)
 		}
 	}
-	// plugin
+	// plugin (pulado quando --canal go)
 	var pluginAtual string
 	switch {
+	case o.Canal == CanalGo:
+		r.etapa("plugin", estadoPulou, "canal explícito=go")
 	case errors.Is(errPlugin, errNaoInstalado):
 		r.etapa("plugin", estadoPulou, errPlugin.Error())
 	case errPlugin != nil:
@@ -403,7 +580,7 @@ func (a Ambiente) reiniciarDaemon(ctx context.Context, r *Resultado, o Opcoes, b
 	// startup do Herdr usa), e por último o que rodava antes.
 	var candidatos []string
 	vistos := map[*Binario]bool{}
-	for _, rot := range []string{RotuloPlugin, RotuloGoInstall, RotuloPATH} {
+	for _, rot := range []string{RotuloRelease, RotuloPlugin, RotuloGoInstall, RotuloPATH} {
 		for _, b := range bs {
 			if b.tem(rot) && !vistos[b] && b.Erro == "" && MesmoCommit(b.Commit, r.Referencia) {
 				vistos[b] = true

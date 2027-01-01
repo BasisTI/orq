@@ -48,6 +48,10 @@ func (c *Cliente) ListarCoords(ctx context.Context) ([]central.Coordenador, erro
 	return um[[]central.Coordenador](ctx, c, "ListarCoords")
 }
 
+func (c *Cliente) ConsultarVinculoInstancia(ctx context.Context, id int64) (*central.VinculoInstancia, error) {
+	return um[*central.VinculoInstancia](ctx, c, "ConsultarVinculoInstancia", id)
+}
+
 func (c *Cliente) CriarOnda(ctx context.Context, coord central.Coordenador, n central.NovaOnda) (central.Onda, error) {
 	return um[central.Onda](ctx, c, "CriarOnda", coord, n)
 }
@@ -182,6 +186,10 @@ func (c *Cliente) ConferirArquivoPendencia(ctx context.Context, u refs.US, slug,
 
 func (c *Cliente) AvisosPendentes(ctx context.Context) ([]central.Aviso, error) {
 	return um[[]central.Aviso](ctx, c, "AvisosPendentes")
+}
+
+func (c *Cliente) AvisosIncertosParaReconciliar(ctx context.Context) ([]central.Aviso, error) {
+	return um[[]central.Aviso](ctx, c, "AvisosIncertosParaReconciliar")
 }
 
 func (c *Cliente) MarcarAvisada(ctx context.Context, a central.Aviso) error {
@@ -474,6 +482,18 @@ func (c *Cliente) AvisosCIPendentes(ctx context.Context) ([]central.AvisoCI, err
 	return um[[]central.AvisoCI](ctx, c, "AvisosCIPendentes")
 }
 
+func (c *Cliente) AvisosCIIncertosParaReconciliar(ctx context.Context) ([]central.AvisoCI, error) {
+	return um[[]central.AvisoCI](ctx, c, "AvisosCIIncertosParaReconciliar")
+}
+
+func (c *Cliente) ReservarAvisosCI(ctx context.Context, emissor string, itens []central.ChaveAvisoCI) ([]central.ChaveAvisoCI, error) {
+	return um[[]central.ChaveAvisoCI](ctx, c, "ReservarAvisosCI", emissor, itens)
+}
+
+func (c *Cliente) ConfirmarEntregaAvisoCI(ctx context.Context, emissor string, it central.ChaveAvisoCI, status, motivo string) error {
+	return c.nenhum(ctx, "ConfirmarEntregaAvisoCI", emissor, it, status, motivo)
+}
+
 func (c *Cliente) MarcarAvisoCIEntregue(ctx context.Context, sinalID int64, assinante string) error {
 	return c.nenhum(ctx, "MarcarAvisoCIEntregue", sinalID, assinante)
 }
@@ -568,6 +588,10 @@ func (c *Cliente) AtualizarDespachoExecucao(ctx context.Context, coord *central.
 
 func (c *Cliente) ReivindicarEnvioDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoEnvioDespacho) (central.ResultadoEnvioDespacho, error) {
 	return um[central.ResultadoEnvioDespacho](ctx, c, "ReivindicarEnvioDespacho", coord, ref, p)
+}
+
+func (c *Cliente) CapacidadesDespacho(ctx context.Context) (central.CapacidadesDespacho, error) {
+	return um[central.CapacidadesDespacho](ctx, c, "CapacidadesDespacho")
 }
 
 func (c *Cliente) ConfirmarEnvioDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoConfirmacaoEnvioDespacho) (central.DespachoExecucao, error) {

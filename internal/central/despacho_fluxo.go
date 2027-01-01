@@ -249,13 +249,14 @@ type ResultadoEnvioDespacho struct {
 
 // PedidoConfirmacaoEnvioDespacho fecha a etapa de envio (entregue, timeout reconciliado, recusa pré-envio ou incerto).
 type PedidoConfirmacaoEnvioDespacho struct {
-	ID              int64  `json:"id"`
-	TitularExecucao string `json:"titular_execucao"`
-	TokenEnvio      string `json:"token_envio,omitempty"`
-	Resultado       string `json:"resultado"` // entregue | entregue_timeout | recusado_pre_envio | nao_confirmado | reconciliado
-	Evidencia       string `json:"evidencia,omitempty"`
-	Motivo          string `json:"motivo,omitempty"`
-	SessaoObservada string `json:"sessao_observada,omitempty"`
+	ID                 int64  `json:"id"`
+	TitularExecucao    string `json:"titular_execucao"`
+	TokenEnvio         string `json:"token_envio,omitempty"`
+	Resultado          string `json:"resultado"` // entregue | entregue_timeout | recusado_pre_envio | nao_confirmado | reconciliado
+	Evidencia          string `json:"evidencia,omitempty"`
+	Motivo             string `json:"motivo,omitempty"`
+	SessaoObservada    string `json:"sessao_observada,omitempty"`
+	ConfirmacaoAtomica bool   `json:"confirmacao_atomica,omitempty"` // US #180 R9: projeta US + telemetria atomicamente na mesma tx
 }
 
 // PedidoEfeitoDespacho reivindica ou conclui exclusividade de um efeito local (aba, recursos.json, etapa).
@@ -1109,21 +1110,48 @@ func (s *Store) IniciarDespachoExecucao(ctx context.Context, coord *Coordenador,
 		}
 
 		var novoID int64
-		err = tx.QueryRowContext(ctx, `
-			INSERT INTO despacho_execucao (
-				chave_idempotente, conteudo_hash, onda_id, projeto, ref, ciclo, rodada, papel, tentativa,
-				coordenador, maquina_id, titular_execucao, reserva_id, reserva_geracao,
-				despacho_controle_id, transicao_origem_id, versao_entrega, pr_url, sha,
-				politica_hash, escopo_efetivo, modelo_esperado, familia_esperada,
-				pacote_caminho, pacote_hash, etapa_atual, estado, criado_em, atualizado_em
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			RETURNING id`,
-			chave, hash, alvo.ondaID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, papel, p.Tentativa,
-			dono, maqID, titular, p.ReservaID, p.ReservaGeracao,
-			p.DespachoControleID, p.TransicaoOrigemID, p.VersaoEntrega, strings.TrimSpace(p.PRURL), strings.ToLower(strings.TrimSpace(p.SHA)),
-			strings.TrimSpace(p.PoliticaHash), escopoEfetivo, nullSeVazio(p.ModeloEsperado), nullSeVazio(p.FamiliaEsperada),
-			nullSeVazio(p.PacoteCaminho), nullSeVazio(p.PacoteHash), DespachoReservado, DespachoReservado, agora, agora,
-		).Scan(&novoID)
+		if s.ultima >= 37 {
+			var rtOnda, canalOnda, coreOnda string
+			var vinculoOnda *int64
+			_ = tx.QueryRowContext(ctx, `SELECT runtime, canal_runtime, core_id, vinculo_instancia_id FROM onda WHERE id = ?`, alvo.ondaID).
+				Scan(&rtOnda, &canalOnda, &coreOnda, &vinculoOnda)
+			if rtOnda == "" {
+				rtOnda = RuntimeHerdr
+			}
+			err = tx.QueryRowContext(ctx, `
+				INSERT INTO despacho_execucao (
+					chave_idempotente, conteudo_hash, onda_id, projeto, ref, ciclo, rodada, papel, tentativa,
+					coordenador, maquina_id, titular_execucao, reserva_id, reserva_geracao,
+					despacho_controle_id, transicao_origem_id, versao_entrega, pr_url, sha,
+					politica_hash, escopo_efetivo, modelo_esperado, familia_esperada,
+					pacote_caminho, pacote_hash, etapa_atual, estado, criado_em, atualizado_em,
+					runtime, canal_runtime, core_id, vinculo_instancia_id
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				RETURNING id`,
+				chave, hash, alvo.ondaID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, papel, p.Tentativa,
+				dono, maqID, titular, p.ReservaID, p.ReservaGeracao,
+				p.DespachoControleID, p.TransicaoOrigemID, p.VersaoEntrega, strings.TrimSpace(p.PRURL), strings.ToLower(strings.TrimSpace(p.SHA)),
+				strings.TrimSpace(p.PoliticaHash), escopoEfetivo, nullSeVazio(p.ModeloEsperado), nullSeVazio(p.FamiliaEsperada),
+				nullSeVazio(p.PacoteCaminho), nullSeVazio(p.PacoteHash), DespachoReservado, DespachoReservado, agora, agora,
+				rtOnda, canalOnda, coreOnda, vinculoOnda,
+			).Scan(&novoID)
+		} else {
+			err = tx.QueryRowContext(ctx, `
+				INSERT INTO despacho_execucao (
+					chave_idempotente, conteudo_hash, onda_id, projeto, ref, ciclo, rodada, papel, tentativa,
+					coordenador, maquina_id, titular_execucao, reserva_id, reserva_geracao,
+					despacho_controle_id, transicao_origem_id, versao_entrega, pr_url, sha,
+					politica_hash, escopo_efetivo, modelo_esperado, familia_esperada,
+					pacote_caminho, pacote_hash, etapa_atual, estado, criado_em, atualizado_em
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				RETURNING id`,
+				chave, hash, alvo.ondaID, alvo.Projeto, alvo.Ref, ciclo, p.Rodada, papel, p.Tentativa,
+				dono, maqID, titular, p.ReservaID, p.ReservaGeracao,
+				p.DespachoControleID, p.TransicaoOrigemID, p.VersaoEntrega, strings.TrimSpace(p.PRURL), strings.ToLower(strings.TrimSpace(p.SHA)),
+				strings.TrimSpace(p.PoliticaHash), escopoEfetivo, nullSeVazio(p.ModeloEsperado), nullSeVazio(p.FamiliaEsperada),
+				nullSeVazio(p.PacoteCaminho), nullSeVazio(p.PacoteHash), DespachoReservado, DespachoReservado, agora, agora,
+			).Scan(&novoID)
+		}
 		if err != nil {
 			return err
 		}
@@ -1193,6 +1221,11 @@ func (s *Store) ReivindicarEfeitoDespacho(ctx context.Context, coord *Coordenado
 		// B2: exige autoridade operacional em TODOS os caminhos (mesmo sem DespachoID).
 		if err := s.validarAutoridadeEfeito(ctx, tx, coord, p); err != nil {
 			return err
+		}
+		if ehChaveInternaDespacho(chave) {
+			return conflito("efeito_reservado_interno",
+				fmt.Sprintf("efeito %q é reservado à escrita interna da Central e não pode ser reivindicado", chave),
+				"registre a decisão pelo comando de status da US")
 		}
 		agora := s.Now().UTC()
 		agoraStr := agora.Format(time.RFC3339)
@@ -1273,6 +1306,23 @@ func (s *Store) ReivindicarEfeitoDespacho(ctx context.Context, coord *Coordenado
 	return out, err
 }
 
+const origemEsperaExplicitaJSON = `{"origem":"wait_explicito"}`
+
+func chaveEsperaExplicitaDespacho(despachoID int64) string {
+	return fmt.Sprintf("despacho:%d:espera_explicita", despachoID)
+}
+
+func ehChaveInternaDespacho(chave string) bool {
+	norm := strings.ToLower(strings.TrimSpace(chave))
+	return strings.HasPrefix(norm, "despacho:") && strings.HasSuffix(norm, ":espera_explicita")
+}
+
+func ehEfeitoImutavelDespacho(chave string) bool {
+	return strings.HasPrefix(chave, "despacho:") &&
+		(strings.HasSuffix(chave, ":identidade_hc") ||
+			strings.HasSuffix(chave, ":lancamento_hc"))
+}
+
 // ConcluirEfeitoDespacho finaliza um efeito local serializado (concluido ou incerto), gravando o resultado.
 func (s *Store) ConcluirEfeitoDespacho(ctx context.Context, coord *Coordenador, p PedidoEfeitoDespacho) (EfeitoDespachoLock, error) {
 	chave := strings.TrimSpace(p.Chave)
@@ -1289,9 +1339,20 @@ func (s *Store) ConcluirEfeitoDespacho(ctx context.Context, coord *Coordenador, 
 	}
 	var out EfeitoDespachoLock
 	err := s.escrever(ctx, func(tx *tx) error {
-		var atualTitular string
+		if ehChaveInternaDespacho(chave) {
+			if (p.DespachoID != nil && *p.DespachoID > 0) || p.US != nil || p.OndaID > 0 {
+				if err := s.validarAutoridadeEfeito(ctx, tx, coord, p); err != nil {
+					return err
+				}
+			}
+			return conflito("efeito_reservado_interno",
+				fmt.Sprintf("efeito %q é reservado à escrita interna da Central e não pode ser concluído nem liberado", chave),
+				"registre a decisão pelo comando de status da US")
+		}
+		var atualTitular, atualEstado string
+		var atualRes sql.NullString
 		var dispID sql.NullInt64
-		if err := tx.QueryRowContext(ctx, `SELECT titular, despacho_id FROM despacho_efeito_lock WHERE chave = ?`, chave).Scan(&atualTitular, &dispID); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT titular, estado, resultado_json, despacho_id FROM despacho_efeito_lock WHERE chave = ?`, chave).Scan(&atualTitular, &atualEstado, &atualRes, &dispID); err != nil {
 			if semLinha(err) {
 				return naoEncontrado("efeito não encontrado", "")
 			}
@@ -1314,6 +1375,35 @@ func (s *Store) ConcluirEfeitoDespacho(ctx context.Context, coord *Coordenador, 
 		}
 		if atualTitular != titular {
 			return conflito("titular_divergente", fmt.Sprintf("efeito %q pertence ao titular %q, não a %q", chave, atualTitular, titular), "")
+		}
+		// US #180 R5: identidade concluída e permissão de lançamento consumida são imutáveis,
+		// inclusive via Liberar; repetição idêntica preserva o primeiro resultado.
+		if atualEstado == EfeitoConcluido && ehEfeitoImutavelDespacho(chave) {
+			if p.Liberar {
+				return conflito("efeito_imutavel", fmt.Sprintf("efeito %q já foi concluído e não pode ser liberado nem substituído", chave), "")
+			}
+			atualStr := strings.TrimSpace(atualRes.String)
+			novoStr := strings.TrimSpace(p.ResultadoJSON)
+			if estado == EfeitoConcluido && atualStr == novoStr {
+				out = EfeitoDespachoLock{
+					Chave:       chave,
+					Titular:     atualTitular,
+					Estado:      atualEstado,
+					JaConcluido: true,
+				}
+				if dispID.Valid {
+					v := dispID.Int64
+					out.DespachoID = &v
+				}
+				if atualStr != "" {
+					out.ResultadoJSON = &atualStr
+				}
+				return nil
+			}
+			return conflito("efeito_ja_concluido", fmt.Sprintf("efeito %q já foi concluído e é imutável", chave), "")
+		}
+		if !p.Liberar && atualEstado == EfeitoConcluido {
+			return conflito("efeito_ja_concluido", fmt.Sprintf("efeito %q já foi concluído e é imutável", chave), "")
 		}
 		agoraStr := s.agora()
 		if p.Liberar {
@@ -2099,11 +2189,13 @@ func (s *Store) ConfirmarEnvioDespacho(ctx context.Context, coord *Coordenador, 
 		if err := tx.QueryRowContext(ctx, `SELECT token_envio FROM despacho_execucao WHERE id = ?`, d.ID).Scan(&tokAtual); err != nil {
 			return err
 		}
-		// Em em_envio exige titular vencedor e o token exclusivo do vencedor (exceto reconciliação explícita de entrega_incerta).
+		// US #180 R9: exige o titular vigente na Store em TODAS as confirmações (inclusive reconciliado)
+		// antes de qualquer escrita em despacho, US ou telemetria.
+		if d.TitularExecucao != strings.TrimSpace(p.TitularExecucao) {
+			return conflito("titular_divergente", fmt.Sprintf("despacho %d pertence ao titular %q", d.ID, d.TitularExecucao), "")
+		}
+		// Em em_envio exige também o token exclusivo do vencedor (exceto reconciliação explícita por recibo).
 		if resTipo != "reconciliado" {
-			if d.TitularExecucao != strings.TrimSpace(p.TitularExecucao) {
-				return conflito("titular_divergente", fmt.Sprintf("despacho %d pertence ao titular %q", d.ID, d.TitularExecucao), "")
-			}
 			if !tokAtual.Valid || tokAtual.String == "" || strings.TrimSpace(p.TokenEnvio) != tokAtual.String {
 				return conflito("token_envio_invalido", "token_envio ausente ou divergente do vencedor", "")
 			}
@@ -2210,12 +2302,255 @@ func (s *Store) ConfirmarEnvioDespacho(ctx context.Context, coord *Coordenador, 
 			return err
 		}
 		out, err = lerDespachoExecucaoRow(tx.QueryRowContext(ctx, `SELECT `+colsDespachoExecucao+` FROM despacho_execucao WHERE id = ?`, d.ID))
-		if err == nil && out.Estado == DespachoEnviado {
-			return s.inicioTx(ctx, tx, alvo, out.Ciclo, out.Rodada, out.Papel, refDesp(out), strVal(out.EnviadoEm), &out, identidadeDespacho(&out))
+		if err != nil {
+			return err
 		}
-		return err
+		if out.Estado == DespachoEnviado {
+			if err := s.inicioTx(ctx, tx, alvo, out.Ciclo, out.Rodada, out.Papel, refDesp(out), strVal(out.EnviadoEm), &out, identidadeDespacho(&out)); err != nil {
+				return err
+			}
+		}
+		// US #180 P3 / R9: projeta o status da US (reutilizando aplicarStatusUSTx) e grava a
+		// telemetria na MESMA transação SQL exclusivamente quando o cliente solicita explicitamente
+		// `ConfirmacaoAtomica: true` (após conferir CapacidadesDespacho). Clientes anteriores
+		// (v18–v25) preservam integralmente a semântica anterior!
+		if novoEstado == DespachoEnviado && p.ConfirmacaoAtomica {
+			if err := s.finalizarProjecaoDespachoTx(ctx, tx, coord, alvo, out); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	return out, err
+}
+
+// houveMudancaManualUSDepoisDeEnvioTx verifica pela ordem estritamente monotônica de `evento.id`
+// (sob o advisory lock de escrita do esquema) se houve qualquer comando explícito sobre a US
+// (`us.status` ou `us.espera`, inclusive `wait` sem motivo) após o evento `despacho.envio_reivindicado`
+// do despacho `despachoID`. Faz parse JSON seguro apenas dos eventos `despacho.envio_reivindicado`.
+func (s *Store) houveMudancaManualUSDepoisDeEnvioTx(ctx context.Context, tx *tx, projeto string, ref int, despachoID int64) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, detalhe FROM evento
+		WHERE projeto = ? AND ref = ? AND tipo = 'despacho.envio_reivindicado'
+		ORDER BY id DESC`, projeto, ref)
+	if err != nil {
+		return false, err
+	}
+	var idEnvio int64
+	for rows.Next() {
+		var evID int64
+		var raw string
+		if err := rows.Scan(&evID, &raw); err != nil {
+			rows.Close()
+			return false, err
+		}
+		var det struct {
+			ID int64 `json:"id"`
+		}
+		if json.Unmarshal([]byte(raw), &det) == nil && det.ID == despachoID {
+			idEnvio = evID
+			break
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	// US #180 R10/R11: verifica marca interna idempotente de `wait` explícito direto gravada
+	// por aplicarStatusUSTx durante o envio pendente deste despacho, exigindo vínculo exato
+	// com despacho_id, estado concluído e origem interna.
+	var espDummy int
+	errEsp := tx.QueryRowContext(ctx, `
+		SELECT 1 FROM despacho_efeito_lock
+		WHERE chave = ? AND despacho_id = ? AND estado = ? AND resultado_json = ?
+		LIMIT 1`,
+		chaveEsperaExplicitaDespacho(despachoID), despachoID, EfeitoConcluido, origemEsperaExplicitaJSON).Scan(&espDummy)
+	if errEsp == nil {
+		return true, nil
+	}
+	if !semLinha(errEsp) {
+		return false, errEsp
+	}
+	if idEnvio <= 0 {
+		return false, nil
+	}
+	var dummy int
+	err = tx.QueryRowContext(ctx, `
+		SELECT 1 FROM evento
+		WHERE projeto = ? AND ref = ? AND tipo IN ('us.status', 'us.espera') AND id > ?
+		LIMIT 1`, projeto, ref, idEnvio).Scan(&dummy)
+	if err != nil {
+		if semLinha(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// finalizarProjecaoDespachoTx projeta atomicamente o status da US (compartilhando aplicarStatusUSTx)
+// e grava o evento de telemetria do despacho dentro da mesma transação de ConfirmarEnvioDespacho (US #180 P3/R9).
+// Usa exclusivamente dados persistidos (despacho_execucao, despacho_controle, reserva, evento e us),
+// nunca regride US que já avançou ou recebeu comando explícito posterior ao início do envio (inclusive wait sem motivo).
+func (s *Store) finalizarProjecaoDespachoTx(ctx context.Context, tx *tx, coord *Coordenador, alvo usAlvo, d DespachoExecucao) error {
+	if d.Estado != DespachoEnviado || d.SuperadoPorID != nil {
+		return nil
+	}
+	papel := strings.ToLower(strings.TrimSpace(d.Papel))
+	statusAlvo := statusUSDoPapelCentral(papel)
+	paneAlvo := strings.TrimSpace(derefStr(d.PaneID))
+
+	// Resolve modelo e esforço persistidos do despacho (despacho_controle prevalece; fallback para despacho_execucao).
+	// Esforço vazio permanece vazio/nil para que aplicarStatusUSTx substitua o par completo sem herdar esforço antigo!
+	var modStr, esfStr string
+	if d.DespachoControleID != nil && *d.DespachoControleID > 0 {
+		var mObs, mEsp, eObs, eEsp sql.NullString
+		if err := tx.QueryRowContext(ctx, `
+			SELECT modelo_observado, esperado_modelo, esforco_observado, esperado_esforco
+			FROM despacho_controle WHERE id = ?`, *d.DespachoControleID).
+			Scan(&mObs, &mEsp, &eObs, &eEsp); err == nil {
+			modStr = strings.TrimSpace(mObs.String)
+			if modStr == "" {
+				modStr = strings.TrimSpace(mEsp.String)
+			}
+			esfStr = strings.TrimSpace(eObs.String)
+			if esfStr == "" {
+				esfStr = strings.TrimSpace(eEsp.String)
+			}
+		}
+	} else if d.ReservaID != nil && *d.ReservaID > 0 {
+		var mObs, mEsp, eObs, eEsp sql.NullString
+		if err := tx.QueryRowContext(ctx, `
+			SELECT modelo_observado, esperado_modelo, esforco_observado, esperado_esforco
+			FROM despacho_controle WHERE reserva_id = ?`, *d.ReservaID).
+			Scan(&mObs, &mEsp, &eObs, &eEsp); err == nil {
+			modStr = strings.TrimSpace(mObs.String)
+			if modStr == "" {
+				modStr = strings.TrimSpace(mEsp.String)
+			}
+			esfStr = strings.TrimSpace(eObs.String)
+			if esfStr == "" {
+				esfStr = strings.TrimSpace(eEsp.String)
+			}
+		}
+	}
+	if modStr == "" {
+		modStr = strings.TrimSpace(derefStr(d.ModeloObservado))
+	}
+	if modStr == "" {
+		modStr = strings.TrimSpace(derefStr(d.ModeloEsperado))
+	}
+
+	// 1. Projeção de status da US somente se a reserva do despacho segue ativa na mesma geração,
+	// não houve comando explícito posterior ao início do envio (via evento.id monotônico) e a US
+	// não avançou nem está em espera administrativa prévia com motivo.
+	if d.ReservaID != nil && *d.ReservaID > 0 && d.ReservaGeracao != nil && *d.ReservaGeracao > 0 {
+		var resEstado, resVenceEm string
+		var resGeracao int64
+		rerr := tx.QueryRowContext(ctx, `SELECT estado, geracao, vence_em FROM reserva WHERE id = ?`, *d.ReservaID).
+			Scan(&resEstado, &resGeracao, &resVenceEm)
+		if rerr == nil && resEstado == ReservaAtiva && resGeracao == *d.ReservaGeracao && resVenceEm > s.agora() {
+			mudouManual, merr := s.houveMudancaManualUSDepoisDeEnvioTx(ctx, tx, alvo.Projeto, alvo.Ref, d.ID)
+			if merr != nil {
+				return merr
+			}
+			if !mudouManual {
+				var atual US
+				if uerr := tx.QueryRowContext(ctx, `
+					SELECT status, ciclo, pane_id, papel, rodada, modelo, esforco,
+					       modelo_executor, esforco_executor, modelo_revisor, esforco_revisor, espera_motivo
+					FROM us WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref).
+					Scan(&atual.Status, &atual.Ciclo, &atual.PaneID, &atual.Papel, &atual.Rodada,
+						&atual.Modelo, &atual.Esforco, &atual.ModeloExecutor, &atual.EsforcoExecutor,
+						&atual.ModeloRevisor, &atual.EsforcoRevisor, &atual.EsperaMotivo); uerr != nil {
+					return uerr
+				}
+				if avancou, _ := USJaAvancouParaDespacho(atual, d.Ciclo, d.Rodada, statusAlvo, paneAlvo); !avancou {
+					var panePtr, papelPtr, modPtr, esfPtr *string
+					var rodPtr *int
+					if paneAlvo != "" {
+						p := paneAlvo
+						panePtr = &p
+					}
+					if papel != "" {
+						pp := papel
+						papelPtr = &pp
+					}
+					if d.Rodada >= 1 {
+						r := d.Rodada
+						rodPtr = &r
+					}
+					if modStr != "" {
+						m := modStr
+						modPtr = &m
+					}
+					if esfStr != "" {
+						e := esfStr
+						esfPtr = &e
+					}
+					mud := MudancaStatus{
+						Status: statusAlvo, Pane: panePtr, Papel: papelPtr, Rodada: rodPtr,
+						Modelo: modPtr, Esforco: esfPtr, ReservaID: d.ReservaID, Geracao: d.ReservaGeracao,
+					}
+					// Compartilha integralmente as regras transacionais de AtualizarStatus (incluindo
+					// substituição completa do par modelo/esforço e do papel, inclusive nulo).
+					if _, errDiv, errSt := s.aplicarStatusUSTx(ctx, tx, coord, alvo, mud, false, "", nil); errSt != nil {
+						return errSt
+					} else if errDiv != nil {
+						return errDiv
+					}
+				}
+			}
+		} else if rerr != nil && !semLinha(rerr) {
+			return rerr
+		}
+	}
+
+	// 2. Telemetria idempotente de despacho na mesma transação SQL (compartilha a mesma chave
+	// normalizada de inicioTx/#171 para nunca duplicar o evento "despacho").
+	chaveTel := chaveOperacaoDespacho(d.ChaveIdempotente)
+	_, achou, err := lerTelemetriaPorChave(ctx, tx, alvo.Projeto, alvo.Ref, "despacho", chaveTel)
+	if err != nil {
+		return err
+	}
+	if !achou {
+		ciclo := d.Ciclo
+		if ciclo < 1 {
+			_ = tx.QueryRowContext(ctx, `SELECT ciclo FROM us WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref).Scan(&ciclo)
+		}
+		var rodPtr *int
+		if d.Rodada >= 1 {
+			r := d.Rodada
+			rodPtr = &r
+		}
+		var papelPtr *string
+		if papel != "" {
+			pp := papel
+			papelPtr = &pp
+		}
+		obs := "orq_despacho_executar"
+		if _, err := tx.ExecContext(ctx, `INSERT INTO telemetria_evento
+			(projeto, ref, onda_id, ciclo, rodada, tipo, chave, origem_em, observado_em,
+			 papel, modelo, esforco, familia, sha, referencia, causa, observacao)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			alvo.Projeto, alvo.Ref, alvo.ondaID, ciclo, rodPtr, "despacho", chaveTel, nil, s.agora(),
+			papelPtr, nil, nil, nil, nil, nil, nil, &obs); err != nil {
+			return err
+		}
+		novo, _, err := lerTelemetriaPorChave(ctx, tx, alvo.Projeto, alvo.Ref, "despacho", chaveTel)
+		if err != nil {
+			return err
+		}
+		if err := s.registrar(ctx, tx, evento{
+			coordenador: autor(coord, alvo), ondaID: alvo.ondaID,
+			projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.telemetria", detalhe: detalheTelemetria(novo),
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // AbrirDecisaoReenvioDespacho abre decisão humana tipada para um envio inicial incerto

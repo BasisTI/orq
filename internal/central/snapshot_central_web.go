@@ -55,7 +55,7 @@ func (s *Store) SnapshotProjetoWeb(ctx context.Context, slug string) (SnapshotPr
 		if err != nil {
 			return err
 		}
-		cs, err := listarCoords(ctx, tx)
+		cs, err := s.listarCoords(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -83,14 +83,13 @@ func (s *Store) SnapshotProjetoWeb(ctx context.Context, slug string) (SnapshotPr
 			if err != nil {
 				return err
 			}
-			herdr := &herdrPorMaquina{q: tx, linhas: herdrLinhas, lidas: map[int64]herdrCache{}}
+			herdr := &herdrPorMaquina{q: tx, linhas: herdrLinhas, lidas: map[int64]herdrCache{}, lidasSessao: map[string]herdrCache{}}
 			for i := range ondas {
-				maqOnda := ondaMaqID[ondas[i].ID]
-				ho, err := herdr.de(ctx, maqOnda)
+				p, err := herdr.paneDaOnda(ctx, ondas[i], panesOnda[ondas[i].ID])
 				if err != nil {
 					return err
 				}
-				if p := ho.paneCoordApresentacao(panesOnda[ondas[i].ID], ondas[i].Maquina != nil && !ondas[i].Maquina.Online); p != nil {
+				if p != nil {
 					out.PanesCoord[ondas[i].ID] = *p
 				}
 			}
@@ -149,7 +148,7 @@ func (s *Store) SnapshotCentralWeb(ctx context.Context) (SnapshotWeb, error) {
 		PanesCoord: map[int64]PaneCoordApresentacao{},
 	}
 	err := s.ler(ctx, func(tx *tx) error {
-		cs, err := listarCoords(ctx, tx)
+		cs, err := s.listarCoords(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -176,15 +175,14 @@ func (s *Store) SnapshotCentralWeb(ctx context.Context) (SnapshotWeb, error) {
 		if err != nil {
 			return err
 		}
-		herdr := &herdrPorMaquina{q: tx, linhas: herdrLinhas, lidas: map[int64]herdrCache{}}
+		herdr := &herdrPorMaquina{q: tx, linhas: herdrLinhas, lidas: map[int64]herdrCache{}, lidasSessao: map[string]herdrCache{}}
 
 		for i := range ondas {
-			maqOnda := ondaMaqID[ondas[i].ID]
-			ho, err := herdr.de(ctx, maqOnda)
+			p, err := herdr.paneDaOnda(ctx, ondas[i], panesOnda[ondas[i].ID])
 			if err != nil {
 				return err
 			}
-			if p := ho.paneCoordApresentacao(panesOnda[ondas[i].ID], ondas[i].Maquina != nil && !ondas[i].Maquina.Online); p != nil {
+			if p != nil {
 				sw.PanesCoord[ondas[i].ID] = *p
 			}
 		}
@@ -270,11 +268,14 @@ func (s *Store) carregarOndasAbertasLote(ctx context.Context, q querier, maqPorI
 				WHEN c.maquina_id IS NULL THEN c.pane_id
 			END
 			WHEN c.maquina_id IS NULL THEN c.pane_id
-		END
+		END,
+		o.runtime, o.canal_runtime, o.core_id, o.vinculo_instancia_id,
+		vi.id, vi.coordenador, vi.dono_id, vi.maquina_id, vi.runtime, vi.canal_runtime, vi.core_id, vi.pane_id, vi.workspace_id, vi.instancia_receptor_id, vi.instancia_fingerprint, vi.criado_em
 		FROM onda o
 		LEFT JOIN coordenador c ON c.nome = o.coordenador
 		LEFT JOIN coordenador_maquina cm ON cm.coordenador = c.nome AND cm.maquina_id = o.maquina_id
 		LEFT JOIN usuario u ON u.id = o.dono_id
+		LEFT JOIN coordenador_vinculo_instancia vi ON vi.id = o.vinculo_instancia_id
 		WHERE o.encerrada_em IS NULL`+filtro+` ORDER BY o.id`, extra...)
 	if err != nil {
 		return nil, nil, nil, err
@@ -287,12 +288,53 @@ func (s *Store) carregarOndasAbertasLote(ctx context.Context, q querier, maqPorI
 	for rows.Next() {
 		var o Onda
 		var nome, donoID, donoNome, paneCoord *string
-		var maquina *int64
-		if err := rows.Scan(&o.ID, &o.Coordenador, &o.Titulo, &nome, &o.AutorizacaoAte, &o.Ordem, &o.Modelo, &o.Esforco, &o.CriadaEm, &o.EncerradaEm, &donoID, &donoNome, &maquina, &paneCoord); err != nil {
+		var maquina, vinculoID *int64
+		var viID, viMaqID *int64
+		var viCoord, viDono, viRT, viCanal, viCore, viPane, viWS, viRec, viFP, viCriado *string
+		if err := rows.Scan(&o.ID, &o.Coordenador, &o.Titulo, &nome, &o.AutorizacaoAte, &o.Ordem, &o.Modelo, &o.Esforco, &o.CriadaEm, &o.EncerradaEm, &donoID, &donoNome, &maquina, &paneCoord, &o.Runtime, &o.CanalRuntime, &o.CoreID, &vinculoID,
+			&viID, &viCoord, &viDono, &viMaqID, &viRT, &viCanal, &viCore, &viPane, &viWS, &viRec, &viFP, &viCriado); err != nil {
 			rows.Close()
 			return nil, nil, nil, err
 		}
 		o.Nome = nomeEfetivo(nome, o.Titulo)
+		o.VinculoInstanciaID = vinculoID
+		if viID != nil && *viID > 0 {
+			v := &VinculoInstancia{
+				ID:          *viID,
+				WorkspaceID: viWS,
+			}
+			if viCoord != nil {
+				v.Coordenador = *viCoord
+			}
+			if viDono != nil {
+				v.DonoID = *viDono
+			}
+			if viMaqID != nil {
+				v.MaquinaID = *viMaqID
+			}
+			if viRT != nil {
+				v.Runtime = *viRT
+			}
+			if viCanal != nil {
+				v.CanalRuntime = *viCanal
+			}
+			if viCore != nil {
+				v.CoreID = *viCore
+			}
+			if viPane != nil {
+				v.PaneID = *viPane
+			}
+			if viRec != nil {
+				v.InstanciaReceptorID = *viRec
+			}
+			if viFP != nil {
+				v.InstanciaFingerprint = *viFP
+			}
+			if viCriado != nil {
+				v.CriadoEm = *viCriado
+			}
+			o.VinculoInstancia = v
+		}
 		panes[o.ID] = paneCoord
 		if maquina != nil {
 			ondaMaqID[o.ID] = *maquina
@@ -444,9 +486,17 @@ func carregarConteudoOndasLote(ctx context.Context, q querier, ondas []Onda, ond
 			pendsPorChave[p.US] = append(pendsPorChave[p.US], p)
 		}
 
+		ondaPorID := make(map[int64]*Onda, len(ondas))
+		for i := range ondas {
+			ondaPorID[ondas[i].ID] = &ondas[i]
+		}
 		for i := range usTodas {
 			u := &usTodas[i]
-			h, err := herdr.de(ctx, ondaMaqID[u.OndaID])
+			var rt, canal, core string
+			if o := ondaPorID[u.OndaID]; o != nil {
+				rt, canal, core = o.Runtime, o.CanalRuntime, o.CoreID
+			}
+			h, err := herdr.deSessao(ctx, ondaMaqID[u.OndaID], rt, canal, core)
 			if err != nil {
 				return err
 			}

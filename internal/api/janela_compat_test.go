@@ -20,16 +20,16 @@ import (
 )
 
 func TestJanelaMovelECalculoEncerramento(t *testing.T) {
-	if api.Versao != 26 || central.APITrocarExecutor != 26 || central.APIVariantes != 25 || central.APIMarcos != 24 || central.APIClassificacao != 23 || api.VersaoMinima != 18 {
-		t.Fatalf("esperava v26 com piso v18, veio v%d (min v%d)", api.Versao, api.VersaoMinima)
+	if api.Versao != 27 || central.APITrocarExecutor != 26 || central.APIVariantes != 25 || central.APIMarcos != 24 || central.APIClassificacao != 23 || central.VersaoAPIDesktop != 27 || central.VersaoAPIConfirmacaoAtomica != 27 || api.VersaoMinima != 18 {
+		t.Fatalf("esperava v27 com piso v18, veio v%d (min v%d)", api.Versao, api.VersaoMinima)
 	}
-	if !slices.Equal(api.VersoesSuportadas(), []int{18, 19, 20, 21, 22, 23, 24, 25, 26}) {
+	if !slices.Equal(api.VersoesSuportadas(), []int{18, 19, 20, 21, 22, 23, 24, 25, 26, 27}) {
 		t.Fatalf("VersoesSuportadas = %v", api.VersoesSuportadas())
 	}
-	if !slices.Equal(api.VersoesPublicadas(), []int{18, 19, 20, 21, 22, 23, 24, 25, 26}) {
+	if !slices.Equal(api.VersoesPublicadas(), []int{18, 19, 20, 21, 22, 23, 24, 25, 26, 27}) {
 		t.Fatalf("VersoesPublicadas = %v", api.VersoesPublicadas())
 	}
-	casos := map[int]int{10: 0, 11: 0, 12: 0, 13: 0, 14: 0, 15: 0, 16: 0, 17: 0, 18: 27, 19: 28, 20: 29, 21: 30, 22: 31, 23: 32, 24: 33, 25: 34, 26: 0, 27: 0}
+	casos := map[int]int{10: 0, 11: 0, 12: 0, 13: 0, 14: 0, 15: 0, 16: 0, 17: 0, 18: 28, 19: 29, 20: 30, 21: 31, 22: 32, 23: 33, 24: 34, 25: 35, 26: 36, 27: 0, 28: 0}
 	for cli, quer := range casos {
 		if got := api.EncerraEm(cli); got != quer {
 			t.Errorf("EncerraEm(%d) = %d, queria %d", cli, got, quer)
@@ -250,6 +250,21 @@ func TestMatrizVersoesLimitesECabecalhosAviso(t *testing.T) {
 		{24, "RegistrarValidacaoVariantes", []any{nil, usRef, central.LoteVariantes{}}},
 		{18, "ConsultarAcompanhamento", []any{nil, central.PedidoConsultaAcompanhamento{OndaID: onda.ID}}},
 		{18, "ConfirmarCursorAcompanhamento", []any{central.PedidoConfirmacaoCursor{OndaID: onda.ID, GeracaoHistoria: "h1"}}},
+		{18, "ConsultarVinculoInstancia", []any{int64(1)}},
+		{19, "ConsultarVinculoInstancia", []any{int64(1)}},
+		{25, "ConsultarVinculoInstancia", []any{int64(1)}},
+		{26, "ConsultarVinculoInstancia", []any{int64(1)}},
+		{19, "ReservarAvisosCI", []any{"emissor-v19", []central.ChaveAvisoCI{}}},
+		{25, "ReservarAvisosCI", []any{"emissor-v25", []central.ChaveAvisoCI{}}},
+		{26, "ReservarAvisosCI", []any{"emissor-v26", []central.ChaveAvisoCI{}}},
+		{25, "ConfirmarEntregaAvisoCI", []any{"emissor-v25", central.ChaveAvisoCI{}, "entregue", ""}},
+		{26, "ConfirmarEntregaAvisoCI", []any{"emissor-v26", central.ChaveAvisoCI{}, "entregue", ""}},
+		{25, "CapacidadesDespacho", []any{}},
+		{26, "CapacidadesDespacho", []any{}},
+		{25, "AvisosIncertosParaReconciliar", []any{}},
+		{26, "AvisosIncertosParaReconciliar", []any{}},
+		{25, "AvisosCIIncertosParaReconciliar", []any{}},
+		{26, "AvisosCIIncertosParaReconciliar", []any{}},
 	}
 	for v := 18; v < 25; v++ {
 		for _, alvo := range []central.AlvoDespacho{{PRURL: "https://github.com/basisti/orq/pull/106"}, {VersaoEntrega: 1}} {
@@ -541,8 +556,8 @@ func TestRegressaoS2RecusaMetodoSemEfeitosNaAutenticacao(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 1. Sem credencial -> 401 nao_autenticado.
-	corpo := map[string]any{"args": []any{nil, central.PedidoConsultaAcompanhamento{}}}
-	resp, body := chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarAcompanhamento", api.VersaoMinima, "", "", "", corpo)
+	corpo := map[string]any{"args": []any{int64(1)}}
+	resp, body := chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarVinculoInstancia", api.VersaoMinima, "", "", "", corpo)
 	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(string(body), "nao_autenticado") {
 		t.Fatalf("sem credencial esperava 401 nao_autenticado, veio %d: %s", resp.StatusCode, string(body))
 	}
@@ -555,6 +570,10 @@ func TestRegressaoS2RecusaMetodoSemEfeitosNaAutenticacao(t *testing.T) {
 				t.Fatalf("%s v%d: %d", metodo, v, r.StatusCode)
 			}
 		}
+	}
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarVinculoInstancia", 25, tokNovo.Token, "chave-s2", "host-s2", corpo)
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "operacao_incompativel_versao") {
+		t.Fatalf("v25 ConsultarVinculoInstancia esperava 409 operacao_incompativel_versao, veio %d: %s", resp.StatusCode, string(body))
 	}
 	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarAcompanhamento", api.VersaoMinima, tokNovo.Token, "chave-s2", "host-s2", corpo)
 	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "operacao_incompativel_versao") {
@@ -591,6 +610,10 @@ func TestRegressaoS2RecusaMetodoSemEfeitosNaAutenticacao(t *testing.T) {
 				t.Fatalf("%s v%d: %d", metodo, v, r.StatusCode)
 			}
 		}
+	}
+	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarVinculoInstancia", 25, tokOIDC, "chave-s2", "host-s2", corpo)
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "operacao_incompativel_versao") {
+		t.Fatalf("OIDC v25 ConsultarVinculoInstancia esperava 409 operacao_incompativel_versao, veio %d: %s", resp.StatusCode, string(body))
 	}
 	resp, body = chamarComCabecalhos(t, srvURL, api.RotaRPC+"ConsultarAcompanhamento", api.VersaoMinima, tokOIDC, "chave-s2", "host-s2", corpo)
 	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "operacao_incompativel_versao") {

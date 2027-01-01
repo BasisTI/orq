@@ -428,7 +428,7 @@ try:
         pos = posicionais(2)
         nome = pos[0] if pos else ""
         modelo = "gpt-6.3-astra" if nome.endswith("_revisor") else "gemini-4-neon-medium"
-        print("modelo ativo: %s\nworker ativo" % modelo)
+        print("worker ativo\nmodelo ativo: %s medium" % modelo)
         rc = 0
     elif args[:2] == ["agent", "prompt"]:
         pos = posicionais(2)

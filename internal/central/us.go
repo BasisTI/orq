@@ -78,12 +78,19 @@ func (s *Store) carregarUS(ctx context.Context, q querier, clause string, args .
 	herdr := novoHerdrPorMaquina(q)
 	for i := range us {
 		u := &us[i]
-		// O pane é da máquina em que a onda executa.
+		// O pane é da máquina e do domínio de sessão em que a onda executa (B7).
 		var maquina int64
-		if err := q.QueryRowContext(ctx, `SELECT COALESCE(maquina_id, 0) FROM onda WHERE id = ?`, u.OndaID).Scan(&maquina); err != nil {
-			return nil, err
+		var rt, canal, coreID string
+		if s.ultima < 37 {
+			if err := q.QueryRowContext(ctx, `SELECT COALESCE(maquina_id, 0) FROM onda WHERE id = ?`, u.OndaID).Scan(&maquina); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := q.QueryRowContext(ctx, `SELECT COALESCE(maquina_id, 0), runtime, canal_runtime, core_id FROM onda WHERE id = ?`, u.OndaID).Scan(&maquina, &rt, &canal, &coreID); err != nil {
+				return nil, err
+			}
 		}
-		h, err := herdr.de(ctx, maquina)
+		h, err := herdr.deSessao(ctx, maquina, rt, canal, coreID)
 		if err != nil {
 			return nil, err
 		}
@@ -322,301 +329,8 @@ func (s *Store) atualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 		if alvo, err = operarUS(ctx, tx, ref, coord); err != nil {
 			return err
 		}
-		var atual US
-		err = tx.QueryRowContext(ctx, `SELECT status, ciclo, pane_id, papel, rodada, modelo, esforco, modelo_executor, esforco_executor, modelo_revisor, esforco_revisor, espera_motivo FROM us WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref).
-			Scan(&atual.Status, &atual.Ciclo, &atual.PaneID, &atual.Papel, &atual.Rodada, &atual.Modelo, &atual.Esforco, &atual.ModeloExecutor, &atual.EsforcoExecutor, &atual.ModeloRevisor, &atual.EsforcoRevisor, &atual.EsperaMotivo)
-		if err != nil {
-			return err
-		}
-		if s.ultima >= 34 && (m.Status == "done" || atual.Status == "wait" && m.Status != "wait") {
-			if err := validarSemEspera(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
-				return err
-			}
-		}
-		if p != nil && atual.Status == "done" {
-			return conflito("us_concluida", "reabra a US antes de atribuir espera", "")
-		}
-		if p != nil {
-			var e EsperaTecnica
-			novo, err := s.pedidoEsperaTx(ctx, tx, alvo, *p, "wait", &e)
-			if err != nil || !novo {
-				return err
-			}
-			alterada = true
-		}
-		// Autoria (tentativa, papel) e rodada efetiva resolvidas UMA vez, antes de qualquer efeito —
-		// inclusive gravar divergência — e usadas por todos os passos seguintes (R16).
-		autoria, err := s.resolverAutoriaStatusTx(ctx, tx, alvo, atual, m, temRevisao)
-		if err != nil {
-			return err
-		}
-		if autoria.rodadaDaTentativa {
-			// US sem rodada: a única rodada possível é a da tentativa identificada, que passa a valer
-			// como informada (projeção, diário e rodada da revisão).
-			m.Rodada = autoria.rodada
-		}
-		var rodadaRev int
-		if temRevisao {
-			if autoria.rodada == nil || *autoria.rodada < 1 {
-				return uso("--achados/--causa-retorno exige --rodada", "informe --rodada N (1 ou mais)")
-			}
-			rodadaRev = *autoria.rodada
-		}
-		// Classificação e resolução transacional da tentativa produtora ANTES de qualquer efeito,
-		// bloqueio de transição, herança ou escrita de divergência (Alternativa 1 / Desenho A).
-		efPane := atual.PaneID
-		if m.Pane != nil {
-			efPane = m.Pane
-		}
-		efPapel := autoria.papel
-		efRodada := autoria.rodada
-		resResolvidaID, opStatus, efeito, modResolvido, esfResolvido, errNeg, persistiuDiv, errTx := s.classificarEResolverTentativaStatusTx(ctx, tx, coord, alvo, atual, m, temRevisao, rodadaRev, efPane, efPapel, efRodada, m.Modelo, m.Esforco)
-		if errTx != nil {
-			return errTx
-		}
-		if errNeg != nil {
-			if persistiuDiv && p == nil {
-				errDivergencia = errNeg
-				return nil
-			}
-			return errNeg
-		}
-		if efeito == efeitoStatusNoOp {
-			if p != nil && atual.Status != "wait" {
-				return conflito("transicao_invalida", "tentativa não pode mudar o status para wait", "")
-			}
-			return nil
-		}
-		if atual.Status == "done" && m.Status != "done" && !m.Forcar {
-			return conflito("transicao_invalida", fmt.Sprintf("%s está em done; voltar para %s exige --forcar", alvo.Chave(), m.Status), "repita com --forcar se a US precisa mesmo reabrir")
-		}
-		if err := s.validarAutorizacaoUSComReservaAtiva(ctx, tx, alvo, atual, m); err != nil {
-			return err
-		}
-		// Entrega do produtor: resolve UMA vez o par (modelo, esforço) via resolverIdentidadeTentativaTx
-		// e usa o mesmo resultado na projeção da US, no evento us.status e na rodada. Vale para a
-		// entrega combinada (revisor) e para qualquer status identificado (exceto wait) cujo papel
-		// coincide com o da tentativa — reconciliando a US pela autoria efetiva mesmo quando o
-		// identificador do pane não mudou e sem flags de modelo/esforço (S1 e S2 R16).
-		reabrindo := atual.Status == "done" && m.Status != "done"
-		novoCiclo := proximoCiclo(atual.Ciclo, reabrindo)
-		paneMudou := m.Pane != nil && !iguais(atual.PaneID, m.Pane)
-		entregaProdutor := opStatus == opStatusEntregaCombinada
-		papelEntrega := "revisao"
-		rodadaProdutor := rodadaRev
-		if !entregaProdutor && opStatus == opStatusComTentativa && resResolvidaID > 0 && autoria.tentativa != nil &&
-			m.Status != "wait" && autoria.papelProdutor == autoria.tentativa.Papel {
-			// A rodada efetiva já foi conferida igual à da tentativa na classificação; a decisão do mesmo
-			// produtor é procurada nela (S1 R15, S2 R16).
-			entregaProdutor = true
-			papelEntrega = autoria.tentativa.Papel
-			rodadaProdutor = autoria.tentativa.Rodada
-		}
-		modEfetivo, esfEfetivo := m.Modelo, m.Esforco
-		if entregaProdutor {
-			modEfetivo, esfEfetivo, err = s.resolverIdentidadeTentativaTx(ctx, tx, alvo.Projeto, alvo.Ref, novoCiclo, papelEntrega, rodadaProdutor, m.ReservaID, m.Geracao, m.Modelo, m.Esforco, modResolvido, esfResolvido, resResolvidaID)
-			if err != nil {
-				return err
-			}
-		}
-		// Na entrega do produtor o par do papel dele é sempre substituído por inteiro, inclusive por
-		// nulo quando desconhecido: troca de produtor nunca carrega o esforço do anterior.
-		substituiParDoPapel := entregaProdutor && (m.Papel == nil || *m.Papel == papelEntrega)
-		substituiParRevisor := substituiParDoPapel && papelEntrega == "revisao"
-		substituiParExecutor := substituiParDoPapel && papelEntrega == "implementacao"
-		// O par genérico (modelo, esforco) descreve o pane que conduz a US. Na entrega do produtor e,
-		// sob controle 2E, sempre que o pane muda, ele é substituído por inteiro pelo par resolvido —
-		// nulo quando desconhecido — para nunca atribuir ao pane novo o modelo do anterior (S2 R15).
-		// O fluxo legado, sem controle, mantém a convenção histórica (COALESCE).
-		substituiParGenerico := substituiParDoPapel || (opStatus != opStatusLegado && paneMudou)
-		detalhe := map[string]any{}
-		if atual.Status != m.Status {
-			detalhe["de"], detalhe["para"] = atual.Status, m.Status
-		}
-		if m.Pane != nil && !iguais(atual.PaneID, m.Pane) {
-			detalhe["pane_id"] = *m.Pane
-		}
-		if m.Papel != nil && !iguais(atual.Papel, m.Papel) {
-			detalhe["papel"] = *m.Papel
-		}
-		if m.Rodada != nil && (atual.Rodada == nil || *atual.Rodada != *m.Rodada) {
-			detalhe["rodada"] = *m.Rodada
-		}
-		if modEfetivo != nil && !iguais(atual.Modelo, modEfetivo) {
-			detalhe["modelo"] = *modEfetivo
-			if atual.Modelo != nil {
-				detalhe["modelo_antes"] = *atual.Modelo
-			}
-		}
-		if esfEfetivo != nil && !iguais(atual.Esforco, esfEfetivo) {
-			detalhe["esforco"] = *esfEfetivo
-		}
-		if substituiParGenerico {
-			if modEfetivo == nil && atual.Modelo != nil {
-				detalhe["modelo"] = nil
-				detalhe["modelo_antes"] = *atual.Modelo
-			}
-			if esfEfetivo == nil && atual.Esforco != nil {
-				detalhe["esforco"] = nil
-			}
-		}
-		novoModExec, novoEsfExec := atual.ModeloExecutor, atual.EsforcoExecutor
-		novoModRev, novoEsfRev := atual.ModeloRevisor, atual.EsforcoRevisor
-		// Só promove o par legado (modelo, esforco) para o papel anterior se o registro for
-		// realmente legado (nenhuma coluna por papel preenchida ainda).
-		somenteLegado := atual.ModeloExecutor == nil && atual.ModeloRevisor == nil && atual.Modelo != nil
-		if modEfetivo != nil || esfEfetivo != nil || substituiParDoPapel {
-			// Em entrega controlada (`opStatusEntregaCombinada`), modelo/esforço pertencem
-			// ao produtor da revisão (não sobrescrevem o executor). No fluxo legado (`opStatusLegado`),
-			// preserva-se a convenção histórica de `papelDoModelo` (ex.: `exec --achados --modelo <exec>`
-			// atualiza o executor mantendo a autoria da revisão em `modelo_revisor`, S1 R11).
-			papelGravacao := autoria.papelProdutor
-			if opStatus == opStatusEntregaCombinada && m.Papel == nil {
-				papelGravacao = "revisao"
-			}
-			switch papelGravacao {
-			case "implementacao":
-				if somenteLegado && ((atual.Papel != nil && *atual.Papel == "revisao") || (atual.Papel == nil && atual.Status == "rev")) {
-					novoModRev, novoEsfRev = atual.Modelo, atual.Esforco
-				}
-				if substituiParExecutor {
-					novoModExec, novoEsfExec = modEfetivo, esfEfetivo
-				} else {
-					if modEfetivo != nil {
-						novoModExec = modEfetivo
-					}
-					if esfEfetivo != nil {
-						novoEsfExec = esfEfetivo
-					}
-				}
-			case "revisao":
-				if somenteLegado && ((atual.Papel != nil && *atual.Papel == "implementacao") || (atual.Papel == nil && (atual.Status == "exec" || atual.Status == "done"))) {
-					novoModExec, novoEsfExec = atual.Modelo, atual.Esforco
-				}
-				if substituiParRevisor {
-					// Na entrega controlada, substitui o par completo do produtor atual para nunca
-					// misturar o modelo da nova tentativa com esforço herdado de rodada anterior (S1 R13).
-					novoModRev, novoEsfRev = modEfetivo, esfEfetivo
-				} else {
-					if modEfetivo != nil {
-						novoModRev = modEfetivo
-					}
-					if esfEfetivo != nil {
-						novoEsfRev = esfEfetivo
-					}
-				}
-			}
-		}
-		if !iguais(atual.ModeloExecutor, novoModExec) {
-			if novoModExec != nil {
-				detalhe["modelo_executor"] = *novoModExec
-			} else if substituiParExecutor {
-				detalhe["modelo_executor"] = nil
-			}
-		}
-		if !iguais(atual.EsforcoExecutor, novoEsfExec) {
-			if novoEsfExec != nil {
-				detalhe["esforco_executor"] = *novoEsfExec
-			} else if substituiParExecutor {
-				detalhe["esforco_executor"] = nil
-			}
-		}
-		if !iguais(atual.ModeloRevisor, novoModRev) {
-			if novoModRev != nil {
-				detalhe["modelo_revisor"] = *novoModRev
-			} else if substituiParRevisor {
-				detalhe["modelo_revisor"] = nil
-			}
-		}
-		if !iguais(atual.EsforcoRevisor, novoEsfRev) {
-			if novoEsfRev != nil {
-				detalhe["esforco_revisor"] = *novoEsfRev
-			} else if substituiParRevisor {
-				detalhe["esforco_revisor"] = nil
-			}
-		}
-		// O motivo vale para a US que espera: sair de wait o limpa, com o evento us.espera na
-		// mesma transação (um motivo esquecido mostraria o oposto do que acontece).
-		limpaEspera := m.Status != "wait" && atual.EsperaMotivo != nil
-		if reabrindo {
-			if err := s.encerrarEsperasTx(ctx, tx, alvo.ondaID, alvo.coordenador, "novo ciclo", "AND projeto=? AND ref=? AND ciclo=?", alvo.Projeto, alvo.Ref, atual.Ciclo); err != nil {
-				return err
-			}
-			detalhe["forcado"] = true
-			detalhe["ciclo"] = novoCiclo
-		}
-		if len(detalhe) > 0 || limpaEspera {
-			detalhe["status"] = m.Status
-			alterada = true
-			if limpaEspera {
-				if _, err = tx.ExecContext(ctx, `UPDATE us SET espera_motivo = NULL WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref); err != nil {
-					return err
-				}
-				if err = s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.espera", detalhe: map[string]any{"limpou": true, "motivo_antes": *atual.EsperaMotivo, "motivo_da_limpeza": "a US saiu de wait (" + m.Status + ")"}}); err != nil {
-					return err
-				}
-			}
-			em := s.agora()
-			// As colunas por papel recebem sempre o par resolvido; as genéricas (modelo, esforco) são
-			// substituídas por inteiro quando descrevem outro produtor ou outro pane.
-			if substituiParGenerico {
-				_, err = tx.ExecContext(ctx, `UPDATE us SET status = ?, ciclo = ?, pane_id = COALESCE(?, pane_id), papel = COALESCE(?, papel), rodada = COALESCE(?, rodada), modelo = ?, esforco = ?, modelo_executor = ?, esforco_executor = ?, modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ?
-					WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, modEfetivo, esfEfetivo, novoModExec, novoEsfExec, novoModRev, novoEsfRev, em, alvo.Projeto, alvo.Ref)
-			} else {
-				_, err = tx.ExecContext(ctx, `UPDATE us SET status = ?, ciclo = ?, pane_id = COALESCE(?, pane_id), papel = COALESCE(?, papel), rodada = COALESCE(?, rodada), modelo = COALESCE(?, modelo), esforco = COALESCE(?, esforco), modelo_executor = ?, esforco_executor = ?, modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ?
-					WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, modEfetivo, esfEfetivo, novoModExec, novoEsfExec, novoModRev, novoEsfRev, em, alvo.Projeto, alvo.Ref)
-			}
-			if err != nil {
-				return err
-			}
-			if err := s.marcarInicioReservaAtiva(ctx, tx, alvo, atual, m, resResolvidaID, s.Now().UTC()); err != nil {
-				return err
-			}
-			if err = s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.status", detalhe: detalhe}); err != nil {
-				return err
-			}
-			if m.Papel != nil && m.Rodada != nil && map[string]string{"exec": "implementacao", "plan": "planejamento", "rev": "revisao"}[m.Status] == *m.Papel && !temRevisao {
-				if err := s.inicioStatusTx(ctx, tx, alvo, novoCiclo, *m.Rodada, *m.Papel, resResolvidaID, em); err != nil {
-					return err
-				}
-			}
-		}
-		if temRevisao {
-			// A revisão pertence ao ciclo em que foi feita (se estiver reabrindo, novoCiclo; senão atual.Ciclo).
-			var revModelo, revEsforco *string
-			if opStatus == opStatusEntregaCombinada {
-				revModelo, revEsforco = modEfetivo, esfEfetivo
-			}
-			resRev, err := s.registrarRevisaoTx(ctx, tx, coord, alvo, novoCiclo, novoModRev, novoEsfRev, NovaRevisao{
-				Rodada:       rodadaRev,
-				ReservaID:    m.ReservaID,
-				Geracao:      m.Geracao,
-				Pane:         m.Pane,
-				SHA:          m.SHA,
-				Resultado:    resultadoRev,
-				Modelo:       revModelo,
-				Esforco:      revEsforco,
-				Achados:      m.Achados,
-				CausaRetorno: m.CausaRetorno,
-			})
-			if err != nil {
-				return err
-			}
-			if resRev.Criada {
-				if err := s.fimRevisaoTx(ctx, tx, alvo, resRev.Revisao); err != nil {
-					return err
-				}
-			}
-			if resRev.Criada || resRev.Atualizada {
-				alterada = true
-			}
-		}
-		if alterada && m.Status == "done" {
-			if err := s.emitirDependenciasSatisfeitasTx(ctx, tx, alvo.ondaID, alvo.US); err != nil {
-				return err
-			}
-		}
-		return nil
+		alterada, errDivergencia, err = s.aplicarStatusUSTx(ctx, tx, coord, alvo, m, temRevisao, resultadoRev, p)
+		return err
 	})
 	if err != nil {
 		return US{}, false, err
@@ -626,6 +340,336 @@ func (s *Store) atualizarStatus(ctx context.Context, coord *Coordenador, ref ref
 	}
 	u, err := s.verUS(ctx, alvo.US)
 	return u, alterada, err
+}
+
+// aplicarStatusUSTx concentra as regras transacionais únicas de atualização de status da US
+// (autoria, classificação 2E, substituição completa de pares modelo/esforço inclusive nulo,
+// limpeza de espera, marcação da reserva e diário), compartilhada por AtualizarStatus e pela
+// projeção atômica de ConfirmarEnvioDespacho (US #180 R9).
+func (s *Store) aplicarStatusUSTx(ctx context.Context, tx *tx, coord *Coordenador, alvo usAlvo, m MudancaStatus, temRevisao bool, resultadoRev string, p *PedidoEspera) (alterada bool, errDivergencia error, err error) {
+	var atual US
+	err = tx.QueryRowContext(ctx, `SELECT status, ciclo, pane_id, papel, rodada, modelo, esforco, modelo_executor, esforco_executor, modelo_revisor, esforco_revisor, espera_motivo FROM us WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref).
+		Scan(&atual.Status, &atual.Ciclo, &atual.PaneID, &atual.Papel, &atual.Rodada, &atual.Modelo, &atual.Esforco, &atual.ModeloExecutor, &atual.EsforcoExecutor, &atual.ModeloRevisor, &atual.EsforcoRevisor, &atual.EsperaMotivo)
+	if err != nil {
+		return false, nil, err
+	}
+	if s.ultima >= 34 && (m.Status == "done" || atual.Status == "wait" && m.Status != "wait") {
+		if err := validarSemEspera(ctx, tx, alvo.Projeto, alvo.Ref); err != nil {
+			return false, nil, err
+		}
+	}
+	if p != nil && atual.Status == "done" {
+		return false, nil, conflito("us_concluida", "reabra a US antes de atribuir espera", "")
+	}
+	if p != nil {
+		var e EsperaTecnica
+		novo, err := s.pedidoEsperaTx(ctx, tx, alvo, *p, "wait", &e)
+		if err != nil || !novo {
+			return false, nil, err
+		}
+		alterada = true
+	}
+	// Autoria (tentativa, papel) e rodada efetiva resolvidas UMA vez, antes de qualquer efeito —
+	// inclusive gravar divergência — e usadas por todos os passos seguintes (R16).
+	autoria, err := s.resolverAutoriaStatusTx(ctx, tx, alvo, atual, m, temRevisao)
+	if err != nil {
+		return false, nil, err
+	}
+	if autoria.rodadaDaTentativa {
+		// US sem rodada: a única rodada possível é a da tentativa identificada, que passa a valer
+		// como informada (projeção, diário e rodada da revisão).
+		m.Rodada = autoria.rodada
+	}
+	var rodadaRev int
+	if temRevisao {
+		if autoria.rodada == nil || *autoria.rodada < 1 {
+			return false, nil, uso("--achados/--causa-retorno exige --rodada", "informe --rodada N (1 ou mais)")
+		}
+		rodadaRev = *autoria.rodada
+	}
+	// Classificação e resolução transacional da tentativa produtora ANTES de qualquer efeito,
+	// bloqueio de transição, herança ou escrita de divergência (Alternativa 1 / Desenho A).
+	efPane := atual.PaneID
+	if m.Pane != nil {
+		efPane = m.Pane
+	}
+	efPapel := autoria.papel
+	efRodada := autoria.rodada
+	resResolvidaID, opStatus, efeito, modResolvido, esfResolvido, errNeg, persistiuDiv, errTx := s.classificarEResolverTentativaStatusTx(ctx, tx, coord, alvo, atual, m, temRevisao, rodadaRev, efPane, efPapel, efRodada, m.Modelo, m.Esforco)
+	if errTx != nil {
+		return false, nil, errTx
+	}
+	if errNeg != nil {
+		if persistiuDiv {
+			return false, errNeg, nil
+		}
+		return false, nil, errNeg
+	}
+	if efeito == efeitoStatusNoOp {
+		return false, nil, nil
+	}
+	if atual.Status == "done" && m.Status != "done" && !m.Forcar {
+		return false, nil, conflito("transicao_invalida", fmt.Sprintf("%s está em done; voltar para %s exige --forcar", alvo.Chave(), m.Status), "repita com --forcar se a US precisa mesmo reabrir")
+	}
+	if err := s.validarAutorizacaoUSComReservaAtiva(ctx, tx, alvo, atual, m); err != nil {
+		return false, nil, err
+	}
+	// Entrega do produtor: resolve UMA vez o par (modelo, esforço) via resolverIdentidadeTentativaTx
+	// e usa o mesmo resultado na projeção da US, no evento us.status e na rodada. Vale para a
+	// entrega combinada (revisor) e para qualquer status identificado (exceto wait) cujo papel
+	// coincide com o da tentativa — reconciliando a US pela autoria efetiva mesmo quando o
+	// identificador do pane não mudou e sem flags de modelo/esforço (S1 e S2 R16).
+	reabrindo := atual.Status == "done" && m.Status != "done"
+	novoCiclo := proximoCiclo(atual.Ciclo, reabrindo)
+	paneMudou := m.Pane != nil && !iguais(atual.PaneID, m.Pane)
+	entregaProdutor := opStatus == opStatusEntregaCombinada
+	papelEntrega := "revisao"
+	rodadaProdutor := rodadaRev
+	if !entregaProdutor && opStatus == opStatusComTentativa && resResolvidaID > 0 && autoria.tentativa != nil &&
+		m.Status != "wait" && autoria.papelProdutor == autoria.tentativa.Papel {
+		// A rodada efetiva já foi conferida igual à da tentativa na classificação; a decisão do mesmo
+		// produtor é procurada nela (S1 R15, S2 R16).
+		entregaProdutor = true
+		papelEntrega = autoria.tentativa.Papel
+		rodadaProdutor = autoria.tentativa.Rodada
+	}
+	modEfetivo, esfEfetivo := m.Modelo, m.Esforco
+	if entregaProdutor {
+		modEfetivo, esfEfetivo, err = s.resolverIdentidadeTentativaTx(ctx, tx, alvo.Projeto, alvo.Ref, novoCiclo, papelEntrega, rodadaProdutor, m.ReservaID, m.Geracao, m.Modelo, m.Esforco, modResolvido, esfResolvido, resResolvidaID)
+		if err != nil {
+			return false, nil, err
+		}
+	}
+	// Na entrega do produtor o par do papel dele é sempre substituído por inteiro, inclusive por
+	// nulo quando desconhecido: troca de produtor nunca carrega o esforço do anterior.
+	substituiParDoPapel := entregaProdutor && (m.Papel == nil || *m.Papel == papelEntrega)
+	substituiParRevisor := substituiParDoPapel && papelEntrega == "revisao"
+	substituiParExecutor := substituiParDoPapel && papelEntrega == "implementacao"
+	// O par genérico (modelo, esforco) descreve o pane que conduz a US. Na entrega do produtor e,
+	// sob controle 2E, sempre que o pane muda, ele é substituído por inteiro pelo par resolvido —
+	// nulo quando desconhecido — para nunca atribuir ao pane novo o modelo do anterior (S2 R15).
+	// O fluxo legado, sem controle, mantém a convenção histórica (COALESCE).
+	substituiParGenerico := substituiParDoPapel || (opStatus != opStatusLegado && paneMudou)
+	detalhe := map[string]any{}
+	if atual.Status != m.Status {
+		detalhe["de"], detalhe["para"] = atual.Status, m.Status
+	}
+	if m.Pane != nil && !iguais(atual.PaneID, m.Pane) {
+		detalhe["pane_id"] = *m.Pane
+	}
+	if m.Papel != nil && !iguais(atual.Papel, m.Papel) {
+		detalhe["papel"] = *m.Papel
+	}
+	if m.Rodada != nil && (atual.Rodada == nil || *atual.Rodada != *m.Rodada) {
+		detalhe["rodada"] = *m.Rodada
+	}
+	if modEfetivo != nil && !iguais(atual.Modelo, modEfetivo) {
+		detalhe["modelo"] = *modEfetivo
+		if atual.Modelo != nil {
+			detalhe["modelo_antes"] = *atual.Modelo
+		}
+	}
+	if esfEfetivo != nil && !iguais(atual.Esforco, esfEfetivo) {
+		detalhe["esforco"] = *esfEfetivo
+	}
+	if substituiParGenerico {
+		if modEfetivo == nil && atual.Modelo != nil {
+			detalhe["modelo"] = nil
+			detalhe["modelo_antes"] = *atual.Modelo
+		}
+		if esfEfetivo == nil && atual.Esforco != nil {
+			detalhe["esforco"] = nil
+		}
+	}
+	novoModExec, novoEsfExec := atual.ModeloExecutor, atual.EsforcoExecutor
+	novoModRev, novoEsfRev := atual.ModeloRevisor, atual.EsforcoRevisor
+	// Só promove o par legado (modelo, esforco) para o papel anterior se o registro for
+	// realmente legado (nenhuma coluna por papel preenchida ainda).
+	somenteLegado := atual.ModeloExecutor == nil && atual.ModeloRevisor == nil && atual.Modelo != nil
+	if modEfetivo != nil || esfEfetivo != nil || substituiParDoPapel {
+		// Em entrega controlada (`opStatusEntregaCombinada`), modelo/esforço pertencem
+		// ao produtor da revisão (não sobrescrevem o executor). No fluxo legado (`opStatusLegado`),
+		// preserva-se a convenção histórica de `papelDoModelo` (ex.: `exec --achados --modelo <exec>`
+		// atualiza o executor mantendo a autoria da revisão em `modelo_revisor`, S1 R11).
+		papelGravacao := autoria.papelProdutor
+		if opStatus == opStatusEntregaCombinada && m.Papel == nil {
+			papelGravacao = "revisao"
+		}
+		switch papelGravacao {
+		case "implementacao":
+			if somenteLegado && ((atual.Papel != nil && *atual.Papel == "revisao") || (atual.Papel == nil && atual.Status == "rev")) {
+				novoModRev, novoEsfRev = atual.Modelo, atual.Esforco
+			}
+			if substituiParExecutor {
+				novoModExec, novoEsfExec = modEfetivo, esfEfetivo
+			} else {
+				if modEfetivo != nil {
+					novoModExec = modEfetivo
+				}
+				if esfEfetivo != nil {
+					novoEsfExec = esfEfetivo
+				}
+			}
+		case "revisao":
+			if somenteLegado && ((atual.Papel != nil && *atual.Papel == "implementacao") || (atual.Papel == nil && (atual.Status == "exec" || atual.Status == "done"))) {
+				novoModExec, novoEsfExec = atual.Modelo, atual.Esforco
+			}
+			if substituiParRevisor {
+				// Na entrega controlada, substitui o par completo do produtor atual para nunca
+				// misturar o modelo da nova tentativa com esforço herdado de rodada anterior (S1 R13).
+				novoModRev, novoEsfRev = modEfetivo, esfEfetivo
+			} else {
+				if modEfetivo != nil {
+					novoModRev = modEfetivo
+				}
+				if esfEfetivo != nil {
+					novoEsfRev = esfEfetivo
+				}
+			}
+		}
+	}
+	if !iguais(atual.ModeloExecutor, novoModExec) {
+		if novoModExec != nil {
+			detalhe["modelo_executor"] = *novoModExec
+		} else if substituiParExecutor {
+			detalhe["modelo_executor"] = nil
+		}
+	}
+	if !iguais(atual.EsforcoExecutor, novoEsfExec) {
+		if novoEsfExec != nil {
+			detalhe["esforco_executor"] = *novoEsfExec
+		} else if substituiParExecutor {
+			detalhe["esforco_executor"] = nil
+		}
+	}
+	if !iguais(atual.ModeloRevisor, novoModRev) {
+		if novoModRev != nil {
+			detalhe["modelo_revisor"] = *novoModRev
+		} else if substituiParRevisor {
+			detalhe["modelo_revisor"] = nil
+		}
+	}
+	if !iguais(atual.EsforcoRevisor, novoEsfRev) {
+		if novoEsfRev != nil {
+			detalhe["esforco_revisor"] = *novoEsfRev
+		} else if substituiParRevisor {
+			detalhe["esforco_revisor"] = nil
+		}
+	}
+	// O motivo vale para a US que espera: sair de wait o limpa, com o evento us.espera na
+	// mesma transação (um motivo esquecido mostraria o oposto do que acontece).
+	limpaEspera := m.Status != "wait" && atual.EsperaMotivo != nil
+	if reabrindo {
+		detalhe["forcado"] = true
+		detalhe["ciclo"] = novoCiclo
+	}
+	if len(detalhe) > 0 || limpaEspera {
+		detalhe["status"] = m.Status
+		alterada = true
+		if limpaEspera {
+			if _, err = tx.ExecContext(ctx, `UPDATE us SET espera_motivo = NULL WHERE projeto = ? AND ref = ?`, alvo.Projeto, alvo.Ref); err != nil {
+				return false, nil, err
+			}
+			if err = s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.espera", detalhe: map[string]any{"limpou": true, "motivo_antes": *atual.EsperaMotivo, "motivo_da_limpeza": "a US saiu de wait (" + m.Status + ")"}}); err != nil {
+				return false, nil, err
+			}
+		}
+		// As colunas por papel recebem sempre o par resolvido; as genéricas (modelo, esforco) são
+		// substituídas por inteiro quando descrevem outro produtor ou outro pane.
+		em := s.agora()
+		if substituiParGenerico {
+			_, err = tx.ExecContext(ctx, `UPDATE us SET status = ?, ciclo = ?, pane_id = COALESCE(?, pane_id), papel = COALESCE(?, papel), rodada = COALESCE(?, rodada), modelo = ?, esforco = ?, modelo_executor = ?, esforco_executor = ?, modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ?
+					WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, modEfetivo, esfEfetivo, novoModExec, novoEsfExec, novoModRev, novoEsfRev, em, alvo.Projeto, alvo.Ref)
+		} else {
+			_, err = tx.ExecContext(ctx, `UPDATE us SET status = ?, ciclo = ?, pane_id = COALESCE(?, pane_id), papel = COALESCE(?, papel), rodada = COALESCE(?, rodada), modelo = COALESCE(?, modelo), esforco = COALESCE(?, esforco), modelo_executor = ?, esforco_executor = ?, modelo_revisor = ?, esforco_revisor = ?, atualizado_em = ?
+					WHERE projeto = ? AND ref = ?`, m.Status, novoCiclo, m.Pane, m.Papel, m.Rodada, modEfetivo, esfEfetivo, novoModExec, novoEsfExec, novoModRev, novoEsfRev, em, alvo.Projeto, alvo.Ref)
+		}
+		if err != nil {
+			return false, nil, err
+		}
+		if err := s.marcarInicioReservaAtiva(ctx, tx, alvo, atual, m, resResolvidaID, s.Now().UTC()); err != nil {
+			return false, nil, err
+		}
+		if err = s.registrar(ctx, tx, evento{coordenador: autor(coord, alvo), ondaID: alvo.ondaID, projeto: alvo.Projeto, ref: alvo.Ref, tipo: "us.status", detalhe: detalhe}); err != nil {
+			return false, nil, err
+		}
+		if m.Papel != nil && m.Rodada != nil && map[string]string{"exec": "implementacao", "plan": "planejamento", "rev": "revisao"}[m.Status] == *m.Papel && !temRevisao {
+			if err := s.inicioStatusTx(ctx, tx, alvo, novoCiclo, *m.Rodada, *m.Papel, resResolvidaID, em); err != nil {
+				return false, nil, err
+			}
+		}
+	} else if m.Status == "wait" && atual.Status == "wait" {
+		// US #180 R10: pedido explícito de `wait` enquanto a US ainda está em `wait` e há envio
+		// pendente (`em_envio` ou `entrega_incerta`) representa intenção real do coordenador.
+		// Registra de forma idempotente na mesma transação (ligado ao envio vigente, sem
+		// gerar eventos repetidos no diário nem telemetria). Fora dessa janela segue no-op puro.
+		var despPendID int64
+		errPend := tx.QueryRowContext(ctx, `
+			SELECT id FROM despacho_execucao
+			WHERE onda_id = ? AND projeto = ? AND ref = ? AND estado IN (?, ?)
+			ORDER BY id DESC LIMIT 1`,
+			alvo.ondaID, alvo.Projeto, alvo.Ref, DespachoEmEnvio, DespachoEntregaIncerta).Scan(&despPendID)
+		if errPend == nil && despPendID > 0 {
+			agoraStr := s.agora()
+			chaveEsp := chaveEsperaExplicitaDespacho(despPendID)
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO despacho_efeito_lock
+					(chave, titular, despacho_id, estado, resultado_json, vence_em, atualizado_em)
+				VALUES (?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT (chave) DO UPDATE SET
+					titular = EXCLUDED.titular,
+					despacho_id = EXCLUDED.despacho_id,
+					estado = EXCLUDED.estado,
+					resultado_json = EXCLUDED.resultado_json,
+					vence_em = EXCLUDED.vence_em,
+					atualizado_em = EXCLUDED.atualizado_em
+				WHERE despacho_efeito_lock.despacho_id IS DISTINCT FROM EXCLUDED.despacho_id
+				   OR despacho_efeito_lock.estado <> EXCLUDED.estado
+				   OR despacho_efeito_lock.resultado_json IS DISTINCT FROM EXCLUDED.resultado_json`,
+				chaveEsp, autor(coord, alvo), despPendID,
+				EfeitoConcluido, origemEsperaExplicitaJSON, agoraStr, agoraStr); err != nil {
+				return false, nil, err
+			}
+		} else if errPend != nil && !semLinha(errPend) {
+			return false, nil, errPend
+		}
+	}
+	if temRevisao {
+		// A revisão pertence ao ciclo em que foi feita (se estiver reabrindo, novoCiclo; senão atual.Ciclo).
+		var revModelo, revEsforco *string
+		if opStatus == opStatusEntregaCombinada {
+			revModelo, revEsforco = modEfetivo, esfEfetivo
+		}
+		resRev, err := s.registrarRevisaoTx(ctx, tx, coord, alvo, novoCiclo, novoModRev, novoEsfRev, NovaRevisao{
+			Rodada:       rodadaRev,
+			ReservaID:    m.ReservaID,
+			Geracao:      m.Geracao,
+			Pane:         m.Pane,
+			SHA:          m.SHA,
+			Resultado:    resultadoRev,
+			Modelo:       revModelo,
+			Esforco:      revEsforco,
+			Achados:      m.Achados,
+			CausaRetorno: m.CausaRetorno,
+		})
+		if err != nil {
+			return false, nil, err
+		}
+		if resRev.Criada {
+			if err := s.fimRevisaoTx(ctx, tx, alvo, resRev.Revisao); err != nil {
+				return false, nil, err
+			}
+		}
+		if resRev.Criada || resRev.Atualizada {
+			alterada = true
+		}
+	}
+	if alterada && m.Status == "done" {
+		if err := s.emitirDependenciasSatisfeitasTx(ctx, tx, alvo.ondaID, alvo.US); err != nil {
+			return false, nil, err
+		}
+	}
+	return alterada, nil, nil
 }
 
 func (s *Store) verUS(ctx context.Context, u refs.US) (US, error) {
@@ -721,4 +765,64 @@ func (s *Store) DefinirEspera(ctx context.Context, coord *Coordenador, ref refs.
 	}
 	u, err := s.verUS(ctx, alvo.US)
 	return u, alterada, err
+}
+
+func rankStatusUS(st string) int {
+	switch strings.ToLower(strings.TrimSpace(st)) {
+	case "wait":
+		return 0
+	case "plan":
+		return 1
+	case "exec":
+		return 2
+	case "rev":
+		return 3
+	case "done":
+		return 4
+	default:
+		return -1
+	}
+}
+
+// USJaAvancouParaDespacho indica se o estado atual da US já está além da etapa representada
+// pelo despacho, em espera administrativa explícita com motivo, ou sob outro pane/tentativa
+// na mesma etapa, impedindo regressão (US #180 R6/R7).
+func USJaAvancouParaDespacho(atual US, despCiclo, despRodada int, statusAlvo, paneAlvo string) (bool, string) {
+	if atual.Status == "done" {
+		return true, "us_done"
+	}
+	if atual.Status == "wait" && atual.EsperaMotivo != nil && strings.TrimSpace(*atual.EsperaMotivo) != "" {
+		return true, "us_em_espera_com_motivo"
+	}
+	if despCiclo > 0 && atual.Ciclo != despCiclo {
+		return true, "ciclo_divergente"
+	}
+	if atual.Rodada != nil {
+		if *atual.Rodada > despRodada {
+			return true, "rodada_posterior"
+		}
+		if *atual.Rodada == despRodada {
+			rAtual := rankStatusUS(atual.Status)
+			rAlvo := rankStatusUS(statusAlvo)
+			if rAtual > rAlvo {
+				return true, "status_posterior"
+			}
+			if rAtual == rAlvo && atual.PaneID != nil && strings.TrimSpace(*atual.PaneID) != "" &&
+				strings.TrimSpace(paneAlvo) != "" && strings.TrimSpace(*atual.PaneID) != strings.TrimSpace(paneAlvo) {
+				return true, "outro_pane_ativo"
+			}
+		}
+	}
+	return false, ""
+}
+
+func statusUSDoPapelCentral(papel string) string {
+	switch strings.ToLower(strings.TrimSpace(papel)) {
+	case "planejamento":
+		return "plan"
+	case "revisao":
+		return "rev"
+	default:
+		return "exec"
+	}
 }

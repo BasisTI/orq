@@ -36,6 +36,9 @@ O `orq` separa três versões independentes:
 | **v23** (schema 35, #170) | `v18–v23` | v18, v19, v20, v21, v22, v23 | v18 mantida na v24 | v17 e v24 |
 | **v24** (schema 35, #171) | `v18–v24` | v18, v19, v20, v21, v22, v23, v24 | v18 mantida na v25 | v17 e v25 |
 | **v25** (schema 36, #172) | `v18–v25` | v18, v19, v20, v21, v22, v23, v24, v25 | v26 a v32 encerram respectivamente v18 a v24 | v17 e v26 |
+| **v26** (atual, schema 37, #159/#180) | `v18–v26` | v18, v19, v20, v21, v22, v23, v24, v25, v26 | v27 a v34 encerram respectivamente v18 a v25 | v17 e v27 |
+
+A #159 e a #180 introduzem na v26 o suporte ao Herdr Desktop (`herdr-core`/`hc`), o domínio canônico de sessão, o vínculo imutável de instância (`ConsultarVinculoInstancia`), a entrega segura de avisos/CI (`ReservarAvisosCI`, `ConfirmarEntregaAvisoCI`, `AvisosIncertosParaReconciliar`, `AvisosCIIncertosParaReconciliar`) e a confirmação atômica de despacho com consulta explícita de capacidades (`CapacidadesDespacho`). A migration `0037_runtime_herdr_core.sql` mantém leitor 17 e exige escritor 37. O CI acrescenta o binário v25 de `f38d5445bff7a03838f59e1633bff546a8544098`.
 
 A #172 exige [provas por variante](despacho-e-transicoes.md) para solicitar nova revisão de uma causa recorrente. A v25 introduz `ConsultarValidacaoVariantes`, `RegistrarValidacaoVariantes` e o alvo de revisão no vínculo manual. A migration `0036_validacao_variantes.sql` mantém leitor 17 e exige escritor 36. A vigilância preserva a URL da forja no evento e a chave original do cache. A comparação das entregas mantém portas não padrão distintas. O CI acrescenta o binário v24 de `9c75be10824ec6fc57af8751aa6fbdae50bf968b`.
 

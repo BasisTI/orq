@@ -11,11 +11,18 @@ import (
 
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/refs"
+	"github.com/BasisTI/orq/internal/runtime"
 )
 
-// planejarPanes acha os panes da US pelo nome de agente listado no recursos.json, e só eles.
-// Só fecha o pane cujo agente está idle ou done.
+// novoHerdrCoreLimpeza permite a testes injetar um *runtime.HerdrCore ligado ao hcfalso.
+var novoHerdrCoreLimpeza func(sessao string) *runtime.HerdrCore
+
+// planejarPanes acha os panes/terminais da US pelo nome de agente listado no recursos.json, e só eles.
+// Para ondas herdr-core, exige keep=false, core_id confirmado na mesma conexão e kill -> finished -> rm (A5).
 func (l *Limpador) planejarPanes(ctx context.Context, u refs.US, rec *Recursos) []*Item {
+	if ondaHC := l.ondaHerdrCore(ctx, u); ondaHC != nil {
+		return l.planejarPanesHerdrCore(ctx, u, rec, ondaHC)
+	}
 	sessao, err := l.F.ConsultarHerdr(ctx)
 	if err != nil {
 		return []*Item{{Tipo: "herdr", Alvo: "panes", Estado: Preservado, Motivo: "Herdr indisponível, não consegui conferir os panes: " + err.Error()}}
@@ -212,4 +219,108 @@ func (l *Limpador) fecharPane(ctx context.Context, u refs.US, rec *Recursos, id,
 	}
 	_, err = l.F.Rodar(ctx, "herdr", "pane", "close", id)
 	return err
+}
+
+func (l *Limpador) ondaHerdrCore(ctx context.Context, u refs.US) *central.Onda {
+	snap, err := l.St.SnapshotProprio(ctx, true)
+	if err != nil {
+		return nil
+	}
+	for _, c := range snap.Coordenadores {
+		for _, o := range c.Ondas {
+			if o.Runtime != central.RuntimeHerdrCore {
+				continue
+			}
+			for _, x := range o.US {
+				if x.Projeto == u.Projeto && x.Ref == u.Ref {
+					cp := o
+					return &cp
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (l *Limpador) planejarPanesHerdrCore(ctx context.Context, u refs.US, rec *Recursos, onda *central.Onda) []*Item {
+	var hc *runtime.HerdrCore
+	if novoHerdrCoreLimpeza != nil {
+		hc = novoHerdrCoreLimpeza(onda.CanalRuntime)
+	} else {
+		hc = &runtime.HerdrCore{Ferramentas: l.F, Sessao: onda.CanalRuntime}
+	}
+	info, err := hc.CoreInfo(ctx)
+	if err != nil {
+		return []*Item{{Tipo: "herdr-core", Alvo: "terminais", Estado: Preservado, Motivo: "herdr-core indisponível, não consegui conferir os terminais: " + err.Error()}}
+	}
+	if onda.CoreID != "" && info.CoreID != onda.CoreID {
+		return []*Item{{Tipo: "herdr-core", Alvo: "terminais", Estado: Preservado, Motivo: fmt.Sprintf("core_id divergiu (esperado %s, atual %s); terminais preservados", onda.CoreID, info.CoreID)}}
+	}
+	terms, err := hc.ListarTerminais(ctx, true)
+	if err != nil {
+		return []*Item{{Tipo: "herdr-core", Alvo: "terminais", Estado: Preservado, Motivo: "não consegui listar terminais no herdr-core: " + err.Error()}}
+	}
+	coords := map[string]bool{}
+	if onda.VinculoInstancia != nil && onda.VinculoInstancia.PaneID != "" {
+		coords[onda.VinculoInstancia.PaneID] = true
+	}
+	if cs, err := l.St.ListarCoords(ctx); err == nil {
+		for _, c := range cs {
+			if c.PaneID != nil && c.Runtime == central.RuntimeHerdrCore && c.CoreID == info.CoreID {
+				coords[*c.PaneID] = true
+			}
+		}
+	}
+	motivoBoard := l.conferirBoard(ctx, u)
+	exatos := map[string]bool{}
+	for _, n := range rec.Panes {
+		exatos[strings.ToLower(n)] = true
+	}
+	var itens []*Item
+	for _, t := range terms {
+		nome := t.Labels["orq.agente"]
+		if nome == "" {
+			nome = t.Name
+		}
+		if nome == "" || !exatos[strings.ToLower(nome)] {
+			continue
+		}
+		termCopia := t
+		it := &Item{Tipo: "pane", Alvo: fmt.Sprintf("%s (%s)", nome, t.Address)}
+		pCompat := central.PaneHerdr{Cwd: t.Cwd}
+		outra := l.outraUS(ctx, u, t.Address, nome)
+		fora := foraDoWorktree(pCompat, rec)
+		switch {
+		case outra != "":
+			it.Estado, it.Motivo = Preservado, outra
+		case fora != "":
+			it.Estado, it.Motivo = Preservado, fora
+		case motivoBoard != "":
+			it.Estado, it.Motivo = Preservado, motivoBoard
+		case coords[t.Address]:
+			it.Estado, it.Motivo = Preservado, "é o terminal de um coordenador"
+		case t.Address == l.PaneProprio:
+			it.Estado, it.Motivo = Preservado, "é o terminal que roda este comando"
+		case t.Keep:
+			it.Estado, it.Motivo = Preservado, "terminal com keep=true (risco de substituição), preservado"
+		case !t.OciosoComprovado():
+			it.Estado, it.Motivo = Preservado, "atividade inconclusiva ou em andamento no herdr-core"
+		default:
+			it.Estado = Remover
+			it.exec = func(ctx context.Context) error {
+				if m := l.conferirBoard(ctx, u); m != "" {
+					return preservar(m)
+				}
+				if m := l.outraUS(ctx, u, termCopia.Address, nome); m != "" {
+					return preservar(m)
+				}
+				if err := hc.RemoverTerminalSeguro(ctx, termCopia, info.CoreID); err != nil {
+					return preservar(err.Error())
+				}
+				return nil
+			}
+		}
+		itens = append(itens, it)
+	}
+	return itens
 }

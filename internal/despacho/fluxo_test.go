@@ -423,7 +423,7 @@ func TestLacuna436EntregaR1ParaRevisaoUnica(t *testing.T) {
 		AgenteProdutor: "tg-148_executor", ModeloProdutor: "gemini-4-neon-medium", FamiliaProdutor: "gemini",
 		ConfigOrquestrador: "/tmp/orq.toml", RepoDir: filepath.Dir(wt), WorktreeDir: wt, Branch: "TG-148",
 		BranchBase: "main", WorkspaceID: "wA", RaizesLimpeza: raizes,
-		PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: "gpt-6.3-astra",
+		PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: "gpt-6.3-astra", EsforcoObservadoSucessor: "medium",
 	}
 	tr1, err := despacho.ExecutarTransicao(ctx, st, &coord, ad, trOpts)
 	if err != nil {
@@ -820,7 +820,7 @@ func TestR3RegressoesB3B5B6B7S1S3S4(t *testing.T) {
 			SHA: shaA, PRURL: prURL,
 			Contrato:    contratoPadrao(u, "revisao", 1, shaA, "codex", "gpt-6.3-astra", "gpt", "medium", []string{"gemini"}),
 			WorkspaceID: "wA", AgenteNome: "tg-148_revisor", PromptTexto: "Revise",
-			ModeloObservado: "gpt-6.3-astra", RaizesLimpeza: raizes,
+			ModeloObservado: "gpt-6.3-astra", EsforcoObservado: "medium", RaizesLimpeza: raizes,
 		})
 		if err == nil || !strings.Contains(err.Error(), "modelo_contraditorio") || herdrB3.prompts.Load() != 0 {
 			t.Fatalf("B3: esperava modelo_contraditorio com 0 prompts, err=%v prompts=%d", err, herdrB3.prompts.Load())
@@ -978,7 +978,7 @@ func TestR3RegressoesB3B5B6B7S1S3S4(t *testing.T) {
 		herdr.estadoPorAg = map[string]despacho.EstadoAgenteHerdr{
 			"tg-148_executor": {Sinal: "done", Agente: "tg-148_executor", Estado: "done", Pane: resExec.PaneID, Sessao: resExec.SessaoID},
 		}
-		herdr.textoVisivel = "model: gpt-6.3-astra"
+		herdr.textoVisivel = "model: gpt-6.3-astra medium"
 		herdr.mu.Unlock()
 
 		// 2. Wrapper que falha APENAS a 1ª gravação de revisao_inicio após envio confirmado do revisor!
@@ -1412,7 +1412,7 @@ func TestR4Fila171(t *testing.T) {
 						}
 					}
 				default:
-					h := &fakeHerdr{suportaSessao: true, textoVisivel: "model: gpt-6.3-astra", snapshot: despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}}}
+					h := &fakeHerdr{suportaSessao: true, textoVisivel: "model: gpt-6.3-astra medium", snapshot: despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}}}
 					url, head := pr+"/files?view=1", sha
 					if via == "outra-pr" {
 						url = outra
@@ -1534,7 +1534,7 @@ func prepararEntrega(t *testing.T, rodada int) (context.Context, *central.Store,
 		AgenteProdutor: "tg-148_executor", ModeloProdutor: "gemini-4-neon-medium", FamiliaProdutor: "gemini",
 		ConfigOrquestrador: "/tmp/orq.toml", RepoDir: filepath.Dir(wt), WorktreeDir: wt, Branch: "TG-148",
 		BranchBase: "main", WorkspaceID: "wA", RaizesLimpeza: raizes,
-		PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: "gpt-6.3-astra",
+		PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: "gpt-6.3-astra", EsforcoObservadoSucessor: "medium",
 	}
 	return ctx, st, coord, u, raizes, herdr, ad, trOpts
 }

@@ -26,7 +26,8 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // A v24 inclui a procedência de observações e os tempos por onda (#171).
 // A v25 inclui a matriz de validação por variante (#172).
 // A v26 introduz escalada automática trocar_executor na 3ª recorrência técnica (#186).
-const Versao = 26
+// A v27 inclui suporte ao Herdr Desktop (herdr-core/hc), domínio canônico de sessão, vínculo imutável de instância e entrega segura (#159) e confirmação atômica de despacho com CapacidadesDespacho (#180).
+const Versao = 27
 
 // Rotas e cabeçalho da API.
 const (
@@ -61,6 +62,7 @@ type Central interface {
 	RegistrarCoord(ctx context.Context, r central.Registro) (central.Coordenador, error)
 	ResolverCoord(ctx context.Context, r central.Resolucao) (central.Coordenador, error)
 	ListarCoords(ctx context.Context) ([]central.Coordenador, error)
+	ConsultarVinculoInstancia(ctx context.Context, id int64) (*central.VinculoInstancia, error)
 
 	// Ondas, US e MRs.
 	CriarOnda(ctx context.Context, coord central.Coordenador, n central.NovaOnda) (central.Onda, error)
@@ -101,6 +103,7 @@ type Central interface {
 	PendenciasImportadas(ctx context.Context) (map[central.ChaveSlug]central.Importada, error)
 	ConferirArquivoPendencia(ctx context.Context, u refs.US, slug, arquivo, hash string) (bool, error)
 	AvisosPendentes(ctx context.Context) ([]central.Aviso, error)
+	AvisosIncertosParaReconciliar(ctx context.Context) ([]central.Aviso, error)
 	MarcarAvisada(ctx context.Context, a central.Aviso) error
 	MarcarAvisadas(ctx context.Context, avisos []central.Aviso) error
 	RegistrarFalhaAviso(ctx context.Context, a central.Aviso, motivo string) error
@@ -163,7 +166,8 @@ type Central interface {
 	RegistrarDespacho(ctx context.Context, coord *central.Coordenador, reservaID int64, c central.ContratoDespacho, alvo central.AlvoDespacho) (central.ControleDespacho, error)
 	RegistrarConferenciaDespacho(ctx context.Context, coord *central.Coordenador, reservaID int64, c central.ContratoDespacho, obs central.IdentidadeObservada) (central.ResultadoConferenciaModelo, error)
 
-	// Fluxo recuperável de despacho e transições (US #148).
+	// Fluxo recuperável de despacho e transições (US #148 / #180).
+	CapacidadesDespacho(ctx context.Context) (central.CapacidadesDespacho, error)
 	PlanejarDespacho(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoPlanoDespacho) (central.PlanoDespacho, error)
 	IniciarDespachoExecucao(ctx context.Context, coord *central.Coordenador, ref refs.US, p central.PedidoIniciarDespacho) (central.ResultadoDespachoExecucao, error)
 	ReivindicarEfeitoDespacho(ctx context.Context, coord *central.Coordenador, p central.PedidoEfeitoDespacho) (central.EfeitoDespachoLock, error)
@@ -203,6 +207,9 @@ type Central interface {
 	RegistrarObservacaoCI(ctx context.Context, obs central.ObservacaoCI) (central.ObservacaoCI, error)
 	RegistrarSinalCI(ctx context.Context, s central.SinalCI) (central.SinalCI, bool, error)
 	AvisosCIPendentes(ctx context.Context) ([]central.AvisoCI, error)
+	AvisosCIIncertosParaReconciliar(ctx context.Context) ([]central.AvisoCI, error)
+	ReservarAvisosCI(ctx context.Context, emissor string, itens []central.ChaveAvisoCI) ([]central.ChaveAvisoCI, error)
+	ConfirmarEntregaAvisoCI(ctx context.Context, emissor string, it central.ChaveAvisoCI, status, motivo string) error
 	MarcarAvisoCIEntregue(ctx context.Context, sinalID int64, assinante string) error
 	RegistrarFalhaAvisoCI(ctx context.Context, sinalID int64, assinante, motivo string) error
 	ListarSinaisCI(ctx context.Context, f central.FiltroSinaisCI) ([]central.SinalCI, error)
@@ -241,7 +248,7 @@ var _ Central = (*central.Store)(nil)
 // metodos são os que o servidor atende; o valor diz se o método escreve (e então uma resposta
 // perdida não prova que nada foi gravado). Fora desta tabela nada da store sai pela rede.
 var metodos = map[string]bool{
-	"RegistrarCoord": true, "ResolverCoord": false, "ListarCoords": false,
+	"RegistrarCoord": true, "ResolverCoord": false, "ListarCoords": false, "ConsultarVinculoInstancia": false,
 	"CriarOnda": true, "AdicionarUS": true, "VerOnda": false, "OndaAberta": false, "ListarOndas": false,
 	"EncerrarOnda": true, "EncerrarOndaSePronta": true, "ProximaUS": false, "ConsultarContexto": false, "PanesEsperados": false, "PaneEsperadoDe": false,
 	"RegistrarClassificacao":          true,
@@ -255,7 +262,7 @@ var metodos = map[string]bool{
 	"AtualizarStatus":                 true, "DefinirEspera": true, "RegistrarRevisao": true, "RegistrarTelemetria": true, "ConsultarMetricas": false, "RegistrarConsumo": true, "ConsultarConsumo": false, "AdicionarMR": true, "RemoverMR": true, "DefinirPrecondicaoMR": true, "LocalizarUS": false,
 	"AbrirPendencia": true, "AbrirValidacao": true, "ResponderPendencia": true, "ResponderItensPendencia": true, "ResolverPendencia": true,
 	"ListarPendencias": false, "VerPendencia": false, "HistoricoRespostas": false, "RegistrarPendencia": true,
-	"PendenciasImportadas": false, "ConferirArquivoPendencia": true, "AvisosPendentes": false, "MarcarAvisada": true, "MarcarAvisadas": true, "RegistrarFalhaAviso": true,
+	"PendenciasImportadas": false, "ConferirArquivoPendencia": true, "AvisosPendentes": false, "AvisosIncertosParaReconciliar": false, "MarcarAvisada": true, "MarcarAvisadas": true, "RegistrarFalhaAviso": true,
 	"ReservarAvisos": true, "ConfirmarEntregaAvisos": true, "ConsumirAviso": true, "ListarAvisosEntrega": false,
 	"VerMensagem": false, "ListarMensagens": false, "ResponderMensagem": true, "MensagensParaAvisar": false,
 	"MarcarMensagemAvisada": true, "RegistrarFalhaAvisoMensagem": true,
@@ -268,13 +275,15 @@ var metodos = map[string]bool{
 	"ReservarCapacidade": true, "RenovarReserva": true, "LiberarReserva": true, "ConferirReserva": false,
 	"ListarReservas": false, "CapacidadeMaquina": false, "DefinirCapacidadeMaquina": true,
 	"RegistrarDespacho": true, "RegistrarConferenciaDespacho": true,
-	"PlanejarDespacho": false, "IniciarDespachoExecucao": true, "ReivindicarEfeitoDespacho": true, "ConcluirEfeitoDespacho": true, "VincularDestinoDespacho": true,
+	"CapacidadesDespacho": false,
+	"PlanejarDespacho":    false, "IniciarDespachoExecucao": true, "ReivindicarEfeitoDespacho": true, "ConcluirEfeitoDespacho": true, "VincularDestinoDespacho": true,
 	"AtualizarDespachoExecucao": true, "ReivindicarEnvioDespacho": true, "ConfirmarEnvioDespacho": true, "AbrirDecisaoReenvioDespacho": true,
 	"ConsultarDespachoExecucao": false, "PlanejarTransicao": false, "IniciarTransicao": true, "AtualizarTransicao": true, "ConsultarTransicaoExecucao": false,
 	"SolicitarRetomada": true, "AtualizarRetomada": true, "ListarRetomadas": false, "RegistrarIntervencaoDespacho": true, "AbrirDecisaoReenvio": true,
 	"AprovarPR": true, "RegistrarAchadoRevisao": true, "RegistrarDecisaoClasse": true, "RegistrarRedesenhoTecnico": true, "RegistrarEscaladaTecnica": true, "ReconciliarClassesTecnicas": true, "AuditarLegadaTecnica": true, "ConsultarRecorrencia": false, "ConsultarValidacaoVariantes": false, "RegistrarValidacaoVariantes": true,
 	"AssinarCI": true, "CancelarAssinaturaCI": true, "ListarAssinaturasCI": false,
-	"RegistrarObservacaoCI": true, "RegistrarSinalCI": true, "AvisosCIPendentes": false,
+	"RegistrarObservacaoCI": true, "RegistrarSinalCI": true, "AvisosCIPendentes": false, "AvisosCIIncertosParaReconciliar": false,
+	"ReservarAvisosCI": true, "ConfirmarEntregaAvisoCI": true,
 	"MarcarAvisoCIEntregue": true, "RegistrarFalhaAvisoCI": true, "ListarSinaisCI": false,
 	"RegistrarChecksCI": true, "ListarChecksCI": false,
 	"ConsultarMetricasCI": false,
@@ -300,6 +309,7 @@ var metodosPreflight = map[string]bool{
 	"ConsultarEsperasTecnicas":    true,
 	"ListarCoords":                true,
 	"ResolverCoord":               true,
+	"ConsultarVinculoInstancia":   true,
 	"VerOnda":                     true,
 	"OndaAberta":                  true,
 	"ListarOndas":                 true,

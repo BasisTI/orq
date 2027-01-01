@@ -16,7 +16,9 @@ import (
 	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/limpeza"
+	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
+	"github.com/BasisTI/orq/internal/runtime"
 )
 
 // OpcoesExecutar define os parâmetros de execução recuperável de `orq despacho executar`.
@@ -53,6 +55,8 @@ type OpcoesExecutar struct {
 	ModeloObservado   string // observação independente do modelo real no pane (nunca inferido do contrato)
 	EsforcoObservado  string
 	FamiliaObservada  string
+	CatalogoAgy       *CatalogoAgy // catálogo oficial local sem rede para rótulos da barra do agy (C7 R11)
+	VersaoAgy         string       // versão efetivamente identificada do agy para validar CatalogoAgy
 	ExigePrevia       bool
 	PreviaAprovada    bool
 	// ItensAplicados é a seleção explícita (código e versão) dos itens de lote que este envio aplica (S4).
@@ -121,7 +125,6 @@ func motivoRecusaRevisao(err error) string {
 	}
 	return ""
 }
-
 func hashTexto(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
@@ -192,6 +195,30 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		SHA:     opts.SHA,
 	}); err != nil {
 		return ResultadoExecucao{}, err
+	}
+
+	// 1b. US #180 R9/R10: confirma explicitamente ANTES de qualquer reserva, spawn ou envio que o
+	// servidor da Central suporta confirmação atômica com projeção transacional de US/telemetria.
+	// Só classifica como incompatibilidade (`servidor_desatualizado`) quando houver versão/método
+	// sem suporte ou capacidade negada; erros transitórios (banco, autenticação, contexto cancelado,
+	// transporte) são devolvidos com código e orientação originais preservados, sem efeitos!
+	capDesp, capErr := st.CapacidadesDespacho(ctx)
+	if capErr != nil {
+		if errors.Is(capErr, context.Canceled) || errors.Is(capErr, context.DeadlineExceeded) {
+			return ResultadoExecucao{}, capErr
+		}
+		cod := output.AsError(capErr).Code
+		if cod == "servidor_desatualizado" || cod == "metodo_desconhecido" || cod == "nao_encontrado" {
+			return ResultadoExecucao{}, erroConflito("servidor_desatualizado",
+				fmt.Sprintf("servidor da Central não oferece confirmação atômica de despacho (CapacidadesDespacho: %v)", capErr),
+				"atualize o orq servidor antes de atualizar os clientes/daemons (orq upgrade)")
+		}
+		return ResultadoExecucao{}, capErr
+	}
+	if !capDesp.ConfirmacaoAtomicaUS {
+		return ResultadoExecucao{}, erroConflito("servidor_desatualizado",
+			"servidor da Central não anuncia suporte à confirmação atômica de despacho (confirmacao_atomica_us=false)",
+			"atualize o orq servidor antes de executar o despacho")
 	}
 
 	coordNome := ""
@@ -356,7 +383,9 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		ReservaGeracao: reserva.Geracao,
 	}
 
-	// Se já enviado ou concluído: retorno idempotente imediato sem reenviar nem tocar no Herdr!
+	// Se já enviado ou concluído: retorno idempotente imediato sem mutar US nem tocar no Herdr
+	// (US #180 P3 / R8: projeção de status e telemetria são commitadas atomicamente na mesma
+	// transação de ConfirmarEnvioDespacho que promoveu para enviado).
 	if ex.Estado == central.DespachoEnviado || ex.Estado == central.DespachoConcluido {
 		if ex.PaneID != nil {
 			res.PaneID = *ex.PaneID
@@ -368,8 +397,46 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		return res, nil
 	}
 
-	// Se caiu em em_envio ou está em entrega_incerta: preserva incerteza, NUNCA reenvia cegamente (B3)!
+	// Se caiu em em_envio ou está em entrega_incerta: no herdr-core (US #180 P2), com titular
+	// autorizado e âncora durável, consulta o recibo da mesma operação e instância no receptor
+	// SEM reenviar; promove para enviado (projetando US e telemetria atomicamente na mesma
+	// transação de ConfirmarEnvioDespacho) somente com recibo válido, senão mantém entrega_incerta!
 	if ex.Estado == central.DespachoEmEnvio || ex.Estado == central.DespachoEntregaIncerta {
+		if hcAdInc, okHC := ad.Herdr.(*ExecHerdrCore); okHC && ex.TitularExecucao == titular && hcAdInc.Core != nil && strings.TrimSpace(hcAdInc.Core.DirEstado) != "" {
+			if idHC, okID := lerIdentidadeHCConcluida(ctx, st, coord, titular, ex.ID); okID && idHC.TentativaID != "" {
+				if reg, rerr := runtime.LerRegistroTentativa(hcAdInc.Core.DirEstado, idHC.TentativaID); rerr == nil && reg.InstanciaReceptorID == idHC.InstanciaReceptorID {
+					chaveEnv := fmt.Sprintf("despacho:%d:%s:%s:r%d:t%d", ex.ID, ex.US, ex.Papel, ex.Rodada, ex.Tentativa)
+					sock := runtime.CaminhoSocketReceptor(hcAdInc.Core.DirEstado, reg.InstanciaReceptorID)
+					if recibos, cerr := runtime.ConsultarRecibosReceptorTentativa(ctx, sock, reg.InstanciaReceptorID, 0, reg.TentativaID, []string{chaveEnv}); cerr == nil {
+						if rec, ok := recibos[chaveEnv]; ok && rec.Estado == runtime.EntregaEntregue && strings.TrimSpace(rec.ReciboID) != "" && strings.TrimSpace(rec.InstanciaID) == reg.InstanciaReceptorID {
+							evid := "recibo:" + strings.TrimSpace(rec.ReciboID)
+							atual, uerr := st.ConfirmarEnvioDespacho(ctx, coord, opts.US, central.PedidoConfirmacaoEnvioDespacho{
+								ID:                 ex.ID,
+								TitularExecucao:    titular,
+								Resultado:          "reconciliado",
+								Evidencia:          evid,
+								SessaoObservada:    reg.TentativaID,
+								ConfirmacaoAtomica: true,
+							})
+							if uerr == nil {
+								res.Execucao = atual
+								res.EstadoFinal = central.DespachoEnviado
+								res.PromptEnviado = true
+								res.Reconciliada = true
+								res.Motivo = evid
+								if atual.PaneID != nil {
+									res.PaneID = *atual.PaneID
+								} else {
+									res.PaneID = reg.PaneID
+								}
+								res.SessaoID = reg.TentativaID
+								return res, nil
+							}
+						}
+					}
+				}
+			}
+		}
 		return res, erroConflito("entrega_incerta",
 			fmt.Sprintf("despacho %d está em %s sem confirmação de entrega; nenhum reenvio foi feito", ex.ID, ex.Estado),
 			"inspecione a saída do pane ou abra decisão vinculada ao despacho")
@@ -756,6 +823,68 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		})
 	}
 
+	// US #180 P2: no herdr-core, fixa identidade aleatória única por lançamento lógico em um
+	// efeito imutável na Central (despacho:<id>:identidade_hc) ANTES do Snapshot e de qualquer
+	// efeito externo, e deriva a missão exclusivamente dos dados persistidos (sem sobrescrita
+	// por LabelsBase).
+	kindEsperado := kindDoHarness(opts.Contrato.Escolhido.Harness)
+	hcAd, ehHerdrCore := ad.Herdr.(*ExecHerdrCore)
+	if ehHerdrCore {
+		instPre := ""
+		if hcAd.Vinculo != nil {
+			candInst := strings.TrimSpace(hcAd.Vinculo.InstanciaReceptorID)
+			// C6 R10: nunca semear um despacho novo com vínculo residual de outra tentativa.
+			// Só aceita instPre pré-existente quando o despacho já possui vínculo ou quando
+			// não há rastro de tentativa/pane alheio no adaptador.
+			contaminado := false
+			if hcAd.ultimoTerminal != nil {
+				tTent := strings.TrimSpace(hcAd.ultimoTerminal.Labels["orq.tentativa_id"])
+				if ex.SessaoID == nil || strings.TrimSpace(*ex.SessaoID) == "" || (tTent != "" && tTent != strings.TrimSpace(*ex.SessaoID)) {
+					contaminado = true
+				}
+			}
+			if paneEsperado != "" && strings.TrimSpace(hcAd.Vinculo.PaneID) != "" && strings.TrimSpace(hcAd.Vinculo.PaneID) != strings.TrimSpace(paneEsperado) {
+				contaminado = true
+			}
+			if !contaminado && (ex.PaneID != nil || ex.SessaoID != nil || (hcAd.ultimoTerminal == nil && strings.TrimSpace(hcAd.Vinculo.PaneID) == "")) {
+				instPre = candInst
+			} else if contaminado {
+				hcAd.Vinculo = nil
+				hcAd.ultimoTerminal = nil
+				hcAd.idInicializacaoReceptor = ""
+			}
+		}
+		idHC, errID := garantirIdentidadeHCImutavel(ctx, st, coord, titularAtivo, ex, opts.Rodada, opts.Tentativa, workspaceEsperado, instPre)
+		if errID != nil {
+			liberarAba(false)
+			liberarVinculoSemObservacao()
+			return res, errID
+		}
+		ondaStr := fmt.Sprintf("%d", ex.OndaID)
+		rodadaStr := fmt.Sprintf("%d", ex.Rodada)
+		hcAd.LabelsBase = map[string]string{
+			"orq.tentativa_id": idHC.TentativaID,
+			"orq.onda":         ondaStr,
+			"orq.us":           ex.US,
+			"orq.papel":        ex.Papel,
+			"orq.rodada":       rodadaStr,
+		}
+		hcAd.ChaveEnvio = fmt.Sprintf("despacho:%d:%s:%s:r%d:t%d", ex.ID, ex.US, ex.Papel, ex.Rodada, ex.Tentativa)
+		hcAd.Missao = &IdentidadeMissaoHC{
+			TentativaID:         idHC.TentativaID,
+			InstanciaReceptorID: idHC.InstanciaReceptorID,
+			CoreID:              strings.TrimSpace(workspaceEsperado),
+			OndaID:              ondaStr,
+			US:                  ex.US,
+			Papel:               ex.Papel,
+			Rodada:              rodadaStr,
+			Agente:              strings.TrimSpace(agenteNome),
+			Harness:             strings.TrimSpace(kindEsperado),
+			WorktreeDir:         strings.TrimSpace(opts.WorktreeDir),
+			PaneID:              strings.TrimSpace(paneEsperado),
+		}
+	}
+
 	snap, serr := ad.Herdr.Snapshot(ctx)
 	if serr != nil {
 		liberarAba(true)
@@ -763,9 +892,9 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		return res, serr
 	}
 
-	// B3: na reutilização de agente existente, exige nome + workspace + kind + CWD + não working/blocked
-	// e compara contra o painel esperado já vinculado, sem nunca substituí-lo por pane divergente.
-	kindEsperado := kindDoHarness(opts.Contrato.Escolhido.Harness)
+	// B3 / US #180 R3: na reutilização de agente existente, o herdr-core centraliza a detecção
+	// de conflitos parciais (orq.agente, nome de exibição, tentativa, pane prévio) e a validação
+	// integral da missão em AvaliarRetomadaMissao ANTES de persistir pane/sessão ou lançar.
 	paneCWD := map[string]string{}
 	for _, p := range snap.Panes {
 		paneCWD[p.ID] = p.CWD
@@ -773,44 +902,81 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	agenteVivo := false
 	tabEsperada := ""
 	sessaoSnapshot := ""
-	for _, ag := range snap.Agents {
-		if ag.Name == agenteNome && ag.WorkspaceID == workspaceEsperado {
-			if ag.Kind != "" && kindDoHarness(ag.Kind) != kindEsperado {
-				liberarAba(false)
-				liberarVinculoSemObservacao()
-				return res, erroConflito("harness_divergente",
-					fmt.Sprintf("agente %q já existe com harness %q, esperado %q", agenteNome, ag.Kind, kindEsperado), "")
+
+	if ehHerdrCore {
+		cand, errRet := hcAd.AvaliarRetomadaMissao(ctx)
+		if errRet != nil {
+			liberarAba(false)
+			liberarVinculoSemObservacao()
+			var errId *ErroIdentidadeMissao
+			if errors.As(errRet, &errId) {
+				switch errId.Codigo {
+				case "harness_divergente", "cwd_divergente", "agente_ocupado":
+					return res, erroConflito(errId.Codigo, errId.Causa, "")
+				default:
+					return recusarIdentidade(errId.Codigo, errId.Causa,
+						"verifique a identidade completa da missão (agente, tentativa, onda, US, papel, harness e receptor) antes de retomar")
+				}
 			}
-			if opts.WorktreeDir != "" && paneCWD[ag.PaneID] != "" && filepath.Clean(paneCWD[ag.PaneID]) != filepath.Clean(opts.WorktreeDir) {
-				liberarAba(false)
-				liberarVinculoSemObservacao()
-				return res, erroConflito("cwd_divergente",
-					fmt.Sprintf("pane %q do agente %q está em %q, esperado %q", ag.PaneID, agenteNome, paneCWD[ag.PaneID], opts.WorktreeDir), "")
-			}
-			if ag.Status == "working" || ag.Status == "blocked" {
-				liberarAba(false)
-				liberarVinculoSemObservacao()
-				return res, erroConflito("agente_ocupado",
-					fmt.Sprintf("agente %q já está %s no pane %s", agenteNome, ag.Status, ag.PaneID), "")
-			}
-			if strings.TrimSpace(ag.PaneID) == "" || ag.PaneID != strings.TrimSpace(ag.PaneID) {
-				liberarAba(false)
-				liberarVinculoSemObservacao()
-				return recusarIdentidade("pane_divergente",
-					fmt.Sprintf("snapshot trouxe pane inválido %q para o agente %q", ag.PaneID, agenteNome),
-					"confira o pane real do agente antes de enviar")
-			}
-			if paneEsperado != "" && ag.PaneID != paneEsperado {
-				liberarAba(false)
-				liberarVinculoSemObservacao()
-				return recusarIdentidade("pane_divergente",
-					fmt.Sprintf("pane do agente %q mudou de %q (vínculo da tentativa) para %q na retomada", agenteNome, paneEsperado, ag.PaneID),
-					"reconcilie o pane real ou abra nova tentativa antes de enviar")
-			}
-			paneEsperado = ag.PaneID
-			sessaoSnapshot = ag.SessionID
+			return res, errRet
+		}
+		if cand != nil {
+			paneEsperado = cand.Address
+			sessaoSnapshot = strings.TrimSpace(cand.Labels["orq.tentativa_id"])
+			hcAd.Missao.PaneID = cand.Address
 			agenteVivo = true
-			break
+		} else {
+			// US #180 R5 (retomada_historico): sem candidato vivo, verifica duravelmente na Central
+			// se já houve início anterior (pane/sessão persistidos OU permissão de lançamento já
+			// consumida). Em caso positivo, retém sem relançar mesmo que o registro local tenha sido perdido.
+			if paneEsperado != "" || sessaoVinculada != "" || lancamentoHCJaIniciado(ctx, st, coord, titularAtivo, ex.ID) {
+				liberarAba(false)
+				liberarVinculoSemObservacao()
+				return recusarIdentidade("destino_invalido",
+					fmt.Sprintf("lançamento do despacho %d já foi iniciado anteriormente na Central, mas nenhum worker vivo correspondente foi encontrado (retido sem relançar)", ex.ID),
+					"inspecione o terminal/registro local da tentativa ou abra nova tentativa")
+			}
+		}
+	} else {
+		for _, ag := range snap.Agents {
+			if ag.Name == agenteNome && ag.WorkspaceID == workspaceEsperado {
+				if ag.Kind != "" && kindDoHarness(ag.Kind) != kindEsperado {
+					liberarAba(false)
+					liberarVinculoSemObservacao()
+					return res, erroConflito("harness_divergente",
+						fmt.Sprintf("agente %q já existe com harness %q, esperado %q", agenteNome, ag.Kind, kindEsperado), "")
+				}
+				if opts.WorktreeDir != "" && paneCWD[ag.PaneID] != "" && filepath.Clean(paneCWD[ag.PaneID]) != filepath.Clean(opts.WorktreeDir) {
+					liberarAba(false)
+					liberarVinculoSemObservacao()
+					return res, erroConflito("cwd_divergente",
+						fmt.Sprintf("pane %q do agente %q está em %q, esperado %q", ag.PaneID, agenteNome, paneCWD[ag.PaneID], opts.WorktreeDir), "")
+				}
+				if ag.Status == "working" || ag.Status == "blocked" {
+					liberarAba(false)
+					liberarVinculoSemObservacao()
+					return res, erroConflito("agente_ocupado",
+						fmt.Sprintf("agente %q já está %s no pane %s", agenteNome, ag.Status, ag.PaneID), "")
+				}
+				if strings.TrimSpace(ag.PaneID) == "" || ag.PaneID != strings.TrimSpace(ag.PaneID) {
+					liberarAba(false)
+					liberarVinculoSemObservacao()
+					return recusarIdentidade("pane_divergente",
+						fmt.Sprintf("snapshot trouxe pane inválido %q para o agente %q", ag.PaneID, agenteNome),
+						"confira o pane real do agente antes de enviar")
+				}
+				if paneEsperado != "" && ag.PaneID != paneEsperado {
+					liberarAba(false)
+					liberarVinculoSemObservacao()
+					return recusarIdentidade("pane_divergente",
+						fmt.Sprintf("pane do agente %q mudou de %q (vínculo da tentativa) para %q na retomada", agenteNome, paneEsperado, ag.PaneID),
+						"reconcilie o pane real ou abra nova tentativa antes de enviar")
+				}
+				paneEsperado = ag.PaneID
+				sessaoSnapshot = ag.SessionID
+				agenteVivo = true
+				break
+			}
 		}
 	}
 
@@ -903,7 +1069,14 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	// commit) nunca liberem o lock nem permitam adoção de sessão substituta na retomada.
 	// Caso ainda não haja sessão no snapshot, fixa somente o painel esperado (sem sessão) e mantém a
 	// restrição até observar a primeira sessão válida nesse mesmo painel esperado.
-	if agenteVivo && sessaoSnapshot != "" && segurandoVinculoLock {
+	// B3 (R4): no herdr-core o Endereço devolvido por CriarTab é apenas marcador sintético
+	// ("headless:<core>"). Nunca persiste nem renova o marcador sintético: o endereço real
+	// (ex.: "t1") só existe depois de StartAgente e será adotado uma única vez lá.
+	paneSintetico := strings.HasPrefix(paneEsperado, "headless")
+	adiarVinculoPane := !agenteVivo && (paneSintetico || ehHerdrCore)
+	if adiarVinculoPane {
+		// aguarda StartAgente para persistir o pane real
+	} else if agenteVivo && sessaoSnapshot != "" && segurandoVinculoLock {
 		if perr := persistirVinculoSessao(tabEsperada, paneEsperado, sessaoSnapshot); perr != nil {
 			return res, perr
 		}
@@ -917,7 +1090,7 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	// Fixa o painel esperado na reserva via RenovarReserva (mantendo fencing).
 	// Quando a sessão do snapshot já foi vinculada acima, segurandoVinculoLock já é false e
 	// liberarVinculoSemObservacao() não altera o lock concluído nem apaga o vínculo gravado.
-	if paneEsperado != "" {
+	if paneEsperado != "" && !adiarVinculoPane {
 		if _, rerr := st.RenovarReserva(ctx, coord, central.PedidoRenovacao{
 			ID:      reserva.ID,
 			Dono:    coordNome,
@@ -930,8 +1103,41 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		}
 	}
 
-	// 7. Inicia o agente via herdr-workers.sh start se ainda não está vivo.
+	// 7. Inicia o agente via herdr-workers.sh start (ou terminal.run headless no herdr-core) se ainda não está vivo.
+	if hcAd, okHC := ad.Herdr.(*ExecHerdrCore); okHC {
+		if hcAd.LabelsBase == nil {
+			hcAd.LabelsBase = map[string]string{}
+		}
+		if hcAd.LabelsBase["orq.tentativa_id"] == "" {
+			hcAd.LabelsBase["orq.tentativa_id"] = fmt.Sprintf("desp-%d-r%d-t%d", ex.ID, opts.Rodada, opts.Tentativa)
+		}
+		if hcAd.LabelsBase["orq.onda"] == "" && opts.OndaID > 0 {
+			hcAd.LabelsBase["orq.onda"] = fmt.Sprintf("%d", opts.OndaID)
+		}
+		if hcAd.LabelsBase["orq.us"] == "" && opts.US.Chave() != "" {
+			hcAd.LabelsBase["orq.us"] = opts.US.Chave()
+		}
+		if hcAd.LabelsBase["orq.papel"] == "" && opts.Papel != "" {
+			hcAd.LabelsBase["orq.papel"] = opts.Papel
+		}
+		if hcAd.LabelsBase["orq.rodada"] == "" && opts.Rodada > 0 {
+			hcAd.LabelsBase["orq.rodada"] = fmt.Sprintf("%d", opts.Rodada)
+		}
+		if hcAd.ChaveEnvio == "" {
+			hcAd.ChaveEnvio = fmt.Sprintf("despacho:%d:%s:%s:r%d:t%d", ex.ID, opts.US.Chave(), opts.Papel, opts.Rodada, opts.Tentativa)
+		}
+	}
 	if !agenteVivo && paneEsperado != "" && agenteNome != "" {
+		if ehHerdrCore {
+			// US #180 R5: consome duravelmente na Central a única permissão inicial de lançamento
+			// ANTES de chamar StartAgente (terminal.run). Se já foi consumida (concorrência ou
+			// retomada após perda do registro local), recusa sem relançar!
+			if errPerm := consumirPermissaoLancamentoHC(ctx, st, coord, titularAtivo, ex.ID, hcAd.Missao); errPerm != nil {
+				liberarVinculoSemObservacao()
+				return recusarIdentidade("destino_invalido", errPerm.Error(),
+					"o lançamento inicial desta tentativa já foi consumido; reconcilie o worker existente ou abra nova tentativa")
+			}
+		}
 		stRes, stErr := ad.Herdr.StartAgente(ctx, kindEsperado, agenteNome, paneEsperado, opts.ArgsAgente)
 		if stErr != nil || stRes.Sinal == "falhou" || stRes.Sinal == "uso" {
 			liberarVinculoSemObservacao()
@@ -941,6 +1147,49 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 				EtapaAtual: "start_agente", Estado: central.DespachoFalhaParcial, MotivoErro: &mot,
 			})
 			return res, erroConflito("start_agente_falhou", mot, "verifique o pane e tente novamente")
+		}
+		// B3 (R4): no herdr-core, adota e persiste o endereço real (ex.: t1) retornado por StartAgente
+		// em vez de manter o marcador sintético "headless:...". Persiste/renova UMA única vez já com o
+		// endereço real (zero pane_divergente) e mantém o vínculo do receptor real da tentativa.
+		if ehHerdrCore || paneSintetico {
+			realPane := ""
+			if len(stRes.Resultados) > 0 {
+				realPane = strings.TrimSpace(stRes.Resultados[0].Pane)
+			}
+			if realPane == "" || strings.HasPrefix(realPane, "headless") {
+				if hcAd, ok := ad.Herdr.(*ExecHerdrCore); ok && hcAd.Vinculo != nil {
+					if p := strings.TrimSpace(hcAd.Vinculo.PaneID); p != "" && !strings.HasPrefix(p, "headless") {
+						realPane = p
+					}
+				}
+			}
+			if realPane == "" || strings.HasPrefix(realPane, "headless") {
+				liberarVinculoSemObservacao()
+				mot := fmt.Sprintf("StartAgente não retornou endereço real de pane para herdr-core (obtido %q)", realPane)
+				_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+					ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+					EtapaAtual: "start_agente", Estado: central.DespachoFalhaParcial, MotivoErro: &mot,
+				})
+				return res, erroConflito("start_agente_sem_pane", mot, "verifique o terminal real no Herdr Desktop")
+			}
+			paneEsperado = realPane
+			if hcAd != nil && hcAd.Missao != nil {
+				hcAd.Missao.PaneID = realPane
+			}
+			if perr := persistirVinculoPane(tabEsperada, paneEsperado); perr != nil {
+				liberarVinculoSemObservacao()
+				return res, perr
+			}
+			if _, rerr := st.RenovarReserva(ctx, coord, central.PedidoRenovacao{
+				ID:      reserva.ID,
+				Dono:    coordNome,
+				Geracao: reserva.Geracao,
+				PaneID:  &paneEsperado,
+				TTLMS:   opts.TTLReserva.Milliseconds(),
+			}); rerr != nil {
+				liberarVinculoSemObservacao()
+				return res, rerr
+			}
 		}
 	}
 
@@ -1041,12 +1290,46 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		}
 	}
 
-	// B3: NUNCA copia o modelo esperado e SEMPRE extrai o modelo do pane quando legível para recusar fontes contraditórias!
+	// B3 / C7 R11: NUNCA copia modelo nem esforço do contrato, NUNCA aceita por prefixo e
+	// SEMPRE extrai a região ativa do pane para recusar formato inválido, ambiguidade ou contradição!
 	modFlag := strings.TrimSpace(opts.ModeloObservado)
-	modPane := ""
+	esfFlag := strings.TrimSpace(opts.EsforcoObservado)
+	obsPane := ObservacaoModeloPane{Estado: ObsModeloAusente}
 	if verr == nil {
-		modPane = strings.TrimSpace(ExtrairModeloDoPane(vis))
+		obsPane = ExtrairObservacaoDoPane(vis, OpcoesObservacaoPane{
+			Harness:     opts.Contrato.Escolhido.Harness,
+			CatalogoAgy: opts.CatalogoAgy,
+			VersaoAgy:   opts.VersaoAgy,
+		})
 	}
+	// Uma flag nunca apaga observação inválida ou ambígua na região ativa do pane.
+	if obsPane.Estado == ObsModeloAmbigua {
+		mot := obsPane.Motivo
+		if mot == "" {
+			mot = "observação de modelo ambígua na região ativa do pane"
+		}
+		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+			EtapaAtual: "conferencia_modelo", Estado: central.DespachoFalhaParcial,
+			MotivoErro: &mot,
+		})
+		return res, erroConflito("modelo_ambiguo", mot, "feche o pane ambíguo ou confirme o estado ativo antes de enviar")
+	}
+	if obsPane.Estado == ObsModeloInvalida {
+		mot := obsPane.Motivo
+		if mot == "" {
+			mot = "formato de modelo inválido ou truncado na região ativa do pane"
+		}
+		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+			EtapaAtual: "conferencia_modelo", Estado: central.DespachoFalhaParcial,
+			MotivoErro: &mot,
+		})
+		return res, erroConflito("modelo_invalido", mot, "aguarde o rodapé íntegro ou relance o agente antes de enviar")
+	}
+
+	modPane := strings.TrimSpace(obsPane.Modelo)
+	esfPane := strings.TrimSpace(obsPane.Esforco)
 	if modFlag != "" && modPane != "" && !strings.EqualFold(modFlag, modPane) {
 		mot := fmt.Sprintf("modelo declarado %q contradiz o modelo observado no pane %q", modFlag, modPane)
 		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
@@ -1056,12 +1339,39 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		})
 		return res, erroConflito("modelo_contraditorio", mot, "feche o pane ou alinhe o modelo real ao contrato antes de enviar")
 	}
+	if modFlag != "" && modPane == "" && (obsPane.RotuloParcial != "" || obsPane.FamiliaParcial != "") {
+		if okParcial, motParcial := ValidarAssistenciaParcialAgy(obsPane, modFlag, opts.CatalogoAgy); !okParcial {
+			_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+				ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+				EtapaAtual: "conferencia_modelo", Estado: central.DespachoFalhaParcial,
+				MotivoErro: &motParcial,
+			})
+			return res, erroConflito("modelo_contraditorio", motParcial, "feche o pane ou alinhe o modelo real ao contrato antes de enviar")
+		}
+	}
+	if esfFlag != "" && esfPane != "" && !strings.EqualFold(esfFlag, esfPane) {
+		mot := fmt.Sprintf("esforço declarado %q contradiz o esforço observado no pane %q", esfFlag, esfPane)
+		var modRef *string
+		if modPane != "" {
+			modRef = &modPane
+		}
+		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
+			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
+			EtapaAtual: "conferencia_modelo", Estado: central.DespachoFalhaParcial,
+			ModeloObservado: modRef, MotivoErro: &mot,
+		})
+		return res, erroConflito("modelo_contraditorio", mot, "feche o pane ou alinhe o esforço real ao contrato antes de enviar")
+	}
+
 	modObs := modFlag
 	if modObs == "" {
 		modObs = modPane
 	}
 	if modObs == "" {
 		mot := "modelo efetivo não comprovado por observação independente no pane"
+		if obsPane.Motivo != "" {
+			mot = mot + ": " + obsPane.Motivo
+		}
 		_, _ = st.AtualizarDespachoExecucao(ctx, coord, opts.US, central.AtualizacaoDespachoExecucao{
 			ID: ex.ID, TitularExecucao: titularAtivo, ReservaGeracao: reserva.Geracao,
 			EtapaAtual: "conferencia_modelo", Estado: central.DespachoFalhaParcial,
@@ -1069,9 +1379,10 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		})
 		return res, erroConflito("modelo_nao_observado", mot, "informe --modelo-observado ou confira a saída visível do pane")
 	}
-	esfObs := strings.TrimSpace(opts.EsforcoObservado)
+	// C7 R11: nunca copia opts.Contrato.Escolhido.Esforco; usa apenas esforço observado (flag ou pane).
+	esfObs := esfFlag
 	if esfObs == "" {
-		esfObs = opts.Contrato.Escolhido.Esforco
+		esfObs = esfPane
 	}
 	famObs := strings.TrimSpace(opts.FamiliaObservada)
 	if _, cerr := st.RegistrarConferenciaDespacho(ctx, coord, reserva.ID, opts.Contrato, central.IdentidadeObservada{
@@ -1198,10 +1509,11 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 		confMot = prErr.Error()
 	case prRes.Sinal == "entregue":
 		confSessao = prRes.Sessao
-		if confSessao == "" {
+		_, ehHerdrCore := ad.Herdr.(*ExecHerdrCore)
+		if confSessao == "" && !ehHerdrCore {
 			confSessao = sessaoID
 		}
-		if confSessao != sessaoID || (prRes.Agente != "" && prRes.Agente != agenteNome) {
+		if confSessao == "" || confSessao != sessaoID || (prRes.Agente != "" && prRes.Agente != agenteNome) {
 			confRes = "nao_confirmado"
 			confEvid = fmt.Sprintf("entregue_evidencia_divergente:agente=%q,sessao=%q", prRes.Agente, prRes.Sessao)
 			confMot = fmt.Sprintf("confirmação do transporte divergiu do destino vinculado (agente=%q esperado=%q, sessao=%q esperada=%q); entrega marcada como incerta", prRes.Agente, agenteNome, confSessao, sessaoID)
@@ -1236,13 +1548,14 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	}
 
 	exFinal, cerr := st.ConfirmarEnvioDespacho(ctx, coord, opts.US, central.PedidoConfirmacaoEnvioDespacho{
-		ID:              ex.ID,
-		TitularExecucao: titularAtivo,
-		TokenEnvio:      reiv.TokenEnvio,
-		Resultado:       confRes,
-		Evidencia:       confEvid,
-		Motivo:          confMot,
-		SessaoObservada: confSessao,
+		ID:                 ex.ID,
+		TitularExecucao:    titularAtivo,
+		TokenEnvio:         reiv.TokenEnvio,
+		Resultado:          confRes,
+		Evidencia:          confEvid,
+		Motivo:             confMot,
+		SessaoObservada:    confSessao,
+		ConfirmacaoAtomica: true,
 	})
 	if cerr != nil {
 		return res, cerr
@@ -1253,29 +1566,8 @@ func ExecutarDespacho(ctx context.Context, st api.Central, coord *central.Coorde
 	res.SessaoID = sessaoID
 	res.Motivo = confMot
 	if exFinal.Estado == central.DespachoEnviado {
+		// Projeção da US e telemetria já foram commitadas atomicamente dentro de ConfirmarEnvioDespacho.
 		res.PromptEnviado = true
-		rod := opts.Rodada
-		mod := opts.Contrato.Escolhido.Modelo
-		esf := opts.Contrato.Escolhido.Esforco
-		if _, _, serr := st.AtualizarStatus(ctx, coord, opts.US, central.MudancaStatus{
-			Status:  statusUSDoPapel(papel),
-			Pane:    &paneID,
-			Papel:   &papel,
-			Rodada:  &rod,
-			Modelo:  &mod,
-			Esforco: strPtrLocal(esf),
-		}); serr != nil {
-			return res, serr
-		}
-		if _, terr := st.RegistrarTelemetria(ctx, coord, opts.US, central.NovoEventoTelemetria{
-			Tipo:       "despacho",
-			Chave:      "despacho:" + exFinal.ChaveIdempotente,
-			Rodada:     &rod,
-			Papel:      &papel,
-			Observacao: strPtrLocal("orq_despacho_executar"),
-		}); terr != nil {
-			return res, terr
-		}
 	} else if exFinal.Estado == central.DespachoEntregaIncerta {
 		return res, erroConflito("entrega_incerta", confMot, "reconcilie a saída do pane ou abra decisão vinculada ao despacho antes de reenviar")
 	} else if confRes == "recusado_pre_envio" {
@@ -1334,4 +1626,159 @@ func atualizarRecursosPreservando(raizes limpeza.Raizes, u refs.US, repo *limpez
 	}
 	_, err = r.Gravar(raizes, u)
 	return err
+}
+
+// identidadeHCImutavel é o payload gravado uma única vez no efeito `despacho:<id>:identidade_hc`
+// na Central antes de qualquer efeito externo no herdr-core (US #180 P2).
+type identidadeHCImutavel struct {
+	TentativaID         string `json:"tentativa_id"`
+	InstanciaReceptorID string `json:"instancia_receptor_id"`
+	CoreID              string `json:"core_id"`
+}
+
+func lerIdentidadeHCConcluida(ctx context.Context, st api.Central, coord *central.Coordenador, titular string, despachoID int64) (identidadeHCImutavel, bool) {
+	chave := fmt.Sprintf("despacho:%d:identidade_hc", despachoID)
+	lk, err := st.ReivindicarEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
+		Chave:      chave,
+		Titular:    titular,
+		DespachoID: &despachoID,
+	})
+	if err != nil {
+		return identidadeHCImutavel{}, false
+	}
+	if !lk.JaConcluido {
+		// Não havia identidade concluída ainda: libera o lock que acabamos de abrir.
+		_, _ = st.ConcluirEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
+			Chave: chave, Titular: titular, DespachoID: &despachoID, Liberar: true,
+		})
+		return identidadeHCImutavel{}, false
+	}
+	if lk.ResultadoJSON == nil || strings.TrimSpace(*lk.ResultadoJSON) == "" {
+		return identidadeHCImutavel{}, false
+	}
+	var out identidadeHCImutavel
+	if json.Unmarshal([]byte(*lk.ResultadoJSON), &out) != nil || out.TentativaID == "" || out.InstanciaReceptorID == "" {
+		return identidadeHCImutavel{}, false
+	}
+	return out, true
+}
+
+func garantirIdentidadeHCImutavel(ctx context.Context, st api.Central, coord *central.Coordenador, titular string, ex central.DespachoExecucao, rodada, tentativa int, coreID, instPre string) (identidadeHCImutavel, error) {
+	chave := fmt.Sprintf("despacho:%d:identidade_hc", ex.ID)
+	lk, err := st.ReivindicarEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
+		Chave:      chave,
+		Titular:    titular,
+		DespachoID: &ex.ID,
+	})
+	if err != nil && eConflito(err, "efeito_incerto_pendente_reconciliacao") {
+		lk, err = st.ReivindicarEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
+			Chave:       chave,
+			Titular:     titular,
+			DespachoID:  &ex.ID,
+			Reconciliar: true,
+		})
+	}
+	if err != nil {
+		return identidadeHCImutavel{}, err
+	}
+	if lk.JaConcluido && lk.ResultadoJSON != nil && strings.TrimSpace(*lk.ResultadoJSON) != "" {
+		var out identidadeHCImutavel
+		if uerr := json.Unmarshal([]byte(*lk.ResultadoJSON), &out); uerr != nil || out.TentativaID == "" || out.InstanciaReceptorID == "" {
+			return identidadeHCImutavel{}, erroConflito("destino_invalido", "identidade imutável do despacho corrompida na Central", "")
+		}
+		if strings.TrimSpace(coreID) != "" && out.CoreID != "" && out.CoreID != strings.TrimSpace(coreID) {
+			return identidadeHCImutavel{}, erroConflito("destino_invalido",
+				fmt.Sprintf("core_id da identidade imutável (%s) diverge do core atual (%s)", out.CoreID, coreID), "")
+		}
+		return out, nil
+	}
+	tentID := runtime.GerarTentativaUnicaID(ex.ID, rodada, tentativa)
+	if ex.SessaoID != nil && strings.TrimSpace(*ex.SessaoID) != "" {
+		tentID = strings.TrimSpace(*ex.SessaoID)
+	}
+	instID := strings.TrimSpace(instPre)
+	if instID == "" {
+		instID = runtime.GerarInstanciaID()
+	}
+	out := identidadeHCImutavel{
+		TentativaID:         tentID,
+		InstanciaReceptorID: instID,
+		CoreID:              strings.TrimSpace(coreID),
+	}
+	b, merr := json.Marshal(out)
+	if merr != nil {
+		return identidadeHCImutavel{}, merr
+	}
+	if _, cerr := st.ConcluirEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
+		Chave:         chave,
+		Titular:       titular,
+		DespachoID:    &ex.ID,
+		Estado:        central.EfeitoConcluido,
+		ResultadoJSON: string(b),
+	}); cerr != nil {
+		return identidadeHCImutavel{}, cerr
+	}
+	return out, nil
+}
+
+// lancamentoHCJaIniciado verifica duravelmente na Central se a única permissão de lançamento
+// (`despacho:<id>:lancamento_hc`) já foi consumida ou está em andamento/incerta (US #180 R5).
+func lancamentoHCJaIniciado(ctx context.Context, st api.Central, coord *central.Coordenador, titular string, despachoID int64) bool {
+	chave := fmt.Sprintf("despacho:%d:lancamento_hc", despachoID)
+	lk, err := st.ReivindicarEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
+		Chave:      chave,
+		Titular:    titular,
+		DespachoID: &despachoID,
+	})
+	if err != nil {
+		// Se já está em andamento ou incerto sob outro/mesmo titular, já houve início possível.
+		return true
+	}
+	if lk.JaConcluido {
+		return true
+	}
+	// Ainda não havia sido iniciado: libera o lock transitório apenas de sondagem (ainda não concluído).
+	_, _ = st.ConcluirEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
+		Chave: chave, Titular: titular, DespachoID: &despachoID, Liberar: true,
+	})
+	return false
+}
+
+// consumirPermissaoLancamentoHC consome de forma atômica e imutável na Central a única
+// permissão de lançamento inicial da tentativa ANTES de chamar StartAgente (terminal.run).
+func consumirPermissaoLancamentoHC(ctx context.Context, st api.Central, coord *central.Coordenador, titular string, despachoID int64, m *IdentidadeMissaoHC) error {
+	chave := fmt.Sprintf("despacho:%d:lancamento_hc", despachoID)
+	lk, err := st.ReivindicarEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
+		Chave:      chave,
+		Titular:    titular,
+		DespachoID: &despachoID,
+	})
+	if err != nil {
+		return fmt.Errorf("permissão de lançamento do despacho %d indisponível (início concorrente ou incerto): %w", despachoID, err)
+	}
+	if lk.JaConcluido {
+		return fmt.Errorf("permissão inicial de lançamento do despacho %d já foi consumida anteriormente (retido sem relançar)", despachoID)
+	}
+	payload := identidadeHCImutavel{}
+	if m != nil {
+		payload = identidadeHCImutavel{
+			TentativaID:         m.TentativaID,
+			InstanciaReceptorID: m.InstanciaReceptorID,
+			CoreID:              m.CoreID,
+		}
+	}
+	b, merr := json.Marshal(payload)
+	if merr != nil {
+		return merr
+	}
+	if _, cerr := st.ConcluirEfeitoDespacho(ctx, coord, central.PedidoEfeitoDespacho{
+		Chave:         chave,
+		Titular:       titular,
+		DespachoID:    &despachoID,
+		Estado:        central.EfeitoConcluido,
+		ResultadoJSON: string(b),
+	}); cerr != nil {
+		return cerr
+	}
+	return nil
 }

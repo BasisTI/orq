@@ -44,7 +44,7 @@ func TestR9B3RenovarReservaErroPreservaSessaoOriginal(t *testing.T) {
 			ctx, st, c, o, u, r := setupTesteFluxo(t)
 			h := &fakeHerdr{
 				suportaSessao: true,
-				textoVisivel:  "model: gpt-6.3-astra",
+				textoVisivel:  "model: gpt-6.3-astra medium",
 				snapshot:      despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}},
 			}
 			ad := despacho.Adaptadores{
@@ -140,7 +140,7 @@ func TestR9B3RenovarReservaErroPreservaSessaoOriginal(t *testing.T) {
 			ctx, st, c, o, u, r := setupTesteFluxo(t)
 			h := &fakeHerdr{
 				suportaSessao: true,
-				textoVisivel:  "model: gpt-6.3-astra",
+				textoVisivel:  "model: gpt-6.3-astra medium",
 				snapshot:      despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}},
 			}
 			ad := despacho.Adaptadores{

@@ -87,7 +87,16 @@ func verificarFerramentas(ctx context.Context, o Opcoes, add func(Item), addLacu
 		return true
 	}
 
-	herdrOK = checar("herdr", MinHerdrVersion, []string{OpEnvioWorker}, "instale Herdr >= "+MinHerdrVersion+" ou defina ORQ_HERDR_BIN")
+	// B3: resolve o runtime antes de exigir herdr legado; em ambiente herdr-core valida hc >= 0.1.23.
+	rtExplicito := strings.TrimSpace(o.Env("ORQ_RUNTIME"))
+	_, errHerdrBin := o.Ferramentas.Resolver("herdr")
+	_, errHCBin := o.Ferramentas.Resolver("hc")
+	ehDesktop := rtExplicito == "herdr-core" || strings.TrimSpace(o.Env("HC_TERMINAL_ID")) != "" || (rtExplicito == "" && errHCBin == nil && errHerdrBin != nil)
+	if ehDesktop {
+		herdrOK = checar("hc", "0.1.23", []string{OpEnvioWorker}, "instale herdr-core (hc >= 0.1.23) ou defina ORQ_HC_BIN")
+	} else {
+		herdrOK = checar("herdr", MinHerdrVersion, []string{OpEnvioWorker}, "instale Herdr >= "+MinHerdrVersion+" ou defina ORQ_HERDR_BIN")
+	}
 	checar("git", "", []string{OpPreCriacaoWorker}, "instale git ou defina ORQ_GIT_BIN")
 	checar("glab", "", []string{OpForjaGitLab}, "instale glab ou defina ORQ_GLAB_BIN")
 	checar("gh", "", []string{OpForjaGitHub}, "instale gh ou defina ORQ_GH_BIN")

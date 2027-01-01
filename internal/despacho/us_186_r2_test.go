@@ -60,7 +60,7 @@ func TestUS186R2TransicaoTerceiraOcorrenciaTrocaExecutorEReplay(t *testing.T) {
 
 	h := &fakeHerdr{
 		suportaSessao: true,
-		textoVisivel:  "model: claude-opus-4-6",
+		textoVisivel:  "model: claude-opus-4-6 medium",
 		snapshot: despacho.HerdrSnapshot{
 			Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}},
 			Agents: []despacho.HerdrAgent{

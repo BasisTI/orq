@@ -567,7 +567,10 @@ func (h *transporte148) RenomearPane(context.Context, string, string) error { re
 func (h *transporte148) LerPaneVisivel(_ context.Context, agente string) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return "model: " + h.modelo[agente], nil
+	if h.modelo[agente] == "" {
+		return "", nil
+	}
+	return "model: " + h.modelo[agente] + " medium", nil
 }
 
 func (h *transporte148) SuportaSessao(context.Context) (bool, error) { return true, nil }
@@ -1780,7 +1783,7 @@ func executarFluxoCandidato148(t *testing.T, ctx context.Context, u refs.US, op 
 		ReservaProdutoraID: &exec.ReservaID, ReservaProdutoraGeracao: &exec.ReservaGeracao,
 		AgenteProdutor: "tg-148_executor", ModeloProdutor: modExec148, FamiliaProdutor: "gemini",
 		ConfigOrquestrador: "orquestrador.toml", BranchBase: "main", WorkspaceID: "wA",
-		PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: modRev148, TitularExecucao: "pid-cand",
+		PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: modRev148, EsforcoObservadoSucessor: "medium", TitularExecucao: "pid-cand",
 	}
 	// Controles negativos do lado candidato, executados de verdade antes do efeito válido.
 	e.controle("transicao_relatorio_de_outro_sha", func() error {
@@ -2086,6 +2089,37 @@ func copiaMapa148(m map[string]int) map[string]int {
 	return out
 }
 
+// storeSemMarcoDespachoR7 intercepta RegistrarTelemetria para suprimir o marco de despacho de um
+// papel específico (permitindo provar que um marco avulso t1 jamais substitui a entrega real t2).
+type storeSemMarcoDespachoR7 struct {
+	*central.Store
+	suprimirPapel string
+}
+
+func (w *storeSemMarcoDespachoR7) ConfirmarEnvioDespacho(ctx context.Context, coord *central.Coordenador, u refs.US, p central.PedidoConfirmacaoEnvioDespacho) (central.DespachoExecucao, error) {
+	if p.ConfirmacaoAtomica {
+		ds, err := w.Store.ConsultarDespachoExecucao(ctx, coord, central.FiltroDespachoExecucao{US: &u})
+		if err == nil {
+			for _, d := range ds {
+				if d.ID == p.ID && d.Papel == w.suprimirPapel {
+					// Constrói o cenário histórico de envio sem marco pelo contrato anterior
+					// legítimo (ConfirmacaoAtomica=false), preservando a prova de marcos órfãos.
+					p.ConfirmacaoAtomica = false
+					break
+				}
+			}
+		}
+	}
+	return w.Store.ConfirmarEnvioDespacho(ctx, coord, u, p)
+}
+
+func (w *storeSemMarcoDespachoR7) RegistrarTelemetria(ctx context.Context, coord *central.Coordenador, u refs.US, n central.NovoEventoTelemetria) (central.ResultadoTelemetria, error) {
+	if n.Tipo == "despacho" && n.Papel != nil && *n.Papel == w.suprimirPapel {
+		return central.ResultadoTelemetria{Criado: false}, nil
+	}
+	return w.Store.RegistrarTelemetria(ctx, coord, u, n)
+}
+
 // TestMedicao148R7CasamentoIdentidadeOperacao comprova S5 (R7): relacionamento 1-para-1 entre marco
 // e entrega confirmada por identidade da operação, papel, rodada e tentativa nos dois fluxos, sem
 // cobertura ou reduções enganosas quando inconclusivo.
@@ -2159,7 +2193,7 @@ func TestMedicao148R7CasamentoIdentidadeOperacao(t *testing.T) {
 			ReservaProdutoraID: &execRes.ReservaID, ReservaProdutoraGeracao: &execRes.ReservaGeracao,
 			AgenteProdutor: "tg-148_executor", ModeloProdutor: modExec148, FamiliaProdutor: "gemini",
 			ConfigOrquestrador: "orquestrador.toml", BranchBase: "main", WorkspaceID: "wA",
-			PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: modRev148, TitularExecucao: "pid-cand-t2",
+			PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: modRev148, EsforcoObservadoSucessor: "medium", TitularExecucao: "pid-cand-t2",
 		}
 		e.controle("transicao_relatorio_de_outro_sha", func() error {
 			adX := adTr
@@ -2704,7 +2738,7 @@ func TestMedicao148R8ReciboIndependenteECenariosParecer(t *testing.T) {
 			ReservaProdutoraID: &execRes.ReservaID, ReservaProdutoraGeracao: &execRes.ReservaGeracao,
 			AgenteProdutor: agT2, ModeloProdutor: modExec148, FamiliaProdutor: "gemini",
 			ConfigOrquestrador: "orquestrador.toml", BranchBase: "main", WorkspaceID: "wA",
-			PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: modRev148, TitularExecucao: "pid-r8-t2",
+			PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: modRev148, EsforcoObservadoSucessor: "medium", TitularExecucao: "pid-r8-t2",
 		}
 		e.controle("transicao_geracao_errada", func() error {
 			o := trOpts

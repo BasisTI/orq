@@ -18,10 +18,10 @@ import (
 // (encerrando v10/v11/v12); na v16, sobe para v14 (encerrando v13).
 // Na v18, o piso era v16 (faixa 16..18), encerrando v15; na v19, sobe para v17 (faixa
 // contínua 17..19), encerrando v16 e cobrindo as versões publicadas 17, 18 e 19.
-// A v26 mantém o piso da v20 e aceita a faixa contínua 18..26.
+// A v27 mantém o piso da v20 e aceita a faixa contínua 18..27.
 const VersaoMinima = 18
 
-var versoesPublicadasJanela = []int{18, 19, 20, 21, 22, 23, 24, 25, 26}
+var versoesPublicadasJanela = []int{18, 19, 20, 21, 22, 23, 24, 25, 26, 27}
 
 // Cabeçalhos informativos de compatibilidade e aviso antecipado enviados nas respostas HTTP,
 // além do cabeçalho opcional X-Orq-Componente enviado por clientes v14+ ("daemon" ou "cli").
@@ -176,6 +176,12 @@ var versaoMinimaMetodo = map[string]int{
 	"ConfirmarCursorAcompanhamento":         19,
 	"RegistrarMetricaAcompanhamento":        19,
 	"ConsultarMetricasAcompanhamento":       19,
+	"ConsultarVinculoInstancia":             central.VersaoAPIDesktop,
+	"ReservarAvisosCI":                      central.VersaoAPIDesktop,
+	"ConfirmarEntregaAvisoCI":               central.VersaoAPIDesktop,
+	"CapacidadesDespacho":                   central.VersaoAPIConfirmacaoAtomica,
+	"AvisosIncertosParaReconciliar":         central.VersaoAPIDesktop,
+	"AvisosCIIncertosParaReconciliar":       central.VersaoAPIDesktop,
 }
 
 // versaoMinimaRota delimita rotas HTTP dedicadas (fora de /rpc/) que exigem versão mínima
@@ -246,6 +252,7 @@ var metodosDaemonExclusivos = map[string]bool{
 	"RegistrarEntregaVencida":               true,
 	"PulsarMaquina":                         true,
 	"AvisosPendentes":                       true,
+	"AvisosIncertosParaReconciliar":         true,
 	"MarcarAvisada":                         true,
 	"MarcarAvisadas":                        true,
 	"ReservarAvisos":                        true,
@@ -265,6 +272,9 @@ var metodosDaemonExclusivos = map[string]bool{
 	"GravarErroLeituraSpec":                 true,
 	"EncerrarOndaSePronta":                  true,
 	"AvisosCIPendentes":                     true,
+	"AvisosCIIncertosParaReconciliar":       true,
+	"ReservarAvisosCI":                      true,
+	"ConfirmarEntregaAvisoCI":               true,
 	"MarcarAvisoCIEntregue":                 true,
 	"RegistrarFalhaAvisoCI":                 true,
 	"RegistrarObservacaoCI":                 true,

@@ -91,7 +91,7 @@ func TestR5B3RecusaDeSessaoNaoViraVinculo(t *testing.T) {
 		t.Fatalf("vínculo inicial esperado A, veio %q", s)
 	}
 	// Retomadas com a sessão substituta B no mesmo pane: recusa sem gravar B, inclusive na repetição.
-	h.textoVisivel = "model: gpt-6.3-astra"
+	h.textoVisivel = "model: gpt-6.3-astra medium"
 	trocar("B")
 	for i := 0; i < 2; i++ {
 		_, err := despacho.ExecutarDespacho(ctx, st, &c, ad, opts)
@@ -161,7 +161,7 @@ func TestR5S1HeadTrocadoNaLeituraDoPaneBloqueiaEnvio(t *testing.T) {
 	if _, err := despacho.ExecutarDespacho(ctx, st, &c, ad, opts); err == nil || !strings.Contains(err.Error(), "modelo_nao_observado") {
 		t.Fatalf("preparo: esperava modelo_nao_observado, veio %v", err)
 	}
-	h.textoVisivel = "model: gpt-6.3-astra"
+	h.textoVisivel = "model: gpt-6.3-astra medium"
 	ad.Herdr = herdrTrocaHeadR5{fakeHerdr: h, g: g, novo: shaB}
 	for i := 0; i < 2; i++ {
 		_, err := despacho.ExecutarDespacho(ctx, st, &c, ad, opts)
@@ -228,7 +228,7 @@ func TestR5B6OciosidadeDeOutraSessaoRetemVaga(t *testing.T) {
 		AgenteProdutor: "tg-148_executor", PaneProdutor: execRes.PaneID, ModeloProdutor: "gemini-4-neon-medium", FamiliaProdutor: "gemini",
 		ConfigOrquestrador: "/tmp/orq.toml", RepoDir: filepath.Dir(wt), WorktreeDir: wt, Branch: "TG-148",
 		BranchBase: "main", WorkspaceID: "wA", RaizesLimpeza: raizes,
-		PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: "gpt-6.3-astra", TitularExecucao: "pid-tr",
+		PromptSucessorTexto: "Revise R1", ModeloObservadoSucessor: "gpt-6.3-astra", EsforcoObservadoSucessor: "medium", TitularExecucao: "pid-tr",
 	}
 	reservaProdutora := func() string {
 		rs, err := st.ListarReservas(ctx, central.FiltroReservas{OndaID: onda.ID})
@@ -640,7 +640,7 @@ func TestR5S4ConsumoSoDosItensSelecionados(t *testing.T) {
 func TestR6B3PrimeiraDivergenciaSemVinculoGravado(t *testing.T) {
 	ctx, st, c, o, u, r, _ := setupR5(t)
 	sha := strings.Repeat("a", 40)
-	h := &fakeHerdr{suportaSessao: true, textoVisivel: "model: gpt-6.3-astra", snapshot: despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}}}
+	h := &fakeHerdr{suportaSessao: true, textoVisivel: "model: gpt-6.3-astra medium", snapshot: despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}}}
 	ad := despacho.Adaptadores{Herdr: h, Git: &fakeGit{headSHA: sha, branch: "TG-148"}}
 	opts := despacho.OpcoesExecutar{US: u, OndaID: o.ID, Rodada: 1, Papel: "revisao", SHA: sha,
 		Contrato:    contratoPadrao(u, "revisao", 1, sha, "codex", "gpt-6.3-astra", "gpt", "medium", []string{"gemini"}),
@@ -772,7 +772,7 @@ func TestR7B3PersistenciaEConcorrenciaVinculoSessao(t *testing.T) {
 	for _, modo := range []string{"antes", "depois", "paralelo", "outro"} {
 		t.Run("conferencia_identidade/"+modo, func(t *testing.T) {
 			ctx, st, c, o, u, r, _ := setupR5(t)
-			h := &fakeHerdr{suportaSessao: true, textoVisivel: "model: gpt-6.3-astra", snapshot: despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}}}
+			h := &fakeHerdr{suportaSessao: true, textoVisivel: "model: gpt-6.3-astra medium", snapshot: despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}}}
 			ad := despacho.Adaptadores{Herdr: h, Git: &fakeGit{headSHA: sha, branch: "TG-148"}}
 			opts := despacho.OpcoesExecutar{US: u, OndaID: o.ID, Rodada: 1, Papel: "revisao", SHA: sha,
 				Contrato:    contratoPadrao(u, "revisao", 1, sha, "codex", "gpt-6.3-astra", "gpt", "medium", []string{"gemini"}),
@@ -861,7 +861,7 @@ func TestR7B3PersistenciaEConcorrenciaVinculoSessao(t *testing.T) {
 			ctx, st, c, o, u, r, _ := setupR5(t)
 			agora := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 			st.Now = func() time.Time { return agora }
-			h := &fakeHerdr{suportaSessao: true, textoVisivel: "model: gpt-6.3-astra", snapshot: despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}}}
+			h := &fakeHerdr{suportaSessao: true, textoVisivel: "model: gpt-6.3-astra medium", snapshot: despacho.HerdrSnapshot{Workspaces: []despacho.HerdrWorkspace{{ID: "wA"}}}}
 			ad := despacho.Adaptadores{Herdr: h, Git: &fakeGit{headSHA: sha, branch: "TG-148"}}
 			opts := despacho.OpcoesExecutar{US: u, OndaID: o.ID, Rodada: 1, Papel: "revisao", SHA: sha,
 				Contrato:    contratoPadrao(u, "revisao", 1, sha, "codex", "gpt-6.3-astra", "gpt", "medium", []string{"gemini"}),

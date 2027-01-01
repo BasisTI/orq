@@ -79,11 +79,16 @@ func (h *herdrPorMaquina) paneDaOnda(ctx context.Context, o Onda, id *string) (*
 	if o.Maquina != nil {
 		maquina = o.Maquina.ID
 	}
-	cache, err := h.de(ctx, maquina)
+	cache, err := h.deSessao(ctx, maquina, o.Runtime, o.CanalRuntime, o.CoreID)
 	if err != nil {
 		return nil, err
 	}
-	return cache.paneCoordApresentacao(id, o.Maquina != nil && !o.Maquina.Online), nil
+	paneAlvo := id
+	if o.Runtime == RuntimeHerdrCore && o.VinculoInstancia != nil && o.VinculoInstancia.PaneID != "" {
+		p := o.VinculoInstancia.PaneID
+		paneAlvo = &p
+	}
+	return cache.paneCoordApresentacao(paneAlvo, o.Maquina != nil && !o.Maquina.Online), nil
 }
 
 func (s *Store) snapshot(ctx context.Context, incluirEncerradas, comPanesCoord bool) (SnapshotWeb, error) {
@@ -94,7 +99,7 @@ func (s *Store) snapshot(ctx context.Context, incluirEncerradas, comPanesCoord b
 		sw.PanesCoord = map[int64]PaneCoordApresentacao{}
 	}
 	err := s.ler(ctx, func(tx *tx) error {
-		cs, err := listarCoords(ctx, tx)
+		cs, err := s.listarCoords(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -122,7 +127,7 @@ func (s *Store) snapshot(ctx context.Context, incluirEncerradas, comPanesCoord b
 					return err
 				}
 			}
-			h, err := herdr.de(ctx, maquina)
+			h, err := herdr.deSessao(ctx, maquina, c.Runtime, c.CanalRuntime, c.CoreID)
 			if err != nil {
 				return err
 			}

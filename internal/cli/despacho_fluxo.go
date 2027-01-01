@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/BasisTI/orq/internal/limpeza"
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/refs"
+	"github.com/BasisTI/orq/internal/runtime"
 	"github.com/spf13/cobra"
 )
 
@@ -60,22 +62,119 @@ func (a *App) storeSomenteLeitura(ctx context.Context) (api.Central, error) {
 }
 
 func (a *App) resolverAdaptadoresDespacho(herdrWorkers, seletor, validador, codexHooks string) despacho.Adaptadores {
+	return a.resolverAdaptadoresDespachoParaOnda(context.Background(), nil, nil, 0, herdrWorkers, seletor, validador, codexHooks)
+}
+
+// resolverAdaptadoresDespachoParaOnda resolve o runtime da onda/coordenador antes de
+// plano/executar/transicao e seleciona ExecHerdrCore para ondas herdr-core (B3 / A1 / A3 / A5).
+func (a *App) resolverAdaptadoresDespachoParaOnda(ctx context.Context, st api.Central, coord *central.Coordenador, ondaID int64, herdrWorkers, seletor, validador, codexHooks string) despacho.Adaptadores {
 	skillDir := strings.TrimSpace(a.Env("ORQ_SKILL_DIR"))
 	if herdrWorkers == "" && skillDir != "" {
 		herdrWorkers = filepath.Join(skillDir, "scripts", "herdr-workers.sh")
-	}
-	if seletor == "" && skillDir != "" {
-		seletor = filepath.Join(skillDir, "scripts", "selecionar-alias.py")
-	}
-	if validador == "" && skillDir != "" {
-		validador = filepath.Join(skillDir, "scripts", "validar-relatorio.py")
 	}
 	if codexHooks == "" && skillDir != "" {
 		codexHooks = filepath.Join(skillDir, "scripts", "codex-confiar-hooks.sh")
 	}
 	ferr := enriquecer.Ferramentas{Env: a.Env, Timeout: 15 * time.Second}
+	var herdrAd despacho.HerdrAdapter = despacho.ExecHerdr{Ferramentas: ferr, WorkersScript: herdrWorkers}
+
+	rtResolvido := ""
+	canalResolvido := strings.TrimSpace(a.Env("HC_SESSION"))
+	parentPane := strings.TrimSpace(a.Env("HC_TERMINAL_ID"))
+	var vinculo *central.VinculoInstancia
+	if st != nil {
+		if ondaID > 0 {
+			if o, err := st.VerOnda(ctx, ondaID); err == nil {
+				rtResolvido = o.Runtime
+				if o.CanalRuntime != "" {
+					canalResolvido = o.CanalRuntime
+				}
+				if o.VinculoInstancia != nil && o.VinculoInstancia.PaneID != "" {
+					parentPane = o.VinculoInstancia.PaneID
+				}
+			}
+		} else if coord != nil && coord.Nome != "" {
+			// B3: na transição sem --onda, resolve o domínio da onda aberta mais recente do coordenador.
+			if snap, err := st.SnapshotProprio(ctx, false); err == nil {
+				for _, c := range snap.Coordenadores {
+					if c.Nome != coord.Nome {
+						continue
+					}
+					if len(c.Ondas) > 0 {
+						o := c.Ondas[0]
+						ondaID = o.ID
+						rtResolvido = o.Runtime
+						if o.CanalRuntime != "" {
+							canalResolvido = o.CanalRuntime
+						}
+						if o.VinculoInstancia != nil && o.VinculoInstancia.PaneID != "" {
+							parentPane = o.VinculoInstancia.PaneID
+						}
+					}
+					if rtResolvido == "" {
+						rtResolvido = c.Runtime
+					}
+					if canalResolvido == "" && c.CanalRuntime != "" {
+						canalResolvido = c.CanalRuntime
+					}
+					if parentPane == "" && c.PaneID != nil {
+						parentPane = *c.PaneID
+					}
+					break
+				}
+			}
+		}
+		if rtResolvido == "" && coord != nil && coord.Nome != "" {
+			if cs, err := st.ListarCoords(ctx); err == nil {
+				for _, c := range cs {
+					if c.Nome == coord.Nome {
+						rtResolvido = c.Runtime
+						if c.CanalRuntime != "" {
+							canalResolvido = c.CanalRuntime
+						}
+						if parentPane == "" && c.PaneID != nil {
+							parentPane = *c.PaneID
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+	if rtResolvido == "" {
+		_, errHerdr := ferr.Caminho("herdr")
+		_, errHC := ferr.Caminho("hc")
+		if id, err := runtime.DetectarAmbiente(a.Env, errHerdr == nil, errHC == nil); err == nil {
+			rtResolvido = id.Runtime
+			if id.Canal != "" {
+				canalResolvido = id.Canal
+			}
+		}
+	}
+	if rtResolvido == central.RuntimeHerdrCore {
+		dirEstado, _ := central.DirPadrao(a.Env)
+		orqBin, _ := os.Executable()
+		labelsBase := map[string]string{}
+		if ondaID > 0 {
+			labelsBase["orq.onda"] = fmt.Sprintf("%d", ondaID)
+		}
+		herdrAd = &despacho.ExecHerdrCore{
+			Core: &runtime.HerdrCore{
+				Ferramentas: ferr,
+				Sessao:      canalResolvido,
+				DirEstado:   dirEstado,
+			},
+			Parent:       parentPane,
+			LabelsBase:   labelsBase,
+			Vinculo:      vinculo,
+			OrqBin:       orqBin,
+			UsarReceptor: orqBin != "" && dirEstado != "",
+			PrefixoAck:   strings.TrimSpace(a.Env("ORQ_RECEPTOR_PREFIXO_ACK")),
+		}
+	}
+
 	return despacho.Adaptadores{
-		Herdr:     despacho.ExecHerdr{Ferramentas: ferr, WorkersScript: herdrWorkers},
+		Herdr:     herdrAd,
 		Git:       despacho.ExecGit{Ferramentas: ferr, CodexHooksScript: codexHooks},
 		Seletor:   despacho.ExecSeletor{ScriptPath: seletor},
 		Validador: despacho.ExecValidadorRelatorio{ScriptPath: validador},
@@ -94,6 +193,24 @@ func (a *App) coordSomenteLeitura(st api.Central) *central.Coordenador {
 	return &central.Coordenador{Nome: nome}
 }
 
+// Valida antes de acessar a Central ou liberar a reserva do produtor.
+func validarScriptsDespacho(cmd *cobra.Command) error {
+	for _, nome := range []string{"seletor", "validador-relatorio"} {
+		f := cmd.Flags().Lookup(nome)
+		if f == nil || !f.Changed {
+			continue
+		}
+		path := f.Value.String()
+		if !filepath.IsAbs(path) {
+			return &output.Error{Code: "script_indisponivel", Cause: "--" + nome + " exige caminho absoluto", Exit: output.ExitUsage}
+		}
+		if _, err := exec.LookPath(path); err != nil {
+			return &output.Error{Code: "script_indisponivel", Cause: fmt.Sprintf("--%s: %v", nome, err), Exit: output.ExitUsage}
+		}
+	}
+	return nil
+}
+
 func (a *App) despachoPlanoCmd() *cobra.Command {
 	var ondaID int64
 	var ciclo, rodada, tentativa, versao int
@@ -105,6 +222,9 @@ func (a *App) despachoPlanoCmd() *cobra.Command {
 		Short: "Gera plano estritamente somente leitura do despacho sem mutar banco, Git, disco ou Herdr",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validarScriptsDespacho(cmd); err != nil {
+				return err
+			}
 			ref, err := refs.ParseUS(args[0])
 			if err != nil {
 				return usoErr("referência de US inválida: %v", err)
@@ -138,8 +258,9 @@ func (a *App) despachoPlanoCmd() *cobra.Command {
 			if cmd.Flags().Changed("ciclo") {
 				cicloPtr = &ciclo
 			}
-			ad := a.resolverAdaptadoresDespacho(herdrWorkers, seletor, "", "")
-			res, err := despacho.PlanejarDespacho(cmd.Context(), st, a.coordSomenteLeitura(st), ad, despacho.OpcoesPlanoDespacho{
+			coordSL := a.coordSomenteLeitura(st)
+			ad := a.resolverAdaptadoresDespachoParaOnda(cmd.Context(), st, coordSL, ondaID, herdrWorkers, seletor, "", "")
+			res, err := despacho.PlanejarDespacho(cmd.Context(), st, coordSL, ad, despacho.OpcoesPlanoDespacho{
 				US:             ref,
 				OndaID:         ondaID,
 				Ciclo:          cicloPtr,
@@ -190,7 +311,7 @@ func (a *App) despachoPlanoCmd() *cobra.Command {
 	cmd.Flags().StringVar(&workspace, "workspace", "", "workspace_id real do Herdr")
 	cmd.Flags().StringVar(&pacoteHash, "pacote-hash", "", "SHA-256 do pacote")
 	cmd.Flags().StringVar(&herdrWorkers, "herdr-workers", "", "caminho absoluto de herdr-workers.sh")
-	cmd.Flags().StringVar(&seletor, "seletor", "", "caminho absoluto de selecionar-alias.py")
+	cmd.Flags().StringVar(&seletor, "seletor", "", "seletor externo opcional (caminho absoluto; padrão: seleção nativa)")
 	cmd.Flags().BoolVar(&exigePrevia, "exige-previa", false, "indica que a US exige etapa prévia consolidada")
 	cmd.Flags().BoolVar(&previaAprovada, "previa-aprovada", false, "indica que a etapa prévia foi consolidada")
 	return cmd
@@ -201,7 +322,7 @@ func (a *App) despachoExecutarCmd() *cobra.Command {
 	var ciclo, rodada, tentativa, versao, promptTimeoutMS int
 	var papel, prURL, sha, contratoPath, ondaNome, repoDir, worktreeDir, branch, base, workspace string
 	var agenteNome, paneRotulo, pacotePath, promptTexto, glabDir, titular string
-	var modeloObs, esforcoObs, familiaObs string
+	var modeloObs, esforcoObs, familiaObs, catalogoAgyPath, versaoAgy string
 	var herdrWorkers, codexHooks string
 	var ttl time.Duration
 	var exigePrevia, previaAprovada bool
@@ -238,7 +359,11 @@ func (a *App) despachoExecutarCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			ad := a.resolverAdaptadoresDespacho(herdrWorkers, "", "", codexHooks)
+			catAgy, err := carregarCatalogoAgyCLI(catalogoAgyPath)
+			if err != nil {
+				return err
+			}
+			ad := a.resolverAdaptadoresDespachoParaOnda(ctx, st, coord, ondaID, herdrWorkers, "", "", codexHooks)
 			res, err := despacho.ExecutarDespacho(ctx, st, coord, ad, despacho.OpcoesExecutar{
 				US:               ref,
 				OndaID:           ondaID,
@@ -270,6 +395,8 @@ func (a *App) despachoExecutarCmd() *cobra.Command {
 				ModeloObservado:  modeloObs,
 				EsforcoObservado: esforcoObs,
 				FamiliaObservada: familiaObs,
+				CatalogoAgy:      catAgy,
+				VersaoAgy:        versaoAgy,
 				ExigePrevia:      exigePrevia,
 				PreviaAprovada:   previaAprovada,
 				ItensAplicados:   itensSel,
@@ -311,6 +438,8 @@ func (a *App) despachoExecutarCmd() *cobra.Command {
 	cmd.Flags().StringVar(&modeloObs, "modelo-observado", "", "modelo real observado no pane")
 	cmd.Flags().StringVar(&esforcoObs, "esforco-observado", "", "esforço real observado no pane")
 	cmd.Flags().StringVar(&familiaObs, "familia-observada", "", "família real observada no pane")
+	cmd.Flags().StringVar(&catalogoAgyPath, "catalogo-agy-arquivo", "", "artefato local gerado por `agy --version` + `agy models` (versão lida do próprio arquivo, sem rede)")
+	cmd.Flags().StringVar(&versaoAgy, "versao-agy", "", "versão ativa efetivamente identificada do agy (comparada com a versão contida no artefato)")
 	cmd.Flags().StringVar(&herdrWorkers, "herdr-workers", "", "caminho absoluto de herdr-workers.sh")
 	cmd.Flags().StringVar(&codexHooks, "codex-hooks", "", "caminho absoluto de codex-confiar-hooks.sh")
 	cmd.Flags().BoolVar(&exigePrevia, "exige-previa", false, "indica que a US exige etapa prévia consolidada")
@@ -326,6 +455,7 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 	var origem, prURL, sha, relatorio, ondaNome, veredito, achadosStr, causaRetorno, analiseIndep string
 	var agenteProd, paneProd, modeloProd, esforcoProd, familiaProd, titular string
 	var configOrq, repoDir, worktreeDir, branch, base, workspace, glabDirSuc, pacoteSuc, promptSuc string
+	var modeloObsSuc, esforcoObsSuc, catalogoAgyPath, versaoAgy string
 	var herdrWorkers, seletor, validador, codexHooks, achadosArquivo string
 	var execModelos, execFamilias, cotasEsgotadas, indisponiveis, achadosItens, itensAplicadosTr []string
 	var ttl time.Duration
@@ -335,6 +465,9 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 		Short: "Valida relatório, persiste decisão com reserva vigente, libera vaga ociosa e conduz a próxima etapa",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validarScriptsDespacho(cmd); err != nil {
+				return err
+			}
 			ref, err := refs.ParseUS(args[0])
 			if err != nil {
 				return usoErr("referência de US inválida: %v", err)
@@ -343,13 +476,14 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 			if cmd.Flags().Changed("ciclo") {
 				cicloPtr = &ciclo
 			}
-			ad := a.resolverAdaptadoresDespacho(herdrWorkers, seletor, validador, codexHooks)
 			if plano {
 				st, err := a.storeSomenteLeitura(cmd.Context())
 				if err != nil {
 					return err
 				}
-				res, err := despacho.PlanejarTransicao(cmd.Context(), st, a.coordSomenteLeitura(st), ad, despacho.OpcoesPlanoTransicao{
+				coordSL := a.coordSomenteLeitura(st)
+				ad := a.resolverAdaptadoresDespachoParaOnda(cmd.Context(), st, coordSL, 0, herdrWorkers, seletor, validador, codexHooks)
+				res, err := despacho.PlanejarTransicao(cmd.Context(), st, coordSL, ad, despacho.OpcoesPlanoTransicao{
 					US:               ref,
 					Ciclo:            cicloPtr,
 					Rodada:           rodada,
@@ -380,6 +514,7 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			ad := a.resolverAdaptadoresDespachoParaOnda(ctx, st, coord, 0, herdrWorkers, seletor, validador, codexHooks)
 			raizes, err := limpeza.RaizesDe(a.Env)
 			if err != nil {
 				return err
@@ -412,6 +547,10 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			catAgyTr, err := carregarCatalogoAgyCLI(catalogoAgyPath)
+			if err != nil {
+				return err
+			}
 			var resIDPtr, resGenPtr *int64
 			if resID > 0 {
 				resIDPtr = &resID
@@ -420,51 +559,55 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 				resGenPtr = &resGen
 			}
 			res, err := despacho.ExecutarTransicao(ctx, st, coord, ad, despacho.OpcoesTransicao{
-				US:                      ref,
-				OndaID:                  ondaID,
-				OndaNome:                ondaNome,
-				Ciclo:                   cicloPtr,
-				Rodada:                  rodada,
-				OrigemEtapa:             origem,
-				PRURL:                   prURL,
-				SHA:                     sha,
-				VersaoEntrega:           versao,
-				RelatorioArquivo:        relatorio,
-				InicioEpoch:             inicioEpoch,
-				ReservaProdutoraID:      resIDPtr,
-				ReservaProdutoraGeracao: resGenPtr,
-				ManterReservaProdutora:  manterReserva,
-				AgenteProdutor:          agenteProd,
-				PaneProdutor:            paneProd,
-				ModeloProdutor:          modeloProd,
-				EsforcoProdutor:         esforcoProd,
-				FamiliaProdutor:         familiaProd,
-				VereditoExplicito:       veredito,
-				AchadosContagem:         ach,
-				CausaRetorno:            causaRetorno,
-				AchadosLista:            achLista,
-				AnaliseIndependente:     analiseIndep,
-				ItensAplicados:          itensSelTr,
-				TitularExecucao:         titular,
-				ConfigOrquestrador:      configOrq,
-				RepoDir:                 repoDir,
-				WorktreeDir:             worktreeDir,
-				Branch:                  branch,
-				BranchBase:              base,
-				WorkspaceID:             workspace,
-				RaizesLimpeza:           raizes,
-				GlabConfigDirSucessor:   glabDirSuc,
-				PacoteSucessorCaminho:   pacoteSuc,
-				PromptSucessorTexto:     promptSuc,
-				PromptTimeoutMS:         promptTimeoutMS,
-				ExecutoresDeltaModelos:  execModelos,
-				ExecutoresDeltaFamilias: execFamilias,
-				CotasEsgotadas:          cotasEsgotadas,
-				Indisponiveis:           indisponiveis,
-				ModoAutonomo:            modoAutonomo,
-				AutorizacaoTirarDraft:   tirarDraft,
-				PrecondicaoPendente:     precondicaoPendente,
-				TTLReserva:              ttl,
+				US:                       ref,
+				OndaID:                   ondaID,
+				OndaNome:                 ondaNome,
+				Ciclo:                    cicloPtr,
+				Rodada:                   rodada,
+				OrigemEtapa:              origem,
+				PRURL:                    prURL,
+				SHA:                      sha,
+				VersaoEntrega:            versao,
+				RelatorioArquivo:         relatorio,
+				InicioEpoch:              inicioEpoch,
+				ReservaProdutoraID:       resIDPtr,
+				ReservaProdutoraGeracao:  resGenPtr,
+				ManterReservaProdutora:   manterReserva,
+				AgenteProdutor:           agenteProd,
+				PaneProdutor:             paneProd,
+				ModeloProdutor:           modeloProd,
+				EsforcoProdutor:          esforcoProd,
+				FamiliaProdutor:          familiaProd,
+				VereditoExplicito:        veredito,
+				AchadosContagem:          ach,
+				CausaRetorno:             causaRetorno,
+				AchadosLista:             achLista,
+				AnaliseIndependente:      analiseIndep,
+				ItensAplicados:           itensSelTr,
+				TitularExecucao:          titular,
+				ConfigOrquestrador:       configOrq,
+				RepoDir:                  repoDir,
+				WorktreeDir:              worktreeDir,
+				Branch:                   branch,
+				BranchBase:               base,
+				WorkspaceID:              workspace,
+				RaizesLimpeza:            raizes,
+				GlabConfigDirSucessor:    glabDirSuc,
+				PacoteSucessorCaminho:    pacoteSuc,
+				PromptSucessorTexto:      promptSuc,
+				PromptTimeoutMS:          promptTimeoutMS,
+				ModeloObservadoSucessor:  modeloObsSuc,
+				EsforcoObservadoSucessor: esforcoObsSuc,
+				CatalogoAgy:              catAgyTr,
+				VersaoAgy:                versaoAgy,
+				ExecutoresDeltaModelos:   execModelos,
+				ExecutoresDeltaFamilias:  execFamilias,
+				CotasEsgotadas:           cotasEsgotadas,
+				Indisponiveis:            indisponiveis,
+				ModoAutonomo:             modoAutonomo,
+				AutorizacaoTirarDraft:    tirarDraft,
+				PrecondicaoPendente:      precondicaoPendente,
+				TTLReserva:               ttl,
 			})
 			if err != nil {
 				return err
@@ -513,6 +656,10 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 	cmd.Flags().StringVar(&glabDirSuc, "glab-config-dir-sucessor", "", "GLAB_CONFIG_DIR do papel sucessor")
 	cmd.Flags().StringVar(&pacoteSuc, "pacote-sucessor", "", "caminho do pacote do sucessor")
 	cmd.Flags().StringVar(&promptSuc, "prompt-sucessor", "", "texto do prompt do sucessor")
+	cmd.Flags().StringVar(&modeloObsSuc, "modelo-observado-sucessor", "", "modelo real observado no pane do sucessor (conferência manual assistida; nunca apaga conflito/ambiguidade)")
+	cmd.Flags().StringVar(&esforcoObsSuc, "esforco-observado-sucessor", "", "esforço real observado no pane do sucessor (conferência manual assistida)")
+	cmd.Flags().StringVar(&catalogoAgyPath, "catalogo-agy-arquivo", "", "artefato local gerado por `agy --version` + `agy models` (versão lida do próprio arquivo, sem rede)")
+	cmd.Flags().StringVar(&versaoAgy, "versao-agy", "", "versão ativa efetivamente identificada do agy (comparada com a versão contida no artefato)")
 	cmd.Flags().IntVar(&promptTimeoutMS, "prompt-timeout-ms", 60000, "timeout em ms do envio do prompt")
 	cmd.Flags().StringSliceVar(&execModelos, "executor-modelo", nil, "modelo de executor do delta (repetível)")
 	cmd.Flags().StringSliceVar(&execFamilias, "executor-familia", nil, "família de executor do delta (repetível)")
@@ -523,8 +670,8 @@ func (a *App) despachoTransicaoCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&precondicaoPendente, "precondicao-pendente", false, "mantém Draft quando há pré-condição pendente")
 	cmd.Flags().DurationVar(&ttl, "ttl", central.TTLPadraoReserva, "validade da reserva do sucessor (5s..1h)")
 	cmd.Flags().StringVar(&herdrWorkers, "herdr-workers", "", "caminho absoluto de herdr-workers.sh")
-	cmd.Flags().StringVar(&seletor, "seletor", "", "caminho absoluto de selecionar-alias.py")
-	cmd.Flags().StringVar(&validador, "validador-relatorio", "", "caminho absoluto de validar-relatorio.py")
+	cmd.Flags().StringVar(&seletor, "seletor", "", "seletor externo opcional (caminho absoluto; padrão: seleção nativa)")
+	cmd.Flags().StringVar(&validador, "validador-relatorio", "", "validador externo opcional (caminho absoluto; padrão: validação nativa)")
 	cmd.Flags().StringVar(&codexHooks, "codex-hooks", "", "caminho absoluto de codex-confiar-hooks.sh")
 	return cmd
 }
@@ -554,4 +701,16 @@ func parseItensAplicados(brutos []string) ([]central.ItemAplicadoLote, error) {
 		out = append(out, it)
 	}
 	return out, nil
+}
+
+func carregarCatalogoAgyCLI(caminho string) (*despacho.CatalogoAgy, error) {
+	p := strings.TrimSpace(caminho)
+	if p == "" {
+		return nil, nil
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil, usoErr("não li --catalogo-agy-arquivo %q: %v", p, err)
+	}
+	return despacho.ParseCatalogoAgyModels(string(b)), nil
 }

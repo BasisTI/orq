@@ -293,7 +293,7 @@ func testarMigracaoEspera(t *testing.T, schema int) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if estado, err := s.Versoes(ctx); err != nil || estado.Banco != 36 || estado.EscritorMinimo != 36 || estado.LeitorMinimo != 17 {
+	if estado, err := s.Versoes(ctx); err != nil || estado.Banco != 37 || estado.EscritorMinimo != 37 || estado.LeitorMinimo != 17 {
 		t.Fatal(estado, err)
 	}
 	if _, err := s.ConsultarVigilancia(ctx, 1, nil); err != nil {

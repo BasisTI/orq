@@ -624,8 +624,9 @@ func (a *App) doctorDependencias(ctx context.Context, f enriquecer.Ferramentas) 
 	}
 
 	// Obrigatórias
-	checarBin("herdr", true, MinHerdrVersion, "", "instale/atualize o Herdr >= "+MinHerdrVersion+" (https://github.com/ogulcancelik/herdr)", "--version")
-	checarBin("go", true, MinGoVersion, "", "instale Go >= "+MinGoVersion+" (https://go.dev/dl/) ou defina ORQ_GO_BIN", "version")
+	obrigLegado := !ehPerfilDesktop(a.Env)
+	checarBin("herdr", obrigLegado, MinHerdrVersion, "opcional no perfil Herdr Desktop (herdr-core)", "instale/atualize o Herdr >= "+MinHerdrVersion+" (https://github.com/ogulcancelik/herdr)", "--version")
+	checarBin("go", obrigLegado, MinGoVersion, "opcional quando instalado por GitHub Release", "instale Go >= "+MinGoVersion+" (https://go.dev/dl/) ou defina ORQ_GO_BIN", "version")
 	checarBin("git", true, "", "", "instale o git pelo gerenciador de pacotes do sistema", "--version")
 
 	// Opcionais (ferramentas CLI)

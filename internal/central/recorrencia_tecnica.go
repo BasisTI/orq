@@ -136,7 +136,7 @@ func validarCoerenciaModeloFamilia(papel, modelo, familia string) error {
 	if inf != "" && fam != "" && inf != fam {
 		return conflito("identidade_modelo_familia_incompativel",
 			fmt.Sprintf("%s declarou modelo %q com família %q (família esperada para o modelo: %q)", papel, modelo, fam, inf),
-			"alinhe modelo e família ao contrato selecionado via selecionar-alias.py")
+			"alinhe modelo e família ao contrato selecionado via orq alias selecionar")
 	}
 	return nil
 }
@@ -225,7 +225,7 @@ func (s *Store) validarParContraDespachoAutorizadoTx(ctx context.Context, tx *tx
 		if !casaContrato {
 			return conflito("executor_nao_autorizado_no_despacho",
 				fmt.Sprintf("executor declarado %q (%s) diverge do contrato de despacho autorizado %q (%s) para %s/%d ciclo %d", execModelo, execFamilia, dcExec.EsperadoModelo, dcExec.EsperadoFamilia, projeto, ref, ciclo),
-				"use o par do contrato de despacho autorizado ou registre novo contrato de despacho via selecionar-alias.py")
+				"use o par do contrato de despacho autorizado ou registre novo contrato de despacho via orq alias selecionar")
 		}
 	}
 
@@ -255,7 +255,7 @@ func validarFamiliasDistintas(executorFamilia, revisorFamilia string, familiasDe
 		return &output.Error{
 			Code:     "familia_conflitante",
 			Cause:    fmt.Sprintf("revisor da família %q não pode revisar delta implementado pela mesma família %q", rev, exec),
-			Recovery: "selecione alternativa autorizada de família distinta via selecionar-alias.py ou registre impedimento",
+			Recovery: "selecione alternativa autorizada de família distinta via orq alias selecionar ou registre impedimento",
 			Exit:     output.ExitConflict,
 		}
 	}
@@ -754,7 +754,7 @@ func (s *Store) RegistrarEscaladaComReavaliacao(ctx context.Context, coord *Coor
 			if !achou {
 				return conflito("troca_sem_contrato_autorizado",
 					fmt.Sprintf("troca_executor na rodada %d exige contrato de despacho vigente na rodada %d para %s ciclo %d", p.Rodada, p.Rodada, alvo.Chave(), ciclo),
-					"gere e registre o contrato de despacho vigente da nova rodada via selecionar-alias.py antes de registrar troca_executor")
+					"gere e registre o contrato de despacho vigente da nova rodada via orq alias selecionar antes de registrar troca_executor")
 			}
 			casaVigente := strings.EqualFold(strings.TrimSpace(p.NovoExecutorModelo), strings.TrimSpace(dc.EsperadoModelo)) &&
 				strings.EqualFold(strings.TrimSpace(p.NovoExecutorFamilia), strings.TrimSpace(dc.EsperadoFamilia))

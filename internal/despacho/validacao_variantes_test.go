@@ -179,7 +179,7 @@ func TestVariantesR2Forja(t *testing.T) {
 		US: u, OndaID: onda.ID, OndaNome: "eficiencia-148", Rodada: 1, Papel: "revisao", Tentativa: 1, PRURL: pr, SHA: sha, VersaoEntrega: 1,
 		Contrato: contratoPadrao(u, "revisao", 1, sha, "codex", "gpt-6.3-astra", "gpt", "medium", []string{"gemini"}),
 		RepoDir:  t.TempDir(), WorktreeDir: t.TempDir(), Branch: "TG-148", BranchBase: "main", WorkspaceID: "wA", AgenteNome: "tg-148_revisor", PaneRotulo: "TG-148_Revisor",
-		PacoteConteudo: "pacote", PromptTexto: "Revisar", ModeloObservado: "gpt-6.3-astra", RaizesLimpeza: raizes})
+		PacoteConteudo: "pacote", PromptTexto: "Revisar", ModeloObservado: "gpt-6.3-astra", EsforcoObservado: "medium", RaizesLimpeza: raizes})
 	if e == nil || output.AsError(e).Code != "sha_remoto_divergente" || h.prompts.Load() != 0 {
 		t.Fatalf("forja: %v", e)
 	}

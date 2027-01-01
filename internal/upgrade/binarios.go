@@ -21,6 +21,7 @@ const (
 	RotuloGoInstall = "go install"
 	RotuloPlugin    = "plugin"
 	RotuloDaemon    = "daemon"
+	RotuloRelease   = "release"
 )
 
 // Binario é um executável do orq que o upgrade conhece, ou o processo do daemon.
