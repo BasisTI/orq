@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>orq — Central de US para orquestração multiagente</title>
+  <meta name="description" content="CLI em Go, daemon, TUI e Central Web (PostgreSQL + OIDC) para coordenar ondas de User Stories com múltiplos agentes de código, revisão independente e governança humana.">
+  <link rel="icon" type="image/png" href="./assets/orq-icon.png">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#conteudo">Ir para o conteúdo principal</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#visao-geral">
+        <img src="./assets/orq-icon.png" alt="" width="32" height="32">
+        <span>orq</span>
+        <span class="brand-tag">Apache 2.0</span>
+      </a>
+
+      <nav class="nav-desktop" aria-label="Navegação principal">
+        <a class="nav-link" href="#visao-geral">Visão geral</a>
+        <a class="nav-link" href="#arquitetura">Arquitetura</a>
+        <a class="nav-link" href="#papeis">Papéis e integrações</a>
+        <a class="nav-link" href="#guia-rapido">Guia rápido</a>
+        <a class="nav-link" href="#comandos">CLI</a>
+        <a class="nav-link" href="#licenca">Licença</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" class="btn-header" type="button" aria-pressed="false">Tema escuro</button>
+        <a class="btn-header btn-github-header" href="https://github.com/BasisTI/orq" rel="noopener noreferrer">GitHub</a>
+        <button id="nav-toggle" class="btn-header nav-toggle" type="button" aria-expanded="false" aria-controls="nav-mobile">Menu</button>
+      </div>
+    </div>
+
+    <nav id="nav-mobile" class="nav-mobile" aria-label="Navegação móvel">
+      <a class="nav-link" href="#visao-geral">Visão geral</a>
+      <a class="nav-link" href="#arquitetura">Arquitetura</a>
+      <a class="nav-link" href="#papeis">Papéis e integrações</a>
+      <a class="nav-link" href="#guia-rapido">Guia rápido</a>
+      <a class="nav-link" href="#comandos">CLI</a>
+      <a class="nav-link" href="#licenca">Licença</a>
+      <a class="nav-link" href="https://github.com/BasisTI/orq" rel="noopener noreferrer">Repositório no GitHub</a>
+    </nav>
+  </header>
+
+  <main id="conteudo">
+    <section id="visao-geral" class="hero">
+      <div class="container hero-grid">
+        <div>
+          <h1>Orquestre ondas de User Stories com múltiplos agentes e governança humana</h1>
+          <p class="hero-lead">
+            O <strong>orq</strong> é uma Central de US em Go (CLI, daemon, TUI e servidor web sobre PostgreSQL + OIDC) feita para coordenar múltiplos agentes e harnesses de código, garantir revisão independente entre famílias distintas de modelos e concentrar MRs, specs e pendências humanas num único painel.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#guia-rapido">Começar agora</a>
+            <a class="btn btn-secondary" href="#arquitetura">Ver arquitetura</a>
+            <a class="btn btn-secondary" href="https://github.com/BasisTI/orq" rel="noopener noreferrer">Repositório no GitHub</a>
+          </div>
+          <div class="hero-badges" aria-label="Características principais">
+            <span class="badge badge-info">Go sem cgo</span>
+            <span class="badge badge-ok">PostgreSQL + OIDC</span>
+            <span class="badge badge-mr">Revisão entre famílias</span>
+            <span class="badge badge-warn">Merge humano em main</span>
+          </div>
+        </div>
+
+        <div class="hero-visual">
+          <div class="banner-frame">
+            <img src="./assets/orq-banner-light.png" alt="Ilustração oficial do orq representando orquestração multiagente" width="900" height="450">
+          </div>
+
+          <div class="wave-preview" aria-label="Exemplo ilustrativo de onda na Central">
+            <div class="wave-preview-head">
+              <span class="wave-preview-title">Onda exemplo · 3 US</span>
+              <div class="hero-badges">
+                <span class="badge badge-mr">até mr-pronta</span>
+                <span class="badge badge-neutral">ordem livre</span>
+              </div>
+            </div>
+            <div class="wave-preview-rows">
+              <div class="wave-row">
+                <code>projeto/101 · implementação</code>
+                <span class="badge badge-info">MR aberta · CI verde</span>
+              </div>
+              <div class="wave-row">
+                <code>projeto/102 · revisão independente</code>
+                <span class="badge badge-warn">1 pendência espera você</span>
+              </div>
+              <div class="wave-row">
+                <code>projeto/103 · concluída</code>
+                <span class="badge badge-ok">MR pronta</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-surface" aria-labelledby="titulo-problema">
+      <div class="container">
+        <div class="section-header">
+          <h2 id="titulo-problema">O problema que o orq resolve</h2>
+          <p>
+            Quando vários agentes trabalham em paralelo em múltiplos repositórios e terminais, o estado real se espalha por abas, PRs, pipelines e chats. O <code>orq</code> transforma esse trabalho distribuído numa fila auditável, recuperável e sob política explícita.
+          </p>
+        </div>
+
+        <div class="cards-grid">
+          <article class="card card-accent-0">
+            <h3>Ondas com autonomia controlada</h3>
+            <p>
+              Cada onda agrupa User Stories com dependências explícitas, ordem (<code>livre</code> ou <code>estrita</code>) e limite de autonomia (<code>até plano</code>, <code>até mr-pronta</code> ou <code>até merge</code>). Na branch <code>main</code>, o merge humano é preservado por invariante.
+            </p>
+          </article>
+
+          <article class="card card-accent-1">
+            <h3>Revisão independente entre famílias</h3>
+            <p>
+              No despacho e nas transições entre implementação e revisão, o <code>orq</code> exclui automaticamente as famílias de modelos de todos os executores do delta na seleção do revisor, exigindo parecer válido no SHA atual antes de liberar a PR.
+            </p>
+          </article>
+
+          <article class="card card-accent-2">
+            <h3>Painel único de MRs e pendências</h3>
+            <p>
+              A Central Web e a TUI consolidam ondas, status das US, pipelines, aprovação de MRs, specs versionadas e pendências (dúvidas, autorizações, decisões e validações) respondíveis pelo navegador — avisando o coordenador na máquina de origem.
+            </p>
+          </article>
+
+          <article class="card card-accent-3">
+            <h3>Despacho idempotente e recuperável</h3>
+            <p>
+              <code>orq despacho plano|executar|transicao</code> serializa efeitos com chave idempotente e hash de conteúdo, preserva worktrees e commits locais em falhas parciais e evita reenvio cego em entregas incertas.
+            </p>
+          </article>
+
+          <article class="card card-accent-0">
+            <h3>Estado auditável e dado honesto</h3>
+            <p>
+              Toda escrita na Central roda numa transação PostgreSQL curta gravando evento no diário na mesma transação. Se uma máquina fica offline, dados de cache aparecem marcados como <code>vencido</code>, nunca fingindo ser atuais.
+            </p>
+          </article>
+
+          <article class="card card-accent-2">
+            <h3>Limpeza segura pós-merge</h3>
+            <p>
+              Cada US registra worktrees, panes, branches e rótulos Docker em <code>recursos.json</code>. Após o merge, <code>orq limpar</code> (e a limpeza automática do daemon) remove apenas os recursos rastreados e conferidos, com suporte a <code>--dry-run</code>.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="arquitetura" class="section" aria-labelledby="titulo-arquitetura">
+      <div class="container">
+        <div class="section-header">
+          <h2 id="titulo-arquitetura">Arquitetura e fluxo operacional</h2>
+          <p>
+            O servidor central guarda o estado no PostgreSQL e serve a web e a API autenticadas por OIDC, sem nunca conectar nas máquinas dos operadores. O daemon roda localmente com as credenciais da máquina e conversa com o servidor apenas por conexões de saída.
+          </p>
+        </div>
+
+        <div class="diagram-box">
+          <svg class="svg-diagram" viewBox="0 0 920 340" role="img" aria-labelledby="diag-arq-titulo diag-arq-desc">
+            <title id="diag-arq-titulo">Arquitetura do orq entre máquina do operador e servidor central</title>
+            <desc id="diag-arq-desc">Diagrama mostrando CLI, TUI, daemon, Herdr ou Herdr Desktop, forjas GitLab e GitHub, Taiga e ai-memory na máquina do operador conectando por HTTPS API v1 ao orq servidor, que usa PostgreSQL, OIDC e expõe a Central Web e links públicos de spec.</desc>
+            <defs>
+              <marker id="arrow-primary" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" class="svg-arrow-head"></path>
+              </marker>
+              <marker id="arrow-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" class="svg-arrow-head-accent"></path>
+              </marker>
+            </defs>
+
+            <!-- Bloco Máquina do Operador -->
+            <rect x="16" y="16" width="420" height="308" rx="10" class="svg-box-soft"></rect>
+            <text x="32" y="42" class="svg-title">Máquina do operador (execução local)</text>
+            <text x="32" y="59" class="svg-sub">Credenciais locais · worktrees · panes · sem porta exposta</text>
+
+            <rect x="32" y="76" width="182" height="66" rx="8" class="svg-box"></rect>
+            <text x="44" y="100" class="svg-title">CLI orq &amp; orq tui</text>
+            <text x="44" y="118" class="svg-sub">Comandos, despacho, pré-voo,</text>
+            <text x="44" y="132" class="svg-sub">limpeza e painel no terminal</text>
+
+            <rect x="230" y="76" width="190" height="66" rx="8" class="svg-box"></rect>
+            <text x="242" y="100" class="svg-title">orq daemon</text>
+            <text x="242" y="118" class="svg-sub">Cache, heartbeat, tokens,</text>
+            <text x="242" y="132" class="svg-sub">pendências e espera longa</text>
+
+            <rect x="32" y="164" width="182" height="64" rx="8" class="svg-box"></rect>
+            <text x="44" y="188" class="svg-title">Herdr / Herdr Desktop</text>
+            <text x="44" y="206" class="svg-sub">herdr TUI (&gt;= 0.9.3) ou</text>
+            <text x="44" y="220" class="svg-sub">hc (&gt;= 0.1.23) + receptor</text>
+
+            <rect x="230" y="164" width="190" height="64" rx="8" class="svg-box"></rect>
+            <text x="242" y="188" class="svg-title">Forjas, Taiga &amp; Git</text>
+            <text x="242" y="206" class="svg-sub">gh, glab, taiga, git, docker</text>
+            <text x="242" y="220" class="svg-sub">por caminho absoluto</text>
+
+            <rect x="32" y="246" width="388" height="60" rx="8" class="svg-box"></rect>
+            <text x="44" y="270" class="svg-title">Skill orquestrador + agentes + ai-memory</text>
+            <text x="44" y="288" class="svg-sub">Coordenador, planejador, executor e revisor independente em worktrees isolados</text>
+
+            <!-- Conexão de saída -->
+            <line x1="436" y1="112" x2="528" y2="112" class="svg-arrow" marker-end="url(#arrow-primary)"></line>
+            <text x="482" y="99" text-anchor="middle" class="svg-sub">HTTPS / API v1</text>
+            <text x="482" y="128" text-anchor="middle" class="svg-sub">Bearer OIDC / token</text>
+
+            <line x1="528" y1="170" x2="436" y2="170" class="svg-arrow-accent" stroke-dasharray="5 4" marker-end="url(#arrow-accent)"></line>
+            <text x="482" y="159" text-anchor="middle" class="svg-sub">Ações na espera longa</text>
+            <text x="482" y="186" text-anchor="middle" class="svg-sub">(avisos, limpeza, nome)</text>
+
+            <!-- Bloco Servidor Central -->
+            <rect x="532" y="16" width="372" height="308" rx="10" class="svg-box-navy"></rect>
+            <text x="550" y="42" class="svg-title-inv">orq servidor (Central única)</text>
+            <text x="550" y="59" class="svg-sub-inv">Um binário estático · autenticação OIDC obrigatória</text>
+
+            <rect x="550" y="76" width="336" height="66" rx="8" class="svg-box"></rect>
+            <text x="564" y="100" class="svg-title">API RPC + Espera longa do daemon</text>
+            <text x="564" y="118" class="svg-sub">/api/v1/rpc/*, /api/v1/daemon/acoes, /api/v1/snapshot</text>
+            <text x="564" y="132" class="svg-sub">Papéis (Desenvolvedor / Gerente) e recorte por dono</text>
+
+            <rect x="550" y="158" width="160" height="68" rx="8" class="svg-box"></rect>
+            <text x="564" y="182" class="svg-title">Central Web</text>
+            <text x="564" y="200" class="svg-sub">Ondas, pendências,</text>
+            <text x="564" y="214" class="svg-sub">specs e máquinas</text>
+
+            <rect x="726" y="158" width="160" height="68" rx="8" class="svg-box"></rect>
+            <text x="740" y="182" class="svg-title">Specs públicas</text>
+            <text x="740" y="200" class="svg-sub">GET /s/&lt;código&gt;</text>
+            <text x="740" y="214" class="svg-sub">Somente leitura (hash)</text>
+
+            <rect x="550" y="242" width="160" height="64" rx="8" class="svg-box"></rect>
+            <text x="564" y="266" class="svg-title">PostgreSQL 17</text>
+            <text x="564" y="284" class="svg-sub">Estado, diário, cache</text>
+            <text x="564" y="298" class="svg-sub">e migrations embutidas</text>
+
+            <rect x="726" y="242" width="160" height="64" rx="8" class="svg-box"></rect>
+            <text x="740" y="266" class="svg-title">OIDC (Keycloak)</text>
+            <text x="740" y="284" class="svg-sub">PKCE web, device flow</text>
+            <text x="740" y="298" class="svg-sub">e tokens de máquina</text>
+          </svg>
+          <p class="diagram-caption">
+            Arquitetura de rede: toda comunicação parte da máquina do operador para o <code>orq servidor</code>; segredos de forjas, Taiga e sessões locais de agentes nunca saem da máquina.
+          </p>
+        </div>
+
+        <div class="diagram-box">
+          <svg class="svg-diagram" viewBox="0 0 920 185" role="img" aria-labelledby="diag-fluxo-titulo diag-fluxo-desc">
+            <title id="diag-fluxo-titulo">Fluxo de uma User Story dentro da onda</title>
+            <desc id="diag-fluxo-desc">Sequência em seis etapas: pré-voo e classificação, spec e plano, despacho para executor em worktree isolado, revisão independente por família distinta, validação e pendências humanas, merge humano e limpeza.</desc>
+            <defs>
+              <marker id="arrow-flow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 0 1 L 10 5 L 0 9 z" class="svg-arrow-head"></path>
+              </marker>
+            </defs>
+
+            <rect x="12" y="28" width="132" height="96" rx="8" class="svg-box"></rect>
+            <text x="24" y="54" class="svg-title">1. Pré-voo</text>
+            <text x="24" y="74" class="svg-sub">orq us contexto</text>
+            <text x="24" y="90" class="svg-sub">orq us classificar</text>
+            <text x="24" y="106" class="svg-sub">define fluxo e risco</text>
+
+            <line x1="144" y1="76" x2="164" y2="76" class="svg-arrow" marker-end="url(#arrow-flow)"></line>
+
+            <rect x="166" y="28" width="132" height="96" rx="8" class="svg-box"></rect>
+            <text x="178" y="54" class="svg-title">2. Spec &amp; Plano</text>
+            <text x="178" y="74" class="svg-sub">spec.md, plano.md</text>
+            <text x="178" y="90" class="svg-sub">e decisoes.md</text>
+            <text x="178" y="106" class="svg-sub">orq spec conferir</text>
+
+            <line x1="298" y1="76" x2="318" y2="76" class="svg-arrow" marker-end="url(#arrow-flow)"></line>
+
+            <rect x="320" y="28" width="136" height="96" rx="8" class="svg-box"></rect>
+            <text x="332" y="54" class="svg-title">3. Executor</text>
+            <text x="332" y="74" class="svg-sub">despacho executar</text>
+            <text x="332" y="90" class="svg-sub">worktree isolado</text>
+            <text x="332" y="106" class="svg-sub">PR/MR + relatório</text>
+
+            <line x1="456" y1="76" x2="476" y2="76" class="svg-arrow" marker-end="url(#arrow-flow)"></line>
+
+            <rect x="478" y="28" width="144" height="96" rx="8" class="svg-box"></rect>
+            <text x="490" y="54" class="svg-title">4. Revisão indep.</text>
+            <text x="490" y="74" class="svg-sub">família de modelo</text>
+            <text x="490" y="90" class="svg-sub">distinta do executor</text>
+            <text x="490" y="106" class="svg-sub">parecer no SHA</text>
+
+            <line x1="622" y1="76" x2="642" y2="76" class="svg-arrow" marker-end="url(#arrow-flow)"></line>
+
+            <rect x="644" y="28" width="128" height="96" rx="8" class="svg-box"></rect>
+            <text x="656" y="54" class="svg-title">5. Pendências</text>
+            <text x="656" y="74" class="svg-sub">CI + aprovação</text>
+            <text x="656" y="90" class="svg-sub">decisão humana</text>
+            <text x="656" y="106" class="svg-sub">pela web ou chat</text>
+
+            <line x1="772" y1="76" x2="792" y2="76" class="svg-arrow" marker-end="url(#arrow-flow)"></line>
+
+            <rect x="794" y="28" width="114" height="96" rx="8" class="svg-box-navy"></rect>
+            <text x="806" y="54" class="svg-title-inv">6. Merge</text>
+            <text x="806" y="74" class="svg-sub-inv">merge humano</text>
+            <text x="806" y="90" class="svg-sub-inv">em main e</text>
+            <text x="806" y="106" class="svg-sub-inv">orq limpar</text>
+
+            <!-- Loop de retorno da revisão para o executor -->
+            <path d="M 550 124 L 550 158 L 388 158 L 388 128" class="svg-arrow-accent" stroke-dasharray="5 4" marker-end="url(#arrow-accent)"></path>
+            <text x="469" y="174" text-anchor="middle" class="svg-sub">Achado bloqueante/sério retorna com rastreio de recorrência e variantes</text>
+          </svg>
+          <p class="diagram-caption">
+            Fluxo típico de uma US na onda: transições entre execução e revisão registram relatório validado, protegem o SHA aprovado e preservam o merge humano em <code>main</code>.
+          </p>
+        </div>
+
+        <div class="split-list">
+          <div class="split-item">
+            <div class="split-item-key">CLI <code>orq</code></div>
+            <div class="split-item-val">Binário único em Go (cobra, sem cgo). Detecta terminal automaticamente: saída legível em texto no TTY e JSON estruturado fora dele (<code>--output json|text</code>), com envelope de erro padronizado (<code>code</code>, <code>cause</code>, <code>recovery</code>).</div>
+          </div>
+          <div class="split-item">
+            <div class="split-item-key">Daemon <code>orq daemon</code></div>
+            <div class="split-item-val">Um processo por máquina (trava <code>flock</code> em <code>daemon.lock</code>). Consulta Herdr, forjas e Taiga com TTL por fonte, publica tokens de sidebar (<code>orq</code> e <code>orq_mrs</code>), importa pendências, envia avisos quando o coordenador está ocioso e executa limpeza pós-merge.</div>
+          </div>
+          <div class="split-item">
+            <div class="split-item-key">Servidor <code>orq servidor</code></div>
+            <div class="split-item-val">Único componente que abre o PostgreSQL. Serve a Central Web (SSR com <code>html/template</code> + htmx, sem inline script), a API RPC/snapshot e os links públicos somente leitura de specs (<code>/s/&lt;código&gt;</code>, guardados apenas como hash).</div>
+          </div>
+          <div class="split-item">
+            <div class="split-item-key">TUI &amp; Workspace Central</div>
+            <div class="split-item-val"><code>orq tui</code> (Bubble Tea v2 + Lip Gloss v2) mostra as ondas e pendências no terminal, e <code>orq central abrir</code> monta um workspace com um pane por coordenador com onda aberta.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="papeis" class="section section-surface" aria-labelledby="titulo-papeis">
+      <div class="container">
+        <div class="section-header">
+          <h2 id="titulo-papeis">Papéis da orquestração e integrações</h2>
+          <p>
+            A skill <code>orquestrador</code> separa responsabilidades entre papéis bem definidos e integra o <code>orq</code> às ferramentas que a equipe já utiliza no dia a dia.
+          </p>
+        </div>
+
+        <div class="cards-grid cards-grid-4">
+          <article class="card card-accent-0">
+            <h3>Coordenador</h3>
+            <p>Cria e acompanha a onda, executa o pré-voo, despacha workers, gerencia transições e só encaminha ao humano decisões que realmente exigem julgamento.</p>
+          </article>
+
+          <article class="card card-accent-1">
+            <h3>Planejador</h3>
+            <p>Produz <code>spec.md</code>, <code>plano.md</code> e <code>decisoes.md</code> na pasta da US, registra a MR de spec e valida que apenas decisões foram alteradas após aprovação.</p>
+          </article>
+
+          <article class="card card-accent-2">
+            <h3>Executor</h3>
+            <p>Trabalha em worktree e branch próprios, registra recursos em <code>recursos.json</code>, roda validações, abre o PR/MR e grava o relatório da rodada.</p>
+          </article>
+
+          <article class="card card-accent-3">
+            <h3>Revisor independente</h3>
+            <p>Selecionado de família de modelo distinta dos executores do delta; produz parecer adversarial verificável no SHA exato da PR.</p>
+          </article>
+        </div>
+
+        <h3 class="subsection-title">Integrações suportadas</h3>
+
+        <div class="cards-grid">
+          <article class="card">
+            <h3>Herdr TUI e Herdr Desktop</h3>
+            <p>Suporte ao <code>herdr</code> CLI/TUI (&gt;= 0.9.3, plugin nativo e sidebar) e ao Herdr Desktop (<code>herdr-app</code> + <code>herdr-core</code>/<code>hc</code> &gt;= 0.1.23) com despacho headless e receptor dedicado em socket Unix.</p>
+          </article>
+
+          <article class="card">
+            <h3>GitHub e GitLab</h3>
+            <p>Consulta de PRs/MRs, estado de pipeline, aprovações, leitura de árvore e diff de specs via <code>gh</code> e <code>glab</code> por caminho absoluto, sempre com isolamento de credenciais na máquina do operador.</p>
+          </article>
+
+          <article class="card">
+            <h3>Taiga e ai-memory</h3>
+            <p>Enriquecimento de User Stories via <code>taiga</code> CLI e preservação de decisões, lições e continuidade entre sessões dos agentes via <code>ai-memory</code>.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="guia-rapido" class="section" aria-labelledby="titulo-guia">
+      <div class="container">
+        <div class="section-header">
+          <h2 id="titulo-guia">Guia rápido (Getting Started)</h2>
+          <p>
+            Escolha o canal de instalação adequado ao seu ambiente. Hoje o <code>orq</code> pode ser instalado diretamente via <code>go install</code> ou como plugin do Herdr TUI; o script de binários estáticos (<code>scripts/install.sh</code>) também está disponível para versões publicadas em GitHub Releases.
+          </p>
+        </div>
+
+        <div class="split-list split-list-spaced">
+          <div class="split-item">
+            <div class="split-item-key">Pré-requisitos</div>
+            <div class="split-item-val">
+              <strong>Servidor:</strong> PostgreSQL 17, provedor OIDC (ex.: Keycloak) e proxy reverso HTTPS fora do loopback.<br>
+              <strong>Máquina do operador:</strong> <code>git</code>, runtime <code>herdr &gt;= 0.9.3</code> (TUI) ou <code>hc &gt;= 0.1.23</code> (Desktop), e Go <code>&gt;= 1.27</code> (sem cgo) para <code>go install</code> ou plugin Herdr.<br>
+              <strong>Opcionais:</strong> <code>gh</code>, <code>glab</code>, <code>taiga</code> e <code>docker</code> (para enriquecimento e limpeza por rótulo).
+            </div>
+          </div>
+        </div>
+
+        <div class="tabs-bar" role="tablist" aria-label="Métodos de instalação">
+          <button id="tab-go" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-go">Via Go install</button>
+          <button id="tab-plugin" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-plugin">Plugin do Herdr TUI</button>
+          <button id="tab-servidor" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-servidor">Servidor Central</button>
+          <button id="tab-release" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-release">Binário estático (Releases)</button>
+        </div>
+
+        <div id="panel-go" class="tab-panel" role="tabpanel" aria-labelledby="tab-go">
+          <p>Canal disponível imediatamente a partir do módulo Go oficial (<code>go &gt;= 1.27</code>, sem cgo):</p>
+          <div class="code-block">
+            <div class="code-head">
+              <span>bash — go install</span>
+              <button class="copy-btn" type="button" data-copy-target="cmd-install-go">Copiar</button>
+            </div>
+            <pre><code id="cmd-install-go">go install github.com/BasisTI/orq/cmd/orq@latest
+orq version</code></pre>
+          </div>
+        </div>
+
+        <div id="panel-plugin" class="tab-panel" role="tabpanel" aria-labelledby="tab-plugin">
+          <p>Para uso com o Herdr TUI (requer <code>herdr &gt;= 0.9.3</code> e <code>go &gt;= 1.27</code>): clona o repositório, compila o binário, configura sidebar e teclas com backup automático e verifica o ambiente:</p>
+          <div class="code-block">
+            <div class="code-head">
+              <span>bash — plugin Herdr</span>
+              <button class="copy-btn" type="button" data-copy-target="cmd-install-plugin">Copiar</button>
+            </div>
+            <pre><code id="cmd-install-plugin">herdr plugin install BasisTI/orq
+orq plugin configurar
+orq doctor</code></pre>
+          </div>
+        </div>
+
+        <div id="panel-servidor" class="tab-panel" role="tabpanel" aria-labelledby="tab-servidor">
+          <p>O <code>orq servidor</code> sobe num único processo sobre o PostgreSQL e pode ser executado via container (<code>ghcr.io/basisti/orq</code>) ou <code>systemd --user</code>:</p>
+          <div class="code-block">
+            <div class="code-head">
+              <span>bash — variáveis mínimas do servidor</span>
+              <button class="copy-btn" type="button" data-copy-target="cmd-install-servidor">Copiar</button>
+            </div>
+            <pre><code id="cmd-install-servidor"># Exemplo local de desenvolvimento com PostgreSQL 17
+docker run -d --name orq-postgres --restart unless-stopped \
+  -e POSTGRES_USER=orq -e POSTGRES_PASSWORD=orq -e POSTGRES_DB=orq \
+  -p 127.0.0.1:5432:5432 -v orq-postgres:/var/lib/postgresql/data postgres:17-alpine
+
+# Configure no ambiente do servidor:
+# ORQ_DATABASE_URL, ORQ_OIDC_EMISSOR, ORQ_OIDC_CLIENT_ID,
+# ORQ_OIDC_CLIENT_SEGREDO e ORQ_URL_PUBLICA
+orq servidor --escuta 127.0.0.1:8377</code></pre>
+          </div>
+        </div>
+
+        <div id="panel-release" class="tab-panel" role="tabpanel" aria-labelledby="tab-release">
+          <p>Para máquinas Linux (<code>amd64</code>/<code>arm64</code>) sem Go instalado, <code>scripts/install.sh</code> baixa o binário estático, valida <code>SHA256SUMS</code>, instala em <code>~/.local/bin/orq</code> e inicializa <code>~/.config/orq/orq.env</code> (<code>0600</code>). <strong>Pré-requisito:</strong> requer uma release publicada em <code>BasisTI/orq</code> com os artefatos de plataforma e <code>SHA256SUMS</code>; sem release publicada, utilize <code>go install</code> ou o plugin do Herdr.</p>
+          <div class="code-block">
+            <div class="code-head">
+              <span>bash — scripts/install.sh (quando houver release publicada)</span>
+              <button class="copy-btn" type="button" data-copy-target="cmd-install-release">Copiar</button>
+            </div>
+            <pre><code id="cmd-install-release">curl -fsSL https://raw.githubusercontent.com/BasisTI/orq/main/scripts/install.sh | sh
+orq version</code></pre>
+          </div>
+        </div>
+
+        <h3 class="subsection-title">Primeiros passos na máquina do operador</h3>
+
+        <ol class="steps-list">
+          <li class="step-card">
+            <span class="step-num">1</span>
+            <h3>Aponte o servidor e faça login</h3>
+            <p>Defina <code>ORQ_SERVIDOR_URL</code> em <code>~/.config/orq/orq.env</code> (permissão <code>0600</code>) e autentique pelo device flow OIDC (ou use <code>ORQ_TOKEN_MAQUINA</code> em ambiente headless).</p>
+            <div class="code-block">
+              <div class="code-head">
+                <span>bash</span>
+                <button class="copy-btn" type="button" data-copy-target="cmd-step-1">Copiar</button>
+              </div>
+              <pre><code id="cmd-step-1">orq login
+orq doctor</code></pre>
+            </div>
+          </li>
+
+          <li class="step-card">
+            <span class="step-num">2</span>
+            <h3>Registre o coordenador e abra uma onda</h3>
+            <p>Vincule o coordenador corrente ao modelo em uso e crie a onda com as User Stories, dependências e limite de autonomia.</p>
+            <div class="code-block">
+              <div class="code-head">
+                <span>bash</span>
+                <button class="copy-btn" type="button" data-copy-target="cmd-step-2">Copiar</button>
+              </div>
+              <pre><code id="cmd-step-2">orq coord registrar coord-principal --modelo meu-modelo --projeto meu-projeto
+orq onda criar "Entrega sprint" --nome sprint-a --us 101,102 --ate mr-pronta</code></pre>
+            </div>
+          </li>
+
+          <li class="step-card">
+            <span class="step-num">3</span>
+            <h3>Classifique no pré-voo e despache</h3>
+            <p>Consulte o histórico da US, registre complexidade e fluxo, confira o plano somente leitura e execute o despacho recuperável.</p>
+            <div class="code-block">
+              <div class="code-head">
+                <span>bash</span>
+                <button class="copy-btn" type="button" data-copy-target="cmd-step-3">Copiar</button>
+              </div>
+              <pre><code id="cmd-step-3">orq us contexto meu-projeto/101
+orq us classificar meu-projeto/101 --onda 1 --ciclo 1 --complexidade media --fluxo roteiro --origem coordenador --justificativa "Mudança com regras de borda"
+orq despacho plano meu-projeto/101</code></pre>
+            </div>
+          </li>
+
+          <li class="step-card">
+            <span class="step-num">4</span>
+            <h3>Acompanhe, responda pendências e limpe</h3>
+            <p>Acompanhe pela Central Web ou TUI, responda pendências humanas e remova worktrees e containers rotulados após o merge.</p>
+            <div class="code-block">
+              <div class="code-head">
+                <span>bash</span>
+                <button class="copy-btn" type="button" data-copy-target="cmd-step-4">Copiar</button>
+              </div>
+              <pre><code id="cmd-step-4">orq tui
+orq pend list --abertas
+orq limpar meu-projeto/101 --dry-run</code></pre>
+            </div>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <section id="comandos" class="section section-surface" aria-labelledby="titulo-comandos">
+      <div class="container">
+        <div class="section-header">
+          <h2 id="titulo-comandos">Mapa rápido da CLI</h2>
+          <p>
+            Principais grupos de comandos implementados em <code>internal/cli</code>. Use <code>orq &lt;comando&gt; --help</code> para detalhes completos e <code>--output json</code> para automação.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Comando</th>
+                <th scope="col">Papel no fluxo</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>orq coord registrar | list</code></td>
+                <td>Registra o coordenador (modelo, pane/receptor, workspace e projeto padrão) e lista coordenadores.</td>
+              </tr>
+              <tr>
+                <td><code>orq onda criar | ver | proxima | adicionar | encerrar</code></td>
+                <td>Gerencia ondas de User Stories, dependências, elegibilidade da próxima US e encerramento.</td>
+              </tr>
+              <tr>
+                <td><code>orq us contexto | classificar | status | espera</code></td>
+                <td>Pré-voo, classificação de complexidade/fluxo, transições de status e impedimentos técnicos.</td>
+              </tr>
+              <tr>
+                <td><code>orq despacho plano | executar | transicao</code></td>
+                <td>Planejamento somente leitura, despacho idempotente/recuperável e transição entre execução e revisão independente.</td>
+              </tr>
+              <tr>
+                <td><code>orq mr add | rm | precondicao</code></td>
+                <td>Vincula PRs/MRs (GitHub e GitLab) às US e sinaliza pré-condições de Draft.</td>
+              </tr>
+              <tr>
+                <td><code>orq spec registrar | conferir | link</code></td>
+                <td>Registra pasta e MR da spec, confere mudanças após aprovação e gera links públicos somente leitura.</td>
+              </tr>
+              <tr>
+                <td><code>orq pend list | ver | responder | resolver</code></td>
+                <td>Gerencia pendências humanas (dúvidas, autorizações, decisões e validações) sincronizadas com a Central Web.</td>
+              </tr>
+              <tr>
+                <td><code>orq snapshot | diario | tui | central abrir</code></td>
+                <td>Snapshot JSON versionado, histórico de eventos auditável, painel no terminal e workspace da Central.</td>
+              </tr>
+              <tr>
+                <td><code>orq servidor | daemon | login | doctor | upgrade</code></td>
+                <td>Operação do servidor central, daemon local, autenticação OIDC, diagnóstico de saúde e atualização segura.</td>
+              </tr>
+              <tr>
+                <td><code>orq recursos | limpar</code></td>
+                <td>Rastreamento de worktrees, panes e rótulos Docker por US e limpeza conferida pós-merge.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="licenca" class="section" aria-labelledby="titulo-licenca">
+      <div class="container">
+        <div class="section-header">
+          <h2 id="titulo-licenca">Licença aberta e contribuição</h2>
+          <p>
+            O <strong>orq</strong> é software livre distribuído sob a licença <strong>Apache License 2.0</strong>. Pull Requests e melhorias de documentação são bem-vindos no repositório oficial.
+          </p>
+        </div>
+
+        <div class="cards-grid cards-grid-2">
+          <article class="card card-accent-0">
+            <h3>Apache License 2.0</h3>
+            <p>
+              Você pode usar, modificar e distribuir o <code>orq</code> em projetos internos ou abertos respeitando os termos da Apache 2.0. Confira o texto integral em <a href="https://github.com/BasisTI/orq/blob/main/LICENSE" rel="noopener noreferrer">LICENSE</a>.
+            </p>
+          </article>
+
+          <article class="card card-accent-2">
+            <h3>Como contribuir</h3>
+            <p>
+              Explore o código-fonte, a documentação técnica em <code>docs/</code> e os workflows de CI em <a href="https://github.com/BasisTI/orq" rel="noopener noreferrer">github.com/BasisTI/orq</a>. Antes de abrir um Pull Request, valide com <code>gofmt -l .</code>, <code>go vet ./...</code> e <code>go test -race ./...</code>.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div>
+        <strong>orq</strong> — Central de US do orquestrador multiagente
+        <p class="footer-note">Licenciado sob Apache 2.0 · Mantido pela equipe BasisTI.</p>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/BasisTI/orq" rel="noopener noreferrer">Repositório</a>
+        <a href="https://github.com/BasisTI/orq/blob/main/README.md" rel="noopener noreferrer">README</a>
+        <a href="https://github.com/BasisTI/orq/tree/main/docs" rel="noopener noreferrer">Documentação</a>
+        <a href="https://github.com/BasisTI/orq/blob/main/LICENSE" rel="noopener noreferrer">Apache 2.0</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
