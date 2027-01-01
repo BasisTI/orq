@@ -73,6 +73,11 @@ type Daemon struct {
 	// EventosDesktopCanal, se não nulo, é chamado dinamicamente com uma goroutine por canal_runtime
 	// distinto das ondas/coordenadores herdr-core ativos nesta máquina (S9).
 	EventosDesktopCanal func(ctx context.Context, canal string, aoEvento func()) error
+	// Telemetria, se definida, acumula e reporta reinícios, erros por subsistema e latências
+	// locais em modo best-effort; quando nil, Rodar cria uma instância padrão.
+	Telemetria *TelemetriaDaemon
+	// Versao é a versão do binário orq reportada em daemon_instancia.
+	Versao string
 
 	semEnvios atomic.Bool
 
@@ -86,6 +91,12 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 	// Cancelar ao sair do laço por erro derruba também as goroutines auxiliares, que esperam o ctx.
 	ctx, cancelar := context.WithCancel(ctx)
 	defer cancelar()
+	if d.Telemetria == nil {
+		d.Telemetria = NovaTelemetriaDaemon(d.Versao)
+	}
+	if d.E != nil && d.E.Telemetria == nil {
+		d.E.Telemetria = d.Telemetria
+	}
 	tick := valorDur(d.Tick, 5*time.Second)
 	// Marca de um daemon que morreu sem sair.
 	d.apagarSuspensao()
@@ -178,8 +189,16 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 		go func() {
 			defer wg.Done()
 			if err := d.heartbeat(ctx, 0); err != nil {
+				d.Telemetria.RegistrarErro("heartbeat")
 				erros <- err
 			}
+		}()
+	}
+	if d.E != nil && d.E.St != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.reportarTelemetria(ctx)
 		}()
 	}
 	if d.Socket != "" {
@@ -304,6 +323,7 @@ func (d *Daemon) ciclo(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	if len(r.Erros) > 0 {
+		d.Telemetria.RegistrarErro("herdr")
 		d.logf("herdr", "herdr: %s: %s", r.Erros[0].Erro.Codigo, r.Erros[0].Erro.Mensagem)
 		return nil, nil
 	}
@@ -422,6 +442,7 @@ func (d *Daemon) repetir(ctx context.Context, intervalo time.Duration, chamada <
 		// Sem credencial aceita, o ciclo não roda: nada a enviar, e nenhuma consulta à toa.
 		if !d.suspenso() {
 			if err := c.Ciclo(ctx); err != nil && ctx.Err() == nil {
+				d.Telemetria.RegistrarErro(subsistemaDeChave(chave))
 				if !d.suspender(err) {
 					d.logf(chave, "%s: %v", nome, err)
 				}
@@ -512,6 +533,7 @@ func (d *Daemon) acompanhamento(ctx context.Context, tick time.Duration) {
 		if !d.suspenso() {
 			if d.Acompanhamento != nil {
 				if err := d.Acompanhamento.Ciclo(ctx); err != nil && ctx.Err() == nil {
+					d.Telemetria.RegistrarErro("acompanhamento")
 					d.logf("acompanhamento", "acompanhamento: %v", err)
 				} else if err == nil {
 					d.logf("acompanhamento", "")
@@ -519,6 +541,7 @@ func (d *Daemon) acompanhamento(ctx context.Context, tick time.Duration) {
 			}
 			if d.Wakeup != nil {
 				if err := d.Wakeup.Ciclo(ctx); err != nil && ctx.Err() == nil {
+					d.Telemetria.RegistrarErro("wakeup")
 					d.logf("wakeup", "wakeup: %v", err)
 				} else if err == nil {
 					d.logf("wakeup", "")

@@ -30,7 +30,8 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // A v28 inclui modelo e esforço em PedidoRenovacao para persistir a identidade da US em orq reserva renovar --status (#160).
 // A v29 inclui registro, consulta e observabilidade dos workers gerenciados por `orq worker *` (#192).
 // A v30 inclui pausa explícita de onda e detecção/aviso autoritativo de onda parada (#194).
-const Versao = 30
+// A v31 inclui observabilidade operacional (telemetria de envios de worker, telemetria do daemon e estatísticas consolidadas) (#195).
+const Versao = 31
 
 // Rotas e cabeçalho da API.
 const (
@@ -251,6 +252,11 @@ type Central interface {
 	ConfirmarAvisoInatividade(ctx context.Context, ondaID int64, chave string) error
 	RegistrarFalhaAvisoInatividade(ctx context.Context, ondaID int64, chave, motivo string) error
 
+	// Observabilidade operacional e estatísticas consolidadas (US #195).
+	RegistrarEnvioWorker(ctx context.Context, e central.EnvioWorkerEvento) error
+	ReportarTelemetriaDaemon(ctx context.Context, r central.ReporteTelemetriaDaemon) error
+	ConsultarEstatisticasConsolidadas(ctx context.Context, f central.FiltroEstatisticas) (central.RelatorioEstatisticas, error)
+
 	// Estado geral.
 	Snapshot(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
 	SnapshotProprio(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
@@ -313,6 +319,7 @@ var metodos = map[string]bool{
 	"RegistrarWorker": true, "AtualizarWorker": true, "ConsultarWorkerAtivo": false, "ListarWorkersAtivos": false,
 	"PausarOnda": true, "RetomarOnda": true, "AvaliarInatividade": true, "AvisosInatividadePendentes": false,
 	"ConfirmarAvisoInatividade": true, "RegistrarFalhaAvisoInatividade": true,
+	"RegistrarEnvioWorker": true, "ReportarTelemetriaDaemon": true, "ConsultarEstatisticasConsolidadas": false,
 	"Snapshot": false, "SnapshotProprio": false, "ConferirOperacao": false, "Diario": false, "RegistrarExternos": true, "RegistrarExternosOnda": true, "ConferirEscrita": false,
 }
 

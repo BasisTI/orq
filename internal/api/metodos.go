@@ -744,3 +744,15 @@ func (c *Cliente) ConfirmarAvisoInatividade(ctx context.Context, ondaID int64, c
 func (c *Cliente) RegistrarFalhaAvisoInatividade(ctx context.Context, ondaID int64, chave, motivo string) error {
 	return c.nenhum(ctx, "RegistrarFalhaAvisoInatividade", ondaID, chave, motivo)
 }
+
+func (c *Cliente) RegistrarEnvioWorker(ctx context.Context, e central.EnvioWorkerEvento) error {
+	return c.nenhum(ctx, "RegistrarEnvioWorker", e)
+}
+
+func (c *Cliente) ReportarTelemetriaDaemon(ctx context.Context, r central.ReporteTelemetriaDaemon) error {
+	return c.nenhum(ctx, "ReportarTelemetriaDaemon", r)
+}
+
+func (c *Cliente) ConsultarEstatisticasConsolidadas(ctx context.Context, f central.FiltroEstatisticas) (central.RelatorioEstatisticas, error) {
+	return um[central.RelatorioEstatisticas](ctx, c, "ConsultarEstatisticasConsolidadas", f)
+}

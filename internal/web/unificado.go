@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/BasisTI/orq/internal/api"
@@ -94,6 +95,37 @@ func (s *Servidor) rotasAPI(mux *http.ServeMux) {
 			return
 		}
 		responderJSON(w, http.StatusOK, snap)
+	})
+	mux.HandleFunc("GET /api/v1/estatisticas", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		f := central.FiltroEstatisticas{
+			Projeto: strings.TrimSpace(q.Get("projeto")),
+			De:      strings.TrimSpace(q.Get("de")),
+			Ate:     strings.TrimSpace(q.Get("ate")),
+		}
+		if rawOnda := strings.TrimSpace(q.Get("onda")); rawOnda != "" {
+			id, err := strconv.ParseInt(rawOnda, 10, 64)
+			if err != nil || id <= 0 {
+				erroAPI(w, http.StatusBadRequest, &output.Error{Code: "uso", Cause: "onda inválida"})
+				return
+			}
+			f.OndaID = id
+		}
+		rel, err := s.fonte().ConsultarEstatisticasConsolidadas(r.Context(), f)
+		if err != nil {
+			e := output.AsError(err)
+			if e.Exit == output.ExitUsage {
+				erroAPI(w, http.StatusBadRequest, e)
+				return
+			}
+			if e.Exit == output.ExitNotFound {
+				erroAPI(w, http.StatusNotFound, e)
+				return
+			}
+			s.falhaAPI(w, err)
+			return
+		}
+		responderJSON(w, http.StatusOK, rel)
 	})
 	mux.HandleFunc("GET "+prefixoAPI+"{resto...}", func(w http.ResponseWriter, _ *http.Request) {
 		erroAPI(w, http.StatusNotFound, &output.Error{Code: "nao_encontrado", Cause: "a API não tem essa rota"})

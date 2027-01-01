@@ -54,6 +54,7 @@ var (
 	orqTestBinV27         = os.Getenv("ORQ_TEST_BIN_V27")
 	orqTestBinV28         = os.Getenv("ORQ_TEST_BIN_V28")
 	orqTestBinV29         = os.Getenv("ORQ_TEST_BIN_V29")
+	orqTestBinV30         = os.Getenv("ORQ_TEST_BIN_V30")
 	orqTestExigirBinarios = os.Getenv("ORQ_TEST_EXIGIR_BINARIOS")
 )
 
@@ -687,6 +688,7 @@ func TestMatrizBinariosReaisPublicados(t *testing.T) {
 		{"ORQ_TEST_BIN_V27", orqTestBinV27, 27, true},
 		{"ORQ_TEST_BIN_V28", orqTestBinV28, 28, true},
 		{"ORQ_TEST_BIN_V29", orqTestBinV29, 29, true},
+		{"ORQ_TEST_BIN_V30", orqTestBinV30, 30, true},
 	}
 	var ativos []struct {
 		caminho string
@@ -1259,18 +1261,19 @@ func TestCLIV18AvisoAPISemCorromperJSONStdout(t *testing.T) {
 	binV27 := strings.TrimSpace(orqTestBinV27)
 	binV28 := strings.TrimSpace(orqTestBinV28)
 	binV29 := strings.TrimSpace(orqTestBinV29)
-	if binV17 == "" || binV18 == "" || binV19 == "" || binV20 == "" || binV21 == "" || binV22 == "" || binV23 == "" || binV24 == "" || binV25 == "" || binV26 == "" || binV27 == "" || binV28 == "" || binV29 == "" {
+	binV30 := strings.TrimSpace(orqTestBinV30)
+	if binV17 == "" || binV18 == "" || binV19 == "" || binV20 == "" || binV21 == "" || binV22 == "" || binV23 == "" || binV24 == "" || binV25 == "" || binV26 == "" || binV27 == "" || binV28 == "" || binV29 == "" || binV30 == "" {
 		if exigir {
-			t.Fatalf("ORQ_TEST_BIN_V17 até ORQ_TEST_BIN_V29 são obrigatórios com ORQ_TEST_EXIGIR_BINARIOS=1")
+			t.Fatalf("ORQ_TEST_BIN_V17 até ORQ_TEST_BIN_V30 são obrigatórios com ORQ_TEST_EXIGIR_BINARIOS=1")
 		}
-		t.Skip("defina ORQ_TEST_BIN_V17 até ORQ_TEST_BIN_V29 para executar o teste real da CLI v18")
+		t.Skip("defina ORQ_TEST_BIN_V17 até ORQ_TEST_BIN_V30 para executar o teste real da CLI v18")
 	}
 
 	ctx := context.Background()
 	for _, caso := range []struct {
 		nome     string
 		binCLI   string
-		binSrv   string // vazio = servidor in-process atual (v30)
+		binSrv   string // vazio = servidor in-process atual (v31)
 		espAviso string
 	}{
 		{binCLI: binV17, nome: "cli_v17_contra_srv_v18", binSrv: binV18, espAviso: "fala a v18"},
@@ -1339,18 +1342,31 @@ func TestCLIV18AvisoAPISemCorromperJSONStdout(t *testing.T) {
 		{binCLI: binV26, nome: "cli_v26_contra_srv_v29", binSrv: binV29, espAviso: "fala a v29"},
 		{binCLI: binV27, nome: "cli_v27_contra_srv_v29", binSrv: binV29, espAviso: "fala a v29"},
 		{binCLI: binV28, nome: "cli_v28_contra_srv_v29", binSrv: binV29, espAviso: "fala a v29"},
-		{binCLI: binV18, nome: "cli_v18_contra_srv_v30", espAviso: "fala a v30"},
-		{binCLI: binV19, nome: "cli_v19_contra_srv_v30", espAviso: "fala a v30"},
-		{binCLI: binV20, nome: "cli_v20_contra_srv_v30", espAviso: "fala a v30"},
-		{binCLI: binV21, nome: "cli_v21_contra_srv_v30", espAviso: "fala a v30"},
-		{binCLI: binV22, nome: "cli_v22_contra_srv_v30", espAviso: "fala a v30"},
-		{binCLI: binV23, nome: "cli_v23_contra_srv_v30", espAviso: "fala a v30"},
-		{binCLI: binV24, nome: "cli_v24_contra_srv_v30", espAviso: "fala a v30"},
-		{binCLI: binV25, nome: "cli_v25_contra_srv_v30", espAviso: "fala a v30"},
-		{binCLI: binV26, nome: "cli_v26_contra_srv_v30", espAviso: "fala a v30"},
-		{binCLI: binV27, nome: "cli_v27_contra_srv_v30", espAviso: "fala a v30"},
-		{binCLI: binV28, nome: "cli_v28_contra_srv_v30", espAviso: "fala a v30"},
-		{binCLI: binV29, nome: "cli_v29_contra_srv_v30", espAviso: "fala a v30"},
+		{binCLI: binV18, nome: "cli_v18_contra_srv_v30", binSrv: binV30, espAviso: "fala a v30"},
+		{binCLI: binV19, nome: "cli_v19_contra_srv_v30", binSrv: binV30, espAviso: "fala a v30"},
+		{binCLI: binV20, nome: "cli_v20_contra_srv_v30", binSrv: binV30, espAviso: "fala a v30"},
+		{binCLI: binV21, nome: "cli_v21_contra_srv_v30", binSrv: binV30, espAviso: "fala a v30"},
+		{binCLI: binV22, nome: "cli_v22_contra_srv_v30", binSrv: binV30, espAviso: "fala a v30"},
+		{binCLI: binV23, nome: "cli_v23_contra_srv_v30", binSrv: binV30, espAviso: "fala a v30"},
+		{binCLI: binV24, nome: "cli_v24_contra_srv_v30", binSrv: binV30, espAviso: "fala a v30"},
+		{binCLI: binV25, nome: "cli_v25_contra_srv_v30", binSrv: binV30, espAviso: "fala a v30"},
+		{binCLI: binV26, nome: "cli_v26_contra_srv_v30", binSrv: binV30, espAviso: "fala a v30"},
+		{binCLI: binV27, nome: "cli_v27_contra_srv_v30", binSrv: binV30, espAviso: "fala a v30"},
+		{binCLI: binV28, nome: "cli_v28_contra_srv_v30", binSrv: binV30, espAviso: "fala a v30"},
+		{binCLI: binV29, nome: "cli_v29_contra_srv_v30", binSrv: binV30, espAviso: "fala a v30"},
+		{binCLI: binV18, nome: "cli_v18_contra_srv_v31", espAviso: "fala a v31"},
+		{binCLI: binV19, nome: "cli_v19_contra_srv_v31", espAviso: "fala a v31"},
+		{binCLI: binV20, nome: "cli_v20_contra_srv_v31", espAviso: "fala a v31"},
+		{binCLI: binV21, nome: "cli_v21_contra_srv_v31", espAviso: "fala a v31"},
+		{binCLI: binV22, nome: "cli_v22_contra_srv_v31", espAviso: "fala a v31"},
+		{binCLI: binV23, nome: "cli_v23_contra_srv_v31", espAviso: "fala a v31"},
+		{binCLI: binV24, nome: "cli_v24_contra_srv_v31", espAviso: "fala a v31"},
+		{binCLI: binV25, nome: "cli_v25_contra_srv_v31", espAviso: "fala a v31"},
+		{binCLI: binV26, nome: "cli_v26_contra_srv_v31", espAviso: "fala a v31"},
+		{binCLI: binV27, nome: "cli_v27_contra_srv_v31", espAviso: "fala a v31"},
+		{binCLI: binV28, nome: "cli_v28_contra_srv_v31", espAviso: "fala a v31"},
+		{binCLI: binV29, nome: "cli_v29_contra_srv_v31", espAviso: "fala a v31"},
+		{binCLI: binV30, nome: "cli_v30_contra_srv_v31", espAviso: "fala a v31"},
 	} {
 		t.Run(caso.nome, func(t *testing.T) {
 			banco := pgteste.Novo(t)

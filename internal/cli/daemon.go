@@ -260,7 +260,7 @@ endereço da web do orq servidor que entra nos avisos e no registrada.json.`,
 			if err != nil {
 				return err
 			}
-			d := &enriquecer.Daemon{E: e, Socket: enriquecer.CaminhoSocket(a.Env), Tick: tick, IntervaloRemoto: remoto, Log: a.Err, Canal: a.st, Pulso: a.st, DirEstado: dir}
+			d := &enriquecer.Daemon{E: e, Socket: enriquecer.CaminhoSocket(a.Env), Tick: tick, IntervaloRemoto: remoto, Log: a.Err, Canal: a.st, Pulso: a.st, DirEstado: dir, Versao: versaoAtual().Versao}
 			// S9: assinatura dinâmica de eventos herdr-core por canal_runtime distinto de todas as ondas/coordenadores ativos.
 			if _, errHC := e.F.Caminho("hc"); errHC == nil {
 				d.EventosDesktopCanal = func(ectx context.Context, canal string, aoEvento func()) error {

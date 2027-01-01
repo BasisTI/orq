@@ -158,6 +158,9 @@ type Servidor struct {
 	TTL       map[string]time.Duration
 	Suspensao time.Duration
 	Log       func(format string, args ...any)
+	// ObservarIntegracao, se definido, registra a duração e o desfecho das chamadas HTTP
+	// feitas pelo enriquecedor do servidor (gitlab, github, taiga).
+	ObservarIntegracao func(integracao string, ok bool, duracao time.Duration)
 
 	mu        sync.Mutex
 	suspensas map[string]central.Erro
@@ -429,8 +432,15 @@ func (s *Servidor) atualizarTaiga(ctx context.Context, snap central.Snapshot) (R
 }
 
 func (s *Servidor) fazerHTTP(ctx context.Context, origem, metodo, destino string, corpo io.Reader, headers map[string]string) ([]byte, int, error) {
+	inicio := time.Now()
+	observar := func(ok bool) {
+		if s.ObservarIntegracao != nil {
+			s.ObservarIntegracao(origem, ok, time.Since(inicio))
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, metodo, destino, corpo)
 	if err != nil {
+		observar(false)
 		return nil, 0, &Falha{Codigo: ErrFalhaComando, Mensagem: origem + ": pedido inválido"}
 	}
 	req.Header.Set("Accept", "application/json")
@@ -440,6 +450,7 @@ func (s *Servidor) fazerHTTP(ctx context.Context, origem, metodo, destino string
 	}
 	resp, err := s.httpClient().Do(req)
 	if err != nil {
+		observar(false)
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, 0, &Falha{Codigo: ErrTempoEsgotado, Mensagem: origem + ": tempo esgotado"}
 		}
@@ -448,8 +459,10 @@ func (s *Servidor) fazerHTTP(ctx context.Context, origem, metodo, destino string
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limiteCorpoHTTP))
 	if err != nil {
+		observar(false)
 		return nil, resp.StatusCode, &Falha{Codigo: ErrFalhaComando, Mensagem: origem + ": erro ao ler resposta"}
 	}
+	observar(resp.StatusCode >= 200 && resp.StatusCode < 300)
 	return body, resp.StatusCode, nil
 }
 

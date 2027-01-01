@@ -20,16 +20,16 @@ import (
 )
 
 func TestJanelaMovelECalculoEncerramento(t *testing.T) {
-	if api.Versao != 30 || central.APITrocarExecutor != 26 || central.APIVariantes != 25 || central.APIMarcos != 24 || central.APIClassificacao != 23 || central.VersaoAPIDesktop != 27 || central.VersaoAPIConfirmacaoAtomica != 27 || central.VersaoAPIWorker != 29 || central.VersaoAPIInatividade != 30 || api.VersaoMinima != 18 {
-		t.Fatalf("esperava v30 com piso v18, veio v%d (min v%d)", api.Versao, api.VersaoMinima)
+	if api.Versao != 31 || central.APITrocarExecutor != 26 || central.APIVariantes != 25 || central.APIMarcos != 24 || central.APIClassificacao != 23 || central.VersaoAPIDesktop != 27 || central.VersaoAPIConfirmacaoAtomica != 27 || central.VersaoAPIWorker != 29 || central.VersaoAPIInatividade != 30 || central.VersaoAPIObservabilidade != 31 || api.VersaoMinima != 18 {
+		t.Fatalf("esperava v31 com piso v18, veio v%d (min v%d)", api.Versao, api.VersaoMinima)
 	}
-	if !slices.Equal(api.VersoesSuportadas(), []int{18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30}) {
+	if !slices.Equal(api.VersoesSuportadas(), []int{18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}) {
 		t.Fatalf("VersoesSuportadas = %v", api.VersoesSuportadas())
 	}
-	if !slices.Equal(api.VersoesPublicadas(), []int{18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30}) {
+	if !slices.Equal(api.VersoesPublicadas(), []int{18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}) {
 		t.Fatalf("VersoesPublicadas = %v", api.VersoesPublicadas())
 	}
-	casos := map[int]int{10: 0, 11: 0, 12: 0, 13: 0, 14: 0, 15: 0, 16: 0, 17: 0, 18: 31, 19: 32, 20: 33, 21: 34, 22: 35, 23: 36, 24: 37, 25: 38, 26: 39, 27: 40, 28: 41, 29: 42, 30: 0, 31: 0}
+	casos := map[int]int{10: 0, 11: 0, 12: 0, 13: 0, 14: 0, 15: 0, 16: 0, 17: 0, 18: 32, 19: 33, 20: 34, 21: 35, 22: 36, 23: 37, 24: 38, 25: 39, 26: 40, 27: 41, 28: 42, 29: 43, 30: 44, 31: 0, 32: 0}
 	for cli, quer := range casos {
 		if got := api.EncerraEm(cli); got != quer {
 			t.Errorf("EncerraEm(%d) = %d, queria %d", cli, got, quer)
@@ -41,6 +41,14 @@ func TestJanelaMovelECalculoEncerramento(t *testing.T) {
 		}
 		if err := api.ConferirMetodoNaVersao(30, m); err != nil {
 			t.Errorf("cliente v30 em %s deveria passar, got %v", m, err)
+		}
+	}
+	for _, m := range []string{"RegistrarEnvioWorker", "ReportarTelemetriaDaemon", "ConsultarEstatisticasConsolidadas"} {
+		if err := api.ConferirMetodoNaVersao(30, m); err == nil || err.Code != "operacao_incompativel_versao" {
+			t.Errorf("cliente v30 em %s deveria falhar com operacao_incompativel_versao, got %v", m, err)
+		}
+		if err := api.ConferirMetodoNaVersao(31, m); err != nil {
+			t.Errorf("cliente v31 em %s deveria passar, got %v", m, err)
 		}
 	}
 	// Simulação de viradas futuras: v15 (retira v10) e v16 (retira v13).
