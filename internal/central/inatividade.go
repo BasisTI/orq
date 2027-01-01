@@ -316,7 +316,32 @@ func (s *Store) AvisosInatividadePendentes(ctx context.Context) ([]AvisoInativid
 		if err := rows.Err(); err != nil {
 			return err
 		}
+		if len(linhas) == 0 {
+			return nil
+		}
+		// Filtra cada pendente pela elegibilidade atual da onda usando a mesma derivação de
+		// estado (derivarInatividadeOnda), ocultando avisos enquanto a onda estiver suprimida
+		// (maquina_offline, espera_humana, onda_pronta, onda_pausada) ou ativa, sem apagar nem
+		// resolver o registro de onda_inatividade (preserva patamar e recibo do ciclo).
+		ondaIDs := make([]int64, len(linhas))
+		for i, l := range linhas {
+			ondaIDs[i] = l.av.OndaID
+		}
+		ph, idArgs := placeholdersInInt64(ondaIDs)
+		ondas, err := s.carregarOndas(ctxP, tx, `WHERE id IN (`+ph+`)`, idArgs...)
+		if err != nil {
+			return err
+		}
+		elegivel := make(map[int64]bool, len(ondas))
+		for _, o := range ondas {
+			if o.Inatividade != nil && o.Inatividade.Estado == InatividadeParada {
+				elegivel[o.ID] = true
+			}
+		}
 		for _, l := range linhas {
+			if !elegivel[l.av.OndaID] {
+				continue
+			}
 			pane, err := paneDeAviso(ctxP, tx, l.av.OndaID)
 			if err != nil {
 				return err

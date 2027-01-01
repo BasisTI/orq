@@ -128,3 +128,131 @@ func TestServicoInatividadeEntregaEResiliencia(t *testing.T) {
 		t.Fatalf("esperava aviso_coord_estado=falhou, got %+v", v2.Inatividade)
 	}
 }
+
+func TestRegressaoR2EntregaDuranteSupressao(t *testing.T) {
+	ctx := context.Background()
+	st, err := central.Open(ctx, pgteste.Novo(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	agora := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	st.Now = func() time.Time { return agora }
+
+	ana, err := st.GarantirUsuario(ctx, "ana", "Ana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxAna := central.ComMaquina(central.ComUsuario(ctx, ana), central.MaquinaLocal{Chave: "maq-r2", Hostname: "host-r2"})
+	if _, err := st.PulsarMaquina(ctxAna); err != nil {
+		t.Fatal(err)
+	}
+	coord, err := st.RegistrarCoord(ctxAna, central.Registro{Nome: "c1", Pane: "p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	onda, err := st.CriarOnda(ctxAna, coord, central.NovaOnda{
+		Titulo: "Onda p1 pendente offline",
+		US:     []refs.US{{Projeto: "orq", Ref: 401}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Aos 65 min, coordenador está ocupado (ErrOcupado) e p1 fica pendente.
+	agora = agora.Add(65 * time.Minute)
+	if _, err := st.PulsarMaquina(ctxAna); err != nil {
+		t.Fatal(err)
+	}
+	av := &avisadorInatFalso{err: pendencias.ErrOcupado}
+	srv := &pendencias.ServicoInatividade{
+		St:          st,
+		Av:          av,
+		DirEstado:   t.TempDir(),
+		BackoffBase: time.Second,
+		BackoffMax:  10 * time.Second,
+		Now:         func() time.Time { return agora },
+	}
+	if err := srv.Ciclo(ctxAna); err != nil {
+		t.Fatal(err)
+	}
+	if len(av.envios) != 1 {
+		t.Fatalf("esperava 1 tentativa em ErrOcupado, got %d", len(av.envios))
+	}
+
+	// 2. Heartbeat vence por 2 min (máquina offline -> suprimida/maquina_offline) e coordenador já está livre.
+	agora = agora.Add(2 * time.Minute)
+	av.err = nil
+	pendsOff, err := st.AvisosInatividadePendentes(ctxAna)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pendsOff) != 0 {
+		t.Fatalf("durante supressão maquina_offline, AvisosInatividadePendentes deve retornar 0, got %+v", pendsOff)
+	}
+	if err := srv.Ciclo(ctxAna); err != nil {
+		t.Fatal(err)
+	}
+	if len(av.envios) != 1 {
+		t.Fatalf("durante supressão maquina_offline, ServicoInatividade não deve enviar prompt (envios=%d)", len(av.envios))
+	}
+	vOff, _ := st.VerOnda(ctxAna, onda.ID)
+	if vOff.Inatividade == nil || vOff.Inatividade.Estado != central.InatividadeSuprimida {
+		t.Fatalf("esperava estado suprimida durante offline, got %+v", vOff.Inatividade)
+	}
+
+	// 3. Máquina volta online (PulsarMaquina) sem nova atividade -> p1 é entregue uma única vez e confirmado.
+	agora = agora.Add(10 * time.Second)
+	if _, err := st.PulsarMaquina(ctxAna); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Ciclo(ctxAna); err != nil {
+		t.Fatal(err)
+	}
+	if len(av.envios) != 2 {
+		t.Fatalf("após retorno online, p1 pendente deveria ser entregue uma única vez (envios=%d)", len(av.envios))
+	}
+	vOn, _ := st.VerOnda(ctxAna, onda.ID)
+	if vOn.Inatividade == nil || vOn.Inatividade.Estado != central.InatividadeParada || vOn.Inatividade.AvisoCoordEstado != central.AvisoCoordEnviado {
+		t.Fatalf("após entrega, esperava parada/enviado, got %+v", vOn.Inatividade)
+	}
+	// Novo ciclo não duplica.
+	if err := srv.Ciclo(ctxAna); err != nil {
+		t.Fatal(err)
+	}
+	if len(av.envios) != 2 {
+		t.Fatalf("ciclo seguinte não deve duplicar entrega (envios=%d)", len(av.envios))
+	}
+
+	// 4. Supressão por espera_humana: onda com p1 pendente e pipeline rodando fresco (ativa)
+	// ou pendência/espera humana não entrega enquanto suprimida/ativa.
+	coord2, err := st.RegistrarCoord(ctxAna, central.Registro{Nome: "c2", Pane: "p2", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	onda2, err := st.CriarOnda(ctxAna, coord2, central.NovaOnda{
+		Titulo: "Onda p1 pendente espera humana",
+		US:     []refs.US{{Projeto: "orq", Ref: 402}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agora = agora.Add(65 * time.Minute)
+	if _, err := st.PulsarMaquina(ctxAna); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AvaliarInatividade(ctxAna, onda2.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Confirma que p1 está na fila antes da espera humana.
+	if ps, err := st.AvisosInatividadePendentes(ctxAna); err != nil || len(ps) != 1 || ps[0].OndaID != onda2.ID {
+		t.Fatalf("esperava p1 pendente para onda2, got %+v err=%v", ps, err)
+	}
+	// Abre pendência sem resposta (espera humana): resolve e oculta da fila.
+	if _, err := st.AbrirPendencia(ctxAna, &coord2, refs.US{Projeto: "orq", Ref: 402}, "decisao", "qual?", "p2"); err != nil {
+		t.Fatal(err)
+	}
+	if ps, err := st.AvisosInatividadePendentes(ctxAna); err != nil || len(ps) != 0 {
+		t.Fatalf("em espera_humana, fila deve estar vazia, got %+v err=%v", ps, err)
+	}
+}
