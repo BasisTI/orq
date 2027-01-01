@@ -28,7 +28,8 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // A v26 introduz escalada automática trocar_executor na 3ª recorrência técnica (#186).
 // A v27 inclui suporte ao Herdr Desktop (herdr-core/hc), domínio canônico de sessão, vínculo imutável de instância e entrega segura (#159) e confirmação atômica de despacho com CapacidadesDespacho (#180).
 // A v28 inclui modelo e esforço em PedidoRenovacao para persistir a identidade da US em orq reserva renovar --status (#160).
-const Versao = 28
+// A v29 inclui registro, consulta e observabilidade dos workers gerenciados por `orq worker *` (#192).
+const Versao = 29
 
 // Rotas e cabeçalho da API.
 const (
@@ -235,6 +236,12 @@ type Central interface {
 	RegistrarMetricaAcompanhamento(ctx context.Context, m central.AmostraMetricaAcompanhamento) (bool, error)
 	ConsultarMetricasAcompanhamento(ctx context.Context, f central.FiltroMetricasAcompanhamento) (central.ResumoMetricasAcompanhamento, error)
 
+	// Workers gerenciados por `orq worker *` (US #192).
+	RegistrarWorker(ctx context.Context, r central.WorkerRegistro) (central.WorkerSessao, error)
+	AtualizarWorker(ctx context.Context, u central.WorkerAtualizacao) (central.WorkerSessao, error)
+	ConsultarWorkerAtivo(ctx context.Context, f central.FiltroWorkerAtivo) (*central.WorkerSessao, error)
+	ListarWorkersAtivos(ctx context.Context, f central.FiltroWorkers) ([]central.WorkerSessao, error)
+
 	// Estado geral.
 	Snapshot(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
 	SnapshotProprio(ctx context.Context, incluirEncerradas bool) (central.Snapshot, error)
@@ -294,6 +301,7 @@ var metodos = map[string]bool{
 	"ListarOndasAcompanhamento": false, "ReconciliarEntregasOnda": false,
 	"ConsultarAcompanhamento": false, "ConfirmarCursorAcompanhamento": true,
 	"RegistrarMetricaAcompanhamento": true, "ConsultarMetricasAcompanhamento": false,
+	"RegistrarWorker": true, "AtualizarWorker": true, "ConsultarWorkerAtivo": false, "ListarWorkersAtivos": false,
 	"Snapshot": false, "SnapshotProprio": false, "ConferirOperacao": false, "Diario": false, "RegistrarExternos": true, "RegistrarExternosOnda": true, "ConferirEscrita": false,
 }
 

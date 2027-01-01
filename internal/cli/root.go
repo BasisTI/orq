@@ -19,6 +19,7 @@ import (
 	"github.com/BasisTI/orq/internal/retomar"
 	orqrt "github.com/BasisTI/orq/internal/runtime"
 	"github.com/BasisTI/orq/internal/web"
+	"github.com/BasisTI/orq/internal/worker"
 	"github.com/spf13/cobra"
 )
 
@@ -45,6 +46,7 @@ type App struct {
 	intervaloOndaEsperar time.Duration
 	consultarMREsperar   func(ctx context.Context, url string) (string, error)
 	lerPSEsperar         func(ctx context.Context) (string, error)
+	servicoWorker        *worker.Servico
 
 	ran         bool
 	output      string
@@ -98,7 +100,7 @@ func (a *App) root() *cobra.Command {
 			})
 		},
 	})
-	root.AddCommand(a.coordCmd(), a.ondaCmd(), a.usCmd(), a.mrCmd(), a.ciCmd(), a.specCmd(), a.pendCmd(), a.msgCmd(), a.snapshotCmd(), a.diarioCmd(), a.metricasCmd(), a.consumoCmd(), a.atualizarCmd(), a.daemonCmd(), a.tuiCmd(), a.focarCmd(), a.centralCmd(), a.doctorCmd(), a.runtimeCmd(), a.pluginCmd(), a.limparCmd(), a.recursosCmd(), a.reservaCmd(), a.despachoCmd(), a.aliasCmd(), a.relatorioCmd(), a.upgradeCmd(), a.servidorCmd(), a.loginCmd(), a.logoutCmd(), a.maquinaCmd())
+	root.AddCommand(a.coordCmd(), a.ondaCmd(), a.usCmd(), a.mrCmd(), a.ciCmd(), a.specCmd(), a.pendCmd(), a.msgCmd(), a.snapshotCmd(), a.diarioCmd(), a.metricasCmd(), a.consumoCmd(), a.atualizarCmd(), a.daemonCmd(), a.tuiCmd(), a.focarCmd(), a.centralCmd(), a.doctorCmd(), a.runtimeCmd(), a.workerCmd(), a.pluginCmd(), a.limparCmd(), a.recursosCmd(), a.reservaCmd(), a.despachoCmd(), a.aliasCmd(), a.relatorioCmd(), a.upgradeCmd(), a.servidorCmd(), a.loginCmd(), a.logoutCmd(), a.maquinaCmd())
 	return root
 }
 

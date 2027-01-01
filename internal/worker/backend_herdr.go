@@ -1,0 +1,619 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/BasisTI/orq/internal/enriquecer"
+)
+
+// BackendHerdrAdapter implementa Backend usando a CLI `herdr` TUI por caminho absoluto.
+type BackendHerdrAdapter struct {
+	Ferramentas enriquecer.Ferramentas
+	ProcRaiz    string
+	Now         func() time.Time
+}
+
+var _ Backend = (*BackendHerdrAdapter)(nil)
+
+func (b *BackendHerdrAdapter) Nome() string { return BackendHerdr }
+
+func (b *BackendHerdrAdapter) agora() time.Time {
+	if b.Now != nil {
+		return b.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (b *BackendHerdrAdapter) rodar(ctx context.Context, timeout time.Duration, args ...string) ([]byte, error) {
+	f := b.Ferramentas
+	if timeout > 0 {
+		f.Timeout = timeout
+	}
+	return f.Rodar(ctx, "herdr", args...)
+}
+
+func (b *BackendHerdrAdapter) Abrir(ctx context.Context, op OpcoesAbrir) (ResultadoAbrir, error) {
+	splitArgs := []string{"pane", "split", "--no-focus"}
+	if strings.TrimSpace(op.Cwd) != "" {
+		splitArgs = append(splitArgs, "--cwd", strings.TrimSpace(op.Cwd))
+	}
+	for k, v := range op.Env {
+		splitArgs = append(splitArgs, "--env", k+"="+v)
+	}
+	outSplit, err := b.rodar(ctx, op.Timeout, splitArgs...)
+	if err != nil {
+		return ResultadoAbrir{}, mapearErroHerdr(err, op.Nome, "criar pane")
+	}
+	paneID := extrairPaneIDHerdr(outSplit)
+	if paneID == "" {
+		return ResultadoAbrir{}, &ErroBackend{
+			Codigo:   "erro_backend",
+			Mensagem: "herdr pane split não retornou pane_id",
+			Nativo:   strings.TrimSpace(string(outSplit)),
+			ExitCode: ExitErroBackend,
+		}
+	}
+
+	var avisos []string
+	if strings.TrimSpace(op.Rotulo) != "" {
+		if _, errRen := b.rodar(ctx, 5*time.Second, "pane", "rename", paneID, strings.TrimSpace(op.Rotulo)); errRen != nil {
+			avisos = append(avisos, fmt.Sprintf("não foi possível aplicar rótulo ao pane %s: %v", paneID, errRen))
+		}
+	}
+
+	if strings.TrimSpace(op.Harness) != "" {
+		startArgs := []string{"agent", "start", op.Nome, "--kind", NormalizarHarness(op.Harness), "--pane", paneID}
+		if op.Timeout > 0 {
+			startArgs = append(startArgs, "--timeout", fmt.Sprintf("%d", op.Timeout.Milliseconds()))
+		}
+		if len(op.Args) > 0 {
+			startArgs = append(startArgs, "--")
+			startArgs = append(startArgs, op.Args...)
+		}
+		if _, errStart := b.rodar(ctx, op.Timeout+5*time.Second, startArgs...); errStart != nil {
+			return ResultadoAbrir{}, mapearErroHerdr(errStart, op.Nome, "iniciar agente")
+		}
+	}
+
+	iniciado := b.agora().Format(time.RFC3339)
+	w := WorkerInfo{
+		Nome:         op.Nome,
+		ID:           paneID,
+		Estado:       EstadoIdle,
+		Harness:      NormalizarHarness(op.Harness),
+		Modelo:       op.Modelo,
+		Esforco:      op.Esforco,
+		Papel:        op.Papel,
+		Alias:        op.Alias,
+		Familia:      firstNonEmpty(op.Familia, InferirFamilia(op.Harness, op.Modelo)),
+		Onda:         op.Onda,
+		US:           op.US,
+		Rodada:       op.Rodada,
+		IniciadoEm:   iniciado,
+		AtualizadoEm: iniciado,
+	}
+	return ResultadoAbrir{
+		Worker:         w,
+		CanalRuntime:   b.canalAtual(),
+		LayoutAplicado: true,
+		Tab:            strings.TrimSpace(op.Tab),
+		Avisos:         avisos,
+	}, nil
+}
+
+func (b *BackendHerdrAdapter) Enviar(ctx context.Context, op OpcoesEnviar) (ResultadoEnviar, error) {
+	if strings.TrimSpace(op.Sessao) != "" {
+		return ResultadoEnviar{}, &ErroBackend{
+			Base:     ErrNaoSuportado,
+			Codigo:   "nao_suportado",
+			Mensagem: "o backend herdr não suporta garantia atômica de --sessao em `herdr agent prompt`",
+			Dica:     "remova --sessao ou consulte `orq worker capacidades`",
+			ExitCode: ExitNaoSuportado,
+		}
+	}
+
+	st, err := b.consultarAgenteHerdr(ctx, op.Alvo)
+	if err != nil {
+		return ResultadoEnviar{}, err
+	}
+	if st.Estado == EstadoBlocked {
+		return ResultadoEnviar{}, &ErroBackend{
+			Base:     ErrRecusadoBloqueado,
+			Codigo:   "recusado_bloqueado",
+			Mensagem: fmt.Sprintf("envio recusado: worker %q está em estado blocked", op.Alvo),
+			Dica:     "inspecione a tela com `orq worker ler` e resolva o bloqueio com `orq worker tecla` antes de enviar",
+			ExitCode: ExitRecusado,
+		}
+	}
+
+	inicio := b.agora()
+	args := []string{"agent", "prompt", firstNonEmpty(st.ID, op.Alvo), op.Texto}
+	if op.EsperarTurno {
+		args = append(args, "--wait")
+	}
+	if op.Timeout > 0 {
+		args = append(args, "--timeout", fmt.Sprintf("%d", op.Timeout.Milliseconds()))
+	}
+	cmdTimeout := op.Timeout
+	if cmdTimeout > 0 {
+		cmdTimeout += 2 * time.Second
+	}
+
+	out, errSend := b.rodar(ctx, cmdTimeout, args...)
+	dur := b.agora().Sub(inicio).Milliseconds()
+	if dur < 0 {
+		dur = 0
+	}
+
+	if errSend == nil {
+		if code, msg := extrairErroJSONHerdr(out); code != "" {
+			return b.tratarErroEnvioHerdr(ctx, op, st, inicio, dur, code, msg)
+		}
+		w := st
+		w.Estado = EstadoWorking
+		if op.EsperarTurno {
+			if atual, errGet := b.consultarAgenteHerdr(ctx, firstNonEmpty(st.ID, op.Alvo)); errGet == nil {
+				w = atual
+			}
+		}
+		w.AtualizadoEm = b.agora().Format(time.RFC3339)
+		return ResultadoEnviar{
+			Worker:            w,
+			Sinal:             "entregue",
+			ConfirmadoWorking: w.Estado == EstadoWorking,
+			CodigoNativo:      "ok",
+			EnviadoEm:         inicio.Format(time.RFC3339),
+			DuracaoMs:         dur,
+		}, nil
+	}
+
+	code, msg := extrairErroFalhaHerdr(errSend)
+	return b.tratarErroEnvioHerdr(ctx, op, st, inicio, dur, code, msg)
+}
+
+func (b *BackendHerdrAdapter) tratarErroEnvioHerdr(ctx context.Context, op OpcoesEnviar, st WorkerInfo, inicio time.Time, dur int64, code, msg string) (ResultadoEnviar, error) {
+	lc := strings.ToLower(code)
+	lm := strings.ToLower(msg)
+	if strings.Contains(lc, "blocked") || strings.Contains(lm, "agent_blocked") {
+		return ResultadoEnviar{}, &ErroBackend{
+			Base:     ErrRecusadoBloqueado,
+			Codigo:   "recusado_bloqueado",
+			Mensagem: fmt.Sprintf("envio recusado pelo herdr: worker %q está blocked", op.Alvo),
+			Nativo:   msg,
+			ExitCode: ExitRecusado,
+		}
+	}
+	if strings.Contains(lc, "not_found") || strings.Contains(lm, "not_found") {
+		return ResultadoEnviar{}, &ErroBackend{
+			Base:     ErrSumiu,
+			Codigo:   "sumiu",
+			Mensagem: fmt.Sprintf("worker %q não encontrado no herdr", op.Alvo),
+			Nativo:   msg,
+			ExitCode: ExitSumiu,
+		}
+	}
+	if strings.Contains(lc, "timeout") || strings.Contains(lc, "tempo_esgotado") || strings.Contains(lm, "timeout") || strings.Contains(lm, "stalled") {
+		// Nunca reenvia em timeout; consulta o estado atual uma vez.
+		obsCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if atual, errGet := b.consultarAgenteHerdr(obsCtx, firstNonEmpty(st.ID, op.Alvo)); errGet == nil && atual.Estado == EstadoWorking {
+			atual.AtualizadoEm = b.agora().Format(time.RFC3339)
+			return ResultadoEnviar{
+				Worker:            atual,
+				Sinal:             "entregue_timeout",
+				ConfirmadoWorking: true,
+				CodigoNativo:      firstNonEmpty(code, "timeout"),
+				EnviadoEm:         inicio.Format(time.RFC3339),
+				DuracaoMs:         dur,
+				Avisos:            []string{"timeout aguardando resposta do herdr, mas o worker confirmou estado working; nenhum reenvio foi feito"},
+			}, nil
+		}
+		return ResultadoEnviar{}, &ErroBackend{
+			Base:     ErrNaoConfirmado,
+			Codigo:   "nao_confirmado",
+			Mensagem: fmt.Sprintf("timeout ao enviar prompt para %q sem confirmação de estado working", op.Alvo),
+			Dica:     "não reenvie cegamente; leia a tela com `orq worker ler` e confira o estado",
+			Nativo:   msg,
+			ExitCode: ExitNaoConfirmado,
+		}
+	}
+	return ResultadoEnviar{}, &ErroBackend{
+		Codigo:   "erro_backend",
+		Mensagem: fmt.Sprintf("falha ao enviar prompt para %q no herdr", op.Alvo),
+		Nativo:   msg,
+		ExitCode: ExitErroBackend,
+	}
+}
+
+func (b *BackendHerdrAdapter) Tecla(ctx context.Context, op OpcoesTecla) (WorkerInfo, []string, error) {
+	st, err := b.consultarAgenteHerdr(ctx, op.Alvo)
+	if err != nil {
+		return WorkerInfo{}, nil, err
+	}
+	alvo := firstNonEmpty(st.ID, op.Alvo)
+	args := append([]string{"agent", "send-keys", alvo}, op.Teclas...)
+	if _, err := b.rodar(ctx, op.Timeout, args...); err != nil {
+		// Fallback para pane send-keys caso o alvo seja um pane sem agente registrado.
+		argsPane := append([]string{"pane", "send-keys", alvo}, op.Teclas...)
+		if _, errP := b.rodar(ctx, op.Timeout, argsPane...); errP != nil {
+			return WorkerInfo{}, nil, mapearErroHerdr(errP, op.Alvo, "enviar teclas")
+		}
+	}
+	st.AtualizadoEm = b.agora().Format(time.RFC3339)
+	return st, nil, nil
+}
+
+func (b *BackendHerdrAdapter) Estado(ctx context.Context, alvo string, comFilhos bool) (ResultadoEstado, error) {
+	w, err := b.consultarAgenteHerdr(ctx, alvo)
+	if err != nil {
+		return ResultadoEstado{}, err
+	}
+	w.AtualizadoEm = b.agora().Format(time.RFC3339)
+	res := ResultadoEstado{
+		Worker: w,
+		Canal:  b.canalAtual(),
+	}
+	if comFilhos && w.ID != "" {
+		pid := b.obterPIDPaneHerdr(ctx, w.ID)
+		res.PID = pid
+		filhos := listarFilhosProc(b.ProcRaiz, pid)
+		res.Filhos = filhos
+		res.TemFilhos = len(filhos) > 0
+	}
+	return res, nil
+}
+
+func (b *BackendHerdrAdapter) Ler(ctx context.Context, op OpcoesLer) (ResultadoLer, error) {
+	w, err := b.consultarAgenteHerdr(ctx, op.Alvo)
+	if err != nil {
+		return ResultadoLer{}, err
+	}
+	alvo := firstNonEmpty(w.ID, op.Alvo)
+	args := []string{"agent", "read", alvo}
+	if op.Fonte == "recente" {
+		linhas := op.Linhas
+		if linhas <= 0 {
+			linhas = 120
+		}
+		args = append(args, "--source", "recent-unwrapped", "--lines", fmt.Sprintf("%d", linhas))
+	} else {
+		args = append(args, "--source", "visible")
+	}
+	out, err := b.rodar(ctx, 10*time.Second, args...)
+	if err != nil {
+		// Fallback para pane read.
+		argsPane := []string{"pane", "read", alvo}
+		if op.Fonte == "recente" {
+			linhas := op.Linhas
+			if linhas <= 0 {
+				linhas = 120
+			}
+			argsPane = append(argsPane, "--lines", fmt.Sprintf("%d", linhas))
+		}
+		out, err = b.rodar(ctx, 10*time.Second, argsPane...)
+		if err != nil {
+			return ResultadoLer{}, mapearErroHerdr(err, op.Alvo, "ler saída")
+		}
+	}
+	texto := extrairTextoLeituraHerdr(out)
+	w.AtualizadoEm = b.agora().Format(time.RFC3339)
+	return ResultadoLer{
+		Worker: w,
+		Fonte:  op.Fonte,
+		Texto:  texto,
+	}, nil
+}
+
+func (b *BackendHerdrAdapter) Renomear(ctx context.Context, op OpcoesRenomear) (ResultadoRenomear, error) {
+	w, err := b.consultarAgenteHerdr(ctx, op.Alvo)
+	if err != nil {
+		return ResultadoRenomear{}, err
+	}
+	alvo := firstNonEmpty(w.ID, op.Alvo)
+	var avisos []string
+	if strings.TrimSpace(op.Rotulo) != "" {
+		if _, errP := b.rodar(ctx, 5*time.Second, "pane", "rename", alvo, strings.TrimSpace(op.Rotulo)); errP != nil {
+			avisos = append(avisos, fmt.Sprintf("pane rename falhou: %v", errP))
+		}
+		if _, errA := b.rodar(ctx, 5*time.Second, "agent", "rename", alvo, strings.TrimSpace(op.Rotulo)); errA != nil {
+			avisos = append(avisos, fmt.Sprintf("agent rename falhou: %v", errA))
+		}
+	}
+	for k, v := range op.Labels {
+		if _, errM := b.rodar(ctx, 5*time.Second, "pane", "report-metadata", alvo, "--source", "orq", k+"="+v); errM != nil {
+			avisos = append(avisos, fmt.Sprintf("metadata %s falhou: %v", k, errM))
+		}
+	}
+	w.AtualizadoEm = b.agora().Format(time.RFC3339)
+	return ResultadoRenomear{
+		Worker:         w,
+		LayoutAplicado: true,
+		Avisos:         avisos,
+	}, nil
+}
+
+func (b *BackendHerdrAdapter) Fechar(ctx context.Context, op OpcoesFechar) (ResultadoFechar, error) {
+	w, err := b.consultarAgenteHerdr(ctx, op.Alvo)
+	if err != nil {
+		return ResultadoFechar{}, err
+	}
+	if !op.Forcar && (w.Estado == EstadoWorking || w.Estado == EstadoBlocked) {
+		return ResultadoFechar{}, &ErroBackend{
+			Base:     ErrRecusadoAtivo,
+			Codigo:   "recusado_ativo",
+			Mensagem: fmt.Sprintf("fechamento recusado: worker %q está em estado %s", op.Alvo, w.Estado),
+			Dica:     "aguarde concluir ou passe --forcar para encerrar imediatamente",
+			ExitCode: ExitRecusado,
+		}
+	}
+	alvo := firstNonEmpty(w.ID, op.Alvo)
+	if _, err := b.rodar(ctx, 10*time.Second, "pane", "close", alvo); err != nil {
+		return ResultadoFechar{}, mapearErroHerdr(err, op.Alvo, "fechar")
+	}
+	fim := b.agora().Format(time.RFC3339)
+	w.Estado = EstadoDone
+	w.EncerradoEm = fim
+	w.AtualizadoEm = fim
+	return ResultadoFechar{
+		Worker:      w,
+		EncerradoEm: fim,
+	}, nil
+}
+
+func (b *BackendHerdrAdapter) Listar(ctx context.Context) ([]WorkerInfo, []string, error) {
+	out, err := b.rodar(ctx, 10*time.Second, "agent", "list")
+	if err != nil {
+		return nil, nil, mapearErroHerdr(err, "", "listar")
+	}
+	var resp struct {
+		Result struct {
+			Agents []herdrAgentRaw `json:"agents"`
+		} `json:"result"`
+		Agents []herdrAgentRaw `json:"agents"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return nil, nil, &ErroBackend{
+			Codigo:   "erro_backend",
+			Mensagem: "resposta inválida de herdr agent list",
+			Nativo:   err.Error(),
+			ExitCode: ExitErroBackend,
+		}
+	}
+	lista := resp.Result.Agents
+	if len(lista) == 0 {
+		lista = resp.Agents
+	}
+	workers := make([]WorkerInfo, 0, len(lista))
+	for _, a := range lista {
+		workers = append(workers, a.paraWorker(""))
+	}
+	return workers, nil, nil
+}
+
+func (b *BackendHerdrAdapter) Capacidades(ctx context.Context) (Capacidades, []string, error) {
+	out, err := b.rodar(ctx, 5*time.Second, "--version")
+	if err != nil {
+		return Capacidades{}, nil, mapearErroHerdr(err, "", "consultar versão")
+	}
+	return Capacidades{
+		GarantiaSessao: false,
+		LayoutVisual:   true,
+		Filhos:         true,
+		Teclas:         true,
+		VersaoBackend:  strings.TrimSpace(string(out)),
+	}, nil, nil
+}
+
+type herdrAgentRaw struct {
+	PaneID      string `json:"pane_id"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Agent       string `json:"agent"`
+	Kind        string `json:"kind"`
+	AgentStatus string `json:"agent_status"`
+	Status      string `json:"status"`
+	SessionID   string `json:"session_id"`
+	Session     string `json:"session"`
+}
+
+func (a herdrAgentRaw) paraWorker(alvoFallback string) WorkerInfo {
+	id := firstNonEmpty(a.PaneID, a.ID)
+	nome := firstNonEmpty(a.Name, alvoFallback, id)
+	est := firstNonEmpty(a.AgentStatus, a.Status)
+	return WorkerInfo{
+		Nome:    nome,
+		ID:      id,
+		Estado:  NormalizarEstado(est),
+		Sessao:  firstNonEmpty(a.SessionID, a.Session),
+		Harness: NormalizarHarness(firstNonEmpty(a.Agent, a.Kind)),
+	}
+}
+
+func (b *BackendHerdrAdapter) consultarAgenteHerdr(ctx context.Context, alvo string) (WorkerInfo, error) {
+	out, err := b.rodar(ctx, 5*time.Second, "agent", "get", alvo)
+	if err != nil {
+		code, msg := extrairErroFalhaHerdr(err)
+		if ehHerdrNotFound(code, msg) {
+			return WorkerInfo{}, &ErroBackend{
+				Base:     ErrSumiu,
+				Codigo:   "sumiu",
+				Mensagem: fmt.Sprintf("worker %q não encontrado no herdr", alvo),
+				Nativo:   msg,
+				ExitCode: ExitSumiu,
+			}
+		}
+		return WorkerInfo{}, mapearErroHerdr(err, alvo, "consultar")
+	}
+	if code, msg := extrairErroJSONHerdr(out); code != "" {
+		if ehHerdrNotFound(code, msg) {
+			return WorkerInfo{}, &ErroBackend{
+				Base:     ErrSumiu,
+				Codigo:   "sumiu",
+				Mensagem: fmt.Sprintf("worker %q não encontrado no herdr", alvo),
+				Nativo:   msg,
+				ExitCode: ExitSumiu,
+			}
+		}
+		return WorkerInfo{}, &ErroBackend{
+			Codigo:   "erro_backend",
+			Mensagem: fmt.Sprintf("herdr agent get retornou erro para %q", alvo),
+			Nativo:   code + ": " + msg,
+			ExitCode: ExitErroBackend,
+		}
+	}
+	var resp struct {
+		Result struct {
+			Agent herdrAgentRaw `json:"agent"`
+		} `json:"result"`
+		Agent *herdrAgentRaw `json:"agent"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return WorkerInfo{}, &ErroBackend{
+			Codigo:   "erro_backend",
+			Mensagem: "resposta inválida de herdr agent get",
+			Nativo:   err.Error(),
+			ExitCode: ExitErroBackend,
+		}
+	}
+	ag := resp.Result.Agent
+	if ag.PaneID == "" && ag.ID == "" && ag.Name == "" && resp.Agent != nil {
+		ag = *resp.Agent
+	}
+	return ag.paraWorker(alvo), nil
+}
+
+func (b *BackendHerdrAdapter) obterPIDPaneHerdr(ctx context.Context, paneID string) int {
+	out, err := b.rodar(ctx, 5*time.Second, "pane", "process-info", "--pane", paneID)
+	if err != nil {
+		return 0
+	}
+	var resp struct {
+		Result struct {
+			PID      int `json:"pid"`
+			ShellPID int `json:"shell_pid"`
+		} `json:"result"`
+		PID      int `json:"pid"`
+		ShellPID int `json:"shell_pid"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return 0
+	}
+	for _, p := range []int{resp.Result.PID, resp.Result.ShellPID, resp.PID, resp.ShellPID} {
+		if p > 0 {
+			return p
+		}
+	}
+	return 0
+}
+
+func (b *BackendHerdrAdapter) canalAtual() string {
+	if b.Ferramentas.Env == nil {
+		return ""
+	}
+	return firstNonEmpty(b.Ferramentas.Env("HERDR_SOCKET_PATH"), b.Ferramentas.Env("HERDR_SESSION"))
+}
+
+func extrairPaneIDHerdr(out []byte) string {
+	var resp struct {
+		Result struct {
+			PaneID string `json:"pane_id"`
+			Pane   struct {
+				ID string `json:"id"`
+			} `json:"pane"`
+		} `json:"result"`
+		PaneID string `json:"pane_id"`
+		ID     string `json:"id"`
+	}
+	if json.Unmarshal(out, &resp) == nil {
+		if id := firstNonEmpty(resp.Result.PaneID, resp.Result.Pane.ID, resp.PaneID, resp.ID); id != "" {
+			return id
+		}
+	}
+	// Caso saia apenas o id em texto puro.
+	s := strings.TrimSpace(string(out))
+	if s != "" && !strings.ContainsAny(s, " \n\t{}") {
+		return s
+	}
+	return ""
+}
+
+func extrairTextoLeituraHerdr(out []byte) string {
+	var resp struct {
+		Result struct {
+			Text    string `json:"text"`
+			Content string `json:"content"`
+			Output  string `json:"output"`
+		} `json:"result"`
+		Text    string `json:"text"`
+		Content string `json:"content"`
+	}
+	if json.Unmarshal(out, &resp) == nil {
+		if t := firstNonEmpty(resp.Result.Text, resp.Result.Content, resp.Result.Output, resp.Text, resp.Content); t != "" {
+			return t
+		}
+	}
+	return string(out)
+}
+
+func extrairErroJSONHerdr(out []byte) (string, string) {
+	var resp struct {
+		Error *struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(out, &resp) == nil && resp.Error != nil {
+		return resp.Error.Code, resp.Error.Message
+	}
+	return "", ""
+}
+
+func extrairErroFalhaHerdr(err error) (string, string) {
+	var f *enriquecer.Falha
+	if errors.As(err, &f) {
+		if c, m := extrairErroJSONHerdr(f.Saida); c != "" {
+			return c, firstNonEmpty(m, f.Mensagem)
+		}
+		if c, m := extrairErroJSONHerdr(f.Erro); c != "" {
+			return c, firstNonEmpty(m, f.Mensagem)
+		}
+		return f.Codigo, f.Mensagem
+	}
+	return "", err.Error()
+}
+
+func ehHerdrNotFound(code, msg string) bool {
+	s := strings.ToLower(code + " " + msg)
+	return strings.Contains(s, "not_found") || strings.Contains(s, "not found") || strings.Contains(s, "no such") || strings.Contains(s, "unknown agent") || strings.Contains(s, "unknown pane")
+}
+
+func mapearErroHerdr(err error, alvo, acao string) error {
+	if err == nil {
+		return nil
+	}
+	var eb *ErroBackend
+	if errors.As(err, &eb) {
+		return eb
+	}
+	code, msg := extrairErroFalhaHerdr(err)
+	if ehHerdrNotFound(code, msg) {
+		return &ErroBackend{
+			Base:     ErrSumiu,
+			Codigo:   "sumiu",
+			Mensagem: fmt.Sprintf("worker %q não encontrado no herdr", alvo),
+			Nativo:   msg,
+			ExitCode: ExitSumiu,
+		}
+	}
+	return &ErroBackend{
+		Codigo:   "erro_backend",
+		Mensagem: fmt.Sprintf("falha ao %s worker %q no herdr", acao, alvo),
+		Nativo:   firstNonEmpty(msg, err.Error()),
+		ExitCode: ExitErroBackend,
+	}
+}
