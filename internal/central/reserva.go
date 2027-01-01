@@ -176,6 +176,8 @@ type PedidoRenovacao struct {
 	StatusUS  *string              `json:"status_us,omitempty"`
 	Papel     *string              `json:"papel,omitempty"`
 	Rodada    *int                 `json:"rodada,omitempty"`
+	Modelo    *string              `json:"modelo,omitempty"`
+	Esforco   *string              `json:"esforco,omitempty"`
 	Contrato  *ContratoDespacho    `json:"contrato,omitempty"`
 	Observado *IdentidadeObservada `json:"observado,omitempty"`
 }
@@ -1164,6 +1166,12 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 	if p.Rodada != nil && *p.Rodada < 1 {
 		return Reserva{}, uso("rodada precisa ser 1 ou mais", "")
 	}
+	if err := validarModelo("--modelo", p.Modelo); err != nil {
+		return Reserva{}, err
+	}
+	if err := validarModelo("--esforco", p.Esforco); err != nil {
+		return Reserva{}, err
+	}
 	if (p.Contrato != nil) != (p.Observado != nil) {
 		return Reserva{}, uso("contrato e observado devem ser informados juntos na renovação atômica", "")
 	}
@@ -1336,7 +1344,7 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 			if dcRen, errDC := lerControleDespachoTx(ctx, tx, r.ID); errDC == nil {
 				modConf, esfConf, _ := identidadeConferidaComPane(dcRen, r.Geracao)
 				resID, resGen := r.ID, r.Geracao
-				modEf, esfEf, errID := s.resolverIdentidadeTentativaTx(ctx, tx, r.Projeto, r.Ref, cicloAtual, dcRen.Papel, dcRen.Rodada, &resID, &resGen, nil, nil, modConf, esfConf, r.ID)
+				modEf, esfEf, errID := s.resolverIdentidadeTentativaTx(ctx, tx, r.Projeto, r.Ref, cicloAtual, dcRen.Papel, dcRen.Rodada, &resID, &resGen, p.Modelo, p.Esforco, modConf, esfConf, r.ID)
 				if errID != nil {
 					return errID
 				}
@@ -1373,6 +1381,63 @@ func (s *Store) RenovarReserva(ctx context.Context, coord *Coordenador, p Pedido
 				}
 			} else if !semLinha(errDC) {
 				return errDC
+			} else if p.Modelo != nil || p.Esforco != nil {
+				novoMod, novoEsf := usModelo, usEsforco
+				if p.Modelo != nil {
+					novoMod = p.Modelo
+				}
+				if p.Esforco != nil {
+					novoEsf = p.Esforco
+				}
+				novoModExec, novoEsfExec, novoModRev, novoEsfRev := usModExec, usEsfExec, usModRev, usEsfRev
+				papelMod := papelDoModelo(MudancaStatus{Status: *p.StatusUS, Papel: p.Papel}, US{Status: est.status, Papel: est.papel})
+				somenteLegado := usModExec == nil && usModRev == nil && usModelo != nil
+				switch papelMod {
+				case "implementacao":
+					if somenteLegado && ((est.papel != nil && *est.papel == "revisao") || (est.papel == nil && est.status == "rev")) {
+						novoModRev, novoEsfRev = usModelo, usEsforco
+					}
+					if p.Modelo != nil {
+						novoModExec = p.Modelo
+					}
+					if p.Esforco != nil {
+						novoEsfExec = p.Esforco
+					}
+				case "revisao":
+					if somenteLegado && ((est.papel != nil && *est.papel == "implementacao") || (est.papel == nil && (est.status == "exec" || est.status == "done"))) {
+						novoModExec, novoEsfExec = usModelo, usEsforco
+					}
+					if p.Modelo != nil {
+						novoModRev = p.Modelo
+					}
+					if p.Esforco != nil {
+						novoEsfRev = p.Esforco
+					}
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE us SET modelo = ?, esforco = ?, modelo_executor = ?, esforco_executor = ?, modelo_revisor = ?, esforco_revisor = ? WHERE projeto = ? AND ref = ?`,
+					novoMod, novoEsf, novoModExec, novoEsfExec, novoModRev, novoEsfRev, r.Projeto, r.Ref); err != nil {
+					return err
+				}
+				for _, c := range []struct {
+					campo         string
+					antes, depois *string
+				}{
+					{"modelo", usModelo, novoMod}, {"esforco", usEsforco, novoEsf},
+					{"modelo_executor", usModExec, novoModExec}, {"esforco_executor", usEsfExec, novoEsfExec},
+					{"modelo_revisor", usModRev, novoModRev}, {"esforco_revisor", usEsfRev, novoEsfRev},
+				} {
+					if iguais(c.antes, c.depois) {
+						continue
+					}
+					if c.depois != nil {
+						detUS[c.campo] = *c.depois
+					} else {
+						detUS[c.campo] = nil
+					}
+					if c.campo == "modelo" && c.antes != nil {
+						detUS["modelo_antes"] = *c.antes
+					}
+				}
 			}
 			if est.status != *p.StatusUS {
 				detUS["de"], detUS["para"] = est.status, *p.StatusUS

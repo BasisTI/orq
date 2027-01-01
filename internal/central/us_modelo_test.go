@@ -218,3 +218,202 @@ func TestEtapaIntermediariaSemModeloNaoAtribuiOutroPapel(t *testing.T) {
 		t.Fatalf("u2 executor devia ficar nulo: modelo=%v esforco=%v", u2.ModeloExecutor, u2.EsforcoExecutor)
 	}
 }
+
+func TestReservaRenovarPersisteModeloEEsforcoPorPapel(t *testing.T) {
+	s := novoStore(t)
+	ctx := context.Background()
+	a := coord(t, s, "a", "w1:p1", "proj")
+	o := onda(t, s, a, NovaOnda{Titulo: "o", US: []refs.US{us(t, "1"), us(t, "2")}})
+
+	u1 := us(t, "proj/1")
+	res1, err := s.ReservarCapacidade(ctx, &a, PedidoReserva{
+		OndaID:           o.ID,
+		US:               &u1,
+		Classe:           ClasseExecutor,
+		ChaveIdempotente: "k-plan-exec",
+	})
+	if err != nil {
+		t.Fatalf("ReservarCapacidade u1: %v", err)
+	}
+
+	// 1. Planejamento: grava modelo e esforco, sem preencher executor nem revisor.
+	panePlan := "w7:pPL"
+	stPlan, papPlan, rod1 := "plan", "planejamento", 1
+	mPlan, ePlan := "gemini-4-neon-medium", "medium"
+	if _, err := s.RenovarReserva(ctx, &a, PedidoRenovacao{
+		ID:       res1.ID,
+		Dono:     res1.Dono,
+		Geracao:  res1.Geracao,
+		PaneID:   &panePlan,
+		StatusUS: &stPlan,
+		Papel:    &papPlan,
+		Rodada:   &rod1,
+		Modelo:   &mPlan,
+		Esforco:  &ePlan,
+	}); err != nil {
+		t.Fatalf("RenovarReserva plan: %v", err)
+	}
+	got, err := s.verUS(ctx, u1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "plan" || got.Modelo == nil || *got.Modelo != mPlan || got.Esforco == nil || *got.Esforco != ePlan {
+		t.Fatalf("plan modelo/esforco = %+v", got)
+	}
+	if got.ModeloExecutor != nil || got.EsforcoExecutor != nil || got.ModeloRevisor != nil || got.EsforcoRevisor != nil {
+		t.Fatalf("plan não devia preencher executor/revisor: %+v", got)
+	}
+
+	// 2. Implementação: grava modelo, esforco, modelo_executor e esforco_executor.
+	stExec, papExec := "exec", "implementacao"
+	mExec, eExec := "claude-sonnet-5-5", "high"
+	if _, err := s.RenovarReserva(ctx, &a, PedidoRenovacao{
+		ID:       res1.ID,
+		Dono:     res1.Dono,
+		Geracao:  res1.Geracao,
+		StatusUS: &stExec,
+		Papel:    &papExec,
+		Rodada:   &rod1,
+		Modelo:   &mExec,
+		Esforco:  &eExec,
+	}); err != nil {
+		t.Fatalf("RenovarReserva exec: %v", err)
+	}
+	got, err = s.verUS(ctx, u1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "exec" || got.Modelo == nil || *got.Modelo != mExec || got.Esforco == nil || *got.Esforco != eExec {
+		t.Fatalf("exec modelo/esforco = %+v", got)
+	}
+	if got.ModeloExecutor == nil || *got.ModeloExecutor != mExec || got.EsforcoExecutor == nil || *got.EsforcoExecutor != eExec {
+		t.Fatalf("exec modelo_executor/esforco_executor = %+v", got)
+	}
+	if got.ModeloRevisor != nil || got.EsforcoRevisor != nil {
+		t.Fatalf("exec não devia preencher revisor: %+v", got)
+	}
+
+	// 3. Renovação sem modelo/esforco preserva valores já gravados.
+	rod2 := 2
+	if _, err := s.RenovarReserva(ctx, &a, PedidoRenovacao{
+		ID:       res1.ID,
+		Dono:     res1.Dono,
+		Geracao:  res1.Geracao,
+		StatusUS: &stExec,
+		Papel:    &papExec,
+		Rodada:   &rod2,
+	}); err != nil {
+		t.Fatalf("RenovarReserva preservar: %v", err)
+	}
+	got, err = s.verUS(ctx, u1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Modelo == nil || *got.Modelo != mExec || got.Esforco == nil || *got.Esforco != eExec ||
+		got.ModeloExecutor == nil || *got.ModeloExecutor != mExec || got.EsforcoExecutor == nil || *got.EsforcoExecutor != eExec {
+		t.Fatalf("preservação falhou: %+v", got)
+	}
+
+	// 4. Revisão (nova reserva): grava modelo e modelo_revisor sem apagar executor nem herdar esforco_executor.
+	if _, err := s.LiberarReserva(ctx, &a, PedidoLiberacao{
+		ID:             res1.ID,
+		Dono:           res1.Dono,
+		Geracao:        res1.Geracao,
+		PaneVerificado: &PaneVerificado{PaneID: panePlan, Status: "done", VerificadoEm: s.agora(), Geracao: res1.Geracao},
+	}); err != nil {
+		t.Fatalf("LiberarReserva res1: %v", err)
+	}
+	resRev, err := s.ReservarCapacidade(ctx, &a, PedidoReserva{
+		OndaID:           o.ID,
+		US:               &u1,
+		Classe:           ClasseRevisor,
+		ChaveIdempotente: "k-rev",
+	})
+	if err != nil {
+		t.Fatalf("ReservarCapacidade rev: %v", err)
+	}
+	paneRev := "w7:pRV"
+	stRev, papRev := "rev", "revisao"
+	mRev := "gpt-5.5"
+	if _, err := s.RenovarReserva(ctx, &a, PedidoRenovacao{
+		ID:       resRev.ID,
+		Dono:     resRev.Dono,
+		Geracao:  resRev.Geracao,
+		PaneID:   &paneRev,
+		StatusUS: &stRev,
+		Papel:    &papRev,
+		Rodada:   &rod1,
+		Modelo:   &mRev,
+	}); err != nil {
+		t.Fatalf("RenovarReserva rev: %v", err)
+	}
+	got, err = s.verUS(ctx, u1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "rev" || got.Modelo == nil || *got.Modelo != mRev {
+		t.Fatalf("rev modelo = %+v", got)
+	}
+	if got.ModeloRevisor == nil || *got.ModeloRevisor != mRev || got.EsforcoRevisor != nil {
+		t.Fatalf("rev modelo_revisor/esforco_revisor = %+v", got)
+	}
+	if got.ModeloExecutor == nil || *got.ModeloExecutor != mExec || got.EsforcoExecutor == nil || *got.EsforcoExecutor != eExec {
+		t.Fatalf("rev apagou executor: %+v", got)
+	}
+
+	// Diário registra trocas de modelo, executor e revisor.
+	es, err := s.Diario(ctx, nil, FiltroDiario{OndaID: o.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ds []string
+	for _, e := range es {
+		if e.Tipo == "us.status" {
+			ds = append(ds, string(e.Detalhe))
+		}
+	}
+	juntos := strings.Join(ds, "\n")
+	for _, quer := range []string{
+		`"modelo":"gemini-4-neon-medium"`,
+		`"modelo":"claude-sonnet-5-5"`,
+		`"modelo_antes":"gemini-4-neon-medium"`,
+		`"modelo_executor":"claude-sonnet-5-5"`,
+		`"esforco_executor":"high"`,
+		`"modelo_revisor":"gpt-5.5"`,
+	} {
+		if !strings.Contains(juntos, quer) {
+			t.Errorf("diário sem %s:\n%s", quer, juntos)
+		}
+	}
+
+	// 5. Validação: modelo ou esforço inválido é rejeitado com erro de uso sem alterar a US.
+	u2 := us(t, "proj/2")
+	res2, err := s.ReservarCapacidade(ctx, &a, PedidoReserva{
+		OndaID:           o.ID,
+		US:               &u2,
+		Classe:           ClasseExecutor,
+		ChaveIdempotente: "k-inv",
+	})
+	if err != nil {
+		t.Fatalf("ReservarCapacidade u2: %v", err)
+	}
+	pane2 := "w7:p2"
+	inv := "com espaço"
+	if _, err := s.RenovarReserva(ctx, &a, PedidoRenovacao{
+		ID:       res2.ID,
+		Dono:     res2.Dono,
+		Geracao:  res2.Geracao,
+		PaneID:   &pane2,
+		StatusUS: &stExec,
+		Modelo:   &inv,
+	}); codigo(err) != "uso" {
+		t.Fatalf("modelo inválido = %v, queria uso", err)
+	}
+	got2, err := s.verUS(ctx, u2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2.Status != "wait" || got2.Modelo != nil {
+		t.Fatalf("US 2 mudou após erro de validação: %+v", got2)
+	}
+}

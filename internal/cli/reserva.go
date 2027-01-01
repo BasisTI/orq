@@ -132,6 +132,13 @@ func (a *App) reservaCmd() *cobra.Command {
 					Esforco: renEsforco,
 					Familia: renFamilia,
 				}
+			} else {
+				if cmd.Flags().Changed("modelo") {
+					p.Modelo = &renModelo
+				}
+				if cmd.Flags().Changed("esforco") {
+					p.Esforco = &renEsforco
+				}
 			}
 			r, err := st.RenovarReserva(ctx, coord, p)
 			if err != nil {
@@ -149,8 +156,8 @@ func (a *App) reservaCmd() *cobra.Command {
 	renovar.Flags().IntVar(&renRodada, "rodada", 0, "rodada da US na transição atômica")
 	renovar.Flags().StringVar(&renContrato, "contrato", "", "caminho do JSON do contrato para conferir e transitar na mesma transação")
 	renovar.Flags().StringVar(&renHarness, "harness", "", "harness real observado no agente (usado com --contrato)")
-	renovar.Flags().StringVar(&renModelo, "modelo", "", "modelo real observado no agente (usado com --contrato)")
-	renovar.Flags().StringVar(&renEsforco, "esforco", "", "esforço real observado no agente (usado com --contrato)")
+	renovar.Flags().StringVar(&renModelo, "modelo", "", "modelo do agente (gravado na US com --status e/ou validado com --contrato)")
+	renovar.Flags().StringVar(&renEsforco, "esforco", "", "esforço do agente (gravado na US com --status e/ou validado com --contrato)")
 	renovar.Flags().StringVar(&renFamilia, "familia", "", "família observada (padrão: derivada de --modelo)")
 
 	var libDono, libMotivo, libPane, libPaneStatus, libVerificadoEm string
