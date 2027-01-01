@@ -147,14 +147,19 @@ func (s *Store) AvaliarInatividade(ctx context.Context, ondaID int64) error {
 	return s.escrever(ctx, func(tx *tx) error {
 		clause := `WHERE encerrada_em IS NULL`
 		var args []any
+		ctxEval := ctx
 		if ondaID > 0 {
 			if err := operarOnda(ctx, tx, ondaID); err != nil {
 				return err
 			}
 			clause = `WHERE id = ? AND encerrada_em IS NULL`
 			args = append(args, ondaID)
+		} else if _, temUsuario := UsuarioDoContexto(ctx); temUsuario {
+			// Chamada autenticada em lote (daemon/RPC): restringe estritamente às ondas próprias
+			// da máquina (nunca grava alerta nem fila em ondas de outro dono, mesmo para Gerente).
+			ctxEval = soProprias(ctx)
 		}
-		ondas, err := s.carregarOndas(ctx, tx, clause, args...)
+		ondas, err := s.carregarOndas(ctxEval, tx, clause, args...)
 		if err != nil {
 			return err
 		}
@@ -164,34 +169,32 @@ func (s *Store) AvaliarInatividade(ctx context.Context, ondaID int64) error {
 		agora := s.Now().UTC()
 		agoraStr := agora.Format(time.RFC3339)
 		patamares := s.patamaresInatividade()
-		ctxOndas, err := s.carregarContextosInatividade(ctx, tx, ondas, agora)
+		ctxOndas, err := s.carregarContextosInatividade(ctxEval, tx, ondas, agora)
 		if err != nil {
 			return err
 		}
 		for _, o := range ondas {
 			co := ctxOndas[o.ID]
 			if o.PausadaEm != nil {
-				if err := s.resolverInatividadeAbertaTx(ctx, tx, o.ID, o.Coordenador, MotivoInatividadeOndaPausada, ""); err != nil {
+				if err := s.resolverInatividadeAbertaTx(ctxEval, tx, o.ID, o.Coordenador, MotivoInatividadeOndaPausada, ""); err != nil {
 					return err
 				}
 				continue
 			}
 			if co.sinalPassivoAtivo {
-				if _, err := tx.ExecContext(ctx, `UPDATE onda SET atividade_passiva_ate = ? WHERE id = ?`, agoraStr, o.ID); err != nil {
+				if _, err := tx.ExecContext(ctxEval, `UPDATE onda SET atividade_passiva_ate = ? WHERE id = ?`, agoraStr, o.ID); err != nil {
 					return err
 				}
-				if err := s.resolverInatividadeAbertaTx(ctx, tx, o.ID, o.Coordenador, "sinal_passivo", ""); err != nil {
+				if err := s.resolverInatividadeAbertaTx(ctxEval, tx, o.ID, o.Coordenador, "sinal_passivo", ""); err != nil {
 					return err
 				}
 				continue
 			}
-			sup, motivoSup := suprimirInatividade(o, co)
+			sup, _ := suprimirInatividade(o, co)
 			if sup {
-				if co.registro != nil && co.registro.resolvidaEm == nil {
-					if err := s.resolverInatividadeAbertaTx(ctx, tx, o.ID, o.Coordenador, motivoSup, ""); err != nil {
-						return err
-					}
-				}
+				// Supressão temporária (maquina_offline, espera_humana, onda_pronta) preserva o
+				// patamar atingido e o recibo de aviso_coord_estado do ciclo para não duplicar
+				// prompt nem alerta ao encerrar a supressão sem nova atividade real (D4/D6).
 				continue
 			}
 			if len(patamares) == 0 {
@@ -212,9 +215,15 @@ func (s *Store) AvaliarInatividade(ctx context.Context, ondaID int64) error {
 				continue
 			}
 			if !mesmoCiclo {
-				// Primeiro alerta deste ciclo de inatividade: agenda aviso único ao coordenador.
-				chaveAviso := fmt.Sprintf("inatividade:%d:%s:p1", o.ID, refStr)
-				if _, err := tx.ExecContext(ctx, `INSERT INTO onda_inatividade
+				// Primeiro alerta deste ciclo de inatividade: agenda aviso único ao coordenador
+				// somente quando o primeiro patamar observado é 1 (D6).
+				avisoEstado := AvisoCoordNaoAplicavel
+				chaveAviso := ""
+				if indice == 1 {
+					avisoEstado = AvisoCoordPendente
+					chaveAviso = fmt.Sprintf("inatividade:%d:%s:p1", o.ID, refStr)
+				}
+				if _, err := tx.ExecContext(ctxEval, `INSERT INTO onda_inatividade
 					(onda_id, ciclo_atividade_em, patamar_indice, patamar_rotulo, alerta_em, resolvida_em,
 					 aviso_coord_estado, aviso_coord_em, aviso_coord_erro, aviso_coord_chave, atualizada_em)
 					VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?)
@@ -229,19 +238,20 @@ func (s *Store) AvaliarInatividade(ctx context.Context, ondaID int64) error {
 						aviso_coord_erro = NULL,
 						aviso_coord_chave = EXCLUDED.aviso_coord_chave,
 						atualizada_em = EXCLUDED.atualizada_em`,
-					o.ID, refStr, indice, rotulo, agoraStr, AvisoCoordPendente, chaveAviso, agoraStr); err != nil {
+					o.ID, refStr, indice, rotulo, agoraStr, avisoEstado, chaveAviso, agoraStr); err != nil {
 					return err
 				}
 			} else {
-				// Avança para patamar superior no mesmo ciclo sem reagendar prompt ao coordenador.
-				if _, err := tx.ExecContext(ctx, `UPDATE onda_inatividade
+				// Avança para patamar superior no mesmo ciclo preservando aviso_coord_estado
+				// (inclusive eventuais retentativas de um p1 já pendente).
+				if _, err := tx.ExecContext(ctxEval, `UPDATE onda_inatividade
 					SET patamar_indice = ?, patamar_rotulo = ?, alerta_em = ?, atualizada_em = ?
 					WHERE onda_id = ?`,
 					indice, rotulo, agoraStr, agoraStr, o.ID); err != nil {
 					return err
 				}
 			}
-			if err := s.registrar(ctx, tx, evento{
+			if err := s.registrar(ctxEval, tx, evento{
 				coordenador: o.Coordenador,
 				ondaID:      o.ID,
 				tipo:        "inatividade.alerta",
@@ -260,10 +270,10 @@ func (s *Store) AvaliarInatividade(ctx context.Context, ondaID int64) error {
 }
 
 // AvisosInatividadePendentes devolve os avisos de destravamento pendentes das ondas abertas
-// próprias da máquina atual.
+// próprias da máquina atual. Com ORQ_INATIVIDADE_PATAMARES=off, devolve vazio.
 func (s *Store) AvisosInatividadePendentes(ctx context.Context) ([]AvisoInatividade, error) {
 	out := []AvisoInatividade{}
-	if s.ultima < 39 {
+	if s.ultima < 39 || len(s.patamaresInatividade()) == 0 {
 		return out, nil
 	}
 	err := s.ler(ctx, func(tx *tx) error {
@@ -484,7 +494,10 @@ func esperaHumanaOnda(o Onda, co contextoInatividadeOnda, enc *Encerramento) boo
 	if len(abertas) == 0 {
 		// Todas as US estão em done.
 		if o.AutorizacaoAte == "mr-pronta" && enc != nil && !enc.Pronta {
-			// Verifica se há pendência aberta ou veto técnico; se só faltam MRs, é espera humana.
+			// Só classifica como espera humana quando não há veto técnico nem pendência aberta
+			// e todas as MRs não terminais têm estado conhecido aguardando revisão/merge humano
+			// (nunca estado nil / "sem estado conhecido (falta conferir)").
+			mrAguardandoHumano := false
 			for _, u := range o.US {
 				if u.vetoTecnico {
 					return false
@@ -494,8 +507,21 @@ func esperaHumanaOnda(o Onda, co contextoInatividadeOnda, enc *Encerramento) boo
 						return false
 					}
 				}
+				for _, m := range u.MRs {
+					if m.Estado == nil {
+						return false
+					}
+					switch *m.Estado {
+					case "mesclada", "fechada":
+						continue
+					case "aberta", "pronta", "draft":
+						mrAguardandoHumano = true
+					default:
+						return false
+					}
+				}
 			}
-			return true
+			return mrAguardandoHumano
 		}
 		return false
 	}
@@ -634,13 +660,17 @@ func derivarInatividadeOnda(o Onda, co contextoInatividadeOnda, patamares []Pata
 			AvisoCoordEstado: AvisoCoordNaoAplicavel,
 		}
 	}
+	avisoEstado := AvisoCoordNaoAplicavel
+	if indice == 1 {
+		avisoEstado = AvisoCoordPendente
+	}
 	in := &InatividadeOnda{
 		Estado:           InatividadeParada,
 		Motivo:           strPtr(MotivoInatividadeSemAtualizacoes),
 		ParadaDesde:      strPtr(refStr),
 		PatamarAtual:     strPtr(rotulo),
 		PatamarIndice:    indice,
-		AvisoCoordEstado: AvisoCoordPendente,
+		AvisoCoordEstado: avisoEstado,
 	}
 	if co.registro != nil && co.registro.resolvidaEm == nil && co.registro.cicloAtividadeEm == refStr {
 		if co.registro.avisoCoordEstado != "" {

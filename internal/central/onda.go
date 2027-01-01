@@ -726,7 +726,11 @@ func (s *Store) EncerrarOnda(ctx context.Context, coord string, id int64) (Onda,
 		if err := s.resolverInatividadeAbertaTx(ctx, tx, id, valorOu(coord, dono), "onda_encerrada", ""); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE onda SET encerrada_em = ? WHERE id = ?`, s.agora(), id); err != nil {
+		qEnc := `UPDATE onda SET encerrada_em = ? WHERE id = ?`
+		if s.ultima >= 39 {
+			qEnc = `UPDATE onda SET encerrada_em = ?, pausada_em = NULL, pausa_motivo = NULL, pausada_por = NULL WHERE id = ?`
+		}
+		if _, err := tx.ExecContext(ctx, qEnc, s.agora(), id); err != nil {
 			return err
 		}
 		return s.registrar(ctx, tx, evento{coordenador: valorOu(coord, dono), ondaID: id, tipo: "onda.encerrar", detalhe: map[string]any{}})
@@ -763,7 +767,11 @@ func (s *Store) EncerrarOndaSePronta(ctx context.Context, coord string, id int64
 		if err := s.resolverInatividadeAbertaTx(ctx, tx, id, valorOu(coord, os[0].Coordenador), "onda_encerrada", ""); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE onda SET encerrada_em = ? WHERE id = ?`, s.agora(), id); err != nil {
+		qEnc := `UPDATE onda SET encerrada_em = ? WHERE id = ?`
+		if s.ultima >= 39 {
+			qEnc = `UPDATE onda SET encerrada_em = ?, pausada_em = NULL, pausa_motivo = NULL, pausada_por = NULL WHERE id = ?`
+		}
+		if _, err := tx.ExecContext(ctx, qEnc, s.agora(), id); err != nil {
 			return err
 		}
 		encerrada = true

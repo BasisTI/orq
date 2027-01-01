@@ -335,3 +335,351 @@ func TestVigilanciaOndaPausada(t *testing.T) {
 		t.Fatalf("vigilância em onda pausada esperava espera_legitima/onda_pausada, got %s/%s", diags[0].Situacao, diags[0].Motivo)
 	}
 }
+
+func TestRegressaoR1RecorteEscritaGerente(t *testing.T) {
+	ctx := context.Background()
+	st := abrirLoja(t)
+	agora := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	st.Now = func() time.Time { return agora }
+
+	ana, err := st.GarantirUsuario(ctx, "ana", "Ana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ger, err := st.GarantirUsuario(ctx, "ger", "Gerente")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ger.Gerente = true
+	ctxAna := central.ComMaquina(central.ComUsuario(ctx, ana), central.MaquinaLocal{Chave: "maq-ana", Hostname: "host-ana"})
+	ctxGer := central.ComMaquina(central.ComUsuario(ctx, ger), central.MaquinaLocal{Chave: "maq-ger", Hostname: "host-ger"})
+
+	if _, err := st.PulsarMaquina(ctxAna); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PulsarMaquina(ctxGer); err != nil {
+		t.Fatal(err)
+	}
+	coord, err := st.RegistrarCoord(ctxAna, central.Registro{Nome: "c-ana", Pane: "p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	onda, err := st.CriarOnda(ctxAna, coord, central.NovaOnda{
+		Titulo: "Onda da Ana",
+		US:     []refs.US{{Projeto: "orq", Ref: 301}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	agora = agora.Add(65 * time.Minute)
+	if _, err := st.PulsarMaquina(ctxAna); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PulsarMaquina(ctxGer); err != nil {
+		t.Fatal(err)
+	}
+
+	// Gerente avalia em lote: NÃO pode alterar diário nem fila da onda da Ana.
+	if err := st.AvaliarInatividade(ctxGer, 0); err != nil {
+		t.Fatal(err)
+	}
+	pendsAna, err := st.AvisosInatividadePendentes(ctxAna)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pendsAna) != 0 {
+		t.Fatalf("gerente avaliando lote não deveria enfileirar aviso para onda da Ana: %+v", pendsAna)
+	}
+	evs, err := st.Diario(ctxAna, nil, central.FiltroDiario{OndaID: onda.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range evs {
+		if ev.Tipo == "inatividade.alerta" {
+			t.Fatalf("gerente avaliando lote não deveria gravar inatividade.alerta na onda da Ana")
+		}
+	}
+
+	// Avaliação interna sem usuário (orq servidor) continua avaliando globalmente.
+	if err := st.AvaliarInatividade(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	pendsAna, err = st.AvisosInatividadePendentes(ctxAna)
+	if err != nil || len(pendsAna) != 1 {
+		t.Fatalf("avaliação global interna deveria enfileirar 1 aviso para Ana, got %d err=%v", len(pendsAna), err)
+	}
+}
+
+func TestRegressaoR1DuplicacaoAposOffline(t *testing.T) {
+	ctx := context.Background()
+	st := abrirLoja(t)
+	agora := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	st.Now = func() time.Time { return agora }
+
+	ana, err := st.GarantirUsuario(ctx, "ana", "Ana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxAna := central.ComMaquina(central.ComUsuario(ctx, ana), central.MaquinaLocal{Chave: "maq-ana", Hostname: "host-ana"})
+	if _, err := st.PulsarMaquina(ctxAna); err != nil {
+		t.Fatal(err)
+	}
+	coord, err := st.RegistrarCoord(ctxAna, central.Registro{Nome: "c1", Pane: "p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	onda, err := st.CriarOnda(ctxAna, coord, central.NovaOnda{
+		Titulo: "Onda offline",
+		US:     []refs.US{{Projeto: "orq", Ref: 302}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1h05 online: dispara p1 e confirma envio ao coordenador.
+	agora = agora.Add(65 * time.Minute)
+	if _, err := st.PulsarMaquina(ctxAna); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AvaliarInatividade(ctxAna, 0); err != nil {
+		t.Fatal(err)
+	}
+	pends, err := st.AvisosInatividadePendentes(ctxAna)
+	if err != nil || len(pends) != 1 {
+		t.Fatalf("esperava 1 pendente em p1, got %d err=%v", len(pends), err)
+	}
+	if err := st.ConfirmarAvisoInatividade(ctxAna, onda.ID, pends[0].Chave); err != nil {
+		t.Fatal(err)
+	}
+
+	// Queda breve de heartbeat (2 min > OfflinePadrao 1 min): máquina fica offline.
+	agora = agora.Add(2 * time.Minute)
+	if err := st.AvaliarInatividade(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	vOff, _ := st.VerOnda(ctxAna, onda.ID)
+	if vOff.Inatividade == nil || vOff.Inatividade.Estado != central.InatividadeSuprimida {
+		t.Fatalf("máquina offline deveria suprimir no snapshot, got %+v", vOff.Inatividade)
+	}
+
+	// Volta online sem nova atividade: NÃO pode recriar p1 na fila nem repetir alerta.
+	agora = agora.Add(10 * time.Second)
+	if _, err := st.PulsarMaquina(ctxAna); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AvaliarInatividade(ctxAna, 0); err != nil {
+		t.Fatal(err)
+	}
+	pends, err = st.AvisosInatividadePendentes(ctxAna)
+	if err != nil || len(pends) != 0 {
+		t.Fatalf("retorno online sem atividade não pode duplicar aviso p1 na fila: %+v err=%v", pends, err)
+	}
+	vOn, _ := st.VerOnda(ctxAna, onda.ID)
+	if vOn.Inatividade == nil || vOn.Inatividade.Estado != central.InatividadeParada || vOn.Inatividade.AvisoCoordEstado != central.AvisoCoordEnviado {
+		t.Fatalf("retorno online deveria manter parada com aviso_coord_estado=enviado, got %+v", vOn.Inatividade)
+	}
+}
+
+func TestRegressaoR1FilaComAlertasDesligados(t *testing.T) {
+	ctx := context.Background()
+	st := abrirLoja(t)
+	agora := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	st.Now = func() time.Time { return agora }
+
+	coord, err := st.RegistrarCoord(ctx, central.Registro{Nome: "c1", Pane: "p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	onda, err := st.CriarOnda(ctx, coord, central.NovaOnda{
+		Titulo: "Onda off",
+		US:     []refs.US{{Projeto: "orq", Ref: 303}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agora = agora.Add(65 * time.Minute)
+	if err := st.AvaliarInatividade(ctx, onda.ID); err != nil {
+		t.Fatal(err)
+	}
+	if pends, err := st.AvisosInatividadePendentes(ctx); err != nil || len(pends) != 1 {
+		t.Fatalf("antes de off esperava 1 pendente, got %d err=%v", len(pends), err)
+	}
+
+	// Reconfigura com ORQ_INATIVIDADE_PATAMARES=off.
+	st.InatividadeDesligada = true
+	st.InatividadePatamares = nil
+	pends, err := st.AvisosInatividadePendentes(ctx)
+	if err != nil || len(pends) != 0 {
+		t.Fatalf("com inatividade desligada esperava fila vazia, got %+v err=%v", pends, err)
+	}
+	v, _ := st.VerOnda(ctx, onda.ID)
+	if v.Inatividade == nil || v.Inatividade.Estado != central.InatividadeAtiva {
+		t.Fatalf("com inatividade desligada não deveria expor parada, got %+v", v.Inatividade)
+	}
+}
+
+func TestRegressaoR1SaltoDePatamarP2(t *testing.T) {
+	ctx := context.Background()
+	st := abrirLoja(t)
+	agora := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	st.Now = func() time.Time { return agora }
+
+	coord, err := st.RegistrarCoord(ctx, central.Registro{Nome: "c1", Pane: "p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	onda, err := st.CriarOnda(ctx, coord, central.NovaOnda{
+		Titulo: "Onda salto p2",
+		US:     []refs.US{{Projeto: "orq", Ref: 304}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Primeira avaliação já após 2h05: nasce em p2 e NÃO agenda prompt ao coordenador (D6).
+	agora = agora.Add(125 * time.Minute)
+	if err := st.AvaliarInatividade(ctx, onda.ID); err != nil {
+		t.Fatal(err)
+	}
+	pends, err := st.AvisosInatividadePendentes(ctx)
+	if err != nil || len(pends) != 0 {
+		t.Fatalf("entrada direta em p2 não deve agendar prompt na fila: %+v err=%v", pends, err)
+	}
+	v, _ := st.VerOnda(ctx, onda.ID)
+	if v.Inatividade == nil || v.Inatividade.PatamarIndice != 2 || v.Inatividade.AvisoCoordEstado != central.AvisoCoordNaoAplicavel {
+		t.Fatalf("entrada direta em p2 deveria ficar patamar=2 e aviso=nao_aplicavel, got %+v", v.Inatividade)
+	}
+
+	// Caso complementar: p1 já pendente que sobe para p2 preserva retentativas de p1.
+	coord2, err := st.RegistrarCoord(ctx, central.Registro{Nome: "c2", Pane: "p2", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	onda2, err := st.CriarOnda(ctx, coord2, central.NovaOnda{
+		Titulo: "Onda p1 depois p2",
+		US:     []refs.US{{Projeto: "orq", Ref: 305}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agora = agora.Add(65 * time.Minute)
+	if err := st.AvaliarInatividade(ctx, onda2.ID); err != nil {
+		t.Fatal(err)
+	}
+	agora = agora.Add(60 * time.Minute)
+	if err := st.AvaliarInatividade(ctx, onda2.ID); err != nil {
+		t.Fatal(err)
+	}
+	pends, err = st.AvisosInatividadePendentes(ctx)
+	if err != nil || len(pends) != 1 || pends[0].OndaID != onda2.ID {
+		t.Fatalf("p1 previamente pendente deveria seguir na fila ao subir para p2: %+v err=%v", pends, err)
+	}
+}
+
+func TestRegressaoR1SupressaoMRDesconhecida(t *testing.T) {
+	ctx := context.Background()
+	st := abrirLoja(t)
+	agora := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	st.Now = func() time.Time { return agora }
+
+	coord, err := st.RegistrarCoord(ctx, central.Registro{Nome: "c1", Pane: "p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	onda, err := st.CriarOnda(ctx, coord, central.NovaOnda{
+		Titulo: "Onda mr-pronta sem estado",
+		Ate:    "mr-pronta",
+		US:     []refs.US{{Projeto: "orq", Ref: 306}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mrURL := "https://github.com/BasisTI/orq/pull/306"
+	if _, _, err := st.AdicionarMR(ctx, &coord, refs.US{Projeto: "orq", Ref: 306}, mrURL); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.AtualizarStatus(ctx, &coord, refs.US{Projeto: "orq", Ref: 306}, central.MudancaStatus{Status: "done"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Após 70 min sem estado da MR conhecido: deve ficar parada (não suprimida).
+	agora = agora.Add(70 * time.Minute)
+	if err := st.AvaliarInatividade(ctx, onda.ID); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := st.VerOnda(ctx, onda.ID)
+	if v.Inatividade == nil || v.Inatividade.Estado != central.InatividadeParada {
+		t.Fatalf("MR sem estado conhecido não deve suprimir como espera_humana, got %+v", v.Inatividade)
+	}
+
+	// Quando a forja confirma estado "pronta" aguardando revisão/merge humano, aí suprime.
+	if err := st.GravarMR(ctx, mrURL, central.ValorMR{Estado: "pronta"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	agora = agora.Add(70 * time.Minute)
+	if err := st.AvaliarInatividade(ctx, onda.ID); err != nil {
+		t.Fatal(err)
+	}
+	v, _ = st.VerOnda(ctx, onda.ID)
+	if v.Inatividade == nil || v.Inatividade.Estado != central.InatividadeSuprimida || v.Inatividade.Motivo == nil || *v.Inatividade.Motivo != central.MotivoInatividadeEsperaHumana {
+		t.Fatalf("MR pronta em --ate mr-pronta deveria suprimir por espera_humana, got %+v", v.Inatividade)
+	}
+}
+
+func TestRegressaoR1EncerramentoLimpaPausa(t *testing.T) {
+	ctx := context.Background()
+	st := abrirLoja(t)
+	agora := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	st.Now = func() time.Time { return agora }
+
+	coord, err := st.RegistrarCoord(ctx, central.Registro{Nome: "c1", Pane: "p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1. Encerramento manual.
+	onda1, err := st.CriarOnda(ctx, coord, central.NovaOnda{
+		Titulo: "Onda manual",
+		US:     []refs.US{{Projeto: "orq", Ref: 307}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PausarOnda(ctx, "c1", onda1.ID, "pausa manual"); err != nil {
+		t.Fatal(err)
+	}
+	enc1, err := st.EncerrarOnda(ctx, "c1", onda1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enc1.PausadaEm != nil || enc1.PausaMotivo != nil || enc1.PausadaPor != nil {
+		t.Fatalf("EncerrarOnda deveria limpar campos de pausa: %+v", enc1)
+	}
+
+	// 2. Encerramento automático (EncerrarOndaSePronta).
+	onda2, err := st.CriarOnda(ctx, coord, central.NovaOnda{
+		Titulo: "Onda auto",
+		Ate:    "plano",
+		US:     []refs.US{{Projeto: "orq", Ref: 308}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.AtualizarStatus(ctx, &coord, refs.US{Projeto: "orq", Ref: 308}, central.MudancaStatus{Status: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PausarOnda(ctx, "c1", onda2.ID, "pausa auto"); err != nil {
+		t.Fatal(err)
+	}
+	fechou, err := st.EncerrarOndaSePronta(ctx, "c1", onda2.ID)
+	if err != nil || !fechou {
+		t.Fatalf("EncerrarOndaSePronta: fechou=%v err=%v", fechou, err)
+	}
+	enc2, err := st.VerOnda(ctx, onda2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enc2.PausadaEm != nil || enc2.PausaMotivo != nil || enc2.PausadaPor != nil {
+		t.Fatalf("EncerrarOndaSePronta deveria limpar campos de pausa: %+v", enc2)
+	}
+}
