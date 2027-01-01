@@ -24,6 +24,8 @@ type BackendHCAdapter struct {
 	AplicarLayoutApp func(ctx context.Context, acao string, terminalID, tab, rotulo string) error
 	// HerdrAppDisponivel permite sobrescrever a detecção da GUI herdr-app em testes.
 	HerdrAppDisponivel func(ctx context.Context) bool
+	// ConectarSessao permite injetar conexões RPC por canal/sessão (HC_SESSION) em testes.
+	ConectarSessao func(ctx context.Context, canal string) (*orqrt.ConexaoRPC, error)
 }
 
 var _ Backend = (*BackendHCAdapter)(nil)
@@ -38,12 +40,27 @@ func (b *BackendHCAdapter) agora() time.Time {
 }
 
 func (b *BackendHCAdapter) abrirConn(ctx context.Context) (*orqrt.ConexaoRPC, error) {
+	sess := ""
+	if b.Core != nil {
+		sess = b.Core.Sessao
+	}
+	return b.abrirConnParaCanal(ctx, sess)
+}
+
+func (b *BackendHCAdapter) abrirConnParaCanal(ctx context.Context, canal string) (*orqrt.ConexaoRPC, error) {
 	if b.Core == nil {
 		return nil, &ErroBackend{
 			Codigo:   "erro_backend",
 			Mensagem: "adaptador hc sem cliente HerdrCore configurado",
 			ExitCode: ExitErroBackend,
 		}
+	}
+	canal = strings.TrimSpace(canal)
+	if canal == "" {
+		canal = strings.TrimSpace(b.Core.Sessao)
+	}
+	if b.ConectarSessao != nil {
+		return b.ConectarSessao(ctx, canal)
 	}
 	if b.Core.Conectar != nil {
 		return b.Core.Conectar(ctx)
@@ -58,7 +75,7 @@ func (b *BackendHCAdapter) abrirConn(ctx context.Context) (*orqrt.ConexaoRPC, er
 			ExitCode: ExitErroBackend,
 		}
 	}
-	conn, err := orqrt.AbrirConexaoHC(ctx, bin, b.Core.Sessao, b.Core.EnvExtra)
+	conn, err := orqrt.AbrirConexaoHC(ctx, bin, canal, b.Core.EnvExtra)
 	if err != nil {
 		return nil, &ErroBackend{
 			Codigo:   "erro_backend",
@@ -142,6 +159,16 @@ func (b *BackendHCAdapter) Abrir(ctx context.Context, op OpcoesAbrir) (Resultado
 		defer cancel()
 	}
 
+	// S2: com --exigir-layout, verifica disponibilidade do herdr-app ANTES de iniciar o harness.
+	if op.ExigirLayout && b.AplicarLayoutApp == nil && !b.temHerdrApp(callCtx) {
+		return ResultadoAbrir{}, &ErroBackend{
+			Codigo:   "erro_backend",
+			Mensagem: "layout visual exigido (--exigir-layout), mas o herdr-app não está disponível",
+			Dica:     "abra o herdr-app ou remova --exigir-layout para operar em modo headless no hc",
+			ExitCode: ExitErroBackend,
+		}
+	}
+
 	ti, err := b.Core.ExecutarHeadless(callCtx, orqrt.OpcoesRun{
 		Name:          op.Nome,
 		Argv:          argv,
@@ -186,6 +213,8 @@ func (b *BackendHCAdapter) Abrir(ctx context.Context, op OpcoesAbrir) (Resultado
 			avisos = append(avisos, aviso)
 		}
 		if !okLayout && op.ExigirLayout {
+			// S2: se a falha de layout ocorreu após a criação, encerra/remove o terminal recém-criado.
+			b.limparTerminalOrfao(ctx, ti, coreID)
 			return ResultadoAbrir{}, &ErroBackend{
 				Codigo:   "erro_backend",
 				Mensagem: "layout visual exigido (--exigir-layout), mas o herdr-app não está disponível",
@@ -232,7 +261,13 @@ func (b *BackendHCAdapter) Enviar(ctx context.Context, op OpcoesEnviar) (Resulta
 		}
 	}
 
-	ti, err := b.obterTerminalHC(ctx, op.Alvo)
+	conn, err := b.abrirConnParaCanal(ctx, op.Vinculo.CanalRuntime)
+	if err != nil {
+		return ResultadoEnviar{}, err
+	}
+	defer conn.Fechar()
+
+	ti, err := b.obterTerminalValidadoConn(ctx, conn, op.Alvo, op.Vinculo)
 	if err != nil {
 		return ResultadoEnviar{}, err
 	}
@@ -246,12 +281,6 @@ func (b *BackendHCAdapter) Enviar(ctx context.Context, op OpcoesEnviar) (Resulta
 			ExitCode: ExitRecusado,
 		}
 	}
-
-	conn, err := b.abrirConn(ctx)
-	if err != nil {
-		return ResultadoEnviar{}, err
-	}
-	defer conn.Fechar()
 
 	inicio := b.agora()
 	callCtx := ctx
@@ -287,7 +316,7 @@ func (b *BackendHCAdapter) Enviar(ctx context.Context, op OpcoesEnviar) (Resulta
 		w := terminalParaWorker(ti, op.Alvo)
 		w.Estado = EstadoWorking
 		if op.EsperarTurno {
-			if atual, errGet := b.obterTerminalHC(ctx, ti.Address); errGet == nil {
+			if atual, errGet := b.obterTerminalValidadoConn(ctx, conn, ti.Address, op.Vinculo); errGet == nil {
 				w = terminalParaWorker(atual, op.Alvo)
 			}
 		}
@@ -326,7 +355,7 @@ func (b *BackendHCAdapter) Enviar(ctx context.Context, op OpcoesEnviar) (Resulta
 	if ehTimeout(callCtx, errSend) {
 		obsCtx, cancelObs := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancelObs()
-		if atual, errGet := b.obterTerminalHC(obsCtx, ti.Address); errGet == nil {
+		if atual, errGet := b.obterTerminalValidado(obsCtx, ti.Address, op.Vinculo); errGet == nil {
 			est := estadoDeTerminalHC(atual)
 			w := terminalParaWorker(atual, op.Alvo)
 			w.AtualizadoEm = b.agora().Format(time.RFC3339)
@@ -361,15 +390,16 @@ func (b *BackendHCAdapter) Enviar(ctx context.Context, op OpcoesEnviar) (Resulta
 }
 
 func (b *BackendHCAdapter) Tecla(ctx context.Context, op OpcoesTecla) (WorkerInfo, []string, error) {
-	ti, err := b.obterTerminalHC(ctx, op.Alvo)
-	if err != nil {
-		return WorkerInfo{}, nil, err
-	}
-	conn, err := b.abrirConn(ctx)
+	conn, err := b.abrirConnParaCanal(ctx, op.Vinculo.CanalRuntime)
 	if err != nil {
 		return WorkerInfo{}, nil, err
 	}
 	defer conn.Fechar()
+
+	ti, err := b.obterTerminalValidadoConn(ctx, conn, op.Alvo, op.Vinculo)
+	if err != nil {
+		return WorkerInfo{}, nil, err
+	}
 
 	callCtx := ctx
 	var cancel context.CancelFunc
@@ -396,19 +426,19 @@ func (b *BackendHCAdapter) Tecla(ctx context.Context, op OpcoesTecla) (WorkerInf
 	return w, nil, nil
 }
 
-func (b *BackendHCAdapter) Estado(ctx context.Context, alvo string, comFilhos bool) (ResultadoEstado, error) {
-	ti, err := b.obterTerminalHC(ctx, alvo)
+func (b *BackendHCAdapter) Estado(ctx context.Context, op OpcoesEstado) (ResultadoEstado, error) {
+	ti, err := b.obterTerminalValidado(ctx, op.Alvo, op.Vinculo)
 	if err != nil {
 		return ResultadoEstado{}, err
 	}
-	w := terminalParaWorker(ti, alvo)
+	w := terminalParaWorker(ti, op.Alvo)
 	w.AtualizadoEm = b.agora().Format(time.RFC3339)
 	res := ResultadoEstado{
 		Worker: w,
-		Canal:  b.Core.Sessao,
+		Canal:  firstNonEmpty(op.Vinculo.CanalRuntime, b.Core.Sessao),
 		PID:    int(ti.PID),
 	}
-	if comFilhos {
+	if op.ComFilhos {
 		filhos := listarFilhosProc(b.ProcRaiz, int(ti.PID))
 		res.Filhos = filhos
 		res.TemFilhos = len(filhos) > 0
@@ -417,15 +447,16 @@ func (b *BackendHCAdapter) Estado(ctx context.Context, alvo string, comFilhos bo
 }
 
 func (b *BackendHCAdapter) Ler(ctx context.Context, op OpcoesLer) (ResultadoLer, error) {
-	ti, err := b.obterTerminalHC(ctx, op.Alvo)
-	if err != nil {
-		return ResultadoLer{}, err
-	}
-	conn, err := b.abrirConn(ctx)
+	conn, err := b.abrirConnParaCanal(ctx, op.Vinculo.CanalRuntime)
 	if err != nil {
 		return ResultadoLer{}, err
 	}
 	defer conn.Fechar()
+
+	ti, err := b.obterTerminalValidadoConn(ctx, conn, op.Alvo, op.Vinculo)
+	if err != nil {
+		return ResultadoLer{}, err
+	}
 
 	linhas := 0
 	if op.Fonte == "recente" {
@@ -470,7 +501,13 @@ func (b *BackendHCAdapter) Ler(ctx context.Context, op OpcoesLer) (ResultadoLer,
 }
 
 func (b *BackendHCAdapter) Renomear(ctx context.Context, op OpcoesRenomear) (ResultadoRenomear, error) {
-	ti, err := b.obterTerminalHC(ctx, op.Alvo)
+	conn, err := b.abrirConnParaCanal(ctx, op.Vinculo.CanalRuntime)
+	if err != nil {
+		return ResultadoRenomear{}, err
+	}
+	defer conn.Fechar()
+
+	ti, err := b.obterTerminalValidadoConn(ctx, conn, op.Alvo, op.Vinculo)
 	if err != nil {
 		return ResultadoRenomear{}, err
 	}
@@ -482,11 +519,6 @@ func (b *BackendHCAdapter) Renomear(ctx context.Context, op OpcoesRenomear) (Res
 		labels["orq.rotulo"] = strings.TrimSpace(op.Rotulo)
 	}
 	if len(labels) > 0 {
-		conn, err := b.abrirConn(ctx)
-		if err != nil {
-			return ResultadoRenomear{}, err
-		}
-		defer conn.Fechar()
 		if err := conn.Chamar(ctx, "terminal.label", map[string]any{
 			"terminal": ti.Address,
 			"labels":   labels,
@@ -513,7 +545,13 @@ func (b *BackendHCAdapter) Renomear(ctx context.Context, op OpcoesRenomear) (Res
 }
 
 func (b *BackendHCAdapter) Fechar(ctx context.Context, op OpcoesFechar) (ResultadoFechar, error) {
-	ti, err := b.obterTerminalHC(ctx, op.Alvo)
+	conn, err := b.abrirConnParaCanal(ctx, op.Vinculo.CanalRuntime)
+	if err != nil {
+		return ResultadoFechar{}, err
+	}
+	defer conn.Fechar()
+
+	ti, err := b.obterTerminalValidadoConn(ctx, conn, op.Alvo, op.Vinculo)
 	if err != nil {
 		return ResultadoFechar{}, err
 	}
@@ -527,12 +565,6 @@ func (b *BackendHCAdapter) Fechar(ctx context.Context, op OpcoesFechar) (Resulta
 			ExitCode: ExitRecusado,
 		}
 	}
-
-	conn, err := b.abrirConn(ctx)
-	if err != nil {
-		return ResultadoFechar{}, err
-	}
-	defer conn.Fechar()
 
 	if ti.State != "finished" {
 		if err := conn.Chamar(ctx, "terminal.kill", map[string]any{"terminal": ti.Address}, nil); err != nil {
@@ -624,12 +656,115 @@ func (b *BackendHCAdapter) Capacidades(ctx context.Context) (Capacidades, []stri
 	}, avisos, nil
 }
 
-func (b *BackendHCAdapter) obterTerminalHC(ctx context.Context, alvo string) (orqrt.TerminalInfo, error) {
-	ti, err := b.Core.ObterTerminal(ctx, alvo)
+func (b *BackendHCAdapter) obterTerminalValidado(ctx context.Context, alvo string, vinculo VinculoAlvo) (orqrt.TerminalInfo, error) {
+	conn, err := b.abrirConnParaCanal(ctx, vinculo.CanalRuntime)
 	if err != nil {
-		return orqrt.TerminalInfo{}, mapearErroHC(err, alvo, "consultar")
+		return orqrt.TerminalInfo{}, err
+	}
+	defer conn.Fechar()
+	return b.obterTerminalValidadoConn(ctx, conn, alvo, vinculo)
+}
+
+// obterTerminalValidadoConn valida core_id (quando vinculado), obtém o terminal na mesma conexão
+// e exige correspondência exata de (nome, id_nativo) antes de qualquer consulta ou mutação (B1).
+func (b *BackendHCAdapter) obterTerminalValidadoConn(ctx context.Context, conn *orqrt.ConexaoRPC, alvo string, vinculo VinculoAlvo) (orqrt.TerminalInfo, error) {
+	if strings.TrimSpace(vinculo.CoreID) != "" {
+		var hello struct {
+			Core struct {
+				ID string `json:"id"`
+			} `json:"core"`
+		}
+		if err := conn.Chamar(ctx, "hello", map[string]any{}, &hello); err != nil {
+			return orqrt.TerminalInfo{}, mapearErroHC(err, alvo, "validar core")
+		}
+		if strings.TrimSpace(hello.Core.ID) != strings.TrimSpace(vinculo.CoreID) {
+			return orqrt.TerminalInfo{}, &ErroBackend{
+				Base:     ErrSumiu,
+				Codigo:   "sumiu",
+				Mensagem: fmt.Sprintf("worker %q vinculado ao core %s, mas o destino respondeu core %s", firstNonEmpty(vinculo.NomeEsperado, alvo), vinculo.CoreID, hello.Core.ID),
+				Dica:     "verifique HC_SESSION ou o vínculo do worker antes de operar",
+				ExitCode: ExitSumiu,
+			}
+		}
+	}
+	ti, err := b.obterTerminalConn(ctx, conn, alvo)
+	if err != nil {
+		return orqrt.TerminalInfo{}, err
+	}
+	if idEsp := strings.TrimSpace(vinculo.IDNativo); idEsp != "" && ti.Address != idEsp {
+		return orqrt.TerminalInfo{}, &ErroBackend{
+			Base:     ErrSumiu,
+			Codigo:   "sumiu",
+			Mensagem: fmt.Sprintf("terminal %s diverge do id_nativo esperado %s", ti.Address, idEsp),
+			ExitCode: ExitSumiu,
+		}
+	}
+	if nomeEsp := strings.TrimSpace(vinculo.NomeEsperado); nomeEsp != "" {
+		nomeObs := firstNonEmpty(ti.Name, ti.Labels["orq.worker"])
+		// Quando há vínculo explícito (IDNativo/CoreID) ou quando o terminal possui nome observável,
+		// exige correspondência exata com NomeEsperado para nunca atuar em terminal homônimo (B1).
+		if strings.TrimSpace(vinculo.IDNativo) != "" || strings.TrimSpace(vinculo.CoreID) != "" {
+			if nomeObs != nomeEsp {
+				return orqrt.TerminalInfo{}, &ErroBackend{
+					Base:     ErrSumiu,
+					Codigo:   "sumiu",
+					Mensagem: fmt.Sprintf("terminal %s no destino pertence ao worker %q, não a %q", ti.Address, nomeObs, nomeEsp),
+					ExitCode: ExitSumiu,
+				}
+			}
+		} else if nomeObs != "" && nomeObs != nomeEsp && alvo != ti.Address {
+			return orqrt.TerminalInfo{}, &ErroBackend{
+				Base:     ErrSumiu,
+				Codigo:   "sumiu",
+				Mensagem: fmt.Sprintf("terminal %s pertence a %q, não a %q", ti.Address, nomeObs, nomeEsp),
+				ExitCode: ExitSumiu,
+			}
+		}
 	}
 	return ti, nil
+}
+
+// limparTerminalOrfao encerra e remove um terminal recém-criado quando --exigir-layout falha (S2).
+func (b *BackendHCAdapter) limparTerminalOrfao(ctx context.Context, ti orqrt.TerminalInfo, coreID string) {
+	if ti.Address == "" {
+		return
+	}
+	cleanCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	conn, err := b.abrirConn(cleanCtx)
+	if err != nil {
+		return
+	}
+	defer conn.Fechar()
+	if coreID != "" {
+		var hello struct {
+			Core struct {
+				ID string `json:"id"`
+			} `json:"core"`
+		}
+		if err := conn.Chamar(cleanCtx, "hello", map[string]any{}, &hello); err != nil || hello.Core.ID != coreID {
+			return
+		}
+	}
+	atual, err := b.obterTerminalConn(cleanCtx, conn, ti.Address)
+	if err != nil {
+		return
+	}
+	if ti.PID > 0 && atual.PID > 0 && atual.PID != ti.PID {
+		return
+	}
+	if atual.State != "finished" {
+		_ = conn.Chamar(cleanCtx, "terminal.kill", map[string]any{"terminal": ti.Address}, nil)
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			tNow, errGet := b.obterTerminalConn(cleanCtx, conn, ti.Address)
+			if errGet != nil || tNow.State == "finished" {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	_ = conn.Chamar(cleanCtx, "terminal.rm", map[string]any{"terminal": ti.Address}, nil)
 }
 
 func (b *BackendHCAdapter) obterTerminalConn(ctx context.Context, conn *orqrt.ConexaoRPC, addr string) (orqrt.TerminalInfo, error) {

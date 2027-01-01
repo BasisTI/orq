@@ -92,9 +92,9 @@ func (s *storeFake) AtualizarWorker(_ context.Context, u central.WorkerAtualizac
 	if u.UltimoEnvioEm != "" {
 		w.UltimoEnvioEm = u.UltimoEnvioEm
 	}
-	if u.LimparOcioso {
+	if u.LimparOcioso || (u.Estado != "" && u.Estado != "idle") {
 		w.OciosoDesde = ""
-	} else if u.OciosoDesde != "" {
+	} else if u.OciosoDesde != "" && w.OciosoDesde == "" {
 		w.OciosoDesde = u.OciosoDesde
 	}
 	if u.Ativo != nil {
@@ -732,5 +732,325 @@ func TestListarFilhosProc(t *testing.T) {
 	filhos := listarFilhosProc(proc, 100)
 	if len(filhos) != 2 || filhos[0].PID != 101 || filhos[1].PID != 102 {
 		t.Fatalf("filhos inesperados: %+v", filhos)
+	}
+}
+
+func TestB1_FallbackNaoAtuaEmTerminalDeOutroCoreOuNome(t *testing.T) {
+	coreA := novoHCFake()
+	coreA.coreID = "core-A"
+	coreA.terminals["t1"] = map[string]any{
+		"address":  "t1",
+		"name":     "X",
+		"state":    "live",
+		"status":   map[string]any{"state": "idle"},
+		"reported": true,
+	}
+
+	coreB := novoHCFake()
+	coreB.coreID = "core-B"
+	coreB.terminals["t1"] = map[string]any{
+		"address":  "t1",
+		"name":     "Y",
+		"state":    "live",
+		"status":   map[string]any{"state": "idle"},
+		"reported": true,
+	}
+
+	st := novoStoreFake()
+	_, _ = st.RegistrarWorker(context.Background(), central.WorkerRegistro{
+		Nome:         "X",
+		Backend:      BackendHC,
+		IDNativo:     "t1",
+		CoreID:       "core-A",
+		CanalRuntime: "sess-A",
+	})
+
+	// Caso 1: conexão cai no core-B (onde t1 é Y), mas registro exige core-A / nome X.
+	// Tanto fechar quanto enviar devem falhar com ExitSumiu sem tocar em Y.
+	svcDesviado := &Servico{
+		Env:   envMap(map[string]string{}),
+		Store: st,
+		Backends: map[string]Backend{
+			BackendHC: &BackendHCAdapter{
+				Core: &orqrt.HerdrCore{Conectar: coreB.conectar, Sessao: "sess-B"},
+			},
+		},
+	}
+	resFech := svcDesviado.Fechar(context.Background(), "", 0, "X", false)
+	if resFech.ExitCode != ExitSumiu || resFech.Envelope.OK {
+		t.Fatalf("fechar X em core-B deveria recusar com sumiu: %+v", resFech)
+	}
+	resEnv := svcDesviado.Enviar(context.Background(), "", 0, "X", OpcoesEnviar{Texto: "nao envie para Y"})
+	if resEnv.ExitCode != ExitSumiu || resEnv.Envelope.OK {
+		t.Fatalf("enviar X em core-B deveria recusar com sumiu: %+v", resEnv)
+	}
+	if _, existeY := coreB.terminals["t1"]; !existeY {
+		t.Fatal("terminal Y em core-B foi removido indevidamente")
+	}
+	if coreB.sendCount.Load() != 0 {
+		t.Fatalf("terminal Y em core-B recebeu %d envio(s) indevido(s)", coreB.sendCount.Load())
+	}
+
+	// Caso 2: ConectarSessao roteia pelo CanalRuntime gravado ("sess-A" -> coreA).
+	// Agora fechar X atua exclusivamente em core-A e preserva Y em core-B.
+	svcRoteado := &Servico{
+		Env:   envMap(map[string]string{}),
+		Store: st,
+		Backends: map[string]Backend{
+			BackendHC: &BackendHCAdapter{
+				Core: &orqrt.HerdrCore{Sessao: "sess-B"},
+				ConectarSessao: func(ctx context.Context, canal string) (*orqrt.ConexaoRPC, error) {
+					if canal == "sess-A" {
+						return coreA.conectar(ctx)
+					}
+					return coreB.conectar(ctx)
+				},
+			},
+		},
+	}
+	resOK := svcRoteado.Fechar(context.Background(), "", 0, "X", false)
+	if resOK.ExitCode != ExitOK || !resOK.Envelope.OK {
+		t.Fatalf("fechar X roteado para sess-A deveria suceder: %+v", resOK)
+	}
+	if _, existeX := coreA.terminals["t1"]; existeX {
+		t.Fatal("terminal X em core-A deveria ter sido removido")
+	}
+	if _, existeY := coreB.terminals["t1"]; !existeY {
+		t.Fatal("terminal Y em core-B deveria continuar intacto")
+	}
+}
+
+func TestS1_GuardasArgvDiretoHC(t *testing.T) {
+	fake := novoHCFake()
+	svc := &Servico{
+		Env: envMap(map[string]string{"HC_TERMINAL_ID": "t0"}),
+		Backends: map[string]Backend{
+			BackendHC: &BackendHCAdapter{Core: &orqrt.HerdrCore{Conectar: fake.conectar}},
+		},
+	}
+
+	for _, caso := range []struct {
+		nome string
+		args []string
+	}{
+		{"codex-sem-no-daemon", []string{"codex"}},
+		{"codex-path-sem-no-daemon", []string{"/usr/local/bin/codex", "--model", "gpt-6"}},
+		{"agy-com-settings", []string{"agy", "--settings", "/tmp/x"}},
+		{"agy-com-skip-perms", []string{"/usr/local/bin/agy", "--dangerously-skip-permissions"}},
+	} {
+		res := svc.Abrir(context.Background(), "", OpcoesAbrir{
+			Nome: caso.nome,
+			Args: caso.args,
+		})
+		if res.ExitCode != ExitUso || res.Envelope.OK {
+			t.Fatalf("caso %s deveria falhar com exit 2 antes de abrir: %+v", caso.nome, res)
+		}
+	}
+	if len(fake.terminals) != 0 {
+		t.Fatalf("nenhum terminal deveria ter sido criado em falhas de guarda, criou %d", len(fake.terminals))
+	}
+
+	// Argv direto válido (codex --no-daemon) passa na guarda e cria terminal.
+	resOK := svc.Abrir(context.Background(), "", OpcoesAbrir{
+		Nome: "codex-ok",
+		Args: []string{"codex", "--no-daemon"},
+	})
+	if resOK.ExitCode != ExitOK || !resOK.Envelope.OK {
+		t.Fatalf("codex --no-daemon no argv direto deveria abrir: %+v", resOK)
+	}
+}
+
+func TestS2_ExigirLayoutNaoDeixaTerminalOrfao(t *testing.T) {
+	// 2a: herdr-app ausente -> recusa ANTES de chamar terminal.run.
+	fake1 := novoHCFake()
+	svc1 := &Servico{
+		Env: envMap(map[string]string{"HC_TERMINAL_ID": "t0"}),
+		Backends: map[string]Backend{
+			BackendHC: &BackendHCAdapter{
+				Core:               &orqrt.HerdrCore{Conectar: fake1.conectar},
+				HerdrAppDisponivel: func(context.Context) bool { return false },
+			},
+		},
+	}
+	res1 := svc1.Abrir(context.Background(), "", OpcoesAbrir{
+		Nome:         "orfao-pre",
+		Harness:      "claude",
+		Tab:          "workers",
+		ExigirLayout: true,
+	})
+	if res1.ExitCode != ExitErroBackend || res1.Envelope.OK {
+		t.Fatalf("esperava falha com --exigir-layout: %+v", res1)
+	}
+	if len(fake1.terminals) != 0 {
+		t.Fatalf("terminal não deveria ter sido criado quando herdr-app ausente: %d", len(fake1.terminals))
+	}
+
+	// 2b: falha de layout posterior à criação -> encerra e remove terminal órfão.
+	fake2 := novoHCFake()
+	svc2 := &Servico{
+		Env: envMap(map[string]string{"HC_TERMINAL_ID": "t0"}),
+		Backends: map[string]Backend{
+			BackendHC: &BackendHCAdapter{
+				Core:               &orqrt.HerdrCore{Conectar: fake2.conectar},
+				HerdrAppDisponivel: func(context.Context) bool { return true },
+				AplicarLayoutApp: func(context.Context, string, string, string, string) error {
+					return errors.New("gui não respondeu")
+				},
+			},
+		},
+	}
+	res2 := svc2.Abrir(context.Background(), "", OpcoesAbrir{
+		Nome:         "orfao-pos",
+		Harness:      "claude",
+		Tab:          "workers",
+		ExigirLayout: true,
+	})
+	if res2.ExitCode != ExitErroBackend || res2.Envelope.OK {
+		t.Fatalf("esperava falha quando AplicarLayoutApp erra: %+v", res2)
+	}
+	if len(fake2.terminals) != 0 {
+		t.Fatalf("terminal órfão deveria ter sido removido após erro de layout, restaram %d", len(fake2.terminals))
+	}
+}
+
+func TestS3_ListarPorOndaComCentralOffline(t *testing.T) {
+	fake := novoHCFake()
+	fake.terminals["t1"] = map[string]any{
+		"address": "t1", "name": "w-528", "state": "live",
+		"labels": map[string]any{"orq.onda": "528"},
+	}
+	fake.terminals["t2"] = map[string]any{
+		"address": "t2", "name": "w-529", "state": "live",
+		"labels": map[string]any{"orq.onda": "529"},
+	}
+	st := novoStoreFake()
+	st.offline = true
+	svc := &Servico{
+		Env:   envMap(map[string]string{"HC_TERMINAL_ID": "t0"}),
+		Store: st,
+		Backends: map[string]Backend{
+			BackendHC: &BackendHCAdapter{Core: &orqrt.HerdrCore{Conectar: fake.conectar}},
+		},
+	}
+
+	// Todos os terminais têm label orq.onda -> filtra estritamente para onda 528.
+	res := svc.Listar(context.Background(), "", 528)
+	if res.ExitCode != ExitOK || !res.Envelope.OK {
+		t.Fatalf("listar --onda 528 com labels locais deveria suceder: %+v", res)
+	}
+	ws, _ := res.Envelope.Dados["workers"].([]WorkerInfo)
+	if len(ws) != 1 || ws[0].Nome != "w-528" {
+		t.Fatalf("esperava apenas w-528, veio %+v", ws)
+	}
+
+	// Com terminal sem label de onda e Central offline -> falha fechado sem vazar outras ondas.
+	fake.terminals["t3"] = map[string]any{
+		"address": "t3", "name": "w-sem-onda", "state": "live",
+	}
+	resFalha := svc.Listar(context.Background(), "", 528)
+	if resFalha.ExitCode != ExitErroBackend || resFalha.Envelope.OK {
+		t.Fatalf("listar --onda com pertença não comprovável deveria falhar fechado: %+v", resFalha)
+	}
+}
+
+func TestS4_RenomearHerdrUsaTokenEFalhaSeNenhumaAlteracao(t *testing.T) {
+	dir := t.TempDir()
+	argsLog := filepath.Join(dir, "args.log")
+	herdrBin := filepath.Join(dir, "herdr")
+	script := `#!/bin/sh
+echo "$@" >> "` + argsLog + `"
+if [ "$1" = "agent" ] && [ "$2" = "get" ]; then
+  echo '{"result":{"agent":{"pane_id":"wA:p9","name":"w1","agent":"claude","agent_status":"idle"}}}'
+  exit 0
+fi
+if [ "$1" = "pane" ] && [ "$2" = "report-metadata" ]; then
+  if [ "$3" = "--source" ] && [ "$4" = "orq" ] && [ "$5" = "--token" ] && [ "$6" = "fase=r1" ] && [ "$7" = "wA:p9" ]; then
+    echo '{"result":{"ok":true}}'
+    exit 0
+  fi
+  echo '{"error":{"code":"bad_args","message":"invalid args"}}'
+  exit 1
+fi
+exit 1
+`
+	if err := os.WriteFile(herdrBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	svc := &Servico{
+		Env: envMap(map[string]string{"HERDR_ENV": "1", "ORQ_HERDR_BIN": herdrBin}),
+		Backends: map[string]Backend{
+			BackendHerdr: &BackendHerdrAdapter{
+				Ferramentas: enriquecer.Ferramentas{Env: envMap(map[string]string{"ORQ_HERDR_BIN": herdrBin})},
+			},
+		},
+	}
+
+	// Caso válido: verifica argv com --token fase=r1.
+	resOK := svc.Renomear(context.Background(), "", 0, "w1", OpcoesRenomear{
+		Labels: map[string]string{"fase": "r1"},
+	})
+	if resOK.ExitCode != ExitOK || !resOK.Envelope.OK || resOK.Envelope.Dados["layout_aplicado"] != true {
+		t.Fatalf("renomear com --label válido falhou: %+v", resOK)
+	}
+
+	// Caso falha: todas as alterações solicitadas falham -> retorna erro real (exit 1), nunca ok:true.
+	resErr := svc.Renomear(context.Background(), "", 0, "w1", OpcoesRenomear{
+		Labels: map[string]string{"invalido": "x"},
+	})
+	if resErr.ExitCode != ExitErroBackend || resErr.Envelope.OK {
+		t.Fatalf("renomear quando nenhuma mudança foi aplicada deveria falhar com exit 1: %+v", resErr)
+	}
+}
+
+func TestM1_OciosoDesdePreservadoEnquantoIdle(t *testing.T) {
+	fake := novoHCFake()
+	fake.terminals["t1"] = map[string]any{
+		"address": "t1", "name": "w-idle", "state": "live",
+		"status": map[string]any{"state": "idle"}, "reported": true,
+	}
+	st := novoStoreFake()
+	t0 := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	agora := t0
+	_, _ = st.RegistrarWorker(context.Background(), central.WorkerRegistro{
+		Nome: "w-idle", Backend: BackendHC, IDNativo: "t1", Estado: EstadoIdle, IniciadoEm: t0.Format(time.RFC3339),
+	})
+
+	svc := &Servico{
+		Env:   envMap(map[string]string{"HC_TERMINAL_ID": "t0"}),
+		Store: st,
+		Now:   func() time.Time { return agora },
+		Backends: map[string]Backend{
+			BackendHC: &BackendHCAdapter{Core: &orqrt.HerdrCore{Conectar: fake.conectar}, Now: func() time.Time { return agora }},
+		},
+	}
+
+	// Consulta às 10:00 -> grava ocioso_desde = 10:00.
+	res1 := svc.Estado(context.Background(), "", 0, "w-idle", false)
+	if res1.ExitCode != ExitOK || res1.Envelope.Dados["ocioso_desde"] != t0.Format(time.RFC3339) {
+		t.Fatalf("primeira consulta ocioso_desde inesperada: %+v", res1.Envelope.Dados)
+	}
+
+	// Consulta às 10:05 ainda idle -> preserva 10:00!
+	agora = t0.Add(5 * time.Minute)
+	res2 := svc.Estado(context.Background(), "", 0, "w-idle", false)
+	if res2.ExitCode != ExitOK || res2.Envelope.Dados["ocioso_desde"] != t0.Format(time.RFC3339) {
+		t.Fatalf("segunda consulta deveria preservar ocioso_desde=10:00, veio %v", res2.Envelope.Dados["ocioso_desde"])
+	}
+
+	// Passa a working -> limpa ocioso_desde.
+	fake.terminals["t1"]["status"] = map[string]any{"state": "working"}
+	agora = t0.Add(7 * time.Minute)
+	res3 := svc.Estado(context.Background(), "", 0, "w-idle", false)
+	if _, tem := res3.Envelope.Dados["ocioso_desde"]; tem {
+		t.Fatalf("em working não deveria ter ocioso_desde: %+v", res3.Envelope.Dados)
+	}
+
+	// Volta a idle às 10:10 -> novo ocioso_desde = 10:10.
+	fake.terminals["t1"]["status"] = map[string]any{"state": "idle"}
+	t10 := t0.Add(10 * time.Minute)
+	agora = t10
+	res4 := svc.Estado(context.Background(), "", 0, "w-idle", false)
+	if res4.Envelope.Dados["ocioso_desde"] != t10.Format(time.RFC3339) {
+		t.Fatalf("ao voltar a idle deveria registrar 10:10, veio %v", res4.Envelope.Dados["ocioso_desde"])
 	}
 }

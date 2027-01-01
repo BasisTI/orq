@@ -79,6 +79,31 @@ func TestWorkerSessaoCicloDeVidaEObservabilidade(t *testing.T) {
 		t.Fatalf("Bia não deveria ver worker de Ana: %+v", wBia)
 	}
 
+	// B1/S3: máquina nova (sem registro no banco) da própria Ana não pode enxergar nem listar worker de outra máquina.
+	ctxAnaNovaMaq := central.ComMaquina(central.ComUsuario(ctx, ana), central.MaquinaLocal{Chave: "maq-ana-nova", Hostname: "host-ana-2"})
+	wNova, err := st.ConsultarWorkerAtivo(ctxAnaNovaMaq, central.FiltroWorkerAtivo{Nome: "tg-192_exec"})
+	if err != nil || wNova != nil {
+		t.Fatalf("máquina sem registro não deveria ler worker de outra máquina: w=%+v err=%v", wNova, err)
+	}
+	listaNova, err := st.ListarWorkersAtivos(ctxAnaNovaMaq, central.FiltroWorkers{})
+	if err != nil || len(listaNova) != 0 {
+		t.Fatalf("máquina sem registro não deveria listar workers de outra máquina: len=%d err=%v", len(listaNova), err)
+	}
+
+	// M1: múltiplas atualizações de estado idle preservam o primeiro ocioso_desde.
+	tIdle1 := t0.Add(10 * time.Second).Format(time.RFC3339)
+	tIdle2 := t0.Add(30 * time.Second).Format(time.RFC3339)
+	if w1, err := st.AtualizarWorker(ctxAna, central.WorkerAtualizacao{
+		OndaID: onda.ID, Nome: "tg-192_exec", Estado: "idle", Evento: "estado", OciosoDesde: tIdle1,
+	}); err != nil || w1.OciosoDesde != tIdle1 {
+		t.Fatalf("primeiro ocioso_desde inesperado: %+v err=%v", w1, err)
+	}
+	if w2, err := st.AtualizarWorker(ctxAna, central.WorkerAtualizacao{
+		OndaID: onda.ID, Nome: "tg-192_exec", Estado: "idle", Evento: "estado", OciosoDesde: tIdle2,
+	}); err != nil || w2.OciosoDesde != tIdle1 {
+		t.Fatalf("segundo idle deveria preservar %s, veio %q err=%v", tIdle1, w2.OciosoDesde, err)
+	}
+
 	// Consulta ativa por Ana.
 	wAna, err := st.ConsultarWorkerAtivo(ctxAna, central.FiltroWorkerAtivo{Nome: "tg-192_exec", OndaID: onda.ID})
 	if err != nil || wAna == nil || wAna.IDNativo != "t7" || wAna.Backend != central.BackendWorkerHC {

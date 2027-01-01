@@ -246,6 +246,16 @@ func (s *Servico) Abrir(ctx context.Context, flagBackend string, op OpcoesAbrir)
 	}
 }
 
+func vinculoDe(nome string, reg *central.WorkerSessao) VinculoAlvo {
+	v := VinculoAlvo{NomeEsperado: strings.TrimSpace(nome)}
+	if reg != nil {
+		v.IDNativo = strings.TrimSpace(reg.IDNativo)
+		v.CoreID = strings.TrimSpace(reg.CoreID)
+		v.CanalRuntime = strings.TrimSpace(reg.CanalRuntime)
+	}
+	return v
+}
+
 // Enviar executa `orq worker enviar <nome> [<texto>]`.
 func (s *Servico) Enviar(ctx context.Context, flagBackend string, ondaID int64, nome string, op OpcoesEnviar) Resultado {
 	if strings.TrimSpace(nome) == "" {
@@ -264,6 +274,7 @@ func (s *Servico) Enviar(ctx context.Context, flagBackend string, ondaID int64, 
 		alvo = res.RegistroAtivo.IDNativo
 	}
 	op.Alvo = alvo
+	op.Vinculo = vinculoDe(nome, res.RegistroAtivo)
 
 	be, err := s.obterBackend(res.Backend)
 	if err != nil {
@@ -274,6 +285,7 @@ func (s *Servico) Enviar(ctx context.Context, flagBackend string, ondaID int64, 
 		if fbRes, ok := s.tentarFallbackCentral(ctx, res, nome, ondaID); ok {
 			res = fbRes
 			op.Alvo = fbRes.RegistroAtivo.IDNativo
+			op.Vinculo = vinculoDe(nome, fbRes.RegistroAtivo)
 			be, err = s.obterBackend(res.Backend)
 			if err == nil {
 				re, err = be.Enviar(ctx, op)
@@ -351,7 +363,7 @@ func (s *Servico) Tecla(ctx context.Context, flagBackend string, ondaID int64, n
 	if res.RegistroAtivo != nil && strings.TrimSpace(res.RegistroAtivo.IDNativo) != "" {
 		alvo = res.RegistroAtivo.IDNativo
 	}
-	op := OpcoesTecla{Alvo: alvo, Teclas: norm, Timeout: timeout}
+	op := OpcoesTecla{Alvo: alvo, Vinculo: vinculoDe(nome, res.RegistroAtivo), Teclas: norm, Timeout: timeout}
 
 	be, err := s.obterBackend(res.Backend)
 	if err != nil {
@@ -362,6 +374,7 @@ func (s *Servico) Tecla(ctx context.Context, flagBackend string, ondaID int64, n
 		if fbRes, ok := s.tentarFallbackCentral(ctx, res, nome, ondaID); ok {
 			res = fbRes
 			op.Alvo = fbRes.RegistroAtivo.IDNativo
+			op.Vinculo = vinculoDe(nome, fbRes.RegistroAtivo)
 			be, err = s.obterBackend(res.Backend)
 			if err == nil {
 				w, avisosBe, err = be.Tecla(ctx, op)
@@ -409,18 +422,21 @@ func (s *Servico) Estado(ctx context.Context, flagBackend string, ondaID int64, 
 	if res.RegistroAtivo != nil && strings.TrimSpace(res.RegistroAtivo.IDNativo) != "" {
 		alvo = res.RegistroAtivo.IDNativo
 	}
+	opEst := OpcoesEstado{Alvo: alvo, Vinculo: vinculoDe(nome, res.RegistroAtivo), ComFilhos: comFilhos}
 
 	be, err := s.obterBackend(res.Backend)
 	if err != nil {
 		return s.erroParaResultado(res, nome, err)
 	}
-	re, err := be.Estado(ctx, alvo, comFilhos)
+	re, err := be.Estado(ctx, opEst)
 	if err != nil && errors.Is(err, ErrSumiu) {
 		if fbRes, ok := s.tentarFallbackCentral(ctx, res, nome, ondaID); ok {
 			res = fbRes
+			opEst.Alvo = fbRes.RegistroAtivo.IDNativo
+			opEst.Vinculo = vinculoDe(nome, fbRes.RegistroAtivo)
 			be, err = s.obterBackend(res.Backend)
 			if err == nil {
-				re, err = be.Estado(ctx, fbRes.RegistroAtivo.IDNativo, comFilhos)
+				re, err = be.Estado(ctx, opEst)
 			}
 		}
 	}
@@ -434,8 +450,9 @@ func (s *Servico) Estado(ctx context.Context, flagBackend string, ondaID int64, 
 	if res.RegistroAtivo != nil && ociosoDesde == "" {
 		ociosoDesde = res.RegistroAtivo.OciosoDesde
 	}
-	if w.Estado == EstadoIdle && ociosoDesde == "" {
-		ociosoDesde = s.ts()
+	candidatoOcioso := ociosoDesde
+	if w.Estado == EstadoIdle && candidatoOcioso == "" {
+		candidatoOcioso = s.ts()
 	}
 
 	if s.Store != nil {
@@ -450,17 +467,22 @@ func (s *Servico) Estado(ctx context.Context, flagBackend string, ondaID int64, 
 			AtualizadoEm: w.AtualizadoEm,
 		}
 		if w.Estado == EstadoIdle {
-			upd.OciosoDesde = ociosoDesde
-		} else if w.Estado == EstadoWorking {
+			// M1: envia o candidato apenas para preencher se ainda não houver ocioso_desde;
+			// a Store preserva o primeiro instante gravado enquanto permanecer idle.
+			upd.OciosoDesde = candidatoOcioso
+		} else {
 			upd.LimparOcioso = true
 			ociosoDesde = ""
 		}
 		if atual, errUpd := s.Store.AtualizarWorker(ctx, upd); errUpd == nil {
 			w = mesclarMetadados(w, &atual)
-			if atual.OciosoDesde != "" {
+			if w.Estado == EstadoIdle && atual.OciosoDesde != "" {
 				ociosoDesde = atual.OciosoDesde
 			}
 		}
+	}
+	if w.Estado == EstadoIdle && ociosoDesde == "" {
+		ociosoDesde = candidatoOcioso
 	}
 
 	dados := map[string]any{}
@@ -520,6 +542,7 @@ func (s *Servico) Ler(ctx context.Context, flagBackend string, ondaID int64, nom
 		alvo = res.RegistroAtivo.IDNativo
 	}
 	op.Alvo = alvo
+	op.Vinculo = vinculoDe(nome, res.RegistroAtivo)
 
 	be, err := s.obterBackend(res.Backend)
 	if err != nil {
@@ -530,6 +553,7 @@ func (s *Servico) Ler(ctx context.Context, flagBackend string, ondaID int64, nom
 		if fbRes, ok := s.tentarFallbackCentral(ctx, res, nome, ondaID); ok {
 			res = fbRes
 			op.Alvo = fbRes.RegistroAtivo.IDNativo
+			op.Vinculo = vinculoDe(nome, fbRes.RegistroAtivo)
 			be, err = s.obterBackend(res.Backend)
 			if err == nil {
 				rl, err = be.Ler(ctx, op)
@@ -584,6 +608,7 @@ func (s *Servico) Renomear(ctx context.Context, flagBackend string, ondaID int64
 		alvo = res.RegistroAtivo.IDNativo
 	}
 	op.Alvo = alvo
+	op.Vinculo = vinculoDe(nome, res.RegistroAtivo)
 
 	be, err := s.obterBackend(res.Backend)
 	if err != nil {
@@ -594,6 +619,7 @@ func (s *Servico) Renomear(ctx context.Context, flagBackend string, ondaID int64
 		if fbRes, ok := s.tentarFallbackCentral(ctx, res, nome, ondaID); ok {
 			res = fbRes
 			op.Alvo = fbRes.RegistroAtivo.IDNativo
+			op.Vinculo = vinculoDe(nome, fbRes.RegistroAtivo)
 			be, err = s.obterBackend(res.Backend)
 			if err == nil {
 				rr, err = be.Renomear(ctx, op)
@@ -656,7 +682,7 @@ func (s *Servico) Fechar(ctx context.Context, flagBackend string, ondaID int64, 
 	if res.RegistroAtivo != nil && strings.TrimSpace(res.RegistroAtivo.IDNativo) != "" {
 		alvo = res.RegistroAtivo.IDNativo
 	}
-	op := OpcoesFechar{Alvo: alvo, Forcar: forcar}
+	op := OpcoesFechar{Alvo: alvo, Vinculo: vinculoDe(nome, res.RegistroAtivo), Forcar: forcar}
 
 	be, err := s.obterBackend(res.Backend)
 	if err != nil {
@@ -667,6 +693,7 @@ func (s *Servico) Fechar(ctx context.Context, flagBackend string, ondaID int64, 
 		if fbRes, ok := s.tentarFallbackCentral(ctx, res, nome, ondaID); ok {
 			res = fbRes
 			op.Alvo = fbRes.RegistroAtivo.IDNativo
+			op.Vinculo = vinculoDe(nome, fbRes.RegistroAtivo)
 			be, err = s.obterBackend(res.Backend)
 			if err == nil {
 				rf, err = be.Fechar(ctx, op)
@@ -746,36 +773,77 @@ func (s *Servico) Listar(ctx context.Context, flagBackend string, ondaID int64) 
 		return s.erroParaResultado(res, "", err)
 	}
 
-	// Enriquecimento opcional com metadados da Central (best-effort; filtra por onda se pedido).
+	// S3: enriquecimento com metadados da Central e filtragem rigorosa por onda/máquina.
+	avisos := append(nonNilSlice(res.Avisos), avisosBe...)
+	centralUsada := false
 	if s.Store != nil {
 		if regs, errL := s.Store.ListarWorkersAtivos(ctx, central.FiltroWorkers{OndaID: ondaID, Backend: res.Backend}); errL == nil {
-			porNome := make(map[string]central.WorkerSessao, len(regs))
+			centralUsada = true
+			porChave := make(map[string]central.WorkerSessao, len(regs))
 			porID := make(map[string]central.WorkerSessao, len(regs))
 			for _, r := range regs {
-				porNome[r.Nome] = r
+				if r.IDNativo != "" && r.Nome != "" {
+					porChave[r.IDNativo+"|"+r.Nome] = r
+				}
 				if r.IDNativo != "" {
 					porID[r.IDNativo] = r
 				}
 			}
 			var filtrados []WorkerInfo
 			for _, w := range lista {
-				if reg, ok := porNome[w.Nome]; ok {
-					w = mesclarMetadados(w, &reg)
-					filtrados = append(filtrados, w)
-				} else if reg, ok := porID[w.ID]; ok {
-					w = mesclarMetadados(w, &reg)
-					filtrados = append(filtrados, w)
+				// Cruzamento estrito por (id_nativo, nome) para nunca misturar t1 de outra máquina/onda.
+				if reg, ok := porChave[w.ID+"|"+w.Nome]; ok {
+					filtrados = append(filtrados, mesclarMetadados(w, &reg))
+				} else if reg, ok := porID[w.ID]; ok && (w.Nome == "" || w.Nome == w.ID) {
+					filtrados = append(filtrados, mesclarMetadados(w, &reg))
 				} else if ondaID == 0 {
+					filtrados = append(filtrados, w)
+				} else if w.Onda == ondaID {
 					filtrados = append(filtrados, w)
 				}
 			}
 			lista = filtrados
+		} else if ondaID > 0 {
+			avisos = append(avisos, fmt.Sprintf("Central indisponível para filtrar onda %d (%v); usando labels locais", ondaID, errL))
 		}
+	}
+	if ondaID > 0 && !centralUsada {
+		// Sem Central disponível: filtra estritamente por label local `orq.onda` quando todos
+		// os workers tiverem pertença comprovável; caso contrário falha fechado sem vazar outras ondas.
+		var filtrados []WorkerInfo
+		semComprovacao := 0
+		for _, w := range lista {
+			if w.Onda == ondaID {
+				filtrados = append(filtrados, w)
+			} else if w.Onda == 0 {
+				semComprovacao++
+			}
+		}
+		if semComprovacao > 0 {
+			return Resultado{
+				Envelope: Envelope{
+					OK:            false,
+					Sinal:         "erro_backend",
+					Resumo:        fmt.Sprintf("não foi possível comprovar a pertença à onda %d com a Central indisponível", ondaID),
+					Backend:       res.Backend,
+					BackendOrigem: res.Origem,
+					Timestamp:     s.ts(),
+					Dados:         map[string]any{},
+					Avisos:        nonNilSlice(avisos),
+					Erro: &ErroDetalhes{
+						Codigo:   "erro_backend",
+						Mensagem: fmt.Sprintf("não foi possível filtrar workers pela onda %d sem a Central disponível (%d worker(s) sem label de onda)", ondaID, semComprovacao),
+						Dica:     "restabeleça a conexão com a Central ou rode `orq worker listar` sem --onda",
+					},
+				},
+				ExitCode: ExitErroBackend,
+			}
+		}
+		lista = filtrados
 	}
 	if lista == nil {
 		lista = []WorkerInfo{}
 	}
-	avisos := append(nonNilSlice(res.Avisos), avisosBe...)
 
 	return Resultado{
 		Envelope: Envelope{

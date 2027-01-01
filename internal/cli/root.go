@@ -55,6 +55,7 @@ type App struct {
 	componente  string
 	nowAvisoAPI func() time.Time
 	avisoAPI    *limitadorAvisoAPI
+	modoWorker  bool
 }
 
 var errUsage = errors.New("uso incorreto")
@@ -113,6 +114,7 @@ func Main(args []string, in io.Reader, out, errOut io.Writer, env func(string) s
 
 // Run executa args e devolve o código de saída.
 func (a *App) Run(args []string) int {
+	a.modoWorker = ehInvocacaoWorker(args)
 	root := a.root()
 	root.SetArgs(args)
 	root.SetIn(a.In)
@@ -128,11 +130,51 @@ func (a *App) Run(args []string) int {
 	return a.finish(err)
 }
 
+func ehInvocacaoWorker(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			return false
+		}
+		if strings.HasPrefix(arg, "-") {
+			// Pula o valor das flags globais do root que recebem argumento separado.
+			if arg == "--output" || arg == "--coord" {
+				i++
+			}
+			continue
+		}
+		return arg == "worker"
+	}
+	return false
+}
+
 // finish escreve err no stderr e devolve o código de saída, nunca 0.
+// Para o grupo `orq worker *`, erros de parsing/uso também seguem o envelope JSON em stdout (S5).
 func (a *App) finish(err error) int {
 	var cs errCodigoSaida
 	if errors.As(err, &cs) {
 		return cs.code
+	}
+	if a.modoWorker {
+		msg := err.Error()
+		if after, ok := strings.CutPrefix(msg, errUsage.Error()+": "); ok {
+			msg = after
+		}
+		env := worker.Envelope{
+			OK:        false,
+			Sinal:     "uso",
+			Resumo:    msg,
+			Timestamp: time.Now().UTC().Format(time.RFC3339),
+			Dados:     map[string]any{},
+			Avisos:    []string{},
+			Erro: &worker.ErroDetalhes{
+				Codigo:   "uso",
+				Mensagem: msg,
+				Dica:     "rode `orq worker --help`",
+			},
+		}
+		_ = env.EscreverJSON(a.Out)
+		return worker.ExitUso
 	}
 	mode, merr := output.DetectMode(a.output, a.OutTTY)
 	if merr != nil {

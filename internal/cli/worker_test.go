@@ -34,9 +34,17 @@ case "$cmd" in
         echo '{"result":{"pane_id":"wA:p9"}}'
         exit 0
         ;;
-      rename|report-metadata|send-keys|close)
+      rename|send-keys|close)
         echo '{"result":{"ok":true}}'
         exit 0
+        ;;
+      report-metadata)
+        if [ "$3" = "--source" ] && [ "$4" = "orq" ] && [ "$5" = "--token" ] && [ -n "$6" ] && [ -n "$7" ]; then
+          echo '{"result":{"ok":true}}'
+          exit 0
+        fi
+        echo '{"error":{"code":"bad_args","message":"expected --source orq --token K=V PANE_ID"}}'
+        exit 1
         ;;
       process-info)
         echo '{"result":{"pid":999999}}'
@@ -227,5 +235,39 @@ func TestWorkerCLI9SubcomandosHerdrFake(t *testing.T) {
 	code, ev, _ = rodarWorkerCLI(t, map[string]string{"HOME": t.TempDir()}, "capacidades")
 	if code != worker.ExitUso || ev.OK || ev.Sinal != "backend_indefinido" {
 		t.Fatalf("sem backend deveria retornar exit 2 backend_indefinido: code=%d ev=%+v", code, ev)
+	}
+}
+
+func TestS5_ErroDeFlagSaiEmJSONNoStdoutESemStderr(t *testing.T) {
+	for _, args := range [][]string{
+		{"worker", "estado", "x", "--onda", "abc"},
+		{"worker", "abrir", "x", "--flag-inexistente"},
+	} {
+		var out, errOut bytes.Buffer
+		app := &App{
+			In:     strings.NewReader(""),
+			Out:    &out,
+			Err:    &errOut,
+			Env:    func(string) string { return "" },
+			OutTTY: false,
+		}
+		code := app.Run(args)
+		if code != worker.ExitUso {
+			t.Fatalf("args=%v: esperava exit 2, obteve %d (stdout=%q stderr=%q)", args, code, out.String(), errOut.String())
+		}
+		if errOut.String() != "" {
+			t.Fatalf("args=%v: stderr deveria estar vazio, veio %q", args, errOut.String())
+		}
+		raw := strings.TrimSpace(out.String())
+		if raw == "" || strings.Contains(raw, "\n") {
+			t.Fatalf("args=%v: esperava 1 linha JSON em stdout, veio %q", args, out.String())
+		}
+		var ev worker.Envelope
+		if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+			t.Fatalf("args=%v: stdout não é JSON válido (%v): %q", args, err, raw)
+		}
+		if ev.OK || ev.Sinal != "uso" || ev.Erro == nil || ev.Erro.Codigo != "uso" {
+			t.Fatalf("args=%v: envelope inesperado: %+v", args, ev)
+		}
 	}
 }

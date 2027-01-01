@@ -301,9 +301,9 @@ func (s *Store) AtualizarWorker(ctx context.Context, u WorkerAtualizacao) (Worke
 		if strings.TrimSpace(u.UltimoEnvioEm) != "" {
 			w.UltimoEnvioEm = strings.TrimSpace(u.UltimoEnvioEm)
 		}
-		if u.LimparOcioso {
+		if u.LimparOcioso || (strings.TrimSpace(u.Estado) != "" && strings.TrimSpace(u.Estado) != "idle") {
 			w.OciosoDesde = ""
-		} else if strings.TrimSpace(u.OciosoDesde) != "" {
+		} else if strings.TrimSpace(u.OciosoDesde) != "" && w.OciosoDesde == "" {
 			w.OciosoDesde = strings.TrimSpace(u.OciosoDesde)
 		}
 		if u.Ativo != nil {
@@ -378,25 +378,33 @@ func (s *Store) AtualizarWorker(ctx context.Context, u WorkerAtualizacao) (Worke
 	return out, err
 }
 
-// ConsultarWorkerAtivo busca o registro ativo exato de um worker para resolução/fallback (Opção C).
+// ConsultarWorkerAtivo busca o registro ativo exato de um worker para resolução/fallback (Opção C),
+// sempre restrito ao dono e à máquina local (máquina sem registro nunca lê workers de outra máquina).
 func (s *Store) ConsultarWorkerAtivo(ctx context.Context, f FiltroWorkerAtivo) (*WorkerSessao, error) {
 	nome := strings.TrimSpace(f.Nome)
 	if nome == "" {
 		return nil, uso("nome do worker obrigatório", "")
 	}
+	ctxLocal := soProprias(ctx)
 	var out *WorkerSessao
-	err := s.ler(ctx, func(tx *tx) error {
+	err := s.ler(ctxLocal, func(tx *tx) error {
 		if f.OndaID > 0 {
-			if _, err := verOndaID(ctx, tx, f.OndaID); err != nil {
+			if _, err := verOndaID(ctxLocal, tx, f.OndaID); err != nil {
 				return err
 			}
 		}
-		dono, restrito := recorte(ctx)
+		dono, restrito := recorte(ctxLocal)
 		if !restrito {
-			dono = donoAtual(ctx)
+			dono = donoAtual(ctxLocal)
 		}
-		maqID, _ := maquinaLida(ctx, tx)
-		w, err := buscarWorkerAtivoTx(ctx, tx, dono, maqID, nome, f.OndaID)
+		maqID, err := maquinaLida(ctxLocal, tx)
+		if err != nil {
+			return err
+		}
+		if maqID == semRegistro {
+			return nil
+		}
+		w, err := buscarWorkerAtivoTx(ctxLocal, tx, dono, maqID, nome, f.OndaID)
 		if err != nil {
 			return err
 		}
@@ -406,14 +414,22 @@ func (s *Store) ConsultarWorkerAtivo(ctx context.Context, f FiltroWorkerAtivo) (
 	return out, err
 }
 
-// ListarWorkersAtivos devolve todos os workers ativos no escopo do usuário/onda/backend.
+// ListarWorkersAtivos devolve todos os workers ativos no escopo do usuário/máquina local/onda/backend.
 func (s *Store) ListarWorkersAtivos(ctx context.Context, f FiltroWorkers) ([]WorkerSessao, error) {
+	ctxLocal := soProprias(ctx)
 	var out []WorkerSessao
-	err := s.ler(ctx, func(tx *tx) error {
+	err := s.ler(ctxLocal, func(tx *tx) error {
 		if f.OndaID > 0 {
-			if _, err := verOndaID(ctx, tx, f.OndaID); err != nil {
+			if _, err := verOndaID(ctxLocal, tx, f.OndaID); err != nil {
 				return err
 			}
+		}
+		maqID, err := maquinaLida(ctxLocal, tx)
+		if err != nil {
+			return err
+		}
+		if maqID == semRegistro {
+			return nil
 		}
 		query := `SELECT id, dono_id, maquina_id, COALESCE(onda_id, 0), nome, backend, id_nativo,
 			core_id, canal_runtime, sessao, estado, ativo, harness, modelo, esforco, papel,
@@ -421,15 +437,13 @@ func (s *Store) ListarWorkersAtivos(ctx context.Context, f FiltroWorkers) ([]Wor
 			encerrado_em, ultimo_envio_em, ocioso_desde, duracao_ms
 			FROM worker_sessao WHERE ativo = TRUE`
 		var args []any
-		if cond, cargs := condicaoDono(ctx, "dono_id"); cond != "" {
+		if cond, cargs := condicaoDono(ctxLocal, "dono_id"); cond != "" {
 			query += cond
 			args = append(args, cargs...)
 		}
-		if agindo(ctx) {
-			if m, errM := maquinaLida(ctx, tx); errM == nil && m > 0 {
-				query += " AND maquina_id = ?"
-				args = append(args, m)
-			}
+		if maqID > 0 {
+			query += " AND maquina_id = ?"
+			args = append(args, maqID)
 		}
 		if f.OndaID > 0 {
 			query += " AND onda_id = ?"

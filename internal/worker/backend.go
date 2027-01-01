@@ -60,9 +60,19 @@ type ResultadoAbrir struct {
 	Avisos         []string
 }
 
+// VinculoAlvo identifica estritamente o terminal/sessão esperado no destino (B1),
+// impedindo atuação acidental em outro core, canal ou terminal homônimo.
+type VinculoAlvo struct {
+	NomeEsperado string
+	IDNativo     string
+	CoreID       string
+	CanalRuntime string
+}
+
 // OpcoesEnviar são os parâmetros de `orq worker enviar`.
 type OpcoesEnviar struct {
 	Alvo         string // nome ou id_nativo
+	Vinculo      VinculoAlvo
 	Texto        string
 	Timeout      time.Duration
 	Sessao       string
@@ -83,8 +93,16 @@ type ResultadoEnviar struct {
 // OpcoesTecla são os parâmetros de `orq worker tecla`.
 type OpcoesTecla struct {
 	Alvo    string
+	Vinculo VinculoAlvo
 	Teclas  []string
 	Timeout time.Duration
+}
+
+// OpcoesEstado são os parâmetros de `orq worker estado`.
+type OpcoesEstado struct {
+	Alvo      string
+	Vinculo   VinculoAlvo
+	ComFilhos bool
 }
 
 // ResultadoEstado é o retorno do backend para `orq worker estado`.
@@ -101,9 +119,10 @@ type ResultadoEstado struct {
 
 // OpcoesLer são os parâmetros de `orq worker ler`.
 type OpcoesLer struct {
-	Alvo   string
-	Fonte  string // visivel | recente
-	Linhas int
+	Alvo    string
+	Vinculo VinculoAlvo
+	Fonte   string // visivel | recente
+	Linhas  int
 }
 
 // ResultadoLer é o retorno do backend para `orq worker ler`.
@@ -118,9 +137,10 @@ type ResultadoLer struct {
 
 // OpcoesRenomear são os parâmetros de `orq worker renomear`.
 type OpcoesRenomear struct {
-	Alvo   string
-	Rotulo string
-	Labels map[string]string
+	Alvo    string
+	Vinculo VinculoAlvo
+	Rotulo  string
+	Labels  map[string]string
 }
 
 // ResultadoRenomear é o retorno do backend para `orq worker renomear`.
@@ -132,8 +152,9 @@ type ResultadoRenomear struct {
 
 // OpcoesFechar são os parâmetros de `orq worker fechar`.
 type OpcoesFechar struct {
-	Alvo   string
-	Forcar bool
+	Alvo    string
+	Vinculo VinculoAlvo
+	Forcar  bool
 }
 
 // ResultadoFechar é o retorno do backend para `orq worker fechar`.
@@ -149,7 +170,7 @@ type Backend interface {
 	Abrir(ctx context.Context, op OpcoesAbrir) (ResultadoAbrir, error)
 	Enviar(ctx context.Context, op OpcoesEnviar) (ResultadoEnviar, error)
 	Tecla(ctx context.Context, op OpcoesTecla) (WorkerInfo, []string, error)
-	Estado(ctx context.Context, alvo string, comFilhos bool) (ResultadoEstado, error)
+	Estado(ctx context.Context, op OpcoesEstado) (ResultadoEstado, error)
 	Ler(ctx context.Context, op OpcoesLer) (ResultadoLer, error)
 	Renomear(ctx context.Context, op OpcoesRenomear) (ResultadoRenomear, error)
 	Fechar(ctx context.Context, op OpcoesFechar) (ResultadoFechar, error)

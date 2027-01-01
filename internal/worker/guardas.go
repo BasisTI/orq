@@ -2,6 +2,7 @@ package worker
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 )
 
@@ -46,11 +47,20 @@ func InferirFamilia(harness, modelo string) string {
 // ValidarGuardasHarness aplica as guardas embutidas obrigatórias da US #192:
 //   - `agy`: rejeita `--settings` (ou `--settings=...`) e `--dangerously-skip-permissions`.
 //   - `codex`: exige `--no-daemon`.
+//
+// Quando `harness` é omitido e o executável vem no argv direto (`-- codex ...` ou
+// `-- agy --settings ...`), valida sobre o executável efetivo (`args[0]`) e seus
+// argumentos (`args[1:]`).
 func ValidarGuardasHarness(harness string, args []string) *ErroDetalhes {
 	h := NormalizarHarness(harness)
+	efetivos := args
+	if h == "" && len(args) > 0 {
+		h = NormalizarHarness(filepath.Base(strings.TrimSpace(args[0])))
+		efetivos = args[1:]
+	}
 	switch h {
 	case "agy":
-		for _, a := range args {
+		for _, a := range efetivos {
 			arg := strings.TrimSpace(a)
 			if arg == "--settings" || strings.HasPrefix(arg, "--settings=") {
 				return &ErroDetalhes{
@@ -69,7 +79,7 @@ func ValidarGuardasHarness(harness string, args []string) *ErroDetalhes {
 		}
 	case "codex":
 		temNoDaemon := false
-		for _, a := range args {
+		for _, a := range efetivos {
 			if strings.TrimSpace(a) == "--no-daemon" {
 				temNoDaemon = true
 				break

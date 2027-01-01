@@ -30,9 +30,23 @@ func (b *BackendHerdrAdapter) agora() time.Time {
 }
 
 func (b *BackendHerdrAdapter) rodar(ctx context.Context, timeout time.Duration, args ...string) ([]byte, error) {
+	return b.rodarNoCanal(ctx, "", timeout, args...)
+}
+
+func (b *BackendHerdrAdapter) rodarNoCanal(ctx context.Context, canal string, timeout time.Duration, args ...string) ([]byte, error) {
 	f := b.Ferramentas
 	if timeout > 0 {
 		f.Timeout = timeout
+	}
+	canal = strings.TrimSpace(canal)
+	if canal != "" && canal != b.canalAtual() {
+		var envExtra []string
+		if strings.Contains(canal, "/") {
+			envExtra = []string{"HERDR_SOCKET_PATH=" + canal}
+		} else {
+			envExtra = []string{"HERDR_SESSION=" + canal}
+		}
+		return f.RodarComEnv(ctx, envExtra, "herdr", args...)
 	}
 	return f.Rodar(ctx, "herdr", args...)
 }
@@ -117,7 +131,7 @@ func (b *BackendHerdrAdapter) Enviar(ctx context.Context, op OpcoesEnviar) (Resu
 		}
 	}
 
-	st, err := b.consultarAgenteHerdr(ctx, op.Alvo)
+	st, err := b.consultarAgenteHerdrComVinculo(ctx, op.Alvo, op.Vinculo)
 	if err != nil {
 		return ResultadoEnviar{}, err
 	}
@@ -144,7 +158,7 @@ func (b *BackendHerdrAdapter) Enviar(ctx context.Context, op OpcoesEnviar) (Resu
 		cmdTimeout += 2 * time.Second
 	}
 
-	out, errSend := b.rodar(ctx, cmdTimeout, args...)
+	out, errSend := b.rodarNoCanal(ctx, op.Vinculo.CanalRuntime, cmdTimeout, args...)
 	dur := b.agora().Sub(inicio).Milliseconds()
 	if dur < 0 {
 		dur = 0
@@ -157,7 +171,7 @@ func (b *BackendHerdrAdapter) Enviar(ctx context.Context, op OpcoesEnviar) (Resu
 		w := st
 		w.Estado = EstadoWorking
 		if op.EsperarTurno {
-			if atual, errGet := b.consultarAgenteHerdr(ctx, firstNonEmpty(st.ID, op.Alvo)); errGet == nil {
+			if atual, errGet := b.consultarAgenteHerdrComVinculo(ctx, firstNonEmpty(st.ID, op.Alvo), op.Vinculo); errGet == nil {
 				w = atual
 			}
 		}
@@ -201,7 +215,7 @@ func (b *BackendHerdrAdapter) tratarErroEnvioHerdr(ctx context.Context, op Opcoe
 		// Nunca reenvia em timeout; consulta o estado atual uma vez.
 		obsCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		if atual, errGet := b.consultarAgenteHerdr(obsCtx, firstNonEmpty(st.ID, op.Alvo)); errGet == nil && atual.Estado == EstadoWorking {
+		if atual, errGet := b.consultarAgenteHerdrComVinculo(obsCtx, firstNonEmpty(st.ID, op.Alvo), op.Vinculo); errGet == nil && atual.Estado == EstadoWorking {
 			atual.AtualizadoEm = b.agora().Format(time.RFC3339)
 			return ResultadoEnviar{
 				Worker:            atual,
@@ -231,16 +245,16 @@ func (b *BackendHerdrAdapter) tratarErroEnvioHerdr(ctx context.Context, op Opcoe
 }
 
 func (b *BackendHerdrAdapter) Tecla(ctx context.Context, op OpcoesTecla) (WorkerInfo, []string, error) {
-	st, err := b.consultarAgenteHerdr(ctx, op.Alvo)
+	st, err := b.consultarAgenteHerdrComVinculo(ctx, op.Alvo, op.Vinculo)
 	if err != nil {
 		return WorkerInfo{}, nil, err
 	}
 	alvo := firstNonEmpty(st.ID, op.Alvo)
 	args := append([]string{"agent", "send-keys", alvo}, op.Teclas...)
-	if _, err := b.rodar(ctx, op.Timeout, args...); err != nil {
+	if _, err := b.rodarNoCanal(ctx, op.Vinculo.CanalRuntime, op.Timeout, args...); err != nil {
 		// Fallback para pane send-keys caso o alvo seja um pane sem agente registrado.
 		argsPane := append([]string{"pane", "send-keys", alvo}, op.Teclas...)
-		if _, errP := b.rodar(ctx, op.Timeout, argsPane...); errP != nil {
+		if _, errP := b.rodarNoCanal(ctx, op.Vinculo.CanalRuntime, op.Timeout, argsPane...); errP != nil {
 			return WorkerInfo{}, nil, mapearErroHerdr(errP, op.Alvo, "enviar teclas")
 		}
 	}
@@ -248,18 +262,18 @@ func (b *BackendHerdrAdapter) Tecla(ctx context.Context, op OpcoesTecla) (Worker
 	return st, nil, nil
 }
 
-func (b *BackendHerdrAdapter) Estado(ctx context.Context, alvo string, comFilhos bool) (ResultadoEstado, error) {
-	w, err := b.consultarAgenteHerdr(ctx, alvo)
+func (b *BackendHerdrAdapter) Estado(ctx context.Context, op OpcoesEstado) (ResultadoEstado, error) {
+	w, err := b.consultarAgenteHerdrComVinculo(ctx, op.Alvo, op.Vinculo)
 	if err != nil {
 		return ResultadoEstado{}, err
 	}
 	w.AtualizadoEm = b.agora().Format(time.RFC3339)
 	res := ResultadoEstado{
 		Worker: w,
-		Canal:  b.canalAtual(),
+		Canal:  firstNonEmpty(op.Vinculo.CanalRuntime, b.canalAtual()),
 	}
-	if comFilhos && w.ID != "" {
-		pid := b.obterPIDPaneHerdr(ctx, w.ID)
+	if op.ComFilhos && w.ID != "" {
+		pid := b.obterPIDPaneHerdr(ctx, op.Vinculo.CanalRuntime, w.ID)
 		res.PID = pid
 		filhos := listarFilhosProc(b.ProcRaiz, pid)
 		res.Filhos = filhos
@@ -269,7 +283,7 @@ func (b *BackendHerdrAdapter) Estado(ctx context.Context, alvo string, comFilhos
 }
 
 func (b *BackendHerdrAdapter) Ler(ctx context.Context, op OpcoesLer) (ResultadoLer, error) {
-	w, err := b.consultarAgenteHerdr(ctx, op.Alvo)
+	w, err := b.consultarAgenteHerdrComVinculo(ctx, op.Alvo, op.Vinculo)
 	if err != nil {
 		return ResultadoLer{}, err
 	}
@@ -284,7 +298,7 @@ func (b *BackendHerdrAdapter) Ler(ctx context.Context, op OpcoesLer) (ResultadoL
 	} else {
 		args = append(args, "--source", "visible")
 	}
-	out, err := b.rodar(ctx, 10*time.Second, args...)
+	out, err := b.rodarNoCanal(ctx, op.Vinculo.CanalRuntime, 10*time.Second, args...)
 	if err != nil {
 		// Fallback para pane read.
 		argsPane := []string{"pane", "read", alvo}
@@ -295,7 +309,7 @@ func (b *BackendHerdrAdapter) Ler(ctx context.Context, op OpcoesLer) (ResultadoL
 			}
 			argsPane = append(argsPane, "--lines", fmt.Sprintf("%d", linhas))
 		}
-		out, err = b.rodar(ctx, 10*time.Second, argsPane...)
+		out, err = b.rodarNoCanal(ctx, op.Vinculo.CanalRuntime, 10*time.Second, argsPane...)
 		if err != nil {
 			return ResultadoLer{}, mapearErroHerdr(err, op.Alvo, "ler saída")
 		}
@@ -310,35 +324,58 @@ func (b *BackendHerdrAdapter) Ler(ctx context.Context, op OpcoesLer) (ResultadoL
 }
 
 func (b *BackendHerdrAdapter) Renomear(ctx context.Context, op OpcoesRenomear) (ResultadoRenomear, error) {
-	w, err := b.consultarAgenteHerdr(ctx, op.Alvo)
+	w, err := b.consultarAgenteHerdrComVinculo(ctx, op.Alvo, op.Vinculo)
 	if err != nil {
 		return ResultadoRenomear{}, err
 	}
 	alvo := firstNonEmpty(w.ID, op.Alvo)
 	var avisos []string
+	solicitadas := 0
+	aplicadas := 0
 	if strings.TrimSpace(op.Rotulo) != "" {
-		if _, errP := b.rodar(ctx, 5*time.Second, "pane", "rename", alvo, strings.TrimSpace(op.Rotulo)); errP != nil {
+		solicitadas++
+		rot := strings.TrimSpace(op.Rotulo)
+		okPane := true
+		if _, errP := b.rodarNoCanal(ctx, op.Vinculo.CanalRuntime, 5*time.Second, "pane", "rename", alvo, rot); errP != nil {
+			okPane = false
 			avisos = append(avisos, fmt.Sprintf("pane rename falhou: %v", errP))
 		}
-		if _, errA := b.rodar(ctx, 5*time.Second, "agent", "rename", alvo, strings.TrimSpace(op.Rotulo)); errA != nil {
+		okAgent := true
+		if _, errA := b.rodarNoCanal(ctx, op.Vinculo.CanalRuntime, 5*time.Second, "agent", "rename", alvo, rot); errA != nil {
+			okAgent = false
 			avisos = append(avisos, fmt.Sprintf("agent rename falhou: %v", errA))
 		}
+		if okPane || okAgent {
+			aplicadas++
+		}
 	}
+	// S4: herdr pane report-metadata exige --source orq --token NAME=VALUE <PANE_ID>.
 	for k, v := range op.Labels {
-		if _, errM := b.rodar(ctx, 5*time.Second, "pane", "report-metadata", alvo, "--source", "orq", k+"="+v); errM != nil {
+		solicitadas++
+		if _, errM := b.rodarNoCanal(ctx, op.Vinculo.CanalRuntime, 5*time.Second, "pane", "report-metadata", "--source", "orq", "--token", k+"="+v, alvo); errM != nil {
 			avisos = append(avisos, fmt.Sprintf("metadata %s falhou: %v", k, errM))
+		} else {
+			aplicadas++
+		}
+	}
+	if solicitadas > 0 && aplicadas == 0 {
+		return ResultadoRenomear{}, &ErroBackend{
+			Codigo:   "erro_backend",
+			Mensagem: fmt.Sprintf("nenhuma alteração solicitada pôde ser aplicada ao worker %q no herdr", op.Alvo),
+			Nativo:   strings.Join(avisos, "; "),
+			ExitCode: ExitErroBackend,
 		}
 	}
 	w.AtualizadoEm = b.agora().Format(time.RFC3339)
 	return ResultadoRenomear{
 		Worker:         w,
-		LayoutAplicado: true,
+		LayoutAplicado: aplicadas > 0,
 		Avisos:         avisos,
 	}, nil
 }
 
 func (b *BackendHerdrAdapter) Fechar(ctx context.Context, op OpcoesFechar) (ResultadoFechar, error) {
-	w, err := b.consultarAgenteHerdr(ctx, op.Alvo)
+	w, err := b.consultarAgenteHerdrComVinculo(ctx, op.Alvo, op.Vinculo)
 	if err != nil {
 		return ResultadoFechar{}, err
 	}
@@ -352,7 +389,7 @@ func (b *BackendHerdrAdapter) Fechar(ctx context.Context, op OpcoesFechar) (Resu
 		}
 	}
 	alvo := firstNonEmpty(w.ID, op.Alvo)
-	if _, err := b.rodar(ctx, 10*time.Second, "pane", "close", alvo); err != nil {
+	if _, err := b.rodarNoCanal(ctx, op.Vinculo.CanalRuntime, 10*time.Second, "pane", "close", alvo); err != nil {
 		return ResultadoFechar{}, mapearErroHerdr(err, op.Alvo, "fechar")
 	}
 	fim := b.agora().Format(time.RFC3339)
@@ -434,8 +471,8 @@ func (a herdrAgentRaw) paraWorker(alvoFallback string) WorkerInfo {
 	}
 }
 
-func (b *BackendHerdrAdapter) consultarAgenteHerdr(ctx context.Context, alvo string) (WorkerInfo, error) {
-	out, err := b.rodar(ctx, 5*time.Second, "agent", "get", alvo)
+func (b *BackendHerdrAdapter) consultarAgenteHerdrComVinculo(ctx context.Context, alvo string, vinculo VinculoAlvo) (WorkerInfo, error) {
+	out, err := b.rodarNoCanal(ctx, vinculo.CanalRuntime, 5*time.Second, "agent", "get", alvo)
 	if err != nil {
 		code, msg := extrairErroFalhaHerdr(err)
 		if ehHerdrNotFound(code, msg) {
@@ -484,11 +521,28 @@ func (b *BackendHerdrAdapter) consultarAgenteHerdr(ctx context.Context, alvo str
 	if ag.PaneID == "" && ag.ID == "" && ag.Name == "" && resp.Agent != nil {
 		ag = *resp.Agent
 	}
-	return ag.paraWorker(alvo), nil
+	w := ag.paraWorker(alvo)
+	if idEsp := strings.TrimSpace(vinculo.IDNativo); idEsp != "" && w.ID != idEsp {
+		return WorkerInfo{}, &ErroBackend{
+			Base:     ErrSumiu,
+			Codigo:   "sumiu",
+			Mensagem: fmt.Sprintf("pane %s diverge do id_nativo esperado %s", w.ID, idEsp),
+			ExitCode: ExitSumiu,
+		}
+	}
+	if nomeEsp := strings.TrimSpace(vinculo.NomeEsperado); nomeEsp != "" && strings.TrimSpace(vinculo.IDNativo) != "" && w.Nome != nomeEsp {
+		return WorkerInfo{}, &ErroBackend{
+			Base:     ErrSumiu,
+			Codigo:   "sumiu",
+			Mensagem: fmt.Sprintf("pane %s no destino pertence ao worker %q, não a %q", w.ID, w.Nome, nomeEsp),
+			ExitCode: ExitSumiu,
+		}
+	}
+	return w, nil
 }
 
-func (b *BackendHerdrAdapter) obterPIDPaneHerdr(ctx context.Context, paneID string) int {
-	out, err := b.rodar(ctx, 5*time.Second, "pane", "process-info", "--pane", paneID)
+func (b *BackendHerdrAdapter) obterPIDPaneHerdr(ctx context.Context, canal, paneID string) int {
+	out, err := b.rodarNoCanal(ctx, canal, 5*time.Second, "pane", "process-info", "--pane", paneID)
 	if err != nil {
 		return 0
 	}
