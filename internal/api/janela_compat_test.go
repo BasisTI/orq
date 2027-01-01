@@ -20,16 +20,16 @@ import (
 )
 
 func TestJanelaMovelECalculoEncerramento(t *testing.T) {
-	if api.Versao != 27 || central.APITrocarExecutor != 26 || central.APIVariantes != 25 || central.APIMarcos != 24 || central.APIClassificacao != 23 || central.VersaoAPIDesktop != 27 || central.VersaoAPIConfirmacaoAtomica != 27 || api.VersaoMinima != 18 {
-		t.Fatalf("esperava v27 com piso v18, veio v%d (min v%d)", api.Versao, api.VersaoMinima)
+	if api.Versao != 28 || central.APITrocarExecutor != 26 || central.APIVariantes != 25 || central.APIMarcos != 24 || central.APIClassificacao != 23 || central.VersaoAPIDesktop != 27 || central.VersaoAPIConfirmacaoAtomica != 27 || api.VersaoMinima != 18 {
+		t.Fatalf("esperava v28 com piso v18, veio v%d (min v%d)", api.Versao, api.VersaoMinima)
 	}
-	if !slices.Equal(api.VersoesSuportadas(), []int{18, 19, 20, 21, 22, 23, 24, 25, 26, 27}) {
+	if !slices.Equal(api.VersoesSuportadas(), []int{18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28}) {
 		t.Fatalf("VersoesSuportadas = %v", api.VersoesSuportadas())
 	}
-	if !slices.Equal(api.VersoesPublicadas(), []int{18, 19, 20, 21, 22, 23, 24, 25, 26, 27}) {
+	if !slices.Equal(api.VersoesPublicadas(), []int{18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28}) {
 		t.Fatalf("VersoesPublicadas = %v", api.VersoesPublicadas())
 	}
-	casos := map[int]int{10: 0, 11: 0, 12: 0, 13: 0, 14: 0, 15: 0, 16: 0, 17: 0, 18: 28, 19: 29, 20: 30, 21: 31, 22: 32, 23: 33, 24: 34, 25: 35, 26: 36, 27: 0, 28: 0}
+	casos := map[int]int{10: 0, 11: 0, 12: 0, 13: 0, 14: 0, 15: 0, 16: 0, 17: 0, 18: 29, 19: 30, 20: 31, 21: 32, 22: 33, 23: 34, 24: 35, 25: 36, 26: 37, 27: 38, 28: 0, 29: 0}
 	for cli, quer := range casos {
 		if got := api.EncerraEm(cli); got != quer {
 			t.Errorf("EncerraEm(%d) = %d, queria %d", cli, got, quer)

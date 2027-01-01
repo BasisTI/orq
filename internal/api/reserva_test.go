@@ -106,3 +106,56 @@ func TestReservaConcorrentePelaAPI(t *testing.T) {
 		t.Fatalf("CapacidadeMaquina após liberar = %+v, %v", cap, err)
 	}
 }
+
+func TestRenovarReservaComModeloEEsforcoPelaAPI(t *testing.T) {
+	ctx := context.Background()
+	_, c, _ := novo(t)
+
+	coord, err := c.RegistrarCoord(ctx, central.Registro{Nome: "a", Pane: "w1:p1", Projeto: "orq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := c.CriarOnda(ctx, coord, central.NovaOnda{
+		Titulo: "api-modelo",
+		Nome:   "api-modelo",
+		US:     []refs.US{{Ref: 160}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := refs.US{Projeto: "orq", Ref: 160}
+	r, err := c.ReservarCapacidade(ctx, &coord, central.PedidoReserva{
+		OndaID:           o.ID,
+		US:               &u,
+		Classe:           central.ClasseExecutor,
+		ChaveIdempotente: "api-tg160",
+	})
+	if err != nil {
+		t.Fatalf("ReservarCapacidade: %v", err)
+	}
+	pane, st, pap, rod := "w7:pTB", "exec", "implementacao", 1
+	mod, esf := "gemini-4-neon-medium", "medium"
+	if _, err := c.RenovarReserva(ctx, &coord, central.PedidoRenovacao{
+		ID:       r.ID,
+		Dono:     r.Dono,
+		Geracao:  r.Geracao,
+		PaneID:   &pane,
+		StatusUS: &st,
+		Papel:    &pap,
+		Rodada:   &rod,
+		Modelo:   &mod,
+		Esforco:  &esf,
+	}); err != nil {
+		t.Fatalf("RenovarReserva com modelo/esforco pela API: %v", err)
+	}
+	_, usAtual, err := c.LocalizarUS(ctx, &coord, u)
+	if err != nil {
+		t.Fatalf("LocalizarUS: %v", err)
+	}
+	if usAtual.Status != "exec" || usAtual.Modelo == nil || *usAtual.Modelo != mod || usAtual.Esforco == nil || *usAtual.Esforco != esf {
+		t.Fatalf("US após RenovarReserva pela API = %+v", usAtual)
+	}
+	if usAtual.ModeloExecutor == nil || *usAtual.ModeloExecutor != mod || usAtual.EsforcoExecutor == nil || *usAtual.EsforcoExecutor != esf {
+		t.Fatalf("US executor após RenovarReserva pela API = %+v", usAtual)
+	}
+}

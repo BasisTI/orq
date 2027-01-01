@@ -27,7 +27,8 @@ const VarServidor = "ORQ_SERVIDOR_URL"
 // A v25 inclui a matriz de validação por variante (#172).
 // A v26 introduz escalada automática trocar_executor na 3ª recorrência técnica (#186).
 // A v27 inclui suporte ao Herdr Desktop (herdr-core/hc), domínio canônico de sessão, vínculo imutável de instância e entrega segura (#159) e confirmação atômica de despacho com CapacidadesDespacho (#180).
-const Versao = 27
+// A v28 inclui modelo e esforço em PedidoRenovacao para persistir a identidade da US em orq reserva renovar --status (#160).
+const Versao = 28
 
 // Rotas e cabeçalho da API.
 const (
