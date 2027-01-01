@@ -976,12 +976,9 @@ func registroCompativelComSessao(backend, coreID, canal string, r central.Worker
 		}
 		return normalizarCanalHC(r.CanalRuntime) == normalizarCanalHC(canal)
 	case BackendHerdr:
-		cLocal := strings.TrimSpace(canal)
-		cReg := strings.TrimSpace(r.CanalRuntime)
-		if cLocal != "" && cReg != "" && cLocal != cReg {
-			return false
-		}
-		return true
+		// R3 Sério 2: igualdade estrita dos canais normalizados; "" é a sessão padrão
+		// (CanalPadraoHerdr), nunca um curinga para sessão nomeada, nem vice-versa.
+		return normalizarCanalHerdr(r.CanalRuntime) == normalizarCanalHerdr(canal)
 	default:
 		return false
 	}

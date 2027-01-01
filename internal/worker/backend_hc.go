@@ -64,7 +64,7 @@ func (b *BackendHCAdapter) abrirConn(ctx context.Context) (*orqrt.ConexaoRPC, er
 	if b.Core != nil {
 		sess = b.Core.Sessao
 	}
-	return b.abrirConnParaSessao(ctx, sess)
+	return b.abrirConnParaSessao(ctx, sess, false)
 }
 
 func (b *BackendHCAdapter) abrirConnParaVinculo(ctx context.Context, v VinculoAlvo) (*orqrt.ConexaoRPC, error) {
@@ -79,15 +79,19 @@ func (b *BackendHCAdapter) abrirConnParaVinculo(ctx context.Context, v VinculoAl
 				ExitCode: ExitSumiu,
 			}
 		}
-		return b.abrirConnParaSessao(ctx, sessaoHCParaConexao(v.CanalRuntime))
+		return b.abrirConnParaSessao(ctx, sessaoHCParaConexao(v.CanalRuntime), true)
 	}
 	if strings.TrimSpace(v.CanalRuntime) != "" {
-		return b.abrirConnParaSessao(ctx, sessaoHCParaConexao(v.CanalRuntime))
+		return b.abrirConnParaSessao(ctx, sessaoHCParaConexao(v.CanalRuntime), true)
 	}
 	return b.abrirConn(ctx)
 }
 
-func (b *BackendHCAdapter) abrirConnParaSessao(ctx context.Context, sessao string) (*orqrt.ConexaoRPC, error) {
+// abrirConnParaSessao conecta ao hc. Com explicita=true (canal vindo do vínculo, inclusive
+// CanalPadraoHC convertido em ""), o `hc connect` não herda HC_SESSION nem HC_SOCKET do
+// chamador: "" é de fato a sessão padrão e um nome vai só em --session (R3 Sério 1).
+// Com explicita=false, segue o ambiente do chamador (Core.Sessao vem de HC_SESSION).
+func (b *BackendHCAdapter) abrirConnParaSessao(ctx context.Context, sessao string, explicita bool) (*orqrt.ConexaoRPC, error) {
 	if b.Core == nil {
 		return nil, &ErroBackend{
 			Codigo:   "erro_backend",
@@ -112,7 +116,11 @@ func (b *BackendHCAdapter) abrirConnParaSessao(ctx context.Context, sessao strin
 			ExitCode: ExitErroBackend,
 		}
 	}
-	conn, err := orqrt.AbrirConexaoHC(ctx, bin, sessao, b.Core.EnvExtra)
+	abrir := orqrt.AbrirConexaoHC
+	if explicita {
+		abrir = orqrt.AbrirConexaoHCSessaoExplicita
+	}
+	conn, err := abrir(ctx, bin, sessao, b.Core.EnvExtra)
 	if err != nil {
 		return nil, &ErroBackend{
 			Codigo:   "erro_backend",

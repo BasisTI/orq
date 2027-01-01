@@ -39,6 +39,9 @@ func (b *BackendHerdrAdapter) rodarNoCanal(ctx context.Context, canal string, ti
 		f.Timeout = timeout
 	}
 	canal = strings.TrimSpace(canal)
+	if canal == CanalPadraoHerdr {
+		canal = ""
+	}
 	if canal != "" && canal != b.canalAtual() {
 		var envExtra []string
 		if strings.Contains(canal, "/") {
@@ -560,6 +563,19 @@ func (b *BackendHerdrAdapter) obterPIDPaneHerdr(ctx context.Context, canal, pane
 		}
 	}
 	return 0
+}
+
+// CanalPadraoHerdr é a forma canônica da sessão padrão do Herdr (sem HERDR_SOCKET_PATH nem
+// HERDR_SESSION) na comparação de canais. O registro guarda "" para ela (compatível com os
+// registros anteriores); normalizarCanalHerdr trata "" e CanalPadraoHerdr como o mesmo canal.
+const CanalPadraoHerdr = "(padrao)"
+
+func normalizarCanalHerdr(canal string) string {
+	c := strings.TrimSpace(canal)
+	if c == "" {
+		return CanalPadraoHerdr
+	}
+	return c
 }
 
 func (b *BackendHerdrAdapter) canalAtual() string {
