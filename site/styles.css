@@ -993,6 +993,11 @@ thead th {
   display: block;
 }
 
+.shot-link:focus-visible {
+  outline: 3px solid var(--accent-text);
+  outline-offset: -4px;
+}
+
 .shot-frame img {
   width: 100%;
   height: auto;
