@@ -297,32 +297,9 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 		}
 
 		// 3. Tempos de ciclo de US e execução por papel (telemetria_evento).
-		// Critério estrito (B1): só contabiliza em USCicloDuracao ciclos com conclusão comprovada
-		// (rodada aprovada em revisao_rodada ou US em status 'done' no ciclo) e sem pares em aberto.
-		type cicloKey struct {
-			proj  string
-			ref   int64
-			ciclo int64
-		}
-		ciclosConcluidos := map[cicloKey]bool{}
-		rows, err = tx.QueryContext(ctx, `
-			SELECT projeto, ref, ciclo FROM revisao_rodada WHERE resultado = 'aprovada'
-			UNION
-			SELECT projeto, ref, ciclo FROM us WHERE status = 'done'`)
+		// Alinhado ao motor canônico de metricas.go (B1a + B1b).
+		concluidos, err := carregarCiclosConcluidos(ctx, tx)
 		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var proj string
-			var ref, ciclo int64
-			if err := rows.Scan(&proj, &ref, &ciclo); err != nil {
-				rows.Close()
-				return err
-			}
-			ciclosConcluidos[cicloKey{proj: proj, ref: ref, ciclo: ciclo}] = true
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
 			return err
 		}
 
@@ -346,7 +323,7 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 			revisoesAbertas  int
 			bloqueiosAbertos int
 		}
-		ciclos := map[cicloKey]*cicloSpan{}
+		ciclos := map[chaveCicloObs]*cicloSpan{}
 		type execKey struct {
 			proj   string
 			ref    int64
@@ -369,7 +346,7 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 			if errT != nil {
 				continue
 			}
-			ck := cicloKey{proj: proj, ref: ref, ciclo: ciclo}
+			ck := chaveCicloObs{projeto: proj, ref: ref, ciclo: ciclo}
 			cs := ciclos[ck]
 			if cs == nil {
 				cs = &cicloSpan{}
@@ -389,15 +366,20 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 			ek := execKey{proj: proj, ref: ref, ciclo: ciclo, rodada: rodada, papel: pNorm}
 			switch tipo {
 			case "despacho":
-				cs.despachosAbertos++
-				despachos[ek] = ts
-			case "relatorio_disponivel":
-				if cs.despachosAbertos > 0 {
-					cs.despachosAbertos--
+				// metricas.go:1360–1364: despacho de revisão fecha por revisao_fim, não por relatorio_disponivel.
+				if pNorm != "revisao" {
+					cs.despachosAbertos++
+					despachos[ek] = ts
 				}
-				if ini, ok := despachos[ek]; ok && !ts.Before(ini) {
-					execPorPapel[pNorm] = append(execPorPapel[pNorm], int64(math.Round(ts.Sub(ini).Seconds())))
-					delete(despachos, ek)
+			case "relatorio_disponivel":
+				if pNorm != "revisao" {
+					if cs.despachosAbertos > 0 {
+						cs.despachosAbertos--
+					}
+					if ini, ok := despachos[ek]; ok && !ts.Before(ini) {
+						execPorPapel[pNorm] = append(execPorPapel[pNorm], int64(math.Round(ts.Sub(ini).Seconds())))
+						delete(despachos, ek)
+					}
 				}
 			case "revisao_inicio":
 				cs.revisoesAbertas++
@@ -426,7 +408,7 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 		}
 		var durCiclos []int64
 		for ck, cs := range ciclos {
-			if ciclosConcluidos[ck] && cs.temIni && cs.temFim && !cs.fim.Before(cs.ini) &&
+			if concluidos.concluido(ck.projeto, ck.ref, ck.ciclo) && cs.temIni && cs.temFim && !cs.fim.Before(cs.ini) &&
 				cs.despachosAbertos == 0 && cs.revisoesAbertas == 0 && cs.bloqueiosAbertos == 0 {
 				durCiclos = append(durCiclos, int64(math.Round(cs.fim.Sub(cs.ini).Seconds())))
 			}
@@ -445,9 +427,16 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 		}
 		if f.Projeto != "" {
 			// B2: em onda mista, sessão com us_ref preenchido só casa com o próprio projeto;
-			// o fallback por onda só se aplica quando us_ref está vazio.
-			qW.WriteString(" AND ((ws.us_ref <> '' AND ws.us_ref LIKE ?) OR (ws.us_ref = '' AND ws.onda_id IS NOT NULL AND EXISTS (SELECT 1 FROM us u2 WHERE u2.onda_id = ws.onda_id AND u2.projeto = ?)))")
-			argsW = append(argsW, f.Projeto+"/%", f.Projeto)
+			// sessão sem us_ref só casa se a onda for exclusiva daquele projeto (nunca duplica em onda mista).
+			qW.WriteString(` AND (
+				(ws.us_ref <> '' AND ws.us_ref LIKE ?)
+				OR (
+					ws.us_ref = '' AND ws.onda_id IS NOT NULL
+					AND EXISTS (SELECT 1 FROM us u2 WHERE u2.onda_id = ws.onda_id AND u2.projeto = ?)
+					AND NOT EXISTS (SELECT 1 FROM us u3 WHERE u3.onda_id = ws.onda_id AND u3.projeto <> ?)
+				)
+			)`)
+			argsW = append(argsW, f.Projeto+"/%", f.Projeto, f.Projeto)
 		}
 		rows, err = tx.QueryContext(ctx, `
 			SELECT ws.papel, ws.estado, ws.ativo, ws.iniciado_em, ws.encerrado_em, ws.ocioso_desde, ws.duracao_ms
@@ -523,19 +512,40 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 			})
 		}
 
-		// 5. CI durações (com filtro de dono, projeto, onda e período — B2)
+		// 5. CI durações (B2: resolve slug Taiga via mr+us, pois ci.projeto guarda caminho da forja como "BasisTI/orq")
 		var qCI strings.Builder
 		var argsCI []any
 		dCI, aCI := condicaoDono(ctx, "ci.dono_id")
 		qCI.WriteString(dCI)
 		argsCI = append(argsCI, aCI...)
-		if f.Projeto != "" {
-			qCI.WriteString(" AND ci.projeto = ?")
-			argsCI = append(argsCI, f.Projeto)
-		}
-		if f.OndaID > 0 {
-			qCI.WriteString(" AND EXISTS (SELECT 1 FROM mr m JOIN us u2 ON u2.projeto = m.projeto AND u2.ref = m.ref WHERE u2.onda_id = ? AND lower(m.url) = lower(ci.mr_url))")
+		switch {
+		case f.OndaID > 0 && f.Projeto != "":
+			qCI.WriteString(` AND EXISTS (
+				SELECT 1 FROM mr m
+				JOIN us u2 ON u2.projeto = m.projeto AND u2.ref = m.ref
+				WHERE lower(m.url) = lower(ci.mr_url) AND u2.onda_id = ? AND u2.projeto = ?
+			)`)
+			argsCI = append(argsCI, f.OndaID, f.Projeto)
+		case f.OndaID > 0:
+			qCI.WriteString(` AND EXISTS (
+				SELECT 1 FROM mr m
+				JOIN us u2 ON u2.projeto = m.projeto AND u2.ref = m.ref
+				WHERE lower(m.url) = lower(ci.mr_url) AND u2.onda_id = ?
+			)`)
 			argsCI = append(argsCI, f.OndaID)
+		case f.Projeto != "":
+			qCI.WriteString(` AND (
+				EXISTS (
+					SELECT 1 FROM mr m
+					JOIN us u2 ON u2.projeto = m.projeto AND u2.ref = m.ref
+					WHERE lower(m.url) = lower(ci.mr_url) AND u2.projeto = ?
+				)
+				OR (
+					NOT EXISTS (SELECT 1 FROM mr m WHERE lower(m.url) = lower(ci.mr_url))
+					AND ci.projeto = ?
+				)
+			)`)
+			argsCI = append(argsCI, f.Projeto, f.Projeto)
 		}
 		if deISO != "" {
 			qCI.WriteString(" AND ci.primeira_observacao_em >= ?")
@@ -665,7 +675,7 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 		if err != nil {
 			return err
 		}
-		minRodAprov := map[cicloKey]int64{}
+		minRodAprov := map[chaveCicloObs]int64{}
 		for rows.Next() {
 			var proj, res string
 			var ref, ciclo, rodada, b, sr, m int64
@@ -678,7 +688,7 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 			switch res {
 			case "aprovada":
 				out.Qualidade.Aprovadas++
-				ck := cicloKey{proj: proj, ref: ref, ciclo: ciclo}
+				ck := chaveCicloObs{projeto: proj, ref: ref, ciclo: ciclo}
 				if cur, ok := minRodAprov[ck]; !ok || rodada < cur {
 					minRodAprov[ck] = rodada
 				}
@@ -777,7 +787,8 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 			return err
 		}
 
-		// 9. Envios de worker (B2: restringe por projeto e onda sem vazar eventos sem vínculo)
+		// 9. Envios de worker (B2: restringe por onda; ao filtrar projeto, só atribui eventos de onda
+		// exclusiva daquele projeto, nunca duplicando envios de onda mista nem vazando eventos sem vínculo)
 		var qEnv strings.Builder
 		var argsEnv []any
 		dEnv, aEnv := condicaoDono(ctx, "we.dono_id")
@@ -788,8 +799,10 @@ func (s *Store) ConsultarEstatisticasConsolidadas(ctx context.Context, f FiltroE
 			argsEnv = append(argsEnv, f.OndaID)
 		}
 		if f.Projeto != "" {
-			qEnv.WriteString(" AND we.onda_id IS NOT NULL AND EXISTS (SELECT 1 FROM us u2 WHERE u2.onda_id = we.onda_id AND u2.projeto = ?)")
-			argsEnv = append(argsEnv, f.Projeto)
+			qEnv.WriteString(` AND we.onda_id IS NOT NULL
+				AND EXISTS (SELECT 1 FROM us u2 WHERE u2.onda_id = we.onda_id AND u2.projeto = ?)
+				AND NOT EXISTS (SELECT 1 FROM us u3 WHERE u3.onda_id = we.onda_id AND u3.projeto <> ?)`)
+			argsEnv = append(argsEnv, f.Projeto, f.Projeto)
 		}
 		if deISO != "" {
 			qEnv.WriteString(" AND we.ocorrido_em >= ?")

@@ -470,6 +470,79 @@ func parseDuracaoRFC3339(de, ate string) (float64, bool) {
 	return d, true
 }
 
+type chaveCicloObs struct {
+	projeto string
+	ref     int64
+	ciclo   int64
+}
+
+type chaveUSObs struct {
+	projeto string
+	ref     int64
+}
+
+type estadoUSObs struct {
+	status string
+	ciclo  int64
+}
+
+// estadoCiclosConcluidos reproduz o critério canônico de conclusão de ciclo de metricas.go:706–715:
+// um ciclo está concluído se possui revisão aprovada naquele ciclo, OU se a US está em status 'done'
+// naquele ciclo, OU se o ciclo é anterior ao ciclo atual da US (ciclo < us.ciclo após reabertura).
+type estadoCiclosConcluidos struct {
+	aprovados map[chaveCicloObs]bool
+	usAtual   map[chaveUSObs]estadoUSObs
+}
+
+func carregarCiclosConcluidos(ctx context.Context, tx *tx) (estadoCiclosConcluidos, error) {
+	est := estadoCiclosConcluidos{
+		aprovados: map[chaveCicloObs]bool{},
+		usAtual:   map[chaveUSObs]estadoUSObs{},
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT projeto, ref, ciclo FROM revisao_rodada WHERE resultado = 'aprovada'`)
+	if err != nil {
+		return est, err
+	}
+	for rows.Next() {
+		var proj string
+		var ref, ciclo int64
+		if err := rows.Scan(&proj, &ref, &ciclo); err != nil {
+			rows.Close()
+			return est, err
+		}
+		est.aprovados[chaveCicloObs{projeto: proj, ref: ref, ciclo: ciclo}] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return est, err
+	}
+	rows, err = tx.QueryContext(ctx, `SELECT projeto, ref, status, ciclo FROM us`)
+	if err != nil {
+		return est, err
+	}
+	for rows.Next() {
+		var proj, st string
+		var ref, ciclo int64
+		if err := rows.Scan(&proj, &ref, &st, &ciclo); err != nil {
+			rows.Close()
+			return est, err
+		}
+		est.usAtual[chaveUSObs{projeto: proj, ref: ref}] = estadoUSObs{status: st, ciclo: ciclo}
+	}
+	rows.Close()
+	return est, rows.Err()
+}
+
+func (e estadoCiclosConcluidos) concluido(projeto string, ref, ciclo int64) bool {
+	if e.aprovados[chaveCicloObs{projeto: projeto, ref: ref, ciclo: ciclo}] {
+		return true
+	}
+	if u, ok := e.usAtual[chaveUSObs{projeto: projeto, ref: ref}]; ok {
+		return (u.status == "done" && ciclo == u.ciclo) || (u.ciclo > 0 && ciclo < u.ciclo)
+	}
+	return false
+}
+
 // ColetarMetricasPrometheus lê o estado agregado global da Central para o expositor /metrics.
 // Respeita estritamente a política de cardinalidade de D4.
 func (s *Store) ColetarMetricasPrometheus(ctx context.Context) (SnapshotMetricasPrometheus, error) {
@@ -554,36 +627,12 @@ func (s *Store) ColetarMetricasPrometheus(ctx context.Context) (SnapshotMetricas
 		}
 
 		// 3. Ciclos completos de US e execuções por papel a partir de telemetria_evento.
-		// Critério estrito (B1/D7): um ciclo só entra em orq_us_ciclo_duracao_segundos quando tem
-		// conclusão comprovada (rodada aprovada em revisao_rodada ou US em status 'done' naquele
-		// ciclo), marco inicial e final e nenhum despacho, revisão ou bloqueio em aberto.
-		type cicloKey struct {
-			projeto string
-			ref     int64
-			ciclo   int64
-		}
-		ciclosConcluidos := map[cicloKey]bool{}
-		rows, err = tx.QueryContext(ctx, `
-			SELECT projeto, ref, ciclo FROM revisao_rodada WHERE resultado = 'aprovada'
-			UNION
-			SELECT projeto, ref, ciclo FROM us WHERE status = 'done'`)
+		// Alinhado ao motor canônico de metricas.go (B1a: despacho com papel=="revisao" não abre
+		// despacho de implementação; B1b: ciclos concluídos incluem aprovação, done atual ou ciclo < us.ciclo).
+		concluidos, err := carregarCiclosConcluidos(ctx, tx)
 		if err != nil {
 			return err
 		}
-		for rows.Next() {
-			var proj string
-			var ref, ciclo int64
-			if err := rows.Scan(&proj, &ref, &ciclo); err != nil {
-				rows.Close()
-				return err
-			}
-			ciclosConcluidos[cicloKey{projeto: normalizarLabelCurto(proj, "sem_projeto", 64), ref: ref, ciclo: ciclo}] = true
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
-
 		type cicloLimites struct {
 			inicio           time.Time
 			fim              time.Time
@@ -593,7 +642,7 @@ func (s *Store) ColetarMetricasPrometheus(ctx context.Context) (SnapshotMetricas
 			revisoesAbertas  int
 			bloqueiosAbertos int
 		}
-		ciclos := map[cicloKey]*cicloLimites{}
+		ciclos := map[chaveCicloObs]*cicloLimites{}
 		type execKey struct {
 			projeto string
 			ref     int64
@@ -628,7 +677,7 @@ func (s *Store) ColetarMetricasPrometheus(ctx context.Context) (SnapshotMetricas
 			if errT != nil {
 				continue
 			}
-			ck := cicloKey{projeto: normalizarLabelCurto(proj, "sem_projeto", 64), ref: ref, ciclo: ciclo}
+			ck := chaveCicloObs{projeto: proj, ref: ref, ciclo: ciclo}
 			cl := ciclos[ck]
 			if cl == nil {
 				cl = &cicloLimites{}
@@ -645,32 +694,37 @@ func (s *Store) ColetarMetricasPrometheus(ctx context.Context) (SnapshotMetricas
 				}
 			}
 			papelNorm := normalizarLabelCurto(papel, "implementacao", 32)
-			ek := execKey{projeto: ck.projeto, ref: ref, ciclo: ciclo, rodada: rodada, papel: papelNorm}
+			ek := execKey{projeto: proj, ref: ref, ciclo: ciclo, rodada: rodada, papel: papelNorm}
 			switch tipo {
 			case "despacho":
-				cl.despachosAbertos++
-				despachos[ek] = execSpan{
-					ini:     ts,
-					modelo:  normalizarLabelCurto(modelo, "desconhecido", 64),
-					esforco: normalizarLabelCurto(esforco, "desconhecido", 32),
+				// metricas.go:1360–1364: só abre intervalo de execução quando não é papel de revisão.
+				if papelNorm != "revisao" {
+					cl.despachosAbertos++
+					despachos[ek] = execSpan{
+						ini:     ts,
+						modelo:  normalizarLabelCurto(modelo, "desconhecido", 64),
+						esforco: normalizarLabelCurto(esforco, "desconhecido", 32),
+					}
 				}
 			case "relatorio_disponivel":
-				if cl.despachosAbertos > 0 {
-					cl.despachosAbertos--
-				}
-				if sp, ok := despachos[ek]; ok && !ts.Before(sp.ini) {
-					out.ExecucaoDuracao = append(out.ExecucaoDuracao, AmostraHistogramaExecucao{
-						Papel:    papelNorm,
-						Harness:  "desconhecido",
-						Modelo:   sp.modelo,
-						Esforco:  sp.esforco,
-						Segundos: ts.Sub(sp.ini).Seconds(),
-					})
-					delete(despachos, ek)
+				if papelNorm != "revisao" {
+					if cl.despachosAbertos > 0 {
+						cl.despachosAbertos--
+					}
+					if sp, ok := despachos[ek]; ok && !ts.Before(sp.ini) {
+						out.ExecucaoDuracao = append(out.ExecucaoDuracao, AmostraHistogramaExecucao{
+							Papel:    papelNorm,
+							Harness:  "desconhecido",
+							Modelo:   sp.modelo,
+							Esforco:  sp.esforco,
+							Segundos: ts.Sub(sp.ini).Seconds(),
+						})
+						delete(despachos, ek)
+					}
 				}
 			case "revisao_inicio":
 				cl.revisoesAbertas++
-				ekRev := execKey{projeto: ck.projeto, ref: ref, ciclo: ciclo, rodada: rodada, papel: "revisao"}
+				ekRev := execKey{projeto: proj, ref: ref, ciclo: ciclo, rodada: rodada, papel: "revisao"}
 				revisoesIni[ekRev] = execSpan{
 					ini:     ts,
 					modelo:  normalizarLabelCurto(modelo, "desconhecido", 64),
@@ -680,7 +734,7 @@ func (s *Store) ColetarMetricasPrometheus(ctx context.Context) (SnapshotMetricas
 				if cl.revisoesAbertas > 0 {
 					cl.revisoesAbertas--
 				}
-				ekRev := execKey{projeto: ck.projeto, ref: ref, ciclo: ciclo, rodada: rodada, papel: "revisao"}
+				ekRev := execKey{projeto: proj, ref: ref, ciclo: ciclo, rodada: rodada, papel: "revisao"}
 				if sp, ok := revisoesIni[ekRev]; ok && !ts.Before(sp.ini) {
 					out.ExecucaoDuracao = append(out.ExecucaoDuracao, AmostraHistogramaExecucao{
 						Papel:    "revisao",
@@ -704,10 +758,10 @@ func (s *Store) ColetarMetricasPrometheus(ctx context.Context) (SnapshotMetricas
 			return err
 		}
 		for ck, cl := range ciclos {
-			if ciclosConcluidos[ck] && cl.temIni && cl.temFim && !cl.fim.Before(cl.inicio) &&
+			if concluidos.concluido(ck.projeto, ck.ref, ck.ciclo) && cl.temIni && cl.temFim && !cl.fim.Before(cl.inicio) &&
 				cl.despachosAbertos == 0 && cl.revisoesAbertas == 0 && cl.bloqueiosAbertos == 0 {
 				out.USCicloDuracao = append(out.USCicloDuracao, AmostraHistogramaProjeto{
-					Projeto: ck.projeto,
+					Projeto: normalizarLabelCurto(ck.projeto, "sem_projeto", 64),
 					Valor:   cl.fim.Sub(cl.inicio).Seconds(),
 				})
 			}
