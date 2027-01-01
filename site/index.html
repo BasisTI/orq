@@ -54,7 +54,7 @@
         <div>
           <h1>Orquestre ondas de User Stories com múltiplos harnesses oficiais e governança configurável</h1>
           <p class="hero-lead">
-            O <strong>orq</strong> é uma Central de US em Go (CLI, daemon e Central Web sobre PostgreSQL + OIDC) que aciona nativamente múltiplos harnesses oficiais — como <strong>Codex</strong>, <strong>Antigravity (<code>agy</code>)</strong>, <strong>Claude Code</strong> e <strong>OpenCode</strong>. Assim você usa seus próprios planos e assinaturas (Google AI, ChatGPT, OpenCode Go, etc.) pela ferramenta oficial de cada provedor, <strong>sem proxies nem risco de banimento</strong>, combinando famílias distintas na revisão independente e concentrando MRs, specs e pendências num único painel.
+            O <strong>orq</strong> é uma Central de US em Go (CLI, daemon e Central Web sobre PostgreSQL + OIDC) que aciona nativamente múltiplos harnesses oficiais — como <strong>Codex</strong>, <strong>Antigravity (<code>agy</code>)</strong>, <strong>Claude Code</strong> e <strong>OpenCode</strong>. Assim você usa seus próprios planos e assinaturas (Google AI, ChatGPT, OpenCode Go, etc.) com a autenticação nativa de cada ferramenta oficial, <strong>sem proxies de terceiros nem extração ou reuso indevido de tokens</strong>, combinando famílias distintas na revisão independente e concentrando MRs, specs e pendências num único painel.
           </p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="#guia-rapido">Começar agora</a>
@@ -114,14 +114,14 @@
           <article class="card card-accent-0">
             <h3>Harnesses oficiais com seus próprios planos</h3>
             <p>
-              Aciona nativamente <strong>Codex</strong>, <strong>Antigravity (<code>agy</code>)</strong>, <strong>Claude Code</strong> e <strong>OpenCode</strong> diretamente na máquina do operador. Você aproveita suas assinaturas nativas (Google AI, ChatGPT, OpenCode Go, etc.) pela ferramenta oficial de cada provedor, <strong>sem proxies nem risco de banimento</strong>.
+              Aciona nativamente <strong>Codex</strong>, <strong>Antigravity (<code>agy</code>)</strong>, <strong>Claude Code</strong> e <strong>OpenCode</strong> diretamente na máquina do operador. Você aproveita suas assinaturas nativas (Google AI, ChatGPT, OpenCode Go, etc.) com a autenticação oficial de cada CLI, <strong>sem proxies de terceiros nem extração ou reuso indevido de tokens</strong> — reduzindo o risco de bloqueio de conta e respeitando as regras de cada plano.
             </p>
           </article>
 
           <article class="card card-accent-1">
             <h3>Ondas com autonomia configurável</h3>
             <p>
-              Cada onda agrupa User Stories com dependências explícitas, ordem (<code>livre</code> ou <code>estrita</code>) e limite de autonomia (<code>até plano</code>, <code>até mr-pronta</code> ou <code>até merge</code>). A política <code>merge_automatico</code> em <code>config/orquestrador.toml</code> autoriza merge automático apenas nas branches listadas quando todas as pré-condições valem no head — preservando merge humano por padrão.
+              Cada onda agrupa User Stories com dependências explícitas, ordem (<code>livre</code> ou <code>estrita</code>) e limite de autonomia (<code>até plano</code>, <code>até mr-pronta</code> ou <code>até merge</code>). A decisão de merge é tomada pelo coordenador (ou pelo humano) segundo a lista efetiva <code>merge_automatico</code> em <code>config/orquestrador.toml</code>, a autonomia da onda e as pré-condições válidas no head — preservando merge humano por padrão e para branches fora da lista.
             </p>
           </article>
 
@@ -312,9 +312,23 @@
             <text x="469" y="174" text-anchor="middle" class="svg-sub">Achado bloqueante/sério retorna com rastreio de recorrência e variantes</text>
           </svg>
           <p class="diagram-caption">
-            Fluxo típico de uma US na onda: transições entre execução e revisão registram relatório validado, protegem o SHA aprovado e aplicam a política configurável de merge por branch (preservando merge humano por padrão).
+            Fluxo típico de uma US na onda: <code>orq despacho transicao</code> valida relatórios, protege o SHA aprovado e avança a US até PR pronta aguardando merge (<code>AguardandoMerge</code>); a decisão e a execução posterior do merge cabem ao coordenador (ou ao humano), conforme a lista efetiva <code>merge_automatico</code> da branch base, a autonomia da onda (<code>--ate merge</code>) e as pré-condições no SHA.
           </p>
         </div>
+
+        <h3 class="subsection-title">Central Web em execução real</h3>
+
+        <figure class="shot-card shot-card-featured">
+          <div class="shot-frame">
+            <a class="shot-link" href="./assets/central-web-onda.jpg" target="_blank" rel="noopener noreferrer">
+              <img src="./assets/central-web-onda.jpg" alt="Captura real da Central Web do orq exibindo a onda pública #530 em revisão, com coordenador gemini-4-neon-high, executor gemini-4-neon-medium, revisor independente gpt-6.3-astra medium, PR orq#122 aberta, status In progress no Taiga e idade dos dados herdr, mr e taiga em dia" width="1340" height="1108" loading="lazy">
+            </a>
+          </div>
+          <figcaption class="shot-caption">
+            <strong>Onda pública #530 do próprio <code>orq</code> em revisão na Central Web</strong>
+            A tela real exibe simultaneamente o modelo do coordenador (<code>gemini-4-neon-high</code>), do executor (<code>gemini-4-neon-medium</code>) e do revisor independente de outra família (<code>gpt-6.3-astra medium</code>), além da PR vinculada (<code>orq#122</code>), status sincronizado no Taiga e frescor dos dados (<code>herdr</code>, <code>mr</code> e <code>taiga</code> em dia). Clique na imagem para abrir em tamanho original.
+          </figcaption>
+        </figure>
 
         <div class="split-list">
           <div class="split-item">
@@ -370,7 +384,7 @@
           <article class="card card-accent-0">
             <h3>Múltiplos harnesses, seus próprios planos, sem proxy</h3>
             <p>
-              O <code>orq</code> aciona diretamente os CLIs oficiais de cada provedor — como <strong>Codex</strong>, <strong>Antigravity (<code>agy</code>)</strong>, <strong>Claude Code</strong> e <strong>OpenCode</strong>. Cada worker roda autenticado na ferramenta oficial da sua assinatura (Google AI, ChatGPT, OpenCode Go, etc.), <strong>sem proxies nem risco de banimento</strong>, habilitando revisão cruzada real entre famílias distintas de modelos.
+              O <code>orq</code> aciona diretamente os CLIs oficiais de cada provedor — como <strong>Codex</strong>, <strong>Antigravity (<code>agy</code>)</strong>, <strong>Claude Code</strong> e <strong>OpenCode</strong>. Cada worker roda autenticado na ferramenta oficial da sua assinatura (Google AI, ChatGPT, OpenCode Go, etc.), <strong>sem proxies de terceiros nem extração ou reuso indevido de tokens</strong>, respeitando as regras de cada plano e habilitando revisão cruzada real entre famílias distintas de modelos.
             </p>
           </article>
 
@@ -416,14 +430,14 @@
           <article class="card card-accent-0">
             <h3><code>config/orquestrador.toml</code> (compartilhado)</h3>
             <p>
-              Versionado com o fluxo da equipe. Define os <strong>projetos</strong> (<code>caminho</code>, <code>branch_base</code>, <code>fluxo</code> e rastreio), os <strong><code>[aliases.*]</code></strong> (harness, modelo, esforço e <code>familia</code>), as cadeias <strong><code>[[selecao]]</code></strong> (incluindo fallback e escalada por recorrência técnica), as políticas de <strong><code>[autonomia]</code></strong> e <strong><code>[projetos.&lt;p&gt;.autonomia]</code></strong> (<code>merge_automatico</code>, <code>transicoes_automaticas</code>, <code>acoes_automaticas</code>) e os <strong><code>[limites]</code></strong> (<code>max_executores</code>, <code>max_revisores</code>, etc.).
+              Versionado com o fluxo da equipe. Define os limites do <strong><code>[coordenador]</code></strong> (<code>max_executores</code>, <code>max_revisores</code>, etc.), os <strong>projetos</strong> (<code>caminho</code>, <code>branch_base</code>, <code>fluxo</code>, <code>taiga_slug</code> e <code>taiga_project_id</code>), os <strong><code>[aliases.*]</code></strong> (harness, modelo, esforço e <code>familia</code>), as regras <strong><code>[[selecao]]</code></strong> (<code>alias</code>, <code>fallback</code> e regras prioritárias por <code>risco = "recorrencia-tecnica"</code>) e as políticas de <strong><code>[autonomia]</code></strong> / <strong><code>[projetos.&lt;p&gt;.autonomia]</code></strong> (<code>merge_automatico</code>, <code>transicoes_automaticas</code> e <code>acoes_automaticas</code> como listas explícitas).
             </p>
           </article>
 
           <article class="card card-accent-2">
             <h3><code>config/orquestrador.local.toml</code> (sobrescrita local)</h3>
             <p>
-              Opcional e específico da máquina ou do operador. Sobrepõe o arquivo principal com regra previsível: <strong>chaves escalares sobrescrevem</strong> e <strong>listas substituem</strong>. Ideal para ajustar caminhos locais, limites de concorrência ou preferências de harness sem tocar na configuração versionada.
+              Opcional e específico da máquina ou do operador. Sobrepõe o arquivo principal com regra previsível: <strong>chaves escalares sobrescrevem</strong> e <strong>listas substituem</strong>. Ideal para ajustar caminhos locais, limites de <code>[coordenador]</code> ou listas de autonomia sem tocar na configuração versionada.
             </p>
           </article>
         </div>
@@ -432,51 +446,74 @@
 
         <div class="code-block">
           <div class="code-head">
-            <span>toml — config/orquestrador.toml (trecho genérico)</span>
+            <span>toml — config/orquestrador.toml (trecho genérico validável por <code>orq alias selecionar</code>)</span>
             <button class="copy-btn" type="button" data-copy-target="cmd-config-toml">Copiar</button>
           </div>
-          <pre><code id="cmd-config-toml">[limites]
+          <pre><code id="cmd-config-toml">[coordenador]
 max_executores = 2
 max_revisores = 2
 
 [autonomia]
 merge_automatico = [] # merge humano por padrão
-transicoes_automaticas = true
-acoes_automaticas = ["registrar_mr", "disparar_revisao"]
+transicoes_automaticas = ["Ready for test"]
+acoes_automaticas = ["limpeza", "tirar-draft", "rebase-conflito", "par-padrao"]
 
 [projetos.minha-app]
 caminho = "/caminho/para/repos/minha-app"
+taiga_project_id = 0
+taiga_slug = "minha-app"
 branch_base = "main"
 fluxo = "padrao"
-rastreio = "taiga"
 
 [projetos.minha-app.autonomia]
-# Libera merge automático somente nas branches autorizadas e com todas
-# as pré-condições válidas no head (revisão aprovada no SHA, CI verde, sem draft/conflito)
+# Libera merge automático somente nas branches autorizadas quando a onda usa
+# --ate merge e todas as pré-condições valem no SHA (main fica fora da lista)
 merge_automatico = ["develop"]
 
 [aliases.impl_padrao]
 harness = "agy"
-modelo = "modelo-a-medium"
-esforco = "medium"
-familia = "familia-a"
+modelo = "gemini-4-neon-medium"
+esforco = ""
+familia = "gemini"
+
+[aliases.impl_forte]
+harness = "claude-code"
+modelo = "claude-opus-5-5"
+esforco = "high"
+familia = "claude"
 
 [aliases.rev_padrao]
 harness = "codex"
-modelo = "modelo-b-high"
-esforco = "high"
-familia = "familia-b"
+modelo = "gpt-6.3-astra"
+esforco = "medium"
+familia = "gpt"
+
+[aliases.rev_fallback]
+harness = "claude-code"
+modelo = "claude-opus-5-5"
+esforco = "medium"
+familia = "claude"
 
 [[selecao]]
 papel = "implementacao"
-complexidade = "media"
-cadeia = ["impl_padrao", "impl_fallback"]
-escalada_recorrencia = "impl_forte"
+complexidade = "*"
+risco = "recorrencia-tecnica"
+alias = "impl_forte"
+fallback = ["impl_padrao"]
+
+[[selecao]]
+papel = "implementacao"
+complexidade = "*"
+risco = "*"
+alias = "impl_padrao"
+fallback = ["impl_forte"]
 
 [[selecao]]
 papel = "revisao"
-complexidade = "media"
-cadeia = ["rev_padrao", "rev_fallback"]</code></pre>
+complexidade = "*"
+risco = "*"
+alias = "rev_padrao"
+fallback = ["rev_fallback"]</code></pre>
         </div>
 
         <div class="code-block">
@@ -484,7 +521,7 @@ cadeia = ["rev_padrao", "rev_fallback"]</code></pre>
             <span>toml — config/orquestrador.local.toml (sobrescrita local da máquina)</span>
             <button class="copy-btn" type="button" data-copy-target="cmd-config-local-toml">Copiar</button>
           </div>
-          <pre><code id="cmd-config-local-toml">[limites]
+          <pre><code id="cmd-config-local-toml">[coordenador]
 max_executores = 1 # escalar sobrescreve o padrão compartilhado
 
 [projetos.minha-app]
@@ -590,7 +627,7 @@ orq version</code></pre>
             “Crie uma Onda com as US 101 e 102 até o merge com par padrão”
           </blockquote>
           <p>
-            O coordenador consulta <code>config/orquestrador.toml</code>, cria a onda no <code>orq</code>, executa o pré-voo, despacha executores e revisores de famílias distintas e só interrompe você na Central Web quando houver pendência humana ou merge fora da lista autorizada.
+            O coordenador consulta <code>config/orquestrador.toml</code>, cria a onda no <code>orq</code>, executa o pré-voo e despacha executores e revisores de famílias distintas. A CLI <code>orq despacho transicao</code> avança a US até a PR pronta aguardando merge (<code>AguardandoMerge</code>); a partir daí, o próprio coordenador só executa o merge automático se a branch base constar na lista efetiva <code>merge_automatico</code>, a onda tiver autonomia <code>--ate merge</code> e todas as pré-condições valerem no SHA — acionando você na Central Web quando houver pendência humana ou quando a branch ficar fora da lista.
           </p>
         </aside>
 
