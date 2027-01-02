@@ -283,7 +283,7 @@ func ValidarContratoDespacho(c ContratoDespacho, alvo AlvoDespacho) (ResultadoVa
 			return ResultadoValidacaoContrato{}, erroContrato("contrato_invalido", output.AsError(err).Cause, output.AsError(err).Recovery)
 		}
 	}
-	if famDerivada, ok := FamiliaDe(modelo); ok && famDerivada.Chave != familia {
+	if famDerivada, ok := FamiliaDe(modelo); ok && !FamiliasEquivalentes(famDerivada.Chave, familia) {
 		return ResultadoValidacaoContrato{}, erroContrato(
 			"contrato_invalido",
 			fmt.Sprintf("família %q diverge do modelo %q (esperada %q)", familia, modelo, famDerivada.Chave),
@@ -311,7 +311,7 @@ func ValidarContratoDespacho(c ContratoDespacho, alvo AlvoDespacho) (ResultadoVa
 			)
 		}
 		for _, ef := range execFams {
-			if ef == familia {
+			if FamiliasEquivalentes(ef, familia) {
 				return ResultadoValidacaoContrato{}, erroContrato(
 					"violacao_separacao_familias",
 					fmt.Sprintf("revisor da família %q coincide com a família do executor (%s)", familia, strings.Join(execFams, ", ")),
@@ -415,7 +415,7 @@ func ConferirModeloObservado(c ContratoDespacho, obs IdentidadeObservada) (Resul
 	esforcoObs := strings.TrimSpace(obs.Esforco)
 	famObs := strings.ToLower(strings.TrimSpace(obs.Familia))
 	if famDerivada, ok := FamiliaDe(modeloObs); ok {
-		if famObs != "" && famObs != famDerivada.Chave {
+		if famObs != "" && !FamiliasEquivalentes(famObs, famDerivada.Chave) {
 			res := ResultadoConferenciaModelo{
 				Conferido:        true,
 				Divergencia:      true,
@@ -432,7 +432,9 @@ func ConferirModeloObservado(c ContratoDespacho, obs IdentidadeObservada) (Resul
 			}
 			return res, erroContrato("divergencia_modelo", res.Motivo, "encerre o pane divergente e lance novamente com o modelo contratado")
 		}
-		famObs = famDerivada.Chave
+		if famObs == "" {
+			famObs = famDerivada.Chave
+		}
 	}
 
 	res := ResultadoConferenciaModelo{
@@ -470,14 +472,14 @@ func ConferirModeloObservado(c ContratoDespacho, obs IdentidadeObservada) (Resul
 			return res, erroContrato("divergencia_modelo", res.Motivo, "encerre o pane divergente e lance com o esforço contratado")
 		}
 	}
-	if famObs != "" && !strings.EqualFold(famObs, val.Familia) {
+	if famObs != "" && !FamiliasEquivalentes(famObs, val.Familia) {
 		res.Divergencia = true
 		res.Motivo = fmt.Sprintf("família observada %q diverge da contratada %q", famObs, val.Familia)
 		return res, erroContrato("divergencia_modelo", res.Motivo, "encerre o pane divergente e lance com a família contratada")
 	}
 	if c.Papel == "revisao" && !c.EscopoAutorizacao.ExcecaoFamilia && famObs != "" {
 		for _, ef := range familiasExecutorContrato(c) {
-			if ef == famObs {
+			if FamiliasEquivalentes(ef, famObs) {
 				res.Divergencia = true
 				res.Motivo = fmt.Sprintf("modelo real %q (família %q) viola separação de famílias na revisão", modeloObs, famObs)
 				return res, erroContrato("violacao_separacao_familias", res.Motivo, "encerre o pane e despache revisor de família distinta")
@@ -1087,7 +1089,7 @@ func validarIdentidadeEfetivaControle(
 		}
 	}
 	if dc.EsperadoFamilia != "" && familia != nil && strings.TrimSpace(*familia) != "" &&
-		!strings.EqualFold(strings.TrimSpace(*familia), dc.EsperadoFamilia) {
+		!FamiliasEquivalentes(*familia, dc.EsperadoFamilia) {
 		return modelo, esforco, familia, erroContrato(
 			"divergencia_modelo",
 			fmt.Sprintf("família efetiva %q %s diverge da família %q conferida no contrato de revisão", *familia, contexto, dc.EsperadoFamilia),

@@ -70,3 +70,60 @@ func TestRotuloModelo(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizarEFamiliasEquivalentes(t *testing.T) {
+	for _, c := range []struct {
+		in, quer string
+	}{
+		{"kimi-k3", "kimi"},
+		{"KIMI-K3", "kimi"},
+		{"  kimi  ", "kimi"},
+		{"chatglm", "glm"},
+		{"ChatGLM", "glm"},
+		{"glm", "glm"},
+		{"deepseek", "deepseek"},
+		{"", ""},
+	} {
+		if got := NormalizarFamilia(c.in); got != c.quer {
+			t.Errorf("NormalizarFamilia(%q) = %q, quer %q", c.in, got, c.quer)
+		}
+	}
+
+	for _, c := range []struct {
+		a, b string
+		quer bool
+	}{
+		{"kimi", "kimi-k3", true},
+		{"kimi-k3", "kimi", true},
+		{"KIMI-K3", "kimi", true},
+		{"glm", "chatglm", true},
+		{"chatglm", "GLM", true},
+		{"deepseek", "kimi-k3", false},
+		{"kimi", "glm", false},
+		{"", "", false},
+		{"kimi", "", false},
+	} {
+		if got := FamiliasEquivalentes(c.a, c.b); got != c.quer {
+			t.Errorf("FamiliasEquivalentes(%q, %q) = %v, quer %v", c.a, c.b, got, c.quer)
+		}
+	}
+}
+
+func TestValidarIdentidadeEfetivaControleKimiK3(t *testing.T) {
+	dc := ControleDespacho{
+		EsperadoModelo:  "opencode-go/kimi-k3.2-flash",
+		EsperadoEsforco: "low",
+		EsperadoFamilia: "kimi-k3",
+	}
+	strPtr := func(s string) *string { return &s }
+
+	for _, fam := range []*string{nil, strPtr(""), strPtr("kimi"), strPtr("kimi-k3")} {
+		_, _, _, err := validarIdentidadeEfetivaControle(dc, strPtr("opencode-go/kimi-k3.2-flash"), strPtr("low"), fam, "na revisão (aprovada)", true)
+		if err != nil {
+			t.Errorf("fam=%v: esperava aceite, veio erro: %v", fam, err)
+		}
+	}
+	if _, _, _, err := validarIdentidadeEfetivaControle(dc, strPtr("opencode-go/kimi-k3.2-flash"), strPtr("low"), strPtr("deepseek"), "na revisão (aprovada)", true); err == nil {
+		t.Errorf("fam=deepseek deveria falhar por divergência")
+	}
+}

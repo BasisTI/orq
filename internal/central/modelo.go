@@ -99,3 +99,24 @@ func RotuloModelo(modelo string, esforco *string) string {
 	}
 	return s
 }
+
+// NormalizarFamilia reduz aliases/variantes contratuais de família para a chave canônica
+// usada pela Central e pela apresentação (ex.: "kimi-k3" -> "kimi", "chatglm" -> "glm").
+func NormalizarFamilia(familia string) string {
+	f := strings.ToLower(strings.TrimSpace(familia))
+	switch f {
+	case "kimi-k3":
+		return "kimi"
+	case "chatglm":
+		return "glm"
+	default:
+		return f
+	}
+}
+
+// FamiliasEquivalentes informa se dois identificadores de família representam a mesma marca
+// (ex.: "kimi" e "kimi-k3", "glm" e "chatglm").
+func FamiliasEquivalentes(a, b string) bool {
+	na, nb := NormalizarFamilia(a), NormalizarFamilia(b)
+	return na != "" && na == nb
+}

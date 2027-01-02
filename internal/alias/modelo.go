@@ -116,3 +116,17 @@ func InferirFamiliaDoModelo(modelo string) string {
 	}
 	return familia
 }
+
+// normalizarFamiliaAlias traduz apelidos equivalentes vindos da Central/worker
+// ("kimi" -> "kimi-k3", "chatglm" -> "glm") para o identificador usado pelo seletor.
+func normalizarFamiliaAlias(s string) string {
+	f := strings.ToLower(strings.TrimSpace(s))
+	switch f {
+	case "kimi":
+		return "kimi-k3"
+	case "chatglm":
+		return "glm"
+	default:
+		return f
+	}
+}
