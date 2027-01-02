@@ -35,7 +35,7 @@ var (
 		"claude":   true,
 		"deepseek": true,
 		"glm":      true,
-		"kimi-k3":  true,
+		"kimi":     true,
 	}
 
 	reSHA        = regexp.MustCompile(`^[0-9a-fA-F]{7,40}$`)
@@ -71,8 +71,8 @@ var padroesModeloFamilia = []padraoFamilia{
 		familia: "glm",
 	},
 	{
-		re:      regexp.MustCompile(`(?i)^(?:(?:openrouter/)?moonshotai/|opencode(?:-go)?/)?kimi-k3\.2-flash(?:-(?:low|medium|high|xhigh))?$`),
-		familia: "kimi-k3",
+		re:      regexp.MustCompile(`(?i)^(?:(?:openrouter/)?moonshotai/|opencode(?:-go)?/)?kimi-[a-z0-9]+(?:\.[a-z0-9]+)*(?:-[a-z0-9.]+)*$`),
+		familia: "kimi",
 	},
 }
 
@@ -80,7 +80,7 @@ var padroesModeloFamilia = []padraoFamilia{
 var tokensFamiliaCruzada = map[string]map[string]bool{
 	"deepseek": {"neon": true, "astra": true, "sol": true, "claude": true, "opus": true, "sonnet": true, "fable": true, "glm": true, "gemini": true, "gpt": true, "kimi": true},
 	"glm":      {"neon": true, "astra": true, "sol": true, "claude": true, "opus": true, "sonnet": true, "fable": true, "deepseek": true, "gemini": true, "gpt": true, "kimi": true},
-	"kimi-k3":  {"neon": true, "astra": true, "sol": true, "claude": true, "opus": true, "sonnet": true, "fable": true, "deepseek": true, "gemini": true, "gpt": true, "glm": true},
+	"kimi":     {"neon": true, "astra": true, "sol": true, "claude": true, "opus": true, "sonnet": true, "fable": true, "deepseek": true, "gemini": true, "gpt": true, "glm": true},
 }
 
 // InferirFamiliaDoModelo retorna a família canônica de um modelo conhecido, ou "" se desconhecido/ambíguo.
@@ -117,13 +117,13 @@ func InferirFamiliaDoModelo(modelo string) string {
 	return familia
 }
 
-// normalizarFamiliaAlias traduz apelidos equivalentes vindos da Central/worker
-// ("kimi" -> "kimi-k3", "chatglm" -> "glm") para o identificador usado pelo seletor.
+// normalizarFamiliaAlias traduz apelidos legados ou equivalentes
+// ("kimi-k3" -> "kimi", "chatglm" -> "glm") para a família canônica usada pelo seletor.
 func normalizarFamiliaAlias(s string) string {
 	f := strings.ToLower(strings.TrimSpace(s))
 	switch f {
-	case "kimi":
-		return "kimi-k3"
+	case "kimi-k3":
+		return "kimi"
 	case "chatglm":
 		return "glm"
 	default:

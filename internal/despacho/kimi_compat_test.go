@@ -21,6 +21,12 @@ familia = "deepseek"
 harness = "open-code"
 modelo = "opencode-go/kimi-k3.2-flash"
 esforco = "low"
+familia = "kimi"
+
+[aliases.rev-kimi-legado]
+harness = "open-code"
+modelo = "moonshotai/kimi-k2.5"
+esforco = "low"
 familia = "kimi-k3"
 
 [matriz.implementacao.media.medio]
@@ -29,7 +35,7 @@ fallback = ["exec-deepseek"]
 
 [matriz.revisao.media.medio]
 alias = "rev-kimi"
-fallback = ["rev-kimi"]
+fallback = ["rev-kimi-legado"]
 `
 
 func TestRegressaoKimiK3SeletorECentral(t *testing.T) {
@@ -41,7 +47,7 @@ func TestRegressaoKimiK3SeletorECentral(t *testing.T) {
 	sha := "1e23dd94378fbf614f94fcbddf56248f537972ed"
 	seletor := ExecSeletor{}
 
-	// 1. Fluxo real: seletor escolhe rev-kimi (familia="kimi-k3", modelo="opencode-go/kimi-k3.2-flash")
+	// 1. Fluxo real: seletor escolhe rev-kimi (familia="kimi", modelo="opencode-go/kimi-k3.2-flash")
 	// para revisar execução DeepSeek; a Central deve aceitar validação e conferência de observação.
 	contrato, _, err := seletor.Selecionar(ctx, PedidoSeletor{
 		ConfigPath:        cfg,
@@ -63,8 +69,32 @@ func TestRegressaoKimiK3SeletorECentral(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExecSeletor.Selecionar (deepseek -> rev-kimi) falhou: %v", err)
 	}
-	if contrato.Escolhido == nil || contrato.Escolhido.Familia != "kimi-k3" || contrato.Escolhido.Modelo != "opencode-go/kimi-k3.2-flash" {
+	if contrato.Escolhido == nil || contrato.Escolhido.Familia != "kimi" || contrato.Escolhido.Modelo != "opencode-go/kimi-k3.2-flash" {
 		t.Fatalf("escolhido inesperado: %+v", contrato.Escolhido)
+	}
+
+	// 1b. Retrocompatibilidade: alias legado com familia="kimi-k3" no TOML é aceito e emitido como "kimi".
+	contratoLegado, _, err := seletor.Selecionar(ctx, PedidoSeletor{
+		ConfigPath:        cfg,
+		Papel:             "revisao",
+		Complexidade:      "media",
+		Risco:             "medio",
+		Onda:              "539",
+		Projeto:           "orq",
+		US:                "orq/198",
+		Base:              "main",
+		Rodada:            1,
+		SHA:               sha,
+		EscopoAutorizacao: "mr-pronta",
+		EscolhaAvulsa:     "rev-kimi-legado",
+		ExecutorFamilias:  []string{"deepseek"},
+		SomenteLeitura:    true,
+	})
+	if err != nil {
+		t.Fatalf("ExecSeletor.Selecionar (deepseek -> rev-kimi-legado) falhou: %v", err)
+	}
+	if contratoLegado.Escolhido == nil || contratoLegado.Escolhido.Familia != "kimi" || contratoLegado.Escolhido.Modelo != "moonshotai/kimi-k2.5" {
+		t.Fatalf("escolhido legado inesperado: %+v", contratoLegado.Escolhido)
 	}
 
 	val, err := central.ValidarContratoDespacho(contrato, central.AlvoDespacho{

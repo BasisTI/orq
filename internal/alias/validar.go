@@ -243,8 +243,9 @@ func ValidarContrato(opts OpcoesValidar) (map[string]any, int) {
 
 	modeloEscolhido := strings.TrimSpace(strCampo(escolhido, "modelo"))
 	famEscolhido := strCampo(escolhido, "familia")
+	famEscolhidoNorm := normalizarFamiliaAlias(famEscolhido)
 	famEscolhidoMod := InferirFamiliaDoModelo(modeloEscolhido)
-	if famEscolhidoMod == "" || famEscolhidoMod != famEscolhido {
+	if famEscolhidoMod == "" || famEscolhidoMod != famEscolhidoNorm {
 		return map[string]any{
 			"status": "contrato_invalido",
 			"motivo": "escolhido_modelo_ou_familia_invalido",
@@ -254,7 +255,7 @@ func ValidarContrato(opts OpcoesValidar) (map[string]any, int) {
 	if obsConferido, _ := observado["conferido"].(bool); obsConferido {
 		obsMod := strings.TrimSpace(strCampo(observado, "modelo"))
 		obsFam := strCampo(observado, "familia")
-		if !strings.EqualFold(obsMod, modeloEscolhido) || normalizarFamiliaAlias(obsFam) != normalizarFamiliaAlias(famEscolhido) {
+		if !strings.EqualFold(obsMod, modeloEscolhido) || normalizarFamiliaAlias(obsFam) != famEscolhidoNorm {
 			return map[string]any{
 				"status":                           "pane_divergente",
 				"acao":                             "barrar_envio",
@@ -331,10 +332,21 @@ func ValidarContrato(opts OpcoesValidar) (map[string]any, int) {
 	if !ok {
 		return map[string]any{"status": "contrato_invalido", "motivo": "executor_familias_invalido"}, ExitUsoOuConfig
 	}
-	executorFamilias := make([]string, 0, len(execFamRaw))
+	executorFamilias := make([]string, 0, len(execFamRaw)+1)
+	addExecFam := func(s string) {
+		norm := normalizarFamiliaAlias(s)
+		if norm != "" && !containsStr(executorFamilias, norm) {
+			executorFamilias = append(executorFamilias, norm)
+		}
+	}
+	if rawExecFam, exists := contrato["executor_familia"]; exists && rawExecFam != nil {
+		if s, isStr := rawExecFam.(string); isStr {
+			addExecFam(s)
+		}
+	}
 	for _, item := range execFamRaw {
 		if s, isStr := item.(string); isStr {
-			executorFamilias = append(executorFamilias, s)
+			addExecFam(s)
 		}
 	}
 
@@ -344,7 +356,7 @@ func ValidarContrato(opts OpcoesValidar) (map[string]any, int) {
 		if len(executorFamilias) == 0 {
 			return map[string]any{"status": "contrato_invalido", "motivo": "executor_nao_informado"}, ExitUsoOuConfig
 		}
-		if containsStr(executorFamilias, famEscolhido) {
+		if containsStr(executorFamilias, famEscolhidoNorm) {
 			return map[string]any{"status": "contrato_invalido", "motivo": "mesma_familia_executor"}, ExitParInvalido
 		}
 	}
