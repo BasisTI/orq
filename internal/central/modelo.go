@@ -28,39 +28,67 @@ type FamiliaModelo struct {
 	Letra string // letra do selo no terminal e na web sem ícone
 }
 
-// familias na ordem em que o prefixo é testado.
-var familias = []struct {
-	prefixo string
-	FamiliaModelo
-}{
-	{"claude-", FamiliaModelo{"claude", "Claude", "C"}},
-	{"gpt-", FamiliaModelo{"gpt", "GPT", "O"}}, // O de OpenAI: o G ficaria ambíguo com GLM e Gemini
-	{"deepseek-", FamiliaModelo{"deepseek", "DeepSeek", "D"}},
-	{"glm-", FamiliaModelo{"glm", "GLM", "Z"}}, // Z de Z.ai
-	{"kimi-", FamiliaModelo{"kimi", "Kimi", "K"}},
-	{"gemini-", FamiliaModelo{"gemini", "Gemini", "G"}},
+// nomeBaseModelo remove espaços e prefixos de provedor separados por '/'
+// (ex.: "opencode-go/deepseek-v4.1-flash" -> "deepseek-v4.1-flash",
+// "openrouter/z-ai/glm-5" -> "glm-5").
+func nomeBaseModelo(id string) string {
+	s := strings.TrimSpace(id)
+	if i := strings.LastIndex(s, "/"); i >= 0 {
+		s = s[i+1:]
+	}
+	return s
 }
 
-// FamiliaDe devolve a família do id do modelo, sem diferenciar maiúsculas. ok é falso para
-// prefixo desconhecido: a tela mostra só o texto, sem selo nem ícone.
+// familias na ordem em que o nome-base é testado.
+var familias = []struct {
+	prefixos []string
+	exatos   []string
+	FamiliaModelo
+}{
+	{[]string{"claude-"}, nil, FamiliaModelo{"claude", "Claude", "C"}},
+	{[]string{"gpt-"}, nil, FamiliaModelo{"gpt", "GPT", "O"}}, // O de OpenAI: o G ficaria ambíguo com GLM e Gemini
+	{[]string{"deepseek-"}, []string{"deepseek"}, FamiliaModelo{"deepseek", "DeepSeek", "D"}},
+	{[]string{"glm-", "chatglm-"}, []string{"glm", "chatglm"}, FamiliaModelo{"glm", "GLM", "Z"}}, // Z de Z.ai
+	{[]string{"kimi-"}, []string{"kimi"}, FamiliaModelo{"kimi", "Kimi", "K"}},
+	{[]string{"gemini-"}, nil, FamiliaModelo{"gemini", "Gemini", "G"}},
+}
+
+// FamiliaDe devolve a família do id do modelo, sem diferenciar maiúsculas e ignorando prefixos
+// de provedor separados por '/'. ok é falso para prefixo desconhecido: a tela mostra só o texto,
+// sem selo nem ícone.
 func FamiliaDe(id string) (f FamiliaModelo, ok bool) {
-	l := strings.ToLower(id)
+	l := strings.ToLower(nomeBaseModelo(id))
+	if l == "" {
+		return FamiliaModelo{}, false
+	}
 	for _, c := range familias {
-		if strings.HasPrefix(l, c.prefixo) {
-			return c.FamiliaModelo, true
+		for _, p := range c.prefixos {
+			if strings.HasPrefix(l, p) {
+				return c.FamiliaModelo, true
+			}
+		}
+		for _, e := range c.exatos {
+			if l == e {
+				return c.FamiliaModelo, true
+			}
 		}
 	}
 	return FamiliaModelo{}, false
 }
 
-// ModeloCurto é o id sem o prefixo `claude-` (`claude-fable-5-2` vira `fable-5-2`): o nome da
-// marca já está no selo. Os outros ids ficam inteiros (`gpt-5.5`, `glm-5`), onde o prefixo é
-// parte do nome que a pessoa conhece.
+// ModeloCurto remove o prefixo de provedor (`opencode-go/deepseek-v4.1-flash` vira
+// `deepseek-v4.1-flash`) e o prefixo `claude-` (`claude-fable-5-2` vira `fable-5-2`): o nome da
+// marca já está no selo. Os outros ids ficam com o nome-base inteiro (`gpt-5.5`, `glm-5`), onde
+// o prefixo é parte do nome que a pessoa conhece.
 func ModeloCurto(id string) string {
-	if len(id) > len("claude-") && strings.EqualFold(id[:len("claude-")], "claude-") {
-		return id[len("claude-"):]
+	base := nomeBaseModelo(id)
+	if base == "" {
+		return id
 	}
-	return id
+	if len(base) > len("claude-") && strings.EqualFold(base[:len("claude-")], "claude-") {
+		return base[len("claude-"):]
+	}
+	return base
 }
 
 // RotuloModelo é o texto `fable-5-2 medium` (modelo curto e esforço, se houver), sem selo.

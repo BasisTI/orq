@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"github.com/BasisTI/orq/internal/central"
 )
 
 // NormalizarHarness reduz variações comuns de nome de harness para o formato canônico.
@@ -23,7 +25,13 @@ func NormalizarHarness(h string) string {
 
 // InferirFamilia deduz a família do modelo/harness quando não fornecida explicitamente.
 func InferirFamilia(harness, modelo string) string {
+	if f, ok := central.FamiliaDe(modelo); ok {
+		return f.Chave
+	}
 	m := strings.ToLower(strings.TrimSpace(modelo))
+	if i := strings.LastIndex(m, "/"); i >= 0 {
+		m = m[i+1:]
+	}
 	switch {
 	case strings.Contains(m, "claude"):
 		return "claude"
@@ -31,6 +39,12 @@ func InferirFamilia(harness, modelo string) string {
 		return "gemini"
 	case strings.Contains(m, "gpt"), strings.Contains(m, "codex"), strings.HasPrefix(m, "o1"), strings.HasPrefix(m, "o3"), strings.HasPrefix(m, "o4"):
 		return "gpt"
+	case strings.Contains(m, "deepseek"):
+		return "deepseek"
+	case strings.Contains(m, "chatglm"), strings.Contains(m, "glm"):
+		return "glm"
+	case strings.Contains(m, "kimi"):
+		return "kimi"
 	}
 	switch NormalizarHarness(harness) {
 	case "claude":
