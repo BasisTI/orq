@@ -34,6 +34,10 @@ func (d *Daemon) heartbeat(ctx context.Context, espera time.Duration) error {
 			return nil
 		case <-time.After(espera):
 		}
+		if d.suspenso() {
+			espera = min(intervalo, valorDur(d.Reconexao, 5*time.Second))
+			continue
+		}
 		proximo, err := d.pulsar(ctx, intervalo)
 		switch {
 		case ctx.Err() != nil:
