@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -55,24 +56,76 @@ func (b *BackendHerdrAdapter) rodarNoCanal(ctx context.Context, canal string, ti
 }
 
 func (b *BackendHerdrAdapter) Abrir(ctx context.Context, op OpcoesAbrir) (ResultadoAbrir, error) {
-	splitArgs := []string{"pane", "split", "--no-focus"}
-	if strings.TrimSpace(op.Cwd) != "" {
-		splitArgs = append(splitArgs, "--cwd", strings.TrimSpace(op.Cwd))
-	}
-	for k, v := range op.Env {
-		splitArgs = append(splitArgs, "--env", k+"="+v)
-	}
-	outSplit, err := b.rodar(ctx, op.Timeout, splitArgs...)
-	if err != nil {
-		return ResultadoAbrir{}, mapearErroHerdr(err, op.Nome, "criar pane")
-	}
-	paneID := extrairPaneIDHerdr(outSplit)
-	if paneID == "" {
-		return ResultadoAbrir{}, &ErroBackend{
-			Codigo:   "erro_backend",
-			Mensagem: "herdr pane split não retornou pane_id",
-			Nativo:   strings.TrimSpace(string(outSplit)),
-			ExitCode: ExitErroBackend,
+	tab := strings.TrimSpace(op.Tab)
+	cwd := strings.TrimSpace(op.Cwd)
+
+	var paneID string
+	if tab != "" {
+		ws, paneNaTab, errTab := b.localizarTabHerdr(ctx, tab, op.Timeout)
+		if errTab != nil {
+			return ResultadoAbrir{}, mapearErroHerdr(errTab, op.Nome, "consultar abas")
+		}
+		if paneNaTab == "" {
+			createArgs := []string{"tab", "create"}
+			if ws != "" {
+				createArgs = append(createArgs, "--workspace", ws)
+			}
+			createArgs = append(createArgs, "--label", tab, "--no-focus")
+			if cwd != "" {
+				createArgs = append(createArgs, "--cwd", cwd)
+			}
+			createArgs = appendEnvHerdr(createArgs, op.Env)
+			outCreate, err := b.rodar(ctx, op.Timeout, createArgs...)
+			if err != nil {
+				return ResultadoAbrir{}, mapearErroHerdr(err, op.Nome, "criar aba")
+			}
+			paneID = extrairPaneIDHerdr(outCreate)
+			if paneID == "" {
+				return ResultadoAbrir{}, &ErroBackend{
+					Codigo:   "erro_backend",
+					Mensagem: "herdr tab create não retornou pane_id",
+					Nativo:   strings.TrimSpace(string(outCreate)),
+					ExitCode: ExitErroBackend,
+				}
+			}
+		} else {
+			splitArgs := []string{"pane", "split", paneNaTab, "--direction", "right", "--no-focus"}
+			if cwd != "" {
+				splitArgs = append(splitArgs, "--cwd", cwd)
+			}
+			splitArgs = appendEnvHerdr(splitArgs, op.Env)
+			outSplit, err := b.rodar(ctx, op.Timeout, splitArgs...)
+			if err != nil {
+				return ResultadoAbrir{}, mapearErroHerdr(err, op.Nome, "criar pane")
+			}
+			paneID = extrairPaneIDHerdr(outSplit)
+			if paneID == "" {
+				return ResultadoAbrir{}, &ErroBackend{
+					Codigo:   "erro_backend",
+					Mensagem: "herdr pane split não retornou pane_id",
+					Nativo:   strings.TrimSpace(string(outSplit)),
+					ExitCode: ExitErroBackend,
+				}
+			}
+		}
+	} else {
+		splitArgs := []string{"pane", "split", "--direction", "right", "--no-focus"}
+		if cwd != "" {
+			splitArgs = append(splitArgs, "--cwd", cwd)
+		}
+		splitArgs = appendEnvHerdr(splitArgs, op.Env)
+		outSplit, err := b.rodar(ctx, op.Timeout, splitArgs...)
+		if err != nil {
+			return ResultadoAbrir{}, mapearErroHerdr(err, op.Nome, "criar pane")
+		}
+		paneID = extrairPaneIDHerdr(outSplit)
+		if paneID == "" {
+			return ResultadoAbrir{}, &ErroBackend{
+				Codigo:   "erro_backend",
+				Mensagem: "herdr pane split não retornou pane_id",
+				Nativo:   strings.TrimSpace(string(outSplit)),
+				ExitCode: ExitErroBackend,
+			}
 		}
 	}
 
@@ -152,6 +205,8 @@ func (b *BackendHerdrAdapter) Enviar(ctx context.Context, op OpcoesEnviar) (Resu
 	args := []string{"agent", "prompt", firstNonEmpty(st.ID, op.Alvo), op.Texto}
 	if op.EsperarTurno {
 		args = append(args, "--wait")
+	} else {
+		args = append(args, "--wait", "--until", "working", "--until", "blocked")
 	}
 	if op.Timeout > 0 {
 		args = append(args, "--timeout", fmt.Sprintf("%d", op.Timeout.Milliseconds()))
@@ -169,7 +224,7 @@ func (b *BackendHerdrAdapter) Enviar(ctx context.Context, op OpcoesEnviar) (Resu
 
 	if errSend == nil {
 		if code, msg := extrairErroJSONHerdr(out); code != "" {
-			return b.tratarErroEnvioHerdr(ctx, op, st, inicio, dur, code, msg)
+			return b.tratarErroEnvioHerdr(ctx, op, st, inicio, dur, code, msg, 0)
 		}
 		w := st
 		w.Estado = EstadoWorking
@@ -177,6 +232,8 @@ func (b *BackendHerdrAdapter) Enviar(ctx context.Context, op OpcoesEnviar) (Resu
 			if atual, errGet := b.consultarAgenteHerdrComVinculo(ctx, firstNonEmpty(st.ID, op.Alvo), op.Vinculo); errGet == nil {
 				w = atual
 			}
+		} else if est := extrairEstadoPromptHerdr(out); est != "" {
+			w.Estado = est
 		}
 		w.AtualizadoEm = b.agora().Format(time.RFC3339)
 		return ResultadoEnviar{
@@ -189,13 +246,21 @@ func (b *BackendHerdrAdapter) Enviar(ctx context.Context, op OpcoesEnviar) (Resu
 		}, nil
 	}
 
-	code, msg := extrairErroFalhaHerdr(errSend)
-	return b.tratarErroEnvioHerdr(ctx, op, st, inicio, dur, code, msg)
+	code, msg, status := extrairDetalhesFalhaHerdr(errSend)
+	return b.tratarErroEnvioHerdr(ctx, op, st, inicio, dur, code, msg, status)
 }
 
-func (b *BackendHerdrAdapter) tratarErroEnvioHerdr(ctx context.Context, op OpcoesEnviar, st WorkerInfo, inicio time.Time, dur int64, code, msg string) (ResultadoEnviar, error) {
-	lc := strings.ToLower(code)
-	lm := strings.ToLower(msg)
+func (b *BackendHerdrAdapter) tratarErroEnvioHerdr(ctx context.Context, op OpcoesEnviar, st WorkerInfo, inicio time.Time, dur int64, code, msg string, exitStatus int) (ResultadoEnviar, error) {
+	lc := strings.ToLower(strings.TrimSpace(code))
+	lm := strings.ToLower(strings.TrimSpace(msg))
+	if ehErroUsoHerdr(exitStatus, lc, lm) {
+		return ResultadoEnviar{}, &ErroBackend{
+			Codigo:   "erro_backend",
+			Mensagem: fmt.Sprintf("falha ao enviar prompt para %q no herdr", op.Alvo),
+			Nativo:   msg,
+			ExitCode: ExitErroBackend,
+		}
+	}
 	if strings.Contains(lc, "blocked") || strings.Contains(lm, "agent_blocked") {
 		return ResultadoEnviar{}, &ErroBackend{
 			Base:     ErrRecusadoBloqueado,
@@ -214,7 +279,7 @@ func (b *BackendHerdrAdapter) tratarErroEnvioHerdr(ctx context.Context, op Opcoe
 			ExitCode: ExitSumiu,
 		}
 	}
-	if strings.Contains(lc, "timeout") || strings.Contains(lc, "tempo_esgotado") || strings.Contains(lm, "timeout") || strings.Contains(lm, "stalled") {
+	if ehErroTimeoutEnvioHerdr(lc, lm) {
 		// Nunca reenvia em timeout; consulta o estado atual uma vez.
 		obsCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -578,11 +643,172 @@ func normalizarCanalHerdr(canal string) string {
 	return c
 }
 
-func (b *BackendHerdrAdapter) canalAtual() string {
+func (b *BackendHerdrAdapter) envVar(k string) string {
 	if b.Ferramentas.Env == nil {
 		return ""
 	}
-	return firstNonEmpty(b.Ferramentas.Env("HERDR_SOCKET_PATH"), b.Ferramentas.Env("HERDR_SESSION"))
+	return strings.TrimSpace(b.Ferramentas.Env(k))
+}
+
+func (b *BackendHerdrAdapter) canalAtual() string {
+	return firstNonEmpty(b.envVar("HERDR_SOCKET_PATH"), b.envVar("HERDR_SESSION"))
+}
+
+func appendEnvHerdr(args []string, env map[string]string) []string {
+	if len(env) == 0 {
+		return args
+	}
+	chaves := make([]string, 0, len(env))
+	for k := range env {
+		chaves = append(chaves, k)
+	}
+	sort.Strings(chaves)
+	for _, k := range chaves {
+		args = append(args, "--env", k+"="+env[k])
+	}
+	return args
+}
+
+func (b *BackendHerdrAdapter) localizarTabHerdr(ctx context.Context, tabLabel string, timeout time.Duration) (string, string, error) {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	out, err := b.rodar(ctx, timeout, "api", "snapshot")
+	if err != nil {
+		return "", "", err
+	}
+	var env struct {
+		Result struct {
+			Snapshot struct {
+				FocusedWorkspaceID string `json:"focused_workspace_id"`
+				Workspaces         []struct {
+					WorkspaceID string `json:"workspace_id"`
+				} `json:"workspaces"`
+				Tabs []struct {
+					TabID       string `json:"tab_id"`
+					WorkspaceID string `json:"workspace_id"`
+					Label       string `json:"label"`
+				} `json:"tabs"`
+				Panes []struct {
+					PaneID      string `json:"pane_id"`
+					WorkspaceID string `json:"workspace_id"`
+					TabID       string `json:"tab_id"`
+				} `json:"panes"`
+			} `json:"snapshot"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(out, &env); err != nil {
+		return "", "", &ErroBackend{
+			Codigo:   "erro_backend",
+			Mensagem: "resposta inválida de herdr api snapshot",
+			Nativo:   err.Error(),
+			ExitCode: ExitErroBackend,
+		}
+	}
+	snap := env.Result.Snapshot
+
+	ws := b.envVar("HERDR_WORKSPACE_ID")
+	if ws == "" {
+		if paneAtual := b.envVar("HERDR_PANE_ID"); paneAtual != "" {
+			for _, pn := range snap.Panes {
+				if pn.PaneID == paneAtual && strings.TrimSpace(pn.WorkspaceID) != "" {
+					ws = strings.TrimSpace(pn.WorkspaceID)
+					break
+				}
+			}
+			if ws == "" {
+				if cand, _, ok := strings.Cut(paneAtual, ":"); ok && cand != "" {
+					for _, w := range snap.Workspaces {
+						if w.WorkspaceID == cand {
+							ws = cand
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	if ws == "" {
+		ws = strings.TrimSpace(snap.FocusedWorkspaceID)
+	}
+
+	wsPorTab := make(map[string]string, len(snap.Panes))
+	for _, pn := range snap.Panes {
+		if pn.TabID != "" && pn.WorkspaceID != "" {
+			wsPorTab[pn.TabID] = pn.WorkspaceID
+		}
+	}
+
+	if ws == "" {
+		// Sem HERDR_WORKSPACE_ID, HERDR_PANE_ID nem focused_workspace_id:
+		// só resolve automaticamente se houver exatamente 1 workspace no snapshot.
+		vistos := make(map[string]struct{})
+		for _, w := range snap.Workspaces {
+			if id := strings.TrimSpace(w.WorkspaceID); id != "" {
+				vistos[id] = struct{}{}
+			}
+		}
+		for _, pn := range snap.Panes {
+			if id := strings.TrimSpace(pn.WorkspaceID); id != "" {
+				vistos[id] = struct{}{}
+			}
+		}
+		for _, tb := range snap.Tabs {
+			tabWS := firstNonEmpty(strings.TrimSpace(tb.WorkspaceID), wsPorTab[tb.TabID])
+			if tabWS == "" {
+				if pref, _, ok := strings.Cut(tb.TabID, ":"); ok {
+					tabWS = pref
+				}
+			}
+			if tabWS != "" {
+				vistos[tabWS] = struct{}{}
+			}
+		}
+		if len(vistos) == 1 {
+			for id := range vistos {
+				ws = id
+			}
+		}
+	}
+
+	// Se o workspace alvo segue indefinido (ex.: múltiplos workspaces sem foco nem contexto),
+	// não escolhe aba homônima de um workspace arbitrário.
+	if ws == "" {
+		return "", "", nil
+	}
+
+	var tabID string
+	for _, tb := range snap.Tabs {
+		if strings.TrimSpace(tb.Label) != tabLabel {
+			continue
+		}
+		tabWS := firstNonEmpty(strings.TrimSpace(tb.WorkspaceID), wsPorTab[tb.TabID])
+		if tabWS == "" {
+			if pref, _, ok := strings.Cut(tb.TabID, ":"); ok {
+				tabWS = pref
+			}
+		}
+		if tabWS != ws {
+			continue
+		}
+		tabID = tb.TabID
+		break
+	}
+	if tabID == "" {
+		return ws, "", nil
+	}
+	for _, pn := range snap.Panes {
+		if pn.TabID != tabID {
+			continue
+		}
+		if pn.WorkspaceID != "" && pn.WorkspaceID != ws {
+			continue
+		}
+		if strings.TrimSpace(pn.PaneID) != "" {
+			return ws, strings.TrimSpace(pn.PaneID), nil
+		}
+	}
+	return ws, "", nil
 }
 
 func extrairPaneIDHerdr(out []byte) string {
@@ -590,14 +816,27 @@ func extrairPaneIDHerdr(out []byte) string {
 		Result struct {
 			PaneID string `json:"pane_id"`
 			Pane   struct {
-				ID string `json:"id"`
+				PaneID string `json:"pane_id"`
+				ID     string `json:"id"`
 			} `json:"pane"`
+			RootPane struct {
+				PaneID string `json:"pane_id"`
+				ID     string `json:"id"`
+			} `json:"root_pane"`
 		} `json:"result"`
 		PaneID string `json:"pane_id"`
 		ID     string `json:"id"`
 	}
 	if json.Unmarshal(out, &resp) == nil {
-		if id := firstNonEmpty(resp.Result.PaneID, resp.Result.Pane.ID, resp.PaneID, resp.ID); id != "" {
+		if id := firstNonEmpty(
+			resp.Result.PaneID,
+			resp.Result.Pane.PaneID,
+			resp.Result.Pane.ID,
+			resp.Result.RootPane.PaneID,
+			resp.Result.RootPane.ID,
+			resp.PaneID,
+			resp.ID,
+		); id != "" {
 			return id
 		}
 	}
@@ -607,6 +846,27 @@ func extrairPaneIDHerdr(out []byte) string {
 		return s
 	}
 	return ""
+}
+
+func extrairEstadoPromptHerdr(out []byte) string {
+	var resp struct {
+		Result struct {
+			Status string `json:"status"`
+			State  string `json:"state"`
+			Agent  struct {
+				AgentStatus string `json:"agent_status"`
+				Status      string `json:"status"`
+			} `json:"agent"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(out, &resp) != nil {
+		return ""
+	}
+	raw := firstNonEmpty(resp.Result.Agent.AgentStatus, resp.Result.Agent.Status, resp.Result.Status, resp.Result.State)
+	if raw == "" {
+		return ""
+	}
+	return NormalizarEstado(raw)
 }
 
 func extrairTextoLeituraHerdr(out []byte) string {
@@ -640,18 +900,48 @@ func extrairErroJSONHerdr(out []byte) (string, string) {
 	return "", ""
 }
 
-func extrairErroFalhaHerdr(err error) (string, string) {
+func extrairDetalhesFalhaHerdr(err error) (string, string, int) {
 	var f *enriquecer.Falha
 	if errors.As(err, &f) {
 		if c, m := extrairErroJSONHerdr(f.Saida); c != "" {
-			return c, firstNonEmpty(m, f.Mensagem)
+			return c, firstNonEmpty(m, f.Mensagem), f.Status
 		}
 		if c, m := extrairErroJSONHerdr(f.Erro); c != "" {
-			return c, firstNonEmpty(m, f.Mensagem)
+			return c, firstNonEmpty(m, f.Mensagem), f.Status
 		}
-		return f.Codigo, f.Mensagem
+		return f.Codigo, f.Mensagem, f.Status
 	}
-	return "", err.Error()
+	return "", err.Error(), 0
+}
+
+func extrairErroFalhaHerdr(err error) (string, string) {
+	c, m, _ := extrairDetalhesFalhaHerdr(err)
+	return c, m
+}
+
+func ehErroUsoHerdr(exitStatus int, lc, lm string) bool {
+	if exitStatus == 2 {
+		return true
+	}
+	if strings.Contains(lm, "saiu com 2:") ||
+		strings.Contains(lm, "requires --") ||
+		strings.Contains(lm, "unexpected argument") ||
+		strings.Contains(lm, "invalid value") ||
+		strings.Contains(lm, "usage:") {
+		return true
+	}
+	return lc == "bad_args" || lc == "invalid_arguments"
+}
+
+func ehErroTimeoutEnvioHerdr(lc, lm string) bool {
+	if lc == "timeout" ||
+		lc == enriquecer.ErrTempoEsgotado ||
+		lc == "agent_prompt_stalled" ||
+		strings.Contains(lc, "timeout") ||
+		strings.Contains(lc, "stalled") {
+		return true
+	}
+	return strings.Contains(lm, "agent_prompt_stalled")
 }
 
 func ehHerdrNotFound(code, msg string) bool {
