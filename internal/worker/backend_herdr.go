@@ -680,7 +680,8 @@ func (b *BackendHerdrAdapter) localizarTabHerdr(ctx context.Context, tabLabel st
 	var env struct {
 		Result struct {
 			Snapshot struct {
-				Workspaces []struct {
+				FocusedWorkspaceID string `json:"focused_workspace_id"`
+				Workspaces         []struct {
 					WorkspaceID string `json:"workspace_id"`
 				} `json:"workspaces"`
 				Tabs []struct {
@@ -727,12 +728,53 @@ func (b *BackendHerdrAdapter) localizarTabHerdr(ctx context.Context, tabLabel st
 			}
 		}
 	}
+	if ws == "" {
+		ws = strings.TrimSpace(snap.FocusedWorkspaceID)
+	}
 
 	wsPorTab := make(map[string]string, len(snap.Panes))
 	for _, pn := range snap.Panes {
 		if pn.TabID != "" && pn.WorkspaceID != "" {
 			wsPorTab[pn.TabID] = pn.WorkspaceID
 		}
+	}
+
+	if ws == "" {
+		// Sem HERDR_WORKSPACE_ID, HERDR_PANE_ID nem focused_workspace_id:
+		// só resolve automaticamente se houver exatamente 1 workspace no snapshot.
+		vistos := make(map[string]struct{})
+		for _, w := range snap.Workspaces {
+			if id := strings.TrimSpace(w.WorkspaceID); id != "" {
+				vistos[id] = struct{}{}
+			}
+		}
+		for _, pn := range snap.Panes {
+			if id := strings.TrimSpace(pn.WorkspaceID); id != "" {
+				vistos[id] = struct{}{}
+			}
+		}
+		for _, tb := range snap.Tabs {
+			tabWS := firstNonEmpty(strings.TrimSpace(tb.WorkspaceID), wsPorTab[tb.TabID])
+			if tabWS == "" {
+				if pref, _, ok := strings.Cut(tb.TabID, ":"); ok {
+					tabWS = pref
+				}
+			}
+			if tabWS != "" {
+				vistos[tabWS] = struct{}{}
+			}
+		}
+		if len(vistos) == 1 {
+			for id := range vistos {
+				ws = id
+			}
+		}
+	}
+
+	// Se o workspace alvo segue indefinido (ex.: múltiplos workspaces sem foco nem contexto),
+	// não escolhe aba homônima de um workspace arbitrário.
+	if ws == "" {
+		return "", "", nil
 	}
 
 	var tabID string
@@ -746,7 +788,7 @@ func (b *BackendHerdrAdapter) localizarTabHerdr(ctx context.Context, tabLabel st
 				tabWS = pref
 			}
 		}
-		if ws != "" && tabWS != "" && tabWS != ws {
+		if tabWS != ws {
 			continue
 		}
 		tabID = tb.TabID
@@ -759,7 +801,7 @@ func (b *BackendHerdrAdapter) localizarTabHerdr(ctx context.Context, tabLabel st
 		if pn.TabID != tabID {
 			continue
 		}
-		if ws != "" && pn.WorkspaceID != "" && pn.WorkspaceID != ws {
+		if pn.WorkspaceID != "" && pn.WorkspaceID != ws {
 			continue
 		}
 		if strings.TrimSpace(pn.PaneID) != "" {

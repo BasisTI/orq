@@ -252,6 +252,134 @@ exit 1
 			t.Fatalf("chamada sem tab inesperada:\n  got:  %+v\n  want: %q", linhas, esperado)
 		}
 	})
+
+	t.Run("sem_env_usa_focused_workspace_id_e_ignora_aba_homonima_anterior", func(t *testing.T) {
+		snapFile := filepath.Join(t.TempDir(), "snap.json")
+		// w1 aparece antes de w27 com aba homônima "workers"; foco está em w27.
+		snap := `{"result":{"snapshot":{"focused_workspace_id":"w27","workspaces":[{"workspace_id":"w1"},{"workspace_id":"w27"}],"tabs":[{"tab_id":"w1:t1","workspace_id":"w1","label":"workers"},{"tab_id":"w27:t1","workspace_id":"w27","label":"workers"}],"panes":[{"pane_id":"w1:p33","workspace_id":"w1","tab_id":"w1:t1"},{"pane_id":"w27:p35","workspace_id":"w27","tab_id":"w27:t1"}]}}}`
+		if err := os.WriteFile(snapFile, []byte(snap), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SNAPSHOT_FILE", snapFile)
+		bin, logPath := criarFakeHerdrScript(t, corpoFake)
+
+		ad := &BackendHerdrAdapter{
+			Ferramentas: enriquecer.Ferramentas{
+				Env: envMap(map[string]string{"ORQ_HERDR_BIN": bin}),
+			},
+		}
+		res, err := ad.Abrir(context.Background(), OpcoesAbrir{
+			Nome: "w1",
+			Tab:  "workers",
+		})
+		if err != nil {
+			t.Fatalf("Abrir sem env com focused_workspace_id falhou: %v", err)
+		}
+		if res.Worker.ID != "wA:p6" {
+			t.Fatalf("esperava wA:p6, veio %q", res.Worker.ID)
+		}
+		linhas := lerLinhasLog(t, logPath)
+		esperadoSplit := "pane split w27:p35 --direction right --no-focus"
+		if len(linhas) != 2 || linhas[1] != esperadoSplit {
+			t.Fatalf("esperava split no workspace focado w27 (w27:p35), veio:\n  got:  %+v\n  want: %q", linhas, esperadoSplit)
+		}
+	})
+
+	t.Run("sem_env_focused_workspace_id_cria_aba_quando_homonima_so_em_outro_workspace", func(t *testing.T) {
+		snapFile := filepath.Join(t.TempDir(), "snap.json")
+		// Aba "workers" existe somente em w1; foco está em w27 -> deve criar aba em w27.
+		snap := `{"result":{"snapshot":{"focused_workspace_id":"w27","workspaces":[{"workspace_id":"w1"},{"workspace_id":"w27"}],"tabs":[{"tab_id":"w1:t1","workspace_id":"w1","label":"workers"},{"tab_id":"w27:t1","workspace_id":"w27","label":"coord"}],"panes":[{"pane_id":"w1:p33","workspace_id":"w1","tab_id":"w1:t1"},{"pane_id":"w27:p35","workspace_id":"w27","tab_id":"w27:t1"}]}}}`
+		if err := os.WriteFile(snapFile, []byte(snap), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SNAPSHOT_FILE", snapFile)
+		bin, logPath := criarFakeHerdrScript(t, corpoFake)
+
+		ad := &BackendHerdrAdapter{
+			Ferramentas: enriquecer.Ferramentas{
+				Env: envMap(map[string]string{"ORQ_HERDR_BIN": bin}),
+			},
+		}
+		res, err := ad.Abrir(context.Background(), OpcoesAbrir{
+			Nome: "w1",
+			Tab:  "workers",
+			Cwd:  "/tmp/repo",
+		})
+		if err != nil {
+			t.Fatalf("Abrir criando aba no workspace focado falhou: %v", err)
+		}
+		if res.Worker.ID != "wA:p2" {
+			t.Fatalf("esperava wA:p2 de tab create, veio %q", res.Worker.ID)
+		}
+		linhas := lerLinhasLog(t, logPath)
+		esperadoCreate := "tab create --workspace w27 --label workers --no-focus --cwd /tmp/repo"
+		if len(linhas) != 2 || linhas[1] != esperadoCreate {
+			t.Fatalf("esperava tab create em w27, veio:\n  got:  %+v\n  want: %q", linhas, esperadoCreate)
+		}
+	})
+
+	t.Run("sem_env_e_sem_focused_workspace_id_multi_workspace_nao_desvia_para_homonima", func(t *testing.T) {
+		snapFile := filepath.Join(t.TempDir(), "snap.json")
+		// Múltiplos workspaces sem focused_workspace_id nem env vars -> nunca divide w1:p33.
+		snap := `{"result":{"snapshot":{"workspaces":[{"workspace_id":"w1"},{"workspace_id":"w27"}],"tabs":[{"tab_id":"w1:t1","workspace_id":"w1","label":"workers"},{"tab_id":"w27:t1","workspace_id":"w27","label":"coord"}],"panes":[{"pane_id":"w1:p33","workspace_id":"w1","tab_id":"w1:t1"},{"pane_id":"w27:p35","workspace_id":"w27","tab_id":"w27:t1"}]}}}`
+		if err := os.WriteFile(snapFile, []byte(snap), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SNAPSHOT_FILE", snapFile)
+		bin, logPath := criarFakeHerdrScript(t, corpoFake)
+
+		ad := &BackendHerdrAdapter{
+			Ferramentas: enriquecer.Ferramentas{
+				Env: envMap(map[string]string{"ORQ_HERDR_BIN": bin}),
+			},
+		}
+		res, err := ad.Abrir(context.Background(), OpcoesAbrir{
+			Nome: "w1",
+			Tab:  "workers",
+		})
+		if err != nil {
+			t.Fatalf("Abrir multi-workspace sem foco falhou: %v", err)
+		}
+		if res.Worker.ID != "wA:p2" {
+			t.Fatalf("esperava wA:p2 de tab create, veio %q", res.Worker.ID)
+		}
+		linhas := lerLinhasLog(t, logPath)
+		esperadoCreate := "tab create --label workers --no-focus"
+		if len(linhas) != 2 || linhas[1] != esperadoCreate {
+			t.Fatalf("não deveria desviar para pane split de w1; esperava tab create sem --workspace:\n  got:  %+v\n  want: %q", linhas, esperadoCreate)
+		}
+	})
+
+	t.Run("sem_env_e_sem_focused_workspace_id_workspace_unico_reutiliza_aba", func(t *testing.T) {
+		snapFile := filepath.Join(t.TempDir(), "snap.json")
+		snap := `{"result":{"snapshot":{"workspaces":[{"workspace_id":"w27"}],"tabs":[{"tab_id":"w27:t1","workspace_id":"w27","label":"workers"}],"panes":[{"pane_id":"w27:p35","workspace_id":"w27","tab_id":"w27:t1"}]}}}`
+		if err := os.WriteFile(snapFile, []byte(snap), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SNAPSHOT_FILE", snapFile)
+		bin, logPath := criarFakeHerdrScript(t, corpoFake)
+
+		ad := &BackendHerdrAdapter{
+			Ferramentas: enriquecer.Ferramentas{
+				Env: envMap(map[string]string{"ORQ_HERDR_BIN": bin}),
+			},
+		}
+		res, err := ad.Abrir(context.Background(), OpcoesAbrir{
+			Nome: "w1",
+			Tab:  "workers",
+		})
+		if err != nil {
+			t.Fatalf("Abrir em workspace único sem foco falhou: %v", err)
+		}
+		if res.Worker.ID != "wA:p6" {
+			t.Fatalf("esperava wA:p6, veio %q", res.Worker.ID)
+		}
+		linhas := lerLinhasLog(t, logPath)
+		esperadoSplit := "pane split w27:p35 --direction right --no-focus"
+		if len(linhas) != 2 || linhas[1] != esperadoSplit {
+			t.Fatalf("esperava reutilização da aba do único workspace:\n  got:  %+v\n  want: %q", linhas, esperadoSplit)
+		}
+	})
 }
 
 func TestBackendHerdrEnviar_FlagsWaitTimeoutEErros(t *testing.T) {
