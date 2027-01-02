@@ -36,6 +36,8 @@ type Fonte interface {
 	PaginaHistoricoWeb(ctx context.Context, pagina, limite int) (central.PaginaHistoricoWeb, error)
 	// DetalhePendenciaWeb lê todos os dados específicos da página GET /p/{projeto}/{ref}/{n} numa única transação.
 	DetalhePendenciaWeb(ctx context.Context, p refs.Pend) (central.DetalhePendenciaWeb, error)
+	// ConsultarEstatisticasConsolidadas devolve o resumo consolidado dos 4 blocos respeitando papéis.
+	ConsultarEstatisticasConsolidadas(ctx context.Context, f central.FiltroEstatisticas) (central.RelatorioEstatisticas, error)
 }
 
 var _ Fonte = (*central.Store)(nil)

@@ -1,0 +1,123 @@
+{{define "estatisticas"}}{{template "topo" .}}
+<p class="voltar"><a href="/"><svg class="ic" aria-hidden="true"><use href="#i-voltar"/></svg>Central</a></p>
+<h1 class="t-pagina">Estatísticas</h1>
+<p class="ordem-nota">{{if .Rel.Global}}Visão consolidada de toda a operação (perfil Gerente).{{else}}Visão consolidada das suas ondas, US, workers e máquinas.{{end}} Sem nomes de pane ou workspace do Herdr.</p>
+
+<form class="card bg-base-100 border border-base-300 p-4 mb-6" method="get" action="/estatisticas">
+{{if and .PeriodoAtivo (not .FiltroDe) (not .FiltroAte)}}<input type="hidden" name="periodo" value="{{.PeriodoAtivo}}">{{end}}
+<div class="flex flex-wrap items-end gap-3">
+<div class="flex flex-wrap gap-1" role="group" aria-label="Período rápido">
+<a class="btn btn-sm{{if eq .PeriodoAtivo "7d"}} btn-primary{{end}}" href="/estatisticas?periodo=7d{{if .FiltroProjeto}}&amp;projeto={{.FiltroProjeto}}{{end}}">7d</a>
+<a class="btn btn-sm{{if eq .PeriodoAtivo "30d"}} btn-primary{{end}}" href="/estatisticas?periodo=30d{{if .FiltroProjeto}}&amp;projeto={{.FiltroProjeto}}{{end}}">30d</a>
+<a class="btn btn-sm{{if eq .PeriodoAtivo "90d"}} btn-primary{{end}}" href="/estatisticas?periodo=90d{{if .FiltroProjeto}}&amp;projeto={{.FiltroProjeto}}{{end}}">90d</a>
+</div>
+<label class="form-control">
+<span class="label-text text-xs">Projeto</span>
+<select name="projeto" class="select select-bordered select-sm">
+<option value="">Todos</option>
+{{range .Rel.ProjetosDisponiveis}}<option value="{{.}}"{{if eq . $.FiltroProjeto}} selected{{end}}>{{.}}</option>{{end}}
+</select>
+</label>
+<label class="form-control">
+<span class="label-text text-xs">Onda #</span>
+<input type="number" name="onda" min="1" class="input input-bordered input-sm w-24" value="{{.FiltroOnda}}" placeholder="ex. 536">
+</label>
+<label class="form-control">
+<span class="label-text text-xs">De (YYYY-MM-DD)</span>
+<input type="text" name="de" class="input input-bordered input-sm w-36" value="{{.FiltroDe}}" placeholder="2027-01-01">
+</label>
+<label class="form-control">
+<span class="label-text text-xs">Até (YYYY-MM-DD)</span>
+<input type="text" name="ate" class="input input-bordered input-sm w-36" value="{{.FiltroAte}}" placeholder="2027-01-31">
+</label>
+<button type="submit" class="btn btn-sm btn-primary">Filtrar</button>
+<a class="btn btn-sm" href="/estatisticas">Limpar</a>
+</div>
+</form>
+
+<section class="mb-6" aria-labelledby="t-tempos">
+<h2 id="t-tempos" class="grupo-t">1. Tempos e latências</h2>
+<div class="overflow-x-auto card bg-base-100 border border-base-300">
+<table class="w-full text-sm text-left">
+<thead><tr class="border-b border-base-300"><th class="px-3 py-2 font-semibold">Indicador</th><th class="px-3 py-2 font-semibold">Amostras</th><th class="px-3 py-2 font-semibold">P50</th><th class="px-3 py-2 font-semibold">P90</th></tr></thead>
+<tbody>
+{{range .TemposLinhas}}<tr class="border-b border-base-200"><td class="px-3 py-2">{{.Rotulo}}</td><td class="px-3 py-2">{{.Amostras}}</td><td class="px-3 py-2">{{.P50}}</td><td class="px-3 py-2">{{.P90}}</td></tr>{{end}}
+</tbody>
+</table>
+</div>
+</section>
+
+<section class="mb-6" aria-labelledby="t-ociosidade">
+<h2 id="t-ociosidade" class="grupo-t">2. Ociosidade e espera humana</h2>
+<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">
+<div class="card bg-base-100 border border-base-300 p-3"><span class="meta">Pendências abertas</span><strong>{{.Rel.Ociosidade.PendenciasAbertas}}</strong><span class="meta">respondidas: {{.Rel.Ociosidade.PendenciasRespondidas}}</span></div>
+<div class="card bg-base-100 border border-base-300 p-3"><span class="meta">Maior idade pendência</span><strong>{{.MaiorIdadePend}}</strong></div>
+<div class="card bg-base-100 border border-base-300 p-3"><span class="meta">Workers ociosos</span><strong>{{.Rel.Ociosidade.WorkersOciosos}}</strong><span class="meta">máx: {{.MaiorOciosWorker}}</span></div>
+<div class="card bg-base-100 border border-base-300 p-3"><span class="meta">US em espera</span><strong>{{.Rel.Ociosidade.USEmEspera}}</strong><span class="meta">técnicas: {{.Rel.Ociosidade.EsperasTecnicasAbertas}}</span></div>
+</div>
+<div class="overflow-x-auto card bg-base-100 border border-base-300">
+<table class="w-full text-sm text-left">
+<thead><tr class="border-b border-base-300"><th class="px-3 py-2 font-semibold">Espera humana</th><th class="px-3 py-2 font-semibold">Amostras</th><th class="px-3 py-2 font-semibold">P50</th><th class="px-3 py-2 font-semibold">P90</th></tr></thead>
+<tbody>
+{{range .EsperaLinhas}}<tr class="border-b border-base-200"><td class="px-3 py-2">{{.Rotulo}}</td><td class="px-3 py-2">{{.Amostras}}</td><td class="px-3 py-2">{{.P50}}</td><td class="px-3 py-2">{{.P90}}</td></tr>{{end}}
+</tbody>
+</table>
+</div>
+</section>
+
+<section class="mb-6" aria-labelledby="t-qualidade">
+<h2 id="t-qualidade" class="grupo-t">3. Qualidade e rodadas</h2>
+<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">
+<div class="card bg-base-100 border border-base-300 p-3"><span class="meta">Rodadas de revisão</span><strong>{{.Rel.Qualidade.RodadasRevisao}}</strong><span class="meta">aprov={{.Rel.Qualidade.Aprovadas}} · dev={{.Rel.Qualidade.Devolvidas}}</span></div>
+<div class="card bg-base-100 border border-base-300 p-3"><span class="meta">Aprovação na 1ª rodada</span><strong>{{.TaxaPrimeira}}</strong><span class="meta">{{.RodadasAprov}}</span></div>
+<div class="card bg-base-100 border border-base-300 p-3"><span class="meta">Achados</span><strong>{{.Rel.Qualidade.Achados.Bloqueante}}B · {{.Rel.Qualidade.Achados.Serio}}S · {{.Rel.Qualidade.Achados.Menor}}M</strong></div>
+<div class="card bg-base-100 border border-base-300 p-3"><span class="meta">Recorrências</span><strong>{{.Rel.Qualidade.RecorrenciasTecnicas}} téc · {{.Rel.Qualidade.RecorrenciasDecisaoHumana}} hum</strong><span class="meta">trocas executor: {{.Rel.Qualidade.TrocasExecutor}}</span></div>
+</div>
+</section>
+
+<section class="mb-6" aria-labelledby="t-saude">
+<h2 id="t-saude" class="grupo-t">4. Saúde operacional</h2>
+<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">
+<div class="card bg-base-100 border border-base-300 p-3"><span class="meta">Ondas ativas</span><strong>{{.Rel.Saude.OndasAtivas}}</strong><span class="meta">workers ativos: {{.Rel.Saude.WorkersAtivos}}</span></div>
+<div class="card bg-base-100 border border-base-300 p-3"><span class="meta">Envios de worker</span><strong>{{.Rel.Saude.WorkerEnviosTotal}}</strong><span class="meta">falhas: {{.Rel.Saude.WorkerEnviosFalha}}</span></div>
+<div class="card bg-base-100 border border-base-300 p-3"><span class="meta">Máquinas</span><strong>{{.Rel.Saude.MaquinasOnline}} online</strong><span class="meta">{{.Rel.Saude.MaquinasOffline}} offline</span></div>
+<div class="card bg-base-100 border border-base-300 p-3"><span class="meta">Reinícios de daemon</span><strong>{{.Rel.Saude.DaemonReinicios}}</strong></div>
+</div>
+{{if .USPorStatus}}<p class="meta mb-2">US em ondas abertas: {{range .USPorStatus}}<span class="selo mr-1">{{.Chave}}={{.Valor}}</span>{{end}}</p>{{end}}
+{{if .EnviosPorSinal}}<p class="meta mb-2">Envios por sinal: {{range .EnviosPorSinal}}<span class="selo mr-1">{{.Chave}}={{.Valor}}</span>{{end}}</p>{{end}}
+{{if .ErrosDaemon}}<p class="meta mb-2">Erros do daemon: {{range .ErrosDaemon}}<span class="selo selo-aviso mr-1">{{.Chave}}={{.Valor}}</span>{{end}}</p>{{end}}
+{{if .Rel.Saude.IntegracoesDaemon}}
+<div class="overflow-x-auto card bg-base-100 border border-base-300 mt-3">
+<table class="w-full text-sm text-left">
+<thead><tr class="border-b border-base-300"><th class="px-3 py-2 font-semibold">Integração (daemon)</th><th class="px-3 py-2 font-semibold">OK</th><th class="px-3 py-2 font-semibold">Erro</th></tr></thead>
+<tbody>
+{{range .Rel.Saude.IntegracoesDaemon}}<tr class="border-b border-base-200"><td class="px-3 py-2">{{.Integracao}}</td><td class="px-3 py-2">{{.OK}}</td><td class="px-3 py-2">{{.Erro}}</td></tr>{{end}}
+</tbody>
+</table>
+</div>
+{{end}}
+{{with .Rel.Saude.Servidor}}
+<div class="grid grid-cols-2 md:grid-cols-3 gap-3 mt-3">
+<div class="card bg-base-100 border border-base-300 p-3"><span class="meta">Servidor HTTP</span><strong>{{.HTTPRequisicoes}} req</strong><span class="meta">erros 5xx: {{.HTTPErros5xx}}</span></div>
+<div class="card bg-base-100 border border-base-300 p-3"><span class="meta">Uptime do servidor</span><strong>{{.UptimeSegundos}}s</strong></div>
+</div>
+{{if .IntegracoesServidor}}
+<div class="overflow-x-auto card bg-base-100 border border-base-300 mt-3">
+<table class="w-full text-sm text-left">
+<thead><tr class="border-b border-base-300"><th class="px-3 py-2 font-semibold">Integração (servidor)</th><th class="px-3 py-2 font-semibold">OK</th><th class="px-3 py-2 font-semibold">Erro</th></tr></thead>
+<tbody>
+{{range .IntegracoesServidor}}<tr class="border-b border-base-200"><td class="px-3 py-2">{{.Integracao}}</td><td class="px-3 py-2">{{.OK}}</td><td class="px-3 py-2">{{.Erro}}</td></tr>{{end}}
+</tbody>
+</table>
+</div>
+{{end}}
+{{end}}
+</section>
+
+{{if .Rel.Lacunas}}
+<section class="mb-6" aria-labelledby="t-lacunas">
+<h2 id="t-lacunas" class="grupo-t">Lacunas no recorte</h2>
+<ul class="token-lista">{{range .Rel.Lacunas}}<li class="token-item"><span class="meta">{{.}}</span></li>{{end}}</ul>
+</section>
+{{end}}
+{{template "rodape" .}}{{end}}

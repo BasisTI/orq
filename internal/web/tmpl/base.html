@@ -35,6 +35,7 @@ a partir de 760 px o CSS mostra o conteúdo em linha (::details-content), como e
 <span class="cab-user"><svg class="ic" aria-hidden="true"><use href="#i-user"/></svg><span>{{.Usuario}}</span></span>
 {{with .Maquinas}}<a class="btn btn-sm cab-link cab-maq-link" href="/maquinas"{{if .Atual}} aria-current="page"{{end}}>Máquinas</a>
 {{template "maq-topo" .}}{{end}}
+<a class="btn btn-sm cab-link" href="/estatisticas"{{if eq .Ativa "estatisticas"}} aria-current="page"{{end}}>Estatísticas</a>
 <a class="btn btn-sm cab-link" href="/tokens"{{if eq .Ativa "tokens"}} aria-current="page"{{end}}>Tokens de máquina</a>
 <form class="cab-sair" method="post" action="/auth/sair"><button type="submit" class="btn btn-sm">Sair</button></form>
 </div></details>{{else}}<button type="button" id="avisos-btn" class="btn btn-sm cab-avisos" hidden><svg class="ic" aria-hidden="true"><use href="#i-sino"/></svg><span>Ativar avisos</span></button>{{end}}

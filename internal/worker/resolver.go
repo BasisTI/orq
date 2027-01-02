@@ -20,6 +20,12 @@ type ConsultaCentral interface {
 	ListarWorkersAtivos(ctx context.Context, f central.FiltroWorkers) ([]central.WorkerSessao, error)
 }
 
+// RegistradorEnvioWorker é a extensão opcional (API v31+) para registrar tentativas de
+// `orq worker enviar` em modo estritamente best-effort, sem quebrar implementações anteriores.
+type RegistradorEnvioWorker interface {
+	RegistrarEnvioWorker(ctx context.Context, e central.EnvioWorkerEvento) error
+}
+
 // PedidoResolucao reúne as entradas da resolução de backend (Opção C).
 type PedidoResolucao struct {
 	FlagBackend string

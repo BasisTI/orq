@@ -48,6 +48,9 @@ type Enriquecedor struct {
 	// ConsultarDesktop consulta o snapshot de uma sessão herdr-core (hc connect) sem criar
 	// ciclo de import com internal/runtime (S9 / A6).
 	ConsultarDesktop func(ctx context.Context, canal string) (central.SessaoHerdr, error)
+	// Telemetria, quando definida, contabiliza chamadas locais (herdr, hc, gitlab, github, taiga)
+	// para envio best-effort à Central (US #195).
+	Telemetria *TelemetriaDaemon
 
 	cacheMR cacheDetalheMR
 }
@@ -217,7 +220,11 @@ func (e *Enriquecedor) atualizarHerdr(ctx context.Context, forcar bool) (Resulta
 	if e.ConsultarDesktop != nil && len(sessoesDesktop) > 0 {
 		for dom := range sessoesDesktop {
 			r.Consultadas++
+			ini := time.Now()
 			sess, err := e.ConsultarDesktop(ctx, dom.canal)
+			if e.Telemetria != nil {
+				e.Telemetria.RegistrarIntegracao("hc", err == nil, time.Since(ini))
+			}
 			coreID := dom.coreID
 			if err == nil && coreID == "" {
 				coreID = sess.CoreID
@@ -261,7 +268,11 @@ func (e *Enriquecedor) atualizarHerdr(ctx context.Context, forcar bool) (Resulta
 		}
 	}
 	r.Consultadas++
+	iniHerdr := time.Now()
 	s, err := e.F.ConsultarHerdr(ctx)
+	if e.Telemetria != nil {
+		e.Telemetria.RegistrarIntegracao("herdr", err == nil, time.Since(iniHerdr))
+	}
 	if err != nil {
 		ce := comoFalha(err).cache()
 		r.Erros = append(r.Erros, ErroChave{Erro: *ce})
@@ -330,7 +341,11 @@ func (e *Enriquecedor) consultarChavesDetalhe(ctx context.Context, fonte string,
 			continue
 		}
 		r.Consultadas++
+		ini := time.Now()
 		v, err := c.consultar()
+		if e.Telemetria != nil {
+			e.Telemetria.RegistrarIntegracao(c.ferramenta, err == nil, time.Since(ini))
+		}
 		if err != nil {
 			f := comoFalha(err)
 			r.Erros = append(r.Erros, ErroChave{Chave: c.chave, Erro: *f.cache()})

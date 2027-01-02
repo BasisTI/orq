@@ -13,12 +13,13 @@ import (
 // Servico orquestra os 9 subcomandos `orq worker *`, unindo resolução Opção C,
 // fallback guiado pela Central em `sumiu`, observabilidade e montagem do envelope JSON.
 type Servico struct {
-	Env        func(string) string
-	Backends   map[string]Backend
-	Store      ConsultaCentral // opcional; nil ou offline nunca bloqueia o caminho quente
-	ConfigPath string
-	WorkDir    string
-	Now        func() time.Time
+	Env               func(string) string
+	Backends          map[string]Backend
+	Store             ConsultaCentral // opcional; nil ou offline nunca bloqueia o caminho quente
+	ConfigPath        string
+	WorkDir           string
+	Now               func() time.Time
+	TimeoutTelemetria time.Duration // teto curto do reporte best-effort (padrão 200ms)
 }
 
 func (s *Servico) agora() time.Time {
@@ -257,8 +258,37 @@ func vinculoDe(nome string, reg *central.WorkerSessao) VinculoAlvo {
 	return v
 }
 
+// reportarEnvio registra a tentativa de `orq worker enviar` em modo estritamente best-effort:
+// nunca altera exit codes, usa teto curto (padrão 200ms) para não atrasar o caminho quente
+// quando a Central está offline/travada e nunca envia texto de prompt/saída.
+func (s *Servico) reportarEnvio(ctx context.Context, ondaID int64, backend, harness, sinal string, ok bool, duracaoMs int64) {
+	if s.Store == nil {
+		return
+	}
+	reg, suporta := s.Store.(RegistradorEnvioWorker)
+	if !suporta {
+		return
+	}
+	timeout := s.TimeoutTelemetria
+	if timeout <= 0 {
+		timeout = 200 * time.Millisecond
+	}
+	rCtx, cancelar := context.WithTimeout(ctx, timeout)
+	defer cancelar()
+	_ = reg.RegistrarEnvioWorker(rCtx, central.EnvioWorkerEvento{
+		OndaID:     ondaID,
+		Backend:    backend,
+		Harness:    harness,
+		Sinal:      sinal,
+		OK:         ok,
+		DuracaoMs:  duracaoMs,
+		OcorridoEm: s.ts(),
+	})
+}
+
 // Enviar executa `orq worker enviar <nome> [<texto>]`.
 func (s *Servico) Enviar(ctx context.Context, flagBackend string, ondaID int64, nome string, op OpcoesEnviar) Resultado {
+	inicio := time.Now()
 	if strings.TrimSpace(nome) == "" {
 		return s.erroUso("nome do worker obrigatório", "use: orq worker enviar <nome> <texto>")
 	}
@@ -268,18 +298,25 @@ func (s *Servico) Enviar(ctx context.Context, flagBackend string, ondaID int64, 
 
 	res, errRes := s.resolver(ctx, flagBackend, nome, ondaID)
 	if errRes != nil {
+		s.reportarEnvio(ctx, ondaID, "desconhecido", "", errRes.Envelope.Sinal, false, time.Since(inicio).Milliseconds())
 		return *errRes
 	}
 	alvo := nome
-	if res.RegistroAtivo != nil && strings.TrimSpace(res.RegistroAtivo.IDNativo) != "" {
-		alvo = res.RegistroAtivo.IDNativo
+	harness := ""
+	if res.RegistroAtivo != nil {
+		if strings.TrimSpace(res.RegistroAtivo.IDNativo) != "" {
+			alvo = res.RegistroAtivo.IDNativo
+		}
+		harness = res.RegistroAtivo.Harness
 	}
 	op.Alvo = alvo
 	op.Vinculo = vinculoDe(nome, res.RegistroAtivo)
 
 	be, err := s.obterBackend(res.Backend)
 	if err != nil {
-		return s.erroParaResultado(res, nome, err)
+		out := s.erroParaResultado(res, nome, err)
+		s.reportarEnvio(ctx, ondaID, res.Backend, harness, out.Envelope.Sinal, false, time.Since(inicio).Milliseconds())
+		return out
 	}
 	re, err := be.Enviar(ctx, op)
 	if err != nil && errors.Is(err, ErrSumiu) {
@@ -287,6 +324,9 @@ func (s *Servico) Enviar(ctx context.Context, flagBackend string, ondaID int64, 
 			res = fbRes
 			op.Alvo = fbRes.RegistroAtivo.IDNativo
 			op.Vinculo = vinculoDe(nome, fbRes.RegistroAtivo)
+			if fbRes.RegistroAtivo.Harness != "" {
+				harness = fbRes.RegistroAtivo.Harness
+			}
 			be, err = s.obterBackend(res.Backend)
 			if err == nil {
 				re, err = be.Enviar(ctx, op)
@@ -294,11 +334,16 @@ func (s *Servico) Enviar(ctx context.Context, flagBackend string, ondaID int64, 
 		}
 	}
 	if err != nil {
-		return s.erroParaResultado(res, nome, err)
+		out := s.erroParaResultado(res, nome, err)
+		s.reportarEnvio(ctx, ondaID, res.Backend, harness, out.Envelope.Sinal, false, time.Since(inicio).Milliseconds())
+		return out
 	}
 
 	w := mesclarMetadados(re.Worker, res.RegistroAtivo)
 	w.Nome = firstNonEmpty(w.Nome, nome)
+	if w.Harness != "" {
+		harness = w.Harness
+	}
 	avisos := append(nonNilSlice(res.Avisos), re.Avisos...)
 
 	if s.Store != nil {
@@ -319,6 +364,11 @@ func (s *Servico) Enviar(ctx context.Context, flagBackend string, ondaID int64, 
 			w = mesclarMetadados(w, &atual)
 		}
 	}
+	durMs := re.DuracaoMs
+	if durMs <= 0 {
+		durMs = time.Since(inicio).Milliseconds()
+	}
+	s.reportarEnvio(ctx, ondaID, res.Backend, harness, re.Sinal, true, durMs)
 
 	return Resultado{
 		Envelope: Envelope{

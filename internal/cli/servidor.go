@@ -2,7 +2,9 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -10,8 +12,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/BasisTI/orq/internal/api"
 	"github.com/BasisTI/orq/internal/central"
 	"github.com/BasisTI/orq/internal/enriquecer"
+	"github.com/BasisTI/orq/internal/metricas"
 	"github.com/BasisTI/orq/internal/oidc"
 	"github.com/BasisTI/orq/internal/output"
 	"github.com/BasisTI/orq/internal/web"
@@ -23,10 +27,12 @@ const escutaServidor = "127.0.0.1:8377"
 
 func (a *App) servidorCmd() *cobra.Command {
 	var escuta string
+	var escutaMetricas string
 	padrao := a.Env("ORQ_SERVIDOR_ESCUTA")
 	if padrao == "" {
 		padrao = escutaServidor
 	}
+	padraoMetricas := a.Env("ORQ_METRICAS_ESCUTA")
 	cmd := &cobra.Command{
 		Use:   "servidor [--escuta 127.0.0.1:8377]",
 		Short: "Sobe a Central num servidor só: a web, a página pública das specs e a API, sobre o Postgres",
@@ -87,6 +93,13 @@ quando configurado com tokens de leitura:
 			if err != nil {
 				return err
 			}
+			metCfg, err := metricas.ConfigDoAmbiente(a.Env)
+			if err != nil {
+				return err
+			}
+			if cmd.Flags().Changed("escuta-metricas") {
+				metCfg.Escuta = strings.TrimSpace(escutaMetricas)
+			}
 			// O login e a escuta vêm antes do banco: configuração recusada ou porta ocupada não podem
 			// deixar uma migration para trás.
 			auth, err := a.autenticacao()
@@ -98,6 +111,14 @@ quando configurado com tokens de leitura:
 				return err
 			}
 			defer func() { _ = esc.Close() }()
+			var escMet *web.Escuta
+			if metCfg.Ativo() {
+				escMet, err = web.Abrir(metCfg.Escuta, a.Env)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = escMet.Close() }()
+			}
 			if !esc.Loopback && !strings.HasPrefix(auth.URLPublica(), "https://") {
 				return &output.Error{Code: "uso", Cause: "fora do loopback o orq servidor exige ORQ_URL_PUBLICA em https", Recovery: "ponha um proxy com TLS na frente e use o endereço https dele, ou escute em 127.0.0.1", Exit: output.ExitUsage}
 			}
@@ -115,9 +136,16 @@ quando configurado com tokens de leitura:
 				fmt.Fprintf(a.Err, "%s %s\n", time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
 			}
 			info := versaoAtual()
+			procMet := metricas.NovoRegistroProcesso(metricas.InfoServidor{
+				Versao: info.Versao,
+				Schema: central.Schema(),
+				API:    api.Versao,
+			})
+			st.SaudeProcesso = procMet.ResumoProcesso
 			u := &web.Unificado{
 				Central: &web.Servidor{St: st, Auth: auth, Porta: esc.Porta, Log: logw,
-					API: &web.InfoAPI{Versao: info.Versao, Commit: info.Commit}},
+					ObservarHTTP: procMet.ObservarHTTP,
+					API:          &web.InfoAPI{Versao: info.Versao, Commit: info.Commit}},
 				Publico: &web.Publico{Fonte: st, Log: logw},
 			}
 			var wg sync.WaitGroup
@@ -126,8 +154,41 @@ quando configurado com tokens de leitura:
 				pararEnr()
 				wg.Wait()
 			}()
+			if escMet != nil {
+				exp := &metricas.Expositor{
+					Fonte:    st,
+					Processo: procMet,
+					Token:    metCfg.Token,
+					CacheTTL: metCfg.CacheTTL,
+					Log:      logw,
+				}
+				srvMet := &http.Server{
+					Handler:           exp.Handler(),
+					ReadHeaderTimeout: 5 * time.Second,
+					ReadTimeout:       10 * time.Second,
+					WriteTimeout:      15 * time.Second,
+					IdleTimeout:       60 * time.Second,
+				}
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					go func() {
+						<-enrCtx.Done()
+						c, cancelar := context.WithTimeout(context.Background(), 5*time.Second)
+						defer cancelar()
+						_ = srvMet.Shutdown(c)
+					}()
+					if err := srvMet.Serve(escMet.Listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+						logw("servidor: metricas: %v", err)
+					}
+				}()
+				logw("servidor: métricas em %s (/metrics)", escMet.Descricao)
+			}
 			if enrCfg.Ativo() {
 				enr := &enriquecer.Servidor{St: st, Config: enrCfg, Log: logw}
+				if procMet != nil {
+					enr.ObservarIntegracao = procMet.ObservarIntegracao
+				}
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
@@ -158,6 +219,7 @@ quando configurado com tokens de leitura:
 		},
 	}
 	cmd.Flags().StringVar(&escuta, "escuta", padrao, "endereço: <endereço>:<porta> ou unix:<caminho> (unix: usa $XDG_RUNTIME_DIR/orq/web.sock)")
+	cmd.Flags().StringVar(&escutaMetricas, "escuta-metricas", padraoMetricas, "endereço dedicado para /metrics (Prometheus/OpenMetrics); vazio desliga (também ORQ_METRICAS_ESCUTA)")
 	cmd.AddCommand(a.importarCmd())
 	return cmd
 }

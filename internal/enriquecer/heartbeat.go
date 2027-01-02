@@ -44,6 +44,7 @@ func (d *Daemon) heartbeat(ctx context.Context, espera time.Duration) error {
 		case !Passageiro(err):
 			return err
 		default:
+			d.Telemetria.RegistrarErro("heartbeat")
 			espera = min(intervalo, valorDur(d.Reconexao, 5*time.Second))
 			if !d.suspender(err) {
 				d.logf("heartbeat", "heartbeat: %s", output.AsError(err).Code)

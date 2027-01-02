@@ -718,6 +718,16 @@ O daemon do `orq` mantém um único observador por `(dono, máquina, forja, inst
 
 **Upgrade (API v8 → v9, schema 22 → 23):** a migration `0023_ci_observacao.sql` é puramente aditiva (`leitor-minimo 17`, `escritor-minimo 19`). Como novos métodos RPC foram adicionados, a versão da API subiu para `v9`: atualize e reinicie o `orq servidor` primeiro (ele aplica a migration `0023`), e em seguida rode `orq upgrade` nas máquinas clientes/daemons para que falem a API `v9`.
 
+## Observabilidade e métricas
+
+O `orq` expõe observabilidade operacional e analítica em três superfícies complementares:
+
+- **Endpoint `/metrics` (Prometheus / OpenMetrics):** desligado por padrão; ativado em listener dedicado com `--escuta-metricas` / `ORQ_METRICAS_ESCUTA` (opcionalmente protegido por `ORQ_METRICAS_TOKEN` e cache curto `ORQ_METRICAS_CACHE_TTL`, padrão `15s`).
+- **Estatísticas consolidadas via CLI e API:** `orq metricas resumo [--projeto] [--onda] [--de] [--ate]` e `GET /api/v1/estatisticas` (respeitando papéis `Desenvolvedor` vs `Gerente`).
+- **Central Web (`GET /estatisticas`):** acessível pelo link **Estatísticas** no menu da conta (ao lado de `Máquinas` e `Tokens de máquina`), renderizada server-side e aderente à CSP.
+
+Veja o catálogo `orq_*`, política de cardinalidade, exemplos de `VMPodScrape`/`VMServiceScrape`, `scrape_configs` (Prometheus/vmagent) e consultas PromQL/MetricsQL em [docs/observabilidade.md](docs/observabilidade.md).
+
 ## Licença
 
 Apache License 2.0. Veja [LICENSE](LICENSE). Copyright 2026 Basis Tecnologia da Informação S.A.

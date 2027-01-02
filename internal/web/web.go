@@ -52,6 +52,9 @@ type Servidor struct {
 	// Log recebe uma linha por requisição, só com a rota (o padrão) e o status.
 	Log   func(format string, args ...any)
 	Agora func() time.Time
+	// ObservarHTTP, se definido, registra a duração e o status de cada requisição usando
+	// sempre o padrão de rota do ServeMux (nunca URL crua).
+	ObservarHTTP func(rota string, status int, duracao time.Duration)
 
 	// API, se definida, liga a base da API (orq servidor). Veja unificado.go.
 	API *InfoAPI
@@ -104,6 +107,7 @@ func (s *Servidor) Handler() http.Handler {
 	mux.HandleFunc("GET /saude", s.saude)
 	mux.HandleFunc("GET /maquinas", s.maquinas)
 	mux.HandleFunc("POST /maquinas/{id}/nome", s.renomearMaquina)
+	mux.HandleFunc("GET /estatisticas", s.estatisticas)
 	mux.HandleFunc("GET /estatico/{caminho...}", s.servirEstatico)
 	s.rotasAuth(mux)
 	if s.API != nil {
@@ -150,22 +154,30 @@ func (r *respostaStatus) Write(b []byte) (int, error) {
 // que a pessoa digitou nem do que o agente escreveu vai para o log.
 func (s *Servidor) comLog(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inicio := time.Now()
 		rs := &respostaStatus{ResponseWriter: w}
 		var rota string
 		next.ServeHTTP(rs, r.WithContext(context.WithValue(r.Context(), chaveRota{}, &rota)))
+		rotaLimpa := rota
+		if _, resto, ok := strings.Cut(rotaLimpa, " "); ok {
+			rotaLimpa = resto
+		}
+		if rotaLimpa == "" {
+			rotaLimpa = "-"
+		}
+		if s.ObservarHTTP != nil {
+			st := rs.status
+			if st == 0 {
+				st = http.StatusOK
+			}
+			s.ObservarHTTP(rotaLimpa, st, time.Since(inicio))
+		}
 		if s.Log != nil {
-			// O padrão do mux começa pelo método ("GET /vivo"); o log leva só a rota.
-			if _, resto, ok := strings.Cut(rota, " "); ok {
-				rota = resto
-			}
-			if rota == "" {
-				rota = "-"
-			}
 			// O daemon chama a API várias vezes a cada tick: do que deu certo, nada vai ao log.
-			if rs.status < http.StatusBadRequest && (strings.HasPrefix(rota, api.RotaRPC) || rota == api.RotaAcoes) {
+			if rs.status < http.StatusBadRequest && (strings.HasPrefix(rotaLimpa, api.RotaRPC) || rotaLimpa == api.RotaAcoes) {
 				return
 			}
-			s.Log("web %s %d", rota, rs.status)
+			s.Log("web %s %d", rotaLimpa, rs.status)
 		}
 	})
 }
