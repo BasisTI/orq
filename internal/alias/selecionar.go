@@ -265,7 +265,7 @@ func resolverFamiliasExecutores(
 	}
 
 	for _, ef := range expandirListaCLI(executorFamiliasDecl) {
-		famDecl := strings.ToLower(strings.TrimSpace(ef))
+		famDecl := normalizarFamiliaAlias(ef)
 		if !familiasConhecidas[famDecl] {
 			return []string{}, "executor_familia_desconhecida:" + ef
 		}

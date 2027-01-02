@@ -254,7 +254,7 @@ func ValidarContrato(opts OpcoesValidar) (map[string]any, int) {
 	if obsConferido, _ := observado["conferido"].(bool); obsConferido {
 		obsMod := strings.TrimSpace(strCampo(observado, "modelo"))
 		obsFam := strCampo(observado, "familia")
-		if !strings.EqualFold(obsMod, modeloEscolhido) || obsFam != famEscolhido {
+		if !strings.EqualFold(obsMod, modeloEscolhido) || normalizarFamiliaAlias(obsFam) != normalizarFamiliaAlias(famEscolhido) {
 			return map[string]any{
 				"status":                           "pane_divergente",
 				"acao":                             "barrar_envio",

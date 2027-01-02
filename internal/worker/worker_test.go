@@ -1377,3 +1377,45 @@ exit 1
 		t.Fatalf("esperava nome do agente preservado em X, veio %q", string(nomeBytes))
 	}
 }
+
+func TestInferirFamilia(t *testing.T) {
+	casos := []struct {
+		harness string
+		modelo  string
+		quer    string
+	}{
+		{"", "claude-fable-5-2", "claude"},
+		{"", "anthropic/claude-opus-4-6", "claude"},
+		{"", "gpt-5.5", "gpt"},
+		{"", "openrouter/openai/gpt-5.5", "gpt"},
+		{"", "openai/o3-mini", "gpt"},
+		{"", "gemini-4-neon-medium", "gemini"},
+		{"", "google/gemini-3-pro", "gemini"},
+		{"", "deepseek-v4-pro", "deepseek"},
+		{"", "deepseek", "deepseek"},
+		{"", "opencode-go/deepseek-v4.1-flash", "deepseek"},
+		{"", "glm-5", "glm"},
+		{"", "glm", "glm"},
+		{"", "chatglm-4", "glm"},
+		{"", "opencode-go/glm-5.3-flash", "glm"},
+		{"", "openrouter/z-ai/glm-5", "glm"},
+		{"", "openrouter/zhipu/chatglm-6b", "glm"},
+		{"", "kimi-k3", "kimi"},
+		{"", "kimi", "kimi"},
+		{"", "opencode-go/kimi-k3.2-flash", "kimi"},
+		{"", "moonshotai/kimi-k3.2-flash", "kimi"},
+		{"opencode", "opencode-go/deepseek-v4.1-flash", "deepseek"},
+		{"opencode", "opencode-go/glm-5.3-flash", "glm"},
+		{"opencode", "opencode-go/kimi-k3.2-flash", "kimi"},
+		{"claude", "", "claude"},
+		{"agy", "", "gemini"},
+		{"codex", "", "gpt"},
+		{"opencode", "llama-4", ""},
+		{"", "opencode-go/", ""},
+	}
+	for _, c := range casos {
+		if got := InferirFamilia(c.harness, c.modelo); got != c.quer {
+			t.Errorf("InferirFamilia(%q, %q) = %q, quer %q", c.harness, c.modelo, got, c.quer)
+		}
+	}
+}
