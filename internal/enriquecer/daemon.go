@@ -232,6 +232,7 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 	enviouCanais := false
 	var falha error
 	for falha == nil {
+		eraSuspenso := d.suspenso()
 		ps, err := d.ciclo(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -247,7 +248,11 @@ func (d *Daemon) Rodar(ctx context.Context) error {
 				d.logf("ciclo", "ciclo: %s: %s", output.AsError(err).Code, output.AsError(err).Cause)
 			}
 		} else {
-			d.retomar()
+			// Só um ciclo iniciado já em estado suspenso comprova que a credencial voltou a valer;
+			// um ciclo em voo iniciado antes de outra goroutine suspender não pode desfazer a suspensão.
+			if eraSuspenso {
+				d.retomar()
+			}
 			d.logf("ciclo", "")
 		}
 		if d.EventosDesktopCanal != nil {
