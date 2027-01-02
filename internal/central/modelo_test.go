@@ -24,10 +24,12 @@ func TestFamiliaDe(t *testing.T) {
 		{"opencode-go/glm-5.3-flash", "glm", "Z", true},
 		{"openrouter/z-ai/glm-5", "glm", "Z", true},
 		{"openrouter/zhipu/chatglm-6b", "glm", "Z", true},
+		{"kimi-k2", "kimi", "K", true},
 		{"kimi-k3", "kimi", "K", true},
 		{"kimi", "kimi", "K", true},
 		{"opencode-go/kimi-k3.2-flash", "kimi", "K", true},
 		{"moonshotai/kimi-k3.2-flash", "kimi", "K", true},
+		{"openrouter/moonshotai/kimi-k2.5", "kimi", "K", true},
 		{"gemini-3-pro", "gemini", "G", true},
 		{"google/gemini-4-neon-medium", "gemini", "G", true},
 		{"llama-4", "", "", false},
@@ -110,20 +112,22 @@ func TestNormalizarEFamiliasEquivalentes(t *testing.T) {
 }
 
 func TestValidarIdentidadeEfetivaControleKimiK3(t *testing.T) {
-	dc := ControleDespacho{
-		EsperadoModelo:  "opencode-go/kimi-k3.2-flash",
-		EsperadoEsforco: "low",
-		EsperadoFamilia: "kimi-k3",
-	}
 	strPtr := func(s string) *string { return &s }
 
-	for _, fam := range []*string{nil, strPtr(""), strPtr("kimi"), strPtr("kimi-k3")} {
-		_, _, _, err := validarIdentidadeEfetivaControle(dc, strPtr("opencode-go/kimi-k3.2-flash"), strPtr("low"), fam, "na revisão (aprovada)", true)
-		if err != nil {
-			t.Errorf("fam=%v: esperava aceite, veio erro: %v", fam, err)
+	for _, esperadoFam := range []string{"kimi", "kimi-k3"} {
+		dc := ControleDespacho{
+			EsperadoModelo:  "opencode-go/kimi-k3.2-flash",
+			EsperadoEsforco: "low",
+			EsperadoFamilia: esperadoFam,
 		}
-	}
-	if _, _, _, err := validarIdentidadeEfetivaControle(dc, strPtr("opencode-go/kimi-k3.2-flash"), strPtr("low"), strPtr("deepseek"), "na revisão (aprovada)", true); err == nil {
-		t.Errorf("fam=deepseek deveria falhar por divergência")
+		for _, fam := range []*string{nil, strPtr(""), strPtr("kimi"), strPtr("kimi-k3")} {
+			_, _, _, err := validarIdentidadeEfetivaControle(dc, strPtr("opencode-go/kimi-k3.2-flash"), strPtr("low"), fam, "na revisão (aprovada)", true)
+			if err != nil {
+				t.Errorf("esperado=%q fam=%v: esperava aceite, veio erro: %v", esperadoFam, fam, err)
+			}
+		}
+		if _, _, _, err := validarIdentidadeEfetivaControle(dc, strPtr("opencode-go/kimi-k3.2-flash"), strPtr("low"), strPtr("deepseek"), "na revisão (aprovada)", true); err == nil {
+			t.Errorf("esperado=%q fam=deepseek deveria falhar por divergência", esperadoFam)
+		}
 	}
 }

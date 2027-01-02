@@ -810,7 +810,7 @@ fallback = ["revisao-padrao"]
 		t.Fatalf("recorrencia-tecnica f: rc=%d resp=%v", rc, resp)
 	}
 
-	// Família kimi-k3
+	// Família kimi (canônica e retrocompatibilidade com kimi-k3 legado no TOML)
 	kimiToml := escreverArquivo(t, tmp, "kimi.toml", `
 [aliases.exec-deepseek]
 harness = "open-code"
@@ -821,6 +821,12 @@ familia = "deepseek"
 [aliases.rev-kimi]
 harness = "open-code"
 modelo = "opencode-go/kimi-k3.2-flash"
+esforco = "low"
+familia = "kimi"
+
+[aliases.rev-kimi-legado]
+harness = "open-code"
+modelo = "moonshotai/kimi-k2.5"
 esforco = "low"
 familia = "kimi-k3"
 
@@ -836,7 +842,7 @@ papel = "revisao"
 complexidade = "*"
 risco = "*"
 alias = "rev-kimi"
-fallback = []
+fallback = ["rev-kimi-legado"]
 `)
 	resp, rc = Selecionar(OpcoesSelecionar{
 		ConfigPath:       kimiToml,
@@ -846,8 +852,17 @@ fallback = []
 		ExecutorFamilias: []string{"deepseek"},
 		ExecutorModelos:  []string{"opencode-go/deepseek-v4.1-flash"},
 	})
-	if rc != ExitOK || resp["escolhido"].(map[string]any)["familia"] != "kimi-k3" {
+	if rc != ExitOK || resp["escolhido"].(map[string]any)["familia"] != "kimi" {
 		t.Fatalf("kimi ok: rc=%d resp=%v", rc, resp)
+	}
+	resp, rc = Selecionar(OpcoesSelecionar{
+		ConfigPath:       kimiToml,
+		Papel:            "revisao",
+		EscolhaAvulsa:    strPtr("rev-kimi-legado"),
+		ExecutorFamilias: []string{"deepseek"},
+	})
+	if rc != ExitOK || resp["escolhido"].(map[string]any)["familia"] != "kimi" {
+		t.Fatalf("kimi legado normalizado para kimi: rc=%d resp=%v", rc, resp)
 	}
 	resp, rc = Selecionar(OpcoesSelecionar{
 		ConfigPath:      kimiToml,
@@ -1119,5 +1134,154 @@ func TestContratoVersionadoHashMultiplosExecutoresEValidacao(t *testing.T) {
 	resp, rc = ValidarContrato(OpcoesValidar{ContratoPath: pAdul, ConfigPath: fix14})
 	if rc != ExitUsoOuConfig || resp["motivo"] != "escopo_autorizacao_incompativel" {
 		t.Fatalf("escopo adulterado: rc=%d resp=%v", rc, resp)
+	}
+}
+
+func TestInferirFamiliaKimi(t *testing.T) {
+	validos := []string{
+		"kimi-k2",
+		"kimi-k2.5",
+		"kimi-k2-thinking",
+		"kimi-k3",
+		"kimi-k3.2-flash",
+		"kimi-k3.2-flash-low",
+		"kimi-k3.2-flash-xhigh",
+		"opencode/kimi-k3",
+		"opencode-go/kimi-k3.2-flash",
+		"moonshotai/kimi-k2",
+		"openrouter/moonshotai/kimi-k2.5",
+		"KIMI-K3.2-FLASH",
+	}
+	for _, mod := range validos {
+		if got := InferirFamiliaDoModelo(mod); got != "kimi" {
+			t.Errorf("InferirFamiliaDoModelo(%q) = %q, esperado \"kimi\"", mod, got)
+		}
+	}
+
+	invalidos := []string{
+		"kimi",
+		"kimi-",
+		"desconhecido/kimi-k3",
+		"kimi-k3-neon",
+		"kimi-k2-gpt",
+		"kimi-k3-claude",
+		"opencode-go/kimi-k2-deepseek",
+		"moonshotai/kimi-k3-glm",
+		"kimi-k3-astra",
+	}
+	for _, mod := range invalidos {
+		if got := InferirFamiliaDoModelo(mod); got != "" {
+			t.Errorf("InferirFamiliaDoModelo(%q) = %q, esperado \"\"", mod, got)
+		}
+	}
+}
+
+func TestValidarContratoKimiSeparacaoERetrocompatibilidade(t *testing.T) {
+	tmp := t.TempDir()
+	kimiToml := escreverArquivo(t, tmp, "kimi-validar.toml", `
+[aliases.exec-deepseek]
+harness = "open-code"
+modelo = "opencode-go/deepseek-v4.1-flash"
+esforco = "high"
+familia = "deepseek"
+
+[aliases.rev-kimi]
+harness = "open-code"
+modelo = "opencode-go/kimi-k3.2-flash"
+esforco = "low"
+familia = "kimi"
+
+[[selecao]]
+papel = "implementacao"
+complexidade = "*"
+risco = "*"
+alias = "exec-deepseek"
+fallback = []
+
+[[selecao]]
+papel = "revisao"
+complexidade = "*"
+risco = "*"
+alias = "rev-kimi"
+fallback = []
+`)
+
+	contratoPath := filepath.Join(tmp, "contrato-kimi.json")
+	resp, rc := Selecionar(OpcoesSelecionar{
+		ConfigPath:       kimiToml,
+		Papel:            "revisao",
+		Onda:             strPtr("542"),
+		Projeto:          strPtr("orq"),
+		US:               strPtr("TG-200"),
+		Rodada:           intPtr(1),
+		Base:             strPtr("main"),
+		SHA:              strPtr("98db4159c6f1455b616f03356c214ec558d482a8"),
+		ExecutorFamilias: []string{"deepseek"},
+		SaidaPath:        contratoPath,
+	})
+	if rc != ExitOK || resp["escolhido"].(map[string]any)["familia"] != "kimi" {
+		t.Fatalf("emissao contrato kimi: rc=%d resp=%v", rc, resp)
+	}
+
+	brutoBase, err := os.ReadFile(contratoPath)
+	if err != nil {
+		t.Fatalf("ler contrato base: %v", err)
+	}
+
+	clonarEGravar := func(nome string, mut func(m map[string]any)) string {
+		t.Helper()
+		var m map[string]any
+		if err := json.Unmarshal(brutoBase, &m); err != nil {
+			t.Fatalf("unmarshal base: %v", err)
+		}
+		mut(m)
+		b, err := json.Marshal(m)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", nome, err)
+		}
+		return escreverArquivo(t, tmp, nome, string(b))
+	}
+
+	// Retrocompatibilidade: contrato legado com escolhido.familia="kimi-k3" e observado.familia="kimi" é aceito.
+	legadoPath := clonarEGravar("contrato-legado.json", func(m map[string]any) {
+		m["escolhido"].(map[string]any)["familia"] = "kimi-k3"
+		m["observado"] = map[string]any{
+			"conferido":   true,
+			"modelo":      "opencode-go/kimi-k3.2-flash",
+			"familia":     "kimi",
+			"divergencia": false,
+			"motivo":      nil,
+		}
+	})
+	resp, rc = ValidarContrato(OpcoesValidar{ContratoPath: legadoPath})
+	if rc != ExitOK || resp["status"] != "contrato_valido" {
+		t.Fatalf("contrato legado kimi-k3 deveria ser aceito: rc=%d resp=%v", rc, resp)
+	}
+
+	// Separação de famílias: qualquer combinação kimi / kimi-k3 em executor_familias ou executor_familia deve bloquear.
+	casosConflito := []struct {
+		nome     string
+		revFam   string
+		execFam  any
+		execFams []string
+	}{
+		{"lista_kimi_vs_kimi", "kimi", "kimi", []string{"kimi"}},
+		{"lista_kimi_k3_vs_kimi", "kimi", "kimi-k3", []string{"kimi-k3"}},
+		{"lista_kimi_vs_kimi_k3", "kimi-k3", "kimi", []string{"kimi"}},
+		{"lista_kimi_k3_vs_kimi_k3", "kimi-k3", "kimi-k3", []string{"kimi-k3"}},
+		{"lista_mista_kimi_k3", "kimi", nil, []string{"deepseek", "kimi-k3"}},
+		{"singular_kimi_k3_lista_deepseek", "kimi", "kimi-k3", []string{"deepseek"}},
+		{"singular_kimi_lista_vazia", "kimi-k3", "kimi", []string{}},
+	}
+	for _, tc := range casosConflito {
+		p := clonarEGravar("conflito-"+tc.nome+".json", func(m map[string]any) {
+			m["escolhido"].(map[string]any)["familia"] = tc.revFam
+			m["executor_familia"] = tc.execFam
+			m["executor_familias"] = tc.execFams
+		})
+		resp, rc = ValidarContrato(OpcoesValidar{ContratoPath: p})
+		if rc != ExitParInvalido || resp["motivo"] != "mesma_familia_executor" {
+			t.Errorf("%s: esperava ExitParInvalido/mesma_familia_executor, veio rc=%d resp=%v", tc.nome, rc, resp)
+		}
 	}
 }

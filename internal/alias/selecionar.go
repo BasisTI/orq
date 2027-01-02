@@ -59,7 +59,7 @@ func ValidarAlias(nome string, raw any) (*InfoAlias, string) {
 	modelo := strings.TrimSpace(strCampo(dados, "modelo"))
 	harness := strings.TrimSpace(strCampo(dados, "harness"))
 	esforco := strings.TrimSpace(strCampo(dados, "esforco"))
-	familiaDecl := strings.ToLower(strings.TrimSpace(strCampo(dados, "familia")))
+	familiaDecl := normalizarFamiliaAlias(strCampo(dados, "familia"))
 	cotaGrupo := strings.TrimSpace(strCampo(dados, "cota_grupo"))
 
 	if harness == "" {
